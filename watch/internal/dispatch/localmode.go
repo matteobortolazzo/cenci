@@ -1,6 +1,11 @@
 package dispatch
 
-import "github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+import (
+	"fmt"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+)
 
 // PassModes resolves both profiles. Restrictions in the default machine profile
 // remain in force when dispatch is run with --config. Both profiles must
@@ -12,11 +17,19 @@ func PassModes(cfg Config) localmode.Index {
 		return modes
 	}
 	host, err := localmode.Load(hostPath)
-	for repo, selected := range modes {
-		if err != nil {
-			modes[repo] = localmode.Policy{Mode: localmode.Off, Invalid: "local mode config unreadable"}
-			continue
+	if err != nil {
+		// Preserve the capacity gate's established reason if this profile
+		// cannot establish the machine limits either.
+		reason := "local mode config unreadable"
+		if _, limitsErr := capacity.LoadLimits(hostPath); limitsErr != nil {
+			reason = fmt.Sprintf(reasonCapacityLimitsUnreadableFmt, limitsErr)
 		}
+		for repo := range modes {
+			modes[repo] = localmode.Policy{Mode: localmode.Off, Invalid: reason}
+		}
+		return modes
+	}
+	for repo, selected := range modes {
 		modes[repo] = restrictMode(selected, host.For(repo))
 	}
 	return modes
