@@ -207,6 +207,10 @@ func branchUpdateStep(s *State, pr prView, bt branchUpdateTick) (inFlight, issue
 		return false, false, nil
 	}
 
+	if hold := supervisorPolicy(s.Repo).WorkHold(); hold != "" {
+		fmt.Printf("PR #%s: branch update deferred: %s\n", s.PR, hold)
+		return false, false, nil
+	}
 	// Persist the attempt before the call: a supervisor that dies between the
 	// call and the next save restarts to find the pair already attempted, and
 	// makes no second call. A checkpoint that cannot be written makes no call.

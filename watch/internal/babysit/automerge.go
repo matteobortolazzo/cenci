@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 )
 
 // Automerge skip/hold reasons (#824). Every stage of the condition chain has
@@ -1117,6 +1119,14 @@ func matchesProtected(pattern, path string) (bool, error) {
 // entirely (loadFleetEnabled's default-deny path).
 var fleetConfigPath = defaultFleetConfigPath
 
+// Production shares the fleet config path with both capacity admission and
+// automerge. Tests can change a repo mode independently of those probes.
+var localPolicyPath = defaultFleetConfigPath
+
+func supervisorPolicy(repo string) localmode.Policy {
+	return localmode.Read(localPolicyPath(), repo)
+}
+
 // defaultFleetConfigPath resolves the fleet config.json location:
 // $XDG_CONFIG_HOME/cenci/config.json, falling back to
 // ~/.config/cenci/config.json, "" when no home is known. Mirrors
@@ -1357,6 +1367,11 @@ func recordUpstreamReadFailure(s *State, reason string, err error) {
 // recorded Detail for every outcome, including automerge disabled, so `cenci
 // babysit status` readers see it.
 func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, commentsComplete, reviewsComplete, discussionComplete, workerLive, fleetEnabled bool, workerNote string) bool {
+	local := supervisorPolicy(s.Repo)
+	if hold := local.MergeHold(); hold != "" {
+		recordHold(s, hold, workerNote, "")
+		return false
+	}
 	in := automergeInputs{
 		Enabled:            fleetEnabled,
 		Checks:             checks,
@@ -1521,6 +1536,11 @@ func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, 
 	}
 
 	merged := false
+	if decision.Merge && supervisorPolicy(s.Repo) != local {
+		decision.Merge = false
+		decision.Reason = "local mode changed"
+		decision.Conditions = nil
+	}
 	if decision.Merge {
 		merged, decision = executeMerge(s, in.HeadRefOID, decision)
 		if merged {

@@ -2,6 +2,8 @@
 
 Guidance for refactoring and testing `tick()`, the core reconciliation loop that detects and resolves feedback.
 
+A host enrollment with local mode `off` retains its monitors and holds new automatic workers, behind-branch updates and merges. `pr-only` permits repairs and holds merging. `eligible-automerge` allows the normal merge checks, including the final local-mode reread. Enrollments without a mode retain their previous behavior.
+
 Merge conflicts dispatch `merge-repair` automatically through Claude Opus, including
 supervisors armed with Codex or OpenCode. The supervisor retains its original agent for CI
 repair and review feedback (the finite `babysit-review` worker), and retains its recorded

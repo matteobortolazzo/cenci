@@ -22,7 +22,9 @@ var pollInterval = 50 * time.Millisecond
 // daemon-spawning code path launches the process the same way. It is silent
 // on failure — callers that need to know whether the daemon became reachable
 // should poll Alive afterward.
-func Spawn() {
+func Spawn() { spawnWithEnv(nil) }
+
+func spawnWithEnv(env []string) {
 	// Refuse to spawn from inside a test binary: os.Executable() would be
 	// the `*.test` binary, and re-invoking it runs the whole test suite —
 	// every unstubbed EnsureRunning call then spawns another copy, fork-
@@ -37,6 +39,7 @@ func Spawn() {
 		return
 	}
 	cmd := exec.Command(self, "daemon", "start")
+	cmd.Env = env
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	_ = cmd.Start()
 }
@@ -54,7 +57,15 @@ var ensureMu sync.Mutex
 // cenci sandbox container (CENCI_SANDBOX=1) it returns immediately without ever
 // spawning: a container-local daemon controls nothing on the host and would
 // only mask real wiring failures (#195, #202).
-func EnsureRunning() {
+func EnsureRunning() { ensureRunning(spawn) }
+
+// EnsureRunningWithEnv uses env when a new daemon needs to be started.
+// Detached setup excludes the invoking terminal's tmux server and pane.
+func EnsureRunningWithEnv(env []string) {
+	ensureRunning(func() { spawnWithEnv(env) })
+}
+
+func ensureRunning(start func()) {
 	if os.Getenv("CENCI_SANDBOX") == "1" {
 		return
 	}
@@ -65,7 +76,7 @@ func EnsureRunning() {
 	if alive() {
 		return
 	}
-	spawn()
+	start()
 
 	deadline := time.Now().Add(readyTimeout)
 	for time.Now().Before(deadline) {

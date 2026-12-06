@@ -98,6 +98,7 @@ func TestMain(m *testing.M) {
 	}
 	capacityInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, tmux.ErrNoServer }
 	capacityLimitsFn = limitsOfConfig
+	defaultFleetConfigPathFn = func() string { return filepath.Join(stateDir, "no-config.json") }
 
 	code := m.Run()
 	_ = os.RemoveAll(stateDir)
@@ -133,6 +134,7 @@ func limitsOfConfig(cfg Config) (capacity.Limits, error) {
 //     CENCI_CAPACITY_LAUNCH_LOG. The decision lines go to stdout, one per ticket,
 //     so a refused pass shows `skip: concurrency cap reached` there. Exit 0, or 1
 //     with the reason on stderr.
+//
 //   - `babysit` runs babysit.Run(Once) for PR CENCI_CAPACITY_PR (default 103) with
 //     state in CENCI_CAPACITY_STATE_DIR, from the git checkout CENCI_CAPACITY_CHDIR,
 //     against the parent's fakes (chain gh, fake tmux, the daemon snapshot).

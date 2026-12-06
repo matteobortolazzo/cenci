@@ -74,6 +74,8 @@ Details: docs/migrating-to-cenci.md in the cenci repo.
 		runDispatch(os.Args[2:])
 	case "incident":
 		runIncident(os.Args[2:])
+	case "autonomy":
+		os.Exit(runAutonomy(os.Args[2:]))
 	case "automerge":
 		runAutomerge(os.Args[2:])
 	case "planning":
@@ -142,6 +144,7 @@ Commands:
                                      authenticate as the configured worker identity and run read-only probes (telemetry query, broker peek); D is 30s-15m, retries only authorization-denied
   incident setup --config PATH [--identity new|existing|managed] [--tenant UUID] [--subscription UUID] [--client-id UUID] [--principal-object-id UUID] [--display-name NAME] [--certificate-path PATH] [--service-bus-namespace-id ID] [--workspace-resource-id UUID=ID]... [--apply [--yes]] [--replace-auth]
                                      preview the worker identity and least-privilege az role commands (changes nothing); --apply creates the missing role assignments and writes only the config's auth section after confirmation, then verifies
+  autonomy setup|status              configure or inspect this machine’s repository automation
   automerge on|off|status            toggle or inspect the fleet-wide automerge kill switch (automerge.enabled)
   planning attended on|off|status    toggle or inspect the fleet-wide planning.attended narrowing switch (suppresses unattended lean-planning pickups on this machine)
   close                              close a finished/idle agent window

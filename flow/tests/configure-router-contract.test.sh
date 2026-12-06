@@ -408,7 +408,7 @@ MOVED_STEP_MARKERS=(
 Q10_CARRIED_MISSING_FILE='If question 10 is carried but `.lazyboards.yml` is missing, do not regenerate it — report it and say `/cenci:configure --all` re-offers it.'
 LAZY_ROW_PARTS=('`lazyboards` is asked' '`.lazyboards.yml` exists' 'test -f' "${Q10_CARRIED_MISSING_FILE}")
 EXAMPLE_ROW_PARTS=('step 5f' 'analyzer')
-FLEET_ROW_PARTS=('`dispatchEnroll`' '`dispatch.planRefined`' '`automerge.enabled`' '`planning.attended`' 'host run' '`detection.inContainer`' '`### Fleet Autonomy Controls`' 'after `phases/autonomy-settings.md`')
+FLEET_ROW_PARTS=('`dispatch.planRefined`' '`automerge.enabled`' '`planning.attended`' 'host run' '`detection.inContainer`' '`### Fleet Autonomy Controls`' 'after `phases/autonomy-settings.md`')
 AUTONOMY_ROW_PARTS=('`planning`' '`automerge`' '`refinement`' '`refinement.confirmBeforeApply`' '`refinement.automerge`')
 OLD_STEP_MAP_EVERY_PHASE='Every phase file is read in full on every run'
 OLD_STEP_MAP_INLINE_TAIL='Question 10 onward and generation steps 0 to 7 stay inline in this file.'
@@ -433,11 +433,11 @@ STALE_EVERY_INVOCATION='on every configure invocation'
 
 # Fleet guard (P22), pinned from the pre-move text.
 FLEET_GUARD_HEAD='**Container guard (runs first).** Use `detection.inContainer`'
-FLEET_GUARD_EFFECT='When it is `true`, this section asks nothing, runs no `cenci dispatch` command, and writes nothing anywhere'
-FLEET_PROBE_FAILS='If the command exits non-zero, or its stdout is not parseable JSON, log one informational line and fall through'
-FLEET_Q11_GATE='`enrolled: false` → ask question 11 below when `dispatchEnroll` is in `delta.ask`'
-FLEET_NOT_RECORDED='the container guard, the path-validation skip, a failed status probe, and the other two branches record nothing'
-FLEET_LEDGER_DETECT='question 11 in a container or when the status probe fails) is not recorded'
+FLEET_GUARD_EFFECT='Run no host config commands there.'
+FLEET_PROBE_FAILS='If status or the filter yields no usable decision, report the error and continue configure.'
+FLEET_Q11_GATE='On `offer`, use `AskUserQuestion`'
+FLEET_NOT_RECORDED='Machine choices, session names, checkout paths and offer history stay out of the configure PR.'
+FLEET_LEDGER_DETECT='Host onboarding is always machine-local'
 
 # Board Config (P21), pinned from the pre-move text.
 LAZY_NO_FILE_ASKS='**No `.lazyboards.yml` at the repo root** → ask **question 10**'
@@ -590,7 +590,7 @@ P7_FALLEN_BACK_BLOCK="${P7_FALLEN_BACK_BLOCK%$'\n'}"
 # P7 (#1344): the ledger stamp paragraph and its marker-bounded program (old
 # lines 181-191), which consumers extract between the markers.
 IFS= read -r -d '' P7_LEDGER_BLOCK <<'PINNED_BLOCK'
-Always stamp `configureOffered` on every write as the sorted, de-duplicated union of the existing ledger and the question IDs offered this run; `--all` never removes ledger entries. Only questions actually put to the user this run are recorded as offered (the IDs from the `ID` column of the defaults table): a carried question, a conditional question whose detection condition failed, and question 12 are never recorded, and entries are never pruned. String entries of an existing `configureOffered` array are kept and non-strings are dropped. An empty result is still written as `[]`. Apply this fixed program last in the overlay order, with `--argjson offered '[<ids>]'` (the JSON array of offered IDs, `[]` when no question was asked — minus any ID removed above because its overlay fell back, or because question 11's enroll failed), then validate it like every other overlay (exit 0 and `jq -e 'type == "object"'`):
+Always stamp `configureOffered` on every write as the sorted, de-duplicated union of the existing ledger and the question IDs offered this run; `--all` never removes ledger entries. Only questions actually put to the user this run are recorded as offered (the IDs from the `ID` column of the defaults table): a carried question, a conditional question whose detection condition failed, and host onboarding are never recorded, and entries are never pruned. String entries of an existing `configureOffered` array are kept and non-strings are dropped. An empty result is still written as `[]`. Apply this fixed program last in the overlay order, with `--argjson offered '[<ids>]'` (the JSON array of offered IDs, `[]` when no question was asked — minus any ID removed above because its overlay fell back), then validate it like every other overlay (exit 0 and `jq -e 'type == "object"'`):
 
 <!-- cenci:configure-offered-ledger:begin -->
 ```jq
@@ -740,7 +740,7 @@ RUN_ORDER_STEP_FILES=(
 RUN_ORDER_QUESTION_PARTS=('first run' '`--all`' '`full`' '`delta.ask`')
 RUN_ORDER_STEP_PART='Every run'
 RUN_ORDER_FORBIDDEN_IN_STEP='delta.ask'
-DR_ZERO_ASK='When `delta.ask` is empty, ask no questions and still run every generation step.'
+DR_ZERO_ASK='When `delta.ask` is empty, skip repo questions and still run every generation step.'
 ID_FLOOR=20
 ROUTER_MAX_LINES=300
 
@@ -911,10 +911,10 @@ case_step_map() {
     prev="${at}"
   done
 
-  # The first four phase files are read on every run; each row carries file,
+  # The core phases and host onboarding run every time. Each row carries file,
   # condition, why.
   local row
-  for file in "${DETECT_FILE}" "${PROJECT_FILE}" "${MCP_FILE}" "${RUNTIME_FILE}"; do
+  for file in "${DETECT_FILE}" "${PROJECT_FILE}" "${MCP_FILE}" "${RUNTIME_FILE}" "${FLEET_FILE}"; do
     row="$(row_for "${step_map_body}" "${file}")"
     assert_contains "${row}" "${EVERY_RUN}" "${STEP_MAP_HEADING}: \`${file}\` row states it is read on every run"
   done
@@ -923,7 +923,7 @@ case_step_map() {
   # The new rows are conditional: none may claim to be read on every run, and
   # each names its own condition. The router intro no longer says every phase
   # file is read, nor that question 10 onward stays inline.
-  for file in "${LAZY_FILE}" "${LAZY_EXAMPLE_FILE}" "${FLEET_FILE}" "${AUTONOMY_FILE}" "${MIGRATIONS_FILE}"; do
+  for file in "${LAZY_FILE}" "${LAZY_EXAMPLE_FILE}" "${AUTONOMY_FILE}" "${MIGRATIONS_FILE}"; do
     row="$(row_for "${step_map_body}" "${file}")"
     if [[ -z "${row}" ]]; then
       fail "${STEP_MAP_HEADING}: no row for conditional \`${file}\`"
@@ -1337,7 +1337,7 @@ case_cross_file_pointers() {
   assert_contains_ws "${autonomy_phase}" '(see `### Delta Resolution` in `phases/detection-and-delta.md`)' "${AUTONOMY_FILE}: the resolver-failure rule names ${DETECT_FILE}"
   assert_absent_paired_ws "${autonomy_phase}" '### Autonomy Settings' '(see `### Delta Resolution`)' "${AUTONOMY_FILE}: retired positional Delta Resolution pointer"
   assert_absent_paired_ws "${autonomy_phase}" '### Autonomy Settings' 'step 6 below' "${AUTONOMY_FILE}: retired positional step 6 pointer"
-  assert_contains_ws "${fleet_phase}" '`### Create Worktree` in `SKILL.md`' "${FLEET_FILE}: the main-checkout rule names SKILL.md for Create Worktree"
+  assert_contains_ws "${fleet_phase}" 'from the checkout' "${FLEET_FILE}: autonomy status looks up the current checkout"
 }
 
 # P21 (#1342): the lazyboards phase is read only when question 10 is asked or
@@ -1400,7 +1400,7 @@ case_P22_fleet_guard() {
   assert_contains_ws "${dispatch}" "${FLEET_GUARD_HEAD}" "P22: the container guard runs first"
   assert_contains_ws "${dispatch}" "${FLEET_GUARD_EFFECT}" "P22: in a container the section asks nothing, runs nothing and writes nothing"
   assert_contains_ws "${dispatch}" "${FLEET_PROBE_FAILS}" "P22: a failed status probe never blocks the run and asks nothing further"
-  assert_contains_ws "${dispatch}" "${FLEET_Q11_GATE}" "P22: question 11 is asked only on the enrolled:false branch"
+  assert_contains_ws "${dispatch}" "${FLEET_Q11_GATE}" "P22: question 11 is asked from the machine-local decision"
   assert_contains_ws "${dispatch}" "${FLEET_NOT_RECORDED}" "P22: the container guard and a failed probe record nothing"
   assert_contains_ws "${detect_phase}" "${FLEET_LEDGER_DETECT}" "P22: ${DETECT_FILE} keeps the ledger rule for a container or failed probe"
 
@@ -1621,9 +1621,13 @@ case_P3_run_order() {
     prev="${at}"
     row="$(run_order_row "${run_order_body}" "Question ${token}")"
     selected="$(table_cell "${row}" 3)"
-    for part in "${RUN_ORDER_QUESTION_PARTS[@]}"; do
-      assert_contains_ws "${selected}" "${part}" "P3: ${RUN_ORDER_HEADING} \"Question ${token}\" Selected cell names [${part}]"
-    done
+    if [[ "${token}" == 11 ]]; then
+      assert_contains_ws "${selected}" 'machine-local onboarding decision' 'host onboarding follows this machine’s decision'
+    else
+      for part in "${RUN_ORDER_QUESTION_PARTS[@]}"; do
+        assert_contains_ws "${selected}" "${part}" "P3: Question ${token} selected cell names [${part}]"
+      done
+    fi
     want_file="$(pinned_file_for "${token}" "${RUN_ORDER_QUESTION_FILES[@]}")"
     [[ -n "${want_file}" ]] || { fail "P3: test bug: no pinned file for Question ${token}"; continue; }
     assert_contains "${row}" "\`${want_file}\`" "P3: ${RUN_ORDER_HEADING} \"Question ${token}\" row names \`${want_file}\`"

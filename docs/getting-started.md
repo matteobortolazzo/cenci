@@ -17,7 +17,7 @@ its three internal components for every supported client it detects.
 | Observe agent sessions | Watch | [Launch](#4-launch), then the [status surfaces](../watch/README.md) |
 | Observe and isolate | Watch + Sandbox | [Launch](#4-launch), then the [sandbox guide](../sandbox/README.md) |
 | Take a GitHub ticket to a reviewed PR | All three | [Configure](#5-configure-a-project), then [run a ticket](#7-run-a-ticket) |
-| Run dispatch through conditional automerge | All three + four opt-in switches | Finish the gated path first, then read [the autonomous loop](autonomous-loop.md) |
+| Run dispatch through conditional automerge | All three | [Set up Claude Code on this host](#claude-first-local-setup-on-a-new-pc) |
 
 The installer does not offer component selection yet: it reconciles all three and you
 use only the layers you need. Selective installation is tracked in
@@ -268,22 +268,17 @@ an approved `.plans/` file and applies `Planned`; implementation or automated di
 (`cenci dispatch`) picks it up and applies the transient `Working` state. PR creation
 applies `In Review`, and merge completion applies `Implemented`.
 
+## Claude-first local setup on a new PC
+
+Install cenci, Claude Code and the project plugins, then authenticate GitHub and Claude Code. From a host checkout run `cenci autonomy setup`, choose Claude and set the maximum number of workers this repo may use. Each PC stores its own choices. Use one active runner per repository.
+
+Choose **PR-only** to have refined tickets implemented and opened for human review. **Eligible-automerge** adds gated merges for tickets explicitly granted `automerge:ok`. Run `cenci autonomy status` for the effective mode and prerequisite failures, then `cenci up` to open the runner workspace. For revocation run setup again and select **off**. [Autonomy guide](autonomous-loop.md)
+
 ## 8. Optional: remove the gates
 
 ![The guarded autonomy chain requires explicit planning, dispatch, repository policy, fleet, and per-ticket grants before conditional automerge](assets/cenci-autonomous-loop.svg)
 
-Everything above keeps you in the loop at refinement, at plan review, and at merge.
-Four opt-in switches remove those gates one at a time — up to a chain that runs
-refine → plan → implement → PR → merge → next ticket unattended. All four are off by
-default, per-repo autonomy is committed to the repo (so the repo decides), and the
-per-ticket merge grant stays a human decision.
-
-[The autonomous loop](autonomous-loop.md) has the switch table, a quick start with
-working config for both `~/.config/cenci/config.json` and the repo's
-`.cenci/config.json`, what still stops the machine, and how to read a held-merge log
-line. Treat it as an advanced opt-in while the [reliable delivery
-milestone](https://github.com/matteobortolazzo/cenci/milestone/20) closes the remaining
-correctness and authorization gaps.
+Refinement, plan review and merging have independent controls. In PR-only mode, the loop stops at an open PR. For eligible merges, review the shared policy and confirm the per-ticket grant. The guide explains each merge hold and how to resume. [Autonomy controls](autonomous-loop.md) · [Installed pilot status](claude-pilot-evidence.md)
 
 ## Selective adoption
 

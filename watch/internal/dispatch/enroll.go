@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 )
 
@@ -134,7 +137,7 @@ func EnrollRepo(path string, identity RepoIdentity, session string) (changed boo
 		return false, "", err
 	}
 
-	top, err := readRawConfig(path)
+	top, before, err := editRawConfig(path)
 	if err != nil {
 		return false, "", err
 	}
@@ -143,41 +146,53 @@ func EnrollRepo(path string, identity RepoIdentity, session string) (changed boo
 		return false, "", err
 	}
 
-	newRepos := make([]RepoConfig, len(repos))
-	copy(newRepos, repos)
-
+	entries, err := rawRepos(dispatchRaw)
+	if err != nil {
+		return false, "", err
+	}
 	found := false
-	for i, r := range newRepos {
-		if r.Repo == identity.Repo {
-			found = true
-			if r.Dir != identity.Dir {
-				newRepos[i].Dir = identity.Dir
-				changed = true
-			}
-			if session != "" && r.Session != session {
-				newRepos[i].Session = session
-				changed = true
-			}
-			effective = strings.TrimSpace(newRepos[i].Session)
-			break
+	for i, r := range repos {
+		if r.Repo != identity.Repo {
+			continue
 		}
+		found = true
+		entry := map[string]json.RawMessage{}
+		if err := json.Unmarshal(entries[i], &entry); err != nil {
+			return false, "", err
+		}
+		if r.Dir != identity.Dir {
+			entry["dir"], _ = json.Marshal(identity.Dir)
+			changed = true
+		}
+		effective = strings.TrimSpace(r.Session)
+		if session != "" && session != r.Session {
+			entry["session"], _ = json.Marshal(session)
+			effective = session
+			changed = true
+		}
+		if changed {
+			entries[i], _ = json.Marshal(entry)
+		}
+		break
 	}
 	if !found {
-		// Explicit literal, not a RepoConfig(identity) struct conversion:
-		// RepoIdentity carries no Session, and it must not gain one just to
-		// keep a conversion compiling.
-		newRepos = append(newRepos, RepoConfig{Repo: identity.Repo, Dir: identity.Dir, Session: session})
-		changed = true
+		entry := map[string]json.RawMessage{}
+		entry["repo"], _ = json.Marshal(identity.Repo)
+		entry["dir"], _ = json.Marshal(identity.Dir)
+		entry["session"], _ = json.Marshal(session)
+		raw, _ := json.Marshal(entry)
+		entries = append(entries, raw)
 		effective = session
+		changed = true
 	}
 	if !changed {
 		return false, effective, nil
 	}
 
-	if err := storeRepos(dispatchRaw, newRepos, top); err != nil {
+	if err := storeRepos(dispatchRaw, entries, top); err != nil {
 		return false, "", err
 	}
-	if err := writeRawConfig(path, top); err != nil {
+	if err := commitConfig(path, top, before, true); err != nil {
 		return false, "", err
 	}
 	return true, effective, nil
@@ -191,7 +206,7 @@ func UnenrollRepo(path string, repo string) (changed bool, err error) {
 		return false, err
 	}
 
-	top, err := readRawConfig(path)
+	top, before, err := editRawConfig(path)
 	if err != nil {
 		return false, err
 	}
@@ -200,13 +215,17 @@ func UnenrollRepo(path string, repo string) (changed bool, err error) {
 		return false, err
 	}
 
-	newRepos := make([]RepoConfig, 0, len(repos))
-	for _, r := range repos {
+	entries, err := rawRepos(dispatchRaw)
+	if err != nil {
+		return false, err
+	}
+	newRepos := entries[:0]
+	for i, r := range repos {
 		if r.Repo == repo {
 			changed = true
 			continue
 		}
-		newRepos = append(newRepos, r)
+		newRepos = append(newRepos, entries[i])
 	}
 	if !changed {
 		return false, nil
@@ -215,7 +234,7 @@ func UnenrollRepo(path string, repo string) (changed bool, err error) {
 	if err := storeRepos(dispatchRaw, newRepos, top); err != nil {
 		return false, err
 	}
-	if err := writeRawConfig(path, top); err != nil {
+	if err := commitConfig(path, top, before, true); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -274,7 +293,7 @@ func resolveConfigPath(path string) (string, error) {
 // that keys this package doesn't understand are preserved verbatim on
 // write-back. A missing file yields an empty map, not an error.
 func readRawConfig(path string) (map[string]json.RawMessage, error) {
-	data, err := os.ReadFile(path)
+	data, err := config.ReadFleet(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[string]json.RawMessage{}, nil
@@ -282,11 +301,11 @@ func readRawConfig(path string) (map[string]json.RawMessage, error) {
 		return nil, fmt.Errorf("reading config %s: %w", path, err)
 	}
 	top := map[string]json.RawMessage{}
-	if len(data) == 0 {
-		return top, nil
-	}
 	if err := json.Unmarshal(data, &top); err != nil {
 		return nil, fmt.Errorf("parsing config %s: %w", path, err)
+	}
+	if top == nil {
+		return nil, fmt.Errorf("config must be an object")
 	}
 	return top, nil
 }
@@ -302,6 +321,10 @@ func writeRawConfig(path string, top map[string]json.RawMessage) error {
 		return fmt.Errorf("marshaling config: %w", err)
 	}
 
+	// Never publish a profile that the dispatch or babysit reader will deny.
+	if len(data) > config.MaxFleetBytes {
+		return errors.New("updated config exceeds the fleet config size bound")
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("creating config dir %s: %w", dir, err)
@@ -350,7 +373,7 @@ func loadRepos(top map[string]json.RawMessage) (dispatchRaw map[string]json.RawM
 
 // storeRepos re-marshals repos into dispatchRaw["repos"] and dispatchRaw back
 // into top["dispatch"], leaving every other key in both maps untouched.
-func storeRepos(dispatchRaw map[string]json.RawMessage, repos []RepoConfig, top map[string]json.RawMessage) error {
+func storeRepos(dispatchRaw map[string]json.RawMessage, repos []json.RawMessage, top map[string]json.RawMessage) error {
 	reposRaw, err := json.Marshal(repos)
 	if err != nil {
 		return fmt.Errorf("marshaling repos: %w", err)
@@ -366,4 +389,57 @@ func storeRepos(dispatchRaw map[string]json.RawMessage, repos []RepoConfig, top 
 	}
 	top["dispatch"] = dispatchBlockRaw
 	return nil
+}
+
+func rawRepos(block map[string]json.RawMessage) ([]json.RawMessage, error) {
+	var entries []json.RawMessage
+	if raw, ok := block["repos"]; ok {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if len(entry) == 0 || entry[0] != '{' {
+				return nil, fmt.Errorf("repo entry must be an object")
+			}
+		}
+	}
+	return entries, nil
+}
+
+// editRawConfig snapshots the input for an optimistic read-modify-write.
+func editRawConfig(path string) (map[string]json.RawMessage, []byte, error) {
+	top, err := readRawConfig(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	before, err := json.Marshal(top)
+	return top, before, err
+}
+
+// All dispatch CLI writers take the same short-lived directory lock for
+// compare-and-publish. A stale writer must retry with the user's new state.
+func commitConfig(path string, top map[string]json.RawMessage, before []byte, changed bool) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	lock, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = lock.Close() }()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("config is busy; rerun the command: %w", err)
+	}
+	_, current, err := editRawConfig(path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, before) {
+		return errors.New("config changed since preview or read; rerun the command")
+	}
+	if !changed {
+		return nil
+	}
+	return writeRawConfig(path, top)
 }

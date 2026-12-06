@@ -291,7 +291,7 @@ DR_OWN_CALL='Run the resolver as its **own** Bash call'
 DR_CALL_CMD='bash "${CLAUDE_PLUGIN_ROOT}/skills/configure/scripts/resolve-delta.sh" <config-path>'
 DR_MIGRATION_INPUT='`migrationBase` is written to `${TMPDIR:-/tmp}/cenci/cenci-configure-<slug>-delta-input.json` first and removed afterwards'
 DR_ASK_RULE='Ask only the question IDs in `delta.ask` and carry every ID in `delta.carried`.'
-DR_ZERO_ASK='When `delta.ask` is empty, ask no questions and still run every generation step.'
+DR_ZERO_ASK='When `delta.ask` is empty, skip repo questions and still run every generation step.'
 DR_CARRIED_DRIVES_GENERATION='A carried answer skips only the prompt — its value still drives every generation step.'
 DR_FALLBACK='If the resolver exits non-zero, prints invalid JSON, or its JSON fails the shape check above, treat the run as `full` and tell the user why.'
 OLD_DR_FALLBACK='If the resolver exits non-zero or prints invalid JSON, treat the run as `full` and tell the user why.'
@@ -307,7 +307,7 @@ DR_SCRATCH_RM_ON_FAILURE='whether it succeeded, failed or failed the shape check
 DR_OFFERED_APPLIED_ONLY='An ID is recorded only for an answer that was applied or explicitly declined'
 DR_OFFERED_OVERLAY_FALLBACK='when the question 13/14/15 overlay falls back in step 6, that question'"'"'s ID is removed from the offered set before the ledger is stamped'
 OLD_DR_OFFERED_OVERLAY_FALLBACK='when the question 13/14 overlay falls back in step 6'
-DR_OFFERED_Q11='question 11 is recorded only after a successful `cenci dispatch enroll` or an explicit "No"'
+DR_OFFERED_Q11='Host onboarding is always machine-local'
 DR_USER_CONTEXT='Free-text user context never re-opens an answered question on a delta run; if it names one, say that `/cenci:configure --all` re-opens it.'
 DR_STACK_REOFFERS='The only re-offers a detected stack change causes are question 1 pre-filled with the detected stack, Steps 2a/2b for new monorepo projects, and questions 5/6 for servers missing from the existing maps.'
 DR_CI_CARRIED='When question 8 is carried, `ci.yml` is neither regenerated nor prompted for.'
@@ -328,8 +328,8 @@ OLD_Q10_REASK_CLAIM='without asking again this session'
 
 # Fleet Dispatch / Q11 / Q12.
 FLEET_HEADING='### Fleet Dispatch Enrollment'
-Q11_DECLINE_RECORDED='A decline of question 11 is recorded in `configureOffered`; a delta run does not re-ask it, and `--all` does.'
-Q12_REPAIR_STILL_ASKED='The `enrolled: true, session: ""` repair (question 12) is still asked on a delta run'
+Q11_DECLINE_RECORDED='Record an explicit decline through `cenci autonomy setup --decline`.'
+Q12_REPAIR_STILL_ASKED='A configured enrollment missing its session is offered repair.'
 OLD_Q11_NOT_RECORDED='A decline is not recorded anywhere'
 OLD_NEVER_REPROMPTS='Re-running `/cenci:configure` on an already-configured repo never re-prompts'
 
@@ -413,7 +413,7 @@ STEP6_CARRIED_FLAGS='For an ID in `delta.carried`, the Q9/Q9b/Q9c flag is derive
 STEP6_ASKED_FLAGS='For an ID in `delta.ask` (a key that was absent and never offered, e.g. `sandbox.dind` and `sandbox.azure` on a config that predates questions 9b/9c), and for every question on an `--all` or `full` run, the flag is the answer collected this run.'
 STEP6_EFFECTIVE_ENABLED='Generate or refresh the `.cenci/Dockerfile` (step 5e) whenever the effective `sandbox.enabled` is `true`, carried or just answered; a just-answered Yes for `--dind` or `--azure` selects its fragment in that same generation.'
 OLD_STEP6_CARRIED_FLAGS='Carried Q9/Q9b/Q9c flags are derived from the existing `sandbox.*` values, never passed as a bare `false`.'
-STEP6_LEDGER_FELL_BACK_IDS='minus any ID removed above because its overlay fell back, or because question 11'"'"'s enroll failed'
+STEP6_LEDGER_FELL_BACK_IDS='minus any ID removed above because its overlay fell back'
 DOCKERFILE_EFFECTIVE_PER_ID='An ID in `delta.carried` reads the existing config value; an ID in `delta.ask` this run'
 DOCKERFILE_EFFECTIVE_CONSUMED='so a just-answered Yes is consumed by this same generation'
 DOCKERFILE_EFFECTIVE_ENABLED='A Dockerfile is generated or refreshed whenever the effective `sandbox.enabled` is `true`, whether it was carried or just answered.'
@@ -421,7 +421,7 @@ DOCKERFILE_MARKERS_NEVER_ASK='Only an ID that is in `delta.ask` (key absent and 
 OLD_DOCKERFILE_ALL_CARRIED='on a delta run the Q9/Q9b/Q9c answers are carried, so the fragment selection'
 OLD_5E_HEADER_CARRIED='only if the carried `sandbox.enabled` is `true`'
 STEP7_REMOVED_APPLIED='and the removal overlay passed step 6'"'"'s validation and was written'
-STEP7_FINAL_REPORT_FELL_BACK='when a question 13/14/15 overlay fell back, say its answer was not applied, and either that it will be asked again on the next delta run (only when its key is absent and its ID is not already in the existing ledger) or, otherwise (an `--all` change, an ID already in the existing ledger, or a present key), to re-run `/cenci:configure --all` to apply it; when the ledger overlay fell back, say the ledger was not stamped so this run'"'"'s questions will be asked again; when question 11'"'"'s enroll failed, report the failure and that question 11 will be asked again only when `dispatchEnroll` is not already in the existing ledger, else to re-run `/cenci:configure --all`.'
+STEP7_FINAL_REPORT_FELL_BACK='when a question 13/14/15 overlay fell back, say its answer was not applied, and either that it will be asked again on the next delta run (only when its key is absent and its ID is not already in the existing ledger) or, otherwise (an `--all` change, an ID already in the existing ledger, or a present key), to re-run `/cenci:configure --all` to apply it; when the ledger overlay fell back, say the ledger was not stamped so this run'"'"'s questions will be asked again. Report any failed host setup separately.'
 OLD_STEP7_FELL_BACK_Q13_Q14='when a question 13/14 overlay fell back'
 STEP7_CARRIED_VALUES='for a carried `planning`, `automerge` or `refinement` value it also states the existing value verbatim (terminal only, never the PR body)'
 OLD_STEP7_CARRIED_VALUES='for a carried `planning` or `automerge` value it also states the existing value verbatim'
@@ -430,8 +430,8 @@ OLD_STEP7_FALLBACK_UNCONDITIONAL='say its answer was not applied and will be ask
 OLD_STEP7_Q11_UNCONDITIONAL='report the failure and that question 11 will be asked again.'
 OLD_DR_OFFERED_UNCONDITIONAL='(so the next delta run asks it again)'
 DR_OFFERED_CONDITIONAL_REASK='the next delta run asks it again only when its key is absent and its ID is not already in the existing ledger; otherwise `/cenci:configure --all` applies it'
-Q11_ENROLL_REASK_CONDITIONAL='asks question 11 again only when `dispatchEnroll` is not already in the existing ledger'
-Q11_ENROLL_FAILURE='`dispatchEnroll` is recorded only after a successful `cenci dispatch enroll` or an explicit "No — skip"'
+Q11_ENROLL_REASK_CONDITIONAL='A new machine gets the offer even with a legacy committed `dispatchEnroll` entry.'
+Q11_ENROLL_FAILURE='Never mark a failed setup configured.'
 Q13_Q14_FULL_NO_REOFFER='A `full` run caused by a resolver failure (see `### Delta Resolution` in `phases/detection-and-delta.md`) is not an `--all` run: for a present `planning`, `automerge` or `refinement` key it behaves like a delta run — report the existing value verbatim and do NOT re-offer it'
 OLD_Q13_Q14_FULL_NO_REOFFER='for a present `planning` or `automerge` key it behaves like a delta run'
 STEP7_CARRIED_HEADING='## Carried through (delta run)'
@@ -463,7 +463,7 @@ CODEX_LEDGER_SOURCE='`cenci:configure-offered-ledger` program from step 6 in `ph
 OLD_CODEX_LEDGER_SOURCE='`cenci:configure-offered-ledger` program from `SKILL.md` step 6'
 OLD_CODEX_LEDGER_STAYS_INLINE='which stays inline'
 CODEX_DOCKERFILE='refreshes a valid marker-managed `.cenci/Dockerfile` without asking, and leaves a `.cenci/Dockerfile` with no markers or malformed markers untouched and reported'
-CODEX_Q12='The Q12 dispatch session repair is still asked on a delta run'
+CODEX_Q12='Host onboarding is checked independently on a delta run.'
 CODEX_FALLBACK='If the resolver fails, it falls back to a full replay and says why'
 CODEX_PLAN_MODE='the resolver runs read-only during `/plan`; the ledger, overlay and Dockerfile writes happen only in the apply step'
 CODEX_AUTONOMY_ABSENT_ONLY_DELTA='on a delta run asks about `planning`, `automerge` and `refinement` only when absent and not already offered'
@@ -487,9 +487,9 @@ CODEX_OVERLAY_PROGRAMS='The question 13/14/15 overlays and the ledger stamp use 
 OLD_CODEX_OVERLAY_PROGRAMS='The question 13/14 overlays and the ledger stamp use the exact programs the Claude procedure keeps between its `cenci:configure-q13-switch`, `cenci:configure-q14-remove` and `cenci:configure-offered-ledger` markers'
 CODEX_CHECKPOINT_ANSWERS='the effective sandbox flags, and the question 11/13/14/15/16/17 answers and the independent fleet 18–20 choices)'
 OLD_CODEX_CHECKPOINT_ANSWERS='the effective sandbox flags, and the question 11/13/14 answers)'
-CODEX_REPORT_FELL_BACK='A fallen-back question 13/14/15 overlay or a failed `cenci dispatch enroll` is reported the same conditional way'
+CODEX_REPORT_FELL_BACK='A fallen-back question 13/14/15 overlay is reported the same conditional way'
 OLD_CODEX_REPORT_FELL_BACK='A fallen-back question 13/14 overlay or a failed `cenci dispatch enroll` is reported the same conditional way'
-CODEX_Q11_ENROLL='`dispatchEnroll` is recorded only after a successful `cenci dispatch enroll` or an explicit "No"; an enroll failure is reported and not recorded.'
+CODEX_Q11_ENROLL='A failed setup is reported and never recorded as configured.'
 CODEX_CHECKPOINT='travel in the approved-plan artifact; the apply step reads them from there and never re-derives them from the resolver'
 CODEX_REPORT_CARRIED_SUMMARY='the carried-through summary (question IDs and config key names, never values in the PR body, and saying `--all` would re-open them)'
 CODEX_REPORT_LAZYBOARDS_MISSING='the notice when question 10 is carried but `.lazyboards.yml` is missing (it is not regenerated; `--all` re-offers it)'
@@ -725,9 +725,9 @@ case_AC4_all_replay_asks_everything_and_stamps_the_full_list() {
 
   need_prog "${LEDGER_PROG}" "AC4 ledger program" || return
   stamped="$(jq_apply "${LEDGER_PROG}" "${COMPLETE_CFG}" --argjson offered "${ALL_IDS}")"
-  assert_json_eq "AC4 --all stamps the full ID list (sorted, de-duplicated)" \
+  assert_json_eq "AC4 --all preserves the historical dispatchEnroll entry alongside current repo IDs" \
     "$(jq -c '.configureOffered' <<<"${stamped:-null}" 2>/dev/null)" \
-    "$(jq -c '[.questions[].id] | unique' "${QUESTION_TABLE}")"
+    "$(jq -c '[.questions[].id, "dispatchEnroll"] | unique' "${QUESTION_TABLE}")"
 }
 
 case_AC5_resolver_output_carries_ids_and_keys_never_values() {
@@ -1204,7 +1204,7 @@ case_contract_q10_q11_board_and_fleet() {
 case_AC19_q12_repair_still_asked_on_delta() {
   [[ -n "${fleet_phase}" ]] || { fail "contract: phases/fleet-enrollment.md missing"; return; }
   assert_contains_ws "${fleet_body}" "${Q12_REPAIR_STILL_ASKED}" "AC19 Fleet Dispatch: enrolled + empty session repair is still asked on a delta run"
-  assert_contains_ws "${delta_body}" "${Q12_REPAIR_STILL_ASKED}" "AC19 Delta Resolution: Q12 repair listed as a named exception"
+  assert_contains_ws "${delta_body}" "Machine-local onboarding is checked independently on a delta run" "AC19 Delta Resolution: Q12 repair listed as a named exception"
   assert_contains_ws "${codex}" "${CODEX_Q12}" "AC19 codex.md: Q12 repair still asked on a delta run"
 }
 

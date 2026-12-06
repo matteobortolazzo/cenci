@@ -1,127 +1,17 @@
 # Fleet Enrollment and Fleet Autonomy Controls
 
-Read this file when `dispatchEnroll`, `dispatch.planRefined`, `automerge.enabled` or `planning.attended` is asked this run, and on every host run (see `SKILL.md` `### Step Map`). It holds `### Fleet Dispatch Enrollment` (questions 11 and 12) and `### Fleet Autonomy Controls` (questions 18 to 20), the user-level fleet choices.
+Read this file on every configure run (see `### Step Map` in `SKILL.md`). Handle host onboarding before the repo autonomy questions, then return for the independent fleet controls.
 
 ### Fleet Dispatch Enrollment
 
-**There is no install/opt-in gate on this section**, matching `### Board Config (lazyboards)` in `phases/lazyboards.md`. Its side effect fires immediately at
-question time; nothing here is deferred to the generation steps in `SKILL.md`.
+**Container guard (runs first).** Use `detection.inContainer`. In a sandbox print
+`host-only: run cenci autonomy setup on the host` and skip this section. Run no host config commands there.
 
-**Container guard (runs first).** Use `detection.inContainer` (already resolved by `### Scripted Detection` in `phases/detection-and-delta.md`).
-When it is `true`, this section asks nothing, runs no `cenci dispatch` command, and writes nothing anywhere
-— the sandbox mounts `/home/dev` as a per-repo named volume, so
-the container's `~/.config/cenci/config.json` is not the host file the dispatch daemon
-reads, and an in-container enroll would be a silently dead fleet config. Emit an
-informational message naming that reason and the host-side fix: "Fleet dispatch
-enrollment can't run inside the sandbox — its `~/.config/cenci/config.json` lives in
-the container's `/home/dev` volume, not the file the host dispatch daemon reads. To
-enroll, run `cenci dispatch enroll --session <name>` from the repo root on the host."
-Never claim the repo was enrolled, and never fabricate a host path for `--dir` — the
-workspace is bind-mounted at a container-local path that has no reliable host
-equivalent, so the advisory omits `--dir` entirely and lets the host-side command
-resolve its own working directory. Skip the remainder of this section
-(main-checkout resolution, status probe, questions 11/12) and continue directly to
-the next section (`### Autonomy Settings` in `phases/autonomy-settings.md`).
+On each host run execute `cenci autonomy status --json` from the checkout. The command can return a report even when a readiness probe fails. Pass a valid report to `jq -er --argjson all false -f "${CLAUDE_PLUGIN_ROOT}/skills/configure/scripts/onboarding-offer.jq"` on stdin, using `true` for `--all`. If status or the filter yields no usable decision, report the error and continue configure. An older binary needs a host update.
 
-**Main-checkout resolution (host runs only).** Run
-`git rev-parse --path-format=absolute --git-common-dir` as its own Bash call (already
-covered by the existing `Bash(git rev-parse:*)` grant) and strip the trailing `/.git` from its output to get
-`<main-checkout>`. If that call fails, log one informational line noting the
-fallback, then use the repository root the Scripted Detection step ran from.
-`<main-checkout>` must always be used below — never
-`<worktree-path>` (see `### Create Worktree` in `SKILL.md`) and never a bare default: `cenci dispatch
-enroll` defaults its directory to the current directory, which inside a configure run is
-the transient `.worktrees/configure-<slug>` checkout, not the repo.
+11. On `offer`, use `AskUserQuestion` for this machine's mode (off, PR-only, eligible automerge), client (Claude Code by default) and positive integer repo capacity, or an explicit decline. A new machine gets the offer even with a legacy committed `dispatchEnroll` entry. A configured enrollment missing its session is offered repair. Respect a recorded decline on a delta run. On `skip`, continue to the repo questions.
 
-**Main-checkout path validation (shell safety only).** If the resolved
-`<main-checkout>` value contains a single quote or a newline, log one informational
-line and skip the rest of this section — same skip-to-`### Autonomy Settings` in `phases/autonomy-settings.md`
-behavior as the container guard above — rather than emit a broken command. This
-mirrors the session-name rule in question 12 below; it is shell-safety only, not
-semantic path validation.
-
-**Status probe.** Run `cenci dispatch status --json --dir '<main-checkout>'` as its own
-Bash call (per `cenci:shell-rules`, never compounded with the resolution call above) and
-parse its stdout as JSON.
-
-- If the command exits non-zero, or its stdout is not parseable JSON, log one
-  informational line and fall through — this never blocks or aborts the configure run.
-- If the parsed object has no `session` key, the installed `cenci` binary predates
-  #933's `status --json` support. Ask nothing, run no `enroll`, and
-  advise the user to update cenci before enrolling (flow and watch version independently — see root
-  `AGENTS.md`).
-
-**Three-way branch** on the parsed object's `enrolled`/`session` fields:
-
-- `enrolled: false` → ask question 11 below when `dispatchEnroll` is in `delta.ask`
-  (always on an `--all` or `full` run); when it is carried, ask nothing and log one
-  informational line.
-- `enrolled: true, session: ""` → the repo is already enrolled but has no session yet —
-  the state lazyboards' board-driven enrollment leaves behind (see the "Fleet dispatch
-  from the board" section of `docs/orchestration.md`), so this is the common repair
-  path, not an edge case. Skip question 11 and ask only question 12. The `enrolled: true, session: ""` repair (question 12) is still asked on a delta run, whatever the ledger says: it repairs a half-enrolled state rather than re-offering a declined question, and it has no ID and is never recorded.
-- `enrolled: true, session: "<set>"` → skip both questions, log the resolved session
-  quietly, and fall through.
-
-In the session-set branch, re-running `/cenci:configure` on an already-enrolled repo never
-re-prompts and never rewrites the config. If the enrolled `dir` reported by `status --json`
-differs from the resolved `<main-checkout>`, log the mismatch as an informational line
-only — never re-enroll to correct it; the no-rewrite rule wins.
-
-Question 11 is recorded as offered (`dispatchEnroll` in `configureOffered`) only when the
-`enrolled: false` branch actually put it to the user; the container guard, the
-path-validation skip, a failed status probe, and the other two branches record nothing.
-Even then, `dispatchEnroll` is recorded only after a successful `cenci dispatch enroll`
-or an explicit "No — skip": when the answer was "Yes" and the enroll call fails, do not
-record it, report the failure (the exact error, plus that the next delta run asks question
-11 again only when `dispatchEnroll` is not already in the existing ledger — otherwise
-`/cenci:configure --all` re-offers it), and leave the rest of the run unchanged.
-
-11. **Enroll in fleet dispatch**: ask via `AskUserQuestion`: "Enroll this repo in fleet
-    dispatch? This lets `cenci dispatch` and the fleet dispatch loop pick up approved
-    plans for this repo automatically. `dispatch.*` is a user-level, fleet-wide setting
-    stored in `~/.config/cenci/config.json` — distinct from this repo's
-    `.cenci/config.json` — and the effect is immediate, not part of this PR."
-    - Options: "Yes — enroll this repo", "No — skip"
-    - On "No", write nothing to `~/.config/cenci/config.json` and leave any existing
-      block untouched. A decline of question 11 is recorded in `configureOffered`; a delta run does not re-ask it, and `--all` does. The ledger lives in this repo's `.cenci/config.json`, so the decline lands in this run's PR. There is no
-      unenroll offer here.
-
-12. **Fleet dispatch session name** (asked via `AskUserQuestion` when question 11 was
-    answered "Yes", or directly when the branch above found `enrolled: true, session:
-    ""`): "What tmux session should fleet dispatch use for this repo? Without one, this
-    repo is skipped on every dispatch pass and the daemon reports
-    `dispatch_session_unconfigured` (#927) — this is not optional." Collect the answer
-    in a single `AskUserQuestion` free-text field only: no pre-filled value and no picker
-    of running sessions. This section never guesses the session name from `$TMUX_PANE`,
-    an attached client, the current pane, running tmux sessions, or the repo/directory
-    name — guessing ambient state is the bug #927 exists to close. Reject the answer and
-    re-ask when it is empty, whitespace-only, or contains a single quote or a newline
-    (shell safety only; semantic validation of the name stays in `cenci dispatch
-    enroll`).
-
-    Once a valid session name is collected, issue a single combined write — both
-    enrollment and session in one call, never two separate writes — as its own Bash
-    call: `cenci dispatch enroll --dir '<main-checkout>' --session '<name>'`, with both
-    `<main-checkout>` and `<name>` single-quoted. A non-zero exit means nothing was
-    enrolled: do not add `dispatchEnroll` to the offered set, and report the failure.
-
-**Scope.** `dispatch.*` lives in `~/.config/cenci/config.json` (or
-`$XDG_CONFIG_HOME/cenci/config.json`) — user-level and fleet-wide, the same file
-`automerge.enabled` reads from — but `repos[].session` and each repo's enrollment
-are nonetheless per-repo entries inside that fleet-wide file. This section
-never reads, modifies, or writes ~/.config/cenci/config.json itself: every mutation goes through
-`cenci dispatch enroll`, which already owns the atomic, key-preserving write path
-(`EnrollRepo`, `watch/internal/dispatch/enroll.go`), including creating the file and its
-parent directory. The effect is immediate and user-level, so nothing lands in
-`<worktree-path>` and no dispatch key is added to this repo's `.cenci/config.json` — the only
-thing this section can contribute to the configure PR diff is the `dispatchEnroll` entry
-in the `configureOffered` ledger (step 6).
-
-**Next step.** After a successful enroll, point the user at `cenci dispatch loop on` as
-the explicit next step to start the recurring dispatch loop — that command already
-defaults its interval to `5m` when the user doesn't set one, so this section never asks
-about the dispatch loop's enable flag or interval setting itself.
+12. Summarize the selections and their host effects with `AskUserQuestion` before applying. With explicit confirmation run `cenci autonomy setup --mode <mode> --agent <agent> --capacity <n> --yes` with the selected enumerated values. Record an explicit decline through `cenci autonomy setup --decline`. If setup fails, report its applied and pending steps. Never mark a failed setup configured. Machine choices, session names, checkout paths and offer history stay out of the configure PR. Preserve any historical entries already in `configureOffered`.
 
 ### Fleet Autonomy Controls
 
@@ -162,8 +52,8 @@ Questions 18 to 20 are asked after `phases/autonomy-settings.md` (questions 13 t
 **Next step.** Report the actual results of the fleet choices above and any deferred
 host commands. The independent fleet-side verbs are:
 - `cenci dispatch plan-refined on|off|status` to let dispatch pick up unattended planning
-  once `planning.autonomy` is `lean` on `origin/main`.
+  once `planning.autonomy` is `lean` on the confirmed remote default branch.
 - `cenci automerge on|off|status` to arm the fleet-wide automerge kill switch once a
   policy block exists.
-- Switch 6 (`refinement.autonomy`) has no fleet verb: it is read from the local checkout, so there is nothing to flip fleet-wide.
+- `refinement.autonomy` is read from the local checkout and has no fleet verb.
 - See `docs/autonomous-loop.md` for the full walkthrough of the switches.

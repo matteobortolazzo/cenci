@@ -411,7 +411,7 @@ LOOP_REL="docs/autonomous-loop.md"
 LOOP_OVERRIDE_HEADING='#### The attended override'
 # #1274: the sixth switch (refinement.autonomy) now exists, so the old "not a
 # sixth switch" wording would be false; attended is an override on switch 1.
-LOOP_NOT_A_SWITCH_MARKER='This is an override on switch 1, not an independent switch: it only ever suspends switch 1, never grants it.'
+LOOP_NOT_A_SWITCH_MARKER='Attended mode can suspend lean planning on this host. Only the repository can opt in to lean planning.'
 OLD_LOOP_NOT_A_SWITCH_MARKER='This is an override, not a sixth switch: it only ever suspends switch 1, never grants it.'
 LOOP_ASKED_MARKER='a clarifying question is asked directly instead of being posted to the ticket — no `Input Needed` label, no `awaiting-input` draft, and no waiting for the next dispatch pass'
 LOOP_APPROVAL_HUMAN_MARKER='a plan with no escalations is **not** self-approved: it is saved, the session stops for you to read it, and its front matter records `approval: pending-human`, not `approval: lean`'

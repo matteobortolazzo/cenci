@@ -22,7 +22,7 @@ func SetLoopEnabled(path string, enabled bool) error {
 		return err
 	}
 
-	top, err := readRawConfig(path)
+	top, before, err := editRawConfig(path)
 	if err != nil {
 		return err
 	}
@@ -56,7 +56,7 @@ func SetLoopEnabled(path string, enabled bool) error {
 	}
 	top["dispatch"] = dispatchBlockRaw
 
-	return writeRawConfig(path, top)
+	return commitConfig(path, top, before, true)
 }
 
 // ResolveDispatchState reports the embedded fleet dispatch loop's current

@@ -1,0 +1,275 @@
+// Package readiness inspects the local runner without enrolling it or starting work.
+package readiness
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
+)
+
+type Policy = dispatch.ReadinessPolicy
+
+func ReadPolicy(id dispatch.RepoIdentity) Policy { return dispatch.InspectDefaultPolicy(id) }
+
+type Check struct {
+	Name   string `json:"name"`
+	State  string `json:"state"`
+	Source string `json:"source"`
+	Detail string `json:"detail"`
+}
+
+type Report struct {
+	Repo       string  `json:"repo"`
+	Dir        string  `json:"dir"`
+	Enrolled   bool    `json:"enrolled"`
+	Session    string  `json:"session"`
+	Onboarding string  `json:"onboarding"`
+	Agent      string  `json:"agent"`
+	LocalMode  string  `json:"localMode"`
+	ModeSource string  `json:"modeSource"`
+	Mode       string  `json:"mode"`
+	Checks     []Check `json:"checks"`
+	ProbeError bool    `json:"probeError"`
+	hold       string
+}
+
+func (r *Report) check(name, state, source, detail string, blocking, probeError bool) {
+	r.Checks = append(r.Checks, Check{Name: name, State: state, Source: source, Detail: detail})
+	if blocking && r.hold == "" {
+		r.hold = detail
+	}
+	r.ProbeError = r.ProbeError || probeError
+}
+
+func (r *Report) finish(merge, fleet bool) {
+	switch {
+	case r.hold != "":
+		r.Mode = "not ready (" + r.hold + ")"
+	case (r.LocalMode == "eligible-automerge" || r.LocalMode == "legacy") && merge && fleet:
+		r.Mode = "eligible-automerge"
+	default:
+		r.Mode = "PR-only"
+	}
+}
+
+func Resolve(configPath string, id dispatch.RepoIdentity) Report {
+	return resolve(configPath, id, false)
+}
+
+// Summary stops after a conclusive local hold so starting a disabled repository never waits for GitHub.
+func Summary(configPath string, id dispatch.RepoIdentity) Report {
+	return resolve(configPath, id, true)
+}
+
+func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
+	r := Report{Repo: id.Repo, Dir: id.Dir}
+	cfg, err := dispatch.LoadConfig(configPath)
+	if err != nil {
+		r.check("config", "failed", "user config", "config unreadable", false, true)
+		r.check("fleet automerge", "failed", "user config", "fleet automerge state unreadable", true, true)
+		r.finish(false, false)
+		return r
+	}
+	index := dispatch.PassModes(cfg)
+	for _, entry := range cfg.Repos {
+		if strings.EqualFold(entry.Repo, id.Repo) {
+			r.Enrolled = true
+			id.Dir = entry.Dir
+			r.Dir = entry.Dir
+			r.Session = entry.Session
+		}
+	}
+	mode := index.For(id.Repo)
+	r.LocalMode = mode.Mode
+	r.Agent = mode.Agent
+	if r.Agent == "" {
+		r.Agent = cfg.DefaultAgent
+	}
+	r.ModeSource = "dispatch.repos[].mode"
+	if mode.Mode == "legacy" {
+		r.ModeSource = "legacy (no local mode)"
+	}
+	switch {
+	case !r.Enrolled:
+		r.check("enrollment", "failed", "dispatch.repos", "repo not enrolled", true, false)
+	case mode.Invalid != "":
+		r.check("local mode", "failed", r.ModeSource, mode.Invalid, true, false)
+	case mode.Mode == "off":
+		r.check("local mode", "configured", r.ModeSource, "local mode off", true, false)
+	default:
+		r.check("local mode", "configured", r.ModeSource, mode.Mode, false, false)
+	}
+	if r.Enrolled {
+		r.check("enrollment", "configured", "dispatch.repos", id.Repo, false, false)
+	}
+	if summary && r.hold != "" {
+		r.finish(false, false)
+		return r
+	}
+	offer, err := dispatch.Onboarding(configPath, id.Repo)
+	if err != nil {
+		r.check("onboarding", "unverified", "onboarding", "offer record unreadable", true, true)
+	} else {
+		r.Onboarding = offer
+		detail := offer
+		if detail == "" {
+			detail = "not offered"
+		}
+		r.check("onboarding", "configured", "onboarding", detail, false, false)
+	}
+	fleet, err := dispatch.QueryAutomergeEnabled("")
+	if err != nil {
+		r.check("fleet automerge", "failed", "automerge.enabled", "fleet automerge state unreadable", true, true)
+	} else if fleet {
+		r.check("fleet automerge", "configured", "automerge.enabled", "on", false, false)
+	} else {
+		r.check("fleet automerge", "configured", "automerge.enabled", "fleet automerge off", false, false)
+	}
+	auth, authErr := authStatus()
+	switch {
+	case authErr != nil:
+		r.check("authentication", "failed", "gh auth status", "gh auth probe failed", true, true)
+	case !auth:
+		r.check("authentication", "failed", "gh auth status", "gh auth", true, false)
+	default:
+		r.check("authentication", "ready", "gh auth status", "authenticated", false, false)
+	}
+	var policy Policy
+	if auth {
+		policy = ReadPolicy(id)
+		detail, err := workingHold(id)
+		if err != nil {
+			r.check("runner", "unverified", "GitHub Working / local pipeline", err.Error(), true, true)
+		} else if detail != "" {
+			r.check("runner", "failed", "GitHub Working / local pipeline", detail, true, false)
+		} else {
+			r.check("runner", "ready", "GitHub Working / local pipeline", "no foreign runner detected", false, false)
+		}
+	} else {
+		policy.Error = "gh authentication required"
+		r.check("runner", "unverified", "GitHub Working / local pipeline", policy.Error, true, false)
+	}
+	if policy.Error != "" {
+		r.check("base sync", "unverified", "remote default / local tracking ref", policy.Error, true, auth)
+	} else if policy.BaseIssue != "" {
+		r.check("base sync", "failed", "remote default / local tracking ref", policy.BaseIssue, true, false)
+	} else {
+		r.check("base sync", "ready", "remote default / local tracking ref", "default branch confirmed", false, false)
+	}
+	if policy.Error != "" {
+		r.check("committed policy", "unverified", "confirmed default branch", policy.Error, true, false)
+	} else if !policy.Lean {
+		r.check("committed policy", "failed", "confirmed default branch", "planning.autonomy is not lean", true, false)
+	} else {
+		r.check("committed policy", "ready", "confirmed default branch", "planning.autonomy is lean", false, false)
+	}
+	if policy.Merge {
+		r.check("merge policy", "configured", "confirmed default branch", "per-ticket automerge:ok and PR-specific CI, feedback and policy checks required", false, false)
+	} else {
+		r.check("merge policy", "unverified", "confirmed default branch", "policy not on default branch", false, false)
+	}
+	r.sessionStatus()
+	r.runtimeStatus(id)
+	snap, snapshotErr := worktreeclean.ReadSnapshotWithin(watch.DefaultSocketPath(), probeTimeout)
+	var loop watch.DispatchState
+	if snap != nil && snap.Dispatch != nil {
+		loop = *snap.Dispatch
+	}
+	switch {
+	case snapshotErr != nil && !errors.Is(snapshotErr, watch.ErrDaemonUnreachable):
+		r.check("supervisor", "failed", "daemon socket", "daemon snapshot unreadable", true, true)
+	case snap == nil || !loop.DaemonRunning:
+		r.check("supervisor", "failed", "daemon socket", "daemon unavailable", true, false)
+	default:
+		if err := CheckDaemonSupport(snap); err != nil {
+			r.check("supervisor", "unsupported", "daemon socket", err.Error(), true, false)
+		} else if err := babysit.CheckLocalModeSupport(id.Repo); err != nil {
+			r.check("supervisor", "unverified", "active babysit supervisors", err.Error(), true, true)
+		} else {
+			r.check("supervisor", "ready", "daemon and active babysit supervisors", "local modes supported", false, false)
+		}
+	}
+
+	switch {
+	case !cfg.PlanRefined:
+		r.check("dispatch pickup", "configured", "dispatch.planRefined", "fleet planning off", true, false)
+	case cfg.PlanningAttended:
+		r.check("dispatch pickup", "configured", "planning.attended", "attended planning enabled", true, false)
+	default:
+		r.check("dispatch pickup", "configured", "dispatch.planRefined", "refined pickup on", false, false)
+	}
+	if !loop.Enabled || !cfg.LoopEnabled || cfg.DaemonInterval <= 0 {
+		r.check("dispatch loop", "failed", "daemon / dispatch.loopEnabled", "dispatch loop disabled", true, false)
+	} else {
+		r.check("dispatch loop", "configured", "daemon / dispatch.loopEnabled", "loop enabled", false, false)
+	}
+	r.capacityStatus(cfg, summary)
+	r.finish(policy.Merge, fleet)
+	return r
+}
+
+func (r *Report) sessionStatus() {
+	source := "cenci tmux socket"
+	resolve := tmux.CenciSocketPath
+	if r.LocalMode == localmode.Legacy {
+		source = "dispatch tmux socket"
+		resolve = tmux.ResolveSocket
+	}
+	if strings.TrimSpace(r.Session) == "" {
+		r.check("session", "failed", source, "session unconfigured", true, false)
+		return
+	}
+	socket, err := resolve()
+	if err != nil {
+		r.check("session", "failed", source, "socket unavailable", true, true)
+		return
+	}
+	present, err := (&tmux.ExecClient{}).HasSession(socket, r.Session)
+	switch {
+	case err != nil:
+		r.check("session", "failed", source, "session probe failed", true, true)
+	case !present:
+		r.check("session", "failed", source, "session "+r.Session+" not found", true, false)
+	default:
+		r.check("session", "ready", source, r.Session, false, false)
+	}
+}
+
+func (r *Report) capacityStatus(cfg dispatch.Config, summary bool) {
+	if summary {
+		limit, reason := dispatch.RepoSlotLimit(cfg, r.Repo)
+		if reason != "" {
+			r.check("worker admission", "unverified", "shared branch-writer ledger", reason, true, true)
+		} else if limit == 0 {
+			r.check("worker admission", "configured", "shared branch-writer ledger", "capacity is zero", true, false)
+		}
+		return
+	}
+
+	st := dispatch.ReadCapacityStatus(cfg)
+	if st.Err != "" {
+		r.check("capacity", "unverified", "worker admission ledger / daemon", st.Err, true, true)
+		r.check("worker admission", "unverified", "shared branch-writer ledger", st.Err, true, true)
+		return
+	}
+	used, limit := st.Used, st.Total
+	for _, c := range st.Repos {
+		if strings.EqualFold(c.Repo, r.Repo) {
+			used, limit = c.Used, c.Cap
+			break
+		}
+	}
+	r.check("capacity", "configured", "worker admission ledger / daemon", fmt.Sprintf("%d/%d slots", used, limit), false, false)
+	if limit == 0 {
+		r.check("worker admission", "configured", "shared branch-writer ledger", "capacity is zero", true, false)
+	} else {
+		r.check("worker admission", "ready", "shared branch-writer ledger", "serialized branch writers", false, false)
+	}
+}

@@ -59,6 +59,9 @@ type Options struct {
 	TmuxSocket string
 }
 type State struct {
+	// Published by the running supervisor after it owns the lock. A detached
+	// parent's arming record does not attest to its child's capabilities.
+	LocalModeSupport    bool   `json:"localModeSupport,omitempty"`
 	SchemaVersion       int    `json:"schemaVersion"`
 	PR                  string `json:"pr"`
 	Repo                string `json:"repo"`
@@ -652,6 +655,7 @@ func Run(o Options) error {
 		s.SchemaVersion = stateSchemaVersion
 		s.Repo = repo
 		s.Agent = o.Agent
+		s.LocalModeSupport = false
 		s.Status = "arming"
 		s.PID = 0
 		if ghErr == nil {
@@ -767,6 +771,7 @@ func Run(o Options) error {
 	deriveLegacyCIPause(&s)
 	s.PR = o.PR
 	s.SchemaVersion = stateSchemaVersion
+	s.LocalModeSupport = true
 	s.Repo = repo
 	s.Agent = o.Agent
 	s.IntervalSeconds = int64(o.Interval.Seconds())
@@ -933,6 +938,16 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 		// zero-checks or read-failure observation started, so a later gap
 		// starts its own fresh window (#924).
 		clearChecksClock(s)
+	}
+	// Keep observing open PRs while local work is disabled. Preserve the
+	// outstanding worker, attempt and feedback records for the next enabled
+	// tick; no repair, attention window, branch update or merge may start.
+	if hold := supervisorPolicy(s.Repo).WorkHold(); hold != "" {
+		recordHold(s, hold, "", "")
+		dropCapacityWait(s)
+		s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, ledgerHeld, ledgerKnown)
+		s.CurrentDelaySeconds = s.IntervalSeconds
+		return false, time.Duration(s.CurrentDelaySeconds) * time.Second, nil
 	}
 	actionable := s.CIStatus == ciStatusPending || (s.CIStatus == ciStatusFailing && s.RepairPending)
 	// #1457: branch-writer liveness comes from one pane inventory per tick,
@@ -1904,6 +1919,13 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 	agent := s.Agent
 	if workflow == "merge-repair" {
 		agent = "claude"
+	}
+	policy := supervisorPolicy(s.Repo)
+	if hold := policy.WorkHold(); hold != "" {
+		return false, fmt.Errorf("launch %s held: %s", workflow, hold)
+	}
+	if policy.Agent != "" {
+		agent = policy.Agent
 	}
 	args := []string{"run", workflow, arg, "--agent", agent, "--session", s.LaunchSession}
 	if s.LaunchSocket != "" {

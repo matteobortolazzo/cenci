@@ -5,19 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"strings"
-	"syscall"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 )
 
 // DefaultMachineCap is the machine worker limit when the config file or its
 // dispatch.concurrencyCap key is absent. It must equal the default of the
 // dispatch package's DefaultConfig.
 const DefaultMachineCap = 3
-
-// maxConfigBytes bounds the fleet config read; a larger file is unreadable.
-const maxConfigBytes = 1 << 20
 
 // repoCapKey names the per-repo cap in every error about it.
 const repoCapKey = "dispatch.repos[].concurrencyCap"
@@ -112,7 +109,7 @@ func LoadLimits(path string) (Limits, error) {
 	if path == "" {
 		return Limits{}, errors.New("the config path is unresolved")
 	}
-	data, err := readConfig(path)
+	data, err := config.ReadFleet(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return limits, nil
 	}
@@ -143,30 +140,4 @@ func LoadLimits(path string) (Limits, error) {
 		limits.Repos[strings.ToLower(r.Repo)] = *c
 	}
 	return limits, nil
-}
-
-// readConfig reads a regular file of at most maxConfigBytes. A symlink is
-// followed (config files are often linked from a dotfiles repo), but the open
-// handle is checked, so a FIFO or device cannot block or exhaust memory.
-func readConfig(path string) ([]byte, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, os.ErrNotExist
-	}
-	if err != nil {
-		return nil, errors.New("the config file cannot be opened")
-	}
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		return nil, errors.New("the config file is not a regular file")
-	}
-	buf, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
-	if err != nil {
-		return nil, errors.New("the config file cannot be read")
-	}
-	if len(buf) > maxConfigBytes {
-		return nil, errors.New("the config file is over the size bound")
-	}
-	return buf, nil
 }

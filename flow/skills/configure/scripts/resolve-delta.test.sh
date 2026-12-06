@@ -36,11 +36,11 @@ SCRATCH="$(mktemp -d)" || { echo "mktemp failed" >&2; exit 1; }
 [[ -n "${SCRATCH}" && -d "${SCRATCH}" ]] || { echo "mktemp returned an unusable path" >&2; exit 1; }
 trap 'rm -rf "${SCRATCH}"' EXIT
 
-# The 23 question IDs, in configure-question order. They are persisted in
+# The 22 question IDs, in configure-question order. They are persisted in
 # users' configureOffered ledgers, so this list is a stable contract.
-ALL_IDS='["stack","isMonorepo","branchPattern","mcpServers","uiConventions","playwrightCli","lspServers","autoCompactDisabled","pinSubagents200K","cicd","sandbox.enabled","sandbox.dind","sandbox.azure","lazyboards","dispatchEnroll","planning","automerge","refinement","refinement.confirmBeforeApply","refinement.automerge","dispatch.planRefined","automerge.enabled","planning.attended"]'
-CONDITIONAL_IDS='["uiConventions","playwrightCli","lspServers","lazyboards","dispatchEnroll","dispatch.planRefined","automerge.enabled","planning.attended"]'
-KEYLESS_IDS='["uiConventions","dispatchEnroll","dispatch.planRefined","automerge.enabled","planning.attended"]'
+ALL_IDS='["stack","isMonorepo","branchPattern","mcpServers","uiConventions","playwrightCli","lspServers","autoCompactDisabled","pinSubagents200K","cicd","sandbox.enabled","sandbox.dind","sandbox.azure","lazyboards","planning","automerge","refinement","refinement.confirmBeforeApply","refinement.automerge","dispatch.planRefined","automerge.enabled","planning.attended"]'
+CONDITIONAL_IDS='["uiConventions","playwrightCli","lspServers","lazyboards","dispatch.planRefined","automerge.enabled","planning.attended"]'
+KEYLESS_IDS='["uiConventions","dispatch.planRefined","automerge.enabled","planning.attended"]'
 
 # A fully answered config: every unconditional key present (several with
 # falsy values on purpose: false, {} and "" must count as present), and every
@@ -117,7 +117,7 @@ make_copy() {
 # =====================================================================
 tj() { jq -c "$1" "${TABLE}" 2>/dev/null; }
 
-assert_eq "$(tj '[.questions[].id]')" "${ALL_IDS}" "table: the 23 IDs in configure-question order"
+assert_eq "$(tj '[.questions[].id]')" "${ALL_IDS}" "table: the 22 IDs in configure-question order"
 assert_eq "$(tj 'type')" '"object"' "table: top level is an object"
 assert_eq "$(tj '(.description | type)')" '"string"' "table: carries a description string"
 assert_eq "$(tj '[.questions[] | (.conditional | type)] | unique')" '["boolean"]' "table: every conditional flag is a boolean"
@@ -155,7 +155,7 @@ assert_eq "${CODE}" "0" "10b exit"
 assert_eq "$(jv '.ask')" '["planning"]' "10b exactly the missing key's question"
 assert_eq "$(jv '.missingKeys')" '["planning"]' "10b the missing key is named"
 assert_eq "$(jv '.conditional')" '[]' "10b planning is not conditional"
-assert_eq "$(jv '.carried | length')" "22" "10b the other 22 rows are carried"
+assert_eq "$(jv '.carried | length')" "21" "10b the other 21 rows are carried"
 assert_eq "$(jv '.carried | index("planning")')" 'null' "10b planning is not carried"
 
 # --- 10c: missing key whose ID is in the ledger -> zero questions -----
@@ -189,7 +189,7 @@ assert_eq "${CODE}" "0" "10f exit"
 assert_eq "$(jv '.ask')" '["refinement"]' "10f an absent refinement key asks exactly the refinement question"
 assert_eq "$(jv '.missingKeys')" '["refinement"]' "10f the missing refinement key is named"
 assert_eq "$(jv '.conditional')" '[]' "10f refinement is not conditional"
-assert_eq "$(jv '.carried | length')" "22" "10f the other 22 rows are carried"
+assert_eq "$(jv '.carried | length')" "21" "10f the other 21 rows are carried"
 assert_eq "$(jv '.carried | index("refinement")')" 'null' "10f refinement is not carried"
 
 # ledgered (declined) -> carried, never asked again
@@ -218,7 +218,7 @@ assert_eq "$(jv '.missingKeys | index("refinement")')" 'null' "10f --all does no
 # refinement sits after automerge in the table (stable question order)
 assert_eq "$(tj '[.questions[] | select(.id == "refinement")] | map(.keys == ["refinement"] and .conditional == false and (has("projectsAware") | not))')" '[true]' \
   "10f table: one refinement row, keys == [refinement], unconditional, not projectsAware"
-assert_eq "$(tj '.questions[17].id')" '"refinement"' "10f table: refinement retains its stable row after automerge"
+assert_eq "$(tj '([.questions[].id] | index("automerge")) as $i | .questions[$i + 1].id')" '"refinement"' "10f table: refinement retains its stable row after automerge"
 
 # --- 10e: automerge only under projects[] counts as present -----------
 CFG="$(write_cfg automerge-in-projects "$(printf '%s' "${COMPLETE}" | jq 'del(.automerge) | .projects = [{"slug":"a","automerge":{"enabled":true}}]')")"
@@ -273,7 +273,7 @@ assert_eq "${CODE}" "0" "AC11 exit"
 assert_eq "$(jv '.carried')" '["stack","branchPattern","autoCompactDisabled","cicd","sandbox.dind","planning"]' \
   "AC11 every present key (falsy ones included) is carried, in table order"
 assert_eq "$(jv '.ask | (unique | length) == length')" 'true' "AC11 no duplicate question IDs"
-assert_eq "$(jv '.ask | length')" "17" "AC11 the other 17 rows are asked"
+assert_eq "$(jv '.ask | length')" "16" "AC11 the other 16 rows are asked"
 assert_eq "$(jv '[.ask[], .carried[]] | sort')" "$(printf '%s' "${ALL_IDS}" | jq -c 'sort')" \
   "AC11 ask and carried partition the table"
 assert_eq "$(jv '.ask | index("sandbox.enabled") != null and index("sandbox.azure") != null')" 'true' \
@@ -285,8 +285,8 @@ assert_eq "$(jv '[.ask[] | select(. == "isMonorepo" or . == "mcpServers" or . ==
   "AC11 every absent unconditional question is asked"
 assert_eq "$(jv '["isMonorepo","mcpServers","pinSubagents200K","sandbox.enabled","sandbox.azure","automerge","refinement"] - .missingKeys')" '[]' \
   "AC11 every absent unconditional key is reported missing"
-assert_eq "$(jv '.ask | index("uiConventions") != null and index("dispatchEnroll") != null')" 'true' \
-  "AC11 keyless questions are asked until they enter the ledger"
+assert_eq "$(jv '.ask | index("uiConventions") != null and index("dispatchEnroll") == null')" 'true' \
+  "AC11 repo keyless questions are asked and host onboarding stays outside this resolver"
 assert_eq "$(jv '[.missingKeys[] | select(. == "uiConventions" or . == "dispatchEnroll")]')" '[]' \
   "AC11 keyless questions contribute no missing key"
 assert_eq "$(jv '.missingKeys | (unique | length) == length')" 'true' "AC11 no duplicate missing keys"
