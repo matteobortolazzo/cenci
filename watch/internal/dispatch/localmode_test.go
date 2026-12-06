@@ -191,3 +191,48 @@ func TestRevokedModeAfterDispatchCollectionPreventsAdmissionAndClaim(t *testing.
 		t.Fatalf("err=%v decisions=%+v edits=%v", err, decisions, mut.labelEdits)
 	}
 }
+
+func TestEligibleLocalModeStillRequiresIndependentGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name, policy string
+		grant        bool
+		launch, hold string
+	}{
+		{"no committed lean planning", `{"planning":{"autonomy":"interactive"}}`, true, "dispatch", reasonAutonomyInteractive},
+		{"no committed merge policy", `{"planning":{"autonomy":"lean"}}`, true, "babysit", "automerge policy absent"},
+		{"no per-ticket grant", chainRepoConfigLean, false, "babysit", "ticket lacks automerge:ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newCrossWorld(t, 3)
+			if tc.policy != chainRepoConfigLean {
+				w.h.commitAndPushConfig(tc.policy)
+			}
+			labels := []string{"In Review"}
+			if tc.grant {
+				labels = append(labels, "automerge:ok")
+			}
+			w.h.seedIssue(101, "PR ticket", "", labels, []string{"octocat"})
+			w.h.seedChecks(crossProcessPR, ghCheck{Bucket: "pass", Name: "build", State: "SUCCESS"})
+			plan, err := PreviewSetup(w.fleet, SetupChoices{Identity: RepoIdentity{Repo: w.h.repo, Dir: w.h.local}, Mode: "eligible-automerge", Agent: "claude", Capacity: 3, Session: chainFakeTmuxSession, PlanRefined: true, Automerge: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := plan.Apply(); err != nil {
+				t.Fatal(err)
+			}
+			var output string
+			if tc.launch == "dispatch" {
+				output = w.dispatchProc(t, w.fleet).wait(t)
+			} else {
+				output = w.babysitProc(t).wait(t)
+			}
+			if !strings.Contains(output, tc.hold) {
+				t.Fatalf("expected %q in %s", tc.hold, output)
+			}
+			dispatched, repairs := w.launched(t)
+			if len(dispatched) != 0 || len(repairs) != 0 || w.h.world().PRs[crossProcessPR].State == "MERGED" {
+				t.Fatalf("unexpected launch or merge; dispatched=%v repairs=%v", dispatched, repairs)
+			}
+		})
+	}
+}
