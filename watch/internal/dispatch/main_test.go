@@ -61,7 +61,14 @@ var testBinaryPath = os.Args[0]
 // processes of a cross-process test and must reach the ledger, the limits and the
 // tmux inventory through the environment its parent set, exactly like a real
 // process, so none of those seams is installed there.
+//
+// #1622: the pre-merge recheck of a babysit tick settles the check set over
+// several `gh pr checks` reads a wait apart. The chain tests reach babysit.Run,
+// and so does the helper child below, so the one-read, zero-wait override is
+// installed first, before the helper branches, and a child that skips the
+// restore exits anyway.
 func TestMain(m *testing.M) {
+	restoreCheckSettle := babysit.SetCheckSettleForTest(1, 0)
 	containerSessionProbeFn = func() (int, error) { return 0, nil }
 	memoryProbeFn = func([]RepoConfig, io.Writer) map[string]RepoMemory { return map[string]RepoMemory{} }
 	oomProbeFn = func([]Ticket, []RepoConfig, io.Writer) oomProbeResult { return oomProbeResult{} }
@@ -101,6 +108,7 @@ func TestMain(m *testing.M) {
 	defaultFleetConfigPathFn = func() string { return filepath.Join(stateDir, "no-config.json") }
 
 	code := m.Run()
+	restoreCheckSettle()
 	_ = os.RemoveAll(stateDir)
 	os.Exit(code)
 }

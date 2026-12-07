@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -62,6 +63,43 @@ func fetchChecks(pr, repo string) ([]check, error) {
 		return nil, nil
 	}
 	return nil, wrapped
+}
+
+// checkNameDiff compares the check-name multisets of two consecutive reads and
+// returns the names next gained (added) and lost (removed), each sorted.
+// Duplicates count (#1622): a second workflow that reuses a job name turns one
+// "build" into two, which is an added "build", not an unchanged set. Order and
+// buckets are ignored: only the names decide whether the set changed.
+func checkNameDiff(prev, next []check) (added, removed []string) {
+	p, n := sortedCheckNames(prev), sortedCheckNames(next)
+	i, j := 0, 0
+	for i < len(p) && j < len(n) {
+		switch c := strings.Compare(p[i], n[j]); {
+		case c == 0:
+			i++
+			j++
+		case c < 0:
+			removed = append(removed, p[i])
+			i++
+		default:
+			added = append(added, n[j])
+			j++
+		}
+	}
+	removed = append(removed, p[i:]...)
+	added = append(added, n[j:]...)
+	return added, removed
+}
+
+// sortedCheckNames returns the names of checks in ascending order, one entry
+// per check.
+func sortedCheckNames(checks []check) []string {
+	names := make([]string, len(checks))
+	for i, c := range checks {
+		names[i] = c.Name
+	}
+	slices.Sort(names)
+	return names
 }
 
 // bucketTally is a closed-set-enum tally of a check slice's buckets (#1129):

@@ -2899,7 +2899,21 @@ empty state: the stop is refused with a fixed reason and the file is kept.
   `pending`, `cancel`, an empty bucket string (malformed), and any
   future/unrecognized bucket value each still hold under their own distinct
   reason rather than being folded into a generic "not green"; an all-`skipping`
-  set with zero `pass` holds too, under its own distinct reason.
+  set with zero `pass` holds too, under its own distinct reason. The check set
+  must also have settled (#1622): the pre-merge recheck reads `gh pr checks` 3
+  times (`checkSettleReads`), 20 seconds apart (`checkSettleInterval`) — about 40
+  seconds, below the 1-minute minimum tick interval — and the last read is the one
+  evaluated. If the sorted check names differ between consecutive reads (order
+  is ignored, a duplicated name counts, a bucket moving from `pending` to `pass`
+  alone is not a change), the merge holds under `CI check set changed while
+  settling`, naming the read and the added and removed checks, and retries on the
+  next tick. It is evaluated before the bucket check, so a changed set with a
+  `pending` check still reports the settle reason. A failed settle read holds under
+  `CI checks unreadable`. This matters on repositories that cannot mark status
+  checks as required, where GitHub gives no backstop; a check that registers more
+  than about 40 seconds after the first read is still missed. The merge-queue
+  probe's head commit is also compared with the head the recheck read, and a
+  non-empty mismatch holds under `PR head commit changed since evaluation`.
 - Comment and review detection reads are fully paginated, with an explicit
   completeness signal — pagination stopping short (page cap hit, mid-read
   failure) never gets silently treated as a complete read. Detection still

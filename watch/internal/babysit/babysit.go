@@ -467,10 +467,12 @@ const maxReviewLaunchKeys = 40
 // with: the receipt's created_at must be strictly later than this.
 var launchClock = func() time.Time { return time.Now().UTC() }
 
-// sleep is a test seam over time.Sleep for Run's poll and retry waits, mirroring
-// the command/processOwned/startSupervisor seams (a var pointing at a default
-// func, restorable via t.Cleanup), so multi-tick Run fixtures finish instantly
-// and can record every wait.
+// sleep is a test seam over time.Sleep for Run's poll and retry waits, and for
+// the pre-merge recheck's settle waits (#1622: settleChecks sleeps
+// checkSettleInterval between its reads), mirroring the
+// command/processOwned/startSupervisor seams (a var pointing at a default func,
+// restorable via t.Cleanup), so multi-tick Run fixtures finish instantly and can
+// record every wait.
 var sleep = time.Sleep
 
 // deriveLegacyCIPause marks a state file written before CIRepairPaused and

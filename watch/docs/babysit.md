@@ -406,6 +406,23 @@ feedback state, repo policy and the per-ticket grant on the new head: a change i
 the merge under that gate's own reason. No command in this path pushes with force, resets,
 stashes or discards.
 
+**The check set must settle before the merge (#1622).** On a repository that cannot mark status
+checks as required, GitHub gives no backstop when later jobs have not registered yet (a first job
+that fans out through `needs:`, or a second workflow that registers a few seconds after the first
+finishes). So `recheckAutomergeInputs` reads `gh pr checks` `checkSettleReads` times (3), separated
+by `checkSettleInterval` (20s, through the `sleep` seam), about 40s in all and below the 1-minute
+minimum tick interval; the last read is the check list the recheck evaluates. The sorted multiset of
+check names must be identical on every read (order is ignored, a duplicated name counts). A
+difference holds the merge under `CI check set changed while settling`, a `ci`-stage hold with no
+failure class that retries on the next tick; its detail names the read and the added and removed
+checks. The verdict is evaluated before the bucket classifier, so a changed set that also has a
+`pending` check reports the settle reason, while a `pending` to `pass` move on unchanged names is not
+a change. A failed settle read holds under `CI checks unreadable`. The settle window is pinned to the
+head the recheck's `gh pr view` reported: the merge-queue probe runs after the settle reads, and its
+`headRefOid`, when non-empty and different, holds under `PR head commit changed since evaluation`
+(an empty one does not hold on its own; `--match-head-commit` still pins the merge). The window is
+bounded: a check that registers more than about 40s after the first read is still missed.
+
 ## PR discussion, the review worker and receipts (#1472)
 
 Ordinary PR discussion is a fourth feedback source, read next to inline comments and

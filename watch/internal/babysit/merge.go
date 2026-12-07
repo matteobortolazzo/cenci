@@ -30,18 +30,21 @@ type graphQLQueueResponse struct {
 }
 
 // mergeQueueQuery also fetches headRefOid alongside the two merge-queue
-// fields, but that field is not currently consumed for the pre-merge
-// head-SHA re-check (Decision 9): recheckAutomergeInputs discards it and
-// instead sources the freshest head SHA from its own `gh pr view` re-fetch
-// (merge.go's own prView.HeadRefOID), so a push landing between the first
-// evaluation and this point is still caught before `gh pr merge` is ever
-// attempted.
+// fields. recheckAutomergeInputs keeps it as automergeInputs.QueueHeadRefOID
+// (#1622): its freshest head SHA for the pre-merge head-SHA re-check
+// (Decision 9) still comes from its own `gh pr view` re-fetch
+// (prView.HeadRefOID), and runAutomerge compares the two, so a push landing
+// between that view and this probe -- after the settle reads -- is caught
+// before `gh pr merge` is ever attempted.
 const mergeQueueQuery = `query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){isInMergeQueue isMergeQueueEnabled headRefOid}}}`
 
 // recheckAutomergeInputs re-fetches every input the pre-merge re-evaluation
 // (Decision 9, #854) requires, immediately before runAutomerge ever issues
 // `gh pr merge` on a first-pass Merge==true verdict: PR view (head SHA,
-// mergeable, changed files), checks, closing-issue labels, base-ref policy,
+// mergeable, changed files), checks (#1622: read checkSettleReads times,
+// checkSettleInterval apart through the sleep seam, the last read being the
+// one evaluated and the verdict on whether the name multiset stayed the same
+// recorded in CheckSettle), closing-issue labels, base-ref policy,
 // default branch (#870: read before the policy, which is read only for a base
 // equal to it; the pin, base and fork-state checks run on this fresh view, and
 // a grant hold skips the label fetch), paginated comments/reviews (feeding a
@@ -50,9 +53,10 @@ const mergeQueueQuery = `query($owner:String!,$name:String!,$number:Int!){reposi
 // (#885: this pass rereads authoritative GraphQL thread/review state fresh,
 // it never carries the first pass's already-computed FeedbackHold/
 // FeedbackDetail forward, since a thread or review can be reopened strictly
-// between the two passes), merge-queue state, and -- as its final step, the
-// smallest possible window before `gh pr merge` is ever issued -- a fresh
-// re-read of the fleet automerge.enabled kill switch via loadFleetSwitch
+// between the two passes), merge-queue state (#1622: its head commit is kept
+// as QueueHeadRefOID, for runAutomerge to compare with this PR view's), and --
+// as its final step, the smallest possible window before `gh pr merge` is ever
+// issued -- a fresh re-read of the fleet automerge.enabled kill switch via loadFleetSwitch
 // (#886), replacing the old "Enabled: first.Enabled" carry-over.
 // AllowedMethods carries over unchanged from first (repo settings, not PR
 // state, per the plan's Assumption). revalidateFeedback is read-only --
@@ -83,7 +87,7 @@ func recheckAutomergeInputs(s *State, first automergeInputs) (automergeInputs, s
 	if err := ghJSON(&pr, "pr", "view", s.PR, "--repo", s.Repo, "--json", prViewFields); err != nil {
 		return automergeInputs{}, reasonUpstreamPRUnreadable, err
 	}
-	checks, err := fetchChecks(s.PR, s.Repo)
+	checks, settle, err := settleChecks(s.PR, s.Repo)
 	if err != nil {
 		return automergeInputs{}, reasonUpstreamChecksUnreadable, err
 	}
@@ -117,6 +121,7 @@ func recheckAutomergeInputs(s *State, first automergeInputs) (automergeInputs, s
 
 	in := automergeInputs{
 		Checks:             checks,
+		CheckSettle:        settle,
 		RepairPending:      s.RepairPending,
 		RepairWorkerLive:   first.RepairWorkerLive,
 		FeedbackHold:       verdict.Hold,
@@ -172,9 +177,10 @@ func recheckAutomergeInputs(s *State, first automergeInputs) (automergeInputs, s
 		}
 	}
 
-	inQueue, enabled, _, queueErr := fetchMergeQueueState(s.Repo, s.PR)
+	inQueue, enabled, queueHead, queueErr := fetchMergeQueueState(s.Repo, s.PR)
 	in.QueueInMergeQueue = inQueue
 	in.QueueEnabled = enabled
+	in.QueueHeadRefOID = queueHead
 	in.QueueErr = queueErr
 	in.QueueProbed = true
 
@@ -195,12 +201,41 @@ func recheckAutomergeInputs(s *State, first automergeInputs) (automergeInputs, s
 	return in, "", nil
 }
 
+// settleChecks reads pr's checks checkSettleReads times (a value below 1 counts
+// as 1, so the CI read can never be skipped), sleeping checkSettleInterval
+// through the sleep seam before every read after the first (#1622). Each read's
+// name multiset is compared with the read before it (checkNameDiff); the
+// verdict keeps the first pair that differs, numbered from 1, and every read
+// still runs after a change so the verdict always covers the whole window. The
+// last read is returned for the CI classifier. Any read failure aborts with its
+// error, which the caller holds under reasonUpstreamChecksUnreadable.
+func settleChecks(pr, repo string) ([]check, checkSettleVerdict, error) {
+	verdict := checkSettleVerdict{Reads: max(checkSettleReads, 1)}
+	var last []check
+	for read := 1; read <= verdict.Reads; read++ {
+		if read > 1 {
+			sleep(checkSettleInterval)
+		}
+		checks, err := fetchChecks(pr, repo)
+		if err != nil {
+			return nil, checkSettleVerdict{}, err
+		}
+		if read > 1 && !verdict.Changed {
+			if added, removed := checkNameDiff(last, checks); len(added)+len(removed) > 0 {
+				verdict.Changed, verdict.ChangedRead, verdict.Added, verdict.Removed = true, read, added, removed
+			}
+		}
+		last = checks
+	}
+	return last, verdict, nil
+}
+
 // fetchMergeQueueState probes pr's merge-queue state via `gh api graphql`
 // (Decision 4, Q3): gh pr view exposes no queue fields on this gh version,
 // so this is the only signal. headRefOID is the PR's current head commit as
-// reported by this same query, but it is not currently used by
-// recheckAutomergeInputs's pre-merge re-evaluation -- that function sources
-// its freshest head-SHA signal from its own `gh pr view` re-fetch instead.
+// reported by this same query. recheckAutomergeInputs keeps it as
+// QueueHeadRefOID and runAutomerge compares it with the recheck's `gh pr view`
+// head (#1622); the first pass's lazy probe discards it.
 func fetchMergeQueueState(repo, pr string) (inQueue, enabled *bool, headRefOID string, err error) {
 	owner, name, ok := strings.Cut(repo, "/")
 	if !ok {
