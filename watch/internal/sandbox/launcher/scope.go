@@ -42,6 +42,12 @@ func AgentCLIVolumeName(agent string) string {
 	return "cenci-agent-cli-" + agent
 }
 
+// AgentCLIPath is where the launcher mounts and execs the shared agent CLI
+// inside a sandbox (also the default sandbox/entrypoint.sh derives).
+func AgentCLIPath(agent string) string {
+	return "/opt/cenci-agent/current/node_modules/.bin/" + agent
+}
+
 // workspaceContainer is the container-side workspace mount point.
 const workspaceContainer = "/workspace"
 

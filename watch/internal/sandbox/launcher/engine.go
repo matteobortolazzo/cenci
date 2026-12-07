@@ -582,7 +582,7 @@ func (e *Engine) maintenanceRunArgs(agent string, scope Scope, command string, p
 		"-e", fmt.Sprintf("HOST_GID=%d", os.Getgid()),
 		"-e", "CENCI_SANDBOX_AGENT=" + agent,
 		"-e", "CENCI_SANDBOX_PLUGINS=" + sandboxPluginsEnvValue(plugins),
-		"-e", "CENCI_AGENT_CLI=/opt/cenci-agent/current/node_modules/.bin/" + agent,
+		"-e", "CENCI_AGENT_CLI=" + AgentCLIPath(agent),
 		"-v", scope.VolumeName + ":/home/dev",
 		"-v", AgentCLIVolumeName(agent) + ":/opt/cenci-agent:ro",
 		scope.Image, "-c", command}

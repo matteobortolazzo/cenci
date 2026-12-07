@@ -97,7 +97,7 @@ func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, spli
 		return
 	}
 	r.check("runtime", "ready", "run config", where, false, false)
-	if !target.executable(r.Agent) {
+	if !target.resolveAgent(r.Agent) {
 		r.check("client", "unsupported", where, r.Agent+" not found", true, false)
 		return
 	}

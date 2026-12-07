@@ -1236,7 +1236,7 @@ func (e *Engine) assembleEnv(agent string, scope Scope, opts Options, dindOn boo
 		"-e", "CENCI_SANDBOX=1",
 		"-e", "CENCI_SANDBOX_AGENT=" + agent,
 		"-e", "CENCI_SANDBOX_PLUGINS=" + sandboxPluginsEnvValue(plugins),
-		"-e", "CENCI_AGENT_CLI=/opt/cenci-agent/current/node_modules/.bin/" + agent,
+		"-e", "CENCI_AGENT_CLI=" + AgentCLIPath(agent),
 		"-e", fmt.Sprintf("HOST_UID=%d", os.Getuid()),
 		"-e", fmt.Sprintf("HOST_GID=%d", os.Getgid()),
 		"-e", "WORKSPACE_SCOPE=" + scope.WorkspaceScope,
@@ -1923,7 +1923,7 @@ func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, 
 	if opts.Shell {
 		return append(argv, "/bin/bash")
 	}
-	argv = append(argv, "/opt/cenci-agent/current/node_modules/.bin/"+agent)
+	argv = append(argv, AgentCLIPath(agent))
 	passthrough := opts.AgentArgs
 	if agent == "codex" && len(passthrough) > 0 && passthrough[0] == "exec" {
 		argv = append(argv, "exec")
