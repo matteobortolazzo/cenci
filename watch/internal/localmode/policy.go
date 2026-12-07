@@ -108,17 +108,30 @@ func (index Index) For(repo string) Policy {
 }
 
 // Read returns the selection for a detached supervisor. No config yet is a
-// supported legacy profile; an unreadable config suspends new work.
+// supported legacy profile. A config that cannot be read or parsed leaves this
+// repo's mode unknowable (an explicit `off` cannot be ruled out), so it
+// suspends new work; the reason names the cause and is re-evaluated on every
+// call, so the hold lifts as soon as the config is readable again.
 func Read(path, repo string) Policy {
 	index, err := Load(path)
 	if err != nil {
-		return Policy{Mode: Off, Invalid: "local mode config unreadable"}
+		return Policy{Mode: Off, Invalid: "local mode config unreadable: " + err.Error()}
 	}
 	return index.For(repo)
 }
 
 // Load reads every enrollment once so a dispatch pass can apply the default
 // machine restrictions even when the caller supplied an alternate --config.
+//
+// It is never stricter than the dispatch config loader about content that does
+// not concern the repo being asked about: a null or absent dispatch block, a
+// null or absent repos list, and null or blank-named entries carry no mode for
+// any repo and are skipped, so a repo with no valid explicit entry reads as
+// legacy. An error is returned only where the dispatch loader also refuses the
+// file (it cannot be read, is not valid JSON, or has a dispatch block or repos
+// list of the wrong shape), because an entry that cannot be attributed to a
+// repo might be this one's. Every error text is a fixed string: it is recorded
+// as a reason and must not echo config content.
 func Load(path string) (Index, error) {
 	if path == "" {
 		return nil, errors.New("unresolved fleet config path")
@@ -130,33 +143,31 @@ func Load(path string) (Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Distinguish an absent dispatch block or repos key (legacy) from an
-	// explicit null or malformed structure (unknown permissions).
-	var fleet *struct{ Dispatch json.RawMessage }
-	if err := json.Unmarshal(data, &fleet); err != nil || fleet == nil {
-		return nil, errors.New("expected a fleet config object")
+	var fleet struct{ Dispatch *json.RawMessage }
+	if err := json.Unmarshal(data, &fleet); err != nil {
+		return nil, errors.New("the config file is not valid JSON for a fleet config object")
 	}
-	if len(fleet.Dispatch) == 0 {
+	if fleet.Dispatch == nil {
 		return nil, nil
 	}
 	var dispatch *struct{ Repos json.RawMessage }
-	if err := json.Unmarshal(fleet.Dispatch, &dispatch); err != nil || dispatch == nil {
-		return nil, errors.New("expected a dispatch object")
+	if err := json.Unmarshal(*fleet.Dispatch, &dispatch); err != nil {
+		return nil, errors.New("dispatch is not an object")
 	}
-	if len(dispatch.Repos) == 0 {
+	if dispatch == nil || len(dispatch.Repos) == 0 {
 		return nil, nil
 	}
 	var repos []struct {
 		Repo        string
 		Mode, Agent json.RawMessage
 	}
-	if err := json.Unmarshal(dispatch.Repos, &repos); err != nil || repos == nil {
-		return nil, errors.New("expected dispatch.repos array")
+	if err := json.Unmarshal(dispatch.Repos, &repos); err != nil {
+		return nil, errors.New("dispatch.repos is not an array of repository objects")
 	}
 	index := Index{}
 	for _, r := range repos {
 		if strings.TrimSpace(r.Repo) == "" {
-			return nil, errors.New("expected an enrolled repository name")
+			continue
 		}
 		index.Add(r.Repo, r.Mode, r.Agent)
 	}

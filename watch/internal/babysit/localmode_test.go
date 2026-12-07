@@ -1,6 +1,7 @@
 package babysit
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -116,18 +117,147 @@ func TestConfiguredReposOnOneHostKeepIndependentMergePermission(t *testing.T) {
 	}
 }
 
-func TestUnreadableLocalSelectionHoldsSupervisorWrites(t *testing.T) {
-	for _, body := range []string{"null", "{", `{"dispatch":null}`, `{"dispatch":{"repos":null}}`, `{"dispatch":{"repos":[null]}}`} {
-		t.Run(body, func(t *testing.T) {
+// failingCITick runs one tick of an armed o/r#42 supervisor whose CI is red, so
+// an unheld tick launches ci-repair, against a fleet config with this body.
+func failingCITick(t *testing.T, body string) (State, [][]string, error) {
+	t.Helper()
+	localModeConfig(t, "eligible-automerge", "claude")
+	if err := os.WriteFile(localPolicyPath(), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var calls [][]string
+	withScriptedCommands(t, failingCIScript(), &calls)
+	stubPanes(t, panesAlways(noWorkerInventory))
+	original := tmuxHasSession
+	tmuxHasSession = func(string, string) (bool, error) { return true, nil }
+	t.Cleanup(func() { tmuxHasSession = original })
+	s := State{Repo: "o/r", PR: "42", Agent: "claude", LaunchSession: "work", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+	_, _, err := tick(&s)
+	return s, calls, err
+}
+
+func failingCIScript() []scriptedCall {
+	return []scriptedCall{
+		{out: automergeEligiblePR()},
+		{out: `[{"bucket":"fail","name":"lint","state":"FAILURE"}]`, err: &ghExitError{code: 1, err: errors.New("exit status 1")}, stderr: "1 of 1 checks failing"},
+		{out: `[]`},
+		{out: `[]`},
+	}
+}
+
+// A fleet config the dispatch loader tolerates, with nothing in it about this
+// repo, must not stop a legacy supervisor's CI repair.
+func TestFleetConfigContentAboutOtherReposDoesNotHoldLegacySupervisor(t *testing.T) {
+	for name, body := range map[string]string{
+		"top-level null":    `null`,
+		"dispatch null":     `{"dispatch":null}`,
+		"repos null":        `{"dispatch":{"repos":null}}`,
+		"null entry":        `{"dispatch":{"repos":[null]}}`,
+		"blank repo entry":  `{"dispatch":{"repos":[{"repo":"","dir":"/x"},{"repo":"o/other","mode":"pr-only"}]}}`,
+		"other repo is bad": `{"dispatch":{"repos":[{"repo":"o/other","mode":"bogus"}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, calls, err := failingCITick(t, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(s.AutomergeReason, "local mode") {
+				t.Fatalf("held by another repo's config: %q", s.AutomergeReason)
+			}
+			if _, found := launchCallArgs(calls, "ci-repair"); !found {
+				t.Fatalf("ci-repair not launched: %#v", calls)
+			}
+		})
+	}
+}
+
+// A file that cannot be read or parsed leaves this repo's mode unknowable: no
+// worker starts and no merge happens, the recorded reason names the cause, and
+// the hold lifts on the next tick once the file reads again.
+func TestUnreadableFleetConfigHoldsWithASpecificReasonUntilItReadsAgain(t *testing.T) {
+	for _, tc := range []struct{ name, body, cause string }{
+		{"invalid JSON", `{`, "not valid JSON"},
+		{"dispatch not an object", `{"dispatch":"x"}`, "dispatch is not an object"},
+		{"repos not an array", `{"dispatch":{"repos":"x"}}`, "dispatch.repos is not an array"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, calls, err := failingCITick(t, tc.body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "local mode config unreadable: "
+			if !strings.HasPrefix(s.AutomergeReason, want) || !strings.Contains(s.AutomergeReason, tc.cause) {
+				t.Fatalf("reason = %q, want %q... naming %q", s.AutomergeReason, want, tc.cause)
+			}
+			if _, found := launchCallArgs(calls, "ci-repair"); found {
+				t.Fatalf("a worker launched under an unreadable mode config: %#v", calls)
+			}
+			// Readable again: the next tick carries on and launches the repair.
+			if err := os.WriteFile(localPolicyPath(), []byte(`{"dispatch":{"repos":[{"repo":"","dir":"/x"}]}}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			calls = nil
+			withScriptedCommands(t, failingCIScript(), &calls)
+			if _, _, err := tick(&s); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasPrefix(s.AutomergeReason, "local mode") {
+				t.Fatalf("hold did not lift: %q", s.AutomergeReason)
+			}
+			if _, found := launchCallArgs(calls, "ci-repair"); !found {
+				t.Fatalf("ci-repair not launched after the config read again: %#v", calls)
+			}
+		})
+	}
+}
+
+// Merge stays default-denied for an unparseable config even with the fleet
+// switch on and a fully eligible PR.
+func TestUnreadableFleetConfigDeniesMerge(t *testing.T) {
+	localModeConfig(t, "eligible-automerge", "claude")
+	if err := os.WriteFile(localPolicyPath(), []byte(`{`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	withFleetAutomergeEnabled(t, true)
+	var calls [][]string
+	script := append(automergeFirstPassScript(), automergeGreenRecheckScript()...)
+	withScriptedCommands(t, script, &calls)
+	s := State{Repo: "o/r", PR: "42", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+	if _, _, err := tick(&s); err != nil || !strings.HasPrefix(s.AutomergeReason, "local mode config unreadable: ") {
+		t.Fatalf("err=%v reason=%q", err, s.AutomergeReason)
+	}
+	for _, c := range calls {
+		if len(c) > 2 && c[1] == "pr" && c[2] == "merge" {
+			t.Fatalf("merged with an unreadable mode config: %v", c)
+		}
+	}
+}
+
+// runWorkflow is the last gate before `cenci run`: it re-reads the config.
+func TestRunWorkflowRereadsTheFleetConfig(t *testing.T) {
+	original := tmuxHasSession
+	tmuxHasSession = func(string, string) (bool, error) { return true, nil }
+	t.Cleanup(func() { tmuxHasSession = original })
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{"unparseable", `{`, "launch ci-repair held: local mode config unreadable: "},
+		{"other repo's blank entry", `{"dispatch":{"repos":[{"repo":"","dir":"/x"}]}}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			localModeConfig(t, "eligible-automerge", "claude")
-			if err := os.WriteFile(localPolicyPath(), []byte(body), 0600); err != nil {
+			if err := os.WriteFile(localPolicyPath(), []byte(tc.body), 0600); err != nil {
 				t.Fatal(err)
 			}
 			var calls [][]string
-			withScriptedCommands(t, []scriptedCall{{out: automergeEligiblePR()}, {out: ciCapGreen}}, &calls)
-			s := State{Repo: "o/r", PR: "42", IntervalSeconds: 60}
-			if _, _, err := tick(&s); err != nil || s.AutomergeReason != "local mode config unreadable" {
-				t.Fatalf("err=%v reason=%q", err, s.AutomergeReason)
+			withScriptedCommands(t, nil, &calls)
+			s := State{Repo: "o/r", PR: "42", Agent: "claude", LaunchSession: "work"}
+			ran, err := runWorkflow(&s, "ci-repair", "42")
+			switch {
+			case tc.wantErr == "" && (err != nil || !ran):
+				t.Fatalf("ran=%v err=%v", ran, err)
+			case tc.wantErr != "" && (ran || err == nil || !strings.Contains(err.Error(), tc.wantErr)):
+				t.Fatalf("ran=%v err=%v, want %q", ran, err, tc.wantErr)
 			}
 		})
 	}

@@ -1581,6 +1581,8 @@ func TestStatusRepo_ActivityPrecedenceMakesNoTmuxOrLedgerReads(t *testing.T) {
 		t.Fatal("StatusRepo read a tmux inventory")
 		return tmux.CleanupInventory{}, nil
 	}
+	originalPanes := tmuxPaneInventory
+	t.Cleanup(func() { tmuxPaneInventory = originalPanes })
 	tmuxPaneInventory = func(string, string) (string, error) { t.Fatal("StatusRepo read the pane inventory"); return "", nil }
 	now := time.Now().UTC()
 	wait := func(refreshed time.Time) *capacityWait {

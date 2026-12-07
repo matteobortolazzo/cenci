@@ -4,6 +4,8 @@ Guidance for refactoring and testing `tick()`, the core reconciliation loop that
 
 A host enrollment with local mode `off` retains its monitors and holds new automatic workers, behind-branch updates and merges. `pr-only` permits repairs and holds merging. `eligible-automerge` allows the normal merge checks, including the final local-mode reread. Enrollments without a mode retain their previous behavior.
 
+The supervisor rereads the host config on every tick and launch (`localmode.Read`). Entries it cannot attribute to a repo (a null or blank-named entry, `"dispatch": null`, a null or missing `repos`, a top-level `null`) are skipped exactly as the dispatch loader skips them, and another repo's entry never affects this one, so a repo with no valid entry of its own reads as legacy. A config that cannot be read or parsed at all (an I/O error, a file over 1 MiB, invalid JSON, a `dispatch` or `repos` of the wrong shape, an unresolved path) leaves the repo's mode unknowable, since an explicit `off` cannot be ruled out: merging stays denied and new workers and behind-branch updates are held, recorded as `local mode config unreadable: <cause>` (a fixed cause string, never config content). The hold lifts on the first tick that can read the config again; a missing file is the legacy profile, not a hold.
+
 Merge conflicts dispatch `merge-repair` automatically through Claude Opus, including
 supervisors armed with Codex or OpenCode. The supervisor retains its original agent for CI
 repair and review feedback (the finite `babysit-review` worker), and retains its recorded
