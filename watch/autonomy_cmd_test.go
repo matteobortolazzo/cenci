@@ -114,6 +114,48 @@ func setupFixture(path string, out *bytes.Buffer) setupHost {
 		report:      func(string, dispatch.RepoIdentity) readiness.Report { return readiness.Report{Mode: "PR-only"} },
 	}
 }
+
+func TestSetupStageOnlyUpdateAndClear(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	before := `{"dispatch":{"repos":[{"repo":"o/r","dir":"/work","session":"work","mode":"eligible-automerge","agent":"claude","concurrencyCap":4}]}}`
+	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	h := setupFixture(path, &out)
+	args := []string{"--plan-agent", "codex", "--implement-agent", "claude", "--yes"}
+	h.sandbox = true
+	if code := h.setup(args); code != 1 || !strings.Contains(out.String(), "cenci autonomy setup --plan-agent codex --implement-agent claude --yes") {
+		t.Fatal(code, &out)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != before {
+		t.Fatal("sandbox changed host choices", err)
+	}
+	h.sandbox = false
+	if code := h.setup(args); code != 0 {
+		t.Fatal(code, &out)
+	}
+	r := readiness.Summary(path, dispatch.RepoIdentity{Repo: "o/r", Dir: "/work"})
+	if r.PlanAgent != "codex" || r.ImplementAgent != "claude" || r.LocalMode != "eligible-automerge" {
+		t.Fatalf("status: %+v", r)
+	}
+	if code := h.setup([]string{"--plan-agent", "inherit", "--yes"}); code != 0 {
+		t.Fatal(code, &out)
+	}
+	cfg, err := dispatch.LoadConfig(path)
+	if err != nil || len(cfg.Repos) != 1 {
+		t.Fatalf("config: %+v %v", cfg, err)
+	}
+	entry := cfg.Repos[0]
+	if entry.PlanAgent != nil || string(entry.ImplementAgent) != `"claude"` || *entry.ConcurrencyCap != 4 ||
+		string(entry.Mode) != `"eligible-automerge"` || !strings.EqualFold(entry.Session, "work") ||
+		cfg.PlanRefined || cfg.LoopEnabled {
+		t.Fatalf("unrelated choices changed: %+v", cfg)
+	}
+	if merge, err := dispatch.QueryAutomergeEnabled(path); err != nil || merge {
+		t.Fatal("client selection changed automerge", merge, err)
+	}
+}
 func TestSetupFreshHostsDeclineAndIndependentCapacity(t *testing.T) {
 	var out bytes.Buffer
 	root := t.TempDir()

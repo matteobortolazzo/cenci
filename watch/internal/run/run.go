@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -93,6 +94,11 @@ type Opts struct {
 	// config") for the skill-side resolution order.
 	Unattended bool
 
+	// RequireExecutable refuses a missing host executable before launching a
+	// configured split-stage worker. When sandboxed this is the sandbox launcher,
+	// which remains responsible for provisioning the client inside the container.
+	RequireExecutable bool
+
 	// Out receives dry-run output; nil defaults to os.Stdout.
 	Out io.Writer
 
@@ -178,6 +184,16 @@ func Run(opts Opts, ctrl Controller) error {
 	}
 	if err != nil {
 		return err
+	}
+	if !opts.DryRun && opts.RequireExecutable {
+		command := argv[0]
+		if dir := strings.TrimSpace(opts.Dir); dir != "" && strings.ContainsRune(command, filepath.Separator) && !filepath.IsAbs(command) {
+			// Relative command paths are resolved after the window's cd.
+			command = filepath.Join(dir, command)
+		}
+		if _, err := exec.LookPath(command); err != nil {
+			return fmt.Errorf("launcher %q unavailable: %w", argv[0], err)
+		}
 	}
 	shellCommand := shellJoin(argv)
 

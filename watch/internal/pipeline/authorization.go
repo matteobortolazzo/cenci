@@ -427,15 +427,11 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 		return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
 	}
 	if unattended {
-		switch {
-		case class == AuthorizationAbsent:
-			return fmt.Errorf("plan --approve for #%s: %w", o.ID, ErrAuthorizationUnrecorded)
-		case class == AuthorizationUnreadable:
-			return refuse(ErrAuthorizationUnreadable)
-		case cur.Kind == AuthorizationHeld:
-			return refuse(ErrAuthorizationHeld)
-		case cur.PlanSHA256 != hash:
-			return refuse(ErrAuthorizationChanged)
+		if err := checkCurrentAuthorization(cur, class, hash); err != nil {
+			if errors.Is(err, ErrAuthorizationUnrecorded) {
+				return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
+			}
+			return refuse(err)
 		}
 		return nil
 	}
@@ -448,6 +444,24 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 	}
 	s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch)
 	return nil
+}
+
+// checkCurrentAuthorization is shared by the unattended execution gate and the
+// read-only dispatched replan preflight. Neither can proceed on approval that
+// is missing, unparseable, held, or for different bytes.
+func checkCurrentAuthorization(cur Authorization, class AuthorizationClass, hash string) error {
+	switch {
+	case class == AuthorizationAbsent:
+		return ErrAuthorizationUnrecorded
+	case class != AuthorizationRecorded:
+		return ErrAuthorizationUnreadable
+	case cur.Kind == AuthorizationHeld:
+		return ErrAuthorizationHeld
+	case cur.PlanSHA256 != hash:
+		return ErrAuthorizationChanged
+	default:
+		return nil
+	}
 }
 
 // ApproveOpts are the resolved inputs to ApproveHeldPlan; RepoRoot and

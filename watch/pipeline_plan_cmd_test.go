@@ -16,7 +16,9 @@ package main_test
 // gitHeadShaForCLITest's `git rev-parse HEAD` to resolve).
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -306,6 +308,71 @@ func TestPipelinePlanCheck_ReplanRequested_DecisionReplanExit0(t *testing.T) {
 	}
 	if len(c.Errors) != 0 {
 		t.Errorf("errors = %v, want none on replan", c.Errors)
+	}
+}
+
+func TestPipelinePlanCheck_DispatchReplanRequiresCurrentRelease(t *testing.T) {
+	fakeDir := t.TempDir()
+	writeFakeGhTicketView(t, fakeDir, "OPEN", "2026-07-20T21:00:00Z")
+	repoDir := t.TempDir()
+	initGitRepoWithCommitForCLITest(t, repoDir)
+	gitCommitPlanFile(t, repoDir, "42", "add-thing", gitHeadShaForCLITest(t, repoDir), "2026-07-20T20:00:00Z")
+	path := filepath.Join(repoDir, ".plans", "42-add-thing.md")
+	plan, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(plan))
+	record := func(kind, sha string) string {
+		return fmt.Sprintf(`{"kind":%q,"planSha256":%q,"recordedAt":"2026-07-20T20:01:00Z"}`, kind, sha)
+	}
+	for _, tt := range []struct {
+		name, authorization, stage, extra, refusal string
+	}{
+		{name: "matches", authorization: record("lean", digest), stage: "waiting_for_plan_approval"},
+		{name: "held", authorization: record("held", digest), stage: "waiting_for_plan_approval", refusal: "awaiting human plan review"},
+		{name: "modified", authorization: record("lean", strings.Repeat("0", 64)), stage: "waiting_for_plan_approval", refusal: "plan changed since approval"},
+		{name: "unrecorded", stage: "waiting_for_plan_approval", refusal: "plan authorization unrecorded"},
+		{name: "unreadable record", authorization: `{"kind":"typo"}`, stage: "waiting_for_plan_approval", refusal: "plan authorization unreadable"},
+		{name: "execution started", authorization: record("lean", digest), stage: "executed", refusal: "not in a pre-execution stage"},
+		{name: "leftover worktree", authorization: record("lean", digest), stage: "waiting_for_plan_approval", extra: `,"worktreePath":"/leftover"`, refusal: "worktree or PR is already recorded"},
+		{name: "unreadable state", refusal: "could not read pipeline state"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			statePath := filepath.Join(dir, "42.json")
+			state := "{"
+			if tt.stage != "" {
+				fields := tt.extra
+				if tt.authorization != "" {
+					fields += `,"authorization":` + tt.authorization
+				}
+				state = fmt.Sprintf(`{"schemaVersion":2,"id":"42","stage":%q%s}`, tt.stage, fields)
+			}
+			if err := os.WriteFile(statePath, []byte(state), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(binaryPath, "pipeline", "plan-check", "42", "--repo", repoDir, "--repo-slug", "o/r", "--state-dir", dir, "--dispatch-replan")
+			cmd.Env = pipelineEnv(fakeDir)
+			out, err := cmd.Output()
+			var c planCheckContract
+			if jerr := json.Unmarshal(out, &c); jerr != nil {
+				t.Fatalf("plan-check: %v, output %q (JSON: %v)", err, out, jerr)
+			}
+			if tt.refusal == "" {
+				if err != nil || c.Decision != "stale" || len(c.Errors) != 0 || len(c.Artifacts) != 1 || c.Artifacts[0] != path {
+					t.Fatalf("authorized stale plan: %v, %+v", err, c)
+				}
+			} else {
+				ee, ok := err.(*exec.ExitError)
+				if !ok || ee.ExitCode() != 1 || c.Decision != "" || !strings.Contains(strings.Join(c.Errors, " "), tt.refusal) {
+					t.Fatalf("expected refusal %q: %v, %+v", tt.refusal, err, c)
+				}
+			}
+			if after, err := os.ReadFile(statePath); err != nil || string(after) != state {
+				t.Fatalf("plan-check must not modify state: %v, %s", err, after)
+			}
+		})
 	}
 }
 

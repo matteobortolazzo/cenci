@@ -54,20 +54,14 @@ import (
 
 // chainRunOnceExpectingError runs one real dispatch.RunOnce pass against cfg,
 // like chainRunOnce (chain_e2e_test.go), but asserts RunOnce returns a
-// NON-nil error instead of t.Fatalf-ing on one. Variant (6)'s unreadable
-// `.plans` directory makes readPlansForRepos return an error that RunOnce
-// propagates as its own collection error (dispatch.go:129-132,160) even
-// though Decide still computes a full decision table over the resulting
-// PlanInventoryUnreadable classification -- chainRunOnce's own unconditional
-// t.Fatalf on any error would misreport that expected propagation as a
-// harness failure. This helper lives here, never in chainfake_test.go (plan
-// Assumptions), since only this one variant needs it.
+// NON-nil error instead of t.Fatalf-ing on one. RunOnce can propagate a
+// collection or launch error and still compute the decision table.
 func chainRunOnceExpectingError(t *testing.T, cfg Config, mut *GHMutator, dryRun bool) ([]Decision, string, error) {
 	t.Helper()
 	var buf bytes.Buffer
 	decisions, err := RunOnce(cfg, fakeController{}, mut, dryRun, &buf)
 	if err == nil {
-		t.Fatal("expected RunOnce to return a non-nil error (an unreadable .plans directory), got nil")
+		t.Fatal("expected RunOnce to return a non-nil error, got nil")
 	}
 	return decisions, buf.String(), err
 }
@@ -852,7 +846,8 @@ func TestAutonomousChain_ChangedPlanAfterApprovalNeedsFreshApproval(t *testing.T
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
 	planPath := chainNewPlanFallback(t, h, 101, "pending-human", chainSensitivePathPlanBody)
-	cfg := chainConfig(h)
+	cfg := chainSplitClients(chainConfig(h))
+	chainHeldPass(t, h, cfg, 101, reasonAuthorizationHeld)
 
 	approvedSha := pipeline.PlanFingerprint(string(chainReadFile(t, planPath)))
 	chainAssertRelease(t, h, 101, chainApproveAsHuman(t, h, 101), planPath, approvedSha, string(pipeline.AuthorizationHeld))
@@ -880,6 +875,9 @@ func TestAutonomousChain_ChangedPlanAfterApprovalNeedsFreshApproval(t *testing.T
 	chainAssertRelease(t, h, 101, chainApproveAsHuman(t, h, 101), planPath, changedSha, string(pipeline.AuthorizationHuman))
 	captured, decisions, _ := chainCapturePass(t, h, cfg, false)
 	chainAssertSingleLaunch(t, captured, decisions, 101, planPath)
+	if captured[0].Agent != "claude" {
+		t.Fatalf("approved plan launched with %q, want Claude", captured[0].Agent)
+	}
 }
 
 // TestAutonomousChain_EscalationHoldsSurviveWorkerDeathRestartAndReconcile

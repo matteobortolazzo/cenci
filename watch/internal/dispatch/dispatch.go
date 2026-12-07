@@ -186,17 +186,22 @@ const answerCommentContextToken = "answer-comment="
 // autonomous re-plan (Planning && Replan, Plan != nil) appends
 // replanContextToken so the session's --replan-requested branch skips
 // Phase 1's human-confirmation gate on the stale-plan path. WindowTicket is
-// always the bare ticket number, set separately at the call site.
+// always the bare ticket number, set separately at the call site. A split
+// planning or draft-resume launch adds --plan-only after the existing args.
 func dispatchTicketArg(d Decision) string {
-	if d.Plan == nil {
-		return strconv.Itoa(d.Ticket.Number)
+	arg := strconv.Itoa(d.Ticket.Number)
+	if d.Plan != nil {
+		if d.Planning && d.Replan {
+			arg += " " + replanContextToken
+		} else {
+			arg = filepath.Join(".plans", filepath.Base(d.Plan.Path))
+			if d.Resume && d.AnswerCommentID > 0 {
+				arg += " " + answerCommentContextToken + strconv.FormatInt(d.AnswerCommentID, 10)
+			}
+		}
 	}
-	if d.Planning && d.Replan {
-		return strconv.Itoa(d.Ticket.Number) + " " + replanContextToken
-	}
-	arg := filepath.Join(".plans", filepath.Base(d.Plan.Path))
-	if d.Resume && d.AnswerCommentID > 0 {
-		arg += " " + answerCommentContextToken + strconv.FormatInt(d.AnswerCommentID, 10)
+	if d.PlanOnly {
+		arg += " --plan-only"
 	}
 	return arg
 }
@@ -714,6 +719,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			tracker = &spawnTracker{Controller: ctrl}
 			spawnCtrl = tracker
 		}
+		splitClients := modes.For(d.Ticket.Repo).HasStageAgents()
 		err := runFn(run.Opts{
 			Workflow:     "implement",
 			Ticket:       dispatchTicketArg(d),
@@ -735,7 +741,8 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			// a flag toggled mid-flight, since a detached tmux window has
 			// nobody to answer an interactive question and would sit there
 			// with the ticket stuck on Working.
-			Unattended: true,
+			Unattended:        true,
+			RequireExecutable: splitClients,
 		}, spawnCtrl)
 		// Settle the reservation: only a launch that never reached NewWindow is
 		// given back. A spawn that succeeded, failed after the window was created
@@ -747,6 +754,13 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			adm.confirm(permits[i], d)
 		}
 		if err != nil {
+			if splitClients {
+				stage := "implementation"
+				if d.PlanOnly {
+					stage = "planning"
+				}
+				err = fmt.Errorf("%s client %q: %w", stage, d.Agent, err)
+			}
 			logf(out, "dispatch: #%d run failed: %v\n", d.Ticket.Number, err)
 			firstErr = firstNonNil(firstErr, err)
 			// A resume spawn failure needs a label decision (#853): a

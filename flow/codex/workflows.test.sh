@@ -856,6 +856,23 @@ done
 require_in "R4 implement/codex.md references the shape" "$implement_all" 'The artifact shape is defined only in `codex-runtime`'"'"'s Persist step'
 require_in "R4 implement/codex.md three-heading hard stop" "$implement_all" 'A missing heading is a hard stop: stop before the checkpoint/label mutations'
 
+# Split planning is a finite dispatch adapter, not an interactive persist/apply
+# or a new plan-approval policy. This is a text contract, not a native run.
+implement_dispatcher="${ROOT}/skills/implement/SKILL.md"
+plan_only_gate="$(gate_text "$(cat "$implement_dispatcher")")"
+plan_only_codex="$(section "${ROOT}/skills/implement/codex.md" '## Dispatched plan-only')"
+plan_only_publish="$(section "${ROOT}/skills/implement/phases/phase-1-plan.md" '## Plan-only handoff')"
+order_in "plan-only routes before the ordinary Codex refusals" "$plan_only_gate" \
+  'Evaluated before refusal 1' '`--plan-only`' '1. A planning request'
+order_in "plan-only checks mode, environment, guard and policy" "$plan_only_codex" \
+  'Default mode' '`CENCI_ATTENDED=0`' 'Guard canary preflight' 'Resolve Planning Autonomy'
+for phrase in '`replan`' '`answer-comment=<id>`' 'Token path' 'Resume From Draft' 'Unattended Escalation Path' 'Lean Approval Path'; do
+  require_in "plan-only reuses shared planner paths" "$plan_only_codex" "$phrase"
+done
+order_in "plan-only authorizes final bytes, releases Working and stops" "$plan_only_publish" \
+  'final plan bytes' 'cenci pipeline plan <id> --authorization' 'cenci pipeline label <id> --transition planned' 'cenci pipeline artifact <id> --plan' 'end the turn'
+forbid_in "plan-only never retains Working" "$plan_only_publish" '--trivial'
+
 # R3: a saved-plan apply registers only the plan that verify checked, and stops with zero writes otherwise.
 for phrase in 'must equal the checkpoint'"'"'s verified `resolved.planPath`' 'artifacts[0]' \
   'stop with zero writes and tell the user to re-plan' 'never register an unverified plan'; do

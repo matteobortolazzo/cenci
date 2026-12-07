@@ -842,6 +842,10 @@ type Ticket struct {
 	// either field is never authorized.
 	Authorization      pipeline.Authorization
 	AuthorizationProbe AuthorizationProbe
+
+	// DispatchReplanHold is the same pipeline stage/artifact guard used by
+	// the split planner immediately before replacing a stale plan.
+	DispatchReplanHold string
 }
 
 // AuthorizationProbe classifies the collector's read of a ticket's
@@ -971,6 +975,10 @@ type Decision struct {
 	// pickup for a Refined ticket with no plan yet. Invariants: Replan ⇒
 	// Plan != nil; Planning && !Replan ⇒ Plan == nil.
 	Replan bool
+
+	// PlanOnly marks a planning or draft-resume launch whose implementation
+	// must be picked up separately by dispatch instead of starting in this window.
+	PlanOnly bool
 
 	// Note is an optional remark rendered after Reason on the decision line
 	// (#1464): `legacy approval (unrecorded provenance)` from Decide, and

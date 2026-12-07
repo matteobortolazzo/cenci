@@ -26,17 +26,35 @@ func CheckDaemonSupport(snapshot *watch.StateSnapshot) error {
 // machine can start a current daemon. A daemon with an event listener but an
 // unavailable snapshot cannot be treated as a fresh machine.
 func CheckRunnerSupport(repo string) error {
+	if err := checkRunningDaemon(CheckDaemonSupport); err != nil {
+		return err
+	}
+	return babysit.CheckLocalModeSupport(repo)
+}
+
+const stageRunnerUnsupported = "daemon stage-agent support unverified; update cenci and run cenci daemon restart"
+
+func CheckStageRunnerSupport() error {
+	return checkRunningDaemon(func(snap *watch.StateSnapshot) error {
+		if snap == nil || !snap.StageAgentSupport {
+			return errors.New(stageRunnerUnsupported)
+		}
+		return nil
+	})
+}
+
+func checkRunningDaemon(check func(*watch.StateSnapshot) error) error {
 	snap, err := worktreeclean.ReadSnapshotWithin(watch.DefaultSocketPath(), probeTimeout)
 	switch {
 	case err == nil:
-		if err := CheckDaemonSupport(snap); err != nil {
+		if err := check(snap); err != nil {
 			return err
 		}
 	case errors.Is(err, watch.ErrDaemonUnreachable):
 		c, eventErr := net.DialTimeout("unix", ipc.DefaultEventSocketPath(), 200*time.Millisecond)
 		if eventErr == nil {
 			_ = c.Close()
-			return CheckDaemonSupport(nil)
+			return check(nil)
 		}
 		if !errors.Is(eventErr, syscall.ENOENT) && !errors.Is(eventErr, syscall.ECONNREFUSED) {
 			return fmt.Errorf("daemon availability unverified: %w", eventErr)
@@ -44,5 +62,5 @@ func CheckRunnerSupport(repo string) error {
 	default:
 		return fmt.Errorf("daemon capability snapshot unreadable; check cenci daemon status: %w", err)
 	}
-	return babysit.CheckLocalModeSupport(repo)
+	return nil
 }

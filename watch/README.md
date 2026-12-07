@@ -93,6 +93,14 @@ cenci autonomy status
 cenci autonomy status --json
 ```
 
+For an enrolled repo, change the clients without changing its mode, capacity, or fleet switches:
+
+```bash
+cenci autonomy setup --plan-agent codex --implement-agent claude --yes
+```
+
+Either override can be set independently. Use `inherit` to remove one and fall back to the existing agent selection. Without overrides, `--agent` still selects the shared client as before. Status shows the effective planning and implementation defaults (before any per-ticket selection or budget fallback used by legacy dispatch). Codex can plan a split run, but automated Codex implementation of a handed-off plan is unsupported. Client selection grants no permission to merge.
+
 Local choices live in the host's cenci config under `dispatch.repos[]`. Shared planning and merge policy come from the remote-confirmed default branch. The status report identifies which prerequisite held the runner. `cenci autonomy status` runs only on the host; inside the sandbox it prints the host command and exits 1. `cenci up` and `cenci dispatch status` print one `<repo> mode:` line per enrolled repo from local config alone (no GitHub, container-runtime or daemon probe): a local hold reads `not ready (<reason>)`, and anything else reads `not checked (<mode> configured; run cenci autonomy status)` until `cenci autonomy status` verifies the prerequisites. [Setup and pilot evidence](../docs/autonomous-loop.md#claude-code-quick-start)
 
 ## Starting the cenci session (`cenci up`)

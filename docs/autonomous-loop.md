@@ -33,6 +33,42 @@ A `Working` ticket assigned to the caller without a local pipeline claim appears
 
 If pickup stalls, read the failed or unverified prerequisite in `cenci autonomy status`. Fix the named prerequisite and rerun status. Shared planning and merge policy changes go through a PR on the actual default branch. Dispatch fetches at the start of a pass and fast-forwards the default checkout when safe. A behind PR gets a bounded, head-pinned update and must pass checks on its updated head. Selecting **off** suspends new automated work for this repo on this host.
 
+### Choose the planning and implementation clients
+
+From an already-enrolled checkout on the host, select Codex to plan and Claude Code to implement:
+
+```sh
+cenci autonomy setup --plan-agent codex --implement-agent claude --yes
+cenci autonomy status
+```
+
+Update both cenci-watch and the cenci workflow plugin in the environments where
+the clients run before enabling split routing. Restart an older host daemon when
+setup reports that it does not support stage overrides.
+
+The command leaves the repository's mode, capacity, and fleet switches unchanged. Change either
+client independently by passing only its flag, or use `inherit` to clear that stage's override.
+With no override, the stage uses the existing client selection, including the base
+client set by `--agent`. Status shows the effective clients. The overrides belong to this
+host enrollment, not the committed project config. On the host, `/cenci:configure`
+offers both choices during setup, and `/cenci:configure --all` lets you revisit them.
+In a sandbox, configure prints the host command instead.
+
+Dispatch uses the planning client for new plans, stale replans, and drafts resumed
+after an authorized answer. It uses the implementation client to pick up completed
+plans. Codex does not currently pick up shared ready plans as the split implementer.
+If an explicitly selected client cannot run its stage, dispatch reports the
+problem without silently switching clients. With Codex planning and Claude Code
+implementation, the existing lean and unattended policy still decides when Codex
+can authorize a plan. Once authorized, Codex makes the saved plan ready and stops.
+Claude Code picks up that plan without a new approval prompt. An outstanding review
+hold or a changed plan still blocks automatic implementation.
+
+Client selection grants no merge permission. The local mode, fleet switch, ticket
+grant, repository policy, and existing PR checks still decide whether the PR can
+automerge. Split-client routing and policy gates are tested with simulated dispatch.
+Installed, native Codex acceptance is tracked in [#1196](https://github.com/matteobortolazzo/cenci/issues/1196).
+
 ## Independent controls
 
 Each control is independently reversible. Refinement applies automatically once
@@ -41,7 +77,7 @@ their own opt-ins.
 
 | Control | Where | Default | What it removes |
 |---|---|---|---|
-| `planning.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | The **plan-review gate**. A plan with no escalations approves itself and implementation continues in the same session. |
+| `planning.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | The **plan-review gate**. An eligible plan with no escalations approves itself. In a split workflow the selected implementer picks up the saved plan. |
 | `dispatch.planRefined: true` | `~/.config/cenci/config.json` | `false` | The **manual planning launch**. `cenci dispatch` starts planning sessions for `Refined` tickets and re-plans stale plans by itself. |
 | `automerge` policy block | repo `.cenci/config.json` (committed) | absent = deny | Nothing on its own — it *defines* the risk envelope automerge is allowed to act inside. |
 | `automerge.enabled: true` | `~/.config/cenci/config.json` | `false` | The **merge gate**. `cenci babysit` merges the PR itself once every condition holds. |

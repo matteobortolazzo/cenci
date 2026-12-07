@@ -53,8 +53,10 @@ type RepoConfig struct {
 	Dir     string `json:"dir"`
 	Session string `json:"session"`
 
-	Mode  json.RawMessage `json:"mode,omitempty"`
-	Agent json.RawMessage `json:"agent,omitempty"`
+	Mode           json.RawMessage `json:"mode,omitempty"`
+	Agent          json.RawMessage `json:"agent,omitempty"`
+	PlanAgent      json.RawMessage `json:"planAgent,omitempty"`
+	ImplementAgent json.RawMessage `json:"implementAgent,omitempty"`
 
 	Filters json.RawMessage `json:"filters,omitempty"`
 	Filter  RepoFilter      `json:"-"`

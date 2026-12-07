@@ -7,6 +7,8 @@ type StateSnapshot struct {
 	// modes. Its absence identifies a pre-capability daemon, even before its
 	// dispatch loop has published a state.
 	LocalModeSupport bool `json:"localModeSupport,omitempty"`
+	// StageAgentSupport identifies daemons that read per-stage client overrides.
+	StageAgentSupport bool `json:"stageAgentSupport,omitempty"`
 	// Timestamp is the RFC 3339 time at which the daemon built this snapshot.
 	Timestamp string `json:"timestamp"`
 	// Windows is the current set of tracked windows, one entry per window.

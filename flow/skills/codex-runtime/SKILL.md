@@ -8,6 +8,9 @@ user-invocable: false
 
 - Every normal-mode invocation starts with `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"` before any checkpoint, workflow, or GitHub mutation; if it exits non-zero (Node.js 18+ is not on PATH), stop and report its one-line stderr message. The script is silent when Node 18 or newer is present and changes no state.
 - Planning workflows (configure, refine, implement, address-review, refactor, maintain) plan only in Plan mode and hand the approved plan to a fresh `apply` through the **Approved-plan handoff** section below; every companion's `codex.md` references that section and never restates it. `skills/refine/codex.md` owns refine's pre-write checks and independent automerge policy.
+  The only unattended implement exception is the finite `--plan-only` dispatch
+  route specified in `implement/codex.md`: it runs in Default mode, uses the shared
+  pipeline authorization instead of a Codex apply checkpoint, and cannot execute.
 - Persist phase state at `.cenci/checkpoints/<workflow>-<target>.json` with `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" <init|advance|block|complete|get|clear> <path> [<workflow> <target> [<phase>]] [flags] | verify <path> <workflow> <target> | digest <plan-path>`. The helper is a strict schema-v2 state machine and writes atomically (temp file, `fsync`, rename).
   Store workflow, target, phase, plan path, worktree, last completed gate, and status.
   The contract below is Codex-only; Claude Code skills do not use it.
@@ -35,7 +38,7 @@ user-invocable: false
   flow plugin does not prove the write guards are watching the session. Every mutating Codex
   workflow runs `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan` at the start of each normal-mode
   (mutating) invocation, after `project-core`'s configured-repo check and before its first
-  mutation: `implement` apply, `address-review`, `refactor`, `refine`, `configure`, `maintain`
+  mutation: `implement` apply and dispatched plan-only, `address-review`, `refactor`, `refine`, `configure`, `maintain`
   (apply, including `backlog`'s GitHub path) and `sync`, the supervisor-started `ci-repair` and
   `babysit-attention` sessions (the latter before `cenci babysit reset` and before `cenci babysit stop`),
   and `babysit`'s Codex arm step. For `implement`, `address-review`, `refactor`, `refine`, `configure`

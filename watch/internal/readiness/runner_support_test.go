@@ -2,10 +2,11 @@ package readiness
 
 import (
 	"fmt"
-	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 	"net"
 	"strings"
 	"testing"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
 func TestSetupRequiresPositiveEvidenceFromAnAlreadyRunningDaemon(t *testing.T) {
@@ -15,12 +16,14 @@ func TestSetupRequiresPositiveEvidenceFromAnAlreadyRunningDaemon(t *testing.T) {
 		t.Fatalf("fresh machine: %v", err)
 	}
 	for _, tc := range []struct {
-		wire string
-		want bool
+		wire  string
+		want  bool
+		stage bool
 	}{
-		{`{"timestamp":"legacy","windows":[],"summary":{}}`, false},
-		{`{"localModeSupport":true,"windows":[],"summary":{}}`, true},
-		{`{malformed`, false},
+		{`{"timestamp":"legacy","windows":[],"summary":{}}`, false, false},
+		{`{"localModeSupport":true,"windows":[],"summary":{}}`, true, false},
+		{`{"localModeSupport":true,"stageAgentSupport":true,"windows":[],"summary":{}}`, true, true},
+		{`{malformed`, false, false},
 	} {
 		t.Run(tc.wire, func(t *testing.T) {
 			l, err := net.Listen("unix", watch.DefaultSocketPath())
@@ -30,17 +33,24 @@ func TestSetupRequiresPositiveEvidenceFromAnAlreadyRunningDaemon(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				c, err := l.Accept()
-				if err == nil {
+				for range 2 {
+					c, err := l.Accept()
+					if err != nil {
+						return
+					}
 					_, _ = fmt.Fprintln(c, tc.wire)
 					_ = c.Close()
 				}
 			}()
 			err = CheckRunnerSupport("o/r")
+			stageErr := CheckStageRunnerSupport()
 			_ = l.Close()
 			<-done
 			if (err == nil) != tc.want || (strings.Contains(tc.wire, "legacy") && !strings.Contains(err.Error(), "daemon restart")) {
 				t.Fatalf("got %v, want support=%v", err, tc.want)
+			}
+			if (stageErr == nil) != tc.stage {
+				t.Fatalf("got %v, want stage support=%v", stageErr, tc.stage)
 			}
 		})
 	}

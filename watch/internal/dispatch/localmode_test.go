@@ -22,6 +22,8 @@ func TestLocalModeBindsEveryDispatchToTheSelectedClient(t *testing.T) {
 		{`"mode":"eligible-automerge","agent":"opencode"`, "", "invalid local agent"},
 		{`"mode":"pr-only","agent":"claude"`, "claude", ""},
 		{`"mode":"eligible-automerge","agent":"claude"`, "claude", ""},
+		{`"mode":"pr-only","agent":"claude","implementAgent":"codex"`, "", reasonCodexImplementationUnsupported},
+		{`"mode":"pr-only","planAgent":"codex","implementAgent":"claude"`, "claude", ""},
 	} {
 		t.Run(tc.fields, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "config.json")

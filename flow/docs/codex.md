@@ -26,7 +26,7 @@ Explicitly mention `$cenci:configure`, `$cenci:refine`, `$cenci:implement`,
 `$cenci:review`, `$cenci:address-review`, `$cenci:refactor`, `$cenci:sync`,
 `$cenci:maintain`, or `$cenci:babysit`.
 
-The staged procedures are under active development. Their intended contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
+The staged procedures are under active development. Their intended interactive contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
 without mutations. A persist step then writes the plan artifact and its checkpoint, and a
 fresh `apply` verifies both before it updates GitHub and executes; see
 [Plan, persist and apply](#plan-persist-and-apply). Implementation uses `.cenci/checkpoints/`,
@@ -162,7 +162,20 @@ The Plan-mode self-check applies to the planning request only. `persist` and `ap
 
 A Claude Code `.plans/<id>-<slug>.md` file with no Codex checkpoint is not an approved plan: Codex `apply` stops with zero writes and tells you to plan in Codex. Planning again over a checkpoint whose `status` is `planned` (approved, never applied) or `complete` (a finished run keeps its last real phase, such as `pr`) replaces it, and `apply` marks a finished run `complete` so this works after a normal finish; the replacing `clear` comes only after the new artifact is written and digested. A run in flight (`status` `running` or `needs-input`), or any other `status` (an unrecognised legacy v1 status included), is refused as in flight with its resume `apply` command, and clearing it takes an explicit, user-run `checkpoint.mjs clear` (see step 3). `apply` never clears a checkpoint: when it stops on `verify` because of a leftover or terminal checkpoint, run that `clear` yourself, then plan and persist again.
 
-**Unattended launches.** Dispatch's `implement` launches Codex without a human in Plan mode, so it shows the self-check line and ends its turn instead of planning. Babysit's `babysit-review` (the `address-review` skill's finite receipt branch) takes the finite branch and needs no Plan-mode turn. That is intended: approving a plan always needs a person, and before this handoff those launches did not reliably plan either. Plan and persist in an attended session, then let `cenci run <workflow> apply <target> --agent codex` resume unattended.
+**Unattended launches.** An explicitly configured split workflow can route ticket
+planning to Codex and ready-plan pickup to Claude Code. The dispatch-only planning
+path uses the shared lean-planning policy to authorize and persist the exact plan
+in an unattended session.
+It stops at ready-for-pickup without creating an implementation worktree. Holds or
+changed plans still block automatic pickup. See [choose the planning and implementation clients](../../docs/autonomous-loop.md#choose-the-planning-and-implementation-clients).
+The split path has simulated coverage. Installed native acceptance is tracked in
+[#1196](https://github.com/matteobortolazzo/cenci/issues/1196).
+
+Without a split configuration, the legacy Codex dispatch planning launch still
+hits the Plan-mode self-check. Plan and persist in an attended session, then let
+`cenci run <workflow> apply <target> --agent codex` resume the approved artifact.
+Babysit's `babysit-review` (the `address-review` skill's finite receipt branch)
+continues to take the finite branch and needs no Plan-mode turn.
 
 ## Native goals
 

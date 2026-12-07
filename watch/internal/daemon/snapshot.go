@@ -19,10 +19,11 @@ func (d *Daemon) broadcast() {
 
 func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 	snap := ipc.StateSnapshot{
-		LocalModeSupport: true,
-		Timestamp:        time.Now().UTC().Format(time.RFC3339),
-		Headroom:         d.headroom,
-		Dispatch:         d.dispatch,
+		LocalModeSupport:  true,
+		StageAgentSupport: true,
+		Timestamp:         time.Now().UTC().Format(time.RFC3339),
+		Headroom:          d.headroom,
+		Dispatch:          d.dispatch,
 	}
 
 	type entry struct {

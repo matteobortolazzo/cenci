@@ -16,7 +16,7 @@ func (h setupHost) preview(opts dispatch.SetupChoices) (*dispatch.SetupPlan, []s
 	if err != nil {
 		return nil, nil, err
 	}
-	if opts.Mode == localmode.Off {
+	if opts.StagesOnly || opts.Mode == localmode.Off {
 		return before, nil, nil
 	}
 	cfg, err := dispatch.LoadConfig(h.config)
@@ -47,7 +47,7 @@ func (h setupHost) preview(opts dispatch.SetupChoices) (*dispatch.SetupPlan, []s
 		if strings.EqualFold(opts.Identity.Repo, r.Repo) {
 			continue
 		}
-		mode := localmode.Parse(r.Mode, r.Agent)
+		mode := localmode.Parse(r.Mode, r.Agent, r.PlanAgent, r.ImplementAgent)
 		if !cfg.LoopEnabled && mode.WorkHold() == "" {
 			loopRepos = append(loopRepos, r.Repo)
 		}

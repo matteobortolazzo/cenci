@@ -28,7 +28,7 @@ func TestAutonomyStatusChecksActualDefaultAndLocalClaims(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("XDG_STATE_HOME", filepath.Join(private, "state"))
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(private, "config"))
-	serveDaemonSnapshot(t, watch.StateSnapshot{LocalModeSupport: true, Dispatch: &watch.DispatchState{DaemonRunning: true, Enabled: true, Interval: "5m"}})
+	serveDaemonSnapshot(t, watch.StateSnapshot{LocalModeSupport: true, StageAgentSupport: true, Dispatch: &watch.DispatchState{DaemonRunning: true, Enabled: true, Interval: "5m"}})
 	bin := t.TempDir()
 	realGit, err := exec.LookPath("git")
 	if err != nil {
@@ -81,16 +81,18 @@ esac
 	}
 	commit()
 	config := filepath.Join(private, "config", "cenci", "config.json")
+	stageFields := ""
 	configure := func(mode string, fleet bool) {
-		write(config, fmt.Sprintf(`{"sandbox":false,"automerge":{"enabled":%t},"dispatch":{"daemonInterval":"5m","loopEnabled":true,"planRefined":true,"repos":[{"repo":"test/repo","dir":%q,"mode":%q,"agent":"claude","session":"cenci"}]}}`, fleet, dir, mode), 0600)
+		write(config, fmt.Sprintf(`{"sandbox":false,"automerge":{"enabled":%t},"dispatch":{"daemonInterval":"5m","loopEnabled":true,"planRefined":true,"repos":[{"repo":"test/repo","dir":%q,"mode":%q,"agent":"claude","session":"cenci"%s}]}}`, fleet, dir, mode, stageFields), 0600)
 	}
+	wantPlanner := "claude"
 	assert := func(want string) {
 		t.Helper()
 		cmd := exec.Command(binaryPath, "autonomy", "status", "--json")
 		cmd.Dir = dir
 		out, err := cmd.Output()
-		var report struct{ Mode string }
-		if json.Unmarshal(out, &report) != nil || report.Mode != want || err != nil {
+		var report struct{ Mode, PlanAgent, ImplementAgent string }
+		if json.Unmarshal(out, &report) != nil || report.Mode != want || report.PlanAgent != wantPlanner || report.ImplementAgent != "claude" || err != nil {
 			t.Fatalf("status: %v, want %s: %s", err, want, out)
 		}
 	}
@@ -101,6 +103,16 @@ esac
 	assert("PR-only")
 	commit()
 	assert("eligible-automerge")
+	write(filepath.Join(bin, "codex"), "#!/bin/sh\nexit 0\n", 0700)
+	stageFields = `,"planAgent":"codex","implementAgent":"claude"`
+	wantPlanner = "codex"
+	configure("eligible-automerge", true)
+	assert("eligible-automerge")
+	configure("pr-only", true)
+	assert("PR-only")
+	stageFields = ""
+	wantPlanner = "claude"
+	configure("eligible-automerge", true)
 	t.Setenv("TEST_WORKING", `[{"number":42}]`)
 	assert("not ready (another runner appears active)")
 	write(filepath.Join(policyDir, "pipeline", "42.json"), `{"id":"42","schemaVersion":2,"stage":"prepared","labels":["Working"]}`, 0600)
