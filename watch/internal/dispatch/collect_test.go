@@ -262,8 +262,8 @@ func TestCollectRepoTickets_MilestoneShapes(t *testing.T) {
 		switch {
 		case strings.HasPrefix(call, "issue list "):
 			issueLists++
-			if !strings.Contains(call, " --json number,title,body,labels,assignees,blockedBy,milestone,author ") {
-				t.Errorf("issue list argv = %q, want the --json field list ending in milestone,author", call)
+			if !strings.Contains(call, " --json number,title,body,labels,assignees,blockedBy,milestone,author,subIssuesSummary ") {
+				t.Errorf("issue list argv = %q, want the --json field list ending in milestone,author,subIssuesSummary", call)
 			}
 			if strings.Contains(call, "--milestone") || strings.Contains(call, "--label") || strings.Contains(call, "--search") {
 				t.Errorf("issue list argv = %q, must stay unfiltered (no --milestone/--label/--search)", call)

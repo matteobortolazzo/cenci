@@ -1053,6 +1053,17 @@ failing gate is the logged skip reason):
 3. a matching plan for the ticket exists with `status: planned` (or, on the resume
    path, `status: awaiting-input`) — **skipped for a planning pickup**, which by
    definition has no plan file matched yet;
+3.5. **parent gate** (#1616) — the ticket has no open native GitHub sub-issue, else
+   `parent with open sub-issues` on every pickup path (planning pickup, re-plan,
+   `Planned` launch, `Input Needed` resume); a ticket with no sub-issues, or only
+   closed ones, is unaffected. It runs after gates 2–3, so a non-candidate parent keeps
+   its usual reason, and before the resume answer probe, the re-plan trust gate and every
+   slot gate, so a parent never takes a trust probe or a concurrency slot. The count
+   rides the collector's single `gh issue list` call (the `subIssuesSummary` field, gh
+   >= 2.94.0 like `blockedBy`), so it costs no per-ticket call. Fail-closed: a summary
+   `gh` returns but the collector cannot read (null, wrong type, inconsistent counts)
+   holds that ticket with `sub-issue state unreadable`; an old `gh` that does not know
+   the field fails the repo's collection with the same upgrade error as `blockedBy`;
 4. the plan is fresh — default-branch commits since its `planCommitSha` are within
    `planStalenessTolerance` (else, with `dispatch.planRefined: false`, terminal
    `plan stale, re-plan`; with it `true`, an autonomous *re-plan* dispatch instead
@@ -1867,7 +1878,7 @@ gh issue edit <ticket> --repo <owner>/<repo> --add-blocked-by <blocker>
 Native links cost nothing extra to read: each blocker's state arrives inline with
 the ticket in the collector's single `gh issue list --json ...,blockedBy` call, so
 no follow-up API call is made per dependency. This requires **gh >= 2.94.0**; an
-older gh does not know the `blockedBy` JSON field and the collector fails the pass
+older gh does not know the `blockedBy` (or `subIssuesSummary`, see the parent gate above) JSON field and the collector fails the pass
 with an explicit upgrade message rather than silently ignoring every native link.
 
 For **in-flight tickets refined before native links existed**, the legacy body-text

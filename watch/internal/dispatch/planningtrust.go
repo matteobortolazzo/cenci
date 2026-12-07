@@ -65,6 +65,11 @@ func planningTrustCandidate(t Ticket, in Inputs, plan *Plan, filter RepoFilter) 
 	if _, gated := filterSkip(filter, t); gated {
 		return false
 	}
+	// A parent (#1616) is skipped by decideTicket's parent gate before any
+	// pickup can launch, so it never earns a trust probe.
+	if _, gated := parentGateSkip(t); gated {
+		return false
+	}
 	key := planKey(t.Repo, t.Number)
 	if _, gated := planProbeSkip(in.PlanProbes[key]); gated {
 		return false
