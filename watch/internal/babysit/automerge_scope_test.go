@@ -60,6 +60,57 @@ func TestResolveProjectScopes_AgreesWithEnforcementForFilesUnderTheProject(t *te
 	}
 }
 
+// The resolution must equal what enforcement decides for a real changed file
+// inside the project's directory, including path spellings the ownership
+// rule does not match (a trailing slash, ".") and nested projects.
+func TestResolveProjectScopes_AgreesWithEnforcementForPathSpellingsAndNesting(t *testing.T) {
+	const malformedTop = `"automerge": {"maxChangedFiles": 10}`
+	const ownBlock = `"automerge": {"maxChangedFiles": 3, "maxDiffLines": 30}`
+	cases := []struct {
+		name string
+		raw  string
+		// slug -> a real changed file inside that project's directory
+		files map[string]string
+	}{
+		{
+			name:  "trailing slash path",
+			raw:   `{"projects":[{"slug":"api","path":"packages/api/",` + ownBlock + `}],` + malformedTop + `}`,
+			files: map[string]string{"api": "packages/api/x.go"},
+		},
+		{
+			name:  "dot path",
+			raw:   `{"projects":[{"slug":"root","path":".",` + ownBlock + `}],` + malformedTop + `}`,
+			files: map[string]string{"root": "x.go"},
+		},
+		{
+			name: "nested child without a block under a parent with one",
+			raw: `{"projects":[{"slug":"pkgs","path":"packages",` + ownBlock + `},` +
+				`{"slug":"api","path":"packages/api"}],` + malformedTop + `}`,
+			files: map[string]string{"pkgs": "packages/readme.md", "api": "packages/api/x.go"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg repoConfigFile
+			if err := json.Unmarshal([]byte(tc.raw), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			scopes := resolveScopesFor(t, tc.raw)
+			for slug, file := range tc.files {
+				owner := ownerBlock(cfg, file)
+				_, reason := resolvePolicy(cfg, []string{file})
+				got := scopeBySlug(t, scopes, slug)
+				if want := owner != nil && owner == cfg.Automerge; got.Inherits != want {
+					t.Errorf("%s: Inherits = %v, enforcement for %s inherits = %v", slug, got.Inherits, file, want)
+				}
+				if got.DenyReason != reason {
+					t.Errorf("%s: DenyReason = %q, enforcement for %s = %q", slug, got.DenyReason, file, reason)
+				}
+			}
+		})
+	}
+}
+
 func TestResolveProjectScopes_NoTopLevelBlockDeniesAsAbsent(t *testing.T) {
 	scopes := resolveScopesFor(t, `{"projects":[{"slug":"api","path":"packages/api"}]}`)
 	got := scopeBySlug(t, scopes, "api")

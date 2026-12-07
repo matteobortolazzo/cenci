@@ -216,6 +216,27 @@ func TestAutomergeStatus_ProjectWithoutBlockDeniesWhenTopLevelMalformed(t *testi
 	requireNoStatusLine(t, lines, "  api: inherits top-level")
 }
 
+// A wrong-typed field makes the whole file unreadable to babysit, so status
+// reports that instead of per-scope lines.
+func TestAutomergeStatus_WrongTypedFieldReportsUnreadableWithoutScopeLines(t *testing.T) {
+	lines := automergeStatusLines(t, `{
+  "projects": [{"slug": "api", "path": "packages/api"}],
+  "automerge": {"maxChangedFiles": "x", "maxDiffLines": 400}
+}`)
+	found := false
+	for _, l := range lines {
+		if strings.HasPrefix(l, "Repo policy: unreadable or malformed — every PR denies until fixed") {
+			found = true
+		}
+		if strings.HasPrefix(l, "  api:") || strings.HasPrefix(l, "  top-level:") {
+			t.Errorf("unexpected per-scope line %q", l)
+		}
+	}
+	if !found {
+		t.Errorf("no unreadable-or-malformed line; got:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
 // --json keeps its shape and exit code; an inheriting project only gains the
 // additive "inherits" marker (#1618).
 func TestAutomergeStatus_JSONMarksInheritingProject(t *testing.T) {

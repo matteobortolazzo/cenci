@@ -386,6 +386,20 @@ func TestSummarizeRepoPolicy_AbsentAndMalformed(t *testing.T) {
 			t.Error("SummarizeRepoPolicy on malformed JSON returned nil error, want error")
 		}
 	})
+	// babysit's fetchPolicy decodes typed blocks, so a wrong-typed field makes
+	// the whole file unreadable to enforcement (#1618): no per-scope summary.
+	t.Run("wrong-typed block field", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, ".cenci", "config.json"),
+			`{"projects":[{"slug":"api","path":"api"}],"automerge":{"maxChangedFiles":"x","maxDiffLines":400}}`)
+		sum, err := SummarizeRepoPolicy(dir)
+		if err == nil {
+			t.Fatalf("SummarizeRepoPolicy on a wrong-typed field returned nil error, scopes %+v", sum.Scopes)
+		}
+		if len(sum.Scopes) != 0 {
+			t.Errorf("scopes = %+v, want none when the file is unreadable", sum.Scopes)
+		}
+	})
 }
 
 // -- SetPlanningAttended / QueryPlanningAttended (#1086) --------------------

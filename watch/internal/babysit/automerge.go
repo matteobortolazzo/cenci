@@ -1047,8 +1047,7 @@ type ProjectScopeResolution struct {
 
 // ResolveProjectScopes parses a .cenci/config.json and resolves each project
 // through the same ownerBlock/resolvePolicy path enforcement uses, probing
-// with the project's own path (owned by that project, never by a shorter
-// prefix), so a status surface cannot drift from what babysit does. Results
+// with a file directly inside the project's directory, so a status surface cannot drift from what babysit does. Results
 // follow the projects[] order.
 func ResolveProjectScopes(configJSON []byte) ([]ProjectScopeResolution, error) {
 	var cfg repoConfigFile
@@ -1057,8 +1056,12 @@ func ResolveProjectScopes(configJSON []byte) ([]ProjectScopeResolution, error) {
 	}
 	out := make([]ProjectScopeResolution, 0, len(cfg.Projects))
 	for _, p := range cfg.Projects {
-		owner := ownerBlock(cfg, p.Path)
-		_, reason := resolvePolicy(cfg, []string{p.Path})
+		// A real changed file is a clean repo-relative path, so the probe is
+		// the cleaned directory plus a file name; fileOwnedByProject still
+		// sees the raw p.Path, exactly as it does for a real file.
+		probe := filepath.ToSlash(filepath.Join(p.Path, "x"))
+		owner := ownerBlock(cfg, probe)
+		_, reason := resolvePolicy(cfg, []string{probe})
 		out = append(out, ProjectScopeResolution{
 			Slug:       p.Slug,
 			Inherits:   owner != nil && owner == cfg.Automerge,
