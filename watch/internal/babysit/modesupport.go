@@ -84,13 +84,18 @@ func modeSupervisorInventory() ([]State, error) {
 			return nil, fmt.Errorf("babysit inventory unreadable: verify supervisor state %q before setup", name)
 		}
 		owners[name] = s.PID
-		if s.PID > 0 && !processGone(s.PID) {
-			// A recycled or hidden PID is not evidence that the identified
-			// supervisor understands this capability.
-			if !processOwned(s.PID, s.PR) {
-				s.LocalModeSupport = false
-			}
-		} else if !supervisorLive(s) {
+		alive := s.PID > 0 && !processGone(s.PID)
+		switch {
+		case alive && processOwned(s.PID, s.PR):
+		case alive && !processForeign(s.PID, s.PR):
+			// A hidden PID could still be the supervisor, so it stays active,
+			// but it is no evidence that the supervisor understands this
+			// capability.
+			s.LocalModeSupport = false
+		case !supervisorLive(s):
+			// Gone, or a live PID that is definitely another process (recycled
+			// after a reboot): no supervisor, the same verdict supervisorLive
+			// gives everywhere else.
 			continue
 		}
 		active = append(active, s)

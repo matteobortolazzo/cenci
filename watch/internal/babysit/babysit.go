@@ -2440,8 +2440,28 @@ func defaultProcessOwned(pid int, pr string) bool {
 		}
 		return syscall.Kill(pid, 0) == nil
 	}
-	cmdline := strings.ReplaceAll(string(b), "\x00", " ")
+	return cmdlineIsSupervisor(b, pr)
+}
+
+func cmdlineIsSupervisor(raw []byte, pr string) bool {
+	cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
 	return strings.Contains(cmdline, "babysit") && strings.Contains(cmdline, pr)
+}
+
+// processForeign is a test seam over defaultProcessForeign: it reports whether
+// a live pid is definitely a different process than the PR's supervisor.
+var processForeign = defaultProcessForeign
+
+// defaultProcessForeign is true only when the pid's command line is readable
+// and does not belong to the supervisor for pr (a recycled pid). An unreadable
+// command line (a hidden pid, no procfs) is "could not determine", never
+// foreign, so a caller keeps its conservative path.
+func defaultProcessForeign(pid int, pr string) bool {
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err != nil {
+		return false
+	}
+	return !cmdlineIsSupervisor(b, pr)
 }
 
 // processGone is a test seam over defaultProcessGone: it reports whether a
