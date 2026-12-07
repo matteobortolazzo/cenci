@@ -41,7 +41,7 @@ func launchHerdr(opts Opts, name string, argv []string, provenance string, out i
 	}
 	path, err := exec.LookPath("herdr-core")
 	if err != nil {
-		return fmt.Errorf("Herdr Core launcher unavailable: %w", err)
+		return fmt.Errorf("locating Herdr Core launcher: %w", err)
 	}
 	ensureDaemon()
 	// run --bg only waits for Core to create the terminal. The agent remains
@@ -57,7 +57,7 @@ func launchHerdr(opts Opts, name string, argv []string, provenance string, out i
 	data, err := cmd.Output()
 	if err != nil {
 		if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) {
-			return fmt.Errorf("Herdr Core launch status unknown: %w; inspect herdr-core ls before retrying", err)
+			return fmt.Errorf("unknown Herdr Core launch status: %w; inspect herdr-core ls before retrying", err)
 		}
 		return fmt.Errorf("launching Herdr terminal %q: %w", name, err)
 	}
@@ -65,7 +65,7 @@ func launchHerdr(opts Opts, name string, argv []string, provenance string, out i
 		Address string `json:"address"`
 	}
 	if json.Unmarshal(data, &receipt) != nil || !herdrLocalAddress.MatchString(receipt.Address) {
-		return fmt.Errorf("Herdr Core returned an invalid launch receipt; inspect herdr-core ls before retrying")
+		return fmt.Errorf("invalid Herdr Core launch receipt; inspect herdr-core ls before retrying")
 	}
 	_, err = fmt.Fprintln(out, receipt.Address)
 	return err
