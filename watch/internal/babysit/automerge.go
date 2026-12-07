@@ -921,6 +921,7 @@ type policyBlock struct {
 // what resolvePolicy needs: the project's path prefix and its own automerge
 // block (nil when the project sets none).
 type projectPolicy struct {
+	Slug      string       `json:"slug"`
 	Path      string       `json:"path"`
 	Automerge *policyBlock `json:"automerge"`
 }
@@ -1032,6 +1033,39 @@ func ownerBlock(cfg repoConfigFile, file string) *policyBlock {
 		return best.Automerge
 	}
 	return cfg.Automerge
+}
+
+// ProjectScopeResolution is what enforcement does for a changed file at one
+// projects[] entry's path (#1618), for status surfaces: Inherits is true when
+// the project's applicable block is the top-level one, and DenyReason is
+// resolvePolicy's own denial reason for that file ("" when it admits).
+type ProjectScopeResolution struct {
+	Slug       string
+	Inherits   bool
+	DenyReason string
+}
+
+// ResolveProjectScopes parses a .cenci/config.json and resolves each project
+// through the same ownerBlock/resolvePolicy path enforcement uses, probing
+// with the project's own path (owned by that project, never by a shorter
+// prefix), so a status surface cannot drift from what babysit does. Results
+// follow the projects[] order.
+func ResolveProjectScopes(configJSON []byte) ([]ProjectScopeResolution, error) {
+	var cfg repoConfigFile
+	if err := json.Unmarshal(configJSON, &cfg); err != nil {
+		return nil, err
+	}
+	out := make([]ProjectScopeResolution, 0, len(cfg.Projects))
+	for _, p := range cfg.Projects {
+		owner := ownerBlock(cfg, p.Path)
+		_, reason := resolvePolicy(cfg, []string{p.Path})
+		out = append(out, ProjectScopeResolution{
+			Slug:       p.Slug,
+			Inherits:   owner != nil && owner == cfg.Automerge,
+			DenyReason: reason,
+		})
+	}
+	return out, nil
 }
 
 // fileOwnedByProject reports whether file falls under path: an exact match or

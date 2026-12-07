@@ -2837,7 +2837,11 @@ empty state: the stop is refused with a fixed reason and the file is kept.
   when none exists. `status` (and every toggle) also prints an informational
   per-scope summary of the current repo's `.cenci/config.json` policy blocks
   (working tree; enforcement below always reads the PR's base branch), plus
-  `--json` for scripting.
+  `--json` for scripting. A project without its own block prints
+  `<project>: inherits top-level` (the same fallback enforcement applies,
+  resolved by the same code; `--json` marks it `"inherits": true`), or
+  `inherits top-level — denies (…)` when that top-level block is malformed, and
+  `absent — denies (policy absent)` only when there is no top-level block either.
 - The grant inputs match the pin and the PR is not a fork. At arm (or on the first
   tick whose `gh pr view` succeeds, when arming's read failed) babysit pins the PR's
   closing-issue set (sorted, de-duplicated) and its base ref as `automergePin`, and never
