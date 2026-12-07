@@ -976,3 +976,75 @@ func requireFileContains(t *testing.T, path, want string) {
 		t.Errorf("%s lacks %q:\n%s", path, want, data)
 	}
 }
+
+// -- zero-byte config -----------------------------------------------------
+
+// A zero-byte config.json (for example a truncated write or `touch`) is an
+// empty config, not a parse error: every raw-config writer and reader treats
+// it like a missing file and rewrites it into valid JSON.
+func TestRawConfigTreatsZeroByteFileAsEmpty(t *testing.T) {
+	identity := RepoIdentity{Repo: "owner/name", Dir: "/abs/repo"}
+	writers := map[string]func(path string) error{
+		"EnrollRepo": func(path string) error {
+			_, _, err := EnrollRepo(path, identity, "work")
+			return err
+		},
+		"SetLoopEnabled":      func(path string) error { return SetLoopEnabled(path, true) },
+		"SetPlanRefined":      func(path string) error { return SetPlanRefined(path, true) },
+		"SetAutomergeEnabled": func(path string) error { return SetAutomergeEnabled(path, true) },
+		"PreviewSetup+Apply": func(path string) error {
+			plan, err := PreviewSetup(path, SetupChoices{Identity: identity, Decline: true})
+			if err != nil {
+				return err
+			}
+			return plan.Apply()
+		},
+	}
+	for name, write := range writers {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			writeFile(t, path, "")
+			if err := write(path); err != nil {
+				t.Fatalf("%s over a zero-byte config: %v", name, err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal(data, &top); err != nil {
+				t.Fatalf("config is not valid JSON after %s: %v\n%s", name, err, data)
+			}
+		})
+	}
+
+	// Nothing is enrolled, so UnenrollRepo is a no-op rather than a rewrite.
+	readers := map[string]func(path string) error{
+		"UnenrollRepo":          func(path string) error { _, err := UnenrollRepo(path, "owner/name"); return err },
+		"QueryEnrollment":       func(path string) error { _, err := QueryEnrollment(path, "owner/name"); return err },
+		"QueryPlanRefined":      func(path string) error { _, err := QueryPlanRefined(path); return err },
+		"QueryAutomergeEnabled": func(path string) error { _, err := QueryAutomergeEnabled(path); return err },
+		"Onboarding":            func(path string) error { _, err := Onboarding(path, "owner/name"); return err },
+	}
+	for name, read := range readers {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			writeFile(t, path, "")
+			if err := read(path); err != nil {
+				t.Fatalf("%s over a zero-byte config: %v", name, err)
+			}
+		})
+	}
+}
+
+func TestEnrollRepo_OverZeroByteConfigEnrolls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, "")
+	changed, _, err := EnrollRepo(path, RepoIdentity{Repo: "owner/name", Dir: "/abs/repo"}, "work")
+	if err != nil || !changed {
+		t.Fatalf("EnrollRepo = %v, %v", changed, err)
+	}
+	if cfg := mustDecodeConfig(t, path); !reposContains(cfg.Dispatch.Repos, "owner/name", "/abs/repo") {
+		t.Fatalf("repo not enrolled: %+v", cfg.Dispatch.Repos)
+	}
+}

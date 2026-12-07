@@ -301,6 +301,11 @@ func readRawConfig(path string) (map[string]json.RawMessage, error) {
 		return nil, fmt.Errorf("reading config %s: %w", path, err)
 	}
 	top := map[string]json.RawMessage{}
+	// A zero-byte file is an empty config, as before the fleet read bound.
+	// Whitespace-only content stays a parse error, as it always was.
+	if len(data) == 0 {
+		return top, nil
+	}
 	if err := json.Unmarshal(data, &top); err != nil {
 		return nil, fmt.Errorf("parsing config %s: %w", path, err)
 	}
