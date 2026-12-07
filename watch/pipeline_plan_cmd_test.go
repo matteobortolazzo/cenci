@@ -328,8 +328,10 @@ func TestPipelinePlanCheck_DispatchReplanRequiresCurrentRelease(t *testing.T) {
 	}
 	for _, tt := range []struct {
 		name, authorization, stage, extra, refusal string
+		fresh                                      bool
 	}{
 		{name: "matches", authorization: record("lean", digest), stage: "waiting_for_plan_approval"},
+		{name: "not stale", authorization: record("lean", digest), stage: "waiting_for_plan_approval", fresh: true, refusal: "dispatched replan requires a stale plan"},
 		{name: "held", authorization: record("held", digest), stage: "waiting_for_plan_approval", refusal: "awaiting human plan review"},
 		{name: "modified", authorization: record("lean", strings.Repeat("0", 64)), stage: "waiting_for_plan_approval", refusal: "plan changed since approval"},
 		{name: "unrecorded", stage: "waiting_for_plan_approval", refusal: "plan authorization unrecorded"},
@@ -354,6 +356,11 @@ func TestPipelinePlanCheck_DispatchReplanRequiresCurrentRelease(t *testing.T) {
 			}
 			cmd := exec.Command(binaryPath, "pipeline", "plan-check", "42", "--repo", repoDir, "--repo-slug", "o/r", "--state-dir", dir, "--dispatch-replan")
 			cmd.Env = pipelineEnv(fakeDir)
+			if tt.fresh {
+				freshGh := t.TempDir()
+				writeFakeGhTicketView(t, freshGh, "OPEN", "2026-07-20T19:00:00Z")
+				cmd.Env = pipelineEnv(freshGh)
+			}
 			out, err := cmd.Output()
 			var c planCheckContract
 			if jerr := json.Unmarshal(out, &c); jerr != nil {

@@ -228,7 +228,7 @@ Store each attachment's file path for passing to subagents (subagents share the 
 
 ## Ticket Readiness
 
-**Plan-only readiness.** Keep the UI classification below, but do not use the interactive warnings as questions: stop if the ticket is no longer Refined, is already In Review or Implemented, or unexpectedly carries Planned on a fresh route. Planned is expected for a stale replan and can also survive an escalation during a replan, so it is not a stop on the stale-replan or verified answered-draft route.
+**Plan-only readiness.** Keep the UI classification below, but skip all the interactive warnings: stop unless the digest positively shows an open ticket with readable labels, and stop if it carries Blocked, In Review or Implemented. A fresh route requires Refined without Planned. A stale replan requires Planned, and Planned can also survive an escalation during a replan, so it is not a stop on the verified answered-draft route.
 
 **If ticketless mode:** Skip the Ticket Readiness check entirely and proceed to the Pipeline. Still set `isUiTicket = true` when the task description matches the frontend classification in `### UI Classification` below (there are no labels to gate on, but Phases 4 and 9 use the flag for screenshots).
 

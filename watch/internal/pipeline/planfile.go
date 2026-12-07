@@ -91,8 +91,8 @@ var planCommitShaPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 type PlanCheckOpts struct {
 	ID              string
 	ReplanRequested bool
-	// DispatchReplan turns a stale verdict into a fail-closed, read-only
-	// preflight for replacing a dispatched plan. It never advances the stage.
+	// DispatchReplan only accepts a stale, currently authorized plan in a
+	// pre-execution stage. It never advances the stage.
 	DispatchReplan bool
 	RepoRoot       string
 	StateDir       string
@@ -214,6 +214,15 @@ func CheckPlan(o PlanCheckOpts) (State, PlanCheck, error) {
 
 	state, check, err := checkPlan(o, state)
 	check.Pipeline, check.PipelineWarnings = pipelineInfo(o, state, stateErr)
+	if o.DispatchReplan && check.Decision != "stale" {
+		if err == nil {
+			err = fmt.Errorf("dispatched replan requires a stale plan, got %s", check.Decision)
+		}
+		// In particular, "none" and "multiple" are not successful domain
+		// decisions for the strict replan flag, even though the plain
+		// plan-check CLI exits zero for them.
+		check.Decision = ""
+	}
 	return state, check, err
 }
 
