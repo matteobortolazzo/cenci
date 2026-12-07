@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -17,7 +18,7 @@ func TestSetupPreservesOtherEnrollmentsAndReplaysWithoutWriting(t *testing.T) {
 	if err := os.WriteFile(path, []byte(before), 0600); err != nil {
 		t.Fatal(err)
 	}
-	opts := SetupChoices{Identity: RepoIdentity{Repo: "o/r", Dir: "/work"}, Mode: "pr-only", Agent: "claude", Capacity: 2, Session: "existing", PlanRefined: true}
+	opts := SetupChoices{Identity: RepoIdentity{Repo: "o/r", Dir: "/work"}, Mode: "pr-only", Agent: "claude", Capacity: 2, Session: "existing", PlanRefined: true, Loop: true}
 	plan, err := PreviewSetup(path, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -63,6 +64,31 @@ func TestSetupPreservesOtherEnrollmentsAndReplaysWithoutWriting(t *testing.T) {
 	current, _ = os.ReadFile(path)
 	if !strings.Contains(string(current), `"future": 7`) || !strings.Contains(string(current), `"unknown": true`) {
 		t.Fatal("enroll lost unknown repo keys")
+	}
+}
+
+func TestSetupTurnsTheLoopOnOnlyWhenAuthorized(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	opts := SetupChoices{Identity: RepoIdentity{Repo: "o/r", Dir: "/work"}, Mode: "pr-only", Agent: "claude", Capacity: 1, Session: "s"}
+	plan, err := PreviewSetup(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, change := range plan.Changes {
+		if strings.HasPrefix(change, "dispatch.loopEnabled") || strings.HasPrefix(change, "dispatch.daemonInterval") {
+			t.Fatalf("loop switch changed without authorization: %q", change)
+		}
+	}
+	if plan.FleetChange {
+		t.Fatal("withheld loop switch reported as a fleet change")
+	}
+	opts.Loop = true
+	plan, err = PreviewSetup(path, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !plan.FleetChange || !slices.Contains(plan.Changes, "dispatch.loopEnabled = true") {
+		t.Fatalf("authorized loop switch missing: %q", plan.Changes)
 	}
 }
 

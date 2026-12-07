@@ -7,8 +7,10 @@ import (
 	"strings"
 )
 
-// preview inspects every other enrollment before proposing either fleet-wide
-// switch. An inconclusive read cannot establish that a switch is safe to enable.
+// preview inspects every other enrollment before proposing any fleet-wide
+// switch (dispatch loop, planning, automerge). An inconclusive read cannot
+// establish that a switch is safe to enable; a withheld switch stays as the
+// config has it and is named in a note with the command that turns it on.
 func (h setupHost) preview(opts dispatch.SetupChoices) (*dispatch.SetupPlan, []string, error) {
 	before, err := dispatch.PreviewSetup(h.config, opts)
 	if err != nil {
@@ -63,12 +65,8 @@ func (h setupHost) preview(opts dispatch.SetupChoices) (*dispatch.SetupPlan, []s
 			merging = append(merging, r.Repo)
 		}
 	}
-	if !cfg.LoopEnabled {
-		note := "dispatch loop: a running daemon reads the change within 60 seconds between passes"
-		if len(loopRepos) != 0 {
-			note += "; eligible work can also resume for " + strings.Join(loopRepos, ", ")
-		}
-		notes = append(notes, note)
+	if !cfg.LoopEnabled && len(loopRepos) == 0 {
+		notes = append(notes, "dispatch loop: a running daemon reads the change within 60 seconds between passes")
 	}
 	// A live babysit supervisor can watch a repo that was never enrolled in
 	// dispatch. No trusted enrolled checkout exists to rule its policy out.
@@ -88,8 +86,12 @@ func (h setupHost) preview(opts dispatch.SetupChoices) (*dispatch.SetupPlan, []s
 			}
 		}
 	}
+	opts.Loop = len(loopRepos) == 0
 	opts.PlanRefined = wantPlan && len(planning) == 0
 	opts.Automerge = wantMerge && len(merging) == 0
+	if len(loopRepos) > 0 {
+		notes = append(notes, fmt.Sprintf("not ready (dispatch loop off): may also resume dispatch for %s; review and run cenci dispatch loop on", strings.Join(loopRepos, ", ")))
+	}
 	if len(planning) > 0 {
 		notes = append(notes, fmt.Sprintf("not ready (fleet planning off): may also enable %s; review and run cenci dispatch plan-refined on", strings.Join(planning, ", ")))
 	}

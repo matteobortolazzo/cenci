@@ -12,13 +12,15 @@ import (
 	"strings"
 )
 
-// SetupChoices contains only machine-local selections. Fleet switches can
-// only be turned on here, after the caller has checked other enrolled repos.
+// SetupChoices contains only machine-local selections. Fleet switches
+// (Loop, PlanRefined, Automerge) can only be turned on here, after the caller
+// has checked that no other enrolled repo would be affected; a false switch is
+// left exactly as the config has it.
 type SetupChoices struct {
-	Identity                        RepoIdentity
-	Mode, Agent, Session            string
-	Capacity                        int
-	Decline, PlanRefined, Automerge bool
+	Identity                              RepoIdentity
+	Mode, Agent, Session                  string
+	Capacity                              int
+	Decline, Loop, PlanRefined, Automerge bool
 }
 
 // SetupPlan binds confirmation to the config that was previewed.
@@ -175,9 +177,11 @@ func (p *SetupPlan) setRepo(opts SetupChoices) error {
 		repos[index], _ = json.Marshal(entry)
 	}
 	if opts.Mode != "off" {
-		p.set(dispatchRaw, "dispatch.", "loopEnabled", true)
-		if _, ok := dispatchRaw["daemonInterval"]; !ok {
-			p.set(dispatchRaw, "dispatch.", "daemonInterval", "5m")
+		if opts.Loop {
+			p.set(dispatchRaw, "dispatch.", "loopEnabled", true)
+			if _, ok := dispatchRaw["daemonInterval"]; !ok {
+				p.set(dispatchRaw, "dispatch.", "daemonInterval", "5m")
+			}
 		}
 		if opts.PlanRefined {
 			p.set(dispatchRaw, "dispatch.", "planRefined", true)

@@ -85,7 +85,7 @@ started. Windows are never moved between servers.
 
 ## Set up automatic implementation on this host
 
-Run `cenci autonomy setup` from the checkout. The preview shows the local enrollment, selected client, repo capacity, session and any fleet switches the change would enable. Choose Claude Code and `pr-only` for implementation through PR creation. Choose `eligible-automerge` to allow eligible PRs to proceed through babysit's merge checks. Select `off` to suspend new automated work in this repo. A legacy enrollment keeps its existing behavior until you select a mode.
+Run `cenci autonomy setup` from the checkout. The preview shows the local enrollment, selected client, repo capacity, session and any fleet switches the change would enable. Choose Claude Code and `pr-only` for implementation through PR creation. Choose `eligible-automerge` to allow eligible PRs to proceed through babysit's merge checks. Select `off` to suspend new automated work in this repo. A legacy enrollment keeps its existing behavior until you select a mode. Setup never resumes a paused dispatch loop for other enrolled repos: if `dispatch.loopEnabled` is off and other repos would start dispatching, it stays off, the preview names them and `cenci dispatch loop on` turns it on deliberately.
 
 ```sh
 cenci autonomy setup --mode pr-only --agent claude --capacity 2 --yes
