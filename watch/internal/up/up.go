@@ -218,12 +218,25 @@ func StartDetached(ctx context.Context, o Opts, session string) error {
 	return start(ctx, o, session, true)
 }
 
-func start(ctx context.Context, o Opts, session string, detached bool) error {
-	if _, err := os.Stat(o.ConfigPath); err != nil {
+// CheckConfig reports whether the tmux config at path is present. A missing
+// file is ErrConfigMissing and names the installer command that installs only
+// the tmux defaults; any other stat failure is reported as unreadable. Presence
+// is all `cenci up` requires, so a modified or unmanaged file passes. Both
+// `cenci up` and the `cenci autonomy setup` preflight call it, so they print
+// the same message.
+func CheckConfig(path string) error {
+	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return fmt.Errorf("%w: %s does not exist; run `cenci-installer --tmux-defaults` to install it", ErrConfigMissing, o.ConfigPath)
+			return fmt.Errorf("%w: %s does not exist; run `cenci-installer tmux-defaults` to install it", ErrConfigMissing, path)
 		}
-		return fmt.Errorf("checking the tmux config %s: %w", o.ConfigPath, err)
+		return fmt.Errorf("checking the tmux config %s: %w", path, err)
+	}
+	return nil
+}
+
+func start(ctx context.Context, o Opts, session string, detached bool) error {
+	if err := CheckConfig(o.ConfigPath); err != nil {
+		return err
 	}
 	cenciSocket, err := tmux.CenciSocketPath()
 	if err != nil {

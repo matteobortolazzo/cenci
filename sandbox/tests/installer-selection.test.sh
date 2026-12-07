@@ -502,10 +502,12 @@ echo "case 9: a repeated --only is a usage error, never silent precedence"
 expect_usage_error only-repeated "--only given more than once" --only cenci-watch --only cenci-sandbox,cenci-watch
 expect_usage_error only-repeated-forms "--only given more than once" --only=cenci-watch --only cenci-watch
 
-echo "case 10: --only is a usage error in doctor and uninstall, and nothing runs or is removed"
+echo "case 10: --only is a usage error in doctor, uninstall and tmux-defaults, and nothing runs or is removed"
 for spec in "doctor-flag-after|doctor|doctor --only cenci-watch" \
             "doctor-flag-before|doctor|--only cenci-watch doctor" \
-            "uninstall-equals|uninstall|uninstall --only=cenci-watch"; do
+            "uninstall-equals|uninstall|uninstall --only=cenci-watch" \
+            "tmux-defaults-flag-after|tmux-defaults|tmux-defaults --only cenci-watch" \
+            "tmux-defaults-flag-before|tmux-defaults|--only cenci-watch tmux-defaults"; do
     IFS='|' read -r name mode args <<<"${spec}"
     preinstall_plugins "${name}" cenci cenci-watch cenci-sandbox
     # shellcheck disable=SC2086 # args is intentionally word-split into argv tokens.
@@ -513,6 +515,7 @@ for spec in "doctor-flag-after|doctor|doctor --only cenci-watch" \
     assert_exit 2
     assert_contains "${CASE_ERR}" "--only is not supported in ${mode} mode"
     assert_empty "${CASE_CALLS}"
+    assert_empty "${CASE_CURL_LOG}"
     # The claude mock deletes the marker on `plugin uninstall` and the
     # marketplace file on `marketplace remove`, so these also catch a removal
     # that the empty calls log alone would already have flagged.

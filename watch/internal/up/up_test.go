@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -447,14 +448,64 @@ func TestRunMissingConfigFailsBeforeAnyWork(t *testing.T) {
 	if !errors.Is(err, up.ErrConfigMissing) {
 		t.Fatalf("Run error = %v, want ErrConfigMissing", err)
 	}
-	if !strings.Contains(err.Error(), "cenci-installer --tmux-defaults") {
-		t.Errorf("error %q does not name the installer fix", err)
+	if !strings.Contains(err.Error(), "run `cenci-installer tmux-defaults` to install it") {
+		t.Errorf("error %q does not name the narrow installer command", err)
+	}
+	if strings.Contains(err.Error(), "cenci-installer "+"--tmux-defaults") {
+		t.Errorf("error %q still names the full-chain flag as the remedy", err)
 	}
 	if h.daemonRuns != 0 {
 		t.Errorf("EnsureDaemon calls = %d, want 0", h.daemonRuns)
 	}
 	if calls := h.calls(); len(calls) != 0 {
 		t.Errorf("tmux calls = %v, want none", subcommands(calls))
+	}
+}
+
+func TestCheckConfigMissingNamesTheNarrowCommand(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "absent", "tmux.conf")
+
+	err := up.CheckConfig(path)
+	if !errors.Is(err, up.ErrConfigMissing) {
+		t.Fatalf("CheckConfig error = %v, want ErrConfigMissing", err)
+	}
+	for _, want := range []string{path, "run `cenci-installer tmux-defaults` to install it"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q lacks %q", err, want)
+		}
+	}
+}
+
+// A parent that is a regular file makes the stat fail with ENOTDIR, which is
+// not fs.ErrNotExist, so the result is deterministic even when run as root.
+func TestCheckConfigUnreadablePathIsNotReportedAsMissing(t *testing.T) {
+	parent := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(parent, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	err := up.CheckConfig(filepath.Join(parent, "tmux.conf"))
+	if err == nil {
+		t.Fatal("CheckConfig returned nil for a path whose stat fails")
+	}
+	if errors.Is(err, up.ErrConfigMissing) || errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("error %v must not be classified as a missing file", err)
+	}
+	if !strings.Contains(err.Error(), "checking the tmux config") {
+		t.Errorf("error %q lacks %q", err, "checking the tmux config")
+	}
+}
+
+// Presence is all `cenci up` requires: an unmanaged or locally modified file
+// passes the check.
+func TestCheckConfigExistingFilePasses(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "tmux.conf")
+	if err := os.WriteFile(path, []byte("set -g mouse on\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := up.CheckConfig(path); err != nil {
+		t.Fatalf("CheckConfig(existing unmanaged file) = %v, want nil", err)
 	}
 }
 

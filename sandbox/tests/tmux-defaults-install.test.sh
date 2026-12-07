@@ -27,6 +27,8 @@ CASE_SHASUM_ONLY=0  # 1: only a shasum wrapper on the mock PATH
 CASE_XDG=""         # non-empty: exported as XDG_CONFIG_HOME
 CASE_CORRUPT_CAT=0  # 1: a mock cat that makes the asset's body drift after it was hashed
 CASE_NO_WATCH=0     # 1: the mock claude never lists cenci-watch, so the installer prunes it from SELECTED
+CASE_LOG_CALLS=0    # 1: claude/codex/git/docker/podman/curl are logging fakes appending to ${CASE_CALLS}
+CASE_NO_CLIENT=0    # 1: neither claude nor codex is on the mock PATH
 
 sha256_of() {
     local out
@@ -161,19 +163,40 @@ prepare_checkout() {
     esac
 }
 
+# make_logging_fakes <bin> <calls-file> — replaces every tool an installer step
+# beyond the tmux defaults would call with a fake that only records its
+# invocation, so a test can prove none of them ran.
+make_logging_fakes() {
+    local bin="$1" calls="$2" tool
+    for tool in claude codex git docker podman curl; do
+        rm -f "${bin}/${tool}"
+        printf '#!/bin/sh\nprintf "%%s %%s\\n" "%s" "$*" >>"%s"\nexit 0\n' "${tool}" "${calls}" >"${bin}/${tool}"
+        chmod +x "${bin}/${tool}"
+    done
+}
+
 # setup_case <name> — fresh mock PATH, fake HOME (kept if pre-seeded), checkout.
 setup_case() {
     local name="$1"
     CASE_HOME="${WORK}/${name}/home"
     CASE_BIN="${WORK}/${name}/bin"
     CASE_OUTPUT="${WORK}/${name}/output"
+    CASE_ERR="${WORK}/${name}/stderr"
+    CASE_CALLS="${WORK}/${name}/calls"
     CASE_CONF="${CASE_HOME}/.config/cenci/tmux.conf"
     rm -rf "${CASE_BIN}"
     mkdir -p "${CASE_HOME}" "${CASE_BIN}"
+    : >"${CASE_CALLS}"
     make_common_tools "${CASE_BIN}"
     make_claude "${CASE_BIN}"
     make_curl "${CASE_BIN}"
     prepare_checkout "${CASE_HOME}"
+    if [[ "${CASE_LOG_CALLS}" -eq 1 ]]; then
+        make_logging_fakes "${CASE_BIN}" "${CASE_CALLS}"
+    fi
+    if [[ "${CASE_NO_CLIENT}" -eq 1 ]]; then
+        rm -f "${CASE_BIN}/claude" "${CASE_BIN}/codex"
+    fi
 }
 
 reset_case_knobs() {
@@ -183,6 +206,18 @@ reset_case_knobs() {
     CASE_XDG=""
     CASE_CORRUPT_CAT=0
     CASE_NO_WATCH=0
+    CASE_LOG_CALLS=0
+    CASE_NO_CLIENT=0
+}
+
+# installer_exec <mode-and-flags...> — runs install.sh in the scrubbed env of the
+# current case; the caller redirects stdout and stderr.
+installer_exec() {
+    local -a extra=()
+    [[ -z "${CASE_XDG}" ]] || extra=("XDG_CONFIG_HOME=${CASE_XDG}")
+    env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}:${CASE_HOME}/.local/bin" \
+        ${extra[@]+"${extra[@]}"} \
+        bash "${ROOT}/install.sh" "$@"
 }
 
 # run_installer <name> <mode-and-flags...> — scrubbed env, captured output.
@@ -190,12 +225,21 @@ run_installer() {
     local name="$1"
     shift
     setup_case "${name}"
-    local -a extra=()
-    [[ -z "${CASE_XDG}" ]] || extra=("XDG_CONFIG_HOME=${CASE_XDG}")
     set +e
-    env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}:${CASE_HOME}/.local/bin" \
-        ${extra[@]+"${extra[@]}"} \
-        bash "${ROOT}/install.sh" "$@" >"${CASE_OUTPUT}" 2>&1
+    installer_exec "$@" >"${CASE_OUTPUT}" 2>&1
+    CASE_EXIT=$?
+    set -e
+    reset_case_knobs
+}
+
+# run_installer_split <name> <mode-and-flags...> — like run_installer, but
+# stdout lands in ${CASE_OUTPUT} and stderr separately in ${CASE_ERR}.
+run_installer_split() {
+    local name="$1"
+    shift
+    setup_case "${name}"
+    set +e
+    installer_exec "$@" >"${CASE_OUTPUT}" 2>"${CASE_ERR}"
     CASE_EXIT=$?
     set -e
     reset_case_knobs
@@ -374,6 +418,8 @@ pty_feed="$(path_link_feed)n\n"
 run_installer_pty pty-decline "${pty_feed}" --no-build --no-lazyboards
 expect_exit_ok
 assert_contains "${CASE_OUTPUT}" "your own tmux config is never touched)? [Y/n]"
+assert_contains "${CASE_OUTPUT}" "skipped — install later with: cenci-installer tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "cenci-installer --tmux-defaults"
 [[ ! -e "${CASE_CONF}" ]]
 assert_not_contains "${CASE_OUTPUT}" "tmux -L cenci"
 
@@ -389,7 +435,8 @@ assert_contains "${CASE_OUTPUT}" "Reconciling plugins"
 assert_not_contains "${CASE_OUTPUT}" "Setting up tmux defaults"
 assert_not_contains "${CASE_OUTPUT}" "tmux defaults:"
 assert_not_contains "${CASE_OUTPUT}" "tmux -L cenci"
-assert_not_contains "${CASE_OUTPUT}" "skipped — install later with: cenci-installer --tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "skipped — install later with: cenci-installer tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "install later with: cenci-installer --tmux-defaults"
 
 echo "case: the shipped asset also resolves through the cenci-watch plugin cache (find_plugin_path cache branch)"
 CASE_ASSET=cache
@@ -483,7 +530,8 @@ keep_copy "${WORK}/${name}/home/.config/cenci/tmux.conf" explicit-modified
 run_installer "${name}" --yes --no-build --tmux-defaults
 expect_exit_ok
 assert_same "${WORK}/snap-explicit-modified" "${CASE_CONF}" "modified copy after explicit --tmux-defaults"
-assert_contains "${CASE_OUTPUT}" "remove ${CASE_CONF} and re-run: cenci-installer --tmux-defaults"
+assert_contains "${CASE_OUTPUT}" "remove ${CASE_CONF} and re-run: cenci-installer tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "re-run: cenci-installer --tmux-defaults"
 name=explicit-unmanaged
 mkdir -p "${WORK}/${name}/home/.config/cenci"
 printf 'set -g mouse off\n' >"${WORK}/${name}/home/.config/cenci/tmux.conf"
@@ -491,7 +539,8 @@ keep_copy "${WORK}/${name}/home/.config/cenci/tmux.conf" explicit-unmanaged
 run_installer "${name}" --yes --no-build --tmux-defaults
 expect_exit_ok
 assert_same "${WORK}/snap-explicit-unmanaged" "${CASE_CONF}" "unmanaged copy after explicit --tmux-defaults"
-assert_contains "${CASE_OUTPUT}" "remove ${CASE_CONF} and re-run: cenci-installer --tmux-defaults"
+assert_contains "${CASE_OUTPUT}" "remove ${CASE_CONF} and re-run: cenci-installer tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "re-run: cenci-installer --tmux-defaults"
 
 echo "case: a symlinked cenci/tmux.conf is unmanaged — never followed, replaced or deleted"
 name=symlink
@@ -625,7 +674,8 @@ if [[ "${doctor_exit}" -ne 0 ]]; then
     exit 1
 fi
 [[ "$(grep -c 'tmux defaults' "${CASE_OUTPUT}" || true)" -eq 1 ]]
-assert_contains "${CASE_OUTPUT}" "tmux defaults not installed — install with: cenci-installer --tmux-defaults"
+assert_contains "${CASE_OUTPUT}" "tmux defaults not installed — install with: cenci-installer tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "cenci-installer --tmux-defaults"
 name=doctor-managed
 write_managed "${WORK}/${name}/home/.config/cenci/tmux.conf" $'# shipped body\n'
 run_installer "${name}" doctor
@@ -666,7 +716,8 @@ run_installer preflight-no --yes --no-build --no-tmux-defaults
 expect_exit_ok
 # Positive control: the preflight did print the tmux-defaults line, with the
 # plain install hint rather than the "later in this run" wording.
-assert_contains "${CASE_OUTPUT}" "tmux defaults not installed — install with: cenci-installer --tmux-defaults"
+assert_contains "${CASE_OUTPUT}" "tmux defaults not installed — install with: cenci-installer tmux-defaults"
+assert_not_contains "${CASE_OUTPUT}" "cenci-installer --tmux-defaults"
 assert_not_contains "${CASE_OUTPUT}" "installed later in this run"
 
 echo "case: doctor notes a personal tmux config that references @cenci-* variables, naming the cenci server, and never edits it (AC14)"
@@ -690,6 +741,158 @@ echo "case: --help lists --tmux-defaults / --no-tmux-defaults (AC15)"
 help_out="${WORK}/help-output"
 bash "${ROOT}/install.sh" --help >"${help_out}" 2>&1
 assert_contains "${help_out}" "--tmux-defaults / --no-tmux-defaults"
+
+echo "case: help lists the tmux-defaults mode with a one-line description (#1619 AC3)"
+grep -Eq 'cenci-installer tmux-defaults +install only the managed tmux defaults' "${help_out}" || {
+    echo "FAIL: --help has no one-line 'cenci-installer tmux-defaults' mode description" >&2
+    sed -n '1,200p' "${help_out}" >&2
+    exit 1
+}
+
+# narrow_conf_dir_absent — the mode wrote nothing under the fake HOME's cenci config dir.
+narrow_conf_dir_absent() {
+    [[ ! -e "${CASE_CONF}" && ! -e "${CASE_HOME}/.config/cenci" ]]
+}
+
+echo "case: tmux-defaults mode on a host without the copy writes a managed copy, prints 'tmux defaults installed → <path>' and exits 0 (#1619 AC1)"
+run_installer_split narrow-fresh tmux-defaults
+expect_exit_ok
+assert_managed_current "${CASE_CONF}"
+assert_contains "${CASE_OUTPUT}" "tmux defaults installed → ${CASE_CONF}"
+[[ ! -s "${CASE_ERR}" ]]
+[[ "$(find "${CASE_HOME}/.config/cenci" -type f | wc -l)" -eq 1 ]]
+
+echo "case: tmux-defaults mode runs no other installer step, calls no tool and makes no network lookup (#1619 AC2)"
+CASE_LOG_CALLS=1
+run_installer_split narrow-steps tmux-defaults
+expect_exit_ok
+assert_managed_current "${CASE_CONF}"
+# Positive control: the one step it is allowed to run did print its heading.
+assert_contains "${CASE_OUTPUT}" "Setting up tmux defaults"
+for heading in 'Checking your system' 'Reconciling the cenci marketplace' 'Reconciling plugins' \
+    'Setting up the cenci installer command' 'Setting up the sandbox launcher' 'Setting up cenci' \
+    'OpenCode' 'Setting up lazyboards' 'Refreshing ' 'Host ' 'cenci next steps' 'Done'; do
+    assert_not_contains "${CASE_OUTPUT}" "${heading}"
+    assert_not_contains "${CASE_ERR}" "${heading}"
+done
+# The fakes record claude, codex, git, docker, podman and curl — so this also
+# covers the release-tag lookup (curl) and any plugin, marketplace or container call.
+if [[ -s "${CASE_CALLS}" ]]; then
+    echo "FAIL: tmux-defaults mode called a tool; call log:" >&2
+    sed -n '1,50p' "${CASE_CALLS}" >&2
+    exit 1
+fi
+# Vacuity guard: the same fakes do record calls when the full chain runs.
+CASE_LOG_CALLS=1
+run_installer_split narrow-steps-control --yes --no-build --tmux-defaults
+[[ -s "${CASE_CALLS}" ]]
+
+# expect_narrow_usage_error <name> <stderr-needle> <install.sh args...> — a
+# tmux-defaults mode usage error: exit 2, exactly one stderr line, in die()'s
+# `Error:` format, no file created and no tool called.
+expect_narrow_usage_error() {
+    local name="$1" needle="$2"
+    shift 2
+    CASE_LOG_CALLS=1
+    run_installer_split "${name}" "$@"
+    if [[ "${CASE_EXIT}" -ne 2 ]]; then
+        echo "FAIL: ${name}: installer exited ${CASE_EXIT}, expected 2; stderr:" >&2
+        sed -n '1,50p' "${CASE_ERR}" >&2
+        exit 1
+    fi
+    [[ "$(wc -l <"${CASE_ERR}")" -eq 1 ]]
+    [[ "$(grep -c '^Error:' "${CASE_ERR}" || true)" -eq 1 ]]
+    assert_contains "${CASE_ERR}" "${needle}"
+    narrow_conf_dir_absent
+    [[ ! -s "${CASE_CALLS}" ]]
+}
+
+echo "case: tmux-defaults with --only or --no-tmux-defaults is a one-line usage error (exit 2), in either order, creating no file (#1619 AC4)"
+expect_narrow_usage_error narrow-only-after "--only is not supported in tmux-defaults mode" tmux-defaults --only cenci-watch
+expect_narrow_usage_error narrow-only-before "--only is not supported in tmux-defaults mode" --only cenci-watch tmux-defaults
+expect_narrow_usage_error narrow-only-equals "--only is not supported in tmux-defaults mode" tmux-defaults --only=cenci-watch
+expect_narrow_usage_error narrow-no-flag-after "--no-tmux-defaults conflicts with tmux-defaults mode" tmux-defaults --no-tmux-defaults
+expect_narrow_usage_error narrow-no-flag-before "--no-tmux-defaults conflicts with tmux-defaults mode" --no-tmux-defaults tmux-defaults
+# The conflict is the flag being given at all, not only its final value.
+expect_narrow_usage_error narrow-no-flag-then-yes "--no-tmux-defaults conflicts with tmux-defaults mode" tmux-defaults --no-tmux-defaults --tmux-defaults
+
+echo "case: tmux-defaults keeps a locally modified or an unmanaged copy byte-identical, warns, names the narrow remedy and exits 0 (#1619 AC9)"
+name=narrow-modified
+write_managed "${WORK}/${name}/home/.config/cenci/tmux.conf" $'# shipped body\n'
+printf '# my own edit\n' >>"${WORK}/${name}/home/.config/cenci/tmux.conf"
+keep_copy "${WORK}/${name}/home/.config/cenci/tmux.conf" narrow-modified
+run_installer_split "${name}" tmux-defaults
+expect_exit_ok
+assert_same "${WORK}/snap-narrow-modified" "${CASE_CONF}" "modified copy after tmux-defaults mode"
+assert_contains "${CASE_OUTPUT}" "modified locally — not refreshed"
+assert_contains "${CASE_OUTPUT}" "remove ${CASE_CONF} and re-run: cenci-installer tmux-defaults"
+name=narrow-unmanaged
+mkdir -p "${WORK}/${name}/home/.config/cenci"
+printf 'set -g mouse off\n' >"${WORK}/${name}/home/.config/cenci/tmux.conf"
+keep_copy "${WORK}/${name}/home/.config/cenci/tmux.conf" narrow-unmanaged
+run_installer_split "${name}" tmux-defaults
+expect_exit_ok
+assert_same "${WORK}/snap-narrow-unmanaged" "${CASE_CONF}" "unmanaged copy after tmux-defaults mode"
+assert_contains "${CASE_OUTPUT}" "not cenci-managed — left untouched"
+assert_contains "${CASE_OUTPUT}" "remove ${CASE_CONF} and re-run: cenci-installer tmux-defaults"
+
+echo "case: tmux-defaults over an up-to-date managed copy reports it and leaves it byte-identical (#1619 edge)"
+name=narrow-uptodate
+run_installer_split "${name}" tmux-defaults
+expect_exit_ok
+keep_copy "${CASE_CONF}" narrow-uptodate
+run_installer_split "${name}" tmux-defaults
+expect_exit_ok
+assert_contains "${CASE_OUTPUT}" "tmux defaults already up to date → ${CASE_CONF}"
+assert_same "${WORK}/snap-narrow-uptodate" "${CASE_CONF}" "current managed copy after a second tmux-defaults run"
+
+echo "case: tmux-defaults over a stale managed copy rewrites it and prints 'tmux defaults refreshed → <path>' (#1619 edge)"
+name=narrow-stale
+write_managed "${WORK}/${name}/home/.config/cenci/tmux.conf" $'# old shipped body\nset -g mouse off\n'
+run_installer_split "${name}" tmux-defaults
+expect_exit_ok
+assert_contains "${CASE_OUTPUT}" "tmux defaults refreshed → ${CASE_CONF}"
+assert_managed_current "${CASE_CONF}"
+
+echo "case: tmux-defaults with no shipped asset creates no file and exits non-zero (#1619 edge)"
+CASE_ASSET=none
+run_installer_split narrow-no-asset tmux-defaults
+expect_exit_fail
+narrow_conf_dir_absent
+assert_contains "${CASE_OUTPUT}" "could not find the shipped watch/plugin/tmux/tmux.conf"
+
+echo "case: tmux-defaults with neither sha256sum nor shasum creates no file and exits non-zero (#1619 edge)"
+CASE_NO_SHA=1
+run_installer_split narrow-no-hash tmux-defaults
+expect_exit_fail
+narrow_conf_dir_absent
+assert_contains "${CASE_OUTPUT}" "sha256sum"
+
+echo "case: tmux-defaults on a host with neither claude nor codex still installs and exits 0 (#1619 edge)"
+CASE_NO_CLIENT=1
+run_installer_split narrow-no-client tmux-defaults
+expect_exit_ok
+# Guard against a vacuous pass: neither client may be on the mock PATH.
+[[ ! -e "${CASE_BIN}/claude" && ! -e "${CASE_BIN}/codex" ]]
+assert_managed_current "${CASE_CONF}"
+assert_not_contains "${CASE_OUTPUT}" "no supported client found"
+assert_not_contains "${CASE_ERR}" "no supported client found"
+
+echo "case: tmux-defaults honours XDG_CONFIG_HOME (#1619 edge)"
+xdg="${WORK}/narrow-xdg/xdg"
+mkdir -p "${xdg}"
+CASE_XDG="${xdg}"
+run_installer_split narrow-xdg tmux-defaults
+expect_exit_ok
+assert_managed_current "${xdg}/cenci/tmux.conf"
+[[ ! -e "${CASE_HOME}/.config/cenci" ]]
+assert_contains "${CASE_OUTPUT}" "tmux defaults installed → ${xdg}/cenci/tmux.conf"
+
+echo "case: no installer hint names the full-chain flag as the tmux defaults remedy (#1619 hints)"
+if grep -n 'cenci-installer --tmux-defaults' "${ROOT}/install.sh"; then
+    echo "FAIL: install.sh still names 'cenci-installer --tmux-defaults'" >&2
+    exit 1
+fi
 
 echo "case: the shipped asset contains no source-file or run-shell directive (AC8a)"
 if grep -En 'source-file|run-shell' "${ASSET}"; then

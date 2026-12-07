@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"os"
 	"os/exec"
@@ -524,14 +525,50 @@ func TestCenciUpMissingConfigFailsBeforeAnyTmuxCall(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1\nstderr: %s", code, stderr)
 	}
-	if !strings.Contains(stderr, "cenci-installer --tmux-defaults") {
-		t.Errorf("stderr does not name the installer fix:\n%s", stderr)
+	if !strings.Contains(stderr, "run `cenci-installer tmux-defaults` to install it") {
+		t.Errorf("stderr does not name the narrow installer command:\n%s", stderr)
 	}
 	if calls := e.calls(t); len(calls) != 0 {
 		t.Errorf("tmux calls = %v, want none", cenciUpSubcommands(calls))
 	}
 	if e.exists("server") || e.exists("session") {
 		t.Error("a server or session was created without a config")
+	}
+}
+
+// #1619: the installer's full-chain tmux flag is too broad a remedy for a
+// missing tmux config; every hint under watch/ names the narrow
+// `cenci-installer tmux-defaults` mode instead. The needle is built by
+// concatenation so this file never matches itself, and the scan fails when it
+// reads nothing so it cannot pass vacuously.
+func TestWatchNeverNamesFullChainTmuxDefaultsFlagAsRemedy(t *testing.T) {
+	needle := "cenci-installer " + "--tmux-defaults"
+	root := docsWatchDir(t)
+	scanned := map[string]bool{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || (!strings.HasSuffix(path, ".go") && !strings.HasSuffix(path, ".md")) {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		scanned[filepath.Base(path)] = true
+		if strings.Contains(string(src), needle) {
+			t.Errorf("%s names %q; the remedy for a missing tmux config is `cenci-installer tmux-defaults`", path, needle)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walking %s: %v", root, err)
+	}
+	for _, want := range []string{"up.go", "up_cmd.go", "autonomy_cmd.go", "README.md"} {
+		if !scanned[want] {
+			t.Errorf("the scan never read %s: it is vacuous", want)
+		}
 	}
 }
 

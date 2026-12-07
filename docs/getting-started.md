@@ -162,7 +162,22 @@ See [`cenci up`](../watch/README.md#starting-the-cenci-session-cenci-up) for wha
 does and its exit codes. The installer prints the raw `tmux -L cenci ... new-session -A
 -s cenci` equivalent when the copy is installed, and `cenci doctor` reports its state. A copy you edited, or a file at that path that is not cenci-managed,
 is never overwritten or removed, even with `--tmux-defaults`: remove the file and
-re-run to get the shipped defaults back.
+re-run `cenci-installer tmux-defaults` to get the shipped defaults back.
+
+To install only the tmux defaults, without running the rest of the install or repair
+chain, use the `tmux-defaults` mode:
+
+```bash
+cenci-installer tmux-defaults
+```
+
+Run from a file or as the installed `cenci-installer`, it makes no network call; a
+piped run (`curl ... | bash -s tmux-defaults`) still goes through the release-pin
+verification first. It needs neither Claude Code nor Codex, and it follows the
+same rules as above: only a missing copy, or an unmodified managed one, is written.
+`--only` and `--no-tmux-defaults` are usage errors with it; other flags have no effect. `cenci up` and
+`cenci autonomy setup` (for an active mode) point at this command when the file is
+missing.
 
 ## 3. Verify
 
@@ -327,8 +342,9 @@ already-managed lazyboards installation is also refreshed by a normal update.
 
 A normal update also refreshes an existing, unmodified tmux defaults copy (the new
 defaults apply the next time the cenci tmux server starts) but never creates one. To
-create a missing copy, run the installer directly: `cenci-installer update
---tmux-defaults` (`cenci update` does not forward the tmux flags).
+create a missing copy, run the installer directly: `cenci-installer tmux-defaults`
+installs only the copy (`cenci update` does not forward the tmux flags), and
+`cenci-installer update --tmux-defaults` creates it as part of an update.
 
 The host binary follows the active installed cenci-watch version, ignoring older
 cache timestamps. If both clients are installed, it uses the newer active version.
