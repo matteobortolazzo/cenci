@@ -56,7 +56,7 @@ func runUp(args []string) {
 		BeforeEntry: func() {
 			cfg, err := dispatch.LoadConfig(configFile)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "mode: not ready (fleet automerge state unreadable)")
+				fmt.Fprintf(os.Stderr, "mode: not ready (config unreadable: %v)\n", err)
 				return
 			}
 			printRepoModes(os.Stdout, cfg)

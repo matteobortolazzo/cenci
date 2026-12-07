@@ -16,7 +16,7 @@ import (
 
 // Probe the environment run.Run would select. A missing sandbox is never
 // started for a status query, and a host installation cannot vouch for it.
-func (r *Report) runtimeStatus(id dispatch.RepoIdentity) {
+func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity) {
 	// When one probe cannot run, preserve each dependent prerequisite in
 	// both output formats and name the upstream reason.
 	start := len(r.Checks)
@@ -32,7 +32,7 @@ func (r *Report) runtimeStatus(id dispatch.RepoIdentity) {
 			}
 		}
 	}()
-	cfg, err := run.Load("")
+	cfg, err := run.Load(configPath)
 	if err != nil {
 		r.check("runtime", "failed", "user config", "runtime config unreadable", true, true)
 		return

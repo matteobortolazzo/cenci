@@ -23,6 +23,7 @@ func TestAutonomyStatusChecksActualDefaultAndLocalClaims(t *testing.T) {
 		}
 	}
 	private := t.TempDir()
+	t.Setenv("CENCI_SANDBOX", "")
 	t.Setenv("HOME", private)
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Setenv("XDG_STATE_HOME", filepath.Join(private, "state"))
@@ -131,7 +132,7 @@ esac
 		Mode       string
 		ProbeError bool
 	}
-	if err == nil || json.Unmarshal(out, &bad) != nil || !bad.ProbeError || bad.Mode != "not ready (fleet automerge state unreadable)" {
+	if err == nil || json.Unmarshal(out, &bad) != nil || !bad.ProbeError || bad.Mode != "not ready (config unreadable)" {
 		t.Fatalf("bad config verdict: %v %s", err, out)
 	}
 }

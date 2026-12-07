@@ -16,7 +16,7 @@ func autonomyReport(path string, id dispatch.RepoIdentity) readiness.Report {
 	return readiness.Resolve(path, id)
 }
 
-func runAutonomyStatus(args []string) int {
+func runAutonomyStatus(args []string, sandbox bool) int {
 	fs := flag.NewFlagSet("autonomy status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	asJSON := fs.Bool("json", false, "print prerequisites as JSON")
@@ -31,6 +31,13 @@ func runAutonomyStatus(args []string) int {
 	if fs.NArg() != 0 {
 		fmt.Fprintln(os.Stderr, "unexpected argument to autonomy status")
 		return 2
+	}
+	if sandbox {
+		command := "cenci autonomy status"
+		if *asJSON {
+			command += " --json"
+		}
+		return hostOnly(os.Stdout, command, "not checked")
 	}
 	id, err := autonomyIdentity()
 	if err != nil {

@@ -39,7 +39,7 @@ func runAutonomy(args []string) int {
 		fmt.Print(autonomyUsage)
 		return 0
 	case "status":
-		return runAutonomyStatus(args[1:])
+		return runAutonomyStatus(args[1:], os.Getenv("CENCI_SANDBOX") == "1")
 	case "setup":
 		path := run.DefaultConfigPath()
 		host := setupHost{
@@ -86,6 +86,14 @@ type setupHost struct {
 	activeRepos       func() ([]string, error)
 	start             func(string) error
 	report            func(string, dispatch.RepoIdentity) readiness.Report
+}
+
+// hostOnly is the sandbox refusal shared by setup and status: the container's
+// config and tools are not the host's, so the commands are printed to run on
+// the host and the caller exits 1.
+func hostOnly(w io.Writer, commands, result string) int {
+	_, _ = fmt.Fprintf(w, "On the host, from the repository checkout, run:\n%s\nresult: %s (run on the host)\n", commands, result)
+	return 1
 }
 
 func (h setupHost) fail(code int, err error) int { _, _ = fmt.Fprintln(h.stderr, err); return code }
@@ -153,8 +161,7 @@ func (h setupHost) setup(args []string) (code int) {
 		if *yes {
 			command += " --yes"
 		}
-		_, _ = fmt.Fprintf(h.stdout, "On the host, from the repository checkout, run:\n%s\ncenci autonomy status\nresult: not configured (run on the host)\n", command)
-		return 1
+		return hostOnly(h.stdout, command+"\ncenci autonomy status", "not configured")
 	}
 	if !*yes && !opts.Decline && !h.terminal {
 		return h.fail(2, errors.New("confirmation required: rerun with --yes"))
@@ -403,7 +410,8 @@ func (h setupHost) ask(r *bufio.Reader, prompt, def string) (string, error) {
 	go func() { s, err := r.ReadString('\n'); ch <- reply{s, err} }()
 	select {
 	case v := <-ch:
-		if v.err != nil {
+		// A final line without a newline arrives together with io.EOF.
+		if v.err != nil && (v.line == "" || !errors.Is(v.err, io.EOF)) {
 			return "", errors.New("input ended before confirmation")
 		}
 		s := strings.TrimSpace(v.line)

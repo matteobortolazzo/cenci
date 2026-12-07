@@ -223,7 +223,7 @@ func runDispatchStatus(args []string) {
 	enrollment, err := dispatch.QueryEnrollment(*configPath, identity.Repo)
 	if err != nil {
 		if !*jsonOut {
-			fmt.Println("mode: not ready (fleet automerge state unreadable)")
+			fmt.Println("mode: not ready (config unreadable)")
 		}
 		fmt.Fprintf(os.Stderr, "cenci dispatch status: %v\n", err)
 		os.Exit(1)
@@ -238,7 +238,7 @@ func runDispatchStatus(args []string) {
 	cfg, err := dispatch.LoadConfig(*configPath)
 	if err != nil {
 		if !*jsonOut {
-			fmt.Println("mode: not ready (fleet automerge state unreadable)")
+			fmt.Println("mode: not ready (config unreadable)")
 		}
 		fmt.Fprintf(os.Stderr, "cenci dispatch status: %v\n", err)
 		os.Exit(1)

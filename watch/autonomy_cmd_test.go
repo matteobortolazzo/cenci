@@ -77,6 +77,32 @@ func TestAutonomySetupHonorsConfirmationAndRepoBoundaries(t *testing.T) {
 	}
 }
 
+// A confirmation typed without a trailing newline arrives together with io.EOF
+// and must still be honoured; only an empty read is "input ended".
+func TestSetupAcceptsConfirmationEndingAtEOF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"--mode", "pr-only", "--agent", "claude", "--capacity", "1"}
+	var out bytes.Buffer
+	h := setupFixture(path, &out)
+	h.input = strings.NewReader("y")
+	if code := h.setup(args); code != 0 || !strings.Contains(out.String(), "applied:") {
+		t.Fatalf("final line without newline refused: %d %s", code, &out)
+	}
+	cfg, err := dispatch.LoadConfig(path)
+	if err != nil || len(cfg.Repos) != 1 {
+		t.Fatalf("confirmation was not applied: %+v %v", cfg, err)
+	}
+
+	out.Reset()
+	h.input = strings.NewReader("")
+	if code := h.setup(args); code != 1 || !strings.Contains(out.String(), "input ended before confirmation") {
+		t.Fatalf("empty input accepted: %d %s", code, &out)
+	}
+}
+
 func setupFixture(path string, out *bytes.Buffer) setupHost {
 	return setupHost{
 		config: path, stdout: out, stderr: out, input: strings.NewReader(""), terminal: true,

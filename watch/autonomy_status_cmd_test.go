@@ -17,6 +17,7 @@ func TestAutonomyCommandsReportDisabledRepoAndPreserveDispatchJSON(t *testing.T)
 		}
 	}
 	xdg := t.TempDir()
+	t.Setenv("CENCI_SANDBOX", "")
 	if err := os.MkdirAll(filepath.Join(xdg, "cenci"), 0700); err != nil {
 		t.Fatal(err)
 	}

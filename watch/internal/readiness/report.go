@@ -59,11 +59,27 @@ func (r *Report) finish(merge, fleet bool) {
 	}
 }
 
+// finishLocal is finish for a report that checked local files only: it can
+// confirm a hold, but never that the repository is ready.
+func (r *Report) finishLocal() {
+	if r.hold != "" {
+		r.Mode = "not ready (" + r.hold + ")"
+		return
+	}
+	r.Mode = "not checked (" + r.LocalMode + " configured; run cenci autonomy status)"
+}
+
 func Resolve(configPath string, id dispatch.RepoIdentity) Report {
 	return resolve(configPath, id, false)
 }
 
-// Summary stops after a conclusive local hold so starting a disabled repository never waits for GitHub.
+// Summary reads only local files: the user config, the repository's local mode
+// and onboarding record, and the capacity configuration. It starts no
+// subprocess and makes no network call, so `cenci up` and `cenci dispatch
+// status` never wait on GitHub, a container runtime or the daemon. A local hold
+// is conclusive and is reported as "not ready"; otherwise the mode says that
+// readiness was not checked, because the remote and runtime prerequisites
+// belong to Resolve (`cenci autonomy status`).
 func Summary(configPath string, id dispatch.RepoIdentity) Report {
 	return resolve(configPath, id, true)
 }
@@ -72,8 +88,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	r := Report{Repo: id.Repo, Dir: id.Dir}
 	cfg, err := dispatch.LoadConfig(configPath)
 	if err != nil {
-		r.check("config", "failed", "user config", "config unreadable", false, true)
-		r.check("fleet automerge", "failed", "user config", "fleet automerge state unreadable", true, true)
+		r.check("config", "failed", "user config", "config unreadable", true, true)
 		r.finish(false, false)
 		return r
 	}
@@ -110,7 +125,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.check("enrollment", "configured", "dispatch.repos", id.Repo, false, false)
 	}
 	if summary && r.hold != "" {
-		r.finish(false, false)
+		r.finishLocal()
 		return r
 	}
 	offer, err := dispatch.Onboarding(configPath, id.Repo)
@@ -124,13 +139,18 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		}
 		r.check("onboarding", "configured", "onboarding", detail, false, false)
 	}
-	fleet, err := dispatch.QueryAutomergeEnabled("")
+	fleet, err := dispatch.QueryAutomergeEnabled(configPath)
 	if err != nil {
 		r.check("fleet automerge", "failed", "automerge.enabled", "fleet automerge state unreadable", true, true)
 	} else if fleet {
 		r.check("fleet automerge", "configured", "automerge.enabled", "on", false, false)
 	} else {
 		r.check("fleet automerge", "configured", "automerge.enabled", "fleet automerge off", false, false)
+	}
+	if summary {
+		r.capacityStatus(cfg, true)
+		r.finishLocal()
+		return r
 	}
 	auth, authErr := authStatus()
 	switch {
@@ -176,7 +196,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.check("merge policy", "unverified", "confirmed default branch", "policy not on default branch", false, false)
 	}
 	r.sessionStatus()
-	r.runtimeStatus(id)
+	r.runtimeStatus(configPath, id)
 	snap, snapshotErr := worktreeclean.ReadSnapshotWithin(watch.DefaultSocketPath(), probeTimeout)
 	var loop watch.DispatchState
 	if snap != nil && snap.Dispatch != nil {
@@ -210,7 +230,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	} else {
 		r.check("dispatch loop", "configured", "daemon / dispatch.loopEnabled", "loop enabled", false, false)
 	}
-	r.capacityStatus(cfg, summary)
+	r.capacityStatus(cfg, false)
 	r.finish(policy.Merge, fleet)
 	return r
 }
