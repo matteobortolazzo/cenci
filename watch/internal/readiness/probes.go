@@ -11,11 +11,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 )
 
 const probeTimeout = 8 * time.Second
@@ -85,6 +87,7 @@ func workingHold(id dispatch.RepoIdentity) (string, error) {
 type agentTarget struct {
 	dir    string
 	prefix []string
+	cli    string // resolved agent CLI for sandbox commands; "" uses the bare name
 }
 
 func (a agentTarget) read(args ...string) ([]byte, error) {
@@ -177,7 +180,7 @@ fi`
 }
 
 func (a agentTarget) claudeChecks(r *Report, dir string) {
-	out, err := a.read("claude", "plugin", "list", "--json")
+	out, err := a.read(a.agent("claude"), "plugin", "list", "--json")
 	var rows []pluginEntry
 	if err != nil || json.Unmarshal(out, &rows) != nil || rows == nil {
 		r.check("plugins", "unverified", "claude plugin list", "Claude plugin inventory unreadable", true, true)
@@ -214,11 +217,36 @@ func (a agentTarget) claudeChecks(r *Report, dir string) {
 }
 
 // Strip no user input into command syntax. exe is resolved in the selected runtime.
-func (a agentTarget) executable(exe string) bool {
+// It returns what later commands must invoke: exe itself on the host and when a
+// sandbox PATH has it, else the sandbox path the launcher runs the agent at. A
+// fresh exec lacks the entrypoint's PATH export, so a sandbox falls back to
+// $CENCI_AGENT_CLI (an absolute path whose basename is exe; the value comes from
+// the container, so it is only ever quoted) and then the launcher's default.
+func (a agentTarget) executable(exe string) (string, bool) {
 	if len(a.prefix) == 0 {
 		_, err := exec.LookPath(exe)
-		return err == nil
+		return exe, err == nil
 	}
-	_, err := a.read("sh", "-c", `command -v "$1" >/dev/null`, "sh", exe)
-	return err == nil
+	const resolve = `
+if command -v "$1" >/dev/null; then printf '%s\n' "$1"; exit 0; fi
+for p in "${CENCI_AGENT_CLI:-}" "$2"; do
+ case "$p" in /*) ;; *) continue ;; esac
+ [ "${p##*/}" = "$1" ] && [ -f "$p" ] && [ -x "$p" ] && { printf '%s\n' "$p"; exit 0; }
+done
+exit 1`
+	out, err := a.read("sh", "-c", resolve, "sh", exe, launcher.AgentCLIPath(exe))
+	path := strings.TrimSpace(string(out))
+	if err == nil && (path == exe || (filepath.IsAbs(path) && filepath.Base(path) == exe)) {
+		return path, true
+	}
+	return "", false
+}
+
+// agent names the agent CLI for a later command: the path executable resolved,
+// or the bare name when none was (host targets, which use their own PATH).
+func (a agentTarget) agent(name string) string {
+	if a.cli != "" {
+		return a.cli
+	}
+	return name
 }
