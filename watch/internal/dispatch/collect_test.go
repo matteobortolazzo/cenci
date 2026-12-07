@@ -869,6 +869,147 @@ body
 	}
 }
 
+// mkPlansSubdir creates <dir>/.plans/<name> as a directory (a `done/` archive).
+func mkPlansSubdir(t *testing.T, dir, name string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(dir, ".plans", name), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assertNoTicketZeroClaim fails when a ReadPlans result or log carries any
+// trace of a claim on ticket 0 (#1620): no probe under key 0 and no
+// duplicate-claim line naming ticket 0.
+func assertNoTicketZeroClaim(t *testing.T, scan PlanScan, logged string) {
+	t.Helper()
+	if got, ok := scan.Probes[planKey("o/r", 0)]; ok {
+		t.Errorf("PlanProbes[ticket 0] = %q, want no probe: nothing may claim ticket 0", got)
+	}
+	if strings.Contains(logged, "ticket 0 claimed") {
+		t.Errorf("log contains a duplicate claim on ticket 0, want none; got %q", logged)
+	}
+}
+
+// TestReadPlans_DirectoryInPlans_OnlyNotReadLine_NeverClaimsTicketZero covers
+// #1620 AC1: a directory inside .plans (a `done/` archive) is reported by its
+// `not read` line and claims no ticket key, so it never appears in a
+// duplicate-claim line -- even next to a plan that has no usable front-matter
+// ticket id.
+func TestReadPlans_DirectoryInPlans_OnlyNotReadLine_NeverClaimsTicketZero(t *testing.T) {
+	dir := t.TempDir()
+	mkPlansSubdir(t, dir, "done")
+	writePlan(t, dir, "5850-slug.md", "---\nticket: 5850\nstatus: planned\n---\nbody\n")
+
+	var buf strings.Builder
+	scan, err := ReadPlans("o/r", dir, nil, &buf)
+	if err != nil {
+		t.Fatalf("ReadPlans returned unexpected error: %v", err)
+	}
+	logged := buf.String()
+
+	if !strings.Contains(logged, ".plans/done: directory entry inside .plans, not read") {
+		t.Errorf("want the directory's `not read` line, got %q", logged)
+	}
+	assertNoTicketZeroClaim(t, scan, logged)
+	if strings.Contains(logged, "claimed by") {
+		t.Errorf("a directory must never appear in a duplicate-claim line, got %q", logged)
+	}
+}
+
+// TestReadPlans_DirectoryOnly_ClaimsNothing pins that a lone directory leaves
+// the scan with no probe at all.
+func TestReadPlans_DirectoryOnly_ClaimsNothing(t *testing.T) {
+	dir := t.TempDir()
+	mkPlansSubdir(t, dir, "done")
+
+	var buf strings.Builder
+	scan, err := ReadPlans("o/r", dir, nil, &buf)
+	if err != nil {
+		t.Fatalf("ReadPlans returned unexpected error: %v", err)
+	}
+	if len(scan.Probes) != 0 || len(scan.Plans) != 0 {
+		t.Errorf("want no plans and no probes for a lone directory, got plans=%+v probes=%+v", scan.Plans, scan.Probes)
+	}
+}
+
+// TestReadPlans_NumericPrefixWithoutFrontMatterID_AttributedByFilename_NeverTicketZero
+// covers #1620 AC2: a plan whose filename carries a numeric prefix but whose
+// front matter has no usable ticketId (here `ticket:` instead of `ticketId:`)
+// is attributed by its filename prefix -- the same way every identity mismatch
+// already is -- held as PlanProbeIDMismatch under that ticket with its
+// mismatch line visible, and never claims ticket 0.
+func TestReadPlans_NumericPrefixWithoutFrontMatterID_AttributedByFilename_NeverTicketZero(t *testing.T) {
+	dir := t.TempDir()
+	writePlan(t, dir, "5850-slug.md", "---\nticket: 5850\nstatus: planned\n---\nbody\n")
+
+	var buf strings.Builder
+	scan, err := ReadPlans("o/r", dir, nil, &buf)
+	if err != nil {
+		t.Fatalf("ReadPlans returned unexpected error: %v", err)
+	}
+	logged := buf.String()
+
+	if got := scan.Probes[planKey("o/r", 5850)]; got != PlanProbeIDMismatch {
+		t.Errorf("PlanProbes[5850] = %q, want PlanProbeIDMismatch", got)
+	}
+	if !strings.Contains(logged, "plan file ticket identity mismatch (filename ticket=5850, front matter ticketId=0)") {
+		t.Errorf("want the visible identity-mismatch line, got %q", logged)
+	}
+	assertNoTicketZeroClaim(t, scan, logged)
+	if len(scan.Plans) != 0 {
+		t.Errorf("a plan with no usable ticketId must not be matched, got %+v", scan.Plans)
+	}
+}
+
+// TestReadPlans_RealDuplicateClaim_StillReported covers #1620 AC3: two plan
+// files for the same non-zero ticket are still an ambiguity hold with the
+// unchanged `claimed by N plan files` line, with a `done/` directory present.
+func TestReadPlans_RealDuplicateClaim_StillReported(t *testing.T) {
+	dir := t.TempDir()
+	mkPlansSubdir(t, dir, "done")
+	plan := "---\nticketId: 42\nstatus: planned\n---\nbody\n"
+	writePlan(t, dir, "42-a.md", plan)
+	writePlan(t, dir, "42-b.md", plan)
+
+	var buf strings.Builder
+	scan, err := ReadPlans("o/r", dir, nil, &buf)
+	if err != nil {
+		t.Fatalf("ReadPlans returned unexpected error: %v", err)
+	}
+	logged := buf.String()
+
+	if got := scan.Probes[planKey("o/r", 42)]; got != PlanProbeAmbiguous {
+		t.Errorf("PlanProbes[42] = %q, want PlanProbeAmbiguous", got)
+	}
+	want := "ticket 42 claimed by 2 plan files: " + filepath.Join(dir, ".plans", "42-a.md") + ", " + filepath.Join(dir, ".plans", "42-b.md")
+	if !strings.Contains(logged, want) {
+		t.Errorf("want duplicate-claim line %q, got %q", want, logged)
+	}
+	assertNoTicketZeroClaim(t, scan, logged)
+}
+
+// TestReadPlans_ValidPlanNextToDoneDirectory_StillMatched is the #1620
+// regression guard: a healthy plan beside a `done/` directory is still matched
+// to its ticket, with a healthy probe.
+func TestReadPlans_ValidPlanNextToDoneDirectory_StillMatched(t *testing.T) {
+	dir := t.TempDir()
+	mkPlansSubdir(t, dir, "done")
+	writePlan(t, dir, "42-good.md", "---\nticketId: 42\nstatus: planned\n---\nbody\n")
+
+	var buf strings.Builder
+	scan, err := ReadPlans("o/r", dir, func(sha string, paths []string) (int, error) { return 0, nil }, &buf)
+	if err != nil {
+		t.Fatalf("ReadPlans returned unexpected error: %v", err)
+	}
+	if len(scan.Plans) != 1 || scan.Plans[0].TicketID != 42 {
+		t.Fatalf("want the healthy plan matched to ticket 42, got %+v", scan.Plans)
+	}
+	if got := scan.Probes[planKey("o/r", 42)]; got != PlanProbeOk {
+		t.Errorf("PlanProbes[42] = %q, want PlanProbeOk", got)
+	}
+	assertNoTicketZeroClaim(t, scan, buf.String())
+}
+
 func equalStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false

@@ -427,7 +427,11 @@ func ReadPlans(repo, dir string, commitsBehind func(sha string, paths []string) 
 		case planfile.HealthOK:
 			ids[e.TicketID] = true
 		case planfile.HealthUnreadable, planfile.HealthMalformed, planfile.HealthPathAnomaly:
-			ids[e.FilenameID] = true
+			// A directory entry has no numeric prefix (FilenameID 0): it is
+			// reported as not read and claims no ticket key (#1620).
+			if e.FilenameID != 0 {
+				ids[e.FilenameID] = true
+			}
 		case planfile.HealthIDMismatch:
 			if e.FilenameID != 0 {
 				ids[e.FilenameID] = true
