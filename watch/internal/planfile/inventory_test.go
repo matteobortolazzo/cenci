@@ -77,6 +77,9 @@ package planfile
 //     FrontMatterID == ticketID) (Q2: both the filename claim and the
 //     front-matter claim are held)
 //
+// A zero id is never a claim (#1620): a FilenameID or FrontMatterID of 0 means
+// "no id", so no entry claims ticket 0.
+//
 // HealthUnattributable entries (no numeric filename prefix at all -- a
 // legitimate ticketless plan, a malformed non-numeric name, or a
 // dot-prefixed candidate file) never claim any ticket key (Q1).
@@ -709,6 +712,27 @@ func TestRead_MissingTicketIDInFrontMatter_LegacyFileUnhealthy(t *testing.T) {
 	}
 	if sel := inv.Select(42); sel.Result != SelectBroken {
 		t.Errorf("Select(42).Result = %q, want SelectBroken (never silently healthy)", sel.Result)
+	}
+}
+
+// TestSelect_TicketZero_NeverClaimed (#1620): ticket id 0 means "no id", not a
+// ticket. A directory (no numeric prefix) and a numeric-prefixed plan whose
+// front matter carries no ticketId must never claim key 0, while the plan stays
+// attributable by its filename prefix.
+func TestSelect_TicketZero_NeverClaimed(t *testing.T) {
+	repoRoot := t.TempDir()
+	plansDir := mkPlansDir(t, repoRoot)
+	if err := os.Mkdir(filepath.Join(plansDir, "done"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(plansDir, "5850-slug.md"), "---\nticket: 5850\n---\nbody\n")
+
+	inv := Read(repoRoot)
+	if sel := inv.Select(0); sel.Result != SelectAbsent {
+		t.Errorf("Select(0).Result = %q, want SelectAbsent (entries: %+v)", sel.Result, sel.Entries)
+	}
+	if sel := inv.Select(5850); sel.Result != SelectBroken {
+		t.Errorf("Select(5850).Result = %q, want SelectBroken (attributed by filename prefix)", sel.Result)
 	}
 }
 

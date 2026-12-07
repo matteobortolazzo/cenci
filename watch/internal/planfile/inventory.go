@@ -399,9 +399,14 @@ func entryClaims(e Entry, ticketID int) bool {
 	case HealthOK:
 		return e.TicketID == ticketID
 	case HealthUnreadable, HealthMalformed, HealthPathAnomaly:
-		return e.FilenameID == ticketID
+		// A zero FilenameID means "no numeric prefix" (a directory inside
+		// .plans), never a claim on ticket 0 (#1620).
+		return e.FilenameID != 0 && e.FilenameID == ticketID
 	case HealthIDMismatch:
-		return e.FilenameID == ticketID || e.FrontMatterID == ticketID
+		// A zero FrontMatterID means "no usable ticketId" (e.g. `ticket:`
+		// instead of `ticketId:`), not a claim on ticket 0: the entry stays
+		// attributed by its filename prefix and reported as a mismatch (#1620).
+		return e.FilenameID == ticketID || (e.FrontMatterID != 0 && e.FrontMatterID == ticketID)
 	default: // HealthUnattributable never claims any ticket key (Q1).
 		return false
 	}
