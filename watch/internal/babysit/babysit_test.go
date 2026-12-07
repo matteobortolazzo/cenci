@@ -46,6 +46,7 @@ import (
 // exercise admission install their own seams through newCapHarness.
 func TestMain(m *testing.M) {
 	original := fleetConfigPath
+	originalPolicy := localPolicyPath
 	originalInventory := tmuxPaneInventory
 	originalCommonDir := gitCommonDir
 	originalLedger, originalSnapshot, originalOrphans := capacityLedgerFn, daemonSnapshotFn, orphanCountFn
@@ -61,6 +62,7 @@ func TestMain(m *testing.M) {
 		os.Exit(1)
 	}
 	fleetConfigPath = func() string { return "" }
+	localPolicyPath = func() string { return filepath.Join(stateHome, "no-config.json") }
 	tmuxPaneInventory = func(string, string) (string, error) { return noWorkerInventory, nil }
 	gitCommonDir = func(string) (string, error) { return "", errors.New("gitCommonDir is not stubbed in this test") }
 	daemonSnapshotFn = func() ([]capacity.Session, error) { return nil, nil }
@@ -69,6 +71,7 @@ func TestMain(m *testing.M) {
 	limitsPath = func() string { return filepath.Join(stateHome, "no-config.json") }
 	code := m.Run()
 	fleetConfigPath = original
+	localPolicyPath = originalPolicy
 	tmuxPaneInventory = originalInventory
 	gitCommonDir = originalCommonDir
 	capacityLedgerFn, daemonSnapshotFn, orphanCountFn = originalLedger, originalSnapshot, originalOrphans
@@ -6719,16 +6722,22 @@ func TestPin_FirstTickAfterAFailedArmReadPinsEvenWhenTheChecksReadFails(t *testi
 		ciCapStep{view: ciCapOpen("head-a", 12, 9, 9), checksErr: errors.New("exit status 1")}, // 2: the first tick reads the PR, then its checks fail
 		ciCapMerged(9),
 	)
-	e.seed(State{Status: "running"})
+	e.seed(State{Status: "running", LocalModeSupport: true})
 
 	armed, started := hdArm(t, e)
 	if started != 1 || armed.AutomergePin != nil {
 		t.Fatalf("after the failed arm read: %d supervisors started, pin %+v, want 1 and no pin", started, armed.AutomergePin)
 	}
 
+	if armed.LocalModeSupport {
+		t.Fatal("the arming parent inherited a capability record from a previous supervisor")
+	}
 	e.runKilledAtSleep(1)
 
 	s := mustReadState(t, e.path)
+	if !s.LocalModeSupport {
+		t.Fatal("the running supervisor did not publish its local mode capability")
+	}
 	if s.Status != "retrying" {
 		t.Fatalf("status = %q, want retrying: the tick must have failed at its checks read", s.Status)
 	}

@@ -28,7 +28,7 @@ func SetAutomergeEnabled(path string, enabled bool) error {
 		return err
 	}
 
-	top, err := readRawConfig(path)
+	top, before, err := editRawConfig(path)
 	if err != nil {
 		return err
 	}
@@ -52,7 +52,7 @@ func SetAutomergeEnabled(path string, enabled bool) error {
 	}
 	top["automerge"] = automergeBlockRaw
 
-	return writeRawConfig(path, top)
+	return commitConfig(path, top, before, true)
 }
 
 // QueryAutomergeEnabled reports the fleet-wide automerge.enabled kill
@@ -94,7 +94,7 @@ func SetPlanRefined(path string, enabled bool) error {
 		return err
 	}
 
-	top, err := readRawConfig(path)
+	top, before, err := editRawConfig(path)
 	if err != nil {
 		return err
 	}
@@ -118,7 +118,7 @@ func SetPlanRefined(path string, enabled bool) error {
 	}
 	top["dispatch"] = dispatchBlockRaw
 
-	return writeRawConfig(path, top)
+	return commitConfig(path, top, before, true)
 }
 
 // QueryPlanRefined reports dispatch.planRefined with QueryAutomergeEnabled's
@@ -159,7 +159,7 @@ func SetPlanningAttended(path string, enabled bool) error {
 		return err
 	}
 
-	top, err := readRawConfig(path)
+	top, before, err := editRawConfig(path)
 	if err != nil {
 		return err
 	}
@@ -183,7 +183,7 @@ func SetPlanningAttended(path string, enabled bool) error {
 	}
 	top["planning"] = planningBlockRaw
 
-	return writeRawConfig(path, top)
+	return commitConfig(path, top, before, true)
 }
 
 // QueryPlanningAttended reports the fleet-wide planning.attended switch with
@@ -291,6 +291,10 @@ func SummarizeRepoPolicy(root string) (RepoPolicySummary, error) {
 		return sum, fmt.Errorf("reading %s: %w", repoConfigPath, err)
 	}
 
+	return summarizePolicyBytes(data, sum)
+}
+
+func summarizePolicyBytes(data []byte, sum RepoPolicySummary) (RepoPolicySummary, error) {
 	var f struct {
 		Automerge json.RawMessage `json:"automerge"`
 		Projects  []struct {

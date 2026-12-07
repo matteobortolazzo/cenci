@@ -575,22 +575,11 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	}
 	quotaState := resolveDailyQuota(quota, deps.Now, dryRun, out)
 
-	// Per-repo session eligibility (#1464), resolved before Decide so the gate
-	// sits ahead of the cap check and an ineligible repo never takes a slot. A
-	// dry run probes nothing (configured sessions get the not-probed note
-	// below) but still reports an unconfigured session from config alone.
-	//
-	// The socket is resolved once per real pass (#1431) and the same string
-	// goes to the HasSession probe and to run.Opts.TmuxSocket below, so the gate
-	// and the spawn can never name different servers. A dry run resolves none.
-	var socket string
-	var socketErr error
-	if !dryRun {
-		socket, socketErr = resolveLaunchSocket()
-	}
-	eligibility := resolveSessionEligibility(cfg.Repos, deps.Tickets, ctrl, socket, socketErr, dryRun, cfg.Path, out)
+	// The same per-repo socket is used to probe, reserve and launch.
+	modes := PassModes(cfg)
+	eligibility, sockets := passSessions(cfg, modes, deps.Tickets, ctrl, dryRun, out)
 
-	decisions := Decide(Inputs{
+	decisions := decide(Inputs{
 		Tickets:                   deps.Tickets,
 		Plans:                     deps.Plans,
 		Snapshot:                  deps.Snapshot,
@@ -610,7 +599,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		OOMBackoffSince:           deps.OOMBackoffSince,
 		SessionEligibility:        eligibility,
 		PlanningTrust:             deps.PlanningTrust,
-	})
+	}, modes)
 
 	// Admission (#1469): each decision that would spawn reserves a slot in the
 	// shared capacity ledger BEFORE the decision table is logged, so a refusal is
@@ -626,7 +615,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			}
 		}
 	} else {
-		adm = newAdmitter(cfg, deps, socket, dirByRepo, out)
+		adm = newAdmitter(cfg, deps, modes, sockets, dirByRepo, out)
 		// First, retry the settle of any reservation an earlier pass of this process
 		// left reserved (#1578), so the slot it holds is free for this pass's Admit.
 		settleOwnReservations(adm.ledger, out)
@@ -737,7 +726,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			// spawn path never consults ctrl.CurrentSession(); config is the
 			// only source.
 			Session:    sessionByRepo[d.Ticket.Repo],
-			TmuxSocket: socket,
+			TmuxSocket: sockets[d.Ticket.Repo],
 			Dir:        dirByRepo[d.Ticket.Repo],
 			// Unattended (#1087): every dispatched session pins
 			// CENCI_ATTENDED=0 in its own window environment. #1086's fleet

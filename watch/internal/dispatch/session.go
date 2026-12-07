@@ -4,9 +4,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
 // ErrSessionUnconfigured is the sentinel a real pass returns for every repo
@@ -39,6 +42,43 @@ func buildSessionByRepo(repos []RepoConfig) map[string]string {
 		sessionByRepo[rc.Repo] = strings.TrimSpace(rc.Session)
 	}
 	return sessionByRepo
+}
+
+// Setup creates its sessions on the dedicated cenci server. Legacy enrollments
+// keep the server selected by their caller. Group probes by target server so
+// the same session name on two different sockets is never conflated.
+func passSessions(cfg Config, modes localmode.Index, tickets []Ticket, ctrl run.Controller, dryRun bool, out io.Writer) (map[string]SessionEligibility, map[string]string) {
+	var legacy, configured []RepoConfig
+	for _, repo := range cfg.Repos {
+		mode := modes.For(repo.Repo)
+		switch {
+		case mode.WorkHold() != "":
+			// Decide reports this reason even when the session is absent.
+		case mode.Mode == localmode.Legacy:
+			legacy = append(legacy, repo)
+		default:
+			configured = append(configured, repo)
+		}
+	}
+	eligible := map[string]SessionEligibility{}
+	sockets := map[string]string{}
+	probe := func(repos []RepoConfig, resolve func() (string, error)) {
+		if len(repos) == 0 {
+			return
+		}
+		var socket string
+		var err error
+		if !dryRun {
+			socket, err = resolve()
+		}
+		maps.Copy(eligible, resolveSessionEligibility(repos, tickets, ctrl, socket, err, dryRun, cfg.Path, out))
+		for _, repo := range repos {
+			sockets[repo.Repo] = socket
+		}
+	}
+	probe(legacy, resolveLaunchSocket)
+	probe(configured, tmux.CenciSocketPath)
+	return eligible, sockets
 }
 
 // sessionCandidateRepos is the set of repos holding at least one ticket that

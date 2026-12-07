@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
@@ -446,10 +447,22 @@ type Inputs struct {
 	PlanningTrust map[string]PlanningTrustProbe
 }
 
+func configuredModes(cfg Config) localmode.Index {
+	modes := localmode.Index{}
+	for _, repo := range cfg.Repos {
+		modes.Add(repo.Repo, repo.Mode, repo.Agent)
+	}
+	return modes
+}
+
 // Decide is pure: identical Inputs yield an identical ordered []Decision with no
 // I/O. Tickets are evaluated in ascending number order; every ticket yields
 // exactly one Decision. The first failing gate wins the skip reason.
 func Decide(in Inputs) []Decision {
+	return decide(in, configuredModes(in.Config))
+}
+
+func decide(in Inputs, modes localmode.Index) []Decision {
 	tickets := make([]Ticket, len(in.Tickets))
 	copy(tickets, in.Tickets)
 	sort.Slice(tickets, func(i, j int) bool { return tickets[i].Number < tickets[j].Number })
@@ -476,7 +489,7 @@ func Decide(in Inputs) []Decision {
 
 	decisions := make([]Decision, 0, len(tickets))
 	for _, t := range tickets {
-		d := decideTicket(t, in, planByTicket, filterByRepo, dispatchedThisPass, dispatchedByRepo[t.Repo], dispatchedChildByParent)
+		d := decideTicket(t, in, planByTicket, filterByRepo, modes.For(t.Repo), dispatchedThisPass, dispatchedByRepo[t.Repo], dispatchedChildByParent)
 		if d.Action == ActionDispatch {
 			dispatchedThisPass++
 			dispatchedByRepo[t.Repo]++
@@ -513,11 +526,15 @@ func indexPlans(plans []Plan) map[string]*Plan {
 	return m
 }
 
-func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRepo map[string]RepoFilter, dispatchedThisPass, dispatchedThisRepo int, dispatchedChildByParent map[string]int) Decision {
+func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRepo map[string]RepoFilter, mode localmode.Policy, dispatchedThisPass, dispatchedThisRepo int, dispatchedChildByParent map[string]int) Decision {
 	skip := func(reason string) Decision {
 		return Decision{Ticket: t, Action: ActionSkip, Reason: reason}
 	}
 
+	// A machine-local revocation holds every pickup, including a resume.
+	if reason := mode.WorkHold(); reason != "" {
+		return skip(reason)
+	}
 	// Pickup rule 0: local default-branch sync (#822, #1475). Evaluated first,
 	// before every other gate -- plan freshness (CommitsBehind) and the
 	// pipeline stage gate are both computed against the local tree, so nothing
@@ -828,9 +845,14 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		return skip("quiet hours")
 	}
 
+	preferences := agentPreference(t, in.Config)
 	primary := t.Agent
 	if primary == "" {
 		primary = in.Config.DefaultAgent
+	}
+	if mode.Agent != "" {
+		primary = mode.Agent
+		preferences = []string{mode.Agent}
 	}
 	if reason := sandbox.AgentDisabledReason(primary); reason != "" {
 		return skip(reason)
@@ -841,7 +863,7 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	if name := strings.TrimSpace(primary); name != "" && !run.BuiltinCapability(name, dispatchWorkflow) {
 		return skip(fmt.Sprintf(reasonAgentNoBuiltinWorkflowFmt, name, dispatchWorkflow))
 	}
-	agent := resolveAgent(t, in)
+	agent := resolveAgent(preferences, in)
 	if agent == "" {
 		return skip(reasonTokenBudgetExhausted)
 	}
@@ -1049,8 +1071,8 @@ func ticketByNumber(tickets []Ticket, repo string, n int) *Ticket {
 // preferences — and returns the first agent with budget. Agents without a
 // built-in dispatch workflow are passed over silently (#1215). An empty return
 // means all usable agents are exhausted.
-func resolveAgent(t Ticket, in Inputs) string {
-	for _, agent := range agentPreference(t, in.Config) {
+func resolveAgent(preferences []string, in Inputs) string {
+	for _, agent := range preferences {
 		if !run.BuiltinCapability(strings.TrimSpace(agent), dispatchWorkflow) {
 			continue
 		}

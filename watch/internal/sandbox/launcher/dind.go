@@ -17,6 +17,23 @@ func RepoDindConfig(repoRoot string) (bool, error) {
 	return repoSandboxBoolConfig(repoRoot, "dind")
 }
 
+// DefaultRepoRuntime resolves the runtime a flag-free cenci open would use
+// in this checkout, including the host platform's Docker-in-Docker policy.
+func DefaultRepoRuntime(dir string) (string, error) {
+	on, _, err := resolveDindForHost(Options{}, Scope{RepoRoot: dir, WorkspaceScope: "repo"})
+	if err != nil {
+		return "", err
+	}
+	return preferredRuntime(on)
+}
+
+func preferredRuntime(dind bool) (string, error) {
+	if dind {
+		return sandbox.ContainerRuntimePreferDocker()
+	}
+	return sandbox.ContainerRuntime()
+}
+
 // ResolveDind resolves whether dind mode is on for this launch, in
 // precedence order: --dind and --no-dind together is a usage error;
 // --no-dind always wins, never errors on scope, and never reads repo config

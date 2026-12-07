@@ -222,6 +222,9 @@ func runDispatchStatus(args []string) {
 
 	enrollment, err := dispatch.QueryEnrollment(*configPath, identity.Repo)
 	if err != nil {
+		if !*jsonOut {
+			fmt.Println("mode: not ready (config unreadable)")
+		}
 		fmt.Fprintf(os.Stderr, "cenci dispatch status: %v\n", err)
 		os.Exit(1)
 	}
@@ -234,6 +237,9 @@ func runDispatchStatus(args []string) {
 	// dispatch loop pauses on, so surface it instead of a confident status.
 	cfg, err := dispatch.LoadConfig(*configPath)
 	if err != nil {
+		if !*jsonOut {
+			fmt.Println("mode: not ready (config unreadable)")
+		}
 		fmt.Fprintf(os.Stderr, "cenci dispatch status: %v\n", err)
 		os.Exit(1)
 	}
@@ -288,6 +294,7 @@ func runDispatchStatus(args []string) {
 	fmt.Println(renderDailyQuotaLine(cfg.DailyQuota, capacity.NewDailyQuota(capacity.Dir()), time.Now()))
 	fmt.Print(renderCapacityLines(dispatch.ReadCapacityStatus(cfg)))
 	fmt.Print(renderFilterLines(filter))
+	printRepoModes(os.Stdout, cfg)
 	fmt.Printf("Config: %s\n", cfg.Path)
 }
 

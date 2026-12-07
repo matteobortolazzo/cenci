@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/up"
@@ -52,6 +53,14 @@ func runUp(args []string) {
 	}
 
 	err := up.Run(context.Background(), up.Opts{
+		BeforeEntry: func() {
+			cfg, err := dispatch.LoadConfig(configFile)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "mode: not ready (config unreadable: %v)\n", err)
+				return
+			}
+			printRepoModes(os.Stdout, cfg)
+		},
 		ConfigPath:   filepath.Join(filepath.Dir(configFile), upTmuxConfigName),
 		EnsureDaemon: ensureDaemonReachable,
 		LookPath:     exec.LookPath,

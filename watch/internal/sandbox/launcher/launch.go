@@ -352,11 +352,7 @@ func (e *Engine) resolveLaunchContext(opts Options) (launchCtx, error) {
 	}
 
 	if e.Runtime == "" {
-		if dindOn {
-			e.Runtime, err = sandbox.ContainerRuntimePreferDocker()
-		} else {
-			e.Runtime, err = sandbox.ContainerRuntime()
-		}
+		e.Runtime, err = preferredRuntime(dindOn)
 		if err != nil {
 			return launchCtx{}, err
 		}

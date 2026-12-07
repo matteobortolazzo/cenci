@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
@@ -200,7 +201,8 @@ type admitter struct {
 	cfg       Config
 	deps      dispatchDeps
 	ledger    capacityLedger
-	socket    string
+	modes     localmode.Index
+	sockets   map[string]string
 	dirByRepo map[string]string
 	out       io.Writer
 
@@ -211,8 +213,8 @@ type admitter struct {
 	unavailable string
 }
 
-func newAdmitter(cfg Config, deps dispatchDeps, socket string, dirByRepo map[string]string, out io.Writer) *admitter {
-	return &admitter{cfg: cfg, deps: deps, ledger: capacityLedgerFn(), socket: socket, dirByRepo: dirByRepo, out: out}
+func newAdmitter(cfg Config, deps dispatchDeps, modes localmode.Index, sockets, dirByRepo map[string]string, out io.Writer) *admitter {
+	return &admitter{cfg: cfg, deps: deps, ledger: capacityLedgerFn(), modes: modes, sockets: sockets, dirByRepo: dirByRepo, out: out}
 }
 
 // observe reads, once per pass and before any ledger lock is taken, what the
@@ -283,6 +285,9 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 	if err != nil {
 		return nil, fmt.Sprintf(reasonCapacityLimitsUnreadableFmt, err)
 	}
+	if hold := admissionModeHold(a.cfg.Path, d.Ticket.Repo, a.modes.For(d.Ticket.Repo)); hold != "" {
+		return nil, hold
+	}
 	dir, err := launchDir(a.dirByRepo[d.Ticket.Repo])
 	if err != nil {
 		return nil, "capacity launch target unresolved: resolving the launch directory: " + err.Error()
@@ -292,7 +297,7 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 		Repo:   d.Ticket.Repo,
 		Ticket: d.Ticket.Number,
 		Branch: d.Ticket.Branch,
-		Socket: a.socket,
+		Socket: a.sockets[d.Ticket.Repo],
 		Window: windowNameOf(d.Ticket.Number),
 		Dir:    dir,
 		Limits: limits,
@@ -498,7 +503,7 @@ func (a *admitter) confirm(permit *capacity.Permit, d Decision) {
 	number := d.Ticket.Number
 	dir, err := launchDir(a.dirByRepo[d.Ticket.Repo])
 	if err == nil {
-		confirmation := capacity.Confirmation{Socket: a.socket, Window: windowNameOf(number), Dir: dir}
+		confirmation := capacity.Confirmation{Socket: a.sockets[d.Ticket.Repo], Window: windowNameOf(number), Dir: dir}
 		err = settleOnce(func() error { return a.ledger.Confirm(*permit, confirmation) })
 	}
 	switch {
@@ -568,23 +573,10 @@ const statusSnapshotTimeout = 5 * time.Second
 // count cannot be known, Err says exactly why (the daemon snapshot, the orphan
 // count, the limits or the ledger) and the command still exits 0.
 func ReadCapacityStatus(cfg Config) CapacityStatus {
-	st := CapacityStatus{Total: cfg.ConcurrencyCap}
-	limits, err := capacityLimitsFn(cfg)
-	if err != nil {
-		st.Err = fmt.Sprintf(reasonCapacityLimitsUnreadableFmt, err)
+	st, snap := readCapacityLedger(cfg)
+	if st.Err != "" {
 		return st
 	}
-	st.Total = limits.Machine
-
-	ledger := capacityLedgerFn()
-	snap, err := ledger.Peek()
-	if err != nil {
-		st.Err = unreadableLedger(ledger, err)
-		st.Repos = repoCapacities(cfg, limits, nil, st.Err)
-		return st
-	}
-	st.Repos = repoCapacities(cfg, limits, snap.Entries, "")
-
 	daemon, err := worktreeclean.ReadSnapshotWithin(watch.DefaultSocketPath(), statusSnapshotTimeout)
 	if err != nil {
 		st.Err = fmt.Sprintf(reasonCapacityObservationUnavailableFmt, "daemon snapshot")
@@ -601,6 +593,40 @@ func ReadCapacityStatus(cfg Config) CapacityStatus {
 	}
 	st.Used = capacity.CountUsage(snap.Entries, capacity.Observation{Sessions: sessionsOf(daemon), Orphans: orphans, Inventory: inv}).Machine
 	return st
+}
+
+// RepoSlotLimit reports the configured ceiling and whether the admission ledger
+// is readable. Startup needs this configuration verdict without querying tmux
+// servers or containers belonging to other sessions for their live counts.
+func RepoSlotLimit(cfg Config, repo string) (int, string) {
+	st, _ := readCapacityLedger(cfg)
+	for _, r := range st.Repos {
+		if strings.EqualFold(r.Repo, repo) {
+			return r.Cap, st.Err
+		}
+	}
+	return st.Total, st.Err
+}
+
+func readCapacityLedger(cfg Config) (CapacityStatus, capacity.Snapshot) {
+	st := CapacityStatus{Total: cfg.ConcurrencyCap}
+	limits, err := capacityLimitsFn(cfg)
+	if err != nil {
+		st.Err = fmt.Sprintf(reasonCapacityLimitsUnreadableFmt, err)
+		return st, capacity.Snapshot{}
+	}
+	st.Total = limits.Machine
+
+	ledger := capacityLedgerFn()
+	snap, err := ledger.Peek()
+	if err != nil {
+		st.Err = unreadableLedger(ledger, err)
+		st.Repos = repoCapacities(cfg, limits, nil, st.Err)
+		return st, capacity.Snapshot{}
+	}
+	st.Repos = repoCapacities(cfg, limits, snap.Entries, "")
+
+	return st, snap
 }
 
 // repoCapacities lists the repos that have a repo cap, once each, in config order.

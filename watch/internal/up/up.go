@@ -57,6 +57,8 @@ type Opts struct {
 	Env func() []string
 	// Stderr receives warnings.
 	Stderr io.Writer
+	// BeforeEntry reports startup status before attaching or switching.
+	BeforeEntry func()
 }
 
 // entryPath is where `cenci up` was started from.
@@ -97,11 +99,11 @@ func envValue(env []string, key string) string {
 	return value
 }
 
-// withoutTmuxVars drops TMUX and TMUX_PANE from env. A call that creates or
+// ServerEnv drops TMUX and TMUX_PANE from env. A call that creates or
 // probes the cenci server must not resolve its target through the caller's own
 // tmux server, and the first client to start a server sets the environment every
 // pane inherits.
-func withoutTmuxVars(env []string) []string {
+func ServerEnv(env []string) []string {
 	out := make([]string, 0, len(env))
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "TMUX=") || strings.HasPrefix(kv, "TMUX_PANE=") {
@@ -115,7 +117,8 @@ func withoutTmuxVars(env []string) []string {
 // client runs tmux on the cenci socket. Every call starts `-L cenci`; none is
 // ever bare or carries `-S`.
 type client struct {
-	path string
+	path    string
+	session string
 	// scrubbed is the ambient environment without TMUX/TMUX_PANE: it runs every
 	// call but switch-client.
 	scrubbed []string
@@ -151,7 +154,7 @@ func (c client) run(ctx context.Context, env []string, args ...string) (string, 
 // normal "absent" (no session, or no server: watch/docs/tmux.md); anything else
 // is a failed probe.
 func (c client) hasSession(ctx context.Context) (bool, error) {
-	_, err := c.run(ctx, c.scrubbed, "has-session", "-t", "="+SessionName)
+	_, err := c.run(ctx, c.scrubbed, "has-session", "-t", "="+c.session)
 	if err == nil {
 		return true, nil
 	}
@@ -159,7 +162,7 @@ func (c client) hasSession(ctx context.Context) (bool, error) {
 	if errors.As(err, &exitErr) && !errors.Is(err, context.DeadlineExceeded) {
 		return false, nil
 	}
-	return false, fmt.Errorf("probing the %s session: %w", SessionName, err)
+	return false, fmt.Errorf("probing the %s session: %w", c.session, err)
 }
 
 // ensureSession creates the cenci session when it is absent and reports whether
@@ -175,14 +178,14 @@ func (c client) ensureSession(ctx context.Context, confPath string) (bool, error
 	if exists {
 		return false, nil
 	}
-	stderr, err := c.run(ctx, c.scrubbed, "-f", confPath, "new-session", "-d", "-s", SessionName)
+	stderr, err := c.run(ctx, c.scrubbed, "-f", confPath, "new-session", "-d", "-s", c.session)
 	if err == nil {
 		return true, nil
 	}
 	if exists, probeErr := c.hasSession(ctx); probeErr == nil && exists {
 		return false, nil
 	}
-	return false, tmuxError("creating the "+SessionName+" session", stderr, err)
+	return false, tmuxError("creating the "+c.session+" session", stderr, err)
 }
 
 // tmuxError wraps err with what was being done and tmux's own stderr.
@@ -203,6 +206,19 @@ func singleQuote(s string) string {
 // on the entry path: attach from outside tmux, switch-client inside the cenci
 // server, or refuse inside a personal server.
 func Run(ctx context.Context, o Opts) error {
+	return start(ctx, o, SessionName, false)
+}
+
+// StartDetached ensures the selected session on the dedicated cenci server.
+// A failed daemon start prevents setup from reporting a successful launch.
+func StartDetached(ctx context.Context, o Opts, session string) error {
+	if strings.TrimSpace(session) == "" {
+		return fmt.Errorf("empty tmux session")
+	}
+	return start(ctx, o, session, true)
+}
+
+func start(ctx context.Context, o Opts, session string, detached bool) error {
 	if _, err := os.Stat(o.ConfigPath); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("%w: %s does not exist; run `cenci-installer --tmux-defaults` to install it", ErrConfigMissing, o.ConfigPath)
@@ -218,12 +234,14 @@ func Run(ctx context.Context, o Opts) error {
 		return fmt.Errorf("tmux is required: %w", err)
 	}
 
-	if err := o.EnsureDaemon(); err != nil {
-		_, _ = fmt.Fprintf(o.Stderr, "cenci up: warning: the daemon is not running (%v); continuing without it\n", err)
+	if !detached {
+		if err := o.EnsureDaemon(); err != nil {
+			_, _ = fmt.Fprintf(o.Stderr, "cenci up: warning: the daemon is not running (%v); continuing without it\n", err)
+		}
 	}
 
 	ambient := o.Env()
-	c := client{path: tmuxPath, scrubbed: withoutTmuxVars(ambient), ambient: ambient}
+	c := client{path: tmuxPath, session: session, scrubbed: ServerEnv(ambient), ambient: ambient}
 
 	created, err := c.ensureSession(ctx, o.ConfigPath)
 	if err != nil {
@@ -233,9 +251,19 @@ func Run(ctx context.Context, o Opts) error {
 		c.addBoard(ctx, o)
 	}
 
-	switch classify(envValue(ambient, "TMUX"), cenciSocket) {
+	if detached {
+		if err := o.EnsureDaemon(); err != nil {
+			return fmt.Errorf("starting daemon: %w", err)
+		}
+		return nil
+	}
+	entry := classify(envValue(ambient, "TMUX"), cenciSocket)
+	if entry != insidePersonal && o.BeforeEntry != nil {
+		o.BeforeEntry()
+	}
+	switch entry {
 	case insideCenci:
-		stderr, err := c.run(ctx, c.ambient, "switch-client", "-t", "="+SessionName)
+		stderr, err := c.run(ctx, c.ambient, "switch-client", "-t", "="+c.session)
 		if err != nil {
 			return tmuxError("switching to the "+SessionName+" session", stderr, err)
 		}
@@ -248,7 +276,7 @@ func Run(ctx context.Context, o Opts) error {
 	default:
 		argv := []string{"tmux", "-L", SocketName, "attach-session", "-t", "=" + SessionName}
 		if err := o.Exec(tmuxPath, argv, c.scrubbed); err != nil {
-			return fmt.Errorf("attaching to the %s session: %w", SessionName, err)
+			return fmt.Errorf("attaching to the %s session: %w", c.session, err)
 		}
 		return nil
 	}
@@ -263,7 +291,7 @@ func (c client) addBoard(ctx context.Context, o Opts) {
 	if err != nil {
 		return
 	}
-	stderr, err := c.run(ctx, c.scrubbed, "new-window", "-d", "-t", "="+SessionName+":", "-n", BoardWindow, singleQuote(lazyboards))
+	stderr, err := c.run(ctx, c.scrubbed, "new-window", "-d", "-t", "="+c.session+":", "-n", BoardWindow, singleQuote(lazyboards))
 	if err != nil {
 		_, _ = fmt.Fprintf(o.Stderr, "cenci up: warning: could not open the %s window: %v\n", BoardWindow, tmuxError("new-window", stderr, err))
 	}

@@ -13,22 +13,42 @@ the machine, and how to read a decision when it doesn't do what you expected. Th
 exhaustive reference for each piece lives elsewhere — see
 [Where the details live](#where-the-details-live) at the bottom.
 
+## Claude Code quick start
+
+From the repository checkout on the host:
+
+```sh
+cenci autonomy setup
+cenci autonomy status
+cenci up
+```
+
+Choose **PR-only** for automatic planning, implementation and a PR for review. Choose **eligible-automerge** to additionally allow babysit to merge PRs that satisfy the repository policy and have explicit ticket grants. Setup displays the host changes before it applies them. Select one active runner per repository. The installed Claude rollout still awaits the [pilot evidence](claude-pilot-evidence.md).
+
+Setup records `dispatch.repos[].mode`, `agent` and `concurrencyCap` in the host config. An enrollment with no mode keeps its legacy behavior. An invalid mode blocks automatic work until corrected. An unreadable or unparseable host config blocks it too, with the reason `local mode config unreadable: <cause>`, and lifts on the next tick once the config reads again; a blank or null entry, or an entry for another repo, does not hold a repo that has no valid entry of its own. Lowering the cap lets current workers finish and holds new admissions. Setup lists other enrollments that could gain planning, merging or dispatch from a fleet switch and leaves that switch for an explicit fleet-wide decision. This includes the dispatch loop: when the loop is off (for example after `cenci dispatch loop off`) and turning it on would resume pickup for another enrolled repo, setup, with or without `--yes`, leaves `dispatch.loopEnabled` off, names those repos and prints `cenci dispatch loop on` to run deliberately. When the loop is already on, or no other repo would resume, setup turns it on as before.
+
+After upgrading an existing runner, check its daemon and already-armed PR supervisors before relying on a new local mode. If status reports an older daemon, run `cenci daemon restart`. Stop and re-arm any named older PR supervisor with the updated binary, then rerun status. Setup inspects the standard machine babysit state directory. A supervisor state whose recorded PID now belongs to a different process (left behind by a reboot) is not an active supervisor; a PID whose owner cannot be determined is still treated as one, without verified support. If you have started a supervisor with a custom `--state-dir`, check and re-arm that supervisor separately.
+
+A `Working` ticket assigned to the caller without a local pipeline claim appears as `another runner appears active`. Check the other runner before enabling this one. This check is a diagnostic heuristic.
+
+If pickup stalls, read the failed or unverified prerequisite in `cenci autonomy status`. Fix the named prerequisite and rerun status. Shared planning and merge policy changes go through a PR on the actual default branch. Dispatch fetches at the start of a pass and fast-forwards the default checkout when safe. A behind PR gets a bounded, head-pinned update and must pass checks on its updated head. Selecting **off** suspends new automated work for this repo on this host.
+
 ## Independent controls
 
 Each control is independently reversible. Refinement applies automatically once
 its questions and checks are complete; automatic planning and merging require
 their own opt-ins.
 
-| # | Switch | Where | Default | What it removes |
-|---|---|---|---|---|
-| 1 | `planning.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | The **plan-review gate**. A plan with no escalations approves itself and implementation continues in the same session. |
-| 2 | `dispatch.planRefined: true` | `~/.config/cenci/config.json` | `false` | The **manual planning launch**. `cenci dispatch` starts planning sessions for `Refined` tickets and re-plans stale plans by itself. |
-| 3 | `automerge` policy block | repo `.cenci/config.json` (committed) | absent = deny | Nothing on its own — it *defines* the risk envelope automerge is allowed to act inside. |
-| 4 | `automerge.enabled: true` | `~/.config/cenci/config.json` | `false` | The **merge gate**. `cenci babysit` merges the PR itself once every condition holds. |
-| 5 | `planning.attended: true` | `~/.config/cenci/config.json` | `false` | The **override on switch 1, per machine**, for when a human is at the keyboard right now and could just answer a clarifying question. `cenci dispatch` stops picking lean repos up for unattended planning here, and a planning session you launch yourself in a `"lean"` repo plans *interactively* — it asks you instead of posting the question to the ticket, and stops for plan review instead of self-approving. |
-| 6 | `refinement.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | Reduces refinement questions using grounded decisions. Unresolved consequential questions still block applying the proposal. |
-| 7 | `refinement.confirmBeforeApply` | repo `.cenci/config.json` (committed) | `false` | Set `true` to restore a final proposal review. Missing or `false` applies after questions and validation; an invalid value requires review and prints a notice. |
-| 8 | `refinement.automerge` | repo `.cenci/config.json` (committed) | `"off"` | Set `"eligible"` to allow refinement to grant `automerge:ok` to individually eligible tickets. Missing or invalid values withhold the grant. |
+| Control | Where | Default | What it removes |
+|---|---|---|---|
+| `planning.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | The **plan-review gate**. A plan with no escalations approves itself and implementation continues in the same session. |
+| `dispatch.planRefined: true` | `~/.config/cenci/config.json` | `false` | The **manual planning launch**. `cenci dispatch` starts planning sessions for `Refined` tickets and re-plans stale plans by itself. |
+| `automerge` policy block | repo `.cenci/config.json` (committed) | absent = deny | Nothing on its own — it *defines* the risk envelope automerge is allowed to act inside. |
+| `automerge.enabled: true` | `~/.config/cenci/config.json` | `false` | The **merge gate**. `cenci babysit` merges the PR itself once every condition holds. |
+| `planning.attended: true` | `~/.config/cenci/config.json` | `false` | The **override on lean planning, per machine**, for when a human is at the keyboard right now and could just answer a clarifying question. `cenci dispatch` stops picking lean repos up for unattended planning here, and a planning session you launch yourself in a `"lean"` repo plans *interactively* — it asks you instead of posting the question to the ticket, and stops for plan review instead of self-approving. |
+| `refinement.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | Reduces refinement questions using grounded decisions. Unresolved consequential questions still block applying the proposal. |
+| `refinement.confirmBeforeApply` | repo `.cenci/config.json` (committed) | `false` | Set `true` to restore a final proposal review. Missing or `false` applies after questions and validation; an invalid value requires review and prints a notice. |
+| `refinement.automerge` | repo `.cenci/config.json` (committed) | `"off"` | Set `"eligible"` to allow refinement to grant `automerge:ok` to individually eligible tickets. Missing or invalid values withhold the grant. |
 
 `/cenci:configure` offers each choice independently. Existing refinement settings
 do not hide the new leaf settings on a delta run; `--all` reopens recorded choices.
@@ -43,12 +63,12 @@ merges, once the merge policy and fleet switch are enabled. Conversely,
 planning while refinement withholds merge grants. `planning.attended` affects
 planning only. Neither planning mode nor final refinement review grants automerge.
 
-Switches 1, 3, 6, 7 and 8 are per-repo and committed, so the repo decides its own autonomy.
+Planning, refinement and merge policy belong to the repository.
 Refinement settings are read from the local checkout and have no fleet counterpart.
-Switches 2 and 4 are fleet-wide kill switches on your machine: they can only ever
+Planning pickup and automerge each have a fleet-wide kill switch on your machine: they can only ever
 *permit* what a repo already opted into, never grant it. Turning on `planRefined`
 fleet-wide does nothing to a repo that hasn't committed `planning.autonomy: "lean"`.
-Switch 5 is fleet-wide too, but runs the other direction: it can only ever *narrow*
+Attended planning is fleet-wide too, but runs the other direction: it can only ever *narrow*
 what a repo already opted into (turning `"lean"` into a denial on this machine),
 never grant lean to a repo that hasn't committed it, and never mask a distinct
 reason a repo was already denied for (missing/malformed config, an unreadable
@@ -97,7 +117,7 @@ to update. An accepted correction that continues implementation retains `Working
                                  │  label: Refined
                                  ▼
              cenci dispatch  ──── planning pickup ────▶  plan written
-              (switch 2)                                 (switch 1:
+              (fleet pickup)                              (lean plan:
                                  │                        self-approved)
                                  │  label: Planned + Working
                                  ▼
@@ -108,14 +128,14 @@ to update. An accepted correction that continues implementation retains `Working
                         cenci babysit supervises
                         CI green? feedback clear?
                                  │
-                                 │  switches 3 + 4 + automerge:ok
+                                 │  fleet + policy + automerge:ok
                                  ▼
                               squash merge ───▶ label: Implemented
                                  │
                                  │  merged PR shifts shared files
                                  ▼
                     the next ticket's plan goes stale ───▶ auto re-plan
-                                 │                          (switch 2)
+                                 │                          (fleet pickup)
                                  └────────▶ and around again
 ```
 
@@ -142,7 +162,7 @@ Two off-ramps exist and both are normal:
 - **A held merge** — babysit logs exactly why and retries next tick. Merge by hand any
   time; babysit never fights you for it.
 
-## Quick start
+## Manual setup and individual controls
 
 ### 0. Get dispatch working manually first
 
@@ -273,7 +293,7 @@ merge; after a merge, overruling means a revert or a follow-up ticket.
 `planning.autonomy: "lean"` is a property of the repo, not of whoever is sitting in
 front of it. When you launch `/cenci:implement` yourself, being asked a question and
 answering it in one turn beats having it posted to the ticket and picked up a pass
-later. `cenci planning attended on` (switch 5) says so, fleet-wide on this machine:
+later. `cenci planning attended on` says so, fleet-wide on this machine:
 
 ```bash
 cenci planning attended on             # or: off
@@ -288,7 +308,7 @@ With it on, a planning session in a `"lean"` repo behaves as `"interactive"`:
   you to read it, and its front matter records `approval: pending-human`, not `approval: lean`;
 - supported contradiction and product-ambiguity choices are recorded as `auto-adopted:` answers for plan review; only consequential or unresolved questions are asked in the session. The planner emits no `decided:` entry and the fresh plan never records `approval: lean-decided`.
 
-This is an override on switch 1, not an independent switch: it only ever suspends switch 1, never grants it.
+Attended mode can suspend lean planning on this host. Only the repository can opt in to lean planning.
 An `"interactive"` repo is unaffected — attended mode gives it nothing it did not already
 have. The trivial fast path (which never consults autonomy) and a draft resumed after an
 earlier unattended escalation (still `approval: lean-resumed`) are unaffected too.
@@ -372,7 +392,7 @@ than `planStalenessTolerance` commits behind becomes an autonomous re-plan.
 > pickup carries the plan-authorization hold instead.) Details:
 > [watch's dispatch-reconcile rules](../watch/docs/dispatch-reconcile.md#planning-trust-gate-847).
 
-> **Attended mode (switch 5).** When you're sitting at this machine's keyboard and
+> **Attended mode.** When you're sitting at this machine's keyboard and
 > could just answer a clarifying question yourself, `cenci planning attended on`
 > suppresses unattended planning pickups/re-plans for lean repos here — narrowing
 > only, per machine: it never grants lean to a repo that hasn't committed it, and a
@@ -489,7 +509,7 @@ PR did or didn't merge.
 
 ### 6. Ask fewer questions at refinement
 
-Switch 6 controls question selection. Both modes resolve grounded choices and ask
+The refinement mode controls question selection. Both modes resolve grounded choices and ask
 only material questions. Once those answers are settled, refinement validates and
 renders the proposal and applies it without another confirmation by default.
 Lean mode keeps a short interview and records grounded decisions. A question cap
@@ -762,6 +782,8 @@ post costs you an audit record and nothing else. Held and unconfirmed ticks leav
 comment at all — if there is no comment, no automerge landed.
 
 ## Turning it off
+
+On the host run `cenci autonomy setup` and select `off` to pause pickup, repair and automatic merging for this repository. Existing workers finish and armed monitors keep observing their PRs. `pr-only` allows pickup and repairs while holding every merge, even when the ticket carries a grant.
 
 | To stop… | Do this | Takes effect |
 |---|---|---|

@@ -3,6 +3,10 @@ package watch
 // StateSnapshot is the top-level message broadcast to subscribers. The daemon
 // emits one StateSnapshot per NDJSON line whenever tracked state changes.
 type StateSnapshot struct {
+	// LocalModeSupport is set by daemons that enforce machine-local dispatch
+	// modes. Its absence identifies a pre-capability daemon, even before its
+	// dispatch loop has published a state.
+	LocalModeSupport bool `json:"localModeSupport,omitempty"`
 	// Timestamp is the RFC 3339 time at which the daemon built this snapshot.
 	Timestamp string `json:"timestamp"`
 	// Windows is the current set of tracked windows, one entry per window.

@@ -138,24 +138,7 @@ an existing agent file; the script skips it.
   value and Codex's error. The built-in-worker fallback in `codex-runtime` applies only to a missing
   role file.
 
-Fleet dispatch enrollment mirrors the Claude procedure's `### Fleet Dispatch Enrollment`
-section in `phases/fleet-enrollment.md` exactly. Container guard: In-container, the section asks nothing, runs nothing, and writes nothing
-— the sandbox's `~/.config/cenci/config.json` is a
-container-local volume, not the host file the dispatch daemon reads — Plan mode prints
-the host-side `cenci dispatch enroll --session <name>` fix instead. Main-checkout
-resolution uses the same `git rev-parse --path-format=absolute --git-common-dir` call
-(logging one informational line before falling back to the Scripted Detection root on
-failure), and the
-same three-way branch runs on `cenci dispatch status --json --dir '<main-checkout>'`:
-`enrolled: false` asks the enroll question (unless a delta run finds `dispatchEnroll` in `configureOffered`) then the session question;
-`enrolled: true, session: ""` asks only the session question; `enrolled: true, session: "<set>"` skips
-both. The procedure never reads, modifies, or writes ~/.config/cenci/config.json itself
-— every mutation goes through a single combined `cenci dispatch enroll --dir
-'<main-checkout>' --session '<name>'` call, delegation-only, matching the Claude
-procedure. Because the fleet dispatch enroll is a mutation and therefore runs only in the apply step
-(`cenci run configure apply repo --agent codex`), Plan mode
-gathers the enroll/session answers but never calls `cenci dispatch enroll` itself —
-never during `/plan`.
+Fleet dispatch enrollment follows `### Fleet Dispatch Enrollment` in `phases/fleet-enrollment.md`. In a sandbox print `host-only: run cenci autonomy setup on the host`. On the host use `cenci autonomy status --json` and the same `scripts/onboarding-offer.jq` decision with the explicit `--all` flag. Collect the local choices through the available user-input mechanism. Use Claude Code as the default client. Host onboarding is checked independently on a delta run. During apply only, execute the confirmed mode, agent and capacity with `cenci autonomy setup --mode <mode> --agent <agent> --capacity <n> --yes`, or record an explicit decline with `cenci autonomy setup --decline`. Keep local choices out of the configure PR. A failed setup is reported and never recorded as configured.
 
 Delta re-runs mirror the Claude procedure's `### Delta Resolution` section (in
 `phases/detection-and-delta.md`). On a re-run
@@ -198,11 +181,10 @@ falls back, its answer was not applied: the apply step tells the user (that the 
 again on the next delta run only when its key is absent and its ID is not already in the existing ledger,
 otherwise to re-run `/cenci:configure --all` to apply it), removes that question's ID
 from the offered set before stamping the ledger, and reports only the overlay actually applied
-(including the `## Review required — automerge policy removed` section). `dispatchEnroll` is recorded
-only after a successful `cenci dispatch enroll` or an explicit "No"; an enroll failure is reported and not recorded.
+(including the `## Review required — automerge policy removed` section). Historical `dispatchEnroll` entries are preserved.
 
 On a delta run, Codex refreshes a valid marker-managed `.cenci/Dockerfile` without asking, and leaves a `.cenci/Dockerfile` with no markers or malformed markers untouched and reported;
-`--all` restores the Overwrite/Skip/Show prompt. The Q12 dispatch session repair is still asked on a delta run. Board Config's
+`--all` restores the Overwrite/Skip/Show prompt. Board Config's
 suggest-or-skip analyzer only reports on a delta run. Plan mode and the apply step split the work: the resolver runs read-only during `/plan`; the ledger, overlay and Dockerfile writes happen only in the apply step
 (`cenci run configure apply repo --agent codex`). The offered IDs and the collected
 answers (the resolver's `ask` and `carried`, the effective sandbox flags, and the question 11/13/14/15/16/17 answers and the independent fleet 18–20 choices)
@@ -219,7 +201,7 @@ the instruction-file compatibility notice from `phases/commit-pr.md`, with the `
 floor read from `${PLUGIN_ROOT}/docs/claude-instruction-files.md` (if it cannot be read, the rest of the report still prints and the notice is reported as omitted, with the reason, never a guessed version),
 and names each declined substantive guidance file with the suppression trap and any `CLAUDE.local.md`
 seen. A fallen-back
-question 13/14/15 overlay or a failed `cenci dispatch enroll` is reported the same conditional way: asked
+question 13/14/15 overlay is reported the same conditional way: asked
 again on the next delta run only when the key is absent and the ID is not already in the existing ledger,
 otherwise re-run `/cenci:configure --all`.
 

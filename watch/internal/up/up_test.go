@@ -475,3 +475,25 @@ func TestRunTmuxMissingFromPathNamesTmux(t *testing.T) {
 		t.Errorf("Exec calls = %d, want none", len(h.execs))
 	}
 }
+func TestDetachedSetupUsesCenciSocketAndNeverEntersSession(t *testing.T) {
+	h := newHarness(t)
+	o := h.opts("/tmp/personal,1,1")
+	if err := up.StartDetached(context.Background(), o, "existing"); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.execs) != 0 {
+		t.Fatal("attached to a session")
+	}
+	var found bool
+	for _, c := range h.calls() {
+		if !strings.HasPrefix(c.args, "-L cenci") || c.tmuxEnv != "unset" || c.subcmd == "switch-client" {
+			t.Fatalf("unsafe tmux call: %+v", c)
+		}
+		if strings.Contains(c.args, "new-session -d -s existing") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("configured session was not created")
+	}
+}

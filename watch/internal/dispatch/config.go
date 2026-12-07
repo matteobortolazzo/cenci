@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 )
 
@@ -51,6 +52,9 @@ type RepoConfig struct {
 	Repo    string `json:"repo"`
 	Dir     string `json:"dir"`
 	Session string `json:"session"`
+
+	Mode  json.RawMessage `json:"mode,omitempty"`
+	Agent json.RawMessage `json:"agent,omitempty"`
 
 	Filters json.RawMessage `json:"filters,omitempty"`
 	Filter  RepoFilter      `json:"-"`
@@ -263,7 +267,7 @@ func LoadConfig(path string) (Config, error) {
 	if path == "" {
 		return cfg, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := config.ReadFleet(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return cfg, nil
