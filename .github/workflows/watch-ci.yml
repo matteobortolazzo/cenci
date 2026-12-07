@@ -82,6 +82,15 @@ jobs:
         run: go test ./internal/sandbox/launcher -run '^TestBuildCacheContainer$' -v -count=1
         env:
           CENCI_TEST_BUILD_CACHE_RUNTIME: docker
+      - name: Verify agent status and input through Docker and Herdr Core
+        run: |
+          core_dir=$(mktemp -d "${RUNNER_TEMP}/herdr-core.XXXXXXXX") || exit 1
+          curl --fail --silent --show-error --location --retry 3 \
+            https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz -o "${core_dir}/core.tar.gz"
+          echo "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d  ${core_dir}/core.tar.gz" | sha256sum --check
+          tar -xzf "${core_dir}/core.tar.gz" -C "${core_dir}" herdr-core
+          docker pull ubuntu:24.04
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
       - run: go build ./...
       - run: go build -o cenci .
       - run: ./plugin/hooks/test.sh

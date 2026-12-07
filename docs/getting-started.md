@@ -188,6 +188,10 @@ Run this from a git repository — only that repository root is mounted at
 `/workspace`. cenci-watch needs no separate binary install: the first supported
 client session provisions it and starts the shared host daemon.
 
+To refine from your phone, run `cenci run refine 42 --backend herdr` in the
+repository on your Herdr Core host. Open that agent in Herdr Mobile to answer
+its questions. [Herdr Mobile setup and workflow](../watch/README.md#refine-and-implement-from-herdr-mobile)
+
 Claude Code and Codex both read the repository's canonical `AGENTS.md` guidance natively,
 and `/cenci:configure` generates no `CLAUDE.md`. A `CLAUDE.md` is an optional fallback
 adapter you opt in to, and an existing `CLAUDE.md` or `CLAUDE.local.md` at or above the

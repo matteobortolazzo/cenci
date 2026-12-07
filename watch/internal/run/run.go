@@ -50,6 +50,7 @@ type Controller interface {
 // Opts holds the resolved launcher inputs, mirroring the `run` flags.
 type Opts struct {
 	Workflow string
+	Backend  string // Empty or tmux uses the tmux controller; herdr uses Herdr Core.
 	// Ticket is the full skill argument: a ticket id or task description plus
 	// any additional context (e.g. "42 focus on the API layer"). It is
 	// substituted whole into {ticket}; only its first token drives the
@@ -126,8 +127,9 @@ type Opts struct {
 	ProbeAdapter func(command, workflow, adapter string) error
 }
 
-// Run resolves the (agent, workflow) command and spawns a detached tmux window
-// named <number>-<skill> running it. The window is set automatic-rename off so
+// Run resolves the (agent, workflow) command and starts it in a new terminal.
+// The Herdr backend creates an independent terminal through Herdr Core.
+// The default tmux backend names the window <number>-<skill> and turns automatic-rename off so
 // the daemon later preserves the join key instead of overwriting it with a
 // detected task name. It then records the absolute launch directory as the
 // frontend.RepoDirOption window option (#1250); failing to do so prints a
@@ -185,17 +187,28 @@ func Run(opts Opts, ctrl Controller) error {
 	if err != nil {
 		return err
 	}
-	if !opts.DryRun && opts.RequireExecutable {
+	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
 		command := argv[0]
-		if dir := strings.TrimSpace(opts.Dir); dir != "" && strings.ContainsRune(command, filepath.Separator) && !filepath.IsAbs(command) {
-			// Relative command paths are resolved after the window's cd.
-			command = filepath.Join(dir, command)
+		if strings.ContainsRune(command, filepath.Separator) && !filepath.IsAbs(command) {
+			// Relative command paths are resolved after the terminal's cd.
+			command, err = filepath.Abs(filepath.Join(strings.TrimSpace(opts.Dir), command))
+			if err != nil {
+				return err
+			}
 		}
-		if _, err := exec.LookPath(command); err != nil {
+		path, err := exec.LookPath(command)
+		if err != nil {
 			return fmt.Errorf("launcher %q unavailable: %w", argv[0], err)
 		}
+		if opts.Backend == "herdr" {
+			// The long-running Core has its own PATH. Launch the same executable
+			// the caller selected and that the host adapter probe inspects.
+			argv[0], err = filepath.Abs(path)
+			if err != nil {
+				return err
+			}
+		}
 	}
-	shellCommand := shellJoin(argv)
 
 	// A host Codex launch of a built-in workflow needs the installed cenci@cenci
 	// plugin to carry that workflow's adapter, or the window would start a
@@ -214,6 +227,29 @@ func Run(opts Opts, ctrl Controller) error {
 			}
 		}
 	}
+
+	// WindowTicket can supply a numeric ticket for naming while the workflow
+	// itself receives a plan path.
+	nameArg := opts.Ticket
+	if wt := strings.TrimSpace(opts.WindowTicket); wt != "" {
+		nameArg = wt
+	}
+	name := windowName(nameArg, opts.Workflow, opts.Slug)
+	if name == "" {
+		name = slugify(opts.Workflow)
+	}
+	ensure := opts.EnsureDaemon
+	if ensure == nil {
+		ensure = daemon.EnsureRunning
+	}
+	switch opts.Backend {
+	case "herdr":
+		return launchHerdr(opts, name, argv, cfg.TemplateProvenance(agent, opts.Workflow), out, ensure)
+	case "", "tmux":
+	default:
+		return fmt.Errorf("unknown terminal backend %q", opts.Backend)
+	}
+	shellCommand := shellJoin(argv)
 
 	// Pin the attended flag off for an unattended (dispatch or babysit) spawn, as a
 	// shell env assignment scoped to the agent command alone (#1087). It rides
@@ -259,21 +295,6 @@ func Run(opts Opts, ctrl Controller) error {
 		}
 	}
 
-	// 6. Compute the window name: `<number>-<skill>` for a numeric ticket, else
-	// the free-text slug. opts.Workflow is always the running skill (refine /
-	// implement). WindowTicket, when set, drives naming only (the
-	// command already came from opts.Ticket via BuildCommand above) so a
-	// dispatched window whose Ticket is a plan-file path still gets the numeric
-	// `<number>-implement` join key.
-	nameArg := opts.Ticket
-	if wt := strings.TrimSpace(opts.WindowTicket); wt != "" {
-		nameArg = wt
-	}
-	name := windowName(nameArg, opts.Workflow, opts.Slug)
-	if name == "" {
-		name = slugify(opts.Workflow)
-	}
-
 	// 7. Dry-run: print the resolution and stop before touching tmux state.
 	if opts.DryRun {
 		_, err := fmt.Fprintf(out, "session: %s\nwindow:  %s\ncommand: %s\ntemplate: %s\n",
@@ -299,10 +320,6 @@ func Run(opts Opts, ctrl Controller) error {
 		return fmt.Errorf("refusing to spawn into grouped session %q: new windows propagate to all sessions in the group; target an ungrouped session with --session", session)
 	}
 
-	ensure := opts.EnsureDaemon
-	if ensure == nil {
-		ensure = daemon.EnsureRunning
-	}
 	ensure()
 
 	if err := ctrl.NewWindow(socket, exactSession, name, shellCommand); err != nil {

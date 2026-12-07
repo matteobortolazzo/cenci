@@ -135,7 +135,7 @@ Commands:
   notify                             deliver a hook event to the daemon (used by installed hooks)
   bind <session-id>                  pin a Codex session to the tmux pane this runs in (after the daemon checks the pane, socket and server pid)
   up                                 start or enter the cenci tmux server and session (tmux -L cenci) and make sure the daemon is running
-  run                                dispatch a workflow into a new tmux window
+  run                                launch a workflow in tmux or Herdr Core
   babysit                            supervise an open PR until it merges or closes
   dispatch                           fleet auto-dispatch (enroll/unenroll/status/loop/plan-refined)
   incident run|verify|status|cancel|setup

@@ -262,10 +262,10 @@ a Codex-only installation—see the
 
 ## Dispatching workflows (`cenci run`)
 
-`cenci run` launches a coding-agent CLI for a workflow in a detached tmux
-window, owning the `<number>-<skill>` window name that ties board cards, tmux windows,
-and watcher snapshots together. It replaces the personal dispatch scripts that used to
-live in `~/.config/lazyboards/scripts/`.
+`cenci run` launches a coding-agent workflow in a new terminal. A manual run
+from a Herdr Core terminal opens another Core terminal. Elsewhere the default
+is a detached tmux window whose `<number>-<skill>` name connects board cards,
+tmux windows and watcher snapshots.
 
 ```bash
 # Refine/implement ticket 40 with Claude in the current tmux session
@@ -301,12 +301,13 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 
 | Flag | Purpose |
 |------|---------|
+| `--backend herdr` / `--backend tmux` | Select the terminal for this launch. An explicit tmux session or socket targets tmux and conflicts with an explicit Herdr backend. Unattended launches default to tmux. |
 | `--agent <name>` | Agent to launch (`claude`, `codex`, …); default from config, else `claude` |
 | `--sandbox` / `--no-sandbox` | Sandbox is the default (`claude`→`cenci open`, the container being the mandatory runtime); `--no-sandbox` is the host opt-out. Both override the config default. A sandbox request for an agent with no `sandboxCommand` fails before spawn (no host fallback) — see [Configuration](#configuration) |
 | `--model <model>` | Model override passed to the agent (substituted into `{model}`, else appended as `--model`) |
 | `--session <name>` | Target tmux session (default: the current session) |
 | `--tmux-socket <path>` | tmux server socket to launch on, an absolute path with no tab or newline (default: the first field of `$TMUX`, else the `cenci` socket). Without the flag every tmux call goes to that one resolved socket, so a headless or outside-tmux run, and `cenci dispatch`, use the `cenci` socket rather than the default server. A shape-invalid value, or an explicit socket that is not `$TMUX`'s first field while `--session` is empty, exits `2` (see the exit statuses below) |
-| `--dir <path>` | Working directory the window starts in (default: current); prepended as a `cd '<dir>' &&` prefix on the launched command, visible in `--dry-run` output too |
+| `--dir <path>` | Working directory for the new terminal (default: current). Herdr receives an absolute directory and tmux uses a `cd` prefix. |
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
@@ -317,6 +318,55 @@ A board column action shrinks to a single line:
 ```yaml
 command: "cenci run implement {number}"
 ```
+
+### Refine and implement from Herdr Mobile
+
+Install Herdr Core on the machine that runs cenci and add that machine over
+SSH in Herdr Mobile. Use the same host account for both. The mobile app
+connects to Core, which also ships with Herdr Desktop. Herdr TUI has a
+separate server. [Herdr Mobile setup](https://herdr.dev/mobile/)
+
+From the repository on that machine, start a sandboxed workflow:
+
+```bash
+cenci run refine 42 --agent claude --backend herdr
+cenci run implement 42 --agent codex --backend herdr
+```
+
+Each command prints a terminal address such as `t3`. Open the agent in the
+phone's Inbox or search for the terminal. Answer questions in that terminal.
+Closing the mobile viewer leaves the agent running. To reconnect from the
+host, run `herdr-core attach t3` with the address you received.
+[Herdr Core commands](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md)
+
+In an existing Herdr Core shell, `cn` opens sandboxed Claude in the current
+terminal. Enter `/cenci:refine 42` there. For Codex, start
+`cenci open --agent codex` and enter `/plan $cenci:refine 42`. After approving
+the plan, return to Default mode in the same session and follow the skill's
+`persist` and `apply` instructions. The same handoff applies to
+implementation. [Codex plan handoff](../flow/docs/codex.md#plan-persist-and-apply)
+
+The existing Lazyboards Refine and Implement bindings use `cenci run`, so
+starting the board in a Core shell selects Herdr for those actions. Start
+the board inside tmux to keep those actions in tmux. Automated dispatch,
+babysit workers and tmux window cleanup continue to use tmux. Exit the
+agent in its terminal when finished. Herdr's terminal list does not protect
+a clean, stale worktree from `cenci worktrees prune`. Use a Git worktree
+lock if that checkout must stay available between sessions.
+
+**If a sandboxed agent is missing from the Inbox**, open the terminal from
+Search. On the host, `herdr-core get t3 --json` shows `reported` and
+`status.app` for that terminal. The default `cn` attach and interactive
+cenci workflow prompts register Claude Code or Codex at startup with
+OSC 7501. Subsequent states such as
+`blocked` on a question come from the client over the same PTY. Shell-only
+and batch commands do not register an interactive agent. If the agent
+appears but its status stays idle while it is working, check the **sandbox's**
+client version. The startup report alone only identifies the agent.
+Claude Code's native reporting requires 2.1.295 or later and is disabled by
+`CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`. Run the client directly in the Core
+terminal to let its status updates reach Core.
+[Claude Code terminal status](https://code.claude.com/docs/en/terminal-config#see-session-status-in-your-terminal)
 
 ### The join key survives the daemon
 
@@ -5309,7 +5359,7 @@ The daemon has two sweep mechanisms:
 
 **Paneless TTL sweep**: Sessions without a tmux pane (plain terminals, cenci-sandbox without a pane) are tracked by session id only. They are removed on `SessionEnd`; if no `SessionEnd` fires (e.g. a crash, a Codex client that predates native `SessionEnd`, or an abrupt exit), the daemon expires them after the idle TTL (default `2h`, configurable with `-session-ttl`).
 
-**Sandbox orphan reap**: When the pane-based sweep detects one or more tmux-backed sessions whose pane no longer exists, the daemon triggers a single `cenci sandbox reap-orphans` pass (coalesced — not one per stale window, self-exec'd via the daemon's own binary) to kill any orphaned container-side agent processes for those sessions. The daemon also runs one reap pass at startup, covering panes that closed while it was down or restarting, and one on a periodic backstop tick (default `5m`, configurable with `-reap-interval`, `0` to disable). The backstop exists because the pane-gone trigger only fires while the daemon still holds a pane binding at the moment the pane dies: every path that drops that binding earlier — a `SessionEnd` teardown, a `clear`/`resume` handoff whose successor never reports, tracking that never succeeded — leaves that pane's death unobservable, stranding a live container process until the next daemon restart. A `SessionEnd` teardown of a pane-bound session triggers a pass for the same reason, covering the process left behind when cenci's own pending-close kill destroys the window. The reap is fire-and-forget, non-blocking for the event loop, and self-no-ops when there's nothing to reap. Liveness is launch-ID keyed: every sandbox launch gets a unique `CENCI_LAUNCH_ID`, also recorded as a pane option on its tmux pane, and a process carrying one is live only while that ID is recorded on a live pane of its own tmux server — so an orphan on a pane id reused after a tmux restart is still reaped. Processes without a launch ID (started before this change, or outside tmux) fall back to the `(socket, pane)` pair — each container process carries the host tmux socket it belongs to (`CENCI_TMUX_SOCKET`) alongside its pane id (`TMUX_PANE`), so a process is only ever classified live against its own tmux server's pane set, not a bare pane-id union across servers. A tmux error, stall, or malformed `list-panes` output on one socket fails open for that socket only: its processes are never signaled and an `Error:` line is printed, but the pass keeps reaping dead processes on the other sockets, containers and runtimes and exits non-zero at the end.
+**Sandbox orphan reap**: When the pane-based sweep detects one or more tmux-backed sessions whose pane no longer exists, the daemon triggers a single `cenci sandbox reap-orphans` pass (coalesced — not one per stale window, self-exec'd via the daemon's own binary) to kill any orphaned container-side agent processes for those sessions. The daemon also runs one reap pass at startup, covering panes that closed while it was down or restarting, and one on a periodic backstop tick (default `5m`, configurable with `-reap-interval`, `0` to disable). The backstop exists because the pane-gone trigger only fires while the daemon still holds a pane binding at the moment the pane dies: every path that drops that binding earlier — a `SessionEnd` teardown, a `clear`/`resume` handoff whose successor never reports, tracking that never succeeded — leaves that pane's death unobservable, stranding a live container process until the next daemon restart. A `SessionEnd` teardown of a pane-bound session triggers a pass for the same reason, covering the process left behind when cenci's own pending-close kill destroys the window. The reap is fire-and-forget, non-blocking for the event loop, and self-no-ops when there's nothing to reap. A tmux sandbox attach records its unique `CENCI_LAUNCH_ID` on the pane and in the agent process. The reaper keeps that process while a live pane on the same socket carries its ID. This also handles a pane number reused after a tmux restart. Older tmux launches and failed pane tags use the `(CENCI_TMUX_SOCKET, TMUX_PANE)` pair. A direct Herdr Core attach also receives a unique launch ID for the dispatcher's process probe. The tmux orphan reaper skips it because its pane is empty. A tmux error, stall, or malformed `list-panes` output on one socket fails open for that socket only: its processes are never signaled and an `Error:` line is printed, but the pass keeps reaping dead processes on the other sockets, containers and runtimes and exits non-zero at the end.
 
 Before attaching Codex to an existing sandbox, `cenci open` also completes a
 bounded orphan sweep of that container, so an immediate resume does not race the

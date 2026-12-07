@@ -30,6 +30,12 @@ func TestMain(m *testing.M) {
 	if versionProbeTestChild() {
 		return
 	}
+	// Running go test from a Herdr terminal must not change the default
+	// attach argv in unrelated launcher cases. Herdr cases set their own ID.
+	if err := os.Unsetenv("HC_TERMINAL_ID"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
 	dir, err := os.MkdirTemp("", "cenci-launcher-xdg-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "launcher tests: creating the pinned XDG_CONFIG_HOME: %v\n", err)
