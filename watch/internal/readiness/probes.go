@@ -227,19 +227,39 @@ func (a agentTarget) executable(exe string) (string, bool) {
 		_, err := exec.LookPath(exe)
 		return exe, err == nil
 	}
+	// The script names which candidate it found; only the $CENCI_AGENT_CLI value
+	// crosses back, and only on one line.
 	const resolve = `
-if command -v "$1" >/dev/null; then printf '%s\n' "$1"; exit 0; fi
-for p in "${CENCI_AGENT_CLI:-}" "$2"; do
- case "$p" in /*) ;; *) continue ;; esac
- [ "${p##*/}" = "$1" ] && [ -f "$p" ] && [ -x "$p" ] && { printf '%s\n' "$p"; exit 0; }
-done
+if command -v "$1" >/dev/null; then echo path; exit 0; fi
+p=${CENCI_AGENT_CLI:-}
+case "$p" in /*) [ "${p##*/}" = "$1" ] && [ -f "$p" ] && [ -x "$p" ] && { printf 'env %s\n' "$p"; exit 0; } ;; esac
+[ -f "$2" ] && [ -x "$2" ] && { echo default; exit 0; }
 exit 1`
 	out, err := a.read("sh", "-c", resolve, "sh", exe, launcher.AgentCLIPath(exe))
-	path := strings.TrimSpace(string(out))
-	if err == nil && (path == exe || (filepath.IsAbs(path) && filepath.Base(path) == exe)) {
-		return path, true
+	found := strings.TrimSpace(string(out))
+	if err != nil || strings.ContainsAny(found, "\r\n") {
+		return "", false
+	}
+	switch found {
+	case "path":
+		return exe, true
+	case "default":
+		return launcher.AgentCLIPath(exe), true
+	}
+	if p, ok := strings.CutPrefix(found, "env "); ok && filepath.IsAbs(p) && filepath.Base(p) == exe {
+		return p, true
 	}
 	return "", false
+}
+
+// resolveAgent records the CLI later commands must invoke, as production does
+// once the client check passes.
+func (a *agentTarget) resolveAgent(exe string) bool {
+	cli, found := a.executable(exe)
+	if found {
+		a.cli = cli
+	}
+	return found
 }
 
 // agent names the agent CLI for a later command: the path executable resolved,

@@ -80,12 +80,10 @@ func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity) {
 		return
 	}
 	r.check("runtime", "ready", "run config", where, false, false)
-	cli, found := target.executable(r.Agent)
-	if !found {
+	if !target.resolveAgent(r.Agent) {
 		r.check("client", "unsupported", where, r.Agent+" not found", true, false)
 		return
 	}
-	target.cli = cli
 	r.check("client", "ready", where, r.Agent+" installed", false, false)
 	// No ticket ID is supplied, so both new and old worker binaries can
 	// only print their usage. The authorization option identifies hold support.

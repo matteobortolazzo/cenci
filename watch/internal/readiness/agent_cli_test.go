@@ -91,16 +91,15 @@ func TestSandboxResolvesAgentCLIAtLauncherPathWhenNotOnPATH(t *testing.T) {
 	f.install(launcherRel("claude"), `[]`)
 	target := f.target()
 
-	exe, ok := target.executable("claude")
-	if !ok {
+	// resolveAgent is the step runtimeStatus performs before the later checks.
+	if !target.resolveAgent("claude") {
 		t.Fatal("claude at the launcher path must be found")
 	}
-	if want := launcher.AgentCLIPath("claude"); exe != want {
-		t.Errorf("resolved %q, want %q", exe, want)
+	if want := launcher.AgentCLIPath("claude"); target.cli != want {
+		t.Errorf("resolved %q, want %q", target.cli, want)
 	}
 
 	// Every later agent invocation carries the resolved path, never a bare name.
-	target.cli = exe
 	var r Report
 	target.claudeChecks(&r, "/workspace")
 	want := launcher.AgentCLIPath("claude") + " plugin list --json"
@@ -179,6 +178,27 @@ func TestSandboxHonorsCENCIAgentCLIOnlyForThisAgent(t *testing.T) {
 	exe, ok := f.target().executable("claude")
 	if !ok || exe != good {
 		t.Errorf("got (%q, %v), want the CENCI_AGENT_CLI path %q", exe, ok, good)
+	}
+}
+
+func TestSandboxRejectsUnexpectedProbeOutput(t *testing.T) {
+	dir := t.TempDir()
+	for name, output := range map[string]string{
+		"other absolute path":   "/evil/claude",
+		"env marker, wrong bin": "env /evil/not-claude",
+		"relative env path":     "env claude",
+		"two lines":             "path\\n/evil/claude",
+	} {
+		t.Run(name, func(t *testing.T) {
+			runtime := filepath.Join(dir, strings.ReplaceAll(name, " ", "-"))
+			if err := os.WriteFile(runtime, []byte("#!/bin/sh\nprintf '"+output+"\\n'\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			target := agentTarget{dir: dir, prefix: []string{runtime}}
+			if exe, ok := target.executable("claude"); ok {
+				t.Errorf("accepted %q from a container printing %q", exe, output)
+			}
+		})
 	}
 }
 
