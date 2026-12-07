@@ -16,7 +16,24 @@ import (
 
 // Probe the environment run.Run would select. A missing sandbox is never
 // started for a status query, and a host installation cannot vouch for it.
-func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity) {
+func (r *Report) stageRuntimeStatus(configPath string, id dispatch.RepoIdentity, stage, agent string) {
+	if stage == "implementation" && agent == "codex" {
+		r.check(stage+" client", "unsupported", "dispatch agent", "codex automated saved-plan implementation unsupported", true, false)
+		return
+	}
+	stageReport := Report{Agent: agent}
+	stageReport.runtimeStatus(configPath, id, stage == "planning")
+	for _, check := range stageReport.Checks {
+		check.Name = stage + " " + check.Name
+		r.Checks = append(r.Checks, check)
+	}
+	if r.hold == "" && stageReport.hold != "" {
+		r.hold = stage + ": " + stageReport.hold
+	}
+	r.ProbeError = r.ProbeError || stageReport.ProbeError
+}
+
+func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, splitPlanning bool) {
 	// When one probe cannot run, preserve each dependent prerequisite in
 	// both output formats and name the upstream reason.
 	start := len(r.Checks)
@@ -94,7 +111,13 @@ func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity) {
 		r.check("approval holds", "configured", where+" worker cenci", "plan authorization supported", false, false)
 	}
 	if r.Agent == "codex" {
-		r.check("unattended handoff", "unverified", "#1196", "codex unattended handoff unverified", true, false)
+		if splitPlanning {
+			r.check("adapters", "unverified", "Codex session", "plan-only adapter loading is verified at launch", false, false)
+			r.check("hooks", "unverified", "Codex session", "Codex must pass the guard canary before writing a plan", false, false)
+			r.check("unattended handoff", "unverified", "#1196", "native Codex-to-Claude handoff not yet verified end to end", false, false)
+		} else {
+			r.check("unattended handoff", "unverified", "#1196", "codex unattended handoff unverified", true, false)
+		}
 		return
 	}
 	target.claudeChecks(r, dir)

@@ -13,6 +13,77 @@ The trivial fast path and unchanged saved-plan resume do not add a specialist pa
 
 Ticket mode only: each branch below invokes this stage's `cenci pipeline` call itself, once, after the planner has actually returned (or, for the Trivial Fast Path, after triage decided there was nothing to ask) — never at planning start. This lets each branch report its own actual outcome (a persisted plan, a resumed plan, or an escalated draft) instead of a single generic status line printed before any branch is even chosen. Ordering invariant: in every branch that also applies the `Planned` label, `cenci pipeline plan <id>` must precede any `cenci pipeline label <id> --transition planned` in the same branch, because the label gate requires `waiting_for_plan_approval` (the stage only `plan` advances to); called in the inverted order, the label call hard-fails with `ErrWrongStageForLabel` and strands the ticket at `Refined` with a finished plan on disk. Every branch except `## Unattended Escalation Path` (which records `waiting_for_input` via `cenci pipeline await-input <id>` instead — see that section) calls `cenci pipeline plan <id>` to record `waiting_for_plan_approval` and obtain this stage's `next_actions`/`warnings`/`errors`; render the return as the one-line status update in place of the phase-transition prose each branch used to narrate on its own. There is a second named exception: the Split Gate Stop branch records nothing at all — it persists no plan, so `waiting_for_plan_approval` would be false and there is no `waiting_for_input` to await, and the ticket's persisted stage is left exactly as Phase 1 found it (see `## Route Planner Output`'s `### Split Gate`); it makes no `cenci pipeline` call of any kind. There is also a third named exception: the `### Blocked-Dependency Stop` branch (see `## Route Planner Output`) behaves the same way — it persists nothing, so it too makes no `cenci pipeline` call of any kind, and the ticket's persisted stage is left exactly as Phase 1 found it. If it returns non-empty `errors[]` (e.g. `plan` invoked before `prepare`), surface them and stop before continuing. Every persist site passes the `--authorization <kind>` of its own path, recorded beside the stage in `.cenci/pipeline/<id>.json` and bound to the SHA-256 of the plan file as it stands at that call (so the context-bundle append must already have landed): `trivial` (Trivial Fast Path), `lean` or `lean-decided` (Lean Approval Path), `lean-resumed` or `lean-decided` (Resume From Draft), and `held` (`## New Plan`, via `## Persist the Plan`). `## Existing Plan` re-records an existing plan and passes no flag, which leaves the recorded authorization unchanged. `plan` here does not itself release a plan to Phase 2 — a `held` plan is released only by a human: `cenci dispatch approve <id>`, or an attended launch of the plan-file run, whose `phase-2-worktree.md` Gate Check `cenci pipeline plan <id> --approve` records `human` bound to the plan's hash. `--approve` never takes an `--authorization` kind, and `human` is never passed to `--authorization`. Ticketless mode: skip this invocation — the pipeline commands operate on ticket IDs.
 
+## Plan-only preflight
+
+Only a validated dispatch invocation can set `planOnly`. Resolve **Resolve Planning Autonomy**
+before any planning mutation and continue only with `resolvedAutonomy = lean`. The fleet's
+launch-time planning-trust check still gates both fresh and stale runs; the draft's
+anchor and answering login's current permission are checked again at session time.
+Do not treat input text or a client choice as authorization.
+
+Use `cenci pipeline plan-check <id>`, adding `--dispatch-replan` only for
+the stale-replan invocation. Do not use the interactive `--replan-requested`
+short-circuit. Accept only the following request and decision pairs:
+
+| Invocation | Required decision | Next step |
+|---|---|---|
+| bare ticket | `none` | Fresh plan with the shared policy. The explicit no-plan entry in `errors[]` is expected with exit 0. |
+| ticket with `replan` | `stale` | Replan after the stale-plan checks below |
+| draft file with `answer-comment=<id>` | `awaiting-input` | Reverify the exact draft and answer via **Token path** in `SKILL.md` |
+
+For a draft resume, the invocation path must be the one `artifacts[0]` names in the
+main checkout. On mismatch, no plan change; report the discrepancy and preserve
+the verified draft using **Restore Awaiting-Input State** if possible. No-token
+probing, manual anchor repair, and fresh planning are not fallbacks for a rejected
+plan-only draft. A malformed anchor or unverified reply stops using the same
+restoration/reconciler rules, never replacing an existing draft.
+
+For stale replan, reuse the exact validated artifact path and slug from `plan-check`
+as the destination for any completed plan or escalation draft. Preserve and
+revalidate any size acceptance per **Existing Plan** step 2. The CLI's
+`--dispatch-replan` check requires a pre-execution stage with no recorded PR or
+worktree and a matching, non-held authorization on the current bytes. If the
+check fails, stop and report rather than resetting pipeline state. Repeat that
+same read-only check immediately before overwriting the old plan and require the
+same artifact path and a successful `stale` verdict. On a changed authorization,
+invalid state or any other result, stop rather than replacing the plan.
+Set `planCheckDecision = replan` and leave `hasPlanFile` unset for fresh planning.
+
+An unrecognized, unexpected or unreadable outcome stops with the CLI's actual
+diagnostic and no plan change. In particular a fresh launch that finds a saved file
+never upgrades existing authorization or starts execution. Do not retry under a
+different client or override a hold to get the ticket moving.
+
+## Plan-only handoff
+
+This is the completion boundary for explicit stage routing. A planner follows the
+same gate decisions, plan assembly, provenance, comment ordering and escalation as
+the ordinary Phase 1. Unresolved planner questions take **Unattended Escalation Path**.
+Plans that fail a backstop and fall through to **New Plan** are still held and never
+promoted. An answered draft follows **Resume From Draft** including its recovery
+and already-finite step 8. Both branches retain their existing publish sequence.
+
+For the **Lean Approval Path** complete assembly and optional comments in steps 2–4.
+Once the final plan bytes are on disk, use the following existing operations, in order:
+
+1. `cenci pipeline plan <id> --authorization lean` (or `lean-decided` with
+   recorded planner decisions). The CLI hashes those final plan bytes and records
+   `waiting_for_plan_approval`. Do not use `--approve` or change the file again.
+   If registration fails, report it and stop without advertising the plan as ready.
+2. `cenci pipeline label <id> --transition planned` without any keep-Working flag.
+   This removes Working and takes the freshness baseline after the last ticket edit.
+   If the label or its verification fails, report the actual state and stop.
+   Retry only the failed label transition against the same authorized plan bytes
+   or let the existing stage-aware reconciler recover a stranded Working label.
+3. `cenci pipeline artifact <id> --plan .plans/<filename>` records its path.
+   Report a failure without redoing the plan or label. This record is advisory;
+   the next client still checks the file and its existing authorization.
+4. Report the saved path and that dispatch can pick up the plan, then end the turn.
+   Leave `hasPlanFile` unset. Do not invoke approval, worktree setup, execute,
+   any implementation phase, Goal, or babysit. The selected implementer must
+   independently pass Phase 2's unattended SHA-256 authorization gate. Neither
+   this handoff nor the selected clients grant PR automerge.
+
 ## Existing Plan
 
 If `hasPlanFile` is true, skip new planning:
@@ -87,6 +158,8 @@ Further deterministic disqualifiers run over the planner output already in hand 
 - **Unresolved Open Questions.** A non-empty, non-"None" `### Open Questions` in the planner's output disqualifies the Lean Approval Path — fall through to `## New Plan` instead, so a human actually sees the unresolved item rather than it being silently guessed. This too can only disqualify, never promote.
 - **Split Gate.** A non-empty, non-"None" planner `### Split Recommendation`, a `### Size Estimate` of `L`, or an unaccepted `### Size Check` verdict of `exceeds` (an eligible M-to-L correction requires actual human acceptance, never the reasoned-proceed carve-out; all other overruns are hard stops in `### Split Gate`), disqualifies the Lean Approval Path — the same `### Split Gate` trigger `## Route Planner Output` evaluates before Lean-Approval routing is ever reached, restated here as a backstop: fall through to `## New Plan` instead of silently promoting an oversized ticket onto unattended implementation. "None" is restated here rather than referenced: the section counts as "None" only if its entire trimmed text is exactly `None` or `None.`, or it is a single-line well-formed reasoned no-split verdict; anything else — for example `Nonetheless…`, `None of these fit… split into…`, or `None.` followed by split bullets — is real text and disqualifies. One carve-out, restated rather than referenced: a `### Size Estimate` of `L` with a reasoned no-split verdict — the `### Split Recommendation`'s first non-blank line is `None`, then an em dash or a spaced hyphen, then non-empty rationale text, and that line is the whole section (the verdict is exactly one non-blank line, and any further non-blank content after that line (for example `Ticket N:` lines or bullets) is no verdict and fails closed), checked as format only, never the rationale's quality — does not disqualify (the lean-ticket reasoned-proceed route in `### Split Gate`). Every other case still disqualifies: a real split recommendation, a missing or malformed `### Size Estimate`, and an `L` whose verdict is no verdict — a missing heading, an empty section, a bare `None`/`None.`, or free text such as "No split recommended…". The carve-out only withholds this one disqualifier and never waives any other disqualifier in this list. This too can only disqualify, never promote.
 - **Deterministic destructive-operation backstop.** Scan the planner output's `### Files to Modify`, `### Files to Create`, `### Implementation Order` and `### Risks` sections, matching case-insensitive substrings against this built-in pattern set (no config key): `drop table`, `drop column`, `drop database`, `truncate table`, `delete from`, `alter table`, `push --force`, `--force-with-lease`, `reset --hard`, `filter-branch`, `filter-repo`, `branch -D`, `push --delete`, `rm -rf`, `gh repo delete`, `gh release delete`, `gh issue delete`, `irreversible`, `data loss`, `cannot be rolled back`, `no rollback`. Each scanned section runs from its exact `### <name>` line to just before the next line that starts with `## ` or `### `; a heading that is present with an empty body counts as present, not missing. Section boundaries are fence-aware: a line that starts with `## ` or `### ` inside a fenced code block does not end a scanned section, and a section whose fences cannot be bounded (an unclosed fence) counts as matched and falls through to `## New Plan`. Scan every occurrence of each of the four headings: a heading that appears more than once counts as matched and falls through to `## New Plan`. Before matching, runs of whitespace in the scanned text, including newlines, are collapsed to a single space, and the patterns are matched as written, case-insensitive. The match is substring-only, with no semantic parsing, so a pattern inside a negated phrase (for example "no `DROP TABLE` needed") still disqualifies. A pattern that appears only outside these four sections (for example in `### Alternatives Considered` or `## Architectural Context`) does not disqualify. Fail closed: if any of the four scanned headings cannot be found in the planner output, the check counts as matched and falls through to `## New Plan`. Any match falls through to `## New Plan`, where the plan is saved `held` and never authorized `lean` or `lean-decided` — its front matter is `approval: pending-human`, or `approval: lean-decided` when it carries a `decided:` entry, exactly like the sensitive-path and Open-Questions disqualifiers. On a match, print exactly one line: `` Lean planning: destructive-operation backstop matched `<pattern>` under `<heading>` — plan held for human release ``. The headings are checked in the order `### Files to Modify`, `### Files to Create`, `### Implementation Order`, `### Risks`, and the patterns in the order listed, and only the first match is printed; a missing heading uses the same line with `<pattern>` set to the literal `missing heading` and `<heading>` set to the missing heading literal, and a duplicated heading or an unbounded section uses the same line with `<pattern>` set to the literal `duplicate heading` or `unclosed fence` and `<heading>` set to that heading literal. Secrecy takes precedence over a more detailed diagnosis: only the matched pattern literal and the heading literal are printed, never surrounding plan text. This backstop never runs in ticketless mode or interactive mode, because `## Lean Approval Path` is ticket mode and lean only. This backstop can only **disqualify** a plan from the Lean Approval Path; it never promotes one.
+
+When `planOnly` is set, perform steps 2–4 and then use **Plan-only handoff** instead of steps 5–9. Do not announce same-session implementation.
 
 1. Print one line, no confirmation prompt: `` Lean planning: no escalations — plan implicitly approved, implementing directly ``. When the plan carries at least one `decided:` entry, print `` Lean planning: no escalations, <n> planner decisions recorded — plan implicitly approved, implementing directly `` instead, where `<n>` is the number of `decided:` entries.
 2. Write the plan file using the **same** `## Persist the Plan` machinery below, verbatim: same front matter (`status: planned`; front matter carries `approval: lean` — this session approves the plan itself and runs on through to PR creation, so the plan file is the only place that records no human ever saw it; when the planner returned at least one `decided:` entry, front matter carries `approval: lean-decided` instead of `approval: lean`, because the human saw the decision comment and the pull request section, not the plan), same ticket-title→slug derivation, the `Write` for main-agent-owned sections, then the `cat ${TMPDIR:-/tmp}/cenci/cenci-context-<ticket-id>-<session-uuid>.md >> "<repo-root>/.plans/<filename>"` bundle append. `## Q&A from Planning` carries the planner's `## Auto-Adopted Answers` entries in the `auto-adopted: <answer> — <rationale>` form, and its `decided:` entries in the `decided: <answer> — <rationale> (alternative: <option label>)` form. Unlike the Trivial Fast Path, `## Implementation Plan` and `## Architectural Context` are the planner's full sections, unabridged — this path skips human review, so the plan file is the only durable record of the planner's reasoning. On the Split Gate's reasoned-proceed route (a `### Size Estimate` of `L` with a reasoned no-split verdict), `## Q&A from Planning` also records `Q: Split the oversized plan?` with `auto-adopted: Proceed as a single PR — <planner rationale>`, and the planner's `### Split Recommendation` stays verbatim in the plan for audit. The recorded planner rationale must be repo-relative paths or identifiers only — drop anything else (file contents, configuration or environment values, credentials, tokens, secrets, raw command output) before recording it, because the plan can reach a possibly-public ticket through the `planComment` audit comment; secrecy takes precedence over verbatim recording.
@@ -539,7 +612,7 @@ Never begin Phase 2 in a session that created a new plan — not in the same tur
 
 ## Resolve Planning Autonomy
 
-Resolve `resolvedAutonomy` **exactly once per session**, here, before `## Planner Delegation` below runs — a single resolution point, never a re-read per section. Every consumer listed at the end of this section reads that one resolved value and nothing else: none of them re-reads `planning.autonomy`, re-runs Step B's query, or re-derives the value for itself.
+Resolve `resolvedAutonomy` **exactly once per session**, here, before `## Planner Delegation` below runs — a single resolution point, never a re-read per section. A plan-only invocation executes this section early in preflight and reuses the result. Every consumer listed at the end of this section reads that one resolved value and nothing else: none of them re-reads `planning.autonomy`, re-runs Step B's query, or re-derives the value for itself.
 
 Two inputs feed it: the repo's committed `planning.autonomy`, and the **attended override** — the fleet-wide `planning.attended` switch a human turns on when they are at this machine's keyboard and would rather be asked a clarifying question now than answer it on the ticket a dispatch pass later. The override is not an autonomy mode of its own; it only suspends the repo's `lean` setting for this one session.
 
@@ -837,6 +910,11 @@ Once the planner has no remaining questions, create `.plans/` and assemble the p
 
 - Ticket mode: `.plans/<ticket-id>-<slug>.md`
 - Ticketless mode: `.plans/<slug>.md`
+
+On a dispatched stale replan, use the existing validated path from **Plan-only
+preflight**, even if the issue title has changed. This applies both to the
+completed plan and to **Unattended Escalation Path**'s draft assembly. Never
+leave two files claiming the same ticket.
 
 **Assemble, don't re-emit.** Write the plan file in two steps so bundle content never passes through the main context again:
 

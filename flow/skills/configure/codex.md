@@ -138,7 +138,22 @@ an existing agent file; the script skips it.
   value and Codex's error. The built-in-worker fallback in `codex-runtime` applies only to a missing
   role file.
 
-Fleet dispatch enrollment follows `### Fleet Dispatch Enrollment` in `phases/fleet-enrollment.md`. In a sandbox print `host-only: run cenci autonomy setup on the host`. On the host use `cenci autonomy status --json` and the same `scripts/onboarding-offer.jq` decision with the explicit `--all` flag. Collect the local choices through the available user-input mechanism. Use Claude Code as the default client. Host onboarding is checked independently on a delta run. During apply only, execute the confirmed mode, agent and capacity with `cenci autonomy setup --mode <mode> --agent <agent> --capacity <n> --yes`, or record an explicit decline with `cenci autonomy setup --decline`. Keep local choices out of the configure PR. A failed setup is reported and never recorded as configured.
+Fleet dispatch enrollment follows `### Fleet Dispatch Enrollment` in `phases/fleet-enrollment.md`.
+In a sandbox print `host-only: run cenci autonomy setup on the host` and the split-client
+example from that section. Skip all host onboarding probes and writes there. On the host
+use `cenci autonomy status --json` and the same `scripts/onboarding-offer.jq` decision with the
+explicit `--all` flag. On `offer`, collect the local choices through the available user-input
+mechanism, including the independent planning and implementation clients from question 11.
+Use Claude Code as the default base client. Host onboarding is checked independently on a delta run.
+`--all` reopens both choices for enrolled checkouts. Carry the confirmed stage choices in the approved-plan artifact,
+distinguishing Keep (no flag) from `inherit` (clear override).
+
+During apply only, follow question 12 to pass the confirmed selections to `cenci autonomy setup`,
+including `--plan-agent` and `--implement-agent` for explicit choices, or record an explicit decline
+with `cenci autonomy setup --decline`. Recheck the container guard in the apply process before any
+host onboarding command. If the current environment is a sandbox or host detection is inconclusive,
+report the confirmed setup command for the user to run on the host. Keep local choices out of the
+configure PR. A failed setup is reported and never recorded as configured.
 
 Delta re-runs mirror the Claude procedure's `### Delta Resolution` section (in
 `phases/detection-and-delta.md`). On a re-run

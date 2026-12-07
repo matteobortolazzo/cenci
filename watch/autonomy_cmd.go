@@ -26,6 +26,7 @@ import (
 )
 
 const autonomyUsage = `Usage: cenci autonomy setup [--mode off|pr-only|eligible-automerge] [--agent claude|codex] [--capacity N] [--yes] [--decline]
+       Stage overrides: [--plan-agent claude|codex|inherit] [--implement-agent claude|codex|inherit]
        cenci autonomy status [--json]
 `
 
@@ -47,6 +48,7 @@ func runAutonomy(args []string) int {
 			terminal: stdinIsTerminal(), sandbox: os.Getenv("CENCI_SANDBOX") == "1",
 			identity: autonomyIdentity, policy: readiness.ReadPolicy, report: autonomyReport,
 			support: readiness.CheckRunnerSupport, activeRepos: babysit.ActiveLocalModeRepos,
+			stageSupport: readiness.CheckStageRunnerSupport,
 			start: func(session string) error {
 				opts := up.Opts{ConfigPath: filepath.Join(filepath.Dir(path), upTmuxConfigName), EnsureDaemon: ensureDetachedDaemon, LookPath: exec.LookPath, Env: os.Environ, Stderr: os.Stderr}
 				return up.StartDetached(context.Background(), opts, session)
@@ -83,6 +85,7 @@ type setupHost struct {
 	identity          func() (dispatch.RepoIdentity, error)
 	policy            func(dispatch.RepoIdentity) readiness.Policy
 	support           func(string) error
+	stageSupport      func() error
 	activeRepos       func() ([]string, error)
 	start             func(string) error
 	report            func(string, dispatch.RepoIdentity) readiness.Report
@@ -113,6 +116,8 @@ func (h setupHost) setup(args []string) (code int) {
 	opts := dispatch.SetupChoices{}
 	fs.StringVar(&opts.Mode, "mode", "", "local mode")
 	fs.StringVar(&opts.Agent, "agent", "", "client")
+	fs.StringVar(&opts.PlanAgent, "plan-agent", "", "planning client override (inherit clears)")
+	fs.StringVar(&opts.ImplementAgent, "implement-agent", "", "implementation client override (inherit clears)")
 	fs.IntVar(&opts.Capacity, "capacity", -1, "repository concurrency cap")
 	yes := fs.Bool("yes", false, "apply complete choices")
 	fs.BoolVar(&opts.Decline, "decline", false, "record a local decline")
@@ -137,11 +142,22 @@ func (h setupHost) setup(args []string) (code int) {
 	if provided["agent"] && !validSetupAgent(opts.Agent) {
 		return h.fail(2, errors.New("invalid --agent"))
 	}
+	for _, key := range []string{"plan-agent", "implement-agent"} {
+		if value := fs.Lookup(key).Value.String(); provided[key] && !validStageAgent(value) {
+			return h.fail(2, fmt.Errorf("invalid --%s", key))
+		}
+	}
+	stages := provided["plan-agent"] || provided["implement-agent"]
+	opts.StagesOnly = stages && !provided["mode"] && !provided["agent"] && !provided["capacity"]
 	if provided["capacity"] && opts.Capacity < 0 {
 		return h.fail(2, errors.New("--capacity must be non-negative"))
 	}
-	if *yes {
-		for _, key := range []string{"mode", "agent", "capacity"} {
+	if *yes && !opts.StagesOnly {
+		required := []string{"mode", "capacity"}
+		if !stages {
+			required = append(required, "agent")
+		}
+		for _, key := range required {
 			if !provided[key] {
 				return h.fail(2, fmt.Errorf("--yes requires --%s", key))
 			}
@@ -150,7 +166,7 @@ func (h setupHost) setup(args []string) (code int) {
 	if h.sandbox {
 		// Copy only the final validated choices into the command.
 		command := "cenci autonomy setup"
-		for _, key := range []string{"mode", "agent", "capacity"} {
+		for _, key := range []string{"mode", "agent", "plan-agent", "implement-agent", "capacity"} {
 			if provided[key] {
 				command += " --" + key + " " + fs.Lookup(key).Value.String()
 			}
@@ -211,6 +227,7 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 		opts.Session = up.SessionName
 	}
 	current := localmode.Parse(existing.Mode, existing.Agent)
+	stageChoices := localmode.Parse(existing.Mode, existing.Agent, existing.PlanAgent, existing.ImplementAgent)
 	agent := current.Agent
 	if agent == "" {
 		agent = "claude"
@@ -236,7 +253,14 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 		_, _ = fmt.Fprintln(h.stdout, "mode: not ready (repo not enrolled)")
 	}
 	reader := bufio.NewReader(h.input)
+	if opts.StagesOnly {
+		if existing.Repo == "" {
+			return h.fail(2, errors.New("repo not enrolled; provide --mode and --capacity to enroll"))
+		}
+		return h.reviewSetup(opts, yes, true, reader, output)
+	}
 	if !yes {
+		askStages := opts.Agent == ""
 		if opts.Mode == "" {
 			def := current.Mode
 			if !validSetupMode(def) {
@@ -253,6 +277,30 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 				return h.fail(1, err)
 			}
 		}
+		if askStages {
+			for _, field := range []struct {
+				dst            *string
+				label, current string
+			}{
+				{&opts.PlanAgent, "Planning client", stageChoices.PlanAgent},
+				{&opts.ImplementAgent, "Implementation client", stageChoices.ImplementAgent},
+			} {
+				if *field.dst != "" {
+					continue
+				}
+				def := field.current
+				if def == "" {
+					def = "inherit"
+				}
+				*field.dst, err = h.ask(reader, field.label+" (claude / codex / inherit)", def)
+				if err != nil {
+					return h.fail(1, err)
+				}
+				if !validStageAgent(*field.dst) {
+					return h.fail(2, fmt.Errorf("invalid %s", field.label))
+				}
+			}
+		}
 		if opts.Capacity < 0 {
 			s, err := h.ask(reader, "Repo capacity", strconv.Itoa(cap))
 			if err != nil {
@@ -264,7 +312,7 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 			}
 		}
 	}
-	if !validSetupMode(opts.Mode) || !validSetupAgent(opts.Agent) || opts.Capacity < 0 {
+	if !validSetupMode(opts.Mode) || (opts.Agent != "" && !validSetupAgent(opts.Agent)) || opts.Capacity < 0 {
 		return h.fail(2, errors.New("invalid mode, client or capacity"))
 	}
 	return h.reviewSetup(opts, yes, existing.Repo != "", reader, output)
@@ -285,7 +333,7 @@ func (h setupHost) reviewSetup(opts dispatch.SetupChoices, yes, enrolled bool, r
 	if len(plan.Changes) == 0 {
 		_, _ = fmt.Fprintln(h.stdout, "no changes")
 	}
-	active := opts.Mode != localmode.Off
+	active := !opts.StagesOnly && opts.Mode != localmode.Off
 	if active {
 		_, _ = fmt.Fprintf(h.stdout, "ensure: daemon and tmux session %q on -L cenci\n", opts.Session)
 	}
@@ -316,10 +364,16 @@ func (h setupHost) reviewSetup(opts dispatch.SetupChoices, yes, enrolled bool, r
 }
 
 func (h setupHost) applySetup(opts dispatch.SetupChoices, enrolled bool, plan *dispatch.SetupPlan) int {
-	active := opts.Mode != localmode.Off
+	active := !opts.StagesOnly && opts.Mode != localmode.Off
 	scope := opts.Identity.Repo
 	if plan.FleetChange {
 		scope = ""
+	}
+	if h.stageSupport != nil && (opts.PlanAgent != "" && opts.PlanAgent != "inherit" ||
+		opts.ImplementAgent != "" && opts.ImplementAgent != "inherit") {
+		if err := h.stageSupport(); err != nil {
+			return h.fail(1, err)
+		}
 	}
 	if err := h.support(scope); err != nil {
 		if opts.Mode == localmode.Off && enrolled {
@@ -388,6 +442,7 @@ func validSetupMode(mode string) bool {
 	return mode == localmode.Off || mode == localmode.PROnly || mode == localmode.EligibleAutomerge
 }
 func validSetupAgent(agent string) bool { return agent == "claude" || agent == "codex" }
+func validStageAgent(agent string) bool { return validSetupAgent(agent) || agent == "inherit" }
 
 func (h setupHost) ask(r *bufio.Reader, prompt, def string) (string, error) {
 	_, _ = fmt.Fprintf(h.stdout, "%s [%s]: ", prompt, def)

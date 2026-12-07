@@ -220,6 +220,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 
 			Authorization:      state.Authorization,
 			AuthorizationProbe: state.AuthorizationProbe,
+			DispatchReplanHold: state.DispatchReplanHold,
 
 			Milestone:      milestone,
 			MilestoneProbe: milestoneProbe,
@@ -273,6 +274,7 @@ type stageRead struct {
 	// (#1464), classified by pipeline.ParseAuthorization.
 	Authorization      pipeline.Authorization
 	AuthorizationProbe AuthorizationProbe
+	DispatchReplanHold string
 }
 
 // probeStageState is probeStage plus the launch (#1292), the plan-authorization
@@ -311,6 +313,9 @@ func probeStageState(dir string, number int) stageRead {
 	}
 	if s.Stage == pipeline.StageNew {
 		r.Probe = StageProbeAbsent // missing file AND a literal "new" both land here
+	}
+	if err := pipeline.CheckDispatchReplanState(s); err != nil {
+		r.DispatchReplanHold = err.Error()
 	}
 	auth, class := pipeline.ParseAuthorization(s.Authorization)
 	switch class {

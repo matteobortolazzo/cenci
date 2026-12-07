@@ -52,6 +52,7 @@ func runAutonomyStatus(args []string, sandbox bool) int {
 		}
 	} else {
 		fmt.Printf("repo: %s\ncheckout: %s\nmode: %s\nmode source: %s\nlocal mode: %s\nagent: %s\n", r.Repo, r.Dir, r.Mode, r.ModeSource, r.LocalMode, r.Agent)
+		fmt.Printf("planning agent: %s\nimplementation agent: %s\n", r.PlanAgent, r.ImplementAgent)
 		for _, c := range r.Checks {
 			fmt.Printf("%s: %s (%s) [%s]\n", c.Name, c.State, c.Detail, c.Source)
 		}

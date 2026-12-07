@@ -91,9 +91,12 @@ var planCommitShaPattern = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 type PlanCheckOpts struct {
 	ID              string
 	ReplanRequested bool
-	RepoRoot        string
-	StateDir        string
-	RepoSlug        string
+	// DispatchReplan only accepts a stale, currently authorized plan in a
+	// pre-execution stage. It never advances the stage.
+	DispatchReplan bool
+	RepoRoot       string
+	StateDir       string
+	RepoSlug       string
 }
 
 // PlanCheck is CheckPlan's decision result.
@@ -202,9 +205,24 @@ func CheckPlan(o PlanCheckOpts) (State, PlanCheck, error) {
 	// call just because the state file can't be loaded. The load error is
 	// kept so the pipeline info can report it.
 	state, stateErr := GetArtifacts(ArtifactOpts{ID: o.ID, RepoRoot: o.RepoRoot, StateDir: o.StateDir})
+	if o.DispatchReplan && stateErr != nil {
+		return state, PlanCheck{}, fmt.Errorf("could not read pipeline state for dispatched replan: %w", stateErr)
+	}
+	if o.DispatchReplan && o.ReplanRequested {
+		return state, PlanCheck{}, fmt.Errorf("dispatched replan cannot skip freshness")
+	}
 
 	state, check, err := checkPlan(o, state)
 	check.Pipeline, check.PipelineWarnings = pipelineInfo(o, state, stateErr)
+	if o.DispatchReplan && check.Decision != "stale" {
+		if err == nil {
+			err = fmt.Errorf("dispatched replan requires a stale plan, got %s", check.Decision)
+		}
+		// In particular, "none" and "multiple" are not successful domain
+		// decisions for the strict replan flag, even though the plain
+		// plan-check CLI exits zero for them.
+		check.Decision = ""
+	}
 	return state, check, err
 }
 
@@ -341,6 +359,23 @@ func checkPlan(o PlanCheckOpts, state State) (State, PlanCheck, error) {
 		return state, check, nil
 	}
 
+	if o.DispatchReplan {
+		if fm["status"] != "planned" {
+			return state, PlanCheck{Paths: matches, Plan: meta}, fmt.Errorf("dispatched replan requires a plan with status planned")
+		}
+		if err := CheckDispatchReplanState(state); err != nil {
+			return state, PlanCheck{Paths: matches, Plan: meta}, err
+		}
+		cur, class := ParseAuthorization(state.Authorization)
+		if err := checkCurrentAuthorization(cur, class, PlanFingerprint(sel.Entry.Content)); err != nil {
+			err = fmt.Errorf("dispatched replan for #%s: %w", o.ID, err)
+			if !errors.Is(err, ErrAuthorizationUnrecorded) {
+				err = withRelease(err, o.ID)
+			}
+			return state, PlanCheck{Paths: matches, Plan: meta}, err
+		}
+	}
+
 	stale, err := planIsStale(o, fm, repoRoot, state.TicketUpdatedAt)
 	if err != nil {
 		return state, PlanCheck{Paths: matches, Plan: meta}, err
@@ -351,6 +386,21 @@ func checkPlan(o PlanCheckOpts, state State) (State, PlanCheck, error) {
 		decision = "stale"
 	}
 	return state, PlanCheck{Decision: decision, Paths: matches, Plan: meta}, nil
+}
+
+// CheckDispatchReplanState is shared between dispatch admission and the
+// planner's read-only replan preflight. A replacement must not orphan any
+// execution progress or require resetting the pipeline.
+func CheckDispatchReplanState(s State) error {
+	switch s.Stage {
+	case StageNew, StagePrepared, StageWaitingForPlanApproval:
+	default:
+		return fmt.Errorf("pipeline is not in a pre-execution stage")
+	}
+	if s.WorktreePath != "" || s.Branch != "" || s.PRURL != "" || s.PRNumber != 0 {
+		return fmt.Errorf("worktree or PR is already recorded")
+	}
+	return nil
 }
 
 // entryPaths extracts each entry's Path, in order, for PlanCheck.Paths on

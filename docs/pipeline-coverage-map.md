@@ -50,6 +50,21 @@ be noise, not signal.
 
 ## Acceptance-criterion coverage
 
+### Split planning and implementation clients
+
+The dispatch fixtures use simulated clients and GitHub, with the real dispatcher,
+pipeline mechanics and merge evaluator. They do not prove an installed native
+handoff. That acceptance remains tracked in [#1196](https://github.com/matteobortolazzo/cenci/issues/1196).
+
+| Claim | Test |
+|---|---|
+| An enrolled repo can change or clear an override without changing mode, capacity or fleet switches. Sandbox setup only emits the host command. | `TestSetupStageOnlyUpdateAndClear` |
+| Status exposes both clients and distinguishes PR-only from eligible-automerge independently of the pair. | `TestAutonomyStatusChecksActualDefaultAndLocalClaims`, `TestStageSelectionDoesNotOverrideLocalMergeMode` |
+| Refined planning and answered-draft resume select Codex; Claude gets the exact saved plan. A grant is still required before existing merge checks. | `TestRunOnce_SplitClientsFreshPlanWithoutHumanAnswer`, `TestAutonomousChain_PositiveEndToEnd` |
+| Stale split dispatch rechecks trust, execution state and exact authorization, and preserves a human hold. | `TestRunOnce_PlanningTrust_StaleReplanGate`, `TestRunOnce_SplitClientsKeepStaleHumanReviewHold`, `TestPipelinePlanCheck_DispatchReplanRequiresCurrentRelease` |
+| Edits after authorization require fresh approval. | `TestAutonomousChain_ChangedPlanAfterApprovalNeedsFreshApproval` |
+| The Claude and Codex configure procedures expose both host-only overrides. | `flow/tests/configure-dispatch-enrollment.test.sh` |
+
 ### #876 — idempotent child/design-ticket creation
 
 | AC | Claim | Test |

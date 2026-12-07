@@ -320,8 +320,9 @@ const (
 // "implement" workflow, so a primary agent without that capability skips the
 // ticket with an explicit reason that names the agent as trimmed.
 const (
-	dispatchWorkflow                = "implement"
-	reasonAgentNoBuiltinWorkflowFmt = "agent %q has no built-in %q workflow"
+	dispatchWorkflow                     = "implement"
+	reasonAgentNoBuiltinWorkflowFmt      = "agent %q has no built-in %q workflow"
+	reasonCodexImplementationUnsupported = "implementation client \"codex\" does not support unattended plan pickup"
 )
 
 // Inputs is the full, explicit input to Decide. Now is an injected clock value
@@ -450,7 +451,7 @@ type Inputs struct {
 func configuredModes(cfg Config) localmode.Index {
 	modes := localmode.Index{}
 	for _, repo := range cfg.Repos {
-		modes.Add(repo.Repo, repo.Mode, repo.Agent)
+		modes.Add(repo.Repo, repo.Mode, repo.Agent, repo.PlanAgent, repo.ImplementAgent)
 	}
 	return modes
 }
@@ -577,6 +578,7 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	// (assignee, dependency, sibling, capacity/budget) is shared verbatim
 	// with the ordinary path, because it is literally the same code.
 	resuming := hasLabel(t.Labels, labelInputNeeded)
+	splitClients := mode.HasStageAgents()
 
 	// Plan lookup is hoisted above rule 1 (#828, pure map read, no I/O and no
 	// behavior change) so `planning` can be computed before the board-state
@@ -711,6 +713,11 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		if in.AnswerCommentIDs[planKey(t.Repo, t.Number)] <= 0 {
 			return skip(reasonAnswerCommentIDMissing)
 		}
+		if splitClients {
+			if reason, gated := autonomyGateSkip(in.RepoAutonomy[t.Repo]); gated {
+				return skip("resume blocked: " + reason)
+			}
+		}
 	}
 
 	// Pickup rule 4: plan freshness. Deliberately skipped when resuming,
@@ -756,6 +763,17 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 			// and a map miss fails closed.
 			if reason, gated := planningTrustSkip(in.PlanningTrust, planKey(t.Repo, t.Number)); gated {
 				return skip(fmt.Sprintf(reasonReplanBlockedFmt, reason))
+			}
+			// Split planning can refresh released bytes, never discard a
+			// review hold, replace an edited or unrecorded plan, or reset
+			// a pipeline that has already started implementation.
+			if splitClients {
+				if reason, _, gated := authorizationSkip(t, plan); gated {
+					return skip(fmt.Sprintf(reasonReplanBlockedFmt, reason))
+				}
+				if t.DispatchReplanHold != "" {
+					return skip(fmt.Sprintf(reasonReplanBlockedFmt, t.DispatchReplanHold))
+				}
 			}
 			replanning = true
 		}
@@ -854,6 +872,18 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		primary = mode.Agent
 		preferences = []string{mode.Agent}
 	}
+	planningStage := planning || replanning || resuming
+	stageAgent := mode.ImplementAgent
+	if planningStage {
+		stageAgent = mode.PlanAgent
+	}
+	if stageAgent != "" {
+		primary = stageAgent
+		preferences = []string{stageAgent}
+	}
+	if splitClients && !planningStage && primary == "codex" {
+		return skip(reasonCodexImplementationUnsupported)
+	}
 	if reason := sandbox.AgentDisabledReason(primary); reason != "" {
 		return skip(reason)
 	}
@@ -867,9 +897,13 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	if agent == "" {
 		return skip(reasonTokenBudgetExhausted)
 	}
+	if splitClients && !planningStage && agent == "codex" {
+		return skip(reasonCodexImplementationUnsupported)
+	}
+	planOnly := splitClients && planningStage
 
 	if resuming {
-		return Decision{Ticket: t, Plan: plan, Action: ActionDispatch, Resume: true, AnswerCommentID: in.AnswerCommentIDs[planKey(t.Repo, t.Number)], Reason: "resume — human answered", Agent: agent}
+		return Decision{Ticket: t, Plan: plan, Action: ActionDispatch, Resume: true, AnswerCommentID: in.AnswerCommentIDs[planKey(t.Repo, t.Number)], Reason: "resume — human answered", Agent: agent, PlanOnly: planOnly}
 	}
 	if planning || replanning {
 		// Trust backstop (#847): a planning session is never launched without
@@ -882,9 +916,9 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 			return skip(reasonPlanningTrustUnknown)
 		}
 		if replanning {
-			return Decision{Ticket: t, Plan: plan, Action: ActionDispatch, Planning: true, Replan: true, Reason: "re-plan — plan stale", Agent: agent}
+			return Decision{Ticket: t, Plan: plan, Action: ActionDispatch, Planning: true, Replan: true, Reason: "re-plan — plan stale", Agent: agent, PlanOnly: planOnly}
 		}
-		return Decision{Ticket: t, Plan: nil, Action: ActionDispatch, Planning: true, Reason: "plan — Refined, no plan file", Agent: agent}
+		return Decision{Ticket: t, Plan: nil, Action: ActionDispatch, Planning: true, Reason: "plan — Refined, no plan file", Agent: agent, PlanOnly: planOnly}
 	}
 	return Decision{Ticket: t, Plan: plan, Action: ActionDispatch, Reason: "dispatch", Agent: agent, Note: note}
 }

@@ -26,18 +26,20 @@ type Check struct {
 }
 
 type Report struct {
-	Repo       string  `json:"repo"`
-	Dir        string  `json:"dir"`
-	Enrolled   bool    `json:"enrolled"`
-	Session    string  `json:"session"`
-	Onboarding string  `json:"onboarding"`
-	Agent      string  `json:"agent"`
-	LocalMode  string  `json:"localMode"`
-	ModeSource string  `json:"modeSource"`
-	Mode       string  `json:"mode"`
-	Checks     []Check `json:"checks"`
-	ProbeError bool    `json:"probeError"`
-	hold       string
+	Repo           string  `json:"repo"`
+	Dir            string  `json:"dir"`
+	Enrolled       bool    `json:"enrolled"`
+	Session        string  `json:"session"`
+	Onboarding     string  `json:"onboarding"`
+	Agent          string  `json:"agent"`
+	PlanAgent      string  `json:"planAgent"`
+	ImplementAgent string  `json:"implementAgent"`
+	LocalMode      string  `json:"localMode"`
+	ModeSource     string  `json:"modeSource"`
+	Mode           string  `json:"mode"`
+	Checks         []Check `json:"checks"`
+	ProbeError     bool    `json:"probeError"`
+	hold           string
 }
 
 func (r *Report) check(name, state, source, detail string, blocking, probeError bool) {
@@ -106,6 +108,14 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	r.Agent = mode.Agent
 	if r.Agent == "" {
 		r.Agent = cfg.DefaultAgent
+	}
+	r.PlanAgent = r.Agent
+	r.ImplementAgent = r.Agent
+	if mode.PlanAgent != "" {
+		r.PlanAgent = mode.PlanAgent
+	}
+	if mode.ImplementAgent != "" {
+		r.ImplementAgent = mode.ImplementAgent
 	}
 	r.ModeSource = "dispatch.repos[].mode"
 	if mode.Mode == "legacy" {
@@ -196,7 +206,12 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.check("merge policy", "unverified", "confirmed default branch", "policy not on default branch", false, false)
 	}
 	r.sessionStatus()
-	r.runtimeStatus(configPath, id)
+	if mode.HasStageAgents() {
+		r.stageRuntimeStatus(configPath, id, "planning", r.PlanAgent)
+		r.stageRuntimeStatus(configPath, id, "implementation", r.ImplementAgent)
+	} else {
+		r.runtimeStatus(configPath, id, false)
+	}
 	snap, snapshotErr := worktreeclean.ReadSnapshotWithin(watch.DefaultSocketPath(), probeTimeout)
 	var loop watch.DispatchState
 	if snap != nil && snap.Dispatch != nil {
@@ -210,6 +225,8 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	default:
 		if err := CheckDaemonSupport(snap); err != nil {
 			r.check("supervisor", "unsupported", "daemon socket", err.Error(), true, false)
+		} else if mode.HasStageAgents() && !snap.StageAgentSupport {
+			r.check("supervisor", "unsupported", "daemon socket", stageRunnerUnsupported, true, false)
 		} else if err := babysit.CheckLocalModeSupport(id.Repo); err != nil {
 			r.check("supervisor", "unverified", "active babysit supervisors", err.Error(), true, true)
 		} else {

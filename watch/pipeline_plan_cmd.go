@@ -99,7 +99,7 @@ import (
 )
 
 const pipelinePlanCheckUsage = "cenci pipeline plan-check: usage: cenci pipeline plan-check <id> " +
-	"[--replan-requested] [--repo-slug OWNER/REPO] [--state-dir DIR] [--repo PATH]"
+	"[--replan-requested|--dispatch-replan] [--repo-slug OWNER/REPO] [--state-dir DIR] [--repo PATH]"
 
 func pipelinePlanCheckUsageExit() {
 	fmt.Fprintln(os.Stderr, pipelinePlanCheckUsage)
@@ -114,19 +114,21 @@ func runPipelinePlanCheck(rest []string) {
 	fs := flag.NewFlagSet("pipeline plan-check", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	replanRequested := fs.Bool("replan-requested", false, "short-circuit straight to the replan decision, skipping freshness")
+	dispatchReplan := fs.Bool("dispatch-replan", false, "require a stale, authorized plan with no recorded execution before dispatched re-planning")
 	repoSlug := fs.String("repo-slug", "", "override the resolved owner/repo gh target (test hook)")
 	stateDir := fs.String("state-dir", "", "override the pipeline state directory (test hook)")
 	repo := fs.String("repo", "", "override the resolved repo root (test hook)")
 	if err := fs.Parse(rest[1:]); err != nil {
 		pipelinePlanCheckUsageExit()
 	}
-	if len(fs.Args()) > 0 {
+	if len(fs.Args()) > 0 || (*replanRequested && *dispatchReplan) {
 		pipelinePlanCheckUsageExit()
 	}
 
 	state, check, err := pipeline.CheckPlan(pipeline.PlanCheckOpts{
 		ID:              id,
 		ReplanRequested: *replanRequested,
+		DispatchReplan:  *dispatchReplan,
 		RepoRoot:        *repo,
 		StateDir:        *stateDir,
 		RepoSlug:        *repoSlug,

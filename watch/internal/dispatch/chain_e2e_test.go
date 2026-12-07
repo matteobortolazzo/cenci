@@ -18,6 +18,7 @@ package dispatch
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -99,6 +100,17 @@ func chainRunOnce(t *testing.T, cfg Config, mut *GHMutator, dryRun bool) ([]Deci
 // TestAutonomousChain_PositiveEndToEnd is the ticket's headline scenario: the
 // 10-step chain, each phase asserting its own externally-visible outcome.
 func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
+	t.Run("legacy single agent", func(t *testing.T) { runPositiveChain(t, false) })
+	t.Run("simulated Codex planner and Claude implementer", func(t *testing.T) { runPositiveChain(t, true) })
+}
+
+func chainSplitClients(cfg Config) Config {
+	cfg.Repos[0].PlanAgent = json.RawMessage(`"codex"`)
+	cfg.Repos[0].ImplementAgent = json.RawMessage(`"claude"`)
+	return cfg
+}
+
+func runPositiveChain(t *testing.T, split bool) {
 	h := newChainHarness(t)
 	mut := &GHMutator{}
 
@@ -129,6 +141,13 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	seedFromGoldenGraph(t, h, graph)
 
 	cfg := chainConfig(h)
+	wantPlanner := "claude"
+	var planOnly string
+	if split {
+		cfg = chainSplitClients(cfg)
+		wantPlanner = "codex"
+		planOnly = " --plan-only"
+	}
 	decisions, _ := chainRunOnce(t, cfg, mut, true /* dry-run */)
 	wantReasons := map[int]string{
 		graph.Parent.Number: "plan — Refined, no plan file",
@@ -155,8 +174,11 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	gotPickup := map[string]bool{}
 	for _, o := range captured {
 		gotPickup[o.Ticket] = true
+		if o.Agent != wantPlanner || !o.Unattended {
+			t.Fatalf("phase B: planner = %+v, want unattended %s", o, wantPlanner)
+		}
 	}
-	wantPickup := map[string]bool{"100": true, "101": true}
+	wantPickup := map[string]bool{"100" + planOnly: true, "101" + planOnly: true}
 	if !reflect.DeepEqual(gotPickup, wantPickup) {
 		t.Fatalf("phase B: pickup set = %v, want exactly %v", gotPickup, wantPickup)
 	}
@@ -239,6 +261,15 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	h.seedPermission("octocat", "write")
 	answerID := h.addIssueComment(101, "octocat", "User", "OWNER", "Go with approach A.")
 
+	if split {
+		attended := cfg
+		attended.PlanningAttended = true
+		decisions, _ = chainRunOnce(t, attended, mut, false)
+		if d := decisionFor(t, decisions, 101); d.Action != ActionSkip || d.Reason != "resume blocked: "+reasonAutonomyAttended || len(captured) != 0 {
+			t.Fatalf("phase D: attended planning must keep the answered draft waiting, decision=%+v launches=%+v", d, captured)
+		}
+	}
+
 	decisions, _ = chainRunOnce(t, cfg, mut, false)
 	resumeDecision := decisionFor(t, decisions, 101)
 	if !resumeDecision.Resume || resumeDecision.Reason != "resume — human answered" {
@@ -246,9 +277,9 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	}
 	// #910: the resume launch names the one authorized answer comment, the ID
 	// the real probe read back from the fake thread.
-	wantTicketArg := filepath.Join(".plans", filepath.Base(planPath)) + " " + answerCommentContextToken + strconv.FormatInt(answerID, 10)
-	if len(captured) != 1 || captured[0].Ticket != wantTicketArg {
-		t.Fatalf("phase D: runFn Opts = %+v, want Ticket=%q", captured, wantTicketArg)
+	wantTicketArg := filepath.Join(".plans", filepath.Base(planPath)) + " " + answerCommentContextToken + strconv.FormatInt(answerID, 10) + planOnly
+	if len(captured) != 1 || captured[0].Ticket != wantTicketArg || captured[0].Agent != wantPlanner {
+		t.Fatalf("phase D: runFn Opts = %+v, want %s with Ticket=%q", captured, wantPlanner, wantTicketArg)
 	}
 	if is := h.world().Issues[101]; !containsStr(is.Labels, "Working") || containsStr(is.Labels, "Input Needed") {
 		t.Fatalf("phase D: expected +Working -Input Needed after resume claim, got labels %v", is.Labels)
@@ -259,6 +290,7 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	freshSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	writeChainPlan(t, h.local, 101, [][2]string{
 		{"status", "planned"},
+		{"approval", "lean-resumed"},
 		{"planCommitSha", freshSHA},
 	})
 	// #1464: the resumed session persists its plan the way Phase 1's
@@ -268,13 +300,17 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: "101", RepoRoot: h.local, Authorization: string(pipeline.AuthorizationLeanResumed)}); err != nil {
 		t.Fatalf("phase D: pipeline plan --authorization lean-resumed failed: %v", err)
 	}
-	if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local}); err != nil {
-		t.Fatalf("phase D: pipeline plan --approve failed: %v", err)
+	if !split {
+		if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local}); err != nil {
+			t.Fatalf("phase D: pipeline plan --approve failed: %v", err)
+		}
 	}
 	if st, err := pipeline.GetArtifacts(pipeline.ArtifactOpts{ID: "101", RepoRoot: h.local}); err != nil {
 		t.Fatalf("phase D: GetArtifacts reload after --approve failed: %v", err)
-	} else if a, class := pipeline.ParseAuthorization(st.Authorization); class != pipeline.AuthorizationRecorded || a.Kind != pipeline.AuthorizationLeanResumed {
-		t.Fatalf("phase D: authorization after --approve = %+v (%s), want an unchanged lean-resumed record", a, class)
+	} else if a, class := pipeline.ParseAuthorization(st.Authorization); class != pipeline.AuthorizationRecorded || a.Kind != pipeline.AuthorizationLeanResumed || a.PlanSHA256 != pipeline.PlanFingerprint(string(chainReadFile(t, planPath))) {
+		t.Fatalf("phase D: authorization = %+v (%s), want lean-resumed bound to the exact plan", a, class)
+	} else if split && st.Stage != pipeline.StageWaitingForPlanApproval {
+		t.Fatalf("phase D: plan-only stage = %q, want %q", st.Stage, pipeline.StageWaitingForPlanApproval)
 	}
 	if _, err := pipeline.ApplyLabelTransition(pipeline.LabelOpts{
 		ID: "101", RepoRoot: h.local, RepoSlug: h.repo, Transition: "planned",
@@ -290,8 +326,13 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	if implDecision.Resume || implDecision.Planning || implDecision.Reason != "dispatch" || implDecision.Note != "" {
 		t.Fatalf("phase E: #101 decision = %+v, want an ordinary dispatch", implDecision)
 	}
-	if len(captured) != 1 {
-		t.Fatalf("phase E: expected exactly one implementation pickup, got %+v", captured)
+	if len(captured) != 1 || captured[0].Agent != "claude" || captured[0].Ticket != filepath.Join(".plans", filepath.Base(planPath)) {
+		t.Fatalf("phase E: expected exactly one Claude implementation pickup of the approved file, got %+v", captured)
+	}
+	if split {
+		if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local}); err != nil {
+			t.Fatalf("phase E: Claude could not verify and enter the released plan: %v", err)
+		}
 	}
 
 	gitTest(t, h.local, "checkout", "-b", "implement-101")
@@ -348,6 +389,24 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	// -- F. Babysit: pass-only CI + resolved feedback -> immediate squash ----
 	setFleetAutomergeEnabled(t, true)
 	stateDir := t.TempDir()
+	if split {
+		fleetPath := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "cenci", "config.json")
+		content := fmt.Sprintf(`{"automerge":{"enabled":true},"dispatch":{"repos":[{"repo":%q,"mode":"eligible-automerge","planAgent":"codex","implementAgent":"claude"}]}}`, h.repo)
+		if err := os.WriteFile(fleetPath, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// All GitHub-side requirements except the explicit ticket grant pass.
+		// Selecting the clients must not give the supervisor that grant.
+		h.seedChecks(103, ghCheck{Bucket: "pass", Name: "build", State: "SUCCESS"})
+		restore := chainChdir(t, h.local)
+		defer restore()
+		if err := babysit.Run(babysit.Options{PR: "103", Agent: "claude", StateDir: stateDir, Once: true}); err != nil {
+			t.Fatalf("phase F: ungranted split PR babysit: %v", err)
+		}
+		if calls := chainMergeInvocations(h.world()); len(calls) != 0 {
+			t.Fatalf("phase F: client selection granted merge permission: %v", calls)
+		}
+	}
 
 	// The fixture's missing automerge:ok is by design (Q4 assumptions): grant
 	// it here through a real `gh issue edit` at the phase-F boundary, then
@@ -420,7 +479,7 @@ func TestAutonomousChain_PositiveEndToEnd(t *testing.T) {
 	}
 	var got102 bool
 	for _, o := range captured {
-		if o.Ticket == "102" {
+		if o.Ticket == "102"+planOnly && o.Agent == wantPlanner {
 			got102 = true
 		}
 	}

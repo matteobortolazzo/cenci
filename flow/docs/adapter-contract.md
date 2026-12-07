@@ -93,6 +93,7 @@ and Codex skips plugin hooks that are pending or untrusted. Wiring a guard into 
 therefore does not prove it is watching a Codex session. On Codex those properties hold only once
 the guard canary preflight (`codex/guard-canary.sh`, run by `implement`, `address-review`,
 `refactor`, `refine`, `configure` and `maintain` in both their `persist` and `apply` turns, by
+`implement` before its separate dispatched plan-only route, by
 `sync` and the supervisor-started `ci-repair` and `babysit-attention` sessions, and by babysit's
 arm step) has shown every (matcher group, guard)
 pair denying its own probe, backed by a guard receipt the denying guard wrote; otherwise the workflow refuses before any mutation and reports pending

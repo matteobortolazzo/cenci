@@ -4,6 +4,9 @@ Read this file only when Phase 2 starts.
 
 ## Gate Check
 
+Stop without mutation if this invocation is `planOnly`, even if a saved plan is
+present. The planner must not run Phase 2 for the next client.
+
 Phase 2 runs when either of these holds:
 
 - (a) the skill was **invoked** with a `.plans/<filename>.md` argument — `hasPlanFile` set to true either during mode detection itself (ticketless-mode filename, no numeric prefix) or during Pre-flight Check's Plan Verification step (ticket-mode filename, numeric prefix — mode detection only extracts the ticket ID and defers to `cenci pipeline plan-check`; see `SKILL.md`), or

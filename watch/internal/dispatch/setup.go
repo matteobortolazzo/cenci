@@ -19,6 +19,8 @@ import (
 type SetupChoices struct {
 	Identity                              RepoIdentity
 	Mode, Agent, Session                  string
+	PlanAgent, ImplementAgent             string
+	StagesOnly                            bool
 	Capacity                              int
 	Decline, Loop, PlanRefined, Automerge bool
 }
@@ -117,6 +119,9 @@ func PreviewSetup(path string, opts SetupChoices) (*SetupPlan, error) {
 		if err := plan.setRepo(opts); err != nil {
 			return nil, err
 		}
+		if opts.StagesOnly {
+			return plan, nil
+		}
 		history = "configured"
 	}
 	_, recordErr := readOffer(top, opts.Identity.Repo)
@@ -161,6 +166,9 @@ func (p *SetupPlan) setRepo(opts SetupChoices) error {
 	}
 	var raw json.RawMessage
 	if index == -1 {
+		if opts.StagesOnly {
+			return errors.New("repo not enrolled; provide --mode and --capacity to enroll")
+		}
 		index = len(repos)
 		repos = append(repos, raw)
 	}
@@ -168,15 +176,35 @@ func (p *SetupPlan) setRepo(opts SetupChoices) error {
 	if entry["repo"] == nil {
 		p.set(entry, prefix, "repo", opts.Identity.Repo)
 	}
-	p.set(entry, prefix, "dir", opts.Identity.Dir)
-	p.set(entry, prefix, "session", opts.Session)
-	p.set(entry, prefix, "mode", opts.Mode)
-	p.set(entry, prefix, "agent", opts.Agent)
-	p.set(entry, prefix, "concurrencyCap", opts.Capacity)
+	if !opts.StagesOnly {
+		p.set(entry, prefix, "dir", opts.Identity.Dir)
+		p.set(entry, prefix, "session", opts.Session)
+		p.set(entry, prefix, "mode", opts.Mode)
+		if opts.Agent != "" {
+			p.set(entry, prefix, "agent", opts.Agent)
+		}
+		p.set(entry, prefix, "concurrencyCap", opts.Capacity)
+	}
+	for _, field := range []struct{ key, value string }{
+		{"planAgent", opts.PlanAgent}, {"implementAgent", opts.ImplementAgent},
+	} {
+		switch field.value {
+		case "":
+		case "claude", "codex":
+			p.set(entry, prefix, field.key, field.value)
+		case "inherit":
+			if _, ok := entry[field.key]; ok {
+				delete(entry, field.key)
+				p.Changes = append(p.Changes, prefix+field.key+" removed (inherit)")
+			}
+		default:
+			return fmt.Errorf("invalid %s", field.key)
+		}
+	}
 	if len(p.Changes) != 0 {
 		repos[index], _ = json.Marshal(entry)
 	}
-	if opts.Mode != "off" {
+	if !opts.StagesOnly && opts.Mode != "off" {
 		if opts.Loop {
 			p.set(dispatchRaw, "dispatch.", "loopEnabled", true)
 			if _, ok := dispatchRaw["daemonInterval"]; !ok {

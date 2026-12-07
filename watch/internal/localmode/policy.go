@@ -6,9 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
-	"strings"
 )
 
 const (
@@ -19,14 +19,18 @@ const (
 )
 
 type Policy struct {
-	Mode    string
-	Agent   string
-	Invalid string
+	Mode           string
+	Agent          string
+	PlanAgent      string
+	ImplementAgent string
+	Invalid        string
 }
+
+func (p Policy) HasStageAgents() bool { return p.PlanAgent != "" || p.ImplementAgent != "" }
 
 // Parse preserves the permissive legacy behavior only for an absent field. A
 // present null, empty string, or unrecognized value cannot grant permission.
-func Parse(mode, agent json.RawMessage) Policy {
+func Parse(mode, agent json.RawMessage, stages ...json.RawMessage) Policy {
 	p := Policy{Mode: Legacy}
 	if len(mode) > 0 {
 		value, err := stringValue(mode)
@@ -52,6 +56,21 @@ func Parse(mode, agent json.RawMessage) Policy {
 	} else if p.Mode != Legacy {
 		p.Agent = "claude"
 	}
+	for i, stage := range []struct {
+		name string
+		dst  *string
+	}{{"planning", &p.PlanAgent}, {"implementation", &p.ImplementAgent}} {
+		if i >= len(stages) || len(stages[i]) == 0 {
+			continue
+		}
+		value, err := stringValue(stages[i])
+		if err != nil || (value != "claude" && value != "codex") {
+			p.Invalid = "invalid local " + stage.name + " agent (expected claude or codex)"
+			p.Mode = Off
+			return p
+		}
+		*stage.dst = value
+	}
 	return p
 }
 
@@ -71,7 +90,7 @@ func (p Policy) WorkHold() string {
 		return p.Invalid
 	case p.Mode == Off:
 		return "local mode off"
-	case p.Agent == "codex":
+	case p.Agent == "codex" && !p.HasStageAgents():
 		return "codex unattended handoff unverified"
 	}
 	return ""
@@ -91,13 +110,13 @@ func (p Policy) MergeHold() string {
 // ambiguous duplicate entries in both dispatch and the detached supervisor.
 type Index map[string]Policy
 
-func (index Index) Add(repo string, mode, agent json.RawMessage) {
+func (index Index) Add(repo string, mode, agent json.RawMessage, stages ...json.RawMessage) {
 	key := strings.ToLower(repo)
 	if _, ok := index[key]; ok {
 		index[key] = Policy{Mode: Off, Invalid: "duplicate local repo configuration"}
 		return
 	}
-	index[key] = Parse(mode, agent)
+	index[key] = Parse(mode, agent, stages...)
 }
 
 func (index Index) For(repo string) Policy {
@@ -158,8 +177,8 @@ func Load(path string) (Index, error) {
 		return nil, nil
 	}
 	var repos []struct {
-		Repo        string
-		Mode, Agent json.RawMessage
+		Repo                                   string
+		Mode, Agent, PlanAgent, ImplementAgent json.RawMessage
 	}
 	if err := json.Unmarshal(dispatch.Repos, &repos); err != nil {
 		return nil, errors.New("dispatch.repos is not an array of repository objects")
@@ -169,7 +188,7 @@ func Load(path string) (Index, error) {
 		if strings.TrimSpace(r.Repo) == "" {
 			continue
 		}
-		index.Add(r.Repo, r.Mode, r.Agent)
+		index.Add(r.Repo, r.Mode, r.Agent, r.PlanAgent, r.ImplementAgent)
 	}
 	return index, nil
 }

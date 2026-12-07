@@ -119,3 +119,31 @@ func TestReadMissingConfigIsLegacy(t *testing.T) {
 		t.Fatalf("Read = %+v", got)
 	}
 }
+
+func TestStageSelectionDoesNotOverrideLocalMergeMode(t *testing.T) {
+	path := writeFleet(t, `{"dispatch":{"repos":[
+		{"repo":"o/eligible","mode":"eligible-automerge","planAgent":"codex","implementAgent":"claude"},
+		{"repo":"o/pr","mode":"pr-only","planAgent":"codex","implementAgent":"claude"},
+		{"repo":"o/off","mode":"off","planAgent":"codex","implementAgent":"claude"},
+		{"repo":"o/legacy","mode":"eligible-automerge","agent":"codex"},
+		{"repo":"o/bad","mode":"eligible-automerge","planAgent":null}
+	]}}`)
+	index, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ repo, mergeHold string }{
+		{"eligible", ""},
+		{"pr", "local mode: pr-only"},
+		{"off", "local mode off"},
+		{"legacy", "codex unattended handoff unverified"},
+		{"bad", "invalid local planning agent (expected claude or codex)"},
+	} {
+		t.Run(tc.repo, func(t *testing.T) {
+			p := index.For("o/" + tc.repo)
+			if got := p.MergeHold(); got != tc.mergeHold {
+				t.Fatalf("merge hold = %q, want %q", got, tc.mergeHold)
+			}
+		})
+	}
+}

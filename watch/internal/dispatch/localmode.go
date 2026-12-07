@@ -42,17 +42,25 @@ func restrictMode(selected, machine localmode.Policy) localmode.Policy {
 		return selected
 	case machine.WorkHold() != "":
 		return machine
-	case selected.Mode == localmode.PROnly:
-		return selected
-	case machine.Mode == localmode.PROnly:
-		return machine
-	case machine.Mode == localmode.EligibleAutomerge:
-		return machine
-	case selected.Mode == localmode.Legacy && selected.Agent == "":
-		return machine
-	default:
-		return selected
 	}
+	// Preserve the legacy winner for mode and the single-agent setting. Stage
+	// selectors compose independently, with the machine's explicit selection
+	// binding when both profiles set the same stage.
+	result := selected
+	if selected.Mode != localmode.PROnly &&
+		(machine.Mode == localmode.PROnly || machine.Mode == localmode.EligibleAutomerge ||
+			selected.Mode == localmode.Legacy && selected.Agent == "") {
+		result = machine
+	}
+	result.PlanAgent = selected.PlanAgent
+	if machine.PlanAgent != "" {
+		result.PlanAgent = machine.PlanAgent
+	}
+	result.ImplementAgent = selected.ImplementAgent
+	if machine.ImplementAgent != "" {
+		result.ImplementAgent = machine.ImplementAgent
+	}
+	return result
 }
 
 // A pass may spend time collecting tickets after reading its config. Re-read
