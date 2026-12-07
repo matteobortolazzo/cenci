@@ -8,6 +8,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 )
 
 // This file owns the CLI-writable fleet autonomy switches (#964):
@@ -262,6 +264,12 @@ type AutomergePolicyScope struct {
 	MaxDiffLines    int    `json:"max_diff_lines,omitempty"`
 	MergeMethod     string `json:"merge_method,omitempty"`
 	ProtectedPaths  int    `json:"protected_paths,omitempty"`
+	// Inherits marks a projects[] scope whose changed files fall back to the
+	// top-level block in babysit's enforcement (#1618); DenyReason is that
+	// resolution's denial reason ("" when it admits). Both come from
+	// babysit.ResolveProjectScopes, never re-derived here.
+	Inherits   bool   `json:"inherits,omitempty"`
+	DenyReason string `json:"deny_reason,omitempty"`
 }
 
 // RepoPolicySummary is SummarizeRepoPolicy's result: whether root has a
@@ -307,8 +315,19 @@ func summarizePolicyBytes(data []byte, sum RepoPolicySummary) (RepoPolicySummary
 	}
 	sum.ConfigPresent = true
 
-	for _, p := range f.Projects {
-		sum.Scopes = append(sum.Scopes, summarizePolicyBlock(p.Slug, p.Automerge))
+	// Enforcement decodes the same file with typed blocks; a file it cannot
+	// decode is unreadable to it, so it is an error here too.
+	resolved, err := babysit.ResolveProjectScopes(data)
+	if err != nil {
+		return sum, fmt.Errorf("parsing %s: %w", repoConfigPath, err)
+	}
+	for i, p := range f.Projects {
+		s := summarizePolicyBlock(p.Slug, p.Automerge)
+		s.Inherits = resolved[i].Inherits
+		if s.Inherits {
+			s.DenyReason = resolved[i].DenyReason
+		}
+		sum.Scopes = append(sum.Scopes, s)
 	}
 	sum.Scopes = append(sum.Scopes, summarizePolicyBlock("", f.Automerge))
 	return sum, nil

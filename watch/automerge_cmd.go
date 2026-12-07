@@ -142,6 +142,10 @@ func renderAutomergeState(enabled bool, configPath string, repo *automergeRepoSt
 				name = "top-level"
 			}
 			switch {
+			case s.Inherits && s.DenyReason != "":
+				fmt.Fprintf(&b, "  %s: inherits top-level — denies (%s)\n", name, s.DenyReason)
+			case s.Inherits:
+				fmt.Fprintf(&b, "  %s: inherits top-level\n", name)
 			case !s.Present:
 				fmt.Fprintf(&b, "  %s: absent — denies (policy absent)\n", name)
 			case s.Malformed:

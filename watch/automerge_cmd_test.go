@@ -135,6 +135,152 @@ func TestAutomergeStatus_JSONIncludesRepoPolicyScopes(t *testing.T) {
 	}
 }
 
+// automergeStatusLines runs `automerge status` over a repo whose
+// .cenci/config.json is repoConfig and returns its output lines.
+func automergeStatusLines(t *testing.T, repoConfig string) []string {
+	t.Helper()
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".cenci"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, ".cenci", "config.json"), []byte(repoConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(binaryPath, "automerge", "status", "--config", filepath.Join(t.TempDir(), "config.json"), "--dir", repoDir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("automerge status: %v\n%s", err, out)
+	}
+	return strings.Split(string(out), "\n")
+}
+
+func requireStatusLine(t *testing.T, lines []string, want string) {
+	t.Helper()
+	for _, l := range lines {
+		if l == want {
+			return
+		}
+	}
+	t.Errorf("status output has no line %q; got:\n%s", want, strings.Join(lines, "\n"))
+}
+
+func requireNoStatusLine(t *testing.T, lines []string, unwanted string) {
+	t.Helper()
+	for _, l := range lines {
+		if l == unwanted {
+			t.Errorf("status output unexpectedly has line %q; got:\n%s", unwanted, strings.Join(lines, "\n"))
+		}
+	}
+}
+
+// A project without its own block inherits the top-level policy in
+// enforcement, so status must not report it as denying (#1618).
+func TestAutomergeStatus_ProjectWithoutBlockInheritsValidTopLevel(t *testing.T) {
+	lines := automergeStatusLines(t, `{
+  "projects": [
+    {"slug": "api", "path": "packages/api"},
+    {"slug": "ui", "path": "packages/ui"}
+  ],
+  "automerge": {"protectedPaths": ["*secret*"], "maxChangedFiles": 10, "maxDiffLines": 400}
+}`)
+	requireStatusLine(t, lines, "  api: inherits top-level")
+	requireStatusLine(t, lines, "  ui: inherits top-level")
+	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 method=squash protected=1")
+	requireNoStatusLine(t, lines, "  api: absent — denies (policy absent)")
+	requireNoStatusLine(t, lines, "  ui: absent — denies (policy absent)")
+}
+
+func TestAutomergeStatus_ProjectWithoutBlockDeniesWhenNoTopLevel(t *testing.T) {
+	lines := automergeStatusLines(t, `{"projects": [{"slug": "api", "path": "packages/api"}]}`)
+	requireStatusLine(t, lines, "  api: absent — denies (policy absent)")
+	requireStatusLine(t, lines, "  top-level: absent — denies (policy absent)")
+}
+
+func TestAutomergeStatus_ProjectWithOwnBlockReportedAsBefore(t *testing.T) {
+	lines := automergeStatusLines(t, `{
+  "projects": [
+    {"slug": "api", "path": "packages/api", "automerge": {"protectedPaths": ["*secret*"], "maxChangedFiles": 8, "maxDiffLines": 300, "mergeMethod": "squash"}}
+  ],
+  "automerge": {"maxChangedFiles": 10, "maxDiffLines": 400}
+}`)
+	requireStatusLine(t, lines, "  api: files<=8 lines<=300 method=squash protected=1")
+	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 method=squash protected=0")
+}
+
+func TestAutomergeStatus_ProjectWithoutBlockDeniesWhenTopLevelMalformed(t *testing.T) {
+	lines := automergeStatusLines(t, `{
+  "projects": [{"slug": "api", "path": "packages/api"}],
+  "automerge": {"maxChangedFiles": 10}
+}`)
+	requireStatusLine(t, lines, "  api: inherits top-level — denies (automerge policy malformed)")
+	requireStatusLine(t, lines, "  top-level: malformed — denies (needs positive maxChangedFiles and maxDiffLines)")
+	requireNoStatusLine(t, lines, "  api: inherits top-level")
+}
+
+// A wrong-typed field makes the whole file unreadable to babysit, so status
+// reports that instead of per-scope lines.
+func TestAutomergeStatus_WrongTypedFieldReportsUnreadableWithoutScopeLines(t *testing.T) {
+	lines := automergeStatusLines(t, `{
+  "projects": [{"slug": "api", "path": "packages/api"}],
+  "automerge": {"maxChangedFiles": "x", "maxDiffLines": 400}
+}`)
+	found := false
+	for _, l := range lines {
+		if strings.HasPrefix(l, "Repo policy: unreadable or malformed — every PR denies until fixed") {
+			found = true
+		}
+		if strings.HasPrefix(l, "  api:") || strings.HasPrefix(l, "  top-level:") {
+			t.Errorf("unexpected per-scope line %q", l)
+		}
+	}
+	if !found {
+		t.Errorf("no unreadable-or-malformed line; got:\n%s", strings.Join(lines, "\n"))
+	}
+}
+
+// --json keeps its shape and exit code; an inheriting project only gains the
+// additive "inherits" marker (#1618).
+func TestAutomergeStatus_JSONMarksInheritingProject(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".cenci"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoConfig := `{
+  "projects": [{"slug": "api", "path": "packages/api"}],
+  "automerge": {"maxChangedFiles": 10, "maxDiffLines": 400}
+}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".cenci", "config.json"), []byte(repoConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.Command(binaryPath, "automerge", "status", "--config", filepath.Join(t.TempDir(), "config.json"), "--dir", repoDir, "--json").Output()
+	if err != nil {
+		t.Fatalf("automerge status --json: %v\n%s", err, out)
+	}
+	var got struct {
+		Repo struct {
+			Scopes []struct {
+				Scope    string `json:"scope"`
+				Present  bool   `json:"present"`
+				Inherits bool   `json:"inherits"`
+			} `json:"scopes"`
+		} `json:"repo"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decoding status JSON: %v\n%s", err, out)
+	}
+	for _, s := range got.Repo.Scopes {
+		switch s.Scope {
+		case "api":
+			if s.Present || !s.Inherits {
+				t.Errorf("api scope = %+v, want present=false inherits=true", s)
+			}
+		case "":
+			if !s.Present || s.Inherits {
+				t.Errorf("top-level scope = %+v, want present=true inherits=false", s)
+			}
+		}
+	}
+}
+
 func TestAutomergeUnknownSubcommandExits2(t *testing.T) {
 	cmd := exec.Command(binaryPath, "automerge", "enable")
 	out, err := cmd.CombinedOutput()
