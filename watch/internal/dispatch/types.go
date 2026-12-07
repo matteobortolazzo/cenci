@@ -754,6 +754,15 @@ type Ticket struct {
 	// #1385; mirrors StageProbe above). The zero value is unknown.
 	MilestoneProbe MilestoneProbe
 
+	// OpenSubIssues is the number of the ticket's native GitHub sub-issues that
+	// are still open (collector-filled from `subIssuesSummary`, #1616). A ticket
+	// with any is a split or tracking parent and is never picked up
+	// (parentGateSkip). SubIssueStateUnreadable is true when the summary could
+	// not be read (classifySubIssues) and holds the ticket the same way. The
+	// zero values (0, false) are the ungated case.
+	OpenSubIssues           int
+	SubIssueStateUnreadable bool
+
 	// Stage is the ticket's persisted `cenci pipeline` stage, verbatim
 	// (collector-filled, #732; mirrors Plan.CommitsBehind above). Set
 	// whenever a read succeeded, including the unknown-stage ->

@@ -693,6 +693,20 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		return skip("plan not ready")
 	}
 
+	// Pickup rule 3.5: parent gate (#1616). A ticket with an open native
+	// sub-issue is a split or tracking parent; none of the four pickup paths may
+	// launch it. It is a dependency-class gate (like rule 5) but cannot sit
+	// beside it: it must precede the resume answer gate and the re-plan trust
+	// gate below, which a parent must never reach. It follows rules 1-3 so a
+	// parent that is not a pickup candidate keeps its existing reason ("not
+	// Planned", "already Working", "unassigned", ...), and it precedes every
+	// slot, quota and probe-backed gate. A planning candidate that is a parent is
+	// not a planning trust candidate either (planningTrustCandidate), so it
+	// never takes a trust probe.
+	if reason, gated := parentGateSkip(t); gated {
+		return skip(reason)
+	}
+
 	// Resume-only gate (#827): does the ticket's comment thread hold a human
 	// answer to its escalation? Zero I/O here -- the probe was already
 	// resolved by resolveAnswerProbes/RunOnce before Decide was ever called

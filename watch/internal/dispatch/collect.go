@@ -79,10 +79,10 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 	repo := rc.Repo
 	stdout, stderr, err := execGh("issue", "list",
 		"--repo", repo, "--state", "open",
-		"--json", "number,title,body,labels,assignees,blockedBy,milestone,author", "--limit", "200")
+		"--json", "number,title,body,labels,assignees,blockedBy,milestone,author,subIssuesSummary", "--limit", "200")
 	if err != nil {
 		// Detail is truncated to maxProbeLogDetailBytes (#852 second review
-		// round, finding B): `--json number,title,body,labels,assignees,blockedBy,milestone,author
+		// round, finding B): `--json number,title,body,labels,assignees,blockedBy,milestone,author,subIssuesSummary
 		// --limit 200` can return up to 200 full issue bodies (potentially
 		// attacker-authored content on a public repo) in stdout, and a
 		// ghTimeout/WaitDelay kill mid-stream can leave that large partial
@@ -94,8 +94,9 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 			// silent degradation. Failing the pass is the safe direction: the
 			// alternative -- retrying without blockedBy -- would leave every
 			// natively-declared blocker invisible to the gate and dispatch
-			// blocked tickets as if they were ready.
-			return nil, fmt.Errorf("gh issue list %s: %w (requires gh >= %s for native issue dependencies; upgrade gh): %s", repo, err, minGhVersionNativeDeps, detail)
+			// blocked tickets as if they were ready. subIssuesSummary (#1616)
+			// arrived in the same gh release, so a gh rejecting it is the same gh.
+			return nil, fmt.Errorf("gh issue list %s: %w (requires gh >= %s for native issue dependencies and sub-issues; upgrade gh): %s", repo, err, minGhVersionNativeDeps, detail)
 		}
 		return nil, fmt.Errorf("gh issue list %s: %w: %s", repo, err, detail)
 	}
@@ -114,6 +115,10 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 		// unknown for this one ticket (classifyMilestone), never fail the
 		// decode of the whole inventory. A missing key leaves it nil.
 		Milestone json.RawMessage `json:"milestone"`
+		// SubIssuesSummary (#1616) stays raw for the same reason: a malformed
+		// value is unreadable for this one ticket (classifySubIssues), never
+		// a failure of the whole inventory. It rides the one list call.
+		SubIssuesSummary json.RawMessage `json:"subIssuesSummary"`
 		// Author (#847) feeds the planning trust probe; it comes from this
 		// call so no per-ticket gh call is needed to find it. A missing key or
 		// null leaves the login empty, which the trust classifier denies.
@@ -170,6 +175,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 		}
 		state := probeStageState(rc.Dir, is.Number)
 		milestone, milestoneProbe := classifyMilestone(is.Milestone)
+		openSubIssues, subIssuesUnreadable := classifySubIssues(is.SubIssuesSummary)
 
 		// resolveDeps==false (the reconciler's call, #825 review fix #1) skips
 		// the whole dependency gate input -- native blocked-by conversion and
@@ -223,6 +229,9 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 
 			Milestone:      milestone,
 			MilestoneProbe: milestoneProbe,
+
+			OpenSubIssues:           openSubIssues,
+			SubIssueStateUnreadable: subIssuesUnreadable,
 		})
 	}
 	return tickets, nil

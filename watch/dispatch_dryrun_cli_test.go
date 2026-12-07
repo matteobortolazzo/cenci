@@ -96,6 +96,7 @@ func newDispatchCLIFixture(t *testing.T, issues string) *dispatchCLIFixture {
 		"case \"$1 $2\" in\n"+
 		"\"api user\") echo tester ;;\n"+
 		"\"api graphql\") cat "+exectest.ShellQuote(openPRPath)+" ;;\n"+
+		"\"api repos/"+dispatchCLIRepo+"\") echo '{\"default_branch\":\"main\"}' ;;\n"+
 		"\"issue list\") cat "+exectest.ShellQuote(issuesPath)+" ;;\n"+
 		"esac\nexit 0\n")
 	exectest.WriteExecutable(t, filepath.Join(fakeDir, "git"), "#!/bin/sh\n"+record("git")+
@@ -460,5 +461,49 @@ func TestDispatchApproveVerb_IsRouted(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "unknown subcommand") {
 		t.Errorf("stderr = %q: approve must be a routed verb, not an unknown subcommand", stderr.String())
+	}
+}
+
+// TestDispatchDryRun_PrintsParentWithOpenSubIssuesReason (#1616): `cenci
+// dispatch --dry-run --once` reads the sub-issue summary from the one `gh issue
+// list` call and prints the parent skip reason for a Planned ticket with an
+// open native sub-issue, while a ticket whose sub-issues are all closed keeps
+// the reason it has without the gate (`daemon unreachable`, the first gate
+// past the parent gate in this hermetic fixture).
+func TestDispatchDryRun_PrintsParentWithOpenSubIssuesReason(t *testing.T) {
+	issue := func(number int, summary string) string {
+		return fmt.Sprintf(`{"number":%d,"title":"T%d","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"tester"}],"milestone":null,"subIssuesSummary":%s}`,
+			number, number, summary)
+	}
+	f := newDispatchCLIFixture(t, "["+
+		issue(7, `{"completed":1,"percentCompleted":50,"total":2}`)+","+
+		issue(8, `{"completed":2,"percentCompleted":100,"total":2}`)+"]")
+	plans := filepath.Join(filepath.Dir(f.configPath), "repo", ".plans")
+	if err := os.MkdirAll(plans, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", plans, err)
+	}
+	for _, n := range []int{7, 8} {
+		body := fmt.Sprintf("---\nticketId: %d\nstatus: planned\n---\nbody\n", n)
+		if err := os.WriteFile(filepath.Join(plans, fmt.Sprintf("%d-x.md", n)), []byte(body), 0o600); err != nil {
+			t.Fatalf("write plan %d: %v", n, err)
+		}
+	}
+
+	stdout, stderr, code := f.run("--dry-run", "--once")
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if want := dispatchCLIRepo + "#7 skip: parent with open sub-issues"; !strings.Contains(stdout, want) {
+		t.Errorf("stdout = %q, want the line %q", stdout, want)
+	}
+	if strings.Contains(stdout, dispatchCLIRepo+"#8 skip: parent with open sub-issues") {
+		t.Errorf("stdout = %q: #8's sub-issues are all closed, so it must not be reported as a parent", stdout)
+	}
+	if want := dispatchCLIRepo + "#8 skip: daemon unreachable"; !strings.Contains(stdout, want) {
+		t.Errorf("stdout = %q, want #8 decided as today (%q)", stdout, want)
+	}
+	if got := f.ghIssueListCalls(); got != 1 {
+		t.Errorf("gh issue list calls = %d, want exactly one (no per-ticket sub-issue call)", got)
 	}
 }

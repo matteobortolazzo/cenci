@@ -681,6 +681,8 @@ follow the reason after `; `; it never changes the outcome.
 | `skip: plan changed since approval` | The plan file changed after you approved it; approve it again |
 | `skip: plan authorization unrecorded (legacy plan; run cenci dispatch approve)` | No authorization was recorded for a plan that has not started executing |
 | `skip: plan authorization unreadable` | The authorization record or the ticket's pipeline state file cannot be read |
+| `skip: parent with open sub-issues` | The ticket is a split or tracking parent: it has at least one open native GitHub sub-issue, so no pickup path (planning, re-plan, `Planned` launch, `Input Needed` resume) launches it; its children are unaffected. It clears once every sub-issue is closed |
+| `skip: sub-issue state unreadable` | The ticket's sub-issue summary could not be read from `gh`, so it is held rather than treated as childless |
 | `skip: session unconfigured` | The repo has no `repos[].session`; set one with `cenci dispatch enroll --session <name>` |
 | `skip: session absent` | The configured tmux session does not exist on the probed server; start it with `cenci up` (session `cenci`) or point `repos[].session` at an existing session |
 | `skip: session probe failed` | tmux could not be asked whether the session exists |
