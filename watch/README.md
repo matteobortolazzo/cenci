@@ -2285,7 +2285,10 @@ converge to `Planned`:
 a `Refined` ticket with neither `Planned` nor `Working` whose matched plan reads
 `status: planned` gets `+Planned`; an `Input Needed` ticket whose matched plan reads
 `status: planned` (a stale escalation left when the draft's promoting `mv` had in fact
-landed) gets `+Planned`, with `Working` and `Input Needed` removed. The third (#1241)
+landed) gets `+Planned`, with `Working` and `Input Needed` removed, unless the ticket's
+recorded pipeline stage is `executed` or later (#1639: an unattended review-stage stop
+also reads `planned` and must keep `Input Needed`; an unreadable stage defers the heal).
+The third (#1241)
 converges to the escalated state: a `Planned` ticket with neither `Working` nor
 `Input Needed` whose matched plan reads `status: awaiting-input` gets `+Input Needed`
 (`Planned` kept) and rejoins the escalated view and auto-resume. All three use the same

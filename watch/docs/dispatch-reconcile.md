@@ -151,7 +151,24 @@ whether the heal fires or a guard defers it. An `Input Needed` ticket whose plan
 reads `awaiting-input`, or with no matched plan, is untouched and records no
 observation.
 
-**Guards, in order** (all three heals): verified plan inventory, `in.Snapshot !=
+**Heal B is stage-aware (#1639).** The race it heals is a planning-stage one, so it
+never fires once the ticket's recorded pipeline stage (`Ticket.StageProbe` /
+`Ticket.Stage`, already collector-filled) is `executed` or later, compared through
+`pipeline.StageAtOrAfter` (`planHealPastPlanning`). An unattended review- or
+finalize-stage stop (the implement pipeline posts its findings, runs `pipeline label
+--transition input-needed`, leaves the plan at `status: planned` and ends) has exactly
+heal B's predicate shape (`Input Needed`, plan `planned`, a stopped window, no PR), and
+the heal would strip the escalation and re-queue the ticket into the same stop. Such a
+ticket skips the heal and **falls through** to the stray-`Working` cleanup rather than
+`continue`-ing, so a stray `Working` left by a partial label swap is still removed
+under that cleanup's own guards (snapshot, open-PR probe, launch-ID/window liveness,
+grace); neither path removes `Input Needed` or adds `Planned`. `StageProbeAbsent` (no
+pipeline run recorded) or an earlier stage is the #926 case and heals as before. An
+unverified stage read (`StageProbeError`, a present stage the pipeline does not
+register, an unrecognized probe value) defers via `deferObservation` before any guard,
+so a blind signal never drives the heal.
+
+**Guards, in order** (all three heals; heal B first applies the stage guard above): verified plan inventory, `in.Snapshot !=
 nil`, `OpenPRProbe == OpenPRProbeComplete`, no live window and no open PR, then
 an elapsed `GracePeriod` observation. A new ticket always defers on its first pass
 (rule 5). Heal B's inventory check is inline and load-bearing: its branch runs
