@@ -126,6 +126,149 @@ require_branch(codex, 'second resume, is reported to the root as a split signal'
 require('skills/implement/SKILL.md', ['Accepted M-to-L correction', 'Size Acceptance'],
         'router names corrected-size branch')
 
+# --- #1638: an unattended sizing stop never lets a reply start refinement ----
+# Whitespace-normalised slices so hard-wrapped docs and single-line prose
+# match alike. Every slice is bounded by a start and an end marker that must
+# both exist, in order; a missing marker is a failure, never a silent widening.
+def squash(text):
+    return ' '.join(text.split())
+
+def ws_slice(path, start, end, case):
+    text = squash((flow / path).read_text())
+    begin = text.find(squash(start))
+    if begin < 0:
+        failures.append(f'{case}: {path} missing slice start {start!r}')
+        return None
+    if end is None:
+        return text[begin:]
+    stop = text.find(squash(end), begin + len(squash(start)))
+    if stop < 0:
+        failures.append(f'{case}: {path} missing slice end {end!r} after {start!r}')
+        return None
+    return text[begin:stop]
+
+def ws_require(piece, path, needles, case):
+    if piece is None:
+        return
+    for needle in needles:
+        if squash(needle) not in piece:
+            failures.append(f'{case}: {path} slice missing {needle!r}')
+
+def ws_lacks(piece, path, needles, case):
+    if piece is None:
+        return
+    for needle in needles:
+        if squash(needle) in piece:
+            failures.append(f'{case}: {path} slice must not contain {needle!r}')
+
+# Self-check: the slicer fails closed on a missing or misordered marker.
+for probe_args in [
+        ('skills/implement/codex.md', 'no such start marker 1638', None, 'self-check missing start'),
+        ('skills/implement/codex.md', '## Interactive planning and apply', '## Dispatched plan-only',
+         'self-check end before start')]:
+    before = len(failures)
+    probe_result = ws_slice(*probe_args)
+    recorded = len(failures) - before
+    del failures[before:]  # the probe's own failure record is the expected proof, not a real failure
+    if probe_result is not None or recorded != 1:
+        failures.append(f'{probe_args[3]}: ws_slice must return None and record exactly one failure')
+
+CANON = ('No ticket reply routes a resumed implement run into Same-session sizing recovery '
+         'or any refine procedure, whatever `refinement.autonomy` says.')
+canon_surfaces = [
+    (phase, '**Sizing decision on draft resume.**', '**Recovery**: a delegation failure',
+     'phase-1 Sizing decision on draft resume'),
+    ('skills/implement/SKILL.md', '- **Answered** —', '- **Not answered** —',
+     'SKILL.md awaiting-input Answered branch'),
+    (codex, '## Dispatched plan-only', '## Interactive planning and apply',
+     'codex.md detached lane'),
+    ('docs/ticket-sizing.md', '### Sizing recovery packet', '## Split children are presumed sized',
+     'ticket-sizing Sizing recovery packet'),
+    ('../docs/autonomous-loop.md', '## What still stops the machine', '## Reading a decision',
+     'autonomous-loop What still stops the machine'),
+]
+for path, start, end, case in canon_surfaces:
+    ws_require(ws_slice(path, start, end, case), path, [CANON], f'canonical no-reply-refinement sentence: {case}')
+
+# The stale clauses that let a reply enter refinement or leave the draft waiting are gone.
+ws_lacks(ws_slice(phase, '**Sizing decision on draft resume.**', '**Recovery**: a delegation failure', 'stale clauses'),
+         phase,
+         ['A valid answer selecting Refine now enters **Same-session sizing recovery**',
+          'Stop leaves the draft waiting and returns the complete packet'],
+         'sizing decision on draft resume drops the reply-driven refinement and Stop clauses')
+
+# Sizing-draft reply routing, per reply kind (phase-1 Resume From Draft, before the completeness check).
+routing = ws_slice(phase, '**Sizing-draft reply routing', '**Completeness check — re-escalate, never guess.**',
+                   'sizing-draft reply routing')
+ws_require(routing, phase, [
+    'whose `## Open Questions` holds the Split Gate\'s synthesized sizing question or the parked notice',
+    CANON,
+    'attended resumes included',
+], 'routing: detection and scope')
+ws_require(routing, phase, [
+    '`Proceed as a single PR` (only where offered) and a verified `Accept corrected L — keep the original scope` finalize the plan as before',
+], 'routing: Proceed and Accept finalize')
+# Stop, a refine request, a legacy Refine now answer and free text each go to the check.
+every_other = None
+if routing is not None:
+    lead = routing.find('Every other authorized reply')
+    tail = routing.find('runs the **re-refinement check**', lead if lead >= 0 else 0)
+    if lead < 0 or tail < 0:
+        failures.append('routing: every other authorized reply must run the **re-refinement check**')
+    else:
+        every_other = routing[lead:tail]
+for kind in ['`Stop`', 'a request to refine', 'a legacy `Refine now` answer', 'free text']:
+    if every_other is not None and kind not in every_other:
+        failures.append(f'routing: reply kind {kind!r} must be listed among the replies that run the re-refinement check')
+ws_require(routing, phase, [
+    'the most recent `Refined` `LabeledEvent` `createdAt` is later than the anchor comment\'s `created_at`',
+    'a failed, empty or non-timestamp read means not re-refined',
+], 'routing: re-refinement check definition')
+ws_require(routing, phase, [
+    'plan-check <id> --replan-requested',
+    'returns `replan`',
+    'same `artifacts[0]`',
+    'empty `pipeline.worktreePath`',
+    'never `pipeline reset`',
+    'move the stale draft aside with one `mv`',
+    '.plans/.<id>-<slug>.superseded-<session-uuid>.md',
+    'planCheckDecision = replan',
+    'clear `resumeFromDraft`',
+    'continue at `## Planner Delegation`',
+    'a failure before the `mv` takes the parked re-post route',
+], 'routing: check passes -> replan-requested plus move-aside')
+ws_require(routing, phase, [
+    'freshly minted nonce and a new anchor comment ID',
+    'Re-escalate through step 3\'s re-escalation sub-steps',
+    'the persist-the-nonce write also replaces',
+    'replaces `## Open Questions` with the parked notice',
+    'keeps the draft, `planCommitSha`, `stalenessPaths` and recorded answers',
+    'then end at `Input Needed`',
+    'never re-plans and never restores `Input Needed` on the old anchor',
+    'the new anchor comment ID is above the reply\'s comment ID, so dispatch never relaunches twice on the same reply',
+], 'routing: check fails or unreadable -> parked re-post and Input Needed')
+
+# The two supporting edits: the Plan-only preflight carve-out and path reuse on persist.
+ws_require(ws_slice(phase, '## Plan-only preflight', '## Plan-only handoff', 'plan-only preflight'), phase, [
+    'exactly one `plan-check <id> --replan-requested`',
+    'sizing-draft reply routing',
+    'never `pipeline reset`',
+], 'plan-only preflight carve-out for the verified sizing-draft replan')
+ws_require(ws_slice(phase, '## Persist the Plan', None, 'persist path reuse'), phase, [
+    'a sizing-draft replan reuses the original `.plans/<id>-<slug>.md` path',
+], 'persist reuses the draft path on a sizing-draft replan')
+
+# Codex detached lane: same routing, by reference to the shared procedure.
+ws_require(ws_slice(codex, '## Dispatched plan-only', '## Interactive planning and apply', 'codex routing'), codex, [
+    'Sizing-draft reply routing',
+    're-refinement check',
+    '--replan-requested',
+    'parked notice',
+], 'codex detached lane carries the sizing-draft resume routing')
+ws_require(ws_slice('skills/implement/SKILL.md', '- **Answered** —', '- **Not answered** —', 'SKILL routing pointer'),
+           'skills/implement/SKILL.md', ['Sizing-draft reply routing'],
+           'SKILL.md Answered branch points at the sizing-draft routing')
+
 # Original details may precede the confirmed size. Prefer Implementation Plan;
 # a missing confirmed estimate must not silently read the original ticket size.
 with tempfile.TemporaryDirectory(prefix='cenci-size-acceptance-') as tmp:

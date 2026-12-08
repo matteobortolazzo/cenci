@@ -131,7 +131,8 @@ cannot infer acceptance. Prior approval is reusable only while target, scope, ev
 match. See [the correction policy](../flow/docs/ticket-sizing.md#accepted-m-to-l-estimate-correction).
 
 Lean planning retains unresolved evidence and settled answers in its awaiting-input draft and
-question; it does not automatically re-refine or create more children. In interactive ticket runs,
+question; it does not automatically re-refine or create more children, and no ticket reply
+starts refinement either. Refine now is interactive-only: in interactive ticket runs,
 selecting **Refine now** immediately executes the current client's refinement procedure in the
 same session. It carries the child and parent, named target, current sibling partition/coverage,
 evidence, dependencies and Q&A; a split child's target is its parent. Reconcile existing siblings
@@ -669,6 +670,24 @@ reason. The same check runs again when the run reaches `cenci pipeline plan <id>
 session. A held ticket takes no concurrency slot.
 
 **A review-stage gate stops the run on the ticket.** A session is unattended when `CENCI_ATTENDED` is exactly `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`, which covers every session `cenci dispatch` launches. When such a session reaches an implementation review gate that would ask a person — a second malformed acceptance table, acceptance still failing after two fix rounds, a security finding with an unclear fix, a code-review decision, an issue that persists after two fix attempts, the completed-change verification's hard gate, or a fix round whose requirements are unclear — it does not ask in the pane. An unattended run that hits a review-stage gate posts a `review-stop` comment, sets `Input Needed` and is not resumed by dispatch. The comment names the gate and its blocking rows or findings, never file contents, configuration values, credentials or raw command output. A human re-runs `/cenci:implement <id>` from an attended session and answers in-session; replies on the ticket are never read as answers. Separately, a criterion whose own text names proof that exists only once the PR is open (CI, the PR head, the PR body or description, the PR's checks) is graded `pending-pr` in the pre-PR review instead of failing the check forever. It does not block the run, but each such row is listed unchecked in the PR body, and a PR with pending PR-time acceptance items has its `automerge:ok` grant revoked until a human verifies them.
+
+**An unattended sizing stop parks the ticket.** When a lean run's plan still sizes `L`,
+recommends a split, or fails the size check, the Split Gate posts a sizing comment under the
+usual escalation banner and sets `Input Needed`. It offers only replies a dispatched run can
+act on: `Proceed as a single PR` and `Stop` for an ordinary soft gate, `Accept corrected L —
+keep the original scope` and `Stop` for an eligible original-M correction, and, for every
+genuine hard stop (beyond L, unsupported evidence, a single-lane `L`), a parked notice with no
+continuing option. Refine now is interactive-only, so no option here starts refinement: a reply
+on the ticket never starts refinement, and the parked notice says you run `/cenci:refine
+<target>` yourself, where the target is the parent for a split child, the ticket itself
+otherwise; after that refine session has re-applied `Refined`, a reply relaunches a run that
+re-plans the ticket from its current body, which then finishes or stops again at the Split
+Gate; a reply before then only re-posts the notice under a fresh anchor, so dispatch never
+relaunches twice on the same reply. If the ticket's `### Decisions` records a size exception
+the gate cannot consume (anything above `L`, or one given only as ticket text), the comment
+says the size exception recorded in `### Decisions` has no effect, because work beyond the L
+bound is split, never one ticket, or because only an answer to the sizing question can accept
+a corrected L, and names the action to take instead. No ticket reply routes a resumed implement run into Same-session sizing recovery or any refine procedure, whatever `refinement.autonomy` says. That setting governs only the refine skill's question policy.
 
 **Dispatch won't launch into a session that isn't there.** Before any capacity is
 handed out, each repo's configured `repos[].session` is checked once per pass. A repo
