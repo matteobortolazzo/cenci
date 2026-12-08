@@ -953,6 +953,63 @@ disagree about whether a repo's pickups would actually fire. `--json` emits
 A malformed `planning` block makes `status` exit 1 with the error on stderr,
 never a silent "off".
 
+### Sensitive-path exemptions (`cenci planning sensitive-exemptions`)
+
+Reports a repo's `security.sensitivePathExemptions` — the globs the flow
+planning phase may subtract from its built-in sensitive-path set — as committed
+on the **remote-confirmed** default branch, so a repo's own branch can never
+exempt its own changes:
+
+```bash
+cenci planning sensitive-exemptions [--dir <path>] --json
+```
+
+`--dir` defaults to the current directory and must be a repository root with an
+`origin` remote naming `owner/name`. `--json` is required: without it the verb
+exits 2 with a one-line hint, as it does for an unknown flag or an extra
+argument.
+
+The read uses the same trust anchor as the `planning.autonomy` dispatch gate
+(#903). The default branch name is the repository metadata `default_branch`
+(through `gh`, like `dispatch` and `planning attended status`). The verb then
+runs `git ls-remote --exit-code origin refs/heads/<default>` and reads
+`.cenci/config.json` only with `git show <oid>:.cenci/config.json` at the tip
+that call reported. A working-tree edit, a local unpushed commit and a stale or
+moved tracking ref therefore never count. When the confirmed commit is missing
+locally the verb runs one bounded `git fetch --no-tags origin
+refs/heads/<default>` (repo hooks disabled) and checks again; the read is by
+commit ID, so any remote-tracking ref the fetch updates is irrelevant. Every
+git call is bounded by a timeout and runs with `--no-replace-objects`, so a
+`refs/replace/*` entry can never redirect the confirmed-commit read.
+
+The output is one JSON object:
+
+```json
+{"status":"ok","exemptions":["docs/lessons/*"],"ignored":0,"ref":"<commit id>","detail":""}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `absent`, `malformed`, `unconfirmed` or `unreadable` (below) |
+| `exemptions` | The validated exemption globs, always an array (`[]` for every status but `ok`, and for an empty list) |
+| `ignored` | How many entries were dropped for being empty or made only of `*` (they would exempt every path); `0` unless `status` is `ok` |
+| `ref` | The confirmed default-branch commit the key was read at; empty when no commit was confirmed and readable (`unconfirmed`, and `unreadable` before a commit was read) |
+| `detail` | The failure class for `malformed`, `unconfirmed` and `unreadable`, empty otherwise. Git error text only: never `.cenci/config.json` content, and never a network call's stderr, which can echo a remote URL |
+
+| `status` | When |
+|---|---|
+| `ok` | The key is a well-formed array of strings (an empty array is `ok` with no exemptions) |
+| `absent` | The confirmed tip has no `.cenci/config.json`, or no `security.sensitivePathExemptions` key. Key lookup is exact, so a wrong-case key such as `SensitivePathExemptions` is `absent` |
+| `malformed` | The file is not a JSON object, `security` is not an object, or the key is not an array of strings (an explicit `null` and one non-string element included) |
+| `unconfirmed` | The remote tip could not be confirmed: `git ls-remote` failed or timed out, the default branch is not advertised, the output was malformed, or the commit is still missing after one fetch |
+| `unreadable` | Not a git repository, no usable `origin`, a failed or invalid default-branch metadata read, or a failed `git ls-tree`/`git show` |
+
+Only `ok` carries exemptions. Every other status means **no exemption applies**
+and the full built-in sensitive-path set stays in force — the read fails
+closed. Exit status: `0` whenever the JSON was written (a failed read is a
+`status`, not a CLI failure), `1` when the JSON could not be written, `2` on a
+usage error.
+
 ### Machine-local filters
 
 An optional `filters` object on a `dispatch.repos[]` entry narrows which tickets

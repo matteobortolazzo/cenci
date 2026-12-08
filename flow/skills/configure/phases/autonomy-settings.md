@@ -69,7 +69,9 @@ Detection` in `SKILL.md`):
       of three sources, deduplicated, additive only, never narrowing any of them: (a) the
       **full** mandatory baseline of category globs — the complete implement Sensitive-path
       backstop default pattern list (`flow/skills/implement/SKILL.md`'s built-in defaults,
-      all 36 patterns, verbatim), plus the release/CI path; (b) any confirmed repo-shape
+      34 verbatim plus the narrowed sso/sign forms (#1621) — `*sso*` and `*sign*` match
+      `docs/lessons/**`, `designs/**` and `assign`, so the template carries
+      segment-anchored `*`-only replacements instead), plus the release/CI path; (b) any confirmed repo-shape
       paths (e.g. `.cenci/`); and (c) `existingConfig.security.sensitivePaths` when that key
       is present — the repo owner's own hand-declared sensitive-path patterns (see
       `security.sensitivePaths` in `references/config-schema.md`), the one signal the built-in
@@ -98,7 +100,8 @@ Detection` in `SKILL.md`):
     "*.key",
     "*.env*",
     "*oauth*",
-    "*sso*",
+    "*/sso*",
+    "sso*",
     "*saml*",
     "*openid*",
     "*permission*",
@@ -108,7 +111,25 @@ Detection` in `SKILL.md`):
     "*crypto*",
     "*encrypt*",
     "*decrypt*",
-    "*sign*",
+    "*/sign/*",
+    "*/sign.*",
+    "sign/*",
+    "sign.*",
+    "*/sign_*",
+    "sign_*",
+    "*/sign-*",
+    "sign-*",
+    "*/signing*",
+    "signing*",
+    "*/signer*",
+    "signer*",
+    "*/signed*",
+    "signed*",
+    "*signature*",
+    "*presign*",
+    "*_sign.*",
+    "*_signer*",
+    "*_signing*",
     "*hash*",
     "*payment*",
     "*billing*",

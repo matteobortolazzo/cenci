@@ -628,6 +628,28 @@ the fast path:
 Anything inconclusive — an unreadable `.plans/` directory, a malformed config —
 fails closed to the interactive path.
 
+**Narrowing the sensitive-path set.** The built-in sensitive-path set is deliberately broad,
+and `security.sensitivePaths` can only add to it. A repo whose own vocabulary collides with
+it (a `docs/lessons/` tree matching `*sso*`, a `designs/` tree matching `*sign*`) can commit
+`security.sensitivePathExemptions` in `.cenci/config.json`: an array of path globs with the
+same semantics as `security.sensitivePaths` (whole path, `*` spans `/`, case-insensitive).
+A path that matches an exemption, and no floor pattern, is not matched against the built-in
+set at the two planning sites that decide lean self-approval (the Lean Approval
+sensitive-path check and the planner's security-sensitive stop class), but is still matched
+against `security.sensitivePaths`. The risk is yours to weigh: an exempted path no longer
+holds a lean plan for human review. `cenci planning sensitive-exemptions --json` reads the
+key only from `.cenci/config.json` at the default-branch tip that `git ls-remote` confirms
+during that call, never from the working tree, a feature branch or a local ref, so a change
+cannot exempt itself. The floor stays in force.
+An exemption never applies to a path starting with `.github/` or `.cenci/`, or matching `*.pem`, `*.key` or `*.env*`.
+A failed or inconclusive read or a malformed key means no exemptions apply: planning prints
+one line, `Sensitive-path exemptions unavailable (<status>) — applying the full built-in set`,
+and the full built-in set applies exactly as before. Entries made only of `*` are ignored,
+and trivial-ticket triage and parallel-lane eligibility always keep the full built-in set.
+The exemption key is only as trustworthy as the default branch's review of `.cenci/config.json`: a lean plan whose only file is `.cenci/config.json` is not held by the built-in set, so keep `.cenci/` in the automerge protected-paths list.
+`security.sensitivePathExemptions` does not narrow `automerge.protectedPaths`: the merge
+gate's list is its own key, edited on its own.
+
 Planning also auto-adopts a settled posture: a posture already settled verbatim in a `Refined`, trusted-author ticket's `### Decisions`/`### Assumptions (auto-adopted)` is auto-adopted rather than re-asked. Refinement still asks consequential security and irreversible questions before applying; optional final review is not the evidence of those answers. This narrows only the confirm/overrule trigger, never its cap priority, and only when the delegation's forwarded provenance is positively verified (a `Refined` label plus a trusted author association, and a quotable bullet the codebase doesn't contradict); unverifiable provenance falls back to asking: missing provenance, a missing `Refined` label, an untrusted or unrecognized author association, ticketless mode, or a failed resume-time provenance read all ask exactly as before. Provenance also carries a freshness binding, the `refinedFresh:` digest line, which compares the body's `lastEditedAt` (else `createdAt`) with the most recent `Refined` label event: a body edited after the latest `Refined` label falls back to asking, and re-refining restores suppression, because refine removes and re-adds `Refined` so a fresh label event postdates its own body edit. One residual is accepted: a bot or app with `issues:write` that edits the body and then re-applies `Refined` is not detected by the binding.
 
 **Dispatch won't pick up into a starved container.** A repo whose most-loaded running container has less than `dispatch.memoryHeadroom` (default 25%) of its memory limit free is skipped until it recovers; an unreadable reading skips it too.
