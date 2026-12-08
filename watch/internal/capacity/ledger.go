@@ -32,7 +32,9 @@ import (
 // An entry is `reserved` from Admit until Confirm (or Release), then
 // `confirmed`. It is released only when a complete tmux inventory proves the
 // worker gone: a confirmed entry by the inventory alone, a reserved one also
-// only once its launcher (pid plus start time) is dead. Everything the ledger
+// only once its launcher (pid plus start time) is dead, or, for a confirmed
+// dispatch-kind entry, when the caller names its holder to ReleaseFinished
+// (a worker that finished for now and left its window open). Everything the ledger
 // cannot read or judge with certainty keeps the entry, and an unreadable ledger
 // admits nothing and is never reset.
 //
@@ -1031,6 +1033,38 @@ func (l *Ledger) Reconcile(inv Inventory) ([]Entry, error) {
 		pruned := l.pruneWaits(st, now)
 		released = l.releaseGone(st, inv)
 		return pruned || len(released) > 0, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return released, nil
+}
+
+// ReleaseFinished frees the named holders' entries for a worker the caller has
+// judged finished for now, and returns the entries it freed. The ledger knows
+// nothing of tickets or sessions: the caller picks the holders. Under the lock
+// it re-checks that an entry is still confirmed, is a dispatch kind (a babysit
+// repair is never released here) and was last updated before the given time (the
+// time the caller took just before it read the sessions), so a Confirm or an
+// adoption that landed after that read keeps its entry. A holder that is not in
+// the ledger is skipped, an empty set takes no lock, and an unreadable ledger is
+// the error with nothing written. It creates nothing.
+func (l *Ledger) ReleaseFinished(holders []string, before time.Time) ([]Entry, error) {
+	if len(holders) == 0 {
+		return nil, nil
+	}
+	var released []Entry
+	err := l.mutate(false, func(st *ledgerState, _ time.Time) (bool, error) {
+		kept := make([]Entry, 0, len(st.Entries))
+		for _, e := range st.Entries {
+			if slices.Contains(holders, e.HolderID) && e.State == StateConfirmed && !e.Kind.Repair() && e.UpdatedAt.Before(before) {
+				released = append(released, e)
+				continue
+			}
+			kept = append(kept, e)
+		}
+		st.Entries = kept
+		return len(released) > 0, nil
 	})
 	if err != nil {
 		return nil, err

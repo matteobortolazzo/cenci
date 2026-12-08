@@ -34,12 +34,14 @@ type SocketInventory struct {
 type Inventory map[string]SocketInventory
 
 // Session is one agent session of the daemon snapshot. Only Running sessions
-// count.
+// count; Done marks a session whose agent finished its turn and sits at its
+// prompt, which the finished-worker release reads.
 type Session struct {
 	Socket  string
 	PaneID  string
 	Window  string
 	Running bool
+	Done    bool
 }
 
 // Observation is everything an admission reads before it takes the ledger lock,
@@ -91,19 +93,30 @@ func CountUsage(entries []Entry, obs Observation) Usage {
 // the inventory places in the entry's window.
 func sessionJoinsEntry(s Session, entries []Entry, inv Inventory) bool {
 	for _, e := range entries {
-		if e.Window == "" || e.Socket != s.Socket {
-			continue
-		}
-		if s.Window != "" && s.Window == e.Window {
+		if e.JoinedBy(s, inv) {
 			return true
 		}
-		if s.PaneID == "" {
-			continue
-		}
-		for _, w := range inv[e.Socket].Windows {
-			if windowMatches(e, w) && slices.Contains(w.PaneIDs, s.PaneID) {
-				return true
-			}
+	}
+	return false
+}
+
+// JoinedBy reports whether s is e's worker: the same socket and either e's
+// window name or a pane id that inv places in e's window. It is the one join
+// rule: CountUsage uses it to count a running session once with its entry, and
+// the finished-worker release uses it to find every session an entry owns.
+func (e Entry) JoinedBy(s Session, inv Inventory) bool {
+	if e.Window == "" || e.Socket != s.Socket {
+		return false
+	}
+	if s.Window != "" && s.Window == e.Window {
+		return true
+	}
+	if s.PaneID == "" {
+		return false
+	}
+	for _, w := range inv[e.Socket].Windows {
+		if windowMatches(e, w) && slices.Contains(w.PaneIDs, s.PaneID) {
+			return true
 		}
 	}
 	return false

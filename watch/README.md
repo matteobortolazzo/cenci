@@ -1375,6 +1375,25 @@ fan-out, not by this cap.
   complete tmux inventory shows no such window (a dead launcher process is also required
   while the entry is still only reserved). A failed or malformed inventory keeps every
   reservation. Each dispatch reconcile pass and each babysit tick applies these rules.
+  A worker that finished for now also gives its slot back, though its window stays open at
+  its prompt (the finished-worker release, #1637). Every non-dry-run dispatch pass (before
+  admission) and every non-dry-run reconcile pass releases a confirmed `implement`, `plan`,
+  `replan` or `resume` entry when all four conditions hold: the entry last changed before
+  the pass took the time just ahead of its daemon snapshot read; its ticket is among the
+  pass's open tickets, carries `In Review` or `Input Needed` (`In Review` is named when both
+  are present) and does not carry `Working`; at least one daemon session joins the entry
+  (same socket, plus its window name or a pane inside its window); and every such session
+  has status `done` (`running`, `idle`, `stopped` or `need-input` keeps it). A babysit repair
+  entry (`ci-repair`, `merge-repair`, `babysit-review`), a `reserved` entry, a `Planned`-only
+  ticket and anything that cannot be read (a missing ticket, an absent snapshot, an
+  unreadable or incomplete tmux listing) keep their slot. The pass logs `dispatch: capacity:
+  released the <kind> reservation of "<owner/repo>#<n>" (finished at In Review; window
+  "<name>" stays open)` (`reconcile:` in the reconcile pass, and `finished at Input Needed`
+  for that label). Nothing is closed or killed: a human who types into the released window
+  turns its session `running`, and it counts as one unaccounted slot again. A crashed run
+  is unchanged: a window whose every pane is dead is released by the rule above with its
+  `(no worker window ...)` line, and a live pane whose ticket still carries `Working` keeps
+  its slot. See `docs/dispatch-reconcile.md`.
 - **Fail closed.** An unreadable limits file, an unavailable daemon snapshot or orphan count,
   or an unreadable ledger admits nothing and says why. A ledger that fails to parse, has an
   unknown schema, is symlinked, is replaced by a writer on every read attempt (`a capacity

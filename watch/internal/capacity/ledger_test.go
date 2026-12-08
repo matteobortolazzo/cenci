@@ -2325,3 +2325,218 @@ func TestWorkerInSaysWhetherAnInventoryShowsTheEntrysWorker(t *testing.T) {
 		}
 	}
 }
+
+// ---- finished-worker release ------------------------------------------------
+
+// confirmed admits and confirms one worker, then moves the clock on so the
+// entry's UpdatedAt is behind the returned cutoff (the pre-snapshot time a
+// caller would pass).
+func (e *testEnv) confirmed(kind Kind, repo string, ticket int) (Entry, time.Time) {
+	e.t.Helper()
+	e.machine = 10
+	e.confirm(e.mustAdmit(e.req(kind, repo, ticket)))
+	e.advance(time.Minute)
+	for _, h := range e.held() {
+		if h.Kind == kind && h.Repo == repo && h.Ticket == ticket {
+			return h, e.clock()
+		}
+	}
+	e.t.Fatalf("no held entry for %s %s#%d", kind, repo, ticket)
+	return Entry{}, time.Time{}
+}
+
+func (e *testEnv) releaseFinished(holders []string, before time.Time) []Entry {
+	e.t.Helper()
+	released, err := e.ledger.ReleaseFinished(holders, before)
+	if err != nil {
+		e.t.Fatalf("ReleaseFinished: %v", err)
+	}
+	return released
+}
+
+func TestReleaseFinishedFreesANamedConfirmedDispatchEntryAndReturnsIt(t *testing.T) {
+	for _, kind := range []Kind{KindImplement, KindPlan, KindReplan, KindResume} {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			entry, cutoff := e.confirmed(kind, "o/a", 7)
+			other, _ := e.confirmed(KindImplement, "o/a", 8)
+
+			released := e.releaseFinished([]string{entry.HolderID}, cutoff)
+
+			if len(released) != 1 || released[0] != entry {
+				t.Fatalf("released = %+v, want exactly %+v", released, entry)
+			}
+			got := e.held()
+			if len(got) != 1 || got[0] != other {
+				t.Fatalf("held after release = %+v, want only the unnamed entry %+v", got, other)
+			}
+		})
+	}
+}
+
+func TestReleaseFinishedFreesTheSlotForAnAdmissionTheCapRefused(t *testing.T) {
+	e := newEnv(t)
+	entry, cutoff := e.confirmed(KindImplement, "o/a", 7)
+	e.machine = 1
+	e.mustRefuse(e.req(KindImplement, "o/a", 8), ReasonMachineCap)
+
+	e.releaseFinished([]string{entry.HolderID}, cutoff)
+
+	e.mustAdmit(e.req(KindImplement, "o/a", 8))
+}
+
+func TestReleaseFinishedReleasesOnlyTheEligibleEntriesOfAMixedHolderSet(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 10
+	reserved := e.mustAdmit(e.req(KindImplement, "o/a", 1))
+	eligible, _ := e.confirmed(KindResume, "o/a", 2)
+	ci, _ := e.confirmed(KindCIRepair, "o/a", 3)
+	unnamed, cutoff := e.confirmed(KindImplement, "o/a", 4)
+
+	released := e.releaseFinished([]string{reserved.HolderID, eligible.HolderID, ci.HolderID}, cutoff)
+
+	if len(released) != 1 || released[0] != eligible {
+		t.Fatalf("released = %+v, want only the confirmed resume entry %+v", released, eligible)
+	}
+	var left []int
+	for _, h := range e.held() {
+		left = append(left, h.Ticket)
+	}
+	if want := []int{reserved.Ticket, ci.Ticket, unnamed.Ticket}; fmt.Sprint(left) != fmt.Sprint(want) {
+		t.Fatalf("held tickets = %v, want %v", left, want)
+	}
+}
+
+func TestReleaseFinishedKeepsAReservedEntryWhoseCutoffIsPast(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(e.req(KindImplement, "o/a", 1))
+	e.advance(time.Minute)
+
+	if released := e.releaseFinished([]string{p.HolderID}, e.clock()); len(released) != 0 {
+		t.Fatalf("released = %+v, want the reserved entry kept", released)
+	}
+	if got := e.held(); len(got) != 1 || got[0].State != StateReserved {
+		t.Fatalf("held = %+v, want the one reserved entry", got)
+	}
+}
+
+func TestReleaseFinishedKeepsAnEntryUpdatedAtOrAfterTheCutoff(t *testing.T) {
+	e := newEnv(t)
+	entry, _ := e.confirmed(KindImplement, "o/a", 7)
+
+	for name, cutoff := range map[string]time.Time{
+		"at the cutoff":     entry.UpdatedAt,
+		"before the cutoff": entry.UpdatedAt.Add(-time.Second),
+	} {
+		if released := e.releaseFinished([]string{entry.HolderID}, cutoff); len(released) != 0 {
+			t.Fatalf("%s: released = %+v, want the entry kept", name, released)
+		}
+		if got := e.held(); len(got) != 1 || got[0] != entry {
+			t.Fatalf("%s: held = %+v, want %+v untouched", name, got, entry)
+		}
+	}
+}
+
+func TestReleaseFinishedKeepsEveryRepairKindEvenWhenNamed(t *testing.T) {
+	for _, kind := range []Kind{KindCIRepair, KindMergeRepair, KindBabysitReview} {
+		t.Run(string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			entry, cutoff := e.confirmed(kind, "o/a", 7)
+
+			if released := e.releaseFinished([]string{entry.HolderID}, cutoff); len(released) != 0 {
+				t.Fatalf("released = %+v, want the %s entry kept", released, kind)
+			}
+			if got := e.held(); len(got) != 1 || got[0] != entry {
+				t.Fatalf("held = %+v, want %+v untouched", got, entry)
+			}
+		})
+	}
+}
+
+func TestReleaseFinishedWithAnUnknownHolderChangesNothing(t *testing.T) {
+	e := newEnv(t)
+	entry, cutoff := e.confirmed(KindImplement, "o/a", 7)
+	before := e.readLedger()
+
+	if released := e.releaseFinished([]string{"no-such-holder"}, cutoff); len(released) != 0 {
+		t.Fatalf("released = %+v, want nothing for an unknown holder", released)
+	}
+	if got := e.readLedger(); got != before {
+		t.Fatalf("ledger changed:\n%s\nwant it byte-identical to:\n%s", got, before)
+	}
+	if got := e.held(); len(got) != 1 || got[0] != entry {
+		t.Fatalf("held = %+v, want %+v", got, entry)
+	}
+}
+
+func TestReleaseFinishedWithNoHoldersTakesNoLockAndReadsNothing(t *testing.T) {
+	e := newEnv(t)
+	path := e.writeLedger(`not json`)
+
+	for name, holders := range map[string][]string{"nil": nil, "empty": {}} {
+		released, err := e.ledger.ReleaseFinished(holders, e.clock())
+		if err != nil || len(released) != 0 {
+			t.Fatalf("%s holders: released = %+v, err = %v, want a no-op even on an unreadable ledger", name, released, err)
+		}
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != `not json` {
+		t.Fatalf("ledger = %q (%v), want it untouched", data, err)
+	}
+}
+
+func TestReleaseFinishedOnAnUnreadableLedgerReturnsTheErrorAndWritesNothing(t *testing.T) {
+	e := newEnv(t)
+	path := e.writeLedger(`{"schema":9,"entries":[],"waits":[]}`)
+	want := `{"schema":9,"entries":[],"waits":[]}`
+
+	released, err := e.ledger.ReleaseFinished([]string{"h"}, e.clock())
+
+	if !errors.Is(err, ErrUnknownSchema) {
+		t.Fatalf("ReleaseFinished error = %v, want ErrUnknownSchema", err)
+	}
+	assertPathFree(t, err, e.dir)
+	if len(released) != 0 {
+		t.Fatalf("released = %+v, want nothing on an error", released)
+	}
+	if data, rerr := os.ReadFile(path); rerr != nil || string(data) != want {
+		t.Fatalf("the unreadable ledger was rewritten: %q (%v), want it untouched", data, rerr)
+	}
+}
+
+func TestReleaseFinishedNeverCreatesTheLedger(t *testing.T) {
+	e := newEnv(t)
+
+	released, err := e.ledger.ReleaseFinished([]string{"h"}, e.clock())
+
+	if err != nil || len(released) != 0 {
+		t.Fatalf("released = %+v, err = %v, want a clean no-op", released, err)
+	}
+	if _, serr := os.Stat(filepath.Join(e.dir, "ledger.json")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("ledger.json stat error = %v, want it absent", serr)
+	}
+}
+
+func TestEntryJoinedByMatchesTheSessionTheCountingRuleJoins(t *testing.T) {
+	e := newEnv(t)
+	entry, _ := e.confirmed(KindImplement, "o/a", 7)
+	inv := e.inv(live(entry.Window, entry.Dir))
+	paneInv := Inventory{testSocket: {Complete: true, ReadAt: e.clock(), Windows: []Window{{Name: entry.Window, Dir: entry.Dir, PaneIDs: []string{"%9"}}}}}
+
+	for _, tc := range []struct {
+		name string
+		s    Session
+		inv  Inventory
+		want bool
+	}{
+		{"the same window name on the same socket", Session{Socket: testSocket, Window: entry.Window}, nil, true},
+		{"a pane the inventory places in the entry's window", Session{Socket: testSocket, PaneID: "%9"}, paneInv, true},
+		{"a pane the inventory does not place in the window", Session{Socket: testSocket, PaneID: "%9"}, inv, false},
+		{"another socket", Session{Socket: "/other", Window: entry.Window}, nil, false},
+		{"another window name", Session{Socket: testSocket, Window: "8-implement"}, nil, false},
+		{"a done session joins like a running one", Session{Socket: testSocket, Window: entry.Window, Done: true}, nil, true},
+	} {
+		if got := entry.JoinedBy(tc.s, tc.inv); got != tc.want {
+			t.Errorf("%s: JoinedBy = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

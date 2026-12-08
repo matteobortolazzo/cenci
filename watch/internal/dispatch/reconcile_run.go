@@ -310,6 +310,12 @@ type reconcileDeps struct {
 // the collection/plan/login/attempt errors encountered during the pass, if any —
 // all existing logging is unchanged, this only additionally surfaces the
 // error to the caller instead of swallowing it.
+//
+// Outside a dry run it also does the ledger housekeeping of the shared admission
+// ledger: reconcileCapacity at the start (entries a complete tmux inventory proves
+// gone) and, once the daemon snapshot is read, the finished-worker release
+// (releaseFinishedWorkers, #1637: entries of workers whose ticket is In Review or
+// Input Needed and whose every session is done). Neither closes a window.
 func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer, store ReconcileStore) (ReconcileResult, error) {
 	if out == nil {
 		out = os.Stdout
@@ -371,7 +377,17 @@ func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 		}
 	}
 
+	snapshotReadAt := capacityClock()
 	snap, _ := ReadSnapshot(watch.DefaultSocketPath()) // nil on error ⇒ Reconcile never reconciles blind
+
+	// Finished-worker release (#1637): free the ledger slot of every worker whose
+	// ticket carries In Review or Input Needed (not Working) and whose every
+	// session in this snapshot is done, so a pass with nothing to admit still
+	// frees it. It runs after reconcileCapacity (a crashed worker is the gone
+	// rule's) and past the held-state check above, and a dry run writes nothing.
+	if !dryRun {
+		releaseFinishedWorkers(capacityLedgerFn(), tickets, snap, snapshotReadAt, "reconcile", out)
+	}
 
 	// Launch-ID liveness (#1292): a Working ticket whose pipeline state could
 	// not be read has no usable recorded launch, so it is judged by the
