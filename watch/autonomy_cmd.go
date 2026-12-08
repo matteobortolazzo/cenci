@@ -43,14 +43,16 @@ func runAutonomy(args []string) int {
 		return runAutonomyStatus(args[1:], os.Getenv("CENCI_SANDBOX") == "1")
 	case "setup":
 		path := run.DefaultConfigPath()
+		tmuxConf := filepath.Join(filepath.Dir(path), upTmuxConfigName)
 		host := setupHost{
 			config: path, stdout: os.Stdout, stderr: os.Stderr, input: os.Stdin,
 			terminal: stdinIsTerminal(), sandbox: os.Getenv("CENCI_SANDBOX") == "1",
 			identity: autonomyIdentity, policy: readiness.ReadPolicy, report: autonomyReport,
 			support: readiness.CheckRunnerSupport, activeRepos: babysit.ActiveLocalModeRepos,
 			stageSupport: readiness.CheckStageRunnerSupport,
+			tmuxConfig:   func() error { return up.CheckConfig(tmuxConf) },
 			start: func(session string) error {
-				opts := up.Opts{ConfigPath: filepath.Join(filepath.Dir(path), upTmuxConfigName), EnsureDaemon: ensureDetachedDaemon, LookPath: exec.LookPath, Env: os.Environ, Stderr: os.Stderr}
+				opts := up.Opts{ConfigPath: tmuxConf, EnsureDaemon: ensureDetachedDaemon, LookPath: exec.LookPath, Env: os.Environ, Stderr: os.Stderr}
 				return up.StartDetached(context.Background(), opts, session)
 			}}
 		return host.setup(args[1:])
@@ -88,6 +90,7 @@ type setupHost struct {
 	stageSupport      func() error
 	activeRepos       func() ([]string, error)
 	start             func(string) error
+	tmuxConfig        func() error
 	report            func(string, dispatch.RepoIdentity) readiness.Report
 }
 
@@ -319,6 +322,15 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 }
 
 func (h setupHost) reviewSetup(opts dispatch.SetupChoices, yes, enrolled bool, reader *bufio.Reader, output *bufio.Writer) int {
+	active := !opts.StagesOnly && opts.Mode != localmode.Off
+	// An active mode starts the session on -L cenci with the tmux config. Refuse
+	// before the preview and the apply prompt, so a plan that cannot complete is
+	// never offered and no config is written for a session that cannot start.
+	if active {
+		if err := h.tmuxConfig(); err != nil {
+			return h.fail(1, err)
+		}
+	}
 	plan, notes, err := h.preview(opts)
 	if err != nil {
 		return h.fail(1, err)
@@ -333,7 +345,6 @@ func (h setupHost) reviewSetup(opts dispatch.SetupChoices, yes, enrolled bool, r
 	if len(plan.Changes) == 0 {
 		_, _ = fmt.Fprintln(h.stdout, "no changes")
 	}
-	active := !opts.StagesOnly && opts.Mode != localmode.Off
 	if active {
 		_, _ = fmt.Fprintf(h.stdout, "ensure: daemon and tmux session %q on -L cenci\n", opts.Session)
 	}

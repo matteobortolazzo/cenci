@@ -3,16 +3,19 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/readiness"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/up"
 )
 
 func TestAutonomySetupHonorsConfirmationAndRepoBoundaries(t *testing.T) {
@@ -109,6 +112,7 @@ func setupFixture(path string, out *bytes.Buffer) setupHost {
 		identity:    func() (dispatch.RepoIdentity, error) { return dispatch.RepoIdentity{Repo: "o/r", Dir: "/work"}, nil },
 		policy:      func(dispatch.RepoIdentity) readiness.Policy { return readiness.Policy{Lean: true, Merge: true} },
 		start:       func(string) error { return nil },
+		tmuxConfig:  func() error { return nil },
 		support:     func(string) error { return nil },
 		activeRepos: func() ([]string, error) { return nil, nil },
 		report:      func(string, dispatch.RepoIdentity) readiness.Report { return readiness.Report{Mode: "PR-only"} },
@@ -360,5 +364,204 @@ func TestSetupWithholdsFleetMergeForArmedUnenrolledRepo(t *testing.T) {
 	enabled, err := dispatch.QueryAutomergeEnabled(h.config)
 	if err != nil || enabled {
 		t.Fatalf("fleet widened %v %v", enabled, err)
+	}
+}
+
+// tmuxGateFixture is a setup host whose tmux-config seam is the real
+// up.CheckConfig over tmuxConf, with separate stdout and stderr buffers, a
+// pre-existing host config, and counters for the tmux check and the session
+// start.
+type tmuxGateFixture struct {
+	host           setupHost
+	stdout, stderr *bytes.Buffer
+	before         string
+	checks, starts int
+}
+
+const tmuxGateBaseline = `{"dispatch":{"repos":[{"repo":"other/legacy","dir":"/other","session":"work"}]}}`
+
+func newTmuxGateFixture(t *testing.T, tmuxConf, baseline string) *tmuxGateFixture {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(baseline), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := &tmuxGateFixture{stdout: &bytes.Buffer{}, stderr: &bytes.Buffer{}, before: baseline}
+	f.host = setupFixture(path, f.stdout)
+	f.host.stderr = f.stderr
+	f.host.tmuxConfig = func() error { f.checks++; return up.CheckConfig(tmuxConf) }
+	f.host.start = func(string) error { f.starts++; return nil }
+	return f
+}
+
+func (f *tmuxGateFixture) assertConfigUnchanged(t *testing.T) {
+	t.Helper()
+	got, err := os.ReadFile(f.host.config)
+	if err != nil || string(got) != f.before {
+		t.Errorf("host config changed: %q %v", got, err)
+	}
+}
+
+func (f *tmuxGateFixture) assertRefused(t *testing.T, code int, wantStderr string) {
+	t.Helper()
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\nstdout: %s\nstderr: %s", code, f.stdout, f.stderr)
+	}
+	f.assertConfigUnchanged(t)
+	for _, banned := range []string{"applied:", "not applied:", "Preview", "Apply this setup?"} {
+		if strings.Contains(f.stdout.String(), banned) {
+			t.Errorf("stdout contains %q after a refusal:\n%s", banned, f.stdout)
+		}
+	}
+	if !strings.Contains(f.stderr.String(), wantStderr) {
+		t.Errorf("stderr lacks %q:\n%s", wantStderr, f.stderr)
+	}
+	if f.starts != 0 {
+		t.Errorf("session start ran %d times after a refusal", f.starts)
+	}
+}
+
+func TestSetupRefusesMissingTmuxConfigBeforeAnyChange(t *testing.T) {
+	for _, mode := range []string{"pr-only", "eligible-automerge"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newTmuxGateFixture(t, filepath.Join(t.TempDir(), "absent", "tmux.conf"), tmuxGateBaseline)
+
+			code := f.host.setup([]string{"--mode", mode, "--agent", "claude", "--capacity", "1", "--yes"})
+
+			f.assertRefused(t, code, "cenci-installer tmux-defaults")
+			if f.checks != 1 {
+				t.Errorf("tmux config checks = %d, want 1", f.checks)
+			}
+		})
+	}
+}
+
+// The interactive path asks for the mode, client, planning client,
+// implementation client and capacity first; the refusal follows the last
+// answer and precedes both the Preview block and the apply prompt.
+func TestSetupRefusesMissingTmuxConfigAfterInteractiveAnswers(t *testing.T) {
+	for _, mode := range []string{"pr-only", "eligible-automerge"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newTmuxGateFixture(t, filepath.Join(t.TempDir(), "absent", "tmux.conf"), tmuxGateBaseline)
+			f.host.input = strings.NewReader(mode + "\nclaude\ninherit\ninherit\n1\ny\n")
+
+			code := f.host.setup(nil)
+
+			f.assertRefused(t, code, "cenci-installer tmux-defaults")
+			for _, answered := range []string{"Mode (", "Client (", "Planning client (", "Implementation client (", "Repo capacity ["} {
+				if !strings.Contains(f.stdout.String(), answered) {
+					t.Errorf("the %q prompt never ran, so the refusal did not follow the answers:\n%s", answered, f.stdout)
+				}
+			}
+		})
+	}
+}
+
+func TestSetupRefusesUncheckableTmuxConfigBeforeAnyChange(t *testing.T) {
+	// A regular file as the parent makes the stat fail with ENOTDIR, which is not
+	// fs.ErrNotExist and does not depend on running as a non-root user.
+	parent := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(parent, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := newTmuxGateFixture(t, filepath.Join(parent, "tmux.conf"), tmuxGateBaseline)
+
+	code := f.host.setup([]string{"--mode", "pr-only", "--agent", "claude", "--capacity", "1", "--yes"})
+
+	f.assertRefused(t, code, "checking the tmux config")
+	if strings.Contains(f.stderr.String(), "is missing") {
+		t.Errorf("an unreadable path was reported as missing:\n%s", f.stderr)
+	}
+}
+
+// Presence is all `cenci up` requires, so a modified or unmanaged file passes
+// the preflight and setup proceeds to the Preview.
+func TestSetupProceedsWhenTmuxConfigIsAnUnmanagedFile(t *testing.T) {
+	conf := filepath.Join(t.TempDir(), "tmux.conf")
+	if err := os.WriteFile(conf, []byte("set -g mouse on\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f := newTmuxGateFixture(t, conf, tmuxGateBaseline)
+
+	code := f.host.setup([]string{"--mode", "pr-only", "--agent", "claude", "--capacity", "1", "--yes"})
+
+	if code != 0 || !strings.Contains(f.stdout.String(), "Preview") {
+		t.Fatalf("exit code = %d, want 0 with a Preview\nstdout: %s\nstderr: %s", code, f.stdout, f.stderr)
+	}
+	if f.checks != 1 || f.starts != 1 {
+		t.Errorf("checks = %d, starts = %d, want 1 and 1", f.checks, f.starts)
+	}
+}
+
+// Only an active mode starts a session, so the preflight must not run for
+// `off`, a stages-only change, `--decline` or a sandbox run.
+func TestSetupDoesNotCheckTmuxConfigWhenNoSessionStarts(t *testing.T) {
+	enrolled := `{"dispatch":{"repos":[{"repo":"o/r","dir":"/work","session":"work","mode":"eligible-automerge","agent":"claude","concurrencyCap":4}]}}`
+	cases := []struct {
+		name     string
+		baseline string
+		args     []string
+		sandbox  bool
+		wantCode int
+		want     string
+	}{
+		{"off", tmuxGateBaseline, []string{"--mode", "off", "--agent", "claude", "--capacity", "1", "--yes"}, false, 0, "applied:"},
+		{"stages-only", enrolled, []string{"--plan-agent", "codex", "--implement-agent", "claude", "--yes"}, false, 0, "applied:"},
+		{"decline", tmuxGateBaseline, []string{"--decline"}, false, 0, "onboarding: declined"},
+		{"sandbox", tmuxGateBaseline, []string{"--mode", "pr-only", "--agent", "claude", "--capacity", "1", "--yes"}, true, 1, "result: not configured (run on the host)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newTmuxGateFixture(t, filepath.Join(t.TempDir(), "absent", "tmux.conf"), tc.baseline)
+			f.host.sandbox = tc.sandbox
+
+			code := f.host.setup(tc.args)
+
+			if code != tc.wantCode || !strings.Contains(f.stdout.String(), tc.want) {
+				t.Fatalf("exit code = %d, want %d with %q\nstdout: %s\nstderr: %s", code, tc.wantCode, tc.want, f.stdout, f.stderr)
+			}
+			if f.checks != 0 {
+				t.Errorf("tmux config checked %d times for a run that starts no session", f.checks)
+			}
+			if f.starts != 0 {
+				t.Errorf("session start ran %d times", f.starts)
+			}
+		})
+	}
+}
+
+// A setup that wrote config and then cannot start the session exits 1, even
+// when the start error is the missing tmux config the preflight normally
+// catches first (for example, the file vanished between the check and the start).
+func TestSetupExitsOneWhenSessionStartReportsMissingTmuxConfigAfterApply(t *testing.T) {
+	var out bytes.Buffer
+	path := filepath.Join(t.TempDir(), "config.json")
+	h := setupFixture(path, &out)
+	h.start = func(string) error {
+		return fmt.Errorf("%w: /x/tmux.conf does not exist", up.ErrConfigMissing)
+	}
+
+	code := h.setup([]string{"--mode", "pr-only", "--agent", "claude", "--capacity", "1", "--yes"})
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1\n%s", code, &out)
+	}
+	for _, want := range []string{"not applied: start session and daemon", up.ErrConfigMissing.Error()} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output lacks %q:\n%s", want, &out)
+		}
+	}
+	if !regexp.MustCompile(`(?m)^applied: `).MatchString(out.String()) {
+		t.Errorf("no applied: line for the config write that preceded the failed start:\n%s", &out)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("config was not written before the failed start: %v\n%s", err, &out)
+	}
+	if !regexp.MustCompile(`"mode":\s*"pr-only"`).Match(data) {
+		t.Errorf("config lacks the pr-only mode: %s", data)
+	}
+	if strings.Contains(out.String(), "\napplied: start session and daemon") {
+		t.Errorf("a failed start was reported as applied:\n%s", &out)
 	}
 }

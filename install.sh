@@ -14,6 +14,8 @@
 #   ./install.sh                interactive wizard (install)
 #   cenci-installer update      update installed plugins (+ optional rebuild)
 #   cenci-installer doctor      check prerequisites, change nothing
+#   cenci-installer tmux-defaults  install only the managed tmux defaults
+#                                (no network call from a file; no other step runs)
 #   cenci-installer uninstall   remove plugins, PATH links, daemon, config,
 #                                and every cenci sandbox container/image/
 #                                volume on this machine
@@ -41,7 +43,8 @@
 #   --tmux-defaults / --no-tmux-defaults  force / skip cenci's managed tmux defaults
 #                                          (dedicated "cenci" tmux server config; update
 #                                          mode: --tmux-defaults also creates a missing copy;
-#                                          uninstall mode: --no-tmux-defaults keeps it)
+#                                          uninstall mode: --no-tmux-defaults keeps it;
+#                                          tmux-defaults mode: --no-tmux-defaults is a usage error)
 #   --no-login-service                    decline the install-mode offer to start the cenci
 #                                          daemon at login (systemd user unit / launchd agent)
 #   --ref <ref>                           marketplace + plugin content, and the installer
@@ -52,7 +55,8 @@
 #                                          cenci-sandbox; cenci-watch is mandatory (the cenci
 #                                          binary ships in it). Update mode reconciles exactly
 #                                          the listed plugins, leaving the rest untouched.
-#                                          Install/update only (usage error in doctor/uninstall)
+#                                          Install/update only (usage error in doctor/uninstall/
+#                                          tmux-defaults)
 #   --help                                this text
 
 set -u
@@ -1249,7 +1253,7 @@ run_doctor() {
 	local launcher_hint="re-run the installer to create it"
 	local image_hint="build it with: cenci sandbox build"
 	local lazyboards_hint="optional; install with: cenci-installer --lazyboards"
-	local tmux_defaults_hint="install with: cenci-installer --tmux-defaults"
+	local tmux_defaults_hint="install with: cenci-installer tmux-defaults"
 	if [ "$MODE" = install ]; then
 		launcher_hint="created later in this run"
 		[ "$BUILD_IMAGE" = no ] || image_hint="you'll be offered the build later in this run"
@@ -2779,7 +2783,7 @@ step_tmux_defaults_setup() {
 			warn "tmux defaults: $dest is not cenci-managed — left untouched"
 		fi
 		if [ "$TMUX_DEFAULTS" = yes ]; then
-			say "    ${DIM}to get the shipped defaults, remove $dest and re-run: cenci-installer --tmux-defaults${RESET}"
+			say "    ${DIM}to get the shipped defaults, remove $dest and re-run: cenci-installer tmux-defaults${RESET}"
 		fi
 		return 0
 		;;
@@ -2787,7 +2791,7 @@ step_tmux_defaults_setup() {
 
 	if [ "$state" = absent ] && [ "$TMUX_DEFAULTS" = ask ]; then
 		if ! ask_yn "Install cenci's tmux defaults (dedicated \"cenci\" tmux server; your own tmux config is never touched)?" y; then
-			say "  ${DIM}skipped — install later with: cenci-installer --tmux-defaults${RESET}"
+			say "  ${DIM}skipped — install later with: cenci-installer tmux-defaults${RESET}"
 			return 0
 		fi
 	fi
@@ -3830,6 +3834,9 @@ HOST_PERMISSIONS=ask
 INSTALL_FAILED=0
 ONLY_GIVEN=0
 ONLY_LIST=""
+# Set when --no-tmux-defaults appears anywhere, so tmux-defaults mode can reject
+# the contradiction even when a later --tmux-defaults overrides TMUX_DEFAULTS.
+NO_TMUX_DEFAULTS_GIVEN=0
 CENCI_REF="${CENCI_REF:-}"
 # Captured before the arg-parse loop below consumes "$@" via shift, so the
 # piped-release-pin re-exec can forward the caller's original arguments
@@ -3845,6 +3852,8 @@ Usage:
   cenci-installer --host-ccline --host-permissions  optional host setup
   cenci-installer update       update installed plugins (+ optional rebuild)
   cenci-installer doctor       check prerequisites, change nothing
+  cenci-installer tmux-defaults  install only the managed tmux defaults
+                                (no network call from a file; no other step runs)
   cenci-installer uninstall    remove plugins, PATH links, daemon, config,
                                 and every cenci sandbox container/image/
                                 volume on this machine
@@ -3879,7 +3888,9 @@ Flags:
                                          "cenci" tmux server (never your default server or
                                          tmux config). Installed by default; update mode
                                          creates a missing copy only with --tmux-defaults;
-                                         uninstall mode keeps it with --no-tmux-defaults
+                                         uninstall mode keeps it with --no-tmux-defaults.
+                                         For only this step, use the tmux-defaults mode
+                                         (--no-tmux-defaults is a usage error there)
   --no-login-service                    decline the install-mode offer to start the cenci
                                          daemon at login (a systemd user unit or launchd
                                          agent); without it, --yes and non-interactive
@@ -3896,7 +3907,8 @@ Flags:
                                          plugins (installs missing ones, updates installed
                                          ones) and leaves unlisted plugins untouched.
                                          Install and update only; doctor and uninstall
-                                         always cover the whole stack
+                                         always cover the whole stack, and tmux-defaults
+                                         touches no plugin
   --help                                this text
 
 Usage errors (unknown option, missing value, conflicting flags) exit 2.
@@ -3908,13 +3920,14 @@ while [ $# -gt 0 ]; do
 	update | --update) MODE=update ;;
 	doctor | --doctor) MODE=doctor ;;
 	uninstall | --uninstall) MODE=uninstall ;;
+	tmux-defaults) MODE=tmux-defaults ;;
 	--yes | -y) ASSUME_YES=1 ;;
 	--build) BUILD_IMAGE=yes ;;
 	--no-build) BUILD_IMAGE=no ;;
 	--lazyboards) LAZYBOARDS=yes; LAZYBOARDS_EXPLICIT=1 ;;
 	--no-lazyboards) LAZYBOARDS=no; LAZYBOARDS_EXPLICIT=1 ;;
 	--tmux-defaults) TMUX_DEFAULTS=yes ;;
-	--no-tmux-defaults) TMUX_DEFAULTS=no ;;
+	--no-tmux-defaults) TMUX_DEFAULTS=no; NO_TMUX_DEFAULTS_GIVEN=1 ;;
 	--no-login-service) LOGIN_SERVICE=no ;;
 	--host-ccline) [ "$HOST_CCLINE" != no ] || usage_die "conflicting host ccline flags"; HOST_CCLINE=yes ;;
 	--no-host-ccline) [ "$HOST_CCLINE" != yes ] || usage_die "conflicting host ccline flags"; HOST_CCLINE=no ;;
@@ -3953,8 +3966,14 @@ done
 if [ "$ONLY_GIVEN" -eq 1 ]; then
 	case "$MODE" in
 	doctor | uninstall) usage_die "--only is not supported in $MODE mode — doctor and uninstall always cover the whole stack (see --help)" ;;
+	tmux-defaults) usage_die "--only is not supported in $MODE mode — it only installs the managed tmux defaults and touches no plugin (see --help)" ;;
 	esac
 	apply_only_selection "$ONLY_LIST"
+fi
+
+# The mode installs exactly the tmux defaults, so skipping them contradicts it.
+if [ "$MODE" = tmux-defaults ] && [ "$NO_TMUX_DEFAULTS_GIVEN" -eq 1 ]; then
+	usage_die "--no-tmux-defaults conflicts with tmux-defaults mode — the mode installs only the tmux defaults (see --help)"
 fi
 
 # ------------------------------------------------ immutable release pin ----
@@ -4027,6 +4046,18 @@ fi
 if [ "$MODE" = uninstall ]; then
 	run_uninstall
 	exit $?
+fi
+
+# tmux-defaults mode runs only the managed tmux defaults step: no client is
+# needed and nothing here resolves a release ref, so a run from a file makes no
+# network call (a piped run first goes through the release-pin lookup and the
+# verified re-exec above).
+# final_summary is skipped on purpose — its step heading and reconciled lines
+# belong to the full chain.
+if [ "$MODE" = tmux-defaults ]; then
+	TMUX_DEFAULTS=yes
+	step_tmux_defaults_setup
+	exit $((INSTALL_FAILED))
 fi
 
 have_supported_client || die "no supported client found. Install Claude Code, Codex, or both, then re-run this script."

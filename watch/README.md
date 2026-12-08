@@ -66,8 +66,10 @@ tmux -L cenci -f "${XDG_CONFIG_HOME:-$HOME/.config}/cenci/tmux.conf" new-session
 
 The installer keeps a managed copy of the shipped config at that path (the installer
 prints that start command when the copy is installed). It is installed by default; pass
-`--no-tmux-defaults` to `cenci-installer` to skip it, or `--tmux-defaults` to
-`cenci-installer update` to create a missing copy (see
+`--no-tmux-defaults` to `cenci-installer` to skip it. To install only that copy on an
+existing host, run `cenci-installer tmux-defaults`: it runs no other installer step,
+needs no client and, run from a file or as the installed `cenci-installer`, makes no
+network call (see
 [Installer integration](#installer-integration-cenci-doctor-cenci-update-cenci-uninstall)).
 Updates refresh the copy only while it is unmodified; a copy you edited, or a file that
 is not cenci-managed, is never overwritten or removed. Updated defaults apply the next
@@ -85,7 +87,7 @@ started. Windows are never moved between servers.
 
 ## Set up automatic implementation on this host
 
-Run `cenci autonomy setup` from the checkout. The preview shows the local enrollment, selected client, repo capacity, session and any fleet switches the change would enable. Choose Claude Code and `pr-only` for implementation through PR creation. Choose `eligible-automerge` to allow eligible PRs to proceed through babysit's merge checks. Select `off` to suspend new automated work in this repo. A legacy enrollment keeps its existing behavior until you select a mode. Setup never resumes a paused dispatch loop for other enrolled repos: if `dispatch.loopEnabled` is off and other repos would start dispatching, it stays off, the preview names them and `cenci dispatch loop on` turns it on deliberately.
+Run `cenci autonomy setup` from the checkout. The preview shows the local enrollment, selected client, repo capacity, session and any fleet switches the change would enable. Choose Claude Code and `pr-only` for implementation through PR creation. Choose `eligible-automerge` to allow eligible PRs to proceed through babysit's merge checks. Select `off` to suspend new automated work in this repo. A legacy enrollment keeps its existing behavior until you select a mode. Setup never resumes a paused dispatch loop for other enrolled repos: if `dispatch.loopEnabled` is off and other repos would start dispatching, it stays off, the preview names them and `cenci dispatch loop on` turns it on deliberately. An active mode (`pr-only` or `eligible-automerge`) starts the repo's session on the dedicated cenci tmux server, so setup first checks that the tmux config exists. When it is missing, or cannot be checked, setup prints the same message as `cenci up` (it names `cenci-installer tmux-defaults`) and exits 1 before the preview, the apply prompt or any config write. `off`, a stages-only change, `--decline` and a sandbox run start no session and skip the check.
 
 ```sh
 cenci autonomy setup --mode pr-only --agent claude --capacity 2 --yes
@@ -118,7 +120,8 @@ What it does, in order:
 
 1. Checks for the tmux config the installer ships, `tmux.conf` beside `config.json`
    (default `${XDG_CONFIG_HOME:-$HOME/.config}/cenci/tmux.conf`). When it is missing,
-   `cenci up` exits 1 and tells you to run `cenci-installer --tmux-defaults`.
+   `cenci up` exits 1 and tells you to run `cenci-installer tmux-defaults`, which
+   installs only that file.
 2. Ensures the daemon is running. A daemon that does not become reachable only prints a
    warning, and `cenci up` continues without it.
 3. Creates the `cenci` session on the cenci server when it is absent. Only a session
@@ -4514,6 +4517,10 @@ if you need them. The tmux defaults flags are the same: `--tmux-defaults` and
 `--no-tmux-defaults` go to `cenci-installer` directly (for example
 `cenci-installer update --tmux-defaults` or
 `cenci-installer uninstall --yes --no-tmux-defaults`), not through `cenci update`.
+To install only the tmux defaults, without the rest of an install or update, run
+`cenci-installer tmux-defaults`. `--only` and `--no-tmux-defaults` are usage
+errors with it (exit 2); other flags have no effect.
+
 `cenci doctor` reports the tmux defaults state (`tmux defaults installed`, modified
 locally, present but not cenci-managed, or not installed) and never fails on it. If `cenci-installer` isn't on `PATH`, all three exit 1 with a clear
 error instead of silently doing nothing — re-run the [installer](#installation) to

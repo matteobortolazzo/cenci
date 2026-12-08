@@ -18,7 +18,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/up"
 )
 
-// upTmuxConfigName is the shipped tmux config `cenci-installer --tmux-defaults`
+// upTmuxConfigName is the shipped tmux config `cenci-installer tmux-defaults`
 // writes next to config.json.
 const upTmuxConfigName = "tmux.conf"
 
@@ -28,7 +28,7 @@ Start or enter the cenci tmux server and its "cenci" session, and make sure
 the daemon is running. Outside tmux it attaches; inside the cenci server it
 switches the client; inside any other tmux server it refuses (exit 1) and tells
 you how to attach on the cenci socket. Needs the config that
-"cenci-installer --tmux-defaults" installs.
+"cenci-installer tmux-defaults" installs.
 `
 
 // runUp implements `cenci up`: flag parsing, wiring and exit codes (0 success,
