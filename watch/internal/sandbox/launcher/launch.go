@@ -19,6 +19,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/errcode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
@@ -866,9 +867,13 @@ func resolveAttendedFlag() (value, origin string, err error) {
 // CENCI_SANDBOX marker/agent name, the resolved CENCI_ATTENDED planning
 // posture (#1087 — see resolveAttendedFlag; forwarded at exec time, not
 // container-create time, so a mid-session host toggle takes effect on the
-// next `cenci open` instead of needing the container recreated), and the
-// secret API key passthroughs forwarded per-exec only (never baked into the
-// container-lifetime create-time env/PID-1 environ) as bare "-e NAME" tokens (see
+// next `cenci open` instead of needing the container recreated), the
+// pane-mode stop-question marker beside it when the launcher's own environment
+// carries exactly CENCI_STOP_QUESTIONS=pane and that posture resolved to "0"
+// (#1630, see stopQuestionsForward; per exec only, never at container
+// creation), and the secret API key passthroughs forwarded per-exec only
+// (never baked into the container-lifetime create-time env/PID-1 environ) as
+// bare "-e NAME" tokens (see
 // appendSecretEnvPassthrough; #759). Which names those are, and which agent
 // each is scoped to, comes from the resolved secrets set (secretenv.go), in
 // its registration order: CONTEXT7_API_KEY for every agent (it is forwarded
@@ -893,10 +898,24 @@ func assembleExecEnv(agent string, secrets secretEnvSet) []string {
 		"-e", "CENCI_SANDBOX_AGENT=" + agent,
 		"-e", attendedEnvName + "=" + attended,
 		"-e", attendedOriginEnvName + "=" + attendedOrigin}
+	if stopQuestionsForward(attended) {
+		execEnvArgs = append(execEnvArgs, "-e", run.StopQuestionsEnv+"="+run.StopQuestionsPaneValue)
+	}
 	for _, name := range secrets.forwardNames(agent) {
 		execEnvArgs = appendSecretEnvPassthrough(execEnvArgs, name)
 	}
 	return execEnvArgs
+}
+
+// stopQuestionsForward reports whether assembleExecEnv forwards the pane-mode
+// stop-question marker (#1630): only when the launcher's own environment holds
+// exactly run.StopQuestionsPaneValue and the resolved attended value is "0".
+// Any other value, the empty string included, forwards nothing, so the
+// container only ever sees the one documented value, and a session whose
+// resolved posture is attended ("1") can never carry it: pane mode is never a
+// human.
+func stopQuestionsForward(attended string) bool {
+	return attended == attendedOff && os.Getenv(run.StopQuestionsEnv) == run.StopQuestionsPaneValue
 }
 
 // resolveCenciWiring resolves the cenci binary to bind-mount and the host

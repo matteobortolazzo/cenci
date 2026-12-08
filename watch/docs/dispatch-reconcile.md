@@ -1085,6 +1085,61 @@ A carried ID that fails the session-time checks consumes nothing: the session re
 `Input Needed`, and the next pass probes the thread fresh and carries whatever ID it
 finds then.
 
+## Pane-mode stop questions (#1630)
+
+`dispatch.repos[].stopQuestions: "pane"` makes a dispatched Claude session carry
+`CENCI_STOP_QUESTIONS=pane` beside `CENCI_ATTENDED=0` (`run.StopQuestionsEnv`; the
+launcher forwards it per exec only when its own environment holds exactly `pane` and the
+attended value is `0`, and a Codex launch never carries it). The session then asks its
+stop question in the pane instead of escalating to the ticket. Watch has no pane-mode
+state and branches on none of it: a pane-mode session is an ordinary `Working` ticket
+whose plan draft reads `status: awaiting-input`, so every guarantee below is existing
+behavior, pinned by `reconcile_test.go`, `decide_test.go`, `capacity_test.go`,
+`resume_test.go`, `authorization_test.go` and `resolve_test.go`.
+
+- **Crash recovery.** A `Working` ticket matched to an `awaiting-input` draft whose
+  session is dead (launch verdict `dead`, even beside a surviving window, or no live
+  window), past the grace period and with an inventory-verified `.plans`, produces exactly
+  one `RecoveryResumeInterrupted`: `+Input Needed`, `-Working`, never `Planned`, bounded by
+  the shared retry budget (the *Interrupted-resume recovery* section above). An unanswered
+  pane question is therefore never lost; it comes back as an ordinary escalation a human
+  answers on the ticket.
+- **Daemon restart.** A restart empties the snapshot, and a session with no recorded
+  launch triple is judged by the window-name rule alone, so an empty snapshot reads as
+  dead. The grace observation persists in `reconcile.json` across the restart, so the
+  first pass after it restores `Input Needed` the same way. The limit, by design: a pane
+  session that is still alive but not yet back in the snapshot is restored after one grace
+  period, and a session that recorded a launch triple (the sandbox case) survives the
+  restart through `LaunchVerdictLive` instead of the window rule. The first sighting
+  after a restart with no stored observation only starts the clock.
+- **Live session.** A session whose window is present and not `stopped` (a window
+  waiting for input reports `need-input`), or whose launch verdict is `live` with no
+  window at all, stays `Working`: no recovery, nothing in `Failed`, the observation
+  cleared.
+- **The question holds a slot and pauses pickups.** A waiting window counts toward
+  `StatusSummary.NeedInput`, so at the default `dispatch.needInputThreshold` of `1` every
+  pickup skips with `need-input pause`. It is not a `Running` session; it holds its
+  capacity-ledger slot because its window is in the inventory, so with the pause lifted a
+  pickup beyond `concurrencyCap` skips with `concurrency cap reached` and the waiting
+  worker's entry survives the pass. Nothing times the question out; the ways out are
+  answering it, `cenci close <ticket>` and raising `dispatch.needInputThreshold`.
+- **Still unattended.** `pipeline.Unattended()` reads only `CENCI_ATTENDED` and
+  `CENCI_ATTENDED_ORIGIN`; `CENCI_STOP_QUESTIONS` changes none of its answers. A pane
+  session therefore keeps every refusal of the plan-authorization hold above:
+  `plan --approve` refuses an unrecorded, held or changed plan, `ApproveHeldPlan` /
+  `cenci dispatch approve` refuses with `ErrAttendedRequired` and writes nothing (releasing
+  a held plan from the pane is out of scope), and `cenci babysit resolve` refuses to
+  record feedback as addressed. Pane mode never counts as a human.
+- **The audit comment never counts as the reply.** When the session records the answer it
+  collected in the pane, the comment carries `<!-- cenci-pane-answer -->` on its own line.
+  The `<!-- cenci-` prefix makes `isCenciAuthored` true (the *Cenci-authored comment
+  markers* section above), so `classifyComments` skips it even though it is posted from
+  the owner's account. If the session crashes after posting it but before finalizing the
+  draft, the reconciler restores `Input Needed` (the crash case above) and the next
+  resume probe waits for a genuine owner reply after the escalation anchor; a later plain
+  owner reply is the answer, not the audit comment. There is no production change in
+  `resume.go` for this marker.
+
 ## Planning trust gate (#847)
 
 An unattended planning session (a fresh `Refined` pickup or an autonomous re-plan)

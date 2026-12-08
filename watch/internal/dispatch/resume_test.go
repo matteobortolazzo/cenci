@@ -247,6 +247,52 @@ func TestClassifyComments(t *testing.T) {
 	}
 }
 
+// TestClassifyComments_PaneAnswerAuditComment_IsNeverTheReply (#1630 P12): a
+// pane-mode session that records the answer it collected in the pane posts it
+// as an audit comment from the owner's own account, carrying
+// `<!-- cenci-pane-answer -->` on its own line. If the session then crashes
+// before finalizing the draft, the ticket is restored to Input Needed and
+// dispatch's resume path scans the thread again: that audit comment must not
+// count as the ticket reply, because the `<!-- cenci-` prefix marks it
+// cenci-authored. A genuine owner reply posted after it still answers.
+func TestClassifyComments_PaneAnswerAuditComment_IsNeverTheReply(t *testing.T) {
+	const paneMarker = "<!-- cenci-pane-answer -->"
+	anchor := restIssueComment{ID: 100, Body: "Question text.\n" + escalationAnchorPrefix + testNonce + " -->", Author: restCommentAuthor{Login: "cenci-bot", Type: "Bot"}}
+	owner := restCommentAuthor{Login: "octocat", Type: "User"}
+	audit := restIssueComment{ID: 101, Body: "Answered in the pane: use the second option.\n" + paneMarker, Author: owner, AuthorAssociation: "OWNER"}
+	plain := restIssueComment{ID: 102, Body: "Actually, use the third option.", Author: owner, AuthorAssociation: "OWNER"}
+
+	tests := []struct {
+		name     string
+		comments []restIssueComment
+		want     AnswerProbe
+		wantID   int64
+	}{
+		{"the audit comment alone is not an answer", []restIssueComment{anchor, audit}, AnswerProbeWaiting, 0},
+		{"a later plain owner reply is the answer, not the audit comment", []restIssueComment{anchor, audit, plain}, AnswerProbeAnswered, 102},
+		{"control: the same text without the marker would have answered", []restIssueComment{anchor, {ID: 101, Body: "Answered in the pane: use the second option.", Author: owner, AuthorAssociation: "OWNER"}}, AnswerProbeAnswered, 101},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotID := classifyComments(tc.comments, 100, testNonce, grantAllPermission)
+			if got != tc.want || gotID != tc.wantID {
+				t.Errorf("classifyComments = (%q, %d), want (%q, %d)", got, gotID, tc.want, tc.wantID)
+			}
+		})
+	}
+}
+
+// The exclusion itself: the audit comment is cenci-authored by its marker, and
+// a human reply that merely quotes it is not.
+func TestIsCenciAuthored_PaneAnswerMarker(t *testing.T) {
+	if !isCenciAuthored("Answered in the pane: use the second option.\n<!-- cenci-pane-answer -->") {
+		t.Error("a comment carrying <!-- cenci-pane-answer --> must read as cenci-authored")
+	}
+	if isCenciAuthored("> Answered in the pane: use the second option.\n> <!-- cenci-pane-answer -->\nno, use the third") {
+		t.Error("a human reply that only quotes the audit comment must not read as cenci-authored")
+	}
+}
+
 // TestClassifyComments_AnswerCommentID_FirstGrantedAfterDenied (#910 AC1):
 // the carried ID is the FIRST comment permOf grants -- a denied OWNER comment
 // before it is never the ID, and a later granted comment never replaces it.

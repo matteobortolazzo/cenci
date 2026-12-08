@@ -820,6 +820,14 @@ func openTestEnv(t *testing.T, fakeDir, assets string) (env []string, home, sock
 		// attended path.
 		"XDG_CONFIG_HOME="+filepath.Join(home, ".config"),
 		"CENCI_ATTENDED=",
+		// #1630: a pane-mode dispatched session running `go test` carries
+		// CENCI_STOP_QUESTIONS=pane beside its CENCI_ATTENDED=0 pin, and the
+		// launcher forwards the marker per exec whenever the resolved attended
+		// value is 0. Scrub it for the same reason CENCI_ATTENDED is scrubbed:
+		// an ambient value would add a -e token to the exact-argv assertions.
+		// Empty is not a pane value (the launcher forwards only the exact
+		// "pane"), so the scrub forwards nothing.
+		"CENCI_STOP_QUESTIONS=",
 		"FAKE_VOLUMES=cenci-agent-cli-claude\ncenci-agent-cli-codex\n",
 		"FAKE_IMAGE_BASE_VERSION="+tag,
 	)

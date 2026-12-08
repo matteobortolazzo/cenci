@@ -26,6 +26,16 @@ import (
 // ever succeeds must NOT wrap this sentinel.
 var ErrWindowSpawned = errors.New("tmux window already spawned")
 
+const (
+	// StopQuestionsEnv is the variable a pane-mode dispatched session carries
+	// beside the CENCI_ATTENDED=0 pin (#1630), and StopQuestionsPaneValue is its
+	// only value. The sandbox launcher forwards it per exec under the same two
+	// names. It is never a third attended value: pane mode is not a human, so
+	// pipeline.Unattended() ignores it.
+	StopQuestionsEnv       = "CENCI_STOP_QUESTIONS"
+	StopQuestionsPaneValue = "pane"
+)
+
 // Controller is the small consumer-side tmux interface the launcher needs.
 // *tmux.ExecClient satisfies it structurally (SetWindowOption already exists;
 // CurrentSession/IsGroupedSession/NewWindow are added alongside it). Tests use
@@ -94,6 +104,15 @@ type Opts struct {
 	// its own meaningful third state ("no launcher resolved this; read the host
 	// config") for the skill-side resolution order.
 	Unattended bool
+
+	// StopQuestionsPane (#1630) adds CENCI_STOP_QUESTIONS=pane next to the
+	// CENCI_ATTENDED=0 pin, so a dispatched Claude session of a repo that opted
+	// in with dispatch.repos[].stopQuestions: "pane" learns it should ask its
+	// stop question in its own pane. It is honored only together with
+	// Unattended: a launch without the pin carries neither variable, so pane
+	// mode can never exist without CENCI_ATTENDED=0 and never counts as a human.
+	// dispatch decides who sets it (Claude launches of pane repos only).
+	StopQuestionsPane bool
 
 	// RequireExecutable refuses a missing host executable before launching a
 	// configured split-stage worker. When sandboxed this is the sandbox launcher,
@@ -258,9 +277,16 @@ func Run(opts Opts, ctrl Controller) error {
 	// launcher honors this pinned value over the host planning.attended flag,
 	// and a --no-sandbox session's skill reads the variable directly. Applied
 	// BEFORE the Dir prefix below so the assignment lands on the agent argv
-	// rather than on the `cd` that precedes it.
+	// rather than on the `cd` that precedes it. A pane-mode launch (#1630) adds
+	// its marker inside this same block, directly after the unchanged pin, so a
+	// pane launch can never lack CENCI_ATTENDED=0 and pane mode never changes
+	// what counts as unattended.
 	if opts.Unattended {
-		shellCommand = "CENCI_ATTENDED=0 " + shellCommand
+		prefix := "CENCI_ATTENDED=0 "
+		if opts.StopQuestionsPane {
+			prefix += StopQuestionsEnv + "=" + StopQuestionsPaneValue + " "
+		}
+		shellCommand = prefix + shellCommand
 	}
 
 	// When a start directory is requested, cd into it first so the session

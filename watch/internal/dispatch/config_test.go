@@ -1221,3 +1221,121 @@ func TestLoadConfig_RepoConcurrencyCap_RoundTripsThroughMarshal(t *testing.T) {
 		t.Errorf("a repo entry with no cap marshaled a concurrencyCap key: %s", plain)
 	}
 }
+
+// -- dispatch.repos[].stopQuestions (#1630) -----------------------------------
+
+// writeStopQuestionsConfig writes a two-repo dispatch config whose first repo
+// (o/a) carries fragment (e.g. `,"stopQuestions":"pane"`) and whose second
+// (o/b) never does.
+func writeStopQuestionsConfig(t *testing.T, fragment string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"dispatch":{"concurrencyCap":3,"repos":[{"repo":"o/a","dir":"/a","session":"s"` + fragment + `},{"repo":"o/b","dir":"/b","session":"s"}]}}`
+	writeFile(t, path, body)
+	return path
+}
+
+// TestLoadConfig_StopQuestions_ParsesValidAbsentAndNull covers P1's accepted
+// forms: exactly "ticket" or "pane", with an absent key or an explicit null
+// meaning today's ticket behavior. The key belongs to its own repo entry.
+func TestLoadConfig_StopQuestions_ParsesValidAbsentAndNull(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		fragment string
+		want     string
+	}{
+		{"absent", "", "ticket"},
+		{"null", `,"stopQuestions":null`, "ticket"},
+		{"ticket", `,"stopQuestions":"ticket"`, "ticket"},
+		{"pane", `,"stopQuestions":"pane"`, "pane"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := LoadConfig(writeStopQuestionsConfig(t, tt.fragment))
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if got := cfg.Repos[0].StopQuestions; got != tt.want {
+				t.Errorf("o/a StopQuestions = %q, want %q", got, tt.want)
+			}
+			if got := cfg.Repos[1].StopQuestions; got != "ticket" {
+				t.Errorf("o/b StopQuestions = %q, want ticket (the option belongs to its own repo entry)", got)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_StopQuestions_RejectsInvalid covers P1's refusal: any value
+// that is not exactly the JSON string "ticket" or "pane" fails the load naming
+// the repo index, the repo and the key, and returns the unmerged defaults so
+// the pass is skipped rather than run with an unintended question channel.
+func TestLoadConfig_StopQuestions_RejectsInvalid(t *testing.T) {
+	for _, tt := range []struct{ name, fragment string }{
+		{"empty string", `,"stopQuestions":""`},
+		{"wrong case", `,"stopQuestions":"PANE"`},
+		{"trailing space", `,"stopQuestions":"pane "`},
+		{"leading space", `,"stopQuestions":" pane"`},
+		{"unknown word", `,"stopQuestions":"auto"`},
+		{"number", `,"stopQuestions":1`},
+		{"boolean", `,"stopQuestions":true`},
+		{"object", `,"stopQuestions":{}`},
+		{"array", `,"stopQuestions":["pane"]`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg, err := LoadConfig(writeStopQuestionsConfig(t, tt.fragment))
+			if err == nil {
+				t.Fatal("LoadConfig accepted the value, want an error")
+			}
+			for _, want := range []string{"dispatch.repos[0] (o/a)", "stopQuestions"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want it to name %q", err, want)
+				}
+			}
+			if len(cfg.Repos) != 0 {
+				t.Errorf("a failed load returned repos %+v, want the unmerged defaults", cfg.Repos)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_StopQuestions_NamesTheOffendingRepoIndex: an invalid value on
+// a later entry is reported at its own index, not the first repo's.
+func TestLoadConfig_StopQuestions_NamesTheOffendingRepoIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	body := `{"dispatch":{"repos":[{"repo":"o/a","dir":"/a","session":"s"},{"repo":"o/b","dir":"/b","session":"s","stopQuestions":"nope"}]}}`
+	writeFile(t, path, body)
+	_, err := LoadConfig(path)
+	if err == nil || !strings.Contains(err.Error(), "dispatch.repos[1] (o/b)") {
+		t.Fatalf("error = %v, want it to name dispatch.repos[1] (o/b)", err)
+	}
+}
+
+// TestLoadConfig_StopQuestions_RoundTripsThroughMarshal: the raw value survives
+// a write-back (enroll and the config toggles marshal RepoConfig), an entry
+// with no key gains none, and the resolved form is never serialized.
+func TestLoadConfig_StopQuestions_RoundTripsThroughMarshal(t *testing.T) {
+	cfg, err := LoadConfig(writeStopQuestionsConfig(t, `,"stopQuestions":"pane"`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := json.Marshal(cfg.Repos[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back map[string]json.RawMessage
+	if err := json.Unmarshal(out, &back); err != nil {
+		t.Fatal(err)
+	}
+	if string(back["stopQuestions"]) != `"pane"` {
+		t.Errorf("marshaled stopQuestions = %s, want \"pane\"", back["stopQuestions"])
+	}
+	if len(back) != 4 {
+		t.Errorf("marshaled keys = %v, want repo, dir, session and stopQuestions only", back)
+	}
+	plain, err := json.Marshal(cfg.Repos[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "stopQuestions") {
+		t.Errorf("a repo entry with no stopQuestions marshaled the key: %s", plain)
+	}
+}

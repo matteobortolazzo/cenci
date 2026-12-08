@@ -670,6 +670,62 @@ func TestAdmitCountsEachWorkerOnce(t *testing.T) {
 	}
 }
 
+// A pane-mode session waiting on its question (#1630) keeps its ledger slot: it
+// is a `need-input` window, not a Running session, so the snapshot's Running
+// count is 0 and only the ledger entry holds the machine cap. With the
+// need-input pause lifted by a raised dispatch.needInputThreshold, the next
+// pickup is refused by the cap, and the waiting worker's entry survives the
+// pass.
+func TestAdmitPaneSessionWaitingForInputKeepsItsSlot(t *testing.T) {
+	waiting := watch.WindowState{WindowName: "42-implement", Status: "need-input"}
+	setup := func(t *testing.T) (*capacity.Ledger, Config, dispatchDeps) {
+		l, _ := useLedger(t)
+		seedHeld(t, l, capacity.KindImplement, "o/r", 42, "")
+		cfg := capacityConfig(t, 1, capRepo{name: "o/r"})
+		cfg.NeedInputThreshold = 5 // past the one waiting session: the pause is not what refuses #43
+		deps := capacityDeps(ticketRef{repo: "o/r", number: 43})
+		deps.Snapshot = &watch.StateSnapshot{
+			Windows: []watch.WindowState{waiting},
+			Summary: watch.StatusSummary{NeedInput: 1},
+		}
+		return l, cfg, deps
+	}
+
+	t.Run("the waiting worker keeps its slot and the next pickup hits the cap", func(t *testing.T) {
+		l, cfg, deps := setup(t)
+		useLiveWindows(t, "42-implement")
+		spawned := recordSpawns(t)
+
+		log := mustRunPass(t, cfg, deps)
+
+		assertLaunched(t, spawned)
+		assertSkipped(t, log, "o/r", 43, "concurrency cap reached")
+		entries := heldEntries(t, l)
+		if len(entries) != 1 || entries[0].Ticket != 42 || entries[0].Repo != "o/r" || entries[0].State != capacity.StateConfirmed {
+			t.Errorf("ledger entries = %+v, want only #42's confirmed entry still held", entries)
+		}
+	})
+
+	// Control: the slot is held because the worker's window is alive. Without
+	// it the entry is released like any worker that exited and #43 launches,
+	// so the test above reaches the ledger's keep-the-slot rule rather than
+	// passing on an unrelated refusal.
+	t.Run("control: a worker whose window is gone frees the slot", func(t *testing.T) {
+		l, cfg, deps := setup(t)
+		useLiveWindows(t)
+		spawned := recordSpawns(t)
+
+		mustRunPass(t, cfg, deps)
+
+		assertLaunched(t, spawned, "43")
+		for _, e := range heldEntries(t, l) {
+			if e.Ticket == 42 {
+				t.Errorf("entry for #42 = %+v, want it released once its window is gone", e)
+			}
+		}
+	})
+}
+
 // -- Decide gates and read-only passes make no admission ------------------------
 
 func TestAdmitIsNeverCalledForATicketADecideGateSkips(t *testing.T) {

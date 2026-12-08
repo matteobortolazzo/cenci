@@ -259,6 +259,46 @@ func TestUnattended_Matrix(t *testing.T) {
 	}
 }
 
+// paneStopQuestionsEnv is the dispatch pane-mode posture variable (#1630). The
+// pipeline package must not import internal/run, so the name is pinned here as
+// a literal: the test fails if Unattended() ever starts reading it.
+const paneStopQuestionsEnv = "CENCI_STOP_QUESTIONS"
+
+// setPaneMode puts the session in the posture a pane-mode dispatched Claude
+// session has: the attended pin plus CENCI_STOP_QUESTIONS=pane.
+func setPaneMode(t *testing.T, attended, origin string) {
+	t.Helper()
+	t.Setenv(AttendedEnv, attended)
+	t.Setenv(AttendedOriginEnv, origin)
+	t.Setenv(paneStopQuestionsEnv, "pane")
+}
+
+// Pane mode never counts as a human (#1630 P8): the variable changes no answer
+// of Unattended(). Each row is the same posture as TestUnattended_Matrix with
+// the variable added, so a row flipping would mean pane mode started to
+// authorize (or to deny) something.
+func TestUnattended_PaneStopQuestions_NeverChangesTheAnswer(t *testing.T) {
+	cases := []struct {
+		name             string
+		attended, origin string
+		want             bool
+	}{
+		{"pane with CENCI_ATTENDED=0 and no origin marker", "0", "", true},
+		{"pane with CENCI_ATTENDED=0 and a pinned origin", "0", "pinned", true},
+		{"pane with CENCI_ATTENDED=0 from host config stays a human session", "0", AttendedOriginHostConfig, false},
+		{"pane with CENCI_ATTENDED=1 is not unattended", "1", "", false},
+		{"pane with CENCI_ATTENDED unset is not unattended", "", "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setPaneMode(t, tc.attended, tc.origin)
+			if got := Unattended(); got != tc.want {
+				t.Errorf("Unattended() = %v, want %v with %s=pane", got, tc.want, paneStopQuestionsEnv)
+			}
+		})
+	}
+}
+
 func TestOriginMarkerConstants(t *testing.T) {
 	if AttendedEnv != "CENCI_ATTENDED" || AttendedOriginEnv != "CENCI_ATTENDED_ORIGIN" || AttendedOriginHostConfig != "host-config" {
 		t.Errorf("marker names drifted: %q %q %q (the launcher mirrors them)", AttendedEnv, AttendedOriginEnv, AttendedOriginHostConfig)
@@ -848,6 +888,47 @@ func TestRun_ApproveFromPinnedUnattended_IsNotAttended(t *testing.T) {
 	assertRefused(t, f, before, out, err, ErrAuthorizationHeld, StageWaitingForPlanApproval)
 }
 
+// A pane-mode session (CENCI_ATTENDED=0 plus CENCI_STOP_QUESTIONS=pane) that
+// answers a stop question in its pane is still not a human approver (#1630
+// P8): `plan --approve` refuses with the same sentinel per record class as a
+// ticket-mode unattended session, and the state file stays byte-identical.
+func TestRun_ApproveUnattended_PaneMode_IsRefused(t *testing.T) {
+	cases := []struct {
+		name     string
+		seed     func(t *testing.T, f *authFixture)
+		sentinel error
+	}{
+		{"held plan", func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationHeld) }, ErrAuthorizationHeld},
+		{"no record (legacy)", func(t *testing.T, f *authFixture) {}, ErrAuthorizationUnrecorded},
+		{"human approval of an earlier plan", func(t *testing.T, f *authFixture) {
+			f.seedRecord(t, AuthorizationHuman, otherHash, AuthorizationSourceCLI)
+		}, ErrAuthorizationChanged},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setPaneMode(t, "0", "pinned")
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			tc.seed(t, f)
+			before := f.stateBytes(t)
+
+			out, err := f.approve()
+			assertRefused(t, f, before, out, err, tc.sentinel, StageWaitingForPlanApproval)
+		})
+	}
+}
+
+// The pin without an origin marker is the dispatch shape on the host (the
+// sandbox adds the marker only for a host-config `cenci open`).
+func TestRun_ApproveUnattended_PaneModeWithoutOriginMarker_IsRefused(t *testing.T) {
+	setPaneMode(t, "0", "")
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationHeld)
+	before := f.stateBytes(t)
+
+	out, err := f.approve()
+	assertRefused(t, f, before, out, err, ErrAuthorizationHeld, StageWaitingForPlanApproval)
+}
+
 // -- ApproveHeldPlan (`cenci dispatch approve`) -----------------------------------
 
 func approveOpts(f *authFixture) ApproveOpts {
@@ -1038,6 +1119,45 @@ func TestApproveHeldPlan_UnattendedIsRefusedWithNoWriteAtAll(t *testing.T) {
 		f := newAuthFixture(t, StageWaitingForPlanApproval)
 		if _, err := ApproveHeldPlan(approveOpts(f)); !errors.Is(err, ErrAttendedRequired) {
 			t.Fatalf("error = %v, want ErrAttendedRequired", err)
+		}
+	})
+}
+
+// Releasing a held plan from the pane is out of scope (#1630 P24): with
+// CENCI_STOP_QUESTIONS=pane and the unattended pin, ApproveHeldPlan keeps
+// refusing and writes nothing.
+func TestApproveHeldPlan_PaneMode_IsRefusedWithNoWriteAtAll(t *testing.T) {
+	setPaneMode(t, "0", "pinned")
+	t.Run("existing state is byte-identical", func(t *testing.T) {
+		f := newAuthFixture(t, StageWaitingForPlanApproval)
+		f.seedSameHash(t, AuthorizationHeld)
+		before := f.stateBytes(t)
+
+		res, err := ApproveHeldPlan(approveOpts(f))
+		if !errors.Is(err, ErrAttendedRequired) {
+			t.Fatalf("error = %v, want errors.Is(_, ErrAttendedRequired)", err)
+		}
+		if res.Released {
+			t.Errorf("result = %+v, want not released", res)
+		}
+		if after := f.stateBytes(t); !bytes.Equal(before, after) {
+			t.Errorf("state file changed on a refusal:\nbefore: %s\nafter:  %s", before, after)
+		}
+		if rec, _ := f.record(t); rec.Kind != AuthorizationHeld {
+			t.Errorf("kind = %q, want the plan still held", rec.Kind)
+		}
+	})
+	t.Run("no origin marker is the same refusal", func(t *testing.T) {
+		t.Setenv(AttendedOriginEnv, "")
+		f := newAuthFixture(t, StageWaitingForPlanApproval)
+		f.seedSameHash(t, AuthorizationHeld)
+		before := f.stateBytes(t)
+
+		if _, err := ApproveHeldPlan(approveOpts(f)); !errors.Is(err, ErrAttendedRequired) {
+			t.Fatalf("error = %v, want ErrAttendedRequired", err)
+		}
+		if after := f.stateBytes(t); !bytes.Equal(before, after) {
+			t.Errorf("state file changed on a refusal:\nbefore: %s\nafter:  %s", before, after)
 		}
 	})
 }

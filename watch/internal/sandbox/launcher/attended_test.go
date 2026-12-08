@@ -46,15 +46,20 @@ func writeFleetConfig(t *testing.T, body string) {
 	}
 }
 
-// clearAttendedEnv removes CENCI_ATTENDED from the process env for the test,
-// restoring the original afterwards. t.Setenv cannot unset, so it is used
-// only to register the restore; the Unsetenv immediately after is what
-// produces the absent third state a host (non-dispatch) run really has.
+// clearAttendedEnv removes CENCI_ATTENDED, and the pane-mode marker that only
+// ever rides beside it (#1630), from the process env for the test, restoring
+// the originals afterwards. t.Setenv cannot unset, so it is used only to
+// register the restore; the Unsetenv immediately after is what produces the
+// absent third state a host (non-dispatch) run really has. Clearing the pane
+// marker here keeps a pane-mode dispatched session that runs `go test` from
+// leaking CENCI_STOP_QUESTIONS=pane into every exact-argv assertion.
 func clearAttendedEnv(t *testing.T) {
 	t.Helper()
-	t.Setenv("CENCI_ATTENDED", "")
-	if err := os.Unsetenv("CENCI_ATTENDED"); err != nil {
-		t.Fatalf("unset CENCI_ATTENDED: %v", err)
+	for _, name := range []string{"CENCI_ATTENDED", "CENCI_STOP_QUESTIONS"} {
+		t.Setenv(name, "")
+		if err := os.Unsetenv(name); err != nil {
+			t.Fatalf("unset %s: %v", name, err)
+		}
 	}
 }
 
@@ -64,12 +69,22 @@ func clearAttendedEnv(t *testing.T) {
 // for the same name, the container runtime keeps the last, so a test reading
 // only the first would pass while the container saw the other value.
 func attendedTokens(args []string) []string {
+	return execEnvTokens(args, "CENCI_ATTENDED")
+}
+
+// execEnvTokens returns every "-e <name>=<v>" value in args, in order. A bare
+// "-e <name>" token (the secret-style passthrough form) is reported as the
+// sentinel "<bare>" so a forward of the wrong shape is a visible failure
+// rather than a silent miss.
+func execEnvTokens(args []string, name string) []string {
 	var values []string
 	for i := 0; i < len(args); i++ {
 		if args[i] != "-e" || i+1 >= len(args) {
 			continue
 		}
-		if v, ok := strings.CutPrefix(args[i+1], "CENCI_ATTENDED="); ok {
+		if args[i+1] == name {
+			values = append(values, "<bare>")
+		} else if v, ok := strings.CutPrefix(args[i+1], name+"="); ok {
 			values = append(values, v)
 		}
 	}
@@ -557,5 +572,127 @@ func TestForwardedEnvVars_ReportsAttended(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("forwardedEnvVars(\"claude\") does not report CENCI_ATTENDED; got: %+v", forwardedEnvVars("claude", builtinSecretEnvSet()))
+	}
+}
+
+// -- ticket #1630: forward the pane-mode stop-question marker -----------------
+//
+// `cenci dispatch` pins CENCI_STOP_QUESTIONS=pane (beside CENCI_ATTENDED=0) in a
+// pane repo's Claude window. The sandbox exec does not inherit that window
+// environment, so the launcher forwards the marker per exec, but only for the
+// exact value "pane" and only together with a resolved attended value of "0":
+// pane mode is never a human, so it can never ride with CENCI_ATTENDED=1.
+
+// stopQuestionsTokens returns every "-e CENCI_STOP_QUESTIONS=<v>" value
+// assembleExecEnv emitted, in order (a slice for the same duplicate-visibility
+// reason as attendedTokens). A secret-style bare "-e CENCI_STOP_QUESTIONS"
+// forward shows up as "<bare>" (see execEnvTokens).
+func stopQuestionsTokens(args []string) []string {
+	return execEnvTokens(args, "CENCI_STOP_QUESTIONS")
+}
+
+// TestAssembleExecEnv_StopQuestionsPaneForwardedWithPinnedZero: exactly "pane"
+// with the dispatcher's CENCI_ATTENDED=0 pin is forwarded as one inline
+// NAME=value token (it carries no secret), on every agent's exec, and the
+// attended pin it rides beside is unchanged.
+func TestAssembleExecEnv_StopQuestionsPaneForwardedWithPinnedZero(t *testing.T) {
+	writeFleetConfig(t, `{"planning": {"attended": true}}`)
+	t.Setenv("CENCI_ATTENDED", "0")
+	t.Setenv("CENCI_STOP_QUESTIONS", "pane")
+
+	for _, agent := range []string{"claude", "codex", "opencode"} {
+		args := assembleExecEnv(agent, builtinSecretEnvSet())
+		if got := stopQuestionsTokens(args); len(got) != 1 || got[0] != "pane" {
+			t.Errorf("assembleExecEnv(%q) CENCI_STOP_QUESTIONS tokens = %v, want exactly [pane]; got: %v", agent, got, args)
+		}
+		requireAttended(t, agent, "0")
+	}
+	if isSecretEnvName(builtinSecretEnvSet(), "CENCI_STOP_QUESTIONS") {
+		t.Error("isSecretEnvName(\"CENCI_STOP_QUESTIONS\") = true, want false — the marker carries no secret and must render unredacted in audit/dry-run output")
+	}
+}
+
+// TestAssembleExecEnv_StopQuestionsOnlyExactPaneIsForwarded: any other value of
+// the launcher's own variable, the empty string included, forwards nothing —
+// the container only ever sees the one documented value.
+func TestAssembleExecEnv_StopQuestionsOnlyExactPaneIsForwarded(t *testing.T) {
+	for _, v := range []string{"ticket", "", "PANE", "pane ", " pane", "pane\n", "1", "true"} {
+		t.Run("value "+strings.ReplaceAll(v, "\n", `\n`), func(t *testing.T) {
+			writeFleetConfig(t, `{"planning": {"attended": false}}`)
+			t.Setenv("CENCI_ATTENDED", "0")
+			t.Setenv("CENCI_STOP_QUESTIONS", v)
+
+			args := assembleExecEnv("claude", builtinSecretEnvSet())
+			if got := stopQuestionsTokens(args); len(got) != 0 {
+				t.Errorf("CENCI_STOP_QUESTIONS=%q forwarded %v, want nothing; got: %v", v, got, args)
+			}
+		})
+	}
+}
+
+// TestAssembleExecEnv_StopQuestionsNeverRidesAttendedOne pins P17 at the
+// launcher: pane mode is never a human, so "pane" beside a resolved attended
+// value of "1" (an explicit pin, or a host config that says attended) forwards
+// nothing — no launch may carry the marker without the "0" pin.
+func TestAssembleExecEnv_StopQuestionsNeverRidesAttendedOne(t *testing.T) {
+	t.Run("explicit pin 1", func(t *testing.T) {
+		writeFleetConfig(t, `{"planning": {"attended": false}}`)
+		t.Setenv("CENCI_ATTENDED", "1")
+		t.Setenv("CENCI_STOP_QUESTIONS", "pane")
+
+		requireAttended(t, "claude", "1")
+		if got := stopQuestionsTokens(assembleExecEnv("claude", builtinSecretEnvSet())); len(got) != 0 {
+			t.Errorf("CENCI_STOP_QUESTIONS=pane forwarded %v beside CENCI_ATTENDED=1, want nothing", got)
+		}
+	})
+	t.Run("host config attended", func(t *testing.T) {
+		clearAttendedEnv(t)
+		writeFleetConfig(t, `{"planning": {"attended": true}}`)
+		t.Setenv("CENCI_STOP_QUESTIONS", "pane")
+
+		requireAttended(t, "claude", "1")
+		if got := stopQuestionsTokens(assembleExecEnv("claude", builtinSecretEnvSet())); len(got) != 0 {
+			t.Errorf("CENCI_STOP_QUESTIONS=pane forwarded %v beside a host-resolved CENCI_ATTENDED=1, want nothing", got)
+		}
+	})
+}
+
+// TestAssembleExecEnv_StopQuestionsAbsentByDefault: with nothing set in the
+// launcher's own environment, no marker is forwarded.
+func TestAssembleExecEnv_StopQuestionsAbsentByDefault(t *testing.T) {
+	clearAttendedEnv(t)
+	writeFleetConfig(t, `{"planning": {"attended": false}}`)
+
+	if got := stopQuestionsTokens(assembleExecEnv("claude", builtinSecretEnvSet())); len(got) != 0 {
+		t.Errorf("an unset CENCI_STOP_QUESTIONS forwarded %v, want nothing", got)
+	}
+}
+
+// TestAssembleEnv_CreateTimeNeverCarriesStopQuestions: the marker is a
+// per-exec forward only. A container-lifetime create-time env that baked it in
+// would pin pane mode into every later exec of that container.
+func TestAssembleEnv_CreateTimeNeverCarriesStopQuestions(t *testing.T) {
+	writeFleetConfig(t, `{"planning": {"attended": false}}`)
+	t.Setenv("CENCI_ATTENDED", "0")
+	t.Setenv("CENCI_STOP_QUESTIONS", "pane")
+
+	for _, agent := range []string{"claude", "codex", "opencode"} {
+		create := (&Engine{}).assembleEnv(agent, Scope{WorkspaceScope: "s"}, Options{Agent: agent}, false, DefaultSandboxPlugins())
+		if joined := strings.Join(create, " "); strings.Contains(joined, "CENCI_STOP_QUESTIONS") {
+			t.Errorf("assembleEnv(%q) mentions CENCI_STOP_QUESTIONS, want no create-time forward; got: %v", agent, create)
+		}
+	}
+}
+
+// TestForwardNameValidation_RejectsStopQuestionsMarker: the marker is
+// launcher-owned (the CENCI_ reserved prefix), so a user sandboxEnv.forward
+// entry can neither forward nor spoof it.
+func TestForwardNameValidation_RejectsStopQuestionsMarker(t *testing.T) {
+	err := validateForwardName("CENCI_STOP_QUESTIONS")
+	if err == nil {
+		t.Fatal("validateForwardName(CENCI_STOP_QUESTIONS) = nil, want a reserved-for-the-launcher error")
+	}
+	if !strings.Contains(err.Error(), "reserved for the launcher") {
+		t.Errorf("error = %q, want it to say the name is reserved for the launcher", err)
 	}
 }

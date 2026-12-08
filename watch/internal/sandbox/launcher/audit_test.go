@@ -1640,6 +1640,60 @@ func TestAudit_ReportsAttendedOriginMarker(t *testing.T) {
 	}
 }
 
+// TestAudit_ReportsStopQuestionsMarkerOnlyWhenForwarded covers #1630: the
+// pane-mode marker changes where a dispatched session asks its stop question,
+// so Audit lists it by name as a non-secret posture forward when this launch
+// would forward it, and omits it otherwise (a posture report names only what
+// would actually be forwarded).
+func TestAudit_ReportsStopQuestionsMarkerOnlyWhenForwarded(t *testing.T) {
+	for name, tc := range map[string]struct {
+		attended, stopQuestions string
+		wantListed              bool
+	}{
+		"pane beside the 0 pin":     {"0", "pane", true},
+		"unset":                     {"0", "", false},
+		"ticket":                    {"0", "ticket", false},
+		"pane beside attended 1":    {"1", "pane", false},
+		"near-miss value PANE":      {"0", "PANE", false},
+		"near-miss value with pad":  {"0", "pane ", false},
+		"pane without attended pin": {"", "pane", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo := newAuditTestRepo(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Chdir(repo)
+			setAllSecretHostKeys(t, func(string) string { return "" })
+			writeFleetConfig(t, `{"planning":{"attended":false}}`)
+			clearAttendedEnv(t)
+			if tc.attended != "" {
+				t.Setenv("CENCI_ATTENDED", tc.attended)
+			}
+			if tc.stopQuestions != "" {
+				t.Setenv("CENCI_STOP_QUESTIONS", tc.stopQuestions)
+			}
+
+			posture, err := auditEngine().Audit(Options{Agent: "claude"})
+			if err != nil {
+				t.Fatalf("Audit: %v", err)
+			}
+			var marker *ForwardedEnvVar
+			for i, f := range posture.ForwardedEnv {
+				if f.Name == "CENCI_STOP_QUESTIONS" {
+					marker = &posture.ForwardedEnv[i]
+				}
+			}
+			switch {
+			case tc.wantListed && marker == nil:
+				t.Fatalf("forwardedEnv lacks CENCI_STOP_QUESTIONS: %+v", posture.ForwardedEnv)
+			case tc.wantListed && marker.Secret:
+				t.Errorf("forwardedEnv CENCI_STOP_QUESTIONS Secret = true, want false")
+			case !tc.wantListed && marker != nil:
+				t.Errorf("forwardedEnv lists CENCI_STOP_QUESTIONS although this launch would not forward it: %+v", posture.ForwardedEnv)
+			}
+		})
+	}
+}
+
 // TestAudit_MalformedForwardConfig_HardErrorBeforeAnyRuntimeCall: Audit fails
 // closed on a malformed sandboxEnv.forward with a plain error, and (the engine
 // has a resolved runtime) makes no ps/inspect call before failing.

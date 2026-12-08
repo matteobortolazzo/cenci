@@ -69,6 +69,47 @@ type RepoConfig struct {
 	// marshaled.
 	ConcurrencyCapRaw json.RawMessage `json:"concurrencyCap,omitempty"`
 	ConcurrencyCap    *int            `json:"-"`
+
+	// StopQuestionsRaw is the raw `stopQuestions` value (#1630), kept verbatim
+	// for the same reasons as ConcurrencyCapRaw: enroll and the config toggles
+	// round-trip it unchanged, and an explicit null reaches the validator.
+	// StopQuestions is the validated form LoadConfig fills from it: "ticket"
+	// (absent, null or "ticket", today's behavior) or "pane" (a dispatched
+	// Claude session asks its stop question in its own pane). It is never
+	// marshaled. A RepoConfig built without LoadConfig leaves it "", and the only
+	// consumer (applyDispatch) treats exactly "pane" as pane mode, so such a
+	// value means ticket.
+	StopQuestionsRaw json.RawMessage `json:"stopQuestions,omitempty"`
+	StopQuestions    string          `json:"-"`
+}
+
+// The closed set of dispatch.repos[].stopQuestions values (#1630).
+const (
+	stopQuestionsTicket = "ticket"
+	stopQuestionsPane   = run.StopQuestionsPaneValue
+)
+
+// parseStopQuestions validates dispatch.repos[].stopQuestions (#1630): an
+// absent key or a JSON null resolves to "ticket"; a JSON string that is exactly
+// "ticket" or "pane" is kept; anything else (any other string, the empty
+// string, a differently cased or padded spelling, a number, a boolean, an
+// object or an array) is an error rather than a silent default, so a typo can
+// never quietly opt a repo in or out of pane questions. The error starts
+// mid-sentence so the caller can prefix it with the config path and repo.
+func parseStopQuestions(raw json.RawMessage) (string, error) {
+	const form = `must be "` + stopQuestionsTicket + `" or "` + stopQuestionsPane + `"`
+	if len(raw) == 0 || isJSONNull(raw) {
+		return stopQuestionsTicket, nil
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err != nil {
+		return "", fmt.Errorf("%s: %w", form, err)
+	}
+	switch text {
+	case stopQuestionsTicket, stopQuestionsPane:
+		return text, nil
+	}
+	return "", fmt.Errorf("%s, got the string %q", form, text)
 }
 
 // Config is the resolved dispatch policy: built-in defaults with a config.json
@@ -318,6 +359,13 @@ func LoadConfig(path string) (Config, error) {
 				return cfg, fmt.Errorf("config %s: dispatch.repos[%d] (%s): %w", path, i, rc.Repo, err)
 			}
 			rc.ConcurrencyCap = repoCap
+			// The repo's question channel (#1630): a closed set, checked here so an
+			// invalid value skips the pass instead of silently meaning ticket.
+			stopQuestions, err := parseStopQuestions(rc.StopQuestionsRaw)
+			if err != nil {
+				return cfg, fmt.Errorf("config %s: dispatch.repos[%d] (%s).stopQuestions %w", path, i, rc.Repo, err)
+			}
+			rc.StopQuestions = stopQuestions
 		}
 		cfg = mergeConfig(cfg, *f.Dispatch)
 		if headroom != nil {
