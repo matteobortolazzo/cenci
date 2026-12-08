@@ -559,7 +559,7 @@ LOOP_TURN_OFF_ROW='| Lean refinement for one repo | Set `refinement.autonomy` to
 LOOP_DETAILS_ROW='| Lean refinement as the refine skill executes it | [Refine skill](../flow/skills/refine/SKILL.md) |'
 
 # Root AGENTS.md doc index.
-ROOT_AGENTS_SIX_SWITCHES='the user-facing guide to independent autonomy controls (lean planning, `dispatch.planRefined`, the `automerge` policy block, `automerge.enabled`, `planning.attended`, `refinement.autonomy`, `refinement.confirmBeforeApply`, `refinement.automerge`)'
+ROOT_AGENTS_SIX_SWITCHES='the user-facing guide to independent autonomy controls (lean planning, `dispatch.planRefined`, the `automerge` policy block, `automerge.enabled`, `planning.attended`, `refinement.autonomy`, `refinement.confirmBeforeApply`, `refinement.automerge`, `dispatch.repos[].stopQuestions`)'
 OLD_ROOT_AGENTS_FIVE_SWITCHES='the user-facing guide to the five opt-in autonomy switches'
 
 # jq_apply <program> <config-json> [jq args...] — run a program over a config;

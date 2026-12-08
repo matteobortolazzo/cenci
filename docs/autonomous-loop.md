@@ -84,6 +84,7 @@ their own opt-ins.
 | `automerge` policy block | repo `.cenci/config.json` (committed) | absent = deny | Nothing on its own — it *defines* the risk envelope automerge is allowed to act inside. |
 | `automerge.enabled: true` | `~/.config/cenci/config.json` | `false` | The **merge gate**. `cenci babysit` merges the PR itself once every condition holds. |
 | `planning.attended: true` | `~/.config/cenci/config.json` | `false` | The **override on lean planning, per machine**, for when a human is at the keyboard right now and could just answer a clarifying question. `cenci dispatch` stops picking lean repos up for unattended planning here, and a planning session you launch yourself in a `"lean"` repo plans *interactively* — it asks you instead of posting the question to the ticket, and stops for plan review instead of self-approving. |
+| `dispatch.repos[].stopQuestions: "pane"` | `~/.config/cenci/config.json` | `"ticket"` | Answer a lean planning stop question in the session's own tmux pane instead of waiting for the next dispatch pass. A dispatched Claude planning session asks the question in its own pane and finishes the plan in the same session, instead of stopping on the ticket as `Input Needed`. It narrows no autonomy and grants none: see [Pane questions](#pane-questions). |
 | `refinement.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | Reduces refinement questions using grounded decisions. Unresolved consequential questions still block applying the proposal. |
 | `refinement.confirmBeforeApply` | repo `.cenci/config.json` (committed) | `false` | Set `true` to restore a final proposal review. Missing or `false` applies after questions and validation; an invalid value requires review and prints a notice. |
 | `refinement.automerge` | repo `.cenci/config.json` (committed) | `"off"` | Set `"eligible"` to allow refinement to grant `automerge:ok` to individually eligible tickets. Missing or invalid values withhold the grant. |
@@ -194,7 +195,9 @@ Two off-ramps exist and both are normal:
   changes its literal text, or when no option can be justified from the repo.
   It writes a draft plan, posts the question on the ticket, and stops
   — unless attended mode is on for this machine, in which case planning asks you directly instead
-  (see [The attended override](#the-attended-override)).
+  (see [The attended override](#the-attended-override)), or, for a repo with
+  `stopQuestions: "pane"`, asks in the dispatched session's own pane
+  (see [Pane questions](#pane-questions)).
   The posted question opens with a cenci banner telling you that replying on the ticket
   is what resumes the run. Answer on the ticket and dispatch resumes it on its next pass
   — no manual re-run. The stopped run's window stays open at its prompt until you close it
@@ -375,6 +378,62 @@ question nobody is there to answer.
 
 Nothing reads `~/.config/cenci/config.json` directly — the flag is only ever resolved
 through the `cenci` binary or the forwarded variable.
+
+#### Pane questions
+
+A dispatched lean session that hits a stop question normally posts it on the ticket and
+stops, and you answer on the ticket a dispatch pass later. If you would rather answer it
+where the session is running, opt the repo in on this machine:
+
+```jsonc
+// ~/.config/cenci/config.json — your machine's fleet config, not the repo's
+{
+  "dispatch": {
+    "repos": [
+      { "repo": "owner/name", "dir": "/path/to/checkout", "session": "cenci", "stopQuestions": "pane" }
+    ]
+  }
+}
+```
+
+`dispatch.repos[].stopQuestions` in `~/.config/cenci/config.json` takes `"pane"` or `"ticket"`.
+An absent key or `null` means `"ticket"`; any other value is a config error that skips the pass.
+For a `"pane"` repo, every Claude session `cenci dispatch` launches carries `CENCI_STOP_QUESTIONS=pane` beside `CENCI_ATTENDED=0`, and the sandbox launcher forwards it into the session. Codex launches never carry it.
+A session honors `pane` only beside that unattended pin (`CENCI_ATTENDED` exactly `0` and an origin other than `host-config`); without it the value is ignored with one line and the question goes to the ticket as usual.
+
+What a pane-mode session does with a stop question:
+
+1. It writes the same `awaiting-input` draft and posts the same question comment on the
+   ticket as the ticket path does, with one extra banner line: "This question is also open
+   in the run's terminal session. A reply here is used only if that session ends without
+   an answer." It does not apply `Input Needed` and it keeps `Working`.
+2. Then the session asks it with `AskUserQuestion` in its own tmux pane, records your answer as a `cenci-pane-answer` comment on the ticket, finishes the plan in the same session and continues to implementation, with no new dispatch pass.
+
+A plan with no stop question is unaffected: it still self-approves and proceeds exactly as lean planning does today.
+The plan is recorded `lean-resumed` or `lean-decided`, never `human`, and pane mode never makes the session attended.
+The `cenci-pane-answer` comment is an audit record carrying the questions and your chosen answers; it is never read as a reply.
+A reply posted on the ticket while the session waits is not applied: the pane answer wins, and the audit comment says so.
+The session re-checks that its draft is still the one the ticket is waiting on before it posts the audit comment, and the audit comment itself says that if the session stops before it finalizes the plan, the answer may already be recorded in the ticket body's `### Decisions` but no plan uses it, so it must be repeated on the ticket.
+A sizing question in the pane offers the same replies as on the ticket: `Proceed as a single PR` and `Stop` for an ordinary soft gate, `Accept corrected L — keep the original scope` and `Stop` for an eligible original-M correction, and never a refine option. A genuine hard stop asks nothing in the pane: its parked notice goes on the ticket and sets `Input Needed`, exactly as without pane mode.
+A pane answer cannot accept a corrected L estimate: choosing the accept or stop option of a sizing question, or typing any other answer to it, a request to refine included, posts the audit comment (best effort, like every audit comment), restores `Input Needed` and stops with the recovery packet, so acceptance still needs a verified answer on the ticket and refinement is a `/cenci:refine <target>` you run yourself. Only an ordinary within-bound soft gate's `Proceed as a single PR` continues.
+The ticket, the plan and the planner record only the identifier-level part of a free-text answer: file contents, configuration or environment values, credentials, tokens and raw command output are dropped before anything is posted, written or handed to the planner, and a value-shaped token such as a `key=value` pair, a hex or base64-looking string or a URL carrying credentials is dropped whole, never paraphrased. The raw answer is handed to no writer and no planner, and for the rest of the session, implementation and the pull request included, it is never quoted, summarized or passed on to a subagent, commit message, pull request or comment; only the plan's filtered form is used.
+Each answer the session adds to the ticket body's `### Decisions` ends with `(answered in the run's terminal session)`, so it is never mistaken for an answer that passed the ticket path's author-association and write-permission checks.
+A failed audit comment does not stop the run; the answer is kept in the plan's `## Q&A from Planning` and the PR body names the failure.
+
+If the session ends before you answer, the question is still on the ticket: dispatch restores `Input Needed` and resumes the run from your reply there, exactly as it does without pane mode.
+The same holds when the session stops after you answered in the pane but before it finalized the plan (a failed check or write): before it finalized the plan, no plan uses that pane answer, and its filtered form may already be recorded in the ticket body's `### Decisions`, so repeat the answer as a reply on the ticket; the `cenci-pane-answer` comment is never read as that reply, and the stop report says so.
+When a later round of questions stops the session, the stop report also says an earlier round's filtered answers may already be recorded in `### Decisions`.
+When you repeat an answer, check `### Decisions`: a retry inside the same session appends an identical entry, which is skipped, but a reply on the ticket with a different answer to the same question may add a second entry beside the pane-sourced one (marked `(answered in the run's terminal session)`). Edit `### Decisions` if the recorded entries are not the answer you mean. The marker is a human-readable provenance note only: nothing downstream treats a marked entry differently from any other.
+If the session's `plan` authorization call fails after the plan is written, no authorization is recorded and the reconciler does not recover it: dispatch holds the plan (`plan authorization unrecorded`) until you re-run `/cenci:implement <ticket>` attended or approve it with `cenci dispatch approve <ticket>`, and the stop report says so.
+If the session finalizes the plan but its `Planned` label call then fails, it stops with `Working` still applied and the plan finalized and authorized; the reconciler heals the label, so nothing needs repeating.
+
+A waiting pane question counts as a session that needs input, so at the default `dispatch.needInputThreshold` of `1` every new pickup skips with `need-input pause`; raising `dispatch.needInputThreshold` lets pickups continue while it waits.
+The waiting session also keeps its concurrency slot until it is answered or closed, so a pickup beyond `dispatch.concurrencyCap` still skips with `concurrency cap reached`: it keeps `Working` and carries no `Input Needed`, so the next-pass slot release for a worker whose run is over does not apply to it until a stop restores `Input Needed`.
+There is no timeout: an unanswered pane question waits until it is answered or its window is closed with `cenci close <ticket>`.
+
+**Trust boundary.** Anyone who can type into this machine's tmux pane answers the question, whatever the stop class, security-sensitive questions included. While the session is alive, nothing posted on GitHub can answer it.
+
+Pane mode covers Phase 1 planning stop questions only: Phase 9 rebase-conflict questions, review-stage stops and sessions `cenci babysit` launches keep their existing paths.
 
 ### 2. Let dispatch start planning sessions
 
@@ -697,6 +756,11 @@ the gate cannot consume (anything above `L`, or one given only as ticket text), 
 says the size exception recorded in `### Decisions` has no effect, because work beyond the L
 bound is split, never one ticket, or because only an answer to the sizing question can accept
 a corrected L, and names the action to take instead. No ticket reply routes a resumed implement run into Same-session sizing recovery or any refine procedure, whatever `refinement.autonomy` says. That setting governs only the refine skill's question policy.
+In a repo with pane questions on, the soft-gate and corrected-L sizing questions are asked in
+the pane instead (see [Pane questions](#pane-questions)), while a genuine hard stop still posts
+its parked notice on the ticket and sets `Input Needed`.
+
+**A pane question waits for you.** In a repo with `dispatch.repos[].stopQuestions: "pane"`, a dispatched lean planning session that hits a stop question does not stop on the ticket: it asks in its own tmux pane and waits there, with no timeout. The waiting window pauses new pickups at the default `dispatch.needInputThreshold` of `1` and holds its concurrency slot, and the machine does not move on until you answer, close the window with `cenci close <ticket>`, or raise the threshold. Nothing is lost if the session dies first: the question is already on the ticket, so dispatch restores `Input Needed` and the run resumes from a reply there. An answer you gave in the pane that the session stopped before finalizing is not applied to any plan (its filtered form may already be recorded in the ticket body's `### Decisions`), and must be repeated as a reply on the ticket; the audit comment is never read as that reply. Pane mode still counts as unattended, so it keeps every refusal above: a held plan is not released from the pane, and a pane answer is never recorded as `human`. See [Pane questions](#pane-questions).
 
 **Dispatch won't launch into a session that isn't there.** Before any capacity is
 handed out, each repo's configured `repos[].session` is checked once per pass. A repo
@@ -903,6 +967,7 @@ On the host run `cenci autonomy setup` and select `off` to pause pickup, repair 
 | Autonomous planning, everywhere | `cenci dispatch plan-refined off` | Next pass |
 | Autonomous planning for one repo | Push `planning.autonomy` off `"lean"` to the default branch | Next pass whose fetch confirms the remote default-branch tip |
 | Autonomous planning on this machine only, while a human is around | `cenci planning attended on` | Next dispatch pass; and the next planning session you launch |
+| Pane questions for one repo | Remove `dispatch.repos[].stopQuestions` or set it to `"ticket"` | Next dispatch pass; a session already waiting keeps waiting |
 | Lean refinement for one repo | Set `refinement.autonomy` to anything other than `"lean"` | Next `/cenci:refine` |
 | Applying refinement without final review | Set `refinement.confirmBeforeApply: true` | Next `/cenci:refine` |
 | New refinement automerge grants | Set `refinement.automerge: "off"` | Next `/cenci:refine`; existing grants remain until re-refined or removed |

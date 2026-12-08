@@ -481,6 +481,92 @@ if require_repo_doc LOOP_DOC "${LOOP_REL}"; then
   assert_absent_paired_ws "${LOOP_DOC}" "${LOOP_NOT_A_SWITCH_MARKER}" \
     'The **inverse of switch 2, per machine**: suppresses unattended planning pickups/re-plans for lean repos on this machine specifically' \
     "docs/autonomous-loop.md switch-table row 5 must no longer describe the flag as dispatch-only"
+
+  # #1631 (P10, P25, P26 doc wording): pane-mode stop questions. Every
+  # assertion below is scoped to the owning section's extracted body --
+  # `pane`, `ticket` and `cenci close` recur elsewhere in the page, so a
+  # whole-file match would pass vacuously.
+  LOOP_PANE_HEADING='#### Pane questions'
+  LOOP_PANE_ROW_MARKER='| `dispatch.repos[].stopQuestions: "pane"` | `~/.config/cenci/config.json` | `"ticket"` |'
+  LOOP_PANE_KEY_MARKER='`dispatch.repos[].stopQuestions` in `~/.config/cenci/config.json` takes `"pane"` or `"ticket"`'
+  LOOP_PANE_ENV_MARKER='carries `CENCI_STOP_QUESTIONS=pane` beside `CENCI_ATTENDED=0`'
+  LOOP_PANE_ABSENT_MARKER='An absent key or `null` means `"ticket"`; any other value is a config error that skips the pass'
+  LOOP_PANE_FLOW_MARKER='the session asks it with `AskUserQuestion` in its own tmux pane, records your answer as a `cenci-pane-answer` comment on the ticket, finishes the plan in the same session and continues to implementation'
+  LOOP_PANE_PROVENANCE_MARKER='The plan is recorded `lean-resumed` or `lean-decided`, never `human`, and pane mode never makes the session attended'
+  LOOP_PANE_TICKET_REPLY_MARKER='A reply posted on the ticket while the session waits is not applied: the pane answer wins, and the audit comment says so'
+  LOOP_PANE_FALLBACK_MARKER='If the session ends before you answer, the question is still on the ticket: dispatch restores `Input Needed` and resumes the run from your reply there, exactly as it does without pane mode'
+  LOOP_PANE_PAUSE_MARKER='A waiting pane question counts as a session that needs input, so at the default `dispatch.needInputThreshold` of `1` every new pickup skips with `need-input pause`'
+  LOOP_PANE_SLOT_MARKER='The waiting session also keeps its concurrency slot until it is answered or closed'
+  LOOP_PANE_TRUST_MARKER='**Trust boundary.** Anyone who can type into this machine'"'"'s tmux pane answers the question, whatever the stop class, security-sensitive questions included'
+  LOOP_PANE_NOTIMEOUT_MARKER='There is no timeout: an unanswered pane question waits until it is answered or its window is closed with `cenci close <ticket>`'
+  LOOP_PANE_THRESHOLD_MARKER='raising `dispatch.needInputThreshold` lets pickups continue while it waits'
+  LOOP_PANE_SCOPE_MARKER='Pane mode covers Phase 1 planning stop questions only: Phase 9 rebase-conflict questions, review-stage stops and sessions `cenci babysit` launches keep their existing paths'
+  LOOP_PANE_SIZE_MARKER='A pane answer cannot accept a corrected L estimate'
+  LOOP_PANE_SIZE_OPTIONS_MARKER='A sizing question in the pane offers the same replies as on the ticket: `Proceed as a single PR` and `Stop` for an ordinary soft gate, `Accept corrected L — keep the original scope` and `Stop` for an eligible original-M correction, and never a refine option. A genuine hard stop asks nothing in the pane: its parked notice goes on the ticket and sets `Input Needed`'
+  LOOP_PANE_SIZE_RETIRED='"Proceed as a single PR anyway" continues'
+  LOOP_PANE_STILLSTOPS_MARKER='**A pane question waits for you.**'
+  LOOP_PANE_TURNOFF_MARKER='| Pane questions for one repo | Remove `dispatch.repos[].stopQuestions` or set it to `"ticket"` | Next dispatch pass; a session already waiting keeps waiting |'
+
+  assert_contains "${LOOP_DOC}" "${LOOP_PANE_HEADING}" \
+    "docs/autonomous-loop.md must add the ${LOOP_PANE_HEADING} subsection beside the attended override"
+  assert_contains_ws "${LOOP_DOC}" "${LOOP_PANE_ROW_MARKER}" \
+    "docs/autonomous-loop.md controls table must add the dispatch.repos[].stopQuestions row"
+  LOOP_PANE_SECTION="$(extract_heading_block "${LOOP_DOC}" "${LOOP_PANE_HEADING}")"
+  if [[ -z "${LOOP_PANE_SECTION}" ]]; then
+    fail "docs/autonomous-loop.md: could not locate the '${LOOP_PANE_HEADING}' subsection"
+  else
+    L="docs/autonomous-loop.md (${LOOP_PANE_HEADING})"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_KEY_MARKER}" "${L} must name the key and both values"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_ENV_MARKER}" "${L} must name the launch variable"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_ABSENT_MARKER}" "${L} must state the absent and invalid value behavior"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_FLOW_MARKER}" "${L} must describe the ask, audit comment and same-session finish"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_PROVENANCE_MARKER}" "${L} must state the plan is never recorded human and the session is never attended"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_TICKET_REPLY_MARKER}" "${L} must state a ticket reply is not applied while the session waits"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_FALLBACK_MARKER}" "${L} must state the ticket fallback once the session ends"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_PAUSE_MARKER}" "${L} must state the need-input pause"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_SLOT_MARKER}" "${L} must state the waiting session keeps its slot"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_TRUST_MARKER}" "${L} must state the trust boundary"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_NOTIMEOUT_MARKER}" "${L} must state there is no timeout and name cenci close"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_THRESHOLD_MARKER}" "${L} must name dispatch.needInputThreshold as a way to keep pickups flowing"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_SCOPE_MARKER}" "${L} must scope pane mode to Phase 1 planning stop questions"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_SIZE_MARKER}" "${L} must state a pane answer cannot accept a corrected L estimate"
+    assert_contains_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_SIZE_OPTIONS_MARKER}" "${L} must state the pane sizing options match the lean ticket options and a hard stop stays on the ticket"
+    assert_contains_ws "${LOOP_PANE_SECTION}" 'Only an ordinary within-bound soft gate'"'"'s `Proceed as a single PR` continues' "${L} must name the one continuing sizing answer by its lean label"
+    assert_absent_paired_ws "${LOOP_PANE_SECTION}" "${LOOP_PANE_SIZE_MARKER}" "${LOOP_PANE_SIZE_RETIRED}" "${L} must not name the retired \"Proceed as a single PR anyway\" sizing answer"
+  fi
+
+  LOOP_STILL_STOPS_SECTION="$(extract_h2_section "${LOOP_DOC}" '## What still stops the machine')"
+  if [[ -z "${LOOP_STILL_STOPS_SECTION}" ]]; then
+    fail "docs/autonomous-loop.md: could not locate the '## What still stops the machine' section"
+  else
+    assert_contains_ws "${LOOP_STILL_STOPS_SECTION}" "${LOOP_PANE_STILLSTOPS_MARKER}" \
+      "docs/autonomous-loop.md What still stops the machine must add the pane-question paragraph"
+  fi
+
+  LOOP_TURN_OFF_SECTION="$(extract_h2_section "${LOOP_DOC}" '## Turning it off')"
+  if [[ -z "${LOOP_TURN_OFF_SECTION}" ]]; then
+    fail "docs/autonomous-loop.md: could not locate the '## Turning it off' section"
+  else
+    assert_contains_ws "${LOOP_TURN_OFF_SECTION}" "${LOOP_PANE_TURNOFF_MARKER}" \
+      "docs/autonomous-loop.md Turning it off must add the pane-questions row"
+  fi
+
+  # Non-vacuity: the extractor must fail loudly on a doc without the heading.
+  LOOP_PANE_BROKEN="${LOOP_DOC//${LOOP_PANE_HEADING}/#### Renamed heading}"
+  if [[ -n "$(extract_heading_block "${LOOP_PANE_BROKEN}" "${LOOP_PANE_HEADING}")" ]]; then
+    fail "docs/autonomous-loop.md: pane-section extractor still matched after the heading was removed (non-vacuity self-test)"
+  fi
+fi
+
+# =====================================================================
+# AGENTS.md (repo root) -- #1631: the autonomous-loop trigger names the
+# pane-mode key, or the reading trigger would be inaccurate.
+# =====================================================================
+
+ROOT_AGENTS_PANE_MARKER='`dispatch.repos[].stopQuestions`'
+if require_repo_doc ROOT_AGENTS "AGENTS.md"; then
+  assert_contains_ws "${ROOT_AGENTS}" "${ROOT_AGENTS_PANE_MARKER}" \
+    "root AGENTS.md docs/autonomous-loop.md trigger must name dispatch.repos[].stopQuestions"
 fi
 
 echo "attended-autonomy-contract.test.sh: failures=${failures}"
