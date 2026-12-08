@@ -180,6 +180,25 @@ func transition(from Stage, command string, approve bool) (Stage, bool, error) {
 	return target, false, nil
 }
 
+// StageAtOrAfter reports whether stage sits at or after minimum in the
+// pipeline's total order (#1639), for callers outside this package that must
+// ask "is this run past X?" without re-implementing stage-order knowledge. The
+// second return value is false when either argument is not registered in
+// stageOrder, and the first is then false too: default-deny (watch/docs/
+// go-gotchas.md #598, watch/docs/error-handling.md #628), so an unrecognized
+// stage never answers "at or after" and a caller can tell it apart from "before".
+func StageAtOrAfter(stage, minimum Stage) (atOrAfter, known bool) {
+	rank, ok := stageRank(stage)
+	if !ok {
+		return false, false
+	}
+	minRank, ok := stageRank(minimum)
+	if !ok {
+		return false, false
+	}
+	return rank >= minRank, true
+}
+
 // IsKnownStage reports whether stage is registered in the pipeline's total
 // stage order. It is the exported validity check for callers outside this
 // package (internal/dispatch's stage probe, #732) so stage-order knowledge

@@ -67,6 +67,31 @@ func TestStageRank_UnknownStage_NotOk(t *testing.T) {
 	}
 }
 
+// TestStageAtOrAfter locks in the exported ordering comparison (#1639): known
+// stages compare through stageOrder, and an unregistered stage on either side
+// reports known = false (never a silent "before"/"at or after" answer).
+func TestStageAtOrAfter(t *testing.T) {
+	cases := []struct {
+		stage, minimum    Stage
+		wantAt, wantKnown bool
+	}{
+		{StagePlanApproved, StageExecuted, false, true},
+		{StageExecuted, StageExecuted, true, true},
+		{StageReviewed, StageExecuted, true, true},
+		{StageFinalized, StageExecuted, true, true},
+		{StageNew, StageExecuted, false, true},
+		{Stage("bogus"), StageExecuted, false, false},
+		{Stage(""), StageExecuted, false, false},
+		{StageReviewed, Stage("bogus"), false, false},
+	}
+	for _, c := range cases {
+		at, known := StageAtOrAfter(c.stage, c.minimum)
+		if at != c.wantAt || known != c.wantKnown {
+			t.Errorf("StageAtOrAfter(%q, %q) = (%v, %v), want (%v, %v)", c.stage, c.minimum, at, known, c.wantAt, c.wantKnown)
+		}
+	}
+}
+
 // TestIsKnownStage locks in IsKnownStage's contract (ticket #732): every
 // member of stageOrder must report true, and any unrecognized value --
 // including the empty string and a wrong-case near-match of a real stage --

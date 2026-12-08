@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -1949,6 +1950,152 @@ func TestReconcilePlanHeal_InputNeeded_GuardsDeferAndStayEscalated(t *testing.T)
 			} else {
 				requireObservation(t, res, c.seed)
 			}
+		})
+	}
+}
+
+// -- heal B is stage-aware (#1639) ---------------------------------------------
+//
+// An unattended review- or finalize-stage stop leaves exactly heal B's shape:
+// Input Needed, a plan still reading status: planned, a stopped window and no
+// PR. Its recorded pipeline stage is past planning, so the heal must not strip
+// the escalation (and re-queue the ticket into the same stop).
+
+// planHealStageInputs is heal B's happy path with the ticket's pipeline-stage
+// probe set and a stopped (dead) window, the shape an unattended stop leaves.
+func planHealStageInputs(probe StageProbe, stage pipeline.Stage, labels ...string) ReconcileInputs {
+	in := planHealInputNeededInputs(labels...)
+	in.Tickets[0].StageProbe = probe
+	in.Tickets[0].Stage = string(stage)
+	in.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{{WindowName: "42-x", Status: "stopped"}}}
+	return in
+}
+
+// requireInputNeededKept asserts the ticket stays escalated and untouched: no
+// Recovery at all (so none can remove Input Needed), never in Failed.
+func requireInputNeededKept(t *testing.T, res ReconcileResult) {
+	t.Helper()
+	if len(res.Recoveries) != 0 {
+		t.Fatalf("Input Needed must be kept, got recoveries %+v", res.Recoveries)
+	}
+	if !hasEscalated(res, "o/r", 42) {
+		t.Error("the ticket must stay in Escalated")
+	}
+	if hasFailed(res, "o/r", 42) {
+		t.Error("an escalated ticket must never leak into Failed")
+	}
+}
+
+// TestReconcilePlanHeal_InputNeededPastExecuted_NoHeal covers the #1639 AC: an
+// Input Needed ticket whose plan reads planned, with a dead window, no PR and
+// grace elapsed, is NOT healed when its recorded stage is executed or later
+// (the unattended review/finalize stop), and keeps Input Needed.
+func TestReconcilePlanHeal_InputNeededPastExecuted_NoHeal(t *testing.T) {
+	for _, stage := range []pipeline.Stage{pipeline.StageExecuted, pipeline.StageReviewed, pipeline.StageFinalized} {
+		t.Run(string(stage), func(t *testing.T) {
+			res := Reconcile(planHealStageInputs(StageProbePresent, stage, "Refined", "Input Needed"))
+
+			requireInputNeededKept(t, res)
+		})
+	}
+}
+
+// TestReconcilePlanHeal_InputNeededBeforeExecutedOrNoStage_StillHeals is the
+// #926 regression guard: a planning-stage stage, or no pipeline run recorded at
+// all, heals exactly as before.
+func TestReconcilePlanHeal_InputNeededBeforeExecutedOrNoStage_StillHeals(t *testing.T) {
+	cases := []struct {
+		name  string
+		probe StageProbe
+		stage pipeline.Stage
+	}{
+		{"probe absent", StageProbeAbsent, ""},
+		{"prepared", StageProbePresent, pipeline.StagePrepared},
+		{"waiting_for_input", StageProbePresent, pipeline.StageWaitingForInput},
+		{"waiting_for_plan_approval", StageProbePresent, pipeline.StageWaitingForPlanApproval},
+		{"plan_approved", StageProbePresent, pipeline.StagePlanApproved},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := Reconcile(planHealStageInputs(c.probe, c.stage, "Refined", "Input Needed"))
+
+			requirePlanHealRecovery(t, res, []string{labelWorking, labelInputNeeded}, "plan heal (Input Needed):")
+			if !hasEscalated(res, "o/r", 42) {
+				t.Error("an Input Needed ticket must be appended to Escalated on every pass, including the pass the heal fires")
+			}
+		})
+	}
+}
+
+// TestReconcilePlanHeal_InputNeededStageProbeUnverified_DefersAndStaysEscalated
+// pins the fail-closed rule: a stage read that errored, carries a stage the
+// pipeline does not register, or is an unrecognized probe value never drives the
+// heal. The seeded observation is preserved (deferObservation), no Recovery.
+func TestReconcilePlanHeal_InputNeededStageProbeUnverified_DefersAndStaysEscalated(t *testing.T) {
+	cases := []struct {
+		name  string
+		probe StageProbe
+		stage pipeline.Stage
+	}{
+		{"probe error", StageProbeError, ""},
+		{"probe error with an unregistered stage", StageProbeError, pipeline.Stage("bogus")},
+		{"present with an unregistered stage", StageProbePresent, pipeline.Stage("bogus")},
+		{"unrecognized probe value", StageProbe("weird"), pipeline.StagePrepared},
+	}
+	elapsed := reconcileNow.Add(-10 * time.Minute)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := planHealStageInputs(c.probe, c.stage, "Refined", "Input Needed")
+			in.Observations = map[string]time.Time{planHealKey: elapsed}
+
+			res := Reconcile(in)
+
+			requireInputNeededKept(t, res)
+			requireObservation(t, res, elapsed)
+		})
+	}
+}
+
+// TestReconcilePlanHeal_InputNeededWorkingPastExecuted_StrayWorkingCleanedOnly
+// pins the chosen fall-through: with the heal skipped for a past-planning
+// ticket, a stray Working (both labels after a partial swap) is still cleaned
+// by the existing stray-Working cleanup under its own guards -- remove Working
+// only, never Input Needed.
+func TestReconcilePlanHeal_InputNeededWorkingPastExecuted_StrayWorkingCleanedOnly(t *testing.T) {
+	res := Reconcile(planHealStageInputs(StageProbePresent, pipeline.StageReviewed, "Refined", "Input Needed", "Working"))
+
+	rec := onlyRecovery(t, res)
+	if rec.Kind != RecoveryResumeInterrupted {
+		t.Errorf("kind = %q, want %q (the stray-Working cleanup)", rec.Kind, RecoveryResumeInterrupted)
+	}
+	if want := []string{labelWorking}; !slices.Equal(rec.RemoveLabels, want) {
+		t.Errorf("RemoveLabels = %v, want exactly %v (Input Needed must never be removed)", rec.RemoveLabels, want)
+	}
+	if len(rec.AddLabels) != 0 {
+		t.Errorf("AddLabels = %v, want none (a past-planning ticket must not be re-queued as Planned)", rec.AddLabels)
+	}
+	if strings.Contains(rec.Comment, planHealMarker) {
+		t.Errorf("the cleanup must not carry the plan-heal marker, got %q", rec.Comment)
+	}
+	if !hasEscalated(res, "o/r", 42) || hasFailed(res, "o/r", 42) {
+		t.Error("the ticket must stay Escalated and out of Failed")
+	}
+}
+
+// TestReconcilePlanHeal_InputNeededWorkingPastExecuted_CleanupKeepsItsGuards
+// shows the fall-through inherits the stray-Working cleanup's own guards: a live
+// window, an open PR and an unelapsed grace each leave the ticket untouched.
+func TestReconcilePlanHeal_InputNeededWorkingPastExecuted_CleanupKeepsItsGuards(t *testing.T) {
+	for _, c := range planHealGuardCases() {
+		if c.name == "inventory unreadable" || c.name == "inventory partial" {
+			continue // the stray-Working cleanup reads no plan inventory
+		}
+		t.Run(c.name, func(t *testing.T) {
+			in := planHealStageInputs(StageProbePresent, pipeline.StageReviewed, "Refined", "Input Needed", "Working")
+			c.mutate(&in)
+			in.Observations = map[string]time.Time{planHealKey: c.seed}
+
+			requireInputNeededKept(t, Reconcile(in))
 		})
 	}
 }

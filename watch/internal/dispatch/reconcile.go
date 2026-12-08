@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -301,7 +302,33 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 			// The guards mirror the stray-Working cleanup's: a live window or
 			// open PR drops the observation (plain continue); every blind or
 			// unverified signal defers it (deferObservation).
+			//
+			// Stage guard (#1639): the heal exists for a planning-stage race, so
+			// it never fires once the ticket's recorded pipeline stage is
+			// executed or later. An unattended review- or finalize-stage stop
+			// (flow's implement pipeline) leaves exactly this shape -- Input
+			// Needed, a plan still reading status: planned (deliberately no
+			// awaiting-input draft), a stopped window, no PR -- and the heal
+			// would strip the escalation and re-queue the ticket into the same
+			// stop. Such a ticket skips the heal and FALLS THROUGH to the
+			// stray-Working cleanup below instead of continuing, so a stray
+			// Working left by a partial label swap is still removed under that
+			// cleanup's own guards; neither path ever removes Input Needed or
+			// adds Planned. No recorded run (StageProbeAbsent) or an earlier
+			// stage is the #926 case and heals as before. A stage read that is
+			// not verified (StageProbeError, a stage the pipeline does not
+			// register, an unrecognized probe value) defers like every other
+			// blind signal here, never healing and never reading as "before".
+			healB := false
 			if p := planByTicket[key]; p != nil && p.Status == "planned" {
+				past, known := planHealPastPlanning(t)
+				if !known {
+					deferObservation(in.Observations, res.NextObservations, key)
+					continue
+				}
+				healB = !past
+			}
+			if healB {
 				if in.PlanInventories[t.Repo] != PlanInventoryVerified {
 					deferObservation(in.Observations, res.NextObservations, key)
 					continue
@@ -966,6 +993,24 @@ func nextOOMState(in ReconcileInputs, next map[string]time.Time, recreated map[s
 		}
 	}
 	return lastSeen, baselines
+}
+
+// planHealPastPlanning (#1639) reports whether t's recorded pipeline stage is
+// executed or later, the point past which plan heal B must not fire, and whether
+// that could be verified at all. known is false -- and the caller defers -- for a
+// StageProbeError, a probe value outside the closed set, and a present probe whose
+// stage the pipeline does not register (pipeline.StageAtOrAfter reports the
+// latter), so an unverified read never reads as "before executed". No recorded
+// pipeline run (StageProbeAbsent) is verified and not past planning.
+func planHealPastPlanning(t Ticket) (past, known bool) {
+	switch t.StageProbe {
+	case StageProbeAbsent:
+		return false, true
+	case StageProbePresent:
+		return pipeline.StageAtOrAfter(pipeline.Stage(t.Stage), pipeline.StageExecuted)
+	default:
+		return false, false
+	}
 }
 
 // hasLiveWindow reports whether the snapshot holds a window for this ticket that
