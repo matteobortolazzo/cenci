@@ -1144,6 +1144,55 @@ func TestDecideEscalatedCounterNeverTripsNeedInputPause(t *testing.T) {
 	assertDecisions(t, Decide(in), []wantDecision{{42, ActionDispatch, "dispatch", "claude"}})
 }
 
+// A pane-mode planning session (#1630) that waits on AskUserQuestion shows up
+// in the daemon snapshot as a `need-input` window, so it counts toward
+// Summary.NeedInput. At the shipped default dispatch.needInputThreshold of 1
+// that pauses every pickup fleet-wide until the question is answered, the
+// ticket is closed, or the threshold is raised.
+func TestDecidePaneSessionWaitingForInput_PausesEveryPickupAtTheDefaultThreshold(t *testing.T) {
+	if got := DefaultConfig().NeedInputThreshold; got != 1 {
+		t.Fatalf("DefaultConfig().NeedInputThreshold = %d, want 1: the pause-everything claim rests on it", got)
+	}
+	// The waiting pane session's window: ticket #42's planning session,
+	// reported by the daemon as need-input. It is not a Running session.
+	waiting := watch.WindowState{WindowName: "42-plan", Status: "need-input"}
+	build := func(snap *watch.StateSnapshot) Inputs {
+		in := baseInputs()
+		in.Config = DefaultConfig()
+		in.Tickets = []Ticket{
+			authorized(Ticket{Repo: "o/r", Number: 43, Labels: []string{"Planned"}, Assignees: []string{"octocat"}}),
+			authorized(Ticket{Repo: "o/r", Number: 44, Labels: []string{"Planned"}, Assignees: []string{"octocat"}}),
+		}
+		in.Plans = []Plan{
+			{Repo: "o/r", Path: ".plans/43-x.md", TicketID: 43, Status: "planned", Sha256: testPlanSha},
+			{Repo: "o/r", Path: ".plans/44-x.md", TicketID: 44, Status: "planned", Sha256: testPlanSha},
+		}
+		in.Snapshot = snap
+		return in
+	}
+
+	t.Run("a waiting session pauses both pickups", func(t *testing.T) {
+		assertDecisions(t, Decide(build(snapshot(0, 1, waiting))), []wantDecision{
+			{43, ActionSkip, "need-input pause", ""},
+			{44, ActionSkip, "need-input pause", ""},
+		})
+	})
+	t.Run("control: with no waiting session the same pickups dispatch", func(t *testing.T) {
+		assertDecisions(t, Decide(build(snapshot(0, 0))), []wantDecision{
+			{43, ActionDispatch, "dispatch", ""},
+			{44, ActionDispatch, "dispatch", ""},
+		})
+	})
+	t.Run("raising dispatch.needInputThreshold past the waiting count lifts the pause", func(t *testing.T) {
+		in := build(snapshot(0, 1, waiting))
+		in.Config.NeedInputThreshold = 2
+		assertDecisions(t, Decide(in), []wantDecision{
+			{43, ActionDispatch, "dispatch", ""},
+			{44, ActionDispatch, "dispatch", ""},
+		})
+	})
+}
+
 // -- #827: dispatch auto-resume of Input Needed tickets ----------------------
 
 // resumeInputs is the resume happy path (#827): one Input Needed ticket #42

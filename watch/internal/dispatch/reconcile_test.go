@@ -1042,6 +1042,140 @@ func TestReconcileDeadWorkingAwaitingInputPlan_PartialInventoryDefers(t *testing
 	}
 }
 
+// -- #1630: pane-mode stop questions ------------------------------------------
+//
+// A pane-mode dispatched planning session (stopQuestions: "pane") asks its
+// lean stop question in the pane. Watch never branches on pane mode: the
+// session is a Working+Refined ticket whose plan draft reads status:
+// awaiting-input, so the existing reconciler owns every recovery. These tests
+// pin that an unanswered pane question is never lost.
+
+// paneAwaitingInputInputs is a Working+Refined ticket #42 (no Planned label: it
+// is still mid-planning) with an awaiting-input draft, observed dead long
+// enough ago that grace has elapsed, with an empty snapshot and no launch
+// verdict. Each test sets the window / verdict shape it exercises.
+func paneAwaitingInputInputs() ReconcileInputs {
+	in := resumeAwaitingInputInputs()
+	in.Tickets[0].Labels = []string{labelWorking, labelRefined}
+	return in
+}
+
+// requirePaneRestore asserts the one recovery is the interrupted-resume restore
+// (+Input Needed, -Working, never Planned) and that the ticket is not failed.
+// Asserting the Kind is what proves the test reached the awaiting-input branch
+// rather than the ordinary +Planned retry or a deferral.
+func requirePaneRestore(t *testing.T, res ReconcileResult) Recovery {
+	t.Helper()
+	rec := onlyRecovery(t, res)
+	if rec.Kind != RecoveryResumeInterrupted {
+		t.Fatalf("kind = %q, want %q (the pane question must come back as Input Needed)", rec.Kind, RecoveryResumeInterrupted)
+	}
+	if !slices.Equal(rec.AddLabels, []string{labelInputNeeded}) {
+		t.Errorf("AddLabels = %v, want exactly [%s]", rec.AddLabels, labelInputNeeded)
+	}
+	if !slices.Equal(rec.RemoveLabels, []string{labelWorking}) {
+		t.Errorf("RemoveLabels = %v, want exactly [%s]", rec.RemoveLabels, labelWorking)
+	}
+	if containsStr(rec.AddLabels, labelPlanned) {
+		t.Errorf("AddLabels = %v, a pane draft must never be recovered as Planned", rec.AddLabels)
+	}
+	if !strings.Contains(rec.Comment, attemptMarker) {
+		t.Errorf("comment %q lacks the shared attempt marker, so the restore would not be budgeted", rec.Comment)
+	}
+	if hasFailed(res, "o/r", 42) {
+		t.Error("a restorable pane question must not be surfaced as Failed")
+	}
+	return rec
+}
+
+// Crash case: the session died (launch verdict dead, the window lingering with
+// the question on screen) with the draft still awaiting-input. The same input
+// is the P12 state "the session crashed after posting the cenci-pane-answer
+// audit comment but before finalizing the draft": the draft still reads
+// awaiting-input, so the reconciler restores Input Needed.
+func TestReconcilePaneAwaitingInput_CrashedSessionRestoresInputNeeded(t *testing.T) {
+	in := paneAwaitingInputInputs()
+	in.Tickets[0].Launch = testLaunch
+	in.LaunchVerdicts = map[string]LaunchVerdict{"o/r#42": LaunchVerdictDead}
+	in.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{{WindowName: "42-plan", Status: "need-input"}}}
+
+	rec := requirePaneRestore(t, Reconcile(in))
+
+	if !strings.Contains(rec.Detail, "42-plan") || !strings.Contains(rec.Detail, "need-input") {
+		t.Errorf("Detail = %q, want it to name the dead window and its last status", rec.Detail)
+	}
+}
+
+// Daemon-restart case: the daemon restarted, so the snapshot holds no window and
+// no launch verdict is recorded. The grace observation persisted across the
+// restart, so the first pass after it restores Input Needed.
+func TestReconcilePaneAwaitingInput_DaemonRestartWithEmptySnapshotRestoresInputNeeded(t *testing.T) {
+	in := paneAwaitingInputInputs()
+	in.Snapshot = &watch.StateSnapshot{}
+	in.Observations = map[string]time.Time{"o/r#42": reconcileNow.Add(-10 * time.Minute)}
+	if len(in.LaunchVerdicts) != 0 {
+		t.Fatalf("fixture must carry no launch verdict, got %v", in.LaunchVerdicts)
+	}
+
+	rec := requirePaneRestore(t, Reconcile(in))
+
+	if !strings.Contains(rec.Detail, "gone") {
+		t.Errorf("Detail = %q, want the window reported as gone", rec.Detail)
+	}
+}
+
+// The restore still waits out grace: a first sighting after a daemon restart
+// only records the observation (a session that is alive but not yet in the
+// snapshot gets one grace period before its question is restored).
+func TestReconcilePaneAwaitingInput_FirstSightingAfterRestartStartsGraceOnly(t *testing.T) {
+	in := paneAwaitingInputInputs()
+	in.Observations = nil
+
+	res := Reconcile(in)
+
+	if len(res.Recoveries) != 0 {
+		t.Fatalf("want no recovery on the first sighting, got %+v", res.Recoveries)
+	}
+	requireObservation(t, res, reconcileNow)
+}
+
+// Live case: a pane session waiting on its question is a live `Working` ticket,
+// so the reconciler leaves it alone and clears the failure observation.
+func TestReconcilePaneAwaitingInput_LiveSessionStaysWorking(t *testing.T) {
+	waiting := watch.WindowState{WindowName: "42-plan", Status: "need-input"}
+	tests := []struct {
+		name    string
+		verdict LaunchVerdict
+		windows []watch.WindowState
+	}{
+		{"window waiting for input, no launch record", LaunchVerdictNone, []watch.WindowState{waiting}},
+		{"window waiting for input, launch probe says live", LaunchVerdictLive, []watch.WindowState{waiting}},
+		{"sandboxed session, empty snapshot, launch probe says live", LaunchVerdictLive, nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := paneAwaitingInputInputs()
+			if tt.verdict != LaunchVerdictNone {
+				in.Tickets[0].Launch = testLaunch
+				in.LaunchVerdicts = map[string]LaunchVerdict{"o/r#42": tt.verdict}
+			}
+			in.Snapshot = &watch.StateSnapshot{Windows: tt.windows}
+
+			res := Reconcile(in)
+
+			if len(res.Recoveries) != 0 {
+				t.Fatalf("a live pane session must not be recovered, got %+v", res.Recoveries)
+			}
+			if hasFailed(res, "o/r", 42) {
+				t.Error("a live pane session must not be surfaced as Failed")
+			}
+			if ts, kept := res.NextObservations["o/r#42"]; kept {
+				t.Errorf("NextObservations[o/r#42] = %v, want the observation cleared for a live ticket", ts)
+			}
+		})
+	}
+}
+
 // -- #853: Working+Input Needed cleanup branch (crash-after-partial-label-
 // mutation) -------------------------------------------------------------
 //

@@ -966,6 +966,52 @@ func TestEnrollRepoFilterBytesSurviveConfigOperations(t *testing.T) {
 	}
 }
 
+// TestEnrollRepo_KeepsOtherReposStopQuestions covers #1630's write-back
+// round-trip: enrolling a second repo rewrites the dispatch block through
+// RepoConfig, and the first repo's `stopQuestions` bytes must survive it, while
+// a repo that never set the key gains none.
+func TestEnrollRepo_KeepsOtherReposStopQuestions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	writeFile(t, path, `{"dispatch":{"repos":[{"repo":"o/A","dir":"/a","session":"work","stopQuestions":"pane"},{"repo":"o/B","dir":"/b","session":"work"}]}}`)
+
+	if _, _, err := EnrollRepo(path, RepoIdentity{Repo: "o/C", Dir: t.TempDir()}, "work"); err != nil {
+		t.Fatalf("EnrollRepo: %v", err)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top struct {
+		Dispatch struct {
+			Repos []map[string]json.RawMessage `json:"repos"`
+		} `json:"dispatch"`
+	}
+	if err := json.Unmarshal(data, &top); err != nil {
+		t.Fatalf("decoding %s: %v\n%s", path, err, data)
+	}
+	got := map[string]string{}
+	for _, entry := range top.Dispatch.Repos {
+		var repo string
+		if err := json.Unmarshal(entry["repo"], &repo); err != nil {
+			t.Fatalf("decoding repo name: %v", err)
+		}
+		got[repo] = string(entry["stopQuestions"])
+	}
+	want := map[string]string{"o/A": `"pane"`, "o/B": "", "o/C": ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("stopQuestions bytes by repo after enrolling o/C = %v, want %v", got, want)
+	}
+
+	cfg, err := LoadConfig(path)
+	if err != nil {
+		t.Fatalf("LoadConfig after enroll: %v", err)
+	}
+	if got := cfg.Repos[0].StopQuestions; got != "pane" {
+		t.Errorf("o/A StopQuestions after enroll = %q, want pane", got)
+	}
+}
+
 func requireFileContains(t *testing.T, path, want string) {
 	t.Helper()
 	data, err := os.ReadFile(path)

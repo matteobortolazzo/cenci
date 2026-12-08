@@ -100,6 +100,45 @@ func TestResolve_RefusesAnUnattendedSessionWhateverTheOrigin(t *testing.T) {
 	}
 }
 
+// A pane-mode dispatched session (#1630: CENCI_ATTENDED=0 plus
+// CENCI_STOP_QUESTIONS=pane) answers its stop questions in the pane, but that
+// answer is not a human recording that review feedback was addressed: Resolve
+// refuses on the unattended pin and leaves the state byte-identical.
+func TestResolve_RefusesAPaneModeSession(t *testing.T) {
+	for _, origin := range []string{"", "pinned"} {
+		t.Run("origin "+origin, func(t *testing.T) {
+			e := newResolveEnv(t)
+			t.Setenv("CENCI_ATTENDED", "0")
+			t.Setenv("CENCI_ATTENDED_ORIGIN", origin)
+			t.Setenv("CENCI_STOP_QUESTIONS", "pane")
+			writeStateFile(t, e.path, resolveState(0))
+			before := readFileBytes(t, e.path)
+
+			err := Resolve("42", "discussion:11", e.dir, nil)
+
+			e.requireRefused(t, err, "CENCI_ATTENDED=0", before)
+		})
+	}
+}
+
+// Control for the test above: the refusal comes from the unattended pin, not
+// from the pane variable, so an attended session that merely inherits
+// CENCI_STOP_QUESTIONS=pane still resolves.
+func TestResolve_PaneVariableAloneDoesNotRefuseAnAttendedSession(t *testing.T) {
+	e := newResolveEnv(t)
+	t.Setenv("CENCI_ATTENDED", "1")
+	t.Setenv("CENCI_STOP_QUESTIONS", "pane")
+	writeStateFile(t, e.path, resolveState(0))
+
+	done := captureStdout(t)
+	err := Resolve("42", "discussion:11", e.dir, nil)
+	_ = done()
+
+	if err != nil {
+		t.Fatalf("Resolve with CENCI_ATTENDED=1 and CENCI_STOP_QUESTIONS=pane: %v", err)
+	}
+}
+
 func TestResolve_AttendedValueOtherThanZeroIsAllowed(t *testing.T) {
 	e := newResolveEnv(t)
 	t.Setenv("CENCI_ATTENDED", "1")

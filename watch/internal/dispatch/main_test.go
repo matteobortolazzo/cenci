@@ -106,6 +106,13 @@ func TestMain(m *testing.M) {
 	capacityInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, tmux.ErrNoServer }
 	capacityLimitsFn = limitsOfConfig
 	defaultFleetConfigPathFn = func() string { return filepath.Join(stateDir, "no-config.json") }
+	// #1630: the dry-run launch preview runs the real run.Run, over a run config
+	// that does not exist, so no dispatch test reads the developer's own run
+	// config. The #1630 preview tests exercise the real engine through it.
+	previewFn = func(o run.Opts, c run.Controller) error {
+		o.ConfigPath = filepath.Join(stateDir, "no-run-config.json")
+		return run.Run(o, c)
+	}
 
 	code := m.Run()
 	restoreCheckSettle()

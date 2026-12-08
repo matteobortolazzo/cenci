@@ -543,7 +543,9 @@ func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out 
 // Every decision that would spawn is admitted by the shared capacity ledger
 // (#1469) between Decide and the decision log: a refusal becomes a skip, a launch
 // that fails before any window exists gives its reservation back, and one that
-// may have created a window keeps it (capacity.go). A dry run admits nothing.
+// may have created a window keeps it (capacity.go). A dry run admits nothing; it
+// prints the decisions and then, for each launching decision, the spawn command
+// run.Run's own dry run shows for the same run.Opts (#1630), spawning nothing.
 //
 // With Config.DailyQuota set (#1566), the persisted count is read once before
 // Decide (Used on a real pass, Peek on a dry run) and one launch is recorded
@@ -567,8 +569,10 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	}
 
 	dirByRepo := make(map[string]string, len(cfg.Repos))
+	paneByRepo := make(map[string]bool, len(cfg.Repos))
 	for _, rc := range cfg.Repos {
 		dirByRepo[rc.Repo] = rc.Dir
+		paneByRepo[rc.Repo] = rc.StopQuestions == stopQuestionsPane
 	}
 	sessionByRepo := buildSessionByRepo(cfg.Repos)
 
@@ -583,6 +587,43 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	// The same per-repo socket is used to probe, reserve and launch.
 	modes := PassModes(cfg)
 	eligibility, sockets := passSessions(cfg, modes, deps.Tickets, ctrl, dryRun, out)
+
+	// spawnOpts is the one run.Opts a decision launches with. The real spawn and
+	// the dry-run preview (#1630) both build it here, so the previewed command is
+	// the command the launch would run.
+	spawnOpts := func(d Decision) run.Opts {
+		return run.Opts{
+			Workflow:     "implement",
+			Ticket:       dispatchTicketArg(d),
+			WindowTicket: strconv.Itoa(d.Ticket.Number),
+			Agent:        d.Agent,
+			Model:        cfg.Model,
+			// Session (#927): resolved from this decision's own repo's
+			// trimmed repos[].session -- the same string
+			// resolveSessionEligibility proved live this pass. The dispatch
+			// spawn path never consults ctrl.CurrentSession(); config is the
+			// only source.
+			Session:    sessionByRepo[d.Ticket.Repo],
+			TmuxSocket: sockets[d.Ticket.Repo],
+			Dir:        dirByRepo[d.Ticket.Repo],
+			// Unattended (#1087): every dispatched session pins
+			// CENCI_ATTENDED=0 in its own window environment. #1086's fleet
+			// gate already refuses to start a planning session while
+			// planning.attended is on; this is the defense-in-depth layer for
+			// a flag toggled mid-flight, since a detached tmux window has
+			// nobody to answer an interactive question and would sit there
+			// with the ticket stuck on Working. A pane-mode repo (#1630) keeps this
+			// pin: its session still counts as unattended for every authorization
+			// path, and the pane marker is only an addition to it.
+			Unattended: true,
+			// StopQuestionsPane (#1630): a repo that opted in with
+			// stopQuestions: "pane" asks its Claude sessions' stop questions in
+			// the pane. Codex launches never carry the marker and keep the ticket
+			// path; d.Agent is always the concrete agent Decide resolved.
+			StopQuestionsPane: paneByRepo[d.Ticket.Repo] && strings.TrimSpace(d.Agent) == "claude",
+			RequireExecutable: modes.For(d.Ticket.Repo).HasStageAgents(),
+		}
+	}
 
 	decisions := decide(Inputs{
 		Tickets:                   deps.Tickets,
@@ -643,6 +684,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	// A dry run returns no session sentinel (#1464): it probed nothing, and its
 	// exit code must not depend on tmux.
 	if dryRun {
+		previewSpawns(decisions, spawnOpts, out)
 		return decisions, nil
 	}
 
@@ -720,30 +762,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			spawnCtrl = tracker
 		}
 		splitClients := modes.For(d.Ticket.Repo).HasStageAgents()
-		err := runFn(run.Opts{
-			Workflow:     "implement",
-			Ticket:       dispatchTicketArg(d),
-			WindowTicket: strconv.Itoa(d.Ticket.Number),
-			Agent:        d.Agent,
-			Model:        cfg.Model,
-			// Session (#927): resolved from this decision's own repo's
-			// trimmed repos[].session -- the same string
-			// resolveSessionEligibility proved live this pass. The dispatch
-			// spawn path never consults ctrl.CurrentSession(); config is the
-			// only source.
-			Session:    sessionByRepo[d.Ticket.Repo],
-			TmuxSocket: sockets[d.Ticket.Repo],
-			Dir:        dirByRepo[d.Ticket.Repo],
-			// Unattended (#1087): every dispatched session pins
-			// CENCI_ATTENDED=0 in its own window environment. #1086's fleet
-			// gate already refuses to start a planning session while
-			// planning.attended is on; this is the defense-in-depth layer for
-			// a flag toggled mid-flight, since a detached tmux window has
-			// nobody to answer an interactive question and would sit there
-			// with the ticket stuck on Working.
-			Unattended:        true,
-			RequireExecutable: splitClients,
-		}, spawnCtrl)
+		err := runFn(spawnOpts(d), spawnCtrl)
 		// Settle the reservation: only a launch that never reached NewWindow is
 		// given back. A spawn that succeeded, failed after the window was created
 		// (exit 3, run.ErrWindowSpawned) or failed in NewWindow itself holds the
@@ -821,6 +840,42 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	// tolerates either or both being nil and preserves errors.Is matching
 	// for whichever inputs are non-nil.
 	return decisions, errors.Join(sessionErr, firstErr)
+}
+
+// previewFn is the dry-run preview seam (#1630): a dry-run dispatch calls it with
+// the same run.Opts the real launch builds, plus DryRun, so run.Run prints the
+// session, window and spawn command without launching anything. It is separate
+// from runFn so a test that fails on any spawn still sees a dry run spawn nothing.
+var previewFn = run.Run
+
+// previewController is the controller a dry-run preview hands run.Run. A dry run
+// must not depend on tmux (#1464), and run.Run's dry run only asks for the
+// current session, so the preview answers that with an error (run.Run then prints
+// "(current tmux session)") and nothing else is ever reached.
+type previewController struct{ run.Controller }
+
+func (previewController) CurrentSession(string) (string, error) {
+	return "", errors.New("dry run does not probe tmux")
+}
+
+// previewSpawns prints, for each decision the real pass would try to spawn, the
+// spawn command that launch would run (#1630), so an operator can check the
+// posture variables (CENCI_ATTENDED, CENCI_STOP_QUESTIONS) from a dry run. It
+// launches, claims and mutates nothing; a preview that cannot be built is logged
+// and never fails the pass.
+func previewSpawns(decisions []Decision, optsFor func(Decision) run.Opts, out io.Writer) {
+	for _, d := range decisions {
+		if d.Action != ActionDispatch || (d.Plan == nil && !d.Planning) {
+			continue
+		}
+		opts := optsFor(d)
+		opts.DryRun = true
+		opts.Out = out
+		logf(out, "dispatch: #%d dry-run launch preview:\n", d.Ticket.Number)
+		if err := previewFn(opts, previewController{}); err != nil {
+			logf(out, "dispatch: #%d launch preview unavailable: %v\n", d.Ticket.Number, err)
+		}
+	}
 }
 
 // errConfigReload marks a dispatchTick whose config reload failed (#1385). The

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 )
 
 // This file implements `cenci audit`'s posture derivation (ticket #588): a
@@ -702,9 +703,15 @@ func classifyEnvNames(args []string, secrets secretEnvSet) []EnvVarName {
 // attended value was pinned by the dispatcher or read from the host config,
 // which decides whether the pipeline's unattended gate treats a "0" session as
 // dispatched.
+//
+// CENCI_STOP_QUESTIONS (#1630) belongs here too: forwarded only as "pane"
+// beside an attended value of "0", it decides whether a dispatched Claude
+// session asks its stop question in its own pane or on the ticket, so `cenci
+// audit` lists it exactly when this launch would forward it.
 var postureEnvVarNames = map[string]bool{
 	attendedEnvName:       true,
 	attendedOriginEnvName: true,
+	run.StopQuestionsEnv:  true,
 }
 
 // isSecretEnvName reports whether name is a registered secret env var name
