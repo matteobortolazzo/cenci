@@ -25,6 +25,7 @@ func runRun(args []string) {
 	configPath := fs.String("config", "", "path to config.json (default: $XDG_CONFIG_HOME/cenci/config.json)")
 	dryRun := fs.Bool("dry-run", false, "print the resolved target and command without spawning")
 	unattended := fs.Bool("unattended", false, "pin CENCI_ATTENDED=0 on the launched agent command (cenci babysit sets it)")
+	remoteControl := fs.Bool("remote-control", false, "refine only: name the sandboxed Claude session <owner>/<repo> #<number> so the Claude app can list it (Claude, sandbox, attended, built-in template)")
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket)")
 
 	// The stdlib flag parser stops at the first positional, but the documented
@@ -96,6 +97,8 @@ func runRun(args []string) {
 		ConfigPath: *configPath,
 		DryRun:     *dryRun,
 		Unattended: *unattended,
+
+		RemoteControl: *remoteControl,
 	}
 	// Everything after the workflow is the skill argument: a ticket id or task
 	// description plus optional context (mirrors `/cenci:<workflow> $ARGUMENTS`).
@@ -110,6 +113,11 @@ func runRun(args []string) {
 
 	if err := run.Run(opts, &tmux.ExecClient{}); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci run: %v\n", err)
+		// Exit 2: a --remote-control combination that is not supported is a usage
+		// conflict, refused before anything was spawned (#1645).
+		if errors.Is(err, run.ErrRemoteControlUnsupported) {
+			os.Exit(2)
+		}
 		// Exit 3: the window was spawned but its post-spawn setup failed
 		// (#1455). A self-exec caller (babysit) cannot see the Go sentinel, so
 		// the status is its only signal that an agent session is starting.

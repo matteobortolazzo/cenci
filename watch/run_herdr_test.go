@@ -101,6 +101,107 @@ printf '{"address":"t43","state":"live"}\n'
 	}
 }
 
+// #1645 AC3: a --remote-control Herdr launch makes exactly one `run --bg` call
+// whose trailing argv is the tmux path's agent argv, passes an empty attended
+// pin, prints only the terminal address on stdout and the requested note on
+// stderr, and keeps a --cwd with a space as one argument.
+func TestRunHerdrRemoteControlLaunch(t *testing.T) {
+	dir := t.TempDir()
+	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
+	log := filepath.Join(dir, "core-args")
+	t.Setenv("CORE_ARGS", log)
+	binDir := filepath.Join(dir, "bin")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// git stays reachable for the origin lookup; the fakes shadow the real tools.
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("CENCI_SANDBOX", "1") // Keep EnsureRunning away from the host daemon.
+	t.Setenv("CENCI_ATTENDED", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	cenci := filepath.Join(binDir, "cenci")
+	exectest.WriteExecutable(t, cenci, "#!/bin/sh\nexit 0\n")
+	exectest.WriteExecutable(t, filepath.Join(binDir, "herdr-core"),
+		"#!/bin/sh\nprintf '%s\\0' \"$@\" >> \"$CORE_ARGS\"\nprintf '{\"address\":\"t43\",\"state\":\"live\"}\\n'\n")
+	cfg := filepath.Join(dir, "absent.json")
+
+	var stdout, stderr bytes.Buffer
+	cmd := exec.Command(binaryPath, "run", "refine", "42", "--remote-control", "--backend", "herdr", "--dir", repo, "--config", cfg)
+	cmd.Dir = dir
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run = %v, stdout %q, stderr %q", err, stdout.String(), stderr.String())
+	}
+
+	if stdout.String() != "t43\n" {
+		t.Errorf("stdout = %q, want only the terminal address", stdout.String())
+	}
+	if stderr.String() != remoteControlNote+"\n" {
+		t.Errorf("stderr = %q, want the requested note", stderr.String())
+	}
+	data, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
+	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=42-refine", "--"}
+	if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("Herdr argv = %q, want prefix %q (one --cwd argument)", args, wantPrefix)
+	}
+	// After /bin/sh -c <script> cenci-run: the pin, the host profile, then argv.
+	at := slices.Index(args, "cenci-run")
+	if at < 0 || len(args) < at+4 {
+		t.Fatalf("Herdr argv = %q, want the cenci-run launcher script", args)
+	}
+	pin, profile, launched := args[at+1], args[at+2], args[at+3:]
+	if pin != "" || profile != "" {
+		t.Errorf("attended pin %q and profile %q, want both empty", pin, profile)
+	}
+	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
+	if launched[0] != cenci || !slices.Equal(launched[1:], tmuxArgv[1:]) {
+		t.Errorf("launched argv = %q, want %q with the executable %q", launched, tmuxArgv, cenci)
+	}
+	if strings.Count(string(data), "run\x00--bg") != 1 {
+		t.Errorf("Herdr calls = %q, want exactly one run --bg", args)
+	}
+}
+
+// #1645 AC1 and the auto-selection edge: inside a Herdr terminal with no
+// --backend, the opt-in picks Herdr, prints the same remote-control: line and
+// ends the command with the same agent argv as --backend tmux.
+func TestRunHerdrRemoteControlDryRun(t *testing.T) {
+	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
+	cfg := filepath.Join(t.TempDir(), "absent.json")
+	t.Setenv("CENCI_ATTENDED", "")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("HC_TERMINAL_ID", "t42")
+	t.Setenv("HC_TERMINAL_SOCKET", "/private/core.sock")
+
+	out, stderr, code := runDryRun(t, "refine", "42", "--remote-control", "--dir", repo, "--config", cfg)
+
+	if code != 0 || stderr != "" || !strings.HasPrefix(out, "backend: herdr\n") {
+		t.Fatalf("dry run = %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	wantTail := "cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'\ntemplate: built-in\n" + remoteControlNote + "\n"
+	if !strings.HasSuffix(out, wantTail) {
+		t.Errorf("stdout = %q, want it to end with %q", out, wantTail)
+	}
+	if strings.Contains(out, "http") {
+		t.Errorf("stdout leaks a URL: %q", out)
+	}
+	herdrArgv := exectest.ShellArgv(t, exectest.DryRunCommand(t, out), "herdr-core")
+	at := slices.Index(herdrArgv, "cenci-run")
+	if at < 0 || len(herdrArgv) < at+3 {
+		t.Fatalf("Herdr argv = %q, want the cenci-run launcher script", herdrArgv)
+	}
+	t.Setenv("HC_TERMINAL_ID", "")
+	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
+	if got := herdrArgv[at+3:]; !slices.Equal(got, tmuxArgv) {
+		t.Errorf("Herdr agent argv = %q, want the tmux path's %q", got, tmuxArgv)
+	}
+}
+
 func TestRunHerdrDryRunAndFailure(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)

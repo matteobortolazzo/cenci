@@ -15,13 +15,21 @@ func appendHerdrStatusCommand(argv []string, agent string, args []string) []stri
 	return append(argv, "/bin/sh", "-c", herdrStatusCommand, agent)
 }
 
+const remoteControlArgPrefix = "--remote-control="
+
 // Recognize the default attach, interactive resume forms and clear prompts.
-// Other argv may invoke a finite command such as "exec resume" or "--print".
+// Claude also accepts exactly one named `--remote-control=<name>` element
+// followed by one clear prompt (the `cenci run refine --remote-control`
+// launch). Other argv may invoke a finite command such as "exec resume" or
+// "--print".
 func herdrInteractiveArgs(agent string, args []string) bool {
 	if len(args) == 0 {
 		return true
 	}
 	first := args[0]
+	if agent == "claude" && strings.HasPrefix(first, remoteControlArgPrefix) {
+		return len(first) > len(remoteControlArgPrefix) && len(args) == 2 && herdrClearPrompt(args[1])
+	}
 	if agent == "claude" && (first == "--continue" || first == "-c") {
 		return len(args) == 1
 	}
@@ -34,8 +42,14 @@ func herdrInteractiveArgs(agent string, args []string) bool {
 			return (target != "" && !strings.HasPrefix(target, "-")) || (agent == "codex" && target == "--last")
 		}
 	}
-	return len(args) == 1 && !strings.HasPrefix(first, "-") &&
-		(strings.ContainsAny(first, " \t\r\n") || strings.HasPrefix(first, "/") || strings.HasPrefix(first, "$cenci:"))
+	return len(args) == 1 && herdrClearPrompt(first)
+}
+
+// A clear prompt is not a flag and is either free text, a slash command or a
+// `$cenci:` skill reference.
+func herdrClearPrompt(arg string) bool {
+	return !strings.HasPrefix(arg, "-") &&
+		(strings.ContainsAny(arg, " \t\r\n") || strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "$cenci:"))
 }
 
 // All command arguments stay positional. Run the client in the foreground

@@ -312,6 +312,7 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--tmux-socket <path>` | tmux server socket to launch on, an absolute path with no tab or newline (default: the first field of `$TMUX`, else the `cenci` socket). Without the flag every tmux call goes to that one resolved socket, so a headless or outside-tmux run, and `cenci dispatch`, use the `cenci` socket rather than the default server. A shape-invalid value, or an explicit socket that is not `$TMUX`'s first field while `--session` is empty, exits `2` (see the exit statuses below) |
 | `--dir <path>` | Working directory for the new terminal (default: current). Herdr receives an absolute directory and tmux uses a `cd` prefix. |
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
+| `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app)). Supported only with `--agent claude`, the `refine` workflow, the sandbox, an attended launch, a numeric ticket and the built-in refine template. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine`, without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.refine` or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. Place it after the positionals like the other flags |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
 | `--dry-run` | Print the resolved session, window name, command, and template provenance without spawning; refusals (missing template, unsatisfied sandbox, disabled agent) still fail, but the host Codex adapter check does not run (the installed plugin is not inspected) |
@@ -368,7 +369,7 @@ lock if that checkout must stay available between sessions.
 Search. On the host, `herdr-core get t3 --json` shows `reported` and
 `status.app` for that terminal. The default `cn` attach and interactive
 cenci workflow prompts register Claude Code or Codex at startup with
-OSC 7501. Subsequent states such as
+OSC 7501, and so does the `--remote-control` refine launch. Subsequent states such as
 `blocked` on a question come from the client over the same PTY. Shell-only
 and batch commands do not register an interactive agent. If the agent
 appears but its status stays idle while it is working, check the **sandbox's**
@@ -377,6 +378,96 @@ Claude Code's native reporting requires 2.1.295 or later and is disabled by
 `CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1`. Run the client directly in the Core
 terminal to let its status updates reach Core.
 [Claude Code terminal status](https://code.claude.com/docs/en/terminal-config#see-session-status-in-your-terminal)
+
+### Refine from the Claude app
+
+`cenci run refine <number> --remote-control` carries a refinement interview on
+to the Claude app on your phone. It starts the same sandboxed interactive
+Claude session that plain `cenci run refine <number>` starts (same `cenci open`
+launcher, plugin, sandbox posture, working directory and `/cenci:refine <number>`
+prompt) and adds one thing: Claude's native interactive Remote Control flag, with
+a session name. Run it from the repository, on the host that holds your Claude
+login:
+
+```bash
+cenci run refine 42 --remote-control --dry-run
+# session: my-tmux-session
+# window:  42-refine
+# command: cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'
+# template: built-in
+# remote-control: requested as "acme/widgets #42" (not a confirmed mobile connection)
+```
+
+With `--dir <path>` the `command:` line starts with `cd <path> && `. A
+`--backend herdr` dry-run prints the same `remote-control:` line, and its
+`command: herdr-core ...` vector ends with `cenci open -- --remote-control=acme/widgets #42 /cenci:refine 42`
+as separate positional elements. Drop `--dry-run` to launch. A real tmux launch
+prints the same `remote-control:` line on stderr right after the window is
+created; a Herdr launch prints it on stderr after the terminal address, and
+stdout stays only the address.
+
+- **Session name.** The name is `<owner>/<repo> #<number>`, read from the
+  repository's GitHub `origin` remote, such as `acme/widgets #42`. In the Claude
+  app, open the Code list and select that name. Two repositories that both
+  refine ticket 42 get different names. The tmux window (or Herdr terminal) keeps
+  its `42-refine` name, so the board join key and `cenci close` are unchanged.
+  Without a GitHub `origin` remote the command exits `1` and names no URL; it
+  never falls back to the directory name.
+- **Returning after closing the app.** The session keeps running in the sandbox
+  when you close the phone app. Reopen the app and select the same name.
+- **Answering locally too.** The terminal that runs the session can answer the
+  same question: `tmux attach` to the window `42-refine`, or on Herdr run
+  `herdr-core attach <address>` with the address the command printed. Phone and
+  terminal share one conversation.
+- **Where Claude shows the real status.** Claude owns the connection state.
+  When Remote Control is connected, Claude's terminal UI shows an `/rc active`
+  indicator (hidden when the terminal is too narrow) and its `/remote-control`
+  command opens a status panel for the session. In a local-only launch, where
+  Remote Control did not connect, there is no `/rc active` indicator. Read both
+  in the session's own terminal.
+- **Requested, not connected.** cenci cannot observe whether a phone connected.
+  Its dry-run line and stderr note say Remote Control was *requested*, never
+  *connected*. Treat Claude's own status as the truth.
+- **First use, trust and login.** Remote Control's one-time consent, folder
+  trust and the claude.ai login are handled natively by Claude in the local
+  terminal. Accept them there on first use. cenci adds no permission flag and
+  removes none: the container boundary and `--dangerously-skip-permissions`
+  posture of a normal sandboxed launch are unchanged. A login without Remote
+  Control eligibility (an API key, an ineligible plan, the organization toggle
+  off) starts the interactive session with Remote Control off, and the terminal
+  interview continues.
+- **From the board.** `cenci run refine {number}` stays the generated Refine
+  binding. To use the opt-in from the board, add a one-line custom binding to
+  `.lazyboards.yml` and re-trust the file with `lazyboards trust`:
+
+  ```yaml
+  command: "cenci run refine {number} --remote-control"
+  ```
+
+- **Never paste session links, QR codes or credentials.** A Remote Control
+  session link or QR code grants access to the session. Do not paste them, or any
+  login material, into GitHub tickets, pull requests or shared logs. cenci's own
+  output for this option contains no URL and no credential.
+
+Plain `cenci run refine`, Codex, dispatch and babysit workers, custom launch
+templates and `cenci remote` keep their current behavior; the option is off
+unless you pass the flag.
+
+**Installed-client smoke procedure.** Run this once on a real host to check the
+`--remote-control=<name>` argument form and the phone path end to end:
+
+1. From a repository whose `origin` is a GitHub remote, run
+   `cenci run refine <number> --remote-control` (add `--backend herdr` to check
+   Herdr). Attach to the terminal.
+2. Accept the first-use Remote Control consent and trust prompts locally in that
+   terminal.
+3. Confirm the session appears in the Claude app's Code list under
+   `<owner>/<repo> #<number>`.
+4. Answer one interview question from the phone and the next one from the
+   terminal, and check both answers land in the same conversation.
+5. Repeat with an ineligible or unavailable connection (for example a login with
+   no claude.ai subscription, or the network off) and confirm the local terminal
+   session still starts and continues the interview.
 
 ### The join key survives the daemon
 

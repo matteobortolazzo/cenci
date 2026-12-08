@@ -65,6 +65,7 @@ sys.exit(status if status >= 0 else 128 - status)
 		{"Codex without prompt and directed TERM", "codex", "codex", client, "term", nil, 48},
 		{"Claude resume picker", "claude", "claude-code", client, "ctrl-c", []string{"--resume"}, 47},
 		{"Claude named session", "claude", "claude-code", client, "ctrl-c", []string{"-r", "named session"}, 47},
+		{"Claude Remote Control refine", "claude", "claude-code", client, "ctrl-c", []string{"--remote-control=acme/widgets #42", "/cenci:refine 42"}, 47},
 		{"Claude continue", "claude", "claude-code", client, "ctrl-c", []string{"--continue"}, 47},
 		{"Codex resume picker", "codex", "codex", client, "term", []string{"resume"}, 48},
 		{"Codex latest session", "codex", "codex", client, "term", []string{"resume", "--last"}, 48},
@@ -114,6 +115,7 @@ func TestHerdrAgentStatusExcludesOtherLaunches(t *testing.T) {
 		{"nested tmux", "claude", "t2", "/tmp/tmux,2,0", "%1", false, nil},
 		{"shell", "claude", "t2", "", "", true, nil},
 		{"print", "claude", "t2", "", "", false, []string{"--print", "/cenci:refine 5"}},
+		{"Remote Control print", "claude", "t2", "", "", false, []string{"--remote-control=acme/widgets #42", "--print", "/cenci:refine 42"}},
 		{"Claude subcommand", "claude", "t2", "", "", false, []string{"doctor"}},
 		{"exec", "codex", "t2", "", "", false, []string{"exec", "$cenci:implement 5"}},
 		{"Codex server", "codex", "t2", "", "", false, []string{"app-server"}},
@@ -133,6 +135,33 @@ func TestHerdrAgentStatusExcludesOtherLaunches(t *testing.T) {
 			}
 			if first := argv[slices.Index(argv, "container")+1]; first != want {
 				t.Fatalf("launch %q, want direct %q", argv, want)
+			}
+		})
+	}
+}
+
+// The Remote Control refine launch is interactive; every other shape that
+// carries the flag is not, and it never widens to another agent.
+func TestHerdrInteractiveArgsRemoteControl(t *testing.T) {
+	const name = "--remote-control=acme/widgets #42"
+	const prompt = "/cenci:refine 42"
+	for _, tt := range []struct {
+		label, agent string
+		args         []string
+		want         bool
+	}{
+		{"name and prompt", "claude", []string{name, prompt}, true},
+		{"print after the name", "claude", []string{name, "--print", prompt}, false},
+		{"name alone", "claude", []string{name}, false},
+		{"name and two prompts", "claude", []string{name, prompt, "second prompt"}, false},
+		{"empty name", "claude", []string{"--remote-control=", prompt}, false},
+		{"separate name element", "claude", []string{"--remote-control", prompt}, false},
+		{"name and a flag", "claude", []string{name, "--print"}, false},
+		{"codex", "codex", []string{name, prompt}, false},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			if got := herdrInteractiveArgs(tt.agent, tt.args); got != tt.want {
+				t.Errorf("herdrInteractiveArgs(%q, %q) = %v, want %v", tt.agent, tt.args, got, tt.want)
 			}
 		})
 	}

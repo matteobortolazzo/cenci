@@ -631,3 +631,216 @@ func TestRunDryRunCodexUserTemplatesKeepDocumentedBehavior(t *testing.T) {
 		})
 	}
 }
+
+// --- #1645: `cenci run refine <n> --remote-control` ---
+
+const (
+	remoteControlOrigin = "https://github.com/acme/widgets.git"
+	remoteControlNote   = `remote-control: requested as "acme/widgets #42" (not a confirmed mobile connection)`
+)
+
+// remoteControlAgentArgv is the sandbox launcher argv every backend runs for the
+// widgets repo's ticket 42.
+var remoteControlAgentArgv = []string{"cenci", "open", "--", "--remote-control=acme/widgets #42", "/cenci:refine 42"}
+
+// remoteControlRepo creates a git repository named name with the given origin
+// (none when empty) and returns its absolute path.
+func remoteControlRepo(t *testing.T, name, origin string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "init")
+	if origin != "" {
+		runGit(t, dir, "remote", "add", "origin", origin)
+	}
+	return dir
+}
+
+// remoteControlSpawn runs a real (non-dry-run) `cenci run <args> --dir <repo>`
+// against the fake tmux, with CENCI_ATTENDED and HC_TERMINAL_ID explicitly empty
+// (openTestEnv inherits os.Environ()), and returns stdout, stderr, the exit code
+// and the recorded tmux calls.
+func remoteControlSpawn(t *testing.T, repo string, extraEnv []string, args ...string) (stdout, stderr string, code int, calls [][]string) {
+	t.Helper()
+	root := t.TempDir()
+	binDir, ctlDir := filepath.Join(root, "bin"), filepath.Join(root, "ctl")
+	for _, d := range []string{binDir, ctlDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tmuxLog := filepath.Join(root, "tmux.log")
+	writeCIRepairFakeTmux(t, binDir, ctlDir, tmuxLog)
+	env, _, _ := openTestEnv(t, binDir, writeAssetFixture(t))
+	env = append(env, "CENCI_ATTENDED=", "HC_TERMINAL_ID=")
+	env = append(env, extraEnv...)
+	stdout, stderr, code = runBabysitCLI(t, env, append(append([]string{"run"}, args...), "--dir", repo)...)
+	return stdout, stderr, code, adapterLaunchCalls(t, tmuxLog)
+}
+
+// remoteControlTmuxArgv resolves `cenci run refine 42 --remote-control --dir
+// <repo> --backend tmux` to the agent argv the shell hands the launcher program:
+// the dry-run `command:` line without its `cd <dir> && ` prefix, run through
+// /bin/sh against a recording fake. The caller must have emptied HC_TERMINAL_ID.
+func remoteControlTmuxArgv(t *testing.T, repo, cfg string) []string {
+	t.Helper()
+	stdout, stderr, code := runDryRun(t, "refine", "42", "--remote-control", "--backend", "tmux", "--session", "demo", "--dir", repo, "--config", cfg)
+	if code != 0 {
+		t.Fatalf("tmux dry-run exited %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	_, agent, ok := strings.Cut(exectest.DryRunCommand(t, stdout), " && ")
+	if !ok {
+		t.Fatalf("no cd prefix in the dry-run command of:\n%s", stdout)
+	}
+	return exectest.ShellArgv(t, agent, "cenci")
+}
+
+// AC1: the dry-run prints the sandbox launch with the named element before the
+// prompt, the `remote-control:` line, and no URL anywhere.
+func TestRunRemoteControlDryRunPrintsNamedLaunch(t *testing.T) {
+	t.Setenv("CENCI_ATTENDED", "")
+	t.Setenv("HC_TERMINAL_ID", "")
+	repo := remoteControlRepo(t, "repo", remoteControlOrigin)
+	noCfg := filepath.Join(t.TempDir(), "none.json")
+
+	stdout, stderr, code := runDryRun(t, "refine", "42", "--remote-control", "--session", "demo", "--dir", repo, "--config", noCfg)
+
+	if code != 0 || stderr != "" {
+		t.Fatalf("dry-run = %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+	}
+	line := exectest.DryRunCommand(t, stdout)
+	wantLine := "cd " + repo + " && cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'"
+	if line != wantLine {
+		t.Errorf("command = %q, want %q", line, wantLine)
+	}
+	if !slices.Contains(strings.Split(stdout, "\n"), remoteControlNote) {
+		t.Errorf("stdout lacks the line %q:\n%s", remoteControlNote, stdout)
+	}
+	if strings.Contains(stdout+stderr, "http") {
+		t.Errorf("output leaks a URL:\n%s%s", stdout, stderr)
+	}
+	// Element boundaries: the name and the prompt are one argument each.
+	if got := exectest.ShellArgv(t, line, "cenci"); !slices.Equal(got, remoteControlAgentArgv) {
+		t.Errorf("argv = %q, want %q", got, remoteControlAgentArgv)
+	}
+}
+
+// AC2 and the spaced-directory edge: exactly one new-window named 42-refine
+// runs the sandbox argv after a quoted `cd`, with no attended pin, and the
+// requested note lands on stderr only.
+func TestRunRemoteControlSpawnsOneNamedWindow(t *testing.T) {
+	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
+
+	stdout, stderr, code, calls := remoteControlSpawn(t, repo, nil, "refine", "42", "--remote-control", "--session", "work")
+
+	if code != 0 {
+		t.Fatalf("exit = %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	var newWindows [][]string
+	for _, c := range calls {
+		if c = withoutTmuxSocket(c); len(c) > 0 && c[0] == "new-window" {
+			newWindows = append(newWindows, c)
+		}
+	}
+	wantCmd := "cd '" + repo + "' && cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'"
+	want := []string{"new-window", "-d", "-t", "=work:", "-n", "42-refine", wantCmd}
+	if len(newWindows) != 1 || !slices.Equal(newWindows[0], want) {
+		t.Fatalf("new-window calls = %q, want exactly %q", newWindows, want)
+	}
+	if strings.Contains(strings.Join(newWindows[0], " "), "CENCI_ATTENDED") {
+		t.Errorf("the launch pins CENCI_ATTENDED: %q", newWindows[0])
+	}
+	if stdout != "" {
+		t.Errorf("stdout = %q, want nothing", stdout)
+	}
+	if stderr != remoteControlNote+"\n" {
+		t.Errorf("stderr = %q, want the requested note %q", stderr, remoteControlNote)
+	}
+	if strings.Contains(stdout+stderr, "http") {
+		t.Errorf("output leaks a URL: %q %q", stdout, stderr)
+	}
+}
+
+// AC5: each unsupported combination exits 2 with one stderr line naming the part
+// and creates no window; a refused ticket is never echoed.
+func TestRunRemoteControlRejectsUnsupportedCombinations(t *testing.T) {
+	repo := remoteControlRepo(t, "repo", remoteControlOrigin)
+	launch := []string{"refine", "42", "--remote-control", "--session", "work"}
+	with := func(extra ...string) []string { return append(slices.Clone(launch), extra...) }
+	for _, tc := range []struct {
+		name, hint string
+		args       []string
+		env        []string
+	}{
+		{"unattended", "--unattended", with("--unattended"), nil},
+		{"--no-sandbox", "--no-sandbox", with("--no-sandbox"), nil},
+		{"sandbox false in config", `"sandbox": false`, with("--config", writeRunConfig(t, `{"sandbox":false}`)), nil},
+		{"--agent codex", "codex", with("--agent", "codex"), nil},
+		{"defaultAgent codex", "codex", with("--config", writeRunConfig(t, `{"defaultAgent":"codex"}`)), nil},
+		{"workflow implement", "implement", []string{"implement", "42", "--remote-control", "--session", "work"}, nil},
+		{"no ticket", "ticket", []string{"refine", "--remote-control", "--session", "work"}, nil},
+		{"non-numeric ticket", "ticket", []string{"refine", "fix-login", "--remote-control", "--session", "work"}, nil},
+		{"file overrides refine args", "agents.claude.workflows.refine",
+			with("--config", writeRunConfig(t, `{"agents":{"claude":{"workflows":{"refine":{"args":["--","/mine {ticket}"]}}}}}`)), nil},
+		{"file overrides sandboxCommand", "agents.claude.sandboxCommand",
+			with("--config", writeRunConfig(t, `{"agents":{"claude":{"sandboxCommand":"my open"}}}`)), nil},
+		{"inherited CENCI_ATTENDED=0", "CENCI_ATTENDED", launch, []string{"CENCI_ATTENDED=0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code, calls := remoteControlSpawn(t, repo, tc.env, tc.args...)
+			requireOneLineUsageError(t, stderr, code, calls, tc.hint)
+			if stdout != "" {
+				t.Errorf("stdout = %q, want nothing", stdout)
+			}
+			if strings.Contains(stderr, "fix-login") {
+				t.Errorf("stderr %q echoes the ticket text", stderr)
+			}
+		})
+	}
+}
+
+// AC6/AC10: no GitHub origin exits 1 with the fixed message, spawns nothing, and
+// does the same under --dry-run; the message carries no URL.
+func TestRunRemoteControlNeedsAGitHubOrigin(t *testing.T) {
+	const want = "cenci run: --remote-control needs the repository's GitHub origin remote (owner/repo) to name the session\n"
+	for _, tc := range []struct{ name, origin string }{
+		{"no origin", ""},
+		{"unparsable origin", "https://user:secret@example.com/onlyone"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := remoteControlRepo(t, "repo", tc.origin)
+			stdout, stderr, code, calls := remoteControlSpawn(t, repo, nil, "refine", "42", "--remote-control", "--session", "work")
+			if code != 1 || stderr != want || stdout != "" || len(calls) != 0 {
+				t.Errorf("launch = exit %d, stdout %q, stderr %q, tmux calls %q", code, stdout, stderr, calls)
+			}
+
+			t.Setenv("CENCI_ATTENDED", "")
+			t.Setenv("HC_TERMINAL_ID", "")
+			stdout, stderr, code = runDryRun(t, "refine", "42", "--remote-control", "--session", "demo", "--dir", repo,
+				"--config", filepath.Join(t.TempDir(), "none.json"))
+			if code != 1 || stderr != want || stdout != "" {
+				t.Errorf("dry-run = exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+		})
+	}
+}
+
+// Without the flag, the same repo and ticket launch exactly as before.
+func TestRunWithoutRemoteControlKeepsThePlainLaunch(t *testing.T) {
+	repo := remoteControlRepo(t, "repo", remoteControlOrigin)
+
+	stdout, stderr, code, calls := remoteControlSpawn(t, repo, nil, "refine", "42", "--session", "work")
+
+	if code != 0 || stdout != "" || stderr != "" {
+		t.Fatalf("launch = exit %d, stdout %q, stderr %q", code, stdout, stderr)
+	}
+	wantCmd := "cd " + repo + " && cenci open -- '/cenci:refine 42'"
+	found := slices.ContainsFunc(calls, func(c []string) bool {
+		return slices.Equal(withoutTmuxSocket(c), []string{"new-window", "-d", "-t", "=work:", "-n", "42-refine", wantCmd})
+	})
+	if !found {
+		t.Errorf("tmux calls = %q, want a new-window running %q", calls, wantCmd)
+	}
+}
