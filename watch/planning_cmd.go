@@ -11,24 +11,59 @@ import (
 )
 
 // runPlanning implements `cenci planning` (#1086): a new top-level noun,
-// alongside dispatch/automerge, for fleet-scoped planning switches. Today it
-// only routes to the "attended" subverb, mirroring the two-level shape
-// `cenci dispatch plan-refined` uses -- planning is a distinct top-level
-// noun (not `cenci dispatch attended`) because the flag is not
-// dispatch-scoped: the flow-side consumption ticket reads it too.
+// alongside dispatch/automerge, for planning switches and reads. It routes to
+// the "attended" subverb, mirroring the two-level shape `cenci dispatch
+// plan-refined` uses -- planning is a distinct top-level noun (not `cenci
+// dispatch attended`) because the flag is not dispatch-scoped: the flow-side
+// consumption ticket reads it too -- and to "sensitive-exemptions" (#1621).
 func runPlanning(args []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
 		case "attended":
 			runPlanningAttended(args[1:])
 			return
+		case "sensitive-exemptions":
+			runPlanningSensitiveExemptions(args[1:])
+			return
 		default:
 			fmt.Fprintf(os.Stderr, "cenci planning: unknown subcommand %q\n", args[0])
 			os.Exit(2)
 		}
 	}
-	fmt.Fprintln(os.Stderr, "cenci planning: expected a subcommand: attended")
+	fmt.Fprintln(os.Stderr, "cenci planning: expected a subcommand: attended or sensitive-exemptions")
 	os.Exit(2)
+}
+
+// runPlanningSensitiveExemptions implements `cenci planning sensitive-exemptions
+// [--dir PATH] --json` (#1621): it prints the repo's
+// security.sensitivePathExemptions as read at the default-branch tip confirmed
+// against the remote during this call (dispatch.ResolveSensitiveExemptions).
+// --json is required; the output is one JSON object. Exit 0 whenever the JSON
+// was written, whatever its status (a failed read is a status, not a CLI
+// failure: the caller treats every non-ok status as "no exemptions"), 1 when
+// the JSON could not be written, 2 on a usage error.
+func runPlanningSensitiveExemptions(args []string) {
+	const prefix = "cenci planning sensitive-exemptions"
+	fs := flag.NewFlagSet("sensitive-exemptions", flag.ExitOnError)
+	dir := fs.String("dir", ".", "repo directory (default: current directory)")
+	jsonOut := fs.Bool("json", false, "print the result as JSON (required)")
+	_ = fs.Parse(args)
+
+	rejectExtra(prefix, fs.Args())
+	if !*jsonOut {
+		fmt.Fprintf(os.Stderr, "%s: --json is required (usage: %s [--dir PATH] --json)\n", prefix, prefix)
+		os.Exit(2)
+	}
+
+	data, err := json.Marshal(dispatch.ResolveSensitiveExemptions(*dir))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prefix, err)
+		os.Exit(1)
+	}
+	if _, err := os.Stdout.Write(append(data, '\n')); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: writing result: %v\n", prefix, err)
+		os.Exit(1)
+	}
 }
 
 // runPlanningAttended implements `cenci planning attended on|off|status`

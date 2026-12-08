@@ -2257,6 +2257,7 @@ CONFIG_SCHEMA=(
   'refinement|object' 'refinement.autonomy|string'
   'refinement.confirmBeforeApply|boolean' 'refinement.automerge|string'
   'security|object' 'security.sensitivePaths|array' 'security.sensitivePaths[]|string'
+  'security.sensitivePathExemptions|array' 'security.sensitivePathExemptions[]|string'
   'maintenance|object' 'maintenance.enabled|boolean'
   'maintenance.checkDuringImplement|boolean' 'maintenance.remindAfterDays|number'
   'maintenance.generatedDocs|boolean'

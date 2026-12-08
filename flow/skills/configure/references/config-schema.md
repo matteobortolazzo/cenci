@@ -107,12 +107,28 @@ implement's Trivial-Ticket Triage sensitive-path backstop (see `skills/implement
   whole-path / substring-style (`*` matches any characters including `/`, case-insensitive)
   against the file path(s) a trivial-candidate ticket names; a match disqualifies the ticket
   from the trivial fast path and forces full planning.
+- `security.sensitivePathExemptions` — an array of path-glob strings, with the same semantics
+  as `security.sensitivePaths` (whole path, `*` spans `/`, case-insensitive). A path that
+  matches an entry, and no never-exempt floor pattern, is no longer matched against the
+  built-in default set at the two planning sites that decide lean self-approval (Phase 1's
+  Lean Approval sensitive-path bullet and the planner's security-sensitive stop class), but
+  is still matched against `security.sensitivePaths`. The floor is never exempt: paths
+  starting with `.github/` or `.cenci/`, and `*.pem`, `*.key`, `*.env*`. An entry made only
+  of `*` characters is ignored, and a value that is not an array of strings is malformed
+  (no exemptions apply). `cenci planning sensitive-exemptions --json` reads it only from the
+  default-branch tip that `git ls-remote` confirms, so a branch edit never exempts itself,
+  and any failed or inconclusive read means no exemptions. **Risk:** an exempted path no
+  longer holds a lean plan for human review. Trivial-Ticket Triage, lane eligibility and
+  the automerge protected-paths list are unaffected. Like `security.sensitivePaths` it is never
+  written by a configure prompt.
 
-These entries are **additive to** implement's built-in default pattern list (`*auth*`,
-`*payment*`, `*billing*`, `*migrat*`, `*secret*`, `*credential*`, `*oauth*`, `*token*`, and
-more) — they extend it and never replace it, so the defaults apply even when `security` is
-absent. Add patterns here only to cover project-specific sensitive areas the defaults miss
-(e.g. a domain-specific module name).
+The `security.sensitivePaths` entries are **additive to** implement's built-in default
+pattern list (`*auth*`, `*payment*`, `*billing*`, `*migrat*`, `*secret*`, `*credential*`,
+`*oauth*`, `*token*`, and more) — they extend it and never replace it, so the defaults apply
+even when `security` is absent. Narrowing is a separate key: `security.sensitivePathExemptions`
+(above) is the only way a repo removes a path from the built-in set, and `security.sensitivePaths`
+never does. Add patterns to `security.sensitivePaths` only to cover project-specific sensitive
+areas the defaults miss (e.g. a domain-specific module name).
 
 Because the config write in `phases/write-config.md` uses merge semantics (step 6 — start from `existingConfig` and
 overwrite only the fields the skill manages), a hand-added `security` block is **preserved

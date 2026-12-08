@@ -682,6 +682,11 @@ BOARD_LABELS_BODY_MAX_LINES=8
 # schema exist only in references/config-schema.md. Each anchor is a distinctive
 # line of one example or one field entry, so it must occur exactly once across the
 # configure markdown and be in the schema file.
+# #1621: the exemption key's schema line (pinned as an anchor below) carries this
+# risk sentence, and the "additive, never replace" paragraph says narrowing is a
+# separate key rather than a change to security.sensitivePaths.
+SCHEMA_EXEMPTIONS_RISK='**Risk:** an exempted path no longer holds a lean plan for human review.'
+SCHEMA_EXEMPTIONS_SEPARATE_KEY='Narrowing is a separate key: `security.sensitivePathExemptions`'
 SCHEMA_ANCHORS=(
   '"guidanceLocation": "AGENTS.md",'
   '"slug": "web-client",'
@@ -691,6 +696,7 @@ SCHEMA_ANCHORS=(
   '`compactImplementation` — exactly `true` allows'
   '`cicd.platform` — `"github-actions"`'
   '`security.sensitivePaths` — an array of glob-pattern strings'
+  '`security.sensitivePathExemptions` — an array of path-glob strings'
   '`automerge.maxChangedFiles` — required whenever an `automerge` block is present'
   '`docs.policy` — the exact, case-sensitive string `"minimal"`'
 )
@@ -1873,6 +1879,8 @@ case_P11_schema_only_in_reference() {
     [[ "${n_schema}" -eq 1 ]] || fail "P11: [${anchor}] must occur once in ${SCHEMA_FILE}, found ${n_schema}"
     [[ "${n_all}" -eq 1 ]] || fail "P11: [${anchor}] must occur exactly once across the configure markdown (in ${SCHEMA_FILE}), found ${n_all}"
   done
+  assert_contains_ws "${schema_ref}" "${SCHEMA_EXEMPTIONS_RISK}" "P11 (#1621): ${SCHEMA_FILE} documents the exemption key's risk sentence"
+  assert_contains_ws "${schema_ref}" "${SCHEMA_EXEMPTIONS_SEPARATE_KEY}" "P11 (#1621): ${SCHEMA_FILE} says narrowing is a separate key from the additive security.sensitivePaths"
   # The migration-removal list and the inclusion rules close the schema, so every
   # "migration-removal list below" pointer stays inside the one file.
   local docs_at pin_at pin

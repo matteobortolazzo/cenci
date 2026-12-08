@@ -54,7 +54,7 @@ When `### Delegation Preflight` contains multiple delegated lanes, run one imple
 
 - The assessment is `parallel` and its complete `### Parallel Lanes` declaration passed the structural check.
 - `isUiTicket` is false. UI work always takes the sequential path and still runs Phase 4's Visual Verification before Phase 5.
-- No lane file matches the sensitive-path pattern set from `SKILL.md`'s `## Sensitive-path backstop` (built-in defaults unioned with `security.sensitivePaths`). Any match → sequential.
+- No lane file matches the sensitive-path pattern set from `SKILL.md`'s `## Sensitive-path backstop` (built-in defaults unioned with `security.sensitivePaths`). Lane eligibility applies the full built-in set with no exemptions. `security.sensitivePathExemptions` never narrows it. Any match → sequential.
 - The work is not security/auth/payment-related or a data migration, even if its filenames miss the sensitive patterns.
 - Concurrent lane tests use isolated resources: no shared mutable cache/build output, port, fixture or database. If isolation is unproven, run sequentially and report why.
 - No lane's Verification cell is a `full:` fallback. Any lane whose Verification cell is a `full:` fallback forces sequential execution, because its command is a full run and concurrent full runs race in the shared worktree.

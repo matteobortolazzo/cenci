@@ -323,21 +323,78 @@ SCAFFOLD_BEGIN_MARKER='<!-- cenci:automerge-scaffold:begin -->'
 SCAFFOLD_END_MARKER='<!-- cenci:automerge-scaffold:end -->'
 
 # Baseline category globs the scaffold's protectedPaths must seed from — the
-# FULL implement Sensitive-path backstop default pattern list
-# (flow/skills/implement/SKILL.md's built-in defaults, 36 patterns, asserted
-# here as a complete set, not a sample — a narrowed scaffold must fail this
-# suite per the security review of #965) plus the release/CI path.
+# implement Sensitive-path backstop default pattern list
+# (flow/skills/implement/SKILL.md's built-in defaults, asserted here as a
+# complete set, not a sample — a narrowed scaffold must fail this suite per the
+# security review of #965) plus the release/CI path.
+#
+# #1621 narrows `*sso*` and `*sign*` on purpose: they matched `docs/lessons/**`,
+# `designs/**`, `*.Designer.cs`, `assign` and `signal` and held a lessons PR
+# for human review for no security reason. The scaffold therefore carries 34 of
+# the 36 built-in patterns verbatim (below) plus the narrowed segment-anchored
+# sso/sign forms (SCAFFOLD_NARROWED_GLOBS). SKILL.md's built-in set itself is
+# unchanged. This is the only deliberate departure from the #965 full baseline.
 SCAFFOLD_BASELINE_GLOBS=(
   '*auth*' '*login*' '*logout*' '*session*'
   '*password*' '*passwd*' '*credential*' '*secret*' '*secrets*'
   '*token*' '*jwt*' '*apikey*' '*api_key*' '*.pem' '*.key' '*.env*'
-  '*oauth*' '*sso*' '*saml*' '*openid*'
+  '*oauth*' '*saml*' '*openid*'
   '*permission*' '*acl*' '*rbac*' '*role*'
-  '*crypto*' '*encrypt*' '*decrypt*' '*sign*' '*hash*'
+  '*crypto*' '*encrypt*' '*decrypt*' '*hash*'
   '*payment*' '*billing*' '*invoice*' '*checkout*' '*stripe*'
   '*migrat*' '*schema*'
 )
 SCAFFOLD_BASELINE_CI_PATH='.github/'
+SCAFFOLD_BASELINE_CENCI_PATH='.cenci/'
+
+# #1621: the segment-anchored, `*`-only replacements for `*sso*` and `*sign*`.
+SCAFFOLD_NARROWED_GLOBS=(
+  '*/sso*' 'sso*'
+  '*/sign/*' '*/sign.*' 'sign/*' 'sign.*'
+  '*/sign_*' 'sign_*' '*/sign-*' 'sign-*'
+  '*/signing*' 'signing*' '*/signer*' 'signer*' '*/signed*' 'signed*'
+  '*signature*' '*presign*'
+  '*_sign.*' '*_signer*' '*_signing*'
+)
+# The two bare-substring patterns #1621 removed from the scaffold.
+SCAFFOLD_RETIRED_GLOBS=('*sso*' '*sign*')
+
+# #1621 AC4 controls, matched with a bash reproduction of the Go
+# `matchesProtected` (watch/internal/babysit/automerge.go): no scaffold pattern
+# may match a negative control, and every positive control needs at least one.
+SCAFFOLD_NEGATIVE_PATHS=(
+  'docs/lessons/a.md' 'designs/a.png' 'src/Form1.Designer.cs'
+  'src/assign.ts' 'src/app/signal.ts'
+)
+SCAFFOLD_POSITIVE_PATHS=(
+  'src/sso/handler.go' 'sso.config.json' 'pkg/signing/sign.go' 'src/signature.ts'
+  'src/sso_provider.go' 'internal/ssoclient/client.go' 'config/sso-settings.json'
+  'pkg/webhook/sign_payload.go' 'src/signed_url.go' 'src/presign.ts'
+  'lib/request_signer.go'
+)
+
+# matches_protected <pattern> <path> -- exit 0 when `matchesProtected` would
+# match: whole-path anchored, case-insensitive, `*` spans `/`, every other
+# character literal. Mirrors the Go helper's three tail rules: a trailing `/`
+# with no `*` there matches everything below it, and a pattern with no `*` at
+# all matches the path itself or anything below it. Pure (no fail() side effect).
+matches_protected() {
+  local pattern="$1" path="$2" lower_pattern lower_path
+  [[ -n "${pattern}" ]] || return 1
+  lower_pattern="${pattern,,}"
+  lower_path="${path,,}"
+  if [[ "${lower_pattern}" == */ && "${lower_pattern}" != *'*' ]]; then
+    lower_pattern="${lower_pattern}*"
+  elif [[ "${lower_pattern}" != *'*'* ]]; then
+    [[ "${lower_path}" == "${lower_pattern}" || "${lower_path}" == "${lower_pattern}"/* ]]
+    return
+  fi
+  # An unquoted pattern in [[ == ]] is a glob in which `*` spans `/`, which is
+  # exactly the protectedPaths semantics; `?` and `[` are rejected up front by
+  # the charset assertion, so no other glob metacharacter can appear.
+  # shellcheck disable=SC2053
+  [[ "${lower_path}" == ${lower_pattern} ]]
+}
 
 # Scaffold prose must state the three-source union that seeds protectedPaths
 # — the built-in baseline, confirmed repo-shape paths, and the repo owner's
@@ -603,7 +660,64 @@ else
     protected_paths_has_ci_path="$(printf '%s\n' "${scaffold_json}" | jq -r --arg p "${SCAFFOLD_BASELINE_CI_PATH}" '(.protectedPaths // []) | index($p) != null')"
     [[ "${protected_paths_has_ci_path}" == "true" ]] \
       || fail "autonomy-settings.md automerge scaffold JSON: protectedPaths must seed the mandatory release/CI path [${SCAFFOLD_BASELINE_CI_PATH}]"
+
+    # --- #1621: narrowed sso/sign patterns, asserted against real controls ----
+    protected_paths_has_cenci_path="$(printf '%s\n' "${scaffold_json}" | jq -r --arg p "${SCAFFOLD_BASELINE_CENCI_PATH}" '(.protectedPaths // []) | index($p) != null')"
+    [[ "${protected_paths_has_cenci_path}" == "true" ]] \
+      || fail "autonomy-settings.md automerge scaffold JSON: protectedPaths must keep the confirmed repo-shape path [${SCAFFOLD_BASELINE_CENCI_PATH}]"
+
+    for glob in "${SCAFFOLD_NARROWED_GLOBS[@]}"; do
+      protected_paths_has_glob="$(printf '%s\n' "${scaffold_json}" | jq -r --arg g "${glob}" '(.protectedPaths // []) | index($g) != null')"
+      [[ "${protected_paths_has_glob}" == "true" ]] \
+        || fail "autonomy-settings.md automerge scaffold JSON (#1621): protectedPaths must carry the narrowed sso/sign pattern [${glob}]"
+    done
+    for glob in "${SCAFFOLD_RETIRED_GLOBS[@]}"; do
+      protected_paths_has_glob="$(printf '%s\n' "${scaffold_json}" | jq -r --arg g "${glob}" '(.protectedPaths // []) | index($g) != null')"
+      [[ "${protected_paths_has_glob}" == "false" ]] \
+        || fail "autonomy-settings.md automerge scaffold JSON (#1621): protectedPaths must no longer carry the bare-substring pattern [${glob}]"
+    done
+
+    # The exact set: 34 verbatim baseline globs + the narrowed forms + .github/ + .cenci/.
+    expected_protected_count=$(( ${#SCAFFOLD_BASELINE_GLOBS[@]} + ${#SCAFFOLD_NARROWED_GLOBS[@]} + 2 ))
+    actual_protected_count="$(printf '%s\n' "${scaffold_json}" | jq -r '.protectedPaths | length')"
+    [[ "${actual_protected_count}" == "${expected_protected_count}" ]] \
+      || fail "autonomy-settings.md automerge scaffold JSON (#1621): protectedPaths must hold exactly ${expected_protected_count} entries (34 verbatim + narrowed sso/sign + .github/ + .cenci/), got [${actual_protected_count}]"
+    [[ "${#SCAFFOLD_BASELINE_GLOBS[@]}" -eq 34 ]] \
+      || fail "autonomy-settings.md automerge scaffold (#1621): the verbatim baseline must be 34 patterns (36 built-ins minus *sso* and *sign*), test list has ${#SCAFFOLD_BASELINE_GLOBS[@]}"
+
+    mapfile -t scaffold_patterns < <(printf '%s\n' "${scaffold_json}" | jq -r '.protectedPaths[]')
+
+    # Matcher self-checks, so a broken matcher cannot make the controls pass vacuously.
+    matches_protected '*auth*' 'src/Auth/Login.ts' || fail "matches_protected self-check: *auth* must match src/Auth/Login.ts (case-insensitive, * spans /)"
+    matches_protected 'sso.*' 'src/sso.config.json' && fail "matches_protected self-check: sso.* must be anchored and not match src/sso.config.json"
+    matches_protected '*/sso/*' 'sso/handler.go' && fail "matches_protected self-check: */sso/* needs a leading directory and must not match sso/handler.go"
+    matches_protected '.github/' '.github/workflows/ci.yml' || fail "matches_protected self-check: a trailing-slash pattern must match everything below it"
+    matches_protected '.github/' 'src/.github/x' && fail "matches_protected self-check: .github/ is anchored and must not match src/.github/x"
+
+    for pattern in "${scaffold_patterns[@]}"; do
+      [[ "${pattern}" =~ ^[A-Za-z0-9._/*-]+$ ]] \
+        || fail "autonomy-settings.md automerge scaffold JSON (#1621): pattern [${pattern}] must use only [A-Za-z0-9._/*-] (matchesProtected treats every other character literally and only * as a wildcard)"
+    done
+    for path in "${SCAFFOLD_NEGATIVE_PATHS[@]}"; do
+      for pattern in "${scaffold_patterns[@]}"; do
+        if matches_protected "${pattern}" "${path}"; then
+          fail "autonomy-settings.md automerge scaffold JSON (#1621): pattern [${pattern}] must not match the benign path [${path}]"
+        fi
+      done
+    done
+    for path in "${SCAFFOLD_POSITIVE_PATHS[@]}"; do
+      matched_positive=0
+      for pattern in "${scaffold_patterns[@]}"; do
+        if matches_protected "${pattern}" "${path}"; then matched_positive=1; break; fi
+      done
+      [[ "${matched_positive}" -eq 1 ]] \
+        || fail "autonomy-settings.md automerge scaffold JSON (#1621): no pattern matches the sensitive path [${path}]"
+    done
   fi
+
+  # #1621: the scaffold prose counts the patterns honestly and records the departure.
+  assert_contains_ws "${autonomy_phase}" '34 verbatim plus the narrowed sso/sign forms (#1621)' "autonomy-settings.md question 14 scaffold prose must say 34 verbatim plus the narrowed sso/sign forms (#1621)"
+  assert_absent_paired_ws "${autonomy_phase}" '34 verbatim plus the narrowed sso/sign forms (#1621)' 'all 36 patterns, verbatim' "autonomy-settings.md question 14 scaffold prose must drop the retired 'all 36 patterns, verbatim' claim"
 
   # Scaffold prose must document unioning in existingConfig.security.sensitivePaths
   # (the repo owner's own hand-declared signal) alongside the built-in baseline
