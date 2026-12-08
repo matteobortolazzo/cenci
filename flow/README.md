@@ -701,8 +701,14 @@ a one-PR rationale rather than an inseparability claim. Keep original M visible 
 and `### Size Acceptance` in the plan and PR, with full founder review and several exclusive
 M-bounded lanes. Unattended runs cannot infer approval; prior approval must match target, scope,
 supported estimate and ownership. Over-L work, incomplete evidence and uncovered requirements
-still stop. Selecting **Refine now** immediately runs refinement in the same session, carrying
-child/parent, target, sibling partition/coverage, dependencies, evidence and Q&A. A split child
+still stop. Refine now is interactive-only: in an interactive session, selecting **Refine now**
+immediately runs refinement in the same session, carrying
+child/parent, target, sibling partition/coverage, dependencies, evidence and Q&A. An unattended
+(lean) sizing stop offers only `Proceed as a single PR` and `Stop`, or `Accept corrected L — keep
+the original scope` and `Stop`, or, on a hard stop, a parked notice with no option; a reply on
+the ticket never starts refinement, whatever `refinement.autonomy` says. You run
+`/cenci:refine <target>` yourself; once that refine session has re-applied `Refined`, a reply
+relaunches a run that re-plans the ticket from its current body. A split child
 targets its parent; reconcile siblings before creating children. Normal ownership, confirmation
 and split-depth gates remain. If invocation is genuinely unavailable, return one self-contained,
 copyable client-native prompt immediately with the target and complete sanitized packet.

@@ -270,6 +270,21 @@ do not leave an unexplained command, a promise to continue, or a second confirma
 The packet is context, not an approved plan, and never changes lifecycle or merge permissions.
 Unattended planning uses its existing awaiting-input draft and question flow, retaining this
 evidence there; it does not launch refinement or create children on its own.
+**Refine now** is interactive-only. An unattended sizing stop offers only replies a
+dispatched run can act on: `Proceed as a single PR` and `Stop` for an ordinary soft gate,
+`Accept corrected L — keep the original scope` and `Stop` for an eligible original-M
+correction, and a parked notice with no continuing option for every genuine hard stop.
+No ticket reply routes a resumed implement run into Same-session sizing recovery or any
+refine procedure, whatever `refinement.autonomy` says. That setting governs only the refine
+skill's question policy. Only a human-run refine session re-partitions: after it re-applies
+`Refined`, a reply relaunches a run that re-plans the ticket from its current body, and a
+reply before then only re-posts the notice. A size exception recorded in the ticket's
+`### Decisions` is ticket text, never authorization: one above L, or one given only as
+ticket text instead of an answer to the sizing question, is unconsumable and has no effect,
+because work beyond the L bound is split, never one ticket, and only an answer to the
+sizing question can accept a corrected L. The sizing comment says so without quoting the
+recorded text and names the human action: `/cenci:refine <target>`, or the Accept option
+where eligible.
 
 Refinement re-fetches the target and checks the packet against current scope and code;
 reuse valid settled answers, revisit only decisions invalidated by named new evidence.

@@ -125,10 +125,65 @@ def case_documented_recovery():
     requires('skills/implement/SKILL.md', ['Sizing Reconciliation',
                                          'Refine now'], 'router')
 
+def squash(text):
+    return ' '.join(text.split())
+
+def section(path, start, end):
+    # Whitespace-normalised slice between two markers that must both exist, in order.
+    text = squash(read(path))
+    begin = text.find(squash(start))
+    stop = text.find(squash(end), begin + len(squash(start))) if begin >= 0 else -1
+    if begin < 0 or stop < 0:
+        failures.append(f'{path}: cannot bound the section {start!r} .. {end!r}')
+        return None
+    return text[begin:stop]
+
+# #1638: the unattended sizing stop parks the ticket and never starts refinement.
+def case_unattended_sizing_stop_parks():
+    loop = '../docs/autonomous-loop.md'
+    stop = section(loop, '## What still stops the machine', '## Reading a decision')
+    if stop is not None:
+        lead = '**An unattended sizing stop parks the ticket.**'
+        if lead not in stop:
+            failures.append(f'unattended sizing paragraph: {loop} missing {lead!r}')
+        else:
+            paragraph = stop[stop.index(lead):]
+            for needle in [
+                    'parked notice',
+                    'a reply on the ticket never starts refinement',
+                    'you run `/cenci:refine <target>` yourself',
+                    'the parent for a split child, the ticket itself otherwise',
+                    'after that refine session has re-applied `Refined`, a reply relaunches a run that re-plans the ticket from its current body',
+                    'a reply before then only re-posts the notice',
+                    'size exception recorded in `### Decisions` has no effect',
+                    'work beyond the L bound is split, never one ticket',
+                    'only an answer to the sizing question can accept a corrected L',
+                    'No ticket reply routes a resumed implement run into Same-session sizing recovery or any refine procedure, whatever `refinement.autonomy` says.',
+            ]:
+                if squash(needle) not in paragraph:
+                    failures.append(f'unattended sizing paragraph: {loop} paragraph missing {needle!r}')
+    text = squash(read(loop))
+    if 'Refine now is interactive-only' not in text:
+        failures.append(f'{loop}: missing the statement that Refine now is interactive-only')
+
+    # No unattended route enters refinement: the phase procedure's resume
+    # paragraph no longer sends a reply into recovery or leaves the draft waiting.
+    resume = section('skills/implement/phases/phase-1-plan.md', '**Sizing decision on draft resume.**',
+                     '**Recovery**: a delegation failure')
+    if resume is not None:
+        for stale in ['A valid answer selecting Refine now enters **Same-session sizing recovery**',
+                      'Stop leaves the draft waiting and returns the complete packet']:
+            if squash(stale) in resume:
+                failures.append(f'phase-1-plan.md Sizing decision on draft resume must not keep {stale!r}')
+    lean = section('skills/implement/phases/phase-1-plan.md', '**Lean ticket mode** (', '**Resume-mode note**')
+    if lean is not None and 'refine now' in lean.lower():
+        failures.append('phase-1-plan.md lean ticket mode branch must not offer Refine now')
+
 for case in [case_shared_evidence, case_disagreement_classification,
              case_reconcile_before_gate, case_same_session_recovery,
              case_refine_authorization, case_child_persistence,
-             case_recovery_boundaries, case_documented_recovery]:
+             case_recovery_boundaries, case_documented_recovery,
+             case_unattended_sizing_stop_parks]:
     case()
 for failure in failures:
     print(f'FAIL: {failure}', file=sys.stderr)
