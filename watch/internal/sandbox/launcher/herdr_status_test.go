@@ -1,0 +1,143 @@
+package launcher
+
+import (
+	"context"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Run the actual container-side attach command in a controlling PTY. The
+// stand-in client reports its own state and handles a real terminal Ctrl-C.
+func TestHerdrAgentStatusAtAttach(t *testing.T) {
+	t.Setenv("HC_TERMINAL_ID", "t9")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	client := filepath.Join(dir, "client")
+	if err := os.WriteFile(client, []byte(`#!`+python+`
+import os, signal, sys
+if not os.isatty(0) or os.tcgetpgrp(0) != os.getpgrp():
+    sys.exit(90)
+print("argv-last[" + sys.argv[-1] + "]")
+signal.signal(signal.SIGINT, lambda *_: sys.exit(47))
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(48))
+print("\x1b]7501;state=blocked:kind=question\x07ready-for-interrupt", flush=True)
+signal.pause()
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	const ptyDriver = `
+import os, pty, signal, sys
+seen = b""
+def read(fd):
+    global seen
+    data = os.read(fd, 4096)
+    if b"ready-for-interrupt" in seen + data:
+        if sys.argv[1] == "term":
+            # The original exec-session leader is the foreground group leader.
+            os.kill(os.tcgetpgrp(fd), signal.SIGTERM)
+        else:
+            os.write(fd, b"\x03")
+        seen = b""
+    else:
+        seen = (seen + data)[-18:]
+    return data
+status = os.waitstatus_to_exitcode(pty.spawn(sys.argv[2:], master_read=read))
+sys.exit(status if status >= 0 else 128 - status)
+`
+	const prompt = "$(echo unexpected) ; 'double quote\" & a second word"
+	for _, tt := range []struct {
+		name, agent, app, client, signal string
+		args                             []string
+		exit                             int
+	}{
+		{"Claude prompt and Ctrl-C", "claude", "claude-code", client, "ctrl-c", []string{prompt}, 47},
+		{"Codex without prompt and directed TERM", "codex", "codex", client, "term", nil, 48},
+		{"failed client start", "claude", "claude-code", filepath.Join(dir, "absent"), "", nil, 127},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			argv := buildAgentExecArgv("container", tt.agent, buildAgentCmdArgs(tt.agent, ""), nil, Options{AgentArgs: tt.args})
+			argv = argv[slices.Index(argv, "container")+1:]
+			argv[slices.Index(argv, AgentCLIPath(tt.agent))] = tt.client
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, python, append([]string{"-c", ptyDriver, tt.signal}, argv...)...)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != tt.exit {
+				t.Fatalf("exit %v, want %d, output %q", err, tt.exit, out)
+			}
+			// Compare only status frames, preserving their order. The client owns
+			// the blocked state until it handles the interrupt and finishes.
+			var frames []string
+			for _, part := range strings.Split(string(out), "\x1b]7501;")[1:] {
+				frame, _, _ := strings.Cut(part, "\a")
+				frames = append(frames, frame)
+			}
+			var want []string
+			if tt.client == client {
+				want = []string{"state=idle:app=" + tt.app, "state=blocked:kind=question"}
+			}
+			if !slices.Equal(frames, want) {
+				t.Errorf("status frames %q, want %q", frames, want)
+			}
+			if len(tt.args) > 0 && !strings.Contains(string(out), "argv-last["+prompt+"]") {
+				t.Errorf("client received different prompt: %q", out)
+			}
+		})
+	}
+}
+
+func TestHerdrAgentStatusExcludesOtherLaunches(t *testing.T) {
+	for _, tt := range []struct {
+		name, agent, terminal, tmux, pane string
+		shell                             bool
+		args                              []string
+	}{
+		{"ordinary terminal", "claude", "", "", "", false, nil},
+		{"nested tmux", "claude", "t2", "/tmp/tmux,2,0", "%1", false, nil},
+		{"shell", "claude", "t2", "", "", true, nil},
+		{"print", "claude", "t2", "", "", false, []string{"--print", "/cenci:refine 5"}},
+		{"Claude subcommand", "claude", "t2", "", "", false, []string{"doctor"}},
+		{"exec", "codex", "t2", "", "", false, []string{"exec", "$cenci:implement 5"}},
+		{"Codex server", "codex", "t2", "", "", false, []string{"app-server"}},
+		{"other client", "opencode", "t2", "", "", false, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("HC_TERMINAL_ID", tt.terminal)
+			t.Setenv("TMUX", tt.tmux)
+			t.Setenv("TMUX_PANE", tt.pane)
+			argv := buildAgentExecArgv("container", tt.agent, nil, nil, Options{AgentArgs: tt.args, Shell: tt.shell})
+			want := AgentCLIPath(tt.agent)
+			if tt.shell {
+				want = "/bin/bash"
+			}
+			if first := argv[slices.Index(argv, "container")+1]; first != want {
+				t.Fatalf("launch %q, want direct %q", argv, want)
+			}
+		})
+	}
+}
+
+func TestHerdrNonTTYAttachProducesOnlyClientOutput(t *testing.T) {
+	t.Setenv("HC_TERMINAL_ID", "t9")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	argv := buildAgentExecArgv("container", "codex", nil, nil, Options{AgentArgs: []string{"a test prompt"}})
+	argv = argv[slices.Index(argv, "container")+1:]
+	argv[slices.Index(argv, AgentCLIPath("codex"))] = "/bin/echo"
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	if err != nil || string(out) != "a test prompt\n" {
+		t.Fatalf("piped client output %q, err %v", out, err)
+	}
+}

@@ -10,19 +10,16 @@ import (
 )
 
 // LaunchIDEnvName is the per-exec env var carrying a sandbox launch's unique
-// ID into the container (#1252). The launcher creates the ID, records it on the
-// launching tmux pane under PaneOptionLaunchID, and passes it here only when
-// every pane option was set; the orphan scan reads it back from
-// /proc/<pid>/environ and judges liveness by whether the ID is recorded on a
-// live pane of the process's socket. Never create-time env (it would land in
-// the container-lifetime PID-1 environ and go stale, #356).
+// ID into the container (#1252). The process probe reads the ID from the
+// agent's environment on both tmux and Herdr. In tmux the launcher first
+// records the ID on the pane so the orphan reaper can check pane liveness.
+// The ID is scoped to the exec because the container survives each launch.
 const LaunchIDEnvName = "CENCI_LAUNCH_ID"
 
 // SandboxContainerEnvName and SandboxRuntimeEnvName are the per-exec env vars
 // that carry the container a launch lives in and the runtime that runs it,
-// next to LaunchIDEnvName (#1292). They are exported only when the pane tag
-// succeeded (the same moment as the ID) and, like the ID, are never
-// create-time env. `cenci pipeline label --transition working` reads all three
+// next to LaunchIDEnvName (#1292). The launcher exports all three together
+// on each tracked attach. `cenci pipeline label --transition working` reads them
 // to record the launch on the ticket's pipeline state; the CENCI_SANDBOX_
 // prefix is the launcher-variable convention (docs/cli-conventions.md).
 const (

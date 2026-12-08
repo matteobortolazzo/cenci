@@ -94,6 +94,10 @@ design and compatibility pilot after the preceding stages are accepted. It
 evaluates a backend-neutral launch/lifecycle contract and a Herdr implementation
 path while keeping tmux as a supported backend.
 
+The [manual mobile workflow](../watch/README.md#refine-and-implement-from-herdr-mobile)
+is the first implementation slice. The end-to-end phone pilot and automated
+runtime evaluation remain open in #1524.
+
 Cenci retains workflow policy, ticket/PR state and sandbox isolation. Runtime
 backends supply launch, stable identity, inspection, attach/focus and stop.
 Backend selection applies to new launches; existing runs retain their backend.

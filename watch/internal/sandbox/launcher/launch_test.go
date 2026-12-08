@@ -1222,6 +1222,7 @@ func TestTagLaunchPane_EveryLaunchGetsAFreshID(t *testing.T) {
 // injected (a half-tagged pane must never look launch-ID-live) and a
 // single-line warning is printed.
 func TestTagLaunchPane_AnyFailedOptionMeansNoIDAndAWarning(t *testing.T) {
+	t.Setenv("HC_TERMINAL_ID", "outer-terminal")
 	for _, agent := range launchTestAgents {
 		for _, failing := range []string{optLaunchID, optContainer, optRuntime} {
 			t.Run(agent+"/"+failing, func(t *testing.T) {
@@ -1288,6 +1289,7 @@ func TestTagLaunchPane_LaunchIDIsWrittenLastAndNeverAfterAFailedSet(t *testing.T
 // in the exec env, and a warning is printed. The same holds when $TMUX_PANE is
 // not a pane id or $TMUX does not name an absolute socket path.
 func TestTagLaunchPane_OutsideTmuxMakesNoTmuxCallInjectsNoIDAndWarns(t *testing.T) {
+	t.Setenv("HC_TERMINAL_ID", "outer-terminal")
 	for _, agent := range launchTestAgents {
 		for _, tc := range unusableTmuxContexts {
 			t.Run(agent+"/"+tc.name, func(t *testing.T) {

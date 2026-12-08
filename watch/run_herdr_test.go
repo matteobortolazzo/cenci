@@ -1,0 +1,215 @@
+package main_test
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+)
+
+func TestRunHerdrLaunch(t *testing.T) {
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "repo with spaces")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "core-args")
+	clientLog := filepath.Join(dir, "client-args")
+	t.Setenv("CORE_ARGS", log)
+	t.Setenv("CLIENT_ARGS", clientLog)
+	// A launcher may live in a directory that looks like an env assignment.
+	binDir := filepath.Join(dir, "toolchain=stable")
+	if err := os.Mkdir(binDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	t.Setenv("TMUX", "stale")
+	t.Setenv("TMUX_PANE", "%7")
+	t.Setenv("CENCI_TMUX_SOCKET", "/old/server")
+	t.Setenv("CENCI_SANDBOX", "1") // Keep EnsureRunning away from the host daemon.
+	t.Setenv("CENCI_ATTENDED_ORIGIN", "host-config")
+	cenci := filepath.Join(binDir, "cenci")
+	const clientScript = `#!/bin/sh
+printf '%s\0' "$0" "$@" "${TMUX-unset}" "${TMUX_PANE-unset}" "${CENCI_TMUX_SOCKET-unset}" "${CENCI_ATTENDED-unset}" "${CENCI_ATTENDED_ORIGIN-unset}" > "$CLIENT_ARGS"
+`
+	if err := os.WriteFile(cenci, []byte(clientScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const coreScript = `#!/bin/sh
+printf '%s\0' "$@" > "$CORE_ARGS"
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do shift; done
+shift
+# The Core server may have retained a different environment from its caller.
+TMUX=stale TMUX_PANE=%1 CENCI_TMUX_SOCKET=/old CENCI_ATTENDED=1 CENCI_ATTENDED_ORIGIN=host-config "$@" || exit 1
+printf '{"address":"t43","state":"live"}\n'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "herdr-core"), []byte(coreScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const ticket = "42 question 'with quotes' $(touch NO)\n--now"
+	for _, tt := range []struct {
+		agent, workflow, ticket, attended, dir, label string
+		flags, argv                                   []string
+	}{
+		{"claude", "refine", ticket, "1", repoDir, "42-refine", []string{"--dir", "repo with spaces", "--backend", "herdr"}, []string{cenci, "open", "--model", "a-model", "--", "/cenci:refine " + ticket}},
+		{"codex", "implement", "mobile task", "0", dir, "mobile", []string{"--slug", "mobile"}, []string{cenci, "open", "--model", "a-model", "--agent", "codex", "--", "$cenci:implement mobile task"}},
+		{"claude", "refine", "43", "", dir, "43-refine", []string{"--backend", "herdr"}, []string{cenci, "open", "--model", "a-model", "--", "/cenci:refine 43"}},
+	} {
+		t.Run(tt.agent, func(t *testing.T) {
+			t.Setenv("CENCI_ATTENDED", tt.attended)
+			if tt.agent == "codex" {
+				t.Setenv("HC_TERMINAL_ID", "t1")
+				t.Setenv("TMUX", "")
+				t.Setenv("TMUX_PANE", "")
+			}
+			args := []string{"run", tt.workflow, tt.ticket, "--agent", tt.agent, "--model", "a-model", "--config", filepath.Join(dir, "absent.json")}
+			cmd := exec.Command(binaryPath, append(args, tt.flags...)...)
+			cmd.Dir = dir
+			output, err := cmd.CombinedOutput()
+			if err != nil || string(output) != "t43\n" {
+				t.Fatalf("run = %v, output %q", err, output)
+			}
+			data, err := os.ReadFile(log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			args = strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
+			wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", tt.dir, "--label", "cenci=" + tt.label, "--"}
+			if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
+				t.Fatalf("unexpected Herdr argv %q", args)
+			}
+			data, err = os.ReadFile(clientLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
+			pin, origin := tt.attended, "pinned"
+			if pin == "" {
+				pin, origin = "unset", "unset"
+			}
+			want := append(tt.argv, "unset", "unset", "unset", pin, origin)
+			if !slices.Equal(got, want) {
+				t.Fatalf("launched client args/env = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+func TestRunHerdrDryRunAndFailure(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("CENCI_ATTENDED", "1")
+	t.Setenv("TMUX", "malformed")
+	t.Setenv("CENCI_SANDBOX", "1")
+	args := []string{"run", "refine", "42", "--backend", "herdr", "--config", filepath.Join(dir, "none"), "--agent", "codex"}
+	cmd := exec.Command(binaryPath, append(slices.Clone(args), "--dry-run", "--no-sandbox", "--unattended")...)
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "herdr-core --json run --bg") || !strings.Contains(string(out), "cenci-run 0 codex") || !strings.Contains(string(out), "$cenci:refine 42") {
+		t.Fatalf("dry run = %v, output %q", err, out)
+	}
+	if err := os.Symlink(binaryPath, filepath.Join(dir, "cenci")); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command(binaryPath, args...).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "herdr-core") {
+		t.Fatalf("missing backend = %v, output %q", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "herdr-core"), []byte("#!/bin/sh\necho 'core server unavailable' >&2\nexit 9\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command(binaryPath, args...).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "core server unavailable") {
+		t.Fatalf("backend failure = %v, output %q", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "codex"), []byte("#!/bin/sh\nprintf '{\"installed\":[]}\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out, err = exec.Command(binaryPath, append(slices.Clone(args), "--no-sandbox")...).CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "adapter unavailable") || strings.Contains(string(out), "core server unavailable") {
+		t.Fatalf("host Codex with missing adapter = %v, output %q", err, out)
+	}
+	for _, response := range []string{"no-json", "{}", `{"address":"t1\nwrong"}`, `{"address":"machine/t1"}`} {
+		t.Setenv("PILOT_RECEIPT", response)
+		if err := os.WriteFile(filepath.Join(dir, "herdr-core"), []byte("#!/bin/sh\nprintf '%s\\n' \"$PILOT_RECEIPT\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		out, err = exec.Command(binaryPath, args...).CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "herdr-core ls") {
+			t.Fatalf("malformed receipt %q = %v, output %q", response, err, out)
+		}
+	}
+}
+
+func TestRunHerdrTerminalSelection(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PATH", dir)
+	t.Setenv("TMUX_TMPDIR", dir)
+	t.Setenv("HC_TERMINAL_ID", "t42")
+	for _, test := range []struct {
+		name, tmux, pane string
+		flags            []string
+		wantHerdr        bool
+	}{
+		{"board action", "", "", nil, true},
+		{"explicit session", "", "", []string{"--session", "work"}, false},
+		{"explicit socket", "", "", []string{"--tmux-socket="}, false},
+		{"explicit backend", "", "", []string{"--backend", "tmux"}, false},
+		{"unattended", "", "", []string{"--unattended"}, false},
+		{"inner tmux", "/tmp/test-sock,123,0", "%1", nil, false},
+		{"pane only", "", "%1", nil, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv("TMUX", test.tmux)
+			t.Setenv("TMUX_PANE", test.pane)
+			args := []string{"refine", "42", "--config", filepath.Join(dir, "missing")}
+			out, stderr, code := runDryRun(t, append(args, test.flags...)...)
+			if code != 0 || strings.Contains(out, "backend: herdr") != test.wantHerdr {
+				t.Fatalf("dry run = %d, stdout %q, stderr %q", code, out, stderr)
+			}
+		})
+	}
+}
+
+func TestRunHerdrCustomHostCommand(t *testing.T) {
+	cfg := writeRunConfig(t, `{"defaultAgent":"custom","sandbox":false,"agents":{"custom":{"command":"local-worker run","workflows":{"refine":{"args":["--implementation={model}","{ticket}"]}}}}}`)
+	t.Setenv("CENCI_ATTENDED", "")
+	out, stderr, code := runDryRun(t, "refine", "ticket context", "--backend", "herdr", "--config", cfg, "--model", "custom-model")
+	if code != 0 || !strings.Contains(out, "cenci-run '' local-worker run --implementation=custom-model 'ticket context'") {
+		t.Fatalf("custom host dry-run = %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
+func TestRunHerdrResolvesHostAdapterRelativeToLaunchDir(t *testing.T) {
+	dir := t.TempDir()
+	repoDir := filepath.Join(dir, "client repo")
+	if err := os.Mkdir(repoDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codex := filepath.Join(repoDir, "local-codex")
+	if err := os.WriteFile(codex, []byte("#!/bin/sh\nprintf '{\"installed\":[]}\\n'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := writeRunConfig(t, `{"agents":{"codex":{"command":"./local-codex"}}}`)
+	t.Setenv("PATH", dir)
+	cmd := exec.Command(binaryPath, "run", "refine", "42", "--backend", "herdr", "--no-sandbox", "--agent", "codex", "--dir", "client repo", "--config", cfg)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "cenci@cenci is not installed") {
+		t.Fatalf("host probe did not execute configured client in --dir: %v, %q", err, out)
+	}
+}
+
+func TestRunHerdrRejectsConflictingTargets(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	for _, flags := range [][]string{{"--backend", "herdr", "--session", "work"}, {"--backend", "herdr", "--tmux-socket="}, {"--backend", "undefined"}} {
+		out, err := exec.Command(binaryPath, append([]string{"run", "refine", "42"}, flags...)...).CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 2 || !strings.Contains(string(out), "backend") || strings.Contains(string(out), "flag provided but not defined") {
+			t.Errorf("%q => %v, %q", flags, err, out)
+		}
+	}
+}

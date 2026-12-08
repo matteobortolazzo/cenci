@@ -17,6 +17,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/errcode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -101,15 +102,15 @@ func tagRuntimeSupported(runtime string) bool {
 	return sandbox.ValidLaunchRuntime(runtime)
 }
 
-// launchTagContext is the one predicate deciding whether a launch tags its
-// pane: it returns the launching pane's own tmux socket (from $TMUX) and
-// pane id (from $TMUX_PANE) when both are well-formed and the runtime is one
-// @cenci-runtime may name, or ok=false. Launch tags through it and DryRun
-// previews through it, so the preview never claims a tag a real launch would
-// not attempt (#1252).
+// launchTagContext selects launches that can be tracked by a launch ID.
+// A Herdr Core terminal outside tmux needs only the container-side identity.
+// An enclosing tmux pane takes precedence and must be tagged successfully.
 func (e *Engine) launchTagContext() (socket, pane string, ok bool) {
 	if !tagRuntimeSupported(e.Runtime) {
 		return "", "", false
+	}
+	if herdr.InTerminal() {
+		return "", "", true
 	}
 	socket, pane = hostTmuxSocket(), os.Getenv("TMUX_PANE")
 	if !sandbox.ValidSocketPath(socket) || !sandbox.ValidPaneID(pane) {
@@ -131,18 +132,11 @@ func withLaunchEnv(execEnvArgs []string, id, container, runtime string) []string
 	)
 }
 
-// tagLaunchPane records a fresh launch ID, the container and the runtime as
-// pane options on $TMUX_PANE through the pane's own socket (#1252), and returns
-// the per-exec env args that carry the same ID, container and runtime into the
-// agent session (#1292). It returns nil — none of the three variables injected,
-// so the reaper falls back to (socket, pane) liveness and can never false-kill
-// — when the runtime is not docker/podman (silently: nothing to record), or
-// when the launch is not in a usable tmux pane or any step fails (with a
-// single-line warning). All three options must be set before the variables are
-// handed out; none of them is ever create-time env (#356).
-// @cenci-container and @cenci-runtime are written first and @cenci-launch-id
-// last, so a partial failure never overwrites the launch ID a previous live
-// launch on this pane recorded (that launch stays live by its own ID).
+// tagLaunchPane gives each tracked attach its own launch ID, container and
+// runtime for the pipeline's process probe. A Herdr launch has no tmux pane
+// for the orphan reaper to track. On tmux all three pane options must be set
+// before the exec gets its identity. Writing the ID last preserves the previous
+// launch's ID if either of the other writes fails (#1252, #1292).
 func (e *Engine) tagLaunchPane(container string) []string {
 	if !tagRuntimeSupported(e.Runtime) {
 		return nil
@@ -154,8 +148,11 @@ func (e *Engine) tagLaunchPane(container string) []string {
 	}
 	id, err := sandbox.NewLaunchID()
 	if err != nil {
-		_, _ = fmt.Fprintf(e.Stderr, "Warning: could not generate a launch ID (%q); this session's orphans will be reaped by tmux pane liveness only.\n", err.Error())
+		_, _ = fmt.Fprintf(e.Stderr, "Warning: could not generate a launch ID (%q); this session has no per-launch identity.\n", err.Error())
 		return nil
+	}
+	if pane == "" {
+		return withLaunchEnv(nil, id, container, e.Runtime)
 	}
 	for _, opt := range []struct{ key, value string }{
 		{sandbox.PaneOptionContainer, container},
@@ -429,7 +426,7 @@ func (e *Engine) warnUnsetForwardNames(ctx launchCtx) {
 //     here, a launch without the flag makes none, and DryRun refuses exactly as a
 //     real launch does. The attach branch above runs no scan.
 //
-// attachArgv is always built (buildAgentExecArgv is pure and cannot fail)
+// attachArgv is always built (buildAgentExecArgv cannot fail)
 // since both branches need it: Launch's runAgent rebuilds it from the same
 // inputs, and DryRun always previews it.
 //
@@ -441,8 +438,8 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 	agentCmdArgs := agentCmdArgsFor(ctx)
 	execEnvArgs := assembleExecEnv(ctx.Agent, ctx.Secrets)
 	// Show the launch ID placeholder (and the container and runtime next to it,
-	// which are deterministic) only where a real launch would try to tag the
-	// pane (Q1); the random value is never generated here.
+	// which are deterministic) only where a real launch would forward a launch
+	// identity; the random value is never generated here.
 	if _, _, ok := e.launchTagContext(); ok {
 		execEnvArgs = withLaunchEnv(execEnvArgs, dryRunLaunchIDValue, ctx.Scope.ContainerName, e.Runtime)
 	}
@@ -1169,7 +1166,7 @@ func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAv
 	// session instead (execEnvArgs). CENCI_LAUNCH_ID (#1252) is the same kind
 	// of pane-scoped identity and must never be create-time env either: it
 	// would land in /proc/1/environ, outlive its pane and name a launch that
-	// no longer exists. tagLaunchPane injects it per exec, after the pane
+	// no longer exists. tagLaunchPane injects it per exec, after any tmux pane
 	// options are recorded. CENCI_SANDBOX_CONTAINER and CENCI_SANDBOX_RUNTIME
 	// (#1292) travel with it and follow the same rule.
 	if cenciAvailable {
@@ -1910,9 +1907,9 @@ func (e *Engine) runAgent(name, agent string, agentCmdArgs, execEnvArgs []string
 // and the trailing "--" forwarded args. A Codex passthrough that starts with
 // `exec` (the finite ci-repair template, #1455) gets the agent flags after that
 // `exec` -- `codex exec <flags> <prompt>`, the position `codex exec` accepts --
-// rather than before it; the flag set is unchanged. Pure argv assembly — no
-// printing, no side effects — so both runAgent and DryRun can call it and stay
-// byte-identical to each other.
+// rather than before it. In a direct Herdr terminal an interactive launch
+// also announces its initial agent status on the container PTY. runAgent and
+// DryRun build the same argv for that host terminal.
 func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, opts Options) []string {
 	argv := []string{"exec", "-it"}
 	argv = append(argv, execEnvArgs...)
@@ -1922,6 +1919,9 @@ func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, 
 	argv = append(argv, name)
 	if opts.Shell {
 		return append(argv, "/bin/bash")
+	}
+	if herdr.InTerminal() {
+		argv = appendHerdrStatusCommand(argv, agent, opts.AgentArgs)
 	}
 	argv = append(argv, AgentCLIPath(agent))
 	passthrough := opts.AgentArgs
