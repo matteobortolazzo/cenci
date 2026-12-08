@@ -200,7 +200,7 @@ Two off-ramps exist and both are normal:
   — no manual re-run. The stopped run's window stays open at its prompt until you close it
   or window cleanup closes it once the ticket is finished; its dispatch slot is freed on
   the next dispatch pass, so the answered ticket is resumed rather than refused as `worker
-  already reserved`. (A review-stage stop is the exception: see
+  already reserved`. (A review-stage or publish-stage stop is the exception: see
   [What still stops the machine](#what-still-stops-the-machine).)
 - **A held merge** — babysit logs exactly why and retries next tick. Merge by hand any
   time; babysit never fights you for it.
@@ -356,7 +356,7 @@ An `"interactive"` repo is unaffected — attended mode gives it nothing it did 
 have. The trivial fast path (which never consults autonomy) and a draft resumed after an
 earlier unattended escalation (still `approval: lean-resumed`) are unaffected too.
 
-The override reaches the review stage as well, through the origin marker that travels with `CENCI_ATTENDED`. An attended session is asked a review-stage gate in the pane, and so is a human sandbox session with `planning.attended` off: a human sandbox session with origin `host-config` is still asked in the pane. Any other `CENCI_ATTENDED=0` session (origin `config-unreadable` included) never is: it takes the ticket-posted stop under [What still stops the machine](#what-still-stops-the-machine), whatever the repo's `planning.autonomy`.
+The override reaches the review stage and the publish stage as well, through the origin marker that travels with `CENCI_ATTENDED`. An attended session is asked a review-stage gate or a publish-stage push or PR-create failure in the pane, and so is a human sandbox session with `planning.attended` off: a human sandbox session with origin `host-config` is still asked in the pane. Any other `CENCI_ATTENDED=0` session (origin `config-unreadable` included) never is: it takes the ticket-posted stop under [What still stops the machine](#what-still-stops-the-machine), whatever the repo's `planning.autonomy`.
 
 **In the sandbox.** The host's `~/.config/cenci/config.json` is invisible inside a `cenci
 sandbox` container, so the flag is forwarded at exec time as `CENCI_ATTENDED=1` or
@@ -677,6 +677,8 @@ reason. The same check runs again when the run reaches `cenci pipeline plan <id>
 session. A held ticket takes no concurrency slot.
 
 **A review-stage gate stops the run on the ticket.** A session is unattended when `CENCI_ATTENDED` is exactly `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`, which covers every session `cenci dispatch` launches. When such a session reaches an implementation review gate that would ask a person — a second malformed acceptance table, acceptance still failing after two fix rounds, a security finding with an unclear fix, a code-review decision, an issue that persists after two fix attempts, the completed-change verification's hard gate, or a fix round whose requirements are unclear — it does not ask in the pane. An unattended run that hits a review-stage gate posts a `review-stop` comment, sets `Input Needed` and is not resumed by dispatch. The comment names the gate and its blocking rows or findings, never file contents, configuration values, credentials or raw command output. A human re-runs `/cenci:implement <id>` from an attended session and answers in-session; replies on the ticket are never read as answers. Separately, a criterion whose own text names proof that exists only once the PR is open (CI, the PR head, the PR body or description, the PR's checks) is graded `pending-pr` in the pre-PR review instead of failing the check forever. It does not block the run, but each such row is listed unchecked in the PR body, and a PR with pending PR-time acceptance items has its `automerge:ok` grant revoked until a human verifies them.
+
+**A publish-stage failure stops the run on the ticket.** The same unattended test applies at the end of the run. An unattended run whose push or PR creation fails posts a `publish-stop` comment, sets `Input Needed` and is not resumed by dispatch. The comment names the gate (`push` or `pr-create`), a fixed failed-step label and the numeric exit status, never the failing command, its error output, credentials or URLs. A human re-runs `/cenci:implement <id>` from an attended session; replies on the ticket are never read as answers. A `gh pr create` failure that only says a pull request already exists, a `--force-with-lease` refusal, a remote-tip check and the accepted-size and pending-row holds are not part of this stop.
 
 **An unattended sizing stop parks the ticket.** When a lean run's plan still sizes `L`,
 recommends a split, or fails the size check, the Split Gate posts a sizing comment under the

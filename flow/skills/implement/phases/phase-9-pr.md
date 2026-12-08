@@ -2,7 +2,7 @@
 
 Read this file only when Phase 9 starts.
 
-This phase is pre-approved — commit, push, and create the PR without asking for confirmation. The only exceptions are the error cases defined below (a rebase conflict that needs a product decision, build/test/lint failures after rebase, an unresolved maintenance `fail`, push auth/network failures). A rebase conflict by itself is never a stop: `## Rebase Conflicts` below resolves it inside the run.
+This phase is pre-approved — commit, push, and create the PR without asking for confirmation. The only exceptions are the error cases defined below (a rebase conflict that needs a product decision, build/test/lint failures after rebase, an unresolved maintenance `fail`, push auth/network failures; in an unattended session, a push or PR-create failure takes `## Unattended Publish Stop` instead of asking). A rebase conflict by itself is never a stop: `## Rebase Conflicts` below resolves it inside the run.
 
 **Atomicity rule — always restart at Rebase.** Any (re)entry into this phase — a fresh run, or a re-run after an earlier attempt stopped mid-phase — MUST restart at the Rebase step below and run the steps in order: Rebase → build → test → lint → Maintenance Gate → Commit → Push → PR. Never resume directly at Commit, Push, or PR creation, even if a prior turn already reached one of those steps. This guarantees push/PR creation is always immediately preceded, in the same turn, by a passing rebase + build + test + lint on the current tree — main may have moved between turns, and a stale rebase/verify from an earlier turn cannot be trusted. This is a stateless, markdown-level rule (no marker file, no new state): rebase and re-verify are cheap and idempotent, so restarting from the top on every entry is always safe. The Commit step below handles the case where a prior turn already committed (nothing left to stage) so the restart cannot double-commit or error out. On last-child runs, this restart must also reconcile every externally effective parent-closing reference — the commit trailer, the PR body, and GitHub's `closingIssuesReferences` — to the fresh verdict this entry's Parent Close Gate produces; the phase never reuses a commit or PR whose parent reference disagrees with the current verdict.
 
@@ -263,7 +263,7 @@ git -C <worktree-path> log -1 FETCH_HEAD --format=%B
 
 If the fetched remote tip's message disagrees with the verdict's required reference (the same `close` → `Fixes #<parentId>` / `hold` → `Related to #<parentId>` check from the Commit step), stop, fail closed, and report the disagreement — do not claim the push is reconciled when the remote's own content says otherwise. A failed `fetch` or an unreadable `FETCH_HEAD` log ⇒ stop, fail closed, the same as a disagreement — never treat an unverifiable remote read as an implicit pass.
 
-If push fails due to sandbox/network/auth, show the exact command, and use `AskUserQuestion` ("Pushed, continue" / "Abort") to wait for the user to push manually before continuing.
+If push fails due to sandbox/network/auth, show the exact command, and use `AskUserQuestion` ("Pushed, continue" / "Abort") to wait for the user to push manually before continuing. In an unattended session, this gate takes `## Unattended Publish Stop` instead of asking.
 
 After a successful push (ticket mode only — ticketless mode has no ticket ID to key the artifact on), record the branch as a tracked artifact:
 
@@ -349,7 +349,7 @@ Create the PR with `gh pr create`. Write body content to `${TMPDIR:-/tmp}/cenci/
 
 If an earlier attempt already created the PR (a re-run re-entering after PR creation ran once), `gh pr create` fails with "a pull request for branch ... already exists." That is not a failure — run `gh pr view <branch> --json url,number -q '.url + " " + (.number | tostring)'` to recover the existing PR URL and number, and continue to Labels/Cleanup as if creation had just succeeded.
 
-If `gh pr create` fails for any other reason (auth, network, validation), show the exact failing command and its error output, and use `AskUserQuestion` ("Created, continue" / "Abort") to let the user resolve the issue and confirm before continuing to Labels/Cleanup, or abort the run — mirroring the Push gate above. On "Created, continue," re-run `gh pr view <branch> --json url,number -q '.url + " " + (.number | tostring)'` to obtain the PR URL/number before proceeding — the same recovery call as the "already exists" case above — since Labels/Cleanup and the Followup Ticket step below need it.
+If `gh pr create` fails for any other reason (auth, network, validation), show the exact failing command and its error output, and use `AskUserQuestion` ("Created, continue" / "Abort") to let the user resolve the issue and confirm before continuing to Labels/Cleanup, or abort the run — mirroring the Push gate above. On "Created, continue," re-run `gh pr view <branch> --json url,number -q '.url + " " + (.number | tostring)'` to obtain the PR URL/number before proceeding — the same recovery call as the "already exists" case above — since Labels/Cleanup and the Followup Ticket step below need it. In an unattended session, this gate takes `## Unattended Publish Stop` instead of asking.
 
 ### Parent-reference reconciliation (last child only)
 
@@ -757,3 +757,31 @@ If an earlier attempt already cascaded `--parent` under a prior `close` verdict 
 The parent's real completion is reconciled by `cenci babysit` at merge time, not decided here: babysit re-reads the live native sub-issue graph and the parent's comment thread for a `parent-gap-report` marker on every merged PR, and closes/relabels the parent to `Implemented` only when every sub-issue reads `CLOSED` and no marker is present (see the babysit skill's Safety guarantees section). A `close` verdict here only makes the last-child commit carry `Fixes #<parentId>` (see Commit above), so the parent appears in the PR's `closingIssuesReferences` and this merge is the tick that triggers babysit's reconciliation — a plan-time `isLastChild` value is never itself what closes the parent.
 
 The `Working` → `In Review` → `Implemented` progression finishes on merge: the `cenci babysit` supervisor swaps `In Review` for `Implemented` on any issue closed by the merged PR (see the babysit skill's Safety guarantees section). PR-open never applies `Implemented`.
+
+## Unattended Publish Stop
+
+This section runs only when `## Push` or `## PR` routes to it and is not a sequential step. When the predicate below is true, the two Phase 9 error gates — the Push gate (a sandbox, network or auth failure of the push) and the `gh pr create` gate (any failure other than "already exists") — run this routine instead of asking: nobody is at the pane to answer, so the failure is posted on the ticket and the session ends. It is the publish-stage form of `phases/phase-6-7-review.md`'s `## Unattended Review Stop`. This path never calls `AskUserQuestion`.
+
+The predicate is the one defined once in `phases/phase-6-7-review.md`'s `## Unattended Review Stop`; this phase does not define it again. A session where `CENCI_ATTENDED` is `0` with origin `host-config` is attended. A session where `CENCI_ATTENDED` is absent or `1` is attended. Any value of `CENCI_ATTENDED` other than exactly `0` is attended. When the predicate is false, both gates still ask via `AskUserQuestion` exactly as before, and none of the steps below runs.
+
+These never take this routine, because each is a stop-and-report case and not a question gate: the "already exists" recovery, a `--force-with-lease` refusal, a fail-closed remote-tip check, and an unverified accepted-size or pending-row hold. They behave exactly as written above in both cases.
+
+The routine, in order (a ticketless run has no ticket to post on, so it skips steps 2 and 3, reports the body file's path in the session output instead, then runs step 4 and ends without asking):
+
+1. **Write the body** with the `Write` tool to `${TMPDIR:-/tmp}/cenci/cenci-publish-stop-<id>-<session-uuid>.md` (the slug in ticketless mode) after `mkdir -p "${TMPDIR:-/tmp}/cenci"` has been confirmed to succeed. It opens with the blockquoted banner
+
+   > 🤖 **cenci** — publish-stage stop posted by `/cenci:implement` (Phase 9).
+   > Dispatch does not resume this stop automatically; re-run `/cenci:implement <id>` from an attended session.
+
+   then a blank line, the gate name (`push` or `pr-create`), the failed step and its exit status, a blank line, and `<!-- cenci-publish-stop -->` on its own non-blockquoted line (never inside the blockquote — see `docs/comment-attribution.md`). If the `mkdir` or the `Write` fails, name that failure in the session output, skip the post, still run the label step (unless ticketless), then run step 4 and end the session without asking.
+2. **Post** it with `gh issue comment <id> --repo <owner>/<repo> --body-file <file>` and verify the post; retry the post once, and if it fails again, still run step 3 and name the failed post in the session output, so the ticket is never left `Working` on a dead window. The post is verified only when the command exits 0 and returns the comment URL; that URL goes to the session output only and is never written into a ticket body.
+3. **Swap the label**: run `cenci pipeline label <id> --transition input-needed` (it also removes `Working`) and surface any `errors[]`. When `errors[]` is non-empty, report them, then run step 4 and end the session without asking. A label-step failure is a non-zero exit, unparseable output or a non-empty `errors[]`, and the session output names it. If both the post and the label step fail, name both failures in the session output, then run step 4 and end the session without asking; nothing new is done to the ticket.
+4. **Report the comment link and end the session**: stop every background shell this run started, keep the worktree, branch and plan, and do not run `## Cleanup`, `## Babysit` or `## Labels`.
+
+**What the body carries:** the failed step is a fixed label (`plain push`, `force-with-lease retry` or `PR creation`) and the numeric exit status, never command text. The stop body never carries the failing command, its error output, file contents, configuration values, credentials, tokens or URLs, because auth or network error output can carry them; this rule takes precedence over the attended gates' "show the exact command and its error output" wording (#979). Hold to this on every field of the posting path.
+
+**No draft, no nonce.** This path writes no `awaiting-input` draft, mints no nonce and runs no `cenci pipeline await-input`: the plan stays `status: planned`. Dispatch does not resume an `Input Needed` ticket whose plan is not `awaiting-input`.
+
+**Re-entry.** A later unattended run that hits the same gate again posts one new `publish-stop` comment and stops again, without asking: the routine never reads a ticket reply as an answer. A human resolves the stop by re-running `/cenci:implement <id>` from an attended session and answering in-session.
+
+**PR creation failing after a successful push.** If `gh pr create` fails after the push succeeded, the branch artifact recorded after the push stays in place: the stop does not remove it. Because the stop keeps the worktree, branch and plan, the next run restarts at `## Rebase` under the atomicity rule and re-pushes before it creates the PR.
