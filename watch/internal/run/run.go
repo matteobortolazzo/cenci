@@ -1,6 +1,7 @@
 package run
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -8,9 +9,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -105,6 +108,14 @@ type Opts struct {
 	// config") for the skill-side resolution order.
 	Unattended bool
 
+	// RemoteControl (#1645) asks the Claude refine sandbox launch to name its
+	// session `<owner>/<repo> #<ticket>` through Claude's native interactive
+	// `--remote-control=<name>` flag, so the Claude app lists it. Only `cenci run`
+	// sets it; dispatch and babysit never do. Run refuses an unsupported
+	// combination with ErrRemoteControlUnsupported, and a missing GitHub origin
+	// with a plain error, both before anything is spawned.
+	RemoteControl bool
+
 	// StopQuestionsPane (#1630) adds CENCI_STOP_QUESTIONS=pane next to the
 	// CENCI_ATTENDED=0 pin, so a dispatched Claude session of a repo that opted
 	// in with dispatch.repos[].stopQuestions: "pane" learns it should ask its
@@ -123,7 +134,9 @@ type Opts struct {
 	Out io.Writer
 
 	// Warn receives the warning printed when the launch directory cannot be
-	// recorded on the new window (#1250); nil defaults to os.Stderr.
+	// recorded on the new window (#1250) and the "requested" note of a
+	// --remote-control launch once its window or terminal exists (#1645); nil
+	// defaults to os.Stderr.
 	Warn io.Writer
 
 	// EnsureDaemon starts the cenci daemon if it isn't already running,
@@ -156,8 +169,9 @@ type Opts struct {
 // resolution and spawns nothing. Before anything is spawned it refuses, without
 // wrapping ErrWindowSpawned, a disabled agent (ErrAgentDisabled), a missing
 // template (ErrMissingTemplate), an unsatisfied sandbox request
-// (ErrSandboxUnavailable) and a host Codex launch whose installed plugin lacks
-// the workflow's adapter (ErrAdapterUnavailable).
+// (ErrSandboxUnavailable), a host Codex launch whose installed plugin lacks
+// the workflow's adapter (ErrAdapterUnavailable) and an unsupported
+// --remote-control combination (ErrRemoteControlUnsupported).
 func Run(opts Opts, ctrl Controller) error {
 	out := opts.Out
 	if out == nil {
@@ -196,6 +210,17 @@ func Run(opts Opts, ctrl Controller) error {
 		sandbox, sandboxSource = true, "by the sandbox-on default (#98)"
 	}
 
+	// The Remote Control opt-in (#1645) is refused, and its session named, before
+	// BuildCommand output is used: nothing below LookPath, tmux, Herdr or the
+	// daemon runs for a launch that cannot succeed.
+	var remoteName string
+	if opts.RemoteControl {
+		remoteName, err = remoteControlSession(opts, cfg, agent, sandbox)
+		if err != nil {
+			return err
+		}
+	}
+
 	// 2 + 5. Resolve template and build the launcher command. Every refusal
 	// here (disabled agent, missing template, unsatisfied sandbox) precedes
 	// session resolution, so nothing is spawned and none wraps ErrWindowSpawned.
@@ -205,6 +230,11 @@ func Run(opts Opts, ctrl Controller) error {
 	}
 	if err != nil {
 		return err
+	}
+	if remoteName != "" {
+		if argv, err = insertRemoteControl(argv, remoteName); err != nil {
+			return err
+		}
 	}
 	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
 		command := argv[0]
@@ -261,7 +291,7 @@ func Run(opts Opts, ctrl Controller) error {
 	}
 	switch opts.Backend {
 	case "herdr":
-		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), out, ensure)
+		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), remoteName, out, ensure)
 	case "", "tmux":
 	default:
 		return fmt.Errorf("unknown terminal backend %q", opts.Backend)
@@ -321,8 +351,12 @@ func Run(opts Opts, ctrl Controller) error {
 
 	// 7. Dry-run: print the resolution and stop before touching tmux state.
 	if opts.DryRun {
-		_, err := fmt.Fprintf(out, "session: %s\nwindow:  %s\ncommand: %s\ntemplate: %s\n",
+		text := fmt.Sprintf("session: %s\nwindow:  %s\ncommand: %s\ntemplate: %s\n",
 			session, name, shellCommand, cfg.TemplateProvenance(agent, opts.Workflow))
+		if remoteName != "" {
+			text += remoteControlLine(remoteName) + "\n"
+		}
+		_, err := io.WriteString(out, text)
 		return err
 	}
 
@@ -349,6 +383,11 @@ func Run(opts Opts, ctrl Controller) error {
 	if err := ctrl.NewWindow(socket, exactSession, name, shellCommand); err != nil {
 		return fmt.Errorf("creating window %q in session %q: %w", name, session, err)
 	}
+	// The request has been made once the window exists, even if a later step
+	// fails: say so, and only that (cenci cannot observe a mobile connection).
+	if remoteName != "" {
+		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlLine(remoteName))
+	}
 	// Pin the name so the daemon flags the window ManuallyNamed and preserves
 	// the join key instead of renaming it to the detected task.
 	target := exactSession + ":=" + name
@@ -363,14 +402,87 @@ func Run(opts Opts, ctrl Controller) error {
 	// failure must never wrap ErrWindowSpawned, which dispatch reads as a failed
 	// launch.
 	if err := recordRepoDir(ctrl, socket, target, opts.Dir); err != nil {
-		warn := opts.Warn
-		if warn == nil {
-			warn = os.Stderr
-		}
-		_, _ = fmt.Fprintf(warn, "warning: could not record the launch directory on window %s: %v; window will not be auto-closed\n",
+		_, _ = fmt.Fprintf(opts.warnWriter(), "warning: could not record the launch directory on window %s: %v; window will not be auto-closed\n",
 			session+":"+name, err)
 	}
 	return nil
+}
+
+// warnWriter is where Run's stderr-bound text goes: Opts.Warn, else os.Stderr.
+func (o Opts) warnWriter() io.Writer {
+	if o.Warn == nil {
+		return os.Stderr
+	}
+	return o.Warn
+}
+
+// errRemoteControlOrigin is the fixed message for a launch whose session cannot
+// be named. It deliberately wraps nothing: ticketstate's errors keep a remote
+// URL's scheme, host and path, and this feature prints no URL (#1645).
+var errRemoteControlOrigin = errors.New("--remote-control needs the repository's GitHub origin remote (owner/repo) to name the session")
+
+// remoteControlOriginTimeout bounds the two git calls that resolve the origin.
+const remoteControlOriginTimeout = 10 * time.Second
+
+// remoteControlSession checks that the --remote-control launch is a supported
+// combination and returns the session name `<owner>/<repo> #<ticket>`. An
+// unsupported combination returns ErrRemoteControlUnsupported with a one-line
+// detail naming the part (the ticket text is never echoed); a repository whose
+// GitHub origin cannot be read returns errRemoteControlOrigin. Nothing has been
+// spawned either way.
+func remoteControlSession(opts Opts, cfg FileConfig, agent string, sandbox bool) (string, error) {
+	unsupported := func(detail string) error { return fmt.Errorf("%w %s", ErrRemoteControlUnsupported, detail) }
+	number, numbered := leadingTicketNumber(opts.Ticket)
+	switch pin := os.Getenv("CENCI_ATTENDED"); {
+	case opts.Unattended:
+		return "", unsupported("with --unattended")
+	case !sandbox && opts.SandboxSet:
+		return "", unsupported("without the sandbox (--no-sandbox)")
+	case !sandbox:
+		return "", unsupported(`without the sandbox ("sandbox": false in ` + cfg.configRef() + ")")
+	case agent != "claude":
+		return "", unsupported(fmt.Sprintf("with agent %q (Claude only)", agent))
+	case opts.Workflow != "refine":
+		return "", unsupported(fmt.Sprintf("with workflow %q (refine only)", opts.Workflow))
+	case !numbered:
+		return "", unsupported("without a ticket whose first word is a positive integer")
+	case !cfg.builtinClaudeRefine():
+		return "", unsupported("with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand")
+	case pin != "" && pin != "1":
+		// launchHerdr forwards such a value as an unattended pin; the opt-in is an
+		// attended interview. An empty value counts as unset, as it does there.
+		return "", unsupported("with an inherited CENCI_ATTENDED other than 1")
+	}
+
+	dir, err := launchRepoDir(opts.Dir)
+	if err != nil {
+		return "", errRemoteControlOrigin
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
+	defer cancel()
+	id, err := (&ticketstate.Resolver{}).Resolve(ctx, dir)
+	if err != nil {
+		return "", errRemoteControlOrigin
+	}
+	return id.Repo.Owner + "/" + id.Repo.Name + " #" + number, nil
+}
+
+// leadingTicketNumber returns the first word of ticket, as written, when it is a
+// positive integer: ASCII digits only, at least one of them non-zero. The window
+// name uses the same word, so the session and the window stay aligned.
+func leadingTicketNumber(ticket string) (string, bool) {
+	fields := strings.Fields(ticket)
+	if len(fields) == 0 || !isNumeric(fields[0]) || strings.Trim(fields[0], "0") == "" {
+		return "", false
+	}
+	return fields[0], true
+}
+
+// remoteControlLine is the one honest statement of a --remote-control launch,
+// printed in the dry-run output and on stderr after the spawn: cenci can only
+// say the connection was requested, never that a phone connected.
+func remoteControlLine(name string) string {
+	return fmt.Sprintf("remote-control: requested as %q (not a confirmed mobile connection)", name)
 }
 
 // recordRepoDir writes the absolute launch directory onto the window as

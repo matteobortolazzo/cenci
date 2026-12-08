@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1607,6 +1608,391 @@ func TestRunExplicitSocketWinsOverTMUX(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	requireSocketCalls(t, m, "/s/b", "IsGroupedSession", "NewWindow", "SetWindowOption", "SetWindowOption")
+}
+
+// --- #1645: the opt-in off leaves every launch byte-identical ---
+
+// TestRunOptInOffOutputsAreGolden pins, as literals captured from the code as it
+// stood before --remote-control existed, the dry-run output of the launches the
+// opt-in must never change, plus the recorded argv of a real tmux launch and the
+// absence of any stderr note.
+func TestRunOptInOffOutputsAreGolden(t *testing.T) {
+	override := `{"agents":{"claude":{"workflows":{"refine":{"args":["--","/custom {ticket}"],"sandboxArgs":["--","/custom {ticket}"]}}}}}`
+	for _, tc := range []struct {
+		name, config string
+		set          func(*Opts)
+		want         string
+	}{
+		{"refine tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "refine", "42" },
+			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		{"refine herdr", "", func(o *Opts) {
+			o.Workflow, o.Ticket, o.Backend, o.Dir = "refine", "42", "herdr", "/work/repo"
+		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		{"implement tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "implement", "42" },
+			"session: work\nwindow:  42-implement\ncommand: cenci open -- '/cenci:implement 42'\ntemplate: built-in\n"},
+		{"refine codex", "", func(o *Opts) { o.Workflow, o.Ticket, o.Agent = "refine", "42", "codex" },
+			"session: work\nwindow:  42-refine\ncommand: cenci open --agent codex -- '$cenci:refine 42'\ntemplate: built-in\n"},
+		{"refine unattended", "", func(o *Opts) { o.Workflow, o.Ticket, o.Unattended = "refine", "42", true },
+			"session: work\nwindow:  42-refine\ncommand: CENCI_ATTENDED=0 cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		{"refine with a file-overridden template", override, func(o *Opts) { o.Workflow, o.Ticket = "refine", "42" },
+			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/custom 42'\ntemplate: built-in\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CENCI_ATTENDED", "")
+			var warn bytes.Buffer
+			o := runCase(t, tc.config, true, func(opts *Opts) {
+				opts.Session = "work"
+				opts.Warn = &warn
+				tc.set(opts)
+			})
+			if o.err != nil {
+				t.Fatalf("Run: %v", o.err)
+			}
+			if o.out != tc.want {
+				t.Errorf("dry-run output = %q, want %q", o.out, tc.want)
+			}
+			if warn.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing", warn.String())
+			}
+		})
+	}
+
+	t.Run("refine tmux real launch", func(t *testing.T) {
+		var warn bytes.Buffer
+		o := runCase(t, "", false, func(opts *Opts) {
+			opts.Workflow, opts.Ticket, opts.Session, opts.Warn = "refine", "42", "work", &warn
+			opts.Dir = "/work/repo"
+		})
+		if o.err != nil {
+			t.Fatalf("Run: %v", o.err)
+		}
+		const wantCmd = "cd /work/repo && cenci open -- '/cenci:refine 42'"
+		if len(o.ctrl.windows) != 1 || o.ctrl.windows[0] != (winCall{"=work", "42-refine", wantCmd}) {
+			t.Errorf("windows = %+v, want one 42-refine window running %q", o.ctrl.windows, wantCmd)
+		}
+		if warn.Len() != 0 {
+			t.Errorf("stderr = %q, want nothing", warn.String())
+		}
+	})
+}
+
+// --- #1645: the --remote-control opt-in ---
+
+const (
+	rcWidgetsOrigin = "https://github.com/acme/widgets.git"
+	rcWidgetsNote   = `remote-control: requested as "acme/widgets #42" (not a confirmed mobile connection)`
+	rcWidgetsPrompt = `'--remote-control=acme/widgets #42' '/cenci:refine 42'`
+)
+
+// rcRepo creates a git repository named name under a fresh temp directory, with
+// an origin remote when origin is non-empty, and returns its absolute path.
+func rcRepo(t *testing.T, name, origin string) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), name)
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rcGit(t, dir, "init")
+	if origin != "" {
+		rcGit(t, dir, "remote", "add", "origin", origin)
+	}
+	return dir
+}
+
+func rcGit(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", dir}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+// unpinAttended clears an ambient CENCI_ATTENDED, which a --remote-control launch
+// reads: an empty value counts as unset.
+func unpinAttended(t *testing.T) { t.Setenv("CENCI_ATTENDED", "") }
+
+// rcCase runs a refine of ticket 42 with the opt-in on from dir, on tmux session
+// "work", and returns the outcome and what Run wrote to stderr.
+func rcCase(t *testing.T, dir, config string, dryRun bool, set func(*Opts)) (runOutcome, *bytes.Buffer) {
+	t.Helper()
+	var warn bytes.Buffer
+	o := runCase(t, config, dryRun, func(opts *Opts) {
+		opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
+		opts.RemoteControl, opts.Warn = true, &warn
+		if set != nil {
+			set(opts)
+		}
+	})
+	return o, &warn
+}
+
+func requireNoURL(t *testing.T, label, text string) {
+	t.Helper()
+	if strings.Contains(text, "http") {
+		t.Errorf("%s leaks a URL: %q", label, text)
+	}
+}
+
+// AC1/AC2 and the edge cases: the element sits after `cenci open --`, before the
+// prompt, in the dry-run output and the spawned window alike, and the note
+// follows the spawn on stderr.
+func TestRunRemoteControlNamesTheSessionFromOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		name, repo, origin, config, ticket, model, tail string
+	}{
+		{"plain", "repo", rcWidgetsOrigin, "", "42", "", "cenci open -- " + rcWidgetsPrompt},
+		{"scp-style origin", "repo", "git@github.com:acme/widgets.git", "", "42", "", "cenci open -- " + rcWidgetsPrompt},
+		{"model override", "repo", rcWidgetsOrigin, "", "42", "m", "cenci open --model m -- " + rcWidgetsPrompt},
+		{"trailing context", "repo", rcWidgetsOrigin, "", "42 focus on the API", "",
+			"cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42 focus on the API'"},
+		{"file sets only model and command", "repo", rcWidgetsOrigin,
+			`{"agents":{"claude":{"command":"my-claude","model":"sonnet"}}}`, "42", "",
+			"cenci open --model sonnet -- " + rcWidgetsPrompt},
+		{"other repository", "repo", "https://github.com/acme/gadgets.git", "", "42", "",
+			"cenci open -- '--remote-control=acme/gadgets #42' '/cenci:refine 42'"},
+		{"directory with a space", "my repo", rcWidgetsOrigin, "", "42", "", "cenci open -- " + rcWidgetsPrompt},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				unpinAttended(t)
+				dir := rcRepo(t, tc.repo, tc.origin)
+				wantCmd := "cd " + shellQuote(dir) + " && " + tc.tail
+				_, name, _ := strings.Cut(tc.tail, "'--remote-control=")
+				name, _, _ = strings.Cut(name, "' ")
+				wantNote := `remote-control: requested as "` + name + `" (not a confirmed mobile connection)`
+
+				o, warn := rcCase(t, dir, tc.config, mode.dryRun, func(opts *Opts) {
+					opts.Ticket, opts.Model = tc.ticket, tc.model
+				})
+
+				if o.err != nil {
+					t.Fatalf("Run: %v", o.err)
+				}
+				requireNoURL(t, "stdout", o.out)
+				requireNoURL(t, "stderr", warn.String())
+				if mode.dryRun {
+					want := "session: work\nwindow:  42-refine\ncommand: " + wantCmd + "\ntemplate: built-in\n" + wantNote + "\n"
+					if o.out != want {
+						t.Errorf("dry-run output = %q, want %q", o.out, want)
+					}
+					if warn.Len() != 0 {
+						t.Errorf("dry-run stderr = %q, want nothing", warn.String())
+					}
+					return
+				}
+				if len(o.ctrl.windows) != 1 || o.ctrl.windows[0] != (winCall{"=work", "42-refine", wantCmd}) {
+					t.Errorf("windows = %+v, want one 42-refine window running %q", o.ctrl.windows, wantCmd)
+				}
+				if got := warn.String(); got != wantNote+"\n" {
+					t.Errorf("stderr = %q, want the requested note %q", got, wantNote)
+				}
+				if strings.Contains(o.ctrl.windows[0].cmd, "CENCI_ATTENDED") {
+					t.Errorf("command %q pins CENCI_ATTENDED, want it left unset", o.ctrl.windows[0].cmd)
+				}
+			})
+		}
+	}
+}
+
+// AC1: the Herdr dry-run prints the same line, and the vector ends with the same
+// agent argv (the printed command is shell-quoted; the launched argv is not).
+func TestRunRemoteControlHerdrDryRun(t *testing.T) {
+	unpinAttended(t)
+	dir := rcRepo(t, "repo", rcWidgetsOrigin)
+
+	o, warn := rcCase(t, dir, "", true, func(opts *Opts) { opts.Backend = "herdr" })
+
+	if o.err != nil {
+		t.Fatalf("Run: %v", o.err)
+	}
+	wantTail := "cenci open -- " + rcWidgetsPrompt + "\ntemplate: built-in\n" + rcWidgetsNote + "\n"
+	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
+		t.Errorf("dry-run output = %q, want a herdr-core command ending %q", o.out, wantTail)
+	}
+	requireNoURL(t, "stdout", o.out)
+	if warn.Len() != 0 {
+		t.Errorf("dry-run stderr = %q, want nothing", warn.String())
+	}
+}
+
+// The note is printed once the window exists, even when a later step fails with
+// ErrWindowSpawned; a window that never opens prints none.
+func TestRunRemoteControlNotePrintedOnlyAfterWindowOpens(t *testing.T) {
+	unpinAttended(t)
+	dir := rcRepo(t, "repo", rcWidgetsOrigin)
+
+	t.Run("window spawn fails", func(t *testing.T) {
+		unpinAttended(t)
+		var warn bytes.Buffer
+		opts := noConfigOpts(t)
+		opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
+		opts.RemoteControl, opts.Warn = true, &warn
+		m := &mockCtrl{newWindowErr: errors.New("tmux refused")}
+		if err := Run(opts, m); err == nil || errors.Is(err, ErrWindowSpawned) {
+			t.Fatalf("Run err = %v, want a plain NewWindow failure", err)
+		}
+		if warn.Len() != 0 {
+			t.Errorf("stderr = %q, want no note for a window that never opened", warn.String())
+		}
+	})
+	t.Run("post-spawn failure", func(t *testing.T) {
+		unpinAttended(t)
+		var warn bytes.Buffer
+		opts := noConfigOpts(t)
+		opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
+		opts.RemoteControl, opts.Warn = true, &warn
+		m := &mockCtrl{optErrByKey: map[string]error{"automatic-rename": errors.New("tmux refused")}}
+		if err := Run(opts, m); !errors.Is(err, ErrWindowSpawned) {
+			t.Fatalf("Run err = %v, want ErrWindowSpawned", err)
+		}
+		if got := warn.String(); got != rcWidgetsNote+"\n" {
+			t.Errorf("stderr = %q, want the note: the request was made", got)
+		}
+	})
+}
+
+// AC5: every unsupported combination is refused with the sentinel and a
+// one-line message naming the part, before any controller call, daemon start or
+// dry-run output, and the ticket text is never echoed.
+func TestRunRemoteControlRejectsUnsupportedCombinations(t *testing.T) {
+	const (
+		prefix          = "--remote-control is not supported "
+		wantTicketError = prefix + "without a ticket whose first word is a positive integer"
+		wantOverride    = prefix + "with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand"
+	)
+	setTicket := func(ticket string) func(*Opts) { return func(o *Opts) { o.Ticket = ticket } }
+	for _, tc := range []struct {
+		name, config, attended string
+		set                    func(*Opts)
+		want                   string
+	}{
+		{"unattended", "", "", func(o *Opts) { o.Unattended = true }, prefix + "with --unattended"},
+		{"--no-sandbox", "", "", func(o *Opts) { o.SandboxSet, o.Sandbox = true, false }, prefix + "without the sandbox (--no-sandbox)"},
+		{"sandbox false in config", `{"sandbox":false}`, "", nil, prefix + `without the sandbox ("sandbox": false in @CONFIG@)`},
+		{"--agent codex", "", "", func(o *Opts) { o.Agent = "codex" }, prefix + `with agent "codex" (Claude only)`},
+		{"defaultAgent codex", `{"defaultAgent":"codex"}`, "", nil, prefix + `with agent "codex" (Claude only)`},
+		{"workflow implement", "", "", func(o *Opts) { o.Workflow = "implement" }, prefix + `with workflow "implement" (refine only)`},
+		{"no ticket", "", "", setTicket(""), wantTicketError},
+		{"blank ticket", "", "", setTicket("   "), wantTicketError},
+		{"non-numeric ticket", "", "", setTicket("fix-login"), wantTicketError},
+		{"zero ticket", "", "", setTicket("0"), wantTicketError},
+		{"all-zero ticket", "", "", setTicket("000 x"), wantTicketError},
+		{"hash ticket", "", "", setTicket("#42"), wantTicketError},
+		{"negative ticket", "", "", setTicket("-1"), wantTicketError},
+		{"non-ASCII digits", "", "", setTicket("４２"), wantTicketError},
+		{"digits then letters", "", "", setTicket("42x"), wantTicketError},
+		{"args override", `{"agents":{"claude":{"workflows":{"refine":{"args":["--","/mine {ticket}"]}}}}}`, "", nil, wantOverride},
+		{"sandboxArgs override", `{"agents":{"claude":{"workflows":{"refine":{"sandboxArgs":["--","/mine {ticket}"]}}}}}`, "", nil, wantOverride},
+		{"sandboxCommand override", `{"agents":{"claude":{"sandboxCommand":"my open"}}}`, "", nil, wantOverride},
+		{"inherited CENCI_ATTENDED=0", "", "0", nil, prefix + "with an inherited CENCI_ATTENDED other than 1"},
+		{"inherited CENCI_ATTENDED=true", "", "true", nil, prefix + "with an inherited CENCI_ATTENDED other than 1"},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				unpinAttended(t)
+				if tc.attended != "" {
+					t.Setenv("CENCI_ATTENDED", tc.attended)
+				}
+				dir := rcRepo(t, "repo", rcWidgetsOrigin)
+
+				o, warn := rcCase(t, dir, tc.config, mode.dryRun, tc.set)
+
+				if !errors.Is(o.err, ErrRemoteControlUnsupported) || errors.Is(o.err, ErrWindowSpawned) {
+					t.Fatalf("Run err = %v, want ErrRemoteControlUnsupported and not ErrWindowSpawned", o.err)
+				}
+				want := strings.ReplaceAll(tc.want, "@CONFIG@", o.configPath)
+				if o.err.Error() != want {
+					t.Errorf("error = %q, want %q", o.err.Error(), want)
+				}
+				assertNothingSpawned(t, o)
+				if len(o.ctrl.socketCalls) != 0 {
+					t.Errorf("Controller calls = %+v, want none", o.ctrl.socketCalls)
+				}
+				if warn.Len() != 0 {
+					t.Errorf("stderr = %q, want nothing", warn.String())
+				}
+			})
+		}
+	}
+}
+
+// Accepted look-alikes: an inherited CENCI_ATTENDED of 1 or an empty one, and a
+// file that overrides only the host command or the model.
+func TestRunRemoteControlAcceptsAttendedAndNonOverridingFiles(t *testing.T) {
+	for _, tc := range []struct{ name, attended, config string }{
+		{"CENCI_ATTENDED=1", "1", ""},
+		{"CENCI_ATTENDED empty", "", ""},
+		{"file overrides only the host command", "", `{"agents":{"claude":{"command":"my-claude"}}}`},
+		{"file overrides only the model", "", `{"agents":{"claude":{"model":"sonnet"}}}`},
+		{"file adds another workflow", "", `{"agents":{"claude":{"workflows":{"mine":{"args":["--","x"]}}}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("CENCI_ATTENDED", tc.attended)
+			dir := rcRepo(t, "repo", rcWidgetsOrigin)
+			o, _ := rcCase(t, dir, tc.config, false, nil)
+			if o.err != nil {
+				t.Fatalf("Run: %v", o.err)
+			}
+			if len(o.ctrl.windows) != 1 {
+				t.Errorf("windows = %+v, want one", o.ctrl.windows)
+			}
+		})
+	}
+}
+
+// A refusal precedes the Herdr launcher lookup too: it never reaches herdr-core.
+func TestRunRemoteControlRefusalPrecedesHerdrLookup(t *testing.T) {
+	unpinAttended(t)
+	dir := rcRepo(t, "repo", rcWidgetsOrigin)
+	t.Setenv("PATH", t.TempDir())
+
+	o, _ := rcCase(t, dir, "", false, func(opts *Opts) { opts.Backend, opts.Unattended = "herdr", true })
+
+	if !errors.Is(o.err, ErrRemoteControlUnsupported) {
+		t.Fatalf("Run err = %v, want ErrRemoteControlUnsupported before any launcher lookup", o.err)
+	}
+	assertNothingSpawned(t, o)
+}
+
+// AC6/AC10: a missing or unparsable GitHub origin, or no repository at all, fails
+// closed with one fixed message that carries no URL, in dry-run and real runs,
+// and never counts as an unsupported combination or a spawned window.
+func TestRunRemoteControlNeedsAGitHubOrigin(t *testing.T) {
+	const want = "--remote-control needs the repository's GitHub origin remote (owner/repo) to name the session"
+	for _, tc := range []struct {
+		name string
+		dir  func(t *testing.T) string
+	}{
+		{"no origin remote", func(t *testing.T) string { return rcRepo(t, "repo", "") }},
+		{"unparsable origin", func(t *testing.T) string { return rcRepo(t, "repo", "https://user:secret@example.com/onlyone") }},
+		{"not a repository", func(t *testing.T) string { return t.TempDir() }},
+	} {
+		for _, backend := range []string{"", "herdr"} {
+			for _, mode := range runModes() {
+				t.Run(tc.name+"/"+backend+"/"+mode.name, func(t *testing.T) {
+					unpinAttended(t)
+					o, warn := rcCase(t, tc.dir(t), "", mode.dryRun, func(opts *Opts) { opts.Backend = backend })
+
+					if o.err == nil || o.err.Error() != want {
+						t.Fatalf("Run err = %v, want %q", o.err, want)
+					}
+					if errors.Is(o.err, ErrRemoteControlUnsupported) || errors.Is(o.err, ErrWindowSpawned) {
+						t.Errorf("Run err = %v, want neither ErrRemoteControlUnsupported nor ErrWindowSpawned", o.err)
+					}
+					requireNoURL(t, "error", o.err.Error())
+					if strings.Contains(o.err.Error(), "secret") {
+						t.Errorf("error %q leaks credential text", o.err)
+					}
+					assertNothingSpawned(t, o)
+					if len(o.ctrl.socketCalls) != 0 {
+						t.Errorf("Controller calls = %+v, want none", o.ctrl.socketCalls)
+					}
+					if warn.Len() != 0 {
+						t.Errorf("stderr = %q, want nothing", warn.String())
+					}
+				})
+			}
+		}
+	}
 }
 
 // A socket that fails the shape check, or a $TMUX with an empty socket field

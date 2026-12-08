@@ -24,7 +24,12 @@ const herdrLaunchScript = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED
 // Herdr Core owns the new PTY and its environment. Specify the cwd and clear
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
-func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance string, out io.Writer, ensureDaemon func()) error {
+//
+// remoteControl is the --remote-control session name (#1645), or "" when the
+// opt-in is off, which leaves every byte of the output unchanged. argv already
+// carries the name; this only adds the "requested" line to the dry run and the
+// note to stderr once the terminal exists.
+func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance, remoteControl string, out io.Writer, ensureDaemon func()) error {
 	dir, err := launchRepoDir(opts.Dir)
 	if err != nil {
 		return fmt.Errorf("resolving Herdr working directory: %w", err)
@@ -37,7 +42,11 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		"--", "/bin/sh", "-c", herdrLaunchScript, "cenci-run", pin, hostProfile}
 	args = append(args, argv...)
 	if opts.DryRun {
-		_, err := fmt.Fprintf(out, "backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)
+		text := fmt.Sprintf("backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)
+		if remoteControl != "" {
+			text += remoteControlLine(remoteControl) + "\n"
+		}
+		_, err := io.WriteString(out, text)
 		return err
 	}
 	path, err := exec.LookPath("herdr-core")
@@ -68,6 +77,11 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	if json.Unmarshal(data, &receipt) != nil || !herdrLocalAddress.MatchString(receipt.Address) {
 		return fmt.Errorf("invalid Herdr Core launch receipt; inspect herdr-core ls before retrying")
 	}
-	_, err = fmt.Fprintln(out, receipt.Address)
+	if _, err = fmt.Fprintln(out, receipt.Address); err != nil {
+		return err
+	}
+	if remoteControl != "" {
+		_, err = fmt.Fprintln(opts.warnWriter(), remoteControlLine(remoteControl))
+	}
 	return err
 }

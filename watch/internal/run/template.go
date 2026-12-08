@@ -108,7 +108,8 @@ type FileConfig struct {
 }
 
 // Sentinels for the pre-spawn failure classes BuildCommand and Run report
-// (the first three come from BuildCommand, ErrAdapterUnavailable from Run).
+// (the first three come from BuildCommand, ErrAdapterUnavailable and
+// ErrRemoteControlUnsupported from Run).
 // Callers (dispatch, babysit) detect them with errors.Is; none of them ever
 // wraps ErrWindowSpawned because nothing has been spawned yet.
 var (
@@ -127,6 +128,14 @@ var (
 	// BuildCommand (which stays a pure resolver), and never wraps
 	// ErrWindowSpawned.
 	ErrAdapterUnavailable = errors.New("codex adapter unavailable")
+	// ErrRemoteControlUnsupported marks a `--remote-control` launch whose
+	// combination is not supported: unattended, host, a non-Claude agent, a
+	// workflow other than refine, a ticket that does not lead with a number, a
+	// file-overridden refine template or sandbox command, or an inherited
+	// CENCI_ATTENDED other than 1 (#1645). It is raised by Run before anything is
+	// resolved or spawned, `cenci run` exits 2 on it, and it never wraps
+	// ErrWindowSpawned.
+	ErrRemoteControlUnsupported = errors.New("--remote-control is not supported")
 )
 
 // DisabledAgent reports whether launches of agent are refused and why. It
@@ -211,6 +220,33 @@ func (fc FileConfig) TemplateProvenance(agent, workflow string) string {
 		return "built-in"
 	}
 	return "user-defined (" + fc.configRef() + ")"
+}
+
+// builtinClaudeRefine reports whether the config still launches Claude's refine
+// workflow exactly as the built-in does: the same refine args and sandboxArgs and
+// the same trimmed sandboxCommand, compared by value after the file was merged
+// (#1645). A file that sets only the host command or the model changes neither,
+// so it is not an override: the host command is unused in the sandbox and the
+// model rides through `cenci open`. TemplateProvenance cannot tell, because it
+// reports "built-in" even when the file overrides args.
+func (fc FileConfig) builtinClaudeRefine() bool {
+	builtin := builtinConfig().Agents["claude"]
+	got := fc.Agents["claude"]
+	return slices.Equal(got.Workflows["refine"].Args, builtin.Workflows["refine"].Args) &&
+		slices.Equal(got.Workflows["refine"].SandboxArgs, builtin.Workflows["refine"].SandboxArgs) &&
+		strings.TrimSpace(got.SandboxCommand) == strings.TrimSpace(builtin.SandboxCommand)
+}
+
+// insertRemoteControl returns argv with Claude's native `--remote-control=<name>`
+// as one element right after the first `--`, which is where `cenci open` starts
+// forwarding verbatim to the agent and so before the prompt (#1645). The `=` form
+// keeps the name from ever being read as the prompt, or the prompt as the name.
+func insertRemoteControl(argv []string, name string) ([]string, error) {
+	i := slices.Index(argv, "--")
+	if i < 0 {
+		return nil, errors.New("--remote-control: the launch command has no `--` to insert the session name after")
+	}
+	return slices.Insert(slices.Clone(argv), i+1, "--remote-control="+name), nil
 }
 
 // configRef names the config file for error text and provenance.
