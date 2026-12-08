@@ -120,6 +120,17 @@ const (
 	reasonCIBucketEmpty      = "CI check bucket empty"
 	reasonCIBucketUnknown    = "CI check bucket unrecognized"
 
+	// reasonCICheckSetChanged (#1622) holds the "ci" stage of the pre-merge
+	// recheck when the multiset of check names differed between two of its
+	// settle reads: a fanned-out job or a second workflow registered while the
+	// window was open, so the checks that decide the PR may not all exist yet.
+	// An ordinary retry-next-tick hold, like reasonCICheckPending: it sets no
+	// FailureClass and no needs-input status, and the next tick's recheck
+	// settles again. Evaluated before automergeCIHold, so a set change surfaces
+	// under this reason even when the new check is itself pending. Only the
+	// recheck can produce it: the first pass reads the checks once.
+	reasonCICheckSetChanged = "CI check set changed while settling"
+
 	// Squash-only execution (Decision 3): a resolved policy mergeMethod
 	// other than "squash" holds here, evaluated before any allowed-merge-
 	// methods fetch -- distinct from reasonMergeMethodDisallowed, which is
@@ -141,7 +152,10 @@ const (
 	// first evaluation and the merge attempt is caught here -- distinct
 	// from reasonHeadSHAUnknown (an empty SHA at evaluation time) and from
 	// a rejected `gh pr merge` (reasonMergeFailed), since this hold happens
-	// before the merge command is ever issued at all.
+	// before the merge command is ever issued at all. #1622 adds a second
+	// trigger: the merge-queue probe, which runs after the settle reads,
+	// reports a non-empty head commit different from that `gh pr view` head,
+	// so a push landing during the settle window is caught the same way.
 	reasonHeadSHAChanged = "PR head commit changed since evaluation"
 
 	// Detection-read pagination (#854, pulled in from #862's scope): a
@@ -251,6 +265,54 @@ const (
 	reasonKillSwitchConfigMalformed  = "fleet automerge config malformed"
 	reasonKillSwitchEnabledAbsent    = "fleet automerge config enabled key absent"
 )
+
+// checkSettleReads is how many times the pre-merge recheck reads `gh pr
+// checks` before it evaluates the last read (#1622). The default is 3: with
+// checkSettleInterval it gives a window of about 40s, enough to cover the few
+// seconds a fanned-out job (`needs:`) or a second workflow takes to register,
+// on a repository whose status checks cannot be marked required and so has no
+// GitHub-side backstop. A value below 1 counts as 1, so a bad value can never
+// skip the read. A package var, not config: a config key would let a user
+// weaken a merge gate. Only SetCheckSettleForTest changes it.
+var checkSettleReads = 3
+
+// checkSettleInterval is the wait between two consecutive settle reads
+// (#1622), taken through the sleep seam. The default is 20s: two waits make
+// the settle window about 40s, which stays below babysit's 1-minute minimum
+// tick interval, so a merge-eligible tick still finishes before the next one is
+// due. Only SetCheckSettleForTest changes it.
+var checkSettleInterval = 20 * time.Second
+
+// checkSettleVerdict is recheckAutomergeInputs' answer to "did the check set
+// stop growing" (#1622). The zero value means "no settle reads happened", which
+// is what the first pass carries: it never reads the checks more than once, so
+// it can never report a change.
+type checkSettleVerdict struct {
+	// Reads is how many settle reads ran, always filled by the recheck.
+	Reads int
+	// Changed is true when the name multiset of some read differed from the
+	// read before it. ChangedRead is the first such read, numbered from 1, and
+	// Added/Removed are the names that pair gained and lost.
+	Changed     bool
+	ChangedRead int
+	Added       []string
+	Removed     []string
+}
+
+// detail renders the Changed verdict for the decision's Detail: the read that
+// showed the change, then the added and removed check names. Check names are
+// untrusted text; the caller passes the result through sanitizeDetail.
+func (v checkSettleVerdict) detail() string {
+	return fmt.Sprintf("read %d of %d: added %s; removed %s", v.ChangedRead, v.Reads, joinNames(v.Added), joinNames(v.Removed))
+}
+
+// joinNames renders names for a Detail: comma-separated, or "none" when empty.
+func joinNames(names []string) string {
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
 
 // automergeStageKeys is the fixed, ordered set of condition-chain stages
 // logLine renders -- independent of the order evaluateAutomerge actually
@@ -448,8 +510,13 @@ type automergeInputs struct {
 	// and keeps its own, separately-evolving semantics, Checks carries every
 	// check bucket so automergeCIHold can distinguish fail/pending/cancel/
 	// empty/unknown buckets individually (treating skipping as pass-like)
-	// instead of collapsing them into a single "not green" reason.
+	// instead of collapsing them into a single "not green" reason. In the
+	// pre-merge recheck it is the last of the settle reads (#1622).
 	Checks []check
+	// CheckSettle is the recheck's settle verdict (#1622): zero on the first
+	// pass, filled by recheckAutomergeInputs. A Changed verdict holds the "ci"
+	// stage under reasonCICheckSetChanged before Checks is classified.
+	CheckSettle checkSettleVerdict
 
 	// Merge-queue gate inputs (#854, Q3): pointer fields so an absent
 	// GraphQL field is distinguishable from an explicit false
@@ -468,6 +535,12 @@ type automergeInputs struct {
 	QueueEnabled      *bool
 	QueueErr          error
 	QueueProbed       bool
+	// QueueHeadRefOID (#1622) is the head commit the merge-queue probe
+	// reported. The recheck's probe runs after its settle reads, so a value
+	// that is non-empty and differs from HeadRefOID means the head moved during
+	// the settle window. Empty when the probe failed or reported none: that
+	// never holds on its own, `--match-head-commit` still pins the merge.
+	QueueHeadRefOID string
 
 	// Detection-read completeness (#854): false when the comments or
 	// reviews detection read hit its pagination cap while still returning
@@ -664,7 +737,14 @@ func evaluateAutomerge(in automergeInputs) automergeDecision {
 	// 3. CI (Decisions 1/2, #854, relaxed by #1129): green when at least one
 	// check is "pass" and every other check is "pass" or "skipping";
 	// fail/pending/cancel/empty/unknown buckets each hold under their own
-	// distinct reason via automergeCIHold.
+	// distinct reason via automergeCIHold. #1622: a check set that changed
+	// between the recheck's settle reads is judged first, so it always surfaces
+	// under its own reason, even when the new check is pending.
+	if in.CheckSettle.Changed {
+		d := fail("ci", reasonCICheckSetChanged)
+		d.Detail = sanitizeDetail(in.CheckSettle.detail())
+		return d
+	}
 	if hold := automergeCIHold(in.Checks); hold != "" {
 		return fail("ci", hold)
 	}
@@ -1500,9 +1580,12 @@ func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, 
 
 	// Pre-merge re-evaluation (Decision 9, #854): immediately before ever
 	// issuing `gh pr merge`, re-fetch everything the first pass evaluated --
-	// PR view (head SHA, mergeable, files), checks, labels, base-ref
+	// PR view (head SHA, mergeable, files), checks (read checkSettleReads
+	// times, checkSettleInterval apart, so a check set still growing holds
+	// under reasonCICheckSetChanged, #1622), labels, base-ref
 	// policy, paginated comments/reviews (feeding a fresh new-feedback
-	// detection pass), and merge-queue state -- and re-run the same
+	// detection pass), and merge-queue state (whose head commit is
+	// compared with the PR view's, #1622) -- and re-run the same
 	// evaluator against this freshly-fetched automergeInputs (the plan's
 	// chosen design: one evaluator, one decision shape, one log line).
 	// AllowedMethods carries over unchanged from the first pass (repo
@@ -1555,6 +1638,17 @@ func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, 
 			// green (its checks/mergeable state may not even be settled
 			// yet).
 			if recheck.HeadRefOID != "" && in.HeadRefOID != "" && recheck.HeadRefOID != in.HeadRefOID {
+				recheckDecision.Merge = false
+				recheckDecision.Reason = reasonHeadSHAChanged
+				recheckDecision.Detail = ""
+			}
+			// #1622: the recheck's merge-queue probe ran after its settle reads and
+			// reports the head commit as of then. A non-empty value that differs
+			// from the `gh pr view` head means a push landed during the settle
+			// window: same hold and same empty Detail as the guard above. An
+			// empty value on either side holds nothing on its own,
+			// --match-head-commit still pins the merge.
+			if recheck.QueueHeadRefOID != "" && recheck.HeadRefOID != "" && recheck.QueueHeadRefOID != recheck.HeadRefOID {
 				recheckDecision.Merge = false
 				recheckDecision.Reason = reasonHeadSHAChanged
 				recheckDecision.Detail = ""

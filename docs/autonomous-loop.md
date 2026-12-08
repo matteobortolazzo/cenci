@@ -662,9 +662,20 @@ its own reason, in the order checks appear; an all-`skipping` set with zero `pas
 holds too, under its own distinct reason separate from "no checks reported". This is a
 merge-gate relaxation, not a new compensating control: a *required* check that gets
 skipped by a paths-filter misconfiguration no longer holds automerge on its own.
-Babysit adds no new probe for that case — the backstop is GitHub's own merge refusal,
-which surfaces as its own distinct hold reason (logged and retried, never bypassed) if
-the merge is actually rejected.
+Babysit adds no new probe for that case. A rejected merge still surfaces as its own
+distinct hold reason (logged and retried, never bypassed), but GitHub's merge refusal is
+not a backstop when the repository cannot mark status checks as required (for example a
+private repo on a plan without branch protection): there GitHub accepts a merge while
+later jobs have not registered yet, such as a first job that fans out into later jobs or
+a second workflow that registers a few seconds after the first finishes. So before the
+merge babysit settles the check set: its final recheck reads the PR's checks 3 times
+(`checkSettleReads`), 20 seconds apart (`checkSettleInterval`), about 40 seconds in all
+and below babysit's 1-minute minimum tick interval. If the multiset of check names
+differs between any two reads (order does not matter, a repeated name counts), the merge
+holds under `CI check set changed while settling` and retries on the next tick; a bucket
+moving from `pending` to `pass` alone is not a change. This narrows the window rather
+than closing it: a check that registers more than about 40 seconds after the first read
+is still missed.
 Review feedback resolution is GitHub-authoritative — pushing a commit does not clear
 a thread; only `isResolved`, a `DISMISSED` review, or a newer `APPROVED` does, and only
 when the actor behind it passes a check. A resolution, dismissal or approval counts only
@@ -681,10 +692,14 @@ state babysit cannot positively confirm (unreadable, truncated pagination, unkno
 unsupported) holds rather than proceeding.
 
 **The verdict is re-checked immediately before mutating.** The fleet switch, the
-feedback state, and the PR's head SHA are all re-read at merge time. A thread
-reopened, a check regressed, a commit pushed, or the kill switch flipped between
-evaluation and merge holds the merge — each under its own distinct reason, so a
-late flip is never confused with an ordinary first-pass hold.
+feedback state, and the PR's head SHA are all re-read at merge time, and the PR's checks
+are read 3 times, 20 seconds apart, so the check set must stop changing before the merge
+(the settle reads above). The head the merge-queue probe reports is compared with the
+head the recheck read, and a non-empty mismatch holds under `PR head commit changed
+since evaluation`. A thread reopened, a check regressed, a check registered or dropped
+during the settle reads, a commit pushed, or the kill switch flipped between evaluation
+and merge holds the merge — each under its own distinct reason, so a late flip is never
+confused with an ordinary first-pass hold.
 
 **Merges are squash-only** and never `--delete-branch` (a PR worktree still
 references the branch). A merge rejected by branch protection is logged and retried,
@@ -744,7 +759,7 @@ it was evaluated.
 |---|---|---|
 | `enabled` | Fleet kill switch | `automerge.enabled` is not `true` in `~/.config/cenci/config.json` |
 | `label` | Per-ticket grant | The PR's closing issues or base branch differ from the pin taken at arm (`closing issues changed since arm`, `base branch changed since arm`), the PR head is in another repository or its fork state is unknown (`PR head is in a different repository`, `PR cross-repository state unknown`), the pin is missing (`automerge grant pin missing`), the PR closes no issue, an issue's labels are unreadable, or any closed issue lacks `automerge:ok` |
-| `ci` | CI green (≥1 `pass`, rest `pass`/`skipping`) | No checks reported, zero `pass` with the rest `skipping`, or any check's bucket is `fail`, `pending`, `cancel`, empty, or unrecognized |
+| `ci` | CI green (≥1 `pass`, rest `pass`/`skipping`) | No checks reported, zero `pass` with the rest `skipping`, any check's bucket is `fail`, `pending`, `cancel`, empty, or unrecognized, or the set of check names changed between the pre-merge settle reads (`CI check set changed while settling`; 3 reads, 20s apart) |
 | `review` | Feedback | A CI, merge or review worker still running (`branch repair worker still running`), CI repair in flight, pending feedback (an unreceipted PR comment included), a reopened resolution, a resolution or dismissal by an unauthorized actor (`review resolution actor not authorized`), a review worker that ended without a receipt, or a detection read that couldn't be proven complete |
 | `mergeable` | PR state | Draft, `MERGEABLE` unknown, or not mergeable (`PR has merge conflicts` when `mergeStateStatus` is `DIRTY`, `PR branch is behind base` when `BEHIND`, even if `mergeable` is `MERGEABLE`). A clean `BEHIND` PR gets one head-pinned, non-force update from babysit, and this stage holds `PR branch is behind base` only while `mergeStateStatus` is `BEHIND`, and once the head moves the `ci` and `review` stages and the pre-merge recheck gate the new head; conflicts go to `merge-repair`; an unsupported or exhausted update needs input, and `cenci babysit reset <pr>` re-arms it |
 | `headsha` | Head commit | The PR's head SHA is unreadable at evaluation time |

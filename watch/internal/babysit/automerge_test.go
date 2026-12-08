@@ -203,10 +203,12 @@ func automergeEligiblePR() string {
 }
 
 // queueProbeResponse renders the merge-queue GraphQL probe's response body
-// (merge.go's fetchMergeQueueState): inQueue/enabled feed automergeQueueHold,
-// and headRefOID doubles as runAutomerge's pre-merge head-SHA re-check
-// (Decision 9) -- the same lazy probe serves both purposes at no extra `gh`
-// call cost.
+// (merge.go's fetchMergeQueueState): inQueue/enabled feed automergeQueueHold.
+// headRefOID matters only for the pre-merge recheck's probe (#1622): it is kept
+// as QueueHeadRefOID, and a non-empty value that differs from the recheck's
+// `gh pr view` head holds the merge under reasonHeadSHAChanged, so a recheck
+// fixture must report the same head here as in its pr view (or an empty one). The
+// first pass's lazy probe discards it.
 func queueProbeResponse(inQueue, enabled bool, headRefOID string) string {
 	return fmt.Sprintf(`{"data":{"repository":{"pullRequest":{"isInMergeQueue":%v,"isMergeQueueEnabled":%v,"headRefOid":%q}}}}`, inQueue, enabled, headRefOID)
 }

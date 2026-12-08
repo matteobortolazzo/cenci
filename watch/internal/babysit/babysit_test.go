@@ -44,7 +44,17 @@ import (
 // default cap of 3". An entry a test leaves in that ledger is released by the
 // next tick, whose inventory is complete and shows no window. Tests that
 // exercise admission install their own seams through newCapHarness.
+//
+// #1622: the pre-merge recheck settles the check set over checkSettleReads reads
+// checkSettleInterval apart. TestMain keeps the production values in
+// productionCheckSettleReads/productionCheckSettleInterval (the defaults pin in
+// checksettle_test.go reads them) and runs every test with one read and no
+// wait, so an existing tick fixture that scripts one `pr checks` read per
+// recheck neither sleeps for real nor runs out of script. Tests of the settle
+// behavior install their own values with withCheckSettle.
 func TestMain(m *testing.M) {
+	productionCheckSettleReads, productionCheckSettleInterval = checkSettleReads, checkSettleInterval
+	restoreSettle := SetCheckSettleForTest(1, 0)
 	original := fleetConfigPath
 	originalPolicy := localPolicyPath
 	originalInventory := tmuxPaneInventory
@@ -70,6 +80,7 @@ func TestMain(m *testing.M) {
 	cleanupInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, nil }
 	limitsPath = func() string { return filepath.Join(stateHome, "no-config.json") }
 	code := m.Run()
+	restoreSettle()
 	fleetConfigPath = original
 	localPolicyPath = originalPolicy
 	tmuxPaneInventory = originalInventory
@@ -84,6 +95,14 @@ func TestMain(m *testing.M) {
 	_ = os.RemoveAll(stateHome)
 	os.Exit(code)
 }
+
+// productionCheckSettleReads and productionCheckSettleInterval hold the
+// package's production settle defaults, saved by TestMain before it installs the
+// test values (#1622).
+var (
+	productionCheckSettleReads    int
+	productionCheckSettleInterval time.Duration
+)
 
 // noWorkerInventory is a 3-column pane inventory with no repair worker in it.
 const noWorkerInventory = "1-implement\t0\t\n"
