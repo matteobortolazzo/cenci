@@ -50,7 +50,9 @@ verdict to decide whether to reuse exploration or re-delegate.
 
 Use **Unattended Escalation Path** for any stop-class question (including a
 sizing question) or re-escalation. Never call a client-input tool from this
-detached lane. **Lean Approval Path** sends a completed unheld plan to
+detached lane. Ignore Phase 1's Step D: `stopQuestions` is always `ticket` here, so
+`## Pane Stop Question` never runs and the lane never calls a client-input tool.
+**Lean Approval Path** sends a completed unheld plan to
 **Plan-only handoff**. A **New Plan** fallback stays held for review. Respect
 every shared hard stop and leave the plan for the configured implementer to
 verify, without using Codex `persist` or `apply`. Do not read Phase 2, create or

@@ -1412,8 +1412,9 @@ fi
 ATTRIBUTION_DOC_PATH="${FLOW_DIR}/docs/comment-attribution.md"
 ATTR_DECISION_ROW_MARKER='| `decision` | `skills/implement/phases/phase-1-plan.md` — `## Decision Comment`'
 ATTR_DECISION_MARKER_MARKER='`<!-- cenci-decision -->`'
-ATTR_CURRENT_KINDS_MARKER="flow's eleven kinds:"
-ATTR_PREVIOUS_KINDS_MARKER="flow's ten kinds:"
+ATTR_CURRENT_KINDS_MARKER="flow's twelve kinds:"
+ATTR_PREVIOUS_KINDS_MARKER="flow's eleven kinds:"
+ATTR_RETIRED_KINDS_MARKER="flow's ten kinds:"
 
 if require_content ATTR_CONTENT "${ATTRIBUTION_DOC_PATH}" "comment-attribution.md"; then
   assert_contains_ws "${ATTR_CONTENT}" "${ATTR_DECISION_ROW_MARKER}" \
@@ -1421,8 +1422,10 @@ if require_content ATTR_CONTENT "${ATTRIBUTION_DOC_PATH}" "comment-attribution.m
   assert_contains_ws "${ATTR_CONTENT}" "${ATTR_DECISION_MARKER_MARKER}" \
     "comment-attribution.md registry must record the <!-- cenci-decision --> marker (AC3)"
   assert_contains_ws "${ATTR_CONTENT}" "${ATTR_CURRENT_KINDS_MARKER}" \
-    "comment-attribution.md must count eleven flow kinds once the publish-stop kind is registered"
+    "comment-attribution.md must count twelve flow kinds once the publish-stop and pane-answer kinds are registered"
   assert_absent_paired_ws "${ATTR_CONTENT}" "${ATTR_CURRENT_KINDS_MARKER}" "${ATTR_PREVIOUS_KINDS_MARKER}" \
+    "comment-attribution.md must drop the stale eleven-kinds count"
+  assert_absent_paired_ws "${ATTR_CONTENT}" "${ATTR_CURRENT_KINDS_MARKER}" "${ATTR_RETIRED_KINDS_MARKER}" \
     "comment-attribution.md must drop the stale ten-kinds count"
 fi
 

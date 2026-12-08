@@ -259,9 +259,11 @@ assert_occurs_exactly "${PHASE1_PLAN}" '**Deterministic sensitive-path backstop.
 # path's read-only provenance re-derivation introduces no new hard-stop row
 # (AC5/Technical Notes trap: escalation-hardstop-matrix.test.sh's pinned
 # 21-row qualifying count must not change; this is a broader raw-count
-# regression guard over the same table).
+# regression guard over the same table). The 29 provenance-era rows plus the
+# eight HS-P0-HS-P7 pane stop question rows (#1631) make 37; the provenance
+# read itself still adds none.
 HS_ROW_COUNT="$(grep -c -- '^| HS-' "${PHASE1_PLAN}")"
-[[ "${HS_ROW_COUNT}" -eq 29 ]] || fail "phase-1-plan.md total | HS-* row count must stay 29 (no new hard-stop row for the resume-path provenance read) — found ${HS_ROW_COUNT}"
+[[ "${HS_ROW_COUNT}" -eq 37 ]] || fail "phase-1-plan.md total | HS-* row count must stay 37 (29 prior rows + 8 HS-P rows; no new hard-stop row for the resume-path provenance read) — found ${HS_ROW_COUNT}"
 
 # =====================================================================
 # Group 4: Plumbing — digest line, storage, delegation forwarding, resume.

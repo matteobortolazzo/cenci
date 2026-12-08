@@ -335,8 +335,8 @@ assert_contains "${ATTR_CONTENT}" '| `review-stop` | `skills/implement/phases/ph
   "comment-attribution.md registry must record the review-stop kind and its source"
 assert_contains "${ATTR_CONTENT}" '`<!-- cenci-review-stop -->`' \
   "comment-attribution.md registry must record the review-stop marker"
-assert_contains "${ATTR_CONTENT}" "flow's eleven kinds:" \
-  "comment-attribution.md must count eleven flow kinds"
+assert_contains "${ATTR_CONTENT}" "flow's twelve kinds:" \
+  "comment-attribution.md must count twelve flow kinds"
 INPUT_NEEDED_ROW="$(line_in "${LABELS_CONTENT}" '| `Input Needed` |')"
 assert_contains "${INPUT_NEEDED_ROW}" 'Phase 6 + 7 review-stage stop' \
   "board-labels.md must add the review-stage stop to the Input Needed applier column"
