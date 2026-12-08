@@ -6,23 +6,36 @@ func appendHerdrStatusCommand(argv []string, agent string, args []string) []stri
 	if agent != "claude" && agent != "codex" {
 		return argv
 	}
-	// A bare word can also be a finite CLI subcommand. Only add the
-	// bootstrap for the default attach, a slash command or a clear prompt.
-	switch len(args) {
-	case 0:
-	case 1:
-		arg := args[0]
-		isPrompt := strings.ContainsAny(arg, " \t\r\n") || strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "$cenci:")
-		if !isPrompt || strings.HasPrefix(arg, "-") {
-			return argv
-		}
-	default:
+	if !herdrInteractiveArgs(agent, args) {
 		return argv
 	}
 	if agent == "claude" {
 		agent = "claude-code"
 	}
 	return append(argv, "/bin/sh", "-c", herdrStatusCommand, agent)
+}
+
+// Recognize the default attach, interactive resume forms and clear prompts.
+// Other argv may invoke a finite command such as "exec resume" or "--print".
+func herdrInteractiveArgs(agent string, args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	first := args[0]
+	if agent == "claude" && (first == "--continue" || first == "-c") {
+		return len(args) == 1
+	}
+	if (agent == "claude" && (first == "--resume" || first == "-r")) || (agent == "codex" && first == "resume") {
+		switch len(args) {
+		case 1:
+			return true
+		case 2:
+			target := args[1]
+			return (target != "" && !strings.HasPrefix(target, "-")) || (agent == "codex" && target == "--last")
+		}
+	}
+	return len(args) == 1 && !strings.HasPrefix(first, "-") &&
+		(strings.ContainsAny(first, " \t\r\n") || strings.HasPrefix(first, "/") || strings.HasPrefix(first, "$cenci:"))
 }
 
 // All command arguments stay positional. Run the client in the foreground

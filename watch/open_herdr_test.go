@@ -29,7 +29,9 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 	}
 	const container = "claude-cenci-default"
 	open()
-	env = append(env, "FAKE_PS="+container+"\n", "FAKE_INSPECT_LABEL=detached",
+	// Core started inside tmux can retain that pane on a new direct terminal.
+	env = append(env, "TMUX=/tmp/old.sock,23,0", "TMUX_PANE=%77", "TERM_PROGRAM=ghostty",
+		"FAKE_PS="+container+"\n", "FAKE_INSPECT_LABEL=detached",
 		"FAKE_AGENT_MOUNTS=cenci-agent-cli-claude|/opt/cenci-agent|false\n",
 		"FAKE_INSPECT_MOUNTS=/workspace::/workspace\n/home/dev::/home/dev\n"+socketDir+"::/run/user/1000/cenci\n")
 	open()
@@ -49,6 +51,9 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 			t.Fatalf("incomplete sandbox launch identity: %s", line)
 		}
 		ids[match[1]] = true
+		if !strings.Contains(line, " -e TMUX_PANE= ") || !strings.Contains(line, " -e CENCI_TMUX_SOCKET= ") {
+			t.Errorf("direct Core attach carried tmux identity: %s", line)
+		}
 		if strings.Contains(line, "HC_TERMINAL_") || strings.Contains(line, "/private/core.sock") {
 			t.Fatalf("Herdr control environment crossed the sandbox boundary: %s", line)
 		}

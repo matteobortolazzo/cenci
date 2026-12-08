@@ -58,12 +58,28 @@ func refuseAdapter(workflow, format string, args ...any) error {
 		append(append([]any{ErrAdapterUnavailable}, args...), workflow, codexPluginID, codexPluginID)...)
 }
 
-// probeCodexAdapter verifies, before a host Codex launch is spawned, that
+// hostCodexProfile returns the home checked for a built-in host workflow so
+// a Core server with a different environment can launch the verified profile.
+func (opts Opts) hostCodexProfile(command, adapter string) (string, error) {
+	home, err := codexHome()
+	if err != nil {
+		return "", refuseAdapter(opts.Workflow, "%v", err)
+	}
+	if opts.DryRun {
+		return home, nil
+	}
+	if opts.ProbeAdapter != nil {
+		return home, opts.ProbeAdapter(command, opts.Workflow, adapter)
+	}
+	return home, probeCodexAdapterAt(command, opts.Workflow, adapter, strings.TrimSpace(opts.Dir), home)
+}
+
+// probeCodexAdapterAt verifies, before a host Codex launch is spawned, that
 // cenci@cenci is installed and enabled in the Codex that `command` runs and
 // that its installed plugin root holds adapter (a non-empty regular file). It
 // fails closed: every unresolvable fact refuses with ErrAdapterUnavailable.
-func probeCodexAdapter(command, workflow, adapter string) error {
-	list, err := listCodexPlugins(command, workflow)
+func probeCodexAdapterAt(command, workflow, adapter, dir, home string) error {
+	list, err := listCodexPlugins(command, workflow, dir, home)
 	if err != nil {
 		return err
 	}
@@ -103,10 +119,6 @@ func probeCodexAdapter(command, workflow, adapter string) error {
 		return refuseAdapter(workflow, "the declared adapter %q is not a path inside the plugin", adapter)
 	}
 
-	home, err := codexHome()
-	if err != nil {
-		return refuseAdapter(workflow, "%v", err)
-	}
 	root := filepath.Join(home, "plugins", "cache", "cenci", "cenci", entry.Version)
 	info, err := os.Stat(root)
 	if err == nil && !info.IsDir() {
@@ -139,11 +151,13 @@ func probeCodexAdapter(command, workflow, adapter string) error {
 // listCodexPlugins runs `<command> plugin list --json` under the probe timeout
 // and decodes its stdout. Any failure -- a missing binary, a timeout, a
 // non-zero exit, unparseable output -- is an ErrAdapterUnavailable refusal.
-func listCodexPlugins(command, workflow string) (codexPluginList, error) {
+func listCodexPlugins(command, workflow, dir, home string) (codexPluginList, error) {
 	var list codexPluginList
 	ctx, cancel := context.WithTimeout(context.Background(), adapterProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, command, "plugin", "list", "--json")
+	cmd.Dir = dir
+	cmd.Env = append(cmd.Environ(), "CODEX_HOME="+home)
 	cmd.WaitDelay = adapterProbeWaitDelay
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

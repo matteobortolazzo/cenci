@@ -18,12 +18,13 @@ var herdrLocalAddress = regexp.MustCompile(`^t[0-9a-z]+$`)
 // The pin is a separate argument because an unpinned caller must also clear any
 // stale attended posture inherited from the long-running Core.
 const herdrLaunchScript = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; ` +
-	`if [ -n "$1" ]; then export CENCI_ATTENDED="$1" CENCI_ATTENDED_ORIGIN=pinned; fi; shift; exec "$@"`
+	`if [ -n "$1" ]; then export CENCI_ATTENDED="$1" CENCI_ATTENDED_ORIGIN=pinned; fi; ` +
+	`if [ -n "$2" ]; then export CODEX_HOME="$2"; fi; shift 2; exec "$@"`
 
 // Herdr Core owns the new PTY and its environment. Specify the cwd and clear
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
-func launchHerdr(opts Opts, name string, argv []string, provenance string, out io.Writer, ensureDaemon func()) error {
+func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance string, out io.Writer, ensureDaemon func()) error {
 	dir, err := launchRepoDir(opts.Dir)
 	if err != nil {
 		return fmt.Errorf("resolving Herdr working directory: %w", err)
@@ -33,7 +34,7 @@ func launchHerdr(opts Opts, name string, argv []string, provenance string, out i
 		pin = "0"
 	}
 	args := []string{"--json", "run", "--bg", "--no-parent", "--cwd", dir, "--label", "cenci=" + name,
-		"--", "/bin/sh", "-c", herdrLaunchScript, "cenci-run", pin}
+		"--", "/bin/sh", "-c", herdrLaunchScript, "cenci-run", pin, hostProfile}
 	args = append(args, argv...)
 	if opts.DryRun {
 		_, err := fmt.Fprintf(out, "backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)

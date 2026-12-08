@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 )
 
@@ -17,6 +18,7 @@ import (
 var version = "dev"
 
 func main() {
+	herdr.ClearInheritedTmux()
 	// argv[0] alias: a binary invoked (directly or via a symlink/copy) as
 	// "cn" defaults to `cenci open <args>`, with an explicit "remote"
 	// exception for native host remote control.

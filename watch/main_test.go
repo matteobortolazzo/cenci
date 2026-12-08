@@ -11,6 +11,11 @@ import (
 var binaryPath string
 
 func TestMain(m *testing.M) {
+	// Each CLI fixture supplies its own terminal identity, including when
+	// developers run the suite from a real Core terminal.
+	if err := os.Unsetenv("HC_TERMINAL_ID"); err != nil {
+		panic(err)
+	}
 	tmp, err := os.MkdirTemp("", "cenci-test-*")
 	if err != nil {
 		panic("failed to create temp dir: " + err.Error())
