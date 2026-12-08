@@ -34,7 +34,7 @@ first and the test then points at every literal that must follow.
 | `Planned` | `1D76DB` | Plan on disk, ready to pick up | implement Phase 1 (plan persisted) |
 | `In Review` | `A2EEEF` | PR open, under review / CI running | implement Phase 9 (at PR-open) |
 | `Implemented` | `6F42C1` | PR merged — done | babysit (on PR merge) |
-| `Input Needed` | `D4C5F9` | Planner escalated a question — answer on the ticket to auto-resume | implement's unattended lean-mode escalation path (`cenci pipeline label --transition input-needed`) |
+| `Input Needed` | `D4C5F9` | Planner escalated a question — answer on the ticket to auto-resume | implement's unattended lean-mode escalation path and its unattended review-stage stop (`cenci pipeline label --transition input-needed`) |
 | `Followup` | `C5DEF5` | Deferred/out-of-scope item captured from a session — triage before working | implement Phase 9 / address-review |
 | `Browser` | `BFD4F2` | Implementation needs interactive browser access (Playwright CLI) | refine |
 | `ui:visual-check` | `FEF2C0` | Visual/layout change — verify in a browser before merge | refine |

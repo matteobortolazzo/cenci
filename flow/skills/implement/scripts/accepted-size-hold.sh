@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Revoke the live source-issue automerge grant for a root-validated Size
-# Acceptance. Call on every publish attempt and immediately before arming.
+# Acceptance, or for a pending PR-time acceptance item (pending-pr=<k>, k > 0,
+# or an unreadable verdict file). Call on every publish attempt and immediately
+# before arming.
 # Usage: accepted-size-hold.sh <owner/repo> <source-ticket> [--pr <number>]
 # Exit 0 only after a live read verifies absence; every error exits 2.
 set -euo pipefail

@@ -154,7 +154,7 @@ companion) for every skill, including the internal ones not listed above.
 
 | Agent | Purpose | Referencing skills |
 |---|---|---|
-| `acceptance-reviewer` | Acceptance reviewer that compares a ticket's acceptance criteria, edge cases, boundaries and documentation items — item by item — against a PR's code, tests, docs and screenshots, and reports each as covered, partial, missing, or unrequested. Use after implementation and before code review, in `/cenci:review` PR mode, and when closing a split parent. | close,configure implement,review |
+| `acceptance-reviewer` | Acceptance reviewer that compares a ticket's acceptance criteria, edge cases, boundaries and documentation items — item by item — against a PR's code, tests, docs and screenshots, and reports each as covered, partial, missing, unrequested, or (in the pipeline's pre-PR pass only) pending-pr. Use after implementation and before code review, in `/cenci:review` PR mode, and when closing a split parent. | close,configure implement,review |
 | `backlog-maintainer` | Audits the open Followup-ticket backlog for duplicates and small items worth grouping, producing consolidation findings with proposed merges, promotions, and batch polish tickets. Use from the /cenci:maintain skill's backlog mode. Read-only: it inventories issues and classifies them, it never closes, edits, or creates anything. | maintain |
 | `code-reviewer` | Strict senior developer that reviews PRs for quality, conventions, bugs, and test coverage. Use after implementation for final review before PR. | configure,implement review |
 | `context-gatherer` | Gathers ticket and project context into a compact bundle file before planning. Use at the start of the implement pipeline so large context (ticket body, comments, per-project CLAUDE.md) stays out of the main conversation. | attachments,configure implement,refine |
@@ -740,7 +740,7 @@ The plugin uses specialized agents with isolated contexts:
 | **planner** | Analyzes tickets, produces implementation plans | opus | high (pinned) | plan (read-only) |
 | **implementer** | TDD: writes tests first, then implementation | sonnet | high (pinned) | acceptEdits |
 | **security-reviewer** | OWASP-focused security review | opus | high (pinned) | plan (read-only) |
-| **acceptance-reviewer** | Grades a PR against its ticket's acceptance criteria, edge cases, boundaries and documentation items (covered/partial/missing/unrequested); runs after implementation, before code review, in `/cenci:review` PR mode, and for `/cenci:close` | opus | high (pinned) | plan (read-only) |
+| **acceptance-reviewer** | Grades a PR against its ticket's acceptance criteria, edge cases, boundaries and documentation items (covered/partial/missing/unrequested/pending-pr); runs after implementation, before code review, in `/cenci:review` PR mode, and for `/cenci:close` | opus | high (pinned) | plan (read-only) |
 | **code-reviewer** | PR-style quality review | sonnet | high (pinned) | plan (read-only) |
 | **silent-failure-hunter** | Swallowed-error and silent-fallback detection | sonnet | high (pinned) | plan (read-only) |
 | **duplication-analyzer** | Copy-paste and extraction analysis for `/cenci:refactor` | sonnet | high (pinned) | plan (read-only) |

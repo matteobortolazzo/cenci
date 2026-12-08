@@ -299,9 +299,9 @@ Screenshots are temporary review aids — never commit them to the repo. Host th
 5. **Build embed URLs**: `https://gist.githubusercontent.com/<gh-user>/<gist-id>/raw/<filename>.png`, where `<gh-user>` comes from `gh api user -q .login`. These go into the PR body's `## Screenshots` section (template below). If any gist step fails (auth, network), do not block PR creation — write `## Screenshots` with "Not uploaded (<reason>); local copies at `${TMPDIR:-/tmp}/cenci/cenci-screenshots/<ticket-id-or-slug>/`" instead.
 6. **Complete the acceptance evidence.** Append to `$RUN_DIR/acceptance.md` (Phase 6 + 7's persisted acceptance table) one `Evidence: gist en-US: <url>` and one `Evidence: gist it-IT: <url>` line for the uploaded locale captures, and `Evidence: gallery en-US: <url>` / `Evidence: gallery it-IT: <url>` for the uploaded gallery captures, then re-run the verdict in its final form:
    ```bash
-   bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" "$RUN_DIR/acceptance.md" --ui
+   bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" "$RUN_DIR/acceptance.md" --ui --allow-pending-pr > "$RUN_DIR/acceptance-verdict.txt"
    ```
-   and overwrite `$RUN_DIR/acceptance-verdict.txt` with its first line. When the gist upload failed, the `gist` lines cannot be written and the verdict is `fail` with `ui-evidence-missing:` lines — that is the honest state: the PR body's `## Acceptance` section reports it, the `## Checklist` carries `- [ ] Acceptance: UI evidence incomplete (secret-gist screenshots missing — not mergeable on green checks)`, and the final session summary names it. Never report a UI ticket's acceptance as passed on local captures alone.
+   which overwrites `$RUN_DIR/acceptance-verdict.txt` with the script's full stdout (its first line is the verdict line; any `pending-pr:` lines follow it). On exit 2, run `rm -f "$RUN_DIR/acceptance-verdict.txt"` so an empty file is never read as a verdict. When the gist upload failed, the `gist` lines cannot be written and the verdict is `fail` with `ui-evidence-missing:` lines — that is the honest state: the PR body's `## Acceptance` section reports it, the `## Checklist` carries `- [ ] Acceptance: UI evidence incomplete (secret-gist screenshots missing — not mergeable on green checks)`, and the final session summary names it. Never report a UI ticket's acceptance as passed on local captures alone.
 
 ## Size
 
@@ -319,27 +319,34 @@ The script reads the ticket's letter from the plan's confirmed `### Size Estimat
 
 ## PR
 
-**Accepted-size hold — before every creation attempt.** For any validated Size Acceptance,
+**Automerge hold — before every creation attempt.** The hold applies on a validated Size Acceptance or (ticket mode and a pending PR-time trigger). For any validated Size Acceptance,
 regardless of the measured size (even S), revoke the live grant before `gh pr create`:
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>"
 ```
 
-`<ticketId>` is the validated source implementation issue from the acceptance record and
-plan front matter, never its parent or a PR label. Only exit 0 with `hold=verified` permits
+**Pending PR-time trigger.** Read `$RUN_DIR/acceptance-verdict.txt` once, here, before the first creation attempt. The decision reads the shape of the first line, never a substring search: `pendingPrHold` is false only when the first line of `$RUN_DIR/acceptance-verdict.txt` is a well-formed verdict line, exactly `covered=<n> partial=<n> missing=<n> unrequested=<n> verdict=<pass|fail>` with no `pending-pr=` field (the script prints that field only when k > 0). It is true for `pending-pr=<k>` with k > 0 and for any other `pending-pr=` field. An empty, truncated or malformed first line counts as true, as does a file that is absent or unreadable or an unknown `$RUN_DIR` (fail closed: pending rows cannot be ruled out). Record the result as `pendingPrHold`: the Babysit step below reuses it, because `## Cleanup` deletes `$RUN_DIR` before Babysit runs. A ticket that does not carry `automerge:ok` exits 0 with `hold=verified … grant=absent` and creation continues.
+
+For a validated Size Acceptance `<ticketId>` is the validated source implementation issue from the acceptance record and
+plan front matter, never its parent or a PR label; for the pending PR-time trigger it is the plan's `ticketId`. Only exit 0 with `hold=verified` permits
 creation. An unreadable issue, failed removal or retained grant stops this phase; report
-that the hold could not be verified and do not create, recover or arm the PR. This is a
+`automerge hold not verified` and do not create, recover or arm the PR. This is a
 hard gate, unlike best-effort supervisor launch. The helper removes only `automerge:ok`,
 preserving all other labels and the assignee. It re-fetches the issue to verify absence;
 PR prose and checkboxes are not a merge hold. Babysit checks the live labels on every
 closing issue, so a source issue without the grant denies automerge even for a final S diff.
+A pending PR-time item is the same kind of case: babysit never reads the PR body and treats a
+`skipping` check as green, so no babysit check can prove the item and the merge must hold
+until a human verifies it.
 
 Repeat on every retry, saved-plan resume, existing-PR reuse and "already exists" recovery;
 never trust a previous successful removal. Retrieve and revalidate an archived plan's
 acceptance rather than dropping this requirement when `$RUN_DIR` or the active plan is
-gone. Unknown acceptance provenance returns to planning. Ordinary runs without a Size
-Acceptance and ticketless runs skip this narrow gate and preserve their merge grants.
+gone. Unknown acceptance provenance returns to planning. A Phase 9 resumed in a fresh session
+has lost `$RUN_DIR`, so the pending trigger is true and `automerge:ok` is revoked again
+(intended fail-closed behavior). Runs with neither trigger and ticketless runs skip this
+narrow gate and preserve their merge grants.
 
 Create the PR with `gh pr create`. Write body content to `${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-pr-body.md` first and read it back; do not use heredocs or a large inline body string.
 
@@ -410,6 +417,9 @@ Size: <letter> (<files> files, <lines> lines) vs ticket <letter>
 ## Acceptance
 <the `## Acceptance Review` table from `$RUN_DIR/acceptance.md`, verbatim — one row per acceptance criterion, edge case, boundary and documentation item with covered/partial/missing/unrequested and its proof, the `Evidence:` lines for a UI ticket, and the verdict line from `$RUN_DIR/acceptance-verdict.txt`>
 
+### Pending PR-time items
+<Only when the verdict line carries `pending-pr=<k>` with k > 0 — one line per `pending-pr:` line of `$RUN_DIR/acceptance-verdict.txt`, in the form `- [ ] PR-time (pending): <n> <item> — verify on this PR before merge`; omit this whole subsection otherwise>
+
 ## Planner Decisions
 <Only when the plan file has a `decided:` entry — see below; omit this whole section otherwise>
 A comment on this PR overrules a decision.
@@ -431,7 +441,8 @@ _Temporary secret gist, not part of the repo — delete after merge: `gh gist de
 ## Checklist
 - [x] Tests pass
 <Size checklist line — `- [x] Size within ticket bound (<letter>)`, `- [ ] Size: one above ticket — founder decision required before merge`, `- [ ] Size: beyond L — must be split`, or `- [ ] Size: unverified (ticket carries no size estimate)` — from `$RUN_DIR/size.txt`>
-<Acceptance checklist line — `- [x] Acceptance review passed (<covered> items covered)` or `- [ ] Acceptance: <partial> partial / <missing> missing items — not mergeable` or `- [ ] Acceptance: UI evidence incomplete (secret-gist screenshots missing — not mergeable on green checks)` — from `$RUN_DIR/acceptance-verdict.txt`>
+<Acceptance checklist line — `- [x] Acceptance review passed (<covered> items covered)` or `- [ ] Acceptance: <partial> partial / <missing> missing items — not mergeable` or `- [ ] Acceptance: UI evidence incomplete (secret-gist screenshots missing — not mergeable on green checks)` — from the first line of `$RUN_DIR/acceptance-verdict.txt`>
+<Pending PR-time checklist line — added next to the line above (never replacing `- [x] Acceptance review passed`), only when `pending-pr=<k>` with k > 0: `- [ ] Acceptance: <k> PR-time item(s) pending — not mergeable on green checks alone`>
 <Security checklist line — see below>
 <Maintenance check checklist line — see below>
 <One docs-check checklist line per repository `validation:` line — see below>
@@ -514,7 +525,7 @@ Any reported or deferred maintenance findings (from a `— reported` status) eac
 
 `## Size` is sourced from `$RUN_DIR/size.txt` (written by the `## Size` step above): always the `Size: <letter> (<files> files, <lines> lines) vs ticket <letter>` line, plus the flag line on a mismatch. If `$RUN_DIR` is unknown, re-run `scripts/pr-size.sh` directly for this entry — the measurement is cheap and read-only — rather than omitting the section; never write a size line from memory.
 
-`## Acceptance` is sourced from `$RUN_DIR/acceptance.md` and `$RUN_DIR/acceptance-verdict.txt` (Phase 6 + 7's `## Acceptance Review`, completed by the Screenshots step's gist evidence for a UI ticket): the reviewer's item table verbatim and the verdict line. In ticketless mode write `Acceptance: n/a (ticketless)`. If `$RUN_DIR` is unknown or the file is absent, write `Acceptance: unknown (RUN_DIR lost — the acceptance review could not be read back; verify manually before merge)` and the matching unchecked checklist line — mirroring the Review/Security "RUN_DIR lost" honesty rule, never a claimed pass. A `fail` verdict should not normally reach this phase (Phase 6 + 7 returns the run to implementation first); when it does (a UI ticket whose gist upload failed, or a re-entry in a fresh session), the table and its blocking rows are rendered honestly and the checklist line stays unchecked.
+`## Acceptance` is sourced from `$RUN_DIR/acceptance.md` and `$RUN_DIR/acceptance-verdict.txt` (Phase 6 + 7's `## Acceptance Review`, completed by the Screenshots step's gist evidence for a UI ticket): the reviewer's item table verbatim and the verdict line (the first line of the verdict file; the checklist and the hold read only that line). `### Pending PR-time items` is sourced from the script's own `pending-pr: <n> [<kind>] <item>` lines in `$RUN_DIR/acceptance-verdict.txt`, never re-parsed from `$RUN_DIR/acceptance.md`: each such line becomes one `- [ ] PR-time (pending): <n> <item> — verify on this PR before merge` line. In ticketless mode write `Acceptance: n/a (ticketless)`. If `$RUN_DIR` is unknown or the file is absent, write `Acceptance: unknown (RUN_DIR lost — the acceptance review could not be read back; verify manually before merge)` and the matching unchecked checklist line — mirroring the Review/Security "RUN_DIR lost" honesty rule, never a claimed pass; no pending list is written then, and the automerge hold above still runs before creation and arming. A `fail` verdict should not normally reach this phase (Phase 6 + 7 returns the run to implementation first); when it does (a UI ticket whose gist upload failed, or a re-entry in a fresh session), the table and its blocking rows are rendered honestly and the checklist line stays unchecked.
 
 `## Model switches` (Claude Code only) says when this run partly ran on a different model, for example after a flag-triggered fallback that no one saw in the transcript. It applies in ticket mode and in ticketless mode. Never write a model-switch line from memory, from the transcript, or from an earlier entry's body: run `cenci daemon model-switches` as its own Bash call each time this phase builds the PR body, and build the section from that run's output alone. The command reads `CLAUDE_CODE_SESSION_ID` itself, so it takes no argument and needs no command substitution. Re-run it on every re-entry into this phase, after the atomicity rule's restart at Rebase, because switches recorded since the earlier entry would otherwise be missing. Map its result as follows:
 
@@ -665,8 +676,8 @@ The PR is open but unverified — CI has not run, review feedback has not arrive
 
 **Skip entirely in ticketless mode** — there is no PR number tracked as an artifact in ticketless mode; the babysit hand-off is a ticket-mode step, like the artifact calls above and the Labels transition below. (A ticketless run still opened a real PR; the user can `cenci babysit <pr> <interval>` it manually via the `babysit` skill.)
 
-**Recheck the accepted-size hold before arming.** If this PR carries a validated Size
-Acceptance, recover its record from the archived plan after Cleanup and run:
+**Recheck the automerge hold before arming.** The recheck applies on a validated Size Acceptance or (ticket mode and `pendingPrHold`). `pendingPrHold` is the value `## PR` recorded: `## Cleanup` has already deleted `$RUN_DIR`, so never re-read the verdict file here, and if the value is not known (for example after context compaction) unknown counts as true. If this PR carries a validated Size
+Acceptance, recover its record from the archived plan after Cleanup; for the pending trigger `<ticketId>` is the plan's `ticketId`. Run:
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --pr "<pr>"
@@ -676,11 +687,11 @@ Only exit 0 with `hold=verified` permits the launch below. This repeats revocati
 live verification and checks that GitHub's `closingIssuesReferences` includes the revoked
 source's immutable issue node ID; a matching number in another repository cannot satisfy it.
 A missing source reference, unreadable state or failed revocation stops
-before arming and before the Labels transition; report the open PR and unverified hold.
+before arming and before the Labels transition; report the open PR and `automerge hold not verified`.
 Do not claim a previously running supervisor is safely held when verification fails.
 This applies to fresh, recovered, already-running and forwarded arms alike. Never restore
 `automerge:ok` during cleanup or retries: a later founder decision owns any re-grant after
-the required full read. Runs without acceptance skip this recheck.
+the required full read or the human verification of the pending items. Runs with neither trigger skip this recheck.
 
 1. **Resolve the interval.** The watch cadence is the optional `babysitInterval` field in `.cenci/config.json`, resolved with the shared resolver — top-level for a single-repo, or the affected project's value in a monorepo. Pass the single affected project slug when one was resolved at Phase 2's Baseline Gate Check (the same `projects[].slug` used for the baseline gate); otherwise resolve top-level with no slug argument:
 

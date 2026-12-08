@@ -363,11 +363,31 @@ phase — it runs once, after this check, never before it — and a reported nea
 visibility only, never tracked or turned into a Followup ticket.
 Then, before any code review, run the acceptance review: at its entry, in ticket mode, run `cenci pipeline review <id>`, then delegate the `acceptance-reviewer`
 role with the ticket body, its design record (the persisted plan) and the diff — never the
-diff alone — and persist its `## Acceptance Review` table; compute the verdict with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui-local]`
+diff alone — and persist its `## Acceptance Review` table; tell the reviewer this is the
+pre-PR pass, `pending-pr` allowed (a row whose own text names CI, the PR head, the PR body or description, or the PR's checks). First confirm `$RUN_DIR` is set, non-empty and an existing directory before this call, then compute the verdict with
+`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> --allow-pending-pr [--ui-local]`,
+persisting the script's full stdout to `$RUN_DIR/acceptance-verdict.txt`
 (`--ui-local` for a UI ticket, which requires gallery and screen captures in en-US and it-IT; a
-diff-only review of a UI ticket fails). A partial or missing item returns the run to
-implementation (at most two rounds, then stop and ask); only a pass reaches the code reviews.
+diff-only review of a UI ticket fails). On exit 2, run `rm -f "$RUN_DIR/acceptance-verdict.txt"` (the redirect leaves an empty file) before re-delegating the reviewer once. Exit 1 is a fail verdict only when there is something to fix: an exit 1 with no `blocking:` or `ui-evidence-missing:` line in the file is an infrastructure error: stop and report, never a fix round.
+A partial or missing item returns the run to
+implementation (at most two rounds), delegating exactly the `blocking:` and `ui-evidence-missing:` rows read from `$RUN_DIR/acceptance-verdict.txt` (the file the verdict step wrote); only a pass reaches the code reviews. The error gates in this
+phase are a second malformed acceptance table, acceptance still `fail` after two fix rounds, an
+unclear security fix, a code-review human decision, an issue persisting after 2 fix attempts, the
+Completed-Change Verification re-run's 3-attempt hard gate, and a fix round whose requirements are
+unclear. Decide attended or unattended once with two separate `printenv` calls, `printenv CENCI_ATTENDED`
+then `printenv CENCI_ATTENDED_ORIGIN`: the session is unattended only when
+`CENCI_ATTENDED` is exactly `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config` (unset or
+`config-unreadable` count as not `host-config`; this mirrors `Unattended()` in
+`watch/internal/pipeline/authorization.go`). At every such gate — attended: ask through the client's available user-input mechanism;
+unattended: post the `<!-- cenci-review-stop -->` comment, run `cenci pipeline label <id> --transition input-needed`,
+run `checkpoint.mjs block` at `review` and the **Goal lifecycle** stop step. The comment follows
+`phases/phase-6-7-review.md`'s `## Unattended Review Stop`: banner, gate name, blocking rows as
+`<n> [<kind>] <item> — <status>` and findings one line each with the file or area (a security
+finding as one neutral line, never exploitable detail), the marker on its own non-blockquoted
+line, one retry of a failed post, the label call even after two failed posts, `errors[]` surfaced,
+background shells stopped, then end without asking; ticketless mode skips the comment and label.
+Never carry file contents, configuration values, credentials or raw command output into it.
+This rule takes precedence over carrying any finding or row verbatim (#979), and gate (a) names the gate only, never the script's message.
 Then run the configured reviews. A reviewer's finding is a claim, not evidence — per Anthropic's
 Opus 5.5 guidance for subagent fan-out, when a subagent reports back, check its evidence before you accept it:
 before delegating or applying any fix for a Must Fix, Critical, or High finding, read the cited
@@ -504,16 +524,23 @@ exists and rebase rewrote commits, use
 remote head observed before rebasing, and stop if the lease refuses.
 Before PR creation, require a valid `### Size Acceptance` whenever the original M is confirmed as L; absence returns to planning and --ticket L cannot bypass validation when a plan is supplied. Revalidate any `### Size Acceptance` and reproduce its original M estimate, corrected L evidence, human approval and full founder read requirement in `## Size`; it cannot automerge even when checks pass. The script uses confirmed L as the effective comparison and labels it `vs accepted L (original ticket M)`, never as if the original ticket was L. Beyond L still requires a split.
 
-For a validated Size Acceptance, regardless of the measured size (even S), establish the
+The hold applies on a validated Size Acceptance or (ticket mode and a pending PR-time trigger). For a validated Size Acceptance, regardless of the measured size (even S), establish the
 hold before every PR creation attempt:
 
 ```bash
 bash "${PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>"
 ```
 
-Use the validated source implementation issue from the acceptance record and plan front
-matter as `<ticketId>`, never its parent or a PR label. Only exit 0 with `hold=verified`
-permits `gh pr create`. The helper removes only live `automerge:ok`, preserves other labels
+The pending PR-time trigger reads `$RUN_DIR/acceptance-verdict.txt` once before the first
+creation attempt and decides on the shape of its first line, never a substring search: `pendingPrHold` is false only when the first line of `$RUN_DIR/acceptance-verdict.txt` is a well-formed verdict line,
+exactly `covered=<n> partial=<n> missing=<n> unrequested=<n> verdict=<pass|fail>` with no `pending-pr=` field (the script prints that field only when k > 0).
+It is true for `pending-pr=<k>` with k > 0 and for any other `pending-pr=` field. An empty, truncated or malformed first line counts as true, as does a file that is absent or unreadable or an unknown `$RUN_DIR` (fail closed). Record the result as
+`pendingPrHold` for the arm recheck below, because cleanup deletes `$RUN_DIR`; an unknown
+value counts as true. Use the validated source implementation issue from the acceptance record
+and plan front matter as `<ticketId>` for a Size Acceptance (the plan's `ticketId` for the
+pending trigger), never its parent or a PR label. A ticket without `automerge:ok` exits 0 with
+`grant=absent` and creation continues. Only exit 0 with `hold=verified`
+permits `gh pr create`; any other result is reported as `automerge hold not verified`. The helper removes only live `automerge:ok`, preserves other labels
 and the assignee, and verifies absence by re-fetching the issue. Babysit consumes closing
 issues' live labels, so this denies automerge for an accepted correction even if its final
 diff is S. A failed read, removal or verification is a hard stop before creation/recovery
@@ -521,15 +548,22 @@ or supervision: report the unverified hold, block the `pr` checkpoint and run th
 lifecycle stop step. PR prose and a full-founder-read checkbox alone cannot hold a merge.
 Repeat this gate on retries, saved-plan resumes and existing-PR/"already exists" recovery;
 retrieve and revalidate an archived acceptance record rather than skipping it when the
-active plan or `$RUN_DIR` is gone. Unknown provenance returns to planning. Ordinary runs
-without a Size Acceptance and ticketless runs skip this narrow gate and retain their grants.
+active plan or `$RUN_DIR` is gone. Unknown provenance returns to planning. A Phase 9 resumed
+in a fresh session has lost `$RUN_DIR`, so the pending trigger is true and `automerge:ok` is
+revoked again (fail closed). Runs with neither trigger and ticketless runs skip this narrow gate and retain their grants.
 
 Then commit, push, measure the final diff with
 `"${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
 "<repo-root>/.plans/<filename>"`, and open the PR with a `## Size` section carrying its
 `Size: <letter> (<files> files, <lines> lines) vs ticket <letter>` line and an `## Acceptance`
 section carrying the acceptance table and verdict (for a UI ticket, add the gist evidence
-lines after the upload and re-run the verdict with `--ui`). A PR one size above its ticket is
+lines after the upload and re-run the verdict with `--ui --allow-pending-pr`, persisting its full stdout to `$RUN_DIR/acceptance-verdict.txt`). On exit 2, run `rm -f "$RUN_DIR/acceptance-verdict.txt"` so an empty file is never read as a verdict.
+When the verdict line carries `pending-pr=<k>` with k > 0, list each of the script's own
+`pending-pr:` lines under a `### Pending PR-time items` subsection of `## Acceptance` as
+`- [ ] PR-time (pending): <n> <item> — verify on this PR before merge` (never re-parsed from the
+table), and add `- [ ] Acceptance: <k> PR-time item(s) pending — not mergeable on green checks alone`
+to the checklist next to the acceptance line; a lost `$RUN_DIR` keeps `Acceptance: unknown (RUN_DIR lost …)`.
+A PR one size above its ticket is
 flagged in the body, in the checklist, and to the founder in the final summary, and must not be
 merged on green checks alone. If `gh pr create` fails because a pull request for the branch already exists, run `gh pr view <branch> --json url,number,state` and treat it as a successful create only when it succeeds with a non-empty url and number and state `OPEN`; otherwise stop and report the original `gh pr create` error. That stop runs `checkpoint.mjs block` at `pr` and the **Goal lifecycle** stop step.
 Model switches are a Claude Code surface. The Claude Code procedure (`phases/phase-9-pr.md`) builds a `## Model switches` PR-body section from `cenci daemon model-switches`, one line per switch recorded for its session and subagents: `Model switch: <from> → <to> (main session)` or `Model switch: <from> → <to> (subagent <agent_type>)`, with ` — fallback` appended only when the switch source is `auto`, and `Model switch: +<n> more` past the record's cap. When that record cannot be read the section holds the single line `Model switch status unknown`, never a claim that no fallback happened.
@@ -556,7 +590,7 @@ in-flight shells at turn end it keeps cenci-watch holding the session at `runnin
 instead of `done` (#698/#699), which nothing later clears. The babysit launch below is
 exempt: it detaches its own supervisor, so its launching shell exits normally. Then,
 before arming any accepted-size PR, recover its validated acceptance from the archived
-plan and repeat the live hold with the captured PR number:
+plan, or when `pendingPrHold` holds, and repeat the live hold with the captured PR number:
 
 ```bash
 bash "${PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --pr "<pr>"
@@ -566,11 +600,11 @@ Only exit 0 with `hold=verified` permits arming: this re-revokes and verifies th
 requires GitHub's `closingIssuesReferences` to include the source's immutable issue node
 ID that babysit will read; a matching number in another repository cannot satisfy it.
 A failed removal/read/verification or missing source stops before arming; report the open
-PR and unverified hold, block the `pr` checkpoint and run the Goal lifecycle stop step if
+PR and `automerge hold not verified`, block the `pr` checkpoint and run the Goal lifecycle stop step if
 the goal remains active. Never claim a previously running supervisor is safely held on
 failure. This applies to fresh, recovered, already-running and forwarded arms, regardless
 of final diff size. Never restore the grant during retries or cleanup; a later founder
-decision owns re-granting after the full read. Runs without acceptance skip this recheck.
+decision owns re-granting after the full read or the human verification of the pending items. Runs with neither trigger skip this recheck.
 
 As the final step once the complete step has run (babysit is outside the goal objective), hand the open PR to the persistent supervisor so it carries the PR to merge and does
 the final `In Review` → `Implemented` relabel: resolve the watch interval from
