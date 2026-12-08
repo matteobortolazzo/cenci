@@ -2766,3 +2766,74 @@ func TestRunReconcileOnceReportsAnUnreadableLedgerAndKeepsIt(t *testing.T) {
 		t.Errorf("the corrupt ledger was rewritten: %q", got)
 	}
 }
+
+// -- the reconcile pass releases a finished worker's slot (#1637) -----------------
+
+const inReviewTicket7JSON = `[{"number":7,"title":"Ship it","labels":[{"name":"In Review"}],"assignees":[]}]`
+
+// finishedWorkerWorld is an In Review ticket o/r#7 whose confirmed worker entry is
+// an hour old, whose window is live in tmux and whose daemon session is done, with
+// the gh and daemon doubles a RunReconcileOnce pass reads them through.
+func finishedWorkerWorld(t *testing.T) (*capacity.Ledger, Config) {
+	t.Helper()
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useLiveWindows(t, "7-implement")
+	installLoggingReconcileGH(t, inReviewTicket7JSON, writeAuthoredCommentsFixture(t), `printf 'octocat\n'`)
+	serveChainSnapshot(t, watch.StateSnapshot{Windows: []watch.WindowState{windowAt("7-implement", "done")}})
+	stubOOMProbe(t)
+	cfg := reconcileConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/r", Dir: t.TempDir(), Session: "test-session"}}
+	return l, cfg
+}
+
+func TestRunReconcileOnceReleasesAFinishedInReviewWorkersSlot(t *testing.T) {
+	l, cfg := finishedWorkerWorld(t)
+	var buf bytes.Buffer
+
+	if _, err := RunReconcileOnce(cfg, &fakeMutator{}, false, &buf, &memStore{}); err != nil {
+		t.Fatalf("RunReconcileOnce: %v\nlog:\n%s", err, buf.String())
+	}
+
+	want := `reconcile: capacity: released the implement reservation of "o/r#7" (finished at In Review; window "7-implement" stays open)`
+	if !hasLine(buf.String(), want) {
+		t.Errorf("log has no line %q:\n%s", want, buf.String())
+	}
+	if got := heldWindows(t, l); len(got) != 0 {
+		t.Errorf("held windows = %v, want none", got)
+	}
+}
+
+func TestRunReconcileOnceDryRunLeavesAFinishedWorkersEntryByteIdentical(t *testing.T) {
+	l, cfg := finishedWorkerWorld(t)
+	before, err := os.ReadFile(l.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+
+	if _, err := RunReconcileOnce(cfg, &fakeMutator{}, true, &buf, &memStore{}); err != nil {
+		t.Fatalf("RunReconcileOnce: %v\nlog:\n%s", err, buf.String())
+	}
+
+	after, err := os.ReadFile(l.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("a dry run changed ledger.json:\nbefore: %s\nafter:  %s", before, after)
+	}
+	if strings.Contains(buf.String(), "released the") {
+		t.Errorf("a dry run reports a release:\n%s", buf.String())
+	}
+
+	// Control: the same world is released by a real pass, so the entry survived
+	// the dry run because it was a dry run and not because nothing qualified.
+	var realPass bytes.Buffer
+	if _, err := RunReconcileOnce(cfg, &fakeMutator{}, false, &realPass, &memStore{}); err != nil {
+		t.Fatalf("control pass: %v\nlog:\n%s", err, realPass.String())
+	}
+	if got := heldWindows(t, l); len(got) != 0 {
+		t.Errorf("control: held windows = %v after a real pass, want none\nlog:\n%s", got, realPass.String())
+	}
+}

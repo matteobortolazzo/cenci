@@ -197,7 +197,10 @@ Two off-ramps exist and both are normal:
   (see [The attended override](#the-attended-override)).
   The posted question opens with a cenci banner telling you that replying on the ticket
   is what resumes the run. Answer on the ticket and dispatch resumes it on its next pass
-  — no manual re-run. (A review-stage stop is the exception: see
+  — no manual re-run. The stopped run's window stays open at its prompt until you close it
+  or window cleanup closes it once the ticket is finished; its dispatch slot is freed on
+  the next dispatch pass, so the answered ticket is resumed rather than refused as `worker
+  already reserved`. (A review-stage stop is the exception: see
   [What still stops the machine](#what-still-stops-the-machine).)
 - **A held merge** — babysit logs exactly why and retries next tick. Merge by hand any
   time; babysit never fights you for it.
@@ -396,7 +399,11 @@ Launch capacity is controlled by `dispatch.concurrencyCap`, not by token usage: 
 machine-wide limit on running workers that covers planning, implementation and every
 automated babysit repair (CI repair, merge repair, review), shared by every dispatch pass
 and babysit supervisor on the host. An optional `dispatch.repos[].concurrencyCap` sets a
-lower limit for one repository. `dailyQuota` is off unless you set it, and
+lower limit for one repository. A worker whose run is over for now, an `In Review` PR
+handed to babysit or an `Input Needed` stop, leaves its window open at its prompt until a
+human closes it, or window cleanup closes it once the ticket is finished; its slot is freed
+on the next dispatch pass, and a window you later type into counts as a running worker
+again. `dailyQuota` is off unless you set it, and
 an unreadable quota file then blocks dispatch until it is removed by hand (see the
 `dailyQuota` row in [the watch README](../watch/README.md#configuration)). Token limits
 (`agentLimits`, `agentBudgetFloors`) are local estimates of your own usage, never the

@@ -38,6 +38,10 @@ type capacityLedger interface {
 	// Owns reports whether an entry was launched by the live process pid, by the
 	// rule the ledger's own adoption uses (pid and start time).
 	Owns(e capacity.Entry, pid int) bool
+	// ReleaseFinished frees the named holders' confirmed dispatch entries that
+	// last changed before the given time (the finished-worker release, #1637).
+	// Only dispatch needs it, so it is not part of capacity.Admission.
+	ReleaseFinished(holders []string, before time.Time) ([]capacity.Entry, error)
 }
 
 // The seams below are package variables, like runFn, so no test reaches a real
@@ -117,11 +121,12 @@ func samePath(a, b string) bool {
 // -- observation --------------------------------------------------------------
 
 // sessionsOf lists the snapshot's windows as capacity sessions. Only a window in
-// the running status counts against the cap, the rule Summary.Running uses.
+// the running status counts against the cap, the rule Summary.Running uses; a
+// window in the done status is the one the finished-worker release reads.
 func sessionsOf(snap *watch.StateSnapshot) []capacity.Session {
 	sessions := make([]capacity.Session, 0, len(snap.Windows))
 	for _, w := range snap.Windows {
-		sessions = append(sessions, capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running"})
+		sessions = append(sessions, capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running", Done: w.Status == "done"})
 	}
 	return sessions
 }
@@ -191,6 +196,134 @@ func reconcileCapacity(out io.Writer) {
 		// characters cannot forge or reshape a log line.
 		logf(out, "reconcile: capacity: released the %s reservation of %q (no worker window %q)\n", e.Kind, fmt.Sprintf("%s#%d", e.Repo, e.Ticket), e.Window)
 	}
+}
+
+// finishedAt is the board label at which a dispatched worker's work is over for
+// now: its PR is open and handed to babysit (In Review), or it stopped cleanly to
+// wait for a human (Input Needed). In Review is checked first, so a ticket that
+// carries both is named by it. A ticket that still carries Working is not
+// finished, and any other ticket has no label to read.
+func finishedAt(t Ticket) string {
+	if hasLabel(t.Labels, labelWorking) {
+		return ""
+	}
+	for _, label := range []string{labelInReview, labelInputNeeded} {
+		if hasLabel(t.Labels, label) {
+			return label
+		}
+	}
+	return ""
+}
+
+// releaseFinishedWorkers frees the ledger entry of every worker that is provably
+// finished for now (#1637), so a window left open at its prompt after its last
+// turn stops holding a dispatch slot. The window is never closed or killed: a human
+// who types into it turns its session running, and it counts again as a session no
+// entry accounts for. An entry is released only when all of these hold:
+//
+//  1. it is confirmed, of a dispatch kind (a babysit repair never is), and last
+//     changed before readAt, the time taken just before snap was read, so a launch
+//     the snapshot cannot describe yet is kept;
+//  2. its ticket is among the pass's collected open tickets, carries In Review or
+//     Input Needed, and does not carry Working;
+//  3. at least one session of the daemon snapshot joins it under the counting
+//     rule's join (capacity.Entry.JoinedBy, on a complete inventory of its
+//     socket), and every such session is done: running, idle, stopped and waiting
+//     sessions all keep it, since idle is also a fresh launch and stopped can be a
+//     human's ESC.
+//
+// Anything that cannot be read, or is missing or incomplete, keeps the entry: a
+// nil snapshot, a zero readAt, an unreadable ledger, a missing ticket, a socket
+// whose inventory could not be read. An unreadable ledger is one line per call. With
+// no candidate entry no tmux read is made. The ledger re-checks the entry's state,
+// kind and age under its lock, so a Confirm that lands after the Peek is kept.
+//
+// It runs ahead of admission in a dispatch pass and after the snapshot read in a
+// reconcile pass, never on a dry run, and after reconcileCapacity, so a crashed
+// worker whose panes are all dead is still freed by the gone rule and its own log
+// line.
+func releaseFinishedWorkers(ledger capacityLedger, tickets []Ticket, snap *watch.StateSnapshot, readAt time.Time, prefix string, out io.Writer) {
+	if snap == nil || readAt.IsZero() {
+		return
+	}
+	state, err := ledger.Peek()
+	if err != nil {
+		logf(out, "%s: %s\n", prefix, unreadableLedger(ledger, err))
+		return
+	}
+	finished := map[string]string{}
+	var candidates []capacity.Entry
+	for _, e := range state.Entries {
+		if e.State != capacity.StateConfirmed || e.Kind.Repair() || !e.UpdatedAt.Before(readAt) {
+			continue
+		}
+		idx := slices.IndexFunc(tickets, func(t Ticket) bool { return strings.EqualFold(t.Repo, e.Repo) && t.Number == e.Ticket })
+		if idx < 0 {
+			continue
+		}
+		label := finishedAt(tickets[idx])
+		if label == "" {
+			continue
+		}
+		finished[e.HolderID] = label
+		candidates = append(candidates, e)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	inv, notes := readCapacityInventory(socketsOf(candidates))
+	for _, note := range notes {
+		logf(out, "%s: %s\n", prefix, note)
+	}
+	sessions := sessionsOf(snap)
+	var holders []string
+	for _, e := range candidates {
+		if onlyDoneSessionsJoin(e, sessions, inv) {
+			holders = append(holders, e.HolderID)
+		}
+	}
+	released, err := ledger.ReleaseFinished(holders, readAt)
+	if err != nil {
+		logf(out, "%s: %s\n", prefix, unreadableLedger(ledger, err))
+		return
+	}
+	for _, e := range released {
+		// The repo and window come from the ledger file: quoted, so a value with odd
+		// characters cannot forge or reshape a log line. The kind and the label are
+		// closed sets.
+		logf(out, "%s: capacity: released the %s reservation of %q (finished at %s; window %q stays open)\n", prefix, e.Kind, fmt.Sprintf("%s#%d", e.Repo, e.Ticket), finished[e.HolderID], e.Window)
+	}
+}
+
+// onlyDoneSessionsJoin reports whether at least one session joins e and every
+// joined session is done. An incomplete inventory of e's socket cannot place a
+// pane in e's window, so it is never a yes.
+func onlyDoneSessionsJoin(e capacity.Entry, sessions []capacity.Session, inv capacity.Inventory) bool {
+	if !inv[e.Socket].Complete {
+		return false
+	}
+	joined := false
+	for _, s := range sessions {
+		if !e.JoinedBy(s, inv) {
+			continue
+		}
+		if !s.Done {
+			return false
+		}
+		joined = true
+	}
+	return joined
+}
+
+// socketsOf lists the distinct tmux sockets of entries, in first-seen order.
+func socketsOf(entries []capacity.Entry) []string {
+	var sockets []string
+	for _, e := range entries {
+		if !slices.Contains(sockets, e.Socket) {
+			sockets = append(sockets, e.Socket)
+		}
+	}
+	return sockets
 }
 
 // -- admission ----------------------------------------------------------------
@@ -441,13 +574,7 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 		}
 	}()
 
-	var sockets []string
-	for _, e := range own {
-		if !slices.Contains(sockets, e.Socket) {
-			sockets = append(sockets, e.Socket)
-		}
-	}
-	inv, notes := readCapacityInventory(sockets)
+	inv, notes := readCapacityInventory(socketsOf(own))
 	for _, note := range notes {
 		logf(out, "dispatch: %s\n", note)
 	}

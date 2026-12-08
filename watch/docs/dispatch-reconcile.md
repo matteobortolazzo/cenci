@@ -977,7 +977,10 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   unreadable). Passes of one process are not always sequential (tests run several at once),
   so a package-level mutex-guarded in-flight holder set keeps the self-heal off a
   reservation another pass is still settling: `admit` adds the holder, `release` and
-  `confirm` remove it, and the self-heal claims the entries it settles for its own run.
+  `confirm` remove it, and the self-heal claims the entries it settles for its own run. The
+  finished-worker release (**Finished-worker release** below) runs right after the
+  self-heal and before `admitDecisions`, so the slot of a worker that finished for now is free
+  for this pass's admissions.
 - **Reconcile housekeeping.** `RunReconcileOnce` calls `reconcileCapacity` first (not on a dry
   run, and not stopped by a held reconcile state): it reads the ledger without a lock, and with
   no entry does nothing and reads no tmux. Otherwise it reads the inventory of each ledger
@@ -996,6 +999,47 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   reservations on it are kept`). `ErrNoServer` on a socket is a complete, empty inventory. An
   entry with an old `createdAt` still counts across a daemon restart while its launcher is
   live or its pane is present.
+- **Finished-worker release (#1637).** An interactive dispatched run stays at its prompt after
+  its last turn, so a window whose work is over for now (an `In Review` PR handed to babysit,
+  or an `Input Needed` stop: a planning or sizing escalation, the rebase-conflict stop, the
+  review-stage stop) keeps its slot, and its `worker already reserved` entry refuses the
+  resume of an answered `Input Needed` ticket, until a human closes the window. A pass
+  releases that entry, never the window: nothing is closed or killed, `windowcleanup.go`
+  stays the only closer, and the ledger schema (2) is unchanged. `releaseFinishedWorkers`
+  (`capacity.go`) runs at two call sites, both outside a dry run: in `applyDispatch`'s
+  non-dry-run branch after `settleOwnReservations` and before `admitDecisions`, and in
+  `RunReconcileOnce` after `ReadSnapshot`, past the held-state check (a held reconcile state
+  skips the reconcile-pass release only; `RunOnce` still releases in the combined loop). Each
+  call stamps `capacityClock()` just before its own `ReadSnapshot`
+  (`dispatchDeps.SnapshotReadAt`; the zero value releases nothing). An entry is released
+  only when all four conditions hold: (1) it is `confirmed`, of a dispatch kind
+  (`implement`, `plan`, `replan`, `resume`; a babysit repair kind is never released here)
+  and its `updatedAt` is before that stamp; (2) its ticket is among the pass's collected open
+  tickets (repo compared case-insensitively) and carries `In Review` or `Input Needed` and
+  not `Working` (`In Review` is checked first when both are present, and is the one named); (3)
+  at least one session of the daemon snapshot joins it under the counting rule's join
+  (`capacity.Entry.JoinedBy`: same socket, plus the window name or a pane the inventory
+  places in the entry's window), and (4) every such session has status `done` (`running`,
+  `idle`, `stopped` and `need-input` keep it: `idle` is also a fresh launch, and `stopped` can
+  be a human's ESC). It fails closed: a nil snapshot, a zero stamp, a missing ticket (a failed
+  collection, a closed ticket, an unenrolled repo, past the issue limit), a stray `Working`
+  label, a `Planned`-only ticket (a held plan is out of scope), no joined session, and a
+  socket whose inventory was not read, failed or dropped a row (a note is logged) all keep the
+  entry. An unreadable ledger, from the `Peek` or from `ReleaseFinished`, logs one `<prefix>:
+  capacity ledger unreadable: <path>: <reason>` line per call (never one per entry) and the
+  pass goes on. With no candidate entry no tmux inventory is read. The ledger re-checks state,
+  kind and `updatedAt` under its lock (`Ledger.ReleaseFinished`), so a `Confirm` or adoption
+  that landed after the `Peek` is kept. The line per released entry is `dispatch: capacity:
+  released the <kind> reservation of "<owner/repo>#<n>" (finished at <In Review|Input Needed>;
+  window "<name>" stays open)` (`reconcile:` in the reconcile pass; the repo and the window
+  are printed quoted). The order against **Reconcile housekeeping** matters:
+  `reconcileCapacity` runs first in the reconcile pass, so a crashed worker whose panes are all
+  dead is still freed by the gone rule with its own `(no worker window ...)` line, and a
+  crashed worker whose pane is alive and whose ticket still carries `Working` is kept. A
+  released window that a human later types into turns `running` and counts again as one
+  unaccounted slot (`Unjoined`). Known residual: a resume launched after the release can sit
+  beside the stale `done` `<n>-implement` window, which `hasLiveWindow` treats as live for a
+  resumed run with no launch-ID verdict.
 - **Skip reasons added.** `worker already reserved`, `repo concurrency cap reached`,
   `branch writer active`, `capacity ledger unreadable: <path>: <reason>`,
   `capacity observation unavailable: <what>`, `capacity limits unreadable: <reason>`. They

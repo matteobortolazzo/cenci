@@ -209,11 +209,16 @@ func dispatchTicketArg(d Decision) string {
 // dispatchDeps are the collected, impure inputs to a dispatch pass. Separating
 // them from RunOnce lets applyDispatch be exercised without gh or a daemon.
 type dispatchDeps struct {
-	Tickets     []Ticket
-	Plans       []Plan
-	Snapshot    *watch.StateSnapshot
-	Now         time.Time
-	CurrentUser string
+	Tickets  []Ticket
+	Plans    []Plan
+	Snapshot *watch.StateSnapshot
+	// SnapshotReadAt (#1637) is the time taken just before Snapshot was read. The
+	// finished-worker release keeps every ledger entry that changed at or after
+	// it, because the snapshot cannot describe a worker launched or confirmed
+	// later. The zero value releases nothing.
+	SnapshotReadAt time.Time
+	Now            time.Time
+	CurrentUser    string
 	// Answers maps planKey(repo, number) -> the resolved AnswerProbe for
 	// every `Input Needed` ticket this pass (#827), resolved by
 	// resolveAnswerProbes (resume.go) before applyDispatch/Decide ever run.
@@ -337,6 +342,10 @@ func RunOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 		collectErr = err
 	}
 
+	// The finished-worker release (#1637) keeps every ledger entry that changed
+	// at or after this stamp, taken before the snapshot read: a worker the
+	// snapshot may not describe yet is never judged finished by it.
+	snapshotReadAt := capacityClock()
 	snap, _ := ReadSnapshot(watch.DefaultSocketPath()) // nil on error ⇒ Decide skips safely
 
 	// Orphaned container sessions (#1218) count against the concurrency cap
@@ -406,6 +415,7 @@ func RunOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 		Tickets:                   tickets,
 		Plans:                     plans,
 		Snapshot:                  snap,
+		SnapshotReadAt:            snapshotReadAt,
 		Now:                       time.Now(),
 		CurrentUser:               currentUser,
 		Answers:                   answers,
@@ -665,6 +675,10 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		// First, retry the settle of any reservation an earlier pass of this process
 		// left reserved (#1578), so the slot it holds is free for this pass's Admit.
 		settleOwnReservations(adm.ledger, out)
+		// Then free the slot of every worker that finished for now (#1637), so
+		// the admissions below, and a resume of an answered Input Needed ticket,
+		// are not refused by a window left open at its prompt.
+		releaseFinishedWorkers(adm.ledger, deps.Tickets, deps.Snapshot, deps.SnapshotReadAt, "dispatch", out)
 		permits = adm.admitDecisions(decisions, eligibility)
 	}
 

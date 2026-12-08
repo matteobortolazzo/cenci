@@ -74,15 +74,18 @@ func useInventoryFn(t *testing.T, fn func(socket string) (tmux.CleanupInventory,
 // are still running.
 func useLiveWindows(t *testing.T, names ...string) {
 	t.Helper()
-	useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
-		var inv tmux.CleanupInventory
-		for i, name := range names {
-			inv.Windows = append(inv.Windows, tmux.CleanupWindow{
-				WindowID: fmt.Sprintf("@%d", i+1), Name: name, Panes: []tmux.CleanupPane{{ID: fmt.Sprintf("%%%d", i+1)}},
-			})
-		}
-		return inv, nil
-	})
+	useInventoryFn(t, func(string) (tmux.CleanupInventory, error) { return liveInventory(names...), nil })
+}
+
+// liveInventory lists the named windows, one live pane each.
+func liveInventory(names ...string) tmux.CleanupInventory {
+	var inv tmux.CleanupInventory
+	for i, name := range names {
+		inv.Windows = append(inv.Windows, tmux.CleanupWindow{
+			WindowID: fmt.Sprintf("@%d", i+1), Name: name, Panes: []tmux.CleanupPane{{ID: fmt.Sprintf("%%%d", i+1)}},
+		})
+	}
+	return inv
 }
 
 type capRepo struct {
@@ -1668,7 +1671,9 @@ func TestSelfHealKeepsAReservationTheInventoryCannotJudge(t *testing.T) {
 		setup func(t *testing.T)
 	}{
 		{"a tmux read that failed", func(t *testing.T) {
-			useInventoryFn(t, func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, errors.New("tmux: timed out") })
+			useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
+				return tmux.CleanupInventory{}, errors.New("tmux: timed out")
+			})
 		}},
 		{"a listing that dropped a row", func(t *testing.T) {
 			useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
@@ -1891,4 +1896,566 @@ func TestAFailedSettleSaysTheNextPassRetriesIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+// -- #1637: a finished worker's slot is released, its window left open ------------
+
+// The hermetic inventory seam is a complete, empty one, which would already free
+// every seeded entry as a worker that exited. Each test here therefore installs
+// useLiveWindows, so only the finished-worker release can free the entry, and
+// asserts the `finished at` text, so a release for the wrong reason fails.
+const (
+	releasedInReviewLine    = `dispatch: capacity: released the implement reservation of "o/r#7" (finished at In Review; window "7-implement" stays open)`
+	releasedInputNeededLine = `dispatch: capacity: released the implement reservation of "o/r#42" (finished at Input Needed; window "42-implement" stays open)`
+)
+
+// seedFinishable puts a confirmed dispatch entry for o/r#ticket in the ledger at
+// dir, last changed an hour ago so the pass's SnapshotReadAt (now) is after it.
+func seedFinishable(t *testing.T, dir string, kind capacity.Kind, ticket int) {
+	t.Helper()
+	seedLedgerAt(t, dir, time.Now().Add(-time.Hour), capacity.Request{Kind: kind, Repo: "o/r", Ticket: ticket, Window: windowNameOf(ticket)}, true)
+}
+
+func windowAt(name, status string) watch.WindowState {
+	return watch.WindowState{WindowName: name, Status: status}
+}
+
+// finishedDeps is a pass with no pickup: ticket o/r#7 carrying labels and a
+// daemon snapshot of the given windows, read just now.
+func finishedDeps(labels []string, windows ...watch.WindowState) dispatchDeps {
+	return dispatchDeps{
+		Tickets:        []Ticket{{Repo: "o/r", Number: 7, Title: "t", Labels: labels, Assignees: []string{"octocat"}}},
+		Snapshot:       &watch.StateSnapshot{Windows: windows},
+		SnapshotReadAt: time.Now(),
+		Now:            capacityNow,
+		CurrentUser:    "octocat",
+	}
+}
+
+// machineCount is CountUsage's machine count over the ledger and the snapshot.
+func machineCount(t *testing.T, l *capacity.Ledger, snap *watch.StateSnapshot) int {
+	t.Helper()
+	return capacity.CountUsage(heldEntries(t, l), capacity.Observation{Sessions: sessionsOf(snap)}).Machine
+}
+
+func TestFinishedWorkerReleaseFreesAnInReviewWorkersSlot(t *testing.T) {
+	setup := func(t *testing.T) (*capacity.Ledger, Config) {
+		l, dir := useLedger(t)
+		seedFinishable(t, dir, capacity.KindImplement, 7)
+		useLiveWindows(t, "7-implement")
+		return l, capacityConfig(t, 1, capRepo{name: "o/r"})
+	}
+
+	t.Run("the entry leaves the ledger and the machine count drops by one", func(t *testing.T) {
+		l, cfg := setup(t)
+		deps := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"))
+		before := machineCount(t, l, deps.Snapshot)
+
+		log := mustRunPass(t, cfg, deps)
+
+		if !hasLine(log, releasedInReviewLine) {
+			t.Errorf("log has no line %q:\n%s", releasedInReviewLine, log)
+		}
+		if entries := heldEntries(t, l); len(entries) != 0 {
+			t.Errorf("ledger entries = %+v, want none", entries)
+		}
+		if after := machineCount(t, l, deps.Snapshot); after != before-1 {
+			t.Errorf("machine count = %d after the release, want %d (one lower than %d)", after, before-1, before)
+		}
+	})
+
+	t.Run("the freed slot admits the next ticket in the same pass", func(t *testing.T) {
+		l, cfg := setup(t)
+		spawned := recordSpawns(t)
+		deps := capacityDeps(ticketRef{repo: "o/r", number: 8})
+		finished := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"))
+		deps.Tickets = append(deps.Tickets, finished.Tickets...)
+		deps.Snapshot, deps.SnapshotReadAt = finished.Snapshot, finished.SnapshotReadAt
+
+		log := mustRunPass(t, cfg, deps)
+
+		if !hasLine(log, releasedInReviewLine) {
+			t.Errorf("log has no line %q:\n%s", releasedInReviewLine, log)
+		}
+		assertLaunched(t, spawned, "8")
+		if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 8 {
+			t.Errorf("ledger entries = %+v, want only the new launch #8", entries)
+		}
+	})
+
+	t.Run("control: a running session keeps the slot and the next ticket is refused", func(t *testing.T) {
+		l, cfg := setup(t)
+		spawned := recordSpawns(t)
+		deps := capacityDeps(ticketRef{repo: "o/r", number: 8})
+		running := finishedDeps([]string{"In Review"}, windowAt("7-implement", "running"))
+		deps.Tickets = append(deps.Tickets, running.Tickets...)
+		deps.Snapshot, deps.SnapshotReadAt = running.Snapshot, running.SnapshotReadAt
+
+		log := mustRunPass(t, cfg, deps)
+
+		assertLaunched(t, spawned)
+		assertSkipped(t, log, "o/r", 8, "concurrency cap reached")
+		if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 7 {
+			t.Errorf("ledger entries = %+v, want only #7 kept", entries)
+		}
+	})
+}
+
+func TestFinishedWorkerReleaseFreesAnInputNeededWorkersSlotAndAdmitsItsResume(t *testing.T) {
+	setup := func(t *testing.T, status string) (*capacity.Ledger, dispatchDeps) {
+		l, dir := useLedger(t)
+		seedFinishable(t, dir, capacity.KindImplement, 42)
+		useLiveWindows(t, "42-implement")
+		deps := resumeDispatchDeps(capacityNow)
+		deps.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{windowAt("42-implement", status)}}
+		deps.SnapshotReadAt = time.Now()
+		return l, deps
+	}
+	cfg := func(t *testing.T) Config { return capacityConfig(t, 3, capRepo{name: "o/r"}) }
+
+	t.Run("the resume is admitted rather than refused as already reserved", func(t *testing.T) {
+		_, deps := setup(t, "done")
+		spawned := recordSpawns(t)
+
+		log := mustRunPass(t, cfg(t), deps)
+
+		if !hasLine(log, releasedInputNeededLine) {
+			t.Errorf("log has no line %q:\n%s", releasedInputNeededLine, log)
+		}
+		if strings.Contains(log, "worker already reserved") {
+			t.Errorf("the resume was refused although the worker finished:\n%s", log)
+		}
+		assertLaunched(t, spawned, "42")
+	})
+
+	t.Run("control: a running session keeps its entry and the resume is refused", func(t *testing.T) {
+		_, deps := setup(t, "running")
+		spawned := recordSpawns(t)
+
+		log := mustRunPass(t, cfg(t), deps)
+
+		assertLaunched(t, spawned)
+		assertSkipped(t, log, "o/r", 42, "worker already reserved")
+	})
+}
+
+func TestFinishedWorkerReleaseFreesEveryDispatchKind(t *testing.T) {
+	for _, kind := range []capacity.Kind{capacity.KindImplement, capacity.KindPlan, capacity.KindReplan, capacity.KindResume} {
+		t.Run(string(kind), func(t *testing.T) {
+			l, dir := useLedger(t)
+			seedFinishable(t, dir, kind, 7)
+			useLiveWindows(t, "7-implement")
+			deps := finishedDeps([]string{"Input Needed"}, windowAt("7-implement", "done"))
+
+			log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), deps)
+
+			want := fmt.Sprintf(`dispatch: capacity: released the %s reservation of "o/r#7" (finished at Input Needed; window "7-implement" stays open)`, kind)
+			if !hasLine(log, want) {
+				t.Errorf("log has no line %q:\n%s", want, log)
+			}
+			if entries := heldEntries(t, l); len(entries) != 0 {
+				t.Errorf("ledger entries = %+v, want none", entries)
+			}
+		})
+	}
+}
+
+func TestFinishedWorkerReleaseNamesInReviewWhenATicketCarriesBothLabels(t *testing.T) {
+	_, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useLiveWindows(t, "7-implement")
+	deps := finishedDeps([]string{"Input Needed", "In Review"}, windowAt("7-implement", "done"))
+
+	log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), deps)
+
+	if !hasLine(log, releasedInReviewLine) {
+		t.Errorf("log has no line %q:\n%s", releasedInReviewLine, log)
+	}
+}
+
+func TestFinishedWorkerReleaseKeepsAStillWorkingWorker(t *testing.T) {
+	pane := func(name, status, paneID string) watch.WindowState {
+		return watch.WindowState{WindowName: name, Status: status, PaneID: paneID}
+	}
+	tests := []struct {
+		name    string
+		labels  []string
+		windows []watch.WindowState
+	}{
+		{"a running session", []string{"In Review"}, []watch.WindowState{windowAt("7-implement", "running")}},
+		{"an idle session", []string{"In Review"}, []watch.WindowState{windowAt("7-implement", "idle")}},
+		{"a stopped session", []string{"In Review"}, []watch.WindowState{windowAt("7-implement", "stopped")}},
+		{"a session waiting for input", []string{"Input Needed"}, []watch.WindowState{windowAt("7-implement", "need-input")}},
+		{"one done and one running session", []string{"In Review"}, []watch.WindowState{pane("7-implement", "done", "%1"), pane("7-implement", "running", "%2")}},
+		{"a done session on a ticket that still carries Working", []string{"In Review", "Working"}, []watch.WindowState{windowAt("7-implement", "done")}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, dir := useLedger(t)
+			seedFinishable(t, dir, capacity.KindImplement, 7)
+			useLiveWindows(t, "7-implement")
+			deps := finishedDeps(tt.labels, tt.windows...)
+
+			log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), deps)
+
+			if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 7 {
+				t.Errorf("ledger entries = %+v, want #7's entry kept", entries)
+			}
+			if got := machineCount(t, l, deps.Snapshot); got != 1 {
+				t.Errorf("machine count = %d, want the kept entry to count once", got)
+			}
+			if strings.Contains(log, "released the") || strings.Contains(log, "finished at") {
+				t.Errorf("log reports a release:\n%s", log)
+			}
+		})
+	}
+}
+
+// A crashed run whose window has every pane dead is the existing gone rule's:
+// reconcileCapacity frees it first, with its own `(no worker window` line, and the
+// finished-worker release finds nothing left to judge.
+func TestFinishedWorkerReleaseLeavesACrashedDeadPaneWorkerToTheGoneRule(t *testing.T) {
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
+		return tmux.CleanupInventory{Windows: []tmux.CleanupWindow{{WindowID: "@1", Name: "7-implement", Panes: []tmux.CleanupPane{{ID: "%1", Dead: true}}}}}, nil
+	})
+	deps := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"))
+	var buf bytes.Buffer
+
+	reconcileCapacity(&buf)
+	releaseFinishedWorkers(capacityLedgerFn(), deps.Tickets, deps.Snapshot, deps.SnapshotReadAt, "dispatch", &buf)
+
+	log := buf.String()
+	if want := `reconcile: capacity: released the implement reservation of "o/r#7" (no worker window "7-implement")`; !hasLine(log, want) {
+		t.Errorf("log has no line %q:\n%s", want, log)
+	}
+	if strings.Contains(log, "finished at") {
+		t.Errorf("the finished-worker release claimed a crashed worker:\n%s", log)
+	}
+	if entries := heldEntries(t, l); len(entries) != 0 {
+		t.Errorf("ledger entries = %+v, want none", entries)
+	}
+}
+
+// A crashed run whose pane is still alive and whose ticket still carries Working
+// is kept, whatever its session says.
+func TestFinishedWorkerReleaseKeepsACrashedLivePaneWorkingWorker(t *testing.T) {
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useLiveWindows(t, "7-implement")
+	deps := finishedDeps([]string{"Working", "Planned"}, windowAt("7-implement", "done"))
+	var buf bytes.Buffer
+
+	reconcileCapacity(&buf)
+	releaseFinishedWorkers(capacityLedgerFn(), deps.Tickets, deps.Snapshot, deps.SnapshotReadAt, "dispatch", &buf)
+
+	if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 7 {
+		t.Errorf("ledger entries = %+v, want #7's entry kept", entries)
+	}
+	if strings.Contains(buf.String(), "released the") {
+		t.Errorf("log reports a release:\n%s", buf.String())
+	}
+}
+
+func TestFinishedWorkerReleaseEdgeCasesKeepTheEntry(t *testing.T) {
+	seededAt := time.Now().Add(-time.Hour).Round(0)
+	deadLauncher := exitedPID(t)
+	live := func(string) (tmux.CleanupInventory, error) { return liveInventory("7-implement"), nil }
+	tests := []struct {
+		name        string
+		req         func(*capacity.Request)
+		unconfirmed bool
+		labels      []string
+		windows     []watch.WindowState
+		nilSnapshot bool
+		noTicket    bool
+		readAt      func() time.Time
+		inventory   func(string) (tmux.CleanupInventory, error)
+		released    bool
+	}{
+		{name: "control: every condition holds", released: true},
+		{name: "control: a session joined through its pane", windows: []watch.WindowState{{WindowName: "renamed", PaneID: "%1", Status: "done"}}, released: true},
+		{name: "a session joined through its pane that is running", windows: []watch.WindowState{{WindowName: "renamed", PaneID: "%1", Status: "running"}}},
+		{name: "an entry updated at the snapshot read time", readAt: func() time.Time { return seededAt }},
+		{name: "an entry updated after the snapshot read time", readAt: func() time.Time { return seededAt.Add(-time.Minute) }},
+		{name: "a zero snapshot read time", readAt: func() time.Time { return time.Time{} }},
+		{name: "a reserved entry", unconfirmed: true, req: func(r *capacity.Request) { r.Launcher = deadLauncher }},
+		{name: "a ci-repair entry", req: func(r *capacity.Request) { r.Kind = capacity.KindCIRepair }},
+		{name: "a merge-repair entry", req: func(r *capacity.Request) { r.Kind = capacity.KindMergeRepair }},
+		{name: "a babysit-review entry", req: func(r *capacity.Request) { r.Kind = capacity.KindBabysitReview }},
+		{name: "no joined session", windows: []watch.WindowState{windowAt("9-implement", "done")}},
+		{name: "no sessions at all", windows: []watch.WindowState{}},
+		{name: "a nil snapshot", nilSnapshot: true},
+		{name: "a socket spelling that does not match", req: func(r *capacity.Request) { r.Socket = "sock-a" }, windows: []watch.WindowState{{Socket: "sock-b", WindowName: "7-implement", Status: "done"}}},
+		{name: "a ticket missing from the collected tickets", noTicket: true},
+		{name: "a stray Working label on Input Needed", labels: []string{"Input Needed", "Working"}},
+		{name: "a ticket labelled only Planned", labels: []string{"Planned"}},
+		{name: "a ticket with no board label", labels: []string{"Refined"}},
+		{name: "a failed tmux listing", inventory: func(string) (tmux.CleanupInventory, error) {
+			return tmux.CleanupInventory{}, errors.New("tmux: timed out")
+		}},
+		{name: "a listing that dropped a row", inventory: func(string) (tmux.CleanupInventory, error) {
+			return tmux.CleanupInventory{Dropped: []string{"malformed row"}}, nil
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, dir := useLedger(t)
+			req := capacity.Request{Kind: capacity.KindImplement, Repo: "o/r", Ticket: 7, Window: "7-implement"}
+			if tt.req != nil {
+				tt.req(&req)
+			}
+			seedLedgerAt(t, dir, seededAt, req, !tt.unconfirmed)
+			inventory := tt.inventory
+			if inventory == nil {
+				inventory = live
+			}
+			useInventoryFn(t, inventory)
+			labels, windows := tt.labels, tt.windows
+			if labels == nil {
+				labels = []string{"In Review"}
+			}
+			if windows == nil {
+				windows = []watch.WindowState{windowAt("7-implement", "done")}
+			}
+			deps := finishedDeps(labels, windows...)
+			if tt.nilSnapshot {
+				deps.Snapshot = nil
+			}
+			if tt.noTicket {
+				deps.Tickets = nil
+			}
+			if tt.readAt != nil {
+				deps.SnapshotReadAt = tt.readAt()
+			}
+
+			log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), deps)
+
+			entries := heldEntries(t, l)
+			if tt.released {
+				if len(entries) != 0 || !hasLine(log, releasedInReviewLine) {
+					t.Errorf("entries = %+v, want none and the line %q in:\n%s", entries, releasedInReviewLine, log)
+				}
+				return
+			}
+			if len(entries) != 1 {
+				t.Errorf("ledger entries = %+v, want the entry kept", entries)
+			}
+			if strings.Contains(log, "released the") || strings.Contains(log, "finished at") {
+				t.Errorf("log reports a release:\n%s", log)
+			}
+		})
+	}
+}
+
+// releaseFailsLedger is a ledger whose finished-worker release fails.
+type releaseFailsLedger struct {
+	*capacity.Ledger
+	err error
+}
+
+func (r releaseFailsLedger) ReleaseFinished([]string, time.Time) ([]capacity.Entry, error) {
+	return nil, r.err
+}
+
+func countLines(log, prefix string) int {
+	n := 0
+	for _, line := range strings.Split(log, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
+func TestFinishedWorkerReleaseUnreadableLedgerLogsOnceAndReleasesNothing(t *testing.T) {
+	const unreadable = "dispatch: capacity ledger unreadable: "
+
+	t.Run("a ledger that cannot be read", func(t *testing.T) {
+		l, dir := useLedger(t)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		const corrupt = "{definitely not a ledger"
+		if err := os.WriteFile(l.Path(), []byte(corrupt), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		useLiveWindows(t, "7-implement")
+		deps := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"))
+
+		log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), deps)
+
+		if want := unreadable + l.Path() + ": " + capacity.ErrCorrupt.Error(); !hasLine(log, want) {
+			t.Errorf("log has no line %q:\n%s", want, log)
+		}
+		if n := countLines(log, unreadable); n != 1 {
+			t.Errorf("%d unreadable-ledger lines, want exactly 1:\n%s", n, log)
+		}
+		if got, _ := os.ReadFile(l.Path()); string(got) != corrupt {
+			t.Errorf("the unreadable ledger was rewritten: %q", got)
+		}
+	})
+
+	t.Run("a release that fails", func(t *testing.T) {
+		l, dir := useLedger(t)
+		seedFinishable(t, dir, capacity.KindImplement, 7)
+		useLiveWindows(t, "7-implement")
+		setLedgerSeam(t, func() capacityLedger { return releaseFailsLedger{Ledger: l, err: capacity.ErrIO} })
+		deps := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"))
+
+		log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), deps)
+
+		if want := unreadable + l.Path() + ": " + capacity.ErrIO.Error(); !hasLine(log, want) {
+			t.Errorf("log has no line %q:\n%s", want, log)
+		}
+		if n := countLines(log, unreadable); n != 1 {
+			t.Errorf("%d unreadable-ledger lines, want exactly 1:\n%s", n, log)
+		}
+		if entries := heldEntries(t, l); len(entries) != 1 {
+			t.Errorf("ledger entries = %+v, want the entry kept", entries)
+		}
+	})
+}
+
+func TestFinishedWorkerReleaseReadsNoTmuxWhenThereIsNoCandidate(t *testing.T) {
+	_, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	reads := countInventoryReads(t)
+	deps := finishedDeps([]string{"Planned"}, windowAt("7-implement", "done"))
+	var buf bytes.Buffer
+
+	releaseFinishedWorkers(capacityLedgerFn(), deps.Tickets, deps.Snapshot, deps.SnapshotReadAt, "dispatch", &buf)
+
+	if *reads != 0 {
+		t.Errorf("the release read the tmux inventory %d times with no candidate, want 0", *reads)
+	}
+}
+
+// countingController counts window creations: the release must never launch.
+type countingController struct {
+	fakeController
+	newWindows int
+}
+
+func (c *countingController) NewWindow(socket, session, name, shellCommand string) error {
+	c.newWindows++
+	return c.fakeController.NewWindow(socket, session, name, shellCommand)
+}
+
+func TestFinishedWorkerReleaseLeavesTheWindowAndCountsAHumanTakeover(t *testing.T) {
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	var reads []string
+	useInventoryFn(t, func(socket string) (tmux.CleanupInventory, error) {
+		reads = append(reads, socket)
+		return liveInventory("7-implement", "9-open"), nil
+	})
+	spawned := recordSpawns(t)
+	ctrl := &countingController{}
+	deps := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"), windowAt("9-open", "done"))
+
+	var buf bytes.Buffer
+	if _, err := applyDispatch(capacityConfig(t, 3, capRepo{name: "o/r"}), deps, ctrl, &fakeMutator{}, false, &buf); err != nil {
+		t.Fatalf("applyDispatch: %v\nlog:\n%s", err, buf.String())
+	}
+
+	log := buf.String()
+	if !hasLine(log, releasedInReviewLine) {
+		t.Fatalf("log has no line %q:\n%s", releasedInReviewLine, log)
+	}
+	if n := countLines(log, "dispatch: capacity: released the"); n != 1 {
+		t.Errorf("%d release lines, want only #7's (the cenci open window has no entry):\n%s", n, log)
+	}
+	if len(reads) == 0 {
+		t.Error("the tmux inventory was never read, so the join was never checked")
+	}
+	if ctrl.newWindows != 0 || len(*spawned) != 0 {
+		t.Errorf("the pass created %d windows and spawned %v, want nothing launched", ctrl.newWindows, *spawned)
+	}
+	if listing, err := capacityInventoryFn(""); err != nil || len(listing.Windows) != 2 {
+		t.Errorf("tmux still lists %+v (err %v), want both windows left open", listing.Windows, err)
+	}
+
+	// The window is the released worker's, no longer its entry's. A human typing
+	// into it turns the session running, and it counts again as an unaccounted slot.
+	deps.Snapshot.Windows[0].Status = "running"
+	usage := capacity.CountUsage(heldEntries(t, l), capacity.Observation{Sessions: sessionsOf(deps.Snapshot)})
+	if usage.Unjoined != 1 || usage.Machine != 1 {
+		t.Errorf("usage = %+v after a human types into the released window, want one unjoined slot", usage)
+	}
+}
+
+func TestFinishedWorkerReleaseNeverRunsOnADryRun(t *testing.T) {
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useLiveWindows(t, "7-implement")
+	cfg := capacityConfig(t, 3, capRepo{name: "o/r"})
+	deps := finishedDeps([]string{"In Review"}, windowAt("7-implement", "done"))
+	before, err := os.ReadFile(l.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var buf bytes.Buffer
+	if _, err := applyDispatch(cfg, deps, fakeController{}, &fakeMutator{}, true, &buf); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+
+	after, err := os.ReadFile(l.Path())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("a dry run changed ledger.json:\nbefore: %s\nafter:  %s", before, after)
+	}
+	if strings.Contains(buf.String(), "released the") {
+		t.Errorf("a dry run reports a release:\n%s", buf.String())
+	}
+
+	// Control: the same fixture is released by a real pass, so the dry run kept
+	// the entry because it was a dry run and not because nothing qualified.
+	if log := mustRunPass(t, cfg, deps); !hasLine(log, releasedInReviewLine) {
+		t.Errorf("control: a real pass has no line %q:\n%s", releasedInReviewLine, log)
+	}
+}
+
+// The tests above hand applyDispatch a SnapshotReadAt. This one drives the whole
+// RunOnce pass, so it covers the stamp RunOnce takes just before reading the
+// daemon snapshot: a zero stamp releases nothing, so losing it would silently turn
+// the dispatch-pass release off while every applyDispatch test still passed.
+func TestRunOnceReleasesAFinishedWorkersSlotBeforeAdmission(t *testing.T) {
+	mainSyncGitEnv(t)
+	serveChainSnapshot(t, watch.StateSnapshot{Windows: []watch.WindowState{windowAt("7-implement", "done")}})
+	local, _ := initOriginAndLocal(t)
+	planSha := gitTest(t, local, "rev-parse", "HEAD")
+	writeAuthorizedPlan(t, local, "8-x.md",
+		fmt.Sprintf("---\nticketId: 8\nstatus: planned\nplanCommitSha: %s\n---\nbody\n", planSha))
+	installFakeGHOnPath(t, `
+case "$1 $2" in
+  "issue list") printf '[{"number":7,"title":"Ship it","labels":[{"name":"In Review"}],"assignees":[{"login":"octocat"}]},{"number":8,"title":"Next","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}]}]' ;;
+  "api graphql") printf '`+emptyOpenPRPageJSON+`' ;;
+  "api user") printf 'octocat\n' ;;
+  *) exit 1 ;;
+esac
+`)
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useLiveWindows(t, "7-implement")
+	spawned := recordSpawns(t)
+	cfg := capacityConfig(t, 1, capRepo{name: "o/r"})
+	cfg.Repos[0].Dir = local
+	var buf bytes.Buffer
+
+	if _, err := RunOnce(cfg, fakeController{}, &fakeMutator{}, false, &buf); err != nil {
+		t.Fatalf("RunOnce: %v\nlog:\n%s", err, buf.String())
+	}
+
+	if !hasLine(buf.String(), releasedInReviewLine) {
+		t.Errorf("log has no line %q:\n%s", releasedInReviewLine, buf.String())
+	}
+	if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 8 {
+		t.Errorf("ledger entries = %+v, want only the new launch #8", entries)
+	}
+	assertLaunched(t, spawned, "8")
 }

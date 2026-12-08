@@ -24,6 +24,11 @@ const (
 	// open questions posted on the ticket. Distinct from labelDispatchFailed
 	// and labelPlanInvalid -- see ReconcileResult.Escalated.
 	labelInputNeeded = "Input Needed"
+	// labelInReview (#1637) marks a ticket whose implement run opened its PR and
+	// handed it to babysit. With labelInputNeeded it is one of the two stops at
+	// which a finished worker's ledger slot is released
+	// (releaseFinishedWorkers).
+	labelInReview = "In Review"
 	// labelRefined (#828) marks a ticket the refiner has broken down into an
 	// actionable plan candidate but not yet planned -- the stage-aware
 	// planning pickup gate (decide.go) and the crashed-planning-pickup
@@ -265,9 +270,12 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 		}
 
 		// Escalated (#826): the unattended planner stopped cleanly to ask a
-		// human a question. Its window is gone by design (the escalating run
-		// exited, not crashed), so it must never enter crash-recovery -- record
-		// it and move on, distinct from every leak state above (never Failed)
+		// human a question. The run ended its work, it did not crash, so it must
+		// never enter crash-recovery. An interactive launch keeps its window open
+		// at its prompt, and the slot that window holds is freed by the
+		// finished-worker release (releaseFinishedWorkers, #1637), never by this
+		// pass and never by closing the window. Record it and move on, distinct
+		// from every leak state above (never Failed)
 		// and never crash-recovered. It is reconciled only in two narrow,
 		// plan-file-driven ways, each below: the plan heal (#926) when the
 		// matched plan already reads status: planned, and the stray-Working
