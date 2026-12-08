@@ -364,10 +364,32 @@ visibility only, never tracked or turned into a Followup ticket.
 Then, before any code review, run the acceptance review: at its entry, in ticket mode, run `cenci pipeline review <id>`, then delegate the `acceptance-reviewer`
 role with the ticket body, its design record (the persisted plan) and the diff — never the
 diff alone — and persist its `## Acceptance Review` table; compute the verdict with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui-local]`
+`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui-local] --allow-pending-pr`
 (`--ui-local` for a UI ticket, which requires gallery and screen captures in en-US and it-IT; a
-diff-only review of a UI ticket fails). A partial or missing item returns the run to
-implementation (at most two rounds, then stop and ask); only a pass reaches the code reviews.
+diff-only review of a UI ticket fails). Tell the reviewer this is the pre-PR pass, so it may grade
+a row `pending-pr` only when its own text names a proof source that exists only after the PR opens
+(CI, the PR head, the PR body or description, the PR's checks); with `--allow-pending-pr` such a
+row never blocks, never starts a fix round and is printed as a `pending-pr:` line, and the full
+output is recorded for the PR body. A partial or missing item returns the run to
+implementation (at most two rounds, then the unattended stop below, or a question through the client's input mechanism); only a pass reaches the code reviews.
+The unattended predicate, read from the process environment: a session is unattended when `CENCI_ATTENDED` is exactly `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`
+(`CENCI_ATTENDED=0` with origin `config-unreadable` is unattended; `CENCI_ATTENDED` absent or `1`,
+or `0` with origin `host-config`, is not). When it is true, each of these gates routes to `phases/phase-6-7-review.md`'s `## Unattended Review Stop`
+instead of asking: a second malformed acceptance table, acceptance still failing after two fix
+rounds, a security finding with an unclear fix, a code-review human decision, the same issue
+persisting after 2 fix attempts, the Completed-Change Verification 3-attempt hard gate, and a fix
+round whose requirements are unclear. The routine writes the body to
+`${TMPDIR:-/tmp}/cenci/cenci-review-stop-<id>-<session-uuid>.md` (banner, gate name with blocking
+rows or findings, then `<!-- cenci-review-stop -->` on its own non-blockquoted line), posts it with
+`gh issue comment <id> --repo <owner>/<repo> --body-file <file>` (one retry; a second failure is
+named in the session output and the label still runs), runs
+`cenci pipeline label <id> --transition input-needed` and reports any `errors[]`, writes no
+`awaiting-input` draft, reports the comment link and ends the session without asking. Rows go in as
+`<n> [<kind>] <item> — <status>`, findings one line each with the file or area, security findings
+as one neutral line plus the file or area; never file contents, configuration values, credentials
+or raw command output, which takes precedence over carrying any finding verbatim. When the
+predicate is false every gate keeps asking through the client's available user-input mechanism.
+The setup failures stay stop-and-report.
 Then run the configured reviews. A reviewer's finding is a claim, not evidence — per Anthropic's
 Opus 5.5 guidance for subagent fan-out, when a subagent reports back, check its evidence before you accept it:
 before delegating or applying any fix for a Must Fix, Critical, or High finding, read the cited
@@ -522,14 +544,26 @@ lifecycle stop step. PR prose and a full-founder-read checkbox alone cannot hold
 Repeat this gate on retries, saved-plan resumes and existing-PR/"already exists" recovery;
 retrieve and revalidate an archived acceptance record rather than skipping it when the
 active plan or `$RUN_DIR` is gone. Unknown provenance returns to planning. Ordinary runs
-without a Size Acceptance and ticketless runs skip this narrow gate and retain their grants.
+without a Size Acceptance and ticketless runs skip this narrow gate and retain their grants, unless the pending-row hold below applies.
+
+In ticket mode, run the same hold when `$RUN_DIR/acceptance-verdict.txt` reports `pending-pr=<k>` above zero,
+or the file is absent or unreadable, before every PR creation attempt and again before arming with
+`--pr "<pr>"`, with the same helper and the same `hold=verified` requirement; a non-zero exit stops
+creation or arming and is reported as `automerge hold not verified`. A ticket without `automerge:ok`
+exits 0 with `grant=absent` and creation continues. Never restore the grant; a human who has verified
+the pending items re-grants it.
 
 Then commit, push, measure the final diff with
 `"${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
 "<repo-root>/.plans/<filename>"`, and open the PR with a `## Size` section carrying its
 `Size: <letter> (<files> files, <lines> lines) vs ticket <letter>` line and an `## Acceptance`
 section carrying the acceptance table and verdict (for a UI ticket, add the gist evidence
-lines after the upload and re-run the verdict with `--ui`). A PR one size above its ticket is
+lines after the upload and re-run the verdict with `--ui --allow-pending-pr`), followed, when the verdict output
+carries `pending-pr:` lines, by a `### Pending PR-time items` list with one line per pending row:
+`- [ ] PR-time (pending): <n> <item> — verify on this PR before merge`
+and a `## Checklist` line
+`- [ ] Acceptance: <k> PR-time item(s) pending — not mergeable on green checks alone`
+reporting how many are pending (`pending-pr=<k>`). A PR one size above its ticket is
 flagged in the body, in the checklist, and to the founder in the final summary, and must not be
 merged on green checks alone. If `gh pr create` fails because a pull request for the branch already exists, run `gh pr view <branch> --json url,number,state` and treat it as a successful create only when it succeeds with a non-empty url and number and state `OPEN`; otherwise stop and report the original `gh pr create` error. That stop runs `checkpoint.mjs block` at `pr` and the **Goal lifecycle** stop step.
 Model switches are a Claude Code surface. The Claude Code procedure (`phases/phase-9-pr.md`) builds a `## Model switches` PR-body section from `cenci daemon model-switches`, one line per switch recorded for its session and subagents: `Model switch: <from> → <to> (main session)` or `Model switch: <from> → <to> (subagent <agent_type>)`, with ` — fallback` appended only when the switch source is `auto`, and `Model switch: +<n> more` past the record's cap. When that record cannot be read the section holds the single line `Model switch status unknown`, never a claim that no fallback happened.

@@ -196,7 +196,8 @@ Two off-ramps exist and both are normal:
   (see [The attended override](#the-attended-override)).
   The posted question opens with a cenci banner telling you that replying on the ticket
   is what resumes the run. Answer on the ticket and dispatch resumes it on its next pass
-  — no manual re-run.
+  — no manual re-run. (A review-stage stop is the exception: see
+  [What still stops the machine](#what-still-stops-the-machine).)
 - **A held merge** — babysit logs exactly why and retries next tick. Merge by hand any
   time; babysit never fights you for it.
 
@@ -350,6 +351,8 @@ Attended mode can suspend lean planning on this host. Only the repository can op
 An `"interactive"` repo is unaffected — attended mode gives it nothing it did not already
 have. The trivial fast path (which never consults autonomy) and a draft resumed after an
 earlier unattended escalation (still `approval: lean-resumed`) are unaffected too.
+
+The override reaches the review stage as well, through the origin marker that travels with `CENCI_ATTENDED`. An attended session is asked a review-stage gate in the pane, and so is a human sandbox session with `planning.attended` off: a human sandbox session with origin `host-config` is still asked in the pane. Any other `CENCI_ATTENDED=0` session (origin `config-unreadable` included) never is: it takes the ticket-posted stop under [What still stops the machine](#what-still-stops-the-machine), whatever the repo's `planning.autonomy`.
 
 **In the sandbox.** The host's `~/.config/cenci/config.json` is invisible inside a `cenci
 sandbox` container, so the flag is forwarded at exec time as `CENCI_ATTENDED=1` or
@@ -664,6 +667,8 @@ never recorded (saved by an older plugin) or cannot be read waits as well, under
 reason. The same check runs again when the run reaches `cenci pipeline plan <id>
 --approve`, so a plan-file launch alone never counts as approval in an unattended
 session. A held ticket takes no concurrency slot.
+
+**A review-stage gate stops the run on the ticket.** A session is unattended when `CENCI_ATTENDED` is exactly `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`, which covers every session `cenci dispatch` launches. When such a session reaches an implementation review gate that would ask a person — a second malformed acceptance table, acceptance still failing after two fix rounds, a security finding with an unclear fix, a code-review decision, an issue that persists after two fix attempts, the completed-change verification's hard gate, or a fix round whose requirements are unclear — it does not ask in the pane. An unattended run that hits a review-stage gate posts a `review-stop` comment, sets `Input Needed` and is not resumed by dispatch. The comment names the gate and its blocking rows or findings, never file contents, configuration values, credentials or raw command output. A human re-runs `/cenci:implement <id>` from an attended session and answers in-session; replies on the ticket are never read as answers. Separately, a criterion whose own text names proof that exists only once the PR is open (CI, the PR head, the PR body or description, the PR's checks) is graded `pending-pr` in the pre-PR review instead of failing the check forever. It does not block the run, but each such row is listed unchecked in the PR body, and a PR with pending PR-time acceptance items has its `automerge:ok` grant revoked until a human verifies them.
 
 **Dispatch won't launch into a session that isn't there.** Before any capacity is
 handed out, each repo's configured `repos[].session` is checked once per pass. A repo
