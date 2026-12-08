@@ -349,6 +349,13 @@ the plan, return to Default mode in the same session and follow the skill's
 `persist` and `apply` instructions. The same handoff applies to
 implementation. [Codex plan handoff](../flow/docs/codex.md#plan-persist-and-apply)
 
+To resume a sandboxed session in the current Core terminal, run
+`cn -- --resume` for the Claude picker or `cn --agent codex -- resume --last`
+for the most recent Codex session. Both announce the agent to the mobile Inbox.
+For a built-in Codex workflow launched with `--no-sandbox --backend herdr`,
+cenci checks the plugin in the target directory and opens Codex with the same
+profile (`CODEX_HOME`, or `~/.codex` by default).
+
 The existing Lazyboards Refine and Implement bindings use `cenci run`, so
 starting the board in a Core shell selects Herdr for those actions. Start
 the board inside tmux to keep those actions in tmux. Automated dispatch,

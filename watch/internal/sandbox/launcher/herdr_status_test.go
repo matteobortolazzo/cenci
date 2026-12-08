@@ -63,6 +63,12 @@ sys.exit(status if status >= 0 else 128 - status)
 	}{
 		{"Claude prompt and Ctrl-C", "claude", "claude-code", client, "ctrl-c", []string{prompt}, 47},
 		{"Codex without prompt and directed TERM", "codex", "codex", client, "term", nil, 48},
+		{"Claude resume picker", "claude", "claude-code", client, "ctrl-c", []string{"--resume"}, 47},
+		{"Claude named session", "claude", "claude-code", client, "ctrl-c", []string{"-r", "named session"}, 47},
+		{"Claude continue", "claude", "claude-code", client, "ctrl-c", []string{"--continue"}, 47},
+		{"Codex resume picker", "codex", "codex", client, "term", []string{"resume"}, 48},
+		{"Codex latest session", "codex", "codex", client, "term", []string{"resume", "--last"}, 48},
+		{"Codex named session", "codex", "codex", client, "term", []string{"resume", "named session"}, 48},
 		{"failed client start", "claude", "claude-code", filepath.Join(dir, "absent"), "", nil, 127},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -91,8 +97,8 @@ sys.exit(status if status >= 0 else 128 - status)
 			if !slices.Equal(frames, want) {
 				t.Errorf("status frames %q, want %q", frames, want)
 			}
-			if len(tt.args) > 0 && !strings.Contains(string(out), "argv-last["+prompt+"]") {
-				t.Errorf("client received different prompt: %q", out)
+			if len(tt.args) > 0 && !strings.Contains(string(out), "argv-last["+tt.args[len(tt.args)-1]+"]") {
+				t.Errorf("client received different arguments: %q", out)
 			}
 		})
 	}
@@ -111,6 +117,9 @@ func TestHerdrAgentStatusExcludesOtherLaunches(t *testing.T) {
 		{"Claude subcommand", "claude", "t2", "", "", false, []string{"doctor"}},
 		{"exec", "codex", "t2", "", "", false, []string{"exec", "$cenci:implement 5"}},
 		{"Codex server", "codex", "t2", "", "", false, []string{"app-server"}},
+		{"Claude resumed print", "claude", "t2", "", "", false, []string{"--resume", "-p"}},
+		{"Codex resume help", "codex", "t2", "", "", false, []string{"resume", "--help"}},
+		{"Codex batch resume", "codex", "t2", "", "", false, []string{"exec", "resume", "--last"}},
 		{"other client", "opencode", "t2", "", "", false, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

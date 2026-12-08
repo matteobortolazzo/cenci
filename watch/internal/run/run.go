@@ -122,7 +122,7 @@ type Opts struct {
 	// carries the workflow's declared adapter (#1237). command is the first
 	// token of the resolved host command; adapter is the flow-plugin path from
 	// BuiltinAdapter. It returns an ErrAdapterUnavailable-wrapping error to
-	// refuse. nil uses the real probe (probeCodexAdapter). Never called on
+	// refuse. nil uses the installed plugin and adapter. Never called on
 	// dry-run, sandbox, Claude or user-defined launches.
 	ProbeAdapter func(command, workflow, adapter string) error
 }
@@ -216,13 +216,11 @@ func Run(opts Opts, ctrl Controller) error {
 	// resolution, daemon start and window creation; the refusal never wraps
 	// ErrWindowSpawned. Dry-run never probes, sandbox launches rely on boot-time
 	// provisioning, and user-defined workflows declare no adapter.
-	if !opts.DryRun && !sandbox && agent == "codex" {
+	var hostProfile string
+	if !sandbox && agent == "codex" && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
-			probe := opts.ProbeAdapter
-			if probe == nil {
-				probe = probeCodexAdapter
-			}
-			if err := probe(argv[0], opts.Workflow, adapter); err != nil {
+			hostProfile, err = opts.hostCodexProfile(argv[0], adapter)
+			if err != nil {
 				return err
 			}
 		}
@@ -244,7 +242,7 @@ func Run(opts Opts, ctrl Controller) error {
 	}
 	switch opts.Backend {
 	case "herdr":
-		return launchHerdr(opts, name, argv, cfg.TemplateProvenance(agent, opts.Workflow), out, ensure)
+		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), out, ensure)
 	case "", "tmux":
 	default:
 		return fmt.Errorf("unknown terminal backend %q", opts.Backend)

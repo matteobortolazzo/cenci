@@ -29,6 +29,11 @@ const (
 	testAdapter       = "skills/ci-repair/codex.md"
 )
 
+func probeCodexAdapter(command, workflow, adapter string) error {
+	_, err := (Opts{Workflow: workflow}).hostCodexProfile(command, adapter)
+	return err
+}
+
 // pluginEntry renders one `.installed[]` entry; enabled/installed are rendered
 // only when non-empty so a test can leave the field absent.
 func pluginEntry(id, version, installed, enabled string) string {
