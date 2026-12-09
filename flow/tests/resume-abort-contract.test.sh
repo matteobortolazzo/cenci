@@ -545,5 +545,169 @@ if [[ -n "${RESUME_SECTION:-}" ]]; then
   fi
 fi
 
+# =====================================================================
+# 10. #1653: a later question round's HS-R4 write also replaces the draft's
+#     `## Open Questions` with exactly the set that round posts, and the same
+#     verifying re-read confirms it, before anything is posted. On step 3's own
+#     incomplete or partial-answer route the section is left unchanged. The
+#     pure checker prints one problem per line and ends with a completion
+#     sentinel (never fail() inside $(...)); the real section must report none,
+#     and each mutation control must report its own named message, so a check
+#     that passes on a deliberately broken copy cannot read as clean.
+# =====================================================================
+
+HSR4_REFRESH_LIT="the same write also replaces the draft's \`## Open Questions\` with exactly the question set this re-escalation posts"
+HSR4_REREAD_LIT="the same verifying re-read confirms \`## Open Questions\` holds exactly that set before continuing"
+HSR4_PARTIAL_LIT="on step 3's own incomplete or partial-answer route \`## Open Questions\` is left unchanged"
+STEP5_REFRESH_LIT="replaces the draft's \`## Open Questions\` with these new \`## Clarifying Questions\` verbatim in step 3's persist-the-nonce write"
+HSR4_PERSIST_LIT='persist the fresh `escalationNonce` and clear `escalationCommentId` in one write, verify by re-read'
+HSR4_POST_LIT='gh api repos/<owner>/<repo>/issues/<number>/comments -F body=@<questions-file> --jq .id'
+SENTINEL='::check-complete::'
+
+# extract_hsr4_raw <resume-section-content> -- bounds the "Persist the nonce and
+# clear the stale comment ID... (HS-R4)" bullet through (not including) the next
+# bullet, "Write the questions file (HS-R5)".
+extract_hsr4_raw() {
+  awk '
+    /Persist the nonce and clear the stale comment ID, before posting anything \(HS-R4\)/ && !on { on=1; print; next }
+    on && index($0, "Write the questions file (HS-R5)") { exit }
+    on { print }
+  ' <<<"$1"
+}
+
+# _hsr4_refresh_problems <resume-section> -- one problem per line. Pure.
+_hsr4_refresh_problems() {
+  local resume="$1" hsr4 refresh_off persist_off post_off
+  hsr4="$(extract_hsr4_raw "${resume}")"
+  if [[ -z "${hsr4}" ]]; then
+    echo "HS-R4 sub-step could not be located"
+    return 0
+  fi
+  [[ "${hsr4}" == *"${HSR4_REFRESH_LIT}"* ]] || echo "HS-R4 refresh sentence missing from the HS-R4 sub-step: [${HSR4_REFRESH_LIT}]"
+  [[ "${hsr4}" == *"${HSR4_REREAD_LIT}"* ]] || echo "HS-R4 re-read-confirms sentence missing from the HS-R4 sub-step: [${HSR4_REREAD_LIT}]"
+  [[ "${hsr4}" == *"${HSR4_PARTIAL_LIT}"* ]] || echo "HS-R4 unchanged-on-partial clause missing from the HS-R4 sub-step: [${HSR4_PARTIAL_LIT}]"
+  refresh_off="$(first_offset_of "${resume}" "${HSR4_REFRESH_LIT}")"
+  persist_off="$(first_offset_of "${resume}" "${HSR4_PERSIST_LIT}")"
+  post_off="$(first_offset_of "${resume}" "${HSR4_POST_LIT}")"
+  if [[ -n "${refresh_off}" ]]; then
+    if [[ -z "${persist_off}" ]] || ! [[ "${refresh_off}" -gt "${persist_off}" ]]; then
+      echo "HS-R4 refresh sentence must come after the nonce-persist write (refresh=${refresh_off} persist=${persist_off:-absent})"
+    fi
+    if [[ -z "${post_off}" ]] || ! [[ "${refresh_off}" -lt "${post_off}" ]]; then
+      echo "HS-R4 refresh sentence must come before the POST (refresh=${refresh_off} post=${post_off:-absent})"
+    fi
+  fi
+  [[ "${resume}" == *"${STEP5_REFRESH_LIT}"* ]] || echo "step 5 further-questions refresh sentence missing: [${STEP5_REFRESH_LIT}]"
+  return 0
+}
+hsr4_refresh_problems() { _hsr4_refresh_problems "$@" && echo "${SENTINEL}"; return 0; }
+
+# report_problems <label> <checker-output> -- fails once per problem line, and
+# when the completion sentinel is missing.
+report_problems() {
+  local label="$1" problems="$2" line complete=0
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    if [[ "${line}" == "${SENTINEL}" ]]; then
+      complete=1
+      continue
+    fi
+    fail "${label}: ${line}"
+  done <<<"${problems}"
+  (( complete )) || fail "${label}: the checker did not complete (no completion sentinel; a crashed checker must not read as clean)"
+}
+
+# require_problems <control-label> <expected-message-substring> <checker output on
+# a mutated copy> -- passes only when the checker completed AND reported the
+# message that mutation exists to provoke.
+require_problems() {
+  local label="$1" expected="$2" problems="$3" line complete=0 body=""
+  if [[ -z "${expected}" ]]; then
+    fail "non-vacuity control '${label}': empty expected message (test bug)"
+    return
+  fi
+  while IFS= read -r line; do
+    [[ -n "${line}" ]] || continue
+    if [[ "${line}" == "${SENTINEL}" ]]; then
+      complete=1
+      continue
+    fi
+    body+="${line}"$'\n'
+  done <<<"${problems}"
+  if (( ! complete )); then
+    fail "non-vacuity control '${label}': the checker did not complete on the broken copy (no completion sentinel)"
+    return
+  fi
+  if [[ -z "${body}" ]]; then
+    fail "non-vacuity control '${label}': the check passed on a deliberately broken copy (the check is vacuous)"
+    return
+  fi
+  if [[ "${body}" != *"${expected}"* ]]; then
+    fail "non-vacuity control '${label}': expected the message [${expected}] but the check reported: ${body:0:300}"
+  fi
+}
+
+if [[ -n "${RESUME_SECTION:-}" ]]; then
+  report_problems "phase-1-plan.md (## Resume From Draft step 3 HS-R4 Open Questions refresh)" "$(hsr4_refresh_problems "${RESUME_SECTION}")"
+
+  # Control 1: the refresh sentence deleted.
+  MUT_NO_REFRESH="${RESUME_SECTION//"${HSR4_REFRESH_LIT}"/}"
+  if [[ "${MUT_NO_REFRESH}" == "${RESUME_SECTION}" ]]; then
+    fail "non-vacuity control 'refresh sentence deleted': the refresh literal is not in ## Resume From Draft, so the mutation changed nothing"
+  else
+    require_problems "refresh sentence deleted" "HS-R4 refresh sentence missing from the HS-R4 sub-step" \
+      "$(hsr4_refresh_problems "${MUT_NO_REFRESH}")"
+  fi
+
+  # Control 2: the refresh sentence moved after the POST literal.
+  if [[ "${MUT_NO_REFRESH}" == "${RESUME_SECTION}" ]]; then
+    fail "non-vacuity control 'refresh sentence moved after the POST': the refresh literal is not in ## Resume From Draft, so there is nothing to move"
+  else
+    MUT_MOVED="${MUT_NO_REFRESH/"${HSR4_POST_LIT}"/"${HSR4_POST_LIT} ${HSR4_REFRESH_LIT}"}"
+    require_problems "refresh sentence moved after the POST" "HS-R4 refresh sentence must come before the POST" \
+      "$(hsr4_refresh_problems "${MUT_MOVED}")"
+  fi
+
+  # Control 3: the unchanged-on-partial clause deleted.
+  MUT_NO_PARTIAL="${RESUME_SECTION//"${HSR4_PARTIAL_LIT}"/}"
+  if [[ "${MUT_NO_PARTIAL}" == "${RESUME_SECTION}" ]]; then
+    fail "non-vacuity control 'unchanged-on-partial clause deleted': the clause is not in ## Resume From Draft, so the mutation changed nothing"
+  else
+    require_problems "unchanged-on-partial clause deleted" "HS-R4 unchanged-on-partial clause missing from the HS-R4 sub-step" \
+      "$(hsr4_refresh_problems "${MUT_NO_PARTIAL}")"
+  fi
+
+  # Control 4: the re-read-confirms sentence deleted.
+  MUT_NO_REREAD="${RESUME_SECTION//"${HSR4_REREAD_LIT}"/}"
+  if [[ "${MUT_NO_REREAD}" == "${RESUME_SECTION}" ]]; then
+    fail "non-vacuity control 're-read-confirms sentence deleted': the sentence is not in ## Resume From Draft, so the mutation changed nothing"
+  else
+    require_problems "re-read-confirms sentence deleted" "HS-R4 re-read-confirms sentence missing from the HS-R4 sub-step" \
+      "$(hsr4_refresh_problems "${MUT_NO_REREAD}")"
+  fi
+
+  # Control 5: the step 5 further-questions refresh sentence deleted.
+  MUT_NO_STEP5="${RESUME_SECTION//"${STEP5_REFRESH_LIT}"/}"
+  if [[ "${MUT_NO_STEP5}" == "${RESUME_SECTION}" ]]; then
+    fail "non-vacuity control 'step 5 refresh sentence deleted': the sentence is not in ## Resume From Draft, so the mutation changed nothing"
+  else
+    require_problems "step 5 refresh sentence deleted" "step 5 further-questions refresh sentence missing" \
+      "$(hsr4_refresh_problems "${MUT_NO_STEP5}")"
+  fi
+
+  # Control 6: the refresh sentence moved ahead of the nonce-persist write.
+  if [[ "${MUT_NO_REFRESH}" == "${RESUME_SECTION}" ]]; then
+    fail "non-vacuity control 'refresh sentence moved before the nonce-persist write': the refresh literal is not in ## Resume From Draft, so there is nothing to move"
+  else
+    MUT_BEFORE_PERSIST="${MUT_NO_REFRESH/"${HSR4_PERSIST_LIT}"/"${HSR4_REFRESH_LIT} ${HSR4_PERSIST_LIT}"}"
+    if [[ "${MUT_BEFORE_PERSIST}" == "${MUT_NO_REFRESH}" ]]; then
+      fail "non-vacuity control 'refresh sentence moved before the nonce-persist write': the persist literal is not in ## Resume From Draft, so the mutation changed nothing"
+    else
+      require_problems "refresh sentence moved before the nonce-persist write" "HS-R4 refresh sentence must come after the nonce-persist write" \
+        "$(hsr4_refresh_problems "${MUT_BEFORE_PERSIST}")"
+    fi
+  fi
+fi
+
 echo "resume-abort-contract.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]
