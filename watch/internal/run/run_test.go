@@ -243,10 +243,10 @@ func TestRunMergeRepairExplicitClaudeOpusOverridesDefaults(t *testing.T) {
 	for _, defaultAgent := range []string{"claude", "codex", "opencode"} {
 		for _, sandbox := range []bool{false, true} {
 			runtime := "host"
-			wantCommand := "claude --model opus --print -- '/cenci:merge-repair 42'"
+			wantCommand := mergeRepairHostStream
 			if sandbox {
 				runtime = "sandbox"
-				wantCommand = "cenci open --model opus -- --print '/cenci:merge-repair 42'"
+				wantCommand = mergeRepairSandboxStream
 			}
 			t.Run(defaultAgent+"/"+runtime, func(t *testing.T) {
 				opts := noConfigOpts(t)
@@ -272,10 +272,24 @@ func TestRunMergeRepairExplicitClaudeOpusOverridesDefaults(t *testing.T) {
 				if window.cmd != wantCommand {
 					t.Errorf("command = %q, want %q", window.cmd, wantCommand)
 				}
+				// The window closes when the formatter exits, so the launch
+				// must not keep a dead pane around (#1604).
+				for _, o := range ctrl.options {
+					if o.key == "remain-on-exit" {
+						t.Errorf("window option %+v set: a finite worker window must close with its process", o)
+					}
+				}
 			})
 		}
 	}
 }
+
+// The built-in merge-repair window commands with the formatter prefix (#1604),
+// for the explicit `--model opus` the override tests below launch with.
+const (
+	mergeRepairHostStream    = "cenci format-stream -- claude --model opus --print --output-format stream-json --verbose -- '/cenci:merge-repair 42'"
+	mergeRepairSandboxStream = "cenci format-stream --sandbox -- cenci open --model opus -- --print --output-format stream-json --verbose '/cenci:merge-repair 42'"
+)
 
 func TestRunMergeRepairTemplateOverridesPreserveOtherRuntime(t *testing.T) {
 	for _, tc := range []struct {
@@ -288,24 +302,24 @@ func TestRunMergeRepairTemplateOverridesPreserveOtherRuntime(t *testing.T) {
 			name:        "host args only",
 			override:    `{"args":["--print","--","/repair-native {ticket}"]}`,
 			wantHost:    "claude --model opus --print -- '/repair-native 42'",
-			wantSandbox: "cenci open --model opus -- --print '/cenci:merge-repair 42'",
+			wantSandbox: mergeRepairSandboxStream,
 		},
 		{
 			name:        "sandbox args only",
 			override:    `{"sandboxArgs":["--","--print","/repair-sandbox {ticket}"]}`,
-			wantHost:    "claude --model opus --print -- '/cenci:merge-repair 42'",
+			wantHost:    mergeRepairHostStream,
 			wantSandbox: "cenci open --model opus -- --print '/repair-sandbox 42'",
 		},
 		{
 			name:        "empty args preserve defaults",
 			override:    `{"args":[],"sandboxArgs":[]}`,
-			wantHost:    "claude --model opus --print -- '/cenci:merge-repair 42'",
-			wantSandbox: "cenci open --model opus -- --print '/cenci:merge-repair 42'",
+			wantHost:    mergeRepairHostStream,
+			wantSandbox: mergeRepairSandboxStream,
 		},
 		{
 			name:        "sandbox model placeholder",
 			override:    `{"sandboxArgs":["--model","{model}","--","--print","/repair-sandbox {ticket}"]}`,
-			wantHost:    "claude --model opus --print -- '/cenci:merge-repair 42'",
+			wantHost:    mergeRepairHostStream,
 			wantSandbox: "cenci open --model opus -- --print '/repair-sandbox 42'",
 		},
 	} {

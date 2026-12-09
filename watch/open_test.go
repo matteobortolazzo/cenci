@@ -1163,6 +1163,9 @@ func TestOpenPassthrough_ReachesAgentVerbatim(t *testing.T) {
 	}
 
 	line := attachLine(t, callLogLines(t, callLog))
+	if !strings.HasPrefix(line, "exec -i ") {
+		t.Errorf("attach argv = %q, want a print passthrough (-p) to attach with -i, not -it (#1604)", line)
+	}
 	if !strings.HasSuffix(line, "/opt/cenci-agent/current/node_modules/.bin/claude --dangerously-skip-permissions --model haiku --resume -p fix the bug") {
 		t.Errorf("attach argv = %q, want the passthrough tokens verbatim after the agent flags", line)
 	}

@@ -12,8 +12,14 @@ package main_test
 // `codex exec` -- so "the process exited" is evidence of a one-shot template,
 // not of a fake that always exits. In the sandbox cells `cenci` is the built
 // binary on PATH and `cenci open` runs against the scripted runtime; a thin
-// docker/podman wrapper turns the final `exec -it` attach into the fake client,
-// which records the container-side argv.
+// docker/podman wrapper turns the final attach (`exec -it`, or `exec -i` for a
+// Claude print passthrough) into the fake client, which records the
+// container-side argv.
+//
+// Ticket #1604: the built-in Claude workers (host and sandbox) run under `cenci
+// format-stream`, so `cenci` is on PATH in every cell; the fake Claude emits a
+// stream-json `result` line when asked for `--output-format`, and the tests
+// assert the formatter rendered it and the worker exited. Codex keeps its argv.
 //
 // Isolation (watch/docs/test-isolation.md): openTestEnv supplies the isolated
 // HOME/XDG_CONFIG_HOME, the asset fixture, the scripted runtime and a live event
@@ -74,18 +80,50 @@ func (c ciRepairCell) name() string {
 
 // wantClientArgv is the argv the fake client must receive: the host template
 // verbatim, or, in the sandbox, the launcher's permission and model flags
-// followed by the passthrough -- after `exec` for Codex.
+// followed by the passthrough -- after `exec` for Codex. The Claude cells carry
+// the stream-json flags the formatter reads (#1604); Codex keeps its old argv.
 func (c ciRepairCell) wantClientArgv() []string {
 	model := launcher.DefaultModel(c.agent)
 	switch {
 	case c.agent == "claude" && !c.sandbox:
-		return []string{"--print", "--", "/cenci:ci-repair " + ciRepairArg}
+		return []string{"--print", "--output-format", "stream-json", "--verbose", "--", "/cenci:ci-repair " + ciRepairArg}
 	case c.agent == "codex" && !c.sandbox:
 		return []string{"exec", "$cenci:ci-repair " + ciRepairArg}
 	case c.agent == "claude":
-		return []string{"--dangerously-skip-permissions", "--model", model, "--print", "/cenci:ci-repair " + ciRepairArg}
+		return []string{"--dangerously-skip-permissions", "--model", model, "--print", "--output-format", "stream-json", "--verbose", "/cenci:ci-repair " + ciRepairArg}
 	default:
 		return []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", model, "$cenci:ci-repair " + ciRepairArg}
+	}
+}
+
+// assertFormatterOutput asserts the worker went through (Claude) or around
+// (Codex) the `cenci format-stream` wrapper (#1604): a Claude worker's window
+// command is wrapped, and its output carries the rendered `[result]` line for the
+// client's exit, in the host and the sandbox alike; a Codex worker is unwrapped
+// and renders nothing.
+func (c ciRepairCell) assertFormatterOutput(t *testing.T, shellCommand, out string, exit int) {
+	t.Helper()
+	wrapped := strings.Contains(shellCommand, "format-stream")
+	hasResult := strings.Contains(out, "[result]")
+	if c.agent != "claude" {
+		if wrapped || hasResult {
+			t.Errorf("%s: window command wrapped = %v, output has [result] = %v, want neither (Codex keeps its argv)\ncommand: %s\noutput:\n%s", c.name(), wrapped, hasResult, shellCommand, out)
+		}
+		return
+	}
+	wantMode := "format-stream -- "
+	if c.sandbox {
+		wantMode = "format-stream --sandbox -- "
+	}
+	if !strings.Contains(shellCommand, wantMode) {
+		t.Errorf("%s: window command %q lacks %q", c.name(), shellCommand, wantMode)
+	}
+	want := "[result] success"
+	if exit != 0 {
+		want = "[result] error_during_execution (error)"
+	}
+	if !strings.Contains(out, want) {
+		t.Errorf("%s: worker output lacks %q (the rendered result); output:\n%s", c.name(), want, out)
 	}
 }
 
@@ -143,9 +181,19 @@ func writeCIRepairFakeClients(t *testing.T, binDir, logPath, pluginList string) 
 	finish := `if [ "${FAKE_CLIENT_DENY:-}" = 1 ]; then echo 'permission denied: Bash(git push) was not approved' >&2; exit 1; fi` + "\n" +
 		`exit "${FAKE_CLIENT_EXIT:-0}"` + "\n"
 	record := `printf '%s\000' "$#" "$@" >> ` + exectest.ShellQuote(logPath) + "\n"
+	// Under `--output-format` (#1604: the built-in Claude workers stream JSON to
+	// `cenci format-stream`) the fake reports its outcome as a stream-json `result`
+	// line before it exits: success on exit 0, an error result otherwise. A denial
+	// stops before any result, like a run that never completed.
+	claudeFinish := `if [ "${FAKE_CLIENT_DENY:-}" = 1 ]; then echo 'permission denied: Bash(git push) was not approved' >&2; exit 1; fi` + "\n" +
+		`if [ -n "$streaming" ]; then` + "\n" +
+		`  if [ "${FAKE_CLIENT_EXIT:-0}" = 0 ]; then echo '{"type":"result","subtype":"success","is_error":false}'` + "\n" +
+		`  else echo '{"type":"result","subtype":"error_during_execution","is_error":true}'; fi` + "\n" +
+		"fi\n" +
+		`exit "${FAKE_CLIENT_EXIT:-0}"` + "\n"
 	exectest.WriteExecutable(t, filepath.Join(binDir, "claude"), "#!/bin/sh\n"+record+
-		"finite=\nfor a do [ \"$a\" = --print ] && finite=1; done\n"+
-		"[ -n \"$finite\" ] || exec sleep 300\n"+finish)
+		"finite=\nstreaming=\nfor a do [ \"$a\" = --print ] && finite=1; [ \"$a\" = --output-format ] && streaming=1; done\n"+
+		"[ -n \"$finite\" ] || exec sleep 300\n"+claudeFinish)
 	exectest.WriteExecutable(t, filepath.Join(binDir, "codex"), "#!/bin/sh\n"+
 		`if [ "$1 $2 $3" = "plugin list --json" ]; then cat `+exectest.ShellQuote(pluginList)+"; exit 0; fi\n"+record+
 		"[ \"$1\" = exec ] || exec sleep 300\n"+finish)
@@ -153,15 +201,25 @@ func writeCIRepairFakeClients(t *testing.T, binDir, logPath, pluginList string) 
 
 // writeCIRepairRuntimeWrapper puts a docker/podman wrapper in binDir over the
 // scripted runtime in rtDir: every call goes to the scripted runtime except the
-// final `exec -it` attach, which becomes the fake client named by the agent
-// binary token, receiving exactly the container-side argv that follows it.
+// final attach, which becomes the fake client named by the agent binary token,
+// receiving exactly the container-side argv that follows it. The attach is
+// `exec -it`, or `exec -i` for a Claude print passthrough (#1604). A bare
+// `exec -i` is not the attach: the host-preferences helper issues a non-attach
+// `exec -i -u dev <container> /bin/sh -c ...`, so the `-i` form must also carry
+// the attach-only `-e DISABLE_UPDATES=1` env.
 func writeCIRepairRuntimeWrapper(t *testing.T, binDir, rtDir string) {
 	t.Helper()
 	callLog := filepath.Join(rtDir, "calls.txt")
 	for _, name := range []string{"docker", "podman"} {
 		writeScriptedRuntime(t, rtDir, name, callLog)
 		exectest.WriteExecutable(t, filepath.Join(binDir, name), "#!/bin/sh\n"+
-			`if [ "$1" = exec ] && [ "$2" = -it ]; then`+"\n"+
+			`attach=`+"\n"+
+			`if [ "$1" = exec ]; then`+"\n"+
+			`  case "$2" in`+"\n"+
+			`    -it) attach=1 ;;`+"\n"+
+			`    -i) case " $* " in *' -e DISABLE_UPDATES=1 '*) attach=1 ;; esac ;;`+"\n"+
+			"  esac\nfi\n"+
+			`if [ -n "$attach" ]; then`+"\n"+
 			`  while [ "$#" -gt 0 ]; do`+"\n"+
 			`    case "$1" in /opt/cenci-agent/current/node_modules/.bin/*) bin=${1##*/}; shift; exec `+exectest.ShellQuote(binDir)+`/"$bin" "$@" ;; esac`+"\n"+
 			"    shift\n  done\n"+
@@ -204,11 +262,13 @@ func newCIRepairWorld(t *testing.T, cell ciRepairCell, opts ciRepairWorldOpts) *
 	pluginList := filepath.Join(w.fixtures, "plugins.json")
 	ciRepairWrite(t, pluginList, adapterLaunchPluginList(!opts.pluginDisabled))
 	writeCIRepairFakeClients(t, w.binDir, w.clientLog, pluginList)
+	// `cenci` is on PATH in every cell: the sandbox template runs `cenci open`,
+	// and the Claude windows run under `cenci format-stream` in both modes (#1604).
+	if err := os.Symlink(binaryPath, filepath.Join(w.binDir, "cenci")); err != nil {
+		t.Fatal(err)
+	}
 	if cell.sandbox {
 		writeCIRepairRuntimeWrapper(t, w.binDir, rtDir)
-		if err := os.Symlink(binaryPath, filepath.Join(w.binDir, "cenci")); err != nil {
-			t.Fatal(err)
-		}
 	}
 
 	// Fake gh: the fixture PR (setPR) with three failing checks, no comments or
@@ -554,6 +614,7 @@ func TestCIRepairMatrix_WorkerExits(t *testing.T) {
 				if got, want := w.clientArgv(t), cell.wantClientArgv(); !slices.Equal(got, want) {
 					t.Errorf("client argv =\n %q\nwant\n %q", got, want)
 				}
+				cell.assertFormatterOutput(t, shellCommand, out, exit)
 				if exit == 0 {
 					return
 				}

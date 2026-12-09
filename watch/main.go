@@ -66,6 +66,8 @@ Details: docs/migrating-to-cenci.md in the cenci repo.
 		runNotify(os.Args[2:])
 	case "bind":
 		runBind(os.Args[2:])
+	case "format-stream":
+		runFormatStream(os.Args[2:])
 	case "run":
 		runRun(os.Args[2:])
 	case "up":
@@ -138,6 +140,8 @@ Commands:
   bind <session-id>                  pin a Codex session to the tmux pane this runs in (after the daemon checks the pane, socket and server pid)
   up                                 start or enter the cenci tmux server and session (tmux -L cenci) and make sure the daemon is running
   run                                launch a workflow in tmux or Herdr Core
+  format-stream [--sandbox] -- <command> [args...]
+                                     render a Claude print-mode worker's stream-json as text and stop it after its result so its tmux window closes (cenci run wraps the finite workers in it)
   babysit                            supervise an open PR until it merges or closes
   dispatch                           fleet auto-dispatch (enroll/unenroll/status/loop/plan-refined)
   incident run|verify|status|cancel|setup

@@ -71,6 +71,36 @@ func writeConfigFile(t *testing.T, body string) string {
 	return path
 }
 
+// streamHostArgv is the host argv of a built-in finite Claude worker (#1604):
+// the formatter wraps `claude [--model m] --print --output-format stream-json
+// --verbose -- <prompt>`, with --model right after the agent command.
+func streamHostArgv(model, prompt string) []string {
+	argv := []string{"cenci", "format-stream", "--", "claude"}
+	if model != "" {
+		argv = append(argv, "--model", model)
+	}
+	return append(argv, "--print", "--output-format", "stream-json", "--verbose", "--", prompt)
+}
+
+// streamSandboxArgv is the sandbox argv of a built-in finite Claude worker: the
+// formatter takes --sandbox and wraps `cenci open [--model m] -- --print
+// --output-format stream-json --verbose <prompt>`.
+func streamSandboxArgv(model, prompt string) []string {
+	argv := []string{"cenci", "format-stream", "--sandbox", "--", "cenci", "open"}
+	if model != "" {
+		argv = append(argv, "--model", model)
+	}
+	return append(argv, "--", "--print", "--output-format", "stream-json", "--verbose", prompt)
+}
+
+// finiteClaudeWorkflows are the built-in Claude workflows the formatter wraps,
+// with the prompt each launches for ticket 42.
+var finiteClaudeWorkflows = []struct{ workflow, prompt string }{
+	{"ci-repair", "/cenci:ci-repair 42"},
+	{"babysit-review", "/cenci:address-review 42"},
+	{"merge-repair", "/cenci:merge-repair 42"},
+}
+
 func TestBuiltinClaudeTemplatesResolve(t *testing.T) {
 	cfg := builtinConfig()
 	for _, wf := range []string{"refine", "implement"} {
@@ -225,12 +255,12 @@ func TestBuiltinCIRepairTemplatesAreFinite(t *testing.T) {
 		sandbox            bool
 		want               []string
 	}{
-		{"claude/host", "claude", "", false, []string{"claude", "--print", "--", claudePrompt}},
-		{"claude/sandbox", "claude", "", true, []string{"cenci", "open", "--", "--print", claudePrompt}},
+		{"claude/host", "claude", "", false, streamHostArgv("", claudePrompt)},
+		{"claude/sandbox", "claude", "", true, streamSandboxArgv("", claudePrompt)},
 		{"codex/host", "codex", "", false, []string{"codex", "exec", codexPrompt}},
 		{"codex/sandbox", "codex", "", true, []string{"cenci", "open", "--agent", "codex", "--", "exec", codexPrompt}},
-		{"claude/host/model", "claude", "m", false, []string{"claude", "--model", "m", "--print", "--", claudePrompt}},
-		{"claude/sandbox/model", "claude", "m", true, []string{"cenci", "open", "--model", "m", "--", "--print", claudePrompt}},
+		{"claude/host/model", "claude", "m", false, streamHostArgv("m", claudePrompt)},
+		{"claude/sandbox/model", "claude", "m", true, streamSandboxArgv("m", claudePrompt)},
 		{"codex/host/model", "codex", "m", false, []string{"codex", "exec", "--model", "m", codexPrompt}},
 		{"codex/sandbox/model", "codex", "m", true, []string{"cenci", "open", "--model", "m", "--agent", "codex", "--", "exec", codexPrompt}},
 	} {
@@ -268,11 +298,12 @@ func TestBuiltinBabysitReviewTemplatesAreFinite(t *testing.T) {
 		sandbox            bool
 		want               []string
 	}{
-		{"claude/host", "claude", "", false, []string{"claude", "--print", "--", claudePrompt}},
-		{"claude/sandbox", "claude", "", true, []string{"cenci", "open", "--", "--print", claudePrompt}},
+		{"claude/host", "claude", "", false, streamHostArgv("", claudePrompt)},
+		{"claude/sandbox", "claude", "", true, streamSandboxArgv("", claudePrompt)},
 		{"codex/host", "codex", "", false, []string{"codex", "exec", codexPrompt}},
 		{"codex/sandbox", "codex", "", true, []string{"cenci", "open", "--agent", "codex", "--", "exec", codexPrompt}},
-		{"claude/host/model", "claude", "m", false, []string{"claude", "--model", "m", "--print", "--", claudePrompt}},
+		{"claude/host/model", "claude", "m", false, streamHostArgv("m", claudePrompt)},
+		{"claude/sandbox/model", "claude", "m", true, streamSandboxArgv("m", claudePrompt)},
 		{"codex/host/model", "codex", "m", false, []string{"codex", "exec", "--model", "m", codexPrompt}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -339,7 +370,8 @@ func TestBuiltinBabysitReviewWindowNameIsPRAndWorkflowKey(t *testing.T) {
 // #1455 AC10: every built-in workflow other than ci-repair resolves to exactly
 // the bytes it did before the finite ci-repair templates, on host and in the
 // sandbox, for both agents. Spelled out literally so a modifier leaking into a
-// sibling template fails by name.
+// sibling template fails by name. merge-repair is the exception since #1604: it
+// is a finite Claude worker and takes the formatter like ci-repair.
 func TestBuiltinNonCIRepairTemplatesUnchanged(t *testing.T) {
 	type pin struct {
 		agent, workflow string
@@ -353,8 +385,8 @@ func TestBuiltinNonCIRepairTemplatesUnchanged(t *testing.T) {
 		)
 	}
 	pins = append(pins, pin{"claude", "merge-repair",
-		[]string{"claude", "--print", "--", "/cenci:merge-repair 42"},
-		[]string{"cenci", "open", "--", "--print", "/cenci:merge-repair 42"}})
+		streamHostArgv("", "/cenci:merge-repair 42"),
+		streamSandboxArgv("", "/cenci:merge-repair 42")})
 	for _, p := range pins {
 		for _, sandbox := range []bool{false, true} {
 			t.Run(p.agent+"/"+p.workflow+"/sandbox="+strconv.FormatBool(sandbox), func(t *testing.T) {
@@ -385,6 +417,121 @@ func TestBuiltinNonCIRepairTemplatesUnchanged(t *testing.T) {
 	}
 	if _, disabled := DisabledAgent("opencode"); !disabled {
 		t.Error(`DisabledAgent("opencode") reports enabled, want disabled`)
+	}
+}
+
+// loadClaudeWorkflowOverride loads a config whose agents.claude.<key> object is
+// body, merged over the built-ins.
+func loadClaudeWorkflowOverride(t *testing.T, workflow, body string) FileConfig {
+	t.Helper()
+	cfg, err := Load(writeConfigFile(t, `{"agents":{"claude":{"workflows":{"`+workflow+`":`+body+`}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
+
+func buildOrFatal(t *testing.T, cfg FileConfig, agent, workflow, model string, sandbox bool) []string {
+	t.Helper()
+	argv, err := cfg.BuildCommand(agent, workflow, "42", model, sandbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return argv
+}
+
+// #1604: a file that sets args (or sandboxArgs) for a finite Claude workflow
+// gets exactly those args on that side -- no formatter, no added flags -- while
+// the other side keeps its built-in argv and its formatter.
+func TestFormatStreamPerSideOverrideIsVerbatim(t *testing.T) {
+	for _, wf := range finiteClaudeWorkflows {
+		t.Run(wf.workflow, func(t *testing.T) {
+			hostOnly := loadClaudeWorkflowOverride(t, wf.workflow, `{"args":["--print","--","/own {ticket}"]}`)
+			if got, want := buildOrFatal(t, hostOnly, "claude", wf.workflow, "", false), []string{"claude", "--print", "--", "/own 42"}; !equalArgs(got, want) {
+				t.Errorf("args-only host argv = %q, want verbatim %q", got, want)
+			}
+			if got, want := buildOrFatal(t, hostOnly, "claude", wf.workflow, "", true), streamSandboxArgv("", wf.prompt); !equalArgs(got, want) {
+				t.Errorf("args-only sandbox argv = %q, want built-in %q", got, want)
+			}
+
+			sandboxOnly := loadClaudeWorkflowOverride(t, wf.workflow, `{"sandboxArgs":["--","--print","/own {ticket}"]}`)
+			if got, want := buildOrFatal(t, sandboxOnly, "claude", wf.workflow, "", true), []string{"cenci", "open", "--", "--print", "/own 42"}; !equalArgs(got, want) {
+				t.Errorf("sandboxArgs-only sandbox argv = %q, want verbatim %q", got, want)
+			}
+			if got, want := buildOrFatal(t, sandboxOnly, "claude", wf.workflow, "", false), streamHostArgv("", wf.prompt); !equalArgs(got, want) {
+				t.Errorf("sandboxArgs-only host argv = %q, want built-in %q", got, want)
+			}
+
+			both := loadClaudeWorkflowOverride(t, wf.workflow, `{"args":["--","/h {ticket}"],"sandboxArgs":["--","/s {ticket}"]}`)
+			if got, want := buildOrFatal(t, both, "claude", wf.workflow, "", false), []string{"claude", "--", "/h 42"}; !equalArgs(got, want) {
+				t.Errorf("both overridden, host argv = %q, want %q", got, want)
+			}
+			if got, want := buildOrFatal(t, both, "claude", wf.workflow, "", true), []string{"cenci", "open", "--", "/s 42"}; !equalArgs(got, want) {
+				t.Errorf("both overridden, sandbox argv = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// #1604 edge case: overriding only the command, the sandbox command or the
+// model leaves the built-in args in place, so the formatter stays; an explicit
+// empty args array is unset, not an override.
+func TestFormatStreamSurvivesNonArgsOverrides(t *testing.T) {
+	cfg, err := Load(writeConfigFile(t, `{"agents":{"claude":{"command":"/opt/claude","sandboxCommand":"cenci2 open","model":"m",
+	  "workflows":{"ci-repair":{"args":[],"sandboxArgs":[]}}}}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wf := range finiteClaudeWorkflows {
+		t.Run(wf.workflow, func(t *testing.T) {
+			wantHost := streamHostArgv("m", wf.prompt)
+			wantHost[3] = "/opt/claude"
+			if got := buildOrFatal(t, cfg, "claude", wf.workflow, "", false); !equalArgs(got, wantHost) {
+				t.Errorf("host argv = %q, want %q", got, wantHost)
+			}
+			wantSandbox := streamSandboxArgv("m", wf.prompt)
+			wantSandbox[4] = "cenci2"
+			if got := buildOrFatal(t, cfg, "claude", wf.workflow, "", true); !equalArgs(got, wantSandbox) {
+				t.Errorf("sandbox argv = %q, want %q", got, wantSandbox)
+			}
+		})
+	}
+}
+
+// #1604: only the three finite Claude workflows are wrapped. Every other
+// built-in Claude workflow and every Codex workflow, `execMode` ci-repair and
+// babysit-review included, keeps its argv with no formatter prefix.
+func TestFormatStreamWrapsOnlyFiniteClaudeWorkflows(t *testing.T) {
+	finite := map[string]bool{}
+	for _, wf := range finiteClaudeWorkflows {
+		finite[wf.workflow] = true
+	}
+	cfg := builtinConfig()
+	for _, c := range BuiltinCapabilities() {
+		for _, sandbox := range []bool{false, true} {
+			t.Run(c.Agent+"/"+c.Workflow+"/sandbox="+strconv.FormatBool(sandbox), func(t *testing.T) {
+				argv := buildOrFatal(t, cfg, c.Agent, c.Workflow, "m", sandbox)
+				wrapped := len(argv) > 1 && argv[0] == "cenci" && argv[1] == "format-stream"
+				if want := c.Agent == "claude" && finite[c.Workflow]; wrapped != want {
+					t.Errorf("argv = %q, formatter-wrapped = %v, want %v", argv, wrapped, want)
+				}
+				if wrapped && (argv[2] == "--sandbox") != sandbox {
+					t.Errorf("argv = %q: --sandbox must be present exactly for a sandbox launch", argv)
+				}
+			})
+		}
+	}
+}
+
+// #1604: the stream marker is built-in state like the adapter: a config file
+// cannot switch the formatter on for a workflow of its own.
+func TestFormatStreamMarkerIsNotConfigurable(t *testing.T) {
+	cfg := loadClaudeWorkflowOverride(t, "custom", `{"args":["--print","--","/x {ticket}"],"streamHost":true,"streamSandbox":true}`)
+	if got, want := buildOrFatal(t, cfg, "claude", "custom", "", false), []string{"claude", "--print", "--", "/x 42"}; !equalArgs(got, want) {
+		t.Errorf("custom host argv = %q, want %q", got, want)
+	}
+	if got := buildOrFatal(t, cfg, "claude", "custom", "", true); strings.Contains(strings.Join(got, " "), "format-stream") {
+		t.Errorf("custom sandbox argv = %q, must not carry the formatter", got)
 	}
 }
 

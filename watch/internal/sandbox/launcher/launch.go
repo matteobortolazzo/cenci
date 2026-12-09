@@ -1936,9 +1936,9 @@ func (e *Engine) waitUntilReady(scope Scope) error {
 }
 
 // runAgent execs the runtime CLI in place of this process for the final
-// interactive attach (`exec -it ...`), so the docker/podman CLI owns the
-// TTY/signals/resize and its exit code propagates natively. Only returns on
-// failure.
+// attach (`exec -it ...`, or `exec -i ...` for a Claude print passthrough,
+// #1604), so the docker/podman CLI owns the TTY/signals/resize and its exit
+// code propagates natively. Only returns on failure.
 func (e *Engine) runAgent(name, agent string, agentCmdArgs, execEnvArgs []string, opts Options) error {
 	runtimePath, err := exec.LookPath(e.Runtime)
 	if err != nil {
@@ -1952,18 +1952,23 @@ func (e *Engine) runAgent(name, agent string, agentCmdArgs, execEnvArgs []string
 	return execAttach(runtimePath, argv, os.Environ())
 }
 
-// buildAgentExecArgv builds the interactive agent-attach argv (after the
-// runtime binary): the per-exec env, the DISABLE_UPDATES=1 native-update
-// suppression (claude, non-shell only), the container name, and either
-// /bin/bash (--shell) or the resolved agent binary with its per-agent flags
-// and the trailing "--" forwarded args. A Codex passthrough that starts with
-// `exec` (the finite ci-repair template, #1455) gets the agent flags after that
-// `exec` -- `codex exec <flags> <prompt>`, the position `codex exec` accepts --
-// rather than before it. In a direct Herdr terminal an interactive launch
-// also announces its initial agent status on the container PTY. runAgent and
-// DryRun build the same argv for that host terminal.
+// buildAgentExecArgv builds the agent-attach argv (after the runtime binary):
+// the attach flag (`-it`, or `-i` for a Claude print passthrough, see
+// isClaudePrintPassthrough), the per-exec env, the DISABLE_UPDATES=1
+// native-update suppression (claude, non-shell only), the container name, and
+// either /bin/bash (--shell) or the resolved agent binary with its per-agent
+// flags and the trailing "--" forwarded args. A Codex passthrough that starts
+// with `exec` (the finite ci-repair template, #1455) gets the agent flags after
+// that `exec` -- `codex exec <flags> <prompt>`, the position `codex exec`
+// accepts -- rather than before it. In a direct Herdr terminal an interactive
+// launch also announces its initial agent status on the container PTY.
+// runAgent and DryRun build the same argv for that host terminal.
 func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, opts Options) []string {
-	argv := []string{"exec", "-it"}
+	attachFlag := "-it"
+	if isClaudePrintPassthrough(agent, opts) {
+		attachFlag = "-i"
+	}
+	argv := []string{"exec", attachFlag}
 	argv = append(argv, execEnvArgs...)
 	if !opts.Shell && agent == "claude" {
 		argv = append(argv, "-e", "DISABLE_UPDATES=1")
@@ -1983,6 +1988,28 @@ func buildAgentExecArgv(name, agent string, agentCmdArgs, execEnvArgs []string, 
 	}
 	argv = append(argv, agentCmdArgs...)
 	return append(argv, passthrough...)
+}
+
+// isClaudePrintPassthrough reports whether the launch is a one-shot Claude
+// print run (#1604): the agent is claude, --shell is off, and the passthrough
+// has --print or -p before any "--" element. Print-mode Claude never reads the
+// TTY, and its caller (`cenci format-stream`) pipes stdin, so `docker exec -it`
+// would fail on a non-TTY stdin; such a launch attaches with `-i` instead.
+// Everything else, Codex `exec` included, keeps `-it`. A print flag after the
+// "--" belongs to the prompt section and does not count.
+func isClaudePrintPassthrough(agent string, opts Options) bool {
+	if agent != "claude" || opts.Shell {
+		return false
+	}
+	for _, arg := range opts.AgentArgs {
+		switch arg {
+		case "--":
+			return false
+		case "--print", "-p":
+			return true
+		}
+	}
+	return false
 }
 
 // trimTrailingNewline drops a single trailing newline (command output).

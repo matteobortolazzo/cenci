@@ -10,9 +10,16 @@ Merge conflicts dispatch `merge-repair` automatically through Claude Opus, inclu
 supervisors armed with Codex or OpenCode. The supervisor retains its original agent for CI
 repair and review feedback (the finite `babysit-review` worker), and retains its recorded
 tmux session and directory.
-The built-in repair template runs Claude in one-shot print mode, forwarding
-`--print` through `cenci open --` in a sandbox. Completion or failure exits the
-worker instead of leaving an interactive prompt that would block retries.
+The built-in repair template runs Claude in one-shot print mode, streaming JSON
+(`--print --output-format stream-json --verbose`) under `cenci format-stream` (#1604).
+On the host the window runs `cenci format-stream -- claude [--model <m>] --print
+--output-format stream-json --verbose -- <prompt>`; in a sandbox it runs `cenci
+format-stream --sandbox -- cenci open [--model <m>] -- --print --output-format
+stream-json --verbose <prompt>`, forwarding `--print` through `cenci open --`.
+Completion or failure exits the worker instead of leaving an interactive prompt that
+would block retries. `format-stream` renders the stream as readable progress in the
+window, stops the agent 3s after the `result` event if it is still running and then
+exits, so the window closes by itself (details in the CI repair paragraph below).
 Host launches retain the user's configured tool permissions; a denial reports
 failure rather than bypassing permissions.
 Each successful repair launch records the head SHA. Each tick reads the panes of the
@@ -53,9 +60,11 @@ CI repair is a finite worker too (#1455). For failing checks the supervisor runs
 recorded agent, session and directory. The leading token is the validated `State.PR`,
 so the window is named `<pr>-ci-repair` (the numeric identity liveness and window
 cleanup join on) whatever the branch and check names contain; the prose after it is
-unchanged. The built-in templates are one-shot: Claude print mode (`--print`, through
-`cenci open --` in a sandbox) and `codex exec` (through `cenci open --agent codex --
-exec` in a sandbox, where the launcher puts the Codex flags after `exec`). Host
+unchanged. The built-in templates are one-shot: Claude print mode (`--print
+--output-format stream-json --verbose`, through `cenci open --` in a sandbox, both wrapped
+in `cenci format-stream`) and `codex exec` (through `cenci open --agent codex --
+exec` in a sandbox, where the launcher puts the Codex flags after `exec`; Codex is not
+wrapped and keeps `docker exec -it`). Host
 launches keep the user's configured permissions, so a denial ends the run with a
 reported failure. Before dispatching, the supervisor uses the pane inventory above: a
 live `<pr>-ci-repair` or `<pr>-merge-repair` window suppresses the launch and consumes
@@ -84,6 +93,45 @@ failing head or the reset ends the hold; a legacy hold does not defer `babysit-r
 A custom `agents.<agent>.workflows.ci-repair` template is used verbatim, never
 rewritten to print or exec mode, so it must itself be finite: a custom worker that keeps
 its pane live suppresses every relaunch for as long as it lives, and nothing kills it.
+The same holds per side for the formatter (#1604): a config file that sets `args` for a
+built-in Claude `ci-repair`, `babysit-review` or `merge-repair` runs that host argv exactly
+as configured, with no `cenci format-stream` prefix and no added flags, and one that sets
+`sandboxArgs` does the same for the sandbox argv. The side the file leaves alone keeps its
+built-in argv and its formatter. Overriding only `command`, `sandboxCommand` or `model`, or
+setting an empty array, keeps both built-in argvs and the formatter. Codex and every other
+workflow are never wrapped.
+
+**Worker window lifecycle (`cenci format-stream`, #1604).** `cenci format-stream
+[--sandbox] -- <agent argv>` runs the agent as its child (stdin on `/dev/null`, stdout
+piped, stderr straight to the pane) and prints each stream line as readable text:
+`[start]`, assistant text, `[tool] <name>: <summary>`, `[tool error]`, `[result]`,
+`[error]`, `[raw]` for a line it cannot read and `[cenci]` for the formatter's own notes.
+The formatter keeps at most 8 MiB of any one line: past that it prints one
+`[raw] … [truncated]` line, discards the rest up to the next newline and never parses the
+discarded part, so a process that writes a never-ending line cannot exhaust host memory. A
+real read error on the stream (not end of file) is printed as `[cenci] stream read failed:
+<err>` instead of being taken for the end of the run.
+Once the child has reported its `result`, it has 3s to exit on its own; if it is still
+running the formatter sends SIGTERM and, after `sandbox.GraceFromEnv()` (default 5s),
+SIGKILL, then exits itself. A stream that ends without a `result` is stopped the same way
+and prints `[cenci] run ended without a result (<status>)`. The exit code is 0 for a
+successful `result` and 1 for an error result, a missing result or a start failure; 2 is a
+usage error. Babysit never reads it. With `--sandbox` (set only for the sandbox argv) the
+stop first calls `sandbox.KillLaunch` for the launch recorded in the pane's own
+`@cenci-launch-id`, `@cenci-container` and `@cenci-runtime` options, then signals the host
+`docker exec` client; tags that are missing or invalid print `[cenci] in-container agent
+not stopped: <reason>` and the host child is still stopped. Without `--sandbox` the
+formatter never reads pane options. Because the formatter exits, the tmux window closes:
+`cenci run` sets no `remain-on-exit`, and the liveness rule above (`pane_dead`, or no
+window) is unchanged. When its stdin is a terminal the formatter also runs `stty -echo`
+for its lifetime and restores the saved state on exit, so keys typed into the window do
+not echo. The sandbox attach for such a launch is `docker exec -i`, not `-it`; see
+`watch/README.md` for the `-i`/`-it` rule.
+
+Known risk: Claude Code can emit an early `result` event for each background-task
+notification. The fixed 3s grace starts at the first `result`, so a run that is still
+working on a background task could be stopped. The grace is deliberately not adaptive; a
+follow-up may key the stop on the child's own exit or on `terminal_reason` instead.
 
 A conflict episode allows three repair launches before
 opening `babysit-attention` for input while continuing to poll for recovery. A known
@@ -515,8 +563,9 @@ pending and unlaunched and go out on a later tick with no live writer (a deferre
 a retry policy). A key whose comment is no longer on the PR at its recorded revision is not
 launched.
 `comment:` and `review:` keys ride in the launch record only; the worker resolves them from
-GitHub. The built-in template runs Claude in `--print` mode and Codex through `exec`, so the
-window ends. The launch records the nonce, the launch time, the key set and the PR head it
+GitHub. The built-in template runs Claude in `--print --output-format stream-json --verbose`
+mode under `cenci format-stream` (the window closes when the formatter exits) and Codex
+through `exec`, so the window ends. The launch records the nonce, the launch time, the key set and the PR head it
 started from (`reviewLaunch.headSha`, used by the head-move hold below) in `reviewLaunch`
 and adds the keys to `launchedFeedbackKeys`; a nonce it supersedes before consumption is
 recorded as consumed, so a late receipt for it is rejected. `cenci run` exit status 3 counts as

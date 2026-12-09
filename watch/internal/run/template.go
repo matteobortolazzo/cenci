@@ -37,6 +37,15 @@ type WorkflowTemplate struct {
 	// on purpose: encoding/json skips it, and merge() never copies it from a
 	// file, so no config can change or invent an adapter (#1237).
 	adapter string
+
+	// streamHost and streamSandbox mark a finite Claude worker whose host or
+	// sandbox argv BuildCommand wraps in `cenci format-stream [--sandbox] --`
+	// (#1604). They are set only by builtinConfig() (printMode and the
+	// merge-repair entry). Unexported like adapter, so encoding/json skips them
+	// and no config can switch the formatter on. merge() clears the marker of
+	// each side whose args or sandboxArgs the file overrides: a custom template
+	// is used verbatim, per side.
+	streamHost, streamSandbox bool
 }
 
 // portable marks a Codex workflow whose flow skill has no codex.md companion
@@ -51,12 +60,16 @@ func (t WorkflowTemplate) portable() WorkflowTemplate {
 // printMode makes a Claude workflow one-shot (#1455): print mode on host
 // (`claude --print -- <prompt>`) and through `cenci open -- --print <prompt>`,
 // the placement merge-repair already uses, so the session exits once the
-// procedure reports its outcome instead of waiting at a prompt. Used only as
+// procedure reports its outcome instead of waiting at a prompt. Both sides add
+// `--output-format stream-json --verbose` and carry the stream marker, so
+// BuildCommand runs them under `cenci format-stream` (#1604): the window shows
+// readable progress and closes once the run reports its result. Used only as
 // `claudeWF("<wf>").printMode()`, keeping the parsed call shape intact.
 func (t WorkflowTemplate) printMode() WorkflowTemplate {
 	prompt := t.Args[len(t.Args)-1]
-	t.Args = []string{"--print", "--", prompt}
-	t.SandboxArgs = []string{"--", "--print", prompt}
+	t.Args = []string{"--print", "--output-format", "stream-json", "--verbose", "--", prompt}
+	t.SandboxArgs = []string{"--", "--print", "--output-format", "stream-json", "--verbose", prompt}
+	t.streamHost, t.streamSandbox = true, true
 	return t
 }
 
@@ -308,7 +321,8 @@ func CapabilityTableMarkdown() string {
 // codex -- <prompt>` (its SandboxArgs), since `cenci open` defaults to Claude.
 // ci-repair and babysit-review (printMode/execMode) and merge-repair are the
 // one-shot exceptions: Claude print mode and `codex exec`, which exit once the
-// procedure ends.
+// procedure ends. The Claude ones also stream JSON through `cenci format-stream`
+// (#1604, see printMode); the Codex ones keep their plain argv.
 // Fresh maps are constructed on each call so callers may mutate the result freely.
 func builtinConfig() FileConfig {
 	claudeWF := func(wf string) WorkflowTemplate {
@@ -354,9 +368,11 @@ func builtinConfig() FileConfig {
 					// Babysit selects Claude Opus explicitly for conflict repair,
 					// regardless of the client that originally armed supervision.
 					"merge-repair": {
-						Args:        []string{"--print", "--", "/cenci:merge-repair {ticket}"},
-						SandboxArgs: []string{"--", "--print", "/cenci:merge-repair {ticket}"},
-						adapter:     "skills/merge-repair/SKILL.md",
+						Args:          []string{"--print", "--output-format", "stream-json", "--verbose", "--", "/cenci:merge-repair {ticket}"},
+						SandboxArgs:   []string{"--", "--print", "--output-format", "stream-json", "--verbose", "/cenci:merge-repair {ticket}"},
+						adapter:       "skills/merge-repair/SKILL.md",
+						streamHost:    true,
+						streamSandbox: true,
 					},
 				},
 			},
@@ -463,14 +479,18 @@ func merge(base, over FileConfig) FileConfig {
 		// overrides only Args (a common partial override) must not silently
 		// drop other built-in fields. Args and SandboxArgs each override
 		// when non-empty; an explicit empty array is treated as unset and
-		// does not clear the corresponding built-in arguments.
+		// does not clear the corresponding built-in arguments. An overridden
+		// side also loses its formatter marker (#1604): the file's args run
+		// verbatim there, while the other side keeps its built-in argv.
 		for wf, wt := range oa.Workflows {
 			existing := ba.Workflows[wf]
 			if len(wt.Args) > 0 {
 				existing.Args = wt.Args
+				existing.streamHost = false
 			}
 			if len(wt.SandboxArgs) > 0 {
 				existing.SandboxArgs = wt.SandboxArgs
+				existing.streamSandbox = false
 			}
 			ba.Workflows[wf] = existing
 		}
@@ -485,7 +505,10 @@ func merge(base, over FileConfig) FileConfig {
 // request the agent has no usable sandboxCommand for (ErrSandboxUnavailable --
 // it never falls back to the host command), and an empty command. When sandbox
 // is true, the agent's sandboxCommand replaces the host command. model
-// overrides the agent's configured model when non-empty.
+// overrides the agent's configured model when non-empty. A built-in finite
+// Claude worker (see WorkflowTemplate.streamHost) comes back wrapped in
+// `cenci format-stream [--sandbox] --` after the model is injected, so --model
+// stays after the agent command (#1604).
 func (fc FileConfig) BuildCommand(agent, workflow, ticket, model string, sandbox bool) ([]string, error) {
 	if err := checkAgentEnabled(agent); err != nil {
 		return nil, err
@@ -498,7 +521,9 @@ func (fc FileConfig) BuildCommand(agent, workflow, ticket, model string, sandbox
 
 	cmd := ac.Command
 	args := tmpl.Args
+	stream := tmpl.streamHost
 	if sandbox {
+		stream = tmpl.streamSandbox
 		sandboxCmd := strings.TrimSpace(ac.SandboxCommand)
 		if sandboxCmd == "" {
 			return nil, fmt.Errorf("%w: agent %q has no agents.%s.sandboxCommand in %s; "+
@@ -539,11 +564,20 @@ func (fc FileConfig) BuildCommand(agent, workflow, ticket, model string, sandbox
 		// position the sandbox launcher also uses; `cenci open` places it itself.
 		if agent == "codex" && !sandbox && len(rest) > 0 && rest[0] == "exec" {
 			argv = append(argv, "exec", "--model", model)
-			return append(argv, rest[1:]...), nil
+			rest = rest[1:]
+		} else {
+			argv = append(argv, "--model", model)
 		}
-		argv = append(argv, "--model", model)
 	}
 	argv = append(argv, rest...)
+	if stream {
+		prefix := []string{"cenci", "format-stream"}
+		if sandbox {
+			prefix = append(prefix, "--sandbox")
+		}
+		prefix = append(prefix, "--")
+		argv = append(prefix, argv...)
+	}
 	return argv, nil
 }
 
