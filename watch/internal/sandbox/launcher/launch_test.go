@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1041,6 +1042,12 @@ const (
 	launchTestSocket = "/tmp/tmux-1000/cenci"
 	launchTestPane   = "%7"
 	launchIDEnvName  = "CENCI_LAUNCH_ID"
+	// runLaunchIDEnvName is the variable `cenci run` uses to hand `cenci open`
+	// the launch ID it generated (#1658); pinned here as a literal so the test
+	// fails if the contract name changes.
+	runLaunchIDEnvName = "CENCI_RUN_LAUNCH_ID"
+	// suppliedLaunchID is a well-formed value a caller supplies: 32 lowercase hex.
+	suppliedLaunchID = "0123456789abcdef0123456789abcdef"
 	containerEnvName = "CENCI_SANDBOX_CONTAINER"
 	runtimeEnvName   = "CENCI_SANDBOX_RUNTIME"
 
@@ -1083,6 +1090,20 @@ func inTmux(t *testing.T) {
 	t.Helper()
 	t.Setenv("TMUX", launchTestSocket+",4242,0")
 	t.Setenv("TMUX_PANE", launchTestPane)
+	// A host session started by `cenci run` may carry a supplied launch ID in
+	// its environment; the tests that expect a freshly generated ID must not
+	// inherit it (watch/docs/test-isolation.md). Empty counts as unset.
+	t.Setenv(runLaunchIDEnvName, "")
+}
+
+// inHerdrTerminal makes the process a direct Herdr Core terminal: a terminal id
+// and no tmux pane identity at all.
+func inHerdrTerminal(t *testing.T) {
+	t.Helper()
+	t.Setenv("HC_TERMINAL_ID", "t1")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv(runLaunchIDEnvName, "")
 }
 
 // attachArgvWithTag assembles the agent-attach argv exactly as a launch does:
@@ -1307,6 +1328,117 @@ func TestTagLaunchPane_OutsideTmuxMakesNoTmuxCallInjectsNoIDAndWarns(t *testing.
 				}
 				requireNoLaunchTriple(t, attachArgvWithTag(agent, container, tag), "outside a usable tmux pane")
 				requireSingleLineWarning(t, stderr.String())
+			})
+		}
+	}
+}
+
+// -- ticket #1658: a launch ID supplied by `cenci run` ------------------------
+
+// A valid CENCI_RUN_LAUNCH_ID is the ID recorded on the tmux pane (the three
+// options, launch ID still written last) and the ID in the exec env, in place
+// of a generated one.
+func TestTagLaunchPane_SuppliedRunLaunchIDIsTheRecordedAndInjectedIDOnTmux(t *testing.T) {
+	for _, agent := range launchTestAgents {
+		t.Run(agent, func(t *testing.T) {
+			inTmux(t)
+			t.Setenv(runLaunchIDEnvName, suppliedLaunchID)
+			rec := installPaneOptionRecorder(t)
+			var stderr bytes.Buffer
+			e := &Engine{Runtime: "docker", Stderr: &stderr}
+			container := agent + "-cenci-repo"
+
+			tag := e.tagLaunchPane(container)
+
+			var keys []string
+			for _, c := range rec.Calls {
+				keys = append(keys, c.Key)
+			}
+			if want := []string{optContainer, optRuntime, optLaunchID}; !slices.Equal(keys, want) {
+				t.Fatalf("pane options written in order %v, want %v (launch ID still last)", keys, want)
+			}
+			values := rec.Values()
+			if values[optLaunchID] != suppliedLaunchID {
+				t.Errorf("%s = %q, want the supplied %q", optLaunchID, values[optLaunchID], suppliedLaunchID)
+			}
+			if values[optContainer] != container || values[optRuntime] != "docker" {
+				t.Errorf("container/runtime options = %q/%q, want %q/docker", values[optContainer], values[optRuntime], container)
+			}
+			argv := attachArgvWithTag(agent, container, tag)
+			if got := launchIDEnvTokens(argv); !slices.Equal(got, []string{launchIDEnvName + "=" + suppliedLaunchID}) {
+				t.Errorf("attach argv CENCI_LAUNCH_ID tokens = %v, want exactly [%s=%s]", got, launchIDEnvName, suppliedLaunchID)
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("a fully tagged launch printed %q, want no warning", stderr.String())
+			}
+		})
+	}
+}
+
+// On a direct Herdr Core terminal there is no pane to tag: the supplied ID goes
+// into the exec env with the container and runtime, and tmux is never called.
+func TestTagLaunchPane_SuppliedRunLaunchIDIsTheInjectedIDOnAHerdrTerminal(t *testing.T) {
+	for _, agent := range launchTestAgents {
+		t.Run(agent, func(t *testing.T) {
+			inHerdrTerminal(t)
+			t.Setenv(runLaunchIDEnvName, suppliedLaunchID)
+			rec := installPaneOptionRecorder(t)
+			var stderr bytes.Buffer
+			e := &Engine{Runtime: "podman", Stderr: &stderr}
+			container := agent + "-cenci-repo"
+
+			tag := e.tagLaunchPane(container)
+
+			if len(rec.Calls) != 0 {
+				t.Errorf("tmux was called on a Herdr terminal: %+v", rec.Calls)
+			}
+			argv := attachArgvWithTag(agent, container, tag)
+			if got := launchIDEnvTokens(argv); !slices.Equal(got, []string{launchIDEnvName + "=" + suppliedLaunchID}) {
+				t.Errorf("attach argv CENCI_LAUNCH_ID tokens = %v, want exactly [%s=%s]", got, launchIDEnvName, suppliedLaunchID)
+			}
+			if got := envTokens(argv, containerEnvName); !slices.Equal(got, []string{containerEnvName + "=" + container}) {
+				t.Errorf("attach argv %s tokens = %v, want exactly [%s=%s]", containerEnvName, got, containerEnvName, container)
+			}
+			if got := envTokens(argv, runtimeEnvName); !slices.Equal(got, []string{runtimeEnvName + "=podman"}) {
+				t.Errorf("attach argv %s tokens = %v, want exactly [%s=podman]", runtimeEnvName, got, runtimeEnvName)
+			}
+			if stderr.Len() != 0 {
+				t.Errorf("a tracked Herdr launch printed %q, want no warning", stderr.String())
+			}
+		})
+	}
+}
+
+// Without the variable (unset or empty) every launch still gets its own fresh
+// generated ID, on tmux and on a Herdr terminal alike.
+func TestTagLaunchPane_WithoutRunLaunchIDEveryLaunchStillGetsAFreshGeneratedID(t *testing.T) {
+	setups := map[string]func(t *testing.T){"tmux": inTmux, "herdr": inHerdrTerminal}
+	for name, setup := range setups {
+		for _, state := range []string{"unset", "empty"} {
+			t.Run(name+"/"+state, func(t *testing.T) {
+				setup(t)
+				if state == "unset" {
+					if err := os.Unsetenv(runLaunchIDEnvName); err != nil {
+						t.Fatal(err)
+					}
+				}
+				installPaneOptionRecorder(t)
+				e := &Engine{Runtime: "docker", Stderr: &bytes.Buffer{}}
+
+				first := launchIDEnvTokens(attachArgvWithTag("claude", "claude-cenci-repo", e.tagLaunchPane("claude-cenci-repo")))
+				second := launchIDEnvTokens(attachArgvWithTag("claude", "claude-cenci-repo", e.tagLaunchPane("claude-cenci-repo")))
+
+				if len(first) != 1 || len(second) != 1 {
+					t.Fatalf("launch ID env tokens = %v then %v, want one each", first, second)
+				}
+				if first[0] == second[0] {
+					t.Errorf("two launches carried the same %s", first[0])
+				}
+				for _, tok := range []string{first[0], second[0]} {
+					if id := strings.TrimPrefix(tok, launchIDEnvName+"="); !launchIDPattern.MatchString(id) {
+						t.Errorf("%s: id %q, want 32 lowercase hex", tok, id)
+					}
+				}
 			})
 		}
 	}

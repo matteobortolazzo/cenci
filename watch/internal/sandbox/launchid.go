@@ -16,6 +16,17 @@ import (
 // The ID is scoped to the exec because the container survives each launch.
 const LaunchIDEnvName = "CENCI_LAUNCH_ID"
 
+// RunLaunchIDEnvName is the variable a caller (`cenci run`) sets to hand
+// `cenci open` a launch ID it generated itself (#1658), so the caller can record
+// the ID before the launch exists. When set and non-empty it must satisfy
+// ValidLaunchID; `cenci open` then records it as the pane's @cenci-launch-id and
+// forwards it as the exec's LaunchIDEnvName instead of generating one, and a
+// malformed value refuses the launch before any runtime call. It is a separate
+// name from LaunchIDEnvName on purpose: that variable can be inherited from an
+// enclosing sandbox session, and an inherited ID must never become a new
+// launch's identity.
+const RunLaunchIDEnvName = "CENCI_RUN_LAUNCH_ID"
+
 // SandboxContainerEnvName and SandboxRuntimeEnvName are the per-exec env vars
 // that carry the container a launch lives in and the runtime that runs it,
 // next to LaunchIDEnvName (#1292). The launcher exports all three together

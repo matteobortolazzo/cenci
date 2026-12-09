@@ -718,6 +718,14 @@ func defaultProbe(pid int) (string, bool) {
 	return "", err == nil || errors.Is(err, syscall.EPERM)
 }
 
+// ProbeProcess is the ledger's launcher probe, exported so another per-user
+// store (the refine-run records) judges a recorded process by the same rule: it
+// returns the process's start time (empty where unavailable) and whether it is
+// alive.
+func ProbeProcess(pid int) (start string, alive bool) {
+	return defaultProbe(pid)
+}
+
 var errProcStat = errors.New("malformed /proc stat")
 
 // parseProcStat returns the start time (field 22) and the state (field 3) of a
@@ -754,19 +762,25 @@ func (l *Ledger) Owns(e Entry, pid int) bool {
 	return e.ownedBy(pid, start)
 }
 
-// processGone reports whether the process recorded as pid with start time start
-// is gone: no such process, or the pid now has a different start time (it was
-// reused by an unrelated process). A start time that is empty on either side (a
-// platform that cannot read it) is no disagreement, so liveness alone decides.
-func (l *Ledger) processGone(pid int, start string) bool {
+// ProcessGone reports whether the process recorded as pid with start time start
+// is gone according to probe (ProbeProcess in production): no such process, or
+// the pid now has a different start time (it was reused by an unrelated
+// process). A start time that is empty on either side (a platform that cannot
+// read it) is no disagreement, so liveness alone decides.
+func ProcessGone(probe func(pid int) (string, bool), pid int, start string) bool {
 	if pid <= 0 {
 		return true
 	}
-	now, alive := l.probe(pid)
+	now, alive := probe(pid)
 	if !alive {
 		return true
 	}
 	return start != "" && now != "" && now != start
+}
+
+// processGone applies ProcessGone with the ledger's own probe.
+func (l *Ledger) processGone(pid int, start string) bool {
+	return ProcessGone(l.probe, pid, start)
 }
 
 // launcherDead reports whether e's launcher is gone.

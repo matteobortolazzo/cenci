@@ -674,3 +674,132 @@ func TestListLivePanes_MissingBinaryAndTimeoutFailClosed(t *testing.T) {
 		})
 	}
 }
+
+// -- #1658: NewWindowIDs returns the window and pane ids tmux printed --------
+
+// NewWindowIDs asks tmux to print the new window's and pane's ids (-P -F) and
+// keeps the exact-match session target NewWindow sends, and returns the two ids
+// tmux printed.
+func TestNewWindowIDs_ReturnsTheIDsTmuxPrintedForTheExactTarget(t *testing.T) {
+	argsFile := filepath.Join(t.TempDir(), "args")
+	installFakeTmuxOnPath(t, "printf '%s\\n' \"$#\" \"$@\" > "+argsFile+"\necho '@4 %9'\nexit 0\n")
+
+	windowID, paneID, err := (&ExecClient{}).NewWindowIDs("", "=work", "40-refine", "agent command")
+	if err != nil {
+		t.Fatalf("NewWindowIDs: %v", err)
+	}
+	if windowID != "@4" || paneID != "%9" {
+		t.Errorf("ids = (%q, %q), want (%q, %q)", windowID, paneID, "@4", "%9")
+	}
+
+	got, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("reading recorded args: %v", err)
+	}
+	want := strings.Join([]string{
+		"10", "new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=work:", "-n", "40-refine", "agent command",
+	}, "\n")
+	if strings.TrimSpace(string(got)) != want {
+		t.Errorf("tmux invocation = %q, want %q", strings.TrimSpace(string(got)), want)
+	}
+}
+
+// The session is an exact target ("=name"), as NewWindow and IsGroupedSession
+// take it. A bare name would be resolved by prefix or pattern, so a missing
+// session "work" could match "workspace" and the window would land there; it is
+// refused before tmux runs at all.
+func TestNewWindowIDs_RefusesASessionThatIsNotAnExactTarget(t *testing.T) {
+	ran := filepath.Join(t.TempDir(), "ran")
+	installFakeTmuxOnPath(t, "touch "+ran+"\necho '@4 %9'\nexit 0\n")
+
+	windowID, paneID, err := (&ExecClient{}).NewWindowIDs("", "work", "40-refine", "agent command")
+
+	if err == nil {
+		t.Fatalf("NewWindowIDs = (%q, %q, nil), want an error for a session target without a leading '='", windowID, paneID)
+	}
+	if windowID != "" || paneID != "" {
+		t.Errorf("ids = (%q, %q), want none alongside an error", windowID, paneID)
+	}
+	if _, statErr := os.Stat(ran); !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("tmux was run for a non-exact session target (%v)", statErr)
+	}
+}
+
+// After the leading '=', a session holding ':', '.' or a control character could
+// move tmux's session/window split of the "=<session>:" target, so it is refused
+// before tmux runs, with an error that does not echo the value.
+func TestNewWindowIDs_RefusesASessionThatCouldShiftTheTarget(t *testing.T) {
+	for _, session := range []string{"=a:b", "=a.b", "=a\nb", "=a\x01b", "=a\x7fb"} {
+		t.Run(strconv.Quote(session), func(t *testing.T) {
+			ran := filepath.Join(t.TempDir(), "ran")
+			installFakeTmuxOnPath(t, "touch "+ran+"\necho '@4 %9'\nexit 0\n")
+
+			windowID, paneID, err := (&ExecClient{}).NewWindowIDs("", session, "40-refine", "agent command")
+
+			if err == nil {
+				t.Fatalf("NewWindowIDs = (%q, %q, nil), want an error", windowID, paneID)
+			}
+			if windowID != "" || paneID != "" {
+				t.Errorf("ids = (%q, %q), want none alongside an error", windowID, paneID)
+			}
+			if strings.Contains(err.Error(), session[1:]) {
+				t.Errorf("error %q echoes the session value", err)
+			}
+			if _, statErr := os.Stat(ran); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("tmux was run for a malformed session (%v)", statErr)
+			}
+		})
+	}
+}
+
+// Anything but exactly one window id and one pane id is an error naming the
+// window as possibly created, with no ids returned: the caller must not treat
+// the launch as failed-and-clean.
+func TestNewWindowIDs_MalformedOutputIsAnErrorNamingAPossiblyCreatedWindow(t *testing.T) {
+	tests := []struct {
+		name   string
+		output string
+	}{
+		{"empty", ""},
+		{"one field", "@4"},
+		{"three fields", "@4 %9 %10"},
+		{"swapped", "%9 @4"},
+		{"window id not numeric", "@x %9"},
+		{"pane id without a percent", "@4 9"},
+		{"two rows", "@4 %9\n@5 %10"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			installFakeTmuxOnPath(t, "printf '%s\\n' '"+tt.output+"'\nexit 0\n")
+
+			windowID, paneID, err := (&ExecClient{}).NewWindowIDs("", "=work", "40-refine", "agent command")
+
+			if err == nil {
+				t.Fatalf("NewWindowIDs = (%q, %q, nil), want an error", windowID, paneID)
+			}
+			if !strings.Contains(err.Error(), "may have been created") {
+				t.Errorf("err = %v, want it to name the window as possibly created", err)
+			}
+			if windowID != "" || paneID != "" {
+				t.Errorf("ids = (%q, %q), want none alongside an error", windowID, paneID)
+			}
+		})
+	}
+}
+
+// A tmux that fails returns its error and no ids.
+func TestNewWindowIDs_TmuxFailureReturnsTheErrorAndNoIDs(t *testing.T) {
+	installFakeTmuxOnPath(t, "echo 'no server running' >&2\nexit 1\n")
+
+	windowID, paneID, err := (&ExecClient{}).NewWindowIDs("", "=work", "40-refine", "agent command")
+
+	if err == nil {
+		t.Fatalf("NewWindowIDs = (%q, %q, nil), want an error", windowID, paneID)
+	}
+	if !strings.Contains(err.Error(), "no server running") {
+		t.Errorf("err = %v, want it to carry tmux's stderr", err)
+	}
+	if windowID != "" || paneID != "" {
+		t.Errorf("ids = (%q, %q), want none alongside an error", windowID, paneID)
+	}
+}
