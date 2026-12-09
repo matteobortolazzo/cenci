@@ -142,6 +142,39 @@ func (c *ExecClient) NewWindow(socket, session, name, shellCommand string) error
 	return err
 }
 
+// NewWindowIDs is NewWindow that also returns the ids tmux assigned: it adds
+// `-P -F '#{window_id} #{pane_id}'` and requires the output to be exactly one
+// window id ("@N") and one pane id ("%N"). Any other output is an error that
+// names the window as possibly created, because tmux already ran the command:
+// a caller must not treat that outcome as "nothing was spawned". The ids are
+// returned only with a nil error. Kept off the daemon-facing Client interface,
+// like NewWindow.
+//
+// session is an exact session target ("=name", the form NewWindow and
+// IsGroupedSession take, #927/#937): a bare name is refused before tmux runs,
+// because tmux would resolve it by prefix or pattern and the window could land
+// in another session. After the '=', a session holding ':', '.' or a control
+// character is refused too (the characters refinerun's session pattern rejects),
+// because it could move tmux's session/window split of "=<session>:"; the error
+// never echoes the value.
+func (c *ExecClient) NewWindowIDs(socket, session, name, shellCommand string) (windowID, paneID string, err error) {
+	if !strings.HasPrefix(session, "=") {
+		return "", "", errors.New("tmux new-window: the session target must be an exact match (a leading '=')")
+	}
+	if strings.ContainsFunc(session[1:], func(r rune) bool { return r == ':' || r == '.' || r < 0x20 || r == 0x7f }) {
+		return "", "", errors.New("tmux new-window: the session name must not contain ':', '.' or a control character")
+	}
+	out, err := tmuxCmd(socket, "new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", session+":", "-n", name, shellCommand)
+	if err != nil {
+		return "", "", err
+	}
+	fields := strings.Fields(out)
+	if len(fields) != 2 || !ValidWindowID(fields[0]) || !isPaneID(fields[1]) {
+		return "", "", fmt.Errorf("tmux new-window: unexpected output %q: want a window id and a pane id; the window may have been created", strings.TrimRight(out, "\n"))
+	}
+	return fields[0], fields[1], nil
+}
+
 // HasSession reports whether session exists on the tmux server (#927), via
 // `tmux has-session -t =<name>`. The leading `=` forces an exact match --
 // without it, tmux prefix-matches, so a configured "work" would falsely
@@ -436,6 +469,10 @@ func readLivePanes() ([]LivePane, error) {
 
 // isPaneID reports whether s is a tmux pane id: "%" and one or more ASCII digits.
 func isPaneID(s string) bool { return isTmuxID(s, "%") }
+
+// ValidWindowID reports whether s is a tmux window id: "@" and one or more ASCII
+// digits.
+func ValidWindowID(s string) bool { return isTmuxID(s, "@") }
 
 // isTmuxID reports whether s is prefix and one or more ASCII digits: the shape of
 // a tmux pane id ("%") and of a window id ("@").

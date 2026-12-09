@@ -205,6 +205,59 @@ func TestStoreRejectsUntrustedDirectories(t *testing.T) {
 	}
 }
 
+// An unprivileged test cannot chown a directory, so it runs the store as a uid
+// that is not the directory's owner: to the store the 0700, otherwise valid
+// directory is then foreign-owned. The same store under the real uid works, so
+// the uid is what flips the outcome.
+func TestStoreRefusesForeignOwnedDirectoryWithoutTouchingIt(t *testing.T) {
+	dir := trustedDir(t)
+	s := NewStore(dir)
+	if err := s.WriteFile("state.json", []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "state.json")
+	past := time.Now().Add(-time.Hour).Truncate(time.Second)
+	if err := os.Chtimes(path, past, past); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	namesBefore := listDir(t, dir)
+
+	s.uid = func() int { return os.Getuid() + 1 }
+
+	if err := s.WriteFile("state.json", []byte("replacement")); !errors.Is(err, ErrUntrusted) {
+		t.Errorf("WriteFile err = %v, want ErrUntrusted", err)
+	}
+	if data, _, err := s.ReadFile("state.json"); !errors.Is(err, ErrUntrusted) || data != nil {
+		t.Errorf("ReadFile = %q, %v; want nil and ErrUntrusted", data, err)
+	}
+	ran := false
+	lockErr := s.WithLock(func() error { ran = true; return nil })
+	if !errors.Is(lockErr, ErrUntrusted) || ran {
+		t.Errorf("WithLock err = %v (ran %v), want ErrUntrusted without running", lockErr, ran)
+	}
+	if lockErr != nil {
+		assertPathFree(t, lockErr, dir)
+	}
+
+	after, err := os.Lstat(path)
+	if err != nil || !after.ModTime().Equal(before.ModTime()) || after.Size() != before.Size() {
+		t.Errorf("the file in the foreign-owned directory changed: %v, %v", after, err)
+	}
+	if got := listDir(t, dir); strings.Join(got, ",") != strings.Join(namesBefore, ",") {
+		t.Errorf("directory entries = %v, want %v: nothing may be created in it", got, namesBefore)
+	}
+
+	s.uid = os.Getuid
+	got, exists, err := s.ReadFile("state.json")
+	if err != nil || !exists || string(got) != "payload" {
+		t.Fatalf("ReadFile under the real uid = %q, %v, %v; want the original payload", got, exists, err)
+	}
+}
+
 func TestStoreUnresolvedDirectory(t *testing.T) {
 	s := NewStore("")
 	if err := s.WriteFile("state.json", []byte("x")); !errors.Is(err, ErrUnresolved) {

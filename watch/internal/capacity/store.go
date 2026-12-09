@@ -84,12 +84,15 @@ func Dir() string {
 type Store struct {
 	dir         string
 	lockTimeout time.Duration
+	// uid is the uid the store directories must be owned by; tests replace it to
+	// make a directory foreign-owned without a chown.
+	uid func() int
 }
 
 // NewStore returns a Store over dir. An empty dir is accepted and makes every
 // operation return ErrUnresolved.
 func NewStore(dir string) *Store {
-	return &Store{dir: dir, lockTimeout: defaultLockTimeout}
+	return &Store{dir: dir, lockTimeout: defaultLockTimeout, uid: os.Getuid}
 }
 
 type dirClass int
@@ -102,11 +105,12 @@ const (
 
 // classifyDir classifies path with one Lstat. Only fs.ErrNotExist is absent;
 // any other failure is untrusted. A present path is trusted when it is a real
-// directory owned by the current uid and not group/other writable.
+// directory owned by uid (the current uid in production) and not group/other
+// writable.
 //
 // These rules mirror modelswitch.classifyDir, hookhealth.classifyDir and
 // hardenDir in pkg/watch/socket.go; keep them in sync.
-func classifyDir(path string) dirClass {
+func classifyDir(path string, uid int) dirClass {
 	info, err := os.Lstat(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return dirAbsent
@@ -115,7 +119,7 @@ func classifyDir(path string) dirClass {
 		return dirUntrusted
 	}
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(st.Uid) != os.Getuid() {
+	if !ok || int(st.Uid) != uid {
 		return dirUntrusted
 	}
 	if info.Mode().Perm()&0o022 != 0 {
@@ -125,7 +129,7 @@ func classifyDir(path string) dirClass {
 }
 
 // ensureDir creates path at 0700 when absent, then verifies it.
-func ensureDir(path string) error {
+func ensureDir(path string, uid int) error {
 	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
 		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 			return ErrIO
@@ -134,7 +138,7 @@ func ensureDir(path string) error {
 		// verifies whatever exists.
 		_ = os.Mkdir(path, 0o700)
 	}
-	switch classifyDir(path) {
+	switch classifyDir(path, uid) {
 	case dirTrusted:
 		return nil
 	case dirAbsent:
@@ -150,10 +154,11 @@ func (s *Store) prepare() error {
 	if s.dir == "" {
 		return ErrUnresolved
 	}
-	if err := ensureDir(filepath.Dir(s.dir)); err != nil {
+	uid := s.uid()
+	if err := ensureDir(filepath.Dir(s.dir), uid); err != nil {
 		return err
 	}
-	return ensureDir(s.dir)
+	return ensureDir(s.dir, uid)
 }
 
 // check verifies the store without creating anything. present is false when
@@ -162,8 +167,9 @@ func (s *Store) check() (present bool, err error) {
 	if s.dir == "" {
 		return false, ErrUnresolved
 	}
+	uid := s.uid()
 	for _, p := range []string{filepath.Dir(s.dir), s.dir} {
-		switch classifyDir(p) {
+		switch classifyDir(p, uid) {
 		case dirAbsent:
 			return false, nil
 		case dirUntrusted:

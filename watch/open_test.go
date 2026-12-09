@@ -110,6 +110,17 @@ func launchIDOptionCalls(t *testing.T, tmuxLog string) map[string]string {
 	return values
 }
 
+// withRunningContainer extends env so the fake runtime reports container as an
+// already-running detached launch with the mounts an attach checks.
+func withRunningContainer(env []string, agent, container, socketDir string) []string {
+	return append(env,
+		"FAKE_PS="+container+"\n",
+		"FAKE_INSPECT_LABEL=detached",
+		"FAKE_AGENT_MOUNTS=cenci-agent-cli-"+agent+"|/opt/cenci-agent|false\n",
+		"FAKE_INSPECT_MOUNTS=/workspace::/workspace\n/home/dev::/home/dev\n"+socketDir+"::/run/user/1000/cenci\n",
+	)
+}
+
 // TestOpen_LaunchID_AttachCarriesTheIDRecordedOnThePane is AC1 end to end for
 // both agents and both branches: whether the launcher creates the container
 // or attaches to a running one, the three pane options are set on %7 through
@@ -135,17 +146,15 @@ func TestOpen_LaunchID_AttachCarriesTheIDRecordedOnThePane(t *testing.T) {
 			callLog := writeScriptedRuntimes(t, fakeDir)
 			assets := writeAssetFixture(t)
 			env, home, socketDir := openTestEnv(t, fakeDir, assets)
+			// The launch ID must be generated here, so no ambient supplied one
+			// (empty counts as unset; watch/docs/test-isolation.md).
+			env = append(env, "CENCI_RUN_LAUNCH_ID=")
 			if tc.agent == "codex" {
 				stageCodexAuth(t, home)
 			}
 			container := tc.agent + "-cenci-default"
 			if tc.running {
-				env = append(env,
-					"FAKE_PS="+container+"\n",
-					"FAKE_INSPECT_LABEL=detached",
-					"FAKE_AGENT_MOUNTS=cenci-agent-cli-"+tc.agent+"|/opt/cenci-agent|false\n",
-					"FAKE_INSPECT_MOUNTS=/workspace::/workspace\n/home/dev::/home/dev\n"+socketDir+"::/run/user/1000/cenci\n",
-				)
+				env = withRunningContainer(env, tc.agent, container, socketDir)
 			}
 
 			cmd := exec.Command(binaryPath, "open", tc.token)
@@ -258,6 +267,157 @@ func TestOpen_LaunchID_FailedPaneTagInjectsNoIDAndWarns(t *testing.T) {
 				t.Errorf("want exactly one single-line tagging warning, got %d in output:\n%s", len(warnings), output)
 			} else if !strings.Contains(warnings[0], "fake tmux: set-option refused") {
 				t.Errorf("warning does not carry the fake tmux's refusal text:\n%s", warnings[0])
+			}
+		})
+	}
+}
+
+// -- ticket #1658: a launch ID supplied by `cenci run` -------------------------
+
+const (
+	runLaunchIDEnv = "CENCI_RUN_LAUNCH_ID"
+	// suppliedRunLaunchID is a well-formed supplied ID: 32 lowercase hex.
+	suppliedRunLaunchID = "00112233445566778899aabbccddeeff"
+	// ambientLaunchID stands for a CENCI_LAUNCH_ID inherited from an enclosing
+	// sandbox session: the dedicated variable exists so it is never picked up.
+	ambientLaunchID = "ffeeddccbbaa99887766554433221100"
+)
+
+// A valid CENCI_RUN_LAUNCH_ID is the @cenci-launch-id recorded on the pane and
+// the CENCI_LAUNCH_ID of the exec, for create and attach alike, and an inherited
+// CENCI_LAUNCH_ID is not what the launch uses.
+func TestOpen_RunLaunchID_ValidValueIsTheRecordedPaneIDAndTheExecID(t *testing.T) {
+	for _, tc := range []struct {
+		token, agent string
+		running      bool
+	}{
+		{"ch", "claude", false},
+		{"ch", "claude", true},
+		{"xl", "codex", false},
+	} {
+		name := tc.agent + "/create"
+		if tc.running {
+			name = tc.agent + "/attach-to-running"
+		}
+		t.Run(name, func(t *testing.T) {
+			fakeDir := t.TempDir()
+			callLog := writeScriptedRuntimes(t, fakeDir)
+			assets := writeAssetFixture(t)
+			env, home, socketDir := openTestEnv(t, fakeDir, assets)
+			if tc.agent == "codex" {
+				stageCodexAuth(t, home)
+			}
+			container := tc.agent + "-cenci-default"
+			if tc.running {
+				env = withRunningContainer(env, tc.agent, container, socketDir)
+			}
+			env = append(env, runLaunchIDEnv+"="+suppliedRunLaunchID, "CENCI_LAUNCH_ID="+ambientLaunchID)
+
+			cmd := exec.Command(binaryPath, "open", tc.token)
+			cmd.Env = env
+			cmd.Dir = t.TempDir()
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("open %s: %v\n%s", tc.token, err, output)
+			}
+
+			values := launchIDOptionCalls(t, fakeTmuxLogPath(fakeDir))
+			if len(values) != 3 {
+				t.Fatalf("pane options set = %v, want exactly @cenci-launch-id, @cenci-container, @cenci-runtime", values)
+			}
+			if got := values["@cenci-launch-id"]; got != suppliedRunLaunchID {
+				t.Errorf("@cenci-launch-id = %q, want the supplied %q", got, suppliedRunLaunchID)
+			}
+			if values["@cenci-container"] != container {
+				t.Errorf("@cenci-container = %q, want %q", values["@cenci-container"], container)
+			}
+			attach := attachLine(t, callLogLines(t, callLog))
+			if !strings.Contains(attach, " -e CENCI_LAUNCH_ID="+suppliedRunLaunchID+" ") {
+				t.Errorf("attach argv does not carry CENCI_LAUNCH_ID=%s:\n%s", suppliedRunLaunchID, attach)
+			}
+			if strings.Contains(attach, ambientLaunchID) {
+				t.Errorf("attach argv carries the inherited CENCI_LAUNCH_ID:\n%s", attach)
+			}
+			if strings.Contains(string(output), "Warning:") {
+				t.Errorf("a fully tagged launch warned:\n%s", output)
+			}
+		})
+	}
+}
+
+// An empty CENCI_RUN_LAUNCH_ID counts as unset: the launch succeeds with a
+// freshly generated ID.
+func TestOpen_RunLaunchID_EmptyValueCountsAsUnset(t *testing.T) {
+	fakeDir := t.TempDir()
+	callLog := writeScriptedRuntimes(t, fakeDir)
+	assets := writeAssetFixture(t)
+	env, _, _ := openTestEnv(t, fakeDir, assets)
+	env = append(env, runLaunchIDEnv+"=")
+
+	cmd := exec.Command(binaryPath, "open", "ch")
+	cmd.Env = env
+	cmd.Dir = t.TempDir()
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("open ch with an empty %s: %v\n%s", runLaunchIDEnv, err, output)
+	}
+
+	id := launchIDOptionCalls(t, fakeTmuxLogPath(fakeDir))["@cenci-launch-id"]
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(id) {
+		t.Errorf("@cenci-launch-id = %q, want a generated 32 lowercase hex", id)
+	}
+	if got := attachLine(t, callLogLines(t, callLog)); !strings.Contains(got, " -e CENCI_LAUNCH_ID="+id+" ") {
+		t.Errorf("attach argv does not carry CENCI_LAUNCH_ID=%s:\n%s", id, got)
+	}
+}
+
+// A malformed CENCI_RUN_LAUNCH_ID is refused before anything runs: exit 1, one
+// stderr line naming the variable and its shape but never the value, no runtime
+// call and no tmux call.
+func TestOpen_RunLaunchID_MalformedValueExits1WithOneLineAndNoRuntimeCall(t *testing.T) {
+	for _, tc := range []struct{ name, value string }{
+		{"not hex", "secret-marker-not-hex"},
+		{"uppercase hex", "00112233445566778899AABBCCDDEEFF"},
+		{"31 characters", "00112233445566778899aabbccddeef"},
+		{"33 characters", "00112233445566778899aabbccddeeff0"},
+		{"padded with space", " 00112233445566778899aabbccddeeff"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDir := t.TempDir()
+			callLog := writeScriptedRuntimes(t, fakeDir)
+			assets := writeAssetFixture(t)
+			env, _, _ := openTestEnv(t, fakeDir, assets)
+			env = append(env, runLaunchIDEnv+"="+tc.value)
+
+			var stdout, stderr bytes.Buffer
+			cmd := exec.Command(binaryPath, "open", "ch")
+			cmd.Env = env
+			cmd.Dir = t.TempDir()
+			cmd.Stdout = &stdout
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+				t.Fatalf("exit = %v, want exit status 1\nstderr: %s", err, stderr.String())
+			}
+			msg := strings.TrimSuffix(stderr.String(), "\n")
+			if msg == "" || strings.Contains(msg, "\n") {
+				t.Errorf("stderr = %q, want exactly one line", stderr.String())
+			}
+			if !strings.HasPrefix(msg, "cenci open: ") {
+				t.Errorf("stderr = %q, want it to start with %q", msg, "cenci open: ")
+			}
+			if !strings.Contains(msg, runLaunchIDEnv) || !strings.Contains(msg, "32 lowercase hex") {
+				t.Errorf("stderr = %q, want it to name %s and its 32 lowercase hex shape", msg, runLaunchIDEnv)
+			}
+			if strings.Contains(stderr.String(), strings.TrimSpace(tc.value)) || strings.Contains(stdout.String(), strings.TrimSpace(tc.value)) {
+				t.Errorf("the malformed value was echoed:\nstdout: %s\nstderr: %s", stdout.String(), stderr.String())
+			}
+			if lines := callLogLines(t, callLog); len(lines) != 0 {
+				t.Errorf("runtime calls before the refusal: %q, want none", lines)
+			}
+			if lines := callLogLines(t, fakeTmuxLogPath(fakeDir)); len(lines) != 0 {
+				t.Errorf("tmux calls before the refusal: %q, want none", lines)
 			}
 		})
 	}
