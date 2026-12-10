@@ -313,6 +313,7 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--dir <path>` | Working directory for the new terminal (default: current). Herdr receives an absolute directory and tmux uses a `cd` prefix. |
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
 | `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app)). Supported only with `--agent claude`, the `refine` workflow, the sandbox, an attended launch, a numeric ticket and the built-in refine template. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine`, without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.refine` or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. Place it after the positionals like the other flags |
+| `--json` | With `--remote-control` only: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. Without `--remote-control`, or together with `--dry-run` (a dry run has no run state), it exits `2` before anything spawns with one stderr line |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
 | `--dry-run` | Print the resolved session, window name, command, and template provenance without spawning; refusals (missing template, unsatisfied sandbox, disabled agent) still fail, but the host Codex adapter check does not run (the installed plugin is not inspected) |
@@ -414,7 +415,9 @@ stdout stays only the address.
   Without a GitHub `origin` remote the command exits `1` and names no URL; it
   never falls back to the directory name.
 - **Returning after closing the app.** The session keeps running in the sandbox
-  when you close the phone app. Reopen the app and select the same name.
+  when you close the phone app. Reopen the app and select the same name, or run
+  the command again to be told where the run lives (see
+  [Reopening an existing run](#reopening-an-existing-run)).
 - **Answering locally too.** The terminal that runs the session can answer the
   same question: `tmux attach` to the window `42-refine`, or on Herdr run
   `herdr-core attach <address>` with the address the command printed. Phone and
@@ -452,6 +455,166 @@ stdout stays only the address.
 Plain `cenci run refine`, Codex, dispatch and babysit workers, custom launch
 templates and `cenci remote` keep their current behavior; the option is off
 unless you pass the flag.
+
+#### Reopening an existing run
+
+Running `cenci run refine <number> --remote-control` again for an issue that
+already has a refinement does not start a second interview. Before it spawns
+anything the command reserves the run in a record under
+`$XDG_STATE_HOME/cenci/refine-runs/` (default `~/.local/state/cenci/refine-runs/`),
+one file per repository, issue and workflow, so two callers on one host never
+both launch. It reports one of four states:
+
+| `state` | Meaning | Launched anything? | Exit |
+|---|---|---|---|
+| `launched` | This call started a new run | yes | `0` |
+| `active` | A run is already working on the issue: a process carries the recorded launch ID and the recorded tmux pane or Herdr terminal is the one that carries it | no | `0` |
+| `starting` | A run was reserved or launched but is not provably working yet (for example the launching command is still running, or the agent has not registered) | no | `0` |
+| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, or the record file is unreadable) | no, and the record is kept | `1` |
+
+`previous` is `finished` when this call found an earlier run of the same issue
+that had provably ended (see **Retry after a run ended** below) and `none`
+otherwise. `runner` is `refine` for a run this command started or recorded, and
+`worker` when a dispatch session for the same repository and issue holds a slot
+in the dispatch capacity ledger: that result is `active`, launches nothing and
+has no terminal handle to attach to.
+
+Without `--json`, a `launched` run prints what it always printed. An `active` or
+`starting` run prints `<state>: <session name>` and a `reopen:` line on stdout.
+An `unknown` run prints `cenci run: unknown: <reason>` and a `recovery:` line on
+stderr. With `--json`, stdout carries exactly one object and nothing else, with
+the same 14 keys in every state. A key that does not apply is JSON `null`:
+
+```json
+{
+  "state": "active",
+  "previous": "none",
+  "runner": "refine",
+  "repo": "acme/widgets",
+  "issue": 42,
+  "workflow": "refine",
+  "sessionName": "acme/widgets #42",
+  "terminal": {
+    "backend": "tmux",
+    "name": "42-refine",
+    "socket": "/tmp/tmux-1000/cenci",
+    "session": "cenci",
+    "windowId": "@7",
+    "paneId": "%12",
+    "address": ""
+  },
+  "ticketState": null,
+  "reopen": "open \"acme/widgets #42\" in the Claude app, or attach the terminal: tmux -S /tmp/tmux-1000/cenci attach -t =cenci:@7",
+  "recovery": null,
+  "nativeUrl": null,
+  "nativeUrlNote": "no native URL is captured: the installed client exposes only the in-app name and the terminal handle (open \"acme/widgets #42\" in the Claude app, or attach the terminal)",
+  "launchId": "0123456789abcdef0123456789abcdef"
+}
+```
+
+(The command prints it on one line.) The fields:
+
+- `state`, `previous`, `runner`: as above.
+- `repo`, `issue`, `workflow`, `sessionName`: the GitHub `origin` repository as
+  `owner/name`, the ticket number, `refine`, and the in-app name
+  `<owner>/<repo> #<number>`.
+- `terminal`: always the same seven keys, an empty string when one does not
+  apply: `backend` (`tmux` or `herdr`), `name` (`<number>-refine`), and for tmux
+  the `socket`, bare `session`, `windowId` and `paneId`, or for Herdr the
+  `address`. `launchId` is the run's launch ID, the value the session's
+  `CENCI_RUN_LAUNCH_ID` carries so cenci can tell its own live process from a
+  reused terminal; it is an empty string when there is no record to name.
+- `ticketState`: `open` or `closed`, read again from GitHub only when
+  `previous` is `finished`; otherwise `null`.
+- `reopen`: how to get back into the run (see below), `null` for `unknown` and for a
+  `worker`.
+- `recovery`: the instruction for an `unknown` result, `null` for every other state.
+- `nativeUrl` and `nativeUrlNote`: always `null` and a fixed sentence (see
+  **No native URL** below).
+
+**Exit codes.** `0` for `launched`, `active` and `starting`; `1` for `unknown`,
+and for any failure before a window or terminal exists (a refusal such as a
+missing template, no GitHub `origin`, a `new-window` or `herdr-core run` error,
+an unresolvable sandbox container); `2` for a usage error, including
+`--json` without `--remote-control` or together with `--dry-run`, always before
+anything spawns; `3` for a partial launch, where the window or terminal exists
+but a later step failed. A failure other than the four states prints its usual
+stderr line with its exit code and **no JSON**. After a failure before anything
+exists the reservation is released, so the next call launches. After exit `3`
+the record is kept, and the next call reports `starting` or `unknown` without a
+second launch. An exit `1` from an unconfirmed spawn (unexpected tmux output, a
+timeout, an unreadable Herdr receipt, or a launcher killed by a signal) keeps the
+record the same way, because the window or terminal may already exist.
+
+**Reopening.** For `active` and `starting`, the `reopen` line names the in-app
+session and the terminal: open `<owner>/<repo> #<number>` in the Claude app, or
+on tmux attach with `tmux -S <socket> attach -t =<session>:<window id>` (the
+socket and window id are the recorded ones; quoted when needed), or on Herdr run
+`herdr-core attach <address>`. Phone and terminal share one conversation, as
+above.
+
+**`unknown`: close the terminal or wait, then re-run.** An unknown result launches
+nothing and keeps the record, because starting another session could race the
+interview this command exists to prevent. The `recovery` line says what to do:
+close the terminal named `<number>-refine` (the tmux window or the Herdr
+terminal), or wait for the backend that could not be read to answer, then run
+the command again. There is deliberately no release flag.
+
+**Retry after a run ended.** When the recorded run is gone (its pane or terminal
+is gone or carries a different launch ID, and no process carries the recorded
+launch ID), the next call deletes the record, reads the issue's open or closed
+state from GitHub and launches a new run. It reports `state: launched`,
+`previous: finished` and `ticketState: open` or `closed`. The new session's
+refine pre-flight then applies the normal re-refinement confirmation, so a closed
+or already refined ticket is confirmed with you there. If the issue's state
+cannot be read, the result is `unknown` and nothing launches; the old record is
+already gone, so running the command again launches normally.
+
+**Recovering an unreadable record file.** cenci reads a record only when it is a
+regular file owned by you with no group or other write permission, and decodes
+it strictly. Anything else (corrupt, an unknown schema, foreign-owned or
+writable by others) makes the result `unknown` with that reason, and cenci never
+rewrites or deletes such a file itself. The record file is named by the run, not
+readable by eye: `<sha256-hex>.json`, where the hash covers the lowercased
+`owner/name`, the issue number and the word `refine`, each followed by a NUL
+separator except the last. Compute the name (the command lowercases the
+repository for you, so `Acme/Widgets` and `acme/widgets` give the same name),
+then delete that one file only after you have confirmed the run is gone (no
+`<number>-refine` tmux window or Herdr terminal, and no sandbox process for it):
+
+```bash
+printf '%s\0%s\0%s' "$(printf '%s' Acme/Widgets | tr '[:upper:]' '[:lower:]')" 42 refine | sha256sum
+rm "${XDG_STATE_HOME:-$HOME/.local/state}/cenci/refine-runs/<sha256-hex>.json"
+```
+
+If the file is owned by another user or writable by others, first check that the
+`refine-runs/` directory and its parent are mode `0700` and owned by you before
+deleting anything, and treat a mismatch as a host-integrity problem rather than
+ordinary corruption.
+
+Delete no other file in that directory (the `.lock` file and other issues'
+records belong to cenci). Deleting the record while its terminal still exists
+lets the next call start a second interview on the same issue.
+
+**No native URL.** cenci does not capture Claude's native Remote Control URL, and
+no URL appears in stdout, stderr or the record file in any state.
+`nativeUrl` is always `null` and `nativeUrlNote` says the installed client
+exposes only the in-app name and the terminal handle. Capturing the native URL
+is deferred to a follow-up ticket.
+
+**What this does not see.**
+
+- A phone disconnect, or a lost Remote Control connection, is invisible to
+  cenci: while a process carries the recorded launch ID the result stays
+  `active`. Check Claude's own `/remote-control` status in the terminal.
+- Runs are serialized per host. A refinement started on another machine is
+  caught only by the refine skill's existing `Working` label and ticket
+  ownership checks, not by this command.
+- Only `cenci run refine <number> --remote-control` reserves or reuses a run.
+  Dispatch, babysit, plain `cenci run`, Codex launches and `cenci remote` never
+  touch the record, and a plain `cenci run refine <number>` is not blocked by an
+  existing record. `--dry-run` is unchanged: it writes no record and prints no
+  launch ID.
 
 **Installed-client smoke procedure.** Run this once on a real host to check the
 `--remote-control=<name>` argument form and the phone path end to end:

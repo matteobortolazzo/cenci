@@ -35,7 +35,15 @@ type mockCtrl struct {
 	hasSession    bool
 	hasSessionErr error
 
+	// windowID/paneID are what NewWindowIDs returns on success (#1659); empty
+	// values default to "@1" and "%1". newWindowErr fails it like NewWindow.
+	windowID, paneID string
+
+	// windows records every window creation, NewWindow and NewWindowIDs alike;
+	// idsWindows records only the NewWindowIDs ones, so a test can tell a Remote
+	// Control launch from any other.
 	windows         []winCall
+	idsWindows      []winCall
 	options         []optCall
 	groupedSessions []string
 	// socketCalls records, in order, the Controller method and the tmux socket
@@ -62,6 +70,22 @@ func (m *mockCtrl) NewWindow(socket, session, name, cmd string) error {
 	m.socketCalls = append(m.socketCalls, socketCall{"NewWindow", socket})
 	m.windows = append(m.windows, winCall{session, name, cmd})
 	return m.newWindowErr
+}
+func (m *mockCtrl) NewWindowIDs(socket, session, name, cmd string) (string, string, error) {
+	m.socketCalls = append(m.socketCalls, socketCall{"NewWindowIDs", socket})
+	m.windows = append(m.windows, winCall{session, name, cmd})
+	m.idsWindows = append(m.idsWindows, winCall{session, name, cmd})
+	if m.newWindowErr != nil {
+		return "", "", m.newWindowErr
+	}
+	windowID, paneID := m.windowID, m.paneID
+	if windowID == "" {
+		windowID = "@1"
+	}
+	if paneID == "" {
+		paneID = "%1"
+	}
+	return windowID, paneID, nil
 }
 func (m *mockCtrl) SetWindowOption(socket, target, key, value string) error {
 	m.socketCalls = append(m.socketCalls, socketCall{"SetWindowOption", socket})
@@ -1732,6 +1756,7 @@ func rcCase(t *testing.T, dir, config string, dryRun bool, set func(*Opts)) (run
 	o := runCase(t, config, dryRun, func(opts *Opts) {
 		opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
 		opts.RemoteControl, opts.Warn = true, &warn
+		opts.Refine = rcSeams(t)
 		if set != nil {
 			set(opts)
 		}
@@ -1770,6 +1795,9 @@ func TestRunRemoteControlNamesTheSessionFromOrigin(t *testing.T) {
 				unpinAttended(t)
 				dir := rcRepo(t, tc.repo, tc.origin)
 				wantCmd := "cd " + shellQuote(dir) + " && " + tc.tail
+				// A real launch reserves first and hands its launch ID to `cenci open`
+				// (#1659), assigned after the cd prefix; the dry run reserves nothing.
+				wantSpawn := "cd " + shellQuote(dir) + " && CENCI_RUN_LAUNCH_ID=" + rcLaunchID1 + " " + tc.tail
 				_, name, _ := strings.Cut(tc.tail, "'--remote-control=")
 				name, _, _ = strings.Cut(name, "' ")
 				wantNote := `remote-control: requested as "` + name + `" (not a confirmed mobile connection)`
@@ -1793,8 +1821,11 @@ func TestRunRemoteControlNamesTheSessionFromOrigin(t *testing.T) {
 					}
 					return
 				}
-				if len(o.ctrl.windows) != 1 || o.ctrl.windows[0] != (winCall{"=work", "42-refine", wantCmd}) {
-					t.Errorf("windows = %+v, want one 42-refine window running %q", o.ctrl.windows, wantCmd)
+				if len(o.ctrl.windows) != 1 || o.ctrl.windows[0] != (winCall{"=work", "42-refine", wantSpawn}) {
+					t.Errorf("windows = %+v, want one 42-refine window running %q", o.ctrl.windows, wantSpawn)
+				}
+				if len(o.ctrl.idsWindows) != 1 {
+					t.Errorf("NewWindowIDs windows = %+v, want the launch to use the id-returning call", o.ctrl.idsWindows)
 				}
 				if got := warn.String(); got != wantNote+"\n" {
 					t.Errorf("stderr = %q, want the requested note %q", got, wantNote)
@@ -1840,6 +1871,7 @@ func TestRunRemoteControlNotePrintedOnlyAfterWindowOpens(t *testing.T) {
 		opts := noConfigOpts(t)
 		opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
 		opts.RemoteControl, opts.Warn = true, &warn
+		opts.Refine = rcSeams(t)
 		m := &mockCtrl{newWindowErr: errors.New("tmux refused")}
 		if err := Run(opts, m); err == nil || errors.Is(err, ErrWindowSpawned) {
 			t.Fatalf("Run err = %v, want a plain NewWindow failure", err)
@@ -1854,6 +1886,7 @@ func TestRunRemoteControlNotePrintedOnlyAfterWindowOpens(t *testing.T) {
 		opts := noConfigOpts(t)
 		opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
 		opts.RemoteControl, opts.Warn = true, &warn
+		opts.Refine = rcSeams(t)
 		m := &mockCtrl{optErrByKey: map[string]error{"automatic-rename": errors.New("tmux refused")}}
 		if err := Run(opts, m); !errors.Is(err, ErrWindowSpawned) {
 			t.Fatalf("Run err = %v, want ErrWindowSpawned", err)

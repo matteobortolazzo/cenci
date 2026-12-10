@@ -42,7 +42,10 @@ func (fakeController) IsGroupedSession(socket, session string) (bool, error) {
 	return false, nil
 }
 func (fakeController) NewWindow(socket, session, name, shellCommand string) error { return nil }
-func (fakeController) SetWindowOption(socket, target, key, value string) error    { return nil }
+func (fakeController) NewWindowIDs(socket, session, name, shellCommand string) (string, string, error) {
+	return "@1", "%1", nil
+}
+func (fakeController) SetWindowOption(socket, target, key, value string) error { return nil }
 
 // HasSession always reports the session as live (#927): the reload tests
 // never construct a scenario meant to exercise the per-repo session gate, so

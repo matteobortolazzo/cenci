@@ -29,6 +29,9 @@ func (*failingProbeController) IsGroupedSession(string, string) (bool, error) { 
 func (*failingProbeController) NewWindow(string, string, string, string) error {
 	return errors.New("a probe-failed repo must never spawn")
 }
+func (*failingProbeController) NewWindowIDs(string, string, string, string) (string, string, error) {
+	return "", "", errors.New("a probe-failed repo must never spawn")
+}
 func (*failingProbeController) SetWindowOption(string, string, string, string) error { return nil }
 func (c *failingProbeController) HasSession(string, string) (bool, error) {
 	c.probes.Add(1)

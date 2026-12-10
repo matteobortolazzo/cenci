@@ -1,0 +1,1085 @@
+package run
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
+)
+
+const (
+	rcLaunchID1 = "0123456789abcdef0123456789abcdef"
+	rcLaunchID2 = "fedcba9876543210fedcba9876543210"
+	rcContainer = "claude-cenci-widgets-1a2b3c4d"
+	rcSocket    = "/tmp/tmux-1000/cenci"
+	rcSession   = "acme/widgets #42"
+)
+
+// fakeLedger is the capacity ledger Peek the Remote Control flow reads.
+type fakeLedger struct {
+	snap  capacity.Snapshot
+	err   error
+	peeks int
+}
+
+func (f *fakeLedger) Peek() (capacity.Snapshot, error) {
+	f.peeks++
+	return f.snap, f.err
+}
+
+// rcWorld is one repository, one tmux server and one refine-run store, shared by
+// every call of a test, so a repeat call sees what the first one left behind.
+// live says whether the recorded window and the process carrying the launch ID
+// still exist; paneOnly says the pane exists but its agent has not started. The
+// store's probes answer from them.
+type rcWorld struct {
+	t        *testing.T
+	dir      string
+	storeDir string
+	store    *refinerun.Store
+	ledger   *fakeLedger
+	outcome  ticketstate.OutcomeResult
+	ctrl     *mockCtrl
+
+	live           bool
+	paneOnly       bool
+	issued         []string
+	placementCalls int
+	outcomeCalls   int
+	warn           bytes.Buffer
+	out            bytes.Buffer
+}
+
+// exitErrorOf runs sh -c script and returns its *exec.ExitError, the error a
+// launcher that exited non-zero or was killed by a signal hands back.
+func exitErrorOf(t *testing.T, script string, wantCode int) error {
+	t.Helper()
+	err := exec.Command("sh", "-c", script).Run()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != wantCode {
+		t.Fatalf("%q: err = %v, want an *exec.ExitError with exit code %d", script, err, wantCode)
+	}
+	return err
+}
+
+// failingStore is a refinerun.Store whose Lookup and Reserve fail the way a
+// misbehaving store could: with an error AND a result that claims Fresh.
+type failingStore struct {
+	*refinerun.Store
+	lookupErr, reserveErr error
+	reserves              int
+}
+
+func (f *failingStore) Lookup(ctx context.Context, k refinerun.Key) (refinerun.Result, error) {
+	if f.lookupErr != nil {
+		return refinerun.Result{State: refinerun.Fresh}, f.lookupErr
+	}
+	return f.Store.Lookup(ctx, k)
+}
+
+func (f *failingStore) Reserve(ctx context.Context, k refinerun.Key, l refinerun.Launch) (refinerun.Result, error) {
+	f.reserves++
+	if f.reserveErr != nil {
+		return refinerun.Result{State: refinerun.Fresh}, f.reserveErr
+	}
+	return f.Store.Reserve(ctx, k, l)
+}
+
+// rcSeams returns Refine seams over a fresh store, an empty ledger and an open
+// ticket, for a test that only needs a Remote Control launch to be able to run.
+func rcSeams(t *testing.T) RefineSeams { return newRCStateWorld(t).seams() }
+
+// newRCWorld is a world with its own repository, and CENCI_ATTENDED unpinned.
+func newRCWorld(t *testing.T) *rcWorld {
+	t.Helper()
+	unpinAttended(t)
+	w := newRCStateWorld(t)
+	w.dir = rcRepo(t, "repo", rcWidgetsOrigin)
+	return w
+}
+
+// newRCStateWorld pins every ambient input a Remote Control launch reads
+// (watch/docs/test-isolation.md) and builds the store, ledger and tmux fakes.
+func newRCStateWorld(t *testing.T) *rcWorld {
+	t.Helper()
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("HC_TERMINAL_ID", "")
+	w := &rcWorld{
+		t:       t,
+		ledger:  &fakeLedger{},
+		outcome: ticketstate.OutcomeResult{Outcome: ticketstate.OutcomeOpen},
+		ctrl:    &mockCtrl{session: "work"},
+	}
+	w.storeDir = filepath.Join(t.TempDir(), "cenci", "refine-runs")
+	w.store = refinerun.New(w.storeDir, refinerun.Options{Seams: refinerun.Seams{
+		WindowPanes: func(string, string) ([]tmux.PaneProc, error) {
+			if !w.live && !w.paneOnly {
+				return nil, tmux.ErrWindowGone
+			}
+			return []tmux.PaneProc{{PaneID: "%1", PanePID: "100", PaneDead: "0", LaunchID: w.current()}}, nil
+		},
+		Panes: func(string) ([]tmux.PaneInfo, error) {
+			return []tmux.PaneInfo{{SessionName: "work", WindowName: "other"}}, nil
+		},
+		LaunchProcesses: func(_ context.Context, _, _, launchID string) ([]sandbox.ProcTarget, error) {
+			if w.live && launchID == w.current() { // paneOnly: no process yet
+				return []sandbox.ProcTarget{{PID: "100", Start: "1"}}, nil
+			}
+			return nil, nil
+		},
+		RunningContainers: func(context.Context, string) ([]string, error) { return nil, nil },
+		Herdr: func(context.Context, string) herdr.Result {
+			if w.live || w.paneOnly {
+				return herdr.Present
+			}
+			return herdr.Absent
+		},
+	}})
+	return w
+}
+
+// current is the launch ID the most recent launch was given.
+func (w *rcWorld) current() string {
+	if len(w.issued) == 0 {
+		return ""
+	}
+	return w.issued[len(w.issued)-1]
+}
+
+func (w *rcWorld) seams() RefineSeams {
+	ids := []string{rcLaunchID1, rcLaunchID2}
+	return RefineSeams{
+		Store:  w.store,
+		Ledger: w.ledger,
+		Outcomes: func(context.Context, ticketstate.Repo, int) ticketstate.OutcomeResult {
+			w.outcomeCalls++
+			return w.outcome
+		},
+		Placement: func(string) (string, string, error) {
+			w.placementCalls++
+			return rcContainer, "docker", nil
+		},
+		NewLaunchID: func() (string, error) {
+			id := ids[len(w.issued)%len(ids)]
+			w.issued = append(w.issued, id)
+			return id, nil
+		},
+	}
+}
+
+func (w *rcWorld) opts() Opts {
+	opts := noConfigOpts(w.t)
+	opts.Workflow, opts.Ticket, opts.Session, opts.Dir, opts.TmuxSocket = "refine", "42", "work", w.dir, rcSocket
+	opts.RemoteControl = true
+	opts.Out, opts.Warn = &w.out, &w.warn
+	opts.Refine = w.seams()
+	return opts
+}
+
+func (w *rcWorld) run(set func(*Opts)) (RemoteResult, error) {
+	w.t.Helper()
+	opts := w.opts()
+	if set != nil {
+		set(&opts)
+	}
+	return RunResult(opts, w.ctrl)
+}
+
+func (w *rcWorld) mustRun(set func(*Opts)) RemoteResult {
+	w.t.Helper()
+	res, err := w.run(set)
+	if err != nil {
+		w.t.Fatalf("RunResult: %v", err)
+	}
+	return res
+}
+
+func (w *rcWorld) requireWindows(want int) {
+	w.t.Helper()
+	if got := len(w.ctrl.idsWindows); got != want {
+		w.t.Errorf("NewWindowIDs calls = %d, want %d", got, want)
+	}
+}
+
+func (w *rcWorld) requireNoRecordFile() {
+	w.t.Helper()
+	if _, err := os.Stat(w.storeDir); !errors.Is(err, os.ErrNotExist) {
+		w.t.Errorf("the refine-run store directory exists (stat err = %v), want nothing written", err)
+	}
+}
+
+func requireState(t *testing.T, res RemoteResult, want RemoteState) {
+	t.Helper()
+	if res.State != want {
+		t.Fatalf("state = %v (%s), want %v", res.State, res.Reason, want)
+	}
+}
+
+// --- launch, repeat and release -------------------------------------------------
+
+func TestRemoteFirstCallLaunchesAndRecordsTheTerminal(t *testing.T) {
+	w := newRCWorld(t)
+
+	res := w.mustRun(nil)
+
+	requireState(t, res, StateLaunched)
+	w.requireWindows(1)
+	if res.Previous != PreviousNone || res.Runner != RunnerRefine || res.SessionName != rcSession || res.Repo != "acme/widgets" || res.Issue != 42 || res.Workflow != "refine" {
+		t.Errorf("identity = %+v, want previous none, runner refine for %s", res, rcSession)
+	}
+	if res.LaunchID != rcLaunchID1 {
+		t.Errorf("launchId = %q, want the ID the run was given", res.LaunchID)
+	}
+	if res.Terminal.Backend != "tmux" || res.Terminal.WindowID != "@1" || res.Terminal.PaneID != "%1" || res.Terminal.Socket != rcSocket || res.Terminal.Name != "42-refine" {
+		t.Errorf("terminal = %+v, want the tmux window and pane tmux printed", res.Terminal)
+	}
+	got := w.ctrl.idsWindows[0]
+	if !strings.Contains(got.cmd, "CENCI_RUN_LAUNCH_ID="+rcLaunchID1+" cenci open --") {
+		t.Errorf("window command = %q, want the launch ID assigned right before the agent command", got.cmd)
+	}
+	if !strings.HasPrefix(got.cmd, "cd "+shellQuote(w.dir)+" && CENCI_RUN_LAUNCH_ID=") {
+		t.Errorf("window command = %q, want the launch ID assignment after the cd prefix", got.cmd)
+	}
+	if res.Reopen == nil || !strings.Contains(*res.Reopen, rcSession) {
+		t.Errorf("reopen = %v, want a line naming %s", res.Reopen, rcSession)
+	}
+}
+
+func TestRemoteRepeatCallWhileActiveMakesNoWindowAndReturnsTheSameRun(t *testing.T) {
+	w := newRCWorld(t)
+	first := w.mustRun(nil)
+	w.live = true
+
+	again := w.mustRun(nil)
+
+	requireState(t, again, StateActive)
+	w.requireWindows(1)
+	if again.SessionName != first.SessionName || again.LaunchID != first.LaunchID || again.Terminal != first.Terminal {
+		t.Errorf("repeat = %+v, want the first run's session name, launch ID and terminal %+v", again, first)
+	}
+	if again.Previous != PreviousNone || again.Runner != RunnerRefine {
+		t.Errorf("previous/runner = %q/%q, want none/refine", again.Previous, again.Runner)
+	}
+	if again.Reopen == nil {
+		t.Fatal("reopen = null, want the app name and the attach command")
+	}
+	for _, want := range []string{rcSession, "tmux -S " + rcSocket, "attach", "@1"} {
+		if !strings.Contains(*again.Reopen, want) {
+			t.Errorf("reopen = %q, want it to contain %q", *again.Reopen, want)
+		}
+	}
+}
+
+func TestRemoteRunStillLaunchingIsStartingAndMakesNoSecondWindow(t *testing.T) {
+	w := newRCWorld(t)
+	w.mustRun(nil)
+	w.paneOnly = true // the window exists but no process carries the ID yet
+
+	res := w.mustRun(nil)
+
+	requireState(t, res, StateStarting)
+	w.requireWindows(1)
+	if res.Terminal.WindowID != "@1" || res.Terminal.PaneID != "%1" || res.LaunchID != rcLaunchID1 {
+		t.Errorf("starting result = %+v, want the first run's handle and launch ID", res)
+	}
+}
+
+func TestRemotePreSpawnFailureReleasesTheReservationSoTheNextCallLaunches(t *testing.T) {
+	w := newRCWorld(t)
+	w.ctrl.newWindowErr = errors.New("tmux: no space for new window")
+
+	_, err := w.run(nil)
+
+	if err == nil || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want a plain failure that does not wrap ErrWindowSpawned", err)
+	}
+	w.ctrl.newWindowErr = nil
+	res := w.mustRun(nil)
+	requireState(t, res, StateLaunched)
+	if res.Previous != PreviousNone {
+		t.Errorf("previous = %q, want none: the failed launch left no run behind", res.Previous)
+	}
+	w.requireWindows(2)
+}
+
+func TestRemoteWindowThatMayExistKeepsTheReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"unexpected new-window output", fmt.Errorf("tmux new-window: unexpected output: %w", tmux.ErrWindowMayExist)},
+		{"timeout", fmt.Errorf("tmux new-window: %w", context.DeadlineExceeded)},
+		// A launcher killed by a signal (an OOM kill, a SIGTERM) cannot prove that
+		// tmux had not created the window yet.
+		{"tmux killed by a signal", fmt.Errorf("tmux new-window: %w: ", exitErrorOf(t, "kill -9 $$", -1))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			w.ctrl.newWindowErr = tc.err
+
+			_, err := w.run(nil)
+
+			if err == nil {
+				t.Fatal("RunResult err = nil, want the launch failure")
+			}
+			w.ctrl.newWindowErr = nil
+			res := w.mustRun(nil)
+			requireState(t, res, StateStarting)
+			if res.LaunchID != rcLaunchID1 {
+				t.Errorf("launchId = %q, want the first launch's ID: its record was kept", res.LaunchID)
+			}
+			w.requireWindows(1)
+		})
+	}
+}
+
+func TestRemoteTmuxRefusalWithAnExitCodeStillReleasesTheReservation(t *testing.T) {
+	w := newRCWorld(t)
+	w.ctrl.newWindowErr = fmt.Errorf("tmux new-window: %w: no space for new window", exitErrorOf(t, "exit 1", 1))
+
+	if _, err := w.run(nil); err == nil {
+		t.Fatal("RunResult err = nil, want the launch failure")
+	}
+
+	w.ctrl.newWindowErr = nil
+	res := w.mustRun(nil)
+	requireState(t, res, StateLaunched)
+	w.requireWindows(2)
+}
+
+func TestRemoteConfirmFailureAfterTheSpawnWrapsErrWindowSpawnedAndKeepsTheRecord(t *testing.T) {
+	w := newRCWorld(t)
+	w.ctrl.windowID = "not-a-window-id" // tmux printed ids the record cannot hold
+
+	_, err := w.run(nil)
+
+	if !errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want ErrWindowSpawned: the window exists", err)
+	}
+	w.ctrl.windowID = ""
+	res := w.mustRun(nil)
+	if res.State != StateStarting && res.State != StateUnknown {
+		t.Errorf("state = %v, want starting or unknown, never a second launch", res.State)
+	}
+	w.requireWindows(1)
+}
+
+func TestRemoteAutomaticRenameFailureStillKeepsTheConfirmedRecord(t *testing.T) {
+	w := newRCWorld(t)
+	w.ctrl.optErrByKey = map[string]error{"automatic-rename": errors.New("tmux refused")}
+
+	_, err := w.run(nil)
+
+	if !errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want ErrWindowSpawned", err)
+	}
+	w.ctrl.optErrByKey = nil
+	w.live = true
+	res := w.mustRun(nil)
+	requireState(t, res, StateActive)
+	w.requireWindows(1)
+	if res.Terminal.WindowID != "@1" {
+		t.Errorf("terminal = %+v, want the confirmed window", res.Terminal)
+	}
+}
+
+// --- ownership by a dispatch worker ----------------------------------------------
+
+func TestRemoteLedgerEntryForTheSameIssueIsActiveForAWorker(t *testing.T) {
+	for _, repo := range []string{"acme/widgets", "ACME/Widgets"} {
+		t.Run(repo, func(t *testing.T) {
+			w := newRCWorld(t)
+			w.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: repo, Ticket: 42}}}
+
+			res := w.mustRun(nil)
+
+			requireState(t, res, StateActive)
+			if res.Runner != RunnerWorker {
+				t.Errorf("runner = %q, want worker", res.Runner)
+			}
+			w.requireWindows(0)
+			w.requireNoRecordFile()
+			if res.Reopen != nil {
+				t.Errorf("reopen = %q, want null: a worker has no terminal cenci can name", *res.Reopen)
+			}
+			if res.SessionName != rcSession {
+				t.Errorf("sessionName = %q, want %q", res.SessionName, rcSession)
+			}
+		})
+	}
+}
+
+func TestRemoteLedgerEntriesForOtherWorkLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		entry capacity.Entry
+	}{
+		{"another issue of the same repository", capacity.Entry{Repo: "acme/widgets", Ticket: 43}},
+		{"the same number in another repository", capacity.Entry{Repo: "acme/gadgets", Ticket: 42}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			tc.entry.Kind = capacity.KindImplement
+			w.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{tc.entry}}
+
+			res := w.mustRun(nil)
+
+			requireState(t, res, StateLaunched)
+			w.requireWindows(1)
+		})
+	}
+}
+
+func TestRemoteUnreadableLedgerIsUnknownAndLaunchesNothing(t *testing.T) {
+	w := newRCWorld(t)
+	w.ledger.err = capacity.ErrCorrupt
+
+	res, err := w.run(nil)
+
+	if err != nil {
+		t.Fatalf("RunResult err = %v, want an unknown result, not an error", err)
+	}
+	requireState(t, res, StateUnknown)
+	w.requireWindows(0)
+	w.requireNoRecordFile()
+	if res.Recovery == nil || *res.Recovery == "" {
+		t.Error("recovery = null, want the instruction for an unknown run")
+	}
+	if res.Reason == "" {
+		t.Error("reason is empty, want a fixed explanation for the human output")
+	}
+}
+
+// --- a finished run -------------------------------------------------------------
+
+func TestRemoteFinishedRunIsRelaunchedWithThePreviousOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		outcome ticketstate.Outcome
+		want    string
+	}{
+		{ticketstate.OutcomeOpen, "open"},
+		{ticketstate.OutcomeIssueClosed, "closed"},
+		{ticketstate.OutcomePRMerged, "closed"},
+		{ticketstate.OutcomePRClosedUnmerged, "closed"},
+	} {
+		t.Run(tc.outcome.String(), func(t *testing.T) {
+			w := newRCWorld(t)
+			w.mustRun(nil)
+			w.live = false // the window and every process of the first run are gone
+			w.outcome = ticketstate.OutcomeResult{Outcome: tc.outcome}
+
+			res := w.mustRun(nil)
+
+			requireState(t, res, StateLaunched)
+			if res.Previous != PreviousFinished {
+				t.Errorf("previous = %q, want finished", res.Previous)
+			}
+			if res.TicketState == nil || *res.TicketState != tc.want {
+				t.Errorf("ticketState = %v, want %q", res.TicketState, tc.want)
+			}
+			if res.LaunchID != rcLaunchID2 {
+				t.Errorf("launchId = %q, want a new launch ID", res.LaunchID)
+			}
+			w.requireWindows(2)
+			if w.outcomeCalls != 1 {
+				t.Errorf("outcome reads = %d, want one after the confirmed exit", w.outcomeCalls)
+			}
+		})
+	}
+}
+
+func TestRemoteFirstLaunchNeverReadsTheTicketState(t *testing.T) {
+	w := newRCWorld(t)
+
+	res := w.mustRun(nil)
+
+	if w.outcomeCalls != 0 || res.TicketState != nil {
+		t.Errorf("outcome reads = %d, ticketState = %v, want no read and null for a first launch", w.outcomeCalls, res.TicketState)
+	}
+}
+
+func TestRemoteUnreadableOutcomeAfterAConfirmedExitIsUnknownAndLaunchesNothing(t *testing.T) {
+	w := newRCWorld(t)
+	w.mustRun(nil)
+	w.live = false
+	w.outcome = ticketstate.OutcomeResult{Err: errors.New("gh: timeout")}
+
+	res, err := w.run(nil)
+
+	if err != nil {
+		t.Fatalf("RunResult err = %v, want an unknown result, not an error", err)
+	}
+	requireState(t, res, StateUnknown)
+	w.requireWindows(1)
+	if res.Recovery == nil {
+		t.Error("recovery = null, want the instruction for an unknown run")
+	}
+	if strings.Contains(res.Reason, "timeout") {
+		t.Errorf("reason = %q, want a fixed reason that never echoes the probe's error", res.Reason)
+	}
+}
+
+// --- what a run without the opt-in or a dry run never does ----------------------
+
+func TestRemoteDryRunWritesNoRecordAndCallsNothing(t *testing.T) {
+	w := newRCWorld(t)
+
+	res, err := w.run(func(o *Opts) { o.DryRun = true })
+
+	if err != nil {
+		t.Fatalf("RunResult: %v", err)
+	}
+	if res.State != StateUnknown || res.SessionName != "" {
+		t.Errorf("result = %+v, want the zero result: a dry run has no state", res)
+	}
+	w.requireWindows(0)
+	w.requireNoRecordFile()
+	if w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+		t.Errorf("ledger peeks = %d, placement calls = %d, launch IDs = %d, want none", w.ledger.peeks, w.placementCalls, len(w.issued))
+	}
+	if !strings.Contains(w.out.String(), "window:  42-refine") || !strings.Contains(w.out.String(), "remote-control: requested") {
+		t.Errorf("dry-run output = %q, want the #1645 resolution lines", w.out.String())
+	}
+	if strings.Contains(w.out.String(), "CENCI_RUN_LAUNCH_ID") {
+		t.Errorf("dry-run output = %q, want no launch ID: nothing is reserved", w.out.String())
+	}
+}
+
+func TestRemoteRunWithoutRemoteControlNeverTouchesTheStoreOrNewWindowIDs(t *testing.T) {
+	w := newRCWorld(t)
+	w.mustRun(nil) // a refine run exists and is recorded
+	w.live = true
+
+	res, err := w.run(func(o *Opts) { o.RemoteControl = false })
+
+	if err != nil {
+		t.Fatalf("RunResult: %v", err)
+	}
+	if res.State != StateUnknown || res.SessionName != "" {
+		t.Errorf("result = %+v, want the zero result for a run without Remote Control", res)
+	}
+	w.requireWindows(1) // only the Remote Control launch used NewWindowIDs
+	if len(w.ctrl.windows) != 2 {
+		t.Errorf("windows = %+v, want the plain run launched beside the recorded one", w.ctrl.windows)
+	}
+	if strings.Contains(w.ctrl.windows[1].cmd, "CENCI_RUN_LAUNCH_ID") {
+		t.Errorf("plain command = %q, want no launch ID", w.ctrl.windows[1].cmd)
+	}
+	if w.ledger.peeks != 1 {
+		t.Errorf("ledger peeks = %d, want only the Remote Control run's", w.ledger.peeks)
+	}
+}
+
+func TestRemoteRunWithoutRemoteControlLeavesTheStateDirectoryAlone(t *testing.T) {
+	unpinAttended(t)
+	state := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", state)
+	dir := rcRepo(t, "repo", rcWidgetsOrigin)
+	ctrl := &mockCtrl{session: "work"}
+	opts := noConfigOpts(t)
+	opts.Workflow, opts.Ticket, opts.Session, opts.Dir = "refine", "42", "work", dir
+
+	if err := Run(opts, ctrl); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	if len(ctrl.idsWindows) != 0 || len(ctrl.windows) != 1 {
+		t.Errorf("windows = %+v (ids: %+v), want one plain NewWindow", ctrl.windows, ctrl.idsWindows)
+	}
+	entries, err := os.ReadDir(state)
+	if err != nil || len(entries) != 0 {
+		t.Errorf("state directory = %v (err %v), want it untouched", entries, err)
+	}
+}
+
+func TestRemoteMissingPlacementResolverIsAPlainPreSpawnFailure(t *testing.T) {
+	w := newRCWorld(t)
+
+	_, err := w.run(func(o *Opts) { o.Refine.Placement = nil })
+
+	if err == nil || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want a plain failure before anything is reserved", err)
+	}
+	w.requireWindows(0)
+	w.requireNoRecordFile()
+}
+
+func TestRemoteInvalidPlacementIsAPlainPreSpawnFailureAndReservesNothing(t *testing.T) {
+	for _, tc := range []struct{ name, container, runtime string }{
+		{"container name", "not a sandbox container", "docker"},
+		{"empty container name", "", "docker"},
+		{"runtime", rcContainer, "lxc"},
+		{"empty runtime", rcContainer, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			_, err := w.run(func(o *Opts) {
+				o.Refine.Placement = func(string) (string, string, error) { return tc.container, tc.runtime, nil }
+			})
+
+			if err == nil || errors.Is(err, ErrWindowSpawned) {
+				t.Fatalf("RunResult err = %v, want a plain failure: Confirm would refuse the placement after the window exists", err)
+			}
+			if tc.container != "" && strings.Contains(err.Error(), tc.container) || tc.runtime != "" && strings.Contains(err.Error(), tc.runtime) {
+				t.Errorf("RunResult err = %q, want it to echo neither the container nor the runtime", err)
+			}
+			w.requireWindows(0)
+			w.requireNoRecordFile()
+			if len(w.issued) != 0 {
+				t.Errorf("launch IDs issued = %d, want none: nothing is reserved", len(w.issued))
+			}
+		})
+	}
+}
+
+func TestRemoteStoreErrorIsUnknownEvenWhenTheResultClaimsFresh(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		lookupErr    error
+		reserveErr   error
+		wantReserves int
+	}{
+		{"lookup", errors.New("store: lookup failed"), nil, 0},
+		{"reserve", nil, errors.New("store: reserve failed"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			store := &failingStore{Store: w.store, lookupErr: tc.lookupErr, reserveErr: tc.reserveErr}
+
+			res, err := w.run(func(o *Opts) { o.Refine.Store = store })
+
+			if err != nil {
+				t.Fatalf("RunResult err = %v, want an unknown result, not an error", err)
+			}
+			requireState(t, res, StateUnknown)
+			w.requireWindows(0)
+			if store.reserves != tc.wantReserves {
+				t.Errorf("Reserve calls = %d, want %d", store.reserves, tc.wantReserves)
+			}
+			if res.Recovery == nil || res.Reason == "" {
+				t.Errorf("recovery = %v, reason = %q, want the recovery instruction and a fixed reason", res.Recovery, res.Reason)
+			}
+			if strings.Contains(res.Reason, "failed") {
+				t.Errorf("reason = %q, want a fixed reason that never echoes the store's error", res.Reason)
+			}
+		})
+	}
+}
+
+func TestRemotePlacementFailureReservesNothing(t *testing.T) {
+	w := newRCWorld(t)
+
+	_, err := w.run(func(o *Opts) {
+		o.Refine.Placement = func(string) (string, string, error) { return "", "", errors.New("podman: not found") }
+	})
+
+	if err == nil || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want a plain failure", err)
+	}
+	w.requireWindows(0)
+	w.requireNoRecordFile()
+}
+
+// --- the JSON shape ------------------------------------------------------------
+
+var rcTopLevelKeys = []string{
+	"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal",
+	"ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId",
+}
+
+var rcTerminalKeys = []string{"backend", "name", "socket", "session", "windowId", "paneId", "address"}
+
+func decodeKeys(t *testing.T, res RemoteResult) (map[string]json.RawMessage, map[string]json.RawMessage, string) {
+	t.Helper()
+	data, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	var terminal map[string]json.RawMessage
+	if err := json.Unmarshal(top["terminal"], &terminal); err != nil {
+		t.Fatalf("unmarshal terminal: %v", err)
+	}
+	return top, terminal, string(data)
+}
+
+func keysOf(m map[string]json.RawMessage) []string { return slices.Sorted(maps.Keys(m)) }
+
+func TestRemoteResultJSONHasTheExactKeySetAndNoURLInEveryState(t *testing.T) {
+	wantTop := slices.Sorted(slices.Values(rcTopLevelKeys))
+	wantTerminal := slices.Sorted(slices.Values(rcTerminalKeys))
+	for _, tc := range []struct {
+		name  string
+		setup func(w *rcWorld) RemoteResult
+		state RemoteState
+	}{
+		{"launched", func(w *rcWorld) RemoteResult { return w.mustRun(nil) }, StateLaunched},
+		{"active", func(w *rcWorld) RemoteResult {
+			w.mustRun(nil)
+			w.live = true
+			return w.mustRun(nil)
+		}, StateActive},
+		{"starting", func(w *rcWorld) RemoteResult {
+			w.mustRun(nil)
+			w.paneOnly = true // the pane exists, nothing carries the launch ID yet
+			return w.mustRun(nil)
+		}, StateStarting},
+		{"worker", func(w *rcWorld) RemoteResult {
+			w.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: "acme/widgets", Ticket: 42}}}
+			return w.mustRun(nil)
+		}, StateActive},
+		{"unknown", func(w *rcWorld) RemoteResult {
+			w.ledger.err = capacity.ErrCorrupt
+			res, _ := w.run(nil)
+			return res
+		}, StateUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res := tc.setup(w)
+
+			requireState(t, res, tc.state)
+			top, terminal, text := decodeKeys(t, res)
+			if got := keysOf(top); !slices.Equal(got, wantTop) {
+				t.Errorf("keys = %v, want %v", got, wantTop)
+			}
+			if got := keysOf(terminal); !slices.Equal(got, wantTerminal) {
+				t.Errorf("terminal keys = %v, want %v", got, wantTerminal)
+			}
+			if string(top["nativeUrl"]) != "null" {
+				t.Errorf("nativeUrl = %s, want null", top["nativeUrl"])
+			}
+			var note string
+			if err := json.Unmarshal(top["nativeUrlNote"], &note); err != nil || !strings.Contains(note, rcSession) {
+				t.Errorf("nativeUrlNote = %s, want a note naming %q", top["nativeUrlNote"], rcSession)
+			}
+			if strings.Contains(text, "https://") || strings.Contains(text, "http://") {
+				t.Errorf("result %s carries a URL", text)
+			}
+			if tc.state == StateUnknown {
+				if string(top["recovery"]) == "null" {
+					t.Error("recovery = null for an unknown result")
+				}
+			} else if string(top["recovery"]) != "null" {
+				t.Errorf("recovery = %s, want null for %s", top["recovery"], tc.name)
+			}
+			if tc.name == "worker" || tc.name == "unknown" {
+				if string(top["reopen"]) != "null" {
+					t.Errorf("reopen = %s, want null", top["reopen"])
+				}
+			}
+			if string(top["ticketState"]) != "null" {
+				t.Errorf("ticketState = %s, want null: nothing was re-read", top["ticketState"])
+			}
+		})
+	}
+}
+
+func TestRemoteStateNamesAreTheDocumentedFour(t *testing.T) {
+	for state, want := range map[RemoteState]string{
+		StateLaunched: "launched", StateActive: "active", StateStarting: "starting", StateUnknown: "unknown",
+	} {
+		if got := state.String(); got != want {
+			t.Errorf("%d renders %q, want %q", int(state), got, want)
+		}
+	}
+	var zero RemoteState
+	if zero != StateUnknown {
+		t.Errorf("the zero state = %v, want unknown so an unset result fails closed", zero)
+	}
+}
+
+// --- Herdr ---------------------------------------------------------------------
+
+// herdrWorld puts a fake `herdr-core` and a fake `cenci` first on PATH. The fake
+// herdr-core logs its argv (one argument per line, calls separated by "---") and
+// answers `run` with the receipt, exit code and output the test chose.
+type herdrWorld struct {
+	*rcWorld
+	log string
+}
+
+func newHerdrWorld(t *testing.T, receipt string, exitCode int) *herdrWorld {
+	t.Helper()
+	return newHerdrWorldScript(t, fmt.Sprintf("printf '%%s' %q\nexit %d\n", receipt, exitCode))
+}
+
+// newHerdrWorldScript is a world whose fake herdr-core runs tail (shell) after
+// logging its argv.
+func newHerdrWorldScript(t *testing.T, tail string) *herdrWorld {
+	t.Helper()
+	w := newRCWorld(t)
+	bin := t.TempDir()
+	log := filepath.Join(t.TempDir(), "herdr-calls.log")
+	script := fmt.Sprintf("#!/bin/sh\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %q; done\nprintf -- '---\\n' >> %q\n%s",
+		log, log, tail)
+	for name, body := range map[string]string{"herdr-core": script, "cenci": "#!/bin/sh\nexit 0\n"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return &herdrWorld{rcWorld: w, log: log}
+}
+
+// calls returns the argv of each herdr-core invocation, in order.
+func (h *herdrWorld) calls() [][]string {
+	h.t.Helper()
+	data, err := os.ReadFile(h.log)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		h.t.Fatal(err)
+	}
+	var calls [][]string
+	for _, chunk := range strings.Split(strings.TrimRight(string(data), "\n"), "---\n") {
+		if chunk = strings.TrimRight(chunk, "\n"); chunk != "" {
+			calls = append(calls, strings.Split(chunk, "\n"))
+		}
+	}
+	return calls
+}
+
+func (h *herdrWorld) run(set func(*Opts)) (RemoteResult, error) {
+	return h.rcWorld.run(func(o *Opts) {
+		o.Backend, o.Session, o.TmuxSocket = "herdr", "", ""
+		if set != nil {
+			set(o)
+		}
+	})
+}
+
+func (h *herdrWorld) mustRun() RemoteResult {
+	h.t.Helper()
+	res, err := h.run(nil)
+	if err != nil {
+		h.t.Fatalf("RunResult: %v", err)
+	}
+	return res
+}
+
+func TestRemoteHerdrLaunchNamesTheTerminalPassesTheLaunchIDAndConfirmsTheAddress(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+
+	res := h.mustRun()
+
+	requireState(t, res, StateLaunched)
+	if res.Terminal.Backend != "herdr" || res.Terminal.Address != "t1a2" || res.Terminal.WindowID != "" || res.Terminal.PaneID != "" {
+		t.Errorf("terminal = %+v, want the Herdr address only", res.Terminal)
+	}
+	calls := h.calls()
+	if len(calls) != 1 {
+		t.Fatalf("herdr-core calls = %v, want one run", calls)
+	}
+	argv := calls[0]
+	if i := slices.Index(argv, "--name"); i < 0 || argv[i+1] != "42-refine" {
+		t.Errorf("argv = %v, want --name 42-refine so a dead reserver's terminal can be found", argv)
+	}
+	if !slices.Contains(argv, "cenci=42-refine") {
+		t.Errorf("argv = %v, want the unchanged --label cenci=42-refine", argv)
+	}
+	if i := slices.Index(argv, "cenci-run"); i < 0 || argv[i+3] != rcLaunchID1 {
+		t.Errorf("argv = %v, want the launch ID as the third positional after cenci-run", argv)
+	}
+	if got := h.out.String(); got != "t1a2\n" {
+		t.Errorf("stdout = %q, want the address printed once, after the confirm", got)
+	}
+}
+
+func TestRemoteHerdrRepeatCallReturnsTheSameAddressWithoutASecondRun(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	first := h.mustRun()
+	h.live = true
+
+	again := h.mustRun()
+
+	requireState(t, again, StateActive)
+	if again.Terminal != first.Terminal || again.LaunchID != first.LaunchID {
+		t.Errorf("repeat = %+v, want the first run's terminal and launch ID %+v", again, first)
+	}
+	if len(h.calls()) != 1 {
+		t.Errorf("herdr-core calls = %v, want exactly one run", h.calls())
+	}
+	if again.Reopen == nil || !strings.Contains(*again.Reopen, "herdr-core attach t1a2") {
+		t.Errorf("reopen = %v, want the herdr-core attach command", again.Reopen)
+	}
+}
+
+func TestRemoteHerdrNonZeroExitReleasesTheReservation(t *testing.T) {
+	h := newHerdrWorld(t, ``, 1)
+
+	_, err := h.run(nil)
+
+	if err == nil || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want a plain launch failure", err)
+	}
+	_, err = h.run(nil)
+	if err == nil {
+		t.Fatal("second RunResult err = nil, want the same launch failure")
+	}
+	if got := len(h.calls()); got != 2 {
+		t.Errorf("herdr-core calls = %d, want 2: the released reservation lets the next call launch", got)
+	}
+}
+
+func TestRemoteHerdrLauncherKilledBySignalKeepsTheReservation(t *testing.T) {
+	// herdr-core is killed after it was asked to create the terminal: it may have.
+	h := newHerdrWorldScript(t, "kill -9 $$\n")
+
+	requireHerdrUnknownStatusKeepsTheRecord(t, h)
+}
+
+func TestRemoteHerdrLauncherThatCannotStartReleasesTheReservation(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	path, err := exec.LookPath("herdr-core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// An interpreter that does not exist: LookPath finds the file, exec fails, so
+	// herdr-core never ran and no terminal was created.
+	if err := os.WriteFile(path, []byte("#!/nonexistent/interpreter\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = h.run(nil)
+
+	if err == nil || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want a plain launch failure", err)
+	}
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf '%s' '{\"address\":\"t1a2\"}'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res := h.mustRun()
+	requireState(t, res, StateLaunched)
+	if res.Terminal.Address != "t1a2" {
+		t.Errorf("terminal = %+v, want the terminal of the second launch: the first reservation was released", res.Terminal)
+	}
+}
+
+// requireHerdrUnknownStatusKeepsTheRecord is the shared assertion for a launch
+// whose herdr-core outcome is unknowable: a terminal may exist, so the call fails
+// without releasing, prints no address, and the next call neither launches nor
+// reports the run as released.
+func requireHerdrUnknownStatusKeepsTheRecord(t *testing.T, h *herdrWorld) {
+	t.Helper()
+
+	res, err := h.run(nil)
+
+	if err == nil || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want the unknown-launch-status failure", err)
+	}
+	if !strings.Contains(err.Error(), "unknown Herdr Core launch status") {
+		t.Errorf("RunResult err = %v, want the unknown-launch-status message", err)
+	}
+	if res.State == StateLaunched {
+		t.Errorf("state = %v, want no launched result for an unconfirmed launch", res.State)
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("stdout = %q, want no address before the run is confirmed", h.out.String())
+	}
+	entries, readErr := os.ReadDir(h.storeDir)
+	if readErr != nil || len(entries) == 0 {
+		t.Fatalf("store directory entries = %v (err %v), want the kept record", entries, readErr)
+	}
+	again := h.mustRun()
+	if again.State != StateStarting && again.State != StateUnknown {
+		t.Errorf("next call state = %v, want starting or unknown", again.State)
+	}
+	if got := len(h.calls()); got != 1 {
+		t.Errorf("herdr-core calls = %d, want 1: a terminal may exist, so nothing launches again", got)
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("stdout = %q, want still no address", h.out.String())
+	}
+}
+
+func TestRemoteHerdrConfirmFailureAfterTheTerminalExistsWrapsErrWindowSpawnedAndKeepsTheRecord(t *testing.T) {
+	// herdr-core succeeds and prints a valid receipt, but leaves the reserved
+	// record group- and other-writable, which the store refuses to read: Confirm
+	// fails after the terminal exists.
+	h := newHerdrWorldScript(t, "chmod 666 \"$RC_STORE_DIR\"/*.json\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n")
+	t.Setenv("RC_STORE_DIR", h.storeDir)
+
+	_, err := h.run(nil)
+
+	if !errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want ErrWindowSpawned: the terminal exists", err)
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("stdout = %q, want no address: it is printed only after Confirm succeeds", h.out.String())
+	}
+	entries, readErr := os.ReadDir(h.storeDir)
+	if readErr != nil || !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.HasSuffix(e.Name(), ".json") }) {
+		t.Fatalf("store directory entries = %v (err %v), want the kept record", entries, readErr)
+	}
+	again := h.mustRun()
+	if again.State != StateStarting && again.State != StateUnknown {
+		t.Errorf("next call state = %v, want starting or unknown, never a second launch", again.State)
+	}
+	if got := len(h.calls()); got != 1 {
+		t.Errorf("herdr-core calls = %d, want 1: a terminal exists, so nothing launches again", got)
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("stdout = %q, want still no address", h.out.String())
+	}
+}
+
+func TestRemoteHerdrTimeoutKeepsTheReservation(t *testing.T) {
+	old := herdrLaunchTimeout
+	herdrLaunchTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { herdrLaunchTimeout = old })
+	h := newHerdrWorldScript(t, "exec sleep 30\n")
+
+	requireHerdrUnknownStatusKeepsTheRecord(t, h)
+}
+
+func TestRemoteHerdrWaitDelayKeepsTheReservation(t *testing.T) {
+	old := herdrLaunchWaitDelay
+	herdrLaunchWaitDelay = 200 * time.Millisecond
+	t.Cleanup(func() { herdrLaunchWaitDelay = old })
+	// A valid receipt and a clean exit, but a background child keeps stdout open
+	// past the WaitDelay: the receipt cannot be trusted as complete.
+	h := newHerdrWorldScript(t, "sleep 3 &\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n")
+
+	requireHerdrUnknownStatusKeepsTheRecord(t, h)
+}
+
+func TestRemoteHerdrInvalidReceiptKeepsTheReservation(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"not valid"}`, 0)
+
+	_, err := h.run(nil)
+
+	if err == nil {
+		t.Fatal("RunResult err = nil, want an invalid-receipt failure")
+	}
+	res := h.mustRun()
+	requireState(t, res, StateStarting)
+	if got := len(h.calls()); got != 1 {
+		t.Errorf("herdr-core calls = %d, want 1: a terminal may exist, so the record is kept", got)
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("stdout = %q, want no address for a launch that was never confirmed", h.out.String())
+	}
+}

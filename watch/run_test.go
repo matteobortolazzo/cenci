@@ -2,16 +2,23 @@ package main_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 )
 
 // writeRunConfig writes a `cenci run --config` file and returns its path.
@@ -659,25 +666,31 @@ func remoteControlRepo(t *testing.T, name, origin string) string {
 }
 
 // remoteControlSpawn runs a real (non-dry-run) `cenci run <args> --dir <repo>`
-// against the fake tmux, with CENCI_ATTENDED and HC_TERMINAL_ID explicitly empty
-// (openTestEnv inherits os.Environ()), and returns stdout, stderr, the exit code
+// against a fresh refineWorld's fakes (its own XDG_STATE_HOME, no ambient TMUX,
+// CENCI_ATTENDED or HC_TERMINAL_ID), and returns stdout, stderr, the exit code
 // and the recorded tmux calls.
 func remoteControlSpawn(t *testing.T, repo string, extraEnv []string, args ...string) (stdout, stderr string, code int, calls [][]string) {
 	t.Helper()
-	root := t.TempDir()
-	binDir, ctlDir := filepath.Join(root, "bin"), filepath.Join(root, "ctl")
-	for _, d := range []string{binDir, ctlDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			t.Fatal(err)
-		}
+	w := newRefineWorld(t, "tmux")
+	res := execCenci(t, append(slices.Clone(w.env), extraEnv...), append(append([]string{"run"}, args...), "--dir", repo)...)
+	return res.stdout, res.stderr, res.code, adapterLaunchCalls(t, w.tmuxLog)
+}
+
+// isolateRemoteControlDryRun keeps a dry run's child from reading the developer's
+// real refine-run state directory or tmux pane (watch/docs/test-isolation.md). A
+// dry run never touches the store; the pin is what proves a regression would not
+// reach the real one.
+func isolateRemoteControlDryRun(t *testing.T) {
+	t.Helper()
+	state := t.TempDir()
+	if err := os.Chmod(state, 0o700); err != nil {
+		t.Fatal(err)
 	}
-	tmuxLog := filepath.Join(root, "tmux.log")
-	writeCIRepairFakeTmux(t, binDir, ctlDir, tmuxLog)
-	env, _, _ := openTestEnv(t, binDir, writeAssetFixture(t))
-	env = append(env, "CENCI_ATTENDED=", "HC_TERMINAL_ID=")
-	env = append(env, extraEnv...)
-	stdout, stderr, code = runBabysitCLI(t, env, append(append([]string{"run"}, args...), "--dir", repo)...)
-	return stdout, stderr, code, adapterLaunchCalls(t, tmuxLog)
+	t.Setenv("XDG_STATE_HOME", state)
+	t.Setenv("TMUX", "/tmp/tmux-1000/cenci,12345,0")
+	t.Setenv("TMUX_PANE", "%7")
+	t.Setenv("CENCI_ATTENDED", "")
+	t.Setenv("HC_TERMINAL_ID", "")
 }
 
 // remoteControlTmuxArgv resolves `cenci run refine 42 --remote-control --dir
@@ -700,8 +713,7 @@ func remoteControlTmuxArgv(t *testing.T, repo, cfg string) []string {
 // AC1: the dry-run prints the sandbox launch with the named element before the
 // prompt, the `remote-control:` line, and no URL anywhere.
 func TestRunRemoteControlDryRunPrintsNamedLaunch(t *testing.T) {
-	t.Setenv("CENCI_ATTENDED", "")
-	t.Setenv("HC_TERMINAL_ID", "")
+	isolateRemoteControlDryRun(t)
 	repo := remoteControlRepo(t, "repo", remoteControlOrigin)
 	noCfg := filepath.Join(t.TempDir(), "none.json")
 
@@ -729,37 +741,48 @@ func TestRunRemoteControlDryRunPrintsNamedLaunch(t *testing.T) {
 
 // AC2 and the spaced-directory edge: exactly one new-window named 42-refine
 // runs the sandbox argv after a quoted `cd`, with no attended pin, and the
-// requested note lands on stderr only.
+// requested note lands on stderr only. #1659: the call is the id-returning
+// `new-window -P -F` form and carries the run's launch ID as an assignment after
+// the `cd` prefix (so it reaches `cenci open`, not the `cd`); that ID is the one
+// the record store keeps.
 func TestRunRemoteControlSpawnsOneNamedWindow(t *testing.T) {
-	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("my repo", "acme/widgets")
 
-	stdout, stderr, code, calls := remoteControlSpawn(t, repo, nil, "refine", "42", "--remote-control", "--session", "work")
+	res := w.refine(repo, "42")
 
-	if code != 0 {
-		t.Fatalf("exit = %d, stdout %q, stderr %q", code, stdout, stderr)
+	if res.code != 0 {
+		t.Fatalf("exit = %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
 	}
-	var newWindows [][]string
-	for _, c := range calls {
-		if c = withoutTmuxSocket(c); len(c) > 0 && c[0] == "new-window" {
-			newWindows = append(newWindows, c)
-		}
+	newWindows := w.newWindowCalls()
+	if len(newWindows) != 1 {
+		t.Fatalf("new-window calls = %q, want exactly one", newWindows)
 	}
-	wantCmd := "cd '" + repo + "' && cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'"
-	want := []string{"new-window", "-d", "-t", "=work:", "-n", "42-refine", wantCmd}
-	if len(newWindows) != 1 || !slices.Equal(newWindows[0], want) {
-		t.Fatalf("new-window calls = %q, want exactly %q", newWindows, want)
+	wantHead := []string{"new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=work:", "-n", "42-refine"}
+	call := newWindows[0]
+	if len(call) != len(wantHead)+1 || !slices.Equal(call[:len(wantHead)], wantHead) {
+		t.Fatalf("new-window call = %q, want %q then the command", call, wantHead)
 	}
-	if strings.Contains(strings.Join(newWindows[0], " "), "CENCI_ATTENDED") {
-		t.Errorf("the launch pins CENCI_ATTENDED: %q", newWindows[0])
+	wantCmd := regexp.MustCompile("^" + regexp.QuoteMeta("cd '"+repo+"' && CENCI_RUN_LAUNCH_ID=") + "([0-9a-f]{32})" +
+		regexp.QuoteMeta(" cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'") + "$")
+	m := wantCmd.FindStringSubmatch(call[len(wantHead)])
+	if m == nil {
+		t.Fatalf("new-window command = %q, want the quoted cd, the launch-ID assignment, then the sandbox argv", call[len(wantHead)])
 	}
-	if stdout != "" {
-		t.Errorf("stdout = %q, want nothing", stdout)
+	if !strings.Contains(w.recordsText(), m[1]) {
+		t.Errorf("the launch ID %s the window carries is not in the refine-run record", m[1])
 	}
-	if stderr != remoteControlNote+"\n" {
-		t.Errorf("stderr = %q, want the requested note %q", stderr, remoteControlNote)
+	if strings.Contains(strings.Join(call, " "), "CENCI_ATTENDED") {
+		t.Errorf("the launch pins CENCI_ATTENDED: %q", call)
 	}
-	if strings.Contains(stdout+stderr, "http") {
-		t.Errorf("output leaks a URL: %q %q", stdout, stderr)
+	if res.stdout != "" {
+		t.Errorf("stdout = %q, want nothing", res.stdout)
+	}
+	if res.stderr != remoteControlNote+"\n" {
+		t.Errorf("stderr = %q, want the requested note %q", res.stderr, remoteControlNote)
+	}
+	if strings.Contains(res.stdout+res.stderr, "http") {
+		t.Errorf("output leaks a URL: %q %q", res.stdout, res.stderr)
 	}
 }
 
@@ -816,8 +839,7 @@ func TestRunRemoteControlNeedsAGitHubOrigin(t *testing.T) {
 				t.Errorf("launch = exit %d, stdout %q, stderr %q, tmux calls %q", code, stdout, stderr, calls)
 			}
 
-			t.Setenv("CENCI_ATTENDED", "")
-			t.Setenv("HC_TERMINAL_ID", "")
+			isolateRemoteControlDryRun(t)
 			stdout, stderr, code = runDryRun(t, "refine", "42", "--remote-control", "--session", "demo", "--dir", repo,
 				"--config", filepath.Join(t.TempDir(), "none.json"))
 			if code != 1 || stderr != want || stdout != "" {
@@ -842,5 +864,1267 @@ func TestRunWithoutRemoteControlKeepsThePlainLaunch(t *testing.T) {
 	})
 	if !found {
 		t.Errorf("tmux calls = %q, want a new-window running %q", calls, wantCmd)
+	}
+}
+
+// --- #1659: reopen an existing refine run from `cenci run --remote-control` ---
+
+const (
+	// refineSocket is the tmux server openTestEnv's $TMUX names; refineSession is
+	// the session every tmux call of these tests targets.
+	refineSocket    = "/tmp/tmux-1000/cenci"
+	refineSession   = "work"
+	refineURLScheme = "https://"
+)
+
+// The fakes keep their state in files named in the script, never in the
+// environment: `tmux -S` runs with a minimal environment (watch/docs/test-isolation.md).
+// A tmux window or Herdr terminal remembers the launch ID the real command line
+// handed `cenci open` (CENCI_RUN_LAUNCH_ID=<id>), which is what the record store
+// probes through list-panes (@cenci-launch-id) or the container (procs/<id>).
+// Control files in ctl/ steer them: hold-launch (block the create call until it is
+// removed), delay-agent (the agent has not started), tmux-down, core-down,
+// probe-fails, fail-<option>, bad-receipt, issue-state.
+const refineFakeTmux = `#!/bin/sh
+printf '%s\000' "$#" "$@" >> @LOG@
+if [ "$1" = -S ]; then shift 2; fi
+S=@FAKE@; C=@CTL@
+case "$1" in
+has-session) exit 0 ;;
+display-message) echo 0; exit 0 ;;
+new-window)
+  shift; print=; name=; session=
+  while [ "$#" -gt 1 ]; do
+    case "$1" in
+      -P) print=1; shift ;;
+      -F) shift 2 ;;
+      -t) session=$2; shift 2 ;;
+      -n) name=$2; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  cmd=$1
+  : > "$C/launch-entered"
+  while [ -e "$C/hold-launch" ]; do sleep 0.02; done
+  n=1; while ! mkdir "$S/win.$n" 2>/dev/null; do n=$((n+1)); done
+  id=
+  case "$cmd" in *CENCI_RUN_LAUNCH_ID=*) rest=${cmd#*CENCI_RUN_LAUNCH_ID=}; id=${rest%% *} ;; esac
+  session=${session#=}; session=${session%:}
+  printf '%s' "$name" > "$S/win.$n/name"
+  printf '%s' "$id" > "$S/win.$n/launch"
+  printf '%s' "$session" > "$S/win.$n/session"
+  if [ -n "$id" ] && [ ! -e "$C/delay-agent" ]; then printf '%s\t77\n' "$((4000+n))" > "$S/procs/$id"; fi
+  if [ -n "$print" ]; then echo "@$n %$n"; fi
+  exit 0 ;;
+list-panes)
+  if [ -e "$C/tmux-down" ]; then echo 'protocol version mismatch (client 8, server 7)' >&2; exit 1; fi
+  if [ "$2" = -a ]; then
+    for d in "$S"/win.*; do
+      [ -d "$d" ] || continue
+      [ -e "$d/gone" ] && continue
+      n=${d##*.}
+      printf '%s\t%s\t%s\t0\tsh\t\t%%%s\t1\t%s\n' "$(cat "$d/session")" "$n" "$(cat "$d/name")" "$n" "$((4000+n))"
+    done
+    exit 0
+  fi
+  d="$S/win.${3#@}"
+  if [ ! -d "$d" ] || [ -e "$d/gone" ]; then echo "can't find window: $3" >&2; exit 1; fi
+  n=${d##*.}
+  case "$5" in
+    *pane_dead*) printf '%%%s\t%s\t0\n' "$n" "$((4000+n))" ;;
+    *) printf '%%%s\t%s\t%s\t\t\n' "$n" "$((4000+n))" "$(cat "$d/launch")" ;;
+  esac
+  exit 0 ;;
+set-window-option)
+  if [ -e "$C/fail-$4" ]; then echo "fake tmux: refused $4" >&2; exit 1; fi
+  exit 0 ;;
+esac
+exit 0
+`
+
+// refineFakeRuntime is docker and podman: `ps` lists the running containers
+// (ctl/containers) and the launch-ID probe prints the process a launch carries
+// (procs/<id>), so a test decides whether the agent is running.
+const refineFakeRuntime = `#!/bin/sh
+S=@FAKE@; C=@CTL@
+case "$1" in
+ps)
+  if [ -e "$C/runtime-down" ]; then echo 'Cannot connect to the container daemon' >&2; exit 1; fi
+  cat "$C/containers" 2>/dev/null
+  exit 0 ;;
+exec)
+  if [ -e "$C/probe-fails" ]; then echo 'Error response from daemon: No such container' >&2; exit 1; fi
+  if [ -f "$S/procs/$9" ]; then cat "$S/procs/$9"; fi
+  exit 0 ;;
+esac
+exit 0
+`
+
+// refineFakeGh answers the ReadOutcomes query for issue 42 with ctl/issue-state
+// (OPEN or CLOSED) and fails when there is none.
+const refineFakeGh = `#!/bin/sh
+printf '%s\000' "$#" "$@" >> @LOG@
+st=$(cat @CTL@/issue-state 2>/dev/null) || { echo 'gh: not authenticated' >&2; exit 1; }
+printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__typename":"Issue","state":"%s","timelineItems":{"nodes":[]},"closedByPullRequestsReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}\n' "$st"
+`
+
+// refineFakeHerdrCore is herdr-core: `run` creates a terminal that remembers its
+// --name and the launch-ID positional of the launcher script, `get` resolves an
+// address or a terminal name (Present, Absent as exit 3, Unreachable as exit 9).
+const refineFakeHerdrCore = `#!/bin/sh
+printf '%s\000' "$#" "$@" >> @LOG@
+S=@FAKE@; C=@CTL@
+case "$1" in
+get)
+  if [ -e "$C/core-down" ]; then echo 'core server unavailable' >&2; exit 9; fi
+  case "$2" in
+    t*)
+      d="$S/term.${2#t}"
+      if [ -d "$d" ] && [ ! -e "$d/gone" ]; then printf '{"address":"%s"}\n' "$2"; exit 0; fi
+      exit 3 ;;
+    *)
+      for d in "$S"/term.*; do
+        [ -d "$d" ] || continue
+        [ -e "$d/gone" ] && continue
+        if [ "$(cat "$d/name")" = "$2" ]; then printf '{"address":"t%s"}\n' "${d##*.}"; exit 0; fi
+      done
+      exit 3 ;;
+  esac ;;
+--json)
+  name=; launch=; st=0
+  for a in "$@"; do
+    case $st in
+      0) case "$a" in --name) st=1 ;; cenci-run) st=3 ;; esac ;;
+      1) name=$a; st=0 ;;
+      3) st=4 ;;
+      4) st=5 ;;
+      5) launch=$a; st=9 ;;
+    esac
+  done
+  : > "$C/launch-entered"
+  while [ -e "$C/hold-launch" ]; do sleep 0.02; done
+  n=1; while ! mkdir "$S/term.$n" 2>/dev/null; do n=$((n+1)); done
+  printf '%s' "$name" > "$S/term.$n/name"
+  printf '%s' "$launch" > "$S/term.$n/launch"
+  if [ -n "$name" ] && [ ! -e "$C/delay-agent" ]; then printf '%s\t77\n' "$((5000+n))" > "$S/procs/$launch"; fi
+  if [ -e "$C/bad-receipt" ]; then echo 'no-json'; exit 0; fi
+  printf '{"address":"t%s","state":"live"}\n' "$n"
+  exit 0 ;;
+esac
+exit 0
+`
+
+// refineWorld is one test's isolated fake host: a fake tmux, herdr-core, container
+// runtime and gh on PATH, a live events socket (so no daemon is spawned) and a
+// private XDG_STATE_HOME the refine-run records land in.
+type refineWorld struct {
+	t                       *testing.T
+	backend                 string // "tmux" or "herdr"
+	binDir, ctlDir, fakeDir string
+	stateHome, socketDir    string
+	home                    string
+	env                     []string
+	tmuxLog, coreLog, ghLog string
+	cenciBin                string // the fake `cenci` a Herdr launch resolves
+	containers              []string
+}
+
+func newRefineWorld(t *testing.T, backend string) *refineWorld {
+	t.Helper()
+	root := t.TempDir()
+	w := &refineWorld{
+		t: t, backend: backend,
+		binDir: filepath.Join(root, "bin"), ctlDir: filepath.Join(root, "ctl"), fakeDir: filepath.Join(root, "fake"),
+		stateHome: filepath.Join(root, "state"),
+		tmuxLog:   filepath.Join(root, "tmux.log"), coreLog: filepath.Join(root, "core.log"), ghLog: filepath.Join(root, "gh.log"),
+	}
+	for _, d := range []string{w.binDir, w.ctlDir, filepath.Join(w.fakeDir, "procs")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(w.stateHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	w.install("tmux", refineFakeTmux, w.tmuxLog)
+	w.install("herdr-core", refineFakeHerdrCore, w.coreLog)
+	w.install("gh", refineFakeGh, w.ghLog)
+	w.install("docker", refineFakeRuntime, "")
+	w.install("podman", refineFakeRuntime, "")
+	if backend == "herdr" {
+		w.cenciBin = filepath.Join(w.binDir, "cenci")
+		exectest.WriteExecutable(t, w.cenciBin, "#!/bin/sh\nexit 0\n")
+	}
+	env, home, socketDir := openTestEnv(t, w.binDir, writeAssetFixture(t))
+	w.home, w.socketDir = home, socketDir
+	// Nothing ambient reaches the child: its own state directory, no inherited
+	// pane, attended pin, Herdr terminal or gh credential.
+	w.env = append(env,
+		"XDG_STATE_HOME="+w.stateHome,
+		"CENCI_ATTENDED=", "CENCI_ATTENDED_ORIGIN=", "HC_TERMINAL_ID=", "HC_TERMINAL_SOCKET=",
+		"GH_TOKEN=", "GITHUB_TOKEN=", "GH_ENTERPRISE_TOKEN=", "GITHUB_ENTERPRISE_TOKEN=", "GH_HOST=",
+		"GH_CONFIG_DIR="+filepath.Join(home, "gh"),
+	)
+	if backend == "herdr" {
+		w.env = append(w.env, "TMUX=", "TMUX_PANE=")
+	}
+	return w
+}
+
+func (w *refineWorld) install(name, script, log string) {
+	w.t.Helper()
+	body := strings.NewReplacer("@FAKE@", exectest.ShellQuote(w.fakeDir), "@CTL@", exectest.ShellQuote(w.ctlDir), "@LOG@", exectest.ShellQuote(log)).Replace(script)
+	exectest.WriteExecutable(w.t, filepath.Join(w.binDir, name), body)
+}
+
+// repo creates a git checkout named name whose origin is github.com/<ownerRepo>
+// and lists its sandbox container as running.
+func (w *refineWorld) repo(name, ownerRepo string) string {
+	w.t.Helper()
+	dir := remoteControlRepo(w.t, name, "https://github.com/"+ownerRepo+".git")
+	w.containers = append(w.containers, launcher.ComputeScope("claude", "", dir, w.home).ContainerName)
+	w.writeCtl("containers", strings.Join(w.containers, "\n")+"\n")
+	return dir
+}
+
+func (w *refineWorld) writeCtl(name, content string) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.ctlDir, name), []byte(content), 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *refineWorld) ctl(name string) { w.t.Helper(); w.writeCtl(name, "") }
+
+func (w *refineWorld) clearCtl(name string) {
+	w.t.Helper()
+	if err := os.Remove(filepath.Join(w.ctlDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		w.t.Fatal(err)
+	}
+}
+
+// setIssueState is what the fake gh reports the ticket as: OPEN or CLOSED.
+func (w *refineWorld) setIssueState(state string) { w.t.Helper(); w.writeCtl("issue-state", state) }
+
+// cenciRun is one finished `cenci` process.
+type cenciRun struct {
+	stdout, stderr string
+	code           int
+}
+
+// execCenci runs the built binary with env. It never calls t.Fatal, so
+// goroutines may use it.
+func execCenci(t *testing.T, env []string, args ...string) cenciRun {
+	t.Helper()
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = env
+	var out, errBuf bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &errBuf
+	res := cenciRun{}
+	var exitErr *exec.ExitError
+	switch err := cmd.Run(); {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		res.code = exitErr.ExitCode()
+	default:
+		t.Errorf("running cenci %v: %v", args, err)
+		res.code = -1
+	}
+	res.stdout, res.stderr = out.String(), errBuf.String()
+	return res
+}
+
+// refineArgs is `cenci run refine <issue> --remote-control --dir <repo>` aimed at
+// the world's backend, plus extra flags.
+func (w *refineWorld) refineArgs(repo, issue string, extra ...string) []string {
+	args := []string{"run", "refine", issue, "--remote-control", "--dir", repo}
+	if w.backend == "herdr" {
+		args = append(args, "--backend", "herdr")
+	} else {
+		args = append(args, "--session", refineSession)
+	}
+	return append(args, extra...)
+}
+
+// refine runs one Remote Control call and checks that no URL leaked (P6).
+func (w *refineWorld) refine(repo, issue string, extra ...string) cenciRun {
+	w.t.Helper()
+	res := execCenci(w.t, w.env, w.refineArgs(repo, issue, extra...)...)
+	w.requireNoURL(res)
+	return res
+}
+
+// refineJSON is refine --json with the one-object result decoded and shape-checked.
+func (w *refineWorld) refineJSON(repo, issue string, extra ...string) (refineResult, cenciRun) {
+	w.t.Helper()
+	res := w.refine(repo, issue, append([]string{"--json"}, extra...)...)
+	return decodeRefineResult(w.t, res), res
+}
+
+type refineTerminal struct {
+	Backend  string `json:"backend"`
+	Name     string `json:"name"`
+	Socket   string `json:"socket"`
+	Session  string `json:"session"`
+	WindowID string `json:"windowId"`
+	PaneID   string `json:"paneId"`
+	Address  string `json:"address"`
+}
+
+type refineResult struct {
+	State         string         `json:"state"`
+	Previous      string         `json:"previous"`
+	Runner        string         `json:"runner"`
+	Repo          string         `json:"repo"`
+	Issue         int            `json:"issue"`
+	Workflow      string         `json:"workflow"`
+	SessionName   string         `json:"sessionName"`
+	Terminal      refineTerminal `json:"terminal"`
+	TicketState   *string        `json:"ticketState"`
+	Reopen        *string        `json:"reopen"`
+	Recovery      *string        `json:"recovery"`
+	NativeURL     *string        `json:"nativeUrl"`
+	NativeURLNote string         `json:"nativeUrlNote"`
+	LaunchID      string         `json:"launchId"`
+}
+
+var (
+	refineTopKeys      = []string{"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal", "ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId"}
+	refineTerminalKeys = []string{"backend", "name", "socket", "session", "windowId", "paneId", "address"}
+	launchIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// decodeRefineResult asserts P1's shape: stdout is exactly one JSON object on one
+// line, with exactly the fixed top-level keys and the fixed seven-key terminal,
+// and nativeUrl null.
+func decodeRefineResult(t *testing.T, run cenciRun) refineResult {
+	t.Helper()
+	if strings.Count(run.stdout, "\n") != 1 || !strings.HasSuffix(run.stdout, "\n") {
+		t.Fatalf("stdout = %q, want exactly one JSON line\nstderr: %q", run.stdout, run.stderr)
+	}
+	keysOf := func(raw []byte) (map[string]json.RawMessage, []string) {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("not a JSON object: %v\n%s", err, raw)
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		return m, keys
+	}
+	top, gotTop := keysOf([]byte(run.stdout))
+	if want := slices.Sorted(slices.Values(refineTopKeys)); !slices.Equal(gotTop, want) {
+		t.Fatalf("top-level keys = %q, want exactly %q", gotTop, want)
+	}
+	_, gotTerm := keysOf(top["terminal"])
+	if want := slices.Sorted(slices.Values(refineTerminalKeys)); !slices.Equal(gotTerm, want) {
+		t.Fatalf("terminal keys = %q, want exactly %q", gotTerm, want)
+	}
+	if string(top["nativeUrl"]) != "null" {
+		t.Errorf("nativeUrl = %s, want null", top["nativeUrl"])
+	}
+	var res refineResult
+	if err := json.Unmarshal([]byte(run.stdout), &res); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.NativeURLNote, "in-app name") || !strings.Contains(res.NativeURLNote, "terminal handle") {
+		t.Errorf("nativeUrlNote = %q, want the in-app name and terminal handle statement", res.NativeURLNote)
+	}
+	return res
+}
+
+// requireNoURL is P6: no https:// URL in stdout, stderr or any record file.
+func (w *refineWorld) requireNoURL(run cenciRun) {
+	w.t.Helper()
+	for what, text := range map[string]string{"stdout": run.stdout, "stderr": run.stderr, "a record file": w.recordsText()} {
+		if strings.Contains(text, refineURLScheme) {
+			w.t.Errorf("%s carries a URL: %q", what, text)
+		}
+	}
+}
+
+func (w *refineWorld) recordDir() string { return filepath.Join(w.stateHome, "cenci", "refine-runs") }
+
+// records are the record files the store holds.
+func (w *refineWorld) records() []string {
+	w.t.Helper()
+	entries, err := os.ReadDir(w.recordDir())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			names = append(names, e.Name())
+		}
+	}
+	return names
+}
+
+// recordsText is every record file's content, in name order.
+func (w *refineWorld) recordsText() string {
+	w.t.Helper()
+	var b strings.Builder
+	for _, name := range w.records() {
+		data, err := os.ReadFile(filepath.Join(w.recordDir(), name))
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		b.WriteString(name + "\n" + string(data))
+	}
+	return b.String()
+}
+
+// backendCalls is every call the fake backend (tmux or herdr-core) received, in
+// order, without tmux's leading -S pair.
+func (w *refineWorld) backendCalls() [][]string {
+	w.t.Helper()
+	log := w.tmuxLog
+	if w.backend == "herdr" {
+		log = w.coreLog
+	}
+	var calls [][]string
+	for _, c := range adapterLaunchCalls(w.t, log) {
+		calls = append(calls, withoutTmuxSocket(c))
+	}
+	return calls
+}
+
+// launches counts the calls that create a terminal: tmux new-window, or
+// herdr-core run.
+func (w *refineWorld) launches() int {
+	w.t.Helper()
+	n := 0
+	for _, c := range w.backendCalls() {
+		switch {
+		case w.backend == "tmux" && len(c) > 0 && c[0] == "new-window":
+			n++
+		case w.backend == "herdr" && len(c) > 1 && c[0] == "--json" && c[1] == "run":
+			n++
+		}
+	}
+	return n
+}
+
+// newWindowCalls are the recorded tmux new-window calls.
+func (w *refineWorld) newWindowCalls() [][]string {
+	w.t.Helper()
+	var out [][]string
+	for _, c := range adapterLaunchCalls(w.t, w.tmuxLog) {
+		if c = withoutTmuxSocket(c); len(c) > 0 && c[0] == "new-window" {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// requireReadOnlySince asserts every backend call after the first `before` was a
+// read (tmux display-message or list-panes, herdr-core get).
+func (w *refineWorld) requireReadOnlySince(before int) {
+	w.t.Helper()
+	reads := map[string][]string{"tmux": {"display-message", "list-panes"}, "herdr": {"get"}}[w.backend]
+	for _, c := range w.backendCalls()[before:] {
+		if len(c) == 0 || !slices.Contains(reads, c[0]) {
+			w.t.Errorf("a repeat call made the write call %q", c)
+		}
+	}
+}
+
+// refineHandle is the terminal a launch ID is actually carried by.
+type refineHandle struct{ windowID, paneID, address string }
+
+// carriers lists the live tmux panes or Herdr terminals whose recorded launch ID
+// is launchID, as the fakes kept it from the command the binary issued.
+func (w *refineWorld) carriers(launchID string) []refineHandle {
+	w.t.Helper()
+	prefix := "win."
+	if w.backend == "herdr" {
+		prefix = "term."
+	}
+	entries, err := os.ReadDir(w.fakeDir)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var out []refineHandle
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		dir := filepath.Join(w.fakeDir, e.Name())
+		data, _ := os.ReadFile(filepath.Join(dir, "launch"))
+		if _, err := os.Stat(filepath.Join(dir, "gone")); err == nil || string(data) != launchID {
+			continue
+		}
+		n := strings.TrimPrefix(e.Name(), prefix)
+		if w.backend == "herdr" {
+			out = append(out, refineHandle{address: "t" + n})
+		} else {
+			out = append(out, refineHandle{windowID: "@" + n, paneID: "%" + n})
+		}
+	}
+	return out
+}
+
+// requireHandleCarriesLaunchID is P26: the terminal handle a result returns is the
+// pane (tmux) or address (Herdr) that actually carries the result's launch ID.
+func (w *refineWorld) requireHandleCarriesLaunchID(res refineResult) {
+	w.t.Helper()
+	if !launchIDPattern.MatchString(res.LaunchID) {
+		w.t.Fatalf("launchId = %q, want 32 lowercase hex", res.LaunchID)
+	}
+	got := w.carriers(res.LaunchID)
+	if len(got) != 1 {
+		w.t.Fatalf("terminals carrying launch ID %s = %v, want exactly one", res.LaunchID, got)
+	}
+	want := refineHandle{res.Terminal.WindowID, res.Terminal.PaneID, res.Terminal.Address}
+	if got[0] != want {
+		w.t.Errorf("terminal handle = %+v, want the one carrying the launch ID: %+v", want, got[0])
+	}
+}
+
+// wantReopen is the `reopen` line of a result whose terminal is known.
+func (w *refineWorld) wantReopen(res refineResult) string {
+	line := fmt.Sprintf("open %q in the Claude app, or attach the terminal: ", res.SessionName)
+	if w.backend == "herdr" {
+		return line + "herdr-core attach " + res.Terminal.Address
+	}
+	return line + "tmux -S " + res.Terminal.Socket + " attach -t =" + res.Terminal.Session + ":" + res.Terminal.WindowID
+}
+
+// pendingTerminal is the handle a call knows before the terminal has an id.
+func (w *refineWorld) pendingTerminal(issue string) refineTerminal {
+	if w.backend == "herdr" {
+		return refineTerminal{Backend: "herdr", Name: issue + "-refine"}
+	}
+	return refineTerminal{Backend: "tmux", Name: issue + "-refine", Socket: refineSocket, Session: refineSession}
+}
+
+func (w *refineWorld) terminalDir(res refineResult) string {
+	w.t.Helper()
+	if w.backend == "herdr" {
+		return filepath.Join(w.fakeDir, "term."+strings.TrimPrefix(res.Terminal.Address, "t"))
+	}
+	return filepath.Join(w.fakeDir, "win."+strings.TrimPrefix(res.Terminal.WindowID, "@"))
+}
+
+func (w *refineWorld) processFile(launchID string) string {
+	return filepath.Join(w.fakeDir, "procs", launchID)
+}
+
+// startAgent is the agent process starting in the container: it now carries the ID.
+func (w *refineWorld) startAgent(launchID string) {
+	w.t.Helper()
+	if err := os.WriteFile(w.processFile(launchID), []byte("4999\t77\n"), 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// agentExits removes the process that carries the launch ID.
+func (w *refineWorld) agentExits(launchID string) {
+	w.t.Helper()
+	if err := os.Remove(w.processFile(launchID)); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *refineWorld) processCarries(launchID string) bool {
+	_, err := os.Stat(w.processFile(launchID))
+	return err == nil
+}
+
+// finish ends the run: its agent exits and its window or terminal is gone.
+func (w *refineWorld) finish(res refineResult) {
+	w.t.Helper()
+	w.agentExits(res.LaunchID)
+	if err := os.WriteFile(filepath.Join(w.terminalDir(res), "gone"), nil, 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// backendDown makes the backend unreadable: tmux list-panes fails, or Herdr Core
+// does not answer.
+func (w *refineWorld) backendDown() {
+	if w.backend == "herdr" {
+		w.ctl("core-down")
+		return
+	}
+	w.ctl("tmux-down")
+}
+
+// disagree makes the terminal and the launch-ID evidence contradict each other: a
+// tmux pane now carries another launch ID while a process still carries the
+// run's; a Herdr address still resolves while no process carries the ID.
+func (w *refineWorld) disagree(res refineResult) {
+	w.t.Helper()
+	if w.backend == "herdr" {
+		w.agentExits(res.LaunchID)
+		return
+	}
+	w.setPaneLaunchID(res, strings.Repeat("a", 32))
+}
+
+// setPaneLaunchID is a tmux pane that now carries another launch ID (a reused pane).
+func (w *refineWorld) setPaneLaunchID(res refineResult, id string) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.terminalDir(res), "launch"), []byte(id), 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// restartDaemon replaces the listener on the events socket, as a restarted daemon
+// would: the new one is a different listener on the same socket directory.
+func (w *refineWorld) restartDaemon() {
+	w.t.Helper()
+	sock := filepath.Join(w.socketDir, "cenci-events.sock")
+	if err := os.Remove(sock); err != nil {
+		w.t.Fatal(err)
+	}
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	w.t.Cleanup(func() { _ = l.Close() })
+}
+
+func requireRefine(t *testing.T, res refineResult, run cenciRun, state string, code int) {
+	t.Helper()
+	if res.State != state || run.code != code {
+		t.Fatalf("state %q, exit %d; want %q, exit %d\nstdout: %s\nstderr: %s", res.State, run.code, state, code, run.stdout, run.stderr)
+	}
+}
+
+// launchRefine makes a launch that must succeed: launched, previous none, with the
+// handle P26 pins.
+func (w *refineWorld) launchRefine(repo, issue string) refineResult {
+	w.t.Helper()
+	res, run := w.refineJSON(repo, issue)
+	requireRefine(w.t, res, run, "launched", 0)
+	if res.Previous != "none" {
+		w.t.Errorf("previous = %q, want none", res.Previous)
+	}
+	w.requireHandleCarriesLaunchID(res)
+	return res
+}
+
+// --- shared scenarios: every one runs on tmux (here) and on Herdr (run_herdr_test.go) ---
+
+// P1, P6, P26: a first call launches, and reports the run in the fixed shape.
+func scenarioLaunchReportsTheRun(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "launched", 0)
+	if res.Previous != "none" || res.Runner != "refine" || res.Repo != "acme/widgets" || res.Issue != 42 ||
+		res.Workflow != "refine" || res.SessionName != "acme/widgets #42" {
+		t.Errorf("identity = %+v", res)
+	}
+	if res.TicketState != nil || res.Recovery != nil {
+		t.Errorf("ticketState %v and recovery %v, want both null for a first launch", res.TicketState, res.Recovery)
+	}
+	if res.Reopen == nil || *res.Reopen != w.wantReopen(res) {
+		t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(res))
+	}
+	if res.Terminal.Backend != backend || res.Terminal.Name != "42-refine" {
+		t.Errorf("terminal = %+v, want backend %s named 42-refine", res.Terminal, backend)
+	}
+	w.requireHandleCarriesLaunchID(res)
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want 1", n)
+	}
+	if n := len(w.records()); n != 1 {
+		t.Errorf("records = %d, want 1", n)
+	}
+}
+
+// P4, P26: a repeat call while the run is active launches nothing and returns the
+// run's name, handle, launch ID and the reopen line; the human form prints them.
+func scenarioRepeatWhileActiveReopens(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+	calls := len(w.backendCalls())
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "active", 0)
+	if res.Previous != "none" || res.Runner != "refine" || res.SessionName != first.SessionName ||
+		res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+		t.Errorf("repeat = %+v, want the first run's name, handle and launch ID %+v", res, first)
+	}
+	if res.Reopen == nil || *res.Reopen != w.wantReopen(first) {
+		t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(first))
+	}
+	if res.Recovery != nil {
+		t.Errorf("recovery = %q, want null", *res.Recovery)
+	}
+	w.requireHandleCarriesLaunchID(res)
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d after a repeat call, want still 1", n)
+	}
+	w.requireReadOnlySince(calls)
+
+	human := w.refine(repo, "42")
+	if want := "active: acme/widgets #42\nreopen: " + w.wantReopen(first) + "\n"; human.code != 0 || human.stdout != want || human.stderr != "" {
+		t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr empty", human.code, human.stdout, human.stderr, want)
+	}
+}
+
+// P3: callers started at the same time for one repository and issue make exactly
+// one tmux new-window or herdr-core run; the rest return starting or active with
+// the launching call's session name and launch ID, and the ticket is never labeled.
+func scenarioConcurrentCallersLaunchOnce(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	const callers = 4
+	runs := make([]cenciRun, callers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range runs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			runs[i] = execCenci(t, w.env, w.refineArgs(repo, "42", "--json")...)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	var launched []refineResult
+	var states []string
+	for _, run := range runs {
+		w.requireNoURL(run)
+		res := decodeRefineResult(t, run)
+		states = append(states, res.State)
+		if run.code != 0 {
+			t.Errorf("a concurrent caller exited %d: %+v", run.code, res)
+		}
+		switch res.State {
+		case "launched":
+			launched = append(launched, res)
+		case "starting", "active":
+		default:
+			t.Errorf("a concurrent caller reported %q, want launched, starting or active", res.State)
+		}
+		if res.SessionName != "acme/widgets #42" {
+			t.Errorf("sessionName = %q", res.SessionName)
+		}
+	}
+	t.Logf("concurrent callers reported %v", states)
+	if len(launched) != 1 {
+		t.Fatalf("%d callers launched, want exactly 1", len(launched))
+	}
+	for _, run := range runs {
+		if res := decodeRefineResult(t, run); res.LaunchID != launched[0].LaunchID {
+			t.Errorf("launchId = %q, want the launching call's %q", res.LaunchID, launched[0].LaunchID)
+		}
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want exactly 1", n)
+	}
+	if n := len(w.records()); n != 1 {
+		t.Errorf("records = %d, want 1", n)
+	}
+	if calls := adapterLaunchCalls(t, w.ghLog); len(calls) != 0 {
+		t.Errorf("gh calls = %q, want none: nothing labels the ticket Working", calls)
+	}
+	w.requireHandleCarriesLaunchID(launched[0])
+	if again, run := w.refineJSON(repo, "42"); again.State != "active" || run.code != 0 || again.Terminal != launched[0].Terminal {
+		t.Errorf("repeat = %+v exit %d, want active on the launching call's handle %+v", again, run.code, launched[0].Terminal)
+	}
+}
+
+// P3 without a race: while the first call is inside the backend's create call, a
+// second call returns starting with the same name and launch ID and creates nothing.
+func scenarioCallerDuringLaunchIsStarting(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	w.ctl("hold-launch")
+	t.Cleanup(func() { w.clearCtl("hold-launch") })
+	done := make(chan cenciRun, 1)
+	go func() { done <- execCenci(t, w.env, w.refineArgs(repo, "42", "--json")...) }()
+	waitForFile(t, filepath.Join(w.ctlDir, "launch-entered"), 15*time.Second)
+
+	second, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, second, run, "starting", 0)
+	if second.SessionName != "acme/widgets #42" || second.Terminal != w.pendingTerminal("42") || !launchIDPattern.MatchString(second.LaunchID) {
+		t.Errorf("starting result = %+v, want the pending handle %+v and a launch ID", second, w.pendingTerminal("42"))
+	}
+	if second.Reopen == nil || !strings.Contains(*second.Reopen, `open "acme/widgets #42" in the Claude app`) {
+		t.Errorf("reopen = %v, want the Claude app session name", second.Reopen)
+	}
+	w.clearCtl("hold-launch")
+	var first refineResult
+	select {
+	case r := <-done:
+		w.requireNoURL(r)
+		first = decodeRefineResult(t, r)
+		requireRefine(t, first, r, "launched", 0)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the launching call never finished")
+	}
+	if first.LaunchID != second.LaunchID {
+		t.Errorf("launch IDs differ: launching %q, waiting %q", first.LaunchID, second.LaunchID)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want exactly 1", n)
+	}
+	if calls := adapterLaunchCalls(t, w.ghLog); len(calls) != 0 {
+		t.Errorf("gh calls = %q, want none: nothing labels the ticket Working", calls)
+	}
+	w.requireHandleCarriesLaunchID(first)
+	if again, run := w.refineJSON(repo, "42"); again.State != "active" || run.code != 0 || again.Terminal != first.Terminal {
+		t.Errorf("repeat = %+v exit %d, want active on %+v", again, run.code, first.Terminal)
+	}
+}
+
+// The human form of a call that arrives while the first launch is still starting
+// prints `starting: <name>` and the reopen line on stdout, exits 0, creates
+// nothing and prints no URL.
+func scenarioCallerDuringLaunchHumanFormIsStarting(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	w.ctl("hold-launch")
+	t.Cleanup(func() { w.clearCtl("hold-launch") })
+	done := make(chan cenciRun, 1)
+	go func() { done <- execCenci(t, w.env, w.refineArgs(repo, "42", "--json")...) }()
+	waitForFile(t, filepath.Join(w.ctlDir, "launch-entered"), 15*time.Second)
+
+	second := w.refine(repo, "42")
+
+	want := "starting: acme/widgets #42\nreopen: open \"acme/widgets #42\" in the Claude app\n"
+	if second.code != 0 || second.stdout != want || second.stderr != "" {
+		t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr empty", second.code, second.stdout, second.stderr, want)
+	}
+	w.clearCtl("hold-launch")
+	select {
+	case r := <-done:
+		w.requireNoURL(r)
+		requireRefine(t, decodeRefineResult(t, r), r, "launched", 0)
+	case <-time.After(30 * time.Second):
+		t.Fatal("the launching call never finished")
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want exactly 1: the starting call created nothing", n)
+	}
+}
+
+// P7: when the evidence cannot be trusted nothing launches, the record is kept
+// and the call is unknown (exit 1) with a recovery line.
+func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
+	for _, tc := range []struct {
+		name    string
+		perturb func(w *refineWorld, first refineResult)
+	}{
+		{"backend unreadable", func(w *refineWorld, _ refineResult) { w.backendDown() }},
+		{"container probe fails", func(w *refineWorld, _ refineResult) { w.ctl("probe-fails") }},
+		{"terminal and launch-ID evidence disagree", func(w *refineWorld, first refineResult) { w.disagree(first) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, backend)
+			repo := w.repo("widgets", "acme/widgets")
+			first := w.launchRefine(repo, "42")
+			recordBefore := w.recordsText()
+			tc.perturb(w, first)
+
+			res, run := w.refineJSON(repo, "42")
+
+			requireRefine(t, res, run, "unknown", 1)
+			if res.Previous != "none" || res.Runner != "refine" || res.LaunchID != first.LaunchID || res.Terminal != first.Terminal {
+				t.Errorf("unknown result = %+v, want the kept record's launch ID and handle %+v", res, first)
+			}
+			if res.Reopen != nil {
+				t.Errorf("reopen = %q, want null for an unknown state", *res.Reopen)
+			}
+			if res.Recovery == nil || !strings.Contains(*res.Recovery, `close the terminal named "42-refine"`) ||
+				!strings.Contains(*res.Recovery, "wait for the backend") || !strings.Contains(*res.Recovery, "run this command again") {
+				t.Errorf("recovery = %v, want: close the named terminal or wait for the backend, then run again", res.Recovery)
+			}
+			if n := w.launches(); n != 1 {
+				t.Errorf("launches = %d, want 1: nothing launches on unknown", n)
+			}
+			if got := w.recordsText(); got != recordBefore {
+				t.Errorf("the record changed:\n%s\nwas:\n%s", got, recordBefore)
+			}
+
+			human := w.refine(repo, "42")
+			if human.code != 1 || human.stdout != "" || !strings.HasPrefix(human.stderr, "cenci run: unknown: ") ||
+				!strings.Contains(human.stderr, "\nrecovery: close the terminal named \"42-refine\"") {
+				t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 1 with the unknown reason and the recovery line on stderr", human.code, human.stdout, human.stderr)
+			}
+			if n := w.launches(); n != 1 {
+				t.Errorf("launches = %d after the human call, want 1", n)
+			}
+		})
+	}
+}
+
+// P9: after the launching `cenci run` exited, and again after the daemon's
+// listener was replaced, a repeat call returns the same name, handle and launch ID.
+func scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+
+	for _, step := range []string{"launcher exited", "daemon restarted"} {
+		if step == "daemon restarted" {
+			w.restartDaemon()
+		}
+		res, run := w.refineJSON(repo, "42")
+		requireRefine(t, res, run, "active", 0)
+		if res.SessionName != first.SessionName || res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+			t.Errorf("after %s: %+v, want the first run's name, handle and launch ID %+v", step, res, first)
+		}
+		w.requireHandleCarriesLaunchID(res)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want 1", n)
+	}
+}
+
+// P8 at the binary: after the run's exit is confirmed a retry deletes the record,
+// re-reads the ticket's open/closed state and launches a fresh run.
+func scenarioRetryAfterConfirmedExitRelaunches(t *testing.T, backend string) {
+	for _, tc := range []struct{ gh, want string }{{"OPEN", "open"}, {"CLOSED", "closed"}} {
+		t.Run(tc.want, func(t *testing.T) {
+			w := newRefineWorld(t, backend)
+			repo := w.repo("widgets", "acme/widgets")
+			first := w.launchRefine(repo, "42")
+			w.finish(first)
+			w.setIssueState(tc.gh)
+
+			res, run := w.refineJSON(repo, "42")
+
+			requireRefine(t, res, run, "launched", 0)
+			if res.Previous != "finished" || res.TicketState == nil || *res.TicketState != tc.want {
+				t.Errorf("previous %q, ticketState %v; want finished and %q", res.Previous, res.TicketState, tc.want)
+			}
+			if res.LaunchID == first.LaunchID {
+				t.Errorf("the retry reused launch ID %s, want a new one", res.LaunchID)
+			}
+			w.requireHandleCarriesLaunchID(res)
+			if n := w.launches(); n != 2 {
+				t.Errorf("launches = %d, want 2", n)
+			}
+			if got := w.recordsText(); strings.Contains(got, first.LaunchID) || !strings.Contains(got, res.LaunchID) {
+				t.Errorf("records:\n%s\nwant only the new launch ID %s", got, res.LaunchID)
+			}
+		})
+	}
+}
+
+// P20 at the binary: a ticket state that cannot be read after a confirmed exit is
+// unknown and nothing launches.
+func scenarioUnreadableTicketStateAfterExitIsUnknown(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+	w.finish(first)
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "unknown", 1)
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want 1: nothing launches while the ticket state is unreadable", n)
+	}
+}
+
+// P11: the same issue number in two repositories launches twice and keeps two
+// records.
+func scenarioSameNumberInTwoRepositories(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	widgets := w.repo("widgets", "acme/widgets")
+	gadgets := w.repo("gadgets", "acme/gadgets")
+
+	a := w.launchRefine(widgets, "42")
+	b := w.launchRefine(gadgets, "42")
+
+	if a.SessionName != "acme/widgets #42" || b.SessionName != "acme/gadgets #42" || a.Repo != "acme/widgets" || b.Repo != "acme/gadgets" {
+		t.Errorf("session names %q and %q, repos %q and %q", a.SessionName, b.SessionName, a.Repo, b.Repo)
+	}
+	if a.LaunchID == b.LaunchID || a.Terminal == b.Terminal {
+		t.Errorf("the two runs share an identity: %+v and %+v", a, b)
+	}
+	if n := w.launches(); n != 2 {
+		t.Errorf("launches = %d, want 2", n)
+	}
+	if n := len(w.records()); n != 2 {
+		t.Errorf("records = %d, want 2", n)
+	}
+	for _, first := range []struct {
+		repo string
+		run  refineResult
+	}{{widgets, a}, {gadgets, b}} {
+		res, run := w.refineJSON(first.repo, "42")
+		requireRefine(t, res, run, "active", 0)
+		if res.Terminal != first.run.Terminal || res.LaunchID != first.run.LaunchID {
+			t.Errorf("repeat = %+v, want its own repository's run %+v", res, first.run)
+		}
+	}
+}
+
+// P12: a different issue in the same repository launches while #42 is active.
+func scenarioDifferentIssueLaunches(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+
+	second := w.launchRefine(repo, "43")
+
+	if second.SessionName != "acme/widgets #43" || second.Issue != 43 || second.Terminal.Name != "43-refine" {
+		t.Errorf("second run = %+v", second)
+	}
+	if second.LaunchID == first.LaunchID || second.Terminal == first.Terminal {
+		t.Errorf("the two issues share an identity: %+v and %+v", first, second)
+	}
+	if n := w.launches(); n != 2 {
+		t.Errorf("launches = %d, want 2", n)
+	}
+	if res, run := w.refineJSON(repo, "42"); res.State != "active" || run.code != 0 || res.Terminal != first.Terminal {
+		t.Errorf("#42 = %+v exit %d, want it still active on %+v", res, run.code, first.Terminal)
+	}
+}
+
+// P24: a phone disconnect or lost Remote Control connection changes nothing cenci
+// can observe: the run's terminal is live and a process carries its launch ID, so
+// a call reports it active, and only reads.
+func scenarioPhoneDisconnectStaysActive(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+	if !w.processCarries(first.LaunchID) {
+		t.Fatal("precondition: a process must carry the launch ID")
+	}
+	calls := len(w.backendCalls())
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "active", 0)
+	if res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+		t.Errorf("after the disconnect: %+v, want the run %+v", res, first)
+	}
+	w.requireReadOnlySince(calls)
+}
+
+func TestRunRemoteControlLaunchReportsTheRun(t *testing.T) { scenarioLaunchReportsTheRun(t, "tmux") }
+func TestRunRemoteControlRepeatWhileActiveReopens(t *testing.T) {
+	scenarioRepeatWhileActiveReopens(t, "tmux")
+}
+func TestRunRemoteControlConcurrentCallersLaunchOnce(t *testing.T) {
+	scenarioConcurrentCallersLaunchOnce(t, "tmux")
+}
+func TestRunRemoteControlCallerDuringLaunchIsStarting(t *testing.T) {
+	scenarioCallerDuringLaunchIsStarting(t, "tmux")
+}
+func TestRunRemoteControlCallerDuringLaunchHumanFormIsStarting(t *testing.T) {
+	scenarioCallerDuringLaunchHumanFormIsStarting(t, "tmux")
+}
+func TestRunRemoteControlUnprovableStateIsUnknown(t *testing.T) {
+	scenarioUnprovableStateIsUnknown(t, "tmux")
+}
+func TestRunRemoteControlRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T) {
+	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "tmux")
+}
+func TestRunRemoteControlRetryAfterConfirmedExitRelaunches(t *testing.T) {
+	scenarioRetryAfterConfirmedExitRelaunches(t, "tmux")
+}
+func TestRunRemoteControlUnreadableTicketStateAfterExitIsUnknown(t *testing.T) {
+	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "tmux")
+}
+func TestRunRemoteControlSameNumberInTwoRepositories(t *testing.T) {
+	scenarioSameNumberInTwoRepositories(t, "tmux")
+}
+func TestRunRemoteControlDifferentIssueLaunches(t *testing.T) {
+	scenarioDifferentIssueLaunches(t, "tmux")
+}
+func TestRunRemoteControlPhoneDisconnectStaysActive(t *testing.T) {
+	scenarioPhoneDisconnectStaysActive(t, "tmux")
+}
+
+// A human-form result that cannot be written to stdout (a full disk) is a failure,
+// not a silent exit 0: exit 1 and one path-free stderr line.
+func TestRunRemoteControlFailedStdoutWriteExitsOne(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("no /dev/full on this host: %v", err)
+	}
+	t.Cleanup(func() { _ = full.Close() })
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+	w.launchRefine(repo, "42")
+	cmd := exec.Command(binaryPath, w.refineArgs(repo, "42")...)
+	cmd.Env = w.env
+	var stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = full, &stderr
+
+	err = cmd.Run()
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("exit = %v, want exit code 1 for an active result that could not be written", err)
+	}
+	if got := stderr.String(); strings.Count(got, "\n") != 1 || !strings.HasPrefix(got, "cenci run: ") || strings.Contains(got, "/dev/") {
+		t.Errorf("stderr = %q, want exactly one path-free `cenci run:` line", got)
+	}
+}
+
+// Delayed registration: the window exists and carries the launch ID but no process
+// does yet, so the run is starting; once the agent starts it is active.
+func TestRunRemoteControlDelayedRegistrationIsStarting(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+	w.ctl("delay-agent")
+	first := w.launchRefine(repo, "42")
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "starting", 0)
+	if res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+		t.Errorf("starting result = %+v, want the launched run %+v", res, first)
+	}
+	w.requireHandleCarriesLaunchID(res)
+	w.startAgent(first.LaunchID)
+	res, run = w.refineJSON(repo, "42")
+	requireRefine(t, res, run, "active", 0)
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want 1", n)
+	}
+}
+
+// P17: the window exists but a post-spawn step fails (exit 3): the record is kept
+// and the next call returns starting or unknown with no second new-window.
+func TestRunRemoteControlPartialLaunchKeepsTheRecord(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+	w.ctl("fail-automatic-rename")
+	w.ctl("delay-agent")
+
+	failed := w.refine(repo, "42", "--json")
+
+	if failed.code != 3 || failed.stdout != "" || !strings.Contains(failed.stderr, "automatic-rename") {
+		t.Fatalf("partial launch = exit %d, stdout %q, stderr %q; want exit 3, no JSON, the failed step named", failed.code, failed.stdout, failed.stderr)
+	}
+	if n := w.launches(); n != 1 || len(w.records()) != 1 {
+		t.Fatalf("launches %d, records %d; want 1 window and the record kept", n, len(w.records()))
+	}
+	w.clearCtl("fail-automatic-rename")
+
+	res, run := w.refineJSON(repo, "42")
+
+	if res.State != "starting" && res.State != "unknown" {
+		t.Errorf("next call = %q, want starting or unknown", res.State)
+	}
+	if wantCode := map[string]int{"starting": 0, "unknown": 1}[res.State]; run.code != wantCode {
+		t.Errorf("exit = %d for %q, want %d", run.code, res.State, wantCode)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d after the next call, want still 1", n)
+	}
+	w.requireHandleCarriesLaunchID(res)
+}
+
+// A pane carrying a different launch ID is not the run's (a reused pane id): with
+// no process carrying the recorded ID the run is gone, and a retry launches anew.
+func TestRunRemoteControlReusedPaneIsNotTheRun(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+	w.setPaneLaunchID(first, strings.Repeat("b", 32))
+	w.agentExits(first.LaunchID)
+	w.setIssueState("OPEN")
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "launched", 0)
+	if res.Previous != "finished" || res.LaunchID == first.LaunchID || res.Terminal == first.Terminal {
+		t.Errorf("retry = %+v, want a new run replacing the first %+v", res, first)
+	}
+	w.requireHandleCarriesLaunchID(res)
+}
+
+// P22: --json without --remote-control is a usage error before anything spawns,
+// and so is --json with --dry-run (a dry run has no state to report).
+func TestRunJSONNeedsARealRemoteControlRun(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+	for _, tc := range []struct {
+		name string
+		args []string
+		hint string
+	}{
+		{"without --remote-control", []string{"run", "refine", "42", "--json", "--session", refineSession, "--dir", repo}, "--remote-control"},
+		{"with --dry-run", []string{"run", "refine", "42", "--remote-control", "--json", "--dry-run", "--session", refineSession, "--dir", repo}, "--dry-run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := execCenci(t, w.env, tc.args...)
+			requireOneLineUsageError(t, res.stderr, res.code, adapterLaunchCalls(t, w.tmuxLog), tc.hint)
+			if res.stdout != "" {
+				t.Errorf("stdout = %q, want nothing", res.stdout)
+			}
+			if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the refused call touched the state directory: %v", err)
+			}
+		})
+	}
+}
+
+// P21: a --remote-control dry run reserves nothing: no launch ID, no store.
+func TestRunRemoteControlDryRunReservesNothing(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+
+	res := execCenci(t, w.env, "run", "refine", "42", "--remote-control", "--dry-run", "--session", refineSession, "--dir", repo)
+
+	if res.code != 0 || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") || !strings.Contains(res.stdout, "cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'") {
+		t.Errorf("dry run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the dry run touched the state directory: %v", err)
+	}
+	if calls := adapterLaunchCalls(t, w.tmuxLog); len(calls) != 0 {
+		t.Errorf("tmux calls = %q, want none", calls)
+	}
+}
+
+// P23: a plain `cenci run refine 42` is not blocked by an existing record, writes
+// none of its own, and launches exactly as before (no launch ID, no -P).
+func TestRunWithoutRemoteControlIsNotBlockedByARecord(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+	w.launchRefine(repo, "42")
+	recordBefore := w.recordsText()
+
+	plain := execCenci(t, w.env, "run", "refine", "42", "--session", refineSession, "--dir", repo)
+
+	if plain.code != 0 || plain.stdout != "" || plain.stderr != "" {
+		t.Fatalf("plain run = exit %d, stdout %q, stderr %q", plain.code, plain.stdout, plain.stderr)
+	}
+	windows := w.newWindowCalls()
+	if len(windows) != 2 {
+		t.Fatalf("new-window calls = %q, want the Remote Control run's and the plain run's", windows)
+	}
+	wantPlain := []string{"new-window", "-d", "-t", "=work:", "-n", "42-refine", "cd " + repo + " && cenci open -- '/cenci:refine 42'"}
+	if !slices.Equal(windows[1], wantPlain) {
+		t.Errorf("plain new-window = %q, want %q", windows[1], wantPlain)
+	}
+	if got := w.recordsText(); got != recordBefore {
+		t.Errorf("the plain run changed the records:\n%s\nwas:\n%s", got, recordBefore)
+	}
+
+	fresh := newRefineWorld(t, "tmux")
+	freshRepo := fresh.repo("widgets", "acme/widgets")
+	if res := execCenci(t, fresh.env, "run", "refine", "42", "--session", refineSession, "--dir", freshRepo); res.code != 0 {
+		t.Fatalf("plain run in a fresh world = exit %d, stderr %q", res.code, res.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(fresh.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("a plain run created refine-run state: %v", err)
 	}
 }

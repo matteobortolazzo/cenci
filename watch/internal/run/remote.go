@@ -1,0 +1,455 @@
+package run
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
+)
+
+// RemoteState is what `cenci run refine <n> --remote-control` reports (#1659).
+// The zero value is StateUnknown, so a result nothing filled in fails closed: a
+// caller that sees it launches nothing and exits 1.
+type RemoteState int
+
+const (
+	// StateUnknown: the run's state could not be proven. Nothing was launched
+	// and the record, if any, was kept.
+	StateUnknown RemoteState = iota
+	// StateLaunched: this call started a new run.
+	StateLaunched
+	// StateActive: a run is already working on the issue; nothing was launched.
+	StateActive
+	// StateStarting: a run is being launched but is not provably running yet;
+	// nothing was launched.
+	StateStarting
+)
+
+func (s RemoteState) String() string {
+	switch s {
+	case StateLaunched:
+		return "launched"
+	case StateActive:
+		return "active"
+	case StateStarting:
+		return "starting"
+	}
+	return "unknown"
+}
+
+// MarshalText renders the state's name in the JSON result.
+func (s RemoteState) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+
+const (
+	// PreviousNone / PreviousFinished: whether this call found a run that had
+	// finished (a confirmed exit) before it launched.
+	PreviousNone     = "none"
+	PreviousFinished = "finished"
+	// RunnerRefine / RunnerWorker: who holds the issue. A worker is a dispatch
+	// session found in the capacity ledger.
+	RunnerRefine = "refine"
+	RunnerWorker = "worker"
+)
+
+// RemoteTerminal is the handle of the run's terminal. Every key is always
+// present; a part that does not apply is the empty string.
+type RemoteTerminal struct {
+	Backend  string `json:"backend"`
+	Name     string `json:"name"`
+	Socket   string `json:"socket"`
+	Session  string `json:"session"`
+	WindowID string `json:"windowId"`
+	PaneID   string `json:"paneId"`
+	Address  string `json:"address"`
+}
+
+// RemoteResult is the `--json` object: exactly these keys, in every state. The
+// native URL is never captured (#1659): NativeURL is always null and the note
+// says what to use instead. ticketState, reopen and recovery are null unless they
+// apply. Reason is for the human output only and never serialized.
+type RemoteResult struct {
+	State         RemoteState    `json:"state"`
+	Previous      string         `json:"previous"`
+	Runner        string         `json:"runner"`
+	Repo          string         `json:"repo"`
+	Issue         int            `json:"issue"`
+	Workflow      string         `json:"workflow"`
+	SessionName   string         `json:"sessionName"`
+	Terminal      RemoteTerminal `json:"terminal"`
+	TicketState   *string        `json:"ticketState"`
+	Reopen        *string        `json:"reopen"`
+	Recovery      *string        `json:"recovery"`
+	NativeURL     *string        `json:"nativeUrl"`
+	NativeURLNote string         `json:"nativeUrlNote"`
+	LaunchID      string         `json:"launchId"`
+
+	Reason string `json:"-"`
+}
+
+// RunStore is the part of *refinerun.Store a Remote Control launch uses; it is an
+// interface only so a test can make the store misbehave.
+type RunStore interface {
+	Lookup(ctx context.Context, k refinerun.Key) (refinerun.Result, error)
+	Reserve(ctx context.Context, k refinerun.Key, l refinerun.Launch) (refinerun.Result, error)
+	Confirm(k refinerun.Key, launchID string, p refinerun.Placement) error
+	Release(k refinerun.Key, launchID string) error
+}
+
+// RefineSeams are the collaborators of a Remote Control launch. A nil field uses
+// the real one, except Placement, which only the caller can supply (package
+// internal/run cannot import the sandbox launcher): a real launch without it
+// fails before anything is reserved.
+type RefineSeams struct {
+	// Store is the refine-run record store (refinerun.New over refinerun.Dir()).
+	Store RunStore
+	// Ledger is the dispatch capacity ledger, read without a lock through Peek.
+	Ledger interface {
+		Peek() (capacity.Snapshot, error)
+	}
+	// Outcomes re-reads one issue's open/closed state after a confirmed exit.
+	Outcomes func(ctx context.Context, repo ticketstate.Repo, issue int) ticketstate.OutcomeResult
+	// Placement resolves the sandbox container and container runtime the run's
+	// agent will live in, for the launch directory.
+	Placement func(dir string) (container, runtime string, err error)
+	// NewLaunchID returns a fresh launch ID (sandbox.NewLaunchID).
+	NewLaunchID func() (string, error)
+	// Self returns this process's pid and /proc start time, the reserver the
+	// record names (capacity.ProbeProcess of os.Getpid).
+	Self func() (pid int, start string)
+}
+
+// remoteAdmitTimeout bounds the ledger read, the record lookup, the ticket-state
+// read and the reservation together.
+const remoteAdmitTimeout = 30 * time.Second
+
+// remoteIdentity names the issue a Remote Control launch refines: the session
+// name, the GitHub repository the origin resolved to, the issue number and the
+// launch directory.
+type remoteIdentity struct {
+	Name  string
+	Repo  ticketstate.Repo
+	Issue int
+	Dir   string
+}
+
+// refineRunName is the window or terminal name of a refine run: <issue>-refine,
+// the form the record store matches.
+func refineRunName(issue int) string { return strconv.Itoa(issue) + "-" + refinerun.WorkflowRefine }
+
+// remoteRun is one Remote Control launch's reservation flow: ledger Peek, record
+// Lookup, ticket-state read, Reserve, then Confirm or Release around the spawn.
+type remoteRun struct {
+	opts    Opts
+	id      remoteIdentity
+	key     refinerun.Key
+	store   RunStore
+	backend string
+	// socket and session are the tmux server and the bare session name the window
+	// is created in; both empty for Herdr.
+	socket, session    string
+	container, runtime string
+
+	launchID    string
+	previous    string
+	ticketState *string
+}
+
+// newRemoteRun resolves the sandbox placement of the launch, the one step that
+// can fail before the reservation. Nothing has been reserved when it fails.
+func newRemoteRun(opts Opts, id remoteIdentity, backend, socket, session string) (*remoteRun, error) {
+	if opts.Refine.Placement == nil {
+		return nil, errors.New("--remote-control has no sandbox placement resolver to track the run with")
+	}
+	container, runtime, err := opts.Refine.Placement(id.Dir)
+	if err != nil {
+		return nil, fmt.Errorf("--remote-control could not resolve the sandbox container of this repository: %w", err)
+	}
+	// Confirm refuses an invalid placement, but only after the window exists: check
+	// it with the same validators now, while nothing is reserved. The values are
+	// not echoed.
+	if !sandbox.ValidSandboxContainerName(container) || !sandbox.ValidLaunchRuntime(runtime) {
+		return nil, errors.New("--remote-control resolved an invalid sandbox container or container runtime for this repository")
+	}
+	store := opts.Refine.Store
+	if store == nil {
+		store = refinerun.New(refinerun.Dir(), refinerun.Options{})
+	}
+	return &remoteRun{
+		opts: opts, id: id, store: store, backend: backend, socket: socket, session: session,
+		container: container, runtime: runtime, previous: PreviousNone,
+		key: refinerun.Key{Repo: id.Repo.Owner + "/" + id.Repo.Name, Issue: id.Issue, Workflow: refinerun.WorkflowRefine},
+	}, nil
+}
+
+// admit decides whether this call may launch. It reads the ledger, then the
+// run's record, then (after a confirmed exit) the issue's state, then reserves.
+// launch is true only when the reservation was written: the caller must then
+// spawn and Confirm or Release. Any other outcome is a finished result and
+// nothing was spawned. err is only a launch ID that could not be generated; the
+// reservation was not written then.
+func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), remoteAdmitTimeout)
+	defer cancel()
+
+	ledger := r.opts.Refine.Ledger
+	if ledger == nil {
+		ledger = capacity.NewLedger(capacity.Dir(), capacity.Options{})
+	}
+	snap, perr := ledger.Peek()
+	if perr != nil {
+		return r.unknown("the dispatch capacity ledger cannot be read", refinerun.Record{}), false, nil
+	}
+	for _, e := range snap.Entries {
+		if strings.EqualFold(e.Repo, r.key.Repo) && e.Ticket == r.key.Issue {
+			return r.worker(), false, nil
+		}
+	}
+
+	look, lerr := r.store.Lookup(ctx, r.key)
+	if lerr != nil {
+		// Fail closed whatever State came back with the error.
+		look.State = refinerun.Unknown
+		look.Reason = storeFailureReason(look.Reason)
+	}
+	switch look.State {
+	case refinerun.Fresh:
+	case refinerun.Starting:
+		return r.fromRecord(StateStarting, look.Record), false, nil
+	case refinerun.Active:
+		return r.fromRecord(StateActive, look.Record), false, nil
+	case refinerun.Exited:
+		// The classifier already deleted the record: a retry after this point
+		// reports previous none, which is accepted (the run is proven gone).
+		r.previous = PreviousFinished
+		if res, ok := r.readOutcome(ctx); !ok {
+			return res, false, nil
+		}
+	default:
+		return r.unknown(look.Reason, look.Record), false, nil
+	}
+
+	newID := r.opts.Refine.NewLaunchID
+	if newID == nil {
+		newID = sandbox.NewLaunchID
+	}
+	launchID, gerr := newID()
+	if gerr != nil {
+		return RemoteResult{}, false, fmt.Errorf("generating the launch ID: %w", gerr)
+	}
+	pid, start := os.Getpid(), ""
+	if r.opts.Refine.Self != nil {
+		pid, start = r.opts.Refine.Self()
+	} else {
+		// An unavailable start time (a host without /proc) is accepted: the record
+		// then relies on the launcher's pid liveness alone.
+		start, _ = capacity.ProbeProcess(pid)
+	}
+	reserved, rerr := r.store.Reserve(ctx, r.key, refinerun.Launch{
+		LauncherPID: pid, LauncherStart: start, Backend: r.backend,
+		Socket: r.socket, Session: r.session, LaunchID: launchID,
+	})
+	if rerr != nil {
+		// Fail closed whatever State came back with the error: nothing launches.
+		reserved.State = refinerun.Unknown
+		reserved.Reason = storeFailureReason(reserved.Reason)
+	}
+	switch reserved.State {
+	case refinerun.Fresh:
+		r.launchID = launchID
+		return RemoteResult{}, true, nil
+	case refinerun.Starting:
+		return r.fromRecord(StateStarting, reserved.Record), false, nil
+	case refinerun.Active:
+		return r.fromRecord(StateActive, reserved.Record), false, nil
+	}
+	return r.unknown(reserved.Reason, reserved.Record), false, nil
+}
+
+// storeFailureReason keeps the store's own fixed, path-free reason and falls back
+// to one of this file's when it gave none; the store's error is never echoed.
+func storeFailureReason(reason string) string {
+	if reason != "" {
+		return reason
+	}
+	return "the refine-run store could not answer"
+}
+
+// readOutcome re-reads the issue's open/closed state after a confirmed exit. An
+// unreadable state is unknown and nothing launches (P20); otherwise ok is true and
+// the state is remembered for the launched result.
+func (r *remoteRun) readOutcome(ctx context.Context) (RemoteResult, bool) {
+	read := r.opts.Refine.Outcomes
+	if read == nil {
+		read = readIssueOutcome
+	}
+	out := read(ctx, r.id.Repo, r.key.Issue)
+	var state string
+	switch {
+	case out.Err != nil:
+	case out.Outcome == ticketstate.OutcomeOpen:
+		state = "open"
+	case out.Outcome == ticketstate.OutcomeIssueClosed, out.Outcome == ticketstate.OutcomePRMerged, out.Outcome == ticketstate.OutcomePRClosedUnmerged:
+		state = "closed"
+	}
+	if state == "" {
+		return r.unknown("the issue's state cannot be read after the previous run finished", refinerun.Record{}), false
+	}
+	r.ticketState = &state
+	return RemoteResult{}, true
+}
+
+// readIssueOutcome is the real outcome reader: one issue through ticketstate.Reader.
+func readIssueOutcome(ctx context.Context, repo ticketstate.Repo, issue int) ticketstate.OutcomeResult {
+	res, ok := (&ticketstate.Reader{}).ReadOutcomes(ctx, repo, []int{issue})[issue]
+	if !ok {
+		return ticketstate.OutcomeResult{Err: errors.New("no outcome was returned")}
+	}
+	return res
+}
+
+// confirm records where the new run lives. A failure leaves the reservation in
+// place: the window or terminal exists.
+func (r *remoteRun) confirm(p refinerun.Placement) error {
+	p.Container, p.Runtime = r.container, r.runtime
+	if err := r.store.Confirm(r.key, r.launchID, p); err != nil {
+		return fmt.Errorf("recording the refine run: %w", err)
+	}
+	return nil
+}
+
+// release gives the reservation back after a launch that provably created no
+// window or terminal, and returns cause. A release that itself fails is added to
+// the message, so the stuck reservation is visible.
+func (r *remoteRun) release(cause error) error {
+	if err := r.store.Release(r.key, r.launchID); err != nil {
+		return fmt.Errorf("%w (the reservation could not be released: %v)", cause, err)
+	}
+	return cause
+}
+
+// killedBySignal reports whether err is a launcher process that a signal ended (an
+// OOM kill, a SIGTERM): an *exec.ExitError with no exit code. Such a launcher
+// cannot prove it had not created the window or terminal yet, unlike one that
+// ran to a non-zero exit and refused.
+func killedBySignal(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr) && exitErr.ExitCode() < 0
+}
+
+// afterTmuxSpawnError settles the reservation after NewWindowIDs failed: released
+// unless tmux may already have created the window (ErrWindowMayExist), the call
+// timed out or tmux was killed by a signal, which keeps the record so the next
+// call classifies it.
+func (r *remoteRun) afterTmuxSpawnError(err error) error {
+	if errors.Is(err, tmux.ErrWindowMayExist) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if killedBySignal(err) {
+		return fmt.Errorf("%w; the tmux window may exist, inspect the session before retrying", err)
+	}
+	return r.release(err)
+}
+
+// commandPrefix is the shell assignment that hands the launch ID to `cenci open`,
+// placed after the `cd` prefix like CENCI_ATTENDED so it reaches the agent
+// command and not the cd.
+func (r *remoteRun) commandPrefix() string {
+	return sandbox.RunLaunchIDEnvName + "=" + r.launchID + " "
+}
+
+// launched is the result of the run this call started.
+func (r *remoteRun) launched(p refinerun.Placement) RemoteResult {
+	res := r.base(StateLaunched)
+	res.LaunchID = r.launchID
+	res.Terminal = RemoteTerminal{
+		Backend: r.backend, Name: refineRunName(r.key.Issue), Socket: r.socket, Session: r.session,
+		WindowID: p.WindowID, PaneID: p.PaneID, Address: p.Address,
+	}
+	res.Reopen = r.reopen(res.Terminal)
+	return res
+}
+
+// worker is the result for an issue a dispatch worker holds.
+func (r *remoteRun) worker() RemoteResult {
+	res := r.base(StateActive)
+	res.Runner = RunnerWorker
+	return res
+}
+
+// fromRecord is the result for a run another call recorded.
+func (r *remoteRun) fromRecord(state RemoteState, rec refinerun.Record) RemoteResult {
+	res := r.base(state)
+	res.LaunchID = rec.LaunchID
+	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue)
+	res.Reopen = r.reopen(res.Terminal)
+	return res
+}
+
+// unknown is the result for a state that could not be proven. reason is one of
+// the fixed, path-free strings of refinerun or of this file, never a probed value.
+func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
+	res := r.base(StateUnknown)
+	res.Reason = reason
+	res.LaunchID = rec.LaunchID
+	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue)
+	recovery := fmt.Sprintf("close the terminal named %q (the tmux window or the Herdr terminal) or wait for the backend to answer, then run this command again", res.Terminal.Name)
+	res.Recovery = &recovery
+	return res
+}
+
+func (r *remoteRun) base(state RemoteState) RemoteResult {
+	return RemoteResult{
+		State:         state,
+		Previous:      r.previous,
+		Runner:        RunnerRefine,
+		Repo:          r.key.Repo,
+		Issue:         r.key.Issue,
+		Workflow:      r.key.Workflow,
+		SessionName:   r.id.Name,
+		Terminal:      RemoteTerminal{Backend: r.backend, Name: refineRunName(r.key.Issue)},
+		TicketState:   r.ticketState,
+		NativeURLNote: nativeURLNote(r.id.Name),
+	}
+}
+
+// recordTerminal is a record's terminal handle; a call with no record yet falls
+// back to the launching backend and the run's name.
+func recordTerminal(rec refinerun.Record, backend string, issue int) RemoteTerminal {
+	if rec.Backend == "" {
+		return RemoteTerminal{Backend: backend, Name: refineRunName(issue)}
+	}
+	return RemoteTerminal{
+		Backend: rec.Backend, Name: rec.Name, Socket: rec.Socket, Session: rec.Session,
+		WindowID: rec.WindowID, PaneID: rec.PaneID, Address: rec.Address,
+	}
+}
+
+// reopen is the line that tells a developer how to get back into the run: the
+// Claude app session name always, and the attach command once the terminal's
+// handle is recorded. A worker's session has no terminal cenci can name.
+func (r *remoteRun) reopen(t RemoteTerminal) *string {
+	line := fmt.Sprintf("open %q in the Claude app", r.id.Name)
+	switch {
+	case t.Backend == "herdr" && t.Address != "":
+		line += ", or attach the terminal: herdr-core attach " + t.Address
+	case t.Backend == "tmux" && t.Socket != "" && t.Session != "" && t.WindowID != "":
+		line += ", or attach the terminal: tmux -S " + shellQuote(t.Socket) + " attach -t " + shellQuote("="+t.Session+":"+t.WindowID)
+	}
+	return &line
+}
+
+// nativeURLNote is the fixed statement that no native URL is returned (#1659):
+// the installed client exposes the in-app name and the terminal handle only.
+func nativeURLNote(sessionName string) string {
+	return fmt.Sprintf("no native URL is captured: the installed client exposes only the in-app name and the terminal handle (open %q in the Claude app, or attach the terminal)", sessionName)
+}

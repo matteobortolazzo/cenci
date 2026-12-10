@@ -8,11 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
@@ -51,6 +53,10 @@ type Controller interface {
 	// Launch-target methods receive tmux's exact-match session form.
 	IsGroupedSession(socket, session string) (bool, error)
 	NewWindow(socket, session, name, shellCommand string) error
+	// NewWindowIDs is NewWindow that also returns the window and pane ids tmux
+	// assigned (#1659). Only a `cenci run --remote-control` launch calls it, to
+	// record where its run lives; dispatch and babysit never do.
+	NewWindowIDs(socket, session, name, shellCommand string) (windowID, paneID string, err error)
 	SetWindowOption(socket, target, key, value string) error
 	// HasSession reports whether session exists on the tmux server (#927):
 	// the dispatch spawn path's per-repo pre-mutation gate uses this to
@@ -116,6 +122,10 @@ type Opts struct {
 	// with a plain error, both before anything is spawned.
 	RemoteControl bool
 
+	// Refine holds the collaborators of a Remote Control launch's reservation
+	// flow (#1659); see RefineSeams. Never read by a run without RemoteControl.
+	Refine RefineSeams
+
 	// StopQuestionsPane (#1630) adds CENCI_STOP_QUESTIONS=pane next to the
 	// CENCI_ATTENDED=0 pin, so a dispatched Claude session of a repo that opted
 	// in with dispatch.repos[].stopQuestions: "pane" learns it should ask its
@@ -173,6 +183,30 @@ type Opts struct {
 // the workflow's adapter (ErrAdapterUnavailable) and an unsupported
 // --remote-control combination (ErrRemoteControlUnsupported).
 func Run(opts Opts, ctrl Controller) error {
+	var result RemoteResult
+	return run(opts, ctrl, &result)
+}
+
+// RunResult is Run that also returns what a `--remote-control` launch found or
+// did (#1659). Only a real (not dry-run) Remote Control run reserves, looks up or
+// reuses a run, and only it fills the result; every other call returns the zero
+// RemoteResult, whose state is StateUnknown. err is a launch failure: a result
+// with state unknown is a successful read of an unprovable state, not an error.
+//
+// A Remote Control run first reads the dispatch ledger and the refine-run record
+// of (repository, issue). When a worker or a run already holds the issue, or its
+// state cannot be proven, nothing is spawned and the state is returned with a nil
+// error. Otherwise it reserves the run, spawns, and confirms where it lives: a
+// failure before the window or terminal exists releases the reservation; every
+// later failure keeps it (ErrWindowSpawned, or tmux.ErrWindowMayExist and
+// timeouts) so the next call classifies the run instead of launching a second.
+func RunResult(opts Opts, ctrl Controller) (RemoteResult, error) {
+	var result RemoteResult
+	err := run(opts, ctrl, &result)
+	return result, err
+}
+
+func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	out := opts.Out
 	if out == nil {
 		out = os.Stdout
@@ -213,12 +247,14 @@ func Run(opts Opts, ctrl Controller) error {
 	// The Remote Control opt-in (#1645) is refused, and its session named, before
 	// BuildCommand output is used: nothing below LookPath, tmux, Herdr or the
 	// daemon runs for a launch that cannot succeed.
+	var remote remoteIdentity
 	var remoteName string
 	if opts.RemoteControl {
-		remoteName, err = remoteControlSession(opts, cfg, agent, sandbox)
+		remote, err = remoteControlSession(opts, cfg, agent, sandbox)
 		if err != nil {
 			return err
 		}
+		remoteName = remote.Name
 	}
 
 	// 2 + 5. Resolve template and build the launcher command. Every refusal
@@ -285,13 +321,21 @@ func Run(opts Opts, ctrl Controller) error {
 	if name == "" {
 		name = slugify(opts.Workflow)
 	}
+	// A real Remote Control launch names its window or terminal the way the
+	// record store looks it up (<issue>-refine), whatever spelling of the number
+	// the ticket argument used (042). The dry run keeps the #1645 spelling.
+	var reserving *remoteIdentity
+	if remoteName != "" && !opts.DryRun {
+		reserving = &remote
+		name = refineRunName(remote.Issue)
+	}
 	ensure := opts.EnsureDaemon
 	if ensure == nil {
 		ensure = daemon.EnsureRunning
 	}
 	switch opts.Backend {
 	case "herdr":
-		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), remoteName, out, ensure)
+		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), remoteName, out, ensure, reserving, result)
 	case "", "tmux":
 	default:
 		return fmt.Errorf("unknown terminal backend %q", opts.Backend)
@@ -320,9 +364,11 @@ func Run(opts Opts, ctrl Controller) error {
 	// When a start directory is requested, cd into it first so the session
 	// lands in its repo. The directory rides in the command string, so no
 	// Controller change is needed.
+	agentCommand, cdPrefix := shellCommand, ""
 	if dir := strings.TrimSpace(opts.Dir); dir != "" {
-		shellCommand = "cd " + shellQuote(dir) + " && " + shellCommand
+		cdPrefix = "cd " + shellQuote(dir) + " && "
 	}
+	shellCommand = cdPrefix + agentCommand
 
 	// Resolve the one tmux socket every Controller call below targets (#1431):
 	// the explicit --tmux-socket value, else the invoking pane's server, else
@@ -378,15 +424,48 @@ func Run(opts Opts, ctrl Controller) error {
 		return fmt.Errorf("refusing to spawn into grouped session %q: new windows propagate to all sessions in the group; target an ungrouped session with --session", session)
 	}
 
+	// A Remote Control launch reserves its run before anything is spawned. When a
+	// worker or a run already holds the issue, or its state cannot be proven, that
+	// is the result and nothing launches. The launch ID rides in the command after
+	// the cd prefix, like CENCI_ATTENDED, so it reaches the agent command.
+	var rr *remoteRun
+	if reserving != nil {
+		if rr, err = newRemoteRun(opts, remote, refinerun.BackendTmux, socket, session); err != nil {
+			return err
+		}
+		res, launch, err := rr.admit()
+		if err != nil {
+			return err
+		}
+		if !launch {
+			*result = res
+			return nil
+		}
+		shellCommand = cdPrefix + rr.commandPrefix() + agentCommand
+	}
+
 	ensure()
 
-	if err := ctrl.NewWindow(socket, exactSession, name, shellCommand); err != nil {
+	var placement refinerun.Placement
+	if rr != nil {
+		placement.WindowID, placement.PaneID, err = ctrl.NewWindowIDs(socket, exactSession, name, shellCommand)
+		if err != nil {
+			return rr.afterTmuxSpawnError(fmt.Errorf("creating window %q in session %q: %w", name, session, err))
+		}
+	} else if err := ctrl.NewWindow(socket, exactSession, name, shellCommand); err != nil {
 		return fmt.Errorf("creating window %q in session %q: %w", name, session, err)
 	}
 	// The request has been made once the window exists, even if a later step
 	// fails: say so, and only that (cenci cannot observe a mobile connection).
 	if remoteName != "" {
 		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlLine(remoteName))
+	}
+	// Record where the run lives before any other post-spawn step, so a failure of
+	// one of them still leaves a record the next call can classify.
+	if rr != nil {
+		if err := rr.confirm(placement); err != nil {
+			return fmt.Errorf("window %q was created but %w: %w", name, err, ErrWindowSpawned)
+		}
 	}
 	// Pin the name so the daemon flags the window ManuallyNamed and preserves
 	// the join key instead of renaming it to the detected task.
@@ -404,6 +483,9 @@ func Run(opts Opts, ctrl Controller) error {
 	if err := recordRepoDir(ctrl, socket, target, opts.Dir); err != nil {
 		_, _ = fmt.Fprintf(opts.warnWriter(), "warning: could not record the launch directory on window %s: %v; window will not be auto-closed\n",
 			session+":"+name, err)
+	}
+	if rr != nil {
+		*result = rr.launched(placement)
 	}
 	return nil
 }
@@ -425,46 +507,58 @@ var errRemoteControlOrigin = errors.New("--remote-control needs the repository's
 const remoteControlOriginTimeout = 10 * time.Second
 
 // remoteControlSession checks that the --remote-control launch is a supported
-// combination and returns the session name `<owner>/<repo> #<ticket>`. An
+// combination and returns the issue it refines: the session name
+// `<owner>/<repo> #<ticket>`, the resolved GitHub repository, the issue number
+// and the launch directory (#1659). An
 // unsupported combination returns ErrRemoteControlUnsupported with a one-line
 // detail naming the part (the ticket text is never echoed); a repository whose
 // GitHub origin cannot be read returns errRemoteControlOrigin. Nothing has been
 // spawned either way.
-func remoteControlSession(opts Opts, cfg FileConfig, agent string, sandbox bool) (string, error) {
+func remoteControlSession(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, error) {
 	unsupported := func(detail string) error { return fmt.Errorf("%w %s", ErrRemoteControlUnsupported, detail) }
 	number, numbered := leadingTicketNumber(opts.Ticket)
 	switch pin := os.Getenv("CENCI_ATTENDED"); {
 	case opts.Unattended:
-		return "", unsupported("with --unattended")
+		return remoteIdentity{}, unsupported("with --unattended")
 	case !sandbox && opts.SandboxSet:
-		return "", unsupported("without the sandbox (--no-sandbox)")
+		return remoteIdentity{}, unsupported("without the sandbox (--no-sandbox)")
 	case !sandbox:
-		return "", unsupported(`without the sandbox ("sandbox": false in ` + cfg.configRef() + ")")
+		return remoteIdentity{}, unsupported(`without the sandbox ("sandbox": false in ` + cfg.configRef() + ")")
 	case agent != "claude":
-		return "", unsupported(fmt.Sprintf("with agent %q (Claude only)", agent))
+		return remoteIdentity{}, unsupported(fmt.Sprintf("with agent %q (Claude only)", agent))
 	case opts.Workflow != "refine":
-		return "", unsupported(fmt.Sprintf("with workflow %q (refine only)", opts.Workflow))
+		return remoteIdentity{}, unsupported(fmt.Sprintf("with workflow %q (refine only)", opts.Workflow))
 	case !numbered:
-		return "", unsupported("without a ticket whose first word is a positive integer")
+		return remoteIdentity{}, unsupported("without a ticket whose first word is a positive integer")
 	case !cfg.builtinClaudeRefine():
-		return "", unsupported("with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand")
+		return remoteIdentity{}, unsupported("with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand")
 	case pin != "" && pin != "1":
 		// launchHerdr forwards such a value as an unattended pin; the opt-in is an
 		// attended interview. An empty value counts as unset, as it does there.
-		return "", unsupported("with an inherited CENCI_ATTENDED other than 1")
+		return remoteIdentity{}, unsupported("with an inherited CENCI_ATTENDED other than 1")
 	}
 
 	dir, err := launchRepoDir(opts.Dir)
 	if err != nil {
-		return "", errRemoteControlOrigin
+		return remoteIdentity{}, errRemoteControlOrigin
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
 	defer cancel()
 	id, err := (&ticketstate.Resolver{}).Resolve(ctx, dir)
 	if err != nil {
-		return "", errRemoteControlOrigin
+		return remoteIdentity{}, errRemoteControlOrigin
 	}
-	return id.Repo.Owner + "/" + id.Repo.Name + " #" + number, nil
+	issue, err := strconv.Atoi(number)
+	if err != nil {
+		// Digits too many for an int: not a ticket number the record store can key.
+		return remoteIdentity{}, unsupported("without a ticket whose first word is a positive integer")
+	}
+	return remoteIdentity{
+		Name:  id.Repo.Owner + "/" + id.Repo.Name + " #" + number,
+		Repo:  id.Repo,
+		Issue: issue,
+		Dir:   dir,
+	}, nil
 }
 
 // leadingTicketNumber returns the first word of ticket, as written, when it is a
