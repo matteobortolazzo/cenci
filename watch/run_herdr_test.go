@@ -180,8 +180,42 @@ func TestRunHerdrRemoteControlRetryAfterConfirmedExitRelaunches(t *testing.T) {
 func TestRunHerdrRemoteControlUnreadableTicketStateAfterExitIsUnknown(t *testing.T) {
 	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "herdr")
 }
-func TestRunHerdrRemoteControlSameNumberInTwoRepositories(t *testing.T) {
-	scenarioSameNumberInTwoRepositories(t, "herdr")
+
+// #1669: Herdr Core keeps a terminal name unique among live terminals and the
+// refine terminal is named <issue>-refine without the repository, so the same issue
+// number in a second repository is refused while the first run is live. The
+// refusal is one stderr line that names the terminal and the fix, exits 1 and
+// prints no JSON, in both forms; it releases the reservation, so the same call
+// launches once the first terminal is gone. The tmux backend launches both (see
+// TestRunRemoteControlSameNumberInTwoRepositories).
+func TestRunHerdrRemoteControlSameNumberInTwoRepositoriesIsRefused(t *testing.T) {
+	const wantRefusal = `cenci run: the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux` + "\n"
+	w := newRefineWorld(t, "herdr")
+	widgets := w.repo("widgets", "acme/widgets")
+	gadgets := w.repo("gadgets", "acme/gadgets")
+	a := w.launchRefine(widgets, "42")
+
+	for _, extra := range [][]string{{"--json"}, nil} {
+		refused := w.refine(gadgets, "42", extra...)
+
+		if refused.code != 1 || refused.stdout != "" || refused.stderr != wantRefusal {
+			t.Errorf("refine with %q = exit %d, stdout %q, stderr %q; want exit 1, no stdout and exactly %q",
+				extra, refused.code, refused.stdout, refused.stderr, wantRefusal)
+		}
+		if n := len(w.records()); n != 1 {
+			t.Errorf("records after the refusal (%q) = %d, want 1: only the first repository's run, the reservation released", extra, n)
+		}
+	}
+
+	w.finish(a)
+	rerun := w.refine(gadgets, "42")
+
+	if rerun.code != 0 || rerun.stdout != "t2\n" {
+		t.Errorf("rerun after the first terminal is gone = exit %d, stdout %q, stderr %q; want exit 0 and the second terminal t2", rerun.code, rerun.stdout, rerun.stderr)
+	}
+	if n := len(w.records()); n != 2 {
+		t.Errorf("records after the rerun = %d, want 2", n)
+	}
 }
 func TestRunHerdrRemoteControlDifferentIssueLaunches(t *testing.T) {
 	scenarioDifferentIssueLaunches(t, "herdr")

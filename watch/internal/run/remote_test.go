@@ -939,8 +939,134 @@ func TestRemoteHerdrNonZeroExitReleasesTheReservation(t *testing.T) {
 	if err == nil {
 		t.Fatal("second RunResult err = nil, want the same launch failure")
 	}
-	if got := len(h.calls()); got != 2 {
-		t.Errorf("herdr-core calls = %d, want 2: the released reservation lets the next call launch", got)
+	if got := h.runCalls(); got != 2 {
+		t.Errorf("herdr-core run calls = %d, want 2: the released reservation lets the next call launch", got)
+	}
+}
+
+// runCalls counts the herdr-core invocations that launch a terminal. A refused
+// launch is followed by a read (get) that finds out why, so a test of the
+// reservation counts only the launches.
+func (h *herdrWorld) runCalls() int {
+	h.t.Helper()
+	n := 0
+	for _, c := range h.calls() {
+		if len(c) > 1 && c[0] == "--json" && c[1] == "run" {
+			n++
+		}
+	}
+	return n
+}
+
+// newHerdrRefusingWorld is a world whose herdr-core refuses every `run` with exit 1
+// and the stderr line herdrRefusalStderr, and answers `get` with getTail (shell).
+func newHerdrRefusingWorld(t *testing.T, getTail string) *herdrWorld {
+	t.Helper()
+	return newHerdrWorldScript(t, "case \"$1\" in\nget)\n"+getTail+"\n;;\nesac\necho '"+herdrRefusalStderr+"' >&2\nexit 1\n")
+}
+
+const (
+	herdrRefusalStderr = "herdr-core: refused the launch"
+	herdrGetPresent    = `printf '{"address":"t9"}\n'; exit 0`
+	herdrNamedRefusal  = `the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux`
+)
+
+// #1669: when herdr-core refuses the launch and a live terminal holds the name,
+// the failure names the cause and the fix, Core's own stderr is not also printed
+// (the command prints one line), and the reservation is released.
+func TestRemoteHerdrRefusalOfALiveTerminalNameIsNamedAndReleasesTheReservation(t *testing.T) {
+	h := newHerdrRefusingWorld(t, herdrGetPresent)
+
+	_, err := h.run(nil)
+
+	if err == nil || err.Error() != herdrNamedRefusal {
+		t.Fatalf("RunResult err = %v, want %q", err, herdrNamedRefusal)
+	}
+	if errors.Is(err, ErrWindowSpawned) {
+		t.Errorf("RunResult err = %v, want a plain refusal: no terminal was created", err)
+	}
+	if h.warn.Len() != 0 {
+		t.Errorf("warn = %q, want none: Core's stderr is dropped for the proven duplicate", h.warn.String())
+	}
+	if h.out.Len() != 0 {
+		t.Errorf("stdout = %q, want no address for a refused launch", h.out.String())
+	}
+	_, err = h.run(nil)
+	if err == nil || err.Error() != herdrNamedRefusal {
+		t.Errorf("second RunResult err = %v, want the same refusal", err)
+	}
+	if got := h.runCalls(); got != 2 {
+		t.Errorf("herdr-core run calls = %d, want 2: the released reservation lets the next call launch", got)
+	}
+}
+
+// A refusal is named only when Core proves a live terminal holds the name: an
+// absent terminal or an unreadable Core keeps the launch error, Core's stderr and
+// the release exactly as before.
+func TestRemoteHerdrRefusalWithoutAProvenLiveTerminalKeepsTheLaunchError(t *testing.T) {
+	for name, get := range map[string]string{
+		"absent":      "exit 3",
+		"unreachable": "exit 9",
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHerdrRefusingWorld(t, get)
+
+			_, err := h.run(nil)
+
+			if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
+				t.Fatalf("RunResult err = %v, want the launch error", err)
+			}
+			if strings.Contains(err.Error(), "already used") {
+				t.Errorf("RunResult err = %v, want no duplicate-name claim without proof", err)
+			}
+			if !strings.Contains(h.warn.String(), herdrRefusalStderr) {
+				t.Errorf("warn = %q, want Core's stderr %q kept", h.warn.String(), herdrRefusalStderr)
+			}
+			if _, err := h.run(nil); err == nil {
+				t.Error("second RunResult err = nil, want the launch error again")
+			}
+			if got := h.runCalls(); got != 2 {
+				t.Errorf("herdr-core run calls = %d, want 2: the released reservation lets the next call launch", got)
+			}
+		})
+	}
+}
+
+// Core's stderr is held only up to a cap; past it the text streams, so a launch
+// that writes a lot is never withheld.
+func TestRemoteHerdrCoreStderrPastTheHoldCapIsStreamed(t *testing.T) {
+	const written = 100_000
+	h := newHerdrWorldScript(t, fmt.Sprintf("case \"$1\" in\nget) exit 3 ;;\nesac\nhead -c %d /dev/zero | tr '\\000' x >&2\nexit 1\n", written))
+
+	_, err := h.run(nil)
+
+	if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
+		t.Fatalf("RunResult err = %v, want the launch error", err)
+	}
+	if got := h.warn.Len(); got != written {
+		t.Errorf("warn holds %d bytes, want all %d of Core's stderr", got, written)
+	}
+}
+
+// A plain launch (no reservation, so no Remote Control) never probes and keeps
+// streaming Core's stderr: the duplicate-name refusal is Remote Control only.
+func TestRemoteHerdrPlainLaunchNeverProbesAndStreamsCoreStderr(t *testing.T) {
+	h := newHerdrRefusingWorld(t, herdrGetPresent)
+	opts := h.opts()
+	opts.Backend = "herdr"
+
+	err := launchHerdr(opts, "42-refine", []string{"cenci", "open"}, "", "built-in", "", &h.out, func() {}, nil, nil)
+
+	if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
+		t.Fatalf("launchHerdr err = %v, want the launch error", err)
+	}
+	if !strings.Contains(h.warn.String(), herdrRefusalStderr) {
+		t.Errorf("warn = %q, want Core's stderr streamed", h.warn.String())
+	}
+	for _, c := range h.calls() {
+		if len(c) > 0 && c[0] == "get" {
+			t.Errorf("herdr-core call %v: a plain launch must not probe", c)
+		}
 	}
 }
 

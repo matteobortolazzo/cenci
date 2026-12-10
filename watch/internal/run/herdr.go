@@ -1,6 +1,7 @@
 package run
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
@@ -59,6 +61,40 @@ func herdrArgs(dir, name, pin, hostProfile, launchID string, argv []string) []st
 	return append(args, argv...)
 }
 
+// heldStderrCap bounds what heldStderr keeps back; Core's refusal text is a line.
+const heldStderrCap = 16 << 10
+
+// heldStderr holds what herdr-core writes to stderr until flush hands it to dst.
+// Once more than heldStderrCap has arrived it hands over what it holds and streams
+// the rest as it comes. Dropping the text is the caller's choice (never calling
+// flush). A nil *heldStderr flushes nothing, so a launch that holds nothing needs
+// no checks. Not safe for concurrent use: exec's copy goroutine is the only writer
+// until Output returns.
+type heldStderr struct {
+	dst       io.Writer
+	buf       bytes.Buffer
+	streaming bool
+}
+
+func (h *heldStderr) Write(p []byte) (int, error) {
+	if !h.streaming && h.buf.Len()+len(p) > heldStderrCap {
+		h.streaming = true
+		h.flush()
+	}
+	if h.streaming {
+		return h.dst.Write(p)
+	}
+	return h.buf.Write(p)
+}
+
+func (h *heldStderr) flush() {
+	if h == nil || h.buf.Len() == 0 {
+		return
+	}
+	_, _ = h.dst.Write(h.buf.Bytes())
+	h.buf.Reset()
+}
+
 // Herdr Core owns the new PTY and its environment. Specify the cwd and clear
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
@@ -73,6 +109,10 @@ func herdrArgs(dir, name, pin, hostProfile, launchID string, argv []string) []st
 // released or confirmed after it. When a worker or a run already holds the
 // issue, *result holds that state and nothing is launched. The address is printed
 // only once the run is confirmed.
+//
+// A reserved launch that Core refuses while a live terminal already holds the
+// terminal name (Core keeps --name unique among live terminals) fails with one
+// line naming the cause and the fix instead of Core's own stderr (#1669).
 func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance, remoteControl string, out io.Writer, ensureDaemon func(), reserving *remoteIdentity, result *RemoteResult) error {
 	dir, err := launchRepoDir(opts.Dir)
 	if err != nil {
@@ -117,9 +157,13 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.WaitDelay = herdrLaunchWaitDelay
-	cmd.Stderr = opts.Warn
-	if cmd.Stderr == nil {
-		cmd.Stderr = os.Stderr
+	cmd.Stderr = opts.warnWriter()
+	// A Remote Control launch holds Core's stderr until it knows whether the
+	// refusal is a proven duplicate name (#1669), which prints one line of its own.
+	var held *heldStderr
+	if rr != nil {
+		held = &heldStderr{dst: cmd.Stderr}
+		cmd.Stderr = held
 	}
 	data, err := cmd.Output()
 	if err != nil {
@@ -130,16 +174,24 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 			// A terminal may exist: the reservation stays. This covers a launcher a
 			// signal ended and any other failure after it started: neither can prove
 			// that herdr-core had not created the terminal yet.
+			held.flush()
 			return fmt.Errorf("unknown Herdr Core launch status: %w; inspect herdr-core ls before retrying", err)
 		}
 		launchErr := fmt.Errorf("launching Herdr terminal %q: %w", name, err)
 		if rr != nil {
 			// herdr-core ran to a non-zero exit and refused, or it could not start at
-			// all: no terminal was created.
+			// all: no terminal was created. Only a refusal while a live terminal
+			// holds the name is worth a better message, and only a probe proves it:
+			// Core's error text is not a stable contract.
+			if refused && herdr.Probe(context.Background(), name) == herdr.Present {
+				return rr.release(fmt.Errorf("the Herdr terminal name %q is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux", name))
+			}
+			held.flush()
 			return rr.release(launchErr)
 		}
 		return launchErr
 	}
+	held.flush()
 	var receipt struct {
 		Address string `json:"address"`
 	}

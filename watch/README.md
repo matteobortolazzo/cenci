@@ -410,10 +410,23 @@ stdout stays only the address.
 - **Session name.** The name is `<owner>/<repo> #<number>`, read from the
   repository's GitHub `origin` remote, such as `acme/widgets #42`. In the Claude
   app, open the Code list and select that name. Two repositories that both
-  refine ticket 42 get different names. The tmux window (or Herdr terminal) keeps
-  its `42-refine` name, so the board join key and `cenci close` are unchanged.
-  Without a GitHub `origin` remote the command exits `1` and names no URL; it
-  never falls back to the directory name.
+  refine ticket 42 get different in-app names. The tmux window (or Herdr terminal)
+  keeps its `42-refine` name, so the board join key and `cenci close` are
+  unchanged. Without a GitHub `origin` remote the command exits `1` and names no
+  URL; it never falls back to the directory name.
+- **Herdr terminal name.** The Herdr terminal name `<number>-refine` must be
+  unique among live Herdr Core terminals, as documented in
+  [Herdr Core commands](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md).
+  CI exercises this rule against the pinned herdr-core 0.1.23 with
+  `TestHerdrCoreDuplicateRefineName`. The tmux window name has no such rule.
+- **Limitation: one issue number, one repository at a time on Herdr.** The same
+  issue number cannot run a Herdr Remote Control refine in two repositories at the
+  same time, because both would use the terminal name `<number>-refine`. When
+  Herdr Core refuses the second launch and a live terminal holds the name, the
+  command prints one stderr line, exits `1` and prints no JSON:
+  `cenci run: the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux`.
+  The reservation is released. Close that terminal, or run the second refine with
+  `--backend tmux`, which does not share the name.
 - **Returning after closing the app.** The session keeps running in the sandbox
   when you close the phone app. Reopen the app and select the same name, or run
   the command again to be told where the run lives (see
@@ -549,9 +562,12 @@ record the same way, because the window or terminal may already exist.
 **Reopening.** For `active` and `starting`, the `reopen` line names the in-app
 session and the terminal: open `<owner>/<repo> #<number>` in the Claude app, or
 on tmux attach with `tmux -S <socket> attach -t =<session>:<window id>` (the
-socket and window id are the recorded ones; quoted when needed), or on Herdr run
-`herdr-core attach <address>`. Phone and terminal share one conversation, as
-above.
+socket and window id are the recorded ones; the target is shell-quoted only
+when it needs it, for example a session name with a space, so an ordinary name
+prints as in the `reopen` example above), or on Herdr run
+`herdr-core attach <address>`. CI runs that exact printed line against a real
+tmux in `TestReopenLineAttachesOnRealTmux`. Phone and terminal share one
+conversation, as above.
 
 **`unknown`: close the terminal or wait, then re-run.** An unknown result launches
 nothing and keeps the record, because starting another session could race the
