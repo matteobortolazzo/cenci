@@ -969,8 +969,11 @@ printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__type
 `
 
 // refineFakeHerdrCore is herdr-core: `run` creates a terminal that remembers its
-// --name and the launch-ID positional of the launcher script, `get` resolves an
-// address or a terminal name (Present, Absent as exit 3, Unreachable as exit 9).
+// --name and the launch-ID positional of the launcher script, and refuses (exit 1,
+// nothing created) a non-empty --name a live terminal already holds, as Core's
+// documented "unique among live terminals" rule says (#1669); a terminal marked
+// gone no longer holds its name. `get` resolves an address or a terminal name
+// (Present, Absent as exit 3, Unreachable as exit 9).
 const refineFakeHerdrCore = `#!/bin/sh
 printf '%s\000' "$#" "$@" >> @LOG@
 S=@FAKE@; C=@CTL@
@@ -1003,6 +1006,13 @@ get)
   done
   : > "$C/launch-entered"
   while [ -e "$C/hold-launch" ]; do sleep 0.02; done
+  if [ -n "$name" ]; then
+    for d in "$S"/term.*; do
+      [ -d "$d" ] || continue
+      [ -e "$d/gone" ] && continue
+      if [ "$(cat "$d/name")" = "$name" ]; then echo "herdr-core: terminal name already in use: $name" >&2; exit 1; fi
+    done
+  fi
   n=1; while ! mkdir "$S/term.$n" 2>/dev/null; do n=$((n+1)); done
   printf '%s' "$name" > "$S/term.$n/name"
   printf '%s' "$launch" > "$S/term.$n/launch"
