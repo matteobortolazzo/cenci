@@ -916,6 +916,7 @@ for source in "${BOARD_SOURCES[@]}"; do
     assert_contains "${m_block}" 's=$?;'
     assert_contains "${m_block}" 'echo "Press Enter to return to the board";'
     assert_contains "${m_block}" 'read -r answer;'
+    # shellcheck disable=SC2016 # literal `exit "$s"` we grep for in the generated block, not expanded here
     assert_contains "${m_block}" 'exit "$s"'
     # M follows R under New.
     r_line="$(grep -n '^      R:$' "${new_col}" | cut -d: -f1)"
@@ -997,6 +998,7 @@ for source in "${BOARD_SOURCES[@]}"; do
 done
 
 echo "case: question 10 lists every generated key including M"
+# shellcheck disable=SC2016 # literal backticked key list asserted in the question text, not expanded
 assert_contains "${Q10_REGION}" '`R M I E V W C X S T`'
 
 echo "case: the existing trust-after-rewrite rule, which the M rewrite relies on, still re-runs the trust sub-step because the file's bytes changed"
