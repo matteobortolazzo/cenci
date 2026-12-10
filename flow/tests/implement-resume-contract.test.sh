@@ -413,6 +413,39 @@ if [[ -n "${CREATE_WT:-}" ]]; then
   assert_lacks "${CREATE_WT}" 'run-gate.sh' "phase-2-worktree.md (## Create Worktree) -- parity marker order requires run-gate.sh to appear only in the Baseline section"
 fi
 
+require_h2 BOOTSTRAP_WT "${PHASE2}" '## Bootstrap Worktree' "phase-2-worktree.md" || true
+if [[ -n "${BOOTSTRAP_WT:-}" ]]; then
+  assert_bootstrap() { assert_contains "${BOOTSTRAP_WT}" "$1" "phase-2-worktree.md (## Bootstrap Worktree) $2"; }
+  require_line BOOTSTRAP_CREATE_LINE "${PHASE2}" '## Create Worktree' "phase-2-worktree.md heading order" exact
+  require_line BOOTSTRAP_HEAD_LINE "${PHASE2}" '## Bootstrap Worktree' "phase-2-worktree.md heading order" exact
+  require_line BOOTSTRAP_BASELINE_LINE "${PHASE2}" '## Baseline Gate Check' "phase-2-worktree.md heading order" exact
+  assert_line_order "phase-2-worktree.md heading order" '## Create Worktree' "${BOOTSTRAP_CREATE_LINE}" '## Bootstrap Worktree' "${BOOTSTRAP_HEAD_LINE}"
+  assert_line_order "phase-2-worktree.md heading order" '## Bootstrap Worktree' "${BOOTSTRAP_HEAD_LINE}" '## Baseline Gate Check' "${BOOTSTRAP_BASELINE_LINE}"
+  assert_bootstrap '( cd "<abs-worktree-path>" && sh "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh" )' \
+    "must invoke bootstrap-worktree.sh in one subshell Bash call"
+  assert_bootstrap '`--skip-setup`' "must pass --skip-setup on a dirty resumed worktree"
+  assert_bootstrap 'ticket mode' "must apply to ticket mode"
+  assert_bootstrap 'ticketless mode' "must apply to ticketless mode"
+  assert_bootstrap 'before the baseline gate' "must state it runs before the baseline gate"
+  assert_bootstrap 'git -C <worktreePath> status --short' "must gate setup on status --short on the attach route"
+  assert_bootstrap 'which is treated as non-empty, never as a clean worktree' "must treat a failing status --short as dirty"
+  assert_bootstrap 'a last line that is not one of the four statuses' "must stop as could not run on an unknown last line"
+  assert_bootstrap 'Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run' \
+    "must print the skipped-setup line"
+  assert_bootstrap 'never when the status is `unset`' "must not print the skip line when the status is unset"
+  assert_bootstrap '**bootstrap refused**' "must carry the distinct bootstrap refused stop wording"
+  assert_bootstrap '**bootstrap setup failed**' "must carry the distinct bootstrap setup failed stop wording"
+  assert_bootstrap '**bootstrap could not run**' "must carry the distinct bootstrap could not run stop wording"
+  assert_bootstrap 'BOOTSTRAP_LOG' "must name the setup log line"
+  assert_bootstrap 'no `AskUserQuestion`' "must forbid AskUserQuestion on a bootstrap stop"
+  assert_bootstrap 'left in place' "must leave the worktree and branch in place"
+  assert_bootstrap '/cenci:implement .plans/<filename>' "must tell the user to re-run the implement command"
+  assert_lacks "${BOOTSTRAP_WT}" 'run-gate.sh' \
+    "phase-2-worktree.md (## Bootstrap Worktree) -- parity marker order requires run-gate.sh to appear only in the Baseline section"
+  assert_lacks "${BOOTSTRAP_WT}" 'GATE_STATUS' \
+    "phase-2-worktree.md (## Bootstrap Worktree) -- parity marker order requires GATE_STATUS to appear only in the Baseline section"
+fi
+
 BASELINE_APPLICABILITY="$(extract_block_raw "${PHASE2}" '### 1. Applicability' '')"
 if [[ -z "${BASELINE_APPLICABILITY}" ]]; then
   fail "phase-2-worktree.md: could not locate '### 1. Applicability'"

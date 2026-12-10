@@ -145,6 +145,35 @@ assert_contains "${codex_content}" 'run `checkpoint.mjs block`, leave the goal a
 assert_contains "${codex_content}" 're-run `cenci run implement apply`' \
   "procedure-text: codex.md must tell the user to fix the baseline gate and re-run cenci run implement apply"
 
+# Bootstrap step (#1654): the same procedure text pins the bootstrap-worktree.sh
+# invocation, its status mapping, the distinct stop and the --skip-setup rule.
+assert_contains "${codex_content}" 'sh "${PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh"' \
+  "procedure-text: codex.md must invoke bootstrap-worktree.sh via \${PLUGIN_ROOT} (not \${CLAUDE_PLUGIN_ROOT})"
+
+assert_contains "${codex_content}" '`BOOTSTRAP_STATUS=unset` → proceed silently' \
+  "procedure-text: codex.md must document that BOOTSTRAP_STATUS=unset proceeds silently"
+
+assert_contains "${codex_content}" '`BOOTSTRAP_STATUS=refused` → stop as **bootstrap refused**' \
+  "procedure-text: codex.md must document BOOTSTRAP_STATUS=refused as the distinct 'bootstrap refused' stop condition"
+
+assert_contains "${codex_content}" '`BOOTSTRAP_STATUS=setup-failed` → stop as **bootstrap setup failed**' \
+  "procedure-text: codex.md must document BOOTSTRAP_STATUS=setup-failed as the distinct 'bootstrap setup failed' stop condition"
+
+assert_contains "${codex_content}" 'no `BOOTSTRAP_STATUS=` line → stop as **bootstrap could not run**' \
+  "procedure-text: codex.md must document a non-zero exit with no BOOTSTRAP_STATUS= line as the distinct 'bootstrap could not run' stop condition"
+
+assert_contains "${codex_content}" 'pass `--skip-setup` and print `Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run`' \
+  "procedure-text: codex.md must document the --skip-setup attach rule and its skip line"
+
+assert_contains "${codex_content}" 'a non-zero exit from it counts as non-empty, never as clean' \
+  "procedure-text: codex.md must treat a failing status --short as dirty on the attach route"
+
+assert_contains "${codex_content}" 'a last line that is not one of the four statuses' \
+  "procedure-text: codex.md must stop as could not run on an unknown last line"
+
+assert_contains "${codex_content}" 'tell the user to fix the bootstrap and re-run `cenci run implement apply`' \
+  "procedure-text: codex.md must tell the user to fix the bootstrap and re-run cenci run implement apply"
+
 # Wrong plugin-root var: ${CLAUDE_PLUGIN_ROOT} (the Claude-only var) would make
 # the run-gate.sh path unresolvable at Codex runtime -- codex.md must only use
 # ${PLUGIN_ROOT}.

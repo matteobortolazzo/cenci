@@ -32,3 +32,5 @@ one shell call; see `shell-rules` for client-specific approval behavior.
 
 ## .gitignore
 Ensure `.worktrees/` is in `.gitignore`.
+
+`/cenci:implement` can bootstrap a new worktree with gitignored files and a setup command through `worktreeBootstrap` in `.cenci/config.json` (see `configure/references/config-schema.md`).
