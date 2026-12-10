@@ -616,9 +616,10 @@ file. Overriding only the `args` of a built-in workflow still counts as `built-i
 A workflow can optionally define `sandboxArgs` to replace its host `args` when
 `sandboxCommand` is selected. Both support the same placeholders and merge
 independently; an empty array keeps the built-in value. For example, one-shot
-Claude uses host `args: ["--print", "--", "<prompt>"]`, but needs
-`sandboxArgs: ["--", "--print", "<prompt>"]` to forward print mode through
-`cenci open` rather than treating it as a launcher flag.
+Claude uses host `args: ["--print", "--output-format", "stream-json", "--verbose", "--",
+"<prompt>"]`, but needs `sandboxArgs: ["--", "--print", "--output-format", "stream-json",
+"--verbose", "<prompt>"]` to forward print mode through `cenci open` rather than
+treating it as a launcher flag.
 
 The built-in Codex workflows use the same mechanism so the sandbox launch names its
 agent: host `args` are `["<prompt>"]`, and `sandboxArgs` are `["--agent", "codex",
@@ -633,9 +634,16 @@ change a sandbox launch, set `sandboxArgs` too. A workflow you define yourself w
 `ci-repair` (and `babysit-review`, below) is a one-shot exception among the built-in
 workflows, so a finished repair never leaves an interactive prompt behind:
 
-- Claude host: `claude --print -- "/cenci:ci-repair {ticket}"` (`args: ["--print", "--",
-  "<prompt>"]`); sandbox: `cenci open -- --print "/cenci:ci-repair {ticket}"`
-  (`sandboxArgs: ["--", "--print", "<prompt>"]`).
+- Claude host: `claude --print --output-format stream-json --verbose --
+  "/cenci:ci-repair {ticket}"` (`args: ["--print", "--output-format", "stream-json",
+  "--verbose", "--", "<prompt>"]`); sandbox: `cenci open -- --print --output-format
+  stream-json --verbose "/cenci:ci-repair {ticket}"` (`sandboxArgs: ["--", "--print",
+  "--output-format", "stream-json", "--verbose", "<prompt>"]`). `cenci run` launches
+  each wrapped in [`cenci format-stream`](#readable-progress-and-self-closing-windows-cenci-format-stream)
+  (#1604): host `cenci format-stream -- claude [--model <m>] --print --output-format
+  stream-json --verbose -- <prompt>`, sandbox `cenci format-stream --sandbox -- cenci
+  open [--model <m>] -- --print --output-format stream-json --verbose <prompt>`. The
+  prefix is added at launch, not stored in `args`/`sandboxArgs`.
 - Codex host: `codex exec "$cenci:ci-repair {ticket}"` (`args: ["exec", "<prompt>"]`);
   sandbox: `cenci open --agent codex -- exec "$cenci:ci-repair {ticket}"`
   (`sandboxArgs: ["--agent", "codex", "--", "exec", "<prompt>"]`).
@@ -649,10 +657,25 @@ permission-bypass flags, so a denied tool ends the run with a reported failure.
 number. A custom `agents.<agent>.workflows.ci-repair` template is used verbatim, never
 rewritten to `--print` or `exec`, and must itself be finite, because babysit reads a
 live `<PR>-ci-repair` pane as a repair still running. Overriding only its `args` keeps
-the built-in finite `sandboxArgs` for sandbox launches.
+the built-in finite `sandboxArgs` for sandbox launches, formatter included. Verbatim
+also means per side for the formatter: a file that sets `args` runs the host argv exactly
+as configured, with no `cenci format-stream` prefix and no added flags, and one that sets
+`sandboxArgs` does the same for the sandbox argv; the side it leaves alone keeps its
+built-in argv and its formatter. Overriding only `command`, `sandboxCommand` or `model`,
+or setting an empty array, keeps the formatter. The same applies to `merge-repair`
+(Claude only). Codex workflows and every other built-in workflow are never wrapped.
+
+The sandbox attach flag follows the passthrough (#1604): the launcher runs `docker exec -i`
+(no pseudo-terminal) for a Claude print passthrough, meaning agent `claude`, no `--shell`
+and `--print` or `-p` before any `--` in the forwarded arguments, because print-mode Claude
+never reads the TTY and the formatter's piped stdin is not one. It runs `docker exec -it`
+for everything else: interactive Claude, a Claude passthrough of `exec x`, every Codex
+launch (`codex exec` included), `--shell`, and a `-p` that appears only after the `--`
+(inside the prompt section).
 
 `babysit-review` (#1472) is the supervisor-only review worker, one-shot the same way as
-`ci-repair`: Claude `--print` and `codex exec`, host and sandbox argv built like the
+`ci-repair`: Claude `--print` (with `--output-format stream-json --verbose`, under
+`cenci format-stream`) and `codex exec`, host and sandbox argv built like the
 `ci-repair` rows above, but running the `address-review` skill's finite receipt branch
 (the template key, not the skill, names the `<PR>-babysit-review` window). Its argument is
 `<PR> --receipt-nonce <nonce> discussion:<id>=<sha256>[:untrusted] …` (the suffix marks a
@@ -675,6 +698,54 @@ Known limitations: no `TokenReader` is wired for OpenCode yet, so it has no
 usage-budget headroom tracking (see [Budget headroom](#budget-headroom)
 below); and it has no one-token `open` shortcut yet (see the shortcut table
 below). `--agent opencode` currently refuses.
+
+### Readable progress and self-closing windows (`cenci format-stream`)
+
+`cenci run` wraps the built-in Claude `ci-repair`, `babysit-review` and `merge-repair`
+workers in `cenci format-stream` (#1604), so their tmux window shows live progress
+instead of staying blank until the run ends, ignores keys typed into it, and closes by
+itself shortly after Claude reports its result. You normally never type it; it appears in
+the `command:` line of `cenci run --dry-run`.
+
+```text
+cenci format-stream [--sandbox] -- <command> [args...]
+```
+
+Flags are read only before the first `--`; everything after it is the agent's argv. The
+agent runs as a child with stdin on `/dev/null`, stdout piped through the formatter and
+stderr passed straight to the pane. `--sandbox` (added only to the sandbox argv) also
+stops the in-container agent: it calls `sandbox.KillLaunch` with the `@cenci-launch-id`,
+`@cenci-container` and `@cenci-runtime` options of the formatter's own `$TMUX_PANE`,
+before signaling the host `docker exec` client. A missing or invalid tag prints
+`[cenci] in-container agent not stopped: <reason>` and the host child is still stopped.
+Without `--sandbox` no pane option is read.
+
+Each stream line is printed as text with control characters, ESC and DEL removed:
+
+| Prefix | Printed for |
+|---|---|
+| (none) | assistant text, as its text lines |
+| `[start] session <id>, model <model>` | the `system` `init` event |
+| `[tool] <name>: <summary>` | a `tool_use` block; the summary is the tool's main input (`command` for Bash, `file_path`, `pattern`, `description`, `url`, `query`, `skill`; otherwise the first string field) cut to 120 runes |
+| `[tool error] <first line>` | a `tool_result` with `is_error: true`, cut to 200 runes; other tool results print nothing |
+| `[result] <subtype>` | the `result` event, with `(error)`, turns, duration and cost when present; an error result adds an `[error] <first line>` line |
+| `[raw] <line>` | a line that is not a recognized event (plain text from `cenci open`, malformed JSON), capped at 2,000 bytes; a line over 8 MiB is cut there and printed once as `[raw] … [truncated]` |
+| `[cenci] <note>` | the formatter's own notes: `run ended without a result (<status>)`, `could not start <argv0>: <error>`, `in-container agent not stopped: <reason>`, `stream read failed: <err>` |
+
+After the first `result` the agent has 3 seconds to exit on its own. If it is still
+running the formatter sends SIGTERM, then SIGKILL after `CENCI_SANDBOX_REAP_GRACE_SECS`
+(default 5s), and exits, which closes the window; `cenci run` sets no `remain-on-exit`.
+A stream that ends without a `result`, or a SIGINT, SIGTERM or SIGHUP before one, stops
+the agent the same way and prints the `run ended without a result` note. When stdin is a
+terminal the formatter runs `stty -echo` for its lifetime and restores the saved state on
+exit; with any other stdin it runs no `stty`.
+
+Exit codes: `0` the result was not an error; `1` an error result, no result, or the
+command could not start; `2` usage error (no `--`, no command after it, or an unknown
+flag; one stderr line). `-h`/`--help` prints usage to stdout and exits `0`. Babysit does
+not read the exit code. A Claude run can emit an early `result` per background-task
+notification, which would stop a run still working on one; see
+[docs/babysit.md](docs/babysit.md).
 
 ## Local incident worker (`cenci incident`)
 
@@ -2863,8 +2934,9 @@ spent.
 CI repair launches as `cenci run ci-repair "<PR> PR #<PR> (<branch>) has failing CI
 checks: …"`: the leading PR number names the window `<PR>-ci-repair`, which the
 supervisor's liveness probe and the daemon's window cleanup both match on. The built-in
-template is one-shot (Claude `--print`, `codex exec`), so the worker exits when the
-repair ends. A live `<PR>-ci-repair`, `<PR>-merge-repair` or `<PR>-babysit-review` pane
+template is one-shot (Claude `--print --output-format stream-json --verbose` under
+`cenci format-stream`, `codex exec`), so the worker exits when the repair ends and the
+Claude window closes with it. A live `<PR>-ci-repair`, `<PR>-merge-repair` or `<PR>-babysit-review` pane
 of this repository in the recorded session (one pane inventory per tick, matched on its
 `@cenci-repo-dir`) suppresses another launch without consuming an attempt, and so does a live
 human-launched `<PR>-address-review` pane (it never exits by itself, so the hold note says to
@@ -3280,8 +3352,9 @@ A conflicting PR (`mergeStateStatus` `DIRTY`) is repaired by `cenci babysit`
 independently of `automerge.enabled` — this fires whether or not automerge is on.
 The supervisor launches `merge-repair` with `--agent claude --model opus`, including
 when its selected client is Codex or OpenCode. Its one-shot Claude print-mode
-worker exits after completion or failure so retries cannot stall at an interactive
-prompt. Host tool permissions remain in effect. Opus fetches the actual PR base from
+worker (`--print --output-format stream-json --verbose`, run under `cenci format-stream`)
+exits after completion or failure, closing its window, so retries cannot stall at an
+interactive prompt. Host tool permissions remain in effect. Opus fetches the actual PR base from
 origin, resolves conflicts in the PR worktree, runs the affected local gates and
 build/test/lint checks, and updates that branch with a SHA-pinned `--force-with-lease`.
 It preserves both branches' intent and stops for a concrete unresolved decision.

@@ -66,16 +66,17 @@ func reviewArg(nonce string) string {
 // wantReviewArgv is the argv the fake client must receive: the host template
 // verbatim, or, in the sandbox, the launcher's permission and model flags followed
 // by the passthrough -- after `exec` for Codex. The worker reuses the
-// address-review skill under the babysit-review window name.
+// address-review skill under the babysit-review window name. The Claude cells
+// carry the stream-json flags the formatter reads (#1604); Codex keeps its argv.
 func wantReviewArgv(c ciRepairCell, arg string) []string {
 	model := launcher.DefaultModel(c.agent)
 	switch {
 	case c.agent == "claude" && !c.sandbox:
-		return []string{"--print", "--", "/cenci:address-review " + arg}
+		return []string{"--print", "--output-format", "stream-json", "--verbose", "--", "/cenci:address-review " + arg}
 	case c.agent == "codex" && !c.sandbox:
 		return []string{"exec", "$cenci:address-review " + arg}
 	case c.agent == "claude":
-		return []string{"--dangerously-skip-permissions", "--model", model, "--print", "/cenci:address-review " + arg}
+		return []string{"--dangerously-skip-permissions", "--model", model, "--print", "--output-format", "stream-json", "--verbose", "/cenci:address-review " + arg}
 	default:
 		return []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", model, "$cenci:address-review " + arg}
 	}
@@ -274,6 +275,11 @@ func TestBabysitReviewMatrix_WorkerExits(t *testing.T) {
 				if got, want := w.clientArgv(t), wantReviewArgv(cell, arg); !slices.Equal(got, want) {
 					t.Errorf("client argv =\n %q\nwant\n %q", got, want)
 				}
+				wantExit := 0
+				if exit != "0" {
+					wantExit = 1
+				}
+				cell.assertFormatterOutput(t, shellCommand, out, wantExit)
 			})
 		}
 	}

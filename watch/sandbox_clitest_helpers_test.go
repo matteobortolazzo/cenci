@@ -240,7 +240,7 @@ func joinArgv(argv []string) string {
 //	                        sequence for a given owner runs the plain
 //	                        'agent-cli.sh update' only when the unpin call
 //	                        itself succeeds (#709).
-//	FAKE_ATTACH_EXIT     — exit code of the final `exec -it ...` attach
+//	FAKE_ATTACH_EXIT     — exit code of the final `exec -it ...` (or `exec -i ...`) attach
 //	FAKE_PLUGIN_MANIFEST — `cenci diagnose`'s best-effort plugin-manifest
 //	                        read, from either agent's marketplace.json
 //	                        (/home/dev/.claude/plugins/marketplaces/cenci/
@@ -573,7 +573,7 @@ inspect)
   esac
   ;;
 logs) fv LOGS "" ;;
-exec) if [ "$2" = "-it" ]; then exit "$(fe ATTACH)"; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
+exec) if [ "$2" = "-it" ]; then exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
 esac
 exit 0
 `
@@ -834,15 +834,23 @@ func openTestEnv(t *testing.T, fakeDir, assets string) (env []string, home, sock
 	return env, home, socketDir
 }
 
-// attachLine returns the final `exec -it ...` attach argv line from the call
-// log (the line the binary syscall.Exec'd the fake runtime with).
+// attachLine returns the final `exec -it ...` (or `exec -i ...` for a Claude
+// print passthrough, #1604) attach argv line from the call log (the line the
+// binary syscall.Exec'd the fake runtime with). The `-i` form must also carry
+// the attach-only `-e DISABLE_UPDATES=1` env so the stdin-piped
+// `exec -i -u dev ...` host-preferences helper call is never mistaken for it.
 func attachLine(t *testing.T, lines []string) string {
 	t.Helper()
-	line, ok := findLineWithPrefix(lines, "exec -it ")
-	if !ok {
-		t.Fatalf("expected an interactive attach exec, got calls:\n%s", strings.Join(lines, "\n"))
+	if line, ok := findLineWithPrefix(lines, "exec -it "); ok {
+		return line
 	}
-	return line
+	for _, line := range lines {
+		if strings.HasPrefix(line, "exec -i ") && strings.Contains(line, " -e DISABLE_UPDATES=1 ") {
+			return line
+		}
+	}
+	t.Fatalf("expected an attach exec, got calls:\n%s", strings.Join(lines, "\n"))
+	return ""
 }
 
 // dindRepoEnv builds a git-initialized repo (dind is only ever on in repo

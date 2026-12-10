@@ -1576,25 +1576,52 @@ func TestCodexExecPassthroughPlacesAgentFlagsAfterExec(t *testing.T) {
 // #1455: every other attach keeps the agent flags right after the binary: an
 // interactive Codex prompt, and Claude even when its passthrough is print mode
 // (the finite Claude ci-repair template) or happens to start with `exec`.
+//
+// #1604: only a Claude print passthrough (`--print`/`-p` before any `--`)
+// attaches with `-i`, because print-mode Claude never reads the TTY and the
+// stream formatter's piped stdin is not one; every other attach keeps `-it`.
 func TestNonCodexExecPassthroughKeepsAgentFlagsAfterBinary(t *testing.T) {
 	const prompt = "/cenci:ci-repair 42 PR #42 (b) has failing CI checks: lint."
+	const claudeBin = "/opt/cenci-agent/current/node_modules/.bin/claude"
+	const codexBin = "/opt/cenci-agent/current/node_modules/.bin/codex"
 	for _, tc := range []struct {
 		name, agent string
+		shell       bool
 		args, want  []string
 	}{
-		{"codex/interactive", "codex", []string{"$cenci:implement 42"}, []string{"exec", "-it", "c",
-			"/opt/cenci-agent/current/node_modules/.bin/codex",
+		{"codex/interactive", "codex", false, []string{"$cenci:implement 42"}, []string{"exec", "-it", "c",
+			codexBin,
 			"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "m", "$cenci:implement 42"}},
-		{"claude/print", "claude", []string{"--print", prompt}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
-			"/opt/cenci-agent/current/node_modules/.bin/claude",
+		{"codex/print-flag-stays-tty", "codex", false, []string{"--print", prompt}, []string{"exec", "-it", "c",
+			codexBin,
+			"--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--model", "m", "--print", prompt}},
+		{"claude/interactive", "claude", false, []string{"/cenci:implement 42"}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
+			claudeBin,
+			"--dangerously-skip-permissions", "--model", "m", "/cenci:implement 42"}},
+		{"claude/print", "claude", false, []string{"--print", prompt}, []string{"exec", "-i", "-e", "DISABLE_UPDATES=1", "c",
+			claudeBin,
 			"--dangerously-skip-permissions", "--model", "m", "--print", prompt}},
-		{"claude/exec-word", "claude", []string{"exec", "x"}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
-			"/opt/cenci-agent/current/node_modules/.bin/claude",
+		{"claude/print-short", "claude", false, []string{"-p", prompt}, []string{"exec", "-i", "-e", "DISABLE_UPDATES=1", "c",
+			claudeBin,
+			"--dangerously-skip-permissions", "--model", "m", "-p", prompt}},
+		{"claude/print-with-stream-flags", "claude", false,
+			[]string{"--print", "--output-format", "stream-json", "--verbose", prompt},
+			[]string{"exec", "-i", "-e", "DISABLE_UPDATES=1", "c", claudeBin,
+				"--dangerously-skip-permissions", "--model", "m", "--print", "--output-format", "stream-json", "--verbose", prompt}},
+		{"claude/print-after-double-dash-stays-tty", "claude", false, []string{"--", "-p", prompt}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
+			claudeBin,
+			"--dangerously-skip-permissions", "--model", "m", "--", "-p", prompt}},
+		{"claude/long-print-after-double-dash-stays-tty", "claude", false, []string{"--resume", "--", "--print", prompt}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
+			claudeBin,
+			"--dangerously-skip-permissions", "--model", "m", "--resume", "--", "--print", prompt}},
+		{"claude/exec-word", "claude", false, []string{"exec", "x"}, []string{"exec", "-it", "-e", "DISABLE_UPDATES=1", "c",
+			claudeBin,
 			"--dangerously-skip-permissions", "--model", "m", "exec", "x"}},
+		{"claude/shell-with-print-stays-tty", "claude", true, []string{"--print", prompt}, []string{"exec", "-it", "c", "/bin/bash"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			argv := buildAgentExecArgv("c", tc.agent, agentCmdArgsFor(launchCtx{Agent: tc.agent, Model: "m"}), nil,
-				Options{Agent: tc.agent, AgentArgs: tc.args})
+				Options{Agent: tc.agent, AgentArgs: tc.args, Shell: tc.shell})
 			if !slices.Equal(argv, tc.want) {
 				t.Errorf("argv = %q, want %q", argv, tc.want)
 			}
