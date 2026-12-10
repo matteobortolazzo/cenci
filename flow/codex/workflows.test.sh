@@ -1156,7 +1156,7 @@ if goal_start red-baseline created; then
   goal_expect "red baseline" created needs-input baseline worktree
   goal_resume "red baseline" baseline
 fi
-goal_row_has 'red baseline' 'no goal call' '`needs-input`' 'left unchanged'
+goal_row_has 'red baseline' 'no goal call' '`needs-input`' 'left unchanged' 'bootstrap-worktree.sh'
 goal_row_lacks_complete 'red baseline'
 # tool error: at create time no outcome is recorded (goal stays null); at complete time the created goal is kept.
 if goal_repo tool-error-create; then

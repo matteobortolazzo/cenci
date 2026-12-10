@@ -69,6 +69,15 @@ executed via `sh -c` without further sanitization. The only externally
 influenced input to `run-gate.sh` is the optional `slug` argument, which is
 never string-interpolated into a shell command or jq program.
 
+**Bootstrap precedes the gate.** `/cenci:implement` Phase 2 runs
+`flow/hooks/scripts/bootstrap-worktree.sh` after creating the worktree and
+before the Baseline Gate Check, so gitignored inputs (`.env` files, local
+config) and an optional install step exist before the gate runs. A bootstrap
+`refused`, `setup-failed` or could-not-run result hard-stops before the gate.
+Its `worktreeBootstrap.setupCommand` shares `gateCommand`'s trust boundary: it
+comes only from trusted, committed `.cenci/config.json` content and runs via
+`sh -c`. See `flow/skills/configure/references/config-schema.md`.
+
 ## Reading gate output
 
 `GATE_STATUS=` and `GATE_LOG=` are position-independent, additive lines:

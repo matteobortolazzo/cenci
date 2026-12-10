@@ -49,6 +49,38 @@ Create the worktree:
 
 All subsequent phases run inside the worktree. Use absolute paths rooted at `<worktree-path>` when delegating file edits.
 
+## Bootstrap Worktree
+
+Before the baseline gate, copy the gitignored files the project needs into the new worktree and run its optional setup command, so the baseline is not red for want of a `.env` or a dependency install. The `worktreeBootstrap` key is hand-edited in the committed `.cenci/config.json` and documented in `skills/configure/references/config-schema.md`.
+
+### Applicability
+
+Run this step in every mode — ticket mode (`--slug`, reuse `--attach`, resume attach) and ticketless mode — after `## Create Worktree` and before the baseline gate. A config with no `worktreeBootstrap` key makes the script report `unset`: nothing is copied, nothing is printed, and Phase 2 continues unchanged.
+
+**Attach route (resume).** When `## Create Worktree` took the resume attach route, re-run `git -C <worktreePath> status --short`. When it is non-empty — or when that command exits non-zero, which is treated as non-empty, never as a clean worktree — add the single argument `--skip-setup` to the invocation below and, once the result below is interpreted, print `Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run` (never when the status is `unset`, since nothing was configured to skip). The script still copies entries whose destination is missing and never overwrites an existing file, but it does not run `setupCommand` on a worktree the crashed run left dirty. A clean worktree runs the setup command normally.
+
+### Invoke
+
+Run it as its own single Bash call — one subshell that both `cd`s to the absolute worktree path and runs the script, never relying on an inherited `cd` from a prior call:
+
+```bash
+( cd "<abs-worktree-path>" && sh "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/bootstrap-worktree.sh" )
+```
+
+### Interpret
+
+The last stdout line is always `BOOTSTRAP_STATUS=<unset|done|refused|setup-failed>`; a setup failure also prints `BOOTSTRAP_LOG=<absolute path>` on the line just before it. Match the exit code and that last non-empty line together, and fail closed:
+
+- `BOOTSTRAP_STATUS=unset` (exit 0) → print nothing and proceed.
+- `BOOTSTRAP_STATUS=done` (exit 0) → relay the script's notice lines (copy summary, skipped missing sources, setup success) and proceed. Setup output is not printed on success.
+- `BOOTSTRAP_STATUS=refused` (exit 1) → stop as **bootstrap refused** — the refusal reason is on stderr.
+- `BOOTSTRAP_STATUS=setup-failed` (exit 1) → stop as **bootstrap setup failed**. The stdout carries the tail of the setup output (at most `cenci.gateOutputLines` lines, default 120), a failure or timeout line and `BOOTSTRAP_LOG=`; read the full log with `Grep`, then `Read` only the failing region. The printed tail is whatever the setup command wrote; the "never prints file contents" guarantee covers copied files only.
+- A non-zero exit with **no** `BOOTSTRAP_STATUS=` line, an exit code that disagrees with the last line, a missing last line, or a last line that is not one of the four statuses → stop as **bootstrap could not run** — a script or config error (malformed `worktreeBootstrap`, missing `jq` or `ps`, not a linked worktree), reported with visibly different wording from the other two.
+
+### Stop on failure
+
+On any of the three stops, hard-stop before the baseline gate and Phase 3 and report the captured stdout and stderr, naming which stop it was. Call no `AskUserQuestion` — there is no choice to offer here, only a report. State explicitly that the worktree and branch are left in place, and that the user should fix the bootstrap configuration or setup and re-run `/cenci:implement .plans/<filename>` to retry; a resumed run copies only the entries still missing.
+
 ## Baseline Gate Check
 
 Before handing off to Phase 3, confirm the worktree's own baseline is green — a repository that's already broken shouldn't have new work piled on top of it.

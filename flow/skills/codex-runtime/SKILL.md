@@ -159,7 +159,7 @@ Run once per `apply`, after `verify` passes and after the workflow's own stop-on
 
 ### Stop step
 
-A question to the user, a red or unrunnable baseline gate, a native-tool error (a goal tool error included), a failed `gh pr create`, or a budget or usage limit (the client marking the goal budget-limited or usage-limited, or implement's `Context: low` split signal) all stop the same way: run `checkpoint.mjs block` for the current phase, report, and end the turn. The unfinished state stays in the checkpoint (`needs-input`, `lastCompletedGate` unchanged) so the next `apply` resumes from it. The goal is left exactly as it is, and a stop never marks the objective complete. cenci never invents a clear or pause operation. Only when the running client exposes a pause or blocked transition, and only under the conditions of that client's own contract, may a run use it, never on cenci's own initiative.
+A question to the user, a red or unrunnable baseline gate, a failed or refused worktree bootstrap, a native-tool error (a goal tool error included), a failed `gh pr create`, or a budget or usage limit (the client marking the goal budget-limited or usage-limited, or implement's `Context: low` split signal) all stop the same way: run `checkpoint.mjs block` for the current phase, report, and end the turn. The unfinished state stays in the checkpoint (`needs-input`, `lastCompletedGate` unchanged) so the next `apply` resumes from it. The goal is left exactly as it is, and a stop never marks the objective complete. cenci never invents a clear or pause operation. Only when the running client exposes a pause or blocked transition, and only under the conditions of that client's own contract, may a run use it, never on cenci's own initiative.
 
 ### Complete step
 
@@ -173,7 +173,7 @@ Run only when the checkpoint's `goal` is `created`: with `skipped-active` or `un
 | no goal | no goal, or only a `complete` one | `create_goal` with the objective `Complete approved plan <path> through an open PR` | `goal` `created` |
 | no tools | the client exposes no goal tools | no goal call; checkpoint-only recovery | `goal` `unavailable`; the run continues |
 | ambiguity | execution needs a human answer | no goal call; the goal is left unchanged | `block`, status `needs-input` |
-| red baseline | `run-gate.sh` reports red, or cannot run | no goal call; the goal is left unchanged | `block` at `baseline`, status `needs-input` |
+| red baseline | `run-gate.sh` reports red, or cannot run; or `bootstrap-worktree.sh` reports `refused` or `setup-failed`, or cannot run | no goal call; the goal is left unchanged | `block` at `baseline`, status `needs-input` |
 | tool error | a native tool returns an error, or an error from an invoked goal tool | no goal call; never downgraded to `unavailable` (`unavailable` is only for tools absent before any call) | `block`, status `needs-input`; a failed create records no `goal` |
 | budget exhaustion | goal budget or usage limit, or `Context: low` | no goal call; the goal is left unchanged | `block`, status `needs-input` |
 | PR success | `gh pr create` succeeded (Gate C passed in maintain) | `update_goal({status:"complete"})` only when `goal` is `created` | status `complete` |

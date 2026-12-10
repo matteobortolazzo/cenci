@@ -368,7 +368,7 @@ extract_gate_check_section() {
 
 # extract_create_worktree_section <phase-2-worktree-md-content>
 # Returns phase-2-worktree.md's "## Create Worktree" section body only
-# (through the next "## "-level heading, "## Baseline Gate Check").
+# (through the next "## "-level heading, "## Bootstrap Worktree").
 extract_create_worktree_section() {
   awk '
     /^## Create Worktree$/ { on=1 }

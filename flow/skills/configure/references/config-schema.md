@@ -74,7 +74,7 @@ The `cenci` field is optional. If present, preserve existing user values during 
 - `diffContextMode` — `"inline"` passes small diffs directly to reviewers; `"file"` writes the diff to this implement run's artifact directory (`$RUN_DIR/diff.patch` — see implement Phase 6 + 7) and passes paths so reviewers read targeted hunks. Default: `"inline"`.
 - `liteReviewEnabled` — `true` (default) lets Phase 6 + 7 classify each diff into `full` (all three reviewers), `lite-docs` (no reviewers, docs-only), or `lite-small` (`code-reviewer` only, small config/data-only diffs); `false` forces the full trio on every run regardless of diff size or content. See Phase 6 + 7 for the precedence-ordered classification rules.
 - `planComment` — `true` makes implement Phase 1 also post the saved plan as a ticket comment (ticket mode only) right before marking the ticket `Planned` (the label call stays the last ticket edit — it records the plan-freshness baseline), for audit / off-host visibility; `.plans/` stays the executable source of truth. Default: `false` (no comment).
-- `gateOutputLines` — the number of trailing lines of a gate command's combined stdout+stderr that `hooks/scripts/run-gate.sh` prints (see `docs/health-gates.md`); the full untruncated output stays retrievable at `GATE_LOG` on a red gate. Default: `120`.
+- `gateOutputLines` — the number of trailing lines of a gate command's combined stdout+stderr that `hooks/scripts/run-gate.sh` prints (see `docs/health-gates.md`); the full untruncated output stays retrievable at `GATE_LOG` on a red gate. It also bounds the setup-output tail `hooks/scripts/bootstrap-worktree.sh` prints on a failed `worktreeBootstrap.setupCommand` (full output at `BOOTSTRAP_LOG`). Default: `120`.
 
 Configure always writes `sandbox: { "enabled": false }` in `.claude/settings.json` (no `network`/`excludedCommands`/`autoAllowBashIfSandboxed`) — the cenci-sandbox container is the security boundary. The config no longer carries `profile` or `sandboxEnabled` fields; re-config strips them from older configs (see the migration-removal list below).
 
@@ -271,6 +271,28 @@ Each project entry's `gateCommand` is optional — unlike `lintCommand`, its pre
 ```
 
 Existing single-project configs (no `isMonorepo` field) work unchanged.
+
+`worktreeBootstrap` is an optional **top-level** object — there is **no configure question for it**; like `babysitInterval` above it is hand-edited, and merge semantics (step 6 in `phases/write-config.md`) preserve a hand-added value untouched across reconfiguration. A `worktreeBootstrap` key inside a `projects[]` entry is ignored; use repo-root-relative paths such as `flow/.env` to reach a project directory. `/cenci:implement` Phase 2 (and the Codex mirror) runs `hooks/scripts/bootstrap-worktree.sh` after creating the worktree and before the baseline gate: it copies gitignored files from the main checkout into the new worktree and runs an optional setup command. The object is read from the new worktree's own working-tree `.cenci/config.json` — the committed base-branch copy on a fresh worktree, and on a resume whatever edits that worktree already holds; the same file `run-gate.sh` reads — so uncommitted edits in the main checkout cannot steer what is copied or executed. Absent or `null`, the key changes nothing. All fields are optional:
+
+```json
+"worktreeBootstrap": {
+  "copy": [".env", "flow/.env.local", "config/local.json"],
+  "setupCommand": "npm ci",
+  "setupTimeoutSeconds": 600,
+  "maxFiles": 1000,
+  "maxBytes": 104857600
+}
+```
+
+- `copy` — an array of non-empty strings: literal repo-root-relative paths, each copied from the main checkout to the same relative path in the worktree. No globs or negations. Default: none (an empty array copies nothing). Every entry is validated before anything is copied, all-or-nothing: no absolute path, no `.`/`..` segment, no entry text with a `.git` segment or a leading `.worktrees` segment, no leading `:`, no control character, no symlink resolving outside the main checkout root (the entry itself or one inside a listed directory), and the path must be gitignored in the new worktree (a directory is checked with a trailing `/`; the check uses the environment's git excludes, including any global ignore file). One trailing `/` is ignored. A source missing from the main checkout is skipped with a one-line notice, and a destination that already exists is never overwritten. Copies preserve permission bits, and symlinks that stay inside the checkout are copied as symlinks.
+- `setupCommand` — a string run with `sh -c` from the worktree root after the copy. Empty or absent means no setup. Default: none. It has the **same trust boundary as `gateCommand`**: it is executed as a shell command, so it must come only from trusted committed configuration, never from untrusted input.
+- `setupTimeoutSeconds` — a positive integer; a command still running after it is terminated together with its child processes. Default: `600`.
+- `maxFiles` — a positive integer cap on the non-directory items in the entries actually copied. Default: `1000`.
+- `maxBytes` — a positive integer cap on the summed regular-file bytes of the entries actually copied. Default: `104857600` (100 MiB). Dependency trees belong in `setupCommand`, not `copy`.
+
+A field present with a wrong type, a non-positive or non-integer number, or `null` is malformed: the script exits non-zero without a status line, naming `worktreeBootstrap.<field>` (an absent field takes its default). The stdout envelope mirrors `run-gate.sh`'s: the last line is always `BOOTSTRAP_STATUS=<unset|done|refused|setup-failed>` (`unset`/`done` exit 0, `refused`/`setup-failed` exit 1), and a setup failure prints the output tail (bounded by `gateOutputLines`), a timeout or exit-status line and `BOOTSTRAP_LOG=<absolute path>` just before it. A non-zero exit with no status line means the script could not run. On a successful setup the output is discarded and only a summary line is printed.
+
+On the resume attach route the script copies only entries whose destination is missing, and Phase 2 runs the setup command only when `git -C <worktreePath> status --short` is empty (it passes `--skip-setup` otherwise).
 
 The `automerge` field is optional. `### Autonomy Settings` question 14 in `phases/autonomy-settings.md` offers to
 scaffold a conservative starter block only when absent (top-level or per-`projects[]`).

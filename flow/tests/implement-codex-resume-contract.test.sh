@@ -555,7 +555,9 @@ if [[ -n "${PERSIST_PARA:-}" ]]; then
   assert_order "codex.md persist/worktree step order" "${PERSIST_PARA}" \
     "${PERSIST_ANCHOR}" \
     'cenci pipeline prepare <id>' 'cenci pipeline plan <id>' 'cenci pipeline plan <id> --approve' 'cenci pipeline artifact <id> --plan' \
-    '`checkpoint.mjs advance`' 'cenci pipeline worktree <id> --slug <slug>' 'cenci pipeline execute <id>' 'run-gate.sh'
+    '`checkpoint.mjs advance`' 'cenci pipeline worktree <id> --slug <slug>' 'cenci pipeline execute <id>' 'bootstrap-worktree.sh' 'run-gate.sh'
+  assert_contains "${PERSIST_PARA}" 'Bootstrap setup: skipped — resumed worktree has <m> uncommitted files from the crashed run' \
+    "the bootstrap step must carry the skipped-setup line for a dirty resumed worktree (#1654)"
   assert_contains "${PERSIST_PARA}" 'cenci pipeline artifact <id> --plan <plan-path>` in that order, where `<plan-path>` is the `.plans/<id>-<slug>.md` the persist step wrote on a new-plan apply, or the saved plan file from `artifacts[0]` of the `plan-check` result' \
     "the apply step must pass the plan path to artifact --plan for both apply kinds"
   assert_contains "${PERSIST_PARA}" 'a new-plan apply uses the file the persist step wrote at `resolved.planPath` and apply never rewrites it' \
