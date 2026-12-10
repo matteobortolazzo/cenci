@@ -54,7 +54,7 @@ engineering conventions and native workflow foundations described in
 | `/cenci:refactor [scope]` | Analyze a codebase with specialized subagents and propose refactoring tickets |
 | `/cenci:review <pr-number \| file-paths>` | Review code with specialized security, quality, and silent-failure subagents; in PR mode the acceptance reviewer grades the PR against its ticket first |
 | `/cenci:close <parent-ticket-id>` | Close a split parent only after every child is closed and the acceptance reviewer has compared the parent's original criteria and edge cases, item by item, against the merged child PRs — a partial or missing item becomes a new child instead |
-| `/cenci:address-review <pr-number>` | Address PR review comments — fetch, evaluate, fix, reply, push, re-request review |
+| `/cenci:address-review <pr-number> \| --notes <abs-path> [--worktree <abs-path>]` | Address PR review comments — fetch, evaluate, fix, reply, push, re-request review. `--notes` is a local notes mode for before a PR exists: it resolves your line-anchored notes file against the worktree's diff, fixes only the notes that anchor, and leaves the changes uncommitted with a per-note report |
 | `/cenci:babysit <pr-number>` | Persistent PR follow-through — periodically checks CI and new review comments and drives them to resolution until the PR merges or closes |
 | `/cenci:sync` | Pull latest main, rebase active worktrees, prune stale remotes, clean up merged branches |
 | `/cenci:maintain [structure\|docs\|clients\|rules\|backlog]` | Audit and repair the project's workflow structure, documentation and generated indexes, client-adapter consistency (Claude Code, Codex, OpenCode), accumulated rules, and the open `Followup` backlog — `rules` replaces the retired garden skill. Runs the four repo-audit modes by default, or a single named mode; `backlog` mutates GitHub issues instead of repo files and is excluded from the default run, so it must be requested explicitly. Reports findings with proposed repairs for approval, then applies them in one PR (except `backlog`, which applies as GitHub-issue mutations, no PR). Independent of lazyboards |
@@ -179,7 +179,7 @@ companion) for every skill, including the internal ones not listed above.
 
 | Skill | Procedure files | Reference skills | Scripts | Agents |
 |---|---|---|---|---|
-| `address-review` | codex.md | babysit, codex-runtime, configure, implement, maintain, pr-comment-filter, project-core, refactor, refine, shell-rules, subagent-safety, verify-ui | — | domain-specialist |
+| `address-review` | codex.md | babysit, codex-runtime, configure, implement, maintain, pr-comment-filter, project-core, refactor, refine, shell-rules, subagent-safety, verify-ui | resolve-notes.sh | domain-specialist |
 | `attachments` | — | shell-rules | — | context-gatherer |
 | `babysit-attention` | codex.md | codex-runtime, merge-repair, project-core, shell-rules, subagent-safety | — | — |
 | `babysit` | — | babysit-attention, ci-repair, merge-repair, project-core, shell-rules | — | — |

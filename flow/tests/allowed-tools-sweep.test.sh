@@ -470,7 +470,8 @@ Bash(git commit:*)
 Bash(git push origin:*)
 Bash(jq -n:*)
 Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)
-Bash(printenv CENCI_ATTENDED)'
+Bash(printenv CENCI_ATTENDED)
+Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*)'
   check_bash_grant_set "${address_review_path}" "${ADDRESS_REVIEW_EXPECTED_GRANTS}" "skills/address-review/SKILL.md"
   assert_dropped_blanket_grants "${address_review}" "skills/address-review/SKILL.md"
 
