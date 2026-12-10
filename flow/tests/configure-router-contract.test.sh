@@ -94,6 +94,15 @@
 #                                 non-zero migration exit stops configure
 #   * case_1448_adapter_wording   (#1448) the configure files no longer describe
 #                                 generated CLAUDE.md adapters as unconditional output
+#   * case_configure_fixture_diff_no_host_values  (#1666) BEHAVIOR: runs the
+#                                 scripted step 6 overlay chain (sandbox merge,
+#                                 q13/q14/q15, the two leaf overlays, the ledger)
+#                                 on a fixture git repo beside a host config that
+#                                 holds an onboarding record, an absolute checkout
+#                                 path and a session name, and asserts the fixture's
+#                                 `git diff` content lines carry none of the three
+#                                 and no `dispatchEnroll` (custom and default `cenci`
+#                                 session runs)
 #
 # Pinned constants, never derived from the doc under test. Every absence check
 # is paired with an existence marker (flow/docs/shell-scripting-gotchas.md) so
@@ -2185,6 +2194,207 @@ case_1448_adapter_wording() {
   assert_contains_ws "${guidance_phase}" 'explicitly imported from `AGENTS.md` or a fallback adapter' "1448 wording: step 2 names AGENTS.md or a fallback adapter as the .claude/rules importer"
 }
 
+# --- #1666: configure PR fixture diff ------------------------------------------
+# The rule "no machine-local offer record, absolute path or session name in the
+# configure PR" (FLEET_NOT_RECORDED) is prose; this case runs the scripted part of
+# step 6 on a fixture repo and checks the resulting `git diff`. The programs are
+# extracted from the docs under test between their markers, never copied here.
+
+# extract_marked_block_raw <content> <begin-marker> <end-marker> -- lines strictly
+# between the marker lines (column 0), fence-delimiter lines removed. Pure.
+extract_marked_block_raw() {
+  local content="$1" begin_marker="$2" end_marker="$3"
+  awk -v b="${begin_marker}" -v e="${end_marker}" '
+    index($0, e) == 1 { on=0 }
+    on && index($0, "```") != 1 { print }
+    index($0, b) == 1 { on=1 }
+  ' <<<"${content}"
+}
+
+# extract_overlay <content> <marker-name> -- the jq program between
+# `<!-- cenci:<marker-name>:begin -->` and `<!-- cenci:<marker-name>:end -->`. Pure.
+extract_overlay() {
+  extract_marked_block_raw "$1" "<!-- cenci:$2:begin -->" "<!-- cenci:$2:end -->"
+}
+
+# diff_content_lines <diff-text> -- the `+`/`-` lines inside a unified diff's hunks.
+# Git's header lines (`diff --git`, `index`, `---`, `+++`) come before the first
+# `@@` and are dropped: the fixture path `.cenci/config.json` contains `cenci`, so
+# a scan over the whole diff would match its own headers. Pure.
+diff_content_lines() {
+  awk '
+    /^diff --git/ { inhunk=0; next }
+    /^@@/ { inhunk=1; next }
+    inhunk && /^[+-]/ { print }
+  ' <<<"$1"
+}
+
+# configure_host_leaks <content> <needle>... -- prints each needle that occurs in
+# <content> as a literal string. An empty needle is a test bug and is reported as a
+# hit so it can never pass vacuously. Pure.
+configure_host_leaks() {
+  local content="$1" needle
+  shift
+  for needle in "$@"; do
+    if [[ -z "${needle}" ]]; then
+      printf '%s\n' '<empty needle>'
+    elif grep -qF -- "${needle}" <<<"${content}"; then
+      printf '%s\n' "${needle}"
+    fi
+  done
+}
+
+# apply_overlay_checked <label> <program> <config-json> [jq args...] -- run one
+# overlay and gate it like step 6 does (jq exits 0 and `jq -e 'type == "object"'`;
+# `jq empty` would pass an empty output). Sets OVERLAY_RESULT; returns 1 after
+# fail() on a missing program, a jq error or a non-object result. Not for $(...).
+OVERLAY_RESULT=""
+apply_overlay_checked() {
+  local label="$1" program="$2" cfg="$3" out
+  shift 3
+  if [[ -z "${program}" ]]; then
+    fail "${label}: overlay program extracted empty (marker missing or moved?)"
+    return 1
+  fi
+  if ! out="$(printf '%s' "${cfg}" | jq -c "$@" "${program}")"; then
+    fail "${label}: jq exited non-zero running the overlay"
+    return 1
+  fi
+  if ! printf '%s' "${out}" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    fail "${label}: overlay result is not a JSON object"
+    return 1
+  fi
+  OVERLAY_RESULT="${out}"
+}
+
+# configure_fixture_scan_self_test -- non-vacuity: the scan must flag host values on
+# a diff content line, and must not flag a header line that merely contains `cenci`.
+configure_fixture_scan_self_test() {
+  local label="configure fixture scan self-test" leaked_diff header_only_diff content leaks needle
+  leaked_diff=$'diff --git a/.cenci/config.json b/.cenci/config.json\nindex 1111111..2222222 100644\n--- a/.cenci/config.json\n+++ b/.cenci/config.json\n@@ -1,2 +1,4 @@\n {\n+  "session": "cenci",\n+  "dispatchEnroll": {},\n+  "dir": "/srv/host/checkout"\n }'
+  content="$(diff_content_lines "${leaked_diff}")"
+  leaks="$(configure_host_leaks "${content}" '"session"' '"cenci"' 'dispatchEnroll' '/srv/host/checkout')"
+  for needle in '"session"' '"cenci"' 'dispatchEnroll' '/srv/host/checkout'; do
+    [[ "${leaks}" == *"${needle}"* ]] || fail "${label}: a host value on a diff content line was not flagged: [${needle}]"
+  done
+  header_only_diff=$'diff --git a/.cenci/config.json b/.cenci/config.json\nindex 1111111..2222222 100644\n--- a/.cenci/config.json\n+++ b/.cenci/config.json\n@@ -1,3 +1,3 @@\n {\n-  "a": 1,\n+  "a": 2\n }'
+  content="$(diff_content_lines "${header_only_diff}")"
+  [[ -n "${content}" ]] || fail "${label}: content extractor dropped the hunk's +/- lines"
+  [[ -n "$(configure_host_leaks "${header_only_diff}" '"cenci"' 'cenci/config.json')" ]] \
+    || fail "${label}: test bug: the synthetic headers no longer contain a cenci token"
+  [[ -z "$(configure_host_leaks "${content}" '"cenci"' 'cenci/config.json' '"session"')" ]] \
+    || fail "${label}: git header lines leaked into the scanned content lines"
+}
+
+# configure_fixture_run <work-dir> <run-name> <host-session> -- one fixture run: a
+# committed baseline `.cenci/config.json`, a host config under an isolated
+# XDG_CONFIG_HOME, the full step 6 overlay chain in its documented order, the result
+# written back, and the `git diff` content lines scanned for the host values.
+configure_fixture_run() {
+  local work="$1" run="$2" host_session="$3"
+  local label="configure fixture (${run})"
+  local base="${work}/${run}"
+  local repo="${base}/repo" xdg="${base}/xdg" home="${base}/home"
+  local hostcfg="${xdg}/cenci/config.json"
+  local host_repo='host-owner/host-onboarded-repo-4821'
+  local host_dir="/srv/host-sentinel-4821/${run}/checkout"
+  local -a git=(env "HOME=${home}" "XDG_CONFIG_HOME=${xdg}" GIT_CONFIG_NOSYSTEM=1 git -C "${repo}")
+  local baseline='{"configVersion":"1.0.0","projects":[{"name":"app","path":".","automerge":{"maxChangedFiles":3}}],"automerge":{"maxChangedFiles":5},"configureOffered":["stack"]}'
+
+  local q13 q14 q15 confirm leaf ledger
+  q13="$(extract_overlay "${autonomy_phase}" configure-q13-switch)"
+  q14="$(extract_overlay "${autonomy_phase}" configure-q14-remove)"
+  q15="$(extract_overlay "${autonomy_phase}" configure-q15-switch)"
+  confirm="$(extract_overlay "${autonomy_phase}" configure-confirm-before-apply)"
+  leaf="$(extract_overlay "${autonomy_phase}" configure-refinement-automerge)"
+  ledger="$(extract_overlay "${write_config_phase}" configure-offered-ledger)"
+
+  mkdir -p "${repo}/.cenci" "${xdg}/cenci" "${home}" || { fail "${label}: cannot create the fixture directories"; return; }
+
+  # Fixture repo with a committed, pretty-printed baseline.
+  "${git[@]}" init -q || { fail "${label}: git init failed"; return; }
+  jq . <<<"${baseline}" > "${repo}/.cenci/config.json" || { fail "${label}: cannot write the baseline config"; return; }
+  "${git[@]}" add .cenci/config.json || { fail "${label}: git add failed"; return; }
+  "${git[@]}" -c user.name=fixture -c user.email=fixture@example.invalid -c commit.gpgsign=false commit -q -m baseline \
+    || { fail "${label}: git commit failed"; return; }
+
+  # Host config: onboarding record, absolute checkout path and session name.
+  jq -n --arg repo "${host_repo}" --arg dir "${host_dir}" --arg session "${host_session}" \
+    '{dispatch: {repos: [{repo: $repo, dir: $dir, session: $session, mode: "pr-only"}]}, onboarding: {($repo): {offered: true}}}' \
+    > "${hostcfg}" || { fail "${label}: cannot write the host config"; return; }
+  local host_before
+  host_before="$(cat "${hostcfg}")" || { fail "${label}: cannot read the host config"; return; }
+
+  # Step 6 overlay order: sandbox merge stdout, q13/q14/q15, leaf overlays, ledger.
+  local cfg
+  if ! cfg="$(HOME="${home}" XDG_CONFIG_HOME="${xdg}" bash "${CONFIGURE_DIR}/scripts/merge-sandbox-config.sh" "${repo}/.cenci/config.json" --dockerfile true --dind false --azure false)"; then
+    fail "${label}: merge-sandbox-config.sh exited non-zero"
+    return
+  fi
+  printf '%s' "${cfg}" | jq -e 'type == "object"' >/dev/null 2>&1 || { fail "${label}: merge-sandbox-config.sh output is not a JSON object"; return; }
+  apply_overlay_checked "${label}: q13-switch" "${q13}" "${cfg}" --arg autonomy lean || return
+  cfg="${OVERLAY_RESULT}"
+  apply_overlay_checked "${label}: q14-remove" "${q14}" "${cfg}" || return
+  cfg="${OVERLAY_RESULT}"
+  apply_overlay_checked "${label}: q15-switch" "${q15}" "${cfg}" --arg autonomy lean || return
+  cfg="${OVERLAY_RESULT}"
+  apply_overlay_checked "${label}: confirm-before-apply" "${confirm}" "${cfg}" --argjson confirmBeforeApply true || return
+  cfg="${OVERLAY_RESULT}"
+  apply_overlay_checked "${label}: refinement-automerge" "${leaf}" "${cfg}" --arg automerge eligible || return
+  cfg="${OVERLAY_RESULT}"
+  apply_overlay_checked "${label}: offered-ledger" "${ledger}" "${cfg}" \
+    --argjson offered '["planning","automerge","refinement","refinement.confirmBeforeApply","refinement.automerge"]' || return
+  cfg="${OVERLAY_RESULT}"
+
+  printf '%s' "${cfg}" | jq . > "${repo}/.cenci/config.json" || { fail "${label}: cannot write the result config"; return; }
+
+  local diff_out content leaks
+  diff_out="$("${git[@]}" diff --no-color --no-ext-diff -- .cenci/config.json)" || { fail "${label}: git diff failed"; return; }
+  content="$(diff_content_lines "${diff_out}")"
+
+  # Non-vacuity: the chain really changed the file, so a clean scan is not an empty one.
+  local part
+  for part in '"autonomy": "lean"' '"enabled": true' '"confirmBeforeApply": true' '"automerge": "eligible"' '"refinement.confirmBeforeApply"'; do
+    assert_contains "${content}" "${part}" "${label}: diff adds [${part}]"
+  done
+  grep -qE '^-[[:space:]]+"maxChangedFiles"' <<<"${content}" \
+    || fail "${label}: diff does not show the q14 removal of the automerge block"
+
+  leaks="$(configure_host_leaks "${content}" \
+    'onboarding' "${host_repo}" "${host_dir}" '"session"' "\"${host_session}\"" 'dispatchEnroll')"
+  [[ -z "${leaks}" ]] || fail "${label}: diff content lines carry host value(s): ${leaks//$'\n'/, }"
+
+  [[ "$(cat "${hostcfg}")" == "${host_before}" ]] || fail "${label}: the overlay chain modified the host config"
+}
+
+# #1666: the scripted overlay chain of phases/write-config.md step 6 never puts the
+# host's onboarding record, absolute checkout path or session name into the fixture
+# repo's `.cenci/config.json` diff, nor a `dispatchEnroll` entry -- including when
+# the host session equals the default `cenci`.
+case_configure_fixture_diff_no_host_values() {
+  local work
+  if ! command -v jq >/dev/null 2>&1; then
+    fail "configure fixture: jq is required to run the overlays"
+    return
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    fail "configure fixture: git is required to build the fixture repo"
+    return
+  fi
+  if [[ -z "${autonomy_phase}" || -z "${write_config_phase}" ]]; then
+    fail "configure fixture: ${AUTONOMY_FILE} or ${WRITE_CONFIG_FILE} missing or empty"
+    return
+  fi
+  work="$(mktemp -d)" || { fail "configure fixture: mktemp failed"; return; }
+  [[ -n "${work}" && -d "${work}" ]] || { fail "configure fixture: mktemp produced no directory"; return; }
+
+  configure_fixture_scan_self_test
+  configure_fixture_run "${work}" custom-session 'host-session-4821'
+  configure_fixture_run "${work}" default-session 'cenci'
+
+  rm -rf "${work}"
+}
+
 # --- Run every case ----------------------------------------------------------
 
 case_step_map
@@ -2219,6 +2429,7 @@ case_1448_no_instruction_files_write
 case_1448_compat_notice
 case_1448_stop_on_failure
 case_1448_adapter_wording
+case_configure_fixture_diff_no_host_values
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "configure-router-contract.test.sh: ${failures} failure(s)." >&2

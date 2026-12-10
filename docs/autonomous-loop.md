@@ -33,7 +33,7 @@ After upgrading an existing runner, check its daemon and already-armed PR superv
 
 A `Working` ticket assigned to the caller without a local pipeline claim appears as `another runner appears active`. Check the other runner before enabling this one. This check is a diagnostic heuristic.
 
-If pickup stalls, read the failed or unverified prerequisite in `cenci autonomy status`. Fix the named prerequisite and rerun status. Shared planning and merge policy changes go through a PR on the actual default branch. Dispatch fetches at the start of a pass and fast-forwards the default checkout when safe. A behind PR gets a bounded, head-pinned update and must pass checks on its updated head. Selecting **off** suspends new automated work for this repo on this host.
+If pickup stalls, read the failed or unverified prerequisite in `cenci autonomy status`. Fix the named prerequisite and rerun status. Shared planning and merge policy changes go through a PR on the actual default branch. A repo whose local mode is `eligible-automerge` reports `not ready (policy not on default branch)` in `cenci autonomy status` until its `automerge` policy block is merged to the default branch. Dispatch fetches at the start of a pass and fast-forwards the default checkout when safe. A behind PR gets a bounded, head-pinned update and must pass checks on its updated head. Selecting **off** suspends new automated work for this repo on this host.
 
 ### Choose the planning and implementation clients
 
