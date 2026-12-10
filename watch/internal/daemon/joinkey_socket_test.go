@@ -121,6 +121,13 @@ func (c *serverCtrl) NewWindow(socket, session, name, _ string) error {
 	return nil
 }
 
+// NewWindowIDs satisfies run.Controller (#1659). The join-key tests launch
+// through NewWindow only, so a call here means the launch took the Remote Control
+// path these tests never opt into.
+func (c *serverCtrl) NewWindowIDs(string, string, string, string) (string, string, error) {
+	return "", "", errors.New("NewWindowIDs: only a Remote Control launch creates a window with ids")
+}
+
 func (c *serverCtrl) SetWindowOption(socket, target, key, value string) error {
 	sessionPart, name, ok := strings.Cut(target, ":=")
 	if !ok {

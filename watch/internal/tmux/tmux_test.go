@@ -780,6 +780,9 @@ func TestNewWindowIDs_MalformedOutputIsAnErrorNamingAPossiblyCreatedWindow(t *te
 			if !strings.Contains(err.Error(), "may have been created") {
 				t.Errorf("err = %v, want it to name the window as possibly created", err)
 			}
+			if !errors.Is(err, ErrWindowMayExist) {
+				t.Errorf("err = %v, want it to wrap ErrWindowMayExist so a caller keeps its reservation", err)
+			}
 			if windowID != "" || paneID != "" {
 				t.Errorf("ids = (%q, %q), want none alongside an error", windowID, paneID)
 			}
@@ -798,6 +801,9 @@ func TestNewWindowIDs_TmuxFailureReturnsTheErrorAndNoIDs(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no server running") {
 		t.Errorf("err = %v, want it to carry tmux's stderr", err)
+	}
+	if errors.Is(err, ErrWindowMayExist) {
+		t.Errorf("err = %v, want a tmux failure NOT to wrap ErrWindowMayExist: no window was created, so a caller may release its reservation", err)
 	}
 	if windowID != "" || paneID != "" {
 		t.Errorf("ids = (%q, %q), want none alongside an error", windowID, paneID)

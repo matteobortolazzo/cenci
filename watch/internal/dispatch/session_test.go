@@ -68,6 +68,14 @@ func (c *sessionProbeController) NewWindow(socket, session, name, shellCommand s
 	return nil
 }
 
+// NewWindowIDs is the Remote Control launch's window call (#1659). Dispatch never
+// sets Remote Control, so a call here is a regression.
+func (c *sessionProbeController) NewWindowIDs(socket, session, name, shellCommand string) (string, string, error) {
+	c.t.Helper()
+	c.t.Fatal("dispatch must never create a window through NewWindowIDs: only `cenci run --remote-control` does (#1659)")
+	return "", "", nil
+}
+
 func (c *sessionProbeController) SetWindowOption(socket, target, key, value string) error {
 	return nil
 }

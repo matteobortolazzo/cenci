@@ -106,63 +106,160 @@ printf '{"address":"t43","state":"live"}\n'
 // pin, prints only the terminal address on stdout and the requested note on
 // stderr, and keeps a --cwd with a space as one argument.
 func TestRunHerdrRemoteControlLaunch(t *testing.T) {
-	dir := t.TempDir()
-	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
-	log := filepath.Join(dir, "core-args")
-	t.Setenv("CORE_ARGS", log)
-	binDir := filepath.Join(dir, "bin")
-	if err := os.Mkdir(binDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	// git stays reachable for the origin lookup; the fakes shadow the real tools.
-	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	t.Setenv("CENCI_SANDBOX", "1") // Keep EnsureRunning away from the host daemon.
-	t.Setenv("CENCI_ATTENDED", "")
-	t.Setenv("HC_TERMINAL_ID", "")
-	cenci := filepath.Join(binDir, "cenci")
-	exectest.WriteExecutable(t, cenci, "#!/bin/sh\nexit 0\n")
-	exectest.WriteExecutable(t, filepath.Join(binDir, "herdr-core"),
-		"#!/bin/sh\nprintf '%s\\0' \"$@\" >> \"$CORE_ARGS\"\nprintf '{\"address\":\"t43\",\"state\":\"live\"}\\n'\n")
-	cfg := filepath.Join(dir, "absent.json")
+	isolateRemoteControlDryRun(t) // the dry run below resolves the tmux path's agent argv
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("my repo", "acme/widgets")
+	cfg := filepath.Join(t.TempDir(), "absent.json")
 
-	var stdout, stderr bytes.Buffer
-	cmd := exec.Command(binaryPath, "run", "refine", "42", "--remote-control", "--backend", "herdr", "--dir", repo, "--config", cfg)
-	cmd.Dir = dir
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("run = %v, stdout %q, stderr %q", err, stdout.String(), stderr.String())
-	}
+	res := execCenci(t, w.env, w.refineArgs(repo, "42", "--config", cfg)...)
+	w.requireNoURL(res)
 
-	if stdout.String() != "t43\n" {
-		t.Errorf("stdout = %q, want only the terminal address", stdout.String())
+	if res.code != 0 {
+		t.Fatalf("run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
 	}
-	if stderr.String() != remoteControlNote+"\n" {
-		t.Errorf("stderr = %q, want the requested note", stderr.String())
+	if res.stdout != "t1\n" {
+		t.Errorf("stdout = %q, want only the terminal address", res.stdout)
 	}
-	data, err := os.ReadFile(log)
-	if err != nil {
-		t.Fatal(err)
+	if res.stderr != remoteControlNote+"\n" {
+		t.Errorf("stderr = %q, want the requested note", res.stderr)
 	}
-	args := strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
-	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=42-refine", "--"}
+	calls := w.backendCalls()
+	if len(calls) != 1 {
+		t.Fatalf("Herdr calls = %q, want exactly one run --bg", calls)
+	}
+	args := calls[0]
+	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=42-refine", "--name", "42-refine", "--"}
 	if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
 		t.Fatalf("Herdr argv = %q, want prefix %q (one --cwd argument)", args, wantPrefix)
 	}
-	// After /bin/sh -c <script> cenci-run: the pin, the host profile, then argv.
+	// After /bin/sh -c <script> cenci-run: the pin, the host profile, the launch ID, then argv.
 	at := slices.Index(args, "cenci-run")
-	if at < 0 || len(args) < at+4 {
+	if at < 0 || len(args) < at+5 {
 		t.Fatalf("Herdr argv = %q, want the cenci-run launcher script", args)
 	}
-	pin, profile, launched := args[at+1], args[at+2], args[at+3:]
+	pin, profile, launchID, launched := args[at+1], args[at+2], args[at+3], args[at+4:]
 	if pin != "" || profile != "" {
 		t.Errorf("attended pin %q and profile %q, want both empty", pin, profile)
 	}
-	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
-	if launched[0] != cenci || !slices.Equal(launched[1:], tmuxArgv[1:]) {
-		t.Errorf("launched argv = %q, want %q with the executable %q", launched, tmuxArgv, cenci)
+	if !launchIDPattern.MatchString(launchID) || !strings.Contains(w.recordsText(), launchID) {
+		t.Errorf("launch ID positional %q, want the 32-hex ID the record keeps", launchID)
 	}
-	if strings.Count(string(data), "run\x00--bg") != 1 {
-		t.Errorf("Herdr calls = %q, want exactly one run --bg", args)
+	if got := w.carriers(launchID); len(got) != 1 || got[0].address != "t1" {
+		t.Errorf("terminals carrying the launch ID = %v, want the printed address t1", got)
+	}
+	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
+	if launched[0] != w.cenciBin || !slices.Equal(launched[1:], tmuxArgv[1:]) {
+		t.Errorf("launched argv = %q, want %q with the executable %q", launched, tmuxArgv, w.cenciBin)
+	}
+}
+
+func TestRunHerdrRemoteControlLaunchReportsTheRun(t *testing.T) {
+	scenarioLaunchReportsTheRun(t, "herdr")
+}
+func TestRunHerdrRemoteControlRepeatWhileActiveReopens(t *testing.T) {
+	scenarioRepeatWhileActiveReopens(t, "herdr")
+}
+func TestRunHerdrRemoteControlConcurrentCallersLaunchOnce(t *testing.T) {
+	scenarioConcurrentCallersLaunchOnce(t, "herdr")
+}
+func TestRunHerdrRemoteControlCallerDuringLaunchIsStarting(t *testing.T) {
+	scenarioCallerDuringLaunchIsStarting(t, "herdr")
+}
+func TestRunHerdrRemoteControlCallerDuringLaunchHumanFormIsStarting(t *testing.T) {
+	scenarioCallerDuringLaunchHumanFormIsStarting(t, "herdr")
+}
+func TestRunHerdrRemoteControlUnprovableStateIsUnknown(t *testing.T) {
+	scenarioUnprovableStateIsUnknown(t, "herdr")
+}
+func TestRunHerdrRemoteControlRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T) {
+	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "herdr")
+}
+func TestRunHerdrRemoteControlRetryAfterConfirmedExitRelaunches(t *testing.T) {
+	scenarioRetryAfterConfirmedExitRelaunches(t, "herdr")
+}
+func TestRunHerdrRemoteControlUnreadableTicketStateAfterExitIsUnknown(t *testing.T) {
+	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "herdr")
+}
+func TestRunHerdrRemoteControlSameNumberInTwoRepositories(t *testing.T) {
+	scenarioSameNumberInTwoRepositories(t, "herdr")
+}
+func TestRunHerdrRemoteControlDifferentIssueLaunches(t *testing.T) {
+	scenarioDifferentIssueLaunches(t, "herdr")
+}
+func TestRunHerdrRemoteControlPhoneDisconnectStaysActive(t *testing.T) {
+	scenarioPhoneDisconnectStaysActive(t, "herdr")
+}
+
+// An address that still resolves is not proof of a running agent: with no process
+// carrying the launch ID the run is unknown (never active), and it becomes active
+// once the agent's process appears.
+func TestRunHerdrRemoteControlAddressWithoutProcessIsNotActive(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+	w.ctl("delay-agent")
+	first := w.launchRefine(repo, "42")
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "unknown", 1)
+	if res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+		t.Errorf("unknown result = %+v, want the launched run's handle %+v", res, first)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want 1", n)
+	}
+	w.startAgent(first.LaunchID)
+	res, run = w.refineJSON(repo, "42")
+	requireRefine(t, res, run, "active", 0)
+	w.requireHandleCarriesLaunchID(res)
+}
+
+// P17 on Herdr: the terminal exists but its launch receipt is unreadable (exit 1,
+// the terminal may be running), so the record is kept and the next call is
+// unknown without a second `run`.
+func TestRunHerdrRemoteControlUnreadableReceiptKeepsTheRecord(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+	w.ctl("bad-receipt")
+
+	failed := w.refine(repo, "42", "--json")
+
+	if failed.code != 1 || failed.stdout != "" || !strings.Contains(failed.stderr, "invalid Herdr Core launch receipt") {
+		t.Fatalf("partial launch = exit %d, stdout %q, stderr %q; want exit 1, no JSON, the receipt named", failed.code, failed.stdout, failed.stderr)
+	}
+	if n := w.launches(); n != 1 || len(w.records()) != 1 {
+		t.Fatalf("launches %d, records %d; want one run and the record kept", n, len(w.records()))
+	}
+	w.clearCtl("bad-receipt")
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "unknown", 1)
+	if res.Terminal.Name != "42-refine" || res.Recovery == nil {
+		t.Errorf("unknown result = %+v, want the named terminal and a recovery line", res)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d after the next call, want still 1", n)
+	}
+}
+
+// P21 on Herdr: a --remote-control dry run reserves nothing and names nothing: no
+// launch ID, no --name, no store, no herdr-core call.
+func TestRunHerdrRemoteControlDryRunReservesNothing(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+
+	res := execCenci(t, w.env, "run", "refine", "42", "--remote-control", "--backend", "herdr", "--dry-run", "--dir", repo)
+
+	if res.code != 0 || !strings.Contains(res.stdout, "--label cenci=42-refine") ||
+		strings.Contains(res.stdout, "--name") || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") {
+		t.Errorf("dry run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the dry run touched the state directory: %v", err)
+	}
+	if calls := w.backendCalls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %q, want none", calls)
 	}
 }
 
@@ -170,6 +267,7 @@ func TestRunHerdrRemoteControlLaunch(t *testing.T) {
 // --backend, the opt-in picks Herdr, prints the same remote-control: line and
 // ends the command with the same agent argv as --backend tmux.
 func TestRunHerdrRemoteControlDryRun(t *testing.T) {
+	isolateRemoteControlDryRun(t)
 	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
 	cfg := filepath.Join(t.TempDir(), "absent.json")
 	t.Setenv("CENCI_ATTENDED", "")

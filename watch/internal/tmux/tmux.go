@@ -157,6 +157,12 @@ func (c *ExecClient) NewWindow(socket, session, name, shellCommand string) error
 // character is refused too (the characters refinerun's session pattern rejects),
 // because it could move tmux's session/window split of "=<session>:"; the error
 // never echoes the value.
+//
+// The unexpected-output error wraps ErrWindowMayExist and no other error this
+// method returns does: a caller that reserved the launch (cenci run
+// --remote-control, #1659) releases its reservation only for an error that does
+// not wrap it (and is not a timeout), because only then did tmux provably create
+// nothing.
 func (c *ExecClient) NewWindowIDs(socket, session, name, shellCommand string) (windowID, paneID string, err error) {
 	if !strings.HasPrefix(session, "=") {
 		return "", "", errors.New("tmux new-window: the session target must be an exact match (a leading '=')")
@@ -170,10 +176,17 @@ func (c *ExecClient) NewWindowIDs(socket, session, name, shellCommand string) (w
 	}
 	fields := strings.Fields(out)
 	if len(fields) != 2 || !ValidWindowID(fields[0]) || !isPaneID(fields[1]) {
-		return "", "", fmt.Errorf("tmux new-window: unexpected output %q: want a window id and a pane id; the window may have been created", strings.TrimRight(out, "\n"))
+		return "", "", fmt.Errorf("tmux new-window: unexpected output %q: want a window id and a pane id; the window may have been created: %w", strings.TrimRight(out, "\n"), ErrWindowMayExist)
 	}
 	return fields[0], fields[1], nil
 }
+
+// ErrWindowMayExist marks a NewWindowIDs failure after tmux already ran the
+// command, so a window may exist even though no ids came back. It is the only
+// signal that tells that case from "tmux refused": a caller that must not
+// release a reservation for a window that may be running checks it (together
+// with context.DeadlineExceeded for a timed-out call).
+var ErrWindowMayExist = errors.New("tmux window may exist")
 
 // HasSession reports whether session exists on the tmux server (#927), via
 // `tmux has-session -t =<name>`. The leading `=` forces an exact match --

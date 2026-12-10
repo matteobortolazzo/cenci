@@ -1,16 +1,40 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
+
+// refinePlacement resolves the sandbox container and container runtime a refine
+// run of the repository at dir will live in: the container `cenci open` names
+// for that checkout and the runtime a flag-free `cenci open` would use there. It
+// is injected into internal/run, which cannot import the launcher (an import
+// cycle), and runs before anything is reserved.
+func refinePlacement(dir string) (container, runtime string, err error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", "", fmt.Errorf("resolving the home directory: %w", err)
+	}
+	scope := launcher.ComputeScope("claude", "", dir, home)
+	if scope.RepoRoot == "" {
+		return "", "", errors.New("the launch directory is not inside a git repository")
+	}
+	runtime, err = launcher.DefaultRepoRuntime(scope.RepoRoot)
+	if err != nil {
+		return "", "", err
+	}
+	return scope.ContainerName, runtime, nil
+}
 
 func runRun(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
@@ -27,6 +51,7 @@ func runRun(args []string) {
 	unattended := fs.Bool("unattended", false, "pin CENCI_ATTENDED=0 on the launched agent command (cenci babysit sets it)")
 	remoteControl := fs.Bool("remote-control", false, "refine only: name the sandboxed Claude session <owner>/<repo> #<number> so the Claude app can list it (Claude, sandbox, attended, built-in template)")
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket)")
+	jsonOut := fs.Bool("json", false, "refine --remote-control only: print one JSON result object (state, previous, runner, terminal, reopen, recovery, ...) on stdout; exit 1 when the state is unknown")
 
 	// The stdlib flag parser stops at the first positional, but the documented
 	// form is `run <workflow> [ticket] [flags]`. Peel leading positionals, parse
@@ -42,6 +67,16 @@ func runRun(args []string) {
 
 	if len(positionals) < 1 {
 		fmt.Fprintln(os.Stderr, "cenci run: usage: cenci run <workflow> [ticket] [flags]")
+		os.Exit(2)
+	}
+	// --json reports a reservation's state, which only a real --remote-control run
+	// has: a usage error, before anything spawns (#1659).
+	if *jsonOut && !*remoteControl {
+		fmt.Fprintln(os.Stderr, "cenci run: --json needs --remote-control")
+		os.Exit(2)
+	}
+	if *jsonOut && *dryRun {
+		fmt.Fprintln(os.Stderr, "cenci run: --json cannot be combined with --dry-run: a dry run has no run state to report")
 		os.Exit(2)
 	}
 	var backendSet bool
@@ -110,8 +145,20 @@ func runRun(args []string) {
 		opts.SandboxSet = true
 		opts.Sandbox = *sandbox && !*noSandbox
 	}
+	if opts.RemoteControl {
+		opts.Refine.Placement = refinePlacement
+	}
+	if *jsonOut {
+		// The JSON object is the only thing on stdout: the Herdr address line the
+		// launched output prints would be a second value.
+		opts.Out = io.Discard
+	}
 
-	if err := run.Run(opts, &tmux.ExecClient{}); err != nil {
+	res, err := run.RunResult(opts, &tmux.ExecClient{})
+	if err == nil && opts.RemoteControl && !opts.DryRun {
+		reportRemote(res, *jsonOut)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "cenci run: %v\n", err)
 		// Exit 2: a --remote-control combination that is not supported is a usage
 		// conflict, refused before anything was spawned (#1645).
@@ -124,6 +171,47 @@ func runRun(args []string) {
 		if errors.Is(err, run.ErrWindowSpawned) {
 			os.Exit(3)
 		}
+		os.Exit(1)
+	}
+}
+
+// reportRemote prints a real --remote-control run's result and exits 1 when its
+// state is unknown (#1659). With --json the one object goes to stdout and nothing
+// else does. Without it a launched run prints exactly what it always did (the
+// stderr note and the Herdr address, both from run.Run), an active or starting
+// one prints `<state>: <session name>` and its reopen line on stdout, and an
+// unknown one prints its reason and its recovery line on stderr. Every state but
+// unknown exits 0.
+func reportRemote(res run.RemoteResult, asJSON bool) {
+	if asJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(res); err != nil {
+			fmt.Fprintf(os.Stderr, "cenci run: writing the result: %v\n", err)
+			os.Exit(1)
+		}
+	} else {
+		switch res.State {
+		case run.StateActive, run.StateStarting:
+			// One checked write: a failed write (a full disk) is exit 1 with a
+			// fixed stderr line, never a silent exit 0. The error is not echoed,
+			// because a write error names the stdout path.
+			text := fmt.Sprintf("%s: %s\n", res.State, res.SessionName)
+			if res.Reopen != nil {
+				text += fmt.Sprintf("reopen: %s\n", *res.Reopen)
+			}
+			if _, err := io.WriteString(os.Stdout, text); err != nil {
+				fmt.Fprintln(os.Stderr, "cenci run: cannot write the result to stdout")
+				os.Exit(1)
+			}
+		case run.StateUnknown:
+			fmt.Fprintf(os.Stderr, "cenci run: unknown: %s\n", res.Reason)
+			if res.Recovery != nil {
+				fmt.Fprintf(os.Stderr, "recovery: %s\n", *res.Recovery)
+			}
+		}
+	}
+	if res.State == run.StateUnknown {
 		os.Exit(1)
 	}
 }
