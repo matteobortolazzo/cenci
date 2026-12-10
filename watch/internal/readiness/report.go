@@ -200,11 +200,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	} else {
 		r.check("committed policy", "ready", "confirmed default branch", "planning.autonomy is lean", false, false)
 	}
-	if policy.Merge {
-		r.check("merge policy", "configured", "confirmed default branch", "per-ticket automerge:ok and PR-specific CI, feedback and policy checks required", false, false)
-	} else {
-		r.check("merge policy", "unverified", "confirmed default branch", "policy not on default branch", false, false)
-	}
+	r.mergePolicyStatus(policy)
 	r.sessionStatus()
 	if mode.HasStageAgents() {
 		r.stageRuntimeStatus(configPath, id, "planning", r.PlanAgent)
@@ -250,6 +246,24 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	r.capacityStatus(cfg, false)
 	r.finish(policy.Merge, fleet)
 	return r
+}
+
+// mergePolicyStatus records the merge policy check. A repository whose local
+// mode is explicitly eligible-automerge is held when the confirmed default
+// branch was read successfully and carries no automerge block: that is a
+// successful negative probe, so it blocks without a probe error. Legacy and
+// pr-only repositories keep the non-blocking downgrade, and an unreadable
+// policy stays unverified because base sync already records that hold.
+func (r *Report) mergePolicyStatus(policy Policy) {
+	const source = "confirmed default branch"
+	switch {
+	case policy.Merge:
+		r.check("merge policy", "configured", source, "per-ticket automerge:ok and PR-specific CI, feedback and policy checks required", false, false)
+	case policy.Error == "" && r.LocalMode == localmode.EligibleAutomerge:
+		r.check("merge policy", "failed", source, "policy not on default branch", true, false)
+	default:
+		r.check("merge policy", "unverified", source, "policy not on default branch", false, false)
+	}
 }
 
 func (r *Report) sessionStatus() {

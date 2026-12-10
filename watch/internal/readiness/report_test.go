@@ -14,7 +14,7 @@ func TestEffectiveModeAndRequiredHolds(t *testing.T) {
 	}{
 		{"PR-only ignores merge switches", "pr-only", false, false, "", "PR-only"},
 		{"eligible requires both", "eligible-automerge", true, true, "", "eligible-automerge"},
-		{"absent policy downgrades", "eligible-automerge", false, true, "", "PR-only"},
+		{"legacy absent policy downgrades", "legacy", false, true, "", "PR-only"},
 		{"fleet off downgrades", "eligible-automerge", true, false, "", "PR-only"},
 		{"legacy permits existing combination", "legacy", true, true, "", "eligible-automerge"},
 		{"explicit off", "off", true, true, "local mode off", "not ready (local mode off)"},
@@ -29,6 +29,57 @@ func TestEffectiveModeAndRequiredHolds(t *testing.T) {
 			r.finish(tc.merge, tc.fleet)
 			if r.Mode != tc.want {
 				t.Errorf("mode %q, want %q", r.Mode, tc.want)
+			}
+		})
+	}
+}
+
+// TestMergePolicyStatusHoldsExplicitEligibleAutomerge pins the merge policy
+// check and the mode it yields once finish runs. The probe ordering in resolve
+// cannot isolate this check's blocking and probe-error flags, so it is driven
+// directly: only explicit eligible-automerge with a successful policy read and
+// no automerge block holds the runner; pr-only and legacy keep their downgrade
+// and an unreadable policy stays unverified and non-blocking.
+func TestMergePolicyStatusHoldsExplicitEligibleAutomerge(t *testing.T) {
+	const (
+		held       = "policy not on default branch"
+		configured = "per-ticket automerge:ok and PR-specific CI, feedback and policy checks required"
+	)
+	for _, tc := range []struct {
+		name, mode, priorHold string
+		policy                Policy
+		fleet                 bool
+		wantState, wantDetail string
+		wantMode              string
+	}{
+		{"eligible confirmed policy without automerge holds", "eligible-automerge", "", Policy{Lean: true}, true, "failed", held, "not ready (policy not on default branch)"},
+		{"eligible with fleet off still holds", "eligible-automerge", "", Policy{Lean: true}, false, "failed", held, "not ready (policy not on default branch)"},
+		{"eligible with unreadable policy stays unverified", "eligible-automerge", "", Policy{Error: "default branch unreadable"}, true, "unverified", held, "PR-only"},
+		{"pr-only keeps the unverified downgrade", "pr-only", "", Policy{Lean: true}, true, "unverified", held, "PR-only"},
+		{"legacy keeps the unverified downgrade", "legacy", "", Policy{Lean: true}, true, "unverified", held, "PR-only"},
+		{"eligible with merge policy is configured", "eligible-automerge", "", Policy{Lean: true, Merge: true}, true, "configured", configured, "eligible-automerge"},
+		{"earlier hold keeps the first blocking detail", "eligible-automerge", "gh auth", Policy{Lean: true}, true, "failed", held, "not ready (gh auth)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := Report{LocalMode: tc.mode}
+			if tc.priorHold != "" {
+				r.check("authentication", "failed", "test", tc.priorHold, true, false)
+			}
+			before := len(r.Checks)
+			r.mergePolicyStatus(tc.policy)
+			if got := len(r.Checks) - before; got != 1 {
+				t.Fatalf("recorded %d checks, want exactly one", got)
+			}
+			c := r.Checks[len(r.Checks)-1]
+			if c.Name != "merge policy" || c.Source != "confirmed default branch" || c.State != tc.wantState || c.Detail != tc.wantDetail {
+				t.Errorf("check %+v, want merge policy/confirmed default branch/%s/%q", c, tc.wantState, tc.wantDetail)
+			}
+			r.finish(tc.policy.Merge, tc.fleet)
+			if r.Mode != tc.wantMode {
+				t.Errorf("mode %q, want %q", r.Mode, tc.wantMode)
+			}
+			if r.ProbeError {
+				t.Error("a successful negative merge-policy probe must keep exit 0")
 			}
 		})
 	}

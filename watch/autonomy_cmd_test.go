@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -563,5 +564,382 @@ func TestSetupExitsOneWhenSessionStartReportsMissingTmuxConfigAfterApply(t *test
 	}
 	if strings.Contains(out.String(), "\napplied: start session and daemon") {
 		t.Errorf("a failed start was reported as applied:\n%s", &out)
+	}
+}
+
+// -- partial-apply points and repo boundaries (#1666) ---------------------------
+
+// setupChangeLine matches one planned config change in the Preview block, such as
+// `dispatch.repos[o/r].mode = "pr-only"`.
+var setupChangeLine = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_.\[\]/-]* = `)
+
+// plannedSetupChanges returns the change lines printed between `Preview` and the
+// first `ensure:` or result line.
+func plannedSetupChanges(t *testing.T, out string) []string {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	start := -1
+	for i, line := range lines {
+		if line == "Preview" {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		t.Fatalf("no Preview block in:\n%s", out)
+	}
+	var changes []string
+	for _, line := range lines[start+1:] {
+		if strings.HasPrefix(line, "ensure:") || strings.HasPrefix(line, "applied:") || strings.HasPrefix(line, "not applied:") {
+			break
+		}
+		if setupChangeLine.MatchString(line) {
+			changes = append(changes, line)
+		}
+	}
+	if len(changes) == 0 {
+		t.Fatalf("no planned change in the Preview block of:\n%s", out)
+	}
+	return changes
+}
+
+// assertNoModeAfterResult requires that no line starting with `mode:` follows the
+// first `applied:`/`not applied:` line. The preamble `mode:` line before it stays,
+// and its presence keeps this check from passing on output that has no mode line at all.
+func assertNoModeAfterResult(t *testing.T, out string) {
+	t.Helper()
+	lines := strings.Split(out, "\n")
+	first := -1
+	for i, line := range lines {
+		if strings.HasPrefix(line, "applied:") || strings.HasPrefix(line, "not applied:") {
+			first = i
+			break
+		}
+	}
+	if first < 0 {
+		t.Fatalf("no applied:/not applied: line in:\n%s", out)
+	}
+	preamble := false
+	for _, line := range lines[:first] {
+		preamble = preamble || strings.HasPrefix(line, "mode:")
+	}
+	if !preamble {
+		t.Fatalf("no preamble mode: line before the first result line, so this check proves nothing:\n%s", out)
+	}
+	for _, line := range lines[first:] {
+		if strings.HasPrefix(line, "mode:") {
+			t.Errorf("result line %q follows an applied:/not applied: line:\n%s", line, out)
+		}
+	}
+}
+
+func hasLine(out, want string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		if line == want {
+			return true
+		}
+	}
+	return false
+}
+
+// compactRepoEntry returns the dispatch.repos[] element of repo in the config at
+// path with its whitespace removed: the writer re-indents the whole file, but
+// RawMessage elements keep their key order and scalar spellings.
+func compactRepoEntry(t *testing.T, path, repo string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top struct{ Dispatch struct{ Repos []json.RawMessage } }
+	if err := json.Unmarshal(data, &top); err != nil {
+		t.Fatalf("config %s: %v", data, err)
+	}
+	for _, raw := range top.Dispatch.Repos {
+		var named struct{ Repo string }
+		if err := json.Unmarshal(raw, &named); err != nil {
+			t.Fatal(err)
+		}
+		if named.Repo == repo {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, raw); err != nil {
+				t.Fatal(err)
+			}
+			return compact.String()
+		}
+	}
+	t.Fatalf("no dispatch.repos entry for %s in %s", repo, data)
+	return ""
+}
+
+// touchConfig is a concurrent writer: it adds one top-level key to the config at path.
+func touchConfig(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	top := map[string]json.RawMessage{}
+	if err := json.Unmarshal(data, &top); err != nil {
+		return err
+	}
+	top["touched"] = json.RawMessage(`true`)
+	data, err = json.Marshal(top)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
+}
+
+func writeSetupConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+var setupPROnlyArgs = []string{"--mode", "pr-only", "--agent", "claude", "--capacity", "1", "--yes"}
+
+func TestSetupStaleConfigWriteAppliesNothingAndKeepsTheConcurrentWrite(t *testing.T) {
+	var out bytes.Buffer
+	path := writeSetupConfig(t, `{}`)
+	h := setupFixture(path, &out)
+	var concurrent []byte
+	supportCalls, starts := 0, 0
+	h.support = func(string) error {
+		supportCalls++
+		if supportCalls == 1 {
+			concurrent = []byte(`{"dispatch":{"repos":[{"repo":"other/legacy","dir":"/other","session":"work"}]}}`)
+			return os.WriteFile(path, concurrent, 0600)
+		}
+		return nil
+	}
+	h.start = func(string) error { starts++; return nil }
+
+	code := h.setup(setupPROnlyArgs)
+
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, &out)
+	}
+	for _, change := range plannedSetupChanges(t, out.String()) {
+		if !hasLine(out.String(), "not applied: "+change) {
+			t.Errorf("planned change %q was not reported as not applied:\n%s", change, &out)
+		}
+	}
+	if !hasLine(out.String(), "not applied: start session and daemon") {
+		t.Errorf("the session start was not reported as not applied:\n%s", &out)
+	}
+	if regexp.MustCompile(`(?m)^applied:`).MatchString(out.String()) || starts != 0 {
+		t.Errorf("a refused apply reported or ran a step (starts %d):\n%s", starts, &out)
+	}
+	assertNoModeAfterResult(t, out.String())
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, concurrent) {
+		t.Errorf("config is not byte-identical to the file right before Apply:\nwant %s\ngot  %s (%v)", concurrent, got, err)
+	}
+}
+
+func TestSetupSessionStartFailureAppliesTheConfigAndHoldsTheOnboardingOffer(t *testing.T) {
+	var out bytes.Buffer
+	path := filepath.Join(t.TempDir(), "config.json")
+	h := setupFixture(path, &out)
+	h.start = func(string) error { return errors.New("tmux unavailable") }
+
+	code := h.setup(setupPROnlyArgs)
+
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, &out)
+	}
+	changes := plannedSetupChanges(t, out.String())
+	offer := changes[len(changes)-1]
+	if !strings.HasPrefix(offer, "onboarding.o/r = ") {
+		t.Fatalf("last planned change %q is not the onboarding offer", offer)
+	}
+	for _, change := range changes[:len(changes)-1] {
+		if !hasLine(out.String(), "applied: "+change) {
+			t.Errorf("committed change %q was not reported as applied:\n%s", change, &out)
+		}
+	}
+	for _, want := range []string{"not applied: start session and daemon", "not applied: " + offer} {
+		if !hasLine(out.String(), want) {
+			t.Errorf("no line %q in:\n%s", want, &out)
+		}
+	}
+	for _, banned := range []string{"applied: start session and daemon", "applied: " + offer} {
+		if hasLine(out.String(), banned) {
+			t.Errorf("line %q reports a step that did not happen:\n%s", banned, &out)
+		}
+	}
+	assertNoModeAfterResult(t, out.String())
+	if state, err := dispatch.Onboarding(path, "o/r"); err != nil || state != "" {
+		t.Errorf("onboarding recorded %q (%v) although the session never started", state, err)
+	}
+	if cfg, err := dispatch.LoadConfig(path); err != nil || len(cfg.Repos) != 1 || string(cfg.Repos[0].Mode) != `"pr-only"` {
+		t.Errorf("local choices were not committed: %+v %v", cfg, err)
+	}
+}
+
+func TestSetupOfferWriteFailureAfterStartIsNotApplied(t *testing.T) {
+	var out bytes.Buffer
+	path := filepath.Join(t.TempDir(), "config.json")
+	h := setupFixture(path, &out)
+	h.start = func(string) error { return touchConfig(path) }
+
+	code := h.setup(setupPROnlyArgs)
+
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, &out)
+	}
+	changes := plannedSetupChanges(t, out.String())
+	offer := changes[len(changes)-1]
+	for _, change := range changes[:len(changes)-1] {
+		if !hasLine(out.String(), "applied: "+change) {
+			t.Errorf("committed change %q was not reported as applied:\n%s", change, &out)
+		}
+	}
+	for _, want := range []string{"applied: start session and daemon", "not applied: " + offer} {
+		if !hasLine(out.String(), want) {
+			t.Errorf("no line %q in:\n%s", want, &out)
+		}
+	}
+	if hasLine(out.String(), "applied: "+offer) {
+		t.Errorf("the failed offer write was reported as applied:\n%s", &out)
+	}
+	assertNoModeAfterResult(t, out.String())
+	if state, _ := dispatch.Onboarding(path, "o/r"); state != "" {
+		t.Errorf("onboarding recorded %q although its write failed", state)
+	}
+}
+
+func TestSetupOfferOnlyChangeFailsAsNotAppliedThenRecordsOnRerun(t *testing.T) {
+	const offer = `onboarding.o/r = "configured"`
+	path := writeSetupConfig(t, `{"dispatch":{"daemonInterval":"5m","loopEnabled":true,"planRefined":true,"repos":[{"repo":"o/r","dir":"/work","session":"cenci","mode":"pr-only","agent":"claude","concurrencyCap":1}]}}`)
+	var out bytes.Buffer
+	h := setupFixture(path, &out)
+	h.start = func(string) error { return touchConfig(path) }
+
+	code := h.setup(setupPROnlyArgs)
+
+	if code != 1 {
+		t.Fatalf("exit %d, want 1\n%s", code, &out)
+	}
+	if changes := plannedSetupChanges(t, out.String()); len(changes) != 1 || changes[0] != offer {
+		t.Fatalf("planned changes %q, want only the offer %q", changes, offer)
+	}
+	if !hasLine(out.String(), "not applied: "+offer) || hasLine(out.String(), "applied: "+offer) {
+		t.Errorf("the offer write failure was not reported as not applied:\n%s", &out)
+	}
+	assertNoModeAfterResult(t, out.String())
+	if state, _ := dispatch.Onboarding(path, "o/r"); state != "" {
+		t.Errorf("onboarding recorded %q although its write failed", state)
+	}
+
+	out.Reset()
+	h.start = func(string) error { return nil }
+	if code := h.setup(setupPROnlyArgs); code != 0 || !hasLine(out.String(), "applied: "+offer) {
+		t.Fatalf("rerun: exit %d, want 0 with %q applied\n%s", code, offer, &out)
+	}
+	lines := strings.Split(out.String(), "\n")
+	last := lines[len(lines)-2]
+	if !strings.HasPrefix(last, "mode:") {
+		t.Errorf("a successful run ends with a mode: line, got %q", last)
+	}
+	if state, _ := dispatch.Onboarding(path, "o/r"); state != "configured" {
+		t.Errorf("onboarding = %q after the rerun, want configured", state)
+	}
+}
+
+func TestSetupInterruptedRepoLeavesAnotherReposEntryByteIdentical(t *testing.T) {
+	other := `{"session":"work","repo":"other/legacy","future": [1,  2.50],"dir":"/other","mode":"pr-only"}`
+	path := writeSetupConfig(t, `{"dispatch":{"repos":[`+other+`]}}`)
+	before := compactRepoEntry(t, path, "other/legacy")
+	var out bytes.Buffer
+	h := setupFixture(path, &out)
+	h.start = func(string) error { return errors.New("tmux unavailable") }
+
+	code := h.setup(setupPROnlyArgs)
+
+	if code != 1 || !hasLine(out.String(), "not applied: start session and daemon") {
+		t.Fatalf("exit %d, want 1 with the session start not applied\n%s", code, &out)
+	}
+	if got := compactRepoEntry(t, path, "o/r"); !strings.Contains(got, `"mode":"pr-only"`) {
+		t.Errorf("repo A's choices were not committed: %s", got)
+	}
+	if after := compactRepoEntry(t, path, "other/legacy"); after != before {
+		t.Errorf("another repo's entry changed:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+func TestSetupRepairsSessionlessEnrollmentChangingOnlyTheSession(t *testing.T) {
+	path := writeSetupConfig(t, `{"dispatch":{"repos":[{"repo":"o/r","dir":"/work","mode":"pr-only","agent":"claude","concurrencyCap":1,"future":[1,  2.50],"note":"keep"}]}}`)
+	before := compactRepoEntry(t, path, "o/r")
+	var out bytes.Buffer
+	h := setupFixture(path, &out)
+
+	if code := h.setup(setupPROnlyArgs); code != 0 {
+		t.Fatalf("exit %d, want 0\n%s", code, &out)
+	}
+
+	var was, now map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(before), &was); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(compactRepoEntry(t, path, "o/r")), &now); err != nil {
+		t.Fatal(err)
+	}
+	if want := `"` + up.SessionName + `"`; string(now["session"]) != want {
+		t.Errorf("session = %s, want %s", now["session"], want)
+	}
+	if len(now) != len(was)+1 {
+		t.Errorf("entry has %d keys, want the original %d plus session: %v", len(now), len(was), now)
+	}
+	for key, value := range was {
+		if string(now[key]) != string(value) {
+			t.Errorf("key %q changed: %s -> %s", key, value, now[key])
+		}
+	}
+
+	repaired, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if code := h.setup(setupPROnlyArgs); code != 0 || !hasLine(out.String(), "no changes") {
+		t.Fatalf("second identical run: exit %d, want 0 with `no changes`\n%s", code, &out)
+	}
+	if again, _ := os.ReadFile(path); !bytes.Equal(again, repaired) {
+		t.Error("the second identical run changed the config bytes")
+	}
+}
+
+func TestSetupRefusesNonGitHubCheckoutsAndLeavesTheUserConfigAbsent(t *testing.T) {
+	notGitHub := t.TempDir()
+	if out, err := exec.Command("git", "init", notGitHub).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if out, err := exec.Command("git", "-C", notGitHub, "remote", "add", "origin", "https://gitlab.example.com/o/r.git").CombinedOutput(); err != nil {
+		t.Fatalf("git remote add: %v %s", err, out)
+	}
+	for name, dir := range map[string]string{"outside a git checkout": t.TempDir(), "origin is not GitHub": notGitHub} {
+		t.Run(name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			path := filepath.Join(t.TempDir(), "config.json")
+			h := setupFixture(path, &stdout)
+			h.stderr = &stderr
+			h.identity = func() (dispatch.RepoIdentity, error) { return dispatch.SetupIdentity(dir) }
+
+			code := h.setup(setupPROnlyArgs)
+
+			if code != 1 || !strings.Contains(stderr.String(), "not a GitHub checkout") {
+				t.Errorf("exit %d, stderr %q; want 1 and `not a GitHub checkout`", code, &stderr)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Errorf("user config exists after the refusal (stat: %v)", err)
+			}
+			if strings.Contains(stdout.String(), "Preview") {
+				t.Errorf("a refused checkout reached the Preview:\n%s", &stdout)
+			}
+		})
 	}
 }
