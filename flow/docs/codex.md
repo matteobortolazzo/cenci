@@ -136,7 +136,7 @@ The Plan-mode self-check applies to the planning request only. `persist` and `ap
 | `configure` | `repo` | `.plans/codex/configure-repo.md` | `cenci run configure apply repo --agent codex` |
 | `refine` | ticket number | `.plans/codex/refine-<ticket>.md` | `cenci run refine apply <ticket> --agent codex` |
 | `implement` | ticket id (task slug in ticketless mode) | `.plans/<ticket>-<slug>.md` | `cenci run implement apply <ticket> --agent codex` |
-| `address-review` | PR number | `.plans/codex/address-review-<pr>.md` | `cenci run address-review apply <pr> --agent codex` |
+| `address-review` | the PR number, or `local-<slug>` in local notes mode | `.plans/codex/address-review-<pr>.md`, or `.plans/codex/address-review-local-<slug>.md` in local notes mode | `cenci run address-review apply <pr> --agent codex` |
 | `refactor` | `repo` | `.plans/codex/refactor-repo.md` | `cenci run refactor apply repo --agent codex` |
 | `maintain` | `<mode>` or `<mode>-<scope>` | `.plans/codex/maintain-<mode>[-<scope>].md` | `cenci run maintain apply <mode>[-<scope>] --agent codex` |
 

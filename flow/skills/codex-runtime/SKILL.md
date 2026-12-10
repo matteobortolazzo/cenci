@@ -83,7 +83,7 @@ user-invocable: false
 
 This handoff is Codex-only: Claude Code has no collaboration-mode switch, and `phases/phase-1-plan.md` owns its approval, so Claude Code `SKILL.md` procedures stay unchanged. A planning workflow moves a plan from Plan mode to a fresh `apply` process in three steps, each in its own turn: plan in Plan mode, `persist` in Default mode, then `apply`. The plan travels in an artifact and its sha256 digest in the checkpoint, never in the conversation or a resumed session.
 
-- **Target** (`<target>`, matching the checkpoint's `TARGET_RE`): implement uses the ticket id, or the task slug in ticketless mode; refine uses the ticket number; address-review uses the PR number; configure and refactor use `repo`; maintain uses `<mode>`, or `<mode>-<scope>` when a scope is given.
+- **Target** (`<target>`, matching the checkpoint's `TARGET_RE`): implement uses the ticket id, or the task slug in ticketless mode; refine uses the ticket number; address-review uses the PR number, or `local-<slug>` in local notes mode; configure and refactor use `repo`; maintain uses `<mode>`, or `<mode>-<scope>` when a scope is given.
 - **Artifact**: implement writes `.plans/<ticket>-<slug>.md`; every other workflow writes `.plans/codex/<workflow>-<target>.md`. Paths are stored repo-relative and `verify` resolves them against the main checkout of the current environment, host or sandbox.
 - **Checkpoint** `<ckpt>` is `.cenci/checkpoints/<workflow>-<target>.json`.
 
@@ -132,6 +132,8 @@ When a workflow's apply reaches its successful end, it runs `node "${PLUGIN_ROOT
 | `address-review` | `push` | after the push, the replies and the review re-request |
 | `configure` | `pr` | after the PR is opened |
 | `refine` | `apply` | after the GitHub writes are verified as persisted |
+
+address-review's local notes mode completes at `verify` (no push, reply or re-request).
 
 Nothing completes a run early: a stopped, blocked, declined or failed apply never runs `complete`. That covers a `verify` failure, a `block`, refine's Confirmation Gate Decline (the checkpoint stays `planned`), a pre-write STOP or lean-contract STOP, maintain's unresolved UNKNOWN mergeability (the checkpoint stays `pr` and `running`), and implement's PR stop and unknown-stage stop, which touch nothing.
 
