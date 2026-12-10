@@ -15,3 +15,27 @@ The rollout is awaiting an installed run. The implementation shipped in [#1614](
 For each installed run record the candidate commit, binary and plugin versions, selected mode and observed capacity. Capture ticket and PR numbers, head SHA, arming output and every check bucket. For an eligible merge include the merging tick and each closing issue's grant. For holds and recovery include the actual hold and release lines. A failed run records the failing stage. Keep credentials and machine paths out of this record.
 
 Codex is tracked by [#1196](https://github.com/matteobortolazzo/cenci/issues/1196).
+
+## Board to Claude app phone acceptance
+
+One physical-phone run proves the board handoff from [Refine in Claude from the board](claude-mobile-refine.md). The owner runs it with a physical phone and an authorized disposable story that carries a genuine product decision. The row stays `not run` until the owner records that run; no fixture or source-test result is substituted.
+
+| Scenario | Outcome |
+|---|---|
+| Start the story from the board with `M`, lock the phone, record notification delivery, answer a choice and a free-text question, switch away and return, and see the same interview write the agreed criteria once and the board refresh to Refined | not run (owner-run phone acceptance pending) |
+
+Record each run with these fields:
+
+- lazyboards, cenci, Claude Code and Claude app versions
+- phone OS
+- the disposable story's number
+- notification delivery while the phone is locked (delivered or not, and how)
+- choice answer received
+- free-text answer received
+- switch away and return
+- answers consumed by the same interview
+- agreed criteria written to that story exactly once
+- refreshed board column
+- manual steps or failure
+
+Session links, QR codes and private content are never recorded here. Keep credentials and machine paths out too.

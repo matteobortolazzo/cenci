@@ -1,0 +1,75 @@
+# Refine in Claude from the board
+
+Pick a story in the `New` column of the Lazyboards board, start its attended refinement, and answer the questions from the Claude app on your phone. The board action runs `cenci run refine {number} --agent claude --remote-control` in a terminal. The CLI contract, the four result states and the JSON form are in [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app) and [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The board recipe is in [Orchestration](orchestration.md).
+
+The action is named `Refine in Claude` and bound to `M`. The existing `R` (Refine) terminal action is unchanged and works for either agent. The configured `defaultAgent` (in `$XDG_CONFIG_HOME/cenci/config.json`) may be Codex: `M` still starts Claude, because the command passes `--agent claude` and `--remote-control` is Claude-only.
+
+Never paste a Remote Control session link, a QR code or any login material into a ticket, a pull request, a chat or a log. This guide needs none of them and never shows one.
+
+## One-time setup
+
+Do these once, on the host that holds your Claude login.
+
+1. **claude.ai login.** Log in to Claude with a claude.ai account. A login without Remote Control eligibility (an API key, an ineligible plan, the organization toggle off) still starts the local interview with Remote Control off. See [Falling back to the terminal](#falling-back-to-the-terminal).
+2. **Remote Control consent and folder trust.** Claude asks for both natively, in the local terminal, the first time it starts a Remote Control session in a folder. Accept them there. cenci adds no permission flag and removes none.
+3. **Claude app notification permission.** On the phone, allow notifications for the Claude app so a question waiting for you can reach a locked phone.
+4. **`lazyboards trust`.** Lazyboards strips every shell action from a board file it does not trust. After `/cenci:configure` adds the `M` action, or after any other change to `.lazyboards.yml`, first review the file's `type: shell` actions and `cleanup:` (for example with `git diff` or `git log -p -- .lazyboards.yml`), because a repo-local board file is attacker-controlled for a cloned repository, then run `lazyboards trust` once. Until you do, the file is untrusted: the `M` key does nothing and the compact menu does not list `Refine in Claude`, like every other shell action.
+
+The checkout lazyboards runs in must have a GitHub `origin` remote. The in-app session name comes from it.
+
+## Starting a story
+
+1. Open the board in the repository's checkout and select a card in the `New` column.
+2. On a wide terminal press `M`. In the compact phone layout open the action menu and choose `Refine in Claude` under Custom actions.
+3. The action opens a terminal and runs the command there. When it finishes it prints `Press Enter to return to the board` and waits. Press Enter. The action exits with `cenci run`'s own exit status, so a failure still shows as lazyboards' one-line error after you press Enter.
+
+Cards in Refined, Planned and In Review do not offer `Refine in Claude`. Only `New` does.
+
+## Reading the result
+
+The terminal shows one of these before the Enter prompt:
+
+- **Launched.** The run started. stderr carries `remote-control: requested as "<owner>/<repo> #<n>"` and the prompt line. This says Remote Control was requested, not that a phone connected: Claude's own `/rc active` indicator in the session terminal is the truth. Exit status 0.
+- **`active: <owner>/<repo> #<n>` or `starting: <owner>/<repo> #<n>`.** A run for this story already exists, or is about to be proven working. Nothing new was launched. A `reopen:` line names the session in the Claude app and the `tmux ... attach` command for the terminal. Exit status 0.
+- **`unknown: <reason>`** (printed after the prefix "cenci run:"). cenci cannot prove whether a run exists, so it launched nothing and kept its record. A `recovery:` line says what to do: close the terminal named `<n>-refine`, or wait for the backend that could not be read, then press `M` again. Exit status 1.
+
+A run config (`$XDG_CONFIG_HOME/cenci/config.json`) that sets `"sandbox": false` is refused with a line that starts with "cenci run:" and says `not supported without the sandbox`, and exit status 2. A checkout with no GitHub `origin` shows the refusal line, exits 1 and creates no window.
+
+## Finding the session in the Claude app
+
+Open the Claude app on the phone and go to the Code list. Select the session named `<owner>/<repo> #<n>`, for example `acme/widgets #42`. Two repositories that both refine story 42 get different names.
+
+cenci does not capture a native link today, so selecting the name in the list is the only way in from the app.
+
+## Answering
+
+The interview is the normal `/cenci:refine` session, so its questions arrive in the app as they do in a terminal.
+
+- **A choice.** Tap one of the offered options.
+- **Free text.** Type the answer and send it.
+
+Phone and terminal share one conversation. Both answers go to the same interview, and you can answer from either.
+
+## Reopening and returning to a pending interview
+
+The session keeps running in the sandbox when you switch apps or close the Claude app. To get back:
+
+- Select the same `<owner>/<repo> #<n>` session in the app's Code list.
+- Or rerun `M` on the story from a terminal. An already running interview is not started twice: the action prints `active: ...` and its `reopen:` line.
+
+When the card leaves `New` while the interview is still waiting for an answer, the board no longer offers `M` for it. The window is not closed under you: `cleanup`'s `cenci close` refuses a running or awaiting-input window. Reopen the interview from the app by name, or rerun `M` from a terminal for its `reopen:` line (from a terminal, because the card no longer shows the action on the board).
+
+## Falling back to the terminal
+
+If remote access drops, or the login is not eligible for Remote Control, the interview is still running locally. Copy the `tmux ... attach` command from the `reopen:` line and run it on the host to answer in the same terminal. A login without Remote Control eligibility still starts the local interview; only the phone handoff is missing.
+
+A phone disconnect is invisible to cenci. While the run is alive the result stays `active`. Check Claude's `/remote-control` status in the session terminal.
+
+## When the issue is written
+
+Refine writes the agreed criteria to the GitHub issue body and adds the `Refined` label as follows:
+
+- **`refinement.confirmBeforeApply` false or missing.** Right after the questions and validation finish.
+- **`refinement.confirmBeforeApply` true.** Only after you answer the final Confirm. Until then the issue and its labels are unchanged.
+
+Refresh the board afterwards to see the card in the Refined column.
