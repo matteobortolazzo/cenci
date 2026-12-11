@@ -1344,6 +1344,91 @@ case_contract_readme_and_skill_authoring_docs() {
   assert_absent_paired_ws "${skill_authoring}" "${SKILL_AUTHORING_UNATTENDED}" "${OLD_SKILL_AUTHORING_ALWAYS_PROMPT}" "flow/docs/skill-authoring.md retired always-prompt malformed-marker rule"
 }
 
+# #1647: the New-column `M` (Refine in Claude) board action. Pinned constants,
+# never derived from the docs under test. Q10 and the key-assignment rules live
+# in `### Board Config (lazyboards)`; the 5f rule bullet, the suggest-or-skip
+# analyzer and its trust sub-step live in `### Step 5f`.
+STEP_5F_HEADING='### Step 5f — Generate .lazyboards.yml'
+M_Q10_MENTION='a Refine in Claude (`M`) action on `New`'
+M_RESERVED='**`M` is reserved on `New` for Refine in Claude**'
+M_NEVER_USE='never use `M` (the `New` column'"'"'s Refine in Claude action claims it)'
+M_KEYS_SENTENCE='`R M I E V W C X S T` are all free'
+OLD_M_KEYS_SENTENCE='`R I E V W C X S T` are all free'
+M_RULE_HEAD='**`M` (Refine in Claude) is emitted on `New` only, after `R`.**'
+M_RULE_TERMINAL='with `terminal: true`: lazyboards discards a buffered `type: shell` action'"'"'s output'
+M_RULE_PAUSE='prints `Press Enter to return to the board`, waits for Enter and exits with `cenci run`'"'"'s own exit status'
+M_RULE_AGENT='`--agent claude` explicitly because `--remote-control` is Claude-only and the configured `defaultAgent` may be Codex'
+M_RULE_NO_WINDOW='It carries no `window:`, `focus:` or `scope`'
+M_RECOMMENDED_SET='the `M` Refine in Claude action on `New`'
+M_INTENT_HEAD='**Refine in Claude (`M`) is matched by intent, under any key.**'
+M_INTENT_CONTAINS='whose `command:` contains both `cenci run refine {number}` and `--remote-control` counts as present'
+M_INTENT_NEVER_FLAGGED='It is never diff-compared and never reported as missing or as an update to the generated form'
+M_COLLISION_TRIGGER='when `M` is already bound to a different intent in the resolved `New` namespace'
+M_COLLISION_SEQUENCE='or a bound sequence starts with `M `'
+M_COLLISION_SUBSTITUTION='the user'"'"'s binding is kept and the action is proposed under the first uppercase letter in A–Z order that is unbound there, is not a lazyboards default and is not a key cenci generates (`B` with today'"'"'s defaults)'
+M_COLLISION_PROMPT='`.lazyboards.yml` already binds `M` (Mark) — proposing `B` for Refine in Claude'
+M_ONLY_TMUX_COMPARES='The tmux translation above is the only command-content comparison that can flag an update'
+OLD_M_TWO_BULLETS='These two bullets are the only command-content comparisons in the delta'
+M_DELTA_REPORT='On a delta run, a missing Refine in Claude action is listed with its proposed key (`M`, or the substituted key) and the `/cenci:configure --all` pointer, and `.lazyboards.yml` stays byte-identical.'
+M_KEEP_AS_IS='**Keep as-is** leaves the file byte-identical and runs no trust prompt'
+M_SECOND_PASS='A second pass after the action was applied finds it by intent, prints this line and adds no duplicate binding'
+M_NO_CHANGES_LINE='`.lazyboards.yml already covers all recommended actions — no changes.`'
+M_REPORT_LINE='list the `New` column'"'"'s `M` → `Refine in Claude` binding'
+M_REPORT_STATES='as generated or added this run, as already present, or, on a delta run, as missing with its proposed key'
+M_REPORT_TRUST='`M` is a shell action, so it stays inert until `lazyboards trust` is run against the file'"'"'s exact content'
+M_REPORT_GUIDE='`docs/claude-mobile-refine.md`'
+
+case_1647_refine_in_claude_analyzer_contract() {
+  local lazy_5f
+  if [[ -z "${lazy_phase}" || -z "${board_body}" || -z "${commit_pr_phase}" ]]; then
+    fail "1647: phases/lazyboards.md or phases/commit-pr.md missing or its Board Config section empty"
+    return
+  fi
+  lazy_5f="$(extract_section_body_raw "${lazy_phase}" "${STEP_5F_HEADING}")"
+  if [[ -z "${lazy_5f}" ]]; then
+    fail "1647: the '${STEP_5F_HEADING}' section of phases/lazyboards.md is missing or empty"
+    return
+  fi
+
+  # Question 10 text and the key-assignment rules.
+  assert_contains_ws "${board_body}" "${M_Q10_MENTION}" "1647 Q10 prompt mentions the New-column Refine in Claude action"
+  assert_contains_ws "${board_body}" "${M_RESERVED}" "1647 key assignment reserves M on New for Refine in Claude"
+  assert_contains_ws "${board_body}" "${M_NEVER_USE}" "1647 the never-use list names M"
+  assert_contains_ws "${board_body}" "${M_KEYS_SENTENCE}" "1647 the keys-cenci-generates sentence names M"
+  assert_absent_paired_ws "${board_body}" "${M_KEYS_SENTENCE}" "${OLD_M_KEYS_SENTENCE}" "1647 retired generated-keys list without M"
+
+  # The 5f rule bullet.
+  assert_contains_ws "${lazy_5f}" "${M_RULE_HEAD}" "1647 5f rule bullet: M on New only, after R"
+  assert_contains_ws "${lazy_5f}" "${M_RULE_TERMINAL}" "1647 5f rule bullet: terminal: true because buffered output is discarded"
+  assert_contains_ws "${lazy_5f}" "${M_RULE_PAUSE}" "1647 5f rule bullet: Enter pause and preserved exit status"
+  assert_contains_ws "${lazy_5f}" "${M_RULE_AGENT}" "1647 5f rule bullet: --agent claude because the default agent may be Codex"
+  assert_contains_ws "${lazy_5f}" "${M_RULE_NO_WINDOW}" "1647 5f rule bullet: no window:/focus:/scope"
+
+  # Analyzer: recommended set, intent match, collision and substitution.
+  assert_contains_ws "${lazy_5f}" "${M_RECOMMENDED_SET}" "1647 analyzer step 1: the recommended set includes Refine in Claude"
+  assert_contains_ws "${lazy_5f}" "${M_INTENT_HEAD}" "1647 analyzer step 2: Refine in Claude is matched by intent"
+  assert_contains_ws "${lazy_5f}" "${M_INTENT_CONTAINS}" "1647 analyzer step 2: the hand-added README form counts as present"
+  assert_contains_ws "${lazy_5f}" "${M_INTENT_NEVER_FLAGGED}" "1647 analyzer step 2: the intent match is never diff-compared or flagged"
+  assert_contains_ws "${lazy_5f}" "${M_COLLISION_TRIGGER}" "1647 analyzer step 2: M bound to another intent is a collision"
+  assert_contains_ws "${lazy_5f}" "${M_COLLISION_SEQUENCE}" "1647 analyzer step 2: an M-prefixed sequence is a collision"
+  assert_contains_ws "${lazy_5f}" "${M_COLLISION_SUBSTITUTION}" "1647 analyzer step 2: user binding kept, first free A-Z letter proposed"
+  assert_contains_ws "${lazy_5f}" "${M_COLLISION_PROMPT}" "1647 analyzer step 3: the prompt names the substitution"
+  assert_contains_ws "${lazy_5f}" "${M_ONLY_TMUX_COMPARES}" "1647 analyzer step 2: the command-content comparison sentence is reconciled"
+  assert_absent_paired_ws "${lazy_5f}" "${M_ONLY_TMUX_COMPARES}" "${OLD_M_TWO_BULLETS}" "1647 retired 'two bullets' command-content sentence"
+
+  # Declined suggestion, second pass.
+  assert_contains_ws "${lazy_5f}" "${M_DELTA_REPORT}" "1647 delta run: report-only with the proposed key and the --all pointer, file byte-identical"
+  assert_contains_ws "${lazy_5f}" "${M_KEEP_AS_IS}" "1647 Keep as-is: byte-identical, no trust prompt"
+  assert_contains_ws "${lazy_5f}" "${M_SECOND_PASS}" "1647 second pass: found by intent, no duplicate binding"
+  assert_contains_ws "${lazy_5f}" "${M_NO_CHANGES_LINE}" "1647 second pass: the existing no-changes line is still emitted"
+
+  # Final report (phases/commit-pr.md).
+  assert_contains_ws "${commit_pr_phase}" "${M_REPORT_LINE}" "1647 commit-pr final report lists the M binding"
+  assert_contains_ws "${commit_pr_phase}" "${M_REPORT_STATES}" "1647 commit-pr final report covers generated, present and missing states"
+  assert_contains_ws "${commit_pr_phase}" "${M_REPORT_TRUST}" "1647 commit-pr final report repeats the trust caveat for M"
+  assert_contains_ws "${commit_pr_phase}" "${M_REPORT_GUIDE}" "1647 commit-pr final report points at the operator guide"
+}
+
 # --- Run every case ----------------------------------------------------------
 
 case_AC1_zero_questions_and_serialized_stamp_noop
@@ -1382,6 +1467,7 @@ case_AC17_codex_parity
 case_AC17_no_cenci_cli_span_carries_all
 case_AC18_autonomous_loop_doc
 case_contract_readme_and_skill_authoring_docs
+case_1647_refine_in_claude_analyzer_contract
 
 if [[ "${failures}" -gt 0 ]]; then
   echo "configure-delta-rerun.test.sh: ${failures} failure(s)." >&2

@@ -289,10 +289,11 @@ layout — a bare name list, with each column's bindings living under
 `keymaps.columns.<name>` (matched case-insensitively, and applied to the card list
 and the detail panel alike).
 
-The board-level excerpt below — the two agent-launch actions (`C` Claude, `X`
-Codex) and the auto-close `cleanup` — is emitted in every generated
-`.lazyboards.yml`. `C`/`X` go in **both** `keymaps.normal` and `keymaps.detail`, so
-they fire whether the card list or the detail panel is focused; `cleanup` is a
+The excerpt below — the two agent-launch actions (`C` Claude, `X` Codex), the `New`
+column's `R` (Refine) and `M` (Refine in Claude) actions, and the auto-close
+`cleanup` — is emitted in every generated `.lazyboards.yml`. `C`/`X` go in **both**
+`keymaps.normal` and `keymaps.detail`, so they fire whether the card list or the
+detail panel is focused; `R` and `M` live under `keymaps.columns.New`; `cleanup` is a
 top-level scalar, outside `keymaps:`, because it is not a key binding:
 
 ```yaml
@@ -307,17 +308,43 @@ keymaps:
     C: { name: Claude, type: shell, window: "claude", focus: true, command: "cenci open --agent claude" }
     X: { name: Codex, type: shell, window: "codex", focus: true, command: "cenci open --agent codex" }
 
+  # Per-column overlays — these apply to normal + detail only, matched
+  # case-insensitively against the column names declared in `columns:`.
+  columns:
+    New:
+      R:
+        name: Refine
+        type: shell
+        command: "cenci run refine {number}"
+      M:
+        name: Refine in Claude
+        type: shell
+        terminal: true
+        command: 'cenci run refine {number} --agent claude --remote-control; s=$?; echo "Press Enter to return to the board"; read -r answer; exit "$s"'
+
 # Auto-close a card's agent window when its ticket closes. `cleanup` stays a
 # top-level scalar — it is not a key binding and has no place in `keymaps:`.
 cleanup: "cenci close {number}"
 ```
 
 **Per-column bindings** dispatch a workflow onto the selected card. The generated
-keys are single letters (`R`, `I`) — any key of any case can be bound, there
+keys are single letters (`R`, `M`, `I`) — any key of any case can be bound, there
 is no reserved namespace; `cenci run <workflow> {number}`
 builds the `<number>-<skill>` window and launches the agent.
 `cenci run` chooses `refine`/`implement` from its built-in Claude templates
 with zero extra config.
+
+**`M` (Refine in Claude)** starts the same attended refinement for the selected `New`
+card in the Claude app, or reopens it when one is already running. It runs
+`cenci run refine {number} --agent claude --remote-control` with `terminal: true`, so
+the `launched`, `active`/`starting` or `unknown` result and its `reopen:` line show in
+lazyboards' own terminal (a plain buffered shell action's output is discarded). It then
+waits for Enter and exits with `cenci run`'s own status. `--agent claude` is explicit
+because `--remote-control` is Claude-only and the configured `defaultAgent` may be
+Codex; `R` stays the plain terminal action for either agent. Like every shell action,
+`M` is stripped until `lazyboards trust` is run against the file (the key does nothing
+and the compact menu does not list it). Setup and the phone handoff are in
+[`docs/claude-mobile-refine.md`](claude-mobile-refine.md).
 
 **`cleanup`** fires when a card leaves the column (detected on refresh). A single
 top-level `cleanup` covers every column that doesn't define its own. `cenci close
@@ -443,7 +470,7 @@ and either suggests the missing actions (e.g. an absent test action) or, when th
 file is already complete, skips silently with a short log line. Because a local
 `columns:` list replaces the global list entirely (it never merges), the generated
 file declares every column and its bindings inline under `keymaps.columns`: `New`
-gets a local `R` (Refine) action, `Refined` gets a local `I` (Implement) action,
+gets local `R` (Refine) and `M` (Refine in Claude) actions, `Refined` gets a local `I` (Implement) action,
 and `Planned` gets a local `I` (Implement)
 action so an already-planned ticket can still be manually re-dispatched from the
 board, plus `E` (Edit plan) and `V` (View plan) actions on its saved plan file.
@@ -509,6 +536,8 @@ Two properties matter for a committed, regenerated file like this one:
   re-granted after the configure PR merges if review touched the file, and after
   any later `/cenci:configure` regeneration. Because the key is content and not
   path, the same bytes are trusted from any checkout or worktree of the repo.
+  Review the file's `type: shell` actions and `cleanup:` (for example with
+  `git diff`) before granting trust.
 - **It is per-machine and per-person.** The trust store is
   `~/.config/lazyboards/trust.yml`; committing the config grants nobody anything.
   Every teammate runs `lazyboards trust` once on their own clone. The global

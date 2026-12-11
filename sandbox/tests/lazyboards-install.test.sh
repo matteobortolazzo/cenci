@@ -641,17 +641,18 @@ fi
 grep -q '^columns:$' "${DEDENTED_5F}"
 assert_contains "${DEDENTED_5F}" "  - name: In Review"
 
-# extract_keymap_table <mode> — prints one `keymaps.<mode>` table (a 2-space
-# key under `keymaps:`), stopping at the next sibling key. Blank lines inside
-# the table are skipped rather than terminating it.
+# extract_keymap_table <mode> [file] — prints one `keymaps.<mode>` table (a
+# 2-space key under `keymaps:`), stopping at the next sibling key. Blank lines
+# inside the table are skipped rather than terminating it. The file defaults to
+# the example's yaml fence (DEDENTED_5F).
 extract_keymap_table() {
-    local mode="$1"
+    local mode="$1" file="${2:-${DEDENTED_5F}}"
     awk -v mode="${mode}" '
         $0 ~ "^  " mode ":[[:space:]]*$" { f=1; next }
         f && /^[[:space:]]*$/ { next }
         f && $0 !~ /^    / { exit }
         f { print }
-    ' "${DEDENTED_5F}"
+    ' "${file}"
 }
 
 # extract_action_block <file> <key-line-regex> — prints one action's field
@@ -667,17 +668,18 @@ extract_action_block() {
     ' "$1"
 }
 
-# extract_keymap_column <name> — prints one `keymaps.columns.<name>` overlay
-# table (a 4-space key under `keymaps.columns:`), stopping at the next sibling
-# column. The name may be quoted in the template ("In Review").
+# extract_keymap_column <name> [file] — prints one `keymaps.columns.<name>`
+# overlay table (a 4-space key under `keymaps.columns:`), stopping at the next
+# sibling column. The name may be quoted in the template ("In Review"). The
+# file defaults to the example's yaml fence (DEDENTED_5F).
 extract_keymap_column() {
-    local col="$1"
+    local col="$1" file="${2:-${DEDENTED_5F}}"
     awk -v col="${col}" '
         $0 ~ "^    \"?" col "\"?:[[:space:]]*$" { f=1; next }
         f && /^[[:space:]]*$/ { next }
         f && $0 !~ /^      / { exit }
         f { print }
-    ' "${DEDENTED_5F}"
+    ' "${file}"
 }
 
 echo "case: 5f template gives the New column an R (Refine) binding under keymaps.columns"
@@ -846,5 +848,165 @@ assert_contains "${Q10_REGION}" "load-time config error"
 assert_contains "${Q10_REGION}" "built-in defaults"
 # ctrl+c may never be bound *or* unbound.
 assert_contains "${Q10_REGION}" "Never bind or unbind \`ctrl+c\`"
+
+# --- #1647: the New-column `M` (Refine in Claude) board action. It must be
+# declared identically in the three places that hold the board recipe: the
+# generated-file example, this repo's own .lazyboards.yml and the recipe in
+# docs/orchestration.md (ORCH_BLOCK above).
+REPO_BOARD="${ROOT}/.lazyboards.yml"
+require_nonempty "${REPO_BOARD}" "the repo's own .lazyboards.yml"
+require_nonempty "${ORCH_BLOCK}" "the yaml fence of docs/orchestration.md's board config section"
+
+# assert_line <file> <exact-line> — whole-line match (grep -Fx), so a longer
+# line that merely starts with the expected text cannot satisfy it. Needed for
+# `name: Refine`, which is a prefix of `name: Refine in Claude`.
+assert_line() {
+    local file="$1" line="$2"
+    if ! grep -Fxq -- "${line}" "${file}"; then
+        echo "FAIL: expected the exact line '${line}' in ${file}" >&2
+        sed -n '1,80p' "${file}" >&2
+        exit 1
+    fi
+}
+
+# A key `M`, or a sequence key starting `M ` (a bare M would be a load-time
+# prefix error against it), at any depth.
+M_BINDING_RE='^[[:space:]]+["'"'"']?M[ "'"'"':]'
+
+# assert_no_m_binding <file> <what> — the file holds no M binding.
+assert_no_m_binding() {
+    if grep -qE "${M_BINDING_RE}" "$1"; then
+        echo "FAIL: unexpected M binding in $2" >&2
+        grep -nE "${M_BINDING_RE}" "$1" >&2
+        exit 1
+    fi
+}
+
+M_COMMAND_LINE="        command: 'cenci run refine {number} --agent claude --remote-control; s=\$?; echo \"Press Enter to return to the board\"; read -r answer; exit \"\$s\"'"
+
+# The three sources, as "label|file" pairs consumed by the loops below.
+BOARD_SOURCES=("example|${DEDENTED_5F}" "repo|${REPO_BOARD}" "orchestration|${ORCH_BLOCK}")
+
+echo "case: every board recipe declares New M as 'Refine in Claude', a terminal action that pauses for Enter and keeps cenci run's exit status"
+for source in "${BOARD_SOURCES[@]}"; do
+    label="${source%%|*}"
+    file="${source#*|}"
+    new_col="${WORK}/m-${label}-new.md"
+    m_block="${WORK}/m-${label}-block.md"
+    extract_keymap_column "New" "${file}" >"${new_col}"
+    require_nonempty "${new_col}" "${label}: keymaps.columns.New"
+    assert_line "${new_col}" '      M:'
+    extract_action_block "${new_col}" '^      M:$' >"${m_block}"
+    require_nonempty "${m_block}" "${label}: the New M action block"
+    assert_line "${m_block}" '        name: Refine in Claude'
+    assert_line "${m_block}" '        type: shell'
+    assert_line "${m_block}" '        terminal: true'
+    # window:/focus: are load-time errors with terminal:; scope: board would
+    # hide the action on a selected card.
+    assert_not_contains "${m_block}" "window:"
+    assert_not_contains "${m_block}" "focus:"
+    assert_not_contains "${m_block}" "scope:"
+    # The block is exactly these four fields -- nothing smuggled in beside them.
+    [[ "$(wc -l <"${m_block}")" -eq 4 ]]
+    # The command: flags after the positional, then the Enter prompt, then the
+    # preserved exit status. Pinned as one exact line and as its parts so a
+    # failure names the piece that drifted.
+    assert_line "${m_block}" "${M_COMMAND_LINE}"
+    assert_contains "${m_block}" 'cenci run refine {number} --agent claude --remote-control;'
+    assert_contains "${m_block}" 's=$?;'
+    assert_contains "${m_block}" 'echo "Press Enter to return to the board";'
+    assert_contains "${m_block}" 'read -r answer;'
+    # shellcheck disable=SC2016 # literal `exit "$s"` we grep for in the generated block, not expanded here
+    assert_contains "${m_block}" 'exit "$s"'
+    # M follows R under New.
+    r_line="$(grep -n '^      R:$' "${new_col}" | cut -d: -f1)"
+    m_line="$(grep -n '^      M:$' "${new_col}" | cut -d: -f1)"
+    [[ "${m_line}" -gt "${r_line}" ]]
+done
+
+echo "case: the M action is byte-identical across the example, .lazyboards.yml and the orchestration recipe"
+for label in repo orchestration; do
+    if ! cmp -s "${WORK}/m-example-block.md" "${WORK}/m-${label}-block.md"; then
+        echo "FAIL: the New M block differs between the example and ${label}" >&2
+        diff "${WORK}/m-example-block.md" "${WORK}/m-${label}-block.md" >&2 || true
+        exit 1
+    fi
+done
+
+echo "case: the New R (Refine) action keeps its exact block in all three places"
+# `name: Refine` is a prefix of `name: Refine in Claude`, so a substring check
+# would pass whether or not R changed; compare R's whole block instead.
+R_EXPECTED="${WORK}/m-r-expected.md"
+printf '%s\n' '        name: Refine' '        type: shell' '        command: "cenci run refine {number}"' >"${R_EXPECTED}"
+for source in "${BOARD_SOURCES[@]}"; do
+    label="${source%%|*}"
+    r_block="${WORK}/m-${label}-r-block.md"
+    extract_action_block "${WORK}/m-${label}-new.md" '^      R:$' >"${r_block}"
+    require_nonempty "${r_block}" "${label}: the New R action block"
+    if ! cmp -s "${R_EXPECTED}" "${r_block}"; then
+        echo "FAIL: the New R block changed in ${label}" >&2
+        diff "${R_EXPECTED}" "${r_block}" >&2 || true
+        exit 1
+    fi
+done
+
+echo "case: Refined and Planned keep their I (Implement) action, in the example and .lazyboards.yml"
+# docs/orchestration.md's recipe carries only the New overlay (the Refined and
+# Planned I actions stay described in its prose), so it is not part of this loop.
+I_EXPECTED="${WORK}/m-i-expected.md"
+printf '%s\n' '        name: Implement' '        type: shell' '        command: "cenci run implement {number}"' >"${I_EXPECTED}"
+for source in "example|${DEDENTED_5F}" "repo|${REPO_BOARD}"; do
+    label="${source%%|*}"
+    file="${source#*|}"
+    for col in Refined Planned; do
+        i_block="${WORK}/m-${label}-${col}-i-block.md"
+        extract_keymap_column "${col}" "${file}" >"${WORK}/m-${label}-${col}.md"
+        require_nonempty "${WORK}/m-${label}-${col}.md" "${label}: keymaps.columns.${col}"
+        extract_action_block "${WORK}/m-${label}-${col}.md" '^      I:$' >"${i_block}"
+        require_nonempty "${i_block}" "${label}: the ${col} I action block"
+        if ! cmp -s "${I_EXPECTED}" "${i_block}"; then
+            echo "FAIL: the ${col} I block changed in ${label}" >&2
+            diff "${I_EXPECTED}" "${i_block}" >&2 || true
+            exit 1
+        fi
+    done
+done
+
+echo "case: no M binding appears in any other column, in keymaps.normal or in keymaps.detail"
+for source in "${BOARD_SOURCES[@]}"; do
+    label="${source%%|*}"
+    file="${source#*|}"
+    for mode in normal detail; do
+        mode_table="${WORK}/m-${label}-${mode}.md"
+        extract_keymap_table "${mode}" "${file}" >"${mode_table}"
+        require_nonempty "${mode_table}" "${label}: keymaps.${mode}"
+        assert_no_m_binding "${mode_table}" "${label} keymaps.${mode}"
+    done
+    # The two other-column checks run only where the file declares the column;
+    # the orchestration recipe declares New alone.
+    if [[ "${label}" != orchestration ]]; then
+        for col in Refined Planned "In Review"; do
+            other_col="${WORK}/m-${label}-other.md"
+            extract_keymap_column "${col}" "${file}" >"${other_col}"
+            require_nonempty "${other_col}" "${label}: keymaps.columns.${col}"
+            assert_no_m_binding "${other_col}" "${label} column ${col}"
+        done
+    fi
+    # Exactly one M key in the whole file, and it is the New one proven above.
+    m_count="$(grep -cE "${M_BINDING_RE}" "${file}" || true)"
+    [[ "${m_count}" -eq 1 ]]
+done
+
+echo "case: question 10 lists every generated key including M"
+# shellcheck disable=SC2016 # literal backticked key list asserted in the question text, not expanded
+assert_contains "${Q10_REGION}" '`R M I E V W C X S T`'
+
+echo "case: the existing trust-after-rewrite rule, which the M rewrite relies on, still re-runs the trust sub-step because the file's bytes changed"
+# EXTRACTED_5F is hard-wrapped, so flatten it before matching a sentence.
+FLAT_5F="${WORK}/skill-5f-flat.md"
+tr '\n' ' ' <"${EXTRACTED_5F}" | tr -s ' ' >"${FLAT_5F}"
+require_nonempty "${FLAT_5F}" "the flattened 5f region"
+assert_contains "${FLAT_5F}" 'Whenever this branch **rewrote** the file (case 3), run the trust sub-step above as well'
+assert_contains "${FLAT_5F}" 'any trust previously granted for it is void'
 
 echo "passed: opt-in install, explicit update skip, checksum gate, doctor, board-config drift guard, safe board actions"

@@ -453,13 +453,12 @@ stdout stays only the address.
   off) starts the interactive session with Remote Control off, and the terminal
   interview continues.
 - **From the board.** `cenci run refine {number}` stays the generated Refine
-  binding. To use the opt-in from the board, add a one-line custom binding to
-  `.lazyboards.yml` and re-trust the file with `lazyboards trust`:
-
-  ```yaml
-  command: "cenci run refine {number} --remote-control"
-  ```
-
+  binding. `/cenci:configure` also generates an `M` (Refine in Claude) action on
+  the `New` column that runs this opt-in in a terminal and waits for Enter, so you
+  see the result. After the board file changes, review its `type: shell` actions
+  and `cleanup:` (for example with `git diff`) before re-trusting it with
+  `lazyboards trust`. Setup, reading the result and reopening from the phone are in the
+  [Refine in Claude from the board guide](../docs/claude-mobile-refine.md).
 - **Never paste session links, QR codes or credentials.** A Remote Control
   session link or QR code grants access to the session. Do not paste them, or any
   login material, into GitHub tickets, pull requests or shared logs. cenci's own

@@ -23,7 +23,9 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
     narrower focus or a skip, never authorizes silently regenerating
     `.lazyboards.yml` without a question: "Generate a per-repo
     `.lazyboards.yml` for the lazyboards board? (Wires Refine/Implement keybindings onto
-    the New/Refined/Planned columns, Edit-plan and View-plan keybindings on Planned that open
+    the New/Refined/Planned columns, a Refine in Claude (`M`) action on `New` that
+    starts the story's attended refinement in the Claude app,
+    Edit-plan and View-plan keybindings on Planned that open
     the ticket's saved plan in `$EDITOR` / a pager, plus In Review actions that open a
     PR's registered worktree in a tmux window (`W`) and, per project, serve or test it
     with a mnemonic key sequence — reviewing a PR becomes a couple of keypresses on
@@ -75,13 +77,18 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
    plain shell and runs no command (see the generated example below). `W` is never
    assigned to serve, test, or any other action.
 
+   **`M` is reserved on `New` for Refine in Claude** — a single action that starts the
+   story's attended refinement in the Claude app (see the 5f rule below). It is never
+   assigned to serve, test, or any other action. lazyboards' own default `m` is
+   lowercase and a different key.
+
    **Keys lazyboards claims by default.** A user binding wins over a built-in
    default, so binding one of these silently replaces the built-in command rather
    than erroring. Never assign any of them:
    `?` `q` `n` `e` `c` `o` `r` `p` `x` `d` `P` `m` `A` `G` `D` `s` `f` `a` `/`
    `j` `k` `l` `h` `tab` `shift+tab` `1`–`9` `ctrl+c`, plus the `g` prefix (`g a`,
    `g r`). Of the keys cenci generates, none collides with lazyboards' own bindings —
-   `R I E V W C X S T` are all free.
+   `R M I E V W C X S T` are all free.
 
    **Never bind or unbind `ctrl+c`.** It always force-quits, ahead of any table
    lookup; a `ctrl+c` token anywhere in any key or sequence — even as an explicit
@@ -119,7 +126,8 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
 
    Never use `C` or `X` (the generated file's own `keymaps.normal`/`keymaps.detail`
    tables claim them for the Claude/Codex board-level launch actions), never use `E`
-   or `V` (the Planned column's Edit-plan and View-plan actions claim them), never
+   or `V` (the Planned column's Edit-plan and View-plan actions claim them), never use `M`
+   (the `New` column's Refine in Claude action claims it), never
    reuse a key or key sequence already assigned
    to a serve action, never repurpose `W` for anything but Open worktree, and never
    assign a leading letter already bound as a standalone key anywhere in the
@@ -175,6 +183,19 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
      actions glob `.plans/{number}-*.md` (the same resolution the implement skill
      uses) and no-op when no plan file is present (e.g. already consumed in Phase 9).
      `{number}` is a validated integer, safe to interpolate.
+   - **`M` (Refine in Claude) is emitted on `New` only, after `R`.** It runs
+     `cenci run refine {number} --agent claude --remote-control` with `terminal: true`:
+     lazyboards discards a buffered `type: shell` action's output (the status bar shows
+     only `Done` or a one-line error), so the launched, `active`/`starting` or `unknown`
+     result and its `reopen:` line would never be seen. After the command it
+     prints `Press Enter to return to the board`, waits for Enter and exits with
+     `cenci run`'s own exit status, so a failure still surfaces as lazyboards' one-line
+     error once the operator presses Enter. It passes
+     `--agent claude` explicitly because `--remote-control` is Claude-only and the
+     configured `defaultAgent` may be Codex. It carries no `window:`, `focus:` or `scope`
+     (`window:`/`focus:` are illegal with `terminal:`). Emit it exactly as
+     `references/lazyboards-example.md` shows it; `R` is unchanged and stays the normal
+     terminal action for either agent. The operator guide is `docs/claude-mobile-refine.md`.
    - `Implemented` is **never** re-emitted as a generated column in
      `.lazyboards.yml` — only `New`, `Refined`, `Planned`, and `In Review` appear.
    - `C` and `X` are board-level Claude/Codex launch actions, emitted under
@@ -276,7 +297,7 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
      skipped, since the check is driven by the file's presence on disk, not the
      recorded flag:
      1. Read the existing file and derive the **recommended action set** this repo
-        would generate above: Refine/Implement on `New`/`Refined`/`Planned`,
+        would generate above: Refine/Implement on `New`/`Refined`/`Planned`, the `M` Refine in Claude action on `New`,
         Edit-plan (`E`) and View-plan (`V`) actions on `Planned`, an unconditional `W` (Open worktree) on `In Review`, and
         per runnable/testable project a serve (`S`/`"S b"`/`"S f"`/…) and test
         (`T`/`"T b"`/`"T f"`/…) In Review action. Outside the per-column tables it also includes the board-level `C`/`X` launch actions and `cleanup: "cenci close {number}"`.
@@ -303,18 +324,37 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
           command), absence of `-d` → `focus: true`, and the remaining shell
           command → `command:`. Anything the four fields cannot express (a split,
           an existing window, `send-keys`, shell logic wrapped around the command)
-          stays a plain `command:` and is **not** flagged. These two bullets are
-          the only command-content comparisons in the delta; every other action is
-          matched by intent alone, never diff-compared.
+          stays a plain `command:` and is **not** flagged.
+        - **Refine in Claude (`M`) is matched by intent, under any key.** A binding in
+          any `keymaps` table (`keymaps.columns.New`, `keymaps.normal`, `keymaps.detail`
+          or any other column overlay) whose `command:` contains both
+          `cenci run refine {number}` and `--remote-control` counts as present —
+          including the hand-added form the old `watch/README.md` instruction produced.
+          It is never diff-compared and never reported as missing or as an update to the
+          generated form.
+        - **Colliding key for `M`**: when `M` is already bound to a different intent in
+          the resolved `New` namespace (lazyboards defaults,
+          `keymaps.normal`/`keymaps.detail`, or the `New` overlay), or a bound sequence
+          starts with `M ` (a bare `M` would then be a load-time prefix error), the
+          user's binding is kept and the action is proposed under the first uppercase
+          letter in A–Z order that is unbound there, is not a lazyboards default and is
+          not a key cenci generates (`B` with today's defaults). The step 3 prompt names
+          the substitution.
+
+        The tmux translation above is the only command-content comparison that can flag
+        an update; the `M` intent match reads a command only to recognize the action. Every
+        other action is matched by intent alone, never diff-compared.
      3. **Delta non-empty** → on a `delta` run, do **not** prompt: leave the file
         untouched and list the missing actions (with the key each would use) in the
         end-of-run lazyboards report, saying `/cenci:configure --all` offers to add
-        them. On an `--all` or `full` run, present the concrete additions via `AskUserQuestion`,
+        them. On a delta run, a missing Refine in Claude action is listed with its proposed key (`M`, or the substituted key) and the `/cenci:configure --all` pointer, and `.lazyboards.yml` stays byte-identical. On an `--all` or `full` run, present the concrete additions via `AskUserQuestion`,
         e.g. "`.lazyboards.yml` is missing a PR-worktree test action: `T` → run tests
         (`dotnet test`) in the PR worktree. Add it?" — or, when a leading letter had
         to be substituted for the reason above, surface it explicitly, e.g.
         "`.lazyboards.yml`'s custom `S` (Sync) action would block `"S w"` (serve
-        watch) — proposing `"R w"` instead. Add it?" Options: "Apply suggested
+        watch) — proposing `"R w"` instead. Add it?" For the `M` collision above, the prompt
+        reads e.g. "`.lazyboards.yml` already binds `M` (Mark) — proposing `B` for Refine in Claude. Add it?"
+        Options: "Apply suggested
         additions (Recommended)", "Overwrite fully — regenerate from scratch", "Keep
         as-is — no changes", "Show existing — display the current file". **Apply** and
         **Overwrite** both rewrite the whole file — a local `columns:` list *replaces*
@@ -323,15 +363,14 @@ gate. The router (`SKILL.md`'s `### Step Map`) has already checked whether a boa
         including the board-level `C`/`X` bindings and the `cleanup:` scalar, and
         carry the existing top-level `provider:`, `repo:`, and `project:` identity
         lines (if present) through unchanged — they are project-identity keys
-        lazyboards only reads from the local file. **Keep as-is** leaves the file
-        untouched. **Both rewrite paths always emit `keymaps:` form** — including
+        lazyboards only reads from the local file. **Keep as-is** leaves the file byte-identical and runs no trust prompt. **Both rewrite paths always emit `keymaps:` form** — including
         for the user's own custom actions carried over, whose concatenated sequence
         keys (`Rw`) are rewritten space-separated (`"R w"`) and whose translatable
         hand-written `tmux new-window` commands are rewritten into
         `window:`/`cwd:`/`focus:` per the delta rule above.
      4. **Delta empty** → do **not** prompt. Emit a small log line
         (`.lazyboards.yml already covers all recommended actions — no changes.`) and
-        move on.
+        move on. A second pass after the action was applied finds it by intent, prints this line and adds no duplicate binding.
 
      In every case above, record `lazyboards.enabled: true` in config.json, since a
      working board config exists. Whenever this branch **rewrote** the file (case 3),

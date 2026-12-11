@@ -33,6 +33,11 @@ keymaps:
         name: Refine
         type: shell
         command: "cenci run refine {number}"
+      M:
+        name: Refine in Claude
+        type: shell
+        terminal: true
+        command: 'cenci run refine {number} --agent claude --remote-control; s=$?; echo "Press Enter to return to the board"; read -r answer; exit "$s"'
 
     Refined:
       I:
