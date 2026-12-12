@@ -232,8 +232,55 @@ assert_contains "${gate_section}" 'If any `validation:` line ends with `— halt
   'Phase 9 gate stops on a halted validation line'
 assert_contains "${gate_section}" 'a `maintenance: unavailable …` line' \
   'Phase 9 gate lets an unavailable checker proceed'
-assert_file_contains "${PHASE9_PR}" '- [ ] Maintenance check: unavailable (no documentation checker in this repository — verify documentation manually before merge)' \
-  'Phase 9 renders an unavailable checker as an unchecked line'
+assert_contains "${gate_section}" 'rendered as a note under `### Considered and discarded` below, never a proven `fail`, and the gate proceeds' \
+  'Phase 9 gate renders an unavailable checker as a note and proceeds'
+assert_file_contains "${PHASE9_PR}" '`- Maintenance check not run: no documentation checker in this repository` under `## Notes` → `### Considered and discarded`' \
+  'Phase 9 renders an unavailable checker as the plain Considered-and-discarded note'
+assert_file_lacks "${PHASE9_PR}" '- [ ] Maintenance check: unavailable' \
+  'Phase 9 no longer renders an unavailable checker as an unchecked row'
+assert_file_contains "${CODEX_MD}" 'render it as the plain note `- Maintenance check not run: no documentation checker in this repository` under `### Considered and discarded`, never as a checklist row and never as "not applicable"' \
+  'codex.md renders an unavailable checker as the plain note and never as a checklist row'
+assert_file_lacks "${CODEX_MD}" '- [ ] Maintenance check: unavailable' \
+  'codex.md no longer renders an unavailable checker as an unchecked row'
+assert_file_lacks "${CODEX_MD}" 'render it unchecked' \
+  'codex.md no longer says to render an unavailable checker unchecked'
+
+# --- #1699 AC44: every other maintenance mapping stays verbatim --------------
+# The unavailable mapping is the only one that changed; each remaining
+# first-line and validation-line rendering is pinned explicitly so the rewrite
+# cannot silently drop or alter a sibling.
+
+assert_file_contains "${PHASE9_PR}" 'nothing to repair/report/halt) → `- [x] Maintenance check passed`' \
+  'Phase 9 keeps the passed mapping'
+assert_file_contains "${PHASE9_PR}" 'summary line shows `— repaired` and no `fail` → `- [x] Maintenance check passed (auto-repaired same-PR drift — see Notes)`' \
+  'Phase 9 keeps the auto-repaired mapping'
+assert_file_contains "${PHASE9_PR}" 'summary line shows `— reported` → `- [ ] Maintenance check: findings reported (see Notes)`' \
+  'Phase 9 keeps the reported mapping'
+assert_file_contains "${PHASE9_PR}" '→ `- [ ] Maintenance check: FAILING (user-approved red pipeline — see Notes)` — never render this as a pass' \
+  'Phase 9 keeps the overridden mapping'
+assert_file_contains "${PHASE9_PR}" 'use `- [ ] Maintenance check: halted (unresolved failure — do not merge)`' \
+  'Phase 9 keeps the halted mapping'
+assert_file_contains "${PHASE9_PR}" 'is `maintenance: skipped (no doc-affecting changes)` → `- [x] Maintenance check: not applicable`' \
+  'Phase 9 keeps the no-doc-affecting-changes mapping checked'
+assert_file_contains "${PHASE9_PR}" 'is any other `maintenance: skipped (<reason>)` → `- [ ] Maintenance check: skipped (<reason> — verify manually before merge)`' \
+  'Phase 9 keeps the other-skipped mapping'
+assert_file_contains "${PHASE9_PR}" '→ `- [ ] Maintenance check: error (checker execution failed — verify manually before merge)` — never render this as a pass' \
+  'Phase 9 keeps the error mapping'
+assert_file_contains "${PHASE9_PR}" '`$RUN_DIR` unknown or the file is absent → `- [ ] Maintenance check status unknown (RUN_DIR lost — verify manually before merge)`' \
+  'Phase 9 keeps the RUN_DIR-lost mapping'
+assert_file_contains "${PHASE9_PR}" '`unavailable` → `- [ ] Docs check unavailable: <label>`' \
+  'Phase 9 keeps the plan-named repository docs check unavailable mapping'
+assert_file_contains "${CODEX_MD}" 'a repository docs check the plan names that records `unavailable` still renders `- [ ] Docs check unavailable: <label>`' \
+  'codex.md keeps the plan-named repository docs check unavailable mapping'
+
+# --- #1699 edge 61: the note never feeds Followup ticket creation ------------
+
+followup_section=""
+require_section followup_section "${PHASE9_PR}" '## Followup Ticket' 'Phase 9 Followup Ticket section'
+assert_contains "${followup_section}" '**excluding its `### Considered and discarded` subsection**' \
+  'Phase 9 Followup capture excludes the Considered-and-discarded subsection'
+assert_contains "${followup_section}" 'Entries under `### Considered and discarded` are recorded for review visibility only and never feed Followup ticket creation.' \
+  'Phase 9 states Considered-and-discarded entries never feed Followup creation'
 assert_file_contains "${PHASE9_PR}" '`fail — halted` → `- [ ] Docs check halted: <label> (unresolved failure — do not merge)`' \
   'Phase 9 renders a halted repository check honestly'
 assert_file_contains "${PHASE9_PR}" '`fail — overridden` → `- [ ] Docs check FAILING: <label> (user-approved red pipeline — see Notes)`' \

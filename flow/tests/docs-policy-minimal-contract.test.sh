@@ -207,6 +207,13 @@ P8_MINIMAL_MAINT_ANCHOR='**Minimal mode (`docs.policy: "minimal"`)**:'
 CONFIGURE_OPTIONAL_SENTENCE='`docs.policy` is an optional field that no configure prompt writes, and a configure re-run preserves it together with every unrelated key.'
 CONFIGURE_SCOPE_SENTENCE='Plan-required and correctness documentation work always runs, while incidental documentation edits and lesson capture are what `minimal` suppresses.'
 UNAVAILABLE_STATUS='maintenance: unavailable (no documentation checker in this repository)'
+# #1699: an absent checker renders as a plain note, never a checklist row.
+MAINT_NOTE_MAPPING='render the plain line `- Maintenance check not run: no documentation checker in this repository` under `## Notes` → `### Considered and discarded`'
+CODEX_MAINT_NOTE='with no `flow/skills/maintain/scripts/check.sh` in the tree, record `unavailable` and render it as the plain note `- Maintenance check not run: no documentation checker in this repository` under `### Considered and discarded`'
+OLD_UNAVAILABLE_ROW='- [ ] Maintenance check: unavailable'
+UNAVAILABLE_EXEMPTION='The one exemption is the `maintenance: unavailable` first line and its `validation: check.sh --changed — unavailable` line'
+MINIMAL_NOTE_SENTENCE='Under `minimal`, a `maintenance: unavailable …` first line still renders the `Maintenance check not run` note under `### Considered and discarded`, and the single docs line still replaces only `- [ ] Documentation updated`.'
+DOCS_CHECK_UNAVAILABLE_ROW='`unavailable` → `- [ ] Docs check unavailable: <label>`'
 P18_SENTENCE='In `minimal` mode, an unreadable `$RUN_DIR/docs-to-update.txt` still reports `docs: error (docs-to-update.txt unreadable)`, never `docs: none (minimal policy)`'
 # P18 mechanism: the read-and-error step inside `### Minimal mode`, and the
 # Docs Status re-read that never relies on conversation memory.
@@ -336,10 +343,15 @@ case_checker_unavailable() {
   assert_contains "${maintenance_section}" "write \`${UNAVAILABLE_STATUS}\` as the first line of \`\$RUN_DIR/maintain-status.txt\`" 'case_checker_unavailable: Phase 8 records unavailable'
   assert_contains "${maintenance_section}" 'an absent checker is `unavailable`, never a silent skip and never `skipped`' 'case_checker_unavailable: an absent checker is never a silent skip'
   assert_file_lacks "${PHASE8_DOCS}" 'so the file is absent and the step is a clean skip' 'case_checker_unavailable: the silent-skip wording is gone'
-  assert_file_contains "${PHASE9_PR}" '→ `- [ ] Maintenance check: unavailable (no documentation checker in this repository — verify documentation manually before merge)`' 'case_checker_unavailable: Phase 9 renders unavailable unchecked'
+  assert_file_contains "${PHASE9_PR}" "${MAINT_NOTE_MAPPING}" 'case_checker_unavailable: Phase 9 renders unavailable as the Considered-and-discarded note'
+  assert_file_lacks "${PHASE9_PR}" "${OLD_UNAVAILABLE_ROW}" 'case_checker_unavailable: Phase 9 no longer renders an unchecked unavailable row'
   assert_file_contains "${PHASE9_PR}" 'never `- [x] Maintenance check: not applicable`' 'case_checker_unavailable: unavailable is never rendered as not applicable'
   assert_file_contains "${PHASE9_PR}" 'file'"'"'s first line is `maintenance: skipped (no doc-affecting changes)` → `- [x] Maintenance check: not applicable`' 'case_checker_unavailable: no-doc-affecting-changes keeps its checked rendering'
-  assert_file_contains "${CODEX_MD}" 'with no `flow/skills/maintain/scripts/check.sh` in the tree, record `unavailable` and render it unchecked' 'case_checker_unavailable: codex.md records unavailable'
+  assert_file_contains "${PHASE9_PR}" '<Maintenance check checklist line — see below; omitted for a `maintenance: unavailable …` status, which renders as a `### Considered and discarded` note instead>' 'case_checker_unavailable: the template hint carries no row for unavailable'
+  assert_file_contains "${PHASE9_PR}" '<One line per discarded finding — what was found + why it was discarded — plus the `Maintenance check not run` note when the checker is unavailable, or "None">' 'case_checker_unavailable: the Considered-and-discarded template hint mentions the note'
+  assert_file_contains "${CODEX_MD}" "${CODEX_MAINT_NOTE}" 'case_checker_unavailable: codex.md records unavailable and renders the plain note'
+  assert_file_lacks "${CODEX_MD}" "${OLD_UNAVAILABLE_ROW}" 'case_checker_unavailable: codex.md no longer renders an unchecked unavailable row'
+  assert_file_lacks "${CODEX_MD}" 'render it unchecked' 'case_checker_unavailable: codex.md no longer says render it unchecked'
 }
 
 # --- P2: configure schema (both clients, identical sentences) ----------------
@@ -374,7 +386,9 @@ case_readme_subsection() {
   assert_contains "${policy_doc}" '`docs: none (minimal policy)`' 'P3: README documents docs: none'
   assert_contains "${policy_doc}" '`docs: updated <paths>`' 'P3: README documents docs: updated'
   assert_contains "${policy_doc}" '`docs: error (<reason>)`' 'P3: README documents docs: error'
-  assert_contains "${policy_doc}" '`- [ ] Maintenance check: unavailable' 'P3: README calls out the default-mode unavailable rendering'
+  assert_contains "${policy_doc}" 'gets a plain `Maintenance check not run` note under `### Considered and discarded` and no checklist row' 'P3: README says an absent checker gets a plain note and no checklist row'
+  assert_not_contains "${policy_doc}" "${OLD_UNAVAILABLE_ROW}" 'P3: README no longer shows the unchecked unavailable row'
+  assert_file_lacks "${FLOW_README}" "${OLD_UNAVAILABLE_ROW}" 'P3: README carries the old unavailable row nowhere'
   require_section section6 "${GETTING_STARTED}" '## 6. Keep the project healthy' 'P3: getting-started section 6' || return
   assert_contains "${section6}" '(../flow/README.md#documentation-policy)' 'P3: getting-started section 6 links to the subsection'
   count="$(count_occurrences "${GETTING_STARTED}" 'documentation-policy')"
@@ -437,7 +451,13 @@ case_validation_records() {
   assert_contains "${maintenance_section}" 'A command the user denies at the permission prompt records `skipped (permission denied)`' 'P12: a denied command is skipped, not passed'
   assert_contains "${maintenance_section}" 'this paragraph always runs' 'P12: repository checks run even when the cenci checker stops early'
   assert_file_contains "${PHASE9_PR}" 'Every `unavailable` status and every `skipped (<reason>)` other than `skipped (no doc-affecting changes)`, on the first line or on a `validation:` line, renders as an unchecked `- [ ]` line' 'P12: Phase 9 renders unavailable/skipped unchecked'
+  assert_file_contains "${PHASE9_PR}" "${UNAVAILABLE_EXEMPTION}" 'P12: the unchecked-unavailable rule exempts the absent-checker first line and its validation line'
+  assert_file_contains "${PHASE9_PR}" "${DOCS_CHECK_UNAVAILABLE_ROW}" 'P12: a plan-named repository docs check recorded unavailable still renders unchecked'
   assert_file_contains "${PHASE9_PR}" '→ `- [ ] Maintenance check: skipped (<reason> — verify manually before merge)`' 'P12: other skipped reasons render unchecked'
+  assert_file_contains "${PHASE9_PR}" "${MINIMAL_NOTE_SENTENCE}" 'edge 60: minimal mode still renders the Maintenance check not run note'
+  assert_file_contains "${PHASE9_PR}" '`### Considered and discarded` has four sources, all rendered into it' 'P12: Considered and discarded names four sources'
+  assert_file_contains "${PHASE9_PR}" 'and the absent-checker `Maintenance check not run` note' 'P12: the fourth Considered-and-discarded source is the absent-checker note'
+  assert_file_lacks "${PHASE9_PR}" '`### Considered and discarded` has three sources' 'P12: the three-sources wording is gone'
   assert_contains "${maintenance_section}" 'write `maintenance: error (changed-file discovery failed)` to `$RUN_DIR/maintain-status.txt` when `$RUN_DIR` is known, otherwise report that status directly for Phase 9, followed by `validation: check.sh --changed — skipped (changed-file discovery failed)`, then continue with **Repository docs checks** below' 'P12: a changed-file discovery failure records its validation line'
   assert_contains "${maintenance_section}" 'write `maintenance: skipped (no doc-affecting changes)` to `$RUN_DIR/maintain-status.txt` (skip the write if `$RUN_DIR` is unknown), followed by `validation: check.sh --changed — skipped (no doc-affecting changes)`, then continue with **Repository docs checks** below' 'P12: no matching changed path records its validation line'
   assert_contains "${maintenance_section}" 'followed by `validation: check.sh --changed — skipped (checker execution failed)`, then continue with **Repository docs checks** below' 'P12: a checker crash records its validation line'
