@@ -254,15 +254,24 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 // successful negative probe, so it blocks without a probe error. Legacy and
 // pr-only repositories keep the non-blocking downgrade, and an unreadable
 // policy stays unverified because base sync already records that hold.
+//
+// When the confirmed default branch carries an automerge block that babysit
+// rejects, policy.MergeReason (babysit's own reason) replaces the detail text
+// of the non-configured checks. It never changes the state or whether the
+// check blocks, and an Error keeps the default detail.
 func (r *Report) mergePolicyStatus(policy Policy) {
 	const source = "confirmed default branch"
+	detail := "policy not on default branch"
+	if policy.Error == "" && policy.MergeReason != "" {
+		detail = policy.MergeReason
+	}
 	switch {
 	case policy.Merge:
 		r.check("merge policy", "configured", source, "per-ticket automerge:ok and PR-specific CI, feedback and policy checks required", false, false)
 	case policy.Error == "" && r.LocalMode == localmode.EligibleAutomerge:
-		r.check("merge policy", "failed", source, "policy not on default branch", true, false)
+		r.check("merge policy", "failed", source, detail, true, false)
 	default:
-		r.check("merge policy", "unverified", source, "policy not on default branch", false, false)
+		r.check("merge policy", "unverified", source, detail, false, false)
 	}
 }
 
