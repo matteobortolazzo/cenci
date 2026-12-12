@@ -58,13 +58,17 @@ else
   RELOADED=-1
 fi
 
-if [ "$FRESH" -eq 1 ]; then
-  echo "First install of a new extension dir — reload GNOME Shell so it scans it:"
-  echo "  X11:     press Alt+F2, type 'r', Enter"
-  echo "  Wayland: log out and back in (Shell can't hot-reload on Wayland)"
-  echo "then: gnome-extensions enable \"$UUID\""
-elif [ "$RELOADED" -eq 1 ]; then
+if [ "$RELOADED" -eq 1 ]; then
   echo "Reloaded the Cenci extension."
+elif [ "$FRESH" -eq 1 ]; then
+  # A stopped Shell can also fail to list an existing extension. Keep
+  # recovery visible when a terminal update hides routine setup output.
+  {
+    echo "GNOME Shell could not load the Cenci extension."
+    echo "  On X11, press Alt+F2, type 'r', then press Enter."
+    echo "  On Wayland, log out and back in."
+    echo "  Then run gnome-extensions enable \"$UUID\""
+  } >&2
 elif [ "$RELOADED" -eq 0 ]; then
   echo "Could not reload the Cenci extension — reload it manually: gnome-extensions enable \"$UUID\"" >&2
 else

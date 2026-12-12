@@ -427,8 +427,8 @@ codex_state_json() {
 
 # make_claude_version_stub <bin> <plugin_list_body> <update_cases> writes the
 # fake `claude` used by every authoritative-state case: `plugin list` /
-# `plugin marketplace list` answer from literal fixture text (same convention
-# as make_client above), and `plugin update <key>@cenci` rewrites the caller's
+# `plugin marketplace list` start from fixture text. Successful installs
+# appear in subsequent lists, and `plugin update <key>@cenci` rewrites the caller's
 # installed_plugins.json via a plain `printf` of a pre-baked snapshot (see
 # claude_meta_json) — never jq — matching real Claude's behavior of updating
 # its own active-install record on a successful update. <update_cases> is
@@ -438,10 +438,13 @@ codex_state_json() {
 # missing/corrupt-state cases).
 make_claude_version_stub() {
     local bin="$1" plugin_list="$2" update_cases="$3"
+    printf '%s\n' "${plugin_list}" >"${bin}/claude-list"
     cat >"${bin}/claude" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = plugin ] && [ "\${2:-}" = list ]; then
-    printf '%s\n' '${plugin_list}'
+    cat "${bin}/claude-list"
+elif [ "\${1:-}" = plugin ] && [ "\${2:-}" = install ]; then
+    printf '%s\n' "\$3" >>"${bin}/claude-list"
 fi
 if [ "\${1:-}" = plugin ] && [ "\${2:-}" = marketplace ] && [ "\${3:-}" = list ]; then
     printf 'cenci installed\n'
@@ -475,6 +478,7 @@ EOF
 # succeeding but emitting invalid/empty JSON.
 make_codex_version_stub() {
     local bin="$1" state_file="$2" plugin_list="$3" add_cases="$4" list_json_exit="${5:-0}"
+    printf '%s\n' "${plugin_list}" >"${bin}/codex-list"
     cat >"${bin}/codex" <<EOF
 #!/bin/sh
 if [ "\${1:-}" = plugin ] && [ "\${2:-}" = list ] && [ "\${3:-}" = --json ]; then
@@ -482,7 +486,9 @@ if [ "\${1:-}" = plugin ] && [ "\${2:-}" = list ] && [ "\${3:-}" = --json ]; the
     exit ${list_json_exit}
 fi
 if [ "\${1:-}" = plugin ] && [ "\${2:-}" = list ]; then
-    printf '%s\n' '${plugin_list}'
+    cat "${bin}/codex-list"
+elif [ "\${1:-}" = plugin ] && [ "\${2:-}" = add ]; then
+    grep -Fxq "\$3 installed" "${bin}/codex-list" || printf '%s installed\n' "\$3" >>"${bin}/codex-list"
 fi
 case "\${2:-}:\${3:-}" in
 ${add_cases}

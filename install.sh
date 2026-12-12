@@ -411,10 +411,10 @@ installed_plugin_version() {
 	esac
 }
 
-# The plain log keeps one line per action. In a terminal, collect only
-# confirmed successes in selection order. Failures still print immediately.
+# Keep successful actions until the final client inventories confirm them.
+# Failures still print immediately, including in the plain log.
 plugin_result() {
-	local label="$1" plugin="$2" action="$3" old="${4:-}" new="${5:-}" result
+	local label="$1" action="$2" old="${3:-}" new="${4:-}" result
 	result="$action"
 	if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then
 		result="$old → $new"
@@ -423,9 +423,7 @@ plugin_result() {
 	elif [ -n "$new" ]; then
 		result="updated to $new"
 	fi
-	if [ "$TUI" -eq 0 ]; then
-		ok "$label: $plugin $result"
-	elif [ "$label" = Claude ]; then
+	if [ "$label" = Claude ]; then
 		claude_results[row]="$result"
 	else
 		codex_results[row]="$result"
@@ -1784,7 +1782,7 @@ read_review_key() {
 # process to recover if the terminal disappears during the review.
 review_install() {
 	local -a choice_id choice_state choice_label choice_hint fixed
-	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=1
+	local count=0 focus=0 key part number_prefix="" spacious=1 narrow=0 fullscreen=0 resized=1
 	local ANSI="$ANSI"
 	setup_choices
 	clear_progress
@@ -1795,7 +1793,15 @@ review_install() {
 		if [ "$resized" -eq 1 ]; then resized=0; review_layout; fi
 		draw_review
 		if [ "$ANSI" -eq 1 ]; then
+			number_prefix=""
 			read_review_key || continue
+			# WINCH may arrive during the single-key read. If the next
+			# layout uses numbered lines, keep the digit with its newline
+			# so that Enter finishes the toggle instead of approving setup.
+			if [ "$resized" -eq 1 ] && [[ "$key" = [0-9] ]]; then
+				number_prefix="$key"
+				continue
+			fi
 			if [ "$key" = $'\033' ]; then
 				IFS= read -rsn1 -t 1 part </dev/tty || cancel_review
 				[[ "$part" = '[' || "$part" = O ]] || cancel_review
@@ -1803,11 +1809,14 @@ review_install() {
 				case "$part" in A) key=k ;; B) key=j ;; *) continue ;; esac
 			fi
 		else
+			printf '%s' "$number_prefix"
 			IFS= read -r key </dev/tty || cancel_review
+			key="$number_prefix$key"
+			number_prefix=""
 		fi
 		case "$key" in
 		"" | $'\r') break ;;
-		q | Q | $'\004') cancel_review ;;
+		q | Q | $'\004' | $'\033') cancel_review ;;
 		esac
 		[ "$count" -gt 0 ] || continue
 		if [ "$ANSI" -eq 0 ]; then
@@ -1980,7 +1989,7 @@ step_reconcile_plugins() {
 			if plugin_installed "$p"; then
 				old="$(installed_plugin_version claude "$p")"
 				if plugin_cmd update "$p"; then
-					plugin_result "Claude" "$p" updated "$old" "$(installed_plugin_version claude "$p")"
+					plugin_result Claude updated "$old" "$(installed_plugin_version claude "$p")"
 				else
 					fail "Claude: $p failed to update. Run manually: claude plugin update $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -1992,7 +2001,7 @@ step_reconcile_plugins() {
 					INSTALL_FAILED=1
 					break
 				elif plugin_cmd install "$p"; then
-					plugin_result "Claude" "$p" installed
+					plugin_result Claude installed
 				else
 					fail "Claude: $p failed to install. Run manually: claude plugin install $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -2009,7 +2018,7 @@ step_reconcile_plugins() {
 			if codex_plugin_installed "$p"; then
 				old="$(installed_plugin_version codex "$p")"
 				if codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					plugin_result "Codex" "$p" updated "$old" "$(installed_plugin_version codex "$p")"
+					plugin_result Codex updated "$old" "$(installed_plugin_version codex "$p")"
 				else
 					fail "Codex: $p failed to update. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -2021,7 +2030,7 @@ step_reconcile_plugins() {
 					INSTALL_FAILED=1
 					break
 				elif codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					plugin_result "Codex" "$p" installed
+					plugin_result Codex installed
 				else
 					fail "Codex: $p failed to install. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -2043,6 +2052,7 @@ prune_selected_to_installed() {
 		active=0
 		if claude_lists_plugin "$p" "$claude_list"; then
 			active=1
+			if [ -n "${claude_results[i]:-}" ]; then detail_ok "Claude: $p ${claude_results[i]}"; fi
 		elif [ -n "${claude_results[i]:-}" ]; then
 			claude_results[i]="unconfirmed"
 			fail "Claude Code could not confirm $p. Check claude plugin list."
@@ -2050,6 +2060,7 @@ prune_selected_to_installed() {
 		fi
 		if codex_lists_plugin "$p" "$codex_list"; then
 			active=1
+			if [ -n "${codex_results[i]:-}" ]; then detail_ok "Codex: $p ${codex_results[i]}"; fi
 		elif [ -n "${codex_results[i]:-}" ]; then
 			codex_results[i]="unconfirmed"
 			fail "Codex could not confirm $p. Check codex plugin list."
@@ -4103,8 +4114,34 @@ install_host_ccline() {
 	HOST_CCLINE_BIN="$dest"
 }
 
+setup_codex_host_permissions() {
+	local rules="${CODEX_HOME:-$HOME/.codex}/rules/cenci-host.rules" tmp
+	local policy='# Managed by cenci host permissions
+prefix_rule(pattern=["gh"], decision="allow")'
+	# A managed header can survive manual edits. Keep any added prompt or
+	# deny rules, and leave an exact copy alone on subsequent runs.
+	if [ -e "$rules" ] || [ -L "$rules" ]; then
+		if [ -f "$rules" ] && [ ! -L "$rules" ] && printf '%s\n' "$policy" | cmp -s - "$rules"; then
+			return 0
+		fi
+		fail "Existing Codex rules at $rules differ from cenci defaults. Review them before enabling host gh access."
+		return 1
+	fi
+	if ! mkdir -p "${rules%/*}" || ! tmp="$(mktemp "${rules}.XXXXXX")"; then
+		fail "Could not prepare Codex rules at $rules"
+		return 1
+	fi
+	# Publish without replacing a rules file created during setup.
+	if ! printf '%s\n' "$policy" >"$tmp" || ! chmod 600 "$tmp" || ! ln "$tmp" "$rules"; then
+		rm -f "$tmp"
+		fail "Could not install Codex rules at $rules"
+		return 1
+	fi
+	rm -f "$tmp"
+}
+
 step_host_setup() {
-	local settings rules tmp command
+	local settings command
 	settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 	if [ "$HAS_CLAUDE" -eq 1 ] && [ "$HOST_CCLINE" = yes ]; then
 		step "Host Claude status line"
@@ -4136,16 +4173,7 @@ step_host_setup() {
 			host_settings_update "$settings" '.permissions.allow = (((.permissions.allow // []) + ["Bash(gh:*)"]) | unique)' '' || INSTALL_FAILED=1
 		fi
 		if [ "$HAS_CODEX" -eq 1 ]; then
-			rules="${CODEX_HOME:-$HOME/.codex}/rules/cenci-host.rules"
-			if [ -L "$rules" ] || { [ -e "$rules" ] && { [ ! -f "$rules" ] || ! grep -qx '# Managed by cenci host permissions' "$rules"; }; }; then
-				fail "host permissions: $rules is not a cenci-managed regular file; left untouched"
-				INSTALL_FAILED=1
-			elif mkdir -p "$(dirname "$rules")" && tmp="$(mktemp "${rules}.XXXXXX")"; then
-				if ! printf '%s\n' '# Managed by cenci host permissions' 'prefix_rule(pattern=["gh"], decision="allow")' >"$tmp" ||
-					! chmod 600 "$tmp" || ! mv "$tmp" "$rules"; then
-					INSTALL_FAILED=1; rm -f "$tmp"
-				fi
-			else INSTALL_FAILED=1; fi
+			setup_codex_host_permissions || INSTALL_FAILED=1
 		fi
 		if [ "$INSTALL_FAILED" -eq 0 ]; then
 			ok "GitHub setup finished; existing deny/prompt policies still apply. Restart host clients to load settings."

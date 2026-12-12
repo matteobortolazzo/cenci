@@ -33,6 +33,15 @@ step_host_setup
 cmp "$WORK/once.json" "$CLAUDE_CONFIG_DIR/settings.json"
 cmp "$WORK/once.rules" "$CODEX_HOME/rules/cenci-host.rules"
 
+# A user can add a restriction to the generated file without removing its
+# header. Reapplying host setup must preserve that policy byte for byte.
+printf '%s\n' 'prefix_rule(pattern=["gh", "api"], decision="prompt")' >>"$CODEX_HOME/rules/cenci-host.rules"
+cp "$CODEX_HOME/rules/cenci-host.rules" "$WORK/customized.rules"
+step_host_setup
+[[ "$INSTALL_FAILED" -eq 1 ]]
+cmp "$WORK/customized.rules" "$CODEX_HOME/rules/cenci-host.rules"
+INSTALL_FAILED=0
+
 # An unrelated rule file and malformed settings are never overwritten.
 printf 'custom rules\n' >"$CODEX_HOME/rules/cenci-host.rules"
 printf '{invalid\n' >"$CLAUDE_CONFIG_DIR/settings.json"

@@ -77,7 +77,7 @@ EOF
     chmod +x "${bin}/cosign"
 }
 
-# make_claude reports cenci-watch (only) installed and the marketplace registered,
+# make_claude reports the selected plugins installed and the marketplace registered,
 # so the installer reaches step_cenci_watch_setup with cenci-watch selected.
 make_claude() {
     local bin="$1"
@@ -90,7 +90,7 @@ make_claude() {
 [ -n "${CONTEXT7_API_KEY:-}" ] && printf 'env-leak CONTEXT7_API_KEY=%s\n' "${CONTEXT7_API_KEY}" >>"${WIDGET_CALLS}"
 case "$*" in
   "plugin marketplace list") echo cenci ;;
-  "plugin list") echo 'cenci-watch@cenci' ;;
+  "plugin list") printf 'cenci@cenci\ncenci-watch@cenci\ncenci-sandbox@cenci\n' ;;
   # Minimal #625/#490 interface-contract guard: this suite isn't testing ref
   # pinning, but a regression back to a ref-less `marketplace add` must not
   # pass silently just because this fake never checked. See
@@ -377,6 +377,19 @@ timeout 15 script -qec "${review}/start update" /dev/null </dev/null >"${review}
     fail "terminal widget update with a stopped bar failed"
 assert_out "${review}/out" 'start it to load the widget'
 assert_no_log "${review}/out" 'Symlinked:\|Open Settings'
+
+echo "case: quiet updates keep GNOME recovery instructions when the shell cannot load the extension"
+gnome_dir="${review}/home/.local/share/gnome-shell/extensions/${GNOME_UUID}"
+mkdir -p "${gnome_dir}"
+cp "${ROOT}/watch/plugin/gnome/metadata.json" "${gnome_dir}/"
+printf '#!/bin/sh\nexit 1\n' >"${review}/bin/gnome-extensions"
+chmod +x "${review}/bin/gnome-extensions"
+timeout 15 script -qec "${review}/start update" /dev/null </dev/null >"${review}/out" 2>&1 ||
+    fail "terminal widget update with unavailable GNOME Shell failed"
+assert_out "${review}/out" 'log out and back in'
+assert_out "${review}/out" "gnome-extensions enable \"${GNOME_UUID}\""
+assert_no_log "${review}/out" 'Reloaded the Cenci extension'
+unlink "${review}/bin/gnome-extensions"
 
 echo "case: GUI link needs explicit consent and a successfully provisioned user link"
 user_link="${review}/home/.local/bin/cenci"

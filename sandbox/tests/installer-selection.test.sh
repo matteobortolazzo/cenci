@@ -676,6 +676,15 @@ def through(needle):
         seen += os.read(tty, 4096)
     return seen
 
+def shrink_during_read():
+    through(b"q Cancel")
+    deadline = time.monotonic() + 3
+    while termios.tcgetattr(tty)[3] & termios.ICANON:
+        assert time.monotonic() < deadline, "single-key reader never started"
+        time.sleep(0.01)
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
+    time.sleep(0.1)
+
 pid, tty = start()
 try:
     through(b"q Cancel")
@@ -696,7 +705,9 @@ try:
     assert max(map(len, lines)) <= 32, lines
     os.write(tty, b"1\n")
     assert b"1 selected" in through(b"Type a number")
-    os.write(tty, b"q\n")
+    # In numbered mode Escape is line buffered. Its newline must cancel
+    # even with another (otherwise approving) Enter queued behind it.
+    os.write(tty, b"\x1b\n\n")
     through(b"Cancelled")
     assert os.waitpid(pid, 0)[1] == 130 << 8
 finally:
@@ -706,9 +717,19 @@ finally:
 # when followed immediately by Enter before the resized screen appears.
 pid, tty = start()
 try:
-    through(b"q Cancel")
-    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
-    time.sleep(0.1)
+    shrink_during_read()
+    os.write(tty, b"q\n")
+    assert os.waitpid(pid, 0)[1] == 130 << 8
+finally:
+    os.close(tty)
+
+# The old single-key reader may consume the first digit. Its newline
+# belongs to the toggle and cannot authorize the installation.
+pid, tty = start()
+try:
+    shrink_during_read()
+    os.write(tty, b"1\n")
+    through(b"0 selected")
     os.write(tty, b"q\n")
     assert os.waitpid(pid, 0)[1] == 130 << 8
 finally:

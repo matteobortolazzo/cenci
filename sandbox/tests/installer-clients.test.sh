@@ -724,6 +724,7 @@ run_case() {
         CLAUDE_INSTALLED_FILE="${case_dir}/claude-installed" \
         CODEX_MARKETPLACE_FILE="${case_dir}/codex-marketplace" \
         CODEX_INSTALLED_FILE="${case_dir}/codex-installed" \
+        CLAUDE_SKIP_INSTALL_PLUGIN="${TEST_SKIP_CLAUDE_PLUGIN:-}" \
         bash "${ROOT}/install.sh" --yes "${build_flag}" ${extra[@]+"${extra[@]}"} >"${output}" 2>&1
     CASE_EXIT=$?
     set -e
@@ -3164,13 +3165,23 @@ env -i HOME="${hh_home}" PATH="${hh_bin}" CALLS_FILE="${WORK}/${name}/calls" \
     bash "${ROOT}/install.sh" --yes --no-build >"${WORK}/${name}/output" 2>&1
 hh_deselected_exit=$?
 set -e
-[[ "${hh_deselected_exit}" -eq 0 ]]
+[[ "${hh_deselected_exit}" -eq 1 ]]
+assert_contains "${WORK}/${name}/output" "Claude Code could not confirm cenci-watch"
+assert_not_contains "${WORK}/${name}/output" "Claude: cenci-watch installed"
 assert_not_contains "${WORK}/${name}/output" "==> Setting up cenci"
 assert_not_contains "${WORK}/${name}/output" "✓ hook health"
 assert_not_contains "${WORK}/${name}/output" "! hook health"
 assert_not_contains "${WORK}/${name}/output" "✗ hook health"
 assert_not_contains "${WORK}/${name}/output" "cenci on PATH is"
 assert_not_contains "${WORK}/${name}/calls" "daemon hook-health"
+
+echo "case: scripted update confirms each client even if only one reports Watch"
+TEST_SKIP_CLAUDE_PLUGIN=cenci-watch run_case unconfirmed-claude dual --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" "Claude Code could not confirm cenci-watch"
+assert_not_contains "${CASE_OUTPUT}" "Claude: cenci-watch installed"
+assert_contains "${CASE_OUTPUT}" "Codex: cenci-watch installed"
+assert_contains "${CASE_CALLS}" "daemon restart"
 
 echo "case: doctor with a PATH cenci and no cache binary names no shadow and checks hook health on the PATH binary (#1419)"
 name=hh1419-doctor-no-cache
@@ -3694,7 +3705,8 @@ env -i HOME="${home}" PATH="${bin}" CALLS_FILE="${calls}" \
     bash "${ROOT}/install.sh" --yes --no-build >"${output}" 2>&1
 deselected_exit=$?
 set -e
-[[ "${deselected_exit}" -eq 0 ]]
+[[ "${deselected_exit}" -eq 1 ]]
+assert_contains "${output}" "Claude Code could not confirm cenci-watch"
 assert_not_contains "${output}" "Setting up OpenCode integration"
 assert_not_contains "${output}" "OpenCode plugin registered"
 [[ ! -e "${home}/.config/opencode/opencode.json" ]]
