@@ -19,8 +19,8 @@ const remoteControlArgPrefix = "--remote-control="
 
 // Recognize the default attach, interactive resume forms and clear prompts.
 // Claude also accepts exactly one named `--remote-control=<name>` element
-// followed by one clear prompt (the `cenci run refine --remote-control`
-// launch). Other argv may invoke a finite command such as "exec resume" or
+// followed by one clear prompt (the `cenci run refine` launch that requests
+// Remote Control). Other argv may invoke a finite command such as "exec resume" or
 // "--print".
 func herdrInteractiveArgs(agent string, args []string) bool {
 	if len(args) == 0 {

@@ -99,10 +99,12 @@ func (h *heldStderr) flush() {
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
 //
-// remoteControl is the --remote-control session name (#1645), or "" when the
+// remoteControl is the Remote Control session name (#1645), or "" when the
 // opt-in is off, which leaves every byte of the output unchanged. argv already
 // carries the name; this only adds the "requested" line to the dry run and the
-// note to stderr once the terminal exists.
+// note to stderr once the terminal exists. source is the dry run's
+// `remote-control source:` value (#1703), or "" for no such line; only the dry run
+// prints it, and the soft `off:` line was already printed by run.
 //
 // reserving is non-nil only for a real (not dry-run) Remote Control launch
 // (#1659): the run is then reserved before the terminal is created, and either
@@ -113,7 +115,7 @@ func (h *heldStderr) flush() {
 // A reserved launch that Core refuses while a live terminal already holds the
 // terminal name (Core keeps --name unique among live terminals) fails with one
 // line naming the cause and the fix instead of Core's own stderr (#1669).
-func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance, remoteControl string, out io.Writer, ensureDaemon func(), reserving *remoteIdentity, result *RemoteResult) error {
+func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance, remoteControl, source string, out io.Writer, ensureDaemon func(), reserving *remoteIdentity, result *RemoteResult) error {
 	dir, err := launchRepoDir(opts.Dir)
 	if err != nil {
 		return fmt.Errorf("resolving Herdr working directory: %w", err)
@@ -127,6 +129,9 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 		text := fmt.Sprintf("backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)
 		if remoteControl != "" {
 			text += remoteControlLine(remoteControl) + "\n"
+		}
+		if source != "" {
+			text += remoteControlSourceLine(source) + "\n"
 		}
 		_, err := io.WriteString(out, text)
 		return err
