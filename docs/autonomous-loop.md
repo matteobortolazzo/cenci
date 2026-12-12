@@ -1143,9 +1143,17 @@ Accepted and documented, not bugs:
 - **Staleness is scoped, not absolute.** A plan whose `stalenessPaths` under-scopes its
   real dependencies can report `fresh` while a relevant change landed outside that
   scope.
-- **Merge state can lag by one supervision interval.** babysit re-evaluates on its own
-  cadence (`babysitInterval`, default `15m`), so a PR can sit merge-ready for up to one
-  interval.
+- **Merge state can lag by one probe interval, or by one supervision interval with the
+  probe off.** babysit re-evaluates on its own cadence (`babysitInterval`, default `15m`),
+  and a quiet supervisor backs off up to `babysit.maxInterval` (default `60m`). While it
+  sleeps, a PR probe (`babysit.probeInterval`, default `2m`, minimum `1m`) checks the head,
+  the check rollup, mergeability and the comment count, and a change ends the sleep, so a
+  PR can sit merge-ready for up to one probe interval. With `babysit.probeInterval` set to
+  `"off"`, or a sleep no longer than the probe interval, it can sit for up to one
+  supervision interval, which is up to `babysit.maxInterval` while backed off. A failed
+  probe never wakes the supervisor, so it falls back to that same bound. To check now, run
+  `cenci babysit wake <pr>` on the host; the supervisor ends its wait within 5 seconds.
+  See [`watch/docs/babysit.md`](../watch/docs/babysit.md#waiting-between-ticks-ceiling-probe-and-wake-1712).
 - **A `BEHIND` branch is updated once per (head, base) pair, and some cases still need
   you.** A clean `BEHIND` PR (`MERGEABLE`, no live branch writer) gets one server-side,
   head-pinned, non-force update from babysit (`updatePullRequestBranch`, merge method,

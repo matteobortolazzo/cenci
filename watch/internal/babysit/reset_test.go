@@ -251,7 +251,8 @@ func deadPID(t *testing.T) int {
 	return pid
 }
 
-// captureStderr mirrors captureStdout for os.Stderr.
+// captureStderr mirrors captureStdout for os.Stderr. A goroutine drains the
+// pipe, so a long multi-tick Run (wake_test.go) can never block on a full pipe.
 func captureStderr(t *testing.T) func() string {
 	t.Helper()
 	r, w, err := os.Pipe()
@@ -260,12 +261,17 @@ func captureStderr(t *testing.T) func() string {
 	}
 	orig := os.Stderr
 	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
 	return func() string {
 		os.Stderr = orig
 		_ = w.Close()
-		b, _ := io.ReadAll(r)
+		out := <-done
 		_ = r.Close()
-		return string(b)
+		return out
 	}
 }
 

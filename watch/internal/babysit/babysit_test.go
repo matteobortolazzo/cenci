@@ -52,9 +52,19 @@ import (
 // wait, so an existing tick fixture that scripts one `pr checks` read per
 // recheck neither sleeps for real nor runs out of script. Tests of the settle
 // behavior install their own values with withCheckSettle.
+//
+// #1712: the wait between ticks can poll for a wake marker and probe the PR.
+// TestMain pins loadHostSettings to the fallback settings (60m ceiling, probe
+// off) and wakePollInterval to 0 (no marker polling), so every existing Run
+// fixture still waits with exactly one sleep(delay) per wait and never reads a
+// developer's fleet config. Tests of the wait loop (wake_test.go) install their
+// own settings, poll interval and a waitNow clock that their sleep stub advances.
 func TestMain(m *testing.M) {
 	productionCheckSettleReads, productionCheckSettleInterval = checkSettleReads, checkSettleInterval
 	restoreSettle := SetCheckSettleForTest(1, 0)
+	originalHostSettings, originalPoll := loadHostSettings, wakePollInterval
+	loadHostSettings = func(time.Duration) (hostSettings, []string) { return fallbackSettings, nil }
+	wakePollInterval = 0
 	original := fleetConfigPath
 	originalPolicy := localPolicyPath
 	originalInventory := tmuxPaneInventory
@@ -81,6 +91,7 @@ func TestMain(m *testing.M) {
 	limitsPath = func() string { return filepath.Join(stateHome, "no-config.json") }
 	code := m.Run()
 	restoreSettle()
+	loadHostSettings, wakePollInterval = originalHostSettings, originalPoll
 	fleetConfigPath = original
 	localPolicyPath = originalPolicy
 	tmuxPaneInventory = originalInventory

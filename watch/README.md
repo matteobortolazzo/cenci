@@ -2792,6 +2792,29 @@ switch:
 |-----|---------|---------|
 | `attended` | `false` | Fleet-wide narrowing switch: when `true`, suppresses unattended `Refined` planning pickups and autonomous re-plans for every lean-planning repo on this machine (see [Planning pickup and autonomous re-plan](#planning-pickup-and-autonomous-re-plan)); managed via `cenci planning attended on\|off\|status` (see [Attended mode](#attended-mode-cenci-planning-attended-onoffstatus)). **Distinct from** the repo-committed `planning.autonomy` key in each repo's own `.cenci/config.json` — same parent block name, different file, different purpose; each file silently ignores the other's key |
 
+A third top-level `"babysit"` block carries the host's settings for how long a
+[`cenci babysit`](#automerge-cenci-babysit) supervisor waits between ticks (#1712). Both keys are
+optional, and both are read once when a supervisor starts, so a change takes effect on re-arm
+(`cenci babysit stop <pr>`, then arm again, or `cenci babysit reset <pr>`):
+
+```json
+{
+  "babysit": {
+    "maxInterval": "60m",
+    "probeInterval": "2m"
+  }
+}
+```
+
+| Key | Default | Purpose |
+|-----|---------|---------|
+| `maxInterval` | `60m` | Backoff ceiling: the longest a quiet or failing supervisor waits between ticks. A Go duration string of at least `1m` (`"2h"` lets the delay reach 7,200 seconds, `"30m"` caps it at 1,800). A value below the PR's own `babysitInterval` makes that interval the ceiling and logs one `babysit.maxInterval … is below this PR's babysitInterval …` line; an unparseable value or one under `1m` falls back to `60m` with one line naming the key |
+| `probeInterval` | `2m` | How often a sleeping supervisor asks GitHub (one `gh api graphql` call) whether the PR's head, check rollup, mergeability or comment count changed, and ends the wait for a full tick when one did. A Go duration string of at least `1m`, or `"off"` for no probe; an unparseable value or one under `1m` turns the probe off with one line naming the key. The probe costs about 30 `gh` calls per supervisor-hour per PR at the default, and `"off"` is the escape hatch. See [Waiting between ticks](docs/babysit.md#waiting-between-ticks-ceiling-probe-and-wake-1712) |
+
+A missing file, block or key keeps the default; a config that cannot be read, is not valid JSON or
+has a `babysit` value that is not an object falls back to the `60m` ceiling with the probe off, with
+one line on the supervisor's stderr.
+
 ### Usage budgets
 
 Each candidate agent must clear a budget gate before it can be dispatched. The limits
@@ -3592,6 +3615,24 @@ write or signal; a malformed invocation (no PR, a PR that is not a positive inte
 extra arguments) also exits 2. If the budget was zeroed but re-arming failed, it exits
 1 with `budget reset for PR #<pr> but not re-armed: …` and the `cenci babysit <pr>
 --agent <agent>` command to re-arm with.
+
+`cenci babysit wake <pr> [--state-dir <dir>]` (#1712) ends a sleeping supervisor's wait now and
+runs a full check, instead of waiting out a backoff of up to `babysit.maxInterval`. It is
+**host-only**, like `reset`: inside a sandbox it exits 1 (`not woken: cenci babysit wake <pr> is
+host-only, …`, naming the exact host command) and sends nothing over the event socket. On the host
+it writes one wake marker (`<state>.json.wake`, mode 0600) beside the state file and changes no
+gate, budget or state field; the supervisor polls for it every 5 seconds, removes it, prints `PR
+#<pr>: woken by cenci babysit wake; checking now.` and runs the tick, and prints `Wake requested
+for PR #<pr>: the supervisor ends its wait within 5s and runs a full check; a check already
+running counts.` A marker written while a tick is already running is served by that tick and causes
+no second one. It refuses, exiting 1 and writing no marker, when no supervisor exists (`no
+supervisor found for PR #<pr>`), the state cannot be read, the supervisor is not running (`nothing
+to wake`, with the `cenci babysit <pr> --agent <agent>` re-arm command), or it predates the verb
+(`predates cenci babysit wake; it checks at its next scheduled tick`); a malformed invocation (no
+PR, a PR that is not a positive integer, extra arguments) exits 2. The quiet line each backed-off
+tick prints names the verb and, with the probe on, the probe interval. See [Waiting between
+ticks](docs/babysit.md#waiting-between-ticks-ceiling-probe-and-wake-1712) for the probe, the
+ceiling and the `nextCheckAt`, `probeIntervalSeconds` and `wakeSupport` state fields.
 
 `cenci babysit resolve <pr> discussion:<id>|comment:<id>|review:<id>|head:<sha> [--state-dir <dir>]`
 (#1472, #1539, #862) is how a human records one pending PR conversation comment as addressed,
