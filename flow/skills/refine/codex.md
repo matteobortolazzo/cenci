@@ -280,7 +280,7 @@ no comments and never lists/closes an issue), plus `gh label create …`, `gh ap
 itself; its `git` surface is limited to `git remote
 get-url` (the script derives nothing from `git` itself — it receives `--repo <owner>/<repo>` as an
 argument); its standalone-`jq` surface includes `jq -n --rawfile …` payload composition at the
-retitle site and `jq -e` validation/filtering in `parent-blockers.md`. Every child-ticket create now goes through
+retitle site and `jq -e` validation/filtering in `parent-blockers.md`. Its `cenci` CLI surface is exactly one command, `cenci planning generated-paths --json`, run standalone from the repository root for the sizing evidence's generated globs; the workflow runs no other `cenci` command. Every child-ticket create now goes through
 `ensure-issue.sh` rather than this procedure's own inline `gh api` calls (#876): internally the
 script composes its create/repair payloads via `jq -n --rawfile …` plus `--slurpfile` for the
 parent-metadata label/milestone merge — the same mechanism that lets externally-sourced label

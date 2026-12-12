@@ -197,12 +197,20 @@ if [[ -n "${skill}" ]]; then
   assert_not_contains "${skill}" "Bash(mktemp:*)" "749 skills/refine/SKILL.md blanket mktemp grant"
   assert_not_contains "${skill}" "WebFetch" "749 skills/refine/SKILL.md WebFetch grant"
 
+  # --- #1725: the only `cenci` grant is the exact generated-paths read; no
+  # blanket, planning-wide or prefix (`:*`) form may ever replace it.
+  assert_not_contains "${skill}" "Bash(cenci:*)" "1725 skills/refine/SKILL.md blanket cenci grant"
+  assert_not_contains "${skill}" "Bash(cenci planning:*)" "1725 skills/refine/SKILL.md blanket cenci planning grant"
+  assert_not_contains "${skill}" "Bash(cenci planning generated-paths:*)" "1725 skills/refine/SKILL.md generated-paths prefix grant (would allow --dir)"
+
   # --- Exhaustive set equality: parse the frontmatter's Bash(...) entries and
   # compare against the expected least-privilege list (#749's 10-entry set,
   # plus #878's `jq -e` for the D1 presence gate's content-validity check --
   # the fetched parent-meta file must jq -e 'has("labels")', not just exit 0
   # on `cat` -- plus #876's ensure-issue.sh invocation grant, plus #1705's
-  # automation-section.sh invocation grant: 15 entries),
+  # automation-section.sh invocation grant, plus #1725's
+  # `cenci planning generated-paths --json` exact grant for step 5's
+  # Generated paths read: 16 entries),
   # both sorted so the comparison is order- and locale-independent.
   EXPECTED_BASH_GRANTS='Bash(gh issue view:*)
 Bash(gh issue edit:*)
@@ -218,7 +226,8 @@ Bash(jq -e:*)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/ensure-issue.sh":*)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/coverage-map.sh":*)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/resolve-policy.sh":*)
-Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh":*)'
+Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh":*)
+Bash(cenci planning generated-paths --json)'
   allowed_line="$(grep -m1 '^allowed-tools:' "${skill_path}")"
   actual_bash_grants="$(printf '%s\n' "${allowed_line}" | grep -o 'Bash([^)]*)' | LC_ALL=C sort -u)"
   expected_bash_grants="$(printf '%s\n' "${EXPECTED_BASH_GRANTS}" | LC_ALL=C sort -u)"
@@ -301,6 +310,54 @@ ${actual_bash_grants}"
     esac
   done < <(grep -oE '\bgit [a-z-]+( [a-z-]+){0,2}' "${skill_path}" | LC_ALL=C sort -u)
 
+  # --- #1725: `cenci planning` invocation-vs-grant scan. The step-5 Generated
+  # paths call is inline prose, not a fenced block, so the scan covers the
+  # whole file, anchored on the literal `cenci planning ` (never a bare
+  # `cenci`, which would trip on the frontmatter's `cenci project
+  # configuration` prose). The only allowed token is the exact granted
+  # command, so a `--dir` variant extracts as `cenci planning generated-paths
+  # --dir` and fails until a matching grant exists.
+  CENCI_PLANNING_RE='\bcenci planning [a-z-]+( --[a-z-]+)?'
+  CENCI_PLANNING_GRANTED='cenci planning generated-paths --json'
+
+  # cenci_planning_ungranted <content> — pure: prints every `cenci planning`
+  # token except the granted command, one per line. It never calls fail(), so
+  # it is safe in a pipeline/process-substitution subshell; the pipeline's
+  # exit status (grep -v exits 1 when nothing is left) is deliberately ignored.
+  cenci_planning_ungranted() {
+    grep -oE "${CENCI_PLANNING_RE}" <<<"$1" | LC_ALL=C sort -u | grep -vxF "${CENCI_PLANNING_GRANTED}"
+  }
+
+  while IFS= read -r cmd; do
+    [[ -n "${cmd}" ]] || continue
+    fail "1725 skills/refine/SKILL.md: ungranted cenci invocation: [${cmd}]"
+  done < <(cenci_planning_ungranted "${skill}")
+
+  # Non-vacuity: the scan must see the real step-5 invocation, so a regex that
+  # silently matches nothing cannot pass.
+  planning_token_count="$(grep -cE "${CENCI_PLANNING_RE}" "${skill_path}")"
+  if [[ "${planning_token_count}" -lt 1 ]]; then
+    fail "1725 skills/refine/SKILL.md: cenci planning scan is vacuous -- no cenci planning token found"
+  fi
+
+  # Self-tests on synthetic strings (a claimed edge case needs an explicit
+  # exercised assertion). Edge Case 1: frontmatter prose is not a planning call.
+  selftest_out="$(cenci_planning_ungranted 'Use cenci project configuration to resolve the repo.')"
+  [[ -z "${selftest_out}" ]] || fail "1725 cenci_planning_ungranted self-test: 'cenci project configuration' prose must not be flagged, got [${selftest_out}]"
+  # Edge Case 2: a --dir variant of the granted subcommand is flagged.
+  selftest_out="$(cenci_planning_ungranted 'run `cenci planning generated-paths --dir /x --json` now')"
+  [[ "${selftest_out}" == "cenci planning generated-paths --dir" ]] || fail "1725 cenci_planning_ungranted self-test: --dir variant must be flagged as [cenci planning generated-paths --dir], got [${selftest_out}]"
+  # Edge Case 2: any other subcommand is flagged.
+  selftest_out="$(cenci_planning_ungranted 'run `cenci planning sensitive-exemptions --json` now')"
+  [[ "${selftest_out}" == "cenci planning sensitive-exemptions --json" ]] || fail "1725 cenci_planning_ungranted self-test: other subcommand must be flagged, got [${selftest_out}]"
+  # The exact granted command is allowed.
+  selftest_out="$(cenci_planning_ungranted 'run `cenci planning generated-paths --json` once')"
+  [[ -z "${selftest_out}" ]] || fail "1725 cenci_planning_ungranted self-test: the exact granted command must not be flagged, got [${selftest_out}]"
+
+  # AC7: step 5 keeps the invocation as a standalone command (no cd, --dir,
+  # redirect or pipe), so the exact grant matches the string actually issued.
+  assert_contains "${skill}" 'Also run `cenci planning generated-paths --json` once, from the repository root' "1725 skills/refine/SKILL.md step-5 standalone generated-paths invocation"
+
   if [[ -f "${ensure_issue_script_path}" ]]; then
     while IFS= read -r cmd; do
       [[ -n "${cmd}" ]] || continue
@@ -328,6 +385,10 @@ if [[ -n "${codex}" ]]; then
   assert_contains "${codex}" "gh api repos/" "740 skills/refine/codex.md gh api repos/ mention"
   assert_contains "${codex}" "Command surface (least privilege)" "740 skills/refine/codex.md least-privilege command-surface marker"
   assert_not_contains "${codex}" "goes through the client's own web-fetch capability" "749 skills/refine/codex.md stale web-fetch clause"
+  # #1725: a bare command literal would pass vacuously (codex.md already names
+  # it elsewhere), so pin the distinctive single-line sentence that declares it
+  # the workflow's only `cenci` CLI command.
+  assert_contains "${codex}" 'Its `cenci` CLI surface is exactly one command, `cenci planning generated-paths --json`, run standalone from the repository root for the sizing evidence'"'"'s generated globs; the workflow runs no other `cenci` command.' "1725 skills/refine/codex.md only-cenci-command marker"
 fi
 
 # =====================================================================
