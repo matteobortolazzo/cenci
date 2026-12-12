@@ -70,10 +70,10 @@ isolation, monitoring, portable conventions, and PR babysitting.
 | **Take a ticket to a PR** | Watch + Sandbox + Flow | Refinement, planning, tested implementation, specialist review, and PR follow-through |
 | **Run the full loop** | All three + autonomy switches | Dispatch, implementation, babysitting, and conditional automerge, with explicit policy and per-ticket grants |
 
-The current installer reconciles all three internal components; you can use only the
-outcomes you need. Selective installation and installed-set-preserving updates are the
-ordered [sandbox setup milestone](https://github.com/matteobortolazzo/cenci/milestone/21), tracked
-by [#938](https://github.com/matteobortolazzo/cenci/issues/938).
+The installer selects all three components by default. Its `--only` option accepts
+a subset that includes `cenci-watch`. A regular update still reconciles all three.
+Preserving each client's installed components is tracked in
+[#1005](https://github.com/matteobortolazzo/cenci/issues/1005).
 
 Those outcomes are built from three cooperating layers:
 
@@ -169,10 +169,9 @@ Automatic planning and merging are off by default and independently reversible.
 Refinement applies after its questions are settled; optional final review and
 eligible per-ticket merge grants are separate configure choices. Merge grants are
 off by default and still subject to the repository policy and supervisor checks.
-The [reliable delivery
-milestone](https://github.com/matteobortolazzo/cenci/milestone/20) tracks the remaining
-correctness and authorization hardening before this becomes the recommended default
-for unattended work.
+The [roadmap](docs/roadmap.md) connects the Herdr Mobile pilot with the
+[delivery reliability milestone](https://github.com/matteobortolazzo/cenci/milestone/23),
+including verified publication, supervision and recovery after interruption.
 
 [Read the autonomous loop guide →](docs/autonomous-loop.md)
 

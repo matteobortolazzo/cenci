@@ -3,8 +3,8 @@
 This is the detailed companion to the [README quickstart](../README.md#quickstart) —
 use it for prerequisite detail, verification, troubleshooting, and
 recovery/standalone installs. Start with the outcome you want, then follow the shared
-install → verify → launch path. cenci is one product; the installer currently manages
-its three internal components for every supported client it detects.
+install → verify → launch path. By default, the installer manages all three
+components for every supported client it detects.
 
 ![cenci combines isolation, workflow, and attention into a safe path from issue to reviewed pull request](assets/cenci-overview.svg)
 
@@ -22,9 +22,10 @@ its three internal components for every supported client it detects.
 The installer sets up all three components by default. To limit an installation or
 update, pass `--only` to `cenci-installer`, for example `cenci-installer --only
 cenci-watch,cenci-sandbox`. The Watch component supplies the `cenci` binary and is
-required. Further work on selective installation is tracked in
-[#938](https://github.com/matteobortolazzo/cenci/issues/938) and sequenced in milestone
-[3 — Finish everyday sandbox setup](https://github.com/matteobortolazzo/cenci/milestone/21).
+required. A regular [update](#update) without `--only` still reconciles all three. The
+[sandbox and installation milestone](https://github.com/matteobortolazzo/cenci/milestone/21)
+tracks [preserving installed subsets](https://github.com/matteobortolazzo/cenci/issues/1005)
+and [the setup handoff](https://github.com/matteobortolazzo/cenci/issues/1006).
 
 ## 1. Prerequisites
 
