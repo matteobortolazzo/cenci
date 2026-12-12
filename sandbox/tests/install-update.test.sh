@@ -69,19 +69,8 @@ esac
 exit 0
 EOF
     chmod +x "${bin}/curl"
-    # cosign mock: doctor's cosign check is now `required` rather than
-    # `optional` (#700 — cosign is a hard prerequisite for cenci update's own
-    # release-verification bootstrap, not only the piped install path), so
-    # every layout in this file needs cosign on PATH too, or the install-mode
-    # PTY cases below (run_installer_pty's preflight `run_doctor` call) would
-    # hard-fail and hit the interactive "Continue anyway?" prompt instead of
-    # exercising the #519 rebuild-prompt behavior this suite actually tests.
-    # This suite's install.sh invocations always run from $ROOT directly
-    # (never re-exec'd from the copied checkout under LAYOUT_HOME), so
-    # managed_checkout_dir never matches and the update-mode bootstrap itself
-    # never fires here — cosign only needs to be present, not exercised with
-    # a full verify-blob contract check like installer-clients.test.sh's
-    # make_cosign.
+    # Preflight requires cosign. These cases run from the source checkout,
+    # so the signed re-exec is covered separately in installer-clients.
     cat >"${bin}/cosign" <<'EOF'
 #!/bin/sh
 exit 0
@@ -136,10 +125,7 @@ EOF
 # `sandbox update-plugins --all` (the running-sandbox plugin refresh, #461)
 # exits refresh_exit (default 0), so a test can simulate a refresh failure
 # and assert it only warns rather than failing the update. `sandbox build
-# --check` (#519 — the freshness gate step_sandbox_setup consults before
-# showing the rebuild prompt) exits check_exit: default 1 (not current /
-# needs rebuild) so callers that never care about the check keep exercising
-# today's always-ask behavior unless they opt into a current-image (0) fixture.
+# --check` (#519) exits check_exit (default 1, image needs rebuilding).
 # `sandbox update-agent --all` (the shared agent-CLI volume refresh,
 # step_sandbox_update_agents, #709) exits agent_update_exit (default 0), so a
 # test can simulate a refresh failure and assert it only warns rather than
@@ -159,18 +145,24 @@ if [ "\${1:-}" = daemon ] && [ "\${2:-}" = restart ]; then
     printf '%b' '${restart_stderr}' >&2
     exit ${restart_exit}
 fi
+if [ "\$*" = 'daemon service-status' ]; then
+    echo "service: \${TEST_SERVICE_STATUS:-not-installed}"
+    exit 0
+fi
 if [ "\${1:-}" = daemon ] && [ -z "\${2:-}" ]; then
     echo "\$\$" >>"\${PIDS_FILE}"
     trap 'exit 0' TERM INT
     while :; do sleep 1; done
 fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = update-plugins ] && [ "\${3:-}" = --all ]; then
+    printf 'No running sandbox containers to refresh.\n'
     exit ${refresh_exit}
 fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = build ] && [ "\${3:-}" = --check ]; then
     exit ${check_exit}
 fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = update-agent ] && [ "\${3:-}" = --all ]; then
+    printf 'Skipping pinned agent.\n' >&2
     exit ${agent_update_exit}
 fi
 exit 0
@@ -206,7 +198,7 @@ prepare_checkout() {
 # it also runs on update; refresh_exit scripts that step's
 # `sandbox update-plugins --all` exit code (default 0); check_exit scripts
 # that binary's `sandbox build --check` exit code (default 1 — see
-# make_cenci) for the #519 rebuild-prompt-skip PTY cases below; agent_update_exit
+# make_cenci) for the #519 image freshness cases below; agent_update_exit
 # scripts step_sandbox_update_agents's `sandbox update-agent --all` exit code
 # (default 0, #709); restart_stderr is what `daemon restart` prints to stderr
 # (default empty, see make_cenci).
@@ -243,32 +235,19 @@ setup_layout() {
     LAYOUT_NEW_BIN="${new_bin}"
 }
 
-# run_installer_pty <install|update> <feed> drives install.sh through a real
-# controlling terminal via `script -qec` (per the #519 plan's confirmed Q&A:
-# BUILD_IMAGE=ask's confirmation is inherently TTY-only — --yes/no-tty force
-# BUILD_IMAGE=no before ever reaching it, so a sourced/non-PTY test can never
-# exercise the real interactive path). <feed> is piped into the pty's stdin
-# (interpreted with printf '%b', so "y\n" answers the build prompt with
-# "yes"; "" sends immediate EOF, which makes every ask_yn — including the
-# build prompt itself, when it fires — silently take its default answer
-# instead of blocking). --no-lazyboards is always appended so the unrelated
-# lazyboards/cleanup prompts can never fire, leaving the sandbox build
-# prompt (and, in install mode, the unconditional Linux GUI-bar PATH-link
-# prompt in setup_cenci_linux_path, answered by its own EOF default) as the
-# only interactive gates. Sets PTY_EXIT; output lands in
-# "${WORK}/last-output" (mirrors run_update's capture convention).
-# --no-tmux-defaults keeps the single fed answer for the prompt under test (the
-# rebuild prompt, #519): the default-yes tmux-defaults prompt (#645) would consume it
-# and leave the next read on /dev/tty to the pty's EOF handling.
+# Exercise the real controlling terminal, including the case where no keys
+# arrive. No separate question should consume input after the review screen.
 run_installer_pty() {
-    local mode="$1" feed="$2" mode_arg=""
+    local mode="$1" feed="$2" mode_arg="" args=""
+    shift 2
     [ "${mode}" = update ] && mode_arg=update
+    if [ "$#" -gt 0 ]; then printf -v args '%q ' "$@"; fi
     local wrapper="${WORK}/pty-wrapper-$$-${RANDOM}.sh"
     cat >"${wrapper}" <<EOF
 #!/bin/sh
-exec env -i HOME="${LAYOUT_HOME}" PATH="${LAYOUT_BIN}" CALL_LOG="${LAYOUT_CALL_LOG}" \
-    PIDS_FILE="${PIDS_FILE}" PKILL_LOG="${LAYOUT_PKILL_LOG}" \
-    bash "${ROOT}/install.sh" ${mode_arg} --no-lazyboards --no-tmux-defaults --no-host-ccline --no-host-permissions
+exec env -i HOME="${LAYOUT_HOME}" PATH="${LAYOUT_BIN}:${LAYOUT_HOME}/.local/bin" TERM=xterm-256color CALL_LOG="${LAYOUT_CALL_LOG}" \
+    PIDS_FILE="${PIDS_FILE}" PKILL_LOG="${LAYOUT_PKILL_LOG}" TEST_SERVICE_STATUS="${TEST_SERVICE_STATUS:-not-installed}" \
+    bash "${ROOT}/install.sh" ${mode_arg} --no-lazyboards --no-tmux-defaults --no-host-ccline --no-host-permissions ${args}
 EOF
     chmod +x "${wrapper}"
     set +e
@@ -649,12 +628,12 @@ chmod +x "$CLAUDE_PLUGIN_ROOT/bin/cenci"
 EOF
 printf '#!/bin/sh\nexit 1\n' >"${STORAGE_ROOT}/codex/bootstrap.sh"
 run_update "CENCI_TEST_BINARY=${WORK}/claude-binary-fixture"
-[[ "${UPDATE_EXIT}" -eq 0 ]] &&
-    [[ "$(readlink "${LAYOUT_HOME}/.local/bin/cenci")" == "${STORAGE_ROOT}/bin/cenci" ]] || {
+if [[ "${UPDATE_EXIT}" -ne 0 ]] ||
+    [[ "$(readlink "${LAYOUT_HOME}/.local/bin/cenci")" != "${STORAGE_ROOT}/bin/cenci" ]]; then
     echo 'FAIL: the cache client must determine bootstrap and binary storage' >&2
     cat "${WORK}/last-output" >&2
     exit 1
-}
+fi
 
 echo "case: when 'daemon restart' exits 2 (a binary without the subverb), the installer falls back to a manual pkill/nohup restart"
 setup_layout fallback claude 2
@@ -1302,72 +1281,108 @@ if ! grep -q 'Codex: cenci-watch updated$' "${WORK}/last-output"; then
 fi
 
 # ---------------------------------------------------------------------------
-# #519 — step_sandbox_setup must consult `sandbox build --check` before
-# showing the BUILD_IMAGE=ask rebuild prompt, skipping it entirely when the
-# resolved image is already current, for both install and update modes. The
-# ask branch is inherently TTY-only (--yes/no-tty force BUILD_IMAGE=no first),
-# so these cases drive the real interactive path via a PTY (script -qec) per
-# the plan's confirmed Q&A, rather than a sourceable helper.
-# ---------------------------------------------------------------------------
-
-echo "case: update — a current sandbox image skips the rebuild prompt entirely, no 'sandbox build' call (#519)"
-setup_layout check-current-update claude 0 0 0
+echo "case: a terminal update groups plugin versions by client and keeps child diagnostics"
+new_layout terminal-dual claude
+for client in claude codex; do seed_watch_cache "${LAYOUT_HOME}" "${client}" 2.0.0; done
+CACHE_DIR="$(watch_cache_dir "${LAYOUT_HOME}" claude)"
+META="$(claude_meta_file "${LAYOUT_HOME}")"
+claude_meta_json "cenci-watch@cenci=1.0.0=${CACHE_DIR}/1.0.0" >"${META}"
+AFTER_JSON="$(claude_meta_json "cenci-watch@cenci=2.0.0=${CACHE_DIR}/2.0.0")"
+make_claude_version_stub "${LAYOUT_BIN}" $'cenci@cenci\ncenci-watch@cenci\ncenci-sandbox@cenci' \
+    "update:cenci-watch@cenci) printf '%s\\n' '${AFTER_JSON}' > '${META}' ;;"
+STATE_FILE="${WORK}/terminal-dual/codex.json"
+codex_state_json "cenci-watch@cenci=2.0.0" >"${STATE_FILE}"
+make_codex_version_stub "${LAYOUT_BIN}" "${STATE_FILE}" $'cenci@cenci installed\ncenci-watch@cenci installed\ncenci-sandbox@cenci installed' ''
 run_installer_pty update ""
 [[ "${PTY_EXIT}" -eq 0 ]]
-if grep -qx "sandbox build" "${LAYOUT_CALL_LOG}"; then
-    echo "FAIL: expected no 'sandbox build' call when the image is already current (update mode)" >&2
-    cat "${LAYOUT_CALL_LOG}" >&2
-    exit 1
-fi
-if grep -q "Build the sandbox container image now" "${WORK}/last-output"; then
-    echo "FAIL: expected the rebuild confirmation prompt to be skipped entirely when the image is current (update mode)" >&2
-    cat "${WORK}/last-output" >&2
-    exit 1
-fi
+grep -Eq 'Plugin +Claude Code +Codex' "${WORK}/last-output"
+grep -Eq 'Watch .*1\.0\.0 → 2\.0\.0 +2\.0\.0 .*current' "${WORK}/last-output"
+grep -Fq 'No running sandbox containers to refresh.' "${WORK}/last-output"
+grep -Fq 'Skipping pinned agent.' "${WORK}/last-output"
+! grep -Eq 'already up to date|refreshed plugins in running sandbox containers' "${WORK}/last-output" || exit 1
 
-echo "case: install — a current sandbox image skips the rebuild prompt entirely, no 'sandbox build' call (#519)"
-setup_layout check-current-install claude 0 0 0
-run_installer_pty install ""
+# The installed binary checks image freshness AFTER the plugin refresh.
+# A routine update must finish even with a stale image and no input.
+for freshness in 0 1; do
+    echo "case: a terminal update needs no input (build --check exit ${freshness})"
+    setup_layout "check-update-${freshness}" claude 0 0 "${freshness}"
+    run_installer_pty update ""
+    [[ "${PTY_EXIT}" -eq 0 ]]
+    grep -qx "sandbox build --check" "${LAYOUT_CALL_LOG}"
+    ! grep -qx "sandbox build" "${LAYOUT_CALL_LOG}" || exit 1
+    grep -qx "daemon restart" "${LAYOUT_CALL_LOG}"
+    grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"
+    grep -qx "sandbox update-agent --all" "${LAYOUT_CALL_LOG}"
+    grep -q "Update complete" "${WORK}/last-output"
+    if grep -Eq 'Build the sandbox container|\[Y/n\]|\[y/N\]|Try it out|sudo ln' "${WORK}/last-output"; then
+        echo "FAIL: unexpected setup prompts on update" >&2
+        exit 1
+    fi
+    if [[ "${freshness}" == 0 ]]; then
+        ! grep -Fq 'cenci sandbox build' "${WORK}/last-output" || exit 1
+    else
+        grep -Fq 'cenci sandbox build' "${WORK}/last-output"
+    fi
+
+    echo "case: Enter accepts build-if-needed on install (build --check exit ${freshness})"
+    setup_layout "check-install-${freshness}" claude 0 0 "${freshness}"
+    run_installer_pty install '\n'
+    [[ "${PTY_EXIT}" -eq 0 ]]
+    grep -q 'Build sandbox' "${WORK}/last-output"
+    grep -qx "daemon install-service" "${LAYOUT_CALL_LOG}"
+    grep -qx "sandbox build --check" "${LAYOUT_CALL_LOG}"
+    if [[ "${freshness}" == 0 ]]; then
+        ! grep -qx 'sandbox build' "${LAYOUT_CALL_LOG}" || exit 1
+    else
+        grep -qx 'sandbox build' "${LAYOUT_CALL_LOG}"
+    fi
+done
+
+echo "case: Space disables the image build before applying the install"
+setup_layout build-off claude 0
+run_installer_pty install ' \n'
+[[ "${PTY_EXIT}" -eq 0 && -L "${LAYOUT_HOME}/.local/bin/cn" ]]
+! grep -q '^sandbox build' "${LAYOUT_CALL_LOG}" || exit 1
+
+echo "case: the service choice only appears when it could enable login"
+setup_layout login-skip claude 0
+run_installer_pty install ' \n' --no-build
 [[ "${PTY_EXIT}" -eq 0 ]]
-if grep -qx "sandbox build" "${LAYOUT_CALL_LOG}"; then
-    echo "FAIL: expected no 'sandbox build' call when the image is already current (install mode)" >&2
-    cat "${LAYOUT_CALL_LOG}" >&2
-    exit 1
-fi
-if grep -q "Build the sandbox container image now" "${WORK}/last-output"; then
-    echo "FAIL: expected the rebuild confirmation prompt to be skipped entirely when the image is current (install mode)" >&2
-    cat "${WORK}/last-output" >&2
-    exit 1
-fi
+grep -q 'Start daemon at login' "${WORK}/last-output"
+! grep -qx 'daemon install-service' "${LAYOUT_CALL_LOG}" || exit 1
+for service in enabled disabled unsupported; do
+    setup_layout "login-${service}" claude 0
+    TEST_SERVICE_STATUS="${service}" run_installer_pty install '\n' --no-build
+    [[ "${PTY_EXIT}" -eq 0 ]]
+    ! grep -q 'Start daemon at login' "${WORK}/last-output" || exit 1
+    ! grep -qx 'daemon install-service' "${LAYOUT_CALL_LOG}" || exit 1
+done
 
-echo "case: update — a stale/missing sandbox image still shows the rebuild prompt, and builds once confirmed (#519)"
-setup_layout check-stale-update claude 0 0 1
-run_installer_pty update "y\n"
+echo "case: terminal refresh failures keep both remedies without failing the update"
+setup_layout refresh-warnings claude 0 1 0 1
+run_installer_pty update ""
 [[ "${PTY_EXIT}" -eq 0 ]]
-if ! grep -q "Build the sandbox container image now" "${WORK}/last-output"; then
-    echo "FAIL: expected the rebuild confirmation prompt to show when the image needs a rebuild (update mode)" >&2
-    cat "${WORK}/last-output" >&2
-    exit 1
-fi
-if ! grep -qx "sandbox build" "${LAYOUT_CALL_LOG}"; then
-    echo "FAIL: expected a 'sandbox build' call once the rebuild prompt is confirmed (update mode)" >&2
-    cat "${LAYOUT_CALL_LOG}" >&2
-    exit 1
-fi
+grep -Fq 'cenci sandbox update-plugins --all' "${WORK}/last-output"
+grep -Fq 'cenci sandbox update-agent --all' "${WORK}/last-output"
+grep -Fq 'Update complete' "${WORK}/last-output"
 
-echo "case: install — a stale/missing sandbox image still shows the rebuild prompt, and builds once confirmed (#519)"
-setup_layout check-stale-install claude 0 0 1
-run_installer_pty install "y\n"
+echo "case: the explicit update flags still force and skip the image build"
+setup_layout force-build claude 0 0 0
+run_installer_pty update "" --build
 [[ "${PTY_EXIT}" -eq 0 ]]
-if ! grep -q "Build the sandbox container image now" "${WORK}/last-output"; then
-    echo "FAIL: expected the rebuild confirmation prompt to show when the image needs a rebuild (install mode)" >&2
-    cat "${WORK}/last-output" >&2
-    exit 1
-fi
-if ! grep -qx "sandbox build" "${LAYOUT_CALL_LOG}"; then
-    echo "FAIL: expected a 'sandbox build' call once the rebuild prompt is confirmed (install mode)" >&2
-    cat "${LAYOUT_CALL_LOG}" >&2
-    exit 1
-fi
+grep -qx 'sandbox build' "${LAYOUT_CALL_LOG}"
+setup_layout skip-build claude 0
+run_installer_pty update "" --no-build
+[[ "${PTY_EXIT}" -eq 0 ]]
+! grep -q '^sandbox build' "${LAYOUT_CALL_LOG}" || exit 1
 
-echo "passed: restart path delegates to 'cenci daemon restart', falling back to pkill/nohup only when the binary lacks the subverb (exit 2, still showing any stderr it printed) and surfacing any other failure with its stderr, no pkill, and a failed update; update output reports per-plugin version transitions from authoritative client state (#492); sandbox plugin refresh runs best-effort on update (#461); rebuild prompt is skipped when the sandbox image is already current, for both install and update (#519)"
+echo "case: a failed terminal update keeps the error, remedy and nonzero status"
+setup_layout restart-error-tty claude 1 0 0 0 'login service unreachable'
+run_installer_pty update ""
+[[ "${PTY_EXIT}" -eq 1 ]]
+grep -Fq 'login service unreachable' "${WORK}/last-output"
+grep -Fq 'cenci daemon restart' "${WORK}/last-output"
+grep -Fq 'Update incomplete' "${WORK}/last-output"
+! grep -Fq 'Update complete' "${WORK}/last-output" || exit 1
+
+echo "passed: daemon restart and fallback, authoritative plugin versions, sandbox refresh, terminal setup and non-prompting updates"

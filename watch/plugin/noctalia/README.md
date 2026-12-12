@@ -16,9 +16,12 @@ Live counts of Claude Code and Codex tmux sessions in your noctalia bar. Polls `
 
 ## Install
 
-The [one-command installer](../../README.md#installation) auto-detects noctalia
-and wires this widget up for you (on both install and `cenci update`). To
-do it directly — from the marketplace checkout or a repo checkout:
+Select **noctalia-shell widget** in the [installer](../../README.md#installation).
+New widgets start unchecked. Widgets managed by cenci start checked.
+An install with `--yes` includes all detected widgets. `cenci update` refreshes
+only existing cenci widgets without requesting `sudo`.
+
+You can also run the widget installer directly.
 
 ```sh
 ~/.claude/plugins/marketplaces/cenci/watch/plugin/noctalia/install.sh
@@ -26,8 +29,7 @@ do it directly — from the marketplace checkout or a repo checkout:
 ```
 
 It symlinks this plugin into `~/.config/noctalia/plugins/cenci` and restarts
-noctalia-shell so it picks the plugin up. It's idempotent — re-run after any
-`cenci` update. You still add the widget to a bar section once (below).
+noctalia-shell. Add the widget to a bar section once (below).
 
 ### Install (manual / local dev)
 
@@ -86,4 +88,6 @@ effect immediately.
   Forward `XDG_STATE_HOME`/`CENCI_SOCKET_DIR` (not `XDG_RUNTIME_DIR`, which is
   inert for socket resolution — see `docs/cli-conventions.md`'s Sockets row) so
   this reproduction resolves the SAME socket dir as your actual daemon.
-  If that says "command not found", link the binary onto the login PATH (re-run `install.sh` and accept the GUI-bar prompt, or `sudo ln -sf "$HOME/.local/bin/cenci" /usr/local/bin/cenci`) or set `cenciPath` to its full path. If it prints `"alt": "none"` there are no live sessions and the fleet dispatch loop is off — start a Claude Code or Codex tmux pane and try again (`"alt": "dispatch-only"` means the widget stays visible even with no sessions, because the dispatch loop is enabled).
+  If that says "command not found", set `cenciPath` to the full binary path
+  or re-run `install.sh` and select **Desktop PATH link (sudo)** if available.
+  If it prints `"alt": "none"` there are no live sessions and the fleet dispatch loop is off — start a Claude Code or Codex tmux pane and try again (`"alt": "dispatch-only"` means the widget stays visible even with no sessions, because the dispatch loop is enabled).

@@ -17,9 +17,12 @@ dms, and macOS widgets. No daemon or Go changes.
 
 ## Install
 
-The [one-command installer](../../README.md#installation) auto-detects KDE Plasma
-and wires this widget up for you (on both install and `cenci update`). To
-do it directly — from the marketplace checkout or a repo checkout:
+Select **KDE Plasma widget** in the [installer](../../README.md#installation).
+New widgets start unchecked. Widgets managed by cenci start checked.
+An install with `--yes` includes all detected widgets. `cenci update` refreshes
+only existing cenci widgets without requesting `sudo`.
+
+You can also run the widget installer directly.
 
 ```sh
 ~/.claude/plugins/marketplaces/cenci/watch/plugin/plasma/install.sh
@@ -28,8 +31,7 @@ do it directly — from the marketplace checkout or a repo checkout:
 
 It symlinks this plasmoid into
 `~/.local/share/plasma/plasmoids/com.github.matteobortolazzo.cenci` and
-restarts plasmashell so the change takes effect. It's idempotent — re-run after
-any `cenci` update. You still add the widget to a panel once (below).
+restarts plasmashell. Add the widget to a panel once (below).
 
 ### Install (manual / local dev)
 

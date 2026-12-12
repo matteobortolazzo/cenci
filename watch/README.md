@@ -181,8 +181,8 @@ the paneless TTL sweep. All window work is delegated to an injected frontend:
 
 ## Installation
 
-The easiest path is the [one-command installer](../docs/getting-started.md), which
-also wires the desktop bar widget for whichever bar it detects:
+The [installer](../docs/getting-started.md#review-your-setup) lets you choose
+desktop widgets alongside the other setup options.
 
 ```bash
 curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
@@ -209,14 +209,16 @@ unverified main instead (unsafe; development use only).
 The installer handles Claude Code, Codex, or both. The binary and daemon
 self-bootstrap from the active client's plugin cache on the first session.
 
-On both install and `cenci update`, the installer auto-detects each present
-GUI bar — GNOME Shell, KDE Plasma, DankMaterialShell, and noctalia — and, with a
-per-bar prompt (default yes), installs and **reloads** its widget so widget
-changes are visible immediately. macOS SwiftBar is wired the same way. Because a
-running panel restart is disruptive, each bar is gated behind its own prompt.
-Waybar is the exception: its config is hand-managed, so the installer only prints
-the module snippet to add (see [Waybar config](#waybar-config)) and the
-`pkill -SIGUSR2 waybar` reload hint — it writes nothing. GNOME first installs of a
+The setup screen lists detected bars (GNOME Shell, KDE Plasma, DankMaterialShell,
+noctalia and macOS SwiftBar). New widgets start unchecked because installation
+can restart a running panel. Select the widgets to install or refresh with
+**Space**, then press **Enter** to apply your choices. The scripted `--yes`
+install keeps its existing behavior and installs all detected widgets.
+`cenci update` refreshes only existing cenci widgets, without asking about new
+bars or requesting `sudo`.
+
+Manage [Waybar config](#waybar-config) by hand. The installer prints the
+`pkill -SIGUSR2 waybar` reload hint and leaves the file alone. GNOME first installs of a
 brand-new extension dir still need a Shell reload (X11 `Alt+F2`, `r`) or relogin
 (Wayland); update reloads live via the extension's disable→enable toggle.
 
@@ -4568,7 +4570,7 @@ pin — a deliberate behavior change from earlier versions of this command.
 cenci sandbox build             # build cenci-sandbox:latest (or the repo image if <repo>/.cenci/Dockerfile exists); builds the base first if missing;
                                  # names any running sandboxes still on the superseded image
 cenci sandbox build --check     # report freshness only, build nothing (0 = current, non-zero = rebuild needed or error);
-                                 # used by the installer to skip its rebuild prompt when nothing needs to rebuild
+                                 # used to skip unnecessary builds and flag a stale image after an update
 cenci sandbox build-base        # build cenci-sandbox-base:<content-hash> + :latest alias
 cenci sandbox prune             # remove superseded base tags, dangling images, stopped *-cenci-* containers
 cenci sandbox prune --images    # …and prompt ([y/N], default deny) for per-repo images (cenci-sandbox-<slug>:latest)
@@ -5616,10 +5618,10 @@ binary that predates `service-status`).
   A crash-restart race is possible: a hook can spawn an unsupervised daemon in the 1s before
   the manager restarts the crashed one, and the unit's start then goes inactive; run
   `cenci daemon restart`, which hands over from that daemon on both platforms.
-- **Installer.** `cenci-installer` install mode offers the service
-  (`Start the cenci daemon automatically at login?`, default yes) when `service-status` reports `not-installed`; pass
-  `--no-login-service` to decline it, which also covers `--yes` and `curl | bash`
-  installs. Update mode never prompts. `cenci-installer uninstall` removes the service
+- **Installer.** The **Start daemon at login** option defaults to on. The
+  installer enables a service only when `service-status` reports `not-installed`.
+  Clear the option or pass `--no-login-service` to skip it, including with `--yes`.
+  Update mode leaves the service alone. `cenci-installer uninstall` removes it
   before the binary goes away. If the binary is already gone, remove it by hand:
   `systemctl --user disable --now cenci-watch.service` and delete the unit file
   (macOS: `launchctl bootout gui/$(id -u)/io.github.matteobortolazzo.cenci-watch`, then delete the plist).

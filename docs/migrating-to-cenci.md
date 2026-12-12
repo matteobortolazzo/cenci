@@ -215,7 +215,7 @@ through an approval preview first.
 
 3. **Reinstall desktop widgets.** The GNOME/KDE Plasma/DMS/noctalia extension ids
    changed (see the table above), so an old-id widget install won't pick up
-   automatically — re-run the installer (it re-prompts for each detected bar) or
+   automatically. Select your widgets in the installer's setup screen or run
    each widget's own `install.sh` under `watch/plugin/<surface>/`.
 
 4. **Clean up orphaned volumes (optional).** Old `*-sand-home-*` container home

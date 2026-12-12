@@ -83,8 +83,8 @@ func newEngine(verb string) *launcher.Engine {
 // --check reports the selected image's freshness (the same imageCurrent gate
 // BuildSelected relies on) via exit code only — 0 when current, non-zero when
 // a rebuild is needed or the check itself errors — without building anything.
-// install.sh's step_sandbox_setup consults this before its BUILD_IMAGE=ask
-// rebuild prompt so it can skip asking when nothing needs to rebuild.
+// The installer uses this to skip unnecessary builds and flag a stale
+// image after an update.
 func runSandboxBuild(args []string) {
 	fs := flag.NewFlagSet("sandbox build", flag.ExitOnError)
 	check := fs.Bool("check", false, "report whether the selected image is current, without building (0 = current, non-zero = rebuild needed or error)")

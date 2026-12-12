@@ -46,17 +46,8 @@ if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
 exit 0
 EOF
     chmod +x "${bin}/docker"
-    # cosign mock: doctor's cosign check is now `required` rather than
-    # `optional` (#700 — cosign is a hard prerequisite for cenci update's own
-    # release-verification bootstrap, not only the piped install path), so
-    # every install/update/doctor invocation in this suite needs cosign on
-    # PATH or doctor would hard-fail and (for install/update modes) hit the
-    # "Continue anyway?" prompt this suite doesn't answer. This suite is
-    # about the lazyboards step, not #626's own cosign verification
-    # scenarios (installer-clients.test.sh covers those directly), so a bare
-    # pass-through is enough — cosign is never actually exercised here since
-    # every install.sh invocation runs from $ROOT directly (managed_checkout_dir
-    # never matches), never triggering the update-mode bootstrap.
+    # Preflight requires cosign. These fixtures run from files outside a
+    # managed checkout. installer-clients.test.sh covers signature checks.
     cat >"${bin}/cosign" <<'EOF'
 #!/bin/sh
 exit 0
@@ -243,9 +234,16 @@ run_installer() {
     prepare_checkout "${home}"
 
     set +e
-    env -i HOME="${home}" PATH="${bin}:${home}/.local/bin" \
-        CURL_LOG="${CASE_CURL_LOG}" RELEASE_DIR="${RELEASE_DIR}" FAKE_VER="${FAKE_VER}" \
-        bash "${ROOT}/install.sh" "$@" >"${CASE_OUTPUT}" 2>&1
+    local -a installer=(env -i HOME="${home}" PATH="${bin}:${home}/go/bin:${home}/.local/bin"
+        CURL_LOG="${CASE_CURL_LOG}" RELEASE_DIR="${RELEASE_DIR}" FAKE_VER="${FAKE_VER}"
+        TERM=xterm-256color bash "${ROOT}/install.sh" "$@")
+    if [[ -n "${REVIEW_KEYS:-}" ]]; then
+        local command
+        printf -v command '%q ' "${installer[@]}"
+        printf '%b' "${REVIEW_KEYS}" | timeout 15 script -qec "${command}" /dev/null >"${CASE_OUTPUT}" 2>&1
+    else
+        "${installer[@]}" >"${CASE_OUTPUT}" 2>&1
+    fi
     CASE_EXIT=$?
     set -e
 }
@@ -328,20 +326,82 @@ run_installer default-skip --yes --no-build
 assert_not_contains "${CASE_CURL_LOG}" "matteobortolazzo/lazyboards/releases/latest"
 assert_not_contains "${CASE_CURL_LOG}" "releases/download"
 
-echo "case: an unmanaged lazyboards found only on PATH is left alone with a reconcile hint, not silently adopted"
+echo "case: lazyboards found only on PATH is a valid external install"
 name="path-only-unmanaged"
 make_path_lazyboards "${WORK}/${name}/bin/lazyboards" 1.0.0
 run_installer "${name}" --yes --no-build
 [[ "${CASE_EXIT}" -eq 0 ]]
 [[ ! -e "${CASE_HOME}/.local/bin/lazyboards" ]]
-assert_contains "${CASE_OUTPUT}" "unmanaged lazyboards found at"
-assert_contains "${CASE_OUTPUT}" "reconcile it with: cenci update --lazyboards"
+assert_contains "${CASE_OUTPUT}" "managed externally"
+assert_not_contains "${CASE_OUTPUT}" "reconcile it with"
+assert_not_contains "${CASE_OUTPUT}" "! lazyboards"
 # Scoped to the lazyboards repo specifically: install.sh's own #625
 # ref-resolution now always probes matteobortolazzo/cenci's releases/latest
 # (and .claude-plugin/marketplace.json) on every run, unrelated to whether
 # lazyboards is selected — only the lazyboards-repo probe must be absent here.
 assert_not_contains "${CASE_CURL_LOG}" "matteobortolazzo/lazyboards/releases/latest"
 assert_not_contains "${CASE_CURL_LOG}" "releases/download"
+
+echo "case: install lazyboards from the review only when selected"
+for choice in selected skipped; do
+    keys='\n'
+    if [[ "${choice}" == selected ]]; then keys=' \n'; fi
+    REVIEW_KEYS="${keys}" run_installer "review-${choice}" --no-build --no-login-service --no-tmux-defaults --no-host-ccline --no-host-permissions
+    [[ "${CASE_EXIT}" == 0 ]]
+    assert_contains "${CASE_OUTPUT}" 'Install lazyboards'
+    if [[ "${choice}" == selected ]]; then
+        [[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards ${FAKE_VER}" ]]
+    else
+        [[ ! -e "${CASE_HOME}/.local/bin/lazyboards" ]]
+        assert_not_contains "${CASE_CURL_LOG}" "/lazyboards/releases"
+    fi
+done
+
+echo "case: go install lazyboards stays in place across install, update and doctor, even with --lazyboards"
+for mode in install update doctor install-explicit update-explicit; do
+    name="go-${mode}"
+    go_bin="${WORK}/${name}/home/go/bin/lazyboards"
+    make_path_lazyboards "${go_bin}" v1.2.3
+    args=(--yes --no-build)
+    case "${mode}" in
+        update* | doctor) args+=("${mode%-explicit}") ;;
+    esac
+    if [[ "${mode}" == *-explicit ]]; then args+=(--lazyboards); fi
+    run_installer "${name}" "${args[@]}"
+    [[ "${CASE_EXIT}" == 0 && ! -e "${CASE_HOME}/.local/bin/lazyboards" ]]
+    [[ "$("${go_bin}" --version)" == "lazyboards v1.2.3" ]]
+    assert_not_contains "${CASE_CURL_LOG}" "/lazyboards/releases"
+    assert_not_contains "${CASE_OUTPUT}" "unmanaged lazyboards"
+    assert_not_contains "${CASE_OUTPUT}" "reconcile it with"
+    assert_not_contains "${CASE_OUTPUT}" "! lazyboards"
+    if [[ "${mode}" == doctor || "${mode}" == *-explicit ]]; then
+        assert_contains "${CASE_OUTPUT}" "managed externally"
+    fi
+    if [[ "${mode}" == doctor ]]; then assert_contains "${CASE_OUTPUT}" "${go_bin}"; fi
+done
+
+echo "case: a Go module in ~/.local/bin stays user-owned without the Go toolchain"
+name=go-in-local-bin
+make_installed_lazyboards "${WORK}/${name}/home" v1.2.3
+# Go embeds tab-delimited build info directly in the executable. The mock
+# PATH deliberately has no go binary, as on a host where Go was removed.
+printf '\000\npath\tgithub.com/matteobortolazzo/lazyboards\nmod\tgithub.com/matteobortolazzo/lazyboards\tv1.2.3\th1:example\n' \
+    >>"${WORK}/${name}/home/.local/bin/lazyboards"
+run_installer "${name}" update --yes
+[[ "${CASE_EXIT}" == 0 ]]
+[[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards v1.2.3" ]]
+assert_not_contains "${CASE_CURL_LOG}" "/lazyboards/releases"
+assert_not_contains "${CASE_OUTPUT}" "! lazyboards"
+
+echo "case: dependency checksums do not misclassify a release built from a checkout"
+name=release-build-info
+make_installed_lazyboards "${WORK}/${name}/home" 1.0.0
+printf '\000\npath\tgithub.com/matteobortolazzo/lazyboards\nmod\tgithub.com/matteobortolazzo/lazyboards\tv1.0.0\t\ndep\texample.org/dependency\tv1.2.3\th1:example\n' \
+    >>"${WORK}/${name}/home/.local/bin/lazyboards"
+run_installer "${name}" update --yes
+[[ "${CASE_EXIT}" == 0 ]]
+[[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards ${FAKE_VER}" ]]
+assert_contains "${CASE_CURL_LOG}" "/lazyboards/releases/download/"
 
 echo "case: a checksum mismatch fails the step and installs nothing"
 sed 's/^[0-9a-f]\{8\}/deadbeef/' "${RELEASE_DIR}/checksums.txt" >"${RELEASE_DIR}/checksums.txt.tmp"
@@ -393,8 +453,8 @@ run_installer "${name}" --yes --no-build --lazyboards
 # `update --yes` (no --lazyboards) fell through to install_lazyboards_binary,
 # which then permanently hard-failed on every future update because it
 # refuses to overwrite a symlinked dest. It must instead be recognized as
-# unmanaged and left alone with the same reconcile hint doctor gives.
-echo "case: update leaves a symlinked ~/.local/bin/lazyboards untouched with a reconcile hint, not a permanent hard failure"
+# external and left alone.
+echo "case: update leaves a symlinked ~/.local/bin/lazyboards untouched"
 name=symlink-target-update
 target="${WORK}/${name}/target/lazyboards"
 make_path_lazyboards "${target}" 1.0.0
@@ -404,8 +464,8 @@ run_installer "${name}" update --yes --no-build
 [[ "${CASE_EXIT}" -eq 0 ]]
 [[ -L "${CASE_HOME}/.local/bin/lazyboards" ]]
 [[ "$(readlink "${CASE_HOME}/.local/bin/lazyboards")" == "${target}" ]]
-assert_contains "${CASE_OUTPUT}" "unmanaged lazyboards found at"
-assert_contains "${CASE_OUTPUT}" "reconcile it with: cenci update --lazyboards"
+assert_not_contains "${CASE_OUTPUT}" "unmanaged lazyboards"
+assert_not_contains "${CASE_OUTPUT}" "reconcile it with"
 # Scoped to the lazyboards repo specifically: install.sh's own #625
 # ref-resolution now always probes matteobortolazzo/cenci's releases/latest
 # (and .claude-plugin/marketplace.json) on every run, unrelated to whether
@@ -544,7 +604,7 @@ columns:
 EOF
 run_installer "${name}" doctor
 [[ "${CASE_EXIT}" -eq 0 ]]
-assert_contains "${CASE_OUTPUT}" "unmanaged lazyboards found at"
+assert_contains "${CASE_OUTPUT}" "managed externally"
 assert_contains "${CASE_OUTPUT}" "Checkout PR action uses the vulnerable git fetch/git switch pattern"
 assert_contains "${CASE_OUTPUT}" "update to gh pr checkout {pr_number}"
 

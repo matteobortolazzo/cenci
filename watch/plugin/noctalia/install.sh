@@ -36,10 +36,10 @@ if pkill -f noctalia-shell >/dev/null 2>&1; then
     disown 2>/dev/null || true
     echo "Restarted noctalia-shell."
   else
-    echo "Killed noctalia-shell — restart it yourself (qs not found): qs -c noctalia-shell &"
+    echo "Killed noctalia-shell — restart it yourself (qs not found): qs -c noctalia-shell &" >&2
   fi
 else
-  echo "noctalia-shell was not running — start it to load the widget: qs -c noctalia-shell &"
+  echo "noctalia-shell was not running — start it to load the widget: qs -c noctalia-shell &" >&2
 fi
 
 echo "Done. Open Settings (SUPER+R) → Bar and add the Cenci widget to a section."

@@ -19,9 +19,10 @@ components for every supported client it detects.
 | Take a GitHub ticket to a reviewed PR | All three | [Configure](#5-configure-a-project), then [run a ticket](#7-run-a-ticket) |
 | Run dispatch through conditional automerge | All three | [Set up Claude Code on this host](#claude-first-local-setup-on-a-new-pc) |
 
-For a subset, the installer's `--only` option accepts a comma-separated list
-that includes `cenci-watch`, which supplies the CLI. A regular [update](#update)
-still reconciles all three components. The
+The installer sets up all three components by default. To limit an installation or
+update, pass `--only` to `cenci-installer`, for example `cenci-installer --only
+cenci-watch,cenci-sandbox`. The Watch component supplies the `cenci` binary and is
+required. A regular [update](#update) without `--only` still reconciles all three. The
 [sandbox and installation milestone](https://github.com/matteobortolazzo/cenci/milestone/21)
 tracks [preserving installed subsets](https://github.com/matteobortolazzo/cenci/issues/1005)
 and [the setup handoff](https://github.com/matteobortolazzo/cenci/issues/1006).
@@ -66,6 +67,27 @@ The bootstrap downloads the latest release's installer and signature bundle,
 verifies them with cosign, then runs the verified installer. Verification failure
 stops installation. The initial bootstrap itself is fetched over HTTPS from main.
 
+### Review your setup
+
+The installer shows the release, detected clients and plugins before it changes
+your setup. Move with **↑/↓** or **j/k**, press **Space** to toggle an option and
+**Enter** to install. **q** or **Esc** cancels. In a basic terminal or a very small
+pane, enter an option number to toggle it, then press Enter on an empty line to
+install. Set `NO_COLOR=1` to turn off color.
+
+| Option | Interactive default |
+|---|---|
+| Sandbox image | Build only if the installed assets need it. Clear this to run `cenci sandbox build` later. |
+| tmux defaults and login service | Set up missing defaults and start the daemon at login where supported. |
+| lazyboards | Leave a separate install alone. A first install is optional. |
+| Desktop widgets | Select only widgets already set up by cenci. Enable a new one to install it and reload its bar. |
+| Host customizations | Leave the Claude status line, GitHub command grants and optional system-wide Linux link off. The link needs `sudo`. |
+
+Explicit flags take precedence over the review. With `--yes` or without a terminal,
+the installer prints a plain log and skips the review. These runs skip the image
+build unless you pass `--build`. For compatibility, `--yes` on **install** also
+installs all detected desktop widgets. No unattended run creates the system-wide link.
+
 ### Optional: verify before executing any downloaded script
 
 If you prefer to verify the installer before running even the bootstrap, use:
@@ -87,8 +109,8 @@ unverified ref.
 
 ### Optional host status line and GitHub permissions
 
-The installer offers these separately during interactive installation; both default
-to **No**, including with `--yes`. Enable either explicitly during install or update:
+The review has separate options for these settings. Both default to **No**,
+including with `--yes`. You can also enable either during install or update.
 
 ```bash
 cenci update --host-ccline --host-permissions
@@ -140,11 +162,10 @@ let cenci select releases, remove only `extraKnownMarketplaces.cenci` from that
 file, then run `cenci update`. For managed settings, ask the administrator to make
 the change. To keep an intentional pin, leave the declaration as it is.
 
-From a clone, run `./install.sh`. Non-interactive automation can add `--yes`; use
-`./install.sh --help` for the complete public interface. Every run reconciles the
-cenci marketplace and the three components (`cenci`, `cenci-watch`, and
-`cenci-sandbox`) for each detected client: it adds missing pieces and refreshes
-existing ones. It then puts the `cenci` binary and its `cn` launch alias on your PATH.
+From a clone, run `./install.sh`. See `./install.sh --help` for all flags. The
+installer registers the marketplace for each detected client and adds or refreshes
+the selected components. It puts the `cenci` binary and its `cn` launch alias in
+`~/.local/bin`.
 
 ### tmux defaults
 
@@ -161,8 +182,7 @@ cenci up
 ```
 
 See [`cenci up`](../watch/README.md#starting-the-cenci-session-cenci-up) for what it
-does and its exit codes. The installer prints the raw `tmux -L cenci ... new-session -A
--s cenci` equivalent when the copy is installed, and `cenci doctor` reports its state. A copy you edited, or a file at that path that is not cenci-managed,
+does and its exit codes. `cenci doctor` reports the copy's state. A copy you edited, or a file at that path that is not cenci-managed,
 is never overwritten or removed, even with `--tmux-defaults`: remove the file and
 re-run `cenci-installer tmux-defaults` to get the shipped defaults back.
 
@@ -309,8 +329,7 @@ lose and how to replace it, and the residual gaps that have no mitigation.
 
 ## OpenCode support (additional, opt-in agent)
 
-OpenCode is temporarily disabled. The installer detects it and reports the pause,
-but does not offer setup, link skills, or modify its configuration. Direct sessions,
+OpenCode is temporarily disabled. Install and update skip it silently. Direct sessions,
 workflow runs (including user templates), dispatch, babysit, and explicit agent/plugin
 updates refuse; bulk updates skip OpenCode.
 
@@ -339,12 +358,24 @@ an explicit owner decision. Shared Claude/Codex work follows the
 cenci update
 ```
 
-The command refreshes the cenci marketplace through the owning client, then reconciles
-all three components in every detected client — missing pieces are added and existing
-ones are refreshed. It resolves the active cenci-watch cache, refreshes launchers, and
-replaces a stale running cenci daemon with the updated binary. Use
-`cenci update --lazyboards` to install or reconcile the optional board binary; an
-already-managed lazyboards installation is also refreshed by a normal update.
+`cenci update` runs without setup questions. It refreshes the marketplace, adds
+missing components and updates existing ones for each detected client. A terminal
+shows the result for each plugin and client. The updater refreshes launchers,
+restarts the daemon and refreshes existing cenci desktop widgets. It skips new
+widgets, login-service setup and the system-wide link.
+
+By default a terminal update checks image freshness after refreshing the plugins.
+If the image may be stale, run `cenci sandbox build` when convenient. Use
+`cenci update --build` to force the build during the update, or `--no-build` to
+skip even the check.
+
+If you installed `lazyboards` separately, including with
+`go install github.com/matteobortolazzo/lazyboards@latest`, keep using that
+method to update it. `cenci doctor` reports the path as externally managed.
+If the command is missing, `cenci update --lazyboards` installs a cenci-managed
+release. Normal updates refresh that copy with checksum verification.
+`--no-lazyboards` skips it. An existing external command satisfies
+`--lazyboards` without creating a second copy.
 
 A normal update also refreshes an existing, unmodified tmux defaults copy (the new
 defaults apply the next time the cenci tmux server starts) but never creates one. To
@@ -359,9 +390,8 @@ but the update exits nonzero and reports that the binary update is incomplete.
 Check the bootstrap log (`${TMPDIR:-/tmp}/cenci-bootstrap.log`) and retry
 `cenci update`. Restart agent sessions to load updated plugins.
 
-The components version independently. In particular, a `watch/v0.5.4` release is the
-`cenci-watch` plugin release, so update output correctly reports it on the
-`cenci-watch` line rather than the `cenci` workflow-plugin line.
+The components version independently. Compare the release tag with the **Watch**
+row (`cenci-watch` in plain logs). **Flow** is the `cenci` workflow plugin.
 
 `cenci update` now requires `cosign` to be installed — it downloads and verifies a
 fresh installer before applying it, the same fail-closed check that piped installs have
@@ -395,7 +425,9 @@ cenci uninstall
 The command removes installed plugins, `PATH` links, the daemon, and config by
 delegating to the managed `cenci-installer uninstall` wrapper. `cenci uninstall`
 takes no flags or arguments; destructive flags like `--yes` and `--lazyboards`
-require invoking `cenci-installer uninstall` directly.
+require invoking `cenci-installer uninstall` directly. Adding `--lazyboards`
+removes the cenci-managed binary and legacy global config. If cenci detects an
+external installation, it keeps both the binary and the config.
 
 Uninstall also removes an unmodified tmux defaults copy and lists it in the "This will
 remove:" preview; a modified or non-cenci-managed file is kept and its path reported.
