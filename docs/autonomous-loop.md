@@ -691,6 +691,16 @@ phase 9 hold removes the label, a `cenci-automerge-revoked` comment on the ticke
 explains why. Tickets refined before this section existed carry none until they are
 refined again.
 
+A phase 9 revocation is not undone by refinement:
+refinement will not re-grant `automerge:ok`
+while a `cenci-automerge-revoked` comment is on the ticket, even if a human put the
+label back. A re-refine of such a ticket
+withholds with deciding factor `automerge-revoked comment` and removes the label,
+so a human re-adds the label after review, including after any re-refine.
+One gap remains: a phase 9 hold
+posts no comment when the label was already absent, so a later re-refine of that
+ticket has no signal and can still grant it.
+
 The refiner withholds by default for security-sensitive paths, release/CI workflow
 files, visually verifiable UI work, irreversible migrations — and whenever it's
 uncertain.

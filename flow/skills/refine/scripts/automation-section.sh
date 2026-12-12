@@ -4,11 +4,12 @@
 #
 # Usage:
 #   automation-section.sh render --policy off|eligible --browser-required true|false \
-#       --visual-check true|false --size S|M|L --max-size S|M \
-#       [--child-size S|M|L ...] --registry <file> --key parent|K/N \
-#       [--title-file <file>] --out <file>
+#       --visual-check true|false --revoked true|false --size S|M|L \
+#       --max-size S|M [--child-size S|M|L ...] --registry <file> \
+#       --key parent|K/N [--title-file <file>] --out <file>
 #   automation-section.sh insert --body <file> --section <file>
 #   automation-section.sh count --body <file>
+#   automation-section.sh revoked --comments <file>
 #
 # render -- carries out the refine skill's effective-grant formula for ONE
 # ticket. <registry> holds the refiner's `### Automation` registry block
@@ -51,12 +52,14 @@
 # child letter is then the judged letter and the parent's own --size is ignored.
 #
 # The effective verdict is `grant` only when the policy is `eligible`, the
-# refiner said `grant`, and no safety override holds. Deciding factor lists
-# EVERY override whose condition holds, whatever the refiner said, in this fixed
-# order, joined by `, `: verdict missing or malformed, refinement.automerge not
-# eligible, browserRequired, visual-check signal, `size <letter> exceeds
-# automerge maxSize <size>` (the judged letter outranks --max-size; S < M < L);
-# `none` when no override holds.
+# refiner said `grant`, and no safety override holds. --revoked is the result of
+# the `revoked` subcommand for the ticket (always false for a ticket created in
+# this run). Deciding factor lists EVERY override whose condition holds, whatever
+# the refiner said, in this fixed order, joined by `, `: verdict missing or
+# malformed, refinement.automerge not eligible, browserRequired, visual-check
+# signal, `size <letter> exceeds automerge maxSize <size>` (the judged letter
+# outranks --max-size; S < M < L), automerge-revoked comment; `none` when no
+# override holds.
 # The rationale is stored as one sanitized line: whitespace and newlines collapse
 # to single spaces, control characters go, `<!--` is defused, it is capped at 300
 # bytes and an empty one becomes `none given`.
@@ -78,6 +81,16 @@
 # heading match as insert) in a body file: the fence-aware check the refine skill
 # runs on the live body after a write.
 #
+# revoked -- reads the `gh issue view --json comments` document in --comments and
+# prints `revoked=true` when any comment body has a line that equals
+# `<!-- cenci-automerge-revoked -->` (the marker /cenci:implement's Phase 9 hold
+# posts when it removes automerge:ok) once one trailing CR and surrounding spaces
+# and tabs are dropped, else `revoked=false`. A blockquoted line can never equal
+# the marker, so a quote reply does not count. The comment author is not checked:
+# a forged marker can only cause a withhold. A missing or unreadable file, a
+# missing jq, or a document that is not exactly one object whose `comments` is an
+# array of objects with string bodies exits 2 and prints no `revoked=` line.
+#
 # Exit codes: 0 success; 2 invalid input, unreadable file, no `### Sizing
 # Evidence` in the body, or an output could not be written. Nothing in this script
 # reaches the network or any remote service: it only reads and writes local files.
@@ -90,6 +103,8 @@ F_MALFORMED='verdict missing or malformed'
 F_POLICY='refinement.automerge not eligible'
 F_BROWSER='browserRequired'
 F_VISUAL='visual-check signal'
+F_REVOKED='automerge-revoked comment'
+REVOKED_MARKER='<!-- cenci-automerge-revoked -->'
 REASON_CAP=300
 
 # size_rank <letter> -- sets RANK to 1, 2 or 3 for S, M or L and 0 for anything else.
@@ -104,10 +119,11 @@ size_rank() {
 
 die() { echo "automation-section.sh: $*" >&2; exit 2; }
 usage() {
-  echo "usage: automation-section.sh render --policy off|eligible --browser-required true|false --visual-check true|false --size S|M|L --max-size S|M [--child-size S|M|L ...] --registry <file> --key parent|K/N [--title-file <file>] --out <file>" >&2
+  echo "usage: automation-section.sh render --policy off|eligible --browser-required true|false --visual-check true|false --revoked true|false --size S|M|L --max-size S|M [--child-size S|M|L ...] --registry <file> --key parent|K/N [--title-file <file>] --out <file>" >&2
   echo "       (--title-file is required for a K/N key and rejected for parent; --child-size is allowed only with --key parent)" >&2
   echo "       automation-section.sh insert --body <file> --section <file>" >&2
   echo "       automation-section.sh count --body <file>" >&2
+  echo "       automation-section.sh revoked --comments <file>" >&2
   exit 2
 }
 
@@ -186,7 +202,7 @@ count_verdict_positions() {
 }
 
 cmd_render() {
-  local policy="" browser="" visual="" registry="" key="" out="" title_file="" title="" have_title_file=0
+  local policy="" browser="" visual="" revoked="" registry="" key="" out="" title_file="" title="" have_title_file=0
   local size="" max_size="" child_size judged largest_child="" rank_child rank_largest judged_rank
   local -a child_sizes=()
   while [[ $# -gt 0 ]]; do
@@ -194,6 +210,7 @@ cmd_render() {
       --policy) [[ $# -ge 2 ]] || usage; policy="$2"; shift 2 ;;
       --browser-required) [[ $# -ge 2 ]] || usage; browser="$2"; shift 2 ;;
       --visual-check) [[ $# -ge 2 ]] || usage; visual="$2"; shift 2 ;;
+      --revoked) [[ $# -ge 2 ]] || usage; revoked="$2"; shift 2 ;;
       --size) [[ $# -ge 2 ]] || usage; size="$2"; shift 2 ;;
       --max-size) [[ $# -ge 2 ]] || usage; max_size="$2"; shift 2 ;;
       --child-size) [[ $# -ge 2 ]] || usage; child_sizes+=("$2"); shift 2 ;;
@@ -221,6 +238,10 @@ cmd_render() {
   case "${visual}" in
     true | false) ;;
     *) die "--visual-check must be exactly true or false, got: ${visual:-<missing>}" ;;
+  esac
+  case "${revoked}" in
+    true | false) ;;
+    *) die "--revoked must be exactly true or false, got: ${revoked:-<missing>}" ;;
   esac
   case "${size}" in
     S | M | L) ;;
@@ -340,6 +361,7 @@ cmd_render() {
   size_rank "${judged}"; judged_rank=${RANK}
   size_rank "${max_size}"
   if [[ ${judged_rank} -gt ${RANK} ]]; then deciding="${deciding:+${deciding}, }size ${judged} exceeds automerge maxSize ${max_size}"; fi
+  if [[ "${revoked}" == "true" ]]; then deciding="${deciding:+${deciding}, }${F_REVOKED}"; fi
   if [[ ${malformed} -eq 0 && "${VERDICT}" == "grant" && -z "${deciding}" ]]; then effective="grant"; fi
   [[ -n "${deciding}" ]] || deciding="none"
 
@@ -383,6 +405,7 @@ valid_deciding() {
         size_rank "${f: -1}"
         [[ ${RANK} -ge 1 && ${RANK} -le 2 && ${judged_rank} -gt ${RANK} ]] || return 1
         idx=5 ;;
+      "${F_REVOKED}") idx=6 ;;
       *) return 1 ;;
     esac
     [[ ${idx} -gt ${last} ]] || return 1
@@ -596,9 +619,44 @@ cmd_count() {
   printf '%s\n' "${n}"
 }
 
+# --- revoked -----------------------------------------------------------------
+
+# Exactly one document, an object, whose `comments` is an array of objects with
+# string bodies (a `gh issue view --json comments` result); anything else is an
+# error. Prints true when any body has a line equal to the marker once one
+# trailing CR and surrounding spaces and tabs are dropped.
+JQ_REVOKED='
+if length != 1 then error("expected exactly one JSON document")
+elif (.[0] | type) != "object" then error("the top level is not an object")
+elif (.[0].comments | type) != "array" then error("comments is not an array")
+elif ([.[0].comments[] | (type == "object") and ((.body | type) == "string")] | all | not) then error("a comment is not an object with a string body")
+else
+  [.[0].comments[].body | split("\n")[] | sub("\r$"; "") | sub("^[ \t]+"; "") | sub("[ \t]+$"; "")] | any(. == $marker)
+end
+'
+
+cmd_revoked() {
+  local comments="" result
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --comments) [[ $# -ge 2 ]] || usage; comments="$2"; shift 2 ;;
+      *) usage ;;
+    esac
+  done
+  [[ -n "${comments}" && -f "${comments}" && -r "${comments}" ]] || die "comments file is not readable: ${comments:-<missing>}"
+  command -v jq > /dev/null 2>&1 || die "jq is required to read ${comments}"
+  result="$(jq -rs --arg marker "${REVOKED_MARKER}" "${JQ_REVOKED}" "${comments}" 2> /dev/null)" || die "not a valid issue comments document: ${comments}"
+  case "${result}" in
+    true | false) ;;
+    *) die "unexpected result reading ${comments}" ;;
+  esac
+  printf 'revoked=%s\n' "${result}"
+}
+
 case "${1:-}" in
   render) shift; cmd_render "$@" ;;
   insert) shift; cmd_insert "$@" ;;
   count) shift; cmd_count "$@" ;;
+  revoked) shift; cmd_revoked "$@" ;;
   *) usage ;;
 esac

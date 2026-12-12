@@ -53,7 +53,7 @@ post_revocation_comment() {
     '<!-- cenci-automerge-revoked -->' \
     'The `automerge:ok` label was removed from this ticket, so babysit will not automerge its PR.' \
     "${TRIGGER}" \
-    'Phase 9 does not restore the grant; a human re-grants it after the required review, or a later refinement may re-apply it.' \
+    'Phase 9 does not restore the grant and refinement will not re-apply it; a human re-grants it after the required review.' \
     | gh issue comment "${TICKET}" --repo "${REPO}" --body-file - 2>&1 >/dev/null)" || rc=$?
   if [[ "${rc}" -ne 0 ]]; then
     first="${err%%$'\n'*}"

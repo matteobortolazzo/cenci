@@ -213,8 +213,16 @@ Review: full founder read; no automerge
         assert any(l.startswith(f'Trigger: {reason}') for l in lines), (reason, lines)
         other = 'pending-rows' if reason == 'size-acceptance' else 'size-acceptance'
         assert not any(f'Trigger: {other}' in l for l in lines), (reason, lines)
-        assert any('Phase 9 does not restore the grant' in l and 'a human re-grants it' in l and 'later refinement may re-apply it' in l for l in lines), lines
+        assert any('Phase 9 does not restore the grant' in l and 'refinement will not re-apply it' in l and 'a human re-grants it after the required review' in l for l in lines), lines
+        assert 'later refinement may re-apply it' not in body[0], body[0]
         assert not any('never restored by cenci' in l for l in lines), lines
+        # Producer -> consumer: refine's detector must read the very comment this
+        # script posted, so the marker literal cannot drift between the scripts.
+        thread = root / 'revoked-thread.json'
+        thread.write_text(json.dumps({'comments': [{'body': body[0]}]}))
+        consumer = run(['bash', str(flow / 'skills/refine/scripts/automation-section.sh'),
+                        'revoked', '--comments', str(thread)])
+        assert consumer.stdout.strip() == 'revoked=true', (reason, consumer.stdout, consumer.stderr)
         names = [a[:2] for a in calls()]
         assert names.index(['issue', 'comment']) > names.index(['issue', 'edit']), names
 
