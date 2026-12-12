@@ -1752,12 +1752,26 @@ review_layout() {
 	fi
 }
 
+# Some Bash versions defer WINCH until read returns. Wake once a second
+# without repainting while idle. Always handle a successful read first, so
+# a simultaneous resize cannot turn "q" followed by Enter into consent.
+read_review_key() {
+	local started
+	while [ "$resized" -eq 0 ]; do
+		started=$SECONDS
+		IFS= read -rsn1 -t 1 key </dev/tty && return 0
+		# Bash 3.2 returns 1 for both EOF and timeouts.
+		if [ "$resized" -eq 0 ] && [ "$SECONDS" -eq "$started" ]; then cancel_review; fi
+	done
+	return 1
+}
+
 # Read only the controlling terminal, including after a piped bootstrap.
 # Bash read restores the tty between keys. No stty raw mode or background
 # process to recover if the terminal disappears during the review.
 review_install() {
 	local -a choice_id choice_state choice_label choice_hint fixed
-	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=0 started
+	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=0
 	local ANSI="$ANSI"
 	setup_choices
 	clear_progress
@@ -1771,15 +1785,7 @@ review_install() {
 		if [ "$resized" -eq 1 ]; then resized=0; review_layout; fi
 		draw_review
 		if [ "$ANSI" -eq 1 ]; then
-			# Some Bash versions defer WINCH until read returns. Wake once
-			# a second without repainting while idle. Bash 3.2 returns 1 for
-			# both EOF and timeouts, so distinguish an immediate read failure.
-			while [ "$resized" -eq 0 ]; do
-				started=$SECONDS
-				IFS= read -rsn1 -t 1 key </dev/tty && break
-				if [ "$resized" -eq 0 ] && [ "$SECONDS" -eq "$started" ]; then cancel_review; fi
-			done
-			[ "$resized" -eq 0 ] || continue
+			read_review_key || continue
 			if [ "$key" = $'\033' ]; then
 				IFS= read -rsn1 -t 1 part </dev/tty || cancel_review
 				[[ "$part" = '[' || "$part" = O ]] || cancel_review

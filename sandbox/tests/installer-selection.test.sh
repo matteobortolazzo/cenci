@@ -661,11 +661,13 @@ echo "case: shrinking the terminal restores the cursor and keeps the selected op
 run_review resize 'q\n' --no-build
 assert_exit 130
 timeout 20 python3 - "${CASE_DIR}/start" <<'PY'
-import fcntl, os, pty, re, select, struct, sys, termios
+import fcntl, os, pty, re, select, struct, sys, termios, time
 
-pid, tty = pty.fork()
-if not pid:
-    os.execl(sys.argv[1], sys.argv[1])
+def start():
+    pid, tty = pty.fork()
+    if not pid:
+        os.execl(sys.argv[1], sys.argv[1])
+    return pid, tty
 
 def through(needle):
     seen = b""
@@ -674,6 +676,7 @@ def through(needle):
         seen += os.read(tty, 4096)
     return seen
 
+pid, tty = start()
 try:
     through(b"q Cancel")
     os.write(tty, b" ")
@@ -692,6 +695,18 @@ try:
     assert b"1 selected" in through(b"Type a number")
     os.write(tty, b"q\n")
     through(b"Cancelled")
+    assert os.waitpid(pid, 0)[1] == 130 << 8
+finally:
+    os.close(tty)
+
+# Bash can defer WINCH until read returns. A queued 'q' must win even
+# when followed immediately by Enter before the resized screen appears.
+pid, tty = start()
+try:
+    through(b"q Cancel")
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
+    time.sleep(0.1)
+    os.write(tty, b"q\n")
     assert os.waitpid(pid, 0)[1] == 130 << 8
 finally:
     os.close(tty)
