@@ -1,5 +1,8 @@
 # Roadmap reset — 2026-11-10
 
+> Historical record. The [2026-12-12 roadmap](roadmap.md) supersedes this
+> delivery order and the requirement to finish the tmux baseline first.
+
 Owner decision: finish cenci on tmux, preserving the three saved plans, then
 evaluate Herdr through a shared runtime interface. Tracking:
 [#1523](https://github.com/matteobortolazzo/cenci/issues/1523).

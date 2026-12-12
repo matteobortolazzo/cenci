@@ -3,8 +3,8 @@
 This is the detailed companion to the [README quickstart](../README.md#quickstart) —
 use it for prerequisite detail, verification, troubleshooting, and
 recovery/standalone installs. Start with the outcome you want, then follow the shared
-install → verify → launch path. cenci is one product; the installer currently manages
-its three internal components for every supported client it detects.
+install → verify → launch path. By default, the installer manages all three
+components for every supported client it detects.
 
 ![cenci combines isolation, workflow, and attention into a safe path from issue to reviewed pull request](assets/cenci-overview.svg)
 
@@ -19,10 +19,12 @@ its three internal components for every supported client it detects.
 | Take a GitHub ticket to a reviewed PR | All three | [Configure](#5-configure-a-project), then [run a ticket](#7-run-a-ticket) |
 | Run dispatch through conditional automerge | All three | [Set up Claude Code on this host](#claude-first-local-setup-on-a-new-pc) |
 
-The installer does not offer component selection yet: it reconciles all three and you
-use only the layers you need. Selective installation is tracked in
-[#938](https://github.com/matteobortolazzo/cenci/issues/938) and sequenced in milestone
-[3 — Finish everyday sandbox setup](https://github.com/matteobortolazzo/cenci/milestone/21).
+For a subset, the installer's `--only` option accepts a comma-separated list
+that includes `cenci-watch`, which supplies the CLI. A regular [update](#update)
+still reconciles all three components. The
+[sandbox and installation milestone](https://github.com/matteobortolazzo/cenci/milestone/21)
+tracks [preserving installed subsets](https://github.com/matteobortolazzo/cenci/issues/1005)
+and [the setup handoff](https://github.com/matteobortolazzo/cenci/issues/1006).
 
 ## 1. Prerequisites
 
