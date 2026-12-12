@@ -53,7 +53,7 @@ func TestOpenAllShortcuts_AttachTheirAgentAndModel(t *testing.T) {
 		// as "pending review" and sandbox sessions never report (#426).
 		{"xl", "codex", "gpt-6-luna", "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"},
 		{"xt", "codex", "gpt-6.1-terra", "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"},
-		{"xa", "codex", "gpt-6.2-astra", "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"},
+		{"xa", "codex", "gpt-6.3-astra", "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"},
 		{"xs", "codex", "gpt-6.2-sol", "--dangerously-bypass-approvals-and-sandbox --dangerously-bypass-hook-trust"},
 	}
 	for _, tc := range cases {
