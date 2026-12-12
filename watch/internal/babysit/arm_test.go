@@ -756,6 +756,83 @@ func TestStatus_SandboxFailuresPrintTheHostCommand(t *testing.T) {
 	}
 }
 
+// #1711 P12: a status relayed from the host daemon into a sandbox carries the
+// hold reason but never the detail (it names host paths), so the stderr line is
+// the bare `hold: <reason>`; --json keeps stdout identical and prints no line.
+func TestStatus_SandboxRelayedHoldPrintsTheReasonWithoutADetail(t *testing.T) {
+	relayed := ipc.BabysitStatus{PR: 42, Repo: "o/r", Status: "needs-input", FixCap: 3, Activity: "needs-input", HoldReason: "launch target missing"}
+	for _, tc := range []struct {
+		name       string
+		jsonOnly   bool
+		wantStderr string
+	}{
+		{"default", false, "hold: launch target missing\n"},
+		{"--json", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := startControlReceiver(t, nil, statusWith(ipc.BabysitStatusResponse{OK: true, Status: &relayed}))
+			sandboxControlFixture(t, path)
+
+			doneOut, doneErr := captureStdout(t), captureStderr(t)
+			err := StatusWith("42", "", tc.jsonOnly)
+			errOut, out := doneErr(), doneOut()
+
+			if err != nil {
+				t.Fatalf("StatusWith: %v", err)
+			}
+			const wantOut = `{"pr":42,"repo":"o/r","status":"needs-input","ciFixAttempts":0,"conflictFixAttempts":0,"fixCap":3,"supervisorLive":false,"activity":"needs-input","holdReason":"launch target missing"}` + "\n"
+			if out != wantOut {
+				t.Errorf("stdout = %q, want %q", out, wantOut)
+			}
+			if strings.Contains(out, "holdDetail") {
+				t.Errorf("stdout %q carries a holdDetail", out)
+			}
+			if errOut != tc.wantStderr {
+				t.Errorf("stderr = %q, want %q", errOut, tc.wantStderr)
+			}
+		})
+	}
+}
+
+// #1711 P12 on the host: the state's hold prints as `hold: <reason> — <detail>` on
+// stderr, stdout stays one JSON object carrying holdReason and holdDetail, and
+// --json (StatusWith's jsonOnly) leaves stdout identical with no stderr line.
+func TestStatus_HostPrintsTheHoldLineOnStderrAndTheFieldsOnStdout(t *testing.T) {
+	const detail = `session "work" on /s/a is gone; recreating it resumes the supervisor by itself, or run cenci babysit reset 42 --session <name> --tmux-socket <path>`
+	for _, tc := range []struct {
+		name       string
+		jsonOnly   bool
+		wantStderr string
+	}{
+		{"default", false, "hold: launch target missing — " + detail + "\n"},
+		{"--json", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, path := hostStopFixture(t, "o/r", "42")
+			stubProcessOwned(t, false)
+			writeStateFile(t, path, State{PR: "42", Repo: "o/r", Status: "needs-input", HoldReason: reasonLaunchTargetMissing, HoldDetail: detail})
+
+			doneOut, doneErr := captureStdout(t), captureStderr(t)
+			err := StatusWith("42", dir, tc.jsonOnly)
+			errOut, out := doneErr(), doneOut()
+
+			if err != nil {
+				t.Fatalf("StatusWith: %v", err)
+			}
+			var got ipc.BabysitStatus
+			if err := json.Unmarshal([]byte(out), &got); err != nil || strings.Count(out, "\n") != 1 {
+				t.Fatalf("stdout %q is not exactly one JSON line: %v", out, err)
+			}
+			if got.HoldReason != "launch target missing" || got.HoldDetail != detail {
+				t.Errorf("stdout hold = %q / %q, want the state's reason and detail", got.HoldReason, got.HoldDetail)
+			}
+			if errOut != tc.wantStderr {
+				t.Errorf("stderr = %q, want %q", errOut, tc.wantStderr)
+			}
+		})
+	}
+}
+
 // TestStatus_HostReadsTheStateFile covers P4's host half and P5's no-state
 // case: JSON from the state file, and "no supervisor found" when absent.
 func TestStatus_HostReadsTheStateFile(t *testing.T) {

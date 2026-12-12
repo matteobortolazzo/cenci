@@ -194,6 +194,13 @@ type BabysitStatusRequest struct {
 // persisted state with this precedence: "needs-input" (the status needs-input),
 // then "repairing" (a live repair worker), then "waiting-for-capacity" (a live
 // capacity wait), then "monitoring". The existing keys keep their meaning.
+//
+// HoldReason and HoldDetail (#1711) are set only while the supervisor records a
+// hold, today the `launch target missing` hold, and are omitted otherwise, so the
+// JSON of a state with no hold is byte-identical to what it was. HoldDetail names
+// the recorded tmux session, its socket path and the recovery command; it is a
+// host path, so the daemon clears it before relaying a status into a sandbox
+// (HoldReason stays) and only the host CLI prints it.
 type BabysitStatus struct {
 	PR                  int    `json:"pr"`
 	Repo                string `json:"repo"`
@@ -203,6 +210,8 @@ type BabysitStatus struct {
 	FixCap              int    `json:"fixCap"`
 	SupervisorLive      bool   `json:"supervisorLive"`
 	Activity            string `json:"activity"`
+	HoldReason          string `json:"holdReason,omitempty"`
+	HoldDetail          string `json:"holdDetail,omitempty"`
 }
 
 // BabysitStatusResponse is the daemon's single reply to a

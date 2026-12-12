@@ -55,6 +55,56 @@ func parseBabysitArgs(args []string) (babysit.Options, bool) {
 	return babysit.Options{PR: pr, Agent: *agent, Interval: *interval, Once: *once, StateDir: *stateDir, Session: *session, Dir: *dir, TmuxSocket: *tmuxSocket}, true
 }
 
+// babysitResetArgs is what parseBabysitResetArgs returns: the PR (without a
+// leading #), the state directory override and the launch target flags.
+type babysitResetArgs struct {
+	PR       string
+	StateDir string
+	Target   babysit.ResetTarget
+}
+
+// parseBabysitResetArgs parses and validates `cenci babysit reset <pr>
+// [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]` (#1711). Like
+// parseBabysitArgs it has no side effects, so a usage error (the caller prints it
+// with babysitResetUsage and exits 2) happens before any state is read or
+// signalled. --session and --tmux-socket reuse the arm flags' names and
+// validation: a flag that is given must not be empty, and a socket must pass
+// tmux.ValidSocket (an absolute path with no tab or newline), never a silent
+// fallback to the ambient server (#1431).
+func parseBabysitResetArgs(args []string) (babysitResetArgs, error) {
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return babysitResetArgs{}, errors.New("missing <pr>")
+	}
+	pr := strings.TrimPrefix(args[0], "#")
+	if n, err := strconv.Atoi(pr); err != nil || n <= 0 {
+		return babysitResetArgs{}, fmt.Errorf("PR must be a positive integer, got %q", args[0])
+	}
+	fs := flag.NewFlagSet("babysit reset", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
+	session := fs.String("session", "", "tmux session to re-arm on (default: the recorded session, else the enrolled one)")
+	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket the session lives on (absolute path; default: the recorded socket)")
+	if err := fs.Parse(args[1:]); err != nil {
+		return babysitResetArgs{}, err
+	}
+	if rest := fs.Args(); len(rest) > 0 {
+		return babysitResetArgs{}, fmt.Errorf("unexpected argument %q", rest[0])
+	}
+	given := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { given[f.Name] = true })
+	if given["session"] && strings.TrimSpace(*session) == "" {
+		return babysitResetArgs{}, errors.New("--session needs a session name")
+	}
+	if given["tmux-socket"] && !tmux.ValidSocket(*tmuxSocket) {
+		return babysitResetArgs{}, fmt.Errorf("--tmux-socket must be an absolute path with no tab or newline, got %q", *tmuxSocket)
+	}
+	return babysitResetArgs{
+		PR:       pr,
+		StateDir: *stateDir,
+		Target:   babysit.ResetTarget{Session: strings.TrimSpace(*session), TmuxSocket: *tmuxSocket},
+	}, nil
+}
+
 // babysitAgentRefusal returns the reason `cenci babysit` must refuse to arm
 // agent, or "" when arming may proceed. A disabled agent (OpenCode) keeps its
 // own disabled reason; otherwise the agent must provide every arm-time workflow
@@ -69,15 +119,20 @@ func babysitAgentRefusal(agent string, has func(agent, workflow string) bool) st
 
 // babysitStatusUsage is the usage line for `cenci babysit status <pr>`,
 // printed to stderr on a malformed invocation (exit 2).
-const babysitStatusUsage = "cenci babysit status: usage: cenci babysit status <pr> [--state-dir <dir>]"
+const babysitStatusUsage = "cenci babysit status: usage: cenci babysit status <pr> [--state-dir <dir>] [--json]"
 
 // runBabysitStatus implements `cenci babysit status <pr>` (#1390): one JSON
 // object describing the supervisor for the PR, read from the host state file
-// or, inside a sandbox, from the host daemon. Usage errors exit 2, runtime
-// failures (no supervisor, unreadable state, an unreachable daemon) exit 1.
+// or, inside a sandbox, from the host daemon. When the state records a hold
+// (#1711) stdout also carries holdReason and holdDetail and stderr gets one
+// `hold: <reason> — <detail>` line; --json keeps stdout identical and leaves that
+// line out, for a caller that decodes stdout and wants a quiet stderr. Usage
+// errors exit 2, runtime failures (no supervisor, unreadable state, an
+// unreachable daemon) exit 1.
 func runBabysitStatus(args []string) {
 	fs := flag.NewFlagSet("babysit status", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
+	jsonOnly := fs.Bool("json", false, "print only the JSON object on stdout, with no stderr hold line")
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, babysitStatusUsage)
 		os.Exit(2)
@@ -89,7 +144,7 @@ func runBabysitStatus(args []string) {
 		fmt.Fprintf(os.Stderr, "cenci babysit status: PR must be a positive integer, got %q\n%s\n", pr, babysitStatusUsage)
 		os.Exit(2)
 	}
-	if err := babysit.Status(pr, *stateDir); err != nil {
+	if err := babysit.StatusWith(pr, *stateDir, *jsonOnly); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci babysit status: %v\n", err)
 		os.Exit(1)
 	}
@@ -97,29 +152,27 @@ func runBabysitStatus(args []string) {
 
 // babysitResetUsage is the usage line for `cenci babysit reset <pr>`, printed
 // to stderr on a malformed invocation (exit 2).
-const babysitResetUsage = "cenci babysit reset: usage: cenci babysit reset <pr> [--state-dir <dir>]"
+const babysitResetUsage = "cenci babysit reset: usage: cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]"
 
 // runBabysitReset implements the host-only `cenci babysit reset <pr>` (#1391):
-// zero the PR's retry budget and re-arm with the recorded settings. A malformed
-// invocation or a refused agent exits 2; every runtime refusal or failure
-// (inside a sandbox, no supervisor, unreadable state, a supervisor that will
-// not stop, a failed re-arm) exits 1.
+// zero the PR's retry budget and re-arm with the recorded settings. With
+// --session and/or --tmux-socket (#1711) it re-arms on that launch target; with
+// neither it keeps a live recorded target, takes the live enrolled session when
+// the recorded one is gone, and otherwise refuses naming both flags. A malformed
+// invocation (a relative --tmux-socket included) or a refused agent exits 2;
+// every runtime refusal or failure (inside a sandbox, no supervisor, unreadable
+// state, no live target, a supervisor that will not stop, a failed re-arm) exits 1.
 func runBabysitReset(args []string) {
-	fs := flag.NewFlagSet("babysit reset", flag.ExitOnError)
-	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
-	if len(args) == 0 {
+	parsed, err := parseBabysitResetArgs(args)
+	if err != nil {
+		if len(args) > 0 {
+			fmt.Fprintf(os.Stderr, "cenci babysit reset: %v\n", err)
+		}
 		fmt.Fprintln(os.Stderr, babysitResetUsage)
 		os.Exit(2)
 	}
-	pr := args[0]
-	_ = fs.Parse(args[1:])
-	rejectExtraWithUsage("cenci babysit reset", fs.Args(), babysitResetUsage)
-	if n, err := strconv.Atoi(strings.TrimPrefix(pr, "#")); err != nil || n <= 0 {
-		fmt.Fprintf(os.Stderr, "cenci babysit reset: PR must be a positive integer, got %q\n%s\n", pr, babysitResetUsage)
-		os.Exit(2)
-	}
 	refusal := func(agent string) string { return babysitAgentRefusal(agent, run.BuiltinCapability) }
-	if err := babysit.Reset(pr, *stateDir, refusal); err != nil {
+	if err := babysit.ResetTo(parsed.PR, parsed.StateDir, parsed.Target, refusal); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci babysit reset: %v\n", err)
 		if errors.Is(err, babysit.ErrAgentRefused) {
 			os.Exit(2)

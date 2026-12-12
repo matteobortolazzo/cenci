@@ -27,6 +27,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1125,4 +1126,143 @@ func TestBabysitArmRefusesAnUnreadableStateAtArm(t *testing.T) {
 			t.Errorf("%s exists (stat err = %v), want no supervisor started", leftover, err)
 		}
 	}
+}
+
+// -- #1711: the launch-target hold through the real binary ------------------
+
+// TestBabysitStatusHostHoldLine covers P12 on the host: a state that records a
+// hold prints `hold: <reason> — <detail>` on stderr and adds holdReason and
+// holdDetail to the one stdout JSON object; --json gives the same stdout and no
+// stderr line, and a state with no hold keeps the pinned stdout byte for byte.
+func TestBabysitStatusHostHoldLine(t *testing.T) {
+	armTestSocketPath(t) // isolates CENCI_SOCKET_DIR and XDG_STATE_HOME
+	const detail = `session "work" on /s/a is gone; recreating it resumes the supervisor by itself, or run cenci babysit reset 50 --session <name> --tmux-socket <path>`
+	path := hostResetStatePath(t, "50")
+	body := `{"schemaVersion":2,"pr":"50","repo":"owner/repo","status":"needs-input","holdReason":"launch target missing","holdDetail":` + strconv.Quote(detail) + `}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		wantStderr string
+	}{
+		{"default", []string{"babysit", "status", "50"}, "hold: launch target missing — " + detail + "\n"},
+		{"--json", []string{"babysit", "status", "50", "--json"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), tc.args...)
+
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr %q)", code, stderr)
+			}
+			if strings.Count(stdout, "\n") != 1 {
+				t.Fatalf("stdout %q is not exactly one line", stdout)
+			}
+			var got ipc.BabysitStatus
+			if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+				t.Fatalf("stdout %q is not one JSON object: %v", stdout, err)
+			}
+			if got.HoldReason != "launch target missing" || got.HoldDetail != detail || got.Status != "needs-input" || got.PR != 50 {
+				t.Errorf("status = %+v, want PR 50 needs-input with the hold reason and detail", got)
+			}
+			if stderr != tc.wantStderr {
+				t.Errorf("stderr = %q, want %q", stderr, tc.wantStderr)
+			}
+		})
+	}
+
+	t.Run("no hold keeps the pinned stdout and prints no line", func(t *testing.T) {
+		noHold := hostResetStatePath(t, "51")
+		if err := os.WriteFile(noHold, []byte(`{"schemaVersion":2,"pr":"51","repo":"owner/repo","status":"needs-input","ciFixAttempts":2,"conflictFixAttempts":1}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const want = `{"pr":51,"repo":"owner/repo","status":"needs-input","ciFixAttempts":2,"conflictFixAttempts":1,"fixCap":3,"supervisorLive":false,"activity":"needs-input"}` + "\n"
+		for _, args := range [][]string{{"babysit", "status", "51"}, {"babysit", "status", "51", "--json"}} {
+			stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), args...)
+			if code != 0 || stdout != want || stderr != "" {
+				t.Errorf("%v: exit %d stdout %q stderr %q, want 0, %q and nothing", args, code, stdout, stderr, want)
+			}
+		}
+	})
+}
+
+// TestBabysitResetFlagsThroughTheRealBinary covers P13 and P29: --tmux-socket
+// with a relative path exits 2 and changes nothing; both flags reach the reset,
+// which prints the target line, clears the hold on disk and (here the re-arm is
+// made to fail, as in TestBabysitResetReArmFailureExitsOne) leaves the new target
+// recorded.
+func TestBabysitResetFlagsThroughTheRealBinary(t *testing.T) {
+	armTestSocketPath(t) // isolates CENCI_SOCKET_DIR and XDG_STATE_HOME
+
+	t.Run("a relative socket exits 2 and changes nothing", func(t *testing.T) {
+		path := hostResetStatePath(t, "52")
+		body := `{"schemaVersion":2,"pr":"52","repo":"owner/repo","agent":"claude","intervalSeconds":300,"status":"needs-input","launchSession":"work","launchSocket":"/s/a","targetGoneTicks":3,"holdReason":"launch target missing","holdDetail":"gone"}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), "babysit", "reset", "52", "--tmux-socket", "tmux-1000/sock")
+
+		if code != 2 {
+			t.Errorf("exit code = %d, want 2 (stderr %q)", code, stderr)
+		}
+		if !strings.Contains(stderr, "--tmux-socket") || !strings.Contains(stderr, "cenci babysit reset") {
+			t.Errorf("stderr = %q, want a usage error naming --tmux-socket", stderr)
+		}
+		if stdout != "" {
+			t.Errorf("stdout = %q, want nothing", stdout)
+		}
+		if got, _ := os.ReadFile(path); string(got) != body {
+			t.Errorf("state file = %q, want it byte-identical", got)
+		}
+		for _, leftover := range []string{path + ".lock", strings.TrimSuffix(path, ".json") + ".log"} {
+			if _, err := os.Stat(leftover); !os.IsNotExist(err) {
+				t.Errorf("%s exists (stat err = %v), want nothing started", leftover, err)
+			}
+		}
+	})
+
+	t.Run("both flags are taken as the new target and clear the hold", func(t *testing.T) {
+		path := hostResetStatePath(t, "53")
+		body := `{"schemaVersion":2,"pr":"53","repo":"owner/repo","agent":"claude","intervalSeconds":300,"status":"needs-input","launchSession":"work","launchSocket":"/s/a","targetGoneTicks":3,"holdReason":"launch target missing","holdDetail":"gone"}`
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// A directory where the supervisor log goes makes the re-arm fail after the
+		// reset has been saved, so no real supervisor is spawned.
+		if err := os.Mkdir(strings.TrimSuffix(path, ".json")+".log", 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), "babysit", "reset", "53", "--session", "new", "--tmux-socket", "/s/n")
+
+		if code != 1 {
+			t.Errorf("exit code = %d, want 1 (the re-arm fails here; stderr %q)", code, stderr)
+		}
+		if want := `launch target: session "new" on /s/n (from flags)`; !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want it to contain %q", stdout, want)
+		}
+		saved, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got struct {
+			LaunchSession   string `json:"launchSession"`
+			LaunchSocket    string `json:"launchSocket"`
+			TargetGoneTicks int    `json:"targetGoneTicks"`
+			HoldReason      string `json:"holdReason"`
+			HoldDetail      string `json:"holdDetail"`
+		}
+		if err := json.Unmarshal(saved, &got); err != nil {
+			t.Fatalf("state = %s, want valid JSON: %v", saved, err)
+		}
+		if got.LaunchSession != "new" || got.LaunchSocket != "/s/n" {
+			t.Errorf("saved target = %q on %q, want new on /s/n (state %s)", got.LaunchSession, got.LaunchSocket, saved)
+		}
+		if got.TargetGoneTicks != 0 || got.HoldReason != "" || got.HoldDetail != "" {
+			t.Errorf("saved hold = %d %q %q, want it cleared (state %s)", got.TargetGoneTicks, got.HoldReason, got.HoldDetail, saved)
+		}
+	})
 }

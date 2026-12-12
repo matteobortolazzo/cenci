@@ -99,6 +99,21 @@ type Daemon struct {
 	// first publish.
 	dispatch *watch.DispatchState
 
+	// Babysit attention scan seam and state (#1711); see babysitattention.go.
+	// babysitHolds lists the supervisors in the launch-target hold from the babysit
+	// state files. It is nil (newDaemon's default) so newDaemon-based tests never
+	// read the state directory; installHostSeams installs babysit.TargetHolds.
+	// babysitAttention is the scan's synthetic "failed" entries, kept apart from
+	// attention so the dispatch loop's updates never replace them. All the other
+	// babysit* scan fields are loop-owned; the worker reports through
+	// babysitResults, whose capacity of 1 lets it finish without the loop receiving.
+	babysitHolds      func(stateDirOverride string) ([]babysit.TargetHold, []string, error)
+	babysitAttention  []ipc.WindowState
+	babysitInFlight   bool
+	babysitResults    chan babysitScan
+	babysitUnreadable map[string]bool
+	babysitScanErr    string
+
 	// armSpawn is the injectable seam a validated babysit-arm request (#1094)
 	// delegates to, mirroring closeGuard/killer/reaper. It executes on the
 	// ipc.EventReceiver's connection goroutine (see handleArmRequest), not
@@ -238,6 +253,8 @@ func newDaemon(cfg config.Config, fe frontend.Frontend, events <-chan ipc.HookEv
 		// installHostSeams installs the real ones.
 		cleanupEnabled: ticketstate.CleanupEnabled,
 		cleanupResults: make(chan windowCleanupResult, 1),
+		// babysitHolds stays nil here: installHostSeams installs the real scanner.
+		babysitResults: make(chan babysitScan, 1),
 		// worktreeReader stays nil here: installHostSeams installs the real one.
 		// The pass reads babysit state fail-closed, unlike closeGuard (#1300).
 		worktreeBabysit:     strictBabysit,
@@ -265,13 +282,16 @@ func (d *Daemon) attachReceiver(recv *ipc.EventReceiver) {
 // log), and the window-cleanup pass's ticket reader and resolver factory
 // (#1251) with its retained-window inventory and revalidation readers (#1458),
 // and the worktree-cleanup pass's outcome reader, resolver factory,
-// tmux pane lister, sandbox gate and registry and user-config paths (#1267).
+// tmux pane lister, sandbox gate and registry and user-config paths (#1267),
+// and the babysit attention scan's hold reader (#1711).
 // newDaemon leaves them inert -- the arm and stop/status seams nack,
-// procKiller, cleanupReader, cleanupInventory, cleanupRevalidate and
-// worktreeReader are nil -- so newDaemon-based
-// tests never shell out or signal real processes. Run is the only production caller,
+// procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
+// babysitHolds and worktreeReader are nil -- so newDaemon-based
+// tests never shell out, read the babysit state directory or signal real
+// processes. Run is the only production caller,
 // and TestInstallHostSeams_InstallsTheRealProcessKiller,
-// TestInstallHostSeams_InstallsTheRealTicketReader and
+// TestInstallHostSeams_InstallsTheRealTicketReader,
+// TestInstallHostSeams_InstallsTheRealBabysitHoldScanner and
 // TestInstallHostSeams_InstallsTheRealWorktreeCleanupSeams pin that it wires the
 // real ones, so dropping any cannot go unnoticed.
 func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) {
@@ -284,6 +304,7 @@ func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) 
 	d.newCleanupResolver = func() repoResolver { return &ticketstate.Resolver{} }
 	d.cleanupInventory = tmux.ListCleanupInventory
 	d.cleanupRevalidate = tmux.ReadCleanupWindow
+	d.babysitHolds = babysit.TargetHolds
 	d.worktreeReader = &ticketstate.Reader{}
 	d.newWorktreeResolver = func() repoResolver { return &ticketstate.Resolver{} }
 	d.worktreeListPanes = tmux.ListLivePanes
@@ -434,6 +455,18 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 		worktreeC = worktreeTick.C
 	}
 
+	// Babysit attention scan (#1711): one scan at loop start, so a hold that predates
+	// the daemon shows at once, then one per interval. A non-positive interval keeps
+	// only the startup scan. The seam is nil until installHostSeams, which makes
+	// both a no-op.
+	var babysitC <-chan time.Time
+	if babysitAttentionInterval > 0 {
+		babysitTick := time.NewTicker(babysitAttentionInterval)
+		defer babysitTick.Stop()
+		babysitC = babysitTick.C
+	}
+	d.startBabysitAttention()
+
 	for {
 		select {
 		case <-ctx.Done():
@@ -455,6 +488,10 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 			d.startWindowCleanup()
 		case res := <-d.cleanupResults:
 			d.applyWindowCleanup(res)
+		case <-babysitC:
+			d.startBabysitAttention()
+		case res := <-d.babysitResults:
+			d.applyBabysitAttention(res)
 		case <-worktreeC:
 			d.startWorktreeCleanup()
 		case res := <-d.worktreeEvalResults:

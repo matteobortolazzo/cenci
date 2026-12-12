@@ -139,6 +139,53 @@ func Read(path, repo string) Policy {
 	return index.For(repo)
 }
 
+// ReadSession returns the trimmed repos[].session enrolled for repo (matched
+// case-insensitively, like Load), or "" when there is no enrolled session the
+// caller can rely on (#1711). It is lenient on purpose: the detached supervisor
+// only uses it to find a tmux session to move to, so anything it cannot say for
+// certain is "" and no move happens. An unresolved or unreadable file, a missing
+// or malformed dispatch block, a `session` that is absent, blank, null or not a
+// string, and a repo listed more than once (which Load also refuses, as
+// "duplicate local repo configuration") all give "". Unlike Load it never errors:
+// an entry it cannot decode is skipped, and the mode is Read's business.
+func ReadSession(path, repo string) string {
+	if path == "" {
+		return ""
+	}
+	data, err := config.ReadFleet(path)
+	if err != nil {
+		return ""
+	}
+	var fleet struct {
+		Dispatch *struct{ Repos []json.RawMessage }
+	}
+	if err := json.Unmarshal(data, &fleet); err != nil || fleet.Dispatch == nil {
+		return ""
+	}
+	want := strings.TrimSpace(repo)
+	session, matches := "", 0
+	for _, raw := range fleet.Dispatch.Repos {
+		var entry struct {
+			Repo    string
+			Session json.RawMessage
+		}
+		if err := json.Unmarshal(raw, &entry); err != nil || !strings.EqualFold(strings.TrimSpace(entry.Repo), want) {
+			continue
+		}
+		matches++
+		session = ""
+		if len(entry.Session) > 0 {
+			if value, err := stringValue(entry.Session); err == nil {
+				session = strings.TrimSpace(value)
+			}
+		}
+	}
+	if matches != 1 {
+		return ""
+	}
+	return session
+}
+
 // Load reads every enrollment once so a dispatch pass can apply the default
 // machine restrictions even when the caller supplied an alternate --config.
 //

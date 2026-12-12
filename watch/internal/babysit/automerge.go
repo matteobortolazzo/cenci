@@ -236,6 +236,12 @@ const (
 	// previously returned tick's error without ever recording an automerge
 	// decision, leaving a stale decision from the previous tick displayed.
 	reasonWorkflowLaunchFailed = "workflow launch failed"
+
+	// reasonLaunchTargetMissing (#1711) replaces reasonWorkflowLaunchFailed on
+	// the tick that reaches targetGoneCap, and on every held tick after it that
+	// fails to launch for the same cause: the recorded tmux session, or the
+	// server on its socket, is gone. It is also State.HoldReason's one value.
+	reasonLaunchTargetMissing = "launch target missing"
 )
 
 // The seven #870 grant-input holds: the pin-drift, fork and missing-pin holds
@@ -359,6 +365,11 @@ type automergeDecision struct {
 	// classifyGhFailure, when the hold stemmed from a `gh` failure at all.
 	// "" for every ordinary condition-chain hold and every clean merge.
 	FailureClass string
+	// Recover (#1711) is the command that gets a held decision unstuck. logLine
+	// ends the line with `; recover: <command>` when it is set, and renders
+	// every other line exactly as before. Only the launch-target failures set
+	// it; it is not persisted, because the hold's own detail carries the command.
+	Recover string
 }
 
 // logLine renders one line per tick, avoiding the " skip:" / " dispatch "
@@ -377,7 +388,11 @@ func (d automergeDecision) logLine() string {
 	if d.Detail != "" {
 		verdict += " (" + d.Detail + ")"
 	}
-	return fmt.Sprintf("babysit: automerge PR #%s %s %s", d.PR, verdict, d.conditionBracket())
+	line := fmt.Sprintf("babysit: automerge PR #%s %s %s", d.PR, verdict, d.conditionBracket())
+	if d.Recover != "" {
+		line += "; recover: " + d.Recover
+	}
+	return line
 }
 
 // conditionBracket renders the bracketed condition-chain segment shared by
@@ -1440,12 +1455,26 @@ func recordHold(s *State, reason, detail, failureClass string) {
 // classifyGhFailure(err) regardless (#886) -- it's the diagnostic cause of
 // the read failure itself, independent of whether automerge was even going
 // to run this tick.
+//
+// A workflow launch that failed because the recorded tmux target is gone
+// (#1711, errLaunchTargetGone) is also counted here, once per tick: every launch
+// failure of the tick funnels through this one call, so the count and the one
+// automerge line per tick cannot disagree. At targetGoneCap the reason becomes
+// reasonLaunchTargetMissing with the hold's detail; every such line ends with the
+// recovery command. The fleet-switch rewrite below still applies on top, while
+// State.HoldReason stays reasonLaunchTargetMissing.
 func recordUpstreamReadFailure(s *State, reason string, err error) {
-	class := classifyGhFailure(err)
-	if !loadFleetEnabled() {
-		reason = reasonAutomergeDisabled
+	d := automergeDecision{Reason: reason, Detail: sanitizeDetail(err.Error()), FailureClass: classifyGhFailure(err)}
+	if reason == reasonWorkflowLaunchFailed && errors.Is(err, errLaunchTargetGone) {
+		if noteTargetGone(s) {
+			d.Reason, d.Detail = reasonLaunchTargetMissing, s.HoldDetail
+		}
+		d.Recover = recoverCommand(s.PR)
 	}
-	recordHold(s, reason, sanitizeDetail(err.Error()), class)
+	if !loadFleetEnabled() {
+		d.Reason = reasonAutomergeDisabled
+	}
+	recordDecision(s, d, false)
 }
 
 // runAutomerge evaluates the automerge condition chain for pr and, on a

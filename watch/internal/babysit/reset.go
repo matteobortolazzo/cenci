@@ -8,6 +8,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
 // ErrAgentRefused: the recorded agent may not be re-armed (a disabled agent,
@@ -28,17 +30,19 @@ const defaultResetInterval = 15 * time.Minute
 // Reset zeroes the retry budget of the paused (or live) supervisor for pr and
 // re-arms it with the settings recorded in its state (#1391). It is host-only:
 // a reset lifts fixCap, the bound on automated repair launches, so it refuses
-// inside a sandbox and no event-socket kind or daemon handler carries it.
+// inside a sandbox and no event-socket kind or daemon handler carries it. It is
+// ResetTo with no launch target.
 //
-// Only nine fields are cleared: the five budget fields (ciFixAttempts,
+// Only twelve fields are cleared: the five budget fields (ciFixAttempts,
 // ciRepairPending, lastRepairedCiHeadSha, conflictFixAttempts,
 // conflictNotifiedHeadSha), the two CI-cap episode markers (ciRepairPaused,
 // ciCapNotified, #1456), the ci-repair tracking marker (ciRepairTracked,
-// #1457), so a legacy same-head hold ends too, and the branch-update record
+// #1457), so a legacy same-head hold ends too, the branch-update record
 // (branchUpdate, #1475), which re-arms an exhausted or unsupported update and
-// lets the pair it was left at be tried once more; feedback bookkeeping and
-// conflictRepairHeadSha are kept. A CI-paused supervisor keeps its pid while paused, so a recorded pid
-// has three outcomes (#1490):
+// lets the pair it was left at be tried once more, and the three launch-target
+// hold fields (targetGoneTicks, holdReason, holdDetail, #1711); feedback
+// bookkeeping and conflictRepairHeadSha are kept. A CI-paused supervisor keeps its
+// pid while paused, so a recorded pid has three outcomes (#1490):
 //   - owned and live: processOwned verifies it, it is sent SIGTERM and awaited
 //     for resetExitWait.
 //   - gone: processOwned is false and processGone proves the pid no longer
@@ -69,6 +73,34 @@ const defaultResetInterval = 15 * time.Minute
 // by a concurrent arm between the read and the remove can be deleted too; the
 // losing child's O_EXCL open is the backstop.
 func Reset(pr, explicit string, refusal func(agent string) string) error {
+	return ResetTo(pr, explicit, ResetTarget{}, refusal)
+}
+
+// ResetTarget is the launch target a reset is asked to take (#1711): the
+// `--session` and `--tmux-socket` flags. Either field may be empty, and an empty
+// one keeps the recorded value.
+type ResetTarget struct{ Session, TmuxSocket string }
+
+// resolvedTarget is the launch target a reset settled on and where it came from
+// ("from flags", "recorded" or "from enrollment"); source is "" when the reset
+// leaves the recorded target as it is, without probing it.
+type resolvedTarget struct{ session, socket, source string }
+
+// ResetTo is Reset with a launch target (#1711), resolved inside the check that
+// runs before anything is signalled or written, so a refusal changes nothing:
+//   - target flags: taken as given (a missing half keeps the recorded value), never
+//     probed, source "from flags". A socket alone needs a recorded session.
+//   - no flags, no recorded session (armed outside tmux): today's reset, with no
+//     probe and no target line.
+//   - no flags, a recorded session: that target when it is live ("recorded"); else
+//     the repo's enrolled configured-mode session when it is live on the dedicated
+//     socket ("from enrollment"); else a refusal naming `--session` and
+//     `--tmux-socket`. A probe that errors refuses the same way: a reset never
+//     guesses the target is live.
+//
+// The chosen target is saved with the cleared budget and hold, printed as
+// `launch target: session "<s>" on <socket> (<source>)`, and passed to the re-arm.
+func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string) string) error {
 	cleanPR := strings.TrimPrefix(pr, "#")
 	if os.Getenv("CENCI_SANDBOX") == "1" {
 		return fmt.Errorf("not reset: the babysit supervisor runs on the host and its retry budget can only be reset there; run `cenci babysit reset %s` from a host tmux pane", cleanPR)
@@ -78,6 +110,9 @@ func Reset(pr, explicit string, refusal func(agent string) string) error {
 	}
 	if n, err := strconv.Atoi(cleanPR); err != nil || n <= 0 {
 		return errors.New("PR must be a positive integer")
+	}
+	if target.TmuxSocket != "" && !tmux.ValidSocket(target.TmuxSocket) {
+		return fmt.Errorf("--tmux-socket must be an absolute path with no tab or newline, got %q", target.TmuxSocket)
 	}
 	dir, err := stateDir(explicit)
 	if err != nil {
@@ -89,6 +124,7 @@ func Reset(pr, explicit string, refusal func(agent string) string) error {
 	}
 	path := statePath(dir, repo, cleanPR)
 
+	var chosen resolvedTarget
 	s, err := quiesceSupervisor(path, cleanPR, func(s State) error {
 		if stoppedFeedbackOnly(s) {
 			return fmt.Errorf("PR #%s is stopped: it has no agent or retry budget to reset; re-arm it with cenci babysit %s --agent <claude|codex>", cleanPR, cleanPR)
@@ -98,12 +134,18 @@ func Reset(pr, explicit string, refusal func(agent string) string) error {
 				return &classifiedError{class: ErrAgentRefused, msg: reason}
 			}
 		}
-		return nil
+		var err error
+		chosen, err = resolveResetTarget(repo, cleanPR, s, target)
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
+	if chosen.source != "" {
+		s.LaunchSession, s.LaunchSocket = chosen.session, chosen.socket
+	}
+	s.TargetGoneTicks, s.HoldReason, s.HoldDetail = 0, "", ""
 	s.FixAttempts = 0
 	s.ConflictFixAttempts = 0
 	s.RepairPending = false
@@ -120,10 +162,47 @@ func Reset(pr, explicit string, refusal func(agent string) string) error {
 	}
 
 	fmt.Printf("Reset the retry budget for PR #%s.\n", cleanPR)
+	if chosen.source != "" {
+		fmt.Printf("launch target: %s (%s)\n", describeTarget(chosen.session, chosen.socket), chosen.source)
+	}
 	if err := reArm(dir, cleanPR, s); err != nil {
 		return fmt.Errorf("budget reset for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", cleanPR, err, cleanPR, s.Agent)
 	}
 	return nil
+}
+
+// resolveResetTarget is ResetTo's target decision for the state s read before
+// anything was signalled (see ResetTo for the order). It writes nothing and
+// signals nothing; every refusal names both flags.
+func resolveResetTarget(repo, pr string, s State, target ResetTarget) (resolvedTarget, error) {
+	session, socket := s.LaunchSession, s.LaunchSocket
+	if target.Session != "" || target.TmuxSocket != "" {
+		if target.Session != "" {
+			session = target.Session
+		}
+		if target.TmuxSocket != "" {
+			socket = target.TmuxSocket
+		}
+		if session == "" {
+			return resolvedTarget{}, fmt.Errorf("PR #%s recorded no tmux session to pair --tmux-socket with; pass --session <name> as well", pr)
+		}
+		return resolvedTarget{session, socket, "from flags"}, nil
+	}
+	if session == "" {
+		return resolvedTarget{}, nil
+	}
+	choose := "pass --session <name> --tmux-socket <path> to choose the target"
+	live, err := tmuxHasSession(socket, session)
+	if err != nil {
+		return resolvedTarget{}, fmt.Errorf("cannot tell whether the recorded launch target (%s) is live: %w; %s", describeTarget(session, socket), err, choose)
+	}
+	if live {
+		return resolvedTarget{session, socket, "recorded"}, nil
+	}
+	if enrolledSession, enrolledSocket, ok := enrolledTarget(repo, session, socket); ok {
+		return resolvedTarget{enrolledSession, enrolledSocket, "from enrollment"}, nil
+	}
+	return resolvedTarget{}, fmt.Errorf("the recorded launch target (%s) is gone and no enrolled session is live on the dedicated tmux socket; %s", describeTarget(session, socket), choose)
 }
 
 // stoppedFeedbackOnly reports whether s is what `cenci babysit stop` leaves
