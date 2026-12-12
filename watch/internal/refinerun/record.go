@@ -63,11 +63,13 @@ var (
 
 const (
 	schemaVersion = 1
-	// WorkflowRefine is the one workflow in the closed set.
-	WorkflowRefine = "refine"
-	BackendTmux    = "tmux"
-	BackendHerdr   = "herdr"
-	StatusReserved = "reserved"
+	// WorkflowRefine and WorkflowImplement are the two workflows in the closed
+	// set; every other workflow name is refused.
+	WorkflowRefine    = "refine"
+	WorkflowImplement = "implement"
+	BackendTmux       = "tmux"
+	BackendHerdr      = "herdr"
+	StatusReserved    = "reserved"
 	// StatusConfirmed: the launch has a window and pane, or a Herdr address.
 	StatusConfirmed = "confirmed"
 )
@@ -128,10 +130,11 @@ type Key struct {
 	Workflow string
 }
 
-// normalize lowercases the repository and validates the key.
+// normalize lowercases the repository and validates the key: a workflow outside
+// the closed set (refine, implement) is refused.
 func (k Key) normalize() (Key, error) {
 	k.Repo = strings.ToLower(k.Repo)
-	if !repoPattern.MatchString(k.Repo) || k.Issue <= 0 || k.Workflow != WorkflowRefine {
+	if !repoPattern.MatchString(k.Repo) || k.Issue <= 0 || (k.Workflow != WorkflowRefine && k.Workflow != WorkflowImplement) {
 		return Key{}, ErrInvalid
 	}
 	return k, nil
@@ -147,7 +150,8 @@ func (k Key) fileName() (string, error) {
 	return hex.EncodeToString(sum[:]) + ".json", nil
 }
 
-// runName is the window or terminal name of the run: <issue>-refine.
+// runName is the window or terminal name of the run: <issue>-<workflow>
+// (<issue>-refine or <issue>-implement).
 func (k Key) runName() string { return strconv.Itoa(k.Issue) + "-" + k.Workflow }
 
 // Launch is what Reserve records before anything spawns: the reserving

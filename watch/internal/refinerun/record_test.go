@@ -437,15 +437,32 @@ func TestReserve_ConcurrentSameKeyExactlyOneFresh(t *testing.T) {
 
 func TestReserve_KeysAreDistinctPerRepoIssueAndWorkflow(t *testing.T) {
 	s, dir := newTestStore(t, Seams{})
+	implementKey := Key{Repo: "owner/a", Issue: 42, Workflow: WorkflowImplement}
 	for _, k := range []Key{
 		{Repo: "owner/a", Issue: 42, Workflow: WorkflowRefine},
 		{Repo: "owner/b", Issue: 42, Workflow: WorkflowRefine},
 		{Repo: "owner/a", Issue: 43, Workflow: WorkflowRefine},
+		implementKey,
 	} {
 		mustReserve(t, s, k, liveLaunch(t, testLaunchID))
 		if _, err := os.Lstat(recordPath(t, dir, k)); err != nil {
 			t.Errorf("%+v: no record file: %v", k, err)
 		}
+	}
+	// An implement run for the same ticket has its own record: schema 1, under the
+	// unchanged refine-runs directory, named <issue>-implement (P36).
+	if filepath.Base(dir) != "refine-runs" {
+		t.Errorf("store directory = %q; want it named refine-runs", dir)
+	}
+	implementRecord, err := s.Lookup(context.Background(), implementKey)
+	if err != nil || implementRecord.State != Starting {
+		t.Fatalf("Lookup of the implement run = %v, %v; want starting", implementRecord.State, err)
+	}
+	if rec := implementRecord.Record; rec.Schema != 1 || rec.Workflow != WorkflowImplement || rec.Name != "42-implement" {
+		t.Errorf("implement record = schema %d workflow %q name %q; want schema 1, implement, 42-implement", rec.Schema, rec.Workflow, rec.Name)
+	}
+	if implementPath, refinePath := recordPath(t, dir, implementKey), recordPath(t, dir, Key{Repo: "owner/a", Issue: 42, Workflow: WorkflowRefine}); implementPath == refinePath {
+		t.Errorf("refine and implement runs of one ticket share the record file %q", implementPath)
 	}
 	// The repository is case-insensitive: the same key is held.
 	res, err := s.Reserve(context.Background(), Key{Repo: "OWNER/A", Issue: 42, Workflow: WorkflowRefine}, liveLaunch(t, otherLaunchID))
@@ -458,7 +475,9 @@ func TestReserve_KeysAreDistinctPerRepoIssueAndWorkflow(t *testing.T) {
 		t.Errorf("record after the second reserve = launch %q, %v; want the original launch %q", held.Record.LaunchID, err, testLaunchID)
 	}
 	for _, bad := range []Key{
-		{Repo: "owner/a", Issue: 42, Workflow: "implement"},
+		{Repo: "owner/a", Issue: 42, Workflow: "review"},
+		{Repo: "owner/a", Issue: 42, Workflow: ""},
+		{Repo: "owner/a", Issue: 42, Workflow: "Implement"},
 		{Repo: "owner", Issue: 42, Workflow: WorkflowRefine},
 		{Repo: "owner/a/b", Issue: 42, Workflow: WorkflowRefine},
 		{Repo: "owner/a", Issue: 0, Workflow: WorkflowRefine},

@@ -1,6 +1,6 @@
 # Refine in Claude from the board
 
-Pick a story in the `New` column of the Lazyboards board, start its attended refinement, and answer the questions from the Claude app on your phone. The board action runs `cenci run refine {number} --agent claude --remote-control` in a terminal. The CLI contract, the four result states and the JSON form are in [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app) and [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The board recipe is in [Orchestration](orchestration.md).
+Pick a story in the `New` column of the Lazyboards board, start its attended refinement, and answer the questions from the Claude app on your phone. The board action runs `cenci run refine {number} --agent claude --remote-control` in a terminal. The CLI contract, the four result states and the JSON form are in [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app) and [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The board recipe is in [Orchestration](orchestration.md). An attended implement run can use the same handoff: see [Implementing from the Claude app](#implementing-from-the-claude-app).
 
 The action is named `Refine in Claude` and bound to `M`. The existing `R` (Refine) action keeps its command, `cenci run refine {number}`, and works for either agent; it requests Remote Control only on a host that opts in (see [Making `R` request Remote Control](#making-r-request-remote-control)). The configured `defaultAgent` (in `$XDG_CONFIG_HOME/cenci/config.json`) may be Codex: `M` still starts Claude, because the command passes `--agent claude` and `--remote-control` is Claude-only.
 
@@ -73,15 +73,41 @@ A phone disconnect is invisible to cenci. While the run is alive the result stay
 { "remoteControl": { "refine": true } }
 ```
 
-Absent or `false` means off, which is today's behavior. The object also accepts an `implement` key; it is read but not used yet. A malformed value, such as `"remoteControl": true`, makes `cenci run` fail with `parsing config <path>` and launch nothing. Only `cenci run` reads the key. Dispatch, babysit, other workflows and `cenci remote` ignore it.
+Absent or `false` means off, which is today's behavior. The object also accepts an `implement` key, which `cenci run implement <n>` reads the same way (see [Implementing from the Claude app](#implementing-from-the-claude-app)). A malformed value, such as `"remoteControl": true`, makes `cenci run` fail with `parsing config <path>` and launch nothing. Only `cenci run` reads the keys. Dispatch, babysit, other workflows and `cenci remote` ignore them.
 
 - **Same launch as `M`.** With the key on and an eligible launch (agent `claude`, the sandbox, an attended run, a numeric ticket, the built-in refine template, a GitHub `origin`), `R` launches with the same `<owner>/<repo> #<n>` session name `M` uses, and a second press starts nothing while that run is `active` or `starting` (see the last point for where its `reopen:` line shows). `R` runs the host's `defaultAgent`: with Codex it starts a plain run (see the next point), so use `M` to get Claude.
 - **A launch that cannot request it still runs.** With the key on, an ineligible launch (Codex, `--unattended`, no sandbox, a non-numeric ticket, a config that overrides the Claude refine template or `sandboxCommand`, an inherited `CENCI_ATTENDED` other than `1`, or no GitHub `origin`) starts without Remote Control, writes no refine-run record and prints one stderr line, `remote-control: off: <reason>`. The exit status is the plain run's. An explicit `--remote-control` stays strict: an unsupported combination exits 2 and a missing `origin` exits 1, whatever the key says.
-- **`--no-remote-control`** (refine only) turns the request off for one run when the key is on. Combined with `--remote-control` it exits 2 with one usage line saying `--remote-control` conflicts with `--no-remote-control`.
+- **`--no-remote-control`** (refine and implement only) turns the request off for one run when the matching key is on. Combined with `--remote-control` it exits 2 with one usage line saying `--remote-control` conflicts with `--no-remote-control`.
 - **Where the request came from.** `--dry-run` prints `remote-control source: flag`, `config` or `off` after the unchanged `remote-control: requested as ...` line. With `--json`, the result object carries `requestedBy` (`flag` or `config`).
 - **`R` shows no result lines.** The key makes `R` request Remote Control, but `R` has no terminal, so the `launched`, `active:` and `starting:` lines, the `reopen:` line and any `remote-control: off:` line are discarded. Use `M`, or run `cenci run refine <n>` in a terminal, to see them. The session still appears by name in the Claude app.
 
 The source line, the `off:` line and `requestedBy` carry only the session name, the source and the reason, never a session link or login material. The README has the full contract: [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app).
+
+## Implementing from the Claude app
+
+An attended implement run can use the phone handoff too. Run it from the repository's checkout, in a terminal, on the host that holds your Claude login:
+
+```bash
+cenci run implement 42 --agent claude --remote-control
+```
+
+The one-time setup above applies unchanged. The launch is the same sandboxed interactive Claude session that plain `cenci run implement 42` starts, plus Claude's native Remote Control flag.
+
+- **Session name and run name.** The session appears in the Claude app's Code list as `<owner>/<repo> #<n> implement`, for example `acme/widgets #42 implement`. The tmux window (or Herdr terminal) is named `<n>-implement`, such as `42-implement`. The refine session `acme/widgets #42` and the implement session never share a name.
+- **Questions arrive in the session.** A Remote Control implement launch forwards `CENCI_ATTENDED=1`, so planning asks its questions in the session and stops for plan review, even when the host's `planning.attended` is `0`. Answer from the phone or the terminal: both share one conversation. Only a Remote Control implement launch sets it. A refine launch, with or without Remote Control, and an implement launch without Remote Control leave `CENCI_ATTENDED` unset.
+- **On for the whole run.** Remote Control is set once in the launch command and stays on until the run ends. There is no mid-run toggle, and cenci does not switch it off after plan approval.
+- **A separate run from the refine run.** The implement run has its own record and names. A running refine of story 42 does not block an implement of story 42, and the reverse, and neither launch reports the other as `active` or `starting`. A repeat of `cenci run implement 42 --agent claude --remote-control` while its own run is `active` or `starting` starts nothing and prints the `reopen:` line, as for refine. The result states, the `--json` object (its `runner` and `workflow` are `implement`) and the recovery steps are in [Reopening an existing run](../watch/README.md#reopening-an-existing-run).
+- **Make plain `cenci run implement` request it.** Set `remoteControl.implement` in the host run config. Absent or `false` means off:
+
+  ```json
+  { "remoteControl": { "implement": true } }
+  ```
+
+  It behaves like `remoteControl.refine`: an ineligible launch still runs without Remote Control and prints one `remote-control: off: <reason>` line, `--no-remote-control` turns it off for one run, an explicit `--remote-control` stays strict, and `--unattended --remote-control` exits 2. A config file that overrides `agents.claude.workflows.implement` or `agents.claude.sandboxCommand` makes the launch ineligible. `--dry-run` prints `remote-control source: flag`, `config` or `off` for implement too.
+- **Dispatch and babysit never get it.** A dispatched or babysat session gets no Remote Control and no `CENCI_ATTENDED=1`, whatever the key says, and what an unattended run does with a stop question is unchanged. A dispatched `stopQuestions: "pane"` session is not reachable through Remote Control.
+- **Why the board has no implement action.** The board's `I` action already runs `cenci run implement {number}`, so with `remoteControl.implement` on it requests Remote Control with no new binding. Like `R`, it is a plain shell action with no terminal of its own, so its result lines are discarded: run the command in a terminal to see `reopen:`. The session still appears by name in the Claude app.
+
+No session link, QR code or login material is printed or stored by an implement launch either.
 
 ## When the issue is written
 

@@ -1,6 +1,7 @@
 package run
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -47,9 +48,11 @@ func TestRunUnattendedPinsAttendedZero(t *testing.T) {
 }
 
 // TestRunAttendedPinIsUnattendedOnly pins the negative: the interactive
-// `cenci run` path without `--unattended` leaves CENCI_ATTENDED entirely unset, preserving the absent
-// third state a host run must keep for #1088's resolution order (absent means
-// "no launcher resolved this; read the host config").
+// `cenci run` path without `--unattended` and without Remote Control leaves
+// CENCI_ATTENDED entirely unset, preserving the absent third state a host run must
+// keep for #1088's resolution order (absent means "no launcher resolved this; read
+// the host config"). The one launch that pins CENCI_ATTENDED=1 is a Remote Control
+// implement launch (#1704, tested below).
 func TestRunAttendedPinIsUnattendedOnly(t *testing.T) {
 	opts := noConfigOpts(t)
 	opts.Workflow, opts.Ticket = "implement", "40"
@@ -163,5 +166,155 @@ func TestRunStopQuestionsPaneAppearsInDryRun(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "CENCI_ATTENDED=0 CENCI_STOP_QUESTIONS=pane ") {
 		t.Errorf("dry-run output does not preview CENCI_STOP_QUESTIONS=pane next to CENCI_ATTENDED=0; got:\n%s", out.String())
+	}
+}
+
+// -- ticket #1704: a Remote Control implement launch pins CENCI_ATTENDED=1 --------
+//
+// The phone and the terminal share one attended conversation, so planning asks in
+// the session and stops for plan review. Only that launch carries the pin: refine
+// questions follow refinement.autonomy, and an implement launch without Remote
+// Control leaves the variable unset.
+
+// launchCommand returns the one shell command a run handed tmux (dry run: the
+// printed `command:` line without its newline).
+func launchCommand(t *testing.T, w *rcWorld, dryRun bool) string {
+	t.Helper()
+	if dryRun {
+		line := dryRunLine(w.out.String(), "command: ")
+		if line == "" {
+			t.Fatalf("dry-run output = %q, want a command: line", w.out.String())
+		}
+		return strings.TrimPrefix(line, "command: ")
+	}
+	if len(w.ctrl.windows) != 1 {
+		t.Fatalf("windows = %+v, want one launch", w.ctrl.windows)
+	}
+	return w.ctrl.windows[0].cmd
+}
+
+// P13: the tmux prefix sits on the agent argv, after the cd and the launch-ID
+// assignment, exactly once, in a real launch and in the dry run.
+func TestRunRemoteControlImplementPinsAttendedOnceAfterCdAndLaunchID(t *testing.T) {
+	for _, mode := range runModes() {
+		t.Run(mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			if _, err := w.run(func(o *Opts) { o.Workflow, o.DryRun = "implement", mode.dryRun }); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			cmd := launchCommand(t, w, mode.dryRun)
+			if n := strings.Count(cmd, "CENCI_ATTENDED"); n != 1 {
+				t.Errorf("command = %q holds %d CENCI_ATTENDED, want exactly one", cmd, n)
+			}
+			want := "cd " + shellQuote(w.dir) + " && CENCI_ATTENDED=1 cenci open -- "
+			if !mode.dryRun {
+				want = "cd " + shellQuote(w.dir) + " && CENCI_RUN_LAUNCH_ID=" + rcLaunchID1 + " CENCI_ATTENDED=1 cenci open -- "
+			}
+			if !strings.HasPrefix(cmd, want) {
+				t.Errorf("command = %q, want prefix %q", cmd, want)
+			}
+		})
+	}
+}
+
+// P13: refine with Remote Control, and implement without it, carry no
+// CENCI_ATTENDED, whether the request was a flag, the config, or none.
+func TestRunAttendedPinIsOnlyForRemoteControlImplement(t *testing.T) {
+	const bothKeys = `{"remoteControl":{"refine":true,"implement":true}}`
+	for _, tc := range []struct {
+		name  string
+		build func(w *rcWorld) func(*Opts)
+	}{
+		{"refine with --remote-control", func(*rcWorld) func(*Opts) { return nil }},
+		{"refine with the config key", func(w *rcWorld) func(*Opts) { return w.cenciRun(bothKeys, nil) }},
+		{"implement without Remote Control", func(*rcWorld) func(*Opts) {
+			return func(o *Opts) { o.Workflow, o.RemoteControl = "implement", false }
+		}},
+		{"implement with --no-remote-control and the key on", func(w *rcWorld) func(*Opts) {
+			return w.cenciRun(bothKeys, func(o *Opts) { o.Workflow, o.NoRemoteControl = "implement", true })
+		}},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				w := newRCWorld(t)
+				build := tc.build(w)
+
+				if _, err := w.run(func(o *Opts) {
+					if build != nil {
+						build(o)
+					}
+					o.DryRun = mode.dryRun
+				}); err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+
+				if cmd := launchCommand(t, w, mode.dryRun); strings.Contains(cmd, "CENCI_ATTENDED") {
+					t.Errorf("command = %q, want CENCI_ATTENDED left unset", cmd)
+				}
+			})
+		}
+	}
+}
+
+// P12/P32: `cenci run implement --unattended` with the key on is the plain
+// unattended launch: one off line, CENCI_ATTENDED=0 and never the Remote Control pin.
+func TestRunUnattendedImplementWithTheKeyOnKeepsAttendedZero(t *testing.T) {
+	for _, mode := range runModes() {
+		t.Run(mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			if _, err := w.run(w.cenciRun(`{"remoteControl":{"implement":true}}`, func(o *Opts) {
+				o.Workflow, o.Unattended, o.DryRun = "implement", true, mode.dryRun
+			})); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+
+			cmd := launchCommand(t, w, mode.dryRun)
+			if want := "cd " + shellQuote(w.dir) + " && CENCI_ATTENDED=0 cenci open -- "; !strings.HasPrefix(cmd, want) {
+				t.Errorf("command = %q, want prefix %q", cmd, want)
+			}
+			if strings.Contains(cmd, "CENCI_ATTENDED=1") {
+				t.Errorf("command = %q, want no Remote Control pin on an unattended launch", cmd)
+			}
+			requireOneOffLine(t, w, "not supported with --unattended")
+		})
+	}
+}
+
+// P13 on Herdr Core: the launcher script's attended pin is `1` for a Remote Control
+// implement launch, empty for a Remote Control refine launch and for an implement
+// launch without Remote Control, and `0` for an unattended one.
+func TestRunHerdrAttendedPinIsOnlyForRemoteControlImplement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		set     func(*Opts)
+		wantPin string
+	}{
+		{"implement with Remote Control", func(o *Opts) { o.Workflow = "implement" }, "1"},
+		{"refine with Remote Control", nil, ""},
+		{"implement without Remote Control", func(o *Opts) { o.Workflow, o.RemoteControl = "implement", false }, ""},
+		{"unattended implement", func(o *Opts) { o.Workflow, o.RemoteControl, o.Unattended = "implement", false, true }, "0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+
+			if _, err := h.run(tc.set); err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+
+			calls := h.calls()
+			if len(calls) != 1 {
+				t.Fatalf("herdr-core calls = %v, want one run", calls)
+			}
+			at := slices.Index(calls[0], "cenci-run")
+			if at < 0 || len(calls[0]) < at+3 {
+				t.Fatalf("argv = %v, want the cenci-run launcher script", calls[0])
+			}
+			if got := calls[0][at+1]; got != tc.wantPin {
+				t.Errorf("attended pin = %q, want %q", got, tc.wantPin)
+			}
+		})
 	}
 }

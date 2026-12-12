@@ -91,15 +91,16 @@ func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
 // classifyReserved judges a run that recorded no pane or address yet (P18). A
 // live reserver is still launching. A dead one (pid gone, or its /proc start
 // time changed) may have spawned the window or terminal before it died, so it
-// is released only when nothing named <n>-refine exists.
+// is released only when nothing named <n>-<workflow> exists (the record's own
+// Name: <n>-refine or <n>-implement).
 func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string) {
 	if !capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
 		return Starting, "the reserving launcher is still running"
 	}
 	if rec.Backend == BackendHerdr {
 		// The name probe can prove a terminal absent only if the launch names
-		// it: the (2/2) child must start Herdr terminals with --name <n>-refine
-		// (not only --label cenci=<n>-refine) before it calls Reserve, or a
+		// it: the launch must start Herdr terminals with --name <n>-<workflow>
+		// (not only --label cenci=<n>-<workflow>) before it calls Reserve, or a
 		// reserver that dies between spawn and Confirm is wrongly released.
 		if s.seams.Herdr(ctx, rec.Name) != herdr.Absent {
 			return Unknown, "the reserving launcher died and a Herdr terminal of this run may exist"

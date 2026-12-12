@@ -803,7 +803,15 @@ func TestRunRemoteControlRejectsUnsupportedCombinations(t *testing.T) {
 		{"sandbox false in config", `"sandbox": false`, with("--config", writeRunConfig(t, `{"sandbox":false}`)), nil},
 		{"--agent codex", "codex", with("--agent", "codex"), nil},
 		{"defaultAgent codex", "codex", with("--config", writeRunConfig(t, `{"defaultAgent":"codex"}`)), nil},
-		{"workflow implement", "implement", []string{"implement", "42", "--remote-control", "--session", "work"}, nil},
+		{"workflow review", "review", []string{"review", "42", "--remote-control", "--session", "work"}, nil},
+		// P12/P32: the implement form has refine's refusals; --unattended exits 2.
+		{"implement unattended", "--unattended", []string{"implement", "42", "--remote-control", "--session", "work", "--unattended"}, nil},
+		{"implement --no-sandbox", "--no-sandbox", []string{"implement", "42", "--remote-control", "--session", "work", "--no-sandbox"}, nil},
+		{"implement --agent codex", "codex", []string{"implement", "42", "--remote-control", "--session", "work", "--agent", "codex"}, nil},
+		{"implement non-numeric ticket", "ticket", []string{"implement", "fix-login", "--remote-control", "--session", "work"}, nil},
+		{"implement file overrides implement args", "agents.claude.workflows.implement",
+			[]string{"implement", "42", "--remote-control", "--session", "work", "--config", writeRunConfig(t, `{"agents":{"claude":{"workflows":{"implement":{"args":["--","/mine {ticket}"]}}}}}`)}, nil},
+		{"implement inherited CENCI_ATTENDED=0", "CENCI_ATTENDED", []string{"implement", "42", "--remote-control", "--session", "work"}, []string{"CENCI_ATTENDED=0"}},
 		{"no ticket", "ticket", []string{"refine", "--remote-control", "--session", "work"}, nil},
 		{"non-numeric ticket", "ticket", []string{"refine", "fix-login", "--remote-control", "--session", "work"}, nil},
 		{"file overrides refine args", "agents.claude.workflows.refine",
@@ -1038,13 +1046,16 @@ type refineWorld struct {
 	tmuxLog, coreLog, ghLog string
 	cenciBin                string // the fake `cenci` a Herdr launch resolves
 	containers              []string
+	// workflow is the workflow the world's helpers launch: refine, or implement
+	// (#1704). The helpers' names say refine for history.
+	workflow string
 }
 
 func newRefineWorld(t *testing.T, backend string) *refineWorld {
 	t.Helper()
 	root := t.TempDir()
 	w := &refineWorld{
-		t: t, backend: backend,
+		t: t, backend: backend, workflow: "refine",
 		binDir: filepath.Join(root, "bin"), ctlDir: filepath.Join(root, "ctl"), fakeDir: filepath.Join(root, "fake"),
 		stateHome: filepath.Join(root, "state"),
 		tmuxLog:   filepath.Join(root, "tmux.log"), coreLog: filepath.Join(root, "core.log"), ghLog: filepath.Join(root, "gh.log"),
@@ -1145,10 +1156,11 @@ func execCenci(t *testing.T, env []string, args ...string) cenciRun {
 	return res
 }
 
-// refineArgs is `cenci run refine <issue> --remote-control --dir <repo>` aimed at
-// the world's backend, plus extra flags.
+// refineArgs is `cenci run <workflow> <issue> --remote-control --dir <repo>` (refine
+// unless the world launches implement) aimed at the world's backend, plus extra
+// flags.
 func (w *refineWorld) refineArgs(repo, issue string, extra ...string) []string {
-	args := []string{"run", "refine", issue, "--remote-control", "--dir", repo}
+	args := []string{"run", w.workflow, issue, "--remote-control", "--dir", repo}
 	if w.backend == "herdr" {
 		args = append(args, "--backend", "herdr")
 	} else {
@@ -1411,9 +1423,9 @@ func (w *refineWorld) wantReopen(res refineResult) string {
 // pendingTerminal is the handle a call knows before the terminal has an id.
 func (w *refineWorld) pendingTerminal(issue string) refineTerminal {
 	if w.backend == "herdr" {
-		return refineTerminal{Backend: "herdr", Name: issue + "-refine"}
+		return refineTerminal{Backend: "herdr", Name: issue + "-" + w.workflow}
 	}
-	return refineTerminal{Backend: "tmux", Name: issue + "-refine", Socket: refineSocket, Session: refineSession}
+	return refineTerminal{Backend: "tmux", Name: issue + "-" + w.workflow, Socket: refineSocket, Session: refineSession}
 }
 
 func (w *refineWorld) terminalDir(res refineResult) string {
@@ -2609,4 +2621,393 @@ func TestRunWithoutRemoteControlIsNotBlockedByARecord(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(fresh.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("a plain run created refine-run state: %v", err)
 	}
+}
+
+// --- #1704: Remote Control on an attended `cenci run implement <n>` ---
+
+const (
+	implementNote       = `remote-control: requested as "acme/widgets #42 implement" (not a confirmed mobile connection)`
+	implementSessionArg = "--remote-control=acme/widgets #42 implement"
+	implementSession    = "acme/widgets #42 implement"
+	hostImplementKeyOn  = `{"remoteControl":{"implement":true}}`
+	hostImplementKeyOff = `{"remoteControl":{"implement":false}}`
+)
+
+// newImplementWorld is a refineWorld whose helpers launch `cenci run implement`.
+func newImplementWorld(t *testing.T, backend string) *refineWorld {
+	t.Helper()
+	w := newRefineWorld(t, backend)
+	w.workflow = "implement"
+	return w
+}
+
+// attendedPin is the CENCI_ATTENDED value the one launch call hands the agent: on
+// tmux the `CENCI_ATTENDED=<v>` assignment in the window command ("" when there is
+// none), on Herdr the launcher script's first positional after cenci-run.
+func (w *refineWorld) attendedPin() string {
+	w.t.Helper()
+	argv := strings.Split(w.launchedArgv(), "\x00")
+	if w.backend == "herdr" {
+		at := slices.Index(argv, "cenci-run")
+		if at < 0 || len(argv) < at+2 {
+			w.t.Fatalf("Herdr launch argv = %q, want the cenci-run launcher script", argv)
+		}
+		return argv[at+1]
+	}
+	cmd := argv[len(argv)-1]
+	if n := strings.Count(cmd, "CENCI_ATTENDED"); n > 1 {
+		w.t.Fatalf("window command = %q holds %d CENCI_ATTENDED, want at most one", cmd, n)
+	}
+	_, rest, ok := strings.Cut(cmd, "CENCI_ATTENDED=")
+	if !ok {
+		return ""
+	}
+	pin, _, _ := strings.Cut(rest, " ")
+	return pin
+}
+
+// requireAttendedPin pins P13 on the world's backend.
+func (w *refineWorld) requireAttendedPin(want string) {
+	w.t.Helper()
+	if got := w.attendedPin(); got != want {
+		w.t.Errorf("CENCI_ATTENDED pin = %q, want %q", got, want)
+	}
+}
+
+// AC1: the dry run prints the implement launch: the named element before the
+// prompt, the attended pin as a command prefix, the session name in the requested
+// line, the flag as the source, and no URL.
+func TestRunRemoteControlImplementDryRunPrintsNamedLaunch(t *testing.T) {
+	isolateRemoteControlDryRun(t)
+	repo := remoteControlRepo(t, "repo", remoteControlOrigin)
+	noCfg := filepath.Join(t.TempDir(), "none.json")
+
+	stdout, stderr, code := runDryRun(t, "implement", "42", "--remote-control", "--session", "demo", "--dir", repo, "--config", noCfg)
+
+	if code != 0 || stderr != "" {
+		t.Fatalf("dry-run = %d, stderr %q, stdout:\n%s", code, stderr, stdout)
+	}
+	line := exectest.DryRunCommand(t, stdout)
+	wantLine := "cd " + repo + " && CENCI_ATTENDED=1 cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'"
+	if line != wantLine {
+		t.Errorf("command = %q, want %q", line, wantLine)
+	}
+	lines := strings.Split(stdout, "\n")
+	if !slices.Contains(lines, "window:  42-implement") || !slices.Contains(lines, implementNote) || !slices.Contains(lines, "remote-control source: flag") {
+		t.Errorf("stdout lacks the 42-implement window, the requested line or the flag source:\n%s", stdout)
+	}
+	if strings.Contains(stdout+stderr, "http") {
+		t.Errorf("output leaks a URL:\n%s%s", stdout, stderr)
+	}
+	// Element boundaries: the name and the prompt are one argument each.
+	want := []string{"cenci", "open", "--", implementSessionArg, "/cenci:implement 42"}
+	if got := exectest.ShellArgv(t, line, "cenci"); !slices.Equal(got, want) {
+		t.Errorf("argv = %q, want %q", got, want)
+	}
+}
+
+// AC2: exactly one new-window named 42-implement runs the sandbox argv after a
+// quoted cd, the launch ID and the CENCI_ATTENDED=1 prefix, in that order, with
+// the requested note on stderr only.
+func TestRunRemoteControlImplementSpawnsOneNamedWindowAndPinsAttended(t *testing.T) {
+	w := newImplementWorld(t, "tmux")
+	repo := w.repo("my repo", "acme/widgets")
+
+	res := w.refine(repo, "42")
+
+	if res.code != 0 {
+		t.Fatalf("exit = %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	newWindows := w.newWindowCalls()
+	if len(newWindows) != 1 {
+		t.Fatalf("new-window calls = %q, want exactly one", newWindows)
+	}
+	wantHead := []string{"new-window", "-d", "-P", "-F", "#{window_id} #{pane_id}", "-t", "=work:", "-n", "42-implement"}
+	call := newWindows[0]
+	if len(call) != len(wantHead)+1 || !slices.Equal(call[:len(wantHead)], wantHead) {
+		t.Fatalf("new-window call = %q, want %q then the command", call, wantHead)
+	}
+	wantCmd := regexp.MustCompile("^" + regexp.QuoteMeta("cd '"+repo+"' && CENCI_RUN_LAUNCH_ID=") + "([0-9a-f]{32})" +
+		regexp.QuoteMeta(" CENCI_ATTENDED=1 cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'") + "$")
+	m := wantCmd.FindStringSubmatch(call[len(wantHead)])
+	if m == nil {
+		t.Fatalf("new-window command = %q, want the quoted cd, the launch-ID assignment, the attended pin, then the sandbox argv", call[len(wantHead)])
+	}
+	if !strings.Contains(w.recordsText(), m[1]) {
+		t.Errorf("the launch ID %s the window carries is not in the run record", m[1])
+	}
+	if res.stdout != "" || res.stderr != implementNote+"\n" {
+		t.Errorf("stdout = %q, stderr = %q, want nothing and the requested note %q", res.stdout, res.stderr, implementNote)
+	}
+}
+
+// P11, P13, P18: a first call launches, reports the implement run in the fixed
+// shape, forwards the attended pin and keeps one record.
+func scenarioImplementLaunchReportsTheRun(t *testing.T, backend string) {
+	w := newImplementWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+
+	res, run := w.refineJSON(repo, "42")
+
+	requireRefine(t, res, run, "launched", 0)
+	if res.Previous != "none" || res.Runner != "implement" || res.Repo != "acme/widgets" || res.Issue != 42 ||
+		res.Workflow != "implement" || res.SessionName != implementSession {
+		t.Errorf("identity = %+v", res)
+	}
+	if res.RequestedBy != "flag" {
+		t.Errorf("requestedBy = %q, want flag for a --remote-control launch", res.RequestedBy)
+	}
+	if res.Reopen == nil || *res.Reopen != w.wantReopen(res) {
+		t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(res))
+	}
+	if res.Terminal.Backend != backend || res.Terminal.Name != "42-implement" {
+		t.Errorf("terminal = %+v, want backend %s named 42-implement", res.Terminal, backend)
+	}
+	w.requireHandleCarriesLaunchID(res)
+	if run.stderr != implementNote+"\n" {
+		t.Errorf("stderr = %q, want only the requested note", run.stderr)
+	}
+	if argv := w.launchedArgv(); !strings.Contains(argv, implementSessionArg) {
+		t.Errorf("launch argv = %q, want it to carry %q", argv, implementSessionArg)
+	}
+	w.requireAttendedPin("1")
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want 1", n)
+	}
+	if n := len(w.records()); n != 1 {
+		t.Errorf("records = %d, want 1", n)
+	}
+}
+
+// P14: a repeat call while the implement run is active or still starting launches
+// nothing and returns the run's name, handle and reopen line, in both forms.
+func scenarioImplementRepeatReopens(t *testing.T, backend string) {
+	states := []string{"active"}
+	if backend == "tmux" {
+		states = append(states, "starting") // a Herdr address with no process is unknown, not starting
+	}
+	for _, state := range states {
+		t.Run(state, func(t *testing.T) {
+			w := newImplementWorld(t, backend)
+			repo := w.repo("widgets", "acme/widgets")
+			if state == "starting" {
+				w.ctl("delay-agent")
+			}
+			first := w.launchRefine(repo, "42")
+			calls := len(w.backendCalls())
+
+			res, run := w.refineJSON(repo, "42")
+
+			requireRefine(t, res, run, state, 0)
+			if res.Previous != "none" || res.Runner != "implement" || res.Workflow != "implement" || res.SessionName != implementSession ||
+				res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+				t.Errorf("repeat = %+v, want the first run's name, handle and launch ID %+v", res, first)
+			}
+			if res.Reopen == nil || *res.Reopen != w.wantReopen(first) {
+				t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(first))
+			}
+
+			human := w.refine(repo, "42")
+
+			want := state + ": " + implementSession + "\nreopen: " + w.wantReopen(first) + "\n"
+			if human.code != 0 || human.stdout != want || human.stderr != "" {
+				t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr empty", human.code, human.stdout, human.stderr, want)
+			}
+			if n := w.launches(); n != 1 {
+				t.Errorf("launches = %d after the repeat calls, want still 1", n)
+			}
+			w.requireReadOnlySince(calls)
+		})
+	}
+}
+
+// P14: a refine run and an implement run of one ticket both launch, write two
+// record files, and each repeat call reports its own run and never the other.
+func scenarioRefineAndImplementAreSeparateRuns(t *testing.T, backend string) {
+	w := newRefineWorld(t, backend)
+	repo := w.repo("widgets", "acme/widgets")
+	refineRun := w.launchRefine(repo, "42")
+	w.workflow = "implement"
+
+	implementRun := w.launchRefine(repo, "42")
+
+	if implementRun.SessionName != implementSession || refineRun.SessionName != "acme/widgets #42" ||
+		implementRun.Terminal.Name != "42-implement" || refineRun.Terminal.Name != "42-refine" ||
+		implementRun.LaunchID == refineRun.LaunchID {
+		t.Errorf("implement run = %+v, refine run = %+v, want different session names, terminal names and launch IDs", implementRun, refineRun)
+	}
+	if n := w.launches(); n != 2 {
+		t.Errorf("launches = %d, want one per workflow", n)
+	}
+	if n := len(w.records()); n != 2 {
+		t.Errorf("records = %d, want one file per workflow", n)
+	}
+
+	for _, tc := range []struct {
+		workflow string
+		want     refineResult
+	}{{"refine", refineRun}, {"implement", implementRun}} {
+		w.workflow = tc.workflow
+		res, run := w.refineJSON(repo, "42")
+		requireRefine(t, res, run, "active", 0)
+		if res.Runner != tc.workflow || res.Workflow != tc.workflow || res.SessionName != tc.want.SessionName ||
+			res.Terminal != tc.want.Terminal || res.LaunchID != tc.want.LaunchID {
+			t.Errorf("repeat %s = %+v, want that workflow's own run %+v", tc.workflow, res, tc.want)
+		}
+	}
+	if n := w.launches(); n != 2 {
+		t.Errorf("launches = %d after the repeat calls, want still 2", n)
+	}
+}
+
+// P15: remoteControl.implement requests Remote Control for a flag-free implement
+// run, with the pin; the refine key alone requests nothing for implement.
+func scenarioImplementConfigRequest(t *testing.T, backend string) {
+	t.Run("human", func(t *testing.T) {
+		w := newImplementWorld(t, backend)
+		boardActionConfig(t, w, hostImplementKeyOn)
+		repo := w.repo("widgets", "acme/widgets")
+
+		res := w.byConfig(repo, "42")
+
+		if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != implementNote+"\n" {
+			t.Fatalf("launch = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr %q", res.code, res.stdout, res.stderr, w.launchStdout(), implementNote+"\n")
+		}
+		if argv := w.launchedArgv(); !strings.Contains(argv, implementSessionArg) {
+			t.Errorf("launch argv = %q, want it to carry %q", argv, implementSessionArg)
+		}
+		w.requireAttendedPin("1")
+		if n := len(w.records()); n != 1 {
+			t.Errorf("records = %d, want 1 reserved run", n)
+		}
+	})
+	t.Run("json", func(t *testing.T) {
+		w := newImplementWorld(t, backend)
+		boardActionConfig(t, w, hostImplementKeyOn)
+		repo := w.repo("widgets", "acme/widgets")
+
+		res, run := w.byConfigJSON(repo, "42")
+
+		requireRefine(t, res, run, "launched", 0)
+		if res.RequestedBy != "config" || res.Runner != "implement" || res.Workflow != "implement" {
+			t.Errorf("result = %+v, want a config-requested implement run", res)
+		}
+		w.requireHandleCarriesLaunchID(res)
+		w.requireAttendedPin("1")
+	})
+	t.Run("the refine key alone requests nothing", func(t *testing.T) {
+		w := newImplementWorld(t, backend)
+		boardActionConfig(t, w, hostKeyOn)
+		repo := w.repo("widgets", "acme/widgets")
+
+		res := w.byConfig(repo, "42")
+
+		if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != "" {
+			t.Fatalf("launch = exit %d, stdout %q, stderr %q; want a plain launch with no stderr", res.code, res.stdout, res.stderr)
+		}
+		if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
+			t.Errorf("launch argv = %q, want no Remote Control element", argv)
+		}
+		w.requireAttendedPin("")
+		w.requireNoRecords()
+	})
+}
+
+// P12/P15: an implement config request the launch cannot honor still launches with
+// one off line, no record and no Remote Control pin (an --unattended launch keeps
+// its CENCI_ATTENDED=0), and the template refusal names the implement template.
+func scenarioImplementConfigIneligibleRunsWithoutIt(t *testing.T, backend string) {
+	overridden := `{"remoteControl":{"implement":true},"agents":{"claude":{"workflows":{"implement":{"args":["--","/mine {ticket}"],"sandboxArgs":["--","/mine {ticket}"]}}}}}`
+	for _, tc := range []struct {
+		name, config string
+		args         []string
+		reason       string
+		wantPin      string
+	}{
+		{"unattended", hostImplementKeyOn, []string{"--unattended"}, "not supported with --unattended", "0"},
+		{"implement template override", overridden, nil,
+			"not supported with a config file that overrides agents.claude.workflows.implement or agents.claude.sandboxCommand", ""},
+		{"agent codex", hostImplementKeyOn, []string{"--agent", "codex"}, `not supported with agent "codex" (Claude only)`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newImplementWorld(t, backend)
+			boardActionConfig(t, w, tc.config)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := w.byConfig(repo, "42", tc.args...)
+
+			wantStderr := "remote-control: off: " + tc.reason + "\n"
+			if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != wantStderr {
+				t.Fatalf("launch = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr %q", res.code, res.stdout, res.stderr, w.launchStdout(), wantStderr)
+			}
+			if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
+				t.Errorf("launch argv = %q, want no Remote Control element", argv)
+			}
+			w.requireAttendedPin(tc.wantPin)
+			w.requireNoRecords()
+		})
+	}
+}
+
+// P15: --no-remote-control launches an implement run plain and prints nothing,
+// whether the key is on or off, with no pin and no record.
+func scenarioImplementNoRemoteControlLaunchesPlain(t *testing.T, backend string) {
+	for _, tc := range []struct{ name, config string }{
+		{"key on", hostImplementKeyOn},
+		{"key off", hostImplementKeyOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newImplementWorld(t, backend)
+			boardActionConfig(t, w, tc.config)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := w.byConfig(repo, "42", "--no-remote-control")
+
+			if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != "" {
+				t.Fatalf("launch = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, no stderr", res.code, res.stdout, res.stderr, w.launchStdout())
+			}
+			if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
+				t.Errorf("launch argv = %q, want no Remote Control element", argv)
+			}
+			w.requireAttendedPin("")
+			w.requireNoRecords()
+		})
+	}
+}
+
+func TestRunRemoteControlImplementLaunchReportsTheRun(t *testing.T) {
+	scenarioImplementLaunchReportsTheRun(t, "tmux")
+}
+func TestRunRemoteControlImplementRepeatReopens(t *testing.T) {
+	scenarioImplementRepeatReopens(t, "tmux")
+}
+func TestRunRemoteControlRefineAndImplementAreSeparateRuns(t *testing.T) {
+	scenarioRefineAndImplementAreSeparateRuns(t, "tmux")
+}
+func TestRunConfigRemoteControlRequestsItForImplement(t *testing.T) {
+	scenarioImplementConfigRequest(t, "tmux")
+}
+func TestRunConfigRemoteControlIneligibleImplementRunsWithoutIt(t *testing.T) {
+	scenarioImplementConfigIneligibleRunsWithoutIt(t, "tmux")
+}
+func TestRunNoRemoteControlLaunchesImplementPlain(t *testing.T) {
+	scenarioImplementNoRemoteControlLaunchesPlain(t, "tmux")
+}
+
+// P16: a plain `cenci run implement` (no flag, no key) is not a Remote Control
+// run: no pin, no launch ID, no record, no result lines.
+func TestRunImplementWithoutRemoteControlLaunchesPlain(t *testing.T) {
+	w := newImplementWorld(t, "tmux")
+	repo := w.repo("widgets", "acme/widgets")
+
+	res := execCenci(t, w.env, "run", "implement", "42", "--session", refineSession, "--dir", repo)
+
+	if res.code != 0 || res.stdout != "" || res.stderr != "" {
+		t.Fatalf("plain run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	want := []string{"new-window", "-d", "-t", "=work:", "-n", "42-implement", "cd " + repo + " && cenci open -- '/cenci:implement 42'"}
+	if windows := w.newWindowCalls(); len(windows) != 1 || !slices.Equal(windows[0], want) {
+		t.Errorf("new-window calls = %q, want exactly %q", windows, want)
+	}
+	w.requireNoRecords()
 }

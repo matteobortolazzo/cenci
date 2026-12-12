@@ -15,11 +15,11 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
-// refinePlacement resolves the sandbox container and container runtime a refine
-// run of the repository at dir will live in: the container `cenci open` names
-// for that checkout and the runtime a flag-free `cenci open` would use there. It
-// is injected into internal/run, which cannot import the launcher (an import
-// cycle), and runs before anything is reserved.
+// refinePlacement resolves the sandbox container and container runtime a refine or
+// implement Remote Control run (#1704) of the repository at dir will live in: the
+// container `cenci open` names for that checkout and the runtime a flag-free
+// `cenci open` would use there. It is injected into internal/run, which cannot
+// import the launcher (an import cycle), and runs before anything is reserved.
 func refinePlacement(dir string) (container, runtime string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -49,10 +49,10 @@ func runRun(args []string) {
 	configPath := fs.String("config", "", "path to config.json (default: $XDG_CONFIG_HOME/cenci/config.json)")
 	dryRun := fs.Bool("dry-run", false, "print the resolved target and command without spawning")
 	unattended := fs.Bool("unattended", false, "pin CENCI_ATTENDED=0 on the launched agent command (cenci babysit sets it)")
-	remoteControl := fs.Bool("remote-control", false, "refine only: name the sandboxed Claude session <owner>/<repo> #<number> so the Claude app can list it (Claude, sandbox, attended, built-in template); refused when the launch cannot honor it")
-	noRemoteControl := fs.Bool("no-remote-control", false, `refine only: do not request Remote Control, even when "remoteControl": {"refine": true} is set in the run config`)
+	remoteControl := fs.Bool("remote-control", false, "refine and implement only: name the sandboxed Claude session <owner>/<repo> #<number> (<owner>/<repo> #<number> implement for implement, which also pins CENCI_ATTENDED=1) so the Claude app can list it (Claude, sandbox, attended, built-in template); refused when the launch cannot honor it")
+	noRemoteControl := fs.Bool("no-remote-control", false, `refine and implement only: do not request Remote Control, even when "remoteControl": {"refine": true} (for refine) or "remoteControl": {"implement": true} (for implement) is set in the run config`)
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket)")
-	jsonOut := fs.Bool("json", false, `refine only, with Remote Control requested by --remote-control or "remoteControl": {"refine": true}: print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, ...) on stdout; exit 1 when the state is unknown`)
+	jsonOut := fs.Bool("json", false, `refine and implement only, with Remote Control requested by --remote-control or by "remoteControl": {"refine": true} / "remoteControl": {"implement": true}: print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, ...) on stdout; exit 1 when the state is unknown`)
 
 	// The stdlib flag parser stops at the first positional, but the documented
 	// form is `run <workflow> [ticket] [flags]`. Peel leading positionals, parse

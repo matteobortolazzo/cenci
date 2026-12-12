@@ -52,18 +52,20 @@ var (
 	// localAddress is the address shape `herdr-core run` prints, the same check
 	// internal/run applies to a launch receipt.
 	localAddress = regexp.MustCompile(`^t[0-9a-z]+$`)
-	// refineName is the terminal name `cenci run` gives a refine run: <issue>-refine.
-	refineName = regexp.MustCompile(`^[0-9]+-refine$`)
+	// runName is the terminal name `cenci run` gives a Remote Control run:
+	// <issue>-<workflow>, for the two workflows in internal/refinerun's closed
+	// set (refine and implement).
+	runName = regexp.MustCompile(`^[0-9]+-(refine|implement)$`)
 )
 
 // ValidAddress reports whether s is a Herdr Core terminal address.
 func ValidAddress(s string) bool { return localAddress.MatchString(s) }
 
-// ValidTarget reports whether target is a Herdr address or a <digits>-refine
-// terminal name. Both shapes start with a letter or digit, so a validated target
-// can never be read as a flag.
+// ValidTarget reports whether target is a Herdr address or a <digits>-refine or
+// <digits>-implement terminal name. Both shapes start with a letter or digit, so
+// a validated target can never be read as a flag.
 func ValidTarget(target string) bool {
-	return ValidAddress(target) || refineName.MatchString(target)
+	return ValidAddress(target) || runName.MatchString(target)
 }
 
 // Probe runs `herdr-core get <target> --json` under ProbeTimeout.

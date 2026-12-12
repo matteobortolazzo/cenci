@@ -101,6 +101,40 @@ printf '{"address":"t43","state":"live"}\n'
 	}
 }
 
+// requireOneHerdrRunCall asserts the world's Herdr Core saw exactly one `run --bg`
+// call that names the terminal (--name and --label) with one --cwd argument, passes
+// the wanted attended pin, an empty host profile and the 32-hex launch ID the
+// record keeps (carried by the printed address t1), and returns the argv the
+// launcher script execs.
+func requireOneHerdrRunCall(t *testing.T, w *refineWorld, repo, terminal, wantPin string) []string {
+	t.Helper()
+	calls := w.backendCalls()
+	if len(calls) != 1 {
+		t.Fatalf("Herdr calls = %q, want exactly one run --bg", calls)
+	}
+	args := calls[0]
+	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=" + terminal, "--name", terminal, "--"}
+	if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("Herdr argv = %q, want prefix %q (one --cwd argument)", args, wantPrefix)
+	}
+	// After /bin/sh -c <script> cenci-run: the pin, the host profile, the launch ID, then argv.
+	at := slices.Index(args, "cenci-run")
+	if at < 0 || len(args) < at+5 {
+		t.Fatalf("Herdr argv = %q, want the cenci-run launcher script", args)
+	}
+	pin, profile, launchID, launched := args[at+1], args[at+2], args[at+3], args[at+4:]
+	if pin != wantPin || profile != "" {
+		t.Errorf("attended pin %q and profile %q, want pin %q and an empty profile", pin, profile, wantPin)
+	}
+	if !launchIDPattern.MatchString(launchID) || !strings.Contains(w.recordsText(), launchID) {
+		t.Errorf("launch ID positional %q, want the 32-hex ID the record keeps", launchID)
+	}
+	if got := w.carriers(launchID); len(got) != 1 || got[0].address != "t1" {
+		t.Errorf("terminals carrying the launch ID = %v, want the printed address t1", got)
+	}
+	return launched
+}
+
 // #1645 AC3: a --remote-control Herdr launch makes exactly one `run --bg` call
 // whose trailing argv is the tmux path's agent argv, passes an empty attended
 // pin, prints only the terminal address on stdout and the requested note on
@@ -123,30 +157,7 @@ func TestRunHerdrRemoteControlLaunch(t *testing.T) {
 	if res.stderr != remoteControlNote+"\n" {
 		t.Errorf("stderr = %q, want the requested note", res.stderr)
 	}
-	calls := w.backendCalls()
-	if len(calls) != 1 {
-		t.Fatalf("Herdr calls = %q, want exactly one run --bg", calls)
-	}
-	args := calls[0]
-	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=42-refine", "--name", "42-refine", "--"}
-	if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
-		t.Fatalf("Herdr argv = %q, want prefix %q (one --cwd argument)", args, wantPrefix)
-	}
-	// After /bin/sh -c <script> cenci-run: the pin, the host profile, the launch ID, then argv.
-	at := slices.Index(args, "cenci-run")
-	if at < 0 || len(args) < at+5 {
-		t.Fatalf("Herdr argv = %q, want the cenci-run launcher script", args)
-	}
-	pin, profile, launchID, launched := args[at+1], args[at+2], args[at+3], args[at+4:]
-	if pin != "" || profile != "" {
-		t.Errorf("attended pin %q and profile %q, want both empty", pin, profile)
-	}
-	if !launchIDPattern.MatchString(launchID) || !strings.Contains(w.recordsText(), launchID) {
-		t.Errorf("launch ID positional %q, want the 32-hex ID the record keeps", launchID)
-	}
-	if got := w.carriers(launchID); len(got) != 1 || got[0].address != "t1" {
-		t.Errorf("terminals carrying the launch ID = %v, want the printed address t1", got)
-	}
+	launched := requireOneHerdrRunCall(t, w, repo, "42-refine", "")
 	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
 	if launched[0] != w.cenciBin || !slices.Equal(launched[1:], tmuxArgv[1:]) {
 		t.Errorf("launched argv = %q, want %q with the executable %q", launched, tmuxArgv, w.cenciBin)
@@ -347,6 +358,77 @@ func TestRunHerdrNoRemoteControlLaunchesPlain(t *testing.T) {
 }
 func TestRunHerdrConfigRemoteControlRepeatReopens(t *testing.T) {
 	scenarioConfigRepeatReopens(t, "herdr")
+}
+
+// #1704 P11/P13: a --remote-control implement launch on Herdr Core makes exactly
+// one `run --bg` call that names the terminal 42-implement (--name and --label),
+// passes the attended pin `1` and an empty host profile, carries the launch ID the
+// record keeps, and ends with the tmux path's implement agent argv.
+func TestRunHerdrRemoteControlImplementLaunch(t *testing.T) {
+	isolateRemoteControlDryRun(t) // the dry run below resolves the tmux path's agent argv
+	w := newImplementWorld(t, "herdr")
+	repo := w.repo("my repo", "acme/widgets")
+	cfg := filepath.Join(t.TempDir(), "absent.json")
+
+	res := execCenci(t, w.env, w.refineArgs(repo, "42", "--config", cfg)...)
+	w.requireNoURL(res)
+
+	if res.code != 0 {
+		t.Fatalf("run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
+	}
+	if res.stdout != "t1\n" || res.stderr != implementNote+"\n" {
+		t.Errorf("stdout = %q, stderr = %q, want only the terminal address and the requested note", res.stdout, res.stderr)
+	}
+	launched := requireOneHerdrRunCall(t, w, repo, "42-implement", "1")
+	want := []string{w.cenciBin, "open", "--", implementSessionArg, "/cenci:implement 42"}
+	if !slices.Equal(launched, want) {
+		t.Errorf("launched argv = %q, want %q", launched, want)
+	}
+}
+
+// #1704 P11/P13 on Herdr: the dry run names the 42-implement terminal, passes the
+// pin `1`, ends with the implement agent argv and the flag source, and reserves
+// nothing.
+func TestRunHerdrRemoteControlImplementDryRun(t *testing.T) {
+	isolateRemoteControlDryRun(t)
+	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
+	cfg := filepath.Join(t.TempDir(), "absent.json")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("HC_TERMINAL_ID", "t42")
+	t.Setenv("HC_TERMINAL_SOCKET", "/private/core.sock")
+
+	out, stderr, code := runDryRun(t, "implement", "42", "--remote-control", "--dir", repo, "--config", cfg)
+
+	if code != 0 || stderr != "" || !strings.HasPrefix(out, "backend: herdr\nterminal: 42-implement\n") {
+		t.Fatalf("dry run = %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	wantTail := "cenci-run 1 '' cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'\ntemplate: built-in\n" + implementNote + "\nremote-control source: flag\n"
+	if !strings.HasSuffix(out, wantTail) {
+		t.Errorf("stdout = %q, want it to end with %q", out, wantTail)
+	}
+	if strings.Contains(out, "http") || strings.Contains(out, "--name") || strings.Contains(out, "CENCI_RUN_LAUNCH_ID") {
+		t.Errorf("stdout = %q, want no URL, no --name and no launch ID", out)
+	}
+}
+
+func TestRunHerdrRemoteControlImplementLaunchReportsTheRun(t *testing.T) {
+	scenarioImplementLaunchReportsTheRun(t, "herdr")
+}
+func TestRunHerdrRemoteControlImplementRepeatReopens(t *testing.T) {
+	scenarioImplementRepeatReopens(t, "herdr")
+}
+func TestRunHerdrRemoteControlRefineAndImplementAreSeparateRuns(t *testing.T) {
+	scenarioRefineAndImplementAreSeparateRuns(t, "herdr")
+}
+func TestRunHerdrConfigRemoteControlRequestsItForImplement(t *testing.T) {
+	scenarioImplementConfigRequest(t, "herdr")
+}
+func TestRunHerdrConfigRemoteControlIneligibleImplementRunsWithoutIt(t *testing.T) {
+	scenarioImplementConfigIneligibleRunsWithoutIt(t, "herdr")
+}
+func TestRunHerdrNoRemoteControlLaunchesImplementPlain(t *testing.T) {
+	scenarioImplementNoRemoteControlLaunchesPlain(t, "herdr")
 }
 
 // #1703 P7/P22 on Herdr: the dry run names the source of the request on its own line
