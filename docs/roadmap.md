@@ -28,7 +28,7 @@ are planned until their acceptance evidence is available.
 | Milestone | Outcome |
 |---|---|
 | [Herdr Mobile · Phone to merge](https://github.com/matteobortolazzo/cenci/milestone/22) | [#1677] takes a new issue through delivery, intervention and cleanup without tmux. |
-| [Delivery reliability](https://github.com/matteobortolazzo/cenci/milestone/23) | PRs get verified supervision, bounded repairs and recovery after interruption. |
+| [Delivery reliability](https://github.com/matteobortolazzo/cenci/milestone/23) | The CLI validates and publishes work, verifies supervision and recovers after interruption. |
 | [Configure](https://github.com/matteobortolazzo/cenci/milestone/24) | [#1750] replaces the setup interview with a terminal UI and fewer decisions. |
 | [Mac Watch](https://github.com/matteobortolazzo/cenci/milestone/26) | [#1749] shows local and remote Herdr agents in SwiftBar. |
 | [Installed evidence](https://github.com/matteobortolazzo/cenci/milestone/20) | Verify installed Claude and Codex behavior. Keep optional client and telemetry evidence independent of the phone pilot. |
@@ -76,12 +76,54 @@ published PR from a confirmed watcher. [#1740] reconciles missing supervision
 in the existing daemon while honoring explicit stops, prior approvals,
 repair budgets and single-writer rules. No second scheduling agent is needed.
 
+## What belongs in the CLI
+
+Continue the [pipeline migration in #479](https://github.com/matteobortolazzo/cenci/issues/479)
+as each step changes. The model reasons about requirements, plans, implements, reviews
+and resolves ambiguity. Tested Go operations own the mechanics. Each migration
+returns structured state, next actions, artifacts, warnings and errors, and
+removes the matching instructions from both Claude and Codex skills in the
+same PR. These changes support mobile delivery without adding a rollout gate.
+
+| Workflow step | Owner |
+|---|---|
+| Verify split coverage, reconcile children and hand off only with consent | [#1741] |
+| Validate automatic eligibility against the actual plan and policy | [#1762] |
+| Save plans, reconcile questions and transition issue labels once | [#1763] |
+| Choose a safe resume point and verify the answer or approval | [#1746] |
+| Publish the reviewed head once, confirm supervision and recover it | [#1764], [#1739], [#1740] |
+
+**Keep authority explicit.** Markdown plans hold the work, configuration sets
+policy and GitHub owns shared lifecycle state. Only trusted host records plus
+live verification can establish process ownership. Repository-writable
+pipeline files cannot. In [#1681], compare host-local SQLite with the existing
+file ledger for atomic capacity and quota reservations under contention and
+crashes. Check how launch and supervisor records would participate. Keep the
+smallest safe design and avoid a wholesale migration or storage preference.
+
+**Reduce guard friction.** [#1766] gives agents the applicable constraints at
+startup, after compaction and on delegation. A denial should explain one safe
+next step and distinguish policy, unsupported syntax and expected canaries.
+[#1765] builds on [the guard fix in #1084](https://github.com/matteobortolazzo/cenci/issues/1084)
+for proven read-only searches. Required denials stay in force independently of
+the status hooks retired by [#1757].
+
+**Measure each change.** Compare the same workflow before and after. Record
+wall time, model turns, tokens, Git subprocesses, GitHub requests, plan scans, polls
+and repeated context gathering. Track guard latency, guard denials, confirmed
+false positives, retries and recovery time after interruption. Record sanitized
+totals and mark unavailable data explicitly. Use [#1524] for installed evidence.
+Prove equivalent outcomes, idempotent retry and preserved safeguards in
+behavioral tests. Reuse verified reads within a pass, invalidate on changes
+and require fresh authorization before acting. Prefer Herdr events with
+bounded reconciliation on gaps, restart and reconnect.
+
 ## Mac Watch across machines
 
 Use the Mac’s existing Herdr Desktop connections. [#1758] builds a read-only
 view that includes agents launched outside cenci and distinguishes identical
 terminal addresses on different machines. [#1759] groups them in SwiftBar
-with attention counts and stale indicators. [#1760] compares the installed
+with attention counts and stale indicators. [#1749] compares the installed
 menu with Desktop across disconnects, reconnects and sleep.
 
 Observation gives no right to send input, launch, merge, close or prune.
@@ -94,7 +136,8 @@ The proposed setup UI in [#1750] should run in a phone-width terminal without
 a model session. [#1751] consolidates defaults, [#1752] detects the
 project and [#1753] publishes the exact reviewed repository diff through a PR.
 [#1754] presents the terminal UI and [#1755] retires the old interviews.
-[#938] covers predictable installation and upgrades without a second wizard.
+[#1005] preserves installed subsets on upgrade. [#1006] connects the installer
+to setup without a second wizard.
 
 Offer one delivery choice among off, PR-only and eligible automerge. Recommend
 PR-only for a new runner. Show host enrollment and fleet effects
@@ -117,7 +160,8 @@ permissions or running sessions. [#1674] records the installed Claude rollout,
 [#1648] the optional Codex planning handoff and [#1647] the Claude app phone
 test. A closed implementation issue does not substitute for installed evidence.
 
-[#938]: https://github.com/matteobortolazzo/cenci/issues/938
+[#1005]: https://github.com/matteobortolazzo/cenci/issues/1005
+[#1006]: https://github.com/matteobortolazzo/cenci/issues/1006
 [#1524]: https://github.com/matteobortolazzo/cenci/issues/1524
 [#1568]: https://github.com/matteobortolazzo/cenci/issues/1568
 [#1599]: https://github.com/matteobortolazzo/cenci/issues/1599
@@ -154,4 +198,8 @@ test. A closed implementation issue does not substitute for installed evidence.
 [#1757]: https://github.com/matteobortolazzo/cenci/issues/1757
 [#1758]: https://github.com/matteobortolazzo/cenci/issues/1758
 [#1759]: https://github.com/matteobortolazzo/cenci/issues/1759
-[#1760]: https://github.com/matteobortolazzo/cenci/issues/1760
+[#1762]: https://github.com/matteobortolazzo/cenci/issues/1762
+[#1763]: https://github.com/matteobortolazzo/cenci/issues/1763
+[#1764]: https://github.com/matteobortolazzo/cenci/issues/1764
+[#1765]: https://github.com/matteobortolazzo/cenci/issues/1765
+[#1766]: https://github.com/matteobortolazzo/cenci/issues/1766
