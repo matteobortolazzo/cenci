@@ -62,7 +62,7 @@ F_MALFORMED='verdict missing or malformed'
 F_POLICY='refinement.automerge not eligible'
 F_BROWSER='browserRequired'
 F_VISUAL='visual-check signal'
-# The fifth and last deciding factor (#1707): `size <letter> exceeds automerge
+# The fifth deciding factor (#1707): `size <letter> exceeds automerge
 # maxSize <size>`. The letters are the judged size and the repo's maxSize.
 f_size() { printf 'size %s exceeds automerge maxSize %s' "$1" "$2"; }
 
@@ -73,11 +73,23 @@ f_size() { printf 'size %s exceeds automerge maxSize %s' "$1" "$2"; }
 RENDER_SIZE=S
 RENDER_MAX_SIZE=S
 RENDER_CHILD_SIZES=()
+F_REVOKED='automerge-revoked comment'
+
+# assert_count <file> <needle> <expected> <description> — the number of
+# OCCURRENCES of the needle (grep -oF, never grep -cF, which counts lines).
+assert_count() {
+  [[ -n "$2" ]] || { fail "$4: empty needle"; return; }
+  [[ -f "$1" ]] || { fail "$4: file not found: $1"; return; }
+  local actual
+  actual="$(grep -oF -- "$2" "$1" | wc -l | tr -d '[:space:]')"
+  assert_eq "$(basename "$1") $4 (occurrences of: $2)" "${actual}" "$3"
+}
 
 # run_render <case> <policy> <browser> <visual> <key> <registry-text> [<title>]
 # A child key (K/N) is rendered with --title-file holding <title> (the child's
 # title as the skill read it from the Suggested Split, one trailing newline, as
-# the file tool writes it); the parent key takes no title.
+# the file tool writes it); the parent key takes no title. --revoked comes from
+# RENDER_REVOKED (default false); run_render_revoked <true|false> sets it.
 # Sets RC, STDOUT, STDERR, REG, OUT. Safe: no fail() inside a substitution.
 run_render() {
   local name="$1" policy="$2" browser="$3" visual="$4" key="$5" registry="$6" title="${7-}"
@@ -95,7 +107,7 @@ run_render() {
     title_args=(--title-file "${TITLE_FILE}")
   fi
   printf '%s\n' "${registry}" > "${REG}" || { fail "${name}: cannot write registry fixture"; return 1; }
-  STDOUT="$(bash "${HELPER}" render --policy "${policy}" --browser-required "${browser}" --visual-check "${visual}" "${size_args[@]}" --registry "${REG}" --key "${key}" ${title_args[@]+"${title_args[@]}"} --out "${OUT}" 2> "${WORK}/${name}.err")"
+  STDOUT="$(bash "${HELPER}" render --policy "${policy}" --browser-required "${browser}" --visual-check "${visual}" --revoked "${RENDER_REVOKED:-false}" "${size_args[@]}" --registry "${REG}" --key "${key}" ${title_args[@]+"${title_args[@]}"} --out "${OUT}" 2> "${WORK}/${name}.err")"
   RC=$?
   STDERR="$(cat "${WORK}/${name}.err")"
   return 0
@@ -114,6 +126,14 @@ run_render_sized() {
   RENDER_SIZE=S
   RENDER_MAX_SIZE=S
   RENDER_CHILD_SIZES=()
+}
+
+# run_render_revoked <true|false> <run_render arguments...> — run_render with
+# --revoked set for this call only (the local is dynamically scoped).
+run_render_revoked() {
+  local RENDER_REVOKED="$1"
+  shift
+  run_render "$@"
 }
 
 stdout_value() {
@@ -276,6 +296,27 @@ check_render "P29 a split parent over maxSize lists the size factor last" withho
 # so an aggregate L is withheld (the safe direction).
 run_render_sized L M "" p29-non-split-l eligible false false parent "${PARENT_BOLD_REGISTRY}"
 check_render "P29 a non-split parent sized L under maxSize M is withheld" withhold "$(f_size L M)" "Docs-only change, no protected paths."
+# #1723: a Phase 9 revocation is the sixth and last override. --revoked true turns a
+# grant into withhold and names `automerge-revoked comment`; --revoked false
+# renders exactly as before.
+run_render_revoked true revoked-withhold eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "AC4 revoked=true on a grant verdict" withhold "${F_REVOKED}" "Docs-only change, no protected paths."
+run_render_revoked false revoked-grant eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "AC4 revoked=false on a grant verdict" grant none "Docs-only change, no protected paths."
+run_render_revoked true revoked-refiner-withhold eligible false false "1/2" "${PARENT_BOLD_REGISTRY}" 'Add API: validation'
+check_render "revoked=true is named even when the refiner already withheld" withhold "${F_REVOKED}" "Touches a release workflow file."
+run_render_revoked true revoked-child eligible false false "1/2" '- **automerge (1/2) Title**: grant — child grant.' 'Title'
+check_render "revoked=true on a child key" withhold "${F_REVOKED}" "child grant."
+run_render_revoked true all-five-revoked off true true parent '- **automerge (parent)**: grnt — malformed on purpose.'
+check_render "AC5 fixed order, all five fire" withhold "${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, ${F_REVOKED}" "none given"
+run_render_revoked true revoked-policy-off off false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "edge: a revoked ticket re-refined under policy off" withhold "${F_POLICY}, ${F_REVOKED}" "Docs-only change, no protected paths."
+run_render_revoked true revoked-browser-visual eligible true true parent "${PARENT_BOLD_REGISTRY}"
+check_render "revoked is listed after browserRequired and visual-check signal" withhold "${F_BROWSER}, ${F_VISUAL}, ${F_REVOKED}" "Docs-only change, no protected paths."
+RENDER_REVOKED=true run_render_sized L M "" all-six off true true parent '- **automerge (parent)**: grnt — malformed on purpose.'
+check_render "fixed order, all six fire, revoked after the size factor" withhold "${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size L M), ${F_REVOKED}" "none given"
+RENDER_REVOKED=true run_render_sized M S "" size-and-revoked eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "size factor and revoked both fire on a grant" withhold "$(f_size M S), ${F_REVOKED}" "Docs-only change, no protected paths."
 
 # P2 informational line: present in every rendered section above (exact line
 # inside check_render); the Codex plain-form registry parses too.
@@ -346,7 +387,7 @@ check_render "child plain: later colons not followed by a verdict token leave th
 STAR_TITLE_FILE="${WORK}/star-title.txt"
 STAR_TITLE_OUT="${WORK}/star-title-section.md"
 printf '%s\n' 'Roles**: grant - revoke API' > "${STAR_TITLE_FILE}" || fail "cannot write the ** title fixture"
-STDOUT="$(bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${STAR_TITLE_FILE}" --key "1/2" --title-file "${STAR_TITLE_FILE}" --out "${STAR_TITLE_OUT}" 2> "${WORK}/star-title.err")"
+STDOUT="$(bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${STAR_TITLE_FILE}" --key "1/2" --title-file "${STAR_TITLE_FILE}" --out "${STAR_TITLE_OUT}" 2> "${WORK}/star-title.err")"
 RC=$?
 OUT="${STAR_TITLE_OUT}"
 STDERR="$(cat "${WORK}/star-title.err")"
@@ -464,9 +505,9 @@ check_wide_reason() {
   OUT="${WORK}/${name}-section.md"
   printf '%s\n' "- **automerge (parent)**: grant — ${prefix}${dashes}" > "${REG}" || { fail "${name}: cannot write registry fixture"; return; }
   if [[ -n "${fakepath}" ]]; then
-    PATH="${fakepath}:${PATH}" bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
+    PATH="${fakepath}:${PATH}" bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
   else
-    bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
+    bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
   fi
   assert_eq "${name}: exit status" "$?" "0"
   [[ -f "${OUT}" ]] || { fail "${name}: section file not written"; return; }
@@ -508,15 +549,15 @@ expect_render_rejected() {
   [[ ! -e "${out}" ]] || fail "${label}: an output file was written on invalid input"
 }
 printf '%s\n' '- **automerge (parent)**: grant — fine.' > "${WORK}/valid-registry.md" || fail "cannot write valid-registry fixture"
-VALID_ARGS=(--policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent)
-expect_render_rejected "invalid policy" 2 --policy maybe --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
-expect_render_rejected "invalid browser-required" 2 --policy eligible --browser-required yes --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
-expect_render_rejected "invalid visual-check" 2 --policy eligible --browser-required false --visual-check 1 --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
-expect_render_rejected "invalid key word" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key child
-expect_render_rejected "invalid key zero index" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key 0/3
-expect_render_rejected "invalid key injection" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key 'parent) .* (x'
-expect_render_rejected "unreadable registry" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/no-such-registry.md" --key parent
-expect_render_rejected "missing flag" 2 --policy eligible --browser-required false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+VALID_ARGS=(--policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent)
+expect_render_rejected "invalid policy" 2 --policy maybe --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "invalid browser-required" 2 --policy eligible --browser-required yes --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "invalid visual-check" 2 --policy eligible --browser-required false --visual-check 1 --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "invalid key word" 2 --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key child
+expect_render_rejected "invalid key zero index" 2 --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key 0/3
+expect_render_rejected "invalid key injection" 2 --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key 'parent) .* (x'
+expect_render_rejected "unreadable registry" 2 --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/no-such-registry.md" --key parent
+expect_render_rejected "missing flag" 2 --policy eligible --browser-required false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
 expect_render_rejected "unknown flag" 2 "${VALID_ARGS[@]}" --bogus 1
 
 # #1707: --size and --max-size are required and validated exactly; --child-size
@@ -533,7 +574,7 @@ expect_render_accepted() {
   assert_eq "${label}: exit status" "$?" "0"
   [[ -f "${out}" ]] || fail "${label}: no --out file was written"
 }
-BASE_NO_SIZE=(--policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-registry.md")
+BASE_NO_SIZE=(--policy eligible --browser-required false --visual-check false --revoked false --registry "${WORK}/valid-registry.md")
 expect_render_accepted "control: --size S --max-size S" "${BASE_NO_SIZE[@]}" --key parent --size S --max-size S
 expect_render_accepted "control: --size M --max-size M" "${BASE_NO_SIZE[@]}" --key parent --size M --max-size M
 expect_render_accepted "control: --size L --max-size S (over maxSize is a verdict, not an error)" "${BASE_NO_SIZE[@]}" --key parent --size L --max-size S
@@ -561,7 +602,7 @@ expect_render_rejected "invalid --child-size alone" 2 "${BASE_NO_SIZE[@]}" --key
 # title file, so the key rule is the only reason).
 printf '%s\n' '- **automerge (1/2) Title**: grant — fine.' > "${WORK}/size-child-registry.md" || fail "cannot write size-child-registry fixture"
 printf '%s\n' 'Title' > "${WORK}/size-child-title.txt" || fail "cannot write size-child-title fixture"
-SIZE_CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --registry "${WORK}/size-child-registry.md" --key 1/2 --title-file "${WORK}/size-child-title.txt" --size S --max-size S)
+SIZE_CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --revoked false --registry "${WORK}/size-child-registry.md" --key 1/2 --title-file "${WORK}/size-child-title.txt" --size S --max-size S)
 expect_render_accepted "control: child key with --size and --max-size only" "${SIZE_CHILD_ARGS[@]}"
 expect_render_rejected "--child-size with a child key" 2 "${SIZE_CHILD_ARGS[@]}" --child-size S
 expect_render_rejected "--child-size with a child key, several" 2 "${SIZE_CHILD_ARGS[@]}" --child-size S --child-size M
@@ -578,6 +619,26 @@ assert_eq "stale --out, missing --max-size: exit status" "$?" "2"
 # A rejected render prints nothing on stdout: no effective= or deciding= line.
 bash "${HELPER}" render "${BASE_NO_SIZE[@]}" --key parent --size S --max-size L --out "${WORK}/no-stdout-section.md" > "${WORK}/no-stdout.out" 2> "${WORK}/no-stdout.err"
 assert_eq "invalid --max-size prints no effective=/deciding= line" "$(cat "${WORK}/no-stdout.out")" ""
+# Positive control: every rejection below carries --revoked false and the size flags, so none can
+# pass only because --revoked is missing. The same arguments must exit 0.
+bash "${HELPER}" render "${VALID_ARGS[@]}" --out "${WORK}/valid-control-section.md" > "${WORK}/valid-control.out" 2> "${WORK}/valid-control.err"
+assert_eq "positive control: valid arguments with --revoked false exit status" "$?" "0"
+assert_file_contains "${WORK}/valid-control-section.md" "automerge: grant" "positive control renders the grant"
+
+# AC6: --revoked is required and exactly true or false; each rejection leaves no
+# --out file (expect_render_rejected asserts it).
+expect_render_rejected "missing --revoked" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "--revoked yes" 2 --policy eligible --browser-required false --visual-check false --revoked yes --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "--revoked TRUE" 2 --policy eligible --browser-required false --visual-check false --revoked TRUE --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "--revoked empty" 2 --policy eligible --browser-required false --visual-check false --revoked "" --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+# --revoked must be the genuinely last argument: expect_render_rejected appends
+# --out, which --revoked would swallow as its value and skip the arity check. The
+# arity check is a parse-time usage error, which runs before --out is cleared, so
+# no stale --out is pre-created here: the file must simply never be written.
+NOVALUE_OUT="${WORK}/rejected-revoked-no-value.md"
+bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent --out "${NOVALUE_OUT}" --revoked > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+assert_eq "--revoked with no value (last argument): exit status" "$?" "2"
+[[ ! -e "${NOVALUE_OUT}" ]] || fail "--revoked with no value (last argument): an output file survived"
 
 # The child title is a required, validated input; the parent takes none.
 printf '%s\n' '- **automerge (1/2) Title**: grant — fine.' > "${WORK}/valid-child-registry.md" || fail "cannot write valid-child-registry fixture"
@@ -585,7 +646,7 @@ printf '%s\n' 'Title' > "${WORK}/valid-title.txt" || fail "cannot write valid-ti
 printf '\n' > "${WORK}/blank-title.txt" || fail "cannot write blank-title fixture"
 : > "${WORK}/empty-title.txt" || fail "cannot write empty-title fixture"
 printf 'Line one\nLine two\n' > "${WORK}/multiline-title.txt" || fail "cannot write multiline-title fixture"
-CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-child-registry.md" --key 1/2)
+CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-child-registry.md" --key 1/2)
 expect_render_rejected "child key without --title-file" 2 "${CHILD_ARGS[@]}"
 expect_render_rejected "parent key with --title-file" 2 "${VALID_ARGS[@]}" --title-file "${WORK}/valid-title.txt"
 expect_render_rejected "unreadable --title-file" 2 "${CHILD_ARGS[@]}" --title-file "${WORK}/no-such-title.txt"
@@ -610,13 +671,21 @@ expect_render_rejected "title file with a second trailing newline" 2 "${CHILD_AR
 # already sits at --out is removed as soon as --out is parsed.
 STALE_OUT="${WORK}/stale-out-section.md"
 printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_OUT}" || fail "cannot write stale --out fixture"
-bash "${HELPER}" render --policy maybe --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+bash "${HELPER}" render --policy maybe --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
 assert_eq "stale --out, invalid policy: exit status" "$?" "2"
 [[ ! -e "${STALE_OUT}" ]] || fail "stale --out, invalid policy: the pre-existing --out file survived a failed render"
 printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_OUT}" || fail "cannot write stale --out fixture"
-bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/no-such-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --revoked false --size S --max-size S --registry "${WORK}/no-such-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
 assert_eq "stale --out, unreadable registry: exit status" "$?" "2"
 [[ ! -e "${STALE_OUT}" ]] || fail "stale --out, unreadable registry: the pre-existing --out file survived a failed render"
+printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_OUT}" || fail "cannot write stale --out fixture"
+bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --revoked yes --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+assert_eq "stale --out, invalid --revoked: exit status" "$?" "2"
+[[ ! -e "${STALE_OUT}" ]] || fail "stale --out, invalid --revoked: the pre-existing --out file survived a failed render"
+printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_OUT}" || fail "cannot write stale --out fixture"
+bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+assert_eq "stale --out, missing --revoked: exit status" "$?" "2"
+[[ ! -e "${STALE_OUT}" ]] || fail "stale --out, missing --revoked: the pre-existing --out file survived a failed render"
 
 # =====================================================================
 # Behavior: insert
@@ -907,7 +976,8 @@ ${INFO_LINE}"
 expect_insert_rejected "section whose reason opens a comment" "${BODY_HEAD}" "${WORK}/comment-reason.md"
 expect_insert_rejected "missing section file" "${BODY_HEAD}" "${WORK}/no-such-section.md"
 
-# #1707: the size factor is the fifth and last position of the fixed order, and
+# #1707: the size factor is the fifth position of the fixed order (only the revoked
+# factor comes after it), and
 # only for a pair that really exceeds (M>S, L>S, L>M). A section carrying it is
 # accepted; a lookalike that does not exceed, repeats, outranks another factor or
 # names an unknown letter is rejected and leaves the body byte-identical.
@@ -970,6 +1040,151 @@ size_reject "size factor with a trailing comma" "$(f_size M S), "
 size_reject "size factor with trailing text" "$(f_size M S) now"
 size_reject "size factor with a different verb" "size M above automerge maxSize S"
 size_reject "size factor without the maxSize word" "size M exceeds automerge S"
+
+# #1723 AC7: a section whose Deciding factor line ends with
+# `automerge-revoked comment` is valid, in the fixed order only.
+run_render_revoked true insert-revoked-source eligible false false parent '- **automerge (parent)**: grant — would have granted.'
+REVOKED_SECTION="${OUT}"
+write_body "${WORK}/revoked-accept.md" "${BODY_HEAD}
+
+${BODY_DESIGN}"
+run_insert "${WORK}/revoked-accept.md" "${REVOKED_SECTION}"
+assert_eq "revoked section: insert exit status" "${RC}" "0"
+assert_file_is "revoked section: placed after Sizing Evidence, verdict withhold" "${WORK}/revoked-accept.md" "${BODY_HEAD}
+
+### Automation
+automerge: withhold
+Reason: would have granted.
+Deciding factor: ${F_REVOKED}
+${INFO_LINE}
+
+${BODY_DESIGN}"
+write_section "${WORK}/five-factors.md" "### Automation
+automerge: withhold
+Reason: x
+Deciding factor: ${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, ${F_REVOKED}
+${INFO_LINE}"
+write_body "${WORK}/revoked-five.md" "${BODY_HEAD}"
+run_insert "${WORK}/revoked-five.md" "${WORK}/five-factors.md"
+assert_eq "all five factors in order: insert exit status" "${RC}" "0"
+assert_eq "all five factors in order: the section is in the body" "$(grep -cxF -- "Deciding factor: ${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, ${F_REVOKED}" "${WORK}/revoked-five.md")" "1"
+write_section "${WORK}/policy-then-revoked.md" "### Automation
+automerge: withhold
+Reason: x
+Deciding factor: ${F_POLICY}, ${F_REVOKED}
+${INFO_LINE}"
+write_body "${WORK}/revoked-policy.md" "${BODY_HEAD}"
+run_insert "${WORK}/revoked-policy.md" "${WORK}/policy-then-revoked.md"
+assert_eq "policy then revoked: insert exit status" "${RC}" "0"
+revoked_variant_index=0
+for earlier in "${F_MALFORMED}" "${F_POLICY}" "${F_BROWSER}" "${F_VISUAL}" "$(f_size M S)"; do
+  revoked_variant_index=$((revoked_variant_index + 1))
+  write_section "${WORK}/revoked-first-${revoked_variant_index}.md" "### Automation
+automerge: withhold
+Reason: x
+Deciding factor: ${F_REVOKED}, ${earlier}
+${INFO_LINE}"
+  expect_insert_rejected "revoked factor before ${earlier}" "${BODY_HEAD}" "${WORK}/revoked-first-${revoked_variant_index}.md"
+done
+write_section "${WORK}/revoked-twice.md" "### Automation
+automerge: withhold
+Reason: x
+Deciding factor: ${F_REVOKED}, ${F_REVOKED}
+${INFO_LINE}"
+expect_insert_rejected "revoked factor listed twice" "${BODY_HEAD}" "${WORK}/revoked-twice.md"
+expect_insert_size_accepted "insert accepts all six factors in the fixed order" "${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size L S), ${F_REVOKED}"
+expect_insert_size_accepted "insert accepts the size factor then revoked" "$(f_size M S), ${F_REVOKED}"
+
+# =====================================================================
+# Behavior: revoked
+# =====================================================================
+
+# run_revoked <file> — sets RC, STDOUT, STDERR from `revoked --comments <file>`.
+run_revoked() {
+  STDOUT="$(bash "${HELPER}" revoked --comments "$1" 2> "${WORK}/revoked.err")"
+  RC=$?
+  STDERR="$(cat "${WORK}/revoked.err")"
+}
+# check_revoked <label> <true|false> <comments-json> — writes the JSON (the
+# `gh issue view --json comments` shape) and asserts exit 0 plus revoked=<value>.
+REVOKED_CASE=0
+check_revoked() {
+  REVOKED_CASE=$((REVOKED_CASE + 1))
+  local file="${WORK}/comments-${REVOKED_CASE}.json"
+  printf '%s' "$3" > "${file}" || { fail "$1: cannot write the comments fixture"; return; }
+  run_revoked "${file}"
+  assert_eq "$1: exit status" "${RC}" "0"
+  assert_eq "$1: stdout" "${STDOUT}" "revoked=$2"
+}
+# expect_revoked_error <label> <comments-file> — exit 2, an
+# `automation-section.sh:` stderr message and no `revoked=` line on stdout.
+expect_revoked_error() {
+  run_revoked "$2"
+  assert_eq "$1: exit status" "${RC}" "2"
+  [[ "${STDERR}" == "automation-section.sh: "* ]] || fail "$1: stderr must start with 'automation-section.sh: ' (actual: [${STDERR}])"
+  [[ "${STDOUT}" != *"revoked="* ]] || fail "$1: a revoked= line was printed on a failure (stdout: [${STDOUT}])"
+}
+# write_comments_error <label> <content> — a fixture file, then expect_revoked_error.
+write_comments_error() {
+  REVOKED_CASE=$((REVOKED_CASE + 1))
+  local file="${WORK}/comments-${REVOKED_CASE}.json"
+  printf '%s' "$2" > "${file}" || { fail "$1: cannot write the comments fixture"; return; }
+  expect_revoked_error "$1" "${file}"
+}
+
+REVOKED_BANNER='> 🤖 **cenci** — revocation note posted by `/cenci:implement` (phase 9).'
+# AC1: a marker on its own non-blockquoted line (after trimming spaces, tabs and
+# one trailing CR) is revoked=true, whoever posted it.
+check_revoked "revoked: the marker on its own line under the banner" true "{\"comments\":[{\"author\":{\"login\":\"cenci-bot\"},\"body\":\"${REVOKED_BANNER}\\n\\n<!-- cenci-automerge-revoked -->\\nTrigger: size-acceptance\"}]}"
+check_revoked "revoked: the marker is the whole body" true '{"comments":[{"body":"<!-- cenci-automerge-revoked -->"}]}'
+check_revoked "revoked: leading and trailing spaces" true '{"comments":[{"body":"x\n   <!-- cenci-automerge-revoked -->   \ny"}]}'
+check_revoked "revoked: leading and trailing tabs" true '{"comments":[{"body":"x\n\t<!-- cenci-automerge-revoked -->\t\ny"}]}'
+check_revoked "revoked: a trailing CR (CRLF body)" true '{"comments":[{"body":"x\r\n<!-- cenci-automerge-revoked -->\r\ny"}]}'
+check_revoked "revoked: spaces before a trailing CR" true '{"comments":[{"body":"<!-- cenci-automerge-revoked -->  \r"}]}'
+check_revoked "revoked: a marker posted by a non-cenci account still counts" true '{"comments":[{"author":{"login":"some-human"},"body":"<!-- cenci-automerge-revoked -->"}]}'
+check_revoked "revoked: the marker in the last of several comments" true '{"comments":[{"body":"first"},{"body":"second"},{"body":"ok\n<!-- cenci-automerge-revoked -->"}]}'
+
+# AC2: revoked=false in the four listed cases (and the near misses around them).
+check_revoked "not revoked: no comments" false '{"comments":[]}'
+check_revoked "not revoked: only a blockquoted marker" false '{"comments":[{"body":"> <!-- cenci-automerge-revoked -->"}]}'
+check_revoked "not revoked: a quote reply with the banner and the marker" false '{"comments":[{"body":"> 🤖 **cenci** — note\n> <!-- cenci-automerge-revoked -->\n\nI agree"}]}'
+check_revoked "not revoked: a nested blockquote marker" false '{"comments":[{"body":">> <!-- cenci-automerge-revoked -->"}]}'
+check_revoked "not revoked: the marker inline in a prose line" false '{"comments":[{"body":"see <!-- cenci-automerge-revoked --> for details"}]}'
+check_revoked "not revoked: prose before and after the marker on one line" false '{"comments":[{"body":"a <!-- cenci-automerge-revoked --> b"}]}'
+check_revoked "not revoked: only other cenci markers" false '{"comments":[{"body":"<!-- cenci-plan-comment -->"},{"body":"x\n<!-- cenci-review-stop -->\n<!-- cenci-decision -->"}]}'
+check_revoked "not revoked: a longer marker name is a different marker" false '{"comments":[{"body":"<!-- cenci-automerge-revoked-extra -->"},{"body":"<!-- cenci-automerge-revoked:1 -->"}]}'
+check_revoked "not revoked: an empty body" false '{"comments":[{"body":""}]}'
+
+# AC3: exit 2, a message, no revoked= line. The directory case is root-safe
+# (EISDIR, not chmod).
+expect_revoked_error "revoked error: missing file" "${WORK}/no-such-comments.json"
+mkdir -p "${WORK}/comments-dir" || fail "cannot create the comments directory fixture"
+expect_revoked_error "revoked error: a directory instead of a file" "${WORK}/comments-dir"
+write_comments_error "revoked error: malformed JSON" '{"comments":['
+write_comments_error "revoked error: an empty file" ''
+write_comments_error "revoked error: whitespace only" '   '
+write_comments_error "revoked error: comments missing" '{"title":"x"}'
+write_comments_error "revoked error: comments null" '{"comments":null}'
+write_comments_error "revoked error: comments is an object" '{"comments":{}}'
+write_comments_error "revoked error: comments is a string" '{"comments":"x"}'
+write_comments_error "revoked error: the top level is an array" '[]'
+write_comments_error "revoked error: the top level is null" 'null'
+write_comments_error "revoked error: two documents" '{"comments":[]}{"comments":[]}'
+write_comments_error "revoked error: a numeric body" '{"comments":[{"body":42}]}'
+write_comments_error "revoked error: a null body" '{"comments":[{"body":null}]}'
+write_comments_error "revoked error: a comment without a body" '{"comments":[{"author":{"login":"x"}}]}'
+write_comments_error "revoked error: an array body" '{"comments":[{"body":["a"]}]}'
+write_comments_error "revoked error: a comment that is not an object" '{"comments":["<!-- cenci-automerge-revoked -->"]}'
+write_comments_error "revoked error: a marker followed by a bad comment" '{"comments":[{"body":"<!-- cenci-automerge-revoked -->"},{"body":7}]}'
+bash "${HELPER}" revoked > "${WORK}/revoked.out" 2> "${WORK}/revoked.err"
+assert_eq "revoked: missing --comments exits 2" "$?" "2"
+assert_eq "revoked: missing --comments prints no revoked= line" "$(grep -c '^revoked=' "${WORK}/revoked.out")" "0"
+printf '%s' '{"comments":[]}' > "${WORK}/comments-ok.json" || fail "cannot write the comments fixture"
+bash "${HELPER}" revoked --comments "${WORK}/comments-ok.json" --bogus 1 > "${WORK}/revoked.out" 2> "${WORK}/revoked.err"
+assert_eq "revoked: an unknown flag exits 2" "$?" "2"
+assert_eq "revoked: an unknown flag prints no revoked= line" "$(grep -c '^revoked=' "${WORK}/revoked.out")" "0"
+bash "${HELPER}" revoked --comments > "${WORK}/revoked.out" 2> "${WORK}/revoked.err"
+assert_eq "revoked: --comments with no value exits 2" "$?" "2"
 
 # A rewrite whose result fails the post-check (empty, or not exactly one
 # Automation heading) is refused: the body stays byte-identical, exit 2, and no
@@ -1105,12 +1320,12 @@ assert_file_contains "${REFINER_AGENT}" "${REFINER_NO_STARS_MARKER}" "the refine
 # same way. Each marker sits on one source line (docs/shell-scripting-gotchas.md).
 STEP4_FORMULA_SIZE="${STEP4_FORMULA} AND size(T) <= automergeMaxSize"
 SPLIT_PARENT_MARKER='a split parent is judged by its largest child letter'
-SKILL_PARENT_SIZE_MARKER='--visual-check <true|false> --size <letter> --max-size <automergeMaxSize> [--child-size <letter> …] --registry'
-SKILL_CHILD_SIZE_MARKER='--visual-check <true|false> --size <letter> --max-size <automergeMaxSize> --registry'
+SKILL_PARENT_SIZE_MARKER='--visual-check <true|false> --revoked <true|false> --size <letter> --max-size <automergeMaxSize> [--child-size <letter> …] --registry'
+SKILL_CHILD_SIZE_MARKER='--visual-check <true|false> --revoked <true|false> --size <letter> --max-size <automergeMaxSize> --registry'
 SIZE_ORDER_MARKER='`visual-check signal`, `size <letter> exceeds automerge maxSize <size>`'
 SIZE_LETTER_MARKER='`--size` is the ticket'"'"'s own `### Size Estimate:` letter'
 CHILD_SIZE_LETTER_MARKER='each `--child-size` is the `### Size` letter of one child in the proposal'"'"'s `### Suggested Split`'
-CODEX_RENDER_SIZE_MARKER='--visual-check <true|false> --size <letter> --max-size <automergeMaxSize> [--child-size <letter> …] --registry <registry-file> --key <parent|K/N>'
+CODEX_RENDER_SIZE_MARKER='--visual-check <true|false> --revoked <true|false> --size <letter> --max-size <automergeMaxSize> [--child-size <letter> …] --registry <registry-file> --key <parent|K/N>'
 REFINER_SIZE_WITHHOLD_MARKER='withhold whenever the ticket'"'"'s size letter exceeds `automergeMaxSize`'
 REFINER_SPLIT_PARENT_MARKER='a split parent is judged by its largest child letter, not its aggregate'
 assert_file_contains "${REFINE_SKILL}" "${STEP4_FORMULA_SIZE}" "step 4 formula must end with AND size(T) <= automergeMaxSize"
@@ -1152,6 +1367,130 @@ assert_file_contains "${REFINE_CODEX}" "${CODEX_PERSISTED_LIST_MARKER}" "Codex p
 assert_file_contains "${REFINE_CODEX}" "${CODEX_COUNT_MARKER}" "Codex parent verification must count headings with the fence-aware count subcommand"
 assert_file_lacks "${REFINE_CODEX}" "${CODEX_STALE_REGISTRY_MARKER}" "must drop the stale not-written-into-the-body claim"
 
+# #1723: a Phase 9 revocation is a third skill-local safety override. Every
+# sentence pin below is paired with the pin of the command it describes (the
+# fetch, the `revoked` call, `--revoked` on the render lines), so a sentence
+# without its wiring cannot pass (rule 10(5) of docs/shell-scripting-gotchas.md).
+STEP4_REVOKED_FORMULA_MARKER='AND NOT visual-check-signals-match AND size(T) <= automergeMaxSize AND NOT revoked`'
+STEP4_REVOKED_MEANING_MARKER='`revoked` is T'"'"'s Phase 9 revocation result (always `false` for a child created in this run)'
+DETECT_MARKER='Detect a Phase 9 revocation'
+PARENT_COMMENTS_FETCH_MARKER='gh issue view <number> --repo <owner>/<repo> --json comments > ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-comments.json || rm -f ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-comments.json'
+SOURCE_COMMENTS_FETCH_MARKER='gh issue view <source-child-number> --repo <owner>/<repo> --json comments > ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json || rm -f ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json'
+PARENT_REVOKED_CALL_MARKER='automation-section.sh" revoked --comments ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-comments.json'
+SOURCE_REVOKED_CALL_MARKER='automation-section.sh" revoked --comments ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json'
+CODEX_REVOKED_CALL_MARKER='"${PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh" revoked --comments <comments-file>'
+REVOKED_STOP_MARKER='A comments fetch or `revoked` call that still fails after one retry is a STOP with zero GitHub writes'
+REVOKED_RETRY_FETCH_MARKER='The one retry repeats the fetch and then the `revoked` call, never the `revoked` call alone.'
+REVOKED_NO_LINE_MARKER='A `revoked` call that prints no `revoked=` line (exit 2) is never read as `false`: after the one retry the run STOPs with zero GitHub writes, and `--revoked false` is never typed by hand to get past it.'
+REVOKED_NEW_CHILDREN_MARKER='Children created in this run have no comment thread: skip the fetch and render each with `--revoked false`.'
+REVOKED_RETAINED_MARKER='A retained sibling gets no comments fetch, no render and no label change.'
+REVOKED_AUTHOR_MARKER='The marker'"'"'s author is not checked.'
+REVOKED_VALUE_MARKER='`--revoked` carries the `revoked=` value for that ticket: the parent'"'"'s result for the parent, the source child'"'"'s result for the `narrow` entry, `false` for each new child.'
+RENDER_REVOKED_ARGS_MARKER='--visual-check <true|false> --revoked <true|false> --size <letter>'
+FIVE_FACTOR_MARKER='`visual-check signal`, `size <letter> exceeds automerge maxSize <size>`, `automerge-revoked comment`'
+STEP11_THREE_MARKER='three skill-local safety overrides'
+STEP11_REVOCATION_MARKER='the Phase 9 revocation (a `cenci-automerge-revoked` comment detected at step 4)'
+CLEANUP_COMMENTS_MARKER='${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-comments.json ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-source-comments.json'
+SOURCE_DRIFT_MARKER='A change in the narrowed source child'"'"'s `automerge:ok` label since the gate is authorization-sensitive drift: STOP with zero GitHub writes and re-run from scratch.'
+SOURCE_REFETCH_WIRING_MARKER='Re-fetch the parent membership and every affected child before the first write'
+CODEX_FORMULA_REVOKED_MARKER='`size(T) <= automergeMaxSize` AND NOT `revoked`'
+CODEX_CLEANUP_MARKER='Remove the registry, section, child title, comments and live-body scratch files with the other scratch files, on Decline too.'
+CODEX_STALE_CLEANUP_MARKER='Remove the registry, section, child title and live-body scratch files'
+
+# SKILL.md, step 4: the formula, the detection paragraph and its wired commands.
+assert_file_contains "${REFINE_SKILL}" "${STEP4_REVOKED_FORMULA_MARKER}" "step 4 formula must carry AND NOT revoked"
+assert_file_contains "${REFINE_SKILL}" "${STEP4_REVOKED_MEANING_MARKER}" "step 4 must say what revoked is and that a new child's is always false"
+assert_file_contains "${REFINE_SKILL}" "${DETECT_MARKER}" "step 4 must carry the Phase 9 revocation detection paragraph"
+assert_file_contains "${REFINE_SKILL}" "${PARENT_COMMENTS_FETCH_MARKER}" "step 4 must fetch the parent's comment thread with failure cleanup"
+assert_file_contains "${REFINE_SKILL}" "${SOURCE_COMMENTS_FETCH_MARKER}" "Existing-child recovery must fetch the narrowed source child's comment thread with failure cleanup"
+assert_file_contains "${REFINE_SKILL}" "${PARENT_REVOKED_CALL_MARKER}" "step 4 must run revoked on the parent's comments file"
+assert_file_contains "${REFINE_SKILL}" "${SOURCE_REVOKED_CALL_MARKER}" "Existing-child recovery must run revoked on the source child's comments file"
+assert_file_contains "${REFINE_SKILL}" "${REVOKED_STOP_MARKER}" "a failed comments fetch or revoked call must STOP with zero writes"
+assert_count "${REFINE_SKILL}" "${REVOKED_RETRY_FETCH_MARKER}" 1 "the single retry must cover the fetch and the revoked call together"
+assert_count "${REFINE_SKILL}" "${REVOKED_NO_LINE_MARKER}" 1 "a revoked call with no revoked= line must STOP, never be bypassed with a typed --revoked false"
+assert_file_contains "${REFINE_SKILL}" "${REVOKED_NEW_CHILDREN_MARKER}" "children created this run must skip the fetch and render with --revoked false"
+assert_file_contains "${REFINE_SKILL}" "${REVOKED_RETAINED_MARKER}" "a retained sibling must get no fetch, render or label change"
+assert_file_contains "${REFINE_SKILL}" "${REVOKED_AUTHOR_MARKER}" "the marker's author must be stated as not checked"
+assert_file_contains "${REFINE_SKILL}" "${REVOKED_VALUE_MARKER}" "step 4 must say which revoked value each render receives"
+assert_count "${REFINE_SKILL}" "${RENDER_REVOKED_ARGS_MARKER}" 2 "both render command lines must pass --revoked after --visual-check"
+assert_file_contains "${REFINE_SKILL}" "${FIVE_FACTOR_MARKER}" "the fixed-order factor list must end with automerge-revoked comment"
+# Step 11 and the source child's re-fetch.
+assert_file_contains "${REFINE_SKILL}" "${STEP11_THREE_MARKER}" "step 11 must count three skill-local safety overrides"
+assert_file_lacks "${REFINE_SKILL}" 'two skill-local safety overrides' "step 11 must drop the two-overrides wording"
+assert_file_contains "${REFINE_SKILL}" "${STEP11_REVOCATION_MARKER}" "step 11 must name the Phase 9 revocation as the third override"
+assert_file_contains "${REFINE_SKILL}" "${SOURCE_REFETCH_WIRING_MARKER}" "Existing-child recovery must keep its pre-write re-fetch of every affected child"
+assert_file_contains "${REFINE_SKILL}" "${SOURCE_DRIFT_MARKER}" "the source child's automerge:ok change must be authorization-sensitive drift"
+# Step 13: both comments files in the declined and the success cleanup lists.
+assert_count "${REFINE_SKILL}" "${CLEANUP_COMMENTS_MARKER}" 2 "both cleanup lists must remove the parent and source comments files"
+
+# codex.md mirror: the same formula, render argument, detection, STOP, drift and cleanup.
+assert_file_contains "${REFINE_CODEX}" "${CODEX_FORMULA_REVOKED_MARKER}" "Codex gate formula must carry AND NOT revoked"
+assert_file_contains "${REFINE_CODEX}" "${DETECT_MARKER}" "Codex must carry the Phase 9 revocation detection sentence"
+assert_file_contains "${REFINE_CODEX}" "${PARENT_COMMENTS_FETCH_MARKER}" "Codex must fetch the parent's comment thread with failure cleanup"
+assert_file_contains "${REFINE_CODEX}" "${SOURCE_COMMENTS_FETCH_MARKER}" "Codex must fetch the narrowed source child's comment thread with failure cleanup"
+assert_file_contains "${REFINE_CODEX}" "${CODEX_REVOKED_CALL_MARKER}" "Codex must run revoked on each comments file"
+assert_file_contains "${REFINE_CODEX}" "${REVOKED_STOP_MARKER}" "Codex: a failed comments fetch or revoked call must STOP with zero writes"
+assert_count "${REFINE_CODEX}" "${REVOKED_RETRY_FETCH_MARKER}" 1 "Codex: the single retry must cover the fetch and the revoked call together"
+assert_count "${REFINE_CODEX}" "${REVOKED_NO_LINE_MARKER}" 1 "Codex: a revoked call with no revoked= line must STOP, never be bypassed with a typed --revoked false"
+assert_file_contains "${REFINE_CODEX}" "${REVOKED_NEW_CHILDREN_MARKER}" "Codex: children created this run must skip the fetch and render with --revoked false"
+assert_file_contains "${REFINE_CODEX}" "${REVOKED_RETAINED_MARKER}" "Codex: a retained sibling must get no fetch, render or label change"
+assert_file_contains "${REFINE_CODEX}" "${REVOKED_AUTHOR_MARKER}" "Codex: the marker's author must be stated as not checked"
+assert_file_contains "${REFINE_CODEX}" "${REVOKED_VALUE_MARKER}" "Codex must say which revoked value each render receives"
+assert_count "${REFINE_CODEX}" "${RENDER_REVOKED_ARGS_MARKER}" 1 "the Codex render template must pass --revoked after --visual-check"
+assert_file_contains "${REFINE_CODEX}" "${SOURCE_DRIFT_MARKER}" "Codex: the source child's automerge:ok change must be authorization-sensitive drift"
+assert_file_contains "${REFINE_CODEX}" "${CODEX_CLEANUP_MARKER}" "Codex cleanup sentence must name the comments scratch files"
+assert_file_lacks "${REFINE_CODEX}" "${CODEX_STALE_CLEANUP_MARKER}" "Codex must drop the cleanup sentence that omits the comments files"
+
+# flow/docs/comment-attribution.md: the `automerge-revoked` row lists the refine
+# Confirmation Gate as a consumer and no longer says nothing reads it back. The
+# phrase also sits in OTHER rows (review-stop, publish-stop), so the check is
+# scoped to the one row.
+COMMENT_ATTRIBUTION="${FLOW_DIR}/docs/comment-attribution.md"
+registry_row() {
+  # registry_row <file> <kind> — the table line that starts with the kind's cell.
+  grep -F -- "| \`$2\` |" "$1"
+}
+check_revoked_row() {
+  # check_revoked_row <label> <file> — asserts the row carries the new consumer
+  # and not the retired claim; no fail() inside a substitution.
+  local label="$1" file="$2" row rows
+  [[ -f "${file}" ]] || { fail "${label}: file not found: ${file}"; return; }
+  row="$(registry_row "${file}" 'automerge-revoked')"
+  rows="$(printf '%s\n' "${row}" | grep -c .)"
+  assert_eq "${label}: exactly one automerge-revoked row" "${rows}" "1"
+  [[ "${row}" == *'refine Confirmation Gate'* ]] || fail "${label}: the row must list the refine Confirmation Gate as a consumer"
+  [[ "${row}" == *'`skills/refine/SKILL.md` step 4'* ]] || fail "${label}: the row must point at skills/refine/SKILL.md step 4"
+  [[ "${row}" == *'`automation-section.sh revoked`'* ]] || fail "${label}: the row must name automation-section.sh revoked"
+  [[ "${row}" == *'`isCenciAuthored` (`watch/internal/dispatch/resume.go`)'* ]] || fail "${label}: the row must keep the isCenciAuthored consumer text"
+  [[ "${row}" != *'no flow code reads it back'* ]] || fail "${label}: the row must not say no flow code reads it back"
+}
+check_revoked_row "comment-attribution registry" "${COMMENT_ATTRIBUTION}"
+for needle in 'refine reads this marker by identity' 'without an author check' 'a forged marker can only cause a withhold' 'Renaming the literal disables refine'; do
+  assert_file_contains "${COMMENT_ATTRIBUTION}" "${needle}" "the registry note on refine's by-identity read"
+done
+
+# Non-vacuity for the row scope: "no flow code reads it back" in another row must
+# not fail the check, and in the automerge-revoked row it must.
+cat > "${WORK}/attribution-good.md" <<'DOC' || fail "cannot write the attribution fixture"
+| `review-stop` | a | b | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket — no flow code reads it back |
+| `automerge-revoked` | c | d | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); the refine Confirmation Gate (`skills/refine/SKILL.md` step 4 / `codex.md`, via `automation-section.sh revoked`) |
+DOC
+cat > "${WORK}/attribution-stale.md" <<'DOC' || fail "cannot write the attribution fixture"
+| `review-stop` | a | b | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket |
+| `automerge-revoked` | c | d | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); the refine Confirmation Gate (`skills/refine/SKILL.md` step 4 / `codex.md`, via `automation-section.sh revoked`) — no flow code reads it back |
+DOC
+failures_before=${failures}
+check_revoked_row "row scope self-test (good fixture)" "${WORK}/attribution-good.md"
+assert_eq "row scope self-test: a good fixture with the phrase in another row raises no failure" "${failures}" "${failures_before}"
+# The stale fixture carries every required consumer string, so the retired phrase
+# is its only violation: the check must raise exactly one failure.
+check_revoked_row "row scope self-test (stale fixture)" "${WORK}/attribution-stale.md" 2> "${WORK}/attribution-stale.err"
+if [[ "${failures}" -ne $((failures_before + 1)) ]]; then
+  fail "row scope self-test: the retired phrase alone must raise exactly one failure (got $((failures - failures_before)))"
+else
+  failures=${failures_before}
+fi
+
 # Refiner: single-line rationale, untrusted existing section, stale claim gone.
 assert_file_lacks "${REFINER_AGENT}" "${REFINER_STALE_MARKER}" "must drop the stale not-written-into-the-body sentence"
 assert_file_contains "${REFINER_AGENT}" "${REFINER_SINGLE_LINE_MARKER}" "must require a one-line, secret-free rationale"
@@ -1159,12 +1498,27 @@ assert_file_contains "${REFINER_AGENT}" "${REFINER_UNTRUSTED_MARKER}" "must trea
 
 # P7: section 4 of the autonomous-loop doc explains where the reason lives.
 SECTION4="$(section_between "${LOOP_DOC}" '^### 4\. ' '^### 5\. ')"
+# #1723 (AC14): refinement no longer re-grants a revoked grant. Each needle is
+# kept on one source line of the hard-wrapped doc.
+SECTION4_NEEDLES=(
+  '`### Automation`'
+  '`cenci-automerge-revoked`'
+  'babysit reads only the label'
+  'refinement will not re-grant `automerge:ok`'
+  'while a `cenci-automerge-revoked` comment is on the ticket'
+  'withholds with deciding factor `automerge-revoked comment`'
+  'a human re-adds the label after review'
+  'including after any re-refine'
+  'posts no comment when the label was already absent'
+)
 if [[ -z "${SECTION4}" ]]; then
   fail "P7: could not extract section 4 of docs/autonomous-loop.md"
 else
-  for needle in '`### Automation`' '`cenci-automerge-revoked`' 'babysit reads only the label'; do
+  for needle in "${SECTION4_NEEDLES[@]}"; do
     [[ "${SECTION4}" == *"${needle}"* ]] || fail "P7: docs/autonomous-loop.md section 4 must mention ${needle}"
   done
+  # The old promise is gone: nothing re-applies a revoked grant.
+  [[ "${SECTION4}" != *'may re-apply'* ]] || fail "P7: docs/autonomous-loop.md section 4 must not say refinement may re-apply a revoked grant"
 fi
 
 # #1707: section 4 names the size deciding factor and the split-parent rule.
@@ -1176,20 +1530,18 @@ if [[ -n "${SECTION4}" ]]; then
 fi
 
 # Non-vacuity for the section extractor: a doc whose section 4 lacks the terms
-# while section 5 carries them must not satisfy the pin.
-cat > "${WORK}/loop-injected.md" <<'DOC' || fail "cannot write injected loop doc"
-### 3. Earlier
-text
-### 4. Arm the merge
-nothing relevant here
-### 5. Start the loop
-`### Automation` `cenci-automerge-revoked` babysit reads only the label
-DOC
+# while section 5 carries every needle must not satisfy the pin.
+{
+  printf '### 3. Earlier\ntext\n### 4. Arm the merge\nnothing relevant here\n### 5. Start the loop\n'
+  printf '%s\n' "${SECTION4_NEEDLES[@]}"
+} > "${WORK}/loop-injected.md" || fail "cannot write injected loop doc"
 INJECTED="$(section_between "${WORK}/loop-injected.md" '^### 4\. ' '^### 5\. ')"
 [[ -n "${INJECTED}" ]] || fail "section extractor self-test: injected section 4 came back empty"
-if [[ "${INJECTED}" == *'`cenci-automerge-revoked`'* ]]; then
-  fail "section extractor self-test: terms from section 5 leaked into section 4"
-fi
+for needle in "${SECTION4_NEEDLES[@]}"; do
+  if [[ "${INJECTED}" == *"${needle}"* ]]; then
+    fail "section extractor self-test: a section 5 needle leaked into section 4: ${needle}"
+  fi
+done
 
 echo "refine-automation-section.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]
