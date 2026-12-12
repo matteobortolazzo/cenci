@@ -175,6 +175,44 @@ func TestDispatchState_MarshalsAllTaggedFields(t *testing.T) {
 	}
 }
 
+// -- DispatchState.Stalled (#1710) --------------------------------------------
+
+// TestDispatchState_StalledWireShape pins the new field's wire keys and that it
+// is absent (not null, not []) when no repo is stalled, so an older reader and a
+// healthy snapshot are byte-identical to before.
+func TestDispatchState_StalledWireShape(t *testing.T) {
+	healthy, err := json.Marshal(watch.DispatchState{Enabled: true, Stalled: []watch.DispatchStall{}})
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if strings.Contains(string(healthy), "stalled") {
+		t.Errorf("DispatchState with no stalled repo = %s, want no stalled key", healthy)
+	}
+
+	state := watch.DispatchState{Stalled: []watch.DispatchStall{{
+		Repo:    "o/r",
+		Session: "work",
+		Socket:  "/tmp/tmux-1000/cenci",
+		Recover: "cenci up from the o/r checkout",
+	}}}
+	data, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	want := `{"enabled":false,"daemon_running":false,"pass_running":false,"last_dispatched":0,"last_skipped":0,"stalled":[{"repo":"o/r","session":"work","socket":"/tmp/tmux-1000/cenci","recover":"cenci up from the o/r checkout"}]}`
+	if string(data) != want {
+		t.Errorf("stalled DispatchState JSON = %s, want %s", data, want)
+	}
+
+	var back watch.DispatchState
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(back.Stalled, state.Stalled) {
+		t.Errorf("round trip Stalled = %+v, want %+v", back.Stalled, state.Stalled)
+	}
+}
+
 // -- WindowState.NativeMeasurement (#1450) ----------------------------------
 
 func ptr[T any](v T) *T { return &v }

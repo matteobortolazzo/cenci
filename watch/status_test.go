@@ -1309,3 +1309,91 @@ func TestWidgetJSON_ShapeUnchangedByAssociationFields(t *testing.T) {
 		t.Errorf("widget-json leaked the association fields: %s", outputs[1])
 	}
 }
+
+// --- Dispatch stalled lines (#1710) ------------------------------------------
+
+// runStatusAndLoopStatus serves one daemon snapshot carrying dispatch and returns
+// the stdout of `cenci status` and of `cenci dispatch loop status` against it.
+// Both read the same broadcast socket, so they go through the shared renderer
+// the way a real daemon's snapshot does. The run is isolated like
+// runNativeStatus (its own XDG dirs and socket directory).
+func runStatusAndLoopStatus(t *testing.T, dispatchState watch.DispatchState) (status, loopStatus string) {
+	t.Helper()
+	base, err := os.MkdirTemp("", "cenci")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	socketDir := filepath.Join(base, "run")
+	if err := os.Mkdir(socketDir, 0o700); err != nil {
+		t.Fatalf("mkdir socket dir: %v", err)
+	}
+
+	socket := filepath.Join(socketDir, "cenci.sock") // watch.DefaultSocketPath() under CENCI_SOCKET_DIR
+	srv, err := ipc.NewServer(socket)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go srv.Accept(ctx)
+	time.Sleep(20 * time.Millisecond)
+
+	srv.Broadcast(ipc.StateSnapshot{Dispatch: &dispatchState})
+	time.Sleep(20 * time.Millisecond)
+
+	env := append(os.Environ(),
+		"XDG_CONFIG_HOME="+filepath.Join(base, "config"),
+		"XDG_STATE_HOME="+filepath.Join(base, "state"),
+		"CENCI_SOCKET_DIR="+socketDir,
+	)
+	run := func(args ...string) string {
+		cmd := exec.Command(binaryPath, args...)
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("%v: %v\nstdout:\n%s\nstderr:\n%s", args, err, stdout.String(), stderr.String())
+		}
+		return stdout.String()
+	}
+	status = run("status", "-socket", socket, "-event-socket", filepath.Join(base, "nope-events.sock"))
+	loopStatus = run("dispatch", "loop", "status")
+	return status, loopStatus
+}
+
+// P3: a stalled repo prints one `stalled:` line in `cenci status` and in
+// `dispatch loop status`, naming the repo, the quoted session, the socket and
+// the recovery command, and a snapshot without a stall prints none.
+func TestStatusAndDispatchLoopStatus_PrintOneStalledLinePerStalledRepo(t *testing.T) {
+	healthy := watch.DispatchState{Enabled: true, DaemonRunning: true, Interval: "5m"}
+	stalled := healthy
+	stalled.Stalled = []watch.DispatchStall{
+		{Repo: "o/a", Session: "work", Socket: "/tmp/tmux-1000/cenci", Recover: "cd /src/a && cenci up"},
+		{Repo: "o/b", Session: "my work", Socket: "/tmp/tmux-1000/default", Recover: `start session "my work" on /tmp/tmux-1000/default, or re-point it with cenci dispatch enroll --session <name>`},
+	}
+	wantLines := []string{
+		`  stalled: o/a session "work" missing on /tmp/tmux-1000/cenci; recover: cd /src/a && cenci up`,
+		`  stalled: o/b session "my work" missing on /tmp/tmux-1000/default; recover: start session "my work" on /tmp/tmux-1000/default, or re-point it with cenci dispatch enroll --session <name>`,
+	}
+
+	status, loopStatus := runStatusAndLoopStatus(t, stalled)
+	for name, out := range map[string]string{"cenci status": status, "cenci dispatch loop status": loopStatus} {
+		for _, want := range wantLines {
+			if n := strings.Count(out, want+"\n"); n != 1 {
+				t.Errorf("%s printed the line %q %d times, want once:\n%s", name, want, n, out)
+			}
+		}
+		if n := strings.Count(out, "stalled:"); n != 2 {
+			t.Errorf("%s printed %d stalled lines, want 2:\n%s", name, n, out)
+		}
+	}
+
+	status, loopStatus = runStatusAndLoopStatus(t, healthy)
+	for name, out := range map[string]string{"cenci status": status, "cenci dispatch loop status": loopStatus} {
+		if strings.Contains(out, "stalled") {
+			t.Errorf("%s printed a stalled line with no stalled repo:\n%s", name, out)
+		}
+	}
+}

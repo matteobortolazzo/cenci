@@ -128,7 +128,9 @@ What it does, in order:
    this run created gets a `board` window running `lazyboards` (skipped when
    `lazyboards` is not installed; a failed window creation only warns). An existing
    session is left as it is.
-4. Enters the session, depending on where you ran it:
+4. When run from the checkout of an enrolled repo (see below), also ensures that repo's
+   configured dispatch session on the same server.
+5. Enters the `cenci` session, depending on where you ran it:
    - outside tmux: attaches to the `cenci` session;
    - inside the cenci server (`$TMUX` names the cenci socket): switches the current
      client to the `cenci` session;
@@ -139,9 +141,21 @@ Exit codes: `0` success, `1` any failure (missing config, no `tmux` binary, a fa
 tmux call) or the personal-server refusal, `2` usage error (an unknown flag or extra
 argument).
 
-`cenci up` only creates the session named `cenci`. A repo whose `repos[].session` names
-a different session needs that session to exist on the server dispatch probes, or its
-`session` re-pointed with `cenci dispatch enroll --session <name>`.
+**Recovering a repo's dispatch session (#1710).** Dispatch and the daemon never create a
+tmux session or start a tmux server; `cenci up` (and `cenci autonomy setup`) do. Run from
+inside the checkout of an enrolled repo (the working directory, symlinks resolved, equals
+or sits under that repo's `repos[].dir`; the longest match wins) whose mode is not
+`legacy`, that has no local work hold and whose `repos[].session` is set to a name other
+than `cenci`, `cenci up` also creates that session, detached, on the cenci server when it
+is missing, and prints `created session "<session>" for <owner/repo> on <socket>`. Like
+the `cenci` session it has no `board` window, and it has no start directory. An existing
+session is left untouched, and a lost create race re-probes and continues as existing
+with exit 0. A failure to create it prints one `cenci up: warning:` line on stderr and
+`cenci up` still ensures and enters the `cenci` session. From any other directory, an
+unenrolled repo, or a `legacy`-mode repo (whose session lives on the server its caller
+selects, not the cenci server), `cenci up` behaves as before and creates only the `cenci`
+session: start the legacy session on its server, or re-point it with
+`cenci dispatch enroll --session <name>`.
 
 ## How live status reaches you
 
@@ -1290,6 +1304,30 @@ repo's configured session itself failed), ranked in that order after
 `reconcile_state_unreadable` and ahead of `dispatch_pass_failed`; detailed errors stay in
 daemon logs.
 
+**Stalled repos (#1710).** When a repo's configured session is found absent on
+`dispatch.sessionMissingPasses` consecutive probed passes (the dispatch
+`sessionMissingPasses` key, default `3`), the state gains a `stalled` array (omitted from the
+JSON when empty) with one `{repo, session, socket, recover}` record per stalled repo, and
+the human output prints one line per record, after the loop fields:
+
+```console
+  stalled: acme/widgets session "widgets" missing on /tmp/tmux-1000/cenci; recover: cd /home/me/widgets && cenci up
+```
+
+The recovery is `cenci up` run from the repo's `repos[].dir` for a configured-mode repo,
+and `start session "<s>" on <socket>, or re-point it with cenci dispatch enroll --session <name>`
+for a legacy-mode one. A `dir` containing anything outside `[A-Za-z0-9_./~+-]` is
+`%q`-quoted, so config text cannot forge a line. The same condition raises one synthetic
+`failed` attention entry named `<owner/repo> dispatch stalled` and one
+`dispatch: loop stalled for <owner/repo>: session "<s>" missing on <socket>; recover: <command>`
+log line. Both, and the `stalled:` line, clear on the first probed pass that finds the
+session. The loop counts in memory only: a pass that probed nothing for the repo (no
+`Planned`, `Input Needed` or `Refined` ticket) or whose probe failed neither counts nor
+clears, a repo put on a deliberate work hold (for example mode `off`) drops its stall at
+once, a daemon restart starts at 0, and turning the loop off drops every count and stall. Only the daemon's loop tracks this; `cenci dispatch --once`, `--dry-run` and the
+foreground `--interval` loop never raise one. `cenci status` prints the same line
+through the shared renderer.
+
 This daemon-embedded path (`dispatch loop on` alongside a running `cenci daemon`)
 is the canonical way to run dispatch continuously. `cenci dispatch --interval
 <duration>` (see [Auto-dispatch](#auto-dispatch-cenci-dispatch)) remains a
@@ -1656,8 +1694,14 @@ failing gate is the logged skip reason):
    resolved once per pass, before any decision, for every repo holding a `Planned`,
    `Input Needed` or `Refined` ticket, with one probe per distinct trimmed session
    name, so repos sharing a session share one probe. Each ineligible repo logs one
-   `dispatch:` line naming its remedy (for an absent or unreachable session, the probed
-   tmux server and `cenci up`, which starts the cenci server and its `cenci` session).
+   `dispatch:` line naming its remedy: an absent session names the probed tmux server and
+   a per-mode recovery (a configured-mode repo: `cd <dir> && cenci up`, which creates the
+   repo's session; a legacy-mode repo: start the session on that server, or re-point it
+   with `cenci dispatch enroll --session <name>`), and an unreachable one names the
+   probed server and `cenci up`, which starts the cenci server. A `session absent` skip
+   also carries absence notes and, after `dispatch.sessionMissingPasses` absent passes,
+   the daemon loop raises a `stalled:` notice (see `dispatch.sessionMissingPasses` in the
+   dispatch configuration table and "Stalled repos" under the loop toggle).
    It applies to every pickup type, and because it
    sits ahead of the cap a misconfigured repo's ticket never takes a slot a healthy
    repo could use. The probe and the spawn both use the trimmed configured name;
@@ -2529,6 +2573,7 @@ Dispatch reads the same `config.json` as `run`, under a top-level `"dispatch"` b
     "planRefined": false,
     "gracePeriod": "5m",
     "retryBudget": 2,
+    "sessionMissingPasses": 3,
     "daemonInterval": "5m",
     "defaultAgent": "claude",
     "model": "claude-sonnet-5",
@@ -2544,7 +2589,7 @@ Dispatch reads the same `config.json` as `run`, under a top-level `"dispatch"` b
 
 | Key | Default | Purpose |
 |-----|---------|---------|
-| `repos` | — | Repos to scan; each entry requires `repo`, `dir` (holds that repo's `.plans/` and git tree), and `session` (the tmux session that repo's dispatched windows target — never an ambient/current session). Normally managed via `cenci dispatch enroll`/`unenroll` (see [Enrollment](#enrollment-cenci-dispatch-enrollunenrollstatus)) rather than hand-edited, though hand-editing remains supported. A repo whose `session` is empty, names a tmux session that doesn't exist on the probed server, or whose session probe fails has its tickets skipped for that pass with `session unconfigured`, `session absent` or `session probe failed` (each logged once: `dispatch: no target tmux session for <repo>; set repos[].session in <config path>`, the "not found on tmux server <socket>" line whose remedy is [`cenci up`](#starting-the-cenci-session-cenci-up) (which creates the `cenci` session) or `cenci dispatch enroll --session <name>` for another existing session, or the "probing configured session ... failed" line, which names the probed server and `cenci up`). Explicit autonomy modes use the dedicated cenci server for both the probe and launch. Legacy enrollment uses the first field of `$TMUX` when dispatch runs inside tmux, else the cenci server. The check runs before the concurrency cap, so every other enrolled repo still dispatches normally in the same pass and never loses a slot to it (see [Pickup rules and gates](#pickup-rules-and-gates)). |
+| `repos` | — | Repos to scan; each entry requires `repo`, `dir` (holds that repo's `.plans/` and git tree), and `session` (the tmux session that repo's dispatched windows target — never an ambient/current session). Normally managed via `cenci dispatch enroll`/`unenroll` (see [Enrollment](#enrollment-cenci-dispatch-enrollunenrollstatus)) rather than hand-edited, though hand-editing remains supported. A repo whose `session` is empty, names a tmux session that doesn't exist on the probed server, or whose session probe fails has its tickets skipped for that pass with `session unconfigured`, `session absent` or `session probe failed` (each logged once: `dispatch: no target tmux session for <repo>; set repos[].session in <config path>`, the "not found on tmux server <socket>" line, whose `recover:` text for a configured-mode repo is `cd <dir> && cenci up` (run from the repo's checkout, which [creates that repo's session](#starting-the-cenci-session-cenci-up)) and for a legacy-mode repo is to start the session on that server; both also offer `cenci dispatch enroll --session <name>` to point at another existing session, or the "probing configured session ... failed" line, which names the probed server and `cenci up`). A `session absent` skip also carries `; no tmux server on <socket>` or `; server running, no session "<s>"`, plus `; a session "<s>" exists on the default tmux server <socket>` when the same name lives on the default server, and the daemon loop raises a `stalled:` notice after `sessionMissingPasses` absent passes. Explicit autonomy modes use the dedicated cenci server for both the probe and launch. Legacy enrollment uses the first field of `$TMUX` when dispatch runs inside tmux, else the cenci server. The check runs before the concurrency cap, so every other enrolled repo still dispatches normally in the same pass and never loses a slot to it (see [Pickup rules and gates](#pickup-rules-and-gates)). |
 | `repos[].filters` | none | Optional machine-local pickup filter on a `repos` entry: `milestones` (repo-local numbers), `labelsAll`, `labelsAny`, `labelsNone`. Dimensions AND together; omitted, `{}` and empty lists mean no restriction; an unknown key, `null`, wrong type or invalid entry is a config error that stops every repo for that pass. Read only from this user config, never a committed `.cenci/config.json`. See [Machine-local filters](#machine-local-filters) |
 | `repos[].concurrencyCap` | none | Optional lower worker limit for one `repos` entry: an integer `>= 0`, counting that repo's held workers (dispatch launches and babysit repairs). The effective cap is the lower of this and `concurrencyCap`, so a value above the machine cap is clamped to it; `0` admits nothing for that repo (`repo concurrency cap reached`) while other repos still admit. `null`, a negative number, a non-integer or any other type is a config error naming `dispatch.repos[].concurrencyCap`. `cenci dispatch status` prints a `capacity <owner/repo>: <used>/<cap> slots` line for each repo with a cap. See [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) |
 | `repos[].stopQuestions` | `"ticket"` | Optional per-repo choice of where a dispatched Claude session asks its stop questions (#1630): `"ticket"` (the default: the question goes to the ticket as an `Input Needed` escalation) or `"pane"` (the session asks it in its own tmux pane and waits). An absent key or `null` means `"ticket"`; any other value (`""`, `"PANE"`, `"pane "`, a number, a boolean, an object) is a config error naming `dispatch.repos[<i>] (<owner/repo>).stopQuestions`, and the pass is skipped. For a `"pane"` repo, every Claude session `cenci dispatch` launches (planning, re-plan, resume and implement) carries `CENCI_STOP_QUESTIONS=pane` beside `CENCI_ATTENDED=0`, and the sandbox launcher forwards it into the agent's exec environment; a Codex launch never carries it. Pane mode never makes a session attended (see **Who is unattended**), and a waiting pane session pauses pickups and keeps its slot (see [Pickup rules and gates](#pickup-rules-and-gates)). Read only from this user config |
@@ -2559,6 +2604,7 @@ Dispatch reads the same `config.json` as `run`, under a top-level `"dispatch"` b
 | `gracePeriod` | `5m` | How long the failure signal must hold continuously before the reconciler recovers a stranded ticket (Go duration string) |
 | `retryBudget` | `2` | Retries (`Working` → `Planned`) a stranded ticket gets before it is marked `dispatch-failed`; an explicit `0` disables retries |
 | `oomRetryBudget` | `3` | OOM-classified recoveries (the session was killed by the out-of-memory killer; see [Failure reconciliation](#failure-reconciliation)) a ticket gets before it is marked `dispatch-failed`, counted separately from `retryBudget`; an explicit `0` sends the first OOM recovery straight to `dispatch-failed` (integer; a non-integer, `null` or negative value is a config error) |
+| `sessionMissingPasses` | `3` | Consecutive probed daemon-loop passes that must find a repo's configured `session` absent before the loop raises one `<owner/repo> dispatch stalled` attention entry, one `loop stalled` log line and a `stalled:` line in `cenci status` / `cenci dispatch loop status` (see [Loop toggle](#loop-toggle-cenci-dispatch-loop-onoffstatus)). Integer ≥ 1; `null`, a non-integer or a value below `1` is a config error naming `dispatch.sessionMissingPasses`. In-memory only, so a daemon restart counts again from 0 |
 | `oomBackoff` | `10m` | How long an OOM-recovered ticket waits before dispatch picks it up again (Go duration string; `"0"` disables the wait; see [Pickup rules and gates](#pickup-rules-and-gates)); a malformed, `null` or negative value is a config error |
 | `daemonInterval` | none | Dispatch cadence once the embedded loop is enabled (Go duration string); setting this alone does **not** start dispatch — see `loopEnabled`. Configuration is independently polled at least every 60 seconds; nonpositive values use a 60s internal fallback but are not reported as a configured interval |
 | `loopEnabled` | `false` | Explicitly toggles the embedded fleet dispatch loop; managed via `cenci dispatch loop on\|off` (see [Loop toggle](#loop-toggle-cenci-dispatch-loop-onoffstatus)). Defaults to disabled — a bare `daemonInterval` no longer auto-enables the loop; run `dispatch loop on` (or set `loopEnabled: true` directly) to start dispatching |
@@ -5454,6 +5500,12 @@ Dispatch loop: enabled
   last_dispatched: 2
   last_skipped: 0
 ```
+
+While a repo's configured tmux session is stalled (missing for `dispatch.sessionMissingPasses`
+consecutive probed passes), the dispatch loop block also prints one
+`  stalled: <owner/repo> session "<s>" missing on <socket>; recover: <command>` line per
+repo, and none after the session is found again (see
+[Loop toggle](#loop-toggle-cenci-dispatch-loop-onoffstatus)).
 
 The two indented `context:` and `plan quota (native, session-scoped):` lines appear
 only under a session that has sent a native measurement (see

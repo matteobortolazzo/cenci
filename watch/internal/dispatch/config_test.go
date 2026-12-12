@@ -588,6 +588,83 @@ func TestLoadConfig_MemoryHeadroom_RejectsInvalid(t *testing.T) {
 	}
 }
 
+// -- dispatch.sessionMissingPasses (#1710) ------------------------------------
+
+func writeSessionMissingConfig(t *testing.T, raw string) string {
+	t.Helper()
+	body := `{"dispatch": {"concurrencyCap": 2`
+	if raw != "" {
+		body += `, "sessionMissingPasses": ` + raw
+	}
+	body += `}}`
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+	return path
+}
+
+// TestLoadConfig_SessionMissingPasses_DefaultAndExplicit: an absent key (or no
+// config at all) resolves to 3, and a configured integer >= 1 wins without
+// disturbing its neighbours.
+func TestLoadConfig_SessionMissingPasses_DefaultAndExplicit(t *testing.T) {
+	const want = 3
+	if got := DefaultConfig().SessionMissingPasses; got != want {
+		t.Errorf("DefaultConfig().SessionMissingPasses = %d, want %d", got, want)
+	}
+	for name, path := range map[string]string{
+		"dispatch block without the key": writeSessionMissingConfig(t, ""),
+		"no config file":                 filepath.Join(t.TempDir(), "absent.json"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.SessionMissingPasses != want {
+				t.Errorf("cfg.SessionMissingPasses = %d, want the default %d", cfg.SessionMissingPasses, want)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		raw  string
+		want int
+	}{{`1`, 1}, {`7`, 7}} {
+		t.Run("explicit "+tc.raw, func(t *testing.T) {
+			cfg, err := LoadConfig(writeSessionMissingConfig(t, tc.raw))
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.SessionMissingPasses != tc.want {
+				t.Errorf("cfg.SessionMissingPasses = %d, want %d", cfg.SessionMissingPasses, tc.want)
+			}
+			if cfg.ConcurrencyCap != 2 {
+				t.Errorf("cfg.ConcurrencyCap = %d, want 2 (neighbouring key unaffected)", cfg.ConcurrencyCap)
+			}
+		})
+	}
+}
+
+// TestLoadConfig_SessionMissingPasses_RejectsInvalid: P8, a null, non-integer
+// or below-1 value fails the load with an error naming the key and the path.
+func TestLoadConfig_SessionMissingPasses_RejectsInvalid(t *testing.T) {
+	for _, raw := range []string{`null`, `"3"`, `1.5`, `0`, `-2`, `true`, `[3]`} {
+		t.Run(raw, func(t *testing.T) {
+			path := writeSessionMissingConfig(t, raw)
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatalf("LoadConfig with sessionMissingPasses %s returned nil error, want an error", raw)
+			}
+			if !strings.Contains(err.Error(), "dispatch.sessionMissingPasses") {
+				t.Errorf("error %q must name dispatch.sessionMissingPasses", err)
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("error %q must name the config path %s", err, path)
+			}
+		})
+	}
+}
+
 // -- dispatch.oomRetryBudget / dispatch.oomBackoff (#1291) -------------------
 
 // writeOOMConfig writes a config.json whose dispatch block carries the given

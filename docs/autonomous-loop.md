@@ -817,7 +817,22 @@ its parked notice on the ticket and sets `Input Needed`.
 handed out, each repo's configured `repos[].session` is checked once per pass. A repo
 with no session, a session tmux doesn't have, or a probe that fails has its tickets
 skipped under that reason, and the slot goes to a healthy repo instead. Dispatch never
-falls back to whichever tmux session happens to be current.
+falls back to whichever tmux session happens to be current, and neither dispatch nor the
+daemon ever creates a session or starts a tmux server. For a configured-mode repo the
+recovery is `cenci up` run from that repo's checkout (`repos[].dir`): it creates the
+missing session on the cenci server and prints `created session "<s>" for <owner/repo> on
+<socket>`, leaves an existing session alone, and still enters the `cenci` session. For a
+legacy-mode repo `cenci up` creates no repo session, so start the session on its server or
+re-point it with `cenci dispatch enroll --session <name>`. When the daemon's loop finds a
+repo's session absent on `dispatch.sessionMissingPasses` consecutive probed passes (default
+`3`), it raises one `failed` attention entry named `<owner/repo> dispatch stalled`, logs one
+`loop stalled` line and shows a `stalled:` line in `cenci status` and
+`cenci dispatch loop status` naming the session, the socket and that recovery; the entry
+clears on the first probed pass that finds the session. A pass that did not probe the repo
+(no candidate ticket) or whose probe failed neither counts nor clears, a repo put on a
+deliberate work hold (for example mode `off`) drops its stall at once, a daemon restart
+starts the count again at 0, and a one-shot `cenci dispatch --once` or `--dry-run` never
+raises one.
 
 **A preview is only ever one pass.** `cenci dispatch --dry-run` previews a single pass
 and changes nothing. `--dry-run` cannot be combined with `--interval`: that command exits
@@ -907,7 +922,7 @@ follow the reason after `; `; it never changes the outcome.
 | `skip: parent with open sub-issues` | The ticket is a split or tracking parent: it has at least one open native GitHub sub-issue, so no pickup path (planning, re-plan, `Planned` launch, `Input Needed` resume) launches it; its children are unaffected. It clears once every sub-issue is closed |
 | `skip: sub-issue state unreadable` | The ticket's sub-issue summary could not be read from `gh`, so it is held rather than treated as childless |
 | `skip: session unconfigured` | The repo has no `repos[].session`; set one with `cenci dispatch enroll --session <name>` |
-| `skip: session absent` | The configured tmux session does not exist on the probed server; start it with `cenci up` (session `cenci`) or point `repos[].session` at an existing session |
+| `skip: session absent` | The configured tmux session does not exist on the probed server. A configured-mode repo recovers with `cenci up` run from its checkout; a legacy-mode repo starts the session on its server or re-points `repos[].session` with `cenci dispatch enroll --session <name>`. The line may carry `; no tmux server on <socket>` (nothing listens there) or `; server running, no session "<s>"`, and `; a session "<s>" exists on the default tmux server <socket>` when the same name lives on the default server. After `dispatch.sessionMissingPasses` absent passes the loop adds a `stalled:` notice |
 | `skip: session probe failed` | tmux could not be asked whether the session exists |
 | `skip: planning held: <why>` (a re-plan: `skip: plan stale, re-plan blocked: planning held: <why>`) | The planning trust gate held an unattended pickup or re-plan; `<why>` is `ticket author lacks write permission`, `comment <id> author not trusted`, `ticket trust unresolved`, `ticket trust permission unresolved` or `ticket trust probe unrecognized`. See the Trust boundary note above and [watch's planning trust gate](../watch/docs/dispatch-reconcile.md#planning-trust-gate-847) |
 | `...; session not probed (dry-run)` | A preview: dry runs never ask tmux, so the session is unverified |

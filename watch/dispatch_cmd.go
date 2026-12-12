@@ -604,6 +604,13 @@ func renderDispatchState(state watch.DispatchState) string {
 		}
 	}
 
+	// One line per repo whose configured tmux session the loop found missing on
+	// enough consecutive passes (#1710), with the command that recovers it. The
+	// session is %q-quoted like every other session name the loop prints.
+	for _, stall := range state.Stalled {
+		fmt.Fprintf(&b, "  stalled: %s session %q missing on %s; recover: %s\n", stall.Repo, stall.Session, stall.Socket, stall.Recover)
+	}
+
 	if state.ResolveError != "" {
 		fmt.Fprintf(&b, "  resolve_error: %s\n", state.ResolveError)
 	}

@@ -192,6 +192,16 @@ func CenciSocketPath() (string, error) {
 	return filepath.Join(dir, "cenci"), nil
 }
 
+// DefaultSocketPath returns the path of the default tmux server's socket,
+// <trusted dir>/default: where a bare `tmux` puts it (#1710).
+func DefaultSocketPath() (string, error) {
+	dir, err := TrustedSocketDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "default"), nil
+}
+
 // ResolveSocket returns the first comma-separated field of $TMUX when it is set
 // and non-empty (tmux's own "<socket>,<server pid>,<session id>" value), else
 // the cenci socket under TrustedSocketDir. A non-empty $TMUX field is returned

@@ -17,6 +17,8 @@ package dispatch
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,6 +31,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -606,8 +609,11 @@ func recordClears(t *testing.T) *[]string {
 // TestSessionGate_ThreeDistinctFailures: a missing repos[].session, an absent
 // configured session and a HasSession error give three distinct reasons and
 // three distinct sentinels, each with zero EditLabels and zero launch-state
-// clears for the failed repo. The two tmux remedies name `cenci up` and the
-// probed server (#1433), never a bare default-server tmux command.
+// clears for the failed repo. The tmux remedies name the probed server
+// (#1433), never a bare default-server tmux command. The probe-error remedy
+// names `cenci up`; the absent remedy is per mode (#1710): a legacy repo is
+// told to start its session or re-point it, because `cenci up` creates no repo
+// session for it (the configured-mode text is TestSessionAbsent_RecoveryTextByMode).
 func TestSessionGate_ThreeDistinctFailures(t *testing.T) {
 	const probedSocket = "/s/probed"
 	sentinels := []error{ErrSessionUnconfigured, ErrSessionMissing, ErrSessionProbeFailed}
@@ -627,7 +633,7 @@ func TestSessionGate_ThreeDistinctFailures(t *testing.T) {
 		}, "session unconfigured", ErrSessionUnconfigured, "set repos[].session in", "", false, ""},
 		{"absent", "ghost", func(t *testing.T) *sessionProbeController {
 			return &sessionProbeController{t: t, live: map[string]bool{}}
-		}, "session absent", ErrSessionMissing, "cenci up", "tmux new-session -d -s", true, "cenci dispatch enroll --session"},
+		}, "session absent", ErrSessionMissing, `start session "ghost" on ` + probedSocket, "tmux new-session -d -s", false, "cenci dispatch enroll --session"},
 		{"probe error", "ghost", func(t *testing.T) *sessionProbeController {
 			return &sessionProbeController{t: t, probeErrs: map[string]error{"ghost": errors.New("tmux: lost server")}}
 		}, "session probe failed", ErrSessionProbeFailed, "tmux: lost server", "tmux has-session -t", true, ""},
@@ -822,6 +828,394 @@ func TestSessionGate_DryRunResolvesNoSocket(t *testing.T) {
 	if len(ctrl.hasSessionCalls) != 0 {
 		t.Errorf("HasSession calls = %v, want none on a dry run", ctrl.hasSessionCalls)
 	}
+}
+
+// -- #1710: absence notes, the default-server hint and the recovery text -------
+
+// presenceCall is one sessionPresenceFn invocation: the socket and session probed.
+type presenceCall struct{ socket, session string }
+
+// stubSessionPresence swaps the classified-probe seam and the default-socket
+// seam for the test, records every probe, and answers each socket from answers
+// (a socket missing from the map answers with an error, like a probe that could
+// not run).
+func stubSessionPresence(t *testing.T, defaultSocket string, answers map[string]func() (tmux.SessionPresence, error)) *[]presenceCall {
+	t.Helper()
+	var calls []presenceCall
+	restorePresence, restoreDefault := sessionPresenceFn, defaultTmuxSocketFn
+	sessionPresenceFn = func(socket, session string) (tmux.SessionPresence, error) {
+		calls = append(calls, presenceCall{socket, session})
+		if answer, ok := answers[socket]; ok {
+			return answer()
+		}
+		return 0, errors.New("no stubbed answer for " + socket)
+	}
+	defaultTmuxSocketFn = func() (string, error) {
+		if defaultSocket == "" {
+			return "", errors.New("default tmux socket unresolvable")
+		}
+		return defaultSocket, nil
+	}
+	t.Cleanup(func() { sessionPresenceFn, defaultTmuxSocketFn = restorePresence, restoreDefault })
+	return &calls
+}
+
+func presence(p tmux.SessionPresence) func() (tmux.SessionPresence, error) {
+	return func() (tmux.SessionPresence, error) { return p, nil }
+}
+
+func presenceErr(err error) func() (tmux.SessionPresence, error) {
+	return func() (tmux.SessionPresence, error) { return 0, err }
+}
+
+// absentSkipLine runs one real pass for a legacy repo whose "work" session is
+// absent on probedSocket and returns the decision and the log.
+func absentSkipLine(t *testing.T, probedSocket string) (Decision, string, error) {
+	t.Helper()
+	t.Setenv("TMUX", probedSocket+",4242,0")
+	failOnSpawn(t)
+	cfg := testConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/r", Dir: t.TempDir(), Session: "work"}}
+	ctrl := &sessionProbeController{t: t, live: map[string]bool{}}
+	var buf bytes.Buffer
+	decisions, err := applyDispatch(cfg, dispatchableDeps(time.Now()), ctrl, &fakeMutator{}, false, &buf)
+	if len(decisions) != 1 {
+		t.Fatalf("decisions = %+v, want one", decisions)
+	}
+	return decisions[0], buf.String(), err
+}
+
+// P5: the skip line tells "nothing listens on the probed socket" from "the
+// server is up but has no such session", on the unchanged `session absent`
+// reason and sentinel.
+func TestSessionAbsent_NotesTellNoServerFromNoSession(t *testing.T) {
+	const probed = "/s/probed"
+	tests := []struct {
+		name     string
+		presence tmux.SessionPresence
+		wantNote string
+	}{
+		{"no server", tmux.SessionNoServer, "no tmux server on /s/probed"},
+		{"server running, no session", tmux.SessionMissing, `server running, no session "work"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubSessionPresence(t, "", map[string]func() (tmux.SessionPresence, error){probed: presence(tt.presence)})
+
+			d, log, err := absentSkipLine(t, probed)
+
+			if d.Reason != "session absent" || d.Note != tt.wantNote {
+				t.Errorf("decision = (%q, note %q), want (%q, note %q)", d.Reason, d.Note, "session absent", tt.wantNote)
+			}
+			if want := "o/r#42 skip: session absent; " + tt.wantNote + "\n"; !strings.Contains(log, want) {
+				t.Errorf("log lacks the noted skip line %q:\n%s", want, log)
+			}
+			if !errors.Is(err, ErrSessionMissing) {
+				t.Errorf("err = %v, want errors.Is(err, ErrSessionMissing)", err)
+			}
+		})
+	}
+}
+
+// P6: a same-name session on the default tmux server is named after the
+// absence note, with the default socket path.
+func TestSessionAbsent_HintNamesSameNameSessionOnDefaultServer(t *testing.T) {
+	const probed, def = "/s/probed", "/s/default"
+	calls := stubSessionPresence(t, def, map[string]func() (tmux.SessionPresence, error){
+		probed: presence(tmux.SessionNoServer),
+		def:    presence(tmux.SessionLive),
+	})
+
+	d, log, _ := absentSkipLine(t, probed)
+
+	wantNote := `no tmux server on /s/probed; a session "work" exists on the default tmux server /s/default`
+	if d.Note != wantNote {
+		t.Errorf("note = %q, want %q", d.Note, wantNote)
+	}
+	if want := "o/r#42 skip: session absent; " + wantNote + "\n"; !strings.Contains(log, want) {
+		t.Errorf("log lacks the hinted skip line %q:\n%s", want, log)
+	}
+	if want := []presenceCall{{probed, "work"}, {def, "work"}}; !reflect.DeepEqual(*calls, want) {
+		t.Errorf("presence probes = %v, want %v", *calls, want)
+	}
+}
+
+// The hint is for another server: a legacy repo whose $TMUX already is the
+// default server never probes it a second time and never hints at itself.
+func TestSessionAbsent_NoHintWhenTheProbedServerIsTheDefaultServer(t *testing.T) {
+	const probed = "/s/default"
+	calls := stubSessionPresence(t, probed, map[string]func() (tmux.SessionPresence, error){probed: presence(tmux.SessionMissing)})
+
+	d, _, _ := absentSkipLine(t, probed)
+
+	if d.Note != `server running, no session "work"` {
+		t.Errorf("note = %q, want only the absence note", d.Note)
+	}
+	if len(*calls) != 1 {
+		t.Errorf("presence probes = %v, want exactly one (the probed server)", *calls)
+	}
+}
+
+// A same-name session that does not exist on the default server, or a default
+// server that is not running, adds no hint.
+func TestSessionAbsent_NoHintWhenTheDefaultServerHasNoSuchSession(t *testing.T) {
+	const probed, def = "/s/probed", "/s/default"
+	for name, answer := range map[string]func() (tmux.SessionPresence, error){
+		"session missing": presence(tmux.SessionMissing),
+		"no server":       presence(tmux.SessionNoServer),
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubSessionPresence(t, def, map[string]func() (tmux.SessionPresence, error){probed: presence(tmux.SessionNoServer), def: answer})
+
+			d, _, _ := absentSkipLine(t, probed)
+
+			if d.Note != "no tmux server on /s/probed" {
+				t.Errorf("note = %q, want only the absence note", d.Note)
+			}
+		})
+	}
+}
+
+// P24: a failed or timed-out probe of the default server leaves the skip line
+// without the hint and never changes the verdict; the same goes for a failed
+// classification of the probed server (the note is dropped, the verdict stays).
+func TestSessionAbsent_FailedProbesDropTheNoteNotTheVerdict(t *testing.T) {
+	const probed, def = "/s/probed", "/s/default"
+	timeout := fmt.Errorf("tmux has-session: %w", context.DeadlineExceeded)
+	tests := []struct {
+		name     string
+		answers  map[string]func() (tmux.SessionPresence, error)
+		defSock  string
+		wantNote string
+	}{
+		{"default server probe failed", map[string]func() (tmux.SessionPresence, error){probed: presence(tmux.SessionNoServer), def: presenceErr(errors.New("tmux: protocol mismatch"))}, def, "no tmux server on /s/probed"},
+		{"default server probe timed out", map[string]func() (tmux.SessionPresence, error){probed: presence(tmux.SessionNoServer), def: presenceErr(timeout)}, def, "no tmux server on /s/probed"},
+		{"default socket unresolvable", map[string]func() (tmux.SessionPresence, error){probed: presence(tmux.SessionNoServer)}, "", "no tmux server on /s/probed"},
+		{"classification failed", map[string]func() (tmux.SessionPresence, error){probed: presenceErr(timeout), def: presence(tmux.SessionLive)}, def, `a session "work" exists on the default tmux server /s/default`},
+		{"classification says live", map[string]func() (tmux.SessionPresence, error){probed: presence(tmux.SessionLive)}, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stubSessionPresence(t, tt.defSock, tt.answers)
+
+			d, _, err := absentSkipLine(t, probed)
+
+			if d.Action != ActionSkip || d.Reason != "session absent" {
+				t.Errorf("decision = (%q, %q), want a `session absent` skip: the verdict stays HasSession's", d.Action, d.Reason)
+			}
+			if d.Note != tt.wantNote {
+				t.Errorf("note = %q, want %q", d.Note, tt.wantNote)
+			}
+			if !errors.Is(err, ErrSessionMissing) || errors.Is(err, ErrSessionProbeFailed) {
+				t.Errorf("err = %v, want ErrSessionMissing and not ErrSessionProbeFailed", err)
+			}
+		})
+	}
+}
+
+// Both probes run at most once per distinct session per pass: two repos sharing
+// a session share the classification and the hint, and each skip line carries
+// both notes.
+func TestSessionAbsent_SharedSessionIsClassifiedOnce(t *testing.T) {
+	const probed, def = "/s/probed", "/s/default"
+	t.Setenv("TMUX", probed+",4242,0")
+	failOnSpawn(t)
+	calls := stubSessionPresence(t, def, map[string]func() (tmux.SessionPresence, error){
+		probed: presence(tmux.SessionMissing),
+		def:    presence(tmux.SessionLive),
+	})
+	cfg := testConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/a", Session: "work"}, {Repo: "o/b", Session: "work"}}
+	ctrl := &sessionProbeController{t: t, live: map[string]bool{}}
+
+	decisions, _ := applyDispatch(cfg, plannedAcross(time.Now(), repoTicket{"o/a", 1}, repoTicket{"o/b", 2}), ctrl, &fakeMutator{}, false, io.Discard)
+
+	wantNote := `server running, no session "work"; a session "work" exists on the default tmux server /s/default`
+	if len(decisions) != 2 {
+		t.Fatalf("decisions = %d, want one per repo (2)", len(decisions))
+	}
+	for _, d := range decisions {
+		if d.Note != wantNote {
+			t.Errorf("%s#%d note = %q, want %q", d.Ticket.Repo, d.Ticket.Number, d.Note, wantNote)
+		}
+	}
+	if len(*calls) != 2 {
+		t.Errorf("presence probes = %v, want one per server for the shared session", *calls)
+	}
+}
+
+// reportOf runs one real pass with a session report attached and returns the
+// repo's outcome and the log.
+func reportOf(t *testing.T, cfg Config, ctrl *sessionProbeController) (sessionOutcome, string) {
+	t.Helper()
+	failOnSpawn(t)
+	deps := dispatchableDeps(time.Now())
+	deps.SessionReport = &sessionReport{}
+	var buf bytes.Buffer
+	if _, err := applyDispatch(cfg, deps, ctrl, &fakeMutator{}, false, &buf); err != nil && !errors.Is(err, ErrSessionMissing) {
+		t.Fatalf("applyDispatch: %v", err)
+	}
+	return deps.SessionReport.Outcomes["o/r"], buf.String()
+}
+
+// P4: the recovery command of a configured-mode repo is `cenci up` run from its
+// directory, and a legacy repo gets the start-or-re-point text. The same text
+// ends the per-pass `not found` log line.
+func TestSessionAbsent_RecoveryTextByMode(t *testing.T) {
+	const probed = "/s/probed"
+	prOnly := json.RawMessage(`"pr-only"`)
+	tests := []struct {
+		name        string
+		repo        RepoConfig
+		wantRecover string
+		wantSocket  string // "" means the cenci socket
+		forbidLog   string
+	}{
+		{"legacy", RepoConfig{Repo: "o/r", Session: "work"},
+			`start session "work" on /s/probed, or re-point it with cenci dispatch enroll --session <name>`, probed, "cenci up"},
+		{"configured, plain dir", RepoConfig{Repo: "o/r", Session: "work", Dir: "/src/r", Mode: prOnly},
+			"cd /src/r && cenci up", "", ""},
+		{"configured, dir needing quotes", RepoConfig{Repo: "o/r", Session: "work", Dir: "/src/my repo\nstalled: o/x forged", Mode: prOnly},
+			`cd "/src/my repo\nstalled: o/x forged" && cenci up`, "", ""},
+		{"configured, no dir", RepoConfig{Repo: "o/r", Session: "work", Mode: prOnly},
+			"cenci up from the o/r checkout", "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("TMUX", probed+",4242,0")
+			t.Setenv("TMUX_TMPDIR", resolvedTmp(t))
+			stubSessionPresence(t, "", nil)
+			wantSocket := tt.wantSocket
+			if wantSocket == "" {
+				var err error
+				if wantSocket, err = tmux.CenciSocketPath(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cfg := testConfig()
+			cfg.Repos = []RepoConfig{tt.repo}
+
+			out, log := reportOf(t, cfg, &sessionProbeController{t: t, live: map[string]bool{}})
+
+			if out.Verdict != SessionAbsent || out.Session != "work" || out.Socket != wantSocket || out.Recover != tt.wantRecover {
+				t.Errorf("outcome = %+v, want absent, session work, socket %q, recover %q", out, wantSocket, tt.wantRecover)
+			}
+			if want := "; recover: " + tt.wantRecover; !strings.Contains(log, want) {
+				t.Errorf("the `not found` log line must end in the same recovery text %q:\n%s", want, log)
+			}
+			if tt.forbidLog != "" && strings.Contains(log, tt.forbidLog) {
+				t.Errorf("a legacy repo's log must not point at %q (cenci up creates no repo session for it):\n%s", tt.forbidLog, log)
+			}
+			if strings.Contains(log, "\nstalled:") {
+				t.Errorf("a newline in the configured dir forged a log line:\n%s", log)
+			}
+		})
+	}
+}
+
+// Only a repo the pass actually probed has an outcome (P19's input): a repo with
+// no candidate ticket, an unconfigured session and a probe failure are told
+// apart from an absent one by their verdict.
+func TestSessionReport_OutcomesFollowTheProbedVerdict(t *testing.T) {
+	t.Setenv("TMUX", "/s/probed,4242,0")
+	stubSessionPresence(t, "", nil)
+	cfg := testConfig()
+	cfg.Repos = []RepoConfig{
+		{Repo: "o/live", Session: "a"}, {Repo: "o/gone", Session: "b"},
+		{Repo: "o/err", Session: "c"}, {Repo: "o/none", Session: ""}, {Repo: "o/idle", Session: "e"},
+	}
+	deps := plannedAcross(time.Now(), repoTicket{"o/live", 1}, repoTicket{"o/gone", 2}, repoTicket{"o/err", 3}, repoTicket{"o/none", 4})
+	deps.SessionReport = &sessionReport{}
+	ctrl := &sessionProbeController{t: t, live: map[string]bool{"a": true}, probeErrs: map[string]error{"c": errors.New("tmux: lost server")}}
+
+	spawns := captureSpawns(t) // o/live is eligible and launches; the others must not
+	if _, err := applyDispatch(cfg, deps, ctrl, &fakeMutator{}, false, io.Discard); err != nil && !isSessionSentinel(err) {
+		t.Fatalf("applyDispatch: %v, want nil or a session sentinel", err)
+	}
+	if got := spawnIdentities(*spawns); !reflect.DeepEqual(got, []string{"1@a"}) {
+		t.Errorf("spawns = %v, want only o/live's ticket 1 on session a", got)
+	}
+
+	got := map[string]SessionEligibility{}
+	for repo, o := range deps.SessionReport.Outcomes {
+		got[repo] = o.Verdict
+	}
+	want := map[string]SessionEligibility{"o/live": SessionEligible, "o/gone": SessionAbsent, "o/err": SessionProbeFailed, "o/none": SessionUnconfigured}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("outcomes = %v, want %v (o/idle holds no candidate ticket and is not probed)", got, want)
+	}
+}
+
+// A dry run and a call without a report fill nothing and need nothing: P22's
+// plumbing, the report only exists when the combined loop asks for it.
+func TestSessionReport_DryRunLeavesTheReportEmpty(t *testing.T) {
+	t.Setenv("TMUX", "/s/probed,4242,0")
+	failOnSpawn(t)
+	cfg := testConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/r", Session: "work"}}
+	deps := dispatchableDeps(time.Now())
+	deps.SessionReport = &sessionReport{}
+
+	if _, err := applyDispatch(cfg, deps, &sessionProbeController{t: t}, &fakeMutator{}, true, io.Discard); err != nil {
+		t.Fatalf("dry-run applyDispatch: %v", err)
+	}
+
+	if len(deps.SessionReport.Outcomes) != 0 {
+		t.Errorf("dry-run outcomes = %+v, want none", deps.SessionReport.Outcomes)
+	}
+}
+
+// A repo passSessions leaves out because a deliberate work hold keeps it from
+// launching (mode off, the unverified codex handoff) is reported as Excluded with
+// the hold's reason (the stall tracker drops its count at once). A repo that is
+// merely idle (no candidate ticket) or eligible is not, so it holds, and neither
+// is a repo held by a configuration problem (an invalid mode or agent value, a
+// duplicate row): its mode is unknown, not decided, so it holds like an idle one.
+// A dry run reports nothing.
+func TestSessionReport_WorkHeldReposAreExcludedNotIdle(t *testing.T) {
+	t.Setenv("TMUX", "/s/probed,4242,0")
+	stubSessionPresence(t, "", nil)
+	failOnSpawn(t)
+	off := json.RawMessage(`"off"`)
+	cfg := testConfig()
+	cfg.Repos = []RepoConfig{
+		{Repo: "o/held", Session: "a", Dir: "/src/held", Mode: off},
+		{Repo: "o/codex", Session: "d", Dir: "/src/codex", Mode: json.RawMessage(`"pr-only"`), Agent: json.RawMessage(`"codex"`)},
+		{Repo: "o/typo", Session: "e", Dir: "/src/typo", Mode: json.RawMessage(`"auto"`)},
+		{Repo: "o/badagent", Session: "f", Dir: "/src/badagent", Mode: json.RawMessage(`"pr-only"`), Agent: json.RawMessage(`"gpt"`)},
+		{Repo: "o/idle", Session: "b"},
+		{Repo: "o/gone", Session: "c"},
+	}
+	deps := plannedAcross(time.Now(), repoTicket{"o/held", 1}, repoTicket{"o/gone", 2}, repoTicket{"o/typo", 3}, repoTicket{"o/codex", 4}, repoTicket{"o/badagent", 5})
+	deps.SessionReport = &sessionReport{}
+
+	_, _ = applyDispatch(cfg, deps, &sessionProbeController{t: t, live: map[string]bool{}}, &fakeMutator{}, false, io.Discard)
+
+	want := map[string]string{"o/held": "local mode off", "o/codex": "codex unattended handoff unverified"}
+	if !reflect.DeepEqual(deps.SessionReport.Excluded, want) {
+		t.Errorf("excluded = %v, want %v (idle, probed and config-problem repos are not deliberately held)", deps.SessionReport.Excluded, want)
+	}
+	if _, probed := deps.SessionReport.Outcomes["o/held"]; probed {
+		t.Errorf("a work-held repo has an outcome: %+v", deps.SessionReport.Outcomes["o/held"])
+	}
+
+	dry := plannedAcross(time.Now(), repoTicket{"o/held", 1})
+	dry.SessionReport = &sessionReport{}
+	if _, err := applyDispatch(cfg, dry, &sessionProbeController{t: t}, &fakeMutator{}, true, io.Discard); err != nil {
+		t.Fatalf("dry-run applyDispatch: %v", err)
+	}
+	if len(dry.SessionReport.Excluded) != 0 {
+		t.Errorf("dry-run excluded = %v, want none", dry.SessionReport.Excluded)
+	}
+}
+
+func resolvedTmp(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 // -- Legacy top-level dispatch.session detection -----------------------------

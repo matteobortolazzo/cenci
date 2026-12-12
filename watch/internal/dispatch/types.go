@@ -992,7 +992,12 @@ type Decision struct {
 	// Note is an optional remark rendered after Reason on the decision line
 	// (#1464): `legacy approval (unrecorded provenance)` from Decide, and
 	// applyDispatch's dry-run `session not probed (dry-run)`. Never a skip
-	// reason: a noted dispatch is still a dispatch.
+	// reason: a noted dispatch is still a dispatch. On a `session absent` skip
+	// (#1710) applyDispatch adds the absence notes after `; `: `no tmux server on
+	// <socket>` or `server running, no session "<s>"`, then `a session "<s>"
+	// exists on the default tmux server <socket>` when the same name lives on the
+	// default server. The reason, the sentinels and the last_error tokens are
+	// unchanged.
 	Note string
 
 	// Spawned (#1566) is true when applyDispatch's spawn for this dispatch

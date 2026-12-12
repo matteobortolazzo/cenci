@@ -3,6 +3,7 @@ package main_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -24,7 +25,8 @@ import (
 // fake directory) that keeps a small state directory and logs every call:
 //
 //	server          exists once a tmux server has been started
-//	session         exists once the cenci session has been created
+//	session.<name>  exists once that session has been created (cenci, or a repo's
+//	                configured session): sessions are tracked per name
 //	server-starts   one line per call that had to start the server
 //	calls           one "TMUX=<set|unset> TMUX_PANE=<set|unset> | <argv>" line per call
 //
@@ -58,6 +60,8 @@ type cenciUpEnv struct {
 	cenciSocket string
 	lazyboards  string
 	base        []string
+	// cwd is the directory `cenci up` runs in; empty inherits the test's own.
+	cwd string
 }
 
 const cenciUpFakeTmux = `#!/bin/sh
@@ -72,25 +76,35 @@ while [ $# -gt 0 ]; do
   *) break ;;
   esac
 done
-case "$1" in
+sub="$1"
+shift
+name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -t) n="${2#=}"; name="${n%%%%:*}"; shift 2 ;;
+  -s) name="$2"; shift 2 ;;
+  *) shift ;;
+  esac
+done
+case "$sub" in
 has-session)
-  [ -e "$S/session" ] && exit 0
-  echo "can't find session: cenci" >&2
+  [ -e "$S/session.$name" ] && exit 0
+  echo "can't find session: $name" >&2
   exit 1
   ;;
 new-session)
-  if [ -e "$S/session" ]; then
-    echo "duplicate session: cenci" >&2
+  if [ -e "$S/session.$name" ]; then
+    echo "duplicate session: $name" >&2
     exit 1
   fi
   [ -e "$S/server" ] || printf 'x\n' >> "$S/server-starts"
   : > "$S/server"
-  : > "$S/session"
+  : > "$S/session.$name"
   exit 0
   ;;
 new-window)
-  if [ ! -e "$S/session" ]; then
-    echo "can't find session: cenci" >&2
+  if [ ! -e "$S/session.$name" ]; then
+    echo "can't find session: $name" >&2
     exit 1
   fi
   exit 0
@@ -190,6 +204,7 @@ func (e *cenciUpEnv) runWithEnv(t *testing.T, extraEnv []string, args ...string)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, binaryPath, append([]string{"up"}, args...)...)
 	cmd.Env = append(append([]string(nil), e.base...), extraEnv...)
+	cmd.Dir = e.cwd
 	var out, errOut bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errOut
@@ -219,9 +234,15 @@ func (e *cenciUpEnv) seedServer(t *testing.T) {
 
 func (e *cenciUpEnv) seedSession(t *testing.T) {
 	t.Helper()
+	e.seedNamedSession(t, "cenci")
+}
+
+// seedNamedSession makes the fake tmux hold the named session (and a server).
+func (e *cenciUpEnv) seedNamedSession(t *testing.T, name string) {
+	t.Helper()
 	e.seedServer(t)
-	if err := os.WriteFile(filepath.Join(e.stateDir, "session"), nil, 0o644); err != nil {
-		t.Fatalf("seed session: %v", err)
+	if err := os.WriteFile(filepath.Join(e.stateDir, "session."+name), nil, 0o644); err != nil {
+		t.Fatalf("seed session %s: %v", name, err)
 	}
 }
 
@@ -346,7 +367,7 @@ func TestCenciUpLaunchesOutsideTmux(t *testing.T) {
 		t.Errorf("attach = %q, want attach-session -t =cenci", calls[3].rest)
 	}
 	assertCenciUpEnvScrubbed(t, calls)
-	if !e.exists("session") {
+	if !e.exists("session.cenci") {
 		t.Error("the cenci session was not created")
 	}
 	if n := e.serverStarts(t); n != 1 {
@@ -406,7 +427,7 @@ func TestCenciUpCreatesSessionOnRunningServer(t *testing.T) {
 	if n := e.serverStarts(t); n != 0 {
 		t.Errorf("server starts = %d, want 0 (the server was already running)", n)
 	}
-	if !e.exists("session") {
+	if !e.exists("session.cenci") {
 		t.Error("the cenci session was not created on the running server")
 	}
 	if cenciUpCount(calls, "attach-session") != 1 {
@@ -511,7 +532,7 @@ func TestCenciUpInsidePersonalServerRefuses(t *testing.T) {
 		t.Errorf("must neither attach nor switch from a personal server, got calls %v", cenciUpSubcommands(calls))
 	}
 	assertCenciUpEnvScrubbed(t, calls)
-	if !e.exists("session") {
+	if !e.exists("session.cenci") {
 		t.Error("the cenci session was not created")
 	}
 }
@@ -531,7 +552,7 @@ func TestCenciUpMissingConfigFailsBeforeAnyTmuxCall(t *testing.T) {
 	if calls := e.calls(t); len(calls) != 0 {
 		t.Errorf("tmux calls = %v, want none", cenciUpSubcommands(calls))
 	}
-	if e.exists("server") || e.exists("session") {
+	if e.exists("server") || e.exists("session.cenci") {
 		t.Error("a server or session was created without a config")
 	}
 }
@@ -646,6 +667,9 @@ func TestCenciUpHelp(t *testing.T) {
 			if !strings.Contains(stdout, "cenci up") {
 				t.Errorf("stdout lacks the usage text:\n%s", stdout)
 			}
+			if !strings.Contains(stdout, "enrolled") {
+				t.Errorf("usage does not describe the enrolled repo session:\n%s", stdout)
+			}
 			if calls := e.calls(t); len(calls) != 0 {
 				t.Errorf("tmux calls = %v, want none", cenciUpSubcommands(calls))
 			}
@@ -665,4 +689,269 @@ func TestCenciUpListedInTopLevelUsage(t *testing.T) {
 		}
 	}
 	t.Errorf("top-level usage has no `up` command line:\n%s", out)
+}
+
+// -- repo session (#1710) ----------------------------------------------------
+
+// upEnrolledRepo is one dispatch.repos[] entry of the fleet config. An empty
+// mode leaves the key out, which is the legacy mode.
+type upEnrolledRepo struct {
+	Repo    string `json:"repo"`
+	Dir     string `json:"dir"`
+	Session string `json:"session"`
+	Mode    string `json:"mode,omitempty"`
+}
+
+// enroll writes the fleet config `cenci up` reads, next to the tmux config.
+func (e *cenciUpEnv) enroll(t *testing.T, repos ...upEnrolledRepo) {
+	t.Helper()
+	data, err := json.Marshal(map[string]any{"dispatch": map[string]any{"repos": repos}})
+	if err != nil {
+		t.Fatalf("marshal fleet config: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Dir(e.confPath), 0o755); err != nil {
+		t.Fatalf("mkdir config dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.confPath), "config.json"), data, 0o600); err != nil {
+		t.Fatalf("write fleet config: %v", err)
+	}
+}
+
+// plainUpSequence is what `cenci up` issues from anywhere that is not the
+// checkout of an enrolled configured-mode repo: the cenci session only.
+var plainUpSequence = []string{"has-session", "new-session", "new-window", "attach-session"}
+
+func (e *cenciUpEnv) createdSessionLine(session, repo string) string {
+	return fmt.Sprintf("created session %q for %s on %s", session, repo, e.cenciSocket)
+}
+
+func hasLine(out, line string) bool {
+	for _, l := range strings.Split(out, "\n") {
+		if l == line {
+			return true
+		}
+	}
+	return false
+}
+
+// P7, P9: from an enrolled configured-mode repo's checkout `cenci up` creates
+// that repo's missing session on the cenci server (detached, no start directory,
+// no board window), prints the created line, and still ensures and attaches the
+// cenci session. A subdirectory and a symlinked path to the checkout both count.
+func TestCenciUpFromEnrolledCheckoutCreatesRepoSession(t *testing.T) {
+	cases := []struct {
+		name string
+		cwd  func(t *testing.T, checkout string) string
+	}{
+		{"checkout root", func(t *testing.T, checkout string) string { return checkout }},
+		{"subdirectory", func(t *testing.T, checkout string) string {
+			sub := filepath.Join(checkout, "internal", "pkg")
+			if err := os.MkdirAll(sub, 0o755); err != nil {
+				t.Fatalf("mkdir subdirectory: %v", err)
+			}
+			return sub
+		}},
+		{"symlinked path", func(t *testing.T, checkout string) string {
+			link := filepath.Join(t.TempDir(), "checkout-link")
+			if err := os.Symlink(checkout, link); err != nil {
+				t.Fatalf("symlink checkout: %v", err)
+			}
+			return link
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCenciUpEnv(t, true, true)
+			checkout := t.TempDir()
+			e.enroll(t, upEnrolledRepo{Repo: "o/r", Dir: checkout, Session: "work", Mode: "pr-only"})
+			e.cwd = tc.cwd(t, checkout)
+
+			stdout, stderr, code := e.run(t, "")
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstderr: %s", code, stderr)
+			}
+
+			if want := e.createdSessionLine("work", "o/r"); !hasLine(stdout, want) {
+				t.Errorf("stdout lacks the line %q:\n%s", want, stdout)
+			}
+			calls := e.calls(t)
+			assertCenciUpSequence(t, calls, "has-session", "new-session", "new-window",
+				"has-session", "new-session", "attach-session")
+			if calls[3].rest != "has-session -t =work" {
+				t.Errorf("repo session probe = %q, want exact-match has-session -t =work", calls[3].rest)
+			}
+			if calls[4].rest != "new-session -d -s work" {
+				t.Errorf("repo session create = %q, want exactly new-session -d -s work", calls[4].rest)
+			}
+			if calls[5].rest != "attach-session -t =cenci" {
+				t.Errorf("attach = %q, want the cenci session", calls[5].rest)
+			}
+			assertCenciUpEnvScrubbed(t, calls)
+			if !e.exists("session.work") || !e.exists("session.cenci") {
+				t.Error("the repo session and the cenci session must both exist")
+			}
+		})
+	}
+}
+
+// P7: a repo session that already exists is left untouched and nothing is
+// printed about it.
+func TestCenciUpLeavesExistingRepoSessionUntouched(t *testing.T) {
+	e := newCenciUpEnv(t, true, true)
+	checkout := t.TempDir()
+	e.enroll(t, upEnrolledRepo{Repo: "o/r", Dir: checkout, Session: "work", Mode: "pr-only"})
+	e.seedNamedSession(t, "work")
+	e.cwd = checkout
+
+	stdout, stderr, code := e.run(t, "")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr: %s", code, stderr)
+	}
+
+	assertCenciUpSequence(t, e.calls(t), "has-session", "new-session", "new-window",
+		"has-session", "attach-session")
+	if strings.Contains(stdout, "created session") {
+		t.Errorf("stdout reports a created session although none was created:\n%s", stdout)
+	}
+}
+
+// A checkout inside another enrolled repo's directory resolves to the longest
+// matching directory, so only the nested repo's session is created.
+func TestCenciUpNestedEnrolledCheckoutUsesLongestMatch(t *testing.T) {
+	e := newCenciUpEnv(t, true, true)
+	outer := t.TempDir()
+	inner := filepath.Join(outer, "inner")
+	if err := os.MkdirAll(filepath.Join(inner, "src"), 0o755); err != nil {
+		t.Fatalf("mkdir nested checkout: %v", err)
+	}
+	e.enroll(t,
+		upEnrolledRepo{Repo: "o/outer", Dir: outer, Session: "outer-work", Mode: "pr-only"},
+		upEnrolledRepo{Repo: "o/inner", Dir: inner, Session: "inner-work", Mode: "pr-only"},
+	)
+	e.cwd = filepath.Join(inner, "src")
+
+	stdout, stderr, code := e.run(t, "")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr: %s", code, stderr)
+	}
+
+	if want := e.createdSessionLine("inner-work", "o/inner"); !hasLine(stdout, want) {
+		t.Errorf("stdout lacks the line %q:\n%s", want, stdout)
+	}
+	if e.exists("session.outer-work") {
+		t.Error("the outer repo's session was created from the inner checkout")
+	}
+}
+
+// P25: from anywhere that is not the checkout of an enrolled configured-mode
+// repo, `cenci up` behaves exactly as before and creates no extra session.
+func TestCenciUpOutsideEnrolledConfiguredCheckoutCreatesNoRepoSession(t *testing.T) {
+	cases := []struct {
+		name string
+		repo upEnrolledRepo
+		// inRepo runs from the repo's checkout; otherwise from an unrelated directory.
+		inRepo bool
+		// rawConfig, when set, replaces the fleet config.
+		rawConfig string
+		// wantStderr, when set, must appear on stderr.
+		wantStderr string
+	}{
+		{"cwd outside every enrolled repo", upEnrolledRepo{Repo: "o/r", Session: "work", Mode: "pr-only"}, false, "", ""},
+		{"legacy-mode repo", upEnrolledRepo{Repo: "o/r", Session: "work"}, true, "", ""},
+		{"local mode off", upEnrolledRepo{Repo: "o/r", Session: "work", Mode: "off"}, true, "", ""},
+		{"blank session", upEnrolledRepo{Repo: "o/r", Session: "  ", Mode: "pr-only"}, true, "", ""},
+		{"session is the cenci session", upEnrolledRepo{Repo: "o/r", Session: "cenci", Mode: "pr-only"}, true, "", ""},
+		{"unreadable fleet config", upEnrolledRepo{Repo: "o/r", Session: "work", Mode: "pr-only"}, true, "{not json", "config unreadable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCenciUpEnv(t, true, true)
+			checkout := t.TempDir()
+			tc.repo.Dir = checkout
+			e.enroll(t, tc.repo)
+			if tc.rawConfig != "" {
+				path := filepath.Join(filepath.Dir(e.confPath), "config.json")
+				if err := os.WriteFile(path, []byte(tc.rawConfig), 0o600); err != nil {
+					t.Fatalf("write fleet config: %v", err)
+				}
+			}
+			e.cwd = checkout
+			if !tc.inRepo {
+				e.cwd = t.TempDir()
+			}
+
+			stdout, stderr, code := e.run(t, "")
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstderr: %s", code, stderr)
+			}
+
+			assertCenciUpSequence(t, e.calls(t), plainUpSequence...)
+			if strings.Contains(stdout, "created session") {
+				t.Errorf("stdout reports a created session:\n%s", stdout)
+			}
+			if e.exists("session.work") {
+				t.Error("a repo session was created")
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr, tc.wantStderr) {
+				t.Errorf("stderr lacks %q:\n%s", tc.wantStderr, stderr)
+			}
+		})
+	}
+}
+
+const unresolvableNote = "cenci up: note: cannot resolve the checkout directory for "
+
+// An eligible enrolled repo (configured mode, no hold, its own session) whose
+// recorded dir cannot be resolved cannot be matched against the cwd, so `cenci up`
+// would silently create no session: it prints one stderr note naming the repo and
+// the error, creates nothing and still exits 0.
+func TestCenciUpUnresolvableCheckoutDirPrintsOneNote(t *testing.T) {
+	e := newCenciUpEnv(t, true, true)
+	e.enroll(t, upEnrolledRepo{Repo: "o/r", Dir: filepath.Join(t.TempDir(), "gone"), Session: "work", Mode: "pr-only"})
+	e.cwd = t.TempDir()
+
+	stdout, stderr, code := e.run(t, "")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstderr: %s", code, stderr)
+	}
+
+	if n := strings.Count(stderr, unresolvableNote+"o/r: "); n != 1 {
+		t.Errorf("stderr has %d notes for o/r, want exactly one:\n%s", n, stderr)
+	}
+	assertCenciUpSequence(t, e.calls(t), plainUpSequence...)
+	if strings.Contains(stdout, "created session") || e.exists("session.work") {
+		t.Errorf("a repo session was created for an unresolvable checkout:\n%s", stdout)
+	}
+}
+
+// Repos `cenci up` would never create a session for stay silent even when their
+// recorded dir is gone: the note is only for an eligible repo.
+func TestCenciUpUnresolvableDirOfAnIneligibleRepoIsSilent(t *testing.T) {
+	cases := []struct {
+		name string
+		repo upEnrolledRepo
+	}{
+		{"legacy-mode repo", upEnrolledRepo{Repo: "o/r", Session: "work"}},
+		{"local mode off", upEnrolledRepo{Repo: "o/r", Session: "work", Mode: "off"}},
+		{"blank session", upEnrolledRepo{Repo: "o/r", Session: "  ", Mode: "pr-only"}},
+		{"session is the cenci session", upEnrolledRepo{Repo: "o/r", Session: "cenci", Mode: "pr-only"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCenciUpEnv(t, true, true)
+			tc.repo.Dir = filepath.Join(t.TempDir(), "gone")
+			e.enroll(t, tc.repo)
+			e.cwd = t.TempDir()
+
+			_, stderr, code := e.run(t, "")
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0\nstderr: %s", code, stderr)
+			}
+
+			if strings.Contains(stderr, unresolvableNote) {
+				t.Errorf("an ineligible repo printed the unresolvable-dir note:\n%s", stderr)
+			}
+			assertCenciUpSequence(t, e.calls(t), plainUpSequence...)
+		})
+	}
 }

@@ -201,6 +201,23 @@ type DispatchState struct {
 	// path (StateSnapshot.Dispatch) which never sets it. Omitted from JSON
 	// when empty.
 	ResolveError string `json:"resolve_error,omitempty"`
+	// Stalled (#1710) holds one record per enrolled repo whose configured
+	// session has been found absent on the loop's configured number of
+	// consecutive probed passes. Omitted from JSON when empty.
+	Stalled []DispatchStall `json:"stalled,omitempty"`
+}
+
+// DispatchStall is one repo the dispatch loop cannot launch into because its
+// configured tmux session is missing (#1710).
+type DispatchStall struct {
+	// Repo is the owner/repo the stall belongs to.
+	Repo string `json:"repo"`
+	// Session is the repo's configured tmux session name.
+	Session string `json:"session"`
+	// Socket is the tmux server socket the session was probed on.
+	Socket string `json:"socket"`
+	// Recover is the operator's recovery text for this repo's mode.
+	Recover string `json:"recover"`
 }
 
 // StatusSummary counts tracked windows by status.

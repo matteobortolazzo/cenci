@@ -59,6 +59,13 @@ type Opts struct {
 	Stderr io.Writer
 	// BeforeEntry reports startup status before attaching or switching.
 	BeforeEntry func()
+	// Repo and RepoSession name the enrolled configured-mode repo `cenci up` was
+	// started from and its configured dispatch session (#1710). Both are set or
+	// both are empty: Run then also ensures RepoSession on the cenci server.
+	Repo        string
+	RepoSession string
+	// Stdout receives the line reporting a repo session this run created.
+	Stdout io.Writer
 }
 
 // entryPath is where `cenci up` was started from.
@@ -202,7 +209,8 @@ func singleQuote(s string) string {
 }
 
 // Run is the `cenci up` sequence: check the config, ensure the daemon and the
-// session (with a lazyboards window when this run creates the session), then act
+// session (with a lazyboards window when this run creates the session) and, from
+// an enrolled repo's checkout, that repo's dispatch session (Opts.Repo), then act
 // on the entry path: attach from outside tmux, switch-client inside the cenci
 // server, or refuse inside a personal server.
 func Run(ctx context.Context, o Opts) error {
@@ -263,6 +271,9 @@ func start(ctx context.Context, o Opts, session string, detached bool) error {
 	if created {
 		c.addBoard(ctx, o)
 	}
+	if !detached {
+		c.ensureRepoSession(ctx, o, cenciSocket)
+	}
 
 	if detached {
 		if err := o.EnsureDaemon(); err != nil {
@@ -292,6 +303,27 @@ func start(ctx context.Context, o Opts, session string, detached bool) error {
 			return fmt.Errorf("attaching to the %s session: %w", c.session, err)
 		}
 		return nil
+	}
+}
+
+// ensureRepoSession creates the enrolled repo's configured dispatch session
+// (#1710) on the cenci server when it is absent, the one place a missing session
+// is recovered: dispatch and the daemon never create one. It has no board window
+// and no start directory, like StartDetached's session. A session that already
+// exists is left alone, a lost create race continues as existing (ensureSession
+// re-probes), and a failure only warns so the cenci session is still entered.
+func (c client) ensureRepoSession(ctx context.Context, o Opts, cenciSocket string) {
+	if o.Repo == "" || o.RepoSession == "" {
+		return
+	}
+	c.session = o.RepoSession
+	created, err := c.ensureSession(ctx, o.ConfigPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(o.Stderr, "cenci up: warning: could not ensure the session %q for %s: %v\n", o.RepoSession, o.Repo, err)
+		return
+	}
+	if created && o.Stdout != nil {
+		_, _ = fmt.Fprintf(o.Stdout, "created session %q for %s on %s\n", o.RepoSession, o.Repo, cenciSocket)
 	}
 }
 

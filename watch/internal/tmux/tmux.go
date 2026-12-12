@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/exec"
 	"slices"
@@ -213,6 +214,48 @@ func (c *ExecClient) HasSession(socket, session string) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// SessionPresence is the three-way verdict of ProbeSession. The zero value is
+// deliberately none of them, so an unclassified result never reads as a verdict.
+type SessionPresence int
+
+const (
+	// SessionLive: the server answered and the session exists.
+	SessionLive SessionPresence = iota + 1
+	// SessionMissing: the server is running and has no such session.
+	SessionMissing
+	// SessionNoServer: nothing is listening on the socket.
+	SessionNoServer
+)
+
+// ProbeSession is the classified variant of HasSession for a caller that must
+// tell "no server" from "no session" (#1710). It issues the same exact-match
+// `has-session -t =<name>` through windowCmd and nothing else, so it never
+// creates a session or starts a server. A zero exit is SessionLive;
+// ErrWindowGone (tmux cannot find the session) is SessionMissing; ErrNoServer, or
+// a non-empty socket whose file does not exist (nothing can be listening on it),
+// is SessionNoServer. Anything else is an error with no verdict, a timeout
+// first: the deadline is checked before the stderr classification so a hung
+// server never reads as absent. The stderr wording is unverified against a real
+// tmux (watch/docs/tmux.md).
+func ProbeSession(socket, session string) (SessionPresence, error) {
+	_, err := windowCmd(socket, "has-session", "-t", "="+session)
+	switch {
+	case err == nil:
+		return SessionLive, nil
+	case errors.Is(err, context.DeadlineExceeded):
+		return 0, err
+	case errors.Is(err, ErrNoServer):
+		return SessionNoServer, nil
+	case errors.Is(err, ErrWindowGone):
+		return SessionMissing, nil
+	case socket != "":
+		if _, statErr := socketLstat(socket); errors.Is(statErr, fs.ErrNotExist) {
+			return SessionNoServer, nil
+		}
+	}
+	return 0, err
 }
 
 // KillWindow kills the tmux window at target (typically an exact

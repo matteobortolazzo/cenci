@@ -1018,6 +1018,37 @@ func TestResolveSocket_FallsBackToTheCenciSocketWhenTMUXIsEmptyOrUnset(t *testin
 	}
 }
 
+// DefaultSocketPath is where a bare `tmux` puts its server (#1710): the file
+// named `default` under the trusted directory, which follows TMUX_TMPDIR.
+func TestDefaultSocketPath_HonorsTMUXTMPDIR(t *testing.T) {
+	realTmp := resolvedTempDir(t)
+	link := filepath.Join(resolvedTempDir(t), "tmpdir-link")
+	if err := os.Symlink(realTmp, link); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMUX_TMPDIR", link)
+
+	got, err := DefaultSocketPath()
+
+	if err != nil {
+		t.Fatalf("DefaultSocketPath: %v", err)
+	}
+	want := filepath.Join(realTmp, uidDirName(), "default")
+	if got != want {
+		t.Errorf("DefaultSocketPath = %q, want %q (TMUX_TMPDIR symlink resolved)", got, want)
+	}
+}
+
+func TestDefaultSocketPath_UnresolvableTmpdirIsAnError(t *testing.T) {
+	t.Setenv("TMUX_TMPDIR", filepath.Join(resolvedTempDir(t), "does-not-exist"))
+
+	got, err := DefaultSocketPath()
+
+	if err == nil || got != "" {
+		t.Errorf("DefaultSocketPath = (%q, %v), want an empty path and an error", got, err)
+	}
+}
+
 // ${TMUX_TMPDIR:-/tmp}: an unset or empty TMUX_TMPDIR means /tmp.
 func TestResolveSocket_DefaultsTMUXTMPDIRToSlashTmp(t *testing.T) {
 	slashTmp, err := filepath.EvalSymlinks("/tmp")
