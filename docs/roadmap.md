@@ -1,129 +1,157 @@
 # cenci roadmap
 
-Finish cenci's current Claude/Codex workflow on tmux, then evaluate Herdr as a
-second terminal runtime. Tmux remains supported throughout that work.
+The goal is to refine a GitHub issue from a phone, let cenci deliver it, and
+return only when a decision needs attention. On a Mac, the Watch menu should
+show which agents need help across the machines connected to Herdr Desktop.
 
-The owner-authorized [2026-11-10 reset](roadmap-reset-2026-11-10.md) replaces the
-parallel P1–P4 and Later queues. Historical milestones are archived, not declared
-completed releases. Dropped work is closed as **not planned**, with its original
-scope and the reason retained.
+The **2026-12-12** decision replaces the delivery order in the
+[November reset](roadmap-reset-2026-11-10.md). Herdr Core is the target for new
+terminal work. Keep macOS distribution, launchd, SwiftBar and ordinary Mac
+sandboxes. Docker-in-Docker on Mac stays out of scope. Use a Linux runner for
+the installed phone-to-merge pilot.
 
-## Delivery order
+## What works today
 
-Only the first unfinished stage is the active delivery queue. Finish its stated
-outcome before starting the next stage; a milestone percentage is not acceptance.
-Existing dependency chains still order work within each stage.
+[Manual Herdr Mobile launches](../watch/README.md#refine-and-implement-from-herdr-mobile)
+already let you open a sandboxed agent and answer questions in its terminal.
+The phone needs a reachable host. Leaving the viewer does not stop the job.
+The [Claude app handoff](claude-mobile-refine.md) is a separate attended option.
 
-| Stage | Milestone | Exit outcome |
-|---|---|---|
-| 1 | [Finish planned work and tmux baseline](https://github.com/matteobortolazzo/cenci/milestone/19) | The three saved plans, current tmux integration, instruction-file correctness and missing native measurement evidence are finished and verified |
-| 2 | [Verify reliable Claude and Codex delivery](https://github.com/matteobortolazzo/cenci/milestone/20) | Installed ticket-to-PR workflows, feedback handling, capacity and recovery are demonstrated; retained authorization findings and native evidence are resolved |
-| 3 | [Finish everyday sandbox setup](https://github.com/matteobortolazzo/cenci/milestone/21) | Selective installation/provisioning and approved host inheritance work; supported authentication behavior and its limits are established |
-| 4 | [Prove Herdr alongside tmux](https://github.com/matteobortolazzo/cenci/milestone/22) | A bounded runtime-contract/mobile pilot yields evidence and a proceed/defer decision before implementation is expanded |
+The existing [autonomous loop](autonomous-loop.md) still uses tmux for dispatch,
+supervision and cleanup. The current [Mac menu](../watch/plugin/macos/README.md)
+reads local status. The [installed pilot record](claude-pilot-evidence.md)
+distinguishes observed outcomes from tests and pending runs. The changes below
+are planned until their acceptance evidence is available.
 
-These are scheduling gates, not new daemon behavior. Milestone numbers alone do
-not constrain dispatch. On an automated runner, use the existing machine-local
-`dispatch.repos[].filters.milestones` to select the active milestone (initially
-`[19]`), then advance it after acceptance. See
-[the machine-local filters reference](../watch/README.md#machine-local-filters).
-This reset changes no machine configuration, enrollment, merge grant or running
-worker. The Herdr investigation also has native issue blockers on the retained
-top-level work.
+## Delivery queues
 
-Parent trackers are not extra implementation PRs. Their children being closed
-does not prove acceptance: inspect merged work and missing native evidence before
-closing a parent. New bugs can enter the relevant stage; optional ideas do not
-automatically extend its exit criteria or recreate a Later queue.
+| Milestone | Outcome |
+|---|---|
+| [Herdr Mobile · Phone to merge](https://github.com/matteobortolazzo/cenci/milestone/22) | [#1677] takes a new issue through delivery, intervention and cleanup without tmux. |
+| [Delivery reliability](https://github.com/matteobortolazzo/cenci/milestone/23) | PRs get verified supervision, bounded repairs and recovery after interruption. |
+| [Configure](https://github.com/matteobortolazzo/cenci/milestone/24) | [#1750] replaces the setup interview with a terminal UI and fewer decisions. |
+| [Mac Watch](https://github.com/matteobortolazzo/cenci/milestone/26) | [#1749] shows local and remote Herdr agents in SwiftBar. |
+| [Installed evidence](https://github.com/matteobortolazzo/cenci/milestone/20) | Verify installed Claude and Codex behavior. Keep optional client and telemetry evidence independent of the phone pilot. |
+| [Sandbox and installation](https://github.com/matteobortolazzo/cenci/milestone/21) | Preserve selected components on upgrade and isolate approved host preferences and plugins. |
+| [Infrastructure](https://github.com/matteobortolazzo/cenci/milestone/25) | Track trusted CI and Azure staging separately from product delivery. |
 
-## Stage 1: finish work already in hand
+Start runtime and reliability work together. The setup and Mac Watch teams can
+work against their shared dependencies as those land. Follow each ticket’s
+native blockers. Milestone numbers do not impose an execution order.
 
-- Preserve saved plans [#1509](https://github.com/matteobortolazzo/cenci/issues/1509),
-  [#1510](https://github.com/matteobortolazzo/cenci/issues/1510) and
-  [#1472](https://github.com/matteobortolazzo/cenci/issues/1472).
-  Run #1510's attended configure evidence after #1509's classifier fix.
-  Parent [#1182](https://github.com/matteobortolazzo/cenci/issues/1182) retains
-  its acceptance requirements.
-- Finish [#1433](https://github.com/matteobortolazzo/cenci/issues/1433), then audit
-  [#646](https://github.com/matteobortolazzo/cenci/issues/646)'s dedicated-socket
-  workspace outcome. Repair host Codex association in
-  [#1514](https://github.com/matteobortolazzo/cenci/issues/1514).
-- Record [#1184](https://github.com/matteobortolazzo/cenci/issues/1184)'s missing
-  live measurement evidence. Its code children are merged; parent acceptance
-  remains incomplete. Resolve current maintenance drift
-  [#1511](https://github.com/matteobortolazzo/cenci/issues/1511).
-- Retained-window cleanup [#1458](https://github.com/matteobortolazzo/cenci/issues/1458)
-  shipped in [#1515](https://github.com/matteobortolazzo/cenci/pull/1515) during
-  this reset. It is not remaining work.
+## Phone to merge
 
-## Stage 2: demonstrate reliable delivery
+1. **Start and reconnect.** [#1678] gives each launch a verified identity.
+   [#1743] reopens the same interview, [#1745] checks runner readiness and
+   [#1747] migrates board commands. A second tap must never start another agent.
+2. **Observe work.** [#1756] reads Core snapshots and events. [#1683] translates
+   observations into attention and worktree protection. [#1757] removes
+   duplicate client status hooks after proving coverage. Keep pre-tool
+   protections and independent workflow receipts. A completed turn alone
+   cannot prove that the worker exited or a PR can merge.
+3. **Dispatch and supervise.** [#1681] runs authorized plans and implementations.
+   [#1682] arms babysit and launches CI repair, merge repair, review and
+   attention workers. [#1746] returns a blocked step to the phone.
+   [#1741] lets the owner hand off verified split children in one decision.
+4. **Recover and clean up.** [#1744] verifies ownership before stopping orphan
+   processes and confirms exit before releasing their slots or reclaiming a
+   worktree. An unreachable Core preserves claims and worktrees. Cleanup
+   never treats a mobile disconnect as an exit.
+5. **Prove the result.** [#1524] starts with a new issue on a real phone away
+   from the runner’s network. Demonstrate automatic planning, one PR, failed
+   checks and conflict repair, a policy-granted merge, an ineligible hold,
+   reconnect, recovery and release of resources. Record locked-phone
+   notification behavior and a fallback. Only then complete [#1748], retiring
+   the remaining tmux runtime. Protect or drain old sessions without silently
+   migrating them or deleting personal configuration.
 
-The Claude rollout chain is #1472 → #1469 → #1475 → #1026, tracked by
-[#1463](https://github.com/matteobortolazzo/cenci/issues/1463).
-Keep that scope; do not create another overlapping rollout epic.
+## Delivery reliability
 
-Codex evidence follows #1395 → #1397 under #1193, and #1396 → #1398 under #1156.
-[#1196](https://github.com/matteobortolazzo/cenci/issues/1196) consumes those
-results for native end-to-end acceptance. The Claude pilot need not wait for
-Codex-only evidence, but both are required before this stage is complete.
+Resolve plugin drift and version skew in [#1599], [#1600] and [#1601].
+Bind forwarded supervisor controls to their launch in [#1568]. Preserve the
+Claude merge-repair adapter under split routing in [#1738].
 
-Retained authorization, policy and recovery findings are listed in the
-[reset record](roadmap-reset-2026-11-10.md#stage-2). Revalidate old implementation
-details during refinement. Resolve the relevant findings before final
-eligible-automerge acceptance; a milestone move is not a security waiver.
-The already-built Azure identity still needs owner-run staging evidence in
-#1408 under #1210.
+[#1713] shows existing supervisors and hold reasons. [#1739] distinguishes a
+published PR from a confirmed watcher. [#1740] reconciles missing supervision
+in the existing daemon while honoring explicit stops, prior approvals,
+repair budgets and single-writer rules. No second scheduling agent is needed.
 
-## Stage 3: finish daily sandbox use
+## Mac Watch across machines
 
-- Selective host installation: #1004 → #1005 → #1006, tracked by #938.
-- In-container plugin selection: #1003 completes #939.
-- Host inheritance: #1516 supplies the shared policy/content contract, then
-  #1517 (preferences), #1518 (versions) and #1519 (plugins). #1519 also needs #1003.
-- #1520 investigates supported authentication lifecycle options. An evidenced
-  conclusion that seamless shared login is unsupported is a valid investigation
-  result; it does not authorize a custom credential broker or promise a feature.
+Use the Mac’s existing Herdr Desktop connections. [#1758] builds a read-only
+view that includes agents launched outside cenci and distinguishes identical
+terminal addresses on different machines. [#1759] groups them in SwiftBar
+with attention counts and stale indicators. [#1760] compares the installed
+menu with Desktop across disconnects, reconnects and sleep.
 
-Keep the container boundary and per-client compatibility requirements. Private
-company sources, enterprise proxy/CA expansion and Azure DevOps credential
-brokerage are not scheduled baseline requirements.
+Observation gives no right to send input, launch, merge, close or prune.
+Only verified owned work contributes to local dispatch and cleanup decisions.
+The viewer needs no local runner enrollment or Docker-in-Docker.
 
-## Stage 4: prove Herdr before expanding scope
+## One setup path
 
-[#1524](https://github.com/matteobortolazzo/cenci/issues/1524) owns one bounded
-design and compatibility pilot after the preceding stages are accepted. It
-evaluates a backend-neutral launch/lifecycle contract and a Herdr implementation
-path while keeping tmux as a supported backend.
+The proposed setup UI in [#1750] should run in a phone-width terminal without
+a model session. [#1751] consolidates defaults, [#1752] detects the
+project and [#1753] publishes the exact reviewed repository diff through a PR.
+[#1754] presents the terminal UI and [#1755] retires the old interviews.
+[#938] covers predictable installation and upgrades without a second wizard.
 
-The [manual mobile workflow](../watch/README.md#refine-and-implement-from-herdr-mobile)
-is the first implementation slice. The end-to-end phone pilot and automated
-runtime evaluation remain open in #1524.
+Offer one delivery choice among off, PR-only and eligible automerge. Recommend
+PR-only for a new runner. Show host enrollment and fleet effects
+separately from repository changes. Preserve existing choices and denials.
+Activation and eligible automerge require explicit consent. A merge still
+requires trusted policy, an `automerge:ok` grant for every closing issue and
+the full set of current PR checks and review gates.
 
-Cenci retains workflow policy, ticket/PR state and sandbox isolation. Runtime
-backends supply launch, stable identity, inspection, attach/focus and stop.
-Backend selection applies to new launches; existing runs retain their backend.
-Unknown or unreachable runtime state is never proof that a run exited.
+## Running this backlog
 
-Demonstrate ticket → sandboxed agent → phone interaction → PR/check visibility →
-cleanup, including disconnect/reconnect and partial launch failures. Verify
-desktop/mobile capabilities rather than assuming mods are webviews or
-automatically work on phones.
+On an enrolled host, review the [machine-local filters](../watch/README.md#machine-local-filters).
+A runner still restricted to the archived milestone 19 will miss current work.
+For a runner dedicated to delivery, select milestones 22 and 23 and review the
+dry-run before activation. Until [#1742] provides default protection, include
+`Manual`, `Host`, `Followup` and `epic` in `filters.labelsNone`. Preserve stricter
+limits. The `priority: now` label indicates suggested starting points only.
 
-Only then scope the necessary implementation tickets. PR-review views, Actions
-views and Azure alert dashboards are possible subsequent integrations, not
-precommitted prerequisites or claimed Herdr features.
+The roadmap changes no host configuration, assignments, plan approvals,
+permissions or running sessions. [#1674] records the installed Claude rollout,
+[#1648] the optional Codex planning handoff and [#1647] the Claude app phone
+test. A closed implementation issue does not substitute for installed evidence.
 
-## Scope retained and retired
-
-Claude Code and Codex remain the selected clients. OpenCode stays disabled;
-its unscheduled re-enablement tickets are archived without removing retained
-implementation. Reopening it requires an explicit owner decision.
-
-Stacked PR delivery, the Paseo experiment, separate optional status surfaces,
-cosmetic plan relocation, speculative testing MCPs and optional installer/repair
-refactors are not scheduled. Shipped improvements remain. No closure in this
-reset claims an unperformed experiment passed.
-
-The [issue-by-issue record](roadmap-reset-2026-11-10.md) is the audit trail; live
-milestones are the current queues. Operational capabilities and limits remain
-documented in [getting started](getting-started.md) and
-[the autonomous loop](autonomous-loop.md).
+[#938]: https://github.com/matteobortolazzo/cenci/issues/938
+[#1524]: https://github.com/matteobortolazzo/cenci/issues/1524
+[#1568]: https://github.com/matteobortolazzo/cenci/issues/1568
+[#1599]: https://github.com/matteobortolazzo/cenci/issues/1599
+[#1600]: https://github.com/matteobortolazzo/cenci/issues/1600
+[#1601]: https://github.com/matteobortolazzo/cenci/issues/1601
+[#1647]: https://github.com/matteobortolazzo/cenci/issues/1647
+[#1648]: https://github.com/matteobortolazzo/cenci/issues/1648
+[#1674]: https://github.com/matteobortolazzo/cenci/issues/1674
+[#1677]: https://github.com/matteobortolazzo/cenci/issues/1677
+[#1678]: https://github.com/matteobortolazzo/cenci/issues/1678
+[#1681]: https://github.com/matteobortolazzo/cenci/issues/1681
+[#1682]: https://github.com/matteobortolazzo/cenci/issues/1682
+[#1683]: https://github.com/matteobortolazzo/cenci/issues/1683
+[#1713]: https://github.com/matteobortolazzo/cenci/issues/1713
+[#1738]: https://github.com/matteobortolazzo/cenci/issues/1738
+[#1739]: https://github.com/matteobortolazzo/cenci/issues/1739
+[#1740]: https://github.com/matteobortolazzo/cenci/issues/1740
+[#1741]: https://github.com/matteobortolazzo/cenci/issues/1741
+[#1742]: https://github.com/matteobortolazzo/cenci/issues/1742
+[#1743]: https://github.com/matteobortolazzo/cenci/issues/1743
+[#1744]: https://github.com/matteobortolazzo/cenci/issues/1744
+[#1745]: https://github.com/matteobortolazzo/cenci/issues/1745
+[#1746]: https://github.com/matteobortolazzo/cenci/issues/1746
+[#1747]: https://github.com/matteobortolazzo/cenci/issues/1747
+[#1748]: https://github.com/matteobortolazzo/cenci/issues/1748
+[#1749]: https://github.com/matteobortolazzo/cenci/issues/1749
+[#1750]: https://github.com/matteobortolazzo/cenci/issues/1750
+[#1751]: https://github.com/matteobortolazzo/cenci/issues/1751
+[#1752]: https://github.com/matteobortolazzo/cenci/issues/1752
+[#1753]: https://github.com/matteobortolazzo/cenci/issues/1753
+[#1754]: https://github.com/matteobortolazzo/cenci/issues/1754
+[#1755]: https://github.com/matteobortolazzo/cenci/issues/1755
+[#1756]: https://github.com/matteobortolazzo/cenci/issues/1756
+[#1757]: https://github.com/matteobortolazzo/cenci/issues/1757
+[#1758]: https://github.com/matteobortolazzo/cenci/issues/1758
+[#1759]: https://github.com/matteobortolazzo/cenci/issues/1759
+[#1760]: https://github.com/matteobortolazzo/cenci/issues/1760
