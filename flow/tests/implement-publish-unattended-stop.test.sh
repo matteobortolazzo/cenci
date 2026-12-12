@@ -501,7 +501,7 @@ assert_contains "${STOP_REASONS_LINE}" 'Unattended Review Stop' \
 assert_order "SKILL.md's stop-reasons list must carry the review-stop clause before the publish-stop clause" "${STOP_REASONS_LINE}" \
   'Unattended Review Stop' 'Unattended Publish Stop'
 
-# 15. Registry: one new kind, the count line moves from eleven to twelve (pane-answer landed alongside).
+# 15. Registry: one new kind, the count line moves to thirteen once automerge-revoked is registered.
 PUBLISH_ROW="$(line_in "${ATTR_CONTENT}" '| `publish-stop` |')"
 assert_contains "${PUBLISH_ROW}" '| `publish-stop` | `skills/implement/phases/phase-9-pr.md` — `## Unattended Publish Stop`' \
   "comment-attribution.md registry must record the publish-stop kind and its source"
@@ -513,10 +513,10 @@ assert_contains "${PUBLISH_ROW}" 'human triage' \
   "comment-attribution.md registry must name human triage as a consumer"
 assert_order "the publish-stop row must follow the review-stop row" "${ATTR_CONTENT}" \
   '| `review-stop` |' '| `publish-stop` |'
-assert_contains "${ATTR_CONTENT}" "flow's twelve kinds:" \
-  "comment-attribution.md must count twelve flow kinds"
-assert_lacks "${ATTR_CONTENT}" "flow's eleven kinds:" \
-  "comment-attribution.md must no longer count eleven flow kinds"
+assert_contains "${ATTR_CONTENT}" "flow's thirteen kinds:" \
+  "comment-attribution.md must count thirteen flow kinds"
+assert_lacks "${ATTR_CONTENT}" "flow's twelve kinds:" \
+  "comment-attribution.md must no longer count twelve flow kinds"
 
 # 16. Board labels: applier cell and the not-resumed note.
 INPUT_NEEDED_ROW="$(line_in "${LABELS_CONTENT}" '| `Input Needed` |')"

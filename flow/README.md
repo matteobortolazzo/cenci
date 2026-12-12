@@ -194,7 +194,7 @@ companion) for every skill, including the internal ones not listed above.
 | `pr-comment-filter` | — | address-review, babysit | — | — |
 | `project-core` | — | — | — | — |
 | `refactor` | codex.md | codex-runtime, project-core, shell-rules, subagent-safety | — | domain-specialist |
-| `refine` | codex.md, parent-blockers.md | attachments, close, codex-runtime, frontend-classification, project-core, shell-rules, subagent-safety, ticket-ownership | coverage-map.sh, ensure-issue.sh, resolve-policy.sh | context-gatherer, domain-specialist, planner, refiner |
+| `refine` | codex.md, parent-blockers.md | attachments, close, codex-runtime, frontend-classification, project-core, shell-rules, subagent-safety, ticket-ownership | automation-section.sh, coverage-map.sh, ensure-issue.sh, resolve-policy.sh | context-gatherer, domain-specialist, planner, refiner |
 | `review` | codex.md | close, codex-runtime, project-core, shell-rules, subagent-safety | acceptance-verdict.sh | acceptance-reviewer, code-reviewer, domain-specialist |
 | `shell-rules` | — | implement | — | — |
 | `stack-angular` | — | testing | — | — |

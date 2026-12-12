@@ -630,6 +630,14 @@ This setting governs refinement's label writes; it does not revoke existing
 grants until a ticket is refined again. To stop merges immediately, use
 `cenci automerge off` or remove the relevant issue's `automerge:ok` label.
 
+A ticket without `automerge:ok` says why in its informational `### Automation`
+section: the effective verdict, the refiner's reason, and the deciding factor (the
+override that withheld it, or `none` when the refiner's own verdict stood).
+babysit reads only the label, so editing that section grants nothing. If a later
+phase 9 hold removes the label, a `cenci-automerge-revoked` comment on the ticket
+explains why. Tickets refined before this section existed carry none until they are
+refined again.
+
 The refiner withholds by default for security-sensitive paths, release/CI workflow
 files, visually verifiable UI work, irreversible migrations — and whenever it's
 uncertain.
