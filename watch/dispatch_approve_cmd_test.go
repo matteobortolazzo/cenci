@@ -316,6 +316,135 @@ func TestDispatchApprove_UnreadableRecord_IsOverwrittenAndReportsPathHashAndRepl
 	}
 }
 
+// approveHeldWithReason is a held record for hash carrying reasonJSON.
+func approveHeldWithReason(hash, reasonJSON string) string {
+	return strings.TrimSuffix(approveAuthJSON("held", hash, ""), "}") + `,"reason":` + reasonJSON + "}"
+}
+
+// indexOf is strings.Index that fails the test when sub is absent.
+func indexOf(t *testing.T, s, sub string) int {
+	t.Helper()
+	i := strings.Index(s, sub)
+	if i < 0 {
+		t.Fatalf("output %q does not contain %q", s, sub)
+	}
+	return i
+}
+
+// Releasing a held plan prints why it was held (#1695), before the approval
+// line so the reason is read while the decision is made.
+func TestDispatchApprove_HeldWithReason_PrintsTheFullReasonBeforeTheApprovalLine(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, planPath := approveRepo(t)
+	hash := approvePlanHash(t, planPath)
+	approveSeedState(t, repo, approveHeldWithReason(hash,
+		`[{"code":"sensitive-path","matches":[{"pattern":"*auth*","location":"src/auth/x.go"},{"pattern":"*migrat*","location":"db/migrations/001.sql"}]},`+
+			`{"code":"destructive-signal","matches":[{"pattern":"drop table","location":"### Files to Modify"}]},{"code":"open-question"}]`))
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	const wantLine = "hold reason: sensitive-path (src/auth/x.go [*auth*], db/migrations/001.sql [*migrat*]); " +
+		"destructive-signal (### Files to Modify [drop table]); open-question\n"
+	if !strings.HasPrefix(stdout, wantLine) {
+		t.Errorf("stdout = %q, want it to open with %q", stdout, wantLine)
+	}
+	if indexOf(t, stdout, "hold reason:") > indexOf(t, stdout, "approved #42:") {
+		t.Errorf("stdout = %q, want the hold reason before the approved line", stdout)
+	}
+	if got := approveStateAuth(t, repo); got["kind"] != "human" {
+		t.Errorf("authorization = %v, want human", got)
+	}
+}
+
+func TestDispatchApprove_HeldWithTwentyMatches_PrintsEveryMatchAndTheOmittedCount(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, planPath := approveRepo(t)
+	var ms []string
+	for i := 0; i < 20; i++ {
+		ms = append(ms, `{"pattern":"*auth*","location":"src/auth/f`+string(rune('a'+i))+`.go"}`)
+	}
+	approveSeedState(t, repo, approveHeldWithReason(approvePlanHash(t, planPath),
+		`[{"code":"sensitive-path","matches":[`+strings.Join(ms, ",")+`],"omitted":5}]`))
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	for i := 0; i < 20; i++ {
+		if want := "src/auth/f" + string(rune('a'+i)) + ".go [*auth*]"; !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want stored match %q listed", stdout, want)
+		}
+	}
+	if !strings.Contains(stdout, "+5 omitted") {
+		t.Errorf("stdout = %q, want the omitted count", stdout)
+	}
+}
+
+// A hold written before #1695 has no reason: it is released all the same and
+// the line says so.
+func TestDispatchApprove_LegacyHeldRecord_PrintsReasonUnrecorded(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, planPath := approveRepo(t)
+	approveSeedState(t, repo, approveAuthJSON("held", approvePlanHash(t, planPath), ""))
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	if !strings.HasPrefix(stdout, "hold reason: reason unrecorded\napproved #42: ") {
+		t.Errorf("stdout = %q, want %q then the approved line", stdout, "hold reason: reason unrecorded")
+	}
+	if got := approveStateAuth(t, repo); got["kind"] != "human" {
+		t.Errorf("authorization = %v, want the legacy hold released as human", got)
+	}
+}
+
+// Only a readable held record that a release replaces gets a hold reason line.
+func TestDispatchApprove_NoHeldRecordReplaced_PrintsNoHoldReasonLine(t *testing.T) {
+	approveSetPosture(t, "1")
+	otherHash := strings.Repeat("ab", 32)
+	cases := []struct {
+		name string
+		// auth builds the seeded authorization field ("" for none).
+		auth         func(hash string) string
+		wantReleased bool
+		wantOut      string
+	}{
+		{"lean for the current bytes", func(h string) string { return approveAuthJSON("lean", h, "") }, false, "#42 is not awaiting human review (lean)\n"},
+		{"no record", func(string) string { return "" }, true, ""},
+		{"lean for other bytes", func(string) string { return approveAuthJSON("lean", otherHash, "") }, true, "replaced authorization record: lean"},
+		{"unreadable record", func(string) string { return `{"kind":"bogus","planSha256":"nothex"}` }, true, "replaced authorization record: bogus"},
+		{"record that names itself held but is unreadable", func(string) string {
+			return `{"kind":"held","planSha256":"nothex","reason":[{"code":"size"}]}`
+		}, true, "replaced authorization record: held"},
+		{"held record whose reason is malformed", func(h string) string {
+			return approveHeldWithReason(h, `[{"code":"not-a-code"}]`)
+		}, true, "replaced authorization record: held"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, planPath := approveRepo(t)
+			approveSeedState(t, repo, tc.auth(approvePlanHash(t, planPath)))
+
+			code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+			}
+			if strings.Contains(stdout, "hold reason:") {
+				t.Errorf("stdout = %q, want no hold reason line", stdout)
+			}
+			if !tc.wantReleased && stdout != tc.wantOut {
+				t.Errorf("stdout = %q, want exactly %q", stdout, tc.wantOut)
+			}
+			if tc.wantReleased && (!strings.Contains(stdout, "approved #42:") || !strings.Contains(stdout, tc.wantOut)) {
+				t.Errorf("stdout = %q, want the approved line and %q", stdout, tc.wantOut)
+			}
+		})
+	}
+}
+
 func TestDispatchApprove_PlanFileEdgeCases_Exit1AndWriteNothing(t *testing.T) {
 	approveSetPosture(t, "1")
 

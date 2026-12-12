@@ -703,6 +703,29 @@ assert_has_trimmed_line() {
   [[ "${verdict}" == "ok" ]] || fail "${label}: no line equals [${exact}] on its own"
 }
 
+# assert_pin_with_self_check <content> <needle> <label> -- asserts the needle is
+# present (whitespace-normalized), then proves the pin is not vacuous: the same
+# assertion run against the content with that wording removed MUST fail. The
+# self-check's failure is expected, so it is silenced and subtracted from the
+# counter; only a self-check that does NOT fail is recorded (fail() is called
+# in the parent shell, never inside $(...)).
+assert_pin_with_self_check() {
+  local content="$1" needle="$2" label="$3"
+  [[ -n "${needle}" ]] || { fail "${label}: empty required pattern (test bug)"; return; }
+  assert_contains_ws "${content}" "${needle}" "${label}"
+  local norm mutated before after
+  norm="$(normalize_ws "${content}")"
+  mutated="${norm//"${needle}"/}"
+  if [[ "${mutated}" == "${norm}" ]]; then
+    return  # needle absent: the real assertion above already failed loudly
+  fi
+  before="${failures}"
+  assert_contains_ws "${mutated}" "${needle}" "${label} (self-check)" 2>/dev/null
+  after="${failures}"
+  failures="${before}"
+  [[ "${after}" -gt "${before}" ]] || fail "${label}: self-check -- pin still passed with the wording removed (vacuous)"
+}
+
 # --- AC: security-sensitive and destructive bullets (the destructive full line
 #     stays byte-for-byte unchanged; the security-sensitive full line is re-pinned
 #     by #1621 with the exemption and floor wording appended after the original
@@ -1032,7 +1055,7 @@ if require_content PHASE1_CONTENT "${PHASE1_PLAN}" "phase-1-plan.md"; then
   CS_NONBLOCKING_MARKER='A failed decision comment is non-blocking: report it and continue, with no retry loop'
   PLAN_CMD_LINE_LEAN='cenci pipeline plan <id> --authorization lean'
   PLAN_CMD_LINE_RESUME='cenci pipeline plan <id> --authorization lean-resumed'
-  PLAN_CMD_LINE_PERSIST='cenci pipeline plan <id> --authorization held'
+  PLAN_CMD_LINE_PERSIST='cenci pipeline plan <id> --authorization held --hold-reason <code> [...] [--hold-match '"'"'<code>:<pattern>=<location>'"'"' ...]'
 
   # --- new ## Decision Comment section --------------------------------------
   DC_BANNER1_MARKER='> 🤖 **cenci** — planner decisions posted by `/cenci:implement` (lean planning — decide and notify).'
@@ -1132,6 +1155,33 @@ if require_content PHASE1_CONTENT "${PHASE1_PLAN}" "phase-1-plan.md"; then
     fi
     assert_mention_precedes_line "${LEAN_1131}" "${CS_MENTION}" "${PLAN_CMD_LINE_LEAN}" \
       "phase-1-plan.md (## Lean Approval Path) the decision comment must be posted before the cenci pipeline plan <id> call of step 5 (AC4)"
+    # #1695: every failed disqualifier is recorded, in the fixed order, with the
+    # inconclusive durable-draft check and the match-recording rules named.
+    assert_contains_ws "${LEAN_1131}" '**Recording the hold reason (#1695).** Routing evaluates **every** disqualifier above and never stops at the first one that fails' \
+      "phase-1-plan.md (## Lean Approval Path) must record every failed disqualifier, not only the first (#1695)"
+    assert_contains_ws "${LEAN_1131}" 'in the fixed order `escalated`, `inconclusive`, `sensitive-path`, `open-question`, `size`, `destructive-signal`' \
+      "phase-1-plan.md (## Lean Approval Path) must fix the hold-reason order (#1695)"
+    assert_contains_ws "${LEAN_1131}" '`inconclusive` records a durable-draft check that failed closed' \
+      "phase-1-plan.md (## Lean Approval Path) must record an inconclusive durable-draft check as inconclusive (#1695)"
+    assert_contains_ws "${LEAN_1131}" 'records the literal `security.sensitivePaths` as its pattern, never the glob' \
+      "phase-1-plan.md (## Lean Approval Path) must record the key name, never a configured glob (#1695)"
+    assert_contains_ws "${LEAN_1131}" 'the `missing heading`, `duplicate heading` and `unclosed fence` pseudo-patterns are recorded the same way' \
+      "phase-1-plan.md (## Lean Approval Path) must record the destructive-signal pseudo-patterns (#1695)"
+    # #1695: the match-recording rules, pinned inside the one paragraph that
+    # carries them so a same-worded sentence elsewhere in the section cannot satisfy a pin.
+    if require_block LEAN_HOLD_BLOCK "${LEAN_1131}" '**Recording the hold reason (#1695).**' "phase-1-plan.md (## Lean Approval Path) recording the hold reason (#1695)"; then
+      LEAN_HOLD="${LEAN_HOLD_BLOCK#*'**Recording the hold reason (#1695).**'}"
+      assert_pin_with_self_check "${LEAN_HOLD}" '`sensitive-path` records each matching path once' \
+        "phase-1-plan.md (## Lean Approval Path) sensitive-path must record each matching path once (#1695)"
+      assert_pin_with_self_check "${LEAN_HOLD}" 'as a match whose pattern is the first pattern of `SKILL.md`'"'"'s built-in list, in list order, that matched the path, and whose location is the repo-relative path' \
+        "phase-1-plan.md (## Lean Approval Path) sensitive-path must record the first built-in pattern in list order, located by repo-relative path (#1695)"
+      assert_pin_with_self_check "${LEAN_HOLD}" 'a path matched only by a `security.sensitivePaths` glob records the literal `security.sensitivePaths` as its pattern, never the glob' \
+        "phase-1-plan.md (## Lean Approval Path) a path matched only by a configured glob must record the literal key name (#1695)"
+      assert_pin_with_self_check "${LEAN_HOLD}" '`destructive-signal` records the first pattern that matched under each scanned heading, in the order listed above, with that heading literal as the location' \
+        "phase-1-plan.md (## Lean Approval Path) destructive-signal must record the first pattern per scanned heading with the heading literal as location (#1695)"
+      assert_pin_with_self_check "${LEAN_HOLD}" 'the `missing heading`, `duplicate heading` and `unclosed fence` pseudo-patterns are recorded the same way' \
+        "phase-1-plan.md (## Lean Approval Path) destructive-signal pseudo-patterns must be recorded like a matched pattern (#1695)"
+    fi
     if require_block LEAN_STEP8 "${LEAN_1131}" '8. Emit a 3-5 line status summary only' "phase-1-plan.md (## Lean Approval Path) step 8"; then
       assert_contains_ws "${LEAN_STEP8}" "${LEAN_STEP8_MARKER}" \
         "phase-1-plan.md (## Lean Approval Path) step 8 summary must state the decision count and the decision-comment outcome"
@@ -1166,6 +1216,22 @@ if require_content PHASE1_CONTENT "${PHASE1_PLAN}" "phase-1-plan.md"; then
       "phase-1-plan.md (## Route Planner Output) must exclude an interactive-autonomy decided: entry from the carry so it can never set lean-decided or trigger a decision comment"
     assert_contains_ws "${ROUTE_1131}" 'the planner still self-resolves or decides every non-escalation-class question' \
       "phase-1-plan.md (## Route Planner Output) ticketless lean bullet must say the planner self-resolves or decides"
+    # #1695: the no-question route that persists via ## New Plan assigns the
+    # interactive / attended / escalated hold codes; each code is pinned with the
+    # condition that selects it, scoped to the one bullet that carries the rule.
+    if require_block ROUTE_HOLD_BLOCK "${ROUTE_1131}" '**Hold reason (#1695):**' "phase-1-plan.md (## Route Planner Output) hold reason (#1695)"; then
+      ROUTE_HOLD="${ROUTE_HOLD_BLOCK#*'**Hold reason (#1695):**'}"
+      assert_pin_with_self_check "${ROUTE_HOLD}" 'this route sets the session value `holdReasons` for `## Persist the Plan`'"'"'s held call' \
+        "phase-1-plan.md (## Route Planner Output) hold reason must set the session value holdReasons for the held call (#1695)"
+      assert_pin_with_self_check "${ROUTE_HOLD}" '`interactive` when `repoAutonomy` (Step A) is `interactive`' \
+        "phase-1-plan.md (## Route Planner Output) hold reason must assign interactive when repoAutonomy is interactive (#1695)"
+      assert_pin_with_self_check "${ROUTE_HOLD}" '`attended` when Step C'"'"'s attended override fired (`repoAutonomy` is `lean` and `attended` is true)' \
+        "phase-1-plan.md (## Route Planner Output) hold reason must assign attended when Step C's override fired on a lean repo (#1695)"
+      assert_pin_with_self_check "${ROUTE_HOLD}" '`escalated` for lean mode with `escalated` set this session' \
+        "phase-1-plan.md (## Route Planner Output) hold reason must assign escalated for lean mode with escalated set (#1695)"
+      assert_pin_with_self_check "${ROUTE_HOLD}" 'records only that one code for the route' \
+        "phase-1-plan.md (## Route Planner Output) hold reason must record only that one code for the route (#1695)"
+    fi
     SPLIT_GATE_BODY="$(extract_h3_section "${ROUTE_1131}" "### Split Gate")"
     if [[ -z "${SPLIT_GATE_BODY}" ]]; then
       fail "phase-1-plan.md (#1131): could not locate the '### Split Gate' section"

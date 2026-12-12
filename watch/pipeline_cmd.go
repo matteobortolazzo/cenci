@@ -16,8 +16,10 @@ import (
 // invocation of `cenci pipeline` (unknown/missing stage, missing/non-numeric
 // id, unrecognized flag, trailing positional, --approve on a non-plan
 // stage, --authorization off the plan stage, beside --approve or with a value
-// outside the closed set) — exit 2, per docs/cli-conventions.md.
-const pipelineUsage = "cenci pipeline: usage: cenci pipeline prepare|plan|await-input|execute|review|finalize|reset <id> [--approve | --authorization held|lean|trivial|lean-resumed|lean-decided] [--state-dir DIR] [--repo PATH]"
+// outside the closed set, --hold-reason/--hold-match off `--authorization held`
+// or with an invalid value) — exit 2, per docs/cli-conventions.md. The hint
+// never echoes the rejected value.
+const pipelineUsage = "cenci pipeline: usage: cenci pipeline prepare|plan|await-input|execute|review|finalize|reset <id> [--approve | --authorization held|lean|trivial|lean-resumed|lean-decided] [--hold-reason CODE ...] [--hold-match CODE:PATTERN=LOCATION ...] [--state-dir DIR] [--repo PATH]"
 
 // pipelineStages are the six valid `cenci pipeline` subcommands: the five
 // stages from the plan's State Machine Design order, plus "await-input"
@@ -94,6 +96,10 @@ func runPipeline(args []string) {
 	fs.SetOutput(io.Discard)
 	approve := fs.Bool("approve", false, "mark the plan as approved (plan stage only)")
 	authorization := fs.String("authorization", "", "record the plan's authorization kind: held|lean|trivial|lean-resumed|lean-decided (bare plan stage only; not with --approve)")
+	// Repeatable; every value is validated together by pipeline.CheckAuthorizationOpts.
+	var holdReasons, holdMatches stringSliceFlag
+	fs.Var(&holdReasons, "hold-reason", "why the plan is held, repeatable: sensitive-path|destructive-signal|open-question|size|attended|interactive|escalated|inconclusive (with --authorization held only)")
+	fs.Var(&holdMatches, "hold-match", "a match behind a sensitive-path or destructive-signal reason, repeatable: <code>:<pattern>=<location> (with --authorization held only)")
 	stateDir := fs.String("state-dir", "", "override the pipeline state directory (test hook)")
 	repo := fs.String("repo", "", "override the resolved repo root (test hook)")
 	if err := fs.Parse(rest[1:]); err != nil {
@@ -118,14 +124,29 @@ func runPipeline(args []string) {
 		pipelineUsageExit()
 	}
 
-	out, err := pipeline.Run(pipeline.Opts{
+	opts := pipeline.Opts{
 		Stage:         stage,
 		ID:            id,
 		Approve:       *approve,
 		Authorization: *authorization,
+		HoldReasons:   holdReasons,
+		HoldMatches:   holdMatches,
 		RepoRoot:      *repo,
 		StateDir:      *stateDir,
-	})
+	}
+	// The hold flags are refused here through the engine's own check, so a bad
+	// reason exits 2 before any state is read or written. A refused hold flag's
+	// reason goes to stderr first, so the caller's exit-2 retry can tell a refused
+	// flag from an old binary that does not know it; the message names the rule and
+	// never the rejected value.
+	if err := pipeline.CheckAuthorizationOpts(opts); err != nil {
+		if len(holdReasons) > 0 || len(holdMatches) > 0 {
+			fmt.Fprintf(os.Stderr, "cenci pipeline: %v\n", err)
+		}
+		pipelineUsageExit()
+	}
+
+	out, err := pipeline.Run(opts)
 
 	b, marshalErr := json.Marshal(out)
 	if marshalErr != nil {

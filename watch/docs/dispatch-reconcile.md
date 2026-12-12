@@ -682,13 +682,37 @@ absent (no field), recorded (a well-formed record of a known kind), or unreadabl
 (undecodable, an unknown kind, a malformed `planSha256`, a `human` record without a
 known `source`, or a `source` on any other kind).
 
+**The hold reason (#1695).** A `held` record may also carry `reason`, why the plan was
+held: an array of 1 to 8 conditions, each `{"code","matches":[{"pattern","location"}],
+"omitted"}`. `code` is one of `sensitive-path`, `destructive-signal`, `open-question`,
+`size`, `attended`, `interactive`, `escalated`, `inconclusive`, each at most once.
+`matches` is allowed on the two pattern codes only, capped at 20 stored per condition;
+`omitted` counts the matches dropped past the cap and is set only beside exactly 20
+stored (`BuildHoldReason` writes it, `HoldReason.Validate` re-checks it on read, with an
+upper bound of 100000). A stored pattern matches `^[A-Za-z0-9 _.*/-]{1,64}$` and, for
+`sensitive-path`, is one of the built-in literals (`HoldSensitivePathLiterals`, pinned to
+`flow/skills/implement/SKILL.md`'s built-in list by a flow contract test) or the literal
+`security.sensitivePaths`, so a project glob is never stored; for `destructive-signal` the
+location is one of the four scanned headings (`HoldDestructiveHeadings`). A location is 1
+to 256 bytes of valid UTF-8 with no control, bidi or format character. The CLI checks
+what is stored and never matches a path itself. `ParseAuthorization` finds a present
+`reason` through a raw probe, so `null` and `[]` count as present: a `reason` on a kind
+other than `held`, an empty or `null` one, or one that fails these rules makes the whole
+record `unreadable` (default-deny), never a record with the reason dropped. A `held`
+record with no `reason` field stays recorded: it is a hold written before #1695 and reads
+`reason unrecorded`. The hash covers the plan bytes alone. A binary from before #1695
+reads a reasoned record as plain `held` (the unknown field is ignored). A re-plan that
+saves a new `held` record replaces the previous reason; `authorizationSkip` also
+re-validates `a.Reason` (a `Ticket` can be built by hand), treating a failing one as
+`plan authorization unreadable`.
+
 **Kinds and writers.**
 
 | Writer | Writes |
 |---|---|
-| `cenci pipeline plan <id> --authorization <kind>` (each Phase 1 persist site) | `held` (`## New Plan`), `lean`/`lean-decided` (Lean Approval Path), `trivial` (Trivial Fast Path), `lean-resumed`/`lean-decided` (Resume From Draft). `held` always overwrites. An unattended autonomous kind over a `held` record for the same hash is refused (no downgrade). An autonomous kind over a `human` record for the same hash leaves it in place with a warning. An unattended autonomous kind (`lean`, `trivial`, `lean-resumed`, `lean-decided`) over an `unreadable` record is refused (`ErrAuthorizationUnreadable`, nothing is saved; the record may be a `held` one this binary cannot parse, and recovery is `cenci dispatch approve`); `held` still overwrites it, and an attended persist overwrites it and warns, naming the replaced kind. Omitting the flag leaves the record unchanged. `human`, an unknown kind, `--authorization` with `--approve`, or on a non-`plan` stage exits 2. |
+| `cenci pipeline plan <id> --authorization <kind>` (each Phase 1 persist site) | `held` (`## New Plan`), `lean`/`lean-decided` (Lean Approval Path), `trivial` (Trivial Fast Path), `lean-resumed`/`lean-decided` (Resume From Draft). `held` always overwrites. An unattended autonomous kind over a `held` record for the same hash is refused (no downgrade). An autonomous kind over a `human` record for the same hash leaves it in place with a warning. An unattended autonomous kind (`lean`, `trivial`, `lean-resumed`, `lean-decided`) over an `unreadable` record is refused (`ErrAuthorizationUnreadable`, nothing is saved; the record may be a `held` one this binary cannot parse, and recovery is `cenci dispatch approve`); `held` still overwrites it, and an attended persist overwrites it and warns, naming the replaced kind. Omitting the flag leaves the record unchanged. `human`, an unknown kind, `--authorization` with `--approve`, or on a non-`plan` stage exits 2. `--authorization held` takes the repeatable `--hold-reason <code>` and `--hold-match <code>:<pattern>=<location>` (split at the first `:` then the first `=`) and stores them as the record's `reason`; both flags are refused with exit 2 (wrapping `ErrAuthorizationUsage`, state byte-identical, the rejected value never echoed) with any other authorization or none, with `--approve`, off the `plan` stage, for an unknown code, a `--hold-match` whose code is not also a `--hold-reason` or is not a pattern code, a pattern or location failing the rules above, or a value off the allowlists. A bare `--authorization held` records no `reason` field. |
 | `cenci pipeline plan <id> --approve`, attended (Phase 2's Gate Check) | A held, absent or other-hash record becomes `human`/`attended-launch` for the current hash. A matching autonomous or human record is kept. An unreadable record is refused, pointing to `cenci dispatch approve`. |
-| `cenci dispatch approve <id> [--repo PATH]`, attended only | A held, absent, other-hash or unreadable record becomes `human`/`cli` for the current hash. The command prints `approved #<id>: <path> (sha256 <12 hex>)`, plus `replaced authorization record: <kind>` when it replaced one. Any other record prints `#<id> is not awaiting human review (<kind>)` and leaves the file byte-identical. No plan, several plans, or an awaiting-input draft exits 1 with nothing written, as does an unattended session. |
+| `cenci dispatch approve <id> [--repo PATH]`, attended only | A held, absent, other-hash or unreadable record becomes `human`/`cli` for the current hash. The command prints `approved #<id>: <path> (sha256 <12 hex>)`, plus `replaced authorization record: <kind>` when it replaced one; when the replaced record was a readable `held` one it first prints `hold reason: <every stored condition and match, plus the omitted count>`, or `hold reason: reason unrecorded` for a legacy hold, and no `hold reason:` line for any other replaced record (an unreadable record included). Any other record prints `#<id> is not awaiting human review (<kind>)` and leaves the file byte-identical. No plan, several plans, or an awaiting-input draft exits 1 with nothing written, as does an unattended session. |
 
 An unattended `plan --approve` from `waiting_for_plan_approval` is admitted only for a
 recorded, non-held record whose hash matches the plan's current bytes. Held, changed,
@@ -708,7 +732,8 @@ either: the kill switch turns off the stage gate, never the human-review hold.
 | State | Decision |
 |---|---|
 | State file unreadable (`StageProbeError`), or record unreadable | skip `plan authorization unreadable` |
-| `held`, at any stage | skip `awaiting human plan review` |
+| `held`, at any stage | skip `awaiting human plan review (<reason>)`: the codes in stored order, then at most three matches in total as `<location> [<pattern>]`, then `+<n> more` for every other stored or omitted match; `(reason unrecorded)` for a hold with no reason. The `plan stale, re-plan blocked: ` line (split clients) carries the same suffix |
+| `held` whose `reason` fails validation | skip `plan authorization unreadable` |
 | No record, below `plan_approved` | skip `plan authorization unrecorded (legacy plan; run cenci dispatch approve)` |
 | No record, at or past `plan_approved` | admitted, decision line noted `legacy approval (unrecorded provenance)` |
 | Any other kind, at or past `plan_approved` | admitted, no hash re-check (later phases may touch the plan; the release boundary has passed) |
@@ -779,7 +804,11 @@ silently admitted. A new plugin calling an old binary hits exit 2 on `--authoriz
 and the pipeline stops. A sandbox session started by a launcher that predates the
 origin marker forwards `CENCI_ATTENDED=0` with no marker, so it counts as unattended
 (and `cenci dispatch approve` refuses there) until it is relaunched. A babysit supervisor
-started on an older binary launches unpinned sessions until it is restarted.
+started on an older binary launches unpinned sessions until it is restarted. The hold
+reason (#1695) skews the same way: a binary from before it exits 2 on `--hold-reason` and
+`--hold-match`, which is why flow's Phase 1 retries a refused held call once without the
+reason flags (the hold is kept and reads `reason unrecorded`), and an old binary reads a
+reasoned `held` record as plain `held`.
 
 ## Session eligibility before capacity (#1464)
 

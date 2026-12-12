@@ -276,11 +276,26 @@ ordinary one:
 Other paths reach a plan without human review and are labelled distinctly:
 `approval: trivial` (triage judged the ticket trivial and skipped planning entirely),
 `approval: lean-resumed` (planning escalated, you answered the questions on the
-ticket, and the plan those answers produced was never shown to you),
+ticket, and the plan those answers produced was never shown to you; before it is
+recorded, the two deterministic backstops, the sensitive-path check and the
+destructive-operation check, run over it, and a plan matching either is held as
+`pending-human` instead — see [A resumed plan gets the same backstops](#what-still-stops-the-machine)),
 and `approval: lean-decided` (the plan carries at least one planner decision, and its plan comment names them).
 `approval: pending-human` is a plan saved for you to review: planning stopped short of
 self-approval (a sensitive path, a destructive-operation signal, an unresolved Open Question, or an attended session),
-and the plan is held until you release it. Its plan comment uses the ordinary banner.
+and the plan is held until you release it. The recorded cause is one or more of
+eight codes: `sensitive-path` (a listed path matches the sensitive-path set),
+`destructive-signal` (a destructive-operation signal, or a required heading that is
+missing, duplicated or inside an unclosed fence), `open-question` (an unresolved Open
+Question), `size` (the Split Gate size rule), `attended` (an attended session overrode a
+lean repo), `interactive` (the repo's planning autonomy is `interactive`), `escalated`
+(planning escalated this session, or an `awaiting-input` draft is already on disk) and
+`inconclusive` (the durable-draft check could not be answered, so it failed closed).
+Planning records every condition that failed, not only the first. The two backstops,
+`sensitive-path` and `destructive-signal`, apply to fresh plans, resumed plans and plans
+finalized from a pane answer alike. A held plan's comment keeps the ordinary banner and
+adds a `Held for review:` line under it naming each condition and its matches, and its
+front matter carries `holdReason: <code>[,<code>...]`.
 `approval: human` is still read on old plans but is no longer written by any path.
 Plans written before this key existed carry none — that means unrecorded, not unapproved.
 
@@ -288,15 +303,30 @@ Plans written before this key existed carry none — that means unrecorded, not 
 in `.cenci/pipeline/<id>.json` as an `authorization` record bound to the SHA-256 of the
 plan file's exact bytes. A plan saved for review records `held`, even when its front
 matter reads `approval: lean-decided` (the value the self-approving path writes too).
-Every dispatch pass skips it with `awaiting human plan review`, launching nothing and
-editing no label. Read the plan, then release exactly those bytes:
+The record also carries why it was held: an optional `reason` on the `held` record, a list
+of up to eight conditions drawn from the eight codes above, each with the paths or
+headings that matched for the two pattern conditions (at most 20 stored per condition,
+with the number dropped kept as `omitted`). It holds only condition codes, built-in
+pattern literals, the literal `security.sensitivePaths` (never your configured glob),
+heading literals and repo-relative paths. It is not part of the plan's hash.
+Every dispatch pass skips the plan with `awaiting human plan review (<reason>)`, launching
+nothing and editing no label. `<reason>` lists the condition codes, then at most three
+matches as `<location> [<pattern>]`, then `+<n> more`; for example
+`skip: awaiting human plan review (sensitive-path, open-question: src/auth/x.go [*auth*], src/auth/y.go [*auth*], db/migrations/001.sql [*migrat*], +2 more)`.
+A plan held before the reason was recorded reads
+`skip: awaiting human plan review (reason unrecorded)`: it is still held, and
+`cenci dispatch approve` still releases it. Read the plan, then release exactly those bytes:
 
 ```bash
 cenci dispatch approve <id>
+# hold reason: sensitive-path (src/auth/x.go [*auth*], db/migrations/001.sql [*migrat*]); open-question
 # approved #<id>: .plans/<id>-<slug>.md (sha256 <first 12 hex>)
 ```
 
-The next pass launches it. If the plan file changes after you approve it, the next pass
+The `hold reason:` line lists every stored condition and match, plus `+<n> omitted` for
+dropped ones, so you read why the plan was held before it is released; a hold with no
+recorded reason prints `hold reason: reason unrecorded`, and releasing a plan that was not
+held prints no `hold reason:` line. The next pass launches it. If the plan file changes after you approve it, the next pass
 skips it with `plan changed since approval` until you approve it again. Launching
 `/cenci:implement .plans/<file>` yourself releases it too: that attended run records
 the same approval. `cenci dispatch approve` refuses to run in an unattended session,
@@ -700,6 +730,22 @@ the fast path:
 Anything inconclusive — an unreadable `.plans/` directory, a malformed config —
 fails closed to the interactive path.
 
+**A resumed plan gets the same backstops.** The two deterministic checks in the list above,
+the sensitive-path check and the destructive-operation check, are not only for a fresh plan.
+They also run over the finalized plan when planning resumes from an answered draft and when a
+dispatched session finalizes a plan from an answer you gave in its pane, before any
+authorization is recorded. Both use the same pattern sets and section rules as the fresh
+path. A plan that matches either is saved as held (`approval: pending-human`, or
+`approval: lean-decided` when it carries a planner decision), with its reason, and waits for
+you exactly like a fresh held plan; a plan that matches neither is recorded `lean-resumed` or
+`lean-decided` as before. A resumed plan missing `### Risks` is held with `destructive-signal`
+and the location `### Risks`, recorded with the pattern `missing heading`. The stop report of
+a held resumed plan lists the matches. **Your answer to the stop question is not plan
+approval:** it only lets planning finish, and nothing you post on the ticket or type into
+the pane releases a held plan; only `cenci dispatch approve <id>` or your own attended
+launch of the plan does. Once a resumed plan is held, an unattended retry of
+`--authorization lean-resumed` for the same bytes is refused by the existing downgrade rule.
+
 **Narrowing the sensitive-path set.** The built-in sensitive-path set is deliberately broad,
 and `security.sensitivePaths` can only add to it. A repo whose own vocabulary collides with
 it (a `docs/lessons/` tree matching `*sso*`, a `designs/` tree matching `*sign*`) can commit
@@ -708,7 +754,8 @@ same semantics as `security.sensitivePaths` (whole path, `*` spans `/`, case-ins
 A path that matches an exemption, and no floor pattern, is not matched against the built-in
 set at the two planning sites that decide lean self-approval (the Lean Approval
 sensitive-path check and the planner's security-sensitive stop class), but is still matched
-against `security.sensitivePaths`. The risk is yours to weigh: an exempted path no longer
+against `security.sensitivePaths`. The resume backstop above is not a third site: it reuses
+the Lean Approval sensitive-path check, with the exemptions read fresh when planning resumes. The risk is yours to weigh: an exempted path no longer
 holds a lean plan for human review. `cenci planning sensitive-exemptions --json` reads the
 key only from `.cenci/config.json` at the default-branch tip that `git ls-remote` confirms
 during that call, never from the working tree, a feature branch or a local ref, so a change
@@ -729,7 +776,11 @@ Planning also auto-adopts a settled posture: a posture already settled verbatim 
 **A plan saved for review waits for you.** When planning stops short of self-approval,
 the plan is saved as `held` and stays out of every dispatch pass until
 `cenci dispatch approve <id>` (or your own attended launch of the plan) releases its
-exact bytes. A plan changed after approval waits again. A plan whose authorization was
+exact bytes. The hold says why: the dispatch skip line, `cenci dispatch approve`, the plan
+comment and the plan's front matter all show the recorded reason (the condition codes, plus
+the matching paths or headings for a sensitive path or destructive signal), and a hold saved
+before the reason was recorded reads `reason unrecorded`. A plan changed after approval waits
+again. A plan whose authorization was
 never recorded (saved by an older plugin) or cannot be read waits as well, under its own
 reason. The same check runs again when the run reaches `cenci pipeline plan <id>
 --approve`, so a plan-file launch alone never counts as approval in an unattended
@@ -760,7 +811,7 @@ In a repo with pane questions on, the soft-gate and corrected-L sizing questions
 the pane instead (see [Pane questions](#pane-questions)), while a genuine hard stop still posts
 its parked notice on the ticket and sets `Input Needed`.
 
-**A pane question waits for you.** In a repo with `dispatch.repos[].stopQuestions: "pane"`, a dispatched lean planning session that hits a stop question does not stop on the ticket: it asks in its own tmux pane and waits there, with no timeout. The waiting window pauses new pickups at the default `dispatch.needInputThreshold` of `1` and holds its concurrency slot, and the machine does not move on until you answer, close the window with `cenci close <ticket>`, or raise the threshold. Nothing is lost if the session dies first: the question is already on the ticket, so dispatch restores `Input Needed` and the run resumes from a reply there. An answer you gave in the pane that the session stopped before finalizing is not applied to any plan (its filtered form may already be recorded in the ticket body's `### Decisions`), and must be repeated as a reply on the ticket; the audit comment is never read as that reply. Pane mode still counts as unattended, so it keeps every refusal above: a held plan is not released from the pane, and a pane answer is never recorded as `human`. See [Pane questions](#pane-questions).
+**A pane question waits for you.** In a repo with `dispatch.repos[].stopQuestions: "pane"`, a dispatched lean planning session that hits a stop question does not stop on the ticket: it asks in its own tmux pane and waits there, with no timeout. The waiting window pauses new pickups at the default `dispatch.needInputThreshold` of `1` and holds its concurrency slot, and the machine does not move on until you answer, close the window with `cenci close <ticket>`, or raise the threshold. Nothing is lost if the session dies first: the question is already on the ticket, so dispatch restores `Input Needed` and the run resumes from a reply there. An answer you gave in the pane that the session stopped before finalizing is not applied to any plan (its filtered form may already be recorded in the ticket body's `### Decisions`), and must be repeated as a reply on the ticket; the audit comment is never read as that reply. Pane mode still counts as unattended, so it keeps every refusal above: a held plan is not released from the pane, and a pane answer is never recorded as `human`. A plan the session finalizes from your pane answer gets the same two backstops as a resumed plan (see [A resumed plan gets the same backstops](#what-still-stops-the-machine)): one that matches is saved as held with its reason, the session stops there without entering implementation, and your answer is not plan approval. See [Pane questions](#pane-questions).
 
 **Dispatch won't launch into a session that isn't there.** Before any capacity is
 handed out, each repo's configured `repos[].session` is checked once per pass. A repo
@@ -849,7 +900,7 @@ follow the reason after `; `; it never changes the outcome.
 
 | Line text | Meaning |
 |---|---|
-| `skip: awaiting human plan review` | The plan is held for you; run `cenci dispatch approve <id>` after reading it |
+| `skip: awaiting human plan review (<reason>)` (a re-plan: `skip: plan stale, re-plan blocked: awaiting human plan review (<reason>)`) | The plan is held for you; run `cenci dispatch approve <id>` after reading it. `<reason>` is the recorded condition codes, then at most three matches as `<location> [<pattern>]`, then `+<n> more`, or `reason unrecorded` for a hold saved before the reason was recorded |
 | `skip: plan changed since approval` | The plan file changed after you approved it; approve it again |
 | `skip: plan authorization unrecorded (legacy plan; run cenci dispatch approve)` | No authorization was recorded for a plan that has not started executing |
 | `skip: plan authorization unreadable` | The authorization record or the ticket's pipeline state file cannot be read |

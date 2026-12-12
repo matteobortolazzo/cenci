@@ -4206,7 +4206,11 @@ func TestApplyDispatch_AuthorizationHoldsMakeNoMutation(t *testing.T) {
 		mutate func(tk *Ticket)
 		reason string
 	}{
-		{"held", func(tk *Ticket) { tk.Authorization.Kind = pipeline.AuthorizationHeld }, "awaiting human plan review"},
+		{"held", func(tk *Ticket) { tk.Authorization.Kind = pipeline.AuthorizationHeld }, "awaiting human plan review (reason unrecorded)"},
+		{"held with a reason", func(tk *Ticket) {
+			tk.Authorization.Kind = pipeline.AuthorizationHeld
+			tk.Authorization.Reason = pipeline.HoldReason{{Code: pipeline.HoldOpenQuestion}}
+		}, "awaiting human plan review (open-question)"},
 		{"changed", func(tk *Ticket) { tk.Authorization.PlanSHA256 = otherPlanSha }, "plan changed since approval"},
 		{"unrecorded", func(tk *Ticket) {
 			*tk = Ticket{Repo: tk.Repo, Number: tk.Number, Labels: tk.Labels, Assignees: tk.Assignees}
@@ -4226,6 +4230,49 @@ func TestApplyDispatch_AuthorizationHoldsMakeNoMutation(t *testing.T) {
 			assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, tt.reason, ""}})
 			if len(mut.labelEdits) != 0 {
 				t.Errorf("label edits = %+v, want none", mut.labelEdits)
+			}
+		})
+	}
+}
+
+// TestHeldRecordOnDisk_ReasonReachesTheSkipLineOrIsUnreadable (#1695): the
+// reason travels from the state file through the collector's classification into
+// the skip line. A state file is agent-writable, so a reason with an ESC in a
+// location is an unreadable record and its text never reaches the log.
+func TestHeldRecordOnDisk_ReasonReachesTheSkipLineOrIsUnreadable(t *testing.T) {
+	held := func(reason string) string {
+		r := ""
+		if reason != "" {
+			r = `,"reason":` + reason
+		}
+		return `{"schemaVersion":2,"id":"42","stage":"waiting_for_plan_approval","authorization":{"kind":"held","planSha256":"` + testPlanSha + `","recordedAt":"2026-11-08T12:00:00Z"` + r + `}}`
+	}
+	tests := []struct {
+		name  string
+		state string
+		want  string
+	}{
+		{"legacy held record", held(""), "awaiting human plan review (reason unrecorded)"},
+		{"held with a match", held(`[{"code":"sensitive-path","matches":[{"pattern":"*migrat*","location":"db/migrations/001.sql"}]},{"code":"open-question"}]`),
+			"awaiting human plan review (sensitive-path, open-question: db/migrations/001.sql [*migrat*])"},
+		{"ESC in a location", held(`[{"code":"sensitive-path","matches":[{"pattern":"*auth*","location":"src/\u001b[31mx.go"}]}]`), "plan authorization unreadable"},
+		{"C1 control in a location", held(`[{"code":"sensitive-path","matches":[{"pattern":"*auth*","location":"src/\u0085x.go"}]}]`), "plan authorization unreadable"},
+		{"null reason", held(`null`), "plan authorization unreadable"},
+		{"empty reason", held(`[]`), "plan authorization unreadable"},
+		{"unknown code", held(`[{"code":"made-up"}]`), "plan authorization unreadable"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeStateFile(t, dir, 42, tt.state)
+			read := probeStageState(dir, 42)
+
+			in := baseInputs()
+			in.Tickets[0].AuthorizationProbe, in.Tickets[0].Authorization = read.AuthorizationProbe, read.Authorization
+			got := Decide(in)
+			assertDecisions(t, got, []wantDecision{{42, ActionSkip, tt.want, ""}})
+			if strings.ContainsAny(got[0].Reason, "\x1b\u0085") {
+				t.Errorf("reason %q carries a control character", got[0].Reason)
 			}
 		})
 	}

@@ -14,7 +14,9 @@ package pipeline
 //
 // A plan is `held` until a human releases it: a `human` record is written only
 // by ApproveHeldPlan (source `cli`) or by an attended `plan --approve` (source
-// `attended-launch`). No username or hostname is ever stored.
+// `attended-launch`). No username or hostname is ever stored. A held record may
+// carry a `reason` (#1695), why it was held: a closed list of condition codes
+// with capped, allowlisted matches, valid on `held` only (HoldReason).
 //
 // The parser is default-deny: anything that is not a well-formed record of a
 // known kind is `unreadable`, never absent and never a kind. The state file
@@ -47,9 +49,12 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/planfile"
 )
@@ -102,7 +107,342 @@ type Authorization struct {
 	RecordedAt time.Time         `json:"recordedAt"`
 	// Source is set on human records only.
 	Source string `json:"source,omitempty"`
+	// Reason says why a plan was held (#1695). It is valid on a held record only
+	// and optional there: a held record without it reads "reason unrecorded".
+	Reason HoldReason `json:"reason,omitempty"`
 }
+
+// HoldCode is the closed set of conditions that can hold a plan for human
+// review.
+type HoldCode string
+
+const (
+	// HoldSensitivePath and HoldDestructiveSignal are the two pattern
+	// conditions: they alone carry matches.
+	HoldSensitivePath     HoldCode = "sensitive-path"
+	HoldDestructiveSignal HoldCode = "destructive-signal"
+	HoldOpenQuestion      HoldCode = "open-question"
+	HoldSize              HoldCode = "size"
+	HoldAttended          HoldCode = "attended"
+	HoldInteractive       HoldCode = "interactive"
+	HoldEscalated         HoldCode = "escalated"
+	HoldInconclusive      HoldCode = "inconclusive"
+)
+
+// HoldMatch is one pattern match of a pattern condition: the built-in pattern
+// literal (or the literal security.sensitivePaths) and where it matched.
+type HoldMatch struct {
+	Pattern  string `json:"pattern"`
+	Location string `json:"location"`
+}
+
+// HoldCondition is one failed condition of a held plan. Omitted counts the
+// matches dropped past the cap; it is set only when exactly the cap is stored.
+type HoldCondition struct {
+	Code    HoldCode    `json:"code"`
+	Matches []HoldMatch `json:"matches,omitempty"`
+	Omitted int         `json:"omitted,omitempty"`
+}
+
+// HoldReason is the ordered list of failed conditions recorded on a held
+// record.
+type HoldReason []HoldCondition
+
+// The reason's write- and read-side limits (#1695). The state file is
+// agent-writable and its reason text reaches a terminal (the dispatch log and
+// `cenci dispatch approve`), so every stored string is a short plain token.
+const (
+	// maxHoldMatches caps the matches stored per condition; the rest are counted
+	// in Omitted.
+	maxHoldMatches = 20
+	// maxHoldOmitted is the sanity bound on Omitted: far above any plan's path
+	// count, far below an overflow.
+	maxHoldOmitted = 100000
+	// maxHoldLocationBytes bounds a match location.
+	maxHoldLocationBytes = 256
+	// holdSummaryMatches is how many matches the dispatch skip line shows.
+	holdSummaryMatches = 3
+	// holdUnrecorded is what a held record without a reason reads as.
+	holdUnrecorded = "reason unrecorded"
+	// HoldConfigPattern is the one pattern recorded for a match that came from
+	// the project's `security.sensitivePaths`: the key name, never its globs.
+	HoldConfigPattern = "security.sensitivePaths"
+)
+
+// holdCodes is the closed code set, in documentation order.
+var holdCodes = []HoldCode{
+	HoldSensitivePath, HoldDestructiveSignal, HoldOpenQuestion, HoldSize,
+	HoldAttended, HoldInteractive, HoldEscalated, HoldInconclusive,
+}
+
+// holdPatternRe is the character set of a recorded pattern.
+var holdPatternRe = regexp.MustCompile(`^[A-Za-z0-9 _.*/-]{1,64}$`)
+
+// HoldSensitivePathLiterals are the built-in sensitive-path patterns of
+// flow/skills/implement/SKILL.md `### Sensitive-path backstop (deterministic)`,
+// one per line, in that list's order. A sensitive-path match is stored only with
+// one of these or HoldConfigPattern, so a `security.sensitivePaths` glob is never
+// stored. This table checks what is stored; it never matches a path. The flow
+// contract test resume-approval-backstops-contract.test.sh pins it to the skill
+// list.
+var HoldSensitivePathLiterals = []string{
+	"*auth*",
+	"*login*",
+	"*logout*",
+	"*session*",
+	"*password*",
+	"*passwd*",
+	"*credential*",
+	"*secret*",
+	"*secrets*",
+	"*token*",
+	"*jwt*",
+	"*apikey*",
+	"*api_key*",
+	"*.pem",
+	"*.key",
+	"*.env*",
+	"*oauth*",
+	"*sso*",
+	"*saml*",
+	"*openid*",
+	"*permission*",
+	"*acl*",
+	"*rbac*",
+	"*role*",
+	"*crypto*",
+	"*encrypt*",
+	"*decrypt*",
+	"*sign*",
+	"*hash*",
+	"*payment*",
+	"*billing*",
+	"*invoice*",
+	"*checkout*",
+	"*stripe*",
+	"*migrat*",
+	"*schema*",
+}
+
+// HoldDestructiveHeadings are the four plan headings the destructive-signal
+// backstop scans (flow/skills/implement/phases/phase-1-plan.md `## Lean
+// Approval Path`); a destructive-signal match's location is one of them.
+var HoldDestructiveHeadings = []string{
+	"### Files to Modify",
+	"### Files to Create",
+	"### Implementation Order",
+	"### Risks",
+}
+
+// takesMatches reports whether c is one of the two pattern conditions.
+func (c HoldCode) takesMatches() bool {
+	return c == HoldSensitivePath || c == HoldDestructiveSignal
+}
+
+func isHoldCode(c HoldCode) bool {
+	return slices.Contains(holdCodes, c)
+}
+
+// validHoldLocation reports whether s is a plain printable location of 1 to 256
+// bytes: valid UTF-8 with no C0, DEL or C1 control character (and, as
+// unicode.IsPrint also excludes them, no bidi or format character).
+func validHoldLocation(s string) bool {
+	if len(s) == 0 || len(s) > maxHoldLocationBytes || !utf8.ValidString(s) {
+		return false
+	}
+	for _, r := range s {
+		if !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateHoldMatch checks one match of a condition coded code against the
+// write-time rules. Errors never carry the rejected value.
+func validateHoldMatch(code HoldCode, m HoldMatch) error {
+	if !holdPatternRe.MatchString(m.Pattern) {
+		return errors.New("a match pattern is not 1 to 64 characters of A-Za-z0-9 space _ . * / -")
+	}
+	if !validHoldLocation(m.Location) {
+		return errors.New("a match location is empty, longer than 256 bytes, not valid UTF-8 or holds a control character")
+	}
+	switch code {
+	case HoldSensitivePath:
+		if m.Pattern != HoldConfigPattern && !slices.Contains(HoldSensitivePathLiterals, m.Pattern) {
+			return errors.New("a sensitive-path pattern is neither a built-in pattern literal nor " + HoldConfigPattern)
+		}
+	case HoldDestructiveSignal:
+		if !slices.Contains(HoldDestructiveHeadings, m.Location) {
+			return errors.New("a destructive-signal location is not one of the four scanned headings")
+		}
+	}
+	return nil
+}
+
+// Validate reports whether r is a well-formed reason: 1 to 8 conditions of
+// distinct known codes; matches only on the two pattern codes, at most 20 each,
+// each passing the write-time rules; Omitted only beside exactly 20 stored
+// matches. Its errors never carry stored text.
+func (r HoldReason) Validate() error {
+	if len(r) == 0 || len(r) > len(holdCodes) {
+		return errors.New("a hold reason holds 1 to 8 conditions")
+	}
+	seen := make(map[HoldCode]bool, len(r))
+	for _, c := range r {
+		switch {
+		case !isHoldCode(c.Code):
+			return errors.New("a hold condition has an unknown code")
+		case seen[c.Code]:
+			return errors.New("a hold condition code is repeated")
+		case len(c.Matches) > 0 && !c.Code.takesMatches():
+			return errors.New("matches are allowed on sensitive-path and destructive-signal only")
+		case len(c.Matches) > maxHoldMatches:
+			return errors.New("a hold condition stores more than 20 matches")
+		case c.Omitted < 0 || c.Omitted > maxHoldOmitted:
+			return errors.New("a hold condition's omitted count is out of range")
+		case c.Omitted > 0 && len(c.Matches) != maxHoldMatches:
+			return errors.New("omitted is allowed only beside exactly 20 stored matches")
+		}
+		seen[c.Code] = true
+		for _, m := range c.Matches {
+			if err := validateHoldMatch(c.Code, m); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// holdUsage is a refused hold flag: it wraps ErrAuthorizationUsage and names the
+// rule, never the rejected value.
+func holdUsage(msg string) error {
+	return fmt.Errorf("%s: %w", msg, ErrAuthorizationUsage)
+}
+
+// BuildHoldReason builds the validated reason for the repeatable --hold-reason
+// codes and --hold-match `<code>:<pattern>=<location>` values: one condition per
+// distinct code in first-given order (a repeated code is kept once), each match
+// split at the first `:` and then the first `=`, the first 20 per condition
+// stored and the rest counted in Omitted. No flags is no reason (nil, nil). A
+// refusal wraps ErrAuthorizationUsage and never echoes the rejected value.
+func BuildHoldReason(codes, matches []string) (HoldReason, error) {
+	if len(codes) == 0 && len(matches) == 0 {
+		return nil, nil
+	}
+	var r HoldReason
+	index := make(map[HoldCode]int, len(codes))
+	for _, raw := range codes {
+		c := HoldCode(raw)
+		if !isHoldCode(c) {
+			return nil, holdUsage("--hold-reason is not one of sensitive-path, destructive-signal, open-question, size, attended, interactive, escalated, inconclusive")
+		}
+		if _, dup := index[c]; dup {
+			continue
+		}
+		index[c] = len(r)
+		r = append(r, HoldCondition{Code: c})
+	}
+	for _, raw := range matches {
+		codeText, rest, ok := strings.Cut(raw, ":")
+		if !ok {
+			return nil, holdUsage("--hold-match is not <code>:<pattern>=<location>")
+		}
+		pattern, location, ok := strings.Cut(rest, "=")
+		if !ok {
+			return nil, holdUsage("--hold-match is not <code>:<pattern>=<location>")
+		}
+		code := HoldCode(codeText)
+		i, ok := index[code]
+		switch {
+		case !isHoldCode(code):
+			return nil, holdUsage("--hold-match names an unknown code")
+		case !ok:
+			return nil, holdUsage("--hold-match names a code that --hold-reason does not")
+		case !code.takesMatches():
+			return nil, holdUsage("--hold-match applies to sensitive-path and destructive-signal only")
+		}
+		m := HoldMatch{Pattern: pattern, Location: location}
+		if err := validateHoldMatch(code, m); err != nil {
+			return nil, holdUsage("--hold-match: " + err.Error())
+		}
+		if cond := &r[i]; len(cond.Matches) < maxHoldMatches {
+			cond.Matches = append(cond.Matches, m)
+		} else {
+			cond.Omitted++
+		}
+	}
+	if err := r.Validate(); err != nil {
+		return nil, holdUsage("invalid hold reason: " + err.Error())
+	}
+	return r, nil
+}
+
+// holdMatchText renders one match as `<location> [<pattern>]`.
+func holdMatchText(m HoldMatch) string {
+	return m.Location + " [" + m.Pattern + "]"
+}
+
+// HoldSummary renders r for the dispatch skip line: the condition codes in
+// stored order, then at most three matches in total, each as `<location>
+// [<pattern>]`, then `+<n> more` for every other stored or omitted match. An
+// empty reason reads "reason unrecorded". r must have passed Validate.
+func HoldSummary(r HoldReason) string {
+	if len(r) == 0 {
+		return holdUnrecorded
+	}
+	codes := make([]string, 0, len(r))
+	var shown []string
+	total := 0
+	for _, c := range r {
+		codes = append(codes, string(c.Code))
+		total += len(c.Matches) + c.Omitted
+		for _, m := range c.Matches {
+			if len(shown) < holdSummaryMatches {
+				shown = append(shown, holdMatchText(m))
+			}
+		}
+	}
+	s := strings.Join(codes, ", ")
+	if len(shown) > 0 {
+		s += ": " + strings.Join(shown, ", ")
+	}
+	if more := total - len(shown); more > 0 {
+		s += fmt.Sprintf(", +%d more", more)
+	}
+	return s
+}
+
+// HoldFull renders r in full for `cenci dispatch approve`: every condition,
+// separated by `; `, each code followed by its stored matches and `+<n>
+// omitted`. An empty reason reads "reason unrecorded". r must have passed
+// Validate.
+func HoldFull(r HoldReason) string {
+	if len(r) == 0 {
+		return holdUnrecorded
+	}
+	parts := make([]string, 0, len(r))
+	for _, c := range r {
+		items := make([]string, 0, len(c.Matches)+1)
+		for _, m := range c.Matches {
+			items = append(items, holdMatchText(m))
+		}
+		if c.Omitted > 0 {
+			items = append(items, fmt.Sprintf("+%d omitted", c.Omitted))
+		}
+		s := string(c.Code)
+		if len(items) > 0 {
+			s += " (" + strings.Join(items, ", ") + ")"
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// CheckAuthorizationOpts is the CLI's pre-engine form of checkAuthorizationOpts:
+// the same refusals, so a bad `--authorization`/`--hold-*` request exits 2
+// before the engine and is refused identically inside it.
+func CheckAuthorizationOpts(o Opts) error { return checkAuthorizationOpts(o) }
 
 // AuthorizationClass is ParseAuthorization's closed verdict.
 type AuthorizationClass string
@@ -132,7 +472,8 @@ var (
 	// replace a held record for the same plan bytes.
 	ErrAuthorizationDowngrade = errors.New("plan authorization downgrade refused")
 	// ErrAuthorizationUsage: `--authorization` was given an unusable value or
-	// combination (human, an unknown kind, with --approve, off the plan stage).
+	// combination (human, an unknown kind, with --approve, off the plan stage),
+	// or a `--hold-reason`/`--hold-match` flag was misused or invalid (#1695).
 	ErrAuthorizationUsage = errors.New("invalid plan authorization request")
 	// ErrAttendedRequired: approval needs an attended session.
 	ErrAttendedRequired = errors.New("approval requires an attended session")
@@ -183,7 +524,10 @@ func IsPersistAuthorizationKind(kind string) bool {
 // ParseAuthorization classifies the raw State.Authorization bytes. Absent means
 // no field at all; a well-formed record of a known kind is recorded; everything
 // else (undecodable, an unknown kind, a malformed planSha256, a human record
-// without a known source, a source on a non-human record) is unreadable.
+// without a known source, a source on a non-human record, a reason on any kind
+// but held, or a reason that is present but null, empty or fails
+// HoldReason.Validate) is unreadable. A held record with no reason field is
+// recorded: it is a hold written before #1695.
 func ParseAuthorization(raw json.RawMessage) (Authorization, AuthorizationClass) {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return Authorization{}, AuthorizationAbsent
@@ -192,16 +536,32 @@ func ParseAuthorization(raw json.RawMessage) (Authorization, AuthorizationClass)
 	if err := json.Unmarshal(raw, &a); err != nil {
 		return Authorization{}, AuthorizationUnreadable
 	}
+	// A probe tells a missing reason from a null or empty one, which the typed
+	// field cannot: present-but-empty is a malformed reason, not a legacy hold.
+	var probe struct {
+		Reason json.RawMessage `json:"reason"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return Authorization{}, AuthorizationUnreadable
+	}
+	reasonPresent := len(probe.Reason) > 0
 	if !IsPlanFingerprint(a.PlanSHA256) {
 		return Authorization{}, AuthorizationUnreadable
 	}
 	switch a.Kind {
-	case AuthorizationHeld, AuthorizationLean, AuthorizationTrivial, AuthorizationLeanResumed, AuthorizationLeanDecided:
+	case AuthorizationHeld:
 		if a.Source != "" {
 			return Authorization{}, AuthorizationUnreadable
 		}
+		if reasonPresent && a.Reason.Validate() != nil {
+			return Authorization{}, AuthorizationUnreadable
+		}
+	case AuthorizationLean, AuthorizationTrivial, AuthorizationLeanResumed, AuthorizationLeanDecided:
+		if a.Source != "" || reasonPresent {
+			return Authorization{}, AuthorizationUnreadable
+		}
 	case AuthorizationHuman:
-		if a.Source != AuthorizationSourceCLI && a.Source != AuthorizationSourceAttendedLaunch {
+		if (a.Source != AuthorizationSourceCLI && a.Source != AuthorizationSourceAttendedLaunch) || reasonPresent {
 			return Authorization{}, AuthorizationUnreadable
 		}
 	default:
@@ -224,9 +584,10 @@ func rawAuthorizationKind(raw json.RawMessage) string {
 	return probe.Kind
 }
 
-// newRecord builds a record bound to hash, stamped now.
-func newRecord(kind AuthorizationKind, hash, source string) json.RawMessage {
-	raw, err := json.Marshal(Authorization{Kind: kind, PlanSHA256: hash, RecordedAt: time.Now().UTC(), Source: source})
+// newRecord builds a record bound to hash, stamped now. reason is set on a held
+// record only; the hash covers the plan bytes alone, never the reason.
+func newRecord(kind AuthorizationKind, hash, source string, reason HoldReason) json.RawMessage {
+	raw, err := json.Marshal(Authorization{Kind: kind, PlanSHA256: hash, RecordedAt: time.Now().UTC(), Source: source, Reason: reason})
 	if err != nil {
 		// Authorization holds only strings and a time.Time: Marshal cannot fail.
 		panic("marshal authorization: " + err.Error())
@@ -304,7 +665,23 @@ func currentPlanHash(o Opts) (string, error) {
 
 // checkAuthorizationOpts rejects an unusable --authorization request before
 // anything else: only the closed set of persist kinds, only on bare `plan`.
+// The hold flags (#1695) come first, as they stand on their own: --hold-reason
+// and --hold-match are valid only with `--authorization held` on bare `plan`,
+// and their values must build a valid reason. No message echoes a flag value.
 func checkAuthorizationOpts(o Opts) error {
+	if len(o.HoldReasons) > 0 || len(o.HoldMatches) > 0 {
+		switch {
+		case o.Stage != "plan":
+			return holdUsage("--hold-reason and --hold-match apply to the plan stage only")
+		case o.Approve:
+			return holdUsage("--hold-reason and --hold-match cannot be combined with --approve")
+		case o.Authorization != string(AuthorizationHeld):
+			return holdUsage("--hold-reason and --hold-match apply to --authorization held only")
+		}
+		if _, err := BuildHoldReason(o.HoldReasons, o.HoldMatches); err != nil {
+			return err
+		}
+	}
 	switch {
 	case o.Authorization == "":
 		return nil
@@ -379,7 +756,15 @@ func applyPersistRule(o Opts, s *State) ([]string, error) {
 			}
 		}
 	}
-	s.Authorization = newRecord(kind, hash, "")
+	var reason HoldReason
+	if kind == AuthorizationHeld {
+		// Already validated by checkAuthorizationOpts; built again here so the
+		// record carries the engine's own validated value.
+		if reason, err = BuildHoldReason(o.HoldReasons, o.HoldMatches); err != nil {
+			return nil, fmt.Errorf("plan --authorization held for #%s: %w", o.ID, err)
+		}
+	}
+	s.Authorization = newRecord(kind, hash, "", reason)
 	return warnings, nil
 }
 
@@ -417,7 +802,7 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 			if err != nil {
 				return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
 			}
-			s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch)
+			s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch, nil)
 		}
 		return nil
 	}
@@ -442,7 +827,7 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 	case class == AuthorizationRecorded && cur.Kind != AuthorizationHeld && cur.PlanSHA256 == hash:
 		return nil
 	}
-	s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch)
+	s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch, nil)
 	return nil
 }
 
@@ -489,6 +874,10 @@ type ApproveResult struct {
 	// of an unreadable one, "unreadable" when it has none), or "" when there
 	// was no record.
 	ReplacedKind string
+	// HeldReplaced is true when the record a release replaced was a readable
+	// held one; HoldReason is then its reason (empty for a legacy record).
+	HeldReplaced bool
+	HoldReason   HoldReason
 }
 
 // ApproveHeldPlan is `cenci dispatch approve <id>`: it records a human
@@ -537,12 +926,15 @@ func ApproveHeldPlan(o ApproveOpts) (ApproveResult, error) {
 				return nil
 			}
 			res.ReplacedKind = string(cur.Kind)
+			if cur.Kind == AuthorizationHeld {
+				res.HeldReplaced, res.HoldReason = true, cur.Reason
+			}
 		case AuthorizationUnreadable:
 			res.ReplacedKind = rawAuthorizationKind(s.Authorization)
 		}
 		s.ID = o.ID
 		s.SchemaVersion = CurrentSchemaVersion
-		s.Authorization = newRecord(AuthorizationHuman, res.Fingerprint, AuthorizationSourceCLI)
+		s.Authorization = newRecord(AuthorizationHuman, res.Fingerprint, AuthorizationSourceCLI, nil)
 		s.UpdatedAt = time.Now().UTC()
 		if serr := d.save(s); serr != nil {
 			return serr

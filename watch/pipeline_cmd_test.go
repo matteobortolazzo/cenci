@@ -1094,3 +1094,278 @@ func TestPipelinePlanApprove_AttendedAgainstHeldRecordsHumanAndAdvances(t *testi
 		t.Errorf("authorization = %v, want human/attended-launch bound to the plan hash", auth)
 	}
 }
+
+// -- hold reason (#1695) ------------------------------------------------------------
+//
+// `plan --authorization held --hold-reason <code> [--hold-match
+// <code>:<pattern>=<location>]` records why a plan was held. Black-box through
+// the built binary: exit 2 and an untouched state file for every usage refusal,
+// and the stored `reason` shape for the accepted forms.
+
+const (
+	cliHoldMatchAuth = "sensitive-path:*auth*=src/auth/x.go"
+	cliHoldMatchDrop = "destructive-signal:drop table=### Files to Modify"
+)
+
+// cliPreparedState prepares ticket 42 and returns its state dir and plan repo.
+func cliPreparedState(t *testing.T) (fakeDir, stateDir, planRepo string) {
+	t.Helper()
+	fakeDir = t.TempDir()
+	writeFakeGh(t, fakeDir, false)
+	stateDir = t.TempDir()
+	planRepo = planRepoForCLITest(t)
+	cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "prepare", "42")
+	return fakeDir, stateDir, planRepo
+}
+
+// cliHoldReason returns the decoded `reason` of ticket 42's authorization and
+// whether the field is present at all.
+func cliHoldReason(t *testing.T, stateDir string) ([]map[string]any, bool) {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(stateDir, "42.json"))
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	var s struct {
+		Authorization map[string]json.RawMessage `json:"authorization"`
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		t.Fatalf("decode state: %v", err)
+	}
+	raw, has := s.Authorization["reason"]
+	if !has {
+		return nil, false
+	}
+	var reason []map[string]any
+	if err := json.Unmarshal(raw, &reason); err != nil {
+		t.Fatalf("decode reason %s: %v", raw, err)
+	}
+	return reason, true
+}
+
+func TestPipelineHold_UsageErrors_Exit2AndStateIsByteIdentical(t *testing.T) {
+	longLoc := "sensitive-path:*auth*=" + strings.Repeat("a", 257)
+	cases := []struct {
+		name string
+		args []string
+		// echoed is a raw value the refusal must never print.
+		echoed string
+	}{
+		{"reason with no authorization", []string{"plan", "42", "--hold-reason", "size"}, ""},
+		{"match with no authorization", []string{"plan", "42", "--hold-match", cliHoldMatchAuth}, ""},
+		{"reason with lean", []string{"plan", "42", "--authorization", "lean", "--hold-reason", "size"}, ""},
+		{"reason with trivial", []string{"plan", "42", "--authorization", "trivial", "--hold-reason", "size"}, ""},
+		{"reason with lean-resumed", []string{"plan", "42", "--authorization", "lean-resumed", "--hold-reason", "size"}, ""},
+		{"reason with lean-decided", []string{"plan", "42", "--authorization", "lean-decided", "--hold-reason", "size"}, ""},
+		{"reason with --approve", []string{"plan", "42", "--approve", "--hold-reason", "size"}, ""},
+		{"reason with --approve and held", []string{"plan", "42", "--approve", "--authorization", "held", "--hold-reason", "size"}, ""},
+		{"reason on execute", []string{"execute", "42", "--authorization", "held", "--hold-reason", "size"}, ""},
+		{"reason on prepare", []string{"prepare", "42", "--hold-reason", "size"}, ""},
+		{"unknown code", []string{"plan", "42", "--authorization", "held", "--hold-reason", "zz-unknown-code"}, "zz-unknown-code"},
+		{"empty code", []string{"plan", "42", "--authorization", "held", "--hold-reason", ""}, ""},
+		{"missing value", []string{"plan", "42", "--authorization", "held", "--hold-reason"}, ""},
+		{"match without a reason", []string{"plan", "42", "--authorization", "held", "--hold-match", cliHoldMatchAuth}, ""},
+		{"match code missing from the reasons", []string{"plan", "42", "--authorization", "held", "--hold-reason", "size", "--hold-match", cliHoldMatchAuth}, ""},
+		{"match code is not a pattern code", []string{"plan", "42", "--authorization", "held", "--hold-reason", "open-question", "--hold-match", "open-question:*auth*=src/x.go"}, ""},
+		{"match without a colon", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "zz-nocolon"}, "zz-nocolon"},
+		{"match without an equals", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "sensitive-path:*auth*"}, ""},
+		{"pattern with a forbidden character", []string{"plan", "42", "--authorization", "held", "--hold-reason", "destructive-signal", "--hold-match", "destructive-signal:zz;bad=### Risks"}, "zz;bad"},
+		{"pattern longer than 64", []string{"plan", "42", "--authorization", "held", "--hold-reason", "destructive-signal", "--hold-match", "destructive-signal:" + strings.Repeat("a", 65) + "=### Risks"}, ""},
+		{"empty location", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "sensitive-path:*auth*="}, ""},
+		{"location longer than 256 bytes", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", longLoc}, ""},
+		{"location with ESC", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "sensitive-path:*auth*=src/\x1b[31mx.go"}, "\x1b"},
+		{"location with DEL", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "sensitive-path:*auth*=src/\x7fx.go"}, ""},
+		{"location with a C1 control", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "sensitive-path:*auth*=src/\u0085x.go"}, "\u0085"},
+		{"sensitive-path pattern is a config glob", []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", "sensitive-path:internal/*zzglob*=src/x.go"}, "zzglob"},
+		{"destructive-signal location is not a scanned heading", []string{"plan", "42", "--authorization", "held", "--hold-reason", "destructive-signal", "--hold-match", "destructive-signal:drop table=zz/loc.sql"}, "zz/loc.sql"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDir, stateDir, planRepo := cliPreparedState(t)
+			cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "plan", "42", "--authorization", "lean")
+			before, err := os.ReadFile(filepath.Join(stateDir, "42.json"))
+			if err != nil {
+				t.Fatalf("read state: %v", err)
+			}
+
+			args := append(append([]string{"pipeline"}, tc.args...), "--state-dir", stateDir, "--repo", planRepo)
+			cmd := exec.Command(binaryPath, args...)
+			cmd.Env = pipelineEnvWith(fakeDir, unattendedEnv)
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			runErr := cmd.Run()
+			exitErr, ok := runErr.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 2 {
+				t.Fatalf("exit = %v, want 2", runErr)
+			}
+			if !strings.Contains(stderr.String(), usageMarker) {
+				t.Errorf("stderr = %q, want pipeline's usage hint", stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty for a usage error", stdout.String())
+			}
+			if tc.echoed != "" && strings.Contains(stderr.String()+stdout.String(), tc.echoed) {
+				t.Errorf("output echoes the rejected raw value %q: %q", tc.echoed, stderr.String())
+			}
+			after, err := os.ReadFile(filepath.Join(stateDir, "42.json"))
+			if err != nil {
+				t.Fatalf("re-read state: %v", err)
+			}
+			if string(before) != string(after) {
+				t.Errorf("a usage error changed the state file:\nbefore: %s\nafter:  %s", before, after)
+			}
+		})
+	}
+}
+
+// A refused hold flag exits 2 with its reason on stderr (the skill's exit-2 retry
+// reads it to tell a refused flag from an old binary), and the reason names the
+// rule only: the rejected raw value is never echoed.
+func TestPipelineHold_RefusalNamesTheReasonOnStderrWithoutTheRawValue(t *testing.T) {
+	cases := []struct {
+		name   string
+		args   []string
+		want   string
+		echoed string
+	}{
+		{"unknown code", []string{"plan", "42", "--authorization", "held", "--hold-reason", "zz-unknown-code"}, "--hold-reason is not one of", "zz-unknown-code"},
+		{"match code missing from the reasons", []string{"plan", "42", "--authorization", "held", "--hold-reason", "size", "--hold-match", cliHoldMatchAuth}, "--hold-match names a code that --hold-reason does not", "src/auth/x.go"},
+		{"reason with lean", []string{"plan", "42", "--authorization", "lean", "--hold-reason", "size"}, "apply to --authorization held only", ""},
+		{"pattern with a forbidden character", []string{"plan", "42", "--authorization", "held", "--hold-reason", "destructive-signal", "--hold-match", "destructive-signal:zz;bad=### Risks"}, "a match pattern is not 1 to 64 characters", "zz;bad"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeDir, stateDir, planRepo := cliPreparedState(t)
+			args := append(append([]string{"pipeline"}, tc.args...), "--state-dir", stateDir, "--repo", planRepo)
+			cmd := exec.Command(binaryPath, args...)
+			cmd.Env = pipelineEnvWith(fakeDir, unattendedEnv)
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			runErr := cmd.Run()
+			exitErr, ok := runErr.(*exec.ExitError)
+			if !ok || exitErr.ExitCode() != 2 {
+				t.Fatalf("exit = %v, want 2", runErr)
+			}
+			if !strings.Contains(stderr.String(), tc.want) {
+				t.Errorf("stderr = %q, want the refusal reason %q", stderr.String(), tc.want)
+			}
+			if !strings.Contains(stderr.String(), usageMarker) {
+				t.Errorf("stderr = %q, want pipeline's usage hint too", stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty for a usage error", stdout.String())
+			}
+			if tc.echoed != "" && strings.Contains(stderr.String(), tc.echoed) {
+				t.Errorf("stderr echoes the rejected raw value %q: %q", tc.echoed, stderr.String())
+			}
+		})
+	}
+}
+
+func TestPipelineHold_UsageLineNamesTheFlags(t *testing.T) {
+	cmd := exec.Command(binaryPath, "pipeline")
+	cmd.Env = pipelineEnvWith("")
+	out, _ := cmd.CombinedOutput()
+	for _, want := range []string{"--hold-reason", "--hold-match"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("usage = %q, want it to name %s", out, want)
+		}
+	}
+}
+
+func TestPipelineHold_ReasonIsRecordedWithItsMatches(t *testing.T) {
+	fakeDir, stateDir, planRepo := cliPreparedState(t)
+	c := cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "plan", "42", "--authorization", "held",
+		"--hold-reason", "sensitive-path", "--hold-reason", "open-question", "--hold-reason", "destructive-signal",
+		"--hold-match", cliHoldMatchAuth, "--hold-match", cliHoldMatchDrop)
+	if c.State != "waiting_for_plan_approval" {
+		t.Errorf("state = %q, want waiting_for_plan_approval", c.State)
+	}
+	auth := cliAuthorization(t, stateDir)
+	if auth["kind"] != "held" || auth["planSha256"] != cliPlanHash(t, planRepo) {
+		t.Errorf("authorization = %v, want held bound to the plan's SHA-256", auth)
+	}
+	reason, has := cliHoldReason(t, stateDir)
+	if !has || len(reason) != 3 {
+		t.Fatalf("reason = %v, want three conditions", reason)
+	}
+	codes := []any{reason[0]["code"], reason[1]["code"], reason[2]["code"]}
+	if codes[0] != "sensitive-path" || codes[1] != "open-question" || codes[2] != "destructive-signal" {
+		t.Errorf("codes = %v, want them in the order given", codes)
+	}
+	m0, _ := reason[0]["matches"].([]any)
+	if len(m0) != 1 || m0[0].(map[string]any)["pattern"] != "*auth*" || m0[0].(map[string]any)["location"] != "src/auth/x.go" {
+		t.Errorf("sensitive-path matches = %v, want *auth* at src/auth/x.go", reason[0]["matches"])
+	}
+	if _, has := reason[1]["matches"]; has {
+		t.Errorf("open-question carries matches: %v", reason[1])
+	}
+	m2, _ := reason[2]["matches"].([]any)
+	if len(m2) != 1 || m2[0].(map[string]any)["pattern"] != "drop table" || m2[0].(map[string]any)["location"] != "### Files to Modify" {
+		t.Errorf("destructive-signal matches = %v, want drop table under ### Files to Modify", reason[2]["matches"])
+	}
+}
+
+func TestPipelineHold_EachCodeIsAccepted(t *testing.T) {
+	for _, code := range []string{"sensitive-path", "destructive-signal", "open-question", "size", "attended", "interactive", "escalated", "inconclusive"} {
+		t.Run(code, func(t *testing.T) {
+			fakeDir, stateDir, planRepo := cliPreparedState(t)
+			cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "plan", "42", "--authorization", "held", "--hold-reason", code)
+			reason, has := cliHoldReason(t, stateDir)
+			if !has || len(reason) != 1 || reason[0]["code"] != code {
+				t.Errorf("reason = %v, want exactly the %s condition", reason, code)
+			}
+		})
+	}
+}
+
+func TestPipelineHold_NoReasonFlagsRecordsAHeldRecordWithoutAReasonField(t *testing.T) {
+	fakeDir, stateDir, planRepo := cliPreparedState(t)
+	cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "plan", "42", "--authorization", "held", "--hold-reason", "size")
+	cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "plan", "42", "--authorization", "held")
+
+	if auth := cliAuthorization(t, stateDir); auth["kind"] != "held" {
+		t.Fatalf("authorization = %v, want held", auth)
+	}
+	if reason, has := cliHoldReason(t, stateDir); has {
+		t.Errorf("reason = %v, want none: a bare held call replaces the earlier reason and records no field", reason)
+	}
+}
+
+func TestPipelineHold_TwentyFiveMatchesStoreTwentyAndFiveOmitted(t *testing.T) {
+	fakeDir, stateDir, planRepo := cliPreparedState(t)
+	args := []string{"plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path"}
+	for i := 0; i < 25; i++ {
+		args = append(args, "--hold-match", "sensitive-path:*auth*=src/auth/f"+strings.Repeat("x", i%3)+string(rune('a'+i))+".go")
+	}
+	cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, args...)
+
+	reason, has := cliHoldReason(t, stateDir)
+	if !has || len(reason) != 1 {
+		t.Fatalf("reason = %v, want one condition", reason)
+	}
+	matches, _ := reason[0]["matches"].([]any)
+	if len(matches) != 20 {
+		t.Errorf("stored %d matches, want 20", len(matches))
+	}
+	if reason[0]["omitted"] != float64(5) {
+		t.Errorf("omitted = %v, want 5", reason[0]["omitted"])
+	}
+}
+
+func TestPipelineHold_ReasonedHoldStillBlocksUnattendedApproveAndDowngrade(t *testing.T) {
+	fakeDir, stateDir, planRepo := cliPreparedState(t)
+	env := []string{unattendedEnv}
+	cliStep(t, fakeDir, env, stateDir, planRepo, "plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", cliHoldMatchAuth)
+
+	c, _, exitErr := runPipelineCLIWith(t, fakeDir, env, "plan", "42", "--authorization", "lean-resumed", "--state-dir", stateDir, "--repo", planRepo)
+	if exitErr == nil || exitErr.ExitCode() != 1 || len(c.Errors) == 0 {
+		t.Fatalf("exit = %v errors = %v, want the downgrade refused with exit 1", exitErr, c.Errors)
+	}
+	if auth := cliAuthorization(t, stateDir); auth["kind"] != "held" {
+		t.Errorf("authorization = %v, want it left held", auth)
+	}
+	if _, has := cliHoldReason(t, stateDir); !has {
+		t.Error("the refused downgrade dropped the reason")
+	}
+}

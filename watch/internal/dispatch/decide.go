@@ -228,8 +228,15 @@ const (
 // package's ErrAuthorization* sentinels, so the dispatch log and a refused
 // `cenci pipeline plan --approve` name a hold the same way. noteLegacyApproval
 // is a Decision.Note on an admitted dispatch, never a skip reason.
+//
+// A held plan's skip line is reasonAuthorizationHeldFmt over the record's
+// summary (#1695): `awaiting human plan review (<codes>[: <up to three matches>
+// [, +<n> more]])`, or `(reason unrecorded)` for a hold with no reason. The
+// `plan stale, re-plan blocked: ` prefix carries the same suffix.
+// reasonAuthorizationHeld is the sentinel text the line starts with.
 const (
 	reasonAuthorizationHeld       = "awaiting human plan review"
+	reasonAuthorizationHeldFmt    = reasonAuthorizationHeld + " (%s)"
 	reasonAuthorizationChanged    = "plan changed since approval"
 	reasonAuthorizationUnrecorded = "plan authorization unrecorded (legacy plan; run cenci dispatch approve)"
 	reasonAuthorizationUnreadable = "plan authorization unreadable"
@@ -1007,7 +1014,8 @@ func pastPlanApproval(s pipeline.Stage) bool {
 //
 //   - an unreadable state file, or an unreadable/unrecognized record: unreadable
 //     (a StageProbeError ticket maps here even when the stage gate is off);
-//   - a held record: awaiting human plan review, at any stage;
+//   - a held record: awaiting human plan review (<reason summary>), at any
+//     stage; a held record whose reason fails validation is unreadable;
 //   - no record: unrecorded below plan_approved; at or past it, a legacy
 //     in-flight execution, admitted with noteLegacyApproval;
 //   - any other known kind: admitted at or past plan_approved without a hash
@@ -1035,7 +1043,13 @@ func authorizationSkip(t Ticket, plan *Plan) (reason, note string, gated bool) {
 	}
 	switch a.Kind {
 	case pipeline.AuthorizationHeld:
-		return reasonAuthorizationHeld, "", true
+		// Default-deny: the record was classified on read, but a Ticket is also
+		// built by hand, so a reason that fails validation is an unreadable
+		// record and its text never reaches the log.
+		if len(a.Reason) > 0 && a.Reason.Validate() != nil {
+			return reasonAuthorizationUnreadable, "", true
+		}
+		return fmt.Sprintf(reasonAuthorizationHeldFmt, pipeline.HoldSummary(a.Reason)), "", true
 	case pipeline.AuthorizationLean, pipeline.AuthorizationTrivial, pipeline.AuthorizationLeanResumed, pipeline.AuthorizationLeanDecided, pipeline.AuthorizationHuman:
 	default:
 		return reasonAuthorizationUnreadable, "", true

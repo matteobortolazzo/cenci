@@ -503,6 +503,23 @@ func TestAutonomousChain_RemotelyRevokedLeanGrantStopsPlanning(t *testing.T) {
 
 // -- 11. #1464: plan-authorization hold and escalation recovery -------------
 
+// chainHold is the reason a chain scenario's held call carries (#1695): the
+// `--hold-reason` codes and `--hold-match` values Phase 1 passes. The zero value
+// is a legacy reasonless hold.
+type chainHold struct{ reasons, matches []string }
+
+var (
+	chainSensitiveHold    = chainHold{reasons: []string{"sensitive-path"}, matches: []string{"sensitive-path:*auth*=watch/internal/pipeline/authorization.go"}}
+	chainOpenQuestionHold = chainHold{reasons: []string{"open-question"}}
+)
+
+// The dispatch skip lines those holds produce.
+const (
+	chainSensitiveHeldReason    = reasonAuthorizationHeld + " (sensitive-path: watch/internal/pipeline/authorization.go [*auth*])"
+	chainOpenQuestionHeldReason = reasonAuthorizationHeld + " (open-question)"
+	chainLegacyHeldReason       = reasonAuthorizationHeld + " (reason unrecorded)"
+)
+
 // The scenario bodies appended after requiredPlanBody, one per reason Phase
 // 1's `## New Plan` fallback is taken. The fallback choice itself belongs to
 // the Markdown procedure (pinned by flow's contract tests); what the tests
@@ -552,7 +569,11 @@ func chainIssueEdits(h *chainHarness) int {
 // persisted outcome the hold ACs name: stage waiting_for_plan_approval, a held
 // record bound to the plan's exact bytes, Planned on and Working off. It
 // returns the plan's path.
-func chainNewPlanFallback(t *testing.T, h *chainHarness, number int, approval, body string) string {
+//
+// hold is the `--hold-reason`/`--hold-match` the held call carries (#1695); the
+// zero value is the legacy reasonless call an older plugin makes, which reads
+// `reason unrecorded`.
+func chainNewPlanFallback(t *testing.T, h *chainHarness, number int, approval, body string, hold chainHold) string {
 	t.Helper()
 	id := strconv.Itoa(number)
 	h.seedIssue(number, "Held plan", "body", []string{"Refined", "Working"}, []string{"octocat"})
@@ -563,7 +584,7 @@ func chainNewPlanFallback(t *testing.T, h *chainHarness, number int, approval, b
 	content := "---\nticketId: " + id + "\nslug: chain\nstatus: planned\napproval: " + approval + "\nplanCommitSha: " + head + "\n---\n" + requiredPlanBody + body
 	name := id + "-chain.md"
 	writePlan(t, h.local, name, content)
-	if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: id, RepoRoot: h.local, Authorization: string(pipeline.AuthorizationHeld)}); err != nil {
+	if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: id, RepoRoot: h.local, Authorization: string(pipeline.AuthorizationHeld), HoldReasons: hold.reasons, HoldMatches: hold.matches}); err != nil {
 		t.Fatalf("pipeline plan #%d --authorization held: %v", number, err)
 	}
 	if _, err := pipeline.ApplyLabelTransition(pipeline.LabelOpts{ID: id, RepoRoot: h.local, RepoSlug: h.repo, Transition: "planned"}); err != nil {
@@ -584,6 +605,9 @@ func chainNewPlanFallback(t *testing.T, h *chainHarness, number int, approval, b
 	a, class := pipeline.ParseAuthorization(st.Authorization)
 	if class != pipeline.AuthorizationRecorded || a.Kind != pipeline.AuthorizationHeld || a.PlanSHA256 != pipeline.PlanFingerprint(content) {
 		t.Fatalf("#%d authorization = %+v (%s), want held bound to the plan's sha256 %s", number, a, class, pipeline.PlanFingerprint(content))
+	}
+	if gotReasonless, wantReasonless := len(a.Reason) == 0, len(hold.reasons) == 0; gotReasonless != wantReasonless {
+		t.Fatalf("#%d held record reason = %+v, want a reason only when the call gave one (%v)", number, a.Reason, hold.reasons)
 	}
 	if is := h.world().Issues[number]; !containsStr(is.Labels, "Planned") || containsStr(is.Labels, "Working") {
 		t.Fatalf("#%d labels = %v, want +Planned -Working", number, is.Labels)
@@ -769,16 +793,16 @@ func chainReconcilePass(t *testing.T, cfg Config) {
 // human plan review` and leaves everything untouched, and a simulated daemon
 // restart (a new RunOnce, with a fresh mutator, over the same on-disk state)
 // gives the identical result.
-func chainAssertFallbackHold(t *testing.T, approval, body string) {
+func chainAssertFallbackHold(t *testing.T, approval, body string, hold chainHold, wantReason string) {
 	t.Helper()
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
-	planPath := chainNewPlanFallback(t, h, 101, approval, body)
+	planPath := chainNewPlanFallback(t, h, 101, approval, body, hold)
 	planBefore := chainReadFile(t, planPath)
 	cfg := chainConfig(h)
 
-	first := chainHeldPass(t, h, cfg, 101, reasonAuthorizationHeld)
-	restarted := chainHeldPass(t, h, cfg, 101, reasonAuthorizationHeld)
+	first := chainHeldPass(t, h, cfg, 101, wantReason)
+	restarted := chainHeldPass(t, h, cfg, 101, wantReason)
 	if restarted != first {
 		t.Fatalf("restarted pass decision line = %q, want the identical %q", restarted, first)
 	}
@@ -797,14 +821,14 @@ func chainAssertFallbackHold(t *testing.T, approval, body string) {
 // after a daemon restart -- launches it, edits a label or moves its stage.
 // Before #1464 this exact state dispatched `.plans/<file>` on the next pass.
 func TestAutonomousChain_SensitivePathFallbackHoldsPlanForHumanReview(t *testing.T) {
-	chainAssertFallbackHold(t, "pending-human", chainSensitivePathPlanBody)
+	chainAssertFallbackHold(t, "pending-human", chainSensitivePathPlanBody, chainSensitiveHold, chainSensitiveHeldReason)
 }
 
 // TestAutonomousChain_OpenQuestionsFallbackHoldsPlanForHumanReview is the
 // Open Questions AC's own case: a plan that took the `## New Plan` fallback
 // because of an unresolved Open Question gets the same hold.
 func TestAutonomousChain_OpenQuestionsFallbackHoldsPlanForHumanReview(t *testing.T) {
-	chainAssertFallbackHold(t, "pending-human", chainOpenQuestionsPlanBody)
+	chainAssertFallbackHold(t, "pending-human", chainOpenQuestionsPlanBody, chainOpenQuestionHold, chainOpenQuestionHeldReason)
 }
 
 // TestAutonomousChain_LeanDecidedFallbackHoldsPlanForHumanReview is the
@@ -813,7 +837,7 @@ func TestAutonomousChain_OpenQuestionsFallbackHoldsPlanForHumanReview(t *testing
 // also writes) is held all the same -- the hold lives in the state record,
 // never in front matter.
 func TestAutonomousChain_LeanDecidedFallbackHoldsPlanForHumanReview(t *testing.T) {
-	chainAssertFallbackHold(t, "lean-decided", chainLeanDecidedPlanBody)
+	chainAssertFallbackHold(t, "lean-decided", chainLeanDecidedPlanBody, chainHold{}, chainLegacyHeldReason)
 }
 
 // TestAutonomousChain_CLIApprovalReleasesTheExactPlanThenLaunches proves the
@@ -823,9 +847,9 @@ func TestAutonomousChain_LeanDecidedFallbackHoldsPlanForHumanReview(t *testing.T
 func TestAutonomousChain_CLIApprovalReleasesTheExactPlanThenLaunches(t *testing.T) {
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
-	planPath := chainNewPlanFallback(t, h, 101, "pending-human", chainOpenQuestionsPlanBody)
+	planPath := chainNewPlanFallback(t, h, 101, "pending-human", chainOpenQuestionsPlanBody, chainOpenQuestionHold)
 	cfg := chainConfig(h)
-	chainHeldPass(t, h, cfg, 101, reasonAuthorizationHeld)
+	chainHeldPass(t, h, cfg, 101, chainOpenQuestionHeldReason)
 
 	wantSha := pipeline.PlanFingerprint(string(chainReadFile(t, planPath)))
 	res := chainApproveAsHuman(t, h, 101)
@@ -845,9 +869,9 @@ func TestAutonomousChain_CLIApprovalReleasesTheExactPlanThenLaunches(t *testing.
 func TestAutonomousChain_ChangedPlanAfterApprovalNeedsFreshApproval(t *testing.T) {
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
-	planPath := chainNewPlanFallback(t, h, 101, "pending-human", chainSensitivePathPlanBody)
+	planPath := chainNewPlanFallback(t, h, 101, "pending-human", chainSensitivePathPlanBody, chainSensitiveHold)
 	cfg := chainSplitClients(chainConfig(h))
-	chainHeldPass(t, h, cfg, 101, reasonAuthorizationHeld)
+	chainHeldPass(t, h, cfg, 101, chainSensitiveHeldReason)
 
 	approvedSha := pipeline.PlanFingerprint(string(chainReadFile(t, planPath)))
 	chainAssertRelease(t, h, 101, chainApproveAsHuman(t, h, 101), planPath, approvedSha, string(pipeline.AuthorizationHeld))
@@ -1020,7 +1044,7 @@ func TestAutonomousChain_EscalationAnswerStaysScopedToItsTicket(t *testing.T) {
 	chainEscalate(t, h, 102, chainOtherEscalationNonce)
 	h.seedIssue(103, "Draft anchored to A", "body", []string{"Refined", "Working"}, []string{"octocat"})
 	chainEscalateWithAnchor(t, h, 103, chainEscalationNonce, anchorA)
-	chainNewPlanFallback(t, h, 104, "pending-human", chainOpenQuestionsPlanBody)
+	chainNewPlanFallback(t, h, 104, "pending-human", chainOpenQuestionsPlanBody, chainOpenQuestionHold)
 
 	answerID := chainAuthorizedAnswer(h, 101)
 	h.addIssueComment(103, "octocat", "User", "OWNER", "Go with approach A.")
@@ -1044,7 +1068,7 @@ func TestAutonomousChain_EscalationAnswerStaysScopedToItsTicket(t *testing.T) {
 	wantReasons := map[int]string{
 		102: reasonAnswerWaiting,
 		103: reasonAnswerAnchorMismatch,
-		104: reasonAuthorizationHeld,
+		104: chainOpenQuestionHeldReason,
 	}
 	for n, want := range wantReasons {
 		if d := decisionFor(t, decisions, n); d.Action != ActionSkip || d.Reason != want {

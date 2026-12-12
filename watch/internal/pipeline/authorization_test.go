@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1253,5 +1254,685 @@ func TestApproveHeldPlan_InvalidID_IsRejected(t *testing.T) {
 	setAttended(t)
 	if _, err := ApproveHeldPlan(ApproveOpts{ID: "../x", RepoRoot: t.TempDir()}); err == nil {
 		t.Fatal("want an error for a non-numeric id, got nil")
+	}
+}
+
+// -- hold reason (#1695) -----------------------------------------------------------
+//
+// `plan --authorization held --hold-reason <code> [--hold-match
+// <code>:<pattern>=<location> ...]` records why a plan was held. Round trips,
+// refusals and replacement run through Run against real state files. The
+// parser matrix is a unit test on purpose: ParseAuthorization's real input is an
+// agent-writable state file, so the unreadable classes (an ESC or C1 character,
+// a reason on a non-held kind, an unknown code) cannot be driven through the CLI,
+// whose write-time validation refuses them first.
+
+const (
+	holdPatAuth    = "*auth*"
+	holdLocAuth    = "src/auth/x.go"
+	holdPatMigrate = "*migrat*"
+	holdLocMigrate = "db/migrations/001.sql"
+	holdPatDrop    = "drop table"
+	holdHeadingMod = "### Files to Modify"
+	holdConfigPat  = "security.sensitivePaths"
+)
+
+func holdMatchArg(code, pattern, location string) string {
+	return code + ":" + pattern + "=" + location
+}
+
+// runHeld is `plan --authorization held` with the given hold flags.
+func (f *authFixture) runHeld(reasons, matches []string) (Output, error) {
+	return Run(Opts{Stage: "plan", ID: "42", Authorization: "held", HoldReasons: reasons, HoldMatches: matches, RepoRoot: f.repoRoot, StateDir: f.stateDir})
+}
+
+// authRaw is the authorization field of the state file as a decoded object.
+func (f *authFixture) authRaw(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(f.state(t).Authorization, &m); err != nil {
+		t.Fatalf("decode authorization %s: %v", f.state(t).Authorization, err)
+	}
+	return m
+}
+
+func TestRun_PersistHeldWithReason_RoundTripsEachCode(t *testing.T) {
+	setUnattended(t)
+	cases := []struct {
+		code    HoldCode
+		matches []string
+		want    []HoldMatch
+	}{
+		{HoldSensitivePath, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}, []HoldMatch{{holdPatAuth, holdLocAuth}}},
+		{HoldDestructiveSignal, []string{holdMatchArg("destructive-signal", holdPatDrop, holdHeadingMod)}, []HoldMatch{{holdPatDrop, holdHeadingMod}}},
+		{HoldOpenQuestion, nil, nil},
+		{HoldSize, nil, nil},
+		{HoldAttended, nil, nil},
+		{HoldInteractive, nil, nil},
+		{HoldEscalated, nil, nil},
+		{HoldInconclusive, nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.code), func(t *testing.T) {
+			f := newAuthFixture(t, StagePrepared)
+			if _, err := f.runHeld([]string{string(tc.code)}, tc.matches); err != nil {
+				t.Fatalf("plan --authorization held --hold-reason %s: %v", tc.code, err)
+			}
+			rec, class := f.record(t)
+			if class != AuthorizationRecorded || rec.Kind != AuthorizationHeld || rec.PlanSHA256 != f.hash(t) {
+				t.Fatalf("record = %+v (%s), want held bound to the plan hash", rec, class)
+			}
+			if len(rec.Reason) != 1 || rec.Reason[0].Code != tc.code {
+				t.Fatalf("reason = %+v, want exactly the condition %s", rec.Reason, tc.code)
+			}
+			if got := rec.Reason[0].Matches; len(got) != len(tc.want) || (len(got) > 0 && got[0] != tc.want[0]) {
+				t.Errorf("matches = %+v, want %+v", got, tc.want)
+			}
+			if rec.Reason[0].Omitted != 0 {
+				t.Errorf("omitted = %d, want 0", rec.Reason[0].Omitted)
+			}
+			if _, has := f.authRaw(t)["reason"]; !has {
+				t.Error("the authorization object has no reason field")
+			}
+		})
+	}
+}
+
+func TestRun_PersistHeldWithReason_KeepsEveryConditionInGivenOrder(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	_, err := f.runHeld(
+		[]string{"escalated", "sensitive-path", "open-question", "sensitive-path"},
+		[]string{
+			holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth),
+			holdMatchArg("sensitive-path", holdPatMigrate, holdLocMigrate),
+		})
+	if err != nil {
+		t.Fatalf("held with several reasons: %v", err)
+	}
+	rec, _ := f.record(t)
+	var codes []HoldCode
+	for _, c := range rec.Reason {
+		codes = append(codes, c.Code)
+	}
+	if want := []HoldCode{HoldEscalated, HoldSensitivePath, HoldOpenQuestion}; !equalCodes(codes, want) {
+		t.Fatalf("codes = %v, want %v (a repeated --hold-reason is kept once, at its first position)", codes, want)
+	}
+	if got := rec.Reason[1].Matches; len(got) != 2 || got[0] != (HoldMatch{holdPatAuth, holdLocAuth}) || got[1] != (HoldMatch{holdPatMigrate, holdLocMigrate}) {
+		t.Errorf("matches = %+v, want both, in the order given", got)
+	}
+}
+
+func equalCodes(a, b []HoldCode) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// A held call with no reason flags still records a held record, with no reason
+// field at all: an older plugin's hold stays valid and reads "reason unrecorded".
+func TestRun_PersistHeldWithoutReason_RecordsNoReasonField(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	if _, err := f.run("plan", false, "held"); err != nil {
+		t.Fatalf("plan --authorization held: %v", err)
+	}
+	rec, class := f.record(t)
+	if class != AuthorizationRecorded || rec.Kind != AuthorizationHeld {
+		t.Fatalf("record = %+v (%s), want held", rec, class)
+	}
+	if _, has := f.authRaw(t)["reason"]; has {
+		t.Errorf("authorization = %s, want no reason field", f.state(t).Authorization)
+	}
+	if got := HoldSummary(rec.Reason); got != "reason unrecorded" {
+		t.Errorf("summary = %q, want %q", got, "reason unrecorded")
+	}
+}
+
+func TestRun_PersistHeld_ReasonDoesNotChangeThePlanHash(t *testing.T) {
+	setUnattended(t)
+	plain := newAuthFixture(t, StagePrepared)
+	if _, err := plain.run("plan", false, "held"); err != nil {
+		t.Fatalf("plain held: %v", err)
+	}
+	reasoned := newAuthFixture(t, StagePrepared)
+	if _, err := reasoned.runHeld([]string{"open-question"}, nil); err != nil {
+		t.Fatalf("reasoned held: %v", err)
+	}
+	pr, _ := plain.record(t)
+	rr, _ := reasoned.record(t)
+	if pr.PlanSHA256 != plain.hash(t) || rr.PlanSHA256 != reasoned.hash(t) {
+		t.Errorf("planSha256 = %q / %q, want the SHA-256 of the plan file's exact bytes in both", pr.PlanSHA256, rr.PlanSHA256)
+	}
+	if pr.PlanSHA256 != rr.PlanSHA256 {
+		t.Errorf("the same plan bytes hash differently with and without a reason: %q vs %q", pr.PlanSHA256, rr.PlanSHA256)
+	}
+}
+
+func TestRun_PersistHeld_LegacyDecoderStillReadsAReasonedRecordAsHeld(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	if _, err := f.runHeld([]string{"sensitive-path"}, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}); err != nil {
+		t.Fatalf("held: %v", err)
+	}
+	// The record shape before #1695: the four known fields, nothing else.
+	var old struct {
+		Kind       AuthorizationKind `json:"kind"`
+		PlanSHA256 string            `json:"planSha256"`
+		RecordedAt time.Time         `json:"recordedAt"`
+		Source     string            `json:"source,omitempty"`
+	}
+	if err := json.Unmarshal(f.state(t).Authorization, &old); err != nil {
+		t.Fatalf("an older binary cannot decode a reasoned record: %v", err)
+	}
+	if old.Kind != AuthorizationHeld || old.PlanSHA256 != f.hash(t) {
+		t.Errorf("old decode = %+v, want held bound to the plan hash", old)
+	}
+}
+
+func TestRun_PersistHeld_ReplanReplacesThePreviousReason(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	if _, err := f.runHeld([]string{"sensitive-path", "size"}, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}); err != nil {
+		t.Fatalf("first held: %v", err)
+	}
+	if _, err := f.runHeld([]string{"open-question"}, nil); err != nil {
+		t.Fatalf("second held: %v", err)
+	}
+	rec, _ := f.record(t)
+	if len(rec.Reason) != 1 || rec.Reason[0].Code != HoldOpenQuestion {
+		t.Fatalf("reason = %+v, want only the new open-question (a re-plan replaces the reason)", rec.Reason)
+	}
+	if strings.Contains(string(f.state(t).Authorization), "auth") {
+		t.Errorf("authorization = %s, want no trace of the replaced reason", f.state(t).Authorization)
+	}
+
+	if _, err := f.run("plan", false, "held"); err != nil {
+		t.Fatalf("third held, no reason: %v", err)
+	}
+	if _, has := f.authRaw(t)["reason"]; has {
+		t.Errorf("authorization = %s, want a reasonless re-plan to drop the earlier reason", f.state(t).Authorization)
+	}
+}
+
+func TestRun_PersistAutonomous_UnattendedOverReasonedHeldSameHash_StillRefused(t *testing.T) {
+	setUnattended(t)
+	for _, kind := range autonomousKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			if _, err := f.runHeld([]string{"sensitive-path"}, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}); err != nil {
+				t.Fatalf("seed reasoned hold: %v", err)
+			}
+			before := f.stateBytes(t)
+
+			out, err := f.run("plan", false, string(kind))
+			assertRefused(t, f, before, out, err, ErrAuthorizationDowngrade, StageWaitingForPlanApproval)
+			if rec, _ := f.record(t); rec.Kind != AuthorizationHeld || len(rec.Reason) != 1 {
+				t.Errorf("record = %+v, want the reasoned hold left as it was", rec)
+			}
+		})
+	}
+}
+
+func TestRun_HoldFlagMisuse_IsAUsageErrorAndLeavesTheStateByteIdentical(t *testing.T) {
+	setAttended(t)
+	cases := []struct {
+		name    string
+		opts    Opts
+		wantMsg string
+	}{
+		{"reason with a non-held authorization", Opts{Stage: "plan", Authorization: "lean", HoldReasons: []string{"size"}}, ""},
+		{"reason with trivial", Opts{Stage: "plan", Authorization: "trivial", HoldReasons: []string{"size"}}, ""},
+		{"reason with lean-resumed", Opts{Stage: "plan", Authorization: "lean-resumed", HoldReasons: []string{"size"}}, ""},
+		{"reason with lean-decided", Opts{Stage: "plan", Authorization: "lean-decided", HoldReasons: []string{"size"}}, ""},
+		{"reason with no authorization", Opts{Stage: "plan", HoldReasons: []string{"size"}}, ""},
+		{"match with no authorization", Opts{Stage: "plan", HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}}, ""},
+		{"reason with --approve", Opts{Stage: "plan", Approve: true, HoldReasons: []string{"size"}}, ""},
+		{"reason with --approve and held", Opts{Stage: "plan", Approve: true, Authorization: "held", HoldReasons: []string{"size"}}, ""},
+		{"reason on a non-plan stage", Opts{Stage: "execute", Authorization: "held", HoldReasons: []string{"size"}}, ""},
+		{"reason on prepare", Opts{Stage: "prepare", HoldReasons: []string{"size"}}, ""},
+		{"unknown code", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"bogus-code"}}, "bogus-code"},
+		{"empty code", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{""}}, ""},
+		{"match without any reason", Opts{Stage: "plan", Authorization: "held", HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}}, ""},
+		{"match code missing from the reasons", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"size"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}}, ""},
+		{"match code is not a pattern code", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"open-question"}, HoldMatches: []string{holdMatchArg("open-question", holdPatAuth, holdLocAuth)}}, ""},
+		{"match code is unknown", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("nope", holdPatAuth, holdLocAuth)}}, "nope"},
+		{"match without a colon", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{"sensitive-path"}}, ""},
+		{"match without an equals", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{"sensitive-path:*auth*"}}, ""},
+		{"pattern is empty", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"destructive-signal"}, HoldMatches: []string{holdMatchArg("destructive-signal", "", holdHeadingMod)}}, ""},
+		{"pattern is 65 bytes", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"destructive-signal"}, HoldMatches: []string{holdMatchArg("destructive-signal", strings.Repeat("a", 65), holdHeadingMod)}}, ""},
+		{"pattern has a forbidden character", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"destructive-signal"}, HoldMatches: []string{holdMatchArg("destructive-signal", "drop;table", holdHeadingMod)}}, "drop;table"},
+		{"pattern has a colon", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"destructive-signal"}, HoldMatches: []string{"destructive-signal:a:b=" + holdHeadingMod}}, ""},
+		{"location is empty", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "")}}, ""},
+		{"location is 257 bytes", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, strings.Repeat("a", 257))}}, ""},
+		{"location has an ESC", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "src/\x1b[31mauth.go")}}, "\x1b"},
+		{"location has a NUL", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "src/\x00auth.go")}}, ""},
+		{"location has a newline", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "src/a\nb.go")}}, ""},
+		{"location has DEL", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "src/\x7fauth.go")}}, ""},
+		{"location has a C1 control", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "src/\u0085auth.go")}}, "\u0085"},
+		{"location is not valid UTF-8", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", holdPatAuth, "src/\xffauth.go")}}, "\xff"},
+		// The closed allowlist: only the built-in pattern literals and the
+		// literal security.sensitivePaths are ever stored, never a config glob.
+		{"sensitive-path pattern is a config glob", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", "internal/*custom*", holdLocAuth)}}, "custom"},
+		{"sensitive-path pattern is a glob that fits the charset", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"sensitive-path"}, HoldMatches: []string{holdMatchArg("sensitive-path", "*", holdLocAuth)}}, ""},
+		{"destructive-signal location is not a scanned heading", Opts{Stage: "plan", Authorization: "held", HoldReasons: []string{"destructive-signal"}, HoldMatches: []string{holdMatchArg("destructive-signal", holdPatDrop, "src/db.sql")}}, "db.sql"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			before := f.stateBytes(t)
+			o := tc.opts
+			o.ID, o.RepoRoot, o.StateDir = "42", f.repoRoot, f.stateDir
+
+			out, err := Run(o)
+			assertRefused(t, f, before, out, err, ErrAuthorizationUsage, StageWaitingForPlanApproval)
+			if tc.wantMsg != "" {
+				if strings.Contains(err.Error(), tc.wantMsg) {
+					t.Errorf("error %q echoes the rejected raw value %q", err, tc.wantMsg)
+				}
+				for _, e := range out.Errors {
+					if strings.Contains(e, tc.wantMsg) {
+						t.Errorf("errors[] entry %q echoes the rejected raw value %q", e, tc.wantMsg)
+					}
+				}
+			}
+			if cerr := CheckAuthorizationOpts(o); !errors.Is(cerr, ErrAuthorizationUsage) {
+				t.Errorf("CheckAuthorizationOpts = %v, want errors.Is(_, ErrAuthorizationUsage): the CLI refuses through the same check", cerr)
+			}
+		})
+	}
+}
+
+func TestRun_HoldMatch_AcceptsEveryBuiltInSentinelAndTheConfigLiteral(t *testing.T) {
+	setUnattended(t)
+	for _, pat := range []string{"*auth*", "*login*", "*.pem", "*.key", "*.env*", "*api_key*", "*migrat*", "*schema*", "*stripe*", holdConfigPat} {
+		t.Run(pat, func(t *testing.T) {
+			f := newAuthFixture(t, StagePrepared)
+			if _, err := f.runHeld([]string{"sensitive-path"}, []string{holdMatchArg("sensitive-path", pat, holdLocAuth)}); err != nil {
+				t.Fatalf("held with pattern %q: %v", pat, err)
+			}
+			rec, _ := f.record(t)
+			if len(rec.Reason) != 1 || len(rec.Reason[0].Matches) != 1 || rec.Reason[0].Matches[0].Pattern != pat {
+				t.Errorf("reason = %+v, want the pattern %q stored as given", rec.Reason, pat)
+			}
+		})
+	}
+}
+
+func TestRun_HoldMatch_DestructiveSignalPatternsAndHeadings(t *testing.T) {
+	setUnattended(t)
+	for _, tc := range []struct{ pattern, heading string }{
+		{"drop table", "### Files to Modify"},
+		{"push --force", "### Files to Create"},
+		{"--force-with-lease", "### Implementation Order"},
+		{"branch -D", "### Risks"},
+		{"missing heading", "### Risks"},
+		{"duplicate heading", "### Files to Modify"},
+		{"unclosed fence", "### Implementation Order"},
+	} {
+		t.Run(tc.pattern+" under "+tc.heading, func(t *testing.T) {
+			f := newAuthFixture(t, StagePrepared)
+			if _, err := f.runHeld([]string{"destructive-signal"}, []string{holdMatchArg("destructive-signal", tc.pattern, tc.heading)}); err != nil {
+				t.Fatalf("held: %v", err)
+			}
+			rec, _ := f.record(t)
+			if len(rec.Reason) == 0 {
+				t.Fatalf("record = %+v, want a reason", rec)
+			}
+			if got := rec.Reason[0].Matches; len(got) != 1 || got[0] != (HoldMatch{tc.pattern, tc.heading}) {
+				t.Errorf("matches = %+v, want %q under %q", got, tc.pattern, tc.heading)
+			}
+		})
+	}
+}
+
+// A location is a repo-relative path: the part after the first `=` may itself
+// carry `=` and `:`.
+func TestRun_HoldMatch_SplitsAtTheFirstColonThenTheFirstEquals(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	loc := "src/a:b=c/auth.go"
+	if _, err := f.runHeld([]string{"sensitive-path"}, []string{holdMatchArg("sensitive-path", holdPatAuth, loc)}); err != nil {
+		t.Fatalf("held: %v", err)
+	}
+	rec, _ := f.record(t)
+	if len(rec.Reason) == 0 {
+		t.Fatalf("record = %+v, want a reason", rec)
+	}
+	if got := rec.Reason[0].Matches; len(got) != 1 || got[0] != (HoldMatch{holdPatAuth, loc}) {
+		t.Errorf("matches = %+v, want pattern %q and location %q", got, holdPatAuth, loc)
+	}
+}
+
+func authMatches(prefix string, n int) []string {
+	var out []string
+	for i := 0; i < n; i++ {
+		out = append(out, holdMatchArg("sensitive-path", holdPatAuth, fmt.Sprintf("%s%02d.go", prefix, i)))
+	}
+	return out
+}
+
+func TestRun_PersistHeld_CapsMatchesAtTwentyAndCountsTheOmitted(t *testing.T) {
+	setUnattended(t)
+	for _, tc := range []struct{ given, wantStored, wantOmitted int }{
+		{1, 1, 0},
+		{20, 20, 0},
+		{21, 20, 1},
+		{25, 20, 5},
+	} {
+		t.Run(fmt.Sprintf("%d matches", tc.given), func(t *testing.T) {
+			f := newAuthFixture(t, StagePrepared)
+			if _, err := f.runHeld([]string{"sensitive-path"}, authMatches("src/auth/f", tc.given)); err != nil {
+				t.Fatalf("held: %v", err)
+			}
+			rec, class := f.record(t)
+			if class != AuthorizationRecorded || len(rec.Reason) == 0 {
+				t.Fatalf("class = %q reason = %+v, want recorded with a reason", class, rec.Reason)
+			}
+			c := rec.Reason[0]
+			if len(c.Matches) != tc.wantStored || c.Omitted != tc.wantOmitted {
+				t.Fatalf("stored %d omitted %d, want %d and %d", len(c.Matches), c.Omitted, tc.wantStored, tc.wantOmitted)
+			}
+			if c.Matches[0].Location != "src/auth/f00.go" || c.Matches[len(c.Matches)-1].Location != fmt.Sprintf("src/auth/f%02d.go", tc.wantStored-1) {
+				t.Errorf("stored locations = %v ... %v, want the first %d given", c.Matches[0], c.Matches[len(c.Matches)-1], tc.wantStored)
+			}
+			if tc.wantOmitted == 0 {
+				if _, has := f.authRawCondition(t)["omitted"]; has {
+					t.Error("a condition with nothing omitted carries an omitted field")
+				}
+			}
+		})
+	}
+}
+
+// authRawCondition is the first condition of the stored reason, as raw JSON.
+func (f *authFixture) authRawCondition(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	var conds []map[string]json.RawMessage
+	if err := json.Unmarshal(f.authRaw(t)["reason"], &conds); err != nil || len(conds) == 0 {
+		t.Fatalf("reason is not a non-empty array: %s (%v)", f.authRaw(t)["reason"], err)
+	}
+	return conds[0]
+}
+
+// -- parser: reason -----------------------------------------------------------------
+
+func TestParseAuthorization_Reason_Classes(t *testing.T) {
+	hdr := func(kind string) string {
+		return `{"kind":"` + kind + `","planSha256":"` + otherHash + `","recordedAt":"2026-01-02T03:04:05Z"`
+	}
+	held := hdr("held")
+	match := func(pattern, location string) string {
+		return `{"pattern":` + pattern + `,"location":` + location + `}`
+	}
+	sp := func(matches ...string) string {
+		return `"reason":[{"code":"sensitive-path","matches":[` + strings.Join(matches, ",") + `]}]`
+	}
+	okMatch := match(`"*auth*"`, `"src/auth/x.go"`)
+	manyMatches := func(n int) string {
+		var ms []string
+		for i := 0; i < n; i++ {
+			ms = append(ms, match(`"*auth*"`, fmt.Sprintf(`"src/auth/f%02d.go"`, i)))
+		}
+		return strings.Join(ms, ",")
+	}
+	cases := []struct {
+		name string
+		raw  string
+		want AuthorizationClass
+	}{
+		{"legacy held without reason", held + `}`, AuthorizationRecorded},
+		{"held with a code-only reason", held + `,"reason":[{"code":"open-question"}]}`, AuthorizationRecorded},
+		{"held with several conditions", held + `,"reason":[{"code":"escalated"},{"code":"inconclusive"},{"code":"size"}]}`, AuthorizationRecorded},
+		{"held with a sensitive-path match", held + `,` + sp(okMatch) + `}`, AuthorizationRecorded},
+		{"held with the config literal", held + `,` + sp(match(`"security.sensitivePaths"`, `"src/x.go"`)) + `}`, AuthorizationRecorded},
+		{"held with a destructive-signal match", held + `,"reason":[{"code":"destructive-signal","matches":[` + match(`"missing heading"`, `"### Risks"`) + `]}]}`, AuthorizationRecorded},
+		{"held with 20 matches", held + `,` + sp(manyMatches(20)) + `}`, AuthorizationRecorded},
+		{"held with 20 matches and omitted", held + `,"reason":[{"code":"sensitive-path","matches":[` + manyMatches(20) + `],"omitted":5}]}`, AuthorizationRecorded},
+		{"held with all eight codes", held + `,"reason":[{"code":"sensitive-path"},{"code":"destructive-signal"},{"code":"open-question"},{"code":"size"},{"code":"attended"},{"code":"interactive"},{"code":"escalated"},{"code":"inconclusive"}]}`, AuthorizationRecorded},
+
+		{"reason on lean", hdr("lean") + `,"reason":[{"code":"size"}]}`, AuthorizationUnreadable},
+		{"reason on trivial", hdr("trivial") + `,"reason":[{"code":"size"}]}`, AuthorizationUnreadable},
+		{"reason on lean-resumed", hdr("lean-resumed") + `,"reason":[{"code":"size"}]}`, AuthorizationUnreadable},
+		{"reason on lean-decided", hdr("lean-decided") + `,"reason":[{"code":"size"}]}`, AuthorizationUnreadable},
+		{"reason on human", hdr("human") + `,"source":"cli","reason":[{"code":"size"}]}`, AuthorizationUnreadable},
+		{"reason null", held + `,"reason":null}`, AuthorizationUnreadable},
+		{"reason empty array", held + `,"reason":[]}`, AuthorizationUnreadable},
+		{"reason is an object", held + `,"reason":{"code":"size"}}`, AuthorizationUnreadable},
+		{"reason is a string", held + `,"reason":"size"}`, AuthorizationUnreadable},
+		{"reason condition is a string", held + `,"reason":["size"]}`, AuthorizationUnreadable},
+		{"unknown code", held + `,"reason":[{"code":"bogus"}]}`, AuthorizationUnreadable},
+		{"empty code", held + `,"reason":[{"code":""}]}`, AuthorizationUnreadable},
+		{"missing code", held + `,"reason":[{}]}`, AuthorizationUnreadable},
+		{"wrong-case code", held + `,"reason":[{"code":"SIZE"}]}`, AuthorizationUnreadable},
+		{"duplicate codes", held + `,"reason":[{"code":"size"},{"code":"size"}]}`, AuthorizationUnreadable},
+		{"nine conditions", held + `,"reason":[{"code":"sensitive-path"},{"code":"destructive-signal"},{"code":"open-question"},{"code":"size"},{"code":"attended"},{"code":"interactive"},{"code":"escalated"},{"code":"inconclusive"},{"code":"size"}]}`, AuthorizationUnreadable},
+		{"matches on open-question", held + `,"reason":[{"code":"open-question","matches":[` + okMatch + `]}]}`, AuthorizationUnreadable},
+		{"matches on size", held + `,"reason":[{"code":"size","matches":[` + okMatch + `]}]}`, AuthorizationUnreadable},
+		{"omitted on a code with no matches", held + `,"reason":[{"code":"size","omitted":3}]}`, AuthorizationUnreadable},
+		{"21 matches", held + `,` + sp(manyMatches(21)) + `}`, AuthorizationUnreadable},
+		{"omitted with fewer than 20 matches", held + `,"reason":[{"code":"sensitive-path","matches":[` + manyMatches(19) + `],"omitted":2}]}`, AuthorizationUnreadable},
+		{"negative omitted", held + `,"reason":[{"code":"sensitive-path","matches":[` + manyMatches(20) + `],"omitted":-1}]}`, AuthorizationUnreadable},
+		{"absurd omitted", held + `,"reason":[{"code":"sensitive-path","matches":[` + manyMatches(20) + `],"omitted":99999999999}]}`, AuthorizationUnreadable},
+		{"omitted is a string", held + `,"reason":[{"code":"sensitive-path","matches":[` + manyMatches(20) + `],"omitted":"5"}]}`, AuthorizationUnreadable},
+		{"matches is null", held + `,"reason":[{"code":"sensitive-path","matches":null}]}`, AuthorizationRecorded},
+		{"empty pattern", held + `,` + sp(match(`""`, `"src/x.go"`)) + `}`, AuthorizationUnreadable},
+		{"pattern with a forbidden character", held + `,` + sp(match(`"*auth*;"`, `"src/x.go"`)) + `}`, AuthorizationUnreadable},
+		{"pattern longer than 64", held + `,` + sp(match(`"`+strings.Repeat("a", 65)+`"`, `"src/x.go"`)) + `}`, AuthorizationUnreadable},
+		{"pattern is a config glob", held + `,` + sp(match(`"internal/*custom*"`, `"src/x.go"`)) + `}`, AuthorizationUnreadable},
+		{"empty location", held + `,` + sp(match(`"*auth*"`, `""`)) + `}`, AuthorizationUnreadable},
+		{"location longer than 256", held + `,` + sp(match(`"*auth*"`, `"`+strings.Repeat("a", 257)+`"`)) + `}`, AuthorizationUnreadable},
+		{"location with ESC", held + `,` + sp(match(`"*auth*"`, `"src/\u001b[31mx.go"`)) + `}`, AuthorizationUnreadable},
+		{"location with NUL", held + `,` + sp(match(`"*auth*"`, `"src/\u0000x.go"`)) + `}`, AuthorizationUnreadable},
+		{"location with a newline", held + `,` + sp(match(`"*auth*"`, `"src/\nx.go"`)) + `}`, AuthorizationUnreadable},
+		{"location with DEL", held + `,` + sp(match(`"*auth*"`, `"src/\u007fx.go"`)) + `}`, AuthorizationUnreadable},
+		{"location with a C1 control", held + `,` + sp(match(`"*auth*"`, `"src/\u0085x.go"`)) + `}`, AuthorizationUnreadable},
+		{"location with a bidi override", held + `,` + sp(match(`"*auth*"`, fmt.Sprintf(`"src/\u%04xx.go"`, 0x202e))) + `}`, AuthorizationUnreadable},
+		{"destructive-signal location is not a heading", held + `,"reason":[{"code":"destructive-signal","matches":[` + match(`"drop table"`, `"src/db.sql"`) + `]}]}`, AuthorizationUnreadable},
+		{"match missing its location", held + `,` + sp(`{"pattern":"*auth*"}`) + `}`, AuthorizationUnreadable},
+		{"match missing its pattern", held + `,` + sp(`{"location":"src/x.go"}`) + `}`, AuthorizationUnreadable},
+		{"match is a string", held + `,` + sp(`"src/x.go"`) + `}`, AuthorizationUnreadable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, got := ParseAuthorization(json.RawMessage(tc.raw))
+			if got != tc.want {
+				t.Fatalf("class = %q, want %q for %s", got, tc.want, tc.raw)
+			}
+			if got == AuthorizationUnreadable && (a.Reason != nil || a.Kind != "") {
+				t.Errorf("an unreadable verdict returned data: %+v", a)
+			}
+		})
+	}
+}
+
+func TestParseAuthorization_Reason_ReturnsTheStoredConditions(t *testing.T) {
+	raw := `{"kind":"held","planSha256":"` + otherHash + `","recordedAt":"2026-01-02T03:04:05Z","reason":[` +
+		`{"code":"sensitive-path","matches":[{"pattern":"*auth*","location":"src/auth/x.go"},{"pattern":"*migrat*","location":"db/m.sql"}],"omitted":0},` +
+		`{"code":"open-question"}]}`
+	a, class := ParseAuthorization(json.RawMessage(raw))
+	if class != AuthorizationRecorded {
+		t.Fatalf("class = %q, want recorded", class)
+	}
+	want := HoldReason{
+		{Code: HoldSensitivePath, Matches: []HoldMatch{{"*auth*", "src/auth/x.go"}, {"*migrat*", "db/m.sql"}}},
+		{Code: HoldOpenQuestion},
+	}
+	if len(a.Reason) != 2 || a.Reason[0].Code != want[0].Code || len(a.Reason[0].Matches) != 2 || a.Reason[0].Matches[1] != want[0].Matches[1] || a.Reason[1].Code != HoldOpenQuestion {
+		t.Errorf("reason = %+v, want %+v", a.Reason, want)
+	}
+}
+
+// -- renderers ------------------------------------------------------------------------
+
+func TestHoldSummary_And_HoldFull(t *testing.T) {
+	loc := func(n int) string { return fmt.Sprintf("src/auth/f%02d.go", n) }
+	m := func(n int) HoldMatch { return HoldMatch{holdPatAuth, loc(n)} }
+	var twenty []HoldMatch
+	for i := 0; i < 20; i++ {
+		twenty = append(twenty, m(i))
+	}
+	cases := []struct {
+		name         string
+		reason       HoldReason
+		wantSummary  string
+		wantFullPart []string
+	}{
+		{"nil reads unrecorded", nil, "reason unrecorded", []string{"reason unrecorded"}},
+		{"empty reads unrecorded", HoldReason{}, "reason unrecorded", []string{"reason unrecorded"}},
+		{"one code", HoldReason{{Code: HoldOpenQuestion}}, "open-question", []string{"open-question"}},
+		{"codes in stored order", HoldReason{{Code: HoldEscalated}, {Code: HoldInconclusive}, {Code: HoldSize}}, "escalated, inconclusive, size", []string{"escalated; inconclusive; size"}},
+		{"one match", HoldReason{{Code: HoldSensitivePath, Matches: []HoldMatch{m(0)}}}, "sensitive-path: " + loc(0) + " [*auth*]", []string{"sensitive-path (" + loc(0) + " [*auth*])"}},
+		{"three matches show no more", HoldReason{{Code: HoldSensitivePath, Matches: []HoldMatch{m(0), m(1), m(2)}}},
+			"sensitive-path: " + loc(0) + " [*auth*], " + loc(1) + " [*auth*], " + loc(2) + " [*auth*]", []string{loc(0), loc(1), loc(2)}},
+		{"four matches truncate to three and +1 more", HoldReason{{Code: HoldSensitivePath, Matches: []HoldMatch{m(0), m(1), m(2), m(3)}}},
+			"sensitive-path: " + loc(0) + " [*auth*], " + loc(1) + " [*auth*], " + loc(2) + " [*auth*], +1 more", []string{loc(3)}},
+		{"twenty stored and five omitted show +22 more", HoldReason{{Code: HoldSensitivePath, Matches: twenty, Omitted: 5}},
+			"sensitive-path: " + loc(0) + " [*auth*], " + loc(1) + " [*auth*], " + loc(2) + " [*auth*], +22 more", []string{loc(19), "+5 omitted"}},
+		{"three matches in total across conditions, in stored order",
+			HoldReason{
+				{Code: HoldSensitivePath, Matches: []HoldMatch{m(0), m(1)}},
+				{Code: HoldOpenQuestion},
+				{Code: HoldDestructiveSignal, Matches: []HoldMatch{{holdPatDrop, holdHeadingMod}, {"rm -rf", "### Risks"}}},
+			},
+			"sensitive-path, open-question, destructive-signal: " + loc(0) + " [*auth*], " + loc(1) + " [*auth*], ### Files to Modify [drop table], +1 more",
+			[]string{"sensitive-path (", "open-question", "destructive-signal (### Files to Modify [drop table], ### Risks [rm -rf])"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := HoldSummary(tc.reason); got != tc.wantSummary {
+				t.Errorf("HoldSummary = %q, want %q", got, tc.wantSummary)
+			}
+			full := HoldFull(tc.reason)
+			for _, part := range tc.wantFullPart {
+				if !strings.Contains(full, part) {
+					t.Errorf("HoldFull = %q, want it to contain %q", full, part)
+				}
+			}
+			if strings.ContainsAny(HoldSummary(tc.reason)+full, "\n\x1b") {
+				t.Errorf("a rendering holds a newline or ESC: %q / %q", HoldSummary(tc.reason), full)
+			}
+		})
+	}
+}
+
+func TestHoldFull_ListsEveryStoredMatchAndTheOmittedCount(t *testing.T) {
+	var ms []HoldMatch
+	for i := 0; i < 20; i++ {
+		ms = append(ms, HoldMatch{holdPatAuth, fmt.Sprintf("src/auth/f%02d.go", i)})
+	}
+	full := HoldFull(HoldReason{{Code: HoldSensitivePath, Matches: ms, Omitted: 5}, {Code: HoldSize}})
+	for i := 0; i < 20; i++ {
+		if want := fmt.Sprintf("src/auth/f%02d.go [*auth*]", i); !strings.Contains(full, want) {
+			t.Errorf("HoldFull omits stored match %q: %s", want, full)
+		}
+	}
+	if !strings.Contains(full, "+5 omitted") || !strings.HasSuffix(full, "size") {
+		t.Errorf("HoldFull = %q, want the omitted count and the trailing size condition", full)
+	}
+}
+
+// -- approve: the replaced hold ---------------------------------------------------------
+
+func TestApproveHeldPlan_ReportsTheReplacedHoldReason(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	if _, err := f.runHeld([]string{"sensitive-path", "size"}, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}); err != nil {
+		t.Fatalf("seed hold: %v", err)
+	}
+	setAttended(t)
+	res, err := ApproveHeldPlan(approveOpts(f))
+	if err != nil || !res.Released {
+		t.Fatalf("approve: released=%v err=%v", res.Released, err)
+	}
+	if !res.HeldReplaced || len(res.HoldReason) != 2 || res.HoldReason[0].Code != HoldSensitivePath {
+		t.Errorf("result = %+v, want HeldReplaced with the stored two-condition reason", res)
+	}
+	if rec, _ := f.record(t); rec.Kind != AuthorizationHuman || len(rec.Reason) != 0 {
+		t.Errorf("record = %+v, want human with no reason carried over", rec)
+	}
+}
+
+func TestApproveHeldPlan_LegacyHeldRecord_IsReleasedWithNoReason(t *testing.T) {
+	setAttended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationHeld)
+	res, err := ApproveHeldPlan(approveOpts(f))
+	if err != nil || !res.Released {
+		t.Fatalf("approve: released=%v err=%v", res.Released, err)
+	}
+	if !res.HeldReplaced || len(res.HoldReason) != 0 {
+		t.Errorf("result = %+v, want HeldReplaced with an empty reason (reads reason unrecorded)", res)
+	}
+}
+
+func TestApproveHeldPlan_NoHeldRecordReplaced_ReportsNoHold(t *testing.T) {
+	setAttended(t)
+	cases := []struct {
+		name string
+		seed func(t *testing.T, f *authFixture)
+	}{
+		{"no record", func(*testing.T, *authFixture) {}},
+		{"lean for other bytes", func(t *testing.T, f *authFixture) { f.seedRecord(t, AuthorizationLean, otherHash, "") }},
+		{"human for other bytes", func(t *testing.T, f *authFixture) {
+			f.seedRecord(t, AuthorizationHuman, otherHash, AuthorizationSourceCLI)
+		}},
+		{"unreadable record that names itself held", func(t *testing.T, f *authFixture) {
+			f.seedRaw(t, `{"kind":"held","planSha256":"bogus","reason":[{"code":"size"}]}`)
+		}},
+		{"held record with a malformed reason", func(t *testing.T, f *authFixture) {
+			f.seedRaw(t, `{"kind":"held","planSha256":"`+otherHash+`","recordedAt":"2026-01-02T03:04:05Z","reason":[{"code":"bogus"}]}`)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			tc.seed(t, f)
+			res, err := ApproveHeldPlan(approveOpts(f))
+			if err != nil || !res.Released {
+				t.Fatalf("approve: released=%v err=%v", res.Released, err)
+			}
+			if res.HeldReplaced || len(res.HoldReason) != 0 {
+				t.Errorf("result = %+v, want no hold reported: the replaced record was not a readable held one", res)
+			}
+		})
+	}
+}
+
+func TestApproveHeldPlan_NotHeld_ReportsNoHold(t *testing.T) {
+	setAttended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationLean)
+	res, err := ApproveHeldPlan(approveOpts(f))
+	if err != nil {
+		t.Fatalf("approve: %v", err)
+	}
+	if res.Released || res.HeldReplaced || len(res.HoldReason) != 0 {
+		t.Errorf("result = %+v, want not released and no hold reported over a lean record", res)
+	}
+}
+
+// -- BuildHoldReason ----------------------------------------------------------------------
+
+func TestBuildHoldReason_NoFlagsIsNoReason(t *testing.T) {
+	r, err := BuildHoldReason(nil, nil)
+	if err != nil || len(r) != 0 {
+		t.Errorf("BuildHoldReason(nil, nil) = %+v, %v, want an empty reason and no error", r, err)
+	}
+}
+
+func TestBuildHoldReason_RefusalsWrapTheUsageSentinel(t *testing.T) {
+	_, err := BuildHoldReason([]string{"bogus"}, nil)
+	if !errors.Is(err, ErrAuthorizationUsage) {
+		t.Fatalf("error = %v, want errors.Is(_, ErrAuthorizationUsage)", err)
+	}
+	if strings.Contains(err.Error(), "bogus") {
+		t.Errorf("error %q echoes the rejected code", err)
 	}
 }

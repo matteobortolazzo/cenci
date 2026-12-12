@@ -200,7 +200,7 @@ order_problems() {
 # The plan fence line is region-specific since #1464: each persist site passes
 # its own `--authorization` kind (held / trivial / lean / lean-resumed), and the
 # exact-line match pins that kind together with the call's position.
-M_PLAN_PERSIST='cenci pipeline plan <id> --authorization held'
+M_PLAN_PERSIST='cenci pipeline plan <id> --authorization held --hold-reason <code> [...] [--hold-match '"'"'<code>:<pattern>=<location>'"'"' ...]'
 M_PLAN_TRIVIAL='cenci pipeline plan <id> --authorization trivial'
 M_PLAN_LEAN='cenci pipeline plan <id> --authorization lean'
 M_PLAN_RESUME='cenci pipeline plan <id> --authorization lean-resumed'

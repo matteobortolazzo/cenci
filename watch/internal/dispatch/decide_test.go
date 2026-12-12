@@ -341,7 +341,7 @@ func TestDecideGates(t *testing.T) {
 				in.Tickets[0].StageProbe = StageProbePresent
 				in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
 			},
-			want: []wantDecision{{42, ActionSkip, "awaiting human plan review", ""}},
+			want: []wantDecision{{42, ActionSkip, "awaiting human plan review (reason unrecorded)", ""}},
 		},
 		{
 			name: "stage gate: plan_approved + present dispatches (not gated)",
@@ -4144,7 +4144,7 @@ func TestDecideAuthorizationHold(t *testing.T) {
 		{
 			name:   "held record skips awaiting human plan review",
 			mutate: func(in *Inputs) { in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld },
-			want:   []wantDecision{{42, ActionSkip, "awaiting human plan review", ""}},
+			want:   []wantDecision{{42, ActionSkip, "awaiting human plan review (reason unrecorded)", ""}},
 		},
 		{
 			name: "held record skips even with the pipelineStageGate kill switch off",
@@ -4152,7 +4152,7 @@ func TestDecideAuthorizationHold(t *testing.T) {
 				in.Config.PipelineStageGate = false
 				in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
 			},
-			want: []wantDecision{{42, ActionSkip, "awaiting human plan review", ""}},
+			want: []wantDecision{{42, ActionSkip, "awaiting human plan review (reason unrecorded)", ""}},
 		},
 		{
 			name: "human record for the current plan bytes dispatches",
@@ -4284,7 +4284,7 @@ func TestDecideAuthorizationPastApproval(t *testing.T) {
 			in := baseInputs()
 			withStage(&in, 0, stage)
 			in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
-			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, "awaiting human plan review", ""}})
+			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, "awaiting human plan review (reason unrecorded)", ""}})
 		})
 		t.Run(string(stage)+" unreadable record still skips", func(t *testing.T) {
 			in := baseInputs()
@@ -4348,8 +4348,103 @@ func TestDecideAuthorizationHold_TakesNoCapacity(t *testing.T) {
 	in.Plans = append(in.Plans, Plan{Repo: "o/r", Path: ".plans/43-y.md", TicketID: 43, Status: "planned", Sha256: testPlanSha})
 	in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
 	assertDecisions(t, Decide(in), []wantDecision{
-		{42, ActionSkip, "awaiting human plan review", ""},
+		{42, ActionSkip, "awaiting human plan review (reason unrecorded)", ""},
 		{43, ActionDispatch, "dispatch", "claude"},
+	})
+}
+
+// holdFor sets ticket 0's authorization to a held record carrying reason.
+func holdFor(in *Inputs, reason pipeline.HoldReason) {
+	in.Tickets[0].Authorization = pipeline.Authorization{Kind: pipeline.AuthorizationHeld, PlanSHA256: testPlanSha, Reason: reason}
+}
+
+// TestDecideAuthorizationHold_ReasonSummary (#1695): the skip line of a held
+// plan names why it was held: the codes in stored order, at most three matches
+// in total, then `+<n> more`. A held record with no reason reads `reason
+// unrecorded`, and a reason that fails validation is an unreadable record, never
+// printed.
+func TestDecideAuthorizationHold_ReasonSummary(t *testing.T) {
+	const prefix = "awaiting human plan review ("
+	m := func(i int) pipeline.HoldMatch {
+		return pipeline.HoldMatch{Pattern: "*auth*", Location: fmt.Sprintf("src/auth/f%02d.go", i)}
+	}
+	var twenty []pipeline.HoldMatch
+	for i := 0; i < 20; i++ {
+		twenty = append(twenty, m(i))
+	}
+	tests := []struct {
+		name   string
+		reason pipeline.HoldReason
+		want   string
+	}{
+		{"no reason is unrecorded", nil, prefix + "reason unrecorded)"},
+		{"empty reason is unrecorded", pipeline.HoldReason{}, prefix + "reason unrecorded)"},
+		{"one code", pipeline.HoldReason{{Code: pipeline.HoldOpenQuestion}}, prefix + "open-question)"},
+		{"codes in stored order", pipeline.HoldReason{{Code: pipeline.HoldEscalated}, {Code: pipeline.HoldInconclusive}, {Code: pipeline.HoldSize}}, prefix + "escalated, inconclusive, size)"},
+		{"one match", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{m(0)}}}, prefix + "sensitive-path: src/auth/f00.go [*auth*])"},
+		{"three matches show no more", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{m(0), m(1), m(2)}}},
+			prefix + "sensitive-path: src/auth/f00.go [*auth*], src/auth/f01.go [*auth*], src/auth/f02.go [*auth*])"},
+		{"four matches truncate to three and +1 more", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{m(0), m(1), m(2), m(3)}}},
+			prefix + "sensitive-path: src/auth/f00.go [*auth*], src/auth/f01.go [*auth*], src/auth/f02.go [*auth*], +1 more)"},
+		{"25 matching paths store 20 plus 5 omitted and show +22 more", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: twenty, Omitted: 5}},
+			prefix + "sensitive-path: src/auth/f00.go [*auth*], src/auth/f01.go [*auth*], src/auth/f02.go [*auth*], +22 more)"},
+		{"both a path and an open question", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{m(0)}}, {Code: pipeline.HoldOpenQuestion}},
+			prefix + "sensitive-path, open-question: src/auth/f00.go [*auth*])"},
+		{"destructive-signal pseudo-pattern under a heading", pipeline.HoldReason{{Code: pipeline.HoldDestructiveSignal, Matches: []pipeline.HoldMatch{{Pattern: "missing heading", Location: "### Risks"}}}},
+			prefix + "destructive-signal: ### Risks [missing heading])"},
+
+		// Default-deny: a reason that fails the write-time rules is an unreadable
+		// record, and its text never reaches the log.
+		{"ESC in a location is unreadable", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{{Pattern: "*auth*", Location: "src/\x1b[31mauth.go"}}}}, "plan authorization unreadable"},
+		{"C1 control in a location is unreadable", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{{Pattern: "*auth*", Location: "src/\u0085auth.go"}}}}, "plan authorization unreadable"},
+		{"newline in a location is unreadable", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{{Pattern: "*auth*", Location: "a\nskip: forged"}}}}, "plan authorization unreadable"},
+		{"unknown code is unreadable", pipeline.HoldReason{{Code: pipeline.HoldCode("bogus")}}, "plan authorization unreadable"},
+		{"duplicate code is unreadable", pipeline.HoldReason{{Code: pipeline.HoldSize}, {Code: pipeline.HoldSize}}, "plan authorization unreadable"},
+		{"glob pattern is unreadable", pipeline.HoldReason{{Code: pipeline.HoldSensitivePath, Matches: []pipeline.HoldMatch{{Pattern: "internal/*custom*", Location: "src/x.go"}}}}, "plan authorization unreadable"},
+		{"matches on a non-pattern code are unreadable", pipeline.HoldReason{{Code: pipeline.HoldSize, Matches: []pipeline.HoldMatch{m(0)}}}, "plan authorization unreadable"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInputs()
+			holdFor(&in, tc.reason)
+			got := Decide(in)
+			assertDecisions(t, got, []wantDecision{{42, ActionSkip, tc.want, ""}})
+			if strings.ContainsAny(got[0].Reason, "\x1b\n\u0085") {
+				t.Errorf("reason %q carries a control character", got[0].Reason)
+			}
+		})
+	}
+}
+
+// A reasoned hold is still a hold at every stage and with the stage gate off,
+// and still takes no capacity.
+func TestDecideAuthorizationHold_ReasonedHoldKeepsEveryHoldProperty(t *testing.T) {
+	reason := pipeline.HoldReason{{Code: pipeline.HoldAttended}}
+	const want = "awaiting human plan review (attended)"
+	t.Run("stage gate off", func(t *testing.T) {
+		in := baseInputs()
+		in.Config.PipelineStageGate = false
+		holdFor(&in, reason)
+		assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, want, ""}})
+	})
+	for _, stage := range []pipeline.Stage{pipeline.StageWaitingForPlanApproval, pipeline.StagePlanApproved, pipeline.StageExecuted} {
+		t.Run(string(stage), func(t *testing.T) {
+			in := baseInputs()
+			withStage(&in, 0, stage)
+			holdFor(&in, reason)
+			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, want, ""}})
+		})
+	}
+	t.Run("takes no capacity", func(t *testing.T) {
+		in := baseInputs()
+		in.Config.ConcurrencyCap = 1
+		in.Tickets = append(in.Tickets, authorized(Ticket{Repo: "o/r", Number: 43, Labels: []string{"Planned"}, Assignees: []string{"octocat"}}))
+		in.Plans = append(in.Plans, Plan{Repo: "o/r", Path: ".plans/43-y.md", TicketID: 43, Status: "planned", Sha256: testPlanSha})
+		holdFor(&in, reason)
+		assertDecisions(t, Decide(in), []wantDecision{
+			{42, ActionSkip, want, ""},
+			{43, ActionDispatch, "dispatch", "claude"},
+		})
 	})
 }
 
@@ -4412,7 +4507,7 @@ func TestDecideSessionEligibility_GateOrder(t *testing.T) {
 		in.Config.ConcurrencyCap = 1
 		in.Snapshot = snapshot(1, 0)
 		in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
-		assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, "awaiting human plan review", ""}})
+		assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, "awaiting human plan review (reason unrecorded)", ""}})
 	})
 	t.Run("session eligibility outranks the cap check", func(t *testing.T) {
 		in := baseInputs()
