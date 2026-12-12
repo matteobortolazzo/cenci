@@ -5,14 +5,12 @@
 # cenci-sandbox) as a single system: registers the marketplace, installs the
 # plugins, and runs the post-install setup that used to be manual (cn launcher
 # link + sandbox image build, macOS menu bar and Linux desktop bar-widget
-# wiring). Supports Claude Code and Codex as marketplace-installable clients;
-# when OpenCode is also detected on the host, offers to wire it up too
-# (portable skills + watch plugin registration) — OpenCode-only hosts are not
-# supported on their own, since it has no marketplace CLI of its own.
+# wiring). Supports Claude Code and Codex. Review setup once before installing.
+# Updates refresh existing integrations without replaying setup.
 #
 # Usage:
-#   ./install.sh                interactive wizard (install)
-#   cenci-installer update      update installed plugins (+ optional rebuild)
+#   ./install.sh                review setup, then install
+#   cenci-installer update      refresh plugins and existing integrations
 #   cenci-installer doctor      check prerequisites, change nothing
 #   cenci-installer tmux-defaults  install only the managed tmux defaults
 #                                (no network call from a file; no other step runs)
@@ -36,16 +34,16 @@
 # Flags:
 #   --host-ccline / --no-host-ccline       opt in / skip host Claude status line
 #   --host-permissions / --no-host-permissions  opt in / skip host gh command grants
-#   --yes                                 accept defaults, never prompt
+#   --yes                                 scripted install, no review or prompts
 #   --build / --no-build                  force / skip the sandbox image build
-#   --lazyboards / --no-lazyboards        force / skip lazyboards install
-#                                          (uninstall mode: --lazyboards also removes it)
+#   --lazyboards / --no-lazyboards        ensure lazyboards is present / skip it
+#                                          (uninstall removes only a cenci-managed copy)
 #   --tmux-defaults / --no-tmux-defaults  force / skip cenci's managed tmux defaults
 #                                          (dedicated "cenci" tmux server config; update
 #                                          mode: --tmux-defaults also creates a missing copy;
 #                                          uninstall mode: --no-tmux-defaults keeps it;
 #                                          tmux-defaults mode: --no-tmux-defaults is a usage error)
-#   --no-login-service                    decline the install-mode offer to start the cenci
+#   --no-login-service                    skip setting up the cenci
 #                                          daemon at login (systemd user unit / launchd agent)
 #   --ref <ref>                           marketplace + plugin content, and the installer
 #                                          itself, all come from this ref instead of the
@@ -80,18 +78,50 @@ OPENCODE_MIN_VERSION="1.18.3"
 
 # ---------------------------------------------------------------- output ----
 
-if [ -t 1 ]; then
-	BOLD=$'\033[1m' DIM=$'\033[2m' RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' BLUE=$'\033[34m' RESET=$'\033[0m'
+ANSI=0
+TUI=0
+PROGRESS=""
+TERM_COLUMNS=80
+TERM_ROWS=24
+if [ -t 1 ] && [ "${TERM:-dumb}" != dumb ]; then ANSI=1; fi
+if [ "$ANSI" -eq 1 ] && [ -z "${NO_COLOR:-}" ]; then
+	BOLD=$'\033[1m' DIM=$'\033[2m' RED=$'\033[31m' GREEN=$'\033[32m' YELLOW=$'\033[33m' BLUE=$'\033[36m' RESET=$'\033[0m'
 else
 	BOLD='' DIM='' RED='' GREEN='' YELLOW='' BLUE='' RESET=''
 fi
 
-say()  { printf '%s\n' "$*"; }
-ok()   { printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
-warn() { printf '  %s!%s %s\n' "$YELLOW" "$RESET" "$*"; }
-fail() { printf '  %s✗%s %s\n' "$RED" "$RESET" "$*"; }
-step() { printf '\n%s==>%s %s%s%s\n' "$BLUE" "$RESET" "$BOLD" "$*" "$RESET"; }
-die()  { printf '%sError:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
+terminal_size() {
+	local rows cols
+	have stty || return 0
+	read -r rows cols < <(stty size </dev/tty 2>/dev/null) || return 0
+	if [[ "$rows" =~ ^[1-9][0-9]{0,3}$ ]]; then TERM_ROWS="$rows"; fi
+	if [[ "$cols" =~ ^[1-9][0-9]{0,3}$ ]]; then TERM_COLUMNS="$cols"; fi
+}
+
+# Only the current activity is transient. Results and diagnostics stay in
+# scrollback. Finish the line before handing the terminal to a child process.
+clear_progress() {
+	[ -n "$PROGRESS" ] || return 0
+	printf '\r\033[K'
+	PROGRESS=""
+}
+
+say()  { clear_progress; printf '%s\n' "$*"; }
+ok()   { clear_progress; printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
+detail_ok() { if [ "$TUI" -eq 0 ]; then ok "$@"; fi; }
+warn() { clear_progress; printf '  %s!%s %s\n' "$YELLOW" "$RESET" "$*"; }
+fail() { clear_progress; printf '  %s✗%s %s\n' "$RED" "$RESET" "$*"; }
+step() {
+	if [ "$TUI" -eq 1 ] && [ "$ANSI" -eq 1 ]; then
+		clear_progress
+		PROGRESS="$*"
+		if [ "$TERM_COLUMNS" -gt 5 ]; then PROGRESS="${PROGRESS:0:TERM_COLUMNS-5}"; fi
+		printf '  %s…%s %s' "$BLUE" "$RESET" "$PROGRESS"
+	else
+		printf '\n%s==>%s %s%s%s\n' "$BLUE" "$RESET" "$BOLD" "$*" "$RESET"
+	fi
+}
+die()  { clear_progress; printf '%sError:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 1; }
 # usage_die — bad invocation (unknown/missing/conflicting arguments): same
 # format as die, exit 2 per docs/cli-conventions.md. Never call it inside
 # $(...): that would exit only the subshell and swallow the error.
@@ -99,13 +129,10 @@ usage_die() { printf '%sError:%s %s\n' "$RED" "$RESET" "$*" >&2; exit 2; }
 
 # ---------------------------------------------------------- interactivity ----
 
-# The script must work through `curl | bash`, where stdin is the pipe — so all
-# prompts read from /dev/tty. No tty (CI, --yes) means defaults are used.
+# A readable /dev/tty node can exist with no controlling terminal. Test the
+# open in a subshell so failure cannot redirect the installer's own stderr.
+have_controlling_tty() { ( : <>/dev/tty ) 2>/dev/null; }
 INTERACTIVE=0
-if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-	INTERACTIVE=1
-fi
-
 ASSUME_YES=0
 
 # ask_yn <question> <default y|n> — returns 0 for yes.
@@ -129,10 +156,11 @@ ask_yn() {
 # ---------------------------------------------------------------- platform ----
 
 OS="" ARCH="" IS_WSL=0
+DESKTOPS="gnome plasma dms noctalia"
 detect_platform() {
 	case "$(uname -s)" in
 	Linux) OS=linux ;;
-	Darwin) OS=macos ;;
+	Darwin) OS=macos; DESKTOPS=macos ;;
 	*) die "unsupported OS '$(uname -s)' — cenci supports Linux, macOS, and WSL2" ;;
 	esac
 	case "$(uname -m)" in
@@ -184,14 +212,11 @@ run_bounded() {
 detect_clients() {
 	have claude && HAS_CLAUDE=1
 	have codex && HAS_CODEX=1
-	have opencode && HAS_OPENCODE=1
+	# Paused integration. Only an explicit diagnosis inspects the old setup.
+	if [ "$MODE" = doctor ] && have opencode; then HAS_OPENCODE=1; fi
 }
 
-# have_supported_client gates on Claude/Codex only — OpenCode has no
-# marketplace CLI of its own, so an OpenCode-only host can't bootstrap the
-# marketplace checkout step_opencode_setup depends on. It's an opt-in add-on
-# once one of the two marketplace-capable clients is present, never a
-# standalone install target.
+# Only Claude and Codex have a supported marketplace CLI.
 have_supported_client() {
 	[ "$HAS_CLAUDE" -eq 1 ] || [ "$HAS_CODEX" -eq 1 ]
 }
@@ -219,8 +244,11 @@ plugin_cmd() {
 plugin_installed() {
 	local list
 	list="$(claude plugin list 2>/dev/null)" || return 2
-	printf '%s\n' "$list" |
-		grep -Eq "(^|[[:space:]])$1@${MARKETPLACE_NAME}([[:space:]]|$)"
+	claude_lists_plugin "$1" "$list"
+}
+
+claude_lists_plugin() {
+	grep -Eq "(^|[[:space:]])$1@${MARKETPLACE_NAME}([[:space:]]|$)" <<<"$2"
 }
 
 marketplace_registered() {
@@ -319,8 +347,11 @@ claude_repair_default_marketplace() {
 codex_plugin_installed() {
 	local list
 	list="$(codex plugin list 2>/dev/null)" || return 2
-	printf '%s\n' "$list" |
-		grep -Eq "^$1@${MARKETPLACE_NAME}[[:space:]]+installed([[:space:]]|$)"
+	codex_lists_plugin "$1" "$list"
+}
+
+codex_lists_plugin() {
+	grep -Eq "^$1@${MARKETPLACE_NAME}[[:space:]]+installed([[:space:]]|$)" <<<"$2"
 }
 
 codex_marketplace_registered() {
@@ -380,22 +411,65 @@ installed_plugin_version() {
 	esac
 }
 
-# ok_updated <label> <plugin> <old-version> <new-version> — success line for a
-# plugin update, showing the version transition when the client's
-# authoritative install state (installed_plugin_version) reveals it ("1.2.3 →
-# 1.2.4", or "(already up to date)" when nothing new was pulled). Falls back
-# to the plain wording when no version is known.
-ok_updated() {
-	local label="$1" plugin="$2" old="$3" new="$4"
+# The plain log keeps one line per action. In a terminal, collect only
+# confirmed successes in selection order. Failures still print immediately.
+plugin_result() {
+	local label="$1" plugin="$2" action="$3" old="${4:-}" new="${5:-}" result
+	result="$action"
 	if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then
-		ok "$label: $plugin $old → $new"
+		result="$old → $new"
 	elif [ -n "$new" ] && [ "$old" = "$new" ]; then
-		ok "$label: $plugin $new (already up to date)"
+		if [ "$TUI" -eq 1 ]; then result="$new · current"; else result="$new (already up to date)"; fi
 	elif [ -n "$new" ]; then
-		ok "$label: $plugin updated to $new"
-	else
-		ok "$label: $plugin updated"
+		result="updated to $new"
 	fi
+	if [ "$TUI" -eq 0 ]; then
+		ok "$label: $plugin $result"
+	elif [ "$label" = Claude ]; then
+		claude_results[row]="$result"
+	else
+		codex_results[row]="$result"
+	fi
+}
+
+plugin_table() {
+	local p name i=0 left right dual=0
+	clear_progress
+	if [ "$HAS_CLAUDE" -eq 1 ] && [ "$HAS_CODEX" -eq 1 ]; then dual=1; fi
+	if [ "$dual" -eq 1 ] && [ "$TERM_COLUMNS" -lt 62 ]; then
+		# Stack the two results to avoid wrapping a version transition.
+		for p in $SELECTED; do
+			printf '  %s%s%s\n' "$BOLD" "$(plugin_label "$p")" "$RESET"
+			printf '    Claude Code   %s\n    Codex         %s\n' "${claude_results[i]:-—}" "${codex_results[i]:-—}"
+			i=$((i + 1))
+		done
+	else
+		printf '  %s%-12s' "$DIM" Plugin
+		if [ "$HAS_CLAUDE" -eq 1 ]; then printf '%-25s' "Claude Code"; fi
+		if [ "$HAS_CODEX" -eq 1 ]; then printf 'Codex'; fi
+		printf '%s\n' "$RESET"
+		for p in $SELECTED; do
+			name="$(plugin_label "$p")"
+			left="${claude_results[i]:-—}" right="${codex_results[i]:-—}"
+			printf '  %s%-12s%s' "$BOLD" "$name" "$RESET"
+			if [ "$HAS_CLAUDE" -eq 1 ]; then
+				printf '%s' "$left"
+				if [ "$dual" -eq 1 ]; then printf '%*s' "$((25 - ${#left}))" ''; fi
+			fi
+			if [ "$HAS_CODEX" -eq 1 ]; then printf '%s' "$right"; fi
+			printf '\n'
+			i=$((i + 1))
+		done
+	fi
+	printf '\n'
+}
+
+plugin_label() {
+	case "$1" in
+	cenci) printf 'Flow' ;;
+	cenci-watch) printf 'Watch' ;;
+	cenci-sandbox) printf 'Sandbox' ;;
+	esac
 }
 
 # find_plugin_path <relative-path> — resolve a file inside the installed
@@ -420,8 +494,8 @@ find_plugin_path() {
 	watch/plugin/*)
 		rel=${rel#watch/plugin/}
 		for f in \
-			"$HOME"/.claude/plugins/cache/*/cenci-watch/*/"$rel" \
-			"$HOME"/.codex/plugins/cache/*/cenci-watch/*/"$rel"; do
+			"$HOME"/.claude/plugins/cache/"$MARKETPLACE_NAME"/cenci-watch/*/"$rel" \
+			"$HOME"/.codex/plugins/cache/"$MARKETPLACE_NAME"/cenci-watch/*/"$rel"; do
 			[ -e "$f" ] && { printf '%s\n' "$f"; return 0; }
 		done
 		;;
@@ -573,7 +647,7 @@ check() {
 	local label="$1" kind="$2" hint="$3"
 	shift 3
 	if "$@" >/dev/null 2>&1; then
-		ok "$label"
+		detail_ok "$label"
 		return 0
 	fi
 	if [ "$kind" = required ]; then
@@ -715,7 +789,7 @@ doctor_service_status() {
 	esac
 }
 
-# setup_cenci_login_service <cache-bin> offers to start the cenci daemon at
+# setup_cenci_login_service <cache-bin> starts the cenci daemon at
 # login (systemd user unit / launchd agent, via `cenci daemon install-service`).
 # Install mode only — update mode never prompts — and only when the provisioned
 # binary reports `not-installed`: an installed service (enabled or disabled), an
@@ -729,7 +803,7 @@ setup_cenci_login_service() {
 	[ "$LOGIN_SERVICE" != no ] || return 0
 	token="$(service_status_token "$bin")" || return 0
 	[ "$token" = not-installed ] || return 0
-	ask_yn "Start the cenci daemon automatically at login?" y || return 0
+	clear_progress
 	if "$bin" daemon install-service </dev/null; then
 		ok "cenci daemon login service installed — the daemon now starts at login"
 	else
@@ -857,7 +931,7 @@ doctor_hook_health() {
 		first="${out%%$'\n'*}"
 		case "$first" in
 			"hook health: healthy")
-				ok "hook health: healthy (hook events are reaching the daemon)"
+				if [ "$TUI" -eq 1 ]; then ok "Hooks healthy"; else ok "hook health: healthy (hook events are reaching the daemon)"; fi
 				;;
 			"hook health: recovered")
 				ok "hook health: recovered (an earlier hook failure was superseded by a successful delivery)"
@@ -1244,6 +1318,37 @@ doctor_opencode_support() {
 	fi
 }
 
+check_required_tools() {
+	check "git" required "install git from your package manager" command -v git
+	check "curl" required "install curl from your package manager" command -v curl
+	check "jq" required "install jq from your package manager" command -v jq
+	# Both verified bootstrap paths fail closed without cosign.
+	check "cosign (installer verification)" required \
+		"install cosign (https://docs.sigstore.dev/system_config/installation/) — required for cenci update's release-verification bootstrap and the default installer's fail-closed release verification" \
+		command -v cosign
+	if [ "$MODE" = doctor ] || selected cenci-sandbox; then
+		if [ "$OS" = macos ]; then
+			check "Docker or Podman" required "install Docker Desktop (https://docker.com/products/docker-desktop) or Podman" container_runtime
+		else
+			check "Docker or Podman" required "install docker or podman from your package manager" container_runtime
+		fi
+	fi
+}
+
+# Keep hard preflight failures visible before any marketplace writes. The
+# full diagnostic inventory belongs in doctor and the plain-text log.
+check_install() {
+	DOCTOR_FAILED=0
+	check_required_tools
+	if [ "$HAS_CLAUDE" -eq 1 ]; then
+		check "Claude Code" required "could not query installed plugins" claude plugin list
+	fi
+	if [ "$HAS_CODEX" -eq 1 ]; then
+		check "Codex" required "could not query installed plugins" codex plugin list
+	fi
+	[ "$DOCTOR_FAILED" -eq 0 ] || die "Fix the required tools above and run the installer again."
+}
+
 run_doctor() {
 	DOCTOR_FAILED=0
 	# Hints must match how doctor was reached: standalone `cenci doctor` can
@@ -1252,52 +1357,23 @@ run_doctor() {
 	# to "re-run the installer" mid-install reads as a failure loop.
 	local launcher_hint="re-run the installer to create it"
 	local image_hint="build it with: cenci sandbox build"
-	local lazyboards_hint="optional; install with: cenci-installer --lazyboards"
 	local tmux_defaults_hint="install with: cenci-installer tmux-defaults"
 	if [ "$MODE" = install ]; then
 		launcher_hint="created later in this run"
-		[ "$BUILD_IMAGE" = no ] || image_hint="you'll be offered the build later in this run"
-		case "$LAZYBOARDS" in
-		ask) lazyboards_hint="optional; you'll be asked later in this run" ;;
-		yes) lazyboards_hint="optional; installed later in this run" ;;
-		esac
-		# An unanswerable prompt (--yes, no tty) resolves to its default, install.
-		case "$TMUX_DEFAULTS" in
-		ask)
-			if [ "$INTERACTIVE" -eq 1 ] && [ "$ASSUME_YES" -eq 0 ]; then
-				tmux_defaults_hint="you'll be asked later in this run"
-			else
-				tmux_defaults_hint="installed later in this run"
-			fi
-			;;
-		yes) tmux_defaults_hint="installed later in this run" ;;
-		esac
+		[ "$BUILD_IMAGE" = no ] || image_hint="built later in this run"
+		[ "$TMUX_DEFAULTS" = no ] || tmux_defaults_hint="installed later in this run"
 	fi
 	step "Checking your system ($(platform_label))"
 
 	say "  ${BOLD}Required platform dependencies${RESET}"
-	check "git" required "install git from your package manager" command -v git
-	check "curl" required "install curl from your package manager" command -v curl
-	check "jq" required "install jq from your package manager" command -v jq
-	if [ "$OS" = macos ]; then
-		check "Docker or Podman" required \
-			"install Docker Desktop (https://docker.com/products/docker-desktop) or Podman" \
-			container_runtime
-	else
-		check "Docker or Podman" required \
-			"install docker or podman from your package manager" container_runtime
-	fi
+	check_required_tools
 
 	say ""
 	say "  ${BOLD}Supported clients (at least one required)${RESET}"
 	if [ "$HAS_CLAUDE" -eq 1 ]; then ok "Claude Code detected"; else warn "Claude Code not detected"; fi
 	if [ "$HAS_CODEX" -eq 1 ]; then ok "Codex detected"; else warn "Codex not detected"; fi
 	doctor_codex_support
-	# Unlike Claude/Codex (marketplace-capable clients, always reported), a
-	# missing OpenCode is only worth a line in standalone `cenci doctor` runs —
-	# it's a bonus, opt-in integration, and printing "not detected" during
-	# every plain install/update preflight would add noise for the many hosts
-	# that never have it. Its *presence* is always worth surfacing though.
+	# Only standalone doctor probes the paused OpenCode integration.
 	if [ "$HAS_OPENCODE" -eq 1 ]; then
 		ok "OpenCode detected"
 	elif [ "$MODE" = doctor ]; then
@@ -1419,32 +1495,14 @@ run_doctor() {
 	if have docker; then
 		doctor_sysbox
 	fi
-	# cosign is a mandatory prerequisite for the default verified piped
-	# install path (#626) and, since #700, for cenci update's own
-	# release-verification bootstrap — both fail closed if it's absent, with
-	# no fallback to an unverified ref or a stale local installer. Required
-	# (not just a warning) so a missing cosign is caught by doctor before
-	# either path would fail closed anyway.
-	check "cosign (installer verification)" required \
-		"install cosign (https://docs.sigstore.dev/system_config/installation/) — required for cenci update's release-verification bootstrap and the default installer's fail-closed release verification" \
-		command -v cosign
 
-	say ""
-	say "  ${BOLD}Board orchestration (optional)${RESET}"
-	local lb_ver
-	# cenci itself no longer creates or expects
-	# ~/.config/lazyboards/config.yml — board config is self-contained
-	# per-repo (see docs/orchestration.md). This guard exists solely to
-	# detect a legacy file left behind by a pre-#716 install and warn if
-	# it still carries #415's vulnerable Checkout PR pattern; its
-	# presence/absence is otherwise unreported. It runs regardless of
-	# which lazyboards binary variant (if any) is detected below, since a
-	# stale global config can outlive a switch to an unmanaged binary.
-	local lb_config="${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml"
-	if [ -f "$lb_config" ] && grep -q 'git fetch origin {pr_branch}' "$lb_config" 2>/dev/null; then
-		warn "legacy ~/.config/lazyboards/config.yml: Checkout PR action uses the vulnerable git fetch/git switch pattern — update to gh pr checkout {pr_number}"
+	if [ "$MODE" = doctor ] || [ "$BOARD_SOURCE" != absent ] || [ "$LAZYBOARDS" = yes ]; then
+		say ""
+		say "  ${BOLD}Board orchestration (optional)${RESET}"
 	fi
-	if lazyboards_managed_binary >/dev/null 2>&1; then
+	local lb_ver
+	check_legacy_board_config
+	if [ "$BOARD_SOURCE" = cenci ]; then
 		if lb_ver="$(lazyboards_installed_version)" && [ -n "$lb_ver" ]; then
 			ok "lazyboards installed (v${lb_ver})"
 		else
@@ -1453,10 +1511,12 @@ run_doctor() {
 		if ! verify_lazyboards_resolution; then
 			warn "lazyboards PATH resolution needs attention"
 		fi
-	elif lazyboards_path_binary >/dev/null 2>&1; then
-		warn "unmanaged lazyboards found at $(lazyboards_path_binary) — reconcile it with: cenci update --lazyboards"
-	else
-		warn "lazyboards not installed — $lazyboards_hint"
+	elif [ "$BOARD_SOURCE" = external ]; then
+		ok "lazyboards installed at $BOARD_BIN (managed externally)"
+	elif [ "$MODE" = doctor ]; then
+		warn "lazyboards not installed — optional; install with: cenci-installer --lazyboards"
+	elif [ "$LAZYBOARDS" = yes ]; then
+		say "  lazyboards will be installed"
 	fi
 
 	say ""
@@ -1468,7 +1528,7 @@ run_doctor() {
 	return 0
 }
 
-# ----------------------------------------------------------------- wizard ----
+# ------------------------------------------------------- plugin selection ----
 
 SELECTED="$ALL_PLUGINS"
 
@@ -1504,6 +1564,255 @@ apply_only_selection() {
 	SELECTED="$new"
 }
 
+# Keep the review and the update display in the signed, standalone script.
+# Use indexed arrays for the Bash shipped with macOS. Keys are fixed here,
+# never evaluated as shell or used as variable names.
+add_choice() {
+	choice_id[count]="$1"
+	choice_state[count]="$2"
+	choice_label[count]="$3"
+	choice_hint[count]="$4"
+	count=$((count + 1))
+}
+
+setup_choices() {
+	local de state any_bar=0 settings bin status=""
+	if selected cenci-sandbox; then
+		case "$BUILD_IMAGE" in
+		ask) add_choice build yes "Build sandbox if needed" "Can take a few minutes" ;;
+		yes) fixed+=("Build sandbox image") ;;
+		esac
+	fi
+	case "$TMUX_DEFAULTS" in
+	ask)
+		if [ "$(tmux_defaults_state "$(tmux_defaults_path)")" = absent ]; then
+			add_choice tmux yes "tmux defaults" "Only on the cenci server"
+		fi
+		;;
+	yes) fixed+=("tmux defaults") ;;
+	esac
+	if [ "$LOGIN_SERVICE" = ask ]; then
+		# A fresh install has no binary to ask yet. Never bootstrap just
+		# to populate the review. Recheck eligibility before enabling.
+		if bin="$(cached_cenci_binary)"; then status="$(service_status_token "$bin")" || status=""; fi
+		case "$status" in
+		enabled | disabled | unsupported) LOGIN_SERVICE=no ;;
+		*) add_choice login yes "Start daemon at login" "Where supported" ;;
+		esac
+	fi
+	case "$LAZYBOARDS:$BOARD_SOURCE" in
+	*:external) fixed+=("lazyboards · managed externally") ;;
+	yes:*) fixed+=("Install or update lazyboards") ;;
+	ask:absent) add_choice board no "Install lazyboards" "Optional kanban board" ;;
+	ask:cenci) add_choice board yes "Update lazyboards" "Managed by cenci" ;;
+	esac
+
+	for de in $DESKTOPS; do
+		de_detected "$de" || continue
+		any_bar=1
+		state=no
+		if widget_installed "$de"; then state=yes; fi
+		add_choice "$de" "$state" "$(de_label "$de") widget" "May restart the bar"
+	done
+	if [ "$OS" = linux ] && [ "$any_bar" -eq 1 ] && have sudo &&
+		[ ! -e /usr/local/bin/cenci ] && [ ! -L /usr/local/bin/cenci ]; then
+		add_choice link no "Desktop PATH link (sudo)" "Add cenci to /usr/local/bin"
+	fi
+	settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+	if [ "$HAS_CLAUDE" -eq 1 ]; then
+		case "$HOST_CCLINE" in
+		ask)
+			if ! jq -e 'has("statusLine")' "$settings" >/dev/null 2>&1; then
+				add_choice ccline no "Claude status line" "Set up ccline on the host"
+			fi
+			;;
+		yes) fixed+=("Set up host ccline") ;;
+		esac
+	fi
+	case "$HOST_PERMISSIONS" in
+	ask) add_choice grants no "Allow all host gh commands" "Includes GitHub API writes" ;;
+	yes) fixed+=("Allow all host gh commands including API writes") ;;
+	esac
+}
+
+apply_choices() {
+	local i state
+	for ((i=0; i<count; i++)); do
+		state="${choice_state[i]}"
+		case "${choice_id[i]}" in
+		build) if [ "$state" = no ]; then BUILD_IMAGE=no; fi ;;
+		tmux) TMUX_DEFAULTS="$state" ;;
+		login) LOGIN_SERVICE="$state" ;;
+		board) LAZYBOARDS="$state" ;;
+		link) GUI_LINK="$state" ;;
+		ccline) HOST_CCLINE="$state" ;;
+		grants) HOST_PERMISSIONS="$state" ;;
+		*) if [ "$state" = yes ]; then WIDGETS="$WIDGETS ${choice_id[i]}"; fi ;;
+		esac
+	done
+}
+
+install_heading() {
+	local clients="" plugins=""
+	if [ "$HAS_CLAUDE" -eq 1 ]; then clients="Claude Code"; fi
+	if [ "$HAS_CODEX" -eq 1 ]; then clients="${clients:+$clients + }Codex"; fi
+	clear_progress
+	printf '  %s%scenci%s  %s/%s  %s%s%s   %s%s%s\n' "$BLUE" "$BOLD" "$RESET" "$DIM" "$RESET" "$BOLD" "$1" "$RESET" "$DIM" "$RESOLVED_REF" "$RESET"
+	printf '  %s%s  ·  %s%s\n' "$DIM" "$clients" "$(platform_label)" "$RESET"
+	# Once setup starts, the results table shows the actual plugins.
+	if [ "${2:-}" = review ]; then
+		if selected cenci; then plugins="Flow  "; fi
+		plugins="${plugins}Watch"
+		if selected cenci-sandbox; then plugins="$plugins  Sandbox"; fi
+		printf '  %sPlugins%s  %s\n' "$DIM" "$RESET" "$plugins"
+	fi
+}
+
+draw_review() {
+	local i marker color hint prefix note emphasis selected_count=0
+	if [ "$ANSI" -eq 1 ]; then printf '\033[H\033[J'; fi
+	if [ "$spacious" -eq 1 ]; then printf '\n'; fi
+	install_heading Install review
+	for note in ${fixed[@]+"${fixed[@]}"}; do
+		printf '  %s•%s %s\n' "$BLUE" "$RESET" "$note"
+	done
+	for ((i=0; i<count; i++)); do
+		if [ "${choice_state[i]}" = yes ]; then selected_count=$((selected_count + 1)); fi
+	done
+	if [ "$count" -gt 0 ]; then
+		if [ "$spacious" -eq 1 ]; then printf '\n'; fi
+		printf '  %sOptions%s  %s%d selected%s\n' "$BOLD" "$RESET" "$DIM" "$selected_count" "$RESET"
+		if [ "$spacious" -eq 1 ]; then printf '\n'; fi
+	fi
+	for ((i=0; i<count; i++)); do
+		marker='[ ]' color="$DIM" prefix="  " emphasis=""
+		if [ "${choice_state[i]}" = yes ]; then marker='[x]' color="$GREEN"; fi
+		if [ "$ANSI" -eq 0 ]; then
+			printf -v prefix '%2d' "$((i+1))"
+		elif [ "$i" -eq "$focus" ]; then
+			prefix="${BLUE}${BOLD} ›${RESET}"
+			emphasis="$BOLD"
+		fi
+		hint="${choice_hint[i]}"
+		printf ' %s %s%s%s ' "$prefix" "$color" "$marker" "$RESET"
+		if [ "$narrow" -eq 0 ]; then
+			printf '%s%-28s%s %s%s%s\n' "$emphasis" "${choice_label[i]}" "$RESET" "$DIM" "$hint" "$RESET"
+		else
+			printf '%s%s%s\n' "$emphasis" "${choice_label[i]}" "$RESET"
+		fi
+	done
+	if [ "$spacious" -eq 1 ]; then printf '\n'; fi
+	if [ "$count" -gt 0 ]; then
+		if [ "$ANSI" -eq 0 ]; then
+			printf '  Type a number to toggle. '
+		else
+			if [ "$narrow" -eq 1 ]; then printf '  %s%s%s\n' "$DIM" "${choice_hint[focus]}" "$RESET"; fi
+			printf '  %s↑↓%s Move   %sSpace%s Toggle' "$BOLD" "$RESET" "$BOLD" "$RESET"
+			if [ "$TERM_COLUMNS" -lt 56 ]; then printf '\n  '; else printf '   '; fi
+		fi
+	else
+		printf '  '
+	fi
+	printf '%s%sEnter%s Install   %sq%s Cancel ' "$BLUE" "$BOLD" "$RESET" "$BOLD" "$RESET"
+}
+
+leave_review() {
+	if [ "$ANSI" -eq 1 ]; then printf '\033[?25h\033[?1049l'; else printf '\n'; fi
+}
+
+cancel_review() {
+	leave_review
+	trap - EXIT HUP INT TERM TSTP WINCH
+	say "  Cancelled. No changes made."
+	exit 130
+}
+
+# Size the review immediately before drawing it. If the window becomes
+# too small, leave the alternate screen and keep all current selections.
+review_layout() {
+	local rows=$((count + 5)) note
+	terminal_size
+	narrow=0 spacious=1
+	for note in ${fixed[@]+"${fixed[@]}"}; do
+		rows=$((rows + 1 + (${#note} + 3) / TERM_COLUMNS))
+	done
+	if [ "$TERM_COLUMNS" -lt 68 ]; then narrow=1; rows=$((rows + 1)); fi
+	if [ "$TERM_COLUMNS" -lt 56 ]; then rows=$((rows + 1)); fi
+	rows=$((rows + (${#RESOLVED_REF} + 23) / TERM_COLUMNS))
+	if [ "$TERM_COLUMNS" -lt 40 ] || [ "$TERM_ROWS" -lt "$rows" ]; then
+		if [ "$fullscreen" -eq 1 ]; then leave_review; fi
+		trap - WINCH
+		ANSI=0 narrow=0
+		return
+	fi
+	if [ "$TERM_ROWS" -lt "$((rows + 4))" ]; then spacious=0; fi
+	if [ "$fullscreen" -eq 0 ]; then
+		printf '\033[?1049h\033[?25l'
+		fullscreen=1
+	fi
+}
+
+# Read only the controlling terminal, including after a piped bootstrap.
+# Bash read restores the tty between keys. No stty raw mode or background
+# process to recover if the terminal disappears during the review.
+review_install() {
+	local -a choice_id choice_state choice_label choice_hint fixed
+	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=0 started
+	local ANSI="$ANSI"
+	setup_choices
+	clear_progress
+	trap leave_review EXIT
+	trap cancel_review HUP INT TERM TSTP
+	if [ "$ANSI" -eq 1 ]; then
+		resized=1
+		trap 'resized=1' WINCH
+	fi
+	while :; do
+		if [ "$resized" -eq 1 ]; then resized=0; review_layout; fi
+		draw_review
+		if [ "$ANSI" -eq 1 ]; then
+			# Some Bash versions defer WINCH until read returns. Wake once
+			# a second without repainting while idle. Bash 3.2 returns 1 for
+			# both EOF and timeouts, so distinguish an immediate read failure.
+			while [ "$resized" -eq 0 ]; do
+				started=$SECONDS
+				IFS= read -rsn1 -t 1 key </dev/tty && break
+				if [ "$resized" -eq 0 ] && [ "$SECONDS" -eq "$started" ]; then cancel_review; fi
+			done
+			[ "$resized" -eq 0 ] || continue
+			if [ "$key" = $'\033' ]; then
+				IFS= read -rsn1 -t 1 part </dev/tty || cancel_review
+				[[ "$part" = '[' || "$part" = O ]] || cancel_review
+				IFS= read -rsn1 -t 1 part </dev/tty || cancel_review
+				case "$part" in A) key=k ;; B) key=j ;; *) continue ;; esac
+			fi
+		else
+			IFS= read -r key </dev/tty || cancel_review
+		fi
+		case "$key" in
+		"" | $'\r') break ;;
+		q | Q | $'\004') cancel_review ;;
+		esac
+		[ "$count" -gt 0 ] || continue
+		if [ "$ANSI" -eq 0 ]; then
+			[[ "$key" =~ ^[1-9][0-9]?$ ]] || continue
+			[ "$key" -le "$count" ] || continue
+			focus=$((key - 1))
+			key=' '
+		fi
+		case "$key" in
+		j | $'\t') focus=$(((focus + 1) % count)) ;;
+		k) focus=$(((focus + count - 1) % count)) ;;
+		' ')
+			if [ "${choice_state[focus]}" = yes ]; then choice_state[focus]=no; else choice_state[focus]=yes; fi
+			;;
+		esac
+	done
+	leave_review
+	trap - EXIT HUP INT TERM TSTP WINCH
+	apply_choices
+}
+
 # ------------------------------------------------------------ install steps ----
 
 # step_claude_declared_marketplace — reconcile a marketplace that Claude's
@@ -1516,7 +1825,7 @@ step_claude_declared_marketplace() {
 	local label="${CLAUDE_DECLARED_REF:-the default branch}" state
 	if marketplace_registered; then
 		if claude plugin marketplace update "$MARKETPLACE_NAME" >/dev/null 2>&1; then
-			ok "Claude: marketplace '$MARKETPLACE_NAME' refreshed at its extraKnownMarketplaces source (${label})"
+			detail_ok "Claude: marketplace '$MARKETPLACE_NAME' refreshed at its extraKnownMarketplaces source (${label})"
 			CLAUDE_MARKETPLACE_READY=1
 		else
 			fail "Claude: could not refresh marketplace '$MARKETPLACE_NAME'. Run manually:
@@ -1529,7 +1838,7 @@ step_claude_declared_marketplace() {
 			fail "Claude: could not query registered marketplaces"
 			INSTALL_FAILED=1
 		elif claude plugin marketplace add "$source" >/dev/null 2>&1; then
-			ok "Claude: registered ${source} (from its extraKnownMarketplaces entry)"
+			detail_ok "Claude: registered ${source} (from its extraKnownMarketplaces entry)"
 			CLAUDE_MARKETPLACE_READY=1
 		else
 			fail "Claude: could not register the marketplace from its extraKnownMarketplaces entry in ${CLAUDE_DECLARED_FILE}. Run manually:
@@ -1568,7 +1877,7 @@ step_marketplace() {
 		# succeeded before re-adding; don't proceed optimistically.
 		if claude plugin marketplace remove "$MARKETPLACE_NAME" >/dev/null 2>&1; then
 			if claude plugin marketplace add "${MARKETPLACE_REPO}@${RESOLVED_REF}" >/dev/null 2>&1; then
-				ok "Claude: marketplace '$MARKETPLACE_NAME' repointed to $RESOLVED_REF"
+				detail_ok "Claude: marketplace '$MARKETPLACE_NAME' repointed to $RESOLVED_REF"
 				CLAUDE_MARKETPLACE_READY=1
 			else
 				fail "Claude: removed marketplace '$MARKETPLACE_NAME' but could not re-register it at $RESOLVED_REF. Run manually:
@@ -1587,7 +1896,7 @@ step_marketplace() {
 			fail "Claude: could not query registered marketplaces"
 			INSTALL_FAILED=1
 		elif claude plugin marketplace add "${MARKETPLACE_REPO}@${RESOLVED_REF}" >/dev/null 2>&1; then
-			ok "Claude: registered ${MARKETPLACE_REPO}@${RESOLVED_REF}"
+			detail_ok "Claude: registered ${MARKETPLACE_REPO}@${RESOLVED_REF}"
 			CLAUDE_MARKETPLACE_READY=1
 		else
 			fail "Claude: could not register the marketplace. Run manually:
@@ -1612,7 +1921,7 @@ step_marketplace() {
 		# Same remove+re-add contract as Claude above (#625, Q4).
 		if codex plugin marketplace remove "$MARKETPLACE_NAME" >/dev/null 2>&1; then
 			if codex plugin marketplace add "$MARKETPLACE_REPO" --ref "$RESOLVED_REF" >/dev/null 2>&1; then
-				ok "Codex: marketplace '$MARKETPLACE_NAME' repointed to $RESOLVED_REF"
+				detail_ok "Codex: marketplace '$MARKETPLACE_NAME' repointed to $RESOLVED_REF"
 				CODEX_MARKETPLACE_READY=1
 			else
 				fail "Codex: removed marketplace '$MARKETPLACE_NAME' but could not re-register it at $RESOLVED_REF. Run manually:
@@ -1631,7 +1940,7 @@ step_marketplace() {
 			fail "Codex: could not query registered marketplaces"
 			INSTALL_FAILED=1
 		elif codex plugin marketplace add "$MARKETPLACE_REPO" --ref "$RESOLVED_REF" >/dev/null 2>&1; then
-			ok "Codex: registered $MARKETPLACE_REPO --ref $RESOLVED_REF"
+			detail_ok "Codex: registered $MARKETPLACE_REPO --ref $RESOLVED_REF"
 			CODEX_MARKETPLACE_READY=1
 		else
 			fail "Codex marketplace registration failed. Run manually: codex plugin marketplace add $MARKETPLACE_REPO --ref $RESOLVED_REF"
@@ -1641,7 +1950,8 @@ step_marketplace() {
 }
 
 step_reconcile_plugins() {
-	local p old state
+	local p old state row=0
+	local -a claude_results codex_results
 	step "Reconciling plugins"
 	# No ref argument needed here: step_marketplace already pinned the
 	# marketplace registration to RESOLVED_REF, so `plugin install`/`plugin
@@ -1650,10 +1960,11 @@ step_reconcile_plugins() {
 	# this step (#625) — the pin flows through the marketplace, not per-plugin.
 	if [ "$CLAUDE_MARKETPLACE_READY" -eq 1 ]; then
 		for p in $SELECTED; do
+			if [ "$TUI" -eq 1 ]; then step "Claude Code · $(plugin_label "$p")"; fi
 			if plugin_installed "$p"; then
 				old="$(installed_plugin_version claude "$p")"
 				if plugin_cmd update "$p"; then
-					ok_updated "Claude" "$p" "$old" "$(installed_plugin_version claude "$p")"
+					plugin_result "Claude" "$p" updated "$old" "$(installed_plugin_version claude "$p")"
 				else
 					fail "Claude: $p failed to update. Run manually: claude plugin update $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -1665,21 +1976,24 @@ step_reconcile_plugins() {
 					INSTALL_FAILED=1
 					break
 				elif plugin_cmd install "$p"; then
-					ok "Claude: $p installed"
+					plugin_result "Claude" "$p" installed
 				else
 					fail "Claude: $p failed to install. Run manually: claude plugin install $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
 				fi
 			fi
+			row=$((row + 1))
 		done
 	fi
 
 	if [ "$CODEX_MARKETPLACE_READY" -eq 1 ]; then
+		row=0
 		for p in $SELECTED; do
+			if [ "$TUI" -eq 1 ]; then step "Codex · $(plugin_label "$p")"; fi
 			if codex_plugin_installed "$p"; then
 				old="$(installed_plugin_version codex "$p")"
 				if codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					ok_updated "Codex" "$p" "$old" "$(installed_plugin_version codex "$p")"
+					plugin_result "Codex" "$p" updated "$old" "$(installed_plugin_version codex "$p")"
 				else
 					fail "Codex: $p failed to update. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -1691,27 +2005,44 @@ step_reconcile_plugins() {
 					INSTALL_FAILED=1
 					break
 				elif codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					ok "Codex: $p installed"
+					plugin_result "Codex" "$p" installed
 				else
 					fail "Codex: $p failed to install. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
 				fi
 			fi
+			row=$((row + 1))
 		done
 	fi
+	prune_selected_to_installed
 }
 
-# Post-install steps must only run for plugins that actually got installed —
-# the marketplace checkout contains the whole repo, so path lookups alone
-# would succeed even for plugins the user skipped.
+# Take one final inventory per client. Verify every cell before displaying
+# the table, and gate setup on plugins at least one client actually lists.
 prune_selected_to_installed() {
-	local kept="" p
+	local kept="" p i=0 active claude_list="" codex_list=""
+	if [ "$HAS_CLAUDE" -eq 1 ]; then claude_list="$(claude plugin list 2>/dev/null)" || claude_list=""; fi
+	if [ "$HAS_CODEX" -eq 1 ]; then codex_list="$(codex plugin list 2>/dev/null)" || codex_list=""; fi
 	for p in $SELECTED; do
-		if { [ "$HAS_CLAUDE" -eq 1 ] && plugin_installed "$p"; } ||
-			{ [ "$HAS_CODEX" -eq 1 ] && codex_plugin_installed "$p"; }; then
-			kept="$kept $p"
+		active=0
+		if claude_lists_plugin "$p" "$claude_list"; then
+			active=1
+		elif [ -n "${claude_results[i]:-}" ]; then
+			claude_results[i]="unconfirmed"
+			fail "Claude Code could not confirm $p. Check claude plugin list."
+			INSTALL_FAILED=1
 		fi
+		if codex_lists_plugin "$p" "$codex_list"; then
+			active=1
+		elif [ -n "${codex_results[i]:-}" ]; then
+			codex_results[i]="unconfirmed"
+			fail "Codex could not confirm $p. Check codex plugin list."
+			INSTALL_FAILED=1
+		fi
+		if [ "$active" -eq 1 ]; then kept="$kept $p"; fi
+		i=$((i + 1))
 	done
+	if [ "$TUI" -eq 1 ]; then plugin_table; fi
 	SELECTED="${kept# }"
 }
 
@@ -1731,7 +2062,7 @@ link_launcher() {
 		fail "could not link $name at $dest"
 		return 1
 	fi
-	ok "linked $name → ~/.local/bin/$name"
+	detail_ok "linked $name → ~/.local/bin/$name"
 }
 
 step_cli_setup() {
@@ -1746,6 +2077,12 @@ step_cli_setup() {
 	if ! link_launcher cenci-installer "$cli"; then
 		INSTALL_FAILED=1
 	fi
+
+	case ":$PATH:" in
+	*":$HOME/.local/bin:"*) ;;
+	*) warn "$HOME/.local/bin is not on your PATH — add it to your shell profile:
+      export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
+	esac
 }
 
 step_sandbox_setup() {
@@ -1769,12 +2106,6 @@ step_sandbox_setup() {
 		warn "cenci-sand is deprecated — repointed the stale ~/.local/bin/cenci-sand link at cenci (it now prints a migration map); use 'cn' / 'cenci open' instead"
 	fi
 
-	case ":$PATH:" in
-	*":$HOME/.local/bin:"*) ;;
-	*) warn "$HOME/.local/bin is not on your PATH — add it to your shell profile:
-      export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-	esac
-
 	local runtime
 	if ! runtime=$(container_runtime); then
 		if [ "$OS" = macos ]; then
@@ -1787,28 +2118,22 @@ step_sandbox_setup() {
 	fi
 
 	if [ "$BUILD_IMAGE" = no ]; then
-		say "  ${DIM}skipping image build — run 'cenci sandbox build' when ready${RESET}"
+		if [ "$TUI" -eq 0 ]; then say "  ${DIM}skipping image build — run 'cenci sandbox build' when ready${RESET}"; fi
 		return 0
 	fi
 
-	# The build runs through the cenci binary (it resolves the image assets
-	# from the installed cenci-sandbox plugin). Provision it from the plugin
-	# cache if the first agent session hasn't bootstrapped it yet. Resolved
-	# here — before the BUILD_IMAGE=ask branch below — so that branch can
-	# consult `sandbox build --check` and skip the prompt entirely when the
-	# image is already current (#519). A resolution failure here is not
-	# fatal: the ask branch below falls back to always asking, and the
-	# post-prompt binary check further down still reports it clearly.
+	# Check the newly installed assets, never the pre-update version. A
+	# selected install builds only if needed. Updates leave expensive builds
+	# to --build and otherwise give a single hint if freshness is uncertain.
 	local cenci_bin
 	cenci_bin="$(current_cenci_binary || true)"
-
-	if [ "$BUILD_IMAGE" = ask ]; then
+	if [ "$BUILD_IMAGE" != yes ]; then
 		if [ -n "$cenci_bin" ] && "$cenci_bin" sandbox build --check >/dev/null 2>&1; then
-			say "  ${DIM}sandbox image already up to date — skipping${RESET}"
+			if [ "$TUI" -eq 0 ]; then say "  sandbox image already up to date — skipping"; fi
 			return 0
 		fi
-		if ! ask_yn "Build the sandbox container image now with $runtime? (takes a few minutes)" y; then
-			say "  ${DIM}skipped — run 'cenci sandbox build' when ready${RESET}"
+		if [ "$MODE" = update ]; then
+			say "  ${DIM}Image may be stale. Run cenci sandbox build.${RESET}"
 			return 0
 		fi
 	fi
@@ -1824,6 +2149,22 @@ step_sandbox_setup() {
 		fail "image build failed — fix the error above and re-run: cenci sandbox build"
 		INSTALL_FAILED=1
 	fi
+}
+
+# Preserve child diagnostics as they arrive. Avoid announcing a successful
+# refresh when the child actually found no running containers or volumes.
+run_refresh() {
+	local line
+	step "$1"
+	shift
+	if [ "$TUI" -eq 0 ]; then
+		"$@"
+		return
+	fi
+	"$@" 2>&1 | while IFS= read -r line || [ -n "$line" ]; do
+		say "  $line"
+	done
+	return "${PIPESTATUS[0]}"
 }
 
 # step_sandbox_refresh_plugins refreshes plugins in every currently running
@@ -1849,9 +2190,8 @@ step_sandbox_refresh_plugins() {
 		return 0
 	fi
 
-	step "Refreshing plugins in running sandbox containers"
-	if "$cenci_bin" sandbox update-plugins --all; then
-		ok "refreshed plugins in running sandbox containers"
+	if run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all; then
+		detail_ok "refreshed plugins in running sandbox containers"
 	else
 		warn "'$cenci_bin sandbox update-plugins --all' did not succeed — refresh running sandboxes manually with: cenci sandbox update-plugins --all"
 	fi
@@ -1877,9 +2217,8 @@ step_sandbox_update_agents() {
 		return 0
 	fi
 
-	step "Refreshing shared agent CLI volumes"
-	if "$cenci_bin" sandbox update-agent --all; then
-		ok "refreshed shared agent CLI volumes"
+	if run_refresh "Refreshing shared agent CLI volumes" "$cenci_bin" sandbox update-agent --all; then
+		detail_ok "refreshed shared agent CLI volumes"
 	else
 		warn "'$cenci_bin sandbox update-agent --all' did not succeed — refresh the shared agent CLI volumes manually with: cenci sandbox update-agent --all"
 	fi
@@ -2050,7 +2389,7 @@ restart_cenci_daemon() {
 		return 1
 	fi
 	if out="$("$bin" daemon restart 2>&1 >/dev/null)"; then
-		ok "restarted cenci with the selected binary"
+		if [ "$TUI" -eq 1 ]; then ok "Daemon restarted"; else ok "restarted cenci with the selected binary"; fi
 		return 0
 	else
 		rc=$?
@@ -2144,130 +2483,48 @@ step_cenci_watch_setup() {
 			warn "could not provision the cenci binary yet — the first agent session bootstraps it"
 			say "  ${DIM}this can happen offline, or before release assets or the plugin cache are populated; log: \${TMPDIR:-/tmp}/cenci-bootstrap.log${RESET}"
 		fi
-	else
+	elif [ "$TUI" -eq 0 ]; then
 		ok "the cenci binary is provisioned — the daemon self-manages from here"
 		say "  ${DIM}first session may take a moment before status appears; log: \${TMPDIR:-/tmp}/cenci-bootstrap.log${RESET}"
 	fi
 
-	if [ "$OS" != macos ]; then
-		if [ -n "$cache_bin" ]; then
-			setup_cenci_linux_path "$cache_bin"
-		fi
-		setup_cenci_login_service "$cache_bin"
-		setup_cenci_linux_widgets
-		if [ "$MODE" = update ] && ! restart_cenci_daemon "$cache_bin"; then
+	# Cached binaries skip bootstrap, so refresh the user link here too.
+	# Neither the login service nor a system-wide link should point at a
+	# foreign file when the user link could not be created.
+	if [ -n "$cache_bin" ]; then
+		if link_launcher cenci "$cache_bin"; then
+			setup_desktop_path
+			setup_cenci_login_service "$cache_bin"
+		else
 			INSTALL_FAILED=1
 		fi
-		post_setup_cenci_checks "$cache_bin"
-		return 0
 	fi
-	# A cached binary skips bootstrap, so macOS must refresh the launcher too.
-	if [ -n "$cache_bin" ] && ! link_launcher cenci "$cache_bin"; then
-		INSTALL_FAILED=1
-	fi
-	setup_cenci_login_service "$cache_bin"
 	if [ "$MODE" = update ] && ! restart_cenci_daemon "$cache_bin"; then
 		INSTALL_FAILED=1
 	fi
 	post_setup_cenci_checks "$cache_bin"
+	setup_cenci_widgets
+}
 
-	# macOS menu bar (SwiftBar) — optional, and the fiddliest manual step, so
-	# offer to wire it up here. Delegate to the widget's self-contained
-	# install.sh, which sets SwiftBar's Plugin Folder, symlinks the plugin, and
-	# reloads SwiftBar. Re-runs on update so widget changes take effect.
-	local script
-	if ! script=$(find_plugin_path "watch/plugin/macos/install.sh"); then
-		return 0
-	fi
-	if [ ! -d /Applications/SwiftBar.app ]; then
-		say "  ${DIM}optional: menu bar status via SwiftBar — brew install swiftbar, then re-run this script${RESET}"
-		return 0
-	fi
-	if ! ask_yn "SwiftBar detected — install the cenci menu bar widget and reload it?" y; then
-		say "  ${DIM}skipped — see watch/plugin/macos/README.md to wire it manually${RESET}"
-		return 0
-	fi
-	chmod +x "$script" 2>/dev/null || true
-	if bash "$script"; then
-		ok "menu bar widget installed and reloaded"
+# Some Linux compositors don't inherit ~/.local/bin. Only the interactive
+# Linux review offers this link, and sudo always needs explicit consent.
+setup_desktop_path() {
+	local user_link="$HOME/.local/bin/cenci"
+	[ "$GUI_LINK" = yes ] || return 0
+	clear_progress
+	if [ -e /usr/local/bin/cenci ] || [ -L /usr/local/bin/cenci ]; then
+		warn "/usr/local/bin/cenci already exists — left untouched"
+	elif sudo ln -s "$user_link" /usr/local/bin/cenci; then
+		ok "linked /usr/local/bin/cenci → ~/.local/bin/cenci"
 	else
-		warn "SwiftBar widget setup failed — see watch/plugin/macos/README.md"
-		INSTALL_FAILED=1
+		warn "could not create the GUI link — run: sudo ln -s \"$user_link\" /usr/local/bin/cenci"
 	fi
 }
 
-# OpenCode setup is paused on both install and update. Retain detection and
-# doctor/uninstall support for existing installations, but never prompt, link
-# skills, or seed host config. Re-enablement is #1222 and must register the
-# cenci-watch plugin through a host-only, .plugin-only function, and must never
-# call seed_opencode_config (the container-only permission seeder; #1018).
-step_opencode_setup() {
-	[ "$HAS_OPENCODE" -eq 1 ] || return 0
-	warn "OpenCode is temporarily disabled; skipping integration setup"
-}
-
-# setup_cenci_linux_path makes bar widgets (DMS, noctalia, waybar) able to
-# resolve a bare `cenci`. The binary lives in the version-pinned plugin
-# cache (~/.claude/plugins/cache/.../cenci-watch/<version>/bin), which is on no
-# login PATH — so a widget spawned by the compositor can't find it and hides
-# itself. We keep a stable link on the user's writable PATH and, for GUI bars
-# that don't inherit ~/.local/bin, offer a one-time /usr/local/bin link.
-setup_cenci_linux_path() {
-	local cache_bin="$1" user_link="$HOME/.local/bin/cenci"
-
-	# Ensure the bootstrap-maintained user link exists now. The plugin bootstrap
-	# re-points it on version bumps, so pinning the current cache path is fine;
-	# if the binary isn't cached yet, the first agent session creates the link.
-	if [ -n "$cache_bin" ]; then
-		if ! link_launcher cenci "$cache_bin"; then
-			INSTALL_FAILED=1
-		fi
-	else
-		fail "cenci binary not available after plugin bootstrap"
-		INSTALL_FAILED=1
-	fi
-
-	case ":$PATH:" in
-	*":$HOME/.local/bin:"*) ;;
-	*) warn "$HOME/.local/bin is not on your PATH — add it to your shell profile:
-      export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
-	esac
-
-	# GUI/compositor bars inherit the login PATH, which usually lacks
-	# ~/.local/bin but always includes /usr/local/bin. A root link there, chained
-	# through the bootstrap-maintained ~/.local/bin link, lets them resolve
-	# cenci and survives version bumps with no re-run.
-	if [ -L /usr/local/bin/cenci ] &&
-		[ "$(readlink /usr/local/bin/cenci 2>/dev/null)" = "$user_link" ]; then
-		ok "/usr/local/bin/cenci already links to ~/.local/bin/cenci (GUI bars can resolve it)"
-		return 0
-	fi
-	if [ -e /usr/local/bin/cenci ] && [ ! -L /usr/local/bin/cenci ]; then
-		warn "/usr/local/bin/cenci exists and is not a symlink — left untouched; remove it manually or configure the widget's cenci path"
-		return 0
-	fi
-
-	local manual="sudo ln -sf \"$user_link\" /usr/local/bin/cenci"
-	if [ "$INTERACTIVE" -eq 1 ] &&
-		ask_yn "Link cenci into /usr/local/bin so GUI bar widgets (DMS, noctalia) can find it? (one-time sudo)" y; then
-		if sudo ln -sf "$user_link" /usr/local/bin/cenci; then
-			ok "linked /usr/local/bin/cenci → ~/.local/bin/cenci"
-		else
-			warn "could not create the /usr/local/bin link — run it yourself:
-      $manual"
-		fi
-	else
-		say "  ${DIM}skipped the GUI-bar PATH link. If a bar widget stays hidden, run:${RESET}"
-		say "      $manual"
-		say "  ${DIM}or point the widget at the binary directly (cenciPath for DMS/noctalia, CENCI_BIN for SwiftBar).${RESET}"
-	fi
-}
-
-# de_detected <de> — true if the desktop bar for <de> is present. Mirrors the
-# self-detection each widget's install.sh does, so we only prompt for bars that
-# are actually installed (keeps CI, where none are present, non-interactive).
+# Mirror the desktop detection in each widget's own install script.
 de_detected() {
 	case "$1" in
+	macos) [ "$OS" = macos ] && [ -d /Applications/SwiftBar.app ] ;;
 	gnome) have gnome-shell || have gnome-extensions ;;
 	plasma) have plasmashell ;;
 	dms) have dms || [ -d "$HOME/.config/DankMaterialShell" ] ;;
@@ -2278,6 +2535,7 @@ de_detected() {
 
 de_label() {
 	case "$1" in
+	macos) printf 'SwiftBar' ;;
 	gnome) printf 'GNOME Shell' ;;
 	plasma) printf 'KDE Plasma' ;;
 	dms) printf 'DankMaterialShell' ;;
@@ -2285,50 +2543,100 @@ de_label() {
 	esac
 }
 
-# setup_cenci_linux_widgets detects each present GUI bar and delegates to
-# that widget's self-contained install.sh, which (re)installs and reloads it.
-# Runs on both install and update — re-running is what refreshes the widget and
-# reloads the bar, so widget changes become visible after `cenci update`.
-# Restarting a running panel is disruptive, so each bar is gated behind its own
-# prompt (default yes).
-setup_cenci_linux_widgets() {
+# GNOME copies the extension. Other bars link to a marketplace or cache asset.
+GNOME_UUID="cenci@matteobortolazzo.github.io"
+widget_destination() {
+	local folder
+	case "$1" in
+	gnome) printf '%s' "$HOME/.local/share/gnome-shell/extensions/$GNOME_UUID" ;;
+	plasma) printf '%s' "$HOME/.local/share/plasma/plasmoids/com.github.matteobortolazzo.cenci" ;;
+	dms) printf '%s' "$HOME/.config/DankMaterialShell/plugins/cenci" ;;
+	noctalia) printf '%s' "$HOME/.config/noctalia/plugins/cenci" ;;
+	macos)
+		folder="${SWIFTBAR_PLUGIN_DIR:-}"
+		if [ -z "$folder" ]; then folder="$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null)" || folder=""; fi
+		printf '%s' "${folder:-$HOME/SwiftBarPlugins}/cenci.5s.sh"
+		;;
+	*) return 1 ;;
+	esac
+}
+
+widget_installed() {
+	local dest target rel="$1" client prefix version
+	dest="$(widget_destination "$1")" || return 1
+	if [ "$1" = gnome ]; then
+		[ -d "$dest" ] && [ ! -L "$dest" ] && [ -f "$dest/metadata.json" ] && [ ! -L "$dest/metadata.json" ] &&
+			jq -e --arg uuid "$GNOME_UUID" '.uuid == $uuid' "$dest/metadata.json" >/dev/null 2>&1
+		return
+	fi
+	if [ "$1" = macos ]; then rel="macos/cenci.5s.sh"; fi
+	[ -L "$dest" ] || return 1
+	target="$(readlink "$dest")" || return 1
+	for client in claude codex; do
+		[ "$target" != "$HOME/.$client/plugins/marketplaces/$MARKETPLACE_NAME/watch/plugin/$rel" ] || return 0
+		prefix="$HOME/.$client/plugins/cache/$MARKETPLACE_NAME/cenci-watch/"
+		version="${target#"$prefix"}"
+		version="${version%%/*}"
+		if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$target" = "$prefix$version/$rel" ]; then return 0; fi
+	done
+	return 1
+}
+
+want_widget() {
+	local dest
+	if [ "$MODE" = install ] && [ "$TUI" -eq 1 ]; then
+		[[ " $WIDGETS " == *" $1 "* ]] || return 1
+	elif [ "$MODE" = update ] || [ "$ASSUME_YES" -ne 1 ]; then
+		widget_installed "$1"
+		return
+	fi
+	# Even an explicit install must never repoint a foreign symlink or
+	# clear a directory that doesn't contain the cenci GNOME extension.
+	dest="$(widget_destination "$1")" || return 1
+	if { [ -e "$dest" ] || [ -L "$dest" ]; } && ! widget_installed "$1"; then
+		warn "$(de_label "$1") widget: $dest is not cenci-managed — left untouched"
+		return 1
+	fi
+	return 0
+}
+
+setup_cenci_widgets() {
 	local de label script
-	for de in gnome plasma dms noctalia; do
+	for de in $DESKTOPS; do
 		de_detected "$de" || continue
+		want_widget "$de" || continue
 		label="$(de_label "$de")"
-		if ! ask_yn "$label detected — install the Cenci Watch widget and reload it?" y; then
-			say "  ${DIM}skipped the $label widget — see watch/plugin/$de/README.md to wire it manually${RESET}"
-			continue
-		fi
 		if ! script=$(find_plugin_path "watch/plugin/$de/install.sh"); then
 			warn "could not find watch/plugin/$de/install.sh in the marketplace checkout — re-run after refreshing the marketplace"
 			INSTALL_FAILED=1
 			continue
 		fi
-		chmod +x "$script" 2>/dev/null || true
-		if bash "$script"; then
-			ok "$label widget installed and reloaded"
-		else
-			warn "$label widget setup failed — see watch/plugin/$de/README.md"
-			INSTALL_FAILED=1
+		clear_progress
+		# Keep diagnostics (stderr) on updates without repeating symlink
+		# paths and first-install instructions every time.
+		if [ "$MODE" = update ] && [ "$TUI" -eq 1 ]; then
+			if bash "$script" >/dev/null; then
+				ok "$label widget updated"
+				continue
+			fi
+		elif bash "$script"; then
+			ok "$label widget installed"
+			continue
 		fi
+		warn "$label widget setup failed — see watch/plugin/$de/README.md"
+		INSTALL_FAILED=1
 	done
 
 	# waybar has no bundled widget — its config is hand-managed. Point at the
 	# docs and the live-reload signal; write nothing.
-	if have waybar; then
+	if [ "$MODE" = install ] && [ "$OS" = linux ] && have waybar; then
 		say "  ${DIM}waybar detected — add the Cenci Watch module from watch/README.md (Waybar section),${RESET}"
 		say "  ${DIM}then reload waybar to apply: pkill -SIGUSR2 waybar${RESET}"
 	fi
 }
 
-# teardown_cenci_linux_widgets is setup_cenci_linux_widgets' uninstall-side
-# sibling: detects each present GUI bar and delegates to that widget's
-# self-contained uninstall.sh, which removes the widget and reloads the bar.
-# Runs under run_uninstall's single confirmation gate (#457), so — unlike
-# install — there is no per-widget prompt (confirmed Q1). A missing/undetected
-# bar is a silent no-op; only a genuine removal failure warns, so one bar's
-# failure never aborts the rest of the purge.
+# Each detected Linux bar has its own uninstaller. The single uninstall
+# confirmation covers all of them. One failure doesn't block the others.
 teardown_cenci_linux_widgets() {
 	local de label script
 	for de in gnome plasma dms noctalia; do
@@ -2362,21 +2670,37 @@ teardown_cenci_linux_widgets() {
 # (https://github.com/matteobortolazzo/lazyboards) — a separate project
 # co-developed with cenci that dispatches the workflow from a kanban board via
 # `cenci run`, labels, and the watch daemon (see docs/orchestration.md).
-# The installer can install and update it, but never by default: install is
-# opt-in (prompt or --lazyboards), update only refreshes an existing install.
-
-lazyboards_managed_binary() {
-	[ -x "$HOME/.local/bin/lazyboards" ] && [ ! -L "$HOME/.local/bin/lazyboards" ] || return 1
-	printf '%s\n' "$HOME/.local/bin/lazyboards"
+# New installs are opt-in. Keep externally installed copies (including
+# `go install`) separate from the release binary that cenci can refresh.
+check_legacy_board_config() {
+	local file="${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml"
+	if [ -f "$file" ] && grep -q 'git fetch origin {pr_branch}' "$file" 2>/dev/null; then
+		warn "legacy ~/.config/lazyboards/config.yml: Checkout PR action uses the vulnerable git fetch/git switch pattern — update to gh pr checkout {pr_number}"
+	fi
 }
 
-lazyboards_path_binary() {
-	have lazyboards || return 1
-	command -v lazyboards
+# GOBIN can itself be ~/.local/bin. A downloaded module has a checksum on
+# its own "mod" record in the embedded Go build info. Release builds from
+# a checkout can have checksums on "dep" lines. Read only the former,
+# without running an unknown executable or requiring Go to remain installed.
+lazyboards_go_install() {
+	LC_ALL=C grep -aEq $'^mod\tgithub[.]com/'"$LAZYBOARDS_REPO"$'\tv[^\t]+\th1:' "$1" 2>/dev/null
 }
 
-lazyboards_binary() {
-	lazyboards_managed_binary || lazyboards_path_binary
+detect_lazyboards() {
+	BOARD_SOURCE=absent
+	BOARD_BIN="$HOME/.local/bin/lazyboards"
+	if [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ] && [ ! -L "$BOARD_BIN" ]; then
+		if lazyboards_go_install "$BOARD_BIN"; then
+			BOARD_SOURCE=external
+		elif [ "$?" -eq 1 ]; then
+			BOARD_SOURCE=cenci
+		else
+			BOARD_SOURCE=external # An unreadable binary is never safe to replace.
+		fi
+	elif BOARD_BIN="$(type -P lazyboards)" && [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ]; then
+		BOARD_SOURCE=external
+	fi
 }
 
 # lazyboards_latest_version resolves the newest release by following the
@@ -2389,7 +2713,7 @@ lazyboards_latest_version() {
 	url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${LAZYBOARDS_REPO}/releases/latest" 2>/dev/null)" || return 1
 	ver="${url##*/}"
 	ver="${ver#v}"
-	printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || return 1
+	[[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
 	printf '%s\n' "$ver"
 }
 
@@ -2469,6 +2793,7 @@ verify_installer_asset() {
 # running an unverified or stale local installer.
 exec_pinned_installer() {
 	local tag="$1" release_base tmp bundle_tmp
+	if [ "$TUI" -eq 1 ]; then step "Downloading and verifying the installer"; fi
 	release_base="https://github.com/${MARKETPLACE_REPO}/releases/download/${tag}"
 
 	# pin_die <message> — reports a failure of this download-verify sequence:
@@ -2515,6 +2840,7 @@ exec_pinned_installer() {
 	fi
 	verify_installer_asset "$tmp" "$bundle_tmp"
 	rm -f "$bundle_tmp"
+	clear_progress
 	CENCI_REF="$tag" exec bash "$tmp" ${CENCI_ORIG_ARGS[@]+"${CENCI_ORIG_ARGS[@]}"}
 }
 
@@ -2596,9 +2922,8 @@ ref_available() {
 # (`lazyboards --version` prints "lazyboards <version>", where a go-install
 # build may carry a leading v).
 lazyboards_installed_version() {
-	local bin
-	bin="$(lazyboards_managed_binary)" || return 1
-	run_bounded 5 "$bin" --version 2>/dev/null | sed -n '1s/^lazyboards v\{0,1\}//p'
+	[ "$BOARD_SOURCE" = cenci ] || return 1
+	run_bounded 5 "$BOARD_BIN" --version 2>/dev/null | sed -n '1s/^lazyboards v\{0,1\}//p'
 }
 
 # install_lazyboards_binary <version> — download the GoReleaser archive for
@@ -2686,55 +3011,32 @@ install_lazyboards_binary() {
 }
 
 verify_lazyboards_resolution() {
-	local managed resolved
-	managed="$(lazyboards_managed_binary)" || return 1
-	resolved="$(lazyboards_path_binary || true)"
+	local managed="$HOME/.local/bin/lazyboards" resolved
+	resolved="$(type -P lazyboards || true)"
 	if [ -z "$resolved" ]; then
 		fail "lazyboards installed at $managed, but ~/.local/bin is not on PATH"
 		return 1
 	fi
-	if [ "$resolved" != "$managed" ]; then
+	if ! [ "$resolved" -ef "$managed" ]; then
 		fail "$resolved shadows the managed lazyboards at $managed — remove the older copy or put ~/.local/bin first on PATH"
 		return 1
 	fi
-	ok "lazyboards command resolves to the managed binary"
+	detail_ok "lazyboards command resolves to the managed binary"
 }
 
 step_lazyboards_setup() {
-	local installed_ver latest_ver path_bin="" managed_present=0
-	# An explicit skip applies in every mode, including updates of an existing
-	# binary. Flags must override auto-detection rather than merely suppressing
-	# a first-time install.
-	if [ "$LAZYBOARDS" = no ] && [ "$LAZYBOARDS_EXPLICIT" -eq 1 ]; then
+	local installed_ver latest_ver
+	[ "$LAZYBOARDS" != no ] || return 0
+	# Even an explicit request is satisfied by a working external command.
+	# Installing a second copy would create a permanent PATH conflict.
+	if [ "$BOARD_SOURCE" = external ]; then
+		if [ "$MODE" = update ]; then ok "lazyboards · managed externally"; fi
 		return 0
 	fi
+	[ "$BOARD_SOURCE" = cenci ] || [ "$LAZYBOARDS" = yes ] || return 0
+
+	step "Setting up lazyboards"
 	installed_ver="$(lazyboards_installed_version || true)"
-	path_bin="$(lazyboards_path_binary || true)"
-	if lazyboards_managed_binary >/dev/null 2>&1; then
-		managed_present=1
-	fi
-
-	# An unmanaged lazyboards found only on PATH (never installed by this
-	# installer) must never be silently adopted or shadowed by a fresh managed
-	# install — that's exactly what run_doctor already tells the user to
-	# reconcile by hand. Only an explicit --lazyboards proceeds past this
-	# point; every other mode (ask, or auto no from --yes) just surfaces the
-	# same reconcile hint doctor gives.
-	if [ "$managed_present" -eq 0 ] && [ -n "$path_bin" ] && [ "$LAZYBOARDS" != yes ]; then
-		warn "unmanaged lazyboards found at $path_bin — reconcile it with: cenci update --lazyboards"
-		return 0
-	fi
-
-	if [ "$managed_present" -eq 0 ] && [ -z "$path_bin" ] && [ "$LAZYBOARDS" = no ]; then
-		return 0
-	elif [ "$managed_present" -eq 0 ] && [ -z "$path_bin" ] && [ "$LAZYBOARDS" = ask ]; then
-		if ! ask_yn "Install lazyboards (optional separate project — kanban board that dispatches the cenci workflow)?" y; then
-			say "  ${DIM}skipped — install later with: cenci-installer --lazyboards${RESET}"
-			return 0
-		fi
-	fi
-
-	step "Setting up lazyboards (board orchestration)"
 	if ! latest_ver="$(lazyboards_latest_version)"; then
 		fail "could not resolve the latest lazyboards release — see https://github.com/${LAZYBOARDS_REPO}/releases"
 		INSTALL_FAILED=1
@@ -2746,6 +3048,8 @@ step_lazyboards_setup() {
 		INSTALL_FAILED=1
 		return 0
 	fi
+	BOARD_SOURCE=cenci
+	BOARD_BIN="$HOME/.local/bin/lazyboards"
 	if ! verify_lazyboards_resolution; then
 		INSTALL_FAILED=1
 	fi
@@ -2754,9 +3058,7 @@ step_lazyboards_setup() {
 # step_tmux_defaults_setup installs or refreshes the managed tmux defaults
 # copy. It writes only an absent file or its own unmodified managed copy — a
 # modified, unmanaged or symlinked file is always kept, even with an explicit
-# --tmux-defaults. TMUX_DEFAULTS is ask|yes|no: only the flags set yes/no, so
-# "no" always means an explicit skip, and an unanswerable prompt (--yes, no
-# tty) resolves to its default, install.
+# --tmux-defaults. Without a review or flag, install creates a missing copy.
 step_tmux_defaults_setup() {
 	selected cenci-watch || return 0
 	local dest state asset current
@@ -2789,13 +3091,6 @@ step_tmux_defaults_setup() {
 		;;
 	esac
 
-	if [ "$state" = absent ] && [ "$TMUX_DEFAULTS" = ask ]; then
-		if ! ask_yn "Install cenci's tmux defaults (dedicated \"cenci\" tmux server; your own tmux config is never touched)?" y; then
-			say "  ${DIM}skipped — install later with: cenci-installer tmux-defaults${RESET}"
-			return 0
-		fi
-	fi
-
 	step "Setting up tmux defaults"
 	# A resolved path that is not a regular, non-empty file (a directory, a
 	# truncated or zero-byte asset) is as unusable as an unresolved one.
@@ -2812,7 +3107,7 @@ step_tmux_defaults_setup() {
 	if [ "$state" = managed ]; then
 		current="$(tmux_defaults_sha256 <"$asset")" || current=""
 		if [ -n "$current" ] && [ "$current" = "$(tmux_defaults_body_sha256 "$dest")" ]; then
-			ok "tmux defaults already up to date → $dest"
+			detail_ok "tmux defaults already up to date → $dest"
 			return 0
 		fi
 	fi
@@ -2820,7 +3115,9 @@ step_tmux_defaults_setup() {
 		INSTALL_FAILED=1
 		return 0
 	fi
-	if [ "$state" = managed ]; then
+	if [ "$TUI" -eq 1 ]; then
+		ok "tmux defaults ready for the next cenci server start"
+	elif [ "$state" = managed ]; then
 		ok "tmux defaults refreshed → $dest (applies the next time the cenci tmux server starts)"
 	else
 		ok "tmux defaults installed → $dest"
@@ -2839,7 +3136,32 @@ step_cenci_notes() {
 	say "  then, in each project you want to use it in, run ${BOLD}/cenci:configure${RESET} once inside Claude Code"
 }
 
+terminal_summary() {
+	local action=Install
+	if [ "$MODE" = update ]; then action=Update; fi
+	say ""
+	if [ "$INSTALL_FAILED" -ne 0 ] || [ -z "$SELECTED" ]; then
+		say "  ${RED}${BOLD}$action incomplete${RESET}"
+		say "  See the errors above. Run cenci doctor to check your setup."
+		return
+	fi
+	say "  ${GREEN}${BOLD}$action complete${RESET}"
+	if [ "$MODE" = update ]; then
+		say "  Restart agent sessions to load changes."
+	else
+		say "  Run ${BOLD}cenci doctor${RESET} to check your setup."
+		if selected cenci && [ "$HAS_CLAUDE" -eq 1 ]; then
+			say "  Run ${BOLD}/cenci:configure${RESET} in Claude Code to set up a project."
+		fi
+	fi
+	if [ "$HAS_CODEX" -eq 1 ]; then
+		say "  Review Codex hooks with ${BOLD}/hooks${RESET}."
+	fi
+	say ""
+}
+
 final_summary() {
+	if [ "$TUI" -eq 1 ]; then terminal_summary; return; fi
 	step "Done"
 	if [ "$INSTALL_FAILED" -eq 1 ]; then
 		say "  ${YELLOW}Some steps failed — see the ✗ lines above.${RESET}"
@@ -2874,7 +3196,7 @@ final_summary() {
 			say "    tmux -L cenci -f \"$(tmux_defaults_path)\" new-session -A -s cenci   # cenci's own tmux server with the shipped defaults"
 		fi
 	fi
-	if lazyboards_binary >/dev/null 2>&1; then
+	if [ "$BOARD_SOURCE" != absent ]; then
 		if have tmux; then
 			say "    tmux              # lazyboards dispatches into tmux windows — start it first"
 		fi
@@ -2915,8 +3237,8 @@ collect_uninstall_targets() {
 		say "  • $(tmux_defaults_path) (cenci-managed tmux defaults)"
 	fi
 	say "  • desktop bar widgets for any detected bar (GNOME/Plasma/DMS/noctalia/SwiftBar)"
-	if [ "$LAZYBOARDS" = yes ]; then
-		say "  • lazyboards and ${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml (--lazyboards)"
+	if [ "$LAZYBOARDS" = yes ] && [ "$BOARD_SOURCE" != external ]; then
+		say "  • cenci-managed lazyboards and ${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml (--lazyboards)"
 	fi
 }
 
@@ -3314,7 +3636,7 @@ unlink_launcher() {
 }
 
 # uninstall_links removes the three link_launcher-managed symlinks, plus the
-# optional /usr/local/bin/cenci link — mirroring setup_cenci_linux_path's
+# optional /usr/local/bin/cenci link — mirroring setup_desktop_path's
 # guard in reverse: only touched when it's a symlink resolving to the user
 # link, sudo only for that case, never forced otherwise.
 uninstall_links() {
@@ -3481,6 +3803,7 @@ uninstall_tmux_defaults() {
 # binary and its config untouched.
 uninstall_lazyboards() {
 	local do_remove=0
+	[ "$BOARD_SOURCE" != external ] || return 0
 	if [ "$LAZYBOARDS" = yes ]; then
 		do_remove=1
 	elif [ "$LAZYBOARDS" = ask ] && [ "$INTERACTIVE" -eq 1 ]; then
@@ -3491,7 +3814,10 @@ uninstall_lazyboards() {
 	[ "$do_remove" -eq 1 ] || return 0
 
 	local bin cfg
-	if bin="$(lazyboards_managed_binary 2>/dev/null)"; then
+	detect_lazyboards
+	[ "$BOARD_SOURCE" != external ] || return 0
+	if [ "$BOARD_SOURCE" = cenci ]; then
+		bin="$BOARD_BIN"
 		if rm -f "$bin"; then
 			ok "removed $bin"
 		else
@@ -3508,7 +3834,7 @@ uninstall_lazyboards() {
 	fi
 }
 
-# print_manual_path_note mirrors check_stale_tmux_vars/setup_cenci_linux_path's
+# print_manual_path_note mirrors check_stale_tmux_vars/step_cli_setup's
 # read-only philosophy: cenci never edits shell rc files, so if a PATH export
 # was added during install, print the line to remove by hand instead.
 print_manual_path_note() {
@@ -3595,7 +3921,7 @@ uninstall_widget_cleanup() {
 }
 
 # uninstall_opencode_cleanup removes only what a legacy installer registered
-# (step_opencode_setup is now a paused stub): the portable skill symlinks (via
+# during the integration period: the portable skill symlinks (via
 # install-skills.sh remove, which only unlinks its own PORTABLE_SKILLS
 # symlinks pointing at the plugin's own source — a user's own skills or a
 # foreign symlink at the same name are left untouched) and the cenci-watch
@@ -3643,20 +3969,6 @@ uninstall_opencode_cleanup() {
 	elif [ -f "$opencode_json" ]; then
 		warn "jq not found — remove the cenci plugin entry from $opencode_json manually"
 	fi
-}
-
-# have_controlling_tty probes whether /dev/tty is actually openable, not just
-# whether its permission bits look readable/writable. `[ -r/-w /dev/tty ]`
-# (INTERACTIVE, above) can misreport true when the device node exists with
-# permissive bits but no controlling terminal is attached (e.g. a detached
-# CI/agent sandbox) — opening it there fails with ENXIO regardless of those
-# bits. The destructive uninstall confirmation gate needs that stronger
-# signal so it doesn't silently fall through ask_yn's own failed-read path
-# and print the wrong abort message.
-have_controlling_tty() {
-	exec 3<>/dev/tty 2>/dev/null || return 1
-	exec 3<&-
-	return 0
 }
 
 # run_uninstall is the uninstall MODE dispatcher: collect + print targets,
@@ -3776,8 +4088,7 @@ install_host_ccline() {
 step_host_setup() {
 	local settings rules tmp command
 	settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
-	if [ "$HAS_CLAUDE" -eq 1 ] && { [ "$HOST_CCLINE" = yes ] ||
-		{ [ "$HOST_CCLINE" = ask ] && [ "$MODE" = install ] && ask_yn "Set up ccline for host Claude Code (preserve an existing status line)?" n; }; }; then
+	if [ "$HAS_CLAUDE" -eq 1 ] && [ "$HOST_CCLINE" = yes ]; then
 		step "Host Claude status line"
 		# Existing status lines belong to the user, including existing ccline.
 		if [ -f "$settings" ] && jq -e 'has("statusLine")' "$settings" >/dev/null 2>&1; then
@@ -3788,14 +4099,20 @@ step_host_setup() {
 				fail "could not install host ccline"; INSTALL_FAILED=1
 			else
 				# @sh handles spaces and quotes in home/PATH entries.
-				command="$(jq -nr --arg bin "$HOST_CCLINE_BIN" '$bin | @sh')" || return 1
-				# shellcheck disable=SC2016 # jq variable, not a shell expansion
-				host_settings_update "$settings" '.statusLine = {type:"command",command:$value,padding:0}' "$command" || INSTALL_FAILED=1
+				# shellcheck disable=SC2016 # jq variables
+				if ! command="$(jq -nr --arg bin "$HOST_CCLINE_BIN" '$bin | @sh')" || [ -z "$command" ]; then
+					fail "could not prepare the host ccline command"
+					INSTALL_FAILED=1
+				elif host_settings_update "$settings" '.statusLine = {type:"command",command:$value,padding:0}' "$command"; then
+					ok "Claude status line configured"
+				else
+					fail "could not configure the Claude status line in $settings"
+					INSTALL_FAILED=1
+				fi
 			fi
 		fi
 	fi
-	if [ "$HOST_PERMISSIONS" = yes ] || { [ "$HOST_PERMISSIONS" = ask ] && [ "$MODE" = install ] &&
-		ask_yn "Allow all gh commands (including GitHub API writes) in host Claude Code and Codex without repeated command approvals?" n; }; then
+	if [ "$HOST_PERMISSIONS" = yes ]; then
 		step "Host GitHub command permissions"
 		if [ "$HAS_CLAUDE" -eq 1 ]; then
 			host_settings_update "$settings" '.permissions.allow = (((.permissions.allow // []) + ["Bash(gh:*)"]) | unique)' '' || INSTALL_FAILED=1
@@ -3823,10 +4140,10 @@ step_host_setup() {
 MODE=install
 BUILD_IMAGE=ask
 LAZYBOARDS=ask
-LAZYBOARDS_EXPLICIT=0
-# ask|yes|no — only --tmux-defaults / --no-tmux-defaults set yes/no (last flag
-# wins); an unanswerable prompt resolves to its default (install) inside
-# step_tmux_defaults_setup, so there is no global ask->yes resolution.
+BOARD_SOURCE=absent
+BOARD_BIN=""
+GUI_LINK=no
+WIDGETS=""
 TMUX_DEFAULTS=ask
 LOGIN_SERVICE=ask
 HOST_CCLINE=ask
@@ -3848,9 +4165,9 @@ usage() {
 cenci installer — one command for the whole package.
 
 Usage:
-  cenci-installer              interactive installer / repair
+  cenci-installer              review setup and install or repair
   cenci-installer --host-ccline --host-permissions  optional host setup
-  cenci-installer update       update installed plugins (+ optional rebuild)
+  cenci-installer update       refresh plugins and existing integrations without prompts
   cenci-installer doctor       check prerequisites, change nothing
   cenci-installer tmux-defaults  install only the managed tmux defaults
                                 (no network call from a file; no other step runs)
@@ -3875,15 +4192,24 @@ Initial install (one command):
 
 From a source checkout, ./install.sh accepts the same arguments.
 
+Terminal setup:
+  Move with ↑/↓ or j/k. Space toggles an option. Enter installs. q cancels.
+  On small or basic terminals, type a number to toggle it, then Enter to install.
+  New widgets, lazyboards and host permissions start unchecked.
+  Updates leave external lazyboards installs alone. Use --build to rebuild.
+
 Flags:
   --host-ccline / --no-host-ccline       set up / skip host Claude status line (default No)
   --host-permissions / --no-host-permissions
                                         allow all host gh commands, including API writes
                                         / skip command grants (default No)
-  --yes                                 accept defaults, never prompt
+  --yes                                 skip the review and use plain output
+                                         (install includes all detected widgets,
+                                         skips image build unless --build)
   --build / --no-build                  force / skip the sandbox image build
-  --lazyboards / --no-lazyboards        force / skip the optional lazyboards board install
-                                         (uninstall mode: --lazyboards also removes it)
+  --lazyboards / --no-lazyboards        ensure lazyboards is present / skip it
+                                         (uninstall removes the managed copy and
+                                         legacy config, preserves external installs)
   --tmux-defaults / --no-tmux-defaults  force / skip cenci's managed tmux defaults for its own
                                          "cenci" tmux server (never your default server or
                                          tmux config). Installed by default; update mode
@@ -3891,10 +4217,8 @@ Flags:
                                          uninstall mode keeps it with --no-tmux-defaults.
                                          For only this step, use the tmux-defaults mode
                                          (--no-tmux-defaults is a usage error there)
-  --no-login-service                    decline the install-mode offer to start the cenci
-                                         daemon at login (a systemd user unit or launchd
-                                         agent); without it, --yes and non-interactive
-                                         installs accept the offer
+  --no-login-service                    skip starting the daemon at login
+                                         (a systemd user unit or launchd agent)
   --ref <ref>                           marketplace + plugin content, and the installer
                                          itself, all come from this ref instead of the
                                          resolved latest release tag (e.g. --ref main,
@@ -3924,8 +4248,8 @@ while [ $# -gt 0 ]; do
 	--yes | -y) ASSUME_YES=1 ;;
 	--build) BUILD_IMAGE=yes ;;
 	--no-build) BUILD_IMAGE=no ;;
-	--lazyboards) LAZYBOARDS=yes; LAZYBOARDS_EXPLICIT=1 ;;
-	--no-lazyboards) LAZYBOARDS=no; LAZYBOARDS_EXPLICIT=1 ;;
+	--lazyboards) LAZYBOARDS=yes ;;
+	--no-lazyboards) LAZYBOARDS=no ;;
 	--tmux-defaults) TMUX_DEFAULTS=yes ;;
 	--no-tmux-defaults) TMUX_DEFAULTS=no; NO_TMUX_DEFAULTS_GIVEN=1 ;;
 	--no-login-service) LOGIN_SERVICE=no ;;
@@ -3976,6 +4300,21 @@ if [ "$MODE" = tmux-defaults ] && [ "$NO_TMUX_DEFAULTS_GIVEN" -eq 1 ]; then
 	usage_die "--no-tmux-defaults conflicts with tmux-defaults mode — the mode installs only the tmux defaults (see --help)"
 fi
 
+if [ "$ASSUME_YES" -eq 1 ]; then
+	BOLD='' DIM='' RED='' GREEN='' YELLOW='' BLUE='' RESET=''
+elif have_controlling_tty; then
+	INTERACTIVE=1
+	case "$MODE" in
+	install | update)
+		if [ -t 1 ]; then
+			TUI=1
+			terminal_size
+			step "Checking the cenci release"
+		fi
+		;;
+	esac
+fi
+
 # ------------------------------------------------ immutable release pin ----
 
 # Piped invocations (`curl -fsSL ... | bash`) have no on-disk script path:
@@ -4021,29 +4360,25 @@ if [ -z "$CENCI_REF" ] && [ ! -t 0 ] && { [ -z "$pin_self" ] || [ ! -f "$pin_sel
 	exec_pinned_installer "$pin_tag"
 fi
 
-# Non-interactive runs never start a minutes-long image build unless asked.
-if [ "$BUILD_IMAGE" = ask ] && { [ "$INTERACTIVE" -eq 0 ] || [ "$ASSUME_YES" -eq 1 ]; }; then
-	BUILD_IMAGE=no
-fi
-
-# lazyboards is optional orchestration — non-interactive runs never install it
-# unless explicitly asked with --lazyboards.
-if [ "$LAZYBOARDS" = ask ] && { [ "$INTERACTIVE" -eq 0 ] || [ "$ASSUME_YES" -eq 1 ]; }; then
-	LAZYBOARDS=no
-fi
+# Without a terminal, avoid long builds unless the caller asked for one.
+if [ "$BUILD_IMAGE" = ask ] && [ "$TUI" -eq 0 ]; then BUILD_IMAGE=no; fi
 
 detect_platform
 detect_clients
 
-say ""
-say "${BOLD}cenci installer${RESET} — $(platform_label)"
+if [ "$TUI" -eq 0 ]; then
+	say ""
+	say "${BOLD}cenci installer${RESET} — $(platform_label)"
+fi
 
 if [ "$MODE" = doctor ]; then
+	detect_lazyboards
 	run_doctor
 	exit $?
 fi
 
 if [ "$MODE" = uninstall ]; then
+	if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
 	run_uninstall
 	exit $?
 fi
@@ -4121,38 +4456,36 @@ if [ "$MODE" = update ] && [ -z "$CENCI_REF" ]; then
 	fi
 fi
 
-if [ "$MODE" = update ]; then
-	step_marketplace
-	step_reconcile_plugins
-	prune_selected_to_installed
-	step_cli_setup
-	step_host_setup
-	step_sandbox_setup
-	step_cenci_watch_setup
-	step_tmux_defaults_setup
-	step_opencode_setup
-	step_sandbox_refresh_plugins
-	step_sandbox_update_agents
-	step_lazyboards_setup
-	final_summary
-	exit $((INSTALL_FAILED))
-fi
-
-run_doctor || {
-	if ! ask_yn "Continue anyway?" n; then
-		exit 1
+if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
+if [ "$MODE" = install ]; then
+	if [ "$TUI" -eq 1 ]; then
+		step "Checking your setup"
+		check_install
+		review_install
+		say ""
+		install_heading Install
+		check_legacy_board_config
+	else
+		run_doctor || exit 1
 	fi
-}
+elif [ "$TUI" -eq 1 ]; then
+	say ""
+	install_heading Update
+fi
+if [ "$TUI" -eq 1 ]; then say ""; fi
+
 step_marketplace
 step_reconcile_plugins
-prune_selected_to_installed
 step_cli_setup
 step_host_setup
 step_sandbox_setup
 step_cenci_watch_setup
 step_tmux_defaults_setup
-step_opencode_setup
+if [ "$MODE" = update ]; then
+	step_sandbox_refresh_plugins
+	step_sandbox_update_agents
+fi
 step_lazyboards_setup
-step_cenci_notes
+if [ "$MODE" = install ] && [ "$TUI" -eq 0 ]; then step_cenci_notes; fi
 final_summary
 exit $((INSTALL_FAILED))

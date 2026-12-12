@@ -17,19 +17,20 @@ dms, and macOS widgets. No daemon or Go changes.
 
 ## Install
 
-The [one-command installer](../../README.md#installation) auto-detects GNOME
-Shell and wires this widget up for you (on both install and `cenci
-update`). To do it directly — from the marketplace checkout or a repo checkout:
+Select **GNOME Shell widget** in the [installer](../../README.md#installation).
+New widgets start unchecked. Widgets managed by cenci start checked.
+An install with `--yes` includes all detected widgets. `cenci update` refreshes
+only existing cenci widgets without requesting `sudo`.
+
+You can also run the widget installer directly.
 
 ```sh
 ~/.claude/plugins/marketplaces/cenci/watch/plugin/gnome/install.sh
 # from a repo checkout, inside watch/: ./plugin/gnome/install.sh
 ```
 
-It **copies** this widget into `~/.local/share/gnome-shell/extensions/<UUID>` (a
-copy, not a symlink, so the generated `gschemas.compiled` never dirties the git
-checkout), compiles the schema, and live-reloads the extension via the
-disable→enable toggle. It's idempotent — re-run after any `cenci` update.
+It copies the extension into `~/.local/share/gnome-shell/extensions/<UUID>`,
+compiles the schema there and reloads the extension by disabling and re-enabling it.
 A brand-new extension dir still needs one Shell reload (X11 <kbd>Alt</kbd>+<kbd>F2</kbd>,
 `r`) or relogin (Wayland) the first time, which the script tells you about.
 

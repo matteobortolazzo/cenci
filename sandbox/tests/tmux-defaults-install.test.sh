@@ -255,7 +255,7 @@ run_installer_pty() {
     printf -v args '%q ' "$@"
     cat >"${wrapper}" <<EOF
 #!/bin/sh
-exec env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}:${CASE_HOME}/.local/bin" \\
+exec env -i HOME="${CASE_HOME}" TERM=dumb PATH="${CASE_BIN}:${CASE_HOME}/.local/bin" \\
     bash "${ROOT}/install.sh" ${args} --no-host-ccline --no-host-permissions
 EOF
     chmod +x "${wrapper}"
@@ -342,19 +342,6 @@ assert_managed_current() {
     assert_same "${ASSET}" "${WORK}/body-compare" "installed body vs shipped asset"
 }
 
-# path_link_feed prints the (printf '%b') answer for install.sh's earlier Linux
-# GUI-bar PATH-link prompt — "n" so the run can never reach sudo — or nothing
-# when that prompt does not appear: off Linux, or when a real file (not a
-# symlink) already sits at /usr/local/bin/cenci, which the installer leaves
-# alone without asking.
-path_link_feed() {
-    [[ "$(uname -s)" == Linux ]] || return 0
-    if [[ -e /usr/local/bin/cenci && ! -L /usr/local/bin/cenci ]]; then
-        return 0
-    fi
-    printf '%s' 'n\n'
-}
-
 # keep_copy <file> <name> — snapshot a file's bytes for a later byte-for-byte check.
 keep_copy() { cp -P "$1" "${WORK}/snap-$2"; }
 
@@ -406,20 +393,17 @@ run_installer last-yes --yes --no-build --no-tmux-defaults --tmux-defaults
 expect_exit_ok
 assert_managed_current "${CASE_CONF}"
 
-echo "case: an interactive install shows the tmux-defaults prompt with default y; the default answer writes the copy (AC10)"
-pty_feed="$(path_link_feed)\n"
-run_installer_pty pty-default "${pty_feed}" --no-build --no-lazyboards
+echo "case: a basic terminal supports the tmux default without ANSI controls"
+run_installer_pty pty-default '\n' --no-build --no-lazyboards --no-login-service
 expect_exit_ok
-assert_contains "${CASE_OUTPUT}" 'Install cenci'"'"'s tmux defaults (dedicated "cenci" tmux server; your own tmux config is never touched)? [Y/n]'
+assert_contains "${CASE_OUTPUT}" 'tmux defaults'
+assert_not_contains "${CASE_OUTPUT}" $'\033'
 assert_managed_current "${CASE_CONF}"
 
-echo "case: an interactive install answering n writes no file (AC10)"
-pty_feed="$(path_link_feed)n\n"
-run_installer_pty pty-decline "${pty_feed}" --no-build --no-lazyboards
+echo "case: the numbered choice in a basic terminal skips tmux defaults"
+run_installer_pty pty-decline '1\n\n' --no-build --no-lazyboards --no-login-service
 expect_exit_ok
-assert_contains "${CASE_OUTPUT}" "your own tmux config is never touched)? [Y/n]"
-assert_contains "${CASE_OUTPUT}" "skipped — install later with: cenci-installer tmux-defaults"
-assert_not_contains "${CASE_OUTPUT}" "cenci-installer --tmux-defaults"
+assert_contains "${CASE_OUTPUT}" "tmux defaults"
 [[ ! -e "${CASE_CONF}" ]]
 assert_not_contains "${CASE_OUTPUT}" "tmux -L cenci"
 

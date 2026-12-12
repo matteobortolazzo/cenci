@@ -256,10 +256,8 @@ prepare_full_layout() {
     LAYOUT_CODEX_CHECKOUT="${home}/.codex/plugins/marketplaces/cenci"
 }
 
-# add_lazyboards <home> — pre-creates a managed lazyboards binary + config,
-# mirroring lazyboards_managed_binary's guard (a real, non-symlink executable
-# at ~/.local/bin/lazyboards) and a legacy ~/.config/lazyboards/config.yml
-# left behind by an older install.
+# add_lazyboards <home> — pre-creates a managed lazyboards binary and a
+# legacy ~/.config/lazyboards/config.yml left behind by an older install.
 add_lazyboards() {
     local home="$1"
     mkdir -p "${home}/.local/bin" "${home}/.config/lazyboards"
@@ -472,6 +470,21 @@ fi
 [[ -f "${LAYOUT_HOME}/.config/cenci/config.json" ]]
 [[ -d "${LAYOUT_SOCKET_DIR}" ]]
 
+echo "case: uninstall still accepts a terminal decline when stdout is redirected"
+prepare_full_layout decline-redirected
+wrapper="${WORK}/uninstall-redirected"
+cat >"${wrapper}" <<EOF
+#!/bin/sh
+exec env -i HOME="${LAYOUT_HOME}" PATH="${LAYOUT_BIN}" CALL_LOG="${LAYOUT_CALL_LOG}" \
+    bash "${ROOT}/install.sh" uninstall >"${WORK}/removal.log"
+EOF
+chmod +x "${wrapper}"
+declined=0
+printf 'n\n' | timeout 15 script -qec "${wrapper}" /dev/null >"${WORK}/prompt" 2>&1 || declined=$?
+[[ "${declined}" -eq 1 && -L "${LAYOUT_HOME}/.local/bin/cenci" && ! -s "${LAYOUT_CALL_LOG}" ]]
+assert_contains "${WORK}/prompt" 'Remove all of the above?'
+assert_contains "${WORK}/removal.log" 'Aborted'
+
 # --- case 5: lazyboards left untouched by default -----------------------------
 echo "case: lazyboards is left untouched by default (no --lazyboards, no interactive opt-in)"
 prepare_full_layout lazyboards-default
@@ -488,8 +501,24 @@ prepare_full_layout lazyboards-opt-in
 add_lazyboards "${LAYOUT_HOME}"
 run_uninstall -- --yes --lazyboards
 [[ "${UNINSTALL_EXIT}" -eq 0 ]]
+assert_contains "${UNINSTALL_OUTPUT}" "lazyboards and ${LAYOUT_HOME}/.config/lazyboards/config.yml"
 [[ ! -e "${LAYOUT_HOME}/.local/bin/lazyboards" ]]
 [[ ! -e "${LAYOUT_HOME}/.config/lazyboards/config.yml" ]]
+
+echo "case: --lazyboards leaves a Go install and its config out of the removal list and preserves both"
+prepare_full_layout lazyboards-go
+add_lazyboards "${LAYOUT_HOME}"
+go_board="${LAYOUT_HOME}/.local/bin/lazyboards"
+board_config="${LAYOUT_HOME}/.config/lazyboards/config.yml"
+printf '\000\npath\tgithub.com/matteobortolazzo/lazyboards\nmod\tgithub.com/matteobortolazzo/lazyboards\tv1.2.3\th1:example\n' >>"${go_board}"
+printf 'columns: [sentinel-user-config]\n' >"${board_config}"
+cp "${go_board}" "${WORK}/original-go-board"
+run_uninstall -- --yes --lazyboards
+[[ "${UNINSTALL_EXIT}" -eq 0 ]]
+assert_not_contains "${UNINSTALL_OUTPUT}" "lazyboards and ${board_config}"
+[[ -x "${go_board}" ]]
+cmp "${go_board}" "${WORK}/original-go-board"
+[[ "$(cat "${board_config}")" == "columns: [sentinel-user-config]" ]]
 
 # --- case 7: rc-file invariant -------------------------------------------------
 echo "case: uninstall never edits shell rc files, and prints a manual removal note naming the file and line"

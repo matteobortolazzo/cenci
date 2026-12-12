@@ -3482,12 +3482,11 @@ set -e
 assert_contains "${output}" "OpenCode plugin registered"
 assert_contains "${output}" "OpenCode skills not linked"
 
-echo "case: install and rerun leave OpenCode untouched during the pause"
+echo "case: install, rerun and update leave paused OpenCode untouched and quiet"
 name=opencode-idempotent
 run_case_opencode "${name}" claude 1.18.3
 [[ "${CASE_EXIT}" -eq 0 ]]
-assert_contains "${CASE_OUTPUT}" "OpenCode is temporarily disabled"
-assert_not_contains "${CASE_OUTPUT}" "Setting up OpenCode integration"
+assert_not_contains "${CASE_OUTPUT}" "OpenCode"
 [[ ! -e "${CASE_HOME}/.config/opencode" ]]
 
 # Existing user configuration and skills must also survive install/update unchanged.
@@ -3504,7 +3503,7 @@ env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}" CALLS_FILE="${CASE_CALLS}" \
 second_run_exit=$?
 set -e
 [[ "${second_run_exit}" -eq 0 ]]
-assert_contains "${second_output}" "OpenCode is temporarily disabled"
+assert_not_contains "${second_output}" "OpenCode"
 cmp "${WORK}/${name}/original-config" "${CASE_HOME}/.config/opencode/opencode.json"
 assert_contains "${CASE_HOME}/.config/opencode/skills/my-skill" "user skill"
 
@@ -3513,7 +3512,7 @@ env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}" CALLS_FILE="${CASE_CALLS}" \
     CLAUDE_MARKETPLACE_FILE="${WORK}/${name}/claude-marketplace" \
     CLAUDE_INSTALLED_FILE="${WORK}/${name}/claude-installed" \
     bash "${ROOT}/install.sh" update --yes --no-build >"${update_output}" 2>&1
-assert_contains "${update_output}" "OpenCode is temporarily disabled"
+assert_not_contains "${update_output}" "OpenCode"
 cmp "${WORK}/${name}/original-config" "${CASE_HOME}/.config/opencode/opencode.json"
 assert_contains "${CASE_HOME}/.config/opencode/skills/my-skill" "user skill"
 
@@ -3649,7 +3648,7 @@ env -i HOME="${home}" PATH="${bin}" CALLS_FILE="${calls}" \
 cache_fallback_install_exit=$?
 set -e
 [[ "${cache_fallback_install_exit}" -eq 0 ]]
-assert_contains "${output}" "OpenCode is temporarily disabled"
+assert_not_contains "${output}" "OpenCode"
 assert_contains "${home}/.config/opencode/opencode.json" "cenci-watch/1.0.0/opencode"
 
 doctor_output="${WORK}/${name}/doctor-output"
@@ -3674,7 +3673,7 @@ set -e
 [[ "${cache_fallback_uninstall_exit}" -eq 0 ]]
 assert_not_contains "${home}/.config/opencode/opencode.json" "cenci-watch/1.0.0/opencode"
 
-echo "case: a cenci-watch that never actually installs is pruned from SELECTED, so step_opencode_setup skips OpenCode plugin registration entirely instead of registering a deselected plugin's asset (#491 review fix — missing selected gate)"
+echo "case: a cenci-watch that never installs cannot register a deselected OpenCode plugin (#491)"
 name=opencode-cenci-watch-deselected
 case_dir="${WORK}/${name}" home="${WORK}/${name}/home"
 bin="${WORK}/${name}/bin" output="${WORK}/${name}/output" calls="${WORK}/${name}/calls"

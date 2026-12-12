@@ -68,17 +68,8 @@ printf 'pkill %s\n' "$*" >>"${WIDGET_CALLS}"
 exit 0
 EOF
     chmod +x "${bin}/docker" "${bin}/curl" "${bin}/sudo" "${bin}/pkill"
-    # cosign mock: doctor's cosign check is now `required` rather than
-    # `optional` (#700 — cosign is a hard prerequisite for cenci update's own
-    # release-verification bootstrap, not only the piped install path), so
-    # every install/update invocation in this suite needs cosign on PATH or
-    # doctor would hard-fail and (with --yes not overriding the default "n"
-    # on "Continue anyway?") abort before ever reaching widget wiring. This
-    # suite is about GUI bar-widget detect/install/reload, not #626's own
-    # cosign verification scenarios (installer-clients.test.sh covers those
-    # directly), so a bare pass-through is enough — install.sh always runs
-    # from $ROOT directly here (managed_checkout_dir never matches), never
-    # triggering the update-mode bootstrap that would actually exercise it.
+    # Preflight requires cosign. These fixtures run from files outside a
+    # managed checkout. installer-clients.test.sh covers signature checks.
     cat >"${bin}/cosign" <<'EOF'
 #!/bin/sh
 exit 0
@@ -145,6 +136,14 @@ prepare_checkout() {
     # through find_plugin_path, so the fake checkout must carry it.
     mkdir -p "${checkout}/watch/plugin/tmux"
     cp "${ROOT}/watch/plugin/tmux/tmux.conf" "${checkout}/watch/plugin/tmux/tmux.conf"
+}
+
+prepare_cache() {
+    local cache="$1/.claude/plugins/cache/cenci/cenci-watch/1.0.0"
+    mkdir -p "${cache}/bin" "${cache}/.claude-plugin"
+    printf '{"name":"cenci-watch","version":"1.0.0"}\n' >"${cache}/.claude-plugin/plugin.json"
+    printf '#!/bin/sh\nexit 0\n' >"${cache}/bin/cenci"
+    chmod +x "${cache}/bin/cenci"
 }
 
 run_install() {
@@ -223,11 +222,7 @@ echo "case: update re-runs each reload (widget changes become visible)"
 # `update` (unlike install) hard-fails when no cenci binary can be
 # provisioned, so give the fake HOME the version-pinned plugin cache an
 # installed system would have; its fake binary's `daemon restart` succeeds.
-CACHE_ROOT="${HOME_DIR}/.claude/plugins/cache/cenci/cenci-watch/1.0.0"
-mkdir -p "${CACHE_ROOT}/bin" "${CACHE_ROOT}/.claude-plugin"
-printf '{"name":"cenci-watch","version":"1.0.0"}\n' >"${CACHE_ROOT}/.claude-plugin/plugin.json"
-printf '#!/bin/sh\nexit 0\n' >"${CACHE_ROOT}/bin/cenci"
-chmod +x "${CACHE_ROOT}/bin/cenci"
+prepare_cache "${HOME_DIR}"
 UPCALLS="${CASE}/upcalls"; UPOUT="${CASE}/upout"; : >"${UPCALLS}"
 run_install "${HOME_DIR}" "${BIN}" "${UPCALLS}" "${UPOUT}" update --yes ||
     fail "update exited non-zero"
@@ -237,6 +232,75 @@ assert_log "${UPCALLS}" "kstart plasmashell"
 assert_log "${UPCALLS}" "systemctl --user restart dms"
 assert_log "${UPCALLS}" "qs -c noctalia-shell"
 echo "  ok: update reloaded every bar again"
+
+echo "case: update ignores a newly detected bar and a widget link owned by someone else"
+OTHER="${WORK}/other"
+mkdir -p "${OTHER}" "${HOME_DIR}/.config/noctalia/plugins"
+ln -sfn "${OTHER}" "${HOME_DIR}/.config/noctalia/plugins/cenci"
+unlink "${HOME_DIR}/.config/DankMaterialShell/plugins/cenci"
+: >"${UPCALLS}"
+run_install "${HOME_DIR}" "${BIN}" "${UPCALLS}" "${UPOUT}" update --yes ||
+    fail "update with mixed widget state failed"
+[[ ! -L "${HOME_DIR}/.config/DankMaterialShell/plugins/cenci" ]] || fail "update added DMS"
+[[ "$(readlink "${HOME_DIR}/.config/noctalia/plugins/cenci")" == "${OTHER}" ]] || fail "update replaced a foreign symlink"
+assert_no_log "${UPCALLS}" "restart dms"
+assert_no_log "${UPCALLS}" "qs -c noctalia-shell"
+assert_log "${UPCALLS}" "gnome-extensions enable"
+assert_log "${UPCALLS}" "kstart plasmashell"
+
+echo "case: only direct widget paths in a versioned plugin cache are managed"
+dms_dest="${HOME_DIR}/.config/DankMaterialShell/plugins/cenci"
+noctalia_dest="${HOME_DIR}/.config/noctalia/plugins/cenci"
+for extra in custom/ ''; do
+    dms_target="${HOME_DIR}/.claude/plugins/cache/cenci/cenci-watch/1.0.0/${extra}dms"
+    noctalia_target="${HOME_DIR}/.codex/plugins/cache/cenci/cenci-watch/1.0.0/${extra}noctalia"
+    mkdir -p "${dms_target}" "${noctalia_target}"
+    ln -sfn "${dms_target}" "${dms_dest}"
+    ln -sfn "${noctalia_target}" "${noctalia_dest}"
+    : >"${UPCALLS}"
+    run_install "${HOME_DIR}" "${BIN}" "${UPCALLS}" "${UPOUT}" update --yes ||
+        fail "update with cache-linked widgets failed"
+    if [[ -n "${extra}" ]]; then
+        [[ "$(readlink "${dms_dest}")" == "${dms_target}" ]] || fail "update replaced a nested DMS link"
+        [[ "$(readlink "${noctalia_dest}")" == "${noctalia_target}" ]] || fail "update replaced a nested noctalia link"
+        assert_no_log "${UPCALLS}" "restart dms"
+        assert_no_log "${UPCALLS}" "pkill -f noctalia-shell"
+    else
+        assert_log "${UPCALLS}" "restart dms"
+        assert_log "${UPCALLS}" "pkill -f noctalia-shell"
+    fi
+done
+
+for kind in symlink directory; do
+    echo "case: --yes install preserves a foreign GNOME ${kind}"
+    foreign="${WORK}/gnome-${kind}"
+    dest="${foreign}/home/.local/share/gnome-shell/extensions/${GNOME_UUID}"
+    mkdir -p "${dest%/*}" "${foreign}/bin"
+    link_tools "${foreign}/bin"
+    make_claude "${foreign}/bin"
+    prepare_checkout "${foreign}/home"
+    make_logging_stub "${foreign}/bin" gnome-extensions
+    if [[ "${kind}" == symlink ]]; then
+        # A local development checkout has a matching UUID, but must never
+        # be cleared and replaced by an installer-managed copy.
+        mkdir -p "${foreign}/project"
+        ln -s "${foreign}/project" "${dest}"
+        uuid="${GNOME_UUID}"
+    else
+        mkdir -p "${dest}"
+        uuid=unrelated
+    fi
+    printf '{"uuid":"%s"}\n' "${uuid}" >"${dest}/metadata.json"
+    printf 'user data\n' >"${dest}/sentinel"
+    : >"${foreign}/calls"
+    run_install "${foreign}/home" "${foreign}/bin" "${foreign}/calls" "${foreign}/out" --yes --no-build ||
+        fail "installer should warn and skip a foreign GNOME ${kind}"
+    [[ -f "${dest}/sentinel" ]] || fail "installer cleared a foreign GNOME ${kind}"
+    assert_out "${dest}/sentinel" "user data"
+    assert_out "${dest}/metadata.json" "${uuid}"
+    assert_out "${foreign}/out" "GNOME Shell widget: ${dest} is not cenci-managed"
+    assert_no_log "${foreign}/calls" "gnome-extensions enable"
+done
 
 # ---------------------------------------------------------------------------
 echo "case: only the detected bar is touched (no false-positive installs)"
@@ -262,6 +326,78 @@ assert_no_log "${C2}" "gnome-extensions"
 assert_no_log "${C2}" "systemctl --user restart dms"
 assert_no_log "${C2}" "qs -c noctalia-shell"
 echo "  ok: undetected bars neither installed nor reloaded"
+
+echo "case: only the widget selected in the review is installed, without sudo"
+review="${WORK}/review"
+mkdir -p "${review}/home" "${review}/bin"
+link_tools "${review}/bin"
+make_claude "${review}/bin"
+prepare_checkout "${review}/home"
+prepare_cache "${review}/home"
+for s in dms systemctl noctalia-shell qs sudo; do make_logging_stub "${review}/bin" "${s}"; done
+# Keep the GUI link option available even on hosts with a system cenci binary.
+# Only redirect its path, and keep sudo itself a recording stub.
+sed 's|/usr/local/bin/cenci|./system-bin/cenci|g' "${ROOT}/install.sh" >"${review}/installer.sh"
+mkdir -p "${review}/system-bin"
+cat >"${review}/start" <<EOF
+#!/bin/sh
+cd "${review}" || exit 1
+exec env -i HOME="${review}/home" PATH="${review}/bin" WIDGET_CALLS="${review}/calls" TERM=xterm \
+    bash "${review}/installer.sh" "\$@" --only cenci-watch --no-build --no-tmux-defaults --no-lazyboards --no-login-service --no-host-ccline --no-host-permissions
+EOF
+chmod +x "${review}/start"
+printf ' \n' | timeout 15 script -qec "${review}/start" /dev/null >"${review}/out" 2>&1 ||
+    fail "widget review failed"
+assert_out "${review}/out" 'DankMaterialShell'
+assert_out "${review}/out" 'noctalia'
+assert_no_log "${review}/out" 'GNOME Shell'
+assert_no_log "${review}/out" '\[Y/n\]'
+assert_log "${review}/calls" "systemctl --user restart dms"
+assert_no_log "${review}/calls" "sudo"
+[[ -L "${review}/home/.config/DankMaterialShell/plugins/cenci" ]] || fail "selected DMS missing"
+[[ ! -L "${review}/home/.config/noctalia/plugins/cenci" ]] || fail "unselected noctalia installed"
+
+echo "case: a terminal update refreshes the selected widget without input or sudo"
+: >"${review}/calls"
+timeout 15 script -qec "${review}/start update" /dev/null </dev/null >"${review}/out" 2>&1 ||
+    fail "terminal widget update failed"
+assert_log "${review}/calls" "systemctl --user restart dms"
+assert_no_log "${review}/calls" "pkill -f noctalia-shell"
+assert_no_log "${review}/calls" "sudo"
+assert_no_log "${review}/out" '\[Y/n\]'
+assert_out "${review}/out" 'DankMaterialShell widget'
+assert_no_log "${review}/out" 'Symlinked:\|Open Settings'
+
+# A quiet update keeps reload remedies, even on a successful child exit.
+mkdir -p "${review}/home/.config/noctalia/plugins"
+ln -s "${review}/home/.claude/plugins/marketplaces/cenci/watch/plugin/noctalia" \
+    "${review}/home/.config/noctalia/plugins/cenci"
+printf '#!/bin/sh\nexit 1\n' >"${review}/bin/pkill"
+timeout 15 script -qec "${review}/start update" /dev/null </dev/null >"${review}/out" 2>&1 ||
+    fail "terminal widget update with a stopped bar failed"
+assert_out "${review}/out" 'start it to load the widget'
+assert_no_log "${review}/out" 'Symlinked:\|Open Settings'
+
+echo "case: GUI link needs explicit consent and a successfully provisioned user link"
+user_link="${review}/home/.local/bin/cenci"
+[[ -L "${user_link}" && -x "${user_link}" ]] || fail "cached binary not linked"
+# With other options pinned, the last entry is the GUI link.
+unlink "${user_link}"
+: >"${review}/calls"
+printf 'k \n' | timeout 15 script -qec "${review}/start" /dev/null >"${review}/out" 2>&1 ||
+    fail "review with GUI link selected failed"
+[[ -L "${user_link}" && -x "${user_link}" ]] || fail "cached binary not relinked"
+assert_log "${review}/calls" "systemctl --user restart dms"
+assert_out "${review}/calls" "sudo ln -s ${user_link} ./system-bin/cenci"
+unlink "${user_link}"
+printf 'foreign user file\n' >"${user_link}"
+: >"${review}/calls"
+review_exit=0
+printf 'k \n' | timeout 15 script -qec "${review}/start" /dev/null >"${review}/out" 2>&1 || review_exit=$?
+[[ "${review_exit}" -eq 1 ]] || fail "foreign user file should prevent launcher setup"
+assert_out "${review}/out" "${user_link} exists and is not a symlink"
+assert_out "${user_link}" "foreign user file"
+assert_no_log "${review}/calls" "sudo"
 
 # ---------------------------------------------------------------------------
 echo "case: waybar prints guidance only (no widget files written)"
@@ -393,11 +529,7 @@ done
 # uninstall_stop_daemon/uninstall_plugins need a resolvable cenci binary — give
 # the fake HOME the version-pinned plugin cache an installed system would have,
 # the same way the `update` case above does.
-CACHE_ROOT8="${H8}/.claude/plugins/cache/cenci/cenci-watch/1.0.0"
-mkdir -p "${CACHE_ROOT8}/bin" "${CACHE_ROOT8}/.claude-plugin"
-printf '{"name":"cenci-watch","version":"1.0.0"}\n' >"${CACHE_ROOT8}/.claude-plugin/plugin.json"
-printf '#!/bin/sh\nexit 0\n' >"${CACHE_ROOT8}/bin/cenci"
-chmod +x "${CACHE_ROOT8}/bin/cenci"
+prepare_cache "${H8}"
 
 run_install "${H8}" "${B8}" "${C8}" "${O8}" --yes --no-build ||
     fail "install (round trip setup) exited non-zero"
@@ -452,6 +584,15 @@ run_widget_script "${ROOT}/watch/plugin/dms/install.sh" "${H9}" "${B9}" "${C9}" 
 assert_out "${E9}" "Could not restart the dms user service — reload it manually: systemctl --user restart dms"
 assert_no_log "${O9}" "Restarted the dms user service."
 echo "  ok: dms systemctl-restart failure warns on stderr, exits 0, and skips the success message"
+
+echo "case: the top-level installer preserves the reload warning without reporting a successful restart"
+unlink "${H9}/.config/DankMaterialShell/plugins/cenci"
+make_claude "${B9}"
+prepare_checkout "${H9}"
+run_install "${H9}" "${B9}" "${C9}" "${O9}" --yes --no-build ||
+    fail "installer should still succeed when DMS reload warns"
+assert_out "${O9}" "Could not restart the dms user service"
+assert_no_log "${O9}" "widget installed and reloaded"
 
 # ---------------------------------------------------------------------------
 echo "case: dms install warns instead of failing when the pkill fallback fails, and skips the success message (#471)"

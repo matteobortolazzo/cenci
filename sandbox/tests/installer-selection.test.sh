@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # install.sh argv contract: usage errors exit 2 (die() stays exit 1) and the
 # --only <list> plugin-selection flag (parsing, validation, mode restriction,
-# help text, piped re-exec forwarding). Host-runnable: mock PATH + fake HOME.
+# help text, piped re-exec forwarding) and the terminal setup review.
+# Host-runnable: mock PATH + fake HOME.
 #
 # The mocks below are trimmed copies of the ones in installer-clients.test.sh
 # (there is no shared mock library, see sandbox/docs/test-harness.md). Their
@@ -208,6 +209,7 @@ case "$*" in
     ;;
   "plugin install "*)
     p=${3%%@*}
+    [ "${TEST_NO_INSTALL:-}" != "$p" ] || exit 0
     [ -f "${CLAUDE_MARKETPLACE_FILE}" ] && cp "${CLAUDE_MARKETPLACE_FILE}" "${CLAUDE_INSTALLED_FILE}-${p}" || touch "${CLAUDE_INSTALLED_FILE}-${p}"
     exit 0
     ;;
@@ -604,5 +606,147 @@ assert_empty "${CASE_CALLS}"
 sed -n '1,60p' "${ROOT}/install.sh" >"${WORK}/header.txt"
 assert_contains "${WORK}/header.txt" "--only <list>"
 assert_has_line_matching "${WORK}/header.txt" "cenci-watch.*(mandatory|required)|(mandatory|required).*cenci-watch"
+
+# Keep stdin occupied by the verified installer path. Menu input must come
+# from the controlling terminal and must never be consumed by the bootstrap.
+run_review() {
+    local name="$1" keys="$2" args ccline=--no-host-ccline
+    shift 2
+    prepare_case "${name}" claude
+    ln -s "$(command -v stty)" "${CASE_BIN}/stty"
+    if [[ -n "${TEST_CCLINE:-}" ]]; then
+        ccline=""
+        printf '#!/bin/sh\nexit 0\n' >"${CASE_BIN}/ccline"
+        chmod +x "${CASE_BIN}/ccline"
+        if [[ "${TEST_CCLINE}" == broken ]]; then
+            mv "${CASE_BIN}/jq" "${CASE_BIN}/real-jq"
+            cat >"${CASE_BIN}/jq" <<'EOF'
+#!/bin/sh
+[ "$1" != -nr ] || exit 1
+exec real-jq "$@"
+EOF
+            chmod +x "${CASE_BIN}/jq"
+        fi
+    fi
+    : >"${CASE_ERR}"
+    printf -v args '%q ' "$@"
+    cat >"${CASE_DIR}/start" <<EOF
+#!/bin/sh
+stty cols 80 rows 24 || exit 1
+exec env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}:${CASE_HOME}/.local/bin" TERM=xterm-256color NO_COLOR=1 \
+    TEST_NO_INSTALL="${TEST_NO_INSTALL:-}" \
+    ROOT="${ROOT}" CALLS_FILE="${CASE_CALLS}" CURL_LOG="${CASE_CURL_LOG}" COSIGN_LOG="${CASE_DIR}/cosign-log" \
+    CLAUDE_MARKETPLACE_FILE="${CASE_DIR}/claude-marketplace" CLAUDE_INSTALLED_FILE="${CASE_DIR}/claude-installed" \
+    bash -s -- --only cenci-watch --no-lazyboards ${ccline} --no-login-service ${args} <"${ROOT}/install.sh"
+EOF
+    chmod +x "${CASE_DIR}/start"
+    set +e
+    printf '%b' "${keys}" | timeout 15 script -qec "${CASE_DIR}/start" /dev/null >"${CASE_OUTPUT}" 2>&1
+    CASE_EXIT=$?
+    set -e
+    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" 1
+    assert_not_contains "${CASE_OUTPUT}" "sentinel-secret-1004"
+    assert_not_contains "${CASE_CALLS}" "sentinel-secret-1004"
+}
+
+echo "case: cancelling the verified install leaves client, launchers and host settings alone"
+run_review cancel 'q\n' --host-permissions
+assert_exit 130
+assert_contains "${CASE_OUTPUT}" 'Cancelled'
+assert_not_contains "${CASE_CALLS}" 'marketplace add'
+assert_not_contains "${CASE_CALLS}" 'plugin install'
+[[ ! -e "${CASE_HOME}/.claude/settings.json" && ! -L "${CASE_HOME}/.local/bin/cenci" ]]
+
+echo "case: shrinking the terminal restores the cursor and keeps the selected options"
+run_review resize 'q\n' --no-build
+assert_exit 130
+timeout 20 python3 - "${CASE_DIR}/start" <<'PY'
+import fcntl, os, pty, re, select, struct, sys, termios
+
+pid, tty = pty.fork()
+if not pid:
+    os.execl(sys.argv[1], sys.argv[1])
+
+def through(needle):
+    seen = b""
+    while needle not in seen:
+        assert select.select([tty], [], [], 5)[0], (needle, seen[-500:])
+        seen += os.read(tty, 4096)
+    return seen
+
+try:
+    through(b"q Cancel")
+    os.write(tty, b" ")
+    assert b"0 selected" in through(b"q Cancel")
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 12, 42, 0, 0))
+    through(b"q Cancel")
+    os.write(tty, b"j")
+    compact = through(b"q Cancel")
+    assert b"API writes" in compact and b"Space" in compact and b"Enter" in compact
+    lines = re.sub(rb"\033\[[0-9;?]*[a-zA-Z]", b"", compact).decode().splitlines()
+    assert len(lines) <= 12 and max(map(len, lines)) <= 42, lines
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
+    small = through(b"Type a number")
+    assert b"\033[?25h" in small and b"\033[?1049l" in small and b"0 selected" in small
+    os.write(tty, b"1\n")
+    assert b"1 selected" in through(b"Type a number")
+    os.write(tty, b"q\n")
+    through(b"Cancelled")
+    assert os.waitpid(pid, 0)[1] == 130 << 8
+finally:
+    os.close(tty)
+PY
+assert_not_contains "${CASE_CALLS}" 'plugin install'
+
+echo "case: a successful command with no installed Watch plugin reports incomplete"
+TEST_NO_INSTALL=cenci-watch run_review unconfirmed '\n' --no-build
+assert_exit 1
+assert_contains "${CASE_OUTPUT}" 'cenci-watch'
+assert_contains "${CASE_OUTPUT}" 'Install incomplete'
+assert_not_contains "${CASE_OUTPUT}" 'Install complete'
+assert_not_contains "${CASE_OUTPUT}" 'Watch       installed'
+[[ ! -L "${CASE_HOME}/.local/bin/cenci" ]]
+
+echo "case: arrows and Space select one host grant, Enter applies the chosen subset"
+# With these flags only tmux defaults and host permissions are editable.
+run_review grants '\033[B \033[A \n' --no-build
+assert_exit 0
+assert_contains "${CASE_OUTPUT}" 'Space'
+assert_contains "${CASE_OUTPUT}" 'Enter'
+assert_contains "${CASE_OUTPUT}" 'API writes'
+assert_not_contains "${CASE_OUTPUT}" 'Build sandbox'
+assert_not_contains "${CASE_OUTPUT}" 'Required platform dependencies'
+assert_not_contains "${CASE_OUTPUT}" $'\033[1m'
+assert_not_contains "${CASE_OUTPUT}" '[y/N]'
+assert_installs_only "${CASE_CALLS}" cenci-watch
+[[ -L "${CASE_HOME}/.local/bin/cenci" && ! -e "${CASE_HOME}/.config/cenci/tmux.conf" ]]
+jq -e '.permissions.allow == ["Bash(gh:*)"]' "${CASE_HOME}/.claude/settings.json" >/dev/null
+
+echo "case: selecting the host status line uses the installed ccline without enabling gh"
+TEST_CCLINE=ready run_review ccline ' \n' --no-tmux-defaults
+assert_exit 0
+jq -e --arg bin "${CASE_BIN}/ccline" '.statusLine.command == ($bin | @sh) and .permissions == null' \
+    "${CASE_HOME}/.claude/settings.json" >/dev/null
+
+echo "case: status line setup failures do not produce a successful summary"
+TEST_CCLINE=broken run_review ccline-error ' \n' --no-tmux-defaults
+assert_exit 1
+assert_contains "${CASE_OUTPUT}" 'Install incomplete'
+assert_not_contains "${CASE_OUTPUT}" 'Install complete'
+[[ ! -e "${CASE_HOME}/.claude/settings.json" ]]
+
+echo "case: Enter alone never grants host permissions and preserves the tmux default"
+run_review defaults '\n' --no-build
+assert_exit 0
+assert_contains "${CASE_OUTPUT}" 'Install complete'
+assert_not_contains "${CASE_OUTPUT}" 'OpenCode'
+[[ ! -e "${CASE_HOME}/.claude/settings.json" && -s "${CASE_HOME}/.config/cenci/tmux.conf" ]]
+
+echo "case: --yes inside a terminal bypasses the picker, ANSI and privilege changes"
+run_review unattended '' --no-build --yes
+assert_exit 0
+assert_not_contains "${CASE_OUTPUT}" 'Space'
+assert_not_contains "${CASE_OUTPUT}" $'\033'
+[[ ! -e "${CASE_HOME}/.claude/settings.json" && -s "${CASE_HOME}/.config/cenci/tmux.conf" ]]
 
 echo "installer-selection.test.sh: all cases passed"

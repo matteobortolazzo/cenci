@@ -26,9 +26,10 @@ and Claude Code or Codex. Then run one command:
 curl -fsSL https://raw.githubusercontent.com/matteobortolazzo/cenci/main/install.sh | bash
 ```
 
-The script downloads and verifies the latest release installer, sets up all three
-cenci components for your detected clients, and installs `cenci` and `cn` in
-`~/.local/bin`. Add that directory to your `PATH` if the installer asks you to.
+The script verifies the latest release installer, then shows one setup screen for
+your detected clients. Use **↑/↓** to move, **Space** to toggle options and **Enter**
+to install. Press **q** to cancel before making changes. The installer puts
+`cenci` and `cn` in `~/.local/bin`. Make sure that directory is on your `PATH`.
 
 From a git repository:
 
@@ -44,8 +45,10 @@ Update with the same tool:
 cenci update
 ```
 
-If an older installation cannot update itself, rerun the install command above.
-Restart your agent session after updating to load refreshed plugins.
+Updates run without setup questions and show plugin versions by client. Use
+`cenci update --build` to rebuild the sandbox image too. Restart your agent
+session to load refreshed plugins. If an older installation cannot update itself,
+rerun the install command above.
 
 For the GitHub ticket-to-PR workflow, authenticate `gh`, launch Claude Code, and run
 `/cenci:configure`, then `/cenci:refine 42` and `/cenci:implement 42`.
