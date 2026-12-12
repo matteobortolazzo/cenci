@@ -88,26 +88,28 @@ CONFIGURE_VISUALCHECK_ROW_MARKER='| `ui:visual-check` | `FEF2C0` |'
 CODEX_ASSUMPTIONS_MARKER='Assumptions (auto-adopted)'
 CODEX_AUTOMERGE_GRANT_MARKER='automerge:ok'
 
-# Coverage for "### Automation is never persisted into the ticket body",
-# and (as of the refine evidence/sizing fix, PR 2 of 3) "### Size Estimate
-# IS persisted, right after ### Technical Notes": a single whole-list
-# POSITIVE pin, rather than a positional negative one. A positional
-# negative marker (asserting a specific two-name adjacency like "`###
-# Technical Notes`, `### Automation`, plus ...`" is absent) goes silently
-# vacuous the moment a legitimate new section is inserted into that same
-# slot — which is exactly what this PR did by inserting `### Size
-# Estimate` right after `### Technical Notes`. A future regression that
-# persists `### Automation` could then land on either side of `### Size
-# Estimate` (`` `### Size Estimate`, `### Automation`, plus ... `` or ``
-# `### Automation`, `### Size Estimate`, plus ... ``) and neither would
-# trip the old two-name marker. This marker instead pins the ENTIRE
-# ordered section list, from `### Updated Description` through `###
-# Design Direction` when present, as one exact substring — position-
-# independent: an insertion (`### Automation` or anything else) anywhere
-# within that span breaks the exact-substring match, so this is both the
-# positive "### Size Estimate is in the right place" pin and the
-# negative "### Automation is nowhere in the list" pin at once.
-FULL_BODY_SECTION_LIST_MARKER='`### Updated Description`, `### Acceptance Criteria`, `### Edge Cases`, `### PR Checks` (when present), `### Assumptions (auto-adopted)`, `### Decisions`, `### Technical Notes`, `### Size Estimate: <letter>` (with its `Bound:` and `Rationale:` lines), `### Sizing Evidence`, plus `### Design Direction` when present'
+# Coverage for the persisted body section list. Ticket #1705 inverted the
+# original "### Automation is never persisted into the ticket body" pin:
+# every body refine writes now carries one informational `### Automation`
+# section, placed right after `### Sizing Evidence` (the verdict and reason
+# are rendered by skills/refine/scripts/automation-section.sh, behavior-tested
+# in refine-automation-section.test.sh). Earlier (refine evidence/sizing fix,
+# PR 2 of 3) `### Size Estimate` was inserted right after `### Technical
+# Notes`, and (#1716) the optional `### PR Checks` right after `### Edge
+# Cases`. A single whole-list POSITIVE pin, rather than a positional negative
+# one, keeps all three facts honest: a positional two-name adjacency marker
+# goes silently vacuous the moment a legitimate section is inserted into that
+# same slot. This marker pins the ENTIRE ordered section list, from `###
+# Updated Description` through `### Design Direction` when present, as one
+# exact substring — position-independent: an insertion of anything anywhere
+# within that span breaks the exact-substring match, so it is the positive
+# "### PR Checks, ### Size Estimate and ### Automation are in the right
+# place" pin and the negative "nothing else sits in the list" pin at once.
+FULL_BODY_SECTION_LIST_MARKER='`### Updated Description`, `### Acceptance Criteria`, `### Edge Cases`, `### PR Checks` (when present), `### Assumptions (auto-adopted)`, `### Decisions`, `### Technical Notes`, `### Size Estimate: <letter>` (with its `Bound:` and `Rationale:` lines), `### Sizing Evidence`, `### Automation` (the section rendered at the Confirmation Gate, placed by `automation-section.sh insert`), plus `### Design Direction` when present'
+# The retired claims: the skill and the refiner used to say the section was
+# never written into the body.
+STALE_NEVER_INCLUDED_MARKER='`### Automation` is never included'
+STALE_REFINER_NEVER_WRITTEN_MARKER='This section is **not** written into the ticket body'
 
 # --- agents/refiner.md — question-policy inversion + new sections ----------
 
@@ -154,10 +156,14 @@ assert_file_contains "${REFINE_CODEX}" "${CODEX_ASSUMPTIONS_MARKER}" \
 assert_file_contains "${REFINE_CODEX}" "${CODEX_AUTOMERGE_GRANT_MARKER}" \
   "must mirror the automerge:ok grant wording in the apply-mode label edit"
 
-# --- skills/refine/SKILL.md — step 10 must never persist ### Automation ----
+# --- skills/refine/SKILL.md — step 10 persists ### Automation (#1705) ------
 
 assert_file_contains "${REFINE_SKILL}" "${FULL_BODY_SECTION_LIST_MARKER}" \
-  "step-10 body-file section list must preserve Size Estimate and Sizing Evidence after Technical Notes, with Automation nowhere in it"
+  "step-10 body-file section list must preserve Size Estimate and Sizing Evidence after Technical Notes, with ### Automation right after ### Sizing Evidence"
+assert_file_lacks "${REFINE_SKILL}" "${STALE_NEVER_INCLUDED_MARKER}" \
+  "must no longer claim ### Automation is never included in the body"
+assert_file_lacks "${REFINER_AGENT}" "${STALE_REFINER_NEVER_WRITTEN_MARKER}" \
+  "must no longer claim the ### Automation registry is not written into the ticket body"
 
 echo "refine-automerge-grant.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

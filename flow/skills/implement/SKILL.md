@@ -427,7 +427,8 @@ The detailed instructions for each phase live in `phases/`. Read only the file f
 Phase 9 uses `scripts/accepted-size-hold.sh` for a validated Size Acceptance
 and for pending PR-time acceptance rows (the second caller): revoke and
 verify the source issue's live automerge grant before PR creation and again before arming
-supervision, even when the final diff is S. Read and run it only on those paths as directed
+supervision, even when the final diff is S. It requires `--reason size-acceptance|pending-rows`
+and posts one revocation comment when it removes the grant. Read and run it only on those paths as directed
 by `phases/phase-9-pr.md`; a failed hold verification stops publication or arming.
 
 ### Cost Controls

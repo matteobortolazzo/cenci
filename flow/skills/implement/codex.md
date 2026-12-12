@@ -553,7 +553,7 @@ For a validated Size Acceptance, regardless of the measured size (even S), estab
 hold before every PR creation attempt:
 
 ```bash
-bash "${PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>"
+bash "${PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --reason size-acceptance
 ```
 
 Use the validated source implementation issue from the acceptance record and plan front
@@ -571,10 +571,14 @@ without a Size Acceptance and ticketless runs skip this narrow gate and retain t
 
 In ticket mode, run the same hold when `$RUN_DIR/acceptance-verdict.txt` reports `pending-pr=<k>` above zero,
 or the file is absent or unreadable, before every PR creation attempt and again before arming with
-`--pr "<pr>"`, with the same helper and the same `hold=verified` requirement; a non-zero exit stops
+`--pr "<pr>"`, with the same helper and the same `hold=verified` requirement, passing `--reason pending-rows`
+on both calls (the Size Acceptance calls pass `--reason size-acceptance`); a non-zero exit stops
 creation or arming and is reported as `automerge hold not verified`. A ticket without `automerge:ok`
 exits 0 with `grant=absent` and creation continues. Never restore the grant; a human who has verified
-the pending items re-grants it.
+the pending items re-grants it. When the helper removes the grant it posts one `cenci-automerge-revoked`
+ticket comment naming the trigger, only when this run removed the label and the re-fetch verified it gone;
+a repeated run or a ticket already without the grant posts nothing, and a failed post prints one stderr
+warning with `hold=verified` unchanged.
 
 Then commit, push, measure the final diff with
 `"${PLUGIN_ROOT}/skills/implement/scripts/pr-size.sh" "<abs-worktree-path>" origin/main --plan
@@ -616,7 +620,7 @@ before arming any accepted-size PR, recover its validated acceptance from the ar
 plan and repeat the live hold with the captured PR number:
 
 ```bash
-bash "${PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --pr "<pr>"
+bash "${PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --reason size-acceptance --pr "<pr>"
 ```
 
 Only exit 0 with `hold=verified` permits arming: this re-revokes and verifies the grant and

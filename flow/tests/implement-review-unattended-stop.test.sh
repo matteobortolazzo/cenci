@@ -273,7 +273,7 @@ assert_contains "${PHASE9_CONTENT}" 'PR prose and checkboxes are not a merge hol
 PHASE9_PR_SECTION="$(extract_section "${PHASE9_PR}" '## PR')"
 PHASE9_BABYSIT_SECTION="$(extract_section "${PHASE9_PR}" '## Babysit')"
 PR_HOLD_LINE="$(line_in "${PHASE9_PR_SECTION}" '**Pending-row hold — the same gate, a second trigger.**')"
-assert_contains "${PR_HOLD_LINE}" '`accepted-size-hold.sh "<owner>/<repo>" "<ticketId>"`' \
+assert_contains "${PR_HOLD_LINE}" '`accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows`' \
   "phase 9's PR section must run the hold script before creation"
 assert_contains "${PR_HOLD_LINE}" '`pending-pr=<k>` with `<k>` above zero, or the file is absent or unreadable' \
   "phase 9's PR hold trigger must be pending-pr above zero or an absent/unreadable verdict file"
@@ -288,7 +288,7 @@ assert_contains "${PR_HOLD_LINE}" '`hold=verified` with `grant=absent`' \
 assert_contains "${PR_HOLD_LINE}" 'Never restore `automerge:ok`' \
   "phase 9's PR hold must never restore the grant"
 BABYSIT_HOLD_LINE="$(line_in "${PHASE9_BABYSIT_SECTION}" '**Pending-row hold before arming.**')"
-assert_contains "${BABYSIT_HOLD_LINE}" '`accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --pr "<pr>"`' \
+assert_contains "${BABYSIT_HOLD_LINE}" '`accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows --pr "<pr>"`' \
   "phase 9's babysit section must re-run the hold script with --pr before arming"
 assert_contains "${BABYSIT_HOLD_LINE}" '`automerge hold not verified`' \
   "phase 9's babysit hold must report a failed hold as automerge hold not verified"
@@ -335,8 +335,15 @@ assert_contains "${ATTR_CONTENT}" '| `review-stop` | `skills/implement/phases/ph
   "comment-attribution.md registry must record the review-stop kind and its source"
 assert_contains "${ATTR_CONTENT}" '`<!-- cenci-review-stop -->`' \
   "comment-attribution.md registry must record the review-stop marker"
-assert_contains "${ATTR_CONTENT}" "flow's twelve kinds:" \
-  "comment-attribution.md must count twelve flow kinds"
+assert_contains "${ATTR_CONTENT}" "flow's thirteen kinds:" \
+  "comment-attribution.md must count thirteen flow kinds"
+AUTOMERGE_REVOKED_ROW="$(line_in "${ATTR_CONTENT}" '| `automerge-revoked` |')"
+assert_contains "${AUTOMERGE_REVOKED_ROW}" '`skills/implement/scripts/accepted-size-hold.sh`' \
+  "comment-attribution.md registry must record the automerge-revoked kind and its posting script"
+assert_contains "${AUTOMERGE_REVOKED_ROW}" '`<!-- cenci-automerge-revoked -->`' \
+  "comment-attribution.md registry must record the automerge-revoked marker"
+assert_contains "${AUTOMERGE_REVOKED_ROW}" '`isCenciAuthored` (`watch/internal/dispatch/resume.go`)' \
+  "comment-attribution.md registry must name the isCenciAuthored consumer for automerge-revoked"
 INPUT_NEEDED_ROW="$(line_in "${LABELS_CONTENT}" '| `Input Needed` |')"
 assert_contains "${INPUT_NEEDED_ROW}" 'Phase 6 + 7 review-stage stop' \
   "board-labels.md must add the review-stage stop to the Input Needed applier column"

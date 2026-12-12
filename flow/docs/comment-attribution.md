@@ -67,7 +67,7 @@ different quoting — the banner blockquoted, the marker/anchor bare.
 
 Every marker-bearing flow comment uses one of the `<kind>` values below;
 `<kind>` is unique per call site so a consumer can tell which flow code path
-produced a given comment. flow's twelve kinds:
+produced a given comment. flow's thirteen kinds:
 
 | Kind | File / call site | Marker | Consumers |
 |---|---|---|---|
@@ -83,6 +83,7 @@ produced a given comment. flow's twelve kinds:
 | `pane-answer` | `skills/implement/phases/phase-1-plan.md` — `## Pane Stop Question`'s audit comment, posted once per round after a dispatched lean session collected the answer to its stop question in the pane (`dispatch.repos[].stopQuestions: "pane"`) and passed the read-only re-verification, plus its not-applied variant for a sizing answer that cannot be applied (two call sites: step 8 and step 6) | `<!-- cenci-pane-answer -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) — so the audit comment is never read as the human's reply; human triage of the ticket |
 | `parent-close-review` | `skills/close/scripts/close-parent.sh` (invoked by `skills/close/SKILL.md` step 5 and `skills/close/codex.md`) — the split-parent coverage review posted on the parent before it is closed or gains gap children | `<!-- cenci-parent-close-review -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the parent |
 | `review-receipt` | `skills/address-review/SKILL.md` and `skills/address-review/codex.md` — the `## Finite Receipt Branch (babysit-review)`'s one receipt comment, posted on the **PR** conversation thread | `<!-- cenci-review-receipt:<32-hex> -->` | `watch/internal/babysit` receipt verification (`watch/internal/babysit/discussion.go`) — see the machine-read below; not `isCenciAuthored`, which never scans a PR thread |
+| `automerge-revoked` | `skills/implement/scripts/accepted-size-hold.sh` — the revocation note posted on the source ticket when the script itself removes `automerge:ok` (invoked by the Phase 9 holds in `skills/implement/phases/phase-9-pr.md` and by `skills/implement/codex.md`'s mirror; never posted when the label was already absent) | `<!-- cenci-automerge-revoked -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket — no flow code reads it back |
 
 ### `parent-gap-report` is a cross-project contract
 

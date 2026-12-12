@@ -323,7 +323,7 @@ The script reads the ticket's letter from the plan's confirmed `### Size Estimat
 regardless of the measured size (even S), revoke the live grant before `gh pr create`:
 
 ```bash
-bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>"
+bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --reason size-acceptance
 ```
 
 `<ticketId>` is the validated source implementation issue from the acceptance record and
@@ -335,13 +335,15 @@ preserving all other labels and the assignee. It re-fetches the issue to verify 
 PR prose and checkboxes are not a merge hold. Babysit checks the live labels on every
 closing issue, so a source issue without the grant denies automerge even for a final S diff.
 
+`--reason size-acceptance|pending-rows` is required and names the trigger; a missing or unknown value exits 2 before any GitHub call. The helper posts one `cenci-automerge-revoked` ticket comment naming the trigger, only when this run removed `automerge:ok` and the re-fetch verified it gone: a ticket already without the grant, or a repeated run, posts nothing, so retries never add a second comment. A failed post prints one stderr warning and leaves `hold=verified` unchanged. If a removal succeeds but its read-back fails, the hold is not verified and no comment is posted.
+
 Repeat on every retry, saved-plan resume, existing-PR reuse and "already exists" recovery;
 never trust a previous successful removal. Retrieve and revalidate an archived plan's
 acceptance rather than dropping this requirement when `$RUN_DIR` or the active plan is
 gone. Unknown acceptance provenance returns to planning. Ordinary runs without a Size
 Acceptance and ticketless runs skip this narrow gate and preserve their merge grants, unless the pending-row hold below applies.
 
-**Pending-row hold — the same gate, a second trigger.** In ticket mode, run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>"` before every PR creation attempt when `$RUN_DIR/acceptance-verdict.txt` reports `pending-pr=<k>` with `<k>` above zero, or the file is absent or unreadable (fail closed). It carries the same requirement as above — only exit 0 with `hold=verified` permits creation — and a non-zero exit stops creation and is reported as `automerge hold not verified`. `<ticketId>` is this run's own ticket from the plan front matter. A ticket without `automerge:ok` exits 0 reporting `hold=verified` with `grant=absent`, and creation continues. When `$RUN_DIR` is lost the hold still runs, and the PR body keeps the `Acceptance: unknown (RUN_DIR lost …)` line below. Babysit never reads the PR body, so the `### Pending PR-time items` list is not a hold by itself; the revoked grant is. Never restore `automerge:ok` during cleanup or retries: a human who has verified the pending items re-grants it. Ticketless runs skip this trigger.
+**Pending-row hold — the same gate, a second trigger.** In ticket mode, run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows` before every PR creation attempt when `$RUN_DIR/acceptance-verdict.txt` reports `pending-pr=<k>` with `<k>` above zero, or the file is absent or unreadable (fail closed). It carries the same requirement as above — only exit 0 with `hold=verified` permits creation — and a non-zero exit stops creation and is reported as `automerge hold not verified`. `<ticketId>` is this run's own ticket from the plan front matter. A ticket without `automerge:ok` exits 0 reporting `hold=verified` with `grant=absent`, and creation continues. When `$RUN_DIR` is lost the hold still runs, and the PR body keeps the `Acceptance: unknown (RUN_DIR lost …)` line below. Babysit never reads the PR body, so the `### Pending PR-time items` list is not a hold by itself; the revoked grant is. Never restore `automerge:ok` during cleanup or retries: a human who has verified the pending items re-grants it. Ticketless runs skip this trigger.
 
 Create the PR with `gh pr create`. Write body content to `${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-pr-body.md` first and read it back; do not use heredocs or a large inline body string.
 
@@ -680,7 +682,7 @@ The PR is open but unverified — CI has not run, review feedback has not arrive
 Acceptance, recover its record from the archived plan after Cleanup and run:
 
 ```bash
-bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --pr "<pr>"
+bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/accepted-size-hold.sh" "<owner>/<repo>" "<ticketId>" --reason size-acceptance --pr "<pr>"
 ```
 
 Only exit 0 with `hold=verified` permits the launch below. This repeats revocation and
@@ -693,7 +695,7 @@ This applies to fresh, recovered, already-running and forwarded arms alike. Neve
 `automerge:ok` during cleanup or retries: a later founder decision owns any re-grant after
 the required full read. Runs without acceptance skip this recheck, unless the paragraph below applies.
 
-**Pending-row hold before arming.** When the `## PR` section's pending-row hold applied (`pending-pr=<k>` above zero, or the verdict file absent or unreadable), run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --pr "<pr>"` before arming, with the same `hold=verified` requirement and the same rule that nothing restores `automerge:ok`. A non-zero exit stops before arming and before the Labels transition, and is reported as `automerge hold not verified`. `$RUN_DIR` is gone after Cleanup, so use the decision made at the `## PR` step of this same entry, which stays in hand because every entry restarts at Rebase; if it is somehow not in hand, hold.
+**Pending-row hold before arming.** When the `## PR` section's pending-row hold applied (`pending-pr=<k>` above zero, or the verdict file absent or unreadable), run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows --pr "<pr>"` before arming, with the same `hold=verified` requirement and the same rule that nothing restores `automerge:ok`. A non-zero exit stops before arming and before the Labels transition, and is reported as `automerge hold not verified`. `$RUN_DIR` is gone after Cleanup, so use the decision made at the `## PR` step of this same entry, which stays in hand because every entry restarts at Rebase; if it is somehow not in hand, hold.
 
 1. **Resolve the interval.** The watch cadence is the optional `babysitInterval` field in `.cenci/config.json`, resolved with the shared resolver — top-level for a single-repo, or the affected project's value in a monorepo. Pass the single affected project slug when one was resolved at Phase 2's Baseline Gate Check (the same `projects[].slug` used for the baseline gate); otherwise resolve top-level with no slug argument:
 

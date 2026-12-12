@@ -201,7 +201,8 @@ if [[ -n "${skill}" ]]; then
   # compare against the expected least-privilege list (#749's 10-entry set,
   # plus #878's `jq -e` for the D1 presence gate's content-validity check --
   # the fetched parent-meta file must jq -e 'has("labels")', not just exit 0
-  # on `cat` -- plus #876's ensure-issue.sh invocation grant: 12 entries),
+  # on `cat` -- plus #876's ensure-issue.sh invocation grant, plus #1705's
+  # automation-section.sh invocation grant: 15 entries),
   # both sorted so the comparison is order- and locale-independent.
   EXPECTED_BASH_GRANTS='Bash(gh issue view:*)
 Bash(gh issue edit:*)
@@ -216,7 +217,8 @@ Bash(jq -n:*)
 Bash(jq -e:*)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/ensure-issue.sh":*)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/coverage-map.sh":*)
-Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/resolve-policy.sh":*)'
+Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/resolve-policy.sh":*)
+Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh":*)'
   allowed_line="$(grep -m1 '^allowed-tools:' "${skill_path}")"
   actual_bash_grants="$(printf '%s\n' "${allowed_line}" | grep -o 'Bash([^)]*)' | LC_ALL=C sort -u)"
   expected_bash_grants="$(printf '%s\n' "${EXPECTED_BASH_GRANTS}" | LC_ALL=C sort -u)"
