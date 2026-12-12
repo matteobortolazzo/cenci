@@ -785,6 +785,12 @@ GROUNDED_PACKAGE_EXAMPLE_PKG_MARKER='@fontsource-variable/inter'
 GROUNDED_PACKAGE_EXAMPLE_FAMILY_MARKER='Inter Variable'
 GROUNDED_DOC_EXAMPLE_MARKER='a project doc prescribes the sequencing'
 COUNTEREXAMPLE_MARKER='Counter-example'
+# #1691: Counter-example (c) split into (c1) and (c2); Grounded resolution (i)/(ii)
+# gain the evidence-only exception.
+GROUNDED_EVIDENCE_EXCEPTION_MARKER='the one exception is an evidence-only contradiction that meets all four conditions above, which is decided and notified under **Decide and notify** below, and anything else under (i) or (ii) still stops'
+COUNTEREXAMPLE_C1_MARKER='- Counter-example (c1): the codebase contradicts an acceptance criterion so that it cannot be satisfied as written, and a doc hints at a workaround that replaces only how the criterion is proved'
+COUNTEREXAMPLE_C2_MARKER='- Counter-example (c2): the codebase contradicts an acceptance criterion so that it cannot be satisfied as written, and the doc-hinted workaround changes what the criterion observably delivers'
+COUNTEREXAMPLE_RETIRED_C_MARKER='Counter-example (c):'
 
 if require_content PLANNER_CONTENT "${PLANNER_AGENT}" "planner.md" \
    && require_section POLICY_SECTION "${PLANNER_CONTENT}" "## Self-Answer Policy" "planner.md"; then
@@ -842,6 +848,18 @@ if require_content PLANNER_CONTENT "${PLANNER_AGENT}" "planner.md" \
     "planner.md (## Self-Answer Policy) must include the velka#2330 worked example (a project doc prescribes the sequencing)"
   assert_count_at_least_ws "${POLICY_SECTION}" "${COUNTEREXAMPLE_MARKER}" 1 \
     "planner.md (## Self-Answer Policy) must keep the counter-example that still escalates (AC unsatisfiable); the more-than-one-defensible-resolution example moved to a Decide example in #1131"
+  # #1691: Counter-example (c) became two cases. (c1) replaces only the proof, so
+  # it qualifies as an evidence-only contradiction and is decided; (c2) changes
+  # the outcome and keeps escalating. The old single (c) is asserted absent only
+  # beside its replacement, so the absence is never vacuous.
+  assert_contains_ws "${POLICY_SECTION}" "${GROUNDED_EVIDENCE_EXCEPTION_MARKER}" \
+    "planner.md (## Self-Answer Policy) Grounded resolution must carry the evidence-only exception to (i)/(ii) and say anything else under (i) or (ii) still stops (#1691)"
+  assert_contains_ws "${POLICY_SECTION}" "${COUNTEREXAMPLE_C1_MARKER}" \
+    "planner.md (## Self-Answer Policy) Counter-example (c1) must be the doc-hinted workaround that replaces only the proof, which qualifies and is decided (#1691)"
+  assert_contains_ws "${POLICY_SECTION}" "${COUNTEREXAMPLE_C2_MARKER}" \
+    "planner.md (## Self-Answer Policy) Counter-example (c2) must be the workaround that changes the outcome, which keeps escalating (#1691)"
+  assert_absent_paired_ws "${POLICY_SECTION}" "${COUNTEREXAMPLE_C1_MARKER}" "${COUNTEREXAMPLE_RETIRED_C_MARKER}" \
+    "planner.md (## Self-Answer Policy) must no longer carry the single Counter-example (c) (#1691)"
 
   # --- scope-blowup class: asks only on an actual split recommendation -------
   SCOPE_BLOWUP_ONLY_SPLIT_MARKER='only when it actually recommends a split'
@@ -951,6 +969,7 @@ RETIRED_FIVE_ABOVE_MARKER='the five escalation classes above'
 DECIDE_LABEL_MARKER='**Decide and notify**'
 DECIDE_LEAN_ONLY_MARKER='**Decide and notify** uses the same recommendation threshold in both modes, for the two decide classes'
 DECIDE_STOP_AC_MARKER='A decide-class question still stops when (a) the contradiction makes an acceptance criterion unsatisfiable as written, or resolving it would change the literal text of an acceptance criterion'
+DECIDE_STOP_AC_EVIDENCE_MARKER='of an acceptance criterion — except an evidence-only contradiction that meets all four conditions above, which is decided and notified, while anything else under clause (a) still stops — or (b) the planner cannot recommend an option it can justify from the repo'
 DECIDE_STOP_BAR_MARKER='or (b) the planner cannot recommend an option it can justify from the repo'
 DECIDE_BAR_DEF_MARKER='Justify from the repo means exactly one option, with a rationale citing the ticket, the codebase, or project docs by repo-relative path or identifier'
 DECIDE_BAR_PREFERENCE_MARKER='A question whose only basis would be preference or facts outside the repo is not recommendable and stops'
@@ -988,6 +1007,8 @@ if require_section POLICY_1131 "${PLANNER_CONTENT}" "## Self-Answer Policy" "pla
     "planner.md Decide and notify must keep a unique grounded resolution as a silent auto-adopted: entry, distinct from decided: (AC2, ticket assumption)"
   assert_contains_ws "${POLICY_1131}" "${DECIDE_STOP_AC_MARKER}" \
     "planner.md Decide and notify must still stop a contradiction that makes an acceptance criterion unsatisfiable or changes its literal text (AC7)"
+  assert_contains_ws "${POLICY_1131}" "${DECIDE_STOP_AC_EVIDENCE_MARKER}" \
+    "planner.md Decide and notify clause (a) must carry the evidence-only exception and say anything else under clause (a) still stops (#1691)"
   assert_contains_ws "${POLICY_1131}" "${DECIDE_STOP_BAR_MARKER}" \
     "planner.md Decide and notify must still stop when no option can be justified from the repo (AC8, stop condition b)"
   assert_contains_ws "${POLICY_1131}" "${DECIDE_BAR_DEF_MARKER}" \
@@ -1427,7 +1448,7 @@ fi
 
 LOOP_OFFRAMP_THREE_MARKER='planning hit one of three stop classes (security-sensitive, destructive/irreversible, scope blowup)'
 LOOP_OFFRAMP_DECIDE_MARKER='contradictions and product ambiguities the planner can justify from the repo are decided and flagged rather than asked'
-LOOP_OFFRAMP_DECIDE_STOPS_MARKER='they still stop when the contradiction makes an acceptance criterion unsatisfiable or changes its literal text, or when no option can be justified from the repo'
+LOOP_OFFRAMP_DECIDE_STOPS_MARKER='they still stop when the contradiction makes an acceptance criterion unsatisfiable or changes its literal text, or when no option can be justified from the repo, except an evidence-only contradiction (one that keeps the criterion'"'"'s observable outcome and replaces only how it is proved), which is decided and flagged like any other decision'
 LOOP_DECISIONS_HEADING_MARKER='**Planner decisions.**'
 LOOP_DECISIONS_COMMENT_MARKER='one comment on the ticket listing each decided question, the option chosen, and the alternative'
 LOOP_DECISIONS_PRBODY_MARKER='the pull request body lists the same decisions under `## Planner Decisions`'

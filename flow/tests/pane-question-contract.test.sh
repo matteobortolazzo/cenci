@@ -425,6 +425,8 @@ pane_pin 9 'are **replaced** by this section'"'"'s step 10' 'must replace them w
 pane_pin 9 'would drop `Working` before this section'"'"'s step 10' 'must say why running them as written is wrong'
 pane_pin 9 'each `- Q: <question> / A: <filtered answer>` entry ending with the fixed suffix `'"${DECISIONS_SUFFIX}"'`' 'must mark each pane-sourced Decisions entry with the fixed provenance suffix'
 pane_pin 9 'never mistaken for an answer that passed the ticket path'"'"'s association and write-permission checks' 'must say why the suffix exists'
+pane_pin 9 'A pane entry carries no `(answer comment <id>)` suffix, because a pane answer is never bound to a verified answer comment' 'must say a pane entry carries no answer-comment ID suffix (#1691)'
+pane_pin 9 'an entry ending in `'"${DECISIONS_SUFFIX}"'` is never adopted across tickets' 'must say a terminal-session entry is never adopted across tickets (#1691)'
 pane_pin 9 'skip rule leaves an identical entry alone, so a retried in-session append of the same entry (suffix included) is never doubled; a repeated ticket reply to the same question with a different answer is a different entry and may be appended beside the pane-sourced one' 'must state the true Resume From Draft step 4 idempotency: an identical retry is skipped, a differing repeated reply may add a second entry'
 pane_pin 9 'receive only the filtered forms from this section'"'"'s step 5, never the raw answers' 'must feed only the filtered forms into the ticket body, the plan, the planner and the planComment'
 pane_pin 9 'the secrecy rule takes precedence there too' 'must state secrecy precedence on the Resume From Draft hand-off'
@@ -1257,7 +1259,7 @@ LOOP_PINS=(
   'before it finalized the plan, no plan uses that pane answer'"${US}autonomous-loop.md must scope \"no plan uses that pane answer\" to a stop before the plan was finalized"
   'When a later round of questions stops the session, the stop report also says an earlier round'"'"'s filtered answers may already be recorded in `### Decisions`.'"${US}autonomous-loop.md must say a later-round stop reports the earlier rounds' possibly recorded answers"
   'a retry inside the same session appends an identical entry, which is skipped, but a reply on the ticket with a different answer to the same question may add a second entry beside the pane-sourced one'"${US}autonomous-loop.md must state the true idempotency: an identical retry is skipped, a differing reply may add a second entry"
-  'The marker is a human-readable provenance note only: nothing downstream treats a marked entry differently from any other.'"${US}autonomous-loop.md must say the suffix is a provenance marker with no machine-level separation"
+  'The marker is a provenance note that also keeps the entry out of reuse: a pane-marked entry carries no `(answer comment <id>)` suffix and is never adopted across tickets by a sibling'"'"'s or parent'"'"'s planning run'"${US}autonomous-loop.md must say the suffix is a provenance marker that keeps a pane-marked entry out of cross-ticket reuse (#1691)"
   'it stops with `Working` still applied and the plan finalized and authorized; the reconciler heals the label, so nothing needs repeating'"${US}autonomous-loop.md must describe the Planned-label failure stop"
   'for the rest of the session, implementation and the pull request included, it is never quoted, summarized or passed on to a subagent, commit message, pull request or comment; only the plan'"'"'s filtered form is used'"${US}autonomous-loop.md must carry the rest-of-session raw-answer limit"
 )
