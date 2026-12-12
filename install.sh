@@ -2233,10 +2233,12 @@ step_sandbox_update_agents() {
 		return 0
 	fi
 
-	if run_refresh "Refreshing shared agent CLI volumes" "$cenci_bin" sandbox update-agent --all; then
-		detail_ok "refreshed shared agent CLI volumes"
-	else
-		warn "'$cenci_bin sandbox update-agent --all' did not succeed — refresh the shared agent CLI volumes manually with: cenci sandbox update-agent --all"
+	# The agent updater uses a shared image on each owning runtime, which
+	# can be stale even when the current repo's image passed build --check.
+	set -- sandbox update-agent --all
+	if [ "$BUILD_IMAGE" != yes ]; then set -- "$@" --no-build; fi
+	if ! run_refresh "Refreshing shared agent CLI volumes" "$cenci_bin" "$@"; then
+		warn "'$cenci_bin $*' did not succeed — refresh the shared agent CLI volumes manually with: cenci sandbox update-agent --all"
 	fi
 }
 

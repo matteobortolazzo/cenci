@@ -149,6 +149,7 @@ func runSandboxUpdateAgent(args []string) {
 	version := fs.String("version", "", "exact semantic version to pin (default: configured update policy)")
 	unpin := fs.Bool("unpin", false, "clear the shared volume's version pin (if any), then resume its configured policy")
 	all := fs.Bool("all", false, "refresh every existing agent-CLI volume across every installed runtime, leaving pinned volumes untouched")
+	noBuild := fs.Bool("no-build", false, "with --all, defer refreshes that need a shared image build")
 	_ = fs.Parse(args)
 	rejectExtraArgs("update-agent", fs)
 
@@ -169,8 +170,12 @@ func runSandboxUpdateAgent(args []string) {
 			fmt.Fprintln(os.Stderr, "cenci sandbox update-agent: --all refreshes every existing agent-CLI volume across every runtime and cannot be combined with --agent, --version, or --unpin")
 			os.Exit(2)
 		}
-		runSandboxUpdateAgentAll()
+		runSandboxUpdateAgentAll(*noBuild)
 		return
+	}
+	if *noBuild {
+		fmt.Fprintln(os.Stderr, "cenci sandbox update-agent: --no-build requires --all")
+		os.Exit(2)
 	}
 	if *unpin && versionSet {
 		fmt.Fprintln(os.Stderr, "cenci sandbox update-agent: --unpin clears the pin and resumes the configured update policy, and cannot be combined with --version")
@@ -271,8 +276,9 @@ func exitOnUpdateAgentErrors(verb string, errs []error) {
 // resolved owner is refreshed — matching the bare/--unpin form's explicit Q4
 // same-name-collision handling (which also updates every owner). Zero owners
 // anywhere is a no-op success.
-func runSandboxUpdateAgentAll() {
+func runSandboxUpdateAgentAll(noBuild bool) {
 	eng := newEngine("update-agent")
+	eng.NoMonolithBuild = noBuild
 
 	runtimes, err := sandbox.AvailableRuntimes()
 	if err != nil {
@@ -285,6 +291,7 @@ func runSandboxUpdateAgentAll() {
 	// handling — the other runtime's genuinely resolved owner must still be
 	// refreshed.
 	var errs []error
+	deferred := make(map[string]bool)
 	for _, agent := range sandbox.SupportedAgents {
 		if sandbox.AgentDisabledReason(agent) != "" {
 			continue
@@ -298,7 +305,14 @@ func runSandboxUpdateAgentAll() {
 			continue
 		}
 		for _, owner := range owners {
-			if err := eng.WithRuntime(owner).UpdateAgentSkipIfPinned(agent); err != nil {
+			if deferred[owner] {
+				continue
+			}
+			err := eng.WithRuntime(owner).UpdateAgentSkipIfPinned(agent)
+			if errors.Is(err, launcher.ErrMonolithBuildRequired) {
+				deferred[owner] = true
+				fmt.Printf("Agent refresh needs a build on %s. Run cenci sandbox update-agent --all.\n", owner)
+			} else if err != nil {
 				errs = append(errs, err)
 			}
 		}

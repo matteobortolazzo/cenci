@@ -870,8 +870,8 @@ echo "case: update refreshes shared agent CLI volumes via 'sandbox update-agent 
 setup_layout agent-refresh claude 0
 run_update
 [[ "${UPDATE_EXIT}" -eq 0 ]]
-if ! grep -qx "sandbox update-agent --all" "${LAYOUT_CALL_LOG}"; then
-    echo "FAIL: expected 'sandbox update-agent --all' invocation in ${LAYOUT_CALL_LOG}" >&2
+if ! grep -qx "sandbox update-agent --all --no-build" "${LAYOUT_CALL_LOG}"; then
+    echo "FAIL: agent refresh must respect --no-build in scripted updates" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
 fi
@@ -879,7 +879,7 @@ fi
 echo "case: a shared agent CLI volume refresh failure warns but does not fail the update (#709)"
 setup_layout agent-refresh-fails claude 0 0 1 1
 run_update
-if ! grep -qx "sandbox update-agent --all" "${LAYOUT_CALL_LOG}"; then
+if ! grep -qx "sandbox update-agent --all --no-build" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected 'sandbox update-agent --all' to still be attempted" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -903,7 +903,7 @@ if ! grep -q "cenci binary not available — skipping shared agent CLI volume re
     cat "${WORK}/last-output" >&2
     exit 1
 fi
-if grep -qx "sandbox update-agent --all" "${LAYOUT_CALL_LOG}"; then
+if grep -q '^sandbox update-agent ' "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected the refresh to never invoke 'sandbox update-agent --all' without a resolvable binary" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -1312,7 +1312,7 @@ for freshness in 0 1; do
     ! grep -qx "sandbox build" "${LAYOUT_CALL_LOG}" || exit 1
     grep -qx "daemon restart" "${LAYOUT_CALL_LOG}"
     grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"
-    grep -qx "sandbox update-agent --all" "${LAYOUT_CALL_LOG}"
+    grep -qx "sandbox update-agent --all --no-build" "${LAYOUT_CALL_LOG}"
     grep -q "Update complete" "${WORK}/last-output"
     if grep -Eq 'Build the sandbox container|\[Y/n\]|\[y/N\]|Try it out|sudo ln' "${WORK}/last-output"; then
         echo "FAIL: unexpected setup prompts on update" >&2
@@ -1371,10 +1371,12 @@ setup_layout force-build claude 0 0 0
 run_installer_pty update "" --build
 [[ "${PTY_EXIT}" -eq 0 ]]
 grep -qx 'sandbox build' "${LAYOUT_CALL_LOG}"
+grep -qx 'sandbox update-agent --all' "${LAYOUT_CALL_LOG}"
 setup_layout skip-build claude 0
 run_installer_pty update "" --no-build
 [[ "${PTY_EXIT}" -eq 0 ]]
 ! grep -q '^sandbox build' "${LAYOUT_CALL_LOG}" || exit 1
+grep -qx 'sandbox update-agent --all --no-build' "${LAYOUT_CALL_LOG}"
 
 echo "case: a failed terminal update keeps the error, remedy and nonzero status"
 setup_layout restart-error-tty claude 1 0 0 0 'login service unreachable'

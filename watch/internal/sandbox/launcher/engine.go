@@ -36,6 +36,10 @@ type Engine struct {
 	Stdin    io.Reader
 	Stdout   io.Writer
 	Stderr   io.Writer
+
+	// NoMonolithBuild keeps automatic agent refreshes from building an
+	// image, including when a follow-host policy first probes the volume.
+	NoMonolithBuild bool
 }
 
 // New resolves the container runtime (podman preferred, matching cenci-sand),
@@ -430,6 +434,10 @@ func (e *Engine) EnsureImage(scope Scope) error {
 	return e.BuildSelected(scope)
 }
 
+// ErrMonolithBuildRequired defers an automatic refresh on a missing or stale
+// image. Failures to query the runtime still propagate as errors.
+var ErrMonolithBuildRequired = errors.New("shared sandbox image needs a build")
+
 // EnsureMonolithImage builds the shared monolith image only when its current
 // content-hash tag/shared-agent label/base-version label is missing or
 // stale, regardless of which image the current launch scope selected. A
@@ -445,6 +453,9 @@ func (e *Engine) EnsureMonolithImage() error {
 	}
 	if current {
 		return nil
+	}
+	if e.NoMonolithBuild {
+		return ErrMonolithBuildRequired
 	}
 	if baseDrift {
 		e.printBaseDriftNotice(MonolithImage)

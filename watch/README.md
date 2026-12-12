@@ -4554,7 +4554,9 @@ in every runtime that already has it, bootstrapping it in the preferred
 (Podman-first) runtime only when it exists nowhere; `update-agent --all`
 instead sweeps every supported agent, refreshing its volume in every runtime
 that already owns it, but never bootstraps a volume for an (agent, runtime)
-pair that has none. A failed per-runtime query still lets the healthy
+pair that has none. With `update-agent --all --no-build`, runtimes whose
+shared image needs a build are skipped with a recovery command. Other
+runtimes still refresh. A failed per-runtime query still lets the healthy
 runtime's output through, plus a stderr error and a non-zero exit — never a
 silently empty result. (Launch-time runtime selection — Docker-first for
 `dind` mode, Podman-first otherwise — is unaffected; see
@@ -5363,12 +5365,12 @@ build/daemon-restart steps), so an already-running sandbox doesn't stay on a
 stale plugin cache until you manually run `cenci sandbox update-plugins`. A
 per-container refresh failure only warns — it never fails the update.
 
-Right after that plugin refresh, `cenci update` also best-effort runs `cenci
-sandbox update-agent --all` (via `step_sandbox_update_agents`), refreshing
-every shared agent-CLI volume that already exists so it doesn't stay on a
-stale version until you manually run `cenci sandbox update-agent --all`. Same
-shape as the plugin refresh above: warn-not-fail, never blocks the rest of
-the update.
+After refreshing plugins, `cenci update` runs
+`cenci sandbox update-agent --all --no-build` to refresh existing agent CLI
+volumes. It defers a runtime's refresh if its shared image needs a build.
+Run `cenci sandbox update-agent --all` to finish later, or pass `--build` to
+`cenci update` to allow builds during the update. A refresh failure warns
+and lets the rest of the update continue.
 
 ## Advanced / development
 

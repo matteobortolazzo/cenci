@@ -2,6 +2,7 @@ package launcher
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -121,6 +122,19 @@ func TestFollowHostAgentVolume(t *testing.T) {
 				t.Fatal("follow-host removed shared volume")
 			}
 		})
+	}
+}
+
+func TestFollowHostSweepDefersBeforeVolumeProbe(t *testing.T) {
+	e, log, _ := volumeCheckEngine(t, 0, 0, 0)
+	versionProfileFixture(t, "claude", "4.3.2 (Claude Code)")
+	e.BaseTag = "new-base"
+	e.NoMonolithBuild = true
+	if err := e.UpdateAgentSkipIfPinned("claude"); !errors.Is(err, ErrMonolithBuildRequired) {
+		t.Fatalf("expected a deferred refresh, got %v", err)
+	}
+	if calls := readCallLog(t, log); containsPrefix(calls, "build") || containsPrefix(calls, "run") {
+		t.Fatalf("unexpected build or volume access with a stale image: %v", calls)
 	}
 }
 

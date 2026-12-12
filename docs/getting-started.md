@@ -367,7 +367,12 @@ widgets, login-service setup and the system-wide link.
 By default a terminal update checks image freshness after refreshing the plugins.
 If the image may be stale, run `cenci sandbox build` when convenient. Use
 `cenci update --build` to force the build during the update, or `--no-build` to
-skip even the check.
+skip the selected image check.
+
+Existing agent volumes refresh using a separate shared image on each runtime.
+If that image needs a build, the updater defers that runtime's refresh unless
+you passed `--build`. Run `cenci sandbox update-agent --all` when ready to
+build the shared image and refresh those volumes.
 
 If you installed `lazyboards` separately, including with
 `go install github.com/matteobortolazzo/lazyboards@latest`, keep using that
