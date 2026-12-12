@@ -272,6 +272,12 @@ type dispatchDeps struct {
 	// applyDispatch/Decide ever run -- threaded straight through to
 	// Inputs.PlanningTrust.
 	PlanningTrust map[string]PlanningTrustProbe
+
+	// SessionReport (#1710) is an out-field: when non-nil, a real (non-dry-run)
+	// applyDispatch stores each probed repo's session outcome in it, for the
+	// combined loop's stall tracker. Only runCombinedPass asks for one; RunOnce
+	// leaves it nil, so a one-shot pass and a dry run never feed a tracker.
+	SessionReport *sessionReport
 }
 
 // RunOnce gathers inputs (tickets, plans, snapshot, clock), runs the pure
@@ -283,6 +289,13 @@ type dispatchDeps struct {
 // logging is unchanged, this only additionally surfaces the error to the caller
 // instead of swallowing it.
 func RunOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, out io.Writer) ([]Decision, error) {
+	return runOnce(cfg, ctrl, mut, dryRun, out, nil)
+}
+
+// runOnce is RunOnce with the session report (#1710): a non-nil report is filled
+// with each probed repo's session outcome by a real pass, which is how the
+// daemon's combined loop learns the pass's verdicts without a second probe.
+func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, out io.Writer, report *sessionReport) ([]Decision, error) {
 	if out == nil {
 		out = os.Stdout
 	}
@@ -428,6 +441,7 @@ func RunOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 		RepoMemory:                repoMemory,
 		OOMBackoffSince:           oomBackoffSince,
 		PlanningTrust:             planningTrust,
+		SessionReport:             report,
 	}, ctrl, mut, dryRun, out)
 
 	// #927, #1464: the per-repo session sentinel(s) must outrank a same-pass
@@ -596,7 +610,11 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 
 	// The same per-repo socket is used to probe, reserve and launch.
 	modes := PassModes(cfg)
-	eligibility, sockets := passSessions(cfg, modes, deps.Tickets, ctrl, dryRun, out)
+	eligibility, sockets, outcomes, held := passSessions(cfg, modes, deps.Tickets, ctrl, dryRun, out)
+	if deps.SessionReport != nil && !dryRun {
+		deps.SessionReport.Outcomes = outcomes
+		deps.SessionReport.Excluded = held
+	}
 
 	// spawnOpts is the one run.Opts a decision launches with. The real spawn and
 	// the dry-run preview (#1630) both build it here, so the previewed command is
@@ -656,6 +674,15 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		SessionEligibility:        eligibility,
 		PlanningTrust:             deps.PlanningTrust,
 	}, modes)
+
+	// The absence notes (#1710) ride after `; ` on the unchanged `session absent`
+	// reason, so the reason, the sentinels and the last_error tokens stay as they
+	// were: only the log line gains what tells "no server" from "no session".
+	for i := range decisions {
+		if decisions[i].Action == ActionSkip && decisions[i].Reason == reasonSessionAbsent {
+			decisions[i].Note = joinNotes(decisions[i].Note, outcomes[decisions[i].Ticket.Repo].Note)
+		}
+	}
 
 	// Admission (#1469): each decision that would spawn reserves a slot in the
 	// shared capacity ledger BEFORE the decision table is logged, so a refusal is

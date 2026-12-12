@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -73,6 +74,16 @@ func TestMain(m *testing.M) {
 	memoryProbeFn = func([]RepoConfig, io.Writer) map[string]RepoMemory { return map[string]RepoMemory{} }
 	oomProbeFn = func([]Ticket, []RepoConfig, io.Writer) oomProbeResult { return oomProbeResult{} }
 	oomBackoffLoadFn = func() (map[string]time.Time, error) { return nil, nil }
+	// #1710: the absence classification and the default-server hint exec the
+	// real tmux (and read the real TMUX_TMPDIR) unless stubbed. An error answer
+	// means "could not classify": the note and the hint are left off and the
+	// verdict is unchanged, so every existing session test stays hermetic.
+	sessionPresenceFn = func(string, string) (tmux.SessionPresence, error) {
+		return 0, errors.New("session presence is not probed in tests")
+	}
+	defaultTmuxSocketFn = func() (string, error) {
+		return "", errors.New("the default tmux socket is not resolved in tests")
+	}
 
 	// A `cenci run <workflow> ...` the babysit helper's launch self-execs (os.Args[0]
 	// is this binary) is a fake `cenci run`. `go test` itself never has "run" as its

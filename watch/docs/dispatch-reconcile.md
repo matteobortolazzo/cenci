@@ -827,8 +827,13 @@ before `Decide`, and hands it in as `Inputs.SessionEligibility`. `gateSessions` 
   distinct name per pass, so repos sharing a session share one probe. An error gives
   `session probe failed` (`ErrSessionProbeFailed`), `false` gives `session absent`
   (`ErrSessionMissing`), and `true` makes the repo eligible. Both ineligible lines name
-  the probed socket and `cenci up` (the absent one also offers `cenci dispatch enroll
-  --session <name>`), never a bare `tmux new-session`/`has-session` command, which
+  the probed socket and a recovery (#1710: the absent line's `recover:` text is per mode,
+  `cd <dir> && cenci up` for a configured-mode repo, which creates its session from the
+  checkout, and `start session "<s>" on <socket>, or re-point it with cenci dispatch
+  enroll --session <name>` for a legacy-mode repo, since `cenci up` never touches a
+  legacy repo's server; a configured-mode line also offers `cenci dispatch enroll
+  --session <name>`; the probe-failed line names `cenci up`, which starts the cenci
+  server), never a bare `tmux new-session`/`has-session` command, which
   would act on the default server. An error and a `false` in the same pass stay two
   distinct reasons. `ctrl.CurrentSession()` is never consulted: config is the only
   source of the target, and the spawn uses the same trimmed string the probe proved.
@@ -875,6 +880,65 @@ before `Decide`, and hands it in as `Inputs.SessionEligibility`. `gateSessions` 
   config alone. A dispatch into a configured session is noted
   `session not probed (dry-run)`. No sentinel is returned, so the exit code never
   depends on tmux.
+- **Absence notes (#1710).** After `HasSession` reports `false`, `absenceNote` runs
+  two bounded, read-only probes, each at most once per distinct session per pass, and
+  `applyDispatch` joins the result onto every `session absent` skip's `Decision.Note`
+  (`<reason>; <note>`, so the reason, the sentinels and the `last_error` tokens stay
+  as they were). `tmux.ProbeSession` through the `sessionPresenceFn` seam says
+  `; no tmux server on <socket>` when nothing listens on the probed socket, or
+  `; server running, no session "<s>"` when the server answered without the session. The
+  default-server hint probes `<trusted dir>/default` (`defaultTmuxSocketFn`) and adds
+  `; a session "<s>" exists on the default tmux server <socket>` when the same name is
+  live there; it is skipped when that path is the probed socket (a legacy repo whose
+  `$TMUX` is the default server). A classification or hint probe that fails or times
+  out drops only its own note and never changes the verdict. Dispatch and the daemon
+  still never create a session or start a server: `ProbeSession` issues `has-session`
+  only.
+- **Absence counter and stall (#1710).** `stallTracker` (`session.go`) is owned by
+  `RunCombinedLoop` and fed each real pass's per-repo outcomes through a
+  `sessionReport` that only `runCombinedPass` requests, so `RunOnce`, dry runs, `cenci
+  dispatch --once` and the foreground `RunLoop` never count or stall. Per repo, in
+  `cfg.Repos` order, the count's lifecycle is:
+  - *increment*: a probed pass whose verdict is `session absent` adds 1. At
+    `dispatch.sessionMissingPasses` (default 3, integer >= 1) the repo stalls: one
+    `dispatch: loop stalled for <owner/repo>: session "<s>" missing on <socket>;
+    recover: <command>` line, one `failed` attention window named `<owner/repo> dispatch
+    stalled` and one `DispatchState.Stalled` record. Later absent passes add neither a
+    second window nor a second line;
+  - *hold*: a pass that did not probe the repo (no candidate ticket), a
+    `session probe failed` verdict (including an unresolvable socket) and `session
+    unconfigured` neither increment nor clear, so a flapping tmux or an idle board
+    cannot reset a real absence;
+  - *clear*: the first probed pass with an eligible verdict drops the count, the window
+    and the record together;
+  - *restart*: the counter is in memory only, so a restarted daemon starts at 0 and
+    raises the entry again after another N probed passes;
+  - *prune*: a repo that leaves `cfg.Repos`, or whose trimmed session or probed socket
+    changed, is dropped, because its count described another target; turning the loop
+    off resets the whole tracker in the branch that already clears the badges;
+  - *work hold*: a repo `passSessions` leaves out of the probe because of a
+    **deliberate** work hold (`WorkHold()` set with no `Policy.Invalid`: mode `off`, or
+    the unverified codex handoff; `sessionReport.Excluded` maps it to the hold's reason)
+    drops its count, window and record at once, like an unenrolled one: nothing is
+    launched into it, so its absence blocks nothing. A hold that comes from a
+    **configuration problem** (`Policy.Invalid` set: an unreadable machine profile, a
+    mistyped mode or agent value, a duplicate repo row) is not in `Excluded`: the repo's
+    mode is unknown, not decided, and it can lift on its own, so it holds the count and
+    the stall exactly like an idle repo (no candidate ticket, in neither `Outcomes` nor
+    `Excluded`) and re-raises nothing when the config comes back;
+  - *logging*: every clear of a repo that had stalled logs exactly one line, never one
+    for a repo that had not stalled, and none contains `loop stalled`: `dispatch: loop
+    recovered for <owner/repo>: session "<s>" found on <socket>` when the session is
+    found, and `dispatch: loop stall cleared for <owner/repo>: <reason>` for an
+    unenrolled repo (several on one pass log in sorted repo order), a changed session
+    or socket, or a deliberate work hold (`the repo is on a work hold (<hold reason>)`).
+    Turning the loop off resets the tracker without logging anything.
+  Two repos sharing a session name each get their own count, window and record. The
+  stall windows are kept apart from the reconcile badges and merged only at publish
+  (the start-of-pass publish included), so `ErrReconcileStateUnreadable`'s badge
+  retention can never keep, duplicate or flicker a stall entry; the stall windows,
+  the stall records and the merged list are fresh slices on every call, so a published
+  update never aliases tracker state.
 
 **Decision notes.** `Decision.Note` is rendered after the reason as `<reason>; <note>`,
 for example `o/r#7 dispatch (claude, 7-x.md, session "s"): dispatch; legacy approval

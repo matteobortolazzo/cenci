@@ -24,11 +24,14 @@ import (
 // fake /bin/sh script on PATH (shell builtins only: PATH holds nothing else)
 // that keeps a state directory:
 //
-//	session            exists once the cenci session has been created
-//	race               new-session creates the session, then fails (a rival won)
-//	fail-new-session   new-session fails and creates nothing
-//	fail-new-window    new-window fails
-//	calls              one "TMUX=<set|unset> | <argv>" line per call
+//	session.<name>            exists once that session has been created
+//	race.<name>               new-session creates the session, then fails (a rival won)
+//	fail-new-session.<name>   new-session fails and creates nothing
+//	fail-new-window           new-window fails
+//	calls                     one "TMUX=<set|unset> | <argv>" line per call
+//
+// The session a call targets is read from its -t (=name or =name:) or -s
+// argument, so the cenci session and a repo session are tracked apart.
 const fakeTmuxScript = `#!/bin/sh
 S=%s
 t=unset; [ -n "${TMUX+x}" ] && t=set
@@ -40,27 +43,37 @@ while [ $# -gt 0 ]; do
   *) break ;;
   esac
 done
-case "$1" in
+sub="$1"
+shift
+name=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -t) n="${2#=}"; name="${n%%%%:*}"; shift 2 ;;
+  -s) name="$2"; shift 2 ;;
+  *) shift ;;
+  esac
+done
+case "$sub" in
 has-session)
-  [ -e "$S/session" ] && exit 0
-  echo "can't find session: cenci" >&2
+  [ -e "$S/session.$name" ] && exit 0
+  echo "can't find session: $name" >&2
   exit 1
   ;;
 new-session)
-  if [ -e "$S/session" ]; then
-    echo "duplicate session: cenci" >&2
+  if [ -e "$S/session.$name" ]; then
+    echo "duplicate session: $name" >&2
     exit 1
   fi
-  if [ -e "$S/race" ]; then
-    : > "$S/session"
-    echo "duplicate session: cenci" >&2
+  if [ -e "$S/race.$name" ]; then
+    : > "$S/session.$name"
+    echo "duplicate session: $name" >&2
     exit 1
   fi
-  if [ -e "$S/fail-new-session" ]; then
+  if [ -e "$S/fail-new-session.$name" ]; then
     echo "boom: server exploded" >&2
     exit 1
   fi
-  : > "$S/session"
+  : > "$S/session.$name"
   exit 0
   ;;
 new-window)
@@ -97,6 +110,7 @@ type harness struct {
 	daemonRuns int
 	daemonErr  error
 	stderr     bytes.Buffer
+	stdout     bytes.Buffer
 }
 
 // newHarness installs the fake tmux and lazyboards and pins PATH and
@@ -124,6 +138,20 @@ func (h *harness) mark(name string) {
 	if err := os.WriteFile(filepath.Join(h.stateDir, name), nil, 0o644); err != nil {
 		h.t.Fatalf("mark %s: %v", name, err)
 	}
+}
+
+// markSession sets a per-session switch of the fake tmux (session, race or
+// fail-new-session) for the named session.
+func (h *harness) markSession(kind, session string) {
+	h.t.Helper()
+	h.mark(kind + "." + session)
+}
+
+// sessionExists reports whether the fake tmux holds the named session.
+func (h *harness) sessionExists(session string) bool {
+	h.t.Helper()
+	_, err := os.Stat(filepath.Join(h.stateDir, "session."+session))
+	return err == nil
 }
 
 func (h *harness) lookPath(file string) (string, error) {
@@ -276,7 +304,7 @@ func TestRunWarnsOnceWhenDaemonCannotStartAndStillAttaches(t *testing.T) {
 
 func TestRunLostCreateRaceAttachesWithoutBoard(t *testing.T) {
 	h := newHarness(t)
-	h.mark("race")
+	h.markSession("race", up.SessionName)
 
 	if err := up.Run(context.Background(), h.opts("")); err != nil {
 		t.Fatalf("Run: %v, want nil (the rival run created the session)", err)
@@ -297,7 +325,7 @@ func TestRunLostCreateRaceAttachesWithoutBoard(t *testing.T) {
 
 func TestRunFailedCreateWithoutSessionReturnsTmuxStderr(t *testing.T) {
 	h := newHarness(t)
-	h.mark("fail-new-session")
+	h.markSession("fail-new-session", up.SessionName)
 
 	err := up.Run(context.Background(), h.opts(""))
 	if err == nil {
@@ -420,7 +448,7 @@ func TestRunMalformedTmuxEnvIsPersonalServerRefusal(t *testing.T) {
 
 func TestRunInsideCenciServerSwitchesClient(t *testing.T) {
 	h := newHarness(t)
-	h.mark("session")
+	h.markSession("session", up.SessionName)
 	cenciSocket, err := tmux.CenciSocketPath()
 	if err != nil || filepath.Base(cenciSocket) != "cenci" {
 		t.Fatalf("CenciSocketPath() = %q, %v, want a path ending in /cenci", cenciSocket, err)
@@ -546,5 +574,171 @@ func TestDetachedSetupUsesCenciSocketAndNeverEntersSession(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("configured session was not created")
+	}
+}
+
+const (
+	testRepo        = "o/r"
+	testRepoSession = "work"
+)
+
+// repoOpts is opts for a run started from the checkout of an enrolled
+// configured-mode repo whose dispatch session is testRepoSession.
+func (h *harness) repoOpts() up.Opts {
+	o := h.opts("")
+	o.Repo = testRepo
+	o.RepoSession = testRepoSession
+	o.Stdout = &h.stdout
+	return o
+}
+
+// callsFor returns the calls of one subcommand whose argv mentions needle.
+func callsFor(calls []call, subcmd, needle string) []call {
+	var out []call
+	for _, c := range calls {
+		if c.subcmd == subcmd && strings.Contains(c.args, needle) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// P7, P9: a missing repo session is created detached on the cenci server after
+// the cenci session, reported on stdout, given no board window and no start
+// directory, and the cenci session is still entered as today.
+func TestRunCreatesMissingRepoSessionAndReportsIt(t *testing.T) {
+	h := newHarness(t)
+
+	if err := up.Run(context.Background(), h.repoOpts()); err != nil {
+		t.Fatalf("Run: %v, want nil", err)
+	}
+
+	cenciSocket, err := tmux.CenciSocketPath()
+	if err != nil {
+		t.Fatalf("CenciSocketPath: %v", err)
+	}
+	if want := fmt.Sprintf("created session %q for %s on %s\n", testRepoSession, testRepo, cenciSocket); h.stdout.String() != want {
+		t.Errorf("stdout = %q, want %q", h.stdout.String(), want)
+	}
+	if !h.sessionExists(testRepoSession) {
+		t.Error("the repo session was not created")
+	}
+
+	calls := h.calls()
+	creates := callsFor(calls, "new-session", "-d -s ")
+	if len(creates) != 2 {
+		t.Fatalf("new-session calls = %v, want the cenci session then the repo session", subcommands(creates))
+	}
+	if !strings.HasSuffix(creates[0].args, " new-session -d -s "+up.SessionName) {
+		t.Errorf("first create = %q, want the cenci session", creates[0].args)
+	}
+	if !strings.HasSuffix(creates[1].args, " new-session -d -s "+testRepoSession) {
+		t.Errorf("second create = %q, want exactly `new-session -d -s %s` (no -c, no window command)", creates[1].args, testRepoSession)
+	}
+	windows := callsFor(calls, "new-window", "")
+	if len(windows) != 1 || !strings.Contains(windows[0].args, "-t =cenci:") {
+		t.Errorf("new-window calls = %v, want only the cenci session's board window", windows)
+	}
+	h.assertAttached()
+}
+
+// P7: an existing repo session is left alone, nothing is printed, and the
+// cenci session is still entered.
+func TestRunLeavesExistingRepoSessionAlone(t *testing.T) {
+	h := newHarness(t)
+	h.markSession("session", testRepoSession)
+
+	if err := up.Run(context.Background(), h.repoOpts()); err != nil {
+		t.Fatalf("Run: %v, want nil", err)
+	}
+
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want nothing for a session this run did not create", h.stdout.String())
+	}
+	if creates := callsFor(h.calls(), "new-session", "-s "+testRepoSession); len(creates) != 0 {
+		t.Errorf("repo session creates = %v, want none", creates)
+	}
+	if h.stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", h.stderr.String())
+	}
+	h.assertAttached()
+}
+
+// P26: losing the create race for the repo session re-probes, continues as
+// existing and exits clean.
+func TestRunLostRaceForRepoSessionContinuesAsExisting(t *testing.T) {
+	h := newHarness(t)
+	h.markSession("race", testRepoSession)
+
+	if err := up.Run(context.Background(), h.repoOpts()); err != nil {
+		t.Fatalf("Run: %v, want nil (the rival run created the repo session)", err)
+	}
+
+	calls := h.calls()
+	if n := len(callsFor(calls, "new-session", "-s "+testRepoSession)); n != 1 {
+		t.Errorf("repo session creates = %d, want 1", n)
+	}
+	if n := len(callsFor(calls, "has-session", "-t ="+testRepoSession)); n != 2 {
+		t.Errorf("repo session probes = %d, want 2 (before and after the failed create)", n)
+	}
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want nothing: the rival run created the session", h.stdout.String())
+	}
+	if h.stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want empty", h.stderr.String())
+	}
+	h.assertAttached()
+}
+
+// A failed repo-session create warns once on stderr and the run still ensures
+// the cenci session and attaches, exit clean.
+func TestRunRepoSessionCreateFailureWarnsAndStillAttaches(t *testing.T) {
+	h := newHarness(t)
+	h.markSession("fail-new-session", testRepoSession)
+
+	if err := up.Run(context.Background(), h.repoOpts()); err != nil {
+		t.Fatalf("Run: %v, want nil (a failed repo session only warns)", err)
+	}
+
+	var lines []string
+	for _, l := range strings.Split(h.stderr.String(), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("stderr = %q, want exactly one warning line", h.stderr.String())
+	}
+	for _, want := range []string{"cenci up: warning:", fmt.Sprintf("%q", testRepoSession), "boom: server exploded"} {
+		if !strings.Contains(lines[0], want) {
+			t.Errorf("warning %q lacks %q", lines[0], want)
+		}
+	}
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want no created line", h.stdout.String())
+	}
+	if h.sessionExists(testRepoSession) {
+		t.Error("the repo session exists although its create failed")
+	}
+	if !h.sessionExists(up.SessionName) {
+		t.Error("the cenci session was not ensured")
+	}
+	h.assertAttached()
+}
+
+// cenci autonomy setup (StartDetached) ensures only its own session: a repo
+// named in Opts is not its concern.
+func TestDetachedSetupIgnoresRepoSession(t *testing.T) {
+	h := newHarness(t)
+
+	if err := up.StartDetached(context.Background(), h.repoOpts(), "existing"); err != nil {
+		t.Fatal(err)
+	}
+
+	if h.sessionExists(testRepoSession) {
+		t.Error("StartDetached created the repo session")
+	}
+	if h.stdout.Len() != 0 {
+		t.Errorf("stdout = %q, want empty", h.stdout.String())
 	}
 }

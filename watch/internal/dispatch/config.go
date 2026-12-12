@@ -115,12 +115,15 @@ func parseStopQuestions(raw json.RawMessage) (string, error) {
 // Config is the resolved dispatch policy: built-in defaults with a config.json
 // "dispatch" block merged over them.
 type Config struct {
-	Repos              []RepoConfig
-	ConcurrencyCap     int
-	MemoryHeadroom     int           // percent of a container's memory limit that must be free to pick up (#1290); 0 disables
-	OOMRetryBudget     int           // OOM-classified recoveries per ticket before it is marked dispatch-failed (#1291); 0 fails the first
-	OOMBackoff         time.Duration // wait after an OOM retry before the ticket is picked up again (#1291); 0 disables
-	NeedInputThreshold int
+	Repos          []RepoConfig
+	ConcurrencyCap int
+	MemoryHeadroom int           // percent of a container's memory limit that must be free to pick up (#1290); 0 disables
+	OOMRetryBudget int           // OOM-classified recoveries per ticket before it is marked dispatch-failed (#1291); 0 fails the first
+	OOMBackoff     time.Duration // wait after an OOM retry before the ticket is picked up again (#1291); 0 disables
+	// SessionMissingPasses (#1710) is how many consecutive probed passes find a
+	// repo's configured session absent before the loop raises its stall notice.
+	SessionMissingPasses int
+	NeedInputThreshold   int
 	// DailyQuota (#1566) is the dispatch launches allowed per local calendar
 	// day, counted in the persisted capacity store. nil means off (the default,
 	// and the explicit "off"): nothing is counted, read or written. 0 pauses
@@ -230,6 +233,9 @@ const (
 	// defaultOOMBackoff is how long an OOM-recovered ticket waits before
 	// re-dispatch (#1291).
 	defaultOOMBackoff = 10 * time.Minute
+	// defaultSessionMissingPasses is how many consecutive probed passes find a
+	// repo's session absent before the loop raises its stall notice (#1710).
+	defaultSessionMissingPasses = 3
 )
 
 // DefaultConfig returns the built-in policy used when no config file (or no
@@ -240,6 +246,7 @@ func DefaultConfig() Config {
 		MemoryHeadroom:         defaultMemoryHeadroom,
 		OOMRetryBudget:         defaultOOMRetryBudget,
 		OOMBackoff:             defaultOOMBackoff,
+		SessionMissingPasses:   defaultSessionMissingPasses,
 		NeedInputThreshold:     1,
 		PlanStalenessTolerance: 5,
 		DefaultAgent:           "claude",
@@ -265,9 +272,12 @@ type dispatchFile struct {
 	// OOMRetryBudget and OOMBackoff (#1291) are RawMessage for the same reason
 	// as MemoryHeadroom: a JSON null must reach the parser and be rejected, and
 	// an explicit 0 / "0" must stay distinguishable from an unset key.
-	OOMRetryBudget     json.RawMessage `json:"oomRetryBudget,omitempty"`
-	OOMBackoff         json.RawMessage `json:"oomBackoff,omitempty"`
-	NeedInputThreshold *int            `json:"needInputThreshold"`
+	OOMRetryBudget json.RawMessage `json:"oomRetryBudget,omitempty"`
+	OOMBackoff     json.RawMessage `json:"oomBackoff,omitempty"`
+	// SessionMissingPasses (#1710) is a RawMessage for the same reason: a JSON
+	// null must reach parseSessionMissingPasses and be rejected.
+	SessionMissingPasses json.RawMessage `json:"sessionMissingPasses,omitempty"`
+	NeedInputThreshold   *int            `json:"needInputThreshold"`
 	// DailyQuota (#1566) is a RawMessage for the same reason as MemoryHeadroom:
 	// a JSON null must reach parseDailyQuota and be rejected, and the string
 	// "off" must stay distinguishable from an integer.
@@ -341,6 +351,10 @@ func LoadConfig(path string) (Config, error) {
 		if err != nil {
 			return cfg, fmt.Errorf("config %s: dispatch.dailyQuota %w", path, err)
 		}
+		sessionMissingPasses, err := parseSessionMissingPasses(f.Dispatch.SessionMissingPasses)
+		if err != nil {
+			return cfg, fmt.Errorf("config %s: dispatch.sessionMissingPasses %w", path, err)
+		}
 		// Validate every repo's filters before mergeConfig so an invalid block
 		// returns the unmerged defaults, like the errors above: the pass is
 		// skipped by the caller, never run with a widened (unrestricted) repo.
@@ -376,6 +390,9 @@ func LoadConfig(path string) (Config, error) {
 		}
 		if oomBackoff != nil {
 			cfg.OOMBackoff = *oomBackoff
+		}
+		if sessionMissingPasses != nil {
+			cfg.SessionMissingPasses = *sessionMissingPasses
 		}
 		cfg.DailyQuota = dailyQuota
 		cfg.LegacyTopLevelSession = legacyTopLevelSessionSet(f.Dispatch.LegacySession)
@@ -431,6 +448,29 @@ func parseOOMRetryBudget(raw json.RawMessage) (*int, error) {
 		return nil, fmt.Errorf("%s: %w", form, err)
 	}
 	if v < 0 {
+		return nil, fmt.Errorf("%s, got %d", form, v)
+	}
+	return &v, nil
+}
+
+// parseSessionMissingPasses validates dispatch.sessionMissingPasses (#1710): nil
+// when the key is absent (the default applies), else an integer >= 1. A null,
+// non-integer, string, zero or negative value is an error, never a silent
+// default, so a typo can never quietly make the loop stall on its first absent
+// pass or never. The error starts mid-sentence (see parseMemoryHeadroom).
+func parseSessionMissingPasses(raw json.RawMessage) (*int, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	const form = "must be an integer >= 1"
+	if isJSONNull(raw) {
+		return nil, errors.New(form + ", got null")
+	}
+	var v int
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return nil, fmt.Errorf("%s: %w", form, err)
+	}
+	if v < 1 {
 		return nil, fmt.Errorf("%s, got %d", form, v)
 	}
 	return &v, nil

@@ -15,8 +15,10 @@ import (
 
 // loopCheckInterval bounds configuration latency without changing dispatch
 // cadence. The supervisor polls at least this often and runs passes only at
-// their configured deadlines.
-const loopCheckInterval = 60 * time.Second
+// their configured deadlines. It is a var only as a test seam, like the package's
+// other seams: a test that drives RunCombinedLoop shortens it and must restore it
+// with t.Cleanup.
+var loopCheckInterval = 60 * time.Second
 
 type combinedScheduler struct {
 	enabled       bool
@@ -79,6 +81,7 @@ func RunCombinedLoop(ctx context.Context, configPath string, ctrl run.Controller
 	var windows []watch.WindowState
 	var headroom map[string]float64
 	var scheduler combinedScheduler
+	stall := newStallTracker()
 
 	for {
 		cfg, ok := reloadConfig(configPath, out)
@@ -94,11 +97,13 @@ func RunCombinedLoop(ctx context.Context, configPath string, ctrl run.Controller
 			state.Enabled = false
 			state.PassRunning = false
 			state.LastError = ""
+			state.Stalled = nil
 			windows = nil
 			headroom = nil
+			stall.reset()
 			publish(ctx, attention, &state, nil, nil)
 		} else if runPass {
-			runCombinedPass(ctx, cfg, ctrl, mut, out, store, attention, &state, &windows, &headroom)
+			runCombinedPass(ctx, cfg, ctrl, mut, out, store, attention, &state, &windows, &headroom, stall)
 			scheduler.complete(time.Now(), cfg)
 			wait = minDuration(loopCheckInterval, effectiveInterval(cfg.DaemonInterval))
 		}
@@ -138,22 +143,37 @@ func combinedTick(ctx context.Context, configPath string, ctrl run.Controller, m
 		state.Enabled = false
 		state.PassRunning = false
 		state.LastError = ""
+		state.Stalled = nil
 		*windows = nil
 		*headroom = nil
 		publish(ctx, attention, state, nil, nil)
 		return loopCheckInterval
 	}
-	runCombinedPass(ctx, cfg, ctrl, mut, out, store, attention, state, windows, headroom)
+	runCombinedPass(ctx, cfg, ctrl, mut, out, store, attention, state, windows, headroom, nil)
 	return effectiveInterval(cfg.DaemonInterval)
 }
 
-func runCombinedPass(ctx context.Context, cfg Config, ctrl run.Controller, mut TicketMutator, out io.Writer, store ReconcileStore, attention chan<- watch.AttentionUpdate, state *watch.DispatchState, windows *[]watch.WindowState, headroom *map[string]float64) {
+// runCombinedPass runs one dispatch pass and one reconcile pass and publishes the
+// result. stall (#1710) is the loop-owned absence tracker, nil for the test-only
+// combinedTick: only a pass given one asks dispatch for its session report, feeds
+// the tracker with it and publishes the stalled repos. The stall entries and the
+// reconcile badges (*windows) are separate lists merged only at publish, so the
+// badge retention below can never keep, duplicate or drop a stall entry, and the
+// start-of-pass publish carries the stalls the previous pass raised instead of
+// flickering them off for the length of the pass.
+func runCombinedPass(ctx context.Context, cfg Config, ctrl run.Controller, mut TicketMutator, out io.Writer, store ReconcileStore, attention chan<- watch.AttentionUpdate, state *watch.DispatchState, windows *[]watch.WindowState, headroom *map[string]float64, stall *stallTracker) {
 	state.Enabled = true
 	state.Interval = stateInterval(cfg.DaemonInterval)
 	state.PassRunning = true
-	publish(ctx, attention, state, *windows, *headroom)
+	state.Stalled = stall.records()
+	publish(ctx, attention, state, withStallWindows(*windows, stall), *headroom)
 
-	decisions, dispatchErr := RunOnce(cfg, ctrl, mut, false, out)
+	var report *sessionReport
+	if stall != nil {
+		report = &sessionReport{}
+	}
+	decisions, dispatchErr := runOnce(cfg, ctrl, mut, false, out, report)
+	stall.observe(cfg, report, out)
 	result, reconcileErr := RunReconcileOnce(cfg, mut, false, out, store)
 
 	state.PassRunning = false
@@ -177,7 +197,21 @@ func runCombinedPass(ctx context.Context, cfg Config, ctrl run.Controller, mut T
 		*windows = append(failedWindows(result.Failed), escalatedWindows(result.Escalated)...)
 	}
 	*headroom = computeHeadroom(cfg)
-	publish(ctx, attention, state, *windows, *headroom)
+	state.Stalled = stall.records()
+	publish(ctx, attention, state, withStallWindows(*windows, stall), *headroom)
+}
+
+// withStallWindows is the attention list to publish: the reconcile badges plus
+// the tracker's stall entries, as a fresh slice so the published update never
+// aliases either source. With no stall entry it is the badges themselves.
+func withStallWindows(badges []watch.WindowState, stall *stallTracker) []watch.WindowState {
+	stalls := stall.windows()
+	if len(stalls) == 0 {
+		return badges
+	}
+	merged := make([]watch.WindowState, 0, len(badges)+len(stalls))
+	merged = append(merged, badges...)
+	return append(merged, stalls...)
 }
 
 // sanitizeLastError normalizes a pass error for safe inclusion in the
