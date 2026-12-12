@@ -228,8 +228,8 @@ func (e *ciCapEnv) gh(args ...string) (string, string, error) {
 		return "[]", "", nil
 	case len(args) > 1 && args[0] == "issue" && args[1] == "view":
 		switch ciCapJSONField(args) {
-		case "labels":
-			return `{"labels":[{"name":"automerge:ok"}]}`, "", nil
+		case "labels,body": // #1706: the closing issue's labels and its sized body
+			return sizedLabelsOK, "", nil
 		case "parent":
 			return `{"parent":{"number":900}}`, "", nil
 		case "state,subIssues":

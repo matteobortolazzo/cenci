@@ -18,8 +18,11 @@ type automergeStatusJSON struct {
 	Repo    *struct {
 		Root   string `json:"root"`
 		Scopes []struct {
-			Scope   string `json:"scope"`
-			Present bool   `json:"present"`
+			Scope           string `json:"scope"`
+			Present         bool   `json:"present"`
+			Malformed       bool   `json:"malformed"`
+			MalformedReason string `json:"malformed_reason"`
+			MaxSize         string `json:"max_size"`
 		} `json:"scopes"`
 	} `json:"repo,omitempty"`
 }
@@ -133,6 +136,59 @@ func TestAutomergeStatus_JSONIncludesRepoPolicyScopes(t *testing.T) {
 	if webPresent, ok := present["web"]; !ok || webPresent {
 		t.Errorf("scope web = (%v, found %v), want reported absent", webPresent, ok)
 	}
+	// #1706: --json adds the resolved maxSize (max_size) to a present scope.
+	for _, s := range got.Repo.Scopes {
+		if s.Scope == "api" && s.MaxSize != "S" {
+			t.Errorf("scope api max_size = %q, want the absent maxSize resolved to %q (scopes: %+v)", s.MaxSize, "S", got.Repo.Scopes)
+		}
+	}
+}
+
+// P23 over --json: caps above the implicit S bound (25 files, 800 lines, no
+// maxSize) decode as a malformed scope carrying babysit's doc-naming reason and
+// no resolved max_size.
+func TestAutomergeStatus_JSONCarriesMalformedReasonForCapsAboveTheSizeBound(t *testing.T) {
+	repoDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoDir, ".cenci"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoConfig := `{
+  "automerge": {"maxChangedFiles": 25, "maxDiffLines": 800}
+}`
+	if err := os.WriteFile(filepath.Join(repoDir, ".cenci", "config.json"), []byte(repoConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	out, err := exec.Command(binaryPath, "automerge", "status", "--config", filepath.Join(t.TempDir(), "config.json"), "--dir", repoDir, "--json").Output()
+	if err != nil {
+		t.Fatalf("automerge status --json: %v\n%s", err, out)
+	}
+	var got automergeStatusJSON
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("decoding status JSON: %v\n%s", err, out)
+	}
+	if got.Repo == nil {
+		t.Fatalf("repo section missing from %s", out)
+	}
+	found := false
+	for _, s := range got.Repo.Scopes {
+		if s.Scope != "" {
+			continue
+		}
+		found = true
+		if !s.Malformed {
+			t.Errorf("top-level scope malformed = false, want true (scope: %+v)", s)
+		}
+		if !strings.Contains(s.MalformedReason, "flow/docs/ticket-sizing.md") {
+			t.Errorf("top-level malformed_reason = %q, want it to name flow/docs/ticket-sizing.md", s.MalformedReason)
+		}
+		if s.MaxSize != "" {
+			t.Errorf("top-level max_size = %q, want it absent for a malformed scope", s.MaxSize)
+		}
+	}
+	if !found {
+		t.Fatalf("no top-level scope in %s", out)
+	}
 }
 
 // automergeStatusLines runs `automerge status` over a repo whose
@@ -184,7 +240,7 @@ func TestAutomergeStatus_ProjectWithoutBlockInheritsValidTopLevel(t *testing.T) 
 }`)
 	requireStatusLine(t, lines, "  api: inherits top-level")
 	requireStatusLine(t, lines, "  ui: inherits top-level")
-	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 method=squash protected=1")
+	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 maxSize=S method=squash protected=1")
 	requireNoStatusLine(t, lines, "  api: absent — denies (policy absent)")
 	requireNoStatusLine(t, lines, "  ui: absent — denies (policy absent)")
 }
@@ -202,8 +258,62 @@ func TestAutomergeStatus_ProjectWithOwnBlockReportedAsBefore(t *testing.T) {
   ],
   "automerge": {"maxChangedFiles": 10, "maxDiffLines": 400}
 }`)
-	requireStatusLine(t, lines, "  api: files<=8 lines<=300 method=squash protected=1")
-	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 method=squash protected=0")
+	requireStatusLine(t, lines, "  api: files<=8 lines<=300 maxSize=S method=squash protected=1")
+	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 maxSize=S method=squash protected=0")
+}
+
+// P13: each scope's resolved maxSize is printed on the same line as its caps: M
+// when the block opts in, S when the key is absent or explicitly S.
+func TestAutomergeStatus_PrintsEachScopesMaxSizeOnTheCapsLine(t *testing.T) {
+	lines := automergeStatusLines(t, `{
+  "projects": [
+    {"slug": "api", "path": "packages/api", "automerge": {"maxChangedFiles": 30, "maxDiffLines": 2000, "maxSize": "M", "mergeMethod": "squash"}},
+    {"slug": "ui", "path": "packages/ui", "automerge": {"maxChangedFiles": 5, "maxDiffLines": 100, "maxSize": "S"}}
+  ],
+  "automerge": {"maxChangedFiles": 10, "maxDiffLines": 400}
+}`)
+	requireStatusLine(t, lines, "  api: files<=30 lines<=2000 maxSize=M method=squash protected=0")
+	requireStatusLine(t, lines, "  ui: files<=5 lines<=100 maxSize=S method=squash protected=0")
+	requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 maxSize=S method=squash protected=0")
+}
+
+// P23: 25 files and 800 lines with no maxSize is malformed in enforcement, and
+// status reports the scope as malformed under babysit's own reason naming
+// flow/docs/ticket-sizing.md. A project inheriting that block denies with the same
+// reason, and a scope with its own valid M block is unaffected.
+func TestAutomergeStatus_CapsAboveTheSizeBoundReportMalformedWithTheDocNamingReason(t *testing.T) {
+	const reason = "automerge policy caps exceed the maxSize bound (see flow/docs/ticket-sizing.md)"
+	lines := automergeStatusLines(t, `{
+  "projects": [
+    {"slug": "api", "path": "packages/api"},
+    {"slug": "ui", "path": "packages/ui", "automerge": {"maxChangedFiles": 25, "maxDiffLines": 800, "maxSize": "M"}}
+  ],
+  "automerge": {"maxChangedFiles": 25, "maxDiffLines": 800}
+}`)
+	requireStatusLine(t, lines, "  top-level: malformed — denies ("+reason+")")
+	requireStatusLine(t, lines, "  api: inherits top-level — denies ("+reason+")")
+	requireStatusLine(t, lines, "  ui: files<=25 lines<=800 maxSize=M method=squash protected=0")
+}
+
+// A maxSize that is not exactly "S" or "M" (L, null, a number) makes that block
+// malformed under babysit's generic reason; the file itself stays readable, so
+// the other scopes still print.
+func TestAutomergeStatus_InvalidMaxSizeReportsMalformedWithoutUnreadingTheFile(t *testing.T) {
+	for _, value := range []string{`"L"`, `null`, `5`, `""`} {
+		t.Run(value, func(t *testing.T) {
+			lines := automergeStatusLines(t, `{
+  "projects": [{"slug": "api", "path": "packages/api", "automerge": {"maxChangedFiles": 8, "maxDiffLines": 300, "maxSize": `+value+`}}],
+  "automerge": {"maxChangedFiles": 10, "maxDiffLines": 400}
+}`)
+			requireStatusLine(t, lines, "  api: malformed — denies (automerge policy malformed)")
+			requireStatusLine(t, lines, "  top-level: files<=10 lines<=400 maxSize=S method=squash protected=0")
+			for _, l := range lines {
+				if strings.HasPrefix(l, "Repo policy: unreadable") {
+					t.Errorf("status reported the whole file unreadable for a bad maxSize: %q", l)
+				}
+			}
+		})
+	}
 }
 
 func TestAutomergeStatus_ProjectWithoutBlockDeniesWhenTopLevelMalformed(t *testing.T) {
@@ -212,7 +322,7 @@ func TestAutomergeStatus_ProjectWithoutBlockDeniesWhenTopLevelMalformed(t *testi
   "automerge": {"maxChangedFiles": 10}
 }`)
 	requireStatusLine(t, lines, "  api: inherits top-level — denies (automerge policy malformed)")
-	requireStatusLine(t, lines, "  top-level: malformed — denies (needs positive maxChangedFiles and maxDiffLines)")
+	requireStatusLine(t, lines, "  top-level: malformed — denies (automerge policy malformed)")
 	requireNoStatusLine(t, lines, "  api: inherits top-level")
 }
 

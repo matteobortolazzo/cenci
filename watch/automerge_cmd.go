@@ -149,9 +149,12 @@ func renderAutomergeState(enabled bool, configPath string, repo *automergeRepoSt
 			case !s.Present:
 				fmt.Fprintf(&b, "  %s: absent — denies (policy absent)\n", name)
 			case s.Malformed:
-				fmt.Fprintf(&b, "  %s: malformed — denies (needs positive maxChangedFiles and maxDiffLines)\n", name)
+				// babysit's own reason for the block (#1706): it names the
+				// failure (a bad maxSize, or caps over the size's bound with the
+				// flow/docs/ticket-sizing.md pointer), not a fixed hint.
+				fmt.Fprintf(&b, "  %s: malformed — denies (%s)\n", name, s.MalformedReason)
 			default:
-				fmt.Fprintf(&b, "  %s: files<=%d lines<=%d method=%s protected=%d\n", name, s.MaxChangedFiles, s.MaxDiffLines, s.MergeMethod, s.ProtectedPaths)
+				fmt.Fprintf(&b, "  %s: files<=%d lines<=%d maxSize=%s method=%s protected=%d\n", name, s.MaxChangedFiles, s.MaxDiffLines, s.MaxSize, s.MergeMethod, s.ProtectedPaths)
 			}
 		}
 		fmt.Fprintf(&b, "Per-ticket grant: each issue a PR closes additionally needs the automerge:ok label (granted at /cenci:refine).\n")

@@ -18,13 +18,25 @@ the numbers below are theirs and must never be restated with different values.
 | Size | Shape | Hard proxies for the PR | Review and merge |
 |---|---|---|---|
 | **S** | One concern in one project; no schema change; no path in the automerge protected list | `<= 10 changed files, <= 400 changed lines` | Bot review; automergeable |
-| **M** | One feature slice; API plus UI allowed; at most one migration; one or two delegation lanes | `<= 30 changed files, <= 2,000 changed lines` | Bot review plus founder skim — **the default** |
+| **M** | One feature slice; API plus UI allowed; at most one migration; one or two delegation lanes | `<= 30 changed files, <= 2,000 changed lines` | Bot review plus founder skim unless the repo sets `maxSize: "M"` — **the default** |
 | **L** | Several coupled slices with a recorded reason they cannot ship as stacked M PRs, or an explicitly accepted unchanged original-M estimate correction as defined below; always several delegation lanes with exclusive file ownership | `<= 60 changed files, <= 5,000 changed lines` | Bot review plus a full founder read |
 
 Changed lines are **insertions plus deletions over the whole PR, generated files and lockfiles
-included**. Anything beyond L is **split, never written as one ticket**. The S proxies are the
-automerge thresholds in `.cenci/config.json` (`maxChangedFiles` 10 / `maxDiffLines` 400): the
-automerge gate stays at the S bound, and the two must change together.
+included**. Anything beyond L is **split, never written as one ticket**.
+
+### The automerge size rule
+
+Which sizes may automerge is configurable per repo through `automerge.maxSize` in
+`.cenci/config.json`: **`S` is the default** (an absent key means `S`), **`M` is an opt-in**,
+and **`L` is never automergeable**. Each `automerge` block's `maxChangedFiles` / `maxDiffLines`
+caps must sit at or below the bound of its own `maxSize` (S: 10 files / 400 lines; M: 30 files /
+2,000 lines), or the block is malformed and holds with a reason naming this file. Babysit also
+reads each closing ticket's `### Size Estimate:` letter and holds a PR whose ticket exceeds the
+effective `maxSize`, and it applies the smaller of the policy caps and the bound of the smallest
+closing-ticket letter, so a ticket written S is held to the S bound even under an `M` opt-in.
+
+**Risk statement:** an `M` opt-in merges M PRs with bot review only. The founder skim in the
+table's M row is what that opt-in gives up, and babysit adds no extra merge condition for it.
 
 ### The bound lines, verbatim
 
@@ -71,6 +83,8 @@ The estimate is checked at four points, each against the same table:
    size above its ticket is flagged in the body and to the founder, and must not be merged on
    green checks alone. An accepted correction preserves ticket M and carries its accepted L,
    evidence and actual human acceptance into the PR; it still requires full founder review.
+   `cenci babysit` enforces the same bounds at merge time through its `size` stage (see
+   [The automerge size rule](#the-automerge-size-rule)).
 
 ## Lane size and context budget
 
@@ -356,12 +370,14 @@ Evidence is still required for the parent (aggregate totals) and for every child
 
 ## Mapping to S/M/L
 
-- **S** — one concern in one project. One ticket, one PR, no split; eligible for automerge.
-- **M** — one feature slice. One ticket, one PR, no split. The default.
+- **S** — one concern in one project. One ticket, one PR, no split; eligible for automerge by
+  default.
+- **M** — one feature slice. One ticket, one PR, no split. The default; eligible for automerge
+  only where the repo opts in with `automerge.maxSize: "M"`.
 - **L** — several coupled slices, or an explicitly accepted unchanged original-M correction.
   One ticket, one PR, several lanes; ordinary L needs a recorded reason why the slices cannot
   ship as stacked M PRs; accepted corrections need the human's one-PR rationale. An L estimate on a split child never
-  triggers a split — it triggers the parent re-partition escalation above.
+  triggers a split — it triggers the parent re-partition escalation above. Never automergeable.
 - **Beyond L** — split, never written as one ticket.
 
 ## For skill/agent authors
@@ -372,5 +388,6 @@ skill. Keep references to it as short trigger lines ("size against the table in
 `docs/ticket-sizing.md`") and quote the bound lines verbatim from the block above rather than
 restating the numbers in prose — the table lives here, once, so wording cannot drift between
 touchpoints. `scripts/pr-size.sh` under `skills/implement/` is the executable form of the same
-table; a change to the bounds updates the Velka source, this file, that script, and
-`.cenci/config.json`'s S-bound automerge thresholds together.
+table; a change to the bounds updates the Velka source, this file, that script,
+`watch/internal/babysit/automerge.go` (`sizeBounds`, the automerge gate's mirror of the S and M
+bounds) and `.cenci/config.json`'s S-bound automerge thresholds together.

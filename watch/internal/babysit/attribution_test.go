@@ -112,9 +112,9 @@ func TestConfirmedMergeAttributionBodyCarriesSkippedSuffix(t *testing.T) {
 		{out: skippedChecks},
 		{out: `[]`},
 		{out: `[]`},
-		{out: `{"labels":[{"name":"automerge:ok"}]}`},
+		{out: sizedLabelsOK},
 		{out: grantDefaultMain},
-		{out: `{"automerge":{"maxChangedFiles":10,"maxDiffLines":500,"mergeMethod":"squash"}}`},
+		{out: sizePolicyS},
 		{out: `{"squash":true,"merge":false,"rebase":true}`},
 		{out: queueProbeResponse(false, false, "abc")},
 	}
@@ -123,8 +123,8 @@ func TestConfirmedMergeAttributionBodyCarriesSkippedSuffix(t *testing.T) {
 		skippedChecks,
 		`[]`,
 		`[]`,
-		`{"labels":[{"name":"automerge:ok"}]}`,
-		`{"automerge":{"maxChangedFiles":10,"maxDiffLines":500,"mergeMethod":"squash"}}`,
+		sizedLabelsOK,
+		sizePolicyS,
 		queueProbeResponse(false, false, "abc"),
 	)...)
 	script = append(script,
