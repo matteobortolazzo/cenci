@@ -135,6 +135,24 @@ overwrite only the fields the skill manages), a hand-added `security` block is *
 untouched** across re-configuration. Do **not** add `security` to the migration-removal list
 below — it is a supported optional field, not a legacy one.
 
+The `sizing` field is optional and is **never written by a configure prompt** — there is no
+question for it, and a hand-added `sizing` block is preserved untouched across
+re-configuration (do **not** add `sizing` to the migration-removal list below either). Schema:
+- `sizing.generatedPaths` — an array of path-glob strings declaring generated files (lockfiles,
+  snapshots, vendored output), with the semantics of the automerge protected-paths list:
+  anchored at the repo root, `*` spans `/`, case-insensitive, and a trailing `/` or a bare
+  directory name covers everything beneath it. Sizing compares the S, M and L file and line proxies against the
+  hand-written total only (every changed path that matches no entry), and caps the generated
+  total at a fixed ceiling of <= 60 generated files, <= 10,000 generated changed lines, a cenci
+  extension to the Velka table that is not configurable (`docs/ticket-sizing.md`). An entry made
+  only of `*` characters is ignored, and a value that is not an array of strings is malformed
+  (every path counts as hand-written). `cenci planning generated-paths --json` reads it only
+  from the default-branch tip that `git ls-remote` confirms, so a branch edit never applies
+  itself, and any failed or inconclusive read means no globs. **Risk:** a declared glob removes
+  the matching files from the S, M and L proxies. The automerge caps (`automerge.maxChangedFiles`
+  and `automerge.maxDiffLines`), the automerge protected-paths list and every sensitive-path hold
+  are unaffected and still count every path.
+
 The `planning` field is optional. `### Autonomy Settings` question 13 in `phases/autonomy-settings.md` asks for it only
 when absent, defaulting to `interactive`. A key already present is reported verbatim and is never re-prompted, narrowed, or removed
 on a delta run; `--all` re-offers it with the committed value pre-selected. Merge semantics (step 6 in `phases/write-config.md`) preserve a

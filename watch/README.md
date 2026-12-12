@@ -1479,6 +1479,68 @@ closed. Exit status: `0` whenever the JSON was written (a failed read is a
 `status`, not a CLI failure), `1` when the JSON could not be written, `2` on a
 usage error.
 
+### Generated paths (`cenci planning generated-paths`)
+
+Reports a repo's `sizing.generatedPaths` — the globs the flow planning phase,
+the refine skill and the PR size line use to budget generated files (lockfiles,
+snapshots, vendored output) separately from hand-written change — as committed
+on the **remote-confirmed** default branch, so a repo's own branch can never
+reclassify its own changes as generated:
+
+```bash
+cenci planning generated-paths [--dir <path>] --json
+```
+
+`--dir` defaults to the current directory and must be a repository root with an
+`origin` remote naming `owner/name`. `--json` is required: without it the verb
+exits 2 with a one-line hint, as it does for an unknown flag or an extra
+argument.
+
+The trust anchor is the one `cenci planning sensitive-exemptions` uses (both
+read through the same code): the default branch name is the repository metadata
+`default_branch` (through `gh`); the verb runs `git ls-remote --exit-code origin
+refs/heads/<default>` and reads `.cenci/config.json` only with `git show
+<oid>:.cenci/config.json` at the tip that call reported. A working-tree edit, a
+local unpushed commit and a stale or moved tracking ref therefore never count.
+When the confirmed commit is missing locally the verb runs one bounded `git
+fetch --no-tags origin refs/heads/<default>` (repo hooks disabled) and checks
+again. Every git call is bounded by a timeout and runs with
+`--no-replace-objects`.
+
+The key is a top-level `sizing` object holding a `generatedPaths` array of glob
+strings. Lookup is exact: a wrong-case key such as `GeneratedPaths` reads as
+`absent`.
+
+The output is one JSON object:
+
+```json
+{"status":"ok","globs":["go.sum","docs/api/"],"ignored":0,"ref":"<commit id>","detail":""}
+```
+
+| Field | Meaning |
+|---|---|
+| `status` | `ok`, `absent`, `malformed`, `unconfirmed` or `unreadable` (below) |
+| `globs` | The validated globs, always an array (`[]` for every status but `ok`, and for an empty list) |
+| `ignored` | How many entries were dropped for being empty or made only of `*` (they would match every path); `0` unless `status` is `ok` |
+| `ref` | The confirmed default-branch commit the key was read at; empty when no commit was confirmed and readable (`unconfirmed`, and `unreadable` before a commit was read) |
+| `detail` | The failure class for `malformed`, `unconfirmed` and `unreadable`, empty otherwise. Git error text only: never `.cenci/config.json` content, and never a network call's stderr, which can echo a remote URL |
+
+| `status` | When |
+|---|---|
+| `ok` | The key is a well-formed array of strings (an empty array is `ok` with no globs) |
+| `absent` | The confirmed tip has no `.cenci/config.json`, no `sizing` object, or no `sizing.generatedPaths` key |
+| `malformed` | The file is not a JSON object, `sizing` is not an object, or the key is not an array of strings (an explicit `null` and one non-string element included); no partial list is returned |
+| `unconfirmed` | The remote tip could not be confirmed: `git ls-remote` failed or timed out, the default branch is not advertised, the output was malformed, or the commit is still missing after one fetch |
+| `unreadable` | Not a git repository, no usable `origin`, a failed or invalid default-branch metadata read, or a failed `git ls-tree`/`git show` |
+
+Only `ok` carries globs. Every other status means **no path is generated**:
+every changed path counts as hand-written, which is today's stricter sizing, so
+the read fails closed. Exit status: `0` whenever the JSON was written (a failed
+read is a `status`, not a CLI failure), `1` when the JSON could not be written,
+`2` on a usage error (a missing `--json`, an unknown flag or an extra
+argument). The glob semantics (`automerge.protectedPaths` rules) and how the
+globs change sizing are documented with the flow plugin, not here.
+
 ### Machine-local filters
 
 An optional `filters` object on a `dispatch.repos[]` entry narrows which tickets

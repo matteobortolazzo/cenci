@@ -1309,6 +1309,31 @@ run_check "${ROOT}"
 assert_has_result "config-examples" "fail" "case26e-2 sensitivePathExemptions given as a string instead of an array of strings fails"
 rm -rf "${ROOT}"
 
+# 26e-3 (#1708). sizing.generatedPaths is a registered array-of-strings key
+# under the top-level sizing object: a valid array passes config-examples, a bare
+# string is a config-schema finding.
+ROOT="$(mktemp -d)"
+setup_base "${ROOT}"
+mkdir -p "${ROOT}/docs"
+cat > "${ROOT}/docs/generated-paths.md" <<'EOF'
+# Generated paths
+
+```json
+{
+  "sizing": {
+    "generatedPaths": ["docs/api/generated/"]
+  }
+}
+```
+EOF
+run_check "${ROOT}"
+n_ce_fail="$(count_results "config-examples" "fail")"
+is_eq0 "${n_ce_fail}" || fail "case26e-3: a valid sizing.generatedPaths array must not fail config-examples (got ${n_ce_fail})"
+sed -i 's|\["docs/api/generated/"\]|"docs/api/generated/"|' "${ROOT}/docs/generated-paths.md"
+run_check "${ROOT}"
+assert_has_result "config-examples" "fail" "case26e-3 generatedPaths given as a string instead of an array of strings fails"
+rm -rf "${ROOT}"
+
 # 26f. playwrightCli is a configure-owned optional boolean.
 ROOT="$(mktemp -d)"
 setup_base "${ROOT}"
