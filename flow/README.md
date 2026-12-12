@@ -700,8 +700,8 @@ get their missing evidence reconstructed during planning. A human may explicitly
 unchanged original-M correction within L, including previously unbudgeted required work, with
 a one-PR rationale rather than an inseparability claim. Keep original M visible and accepted L
 and `### Size Acceptance` in the plan and PR, with full founder review and several exclusive
-M-bounded lanes. Unattended runs cannot infer approval; prior approval must match target, scope,
-supported estimate and ownership. Over-L work, incomplete evidence and uncovered requirements
+M-bounded lanes. Unattended runs cannot infer approval; prior approval is reused only under
+**Reuse within the accepted bound** in `docs/ticket-sizing.md`. Over-L work, incomplete evidence and uncovered requirements
 still stop. Refine now is interactive-only: in an interactive session, selecting **Refine now**
 immediately runs refinement in the same session, carrying
 child/parent, target, sibling partition/coverage, dependencies, evidence and Q&A. An unattended

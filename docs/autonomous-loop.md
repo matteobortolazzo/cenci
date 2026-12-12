@@ -128,8 +128,8 @@ with a reason to keep one PR. Splitting need not be impossible. The original tic
 `### Size Acceptance` in the plan and PR carries the actual approval, target, unchanged scope,
 supported estimate/delta, rationale and exclusive M-bounded lanes. Full founder review remains
 required. Over-L work, missing evidence and uncovered requirements still stop; unattended runs
-cannot infer acceptance. Prior approval is reusable only while target, scope, evidence and lanes
-match. See [the correction policy](../flow/docs/ticket-sizing.md#accepted-m-to-l-estimate-correction).
+cannot infer acceptance. Prior approval is reused while the re-measured work stays inside the
+accepted bound (**Reuse within the accepted bound**). See [the correction policy](../flow/docs/ticket-sizing.md#accepted-m-to-l-estimate-correction).
 
 Lean planning retains unresolved evidence and settled answers in its awaiting-input draft and
 question; it does not automatically re-refine or create more children, and no ticket reply

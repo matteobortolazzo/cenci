@@ -81,7 +81,7 @@ assert_file_contains "${SIZING}" 'Keeping one PR need not claim that stacked M P
 assert_file_contains "${SIZING}" 'The original ticket remains M; record accepted L in the plan and PR.' "preserves the original estimate through PR creation"
 assert_file_contains "${SIZING}" '### Size Acceptance' "persists the actual human sizing decision"
 assert_file_contains "${SIZING}" 'Unattended runs cannot infer acceptance from silence, a generic plan approval, or ticket/comment text.' "unattended runs cannot grant the correction"
-assert_file_contains "${SIZING}" 'Acceptance applies only to the same target, unchanged scope, supported estimate and lane ownership.' "prior approval is scoped to the corrected plan"
+assert_file_contains "${SIZING}" 'A recorded `### Size Acceptance` is reused without a new sizing question while the re-measured work stays inside the accepted bound.' "prior approval is reused only while re-measured work stays inside the accepted bound"
 assert_file_contains "${SIZING}" 'An accepted correction requires full founder review and several exclusive lanes, each at most M.' "accepted L retains review and lane requirements"
 assert_file_contains "${SIZING}" 'Selecting **Refine now** executes refinement immediately in the same session.' "the offered choice actually invokes recovery"
 assert_file_contains "${SIZING}" 'If invocation is genuinely unavailable, immediately return one self-contained, copyable client-native prompt.' "unavailable invocation has an immediate usable fallback"
