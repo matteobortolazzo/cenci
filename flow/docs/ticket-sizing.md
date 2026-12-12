@@ -22,7 +22,7 @@ the numbers below are theirs and must never be restated with different values.
 | **L** | Several coupled slices with a recorded reason they cannot ship as stacked M PRs, or an explicitly accepted unchanged original-M estimate correction as defined below; always several delegation lanes with exclusive file ownership | `<= 60 changed files, <= 5,000 changed lines` | Bot review plus a full founder read |
 
 Changed lines are **insertions plus deletions over the whole PR, generated files and lockfiles
-included**. Anything beyond L is **split, never written as one ticket**.
+included**. When a repo declares generated paths, the S, M and L file and line proxies are compared against the hand-written totals only; generated work has its own fixed ceiling (see **Generated files** below). Anything beyond L is **split, never written as one ticket**.
 
 ### The automerge size rule
 
@@ -153,12 +153,15 @@ size estimate (after `### Size` inside a proposed child block):
 |---|---|---|
 | <repo-relative paths, including planned new files> | <requirement and existing pattern reused> | <low-high> |
 Total: <unique changed-file count or range> files; <low-high> changed lines.
+Hand-written: <files> files; <low-high> changed lines.
+Generated: <files> files; <low-high> changed lines.
+Generated globs matched: <list or none>
 Shape: <concerns, migrations, protected paths, and expected implementation lanes>.
 Uncertainty: <specific unresolved work and its budget, or None.>
 ```
 
 Include production changes, tests, fixtures, documentation, generated files and lockfiles
-in the same whole-PR estimate. Enumerate the affected files behind a component row and
+in the same whole-PR estimate. With generated paths declared, list generated files in their own rows so each total is separable, and choose the letter from the hand-written lines only. Enumerate the affected files behind a component row and
 count each changed file once; estimate changed lines, never the entire length of an existing
 file. Count insertions plus deletions. Cite the smallest existing implementation/test pattern
 that meets the acceptance criteria; do not budget an invented framework or unrelated cleanup.
@@ -368,6 +371,20 @@ An accepted unchanged original-M correction uses its separate bound and human ra
 beyond L is split and written with the honest rationale that the scope exceeds L, as before.
 Evidence is still required for the parent (aggregate totals) and for every child.
 
+## Generated files
+
+A repo can declare generated-file globs under `sizing.generatedPaths` in `.cenci/config.json`: an array of path globs with the `automerge.protectedPaths` semantics (anchored at the repo root, `*` spans `/`, case-insensitive, a trailing `/` or a bare directory name covers everything beneath it; an entry made only of `*` characters is ignored). Every consumer reads the key only through `cenci planning generated-paths --json`, from the default-branch tip that `git ls-remote` confirms during that call, never from the working tree or a feature branch, and any failed, malformed or inconclusive read means no globs, so every path counts as hand-written. Detecting generated files without configuration is out of scope, and there is no built-in lockfile glob. `scripts/pr-size.sh` matches ASCII case-insensitively, while Go's matcher also folds non-ASCII letters, so a glob with non-ASCII letters may not match in `pr-size.sh`, which then keeps the path hand-written (the stricter outcome).
+
+Sizing then reports two totals. The **hand-written** total is every changed path that matches no declared glob, and the **generated** total is every changed path that matches one. With no globs configured, write `Generated: 0 files; 0 changed lines (no generated globs configured)` and `Generated globs matched: none`.
+
+- **Proxies.** The S, M and L file and line proxies compare against the hand-written total only. Lane budgets (every lane at most one M) use hand-written totals too, and each generated path has exactly one owning lane.
+- **Fixed ceiling.** Generated work has its own ceiling of <= 60 generated files, <= 10,000 generated changed lines. This ceiling is a cenci extension to the Velka table, not part of it, and it is not configurable. A generated total above either number is `exceeds` and a hard stop: the Split Gate offers no Proceed or Accept option, and `scripts/pr-size.sh` prints a generated-ceiling flag line under the `Size:` line. Exactly 60 files and 10,000 lines is within.
+- **Shape checks use every path.** Generated paths keep every existing hold: a protected path still rejects S, a generated `*migrat*` path still counts as a migration for the shape check (none on S, at most one on M) and still fires the sensitive-path hold, and the automerge caps `maxChangedFiles` and `maxDiffLines` still count every changed line and file, generated ones included.
+- **Reviewer limit.** A path counts as generated because it matches a glob, whatever its diff contains. The glob says nothing about the content, and reviewing generated files remains the reviewer's job.
+- **Risk.** The risk to weigh is that a declared glob removes the matching files from the S, M and L proxies, so a hand-written change can hide behind a broad glob. Keep globs narrow, and review changes to the default branch's `.cenci/config.json` as policy.
+
+The Sizing Evidence template and the PR `## Size` section carry both totals and the globs that matched (`Hand-written:`, `Generated:` and `Generated globs matched:`).
+
 ## Mapping to S/M/L
 
 - **S** — one concern in one project. One ticket, one PR, no split; eligible for automerge by
@@ -390,4 +407,4 @@ restating the numbers in prose — the table lives here, once, so wording cannot
 touchpoints. `scripts/pr-size.sh` under `skills/implement/` is the executable form of the same
 table; a change to the bounds updates the Velka source, this file, that script,
 `watch/internal/babysit/automerge.go` (`sizeBounds`, the automerge gate's mirror of the S and M
-bounds) and `.cenci/config.json`'s S-bound automerge thresholds together.
+bounds) and `.cenci/config.json`'s S-bound automerge thresholds together. The generated ceiling lives in this file and `scripts/pr-size.sh` only: skills, agents and phases say "the fixed generated ceiling" and point here, and they always label it a cenci extension rather than part of the Velka table.

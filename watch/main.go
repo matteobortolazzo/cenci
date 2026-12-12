@@ -155,6 +155,8 @@ Commands:
   planning attended on|off|status    toggle or inspect the fleet-wide planning.attended narrowing switch (suppresses unattended lean-planning pickups on this machine)
   planning sensitive-exemptions [--dir PATH] --json
                                      print the repo's security.sensitivePathExemptions as committed at the remote-confirmed default-branch tip (status ok|absent|malformed|unconfirmed|unreadable; only ok carries exemptions)
+  planning generated-paths [--dir PATH] --json
+                                     print the repo's sizing.generatedPaths as committed at the remote-confirmed default-branch tip (status ok|absent|malformed|unconfirmed|unreadable; only ok carries globs)
   close                              close a finished/idle agent window
   pipeline                           drive the implement pipeline's stage state machine (prepare|plan|await-input|execute|review|finalize) plus mechanics verbs (label|worktree|worktree-cleanup|artifact|plan-check|followup)
   sandbox                            manage the sandbox container (build|build-base|prune|update-agent|update-plugins|reseed-creds|reap-orphans|ls|stop)

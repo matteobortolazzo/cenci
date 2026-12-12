@@ -125,21 +125,56 @@ func sensitiveExemptResult(status SensitiveExemptStatus, ref, detail string) Sen
 	return SensitiveExemptions{Status: status, Exemptions: make([]string, 0), Ref: ref, Detail: detail}
 }
 
-// resolveSensitiveExemptionsAt is ResolveSensitiveExemptions after the identity
-// check: dir is the repository root and repo its "owner/name", the key the
-// default-branch metadata read (defaultBranchFn) is asked about.
-func resolveSensitiveExemptionsAt(dir, repo string) SensitiveExemptions {
+// repoConfigTipStatus is the closed set of outcomes readRepoConfigAtConfirmedTip
+// reports. Each caller maps it onto its own closed status set; a value a
+// caller's switch does not name must read as unreadable (fail closed), never as
+// a success.
+type repoConfigTipStatus string
+
+const (
+	// repoConfigTipOK: the confirmed tip has .cenci/config.json and its content
+	// was read.
+	repoConfigTipOK repoConfigTipStatus = "ok"
+	// repoConfigTipAbsent: the confirmed tip has no .cenci/config.json.
+	repoConfigTipAbsent repoConfigTipStatus = "absent"
+	// repoConfigTipUnconfirmed: the default-branch tip could not be confirmed
+	// against the remote.
+	repoConfigTipUnconfirmed repoConfigTipStatus = "unconfirmed"
+	// repoConfigTipUnreadable: the default-branch name or the committed file
+	// could not be read at all.
+	repoConfigTipUnreadable repoConfigTipStatus = "unreadable"
+)
+
+// repoConfigRead is readRepoConfigAtConfirmedTip's result. Content is set only
+// for repoConfigTipOK. Ref is the confirmed commit when one was confirmed and
+// the failure happened after that (absent and the read failures), empty
+// otherwise. Detail is the failure class, never config content or a network
+// call's stderr.
+type repoConfigRead struct {
+	Status  repoConfigTipStatus
+	Content string
+	Ref     string
+	Detail  string
+}
+
+// readRepoConfigAtConfirmedTip reads .cenci/config.json at the default-branch
+// tip that `git ls-remote` confirms during this call (#1621, #1708), the trust
+// anchor shared by every committed-config planning reader: dir is the
+// repository root and repo its "owner/name", the key the default-branch
+// metadata read (defaultBranchFn) is asked about. An uncommitted edit, a local
+// unpushed commit or a moved tracking ref is never read.
+func readRepoConfigAtConfirmedTip(dir, repo string) repoConfigRead {
 	branch, err := defaultBranchFn(repo)
 	if err != nil {
-		return sensitiveExemptResult(SensitiveExemptUnreadable, "", "default branch metadata read failed: "+collapseLines(err.Error()))
+		return repoConfigRead{Status: repoConfigTipUnreadable, Detail: "default branch metadata read failed: " + collapseLines(err.Error())}
 	}
 	if reason := invalidDefaultBranchReason(dir, branch); reason != "" {
-		return sensitiveExemptResult(SensitiveExemptUnreadable, "", reason)
+		return repoConfigRead{Status: repoConfigTipUnreadable, Detail: reason}
 	}
 
 	oid, reason := lsRemoteSensitiveExemptOID(dir, branch)
 	if oid == "" {
-		return sensitiveExemptResult(SensitiveExemptUnconfirmed, "", reason)
+		return repoConfigRead{Status: repoConfigTipUnconfirmed, Detail: reason}
 	}
 
 	// The confirmed commit may not be local yet (the remote moved on since the
@@ -147,25 +182,43 @@ func resolveSensitiveExemptionsAt(dir, repo string) SensitiveExemptions {
 	// unconfirmed.
 	if !hasSensitiveExemptCommit(dir, oid) {
 		if err := sensitiveExemptFetch(dir, branch); err != nil {
-			return sensitiveExemptResult(SensitiveExemptUnconfirmed, "", networkFailureDetail("git fetch", err))
+			return repoConfigRead{Status: repoConfigTipUnconfirmed, Detail: networkFailureDetail("git fetch", err)}
 		}
 		if !hasSensitiveExemptCommit(dir, oid) {
-			return sensitiveExemptResult(SensitiveExemptUnconfirmed, "", "confirmed commit is still missing after git fetch")
+			return repoConfigRead{Status: repoConfigTipUnconfirmed, Detail: "confirmed commit is still missing after git fetch"}
 		}
 	}
 
 	lsOut, lsErrOut, lsErr := sensitiveExemptGit(dir, "ls-tree", "--full-tree", "--name-only", oid, "--", repoConfigPath)
 	if lsErr != nil {
-		return sensitiveExemptResult(SensitiveExemptUnreadable, oid, gitFailureDetail("git ls-tree failed", lsErr, lsErrOut))
+		return repoConfigRead{Status: repoConfigTipUnreadable, Ref: oid, Detail: gitFailureDetail("git ls-tree failed", lsErr, lsErrOut)}
 	}
 	if lsOut == "" {
-		return sensitiveExemptResult(SensitiveExemptAbsent, oid, "")
+		return repoConfigRead{Status: repoConfigTipAbsent, Ref: oid}
 	}
 	content, showErrOut, showErr := sensitiveExemptGit(dir, "show", oid+":"+repoConfigPath)
 	if showErr != nil {
-		return sensitiveExemptResult(SensitiveExemptUnreadable, oid, gitFailureDetail("git show failed", showErr, showErrOut))
+		return repoConfigRead{Status: repoConfigTipUnreadable, Ref: oid, Detail: gitFailureDetail("git show failed", showErr, showErrOut)}
 	}
-	return parseSensitiveExemptions(content, oid)
+	return repoConfigRead{Status: repoConfigTipOK, Content: content, Ref: oid}
+}
+
+// resolveSensitiveExemptionsAt is ResolveSensitiveExemptions after the identity
+// check: it maps the shared tip read onto the exemption status set.
+func resolveSensitiveExemptionsAt(dir, repo string) SensitiveExemptions {
+	read := readRepoConfigAtConfirmedTip(dir, repo)
+	switch read.Status {
+	case repoConfigTipOK:
+		return parseSensitiveExemptions(read.Content, read.Ref)
+	case repoConfigTipAbsent:
+		return sensitiveExemptResult(SensitiveExemptAbsent, read.Ref, "")
+	case repoConfigTipUnconfirmed:
+		return sensitiveExemptResult(SensitiveExemptUnconfirmed, read.Ref, read.Detail)
+	case repoConfigTipUnreadable:
+		return sensitiveExemptResult(SensitiveExemptUnreadable, read.Ref, read.Detail)
+	default:
+		return sensitiveExemptResult(SensitiveExemptUnreadable, "", "unknown tip read status")
+	}
 }
 
 // lsRemoteSensitiveExemptOID returns the commit `git ls-remote --exit-code
@@ -230,23 +283,40 @@ func parseSensitiveExemptions(content, ref string) SensitiveExemptions {
 	if !ok {
 		return sensitiveExemptResult(SensitiveExemptAbsent, ref, "")
 	}
-	var elements []json.RawMessage
-	if bytes.Equal(bytes.TrimSpace(exemptionsRaw), []byte("null")) || json.Unmarshal(exemptionsRaw, &elements) != nil {
-		return malformed("security.sensitivePathExemptions is not an array")
+	globs, ignored, problem := parseGlobList(exemptionsRaw, "security.sensitivePathExemptions")
+	if problem != "" {
+		return malformed(problem)
 	}
 	result := sensitiveExemptResult(SensitiveExemptOK, ref, "")
+	result.Exemptions, result.Ignored = globs, ignored
+	return result
+}
+
+// parseGlobList decodes raw, the value of the committed-config key named key,
+// as a JSON array of glob strings; problem is the malformed detail, empty on
+// success. globs is never nil on success. An entry made only of `*` characters
+// (or empty) would match every path, so it is dropped and counted in ignored.
+// An explicit null is not an array (unmarshalling null into a slice is a silent
+// no-op), and one non-string element fails the whole list: no partial list is
+// ever returned.
+func parseGlobList(raw json.RawMessage, key string) (globs []string, ignored int, problem string) {
+	var elements []json.RawMessage
+	if bytes.Equal(bytes.TrimSpace(raw), []byte("null")) || json.Unmarshal(raw, &elements) != nil {
+		return nil, 0, key + " is not an array"
+	}
+	globs = make([]string, 0, len(elements))
 	for _, el := range elements {
 		var glob string
 		if json.Unmarshal(el, &glob) != nil || bytes.Equal(bytes.TrimSpace(el), []byte("null")) {
-			return malformed("security.sensitivePathExemptions has a non-string element")
+			return nil, 0, key + " has a non-string element"
 		}
 		if strings.Trim(glob, "*") == "" {
-			result.Ignored++
+			ignored++
 			continue
 		}
-		result.Exemptions = append(result.Exemptions, glob)
+		globs = append(globs, glob)
 	}
-	return result
+	return globs, ignored, ""
 }
 
 // decodeJSONObject decodes raw as a JSON object. A literal null (which

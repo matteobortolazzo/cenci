@@ -15,7 +15,8 @@ import (
 // the "attended" subverb, mirroring the two-level shape `cenci dispatch
 // plan-refined` uses -- planning is a distinct top-level noun (not `cenci
 // dispatch attended`) because the flag is not dispatch-scoped: the flow-side
-// consumption ticket reads it too -- and to "sensitive-exemptions" (#1621).
+// consumption ticket reads it too -- to "sensitive-exemptions" (#1621) and to
+// "generated-paths" (#1708).
 func runPlanning(args []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
@@ -25,13 +26,52 @@ func runPlanning(args []string) {
 		case "sensitive-exemptions":
 			runPlanningSensitiveExemptions(args[1:])
 			return
+		case "generated-paths":
+			runPlanningGeneratedPaths(args[1:])
+			return
 		default:
-			fmt.Fprintf(os.Stderr, "cenci planning: unknown subcommand %q\n", args[0])
+			fmt.Fprintf(os.Stderr, "cenci planning: unknown subcommand %q: expected %s\n", args[0], planningSubcommands)
 			os.Exit(2)
 		}
 	}
-	fmt.Fprintln(os.Stderr, "cenci planning: expected a subcommand: attended or sensitive-exemptions")
+	fmt.Fprintf(os.Stderr, "cenci planning: expected a subcommand: %s\n", planningSubcommands)
 	os.Exit(2)
+}
+
+// planningSubcommands is the list the no-subcommand hint and the
+// unknown-subcommand error both end with, so the two can never disagree.
+const planningSubcommands = "attended, sensitive-exemptions or generated-paths"
+
+// runPlanningGeneratedPaths implements `cenci planning generated-paths
+// [--dir PATH] --json` (#1708): it prints the repo's sizing.generatedPaths as
+// read at the default-branch tip confirmed against the remote during this call
+// (dispatch.ResolveGeneratedPaths). Flags and exit codes mirror
+// runPlanningSensitiveExemptions: --json is required; exit 0 whenever the JSON
+// was written, whatever its status (a failed read is a status, not a CLI
+// failure: the caller treats every non-ok status as "no globs"), 1 when the
+// JSON could not be written, 2 on a usage error.
+func runPlanningGeneratedPaths(args []string) {
+	const prefix = "cenci planning generated-paths"
+	fs := flag.NewFlagSet("generated-paths", flag.ExitOnError)
+	dir := fs.String("dir", ".", "repo directory (default: current directory)")
+	jsonOut := fs.Bool("json", false, "print the result as JSON (required)")
+	_ = fs.Parse(args)
+
+	rejectExtra(prefix, fs.Args())
+	if !*jsonOut {
+		fmt.Fprintf(os.Stderr, "%s: --json is required (usage: %s [--dir PATH] --json)\n", prefix, prefix)
+		os.Exit(2)
+	}
+
+	data, err := json.Marshal(dispatch.ResolveGeneratedPaths(*dir))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prefix, err)
+		os.Exit(1)
+	}
+	if _, err := os.Stdout.Write(append(data, '\n')); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: writing result: %v\n", prefix, err)
+		os.Exit(1)
+	}
 }
 
 // runPlanningSensitiveExemptions implements `cenci planning sensitive-exemptions
