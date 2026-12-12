@@ -41,10 +41,11 @@ Read this file on every run, after `phases/write-config.md` (see `SKILL.md` `###
    reported an existing block verbatim:
    ```markdown
    ## Review required — automerge policy
-   This PR scaffolds a starter `automerge` policy block (`protectedPaths`, size caps,
+   This PR scaffolds a starter `automerge` policy block (`protectedPaths`, `maxSize`, size caps,
    `mergeMethod`). Review it before enabling automerge fleet-wide — see
    `docs/autonomous-loop.md#3-declare-what-a-merge-is-allowed-to-touch`.
    ```
+   When the size answer was `M`, add one line to that section (omitted for `S`): "`maxSize` is `M` (30 files / 2,000 lines): M PRs merge with bot review only, so the founder skim is given up." A scaffold whose `M` merge fell back to the `S` template reports the `S` block that was written, never `M`.
    Append a `## Review required — automerge policy removed` section — emitted only when question 14 removed the block(s) this run (`--all`, "Remove the block(s)") and the removal overlay passed step 6's validation and was written, never on a run that kept, never touched, or fell back from removing an existing block:
    ```markdown
    ## Review required — automerge policy removed

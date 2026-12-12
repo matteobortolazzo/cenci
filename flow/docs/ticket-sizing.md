@@ -35,6 +35,13 @@ reads each closing ticket's `### Size Estimate:` letter and holds a PR whose tic
 effective `maxSize`, and it applies the smaller of the policy caps and the bound of the smallest
 closing-ticket letter, so a ticket written S is held to the S bound even under an `M` opt-in.
 
+Refinement enforces the same rule earlier, before any diff exists: `/cenci:refine` withholds
+`automerge:ok` from a ticket whose `### Size Estimate:` letter exceeds the effective `maxSize`
+(the most restrictive valid value across the top-level block and every `projects[]` block, `S`
+when none says otherwise), whatever the refiner returned, and names the size as the deciding
+factor. A split parent ships no PR of its own, so it is judged by its largest child letter, not
+its aggregate. `/cenci:configure` offers `S` (Recommended) or `M` when it scaffolds the block.
+
 **Risk statement:** an `M` opt-in merges M PRs with bot review only. The founder skim in the
 table's M row is what that opt-in gives up, and babysit adds no extra merge condition for it.
 

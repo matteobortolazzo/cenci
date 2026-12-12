@@ -13,6 +13,11 @@
 #      docs/autonomous-loop.md state the wiring (marker pins, each on one
 #      source line per docs/shell-scripting-gotchas.md).
 #
+# Ticket #1707 (3/3 of #1697) adds the size override: `render` requires --size
+# and --max-size (and takes --child-size for a split parent), appends `size
+# <letter> exceeds automerge maxSize <size>` as the fifth deciding factor, and
+# `insert` accepts it only for a pair that really exceeds, in order (P12, P29).
+#
 # Auto-discovered by scripts/run-checks.sh's `*.test.sh` glob. No `read_*`
 # helpers; `fail()` is never called from inside a command substitution.
 set -uo pipefail
@@ -57,6 +62,17 @@ F_MALFORMED='verdict missing or malformed'
 F_POLICY='refinement.automerge not eligible'
 F_BROWSER='browserRequired'
 F_VISUAL='visual-check signal'
+# The fifth and last deciding factor (#1707): `size <letter> exceeds automerge
+# maxSize <size>`. The letters are the judged size and the repo's maxSize.
+f_size() { printf 'size %s exceeds automerge maxSize %s' "$1" "$2"; }
+
+# The size flags `render` requires since #1707: --size <S|M|L>, --max-size <S|M>
+# and, for a split parent only, one --child-size <S|M|L> per child. Every case
+# below defaults to size S under maxSize S (nothing exceeds), so the cases that
+# are not about size keep their meaning; run_render_sized sets all three.
+RENDER_SIZE=S
+RENDER_MAX_SIZE=S
+RENDER_CHILD_SIZES=()
 
 # run_render <case> <policy> <browser> <visual> <key> <registry-text> [<title>]
 # A child key (K/N) is rendered with --title-file holding <title> (the child's
@@ -67,6 +83,11 @@ run_render() {
   local name="$1" policy="$2" browser="$3" visual="$4" key="$5" registry="$6" title="${7-}"
   REG="${WORK}/${name}-registry.md"
   OUT="${WORK}/${name}-section.md"
+  local -a size_args=(--size "${RENDER_SIZE}" --max-size "${RENDER_MAX_SIZE}")
+  local child_size
+  for child_size in ${RENDER_CHILD_SIZES[@]+"${RENDER_CHILD_SIZES[@]}"}; do
+    size_args+=(--child-size "${child_size}")
+  done
   local -a title_args=()
   if [[ "${key}" != "parent" ]]; then
     TITLE_FILE="${WORK}/${name}-title.txt"
@@ -74,10 +95,25 @@ run_render() {
     title_args=(--title-file "${TITLE_FILE}")
   fi
   printf '%s\n' "${registry}" > "${REG}" || { fail "${name}: cannot write registry fixture"; return 1; }
-  STDOUT="$(bash "${HELPER}" render --policy "${policy}" --browser-required "${browser}" --visual-check "${visual}" --registry "${REG}" --key "${key}" ${title_args[@]+"${title_args[@]}"} --out "${OUT}" 2> "${WORK}/${name}.err")"
+  STDOUT="$(bash "${HELPER}" render --policy "${policy}" --browser-required "${browser}" --visual-check "${visual}" "${size_args[@]}" --registry "${REG}" --key "${key}" ${title_args[@]+"${title_args[@]}"} --out "${OUT}" 2> "${WORK}/${name}.err")"
   RC=$?
   STDERR="$(cat "${WORK}/${name}.err")"
   return 0
+}
+
+# run_render_sized <size> <max-size> "<child sizes, space separated or empty>" \
+#   <run_render arguments...> -- run_render with the size flags set for this call
+# only; the defaults come back afterwards so no case leaks into the next.
+run_render_sized() {
+  RENDER_SIZE="$1"
+  RENDER_MAX_SIZE="$2"
+  RENDER_CHILD_SIZES=()
+  if [[ -n "$3" ]]; then read -r -a RENDER_CHILD_SIZES <<< "$3"; fi
+  shift 3
+  run_render "$@"
+  RENDER_SIZE=S
+  RENDER_MAX_SIZE=S
+  RENDER_CHILD_SIZES=()
 }
 
 stdout_value() {
@@ -161,6 +197,86 @@ check_render "fixed order, all four fire" withhold "${F_MALFORMED}, ${F_POLICY},
 run_render order-three off true true parent "${PARENT_BOLD_REGISTRY}"
 check_render "fixed order, three fire with a valid verdict" withhold "${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}" "Docs-only change, no protected paths."
 
+# ---- #1707 (3/3 of #1697): the size override (P12) and split parents (P29) ----
+# `render` takes the ticket's size letter (--size) and the repo's effective
+# maxSize (--max-size) and appends `size <letter> exceeds automerge maxSize
+# <size>` as the fifth and last deciding factor whenever the letter outranks
+# maxSize (S < M < L), whatever the refiner said.
+
+# P12: a grant whose size letter exceeds maxSize is withheld, naming the size.
+run_render_sized M S "" size-m-over-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P12 grant with size M over maxSize S" withhold "$(f_size M S)" "Docs-only change, no protected paths."
+assert_eq "P12 size M over S: the section's Deciding factor line" "$(sed -n '4p' "${OUT}" 2>/dev/null)" "Deciding factor: size M exceeds automerge maxSize S"
+assert_eq "P12 size M over S: the section's verdict line" "$(sed -n '2p' "${OUT}" 2>/dev/null)" "automerge: withhold"
+
+run_render_sized L M "" size-l-over-m eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P12 grant with size L over maxSize M" withhold "$(f_size L M)" "Docs-only change, no protected paths."
+run_render_sized L S "" size-l-over-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P12 grant with size L over maxSize S" withhold "$(f_size L S)" "Docs-only change, no protected paths."
+
+# Not above maxSize: the refiner's grant stands and no factor is named.
+run_render_sized M M "" size-m-equals-m eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P12 size M equal to maxSize M grants" grant none "Docs-only change, no protected paths."
+run_render_sized S S "" size-s-equals-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P12 size S equal to maxSize S grants" grant none "Docs-only change, no protected paths."
+run_render_sized S M "" size-s-under-m eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P12 size S under maxSize M grants" grant none "Docs-only change, no protected paths."
+
+# A refiner withhold names the size too: the factor lists every override that
+# holds, whatever the refiner said, and the refiner's own rationale is kept.
+run_render_sized M S "" size-over-refiner-withhold eligible false false "1/2" "${PARENT_BOLD_REGISTRY}" 'Add API: validation'
+check_render "P12 refiner withhold and size M over S" withhold "$(f_size M S)" "Touches a release workflow file."
+
+# A child key is judged by its own --size.
+run_render_sized M S "" size-child-over eligible false false "2/2" "${PARENT_BOLD_REGISTRY}" 'Second slice'
+check_render "P12 child grant with size M over maxSize S" withhold "$(f_size M S)" "Pure test addition."
+run_render_sized M M "" size-child-ok eligible false false "2/2" "${PARENT_BOLD_REGISTRY}" 'Second slice'
+check_render "P12 child grant with size M within maxSize M" grant none "Pure test addition."
+
+# The size factor is independent of the verdict token and the other overrides.
+run_render_sized M S "" size-malformed eligible false false parent '- **automerge (parent)**: grnt — malformed on purpose.'
+check_render "size factor after a malformed verdict" withhold "${F_MALFORMED}, $(f_size M S)" "none given"
+run_render_sized M S "" size-policy-off off false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "size factor after policy off" withhold "${F_POLICY}, $(f_size M S)" "Docs-only change, no protected paths."
+run_render_sized M S "" size-browser eligible true false parent "${PARENT_BOLD_REGISTRY}"
+check_render "size factor after browserRequired" withhold "${F_BROWSER}, $(f_size M S)" "Docs-only change, no protected paths."
+run_render_sized M S "" size-visual eligible false true parent "${PARENT_BOLD_REGISTRY}"
+check_render "size factor after the visual-check signal" withhold "${F_VISUAL}, $(f_size M S)" "Docs-only change, no protected paths."
+
+# Fixed order: all five fire, the size factor last.
+run_render_sized L M "" all-five off true true parent '- **automerge (parent)**: grnt — malformed on purpose.'
+check_render "fixed order, all five fire" withhold "${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size L M)" "none given"
+run_render_sized M S "" four-with-size off true true parent "${PARENT_BOLD_REGISTRY}"
+check_render "fixed order, four fire with a valid verdict and size last" withhold "${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size M S)" "Docs-only change, no protected paths."
+
+# P29: a split parent (--child-size given) is judged by its largest child
+# letter; its own --size (its aggregate) is ignored.
+run_render_sized L M "S M" p29-parent-l-children-s-m eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 split parent sized L, children S and M, maxSize M: not withheld for its aggregate L" grant none "Docs-only change, no protected paths."
+run_render_sized L M "M S" p29-children-order eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 the order of --child-size does not matter" grant none "Docs-only change, no protected paths."
+run_render_sized L S "S M" p29-parent-l-children-s-m-max-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 the same split parent under maxSize S names its largest child letter M" withhold "$(f_size M S)" "Docs-only change, no protected paths."
+run_render_sized L M "S S" p29-children-all-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 split parent with only S children under maxSize M grants" grant none "Docs-only change, no protected paths."
+run_render_sized L S "S S" p29-children-all-s-max-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 split parent with only S children under maxSize S grants" grant none "Docs-only change, no protected paths."
+run_render_sized L M "M" p29-one-child eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 split parent with a single M child under maxSize M grants" grant none "Docs-only change, no protected paths."
+run_render_sized S M "S L" p29-child-l eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 a child sized L withholds the parent even though the parent's own letter is S" withhold "$(f_size L M)" "Docs-only change, no protected paths."
+run_render_sized S S "L" p29-child-l-max-s eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 the deciding factor shows the judged letter L, not the parent's own S" withhold "$(f_size L S)" "Docs-only change, no protected paths."
+run_render_sized L M "S M" p29-other-overrides off true false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 a split parent keeps its other overrides and no size factor when children fit" withhold "${F_POLICY}, ${F_BROWSER}" "Docs-only change, no protected paths."
+run_render_sized L S "S M" p29-other-overrides-over off true false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 a split parent over maxSize lists the size factor last" withhold "${F_POLICY}, ${F_BROWSER}, $(f_size M S)" "Docs-only change, no protected paths."
+
+# A parent with no --child-size is not a split parent: its own letter is judged,
+# so an aggregate L is withheld (the safe direction).
+run_render_sized L M "" p29-non-split-l eligible false false parent "${PARENT_BOLD_REGISTRY}"
+check_render "P29 a non-split parent sized L under maxSize M is withheld" withhold "$(f_size L M)" "Docs-only change, no protected paths."
+
 # P2 informational line: present in every rendered section above (exact line
 # inside check_render); the Codex plain-form registry parses too.
 CODEX_REGISTRY='automerge (parent): grant — Plain-form parent reason.
@@ -230,7 +346,7 @@ check_render "child plain: later colons not followed by a verdict token leave th
 STAR_TITLE_FILE="${WORK}/star-title.txt"
 STAR_TITLE_OUT="${WORK}/star-title-section.md"
 printf '%s\n' 'Roles**: grant - revoke API' > "${STAR_TITLE_FILE}" || fail "cannot write the ** title fixture"
-STDOUT="$(bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --registry "${STAR_TITLE_FILE}" --key "1/2" --title-file "${STAR_TITLE_FILE}" --out "${STAR_TITLE_OUT}" 2> "${WORK}/star-title.err")"
+STDOUT="$(bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${STAR_TITLE_FILE}" --key "1/2" --title-file "${STAR_TITLE_FILE}" --out "${STAR_TITLE_OUT}" 2> "${WORK}/star-title.err")"
 RC=$?
 OUT="${STAR_TITLE_OUT}"
 STDERR="$(cat "${WORK}/star-title.err")"
@@ -348,9 +464,9 @@ check_wide_reason() {
   OUT="${WORK}/${name}-section.md"
   printf '%s\n' "- **automerge (parent)**: grant — ${prefix}${dashes}" > "${REG}" || { fail "${name}: cannot write registry fixture"; return; }
   if [[ -n "${fakepath}" ]]; then
-    PATH="${fakepath}:${PATH}" bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
+    PATH="${fakepath}:${PATH}" bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
   else
-    bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
+    bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${REG}" --key parent --out "${OUT}" > "${WORK}/${name}.out" 2> "${WORK}/${name}.err"
   fi
   assert_eq "${name}: exit status" "$?" "0"
   [[ -f "${OUT}" ]] || { fail "${name}: section file not written"; return; }
@@ -392,16 +508,76 @@ expect_render_rejected() {
   [[ ! -e "${out}" ]] || fail "${label}: an output file was written on invalid input"
 }
 printf '%s\n' '- **automerge (parent)**: grant — fine.' > "${WORK}/valid-registry.md" || fail "cannot write valid-registry fixture"
-VALID_ARGS=(--policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-registry.md" --key parent)
-expect_render_rejected "invalid policy" 2 --policy maybe --browser-required false --visual-check false --registry "${WORK}/valid-registry.md" --key parent
-expect_render_rejected "invalid browser-required" 2 --policy eligible --browser-required yes --visual-check false --registry "${WORK}/valid-registry.md" --key parent
-expect_render_rejected "invalid visual-check" 2 --policy eligible --browser-required false --visual-check 1 --registry "${WORK}/valid-registry.md" --key parent
-expect_render_rejected "invalid key word" 2 --policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-registry.md" --key child
-expect_render_rejected "invalid key zero index" 2 --policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-registry.md" --key 0/3
-expect_render_rejected "invalid key injection" 2 --policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-registry.md" --key 'parent) .* (x'
-expect_render_rejected "unreadable registry" 2 --policy eligible --browser-required false --visual-check false --registry "${WORK}/no-such-registry.md" --key parent
-expect_render_rejected "missing flag" 2 --policy eligible --browser-required false --registry "${WORK}/valid-registry.md" --key parent
+VALID_ARGS=(--policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent)
+expect_render_rejected "invalid policy" 2 --policy maybe --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "invalid browser-required" 2 --policy eligible --browser-required yes --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "invalid visual-check" 2 --policy eligible --browser-required false --visual-check 1 --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
+expect_render_rejected "invalid key word" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key child
+expect_render_rejected "invalid key zero index" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key 0/3
+expect_render_rejected "invalid key injection" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key 'parent) .* (x'
+expect_render_rejected "unreadable registry" 2 --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/no-such-registry.md" --key parent
+expect_render_rejected "missing flag" 2 --policy eligible --browser-required false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent
 expect_render_rejected "unknown flag" 2 "${VALID_ARGS[@]}" --bogus 1
+
+# #1707: --size and --max-size are required and validated exactly; --child-size
+# is repeatable, validated exactly and allowed only with --key parent. Every
+# rejection exits 2 and writes no --out file. The controls come first so a
+# rejection cannot pass merely because the flags are unknown: the same flags
+# with valid values must render.
+expect_render_accepted() {
+  # <label> then the raw render arguments (after `render`); sets nothing global
+  local label="$1"
+  shift
+  local out="${WORK}/accepted-$(printf '%s' "${label}" | tr -c 'A-Za-z0-9' '-').md"
+  bash "${HELPER}" render "$@" --out "${out}" > "${WORK}/accepted.out" 2> "${WORK}/accepted.err"
+  assert_eq "${label}: exit status" "$?" "0"
+  [[ -f "${out}" ]] || fail "${label}: no --out file was written"
+}
+BASE_NO_SIZE=(--policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-registry.md")
+expect_render_accepted "control: --size S --max-size S" "${BASE_NO_SIZE[@]}" --key parent --size S --max-size S
+expect_render_accepted "control: --size M --max-size M" "${BASE_NO_SIZE[@]}" --key parent --size M --max-size M
+expect_render_accepted "control: --size L --max-size S (over maxSize is a verdict, not an error)" "${BASE_NO_SIZE[@]}" --key parent --size L --max-size S
+expect_render_accepted "control: split parent with two --child-size" "${BASE_NO_SIZE[@]}" --key parent --size L --max-size M --child-size S --child-size M
+expect_render_accepted "control: flag order does not matter" --size M --max-size M --key parent "${BASE_NO_SIZE[@]}"
+
+expect_render_rejected "missing --size" 2 "${BASE_NO_SIZE[@]}" --key parent --max-size S
+expect_render_rejected "missing --max-size" 2 "${BASE_NO_SIZE[@]}" --key parent --size S
+expect_render_rejected "missing both size flags" 2 "${BASE_NO_SIZE[@]}" --key parent
+for bad_size in X s m l XL SM '' ' S' 'S ' 1 null; do
+  expect_render_rejected "invalid --size [${bad_size}]" 2 "${BASE_NO_SIZE[@]}" --key parent --size "${bad_size}" --max-size S
+done
+for bad_max in L X s m l XL '' ' M' 'M ' 1 null; do
+  expect_render_rejected "invalid --max-size [${bad_max}]" 2 "${BASE_NO_SIZE[@]}" --key parent --size S --max-size "${bad_max}"
+done
+expect_render_rejected "--max-size L is never valid (L is never automergeable)" 2 "${BASE_NO_SIZE[@]}" --key parent --size S --max-size L
+expect_render_rejected "--size with no value" 2 "${BASE_NO_SIZE[@]}" --key parent --max-size S --size
+expect_render_rejected "--max-size with no value" 2 "${BASE_NO_SIZE[@]}" --key parent --size S --max-size
+expect_render_rejected "--child-size with no value" 2 "${BASE_NO_SIZE[@]}" --key parent --size L --max-size M --child-size S --child-size
+for bad_child in X s m l XL '' ' S' 'S ' 1 null; do
+  expect_render_rejected "invalid --child-size [${bad_child}]" 2 "${BASE_NO_SIZE[@]}" --key parent --size L --max-size M --child-size S --child-size "${bad_child}"
+done
+expect_render_rejected "invalid --child-size alone" 2 "${BASE_NO_SIZE[@]}" --key parent --size L --max-size M --child-size X
+# --child-size belongs to a split parent: a child key rejects it (with a valid
+# title file, so the key rule is the only reason).
+printf '%s\n' '- **automerge (1/2) Title**: grant — fine.' > "${WORK}/size-child-registry.md" || fail "cannot write size-child-registry fixture"
+printf '%s\n' 'Title' > "${WORK}/size-child-title.txt" || fail "cannot write size-child-title fixture"
+SIZE_CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --registry "${WORK}/size-child-registry.md" --key 1/2 --title-file "${WORK}/size-child-title.txt" --size S --max-size S)
+expect_render_accepted "control: child key with --size and --max-size only" "${SIZE_CHILD_ARGS[@]}"
+expect_render_rejected "--child-size with a child key" 2 "${SIZE_CHILD_ARGS[@]}" --child-size S
+expect_render_rejected "--child-size with a child key, several" 2 "${SIZE_CHILD_ARGS[@]}" --child-size S --child-size M
+# A rejected size flag still clears a stale --out, like every other rejection.
+STALE_SIZE_OUT="${WORK}/stale-size-section.md"
+printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_SIZE_OUT}" || fail "cannot write stale size --out fixture"
+bash "${HELPER}" render "${BASE_NO_SIZE[@]}" --key parent --size XL --max-size S --out "${STALE_SIZE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+assert_eq "stale --out, invalid --size: exit status" "$?" "2"
+[[ ! -e "${STALE_SIZE_OUT}" ]] || fail "stale --out, invalid --size: the pre-existing --out file survived a failed render"
+printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_SIZE_OUT}" || fail "cannot write stale size --out fixture"
+bash "${HELPER}" render "${BASE_NO_SIZE[@]}" --key parent --size S --out "${STALE_SIZE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+assert_eq "stale --out, missing --max-size: exit status" "$?" "2"
+[[ ! -e "${STALE_SIZE_OUT}" ]] || fail "stale --out, missing --max-size: the pre-existing --out file survived a failed render"
+# A rejected render prints nothing on stdout: no effective= or deciding= line.
+bash "${HELPER}" render "${BASE_NO_SIZE[@]}" --key parent --size S --max-size L --out "${WORK}/no-stdout-section.md" > "${WORK}/no-stdout.out" 2> "${WORK}/no-stdout.err"
+assert_eq "invalid --max-size prints no effective=/deciding= line" "$(cat "${WORK}/no-stdout.out")" ""
 
 # The child title is a required, validated input; the parent takes none.
 printf '%s\n' '- **automerge (1/2) Title**: grant — fine.' > "${WORK}/valid-child-registry.md" || fail "cannot write valid-child-registry fixture"
@@ -409,7 +585,7 @@ printf '%s\n' 'Title' > "${WORK}/valid-title.txt" || fail "cannot write valid-ti
 printf '\n' > "${WORK}/blank-title.txt" || fail "cannot write blank-title fixture"
 : > "${WORK}/empty-title.txt" || fail "cannot write empty-title fixture"
 printf 'Line one\nLine two\n' > "${WORK}/multiline-title.txt" || fail "cannot write multiline-title fixture"
-CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --registry "${WORK}/valid-child-registry.md" --key 1/2)
+CHILD_ARGS=(--policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-child-registry.md" --key 1/2)
 expect_render_rejected "child key without --title-file" 2 "${CHILD_ARGS[@]}"
 expect_render_rejected "parent key with --title-file" 2 "${VALID_ARGS[@]}" --title-file "${WORK}/valid-title.txt"
 expect_render_rejected "unreadable --title-file" 2 "${CHILD_ARGS[@]}" --title-file "${WORK}/no-such-title.txt"
@@ -434,11 +610,11 @@ expect_render_rejected "title file with a second trailing newline" 2 "${CHILD_AR
 # already sits at --out is removed as soon as --out is parsed.
 STALE_OUT="${WORK}/stale-out-section.md"
 printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_OUT}" || fail "cannot write stale --out fixture"
-bash "${HELPER}" render --policy maybe --browser-required false --visual-check false --registry "${WORK}/valid-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+bash "${HELPER}" render --policy maybe --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/valid-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
 assert_eq "stale --out, invalid policy: exit status" "$?" "2"
 [[ ! -e "${STALE_OUT}" ]] || fail "stale --out, invalid policy: the pre-existing --out file survived a failed render"
 printf '### Automation\nautomerge: grant\nReason: stale\nDeciding factor: none\n%s\n' "${INFO_LINE}" > "${STALE_OUT}" || fail "cannot write stale --out fixture"
-bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --registry "${WORK}/no-such-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
+bash "${HELPER}" render --policy eligible --browser-required false --visual-check false --size S --max-size S --registry "${WORK}/no-such-registry.md" --key parent --out "${STALE_OUT}" > "${WORK}/rejected.out" 2> "${WORK}/rejected.err"
 assert_eq "stale --out, unreadable registry: exit status" "$?" "2"
 [[ ! -e "${STALE_OUT}" ]] || fail "stale --out, unreadable registry: the pre-existing --out file survived a failed render"
 
@@ -731,6 +907,70 @@ ${INFO_LINE}"
 expect_insert_rejected "section whose reason opens a comment" "${BODY_HEAD}" "${WORK}/comment-reason.md"
 expect_insert_rejected "missing section file" "${BODY_HEAD}" "${WORK}/no-such-section.md"
 
+# #1707: the size factor is the fifth and last position of the fixed order, and
+# only for a pair that really exceeds (M>S, L>S, L>M). A section carrying it is
+# accepted; a lookalike that does not exceed, repeats, outranks another factor or
+# names an unknown letter is rejected and leaves the body byte-identical.
+SIZE_SECTION_INDEX=0
+expect_insert_size_accepted() {
+  # <label> <deciding-factor-text>
+  local label="$1" factor="$2"
+  SIZE_SECTION_INDEX=$((SIZE_SECTION_INDEX + 1))
+  local section="${WORK}/size-accepted-${SIZE_SECTION_INDEX}-section.md"
+  local body="${WORK}/size-accepted-${SIZE_SECTION_INDEX}-body.md"
+  write_section "${section}" "### Automation
+automerge: withhold
+Reason: x
+Deciding factor: ${factor}
+${INFO_LINE}"
+  write_body "${body}" "${BODY_HEAD}"
+  run_insert "${body}" "${section}"
+  assert_eq "${label}: exit status" "${RC}" "0"
+  assert_eq "${label}: the body carries the Deciding factor line verbatim" "$(grep -cxF -- "Deciding factor: ${factor}" "${body}")" "1"
+  assert_eq "${label}: exactly one Automation heading" "$(grep -c '^### Automation[[:space:]]*$' "${body}")" "1"
+}
+expect_insert_size_accepted "insert accepts the size factor alone, M over S" "$(f_size M S)"
+expect_insert_size_accepted "insert accepts the size factor alone, L over S" "$(f_size L S)"
+expect_insert_size_accepted "insert accepts the size factor alone, L over M" "$(f_size L M)"
+expect_insert_size_accepted "insert accepts the size factor after the policy factor" "${F_POLICY}, $(f_size M S)"
+expect_insert_size_accepted "insert accepts the size factor last of four" "${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size L M)"
+expect_insert_size_accepted "insert accepts all five factors in the fixed order" "${F_MALFORMED}, ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size L S)"
+
+# A section the real render produced is accepted end to end.
+run_render_sized L S "" size-roundtrip off true true parent "${PARENT_BOLD_REGISTRY}"
+write_body "${WORK}/size-roundtrip-body.md" "${BODY_HEAD}"
+run_insert "${WORK}/size-roundtrip-body.md" "${OUT}"
+assert_eq "render then insert with the size factor: exit status" "${RC}" "0"
+assert_eq "render then insert with the size factor: the factor line is in the body" "$(grep -cxF -- "Deciding factor: ${F_POLICY}, ${F_BROWSER}, ${F_VISUAL}, $(f_size L S)" "${WORK}/size-roundtrip-body.md")" "1"
+
+size_reject() {
+  # <label> <deciding-factor-text>
+  write_section "${WORK}/size-reject-section.md" "### Automation
+automerge: withhold
+Reason: x
+Deciding factor: $2
+${INFO_LINE}"
+  expect_insert_rejected "$1" "${BODY_HEAD}" "${WORK}/size-reject-section.md"
+}
+size_reject "size factor that does not exceed, S under M" "$(f_size S M)"
+size_reject "size factor that does not exceed, S equal to S" "$(f_size S S)"
+size_reject "size factor that does not exceed, M equal to M" "$(f_size M M)"
+size_reject "size factor that does not exceed, L equal to L" "$(f_size L L)"
+size_reject "size factor that does not exceed, M under L" "$(f_size M L)"
+size_reject "size factor with maxSize L (L is never automergeable), S under L" "$(f_size S L)"
+size_reject "size factor placed before browserRequired" "$(f_size M S), ${F_BROWSER}"
+size_reject "size factor placed before the policy factor" "$(f_size M S), ${F_POLICY}"
+size_reject "size factor placed before the visual-check factor" "$(f_size L M), ${F_VISUAL}"
+size_reject "size factor repeated" "$(f_size M S), $(f_size L S)"
+size_reject "size factor with an unknown size letter" "$(f_size X S)"
+size_reject "size factor with an unknown maxSize letter" "$(f_size M X)"
+size_reject "size factor with lowercase letters" "$(f_size m s)"
+size_reject "size factor with an empty size letter" "$(f_size '' S)"
+size_reject "size factor with a trailing comma" "$(f_size M S), "
+size_reject "size factor with trailing text" "$(f_size M S) now"
+size_reject "size factor with a different verb" "size M above automerge maxSize S"
+size_reject "size factor without the maxSize word" "size M exceeds automerge S"
+
 # A rewrite whose result fails the post-check (empty, or not exactly one
 # Automation heading) is refused: the body stays byte-identical, exit 2, and no
 # temporary file is left behind. The fake awk answers only the insert program.
@@ -858,6 +1098,43 @@ assert_file_contains "${REFINE_SKILL}" "${AMBIGUOUS_CLOSER_MARKER}" "the skill m
 assert_file_contains "${REFINE_CODEX}" "${AMBIGUOUS_CLOSER_MARKER}" "Codex must state that a later closer plus verdict withholds"
 assert_file_contains "${REFINER_AGENT}" "${REFINER_NO_STARS_MARKER}" "the refiner must keep ** out of child titles"
 
+# #1707: the size override wiring. The skill and its Codex mirror carry the full
+# extended formula (the size term is appended last, the pinned prefix stays),
+# pass the size flags to every render call, name the fifth deciding factor last
+# in the fixed order and state the split-parent rule; the refiner withholds the
+# same way. Each marker sits on one source line (docs/shell-scripting-gotchas.md).
+STEP4_FORMULA_SIZE="${STEP4_FORMULA} AND size(T) <= automergeMaxSize"
+SPLIT_PARENT_MARKER='a split parent is judged by its largest child letter'
+SKILL_PARENT_SIZE_MARKER='--visual-check <true|false> --size <letter> --max-size <automergeMaxSize> [--child-size <letter> …] --registry'
+SKILL_CHILD_SIZE_MARKER='--visual-check <true|false> --size <letter> --max-size <automergeMaxSize> --registry'
+SIZE_ORDER_MARKER='`visual-check signal`, `size <letter> exceeds automerge maxSize <size>`'
+SIZE_LETTER_MARKER='`--size` is the ticket'"'"'s own `### Size Estimate:` letter'
+CHILD_SIZE_LETTER_MARKER='each `--child-size` is the `### Size` letter of one child in the proposal'"'"'s `### Suggested Split`'
+CODEX_RENDER_SIZE_MARKER='--visual-check <true|false> --size <letter> --max-size <automergeMaxSize> [--child-size <letter> …] --registry <registry-file> --key <parent|K/N>'
+REFINER_SIZE_WITHHOLD_MARKER='withhold whenever the ticket'"'"'s size letter exceeds `automergeMaxSize`'
+REFINER_SPLIT_PARENT_MARKER='a split parent is judged by its largest child letter, not its aggregate'
+assert_file_contains "${REFINE_SKILL}" "${STEP4_FORMULA_SIZE}" "step 4 formula must end with AND size(T) <= automergeMaxSize"
+assert_file_contains "${REFINE_SKILL}" "${SKILL_PARENT_SIZE_MARKER}" "the parent render call must pass --size, --max-size and the optional --child-size values"
+assert_file_contains "${REFINE_SKILL}" "${SKILL_CHILD_SIZE_MARKER}" "the child render call must pass --size and --max-size"
+assert_file_contains "${REFINE_SKILL}" "${SIZE_ORDER_MARKER}" "the fixed deciding-factor order must end with the size factor"
+assert_file_contains "${REFINE_SKILL}" "${SIZE_LETTER_MARKER}" "the skill must say where --size comes from"
+assert_file_contains "${REFINE_SKILL}" "${CHILD_SIZE_LETTER_MARKER}" "the skill must say where each --child-size comes from"
+assert_file_contains "${REFINE_SKILL}" "${SPLIT_PARENT_MARKER}" "the skill must state the split-parent rule"
+assert_file_contains "${REFINE_CODEX}" "${CODEX_RENDER_SIZE_MARKER}" "the Codex render call must pass the size flags"
+assert_file_contains "${REFINE_CODEX}" "${SIZE_ORDER_MARKER}" "the Codex fixed deciding-factor order must end with the size factor"
+assert_file_contains "${REFINE_CODEX}" "${SIZE_LETTER_MARKER}" "Codex must say where --size comes from"
+assert_file_contains "${REFINE_CODEX}" "${CHILD_SIZE_LETTER_MARKER}" "Codex must say where each --child-size comes from"
+assert_file_contains "${REFINE_CODEX}" "${SPLIT_PARENT_MARKER}" "Codex must state the split-parent rule"
+# The Codex formula is line-wrapped in the source, so it is matched on the
+# whitespace-collapsed text: the pinned prefix, then the size term.
+CODEX_FLAT="$(tr -s '[:space:]' ' ' < "${REFINE_CODEX}")" || fail "cannot read the Codex refine mirror"
+CODEX_FORMULA_SIZE='`refinementAutomerge is exactly "eligible"` AND `### Automation` verdict is exactly `grant` AND NOT `browserRequired` AND NOT the `ui:visual-check` signal match AND `size(T) <= automergeMaxSize`'
+if [[ -z "${CODEX_FLAT}" || "${CODEX_FLAT}" != *"${CODEX_FORMULA_SIZE}"* ]]; then
+  fail "refine/codex.md: the effective-grant formula must end with AND \`size(T) <= automergeMaxSize\` (whitespace-collapsed match): ${CODEX_FORMULA_SIZE}"
+fi
+assert_file_contains "${REFINER_AGENT}" "${REFINER_SIZE_WITHHOLD_MARKER}" "the refiner must withhold a ticket whose size letter exceeds automergeMaxSize"
+assert_file_contains "${REFINER_AGENT}" "${REFINER_SPLIT_PARENT_MARKER}" "the refiner must judge a split parent by its largest child letter"
+
 # P4: the closing summary shows verdict and reason for the parent and each child.
 assert_file_contains "${REFINE_SKILL}" "${PARENT_SUMMARY_MARKER}" "P4: Final Message must print the parent's verdict and reason"
 assert_file_contains "${REFINE_SKILL}" "${CHILD_SUMMARY_MARKER}" "P4: Final Message must print every child's verdict and reason"
@@ -887,6 +1164,14 @@ if [[ -z "${SECTION4}" ]]; then
 else
   for needle in '`### Automation`' '`cenci-automerge-revoked`' 'babysit reads only the label'; do
     [[ "${SECTION4}" == *"${needle}"* ]] || fail "P7: docs/autonomous-loop.md section 4 must mention ${needle}"
+  done
+fi
+
+# #1707: section 4 names the size deciding factor and the split-parent rule.
+LOOP_SIZE_FACTOR_MARKER='`size <letter> exceeds automerge maxSize <size>`'
+if [[ -n "${SECTION4}" ]]; then
+  for needle in "${LOOP_SIZE_FACTOR_MARKER}" "${SPLIT_PARENT_MARKER}"; do
+    [[ "${SECTION4}" == *"${needle}"* ]] || fail "#1707: docs/autonomous-loop.md section 4 must mention ${needle}"
   done
 fi
 

@@ -316,6 +316,43 @@ Q14_OPTION_SKIP='"Skip — no block (deny-by-default) (Recommended)"'
 Q14_OPTION_SCAFFOLD='"Scaffold a starter block for hand review"'
 Q14_DECLINE_MARKER='Declining omits the `automerge` key entirely — no `automerge` key is written.'
 
+# Ticket #1707 (3/3 of #1697, P11): question 14 offers the automerge size. The
+# size is a follow-up asked only after "Scaffold a starter block for hand
+# review" is chosen, so "Skip (Recommended)" stays the recommended answer of
+# question 14 and `S` carries the Recommended label of the follow-up. The
+# starter template is the S policy (`"maxSize": "S"`, 10 files / 400 lines); a
+# marker-bounded block holds the M policy (30 files / 2,000 lines) and is
+# merged over the template while `automergeAnswer` is built. A present block is
+# never offered the size question and never widened.
+Q14_SIZE_FOLLOWUP='**Size follow-up** (asked via `AskUserQuestion` only after "Scaffold a starter block for hand review" is chosen)'
+Q14_SIZE_OPTIONS='Options: "`S` — 10 files / 400 lines (Recommended)", "`M` — 30 files / 2,000 lines"'
+Q14_SIZE_M_LABEL='"`M` — 30 files / 2,000 lines"'
+SIZE_NEVER_WIDENED='is never offered the size question and never widened'
+Q14_NEVER_WIDENED='A present `automerge` block is never offered the size question and never widened, on a delta run and under `--all`'
+Q14_M_MERGE='When `M` is chosen, `automergeAnswer` is the template above merged with the `cenci:automerge-scaffold-m` block, before any overlay runs.'
+Q14_NEVER_INVENTS='never invents a risk policy field-by-field'
+Q14_KEEP_BYTE_IDENTICAL='Keeping leaves every `automerge` block byte-identical'
+OLD_Q14_BINARY='it'"'"'s a binary choice between no block and a conservative starter block'
+M_SCAFFOLD_BEGIN_MARKER='<!-- cenci:automerge-scaffold-m:begin -->'
+M_SCAFFOLD_END_MARKER='<!-- cenci:automerge-scaffold-m:end -->'
+# The ticket-size table's bounds (flow/docs/ticket-sizing.md): S 10 files / 400
+# lines, M 30 files / 2,000 lines. The scaffolded caps equal the chosen size's bound.
+S_MAX_FILES=10
+S_MAX_LINES=400
+M_MAX_FILES=30
+M_MAX_LINES=2000
+WRITE_CONFIG_M_ANSWER='`automergeAnswer` is the scaffold template, or the template merged with the `cenci:automerge-scaffold-m` block when the size answer is `M`'
+WRITE_CONFIG_M_FALLBACK='if that merge fails validation, the S template is written and the `M` answer is reported as not applied'
+COMMIT_PR_MAXSIZE_LIST='(`protectedPaths`, `maxSize`, size caps, `mergeMethod`)'
+COMMIT_PR_FOUNDER_SKIM='the founder skim is given up'
+SCHEMA_MAXSIZE_EXISTS='`automerge.maxSize` — optional; exactly `"S"` or `"M"`'
+SCHEMA_MAXSIZE_OFFER='`/cenci:configure` offers `S` (Recommended) or `M` when it scaffolds a block and writes `automerge.maxSize` with the matching caps'
+SCHEMA_MAXSIZE_REFINE='`/cenci:refine` withholds `automerge:ok` from a ticket whose size letter exceeds the effective `maxSize`'
+OLD_SCHEMA_MAXSIZE_NOT_WRITTEN='`/cenci:configure` does not write this key.'
+CODEX_SIZE_FOLLOWUP='The automerge offer adds a size follow-up after "Scaffold a starter block for hand review": "`S` — 10 files / 400 lines (Recommended)" or "`M` — 30 files / 2,000 lines"'
+OLD_CODEX_BINARY='The automerge offer stays binary'
+LOOP_MAXSIZE_OFFER='`/cenci:configure` offers `maxSize` with `S` recommended (`M` scaffolds 30 files / 2,000 lines caps)'
+
 # Scaffold JSON template — stable extraction markers around a fenced json
 # block, so a contract test can pull the block out and validate it
 # structurally with jq rather than by substring (AC3).
@@ -652,6 +689,16 @@ else
     [[ "${protected_paths_is_nonempty_string_array}" == "true" ]] \
       || fail "autonomy-settings.md automerge scaffold JSON: protectedPaths must be a non-empty array of strings"
 
+    # P11 (#1707): the starter template is the S policy, exactly: "maxSize" is
+    # the string "S" and the caps equal the S bound of the ticket-size table.
+    scaffold_max_size="$(printf '%s\n' "${scaffold_json}" | jq -c '.maxSize')"
+    [[ "${scaffold_max_size}" == '"S"' ]] \
+      || fail "autonomy-settings.md automerge scaffold JSON (#1707): maxSize must be exactly the string \"S\", got [${scaffold_max_size}]"
+    [[ "${max_changed_files}" == "${S_MAX_FILES}" ]] \
+      || fail "autonomy-settings.md automerge scaffold JSON (#1707): the S template's maxChangedFiles must be exactly ${S_MAX_FILES}, got [${max_changed_files}]"
+    [[ "${max_diff_lines}" == "${S_MAX_LINES}" ]] \
+      || fail "autonomy-settings.md automerge scaffold JSON (#1707): the S template's maxDiffLines must be exactly ${S_MAX_LINES}, got [${max_diff_lines}]"
+
     for glob in "${SCAFFOLD_BASELINE_GLOBS[@]}"; do
       protected_paths_has_glob="$(printf '%s\n' "${scaffold_json}" | jq -r --arg g "${glob}" '(.protectedPaths // []) | index($g) != null')"
       [[ "${protected_paths_has_glob}" == "true" ]] \
@@ -724,6 +771,76 @@ else
   # and confirmed repo-shape paths -- a live wizard run can't be exercised here,
   # so this pins the documented union instead.
   assert_contains_ws "${autonomy_phase}" "${Q14_SENSITIVE_PATHS_UNION_MARKER}" "autonomy-settings.md question 14 scaffold prose unions in existingConfig.security.sensitivePaths"
+
+  # --- Question 14's size offer (#1707, P11) ----------------------------------
+  # Every prose check is scoped to question 14's own body (from its number to
+  # question 15's), so a sentence elsewhere cannot satisfy it vacuously.
+  q14_body="$(extract_from_to_raw "${autonomy_phase}" "${Q14_MARKER}" "${Q15_MARKER}")"
+  if [[ -z "${q14_body}" ]]; then
+    fail "autonomy-settings.md question 14 body: not found between [${Q14_MARKER}] and [${Q15_MARKER}]"
+  else
+    assert_contains_ws "${q14_body}" "${Q14_SIZE_FOLLOWUP}" "autonomy-settings.md question 14 asks the size only as a follow-up after the scaffold is chosen"
+    assert_contains_ws "${q14_body}" "${Q14_SIZE_OPTIONS}" "autonomy-settings.md question 14 size options: S (Recommended) with 10 files / 400 lines, M with 30 files / 2,000 lines"
+    assert_contains_ws "${q14_body}" "${Q14_NEVER_WIDENED}" "autonomy-settings.md question 14 never offers the size question for a present block and never widens it"
+    assert_contains_ws "${q14_body}" "${Q14_M_MERGE}" "autonomy-settings.md question 14 merges the M block over the template while automergeAnswer is built"
+    # Retention pins (these hold before #1707 too): the offer stays a no-invention
+    # offer, and a kept block stays byte-identical.
+    assert_contains_ws "${q14_body}" "${Q14_NEVER_INVENTS}" "autonomy-settings.md question 14 still never invents a risk policy field-by-field"
+    assert_contains_ws "${q14_body}" "${Q14_KEEP_BYTE_IDENTICAL}" "autonomy-settings.md question 14 --all Keep leaves every automerge block byte-identical"
+    assert_contains "${q14_body}" "${Q14_OPTION_SKIP}" "autonomy-settings.md question 14 still recommends Skip (the size follow-up must not displace it)"
+    assert_absent_paired_ws "${q14_body}" "${Q14_SIZE_OPTIONS}" "${OLD_Q14_BINARY}" "autonomy-settings.md retired 'binary choice' sentence for question 14 (#1707)"
+    # Order: the S option (Recommended) is listed before the M option.
+    q14_norm="$(normalize_ws "${q14_body}")"
+    s_option_at="$(offset_of "${q14_norm}" '"`S` — 10 files / 400 lines (Recommended)"')"
+    m_option_at="$(offset_of "${q14_norm}" "${Q14_SIZE_M_LABEL}")"
+    if [[ "${s_option_at}" -lt 0 || "${m_option_at}" -lt 0 ]]; then
+      fail "autonomy-settings.md question 14 size options: cannot order S before M -- S at ${s_option_at}, M at ${m_option_at}"
+    elif ! [[ "${s_option_at}" -lt "${m_option_at}" ]]; then
+      fail "autonomy-settings.md question 14 size options: the S option (Recommended) must come before the M option"
+    fi
+  fi
+
+  # The M block: extracted from its markers, validated structurally, and merged
+  # over the S template exactly the way the doc says `automergeAnswer` is built.
+  m_scaffold_json="$(extract_marked_block_raw "${autonomy_phase}" "${M_SCAFFOLD_BEGIN_MARKER}" "${M_SCAFFOLD_END_MARKER}")"
+  if [[ -z "${m_scaffold_json}" ]]; then
+    fail "autonomy-settings.md automerge M scaffold JSON (#1707): not found between markers [${M_SCAFFOLD_BEGIN_MARKER}] / [${M_SCAFFOLD_END_MARKER}]"
+  elif ! command -v jq >/dev/null 2>&1; then
+    fail "autonomy-settings.md automerge M scaffold JSON (#1707): jq not available to validate structurally"
+  elif ! printf '%s\n' "${m_scaffold_json}" | jq empty >/dev/null 2>&1; then
+    fail "autonomy-settings.md automerge M scaffold JSON (#1707): extracted block is not valid JSON"
+  elif [[ -z "${scaffold_json}" ]]; then
+    fail "autonomy-settings.md automerge M scaffold JSON (#1707): the S template is missing, so the merge cannot be checked"
+  else
+    # The block holds exactly the three M keys, nothing else: it can only raise
+    # the size and the two caps, never touch protectedPaths or mergeMethod.
+    assert_json_eq "M scaffold block holds exactly maxSize M, 30 files and 2,000 lines" \
+      "$(printf '%s\n' "${m_scaffold_json}" | jq -c '.' 2>/dev/null)" \
+      "{\"maxSize\":\"M\",\"maxChangedFiles\":${M_MAX_FILES},\"maxDiffLines\":${M_MAX_LINES}}"
+    merged_m="$(jq -cn --argjson t "${scaffold_json}" --argjson m "${m_scaffold_json}" '$t + $m' 2>/dev/null)"
+    merged_m_size="$(printf '%s\n' "${merged_m:-null}" | jq -c '.maxSize' 2>/dev/null)"
+    [[ "${merged_m_size}" == '"M"' ]] \
+      || fail "autonomy-settings.md template + M block (#1707): maxSize must be exactly the string \"M\", got [${merged_m_size}]"
+    merged_m_files="$(printf '%s\n' "${merged_m:-null}" | jq -r '.maxChangedFiles' 2>/dev/null)"
+    [[ "${merged_m_files}" == "${M_MAX_FILES}" ]] \
+      || fail "autonomy-settings.md template + M block (#1707): maxChangedFiles must be ${M_MAX_FILES}, got [${merged_m_files}]"
+    merged_m_lines="$(printf '%s\n' "${merged_m:-null}" | jq -r '.maxDiffLines' 2>/dev/null)"
+    [[ "${merged_m_lines}" == "${M_MAX_LINES}" ]] \
+      || fail "autonomy-settings.md template + M block (#1707): maxDiffLines must be ${M_MAX_LINES}, got [${merged_m_lines}]"
+    assert_json_eq "template + M block keeps protectedPaths unchanged" \
+      "$(printf '%s\n' "${merged_m:-null}" | jq -c '.protectedPaths' 2>/dev/null)" \
+      "$(printf '%s\n' "${scaffold_json}" | jq -c '.protectedPaths')"
+    assert_json_eq "template + M block keeps mergeMethod unchanged" \
+      "$(printf '%s\n' "${merged_m:-null}" | jq -c '.mergeMethod' 2>/dev/null)" \
+      "$(printf '%s\n' "${scaffold_json}" | jq -c '.mergeMethod')"
+    assert_json_eq "template + M block adds no key the S template lacks" \
+      "$(printf '%s\n' "${merged_m:-null}" | jq -c 'keys' 2>/dev/null)" \
+      "$(printf '%s\n' "${scaffold_json}" | jq -c 'keys')"
+    # The S answer is the template alone, untouched by the existence of the M block.
+    assert_json_eq "the S answer (template alone) still carries maxSize S, 10 files and 400 lines" \
+      "$(printf '%s\n' "${scaffold_json}" | jq -c '{maxSize, maxChangedFiles, maxDiffLines}' 2>/dev/null)" \
+      "{\"maxSize\":\"S\",\"maxChangedFiles\":${S_MAX_FILES},\"maxDiffLines\":${S_MAX_LINES}}"
+  fi
 
   # --- Question 15 (#1274): refinement autonomy, the sixth switch ---------
   assert_contains "${autonomy_phase}" "${Q15_MARKER}" "autonomy-settings.md question 15 (refinement autonomy)"
@@ -858,6 +975,15 @@ done
 shopt -u nullglob
 [[ "${configure_part_count}" -ge 15 ]] || fail "configure aggregate is vacuous: aggregated ${configure_part_count} phases/references files (expected at least 15)"
 
+# #1707: the M block is one marker-bounded block, live in phases/autonomy-settings.md
+# and nowhere else (a stray copy would let two M policies drift apart).
+for _m_marker in "${M_SCAFFOLD_BEGIN_MARKER}" "${M_SCAFFOLD_END_MARKER}"; do
+  _m_count="$(grep -cxF -- "${_m_marker}" <<<"${configure_all}" | tr -d '[:space:]')"
+  [[ "${_m_count}" == "1" ]] || fail "configure markdown: the M scaffold marker [${_m_marker}] must occur exactly once across SKILL.md, phases and references, found ${_m_count:-?}"
+  _m_in_phase="$(grep -cxF -- "${_m_marker}" <<<"${autonomy_phase}" | tr -d '[:space:]')"
+  [[ "${_m_in_phase}" == "1" ]] || fail "autonomy-settings.md: the M scaffold marker [${_m_marker}] must occur exactly once, found ${_m_in_phase:-?}"
+done
+
 if [[ -n "${skill}" ]]; then
   # The moved questions are gone from the router and from every other configure
   # file except their one home (paired with a pointer that proves the router
@@ -879,6 +1005,10 @@ if [[ -n "${write_config_phase}" ]]; then
   assert_contains_ws "${write_config_phase}" "${STEP6_Q14_PROGRAM_POINTER}" "write-config.md step 6 names phases/autonomy-settings.md for the q14 removal program"
   assert_contains_ws "${write_config_phase}" "${STEP6_Q15_SWITCH_WIRING}" "write-config.md step 6 applies a collected question 15 switch with the q15 program"
   assert_contains_ws "${write_config_phase}" "${STEP6_DECLINE_CONTRIBUTES_NO_KEY_MARKER}" "write-config.md step 6 states a declined answer contributes no key"
+  # #1707: automergeAnswer is built from the S template, or the template merged
+  # with the M block, before any overlay runs; a failed merge falls back to S.
+  assert_contains_ws "${write_config_phase}" "${WRITE_CONFIG_M_ANSWER}" "write-config.md step 6 builds automergeAnswer from the S template or the template merged with the M block"
+  assert_contains_ws "${write_config_phase}" "${WRITE_CONFIG_M_FALLBACK}" "write-config.md step 6 falls back to the S template, reporting the M answer as not applied, when the merge fails validation"
 else
   fail "phases/write-config.md: empty or missing, step 6 wiring assertions skipped"
 fi
@@ -888,6 +1018,10 @@ if [[ -n "${commit_pr_phase}" ]]; then
   assert_contains "${commit_pr_phase}" "${PR_BODY_REVIEW_HEADING}" "commit-pr.md PR body Review required — automerge policy heading"
   assert_contains "${commit_pr_phase}" "${PR_BODY_REVIEW_LINK}" "commit-pr.md PR body links docs/autonomous-loop.md#3-declare-what-a-merge-is-allowed-to-touch"
   assert_contains_ws "${commit_pr_phase}" "${PR_BODY_REVIEW_CONDITIONAL}" "commit-pr.md PR body Review required section is conditional on a scaffold this run"
+  # #1707: the review section lists the scaffolded maxSize and, for M, says the
+  # founder skim is given up (an M policy merges M PRs with bot review only).
+  assert_contains_ws "${commit_pr_phase}" "${COMMIT_PR_MAXSIZE_LIST}" "commit-pr.md PR body Review required section lists maxSize among the scaffolded fields"
+  assert_contains_ws "${commit_pr_phase}" "${COMMIT_PR_FOUNDER_SKIM}" "commit-pr.md PR body Review required section notes the founder skim is given up for M"
 else
   fail "phases/commit-pr.md: empty or missing, PR body assertions skipped"
 fi
@@ -906,6 +1040,11 @@ if [[ -n "${config_schema}" ]]; then
   assert_contains_ws "${config_schema}" "${REFINEMENT_FIELD_CONSUMER}" "config-schema.md refinement field names its consumer skills/refine/SKILL.md"
   assert_contains_ws "${config_schema}" "${REFINEMENT_FIELD_LOCAL_READ}" "config-schema.md refinement field states the local read via project-core and no fleet switch"
   assert_contains_ws "${config_schema}" "${REFINEMENT_FIELD_GATE}" "config-schema.md refinement field states lean never grants automerge:ok and keeps the Confirmation Gate"
+
+  # #1707: the maxSize entry stops saying configure does not write it.
+  assert_contains_ws "${config_schema}" "${SCHEMA_MAXSIZE_OFFER}" "config-schema.md automerge.maxSize entry says configure offers S (Recommended) or M with matching caps"
+  assert_contains_ws "${config_schema}" "${SCHEMA_MAXSIZE_REFINE}" "config-schema.md automerge.maxSize entry says refinement withholds above the effective maxSize"
+  assert_absent_paired_ws "${configure_all}" "${SCHEMA_MAXSIZE_EXISTS}" "${OLD_SCHEMA_MAXSIZE_NOT_WRITTEN}" "configure markdown retired 'does not write this key' claim for automerge.maxSize (#1707)"
 
   # Stale-claim removal, paired with the schema file existing and the router
   # still naming the section's file (so this can't pass vacuously on an
@@ -953,6 +1092,10 @@ if [[ -n "${codex}" ]]; then
   assert_absent_paired_ws "${codex}" "${CODEX_AUTONOMY_PLAN_MODE_MARKER}" "${OLD_CODEX_AUTONOMY_PLAN_MODE_MARKER}" "codex.md retired 'both keys land in the apply step' sentence (#1274)"
   assert_contains_ws "${codex}" "${CODEX_Q15_OPTIONS_MARKER}" "codex.md Autonomy Settings parity paragraph names question 15 and its lean-first options"
   assert_contains_ws "${codex}" "${CODEX_Q15_DECLINE_AND_GATE_MARKER}" "codex.md Autonomy Settings parity paragraph states question 15 decline writes no key and lean never grants automerge:ok"
+  # #1707: the Codex mirror carries the size follow-up and drops "stays binary".
+  assert_contains_ws "${codex}" "${CODEX_SIZE_FOLLOWUP}" "codex.md Autonomy Settings parity paragraph mirrors the size follow-up (S Recommended, M with 30 files / 2,000 lines)"
+  assert_contains_ws "${codex}" "${SIZE_NEVER_WIDENED}" "codex.md Autonomy Settings parity paragraph states a present automerge block is never offered the size question and never widened"
+  assert_absent_paired_ws "${codex}" "${CODEX_SIZE_FOLLOWUP}" "${OLD_CODEX_BINARY}" "codex.md retired 'The automerge offer stays binary' sentence (#1707)"
 fi
 
 # --- Cross-project: docs/autonomous-loop.md ---------------------------------
@@ -971,6 +1114,9 @@ if [[ -n "${loop_doc}" ]]; then
   # §1: new one-line pointer that configure offers planning.autonomy when
   # absent, defaulting to interactive.
   assert_contains_ws "${loop_doc}" "${NEW_PLANNING_DOC_CLAIM}" "docs/autonomous-loop.md new delta-scoped planning.autonomy offer-when-absent pointer in section 1"
+
+  # #1707: the guide says configure offers maxSize with S recommended.
+  assert_contains_ws "${loop_doc}" "${LOOP_MAXSIZE_OFFER}" "docs/autonomous-loop.md says /cenci:configure offers maxSize with S recommended"
 
   # Sanity: section 1 heading itself must still exist, or the pointer above
   # would be floating free of its documented location.

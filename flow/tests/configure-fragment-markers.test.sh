@@ -248,6 +248,10 @@ IFS= read -r -d '' P5_GRANT_BLOCK <<'PINNED_BLOCK'
 PINNED_BLOCK
 P5_GRANT_BLOCK="${P5_GRANT_BLOCK%$'\n'}"
 
+# #1707 adds `"maxSize": "S",` right after `protectedPaths` and before the caps:
+# the one deliberate departure from the pre-move block (the starter template is
+# the S policy; the M policy is the separate `cenci:automerge-scaffold-m` block,
+# pinned in configure-autonomy-questions.test.sh).
 IFS= read -r -d '' P5_SCAFFOLD_BLOCK <<'PINNED_BLOCK'
 <!-- cenci:automerge-scaffold:begin -->
 ```json
@@ -311,6 +315,7 @@ IFS= read -r -d '' P5_SCAFFOLD_BLOCK <<'PINNED_BLOCK'
     ".github/",
     ".cenci/"
   ],
+  "maxSize": "S",
   "maxChangedFiles": 10,
   "maxDiffLines": 400,
   "mergeMethod": "squash"
