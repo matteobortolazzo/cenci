@@ -111,6 +111,11 @@ type FileConfig struct {
 	// not passed. Nil means the sandbox is on (#98); false is the explicit
 	// host opt-out.
 	Sandbox *bool `json:"sandbox"`
+	// RemoteControl is the host's default for requesting Claude Remote Control per
+	// workflow (#1703); absent or false means off. Only `cenci run` reads it, through
+	// Opts.UseConfigRemoteControl, and only for refine: dispatch and babysit never do.
+	// Implement is parsed and merged but not consumed yet.
+	RemoteControl RemoteControlConfig `json:"remoteControl"`
 	// Agents maps an agent name to its launch config.
 	Agents map[string]AgentConfig `json:"agents"`
 
@@ -120,9 +125,16 @@ type FileConfig struct {
 	path string
 }
 
+// RemoteControlConfig is the top-level `remoteControl` object of the run config:
+// one optional bool per workflow. A nil field is absent, which means off.
+type RemoteControlConfig struct {
+	Refine    *bool `json:"refine"`
+	Implement *bool `json:"implement"`
+}
+
 // Sentinels for the pre-spawn failure classes BuildCommand and Run report
-// (the first three come from BuildCommand, ErrAdapterUnavailable and
-// ErrRemoteControlUnsupported from Run).
+// (the first three come from BuildCommand; ErrAdapterUnavailable,
+// ErrRemoteControlUnsupported and ErrRemoteControlRequired from Run).
 // Callers (dispatch, babysit) detect them with errors.Is; none of them ever
 // wraps ErrWindowSpawned because nothing has been spawned yet.
 var (
@@ -149,6 +161,12 @@ var (
 	// resolved or spawned, `cenci run` exits 2 on it, and it never wraps
 	// ErrWindowSpawned.
 	ErrRemoteControlUnsupported = errors.New("--remote-control is not supported")
+	// ErrRemoteControlRequired marks a launch that must report a Remote Control run
+	// (Opts.RequireRemoteControl, `cenci run --json`) but cannot: nothing requested
+	// Remote Control, or the config's request is ineligible (#1703). It is raised by
+	// Run before anything is spawned or reserved, `cenci run` exits 2 on it, and it
+	// never wraps ErrWindowSpawned.
+	ErrRemoteControlRequired = errors.New("--json needs a Remote Control run")
 )
 
 // DisabledAgent reports whether launches of agent are refused and why. It
@@ -453,6 +471,12 @@ func merge(base, over FileConfig) FileConfig {
 	}
 	if over.Sandbox != nil {
 		base.Sandbox = over.Sandbox
+	}
+	if over.RemoteControl.Refine != nil {
+		base.RemoteControl.Refine = over.RemoteControl.Refine
+	}
+	if over.RemoteControl.Implement != nil {
+		base.RemoteControl.Implement = over.RemoteControl.Implement
 	}
 	if base.Agents == nil {
 		base.Agents = map[string]AgentConfig{}

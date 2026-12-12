@@ -1720,6 +1720,11 @@ const (
 	rcWidgetsOrigin = "https://github.com/acme/widgets.git"
 	rcWidgetsNote   = `remote-control: requested as "acme/widgets #42" (not a confirmed mobile connection)`
 	rcWidgetsPrompt = `'--remote-control=acme/widgets #42' '/cenci:refine 42'`
+
+	// The dry run's source line (#1703): where the Remote Control request came from.
+	rcSourceFlag   = "remote-control source: flag"
+	rcSourceConfig = "remote-control source: config"
+	rcSourceOff    = "remote-control source: off"
 )
 
 // rcRepo creates a git repository named name under a fresh temp directory, with
@@ -1812,7 +1817,7 @@ func TestRunRemoteControlNamesTheSessionFromOrigin(t *testing.T) {
 				requireNoURL(t, "stdout", o.out)
 				requireNoURL(t, "stderr", warn.String())
 				if mode.dryRun {
-					want := "session: work\nwindow:  42-refine\ncommand: " + wantCmd + "\ntemplate: built-in\n" + wantNote + "\n"
+					want := "session: work\nwindow:  42-refine\ncommand: " + wantCmd + "\ntemplate: built-in\n" + wantNote + "\n" + rcSourceFlag + "\n"
 					if o.out != want {
 						t.Errorf("dry-run output = %q, want %q", o.out, want)
 					}
@@ -1849,7 +1854,7 @@ func TestRunRemoteControlHerdrDryRun(t *testing.T) {
 	if o.err != nil {
 		t.Fatalf("Run: %v", o.err)
 	}
-	wantTail := "cenci open -- " + rcWidgetsPrompt + "\ntemplate: built-in\n" + rcWidgetsNote + "\n"
+	wantTail := "cenci open -- " + rcWidgetsPrompt + "\ntemplate: built-in\n" + rcWidgetsNote + "\n" + rcSourceFlag + "\n"
 	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
 		t.Errorf("dry-run output = %q, want a herdr-core command ending %q", o.out, wantTail)
 	}
@@ -2039,6 +2044,535 @@ func TestRunRemoteControlNeedsAGitHubOrigin(t *testing.T) {
 				})
 			}
 		}
+	}
+}
+
+// --- #1703: remoteControl.refine, the host config's default request ---
+
+// rcKeyOn is the host run config key that asks refine runs for Remote Control.
+const rcKeyOn = `"remoteControl":{"refine":true}`
+
+// rcConfigBody is a host run config with remoteControl.refine true plus extra
+// top-level keys (a JSON fragment, or "").
+func rcConfigBody(extra string) string {
+	if extra == "" {
+		return "{" + rcKeyOn + "}"
+	}
+	return "{" + rcKeyOn + "," + extra + "}"
+}
+
+// requireOneOffLine pins what a soft refusal prints: exactly one stderr line, the
+// `remote-control: off:` line with the given reason, and nothing else.
+func requireOneOffLine(t *testing.T, w *rcWorld, reason string) {
+	t.Helper()
+	got := w.warn.String()
+	if n := strings.Count(got, "remote-control: off:"); n != 1 {
+		t.Errorf("stderr = %q holds %d off lines, want exactly one", got, n)
+	}
+	if want := "remote-control: off: " + reason + "\n"; got != want {
+		t.Errorf("stderr = %q, want exactly %q", got, want)
+	}
+	requireNoURL(t, "stderr", got)
+}
+
+// requireRanWithoutRemoteControl pins the soft path's launch: one plain window
+// with no session name and no launch ID, no reservation and no record, and the
+// zero result.
+func requireRanWithoutRemoteControl(t *testing.T, w *rcWorld, res RemoteResult) {
+	t.Helper()
+	w.requireWindows(0)
+	if len(w.ctrl.windows) != 1 {
+		t.Fatalf("windows = %+v, want one plain launch", w.ctrl.windows)
+	}
+	if cmd := w.ctrl.windows[0].cmd; strings.Contains(cmd, "--remote-control") || strings.Contains(cmd, "CENCI_RUN_LAUNCH_ID") {
+		t.Errorf("window command = %q, want no Remote Control element and no launch ID", cmd)
+	}
+	w.requireNoRecordFile()
+	if w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+		t.Errorf("ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", w.ledger.peeks, w.placementCalls, len(w.issued))
+	}
+	if res.RequestedBy != "" || res.State != StateUnknown || res.SessionName != "" {
+		t.Errorf("result = %+v, want the zero result of a run that did not request Remote Control", res)
+	}
+}
+
+// P1: a config request on an eligible launch reserves the run, names the session
+// in the argv and prints the requested note, as the flag does.
+func TestRunConfigRemoteControlRequestsItForAnEligibleRefine(t *testing.T) {
+	w := newRCWorld(t)
+
+	res, err := w.run(w.cenciRun(rcConfigBody(""), nil))
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requireState(t, res, StateLaunched)
+	if res.RequestedBy != RequestedByConfig {
+		t.Errorf("requestedBy = %q, want %q", res.RequestedBy, RequestedByConfig)
+	}
+	w.requireWindows(1)
+	if cmd := w.ctrl.idsWindows[0].cmd; !strings.HasSuffix(cmd, "cenci open -- "+rcWidgetsPrompt) {
+		t.Errorf("window command = %q, want the named session before the prompt", cmd)
+	}
+	if got := w.warn.String(); got != rcWidgetsNote+"\n" {
+		t.Errorf("stderr = %q, want only the requested note %q", got, rcWidgetsNote)
+	}
+	if _, err := os.Stat(w.storeDir); err != nil {
+		t.Errorf("the refine-run store directory: %v, want a reservation written", err)
+	}
+}
+
+// P2: every ineligible launch runs without Remote Control, prints exactly one
+// off line naming the reason, reserves and records nothing, and is no error.
+func TestRunConfigRemoteControlIneligibleLaunchRunsWithoutItAndSaysWhy(t *testing.T) {
+	const originReason = "no GitHub origin remote (owner/repo) to name the session"
+	for _, tc := range []struct {
+		name, config, attended string
+		tweak                  func(t *testing.T, o *Opts)
+		reason                 string
+	}{
+		{"agent codex", rcConfigBody(""), "", func(_ *testing.T, o *Opts) { o.Agent = "codex" }, `not supported with agent "codex" (Claude only)`},
+		{"defaultAgent codex", rcConfigBody(`"defaultAgent":"codex"`), "", nil, `not supported with agent "codex" (Claude only)`},
+		{"unattended", rcConfigBody(""), "", func(_ *testing.T, o *Opts) { o.Unattended = true }, "not supported with --unattended"},
+		{"--no-sandbox", rcConfigBody(""), "", func(_ *testing.T, o *Opts) { o.SandboxSet, o.Sandbox = true, false }, "not supported without the sandbox (--no-sandbox)"},
+		{"sandbox false in config", rcConfigBody(`"sandbox":false`), "", nil, `not supported without the sandbox ("sandbox": false in @CONFIG@)`},
+		{"non-numeric ticket", rcConfigBody(""), "", func(_ *testing.T, o *Opts) { o.Ticket = "fix-login" }, "not supported without a ticket whose first word is a positive integer"},
+		{"refine template override", rcConfigBody(`"agents":{"claude":{"workflows":{"refine":{"args":["--","/mine {ticket}"]}}}}`), "", nil,
+			"not supported with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand"},
+		{"sandboxCommand override", rcConfigBody(`"agents":{"claude":{"sandboxCommand":"my open"}}`), "", nil,
+			"not supported with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand"},
+		{"inherited CENCI_ATTENDED=0", rcConfigBody(""), "0", nil, "not supported with an inherited CENCI_ATTENDED other than 1"},
+		{"no GitHub origin", rcConfigBody(""), "", func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") }, originReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			if tc.attended != "" {
+				t.Setenv("CENCI_ATTENDED", tc.attended)
+			}
+			var configPath string
+
+			res, err := w.run(w.cenciRun(tc.config, func(o *Opts) {
+				configPath = o.ConfigPath
+				if tc.tweak != nil {
+					tc.tweak(t, o)
+				}
+			}))
+
+			if err != nil {
+				t.Fatalf("Run: %v, want a plain launch: a config request that cannot be honored is not an error", err)
+			}
+			requireOneOffLine(t, w, strings.ReplaceAll(tc.reason, "@CONFIG@", configPath))
+			requireRanWithoutRemoteControl(t, w, res)
+		})
+	}
+}
+
+// P2 under --dry-run: the same one off line, and the dry run says the request
+// source is off (P7).
+func TestRunConfigRemoteControlIneligibleDryRunSaysOffOnBothStreams(t *testing.T) {
+	w := newRCWorld(t)
+
+	_, err := w.run(w.cenciRun(rcConfigBody(""), func(o *Opts) { o.DryRun, o.Unattended = true, true }))
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	requireOneOffLine(t, w, "not supported with --unattended")
+	if !strings.HasSuffix(w.out.String(), "\n"+rcSourceOff+"\n") || strings.Contains(w.out.String(), "requested as") {
+		t.Errorf("dry-run output = %q, want it to end with %q and name no requested session", w.out.String(), rcSourceOff)
+	}
+	w.requireWindows(0)
+	w.requireNoRecordFile()
+}
+
+// P4/P25: --no-remote-control wins over the key, prints nothing on stderr and, as
+// a dry run, says the source is off. With the key off it launches as it always did.
+func TestRunNoRemoteControlLaunchesPlainWhateverTheKeySays(t *testing.T) {
+	for _, tc := range []struct{ name, config string }{
+		{"key on", rcConfigBody("")},
+		{"key off", `{"remoteControl":{"refine":false}}`},
+		{"key absent", `{}`},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				w := newRCWorld(t)
+
+				res, err := w.run(w.cenciRun(tc.config, func(o *Opts) { o.NoRemoteControl, o.DryRun = true, mode.dryRun }))
+
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if w.warn.Len() != 0 {
+					t.Errorf("stderr = %q, want nothing: no request, no off line", w.warn.String())
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				if res.RequestedBy != "" || w.ledger.peeks != 0 || w.placementCalls != 0 {
+					t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls)
+				}
+				if mode.dryRun {
+					want := "session: work\nwindow:  42-refine\ncommand: cd " + shellQuote(w.dir) + " && cenci open -- '/cenci:refine 42'\ntemplate: built-in\n" + rcSourceOff + "\n"
+					if got := w.out.String(); got != want {
+						t.Errorf("dry-run output = %q, want %q", got, want)
+					}
+					return
+				}
+				if len(w.ctrl.windows) != 1 || strings.Contains(w.ctrl.windows[0].cmd, "--remote-control") {
+					t.Errorf("windows = %+v, want one plain launch", w.ctrl.windows)
+				}
+			})
+		}
+	}
+}
+
+// P3: an explicit --remote-control stays strict whatever the key says: the same
+// refusals and messages as without a config, nothing spawned and no off line.
+func TestRunExplicitRemoteControlStaysStrictWhateverTheKeySays(t *testing.T) {
+	for _, key := range []struct{ name, config string }{
+		{"key on", rcConfigBody("")},
+		{"key off", `{"remoteControl":{"refine":false}}`},
+		{"key absent", `{}`},
+	} {
+		for _, tc := range []struct {
+			name  string
+			tweak func(t *testing.T, o *Opts)
+			want  string
+		}{
+			{"unattended", func(_ *testing.T, o *Opts) { o.Unattended = true }, "--remote-control is not supported with --unattended"},
+			{"agent codex", func(_ *testing.T, o *Opts) { o.Agent = "codex" }, `--remote-control is not supported with agent "codex" (Claude only)`},
+			{"no GitHub origin", func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") },
+				"--remote-control needs the repository's GitHub origin remote (owner/repo) to name the session"},
+		} {
+			t.Run(key.name+"/"+tc.name, func(t *testing.T) {
+				w := newRCWorld(t)
+
+				_, err := w.run(w.cenciRun(key.config, func(o *Opts) {
+					o.RemoteControl = true
+					tc.tweak(t, o)
+				}))
+
+				if err == nil || err.Error() != tc.want {
+					t.Fatalf("Run err = %v, want %q", err, tc.want)
+				}
+				if tc.name != "no GitHub origin" && !errors.Is(err, ErrRemoteControlUnsupported) {
+					t.Errorf("Run err = %v, want ErrRemoteControlUnsupported", err)
+				}
+				if len(w.ctrl.windows) != 0 || len(w.ctrl.socketCalls) != 0 || w.warn.Len() != 0 {
+					t.Errorf("windows = %+v, controller calls = %+v, stderr = %q, want nothing spawned and no off line", w.ctrl.windows, w.ctrl.socketCalls, w.warn.String())
+				}
+				w.requireNoRecordFile()
+			})
+		}
+	}
+
+	t.Run("flag with the key off still launches and says flag", func(t *testing.T) {
+		w := newRCWorld(t)
+
+		res, err := w.run(w.cenciRun(`{"remoteControl":{"refine":false}}`, func(o *Opts) { o.RemoteControl = true }))
+
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		requireState(t, res, StateLaunched)
+		if res.RequestedBy != RequestedByFlag {
+			t.Errorf("requestedBy = %q, want %q", res.RequestedBy, RequestedByFlag)
+		}
+	})
+}
+
+// Defensive: the CLI exits 2 before Run for both flags, but Run itself refuses
+// the pair rather than picking one.
+func TestRunRefusesRemoteControlTogetherWithNoRemoteControl(t *testing.T) {
+	w := newRCWorld(t)
+
+	_, err := w.run(w.cenciRun(rcConfigBody(""), func(o *Opts) { o.RemoteControl, o.NoRemoteControl = true, true }))
+
+	if err == nil || !strings.Contains(err.Error(), "--no-remote-control") || errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("Run err = %v, want a refusal naming both flags that does not wrap ErrWindowSpawned", err)
+	}
+	if len(w.ctrl.windows) != 0 || len(w.ctrl.socketCalls) != 0 || w.warn.Len() != 0 {
+		t.Errorf("windows = %+v, controller calls = %+v, stderr = %q, want nothing", w.ctrl.windows, w.ctrl.socketCalls, w.warn.String())
+	}
+	w.requireNoRecordFile()
+}
+
+// P7/P23: with RequireRemoteControl (`--json`) a launch that no request reaches,
+// or whose config request is ineligible, is refused before anything is spawned
+// or reserved, and says why. No off line is printed: the error carries the reason.
+func TestRunRequireRemoteControlRefusesALaunchThatRequestsNone(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		tweak        func(t *testing.T, o *Opts)
+		want         []string
+	}{
+		{"key absent", `{}`, nil, []string{"--remote-control", "remoteControl.refine"}},
+		{"key false", `{"remoteControl":{"refine":false}}`, nil, []string{"--remote-control", "remoteControl.refine"}},
+		{"--no-remote-control with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.NoRemoteControl = true }, []string{"--no-remote-control"}},
+		{"other workflow with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Workflow = "implement" }, []string{"--remote-control"}},
+		{"ineligible: unattended", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Unattended = true }, []string{"not supported with --unattended"}},
+		{"ineligible: no GitHub origin", rcConfigBody(""), func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") },
+			[]string{"no GitHub origin remote (owner/repo) to name the session"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			_, err := w.run(w.cenciRun(tc.config, func(o *Opts) {
+				o.RequireRemoteControl = true
+				if tc.tweak != nil {
+					tc.tweak(t, o)
+				}
+			}))
+
+			if !errors.Is(err, ErrRemoteControlRequired) || errors.Is(err, ErrWindowSpawned) || errors.Is(err, ErrRemoteControlUnsupported) {
+				t.Fatalf("Run err = %v, want ErrRemoteControlRequired only", err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want it to name %q", err, want)
+				}
+			}
+			requireNoURL(t, "error", err.Error())
+			if len(w.ctrl.windows) != 0 || len(w.ctrl.socketCalls) != 0 || w.warn.Len() != 0 {
+				t.Errorf("windows = %+v, controller calls = %+v, stderr = %q, want nothing spawned and no off line", w.ctrl.windows, w.ctrl.socketCalls, w.warn.String())
+			}
+			w.requireNoRecordFile()
+			if w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+				t.Errorf("ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", w.ledger.peeks, w.placementCalls, len(w.issued))
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, config, requestedBy string
+		flag                      bool
+	}{
+		{"config request", rcConfigBody(""), RequestedByConfig, false},
+		{"flag", `{}`, RequestedByFlag, true},
+	} {
+		t.Run("accepted: "+tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res, err := w.run(w.cenciRun(tc.config, func(o *Opts) { o.RequireRemoteControl, o.RemoteControl = true, tc.flag }))
+
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			requireState(t, res, StateLaunched)
+			if res.RequestedBy != tc.requestedBy {
+				t.Errorf("requestedBy = %q, want %q", res.RequestedBy, tc.requestedBy)
+			}
+		})
+	}
+}
+
+// P24: the key means refine only. Another workflow prints no remote-control text,
+// in a dry run or a real one, and reserves nothing.
+func TestRunConfigRemoteControlHasNoEffectOnOtherWorkflows(t *testing.T) {
+	for _, tc := range []struct{ workflow, agent string }{
+		{"review", "codex"}, // Claude has no review template
+		{"implement", "claude"},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.workflow+"/"+mode.name, func(t *testing.T) {
+				w := newRCWorld(t)
+
+				res, err := w.run(w.cenciRun(rcConfigBody(""), func(o *Opts) {
+					o.Workflow, o.Agent, o.DryRun = tc.workflow, tc.agent, mode.dryRun
+				}))
+
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if w.warn.Len() != 0 || strings.Contains(w.out.String(), "remote-control") {
+					t.Errorf("stderr = %q, stdout = %q, want no remote-control text", w.warn.String(), w.out.String())
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				if res.RequestedBy != "" || w.ledger.peeks != 0 || w.placementCalls != 0 {
+					t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls)
+				}
+				if !mode.dryRun && len(w.ctrl.windows) != 1 {
+					t.Errorf("windows = %+v, want the plain launch", w.ctrl.windows)
+				}
+			})
+		}
+	}
+}
+
+// Decision 1: remoteControl.implement is parsed but only refine is consumed (#1704
+// wires implement up). A config that sets implement alone requests nothing for a
+// refine run (no argv element, no note, no record, source off) and nothing for an
+// implement run (no remote-control text, nothing reserved).
+func TestRunConfigRemoteControlImplementAloneRequestsNothing(t *testing.T) {
+	const implementOnly = `{"remoteControl":{"implement":true}}`
+
+	for _, mode := range runModes() {
+		t.Run("refine/"+mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res, err := w.run(w.cenciRun(implementOnly, func(o *Opts) { o.DryRun = mode.dryRun }))
+
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if w.warn.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing: implement alone is no request and no off line", w.warn.String())
+			}
+			if mode.dryRun {
+				if got := w.out.String(); !strings.HasSuffix(got, "\n"+rcSourceOff+"\n") || strings.Contains(got, "requested as") || strings.Contains(got, "--remote-control") {
+					t.Errorf("dry-run output = %q, want it to end with %q and name no requested session", got, rcSourceOff)
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				if res.RequestedBy != "" || w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+					t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls, len(w.issued))
+				}
+				return
+			}
+			requireRanWithoutRemoteControl(t, w, res)
+		})
+
+		t.Run("implement/"+mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res, err := w.run(w.cenciRun(implementOnly, func(o *Opts) {
+				o.Workflow, o.Agent, o.DryRun = "implement", "claude", mode.dryRun
+			}))
+
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if w.warn.Len() != 0 || strings.Contains(w.out.String(), "remote-control") {
+				t.Errorf("stderr = %q, stdout = %q, want no remote-control text", w.warn.String(), w.out.String())
+			}
+			w.requireWindows(0)
+			w.requireNoRecordFile()
+			if res.RequestedBy != "" || w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+				t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls, len(w.issued))
+			}
+			if !mode.dryRun && (len(w.ctrl.windows) != 1 || strings.Contains(w.ctrl.windows[0].cmd, "--remote-control")) {
+				t.Errorf("windows = %+v, want one plain launch", w.ctrl.windows)
+			}
+		})
+	}
+}
+
+// P7/P22: a dry run names where the request came from on its own line after the
+// unchanged requested line, on tmux and on Herdr, and reserves nothing.
+func TestRunDryRunNamesTheSourceOfTheRemoteControlRequest(t *testing.T) {
+	for _, backend := range []string{"", "herdr"} {
+		for _, tc := range []struct {
+			name, config string
+			tweak        func(o *Opts)
+			wantTail     string
+		}{
+			{"config", rcConfigBody(""), nil, "template: built-in\n" + rcWidgetsNote + "\n" + rcSourceConfig + "\n"},
+			{"flag", `{}`, func(o *Opts) { o.RemoteControl = true }, "template: built-in\n" + rcWidgetsNote + "\n" + rcSourceFlag + "\n"},
+			{"off: key absent", `{}`, nil, "template: built-in\n" + rcSourceOff + "\n"},
+			{"off: --no-remote-control", rcConfigBody(""), func(o *Opts) { o.NoRemoteControl = true }, "template: built-in\n" + rcSourceOff + "\n"},
+		} {
+			t.Run(tc.name+"/"+backend, func(t *testing.T) {
+				w := newRCWorld(t)
+
+				_, err := w.run(w.cenciRun(tc.config, func(o *Opts) {
+					o.DryRun, o.Backend = true, backend
+					if tc.tweak != nil {
+						tc.tweak(o)
+					}
+				}))
+
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if got := w.out.String(); !strings.HasSuffix(got, tc.wantTail) {
+					t.Errorf("dry-run output = %q, want it to end with %q", got, tc.wantTail)
+				}
+				if strings.Count(w.out.String(), "remote-control source:") != 1 {
+					t.Errorf("dry-run output = %q, want exactly one source line", w.out.String())
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				if w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+					t.Errorf("ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", w.ledger.peeks, w.placementCalls, len(w.issued))
+				}
+			})
+		}
+	}
+}
+
+// A call that does not come from `cenci run` sets neither new field: dispatch and
+// babysit never read the key, so a refine run through them carries no source line
+// and no off line even with the key on.
+func TestRunWithoutTheCLIFieldsIgnoresTheConfigKey(t *testing.T) {
+	for _, mode := range runModes() {
+		t.Run(mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res, err := w.run(func(o *Opts) {
+				o.RemoteControl = false
+				o.ConfigPath = writeConfigFile(t, rcConfigBody(""))
+				o.DryRun = mode.dryRun
+			})
+
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if w.warn.Len() != 0 || strings.Contains(w.out.String(), "remote-control") {
+				t.Errorf("stderr = %q, stdout = %q, want no remote-control text", w.warn.String(), w.out.String())
+			}
+			w.requireWindows(0)
+			w.requireNoRecordFile()
+			if res.RequestedBy != "" {
+				t.Errorf("requestedBy = %q, want none", res.RequestedBy)
+			}
+		})
+	}
+}
+
+// P19: the key is an object. Load fills each field that is present and reports a
+// bool in its place as the usual `parsing config` error, as a bad "sandbox" does.
+func TestLoadRemoteControlConfig(t *testing.T) {
+	state := func(b *bool) string {
+		switch {
+		case b == nil:
+			return "unset"
+		case *b:
+			return "true"
+		}
+		return "false"
+	}
+	for _, tc := range []struct{ name, body, refine, implement string }{
+		{"absent", `{}`, "unset", "unset"},
+		{"refine true", `{"remoteControl":{"refine":true}}`, "true", "unset"},
+		{"refine false", `{"remoteControl":{"refine":false}}`, "false", "unset"},
+		{"implement only", `{"remoteControl":{"implement":true}}`, "unset", "true"},
+		{"both", `{"remoteControl":{"refine":true,"implement":false}}`, "true", "false"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Load(writeConfigFile(t, tc.body))
+
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if got := state(cfg.RemoteControl.Refine); got != tc.refine {
+				t.Errorf("remoteControl.refine = %s, want %s", got, tc.refine)
+			}
+			if got := state(cfg.RemoteControl.Implement); got != tc.implement {
+				t.Errorf("remoteControl.implement = %s, want %s", got, tc.implement)
+			}
+		})
+	}
+
+	for _, body := range []string{`{"remoteControl":true}`, `{"remoteControl":{"refine":"yes"}}`} {
+		t.Run("malformed "+body, func(t *testing.T) {
+			path := writeConfigFile(t, body)
+
+			_, err := Load(path)
+
+			if err == nil || !strings.Contains(err.Error(), "parsing config "+path) {
+				t.Errorf("Load err = %v, want `parsing config %s`", err, path)
+			}
+		})
 	}
 }
 

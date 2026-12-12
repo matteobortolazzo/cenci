@@ -2,7 +2,7 @@
 
 Pick a story in the `New` column of the Lazyboards board, start its attended refinement, and answer the questions from the Claude app on your phone. The board action runs `cenci run refine {number} --agent claude --remote-control` in a terminal. The CLI contract, the four result states and the JSON form are in [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app) and [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The board recipe is in [Orchestration](orchestration.md).
 
-The action is named `Refine in Claude` and bound to `M`. The existing `R` (Refine) terminal action is unchanged and works for either agent. The configured `defaultAgent` (in `$XDG_CONFIG_HOME/cenci/config.json`) may be Codex: `M` still starts Claude, because the command passes `--agent claude` and `--remote-control` is Claude-only.
+The action is named `Refine in Claude` and bound to `M`. The existing `R` (Refine) action keeps its command, `cenci run refine {number}`, and works for either agent; it requests Remote Control only on a host that opts in (see [Making `R` request Remote Control](#making-r-request-remote-control)). The configured `defaultAgent` (in `$XDG_CONFIG_HOME/cenci/config.json`) may be Codex: `M` still starts Claude, because the command passes `--agent claude` and `--remote-control` is Claude-only.
 
 Never paste a Remote Control session link, a QR code or any login material into a ticket, a pull request, a chat or a log. This guide needs none of them and never shows one.
 
@@ -64,6 +64,24 @@ When the card leaves `New` while the interview is still waiting for an answer, t
 If remote access drops, or the login is not eligible for Remote Control, the interview is still running locally. Copy the `tmux ... attach` command from the `reopen:` line and run it on the host to answer in the same terminal. A login without Remote Control eligibility still starts the local interview; only the phone handoff is missing.
 
 A phone disconnect is invisible to cenci. While the run is alive the result stays `active`. Check Claude's `/remote-control` status in the session terminal.
+
+## Making `R` request Remote Control
+
+`M` always asks for Remote Control. To make plain `cenci run refine <n>`, and so the board's `R`, ask for it too, set the opt-in in the host run config (`$XDG_CONFIG_HOME/cenci/config.json`):
+
+```json
+{ "remoteControl": { "refine": true } }
+```
+
+Absent or `false` means off, which is today's behavior. The object also accepts an `implement` key; it is read but not used yet. A malformed value, such as `"remoteControl": true`, makes `cenci run` fail with `parsing config <path>` and launch nothing. Only `cenci run` reads the key. Dispatch, babysit, other workflows and `cenci remote` ignore it.
+
+- **Same launch as `M`.** With the key on and an eligible launch (agent `claude`, the sandbox, an attended run, a numeric ticket, the built-in refine template, a GitHub `origin`), `R` launches with the same `<owner>/<repo> #<n>` session name `M` uses, and a second press starts nothing while that run is `active` or `starting` (see the last point for where its `reopen:` line shows). `R` runs the host's `defaultAgent`: with Codex it starts a plain run (see the next point), so use `M` to get Claude.
+- **A launch that cannot request it still runs.** With the key on, an ineligible launch (Codex, `--unattended`, no sandbox, a non-numeric ticket, a config that overrides the Claude refine template or `sandboxCommand`, an inherited `CENCI_ATTENDED` other than `1`, or no GitHub `origin`) starts without Remote Control, writes no refine-run record and prints one stderr line, `remote-control: off: <reason>`. The exit status is the plain run's. An explicit `--remote-control` stays strict: an unsupported combination exits 2 and a missing `origin` exits 1, whatever the key says.
+- **`--no-remote-control`** (refine only) turns the request off for one run when the key is on. Combined with `--remote-control` it exits 2 with one usage line saying `--remote-control` conflicts with `--no-remote-control`.
+- **Where the request came from.** `--dry-run` prints `remote-control source: flag`, `config` or `off` after the unchanged `remote-control: requested as ...` line. With `--json`, the result object carries `requestedBy` (`flag` or `config`).
+- **`R` shows no result lines.** The key makes `R` request Remote Control, but `R` has no terminal, so the `launched`, `active:` and `starting:` lines, the `reopen:` line and any `remote-control: off:` line are discarded. Use `M`, or run `cenci run refine <n>` in a terminal, to see them. The session still appears by name in the Claude app.
+
+The source line, the `off:` line and `requestedBy` carry only the session name, the source and the reason, never a session link or login material. The README has the full contract: [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app).
 
 ## When the issue is written
 

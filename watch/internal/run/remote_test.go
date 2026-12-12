@@ -201,6 +201,20 @@ func (w *rcWorld) run(set func(*Opts)) (RemoteResult, error) {
 	return RunResult(opts, w.ctrl)
 }
 
+// cenciRun turns the launch into what `cenci run refine 42` without a flag
+// builds (#1703): body is the host run config, and the Remote Control request
+// comes from it. flags then applies the rest of the command line; it may set
+// RemoteControl or NoRemoteControl to play a flag.
+func (w *rcWorld) cenciRun(body string, flags func(*Opts)) func(*Opts) {
+	return func(o *Opts) {
+		o.RemoteControl, o.UseConfigRemoteControl = false, true
+		o.ConfigPath = writeConfigFile(w.t, body)
+		if flags != nil {
+			flags(o)
+		}
+	}
+}
+
 func (w *rcWorld) mustRun(set func(*Opts)) RemoteResult {
 	w.t.Helper()
 	res, err := w.run(set)
@@ -701,7 +715,7 @@ func TestRemotePlacementFailureReservesNothing(t *testing.T) {
 
 var rcTopLevelKeys = []string{
 	"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal",
-	"ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId",
+	"ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId", "requestedBy",
 }
 
 var rcTerminalKeys = []string{"backend", "name", "socket", "session", "windowId", "paneId", "address"}
@@ -725,39 +739,80 @@ func decodeKeys(t *testing.T, res RemoteResult) (map[string]json.RawMessage, map
 
 func keysOf(m map[string]json.RawMessage) []string { return slices.Sorted(maps.Keys(m)) }
 
+// rcStateCase is one of the five results a Remote Control launch returns; setup
+// reaches it by calling w.run with set as the launch's flags and config.
+type rcStateCase struct {
+	name  string
+	state RemoteState
+	setup func(w *rcWorld, set func(*Opts)) RemoteResult
+}
+
+func rcStateCases() []rcStateCase {
+	return []rcStateCase{
+		{"launched", StateLaunched, func(w *rcWorld, set func(*Opts)) RemoteResult { return w.mustRun(set) }},
+		{"active", StateActive, func(w *rcWorld, set func(*Opts)) RemoteResult {
+			w.mustRun(set)
+			w.live = true
+			return w.mustRun(set)
+		}},
+		{"starting", StateStarting, func(w *rcWorld, set func(*Opts)) RemoteResult {
+			w.mustRun(set)
+			w.paneOnly = true // the pane exists, nothing carries the launch ID yet
+			return w.mustRun(set)
+		}},
+		{"worker", StateActive, func(w *rcWorld, set func(*Opts)) RemoteResult {
+			w.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: "acme/widgets", Ticket: 42}}}
+			return w.mustRun(set)
+		}},
+		{"unknown", StateUnknown, func(w *rcWorld, set func(*Opts)) RemoteResult {
+			w.ledger.err = capacity.ErrCorrupt
+			res, _ := w.run(set)
+			return res
+		}},
+	}
+}
+
+// #1703 P7: requestedBy names who asked for Remote Control in every state: flag
+// for --remote-control, config for a request taken from remoteControl.refine.
+func TestRemoteResultRequestedByNamesTheRequesterInEveryState(t *testing.T) {
+	for _, via := range []struct {
+		name string
+		want string
+		set  func(w *rcWorld) func(*Opts)
+	}{
+		{"flag", RequestedByFlag, func(*rcWorld) func(*Opts) { return nil }},
+		{"config", RequestedByConfig, func(w *rcWorld) func(*Opts) {
+			return w.cenciRun(`{"remoteControl":{"refine":true}}`, nil)
+		}},
+	} {
+		for _, tc := range rcStateCases() {
+			t.Run(via.name+"/"+tc.name, func(t *testing.T) {
+				w := newRCWorld(t)
+				set := via.set(w)
+
+				res := tc.setup(w, set)
+
+				requireState(t, res, tc.state)
+				if res.RequestedBy != via.want {
+					t.Errorf("requestedBy = %q, want %q", res.RequestedBy, via.want)
+				}
+				top, _, _ := decodeKeys(t, res)
+				if got := string(top["requestedBy"]); got != `"`+via.want+`"` {
+					t.Errorf("requestedBy key = %s, want %q", got, via.want)
+				}
+			})
+		}
+	}
+}
+
 func TestRemoteResultJSONHasTheExactKeySetAndNoURLInEveryState(t *testing.T) {
 	wantTop := slices.Sorted(slices.Values(rcTopLevelKeys))
 	wantTerminal := slices.Sorted(slices.Values(rcTerminalKeys))
-	for _, tc := range []struct {
-		name  string
-		setup func(w *rcWorld) RemoteResult
-		state RemoteState
-	}{
-		{"launched", func(w *rcWorld) RemoteResult { return w.mustRun(nil) }, StateLaunched},
-		{"active", func(w *rcWorld) RemoteResult {
-			w.mustRun(nil)
-			w.live = true
-			return w.mustRun(nil)
-		}, StateActive},
-		{"starting", func(w *rcWorld) RemoteResult {
-			w.mustRun(nil)
-			w.paneOnly = true // the pane exists, nothing carries the launch ID yet
-			return w.mustRun(nil)
-		}, StateStarting},
-		{"worker", func(w *rcWorld) RemoteResult {
-			w.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: "acme/widgets", Ticket: 42}}}
-			return w.mustRun(nil)
-		}, StateActive},
-		{"unknown", func(w *rcWorld) RemoteResult {
-			w.ledger.err = capacity.ErrCorrupt
-			res, _ := w.run(nil)
-			return res
-		}, StateUnknown},
-	} {
+	for _, tc := range rcStateCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRCWorld(t)
 
-			res := tc.setup(w)
+			res := tc.setup(w, nil)
 
 			requireState(t, res, tc.state)
 			top, terminal, text := decodeKeys(t, res)
@@ -1055,7 +1110,7 @@ func TestRemoteHerdrPlainLaunchNeverProbesAndStreamsCoreStderr(t *testing.T) {
 	opts := h.opts()
 	opts.Backend = "herdr"
 
-	err := launchHerdr(opts, "42-refine", []string{"cenci", "open"}, "", "built-in", "", &h.out, func() {}, nil, nil)
+	err := launchHerdr(opts, "42-refine", []string{"cenci", "open"}, "", "built-in", "", "", &h.out, func() {}, nil, nil)
 
 	if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
 		t.Fatalf("launchHerdr err = %v, want the launch error", err)

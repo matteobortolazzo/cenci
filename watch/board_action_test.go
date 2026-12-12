@@ -49,12 +49,13 @@ func boardActionChild(lines []string, key string, indent int) []string {
 	return nil
 }
 
-// boardActionCommand reads the `keymaps` -> `columns` -> `New` -> `M` ->
+// boardActionCommand reads the `keymaps` -> `columns` -> `New` -> <key> ->
 // `command` scalar of a board file (or of the first yaml fence of a Markdown
-// file when fenced). It requires a single-quoted scalar and returns it with
-// each doubled single quote unescaped to one. The module has no YAML library,
-// so this is a line walk over the exact indentation the generated files use.
-func boardActionCommand(t *testing.T, path string, fenced bool) string {
+// file when fenced). It accepts a single-quoted scalar, returned with each
+// doubled single quote unescaped to one, or a double-quoted scalar with no
+// escapes, returned as written. The module has no YAML library, so this is a
+// line walk over the exact indentation the generated files use.
+func boardActionCommand(t *testing.T, path string, fenced bool, key string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -76,9 +77,9 @@ func boardActionCommand(t *testing.T, path string, fenced bool) string {
 	block := boardActionChild(lines, "keymaps", 0)
 	block = boardActionChild(block, "columns", 2)
 	block = boardActionChild(block, "New", 4)
-	block = boardActionChild(block, "M", 6)
+	block = boardActionChild(block, key, 6)
 	if len(block) == 0 {
-		t.Fatalf("%s: no keymaps.columns.New.M block", path)
+		t.Fatalf("%s: no keymaps.columns.New.%s block", path, key)
 	}
 	const prefix = "        command: "
 	for _, line := range block {
@@ -87,16 +88,22 @@ func boardActionCommand(t *testing.T, path string, fenced bool) string {
 			continue
 		}
 		value = strings.TrimRight(value, " \t")
-		if len(value) < 2 || value[0] != '\'' || value[len(value)-1] != '\'' {
-			t.Fatalf("%s: the M command is not a single-quoted scalar: %s", path, value)
+		if len(value) < 2 || value[0] != value[len(value)-1] || (value[0] != '\'' && value[0] != '"') {
+			t.Fatalf("%s: the %s command is not a quoted scalar: %s", path, key, value)
 		}
 		inner := value[1 : len(value)-1]
+		if value[0] == '"' {
+			if strings.ContainsAny(inner, `"\`) {
+				t.Fatalf("%s: the %s command has an escape or an inner double quote: %s", path, key, value)
+			}
+			return inner
+		}
 		if strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
-			t.Fatalf("%s: the M command has an unescaped single quote: %s", path, value)
+			t.Fatalf("%s: the %s command has an unescaped single quote: %s", path, key, value)
 		}
 		return strings.ReplaceAll(inner, "''", "'")
 	}
-	t.Fatalf("%s: the M block has no command line", path)
+	t.Fatalf("%s: the %s block has no command line", path, key)
 	return ""
 }
 
@@ -197,6 +204,59 @@ func requireOutputContains(t *testing.T, out string, wants ...string) {
 	}
 }
 
+// #1703 P8: the board's `R` (Refine) command stays `cenci run refine {number}` in
+// both sources, and on a host whose run config has remoteControl.refine true it
+// launches with the same session name `M` requests; without the key it launches
+// plain. `R` has no terminal, so no result line or Enter prompt is printed.
+func TestBoardActionRefineFollowsTheRemoteControlKey(t *testing.T) {
+	const (
+		session   = `acme/widgets #42`
+		windowArg = `--remote-control=` + session
+	)
+	for _, src := range boardActionSources {
+		command := boardActionCommand(t, src.path, src.fenced, "R")
+		t.Run(src.name, func(t *testing.T) {
+			if command != "cenci run refine {number}" {
+				t.Fatalf("the R command = %q, want it unchanged: cenci run refine {number}", command)
+			}
+
+			t.Run("key on requests Remote Control", func(t *testing.T) {
+				w := newRefineWorld(t, "tmux")
+				boardActionConfig(t, w, hostKeyOn)
+
+				out, code := newBoardActionRunner(t, w, command, boardActionRepo(t, w)).run()
+
+				if code != 0 {
+					t.Errorf("exit = %d, want 0\n%s", code, out)
+				}
+				requireOutputContains(t, out, `remote-control: requested as "`+session+`"`)
+				requireOutputContains(t, requireOneRefineWindow(t, w), windowArg, "/cenci:refine 42")
+				if strings.Contains(out, "Press Enter") {
+					t.Errorf("R printed an Enter prompt, want none: it has no terminal\n%s", out)
+				}
+				if n := len(w.records()); n != 1 {
+					t.Errorf("records = %d, want the one reserved run", n)
+				}
+			})
+
+			t.Run("key absent launches plain", func(t *testing.T) {
+				w := newRefineWorld(t, "tmux")
+
+				out, code := newBoardActionRunner(t, w, command, boardActionRepo(t, w)).run()
+
+				if code != 0 || strings.Contains(out, "remote-control") {
+					t.Errorf("exit = %d, output %q, want exit 0 and no remote-control text", code, out)
+				}
+				windowCmd := requireOneRefineWindow(t, w)
+				if strings.Contains(windowCmd, "--remote-control") || !strings.Contains(windowCmd, "/cenci:refine 42") {
+					t.Errorf("window command = %q, want the plain refine launch", windowCmd)
+				}
+				w.requireNoRecords()
+			})
+		})
+	}
+}
+
 func TestBoardAction(t *testing.T) {
 	const (
 		session      = `acme/widgets #42`
@@ -207,7 +267,7 @@ func TestBoardAction(t *testing.T) {
 
 	commands := make(map[string]string, len(boardActionSources))
 	for _, src := range boardActionSources {
-		commands[src.name] = boardActionCommand(t, src.path, src.fenced)
+		commands[src.name] = boardActionCommand(t, src.path, src.fenced, "M")
 		if commands[src.name] == "" {
 			t.Fatalf("%s: extracted an empty M command", src.name)
 		}

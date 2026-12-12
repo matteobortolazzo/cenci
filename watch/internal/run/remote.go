@@ -17,7 +17,8 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
-// RemoteState is what `cenci run refine <n> --remote-control` reports (#1659).
+// RemoteState is what `cenci run refine <n>` reports when it requests Remote
+// Control, by --remote-control or by remoteControl.refine (#1659, #1703).
 // The zero value is StateUnknown, so a result nothing filled in fails closed: a
 // caller that sees it launches nothing and exits 1.
 type RemoteState int
@@ -59,6 +60,10 @@ const (
 	// session found in the capacity ledger.
 	RunnerRefine = "refine"
 	RunnerWorker = "worker"
+	// RequestedByFlag / RequestedByConfig: who asked for Remote Control (#1703).
+	// A request names its source and nothing else: no link, QR code or login.
+	RequestedByFlag   = "flag"
+	RequestedByConfig = "config"
 )
 
 // RemoteTerminal is the handle of the run's terminal. Every key is always
@@ -76,7 +81,8 @@ type RemoteTerminal struct {
 // RemoteResult is the `--json` object: exactly these keys, in every state. The
 // native URL is never captured (#1659): NativeURL is always null and the note
 // says what to use instead. ticketState, reopen and recovery are null unless they
-// apply. Reason is for the human output only and never serialized.
+// apply. RequestedBy is RequestedByFlag or RequestedByConfig in every state. Reason
+// is for the human output only and never serialized.
 type RemoteResult struct {
 	State         RemoteState    `json:"state"`
 	Previous      string         `json:"previous"`
@@ -92,6 +98,7 @@ type RemoteResult struct {
 	NativeURL     *string        `json:"nativeUrl"`
 	NativeURLNote string         `json:"nativeUrlNote"`
 	LaunchID      string         `json:"launchId"`
+	RequestedBy   string         `json:"requestedBy"`
 
 	Reason string `json:"-"`
 }
@@ -133,13 +140,15 @@ type RefineSeams struct {
 const remoteAdmitTimeout = 30 * time.Second
 
 // remoteIdentity names the issue a Remote Control launch refines: the session
-// name, the GitHub repository the origin resolved to, the issue number and the
-// launch directory.
+// name, the GitHub repository the origin resolved to, the issue number, the
+// launch directory and who requested Remote Control (RequestedByFlag or
+// RequestedByConfig).
 type remoteIdentity struct {
-	Name  string
-	Repo  ticketstate.Repo
-	Issue int
-	Dir   string
+	Name        string
+	Repo        ticketstate.Repo
+	Issue       int
+	Dir         string
+	RequestedBy string
 }
 
 // refineRunName is the window or terminal name of a refine run: <issue>-refine,
@@ -168,17 +177,17 @@ type remoteRun struct {
 // can fail before the reservation. Nothing has been reserved when it fails.
 func newRemoteRun(opts Opts, id remoteIdentity, backend, socket, session string) (*remoteRun, error) {
 	if opts.Refine.Placement == nil {
-		return nil, errors.New("--remote-control has no sandbox placement resolver to track the run with")
+		return nil, errors.New("remote control has no sandbox placement resolver to track the run with")
 	}
 	container, runtime, err := opts.Refine.Placement(id.Dir)
 	if err != nil {
-		return nil, fmt.Errorf("--remote-control could not resolve the sandbox container of this repository: %w", err)
+		return nil, fmt.Errorf("remote control could not resolve the sandbox container of this repository: %w", err)
 	}
 	// Confirm refuses an invalid placement, but only after the window exists: check
 	// it with the same validators now, while nothing is reserved. The values are
 	// not echoed.
 	if !sandbox.ValidSandboxContainerName(container) || !sandbox.ValidLaunchRuntime(runtime) {
-		return nil, errors.New("--remote-control resolved an invalid sandbox container or container runtime for this repository")
+		return nil, errors.New("remote control resolved an invalid sandbox container or container runtime for this repository")
 	}
 	store := opts.Refine.Store
 	if store == nil {
@@ -419,6 +428,7 @@ func (r *remoteRun) base(state RemoteState) RemoteResult {
 		Terminal:      RemoteTerminal{Backend: r.backend, Name: refineRunName(r.key.Issue)},
 		TicketState:   r.ticketState,
 		NativeURLNote: nativeURLNote(r.id.Name),
+		RequestedBy:   r.id.RequestedBy,
 	}
 }
 

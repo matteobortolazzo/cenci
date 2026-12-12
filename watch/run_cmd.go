@@ -49,9 +49,10 @@ func runRun(args []string) {
 	configPath := fs.String("config", "", "path to config.json (default: $XDG_CONFIG_HOME/cenci/config.json)")
 	dryRun := fs.Bool("dry-run", false, "print the resolved target and command without spawning")
 	unattended := fs.Bool("unattended", false, "pin CENCI_ATTENDED=0 on the launched agent command (cenci babysit sets it)")
-	remoteControl := fs.Bool("remote-control", false, "refine only: name the sandboxed Claude session <owner>/<repo> #<number> so the Claude app can list it (Claude, sandbox, attended, built-in template)")
+	remoteControl := fs.Bool("remote-control", false, "refine only: name the sandboxed Claude session <owner>/<repo> #<number> so the Claude app can list it (Claude, sandbox, attended, built-in template); refused when the launch cannot honor it")
+	noRemoteControl := fs.Bool("no-remote-control", false, `refine only: do not request Remote Control, even when "remoteControl": {"refine": true} is set in the run config`)
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket)")
-	jsonOut := fs.Bool("json", false, "refine --remote-control only: print one JSON result object (state, previous, runner, terminal, reopen, recovery, ...) on stdout; exit 1 when the state is unknown")
+	jsonOut := fs.Bool("json", false, `refine only, with Remote Control requested by --remote-control or "remoteControl": {"refine": true}: print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, ...) on stdout; exit 1 when the state is unknown`)
 
 	// The stdlib flag parser stops at the first positional, but the documented
 	// form is `run <workflow> [ticket] [flags]`. Peel leading positionals, parse
@@ -69,12 +70,14 @@ func runRun(args []string) {
 		fmt.Fprintln(os.Stderr, "cenci run: usage: cenci run <workflow> [ticket] [flags]")
 		os.Exit(2)
 	}
-	// --json reports a reservation's state, which only a real --remote-control run
-	// has: a usage error, before anything spawns (#1659).
-	if *jsonOut && !*remoteControl {
-		fmt.Fprintln(os.Stderr, "cenci run: --json needs --remote-control")
+	// Conflicting inputs are errors (docs/cli-conventions.md): never pick one.
+	if *remoteControl && *noRemoteControl {
+		fmt.Fprintln(os.Stderr, "cenci run: --remote-control conflicts with --no-remote-control")
 		os.Exit(2)
 	}
+	// --json reports a reservation's state, which only a real Remote Control run
+	// has, so a dry run has none (#1659). Whether a request exists is for run.Run to
+	// settle (Opts.RequireRemoteControl below): the config may be the one asking.
 	if *jsonOut && *dryRun {
 		fmt.Fprintln(os.Stderr, "cenci run: --json cannot be combined with --dry-run: a dry run has no run state to report")
 		os.Exit(2)
@@ -134,6 +137,11 @@ func runRun(args []string) {
 		Unattended: *unattended,
 
 		RemoteControl: *remoteControl,
+		// `cenci run` is the only caller that lets the host config request Remote
+		// Control (#1703); dispatch and babysit leave all three unset.
+		UseConfigRemoteControl: true,
+		NoRemoteControl:        *noRemoteControl,
+		RequireRemoteControl:   *jsonOut,
 	}
 	// Everything after the workflow is the skill argument: a ticket id or task
 	// description plus optional context (mirrors `/cenci:<workflow> $ARGUMENTS`).
@@ -145,7 +153,9 @@ func runRun(args []string) {
 		opts.SandboxSet = true
 		opts.Sandbox = *sandbox && !*noSandbox
 	}
-	if opts.RemoteControl {
+	// The config may request Remote Control without the flag, so the placement
+	// resolver is there unless --no-remote-control rules the request out.
+	if !*noRemoteControl {
 		opts.Refine.Placement = refinePlacement
 	}
 	if *jsonOut {
@@ -155,14 +165,18 @@ func runRun(args []string) {
 	}
 
 	res, err := run.RunResult(opts, &tmux.ExecClient{})
-	if err == nil && opts.RemoteControl && !opts.DryRun {
+	// A result is reported for a run that requested Remote Control: the flag always
+	// (a zero result then fails closed as unknown), the config only when it did
+	// (RequestedBy is empty for a run that went on without it, #1703).
+	if err == nil && !opts.DryRun && (opts.RemoteControl || res.RequestedBy != "") {
 		reportRemote(res, *jsonOut)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cenci run: %v\n", err)
 		// Exit 2: a --remote-control combination that is not supported is a usage
-		// conflict, refused before anything was spawned (#1645).
-		if errors.Is(err, run.ErrRemoteControlUnsupported) {
+		// conflict, refused before anything was spawned (#1645). So is --json with
+		// no Remote Control run to report (#1703).
+		if errors.Is(err, run.ErrRemoteControlUnsupported) || errors.Is(err, run.ErrRemoteControlRequired) {
 			os.Exit(2)
 		}
 		// Exit 3: the window was spawned but its post-spawn setup failed
@@ -175,7 +189,7 @@ func runRun(args []string) {
 	}
 }
 
-// reportRemote prints a real --remote-control run's result and exits 1 when its
+// reportRemote prints a real Remote Control run's result and exits 1 when its
 // state is unknown (#1659). With --json the one object goes to stdout and nothing
 // else does. Without it a launched run prints exactly what it always did (the
 // stderr note and the Herdr address, both from run.Run), an active or starting

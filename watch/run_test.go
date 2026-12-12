@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
@@ -1196,10 +1197,11 @@ type refineResult struct {
 	NativeURL     *string        `json:"nativeUrl"`
 	NativeURLNote string         `json:"nativeUrlNote"`
 	LaunchID      string         `json:"launchId"`
+	RequestedBy   string         `json:"requestedBy"`
 }
 
 var (
-	refineTopKeys      = []string{"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal", "ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId"}
+	refineTopKeys      = []string{"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal", "ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId", "requestedBy"}
 	refineTerminalKeys = []string{"backend", "name", "socket", "session", "windowId", "paneId", "address"}
 	launchIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
@@ -1534,6 +1536,9 @@ func scenarioLaunchReportsTheRun(t *testing.T, backend string) {
 	if res.Previous != "none" || res.Runner != "refine" || res.Repo != "acme/widgets" || res.Issue != 42 ||
 		res.Workflow != "refine" || res.SessionName != "acme/widgets #42" {
 		t.Errorf("identity = %+v", res)
+	}
+	if res.RequestedBy != "flag" {
+		t.Errorf("requestedBy = %q, want flag for a --remote-control launch", res.RequestedBy)
 	}
 	if res.TicketState != nil || res.Recovery != nil {
 		t.Errorf("ticketState %v and recovery %v, want both null for a first launch", res.TicketState, res.Recovery)
@@ -2084,6 +2089,473 @@ func TestRunJSONNeedsARealRemoteControlRun(t *testing.T) {
 			}
 		})
 	}
+}
+
+// --- #1703: remoteControl.refine in the host run config ---
+
+const (
+	// hostKeyOn and hostKeyOff are the host run config ($XDG_CONFIG_HOME/cenci/config.json).
+	hostKeyOn  = `{"remoteControl":{"refine":true}}`
+	hostKeyOff = `{"remoteControl":{"refine":false}}`
+
+	// remoteControlSessionArg is the element Claude's native flag is given.
+	remoteControlSessionArg = "--remote-control=acme/widgets #42"
+)
+
+// configArgs is `cenci run refine <issue> --dir <repo>` aimed at the world's
+// backend, with no Remote Control flag: the request, if any, comes from the host
+// run config.
+func (w *refineWorld) configArgs(repo, issue string, extra ...string) []string {
+	return slices.Delete(w.refineArgs(repo, issue, extra...), 3, 4) // drops --remote-control
+}
+
+// byConfig runs `cenci run refine <issue>` without a Remote Control flag and checks
+// that no URL leaked (P10).
+func (w *refineWorld) byConfig(repo, issue string, extra ...string) cenciRun {
+	w.t.Helper()
+	res := execCenci(w.t, w.env, w.configArgs(repo, issue, extra...)...)
+	w.requireNoURL(res)
+	return res
+}
+
+// byConfigJSON is byConfig --json with the one-object result decoded.
+func (w *refineWorld) byConfigJSON(repo, issue string, extra ...string) (refineResult, cenciRun) {
+	w.t.Helper()
+	res := w.byConfig(repo, issue, append([]string{"--json"}, extra...)...)
+	return decodeRefineResult(w.t, res), res
+}
+
+// launchedArgv is the argv of the one terminal-creating call, joined for a search.
+func (w *refineWorld) launchedArgv() string {
+	w.t.Helper()
+	calls := w.backendCalls()
+	var launches []string
+	for _, c := range calls {
+		tmux := w.backend == "tmux" && len(c) > 0 && c[0] == "new-window"
+		herdr := w.backend == "herdr" && len(c) > 1 && c[0] == "--json" && c[1] == "run"
+		if tmux || herdr {
+			launches = append(launches, strings.Join(c, "\x00"))
+		}
+	}
+	if len(launches) != 1 {
+		w.t.Fatalf("terminal-creating calls = %q, want exactly one", launches)
+	}
+	return launches[0]
+}
+
+// launchStdout is what a successful human-form launch prints on stdout: nothing on
+// tmux, the terminal address on Herdr.
+func (w *refineWorld) launchStdout() string {
+	if w.backend == "herdr" {
+		return "t1\n"
+	}
+	return ""
+}
+
+// requireNoRecords asserts the refusal or the plain run left no refine-run state.
+func (w *refineWorld) requireNoRecords() {
+	w.t.Helper()
+	if n := len(w.records()); n != 0 {
+		w.t.Errorf("records = %d (%s), want none", n, w.recordsText())
+	}
+}
+
+// P1, P5, P7, P10: with the key on, a flag-free refine requests Remote Control: one
+// run is reserved and launched with the session name, the requested note is the
+// only stderr line, and --json says the config asked.
+func scenarioConfigRequestLaunches(t *testing.T, backend string) {
+	t.Run("human", func(t *testing.T) {
+		w := newRefineWorld(t, backend)
+		boardActionConfig(t, w, hostKeyOn)
+		repo := w.repo("widgets", "acme/widgets")
+
+		res := w.byConfig(repo, "42")
+
+		if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != remoteControlNote+"\n" {
+			t.Fatalf("launch = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr %q", res.code, res.stdout, res.stderr, w.launchStdout(), remoteControlNote+"\n")
+		}
+		if argv := w.launchedArgv(); !strings.Contains(argv, remoteControlSessionArg) {
+			t.Errorf("launch argv = %q, want it to carry %q", argv, remoteControlSessionArg)
+		}
+		if n := len(w.records()); n != 1 {
+			t.Errorf("records = %d, want 1 reserved run", n)
+		}
+	})
+	t.Run("json", func(t *testing.T) {
+		w := newRefineWorld(t, backend)
+		boardActionConfig(t, w, hostKeyOn)
+		repo := w.repo("widgets", "acme/widgets")
+
+		res, run := w.byConfigJSON(repo, "42")
+
+		requireRefine(t, res, run, "launched", 0)
+		if res.RequestedBy != "config" {
+			t.Errorf("requestedBy = %q, want config", res.RequestedBy)
+		}
+		if run.stderr != remoteControlNote+"\n" {
+			t.Errorf("stderr = %q, want only the requested note", run.stderr)
+		}
+		w.requireHandleCarriesLaunchID(res)
+		if !strings.Contains(w.launchedArgv(), remoteControlSessionArg) {
+			t.Errorf("launch argv lacks %q", remoteControlSessionArg)
+		}
+	})
+}
+
+// P2, P5, P10: a config request the launch cannot honor still launches, with one
+// off line naming the reason, exit 0, no session name and no record.
+func scenarioConfigIneligibleRunsWithoutIt(t *testing.T, backend string) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		origin bool // the repository has a GitHub origin
+		reason string
+	}{
+		{"no GitHub origin", nil, false, "no GitHub origin remote (owner/repo) to name the session"},
+		{"agent codex", []string{"--agent", "codex"}, true, `not supported with agent "codex" (Claude only)`},
+		{"unattended", []string{"--unattended"}, true, "not supported with --unattended"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, backend)
+			boardActionConfig(t, w, hostKeyOn)
+			repo := remoteControlRepo(t, "widgets", "")
+			if tc.origin {
+				repo = w.repo("widgets", "acme/widgets")
+			}
+
+			res := w.byConfig(repo, "42", tc.args...)
+
+			wantStderr := "remote-control: off: " + tc.reason + "\n"
+			if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != wantStderr {
+				t.Fatalf("launch = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr %q", res.code, res.stdout, res.stderr, w.launchStdout(), wantStderr)
+			}
+			if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
+				t.Errorf("launch argv = %q, want no Remote Control element", argv)
+			}
+			w.requireNoRecords()
+		})
+	}
+}
+
+// P4, P25, P5: --no-remote-control launches plain and prints nothing, whether the
+// key is on or off, and reserves nothing.
+func scenarioNoRemoteControlLaunchesPlain(t *testing.T, backend string) {
+	for _, tc := range []struct{ name, config string }{
+		{"key on", hostKeyOn},
+		{"key off", hostKeyOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, backend)
+			boardActionConfig(t, w, tc.config)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := w.byConfig(repo, "42", "--no-remote-control")
+
+			if res.code != 0 || res.stdout != w.launchStdout() || res.stderr != "" {
+				t.Fatalf("launch = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, no stderr", res.code, res.stdout, res.stderr, w.launchStdout())
+			}
+			if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
+				t.Errorf("launch argv = %q, want no Remote Control element", argv)
+			}
+			w.requireNoRecords()
+		})
+	}
+}
+
+// P6: with the key on, a second flag-free call for a run that is active or still
+// starting prints state and reopen line, starts nothing and exits 0. A Herdr
+// address that resolves with no process behind it is unknown, not starting
+// (TestRunHerdrRemoteControlAddressWithoutProcessIsNotActive), so only tmux has
+// the starting case here.
+func scenarioConfigRepeatReopens(t *testing.T, backend string) {
+	states := []string{"active"}
+	if backend == "tmux" {
+		states = append(states, "starting")
+	}
+	for _, state := range states {
+		t.Run(state, func(t *testing.T) {
+			w := newRefineWorld(t, backend)
+			boardActionConfig(t, w, hostKeyOn)
+			repo := w.repo("widgets", "acme/widgets")
+			if state == "starting" {
+				w.ctl("delay-agent")
+			}
+			first, run := w.byConfigJSON(repo, "42")
+			requireRefine(t, first, run, "launched", 0)
+			calls := len(w.backendCalls())
+
+			human := w.byConfig(repo, "42")
+
+			want := state + ": acme/widgets #42\nreopen: " + w.wantReopen(first) + "\n"
+			if human.code != 0 || human.stdout != want || human.stderr != "" {
+				t.Errorf("repeat = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, no stderr", human.code, human.stdout, human.stderr, want)
+			}
+			if n := w.launches(); n != 1 {
+				t.Errorf("launches = %d after the repeat call, want still 1", n)
+			}
+			w.requireReadOnlySince(calls)
+		})
+	}
+}
+
+func TestRunConfigRemoteControlRequestsItForRefine(t *testing.T) {
+	scenarioConfigRequestLaunches(t, "tmux")
+}
+func TestRunConfigRemoteControlIneligibleLaunchRunsWithoutIt(t *testing.T) {
+	scenarioConfigIneligibleRunsWithoutIt(t, "tmux")
+}
+func TestRunNoRemoteControlLaunchesPlain(t *testing.T) { scenarioNoRemoteControlLaunchesPlain(t, "tmux") }
+func TestRunConfigRemoteControlRepeatReopens(t *testing.T) {
+	scenarioConfigRepeatReopens(t, "tmux")
+}
+
+// P3: an explicit --remote-control keeps today's strict behavior with the key on:
+// an unsupported combination exits 2 and a missing GitHub origin exits 1, each
+// with the existing one-line message and before anything is spawned.
+func TestRunRemoteControlFlagStaysStrictWithTheKeyOn(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		origin bool // the repository has a GitHub origin
+		args   []string
+		code   int
+		want   string
+	}{
+		{"unattended", true, []string{"--unattended"}, 2, "cenci run: --remote-control is not supported with --unattended\n"},
+		{"agent codex", true, []string{"--agent", "codex"}, 2, "cenci run: --remote-control is not supported with agent \"codex\" (Claude only)\n"},
+		{"no GitHub origin", false, nil, 1, "cenci run: --remote-control needs the repository's GitHub origin remote (owner/repo) to name the session\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, "tmux")
+			boardActionConfig(t, w, hostKeyOn)
+			repo := remoteControlRepo(t, "widgets", "")
+			if tc.origin {
+				repo = w.repo("widgets", "acme/widgets")
+			}
+
+			res := w.refine(repo, "42", tc.args...)
+
+			if res.code != tc.code || res.stdout != "" || res.stderr != tc.want {
+				t.Errorf("run = exit %d, stdout %q, stderr %q; want exit %d, no stdout, stderr %q", res.code, res.stdout, res.stderr, tc.code, tc.want)
+			}
+			if n := w.launches(); n != 0 {
+				t.Errorf("launches = %d, want none: the refusal precedes the spawn", n)
+			}
+			w.requireNoRecords()
+		})
+	}
+}
+
+// P4: --remote-control with --no-remote-control is a usage error: exit 2, one
+// `cenci run:` line naming both flags, and nothing is spawned, reserved or read.
+func TestRunRemoteControlWithNoRemoteControlExitsTwo(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	boardActionConfig(t, w, hostKeyOn)
+	repo := w.repo("widgets", "acme/widgets")
+
+	res := execCenci(t, w.env, w.refineArgs(repo, "42", "--no-remote-control")...)
+
+	const want = "cenci run: --remote-control conflicts with --no-remote-control\n"
+	if res.code != 2 || res.stdout != "" || res.stderr != want {
+		t.Errorf("run = exit %d, stdout %q, stderr %q; want exit 2, no stdout, stderr %q", res.code, res.stdout, res.stderr, want)
+	}
+	if calls := adapterLaunchCalls(t, w.tmuxLog); len(calls) != 0 {
+		t.Errorf("tmux calls = %q, want none", calls)
+	}
+	if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused call touched the state directory: %v", err)
+	}
+}
+
+// P19: a bool where the key's object belongs fails like a malformed "sandbox":
+// the existing `parsing config <path>` error, exit 1, and nothing launched.
+func TestRunMalformedRemoteControlKeyFailsWithTheParsingError(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	boardActionConfig(t, w, `{"remoteControl":true}`)
+	repo := w.repo("widgets", "acme/widgets")
+	configPath := filepath.Join(w.home, ".config", "cenci", "config.json")
+
+	res := w.byConfig(repo, "42")
+
+	if res.code != 1 || res.stdout != "" || !strings.HasPrefix(res.stderr, "cenci run: parsing config "+configPath+": ") || strings.Count(res.stderr, "\n") != 1 {
+		t.Errorf("run = exit %d, stdout %q, stderr %q; want exit 1 and one `cenci run: parsing config %s` line", res.code, res.stdout, res.stderr, configPath)
+	}
+	if n := w.launches(); n != 0 {
+		t.Errorf("launches = %d, want none", n)
+	}
+	w.requireNoRecords()
+}
+
+// holdIssueAsWorker puts a live dispatch worker for the issue into the capacity
+// ledger, the way `cenci dispatch` records one.
+func (w *refineWorld) holdIssueAsWorker(ownerRepo string, issue int) {
+	w.t.Helper()
+	now := time.Now().UTC()
+	data, err := json.Marshal(map[string]any{
+		"schema": 2,
+		"entries": []capacity.Entry{{
+			HolderID: "worker-1", Kind: capacity.KindImplement, Repo: ownerRepo, Ticket: issue,
+			LauncherPID: os.Getpid(), Window: "42-implement", State: capacity.StateConfirmed,
+			CreatedAt: now, UpdatedAt: now,
+		}},
+		"waits": []capacity.Wait{},
+	})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	dir := filepath.Join(w.stateHome, "cenci", "capacity")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ledger.json"), append(data, '\n'), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// P20: with the key on, a live dispatch worker for the same repository and issue
+// yields the existing worker result and starts nothing.
+func TestRunConfigRemoteControlYieldsToADispatchWorker(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	boardActionConfig(t, w, hostKeyOn)
+	repo := w.repo("widgets", "acme/widgets")
+	w.holdIssueAsWorker("acme/widgets", 42)
+
+	res, run := w.byConfigJSON(repo, "42")
+
+	requireRefine(t, res, run, "active", 0)
+	if res.Runner != "worker" || res.RequestedBy != "config" {
+		t.Errorf("result = %+v, want runner worker and requestedBy config", res)
+	}
+	if n := w.launches(); n != 0 {
+		t.Errorf("launches = %d, want none: the worker holds the issue", n)
+	}
+	w.requireNoRecords()
+}
+
+// P21: with the key on and an eligible launch, an unreadable refine-run record is
+// unknown: the reason and the recovery line on stderr, exit 1, nothing launched.
+func TestRunConfigRemoteControlUnreadableRecordIsUnknown(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	boardActionConfig(t, w, hostKeyOn)
+	repo := w.repo("widgets", "acme/widgets")
+	if first := w.byConfig(repo, "42"); first.code != 0 {
+		t.Fatalf("first launch = exit %d, stderr %q", first.code, first.stderr)
+	}
+	names := w.records()
+	if len(names) != 1 {
+		t.Fatalf("records = %v, want the one the launch wrote", names)
+	}
+	if err := os.WriteFile(filepath.Join(w.recordDir(), names[0]), []byte("not a record"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res := w.byConfig(repo, "42")
+
+	if res.code != 1 || res.stdout != "" || !strings.HasPrefix(res.stderr, "cenci run: unknown: ") || !strings.Contains(res.stderr, "\nrecovery: ") {
+		t.Errorf("run = exit %d, stdout %q, stderr %q; want exit 1 with the unknown reason and the recovery line on stderr", res.code, res.stdout, res.stderr)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want still 1", n)
+	}
+}
+
+// P7 and P22: a dry run says where the request came from on its own line after the
+// unchanged requested line, and reserves nothing and touches no backend.
+func TestRunDryRunNamesTheSourceOfTheRemoteControlRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		args         []string
+		wantTail     string
+	}{
+		{"config", hostKeyOn, nil, remoteControlNote + "\nremote-control source: config\n"},
+		{"flag", hostKeyOff, []string{"--remote-control"}, remoteControlNote + "\nremote-control source: flag\n"},
+		{"flag with the key on", hostKeyOn, []string{"--remote-control"}, remoteControlNote + "\nremote-control source: flag\n"},
+		{"key absent", `{}`, nil, "template: built-in\nremote-control source: off\n"},
+		{"key off", hostKeyOff, nil, "template: built-in\nremote-control source: off\n"},
+		{"--no-remote-control", hostKeyOn, []string{"--no-remote-control"}, "template: built-in\nremote-control source: off\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, "tmux")
+			boardActionConfig(t, w, tc.config)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := execCenci(t, w.env, append([]string{"run", "refine", "42", "--dry-run", "--session", refineSession, "--dir", repo}, tc.args...)...)
+
+			if res.code != 0 || res.stderr != "" || !strings.HasSuffix(res.stdout, tc.wantTail) {
+				t.Errorf("dry run = exit %d, stdout %q, stderr %q; want exit 0, no stderr, stdout ending %q", res.code, res.stdout, res.stderr, tc.wantTail)
+			}
+			if strings.Count(res.stdout, "remote-control source:") != 1 || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") || strings.Contains(res.stdout, "http") {
+				t.Errorf("dry-run stdout = %q, want one source line, no launch ID and no URL", res.stdout)
+			}
+			if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the dry run touched the state directory: %v", err)
+			}
+			if calls := adapterLaunchCalls(t, w.tmuxLog); len(calls) != 0 {
+				t.Errorf("tmux calls = %q, want none", calls)
+			}
+		})
+	}
+}
+
+// P7: --json needs a Remote Control run, whichever way it is requested: the flag
+// or the key. Nothing requesting one, or a config request the launch cannot
+// honor, is a usage error (exit 2, one line) before anything is spawned or
+// reserved; with --dry-run it still is.
+func TestRunJSONNeedsARemoteControlRequestFromTheFlagOrTheKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		origin       bool // the repository has a GitHub origin
+		args         []string
+		hint         string
+	}{
+		{"key absent", `{}`, true, nil, "--remote-control"},
+		{"key off", hostKeyOff, true, nil, "--remote-control"},
+		{"--no-remote-control with the key on", hostKeyOn, true, []string{"--no-remote-control"}, "--no-remote-control"},
+		{"config request, no GitHub origin", hostKeyOn, false, nil, "no GitHub origin remote"},
+		{"config request, agent codex", hostKeyOn, true, []string{"--agent", "codex"}, `agent "codex"`},
+		{"config request, unattended", hostKeyOn, true, []string{"--unattended"}, "--unattended"},
+		{"key on with --dry-run", hostKeyOn, true, []string{"--dry-run"}, "--dry-run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, "tmux")
+			boardActionConfig(t, w, tc.config)
+			repo := remoteControlRepo(t, "widgets", "")
+			if tc.origin {
+				repo = w.repo("widgets", "acme/widgets")
+			}
+
+			res := execCenci(t, w.env, w.configArgs(repo, "42", append([]string{"--json"}, tc.args...)...)...)
+
+			requireOneLineUsageError(t, res.stderr, res.code, adapterLaunchCalls(t, w.tmuxLog), tc.hint)
+			if res.stdout != "" {
+				t.Errorf("stdout = %q, want nothing", res.stdout)
+			}
+			if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the refused call touched the state directory: %v", err)
+			}
+		})
+	}
+}
+
+// P24: the key has no effect on other workflows: a review run prints no
+// remote-control line, in a real run or a dry run, and reserves nothing. Claude has
+// no review template, so the run is a Codex one.
+func TestRunConfigRemoteControlHasNoEffectOnReview(t *testing.T) {
+	w := newRefineWorld(t, "tmux")
+	boardActionConfig(t, w, hostKeyOn)
+	repo := w.repo("widgets", "acme/widgets")
+	args := []string{"run", "review", "42", "--agent", "codex", "--session", refineSession, "--dir", repo}
+
+	for name, extra := range map[string][]string{"real": nil, "dry-run": {"--dry-run"}} {
+		res := execCenci(t, w.env, append(slices.Clone(args), extra...)...)
+
+		if res.code != 0 || strings.Contains(res.stdout+res.stderr, "remote-control") {
+			t.Errorf("%s review = exit %d, stdout %q, stderr %q; want exit 0 and no remote-control text", name, res.code, res.stdout, res.stderr)
+		}
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want the one real review launch", n)
+	}
+	w.requireNoRecords()
 }
 
 // P21: a --remote-control dry run reserves nothing: no launch ID, no store.

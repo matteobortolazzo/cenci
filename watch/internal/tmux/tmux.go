@@ -159,8 +159,8 @@ func (c *ExecClient) NewWindow(socket, session, name, shellCommand string) error
 // never echoes the value.
 //
 // The unexpected-output error wraps ErrWindowMayExist and no other error this
-// method returns does: a caller that reserved the launch (cenci run
-// --remote-control, #1659) releases its reservation only for an error that does
+// method returns does: a caller that reserved the launch (a `cenci run` Remote
+// Control request, #1659, #1703) releases its reservation only for an error that does
 // not wrap it (and is not a timeout), because only then did tmux provably create
 // nothing.
 func (c *ExecClient) NewWindowIDs(socket, session, name, shellCommand string) (windowID, paneID string, err error) {

@@ -315,7 +315,7 @@ func TestRunHerdrRemoteControlDryRun(t *testing.T) {
 	if code != 0 || stderr != "" || !strings.HasPrefix(out, "backend: herdr\n") {
 		t.Fatalf("dry run = %d, stdout %q, stderr %q", code, out, stderr)
 	}
-	wantTail := "cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'\ntemplate: built-in\n" + remoteControlNote + "\n"
+	wantTail := "cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'\ntemplate: built-in\n" + remoteControlNote + "\nremote-control source: flag\n"
 	if !strings.HasSuffix(out, wantTail) {
 		t.Errorf("stdout = %q, want it to end with %q", out, wantTail)
 	}
@@ -331,6 +331,56 @@ func TestRunHerdrRemoteControlDryRun(t *testing.T) {
 	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
 	if got := herdrArgv[at+3:]; !slices.Equal(got, tmuxArgv) {
 		t.Errorf("Herdr agent argv = %q, want the tmux path's %q", got, tmuxArgv)
+	}
+}
+
+// #1703 P5: the config request, the soft-ineligible launch and --no-remote-control
+// each behave on Herdr Core as they do on tmux (scenarios in run_test.go).
+func TestRunHerdrConfigRemoteControlRequestsItForRefine(t *testing.T) {
+	scenarioConfigRequestLaunches(t, "herdr")
+}
+func TestRunHerdrConfigRemoteControlIneligibleLaunchRunsWithoutIt(t *testing.T) {
+	scenarioConfigIneligibleRunsWithoutIt(t, "herdr")
+}
+func TestRunHerdrNoRemoteControlLaunchesPlain(t *testing.T) {
+	scenarioNoRemoteControlLaunchesPlain(t, "herdr")
+}
+func TestRunHerdrConfigRemoteControlRepeatReopens(t *testing.T) {
+	scenarioConfigRepeatReopens(t, "herdr")
+}
+
+// #1703 P7/P22 on Herdr: the dry run names the source of the request on its own line
+// after the requested line, and reserves nothing and calls no herdr-core.
+func TestRunHerdrDryRunNamesTheSourceOfTheRemoteControlRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		args         []string
+		wantTail     string
+	}{
+		{"config", hostKeyOn, nil, remoteControlNote + "\nremote-control source: config\n"},
+		{"key absent", `{}`, nil, "template: built-in\nremote-control source: off\n"},
+		{"--no-remote-control", hostKeyOn, []string{"--no-remote-control"}, "template: built-in\nremote-control source: off\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, "herdr")
+			boardActionConfig(t, w, tc.config)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := execCenci(t, w.env, append([]string{"run", "refine", "42", "--backend", "herdr", "--dry-run", "--dir", repo}, tc.args...)...)
+
+			if res.code != 0 || res.stderr != "" || !strings.HasPrefix(res.stdout, "backend: herdr\n") || !strings.HasSuffix(res.stdout, tc.wantTail) {
+				t.Errorf("dry run = exit %d, stdout %q, stderr %q; want exit 0, no stderr, a Herdr dry run ending %q", res.code, res.stdout, res.stderr, tc.wantTail)
+			}
+			if strings.Contains(res.stdout, "--name") || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") {
+				t.Errorf("dry-run stdout = %q, want nothing reserved or named", res.stdout)
+			}
+			if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the dry run touched the state directory: %v", err)
+			}
+			if calls := w.backendCalls(); len(calls) != 0 {
+				t.Errorf("herdr-core calls = %q, want none", calls)
+			}
+		})
 	}
 }
 

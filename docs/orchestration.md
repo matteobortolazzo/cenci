@@ -341,7 +341,11 @@ the `launched`, `active`/`starting` or `unknown` result and its `reopen:` line s
 lazyboards' own terminal (a plain buffered shell action's output is discarded). It then
 waits for Enter and exits with `cenci run`'s own status. `--agent claude` is explicit
 because `--remote-control` is Claude-only and the configured `defaultAgent` may be
-Codex; `R` stays the plain terminal action for either agent. Like every shell action,
+Codex; `R` stays the plain terminal action for either agent. `R`'s command is
+unchanged, but on a host whose run config sets `remoteControl.refine` to `true` it
+requests Remote Control too (for an eligible Claude launch; otherwise it runs plain
+after one `remote-control: off:` line). `R` has no lazyboards terminal (no `terminal: true`), so it shows no
+result lines: use `M` or a terminal to see `reopen:`. Like every shell action,
 `M` is stripped until `lazyboards trust` is run against the file (the key does nothing
 and the compact menu does not list it). Setup and the phone handoff are in
 [`docs/claude-mobile-refine.md`](claude-mobile-refine.md).
