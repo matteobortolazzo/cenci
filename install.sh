@@ -1653,12 +1653,14 @@ apply_choices() {
 }
 
 install_heading() {
-	local clients="" plugins=""
+	local clients="" plugins="" ref_gap="   " platform_gap="  ·  "
 	if [ "$HAS_CLAUDE" -eq 1 ]; then clients="Claude Code"; fi
 	if [ "$HAS_CODEX" -eq 1 ]; then clients="${clients:+$clients + }Codex"; fi
 	clear_progress
-	printf '  %s%scenci%s  %s/%s  %s%s%s   %s%s%s\n' "$BLUE" "$BOLD" "$RESET" "$DIM" "$RESET" "$BOLD" "$1" "$RESET" "$DIM" "$RESOLVED_REF" "$RESET"
-	printf '  %s%s  ·  %s%s\n' "$DIM" "$clients" "$(platform_label)" "$RESET"
+	if [ "$TERM_COLUMNS" -lt 40 ]; then ref_gap=$'\n  ' platform_gap=$'\n  '; fi
+	printf '  %s  %s  %s%s%s\n' "${BLUE}${BOLD}cenci${RESET}" "${DIM}/${RESET}" \
+		"${BOLD}$1${RESET}" "$ref_gap" "${DIM}${RESOLVED_REF}${RESET}"
+	printf '  %s%s%s%s%s\n' "$DIM" "$clients" "$platform_gap" "$(platform_label)" "$RESET"
 	# Once setup starts, the results table shows the actual plugins.
 	if [ "${2:-}" = review ]; then
 		if selected cenci; then plugins="Flow  "; fi
@@ -1674,7 +1676,11 @@ draw_review() {
 	if [ "$spacious" -eq 1 ]; then printf '\n'; fi
 	install_heading Install review
 	for note in ${fixed[@]+"${fixed[@]}"}; do
-		printf '  %s•%s %s\n' "$BLUE" "$RESET" "$note"
+		if [ "$TERM_COLUMNS" -lt 40 ]; then
+			printf '  %s\n' "$note"
+		else
+			printf '  %s•%s %s\n' "$BLUE" "$RESET" "$note"
+		fi
 	done
 	for ((i=0; i<count; i++)); do
 		if [ "${choice_state[i]}" = yes ]; then selected_count=$((selected_count + 1)); fi
@@ -1687,13 +1693,19 @@ draw_review() {
 	for ((i=0; i<count; i++)); do
 		marker='[ ]' color="$DIM" prefix="  " emphasis=""
 		if [ "${choice_state[i]}" = yes ]; then marker='[x]' color="$GREEN"; fi
+		hint="${choice_hint[i]}"
 		if [ "$ANSI" -eq 0 ]; then
+			# The numbered view has no focus. Keep every hint visible,
+			# including the scope of any host permission grant.
+			if [ "$narrow" -eq 1 ]; then
+				printf '%d %s %s\n      %s\n' "$((i+1))" "${color}${marker}${RESET}" "${choice_label[i]}" "${DIM}${hint}${RESET}"
+				continue
+			fi
 			printf -v prefix '%2d' "$((i+1))"
 		elif [ "$i" -eq "$focus" ]; then
 			prefix="${BLUE}${BOLD} ›${RESET}"
 			emphasis="$BOLD"
 		fi
-		hint="${choice_hint[i]}"
 		printf ' %s %s%s%s ' "$prefix" "$color" "$marker" "$RESET"
 		if [ "$narrow" -eq 0 ]; then
 			printf '%s%-28s%s %s%s%s\n' "$emphasis" "${choice_label[i]}" "$RESET" "$DIM" "$hint" "$RESET"
@@ -1704,7 +1716,8 @@ draw_review() {
 	if [ "$spacious" -eq 1 ]; then printf '\n'; fi
 	if [ "$count" -gt 0 ]; then
 		if [ "$ANSI" -eq 0 ]; then
-			printf '  Type a number to toggle. '
+			printf '  Type a number to toggle.'
+			if [ "$narrow" -eq 1 ]; then printf '\n  '; else printf ' '; fi
 		else
 			if [ "$narrow" -eq 1 ]; then printf '  %s%s%s\n' "$DIM" "${choice_hint[focus]}" "$RESET"; fi
 			printf '  %s↑↓%s Move   %sSpace%s Toggle' "$BOLD" "$RESET" "$BOLD" "$RESET"
@@ -1739,10 +1752,10 @@ review_layout() {
 	if [ "$TERM_COLUMNS" -lt 68 ]; then narrow=1; rows=$((rows + 1)); fi
 	if [ "$TERM_COLUMNS" -lt 56 ]; then rows=$((rows + 1)); fi
 	rows=$((rows + (${#RESOLVED_REF} + 23) / TERM_COLUMNS))
-	if [ "$TERM_COLUMNS" -lt 40 ] || [ "$TERM_ROWS" -lt "$rows" ]; then
+	if [ "$ANSI" -eq 0 ] || [ "$TERM_COLUMNS" -lt 40 ] || [ "$TERM_ROWS" -lt "$rows" ]; then
 		if [ "$fullscreen" -eq 1 ]; then leave_review; fi
 		trap - WINCH
-		ANSI=0 narrow=0
+		ANSI=0 spacious=0
 		return
 	fi
 	if [ "$TERM_ROWS" -lt "$((rows + 4))" ]; then spacious=0; fi
@@ -1771,16 +1784,13 @@ read_review_key() {
 # process to recover if the terminal disappears during the review.
 review_install() {
 	local -a choice_id choice_state choice_label choice_hint fixed
-	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=0
+	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=1
 	local ANSI="$ANSI"
 	setup_choices
 	clear_progress
 	trap leave_review EXIT
 	trap cancel_review HUP INT TERM TSTP
-	if [ "$ANSI" -eq 1 ]; then
-		resized=1
-		trap 'resized=1' WINCH
-	fi
+	if [ "$ANSI" -eq 1 ]; then trap 'resized=1' WINCH; fi
 	while :; do
 		if [ "$resized" -eq 1 ]; then resized=0; review_layout; fi
 		draw_review

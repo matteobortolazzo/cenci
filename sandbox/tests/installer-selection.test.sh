@@ -689,8 +689,11 @@ try:
     lines = re.sub(rb"\033\[[0-9;?]*[a-zA-Z]", b"", compact).decode().splitlines()
     assert len(lines) <= 12 and max(map(len, lines)) <= 42, lines
     fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
-    small = through(b"Type a number")
+    small = through(b"q Cancel")
     assert b"\033[?25h" in small and b"\033[?1049l" in small and b"0 selected" in small
+    assert b"Type a number" in small and b"API writes" in small
+    lines = re.sub(rb"\033\[[0-9;?]*[a-zA-Z]", b"", small).decode().splitlines()
+    assert max(map(len, lines)) <= 32, lines
     os.write(tty, b"1\n")
     assert b"1 selected" in through(b"Type a number")
     os.write(tty, b"q\n")
