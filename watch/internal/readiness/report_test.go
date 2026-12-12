@@ -44,6 +44,9 @@ func TestMergePolicyStatusHoldsExplicitEligibleAutomerge(t *testing.T) {
 	const (
 		held       = "policy not on default branch"
 		configured = "per-ticket automerge:ok and PR-specific CI, feedback and policy checks required"
+		// capsReason is babysit's own rejection text, which the probe copies into
+		// Policy.MergeReason for a merged block it will not enforce.
+		capsReason = "automerge policy caps exceed the maxSize bound (see flow/docs/ticket-sizing.md)"
 	)
 	for _, tc := range []struct {
 		name, mode, priorHold string
@@ -59,6 +62,12 @@ func TestMergePolicyStatusHoldsExplicitEligibleAutomerge(t *testing.T) {
 		{"legacy keeps the unverified downgrade", "legacy", "", Policy{Lean: true}, true, "unverified", held, "PR-only"},
 		{"eligible with merge policy is configured", "eligible-automerge", "", Policy{Lean: true, Merge: true}, true, "configured", configured, "eligible-automerge"},
 		{"earlier hold keeps the first blocking detail", "eligible-automerge", "gh auth", Policy{Lean: true}, true, "failed", held, "not ready (gh auth)"},
+		{"eligible with a rejected merged block reports babysit's reason", "eligible-automerge", "", Policy{Lean: true, MergeReason: capsReason}, true, "failed", capsReason, "not ready (" + capsReason + ")"},
+		{"earlier hold wins over merge reason", "eligible-automerge", "gh auth", Policy{Lean: true, MergeReason: capsReason}, true, "failed", capsReason, "not ready (gh auth)"},
+		{"merge true ignores reason", "eligible-automerge", "", Policy{Lean: true, Merge: true, MergeReason: capsReason}, true, "configured", configured, "eligible-automerge"},
+		{"pr-only with a rejected merged block reports the reason without blocking", "pr-only", "", Policy{Lean: true, MergeReason: capsReason}, true, "unverified", capsReason, "PR-only"},
+		{"legacy with a rejected merged block reports the reason without blocking", "legacy", "", Policy{Lean: true, MergeReason: capsReason}, true, "unverified", capsReason, "PR-only"},
+		{"a probe error ignores any merge reason", "eligible-automerge", "", Policy{Error: "default branch unreadable", MergeReason: capsReason}, true, "unverified", held, "PR-only"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := Report{LocalMode: tc.mode}

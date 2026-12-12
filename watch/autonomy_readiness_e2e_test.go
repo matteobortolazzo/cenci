@@ -523,6 +523,38 @@ func TestAutonomyStatusHoldsEligibleAutomergeUntilPolicyIsMerged(t *testing.T) {
 	}
 }
 
+// TestAutonomyStatusReportsBabysitReasonForARejectedMergedPolicy pins that a
+// block merged to the default branch which babysit rejects is reported with
+// babysit's own reason, while the same block on an unmerged branch is still
+// reported as not on the default branch.
+func TestAutonomyStatusReportsBabysitReasonForARejectedMergedPolicy(t *testing.T) {
+	const (
+		// overBound has no maxSize, which means S: 10 files and 400 lines.
+		overBound  = `{"planning":{"autonomy":"lean"},"automerge":{"maxChangedFiles":25,"maxDiffLines":800}}`
+		capsReason = "automerge policy caps exceed the maxSize bound (see flow/docs/ticket-sizing.md)"
+	)
+	e := newAutonomyE2E(t)
+	runGit(t, e.dir, "checkout", "-b", "feature")
+	e.writePolicy(overBound)
+	e.commitLocal()
+	runGit(t, e.dir, "checkout", "trunk")
+	e.configure(e.entry("eligible-automerge", "claude", ""), true)
+
+	r, code := e.report()
+	state, detail, _ := r.check("merge policy")
+	if code != 0 || r.Mode != "not ready (policy not on default branch)" || state != "failed" || detail != "policy not on default branch" {
+		t.Fatalf("rejected policy only on an unmerged branch: exit %d, mode %q, merge policy %q (%q)", code, r.Mode, state, detail)
+	}
+
+	e.writePolicy(overBound)
+	e.commit()
+	r, code = e.report()
+	state, detail, _ = r.check("merge policy")
+	if code != 0 || r.ProbeError || r.Mode != "not ready ("+capsReason+")" || state != "failed" || detail != capsReason {
+		t.Fatalf("rejected policy on the default branch: exit %d, probe error %v, mode %q, merge policy %q (%q)", code, r.ProbeError, r.Mode, state, detail)
+	}
+}
+
 func TestAutonomyStatusPROnlyNeedsNoMergePolicy(t *testing.T) {
 	e := newAutonomyE2E(t)
 	e.configure(e.entry("pr-only", "claude", ""), true)

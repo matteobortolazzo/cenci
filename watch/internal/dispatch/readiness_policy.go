@@ -8,9 +8,15 @@ import (
 // ReadinessPolicy describes only the policy on the confirmed remote default
 // tip. BaseIssue is separate because a checkout on a feature branch can
 // still supply a valid remote policy when previewing a fleet switch.
+//
+// MergeReason is set only after a successful read that found no valid squash
+// scope (Merge is false) and at least one present, malformed scope: it is
+// babysit's own MalformedReason for the first such scope, copied unchanged and
+// in scope order (projects, then the top-level block). It is empty whenever
+// Merge is true, when no scope is malformed, and on every Error path.
 type ReadinessPolicy struct {
-	Lean, Merge      bool
-	Error, BaseIssue string
+	Lean, Merge                   bool
+	Error, BaseIssue, MergeReason string
 }
 
 func InspectDefaultPolicy(id RepoIdentity) ReadinessPolicy {
@@ -59,6 +65,14 @@ func InspectDefaultPolicy(id RepoIdentity) ReadinessPolicy {
 		if scope.Present && !scope.Malformed && scope.MergeMethod == "squash" {
 			p.Merge = true
 			break
+		}
+	}
+	if !p.Merge {
+		for _, scope := range summary.Scopes {
+			if scope.Present && scope.Malformed {
+				p.MergeReason = scope.MalformedReason
+				break
+			}
 		}
 	}
 	return p
