@@ -965,6 +965,32 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   in B). A repo cap above the machine cap is clamped to it (left to the machine check), a repo
   cap of `0` admits nothing for that repo while other repos still admit, and a machine cap of
   `0` (the pause) keeps its own `concurrency cap reached`.
+- **Repair reserve (#1714).** `dispatch.repairReserve` (an integer >= 0, default 0, never
+  derived from a repo mode) keeps K machine slots free for the babysit repair kinds
+  (`ci-repair`, `merge-repair`, `babysit-review`), so a red or conflicting PR is not starved by
+  long implement runs. The reserve is **inside** the machine cap, not a second pool: running
+  repairs count in machine usage like any worker, so a dispatch kind (`implement`, `plan`,
+  `replan`, `resume`) is admitted only while `usage + 1 + live waits <= cap - K`, and a repair
+  still needs one free slot under the plain cap. In `Decide` the check is one more branch in the
+  cap-gate slot, directly after the machine comparison and before the daily quota, over the same
+  count (`Running + OrphanedContainerSessions + dispatchedThisPass`): a count at or above the
+  cap keeps `concurrency cap reached` (and its orphan variant), otherwise `K > 0 && count + 1 >
+  cap - K` skips with `capacity reserved for repairs`. Decide has no wait records, so its count
+  never exceeds the ledger's and the pre-filter never refuses what `Admit` would grant. The skip
+  reason is the ledger's own string (`capacity.ReasonRepairReserve`), returned verbatim by
+  `admit`, so Decide and the ledger path read the same. The reserve only refuses new
+  dispatch kinds: it never releases or kills a running worker, so raising K with the cap
+  already full or over-subscribed changes nothing that runs. Validation has one source,
+  `capacity.ParseRepairReserve(raw, machineCap)`, called by `LoadLimits` and by dispatch's
+  `LoadConfig` (which prefixes `config <path>:`): a null, negative, fractional or non-numeric
+  value is an error naming `dispatch.repairReserve`, and a reserve above 0 that is at least the
+  cap (a negative cap counts as 0, so a paused cap with any reserve of 1 or more fails; cap 0
+  with reserve 0 is the valid pause) is an error naming both `dispatch.repairReserve` and
+  `dispatch.concurrencyCap`. An invalid reserve makes the limits unreadable, so the fail-closed
+  path below admits nothing, babysit's repairs and the local-mode read included, until the config
+  is fixed. `Stricter` validates nothing and takes the larger reserve, so two valid files can
+  combine to a reserve at or above the cap: that admits no dispatch kind while repairs still get
+  the free slots the cap leaves, the stricter outcome.
 - **Admission after `Decide`.** For each decision that would spawn and carries an explicit
   eligible session verdict, `applyDispatch` calls `Admit` before the decision table is logged,
   so a refusal is rewritten to an `ActionSkip` and every ticket keeps exactly one
@@ -977,7 +1003,9 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   (`branch writer active`: the same repo and branch held by a babysit repair; the branch is
   `Ticket.Branch`, read from the pipeline state `probeStageState` already reads, and a fresh
   pickup with no recorded branch skips this check while the ticket check still applies); the
-  repo cap (`repo concurrency cap reached`); the machine cap (`concurrency cap reached`). A
+  repo cap (`repo concurrency cap reached`); the machine cap (`concurrency cap reached`); then,
+  for a dispatch kind only and only below the machine cap, the repair reserve (`capacity
+  reserved for repairs`: `cap - K - usage < need`, see **Repair reserve** above). A
   dispatch launch needs free slots above the live babysit wait records (waiting repairs have
   priority and hold no slot; a wait whose owner process is dead or reused is dropped by this
   `Admit`, see `watch/docs/babysit.md`); a repair needs one. Usage counts a ledger-held worker that also
@@ -991,8 +1019,9 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   with 3 workers live records no kill call and admits nothing until used slots drop below 1.
   Under `--config <alt>` (a path that is not the default fleet config, compared after
   `filepath.Abs` and `Clean`) both files are read at every admission and the limits are
-  `capacity.Stricter` of the two: the lower machine cap, and per repo the lower cap, a cap
-  present in only one file applying as it stands, so a pause in either file wins (babysit
+  `capacity.Stricter` of the two: the lower machine cap, the larger repair reserve, and per
+  repo the lower cap, a cap present in only one file applying as it stands, so a pause in
+  either file wins (babysit
   reads only the default path, and a supervisor the daemon armed cannot see the flag; a repo
   cap set only in `<alt>` thus binds dispatch's launches but not babysit's, a documented
   residual). An absent default file is the default machine cap, and one that cannot be read
@@ -1134,13 +1163,18 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   beside the stale `done` `<n>-implement` window, which `hasLiveWindow` treats as live for a
   resumed run with no launch-ID verdict.
 - **Skip reasons added.** `worker already reserved`, `repo concurrency cap reached`,
-  `branch writer active`, `capacity ledger unreadable: <path>: <reason>`,
+  `branch writer active`, `capacity reserved for repairs` (#1714),
+  `capacity ledger unreadable: <path>: <reason>`,
   `capacity observation unavailable: <what>`, `capacity limits unreadable: <reason>`. They
   keep the `<owner/repo>#<n> skip: <reason>` shape, and `concurrency cap reached` is
   unchanged. `cenci dispatch status` prints `capacity: <used>/<total> slots` and one
   `capacity <owner/repo>: <used>/<cap> slots` line per repo with a repo cap (the effective
   cap), from a lock-free read that creates no ledger, with `?` and the concrete reason when
-  something cannot be read; it still exits 0.
+  something cannot be read; it still exits 0. With a reserve above 0 the machine line (both
+  variants) adds `, <K> reserved for repairs` after the slot count, and so does the
+  `capacity:` detail of `cenci autonomy status`; the repo lines, `--json` and a reserve of 0
+  are unchanged. When the limits themselves cannot be read the reserve is unknown and the
+  line carries no suffix.
 
 ## Escalation recovery across restarts (#1464)
 

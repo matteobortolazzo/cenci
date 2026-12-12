@@ -185,14 +185,17 @@ const (
 
 // Admission skip reasons (#1469), the refusals of the capacity ledger's Admit
 // after Decide: the repo's own ceiling (also Decide's own per-repo pre-filter),
-// and why the host's load could not be known. A refusal for a worker already
-// holding the ticket (`worker already reserved`) or a babysit repair writing the
-// ticket's branch (`branch writer active`) carries the ledger's own string
-// (capacity.Reason*), one definition shared with babysit's capacity wait reasons.
+// the machine slots kept free for babysit repairs (#1714, also Decide's own
+// pre-filter after the machine cap), and why the host's load could not be
+// known. A refusal for a worker already holding the ticket (`worker already
+// reserved`) or a babysit repair writing the ticket's branch (`branch writer
+// active`) carries the ledger's own string (capacity.Reason*), one definition
+// shared with babysit's capacity wait reasons.
 // The formats take the ledger path and reason, the observation that was
 // unavailable, and the limits reason.
 const (
 	reasonRepoConcurrencyCap = capacity.ReasonRepoCap
+	reasonRepairReserve      = capacity.ReasonRepairReserve
 
 	reasonCapacityLedgerUnreadableFmt       = "capacity ledger unreadable: %s: %s"
 	reasonCapacityObservationUnavailableFmt = "capacity observation unavailable: %s"
@@ -864,18 +867,25 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		note = n
 	}
 	// The cap gate: the repo's own ceiling against this pass's dispatches into the
-	// repo first (#1469), then the machine ceiling. The repo check sits inside
-	// this slot so a capped repo's later tickets never use the machine slots
-	// another repo needs; the ledger's Admit stays the authoritative check and
-	// adds the entries other launchers hold.
+	// repo first (#1469), then the machine ceiling, then the machine slots kept
+	// free for babysit repairs (#1714). The repo check sits inside this slot so a
+	// capped repo's later tickets never use the machine slots another repo needs;
+	// the ledger's Admit stays the authoritative check and adds the entries other
+	// launchers hold. The reserve check runs only below the machine cap, so a full
+	// host keeps its own reason, and never refuses what Admit would grant: this
+	// count is at most the ledger's usage and the reserve at most the Stricter one.
 	if repoCapGated(in.Config, t.Repo, dispatchedThisRepo) {
 		return skip(reasonRepoConcurrencyCap)
 	}
-	if in.Snapshot.Summary.Running+in.OrphanedContainerSessions+dispatchedThisPass >= in.Config.ConcurrencyCap {
+	running := in.Snapshot.Summary.Running + in.OrphanedContainerSessions + dispatchedThisPass
+	if running >= in.Config.ConcurrencyCap {
 		if in.OrphanedContainerSessions > 0 {
 			return skip(fmt.Sprintf(reasonConcurrencyCapOrphansFmt, in.OrphanedContainerSessions))
 		}
 		return skip(reasonConcurrencyCap)
+	}
+	if in.Config.RepairReserve > 0 && running >= in.Config.ConcurrencyCap-in.Config.RepairReserve {
+		return skip(reasonRepairReserve)
 	}
 	if reason, gated := dailyQuotaSkip(in.Config.DailyQuota, in.DailyQuota, dispatchedThisPass); gated {
 		return skip(reason)

@@ -109,6 +109,13 @@ func capacityConfig(t *testing.T, machine int, repos ...capRepo) Config {
 // with an optional repo cap) into a directory of its own and returns its path.
 func fleetFile(t *testing.T, machine int, repos ...capRepo) string {
 	t.Helper()
+	return fleetFileWithMembers(t, fmt.Sprintf(`"concurrencyCap":%d`, machine), repos...)
+}
+
+// fleetFileWithMembers is fleetFile with the dispatch block's leading members
+// given as raw JSON (the cap, and for #1714 the repair reserve).
+func fleetFileWithMembers(t *testing.T, members string, repos ...capRepo) string {
+	t.Helper()
 	entries := make([]string, 0, len(repos))
 	for _, r := range repos {
 		e := fmt.Sprintf(`{"repo":%q,"dir":"","session":"test-session"`, r.name)
@@ -117,7 +124,7 @@ func fleetFile(t *testing.T, machine int, repos ...capRepo) string {
 		}
 		entries = append(entries, e+"}")
 	}
-	body := fmt.Sprintf(`{"dispatch":{"concurrencyCap":%d,"repos":[%s]}}`, machine, strings.Join(entries, ","))
+	body := fmt.Sprintf(`{"dispatch":{%s,"repos":[%s]}}`, members, strings.Join(entries, ","))
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -1566,6 +1573,174 @@ func TestReadCapacityStatusShowsTheEffectiveLimitsUnderAnAlternateConfig(t *test
 			t.Errorf("%s cap = %d, want %d", repo, got[repo], c)
 		}
 	}
+}
+
+// -- #1714: dispatch.repairReserve through the ledger and the status read ---------
+
+const wantRepairReserveSkip = "capacity reserved for repairs"
+
+// reserveFleetFile is fleetFile with dispatch.repairReserve set.
+func reserveFleetFile(t *testing.T, machine, reserve int, repos ...capRepo) string {
+	t.Helper()
+	return fleetFileWithMembers(t, fmt.Sprintf(`"concurrencyCap":%d,"repairReserve":%d`, machine, reserve), repos...)
+}
+
+// P24, ledger path: Decide's pre-filter sees an idle daemon, so the refusal is the
+// ledger's: two held implement entries, cap 3 and reserve 1 leave the last slot to
+// the repairs, and the ticket's one skip line carries the reserve's own reason.
+func TestAdmitSkipsADispatchLaunchWithTheReserveReasonWhenTheLedgerHoldsTheRest(t *testing.T) {
+	l, _ := useLedger(t)
+	holdLiveWorkers(t, l, liveWorker{"o/x", 91}, liveWorker{"o/y", 92})
+	cfg := loadedConfig(t, reserveFleetFile(t, 3, 1, capRepo{name: "o/r"}))
+	spawned := recordSpawns(t)
+
+	log := mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 1}))
+
+	assertLaunched(t, spawned)
+	assertSkipped(t, log, "o/r", 1, wantRepairReserveSkip)
+	if got := heldEntries(t, l); len(got) != 2 {
+		t.Errorf("the ledger holds %d entries, want the 2 seeded: a refusal writes nothing", len(got))
+	}
+}
+
+// The same ledger without a reserve launches the ticket, and a full machine keeps
+// its own reason whatever the reserve.
+func TestAdmitReserveZeroLaunchesAndAFullMachineKeepsTheMachineCapReason(t *testing.T) {
+	t.Run("reserve 0 launches into the last slot", func(t *testing.T) {
+		l, _ := useLedger(t)
+		holdLiveWorkers(t, l, liveWorker{"o/x", 91}, liveWorker{"o/y", 92})
+		cfg := loadedConfig(t, reserveFleetFile(t, 3, 0, capRepo{name: "o/r"}))
+		spawned := recordSpawns(t)
+
+		mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 1}))
+
+		assertLaunched(t, spawned, "1")
+	})
+	t.Run("a full machine with a reserve reads concurrency cap reached", func(t *testing.T) {
+		l, _ := useLedger(t)
+		holdLiveWorkers(t, l, liveWorker{"o/x", 91}, liveWorker{"o/y", 92}, liveWorker{"o/z", 93})
+		cfg := loadedConfig(t, reserveFleetFile(t, 3, 1, capRepo{name: "o/r"}))
+		spawned := recordSpawns(t)
+
+		log := mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 1}))
+
+		assertLaunched(t, spawned)
+		assertSkipped(t, log, "o/r", 1, "concurrency cap reached")
+	})
+}
+
+// P39: a dispatch run under --config applies the larger of the two files'
+// reserves, whichever file holds it. Two live workers under cap 4 leave one
+// non-reserved slot at reserve 1 and none at reserve 2, so only a pass that
+// applies the larger reserve skips.
+func TestAdmitUnderAnAlternateConfigTheLargerReserveWins(t *testing.T) {
+	tests := []struct {
+		name                   string
+		defMachine, defReserve int
+		altMachine, altReserve int
+		live                   int
+		wantSkip               bool
+	}{
+		{name: "default reserve 2, alt 1", defMachine: 4, defReserve: 2, altMachine: 4, altReserve: 1, live: 2, wantSkip: true},
+		{name: "default reserve 1, alt 2", defMachine: 4, defReserve: 1, altMachine: 4, altReserve: 2, live: 2, wantSkip: true},
+		{name: "default reserve 1, alt 0", defMachine: 3, defReserve: 1, altMachine: 3, altReserve: 0, live: 2, wantSkip: true},
+		{name: "default reserve 0, alt 1", defMachine: 3, defReserve: 0, altMachine: 3, altReserve: 1, live: 2, wantSkip: true},
+		{name: "both reserve 1 leaves one non-reserved slot", defMachine: 4, defReserve: 1, altMachine: 4, altReserve: 1, live: 2},
+		{name: "both reserve 0", defMachine: 3, defReserve: 0, altMachine: 3, altReserve: 0, live: 2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, _ := useLedger(t)
+			workers := make([]liveWorker, 0, tt.live)
+			for i := range tt.live {
+				workers = append(workers, liveWorker{"o/x", 91 + i})
+			}
+			holdLiveWorkers(t, l, workers...)
+			useAdmissionLimits(t, reserveFleetFile(t, tt.defMachine, tt.defReserve))
+			cfg := loadedConfig(t, reserveFleetFile(t, tt.altMachine, tt.altReserve, capRepo{name: "o/r"}))
+			spawned := recordSpawns(t)
+
+			log := mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 1}))
+
+			if !tt.wantSkip {
+				assertLaunched(t, spawned, "1")
+				return
+			}
+			assertLaunched(t, spawned)
+			assertSkipped(t, log, "o/r", 1, wantRepairReserveSkip)
+		})
+	}
+}
+
+// ReadCapacityStatus carries the reserve of the limits admission uses: the one
+// file, or the larger of the two under --config.
+func TestReadCapacityStatusCarriesTheReserve(t *testing.T) {
+	t.Run("the default file", func(t *testing.T) {
+		useLedger(t)
+		def := reserveFleetFile(t, 3, 1)
+		useAdmissionLimits(t, def)
+
+		st := ReadCapacityStatus(loadedConfig(t, def))
+
+		if st.Total != 3 || st.Reserved != 1 {
+			t.Errorf("status = total %d, reserved %d; want total 3, reserved 1", st.Total, st.Reserved)
+		}
+	})
+	t.Run("no reserve", func(t *testing.T) {
+		useLedger(t)
+		def := reserveFleetFile(t, 3, 0)
+		useAdmissionLimits(t, def)
+
+		if st := ReadCapacityStatus(loadedConfig(t, def)); st.Reserved != 0 {
+			t.Errorf("reserved = %d, want 0", st.Reserved)
+		}
+	})
+	for _, tc := range []struct {
+		name                   string
+		defReserve, altReserve int
+	}{{"alt larger", 0, 2}, {"default larger", 2, 0}} {
+		t.Run("under an alternate config, "+tc.name, func(t *testing.T) {
+			useLedger(t)
+			useAdmissionLimits(t, reserveFleetFile(t, 4, tc.defReserve))
+			cfg := loadedConfig(t, reserveFleetFile(t, 4, tc.altReserve))
+
+			if st := ReadCapacityStatus(cfg); st.Reserved != 2 {
+				t.Errorf("reserved = %d, want the larger reserve 2", st.Reserved)
+			}
+		})
+	}
+	t.Run("a ledger that cannot be read still reports the known reserve", func(t *testing.T) {
+		base, _ := useLedger(t)
+		setLedgerSeam(t, func() capacityLedger { return racedLedger{base} })
+		def := reserveFleetFile(t, 3, 1)
+		useAdmissionLimits(t, def)
+
+		st := ReadCapacityStatus(loadedConfig(t, def))
+
+		if st.Err == "" {
+			t.Error("status error is empty, want the ledger's reason")
+		}
+		if st.Reserved != 1 {
+			t.Errorf("reserved = %d, want 1: the limits were readable", st.Reserved)
+		}
+	})
+	t.Run("unreadable limits leave the reserve unknown", func(t *testing.T) {
+		useLedger(t)
+		bad := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(bad, []byte(`{"dispatch":{"concurrencyCap":3,"repairReserve":3}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		useAdmissionLimits(t, bad)
+
+		st := ReadCapacityStatus(loadedConfig(t, fleetFile(t, 3)))
+
+		if !strings.HasPrefix(st.Err, "capacity limits unreadable: ") {
+			t.Errorf("status error = %q, want the limits-unreadable reason", st.Err)
+		}
+		if st.Reserved != 0 {
+			t.Errorf("reserved = %d, want 0 when the limits cannot be read", st.Reserved)
+		}
+	})
 }
 
 // -- #1578 item 2: a dispatch pass heals its own failed settles ------------------

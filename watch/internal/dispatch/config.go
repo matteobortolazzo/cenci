@@ -117,6 +117,11 @@ func parseStopQuestions(raw json.RawMessage) (string, error) {
 type Config struct {
 	Repos          []RepoConfig
 	ConcurrencyCap int
+	// RepairReserve (#1714) is dispatch.repairReserve: the machine slots a
+	// dispatch launch leaves free for babysit repairs. 0 (the default) reserves
+	// nothing. LoadConfig validates it against the resolved ConcurrencyCap, so a
+	// loaded value is always below the cap.
+	RepairReserve  int
 	MemoryHeadroom int           // percent of a container's memory limit that must be free to pick up (#1290); 0 disables
 	OOMRetryBudget int           // OOM-classified recoveries per ticket before it is marked dispatch-failed (#1291); 0 fails the first
 	OOMBackoff     time.Duration // wait after an OOM retry before the ticket is picked up again (#1291); 0 disables
@@ -281,7 +286,10 @@ type dispatchFile struct {
 	// DailyQuota (#1566) is a RawMessage for the same reason as MemoryHeadroom:
 	// a JSON null must reach parseDailyQuota and be rejected, and the string
 	// "off" must stay distinguishable from an integer.
-	DailyQuota             json.RawMessage       `json:"dailyQuota,omitempty"`
+	DailyQuota json.RawMessage `json:"dailyQuota,omitempty"`
+	// RepairReserve (#1714) is a RawMessage so a JSON null reaches
+	// capacity.ParseRepairReserve and is rejected, like DailyQuota.
+	RepairReserve          json.RawMessage       `json:"repairReserve,omitempty"`
 	QuietHours             *QuietHours           `json:"quietHours"`
 	PlanStalenessTolerance *int                  `json:"planStalenessTolerance"`
 	DefaultAgent           string                `json:"defaultAgent"`
@@ -355,6 +363,17 @@ func LoadConfig(path string) (Config, error) {
 		if err != nil {
 			return cfg, fmt.Errorf("config %s: dispatch.sessionMissingPasses %w", path, err)
 		}
+		// The reserve is checked against the cap this file resolves to (its own
+		// concurrencyCap, else the default), through the validator LoadLimits shares,
+		// so both loaders reject the same values with the same text (#1714).
+		resolvedCap := cfg.ConcurrencyCap
+		if f.Dispatch.ConcurrencyCap != nil {
+			resolvedCap = *f.Dispatch.ConcurrencyCap
+		}
+		repairReserve, err := capacity.ParseRepairReserve(f.Dispatch.RepairReserve, resolvedCap)
+		if err != nil {
+			return cfg, fmt.Errorf("config %s: %w", path, err)
+		}
 		// Validate every repo's filters before mergeConfig so an invalid block
 		// returns the unmerged defaults, like the errors above: the pass is
 		// skipped by the caller, never run with a widened (unrestricted) repo.
@@ -395,6 +414,7 @@ func LoadConfig(path string) (Config, error) {
 			cfg.SessionMissingPasses = *sessionMissingPasses
 		}
 		cfg.DailyQuota = dailyQuota
+		cfg.RepairReserve = repairReserve
 		cfg.LegacyTopLevelSession = legacyTopLevelSessionSet(f.Dispatch.LegacySession)
 	}
 	cfg.PlanningAttended, cfg.PlanningAttendedUnparseable = resolvePlanningAttended(f.Planning)

@@ -923,6 +923,159 @@ func TestLoadConfig_DailyQuota_InvalidReturnsUnmergedDefaults(t *testing.T) {
 	}
 }
 
+// -- dispatch.repairReserve (#1714) --------------------------------------------
+
+// writeRepairReserveConfig writes a config.json whose dispatch block is the given
+// JSON members (without braces) and returns its path.
+func writeRepairReserveConfig(t *testing.T, members string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"dispatch": {`+members+`}}`), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+	return path
+}
+
+func TestLoadConfig_RepairReserve_AbsentIsZero(t *testing.T) {
+	noDispatchBlock := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(noDispatchBlock, []byte(`{"planning": {"attended": false}}`), 0o600); err != nil {
+		t.Fatalf("writing config: %v", err)
+	}
+	paths := map[string]string{
+		"key absent":      writeRepairReserveConfig(t, `"concurrencyCap": 4`),
+		"empty block":     writeRepairReserveConfig(t, ``),
+		"no dispatch key": noDispatchBlock,
+		"no config file":  filepath.Join(t.TempDir(), "absent.json"),
+	}
+	for name, path := range paths {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.RepairReserve != 0 {
+				t.Errorf("cfg.RepairReserve = %d, want the default 0", cfg.RepairReserve)
+			}
+		})
+	}
+	if got := DefaultConfig().RepairReserve; got != 0 {
+		t.Errorf("DefaultConfig().RepairReserve = %d, want 0", got)
+	}
+}
+
+func TestLoadConfig_RepairReserve_IntegersAreKept(t *testing.T) {
+	for _, tc := range []struct {
+		name, members string
+		wantCap       int
+		wantReserve   int
+	}{
+		{"one", `"concurrencyCap": 3, "repairReserve": 1`, 3, 1},
+		{"cap minus one", `"concurrencyCap": 3, "repairReserve": 2`, 3, 2},
+		{"explicit zero", `"concurrencyCap": 3, "repairReserve": 0`, 3, 0},
+		{"against the default cap", `"repairReserve": 2`, capacity.DefaultMachineCap, 2},
+		{"the pause with zero", `"concurrencyCap": 0, "repairReserve": 0`, 0, 0},
+		{"a negative cap with zero", `"concurrencyCap": -2, "repairReserve": 0`, -2, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := LoadConfig(writeRepairReserveConfig(t, tc.members))
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			if cfg.RepairReserve != tc.wantReserve || cfg.ConcurrencyCap != tc.wantCap {
+				t.Errorf("cfg = cap %d, reserve %d; want cap %d, reserve %d (neighbouring key unaffected)",
+					cfg.ConcurrencyCap, cfg.RepairReserve, tc.wantCap, tc.wantReserve)
+			}
+		})
+	}
+}
+
+func TestLoadConfig_RepairReserve_RejectsInvalidFormsNamingTheKeyAndPath(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"null", `null`},
+		{"negative", `-1`},
+		{"fractional", `1.5`},
+		{"string", `"1"`},
+		{"boolean", `true`},
+		{"object", `{}`},
+		{"array", `[1]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeRepairReserveConfig(t, `"concurrencyCap": 5, "repairReserve": `+tc.raw)
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatalf("LoadConfig with repairReserve %s returned nil error, want an error", tc.raw)
+			}
+			if !strings.Contains(err.Error(), "dispatch.repairReserve") {
+				t.Errorf("error %q must name dispatch.repairReserve", err)
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("error %q must name the config path %s", err, path)
+			}
+		})
+	}
+}
+
+// P20 and P38: a reserve above 0 and at least the cap, the default cap included,
+// names both keys; so does a reserve against a paused or negative cap. The
+// message is capacity.ParseRepairReserve's, prefixed by LoadConfig with the path.
+func TestLoadConfig_RepairReserve_AtOrAboveTheCapNamesBothKeys(t *testing.T) {
+	for _, tc := range []struct{ name, members string }{
+		{"equal to the cap", `"concurrencyCap": 3, "repairReserve": 3`},
+		{"above the cap", `"concurrencyCap": 3, "repairReserve": 4`},
+		{"equal to a cap of one", `"concurrencyCap": 1, "repairReserve": 1`},
+		{"equal to the default cap", `"repairReserve": 3`},
+		{"above the default cap", `"repairReserve": 9`},
+		{"a paused cap with a reserve", `"concurrencyCap": 0, "repairReserve": 1`},
+		{"a negative cap with a reserve", `"concurrencyCap": -2, "repairReserve": 1`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeRepairReserveConfig(t, tc.members)
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatalf("LoadConfig with {%s} returned nil error, want an error", tc.members)
+			}
+			for _, key := range []string{"dispatch.repairReserve", "dispatch.concurrencyCap"} {
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("error %q must name %s", err, key)
+				}
+			}
+			if !strings.Contains(err.Error(), path) {
+				t.Errorf("error %q must name the config path %s", err, path)
+			}
+		})
+	}
+}
+
+// The error text has one source: the dispatch loader's message is the shared
+// validator's, behind the `config <path>:` prefix.
+func TestLoadConfig_RepairReserve_ErrorTextIsTheSharedValidatorsOwn(t *testing.T) {
+	path := writeRepairReserveConfig(t, `"concurrencyCap": 3, "repairReserve": 3`)
+	_, err := LoadConfig(path)
+	if err == nil {
+		t.Fatal("LoadConfig returned nil error for a reserve equal to the cap")
+	}
+	_, want := capacity.ParseRepairReserve(json.RawMessage(`3`), 3)
+	if want == nil {
+		t.Fatal("capacity.ParseRepairReserve(3, cap 3) returned nil error")
+	}
+	if !strings.Contains(err.Error(), want.Error()) {
+		t.Errorf("error %q does not carry the shared validator's text %q", err, want)
+	}
+}
+
+// An invalid reserve aborts the load before the merge, so a caller that ignores
+// the error cannot read a half-applied config.
+func TestLoadConfig_RepairReserve_InvalidReturnsUnmergedDefaults(t *testing.T) {
+	path := writeRepairReserveConfig(t, `"concurrencyCap": 9, "repairReserve": 9`)
+	cfg, err := LoadConfig(path)
+	if err == nil {
+		t.Fatal("LoadConfig returned nil error for a reserve equal to the cap")
+	}
+	if cfg.ConcurrencyCap != DefaultConfig().ConcurrencyCap || cfg.RepairReserve != 0 {
+		t.Errorf("failed load returned cap=%d reserve=%d, want the unmerged defaults", cfg.ConcurrencyCap, cfg.RepairReserve)
+	}
+}
+
 // The machine cap default is one value: the capacity package's limits parser
 // applies it when the key or the file is absent, and DefaultConfig must agree.
 func TestDefaultConfig_ConcurrencyCapIsTheCapacityDefault(t *testing.T) {

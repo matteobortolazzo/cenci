@@ -322,13 +322,20 @@ func renderDailyQuotaLine(limit *int, counter *capacity.DailyQuota, now time.Tim
 // the daemon snapshot and the orphan count). When one of them is unavailable the
 // count is `?` and the line carries the concrete reason in parentheses, for example
 // `capacity: ?/3 slots (capacity observation unavailable: daemon snapshot)`; the
-// status verb still exits 0 and the --json output is unchanged.
+// status verb still exits 0 and the --json output is unchanged. When
+// dispatch.repairReserve is above 0 (#1714) the machine line, in both variants,
+// adds `, <K> reserved for repairs` after the slot count, for example `capacity:
+// 2/3 slots, 1 reserved for repairs`; the repo lines and a K of 0 print as before.
 func renderCapacityLines(st dispatch.CapacityStatus) string {
 	var b strings.Builder
+	reserved := ""
+	if st.Reserved > 0 {
+		reserved = fmt.Sprintf(", %d reserved for repairs", st.Reserved)
+	}
 	if st.Err != "" {
-		fmt.Fprintf(&b, "capacity: ?/%d slots (%s)\n", st.Total, st.Err)
+		fmt.Fprintf(&b, "capacity: ?/%d slots%s (%s)\n", st.Total, reserved, st.Err)
 	} else {
-		fmt.Fprintf(&b, "capacity: %d/%d slots\n", st.Used, st.Total)
+		fmt.Fprintf(&b, "capacity: %d/%d slots%s\n", st.Used, st.Total, reserved)
 	}
 	for _, r := range st.Repos {
 		if r.Known {

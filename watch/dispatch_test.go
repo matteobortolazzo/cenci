@@ -1615,6 +1615,20 @@ func capacityStatusRun(t *testing.T, stateHome string, machineCap int, repoCap *
 // writes it with writeConfigJSON(t, home, body) and passes <home>/.config.
 func capacityStatusRunWithDefault(t *testing.T, stateHome, configHome string, machineCap int, repoCap *int, snap *watch.StateSnapshot, extraArgs ...string) (string, error) {
 	t.Helper()
+	return capacityStatusRunWithMembers(t, stateHome, configHome, machineCap, "", repoCap, snap, extraArgs...)
+}
+
+// capacityStatusRunWithReserve is capacityStatusRunWithDefault with
+// dispatch.repairReserve (#1714) written into the --config file's dispatch block.
+func capacityStatusRunWithReserve(t *testing.T, stateHome, configHome string, machineCap, reserve int, repoCap *int, snap *watch.StateSnapshot, extraArgs ...string) (string, error) {
+	t.Helper()
+	return capacityStatusRunWithMembers(t, stateHome, configHome, machineCap, fmt.Sprintf(`,"repairReserve":%d`, reserve), repoCap, snap, extraArgs...)
+}
+
+// capacityStatusRunWithMembers is the shared core of the two: dispatchMembers is
+// raw JSON (a leading comma included) added to the dispatch block after the cap.
+func capacityStatusRunWithMembers(t *testing.T, stateHome, configHome string, machineCap int, dispatchMembers string, repoCap *int, snap *watch.StateSnapshot, extraArgs ...string) (string, error) {
+	t.Helper()
 	if snap != nil {
 		serveDaemonSnapshot(t, *snap)
 	} else {
@@ -1626,7 +1640,7 @@ func capacityStatusRunWithDefault(t *testing.T, stateHome, configHome string, ma
 		repoEntry += fmt.Sprintf(`,"concurrencyCap":%d`, *repoCap)
 	}
 	configPath := filepath.Join(t.TempDir(), "config.json")
-	body := fmt.Sprintf(`{"dispatch":{"concurrencyCap":%d,"repos":[%s}]}}`, machineCap, repoEntry)
+	body := fmt.Sprintf(`{"dispatch":{"concurrencyCap":%d%s,"repos":[%s}]}}`, machineCap, dispatchMembers, repoEntry)
 	if err := os.WriteFile(configPath, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1829,6 +1843,154 @@ func TestDispatchStatus_CapacityLine_UnderAnAlternateConfigUnreadableDefault(t *
 	}
 	if want := "capacity: ?/5 slots (capacity limits unreadable: "; !strings.Contains(out, want) {
 		t.Errorf("status output lacks %q:\n%s", want, out)
+	}
+}
+
+// (#1714, P23) A configured reserve adds `, <K> reserved for repairs` to the
+// machine line only, in the same place: after the dailyQuota line, before the
+// filters. The repo's own line is unchanged.
+func TestDispatchStatus_CapacityLine_ShowsTheRepairReserve(t *testing.T) {
+	out, err := capacityStatusRunWithReserve(t, t.TempDir(), t.TempDir(), 3, 1, intPtr(1), &watch.StateSnapshot{})
+
+	if err != nil {
+		t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+	}
+	for _, want := range []string{"capacity: 0/3 slots, 1 reserved for repairs\n", "capacity owner/name: 0/1 slots\n"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	}
+	quota, capacityLine, filters := strings.Index(out, "dailyQuota: "), strings.Index(out, "capacity: "), strings.Index(out, "Filters: ")
+	if quota < 0 || capacityLine < quota || filters < capacityLine {
+		t.Errorf("status output = %q, want the capacity line after the dailyQuota line and before the filters", out)
+	}
+}
+
+// The used count and the reserve render together.
+func TestDispatchStatus_CapacityLine_ReserveBesideTheUsedCount(t *testing.T) {
+	stateHome := t.TempDir()
+	seedLedgerFile(t, stateHome, `{"schema":1,"entries":[`+ledgerEntryJSON("owner/name", 42, "42-implement")+`],"waits":[]}`)
+	snap := watch.StateSnapshot{
+		Windows: []watch.WindowState{runningWindow("42-implement"), runningWindow("manual-work")},
+		Summary: watch.StatusSummary{Running: 2},
+	}
+
+	out, err := capacityStatusRunWithReserve(t, stateHome, t.TempDir(), 3, 1, nil, &snap)
+
+	if err != nil {
+		t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+	}
+	if want := "capacity: 2/3 slots, 1 reserved for repairs\n"; !strings.Contains(out, want) {
+		t.Errorf("status output lacks %q:\n%s", want, out)
+	}
+}
+
+// A reserve of 0 prints today's text exactly, and so does a config without the key.
+func TestDispatchStatus_CapacityLine_ZeroReserveIsTodaysText(t *testing.T) {
+	out, err := capacityStatusRunWithReserve(t, t.TempDir(), t.TempDir(), 3, 0, intPtr(1), &watch.StateSnapshot{})
+
+	if err != nil {
+		t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "capacity: 0/3 slots\n") {
+		t.Errorf("status output lacks the unchanged capacity line:\n%s", out)
+	}
+	if strings.Contains(out, "reserved for repairs") {
+		t.Errorf("a reserve of 0 printed the suffix:\n%s", out)
+	}
+}
+
+// The suffix stays when the used count is `?` and the reserve is known.
+func TestDispatchStatus_CapacityLine_ReserveBesideAnUnknownUsedCount(t *testing.T) {
+	t.Run("no daemon", func(t *testing.T) {
+		out, err := capacityStatusRunWithReserve(t, t.TempDir(), t.TempDir(), 3, 1, nil, nil)
+
+		if err != nil {
+			t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+		}
+		want := "capacity: ?/3 slots, 1 reserved for repairs (capacity observation unavailable: daemon snapshot)\n"
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	})
+	t.Run("unreadable ledger", func(t *testing.T) {
+		stateHome := t.TempDir()
+		path := seedLedgerFile(t, stateHome, "{definitely not a ledger")
+
+		out, err := capacityStatusRunWithReserve(t, stateHome, t.TempDir(), 3, 1, nil, &watch.StateSnapshot{})
+
+		if err != nil {
+			t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+		}
+		want := "capacity: ?/3 slots, 1 reserved for repairs (capacity ledger unreadable: " + path + ": " + capacity.ErrCorrupt.Error() + ")\n"
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	})
+}
+
+// Under --config the status shows the reserve dispatch really admits under: the
+// larger of the two files', in either direction. Limits that cannot be read leave
+// the reserve unknown, so the line carries no suffix.
+func TestDispatchStatus_CapacityLine_UnderAnAlternateConfigShowsTheLargerReserve(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		defaultCfg string
+		altReserve int
+		want       string
+	}{
+		{"the default reserve is larger", `{"dispatch":{"concurrencyCap":4,"repairReserve":2}}`, 1, "capacity: 0/4 slots, 2 reserved for repairs\n"},
+		{"the alternate reserve is larger", `{"dispatch":{"concurrencyCap":4,"repairReserve":1}}`, 2, "capacity: 0/4 slots, 2 reserved for repairs\n"},
+		{"only the default reserves", `{"dispatch":{"concurrencyCap":4,"repairReserve":1}}`, 0, "capacity: 0/4 slots, 1 reserved for repairs\n"},
+		{"only the alternate reserves", `{"dispatch":{"concurrencyCap":4}}`, 1, "capacity: 0/4 slots, 1 reserved for repairs\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			writeConfigJSON(t, home, tc.defaultCfg)
+
+			out, err := capacityStatusRunWithReserve(t, t.TempDir(), filepath.Join(home, ".config"), 4, tc.altReserve, nil, &watch.StateSnapshot{})
+
+			if err != nil {
+				t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, tc.want) {
+				t.Errorf("status output lacks %q:\n%s", tc.want, out)
+			}
+		})
+	}
+	t.Run("unreadable default limits", func(t *testing.T) {
+		home := t.TempDir()
+		writeConfigJSON(t, home, "{ not json")
+
+		out, err := capacityStatusRunWithReserve(t, t.TempDir(), filepath.Join(home, ".config"), 5, 1, nil, &watch.StateSnapshot{})
+
+		if err != nil {
+			t.Fatalf("dispatch status exited non-zero: %v\n%s", err, out)
+		}
+		if want := "capacity: ?/5 slots (capacity limits unreadable: "; !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+		if strings.Contains(out, "reserved for repairs") {
+			t.Errorf("an unknown reserve was printed:\n%s", out)
+		}
+	})
+}
+
+// `--json` is unchanged by a reserve: it gains no capacity or reserve key.
+func TestDispatchStatus_CapacityJSONUnchangedByAReserve(t *testing.T) {
+	out, err := capacityStatusRunWithReserve(t, t.TempDir(), t.TempDir(), 3, 1, intPtr(1), &watch.StateSnapshot{}, "--json")
+	if err != nil {
+		t.Fatalf("dispatch status --json: %v\n%s", err, out)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(out), &raw); err != nil {
+		t.Fatalf("status --json output %q is not one JSON object: %v", out, err)
+	}
+	for key := range raw {
+		lower := strings.ToLower(key)
+		if strings.Contains(lower, "capacity") || strings.Contains(lower, "reserve") {
+			t.Errorf("status --json gained a %q key; the JSON shape is unchanged", key)
+		}
 	}
 }
 

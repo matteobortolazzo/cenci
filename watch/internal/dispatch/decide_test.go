@@ -3185,6 +3185,232 @@ func TestDecideContainerSessionGate_AppliesToEveryPickupType(t *testing.T) {
 	}
 }
 
+// -- #1714: dispatch.repairReserve pre-filter in the cap gate ------------------
+//
+// Decide keeps Config.RepairReserve machine slots free for babysit repairs: a
+// dispatch is skipped with `capacity reserved for repairs` once the machine count
+// (Running + orphans + dispatches this pass) leaves no more than the reserve
+// free. A count at the cap itself keeps today's reasons, so a full machine never
+// reads as a reserve skip, and a reserve of 0 changes nothing.
+
+func TestDecideRepairReserveCapGate(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(in *Inputs)
+		want   wantDecision
+	}{
+		{
+			name: "cap 3, reserve 1, two running: the last slot is the repairs'",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(2, 0)
+			},
+			want: wantDecision{42, ActionSkip, wantRepairReserveSkip, ""},
+		},
+		{
+			name: "cap 3, reserve 1, one running: a slot above the reserve is free",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(1, 0)
+			},
+			want: wantDecision{42, ActionDispatch, "dispatch", "claude"},
+		},
+		{
+			name: "cap 4, reserve 2, two running",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 4
+				in.Config.RepairReserve = 2
+				in.Snapshot = snapshot(2, 0)
+			},
+			want: wantDecision{42, ActionSkip, wantRepairReserveSkip, ""},
+		},
+		{
+			name: "cap 4, reserve 2, one running",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 4
+				in.Config.RepairReserve = 2
+				in.Snapshot = snapshot(1, 0)
+			},
+			want: wantDecision{42, ActionDispatch, "dispatch", "claude"},
+		},
+		{
+			name: "a full machine keeps concurrency cap reached",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(3, 0)
+			},
+			want: wantDecision{42, ActionSkip, reasonCapWant, ""},
+		},
+		{
+			name: "a full machine with orphans keeps the orphan variant",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(2, 0)
+				in.OrphanedContainerSessions = 1
+			},
+			want: wantDecision{42, ActionSkip, "concurrency cap reached (1 orphaned container sessions)", ""},
+		},
+		{
+			name: "running above the cap with orphans keeps the orphan variant",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(3, 0)
+				in.OrphanedContainerSessions = 2
+			},
+			want: wantDecision{42, ActionSkip, "concurrency cap reached (2 orphaned container sessions)", ""},
+		},
+		{
+			name: "orphans count toward the reserve check",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(1, 0)
+				in.OrphanedContainerSessions = 1
+			},
+			want: wantDecision{42, ActionSkip, wantRepairReserveSkip, ""},
+		},
+		{
+			name: "reserve 0 is unchanged: the last slot dispatches",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 0
+				in.Snapshot = snapshot(2, 0)
+			},
+			want: wantDecision{42, ActionDispatch, "dispatch", "claude"},
+		},
+		{
+			name: "reserve 0 is unchanged: a full machine reads concurrency cap reached",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 0
+				in.Snapshot = snapshot(3, 0)
+			},
+			want: wantDecision{42, ActionSkip, reasonCapWant, ""},
+		},
+		{
+			name: "the reserve is checked before the daily quota",
+			mutate: func(in *Inputs) {
+				in.Config.ConcurrencyCap = 3
+				in.Config.RepairReserve = 1
+				in.Snapshot = snapshot(2, 0)
+				setQuota(in, 1, 1)
+			},
+			want: wantDecision{42, ActionSkip, wantRepairReserveSkip, ""},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInputs()
+			tc.mutate(&in)
+			assertDecisions(t, Decide(in), []wantDecision{tc.want})
+		})
+	}
+}
+
+// The reserve gates every pickup type that launches a worker, through the same
+// cap gate as an ordinary Planned dispatch.
+func TestDecideRepairReserveAppliesToEveryPickupType(t *testing.T) {
+	pickups := []struct {
+		name   string
+		inputs func() Inputs
+	}{
+		{"resume", resumeInputs},
+		{"fresh Refined planning candidate", planningCandidateInputs},
+	}
+	for _, p := range pickups {
+		t.Run(p.name, func(t *testing.T) {
+			in := p.inputs()
+			in.Config.ConcurrencyCap = 2
+			in.Config.RepairReserve = 1
+			in.Snapshot = snapshot(1, 0)
+			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, wantRepairReserveSkip, ""}})
+		})
+	}
+}
+
+// The count includes this pass's own dispatches: with cap 3, reserve 1 and one
+// worker running, the first ticket takes the last non-reserved slot and the
+// second is skipped with the reserve's reason.
+func TestDecideRepairReserveCountsDispatchesWithinOnePass(t *testing.T) {
+	in := baseInputs()
+	in.Config.ConcurrencyCap = 3
+	in.Config.RepairReserve = 1
+	in.Snapshot = snapshot(1, 0)
+	in.Tickets = []Ticket{
+		{Repo: "o/r", Number: 1, Labels: []string{"Planned"}, Assignees: []string{"octocat"}},
+		{Repo: "o/r", Number: 2, Labels: []string{"Planned"}, Assignees: []string{"octocat"}},
+	}
+	in.Plans = []Plan{
+		{Repo: "o/r", Path: ".plans/1.md", TicketID: 1, Status: "planned"},
+		{Repo: "o/r", Path: ".plans/2.md", TicketID: 2, Status: "planned"},
+	}
+	authorizedAll(in.Tickets, in.Plans)
+
+	assertDecisions(t, Decide(in), []wantDecision{
+		{1, ActionDispatch, "dispatch", ""},
+		{2, ActionSkip, wantRepairReserveSkip, ""},
+	})
+}
+
+// With nothing running, cap 3 and reserve 1 admit two dispatches in a pass and
+// skip the third; with cap 2 and reserve 1 the second is already the reserve's.
+func TestDecideRepairReserveFillsOnlyTheNonReservedSlotsAcrossAPass(t *testing.T) {
+	build := func(machineCap, tickets int) Inputs {
+		in := baseInputs()
+		in.Config.ConcurrencyCap = machineCap
+		in.Config.RepairReserve = 1
+		in.Tickets, in.Plans = nil, nil
+		for n := 1; n <= tickets; n++ {
+			in.Tickets = append(in.Tickets, Ticket{Repo: "o/r", Number: n, Labels: []string{"Planned"}, Assignees: []string{"octocat"}})
+			in.Plans = append(in.Plans, Plan{Repo: "o/r", Path: fmt.Sprintf(".plans/%d.md", n), TicketID: n, Status: "planned"})
+		}
+		authorizedAll(in.Tickets, in.Plans)
+		return in
+	}
+	assertDecisions(t, Decide(build(3, 3)), []wantDecision{
+		{1, ActionDispatch, "dispatch", ""},
+		{2, ActionDispatch, "dispatch", ""},
+		{3, ActionSkip, wantRepairReserveSkip, ""},
+	})
+	assertDecisions(t, Decide(build(2, 2)), []wantDecision{
+		{1, ActionDispatch, "dispatch", ""},
+		{2, ActionSkip, wantRepairReserveSkip, ""},
+	})
+}
+
+// P21: a repo's own ceiling is evaluated before the reserve and keeps its reason.
+// With cap 3, reserve 2 and repo o/r capped at 1, the second o/r ticket reads
+// `repo concurrency cap reached` although the reserve would also refuse it, while
+// a ticket in an uncapped repo meets the reserve.
+func TestDecideRepairReserveIsCheckedAfterTheRepoCap(t *testing.T) {
+	in := baseInputs()
+	in.Config.ConcurrencyCap = 3
+	in.Config.RepairReserve = 2
+	in.Config.Repos = []RepoConfig{{Repo: "o/r", ConcurrencyCap: intp(1)}}
+	in.Tickets = []Ticket{
+		{Repo: "o/r", Number: 1, Labels: []string{"Planned"}, Assignees: []string{"octocat"}},
+		{Repo: "o/r", Number: 2, Labels: []string{"Planned"}, Assignees: []string{"octocat"}},
+		{Repo: "o/s", Number: 3, Labels: []string{"Planned"}, Assignees: []string{"octocat"}},
+	}
+	in.Plans = []Plan{
+		{Repo: "o/r", Path: ".plans/1.md", TicketID: 1, Status: "planned"},
+		{Repo: "o/r", Path: ".plans/2.md", TicketID: 2, Status: "planned"},
+		{Repo: "o/s", Path: ".plans/3.md", TicketID: 3, Status: "planned"},
+	}
+	authorizedAll(in.Tickets, in.Plans)
+
+	assertDecisions(t, Decide(in), []wantDecision{
+		{1, ActionDispatch, "dispatch", ""},
+		{2, ActionSkip, "repo concurrency cap reached", ""},
+		{3, ActionSkip, wantRepairReserveSkip, ""},
+	})
+}
+
 // -- #1290: memory-headroom gate in the capacity block ------------------------
 //
 // Decide is the pure contract for the gate: its exact reason strings, ordering

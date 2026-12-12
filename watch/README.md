@@ -1812,8 +1812,8 @@ fan-out, not by this cap.
   until used slots drop below the new cap. Babysit always reads the default fleet config
   (`$XDG_CONFIG_HOME/cenci/config.json`), and a supervisor the daemon armed cannot learn a
   dispatch process's `--config` flag, so a dispatch process whose config path is not the
-  default admits under the **stricter of both files**: the lower machine cap, and per repo
-  the lower cap, where a cap present in only one file applies as it stands (a pause, `0`, in
+  default admits under the **stricter of both files**: the lower machine cap, the larger
+  repair reserve, and per repo the lower cap, where a cap present in only one file applies as it stands (a pause, `0`, in
   either file wins). An alternate file can therefore never raise dispatch above what babysit
   enforces. The default file is read at every admission too: an absent one is the default
   machine cap (3), and an unreadable or invalid one refuses every admission with `capacity
@@ -1821,6 +1821,15 @@ fan-out, not by this cap.
   that names the default path reads that one file once. Documented residual: a repo cap set
   only in the alternate file binds that dispatch process's launches but not babysit's
   repairs, because babysit reads only the default path.
+  `dispatch.repairReserve` (default `0`, below the machine cap) keeps that many machine
+  slots free for babysit repairs: after the machine-cap check, a dispatch launch is refused
+  with `capacity reserved for repairs` unless used slots + 1 + live waits stay within
+  `concurrencyCap - repairReserve`, while a repair keeps needing one free slot under the
+  plain cap. Running repairs count in usage, a full machine keeps `concurrency cap
+  reached`, a repo cap still refuses first with its own reason, and raising the reserve
+  never kills a running worker. An invalid value fails the limits read, so dispatch and
+  babysit repairs admit nothing until it is fixed; under `--config <alt>` the stricter
+  rule takes the larger reserve.
 - **Priority.** A babysit repair that finds the host full records a wait, which holds no
   slot and expires after 3 of its poll intervals unless refreshed. Dispatch admits only when
   free slots exceed the live waits; a repair needs one free slot. A wait records its owner,
@@ -1902,7 +1911,10 @@ fan-out, not by this cap.
 - **Status.** `cenci dispatch status` prints `capacity: <used>/<total> slots` and, for each
   repo with a `concurrencyCap`, `capacity <owner/repo>: <used>/<cap> slots` (the effective
   cap, the lower of the repo's and the machine's; under `--config <alt>` both come from the
-  stricter-of-both limits above). It reads without a lock and creates no
+  stricter-of-both limits above). With `dispatch.repairReserve` above `0` the first line
+  reads `capacity: <used>/<total> slots, <K> reserved for repairs` (the suffix also follows
+  `?/<total> slots` when the count is unknown, and `cenci autonomy status` adds it to its
+  `capacity:` detail); at `0` it is unchanged. It reads without a lock and creates no
   ledger file; when the daemon snapshot, the orphan count, the limits or the ledger cannot
   be read, the count is `?` and the concrete reason follows in parentheses
   (`capacity: ?/3 slots (capacity observation unavailable: daemon snapshot)`). It always
@@ -2594,6 +2606,7 @@ Dispatch reads the same `config.json` as `run`, under a top-level `"dispatch"` b
 | `repos[].concurrencyCap` | none | Optional lower worker limit for one `repos` entry: an integer `>= 0`, counting that repo's held workers (dispatch launches and babysit repairs). The effective cap is the lower of this and `concurrencyCap`, so a value above the machine cap is clamped to it; `0` admits nothing for that repo (`repo concurrency cap reached`) while other repos still admit. `null`, a negative number, a non-integer or any other type is a config error naming `dispatch.repos[].concurrencyCap`. `cenci dispatch status` prints a `capacity <owner/repo>: <used>/<cap> slots` line for each repo with a cap. See [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) |
 | `repos[].stopQuestions` | `"ticket"` | Optional per-repo choice of where a dispatched Claude session asks its stop questions (#1630): `"ticket"` (the default: the question goes to the ticket as an `Input Needed` escalation) or `"pane"` (the session asks it in its own tmux pane and waits). An absent key or `null` means `"ticket"`; any other value (`""`, `"PANE"`, `"pane "`, a number, a boolean, an object) is a config error naming `dispatch.repos[<i>] (<owner/repo>).stopQuestions`, and the pass is skipped. For a `"pane"` repo, every Claude session `cenci dispatch` launches (planning, re-plan, resume and implement) carries `CENCI_STOP_QUESTIONS=pane` beside `CENCI_ATTENDED=0`, and the sandbox launcher forwards it into the agent's exec environment; a Codex launch never carries it. Pane mode never makes a session attended (see **Who is unattended**), and a waiting pane session pauses pickups and keeps its slot (see [Pickup rules and gates](#pickup-rules-and-gates)). Read only from this user config |
 | `concurrencyCap` | `3` | Max concurrent workers on the host. Counts the shared admission ledger's held workers (dispatch launches **and** babysit `ci-repair`, `merge-repair` and `babysit-review` repair workers, across every process), running sessions the ledger does not account for (manual workers included), and orphaned container sessions still alive after their pane closed, plus this pass's dispatches. `0` pauses dispatch and babysit repairs; lowering it never kills a worker. `cenci dispatch status` prints `capacity: <used>/<total> slots`. See [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) |
+| `repairReserve` | `0` | Machine slots kept free for babysit repairs (`ci-repair`, `merge-repair`, `babysit-review`), so a red or conflicting PR is not starved by long implement runs. An integer `>= 0` below `concurrencyCap`: a dispatch launch (`implement`, `plan`, `replan`, `resume`) is admitted only while used slots + 1 + live repair waits `<= concurrencyCap - repairReserve`, otherwise it skips with `capacity reserved for repairs`; a repair still needs one free slot under `concurrencyCap`. Running repairs count toward the cap, and the reserve never kills or stops a running worker. `0` (the default) reserves nothing, for every repo mode. A `null`, negative, fractional or non-numeric value is a config error naming `dispatch.repairReserve`, and a value above `0` that is at least `concurrencyCap` (including any value above `0` with a cap of `0`) is a config error naming both keys. An invalid value makes the limits unreadable, so dispatch **and** babysit repairs admit nothing (`capacity limits unreadable: <reason>`) until the config is fixed. Under `--config <alt>` the larger of the two files' reserves applies. `cenci dispatch status` and `cenci autonomy status` print `, <K> reserved for repairs` after the slot count. See [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) |
 | `needInputThreshold` | `1` | Pause dispatch when at least this many windows await input |
 | `memoryHeadroom` | `25` | Minimum percent of a repo's container memory limit that must be free before dispatch picks up into it (integer 0–100; `0` disables the gate; see [Pickup rules and gates](#pickup-rules-and-gates)); a non-integer, `null`, negative or >100 value is a config error |
 | `dailyQuota` | `off` | Max dispatch launches per real local calendar day, persisted under `$XDG_STATE_HOME/cenci/capacity/` so the count carries across restarts and processes and starts at 0 on the next local date. Off by default: absent and the string `"off"` both mean no limit, and while off the store is never read or written. An integer `N` counts `N` launches per day and skips further pickups with `daily quota reached`; `0` pauses every dispatch; `null`, a negative number, a non-integer or any other string (`"OFF"` and `"5"` included) is a config error naming `dispatch.dailyQuota`. With a quota set, an unreadable, corrupt, unknown-schema or symlinked quota state blocks every dispatch (`daily quota state unreadable: <reason>`) and is never auto-reset: remove `daily-quota.json` under the capacity directory by hand to recover. A launch whose recording fails is kept as a pending count in the running process and recorded in one write before the next real pass reads the count; while that write fails the pass skips every candidate with `daily quota state unreadable: <reason>`, and a dry run with launches pending for today skips with `daily quota state unreadable: unrecorded launch pending`. Pending launches from an earlier day are discarded, and a process exit (daemon restart, `cenci dispatch --once`) loses the pending count. `cenci dispatch status` prints `dailyQuota: off` or `dailyQuota: N per local day (used X)` |
