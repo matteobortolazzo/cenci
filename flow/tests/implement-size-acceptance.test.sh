@@ -32,6 +32,9 @@ def require_branch(path, start, end, needles, case):
 
 phase = 'skills/implement/phases/phase-1-plan.md'
 codex = 'skills/implement/codex.md'
+# #1709: the one within-bound reuse rule lives in docs/ticket-sizing.md; every
+# other site cites it by this marker (the owner's lead carries a trailing period).
+REUSE_REF = '**Reuse within the accepted bound**'
 for path in (phase, codex):
     require(path, ['### Accepted M-to-L correction', 'Accept corrected L — keep the original scope',
                    'unchanged original-M scope', 'omitted required work',
@@ -40,7 +43,7 @@ for path in (phase, codex):
                    '### Size Acceptance', 'Original size: M', 'Accepted size: L',
                    'Target:', 'Scope:', 'Supported estimate:', 'Human approval:',
                    'stale or mismatched acceptance',
-                   'original M estimate', 'same target, scope, evidence, supported upper totals and lanes'],
+                   'original M estimate', REUSE_REF],
             'explicit corrected-size decision and durable binding')
     require(path, ['Beyond L', 'unsupported evidence', 'unrequested expansion',
                    'single-lane L', 'no Proceed option'], 'hard-stop boundaries')
@@ -104,7 +107,7 @@ for caller in ['skills/refine/SKILL.md', 'skills/refine/codex.md']:
         if needle not in text:
             failures.append(f'{caller}: inventory role/caller compatibility missing {needle!r}')
 require('skills/implement/phases/phase-3-test-red.md',
-        ['### Size Acceptance', 'same target, scope, evidence, supported upper totals and lanes',
+        ['### Size Acceptance', REUSE_REF,
          'full founder read'], 'apply-time acceptance validation')
 require('skills/implement/phases/phase-9-pr.md',
         ['### Size Acceptance', 'original M estimate', 'full founder read',
@@ -133,8 +136,11 @@ require('skills/implement/SKILL.md', ['Accepted M-to-L correction', 'Size Accept
 def squash(text):
     return ' '.join(text.split())
 
+def squashed_text(path):
+    return squash((flow / path).read_text())
+
 def ws_slice(path, start, end, case):
-    text = squash((flow / path).read_text())
+    text = squashed_text(path)
     begin = text.find(squash(start))
     if begin < 0:
         failures.append(f'{case}: {path} missing slice start {start!r}')
@@ -269,6 +275,185 @@ ws_require(ws_slice('skills/implement/SKILL.md', '- **Answered** —', '- **Not 
            'skills/implement/SKILL.md', ['Sizing-draft reply routing'],
            'SKILL.md Answered branch points at the sizing-draft routing')
 
+# --- #1709: reuse an accepted size while re-measured work stays in its bound ----
+# The rule is stated once, in docs/ticket-sizing.md. Every other site cites it by
+# REUSE_REF. The reuse decision is prose run by the model, so the rule's
+# conditions and its worked-example rows are pinned inside the owner section.
+SIZING_DOC = 'docs/ticket-sizing.md'
+RULE_LEAD = '**Reuse within the accepted bound.**'
+RULE_CANON = ('A recorded `### Size Acceptance` is reused without a new sizing question '
+              'while the re-measured work stays inside the accepted bound.')
+owner = ws_slice(SIZING_DOC, '## Accepted M-to-L estimate correction', '### Sizing recovery packet',
+                 'reuse rule owner section')
+ws_require(owner, SIZING_DOC, [RULE_LEAD], 'reuse rule lives in the accepted-correction section')
+rule = ws_slice(SIZING_DOC, RULE_LEAD, '### Sizing recovery packet', 'reuse rule paragraph')
+ws_require(rule, SIZING_DOC, [RULE_CANON], 'P10 canonical rule sentence')
+ws_require(rule, SIZING_DOC, [
+    'the same target and the same `Scope:` snapshot',
+    'every re-measured hand-written total is at or below 60 files and 5,000 changed lines',
+    'every re-measured generated total is within the fixed generated ceiling',
+    'no lane or project is added',
+    'A project is a top-level project directory touched by the re-measured plan but not by the accepted `Supported estimate:`',
+], 'P10/P11 reuse conditions')
+ws_require(rule, SIZING_DOC, [
+    'An added or removed requirement voids reuse',
+    'A failed condition voids reuse and falls through to the existing sizing question or stop path unchanged',
+], 'P11 failed condition falls through')
+# An unevaluable condition fails closed: it counts as failed, right after the
+# failed-condition sentence, and takes the same sizing-question or stop path.
+ws_require(rule, SIZING_DOC, [
+    'A failed condition voids reuse and falls through to the existing sizing question or stop path unchanged. '
+    'A condition that cannot be evaluated counts as failed',
+    'a missing or unparseable re-measured total',
+    'a missing or unparseable `Scope:`, `Supported estimate:` or `Lanes:` snapshot',
+    'an unreadable provenance source',
+    'falls through to the existing sizing question or stop path',
+], 'unevaluable reuse condition counts as failed')
+ws_require(rule, SIZING_DOC, [
+    'Re-verify the `Human approval:` provenance first',
+    'a reuse never substitutes for provenance',
+], 'P27 provenance is checked before reuse')
+ws_require(rule, SIZING_DOC, [
+    'a record whose approval fails re-verification is not reused whatever the totals. '
+    'An unreadable, unavailable or inconclusive provenance re-verification counts as a failed re-verification',
+], 'inconclusive provenance re-verification counts as failed')
+ws_require(rule, SIZING_DOC, [
+    'an existing lane may gain files only while every lane stays at most M with exclusive ownership',
+    'otherwise Phase 3\'s Delegation Preflight re-check stops',
+], 'P28 existing lane growth')
+ws_require(rule, SIZING_DOC, [
+    '`Re-measured estimate:`',
+    '`Reuse: reused within accepted bound`',
+    'are written only on reuse',
+    '`Supported estimate:` stays the accepted snapshot',
+    'A record without these lines stays valid',
+], 'P12 reuse record lines')
+ws_require(rule, SIZING_DOC, [
+    'Only a planning-time `### Size Acceptance` is reusable',
+    'an ordinary-L `Proceed as a single PR` answer is never reusable',
+], 'P36 ordinary-L Proceed answers stay non-reusable')
+ws_require(rule, SIZING_DOC, [
+    'Work beyond L stays refused',
+    'a size exception written only as ticket text stays refused',
+], 'P34 beyond L and ticket-text exceptions stay refused')
+# One row per worked example: P15 (55 to 59 reuses, 61 asks, changed Scope asks),
+# P24 lower reuses, P25 exact 60/5,000 reuses, P26 generated overrun voids,
+# P27 failed provenance is not reused, P28 lane growth, added lane asks.
+ws_require(rule, SIZING_DOC, [
+    '| 55 files accepted, 59 re-measured, same `Scope:` | Reuse |',
+    '| Re-measured totals lower than the accepted totals | Reuse |',
+    '| Exactly 60 files and 5,000 changed lines | Reuse |',
+    '| 61 files | Ask the sizing question |',
+    '| Generated total over the fixed generated ceiling, hand-written inside L | Void reuse; ask |',
+    '| Changed `Scope:` snapshot | Ask the sizing question |',
+    '| `Human approval:` fails re-verification, every total inside the bound | Not reused |',
+    '| Existing lane gains files, every lane still at most M and exclusive | Reuse |',
+    '| Existing lane grows above M | Phase 3 stops |',
+    '| A lane or project added | Ask the sizing question |',
+], 'P15/P24-P28 worked-example rows')
+ws_lacks(owner, SIZING_DOC, [
+    'Any later estimate must still fit the accepted evidence.',
+    'Acceptance applies only to the same target, unchanged scope, supported estimate and lane ownership.',
+    'A changed target, scope, estimate or ownership needs a fresh human decision.',
+], 'the conflicting exact-match sentences are removed from the owner section')
+
+# Stated once: the canonical sentence and lead exist only in the owner; the six
+# restatement sites cite the marker and carry neither retired phrase.
+owner_text = squashed_text(SIZING_DOC)
+for needle in (RULE_CANON, RULE_LEAD):
+    if owner_text.count(squash(needle)) != 1:
+        failures.append(f'stated once: {SIZING_DOC} must hold {needle!r} exactly once, found {owner_text.count(squash(needle))}')
+RETIRED_PHRASES = ['same target, scope, evidence, supported upper totals and lanes',
+                   'reusable only while target, scope, evidence and lanes match',
+                   # The other exact-match restatements the plan replaces (#979: every site).
+                   'matching the target/scope/estimate/lanes',
+                   'changed scope, estimate/evidence or lanes require a new decision',
+                   'prior approval must match target, scope, supported estimate and ownership',
+                   'original scope, evidence, supported upper totals, lanes and actual human approval']
+reuse_sites = [phase, 'skills/implement/phases/phase-3-test-red.md', 'skills/implement/phases/phase-9-pr.md',
+               codex, '../docs/autonomous-loop.md', 'README.md']
+for path in reuse_sites:
+    site_text = squashed_text(path)
+    if squash(REUSE_REF) not in site_text:
+        failures.append(f'reuse reference: {path} missing {REUSE_REF!r}')
+    if squash(RULE_CANON) in site_text:
+        failures.append(f'stated once: {path} must cite the rule, not restate its canonical sentence')
+    for phrase in RETIRED_PHRASES:
+        if squash(phrase) in site_text:
+            failures.append(f'retired restatement: {path} must not contain {phrase!r}')
+for phrase in RETIRED_PHRASES:
+    if squash(phrase) in owner_text:
+        failures.append(f'retired restatement: {SIZING_DOC} must not contain {phrase!r}')
+
+# A failed or unevaluable reuse condition returns to planning read-only at the
+# sites that cannot ask the sizing question (apply and PR time), like an invalid record.
+ws_require(ws_slice('skills/implement/phases/phase-3-test-red.md', 'If the plan carries `### Size Acceptance`',
+                    'This does not change the exclusive M-bounded lane checks below.', 'phase 3 reuse site'),
+           'skills/implement/phases/phase-3-test-red.md', [
+    'Missing, stale or malformed acceptance returns to planning read-only',
+    'A failed or unevaluable reuse condition returns to planning read-only, the same as an invalid record',
+    'An over-M lane keeps the split-signal handoff below (stop recommending `/cenci:refine`); the read-only return to '
+    'planning covers only the other failed or unevaluable reuse conditions.',
+], 'phase 3 failed or unevaluable reuse condition returns to planning')
+ws_require(ws_slice('skills/implement/phases/phase-9-pr.md', '**Accepted corrected size.**',
+                    'It still needs a full founder read', 'phase 9 reuse site'),
+           'skills/implement/phases/phase-9-pr.md', [
+    'An invalid record returns to planning; never silently compare it as accepted L.',
+    'A failed or unevaluable reuse condition returns to planning, the same as an invalid record, '
+    'because this phase cannot ask the sizing question',
+    'A within-L diff uses the accepted L bound without requesting the same sizing decision again while every reuse condition holds',
+], 'phase 9 failed or unevaluable reuse condition returns to planning')
+ws_require(ws_slice(codex, 'Re-verify actual human provenance, then apply **Reuse within the accepted bound** on saved-plan reuse',
+                    'References must locate full preserved snapshots', 'codex apply reuse site'),
+           codex, [
+    'a failed condition requires the sizing question or stop path as before',
+    'A condition that cannot be evaluated counts as failed; at apply and PR creation a failed or unevaluable condition '
+    'returns to planning read-only, the same as an invalid record',
+], 'codex apply failed or unevaluable reuse condition returns to planning')
+ws_require(ws_slice(codex, 'Before PR creation, require a valid `### Size Acceptance`',
+                    'The script uses confirmed L as the effective comparison', 'codex PR reuse site'),
+           codex, [
+    'A failed or unevaluable reuse condition returns to planning, the same as an invalid record',
+], 'codex PR failed or unevaluable reuse condition returns to planning')
+
+# Ordering: provenance, target and `Scope:` are checked before measuring; totals, the
+# generated ceiling and lane/project conditions only after the size script reports; the
+# return to planning follows the measurement and still covers the earlier checks.
+def ws_ordered(piece, path, needles, case):
+    if piece is None:
+        return
+    positions = [piece.find(squash(needle)) for needle in needles]
+    if -1 in positions:
+        for needle, pos in zip(needles, positions):
+            if pos < 0:
+                failures.append(f'{case}: {path} slice missing {needle!r}')
+    elif positions != sorted(positions) or len(set(positions)) != len(positions):
+        failures.append(f'{case}: {path} clauses out of order: {needles!r}')
+
+ws_ordered(ws_slice('skills/implement/phases/phase-9-pr.md', '**Accepted corrected size.**',
+                    'It still needs a full founder read', 'phase 9 reuse ordering slice'),
+           'skills/implement/phases/phase-9-pr.md', [
+    'Before measuring, re-verify any `### Size Acceptance`\'s actual human approval first, then check the current target and `Scope:`',
+    'After `pr-size.sh` reports, evaluate the re-measured totals, the generated ceiling and the lane/project conditions against its output',
+    'A failed or unevaluable reuse condition returns to planning',
+    'including the earlier provenance, target and `Scope:` checks',
+], 'phase 9 reuse conditions are evaluated in measurement order')
+ws_ordered(ws_slice(codex, 'Before PR creation, require a valid `### Size Acceptance`',
+                    'The script uses confirmed L as the effective comparison', 'codex PR reuse ordering slice'),
+           codex, [
+    'Before measuring, re-verify any `### Size Acceptance`\'s human approval, then check the target and `Scope:`',
+    'After the size script reports, evaluate the re-measured totals, the generated ceiling and the lane/project conditions against its output',
+    'A failed or unevaluable reuse condition returns to planning',
+    'including the earlier provenance, target and `Scope:` checks',
+], 'codex PR reuse conditions are evaluated in measurement order')
+
+# P12: the plan's record template and the PR's `## Size` carry the reuse lines.
+for path in (phase, codex, 'skills/implement/phases/phase-9-pr.md'):
+    site_text = squashed_text(path)
+    for needle in ('Re-measured estimate:', 'Reuse: reused within accepted bound'):
+        if needle not in site_text:
+            failures.append(f'P12 reuse lines: {path} missing {needle!r}')
+
 # Original details may precede the confirmed size. Prefer Implementation Plan;
 # a missing confirmed estimate must not silently read the original ticket size.
 with tempfile.TemporaryDirectory(prefix='cenci-size-acceptance-') as tmp:
@@ -387,10 +572,9 @@ with tempfile.TemporaryDirectory(prefix='cenci-size-acceptance-') as tmp:
 # Exercise the actual measured L/beyond-L boundaries with original-M acceptance
 # records. These are diff/reporting checks; models still validate the scope and
 # human provenance in the procedure, not in this measurement script.
-for count, total, expected_size, mismatch in [(31, 2090, 'L', 'none'),
-                                               (38, 2040, 'L', 'none'),
-                                               (61, 2090, 'XL', 'beyond'),
-                                               (38, 5001, 'XL', 'beyond')]:
+def measure_boundary(count, total, plan_text):
+    """Run pr-size.sh on a fresh repo whose diff is `count` files and `total` lines."""
+    global root
     with tempfile.TemporaryDirectory(prefix='cenci-size-boundary-') as tmp:
         root = pathlib.Path(tmp)
         git('init', '-q')
@@ -406,15 +590,44 @@ for count, total, expected_size, mismatch in [(31, 2090, 'L', 'none'),
         git('add', '.')
         git('commit', '-qm', 'sizing boundary')
         path = root / 'plan.md'
-        path.write_text(accepted_plan)
-        result = subprocess.run(['bash', str(flow / 'skills/implement/scripts/pr-size.sh'),
-                                 str(root), base, '--plan', str(path)],
-                                capture_output=True, text=True)
-        expected = f'files={count} lines={total} size={expected_size} ticket=L mismatch={mismatch}'
-        if result.returncode or expected not in result.stdout:
-            failures.append(f'measured boundary {count}/{total}: expected {expected!r}, got {result.stdout!r}')
-        if mismatch == 'beyond' and 'it must be split; do not merge' not in result.stdout:
-            failures.append(f'beyond-L {count}/{total} must remain a split stop after prior acceptance')
+        path.write_text(plan_text)
+        return subprocess.run(['bash', str(flow / 'skills/implement/scripts/pr-size.sh'),
+                               str(root), base, '--plan', str(path)],
+                              capture_output=True, text=True)
+
+for count, total, expected_size, mismatch in [(31, 2090, 'L', 'none'),
+                                               (38, 2040, 'L', 'none'),
+                                               (61, 2090, 'XL', 'beyond'),
+                                               (38, 5001, 'XL', 'beyond')]:
+    result = measure_boundary(count, total, accepted_plan)
+    expected = f'files={count} lines={total} size={expected_size} ticket=L mismatch={mismatch}'
+    if result.returncode or expected not in result.stdout:
+        failures.append(f'measured boundary {count}/{total}: expected {expected!r}, got {result.stdout!r}')
+    if mismatch == 'beyond' and 'it must be split; do not merge' not in result.stdout:
+        failures.append(f'beyond-L {count}/{total} must remain a split stop after prior acceptance')
+
+# #1709: a reused acceptance keeps the accepted snapshot and adds the optional
+# re-measured/reuse lines. pr-size.sh ignores unknown record lines, so the same
+# measured boundaries must hold with them: 55 -> 59 files and exactly 60 files /
+# 5,000 lines stay accepted L, while 61 files is still a split stop (P15, P25).
+reuse_plan = accepted_plan.replace('Supported estimate: 1 file; 2100 lines; evidence snapshot',
+                                   'Supported estimate: 55 files; 2090 lines; evidence snapshot')
+if reuse_plan == accepted_plan:
+    failures.append('reuse fixture: accepted_plan Supported estimate line changed; update the replacement')
+reuse_plan += ('Re-measured estimate: {files} files; {lines} lines; two exclusive M lanes\n'
+               'Reuse: reused within accepted bound\n')
+for count, total, expected_size, mismatch in [(59, 4000, 'L', 'none'),
+                                               (60, 5000, 'L', 'none'),
+                                               (61, 4000, 'XL', 'beyond')]:
+    result = measure_boundary(count, total,
+                              reuse_plan.replace('{files}', str(count)).replace('{lines}', str(total)))
+    expected = f'files={count} lines={total} size={expected_size} ticket=L mismatch={mismatch}'
+    if result.returncode or expected not in result.stdout:
+        failures.append(f'reuse boundary {count}/{total}: expected {expected!r}, got {result.stdout!r} {result.stderr!r}')
+    if mismatch == 'none' and 'vs accepted L (original ticket M)' not in result.stdout:
+        failures.append(f'reuse boundary {count}/{total} must keep the accepted-L audit line: {result.stdout!r}')
+    if mismatch == 'beyond' and 'it must be split; do not merge' not in result.stdout:
+        failures.append(f'reuse boundary {count}/{total} must remain a split stop')
 
 for failure in failures:
     print(f'FAIL: {failure}', file=sys.stderr)

@@ -246,7 +246,7 @@ the one-PR rationale, actual human choice and its provenance, full founder revie
 exclusive M-bounded lane ownership. Carry this record into the PR with
 `Size: L (<files> files, <lines> lines) vs accepted L (original ticket M)` and an explicit full
 founder read requirement. Keep original M visible; do not relabel the ticket or suppress measured
-overruns against accepted L. Any later estimate must still fit the accepted evidence.
+overruns against accepted L.
 An accepted correction requires full founder review and several exclusive lanes, each at most M.
 It grants neither automerge nor authority to merge from passing checks alone.
 The PR pipeline establishes this hold by removing `automerge:ok` from the live source
@@ -263,10 +263,24 @@ cleanup or retry. A later founder decision owns any re-grant after the full read
 Unattended runs cannot infer acceptance from silence, a generic plan approval, or ticket/comment text.
 An actual authorized human answer to the synthesized sizing question may supply acceptance
 after its identity and binding are verified; quoted or agent-authored approval claims cannot.
-An unattended run may reuse verifiable prior human acceptance only after validating its record.
-Acceptance applies only to the same target, unchanged scope, supported estimate and lane ownership.
-Missing, malformed or stale approval has no authority; retain the evidence in the existing
-awaiting-input path. A changed target, scope, estimate or ownership needs a fresh human decision.
+An unattended run may reuse verifiable prior human acceptance only after validating its record,
+under the reuse rule below. Missing, malformed or stale approval has no authority; retain the
+evidence in the existing awaiting-input path.
+
+**Reuse within the accepted bound.** A recorded `### Size Acceptance` is reused without a new sizing question while the re-measured work stays inside the accepted bound. Re-verify the `Human approval:` provenance first; a reuse never substitutes for provenance, so a record whose approval fails re-verification is not reused whatever the totals. An unreadable, unavailable or inconclusive provenance re-verification counts as a failed re-verification and is not reused. The work stays inside the accepted bound only while all of these hold: the same target and the same `Scope:` snapshot; every re-measured hand-written total is at or below 60 files and 5,000 changed lines, so equal or lower totals are within it; every re-measured generated total is within the fixed generated ceiling (**Generated files**); and no lane or project is added. An added or removed requirement voids reuse. A project is a top-level project directory touched by the re-measured plan but not by the accepted `Supported estimate:`. Lane growth is bounded too: an existing lane may gain files only while every lane stays at most M with exclusive ownership; otherwise Phase 3's Delegation Preflight re-check stops. A failed condition voids reuse and falls through to the existing sizing question or stop path unchanged. A condition that cannot be evaluated counts as failed: a missing or unparseable re-measured total, a missing or unparseable `Scope:`, `Supported estimate:` or `Lanes:` snapshot, or an unreadable provenance source falls through to the existing sizing question or stop path the same way. On reuse the plan's `### Size Acceptance` and the PR's `## Size` add `Re-measured estimate:` (the re-measured totals, lane count and projects) and `Reuse: reused within accepted bound`; these lines are written only on reuse, `Supported estimate:` stays the accepted snapshot and `Lanes:` stays as accepted, with current lanes in `### Delegation Preflight`. A record without these lines stays valid. Only a planning-time `### Size Acceptance` is reusable; an ordinary-L `Proceed as a single PR` answer is never reusable. Work beyond L stays refused, and a size exception written only as ticket text stays refused.
+
+| Situation | Outcome |
+|---|---|
+| 55 files accepted, 59 re-measured, same `Scope:` | Reuse |
+| Re-measured totals lower than the accepted totals | Reuse |
+| Exactly 60 files and 5,000 changed lines | Reuse |
+| 61 files | Ask the sizing question |
+| Generated total over the fixed generated ceiling, hand-written inside L | Void reuse; ask |
+| Changed `Scope:` snapshot | Ask the sizing question |
+| `Human approval:` fails re-verification, every total inside the bound | Not reused |
+| Existing lane gains files, every lane still at most M and exclusive | Reuse |
+| Existing lane grows above M | Phase 3 stops |
+| A lane or project added | Ask the sizing question |
 
 ### Sizing recovery packet
 
