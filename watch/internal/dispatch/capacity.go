@@ -81,9 +81,10 @@ func unreadableLedger(ledger capacityLedger, err error) string {
 // loadAdmissionLimits is the production limits source, read at every admission.
 // Babysit always reads the default fleet config, and a supervisor armed by the
 // daemon cannot learn a dispatch process's --config flag, so a pass run on another
-// config admits under the stricter of the two files' limits (capacity.Stricter): an
-// alternate file can never raise dispatch above what babysit enforces. A pass on
-// the default config reads that one file once.
+// config admits under the stricter of the two files' limits (capacity.Stricter:
+// the lower caps and the larger repair reserve): an alternate file can never raise
+// dispatch above what babysit enforces. A pass on the default config reads that
+// one file once.
 //
 // A default file that cannot be read or holds invalid limits is an error, returned
 // unwrapped so the reason matches the one babysit records for the same file; an
@@ -676,8 +677,13 @@ func (s *spawnTracker) NewWindow(socket, session, name, shellCommand string) err
 type CapacityStatus struct {
 	Used  int
 	Total int
-	Err   string
-	Repos []RepoCapacity
+	// Reserved (#1714) is dispatch.repairReserve from the loaded limits: the
+	// machine slots kept free for babysit repairs. It is 0 when the limits could
+	// not be read (the reserve is then unknown); it is set whether or not Used is
+	// known.
+	Reserved int
+	Err      string
+	Repos    []RepoCapacity
 }
 
 // RepoCapacity is one capped repo's slots: Cap is the effective cap (the lower of
@@ -742,7 +748,7 @@ func readCapacityLedger(cfg Config) (CapacityStatus, capacity.Snapshot) {
 		st.Err = fmt.Sprintf(reasonCapacityLimitsUnreadableFmt, err)
 		return st, capacity.Snapshot{}
 	}
-	st.Total = limits.Machine
+	st.Total, st.Reserved = limits.Machine, limits.RepairReserve
 
 	ledger := capacityLedgerFn()
 	snap, err := ledger.Peek()

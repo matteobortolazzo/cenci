@@ -488,7 +488,14 @@ Launch capacity is controlled by `dispatch.concurrencyCap`, not by token usage: 
 machine-wide limit on running workers that covers planning, implementation and every
 automated babysit repair (CI repair, merge repair, review), shared by every dispatch pass
 and babysit supervisor on the host. An optional `dispatch.repos[].concurrencyCap` sets a
-lower limit for one repository. A worker whose run is over for now, an `In Review` PR
+lower limit for one repository. An optional `dispatch.repairReserve` (an integer, default 0,
+below the cap) keeps that many of the machine slots free for babysit repairs, so a red or
+conflicting PR is not starved by long implement runs: a new planning or implementation
+launch is skipped with `capacity reserved for repairs` unless it leaves the reserve free,
+while a repair still needs only one free slot under the cap. Running repairs count toward the
+cap, and the reserve never stops a worker that is already running. `cenci dispatch status`
+and `cenci autonomy status` then print `, <K> reserved for repairs` after the slot count. A
+worker whose run is over for now, an `In Review` PR
 handed to babysit or an `Input Needed` stop, leaves its window open at its prompt until a
 human closes it, or window cleanup closes it once the ticket is finished; its slot is freed
 on the next dispatch pass, and a window you later type into counts as a running worker

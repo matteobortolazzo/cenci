@@ -59,6 +59,9 @@ const (
 	ReasonRepoCap        = "repo concurrency cap reached"
 	ReasonWorkerReserved = "worker already reserved"
 	ReasonBranchWriter   = "branch writer active"
+	// ReasonRepairReserve refuses a dispatch kind that would take a slot
+	// Limits.RepairReserve keeps free for babysit repairs (#1714).
+	ReasonRepairReserve = "capacity reserved for repairs"
 )
 
 const (
@@ -869,9 +872,13 @@ func newHolderID() (string, error) {
 // reserved`, or a babysit supervisor adopting its own dead launcher's entry);
 // (c) the branch-writer check (`branch writer active`: the same repo and branch
 // held by the other family, dispatch against babysit); (d) the repo cap; (e) the
-// machine cap. A dispatch launch needs more free slots than live wait records,
-// a repair needs one. An error means nothing was admitted: the ledger is
-// unreadable (never reset), the lock timed out, or the request is invalid.
+// machine cap; (f) the repair reserve (`capacity reserved for repairs`, #1714:
+// a dispatch kind only, after the machine cap so a full host keeps `concurrency
+// cap reached`). A dispatch launch needs more free slots than live wait records,
+// plus Limits.RepairReserve kept free; a repair needs one. The reserve never
+// releases a running worker: it only refuses new dispatch kinds. An error means
+// nothing was admitted: the ledger is unreadable (never reset), the lock timed
+// out, or the request is invalid.
 func (l *Ledger) Admit(req Request) (Decision, error) {
 	if err := req.validate(); err != nil {
 		return Decision{}, err
@@ -943,6 +950,9 @@ func (l *Ledger) evaluate(st *ledgerState, req Request, launcher int, start stri
 	}
 	if req.Limits.Machine-usage.Machine < need {
 		return refuse(ReasonMachineCap), false, nil
+	}
+	if !req.Kind.Repair() && req.Limits.RepairReserve > 0 && req.Limits.Machine-req.Limits.RepairReserve-usage.Machine < need {
+		return refuse(ReasonRepairReserve), false, nil
 	}
 
 	if len(st.Entries) >= maxEntries {

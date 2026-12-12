@@ -247,3 +247,185 @@ func TestStricterRepoCapAboveTheEffectiveMachineCapIsClamped(t *testing.T) {
 		t.Fatalf("EffectiveRepoCap(o/a) = %d, %v; want the effective machine cap 2", c, ok)
 	}
 }
+
+// ---- dispatch.repairReserve (#1714) ----------------------------------------
+
+const (
+	reserveKey = "dispatch.repairReserve"
+	capKey     = "dispatch.concurrencyCap"
+)
+
+func TestLoadLimitsRepairReserveDefaultsToZero(t *testing.T) {
+	for name, content := range map[string]string{
+		"empty object":           `{}`,
+		"no dispatch block":      `{"automerge":{"enabled":true}}`,
+		"null dispatch":          `{"dispatch":null}`,
+		"dispatch without a key": `{"dispatch":{"concurrencyCap":5}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := LoadLimits(writeConfig(t, content))
+			if err != nil {
+				t.Fatalf("LoadLimits: %v", err)
+			}
+			if got.RepairReserve != 0 {
+				t.Fatalf("RepairReserve = %d, want the default 0", got.RepairReserve)
+			}
+		})
+	}
+	got, err := LoadLimits(filepath.Join(t.TempDir(), "missing.json"))
+	if err != nil || got.RepairReserve != 0 {
+		t.Fatalf("LoadLimits(absent file) = %+v, %v; want reserve 0 and no error", got, err)
+	}
+}
+
+func TestLoadLimitsReadsTheRepairReserve(t *testing.T) {
+	for name, tc := range map[string]struct {
+		content          string
+		machine, reserve int
+	}{
+		"below an explicit cap":    {`{"dispatch":{"concurrencyCap":5,"repairReserve":2}}`, 5, 2},
+		"one below the cap":        {`{"dispatch":{"concurrencyCap":3,"repairReserve":2}}`, 3, 2},
+		"against the default cap":  {`{"dispatch":{"repairReserve":1}}`, DefaultMachineCap, 1},
+		"explicit zero":            {`{"dispatch":{"concurrencyCap":3,"repairReserve":0}}`, 3, 0},
+		"next to a repo cap":       {`{"dispatch":{"concurrencyCap":4,"repairReserve":1,"repos":[{"repo":"o/a","concurrencyCap":2}]}}`, 4, 1},
+		"the pause with a zero":    {`{"dispatch":{"concurrencyCap":0,"repairReserve":0}}`, 0, 0},
+		"a negative cap pause too": {`{"dispatch":{"concurrencyCap":-2,"repairReserve":0}}`, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := LoadLimits(writeConfig(t, tc.content))
+			if err != nil {
+				t.Fatalf("LoadLimits: %v", err)
+			}
+			if got.Machine != tc.machine || got.RepairReserve != tc.reserve {
+				t.Fatalf("LoadLimits = machine %d, reserve %d; want machine %d, reserve %d", got.Machine, got.RepairReserve, tc.machine, tc.reserve)
+			}
+		})
+	}
+}
+
+func TestLoadLimitsInvalidRepairReserveNamesTheKeyAndLeaksNoPath(t *testing.T) {
+	for name, value := range map[string]string{
+		"null":       `null`,
+		"negative":   `-1`,
+		"fractional": `1.5`,
+		"string":     `"1"`,
+		"boolean":    `true`,
+		"array":      `[1]`,
+		"object":     `{}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, `{"dispatch":{"concurrencyCap":5,"repairReserve":`+value+`}}`)
+			got, err := LoadLimits(path)
+			if err == nil {
+				t.Fatalf("LoadLimits = %+v, nil; want an error", got)
+			}
+			if !strings.Contains(err.Error(), reserveKey) {
+				t.Errorf("error %q does not name %s", err, reserveKey)
+			}
+			if strings.Contains(err.Error(), path) {
+				t.Errorf("error %q leaks the config path", err)
+			}
+		})
+	}
+}
+
+func TestLoadLimitsReserveAtOrAboveTheCapNamesBothKeys(t *testing.T) {
+	for name, content := range map[string]string{
+		"equal to the cap":                `{"dispatch":{"concurrencyCap":3,"repairReserve":3}}`,
+		"above the cap":                   `{"dispatch":{"concurrencyCap":3,"repairReserve":4}}`,
+		"equal to a cap of one":           `{"dispatch":{"concurrencyCap":1,"repairReserve":1}}`,
+		"equal to the default cap":        `{"dispatch":{"repairReserve":3}}`,
+		"above the default cap":           `{"dispatch":{"repairReserve":9}}`,
+		"a paused cap with a reserve":     `{"dispatch":{"concurrencyCap":0,"repairReserve":1}}`,
+		"a negative cap with a reserve":   `{"dispatch":{"concurrencyCap":-2,"repairReserve":1}}`,
+		"a reserve above a repo-capped 4": `{"dispatch":{"concurrencyCap":4,"repairReserve":5,"repos":[{"repo":"o/a","concurrencyCap":1}]}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := writeConfig(t, content)
+			got, err := LoadLimits(path)
+			if err == nil {
+				t.Fatalf("LoadLimits = %+v, nil; want an error", got)
+			}
+			for _, key := range []string{reserveKey, capKey} {
+				if !strings.Contains(err.Error(), key) {
+					t.Errorf("error %q does not name %s", err, key)
+				}
+			}
+			if strings.Contains(err.Error(), path) {
+				t.Errorf("error %q leaks the config path", err)
+			}
+		})
+	}
+}
+
+func TestParseRepairReserve(t *testing.T) {
+	valid := []struct {
+		raw     string
+		machine int
+		want    int
+	}{
+		{"0", 3, 0},
+		{"1", 3, 1},
+		{"2", 3, 2},
+		{"0", 0, 0},
+		{"0", -2, 0},
+		{"4", 5, 4},
+	}
+	for _, tc := range valid {
+		got, err := ParseRepairReserve(json.RawMessage(tc.raw), tc.machine)
+		if err != nil || got != tc.want {
+			t.Errorf("ParseRepairReserve(%s, cap %d) = %d, %v; want %d", tc.raw, tc.machine, got, err, tc.want)
+		}
+	}
+	for _, machine := range []int{0, 1, 3, -2} {
+		if got, err := ParseRepairReserve(nil, machine); err != nil || got != 0 {
+			t.Errorf("ParseRepairReserve(absent, cap %d) = %d, %v; want 0, nil", machine, got, err)
+		}
+	}
+	for _, raw := range []string{"null", "-1", `"2"`, "1.5", "true", "[1]", "{}"} {
+		got, err := ParseRepairReserve(json.RawMessage(raw), 5)
+		if err == nil {
+			t.Errorf("ParseRepairReserve(%s) = %d, nil; want an error", raw, got)
+			continue
+		}
+		if !strings.Contains(err.Error(), reserveKey) {
+			t.Errorf("ParseRepairReserve(%s) error %q does not name %s", raw, err, reserveKey)
+		}
+	}
+	for _, tc := range []struct {
+		raw     string
+		machine int
+	}{{"3", 3}, {"4", 3}, {"1", 1}, {"1", 0}, {"1", -2}} {
+		got, err := ParseRepairReserve(json.RawMessage(tc.raw), tc.machine)
+		if err == nil {
+			t.Errorf("ParseRepairReserve(%s, cap %d) = %d, nil; want an error", tc.raw, tc.machine, got)
+			continue
+		}
+		for _, key := range []string{reserveKey, capKey} {
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("ParseRepairReserve(%s, cap %d) error %q does not name %s", tc.raw, tc.machine, err, key)
+			}
+		}
+	}
+}
+
+// Stricter keeps the larger of the two reserves, the stricter direction for
+// dispatch kinds, in both argument orders (P39 at the unit level).
+func TestStricterTakesTheLargerRepairReserveInBothDirections(t *testing.T) {
+	for _, tc := range []struct{ a, b, want int }{{0, 1, 1}, {1, 0, 1}, {1, 2, 2}, {2, 1, 2}, {2, 2, 2}, {0, 0, 0}} {
+		got := Stricter(Limits{Machine: 5, RepairReserve: tc.a}, Limits{Machine: 5, RepairReserve: tc.b}).RepairReserve
+		if got != tc.want {
+			t.Errorf("Stricter(reserve %d, reserve %d) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestStricterTakesTheLowerCapAndTheLargerReserveTogetherWithoutValidating(t *testing.T) {
+	// Two valid files can combine to a reserve at or above the cap: Stricter
+	// validates nothing, so the combination admits no dispatch kind while a repair
+	// still has the free slots the cap leaves.
+	got := Stricter(Limits{Machine: 2, RepairReserve: 0}, Limits{Machine: 5, RepairReserve: 3})
+	if got.Machine != 2 || got.RepairReserve != 3 {
+		t.Fatalf("Stricter = machine %d, reserve %d; want machine 2, reserve 3", got.Machine, got.RepairReserve)
+	}
+}

@@ -168,7 +168,16 @@ func (e *autonomyE2E) configure(entryJSON string, fleet bool) {
 // configureTop is configure plus top, raw top-level members with a leading comma.
 func (e *autonomyE2E) configureTop(entryJSON string, fleet bool, top string) {
 	e.t.Helper()
-	e.write(e.config, fmt.Sprintf(`{"sandbox":false,"automerge":{"enabled":%t},"dispatch":{"daemonInterval":"5m","loopEnabled":true,"planRefined":true,"repos":[%s]}%s}`, fleet, entryJSON, top), 0600)
+	e.configureMembers(entryJSON, fleet, "", top)
+}
+
+// configureMembers is the shared core of configureTop and #1714's reserve cases:
+// dispatchMembers is raw dispatch-block members with a leading comma (for example
+// `,"concurrencyCap":3,"repairReserve":1`), added next to the enrolled repo, and
+// top is raw top-level members with a leading comma.
+func (e *autonomyE2E) configureMembers(entryJSON string, fleet bool, dispatchMembers, top string) {
+	e.t.Helper()
+	e.write(e.config, fmt.Sprintf(`{"sandbox":false,"automerge":{"enabled":%t},"dispatch":{"daemonInterval":"5m","loopEnabled":true,"planRefined":true%s,"repos":[%s]}%s}`, fleet, dispatchMembers, entryJSON, top), 0600)
 }
 
 // writePolicy writes the working-tree `.cenci/config.json` without committing it.
@@ -407,6 +416,44 @@ func TestAutonomyStatusReadyEligibleOutput(t *testing.T) {
 			t.Errorf("no mode source line in\n%s", text)
 		}
 	})
+}
+
+// (#1714, P23) `cenci autonomy status` adds `, <K> reserved for repairs` to the
+// capacity detail when dispatch.repairReserve is above 0, in the one check format
+// every line shares, and prints today's text at 0. The text line and the JSON
+// check agree.
+func TestAutonomyStatusCapacityLineShowsTheRepairReserve(t *testing.T) {
+	const source = "worker admission ledger / daemon"
+	for _, tc := range []struct {
+		name, members, repoExtra, wantDetail string
+	}{
+		{"reserve 1 of the default cap", `,"concurrencyCap":3,"repairReserve":1`, "", "0/3 slots, 1 reserved for repairs"},
+		{"reserve 2 of a cap of 4", `,"concurrencyCap":4,"repairReserve":2`, "", "0/4 slots, 2 reserved for repairs"},
+		{"reserve against the default cap", `,"repairReserve":1`, "", "0/3 slots, 1 reserved for repairs"},
+		{"a repo cap still shows the reserve that binds its launches", `,"concurrencyCap":3,"repairReserve":1`, `,"concurrencyCap":1`, "0/1 slots, 1 reserved for repairs"},
+		{"reserve 0 is today's text", `,"concurrencyCap":3,"repairReserve":0`, "", "0/3 slots"},
+		{"no reserve key is today's text", `,"concurrencyCap":3`, "", "0/3 slots"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAutonomyE2E(t)
+			e.readyEligible()
+			e.configureMembers(e.entry("eligible-automerge", "claude", tc.repoExtra), true, tc.members, "")
+			text, textCode := e.status(false)
+			r, jsonCode := e.report()
+			if textCode != 0 || jsonCode != 0 || r.Mode != "eligible-automerge" {
+				t.Fatalf("fixture is not ready: text exit %d, json exit %d, mode %q\n%s", textCode, jsonCode, r.Mode, text)
+			}
+
+			want := fmt.Sprintf("capacity: configured (%s) [%s]", tc.wantDetail, source)
+			if lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n"); !containsLine(lines, want) {
+				t.Errorf("no line %q in\n%s", want, text)
+			}
+			state, detail, ok := r.check("capacity")
+			if !ok || state != "configured" || detail != tc.wantDetail {
+				t.Errorf("capacity check = %q, %q, %v; want configured with detail %q", state, detail, ok, tc.wantDetail)
+			}
+		})
+	}
 }
 
 func containsLine(lines []string, want string) bool {

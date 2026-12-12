@@ -138,7 +138,7 @@ func limitsOfConfig(cfg Config) (capacity.Limits, error) {
 	if cfg.Path != "" {
 		return capacity.LoadLimits(cfg.Path)
 	}
-	limits := capacity.Limits{Machine: cfg.ConcurrencyCap, Repos: map[string]int{}}
+	limits := capacity.Limits{Machine: cfg.ConcurrencyCap, RepairReserve: cfg.RepairReserve, Repos: map[string]int{}}
 	for _, rc := range cfg.Repos {
 		if rc.ConcurrencyCap != nil {
 			limits.Repos[strings.ToLower(rc.Repo)] = *rc.ConcurrencyCap

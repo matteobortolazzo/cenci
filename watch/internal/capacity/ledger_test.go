@@ -489,6 +489,174 @@ func TestLoweringTheCapNeverReleasesAnythingAndBlocksAdmission(t *testing.T) {
 	e.mustAdmit(e.req(KindImplement, "o/a", 4))
 }
 
+// ---- repair reserve (#1714) -------------------------------------------------
+
+// reserveReq is req with Limits.RepairReserve set to reserve.
+func (e *testEnv) reserveReq(kind Kind, repo string, ticket, reserve int) Request {
+	req := e.req(kind, repo, ticket)
+	req.Limits.RepairReserve = reserve
+	return req
+}
+
+// P25: cap 3, reserve 1, two running implement entries: a third dispatch launch
+// is refused with the reserve's own reason and a ci-repair is admitted.
+func TestRepairReserveRefusesADispatchLaunchAndAdmitsACIRepair(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 3
+	e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 1))
+	e.mustAdmit(e.reserveReq(KindImplement, "o/b", 2, 1))
+
+	e.mustRefuse(e.reserveReq(KindImplement, "o/c", 3, 1), "capacity reserved for repairs")
+	if got := e.held(); len(got) != 2 {
+		t.Fatalf("entries = %d, want 2: a refusal must not write an entry", len(got))
+	}
+	e.mustAdmit(e.reserveReq(KindCIRepair, "o/c", 4, 1))
+	// The reserve is not a second helping: once the repair holds the last slot the
+	// machine itself is full, and the reason says so.
+	e.mustRefuse(e.reserveReq(KindMergeRepair, "o/d", 5, 1), ReasonMachineCap)
+}
+
+// P19: all four dispatch kinds are refused and all three repair kinds admitted
+// once the machine has exactly the reserved slot left.
+func TestRepairReserveRefusesEveryDispatchKindAndAdmitsEveryRepairKind(t *testing.T) {
+	for _, kind := range []Kind{KindImplement, KindPlan, KindReplan, KindResume} {
+		t.Run("refuses "+string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			e.machine = 3
+			e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 1))
+			e.mustAdmit(e.reserveReq(KindPlan, "o/b", 2, 1))
+			e.mustRefuse(e.reserveReq(kind, "o/c", 3, 1), ReasonRepairReserve)
+		})
+	}
+	for _, kind := range []Kind{KindCIRepair, KindMergeRepair, KindBabysitReview} {
+		t.Run("admits "+string(kind), func(t *testing.T) {
+			e := newEnv(t)
+			e.machine = 3
+			e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 1))
+			e.mustAdmit(e.reserveReq(KindPlan, "o/b", 2, 1))
+			e.mustAdmit(e.reserveReq(kind, "o/c", 3, 1))
+		})
+	}
+}
+
+// The same ledger without a reserve admits the third dispatch launch, so the
+// refusal above is the reserve's doing and nothing else's.
+func TestRepairReserveZeroAdmitsTheLastSlotToADispatchLaunch(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 3
+	e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 0))
+	e.mustAdmit(e.reserveReq(KindImplement, "o/b", 2, 0))
+	e.mustAdmit(e.reserveReq(KindImplement, "o/c", 3, 0))
+}
+
+// P40: running repairs count toward machine usage, so with cap 3, reserve 1, one
+// ci-repair and one implement running, a dispatch launch is refused.
+func TestRepairReserveCountsARunningRepairTowardUsage(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 3
+	e.mustAdmit(e.reserveReq(KindCIRepair, "o/a", 1, 1))
+	e.mustAdmit(e.reserveReq(KindImplement, "o/b", 2, 1))
+	e.mustRefuse(e.reserveReq(KindImplement, "o/c", 3, 1), ReasonRepairReserve)
+	e.mustRefuse(e.reserveReq(KindResume, "o/d", 4, 1), ReasonRepairReserve)
+}
+
+// P21: the repo cap is evaluated before the reserve and keeps its own reason,
+// both for a dispatch kind and for a repair, while another repo still meets the
+// reserve.
+func TestRepairReserveIsCheckedAfterTheRepoCap(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 3
+	e.repoCaps["o/a"] = 1
+	e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 2)) // usage 0: the one dispatch slot
+	// Both the repo cap and the reserve would refuse these; the repo cap speaks first.
+	e.mustRefuse(e.reserveReq(KindImplement, "o/a", 2, 2), ReasonRepoCap)
+	e.mustRefuse(e.reserveReq(KindCIRepair, "o/a", 3, 2), ReasonRepoCap)
+	// Another repo has no repo cap: only the reserve refuses it.
+	e.mustRefuse(e.reserveReq(KindImplement, "o/b", 4, 2), ReasonRepairReserve)
+	e.mustAdmit(e.reserveReq(KindCIRepair, "o/b", 5, 2))
+}
+
+// P22: the live wait records still raise a dispatch launch's need when a reserve
+// is set. Cap 4, reserve 1, two entries, one live wait: need 2 against 4-1-2 = 1.
+func TestRepairReserveStillCountsLiveWaitsInADispatchLaunchsNeed(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 4
+	e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 1))
+	e.mustAdmit(e.reserveReq(KindImplement, "o/b", 2, 1))
+	e.wait(KindCIRepair, "o/z", 90, "concurrency cap reached")
+
+	e.mustRefuse(e.reserveReq(KindImplement, "o/c", 3, 1), ReasonRepairReserve)
+	// The waiting repair takes its slot.
+	e.mustAdmit(e.reserveReq(KindCIRepair, "o/z", 90, 1))
+}
+
+// The contrast for the wait case: with reserve 0 the identical ledger admits the
+// dispatch launch (4-2 = 2 free slots against a need of 2), which is the
+// existing wait priority and not the reserve's.
+func TestRepairReserveZeroKeepsTheWaitPriorityRuleUnchanged(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 4
+	e.mustAdmit(e.reserveReq(KindImplement, "o/a", 1, 0))
+	e.mustAdmit(e.reserveReq(KindImplement, "o/b", 2, 0))
+	e.wait(KindCIRepair, "o/z", 90, "concurrency cap reached")
+	e.mustAdmit(e.reserveReq(KindImplement, "o/c", 3, 0))
+	e.mustRefuse(e.reserveReq(KindImplement, "o/d", 4, 0), ReasonMachineCap)
+}
+
+// A full machine keeps today's reason whatever the reserve, for a dispatch kind
+// and for a repair.
+func TestRepairReserveLeavesAFullMachineWithTheMachineCapReason(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 3
+	for i := 1; i <= 3; i++ {
+		e.mustAdmit(e.reserveReq(KindImplement, "o/a", i, 0))
+	}
+	e.mustRefuse(e.reserveReq(KindImplement, "o/b", 4, 1), ReasonMachineCap)
+	e.mustRefuse(e.reserveReq(KindCIRepair, "o/b", 5, 1), ReasonMachineCap)
+}
+
+func TestRepairReserveLeavesAnObservedFullMachineWithTheMachineCapReason(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 3
+	req := e.reserveReq(KindImplement, "o/a", 1, 1)
+	req.Obs = Observation{
+		Sessions: []Session{{Socket: testSocket, Window: "scratch", Running: true}},
+		Orphans:  2,
+	}
+	e.mustRefuse(req, ReasonMachineCap)
+
+	// One observed session short of full: only the reserve refuses a dispatch kind.
+	req.Obs = Observation{Orphans: 2}
+	e.mustRefuse(req, ReasonRepairReserve)
+	repair := e.reserveReq(KindCIRepair, "o/a", 2, 1)
+	repair.Obs = Observation{Orphans: 2}
+	e.mustAdmit(repair)
+}
+
+// P44: raising the reserve while workers are live never preempts them. A dispatch
+// launch is refused with the reserve's reason, a repair still gets the free
+// slot, and every entry stays held.
+func TestRepairReserveRaisedWhileWorkersAreLiveReleasesNothing(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 4
+	for i := 1; i <= 3; i++ {
+		e.confirm(e.mustAdmit(e.reserveReq(KindImplement, "o/a", i, 0)))
+	}
+	before := e.held()
+
+	e.mustRefuse(e.reserveReq(KindImplement, "o/b", 4, 2), ReasonRepairReserve)
+	after := e.held()
+	if len(after) != len(before) || len(after) != 3 {
+		t.Fatalf("entries = %d, want the 3 live workers untouched", len(after))
+	}
+	for i := range before {
+		if after[i].HolderID != before[i].HolderID || after[i].State != StateConfirmed {
+			t.Errorf("entry %d = %+v, want %+v untouched and still confirmed", i, after[i], before[i])
+		}
+	}
+	e.mustAdmit(e.reserveReq(KindCIRepair, "o/b", 5, 2))
+}
+
 // ---- exclusivity -----------------------------------------------------------
 
 func TestSecondAdmissionOfTheSameTicketIsRefusedAsAlreadyReserved(t *testing.T) {

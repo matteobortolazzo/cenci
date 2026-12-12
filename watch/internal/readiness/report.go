@@ -317,7 +317,13 @@ func (r *Report) capacityStatus(cfg dispatch.Config, summary bool) {
 			break
 		}
 	}
-	r.check("capacity", "configured", "worker admission ledger / daemon", fmt.Sprintf("%d/%d slots", used, limit), false, false)
+	detail := fmt.Sprintf("%d/%d slots", used, limit)
+	if st.Reserved > 0 {
+		// The reserve binds every dispatch launch, a repo-capped repo's included
+		// (#1714), so the suffix does not depend on which cap the detail shows.
+		detail += fmt.Sprintf(", %d reserved for repairs", st.Reserved)
+	}
+	r.check("capacity", "configured", "worker admission ledger / daemon", detail, false, false)
 	if limit == 0 {
 		r.check("worker admission", "configured", "shared branch-writer ledger", "capacity is zero", true, false)
 	} else {
