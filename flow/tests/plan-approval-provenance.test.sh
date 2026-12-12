@@ -176,6 +176,10 @@ assert_banner_then_marker() {
   [[ "${verdict}" == "ok" ]] || fail "${label}: banner [${banner}] is not followed by the marker [${marker}] on its own line"
 }
 
+# The held persist call with its reason (#1695): a held plan records why it was
+# held, so the fence line is no longer the bare `--authorization held`.
+HELD_FENCE_LINE='cenci pipeline plan <id> --authorization held --hold-reason <code> [...] [--hold-match '"'"'<code>:<pattern>=<location>'"'"' ...]'
+
 # =====================================================================
 # phase-1-plan.md — the front-matter key and its value table.
 # =====================================================================
@@ -324,8 +328,8 @@ if [[ -n "${PHASE1_CONTENT:-}" ]]; then
       "Resume From Draft must record lean-decided when the plan carries a decision"
   fi
   if [[ -n "${PERSIST_SECTION:-}" ]]; then
-    assert_has_fence_line "${PERSIST_SECTION}" 'cenci pipeline plan <id> --authorization held' \
-      "Persist the Plan (the ## New Plan path) must record the held authorization kind"
+    assert_has_fence_line "${PERSIST_SECTION}" "${HELD_FENCE_LINE}" \
+      "Persist the Plan (the ## New Plan path) must record the held authorization kind with its --hold-reason (#1695)"
     assert_contains_ws "${PERSIST_SECTION}" 'never `human`' \
       "Persist the Plan must say the ## New Plan path never records human"
   fi
@@ -472,7 +476,131 @@ assert_file_contains "${IMPLEMENT_CODEX}" "These resolutions do not post GitHub 
 for retired_kind in lean trivial lean-resumed lean-decided human; do
   assert_file_lacks "${IMPLEMENT_CODEX}" "--authorization ${retired_kind}" "codex.md must pass no --authorization ${retired_kind} (no lean approval path, #1464)"
 done
-assert_file_contains "${IMPLEMENT_CODEX}" '`cenci pipeline plan <id> --authorization held`' "codex.md new-plan apply must record the held authorization (#1464)"
+assert_file_contains "${IMPLEMENT_CODEX}" '`cenci pipeline plan <id> --authorization held --hold-reason interactive`' "codex.md new-plan apply must record the held authorization with --hold-reason interactive (#1464, #1695)"
+
+# =====================================================================
+# #1695 -- every held persist names its reason (`--hold-reason`), the plan's
+# front matter carries `holdReason`, and the plan comment carries a
+# `Held for review:` line. A held plan with no recorded reason is the field
+# problem this ticket closes (11 of 29 holds could not be triaged), so the
+# invariant is structural: every `--authorization held` fence line or code span
+# in the skill text carries the flag, and a mutated copy proves the scan fires.
+# =====================================================================
+
+# held_without_reason <content> <token> -- pure: the 1-based number of every line
+# holding an `--authorization held` occurrence whose remainder (to the end of the
+# enclosing code span, or the line when it is a fence line) lacks <token>.
+held_without_reason() {
+  awk -v tok="$2" '
+    {
+      rest = $0
+      while ((i = index(rest, "--authorization held")) > 0) {
+        tail = substr(rest, i + length("--authorization held"))
+        j = index(tail, "`")
+        span = (j > 0) ? substr(tail, 1, j - 1) : tail
+        if (index(span, tok) == 0) { print NR; break }
+        rest = tail
+      }
+    }
+  ' <<<"$1"
+}
+
+# held_occurrences <content> -- occurrence count of `--authorization held` (never
+# grep -c, which counts lines; docs/shell-scripting-gotchas.md rule 3(4)).
+held_occurrences() {
+  grep -oF -- '--authorization held' <<<"$1" | wc -l | tr -d '[:space:]'
+}
+
+# assert_held_names_reason <content> <token> <min-occurrences> <label> -- every
+# occurrence carries <token>, and at least <min> occurrences exist so the check
+# cannot pass vacuously.
+assert_held_names_reason() {
+  local content="$1" tok="$2" min="$3" label="$4" offenders count
+  [[ -n "${content}" ]] || { fail "${label}: empty content"; return; }
+  count="$(held_occurrences "${content}")"
+  [[ "${count}" -ge "${min}" ]] || fail "${label}: expected at least ${min} '--authorization held' occurrence(s), found ${count} (the invariant would be vacuous)"
+  offenders="$(held_without_reason "${content}" "${tok}")"
+  [[ -z "${offenders}" ]] || fail "${label}: '--authorization held' without '${tok}' on line(s): ${offenders//$'\n'/, }"
+}
+
+# assert_held_scan_fires <content> <token> <mutated-content> <label> -- the scan
+# must report the mutated copy and must not report the real one.
+assert_held_scan_fires() {
+  local real="$1" tok="$2" mutated="$3" label="$4"
+  [[ "${mutated}" != "${real}" ]] || { fail "${label}: the mutation did not change the content (self-test bug)"; return; }
+  [[ -n "$(held_without_reason "${mutated}" "${tok}")" ]] || fail "${label}: a held call without ${tok} was not reported -- the invariant is vacuous"
+}
+
+if [[ -n "${PHASE1_CONTENT:-}" ]]; then
+  assert_held_names_reason "${PHASE1_CONTENT}" '--hold-reason' 3 "phase-1-plan.md (#1695)"
+
+  # Self-test: bare held fence line; a bare code span appended; every reason flag
+  # stripped; a code span that closes before its reason.
+  assert_held_scan_fires "${PHASE1_CONTENT}" '--hold-reason' \
+    "${PHASE1_CONTENT/"${HELD_FENCE_LINE}"/cenci pipeline plan <id> --authorization held}" \
+    "phase-1-plan.md self-test (the held fence line made bare)"
+  assert_held_scan_fires "${PHASE1_CONTENT}" '--hold-reason' \
+    "${PHASE1_CONTENT}"$'\n''Record it with `cenci pipeline plan <id> --authorization held` then stop.' \
+    "phase-1-plan.md self-test (a bare held code span appended)"
+  assert_held_scan_fires "${PHASE1_CONTENT}" '--hold-reason' \
+    "${PHASE1_CONTENT//" --hold-reason"/}" \
+    "phase-1-plan.md self-test (every --hold-reason stripped)"
+  assert_held_scan_fires "${PHASE1_CONTENT}" '--hold-reason' \
+    "${PHASE1_CONTENT}"$'\n''Use `--authorization held` and `--hold-reason <code>` together.' \
+    "phase-1-plan.md self-test (a code span closing before its reason)"
+
+  # The front matter template and the comment banner carry the reason.
+  if [[ -n "${PERSIST_SECTION:-}" ]]; then
+    assert_contains_ws "${PERSIST_SECTION}" 'holdReason: <code>[,<code>...]' \
+      "phase-1-plan.md (## Persist the Plan) front-matter template must carry the holdReason key (#1695)"
+    assert_contains_ws "${PERSIST_SECTION}" 'retry it once with every `--hold-reason` and `--hold-match` flag removed' \
+      "phase-1-plan.md (## Persist the Plan) must retry a refused reasoned held call once plain (exit 2, #1695)"
+    assert_contains_ws "${PERSIST_SECTION}" '> Held for review: <condition>[; <condition>...]' \
+      "phase-1-plan.md (## Persist the Plan) must document the Held for review: banner line (#1695)"
+    # The `Held for review:` line sits directly under the banner, inside the
+    # blockquote, and the marker stays on its own non-blockquoted line after it.
+    HELD_BANNER_VERDICT="$(awk '
+      { t = $0; sub(/^[ \t]+/, "", t); sub(/[ \t]+$/, "", t) }
+      seen && t == "" { next }
+      seen { if (t == "<!-- cenci-plan-comment -->") ok = 1; seen = 0 }
+      index(t, "> Held for review: ") == 1 { seen = 1; sub(/^> Held for review: /, "", t); if (t ~ /^[^ ]/) found = 1 }
+      END { print (ok && found) ? "ok" : "missing" }
+    ' <<<"${PERSIST_SECTION}")"
+    [[ "${HELD_BANNER_VERDICT}" == "ok" ]] || \
+      fail "phase-1-plan.md (## Persist the Plan): no '> Held for review:' line is followed by the <!-- cenci-plan-comment --> marker on its own line"
+    assert_contains_ws "${PERSIST_SECTION}" 'never on a plan that is not held' \
+      "phase-1-plan.md (## Persist the Plan) must keep the Held for review: line off every plan that is not held (#1695)"
+  fi
+  if [[ -n "${NEWPLAN_SECTION:-}" ]]; then
+    assert_contains_ws "${NEWPLAN_SECTION}" 'front matter `approval: pending-human` and `holdReason: <code>[,<code>...]`' \
+      "phase-1-plan.md (## New Plan) must name the holdReason front matter beside the held call (#1695)"
+  fi
+fi
+
+# SKILL.md restates the held call with its reason and the pane continuation's
+# backstop exception; both are the summary views of phase-1-plan.md's procedure.
+if [[ -n "${SKILL_MD_CONTENT:-}" ]]; then
+  assert_held_names_reason "${SKILL_MD_CONTENT}" '--hold-reason' 1 "SKILL.md (#1695)"
+  assert_contains_ws "${SKILL_MD_CONTENT}" 'a lean ticket-mode stop question is answered in the pane and the same session finalizes `lean-resumed`/`lean-decided` and continues into Phase 2' \
+    "SKILL.md shape (2) must keep the pane continuation wording"
+  assert_contains_ws "${SKILL_MD_CONTENT}" 'unless a backstop holds it' \
+    "SKILL.md shape (2) pane continuation must say a matching backstop holds the plan (#1695)"
+fi
+
+# Codex passes `--hold-reason interactive` at all three new-plan apply sites: an
+# interactive `/plan` is always a held, human-reviewed plan.
+if require_content CODEX_CONTENT "${IMPLEMENT_CODEX}" "codex.md (#1695)"; then
+  assert_held_names_reason "${CODEX_CONTENT}" '--hold-reason interactive' 3 "codex.md (#1695)"
+  assert_held_scan_fires "${CODEX_CONTENT}" '--hold-reason interactive' \
+    "${CODEX_CONTENT//" --hold-reason interactive"/}" \
+    "codex.md self-test (every --hold-reason interactive stripped)"
+fi
+
+# comment-attribution.md owns the `Held for review:` line under the banner forms.
+assert_file_contains "${ATTRIBUTION_DOC}" '> Held for review: <condition>[; <condition>...]' \
+  "the attribution registry must document the Held for review: line under the plan-comment banner forms (#1695)"
+assert_file_contains "${ATTRIBUTION_DOC}" '`reason unrecorded`' \
+  "the attribution registry must say a hold recorded without a reason reads reason unrecorded (#1695)"
 
 # OpenCode needs no edit for this ticket — `implement`'s exclusion is already
 # recorded next to PORTABLE_SKILLS, and this assertion pins that it stays

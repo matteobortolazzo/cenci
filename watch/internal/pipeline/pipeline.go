@@ -20,11 +20,18 @@ import "time"
 // kind of plan-authorization record bare `plan` persists, bound to the plan
 // file's bytes (authorization.go). Empty leaves the record unchanged; it is
 // rejected on any other stage and together with Approve.
+//
+// HoldReasons and HoldMatches (#1695) are `--hold-reason <code>` and
+// `--hold-match <code>:<pattern>=<location>`, each repeatable: the reason a
+// `--authorization held` record carries. They are refused with any other
+// authorization, on any other stage and together with Approve.
 type Opts struct {
 	Stage         string
 	ID            string
 	Approve       bool
 	Authorization string
+	HoldReasons   []string
+	HoldMatches   []string
 	RepoRoot      string
 	StateDir      string
 }

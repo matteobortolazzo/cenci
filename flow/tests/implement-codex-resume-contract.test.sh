@@ -380,8 +380,8 @@ if [[ -n "${LIFECYCLE:-}" ]]; then
   # #1464: the plan call carries the held authorization on a new-plan apply and
   # no flag on a saved-plan apply; --approve takes no kind and names the release
   # command when an unattended apply is refused. Codex gains no lean path.
-  assert_contains "${LIFECYCLE}" 'a new-plan apply runs `cenci pipeline plan <id> --authorization held`' \
-    "lifecycle step 2 must record the held authorization on a new-plan apply"
+  assert_contains "${LIFECYCLE}" 'a new-plan apply runs `cenci pipeline plan <id> --authorization held --hold-reason interactive`' \
+    "lifecycle step 2 must record the held authorization with --hold-reason interactive on a new-plan apply (#1695)"
   assert_contains "${LIFECYCLE}" 'a saved-plan apply passes no `--authorization` flag' \
     "lifecycle step 2 must pass no authorization flag on a saved-plan apply"
   assert_contains "${LIFECYCLE}" 'takes no `--authorization` kind' \
@@ -562,8 +562,8 @@ if [[ -n "${PERSIST_PARA:-}" ]]; then
     "the apply step must pass the plan path to artifact --plan for both apply kinds"
   assert_contains "${PERSIST_PARA}" 'a new-plan apply uses the file the persist step wrote at `resolved.planPath` and apply never rewrites it' \
     "a new-plan apply must use the persisted plan and never rewrite it"
-  assert_contains "${PERSIST_PARA}" 'run `cenci pipeline plan <id> --authorization held` on a new-plan apply' \
-    "the apply step must run plan --authorization held on a new-plan apply (#1464)"
+  assert_contains "${PERSIST_PARA}" 'run `cenci pipeline plan <id> --authorization held --hold-reason interactive` on a new-plan apply' \
+    "the apply step must run plan --authorization held --hold-reason interactive on a new-plan apply (#1464, #1695)"
   assert_contains "${PERSIST_PARA}" 'a saved-plan apply passes no `--authorization` flag' \
     "the apply step must pass no authorization flag on a saved-plan apply (#1464)"
   assert_contains "${PERSIST_PARA}" 'The three-heading check ran in the persist step, so apply neither writes the plan nor repeats that check.' \

@@ -69,12 +69,12 @@ func TestRunOnce_SplitClientsKeepStaleHumanReviewHold(t *testing.T) {
 	h := newChainHarness(t)
 	h.commitAndPushConfig(chainRepoConfigLean)
 	h.seedPermission("octocat", "admin")
-	chainNewPlanFallback(t, h, 101, "pending-human", chainOpenQuestionsPlanBody)
+	chainNewPlanFallback(t, h, 101, "pending-human", chainOpenQuestionsPlanBody, chainOpenQuestionHold)
 	cfg := chainSplitClients(chainConfig(h))
 	for i := 0; i <= cfg.PlanStalenessTolerance; i++ {
 		commitFile(t, h.origin, fmt.Sprintf("advance-%d.txt", i), "advance main past plan tolerance")
 	}
-	chainHeldPass(t, h, cfg, 101, "plan stale, re-plan blocked: "+reasonAuthorizationHeld)
+	chainHeldPass(t, h, cfg, 101, "plan stale, re-plan blocked: "+chainOpenQuestionHeldReason)
 }
 
 func TestRunOnce_SplitClientsReportUnavailableLauncher(t *testing.T) {

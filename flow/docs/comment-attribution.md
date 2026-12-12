@@ -154,6 +154,35 @@ like every banner in this doc it is public, forgeable text, and no consumer may
 branch on which form it finds. The machine-readable answer is the `approval`
 key in the plan's own front matter.
 
+A plan held for human review (#1695) adds one more **blockquoted** line
+directly under the banner line of whichever form it takes, `lean-decided`
+included, before the blank line and the marker:
+`> Held for review: <condition>[; <condition>...]`. This is the same two-line
+banner shape the pane-mode escalation comment uses below. Each condition is one code of the
+plan's `holdReason` front-matter key (`sensitive-path`, `destructive-signal`,
+`open-question`, `size`, `attended`, `interactive`, `escalated`,
+`inconclusive`), in the order of the `--hold-reason` flags passed to
+`cenci pipeline plan <id> --authorization held`, and a pattern condition
+(`sensitive-path`, `destructive-signal`) lists its matches as
+`<location> [<pattern>]`, the same matches the `--hold-match` flags record in
+the authorization record. The line is written from the same values as the
+front matter, before the `cenci pipeline plan` call, so a hold retried without
+its reason (the CLI refused a reason flag, and the record then reads
+`reason unrecorded`) still names its reason in the comment. It holds only condition
+codes, built-in pattern literals, the literal `security.sensitivePaths`, heading
+literals and repo-relative paths, never a configured glob, file contents or
+raw command output, and it is never on a plan that is not held. Like the
+banner it is blockquoted, so `stripBlockquoteLines` removes it before any
+consumer scans the comment: it is human-facing text, never read by a consumer
+and never a trust signal, and the marker stays on its own non-blockquoted line:
+
+```markdown
+> 🤖 **cenci** — implementation plan posted by `/cenci:implement` (planning).
+> Held for review: sensitive-path (src/auth/session.go [*auth*]); open-question
+
+<!-- cenci-plan-comment -->
+```
+
 ### `planner-escalation` is the one nonce-bearing kind
 
 Every other kind's marker is a fixed literal. `planner-escalation` is the

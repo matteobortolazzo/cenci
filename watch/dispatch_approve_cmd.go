@@ -64,6 +64,12 @@ func dispatchApprove(args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stdout, "#%s is not awaiting human review (%s)\n", id, res.Kind)
 		return 0
 	}
+	// Why the plan was held (#1695), read while the decision is made, so before
+	// the approval line. Only a readable held record that this release replaced
+	// has one; a hold written before #1695 reads "reason unrecorded".
+	if res.HeldReplaced {
+		_, _ = fmt.Fprintf(stdout, "hold reason: %s\n", pipeline.HoldFull(res.HoldReason))
+	}
 	_, _ = fmt.Fprintf(stdout, "approved #%s: %s (sha256 %s)\n", id, res.PlanPath, res.Fingerprint[:approveShortHashLen])
 	if res.ReplacedKind != "" {
 		_, _ = fmt.Fprintf(stdout, "replaced authorization record: %s\n", res.ReplacedKind)

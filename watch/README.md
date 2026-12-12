@@ -1056,7 +1056,7 @@ closed and launches nothing.
 # Print the decision table without spawning anything (a single preview pass)
 cenci dispatch --dry-run
 # owner/name#45 skip: not Planned
-# owner/name#80 skip: awaiting human plan review
+# owner/name#80 skip: awaiting human plan review (sensitive-path: src/auth/session.go [*auth*])
 # owner/name#78 dispatch (claude, 78-add-cache.md, session "work"): dispatch; session not probed (dry-run)
 
 # Run a single pass
@@ -1070,6 +1070,7 @@ cenci dispatch --reconcile
 
 # Release a plan held for human review, after reading it (attended sessions only)
 cenci dispatch approve 80
+# hold reason: sensitive-path (src/auth/session.go [*auth*])
 # approved #80: .plans/80-add-retry.md (sha256 3f9a1c0b7e42)
 ```
 
@@ -1098,9 +1099,12 @@ dispatch into a skip, and the ` skip:`/` dispatch ` substrings stay as they were
 
 A plan saved for human review (Phase 1's `## New Plan` fallback, front matter
 `approval: pending-human`) is recorded as `held` in `.cenci/pipeline/<id>.json` and
-skipped with `awaiting human plan review` on every pass until a human releases it
-(ticket #1464; see [Plan authorization](#plan-authorization) below). Read the plan,
-then release exactly those bytes from an attended session:
+skipped with `awaiting human plan review (<reason>)` on every pass until a human releases
+it (ticket #1464; see [Plan authorization](#plan-authorization) below). The suffix says
+why the plan was held (ticket #1695): the condition codes in stored order, then at most
+three matches as `<location> [<pattern>]` and `+<n> more`, or `(reason unrecorded)` for a
+hold written without one. Read the plan, then release exactly those bytes from an
+attended session:
 
 ```bash
 cenci dispatch approve <id> [--repo PATH]
@@ -1108,7 +1112,10 @@ cenci dispatch approve <id> [--repo PATH]
 
 - On release it exits `0` and prints `approved #<id>: <plan path> (sha256 <first 12 hex>)`,
   plus `replaced authorization record: <kind>` when it replaced a record (`held`, an
-  earlier `human` approval for other bytes, or an unreadable one). It records
+  earlier `human` approval for other bytes, or an unreadable one). When the record it
+  replaced was a readable `held` one, a `hold reason: <full reason>` line comes first: every
+  stored condition and match plus the omitted count, or `hold reason: reason unrecorded`
+  for a legacy hold. Any other replaced record prints no `hold reason:` line. It records
   `authorization.kind: human` (source `cli`) bound to the plan file's SHA-256, and the
   next pass launches the ticket with its `.plans/<file>` argument.
 - A plan that is not held (`lean`, `trivial`, `lean-resumed`, `lean-decided` or an
@@ -1590,7 +1597,7 @@ failing gate is the logged skip reason):
    configured session `session not probed (dry-run)`;
 10.75. **plan authorization** — an ordinary `Planned` dispatch (never a resume,
    planning pickup or re-plan) needs a plan-authorization record that releases these
-   exact plan bytes, else `awaiting human plan review`, `plan changed since approval`,
+   exact plan bytes, else `awaiting human plan review (<reason>)`, `plan changed since approval`,
    `plan authorization unrecorded (legacy plan; run cenci dispatch approve)` or
    `plan authorization unreadable` (see [Plan authorization](#plan-authorization)
    below). It runs regardless of `dispatch.pipelineStageGate` and, sitting ahead of
@@ -1791,11 +1798,24 @@ A `Planned` ticket's plan launches unattended only if a plan-authorization recor
 who released it, for which exact bytes (ticket #1464). The record is the `authorization`
 field of `.cenci/pipeline/<id>.json`: `kind`, `planSha256` (SHA-256 of the plan file's
 exact bytes), `recordedAt` and, for `human` only, `source` (`cli` or `attended-launch`).
+A `held` record may also carry `reason` (ticket #1695): an array of 1 to 8 conditions,
+each `{"code": ..., "matches": [{"pattern": ..., "location": ...}], "omitted": <n>}`.
+`code` is one of `sensitive-path`, `destructive-signal`, `open-question`, `size`,
+`attended`, `interactive`, `escalated` or `inconclusive`; `matches` appears only on the
+two pattern codes (at most 20 stored, with `omitted` counting the rest, set only beside
+exactly 20), and a stored pattern is a built-in sensitive-path literal, the literal
+`security.sensitivePaths` (never a configured glob) or a destructive-signal pattern, each
+at its scanned heading. `reason` is valid on `held` only and optional there: a `held`
+record without it is a hold written before #1695 and reads `reason unrecorded`. A `reason`
+on any other kind, an empty or `null` one, or one that fails the write-time rules
+(unknown or repeated code, a pattern outside `A-Za-z0-9 _.*/-` up to 64 characters, a
+location that is empty, over 256 bytes or holds a control character) makes the whole
+record `unreadable`. The `planSha256` covers the plan bytes alone, never the reason.
 No username or hostname is stored.
 
 | Kind | Written by |
 |------|------------|
-| `held` | `cenci pipeline plan <id> --authorization held`: Phase 1's `## New Plan` fallback (sensitive-path backstop, unresolved Open Questions); front matter `approval: pending-human` (or `lean-decided` when it carries decisions) |
+| `held` | `cenci pipeline plan <id> --authorization held [--hold-reason <code> ...] [--hold-match <code>:<pattern>=<location> ...]`: Phase 1's `## New Plan` fallback (sensitive-path and destructive-signal backstops, unresolved Open Questions, size, an attended or interactive session, an escalation or an inconclusive check); front matter `approval: pending-human` (or `lean-decided` when it carries decisions) |
 | `lean`, `lean-decided`, `trivial`, `lean-resumed` | `cenci pipeline plan <id> --authorization <kind>` on the Lean Approval Path, the Trivial Fast Path and Resume From Draft |
 | `human` | only `cenci dispatch approve <id>` (source `cli`) or an attended `cenci pipeline plan <id> --approve` (source `attended-launch`) |
 
@@ -1803,7 +1823,8 @@ What dispatch does with it:
 
 | Record | Decision |
 |--------|----------|
-| `held` | skip `awaiting human plan review` |
+| `held` | skip `awaiting human plan review (<reason>)`: the codes in stored order, at most three matches as `<location> [<pattern>]`, then `+<n> more`; `(reason unrecorded)` for a legacy hold. The `plan stale, re-plan blocked: ` line carries the same suffix |
+| `held` with a reason that fails validation | skip `plan authorization unreadable`, the reason text never printed |
 | none, below `plan_approved` | skip `plan authorization unrecorded (legacy plan; run cenci dispatch approve)` |
 | none, at or past `plan_approved` | dispatch, noted `legacy approval (unrecorded provenance)` (an in-flight execution) |
 | undecodable, unknown kind, malformed hash, or an unreadable state file | skip `plan authorization unreadable` |
@@ -3666,6 +3687,7 @@ Go tests rather than prompt interpretation:
 cenci pipeline prepare 42            # new -> prepared (confirms the ticket exists via `gh issue view`)
 cenci pipeline plan 42               # prepared -> waiting_for_plan_approval (or waiting_for_input -> waiting_for_plan_approval on resume)
 cenci pipeline plan 42 --authorization held   # the same, recording who may release the plan (ticket #1464)
+cenci pipeline plan 42 --authorization held --hold-reason sensitive-path --hold-match 'sensitive-path:*auth*=src/auth/x.go'   # the same, recording why it is held (ticket #1695)
 cenci pipeline await-input 42        # prepared -> waiting_for_input (unattended planner escalation; ticket #826)
 cenci pipeline plan 42 --approve     # waiting_for_plan_approval -> plan_approved, through the authorization gate
 cenci pipeline execute 42            # plan_approved -> executed (blocked before a plan is approved)
@@ -3718,6 +3740,21 @@ Behavior:
   and warns, naming the replaced kind. Omitting the flag leaves the recorded
   authorization unchanged, which is how a re-record of an existing plan stays
   held or approved. `human` is never accepted here.
+- `plan --authorization held --hold-reason <code> [--hold-match
+  <code>:<pattern>=<location>]` (ticket #1695) records why the plan is held in the
+  `held` record's `reason` (see [Plan authorization](#plan-authorization)). Both flags
+  repeat; `<code>` is one of `sensitive-path`, `destructive-signal`, `open-question`,
+  `size`, `attended`, `interactive`, `escalated`, `inconclusive`, and a repeated code is
+  kept once at its first position. A `--hold-match` is split at the first `:` and then
+  the first `=`, its code must also be given as `--hold-reason` and be `sensitive-path` or
+  `destructive-signal`, and it stores at most 20 matches per condition (the rest are
+  counted in `omitted`). A sensitive-path pattern must be a built-in pattern literal or
+  `security.sensitivePaths` and a destructive-signal location one of the four scanned
+  headings, so a configured glob is never stored; the CLI checks what is stored and never
+  matches a path itself. A re-plan that saves a new `held` record replaces the previous
+  reason, and a bare `--authorization held` records no `reason` field. The no-downgrade
+  rule is unchanged: an unattended autonomous kind over a reasoned `held` record for the
+  same bytes is refused.
 - `plan --approve` is the execution-boundary authorization gate (ticket
   #1464). In an **unattended** session (`CENCI_ATTENDED=0`, see
   [Plan authorization](#plan-authorization)) a transition from
@@ -3775,9 +3812,14 @@ Behavior:
 - Malformed CLI usage (unknown/missing stage, missing or non-numeric `<id>`,
   an unrecognized flag, `--approve` on any stage but `plan`,
   `--authorization` on any stage but `plan`, together with `--approve`, or with
-  a value outside its closed set (including `human`), or a trailing
-  unexpected argument) prints a one-line hint to stderr and exits `2` —
-  no JSON is printed for these.
+  a value outside its closed set (including `human`), `--hold-reason` or
+  `--hold-match` with any authorization other than `held`, with `--approve` or off the
+  `plan` stage, an unknown code, a `--hold-match` whose code is missing from
+  `--hold-reason` or is not a pattern code, a pattern outside `A-Za-z0-9 _.*/-` (1 to 64
+  characters) or off the allowlist, a location that is empty, over 256 bytes or holds a
+  control character, or a trailing unexpected argument) prints a one-line hint to
+  stderr and exits `2` — no JSON is printed for these, the hint never echoes the rejected
+  value, and the state file stays byte-identical.
 
 ### Mechanics verbs (`label`, `worktree`, `worktree-cleanup`, `artifact`, `plan-check`, `reset`, `followup`)
 
