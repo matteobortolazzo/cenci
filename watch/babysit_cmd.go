@@ -181,6 +181,39 @@ func runBabysitReset(args []string) {
 	}
 }
 
+// babysitWakeUsage is the usage line for `cenci babysit wake <pr>`, printed to
+// stderr on a malformed invocation (exit 2).
+const babysitWakeUsage = "cenci babysit wake: usage: cenci babysit wake <pr> [--state-dir <dir>]"
+
+// runBabysitWake implements the host-only `cenci babysit wake <pr>` (#1712): ask
+// the running supervisor for the PR to end its sleep within one marker poll and
+// run a full tick. It writes only the wake marker. A malformed invocation exits
+// 2; every runtime refusal or failure (inside a sandbox, no supervisor, an
+// unreadable state, one that is not running or predates wake, a marker that
+// cannot be written) exits 1.
+func runBabysitWake(args []string) {
+	fs := flag.NewFlagSet("babysit wake", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		fmt.Fprintln(os.Stderr, babysitWakeUsage)
+		os.Exit(2)
+	}
+	pr := args[0]
+	if err := fs.Parse(args[1:]); err != nil || len(fs.Args()) != 0 {
+		fmt.Fprintln(os.Stderr, babysitWakeUsage)
+		os.Exit(2)
+	}
+	if n, err := strconv.Atoi(strings.TrimPrefix(pr, "#")); err != nil || n <= 0 {
+		fmt.Fprintf(os.Stderr, "cenci babysit wake: PR must be a positive integer, got %q\n%s\n", pr, babysitWakeUsage)
+		os.Exit(2)
+	}
+	if err := babysit.Wake(pr, *stateDir); err != nil {
+		fmt.Fprintf(os.Stderr, "cenci babysit wake: %v\n", err)
+		os.Exit(1)
+	}
+}
+
 // babysitResolveUsage is the usage line for `cenci babysit resolve <pr> <key>`,
 // printed to stderr on a malformed invocation (exit 2).
 const babysitResolveUsage = "cenci babysit resolve: usage: cenci babysit resolve <pr> discussion:<id>|comment:<id>|review:<id>|head:<sha> [--state-dir <dir>]"
@@ -255,6 +288,10 @@ func runBabysit(args []string) {
 	}
 	if len(args) > 0 && args[0] == "resolve" {
 		runBabysitResolve(args[1:])
+		return
+	}
+	if len(args) > 0 && args[0] == "wake" {
+		runBabysitWake(args[1:])
 		return
 	}
 

@@ -343,6 +343,22 @@ type State struct {
 	// HoldDetail names the recorded session and socket and the recovery command.
 	HoldDetail string `json:"holdDetail,omitempty"`
 
+	// The wait between ticks (#1712). All three are additive with no
+	// stateSchemaVersion bump: an absent value already means "no sleep scheduled",
+	// "probe off" and "this supervisor predates wake".
+	//
+	// NextCheckAt is when the scheduled full tick runs, recorded before every
+	// sleep (never by --once, which does not sleep). omitzero, because omitempty
+	// never omits a zero time.Time.
+	NextCheckAt time.Time `json:"nextCheckAt,omitzero"`
+	// ProbeIntervalSeconds is babysit.probeInterval in seconds, recorded before
+	// every sleep; 0 (absent) when the probe is off.
+	ProbeIntervalSeconds int64 `json:"probeIntervalSeconds,omitempty"`
+	// WakeSupport is published by the running supervisor after it owns the lock,
+	// like LocalModeSupport: it polls for the `cenci babysit wake` marker. The
+	// arming parent clears it, since its record does not attest to its child.
+	WakeSupport bool `json:"wakeSupport,omitempty"`
+
 	// probe is the tick's one has-session answer for the recorded target (#1711),
 	// never persisted: see recordedTargetProbe.
 	probe *targetProbe
@@ -683,6 +699,7 @@ func Run(o Options) error {
 		s.Repo = repo
 		s.Agent = o.Agent
 		s.LocalModeSupport = false
+		s.WakeSupport = false
 		s.Status = "arming"
 		s.PID = 0
 		if ghErr == nil {
@@ -799,12 +816,23 @@ func Run(o Options) error {
 	s.PR = o.PR
 	s.SchemaVersion = stateSchemaVersion
 	s.LocalModeSupport = true
+	s.WakeSupport = true
 	s.Repo = repo
 	s.Agent = o.Agent
 	s.IntervalSeconds = int64(o.Interval.Seconds())
 	if s.CurrentDelaySeconds == 0 {
 		s.CurrentDelaySeconds = s.IntervalSeconds
 	}
+	// #1712: the host's backoff ceiling and PR probe interval, read once per
+	// supervisor (a changed key takes effect on re-arm), with one log line per
+	// fallback. A check that was scheduled by an earlier supervisor is not this
+	// one's: the first tick runs now, and --once never schedules one.
+	settings, settingsLines := loadHostSettings(o.Interval)
+	for _, line := range settingsLines {
+		fmt.Fprintf(os.Stderr, "babysit: PR #%s: %s\n", o.PR, line)
+	}
+	s.NextCheckAt, s.ProbeIntervalSeconds = time.Time{}, 0
+	waits := &waiter{pr: o.PR, repo: repo, statePath: path, probe: settings.probe}
 	s.PID = os.Getpid()
 	// A restarted supervisor over a CI-paused state stays needs-input until its
 	// first tick, rather than briefly reading as running (#1456). So does one
@@ -845,7 +873,9 @@ func Run(o Options) error {
 		return save(path, s)
 	}
 	for {
-		terminal, delay, err := tickWith(&s, checkpoint)
+		// #1712 P32: a wake marker is served by the tick about to run.
+		consumeWakeMarker(path)
+		terminal, delay, err := tickWithSettings(&s, checkpoint, settings)
 		s.UpdatedAt = time.Now().UTC()
 		if err != nil {
 			held := s.HoldReason != ""
@@ -868,9 +898,11 @@ func Run(o Options) error {
 				if s.CurrentDelaySeconds < 60 {
 					s.CurrentDelaySeconds = 60
 				}
-				if s.CurrentDelaySeconds > 3600 {
-					s.CurrentDelaySeconds = 3600
-				}
+				capDelay(&s, settings.ceiling)
+			}
+			wait := time.Duration(s.CurrentDelaySeconds) * time.Second
+			if !o.Once {
+				recordNextCheck(&s, wait, settings)
 			}
 			if saveErr := save(path, s); saveErr != nil && held {
 				// The hold and the launch-target switch live in this state file: a
@@ -881,12 +913,15 @@ func Run(o Options) error {
 				s.PID = 0
 				return err
 			}
-			sleep(time.Duration(s.CurrentDelaySeconds) * time.Second)
+			waits.waitForNextTick(wait)
 			continue
 		}
 		if terminal {
 			_ = os.Remove(path)
 			return nil
+		}
+		if !o.Once {
+			recordNextCheck(&s, delay, settings)
 		}
 		if err := save(path, s); err != nil {
 			return err
@@ -894,7 +929,16 @@ func Run(o Options) error {
 		if o.Once {
 			return nil
 		}
-		sleep(delay)
+		waits.waitForNextTick(delay)
+	}
+}
+
+// capDelay holds a backed-off delay at the host's ceiling (babysit.maxInterval,
+// #1712; 60m by default), at both backoff sites: Run's failed tick and
+// tickWithSettings' quiet tick.
+func capDelay(s *State, ceiling time.Duration) {
+	if limit := int64(ceiling / time.Second); s.CurrentDelaySeconds > limit {
+		s.CurrentDelaySeconds = limit
 	}
 }
 
@@ -904,10 +948,17 @@ func tick(s *State) (bool, time.Duration, error) {
 	return tickWith(s, nil)
 }
 
-// tickWith is one supervisor tick. checkpoint, when set, persists the state
-// before the branch update's one mutation (#1475): if it fails, no update is
-// made. Run passes a closure over save; tick passes nil.
+// tickWith is tickWithSettings with the fallback host settings (the 60m ceiling,
+// probe off): the callers that run no Run loop (the tests) use it.
 func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
+	return tickWithSettings(s, checkpoint, fallbackSettings)
+}
+
+// tickWithSettings is one supervisor tick. checkpoint, when set, persists the
+// state before the branch update's one mutation (#1475): if it fails, no update
+// is made. Run passes a closure over save; tick passes nil. settings caps the
+// quiet backoff and names what ends the wait in the quiet line (#1712).
+func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) (bool, time.Duration, error) {
 	// The pre-step's has-session answer (#1711) is good for this tick only.
 	defer func() { s.probe = nil }()
 	var pr prView
@@ -1555,10 +1606,13 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 		s.CurrentDelaySeconds = s.IntervalSeconds
 	} else {
 		s.CurrentDelaySeconds *= 2
-		if s.CurrentDelaySeconds > 3600 {
-			s.CurrentDelaySeconds = 3600
+		capDelay(s, settings.ceiling)
+		// #1712 P15: the quiet line says what ends the wait early.
+		if settings.probe > 0 {
+			fmt.Printf("PR #%s quiet — no new actionable work. Next check in ~%dm (backing off); a PR change ends the wait early (probe every %s), or run cenci babysit wake %s.\n", s.PR, s.CurrentDelaySeconds/60, durationText(settings.probe), s.PR)
+		} else {
+			fmt.Printf("PR #%s quiet — no new actionable work. Next check in ~%dm (backing off; probe off) — run cenci babysit wake %s to check now.\n", s.PR, s.CurrentDelaySeconds/60, s.PR)
 		}
-		fmt.Printf("PR #%s quiet — no new actionable work. Next check in ~%dm (backing off).\n", s.PR, s.CurrentDelaySeconds/60)
 	}
 	return false, time.Duration(s.CurrentDelaySeconds) * time.Second, nil
 }

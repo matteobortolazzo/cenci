@@ -16,6 +16,8 @@ package main
 // the name: runBabysit refuses a disabled agent after parsing.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -348,6 +350,102 @@ func TestParseBabysitResetArgs_Invalid(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), tc.want) {
 				t.Errorf("err = %q, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// #1712 P14: `cenci babysit wake <pr>` through a real binary, with a fake gh
+// that only answers `repo view`. A malformed invocation exits 2 with the usage
+// line; every runtime refusal (inside a sandbox, no supervisor, one that is not
+// running) exits 1 and writes no marker.
+func TestBabysitWakeExitCodes(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "cenci")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		t.Fatalf("build binary: %v", err)
+	}
+	sum := sha256.Sum256([]byte("o/r"))
+	stateName := hex.EncodeToString(sum[:6]) + "-42.json"
+
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		noStateDir bool // run without --state-dir, so args stay exactly as listed
+		sandbox    string
+		state      string // "" writes no state file
+		wantCode   int
+		wantErr    string
+	}{
+		{name: "no PR", args: []string{"babysit", "wake"}, noStateDir: true, wantCode: 2, wantErr: babysitWakeUsage},
+		{name: "PR not a number", args: []string{"babysit", "wake", "abc"}, wantCode: 2, wantErr: babysitWakeUsage},
+		{name: "extra argument", args: []string{"babysit", "wake", "42", "extra"}, wantCode: 2, wantErr: babysitWakeUsage},
+		{name: "unknown flag", args: []string{"babysit", "wake", "42", "--bogus"}, wantCode: 2, wantErr: babysitWakeUsage},
+		{
+			name: "inside a sandbox", args: []string{"babysit", "wake", "42"}, sandbox: "1",
+			state:    `{"schemaVersion":2,"pr":"42","repo":"o/r","agent":"claude","pid":1,"status":"running","wakeSupport":true}`,
+			wantCode: 1, wantErr: "cenci babysit wake <pr> is host-only",
+		},
+		{name: "no supervisor", args: []string{"babysit", "wake", "42"}, wantCode: 1, wantErr: "no supervisor found for PR #42"},
+		{
+			name: "not running", args: []string{"babysit", "wake", "#42"},
+			state:    `{"schemaVersion":2,"pr":"42","repo":"o/r","agent":"claude","status":"stopped","wakeSupport":true}`,
+			wantCode: 1, wantErr: "not woken: the supervisor for PR #42 is not running",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			home := filepath.Join(root, "home")
+			stateDir := filepath.Join(root, "state")
+			ghBin := filepath.Join(root, "bin")
+			if err := os.MkdirAll(ghBin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\ncase \"$1\" in repo) echo o/r ;; *) exit 1 ;; esac\n"
+			if err := os.WriteFile(filepath.Join(ghBin, "gh"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			statePath := filepath.Join(stateDir, stateName)
+			if tc.state != "" {
+				if err := os.MkdirAll(stateDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(statePath, []byte(tc.state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			args := tc.args
+			if !tc.noStateDir {
+				args = append(args, "--state-dir", stateDir)
+			}
+			cmd := exec.Command(bin, args...)
+			cmd.Env = []string{
+				"PATH=" + ghBin + string(os.PathListSeparator) + os.Getenv("PATH"),
+				"HOME=" + home,
+				"XDG_CONFIG_HOME=" + home,
+				"XDG_STATE_HOME=" + home,
+				"CENCI_SOCKET_DIR=" + filepath.Join(root, "run"),
+				"CENCI_SANDBOX=" + tc.sandbox,
+			}
+			var stdout, stderr strings.Builder
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+
+			err := cmd.Run()
+
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != tc.wantCode {
+				t.Fatalf("err = %v, want exit code %d; stderr = %q", err, tc.wantCode, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), tc.wantErr) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tc.wantErr)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+			if _, statErr := os.Lstat(statePath + ".wake"); !os.IsNotExist(statErr) {
+				t.Errorf("a refused wake left a marker (lstat err = %v)", statErr)
 			}
 		})
 	}

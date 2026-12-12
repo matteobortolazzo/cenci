@@ -926,6 +926,134 @@ reads, independent of the dispatch loop and without touching tmux; the entry goe
 supervisor leaves the hold. Supervisors are independent throughout: two supervisors of one repo
 with different recorded sockets are counted, held, switched and listed separately.
 
+## Waiting between ticks: ceiling, probe and wake (#1712)
+
+A quiet or failing supervisor doubles its delay up to a ceiling, and a PR that becomes actionable
+during that sleep used to wait it out. Two host keys and one verb change when the next tick
+starts, never what a tick does once it runs: the delay rules, gates and budgets are the tick's own
+(a tick woken early that finds nothing actionable doubles the delay exactly as a scheduled one).
+The code is `internal/babysit/wake.go` (the wait, the probe, the marker, `Wake`) and
+`internal/babysit/hostconfig.go` (the two keys).
+
+**The two keys.** Both live in a top-level `"babysit"` block of the host fleet `config.json`, the
+file `capacity.go` reads for the worker limits (`limitsPath`):
+
+| Key | Default | Minimum | Meaning |
+|-----|---------|---------|---------|
+| `babysit.maxInterval` | `60m` | `1m` | The backoff ceiling. Replaces the hard-coded 3,600 seconds at both backoff sites: `Run`'s failed tick and the quiet tick (`capDelay`). A Go duration string, so `"2h"` lets the delay reach 7,200 seconds and `"30m"` caps it at 1,800 |
+| `babysit.probeInterval` | `2m` | `1m` | How often a sleep asks GitHub whether the PR changed. `"off"` turns the probe off |
+
+`--interval` (`babysitInterval`) stays clamped to 1m-1h; only the ceiling is configurable. A missing
+file, block or key keeps the default. Anything that cannot be used falls back to today's behavior
+(a `60m` ceiling, probe off) and prints one stderr line when the supervisor starts, each prefixed
+`babysit: PR #<n>: `:
+
+- `babysit.maxInterval <value> is not a Go duration of at least 1m; using the 60m default ceiling`
+- `babysit.probeInterval <value> is not "off" or a Go duration of at least 1m; the PR probe is off`
+- `the fleet config could not be read (<reason>); babysit.maxInterval falls back to 60m and babysit.probeInterval to off`
+- `the fleet config is not valid JSON; babysit.maxInterval falls back to 60m and babysit.probeInterval to off`
+- `babysit in the fleet config is not an object; babysit.maxInterval falls back to 60m and babysit.probeInterval to off`
+
+**A ceiling below the base interval.** A `babysit.maxInterval` under the PR's own `babysitInterval`
+makes the base interval the ceiling, with `babysit.maxInterval 10m is below this PR's
+babysitInterval 15m; using 15m as the backoff ceiling`, so a supervisor never backs off to less
+than it polls at. A value under `1m` or one that does not parse is the invalid case above, not
+this one. The keys are matched exactly (`"MaxInterval"` is ignored), and each key's problem logs
+once, independent of the other.
+
+**When the keys are read.** Once, when the supervisor starts after it takes its lock (`--once`
+included). A changed key takes effect on re-arm: `cenci babysit stop <pr>` then arm again, or
+`cenci babysit reset <pr>`. A running supervisor never re-reads them, which is also why each
+fallback line prints once.
+
+**The probe.** A sleep longer than `babysit.probeInterval` makes one probe per interval; a sleep
+no longer than it makes none, and `--once` never probes (it never sleeps). A probe is one `gh api
+graphql` call through `execGh` (so it carries the `gh` timeout, `WaitDelay` and bounded output) that
+reads the head SHA (`headRefOid`), the check-rollup state of the head commit, `mergeable`,
+`mergeStateStatus` and a comment count, which is issue comments plus reviews (a review, or a reply
+to a review thread, adds a review). Those fields only exist in the probe's own response, since the
+tick's `gh pr view` reads neither the rollup nor a count, so the probe compares against its own
+**baseline**: one probe runs as the sleep starts, which is the end of the tick, and each later probe
+is compared with it. A different fingerprint prints `PR #<n> changed while waiting (head, checks,
+mergeability or comments); checking now.` on stdout and ends the sleep; the next tick runs at once.
+A GraphQL `errors` array, a null PR or an undecodable body counts as a failure, never as a
+fingerprint.
+
+**A failing probe never wakes.** A failed probe does not end the sleep and does not change
+`currentDelaySeconds`; the loop carries on to the scheduled check. The first failure of a run of
+consecutive failures prints one stderr line, and no further failure prints until a probe succeeds
+(the run spans sleeps):
+
+```
+babysit: PR #42: PR probe failed (class=<command|timeout|cancelled|truncated|parse>): <detail>; the wait continues to the scheduled check (logged once until a probe succeeds)
+```
+
+If the baseline probe failed, the first probe that succeeds becomes the baseline and does not wake
+the loop, because nothing was recorded to compare it with.
+
+**The wake marker.** `cenci babysit wake <pr> [--state-dir <dir>]` writes `<state>.json.wake`
+(mode 0600, opened `O_NOFOLLOW` and without truncation) beside the state file and changes
+nothing else: no gate, budget or state field. An existing marker is truncated and set to 0600 only
+when the open handle is a regular file with one link owned by the current user; a hard link, a
+non-regular file or a marker owned by someone else is refused with exit 1 before anything is
+written (the error is wrapped as `not woken: write the wake marker for PR #<n>: …`), so `wake`
+never changes a file it does not own. A sleeping supervisor polls for it every 5 seconds
+(`wakePollPeriod`, which keeps the 10-second bound with margin), removes it and runs a full tick,
+printing `PR #<n>: woken by cenci babysit wake; checking now.`. Only "no marker" (the file is
+absent) means nothing to wake: a marker that cannot be removed for any other reason is not a wake,
+and the supervisor writes `babysit: PR #<n>: cannot remove wake marker: <error>` to its log once
+per `Run`, with the path left out. Every state-dir scanner filters on
+the `.json` and `.json.lock` suffixes, so the marker is never read as a state. A marker is removed
+at every tick start and again when the sleep starts, so a marker written while a tick is running is
+served by that tick and causes no second tick (the success line says as much). A marker left behind
+by a stopped supervisor is harmless: the next supervisor's first tick removes it. With the marker
+poll and the probe both off (a test seam, never production) the wait is one plain sleep.
+
+**`wake` and its exit codes.** It is host-only, like `reset`: the supervisor and its state live on
+the host, nothing is sent over the event socket and no daemon handler carries it. Checks run in
+this order, and every refusal exits 1 without writing a marker:
+
+| Exit | Output (stderr prefixed `cenci babysit wake: `) |
+|------|--------|
+| 2 | `usage: cenci babysit wake <pr> [--state-dir <dir>]`; also a PR that is not a positive integer, extra arguments or an unknown flag |
+| 1 | In a sandbox (`CENCI_SANDBOX=1`): `not woken: cenci babysit wake <pr> is host-only, because the babysit supervisor runs on the host; run cenci babysit wake 42 from a host shell` |
+| 1 | No state: `no supervisor found for PR #42`; an unreadable one: `babysit state for PR #42 could not be read` |
+| 1 | Not running (no recorded pid, or one `processOwned` does not verify, the `SupervisorLive` rule): `not woken: the supervisor for PR #42 is not running; nothing to wake (re-arm it with cenci babysit 42 --agent <claude\|codex>)` |
+| 1 | No `wakeSupport` in the state: `not woken: the supervisor for PR #42 predates cenci babysit wake; it checks at its next scheduled tick` |
+| 0 | stdout: `Wake requested for PR #42: the supervisor ends its wait within 5s and runs a full check; a check already running counts.` |
+
+**What the quiet line says.** The quiet tick names what ends the wait early, with the real PR
+number and the delay in whole minutes:
+
+```
+PR #42 quiet — no new actionable work. Next check in ~2m (backing off); a PR change ends the wait early (probe every 2m), or run cenci babysit wake 42.
+PR #42 quiet — no new actionable work. Next check in ~2m (backing off; probe off) — run cenci babysit wake 42 to check now.
+```
+
+The first form is printed whenever the probe is on, even for a sleep no longer than the probe
+interval, which makes no probe; the second whenever it is off.
+
+**State fields for readers (#1713).** Three additive fields, no `stateSchemaVersion` bump, each
+absent when it has no value:
+
+| Field | Written | Meaning |
+|-------|---------|---------|
+| `nextCheckAt` | RFC3339, before every sleep (the failed-tick path too) | When the scheduled full tick runs. It is not cleared when a wait ends early or a tick starts, so while a tick runs it still holds the previous sleep's value |
+| `probeIntervalSeconds` | before every sleep | `babysit.probeInterval` in seconds; absent when the probe is off |
+| `wakeSupport` | after the supervisor takes its lock, like `localModeSupport` | `true` when this supervisor polls for the marker; the arming parent clears it, since its record does not attest to its child. A supervisor started before this change never has it, which is the `predates cenci babysit wake` refusal above |
+
+Every supervisor start, `--once` included, clears `nextCheckAt` and `probeIntervalSeconds` after
+taking its lock, because a check scheduled by an earlier supervisor is not this one's; `--once`
+then records neither, since it never sleeps (it still records `wakeSupport`). `cenci babysit
+status` does not print them yet; a `stopped` state drops them with the rest.
+
+**The probe budget.** A 60m sleep at the `2m` default is one baseline plus a probe every 2 minutes,
+about 30 `gh` calls per supervisor-hour per PR, on top of the tick's own calls. Several armed PRs
+add up against the host's GitHub rate limit. `"probeInterval": "off"` is the escape hatch: no probe
+call is made and the supervisor sleeps the full delay, still woken by `cenci babysit wake <pr>`. A
+backed-off supervisor that is not probed notices a change at its next scheduled check, up to
+`babysit.maxInterval` away (`docs/autonomous-loop.md`, Known limits).
+
 ## Rules
 
 - **Distinguish comment staleness from review-resolution completeness.** In `tick()`, comments are detected asynchronously via `detectNewFeedbackKeys()` and can arrive mid-tick on already-resolved review threads (a new comment on a closed thread is a valid, late event). Review resolution, by contrast, is fully determined by the `reviews` slice fetched at tick-start and cannot become stale within the tick — a `CHANGES_REQUESTED` review that appears alongside a later `APPROVED` review in the same first-ever tick is a valid supersession, not a race. When reordering `tick()` operations (e.g., moving `reconcileFeedback` before `detectNewFeedbackKeys` to fix new-comment detection), verify the reorder's scope against the data source's guarantee: a reorder that protects asynchronous comment arrival must preserve the existing same-tick review-supersession logic for already-fetched data, or fix it separately with a narrowly-scoped block gated on `reviewsComplete`. Do not assume that breaking existing cross-package tests with a reorder means the old code was incorrect — audit the data source's completeness first (#897).
