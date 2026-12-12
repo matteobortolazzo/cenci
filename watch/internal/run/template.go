@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
 
@@ -112,9 +113,9 @@ type FileConfig struct {
 	// host opt-out.
 	Sandbox *bool `json:"sandbox"`
 	// RemoteControl is the host's default for requesting Claude Remote Control per
-	// workflow (#1703); absent or false means off. Only `cenci run` reads it, through
-	// Opts.UseConfigRemoteControl, and only for refine: dispatch and babysit never do.
-	// Implement is parsed and merged but not consumed yet.
+	// workflow (#1703, #1704); absent or false means off. Only `cenci run` reads it,
+	// through Opts.UseConfigRemoteControl, and only for refine (Refine) and implement
+	// (Implement), each by its own key: dispatch and babysit never do.
 	RemoteControl RemoteControlConfig `json:"remoteControl"`
 	// Agents maps an agent name to its launch config.
 	Agents map[string]AgentConfig `json:"agents"`
@@ -155,11 +156,11 @@ var (
 	ErrAdapterUnavailable = errors.New("codex adapter unavailable")
 	// ErrRemoteControlUnsupported marks a `--remote-control` launch whose
 	// combination is not supported: unattended, host, a non-Claude agent, a
-	// workflow other than refine, a ticket that does not lead with a number, a
-	// file-overridden refine template or sandbox command, or an inherited
-	// CENCI_ATTENDED other than 1 (#1645). It is raised by Run before anything is
-	// resolved or spawned, `cenci run` exits 2 on it, and it never wraps
-	// ErrWindowSpawned.
+	// workflow other than refine or implement, a ticket that does not lead with a
+	// number, a file-overridden template of the launched workflow or sandbox
+	// command, or an inherited CENCI_ATTENDED other than 1 (#1645, #1704). It is
+	// raised by Run before anything is resolved or spawned, `cenci run` exits 2 on
+	// it, and it never wraps ErrWindowSpawned.
 	ErrRemoteControlUnsupported = errors.New("--remote-control is not supported")
 	// ErrRemoteControlRequired marks a launch that must report a Remote Control run
 	// (Opts.RequireRemoteControl, `cenci run --json`) but cannot: nothing requested
@@ -253,18 +254,32 @@ func (fc FileConfig) TemplateProvenance(agent, workflow string) string {
 	return "user-defined (" + fc.configRef() + ")"
 }
 
-// builtinClaudeRefine reports whether the config still launches Claude's refine
-// workflow exactly as the built-in does: the same refine args and sandboxArgs and
-// the same trimmed sandboxCommand, compared by value after the file was merged
-// (#1645). A file that sets only the host command or the model changes neither,
-// so it is not an override: the host command is unused in the sandbox and the
-// model rides through `cenci open`. TemplateProvenance cannot tell, because it
-// reports "built-in" even when the file overrides args.
-func (fc FileConfig) builtinClaudeRefine() bool {
+// requested reports whether the host config asks for Remote Control on workflow
+// wf: remoteControl.refine for refine, remoteControl.implement for implement (#1704),
+// and never for any other workflow. Absent or false is off.
+func (c RemoteControlConfig) requested(wf string) bool {
+	switch wf {
+	case refinerun.WorkflowRefine:
+		return c.Refine != nil && *c.Refine
+	case refinerun.WorkflowImplement:
+		return c.Implement != nil && *c.Implement
+	}
+	return false
+}
+
+// builtinClaudeWorkflow reports whether the config still launches Claude's wf
+// workflow (refine or implement) exactly as the built-in does: the same wf args
+// and sandboxArgs and the same trimmed sandboxCommand, compared by value after the
+// file was merged (#1645, #1704). A file that sets only the host command or the
+// model changes neither, so it is not an override: the host command is unused in
+// the sandbox and the model rides through `cenci open`. TemplateProvenance cannot
+// tell, because it reports "built-in" even when the file overrides args. Another
+// workflow's override does not count: each workflow checks its own template.
+func (fc FileConfig) builtinClaudeWorkflow(wf string) bool {
 	builtin := builtinConfig().Agents["claude"]
 	got := fc.Agents["claude"]
-	return slices.Equal(got.Workflows["refine"].Args, builtin.Workflows["refine"].Args) &&
-		slices.Equal(got.Workflows["refine"].SandboxArgs, builtin.Workflows["refine"].SandboxArgs) &&
+	return slices.Equal(got.Workflows[wf].Args, builtin.Workflows[wf].Args) &&
+		slices.Equal(got.Workflows[wf].SandboxArgs, builtin.Workflows[wf].SandboxArgs) &&
 		strings.TrimSpace(got.SandboxCommand) == strings.TrimSpace(builtin.SandboxCommand)
 }
 

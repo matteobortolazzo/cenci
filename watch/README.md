@@ -326,9 +326,9 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--tmux-socket <path>` | tmux server socket to launch on, an absolute path with no tab or newline (default: the first field of `$TMUX`, else the `cenci` socket). Without the flag every tmux call goes to that one resolved socket, so a headless or outside-tmux run, and `cenci dispatch`, use the `cenci` socket rather than the default server. A shape-invalid value, or an explicit socket that is not `$TMUX`'s first field while `--session` is empty, exits `2` (see the exit statuses below) |
 | `--dir <path>` | Working directory for the new terminal (default: current). Herdr receives an absolute directory and tmux uses a `cd` prefix. |
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
-| `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app)). Supported only with `--agent claude`, the `refine` workflow, the sandbox, an attended launch, a numeric ticket and the built-in refine template. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine`, without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.refine` or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` says. Without it, a `refine` launch can still request Remote Control from the host config (see [Refine from the Claude app](#refine-from-the-claude-app)). Place it after the positionals like the other flags |
-| `--no-remote-control` | `refine` only: launch without Remote Control even when `remoteControl.refine` is `true` in the run config. Writes no refine-run record and prints no `remote-control:` line. Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
-| `--json` | Only when Remote Control is requested by `--remote-control` or by `remoteControl.refine`: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. When nothing requests Remote Control (no flag, the key off or absent, or `--no-remote-control`), when a config request turns out ineligible for the launch, or together with `--dry-run` (a dry run has no run state), it exits `2` before anything spawns with one stderr line (`cenci run: --json needs a Remote Control run: ...` for the first two) |
+| `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
+| `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Writes no refine-run record and prints no `remote-control:` line. Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
+| `--json` | Only when Remote Control is requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. When nothing requests Remote Control (no flag, the key off or absent, or `--no-remote-control`), when a config request turns out ineligible for the launch, or together with `--dry-run` (a dry run has no run state), it exits `2` before anything spawns with one stderr line (`cenci run: --json needs a Remote Control run: ...` for the first two) |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
 | `--dry-run` | Print the resolved session, window name, command, and template provenance without spawning; refusals (missing template, unsatisfied sandbox, disabled agent) still fail, but the host Codex adapter check does not run (the installed plugin is not inspected) |
@@ -385,7 +385,7 @@ lock if that checkout must stay available between sessions.
 Search. On the host, `herdr-core get t3 --json` shows `reported` and
 `status.app` for that terminal. The default `cn` attach and interactive
 cenci workflow prompts register Claude Code or Codex at startup with
-OSC 7501, and so does the `--remote-control` refine launch. Subsequent states such as
+OSC 7501, and so does the `--remote-control` refine or implement launch. Subsequent states such as
 `blocked` on a question come from the client over the same PTY. Shell-only
 and batch commands do not register an interactive agent. If the agent
 appears but its status stays idle while it is working, check the **sandbox's**
@@ -431,14 +431,16 @@ stdout stays only the address.
   keeps its `42-refine` name, so the board join key and `cenci close` are
   unchanged. Without a GitHub `origin` remote the command exits `1` and names no
   URL; it never falls back to the directory name.
-- **Herdr terminal name.** The Herdr terminal name `<number>-refine` must be
+- **Herdr terminal name.** The Herdr terminal name `<number>-refine` (or
+  `<number>-implement` for an implement run) must be
   unique among live Herdr Core terminals, as documented in
   [Herdr Core commands](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md).
   CI exercises this rule against the pinned herdr-core 0.1.23 with
   `TestHerdrCoreDuplicateRefineName`. The tmux window name has no such rule.
 - **Limitation: one issue number, one repository at a time on Herdr.** The same
-  issue number cannot run a Herdr Remote Control refine in two repositories at the
-  same time, because both would use the terminal name `<number>-refine`. When
+  issue number cannot run a Herdr Remote Control refine (or implement) in two
+  repositories at the same time, because both would use the terminal name
+  `<number>-refine` (or `<number>-implement`). When
   Herdr Core refuses the second launch and a live terminal holds the name, the
   command prints one stderr line, exits `1` and prints no JSON:
   `cenci run: the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux`.
@@ -486,26 +488,28 @@ stdout stays only the address.
 #### Requesting Remote Control from the host config
 
 Instead of passing the flag every time, a host can opt in once. Set
-`remoteControl.refine` to `true` in the run config (`$XDG_CONFIG_HOME/cenci/config.json`,
-or the file named by `--config`; see [Configuration](#configuration)):
+`remoteControl.refine` (and, for implement runs, `remoteControl.implement`) to `true`
+in the run config (`$XDG_CONFIG_HOME/cenci/config.json`, or the file named by
+`--config`; see [Configuration](#configuration)):
 
 ```json
-{ "remoteControl": { "refine": true } }
+{ "remoteControl": { "refine": true, "implement": true } }
 ```
 
-With the key on, `cenci run refine <number>` requests Remote Control without
-`--remote-control`, so the board's `R` action (`cenci run refine {number}`, command
+With `remoteControl.refine` on, `cenci run refine <number>` requests Remote Control
+without `--remote-control`, so the board's `R` action (`cenci run refine {number}`,
+command unchanged) does too. With `remoteControl.implement` on, `cenci run implement
+<number>` does, so the board's `I` action (`cenci run implement {number}`, command
 unchanged) does too. The top-level `remoteControl` object has two keys, `refine`
-and `implement`, both booleans. Only `refine` is consumed today; `implement` is
-parsed and has no effect yet. Absent or `false` means off. A malformed value, such
-as `"remoteControl": true`, fails `cenci run` with `parsing config <path>`, like a
-malformed `"sandbox"`, and launches nothing. Dispatch and babysit launches go
-through the same loader, so they fail the same way, but neither ever requests
-Remote Control from it.
+and `implement`, both booleans, and each is read only by its own workflow. Absent or
+`false` means off. A malformed value, such as `"remoteControl": true`, fails
+`cenci run` with `parsing config <path>`, like a malformed `"sandbox"`, and launches
+nothing. Dispatch and babysit launches go through the same loader, so they fail the
+same way, but neither ever requests Remote Control from it.
 
 Precedence is `--remote-control`, then `--no-remote-control`, then the key.
-Only the `refine` workflow reads it: `cenci run review <number>` and every other
-workflow print no `remote-control:` line and reserve nothing.
+Only the `refine` and `implement` workflows read it: `cenci run review <number>` and
+every other workflow print no `remote-control:` line and reserve nothing.
 
 - **A config request is soft.** When the launch is ineligible for Remote Control,
   it still runs without it, reserves no refine-run record, exits with the plain
@@ -515,18 +519,21 @@ workflow print no `remote-control:` line and reserve nothing.
   `not supported without the sandbox ("sandbox": false in <config path>)`,
   `not supported with agent "codex" (Claude only)`,
   `not supported without a ticket whose first word is a positive integer`,
-  `not supported with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand`,
+  `not supported with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand`
+  (for an `implement` launch, `agents.claude.workflows.implement` in place of the
+  `refine` template),
   `not supported with an inherited CENCI_ATTENDED other than 1` and
   `no GitHub origin remote (owner/repo) to name the session`. An explicit
   `--remote-control` stays strict: the same conditions exit `2` (or `1` for a
   missing `origin`) before anything spawns.
-- **Where the request came from.** A `--dry-run` of a `refine` launch prints
+- **Where the request came from.** A `--dry-run` of a `refine` or `implement` launch prints
   `remote-control source: flag`, `remote-control source: config` or
   `remote-control source: off` on stdout, after the `remote-control: requested as`
-  line, which is unchanged. `off` covers every `cenci run` refine dry run that
-  requests nothing (key absent or `false`, `--no-remote-control`, or a config
-  request the launch cannot honor). Other workflows, dispatch and babysit print no
-  source line. A dry run reserves nothing in any case. The `--json` object carries
+  line, which is unchanged. `off` covers every `cenci run` refine or implement dry
+  run that requests nothing (key absent or `false`, `--no-remote-control`, or a
+  config request the launch cannot honor), so a plain `cenci run implement --dry-run`
+  now ends with `remote-control source: off`. Other workflows, dispatch and babysit
+  print no source line. A dry run reserves nothing in any case. The `--json` object carries
   the same fact as `requestedBy` (`flag` or `config`) in every state.
 - **`--json` follows the request.** `--json` is accepted without
   `--remote-control` when the key requests Remote Control. When nothing requests it,
@@ -542,19 +549,84 @@ Nothing here prints a session link, QR code or login material: the source line,
 the `off:` line and `requestedBy` carry only the session name, the source and
 the reason.
 
-Plain `cenci run refine` without the key, Codex, dispatch and babysit workers,
-custom launch templates and `cenci remote` keep their current behavior; the option
-is off unless you pass the flag or set `remoteControl.refine`.
+Plain `cenci run refine` or `cenci run implement` without the key, Codex, dispatch
+and babysit workers, custom launch templates and `cenci remote` keep their current
+behavior; the option is off unless you pass the flag or set the workflow's key
+(`remoteControl.refine` or `remoteControl.implement`).
+
+#### Implement from the Claude app
+
+`cenci run implement <number> --remote-control` carries an attended implement run
+on to the Claude app the same way `refine` does: the same sandboxed interactive
+Claude session that plain `cenci run implement <number>` starts (the same `cenci
+open` launcher and `/cenci:implement <number>` prompt), plus Claude's native
+Remote Control flag. The eligibility checks, the strict flag and the soft config
+request are the refine ones, described above and in
+[Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config);
+only the names differ:
+
+```bash
+cenci run implement 42 --remote-control --dry-run
+# session: my-tmux-session
+# window:  42-implement
+# command: CENCI_ATTENDED=1 cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'
+# template: built-in
+# remote-control: requested as "acme/widgets #42 implement" (not a confirmed mobile connection)
+# remote-control source: flag
+```
+
+- **Session name and run name.** The in-app name is `<owner>/<repo> #<number> implement`,
+  such as `acme/widgets #42 implement`, so it never collides with the refine
+  session `acme/widgets #42`. The tmux window (or Herdr terminal) is named
+  `<number>-implement`, such as `42-implement`. A `--backend herdr` dry run prints
+  the same lines, with the `CENCI_ATTENDED` value passed as the Herdr launch pin
+  `1` instead of a command prefix.
+- **`CENCI_ATTENDED=1`.** Only a Remote Control implement launch forwards it, so
+  planning asks its questions in the session and stops for plan review even when
+  the host's `planning.attended` is `0`. Phone and terminal share one
+  conversation. A refine launch, with or without Remote Control, and an implement
+  launch without Remote Control leave `CENCI_ATTENDED` unset. `--unattended` with
+  `--remote-control` still exits `2`, and an inherited `CENCI_ATTENDED` other than `1`
+  makes the launch ineligible.
+- **Remote Control stays on for the whole run.** It is set once in the launch
+  command. There is no mid-run toggle, and it is not switched off after plan
+  approval.
+- **A separate run from the refine run.** An implement run has its own record file,
+  run name and session name, so an active refine of the same ticket does not block
+  an implement launch, and the reverse; neither launch reports the other as
+  `active` or `starting`. A second implement launch for the ticket reports
+  `active:` or `starting:` with its `reopen:` line and starts nothing (see
+  [Reopening an existing run](#reopening-an-existing-run)). The state directory
+  stays `refine-runs/` and the record schema stays 1.
+- **Dispatch and babysit.** A dispatch-launched implement session never gets
+  Remote Control or `CENCI_ATTENDED=1`, whatever `remoteControl.implement` says,
+  and babysit never launches implement. What an unattended run does with a stop
+  question is unchanged, and a dispatched `stopQuestions: "pane"` session is not
+  reachable through Remote Control.
+- **Why the board has no implement action.** The board's `I` action already runs
+  `cenci run implement {number}` and follows `remoteControl.implement`, so a host
+  that sets the key gets Remote Control from the existing binding. Like `R`, `I` is
+  a plain shell action with no terminal, so its result lines are discarded; run the
+  command in a terminal to see `reopen:`. The operator guide is
+  [Refine in Claude from the board](../docs/claude-mobile-refine.md#implementing-from-the-claude-app).
+- **No link or login material.** cenci prints and stores no session link, QR code or
+  login material for an implement launch either.
 
 #### Reopening an existing run
 
 Running `cenci run refine <number> --remote-control` again, or plain
 `cenci run refine <number>` when `remoteControl.refine` is `true`, for an issue
-that already has a refinement does not start a second interview. Before it spawns
-anything the command reserves the run in a record under
+that already has a refinement does not start a second interview. The same holds for
+`cenci run implement <number> --remote-control`, or plain `cenci run implement <number>`
+when `remoteControl.implement` is `true`, for an issue that already has an implement
+run: it does not start a second one. This section describes both; the examples show
+a refine run, and an implement run differs only in the names given below. Before it
+spawns anything the command reserves the run in a record under
 `$XDG_STATE_HOME/cenci/refine-runs/` (default `~/.local/state/cenci/refine-runs/`),
-one file per repository, issue and workflow, so two callers on one host never
-both launch. It reports one of four states:
+one file per repository, issue and workflow (the directory name and record schema 1
+are the same for both workflows), so two callers on one host never both launch. A
+refine run and an implement run for the same issue use different record files, so
+neither blocks nor reports the other. It reports one of four states:
 
 | `state` | Meaning | Launched anything? | Exit |
 |---|---|---|---|
@@ -565,8 +637,8 @@ both launch. It reports one of four states:
 
 `previous` is `finished` when this call found an earlier run of the same issue
 that had provably ended (see **Retry after a run ended** below) and `none`
-otherwise. `runner` is `refine` for a run this command started or recorded, and
-`worker` when a dispatch session for the same repository and issue holds a slot
+otherwise. `runner` is the run's workflow, `refine` or `implement`, for a run this
+command started or recorded, and `worker` when a dispatch session for the same repository and issue holds a slot
 in the dispatch capacity ledger: that result is `active`, launches nothing and
 has no terminal handle to attach to.
 
@@ -608,16 +680,19 @@ the same 15 keys in every state. A key that does not apply is JSON `null`:
 
 - `state`, `previous`, `runner`: as above.
 - `repo`, `issue`, `workflow`, `sessionName`: the GitHub `origin` repository as
-  `owner/name`, the ticket number, `refine`, and the in-app name
-  `<owner>/<repo> #<number>`.
+  `owner/name`, the ticket number, the workflow (`refine` or `implement`), and the
+  in-app name `<owner>/<repo> #<number>` for refine or
+  `<owner>/<repo> #<number> implement` for implement.
 - `terminal`: always the same seven keys, an empty string when one does not
-  apply: `backend` (`tmux` or `herdr`), `name` (`<number>-refine`), and for tmux
+  apply: `backend` (`tmux` or `herdr`), `name` (`<number>-refine` or
+  `<number>-implement`), and for tmux
   the `socket`, bare `session`, `windowId` and `paneId`, or for Herdr the
   `address`. `launchId` is the run's launch ID, the value the session's
   `CENCI_RUN_LAUNCH_ID` carries so cenci can tell its own live process from a
   reused terminal; it is an empty string when there is no record to name.
 - `requestedBy`: who asked for Remote Control, `flag` for `--remote-control` or
-  `config` for `remoteControl.refine`; the same value in every state.
+  `config` for `remoteControl.refine` or `remoteControl.implement`; the same value
+  in every state.
 - `ticketState`: `open` or `closed`, read again from GitHub only when
   `previous` is `finished`; otherwise `null`.
 - `reopen`: how to get back into the run (see below), `null` for `unknown` and for a
@@ -642,7 +717,8 @@ timeout, an unreadable Herdr receipt, or a launcher killed by a signal) keeps th
 record the same way, because the window or terminal may already exist.
 
 **Reopening.** For `active` and `starting`, the `reopen` line names the in-app
-session and the terminal: open `<owner>/<repo> #<number>` in the Claude app, or
+session and the terminal: open `<owner>/<repo> #<number>` (for implement,
+`<owner>/<repo> #<number> implement`) in the Claude app, or
 on tmux attach with `tmux -S <socket> attach -t =<session>:<window id>` (the
 socket and window id are the recorded ones; the target is shell-quoted only
 when it needs it, for example a session name with a space, so an ordinary name
@@ -654,16 +730,16 @@ conversation, as above.
 **`unknown`: close the terminal or wait, then re-run.** An unknown result launches
 nothing and keeps the record, because starting another session could race the
 interview this command exists to prevent. The `recovery` line says what to do:
-close the terminal named `<number>-refine` (the tmux window or the Herdr
-terminal), or wait for the backend that could not be read to answer, then run
+close the terminal named `<number>-refine` or `<number>-implement` (the tmux
+window or the Herdr terminal), or wait for the backend that could not be read to answer, then run
 the command again. There is deliberately no release flag.
 
 **Retry after a run ended.** When the recorded run is gone (its pane or terminal
 is gone or carries a different launch ID, and no process carries the recorded
 launch ID), the next call deletes the record, reads the issue's open or closed
 state from GitHub and launches a new run. It reports `state: launched`,
-`previous: finished` and `ticketState: open` or `closed`. The new session's
-refine pre-flight then applies the normal re-refinement confirmation, so a closed
+`previous: finished` and `ticketState: open` or `closed`. For a refine run, the
+new session's refine pre-flight then applies the normal re-refinement confirmation, so a closed
 or already refined ticket is confirmed with you there. If the issue's state
 cannot be read, the result is `unknown` and nothing launches; the old record is
 already gone, so running the command again launches normally.
@@ -674,11 +750,13 @@ it strictly. Anything else (corrupt, an unknown schema, foreign-owned or
 writable by others) makes the result `unknown` with that reason, and cenci never
 rewrites or deletes such a file itself. The record file is named by the run, not
 readable by eye: `<sha256-hex>.json`, where the hash covers the lowercased
-`owner/name`, the issue number and the word `refine`, each followed by a NUL
-separator except the last. Compute the name (the command lowercases the
-repository for you, so `Acme/Widgets` and `acme/widgets` give the same name),
-then delete that one file only after you have confirmed the run is gone (no
-`<number>-refine` tmux window or Herdr terminal, and no sandbox process for it):
+`owner/name`, the issue number and the workflow word (`refine` or `implement`),
+each followed by a NUL separator except the last. Compute the name (the command
+lowercases the repository for you, so `Acme/Widgets` and `acme/widgets` give the
+same name), then delete that one file only after you have confirmed the run is
+gone (no `<number>-refine` or `<number>-implement` tmux window or Herdr terminal,
+and no sandbox process for it). The example is for a refine run; use `implement`
+in place of `refine` for an implement run:
 
 ```bash
 printf '%s\0%s\0%s' "$(printf '%s' Acme/Widgets | tr '[:upper:]' '[:lower:]')" 42 refine | sha256sum
@@ -708,12 +786,13 @@ is deferred to a follow-up ticket.
 - Runs are serialized per host. A refinement started on another machine is
   caught only by the refine skill's existing `Working` label and ticket
   ownership checks, not by this command.
-- Only a `cenci run refine <number>` that requests Remote Control, by
-  `--remote-control` or by `remoteControl.refine` (and is eligible), reserves or
-  reuses a run. Dispatch, babysit, other `cenci run` workflows, Codex launches and
-  `cenci remote` never touch the record, and a `cenci run refine <number>` that
-  requests nothing (`--no-remote-control`, the key off, or a declined config
-  request) is not blocked by an existing record. `--dry-run` writes no record
+- Only a `cenci run refine <number>` or `cenci run implement <number>` that
+  requests Remote Control, by `--remote-control` or by `remoteControl.refine` /
+  `remoteControl.implement` (and is eligible), reserves or reuses a run. Dispatch,
+  babysit, other `cenci run` workflows, Codex launches and `cenci remote` never
+  touch the record, and a refine or implement launch that requests nothing
+  (`--no-remote-control`, the key off, or a declined config request) is not
+  blocked by an existing record. `--dry-run` writes no record
   and prints no launch ID.
 
 **Installed-client smoke procedure.** Run this once on a real host to check the
@@ -767,7 +846,8 @@ defaults and adds agents or workflows — the tokens `{ticket}` and `{model}` ar
 substituted at launch. Launches run inside the cenci-sandbox container by default; the
 `"sandbox"` field below is optional and, when set to `false`, opts every launch out to
 the host (the same as passing `--no-sandbox`). A top-level `"remoteControl": {"refine":
-true}` object makes `cenci run refine` request Claude's Remote Control by default (see
+true, "implement": true}` object makes `cenci run refine` and `cenci run implement`
+request Claude's Remote Control by default, each by its own key (see
 [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)).
 The table is generated from the built-in
 templates and checked by a test (`go test ./internal/run -run

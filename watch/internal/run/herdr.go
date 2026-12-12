@@ -124,6 +124,13 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 	if opts.Unattended || (pin != "" && pin != "1") {
 		pin = "0"
 	}
+	// A Remote Control implement launch is an attended conversation on the phone and
+	// in the terminal (#1704): the pin is 1 (Run already refused an inherited value
+	// other than 1 or unset). Every other launch, a Remote Control refine included,
+	// keeps the pin computed above: the inherited 1, or empty when none was set.
+	if remoteControl != "" && opts.Workflow == refinerun.WorkflowImplement {
+		pin = "1"
+	}
 	args := herdrArgs(dir, name, pin, hostProfile, "", argv)
 	if opts.DryRun {
 		text := fmt.Sprintf("backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)

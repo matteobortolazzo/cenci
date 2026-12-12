@@ -413,6 +413,203 @@ func TestRemoteAutomaticRenameFailureStillKeepsTheConfirmedRecord(t *testing.T) 
 	}
 }
 
+// --- the implement form (#1704) ----------------------------------------------------
+
+const (
+	rcImplementTerminal = "42-implement"
+	rcRefineTerminal    = "42-refine"
+)
+
+// asImplementRun makes the Remote Control launch an implement of ticket 42.
+func asImplementRun(o *Opts) { o.Workflow = "implement" }
+
+// recordFiles counts the record files the world's store holds.
+func (w *rcWorld) recordFiles() int {
+	w.t.Helper()
+	entries, err := os.ReadDir(w.storeDir)
+	if err != nil {
+		w.t.Fatalf("reading the refine-run store: %v", err)
+	}
+	n := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			n++
+		}
+	}
+	return n
+}
+
+// P11/P14: an implement launch reports the implement run: workflow and runner
+// implement, the implement session and terminal names, the launch ID right before
+// the agent command and after the cd, and a reopen line naming the session.
+func TestRemoteImplementLaunchReportsTheImplementRun(t *testing.T) {
+	w := newRCWorld(t)
+
+	res := w.mustRun(asImplementRun)
+
+	requireState(t, res, StateLaunched)
+	if res.Previous != PreviousNone || res.Runner != RunnerImplement || res.Workflow != "implement" || res.SessionName != rcImplementName || res.Repo != "acme/widgets" || res.Issue != 42 {
+		t.Errorf("identity = %+v, want previous none, runner and workflow implement for %s", res, rcImplementName)
+	}
+	if res.Terminal.Backend != "tmux" || res.Terminal.Name != rcImplementTerminal || res.Terminal.WindowID != "@1" || res.Terminal.PaneID != "%1" {
+		t.Errorf("terminal = %+v, want the tmux window named %s", res.Terminal, rcImplementTerminal)
+	}
+	w.requireWindows(1)
+	got := w.ctrl.idsWindows[0]
+	if got.name != rcImplementTerminal {
+		t.Errorf("window name = %q, want %q", got.name, rcImplementTerminal)
+	}
+	wantPrefix := "cd " + shellQuote(w.dir) + " && CENCI_RUN_LAUNCH_ID=" + rcLaunchID1 + " CENCI_ATTENDED=1 cenci open -- "
+	if !strings.HasPrefix(got.cmd, wantPrefix) {
+		t.Errorf("window command = %q, want prefix %q (cd, launch ID, then the attended pin)", got.cmd, wantPrefix)
+	}
+	if res.Reopen == nil || !strings.Contains(*res.Reopen, rcImplementName) {
+		t.Errorf("reopen = %v, want a line naming %s", res.Reopen, rcImplementName)
+	}
+	top, _, text := decodeKeys(t, res)
+	if string(top["runner"]) != `"implement"` || string(top["workflow"]) != `"implement"` {
+		t.Errorf("runner/workflow = %s/%s, want implement/implement", top["runner"], top["workflow"])
+	}
+	var note string
+	if err := json.Unmarshal(top["nativeUrlNote"], &note); err != nil || !strings.Contains(note, rcImplementName) {
+		t.Errorf("nativeUrlNote = %s, want a note naming %q", top["nativeUrlNote"], rcImplementName)
+	}
+	requireNoURL(t, "result", text)
+}
+
+// P14: a second implement launch while the run is active reports the same run and
+// starts nothing; a run still starting says so.
+func TestRemoteImplementRepeatCallReturnsTheSameRunWithoutASecondWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state RemoteState
+		arm   func(w *rcWorld)
+	}{
+		{"active", StateActive, func(w *rcWorld) { w.live = true }},
+		{"starting", StateStarting, func(w *rcWorld) { w.paneOnly = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			first := w.mustRun(asImplementRun)
+			tc.arm(w)
+
+			again := w.mustRun(asImplementRun)
+
+			requireState(t, again, tc.state)
+			w.requireWindows(1)
+			if again.SessionName != rcImplementName || again.Runner != RunnerImplement || again.Workflow != "implement" ||
+				again.LaunchID != first.LaunchID || again.Terminal != first.Terminal || again.Terminal.Name != rcImplementTerminal {
+				t.Errorf("repeat = %+v, want the first run's identity, launch ID and terminal %+v", again, first)
+			}
+			if again.Reopen == nil || !strings.Contains(*again.Reopen, rcImplementName) || !strings.Contains(*again.Reopen, "attach") {
+				t.Errorf("reopen = %v, want the app name and the attach command", again.Reopen)
+			}
+		})
+	}
+}
+
+// P14: a dispatch worker holding the issue, and a state that cannot be proven,
+// are reported under the implement identity.
+func TestRemoteImplementWorkerAndUnknownResultsCarryTheImplementIdentity(t *testing.T) {
+	t.Run("worker", func(t *testing.T) {
+		w := newRCWorld(t)
+		w.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: "acme/widgets", Ticket: 42}}}
+
+		res := w.mustRun(asImplementRun)
+
+		requireState(t, res, StateActive)
+		if res.Runner != RunnerWorker || res.Workflow != "implement" || res.SessionName != rcImplementName || res.Reopen != nil {
+			t.Errorf("worker result = %+v, want runner worker, workflow implement, session %q and no reopen", res, rcImplementName)
+		}
+		w.requireWindows(0)
+		w.requireNoRecordFile()
+	})
+	t.Run("unknown", func(t *testing.T) {
+		w := newRCWorld(t)
+		w.ledger.err = capacity.ErrCorrupt
+
+		res, err := w.run(asImplementRun)
+
+		if err != nil {
+			t.Fatalf("RunResult err = %v, want an unknown result, not an error", err)
+		}
+		requireState(t, res, StateUnknown)
+		if res.Workflow != "implement" || res.SessionName != rcImplementName || res.Terminal.Name != rcImplementTerminal {
+			t.Errorf("unknown result = %+v, want the implement identity and terminal name", res)
+		}
+		if res.Recovery == nil || !strings.Contains(*res.Recovery, `"`+rcImplementTerminal+`"`) {
+			t.Errorf("recovery = %v, want it to name the terminal %q", res.Recovery, rcImplementTerminal)
+		}
+		w.requireWindows(0)
+	})
+}
+
+// P14: a refine run and an implement run of one ticket use different record files,
+// run names and session names. An active run of one never blocks the other, and
+// neither launch reports the other run.
+func TestRemoteRefineAndImplementRunsOfOneTicketDoNotBlockEachOther(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		first, second            func(*Opts)
+		secondSession, secondRun string
+		secondRunner             string // the Runner the second launch reports
+	}{
+		{"refine active, then implement", nil, asImplementRun, rcImplementName, rcImplementTerminal, RunnerImplement},
+		{"implement active, then refine", asImplementRun, nil, rcSession, rcRefineTerminal, RunnerRefine},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			first := w.mustRun(tc.first)
+			requireState(t, first, StateLaunched)
+			w.live = true // the first run is up and its agent is running
+
+			second := w.mustRun(tc.second)
+
+			requireState(t, second, StateLaunched)
+			if second.Previous != PreviousNone || second.Runner != tc.secondRunner || second.SessionName != tc.secondSession || second.Terminal.Name != tc.secondRun {
+				t.Errorf("second launch = %+v, want a fresh %s run named %q in terminal %q", second, tc.secondRunner, tc.secondSession, tc.secondRun)
+			}
+			if second.LaunchID == first.LaunchID || second.SessionName == first.SessionName || second.Terminal.Name == first.Terminal.Name {
+				t.Errorf("second launch %+v shares an identity with the first %+v", second, first)
+			}
+			w.requireWindows(2)
+			if got := w.recordFiles(); got != 2 {
+				t.Errorf("record files = %d, want one per workflow", got)
+			}
+		})
+	}
+}
+
+// P11 on Herdr: the terminal is named 42-implement (--name and --label) and the
+// result carries the implement identity and the address.
+func TestRemoteHerdrImplementLaunchNamesTheImplementTerminal(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+
+	res, err := h.run(asImplementRun)
+
+	if err != nil {
+		t.Fatalf("RunResult: %v", err)
+	}
+	requireState(t, res, StateLaunched)
+	if res.Runner != RunnerImplement || res.Workflow != "implement" || res.SessionName != rcImplementName ||
+		res.Terminal.Backend != "herdr" || res.Terminal.Address != "t1a2" || res.Terminal.Name != rcImplementTerminal {
+		t.Errorf("result = %+v, want the implement run at address t1a2 named %s", res, rcImplementTerminal)
+	}
+	calls := h.calls()
+	if len(calls) != 1 {
+		t.Fatalf("herdr-core calls = %v, want one run", calls)
+	}
+	if i := slices.Index(calls[0], "--name"); i < 0 || calls[0][i+1] != rcImplementTerminal {
+		t.Errorf("argv = %v, want --name %s", calls[0], rcImplementTerminal)
+	}
+	if !slices.Contains(calls[0], "cenci="+rcImplementTerminal) {
+		t.Errorf("argv = %v, want --label cenci=%s", calls[0], rcImplementTerminal)
+	}
+	if !slices.Contains(calls[0], "--remote-control="+rcImplementName) {
+		t.Errorf("argv = %v, want the agent argv to carry the implement session name", calls[0])
+	}
+}
+
 // --- ownership by a dispatch worker ----------------------------------------------
 
 func TestRemoteLedgerEntryForTheSameIssueIsActiveForAWorker(t *testing.T) {

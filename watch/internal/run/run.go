@@ -109,27 +109,32 @@ type Opts struct {
 	// session must never route into an interactive AskUserQuestion inside a
 	// detached tmux window, where it would wait forever with the ticket stuck
 	// on Working. Left false by an interactive `cenci run` WITHOUT
-	// `--unattended`, which must leave the variable entirely unset: absent is
+	// `--unattended`, which leaves the variable entirely unset: absent is
 	// its own meaningful third state ("no launcher resolved this; read the host
-	// config") for the skill-side resolution order.
+	// config") for the skill-side resolution order. The one exception is an
+	// attended Remote Control implement launch (#1704), which pins
+	// CENCI_ATTENDED=1 itself and is never Unattended.
 	Unattended bool
 
-	// RemoteControl (#1645) asks the Claude refine sandbox launch to name its
-	// session `<owner>/<repo> #<ticket>` through Claude's native interactive
-	// `--remote-control=<name>` flag, so the Claude app lists it. Only `cenci run`
-	// sets it; dispatch and babysit never do. Run refuses an unsupported
-	// combination with ErrRemoteControlUnsupported, and a missing GitHub origin
-	// with a plain error, both before anything is spawned.
+	// RemoteControl (#1645, #1704) asks the Claude refine or implement sandbox
+	// launch to name its session through Claude's native interactive
+	// `--remote-control=<name>` flag, so the Claude app lists it: `<owner>/<repo>
+	// #<ticket>` for refine, `<owner>/<repo> #<ticket> implement` for implement.
+	// Only `cenci run` sets it; dispatch and babysit never do. Run refuses an
+	// unsupported combination with ErrRemoteControlUnsupported, and a missing GitHub
+	// origin with a plain error, both before anything is spawned. A Remote Control
+	// implement launch also pins CENCI_ATTENDED=1 (tmux prefix, Herdr pin `1`), so
+	// the session asks its planning questions and stops for plan review.
 	RemoteControl bool
 
-	// UseConfigRemoteControl (#1703) lets the host run config's
-	// remoteControl.refine key request Remote Control for a refine run that has
-	// neither RemoteControl nor NoRemoteControl. Only `cenci run` sets it;
-	// dispatch and babysit never do, so a key in the config never reaches them.
-	// Unlike RemoteControl the request is soft: a launch that cannot honor it runs
-	// without Remote Control after one `remote-control: off:` line on Warn, and
-	// nothing is refused. It also makes a refine dry run say where its request
-	// came from, including `off`.
+	// UseConfigRemoteControl (#1703, #1704) lets the host run config's
+	// remoteControl.refine or remoteControl.implement key (each read only by its own
+	// workflow) request Remote Control for a run that has neither RemoteControl nor
+	// NoRemoteControl. Only `cenci run` sets it; dispatch and babysit never do, so a
+	// key in the config never reaches them. Unlike RemoteControl the request is
+	// soft: a launch that cannot honor it runs without Remote Control after one
+	// `remote-control: off:` line on Warn, and nothing is refused. It also makes a
+	// refine or implement dry run say where its request came from, including `off`.
 	UseConfigRemoteControl bool
 	// NoRemoteControl (#1703) is `--no-remote-control`: the run requests no Remote
 	// Control whatever the config says. Setting it together with RemoteControl is
@@ -342,12 +347,12 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		name = slugify(opts.Workflow)
 	}
 	// A real Remote Control launch names its window or terminal the way the
-	// record store looks it up (<issue>-refine), whatever spelling of the number
-	// the ticket argument used (042). The dry run keeps the #1645 spelling.
+	// record store looks it up (<issue>-<workflow>), whatever spelling of the
+	// number the ticket argument used (042). The dry run keeps the #1645 spelling.
 	var reserving *remoteIdentity
 	if remoteName != "" && !opts.DryRun {
 		reserving = &remote
-		name = refineRunName(remote.Issue)
+		name = runName(remote.Issue, remote.Workflow)
 	}
 	// A config request this launch cannot honor says so once, here, before either
 	// backend branch, and the run goes on without Remote Control (#1703).
@@ -379,12 +384,22 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	// its marker inside this same block, directly after the unchanged pin, so a
 	// pane launch can never lack CENCI_ATTENDED=0 and pane mode never changes
 	// what counts as unattended.
+	//
+	// The other pin (#1704) is CENCI_ATTENDED=1, on a Remote Control implement
+	// launch only: the phone and the terminal share one attended conversation, so
+	// planning asks its questions in the session and stops for plan review whatever
+	// the host's planning.attended says. It sits on the agent argv the same way,
+	// after the cd and, on a real launch, after the launch-ID assignment. A refine
+	// launch and an implement launch without Remote Control stay unpinned, and
+	// Unattended never reaches this branch with a Remote Control request.
 	if opts.Unattended {
 		prefix := "CENCI_ATTENDED=0 "
 		if opts.StopQuestionsPane {
 			prefix += StopQuestionsEnv + "=" + StopQuestionsPaneValue + " "
 		}
 		shellCommand = prefix + shellCommand
+	} else if remoteName != "" && opts.Workflow == refinerun.WorkflowImplement {
+		shellCommand = "CENCI_ATTENDED=1 " + shellCommand
 	}
 
 	// When a start directory is requested, cd into it first so the session
@@ -539,7 +554,8 @@ const remoteControlOriginTimeout = 10 * time.Second
 // combination (detail names the part, the ticket text is never echoed) or a
 // repository whose GitHub origin cannot be read (origin). The zero value is no
 // refusal. One check serves both requests: --remote-control turns a refusal into
-// an error, remoteControl.refine turns it into a `remote-control: off:` line.
+// an error, remoteControl.refine or remoteControl.implement turns it into a
+// `remote-control: off:` line.
 type remoteRefusal struct {
 	detail string
 	origin bool
@@ -574,16 +590,35 @@ type remoteRequest struct {
 	offReason string
 }
 
-// remoteSourceOff is the dry-run source of a refine run that requests no Remote
-// Control; the other two sources are RequestedByFlag and RequestedByConfig.
+// remoteSourceOff is the dry-run source of a refine or implement run that requests
+// no Remote Control; the other two sources are RequestedByFlag and
+// RequestedByConfig.
 const remoteSourceOff = "off"
 
+// remoteControlWorkflow reports whether wf may request Remote Control: refine and
+// implement (#1704), the closed set the run-record store keys.
+func remoteControlWorkflow(wf string) bool {
+	return wf == refinerun.WorkflowRefine || wf == refinerun.WorkflowImplement
+}
+
+// remoteControlKey is the host config key that requests Remote Control for wf, as
+// the user writes it in messages: remoteControl.implement for implement and
+// remoteControl.refine for every other workflow, so the text of every launch that
+// is not an implement run stays as it was.
+func remoteControlKey(wf string) string {
+	if wf == refinerun.WorkflowImplement {
+		return "remoteControl.implement"
+	}
+	return "remoteControl.refine"
+}
+
 // resolveRemoteControl settles who, if anyone, requests Remote Control for this
-// launch (#1703). Precedence: --remote-control (strict: every refusal is an
+// launch (#1703, #1704). Precedence: --remote-control (strict: every refusal is an
 // error, before anything is spawned), then --no-remote-control (off), then, for a
-// `cenci run` refine launch, remoteControl.refine in the host config (soft: a
-// refusal is offReason, not an error). With RequireRemoteControl a launch that
-// ends with no Remote Control run is ErrRemoteControlRequired instead.
+// `cenci run` refine or implement launch, that workflow's key in the host config
+// (remoteControl.refine or remoteControl.implement; soft: a refusal is offReason,
+// not an error). With RequireRemoteControl a launch that ends with no Remote
+// Control run is ErrRemoteControlRequired instead.
 func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteRequest, error) {
 	var req remoteRequest
 	switch {
@@ -597,7 +632,7 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 		id.RequestedBy = RequestedByFlag
 		req.identity = id
 	case opts.NoRemoteControl:
-	case opts.UseConfigRemoteControl && opts.Workflow == "refine" && cfg.RemoteControl.Refine != nil && *cfg.RemoteControl.Refine:
+	case opts.UseConfigRemoteControl && cfg.RemoteControl.requested(opts.Workflow):
 		id, refusal := checkRemoteControl(opts, cfg, agent, sandbox)
 		if refusal.refused() {
 			req.offReason = refusal.reason()
@@ -614,34 +649,36 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 
 // requiredError is ErrRemoteControlRequired with what the caller can do about it.
 func (r remoteRequest) requiredError(opts Opts, cfg FileConfig) error {
+	key := remoteControlKey(opts.Workflow)
 	switch {
 	case r.offReason != "":
-		return fmt.Errorf("%w: remoteControl.refine is true but is off for this launch: %s", ErrRemoteControlRequired, r.offReason)
+		return fmt.Errorf("%w: %s is true but is off for this launch: %s", ErrRemoteControlRequired, key, r.offReason)
 	case opts.NoRemoteControl:
 		return fmt.Errorf("%w: --no-remote-control turns it off", ErrRemoteControlRequired)
 	}
-	return fmt.Errorf("%w: pass --remote-control, or set remoteControl.refine to true in %s", ErrRemoteControlRequired, cfg.configRef())
+	return fmt.Errorf("%w: pass --remote-control, or set %s to true in %s", ErrRemoteControlRequired, key, cfg.configRef())
 }
 
 // dryRunSource is the value of a dry run's `remote-control source:` line: who
-// requested Remote Control, `off` for a `cenci run` refine launch that did not,
-// and "" (no line) for every other launch, including dispatch's and babysit's.
+// requested Remote Control, `off` for a `cenci run` refine or implement launch that
+// did not, and "" (no line) for every other launch, including dispatch's and
+// babysit's.
 func (r remoteRequest) dryRunSource(opts Opts) string {
 	switch {
 	case r.identity.RequestedBy != "":
 		return r.identity.RequestedBy
-	case opts.Workflow == "refine" && (opts.UseConfigRemoteControl || opts.NoRemoteControl):
+	case remoteControlWorkflow(opts.Workflow) && (opts.UseConfigRemoteControl || opts.NoRemoteControl):
 		return remoteSourceOff
 	}
 	return ""
 }
 
 // checkRemoteControl checks that the launch is a supported Remote Control
-// combination and returns the issue it refines: the session name
-// `<owner>/<repo> #<ticket>`, the resolved GitHub repository, the issue number
-// and the launch directory (#1659). An unsupported combination or a repository
-// whose GitHub origin cannot be read is a refusal. Nothing has been spawned
-// either way.
+// combination and returns the issue it works on: the session name
+// `<owner>/<repo> #<ticket>` (plus ` implement` for an implement launch, #1704),
+// the resolved GitHub repository, the issue number, the launch directory and the
+// workflow (#1659). An unsupported combination or a repository whose GitHub origin
+// cannot be read is a refusal. Nothing has been spawned either way.
 func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, remoteRefusal) {
 	unsupported := func(detail string) (remoteIdentity, remoteRefusal) {
 		return remoteIdentity{}, remoteRefusal{detail: detail}
@@ -656,12 +693,12 @@ func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (
 		return unsupported(`without the sandbox ("sandbox": false in ` + cfg.configRef() + ")")
 	case agent != "claude":
 		return unsupported(fmt.Sprintf("with agent %q (Claude only)", agent))
-	case opts.Workflow != "refine":
-		return unsupported(fmt.Sprintf("with workflow %q (refine only)", opts.Workflow))
+	case !remoteControlWorkflow(opts.Workflow):
+		return unsupported(fmt.Sprintf("with workflow %q (refine and implement only)", opts.Workflow))
 	case !numbered:
 		return unsupported("without a ticket whose first word is a positive integer")
-	case !cfg.builtinClaudeRefine():
-		return unsupported("with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand")
+	case !cfg.builtinClaudeWorkflow(opts.Workflow):
+		return unsupported("with a config file that overrides agents.claude.workflows." + opts.Workflow + " or agents.claude.sandboxCommand")
 	case pin != "" && pin != "1":
 		// launchHerdr forwards such a value as an unattended pin; the opt-in is an
 		// attended interview. An empty value counts as unset, as it does there.
@@ -684,11 +721,18 @@ func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (
 		// Digits too many for an int: not a ticket number the record store can key.
 		return unsupported("without a ticket whose first word is a positive integer")
 	}
+	name := id.Repo.Owner + "/" + id.Repo.Name + " #" + number
+	if opts.Workflow == refinerun.WorkflowImplement {
+		// The refine session keeps the plain name, so the two runs of one ticket never
+		// share a session name in the Claude app.
+		name += " " + refinerun.WorkflowImplement
+	}
 	return remoteIdentity{
-		Name:  id.Repo.Owner + "/" + id.Repo.Name + " #" + number,
-		Repo:  id.Repo,
-		Issue: issue,
-		Dir:   dir,
+		Name:     name,
+		Repo:     id.Repo,
+		Issue:    issue,
+		Dir:      dir,
+		Workflow: opts.Workflow,
 	}, remoteRefusal{}
 }
 

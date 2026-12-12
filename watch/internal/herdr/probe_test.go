@@ -134,6 +134,7 @@ func TestProbe_InvalidTargetMakesNoExec(t *testing.T) {
 
 	for _, target := range []string{
 		"", "-x", "--json", "t1a2b ", " t1a2b", "T1A2B", "t", "../t1", "t1/../x", "abc", "7-refine-x", "-7-refine", "7-plan", "-refine", "t1;rm", "t1\n", "7-refine\n",
+		"42-review", "implement", "42-implement-x", "-42-implement", "42-implement\n", "42-Implement",
 	} {
 		if got := Probe(context.Background(), target); got != Unreachable {
 			t.Errorf("Probe(%q) = %v, want Unreachable", target, got)
@@ -147,8 +148,8 @@ func TestProbe_InvalidTargetMakesNoExec(t *testing.T) {
 	}
 }
 
-func TestValidTarget_AcceptsAddressesAndRefineNames(t *testing.T) {
-	for _, target := range []string{"t1", "t1a2b", "tabc123", "7-refine", "1658-refine"} {
+func TestValidTarget_AcceptsAddressesAndRunNames(t *testing.T) {
+	for _, target := range []string{"t1", "t1a2b", "tabc123", "7-refine", "1658-refine", "42-implement"} {
 		if !ValidTarget(target) {
 			t.Errorf("ValidTarget(%q) = false, want true", target)
 		}

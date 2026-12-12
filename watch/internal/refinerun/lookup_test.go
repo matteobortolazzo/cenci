@@ -150,6 +150,39 @@ func TestLookup_ClassifiesByLaunchIDEvidence(t *testing.T) {
 	}
 }
 
+// An implement run's dead reserver is released only when no window or terminal
+// named <n>-implement exists (P28): a <n>-refine window of the same ticket is
+// another run and proves nothing about this one.
+func TestLookup_ImplementRunDeadReserverIsReleasedOnlyWithoutItsOwnWindow(t *testing.T) {
+	cases := []struct {
+		name    string
+		backend string
+		w       world
+		want    State
+	}{
+		{"tmux, 42-implement window present", BackendTmux, world{named: named(testSession, "42-implement")}, Unknown},
+		{"tmux, only a 42-refine window", BackendTmux, world{named: named(testSession, "42-refine")}, Exited},
+		{"tmux, 42-implement window in another session", BackendTmux, world{named: named("other", "42-implement")}, Exited},
+		{"Herdr, 42-implement terminal present", BackendHerdr, world{herdr: map[string]herdr.Result{"42-implement": herdr.Present}}, Unknown},
+		{"Herdr, 42-implement terminal absent", BackendHerdr, world{herdr: map[string]herdr.Result{"42-implement": herdr.Absent}}, Exited},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := newTestStore(t, tc.w.seams())
+			k := Key{Repo: testKey().Repo, Issue: 42, Workflow: WorkflowImplement}
+			setupRecord(t, s, k, tc.backend, false)
+			res, err := s.Lookup(context.Background(), k)
+			if err != nil || res.State != tc.want {
+				t.Fatalf("Lookup = %v (%q), %v; want %v", res.State, res.Reason, err, tc.want)
+			}
+			_, statErr := os.Lstat(recordPath(t, dir, k))
+			if deleted := errors.Is(statErr, os.ErrNotExist); deleted != (tc.want == Exited) {
+				t.Errorf("record deleted = %v (%v); want deleted only on exited", deleted, statErr)
+			}
+		})
+	}
+}
+
 // setupRecord reserves k as the fake reserver and, when confirmed, places it.
 func setupRecord(t *testing.T, s *Store, k Key, backend string, confirmed bool) {
 	t.Helper()

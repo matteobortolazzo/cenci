@@ -17,8 +17,9 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
-// RemoteState is what `cenci run refine <n>` reports when it requests Remote
-// Control, by --remote-control or by remoteControl.refine (#1659, #1703).
+// RemoteState is what `cenci run refine|implement <n>` reports when it requests
+// Remote Control, by --remote-control or by remoteControl.refine /
+// remoteControl.implement (#1659, #1703, #1704).
 // The zero value is StateUnknown, so a result nothing filled in fails closed: a
 // caller that sees it launches nothing and exits 1.
 type RemoteState int
@@ -56,10 +57,11 @@ const (
 	// finished (a confirmed exit) before it launched.
 	PreviousNone     = "none"
 	PreviousFinished = "finished"
-	// RunnerRefine / RunnerWorker: who holds the issue. A worker is a dispatch
-	// session found in the capacity ledger.
-	RunnerRefine = "refine"
-	RunnerWorker = "worker"
+	// RunnerRefine / RunnerImplement / RunnerWorker: who holds the issue. A worker
+	// is a dispatch session found in the capacity ledger.
+	RunnerRefine    = "refine"
+	RunnerImplement = "implement"
+	RunnerWorker    = "worker"
 	// RequestedByFlag / RequestedByConfig: who asked for Remote Control (#1703).
 	// A request names its source and nothing else: no link, QR code or login.
 	RequestedByFlag   = "flag"
@@ -139,24 +141,27 @@ type RefineSeams struct {
 // read and the reservation together.
 const remoteAdmitTimeout = 30 * time.Second
 
-// remoteIdentity names the issue a Remote Control launch refines: the session
-// name, the GitHub repository the origin resolved to, the issue number, the
-// launch directory and who requested Remote Control (RequestedByFlag or
-// RequestedByConfig).
+// remoteIdentity names the run a Remote Control launch starts: the session name,
+// the GitHub repository the origin resolved to, the issue number, the launch
+// directory, the workflow (refinerun.WorkflowRefine or refinerun.WorkflowImplement)
+// and who requested Remote Control (RequestedByFlag or RequestedByConfig).
 type remoteIdentity struct {
 	Name        string
 	Repo        ticketstate.Repo
 	Issue       int
 	Dir         string
+	Workflow    string
 	RequestedBy string
 }
 
-// refineRunName is the window or terminal name of a refine run: <issue>-refine,
-// the form the record store matches.
-func refineRunName(issue int) string { return strconv.Itoa(issue) + "-" + refinerun.WorkflowRefine }
+// runName is the window or terminal name of a run: <issue>-<workflow>
+// (`<n>-refine` or `<n>-implement`), the form the record store matches.
+func runName(issue int, workflow string) string { return strconv.Itoa(issue) + "-" + workflow }
 
 // remoteRun is one Remote Control launch's reservation flow: ledger Peek, record
-// Lookup, ticket-state read, Reserve, then Confirm or Release around the spawn.
+// Lookup, ticket-state read, Reserve, then Confirm or Release around the spawn. Its
+// record key carries the workflow, so a refine run and an implement run of one
+// issue are two records.
 type remoteRun struct {
 	opts    Opts
 	id      remoteIdentity
@@ -196,7 +201,7 @@ func newRemoteRun(opts Opts, id remoteIdentity, backend, socket, session string)
 	return &remoteRun{
 		opts: opts, id: id, store: store, backend: backend, socket: socket, session: session,
 		container: container, runtime: runtime, previous: PreviousNone,
-		key: refinerun.Key{Repo: id.Repo.Owner + "/" + id.Repo.Name, Issue: id.Issue, Workflow: refinerun.WorkflowRefine},
+		key: refinerun.Key{Repo: id.Repo.Owner + "/" + id.Repo.Name, Issue: id.Issue, Workflow: id.Workflow},
 	}, nil
 }
 
@@ -331,7 +336,7 @@ func readIssueOutcome(ctx context.Context, repo ticketstate.Repo, issue int) tic
 func (r *remoteRun) confirm(p refinerun.Placement) error {
 	p.Container, p.Runtime = r.container, r.runtime
 	if err := r.store.Confirm(r.key, r.launchID, p); err != nil {
-		return fmt.Errorf("recording the refine run: %w", err)
+		return fmt.Errorf("recording the %s run: %w", r.key.Workflow, err)
 	}
 	return nil
 }
@@ -381,7 +386,7 @@ func (r *remoteRun) launched(p refinerun.Placement) RemoteResult {
 	res := r.base(StateLaunched)
 	res.LaunchID = r.launchID
 	res.Terminal = RemoteTerminal{
-		Backend: r.backend, Name: refineRunName(r.key.Issue), Socket: r.socket, Session: r.session,
+		Backend: r.backend, Name: runName(r.key.Issue, r.key.Workflow), Socket: r.socket, Session: r.session,
 		WindowID: p.WindowID, PaneID: p.PaneID, Address: p.Address,
 	}
 	res.Reopen = r.reopen(res.Terminal)
@@ -399,7 +404,7 @@ func (r *remoteRun) worker() RemoteResult {
 func (r *remoteRun) fromRecord(state RemoteState, rec refinerun.Record) RemoteResult {
 	res := r.base(state)
 	res.LaunchID = rec.LaunchID
-	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue)
+	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue, r.key.Workflow)
 	res.Reopen = r.reopen(res.Terminal)
 	return res
 }
@@ -410,22 +415,24 @@ func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
 	res := r.base(StateUnknown)
 	res.Reason = reason
 	res.LaunchID = rec.LaunchID
-	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue)
+	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue, r.key.Workflow)
 	recovery := fmt.Sprintf("close the terminal named %q (the tmux window or the Herdr terminal) or wait for the backend to answer, then run this command again", res.Terminal.Name)
 	res.Recovery = &recovery
 	return res
 }
 
+// base is the result every state starts from. Its runner is the workflow (refine
+// or implement) that holds the issue, which worker() replaces for a dispatch worker.
 func (r *remoteRun) base(state RemoteState) RemoteResult {
 	return RemoteResult{
 		State:         state,
 		Previous:      r.previous,
-		Runner:        RunnerRefine,
+		Runner:        r.key.Workflow,
 		Repo:          r.key.Repo,
 		Issue:         r.key.Issue,
 		Workflow:      r.key.Workflow,
 		SessionName:   r.id.Name,
-		Terminal:      RemoteTerminal{Backend: r.backend, Name: refineRunName(r.key.Issue)},
+		Terminal:      RemoteTerminal{Backend: r.backend, Name: runName(r.key.Issue, r.key.Workflow)},
 		TicketState:   r.ticketState,
 		NativeURLNote: nativeURLNote(r.id.Name),
 		RequestedBy:   r.id.RequestedBy,
@@ -434,9 +441,9 @@ func (r *remoteRun) base(state RemoteState) RemoteResult {
 
 // recordTerminal is a record's terminal handle; a call with no record yet falls
 // back to the launching backend and the run's name.
-func recordTerminal(rec refinerun.Record, backend string, issue int) RemoteTerminal {
+func recordTerminal(rec refinerun.Record, backend string, issue int, workflow string) RemoteTerminal {
 	if rec.Backend == "" {
-		return RemoteTerminal{Backend: backend, Name: refineRunName(issue)}
+		return RemoteTerminal{Backend: backend, Name: runName(issue, workflow)}
 	}
 	return RemoteTerminal{
 		Backend: rec.Backend, Name: rec.Name, Socket: rec.Socket, Session: rec.Session,

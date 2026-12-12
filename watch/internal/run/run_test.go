@@ -1721,11 +1721,23 @@ const (
 	rcWidgetsNote   = `remote-control: requested as "acme/widgets #42" (not a confirmed mobile connection)`
 	rcWidgetsPrompt = `'--remote-control=acme/widgets #42' '/cenci:refine 42'`
 
+	// #1704: the implement form of the same launch. Its session name carries the
+	// workflow so it never collides with the refine session of the same ticket.
+	rcImplementName   = "acme/widgets #42 implement"
+	rcImplementNote   = `remote-control: requested as "acme/widgets #42 implement" (not a confirmed mobile connection)`
+	rcImplementPrompt = `'--remote-control=acme/widgets #42 implement' '/cenci:implement 42'`
+
 	// The dry run's source line (#1703): where the Remote Control request came from.
 	rcSourceFlag   = "remote-control source: flag"
 	rcSourceConfig = "remote-control source: config"
 	rcSourceOff    = "remote-control source: off"
 )
+
+// rcImplementPlainDryRun is the dry-run output of an implement launch in dir that
+// requests no Remote Control: no named session, no pin, and the source line `off`.
+func rcImplementPlainDryRun(dir string) string {
+	return "session: work\nwindow:  42-implement\ncommand: cd " + shellQuote(dir) + " && cenci open -- '/cenci:implement 42'\ntemplate: built-in\n" + rcSourceOff + "\n"
+}
 
 // rcRepo creates a git repository named name under a fresh temp directory, with
 // an origin remote when origin is non-empty, and returns its absolute path.
@@ -1864,6 +1876,81 @@ func TestRunRemoteControlHerdrDryRun(t *testing.T) {
 	}
 }
 
+// P11/P13: an attended implement launch names the session
+// `<owner>/<repo> #<n> implement`, spawns a window named `<n>-implement`, and
+// forwards CENCI_ATTENDED=1 as the one command prefix after the cd and the launch
+// ID, in the dry run and the real launch alike. The note follows the spawn.
+func TestRunRemoteControlImplementNamesTheSessionAndPinsAttended(t *testing.T) {
+	for _, tc := range []struct {
+		name, attended, ticket, tail string
+	}{
+		{"plain", "", "42", "CENCI_ATTENDED=1 cenci open -- " + rcImplementPrompt},
+		{"inherited CENCI_ATTENDED=1", "1", "42", "CENCI_ATTENDED=1 cenci open -- " + rcImplementPrompt},
+		{"trailing context", "", "42 focus on the API", "CENCI_ATTENDED=1 cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42 focus on the API'"},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				unpinAttended(t)
+				if tc.attended != "" {
+					t.Setenv("CENCI_ATTENDED", tc.attended)
+				}
+				dir := rcRepo(t, "repo", rcWidgetsOrigin)
+
+				o, warn := rcCase(t, dir, "", mode.dryRun, func(opts *Opts) {
+					opts.Workflow, opts.Ticket = "implement", tc.ticket
+				})
+
+				if o.err != nil {
+					t.Fatalf("Run: %v", o.err)
+				}
+				requireNoURL(t, "stdout", o.out)
+				requireNoURL(t, "stderr", warn.String())
+				if mode.dryRun {
+					want := "session: work\nwindow:  42-implement\ncommand: cd " + shellQuote(dir) + " && " + tc.tail + "\ntemplate: built-in\n" + rcImplementNote + "\n" + rcSourceFlag + "\n"
+					if o.out != want {
+						t.Errorf("dry-run output = %q, want %q", o.out, want)
+					}
+					if warn.Len() != 0 {
+						t.Errorf("dry-run stderr = %q, want nothing", warn.String())
+					}
+					return
+				}
+				wantSpawn := "cd " + shellQuote(dir) + " && CENCI_RUN_LAUNCH_ID=" + rcLaunchID1 + " " + tc.tail
+				if len(o.ctrl.windows) != 1 || o.ctrl.windows[0] != (winCall{"=work", "42-implement", wantSpawn}) {
+					t.Errorf("windows = %+v, want one 42-implement window running %q", o.ctrl.windows, wantSpawn)
+				}
+				if len(o.ctrl.idsWindows) != 1 {
+					t.Errorf("NewWindowIDs windows = %+v, want the launch to use the id-returning call", o.ctrl.idsWindows)
+				}
+				if got := warn.String(); got != rcImplementNote+"\n" {
+					t.Errorf("stderr = %q, want the requested note %q", got, rcImplementNote)
+				}
+			})
+		}
+	}
+}
+
+// P11 on Herdr Core: the dry run prints the implement terminal name and session
+// name, and passes the attended pin `1` where the refine launch passes none.
+func TestRunRemoteControlImplementHerdrDryRun(t *testing.T) {
+	unpinAttended(t)
+	dir := rcRepo(t, "repo", rcWidgetsOrigin)
+
+	o, warn := rcCase(t, dir, "", true, func(opts *Opts) { opts.Workflow, opts.Backend = "implement", "herdr" })
+
+	if o.err != nil {
+		t.Fatalf("Run: %v", o.err)
+	}
+	wantTail := "cenci-run 1 '' cenci open -- " + rcImplementPrompt + "\ntemplate: built-in\n" + rcImplementNote + "\n" + rcSourceFlag + "\n"
+	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-implement\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
+		t.Errorf("dry-run output = %q, want a herdr-core command for 42-implement ending %q", o.out, wantTail)
+	}
+	requireNoURL(t, "stdout", o.out)
+	if warn.Len() != 0 {
+		t.Errorf("dry-run stderr = %q, want nothing", warn.String())
+	}
+}
+
 // The note is printed once the window exists, even when a later step fails with
 // ErrWindowSpawned; a window that never opens prints none.
 func TestRunRemoteControlNotePrintedOnlyAfterWindowOpens(t *testing.T) {
@@ -1910,8 +1997,21 @@ func TestRunRemoteControlRejectsUnsupportedCombinations(t *testing.T) {
 		prefix          = "--remote-control is not supported "
 		wantTicketError = prefix + "without a ticket whose first word is a positive integer"
 		wantOverride    = prefix + "with a config file that overrides agents.claude.workflows.refine or agents.claude.sandboxCommand"
+
+		// #1704: the implement form is refused for the same reasons, and its template
+		// refusal names the implement template.
+		wantOverrideImplement = prefix + "with a config file that overrides agents.claude.workflows.implement or agents.claude.sandboxCommand"
 	)
 	setTicket := func(ticket string) func(*Opts) { return func(o *Opts) { o.Ticket = ticket } }
+	// asImplement turns a refine row into the implement launch of the same ticket.
+	asImplement := func(set func(*Opts)) func(*Opts) {
+		return func(o *Opts) {
+			o.Workflow = "implement"
+			if set != nil {
+				set(o)
+			}
+		}
+	}
 	for _, tc := range []struct {
 		name, config, attended string
 		set                    func(*Opts)
@@ -1922,7 +2022,10 @@ func TestRunRemoteControlRejectsUnsupportedCombinations(t *testing.T) {
 		{"sandbox false in config", `{"sandbox":false}`, "", nil, prefix + `without the sandbox ("sandbox": false in @CONFIG@)`},
 		{"--agent codex", "", "", func(o *Opts) { o.Agent = "codex" }, prefix + `with agent "codex" (Claude only)`},
 		{"defaultAgent codex", `{"defaultAgent":"codex"}`, "", nil, prefix + `with agent "codex" (Claude only)`},
-		{"workflow implement", "", "", func(o *Opts) { o.Workflow = "implement" }, prefix + `with workflow "implement" (refine only)`},
+		// Only refine and implement may request Remote Control; any other workflow is
+		// refused, whatever agent it would run on.
+		{"workflow review", "", "", func(o *Opts) { o.Workflow = "review" }, prefix + `with workflow "review" (refine and implement only)`},
+		{"workflow ci-repair", "", "", func(o *Opts) { o.Workflow = "ci-repair" }, prefix + `with workflow "ci-repair" (refine and implement only)`},
 		{"no ticket", "", "", setTicket(""), wantTicketError},
 		{"blank ticket", "", "", setTicket("   "), wantTicketError},
 		{"non-numeric ticket", "", "", setTicket("fix-login"), wantTicketError},
@@ -1937,6 +2040,19 @@ func TestRunRemoteControlRejectsUnsupportedCombinations(t *testing.T) {
 		{"sandboxCommand override", `{"agents":{"claude":{"sandboxCommand":"my open"}}}`, "", nil, wantOverride},
 		{"inherited CENCI_ATTENDED=0", "", "0", nil, prefix + "with an inherited CENCI_ATTENDED other than 1"},
 		{"inherited CENCI_ATTENDED=true", "", "true", nil, prefix + "with an inherited CENCI_ATTENDED other than 1"},
+
+		// P12: the implement form has refine's checks.
+		{"implement unattended", "", "", asImplement(func(o *Opts) { o.Unattended = true }), prefix + "with --unattended"},
+		{"implement --no-sandbox", "", "", asImplement(func(o *Opts) { o.SandboxSet, o.Sandbox = true, false }), prefix + "without the sandbox (--no-sandbox)"},
+		{"implement sandbox false in config", `{"sandbox":false}`, "", asImplement(nil), prefix + `without the sandbox ("sandbox": false in @CONFIG@)`},
+		{"implement --agent codex", "", "", asImplement(func(o *Opts) { o.Agent = "codex" }), prefix + `with agent "codex" (Claude only)`},
+		{"implement no ticket", "", "", asImplement(setTicket("")), wantTicketError},
+		{"implement non-numeric ticket", "", "", asImplement(setTicket("fix-login")), wantTicketError},
+		{"implement args override", `{"agents":{"claude":{"workflows":{"implement":{"args":["--","/mine {ticket}"]}}}}}`, "", asImplement(nil), wantOverrideImplement},
+		{"implement sandboxArgs override", `{"agents":{"claude":{"workflows":{"implement":{"sandboxArgs":["--","/mine {ticket}"]}}}}}`, "", asImplement(nil), wantOverrideImplement},
+		{"implement sandboxCommand override", `{"agents":{"claude":{"sandboxCommand":"my open"}}}`, "", asImplement(nil), wantOverrideImplement},
+		{"implement inherited CENCI_ATTENDED=0", "", "0", asImplement(nil), prefix + "with an inherited CENCI_ATTENDED other than 1"},
+		{"implement inherited CENCI_ATTENDED=true", "", "true", asImplement(nil), prefix + "with an inherited CENCI_ATTENDED other than 1"},
 	} {
 		for _, mode := range runModes() {
 			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
@@ -1976,6 +2092,9 @@ func TestRunRemoteControlAcceptsAttendedAndNonOverridingFiles(t *testing.T) {
 		{"file overrides only the host command", "", `{"agents":{"claude":{"command":"my-claude"}}}`},
 		{"file overrides only the model", "", `{"agents":{"claude":{"model":"sonnet"}}}`},
 		{"file adds another workflow", "", `{"agents":{"claude":{"workflows":{"mine":{"args":["--","x"]}}}}}`},
+		// Each workflow checks its own template: an implement override does not make a
+		// refine launch ineligible.
+		{"file overrides only the implement template", "", `{"agents":{"claude":{"workflows":{"implement":{"args":["--","/mine {ticket}"]}}}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CENCI_ATTENDED", tc.attended)
@@ -2308,7 +2427,7 @@ func TestRunRequireRemoteControlRefusesALaunchThatRequestsNone(t *testing.T) {
 		{"key absent", `{}`, nil, []string{"--remote-control", "remoteControl.refine"}},
 		{"key false", `{"remoteControl":{"refine":false}}`, nil, []string{"--remote-control", "remoteControl.refine"}},
 		{"--no-remote-control with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.NoRemoteControl = true }, []string{"--no-remote-control"}},
-		{"other workflow with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Workflow = "implement" }, []string{"--remote-control"}},
+		{"other workflow with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Workflow = "review" }, []string{"--remote-control"}},
 		{"ineligible: unattended", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Unattended = true }, []string{"not supported with --unattended"}},
 		{"ineligible: no GitHub origin", rcConfigBody(""), func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") },
 			[]string{"no GitHub origin remote (owner/repo) to name the session"}},
@@ -2365,18 +2484,18 @@ func TestRunRequireRemoteControlRefusesALaunchThatRequestsNone(t *testing.T) {
 	}
 }
 
-// P24: the key means refine only. Another workflow prints no remote-control text,
-// in a dry run or a real one, and reserves nothing.
+// P24: the keys mean refine and implement only (#1704). Another workflow prints no
+// remote-control text, in a dry run or a real one, and reserves nothing, whichever
+// key is on.
 func TestRunConfigRemoteControlHasNoEffectOnOtherWorkflows(t *testing.T) {
 	for _, tc := range []struct{ workflow, agent string }{
 		{"review", "codex"}, // Claude has no review template
-		{"implement", "claude"},
 	} {
 		for _, mode := range runModes() {
 			t.Run(tc.workflow+"/"+mode.name, func(t *testing.T) {
 				w := newRCWorld(t)
 
-				res, err := w.run(w.cenciRun(rcConfigBody(""), func(o *Opts) {
+				res, err := w.run(w.cenciRun(`{"remoteControl":{"refine":true,"implement":true}}`, func(o *Opts) {
 					o.Workflow, o.Agent, o.DryRun = tc.workflow, tc.agent, mode.dryRun
 				}))
 
@@ -2399,11 +2518,12 @@ func TestRunConfigRemoteControlHasNoEffectOnOtherWorkflows(t *testing.T) {
 	}
 }
 
-// Decision 1: remoteControl.implement is parsed but only refine is consumed (#1704
-// wires implement up). A config that sets implement alone requests nothing for a
-// refine run (no argv element, no note, no record, source off) and nothing for an
-// implement run (no remote-control text, nothing reserved).
-func TestRunConfigRemoteControlImplementAloneRequestsNothing(t *testing.T) {
+// P15 and decision 1: each workflow reads only its own key (#1704). A config that
+// sets implement alone requests nothing for a refine run (no argv element, no note,
+// no record, source off), and requests Remote Control for an implement run exactly
+// as remoteControl.refine does for refine. A config that sets refine alone requests
+// nothing for an implement run.
+func TestRunConfigRemoteControlKeysAreReadPerWorkflow(t *testing.T) {
 	const implementOnly = `{"remoteControl":{"implement":true}}`
 
 	for _, mode := range runModes() {
@@ -2432,29 +2552,300 @@ func TestRunConfigRemoteControlImplementAloneRequestsNothing(t *testing.T) {
 			requireRanWithoutRemoteControl(t, w, res)
 		})
 
-		t.Run("implement/"+mode.name, func(t *testing.T) {
+		t.Run("implement with the implement key/"+mode.name, func(t *testing.T) {
 			w := newRCWorld(t)
 
-			res, err := w.run(w.cenciRun(implementOnly, func(o *Opts) {
-				o.Workflow, o.Agent, o.DryRun = "implement", "claude", mode.dryRun
-			}))
+			res, err := w.run(w.cenciRun(implementOnly, func(o *Opts) { o.Workflow, o.DryRun = "implement", mode.dryRun }))
 
 			if err != nil {
 				t.Fatalf("Run: %v", err)
 			}
-			if w.warn.Len() != 0 || strings.Contains(w.out.String(), "remote-control") {
-				t.Errorf("stderr = %q, stdout = %q, want no remote-control text", w.warn.String(), w.out.String())
+			if mode.dryRun {
+				want := "session: work\nwindow:  42-implement\ncommand: cd " + shellQuote(w.dir) + " && CENCI_ATTENDED=1 cenci open -- " + rcImplementPrompt +
+					"\ntemplate: built-in\n" + rcImplementNote + "\n" + rcSourceConfig + "\n"
+				if got := w.out.String(); got != want {
+					t.Errorf("dry-run output = %q, want %q", got, want)
+				}
+				if w.warn.Len() != 0 {
+					t.Errorf("dry-run stderr = %q, want nothing", w.warn.String())
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				return
 			}
-			w.requireWindows(0)
-			w.requireNoRecordFile()
-			if res.RequestedBy != "" || w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
-				t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls, len(w.issued))
+			requireState(t, res, StateLaunched)
+			if res.RequestedBy != RequestedByConfig || res.Workflow != "implement" || res.SessionName != rcImplementName {
+				t.Errorf("result = %+v, want a config-requested implement run named %q", res, rcImplementName)
 			}
-			if !mode.dryRun && (len(w.ctrl.windows) != 1 || strings.Contains(w.ctrl.windows[0].cmd, "--remote-control")) {
-				t.Errorf("windows = %+v, want one plain launch", w.ctrl.windows)
+			w.requireWindows(1)
+			if cmd := w.ctrl.idsWindows[0].cmd; !strings.HasSuffix(cmd, "CENCI_ATTENDED=1 cenci open -- "+rcImplementPrompt) {
+				t.Errorf("window command = %q, want the attended pin and the named session before the prompt", cmd)
+			}
+			if got := w.warn.String(); got != rcImplementNote+"\n" {
+				t.Errorf("stderr = %q, want only the requested note %q", got, rcImplementNote)
+			}
+			if _, err := os.Stat(w.storeDir); err != nil {
+				t.Errorf("the refine-run store directory: %v, want a reservation written", err)
+			}
+		})
+
+		t.Run("implement with the refine key only/"+mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res, err := w.run(w.cenciRun(rcConfigBody(""), func(o *Opts) { o.Workflow, o.DryRun = "implement", mode.dryRun }))
+
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if w.warn.Len() != 0 {
+				t.Errorf("stderr = %q, want nothing: the refine key is no request for implement and no off line", w.warn.String())
+			}
+			if mode.dryRun {
+				if got, want := w.out.String(), rcImplementPlainDryRun(w.dir); got != want {
+					t.Errorf("dry-run output = %q, want %q", got, want)
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				return
+			}
+			requireRanWithoutRemoteControl(t, w, res)
+			if cmd := w.ctrl.windows[0].cmd; strings.Contains(cmd, "CENCI_ATTENDED") {
+				t.Errorf("window command = %q, want CENCI_ATTENDED left unset without Remote Control", cmd)
 			}
 		})
 	}
+}
+
+// P15: an implement config request the launch cannot honor still launches, with one
+// `remote-control: off:` line naming the reason; the template refusal names the
+// implement template. An --unattended launch runs plain with its CENCI_ATTENDED=0
+// pin and never gets the Remote Control pin.
+func TestRunConfigRemoteControlImplementIneligibleLaunchRunsWithoutItAndSaysWhy(t *testing.T) {
+	const implementKey = `"remoteControl":{"implement":true}`
+	for _, tc := range []struct {
+		name, config, attended string
+		tweak                  func(t *testing.T, o *Opts)
+		reason                 string
+		wantCmdPrefix          string
+	}{
+		{"unattended", "{" + implementKey + "}", "", func(_ *testing.T, o *Opts) { o.Unattended = true }, "not supported with --unattended", "CENCI_ATTENDED=0 "},
+		{"implement template override", "{" + implementKey + `,"agents":{"claude":{"workflows":{"implement":{"args":["--","/mine {ticket}"]}}}}}`, "", nil,
+			"not supported with a config file that overrides agents.claude.workflows.implement or agents.claude.sandboxCommand", ""},
+		{"sandboxCommand override", "{" + implementKey + `,"agents":{"claude":{"sandboxCommand":"my open"}}}`, "", nil,
+			"not supported with a config file that overrides agents.claude.workflows.implement or agents.claude.sandboxCommand", ""},
+		{"inherited CENCI_ATTENDED=0", "{" + implementKey + "}", "0", nil, "not supported with an inherited CENCI_ATTENDED other than 1", ""},
+		{"agent codex", "{" + implementKey + "}", "", func(_ *testing.T, o *Opts) { o.Agent = "codex" }, `not supported with agent "codex" (Claude only)`, ""},
+		{"no GitHub origin", "{" + implementKey + "}", "", func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") }, "no GitHub origin remote (owner/repo) to name the session", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+			if tc.attended != "" {
+				t.Setenv("CENCI_ATTENDED", tc.attended)
+			}
+
+			res, err := w.run(w.cenciRun(tc.config, func(o *Opts) {
+				o.Workflow = "implement"
+				if tc.tweak != nil {
+					tc.tweak(t, o)
+				}
+			}))
+
+			if err != nil {
+				t.Fatalf("Run: %v, want a plain launch: a config request that cannot be honored is not an error", err)
+			}
+			requireOneOffLine(t, w, tc.reason)
+			requireRanWithoutRemoteControl(t, w, res)
+			cmd := w.ctrl.windows[0].cmd
+			if tc.wantCmdPrefix != "" && !strings.Contains(cmd, tc.wantCmdPrefix) {
+				t.Errorf("window command = %q, want it to keep %q", cmd, tc.wantCmdPrefix)
+			}
+			if strings.Contains(cmd, "CENCI_ATTENDED=1") {
+				t.Errorf("window command = %q, want no Remote Control pin for a launch without Remote Control", cmd)
+			}
+		})
+	}
+}
+
+// P15: --no-remote-control launches an implement run plain whatever the key says:
+// nothing on stderr, no pin, nothing reserved, and a dry run that says the source
+// is off.
+func TestRunNoRemoteControlLaunchesImplementPlainWhateverTheKeySays(t *testing.T) {
+	for _, tc := range []struct{ name, config string }{
+		{"key on", `{"remoteControl":{"implement":true}}`},
+		{"key off", `{"remoteControl":{"implement":false}}`},
+	} {
+		for _, mode := range runModes() {
+			t.Run(tc.name+"/"+mode.name, func(t *testing.T) {
+				w := newRCWorld(t)
+
+				res, err := w.run(w.cenciRun(tc.config, func(o *Opts) {
+					o.Workflow, o.NoRemoteControl, o.DryRun = "implement", true, mode.dryRun
+				}))
+
+				if err != nil {
+					t.Fatalf("Run: %v", err)
+				}
+				if w.warn.Len() != 0 {
+					t.Errorf("stderr = %q, want nothing: no request, no off line", w.warn.String())
+				}
+				w.requireWindows(0)
+				w.requireNoRecordFile()
+				if res.RequestedBy != "" || w.ledger.peeks != 0 || w.placementCalls != 0 {
+					t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls)
+				}
+				if mode.dryRun {
+					if got, want := w.out.String(), rcImplementPlainDryRun(w.dir); got != want {
+						t.Errorf("dry-run output = %q, want %q", got, want)
+					}
+					return
+				}
+				if len(w.ctrl.windows) != 1 || strings.Contains(w.ctrl.windows[0].cmd, "--remote-control") || strings.Contains(w.ctrl.windows[0].cmd, "CENCI_ATTENDED") {
+					t.Errorf("windows = %+v, want one plain launch with no Remote Control and no attended pin", w.ctrl.windows)
+				}
+			})
+		}
+	}
+}
+
+// P15: an explicit --remote-control on implement stays strict whatever the key
+// says, and launches with the flag as its source with the key off.
+func TestRunExplicitRemoteControlOnImplementStaysStrictWhateverTheKeySays(t *testing.T) {
+	for _, config := range []string{`{"remoteControl":{"implement":true}}`, `{"remoteControl":{"implement":false}}`, `{}`} {
+		t.Run("unattended/"+config, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			_, err := w.run(w.cenciRun(config, func(o *Opts) { o.Workflow, o.RemoteControl, o.Unattended = "implement", true, true }))
+
+			if want := "--remote-control is not supported with --unattended"; err == nil || err.Error() != want || !errors.Is(err, ErrRemoteControlUnsupported) {
+				t.Fatalf("Run err = %v, want %q", err, want)
+			}
+			if len(w.ctrl.windows) != 0 || len(w.ctrl.socketCalls) != 0 || w.warn.Len() != 0 {
+				t.Errorf("windows = %+v, controller calls = %+v, stderr = %q, want nothing spawned and no off line", w.ctrl.windows, w.ctrl.socketCalls, w.warn.String())
+			}
+			w.requireNoRecordFile()
+		})
+	}
+
+	t.Run("flag with the key off still launches and says flag", func(t *testing.T) {
+		w := newRCWorld(t)
+
+		res, err := w.run(w.cenciRun(`{"remoteControl":{"implement":false}}`, func(o *Opts) { o.Workflow, o.RemoteControl = "implement", true }))
+
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		requireState(t, res, StateLaunched)
+		if res.RequestedBy != RequestedByFlag {
+			t.Errorf("requestedBy = %q, want %q", res.RequestedBy, RequestedByFlag)
+		}
+	})
+}
+
+// P16/P32: a dispatch-launched implement session (Unattended, a plan path as the
+// ticket, the issue number as the window ticket, none of the CLI fields) on a host
+// with remoteControl.implement true gets no --remote-control argv element, no
+// CENCI_ATTENDED=1, no record, no ledger read and no remote-control: line, in a dry
+// run and a real launch alike.
+func TestRunDispatchLaunchedImplementIgnoresTheConfigKey(t *testing.T) {
+	for _, mode := range runModes() {
+		t.Run(mode.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			res, err := w.run(func(o *Opts) {
+				o.RemoteControl = false
+				o.ConfigPath = writeConfigFile(t, `{"remoteControl":{"implement":true,"refine":true}}`)
+				o.Workflow, o.Ticket, o.WindowTicket = "implement", ".plans/42-feature.md", "42"
+				o.Unattended, o.DryRun = true, mode.dryRun
+			})
+
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			text := w.out.String()
+			if mode.dryRun {
+				if !strings.Contains(text, "window:  42-implement\n") || !strings.Contains(text, "&& CENCI_ATTENDED=0 cenci open -- ") {
+					t.Errorf("dry-run output = %q, want the plain unattended launch of 42-implement", text)
+				}
+			} else {
+				if len(w.ctrl.windows) != 1 || w.ctrl.windows[0].name != "42-implement" || len(w.ctrl.idsWindows) != 0 {
+					t.Fatalf("windows = %+v (ids %+v), want one plain NewWindow named 42-implement", w.ctrl.windows, w.ctrl.idsWindows)
+				}
+				text = w.ctrl.windows[0].cmd
+				if !strings.HasPrefix(text, "cd "+shellQuote(w.dir)+" && CENCI_ATTENDED=0 cenci open -- ") {
+					t.Errorf("window command = %q, want the unattended pin after the cd and nothing else", text)
+				}
+			}
+			for _, banned := range []string{"--remote-control", "CENCI_ATTENDED=1", "CENCI_RUN_LAUNCH_ID", "remote-control"} {
+				if strings.Contains(text, banned) || strings.Contains(w.warn.String(), banned) {
+					t.Errorf("launch %q / stderr %q carries %q, want no Remote Control text or pin", text, w.warn.String(), banned)
+				}
+			}
+			w.requireWindows(0)
+			w.requireNoRecordFile()
+			if res.RequestedBy != "" || res.State != StateUnknown || w.ledger.peeks != 0 || w.placementCalls != 0 || len(w.issued) != 0 {
+				t.Errorf("result = %+v, ledger peeks = %d, placement calls = %d, launch IDs = %d, want nothing reserved", res, w.ledger.peeks, w.placementCalls, len(w.issued))
+			}
+		})
+	}
+}
+
+// P15: with RequireRemoteControl (--json) an implement launch that no request
+// reaches is refused naming remoteControl.implement, and an accepted request
+// reports who asked.
+func TestRunRequireRemoteControlOnImplementNamesItsOwnKey(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		tweak        func(o *Opts)
+		want         []string
+	}{
+		{"key absent", `{}`, nil, []string{"--remote-control", "remoteControl.implement"}},
+		{"only the refine key on", rcConfigBody(""), nil, []string{"--remote-control", "remoteControl.implement"}},
+		{"--no-remote-control with the key on", `{"remoteControl":{"implement":true}}`, func(o *Opts) { o.NoRemoteControl = true }, []string{"--no-remote-control"}},
+		{"ineligible: unattended", `{"remoteControl":{"implement":true}}`, func(o *Opts) { o.Unattended = true },
+			[]string{"remoteControl.implement is true but is off for this launch", "not supported with --unattended"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRCWorld(t)
+
+			_, err := w.run(w.cenciRun(tc.config, func(o *Opts) {
+				o.Workflow, o.RequireRemoteControl = "implement", true
+				if tc.tweak != nil {
+					tc.tweak(o)
+				}
+			}))
+
+			if !errors.Is(err, ErrRemoteControlRequired) || errors.Is(err, ErrWindowSpawned) {
+				t.Fatalf("Run err = %v, want ErrRemoteControlRequired", err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error = %q, want it to name %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "remoteControl.refine") {
+				t.Errorf("error = %q, want it to name the implement key, not the refine key", err)
+			}
+			requireNoURL(t, "error", err.Error())
+			if len(w.ctrl.windows) != 0 || w.warn.Len() != 0 {
+				t.Errorf("windows = %+v, stderr = %q, want nothing spawned and no off line", w.ctrl.windows, w.warn.String())
+			}
+			w.requireNoRecordFile()
+		})
+	}
+
+	t.Run("accepted: config request", func(t *testing.T) {
+		w := newRCWorld(t)
+
+		res, err := w.run(w.cenciRun(`{"remoteControl":{"implement":true}}`, func(o *Opts) { o.Workflow, o.RequireRemoteControl = "implement", true }))
+
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		requireState(t, res, StateLaunched)
+		if res.RequestedBy != RequestedByConfig {
+			t.Errorf("requestedBy = %q, want %q", res.RequestedBy, RequestedByConfig)
+		}
+	})
 }
 
 // P7/P22: a dry run names where the request came from on its own line after the
