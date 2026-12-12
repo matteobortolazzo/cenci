@@ -646,6 +646,9 @@ never re-prompted, narrowed, or removed. `/cenci:configure --all` re-offers it w
 "Keep current block(s) (Recommended)" pre-selected; choosing "Remove the block(s)"
 deletes the top-level block and every `projects[]` block.
 
+When it scaffolds the block, `/cenci:configure` offers `maxSize` with `S` recommended (`M` scaffolds 30 files / 2,000 lines caps).
+The offer is a follow-up asked only after the scaffold is chosen, and an existing block is never offered it and never widened.
+
 ### 4. Arm the merge
 
 Fleet switch, in `~/.config/cenci/config.json`:
@@ -674,9 +677,15 @@ This setting governs refinement's label writes; it does not revoke existing
 grants until a ticket is refined again. To stop merges immediately, use
 `cenci automerge off` or remove the relevant issue's `automerge:ok` label.
 
+Refinement also withholds a ticket larger than the repo's effective `maxSize` (the most
+restrictive one across every `automerge` block; `S` when none sets it), even when the
+refiner returned `grant`. For this check a split parent is judged by its largest child letter, so in an `M` repo a split parent sized L is not withheld for its own aggregate when every child is S or M.
+
 A ticket without `automerge:ok` says why in its informational `### Automation`
 section: the effective verdict, the refiner's reason, and the deciding factor (the
-override that withheld it, or `none` when the refiner's own verdict stood).
+override that withheld it, or `none` when the refiner's own verdict stood). A size
+withhold reads `size <letter> exceeds automerge maxSize <size>` there, and it is always
+the last factor listed.
 babysit reads only the label, so editing that section grants nothing. If a later
 phase 9 hold removes the label, a `cenci-automerge-revoked` comment on the ticket
 explains why. Tickets refined before this section existed carry none until they are

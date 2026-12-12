@@ -4,7 +4,8 @@
 #
 # Usage:
 #   automation-section.sh render --policy off|eligible --browser-required true|false \
-#       --visual-check true|false --registry <file> --key parent|K/N \
+#       --visual-check true|false --size S|M|L --max-size S|M \
+#       [--child-size S|M|L ...] --registry <file> --key parent|K/N \
 #       [--title-file <file>] --out <file>
 #   automation-section.sh insert --body <file> --section <file>
 #   automation-section.sh count --body <file>
@@ -44,11 +45,18 @@
 # --out is removed as soon as it is parsed, so a failed render never leaves a
 # stale usable section behind.
 #
+# --size is the ticket's size letter and --max-size the repo's effective
+# automerge.maxSize (S or M; L is never automergeable); both are required. A
+# split parent passes one --child-size per child (--key parent only): the largest
+# child letter is then the judged letter and the parent's own --size is ignored.
+#
 # The effective verdict is `grant` only when the policy is `eligible`, the
-# refiner said `grant`, and neither safety override holds. Deciding factor lists
+# refiner said `grant`, and no safety override holds. Deciding factor lists
 # EVERY override whose condition holds, whatever the refiner said, in this fixed
 # order, joined by `, `: verdict missing or malformed, refinement.automerge not
-# eligible, browserRequired, visual-check signal; `none` when no override holds.
+# eligible, browserRequired, visual-check signal, `size <letter> exceeds
+# automerge maxSize <size>` (the judged letter outranks --max-size; S < M < L);
+# `none` when no override holds.
 # The rationale is stored as one sanitized line: whitespace and newlines collapse
 # to single spaces, control characters go, `<!--` is defused, it is capped at 300
 # bytes and an empty one becomes `none given`.
@@ -84,10 +92,20 @@ F_BROWSER='browserRequired'
 F_VISUAL='visual-check signal'
 REASON_CAP=300
 
+# size_rank <letter> -- sets RANK to 1, 2 or 3 for S, M or L and 0 for anything else.
+size_rank() {
+  case "$1" in
+    S) RANK=1 ;;
+    M) RANK=2 ;;
+    L) RANK=3 ;;
+    *) RANK=0 ;;
+  esac
+}
+
 die() { echo "automation-section.sh: $*" >&2; exit 2; }
 usage() {
-  echo "usage: automation-section.sh render --policy off|eligible --browser-required true|false --visual-check true|false --registry <file> --key parent|K/N [--title-file <file>] --out <file>" >&2
-  echo "       (--title-file is required for a K/N key and rejected for parent)" >&2
+  echo "usage: automation-section.sh render --policy off|eligible --browser-required true|false --visual-check true|false --size S|M|L --max-size S|M [--child-size S|M|L ...] --registry <file> --key parent|K/N [--title-file <file>] --out <file>" >&2
+  echo "       (--title-file is required for a K/N key and rejected for parent; --child-size is allowed only with --key parent)" >&2
   echo "       automation-section.sh insert --body <file> --section <file>" >&2
   echo "       automation-section.sh count --body <file>" >&2
   exit 2
@@ -169,11 +187,16 @@ count_verdict_positions() {
 
 cmd_render() {
   local policy="" browser="" visual="" registry="" key="" out="" title_file="" title="" have_title_file=0
+  local size="" max_size="" child_size judged largest_child="" rank_child rank_largest judged_rank
+  local -a child_sizes=()
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --policy) [[ $# -ge 2 ]] || usage; policy="$2"; shift 2 ;;
       --browser-required) [[ $# -ge 2 ]] || usage; browser="$2"; shift 2 ;;
       --visual-check) [[ $# -ge 2 ]] || usage; visual="$2"; shift 2 ;;
+      --size) [[ $# -ge 2 ]] || usage; size="$2"; shift 2 ;;
+      --max-size) [[ $# -ge 2 ]] || usage; max_size="$2"; shift 2 ;;
+      --child-size) [[ $# -ge 2 ]] || usage; child_sizes+=("$2"); shift 2 ;;
       --registry) [[ $# -ge 2 ]] || usage; registry="$2"; shift 2 ;;
       --key) [[ $# -ge 2 ]] || usage; key="$2"; shift 2 ;;
       --title-file) [[ $# -ge 2 ]] || usage; title_file="$2"; have_title_file=1; shift 2 ;;
@@ -199,6 +222,27 @@ cmd_render() {
     true | false) ;;
     *) die "--visual-check must be exactly true or false, got: ${visual:-<missing>}" ;;
   esac
+  case "${size}" in
+    S | M | L) ;;
+    *) die "--size must be exactly S, M or L, got: ${size:-<missing>}" ;;
+  esac
+  case "${max_size}" in
+    S | M) ;;
+    *) die "--max-size must be exactly S or M, got: ${max_size:-<missing>}" ;;
+  esac
+  # The judged letter is the ticket's own, unless a split parent passes its
+  # children: then the largest child letter is judged and --size is ignored.
+  judged="${size}"
+  for child_size in ${child_sizes[@]+"${child_sizes[@]}"}; do
+    case "${child_size}" in
+      S | M | L) ;;
+      *) die "--child-size must be exactly S, M or L, got: ${child_size:-<missing>}" ;;
+    esac
+    size_rank "${child_size}"; rank_child=${RANK}
+    size_rank "${largest_child}"; rank_largest=${RANK}
+    if [[ ${rank_child} -gt ${rank_largest} ]]; then largest_child="${child_size}"; fi
+  done
+  if [[ -n "${largest_child}" ]]; then judged="${largest_child}"; fi
   if [[ "${key}" != "parent" ]] && ! [[ "${key}" =~ ^[1-9][0-9]*/[1-9][0-9]*$ ]]; then
     die "--key must be parent or K/N (positive integers), got: ${key:-<missing>}"
   fi
@@ -211,6 +255,7 @@ cmd_render() {
   if [[ "${key}" == "parent" ]]; then
     [[ ${have_title_file} -eq 0 ]] || die "--title-file is not allowed with --key parent"
   else
+    [[ ${#child_sizes[@]} -eq 0 ]] || die "--child-size is only allowed with --key parent, got key: ${key}"
     [[ ${have_title_file} -eq 1 ]] || die "--title-file is required for a child key (${key})"
     [[ -n "${title_file}" && -f "${title_file}" && -r "${title_file}" ]] || die "title file is not readable: ${title_file:-<missing>}"
     title="$(cat -- "${title_file}" && printf x)" || die "cannot read the title file ${title_file}"
@@ -292,6 +337,9 @@ cmd_render() {
   if [[ "${policy}" != "eligible" ]]; then deciding="${deciding:+${deciding}, }${F_POLICY}"; fi
   if [[ "${browser}" == "true" ]]; then deciding="${deciding:+${deciding}, }${F_BROWSER}"; fi
   if [[ "${visual}" == "true" ]]; then deciding="${deciding:+${deciding}, }${F_VISUAL}"; fi
+  size_rank "${judged}"; judged_rank=${RANK}
+  size_rank "${max_size}"
+  if [[ ${judged_rank} -gt ${RANK} ]]; then deciding="${deciding:+${deciding}, }size ${judged} exceeds automerge maxSize ${max_size}"; fi
   if [[ ${malformed} -eq 0 && "${VERDICT}" == "grant" && -z "${deciding}" ]]; then effective="grant"; fi
   [[ -n "${deciding}" ]] || deciding="none"
 
@@ -315,7 +363,7 @@ cmd_render() {
 # valid_deciding <text after "Deciding factor: "> -- `none`, or the known
 # factors in the fixed order, each at most once, joined by `, `.
 valid_deciding() {
-  local rest="$1" f idx last=0 split
+  local rest="$1" f idx last=0 split judged_rank
   [[ "${rest}" != "none" ]] || return 0
   while :; do
     split=0
@@ -328,6 +376,13 @@ valid_deciding() {
       "${F_POLICY}") idx=2 ;;
       "${F_BROWSER}") idx=3 ;;
       "${F_VISUAL}") idx=4 ;;
+      # `size <letter> exceeds automerge maxSize <size>`: only for a pair that
+      # really exceeds (M>S, L>S, L>M), so a rank-0 letter never passes.
+      "size "?" exceeds automerge maxSize "?)
+        size_rank "${f:5:1}"; judged_rank=${RANK}
+        size_rank "${f: -1}"
+        [[ ${RANK} -ge 1 && ${RANK} -le 2 && ${judged_rank} -gt ${RANK} ]] || return 1
+        idx=5 ;;
       *) return 1 ;;
     esac
     [[ ${idx} -gt ${last} ]] || return 1

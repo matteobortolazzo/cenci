@@ -13,7 +13,7 @@ Read this file on every run, after `phases/ci-dockerfile.md` (see `SKILL.md` `##
    answered `lean`, `automergeAnswer` contributes the scaffolded `automerge` key only
    when question 14 in `phases/autonomy-settings.md` was asked and answered "Scaffold a starter block for hand
    review", and `refinementAnswer` contributes a `refinement: { "autonomy": "lean" }` key
-   only when question 15 in `phases/autonomy-settings.md` was asked and answered `lean` — a declined answer contributes no key. When any of the three questions was skipped
+   only when question 15 in `phases/autonomy-settings.md` was asked and answered `lean` — a declined answer contributes no key. `automergeAnswer` is the scaffold template, or the template merged with the `cenci:automerge-scaffold-m` block when the size answer is `M` (the size follow-up in question 14), composed before any overlay runs; the merge must exit 0 and pass `jq -e 'type == "object"'` like every overlay, and if that merge fails validation, the S template is written and the `M` answer is reported as not applied. When any of the three questions was skipped
    because its key was already present in `existingConfig` (or carried on a delta run),
    there is no collected answer to overlay — the existing value simply survives the merge
    semantics above untouched. Under `--all`, a collected "Switch to …" answer for question

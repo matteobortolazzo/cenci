@@ -60,11 +60,13 @@ Detection` in `SKILL.md`):
     enable automerge by itself — it only seeds a deny-by-default policy that a human must
     still review, and the fleet-wide `automerge.enabled` switch (see
     `docs/autonomous-loop.md`) stays off until you flip it separately. This section never
-    invents a risk policy field-by-field — it's a binary choice between no block and a
-    conservative starter block."
+    invents a risk policy field-by-field — it offers either no block or a conservative
+    starter block whose size (`S` or `M`) you pick in a follow-up."
     - Options: "Skip — no block (deny-by-default) (Recommended)", "Scaffold a starter
       block for hand review"
     - Declining omits the `automerge` key entirely — no `automerge` key is written.
+    - **Size follow-up** (asked via `AskUserQuestion` only after "Scaffold a starter block for hand review" is chosen): "How large may an automerged ticket be? `S` keeps a founder skim of every merge; `M` merges M tickets with bot review only."
+      Options: "`S` — 10 files / 400 lines (Recommended)", "`M` — 30 files / 2,000 lines". The size is never asked when question 14 is skipped, so "Skip — no block (deny-by-default) (Recommended)" stays the recommended answer of question 14. `/cenci:refine` withholds `automerge:ok` from any ticket above the chosen `maxSize`.
     - On "Scaffold a starter block for hand review", seed `protectedPaths` from the union
       of three sources, deduplicated, additive only, never narrowing any of them: (a) the
       **full** mandatory baseline of category globs — the complete implement Sensitive-path
@@ -141,6 +143,7 @@ Detection` in `SKILL.md`):
     ".github/",
     ".cenci/"
   ],
+  "maxSize": "S",
   "maxChangedFiles": 10,
   "maxDiffLines": 400,
   "mergeMethod": "squash"
@@ -148,10 +151,23 @@ Detection` in `SKILL.md`):
 ```
 <!-- cenci:automerge-scaffold:end -->
 
+      The template is the `S` policy. When `M` is chosen, `automergeAnswer` is the template above merged with the `cenci:automerge-scaffold-m` block, before any overlay runs. The block raises only the size and its two caps, so `protectedPaths` and `mergeMethod` stay exactly as the template has them:
+
+<!-- cenci:automerge-scaffold-m:begin -->
+```json
+{
+  "maxSize": "M",
+  "maxChangedFiles": 30,
+  "maxDiffLines": 2000
+}
+```
+<!-- cenci:automerge-scaffold-m:end -->
+
       In a monorepo, this scaffold is always written as a single top-level block (never
       per-`projects[]` blocks) — a complete, valid, most-restrictive policy on its own
       that needs no per-project path derivation; the PR-body review flag (step 7 in `phases/commit-pr.md`) tells the
       human to consider splitting it into per-project blocks if that fits the repo better.
+    - A present `automerge` block is never offered the size question and never widened, on a delta run and under `--all`: it is reported verbatim, and its `maxSize` (or its absence, which counts as `S`) is left exactly as written.
 
     - **`--all` with `automerge` present** (top-level or in any `projects[]` entry; per the keep-or-change rule in `SKILL.md`'s `### Question Defaults`): never
       offer the scaffold. Ask "An `automerge` policy block is already present. Keep it or

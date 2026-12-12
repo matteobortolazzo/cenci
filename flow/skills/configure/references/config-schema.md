@@ -358,7 +358,12 @@ legacy one.
     stage (`ticket size exceeds automerge maxSize`), and the file and line caps are further
     capped by the bound of the smallest closing-ticket letter. Setting `"M"` adds no merge
     condition beyond the existing chain, so an `M` opt-in merges M PRs with bot review only
-    (see `flow/docs/ticket-sizing.md`). `/cenci:configure` does not write this key.
+    (see `flow/docs/ticket-sizing.md`). `/cenci:configure` offers `S` (Recommended) or `M`
+    when it scaffolds a block and writes `automerge.maxSize` with the matching caps; it never
+    widens a block that is already present. `/cenci:refine` withholds `automerge:ok` from a
+    ticket whose size letter exceeds the effective `maxSize` (the most restrictive across
+    every block; a split parent is judged by its largest child letter), so the label is not
+    granted to a ticket babysit would hold at its `size` stage.
   - `automerge.mergeMethod` — one of `"squash"`, `"merge"`, `"rebase"`; defaults to
     `"squash"` when omitted. The field stays readable for configuration compatibility, but
     only `"squash"` is ever executed at merge time: a `"merge"` or `"rebase"` value produces
