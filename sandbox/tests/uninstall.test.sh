@@ -520,6 +520,38 @@ assert_not_contains "${UNINSTALL_OUTPUT}" "lazyboards and ${board_config}"
 cmp "${go_board}" "${WORK}/original-go-board"
 [[ "$(cat "${board_config}")" == "columns: [sentinel-user-config]" ]]
 
+echo "case: removing a managed binary preserves config shared with a separate lazyboards on PATH"
+prepare_full_layout lazyboards-both
+add_lazyboards "${LAYOUT_HOME}"
+external="${LAYOUT_BIN}/lazyboards"
+printf '#!/bin/sh\necho external\n' >"${external}"
+chmod +x "${external}"
+board_config="${LAYOUT_HOME}/.config/lazyboards/config.yml"
+run_uninstall -- --yes --lazyboards
+[[ "${UNINSTALL_EXIT}" -eq 0 ]]
+assert_not_contains "${UNINSTALL_OUTPUT}" "${board_config}"
+[[ ! -e "${LAYOUT_HOME}/.local/bin/lazyboards" && -x "${external}" ]]
+[[ "$(cat "${board_config}")" == 'columns: []' ]]
+
+echo "case: uninstall preserves config if the Go bin directory is missing from PATH"
+for location in default gobin gopath; do
+    prepare_full_layout "lazyboards-off-path-${location}"
+    add_lazyboards "${LAYOUT_HOME}"
+    go_dir="${LAYOUT_HOME}/go/bin"
+    go_env=()
+    case "${location}" in
+        gobin) go_dir="${LAYOUT_HOME}/custom bin"; go_env=("GOBIN=${go_dir}") ;;
+        gopath) go_dir="${LAYOUT_HOME}/gopath/bin"; go_env=("GOPATH=${LAYOUT_HOME}/gopath:${LAYOUT_HOME}/other") ;;
+    esac
+    mkdir -p "${go_dir}"
+    mv "${LAYOUT_HOME}/.local/bin/lazyboards" "${go_dir}/lazyboards"
+    board_config="${LAYOUT_HOME}/.config/lazyboards/config.yml"
+    run_uninstall ${go_env[@]+"${go_env[@]}"} -- --yes --lazyboards
+    [[ "${UNINSTALL_EXIT}" -eq 0 && -x "${go_dir}/lazyboards" ]]
+    assert_not_contains "${UNINSTALL_OUTPUT}" "${board_config}"
+    [[ "$(cat "${board_config}")" == 'columns: []' ]]
+done
+
 # --- case 7: rc-file invariant -------------------------------------------------
 echo "case: uninstall never edits shell rc files, and prints a manual removal note naming the file and line"
 prepare_full_layout rc-invariant

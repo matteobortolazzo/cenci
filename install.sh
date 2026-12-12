@@ -1510,7 +1510,11 @@ run_doctor() {
 			warn "lazyboards PATH resolution needs attention"
 		fi
 	elif [ "$BOARD_SOURCE" = external ]; then
-		ok "lazyboards installed at $BOARD_BIN (managed externally)"
+		if type -P lazyboards >/dev/null; then
+			ok "lazyboards installed at $BOARD_BIN (managed externally)"
+		else
+			warn "lazyboards is outside PATH. Add ${BOARD_BIN%/*} to PATH to use it."
+		fi
 	elif [ "$MODE" = doctor ]; then
 		warn "lazyboards not installed — optional; install with: cenci-installer --lazyboards"
 	elif [ "$LAZYBOARDS" = yes ]; then
@@ -2727,9 +2731,33 @@ detect_lazyboards() {
 		else
 			BOARD_SOURCE=external # An unreadable binary is never safe to replace.
 		fi
-	elif BOARD_BIN="$(type -P lazyboards)" && [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ]; then
+	elif [ -L "$BOARD_BIN" ] && [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ]; then
+		BOARD_SOURCE=external
+	elif BOARD_BIN="$(external_lazyboards_path)"; then
 		BOARD_SOURCE=external
 	fi
+}
+
+# A second installation may share config even when cenci's copy comes
+# first on PATH. A non-login shell can also omit Go's bin directory.
+external_lazyboards_path() {
+	local path dir root="${GOPATH:-}" managed="$HOME/.local/bin/lazyboards"
+	while IFS= read -r path; do
+		if [ -f "$path" ] && [ -x "$path" ] && ! [ "$path" -ef "$managed" ]; then
+			printf '%s\n' "$path"
+			return 0
+		fi
+	done < <(type -aP lazyboards 2>/dev/null)
+	root="${root%%:*}"
+	for dir in "${GOBIN:-}" "${root:+$root/bin}" "$HOME/go/bin"; do
+		[[ "$dir" = /* ]] || continue
+		path="$dir/lazyboards"
+		if [ -f "$path" ] && [ -x "$path" ] && ! [ "$path" -ef "$managed" ]; then
+			printf '%s\n' "$path"
+			return 0
+		fi
+	done
+	return 1
 }
 
 # lazyboards_latest_version resolves the newest release by following the
@@ -2960,6 +2988,8 @@ lazyboards_installed_version() {
 # install the binary at ~/.local/bin/lazyboards.
 install_lazyboards_binary() {
 	local ver="$1" goos sumtool archive url_base tmp sum dest_dir dest staged staged_ver
+	local replace=-n
+	if [ "$BOARD_SOURCE" = cenci ]; then replace=-f; fi
 	case "$OS" in
 	macos) goos=darwin ;;
 	*) goos=linux ;;
@@ -3029,13 +3059,24 @@ install_lazyboards_binary() {
 		rm -rf "$tmp"
 		return 1
 	fi
-	if ! mv -f "$staged" "$dest"; then
+	# A separate install may have finished while the release downloaded.
+	# Only a previously managed file is eligible for replacement. With
+	# mv -n, a skipped move can exit successfully and leave the stage behind.
+	detect_lazyboards
+	if [ "$BOARD_SOURCE" = external ]; then
+		rm -f "$staged"
+		rm -rf "$tmp"
+		return 0
+	fi
+	if ! mv "$replace" "$staged" "$dest" || [ -e "$staged" ]; then
 		fail "lazyboards: could not atomically install to $dest"
 		rm -f "$staged"
 		rm -rf "$tmp"
 		return 1
 	fi
 	rm -rf "$tmp"
+	BOARD_SOURCE=cenci
+	BOARD_BIN="$dest"
 	ok "lazyboards v${ver} installed → ~/.local/bin/lazyboards"
 }
 
@@ -3053,34 +3094,43 @@ verify_lazyboards_resolution() {
 	detail_ok "lazyboards command resolves to the managed binary"
 }
 
-step_lazyboards_setup() {
+refresh_lazyboards() {
 	local installed_ver latest_ver
-	[ "$LAZYBOARDS" != no ] || return 0
-	# Even an explicit request is satisfied by a working external command.
-	# Installing a second copy would create a permanent PATH conflict.
-	if [ "$BOARD_SOURCE" = external ]; then
-		if [ "$MODE" = update ]; then ok "lazyboards · managed externally"; fi
-		return 0
-	fi
-	[ "$BOARD_SOURCE" = cenci ] || [ "$LAZYBOARDS" = yes ] || return 0
-
 	step "Setting up lazyboards"
 	installed_ver="$(lazyboards_installed_version || true)"
 	if ! latest_ver="$(lazyboards_latest_version)"; then
 		fail "could not resolve the latest lazyboards release — see https://github.com/${LAZYBOARDS_REPO}/releases"
-		INSTALL_FAILED=1
-		return 0
+		return 1
 	fi
 	if [ -n "$installed_ver" ] && [ "$installed_ver" = "$latest_ver" ]; then
 		ok "lazyboards v${installed_ver} is already up to date"
-	elif ! install_lazyboards_binary "$latest_ver"; then
-		INSTALL_FAILED=1
-		return 0
+	else
+		install_lazyboards_binary "$latest_ver"
 	fi
-	BOARD_SOURCE=cenci
-	BOARD_BIN="$HOME/.local/bin/lazyboards"
-	if ! verify_lazyboards_resolution; then
-		INSTALL_FAILED=1
+}
+
+step_lazyboards_setup() {
+	[ "$LAZYBOARDS" != no ] || return 0
+	# The review, plugin installs and sandbox build may have taken minutes.
+	# Refresh ownership before probing a binary or requesting a release.
+	detect_lazyboards
+	if [ "$BOARD_SOURCE" = cenci ] || { [ "$BOARD_SOURCE" = absent ] && [ "$LAZYBOARDS" = yes ]; }; then
+		if ! refresh_lazyboards; then
+			INSTALL_FAILED=1
+			return 0
+		fi
+	fi
+	if [ "$BOARD_SOURCE" = cenci ]; then
+		verify_lazyboards_resolution || INSTALL_FAILED=1
+	elif [ "$BOARD_SOURCE" = external ]; then
+		if ! type -P lazyboards >/dev/null; then
+			if [ "$LAZYBOARDS" = yes ]; then
+				fail "lazyboards is outside PATH. Add ${BOARD_BIN%/*} to PATH to use it."
+				INSTALL_FAILED=1
+			fi
+		elif [ "$MODE" = update ]; then
+			ok "lazyboards · managed externally"
+		fi
 	fi
 }
 
@@ -3267,7 +3317,11 @@ collect_uninstall_targets() {
 	fi
 	say "  • desktop bar widgets for any detected bar (GNOME/Plasma/DMS/noctalia/SwiftBar)"
 	if [ "$LAZYBOARDS" = yes ] && [ "$BOARD_SOURCE" != external ]; then
-		say "  • cenci-managed lazyboards and ${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml (--lazyboards)"
+		if external_lazyboards_path >/dev/null; then
+			say "  • cenci-managed lazyboards binary only (--lazyboards)"
+		else
+			say "  • cenci-managed lazyboards and ${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml (--lazyboards)"
+		fi
 	fi
 }
 
@@ -3831,12 +3885,13 @@ uninstall_tmux_defaults() {
 # an interactive prompt defaulting to no. Declined/absent leaves the managed
 # binary and its config untouched.
 uninstall_lazyboards() {
-	local do_remove=0
+	local do_remove=0 question="Also remove lazyboards and its config?"
 	[ "$BOARD_SOURCE" != external ] || return 0
 	if [ "$LAZYBOARDS" = yes ]; then
 		do_remove=1
 	elif [ "$LAZYBOARDS" = ask ] && [ "$INTERACTIVE" -eq 1 ]; then
-		if ask_yn "Also remove lazyboards and its config?" n; then
+		if external_lazyboards_path >/dev/null; then question="Also remove the cenci-managed lazyboards binary?"; fi
+		if ask_yn "$question" n; then
 			do_remove=1
 		fi
 	fi
@@ -3851,8 +3906,11 @@ uninstall_lazyboards() {
 			ok "removed $bin"
 		else
 			warn "could not remove $bin — remove it manually: rm $bin"
+			return 0
 		fi
 	fi
+	# The managed binary is gone. Keep config for any remaining command.
+	if external_lazyboards_path >/dev/null; then return 0; fi
 	cfg="${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml"
 	if [ -e "$cfg" ]; then
 		if rm -f "$cfg"; then
@@ -4502,8 +4560,8 @@ if [ "$MODE" = update ] && [ -z "$CENCI_REF" ]; then
 	fi
 fi
 
-if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
 if [ "$MODE" = install ]; then
+	if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
 	if [ "$TUI" -eq 1 ]; then
 		step "Checking your setup"
 		check_install

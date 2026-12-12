@@ -71,6 +71,9 @@ case "$*" in
   # never checked. See installer-clients.test.sh's make_claude for the full
   # reference pattern.
   "plugin marketplace add "*)
+    if [ -f "$HOME/during-setup" ]; then
+      cp "$HOME/during-setup" "$HOME/.local/bin/lazyboards" || exit 1
+    fi
     case "$4" in
       *@*) exit 0 ;;
       *) printf 'error: plugin marketplace add requires owner/repo@ref (#490)\n' >&2; exit 1 ;;
@@ -119,6 +122,9 @@ case "${url}" in
     ;;
 */releases/download/*)
     [ -n "${out}" ] || exit 1
+    if [ -f "$HOME/during-download" ]; then
+        cp "$HOME/during-download" "$HOME/.local/bin/lazyboards" || exit 1
+    fi
     f="${RELEASE_DIR}/$(basename "${url}")"
     [ -f "${f}" ] || exit 22
     cp "${f}" "${out}"
@@ -234,7 +240,10 @@ run_installer() {
     prepare_checkout "${home}"
 
     set +e
-    local -a installer=(env -i HOME="${home}" PATH="${bin}:${home}/go/bin:${home}/.local/bin"
+    local path="${bin}"
+    if [[ -z "${OMIT_GO_BIN:-}" ]]; then path="${path}:${home}/go/bin"; fi
+    if [[ -z "${OMIT_LOCAL_BIN:-}" ]]; then path="${path}:${home}/.local/bin"; fi
+    local -a installer=(env -i HOME="${home}" PATH="${path}"
         CURL_LOG="${CASE_CURL_LOG}" RELEASE_DIR="${RELEASE_DIR}" FAKE_VER="${FAKE_VER}"
         TERM=xterm-256color bash "${ROOT}/install.sh" "$@")
     if [[ -n "${REVIEW_KEYS:-}" ]]; then
@@ -392,6 +401,44 @@ run_installer "${name}" update --yes
 [[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards v1.2.3" ]]
 assert_not_contains "${CASE_CURL_LOG}" "/lazyboards/releases"
 assert_not_contains "${CASE_OUTPUT}" "! lazyboards"
+
+echo "case: a separate Go install can appear while setup or the verified download runs"
+for stage in during-setup during-download; do
+    home="${WORK}/${stage}/home"
+    mkdir -p "${home}/.local/bin"
+    cp "${WORK}/go-in-local-bin/home/.local/bin/lazyboards" "${home}/${stage}"
+    run_installer "${stage}" --yes --no-build --lazyboards
+    [[ "${CASE_EXIT}" == 0 ]]
+    cmp "${home}/${stage}" "${home}/.local/bin/lazyboards"
+    if [[ "${stage}" == during-setup ]]; then
+        assert_not_contains "${CASE_CURL_LOG}" '/lazyboards/releases'
+    else
+        assert_contains "${CASE_CURL_LOG}" '/lazyboards/releases/download'
+    fi
+done
+
+echo "case: doctor and explicit requests explain how to reach a Go install outside PATH"
+for mode in doctor update; do
+    name="off-path-${mode}"
+    home="${WORK}/${name}/home"
+    mkdir -p "${home}/.local/bin"
+    cp "${WORK}/go-in-local-bin/home/.local/bin/lazyboards" "${home}/.local/bin/lazyboards"
+    OMIT_LOCAL_BIN=1 run_installer "${name}" "${mode}" --yes --lazyboards
+    if [[ "${mode}" == doctor ]]; then [[ "${CASE_EXIT}" == 0 ]]; else [[ "${CASE_EXIT}" == 1 ]]; fi
+    assert_contains "${CASE_OUTPUT}" 'lazyboards is outside PATH'
+    assert_not_contains "${CASE_CURL_LOG}" '/lazyboards/releases'
+    cmp "${WORK}/go-in-local-bin/home/.local/bin/lazyboards" "${home}/.local/bin/lazyboards"
+done
+
+echo "case: a Go install outside the current PATH prevents a duplicate install"
+name=go-outside-path
+go_bin="${WORK}/${name}/home/go/bin/lazyboards"
+make_path_lazyboards "${go_bin}" v1.2.3
+OMIT_GO_BIN=1 run_installer "${name}" update --yes --lazyboards
+[[ "${CASE_EXIT}" == 1 && ! -e "${CASE_HOME}/.local/bin/lazyboards" ]]
+assert_contains "${CASE_OUTPUT}" 'lazyboards is outside PATH'
+assert_contains "${CASE_OUTPUT}" "${CASE_HOME}/go/bin"
+assert_not_contains "${CASE_CURL_LOG}" '/lazyboards/releases'
 
 echo "case: dependency checksums do not misclassify a release built from a checkout"
 name=release-build-info

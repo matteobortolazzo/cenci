@@ -380,7 +380,10 @@ method to update it. `cenci doctor` reports the path as externally managed.
 If the command is missing, `cenci update --lazyboards` installs a cenci-managed
 release. Normal updates refresh that copy with checksum verification.
 `--no-lazyboards` skips it. An existing external command satisfies
-`--lazyboards` without creating a second copy.
+`--lazyboards` without creating a second copy. The installer also checks
+`GOBIN`, the first `GOPATH` entry's `bin` directory and `~/go/bin` when the
+command is missing from `PATH`. In that case, `cenci doctor` and an explicit
+`--lazyboards` request tell you which directory to add to `PATH`.
 
 A normal update also refreshes an existing, unmodified tmux defaults copy (the new
 defaults apply the next time the cenci tmux server starts) but never creates one. To
@@ -432,7 +435,8 @@ delegating to the managed `cenci-installer uninstall` wrapper. `cenci uninstall`
 takes no flags or arguments; destructive flags like `--yes` and `--lazyboards`
 require invoking `cenci-installer uninstall` directly. Adding `--lazyboards`
 removes the cenci-managed binary and legacy global config. If cenci detects an
-external installation, it keeps both the binary and the config.
+external installation, it keeps that binary and the shared config, even when
+it removes a separate cenci-managed copy.
 
 Uninstall also removes an unmodified tmux defaults copy and lists it in the "This will
 remove:" preview; a modified or non-cenci-managed file is kept and its path reported.
