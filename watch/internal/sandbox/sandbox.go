@@ -46,7 +46,7 @@ var ClaudeModelShortcuts = map[string]string{
 var CodexModelShortcuts = map[string]string{
 	"xl": "gpt-6-luna",
 	"xt": "gpt-6.1-terra",
-	"xa": "gpt-6.2-astra",
+	"xa": "gpt-6.3-astra",
 	"xs": "gpt-6.2-sol",
 }
 
