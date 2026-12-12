@@ -321,6 +321,31 @@ type State struct {
 	// non-force branch update for a clean BEHIND PR. Additive `omitempty`, no
 	// stateSchemaVersion bump; nil means no attempt yet.
 	BranchUpdate *branchUpdate `json:"branchUpdate,omitempty"`
+
+	// Launch-target hold (#1711). All three are additive `omitempty` fields with
+	// no stateSchemaVersion bump: their zero values already mean "no launch
+	// failed because the target is gone" and "no hold". They are separate fields
+	// rather than read back from AutomergeReason, because the fleet automerge
+	// switch rewrites that reason and every later tick overwrites it with its own
+	// decision.
+	//
+	// TargetGoneTicks counts consecutive ticks whose workflow launch failed
+	// because the recorded tmux target (session, or the whole server on the
+	// recorded socket) is gone. It stops at targetGoneCap, where the hold starts,
+	// and goes back to 0 when a launch succeeds or a probe finds the target live.
+	TargetGoneTicks int `json:"targetGoneTicks,omitempty"`
+	// HoldReason is set while the supervisor is held for a reason it can lift
+	// itself: today only reasonLaunchTargetMissing. It keeps the status
+	// needs-input and is what `cenci babysit status` and the daemon read. Only a
+	// tick that finds the target live (or switches to the enrolled session), a
+	// reset or a stop clears it.
+	HoldReason string `json:"holdReason,omitempty"`
+	// HoldDetail names the recorded session and socket and the recovery command.
+	HoldDetail string `json:"holdDetail,omitempty"`
+
+	// probe is the tick's one has-session answer for the recorded target (#1711),
+	// never persisted: see recordedTargetProbe.
+	probe *targetProbe
 }
 
 // automergePin is State.AutomergePin (#870): the sorted, de-duplicated closing
@@ -784,9 +809,11 @@ func Run(o Options) error {
 	// A restarted supervisor over a CI-paused state stays needs-input until its
 	// first tick, rather than briefly reading as running (#1456). So does one
 	// over a recorded head-move hold (#1539), or an unsupported or exhausted
-	// branch update (#1475), which only `cenci babysit reset` clears.
+	// branch update (#1475), which only `cenci babysit reset` clears. A recorded
+	// launch-target hold (#1711) also keeps it, until the first tick re-checks the
+	// target.
 	s.Status = "running"
-	if s.CIRepairPaused || s.HeadMoveHold != nil || branchUpdateHeld(&s) {
+	if s.CIRepairPaused || s.HeadMoveHold != nil || branchUpdateHeld(&s) || s.HoldReason != "" {
 		s.Status = "needs-input"
 	}
 	s.RepoRoot = localRepoRoot()
@@ -821,15 +848,35 @@ func Run(o Options) error {
 		terminal, delay, err := tickWith(&s, checkpoint)
 		s.UpdatedAt = time.Now().UTC()
 		if err != nil {
-			s.Status = "retrying"
-			s.CurrentDelaySeconds *= 2
-			if s.CurrentDelaySeconds < 60 {
-				s.CurrentDelaySeconds = 60
+			held := s.HoldReason != ""
+			if held && errors.Is(err, errLaunchTargetGone) {
+				// Held for a missing launch target (#1711) and failing because of it:
+				// the supervisor stays needs-input and re-checks at the armed
+				// interval, with no backoff, so it resumes within one interval of the
+				// target returning.
+				s.Status = "needs-input"
+				s.CurrentDelaySeconds = s.IntervalSeconds
+			} else {
+				// Any other failure backs off, held or not: a gh outage on a held
+				// supervisor must not poll at the armed interval. A held one keeps
+				// its needs-input status and its hold.
+				s.Status = "retrying"
+				if held {
+					s.Status = "needs-input"
+				}
+				s.CurrentDelaySeconds *= 2
+				if s.CurrentDelaySeconds < 60 {
+					s.CurrentDelaySeconds = 60
+				}
+				if s.CurrentDelaySeconds > 3600 {
+					s.CurrentDelaySeconds = 3600
+				}
 			}
-			if s.CurrentDelaySeconds > 3600 {
-				s.CurrentDelaySeconds = 3600
+			if saveErr := save(path, s); saveErr != nil && held {
+				// The hold and the launch-target switch live in this state file: a
+				// failed write loses them on a restart, so it is never silent.
+				fmt.Fprintf(os.Stderr, "babysit: PR #%s: could not persist state: %v\n", s.PR, saveErr)
 			}
-			_ = save(path, s)
 			if o.Once {
 				s.PID = 0
 				return err
@@ -861,6 +908,8 @@ func tick(s *State) (bool, time.Duration, error) {
 // before the branch update's one mutation (#1475): if it fails, no update is
 // made. Run passes a closure over save; tick passes nil.
 func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
+	// The pre-step's has-session answer (#1711) is good for this tick only.
+	defer func() { s.probe = nil }()
 	var pr prView
 	if err := ghJSON(&pr, "pr", "view", s.PR, "--repo", s.Repo, "--json", prViewFields); err != nil {
 		s.CIStatus = ciStatusUnknown
@@ -908,6 +957,13 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 		fmt.Printf("PR #%s %s: %s %s\n", s.PR, strings.ToLower(pr.State), pr.Title, pr.URL)
 		return true, 0, nil
 	}
+	// #1711: a supervisor counting target-gone launch failures, or held for a
+	// missing launch target, probes its recorded target once before anything
+	// launches this tick. A live target ends the count and the hold; a gone one
+	// moves to the live enrolled session when there is one. It runs after the
+	// MERGED/CLOSED return (no tmux read for a finished PR) and before the
+	// workers are probed, so the tick launches on the target it settled on.
+	ensureLaunchTarget(s)
 	// #1469: every live tick lets the shared admission ledger release the
 	// reservations a complete tmux inventory proves gone, whoever made them, so the
 	// next admitter sees the freed slots.
@@ -1448,10 +1504,16 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 	if len(needsHuman) > 0 {
 		workerNotes = append(workerNotes, "the review worker reported blocked or failed (or the comment's author lacks write permission); once handled by a write-access human, run "+resolveHint(s.PR, needsHuman))
 	}
-	if len(needsHuman) > 0 || len(leadingNotes) > 0 {
+	// #1711: a recorded launch-target hold keeps it needs-input too, and keeps the
+	// tick actionable, so a held supervisor polls at its armed interval with no
+	// backoff and notices its target returning within one interval.
+	if len(needsHuman) > 0 || len(leadingNotes) > 0 || s.HoldReason != "" {
 		s.Status = "needs-input"
 	} else if s.Status == "needs-input" && !s.CIRepairPaused && s.ConflictNotifiedSHA == "" {
 		s.Status = "running"
+	}
+	if s.HoldReason != "" {
+		actionable = true
 	}
 	workerNotes = append(workerNotes, receiptRejections...)
 	// A live writer keeps the tick actionable, holds automerge, and its
@@ -1911,12 +1973,14 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 	// The probe runs on the socket recorded at arm time (#1431); a state without
 	// one probes with bare tmux as before. A socket that fails the execTmux
 	// re-check is an error here, so it never reaches `cenci run`.
-	exists, err := tmuxHasSession(s.LaunchSocket, s.LaunchSession)
+	exists, err := recordedTargetProbe(s)
 	if err != nil {
 		return false, fmt.Errorf("launch %s: checking tmux session %q: %w", workflow, s.LaunchSession, err)
 	}
 	if !exists {
-		return false, fmt.Errorf("launch %s: recorded tmux session %q no longer exists", workflow, s.LaunchSession)
+		// #1711: only this answer, has-session saying (false, nil), counts as a gone
+		// target; the probe-error return above stays an ordinary failure.
+		return false, fmt.Errorf("launch %s: recorded tmux session %q no longer exists: %w", workflow, s.LaunchSession, errLaunchTargetGone)
 	}
 	agent := s.Agent
 	if workflow == "merge-repair" {
@@ -1944,10 +2008,15 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == cenciRunExitWindowSpawned {
+			// The window was spawned: the target is live, so the run of target-gone
+			// failures is over, whatever the post-spawn setup did (#1711).
+			s.TargetGoneTicks = 0
 			return true, fmt.Errorf("launch %s: %s: %w: %w", workflow, strings.TrimSpace(string(out)), err, errWindowSpawned)
 		}
 		return true, fmt.Errorf("launch %s: %s: %w", workflow, strings.TrimSpace(string(out)), err)
 	}
+	// A successful launch ends the run of target-gone failures (#1711).
+	s.TargetGoneTicks = 0
 	return true, nil
 }
 
@@ -2353,15 +2422,22 @@ func stoppedState(s State, repo, pr string) State {
 
 // Status prints the supervisor summary for pr as one JSON object (#1390):
 // from the host state file, or, inside a sandbox, from the host daemon over
-// the event socket (explicit is ignored there).
+// the event socket (explicit is ignored there). When the state records a hold it
+// also writes the `hold:` line to stderr (#1711); StatusWith(…, true) does not.
 func Status(pr, explicit string) error {
+	return StatusWith(pr, explicit, false)
+}
+
+// StatusWith is Status with jsonOnly (`cenci babysit status --json`): stdout is
+// the same one JSON object, and the stderr `hold:` line is left out.
+func StatusWith(pr, explicit string, jsonOnly bool) error {
 	cleanPR := strings.TrimPrefix(pr, "#")
 	repo, err := repository()
 	if err != nil {
 		return err
 	}
 	if os.Getenv("CENCI_SANDBOX") == "1" {
-		return statusOnHost(repo, cleanPR)
+		return statusOnHost(repo, cleanPR, jsonOnly)
 	}
 	st, err := StatusRepo(repo, cleanPR, explicit)
 	if errors.Is(err, ErrStateUnreadable) {
@@ -2377,7 +2453,7 @@ func Status(pr, explicit string) error {
 	if err != nil {
 		return err
 	}
-	return printStatus(st)
+	return printStatus(st, jsonOnly)
 }
 
 // StatusRepo reads the supervisor summary for (repo, pr) from the state
@@ -2414,12 +2490,31 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 		FixCap:              fixCap,
 		SupervisorLive:      s.PID > 0 && processOwned(s.PID, cleanPR),
 		Activity:            activityOf(s, time.Now()),
+		HoldReason:          s.HoldReason,
+		HoldDetail:          s.HoldDetail,
 	}, nil
 }
 
-// printStatus writes st as exactly one JSON line on stdout.
-func printStatus(st ipc.BabysitStatus) error {
-	return json.NewEncoder(os.Stdout).Encode(st)
+// printStatus writes st as exactly one JSON line on stdout. A status that
+// carries a hold reason also gets `hold: <reason> — <detail>` on stderr (just
+// `hold: <reason>` when there is no detail, as in a status the daemon relayed into
+// a sandbox) unless jsonOnly. HTML escaping is off, so the `<name>` and `<path>`
+// placeholders in a recovery command read as written.
+func printStatus(st ipc.BabysitStatus, jsonOnly bool) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(st); err != nil {
+		return err
+	}
+	if jsonOnly || st.HoldReason == "" {
+		return nil
+	}
+	line := "hold: " + sanitizeBounded(st.HoldReason, detailMaxLen)
+	if st.HoldDetail != "" {
+		line += " — " + sanitizeBounded(st.HoldDetail, workerNoteMaxLen)
+	}
+	_, err := fmt.Fprintln(os.Stderr, line)
+	return err
 }
 
 // processOwned is a test seam over defaultProcessOwned, mirroring the

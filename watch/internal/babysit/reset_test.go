@@ -28,11 +28,18 @@ type resetEnv struct {
 	started         [][]string
 	onStart         func()
 	startErr        error
+	// hasSession answers the tmux session probes a reset makes (#1711); the
+	// default answers live for every session, so a reset of a state with a
+	// recorded target never reaches the real tmux. probes records each one as
+	// "<socket>|<session>".
+	hasSession func(socket, session string) (bool, error)
+	probes     []string
 }
 
 // newResetEnv isolates a host-side Reset: the sandbox and supervisor env vars
-// are cleared, gh answers the repo lookup and the arm-time pr view, and
-// startSupervisor records the child argv instead of spawning anything.
+// are cleared, gh answers the repo lookup and the arm-time pr view,
+// startSupervisor records the child argv instead of spawning anything, and
+// tmuxHasSession answers through e.hasSession (live by default).
 func newResetEnv(t *testing.T) *resetEnv {
 	t.Helper()
 	t.Setenv("CENCI_SANDBOX", "")
@@ -40,10 +47,16 @@ func newResetEnv(t *testing.T) *resetEnv {
 	e := &resetEnv{dir: t.TempDir()}
 	e.path = statePath(e.dir, "o/r", "42")
 	e.lock = e.path + ".lock"
+	e.hasSession = func(string, string) (bool, error) { return true, nil }
 
 	originalGh, originalCommand := execGh, command
 	originalTmux, originalStart := currentTmuxSession, startSupervisor
+	originalHas := tmuxHasSession
 	originalWait, originalPoll := resetExitWait, resetPollInterval
+	tmuxHasSession = func(socket, session string) (bool, error) {
+		e.probes = append(e.probes, socket+"|"+session)
+		return e.hasSession(socket, session)
+	}
 	execGh = func(args ...string) (string, string, error) {
 		switch {
 		case len(args) > 0 && args[0] == "repo":
@@ -71,6 +84,7 @@ func newResetEnv(t *testing.T) *resetEnv {
 	t.Cleanup(func() {
 		execGh, command = originalGh, originalCommand
 		currentTmuxSession, startSupervisor = originalTmux, originalStart
+		tmuxHasSession = originalHas
 		resetExitWait, resetPollInterval = originalWait, originalPoll
 	})
 	return e
@@ -1579,4 +1593,291 @@ func TestStatusNamesTheUnreadablePathOnTheHostAndReportsStopped(t *testing.T) {
 			t.Errorf("Status = %v, stdout %q, want a stopped report", err, out)
 		}
 	})
+}
+
+// -- #1711: reset takes or re-resolves a launch target ------------------------
+
+// heldPausedState is a paused supervisor in the launch-target hold, recorded on
+// work / /s/a.
+func heldPausedState() State {
+	s := pausedState()
+	s.LaunchSocket = "/s/a"
+	s.TargetGoneTicks = targetGoneCap
+	s.HoldReason, s.HoldDetail = reasonLaunchTargetMissing, `session "work" on /s/a is gone`
+	return s
+}
+
+// requireHoldCleared fails when the saved state still records any hold field,
+// in the decoded state and in the file itself (a missed omitempty).
+func requireHoldCleared(t *testing.T, e *resetEnv) {
+	t.Helper()
+	s := mustReadState(t, e.path)
+	if s.TargetGoneTicks != 0 || s.HoldReason != "" || s.HoldDetail != "" {
+		t.Errorf("hold fields after the reset: ticks=%d reason=%q detail=%q, want none", s.TargetGoneTicks, s.HoldReason, s.HoldDetail)
+	}
+	raw := string(readFileBytes(t, e.path))
+	for _, key := range []string{"targetGoneTicks", "holdReason", "holdDetail"} {
+		if strings.Contains(raw, key) {
+			t.Errorf("state file still carries %s after the reset: %s", key, raw)
+		}
+	}
+}
+
+// P13: a target given through flags is taken as is, unprobed. Either flag may be
+// given alone, and the other keeps its recorded value. The reset clears the hold
+// and re-arms the supervisor on the target, whose source it prints.
+func TestResetTo_FlagsTakeTheTargetUnprobedAndPrintItsSource(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		target                  ResetTarget
+		wantSession, wantSocket string
+		wantLine                string
+	}{
+		{"both flags", ResetTarget{Session: "new", TmuxSocket: "/s/n"}, "new", "/s/n", `launch target: session "new" on /s/n (from flags)`},
+		{"session alone keeps the recorded socket", ResetTarget{Session: "new"}, "new", "/s/a", `launch target: session "new" on /s/a (from flags)`},
+		{"socket alone keeps the recorded session", ResetTarget{TmuxSocket: "/s/n"}, "work", "/s/n", `launch target: session "work" on /s/n (from flags)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newResetEnv(t)
+			e.hasSession = func(string, string) (bool, error) {
+				t.Error("a target given through flags was probed")
+				return false, nil
+			}
+			writeStateFile(t, e.path, heldPausedState())
+
+			done := captureStdout(t)
+			err := ResetTo("42", e.dir, tc.target, nil)
+			out := done()
+
+			if err != nil {
+				t.Fatalf("ResetTo: %v", err)
+			}
+			if !strings.Contains(out, tc.wantLine) {
+				t.Errorf("stdout = %q, want it to contain %q", out, tc.wantLine)
+			}
+			if len(e.started) != 1 {
+				t.Fatalf("supervisor starts = %d, want 1", len(e.started))
+			}
+			assertFlagValue(t, e.started[0], "--session", tc.wantSession)
+			assertFlagValue(t, e.started[0], "--tmux-socket", tc.wantSocket)
+			s := mustReadState(t, e.path)
+			if s.LaunchSession != tc.wantSession || s.LaunchSocket != tc.wantSocket {
+				t.Errorf("saved target = %q on %q, want %q on %q", s.LaunchSession, s.LaunchSocket, tc.wantSession, tc.wantSocket)
+			}
+			requireHoldCleared(t, e)
+			if len(e.probes) != 0 {
+				t.Errorf("probes = %v, want none", e.probes)
+			}
+		})
+	}
+}
+
+// P14: with no target flags a live recorded target is reused as is.
+func TestResetTo_ReusesALiveRecordedTarget(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateFile(t, e.path, heldPausedState())
+
+	done := captureStdout(t)
+	err := ResetTo("42", e.dir, ResetTarget{}, nil)
+	out := done()
+
+	if err != nil {
+		t.Fatalf("ResetTo: %v", err)
+	}
+	if want := `launch target: session "work" on /s/a (recorded)`; !strings.Contains(out, want) {
+		t.Errorf("stdout = %q, want it to contain %q", out, want)
+	}
+	if want := []string{"/s/a|work"}; !reflect.DeepEqual(e.probes, want) {
+		t.Errorf("probes = %q, want %q", e.probes, want)
+	}
+	if len(e.started) != 1 {
+		t.Fatalf("supervisor starts = %d, want 1", len(e.started))
+	}
+	assertFlagValue(t, e.started[0], "--session", "work")
+	assertFlagValue(t, e.started[0], "--tmux-socket", "/s/a")
+	requireHoldCleared(t, e)
+}
+
+// P14: when the recorded target is gone and the enrolled configured-mode session
+// is live on the dedicated socket, the enrolled session is taken.
+func TestResetTo_TakesTheLiveEnrolledSessionWhenTheRecordedTargetIsGone(t *testing.T) {
+	sock := trustedTmuxSocket(t)
+	cenciSock := filepath.Join(filepath.Dir(sock), "cenci")
+	withEnrollment(t, `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`)
+	e := newResetEnv(t)
+	e.hasSession = func(socket, session string) (bool, error) { return socket == cenciSock && session == "main", nil }
+	writeStateFile(t, e.path, heldPausedState())
+
+	done := captureStdout(t)
+	err := ResetTo("42", e.dir, ResetTarget{}, nil)
+	out := done()
+
+	if err != nil {
+		t.Fatalf("ResetTo: %v", err)
+	}
+	if want := `launch target: session "main" on ` + cenciSock + ` (from enrollment)`; !strings.Contains(out, want) {
+		t.Errorf("stdout = %q, want it to contain %q", out, want)
+	}
+	if len(e.started) != 1 {
+		t.Fatalf("supervisor starts = %d, want 1", len(e.started))
+	}
+	assertFlagValue(t, e.started[0], "--session", "main")
+	assertFlagValue(t, e.started[0], "--tmux-socket", cenciSock)
+	if s := mustReadState(t, e.path); s.LaunchSession != "main" || s.LaunchSocket != cenciSock {
+		t.Errorf("saved target = %q on %q, want main on %q", s.LaunchSession, s.LaunchSocket, cenciSock)
+	}
+	requireHoldCleared(t, e)
+}
+
+// P14: a gone recorded target with no live enrolled session to take refuses
+// before signalling or writing anything, and names both flags.
+func TestResetTo_RefusesWithNothingSignalledOrWrittenWhenNoTargetIsLive(t *testing.T) {
+	probeErr := errors.New("tmux timed out")
+	none := func(string) func(string, string) (bool, error) {
+		return func(string, string) (bool, error) { return false, nil }
+	}
+	// enrolledLive answers live for the enrolled session on the dedicated socket
+	// only, so a reset that wrongly took it would not be refused.
+	enrolledLive := func(cenciSock string) func(string, string) (bool, error) {
+		return func(socket, session string) (bool, error) { return socket == cenciSock && session == "main", nil }
+	}
+	for _, tc := range []struct {
+		name       string
+		enrollment string
+		probe      func(cenciSock string) func(socket, session string) (bool, error)
+	}{
+		{"no enrollment", ``, none},
+		{"legacy-mode enrollment", `{"repo":"o/r","session":"main"}`, enrolledLive},
+		{"mode-off enrollment", `{"repo":"o/r","mode":"off","session":"main"}`, enrolledLive},
+		{"enrolled session not live", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, none},
+		{"recorded probe errors", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, func(string) func(string, string) (bool, error) {
+			return func(string, string) (bool, error) { return false, probeErr }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := trustedTmuxSocket(t)
+			withEnrollment(t, tc.enrollment)
+			e := newResetEnv(t)
+			e.hasSession = tc.probe(filepath.Join(filepath.Dir(sock), "cenci"))
+			p := startOwnedFixture(t, false)
+			s := heldPausedState()
+			s.PID, s.Status = p.pid, "running"
+			writeStateFile(t, e.path, s)
+			writeLock(t, e.lock, p.pid)
+			stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+			done := captureStdout(t)
+			err := ResetTo("42", e.dir, ResetTarget{}, nil)
+			out := done()
+
+			if err == nil {
+				t.Fatal("ResetTo: err = nil, want a refusal")
+			}
+			for _, want := range []string{"--session", "--tmux-socket"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %s", err, want)
+				}
+			}
+			requireStillRunning(t, p)
+			if !bytes.Equal(readFileBytes(t, e.path), stateBefore) || !bytes.Equal(readFileBytes(t, e.lock), lockBefore) {
+				t.Error("state file or lock changed")
+			}
+			if out != "" {
+				t.Errorf("stdout = %q, want nothing before a refusal", out)
+			}
+			e.requireNoStart(t)
+		})
+	}
+}
+
+// The new-target flags are validated before anything is signalled or written, and
+// a socket alone needs a recorded session to pair with.
+func TestResetTo_RefusesAnUnusableFlagTargetBeforeAnyChange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		state   func() State
+		target  ResetTarget
+		wantErr string
+	}{
+		{"relative socket", heldPausedState, ResetTarget{TmuxSocket: "tmux-1000/sock"}, "--tmux-socket"},
+		{"socket alone without a recorded session", func() State { s := heldPausedState(); s.LaunchSession = ""; return s }, ResetTarget{TmuxSocket: "/s/n"}, "--session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newResetEnv(t)
+			writeStateFile(t, e.path, tc.state())
+			stateBefore := readFileBytes(t, e.path)
+
+			err := ResetTo("42", e.dir, tc.target, nil)
+
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("ResetTo err = %v, want a refusal naming %s", err, tc.wantErr)
+			}
+			if !bytes.Equal(readFileBytes(t, e.path), stateBefore) {
+				t.Error("state file changed")
+			}
+			e.requireNoStart(t)
+		})
+	}
+}
+
+// A state that never recorded a session (armed outside tmux) with no target flags
+// takes today's re-arm path: no probe, no refusal, no target line.
+func TestResetTo_WithNoRecordedSessionAndNoFlagsTakesTodaysPath(t *testing.T) {
+	e := newResetEnv(t)
+	e.hasSession = func(string, string) (bool, error) {
+		t.Error("a state with no recorded session was probed")
+		return false, nil
+	}
+	s := pausedState()
+	s.LaunchSession = ""
+	writeStateFile(t, e.path, s)
+
+	done := captureStdout(t)
+	err := ResetTo("42", e.dir, ResetTarget{}, nil)
+	out := done()
+
+	if err != nil {
+		t.Fatalf("ResetTo: %v", err)
+	}
+	if strings.Contains(out, "launch target:") {
+		t.Errorf("stdout = %q, want no target line", out)
+	}
+	if len(e.started) != 1 {
+		t.Errorf("supervisor starts = %d, want 1", len(e.started))
+	}
+	if len(e.probes) != 0 {
+		t.Errorf("probes = %v, want none", e.probes)
+	}
+}
+
+// P18: a reset with a new target resumes the supervisor: its next tick launches
+// on that target, with no hold left to clear.
+func TestResetTo_ANewTargetResumesTheSupervisorsLaunches(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateFile(t, e.path, heldPausedState())
+
+	done := captureStdout(t)
+	err := ResetTo("42", e.dir, ResetTarget{Session: "new", TmuxSocket: "/s/n"}, nil)
+	_ = done()
+	if err != nil {
+		t.Fatalf("ResetTo: %v", err)
+	}
+	s := mustReadState(t, e.path)
+	var calls [][]string
+	withCommands(t, ciRepairTickResponses("sha-new"), &calls)
+	stubSessions(t, map[string]bool{"/s/n|new": true})
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	argv, found := launchCallArgs(calls, "ci-repair")
+	if !found {
+		t.Fatalf("no ci-repair launch recorded: %#v", calls)
+	}
+	assertFlagValue(t, argv, "--session", "new")
+	assertFlagValue(t, argv, "--tmux-socket", "/s/n")
+	if s.HoldReason != "" || s.TargetGoneTicks != 0 {
+		t.Errorf("after the resumed tick: holdReason=%q ticks=%d, want none", s.HoldReason, s.TargetGoneTicks)
+	}
 }

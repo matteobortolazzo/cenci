@@ -89,8 +89,10 @@ func stopOnHost(repo, pr string) error {
 // statusOnHost forwards a status read for (repo, pr) to the host daemon and
 // prints the reply as the same one JSON line the host command prints (#1390).
 // Every failure -- an unreachable daemon, a nack, no reply, an ack without a
-// status object -- is an error naming the host command.
-func statusOnHost(repo, pr string) error {
+// status object -- is an error naming the host command. The daemon relays a hold's
+// reason but never its detail (a host path), so the stderr hold line is the bare
+// reason (#1711); jsonOnly leaves it out.
+func statusOnHost(repo, pr string, jsonOnly bool) error {
 	hostCmd := "cenci babysit status " + pr
 	resp, err := ipc.SendBabysitStatus(armSocketPath(), ipc.BabysitStatusRequest{PR: pr, Repo: repo})
 	if err != nil {
@@ -105,5 +107,5 @@ func statusOnHost(repo, pr string) error {
 	if resp.Status == nil {
 		return fmt.Errorf("status unavailable: the host daemon returned no status; run `%s` from a host tmux pane", hostCmd)
 	}
-	return printStatus(*resp.Status)
+	return printStatus(*resp.Status, jsonOnly)
 }

@@ -100,6 +100,13 @@ func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 		snap.Summary.Total++
 		countAttentionStatus(&snap.Summary, w.Status)
 	}
+	// Then the babysit launch-target holds (#1711), a list of their own that the
+	// dispatch overlay's updates never replace. Same status rule, no new status.
+	for _, w := range d.babysitAttention {
+		snap.Windows = append(snap.Windows, w)
+		snap.Summary.Total++
+		countAttentionStatus(&snap.Summary, w.Status)
+	}
 	return snap
 }
 

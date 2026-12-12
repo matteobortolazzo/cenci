@@ -1238,3 +1238,890 @@ func TestStateLaunchSocketJSONKey(t *testing.T) {
 		t.Errorf("state JSON %s, want no launchSocket key when empty", without)
 	}
 }
+
+// -- #1711: a missing launch target is bounded, surfaced and recoverable -------
+//
+// These tests drive the real Run loop (ciCapEnv) and tick over the existing
+// seams: tmuxHasSession and tmuxPaneInventory for the target, command for the
+// `cenci run` self-exec, localPolicyPath for the enrollment, and TMUX_TMPDIR (via
+// trustedTmuxSocket) for the dedicated socket the enrolled session lives on.
+
+// withEnrollment points the localPolicyPath seam at a fleet config whose
+// dispatch.repos is entries (raw JSON objects, comma separated).
+func withEnrollment(t *testing.T, entries string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"dispatch":{"repos":[`+entries+`]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	original := localPolicyPath
+	localPolicyPath = func() string { return path }
+	t.Cleanup(func() { localPolicyPath = original })
+}
+
+// stubSessions replaces tmuxHasSession (call it after withCommands, which
+// installs its own default). live keys are "<socket>|<session>"; every other
+// pair is absent. It returns the probes made, in order.
+func stubSessions(t *testing.T, live map[string]bool) *[]string {
+	t.Helper()
+	original := tmuxHasSession
+	var probes []string
+	tmuxHasSession = func(socket, session string) (bool, error) {
+		key := socket + "|" + session
+		probes = append(probes, key)
+		return live[key], nil
+	}
+	t.Cleanup(func() { tmuxHasSession = original })
+	return &probes
+}
+
+// failingTicks scripts n ticks of a failing-CI PR whose launch fails before the
+// feedback reads (pr view, checks).
+func failingTicks(n int) []string {
+	var out []string
+	for range n {
+		out = append(out, openPR(), `[{"bucket":"fail","name":"test","state":"FAILURE"}]`)
+	}
+	return out
+}
+
+func targetGoneSeed() State {
+	return State{
+		PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60,
+		LaunchSession: "work", LaunchDir: ownedRepoDir,
+	}
+}
+
+// P10, P16, P17, P18, P27, P46: a gone target is retried with today's backoff
+// twice, held on the third tick at the armed interval with its reason, detail and
+// one automerge line per tick, and the supervisor resumes by itself, with the
+// counter and the hold cleared, on the first tick that finds the session again.
+func TestLaunchTargetGoneIsBoundedThenHeldThenResumesWithoutReset(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	steps := make([]ciCapStep, 0, 6)
+	for range 5 {
+		steps = append(steps, ciCapTickOf(ciCapOpen("head-a"), ciCapFailing))
+	}
+	steps = append(steps, ciCapMerged())
+	e := newCICapEnv(t, steps...)
+	// The recorded session returns during tick 5.
+	tmuxHasSession = func(string, string) (bool, error) { return e.viewN >= 5, nil }
+	e.seed(State{Status: "running"})
+
+	done := captureAllStdout(t)
+	err := e.run()
+	out := done()
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	for k, want := range []struct {
+		status string
+		ticks  int
+		held   bool
+	}{{"retrying", 1, false}, {"retrying", 2, false}, {"needs-input", 3, true}, {"needs-input", 3, true}} {
+		s := e.after(k + 1)
+		if s.Status != want.status || s.TargetGoneTicks != want.ticks || (s.HoldReason != "") != want.held {
+			t.Errorf("after tick %d: status=%q targetGoneTicks=%d holdReason=%q, want %q/%d/held=%v", k+1, s.Status, s.TargetGoneTicks, s.HoldReason, want.status, want.ticks, want.held)
+		}
+		if s.FixAttempts != 0 || s.LastRepairedSHA != "" {
+			t.Errorf("after tick %d: a launch that never ran consumed repair state: attempts=%d lastRepaired=%q", k+1, s.FixAttempts, s.LastRepairedSHA)
+		}
+	}
+	held := e.after(3)
+	if held.HoldReason != "launch target missing" || held.AutomergeReason != "launch target missing" {
+		t.Errorf("hold reason=%q automerge reason=%q, want both %q", held.HoldReason, held.AutomergeReason, "launch target missing")
+	}
+	for _, want := range []string{`session "work"`, "cenci babysit reset 42 --session <name> --tmux-socket <path>"} {
+		if !strings.Contains(held.HoldDetail, want) {
+			t.Errorf("hold detail %q lacks %q", held.HoldDetail, want)
+		}
+	}
+
+	resumed := e.after(5)
+	if resumed.HoldReason != "" || resumed.HoldDetail != "" || resumed.TargetGoneTicks != 0 || resumed.Status != "running" {
+		t.Errorf("after the session returned: %+v, want the hold and counter cleared and status running", resumed)
+	}
+	if resumed.FixAttempts != 1 {
+		t.Errorf("ciFixAttempts after the resumed launch = %d, want 1", resumed.FixAttempts)
+	}
+	if n := e.launches("ci-repair"); n != 1 {
+		t.Errorf("ci-repair launches = %d, want exactly the one after the session returned", n)
+	}
+	if n := e.launches("babysit-attention"); n != 0 {
+		t.Errorf("babysit-attention launches = %d, want none: the hold opens no window", n)
+	}
+	wantSleeps := []time.Duration{120 * time.Second, 240 * time.Second, 60 * time.Second, 60 * time.Second, 60 * time.Second}
+	if !slices.Equal(e.sleeps, wantSleeps) {
+		t.Errorf("waits = %v, want %v: two doubled retries, then the armed interval while held and after", e.sleeps, wantSleeps)
+	}
+
+	var lines []string
+	for _, l := range strings.Split(out, "\n") {
+		if strings.Contains(l, "automerge PR #42") {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 5 {
+		t.Fatalf("automerge lines = %d, want exactly one per tick (5):\n%s", len(lines), strings.Join(lines, "\n"))
+	}
+	const recoverSuffix = "; recover: cenci babysit reset 42 --session <name> --tmux-socket <path>"
+	for i, l := range lines[:2] {
+		if !strings.Contains(l, "held: workflow launch failed") || !strings.HasSuffix(l, recoverSuffix) {
+			t.Errorf("tick %d line %q, want a workflow launch failed hold ending %q", i+1, l, recoverSuffix)
+		}
+	}
+	for i, l := range lines[2:4] {
+		if !strings.Contains(l, "held: launch target missing") {
+			t.Errorf("tick %d line %q, want the launch target missing hold", i+3, l)
+		}
+	}
+	if strings.Contains(lines[4], "recover:") {
+		t.Errorf("the resumed tick's line %q carries a recovery command", lines[4])
+	}
+}
+
+// With the fleet automerge switch off the recorded automerge reason keeps
+// reading `automerge disabled`, but the hold itself is still recorded.
+func TestLaunchTargetHoldIsRecordedWithTheFleetSwitchOff(t *testing.T) {
+	withFleetAutomergeEnabled(t, false)
+	var calls [][]string
+	withCommands(t, failingTicks(1), &calls)
+	stubSessions(t, nil)
+	s := targetGoneSeed()
+	s.TargetGoneTicks = targetGoneCap - 1
+
+	_, _, err := tick(&s)
+
+	if err == nil {
+		t.Fatal("tick: err = nil, want the failed launch")
+	}
+	if s.HoldReason != "launch target missing" || s.Status != "needs-input" {
+		t.Errorf("holdReason=%q status=%q, want the hold and needs-input", s.HoldReason, s.Status)
+	}
+	if s.AutomergeReason != reasonAutomergeDisabled {
+		t.Errorf("AutomergeReason = %q, want %q", s.AutomergeReason, reasonAutomergeDisabled)
+	}
+}
+
+// P10: the hold detail names the recorded session, the recorded socket and the
+// recovery command, and the hold launches nothing.
+func TestLaunchTargetHoldDetailNamesSessionSocketAndRecovery(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	var calls [][]string
+	withCommands(t, failingTicks(1), &calls)
+	stubSessions(t, nil)
+	s := targetGoneSeed()
+	s.LaunchSocket = "/s/a"
+	s.TargetGoneTicks = targetGoneCap - 1
+
+	if _, _, err := tick(&s); err == nil {
+		t.Fatal("tick: err = nil, want the failed launch")
+	}
+
+	for _, field := range []struct{ name, text string }{{"hold detail", s.HoldDetail}, {"automerge detail", s.AutomergeDetail}} {
+		for _, want := range []string{
+			`session "work"`, "/s/a", "cenci babysit reset 42 --session <name> --tmux-socket <path>",
+			// The generated text, not a fixture: the recorded session and socket, then
+			// the promise that recreating the session resumes the supervisor by itself.
+			`session "work" on /s/a is gone; recreating it resumes the supervisor by itself`,
+		} {
+			if !strings.Contains(field.text, want) {
+				t.Errorf("%s %q lacks %q", field.name, field.text, want)
+			}
+		}
+	}
+	for _, c := range calls {
+		if len(c) > 1 && c[1] == "run" {
+			t.Errorf("a hold launched %v", c)
+		}
+	}
+}
+
+// P46: a launch that fails for any other reason keeps today's retrying status
+// and doubling delay, never counts toward the hold and never holds.
+func TestLaunchFailuresThatAreNotTargetGoneNeverHold(t *testing.T) {
+	probeErr := errors.New("tmux timed out")
+	for _, tc := range []struct {
+		name      string
+		inventory error
+		hasErr    error
+		hasLive   bool
+		runFails  bool
+	}{
+		{name: "cenci run fails on a live session", hasLive: true, runFails: true},
+		{name: "the has-session probe errors", hasErr: probeErr},
+		{name: "the inventory and the probe both fail", inventory: probeErr, hasErr: probeErr},
+		{name: "the inventory fails but the session is live", inventory: probeErr, hasLive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFleetAutomergeEnabled(t, true)
+			var calls [][]string
+			withCommands(t, failingTicks(4), &calls)
+			tmuxHasSession = func(string, string) (bool, error) { return tc.hasLive, tc.hasErr }
+			tmuxPaneInventory = func(string, string) (string, error) {
+				if tc.inventory != nil {
+					return "", tc.inventory
+				}
+				return noWorkerInventory, nil
+			}
+			if tc.runFails {
+				command = func(name string, args ...string) ([]byte, error) {
+					calls = append(calls, append([]string{name}, args...))
+					if len(args) > 0 && args[0] == "run" {
+						return []byte("boom"), errors.New("exit status 1")
+					}
+					return []byte(""), nil
+				}
+			}
+			s := targetGoneSeed()
+			for i := 1; i <= 4; i++ {
+				if _, _, err := tick(&s); err == nil {
+					t.Fatalf("tick %d: err = nil, want the failed launch", i)
+				}
+				if s.TargetGoneTicks != 0 || s.HoldReason != "" || s.HoldDetail != "" {
+					t.Fatalf("tick %d: targetGoneTicks=%d holdReason=%q holdDetail=%q, want none", i, s.TargetGoneTicks, s.HoldReason, s.HoldDetail)
+				}
+				if s.AutomergeReason != reasonWorkflowLaunchFailed {
+					t.Fatalf("tick %d: AutomergeReason = %q, want %q", i, s.AutomergeReason, reasonWorkflowLaunchFailed)
+				}
+			}
+		})
+	}
+}
+
+// P46 through the real loop: the retry status and doubling delay are unchanged.
+func TestLaunchFailureThatIsNotTargetGoneKeepsRetryingWithDoublingDelay(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	e := newCICapEnv(t,
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+		ciCapTickOf(ciCapOpen("head-a"), ciCapFailing),
+		ciCapMerged(),
+	)
+	command = func(name string, args ...string) ([]byte, error) {
+		e.calls = append(e.calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "run" {
+			return []byte("boom"), errors.New("exit status 1")
+		}
+		if name == "git" {
+			return []byte("/repo/root\n"), nil
+		}
+		return []byte(""), nil
+	}
+	e.seed(State{Status: "running"})
+
+	done := captureAllStdout(t)
+	err := e.run()
+	done()
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	for k := 1; k <= 3; k++ {
+		if s := e.after(k); s.Status != "retrying" || s.HoldReason != "" || s.TargetGoneTicks != 0 {
+			t.Errorf("after tick %d: status=%q holdReason=%q targetGoneTicks=%d, want retrying with no hold", k, s.Status, s.HoldReason, s.TargetGoneTicks)
+		}
+	}
+	if want := []time.Duration{120 * time.Second, 240 * time.Second, 480 * time.Second}; !slices.Equal(e.sleeps, want) {
+		t.Errorf("waits = %v, want %v", e.sleeps, want)
+	}
+}
+
+// P10 narrowing: only has-session answering (false, nil) after an unreadable
+// pane inventory is a gone target. A probe error or a live session keeps the
+// original inventory failure as an ordinary retry.
+func TestUnreadableInventoryCountsAsTargetGoneOnlyWhenTheSessionIsAbsent(t *testing.T) {
+	inventoryErr := errors.New("read the pane inventory: no server running")
+	for _, tc := range []struct {
+		name      string
+		live      bool
+		probeErr  error
+		wantGone  bool
+		wantTicks int
+	}{
+		{name: "session absent", wantGone: true, wantTicks: 1},
+		{name: "probe errors", probeErr: errors.New("tmux timed out")},
+		{name: "session live", live: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFleetAutomergeEnabled(t, true)
+			var calls [][]string
+			withCommands(t, failingTicks(1), &calls)
+			probes := 0
+			tmuxHasSession = func(string, string) (bool, error) { probes++; return tc.live, tc.probeErr }
+			tmuxPaneInventory = func(string, string) (string, error) { return "", inventoryErr }
+			s := targetGoneSeed()
+
+			_, _, err := tick(&s)
+
+			if err == nil {
+				t.Fatal("tick: err = nil, want the unreadable inventory to fail the tick")
+			}
+			if got := errors.Is(err, errLaunchTargetGone); got != tc.wantGone {
+				t.Errorf("errors.Is(err, errLaunchTargetGone) = %v, want %v (err %v)", got, tc.wantGone, err)
+			}
+			if s.TargetGoneTicks != tc.wantTicks {
+				t.Errorf("TargetGoneTicks = %d, want %d", s.TargetGoneTicks, tc.wantTicks)
+			}
+			if probes != 1 {
+				t.Errorf("has-session probes = %d, want exactly one after the failed inventory", probes)
+			}
+			if s.AutomergeReason != reasonWorkflowLaunchFailed {
+				t.Errorf("AutomergeReason = %q, want %q", s.AutomergeReason, reasonWorkflowLaunchFailed)
+			}
+			if _, found := launchCallArgs(calls, "ci-repair"); found {
+				t.Errorf("cenci run was called after an unreadable inventory: %#v", calls)
+			}
+		})
+	}
+}
+
+// P27: a successful launch resets the counter, through tick and through launch.
+func TestSuccessfulLaunchResetsTheTargetGoneCounter(t *testing.T) {
+	t.Run("tick", func(t *testing.T) {
+		var calls [][]string
+		withCommands(t, ciRepairTickResponses("sha-new"), &calls)
+		stubSessions(t, map[string]bool{"|work": true})
+		s := targetGoneSeed()
+		s.TargetGoneTicks = targetGoneCap - 1
+
+		if _, _, err := tick(&s); err != nil {
+			t.Fatalf("tick: %v", err)
+		}
+
+		if _, found := launchCallArgs(calls, "ci-repair"); !found {
+			t.Fatalf("no ci-repair launch recorded: %#v", calls)
+		}
+		if s.TargetGoneTicks != 0 {
+			t.Errorf("TargetGoneTicks = %d, want 0 after a successful launch", s.TargetGoneTicks)
+		}
+	})
+	t.Run("launch", func(t *testing.T) {
+		var calls [][]string
+		withCommands(t, nil, &calls)
+		s := targetGoneSeed()
+		s.TargetGoneTicks = targetGoneCap - 1
+
+		if err := launch(&s, "babysit-attention", "42 x", nil); err != nil {
+			t.Fatalf("launch: %v", err)
+		}
+
+		if s.TargetGoneTicks != 0 {
+			t.Errorf("TargetGoneTicks = %d, want 0 after a successful launch", s.TargetGoneTicks)
+		}
+	})
+}
+
+// P16: a held tick with nothing to launch stays needs-input and keeps its hold,
+// polls at the armed interval without backing off, and clears both on the first
+// tick that finds the target live.
+func TestHeldTickKeepsNeedsInputAtTheArmedIntervalUntilTheTargetReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		live       bool
+		wantHold   bool
+		wantStatus string
+	}{
+		{"target still gone", false, true, "needs-input"},
+		{"target back", true, false, "running"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			withCommands(t, []string{openPR(), ciCapGreen, `[]`, `[]`}, &calls)
+			stubSessions(t, map[string]bool{"|work": tc.live})
+			s := targetGoneSeed()
+			s.Status, s.CurrentDelaySeconds = "needs-input", 240
+			s.TargetGoneTicks, s.HoldReason, s.HoldDetail = targetGoneCap, reasonLaunchTargetMissing, "session \"work\" is gone"
+
+			_, delay, err := tick(&s)
+
+			if err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+			if s.Status != tc.wantStatus || (s.HoldReason != "") != tc.wantHold {
+				t.Errorf("status=%q holdReason=%q, want status %q and hold=%v", s.Status, s.HoldReason, tc.wantStatus, tc.wantHold)
+			}
+			if tc.wantHold && delay != 60*time.Second {
+				t.Errorf("delay = %v, want the armed interval 1m0s with no backoff", delay)
+			}
+			if !tc.wantHold && (s.TargetGoneTicks != 0 || s.HoldDetail != "") {
+				t.Errorf("targetGoneTicks=%d holdDetail=%q, want both cleared", s.TargetGoneTicks, s.HoldDetail)
+			}
+		})
+	}
+}
+
+// The counter is for consecutive failures: a tick that finds the session again
+// before the cap starts the count over.
+func TestTargetGoneCounterRestartsWhenTheTargetIsSeenLive(t *testing.T) {
+	var calls [][]string
+	withCommands(t, []string{openPR(), ciCapGreen, `[]`, `[]`}, &calls)
+	stubSessions(t, map[string]bool{"|work": true})
+	s := targetGoneSeed()
+	s.TargetGoneTicks = targetGoneCap - 1
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	if s.TargetGoneTicks != 0 {
+		t.Errorf("TargetGoneTicks = %d, want 0: the live probe ends the run of failures", s.TargetGoneTicks)
+	}
+}
+
+// A supervisor restarted over a held state stays needs-input until its first
+// tick, rather than briefly reading as running.
+func TestRunKeepsNeedsInputOverAHeldStateUntilTheFirstTick(t *testing.T) {
+	e := newCICapEnv(t, ciCapMerged())
+	e.seed(State{Status: "needs-input", TargetGoneTicks: targetGoneCap, HoldReason: reasonLaunchTargetMissing, HoldDetail: "gone"})
+
+	done := captureAllStdout(t)
+	err := e.run()
+	done()
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if s := e.after(0); s.Status != "needs-input" || s.HoldReason != reasonLaunchTargetMissing {
+		t.Errorf("state saved before the first tick: status=%q holdReason=%q, want needs-input and the hold kept", s.Status, s.HoldReason)
+	}
+}
+
+// P15: with the recorded target gone, a repo enrolled in a configured mode and
+// its enrolled session live on the dedicated socket, the supervisor persists
+// that target, logs the switch and launches there.
+func TestSupervisorSwitchesToTheLiveEnrolledSession(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mod  func(*State)
+	}{
+		{"counting toward the cap", func(s *State) { s.TargetGoneTicks = 1 }},
+		{"already held", func(s *State) {
+			s.Status, s.TargetGoneTicks = "needs-input", targetGoneCap
+			s.HoldReason, s.HoldDetail = reasonLaunchTargetMissing, "gone"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := trustedTmuxSocket(t)
+			cenciSock := filepath.Join(filepath.Dir(sock), "cenci")
+			withEnrollment(t, `{"repo":"O/R","mode":"eligible-automerge","agent":"claude","session":"main"}`)
+			var calls [][]string
+			withCommands(t, ciRepairTickResponses("sha-new"), &calls)
+			stubSessions(t, map[string]bool{cenciSock + "|main": true})
+			s := targetGoneSeed()
+			s.LaunchSession, s.LaunchSocket = "old", "/s/old"
+			tc.mod(&s)
+
+			done := captureAllStdout(t)
+			_, _, err := tick(&s)
+			out := done()
+
+			if err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+			wantLine := `babysit: PR #42 launch target switched from session "old" on /s/old to session "main" on ` + cenciSock
+			if !strings.Contains(out, wantLine) {
+				t.Errorf("stdout lacks %q:\n%s", wantLine, out)
+			}
+			if s.LaunchSession != "main" || s.LaunchSocket != cenciSock {
+				t.Errorf("recorded target = %q on %q, want main on %q", s.LaunchSession, s.LaunchSocket, cenciSock)
+			}
+			if s.TargetGoneTicks != 0 || s.HoldReason != "" || s.HoldDetail != "" || s.Status == "needs-input" {
+				t.Errorf("after the switch: ticks=%d holdReason=%q holdDetail=%q status=%q, want the hold cleared", s.TargetGoneTicks, s.HoldReason, s.HoldDetail, s.Status)
+			}
+			argv, found := launchCallArgs(calls, "ci-repair")
+			if !found {
+				t.Fatalf("no ci-repair launch recorded: %#v", calls)
+			}
+			assertFlagValue(t, argv, "--session", "main")
+			assertFlagValue(t, argv, "--tmux-socket", cenciSock)
+		})
+	}
+}
+
+// P28: no automatic switch for a legacy-mode repo, an off-mode repo, an
+// enrolled session identical to the recorded target, or an enrolled session that
+// is not live on the dedicated socket. The recorded target is left as it was.
+func TestSupervisorDoesNotSwitchUnlessEveryConditionHolds(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		enrollment string
+		recorded   func(cenciSock string) (session, socket string)
+		live       func(cenciSock string) map[string]bool
+		// firstProbeOnlyGone makes every probe after the first answer live, so an
+		// identical enrolled target would be caught switching to itself.
+		firstProbeOnlyGone bool
+	}{
+		{
+			name:       "legacy mode",
+			enrollment: `{"repo":"o/r","session":"main"}`,
+			recorded:   func(string) (string, string) { return "old", "/s/old" },
+			live:       func(cenci string) map[string]bool { return map[string]bool{cenci + "|main": true} },
+		},
+		{
+			name:       "mode off",
+			enrollment: `{"repo":"o/r","mode":"off","session":"main"}`,
+			recorded:   func(string) (string, string) { return "old", "/s/old" },
+			live:       func(cenci string) map[string]bool { return map[string]bool{cenci + "|main": true} },
+		},
+		{
+			name:       "enrolled session not live",
+			enrollment: `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`,
+			recorded:   func(string) (string, string) { return "old", "/s/old" },
+			live:       func(string) map[string]bool { return nil },
+		},
+		{
+			name:       "enrolled session only live on another socket",
+			enrollment: `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`,
+			recorded:   func(string) (string, string) { return "old", "/s/old" },
+			live:       func(string) map[string]bool { return map[string]bool{"/s/other|main": true} },
+		},
+		{
+			name:               "enrolled session identical to the recorded target",
+			enrollment:         `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`,
+			recorded:           func(cenci string) (string, string) { return "main", cenci },
+			firstProbeOnlyGone: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := trustedTmuxSocket(t)
+			cenciSock := filepath.Join(filepath.Dir(sock), "cenci")
+			withEnrollment(t, tc.enrollment)
+			var calls [][]string
+			withCommands(t, failingTicks(1), &calls)
+			if tc.firstProbeOnlyGone {
+				n := 0
+				tmuxHasSession = func(string, string) (bool, error) { n++; return n > 1, nil }
+			} else {
+				stubSessions(t, tc.live(cenciSock))
+			}
+			s := targetGoneSeed()
+			s.LaunchSession, s.LaunchSocket = tc.recorded(cenciSock)
+			recordedSession, recordedSocket := s.LaunchSession, s.LaunchSocket
+			s.TargetGoneTicks = 1
+
+			done := captureAllStdout(t)
+			_, _, _ = tick(&s)
+			out := done()
+
+			if strings.Contains(out, "launch target switched") {
+				t.Errorf("a switch was logged:\n%s", out)
+			}
+			if s.LaunchSession != recordedSession || s.LaunchSocket != recordedSocket {
+				t.Errorf("recorded target = %q on %q, want it unchanged (%q on %q)", s.LaunchSession, s.LaunchSocket, recordedSession, recordedSocket)
+			}
+		})
+	}
+}
+
+// P30: two supervisors of one repo with different recorded sockets are counted
+// and held independently, and TargetHolds lists exactly the held ones; a state it
+// cannot read is reported, not listed.
+func TestLaunchTargetHoldsAreIndependentPerSupervisor(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	dir := t.TempDir()
+	var calls [][]string
+	withCommands(t, slices.Concat(failingTicks(3), ciRepairTickResponses("sha-new")), &calls)
+	stubSessions(t, map[string]bool{"/s/b|work": true})
+
+	a := targetGoneSeed()
+	a.LaunchSocket = "/s/a"
+	b := targetGoneSeed()
+	b.PR, b.LaunchSocket = "43", "/s/b"
+	for i := 0; i < targetGoneCap; i++ {
+		if _, _, err := tick(&a); err == nil {
+			t.Fatalf("tick %d of the supervisor on /s/a: err = nil, want the failed launch", i+1)
+		}
+	}
+	if _, _, err := tick(&b); err != nil {
+		t.Fatalf("tick of the supervisor on /s/b: %v", err)
+	}
+
+	if a.HoldReason != reasonLaunchTargetMissing || a.TargetGoneTicks != targetGoneCap {
+		t.Errorf("/s/a: holdReason=%q ticks=%d, want the hold at the cap", a.HoldReason, a.TargetGoneTicks)
+	}
+	if b.HoldReason != "" || b.TargetGoneTicks != 0 {
+		t.Errorf("/s/b: holdReason=%q ticks=%d, want it unaffected by the other supervisor", b.HoldReason, b.TargetGoneTicks)
+	}
+
+	writeStateFile(t, statePath(dir, "o/r", "42"), a)
+	writeStateFile(t, statePath(dir, "o/r", "43"), b)
+	held := targetGoneSeed()
+	held.PR, held.LaunchSocket = "44", "/s/c"
+	held.Status, held.HoldReason, held.HoldDetail, held.TargetGoneTicks = "needs-input", reasonLaunchTargetMissing, "gone", targetGoneCap
+	writeStateFile(t, statePath(dir, "o/r", "44"), held)
+	if err := os.WriteFile(statePath(dir, "o/r", "45"), []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "supervisor.log"), []byte("noise"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	holds, unreadable, err := TargetHolds(dir)
+
+	if err != nil {
+		t.Fatalf("TargetHolds: %v", err)
+	}
+	want := []TargetHold{
+		{Repo: "o/r", PR: "42"},
+		{Repo: "o/r", PR: "44"},
+	}
+	if !reflect.DeepEqual(holds, want) {
+		t.Errorf("holds = %+v, want %+v", holds, want)
+	}
+	if wantPath := statePath(dir, "o/r", "45"); !slices.Equal(unreadable, []string{wantPath}) {
+		t.Errorf("unreadable = %v, want [%s]", unreadable, wantPath)
+	}
+}
+
+// P30: two supervisors of one repo with different recorded sockets are switched
+// independently. Only the one whose recorded target is gone moves to the live
+// enrolled session; the other, whose own target is live, keeps it untouched.
+func TestSupervisorsOfOneRepoSwitchIndependently(t *testing.T) {
+	sock := trustedTmuxSocket(t)
+	cenciSock := filepath.Join(filepath.Dir(sock), "cenci")
+	withEnrollment(t, `{"repo":"O/R","mode":"eligible-automerge","agent":"claude","session":"main"}`)
+	var calls [][]string
+	withCommands(t, slices.Concat(ciRepairTickResponses("sha-a"), ciRepairTickResponses("sha-b")), &calls)
+	stubSessions(t, map[string]bool{cenciSock + "|main": true, "/s/b|work": true})
+
+	gone := targetGoneSeed()
+	gone.LaunchSession, gone.LaunchSocket = "old", "/s/old"
+	gone.Status, gone.TargetGoneTicks = "needs-input", targetGoneCap
+	gone.HoldReason, gone.HoldDetail = reasonLaunchTargetMissing, "gone"
+	live := targetGoneSeed()
+	live.PR, live.LaunchSession, live.LaunchSocket, live.TargetGoneTicks = "43", "work", "/s/b", 1
+
+	for _, s := range []*State{&gone, &live} {
+		if _, _, err := tick(s); err != nil {
+			t.Fatalf("tick of PR %s: %v", s.PR, err)
+		}
+	}
+
+	if gone.LaunchSession != "main" || gone.LaunchSocket != cenciSock || gone.HoldReason != "" {
+		t.Errorf("PR 42: target %q on %q holdReason=%q, want the switch to main on %q with the hold cleared", gone.LaunchSession, gone.LaunchSocket, gone.HoldReason, cenciSock)
+	}
+	if live.LaunchSession != "work" || live.LaunchSocket != "/s/b" {
+		t.Errorf("PR 43: target %q on %q, want its own live target work on /s/b untouched", live.LaunchSession, live.LaunchSocket)
+	}
+	if live.TargetGoneTicks != 0 {
+		t.Errorf("PR 43: TargetGoneTicks = %d, want 0: its live target ends the count", live.TargetGoneTicks)
+	}
+	var launches [][]string
+	for _, c := range calls {
+		if len(c) > 2 && c[1] == "run" && c[2] == "ci-repair" {
+			launches = append(launches, c)
+		}
+	}
+	if len(launches) != 2 {
+		t.Fatalf("ci-repair launches = %d, want one per supervisor: %#v", len(launches), calls)
+	}
+	assertFlagValue(t, launches[0], "--session", "main")
+	assertFlagValue(t, launches[0], "--tmux-socket", cenciSock)
+	assertFlagValue(t, launches[1], "--session", "work")
+	assertFlagValue(t, launches[1], "--tmux-socket", "/s/b")
+}
+
+// The hold does not block automerge: merging needs no tmux, so a held supervisor
+// whose PR is mergeable still merges, with its target gone and nothing launched.
+func TestHeldSupervisorStillMergesAMergeablePR(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	var calls [][]string
+	mergedPR := strings.Replace(automergeEligiblePR(), `"state":"OPEN"`, `"state":"MERGED"`, 1)
+	script := automergeFirstPassScript()
+	script = append(script, automergeGreenRecheckScript()...)
+	script = append(script,
+		scriptedCall{out: "Merged pull request #42 (o/r)"},
+		scriptedCall{out: mergedPR},                               // the post-merge refetch
+		scriptedCall{out: "https://example/pr/42#issuecomment-1"}, // the attribution comment
+	)
+	withScriptedCommands(t, script, &calls)
+	stubSessions(t, nil)
+	s := targetGoneSeed()
+	s.Agent = "codex"
+	s.Status, s.TargetGoneTicks = "needs-input", targetGoneCap
+	s.HoldReason, s.HoldDetail = reasonLaunchTargetMissing, "gone"
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
+	}
+
+	if s.AutomergeDecision != "merge" {
+		t.Errorf("AutomergeDecision = %q (%q), want a merge: the hold must not block automerge", s.AutomergeDecision, s.AutomergeReason)
+	}
+	if n := mergeCallCount(calls); n != 1 {
+		t.Errorf("gh pr merge calls = %d, want 1: %#v", n, calls)
+	}
+	for _, c := range calls {
+		if len(c) > 1 && c[1] == "run" {
+			t.Errorf("a held supervisor launched %v, want no tmux launch", c)
+		}
+	}
+}
+
+// A state directory that does not exist means nothing is held; one that cannot
+// be listed is an error, never "none".
+func TestTargetHoldsStateDirectoryEdges(t *testing.T) {
+	holds, unreadable, err := TargetHolds(filepath.Join(t.TempDir(), "absent"))
+	if err != nil || len(holds) != 0 || len(unreadable) != 0 {
+		t.Errorf("missing dir: holds=%v unreadable=%v err=%v, want none", holds, unreadable, err)
+	}
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := TargetHolds(file); err == nil {
+		t.Error("a state path that is not a directory: err = nil, want the listing failure")
+	}
+}
+
+// The pre-step is for ticks that are counting target-gone failures or held: a
+// healthy tick (no count, no hold) makes no has-session probe and never switches,
+// even with the recorded target gone and the enrolled session live. The twin
+// differs only in TargetGoneTicks, so the guard is the one thing under test.
+func TestHealthyTickMakesNoLaunchTargetProbeAndNeverSwitches(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		goneTicks  int
+		wantSwitch bool
+	}{
+		{"healthy tick", 0, false},
+		{"counting tick", 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sock := trustedTmuxSocket(t)
+			cenciSock := filepath.Join(filepath.Dir(sock), "cenci")
+			withEnrollment(t, `{"repo":"O/R","mode":"eligible-automerge","agent":"claude","session":"main"}`)
+			var calls [][]string
+			withCommands(t, []string{openPR(), ciCapGreen, `[]`, `[]`}, &calls)
+			probes := stubSessions(t, map[string]bool{cenciSock + "|main": true})
+			s := targetGoneSeed()
+			s.LaunchSession, s.LaunchSocket = "old", "/s/old"
+			s.TargetGoneTicks, s.HoldReason = tc.goneTicks, ""
+
+			done := captureAllStdout(t)
+			_, _, err := tick(&s)
+			out := done()
+
+			if err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+			switched := strings.Contains(out, "launch target switched")
+			if switched != tc.wantSwitch {
+				t.Errorf("switch logged = %v, want %v:\n%s", switched, tc.wantSwitch, out)
+			}
+			if tc.wantSwitch {
+				if s.LaunchSession != "main" || s.LaunchSocket != cenciSock {
+					t.Errorf("recorded target = %q on %q, want main on %q", s.LaunchSession, s.LaunchSocket, cenciSock)
+				}
+				return
+			}
+			if len(*probes) != 0 {
+				t.Errorf("has-session probes = %v, want none on a healthy tick", *probes)
+			}
+			if s.LaunchSession != "old" || s.LaunchSocket != "/s/old" {
+				t.Errorf("recorded target = %q on %q, want it unchanged (old on /s/old)", s.LaunchSession, s.LaunchSocket)
+			}
+		})
+	}
+}
+
+// A held supervisor whose tick fails for a reason that is not the target (here a
+// gh outage) is still held and still needs-input, but it backs off like any
+// failing tick instead of re-polling at the armed interval, and the launch-target
+// counters do not move. A tick that fails because the target is gone keeps the
+// armed interval (P16, TestLaunchTargetGoneIsBoundedThenHeldThenResumesWithoutReset).
+func TestHeldTickThatFailsForAnotherReasonBacksOff(t *testing.T) {
+	e := newCICapEnv(t, ciCapMerged())
+	viewFails := 1
+	serve := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if viewFails > 0 && len(args) > 1 && args[0] == "pr" && args[1] == "view" {
+			viewFails--
+			return "", "gh: outage", errors.New("exit status 1")
+		}
+		return serve(args...)
+	}
+	e.seed(State{
+		Status: "needs-input", TargetGoneTicks: targetGoneCap,
+		HoldReason: reasonLaunchTargetMissing, HoldDetail: "gone",
+	})
+
+	done := captureAllStdout(t)
+	err := e.run()
+	done()
+
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	failed := e.after(0)
+	if failed.Status != "needs-input" || failed.HoldReason != reasonLaunchTargetMissing || failed.HoldDetail != "gone" || failed.TargetGoneTicks != targetGoneCap {
+		t.Errorf("after the failed tick: status=%q holdReason=%q holdDetail=%q targetGoneTicks=%d, want the hold kept and needs-input",
+			failed.Status, failed.HoldReason, failed.HoldDetail, failed.TargetGoneTicks)
+	}
+	if want := []time.Duration{120 * time.Second}; !slices.Equal(e.sleeps, want) {
+		t.Errorf("waits = %v, want %v: the armed interval doubled, not re-polled", e.sleeps, want)
+	}
+	if e.attempts != 0 {
+		t.Errorf("has-session probes = %d, want none: the tick failed before the launch target pre-step", e.attempts)
+	}
+}
+
+// A probe error on a held tick decides nothing about the target, so the hold
+// stays, but it is no longer invisible: one stderr line per tick. The counting
+// phase stays quiet.
+func TestLaunchTargetProbeErrorWhileHeldIsReported(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		held     bool
+		wantLine bool
+	}{
+		{"held", true, true},
+		{"counting", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			withCommands(t, []string{openPR(), ciCapGreen, `[]`, `[]`}, &calls)
+			tmuxHasSession = func(string, string) (bool, error) { return false, errors.New("tmux timed out") }
+			s := targetGoneSeed()
+			s.TargetGoneTicks = 1
+			if tc.held {
+				s.Status, s.TargetGoneTicks = "needs-input", targetGoneCap
+				s.HoldReason, s.HoldDetail = reasonLaunchTargetMissing, "gone"
+			}
+
+			done := captureStderr(t)
+			_, _, err := tick(&s)
+			out := done()
+
+			if err != nil {
+				t.Fatalf("tick: %v", err)
+			}
+			const want = "babysit: PR #42 launch target probe failed, keeping the hold: tmux timed out\n"
+			if got := strings.Count(out, want); tc.wantLine && got != 1 || !tc.wantLine && strings.Contains(out, "launch target probe failed") {
+				t.Errorf("stderr %q: probe-failure lines = %d, want present=%v exactly once", out, got, tc.wantLine)
+			}
+			if tc.held && (s.HoldReason != reasonLaunchTargetMissing || s.TargetGoneTicks != targetGoneCap) {
+				t.Errorf("holdReason=%q targetGoneTicks=%d, want the hold kept: a probe error decides nothing", s.HoldReason, s.TargetGoneTicks)
+			}
+		})
+	}
+}
+
+// P12: the hold reaches the status summary.
+func TestStatusRepoReportsTheHold(t *testing.T) {
+	dir := t.TempDir()
+	stubProcessOwned(t, false)
+	s := State{PR: "42", Status: "needs-input", HoldReason: reasonLaunchTargetMissing, HoldDetail: `session "work" on /s/a is gone`}
+	writeStateFile(t, statePath(dir, "o/r", "42"), s)
+
+	got, err := StatusRepo("o/r", "42", dir)
+
+	if err != nil {
+		t.Fatalf("StatusRepo: %v", err)
+	}
+	if got.HoldReason != "launch target missing" || got.HoldDetail != `session "work" on /s/a is gone` {
+		t.Errorf("StatusRepo hold = %q / %q, want the state's reason and detail", got.HoldReason, got.HoldDetail)
+	}
+}

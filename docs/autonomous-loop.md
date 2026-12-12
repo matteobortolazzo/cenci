@@ -985,6 +985,26 @@ an exhausted budget opens an attention window. An ambiguous resolution still nee
 at its normal interval and releases the hold once GitHub confirms the conflict has
 cleared and that merge worker has ended — no re-arm required.
 
+`launch target missing` is the hold for a recorded tmux target that is gone: babysit
+launches every worker into the session it recorded at arm time, and when that session (or
+the whole tmux server on its socket) no longer exists the launch can never succeed. The
+first two such ticks log `held: workflow launch failed (…)` and retry with the usual
+backoff; the third sets the status to `needs-input`, logs `held: launch target missing`, and
+stops backing off, re-checking the target every tick at the armed interval. Every one of
+these lines ends with `; recover: cenci babysit reset <pr> --session <name> --tmux-socket
+<path>`. The reason also shows in `cenci babysit status <pr>` (a `hold:` line on stderr and
+the `holdReason` and `holdDetail` keys) and as a `failed` entry named `<owner/repo>#<pr>
+babysit target missing` in `cenci status`. Nothing needs a command in the common case. When
+the repo is enrolled in a configured mode (`pr-only` or `eligible-automerge`) and its
+enrolled session is live on the dedicated `-L cenci` socket, babysit switches to it on its
+next tick (`babysit: PR #<n> launch target switched from session "<old>" on <socket> to
+session "<new>" on <socket>`) and launches there. When it is not, recreating the recorded
+session resumes the supervisor by itself on the first tick that finds it. Merging does not
+need tmux, so the hold does not block automerge. To move the supervisor yourself, run
+`cenci babysit reset <pr> --session <name> --tmux-socket <path>`; with no flags, reset keeps
+a live recorded target and otherwise takes the live enrolled session. A legacy-mode repo
+never switches by itself. See [watch/docs/babysit.md](../watch/docs/babysit.md#launch-target-1711).
+
 ## Knowing a merge was automatic
 
 The log line above lives in the supervisor's own log and expires with it. `gh` merges

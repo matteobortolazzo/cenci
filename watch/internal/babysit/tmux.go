@@ -240,10 +240,19 @@ const (
 // relative repo-dir, or a lookup that fails on either side, is unknown: it
 // counts as live (it blocks launches) and adds a recovery note. The note never
 // echoes the raw repo-dir. Our own common dir is resolved at most once.
+//
+// An unreadable inventory is told apart from a gone target (#1711) with one
+// has-session probe: only (false, nil) wraps errLaunchTargetGone, so the tick's
+// launch failure counts toward the launch-target hold. A probe that errors or
+// finds the session live leaves the original inventory error as an ordinary
+// failure.
 func observeWorkers(s *State) (workerLiveness, error) {
 	var w workerLiveness
 	out, err := tmuxPaneInventory(s.LaunchSocket, s.LaunchSession)
 	if err != nil {
+		if exists, probeErr := recordedTargetProbe(s); probeErr == nil && !exists {
+			return w, fmt.Errorf("%w: %w", err, errLaunchTargetGone)
+		}
 		return w, err
 	}
 	rows, err := parsePaneInventory(out)

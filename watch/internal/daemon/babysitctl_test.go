@@ -634,3 +634,40 @@ func TestBabysitControl_EndToEnd_ForwardedStatusReportsTheHostState(t *testing.T
 		t.Errorf("stdout %q names a host path", out)
 	}
 }
+
+// TestBabysitControl_EndToEnd_ForwardedStatusStripsTheHoldDetail pins the path-free
+// relay (#1711): the host state records a launch-target hold whose detail names the
+// socket and a recovery command, and the status that reaches the sandbox client
+// carries the reason and nothing the detail held. The host seam alone fills the
+// detail in for the host CLI, so the strip is the relay's.
+func TestBabysitControl_EndToEnd_ForwardedStatusStripsTheHoldDetail(t *testing.T) {
+	_, stateHome := newE2EDaemon(t)
+	const hostSocket = "/run/user/1000/cenci/cenci"
+	body := `{"schemaVersion":2,"pr":"42","repo":"o/r","status":"needs-input","holdReason":"launch target missing",` +
+		`"holdDetail":"session \"main\" on ` + hostSocket + ` is gone; recover: cenci babysit reset 42 --session <name> --tmux-socket <path>",` +
+		`"launchSession":"main","launchSocket":"` + hostSocket + `"}`
+	writeBabysitState(t, stateHome, "o/r", "42", body)
+
+	host, err := hostBabysitStatus("o/r", 42)
+	if err != nil {
+		t.Fatalf("hostBabysitStatus: %v", err)
+	}
+	if host.HoldReason != "launch target missing" || host.HoldDetail != "" {
+		t.Errorf("relayed status hold = {%q, %q}, want the reason kept and the detail cleared", host.HoldReason, host.HoldDetail)
+	}
+
+	done := captureStdout(t)
+	err = babysit.Status("42", "")
+	out := done()
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if !strings.Contains(out, `"holdReason":"launch target missing"`) {
+		t.Errorf("stdout %q lacks the relayed holdReason", out)
+	}
+	for _, leak := range []string{"holdDetail", hostSocket, "recover:", stateHome} {
+		if strings.Contains(out, leak) {
+			t.Errorf("stdout %q contains %q, want the relay path-free", out, leak)
+		}
+	}
+}

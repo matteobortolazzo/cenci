@@ -57,9 +57,14 @@ func hostBabysitStop(repo string, pr int) error {
 	return babysit.StopRepo(repo, strconv.Itoa(pr), "")
 }
 
-// hostBabysitStatus is the real status seam.
+// hostBabysitStatus is the real status seam. The status it returns is relayed into
+// a sandbox, where ipc.BabysitStatus is path-free by contract, so the hold's
+// detail -- it names the host socket and the recovery command -- is cleared and
+// only the reason travels (#1711). The host CLI prints the full detail itself.
 func hostBabysitStatus(repo string, pr int) (ipc.BabysitStatus, error) {
-	return babysit.StatusRepo(repo, strconv.Itoa(pr), "")
+	st, err := babysit.StatusRepo(repo, strconv.Itoa(pr), "")
+	st.HoldDetail = ""
+	return st, err
 }
 
 // handleBabysitStop validates a forwarded stop and, only once validation and

@@ -143,7 +143,9 @@ Apart from those automatic clears (a fresh green read of the current head, a con
 episode ending), `cenci babysit reset <pr>` (host-only; refuses inside a sandbox) is the
 supported way to zero a paused PR's budget while keeping its feedback bookkeeping. It
 also clears `ciRepairPaused`, `ciCapNotified`, `ciRepairTracked` and `branchUpdate` (#1475, the
-behind-branch update record below; with the five budget fields that is nine fields in all). A recorded PID that is no longer
+behind-branch update record below) and the three launch-target hold fields (`targetGoneTicks`,
+`holdReason`, `holdDetail`, #1711, see "Launch target" below); with the five budget fields that is
+twelve fields in all. A recorded PID that is no longer
 running is treated as gone: its stale lock is cleared before the reset re-arms. A lock
 naming a live supervisor for the PR, or an empty or unparseable lock, is refused and
 nothing is changed (confirm no supervisor is running and delete the lock file to
@@ -820,6 +822,109 @@ CI status and closing issues are cleared, so a re-arm adopts a fresh agent, the 
 restart as they always have and unresolved feedback keeps its hold. A comment posted while
 supervision was down is collected on the first tick after re-arm. `status` prints `stopped` for
 such a state.
+
+## Launch target (#1711)
+
+Every worker the supervisor launches (`ci-repair`, `merge-repair`, `babysit-review`,
+`babysit-attention`) goes into one tmux session on one server, the **recorded launch target**:
+`State.LaunchSession` on `State.LaunchSocket`, resolved once at arm time from `--session` and
+`--tmux-socket`, or from the arming pane. The code is `internal/babysit/target.go`; the launch
+itself is `runWorkflow` in `babysit.go`.
+
+**Why it can differ from the enrollment.** Dispatch launches a repo's runs on the session its
+`dispatch.repos[].session` names, on the dedicated `-L cenci` socket (`cenci up` starts both).
+A supervisor armed by hand from another tmux session, or on another server, records *that*
+session instead, and it keeps launching there after the arming pane's session is closed, the
+tmux server restarts or `cenci up` is run again. So the recorded target and the enrolled
+session are two facts, not one, and a supervisor can outlive the first. The state file keeps
+the recorded one; the enrollment is read fresh, through `localmode.ReadSession`, whenever the
+supervisor needs it.
+
+**What counts as gone.** Only a `tmux has-session -t =<name>` that answers "no" (exit non-zero,
+which also covers "no server running on that socket") on the recorded socket: `runWorkflow`'s
+probe before `cenci run`, and, when `observeWorkers` cannot read the pane inventory, one
+has-session probe that says the session is absent. A probe that errors or times out, a socket
+that fails the shape or trusted-directory check and a live session whose inventory is merely
+unreadable are all ordinary launch failures: the status stays `retrying` with a doubling delay,
+and nothing counts toward the hold. A `cenci run` failure on a live target is the same.
+
+**The bound: three ticks, then a hold.** `State.TargetGoneTicks` counts consecutive ticks whose
+launch failed because the target was gone, in `recordUpstreamReadFailure`, the one place every
+launch failure of the tick passes through, so the count and the tick's one automerge line cannot
+disagree. The first two such ticks keep today's behavior (status `retrying`, the delay doubles,
+reason `workflow launch failed`). The third, `targetGoneCap` (mirrors `fixCap`), records the hold:
+`State.HoldReason` = `launch target missing`, `State.HoldDetail` (the recorded session and socket,
+that recreating it resumes the supervisor by itself, and the recovery command), status
+`needs-input`, and the automerge reason `launch target missing`. Every target-gone line,
+whether it counts or holds, ends `; recover: cenci babysit reset <pr> --session <name>
+--tmux-socket <path>`. The three fields are additive `omitempty` fields with no schema bump, kept
+apart from `AutomergeReason` on purpose: the fleet automerge switch rewrites that reason to
+`automerge disabled`, and every later tick overwrites it with its own decision. With the switch
+off the automerge line still reads `automerge disabled` while `HoldReason` stays `launch target
+missing`. The hold opens no `babysit-attention` window: the launch it would need is the one that
+cannot run. A launch that fails for another reason in the same tick is not counted, and a
+launch that succeeds, or any tick whose probe finds the target live, zeroes the count.
+
+**While held.** Each tick re-checks the recorded target first (`ensureLaunchTarget`, called by
+`tick` after the MERGED/CLOSED return, only while `TargetGoneTicks` is counting or a hold is
+recorded). The tick then runs as usual: CI, feedback and merge detection keep working, merging
+needs no tmux so the hold does not block automerge, and a held supervisor keeps its own pid, so
+MERGED or CLOSED is still noticed and the state removed. The status recompute keeps
+`needs-input` while `HoldReason` is set, and the supervisor polls at its armed interval with no
+doubling, so it notices a returning target within one interval. The no-doubling rule is for a
+tick that fails because of the target (a clean tick, or a launch failing as target gone). A tick
+that fails for any other reason, such as a `gh` outage, still doubles its delay while the
+supervisor stays `needs-input` and held. When the re-check itself errors (a timeout, a refused
+socket), the hold stays as it was and the supervisor prints `babysit: PR #<n> launch target probe
+failed, keeping the hold: <error>` to stderr once per tick; the counting phase prints nothing. A
+failed state save while held prints `babysit: PR #<n>: could not persist state: <error>`. A
+restarted supervisor over a held state also starts as `needs-input`.
+
+**Recovering by itself.** Two ways, both on the first tick that finds them:
+
+- *The recorded session returns* (someone recreates it, or the server comes back): the probe
+  finds it live, `TargetGoneTicks`, `HoldReason` and `HoldDetail` are cleared, and the tick
+  launches as if nothing happened. No `cenci babysit reset` is needed, and no retry budget
+  (`ciFixAttempts`, `conflictFixAttempts`) was spent while the target was gone.
+- *The enrolled session is live.* When the recorded target is gone, the repo is enrolled in a
+  configured mode (not legacy, and nothing holds its work: not `off`, not an unreadable
+  config), `repos[].session` is a valid string, it is not the recorded target itself, and it is
+  live on the dedicated socket (`tmux.CenciSocketPath()`, probed with the same has-session), the
+  supervisor persists that session and socket as its target, logs `babysit: PR #<n> launch target
+  switched from session "<old>" on <old socket> to session "<new>" on <new socket>`, clears the
+  hold and launches there. A legacy-mode repo, an enrollment without a session, an ambiguous
+  (duplicate or non-string) one and an enrolled session that is not live never switch: the
+  supervisor stays on its recorded target and keeps counting or holding. An empty recorded
+  socket is described as `the default tmux server` in messages.
+
+The switch is the supervisor's own decision, so it applies only to a running supervisor. One
+caveat: `Run` re-resolves its launch target from its argv when it starts, and only `cenci
+babysit reset` and a re-arm restart a supervisor, both passing the recorded target. A
+supervisor restarted by hand with its original `--session`/`--tmux-socket` argv therefore
+returns to that old target and counts again.
+
+**Recovering by command.** `cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>]`
+(host-only, like every reset) resolves the target before it signals the supervisor or writes
+anything, so a refusal changes nothing. With flags the target is taken as given and not probed
+(`launch target: session "<s>" on <socket> (from flags)`); either flag may be given alone, and
+the other keeps its recorded value. With no flags a live recorded target is kept
+(`(recorded)`), a gone one is replaced by the live enrolled session (`(from enrollment)`),
+and otherwise the reset exits 1 naming `--session` and `--tmux-socket`. A probe that errors is a
+refusal too: a reset never guesses a target is live. A state that never recorded a session
+(armed outside tmux) takes today's reset with no probe. `--tmux-socket` takes the arm flag's
+shape check (absolute, no tab or newline) and a bad value exits 2 before anything runs. The reset
+clears the three hold fields with the retry budget, and `cenci babysit stop` drops them with the
+rest of what it does not keep.
+
+**Where it shows.** `cenci babysit status <pr>` prints `hold: <reason> — <detail>` on stderr,
+adds `holdReason` and `holdDetail` to the stdout object when a hold is recorded, and with
+`--json` leaves the stderr line out. `holdDetail` names a host path, so the host daemon strips it
+before relaying a status into a sandbox (`holdReason` stays). The daemon also scans the babysit
+state files on its own off-loop ticker (`babysit.TargetHolds`) and adds one `failed` entry named
+`<owner/repo>#<pr> babysit target missing` per held supervisor to the snapshot `cenci status`
+reads, independent of the dispatch loop and without touching tmux; the entry goes when the
+supervisor leaves the hold. Supervisors are independent throughout: two supervisors of one repo
+with different recorded sockets are counted, held, switched and listed separately.
 
 ## Rules
 

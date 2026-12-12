@@ -1,0 +1,239 @@
+package babysit
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
+)
+
+// Launch-target recovery (#1711). The supervisor launches every worker into the
+// tmux session it recorded at arm time (State.LaunchSession on LaunchSocket). When
+// that session, or the whole server on its socket, is gone, a launch can never
+// succeed, and retrying with a doubling delay says nothing to anyone. So the
+// supervisor counts the failures (State.TargetGoneTicks), holds at targetGoneCap
+// (State.HoldReason, status needs-input), re-checks the target every tick at the
+// armed interval, and recovers on its own: it switches to the repo's enrolled
+// session when that one is live on the dedicated socket (ensureLaunchTarget), and
+// resumes the moment its own session returns. `cenci babysit reset` can also take
+// or re-resolve a target (reset.go).
+
+// errLaunchTargetGone marks a launch failure caused by the recorded tmux target
+// being gone. Only a has-session probe answering (false, nil) produces it: a
+// probe error, a timeout or a refused socket says nothing about the target and
+// stays an ordinary launch failure (watch/AGENTS.md's narrow-exclusion rule).
+var errLaunchTargetGone = errors.New("launch target gone")
+
+// targetGoneCap is how many consecutive target-gone launch failures start the
+// hold. It mirrors fixCap.
+const targetGoneCap = 3
+
+// describeTarget names a (session, socket) launch target for a message. A state
+// recorded before sockets existed (or armed on the ambient server) has no socket.
+func describeTarget(session, socket string) string {
+	if socket == "" {
+		socket = "the default tmux server"
+	}
+	return fmt.Sprintf("session %q on %s", session, socket)
+}
+
+// recoverCommand is the command that re-arms the supervisor of pr on a target
+// the user picks. The placeholders are the user's to fill in.
+func recoverCommand(pr string) string {
+	return "cenci babysit reset " + pr + " --session <name> --tmux-socket <path>"
+}
+
+// targetHoldDetail is State.HoldDetail: which target is gone, how it resumes by
+// itself and the command that moves the supervisor elsewhere.
+func targetHoldDetail(s *State) string {
+	return sanitizeBounded(fmt.Sprintf("%s is gone; recreating it resumes the supervisor by itself, or run %s",
+		describeTarget(s.LaunchSession, s.LaunchSocket), recoverCommand(s.PR)), workerNoteMaxLen)
+}
+
+// noteTargetGone counts one more consecutive target-gone launch failure and, at
+// targetGoneCap, enters the hold. It reports whether the supervisor is held. The
+// count stops at the cap, so a long outage cannot overflow it.
+func noteTargetGone(s *State) bool {
+	if s.TargetGoneTicks < targetGoneCap {
+		s.TargetGoneTicks++
+	}
+	if s.TargetGoneTicks < targetGoneCap {
+		return false
+	}
+	s.HoldReason = reasonLaunchTargetMissing
+	s.HoldDetail = targetHoldDetail(s)
+	s.Status = "needs-input"
+	return true
+}
+
+// clearTargetHold ends the run of failures and the hold, because a probe found
+// the target live or the supervisor moved to another one. The status leaves
+// needs-input only when nothing else keeps the supervisor there; the tick's own
+// status recompute decides the rest.
+func clearTargetHold(s *State) {
+	held := s.HoldReason != ""
+	s.TargetGoneTicks, s.HoldReason, s.HoldDetail = 0, "", ""
+	if held && s.Status == "needs-input" && !otherNeedsInputHold(s) {
+		s.Status = "running"
+	}
+}
+
+// otherNeedsInputHold reports a hold, besides the launch-target one, that keeps
+// the status needs-input: the same set Run's startup status derivation reads,
+// plus the held untrusted and actor-held keys.
+func otherNeedsInputHold(s *State) bool {
+	return s.CIRepairPaused || s.HeadMoveHold != nil || branchUpdateHeld(s) || s.ConflictNotifiedSHA != "" ||
+		len(s.HeldUntrustedKeys) > 0 || len(s.ActorHeldKeys) > 0
+}
+
+// targetProbe is the one has-session answer ensureLaunchTarget took for
+// (socket, session) this tick. It is good for the rest of that tick only: tick
+// clears it on the way out, and nothing outside a tick ever sets it.
+type targetProbe struct {
+	socket, session string
+	live            bool
+	err             error
+}
+
+// recordedTargetProbe answers whether the recorded target is live: the tick's
+// own probe when ensureLaunchTarget already took one for this exact target, else a
+// fresh has-session. A launch, or the pane inventory's fallback, on a tick the
+// pre-step already probed therefore costs no second tmux call. Only the pre-step
+// stores an answer, so a call outside a tick always probes.
+func recordedTargetProbe(s *State) (live bool, err error) {
+	if p := s.probe; p != nil && p.socket == s.LaunchSocket && p.session == s.LaunchSession {
+		return p.live, p.err
+	}
+	return tmuxHasSession(s.LaunchSocket, s.LaunchSession)
+}
+
+// ensureLaunchTarget is the pre-step of every tick that has launch failures to
+// recover from: while TargetGoneTicks is counting or a hold is recorded, it
+// probes the recorded target once. Live ends the count and the hold (the
+// session came back by itself). Gone moves the supervisor to the repo's enrolled
+// session when there is a live one (enrolledTarget), persisting the new target
+// and logging the move, so the tick launches there. A probe error, a timeout or
+// an unrecorded session decides nothing: the count and the hold stay as they
+// were (a held supervisor reports the probe error on stderr). The answer is kept for the tick (recordedTargetProbe), so the launch that
+// follows does not probe the same target again. Supervisors are independent: it
+// reads and writes only s.
+func ensureLaunchTarget(s *State) {
+	if (s.TargetGoneTicks == 0 && s.HoldReason == "") || s.LaunchSession == "" {
+		return
+	}
+	live, err := tmuxHasSession(s.LaunchSocket, s.LaunchSession)
+	s.probe = &targetProbe{socket: s.LaunchSocket, session: s.LaunchSession, live: live, err: err}
+	if err != nil {
+		// The hold stays, but a held supervisor does not sit silent behind an
+		// unreadable target: one line per tick. The counting phase stays quiet.
+		if s.HoldReason != "" {
+			fmt.Fprintf(os.Stderr, "babysit: PR #%s launch target probe failed, keeping the hold: %v\n", s.PR, err)
+		}
+		return
+	}
+	if live {
+		clearTargetHold(s)
+		return
+	}
+	session, socket, ok := enrolledTarget(s.Repo, s.LaunchSession, s.LaunchSocket)
+	if !ok {
+		return
+	}
+	fmt.Printf("babysit: PR #%s launch target switched from %s to %s\n", s.PR, describeTarget(s.LaunchSession, s.LaunchSocket), describeTarget(session, socket))
+	s.LaunchSession, s.LaunchSocket = session, socket
+	s.probe = nil
+	clearTargetHold(s)
+}
+
+// enrolledTarget finds the session repo is enrolled on (repos[].session) when the
+// supervisor may move there: the repo is in a configured mode (not legacy, and
+// nothing holds its work), it names a session, that session is not the recorded
+// target itself, and it is live on the dedicated cenci socket, which is where
+// dispatch launches the repo's runs. Any doubt is "no": an unreadable
+// enrollment, an unresolved socket and a probe that errors all give ok == false.
+func enrolledTarget(repo, recordedSession, recordedSocket string) (session, socket string, ok bool) {
+	policy := supervisorPolicy(repo)
+	if policy.Mode == localmode.Legacy || policy.WorkHold() != "" {
+		return "", "", false
+	}
+	session = localmode.ReadSession(localPolicyPath(), repo)
+	if session == "" {
+		return "", "", false
+	}
+	socket, err := tmux.CenciSocketPath()
+	if err != nil {
+		return "", "", false
+	}
+	if session == recordedSession && socket == recordedSocket {
+		return "", "", false
+	}
+	live, err := tmuxHasSession(socket, session)
+	if err != nil || !live {
+		return "", "", false
+	}
+	return session, socket, true
+}
+
+// TargetHold is one supervisor in the launch-target hold, as TargetHolds reports
+// it for the daemon's attention scan. The recorded session and socket stay out: a
+// host path has no place in an entry the snapshot broadcasts.
+type TargetHold struct{ Repo, PR string }
+
+// TargetHolds lists the supervisors in the launch-target hold in the babysit
+// state directory (stateDirOverride mirrors --state-dir; "" is the standard
+// location), sorted by repo and PR number. It follows LiveSupervisors' listing
+// rules: a directory that does not exist means nothing is held (nil, nil, nil),
+// one that cannot be listed is an error, only *.json entries are state, and an
+// entry that vanished between the listing and the read is skipped. A state file
+// that cannot be read or decoded is never listed as a hold and never fails the
+// scan: its path is returned in unreadable, so the caller can report it once.
+func TargetHolds(stateDirOverride string) (holds []TargetHold, unreadable []string, err error) {
+	dir, err := stateDir(stateDirOverride)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve babysit state directory: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("list babysit state directory %s: %w", dir, err)
+	}
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		s, err := readStateStrict(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			unreadable = append(unreadable, path)
+			continue
+		}
+		if s.HoldReason == reasonLaunchTargetMissing {
+			holds = append(holds, TargetHold{Repo: s.Repo, PR: s.PR})
+		}
+	}
+	slices.SortFunc(holds, func(a, b TargetHold) int {
+		if c := cmp.Compare(strings.ToLower(a.Repo), strings.ToLower(b.Repo)); c != 0 {
+			return c
+		}
+		an, aerr := strconv.Atoi(a.PR)
+		bn, berr := strconv.Atoi(b.PR)
+		if aerr != nil || berr != nil {
+			return cmp.Compare(a.PR, b.PR)
+		}
+		return cmp.Compare(an, bn)
+	})
+	return holds, unreadable, nil
+}

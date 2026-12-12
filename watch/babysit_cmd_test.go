@@ -291,3 +291,76 @@ func TestBabysitBadTmuxSocketExitsUsageErrorBeforeAnyState(t *testing.T) {
 		})
 	}
 }
+
+// #1711 P13: `cenci babysit reset <pr>` takes --session and --tmux-socket with
+// the arm flags' names; either may be given alone, a leading # on the PR is
+// dropped, and with no flag the target is empty (keep what is recorded).
+func TestParseBabysitResetArgs_Valid(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want babysitResetArgs
+	}{
+		{"pr only", []string{"42"}, babysitResetArgs{PR: "42"}},
+		{"pr with a hash", []string{"#42"}, babysitResetArgs{PR: "42"}},
+		{"state dir only", []string{"42", "--state-dir", "/tmp/x"}, babysitResetArgs{PR: "42", StateDir: "/tmp/x"}},
+		{"session alone", []string{"42", "--session", "work"}, babysitResetArgs{PR: "42", Target: babysit.ResetTarget{Session: "work"}}},
+		{"socket alone", []string{"42", "--tmux-socket", "/tmp/tmux-1000/cenci"}, babysitResetArgs{PR: "42", Target: babysit.ResetTarget{TmuxSocket: "/tmp/tmux-1000/cenci"}}},
+		{"both", []string{"42", "--session", " work ", "--tmux-socket", "/s/a", "--state-dir", "/d"}, babysitResetArgs{PR: "42", StateDir: "/d", Target: babysit.ResetTarget{Session: "work", TmuxSocket: "/s/a"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseBabysitResetArgs(tc.args)
+			if err != nil {
+				t.Fatalf("parseBabysitResetArgs(%q): %v", tc.args, err)
+			}
+			if got != tc.want {
+				t.Errorf("parseBabysitResetArgs(%q) = %+v, want %+v", tc.args, got, tc.want)
+			}
+		})
+	}
+}
+
+// Every malformed reset invocation is an error (exit 2 at the CLI) before
+// anything runs: no PR, a bad PR, an extra argument, an unknown flag, a flag
+// given with an empty value, and a socket that fails the arm flag's shape check.
+func TestParseBabysitResetArgs_Invalid(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"no arguments", nil, "missing <pr>"},
+		{"flag first", []string{"--session", "work"}, "missing <pr>"},
+		{"non-numeric pr", []string{"abc"}, "PR must be a positive integer"},
+		{"non-positive pr", []string{"0"}, "PR must be a positive integer"},
+		{"extra argument", []string{"42", "extra"}, "unexpected argument"},
+		{"unknown flag", []string{"42", "--bogus"}, "bogus"},
+		{"empty session", []string{"42", "--session", ""}, "--session"},
+		{"blank session", []string{"42", "--session", "   "}, "--session"},
+		{"empty socket", []string{"42", "--tmux-socket", ""}, "--tmux-socket"},
+		{"relative socket", []string{"42", "--tmux-socket", "tmux-1000/sock"}, "--tmux-socket"},
+		{"socket with a tab", []string{"42", "--tmux-socket", "/tmp/tmux-1000/a\tb"}, "--tmux-socket"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseBabysitResetArgs(tc.args)
+			if err == nil {
+				t.Fatalf("parseBabysitResetArgs(%q): err = nil, want a usage error", tc.args)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("err = %q, want it to mention %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// The usage lines name the new flags, so a user finds them from the error.
+func TestBabysitUsageLinesNameTheLaunchTargetFlags(t *testing.T) {
+	for _, want := range []string{"--session <name>", "--tmux-socket <path>", "--state-dir <dir>"} {
+		if !strings.Contains(babysitResetUsage, want) {
+			t.Errorf("reset usage %q lacks %q", babysitResetUsage, want)
+		}
+	}
+	if !strings.Contains(babysitStatusUsage, "--json") {
+		t.Errorf("status usage %q lacks --json", babysitStatusUsage)
+	}
+}

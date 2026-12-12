@@ -3202,7 +3202,12 @@ live-worker probes. A state file without `launchSocket` (armed before this chang
 an empty recorded socket) keeps probing bare `tmux` and passes no flag. A recorded
 socket that fails the shape or trusted-directory check fails the launch with an error:
 it never falls back to the default server, `cenci run` is not called and no attempt is
-spent.
+spent. A recorded session (or the server on its socket) that is gone is bounded rather than
+retried forever: after 3 consecutive failed launches the supervisor holds as `needs-input`
+with the reason `launch target missing`, moves to the repo's enrolled session when that one
+is live on the dedicated socket, and resumes by itself when its own session returns. See
+[Launch target](docs/babysit.md#launch-target-1711) for the mechanics and `cenci babysit
+reset <pr> --session <name> --tmux-socket <path>` for the manual recovery.
 
 CI repair launches as `cenci run ci-repair "<PR> PR #<PR> (<branch>) has failing CI
 checks: …"`: the leading PR number names the window `<PR>-ci-repair`, which the
@@ -3296,6 +3301,24 @@ needs no decision reads no pane inventory; it keeps `repairing` for as long as t
 ledger still holds a repair entry of this PR, and drops to `monitoring` once the tick's
 release frees it (the worker is gone). Every other key is unchanged.
 
+While the supervisor is held because its recorded tmux target is gone (#1711, [Launch
+target](docs/babysit.md#launch-target-1711)), the object also carries two keys, both
+omitted otherwise, so the output of a state with no hold is byte-identical to what it was
+(the `status` key reads `needs-input`, as in the example above):
+
+```json
+{"pr":42,"repo":"owner/repo","status":"needs-input","ciFixAttempts":0,"conflictFixAttempts":0,"fixCap":3,"supervisorLive":true,"activity":"needs-input","holdReason":"launch target missing","holdDetail":"session \"work\" on /tmp/tmux-1000/cenci is gone; recreating it resumes the supervisor by itself, or run cenci babysit reset 42 --session <name> --tmux-socket <path>"}
+```
+
+`holdReason` is `launch target missing`. `holdDetail` names the recorded session, its socket
+and the recovery command. It is a host path, so it is **host only**: a status the host
+daemon relays into a sandbox carries `holdReason` but never `holdDetail`. On the same
+condition stderr also gets one `hold: <reason> — <detail>` line (just `hold: <reason>` when
+there is no detail, as in a sandbox), so a person running the command sees the hold without
+reading JSON. stdout stays exactly one JSON object. `cenci babysit status <pr> --json` prints
+the same stdout and leaves the stderr line out, for a caller that decodes stdout and wants a
+quiet stderr.
+
 `status` is the persisted supervisor status; `ciFixAttempts` and
 `conflictFixAttempts` count CI-repair and merge-repair launches against `fixCap`.
 `supervisorLive` is `true` only when the state records a PID that is verified to be
@@ -3315,16 +3338,18 @@ malformed invocation (no PR, a PR that is not a positive integer, extra argument
 exits 2. `--state-dir` is honored on the host and accepted but ignored in a sandbox,
 where the host uses its own state directory.
 
-`cenci babysit reset <pr> [--state-dir <dir>]` gives a paused PR a fresh retry budget
+`cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]`
+gives a paused PR a fresh retry budget
 and is **host-only**: a reset lifts `fixCap`, the bound on automated repair launches,
 so inside a sandbox it exits 1 (`not reset: the babysit supervisor runs on the host…`,
 naming the exact host command) and sends nothing over the event socket; no socket kind
 or daemon handler carries it. On the host it zeroes `ciFixAttempts`, `ciRepairPending`,
 `lastRepairedCiHeadSha`, `conflictFixAttempts` and `conflictNotifiedHeadSha` (for both
 budgets, whatever the launch reason) and clears the CI-cap markers `ciRepairPaused` and
-`ciCapNotified`, the launch-tracking marker `ciRepairTracked` and the behind-branch update
-record `branchUpdate` (#1475; nine fields in all), which re-arms an exhausted or unsupported
-update. It keeps the feedback bookkeeping
+`ciCapNotified`, the launch-tracking marker `ciRepairTracked`, the behind-branch update
+record `branchUpdate` (#1475), which re-arms an exhausted or unsupported update, and the
+three launch-target hold fields `targetGoneTicks`, `holdReason` and `holdDetail` (#1711;
+twelve fields in all). It keeps the feedback bookkeeping
 (`addressedCommentKeys`, `pendingCommentKeys`, `launchedFeedbackKeys`,
 `lastCommentTimestamp`) and `conflictRepairHeadSha`. A live supervisor is sent SIGTERM,
 awaited for up to 10s and its lock removed first. A recorded PID that is no longer
@@ -3333,6 +3358,21 @@ stale lock is cleared before the reset re-arms and a note goes to stderr. The re
 re-arms through the normal arming path with the recorded agent, interval (15m when none
 was recorded), launch session and launch directory, and prints
 `Reset the retry budget for PR #<pr>.`.
+
+A reset also settles the launch target (#1711), before anything is signalled or written, and
+prints which target the supervisor was re-armed on and why, right after that line:
+`launch target: session "<s>" on <socket> (<source>)`. `--session` and `--tmux-socket` (the arm
+flags' names and shape check) pick the target yourself: `(from flags)`, taken as given and not
+probed. Either flag may be given alone, and the other keeps its recorded value (a socket alone
+needs a recorded session). With neither flag a live recorded target is kept (`(recorded)`);
+when the recorded target is gone and the repo is enrolled in a configured mode with its
+`repos[].session` live on the dedicated `-L cenci` socket, that session is taken
+(`(from enrollment)`); otherwise the reset exits 1, changing nothing and signalling nothing,
+with a message naming `--session` and `--tmux-socket`. A state that never recorded a session
+(armed outside tmux) takes the reset as before, with no probe and no target line. A
+`--tmux-socket` that is not an absolute path (or contains a tab or newline), an empty value
+for either flag and an unknown flag exit 2 with the usage line, before any state is read.
+
 It refuses, changing nothing and exiting 1, when no supervisor exists
 (`no supervisor found for PR #<pr>`), the state cannot be read or decoded, the state is
 `stopped` (no agent or budget to reset; the message gives the `cenci babysit <pr> --agent

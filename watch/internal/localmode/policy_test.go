@@ -120,6 +120,56 @@ func TestReadMissingConfigIsLegacy(t *testing.T) {
 	}
 }
 
+// ReadSession (#1711) is the lenient read of repos[].session the detached
+// supervisor uses to find the enrolled tmux session. Anything it cannot say for
+// certain is "", which means "no enrolled session", never a guess.
+func TestReadSession(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		repo string
+		want string
+	}{
+		"present":                    {`{"dispatch":{"repos":[{"repo":"o/r","session":"main"}]}}`, "o/r", "main"},
+		"trimmed":                    {`{"dispatch":{"repos":[{"repo":"o/r","session":"  main \t"}]}}`, "o/r", "main"},
+		"repo matched ignoring case": {`{"dispatch":{"repos":[{"repo":"O/R","session":"main"}]}}`, "o/r", "main"},
+		"beside other repos":         {`{"dispatch":{"repos":[{"repo":"o/other","session":"x"},{"repo":"o/r","session":"main"},{"repo":"","session":"y"},null]}}`, "o/r", "main"},
+		"absent field":               {`{"dispatch":{"repos":[{"repo":"o/r","mode":"pr-only"}]}}`, "o/r", ""},
+		"blank session":              {`{"dispatch":{"repos":[{"repo":"o/r","session":"   "}]}}`, "o/r", ""},
+		"repo not listed":            {`{"dispatch":{"repos":[{"repo":"o/other","session":"x"}]}}`, "o/r", ""},
+		"duplicate entry":            {`{"dispatch":{"repos":[{"repo":"o/r","session":"a"},{"repo":"O/R","session":"b"}]}}`, "o/r", ""},
+		"duplicate with one blank":   {`{"dispatch":{"repos":[{"repo":"o/r","session":"a"},{"repo":"o/r"}]}}`, "o/r", ""},
+		"session null":               {`{"dispatch":{"repos":[{"repo":"o/r","session":null}]}}`, "o/r", ""},
+		"session number":             {`{"dispatch":{"repos":[{"repo":"o/r","session":5}]}}`, "o/r", ""},
+		"session object":             {`{"dispatch":{"repos":[{"repo":"o/r","session":{"a":1}}]}}`, "o/r", ""},
+		"no dispatch block":          {`{"automerge":{"enabled":true}}`, "o/r", ""},
+		"repos null":                 {`{"dispatch":{"repos":null}}`, "o/r", ""},
+		"repos not an array":         {`{"dispatch":{"repos":"x"}}`, "o/r", ""},
+		"invalid JSON":               {`{`, "o/r", ""},
+		"top-level null":             {`null`, "o/r", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := ReadSession(writeFleet(t, tc.body), tc.repo); got != tc.want {
+				t.Fatalf("ReadSession = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// An unresolved, missing or unreadable file names no enrolled session either.
+func TestReadSessionUnreadableFileIsEmpty(t *testing.T) {
+	for name, path := range map[string]string{
+		"unresolved path": "",
+		"missing file":    filepath.Join(t.TempDir(), "absent.json"),
+		"directory":       t.TempDir(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := ReadSession(path, "o/r"); got != "" {
+				t.Fatalf("ReadSession = %q, want empty", got)
+			}
+		})
+	}
+}
+
 func TestStageSelectionDoesNotOverrideLocalMergeMode(t *testing.T) {
 	path := writeFleet(t, `{"dispatch":{"repos":[
 		{"repo":"o/eligible","mode":"eligible-automerge","planAgent":"codex","implementAgent":"claude"},
