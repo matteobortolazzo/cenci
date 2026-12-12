@@ -33,7 +33,10 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 )
 
-const chainRepoConfigLean = `{"planning":{"autonomy":"lean"},"automerge":{"maxChangedFiles":50,"maxDiffLines":5000,"protectedPaths":[],"mergeMethod":"squash"}}`
+// chainRepoConfigLean's caps are the S bound (10 files, 400 lines) of
+// flow/docs/ticket-sizing.md: with no maxSize key a block resolves to S, and a
+// block with caps above its size's bound is malformed (#1706).
+const chainRepoConfigLean = `{"planning":{"autonomy":"lean"},"automerge":{"maxChangedFiles":10,"maxDiffLines":400,"protectedPaths":[],"mergeMethod":"squash"}}`
 
 const chainEscalationNonce = "0123456789abcdef0123456789abcdef"
 
@@ -743,7 +746,7 @@ func TestAutonomousChain_CancelledCIStopsBeforeMerge(t *testing.T) {
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -777,7 +780,7 @@ func TestAutonomousChain_UnresolvedReviewStopsBeforeMerge(t *testing.T) {
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -1130,7 +1133,7 @@ func TestAutonomousChain_BabysitDecisionStateSurvivesReload(t *testing.T) {
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -1217,7 +1220,7 @@ func TestChainFake_Indeterminate(t *testing.T) {
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -1277,7 +1280,7 @@ func TestChainFake_Truncation(t *testing.T) {
 		// Overwrites #101's whole record (h.seedIssue is create-or-overwrite)
 		// with the labels/assignees this sub-case needs, independent of the
 		// dry-run-only sub-case above (which never mutated #101).
-		h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+		h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 		headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 		h.seedPR(ghPR{
 			Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -1433,7 +1436,7 @@ func TestChainFake_StateChangeBetweenEvaluations(t *testing.T) {
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	// ChangedFiles: 1 is load-bearing (test-strategy.md: pin every dependent
 	// field a fixture relies on, not just the one under test) -- without it

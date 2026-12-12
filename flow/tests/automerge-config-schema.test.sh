@@ -65,6 +65,7 @@ if require_doc CONTENT "${FILE}"; then
   assert_contains "${CONTENT}" "automerge.maxChangedFiles" "${FILE} (maxChangedFiles documented)"
   assert_contains "${CONTENT}" "automerge.maxDiffLines" "${FILE} (maxDiffLines documented)"
   assert_contains "${CONTENT}" "automerge.mergeMethod" "${FILE} (mergeMethod documented)"
+  assert_contains "${CONTENT}" "automerge.maxSize" "${FILE} (maxSize documented)"
   assert_contains "${CONTENT}" "automerge:ok" "${FILE} (per-ticket grant cross-referenced)"
   assert_contains "${CONTENT}" "refinement.automerge" "${FILE} (independent per-ticket grant policy cross-referenced)"
 fi
@@ -83,12 +84,14 @@ if require_doc CONTENT "${FILE}"; then
     "'automerge.maxChangedFiles|number'" \
     "'automerge.maxDiffLines|number'" \
     "'automerge.mergeMethod|string'" \
+    "'automerge.maxSize|string'" \
     "'projects[].automerge|object'" \
     "'projects[].automerge.protectedPaths|array'" \
     "'projects[].automerge.protectedPaths[]|string'" \
     "'projects[].automerge.maxChangedFiles|number'" \
     "'projects[].automerge.maxDiffLines|number'" \
     "'projects[].automerge.mergeMethod|string'" \
+    "'projects[].automerge.maxSize|string'" \
   ; do
     assert_contains "${CONTENT}" "${path}" "${FILE} (CONFIG_SCHEMA entry)"
   done

@@ -21,7 +21,7 @@
       "number": 101,
       "title": "Lean child (1/2)",
       "state": "OPEN",
-      "body": "First child, no dependency.\n\nDelivers the lean, dependency-free half of the split.",
+      "body": "First child, no dependency.\n\nDelivers the lean, dependency-free half of the split.\n\n### Size Estimate: S\nBound: <= 10 changed files, <= 400 changed lines, one concern in one project, no schema change, no automerge protected path.",
       "labels": ["Refined"],
       "assignees": [{ "login": "octocat" }],
       "milestone": { "number": 5, "title": "Epic v1" },

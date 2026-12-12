@@ -139,7 +139,7 @@ func TestAutonomousChain_UpstreamPRReadNonzeroExitWithParseableJSONStillFails(t 
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -193,7 +193,7 @@ func TestAutonomousChain_FleetKillSwitchDisabledBetweenEvaluationsIsDistinctFrom
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -264,7 +264,7 @@ func TestAutonomousChain_ResolvedFeedbackReopenedBetweenEvaluationsHoldsTheMerge
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -330,7 +330,7 @@ func TestAutonomousChain_SameTimestampReviewTieBreakDecidesReopenByReviewID(t *t
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	headSHA := gitTest(t, h.local, "rev-parse", "HEAD")
 	h.seedPR(ghPR{
 		Number: 103, HeadRefName: "main", HeadRefOID: headSHA, BaseRefName: "main",
@@ -425,7 +425,7 @@ func TestAutonomousChain_MergeAcceptedButClientSeesFailureIsSettledByPostMergeRe
 	h.commitAndPushConfig(chainRepoConfigLean)
 	setFleetAutomergeEnabled(t, true)
 
-	h.seedIssue(101, "Granted ticket", "body", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(101, "Granted ticket", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 
 	gitTest(t, h.local, "checkout", "-b", "implement-101")
 	commitFile(t, h.local, "feature.txt", "impl")

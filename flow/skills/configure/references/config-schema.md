@@ -327,9 +327,20 @@ legacy one.
     missing or non-positive value makes the whole block malformed (denied), it does **not**
     fall back to a built-in default.
   - `automerge.maxDiffLines` — required on the same terms as `maxChangedFiles` (additions +
-    deletions combined). Both thresholds are the **S bound** of the ticket-size table in
-    `flow/docs/ticket-sizing.md` (`10` files / `400` lines) and stay there: S is the only
-    automergeable size, and the thresholds and the table change together.
+    deletions combined). Both caps must be at or below the bound of the block's own
+    `maxSize` in the ticket-size table in `flow/docs/ticket-sizing.md` (S: `10` files / `400`
+    lines; M: `30` files / `2,000` lines); a block whose caps exceed that bound is malformed
+    and holds with a reason naming `flow/docs/ticket-sizing.md`. Repos that already raised
+    their caps above S without setting `maxSize` are denied, not grandfathered.
+  - `automerge.maxSize` — optional; exactly `"S"` or `"M"`, the largest ticket size
+    `cenci babysit` may automerge. A missing key means `"S"`. Any other value (`"L"`,
+    `null`, a non-string, an empty string) makes the whole block malformed
+    (`automerge policy malformed`, denied); `L` is never automergeable. A closing ticket
+    whose `### Size Estimate:` letter exceeds the effective `maxSize` holds at the `size`
+    stage (`ticket size exceeds automerge maxSize`), and the file and line caps are further
+    capped by the bound of the smallest closing-ticket letter. Setting `"M"` adds no merge
+    condition beyond the existing chain, so an `M` opt-in merges M PRs with bot review only
+    (see `flow/docs/ticket-sizing.md`). `/cenci:configure` does not write this key.
   - `automerge.mergeMethod` — one of `"squash"`, `"merge"`, `"rebase"`; defaults to
     `"squash"` when omitted. The field stays readable for configuration compatibility, but
     only `"squash"` is ever executed at merge time: a `"merge"` or `"rebase"` value produces
@@ -340,8 +351,9 @@ In a monorepo, a changed file is resolved to the `projects[]` entry with the lon
 matching `path` prefix; that project's own `automerge` block applies, falling back to the
 top-level block when the project sets none, and to the top-level block directly for files
 owned by no project. When a PR's changed files span more than one applicable block, the
-effective policy is the **most restrictive** merge: the minimum of each numeric cap and the
-union of `protectedPaths` across every block actually touched. **Any required block
+effective policy is the **most restrictive** merge: the minimum of each numeric cap, the
+smallest `maxSize` (an absent `maxSize` counts as `S`) and the union of `protectedPaths`
+across every block actually touched. **Any required block
 missing is a deny** — an `.cenci/config.json` that is unreadable, not valid JSON, or simply
 has no applicable `automerge` key (top-level or per-project) denies automerge for that PR;
 there is no fallback to built-in thresholds. This means enabling `automerge.enabled`

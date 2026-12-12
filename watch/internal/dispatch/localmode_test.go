@@ -150,7 +150,7 @@ func TestLocalSetupAcrossDispatchAndBabysitRestarts(t *testing.T) {
 	}
 	// A second clean PR on another branch has no live writer. Its otherwise
 	// eligible merge verifies that the local opt-in reaches the mutation.
-	h.seedIssue(300, "Granted second PR", "", []string{"In Review", "automerge:ok"}, []string{"octocat"})
+	h.seedIssue(300, "Granted second PR", chainSizedBody, []string{"In Review", "automerge:ok"}, []string{"octocat"})
 	gitTest(t, h.local, "checkout", "-b", "other-branch")
 	commitFile(t, h.local, "feature.txt", "fixture change")
 	gitTest(t, h.local, "push", "origin", "other-branch")

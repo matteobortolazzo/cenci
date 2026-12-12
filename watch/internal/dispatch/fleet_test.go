@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -322,6 +323,9 @@ func TestSummarizeRepoPolicy_Monorepo(t *testing.T) {
 	if api.MaxChangedFiles != 8 || api.MaxDiffLines != 400 || api.MergeMethod != "squash" || api.ProtectedPaths != 2 {
 		t.Errorf("api scope = %+v, want caps 8/400 squash with 2 protected patterns", api)
 	}
+	if api.MaxSize != "S" || api.MalformedReason != "" {
+		t.Errorf("api scope = %+v, want the absent maxSize resolved to S and no malformed reason", api)
+	}
 
 	if web, ok := byScope["web"]; !ok || web.Present {
 		t.Errorf("web scope = %+v (found %v), want present=false", web, ok)
@@ -330,6 +334,9 @@ func TestSummarizeRepoPolicy_Monorepo(t *testing.T) {
 	bad, ok := byScope["bad"]
 	if !ok || !bad.Present || !bad.Malformed {
 		t.Errorf("bad scope = %+v (found %v), want present and malformed (missing maxDiffLines)", bad, ok)
+	}
+	if bad.MalformedReason != "automerge policy malformed" || bad.MaxSize != "" {
+		t.Errorf("bad scope = %+v, want babysit's own reason %q and no resolved maxSize", bad, "automerge policy malformed")
 	}
 
 	if top, ok := byScope[""]; !ok || top.Present {
@@ -345,8 +352,8 @@ func TestSummarizeRepoPolicy_SingleRepoTopLevel(t *testing.T) {
 	writeFile(t, filepath.Join(dir, ".cenci", "config.json"), `{
   "automerge": {
     "protectedPaths": ["*.github/workflows/*"],
-    "maxChangedFiles": 25,
-    "maxDiffLines": 800
+    "maxChangedFiles": 8,
+    "maxDiffLines": 300
   }
 }`)
 
@@ -361,9 +368,83 @@ func TestSummarizeRepoPolicy_SingleRepoTopLevel(t *testing.T) {
 	if top.Scope != "" || !top.Present || top.Malformed {
 		t.Errorf("top-level scope = %+v, want present and well-formed", top)
 	}
-	if top.MaxChangedFiles != 25 || top.MaxDiffLines != 800 || top.MergeMethod != "squash" || top.ProtectedPaths != 1 {
-		t.Errorf("top-level scope = %+v, want caps 25/800, defaulted squash, 1 pattern", top)
+	if top.MaxChangedFiles != 8 || top.MaxDiffLines != 300 || top.MergeMethod != "squash" || top.ProtectedPaths != 1 {
+		t.Errorf("top-level scope = %+v, want caps 8/300, defaulted squash, 1 pattern", top)
 	}
+	if top.MaxSize != "S" {
+		t.Errorf("top-level MaxSize = %q, want the absent maxSize resolved to S", top.MaxSize)
+	}
+}
+
+// TestSummarizeRepoPolicy_MaxSize pins the #1706 verdicts the status surface
+// shares with enforcement (babysit.ValidatePolicyBlock): a block's resolved
+// maxSize, and the reason a block is malformed. A block with caps above its own
+// size's bound (P23: 25/800 and no maxSize) is malformed under the reason that
+// names flow/docs/ticket-sizing.md; a wrong-typed or null maxSize is malformed
+// for that block alone, never an error for the whole file.
+func TestSummarizeRepoPolicy_MaxSize(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		block         string
+		wantMalformed bool
+		wantSize      string
+		wantReason    string // "" none; otherwise a substring of MalformedReason
+	}{
+		{"absent maxSize is S", `{"maxChangedFiles":10,"maxDiffLines":400}`, false, "S", ""},
+		{"explicit S", `{"maxChangedFiles":10,"maxDiffLines":400,"maxSize":"S"}`, false, "S", ""},
+		{"M at its own caps", `{"maxChangedFiles":25,"maxDiffLines":800,"maxSize":"M"}`, false, "M", ""},
+		{"25 files and 800 lines with no maxSize", `{"maxChangedFiles":25,"maxDiffLines":800}`, true, "", "flow/docs/ticket-sizing.md"},
+		{"S with 401 lines", `{"maxChangedFiles":10,"maxDiffLines":401,"maxSize":"S"}`, true, "", "flow/docs/ticket-sizing.md"},
+		{"M with 31 files", `{"maxChangedFiles":31,"maxDiffLines":2000,"maxSize":"M"}`, true, "", "flow/docs/ticket-sizing.md"},
+		{"maxSize L", `{"maxChangedFiles":10,"maxDiffLines":400,"maxSize":"L"}`, true, "", "automerge policy malformed"},
+		{"maxSize null", `{"maxChangedFiles":10,"maxDiffLines":400,"maxSize":null}`, true, "", "automerge policy malformed"},
+		{"maxSize a number", `{"maxChangedFiles":10,"maxDiffLines":400,"maxSize":5}`, true, "", "automerge policy malformed"},
+		{"maxSize an empty string", `{"maxChangedFiles":10,"maxDiffLines":400,"maxSize":""}`, true, "", "automerge policy malformed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeFile(t, filepath.Join(dir, ".cenci", "config.json"), `{"automerge":`+tc.block+`}`)
+
+			sum, err := SummarizeRepoPolicy(dir)
+			if err != nil {
+				t.Fatalf("SummarizeRepoPolicy: %v (a bad maxSize must be a malformed scope, not an unreadable file)", err)
+			}
+			if len(sum.Scopes) != 1 {
+				t.Fatalf("scopes = %+v, want exactly the top-level scope", sum.Scopes)
+			}
+			top := sum.Scopes[0]
+			if !top.Present || top.Malformed != tc.wantMalformed || top.MaxSize != tc.wantSize {
+				t.Errorf("scope = %+v, want present, malformed=%v, maxSize %q", top, tc.wantMalformed, tc.wantSize)
+			}
+			if tc.wantReason == "" && top.MalformedReason != "" {
+				t.Errorf("MalformedReason = %q, want none for a well-formed block", top.MalformedReason)
+			}
+			if tc.wantReason != "" && !strings.Contains(top.MalformedReason, tc.wantReason) {
+				t.Errorf("MalformedReason = %q, want it to contain %q", top.MalformedReason, tc.wantReason)
+			}
+		})
+	}
+
+	// A project that inherits an over-bound top-level block reports babysit's own
+	// denial for it, not a confident summary.
+	t.Run("a project inheriting an over-bound top-level block", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFile(t, filepath.Join(dir, ".cenci", "config.json"),
+			`{"projects":[{"slug":"api","path":"packages/api"}],"automerge":{"maxChangedFiles":25,"maxDiffLines":800}}`)
+		sum, err := SummarizeRepoPolicy(dir)
+		if err != nil {
+			t.Fatalf("SummarizeRepoPolicy: %v", err)
+		}
+		var api AutomergePolicyScope
+		for _, s := range sum.Scopes {
+			if s.Scope == "api" {
+				api = s
+			}
+		}
+		if !api.Inherits || !strings.Contains(api.DenyReason, "flow/docs/ticket-sizing.md") {
+			t.Errorf("api scope = %+v, want it to inherit the top-level block and deny under the ticket-sizing reason", api)
+		}
+	})
 }
 
 // TestSummarizeRepoPolicy_AbsentAndMalformed locks in the edges: no

@@ -459,6 +459,12 @@ func (h *chainHarness) mutate(fn func(w *ghWorld)) {
 	}
 }
 
+// chainSizedBody is a closing-issue body with the refined "### Size Estimate: S"
+// heading and its Bound line (flow/docs/ticket-sizing.md): the size stage of the
+// merge gate (#1706) holds a granted ticket whose body has none, so every seed
+// whose PR must reach the merge carries it.
+const chainSizedBody = "Ticket body.\n\n### Size Estimate: S\nBound: <= 10 changed files, <= 400 changed lines, one concern in one project, no schema change, no automerge protected path."
+
 // seedIssue creates (or overwrites) an issue in the world.
 func (h *chainHarness) seedIssue(number int, title, body string, labels, assignees []string) {
 	h.mutate(func(w *ghWorld) {
@@ -1642,6 +1648,10 @@ func chainIssueView(world *ghWorld, args []string) (stdout, stderr string, code 
 			obj["assignees"] = assigneeObjs(is.Assignees)
 		case "labels":
 			obj["labels"] = labelObjs(is.Labels)
+		case "body":
+			// #1706: babysit's closing-issue read asks for `labels,body`, and its
+			// size stage judges the body's "### Size Estimate:" line.
+			obj["body"] = is.Body
 		case "updatedAt":
 			obj["updatedAt"] = is.UpdatedAt
 		case "comments":

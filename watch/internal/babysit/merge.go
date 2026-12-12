@@ -44,7 +44,9 @@ const mergeQueueQuery = `query($owner:String!,$name:String!,$number:Int!){reposi
 // mergeable, changed files), checks (#1622: read checkSettleReads times,
 // checkSettleInterval apart through the sleep seam, the last read being the
 // one evaluated and the verdict on whether the name multiset stayed the same
-// recorded in CheckSettle), closing-issue labels, base-ref policy,
+// recorded in CheckSettle), closing-issue labels and bodies (#1706, the same
+// `gh issue view` call: a ticket re-estimated since the first pass holds the
+// merge at the size stage), base-ref policy,
 // default branch (#870: read before the policy, which is read only for a base
 // equal to it; the pin, base and fork-state checks run on this fresh view, and
 // a grant hold skips the label fetch), paginated comments/reviews (feeding a
@@ -151,7 +153,7 @@ func recheckAutomergeInputs(s *State, first automergeInputs) (automergeInputs, s
 	// #870: the same grant check the first pass runs, on this fresh view. A
 	// grant hold costs no label fetch (evaluateAutomerge returns before it).
 	if grantHold, _ := automergeGrantHold(in); grantHold == "" && len(in.ClosingIssues) > 0 {
-		in.IssueLabels, in.LabelsErr = fetchClosingIssueLabels(s.Repo, in.ClosingIssues)
+		in.IssueLabels, in.IssueBodies, in.LabelsErr = fetchClosingIssues(s.Repo, in.ClosingIssues)
 	}
 
 	newKeys, _ := detectNewFeedbackKeys(s, comments, reviews, s.LastCommentAt)

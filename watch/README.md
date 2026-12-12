@@ -3546,6 +3546,12 @@ empty state: the stop is refused with a fixed reason and the file is kept.
   resolved by the same code; `--json` marks it `"inherits": true`), or
   `inherits top-level — denies (…)` when that top-level block is malformed, and
   `absent — denies (policy absent)` only when there is no top-level block either.
+  A valid scope prints its caps and size on one line,
+  `<scope>: files<=N lines<=N maxSize=<S|M> method=… protected=N` (`maxSize=S` when the
+  block sets none; `--json` adds `max_size`). A malformed scope prints
+  `<scope>: malformed — denies (<reason>)` with babysit's own reason (for example
+  `automerge policy malformed` or `automerge policy caps exceed the maxSize bound (see
+  flow/docs/ticket-sizing.md)`), and `--json` adds that reason as `malformed_reason`.
 - The grant inputs match the pin and the PR is not a fork. At arm (or on the first
   tick whose `gh pr view` succeeds, when arming's read failed) babysit pins the PR's
   closing-issue set (sorted, de-duplicated) and its base ref as `automergePin`, and never
@@ -3699,13 +3705,37 @@ empty state: the stop is refused with a fixed reason and the file is kept.
   empty value (a `gh` failure also carries its `class=`). A non-default base's policy
   is never read. Branch protection is not checked.
 - The diff stays within the supervised repo's `.cenci/config.json` `automerge`
-  policy block (`protectedPaths`, `maxChangedFiles`, `maxDiffLines`, `mergeMethod`)
-  — read from the PR's **base branch**, never its own head branch, so a PR can
-  never widen its own policy to self-approve. An unreadable, malformed, or absent
-  block denies automerge outright; there is no built-in fallback threshold.
-  `mergeMethod` stays readable for configuration compatibility, but only
-  `squash` is ever executed: a `merge` or `rebase` policy holds under its own
-  reason instead of being validated or executed.
+  policy block (`protectedPaths`, `maxChangedFiles`, `maxDiffLines`, `maxSize`,
+  `mergeMethod`) — read from the PR's **base branch**, never its own head branch,
+  so a PR can never widen its own policy to self-approve. An unreadable, malformed,
+  or absent block denies automerge outright; there is no built-in fallback threshold.
+  `maxSize` is exactly `"S"` or `"M"` and an absent key means `S`; any other value
+  (`"L"`, `null`, a non-string) makes the block malformed (`automerge policy
+  malformed`). A block whose caps exceed the bound of its own `maxSize` (S: 10 files /
+  400 lines; M: 30 files / 2,000 lines, from `flow/docs/ticket-sizing.md`) is malformed
+  too and holds under `automerge policy caps exceed the maxSize bound (see
+  flow/docs/ticket-sizing.md)`; repos with caps above S and no `maxSize` are denied, not
+  grandfathered. Across the blocks a monorepo PR touches, the effective `maxSize` is
+  the most restrictive. `maxSize: "M"` adds no merge condition beyond this chain, so an
+  `M` opt-in merges M PRs with bot review only. `mergeMethod` stays readable for
+  configuration compatibility, but only `squash` is ever executed: a `merge` or
+  `rebase` policy holds under its own reason instead of being validated or executed.
+- Every closing issue's size is within the effective `maxSize` (the `size` stage, which
+  follows `policy`). Each closing issue's body must carry exactly one line
+  `### Size Estimate: <S|M|L>` with an exact letter. A body with none holds under
+  `ticket size missing`; two or more such lines, or any other letter, hold under
+  `ticket size ambiguous`; a letter above the effective `maxSize` holds under `ticket
+  size exceeds automerge maxSize`, even when the diff is within the caps. The detail
+  names only the issue number and the validated letters (for example `#12 is M; maxSize
+  S`), never body text. An issue whose `Bound:` line, on the line right after the
+  heading, carries `split parent: a tracking epic that ships no PR of its own` is exempt
+  from the letter check, so a PR closing a split child and its parent is judged by the
+  child; a PR whose every closing issue is exempt holds under `no sized closing issue`.
+  The `filecap` and `lines` stages then compare against the smaller of the policy caps
+  and the bound of the smallest closing-ticket letter, naming it in the detail (for
+  example `S ticket bound: <= 10 changed files`) when that was binding. The issue
+  bodies come from the same `gh issue view --json labels,body` read as the labels, in
+  the first pass and in the pre-merge recheck.
 
 A conflicting PR (`mergeStateStatus` `DIRTY`) is repaired by `cenci babysit`
 independently of `automerge.enabled` — this fires whether or not automerge is on.
@@ -3782,7 +3812,7 @@ live.
 A denied or held tick is logged once, e.g.:
 
 ```
-babysit: automerge PR #42 held: ticket lacks automerge:ok [enabled=yes label=no ci=- review=- mergeable=- headsha=- policy=- files=- filecap=- lines=- protected=- method=- queue=-]
+babysit: automerge PR #42 held: ticket lacks automerge:ok [enabled=yes label=no ci=- review=- mergeable=- headsha=- policy=- size=- files=- filecap=- lines=- protected=- method=- queue=-]
 ```
 
 The bracket renders every condition-chain stage in evaluation order: `yes` passed,
@@ -3821,7 +3851,7 @@ supervisor log agree verbatim:
 
 Squash-merged, pinned to head commit `abc1234`. Every automerge policy condition below passed on a full re-evaluation immediately before the merge was issued:
 
-    [enabled=yes label=yes ci=yes review=yes mergeable=yes headsha=yes policy=yes files=yes filecap=yes lines=yes protected=yes method=yes queue=yes]
+    [enabled=yes label=yes ci=yes review=yes mergeable=yes headsha=yes policy=yes size=yes files=yes filecap=yes lines=yes protected=yes method=yes queue=yes]
 ```
 
 `gh` merges and comments under the operator's own GitHub account, so without

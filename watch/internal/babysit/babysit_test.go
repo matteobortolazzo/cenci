@@ -2219,7 +2219,7 @@ func TestTickAutomergeHeldOnCIRepairPendingWhileTheGreenResetIsSuppressed(t *tes
 		{out: `[{"bucket":"pass","name":"test","state":"SUCCESS"}]`},
 		{out: `[]`},
 		{out: `[]`},
-		{out: `{"labels":[{"name":"automerge:ok"}]}`},
+		{out: sizedLabelsOK},
 	}, &calls)
 	s := State{
 		PR: "42", Repo: "o/r", Agent: "codex", IntervalSeconds: 60, CurrentDelaySeconds: 60, LaunchSession: "work",
@@ -3213,7 +3213,7 @@ func TestTickReorderDetectsAndResolvesResolvedThreadCommentAcrossTwoTicks(t *tes
 		`[{"bucket":"pass","name":"test","state":"SUCCESS"}]`,
 		newComment,
 		`[]`,
-		`{"labels":[{"name":"automerge:ok"}]}`,
+		sizedLabelsOK,
 	}, &calls1)
 	if _, _, err := tick(&s); err != nil {
 		t.Fatal(err)
@@ -3473,7 +3473,7 @@ const (
 	actorGreenChecks = `[{"bucket":"pass","name":"test","state":"SUCCESS"}]`
 	// actorLabelsOK lets the automerge chain reach its review stage; actorLabelsNone
 	// stops it at the label stage, for ticks whose feedback verdict is clean.
-	actorLabelsOK   = `{"labels":[{"name":"automerge:ok"}]}`
+	actorLabelsOK   = sizedLabelsOK
 	actorLabelsNone = `{"labels":[]}`
 	actorT1         = "2026-01-01T00:00:00Z"
 	actorT2         = "2026-01-02T00:00:00Z"
@@ -5929,7 +5929,7 @@ func serveReceipt(t *testing.T, outcome string) {
 // automergeOnResponses scripts one tick on an eligible PR whose automerge chain
 // stops at the review stage: pr view, green checks, comments, reviews, labels.
 func automergeOnResponses() []string {
-	return []string{automergeEligiblePR(), ciCapGreen, `[]`, `[]`, `{"labels":[{"name":"automerge:ok"}]}`}
+	return []string{automergeEligiblePR(), ciCapGreen, `[]`, `[]`, sizedLabelsOK}
 }
 
 func graphqlCalls(calls [][]string) int {
@@ -6040,7 +6040,7 @@ func TestTickDiscussionUnreadableLeavesKeysUntouchedAndRecordsTheReason(t *testi
 func TestTickDiscussionTruncatedReadHoldsWithoutDiscussionMutation(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
 	var calls [][]string
-	withCommands(t, []string{automergeEligiblePR(), ciCapGreen, `[]`, `[]`, resolvedThreadFor(7), `{"labels":[{"name":"automerge:ok"}]}`}, &calls)
+	withCommands(t, []string{automergeEligiblePR(), ciCapGreen, `[]`, `[]`, resolvedThreadFor(7), sizedLabelsOK}, &calls)
 	withReviewSeams(t, testLaunchAt, testWrongNonce)
 	servePermission(t, maintainer, "write")
 	receipt := testReceiptBody(testReviewNonce, testReceiptHead, receiptEntry{ID: 11, Revision: bodyRevision(humanBody), Outcome: "addressed"})

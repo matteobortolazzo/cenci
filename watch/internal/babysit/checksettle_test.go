@@ -21,10 +21,10 @@ import (
 // ciHoldBracket is the condition chain of a hold in the "ci" stage of the
 // recheck's evaluation: enabled and label passed, ci failed, nothing after it
 // reached.
-const ciHoldBracket = "[enabled=yes label=yes ci=no review=- mergeable=- headsha=- policy=- files=- filecap=- lines=- protected=- method=- queue=-]"
+const ciHoldBracket = "[enabled=yes label=yes ci=no review=- mergeable=- headsha=- policy=- size=- files=- filecap=- lines=- protected=- method=- queue=-]"
 
 // allYesBracket is the chain of a recheck that passed every stage.
-const allYesBracket = "[enabled=yes label=yes ci=yes review=yes mergeable=yes headsha=yes policy=yes files=yes filecap=yes lines=yes protected=yes method=yes queue=yes]"
+const allYesBracket = "[enabled=yes label=yes ci=yes review=yes mergeable=yes headsha=yes policy=yes size=yes files=yes filecap=yes lines=yes protected=yes method=yes queue=yes]"
 
 // withCheckSettle installs the settle read count and interval for one test and
 // restores the TestMain values (one read, no wait) afterwards.

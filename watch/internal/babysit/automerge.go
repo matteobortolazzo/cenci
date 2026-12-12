@@ -86,6 +86,23 @@ const (
 	reasonPolicyUnreadable      = "automerge policy unreadable"
 	reasonPolicyAbsent          = "automerge policy absent"
 	reasonPolicyMalformed       = "automerge policy malformed"
+	// reasonPolicyCapsOverBound (#1706) holds a block whose maxChangedFiles or
+	// maxDiffLines is above the bound of the block's own maxSize (S 10/400, M
+	// 30/2,000). It names flow/docs/ticket-sizing.md, the table the bounds
+	// mirror, so the operator knows where to read the limits. It is a distinct
+	// reason from reasonPolicyMalformed: the block parses, its caps just promise
+	// more than its size allows.
+	reasonPolicyCapsOverBound = "automerge policy caps exceed the maxSize bound (see flow/docs/ticket-sizing.md)"
+	// The four #1706 "size" stage holds. reasonSizeMissing: a closing issue's
+	// body has no "### Size Estimate:" heading line. reasonSizeAmbiguous: two or
+	// more such lines, or a letter that is not exactly S, M or L.
+	// reasonSizeExceedsMax: a closing issue's letter is above the effective
+	// maxSize. reasonNoSizedClosingIssue: every closing issue is a split parent,
+	// so no letter judges the PR.
+	reasonSizeMissing           = "ticket size missing"
+	reasonSizeAmbiguous         = "ticket size ambiguous"
+	reasonSizeExceedsMax        = "ticket size exceeds automerge maxSize"
+	reasonNoSizedClosingIssue   = "no sized closing issue"
 	reasonTooManyFiles          = "too many changed files"
 	reasonTooManyLines          = "too many changed lines"
 	reasonProtectedPath         = "touches a protected path"
@@ -325,7 +342,10 @@ func joinNames(names []string) string {
 // reaches them, since a stage not yet reached always renders "-". "queue" is
 // #854's new terminal stage (Decision 4): appended last since it is always
 // the final gate evaluateAutomerge reaches on an otherwise-passing chain.
-var automergeStageKeys = []string{"enabled", "label", "ci", "review", "mergeable", "headsha", "policy", "files", "filecap", "lines", "protected", "method", "queue"}
+// "size" (#1706) sits directly after "policy": the ticket-size stage runs once
+// the policy that carries the effective maxSize has resolved, ahead of the
+// diff-size caps it tightens.
+var automergeStageKeys = []string{"enabled", "label", "ci", "review", "mergeable", "headsha", "policy", "size", "files", "filecap", "lines", "protected", "method", "queue"}
 
 // conditionResult records one evaluated stage of the automerge condition
 // chain, for the full-verdict log line and for State persistence (the
@@ -450,7 +470,12 @@ type automergeInputs struct {
 
 	ClosingIssues []int
 	IssueLabels   map[int][]string
-	LabelsErr     error
+	// IssueBodies (#1706) are the closing issues' bodies from the same `gh issue
+	// view` call as IssueLabels (so LabelsErr covers both). The size stage reads
+	// only the "### Size Estimate:" heading and the Bound line under it. A body is
+	// untrusted input: nothing from it reaches Detail.
+	IssueBodies map[int]string
+	LabelsErr   error
 
 	// #870 grant inputs: Pin is State.AutomergePin (nil: no pin), BaseRef the
 	// observed base, IsCrossRepository the observed fork state (nil: absent),
@@ -726,9 +751,9 @@ func evaluateAutomerge(in automergeInputs) automergeDecision {
 	pass("enabled")
 
 	// 2. Grant inputs intact (#870): no fork, a pin, no closing-issue or base
-	// drift -- then closing issues exist; labels readable; all carry
-	// automerge:ok. The grant holds live in this stage so automergeStageKeys
-	// stays unchanged.
+	// drift -- then closing issues exist; labels (and bodies, one fetch) readable;
+	// all carry automerge:ok. The grant holds live in this stage rather than in a
+	// stage key of their own.
 	if reason, detail := automergeGrantHold(in); reason != "" {
 		d := fail("label", reason)
 		d.Detail = detail
@@ -879,17 +904,72 @@ func evaluateAutomerge(in automergeInputs) automergeDecision {
 	}
 	pass("policy")
 
+	// 7b. Ticket size (#1706). Every closing issue's body must carry exactly one
+	// "### Size Estimate:" line with a letter within the effective maxSize; a split
+	// parent (a tracking epic that ships no PR of its own) is exempt and judges
+	// nothing. The first unusable or oversized issue, in ClosingIssues order, holds.
+	// The Detail carries only the issue number and the validated letters: a body is
+	// untrusted input and never reaches it. An effective maxSize that is not "S" or
+	// "M" ranks 0, so every letter exceeds it and the stage holds (default-deny).
+	maxRank := sizeRank(in.Policy.MaxSize)
+	maxLabel := in.Policy.MaxSize
+	if maxRank == 0 {
+		maxLabel = "unknown"
+	}
+	smallest := ""
+	for _, issue := range in.ClosingIssues {
+		size, reason := parseTicketSize(in.IssueBodies[issue])
+		if reason != "" {
+			d := fail("size", reason)
+			d.Detail = fmt.Sprintf("#%d", issue)
+			return d
+		}
+		if size.SplitParent {
+			continue
+		}
+		if sizeRank(size.Letter) > maxRank {
+			d := fail("size", reasonSizeExceedsMax)
+			d.Detail = fmt.Sprintf("#%d is %s; maxSize %s", issue, size.Letter, maxLabel)
+			return d
+		}
+		if smallest == "" || sizeRank(size.Letter) < sizeRank(smallest) {
+			smallest = size.Letter
+		}
+	}
+	if smallest == "" {
+		return fail("size", reasonNoSizedClosingIssue)
+	}
+	pass("size")
+
 	// 8. Diff-size caps. The file-count cap gets its own "filecap" key,
 	// distinct from stage 6's "files" (changedFiles > 0 && no truncation):
 	// reusing "files" here would let stage 6's earlier passing entry win in
 	// conditionSymbol's first-match lookup, rendering "files=yes" on a hold
-	// this stage actually produced.
-	if in.ChangedFiles > in.Policy.MaxChangedFiles {
-		return fail("filecap", reasonTooManyFiles)
+	// this stage actually produced. #1706: each cap is the smaller of the
+	// policy's and the bound of the smallest ticket letter (a PR closing an S
+	// ticket never uses an M repo's larger caps); the Detail names the ticket
+	// bound only when it is strictly the tighter one.
+	ticketBound := sizeBounds[smallest]
+	maxFiles, filesDetail := in.Policy.MaxChangedFiles, ""
+	if ticketBound.files < maxFiles {
+		maxFiles = ticketBound.files
+		filesDetail = fmt.Sprintf("%s ticket bound: <= %d changed files", smallest, ticketBound.files)
+	}
+	maxLines, linesDetail := in.Policy.MaxDiffLines, ""
+	if ticketBound.lines < maxLines {
+		maxLines = ticketBound.lines
+		linesDetail = fmt.Sprintf("%s ticket bound: <= %d changed lines", smallest, ticketBound.lines)
+	}
+	if in.ChangedFiles > maxFiles {
+		d := fail("filecap", reasonTooManyFiles)
+		d.Detail = filesDetail
+		return d
 	}
 	pass("filecap")
-	if in.Additions+in.Deletions > in.Policy.MaxDiffLines {
-		return fail("lines", reasonTooManyLines)
+	if in.Additions+in.Deletions > maxLines {
+		d := fail("lines", reasonTooManyLines)
+		d.Detail = linesDetail
+		return d
 	}
 	pass("lines")
 
@@ -1010,6 +1090,13 @@ type policyBlock struct {
 	MaxChangedFiles *int     `json:"maxChangedFiles"`
 	MaxDiffLines    *int     `json:"maxDiffLines"`
 	MergeMethod     string   `json:"mergeMethod"`
+	// MaxSize (#1706) is raw JSON so a wrong type (a number, an array) or a
+	// literal null is validated by the block, never by the whole-file decode: a
+	// typed string field would fail the file as "automerge policy unreadable"
+	// for a bad value, or fold null into "absent" (watch/docs/go-gotchas.md). An
+	// absent key (len 0) resolves to "S"; a present value must be exactly "S" or
+	// "M".
+	MaxSize json.RawMessage `json:"maxSize"`
 }
 
 // projectPolicy is one entry of the repo config's "projects" array, scoped to
@@ -1039,18 +1126,176 @@ type effectivePolicy struct {
 	MaxChangedFiles int
 	MaxDiffLines    int
 	MergeMethod     string
+	// MaxSize is the resolved, validated ticket size ("S" or "M"): the most
+	// restrictive across the blocks that apply to the PR's files (#1706).
+	MaxSize string
+}
+
+// sizeBound is one row of flow/docs/ticket-sizing.md's size table: the changed
+// file and changed line bounds a PR of that size stays within.
+type sizeBound struct{ files, lines int }
+
+// sizeBounds mirrors the S and M bound lines of flow/docs/ticket-sizing.md
+// ("The bound lines, verbatim"; the doc's author note lists this file as a
+// mirror): S 10 files / 400 lines, M 30 / 2,000. The two numbers each size
+// permits are the only copy of them in the gate: a change to the table changes
+// them here together with scripts/pr-size.sh and .cenci/config.json. L has no
+// row: it is never automergeable, so it is neither a valid maxSize nor a letter
+// that can reach the ticket-bound caps (sizeRank still ranks it above both).
+var sizeBounds = map[string]sizeBound{
+	"S": {files: 10, lines: 400},
+	"M": {files: 30, lines: 2000},
+}
+
+// sizeRank orders the size letters S < M < L as 1 < 2 < 3. Any other value,
+// including "", ranks 0: below every real size, so a comparison "letter above the
+// limit" holds for an unknown limit instead of passing.
+func sizeRank(letter string) int {
+	switch letter {
+	case "S":
+		return 1
+	case "M":
+		return 2
+	case "L":
+		return 3
+	}
+	return 0
+}
+
+// ticketSize is parseTicketSize's result for one closing issue body.
+type ticketSize struct {
+	// Letter is the validated "S", "M" or "L".
+	Letter string
+	// SplitParent is true when the line right after the heading is a Bound line
+	// carrying the split-parent reason: a tracking epic that ships no PR of its
+	// own, which is exempt from judging the PR.
+	SplitParent bool
+}
+
+// sizeHeadingPrefix opens the one line a ticket body's size is read from, and
+// splitParentMarker is the start of the exact reason flow/docs/ticket-sizing.md
+// "Split parents" writes into a split parent's Bound line.
+const (
+	sizeHeadingPrefix = "### Size Estimate:"
+	boundLinePrefix   = "Bound:"
+	splitParentMarker = "split parent: a tracking epic that ships no PR of its own"
+)
+
+// parseTicketSize reads a closing issue body's size, strictly (#1706): the body
+// must hold exactly one line that starts with "### Size Estimate:" (a trailing
+// "\r" is ignored), and the rest of that line, trimmed of spaces and tabs, must be
+// exactly "S", "M" or "L". Headings inside code fences count, so a quoted heading
+// makes a body ambiguous rather than being skipped. No such line is
+// reasonSizeMissing; two or more, or any other letter, is reasonSizeAmbiguous.
+//
+// Only after that strict parse passes is the split-parent exemption read: the
+// line right after the single heading must start with "Bound:" and contain
+// splitParentMarker, so a malformed parent still holds as missing or ambiguous.
+// The body is untrusted: a forged exemption can only remove a letter from the
+// judgement, never widen the caps (the ticket-bound caps in evaluateAutomerge only
+// shrink them).
+func parseTicketSize(body string) (ticketSize, string) {
+	lines := strings.Split(body, "\n")
+	heading := -1
+	for i, line := range lines {
+		if !strings.HasPrefix(strings.TrimSuffix(line, "\r"), sizeHeadingPrefix) {
+			continue
+		}
+		if heading >= 0 {
+			return ticketSize{}, reasonSizeAmbiguous
+		}
+		heading = i
+	}
+	if heading < 0 {
+		return ticketSize{}, reasonSizeMissing
+	}
+	letter := strings.Trim(strings.TrimPrefix(strings.TrimSuffix(lines[heading], "\r"), sizeHeadingPrefix), " \t")
+	if sizeRank(letter) == 0 {
+		return ticketSize{}, reasonSizeAmbiguous
+	}
+	size := ticketSize{Letter: letter}
+	if heading+1 < len(lines) {
+		bound := strings.TrimSuffix(lines[heading+1], "\r")
+		size.SplitParent = strings.HasPrefix(bound, boundLinePrefix) && strings.Contains(bound, splitParentMarker)
+	}
+	return size, ""
+}
+
+// blockMaxSize resolves one block's raw maxSize: an absent key is "S", and a
+// present value must be the JSON string "S" or "M". A JSON null, a number, an
+// object, "" and any other string are rejected (ok false), so a present-but-wrong
+// value is never read as absent.
+func blockMaxSize(raw json.RawMessage) (size string, ok bool) {
+	if len(raw) == 0 {
+		return "S", true
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", false
+	}
+	if s == "S" || s == "M" {
+		return s, true
+	}
+	return "", false
+}
+
+// validateBlock is the per-block half of policy validation shared by
+// resolvePolicy and ValidatePolicyBlock: both required caps present and positive,
+// no empty protected-path pattern, a valid maxSize, and the caps within the
+// bound of that size. It returns the block's resolved maxSize, or a reason:
+// reasonPolicyMalformed for any structural problem (checked in that order, so an
+// invalid maxSize outranks over-bound caps), reasonPolicyCapsOverBound for caps
+// above the size's bound. Cross-block rules (mergeMethod agreement, the most
+// restrictive merge) stay in resolvePolicy.
+func validateBlock(b *policyBlock) (maxSize, reason string) {
+	if b.MaxChangedFiles == nil || *b.MaxChangedFiles <= 0 {
+		return "", reasonPolicyMalformed
+	}
+	if b.MaxDiffLines == nil || *b.MaxDiffLines <= 0 {
+		return "", reasonPolicyMalformed
+	}
+	if slices.Contains(b.ProtectedPaths, "") {
+		return "", reasonPolicyMalformed
+	}
+	size, ok := blockMaxSize(b.MaxSize)
+	if !ok {
+		return "", reasonPolicyMalformed
+	}
+	if bound := sizeBounds[size]; *b.MaxChangedFiles > bound.files || *b.MaxDiffLines > bound.lines {
+		return "", reasonPolicyCapsOverBound
+	}
+	return size, ""
+}
+
+// ValidatePolicyBlock validates one raw automerge block exactly as enforcement
+// does and reports its resolved maxSize ("S" or "M") with an empty reason, or an
+// empty maxSize and the reason the block is rejected under. The status surfaces
+// (internal/dispatch's policy summary, behind `cenci automerge status`) call it so
+// what they print cannot drift from what babysit holds on. A block that does not
+// decode into the typed shape is malformed, never valid by default.
+func ValidatePolicyBlock(raw json.RawMessage) (maxSize, reason string) {
+	var b policyBlock
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return "", reasonPolicyMalformed
+	}
+	return validateBlock(&b)
 }
 
 // resolvePolicy resolves cfg against files: each file is owned by the
 // longest-path-prefix project in cfg.Projects (falling back to the top-level
 // block when the owning project sets none, or when no project owns the
 // file); the effective policy is the most-restrictive merge (min of each
-// numeric cap, union of protectedPaths) across every block actually
-// applicable to files. Any file with no applicable block at all, any
-// malformed cap (absent or non-positive MaxChangedFiles/MaxDiffLines, an
-// empty protectedPaths pattern), and any mergeMethod disagreement across
-// applicable blocks all deny with a distinct reason -- Q2's "absent block
-// denies, no fallback to built-in defaults" applied consistently.
+// numeric cap, union of protectedPaths, and the smallest maxSize) across every
+// block actually applicable to files. Any file with no applicable block at all,
+// any malformed block (absent or non-positive MaxChangedFiles/MaxDiffLines, an
+// empty protectedPaths pattern, a maxSize that is present but not exactly "S" or
+// "M"), and any mergeMethod disagreement across applicable blocks all deny with
+// a distinct reason -- Q2's "absent block denies, no fallback to built-in
+// defaults" applied consistently. #1706: each block is validated on its own
+// (validateBlock) before it is merged, so a block whose caps exceed the bound of
+// its own maxSize (an absent maxSize is S) denies under reasonPolicyCapsOverBound
+// even when another applicable block is valid; an M block next to an S block
+// resolves to S.
 func resolvePolicy(cfg repoConfigFile, files []string) (effectivePolicy, string) {
 	var blocks []*policyBlock
 	for _, f := range files {
@@ -1070,16 +1315,11 @@ func resolvePolicy(cfg repoConfigFile, files []string) (effectivePolicy, string)
 	var mergeMethod string
 	protected := map[string]bool{}
 	for i, b := range blocks {
-		if b.MaxChangedFiles == nil || *b.MaxChangedFiles <= 0 {
-			return effectivePolicy{}, reasonPolicyMalformed
-		}
-		if b.MaxDiffLines == nil || *b.MaxDiffLines <= 0 {
-			return effectivePolicy{}, reasonPolicyMalformed
+		size, reason := validateBlock(b)
+		if reason != "" {
+			return effectivePolicy{}, reason
 		}
 		for _, p := range b.ProtectedPaths {
-			if p == "" {
-				return effectivePolicy{}, reasonPolicyMalformed
-			}
 			protected[p] = true
 		}
 		method := b.MergeMethod
@@ -1090,6 +1330,7 @@ func resolvePolicy(cfg repoConfigFile, files []string) (effectivePolicy, string)
 			mergeMethod = method
 			out.MaxChangedFiles = *b.MaxChangedFiles
 			out.MaxDiffLines = *b.MaxDiffLines
+			out.MaxSize = size
 			continue
 		}
 		if method != mergeMethod {
@@ -1100,6 +1341,9 @@ func resolvePolicy(cfg repoConfigFile, files []string) (effectivePolicy, string)
 		}
 		if *b.MaxDiffLines < out.MaxDiffLines {
 			out.MaxDiffLines = *b.MaxDiffLines
+		}
+		if sizeRank(size) < sizeRank(out.MaxSize) {
+			out.MaxSize = size
 		}
 	}
 	out.MergeMethod = mergeMethod
@@ -1353,28 +1597,35 @@ func fetchPolicy(repo, baseRef string) (repoConfigFile, error) {
 	return cfg, nil
 }
 
-// issueLabelsResp is the `gh issue view --json labels` response shape.
-type issueLabelsResp struct {
+// issueResp is the `gh issue view --json labels,body` response shape (#1706).
+// A null body decodes to "" and holds as reasonSizeMissing.
+type issueResp struct {
 	Labels []struct{ Name string } `json:"labels"`
+	Body   string                  `json:"body"`
 }
 
-// fetchClosingIssueLabels fetches each closing issue's labels in order,
-// stopping at the first failure (LabelsErr) so the caller can report
-// reasonLabelUnreadable rather than papering over a partial fetch.
-func fetchClosingIssueLabels(repo string, issues []int) (map[int][]string, error) {
-	result := make(map[int][]string, len(issues))
+// fetchClosingIssues fetches each closing issue's labels and body in order, in
+// one `gh issue view --json labels,body` call per issue (the call that used to
+// ask for labels alone, so no extra `gh` call is added), stopping at the first
+// failure (LabelsErr) so the caller can report reasonLabelUnreadable rather than
+// papering over a partial fetch. The bodies feed the size stage; they are
+// untrusted text.
+func fetchClosingIssues(repo string, issues []int) (labels map[int][]string, bodies map[int]string, err error) {
+	labels = make(map[int][]string, len(issues))
+	bodies = make(map[int]string, len(issues))
 	for _, n := range issues {
-		var resp issueLabelsResp
-		if err := ghJSON(&resp, "issue", "view", strconv.Itoa(n), "--repo", repo, "--json", "labels"); err != nil {
-			return result, err
+		var resp issueResp
+		if err := ghJSON(&resp, "issue", "view", strconv.Itoa(n), "--repo", repo, "--json", "labels,body"); err != nil {
+			return labels, bodies, err
 		}
 		names := make([]string, 0, len(resp.Labels))
 		for _, l := range resp.Labels {
 			names = append(names, l.Name)
 		}
-		result[n] = names
+		labels[n] = names
+		bodies[n] = resp.Body
 	}
-	return result, nil
+	return labels, bodies, nil
 }
 
 // allowedMethodsResp is the repo-settings probe's --jq-projected shape.
@@ -1483,7 +1734,8 @@ func recordUpstreamReadFailure(s *State, reason string, err error) {
 // delete_branch_on_merge is off on this repo), pinned to the exact head
 // commit evaluateAutomerge actually evaluated via --match-head-commit -- so
 // a push landing between evaluation and merge can never get content merged
-// that was never checked. It fetches lazily: labels are fetched only when
+// that was never checked. It fetches lazily: labels and bodies (one `gh issue
+// view --json labels,body` per closing issue, #1706) are fetched only when
 // automerge is enabled, the PR closes an issue and no #870 grant hold applies
 // (a fork, a missing pin, or closing-issue/base drift costs no `gh` call at
 // all); the repo's default branch (#870), the base-ref policy, the repo's
@@ -1547,7 +1799,7 @@ func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, 
 		in.Files = append(in.Files, f.Path)
 	}
 	if grantHold, _ := automergeGrantHold(in); in.Enabled && grantHold == "" && len(in.ClosingIssues) > 0 {
-		in.IssueLabels, in.LabelsErr = fetchClosingIssueLabels(s.Repo, in.ClosingIssues)
+		in.IssueLabels, in.IssueBodies, in.LabelsErr = fetchClosingIssues(s.Repo, in.ClosingIssues)
 	}
 
 	defaultBranchFetched, policyFetched, methodsFetched, queueFetched := false, false, false, false
@@ -1611,7 +1863,7 @@ func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, 
 	// issuing `gh pr merge`, re-fetch everything the first pass evaluated --
 	// PR view (head SHA, mergeable, files), checks (read checkSettleReads
 	// times, checkSettleInterval apart, so a check set still growing holds
-	// under reasonCICheckSetChanged, #1622), labels, base-ref
+	// under reasonCICheckSetChanged, #1622), labels and bodies (#1706), base-ref
 	// policy, paginated comments/reviews (feeding a fresh new-feedback
 	// detection pass), and merge-queue state (whose head commit is
 	// compared with the PR view's, #1622) -- and re-run the same

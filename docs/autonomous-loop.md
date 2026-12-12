@@ -557,17 +557,30 @@ fallback thresholds.
     ],
     "maxChangedFiles": 25,
     "maxDiffLines": 800,
+    "maxSize": "M",
     "mergeMethod": "squash"
   }
 }
 ```
 
 - `maxChangedFiles` and `maxDiffLines` are **required** whenever the block exists.
-  Missing or non-positive makes the whole block malformed, which denies. Keep them at
-  the **S bound** of the ticket-size table (`10` files / `400` lines —
-  `flow/docs/ticket-sizing.md`): S is the only size that is automergeable, and the two
-  thresholds and the table change together. The values in the example above are
-  illustrative of the shape only.
+  Missing or non-positive makes the whole block malformed, which denies. They must also
+  sit at or below the bound of the block's own `maxSize` in the ticket-size table
+  (`flow/docs/ticket-sizing.md`): S is `10` files / `400` lines, M is `30` files /
+  `2,000` lines. A block whose caps exceed that bound is malformed and holds with a
+  reason naming `flow/docs/ticket-sizing.md`. Repos that raised their caps above S
+  without setting `maxSize` are denied, not grandfathered. The example above is valid
+  because it opts in to `M`.
+- `maxSize` is optional and is exactly `"S"` or `"M"`: **`S` is the default** (an absent
+  key means `S`), **`M` is an opt-in**, and **`L` is never automergeable**. Any other
+  value, including `"L"`, `null` or a non-string, makes the block malformed
+  (`automerge policy malformed`). A PR holds at the `size` stage when a closing ticket's
+  `### Size Estimate:` letter exceeds the effective `maxSize`, even when its diff is
+  within the caps, and the file and line caps are further tightened to the bound of the
+  smallest closing-ticket letter (an S ticket stays within 10 files / 400 lines under an
+  `M` opt-in). **Risk statement:** an `M` opt-in merges M PRs with bot review only. The
+  founder skim that the sizing table gives M is what the opt-in gives up, and `maxSize:
+  "M"` adds no merge condition beyond the existing chain.
 - `protectedPaths` are globs where `*` matches any character including `/`,
   case-insensitive. Any changed file matching any pattern denies that PR. A pattern
   ending in `/` with no trailing `*` matches that directory and everything under it
@@ -587,7 +600,8 @@ fallback thresholds.
 In a monorepo, put a block on each `projects[]` entry (a file falls to the entry with
 the longest matching `path` prefix, then to the top-level block). When one PR spans
 several blocks the effective policy is the *most restrictive* merge: the minimum of
-each cap and the union of every `protectedPaths`.
+each cap, the smallest `maxSize` (a block with no `maxSize` counts as `S`) and the union
+of every `protectedPaths`.
 
 Policy evaluation ignores `configVersion`: the block is interpreted the same way
 whether the base branch's stamp is missing, older or newer, and no repo is blocked from
@@ -934,7 +948,7 @@ Every enabled tick logs exactly one line per PR, including ticks that failed to 
 upstream state:
 
 ```
-babysit: automerge PR #42 held: ticket lacks automerge:ok [enabled=yes label=no ci=- review=- mergeable=- headsha=- policy=- files=- filecap=- lines=- protected=- method=- queue=-]
+babysit: automerge PR #42 held: ticket lacks automerge:ok [enabled=yes label=no ci=- review=- mergeable=- headsha=- policy=- size=- files=- filecap=- lines=- protected=- method=- queue=-]
 ```
 
 The bracket is the condition chain in evaluation order. `yes` = passed, `no` = the
@@ -951,9 +965,10 @@ it was evaluated.
 | `mergeable` | PR state | Draft, `MERGEABLE` unknown, or not mergeable (`PR has merge conflicts` when `mergeStateStatus` is `DIRTY`, `PR branch is behind base` when `BEHIND`, even if `mergeable` is `MERGEABLE`). A clean `BEHIND` PR gets one head-pinned, non-force update from babysit, and this stage holds `PR branch is behind base` only while `mergeStateStatus` is `BEHIND`, and once the head moves the `ci` and `review` stages and the pre-merge recheck gate the new head; conflicts go to `merge-repair`; an unsupported or exhausted update needs input, and `cenci babysit reset <pr>` re-arms it |
 | `headsha` | Head commit | The PR's head SHA is unreadable at evaluation time |
 | `files` | Diff readability | Zero changed files, or a truncated file list |
-| `policy` | Policy block | The PR's base is not the repository's default branch (`PR base is not the default branch`), the default branch is unreadable (`default branch unreadable`), or `.cenci/config.json` on the base branch is unreadable, absent, or malformed |
-| `filecap` | `maxChangedFiles` | The diff changes more files than the cap |
-| `lines` | `maxDiffLines` | Additions + deletions exceed the cap |
+| `policy` | Policy block | The PR's base is not the repository's default branch (`PR base is not the default branch`), the default branch is unreadable (`default branch unreadable`), or `.cenci/config.json` on the base branch is unreadable, absent, or malformed. Malformed includes an `automerge.maxSize` other than `"S"` or `"M"` (`automerge policy malformed`) and caps above the bound of the block's `maxSize` (`automerge policy caps exceed the maxSize bound (see flow/docs/ticket-sizing.md)`) |
+| `size` | Ticket size | A closing issue's body has no `### Size Estimate:` line (`ticket size missing`) or has several, or a letter other than `S`, `M` or `L` (`ticket size ambiguous`); a closing ticket's letter exceeds the effective `maxSize` (`ticket size exceeds automerge maxSize`); or every closing issue is a split parent, which is exempt from the check (`no sized closing issue`). The detail names the issue, e.g. `#12 is M; maxSize S`, never its body text |
+| `filecap` | `maxChangedFiles` | The diff changes more files than the cap, or than the bound of the smallest closing-ticket letter (detail `S ticket bound: <= 10 changed files`) |
+| `lines` | `maxDiffLines` | Additions + deletions exceed the cap, or the bound of the smallest closing-ticket letter (detail `S ticket bound: <= 400 changed lines`) |
 | `protected` | `protectedPaths` | A changed file matches a protected glob |
 | `method` | Merge method | Policy method isn't `squash`, or the repo disallows/doesn't report squash |
 | `queue` | Merge queue | The PR requires or is in a merge queue, or the queue probe was unreadable |

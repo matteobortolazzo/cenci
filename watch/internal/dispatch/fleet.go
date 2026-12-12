@@ -255,7 +255,8 @@ func QueryRepoAutonomy(dir, repo string) RepoAutonomy {
 // repo's .cenci/config.json for status rendering: the top-level block
 // (Scope "") or one projects[] entry (Scope = slug). Malformed mirrors
 // babysit's deny rule — a present block missing a positive maxChangedFiles
-// or maxDiffLines denies every PR it governs.
+// or maxDiffLines, with a maxSize that is not "S" or "M", or with caps above its
+// maxSize's bound denies every PR it governs (#1706).
 type AutomergePolicyScope struct {
 	Scope           string `json:"scope"`
 	Present         bool   `json:"present"`
@@ -264,6 +265,11 @@ type AutomergePolicyScope struct {
 	MaxDiffLines    int    `json:"max_diff_lines,omitempty"`
 	MergeMethod     string `json:"merge_method,omitempty"`
 	ProtectedPaths  int    `json:"protected_paths,omitempty"`
+	// MaxSize is the block's resolved maxSize ("S" or "M") and MalformedReason
+	// babysit's own reason for a malformed block (#1706), both from
+	// babysit.ValidatePolicyBlock, never re-derived here.
+	MaxSize         string `json:"max_size,omitempty"`
+	MalformedReason string `json:"malformed_reason,omitempty"`
 	// Inherits marks a projects[] scope whose changed files fall back to the
 	// top-level block in babysit's enforcement (#1618); DenyReason is that
 	// resolution's denial reason ("" when it admits). Both come from
@@ -334,16 +340,22 @@ func summarizePolicyBytes(data []byte, sum RepoPolicySummary) (RepoPolicySummary
 }
 
 // summarizePolicyBlock classifies one raw automerge block. A `null` or
-// absent block is not-present (denies under "policy absent"); a block that
-// fails to decode, or decodes without both required positive caps, is
-// present-but-malformed (denies under its own reason). mergeMethod defaults
-// to "squash" for display, matching babysit's documented default.
+// absent block is not-present (denies under "policy absent"); a present block
+// is judged by babysit.ValidatePolicyBlock -- the validator enforcement itself
+// runs, never a copy of its rules (#1706) -- so it is present-but-malformed
+// (denies under babysit's own reason, kept in MalformedReason) when it fails to
+// decode, lacks a positive cap, has an invalid maxSize or has caps above its
+// maxSize's bound, and otherwise carries its resolved MaxSize ("S" when the key
+// is absent). mergeMethod defaults to "squash" for display, matching babysit's
+// documented default.
 func summarizePolicyBlock(scope string, raw json.RawMessage) AutomergePolicyScope {
 	s := AutomergePolicyScope{Scope: scope}
 	if len(raw) == 0 || string(raw) == "null" {
 		return s
 	}
 	s.Present = true
+	s.MaxSize, s.MalformedReason = babysit.ValidatePolicyBlock(raw)
+	s.Malformed = s.MalformedReason != ""
 	var block struct {
 		ProtectedPaths  []string `json:"protectedPaths"`
 		MaxChangedFiles int      `json:"maxChangedFiles"`
@@ -351,7 +363,6 @@ func summarizePolicyBlock(scope string, raw json.RawMessage) AutomergePolicyScop
 		MergeMethod     string   `json:"mergeMethod"`
 	}
 	if err := json.Unmarshal(raw, &block); err != nil {
-		s.Malformed = true
 		return s
 	}
 	s.MaxChangedFiles = block.MaxChangedFiles
@@ -361,8 +372,5 @@ func summarizePolicyBlock(scope string, raw json.RawMessage) AutomergePolicyScop
 		s.MergeMethod = "squash"
 	}
 	s.ProtectedPaths = len(block.ProtectedPaths)
-	if block.MaxChangedFiles <= 0 || block.MaxDiffLines <= 0 {
-		s.Malformed = true
-	}
 	return s
 }
