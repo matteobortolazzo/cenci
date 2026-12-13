@@ -2,6 +2,7 @@ package babysit
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -9,11 +10,13 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 )
 
 // armPRView is the arm-time `gh pr view` answer: an open PR closing issue 782.
@@ -237,15 +240,19 @@ func TestSupervisionRecordWithUnknownStateIsUnreadable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	forged := bytes.Replace(raw, []byte(`"state":"requested"`), []byte(`"state":"owned"`), 1)
-	if bytes.Equal(forged, raw) {
-		t.Fatal("fixture did not change the state")
-	}
-	if err := os.WriteFile(e.recordPath(), forged, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := e.sup().read("o/r", "42"); err == nil {
-		t.Error("a record with state \"owned\" was read")
+	// "stale" is reported by status only (#1798); a stored one is as unreadable as
+	// any other state outside the five.
+	for _, state := range []string{"owned", wantStale} {
+		forged := bytes.Replace(raw, []byte(`"state":"requested"`), []byte(`"state":"`+state+`"`), 1)
+		if bytes.Equal(forged, raw) {
+			t.Fatal("fixture did not change the state")
+		}
+		if err := os.WriteFile(e.recordPath(), forged, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := e.sup().read("o/r", "42"); err == nil {
+			t.Errorf("a record with state %q was read", state)
+		}
 	}
 }
 
@@ -363,21 +370,332 @@ func TestForgedRecordsGrantNoControl(t *testing.T) {
 	}
 }
 
-// P21: a crash between the requested write and the spawn leaves a record status
-// reports as requested; the next arm supersedes it with a higher generation.
+// The reported-only state and the three fixed reasons (#1798), spelled out so a
+// change to either is a visible change to the status contract.
+const (
+	wantStale            = "stale"
+	wantStaleOwner       = "owner no longer running"
+	wantStaleRequester   = "requester gone or arming grace expired"
+	wantStaleChild       = "child no longer running"
+	probeFakePID         = 4_000_001
+	probeFakeRequesterID = 4_000_010
+)
+
+// probeAnswer is a supervisionProbe fake's answer for one pid: its start time and
+// whether it is alive.
+type probeAnswer struct {
+	start string
+	alive bool
+}
+
+// probeFake is a counting supervisionProbe: pids it was given an answer for get
+// that answer, every other pid goes to the real capacity.ProbeProcess.
+type probeFake struct {
+	mu      sync.Mutex
+	calls   int
+	answers map[int]probeAnswer
+}
+
+func (p *probeFake) probe(pid int) (string, bool) {
+	p.mu.Lock()
+	p.calls++
+	answer, ok := p.answers[pid]
+	p.mu.Unlock()
+	if ok {
+		return answer.start, answer.alive
+	}
+	return capacity.ProbeProcess(pid)
+}
+
+func (p *probeFake) set(pid int, answer probeAnswer) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.answers[pid] = answer
+}
+
+func (p *probeFake) resetCalls() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = 0
+}
+
+func (p *probeFake) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+// stubSupervisionProbe installs a probeFake for the test.
+func stubSupervisionProbe(t *testing.T) *probeFake {
+	t.Helper()
+	fake := &probeFake{answers: map[int]probeAnswer{}}
+	original := supervisionProbe
+	supervisionProbe = fake.probe
+	t.Cleanup(func() { supervisionProbe = original })
+	return fake
+}
+
+// pinSupervisionNow fixes the supervision clock at at and returns the pointer the
+// test moves to advance it.
+func pinSupervisionNow(t *testing.T, at time.Time) *time.Time {
+	t.Helper()
+	now := at
+	original := supervisionNow
+	supervisionNow = func() time.Time { return now }
+	t.Cleanup(func() { supervisionNow = original })
+	return &now
+}
+
+// seedRecordFor writes the o/r PR 42 record in state naming proc as the process
+// that state judges by: the requester for requested, the child for pending and
+// the owner for confirmed. A requested record's requester is proc; the other two
+// states use a fixed requester so proc alone decides liveness.
+func seedRecordFor(t *testing.T, e *armEnv, state string, proc procID) {
+	t.Helper()
+	e.mkdir()
+	requester := procID{PID: probeFakeRequesterID, Start: "1"}
+	if state == supRequested {
+		requester = proc
+	}
+	sup := e.sup()
+	if _, _, err := sup.request("o/r", "42", originOf("", requester), requester); err != nil {
+		t.Fatalf("seed request: %v", err)
+	}
+	switch state {
+	case supPending:
+		if err := sup.spawned("o/r", "42", 1, proc); err != nil {
+			t.Fatalf("seed spawned: %v", err)
+		}
+		if err := sup.markPending("o/r", "42", 1); err != nil {
+			t.Fatalf("seed markPending: %v", err)
+		}
+	case supConfirmed:
+		if err := sup.confirm("o/r", "42", 1, proc); err != nil {
+			t.Fatalf("seed confirm: %v", err)
+		}
+	}
+}
+
+// writeRunningState gives o/r PR 42 a readable supervisor state file.
+func writeRunningState(t *testing.T, e *armEnv) {
+	t.Helper()
+	if err := save(statePath(e.dir, "o/r", "42"), State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func requireSupervisionReport(t *testing.T, st ipc.BabysitStatus, state, reason string, gen int64) {
+	t.Helper()
+	if st.Supervision == nil {
+		t.Fatalf("status = %+v, want a supervision key", st)
+	}
+	if st.Supervision.State != state || st.Supervision.Reason != reason || st.Supervision.Generation != gen {
+		t.Errorf("supervision = %+v, want state %q reason %q generation %d", st.Supervision, state, reason, gen)
+	}
+}
+
+// #1798 AC1-5, Edge 5: a record whose owner, requester or child is gone (or whose
+// arming grace ran out) is reported as stale with the fixed reason and its
+// generation, status never rewrites it, and a stale requested or pending arm with
+// no state file reads stopped rather than arming.
+func TestStatusReportsDeadOrExpiredSupervisionAsStale(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	proc := procID{PID: probeFakePID, Start: "5"}
+	cases := []struct {
+		name       string
+		state      string
+		answer     probeAnswer
+		elapsed    time.Duration
+		wantReason string
+	}{
+		{"confirmed owner gone", supConfirmed, probeAnswer{}, 0, wantStaleOwner},
+		{"confirmed owner pid reused by another process", supConfirmed, probeAnswer{start: "99", alive: true}, 0, wantStaleOwner},
+		{"pending child gone", supPending, probeAnswer{}, 0, wantStaleChild},
+		{"requested requester gone", supRequested, probeAnswer{}, time.Second, wantStaleRequester},
+		{"requested live requester past the arming grace", supRequested, probeAnswer{start: "5", alive: true}, armingLivenessGrace + time.Second, wantStaleRequester},
+		// A live requester, so only the strict < of the grace comparison can make it stale.
+		{"requested live requester exactly at the arming grace", supRequested, probeAnswer{start: "5", alive: true}, armingLivenessGrace, wantStaleRequester},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			fake := stubSupervisionProbe(t)
+			now := pinSupervisionNow(t, base)
+			fake.set(proc.PID, tc.answer)
+			seedRecordFor(t, e, tc.state, proc)
+			beside := tc.state == supConfirmed
+			if beside {
+				// Without a state file a confirmed record is ErrNoSupervisor.
+				writeRunningState(t, e)
+			}
+			before, err := os.ReadFile(e.recordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			*now = base.Add(tc.elapsed)
+
+			st, err := StatusRepo("o/r", "42", e.dir)
+			if err != nil {
+				t.Fatalf("StatusRepo: %v", err)
+			}
+			requireSupervisionReport(t, st, wantStale, tc.wantReason, 1)
+			if beside {
+				if st.Status != "running" {
+					t.Errorf("status = %q beside a state file, want the state file's running", st.Status)
+				}
+			} else if st.Status != "stopped" || st.SupervisorLive {
+				t.Errorf("status = %q live %v with no state file, want stopped and not live", st.Status, st.SupervisorLive)
+			}
+			if raw, _ := json.Marshal(st); !bytes.Contains(raw, []byte(`"supervision"`)) {
+				t.Errorf("status JSON %s lacks the supervision key", raw)
+			}
+			after, err := os.ReadFile(e.recordPath())
+			if err != nil || !bytes.Equal(after, before) {
+				t.Errorf("record changed by status (read err %v)", err)
+			}
+		})
+	}
+}
+
+// #1798 AC7: a live owner, a live child and a live requester inside the grace keep
+// today's reading, and with no state file an arm in flight reads arming.
+func TestStatusKeepsLivenessControlsAtTheirStoredState(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	proc := procID{PID: probeFakePID, Start: "5"}
+	alive := probeAnswer{start: "5", alive: true}
+	cases := []struct {
+		name       string
+		state      string
+		elapsed    time.Duration
+		wantStatus string
+		stateFile  bool
+	}{
+		{"confirmed live owner", supConfirmed, 0, "running", true},
+		{"pending live child", supPending, 0, "arming", false},
+		{"requested live requester inside the grace", supRequested, armingLivenessGrace - time.Second, "arming", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			fake := stubSupervisionProbe(t)
+			now := pinSupervisionNow(t, base)
+			fake.set(proc.PID, alive)
+			seedRecordFor(t, e, tc.state, proc)
+			if tc.stateFile {
+				writeRunningState(t, e)
+			}
+			*now = base.Add(tc.elapsed)
+
+			st, err := StatusRepo("o/r", "42", e.dir)
+			if err != nil {
+				t.Fatalf("StatusRepo: %v", err)
+			}
+			requireSupervisionReport(t, st, tc.state, "", 1)
+			if st.Status != tc.wantStatus {
+				t.Errorf("status = %q, want %q", st.Status, tc.wantStatus)
+			}
+		})
+	}
+}
+
+// #1798 Edge 1: a stale record beside a readable state file keeps the state
+// file's status, liveness and hold; only supervision.state and reason change.
+func TestStatusStaleSupervisionBesideAStateFileChangesOnlyTheSupervisionKey(t *testing.T) {
+	e := newArmEnv(t)
+	stubProcessOwned(t, true)
+	fake := stubSupervisionProbe(t)
+	owner := procID{PID: probeFakePID, Start: "5"}
+	fake.set(owner.PID, probeAnswer{start: "5", alive: true})
+	seedRecordFor(t, e, supConfirmed, owner)
+	held := State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running", PID: 4242, FixAttempts: 2}
+	recordWait(&held, "waiting for checks", "two checks pending", "")
+	if err := save(statePath(e.dir, "o/r", "42"), held); err != nil {
+		t.Fatal(err)
+	}
+
+	live, err := StatusRepo("o/r", "42", e.dir)
+	if err != nil {
+		t.Fatalf("StatusRepo (live owner): %v", err)
+	}
+	requireSupervisionReport(t, live, supConfirmed, "", 1)
+	if live.Status != "running" || !live.SupervisorLive || live.HoldReason != "waiting for checks" || live.CIFixAttempts != 2 {
+		t.Fatalf("live reading = %+v, want a live running supervisor holding on its wait with 2 fix attempts", live)
+	}
+
+	fake.set(owner.PID, probeAnswer{})
+	stale, err := StatusRepo("o/r", "42", e.dir)
+	if err != nil {
+		t.Fatalf("StatusRepo (gone owner): %v", err)
+	}
+	requireSupervisionReport(t, stale, wantStale, wantStaleOwner, 1)
+	if stale.Status != live.Status || stale.SupervisorLive != live.SupervisorLive ||
+		stale.HoldReason != live.HoldReason || stale.HoldDetail != live.HoldDetail ||
+		stale.CIFixAttempts != live.CIFixAttempts || stale.FixCap != live.FixCap {
+		t.Errorf("stale reading = %+v, live reading = %+v; only supervision may differ", stale, live)
+	}
+}
+
+// #1798 Edge 3: a refused, stopped or unreadable record is reported as stored and
+// is never liveness-probed.
+func TestStatusNeverProbesRefusedStoppedOrUnreadableSupervision(t *testing.T) {
+	cases := []struct {
+		name      string
+		prepare   func(t *testing.T, e *armEnv)
+		wantState string
+	}{
+		{"refused", func(t *testing.T, e *armEnv) {
+			seedRecordFor(t, e, supRequested, procID{PID: probeFakePID, Start: "5"})
+			if err := e.sup().refuse("o/r", "42", 1, "no free slot"); err != nil {
+				t.Fatal(err)
+			}
+		}, supRefused},
+		{"stopped", func(t *testing.T, e *armEnv) {
+			seedRecordFor(t, e, supConfirmed, procID{PID: probeFakePID, Start: "5"})
+			if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			// A stopped record with no state file is ErrNoSupervisor.
+			writeRunningState(t, e)
+		}, supStopped},
+		{"unreadable", func(t *testing.T, e *armEnv) {
+			seedRecordFor(t, e, supRequested, procID{PID: probeFakePID, Start: "5"})
+			if err := os.WriteFile(e.recordPath(), []byte("{broken"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeRunningState(t, e)
+		}, "unreadable"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			fake := stubSupervisionProbe(t)
+			tc.prepare(t, e)
+			// seed and procOf probe during setup; only status is under test.
+			fake.resetCalls()
+
+			st, err := StatusRepo("o/r", "42", e.dir)
+			if err != nil {
+				t.Fatalf("StatusRepo: %v", err)
+			}
+			if st.Supervision == nil || st.Supervision.State != tc.wantState {
+				t.Errorf("supervision = %+v, want state %q as stored", st.Supervision, tc.wantState)
+			}
+			if got := fake.callCount(); got != 0 {
+				t.Errorf("supervisionProbe was called %d times, want 0", got)
+			}
+		})
+	}
+}
+
+// P21 (#1798): a crash between the requested write and the spawn leaves a record
+// status reports as stale (and the PR as stopped, not arming forever); the next
+// arm supersedes it with a higher generation.
 func TestCrashAfterRequestedIsReportedAndSupersededByTheNextArm(t *testing.T) {
 	e := newArmEnv(t)
-	const deadPID = 4_000_001
-	probe := supervisionProbe
-	supervisionProbe = func(pid int) (string, bool) {
-		if pid == deadPID {
-			return "", false
-		}
-		return capacity.ProbeProcess(pid)
-	}
-	t.Cleanup(func() { supervisionProbe = probe })
+	fake := stubSupervisionProbe(t)
+	crashed := procID{PID: probeFakePID, Start: "5"}
+	fake.set(crashed.PID, probeAnswer{})
 	e.mkdir()
-	crashed := procID{PID: deadPID, Start: "5"}
 	if _, _, err := e.sup().request("o/r", "42", originOf("", crashed), crashed); err != nil {
 		t.Fatal(err)
 	}
@@ -386,8 +704,9 @@ func TestCrashAfterRequestedIsReportedAndSupersededByTheNextArm(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StatusRepo: %v", err)
 	}
-	if st.Supervision == nil || st.Supervision.State != supRequested || st.Supervision.Generation != 1 || st.Status != "arming" || st.SupervisorLive {
-		t.Errorf("status = %+v (supervision %+v), want an arming status reporting requested generation 1", st, st.Supervision)
+	requireSupervisionReport(t, st, wantStale, wantStaleRequester, 1)
+	if st.Status != "stopped" || st.SupervisorLive {
+		t.Errorf("status = %q live %v, want a stopped status that is not live", st.Status, st.SupervisorLive)
 	}
 
 	res, err := e.arm()

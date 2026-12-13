@@ -210,7 +210,8 @@ type BabysitStatusRequest struct {
 //
 // Supervision (#1739) is the host supervision record's state for the PR: the
 // arm's outcome so far, kept apart from the supervisor's own state file so a
-// requested, pending or refused arm is reported before any state file exists. It
+// requested, pending or refused arm is reported before any state file exists; a
+// requested, pending or confirmed record that is no longer live reads "stale". It
 // is omitted when there is no record, so the JSON of a status with no record is
 // byte-identical to what it was. Like every other key it carries no path.
 type BabysitStatus struct {
@@ -231,8 +232,11 @@ type BabysitStatus struct {
 
 // BabysitSupervision is the `supervision` key of BabysitStatus (#1739). State is
 // one of the record's five states (requested, pending, confirmed, refused,
-// stopped) or "unreadable" for a record that could not be read (generation 0);
-// Reason is a fixed, path-free explanation, set only for refused and unreadable.
+// stopped) or one of two reported-only values: "unreadable" for a record that
+// could not be read (generation 0), and "stale" (#1798) for a requested, pending
+// or confirmed record whose process is gone or whose arming grace expired (the
+// generation is kept). Reason is a fixed, path-free explanation, set only for
+// refused, unreadable and stale.
 type BabysitSupervision struct {
 	State      string `json:"state"`
 	Generation int64  `json:"generation"`

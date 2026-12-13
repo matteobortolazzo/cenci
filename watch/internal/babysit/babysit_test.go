@@ -7258,6 +7258,15 @@ func TestArmRefusedWhenStoppedBeforeTheChildConfirms(t *testing.T) {
 func TestArmPendingThenLateConfirmationIsConfirmedForTheSameGeneration(t *testing.T) {
 	e := newArmEnv(t)
 	e.realWait()
+	// The fake startSupervisor leaves the child at pid 0, which status reads as gone
+	// (#1798). Record a live child (this process) before the real wait, the way the
+	// parent records the supervisor it spawned.
+	awaitConfirmation = func(sup *supervisionStore, repo, pr string, gen int64, cmd *exec.Cmd) waitResult {
+		if err := sup.spawned(repo, pr, gen, selfProc()); err != nil {
+			t.Errorf("record the live child: %v", err)
+		}
+		return defaultAwaitConfirmation(sup, repo, pr, gen, cmd)
+	}
 
 	res, err := e.arm()
 	if res.Outcome != OutcomePending || res.Generation != 1 || err == nil {
@@ -7268,8 +7277,8 @@ func TestArmPendingThenLateConfirmationIsConfirmedForTheSameGeneration(t *testin
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
 	}
-	if st, serr := StatusRepo("o/r", "42", e.dir); serr != nil || st.Supervision == nil || st.Supervision.State != supPending {
-		t.Fatalf("status before the confirmation = %+v, %v; want supervision pending", st.Supervision, serr)
+	if st, serr := StatusRepo("o/r", "42", e.dir); serr != nil || st.Status != "arming" || st.Supervision == nil || st.Supervision.State != supPending {
+		t.Fatalf("status before the confirmation = %+v (supervision %+v), %v; want an arming status with supervision pending", st, st.Supervision, serr)
 	}
 
 	if cerr := e.sup().confirm("o/r", "42", 1, selfProc()); cerr != nil {
@@ -7386,6 +7395,11 @@ func TestStatusSupervisionKeyOmittedWithoutARecordAndReportedWithOne(t *testing.
 func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 	e := newArmEnv(t)
 	e.seed(false)
+	// A pending record reads pending only while its child is live (#1798): pid 0 is
+	// gone, so record this process as the child.
+	if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.sup().markPending("o/r", "42", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -7412,6 +7426,16 @@ func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 	}
 	if _, err := StatusRepo("o/r", "42", other.dir); !errors.Is(err, ErrNoSupervisor) {
 		t.Errorf("stopped record, no state file: err = %v, want ErrNoSupervisor", err)
+	}
+
+	// #1798 Edge 2: a confirmed record whose owner is gone is stale, but with no
+	// state file it is still no supervisor, not a stopped status.
+	gone := newArmEnv(t)
+	gone.seed(true)
+	fake := stubSupervisionProbe(t)
+	fake.set(os.Getpid(), probeAnswer{})
+	if _, err := StatusRepo("o/r", "42", gone.dir); !errors.Is(err, ErrNoSupervisor) {
+		t.Errorf("confirmed record with a gone owner, no state file: err = %v, want ErrNoSupervisor", err)
 	}
 }
 
