@@ -19,7 +19,10 @@ Claude Code plugin. On `SessionStart`, `bootstrap.sh` runs detached and:
 - downloads the release binary matching the plugin version and SHA-256-verifies it
   against the release `checksums.txt`;
 - installs it outside the plugin bundle, in `$PLUGIN_DATA/<version>/bin/`, and
-  symlinks it at `~/.local/bin/cenci` for interactive use and bar widgets;
+  symlinks it at `~/.local/bin/cenci` for interactive use and bar widgets, but
+  only when that link is missing or broken, or when this binary is the same
+  version or newer than the one it already points at (an older plugin never
+  downgrades it);
 - autostarts the daemon.
 
 It is idempotent: once the version-matched binary and daemon are provisioned, a

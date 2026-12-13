@@ -37,9 +37,13 @@ trap 'rm -rf "$TMP"' EXIT
 unset PLUGIN_DATA CLAUDE_PLUGIN_DATA
 export XDG_CACHE_HOME="$TMP/cache"
 
+# test_bin_dir <root> [version] -- the runtime binary directory bootstrap.sh
+# resolves for <root>. Codex keys it by the plugin.json version, so a fixture
+# whose plugin.json says another version passes that version (default $VERSION).
 test_bin_dir() {
+  local version="${2:-$VERSION}"
   if [ "$CLIENT" = codex ]; then
-    printf '%s-data/%s/bin\n' "$1" "$VERSION"
+    printf '%s-data/%s/bin\n' "$1" "$version"
   else
     printf '%s/bin\n' "$1"
   fi
@@ -777,11 +781,18 @@ for HOOK_SHELL in bash dash; do
   chmod +x "$HH_BIN_DIR/cenci"
   printf '%s\n' "$VERSION" >"$HH_BIN_DIR/.cenci-version"
   printf 'not a symlink\n' >"$HH_HOME/.local/bin/cenci"
+  printf 'not a symlink\n' >"$HH_STUBS/regular-file-original"
   hh_env CENCI_SANDBOX=1 "$HH_ROOT/${NOTIFY_REL%/*}/bootstrap.sh" \
     </dev/null >"$HH_OUT" 2>"$HH_ERR"
   HH_RC=$?
   hh_assert "$tag a PATH-link failure after a good install records nothing" \
     test "$HH_RC" -eq 0 -a ! -e "$HH_STORE/bootstrap-failure"
+  # #1600 AC5: a regular file at the link path is never touched.
+  hh_assert "$tag [AC5] a regular file at ~/.local/bin/cenci is left byte-for-byte unchanged" \
+    test -f "$HH_HOME/.local/bin/cenci" -a ! -L "$HH_HOME/.local/bin/cenci" \
+    -a "$(cmp -s "$HH_STUBS/regular-file-original" "$HH_HOME/.local/bin/cenci" && echo same)" = same
+  hh_assert "$tag [AC5] the regular-file case logs '<dest> exists and is not a symlink; left untouched'" \
+    grep -qF "$HH_HOME/.local/bin/cenci exists and is not a symlink; left untouched" "$HH_TMPD/cenci-bootstrap.log"
 
   hh_setup "$HOOK_SHELL" bootstrap-fail
   hh_env CENCI_SANDBOX=1 "$HH_ROOT/${NOTIFY_REL%/*}/bootstrap.sh" \
@@ -950,6 +961,1108 @@ for HOOK_SHELL in bash dash; do
   hh_writer missing-binary "$CLIENT"
   hh_assert "$tag a non-directory at the store path is refused and left untouched" \
     test -f "$HH_STORE" -a "$(cat "$HH_STORE")" = "plain file"
+done
+
+# --- #1600: ~/.local/bin/cenci is never re-linked to an older cenci ---------
+#
+# Every case runs the real bootstrap.sh of a candidate plugin root against a
+# fresh HOME whose ~/.local/bin/cenci is set up by the case. A candidate root
+# differs from the others only by its plugin.json version, its version marker
+# and what its stub binary prints for --version. CENCI_SANDBOX=1 keeps the
+# daemon from starting, and HOME, XDG_STATE_HOME and TMPDIR are the per-case
+# directories hh_setup pins (watch/docs/test-isolation.md).
+
+# lk_stub <path> <output> -- an executable cenci stub that prints <output> for
+# --version and does nothing else. When LK_CALLS is set it also appends every
+# invocation's arguments to that file, so a case can prove a binary never ran.
+lk_stub() {
+  # shellcheck disable=SC2016 # single-quoted on purpose: the text is written into the stub
+  printf '#!/bin/sh\necho "$*" >>"%s"\nif [ "${1:-}" = "--version" ]; then\n  echo "%s"\nfi\nexit 0\n' \
+    "${LK_CALLS:-/dev/null}" "$2" >"$1"
+  chmod +x "$1"
+}
+
+# lk_root <name> <version> [marker] [--version output] -- copies $HH_ROOT to a
+# candidate plugin root whose plugin.json says <version>, with a stub binary in
+# its runtime bin dir. The marker defaults to <version> and the --version
+# output to "cenci <version>"; an explicitly empty marker writes no marker file.
+# Prints the new root.
+lk_root() {
+  local root="${HH_ROOT%/root}/root-$1" bindir
+  local marker="${3-$2}" out="${4-cenci $2}"
+  mkdir -p "$root"
+  cp -R "$HH_ROOT/." "$root/"
+  printf '{"version":"%s"}\n' "$2" >"$root/$MANIFEST_DIR/plugin.json"
+  bindir="$(test_bin_dir "$root" "$2")"
+  mkdir -p "$bindir"
+  lk_stub "$bindir/cenci" "$out"
+  if [ -n "$marker" ]; then
+    printf '%s\n' "$marker" >"$bindir/.cenci-version"
+  fi
+  printf '%s\n' "$root"
+}
+
+# lk_target <name> <marker> <--version output> -- creates a binary under
+# ~/.local/<name>/ for a link to point at; an empty marker writes none.
+# Prints the binary path.
+lk_target() {
+  local dir="$HH_HOME/.local/$1"
+  mkdir -p "$dir"
+  lk_stub "$dir/cenci" "$3"
+  if [ -n "$2" ]; then
+    printf '%s\n' "$2" >"$dir/.cenci-version"
+  fi
+  printf '%s\n' "$dir/cenci"
+}
+
+# lk_boot <root> [outfile] -- runs <root>'s real bootstrap.sh in the isolated
+# environment plus any NAME=VALUE entries in the LK_ENV array (they override
+# the pinned HOME and XDG_STATE_HOME) and runs it behind the LK_WRAP command
+# array (for example `env -u XDG_STATE_HOME` to unset a variable hh_env pins);
+# sets HH_RC (and returns it). Output goes to HH_OUT/HH_ERR, or both to
+# <outfile> for a bootstrap started in the background.
+lk_boot() {
+  if [ -n "${2:-}" ]; then
+    hh_env "${ROOT_VAR_NAME}=$1" PLUGIN_DATA="$1-data" CENCI_SANDBOX=1 ${LK_ENV[@]+"${LK_ENV[@]}"} \
+      ${LK_WRAP[@]+"${LK_WRAP[@]}"} "$1/${NOTIFY_REL%/*}/bootstrap.sh" </dev/null >"$2" 2>&1
+  else
+    hh_env "${ROOT_VAR_NAME}=$1" PLUGIN_DATA="$1-data" CENCI_SANDBOX=1 ${LK_ENV[@]+"${LK_ENV[@]}"} \
+      ${LK_WRAP[@]+"${LK_WRAP[@]}"} "$1/${NOTIFY_REL%/*}/bootstrap.sh" </dev/null >"$HH_OUT" 2>"$HH_ERR"
+  fi
+  HH_RC=$?
+  return "$HH_RC"
+}
+
+# lk_timed_boot <root> -- lk_boot that also sets LK_SECS to the whole seconds
+# the bootstrap took.
+lk_timed_boot() {
+  local t0
+  t0="$(date +%s)"
+  lk_boot "$@"
+  LK_SECS=$(($(date +%s) - t0))
+  return "$HH_RC"
+}
+
+# lk_init -- per-case paths: the link, the bootstrap log and the link lock;
+# clears the stub call log and the extra bootstrap environment and wrapper.
+lk_init() {
+  LK_DEST="$HH_HOME/.local/bin/cenci"
+  LK_LOG="$HH_TMPD/cenci-bootstrap.log"
+  LK_LOCK="$HH_STATE/cenci/link.lock"
+  LK_CALLS=""
+  LK_ENV=()
+  LK_WRAP=()
+  mkdir -p "$HH_HOME/.local/bin"
+}
+
+# lk_record_calls -- from now on every stub created records its invocations in
+# $HH_TMPD/stub-calls (call it right after lk_init, before any stub exists). The
+# file is created empty here, so "nothing was recorded" is an observed fact.
+lk_record_calls() {
+  LK_CALLS="$HH_TMPD/stub-calls"
+  : >"$LK_CALLS"
+}
+
+# lk_no_calls / lk_ran_version -- no stub ran at all / a stub ran --version.
+# lk_no_calls needs recording to have been switched on (LK_CALLS set and its
+# file present), so it cannot pass just because nothing was ever recorded.
+lk_no_calls() {
+  [ -n "${LK_CALLS:-}" ] && [ -e "$LK_CALLS" ] && [ ! -s "$LK_CALLS" ]
+}
+lk_ran_version() {
+  grep -qxF -e '--version' "$LK_CALLS" 2>/dev/null
+}
+
+# lk_bin <root> <version> -- the binary a candidate root's bootstrap links.
+lk_bin() {
+  printf '%s/cenci\n' "$(test_bin_dir "$1" "$2")"
+}
+
+# lk_cand <version> [marker] [--version output] -- the candidate plugin root
+# (see lk_root); sets LK_CAND and LK_CAND_BIN, the binary its bootstrap links.
+lk_cand() {
+  LK_CAND="$(lk_root cand "$@")"
+  LK_CAND_BIN="$(lk_bin "$LK_CAND" "$1")"
+}
+
+# lk_link <name> <marker> <--version output> -- creates the current target (see
+# lk_target) and links ~/.local/bin/cenci to it; sets LK_CUR.
+lk_link() {
+  LK_CUR="$(lk_target "$@")"
+  ln -s "$LK_CUR" "$LK_DEST"
+}
+
+# lk_vs <label> <current-version> <candidate-version> -- one case: a working
+# link to a binary at <current-version>, then the bootstrap of a plugin at
+# <candidate-version>. Sets LK_CUR (the link's target) and LK_CAND_BIN.
+lk_vs() {
+  hh_setup "$LK_SHELL" "$1"
+  lk_init
+  lk_link cur "$2" "cenci $2"
+  lk_cand "$3"
+  lk_boot "$LK_CAND"
+}
+
+# lk_kept / lk_linked -- the link still points at the current target / now
+# points at the candidate's own binary.
+lk_kept() {
+  [ "$(readlink "$LK_DEST")" = "$LK_CUR" ]
+}
+lk_linked() {
+  [ "$(readlink "$LK_DEST")" = "$LK_CAND_BIN" ]
+}
+
+# lk_count <fixed text> -- how many bootstrap log lines contain the text.
+lk_count() {
+  local n
+  n="$(grep -cF -e "$1" "$LK_LOG" 2>/dev/null)"
+  printf '%s\n' "${n:-0}"
+}
+
+# lk_lock [<pid> <epoch>] -- creates the link lock (LK_LOCK) the way a bootstrap
+# would: its parent <state>/cenci (0700) holding link.lock/owner with
+# "<pid> <epoch>". Without arguments the lock directory has no owner record.
+lk_lock() {
+  mkdir -p "${LK_LOCK%/*}"
+  chmod 700 "${LK_LOCK%/*}"
+  mkdir "$LK_LOCK"
+  if [ $# -gt 0 ]; then
+    printf '%s %s\n' "$1" "$2" >"$LK_LOCK/owner"
+  fi
+}
+
+# lk_sleeper -- starts a live process the test owns, to act as a lock holder;
+# sets LK_HOLDER to its pid.
+lk_sleeper() {
+  sleep 60 >/dev/null 2>&1 &
+  LK_HOLDER=$!
+}
+
+# lk_reap <pid> -- kills and reaps a sleeper so nothing outlives the case.
+lk_reap() {
+  kill "$1" 2>/dev/null
+  wait "$1" 2>/dev/null
+  return 0
+}
+
+# lk_pre_lock <ac> <what> [<owner record text>] -- precondition assertions after
+# a lock was created: the lock directory exists and, when given, its owner
+# record is exactly the text. They make a case that depends on a real lock fail
+# loudly when setup did not create one, instead of passing vacuously.
+lk_pre_lock() {
+  hh_assert "$tag [$1] precondition ($2): the link lock directory was really created" \
+    test -d "$LK_LOCK"
+  if [ $# -ge 3 ]; then
+    hh_assert "$tag [$1] precondition ($2): the owner record is exactly '$3'" \
+      test "$(cat "$LK_LOCK/owner" 2>/dev/null)" = "$3"
+  fi
+}
+
+# lk_hold <ac> <what> [<epoch offset>] -- a live sleeper holds the link lock
+# with a "<pid> <epoch>" owner record dated now plus the offset (default 0)
+# seconds. Sets LK_HOLDER and LK_EPOCH and asserts the preconditions: the lock
+# exists, its record is exactly that and the holder is alive. Not for use inside
+# a command substitution (the sleeper must stay a child of the case).
+lk_hold() {
+  lk_sleeper
+  LK_EPOCH=$(($(date +%s) + ${3:-0}))
+  lk_lock "$LK_HOLDER" "$LK_EPOCH"
+  lk_pre_lock "$1" "$2" "$LK_HOLDER $LK_EPOCH"
+  hh_assert "$tag [$1] precondition ($2): the lock holder $LK_HOLDER is a live process" \
+    kill -0 "$LK_HOLDER"
+}
+
+# lk_pushd <dir> <ac> <what> -- pushd, or a failed assertion naming the setup
+# failure (a case must never vanish without a FAIL).
+lk_pushd() {
+  if pushd "$1" >/dev/null 2>&1; then
+    return 0
+  fi
+  hh_assert "$tag [$2] $3: setup could not enter the case directory $1" false
+  return 1
+}
+
+# lk_popd <ac> <what> -- popd, or a failed assertion.
+lk_popd() {
+  if popd >/dev/null 2>&1; then
+    return 0
+  fi
+  hh_assert "$tag [$1] $2: setup could not return from the case directory" false
+  return 1
+}
+
+# lk_bg <case function> [args...] -- runs a whole case in a background subshell
+# so cases that wait out the 5 s lock bound overlap instead of adding up. The
+# subshell's output (each case has its own hh_setup directory) goes to its own
+# file together with a final "LK-COUNTS <pass> <fail>" line; lk_bg_wait replays
+# the files in launch order and adds the counts, so nothing is lost or reordered.
+LK_BG_LIST=""
+lk_bg() {
+  local out="$TMP/lk-bg-$LK_SHELL-$HH_CASE.out"
+  (
+    # shellcheck disable=SC2030 # the subshell counts its own assertions; lk_bg_wait adds them back
+    pass=0
+    # shellcheck disable=SC2030
+    fail=0
+    "$@"
+    echo "LK-COUNTS $pass $fail"
+  ) >"$out" 2>&1 &
+  LK_BG_LIST="$LK_BG_LIST $!:$out:$1"
+  # The subshell's hh_setup takes the next case number; skip it here so the next
+  # background case gets another one.
+  HH_CASE=$((HH_CASE + 1))
+}
+
+# lk_bg_wait -- waits for every lk_bg case in launch order, replays its output
+# and adds its assertion counts to the suite's. A case that ended without a
+# counts line (crashed or killed) is a failure of its own.
+lk_bg_wait() {
+  local item pid rest out name counts p f
+  for item in $LK_BG_LIST; do
+    pid="${item%%:*}"
+    rest="${item#*:}"
+    out="${rest%%:*}"
+    name="${rest#*:}"
+    wait "$pid" 2>/dev/null
+    grep -v '^LK-COUNTS ' "$out"
+    counts="$(grep '^LK-COUNTS ' "$out")"
+    if [ -n "$counts" ]; then
+      p="$(printf '%s\n' "$counts" | cut -d' ' -f2)"
+      f="$(printf '%s\n' "$counts" | cut -d' ' -f3)"
+      # shellcheck disable=SC2031 # the suite's counters, not the subshells'
+      pass=$((pass + p))
+      # shellcheck disable=SC2031
+      fail=$((fail + f))
+    else
+      echo "FAIL - $tag background case $name ended without reporting a result"
+      fail=$((fail + 1))
+    fi
+  done
+  LK_BG_LIST=""
+}
+
+# lk_unparse <label> <raw> <ac> -- one case: a working link to a 2.30.4 binary
+# and a candidate (2.65.0 in plugin.json, no marker) whose binary prints
+# "cenci <raw>". <raw> is not an accepted version, so the link is kept and the
+# log names the raw value. Every <raw> used here would outrank 2.30.4 if it
+# were read leniently, so a kept link proves it was rejected.
+lk_unparse() {
+  hh_setup "$LK_SHELL" "lk-unparse-$1"
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0 "" "cenci $2"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [$3] '$2' is not an accepted version: a working link to 2.30.4 is kept, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [$3] '$2' logs exactly one 'kept cenci at <dest>: unparseable version' line naming it" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current '2.30.4', this plugin '$2')")" -eq 1
+  hh_assert "$tag [$3] '$2' is log-only: no hook-health record is written" \
+    test ! -e "$HH_STORE"
+}
+
+# lk_unusable_asserts <what> [dest as logged] -- after an lk_timed_boot with a
+# state root the lock cannot use: the link is untouched, the one lock line is
+# logged, and the bootstrap gave up at once instead of waiting out the 5 s.
+lk_unusable_asserts() {
+  hh_assert "$tag [AC11] $1: the link is left unchanged, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC11] $1: exactly one 'could not acquire link lock; left <dest> unchanged' line is logged" \
+    test "$(lk_count "could not acquire link lock; left ${2:-$LK_DEST} unchanged")" -eq 1
+  hh_assert "$tag [AC11] $1: the lock is given up on at once (under 3s, not the 5s wait)" \
+    test "$LK_SECS" -lt 3
+}
+
+# lk_relhome_case <label> <XDG_STATE_HOME value> -- a bootstrap with a relative
+# HOME ("rh", under its own cwd) and the given XDG_STATE_HOME: no absolute state
+# root exists, so the lock is unavailable.
+lk_relhome_case() {
+  hh_setup "$LK_SHELL" "$1"
+  lk_init
+  LK_CWD="$HH_TMPD/cwd"
+  LK_DEST="$LK_CWD/rh/.local/bin/cenci"
+  mkdir -p "$LK_CWD/rh/.local/bin"
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  LK_ENV=(HOME=rh "XDG_STATE_HOME=$2")
+  lk_pushd "$LK_CWD" AC11 "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" || return 0
+  lk_timed_boot "$LK_CAND"
+  lk_popd AC11 "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" || return 0
+  lk_unusable_asserts "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" "rh/.local/bin/cenci"
+  hh_assert "$tag [AC11] no absolute state root (XDG_STATE_HOME='$2', relative HOME): nothing is created relative to the cwd" \
+    test ! -e "$LK_CWD/rh/.local/state" -a ! -e "$LK_CWD/relative" -a ! -e "$LK_CWD/cenci"
+}
+
+# lk_homestate_case <label> <unset|empty|relative> <held|mode770> -- a bootstrap
+# whose XDG_STATE_HOME is unset, empty or relative (so not absolute) while HOME
+# is absolute: the state root falls back to $HOME/.local/state (hook-health.sh's
+# rule), not to the pinned HH_STATE. Phase 1 links normally and creates
+# $HOME/.local/state/cenci owner-only. Phase 2 puts the link back and makes that
+# same directory unusable for the lock: "held" keeps a live-owned lock in it
+# (the bootstrap waits out the lock and leaves the link alone), "mode770" makes
+# the directory mode 770 (the bootstrap gives up at once). Either way the link
+# is unchanged, so the lock really is looked for at $HOME/.local/state.
+lk_homestate_case() {
+  local sdir
+  hh_setup "$LK_SHELL" "$1"
+  lk_init
+  sdir="$HH_HOME/.local/state"
+  LK_LOCK="$sdir/cenci/link.lock"
+  LK_CWD="$HH_TMPD/cwd"
+  mkdir -p "$LK_CWD"
+  case "$2" in
+  unset) LK_WRAP=(env -u XDG_STATE_HOME) ;;
+  empty) LK_ENV=(XDG_STATE_HOME=) ;;
+  relative) LK_ENV=(XDG_STATE_HOME=relative/state) ;;
+  esac
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_pushd "$LK_CWD" AC11 "XDG_STATE_HOME $2, absolute HOME" || return 0
+  lk_boot "$LK_CAND"
+  lk_popd AC11 "XDG_STATE_HOME $2, absolute HOME" || return 0
+  hh_assert "$tag [AC11] XDG_STATE_HOME $2, absolute HOME: a newer bootstrap links normally, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC11] XDG_STATE_HOME $2: the state root is \$HOME/.local/state/cenci, created as a directory with mode 700" \
+    test -n "$(find "$sdir/cenci" -prune -type d -perm 700 -print)"
+  hh_assert "$tag [AC11] XDG_STATE_HOME $2: no link lock is left behind, and neither the pinned state dir nor the cwd got a cenci dir" \
+    test ! -e "$LK_LOCK" -a ! -e "$HH_STATE/cenci" -a -z "$(ls -A "$LK_CWD")"
+  ln -sfn "$LK_CUR" "$LK_DEST"
+  if [ "$3" = held ]; then
+    lk_hold AC11 "XDG_STATE_HOME $2: a live lock at \$HOME/.local/state/cenci/link.lock"
+  else
+    chmod 770 "$sdir/cenci"
+  fi
+  if ! lk_pushd "$LK_CWD" AC11 "XDG_STATE_HOME $2, phase 2"; then
+    [ "$3" != held ] || lk_reap "$LK_HOLDER"
+    return 0
+  fi
+  lk_timed_boot "$LK_CAND"
+  if ! lk_popd AC11 "XDG_STATE_HOME $2, phase 2"; then
+    [ "$3" != held ] || lk_reap "$LK_HOLDER"
+    return 0
+  fi
+  local owner
+  owner="$(cat "$LK_LOCK/owner" 2>/dev/null)"
+  if [ "$3" = held ]; then
+    lk_reap "$LK_HOLDER"
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: a live lock held at \$HOME/.local/state/cenci/link.lock is respected (owner record still names the holder)" \
+      test "${owner%% *}" = "$LK_HOLDER"
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: the bootstrap waits on that lock, then gives up within 10s" \
+      test "$LK_SECS" -ge 3 -a "$LK_SECS" -lt 10
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: the link is left unchanged, exit 0" \
+      test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: exactly one 'could not acquire link lock; left <dest> unchanged' line is logged" \
+      test "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
+  else
+    lk_unusable_asserts "XDG_STATE_HOME $2 with a mode 770 \$HOME/.local/state/cenci"
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: no lock directory is created in the mode 770 \$HOME/.local/state/cenci" \
+      test ! -e "$LK_LOCK"
+  fi
+}
+
+# The cases below wait out (most of) the 5 s lock bound. They are functions so
+# the loop can start them together with lk_bg; each makes its own hh_setup
+# directory and reports only through hh_assert.
+
+# A lock directory with no owner record (a bootstrap that died between mkdir
+# and the write) is reclaimed once the bounded wait runs out.
+lk_case_no_owner() {
+  local t0 t1
+  hh_setup "$LK_SHELL" lk-no-owner
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_lock
+  lk_pre_lock AC10 "owner-less lock"
+  hh_assert "$tag [AC10] precondition (owner-less lock): the lock directory has no owner record" \
+    test ! -e "$LK_LOCK/owner"
+  t0="$(date +%s)"
+  lk_boot "$LK_CAND"
+  t1="$(date +%s)"
+  hh_assert "$tag [AC10] a lock directory without an owner record is reclaimed within the bound, then the bootstrap links" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes -a "$((t1 - t0))" -lt 10
+  hh_assert "$tag [AC10] the owner-less lock directory is gone afterwards" \
+    test ! -e "$LK_LOCK"
+  # The reclaim is for the final wait attempt only: the wait is about 5 s, so a
+  # 3 s lower bound (whole-second clock, so at least 2 s of real margin under
+  # the wait) fails for a first-attempt reclaim without being flaky.
+  hh_assert "$tag [AC10] an owner-less lock directory is not reclaimed at once: the bootstrap waited at least 3s" \
+    test "$((t1 - t0))" -ge 3
+}
+
+# A malformed owner record (not "<pid> <epoch>") is treated like a missing one.
+lk_case_garbage_owner() {
+  local t0 t1 garbage="garbage text, not a pid and an epoch"
+  hh_setup "$LK_SHELL" lk-garbage-owner
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_lock
+  printf '%s\n' "$garbage" >"$LK_LOCK/owner"
+  lk_pre_lock AC10 "malformed-owner lock" "$garbage"
+  t0="$(date +%s)"
+  lk_boot "$LK_CAND"
+  t1="$(date +%s)"
+  hh_assert "$tag [AC10] a lock with a malformed owner record is reclaimed within the bound, then the bootstrap links" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes -a "$((t1 - t0))" -lt 10
+  hh_assert "$tag [AC10] a malformed owner record is not reclaimed at once either: the bootstrap waited at least 3s" \
+    test "$((t1 - t0))" -ge 3
+  hh_assert "$tag [AC10] the lock directory with the malformed owner record is gone afterwards" \
+    test ! -e "$LK_LOCK"
+}
+
+# An owner-less lock that gets a live, fresh owner record while the bootstrap
+# waits is a held lock: it must not be taken over, even though it looked
+# stale-by-absence a moment earlier. An owner-less lock is only reclaimed on the
+# final wait attempt (about 5 s), so the live owner stays in place until the
+# bootstrap has exited: a takeover on that last attempt would link, log nothing
+# and fail the assertions below.
+lk_case_no_owner_then_live() {
+  local t0 t1 bgpid epoch alive=0 bad=0 target owner
+  hh_setup "$LK_SHELL" lk-no-owner-then-live
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_lock
+  lk_pre_lock AC10 "owner-less lock before the holder appears"
+  hh_assert "$tag [AC10] precondition (owner-less lock): the lock directory has no owner record yet" \
+    test ! -e "$LK_LOCK/owner"
+  lk_sleeper
+  t0="$(date +%s)"
+  lk_boot "$LK_CAND" "$HH_TMPD/bg-no-owner.out" &
+  bgpid=$!
+  sleep 1
+  kill -0 "$bgpid" 2>/dev/null && alive=1
+  epoch="$(date +%s)"
+  printf '%s %s\n' "$LK_HOLDER" "$epoch" >"$LK_LOCK/owner"
+  lk_pre_lock AC10 "the holder's record, written while the bootstrap waits" "$LK_HOLDER $epoch"
+  hh_assert "$tag [AC10] precondition (the holder): $LK_HOLDER is a live process" \
+    kill -0 "$LK_HOLDER"
+  wait "$bgpid" || bad=1
+  t1="$(date +%s)"
+  target="$(readlink "$LK_DEST")"
+  owner="$(cat "$LK_LOCK/owner" 2>/dev/null)"
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC10] the bootstrap was still waiting on the owner-less lock when the owner record appeared" \
+    test "$alive" -eq 1
+  hh_assert "$tag [AC10] a lock that gains a live, fresh owner while waited on is not taken over, not even on the final attempt: the link is unchanged, exit 0" \
+    test "$bad" -eq 0 -a "$target" = "$LK_CUR"
+  hh_assert "$tag [AC10] the waiting bootstrap runs out the bound and logs exactly one 'could not acquire link lock; left <dest> unchanged' line" \
+    test "$((t1 - t0))" -ge 3 -a "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
+  hh_assert "$tag [AC10] the live owner's record is still in place after the bootstrap exited (names the holder)" \
+    test "$owner" = "$LK_HOLDER $epoch"
+}
+
+# A live, fresh lock that stays held leaves the link alone.
+lk_case_timeout() {
+  local t0 t1 owner
+  hh_setup "$LK_SHELL" lk-timeout
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_hold AC11 "live, fresh lock"
+  t0="$(date +%s)"
+  lk_boot "$LK_CAND"
+  t1="$(date +%s)"
+  owner="$(cat "$LK_LOCK/owner" 2>/dev/null)"
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC11] a lock that stays held leaves the link unchanged, exit 0, within 10s" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes -a "$((t1 - t0))" -lt 10
+  hh_assert "$tag [AC11] exactly one 'could not acquire link lock; left <dest> unchanged' line is logged" \
+    test "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
+  hh_assert "$tag [AC11] a live, fresh lock is never taken over: its owner record still names the holder" \
+    test "${owner%% *}" = "$LK_HOLDER"
+  hh_assert "$tag [AC11] the log-only lock timeout writes no hook-health record" \
+    test ! -e "$HH_STORE"
+}
+
+# A --version first line with characters outside [A-Za-z0-9._+:/ -] that is
+# longer than 64 characters once filtered, and what the log must show for it:
+# the "cenci " prefix stripped, the odd characters dropped, 64 characters kept.
+LK_NOISY='junk!@#*;()=<>[]{}~^&|?,.0123456789.abcdefghijklmnopqrstuvwxyz.ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+LK_NOISY_LOGGED='junk.0123456789.abcdefghijklmnopqrstuvwxyz.ABCDEFGHIJKLMNOPQRSTU'
+
+# A multi-line --version output: only its first line may reach the log. Lines 2
+# and 3 use only characters the log filter keeps, so they would show up if they
+# were not cut off first.
+LK_MULTI='cenci 2.x-dev-extra
+second line LEAKTWO
+third line LEAKTHREE'
+LK_MULTI_LOGGED='2.x-dev-extra'
+
+for LK_SHELL in bash dash; do
+  if ! command -v "$LK_SHELL" >/dev/null 2>&1; then
+    echo "SKIP - $LK_SHELL not found; skipping its link-version cases"
+    continue
+  fi
+  tag="[$LK_SHELL][$CLIENT]"
+
+  # --- AC1: a newer plugin re-points the link -------------------------------
+  lk_vs lk-newer 2.30.4 2.65.0
+  hh_assert "$tag [AC1] a 2.65.0 bootstrap re-points a link to a 2.30.4 binary at its own binary, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC1] the re-point logs 'linked cenci at <dest>'" \
+    test "$(lk_count "linked cenci at $LK_DEST")" -eq 1
+
+  # --- AC2: an older plugin keeps the link and logs exactly one line --------
+  lk_vs lk-older 2.65.0 2.30.4
+  hh_assert "$tag [AC2] a 2.30.4 bootstrap leaves a link to a 2.65.0 binary unchanged, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC2] exactly one 'kept cenci 2.65.0 at <dest>; this plugin is 2.30.4' line is logged" \
+    test "$(lk_count "kept cenci 2.65.0 at $LK_DEST; this plugin is 2.30.4")" -eq 1
+  hh_assert "$tag [AC2] a kept link logs no 'linked cenci' line" \
+    test "$(lk_count "linked cenci at")" -eq 0
+
+  # --- AC3: the same version from a different root counts as newer-or-equal --
+  lk_vs lk-equal 2.65.0 2.65.0
+  hh_assert "$tag [AC3] an equal-version bootstrap from another root re-points the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  # --- AC4: a dangling link is replaced -------------------------------------
+  hh_setup "$LK_SHELL" lk-dangling
+  lk_init
+  lk_link gone 2.99.0 "cenci 2.99.0"
+  rm -rf "$(dirname "$LK_CUR")"
+  lk_cand 2.30.4
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC4] a dangling link is replaced by a link to the bootstrap's own binary, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  # --- AC6: no marker on the current target -> its --version decides --------
+  hh_setup "$LK_SHELL" lk-version-fallback
+  lk_init
+  lk_link cur "" "cenci 2.65.0"
+  lk_cand 2.30.4
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC6] a current target without a marker prints 'cenci 2.65.0' and an older bootstrap keeps the link" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC6] the kept line names the version read from --version" \
+    test "$(lk_count "kept cenci 2.65.0 at $LK_DEST; this plugin is 2.30.4")" -eq 1
+
+  # --- AC6: a valid semver marker is read first; --version is not consulted ---
+  # Every stub here prints a --version that DISAGREES with its marker, so a
+  # reader that ran --version first would decide differently, and the shared
+  # call log shows --version never ran for a binary with a valid marker.
+  hh_setup "$LK_SHELL" lk-marker-first-current-high
+  lk_init
+  lk_record_calls
+  lk_link cur 2.65.0 "cenci 2.10.0"
+  lk_cand 2.30.4
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC6] a current marker 2.65.0 beats its 'cenci 2.10.0' --version: a 2.30.4 bootstrap keeps the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC6] the kept line names the marker's 2.65.0, not the --version output" \
+    test "$(lk_count "kept cenci 2.65.0 at $LK_DEST; this plugin is 2.30.4")" -eq 1
+  hh_assert "$tag [AC6] a valid marker means the current target's --version is never run" \
+    test "$(lk_ran_version && echo ran)" != ran -a "$(lk_no_calls && echo none)" = none
+
+  hh_setup "$LK_SHELL" lk-marker-first-current-low
+  lk_init
+  lk_record_calls
+  lk_link cur 2.10.0 "cenci 2.99.0"
+  lk_cand 2.30.4
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC6] a current marker 2.10.0 beats its 'cenci 2.99.0' --version: a 2.30.4 bootstrap re-points the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC6] a valid current marker means no --version is run" \
+    test "$(lk_no_calls && echo none)" = none
+
+  hh_setup "$LK_SHELL" lk-marker-first-candidate-high
+  lk_init
+  lk_record_calls
+  lk_link cur 2.40.0 "cenci 2.40.0"
+  lk_cand 2.65.0 2.65.0 "cenci 2.10.0"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC6] a candidate marker 2.65.0 beats its 'cenci 2.10.0' --version: it replaces a 2.40.0 link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC6] a valid candidate marker means no --version is run" \
+    test "$(lk_no_calls && echo none)" = none
+
+  hh_setup "$LK_SHELL" lk-marker-first-candidate-low
+  lk_init
+  lk_record_calls
+  lk_link cur 2.40.0 "cenci 2.40.0"
+  lk_cand 2.30.4 2.30.4 "cenci 2.99.0"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC6] a candidate marker 2.30.4 beats its 'cenci 2.99.0' --version: a 2.40.0 link is kept, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC6] the kept line names the candidate marker's 2.30.4" \
+    test "$(lk_count "kept cenci 2.40.0 at $LK_DEST; this plugin is 2.30.4")" -eq 1
+  hh_assert "$tag [AC6] a valid candidate marker means no --version is run" \
+    test "$(lk_no_calls && echo none)" = none
+
+  # --- AC7: an unparseable current version keeps a working link -------------
+  hh_setup "$LK_SHELL" lk-unparseable-current
+  lk_init
+  lk_link cur "" "cenci dev"
+  lk_cand 2.65.0
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC7] a dev-build current target (no marker, 'cenci dev') is kept even by a newer bootstrap, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC7] one 'kept cenci at <dest>: unparseable version' line names both raw values" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current 'dev', this plugin '2.65.0')")" -eq 1
+  hh_assert "$tag [AC7] the log-only unparseable-current path writes no hook-health record" \
+    test ! -e "$HH_STORE"
+
+  # --- Edge: an unparseable candidate never replaces a working link ---------
+  # The candidate keeps a valid plugin.json but its binary carries a fallback
+  # marker and prints 'cenci dev'; the curl stub fails the download, so
+  # adopt_fallback_binary keeps the existing executable.
+  hh_setup "$LK_SHELL" lk-unparseable-candidate
+  lk_init
+  lk_record_calls
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0 "fallback:$HH_STUBS/elsewhere" "cenci dev"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a candidate whose version cannot be parsed never replaces a working link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [edge] one 'kept cenci at <dest>: unparseable version' line names the current and candidate values" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current '2.30.4', this plugin 'dev')")" -eq 1
+  hh_assert "$tag [edge] the log-only unparseable-candidate path writes no hook-health record" \
+    test ! -e "$HH_STORE"
+  # Control for the no-binary-run assertions below: with a working link the
+  # unparseable candidate's --version is read, and the stub's call log shows it.
+  hh_assert "$tag [edge] control: reading a working link's candidate runs its --version (the stub call log records it)" \
+    lk_ran_version
+
+  # AC4/edge, no binary run: a missing, dangling, directory or non-executable
+  # link is replaced without running any binary to read a version. The
+  # candidate carries a fallback marker, so reading it would run --version.
+  hh_setup "$LK_SHELL" lk-unparseable-candidate-dangling
+  lk_init
+  lk_record_calls
+  lk_link gone 2.30.4 "cenci 2.30.4"
+  rm -rf "$(dirname "$LK_CUR")"
+  lk_cand 2.65.0 "fallback:$HH_STUBS/elsewhere" "cenci dev"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a candidate whose version cannot be parsed still replaces a dangling link" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [edge] replacing a dangling link runs no binary to read a version" \
+    lk_no_calls
+
+  hh_setup "$LK_SHELL" lk-unparseable-candidate-missing
+  lk_init
+  lk_record_calls
+  lk_cand 2.65.0 "fallback:$HH_STUBS/elsewhere" "cenci dev"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a candidate whose version cannot be parsed still creates a missing link" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [edge] creating a missing link runs no binary to read a version" \
+    lk_no_calls
+
+  # --- Edge: a fallback binary is compared by its real --version ------------
+  hh_setup "$LK_SHELL" lk-fallback-older
+  lk_init
+  lk_link cur 2.40.0 "cenci 2.40.0"
+  lk_cand 2.65.0 "fallback:$HH_STUBS/elsewhere" "cenci 2.30.4"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a fallback binary printing 2.30.4 does not replace 2.40.0 although plugin.json says 2.65.0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [edge] the kept line carries the fallback binary's real version" \
+    test "$(lk_count "kept cenci 2.40.0 at $LK_DEST; this plugin is 2.30.4")" -eq 1
+
+  hh_setup "$LK_SHELL" lk-fallback-newer
+  lk_init
+  lk_link cur 2.40.0 "cenci 2.40.0"
+  lk_cand 2.30.4 "fallback:$HH_STUBS/elsewhere" "cenci 2.50.0"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a fallback binary printing 2.50.0 replaces 2.40.0 although plugin.json says 2.30.4" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  # --- Edge: a symlink to a directory is replaced, nothing lands inside -----
+  hh_setup "$LK_SHELL" lk-dir-target
+  lk_init
+  lk_record_calls
+  LK_CUR="$HH_HOME/.local/dirtarget"
+  mkdir -p "$LK_CUR"
+  ln -s "$LK_CUR" "$LK_DEST"
+  lk_cand 2.65.0 ""
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a link to a directory is replaced by a link to the bootstrap's own binary, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [edge] no link is created inside the directory the old link pointed at" \
+    test -z "$(ls -A "$LK_CUR")"
+  hh_assert "$tag [edge] replacing a link to a directory runs no binary to read a version" \
+    lk_no_calls
+
+  # --- Edge: a link to an existing but non-executable file counts as broken -
+  # Even with a newer marker beside it, the target is replaced, and neither it
+  # nor the (marker-less, so --version-reading) candidate binary is run.
+  hh_setup "$LK_SHELL" lk-nonexec-target
+  lk_init
+  lk_record_calls
+  lk_link nonexec 2.99.0 "cenci 2.99.0"
+  chmod -x "$LK_CUR"
+  cp "$LK_CUR" "$HH_STUBS/nonexec-original"
+  lk_cand 2.65.0 ""
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a link to a non-executable file is replaced by a link to the bootstrap's own binary, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [edge] the replaced link logs 'linked cenci at <dest>' and no 'kept cenci' line" \
+    test "$(lk_count "linked cenci at $LK_DEST")" -eq 1 -a "$(lk_count "kept cenci")" -eq 0
+  hh_assert "$tag [edge] the old non-executable target file is left as it was" \
+    test -f "$LK_CUR" -a ! -x "$LK_CUR" -a "$(cmp -s "$HH_STUBS/nonexec-original" "$LK_CUR" && echo same)" = same
+  hh_assert "$tag [edge] replacing a link to a non-executable file runs no binary to read a version" \
+    lk_no_calls
+
+  # --- Edge: a relative link target is resolved against ~/.local/bin --------
+  hh_setup "$LK_SHELL" lk-relative
+  lk_init
+  lk_target t 2.65.0 "cenci 2.65.0" >/dev/null
+  ln -s ../t/cenci "$LK_DEST"
+  LK_CUR="../t/cenci"
+  lk_cand 2.30.4
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] an older bootstrap keeps a relative link (../t/cenci) to a 2.65.0 binary" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [edge] the relative target's marker was read: one 'kept cenci 2.65.0' line, not 'unparseable'" \
+    test "$(lk_count "kept cenci 2.65.0 at $LK_DEST; this plugin is 2.30.4")" -eq 1
+
+  # --- AC8: pre-release ordering follows semver 2.0 -------------------------
+  lk_vs lk-pre-rc1-vs-release 2.65.0 2.65.0-rc.1
+  hh_assert "$tag [AC8] 2.65.0-rc.1 does not replace a link to 2.65.0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+
+  lk_vs lk-pre-release-vs-rc1 2.65.0-rc.1 2.65.0
+  hh_assert "$tag [AC8] 2.65.0 replaces a link to 2.65.0-rc.1" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  lk_vs lk-pre-rc10-vs-rc2 2.65.0-rc.2 2.65.0-rc.10
+  hh_assert "$tag [AC8] 2.65.0-rc.10 replaces a link to 2.65.0-rc.2 (numeric identifiers compare as numbers)" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  lk_vs lk-pre-rc2-vs-rc10 2.65.0-rc.10 2.65.0-rc.2
+  hh_assert "$tag [AC8] 2.65.0-rc.2 does not replace a link to 2.65.0-rc.10" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+
+  lk_vs lk-pre-build-metadata 2.65.0 2.65.0+abc
+  hh_assert "$tag [AC8] build metadata is ignored: 2.65.0+abc and 2.65.0 are equal, so the link is re-pointed" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  # --- AC9: a live lock holder blocks every bootstrap, then the newest wins -
+  hh_setup "$LK_SHELL" lk-lock-held
+  lk_init
+  lk_link cur 2.0.0 "cenci 2.0.0"
+  LK_ROOT_A="$(lk_root a 2.30.4)"
+  LK_ROOT_B="$(lk_root b 2.65.0)"
+  LK_ROOT_C="$(lk_root c 2.40.0)"
+  lk_hold AC9 "the lock the three bootstraps contend for"
+  lk_pids=""
+  for lk_r in "$LK_ROOT_A" "$LK_ROOT_B" "$LK_ROOT_C"; do
+    lk_boot "$lk_r" "$HH_TMPD/bg-${lk_r##*/}.out" &
+    lk_pids="$lk_pids $!"
+  done
+  sleep 1
+  lk_held_target="$(readlink "$LK_DEST")"
+  # Still waiting on the lock, not finished or never started: every bootstrap is
+  # alive and the holder's record is intact right before the release.
+  lk_waiting=0
+  for lk_p in $lk_pids; do
+    kill -0 "$lk_p" 2>/dev/null || lk_waiting=1
+  done
+  lk_owner="$(cat "$LK_LOCK/owner" 2>/dev/null)"
+  rm -rf "$LK_LOCK"
+  lk_bad=0
+  for lk_p in $lk_pids; do
+    wait "$lk_p" || lk_bad=1
+  done
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC9] the three bootstraps are all still running (waiting on the lock) when it is released" \
+    test "$lk_waiting" -eq 0
+  hh_assert "$tag [AC9] the holder's owner record is intact right before the release" \
+    test "$lk_owner" = "$LK_HOLDER $LK_EPOCH"
+  hh_assert "$tag [AC9] while a live process holds the link lock, no bootstrap changes the link" \
+    test "$lk_held_target" = "$LK_CUR"
+  hh_assert "$tag [AC9] the three concurrent bootstraps (2.30.4, 2.65.0, 2.40.0) all exit 0 once the lock is released" \
+    test "$lk_bad" -eq 0
+  hh_assert "$tag [AC9] after the release the link points at the highest version's binary (2.65.0)" \
+    test "$(readlink "$LK_DEST")" = "$(lk_bin "$LK_ROOT_B" 2.65.0)"
+  hh_assert "$tag [AC9] no link lock is left behind after the bootstraps finish" \
+    test ! -e "$LK_LOCK"
+
+  # --- AC10: a stale lock is reclaimed, then the bootstrap links normally ---
+  hh_setup "$LK_SHELL" lk-stale-dead-pid
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  : &
+  lk_dead=$!
+  wait "$lk_dead"
+  lk_epoch="$(date +%s)"
+  lk_lock "$lk_dead" "$lk_epoch"
+  lk_pre_lock AC10 "dead-pid lock" "$lk_dead $lk_epoch"
+  hh_assert "$tag [AC10] precondition (dead-pid lock): the recorded owner pid $lk_dead is really dead" \
+    test "$(kill -0 "$lk_dead" 2>/dev/null && echo alive || echo dead)" = dead
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC10] a lock owned by a dead pid is reclaimed and the bootstrap links, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC10] the reclaimed lock directory is gone afterwards" \
+    test ! -e "$LK_LOCK"
+
+  hh_setup "$LK_SHELL" lk-stale-old
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_hold AC10 "60s-old lock held by a live pid" -60
+  lk_boot "$LK_CAND"
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC10] a lock whose owner record is 60s old is reclaimed even for a live pid, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC10] the reclaimed 60s-old lock directory is gone afterwards" \
+    test ! -e "$LK_LOCK"
+
+  # An owner record dated far in the future (a clock set back, or a corrupt
+  # record) is stale even though its pid is alive: the bootstrap reclaims it at
+  # once instead of waiting out the 5 s bound for a lock that would not age out.
+  hh_setup "$LK_SHELL" lk-future-owner
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_hold AC10 "lock dated 600s in the future held by a live pid" 600
+  lk_timed_boot "$LK_CAND"
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC10] a lock whose owner record is 600s in the future is reclaimed even for a live pid: linked, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC10] the future-dated lock is reclaimed promptly (under 3s, not the 5s wait)" \
+    test "$LK_SECS" -lt 3
+  hh_assert "$tag [AC10] the reclaimed future-dated lock directory is gone afterwards" \
+    test ! -e "$LK_LOCK"
+
+  # --- AC10/AC11: the cases that wait out the 5 s lock bound ----------------
+  # Each has its own hh_setup directory and none depends on another, so they run
+  # concurrently in background subshells (see lk_bg) and their results are
+  # replayed in this order: one wait instead of five in a row.
+  lk_bg lk_case_no_owner
+  lk_bg lk_case_garbage_owner
+  lk_bg lk_case_no_owner_then_live
+  lk_bg lk_case_timeout
+  # (the unset case holds a live lock, so it waits out the 5 s bound; the other
+  # two homestate cases prove the same location through an at-once refusal)
+  lk_bg lk_homestate_case lk-homestate-unset unset held
+  lk_bg_wait
+
+  # The state root directory is created owner-only when it does not exist yet.
+  hh_setup "$LK_SHELL" lk-root-created
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  hh_assert "$tag [AC11] precondition: <state>/cenci does not exist before the bootstrap" \
+    test ! -e "$HH_STATE/cenci"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC11] a bootstrap with no <state>/cenci links, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC11] the bootstrap creates <state>/cenci as a directory with mode 700" \
+    test -n "$(find "$HH_STATE/cenci" -prune -type d -perm 700 -print)"
+  hh_assert "$tag [AC11] no link lock is left behind in the created <state>/cenci" \
+    test ! -e "$LK_LOCK"
+
+  # --- AC9/AC11: the owner record is "<pid> <epoch>", written while holding ---
+  # A PATH-shadowed ln copies the owner file while the lock is held (ln runs
+  # inside the critical section), then runs the real ln.
+  hh_setup "$LK_SHELL" lk-owner-record
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_real_ln="$(PATH=/usr/bin:/bin command -v ln)"
+  # shellcheck disable=SC2016 # single-quoted on purpose: "$@" expands in the stub
+  printf '#!/bin/sh\ncp "%s/owner" "%s" 2>/dev/null\nexec "%s" "$@"\n' \
+    "$LK_LOCK" "$HH_TMPD/owner-captured" "$lk_real_ln" >"$HH_STUBS/ln"
+  chmod +x "$HH_STUBS/ln"
+  lk_t0="$(date +%s)"
+  lk_boot "$LK_CAND"
+  lk_t1="$(date +%s)"
+  lk_captured="$(cat "$HH_TMPD/owner-captured" 2>/dev/null)"
+  hh_assert "$tag [AC9] the stubbed ln delegates to the real ln: the bootstrap links normally, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC9] the owner record held during the critical section is exactly '<pid> <epoch>'" \
+    test -n "$(printf '%s\n' "$lk_captured" | grep -E '^[0-9]+ [0-9]+$')"
+  hh_assert "$tag [AC9] the owner record's pid is a positive integer" \
+    test "${lk_captured%% *}" -gt 0
+  hh_assert "$tag [AC9] the owner record's epoch is the bootstrap's own clock reading (within 2s of the run)" \
+    test "${lk_captured##* }" -ge "$((lk_t0 - 2))" -a "${lk_captured##* }" -le "$((lk_t1 + 2))"
+  hh_assert "$tag [AC9] the lock is released after the run" \
+    test ! -e "$LK_LOCK"
+
+  # --- AC11: an unusable state root makes the lock unavailable, at once -----
+  # The lock lives under <state>/cenci, which must be a real directory owned by
+  # the uid and not group/other-writable (hook-health.sh's rule). A root that
+  # fails that is not waited on: the link is left alone and one line is logged.
+  # (A directory owned by another uid needs root to build: its case below runs
+  # only when the suite runs as uid 0 and is otherwise reported as skipped.)
+  hh_setup "$LK_SHELL" lk-root-symlink
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  mkdir -p "$HH_STATE/elsewhere"
+  chmod 700 "$HH_STATE/elsewhere"
+  ln -s "$HH_STATE/elsewhere" "$HH_STATE/cenci"
+  lk_timed_boot "$LK_CAND"
+  lk_unusable_asserts "a symlinked <state>/cenci"
+  hh_assert "$tag [AC11] a symlinked <state>/cenci: nothing is created through the symlink" \
+    test -z "$(ls -A "$HH_STATE/elsewhere")"
+
+  hh_setup "$LK_SHELL" lk-root-regular-file
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  printf 'plain file\n' >"$HH_STATE/cenci"
+  lk_timed_boot "$LK_CAND"
+  lk_unusable_asserts "a regular file at <state>/cenci"
+  hh_assert "$tag [AC11] a regular file at <state>/cenci: it is left unchanged and nothing else is created in <state>" \
+    test "$(cat "$HH_STATE/cenci")" = "plain file" -a "$(ls -A "$HH_STATE")" = "cenci"
+
+  if [ "$(id -u)" -eq 0 ]; then
+    hh_setup "$LK_SHELL" lk-root-foreign-owner
+    lk_init
+    lk_link cur 2.30.4 "cenci 2.30.4"
+    lk_cand 2.65.0
+    mkdir -p "$HH_STATE/cenci"
+    chmod 700 "$HH_STATE/cenci"
+    chown 65534 "$HH_STATE/cenci"
+    lk_timed_boot "$LK_CAND"
+    lk_unusable_asserts "a <state>/cenci owned by another uid"
+    hh_assert "$tag [AC11] a <state>/cenci owned by another uid: no lock directory is created inside it" \
+      test ! -e "$LK_LOCK"
+  else
+    echo "SKIP - not running as root; the chown variant of the '<state>/cenci owned by another uid' case is skipped in this run (the id-stub variant below runs as any uid)"
+  fi
+
+  # The same "not owned by the uid" refusal without root: the bootstrap takes the
+  # uid from `id -u` and tests the directory with `find -user <uid>`, so an `id`
+  # first in PATH that reports another uid makes the real, owner-only directory
+  # look foreign. That `id` stub is the only thing shadowed.
+  hh_setup "$LK_SHELL" lk-root-foreign-uid-stub
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  mkdir -p "$HH_STATE/cenci"
+  chmod 700 "$HH_STATE/cenci"
+  printf '#!/bin/sh\necho %s\n' "$(($(id -u) + 1))" >"$HH_STUBS/id"
+  chmod +x "$HH_STUBS/id"
+  lk_timed_boot "$LK_CAND"
+  lk_unusable_asserts "a <state>/cenci whose owner differs from \`id -u\` (id stub)"
+  hh_assert "$tag [AC11] a <state>/cenci whose owner differs from \`id -u\` (id stub): no lock directory is created inside it" \
+    test ! -e "$LK_LOCK"
+
+  for lk_mode in 777 770; do
+    hh_setup "$LK_SHELL" "lk-root-mode-$lk_mode"
+    lk_init
+    lk_link cur 2.30.4 "cenci 2.30.4"
+    lk_cand 2.65.0
+    mkdir -p "$HH_STATE/cenci"
+    chmod "$lk_mode" "$HH_STATE/cenci"
+    lk_timed_boot "$LK_CAND"
+    lk_unusable_asserts "a mode $lk_mode <state>/cenci"
+    hh_assert "$tag [AC11] a mode $lk_mode <state>/cenci: no lock directory is created inside it" \
+      test ! -e "$LK_LOCK"
+  done
+
+  lk_relhome_case lk-relhome-empty-xdg ""
+  lk_relhome_case lk-relhome-relative-xdg "relative/state"
+
+  # --- AC11: with no absolute XDG_STATE_HOME the root is $HOME/.local/state ---
+  # (lk-homestate-unset, which holds a live lock and waits out the 5 s bound,
+  # runs with the other wait-out cases above)
+  lk_homestate_case lk-homestate-empty empty mode770
+  lk_homestate_case lk-homestate-relative relative mode770
+
+  # --- Failed ln: the link stays, one line is logged, the lock is released ---
+  # A failing ln first in PATH fails whatever uid the suite runs as.
+  hh_setup "$LK_SHELL" lk-ln-fails
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  printf '#!/bin/sh\nexit 1\n' >"$HH_STUBS/ln"
+  chmod +x "$HH_STUBS/ln"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC1] a failed ln leaves the link unchanged and the bootstrap exits 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC1] a failed ln logs exactly one 'could not link cenci at <dest>' line and no 'linked cenci' line" \
+    test "$(lk_count "could not link cenci at $LK_DEST")" -eq 1 -a "$(lk_count "linked cenci at")" -eq 0
+  hh_assert "$tag [AC1] a failed ln still releases the link lock" \
+    test ! -e "$LK_LOCK"
+  hh_assert "$tag [AC1] the log-only failed-ln path writes no hook-health record" \
+    test ! -e "$HH_STORE"
+
+  # --- Accepted version grammar: MAJOR.MINOR.PATCH[-pre][+build], numeric ----
+  lk_unparse leading-v v2.65.0 edge
+  lk_unparse two-fields 2.65 edge
+  lk_unparse four-fields 2.65.0.1 edge
+
+  # --- Comparator edge rules --------------------------------------------------
+  lk_unparse core-leading-zero 2.065.0 edge
+  lk_unparse core-19-digits 2.65.1234567890123456789 edge
+  lk_unparse pre-leading-zero 2.65.0-rc.01 edge
+
+  lk_vs lk-core-18-digits 2.30.4 2.65.123456789012345678
+  hh_assert "$tag [edge] an 18-digit core field is accepted: it outranks 2.30.4, so the link is re-pointed" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  lk_vs lk-pre-alpha-vs-beta 2.65.0-beta 2.65.0-alpha
+  hh_assert "$tag [edge] 2.65.0-alpha does not replace a link to 2.65.0-beta (alphanumeric identifiers compare in ASCII order)" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+
+  lk_vs lk-pre-beta-vs-alpha 2.65.0-alpha 2.65.0-beta
+  hh_assert "$tag [edge] 2.65.0-beta replaces a link to 2.65.0-alpha (alphanumeric identifiers compare in ASCII order)" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+
+  # --- Unparseable log value: first line, prefix stripped, filtered, cut -----
+  hh_setup "$LK_SHELL" lk-log-sanitize-current
+  lk_init
+  lk_link cur "" "cenci $LK_NOISY"
+  lk_cand 2.65.0
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC7] a current --version line with odd characters keeps the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC7] the logged current value is the prefix-stripped line, odd characters dropped, cut to 64 characters" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current '$LK_NOISY_LOGGED', this plugin '2.65.0')")" -eq 1
+
+  hh_setup "$LK_SHELL" lk-log-sanitize-candidate
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0 "" "cenci $LK_NOISY"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a candidate --version line with odd characters keeps the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [edge] the logged candidate value is the prefix-stripped line, odd characters dropped, cut to 64 characters" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current '2.30.4', this plugin '$LK_NOISY_LOGGED')")" -eq 1
+
+  hh_setup "$LK_SHELL" lk-log-unknown
+  lk_init
+  LK_CUR="$HH_HOME/.local/silent/cenci"
+  mkdir -p "${LK_CUR%/*}"
+  printf '#!/bin/sh\nexit 0\n' >"$LK_CUR"
+  chmod +x "$LK_CUR"
+  ln -s "$LK_CUR" "$LK_DEST"
+  lk_cand 2.65.0
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC7] a current binary whose --version prints nothing keeps the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC7] a --version that prints nothing is logged as 'unknown'" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current 'unknown', this plugin '2.65.0')")" -eq 1
+
+  hh_setup "$LK_SHELL" lk-log-multiline-current
+  lk_init
+  lk_link cur "" "$LK_MULTI"
+  lk_cand 2.65.0
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC7] a multi-line current --version output keeps the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC7] the logged current value is built from the first --version line only" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current '$LK_MULTI_LOGGED', this plugin '2.65.0')")" -eq 1
+  hh_assert "$tag [AC7] text from the second and third --version lines is absent from the log" \
+    test "$(lk_count "LEAKTWO")" -eq 0 -a "$(lk_count "LEAKTHREE")" -eq 0
+
+  hh_setup "$LK_SHELL" lk-log-multiline-candidate
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0 "" "$LK_MULTI"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [edge] a multi-line candidate --version output keeps the link, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [edge] the logged candidate value is built from the first --version line only" \
+    test "$(lk_count "kept cenci at $LK_DEST: unparseable version (current '2.30.4', this plugin '$LK_MULTI_LOGGED')")" -eq 1
+  hh_assert "$tag [edge] text from the second and third --version lines is absent from the log" \
+    test "$(lk_count "LEAKTWO")" -eq 0 -a "$(lk_count "LEAKTHREE")" -eq 0
 done
 
 # --- Client-specific cases ---------------------------------------------------
