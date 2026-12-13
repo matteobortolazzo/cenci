@@ -66,6 +66,7 @@ const (
 )
 
 // The five record states. The set is closed: decoding refuses anything else.
+// supStale (below) is not one of them.
 const (
 	// supRequested: the arming parent wrote its intent; no child owns the PR yet.
 	supRequested = "requested"
@@ -78,6 +79,18 @@ const (
 	supRefused = "refused"
 	// supStopped: the supervision ended (stop or a terminal PR); terminal.
 	supStopped = "stopped"
+)
+
+// supStale is the state status reports for a requested, pending or confirmed record
+// whose process is gone or whose arming grace has expired. It is reported only:
+// never stored and never decoded, so validSupervision still refuses it.
+const supStale = "stale"
+
+// The fixed, path-free reasons status gives a stale record, one per stored state.
+const (
+	staleConfirmedReason = "owner no longer running"
+	staleRequestedReason = "requester gone or arming grace expired"
+	stalePendingReason   = "child no longer running"
 )
 
 // armVerdict is request's classification of the existing record.
@@ -183,6 +196,23 @@ func inFlight(rec supervisionRecord) bool {
 		return !capacity.ProcessGone(supervisionProbe, rec.Child.PID, rec.Child.Start)
 	}
 	return false
+}
+
+// reportedSupervision is the state and reason status reports for rec, applying the
+// liveness rules Arm uses: a confirmed record that is not a live owner, and a
+// requested or pending one that is not in flight, read supStale with a fixed
+// reason and stale true. Every other record, refused, stopped included, is
+// reported as stored and is never probed. It reads the record and writes nothing.
+func reportedSupervision(rec supervisionRecord) (state, reason string, stale bool) {
+	switch {
+	case rec.State == supConfirmed && !liveOwner(rec):
+		return supStale, staleConfirmedReason, true
+	case rec.State == supRequested && !inFlight(rec):
+		return supStale, staleRequestedReason, true
+	case rec.State == supPending && !inFlight(rec):
+		return supStale, stalePendingReason, true
+	}
+	return rec.State, rec.Reason, false
 }
 
 // request classifies the key's record under the store lock. With no record, or a

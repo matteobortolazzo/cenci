@@ -2933,7 +2933,9 @@ func StatusWith(pr, explicit string, jsonOnly bool) error {
 // supervisorLive's broader rule (which also counts needs-input and arming as
 // live) would misreport an old PID-0 needs-input state as running (#1390 P24).
 // A live CI-paused supervisor keeps its verified pid, so it reports true; an
-// old PID-0 paused state reports false until it is armed again (#1456).
+// old PID-0 paused state reports false until it is armed again (#1456). Its
+// Supervision key reports a record that fails Arm's liveness rules as "stale"
+// (#1798); StatusRepo only reads, so the stored record is never touched.
 func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 	cleanPR := strings.TrimPrefix(pr, "#")
 	n, err := strconv.Atoi(cleanPR)
@@ -2945,24 +2947,32 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 		return ipc.BabysitStatus{}, err
 	}
 	// #1739: the supervision record, read lock-free; an unreadable one is reported
-	// as such (path-free) beside the state rather than failing the status.
+	// as such (path-free) beside the state rather than failing the status. #1798:
+	// a requested, pending or confirmed record that fails Arm's liveness rules is
+	// reported "stale" (computed once here, never written back).
 	rec, hasRec, recErr := openSupervision(dir).read(repo, cleanPR)
-	var supervision *ipc.BabysitSupervision
+	var (
+		supervision *ipc.BabysitSupervision
+		stale       bool
+	)
 	switch {
 	case recErr != nil:
 		supervision = &ipc.BabysitSupervision{State: "unreadable", Reason: recErr.Error()}
 	case hasRec:
-		supervision = &ipc.BabysitSupervision{State: rec.State, Generation: rec.Generation, Reason: rec.Reason}
+		var state, reason string
+		state, reason, stale = reportedSupervision(rec)
+		supervision = &ipc.BabysitSupervision{State: state, Generation: rec.Generation, Reason: reason}
 	}
 	s, err := readStateStrict(statePath(dir, repo, cleanPR))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			// An arm that is requested, pending or refused has no state file to
-			// show: report it from the record. Confirmed or stopped without a state
-			// file is still no supervisor.
+			// show: report it from the record, as "arming" while it is live and as
+			// "stopped" when it was refused or went stale. Confirmed or stopped
+			// without a state file is still no supervisor, stale or not.
 			if hasRec && (rec.State == supRequested || rec.State == supPending || rec.State == supRefused) {
 				status := "arming"
-				if rec.State == supRefused {
+				if rec.State == supRefused || stale {
 					status = "stopped"
 				}
 				return ipc.BabysitStatus{
