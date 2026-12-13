@@ -21,9 +21,13 @@
 
 set -u
 
-# Codex sets PLUGIN_ROOT for native plugins. Keep the legacy variable as a
-# compatibility fallback, then resolve one level above codex/ for manual runs.
-ROOT="${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-$(dirname "$0")/..}}"
+# Bootstrap provisions the binary independently of the routine publisher.
+# Resolve helpers exactly as notify.sh does, including manual invocations.
+case "$0" in
+*/*) _codex_dir=${0%/*}; _codex_dir=${_codex_dir:-/} ;;
+*) _codex_dir=. ;;
+esac
+ROOT="${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-$_codex_dir/..}}"
 PLUGIN_MANIFEST_REL=".codex-plugin/plugin.json"
 PATH_AUDIENCE="Codex hooks can find it"
 
@@ -31,9 +35,9 @@ PATH_AUDIENCE="Codex hooks can find it"
 # it must never fall back to writing into the trusted plugin directory.
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/codex-bin-dir.sh
-. "$(dirname "$0")/../lib/codex-bin-dir.sh"
+. "$_codex_dir/../lib/codex-bin-dir.sh"
 BIN_DIR=$(cenci_codex_bin_dir "$ROOT") || BIN_DIR=""
 
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/bootstrap-common.sh
-. "$(dirname "$0")/../lib/bootstrap-common.sh"
+. "$_codex_dir/../lib/bootstrap-common.sh"
