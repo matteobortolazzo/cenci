@@ -3637,9 +3637,9 @@ line with the fixed keys `repo`, `pr` (a string), `status`, `holdReason`, `holdD
 `nextCheckAt` and `probeIntervalSeconds`, all always present, and `[]` when nothing is armed. It
 makes no `gh` call and writes nothing. It is **host-only**, like `reset`: inside a sandbox it exits 1
 with one line saying so, and there is no daemon relay. A missing or empty directory prints
-`No armed babysit supervisors.` and exits 0. An unreadable or malformed state file is listed with
-status `state unreadable` (the PR from the file name, else `?`), the other rows still print, and the
-command exits 1; a usage error (an unknown flag or an extra argument) exits 2. See [Listing
+`No armed babysit supervisors.` and exits 0. An unreadable, malformed or empty (`{}` or `null`) state
+file is listed with status `state unreadable` (the PR from the file name, else `?`), the other rows
+still print, and the command exits 1; a usage error (an unknown flag or an extra argument) exits 2. See [Listing
 supervisors and hold
 reasons](docs/babysit.md#listing-supervisors-and-hold-reasons-1713) for each status and hold reason.
 

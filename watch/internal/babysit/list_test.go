@@ -304,6 +304,72 @@ func TestList_NoHoldIsEmptyNotNotRecorded(t *testing.T) {
 	}
 }
 
+// A state recorded `arming` inside the grace window with no pid and no support flag
+// still lists as `arming` (the arming parent never attests to its child), with no
+// hold to show rather than `not recorded`.
+func TestList_AnArmingStateInsideTheGraceListsArmingWithNoHold(t *testing.T) {
+	stubLivePID(t)
+	stubProcessGone(t, false)
+	dir := t.TempDir()
+	writeLiveState(t, dir, listFixture("acme/widgets", "8", func(s *State) {
+		s.Status, s.PID, s.WaitReasonSupport, s.UpdatedAt = "arming", 0, false, time.Now().UTC()
+	}))
+
+	rows, unreadable, err := List(dir)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(unreadable) != 0 || len(rows) != 1 {
+		t.Fatalf("rows = %+v, unreadable = %v, want one readable row", rows, unreadable)
+	}
+	if rows[0].Status != listStatusArming {
+		t.Errorf("Status = %q, want %q", rows[0].Status, listStatusArming)
+	}
+	if rows[0].HoldReason != "" {
+		t.Errorf("HoldReason = %q, want none for an arming state", rows[0].HoldReason)
+	}
+}
+
+// A state recorded `arming` is never an old one, whatever its liveness verdict: the
+// arming parent never attests to its child, so a supervisor that died before taking
+// its lock leaves a `not running` row with no hold, not `not recorded`.
+func TestList_ARecordedArmingStateNeverShowsNotRecorded(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*State)
+		goneProbe bool
+	}{
+		{"past the grace window with no pid", func(s *State) {
+			s.Status, s.PID, s.WaitReasonSupport = "arming", 0, false
+			s.UpdatedAt = time.Now().UTC().Add(-ArmingLivenessGrace - time.Minute)
+		}, false},
+		{"a recorded pid that is gone", func(s *State) {
+			s.Status, s.PID, s.WaitReasonSupport = "arming", liveTestPID+1, false
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLivePID(t)
+			stubProcessGone(t, tc.goneProbe)
+			dir := t.TempDir()
+			writeLiveState(t, dir, listFixture("acme/widgets", "9", tc.mutate))
+
+			rows, unreadable, err := List(dir)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(unreadable) != 0 || len(rows) != 1 {
+				t.Fatalf("rows = %+v, unreadable = %v, want one readable row", rows, unreadable)
+			}
+			if rows[0].Status != ListStatusNotRunning {
+				t.Errorf("Status = %q, want %q", rows[0].Status, ListStatusNotRunning)
+			}
+			if rows[0].HoldReason != "" {
+				t.Errorf("HoldReason = %q, want none for a state recorded arming", rows[0].HoldReason)
+			}
+		})
+	}
+}
+
 func TestList_RowsAreSortedByRepoThenPRNumber(t *testing.T) {
 	stubLivePID(t)
 	stubProcessGone(t, false)
@@ -540,6 +606,92 @@ func TestList_AnUnreadableOrMalformedFileIsARowAndTheOthersStillList(t *testing.
 	}
 	if prs["?"] == "" {
 		t.Errorf("no `state unreadable` row with PR `?` for a file name carrying no number: %v", prs)
+	}
+}
+
+// A file whose top-level JSON value is an object with no keys, or null, carries no
+// state at all: it is `state unreadable` like any other file List cannot use, not a
+// harmless `not running` row built from a zero state.
+func TestList_ABlankStateFileIsUnreadableAndTheOthersStillList(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		fileName string
+		content  string
+		wantPR   string
+	}{
+		{"an empty object", "0123456789ab-42.json", "{}", "42"},
+		{"null", "0123456789ab-43.json", "null", "43"},
+		{"an empty object with whitespace and a newline inside", "0123456789ab-44.json", "{ \n }", "44"},
+		{"a zero-byte file", "0123456789ab-45.json", "", "45"},
+		{"an empty object in a file name carrying no PR number", "garbage.json", "{}", "?"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLivePID(t)
+			stubProcessGone(t, false)
+			dir := t.TempDir()
+			writeLiveState(t, dir, listFixture("acme/widgets", "7", nil))
+			blank := filepath.Join(dir, tc.fileName)
+			if err := os.WriteFile(blank, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			rows, unreadable, err := List(dir)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if len(unreadable) != 1 || unreadable[0] != blank {
+				t.Errorf("unreadable = %v, want only %s", unreadable, blank)
+			}
+			if len(rows) != 2 {
+				t.Fatalf("rows = %+v, want 2 (the live PR 7 and the blank file)", rows)
+			}
+			var live, blanked *ListRow
+			for i := range rows {
+				if rows[i].Status == ListStatusUnreadable {
+					blanked = &rows[i]
+				} else {
+					live = &rows[i]
+				}
+			}
+			if blanked == nil {
+				t.Fatalf("no `%s` row for %s: %+v", ListStatusUnreadable, tc.fileName, rows)
+			}
+			if blanked.PR != tc.wantPR {
+				t.Errorf("unreadable row PR = %q, want %q (from the file name)", blanked.PR, tc.wantPR)
+			}
+			if blanked.HoldReason != "" || blanked.NextCheckAt != "" {
+				t.Errorf("an unreadable row carries %+v", *blanked)
+			}
+			if live == nil || live.PR != "7" || live.Status != "running" {
+				t.Errorf("live row = %+v, want PR 7 running", live)
+			}
+		})
+	}
+}
+
+// The blank-file rule is the exact empty-object/null case: a minimal state that
+// names a repo and PR is an ordinary row, and it is not reported as unreadable.
+func TestList_AMinimalNonEmptyStateIsAnOrdinaryRow(t *testing.T) {
+	stubLivePID(t)
+	stubProcessGone(t, false)
+	dir := t.TempDir()
+	minimal := filepath.Join(dir, "0123456789ab-5.json")
+	if err := os.WriteFile(minimal, []byte(`{"repo":"acme/widgets","pr":"5"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, unreadable, err := List(dir)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(unreadable) != 0 {
+		t.Errorf("unreadable = %v, want none for a state that names a repo and PR", unreadable)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %+v, want 1", rows)
+	}
+	if r := rows[0]; r.Status != ListStatusNotRunning || r.Repo != "acme/widgets" || r.PR != "5" {
+		t.Errorf("row = %+v, want a `%s` row for acme/widgets #5", r, ListStatusNotRunning)
 	}
 }
 
