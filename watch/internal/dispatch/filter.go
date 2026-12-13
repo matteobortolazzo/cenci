@@ -184,6 +184,15 @@ func labelKey(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
 }
 
+// labelKeySet is the set of labelKey forms of labels.
+func labelKeySet(labels []string) map[string]bool {
+	set := make(map[string]bool, len(labels))
+	for _, l := range labels {
+		set[labelKey(l)] = true
+	}
+	return set
+}
+
 // boundFilterValue renders a rejected value for an error message: one line and
 // at most maxFilterErrValueBytes.
 func boundFilterValue(s string) string {
@@ -238,10 +247,7 @@ func filterSkip(filter RepoFilter, t Ticket) (string, bool) {
 		}
 	}
 
-	have := make(map[string]bool, len(t.Labels))
-	for _, l := range t.Labels {
-		have[labelKey(l)] = true
-	}
+	have := labelKeySet(t.Labels)
 	for _, want := range filter.LabelsAll {
 		if !have[labelKey(want)] {
 			return filterReason(fmt.Sprintf("filter: required label %q missing", want)), true
@@ -267,9 +273,54 @@ func filterSkip(filter RepoFilter, t Ticket) (string, bool) {
 	return "", false
 }
 
+// defaultHeldLabels (#1783) are the labels unattended dispatch holds on every
+// pickup path, in the fixed order that decides which one a skip reason names,
+// in the spelling the reason prints. Matching folds case (labelKey).
+var defaultHeldLabels = []string{"Manual", "Host", "Followup", "epic"}
+
+// releasedLabelKeys is the set of comparison keys a positive filter entry
+// (labelsAll or labelsAny) names: the only way to opt a repo back into a held
+// label. A labelsNone entry never releases one.
+func releasedLabelKeys(f RepoFilter) map[string]bool {
+	return labelKeySet(slices.Concat(f.LabelsAll, f.LabelsAny))
+}
+
+// defaultHoldSkip is the pure default label hold (#1783). It returns (reason,
+// true) when t carries one of defaultHeldLabels that filter's positive entries do
+// not release, naming the first such label in the fixed order and its default
+// spelling, never the issue's own: `default hold: label "<Label>"`. It runs right
+// after filterSkip, so a ticket the filter already excludes keeps its `filter:`
+// reason. The reason is one bounded line.
+func defaultHoldSkip(filter RepoFilter, t Ticket) (string, bool) {
+	released := releasedLabelKeys(filter)
+	have := labelKeySet(t.Labels)
+	for _, held := range defaultHeldLabels {
+		key := labelKey(held)
+		if have[key] && !released[key] {
+			return filterReason(fmt.Sprintf("default hold: label %q", held)), true
+		}
+	}
+	return "", false
+}
+
+// DefaultHolds returns the default-held labels still held for filter, in the
+// fixed order and default spelling, after positive-filter releases. It is never
+// nil (a marshaled result is `[]`, never `null`) and is a fresh slice the caller
+// may modify. `cenci dispatch status` renders it.
+func DefaultHolds(f RepoFilter) []string {
+	released := releasedLabelKeys(f)
+	held := make([]string, 0, len(defaultHeldLabels))
+	for _, label := range defaultHeldLabels {
+		if !released[labelKey(label)] {
+			held = append(held, label)
+		}
+	}
+	return held
+}
+
 // filterReason bounds a skip reason to one line of at most
-// maxProbeLogDetailBytes, keeping the "filter:" prefix (truncation cuts the
-// tail only).
+// maxProbeLogDetailBytes, keeping its prefix ("filter:" or "default hold:";
+// truncation cuts the tail only).
 func filterReason(reason string) string {
 	return truncateDetail(collapseLines(reason), maxProbeLogDetailBytes)
 }

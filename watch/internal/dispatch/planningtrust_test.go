@@ -816,6 +816,15 @@ func TestResolvePlanningTrust_ZeroCallsForNonCandidates(t *testing.T) {
 		{"machine-local filter excludes it", func(in *Inputs) {
 			in.Config.Repos = []RepoConfig{{Repo: "o/r", Filter: RepoFilter{Milestones: []int{9}}}}
 		}},
+		{"default hold: Manual", func(in *Inputs) { in.Tickets[0].Labels = []string{"Refined", "Manual"} }},
+		{"default hold: HOST", func(in *Inputs) { in.Tickets[0].Labels = []string{"Refined", "HOST"} }},
+		{"default hold: followup", func(in *Inputs) { in.Tickets[0].Labels = []string{"Refined", "followup"} }},
+		{"default hold: epic", func(in *Inputs) { in.Tickets[0].Labels = []string{"Refined", "epic"} }},
+		{"default hold: parent with only closed sub-issues", func(in *Inputs) { in.Tickets[0].SubIssueTotal = 3 }},
+		{"default hold on a stale re-plan", func(in *Inputs) {
+			in.Tickets[0].Labels = []string{"Planned", "Manual"}
+			in.Plans = []Plan{{Repo: "o/r", TicketID: 42, Status: "planned", CommitsBehind: 10}}
+		}},
 		{"fresh Planned plan (ordinary dispatch)", func(in *Inputs) {
 			in.Tickets[0].Labels = []string{"Planned"}
 			in.Plans = []Plan{{Repo: "o/r", TicketID: 42, Status: "planned", CommitsBehind: 0}}
@@ -843,6 +852,74 @@ func TestResolvePlanningTrust_ZeroCallsForNonCandidates(t *testing.T) {
 				t.Errorf("o/r#42 got a trust entry %+v, want none for a non-candidate", got["o/r#42"])
 			}
 		})
+	}
+}
+
+// TestPlanningTrustCandidate_DefaultHold (#1783, P5): a held-label or
+// all-closed-parent ticket is never a planning trust candidate, while a
+// positive filter entry releasing the label makes it one again.
+func TestPlanningTrustCandidate_DefaultHold(t *testing.T) {
+	candidate := func(in Inputs) bool {
+		tk := in.Tickets[0]
+		return planningTrustCandidate(tk, in, nil, buildFilterByRepo(in.Config.Repos)[tk.Repo])
+	}
+	if !candidate(trustInputs(trustCandidate(42))) {
+		t.Fatal("fixture: an ordinary Refined ticket must be a candidate")
+	}
+
+	for _, label := range []string{"Manual", "Host", "Followup", "epic", "MANUAL"} {
+		t.Run("held "+label, func(t *testing.T) {
+			tk := trustCandidate(42)
+			tk.Labels = []string{"Refined", label}
+			if candidate(trustInputs(tk)) {
+				t.Errorf("a %s ticket is a trust candidate, want none (held tickets take no probe)", label)
+			}
+		})
+	}
+	t.Run("only closed sub-issues", func(t *testing.T) {
+		tk := trustCandidate(42)
+		tk.SubIssueTotal = 2
+		if candidate(trustInputs(tk)) {
+			t.Error("an all-closed parent is a trust candidate, want none")
+		}
+	})
+	t.Run("a positive filter entry releases the label", func(t *testing.T) {
+		tk := trustCandidate(42)
+		tk.Labels = []string{"Refined", "Manual"}
+		in := trustInputs(tk)
+		in.Config.Repos = []RepoConfig{{Repo: "o/r", Filter: RepoFilter{LabelsAny: []string{"manual"}}}}
+		if !candidate(in) {
+			t.Error("a released Manual ticket is not a trust candidate, want one")
+		}
+	})
+	t.Run("an unreleased held label still holds under another release", func(t *testing.T) {
+		tk := trustCandidate(42)
+		tk.Labels = []string{"Refined", "Manual", "Host"}
+		in := trustInputs(tk)
+		in.Config.Repos = []RepoConfig{{Repo: "o/r", Filter: RepoFilter{LabelsAny: []string{"Manual"}}}}
+		if candidate(in) {
+			t.Error("a ticket still holding Host is a trust candidate, want none")
+		}
+	})
+}
+
+// TestResolvePlanningTrust_ReleasedLabelIsProbed: a ticket whose held label a
+// positive filter releases is probed like any planning candidate.
+func TestResolvePlanningTrust_ReleasedLabelIsProbed(t *testing.T) {
+	f := installTrustFakeGH(t)
+	f.setComments(t, "o/r", 42, `[]`)
+	f.setPermission(t, "octocat", "admin")
+	tk := trustCandidate(42)
+	tk.Labels = []string{"Refined", "Manual"}
+	in := trustInputs(tk)
+	in.Config.Repos = []RepoConfig{{Repo: "o/r", Filter: RepoFilter{LabelsAll: []string{"Manual"}}}}
+
+	got := resolvePlanningTrust(in, &bytes.Buffer{})
+	if want := (PlanningTrustProbe{Class: PlanningTrustTrusted}); got["o/r#42"] != want {
+		t.Errorf("o/r#42 = %+v, want %+v", got["o/r#42"], want)
+	}
+	if countCalls(f.calls(t), "issues/42/comments") != 1 {
+		t.Errorf("calls = %q, want one comment-thread read", f.calls(t))
 	}
 }
 

@@ -1360,7 +1360,7 @@ cenci dispatch status   [--dir <path>] [--config <path>] [--json]
 |------|-------|----------|
 | `enroll` | `--dir` (default cwd), `--config`, `--session` | Detects `owner/name` and the absolute dir from `--dir`'s git `origin` remote, then adds/updates the `repos` entry. Idempotent: a second run prints `Already enrolled owner/name (dir)` instead of duplicating the entry. `--session <name>` is optional and sets `repos[].session` — the tmux session that repo's dispatches target (see [Configuration](#configuration)). Omitting it preserves any existing session unchanged (this is how lazyboards' `d`-panel toggle, which never passes `--session`, avoids blanking an already-configured repo). An empty or whitespace-only `--session` is a usage error (exit `2`) rather than a silent clear — there is no un-set verb; unenrolling is how a repo leaves dispatch. Whenever the resulting entry's session is empty — on a fresh enrollment or a no-flag re-enrollment of an already session-less repo — the result line names the consequence and the fix: `Enrolled owner/name (dir); no tmux session set -- dispatch will skip this repo until you run: cenci dispatch enroll --session <name> (config: /abs/path)`. When the resulting entry has a session, the line instead ends `→ session <name>`. |
 | `unenroll` | `--dir`, `--config`, `--repo owner/name` | Removes the `repos` entry. Idempotent: unenrolling a repo that isn't enrolled exits `0` with `Not enrolled: owner/name`. `--repo` unenrolls by name without touching git — use it when the repo's directory has moved or been deleted. `--repo` and an explicitly-passed `--dir` are mutually exclusive (exit `2`) since only one can identify the target. |
-| `status` | `--dir`, `--config`, `--json` | Prints the current enrollment state without mutating anything. `--json` emits a single pinned line: `{"repo":"owner/name","dir":"/abs/path","enrolled":true,"session":"a-work","loop":{...}}`; when not enrolled, `dir` is still the **detected** absolute dir (not empty) and `session` is empty, even if the config file doesn't exist yet. Human output likewise names the session: `Enrolled owner/name (dir) → session a-work`, or `Enrolled owner/name (dir); no tmux session set` when unset. It then prints `Memory headroom: <N>%`, then `dailyQuota: off` or `dailyQuota: N per local day (used X)` (the unreadable variant is `dailyQuota: N per local day (daily quota state unreadable: <reason>)`), the repo's effective [machine-local filters](#machine-local-filters) and `Config: <path>`, the config file actually loaded. The filter lines are `Filters: unrestricted`, or one `Filters: <dimension> <values>` line per configured dimension in the order `milestones`, `labelsAll`, `labelsAny`, `labelsNone` (labels quoted, e.g. `Filters: labelsAny ["bug" "enhancement"]`). `--json` adds `"configPath":"/abs/config.json"` and `"filters":{"restricted":true,"milestones":[3],"labelsAll":[],"labelsAny":[],"labelsNone":[]}` — the four lists are always arrays, never `null`, and a repo with no filters, or that is not enrolled, reports `restricted:false` with empty arrays. Duplicates are already collapsed. Filters are read from the selected user config only; an invalid `filters` block makes `status` exit `1`. |
+| `status` | `--dir`, `--config`, `--json` | Prints the current enrollment state without mutating anything. `--json` emits a single pinned line: `{"repo":"owner/name","dir":"/abs/path","enrolled":true,"session":"a-work","loop":{...}}`; when not enrolled, `dir` is still the **detected** absolute dir (not empty) and `session` is empty, even if the config file doesn't exist yet. Human output likewise names the session: `Enrolled owner/name (dir) → session a-work`, or `Enrolled owner/name (dir); no tmux session set` when unset. It then prints `Memory headroom: <N>%`, then `dailyQuota: off` or `dailyQuota: N per local day (used X)` (the unreadable variant is `dailyQuota: N per local day (daily quota state unreadable: <reason>)`), the repo's effective [machine-local filters](#machine-local-filters), a `Default holds:` line and `Config: <path>`, the config file actually loaded. The `Default holds:` line names the [default-held labels](#machine-local-filters) still held for the repo after positive-filter releases, plus the fixed parent rule: `Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with sub-issues`, or `Default holds: parents with sub-issues` when every label is released. The filter lines are `Filters: unrestricted`, or one `Filters: <dimension> <values>` line per configured dimension in the order `milestones`, `labelsAll`, `labelsAny`, `labelsNone` (labels quoted, e.g. `Filters: labelsAny ["bug" "enhancement"]`). `--json` adds `"configPath":"/abs/config.json"` and `"filters":{"restricted":true,"milestones":[3],"labelsAll":[],"labelsAny":[],"labelsNone":[],"defaultHolds":["Manual","Host","Followup","epic"]}` — the five lists are always arrays, never `null`, and a repo with no filters, or that is not enrolled, reports `restricted:false` with empty arrays. `filters.defaultHolds` is the held label names only (default spelling, in the order `Manual`, `Host`, `Followup`, `epic`); the parent rule appears only in the human line. Duplicates are already collapsed. Filters are read from the selected user config only; an invalid `filters` block makes `status` exit `1`. |
 
 Exit codes are consistent across all three verbs: `0` when the verb ran successfully
 (enrolled/not-enrolled is a result, not a failure), `1` on a detection/IO error
@@ -1757,6 +1757,38 @@ re-plan, answered `Input Needed`). `--dry-run` prints exactly the decisions a re
 records. Excluded tickets claim no `Working` label, post no attempt comment, open no
 window and use no concurrency or quota.
 
+**Default holds (#1783).** Every enrolled repo, with or without a `filters` block, also
+holds work that is a human's, another machine's or a finished parent's. No config key
+turns this on or off:
+
+- A ticket carrying `Manual`, `Host`, `Followup` or `epic` (any letter case) is skipped on
+  every unattended pickup path (Refined planning, stale re-plan, `Planned` dispatch and an
+  answered `Input Needed` resume) with `default hold: label "<Label>"`. The reason names
+  the first held label in the order `Manual`, `Host`, `Followup`, `epic`, in that default
+  spelling, never the issue's own.
+- A parent whose native sub-issues are all closed is skipped with
+  `default hold: parent with only closed sub-issues`. A parent with an open sub-issue keeps
+  `parent with open sub-issues`. Neither parent hold can be released.
+- **Releasing a label.** A positive `labelsAll` or `labelsAny` entry naming a held label
+  (case-insensitive) releases that label for this repo and the ticket continues to the
+  remaining gates; the other three labels stay held. A `labelsNone` entry never releases
+  one.
+- **Removing the label** clears the hold on the next pass; who removed it is not checked.
+- The hold is evaluated right after the machine-local filter ([rule 1.8](#pickup-rules-and-gates)),
+  so a ticket a `filter:` reason already excludes keeps that reason. A held ticket claims
+  no `Working` label, takes no capacity, quota or window and gets no comment, and a held
+  `Input Needed` ticket keeps its label. A held ticket is not a planning trust
+  candidate, so it never takes a trust probe.
+- Attended `cenci run implement` and `/cenci:implement` runs, babysit and the reconciler
+  are not affected, and a `Working` ticket that gains one of these labels keeps running.
+- **Seeing it.** `cenci dispatch --dry-run --once` prints each hold as
+  `<owner/repo>#<n> skip: default hold: …`, and `cenci dispatch status` prints a
+  `Default holds:` line and `filters.defaultHolds` (see
+  [Enrollment](#enrollment-cenci-dispatch-enrollunenrollstatus)).
+- **Older binaries.** A binary whose dry run prints no `default hold:` reason has no
+  built-in hold. Get the same effect with `"filters": { "labelsNone": ["Manual", "Host", "Followup", "epic"] }`
+  and keep any stricter limits.
+
 **What filters do not touch.**
 
 - Filters decide launch eligibility only. Collection stays unfiltered, so an excluded
@@ -1799,6 +1831,12 @@ failing gate is the logged skip reason):
    machine's user config (see [Machine-local filters](#machine-local-filters)); a
    failing ticket is skipped with a `filter:` reason on every pickup path, before the
    `Planned`/`Refined`/`Input Needed` checks below. No filters means no restriction;
+1.8. **default hold** (#1783) — the ticket carries none of `Manual`, `Host`, `Followup`
+   or `epic` (any letter case), else `default hold: label "<Label>"` naming the first one
+   in that order, on every pickup path. A positive `labelsAll`/`labelsAny` entry naming a
+   label releases it; `labelsNone` does not. It runs right after gate 1.75, so an
+   existing `filter:` reason wins, and before every later gate (see [Machine-local
+   filters](#machine-local-filters));
 2. carries `Planned`, **or** carries `Refined` (and not yet `Planned`) in a
    lean-planning repo with `dispatch.planRefined: true` — a *planning pickup* (see
    [Planning pickup and autonomous re-plan](#planning-pickup-and-autonomous-re-plan)
@@ -1812,10 +1850,12 @@ failing gate is the logged skip reason):
 3. a matching plan for the ticket exists with `status: planned` (or, on the resume
    path, `status: awaiting-input`) — **skipped for a planning pickup**, which by
    definition has no plan file matched yet;
-3.5. **parent gate** (#1616) — the ticket has no open native GitHub sub-issue, else
-   `parent with open sub-issues` on every pickup path (planning pickup, re-plan,
-   `Planned` launch, `Input Needed` resume); a ticket with no sub-issues, or only
-   closed ones, is unaffected. It runs after gates 2–3, so a non-candidate parent keeps
+3.5. **parent gate** (#1616, #1783) — the ticket has no open native GitHub sub-issue,
+   else `parent with open sub-issues` on every pickup path (planning pickup, re-plan,
+   `Planned` launch, `Input Needed` resume), and is not a parent whose sub-issues are all
+   closed, else `default hold: parent with only closed sub-issues` (a finished parent
+   that ships no PR of its own; no filter releases it); a ticket with no sub-issues is
+   unaffected. It runs after gates 2–3, so a non-candidate parent keeps
    its usual reason, and before the resume answer probe, the re-plan trust gate and every
    slot gate, so a parent never takes a trust probe or a concurrency slot. The count
    rides the collector's single `gh issue list` call (the `subIssuesSummary` field, gh
@@ -1942,7 +1982,9 @@ failing gate is the logged skip reason):
     budgets](#usage-budgets) — when `agentLimits` is set this is computed from local
     token usage estimates, otherwise from the static `agentBudgetFloors`); when no
     agent does, the skip reason is `estimated token budget exhausted`;
-15. **admission** — the launch reserves a slot in the shared admission ledger (see
+15. **admission** — in a real pass, each dispatching decision is first re-read (see
+    [Pre-launch re-read](#shared-worker-limit-and-the-admission-ledger) below), then the
+    launch reserves a slot in the shared admission ledger (see
     [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) below) just
     before it spawns, else one of `worker already reserved`, `branch writer active`,
     `repo concurrency cap reached`, `concurrency cap reached`, or a fail-closed
@@ -2027,6 +2069,28 @@ fan-out, not by this cap.
   and a babysit repair is deferred with the same reason when a dispatch worker holds the
   PR's branch. A pickup with no recorded branch skips this check; ticket exclusivity
   (`worker already reserved`) still applies.
+- **Pre-launch re-read (#1783).** `Decide` works from what the pass collected, which can be
+  a minute old when a launch is next in line. In a real pass, after `Decide` and before
+  capacity admission, any label edit and the spawn, dispatch re-reads each dispatching
+  decision's issue (labels, assignees, state) and, for a decision with a plan, the plan
+  file's fingerprint. Only decisions admission would consider are read (a session-eligible
+  repo's dispatching decisions). A decision that no longer qualifies becomes one skip line
+  and takes no slot, quota record, label edit or window. It fails closed: an unreadable,
+  truncated, timed-out or unrecognized read skips the ticket for this pass and the next
+  pass reads it again. The checks run in this order and the first failing one names the
+  skip:
+
+  | Reason | Meaning |
+  |--------|---------|
+  | `pre-launch: issue re-read failed` | The re-read failed, timed out, was truncated or returned an unrecognized state |
+  | `pre-launch: issue closed` | The issue is no longer open |
+  | `pre-launch: default hold: label "<Label>"` | A held label (see [Machine-local filters](#machine-local-filters)) is now on the issue and the repo's positive filters do not release it |
+  | `pre-launch: assignees changed` | The assignees are no longer exactly the current user |
+  | `pre-launch: plan re-read failed` | The plan file's fingerprint could not be proven |
+  | `pre-launch: plan changed` | The plan file's fingerprint differs from the one `Decide` approved |
+
+  A dry run does no re-read and prints only what `Decide` decided. The read is never
+  cached or shared with another read in the same pass.
 - **Release.** A launch that failed before any window existed is released at once. A launch
   that succeeded, or exited `3` (window spawned, setup failed), holds its slot until a
   complete tmux inventory shows no such window (a dead launcher process is also required

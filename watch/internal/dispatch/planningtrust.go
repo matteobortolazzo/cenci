@@ -40,9 +40,11 @@ type planningTrustBudget struct {
 // planRefined on, the repo resolved RepoAutonomyLean (after the attended
 // narrowing), the only assignee is CurrentUser (case-insensitive), not
 // Working/Blocked, and not already held by the main-sync, plan-inventory,
-// machine-local filter or plan-probe gates. Then either a fresh pickup (no
-// matched plan, Refined, not Planned) or a stale re-plan (Planned, plan status
-// `planned`, CommitsBehind over the tolerance, staleness known).
+// machine-local filter, default label hold (#1783: a held label no positive
+// filter entry releases), parent (open, all-closed or unreadable sub-issues) or
+// plan-probe gates. Then either a fresh pickup (no matched plan, Refined, not
+// Planned) or a stale re-plan (Planned, plan status `planned`, CommitsBehind
+// over the tolerance, staleness known).
 func planningTrustCandidate(t Ticket, in Inputs, plan *Plan, filter RepoFilter) bool {
 	if hasLabel(t.Labels, labelInputNeeded) || !in.Config.PlanRefined {
 		return false
@@ -65,7 +67,12 @@ func planningTrustCandidate(t Ticket, in Inputs, plan *Plan, filter RepoFilter) 
 	if _, gated := filterSkip(filter, t); gated {
 		return false
 	}
-	// A parent (#1616) is skipped by decideTicket's parent gate before any
+	// A default-held ticket (#1783) is skipped by decideTicket's rule 0.8 on every
+	// pickup path, so it never earns a trust probe either.
+	if _, gated := defaultHoldSkip(filter, t); gated {
+		return false
+	}
+	// A parent (#1616, #1783) is skipped by decideTicket's parent gate before any
 	// pickup can launch, so it never earns a trust probe.
 	if _, gated := parentGateSkip(t); gated {
 		return false

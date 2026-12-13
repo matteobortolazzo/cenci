@@ -151,9 +151,12 @@ the full set of current PR checks and review gates.
 On an enrolled host, review the [machine-local filters](../watch/README.md#machine-local-filters).
 A runner still restricted to the archived milestone 19 will miss current work.
 For a runner dedicated to delivery, select milestones 22 and 23 and review the
-dry-run before activation. Until [#1742] provides default protection, include
-`Manual`, `Host`, `Followup` and `epic` in `filters.labelsNone`. Preserve stricter
-limits. The `priority: now` label indicates suggested starting points only.
+dry-run before activation. The [#1742] default hold is built in: unattended
+dispatch skips `Manual`, `Host`, `Followup` and `epic` tickets and parents whose
+sub-issues are all closed, and the dry-run prints each as `default hold:`. Only a binary
+whose dry-run prints no `default hold:` reason needs `Manual`, `Host`, `Followup` and
+`epic` in `filters.labelsNone`. Preserve stricter limits. The `priority: now` label
+indicates suggested starting points only.
 
 The roadmap changes no host configuration, assignments, plan approvals,
 permissions or running sessions. [#1674] records the installed Claude rollout,

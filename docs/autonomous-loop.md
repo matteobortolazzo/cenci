@@ -775,6 +775,48 @@ matching ticket beyond that window is not found.
 Schema, combination rules, validation, the milestone-listing command and the skip reasons:
 [cenci-watch README — Machine-local filters](../watch/README.md#machine-local-filters).
 
+### Default holds
+
+Whatever a repo's filters say, unattended dispatch holds work that belongs to a human, to
+another machine or to a finished parent. There is no config key for it:
+
+- A ticket labelled `Manual`, `Host`, `Followup` or `epic` (any letter case) is skipped on
+  every unattended pickup path — Refined planning, stale re-plan, `Planned` dispatch and an
+  answered `Input Needed` resume — with `default hold: label "<Label>"`. The reason names
+  the first held label in that order, in its default spelling.
+- A native parent whose sub-issues are all closed is skipped with
+  `default hold: parent with only closed sub-issues`. A parent with an open sub-issue keeps
+  `parent with open sub-issues`. Neither parent hold can be released.
+- A positive `labelsAll` or `labelsAny` entry that names a held label releases that label
+  for the repo; a `labelsNone` entry does not. Removing the label from a ticket clears its
+  hold on the next pass.
+- A `filter:` reason wins when both apply, because the hold is evaluated right after the
+  filter. A held ticket claims no `Working` label, takes no capacity or quota, and gets no
+  comment or window. A held `Input Needed` ticket keeps its label.
+- Attended `cenci run implement` and `/cenci:implement` runs are not affected, and a
+  `Working` ticket that gains one of these labels keeps running.
+
+Preview the effect with `cenci dispatch --dry-run --once`, which prints
+`<owner/repo>#<n> skip: default hold: …` for each held ticket, and with
+`cenci dispatch status`, whose `Default holds:` line names the labels still held after
+releases (`filters.defaultHolds` in `--json`).
+
+A binary whose dry run prints no `default hold:` reason has no built-in hold. Get the same
+effect with `filters.labelsNone`:
+
+```json
+"filters": { "labelsNone": ["Manual", "Host", "Followup", "epic"] }
+```
+
+**Pre-launch re-read.** In a real pass, after `Decide` and before capacity admission, label
+edits and the spawn, dispatch re-reads each dispatching ticket's labels, assignees and state,
+and the plan file's fingerprint when the decision has a plan. A ticket that gained a held label,
+is no longer assigned solely to the current user, was closed, or whose plan changed since the
+pass collected it is skipped for that pass and nothing is claimed. Only those four things are
+re-checked; the repo filter and the other pickup labels are not re-run. The check fails closed: a
+read that fails or times out skips the ticket too, and the next pass tries again. A dry run
+does no re-read.
+
 ## What still stops the machine
 
 These are not configurable away, and they're the reason the loop is safe to leave
@@ -994,7 +1036,15 @@ follow the reason after `; `; it never changes the outcome.
 | `skip: plan changed since approval` | The plan file changed after you approved it; approve it again |
 | `skip: plan authorization unrecorded (legacy plan; run cenci dispatch approve)` | No authorization was recorded for a plan that has not started executing |
 | `skip: plan authorization unreadable` | The authorization record or the ticket's pipeline state file cannot be read |
-| `skip: parent with open sub-issues` | The ticket is a split or tracking parent: it has at least one open native GitHub sub-issue, so no pickup path (planning, re-plan, `Planned` launch, `Input Needed` resume) launches it; its children are unaffected. It clears once every sub-issue is closed |
+| `skip: parent with open sub-issues` | The ticket is a split or tracking parent: it has at least one open native GitHub sub-issue, so no pickup path (planning, re-plan, `Planned` launch, `Input Needed` resume) launches it; its children are unaffected. Once every sub-issue is closed it is held by `default hold: parent with only closed sub-issues` instead |
+| `skip: default hold: parent with only closed sub-issues` | The ticket is a finished parent: it has native sub-issues and all of them are closed, so no pickup path launches it. No filter releases it |
+| `skip: default hold: label "<Label>"` | The ticket carries `Manual`, `Host`, `Followup` or `epic` (any letter case); `<Label>` is the first of those in that order, in its default spelling. A positive `labelsAll`/`labelsAny` entry naming the label releases it; removing the label clears the hold on the next pass. See [Default holds](#default-holds) |
+| `skip: pre-launch: issue re-read failed` | The re-read just before launch failed, timed out or returned an unrecognized state, so the ticket is skipped for this pass |
+| `skip: pre-launch: issue closed` | The issue was closed after the pass collected it |
+| `skip: pre-launch: default hold: label "<Label>"` | A held label was added after the pass collected the ticket |
+| `skip: pre-launch: assignees changed` | The assignees are no longer exactly the current user |
+| `skip: pre-launch: plan re-read failed` | The plan file could not be re-read to prove it is unchanged |
+| `skip: pre-launch: plan changed` | The plan file changed after `Decide` approved it |
 | `skip: sub-issue state unreadable` | The ticket's sub-issue summary could not be read from `gh`, so it is held rather than treated as childless |
 | `skip: session unconfigured` | The repo has no `repos[].session`; set one with `cenci dispatch enroll --session <name>` |
 | `skip: session absent` | The configured tmux session does not exist on the probed server. A configured-mode repo recovers with `cenci up` run from its checkout; a legacy-mode repo starts the session on its server or re-points `repos[].session` with `cenci dispatch enroll --session <name>`. The line may carry `; no tmux server on <socket>` (nothing listens there) or `; server running, no session "<s>"`, and `; a session "<s>" exists on the default tmux server <socket>` when the same name lives on the default server. After `dispatch.sessionMissingPasses` absent passes the loop adds a `stalled:` notice |

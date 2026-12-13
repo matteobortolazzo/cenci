@@ -579,6 +579,18 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		return skip(reason)
 	}
 
+	// Pickup rule 0.8: default label hold (#1783). Evaluated right after the
+	// machine-local filter, so a ticket the filter already excludes keeps its
+	// `filter:` reason, and before every later gate on every pickup path: a ticket
+	// carrying Manual, Host, Followup or epic (any letter case) is a human's or
+	// another machine's work, and unattended dispatch never claims it, takes
+	// capacity or quota for it, or edits it. A positive labelsAll/labelsAny entry
+	// naming the label releases it. The closed-children parent hold is the other
+	// half of the default hold and lives in rule 3.5.
+	if reason, held := defaultHoldSkip(filterByRepo[t.Repo], t); held {
+		return skip(reason)
+	}
+
 	// resuming (#827) is true when this ticket carries `Input Needed`: the
 	// unattended planner escalated it and stopped cleanly, and it is a
 	// dispatch candidate again once a human answers. Swaps only rule 1's
@@ -705,16 +717,19 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		return skip("plan not ready")
 	}
 
-	// Pickup rule 3.5: parent gate (#1616). A ticket with an open native
-	// sub-issue is a split or tracking parent; none of the four pickup paths may
-	// launch it. It is a dependency-class gate (like rule 5) but cannot sit
-	// beside it: it must precede the resume answer gate and the re-plan trust
-	// gate below, which a parent must never reach. It follows rules 1-3 so a
-	// parent that is not a pickup candidate keeps its existing reason ("not
-	// Planned", "already Working", "unassigned", ...), and it precedes every
-	// slot, quota and probe-backed gate. A planning candidate that is a parent is
-	// not a planning trust candidate either (planningTrustCandidate), so it
-	// never takes a trust probe.
+	// Pickup rule 3.5: parent gate (#1616, #1783). A ticket with an open native
+	// sub-issue is a split or tracking parent, and one whose sub-issues are all
+	// closed (`default hold: parent with only closed sub-issues`) is a finished
+	// one that ships no PR of its own; none of the four pickup paths may launch
+	// either, and no positive filter releases the closed-children hold. A ticket
+	// whose sub-issue state is unreadable is held too. It is a dependency-class
+	// gate (like rule 5) but cannot sit beside it: it must precede the resume
+	// answer gate and the re-plan trust gate below, which a parent must never
+	// reach. It follows rules 1-3 so a parent that is not a pickup candidate keeps
+	// its existing reason ("not Planned", "already Working", "unassigned", ...),
+	// and it precedes every slot, quota and probe-backed gate. A planning
+	// candidate that is a parent is not a planning trust candidate either
+	// (planningTrustCandidate), so it never takes a trust probe.
 	if reason, gated := parentGateSkip(t); gated {
 		return skip(reason)
 	}

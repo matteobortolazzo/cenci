@@ -2373,6 +2373,77 @@ esac
 	}
 }
 
+// -- #1783: the default hold never touches reconciliation ---------------------
+
+// A Working ticket that gains a default-held label while its worker runs is
+// neither failed nor relabeled by RunReconcileOnce: no label edit, no comment, no
+// persisted retry or failure state, and no kill (the reconciler holds no window
+// controller at all). One whose worker is gone is recovered exactly like a
+// Working ticket without the label, so the hold changes nothing about
+// reconciliation either way.
+func TestRunReconcileOnce_WorkingTicketGainingHeldLabelIsReconciledAsBefore(t *testing.T) {
+	issues := func(labels string) string {
+		return `[{"number":42,"title":"Fix thing","labels":[` + labels + `],"assignees":[{"login":"octocat"}]}]`
+	}
+	run := func(t *testing.T, labels string, windows []watch.WindowState) (*fakeMutator, ReconcileState, string) {
+		t.Helper()
+		installFakeGH(t, `
+case "$1 $2" in
+  "issue list") printf '`+issues(labels)+`' ;;
+  "issue view") printf '{"comments":[]}' ;;
+  "api user") printf 'octocat\n' ;;
+  "api graphql") printf '`+emptyOpenPRPageJSON+`' ;;
+  *) exit 1 ;;
+esac
+`)
+		serveChainSnapshot(t, watch.StateSnapshot{Windows: windows})
+		stubOOMProbe(t)
+		cfg := reconcileConfig()
+		cfg.Repos = []RepoConfig{{Repo: "o/r", Dir: t.TempDir(), Session: "test-session"}}
+		store := &memStore{state: ReconcileState{
+			Observations: map[string]time.Time{"o/r#42": time.Now().Add(-10 * time.Minute)},
+		}}
+		mut := &fakeMutator{}
+		var buf bytes.Buffer
+		if _, err := RunReconcileOnce(cfg, mut, false, &buf, store); err != nil {
+			t.Fatalf("RunReconcileOnce: %v\n%s", err, buf.String())
+		}
+		return mut, store.state, buf.String()
+	}
+
+	for _, label := range defaultHeldLabelsWant {
+		held := `{"name":"Working"},{"name":"` + label + `"}`
+		t.Run(label+" with a live worker", func(t *testing.T) {
+			mut, state, log := run(t, held, []watch.WindowState{runningImplementWindow})
+			if len(mut.labelEdits) != 0 || len(mut.comments) != 0 {
+				t.Errorf("a live Working ticket gaining %s was mutated: edits %+v comments %+v", label, mut.labelEdits, mut.comments)
+			}
+			if _, ok := state.Observations["o/r#42"]; ok {
+				t.Errorf("a healthy worker must reset its observation, got %v", state.Observations)
+			}
+			if strings.Contains(log, "default hold") {
+				t.Errorf("the reconciler must never mention the default hold:\n%s", log)
+			}
+		})
+		t.Run(label+" with a gone worker recovers like an unlabeled ticket", func(t *testing.T) {
+			heldMut, heldState, _ := run(t, held, nil)
+			plainMut, plainState, _ := run(t, `{"name":"Working"}`, nil)
+			if len(heldMut.labelEdits) != 1 ||
+				!slices.Equal(heldMut.labelEdits[0].add, []string{labelPlanned}) ||
+				!slices.Equal(heldMut.labelEdits[0].remove, []string{labelWorking}) {
+				t.Fatalf("label edits = %+v, want one +Planned -Working recovery (never a failure)", heldMut.labelEdits)
+			}
+			if !reflect.DeepEqual(heldMut.labelEdits, plainMut.labelEdits) || !reflect.DeepEqual(heldMut.comments, plainMut.comments) {
+				t.Errorf("recovery with %s differs from the unlabeled one:\n held  %+v %+v\n plain %+v %+v",
+					label, heldMut.labelEdits, heldMut.comments, plainMut.labelEdits, plainMut.comments)
+			}
+			if !reflect.DeepEqual(heldState, plainState) {
+				t.Errorf("persisted state with %s = %+v, want it identical to the unlabeled %+v", label, heldState, plainState)
+			}
+		})
+	}
+}
+
 // -- #868: attempt counting trusts only the operator's own markers -----------
 
 // Issue-list payloads for the #868 run-level tests.

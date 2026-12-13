@@ -1176,6 +1176,48 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   are unchanged. When the limits themselves cannot be read the reserve is unknown and the
   line carries no suffix.
 
+## Default hold and pre-launch re-read (#1783)
+
+**Default hold.** `defaultHoldSkip` (`filter.go`) is pure and runs as `decideTicket`'s
+rule 0.8, right after `filterSkip`, so an existing `filter:` reason wins and the hold
+precedes every later gate on every unattended pickup path. A ticket carrying `Manual`,
+`Host`, `Followup` or `epic` (case-insensitive through `labelKey`) is skipped with
+`default hold: label "<Label>"`, naming the first held label in that order in its default
+spelling. A positive `labelsAll`/`labelsAny` entry releases a label; `labelsNone` does not.
+`parentGateSkip` (rule 3.5) holds a parent whose sub-issues are all closed with
+`default hold: parent with only closed sub-issues`, and a parent with an open sub-issue keeps
+`parent with open sub-issues`. Neither the reconciler nor `resume.go` consults the hold: a
+`Working` ticket that gains a held label is not failed, relabeled or stopped, and a held
+`Input Needed` draft is still probed for an answer but, because `Decide` skips it, never gets
+a `Working` swap.
+
+**Pre-launch re-read.** `Decide` works from what the pass collected. `recheckBeforeLaunch`
+(`prelaunch.go`) runs in the non-dry-run branch of `applyDispatch`, after `Decide` and
+**before** `newAdmitter`/`admitDecisions`, so a rewritten decision takes no worker slot,
+daily-quota record, label edit or window. It covers exactly the decisions admission
+considers: dispatching decisions of a repo with an explicit `SessionEligible` verdict. For
+each it reads the issue's labels, assignees and state (`gh issue view --json labels,assignees,state`) through the bounded gh helper
+(`execGhBoundedCtx`), and, for a
+decision with a plan, the plan file's fingerprint through `planfile.Read`/`Select`
+(compared with `pipeline.PlanFingerprint` against the one `Decide` approved). The first
+failing check rewrites the decision in place to an `ActionSkip`, so the ticket keeps one
+decision line:
+
+1. `pre-launch: issue re-read failed` (the read failed, timed out, was truncated or
+   returned a state other than `OPEN`/`CLOSED`)
+2. `pre-launch: issue closed`
+3. `pre-launch: default hold: label "<Label>"` (`defaultHoldSkip` over the live labels and
+   the repo's filter)
+4. `pre-launch: assignees changed` (not exactly the current user)
+5. `pre-launch: plan re-read failed`, then `pre-launch: plan changed`
+
+It is **fail-closed** (default-deny): every unreadable or unrecognized result skips the
+ticket for this pass and the next pass reads it again. Each rewrite also logs one
+`dispatch: #<n> pre-launch: …` line with no ` skip:` or ` dispatch ` substring. A **dry run
+never calls it**: it does no re-read and prints `Decide`'s decisions. The read is never
+cached or shared with another observation of the same pass (the combined-pass sharing of
+#1784 excludes it).
+
 ## Escalation recovery across restarts (#1464)
 
 The planner-escalation resume (#827/#849/#882) keeps no in-memory state, so it survives
@@ -1367,8 +1409,10 @@ the map in three places:
 site: not `Input Needed`, `planRefined` on, the repo resolved `RepoAutonomyLean` (after
 the `planning.attended` narrowing), assigned only to `CurrentUser`
 (case-insensitive), not `Working`/`Blocked`, not already held by the main-sync, plan
-inventory, machine-local filter or plan-probe gates, and either a fresh pickup or a
-stale re-plan. With `planRefined` off, a non-lean (including attended-narrowed) repo or
+inventory, machine-local filter or plan-probe gates, not held by the default hold
+(`defaultHoldSkip`: a `Manual`, `Host`, `Followup` or `epic` label the repo's positive
+filters do not release, #1783) or the parent gate (`parentGateSkip`), and either a fresh
+pickup or a stale re-plan. A held ticket takes no trust probe and no `gh` call. With `planRefined` off, a non-lean (including attended-narrowed) repo or
 no candidate, the probe makes zero `gh` calls.
 
 **The classes** (`PlanningTrust`, a closed set with no permissive zero value) and their
