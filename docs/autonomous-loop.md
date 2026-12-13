@@ -1330,6 +1330,7 @@ Automerge and babysit gating are unchanged by a fallback. To put a session back 
 | Giving one machine its own milestone or label queue | [cenci-watch README — Machine-local filters](../watch/README.md#machine-local-filters) |
 | Every automerge condition, in full | [cenci-watch README — Automerge](../watch/README.md#automerge-cenci-babysit) |
 | The `automerge` config schema, field by field | [configure skill](../flow/skills/configure/references/config-schema.md) |
+| Every setup control's default, owner and disposition, and the rollback of a deprecated choice | [Configuration defaults](configuration-defaults.md) |
 | Lean refinement as the refine skill executes it | [Refine skill](../flow/skills/refine/SKILL.md) |
 | Lean planning as the planner actually executes it | [Phase 1 — Plan](../flow/skills/implement/phases/phase-1-plan.md) |
 | How a session resolves attended vs. the repo's autonomy | [Phase 1 — Plan, `## Resolve Planning Autonomy`](../flow/skills/implement/phases/phase-1-plan.md) |
