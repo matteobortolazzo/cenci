@@ -50,15 +50,48 @@ const herdrRemoteLaunchScript = herdrLaunchEnvSetup +
 // herdrArgs builds the herdr-core argv. launchID is "" for every launch but a
 // reserved Remote Control one, which also names the terminal (--name) so a
 // reserver that died before Confirm can still find it (refinerun.Store probes
-// the name); the --label stays as it always was.
-func herdrArgs(dir, name, pin, hostProfile, launchID string, argv []string) []string {
+// the name); the --label stays as it always was. space is "" or the validated
+// Herdr app space of the calling terminal (#1778): it adds one `--label
+// herdr.space=<id>` right after the cenci label, which makes the app show the new
+// terminal as a tab of that space. It is one argv element; no herdr.tab label is
+// ever added, so the app creates the tab.
+func herdrArgs(dir, name, pin, hostProfile, launchID, space string, argv []string) []string {
 	args := []string{"--json", "run", "--bg", "--no-parent", "--cwd", dir, "--label", "cenci=" + name}
+	if space != "" {
+		args = append(args, "--label", herdrSpaceLabel+space)
+	}
 	if launchID == "" {
 		args = append(args, "--", "/bin/sh", "-c", herdrLaunchScript, "cenci-run", pin, hostProfile)
 	} else {
 		args = append(args, "--name", name, "--", "/bin/sh", "-c", herdrRemoteLaunchScript, "cenci-run", pin, hostProfile, launchID)
 	}
 	return append(args, argv...)
+}
+
+// herdrSpaceLabel is the Herdr label key (with its `=`) that puts a Core terminal
+// in an app space.
+const herdrSpaceLabel = "herdr.space="
+
+// callerSpace is the Herdr app space of the terminal `cenci run` was started in,
+// or "" for any outcome that is not a proven, valid space: no $HC_TERMINAL_ID, one
+// that is not a terminal address, a failed or timed-out read, a terminal without
+// the label or a label herdr.ValidSpace rejects. It is a best-effort, read-only
+// lookup (herdr.SpaceOf is bounded): a failure never blocks the launch and prints
+// nothing, so the launch is then exactly the one without a space.
+func callerSpace(opts Opts) string {
+	address := os.Getenv("HC_TERMINAL_ID")
+	if !herdr.ValidAddress(address) {
+		return ""
+	}
+	lookup := opts.HerdrSpace
+	if lookup == nil {
+		lookup = func(address string) (string, bool) { return herdr.SpaceOf(context.Background(), address) }
+	}
+	id, ok := lookup(address)
+	if !ok || id == "" {
+		return ""
+	}
+	return id
 }
 
 // heldStderrCap bounds what heldStderr keeps back; Core's refusal text is a line.
@@ -112,6 +145,10 @@ func (h *heldStderr) flush() {
 // issue, *result holds that state and nothing is launched. The address is printed
 // only once the run is confirmed.
 //
+// A launch started in a Herdr app terminal carries that terminal's herdr.space
+// label (callerSpace, #1778), in a reserved launch as in a plain one, so the app
+// opens it as a new tab of the same space.
+//
 // A reserved launch that Core refuses while a live terminal already holds the
 // terminal name (Core keeps --name unique among live terminals) fails with one
 // line naming the cause and the fix instead of Core's own stderr (#1669).
@@ -131,7 +168,9 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 	if remoteControl != "" && opts.Workflow == refinerun.WorkflowImplement {
 		pin = "1"
 	}
-	args := herdrArgs(dir, name, pin, hostProfile, "", argv)
+	// The dry run reads the same space the launch would, so its command matches it.
+	space := callerSpace(opts)
+	args := herdrArgs(dir, name, pin, hostProfile, "", space, argv)
 	if opts.DryRun {
 		text := fmt.Sprintf("backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)
 		if remoteControl != "" {
@@ -160,7 +199,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 			*result = res
 			return nil
 		}
-		args = herdrArgs(dir, name, pin, hostProfile, rr.launchID, argv)
+		args = herdrArgs(dir, name, pin, hostProfile, rr.launchID, space, argv)
 	}
 	ensureDaemon()
 	// run --bg only waits for Core to create the terminal. The agent remains

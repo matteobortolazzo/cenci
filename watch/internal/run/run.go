@@ -165,6 +165,14 @@ type Opts struct {
 	// which remains responsible for provisioning the client inside the container.
 	RequireExecutable bool
 
+	// HerdrSpace (#1778) reads the Herdr app space of the calling terminal for a
+	// Herdr launch: it is given $HC_TERMINAL_ID (already checked as a terminal
+	// address) and returns that terminal's `herdr.space` label and whether it has a
+	// usable one. nil uses the real, bounded `herdr-core get` lookup
+	// (herdr.SpaceOf). Never called without $HC_TERMINAL_ID or on the tmux backend;
+	// a dry run calls it too, since it prints the argv the launch would use.
+	HerdrSpace func(address string) (space string, ok bool)
+
 	// Out receives dry-run output; nil defaults to os.Stdout.
 	Out io.Writer
 
