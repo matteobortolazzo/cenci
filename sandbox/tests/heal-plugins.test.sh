@@ -181,20 +181,39 @@ FAKE_BIN="${WORK}/fake-bin"
 mkdir -p "${FAKE_BIN}"
 
 # make_fake_claude: (re)writes the fake `claude` executable. Reads
-# CLAUDE_FAKE_LOG, CLAUDE_FAKE_PLUGINS_DIR, CLAUDE_FAKE_MARKETPLACE and
-# (optionally) CLAUDE_FAKE_EXIT from the environment at call time.
+# CLAUDE_FAKE_LOG, CLAUDE_FAKE_CWD_LOG, CLAUDE_FAKE_PLUGINS_DIR,
+# CLAUDE_FAKE_MARKETPLACE and (optionally) CLAUDE_FAKE_EXIT and
+# CLAUDE_FAKE_FAIL_SCOPE from the environment at call time.
+#
+# It is scope-aware like the real CLI: `--scope <s>` is parsed (no flag means
+# `user`), `plugin update` rewrites only the record of that scope -- a
+# local/project record only when its projectPath equals the fake's cwd -- and
+# `plugin install` replaces or appends only the user-scope record. Every call
+# logs "$*" to CLAUDE_FAKE_LOG and "$*<TAB>$PWD" to CLAUDE_FAKE_CWD_LOG, so a
+# test can assert both the exact command line and the directory it ran from.
+# CLAUDE_FAKE_FAIL_SCOPE makes `plugin update` exit 1 for that one scope.
 make_fake_claude() {
     cat > "${FAKE_BIN}/claude" <<'FAKE'
 #!/bin/bash
 echo "$*" >> "${CLAUDE_FAKE_LOG}"
+printf '%s\t%s\n' "$*" "${PWD}" >> "${CLAUDE_FAKE_CWD_LOG:-/dev/null}"
 if [[ "${CLAUDE_FAKE_EXIT:-0}" -ne 0 ]]; then
     exit "${CLAUDE_FAKE_EXIT}"
 fi
+scope=user
+prev=""
+for arg in "$@"; do
+    [[ "${prev}" == "--scope" ]] && scope="${arg}"
+    prev="${arg}"
+done
 if [[ "$1" == "plugin" && "$2" == "marketplace" && "$3" == "add" ]]; then
     mkdir -p "${CLAUDE_FAKE_PLUGINS_DIR}/marketplaces/${CLAUDE_FAKE_MARKETPLACE}"
 elif [[ "$1" == "plugin" && "$2" == "marketplace" && "$3" == "update" ]]; then
     : # refresh is a no-op: tests seed marketplace.json directly
 elif [[ "$1" == "plugin" && "$2" == "update" ]]; then
+    if [[ -n "${CLAUDE_FAKE_FAIL_SCOPE:-}" && "${CLAUDE_FAKE_FAIL_SCOPE}" == "${scope}" ]]; then
+        exit 1
+    fi
     spec="$3"
     plugin="${spec%@*}"
     mkt="${spec#*@}"
@@ -205,7 +224,11 @@ elif [[ "$1" == "plugin" && "$2" == "update" ]]; then
     touch "${cache_dir}/plugin.json"
     meta="${CLAUDE_FAKE_PLUGINS_DIR}/installed_plugins.json"
     jq --arg key "${spec}" --arg path "${cache_dir}" --arg v "${version}" \
-        '.plugins[$key] = [{"scope":"user","installPath":$path,"version":$v}]' \
+        --arg s "${scope}" --arg cwd "${PWD}" \
+        '.plugins[$key] = ((.plugins[$key] // []) | map(
+            if ((.scope // "user") == $s) and ($s == "user" or .projectPath == $cwd)
+            then .version = $v | .installPath = $path
+            else . end))' \
         "${meta}" > "${meta}.tmp" && mv "${meta}.tmp" "${meta}"
 elif [[ "$1" == "plugin" && "$2" == "install" ]]; then
     spec="$3"
@@ -217,7 +240,12 @@ elif [[ "$1" == "plugin" && "$2" == "install" ]]; then
     meta="${CLAUDE_FAKE_PLUGINS_DIR}/installed_plugins.json"
     [[ -f "${meta}" ]] || echo '{"version":2,"plugins":{}}' > "${meta}"
     jq --arg key "${spec}" --arg path "${cache_dir}" \
-        '.plugins[$key] = [{"scope":"user","installPath":$path,"version":"1.0.0"}]' \
+        '{"scope":"user","installPath":$path,"version":"1.0.0"} as $rec
+         | (.plugins[$key] // []) as $cur
+         | .plugins[$key] = (
+             if any($cur[]; (.scope // "user") == "user")
+             then $cur | map(if (.scope // "user") == "user" then $rec else . end)
+             else $cur + [$rec] end)' \
         "${meta}" > "${meta}.tmp" && mv "${meta}.tmp" "${meta}"
 fi
 exit 0
@@ -233,9 +261,12 @@ new_provision_case() {
     CLAUDE_FAKE_LOG="${WORK}/$1/claude.log"
     : > "${CLAUDE_FAKE_LOG}"
     export CLAUDE_FAKE_LOG
+    CLAUDE_FAKE_CWD_LOG="${WORK}/$1/claude-cwd.log"
+    : > "${CLAUDE_FAKE_CWD_LOG}"
+    export CLAUDE_FAKE_CWD_LOG
     export CLAUDE_FAKE_PLUGINS_DIR="${PLUGINS_DIR}"
     export CLAUDE_FAKE_MARKETPLACE="cenci"
-    unset CLAUDE_FAKE_EXIT
+    unset CLAUDE_FAKE_EXIT CLAUDE_FAKE_FAIL_SCOPE
 }
 
 log_count() {
@@ -304,7 +335,7 @@ EOF
 echo "case: one plugin missing from metadata"
 PATH="${FAKE_BIN}:${PATH}" provision_plugins "${PLUGINS_DIR}" cenci matteobortolazzo/cenci cenci cenci-watch
 INSTALL_CALLS="$(grep -c "^plugin install " "${CLAUDE_FAKE_LOG}" || true)"
-if [[ "${INSTALL_CALLS}" -eq 1 ]] && grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if [[ "${INSTALL_CALLS}" -eq 1 ]] && grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected exactly one 'plugin install cenci@cenci', got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -322,7 +353,7 @@ echo "case: heal drops broken record, provision reinstalls it"
 assert_file_jq "heal dropped the broken record first" "${PLUGINS_DIR}/installed_plugins.json" '.plugins == {}'
 PATH="${FAKE_BIN}:${PATH}" provision_plugins "${PLUGINS_DIR}" cenci matteobortolazzo/cenci cenci
 assert_file_jq "provision reinstalled cenci" "${PLUGINS_DIR}/installed_plugins.json" '.plugins["cenci@cenci"][0].installPath | length > 0'
-if grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected provision to reinstall the plugin heal dropped: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -361,14 +392,17 @@ fi
 # provision_plugins only installs what's missing — it never version-checks,
 # so an existing home volume keeps stale plugins forever while the
 # marketplace auto-bumps on every push to main. update_plugins() refreshes
-# the marketplace clone (`claude plugin marketplace update`), then calls
-# `claude plugin update` only for plugins whose installed version differs
-# from the clone's marketplace.json. A stamp file TTL-gates the whole pass
+# the marketplace clone (`claude plugin marketplace update`), then checks every
+# installed_plugins.json record on its own against the clone's marketplace.json
+# and runs one `claude plugin update <key> --scope <scope>` per stale
+# user/project/local record (local/project from the record's projectPath;
+# managed records are never touched). A stamp file TTL-gates the whole pass
 # (ttl 0 = forced, the manual `cenci sandbox update-plugins` path), and like
 # provisioning it never blocks boot.
 ####################################################################
 
 STAMP_NAME=".cenci-sand-update-stamp"
+TAB="$(printf '\t')"
 
 # seed_marketplace <version>: write a marketplace.json advertising cenci
 # and cenci-watch at <version> in the fake marketplace clone.
@@ -390,6 +424,61 @@ seed_installed() {
         "${meta}" > "${meta}.tmp" && mv "${meta}.tmp" "${meta}"
 }
 
+# seed_record <plugin> <version> <scope> [projectPath|--absent]: append one
+# more record (populated cache dir) to the plugin's record array without
+# touching the others. With no fourth argument, or --absent, the record has no
+# projectPath key; any other value (including "") is stored verbatim.
+seed_record() {
+    local path meta="${PLUGINS_DIR}/installed_plugins.json" has_pp=false
+    if [[ $# -ge 4 && "$4" != "--absent" ]]; then has_pp=true; fi
+    path="$(seed_cache "cenci/$1/$2")"
+    [[ -f "${meta}" ]] || echo '{"version":2,"plugins":{}}' > "${meta}"
+    jq --arg key "$1@cenci" --arg path "${path}" --arg v "$2" --arg s "$3" \
+        --argjson has_pp "${has_pp}" --arg pp "${4:-}" \
+        '{"scope":$s,"installPath":$path,"version":$v} as $base
+         | (if $has_pp then $base | .projectPath = $pp else $base end) as $rec
+         | .plugins[$key] = ((.plugins[$key] // []) + [$rec])' \
+        "${meta}" > "${meta}.tmp" && mv "${meta}.tmp" "${meta}"
+}
+
+# scope_records <plugin> <scope>: the plugin's records of one scope as sorted
+# compact JSON (a missing scope key counts as user), for before/after equality.
+scope_records() {
+    jq -S -c --arg key "$1@cenci" --arg s "$2" \
+        '[(.plugins[$key] // [])[] | select((.scope // "user") == $s)]' \
+        "${PLUGINS_DIR}/installed_plugins.json"
+}
+
+# assert_log_count <label> <grep-pattern> <expected>: number of claude log
+# lines matching the pattern.
+assert_log_count() {
+    local label="$1" pattern="$2" expected="$3" got
+    got="$(grep -c -- "${pattern}" "${CLAUDE_FAKE_LOG}" || true)"
+    if [[ "${got}" -eq "${expected}" ]]; then
+        pass
+    else
+        fail "${label}: expected ${expected} log line(s) matching ${pattern}, got ${got}: $(cat "${CLAUDE_FAKE_LOG}")"
+    fi
+}
+
+# assert_cwd_logged <label> <claude-args> <dir>: the call ran from <dir>.
+assert_cwd_logged() {
+    if grep -Fxq -- "$2${TAB}$3" "${CLAUDE_FAKE_CWD_LOG}"; then
+        pass
+    else
+        fail "$1: expected '$2' to run from $3, cwd log: $(cat "${CLAUDE_FAKE_CWD_LOG}")"
+    fi
+}
+
+# assert_same <label> <expected> <actual>
+assert_same() {
+    if [[ "$2" == "$3" ]]; then
+        pass
+    else
+        fail "$1: expected $2, got $3"
+    fi
+}
+
 echo
 echo "update_plugins tests"
 
@@ -407,7 +496,7 @@ else
     fail "expected 'plugin marketplace update cenci' in log: $(cat "${CLAUDE_FAKE_LOG}")"
 fi
 UPDATE_CALLS="$(grep -c "^plugin update " "${CLAUDE_FAKE_LOG}" || true)"
-if [[ "${UPDATE_CALLS}" -eq 1 ]] && grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if [[ "${UPDATE_CALLS}" -eq 1 ]] && grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected exactly one 'plugin update cenci@cenci', got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -426,6 +515,13 @@ make_fake_claude
 seed_marketplace 4.7.1
 seed_installed cenci 4.7.1
 seed_installed cenci-watch 4.7.1
+# Every scope current, not just user: a stale-looking extra scope would show up
+# as a spurious update call.
+ALL_CURRENT_PROJ="${WORK}/all-current/project"
+mkdir -p "${ALL_CURRENT_PROJ}"
+seed_record cenci 4.7.1 local "${ALL_CURRENT_PROJ}"
+seed_record cenci 4.7.1 project "${ALL_CURRENT_PROJ}"
+seed_record cenci-watch 4.7.1 local "${ALL_CURRENT_PROJ}"
 echo "case: up-to-date plugins are not updated"
 PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 30 cenci cenci-watch
 if ! grep -q "^plugin update " "${CLAUDE_FAKE_LOG}"; then
@@ -433,6 +529,8 @@ if ! grep -q "^plugin update " "${CLAUDE_FAKE_LOG}"; then
 else
     fail "expected zero 'plugin update' calls, got: $(cat "${CLAUDE_FAKE_LOG}")"
 fi
+assert_log_count "all-current: one marketplace refresh" "^plugin marketplace update cenci$" 1
+assert_log_count "all-current: nothing but the marketplace refresh" "^plugin " 1
 
 # ── Case 17: fresh stamp within TTL → zero claude calls ──────────
 new_provision_case fresh-stamp
@@ -456,7 +554,7 @@ seed_installed cenci 4.0.0
 touch -d '31 minutes ago' "${PLUGINS_DIR}/${STAMP_NAME}"
 echo "case: stale stamp runs the update"
 PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 30 cenci
-if grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected stale stamp to trigger an update: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -476,7 +574,7 @@ seed_installed cenci 4.0.0
 touch "${PLUGINS_DIR}/${STAMP_NAME}"
 echo "case: ttl 0 forces the update"
 PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
-if grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected ttl 0 to bypass the stamp: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -545,6 +643,378 @@ if [[ ! -f "${PLUGINS_DIR}/${STAMP_NAME}" ]]; then
 else
     fail "expected no stamp without a claude binary"
 fi
+
+####################################################################
+# Per-scope refresh (#1599)
+#
+# `claude plugin update <key>` with no --scope resolves to the most specific
+# scope for the current project, so one call refreshed one record and a stale
+# record in another scope stayed stale (a worktree session then loaded a
+# month-old user-scope plugin while /workspace had a current local one).
+# update_plugins now checks every record on its own and runs one
+# `plugin update <key> --scope <scope>` per distinct stale user/project/local
+# target, from the record's projectPath for local/project; managed records are
+# never touched. provision_plugins installs at --scope user and skips only when
+# a user-scope record exists.
+####################################################################
+
+echo
+echo "update_plugins per-scope tests (#1599)"
+
+# ── Case 24: stale user + current local → only the user record is refreshed ──
+new_provision_case scope-regression
+make_fake_claude
+seed_marketplace 4.7.1
+SC_PROJ="${WORK}/scope-regression/project"
+mkdir -p "${SC_PROJ}"
+seed_installed cenci 4.0.0
+seed_record cenci 4.7.1 local "${SC_PROJ}"
+SC_LOCAL_BEFORE="$(scope_records cenci local)"
+echo "case: stale user record is refreshed although a local record is current"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
+assert_log_count "regression: one user-scope update" "^plugin update cenci@cenci --scope user$" 1
+assert_log_count "regression: no local-scope update" "--scope local" 0
+assert_log_count "regression: exactly one update call" "^plugin update " 1
+assert_file_jq "user record ends at the marketplace version" "${PLUGINS_DIR}/installed_plugins.json" \
+    '[.plugins["cenci@cenci"][] | select(.scope == "user")] | length == 1 and .[0].version == "4.7.1"'
+assert_same "local record is unchanged" "${SC_LOCAL_BEFORE}" "$(scope_records cenci local)"
+
+# ── Case 25: stale local/project record → one update, run from its projectPath ─
+for SC_SCOPE in local project; do
+    new_provision_case "stale-${SC_SCOPE}-other-dir"
+    make_fake_claude
+    seed_marketplace 4.7.1
+    SC_PROJ="${WORK}/stale-${SC_SCOPE}-other-dir/project"
+    mkdir -p "${SC_PROJ}"
+    seed_installed cenci 4.7.1
+    seed_record cenci 4.0.0 "${SC_SCOPE}" "${SC_PROJ}"
+    SC_CALLER_DIR="${PWD}"
+    echo "case: stale ${SC_SCOPE} record outside /workspace is updated from its projectPath"
+    PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
+    assert_log_count "${SC_SCOPE}: one scoped update" "^plugin update cenci@cenci --scope ${SC_SCOPE}$" 1
+    assert_log_count "${SC_SCOPE}: exactly one update call" "^plugin update " 1
+    assert_cwd_logged "${SC_SCOPE}: runs from projectPath" "plugin update cenci@cenci --scope ${SC_SCOPE}" "${SC_PROJ}"
+    assert_file_jq "${SC_SCOPE}: record ends at the marketplace version" "${PLUGINS_DIR}/installed_plugins.json" \
+        "[.plugins[\"cenci@cenci\"][] | select(.scope == \"${SC_SCOPE}\")] | length == 1 and .[0].version == \"4.7.1\""
+    assert_same "${SC_SCOPE}: the caller's directory is unchanged" "${SC_CALLER_DIR}" "${PWD}"
+done
+
+# ── Case 26: one scope's update fails → warn, still refresh the other, exit 0 ─
+for SC_FAIL in user local; do
+    if [[ "${SC_FAIL}" == user ]]; then SC_OK=local; else SC_OK=user; fi
+    new_provision_case "update-fails-${SC_FAIL}-scope"
+    make_fake_claude
+    seed_marketplace 4.7.1
+    SC_PROJ="${WORK}/update-fails-${SC_FAIL}-scope/project"
+    mkdir -p "${SC_PROJ}"
+    seed_installed cenci 4.0.0
+    seed_record cenci 4.0.0 local "${SC_PROJ}"
+    export CLAUDE_FAKE_FAIL_SCOPE="${SC_FAIL}"
+    SC_ERR="${WORK}/update-fails-${SC_FAIL}-scope/stderr"
+    echo "case: failing ${SC_FAIL}-scope update warns and the ${SC_OK} record is still refreshed"
+    PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci 2>"${SC_ERR}"
+    SC_RC=$?
+    unset CLAUDE_FAKE_FAIL_SCOPE
+    assert_same "fail ${SC_FAIL}: update_plugins returns 0" 0 "${SC_RC}"
+    if grep -Fq "warning: failed to update plugin cenci@cenci at scope ${SC_FAIL}" "${SC_ERR}"; then
+        pass
+    else
+        fail "fail ${SC_FAIL}: expected a per-scope warning on stderr, got: $(cat "${SC_ERR}")"
+    fi
+    if ! grep -Fq "at scope ${SC_OK}" "${SC_ERR}"; then
+        pass
+    else
+        fail "fail ${SC_FAIL}: unexpected warning for the ${SC_OK} scope: $(cat "${SC_ERR}")"
+    fi
+    assert_file_jq "fail ${SC_FAIL}: the ${SC_OK} record is refreshed" "${PLUGINS_DIR}/installed_plugins.json" \
+        "[.plugins[\"cenci@cenci\"][] | select(.scope == \"${SC_OK}\")] | .[0].version == \"4.7.1\""
+    assert_file_jq "fail ${SC_FAIL}: the failed record stays at its old version" "${PLUGINS_DIR}/installed_plugins.json" \
+        "[.plugins[\"cenci@cenci\"][] | select(.scope == \"${SC_FAIL}\")] | .[0].version == \"4.0.0\""
+done
+
+# ── Case 27: unusable projectPath → warn (key + scope), skip it, keep going ──
+for SC_SCOPE in local project; do
+    for SC_KIND in empty absent missing relative; do
+        SC_CASE="unusable-projectpath-${SC_SCOPE}-${SC_KIND}"
+        case "${SC_KIND}" in
+            empty)    SC_PP="" ;;
+            absent)   SC_PP="--absent" ;;
+            missing)  SC_PP="${WORK}/${SC_CASE}/does-not-exist" ;;
+            relative) SC_PP="." ;; # "." is an existing directory: only the absolute-path rule rejects it
+        esac
+        new_provision_case "${SC_CASE}"
+        make_fake_claude
+        seed_marketplace 4.7.1
+        seed_installed cenci 4.0.0
+        seed_record cenci 4.0.0 "${SC_SCOPE}" "${SC_PP}"
+        SC_BEFORE="$(scope_records cenci "${SC_SCOPE}")"
+        SC_ERR="${WORK}/${SC_CASE}/stderr"
+        echo "case: ${SC_SCOPE} record with a ${SC_KIND} projectPath is skipped with a warning"
+        PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci 2>"${SC_ERR}"
+        SC_RC=$?
+        assert_same "${SC_CASE}: update_plugins returns 0" 0 "${SC_RC}"
+        assert_log_count "${SC_CASE}: no ${SC_SCOPE}-scope update" "--scope ${SC_SCOPE}" 0
+        assert_log_count "${SC_CASE}: the other record is still updated" "^plugin update cenci@cenci --scope user$" 1
+        assert_log_count "${SC_CASE}: exactly one update call" "^plugin update " 1
+        if grep -Eq "^warning: skipping plugin cenci@cenci at scope ${SC_SCOPE}: projectPath is not an existing directory" "${SC_ERR}"; then
+            pass
+        else
+            fail "${SC_CASE}: expected a warning naming key and scope on stderr, got: $(cat "${SC_ERR}")"
+        fi
+        assert_same "${SC_CASE}: the skipped record is unchanged" "${SC_BEFORE}" "$(scope_records cenci "${SC_SCOPE}")"
+    done
+done
+
+# ── Case 28: managed records are never touched, stale or current ─
+new_provision_case managed-scope
+make_fake_claude
+seed_marketplace 4.7.1
+seed_installed cenci 4.7.1
+seed_installed cenci-watch 4.7.1
+seed_record cenci 4.0.0 managed
+seed_record cenci-watch 4.7.1 managed
+SC_STALE_BEFORE="$(scope_records cenci managed)"
+SC_CURRENT_BEFORE="$(scope_records cenci-watch managed)"
+SC_ERR="${WORK}/managed-scope/stderr"
+echo "case: managed-scope records never produce an update"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci cenci-watch 2>"${SC_ERR}"
+SC_RC=$?
+assert_same "managed: update_plugins returns 0" 0 "${SC_RC}"
+assert_log_count "managed: no update call" "^plugin update " 0
+assert_same "managed: stale record JSON is unchanged" "${SC_STALE_BEFORE}" "$(scope_records cenci managed)"
+assert_same "managed: current record JSON is unchanged" "${SC_CURRENT_BEFORE}" "$(scope_records cenci-watch managed)"
+if [[ ! -s "${SC_ERR}" ]]; then
+    pass
+else
+    fail "managed: a known scope left alone on purpose must be skipped silently, got: $(cat "${SC_ERR}")"
+fi
+
+# ── Case 29: unrecognized scope → no update call, warning, exit 0 ─
+new_provision_case unknown-scope
+make_fake_claude
+seed_marketplace 4.7.1
+seed_installed cenci 4.7.1
+seed_record cenci 4.0.0 enterprise
+SC_BEFORE="$(scope_records cenci enterprise)"
+SC_ERR="${WORK}/unknown-scope/stderr"
+echo "case: an unrecognized scope is never updated"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci 2>"${SC_ERR}"
+SC_RC=$?
+assert_same "unknown scope: update_plugins returns 0" 0 "${SC_RC}"
+assert_log_count "unknown scope: no update call" "^plugin update " 0
+assert_same "unknown scope: record is unchanged" "${SC_BEFORE}" "$(scope_records cenci enterprise)"
+if grep -Fxq "warning: skipping plugin cenci@cenci: unrecognized install scope 'enterprise'; that record stays stale this session" "${SC_ERR}"; then
+    pass
+else
+    fail "unknown scope: expected a warning naming the key and scope on stderr, got: $(cat "${SC_ERR}")"
+fi
+
+# ── Case 29b: hostile or empty scope → printed as `invalid`, never raw ─
+# installed_plugins.json is agent-writable and the warning reaches the host
+# terminal, so a scope carrying an escape sequence must never be echoed.
+for SC_KIND in escape empty newline uppercase; do
+    case "${SC_KIND}" in
+        escape)    SC_RAW='"\u001b]52;c;AAAA\u0007"' ;;
+        empty)     SC_RAW='""' ;;
+        newline)   SC_RAW='"user\nlocal"' ;;
+        uppercase) SC_RAW='"User"' ;;
+    esac
+    SC_CASE="invalid-scope-${SC_KIND}"
+    new_provision_case "${SC_CASE}"
+    make_fake_claude
+    seed_marketplace 4.7.1
+    seed_installed cenci 4.7.1
+    seed_record cenci 4.0.0 placeholder
+    jq --argjson raw "${SC_RAW}" '.plugins["cenci@cenci"] |= map(if .scope == "placeholder" then .scope = $raw else . end)' \
+        "${PLUGINS_DIR}/installed_plugins.json" > "${PLUGINS_DIR}/installed_plugins.json.tmp" \
+        && mv "${PLUGINS_DIR}/installed_plugins.json.tmp" "${PLUGINS_DIR}/installed_plugins.json"
+    SC_BEFORE="$(jq -S -c . "${PLUGINS_DIR}/installed_plugins.json")"
+    SC_ERR="${WORK}/${SC_CASE}/stderr"
+    echo "case: a ${SC_KIND} scope warns as 'invalid' and is never updated"
+    PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci 2>"${SC_ERR}"
+    SC_RC=$?
+    assert_same "${SC_CASE}: update_plugins returns 0" 0 "${SC_RC}"
+    assert_log_count "${SC_CASE}: no update call" "^plugin update " 0
+    assert_same "${SC_CASE}: metadata is unchanged" "${SC_BEFORE}" "$(jq -S -c . "${PLUGINS_DIR}/installed_plugins.json")"
+    if grep -Fxq "warning: skipping plugin cenci@cenci: unrecognized install scope 'invalid'; that record stays stale this session" "${SC_ERR}"; then
+        pass
+    else
+        fail "${SC_CASE}: expected the warning with scope 'invalid', got: $(cat -v "${SC_ERR}")"
+    fi
+    if LC_ALL=C grep -q "$(printf '\033')" "${SC_ERR}"; then
+        fail "${SC_CASE}: stderr carries an ESC byte: $(cat -v "${SC_ERR}")"
+    else
+        pass
+    fi
+done
+
+# ── Case 29c: wrong-shaped .plugins → warn per plugin, no calls, exit 0 ─
+for SC_SHAPE in '[]' '"x"'; do
+    SC_CASE="wrong-shape-plugins-${#SC_SHAPE}"
+    new_provision_case "${SC_CASE}"
+    make_fake_claude
+    seed_marketplace 4.7.1
+    printf '{"version":2,"plugins":%s}' "${SC_SHAPE}" > "${PLUGINS_DIR}/installed_plugins.json"
+    cp "${PLUGINS_DIR}/installed_plugins.json" "${WORK}/${SC_CASE}/original.json"
+    SC_ERR="${WORK}/${SC_CASE}/stderr"
+    echo "case: .plugins of ${SC_SHAPE} warns per plugin instead of skipping silently"
+    PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci cenci-watch 2>"${SC_ERR}"
+    SC_RC=$?
+    assert_same "${SC_CASE}: update_plugins returns 0" 0 "${SC_RC}"
+    assert_log_count "${SC_CASE}: no update call" "^plugin update " 0
+    for SC_PLUGIN in cenci cenci-watch; do
+        if grep -Fxq "warning: could not read install records for ${SC_PLUGIN}@cenci; it may be stale this session" "${SC_ERR}"; then
+            pass
+        else
+            fail "${SC_CASE}: expected a could-not-read warning for ${SC_PLUGIN}, got: $(cat "${SC_ERR}")"
+        fi
+    done
+    if cmp -s "${PLUGINS_DIR}/installed_plugins.json" "${WORK}/${SC_CASE}/original.json"; then
+        pass
+    else
+        fail "${SC_CASE}: installed_plugins.json was modified"
+    fi
+done
+
+# ── Case 30: installed_plugins.json missing → no calls, exit 0, nothing created ─
+new_provision_case no-metadata
+make_fake_claude
+seed_marketplace 4.7.1
+echo "case: missing installed_plugins.json is a no-op"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci cenci-watch
+SC_RC=$?
+assert_same "missing metadata: update_plugins returns 0" 0 "${SC_RC}"
+assert_log_count "missing metadata: no update call" "^plugin update " 0
+if [[ ! -e "${PLUGINS_DIR}/installed_plugins.json" ]]; then
+    pass
+else
+    fail "missing metadata: update_plugins must not create installed_plugins.json"
+fi
+
+# ── Case 31: malformed installed_plugins.json → no calls, exit 0, bytes kept ─
+new_provision_case malformed-metadata
+make_fake_claude
+seed_marketplace 4.7.1
+printf 'not json {' > "${PLUGINS_DIR}/installed_plugins.json"
+cp "${PLUGINS_DIR}/installed_plugins.json" "${WORK}/malformed-metadata/original.json"
+echo "case: malformed installed_plugins.json is left byte-identical"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci cenci-watch 2>/dev/null
+SC_RC=$?
+assert_same "malformed metadata: update_plugins returns 0" 0 "${SC_RC}"
+assert_log_count "malformed metadata: no update call" "^plugin update " 0
+if cmp -s "${PLUGINS_DIR}/installed_plugins.json" "${WORK}/malformed-metadata/original.json"; then
+    pass
+else
+    fail "malformed metadata: installed_plugins.json was modified"
+fi
+
+# ── Case 32: two stale local records with different paths → two calls ─
+new_provision_case two-local-paths
+make_fake_claude
+seed_marketplace 4.7.1
+SC_PROJ_A="${WORK}/two-local-paths/project-a"
+SC_PROJ_B="${WORK}/two-local-paths/project-b"
+mkdir -p "${SC_PROJ_A}" "${SC_PROJ_B}"
+seed_installed cenci 4.7.1
+seed_record cenci 4.0.0 local "${SC_PROJ_A}"
+seed_record cenci 4.0.0 local "${SC_PROJ_B}"
+echo "case: two stale local records each get their own update from their own directory"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
+assert_log_count "two locals: two local-scope updates" "^plugin update cenci@cenci --scope local$" 2
+assert_log_count "two locals: exactly two update calls" "^plugin update " 2
+assert_cwd_logged "two locals: first runs from its path" "plugin update cenci@cenci --scope local" "${SC_PROJ_A}"
+assert_cwd_logged "two locals: second runs from its path" "plugin update cenci@cenci --scope local" "${SC_PROJ_B}"
+assert_file_jq "two locals: both records are refreshed" "${PLUGINS_DIR}/installed_plugins.json" \
+    '[.plugins["cenci@cenci"][] | select(.scope == "local")] | length == 2 and (map(.version == "4.7.1") | all)'
+
+# ── Case 33: duplicate stale records of one target → one call per target ─
+new_provision_case duplicate-targets
+make_fake_claude
+seed_marketplace 4.7.1
+SC_PROJ="${WORK}/duplicate-targets/project"
+mkdir -p "${SC_PROJ}"
+seed_installed cenci 4.0.0
+seed_record cenci 3.0.0 user
+seed_record cenci 4.0.0 local "${SC_PROJ}"
+seed_record cenci 3.5.0 local "${SC_PROJ}"
+echo "case: duplicate stale records of the same target share one update call"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
+assert_log_count "duplicates: one user-scope update" "^plugin update cenci@cenci --scope user$" 1
+assert_log_count "duplicates: one local-scope update" "^plugin update cenci@cenci --scope local$" 1
+assert_log_count "duplicates: exactly two update calls" "^plugin update " 2
+
+# ── Case 34: a record with no scope key counts as user ─
+new_provision_case legacy-no-scope
+make_fake_claude
+seed_marketplace 4.7.1
+SC_LEGACY_PATH="$(seed_cache cenci/cenci/4.0.0)"
+jq -n --arg path "${SC_LEGACY_PATH}" \
+    '{version:2, plugins:{"cenci@cenci":[{installPath:$path, version:"4.0.0"}]}}' \
+    > "${PLUGINS_DIR}/installed_plugins.json"
+echo "case: a stale record without a scope key is refreshed as user scope"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
+assert_log_count "legacy: one user-scope update" "^plugin update cenci@cenci --scope user$" 1
+assert_log_count "legacy: exactly one update call" "^plugin update " 1
+assert_file_jq "legacy: the record ends at the marketplace version" "${PLUGINS_DIR}/installed_plugins.json" \
+    '.plugins["cenci@cenci"] | length == 1 and .[0].version == "4.7.1"'
+
+# ── Case 35: provision with only a local record → one user-scope install ─
+new_provision_case provision-local-only
+make_fake_claude
+mkdir -p "${PLUGINS_DIR}/marketplaces/cenci"
+SC_PROJ="${WORK}/provision-local-only/project"
+mkdir -p "${SC_PROJ}"
+seed_record cenci 4.7.1 local "${SC_PROJ}"
+SC_LOCAL_BEFORE="$(scope_records cenci local)"
+echo "case: a local-only record does not suppress the user-scope install"
+PATH="${FAKE_BIN}:${PATH}" provision_plugins "${PLUGINS_DIR}" cenci matteobortolazzo/cenci cenci
+assert_log_count "local-only: one user-scope install" "^plugin install cenci@cenci --scope user$" 1
+assert_log_count "local-only: exactly one install call" "^plugin install " 1
+assert_file_jq "local-only: a user-scope record now exists" "${PLUGINS_DIR}/installed_plugins.json" \
+    '[.plugins["cenci@cenci"][] | select(.scope == "user")] | length == 1'
+assert_same "local-only: the local record survives unchanged" "${SC_LOCAL_BEFORE}" "$(scope_records cenci local)"
+
+# ── Case 36: a record with no version key is stale ───────────────
+new_provision_case versionless-records
+make_fake_claude
+seed_marketplace 4.7.1
+SC_PROJ="${WORK}/versionless-records/project"
+mkdir -p "${SC_PROJ}"
+seed_installed cenci 4.0.0
+seed_record cenci 4.0.0 local "${SC_PROJ}"
+# Strip the version key from every record so a null version must differ from
+# the marketplace's 4.7.1 (seed helpers always write one).
+jq 'del(.plugins[][].version)' "${PLUGINS_DIR}/installed_plugins.json" \
+    > "${PLUGINS_DIR}/installed_plugins.json.tmp" \
+    && mv "${PLUGINS_DIR}/installed_plugins.json.tmp" "${PLUGINS_DIR}/installed_plugins.json"
+assert_file_jq "versionless: precondition, no record carries a version" "${PLUGINS_DIR}/installed_plugins.json" \
+    '[.plugins["cenci@cenci"][] | has("version")] | any | not'
+echo "case: a record without a version key is refreshed"
+PATH="${FAKE_BIN}:${PATH}" update_plugins "${PLUGINS_DIR}" cenci 0 cenci
+assert_log_count "versionless: one user-scope update" "^plugin update cenci@cenci --scope user$" 1
+assert_log_count "versionless: one local-scope update" "^plugin update cenci@cenci --scope local$" 1
+assert_log_count "versionless: exactly two update calls" "^plugin update " 2
+assert_file_jq "versionless: every record ends at the marketplace version" "${PLUGINS_DIR}/installed_plugins.json" \
+    '.plugins["cenci@cenci"] | length == 2 and (map(.version == "4.7.1") | all)'
+
+# ── Case 37: provisioning treats scope-less records as user scope ─
+new_provision_case provision-legacy-no-scope
+make_fake_claude
+mkdir -p "${PLUGINS_DIR}/marketplaces/cenci"
+seed_installed cenci 4.7.1
+seed_installed cenci-watch 4.7.1
+# Strip the scope key from every record (seed helpers always write one) so only
+# the (.scope // "user") default can make provisioning see a user-scope record.
+jq 'del(.plugins[][].scope)' "${PLUGINS_DIR}/installed_plugins.json" \
+    > "${PLUGINS_DIR}/installed_plugins.json.tmp" \
+    && mv "${PLUGINS_DIR}/installed_plugins.json.tmp" "${PLUGINS_DIR}/installed_plugins.json"
+assert_file_jq "provision-legacy: precondition, no record carries a scope" "${PLUGINS_DIR}/installed_plugins.json" \
+    '[.plugins[][] | has("scope")] | length == 2 and (any | not)'
+SC_LEGACY_BEFORE="$(jq -S -c . "${PLUGINS_DIR}/installed_plugins.json")"
+echo "case: scope-less records suppress the user-scope install"
+PATH="${FAKE_BIN}:${PATH}" provision_plugins "${PLUGINS_DIR}" cenci matteobortolazzo/cenci cenci cenci-watch
+assert_log_count "provision-legacy: zero install calls" "^plugin install " 0
+assert_same "provision-legacy: the records are unchanged" "${SC_LEGACY_BEFORE}" "$(jq -S -c . "${PLUGINS_DIR}/installed_plugins.json")"
 
 ####################################################################
 # Codex plugin provisioning/update tests
@@ -760,7 +1230,7 @@ make_fake_claude
 echo "case: Claude provisions exactly the listed subset"
 PATH="${FAKE_BIN}:${PATH}" CENCI_SANDBOX_PLUGINS=cenci ep_provision_claude
 INSTALL_CALLS="$(grep -c "^plugin install " "${CLAUDE_FAKE_LOG}" || true)"
-if [[ "${INSTALL_CALLS}" -eq 1 ]] && grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if [[ "${INSTALL_CALLS}" -eq 1 ]] && grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected exactly one 'plugin install cenci@cenci', got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -775,7 +1245,7 @@ new_provision_case plugins-claude-unset
 make_fake_claude
 echo "case: Claude unset list provisions the default pair"
 PATH="${FAKE_BIN}:${PATH}" ep_provision_claude
-if grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}" && grep -q "^plugin install cenci-watch@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}" && grep -q "^plugin install cenci-watch@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected both installs for an unset list, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -804,7 +1274,7 @@ seed_installed cenci-watch 4.0.0
 echo "case: Claude update refreshes only the listed subset"
 PATH="${FAKE_BIN}:${PATH}" CENCI_SANDBOX_PLUGINS=cenci ep_update_claude
 UPDATE_CALLS="$(grep -c "^plugin update " "${CLAUDE_FAKE_LOG}" || true)"
-if [[ "${UPDATE_CALLS}" -eq 1 ]] && grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if [[ "${UPDATE_CALLS}" -eq 1 ]] && grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected only 'plugin update cenci@cenci' with both plugins stale, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -817,7 +1287,7 @@ seed_installed cenci 4.0.0
 seed_installed cenci-watch 4.0.0
 echo "case: Claude update with an unset list refreshes the default pair"
 PATH="${FAKE_BIN}:${PATH}" ep_update_claude
-if grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}" && grep -q "^plugin update cenci-watch@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}" && grep -q "^plugin update cenci-watch@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected both updates for an unset list, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -940,8 +1410,8 @@ echo "case: Claude provision with a padded pair installs exactly both plugins"
 PATH="${FAKE_BIN}:${PATH}" CENCI_SANDBOX_PLUGINS="${PADDED_PAIR}" ep_provision_claude
 INSTALL_CALLS="$(grep -c "^plugin install " "${CLAUDE_FAKE_LOG}" || true)"
 if [[ "${INSTALL_CALLS}" -eq 2 ]] \
-    && grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}" \
-    && grep -q "^plugin install cenci-watch@cenci$" "${CLAUDE_FAKE_LOG}"; then
+    && grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}" \
+    && grep -q "^plugin install cenci-watch@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected exactly the two named installs for a padded pair, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -952,7 +1422,7 @@ make_fake_claude
 echo "case: Claude provision with a padded single value installs only that plugin"
 PATH="${FAKE_BIN}:${PATH}" CENCI_SANDBOX_PLUGINS="${PADDED_ONE}" ep_provision_claude
 INSTALL_CALLS="$(grep -c "^plugin install " "${CLAUDE_FAKE_LOG}" || true)"
-if [[ "${INSTALL_CALLS}" -eq 1 ]] && grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if [[ "${INSTALL_CALLS}" -eq 1 ]] && grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected exactly one 'plugin install cenci@cenci' for a padded single value, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -982,8 +1452,8 @@ echo "case: Claude update with a padded pair refreshes exactly both plugins"
 PATH="${FAKE_BIN}:${PATH}" CENCI_SANDBOX_PLUGINS="${PADDED_PAIR}" ep_update_claude
 UPDATE_CALLS="$(grep -c "^plugin update " "${CLAUDE_FAKE_LOG}" || true)"
 if [[ "${UPDATE_CALLS}" -eq 2 ]] \
-    && grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}" \
-    && grep -q "^plugin update cenci-watch@cenci$" "${CLAUDE_FAKE_LOG}"; then
+    && grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}" \
+    && grep -q "^plugin update cenci-watch@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected exactly the two named updates for a padded pair, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -997,7 +1467,7 @@ seed_installed cenci-watch 4.0.0
 echo "case: Claude update with a padded single value refreshes only that plugin"
 PATH="${FAKE_BIN}:${PATH}" CENCI_SANDBOX_PLUGINS="${PADDED_ONE}" ep_update_claude
 UPDATE_CALLS="$(grep -c "^plugin update " "${CLAUDE_FAKE_LOG}" || true)"
-if [[ "${UPDATE_CALLS}" -eq 1 ]] && grep -q "^plugin update cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if [[ "${UPDATE_CALLS}" -eq 1 ]] && grep -q "^plugin update cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected only 'plugin update cenci@cenci' for a padded single value, got: $(cat "${CLAUDE_FAKE_LOG}")"
@@ -1140,7 +1610,7 @@ new_provision_case explicit-agent-cli-claude
 make_fake_claude
 echo "case: explicit CENCI_AGENT_CLI still resolves to the fake claude"
 CENCI_AGENT_CLI="${FAKE_BIN}/claude" PATH="${FAKE_BIN}:${PATH}" provision_plugins "${PLUGINS_DIR}" cenci matteobortolazzo/cenci cenci
-if grep -q "^plugin install cenci@cenci$" "${CLAUDE_FAKE_LOG}"; then
+if grep -q "^plugin install cenci@cenci --scope user$" "${CLAUDE_FAKE_LOG}"; then
     pass
 else
     fail "expected CENCI_AGENT_CLI=${FAKE_BIN}/claude to invoke the fake claude: $(cat "${CLAUDE_FAKE_LOG}")"

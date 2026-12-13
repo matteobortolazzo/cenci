@@ -153,7 +153,12 @@ heal_plugin_installs() {
 # `claude plugin install <plugin>@<marketplace>` populates the cache and
 # writes correct metadata — even when metadata already claims the plugin is
 # installed. So provision_plugins stops trusting the settings-driven path
-# and calls the CLI directly. Never blocks container start: a missing
+# and calls the CLI directly. The install is always `--scope user`, because
+# user is the only scope that applies to every project path — /workspace and
+# every worktree under it — while a local/project record loads only for its
+# own projectPath. A plugin therefore counts as installed only when a
+# user-scope record exists; a volume holding just a local record still gets the
+# user-scope install. Never blocks container start: a missing
 # `claude` binary (Codex-agent containers mount none) or an offline/failed
 # CLI call just warns to stderr and returns 0.
 provision_plugins() {
@@ -180,10 +185,13 @@ provision_plugins() {
     local plugin key
     for plugin in "$@"; do
         key="${plugin}@${marketplace_name}"
-        if [[ -f "${meta}" ]] && jq -e --arg key "${key}" '(.plugins // {})[$key] // [] | length > 0' "${meta}" >/dev/null 2>&1; then
+        # Only a user-scope record counts as installed: a project/local record
+        # applies to one project path, so a volume holding only that still
+        # needs the user-scope install every other path loads.
+        if [[ -f "${meta}" ]] && jq -e --arg key "${key}" '[(.plugins // {})[$key] // [] | arrays | .[] | objects | select((.scope // "user") == "user")] | length > 0' "${meta}" >/dev/null 2>&1; then
             continue
         fi
-        if ! "${agent_cli}" plugin install "${key}" >/dev/null 2>&1; then
+        if ! "${agent_cli}" plugin install "${key}" --scope user >/dev/null 2>&1; then
             echo "warning: failed to install plugin ${key}; it may be unavailable this session" >&2
         fi
     done
@@ -196,10 +204,22 @@ provision_plugins() {
 # provision_plugins only installs what's missing — it never version-checks, so
 # an existing home volume would keep stale plugins forever while the
 # marketplace auto-bumps on every push to main. This refreshes the marketplace
-# clone (`claude plugin marketplace update`, the only network step), then calls
-# `claude plugin update` only for plugins whose installed version differs from
-# the refreshed clone's marketplace.json — so a current volume costs exactly
-# one git pull, and nothing else.
+# clone (`claude plugin marketplace update`, the only network step), then
+# checks every install record of each plugin on its own against the refreshed
+# clone's marketplace.json. Each stale user/project/local target gets exactly
+# one `claude plugin update <key> --scope <scope>`; a record already at the
+# marketplace version gets none — so a current volume costs exactly one git
+# pull, and nothing else.
+#
+# Scope matters: without --scope the CLI updates only the most specific record
+# for the current project, leaving a stale record in another scope (typically
+# user, which every worktree loads) untouched. A local/project update runs from
+# inside the record's projectPath, in a subshell so the caller's directory is
+# unchanged; an unusable projectPath (empty, absent, relative, missing) warns
+# and is skipped. managed records are never touched, and an unrecognized scope
+# (including an empty or non-word one, shown as `invalid`) warns and is skipped.
+# A record with no scope counts as user. An installed_plugins.json whose shape
+# can't be read warns per plugin and moves on.
 #
 # The whole pass is TTL-gated on a stamp file so rapid stop/start cycles stay
 # quiet: <ttl-minutes> 0 forces it (the manual `cenci sandbox update-plugins`
@@ -235,20 +255,57 @@ update_plugins() {
     jq -e . "${manifest}" >/dev/null 2>&1 || return 0
     jq -e . "${meta}" >/dev/null 2>&1 || return 0
 
-    local plugin key desired
+    local plugin key desired stale scope project_path
     for plugin in "$@"; do
         key="${plugin}@${marketplace_name}"
         desired="$(jq -r --arg name "${plugin}" '[.plugins[]? | select(.name == $name) | .version][0] // empty' "${manifest}")"
         [[ -n "${desired}" ]] || continue
-        # Not installed at all → provision_plugins' job, not ours.
-        jq -e --arg key "${key}" '(.plugins // {})[$key] // [] | length > 0' "${meta}" >/dev/null 2>&1 || continue
-        # Any record already at the marketplace version → up to date.
-        if jq -e --arg key "${key}" --arg v "${desired}" '(.plugins // {})[$key] // [] | any(.version == $v)' "${meta}" >/dev/null 2>&1; then
+        # Distinct stale (scope, projectPath) targets, \x1f-separated so an
+        # empty projectPath survives `read`. Computed in full before any CLI
+        # call, which rewrites the file. Not installed at all → no output →
+        # provision_plugins' job, not ours. The scope comes from an
+        # agent-writable file and is echoed in a warning that reaches the host
+        # terminal, so anything but a short lowercase word (an empty string, an
+        # escape sequence, a newline) becomes the literal `invalid`.
+        if ! stale="$(jq -r --arg key "${key}" --arg v "${desired}" '
+            [ (.plugins // {})[$key] // [] | arrays | .[] | objects
+              | select(.version != $v)
+              | ((.scope // "user") | tostring | if test("\\A[a-z]{1,16}\\z") then . else "invalid" end) as $s
+              | [ $s,
+                  (if $s == "user" then ""
+                   else ((.projectPath // "") | tostring | if test("[\n\u001f]") then "" else . end)
+                   end) ]
+            ] | unique | .[] | join("\u001f")
+        ' "${meta}" 2>/dev/null)"; then
+            echo "warning: could not read install records for ${key}; it may be stale this session" >&2
             continue
         fi
-        if ! "${agent_cli}" plugin update "${key}" >/dev/null 2>&1; then
-            echo "warning: failed to update plugin ${key}; it may be stale this session" >&2
-        fi
+        [[ -n "${stale}" ]] || continue
+        while IFS=$'\x1f' read -r scope project_path; do
+            # The jq above never yields an empty scope, so this only skips a
+            # genuinely blank here-string line, never a stale record.
+            [[ -n "${scope}" ]] || continue
+            case "${scope}" in
+                user)
+                    "${agent_cli}" plugin update "${key}" --scope user </dev/null >/dev/null 2>&1 || {
+                        echo "warning: failed to update plugin ${key} at scope ${scope}; it may be stale this session" >&2
+                    }
+                    ;;
+                local | project)
+                    if [[ "${project_path}" != /* || ! -d "${project_path}" ]]; then
+                        echo "warning: skipping plugin ${key} at scope ${scope}: projectPath is not an existing directory; that record stays stale this session" >&2
+                        continue
+                    fi
+                    ( cd -- "${project_path}" && "${agent_cli}" plugin update "${key}" --scope "${scope}" ) </dev/null >/dev/null 2>&1 || {
+                        echo "warning: failed to update plugin ${key} at scope ${scope}; it may be stale this session" >&2
+                    }
+                    ;;
+                managed) ;;
+                *)
+                    echo "warning: skipping plugin ${key}: unrecognized install scope '${scope}'; that record stays stale this session" >&2
+                    ;;
+            esac
+        done <<< "${stale}"
     done
 
     return 0

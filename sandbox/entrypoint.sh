@@ -356,12 +356,15 @@ esac
 # ── Keep plugins current (TTL-gated) ──────────────────────────────
 # provision_plugins only installs what's missing, so an existing home volume
 # would keep stale plugins forever while the marketplace auto-bumps on every
-# push to main. update_plugins refreshes the marketplace clone (one git pull)
-# and bumps only the plugins whose installed version differs, gated by a
-# 30-minute stamp so rapid stop/start cycles make zero network calls. Forced
-# variant (ttl 0) is `cenci sandbox update-plugins`. Same guarantee as above:
-# failures warn to stderr and never block container start. Same configurable
-# plugin list as above: an empty list skips the refresh entirely.
+# push to main. update_plugins refreshes the marketplace clone (one git pull),
+# then checks every install record of each plugin on its own and runs one
+# `plugin update --scope <scope>` per stale user/project/local record (managed
+# is never touched), local/project from inside the record's projectPath. It is
+# gated by a 30-minute stamp so rapid stop/start cycles make zero network
+# calls. Forced variant (ttl 0) is `cenci sandbox update-plugins`. Same
+# guarantee as above: failures warn to stderr and never block container start.
+# Same configurable plugin list as above: an empty list skips the refresh
+# entirely.
 case "${CENCI_SANDBOX_AGENT:-claude}" in
 codex)
     # shellcheck disable=SC2086 # unquoted on purpose: the launcher validates the value against a closed set of plugin names, and word splitting yields one argument per plugin
