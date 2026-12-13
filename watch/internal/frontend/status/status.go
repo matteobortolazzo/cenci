@@ -108,6 +108,8 @@ type Config struct {
 	SymbolEscalated       string
 	SymbolDispatch        string
 	SymbolDispatchRunning string
+	// BabysitNeedsInput (#1713) counts the babysit supervisors waiting for a human.
+	BabysitNeedsInput func() *int
 }
 
 // output is the Waybar custom module JSON protocol.
@@ -121,6 +123,10 @@ type output struct {
 	// ModelSwitches (#1179) carries one entry per session that has model
 	// switches. Omitted when no session has one; the tooltip is unchanged.
 	ModelSwitches []SessionModelSwitches `json:"model_switches,omitempty"`
+	// BabysitNeedsInput (#1713) is how many babysit supervisors wait for a
+	// human, 0 included. Omitted when Config.BabysitNeedsInput is unset or
+	// answers nil; the text, tooltip and class are unchanged.
+	BabysitNeedsInput *int `json:"babysit_needs_input,omitempty"`
 }
 
 // SessionModelSwitches is the widget JSON entry for one session's model
@@ -180,8 +186,17 @@ func Run(cfg Config) error {
 	return printJSON(out)
 }
 
-// Format converts a state snapshot into Waybar output.
+// Format converts a state snapshot into Waybar output. The babysit count is read
+// only for a module that is shown, and only here, after a snapshot exists.
 func Format(snap *ipc.StateSnapshot, cfg Config) output {
+	out := formatSnapshot(snap, cfg)
+	if out.Alt != "none" && cfg.BabysitNeedsInput != nil {
+		out.BabysitNeedsInput = cfg.BabysitNeedsInput()
+	}
+	return out
+}
+
+func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	dispatchGlyph, dispatchLine := formatDispatch(cfg, snap.Dispatch)
 	dispatchEnabled := snap.Dispatch != nil && snap.Dispatch.Enabled
 

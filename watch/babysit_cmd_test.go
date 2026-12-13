@@ -18,6 +18,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -460,5 +461,327 @@ func TestBabysitUsageLinesNameTheLaunchTargetFlags(t *testing.T) {
 	}
 	if !strings.Contains(babysitStatusUsage, "--json") {
 		t.Errorf("status usage %q lacks --json", babysitStatusUsage)
+	}
+}
+
+// --- cenci babysit list (#1713) ----------------------------------------------
+
+// listCLI is one run of the real binary: its streams and exit code.
+type listCLI struct {
+	stdout, stderr string
+	code           int
+}
+
+// buildBabysitListBinary builds the cenci binary once per test. This file is
+// package main, so it cannot see main_test.go's binaryPath.
+func buildBabysitListBinary(t *testing.T) string {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "cenci")
+	build := exec.Command("go", "build", "-o", bin, ".")
+	build.Stderr = os.Stderr
+	if err := build.Run(); err != nil {
+		t.Fatalf("build binary: %v", err)
+	}
+	return bin
+}
+
+// runBabysitListCLI runs bin with an isolated home, state and socket directory
+// (watch/docs/test-isolation.md), so a run never reads the developer's real
+// babysit directory. stateHome is XDG_STATE_HOME and sandbox is CENCI_SANDBOX.
+func runBabysitListCLI(t *testing.T, bin, stateHome, sandbox string, args ...string) listCLI {
+	t.Helper()
+	root := t.TempDir()
+	cmd := exec.Command(bin, args...)
+	cmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + filepath.Join(root, "home"),
+		"XDG_CONFIG_HOME=" + filepath.Join(root, "config"),
+		"XDG_STATE_HOME=" + stateHome,
+		"CENCI_SOCKET_DIR=" + filepath.Join(root, "run"),
+		"CENCI_SANDBOX=" + sandbox,
+	}
+	var stdout, stderr strings.Builder
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	code := 0
+	if err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("run %v: %v", args, err)
+		}
+		code = exitErr.ExitCode()
+	}
+	return listCLI{stdout: stdout.String(), stderr: stderr.String(), code: code}
+}
+
+// writeListState writes a state file under dir the way a supervisor names it.
+func writeListState(t *testing.T, dir, repo, pr, body string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256([]byte(repo))
+	path := filepath.Join(dir, hex.EncodeToString(sum[:6])+"-"+pr+".json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stoppedState(repo, pr, extra string) string {
+	return `{"schemaVersion":2,"pr":"` + pr + `","repo":"` + repo + `","agent":"claude","status":"stopped","updatedAt":"2026-12-01T10:00:00Z"` + extra + `}`
+}
+
+// preHoldReasonState is a state a supervisor that predates hold reasons wrote: not
+// stopped, no pid and no waitReasonSupport flag.
+func preHoldReasonState(repo, pr string) string {
+	return `{"schemaVersion":2,"pr":"` + pr + `","repo":"` + repo + `","agent":"claude","status":"running","updatedAt":"2026-12-01T10:00:00Z"}`
+}
+
+// P27: a missing or empty state directory prints the no-supervisors line (text)
+// or `[]` (--json), exits 0 and writes nothing to stderr.
+func TestBabysitListEmptyOrMissingDirectory(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	for _, tc := range []struct {
+		name    string
+		prepare func(dir string)
+	}{
+		{"missing directory", func(string) {}},
+		{"empty directory", func(dir string) {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"only non-state files", func(dir string) {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		for _, jsonOut := range []bool{false, true} {
+			name := tc.name + " text"
+			want := "No armed babysit supervisors.\n"
+			args := []string{"babysit", "list"}
+			if jsonOut {
+				name, want = tc.name+" json", "[]\n"
+				args = append(args, "--json")
+			}
+			t.Run(name+" via --state-dir", func(t *testing.T) {
+				dir := filepath.Join(t.TempDir(), "state")
+				tc.prepare(dir)
+				got := runBabysitListCLI(t, bin, t.TempDir(), "", append(args, "--state-dir", dir)...)
+				if got.code != 0 || got.stdout != want || got.stderr != "" {
+					t.Errorf("got code %d stdout %q stderr %q, want code 0 stdout %q and no stderr", got.code, got.stdout, got.stderr, want)
+				}
+			})
+			t.Run(name+" via XDG_STATE_HOME", func(t *testing.T) {
+				home := t.TempDir()
+				tc.prepare(filepath.Join(home, "cenci", "babysit"))
+				got := runBabysitListCLI(t, bin, home, "", args...)
+				if got.code != 0 || got.stdout != want || got.stderr != "" {
+					t.Errorf("got code %d stdout %q stderr %q, want code 0 stdout %q and no stderr", got.code, got.stdout, got.stderr, want)
+				}
+			})
+		}
+	}
+}
+
+// A malformed invocation exits 2 with the usage line and prints nothing on
+// stdout (docs/cli-conventions.md).
+func TestBabysitListUsageErrorsExitTwo(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"extra argument", []string{"babysit", "list", "extra"}},
+		{"unknown flag", []string{"babysit", "list", "--bogus"}},
+		{"state-dir without a value", []string{"babysit", "list", "--state-dir"}},
+		{"json with a non-boolean value", []string{"babysit", "list", "--json=maybe"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := runBabysitListCLI(t, bin, t.TempDir(), "", tc.args...)
+			if got.code != 2 {
+				t.Errorf("exit code = %d, want 2; stderr = %q", got.code, got.stderr)
+			}
+			if !strings.Contains(got.stderr, "cenci babysit list: usage: cenci babysit list [--json] [--state-dir <dir>]") {
+				t.Errorf("stderr = %q, want the list usage line", got.stderr)
+			}
+			if got.stdout != "" {
+				t.Errorf("stdout = %q, want empty", got.stdout)
+			}
+		})
+	}
+}
+
+// P31: inside a sandbox the verb exits 1 with one line saying it is host-only,
+// and prints no row even when the directory holds state.
+func TestBabysitListRefusedInsideASandbox(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	for _, extra := range [][]string{nil, {"--json"}} {
+		t.Run(strings.Join(append([]string{"list"}, extra...), " "), func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "state")
+			writeListState(t, dir, "o/r", "7", stoppedState("o/r", "7", ""))
+			args := append([]string{"babysit", "list", "--state-dir", dir}, extra...)
+
+			got := runBabysitListCLI(t, bin, t.TempDir(), "1", args...)
+
+			if got.code != 1 {
+				t.Errorf("exit code = %d, want 1; stderr = %q", got.code, got.stderr)
+			}
+			if got.stdout != "" {
+				t.Errorf("stdout = %q, want empty", got.stdout)
+			}
+			line := strings.TrimSuffix(got.stderr, "\n")
+			if line == "" || strings.Contains(line, "\n") || !strings.Contains(line, "host-only") {
+				t.Errorf("stderr = %q, want exactly one line saying the verb is host-only", got.stderr)
+			}
+		})
+	}
+}
+
+// P1: one text row per state file, sorted by repo then PR, carrying the repo, PR,
+// status and hold reason; files that are not *.json are not state.
+func TestBabysitListPrintsOneRowPerStateFile(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	dir := filepath.Join(t.TempDir(), "state")
+	writeListState(t, dir, "o/b", "7", preHoldReasonState("o/b", "7"))
+	writeListState(t, dir, "o/a", "12", stoppedState("o/a", "12", `,"waitReasonSupport":true,"waitReason":"workflow launch failed","waitDetail":"merge-repair attempts: 1/3"`))
+	writeListState(t, dir, "o/a", "3", stoppedState("o/a", "3", `,"waitReasonSupport":true`))
+	writeListState(t, dir, "o/c", "9", stoppedState("o/c", "9", ""))
+	if err := os.WriteFile(filepath.Join(dir, "notes.txt"), []byte("not state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := runBabysitListCLI(t, bin, t.TempDir(), "", "babysit", "list", "--state-dir", dir)
+
+	if got.code != 0 || got.stderr != "" {
+		t.Fatalf("code %d stderr %q, want 0 and none", got.code, got.stderr)
+	}
+	lines := strings.Split(strings.TrimSuffix(got.stdout, "\n"), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("got %d lines, want 4:\n%s", len(lines), got.stdout)
+	}
+	for i, prefix := range []string{
+		"o/a #3 | not running | hold: -",
+		"o/a #12 | not running | hold: workflow launch failed — merge-repair attempts: 1/3",
+		"o/b #7 | not running | hold: not recorded",
+		// The state `cenci babysit stop` leaves was written by the current binary:
+		// it has no hold, so it is not an old state.
+		"o/c #9 | not running | hold: -",
+	} {
+		if !strings.HasPrefix(lines[i], prefix) {
+			t.Errorf("line %d = %q, want prefix %q", i, lines[i], prefix)
+		}
+	}
+}
+
+// P2: --json is one array of objects under the fixed keys, all always present.
+func TestBabysitListJSONCarriesTheFixedKeys(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	dir := filepath.Join(t.TempDir(), "state")
+	writeListState(t, dir, "o/r", "7", preHoldReasonState("o/r", "7"))
+
+	got := runBabysitListCLI(t, bin, t.TempDir(), "", "babysit", "list", "--json", "--state-dir", dir)
+
+	if got.code != 0 {
+		t.Fatalf("exit code = %d; stderr = %q", got.code, got.stderr)
+	}
+	if strings.Count(got.stdout, "\n") != 1 {
+		t.Errorf("stdout = %q, want one line", got.stdout)
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal([]byte(got.stdout), &rows); err != nil {
+		t.Fatalf("stdout is not a JSON array: %v\n%s", err, got.stdout)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("got %d rows, want 1", len(rows))
+	}
+	for _, key := range []string{
+		"repo", "pr", "status", "holdReason", "holdDetail", "clearCommand", "automergeDecision",
+		"automergeStage", "automergeReason", "lastTickAt", "nextCheckAt", "probeIntervalSeconds",
+	} {
+		if _, ok := rows[0][key]; !ok {
+			t.Errorf("key %q is missing from %v", key, rows[0])
+		}
+	}
+	if len(rows[0]) != 12 {
+		t.Errorf("row has %d keys, want exactly the 12 fixed ones: %v", len(rows[0]), rows[0])
+	}
+	if rows[0]["pr"] != "7" || rows[0]["repo"] != "o/r" || rows[0]["status"] != "not running" || rows[0]["holdReason"] != "not recorded" {
+		t.Errorf("row = %v", rows[0])
+	}
+}
+
+// P28: an unreadable or malformed state file is a `state unreadable` row (its PR
+// from the file name, else `?`), the other rows still print and the verb exits 1.
+func TestBabysitListUnreadableStateExitsOneAndKeepsOtherRows(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	dir := filepath.Join(t.TempDir(), "state")
+	writeListState(t, dir, "o/r", "7", stoppedState("o/r", "7", ""))
+	for name, body := range map[string]string{"deadbeef0000-9.json": "{not json", "garbage.json": ""} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	text := runBabysitListCLI(t, bin, t.TempDir(), "", "babysit", "list", "--state-dir", dir)
+	if text.code != 1 {
+		t.Errorf("text: exit code = %d, want 1; stderr = %q", text.code, text.stderr)
+	}
+	if !strings.Contains(text.stderr, "unreadable") {
+		t.Errorf("text: stderr = %q, want it to say a state file is unreadable", text.stderr)
+	}
+	var sawGood, sawNine, sawUnknown bool
+	for _, line := range strings.Split(text.stdout, "\n") {
+		switch {
+		case strings.HasPrefix(line, "o/r #7 | not running"):
+			sawGood = true
+		case strings.Contains(line, "#9 | state unreadable"):
+			sawNine = true
+		case strings.Contains(line, "#? | state unreadable"):
+			sawUnknown = true
+		}
+	}
+	if !sawGood || !sawNine || !sawUnknown {
+		t.Errorf("text rows: good=%v pr9=%v pr?=%v in:\n%s", sawGood, sawNine, sawUnknown, text.stdout)
+	}
+
+	asJSON := runBabysitListCLI(t, bin, t.TempDir(), "", "babysit", "list", "--json", "--state-dir", dir)
+	if asJSON.code != 1 {
+		t.Errorf("json: exit code = %d, want 1; stderr = %q", asJSON.code, asJSON.stderr)
+	}
+	var rows []struct {
+		PR     string `json:"pr"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal([]byte(asJSON.stdout), &rows); err != nil {
+		t.Fatalf("stdout is not a JSON array: %v\n%s", err, asJSON.stdout)
+	}
+	got := map[string]string{}
+	for _, r := range rows {
+		got[r.PR] = r.Status
+	}
+	want := map[string]string{"7": "not running", "9": "state unreadable", "?": "state unreadable"}
+	if len(rows) != 3 || got["7"] != want["7"] || got["9"] != want["9"] || got["?"] != want["?"] {
+		t.Errorf("json rows = %+v, want PR->status %v", rows, want)
+	}
+}
+
+// A directory that cannot be listed is a runtime failure (exit 1, a stderr
+// reason), never an empty list.
+func TestBabysitListUnlistableDirectoryExitsOne(t *testing.T) {
+	bin := buildBabysitListBinary(t)
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	got := runBabysitListCLI(t, bin, t.TempDir(), "", "babysit", "list", "--state-dir", notADir)
+
+	if got.code != 1 || !strings.Contains(got.stderr, "cenci babysit list:") || got.stdout != "" {
+		t.Errorf("code %d stdout %q stderr %q, want exit 1, a `cenci babysit list:` reason and no stdout", got.code, got.stdout, got.stderr)
 	}
 }

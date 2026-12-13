@@ -1096,6 +1096,44 @@ need tmux, so the hold does not block automerge. To move the supervisor yourself
 a live recorded target and otherwise takes the live enrolled session. A legacy-mode repo
 never switches by itself. See [watch/docs/babysit.md](../watch/docs/babysit.md#launch-target-1711).
 
+#### What every supervisor is waiting for
+
+`cenci babysit list` shows, from a host shell, what each armed PR is waiting for and when it is
+checked next, without opening a log. It reads the state files, makes no `gh` call and writes nothing.
+`cenci babysit list --json` prints the same rows as one JSON array (`[]` when nothing is armed), and
+`--state-dir <dir>` reads another directory. Inside a sandbox it exits 1: the supervisors run on the
+host. `cenci status` prints the same rows in a `babysit:` section (`babysit: host only` in a sandbox),
+and `cenci widget-json` carries a `babysit_needs_input` count for a bar widget.
+
+Each row is `<repo> #<pr> | <status> | hold: <reason> | automerge: <decision> (<first failing
+stage>) | last tick | next check`, and a `needs-input` row adds `clear: <command>`. The status is:
+
+| Status | Meaning |
+|---|---|
+| `arming` | The supervisor is still starting |
+| `running` | A live supervisor; the next check is its scheduled tick |
+| `retrying` | The last tick failed and the supervisor is backing off |
+| `needs-input` | It waits for a human; `clear:` names the command (`cenci babysit reset <pr>`, `cenci babysit resolve <pr> <key>`) or `merge by hand` |
+| `not running` | The recorded process is gone, not this PR's supervisor, or the PR was stopped; re-arm with `cenci babysit <pr> --agent <agent>` |
+| `state unreadable` | The state file cannot be read; the other rows still print and the command exits 1 |
+
+A PR with merge conflicts and no running merge-repair shows exactly one of eight hold reasons, in the
+words the supervisor logs, with `merge-repair attempts: <n>/3`:
+
+- the local-mode hold (`local mode off`, `codex unattended handoff unverified` or the invalid-policy text);
+- `PR view unreadable` or `CI checks unreadable`, a failed `gh` read;
+- `has merge conflicts but its head commit SHA is unknown; not opening a new merge-repair window`;
+- `workflow launch failed (<what failed>)` when the pane inventory cannot be read;
+- `repair already dispatched or <kind> window <pr>-<kind> is still running, no new window opened`;
+- `merge repair retry cap reached`, which needs `cenci babysit reset <pr>`;
+- `<reason>; merge-repair waits for capacity`, for example `concurrency cap reached`;
+- `workflow launch failed (<what failed>)` when the launch itself fails.
+
+A tick that ends with no hold clears the reason, so the row shows none rather than a stale one. A
+state written by a supervisor that predates hold reasons shows `not recorded`. A reason carries only
+the leading clause of an error, never a host path. Nothing in these views changes a merge gate or a
+repair budget. Every status, cause and exact wording is in [watch/docs/babysit.md](../watch/docs/babysit.md#listing-supervisors-and-hold-reasons-1713).
+
 ## Knowing a merge was automatic
 
 The log line above lives in the supervisor's own log and expires with it. `gh` merges

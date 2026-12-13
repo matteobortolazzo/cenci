@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
@@ -55,6 +56,7 @@ func runWidgetJSON(args []string) {
 	fs.StringVar(&wcfg.SymbolDispatch, "symbol-dispatch", wcfg.SymbolDispatch, "symbol for the fleet dispatch loop indicator")
 	fs.StringVar(&wcfg.SymbolDispatchRunning, "symbol-dispatch-running", wcfg.SymbolDispatchRunning, "symbol for a fleet dispatch pass actively running")
 	_ = fs.Parse(args)
+	wcfg.BabysitNeedsInput = babysitNeedsInput
 
 	if err := status.Run(wcfg); err != nil {
 		if errors.Is(err, status.ErrNoOutput) {
@@ -147,7 +149,50 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 
 	dstate := dispatch.ResolveDispatchState("", socketPath, io.Discard)
 	b.WriteString(renderDispatchState(dstate))
+	b.WriteString(renderBabysitSection())
 
+	return b.String()
+}
+
+// babysitNeedsInput is the widget's babysit_needs_input source (#1713): how many
+// supervisors wait for a human, or nil, which omits the key, inside a sandbox
+// (the supervisors' state is not there), when the state directory cannot be
+// listed, or when any state file is unreadable (an unreadable file may be a
+// needs-input supervisor, so a count could under-count). status.Run calls it only
+// after it read a snapshot.
+func babysitNeedsInput() *int {
+	if inSandbox() {
+		return nil
+	}
+	rows, unreadable, err := babysit.List("")
+	if err != nil || len(unreadable) > 0 {
+		return nil
+	}
+	n := babysit.NeedsInputCount(rows)
+	return &n
+}
+
+// renderBabysitSection is the `babysit:` part of `cenci status` (#1713): one
+// compact line per supervisor state file, `babysit: none` when nothing is armed,
+// `babysit: unavailable (<reason>)` when the directory cannot be listed and
+// `babysit: host only` inside a sandbox. It reads the state files and nothing
+// else, and never fails the report: an unreadable file is a `state unreadable` line.
+func renderBabysitSection() string {
+	if inSandbox() {
+		return "babysit: host only\n"
+	}
+	rows, _, err := babysit.List("")
+	if err != nil {
+		return fmt.Sprintf("babysit: unavailable (%s)\n", strings.Join(strings.Fields(err.Error()), " "))
+	}
+	if len(rows) == 0 {
+		return "babysit: none\n"
+	}
+	var b strings.Builder
+	b.WriteString("babysit:\n")
+	for _, r := range rows {
+		fmt.Fprintf(&b, "  %s\n", r.StatusLine())
+	}
 	return b.String()
 }
 

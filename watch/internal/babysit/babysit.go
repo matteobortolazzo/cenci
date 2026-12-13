@@ -359,6 +359,23 @@ type State struct {
 	// arming parent clears it, since its record does not attest to its child.
 	WakeSupport bool `json:"wakeSupport,omitempty"`
 
+	// Why the supervisor is waiting (#1713), display-only: `cenci babysit list`
+	// and `status` read them, no gate, budget or delay does, which is why they are
+	// not State.HoldReason (that one forces needs-input and drives polling). All
+	// four are additive `omitempty` fields with no stateSchemaVersion bump. See
+	// waitreason.go.
+	//
+	// WaitReason and WaitDetail are the words the holding site logs and their
+	// detail; ClearCommand is the command that clears a needs-input hold. A tick
+	// clears the three when it starts, so one that ends with no hold leaves none.
+	WaitReason   string `json:"waitReason,omitempty"`
+	WaitDetail   string `json:"waitDetail,omitempty"`
+	ClearCommand string `json:"clearCommand,omitempty"`
+	// WaitReasonSupport is published by the running supervisor after it owns the
+	// lock, like WakeSupport, so a reader tells "no hold" from "this supervisor
+	// predates hold reasons". The arming parent clears it.
+	WaitReasonSupport bool `json:"waitReasonSupport,omitempty"`
+
 	// probe is the tick's one has-session answer for the recorded target (#1711),
 	// never persisted: see recordedTargetProbe.
 	probe *targetProbe
@@ -700,6 +717,7 @@ func Run(o Options) error {
 		s.Agent = o.Agent
 		s.LocalModeSupport = false
 		s.WakeSupport = false
+		s.WaitReasonSupport = false
 		s.Status = "arming"
 		s.PID = 0
 		if ghErr == nil {
@@ -817,6 +835,7 @@ func Run(o Options) error {
 	s.SchemaVersion = stateSchemaVersion
 	s.LocalModeSupport = true
 	s.WakeSupport = true
+	s.WaitReasonSupport = true
 	s.Repo = repo
 	s.Agent = o.Agent
 	s.IntervalSeconds = int64(o.Interval.Seconds())
@@ -844,6 +863,10 @@ func Run(o Options) error {
 	if s.CIRepairPaused || s.HeadMoveHold != nil || branchUpdateHeld(&s) || s.HoldReason != "" {
 		s.Status = "needs-input"
 	}
+	// #1713: the wait recorded by an earlier supervisor is not this one's; a
+	// restarted needs-input supervisor shows its cause before its first tick.
+	clearWait(&s)
+	recordNeedsInput(&s)
 	s.RepoRoot = localRepoRoot()
 	s.LaunchSession, s.LaunchSocket, s.LaunchDir = resolveLaunchTarget(o)
 	// Fill in a blocking verdict + settle clock only when nothing has
@@ -900,6 +923,11 @@ func Run(o Options) error {
 				}
 				capDelay(&s, settings.ceiling)
 			}
+			// #1713: a held supervisor (needs-input) keeps its cause over the
+			// failure's own record; any other status keeps the failing site's, and a
+			// failure at a site that records none still names its status.
+			recordNeedsInput(&s)
+			recordFailedTick(&s)
 			wait := time.Duration(s.CurrentDelaySeconds) * time.Second
 			if !o.Once {
 				recordNextCheck(&s, wait, settings)
@@ -961,6 +989,9 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) (bool, time.Duration, error) {
 	// The pre-step's has-session answer (#1711) is good for this tick only.
 	defer func() { s.probe = nil }()
+	// #1713: this tick records its own wait, so one that ends with no hold leaves
+	// none (P30).
+	clearWait(s)
 	var pr prView
 	if err := ghJSON(&pr, "pr", "view", s.PR, "--repo", s.Repo, "--json", prViewFields); err != nil {
 		s.CIStatus = ciStatusUnknown
@@ -971,6 +1002,9 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		// settle clock as the zero-checks cause).
 		noteChecksUnknown(s, "")
 		recordUpstreamReadFailure(s, reasonUpstreamPRUnreadable, err)
+		// The logged reason only: the log's detail is the gh command line and its
+		// class sits in the condition bracket, neither of them a hold reason.
+		recordWait(s, reasonUpstreamPRUnreadable, conflictDetail(s, false), "")
 		return false, 0, err
 	}
 	if pr.State == "MERGED" || pr.State == "CLOSED" {
@@ -1035,6 +1069,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		s.CIStatus = ciStatusUnknown
 		noteChecksUnknown(s, pr.HeadRefOID)
 		recordUpstreamReadFailure(s, reasonUpstreamChecksUnreadable, err)
+		recordWait(s, reasonUpstreamChecksUnreadable, conflictDetail(s, prConflicting(pr)), "")
 		return false, 0, err
 	}
 	s.CIStatus = ciStatus(checks)
@@ -1053,6 +1088,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// tick; no repair, attention window, branch update or merge may start.
 	if hold := supervisorPolicy(s.Repo).WorkHold(); hold != "" {
 		recordHold(s, hold, "", "")
+		recordWait(s, hold, conflictDetail(s, prConflicting(pr)), "")
 		dropCapacityWait(s)
 		s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, ledgerHeld, ledgerKnown)
 		s.CurrentDelaySeconds = s.IntervalSeconds
@@ -1072,6 +1108,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 				var err error
 				if w, err = observeWorkers(s); err != nil {
 					recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
+					recordFailureWait(s, reasonWorkflowLaunchFailed, err, conflictDetail(s, prConflicting(pr)))
 					return w, err
 				}
 			}
@@ -1131,7 +1168,8 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 			// observes and prints, leaving repair bookkeeping untouched.
 			// reasonHeadSHAUnknown's own automerge hold already covers the
 			// same underlying condition.
-			fmt.Printf("PR #%s has merge conflicts but its head commit SHA is unknown; not opening a new merge-repair window\n", s.PR)
+			fmt.Printf("PR #%s %s\n", s.PR, mergeRepairUnknownHead)
+			recordWait(s, mergeRepairUnknownHead, mergeRepairDetail(s), "")
 			break
 		}
 		outcome, err := repairConflict(s, pr, live)
@@ -1553,7 +1591,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	}
 	needsHuman := needsHumanDiscussionKeys(s)
 	if len(needsHuman) > 0 {
-		workerNotes = append(workerNotes, "the review worker reported blocked or failed (or the comment's author lacks write permission); once handled by a write-access human, run "+resolveHint(s.PR, needsHuman))
+		workerNotes = append(workerNotes, needsHumanNote(s.PR, needsHuman))
 	}
 	// #1711: a recorded launch-target hold keeps it needs-input too, and keeps the
 	// tick actionable, so a held supervisor polls at its armed interval with no
@@ -1566,6 +1604,8 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	if s.HoldReason != "" {
 		actionable = true
 	}
+	// #1713: a needs-input tick records its cause and the command that clears it.
+	recordNeedsInput(s)
 	workerNotes = append(workerNotes, receiptRejections...)
 	// A live writer keeps the tick actionable, holds automerge, and its
 	// unknown-ownership notes lead the recorded AutomergeDetail, after the
@@ -1638,10 +1678,13 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 			s.ConflictRepairSHA = pr.HeadRefOID
 		}
 		s.Status = "running"
-		fmt.Printf("PR #%s has merge conflicts at head commit %s; repair already dispatched or %s, no new window opened\n", s.PR, pr.HeadRefOID, w.describe(s.PR))
+		held := "repair already dispatched or " + w.describe(s.PR) + ", no new window opened"
+		fmt.Printf("PR #%s has merge conflicts at head commit %s; %s\n", s.PR, pr.HeadRefOID, held)
+		recordWait(s, held, mergeRepairDetail(s), "")
 	case s.ConflictFixAttempts >= fixCap:
+		recordWait(s, reasonMergeRepairRetryCap, mergeRepairDetail(s), resetCommand(s.PR))
 		if s.ConflictNotifiedSHA != pr.HeadRefOID {
-			if err := launch(s, "babysit-attention", s.PR+" merge repair retry cap reached", nil); err != nil {
+			if err := launch(s, "babysit-attention", s.PR+" "+reasonMergeRepairRetryCap, nil); err != nil {
 				recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
 				return repairNone, err
 			}
@@ -1656,6 +1699,7 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 		}
 		if err := launch(s, "merge-repair", s.PR, permit); err != nil {
 			recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
+			recordFailureWait(s, reasonWorkflowLaunchFailed, err, mergeRepairDetail(s))
 			return repairNone, err
 		}
 		s.ConflictRepairSHA = pr.HeadRefOID
@@ -2476,8 +2520,9 @@ func stoppedState(s State, repo, pr string) State {
 
 // Status prints the supervisor summary for pr as one JSON object (#1390):
 // from the host state file, or, inside a sandbox, from the host daemon over
-// the event socket (explicit is ignored there). When the state records a hold it
-// also writes the `hold:` line to stderr (#1711); StatusWith(…, true) does not.
+// the event socket (explicit is ignored there). When the state records a hold (the
+// launch-target hold, #1711, or a wait reason, #1713) it also writes the `hold:`
+// line to stderr; StatusWith(…, true) does not.
 func Status(pr, explicit string) error {
 	return StatusWith(pr, explicit, false)
 }
@@ -2535,7 +2580,8 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 		}
 		return ipc.BabysitStatus{}, &classifiedError{class: ErrStateUnreadable, cause: err, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
 	}
-	return ipc.BabysitStatus{
+	holdReason, holdDetail := shownHold(&s)
+	st := ipc.BabysitStatus{
 		PR:                  n,
 		Repo:                repo,
 		Status:              s.Status,
@@ -2544,13 +2590,20 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 		FixCap:              fixCap,
 		SupervisorLive:      s.PID > 0 && processOwned(s.PID, cleanPR),
 		Activity:            activityOf(s, time.Now()),
-		HoldReason:          s.HoldReason,
-		HoldDetail:          s.HoldDetail,
-	}, nil
+		HoldReason:          holdReason,
+		HoldDetail:          holdDetail,
+	}
+	// The next check is the supervisor's own schedule: a state with no live
+	// supervisor has none.
+	if st.SupervisorLive {
+		st.NextCheckAt = s.NextCheckAt
+	}
+	return st, nil
 }
 
 // printStatus writes st as exactly one JSON line on stdout. A status that
-// carries a hold reason also gets `hold: <reason> — <detail>` on stderr (just
+// carries a hold reason -- the launch-target hold (#1711) or a recorded wait
+// reason (#1713) -- also gets `hold: <reason> — <detail>` on stderr (just
 // `hold: <reason>` when there is no detail, as in a status the daemon relayed into
 // a sandbox) unless jsonOnly. HTML escaping is off, so the `<name>` and `<path>`
 // placeholders in a recovery command read as written.

@@ -3527,19 +3527,33 @@ needs no decision reads no pane inventory; it keeps `repairing` for as long as t
 ledger still holds a repair entry of this PR, and drops to `monitoring` once the tick's
 release frees it (the worker is gone). Every other key is unchanged.
 
-While the supervisor is held because its recorded tmux target is gone (#1711, [Launch
-target](docs/babysit.md#launch-target-1711)), the object also carries two keys, both
-omitted otherwise, so the output of a state with no hold is byte-identical to what it was
-(the `status` key reads `needs-input`, as in the example above):
+While the supervisor is held (#1711, #1713), the object also carries `holdReason` and
+`holdDetail`, both omitted otherwise, so the output of a state with no hold is byte-identical to
+what it was. The first hold is the recorded tmux target being gone ([Launch
+target](docs/babysit.md#launch-target-1711); the `status` key reads `needs-input`, as in the
+example above):
 
 ```json
 {"pr":42,"repo":"owner/repo","status":"needs-input","ciFixAttempts":0,"conflictFixAttempts":0,"fixCap":3,"supervisorLive":true,"activity":"needs-input","holdReason":"launch target missing","holdDetail":"session \"work\" on /tmp/tmux-1000/cenci is gone; recreating it resumes the supervisor by itself, or run cenci babysit reset 42 --session <name> --tmux-socket <path>"}
 ```
 
-`holdReason` is `launch target missing`. `holdDetail` names the recorded session, its socket
-and the recovery command. It is a host path, so it is **host only**: a status the host
-daemon relays into a sandbox carries `holdReason` but never `holdDetail`. On the same
-condition stderr also gets one `hold: <reason> — <detail>` line (just `hold: <reason>` when
+`holdReason` is `launch target missing` for that hold, and otherwise the words the supervisor logs
+for what it is waiting on (#1713): one of the eight merge-repair causes, a capacity refusal, or the
+cause of a `needs-input` status (see [Listing supervisors and hold
+reasons](docs/babysit.md#listing-supervisors-and-hold-reasons-1713)). `holdDetail` is the hold's
+detail, for a merge-repair cause `merge-repair attempts: <n>/<cap>`. For `launch target missing` it
+names the recorded session, its socket and the recovery command. That is a host path, so it is
+**host only**: a status the host daemon relays into a sandbox carries `holdReason` but never that
+detail. Every other hold's detail is a path-free template and is relayed. A state with no hold
+(a tick that ended with none clears the record) omits both keys. A state written by a supervisor
+that predates hold reasons omits them too; only `cenci babysit list` shows `not recorded`.
+
+`nextCheckAt` (RFC 3339, #1713) is when the supervisor's next full check runs, present only while
+`supervisorLive` is `true` and the state recorded one (a stopped or dead supervisor has no schedule).
+It is a time, never a duration, and it follows [Waiting between
+ticks](docs/babysit.md#waiting-between-ticks-ceiling-probe-and-wake-1712).
+
+On a hold, stderr also gets one `hold: <reason> — <detail>` line (just `hold: <reason>` when
 there is no detail, as in a sandbox), so a person running the command sees the hold without
 reading JSON. stdout stays exactly one JSON object. `cenci babysit status <pr> --json` prints
 the same stdout and leaves the stderr line out, for a caller that decodes stdout and wants a
@@ -3563,6 +3577,32 @@ missing reply exits 1 and prints the host command `cenci babysit status <pr>`. A
 malformed invocation (no PR, a PR that is not a positive integer, extra arguments)
 exits 2. `--state-dir` is honored on the host and accepted but ignored in a sandbox,
 where the host uses its own state directory.
+
+`cenci babysit list [--json] [--state-dir <dir>]` (#1713) shows on one screen what every
+supervised PR is waiting for and when it is checked next. It prints one row per state file in the
+state directory (default `$XDG_STATE_HOME/cenci/babysit`), sorted by repo then PR:
+
+```console
+$ cenci babysit list
+owner/repo #42 | needs-input | hold: merge repair retry cap reached — merge-repair attempts: 3/3 | clear: cenci babysit reset 42 | automerge: held (label: ticket lacks automerge:ok) | last tick: 2026-12-13T09:30:00Z | next check: 2026-12-13T09:45:00Z probe every 2m
+```
+
+Each row carries the supervisor status (`arming`, `running`, `retrying`, `needs-input`, `not running`
+or `state unreadable`), the hold reason in the words the supervisor logs plus its detail, the command
+that clears a `needs-input` hold (`cenci babysit reset <pr>`, `cenci babysit resolve <pr> <key>`, or
+`merge by hand` when none does), the automerge decision with its first failing stage key, the last
+tick time and the next check (`-` when the supervisor is not running). A state written by a
+supervisor that predates hold reasons shows `not recorded`. `--json` prints one JSON array on one
+line with the fixed keys `repo`, `pr` (a string), `status`, `holdReason`, `holdDetail`,
+`clearCommand`, `automergeDecision`, `automergeStage`, `automergeReason`, `lastTickAt`,
+`nextCheckAt` and `probeIntervalSeconds`, all always present, and `[]` when nothing is armed. It
+makes no `gh` call and writes nothing. It is **host-only**, like `reset`: inside a sandbox it exits 1
+with one line saying so, and there is no daemon relay. A missing or empty directory prints
+`No armed babysit supervisors.` and exits 0. An unreadable or malformed state file is listed with
+status `state unreadable` (the PR from the file name, else `?`), the other rows still print, and the
+command exits 1; a usage error (an unknown flag or an extra argument) exits 2. See [Listing
+supervisors and hold
+reasons](docs/babysit.md#listing-supervisors-and-hold-reasons-1713) for each status and hold reason.
 
 `cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]`
 gives a paused PR a fresh retry budget
@@ -5777,6 +5817,23 @@ consecutive probed passes), the dispatch loop block also prints one
 repo, and none after the session is found again (see
 [Loop toggle](#loop-toggle-cenci-dispatch-loop-onoffstatus)).
 
+The last section is `babysit:` (#1713), read from the babysit state files and nothing else, so it
+needs no daemon and makes no `gh` call. It prints one compact line per armed supervisor, the same
+rows [`cenci babysit list`](#automerge-cenci-babysit) shows:
+
+```console
+babysit:
+  #42 owner/repo needs-input; hold: merge repair retry cap reached; next: 2026-12-13T09:45:00Z
+  #57 owner/repo running; next: 2026-12-13T09:40:00Z
+```
+
+Each line is `#<pr> <repo> <status>[; hold: <reason>]; next: <time or ->`. The `hold:` part is left out
+when the row has no hold, and `next:` is `-` for a supervisor that is not running. The section is a
+single line when there is nothing to list: `babysit: none` when nothing is armed,
+`babysit: unavailable (<reason>)` when the state directory cannot be listed, and `babysit: host only`
+inside a sandbox, where the supervisors' state is not visible. An unreadable state file shows as
+`#<pr> ? state unreadable; next: -`. The section never changes the exit code, which stays 0.
+
 The two indented `context:` and `plan quota (native, session-scoped):` lines appear
 only under a session that has sent a native measurement (see
 [Native measurements in Claude Code](#native-measurements-in-claude-code-nativemeasurements));
@@ -6028,6 +6085,18 @@ even though only SwiftBar currently renders them as color. When no headroom data
 available (budget loop disabled/unconfigured), the `headroom` field and the
 percentage text are both omitted entirely — output is unchanged from before this
 field existed.
+
+#### Babysit needs-input count
+
+The raw JSON carries a top-level `babysit_needs_input` integer (#1713): how many
+[`cenci babysit`](#automerge-cenci-babysit) supervisors are waiting for a human, counted from the
+`needs-input` rows of `cenci babysit list`. It is `0` when none waits (nothing armed included), and
+a missing key means unknown: the key is omitted inside a sandbox (the supervisors' state is on the
+host), when the state directory cannot be listed, when any state file is unreadable (the count could under-count), when the daemon snapshot could not be read, and
+for a hidden module (`alt` is `none`); the count is read only after a snapshot was and only for a
+module that is shown. `text`, `tooltip`, `class` and `alt` are unchanged, so
+a frontend that wants a badge reads the key directly. The widget polls this command, so each
+refresh adds one directory read plus `/proc` reads and no `gh` call.
 
 #### Fleet dispatch indicator
 

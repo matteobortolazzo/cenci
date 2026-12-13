@@ -195,23 +195,30 @@ type BabysitStatusRequest struct {
 // then "repairing" (a live repair worker), then "waiting-for-capacity" (a live
 // capacity wait), then "monitoring". The existing keys keep their meaning.
 //
-// HoldReason and HoldDetail (#1711) are set only while the supervisor records a
-// hold, today the `launch target missing` hold, and are omitted otherwise, so the
-// JSON of a state with no hold is byte-identical to what it was. HoldDetail names
-// the recorded tmux session, its socket path and the recovery command; it is a
-// host path, so the daemon clears it before relaying a status into a sandbox
-// (HoldReason stays) and only the host CLI prints it.
+// HoldReason and HoldDetail (#1711, #1713) are set only while the supervisor records
+// a hold -- the `launch target missing` hold, or the reason it is waiting (a
+// merge-repair cause, a capacity refusal, a needs-input cause) -- and are omitted
+// otherwise, so the JSON of a state with no hold is byte-identical to what it was.
+// The launch-target HoldDetail names the recorded tmux session, its socket path and
+// the recovery command; it is a host path, so the daemon clears that one before
+// relaying a status into a sandbox (HoldReason stays) and only the host CLI prints
+// it. Every other hold's detail is path-free text and is relayed.
+//
+// NextCheckAt (#1713) is when the supervisor's next scheduled check runs. It is set
+// only while SupervisorLive (a state with no live supervisor has no schedule) and
+// omitted otherwise: omitzero, because omitempty never omits a zero time.Time.
 type BabysitStatus struct {
-	PR                  int    `json:"pr"`
-	Repo                string `json:"repo"`
-	Status              string `json:"status"`
-	CIFixAttempts       int    `json:"ciFixAttempts"`
-	ConflictFixAttempts int    `json:"conflictFixAttempts"`
-	FixCap              int    `json:"fixCap"`
-	SupervisorLive      bool   `json:"supervisorLive"`
-	Activity            string `json:"activity"`
-	HoldReason          string `json:"holdReason,omitempty"`
-	HoldDetail          string `json:"holdDetail,omitempty"`
+	PR                  int       `json:"pr"`
+	Repo                string    `json:"repo"`
+	Status              string    `json:"status"`
+	CIFixAttempts       int       `json:"ciFixAttempts"`
+	ConflictFixAttempts int       `json:"conflictFixAttempts"`
+	FixCap              int       `json:"fixCap"`
+	SupervisorLive      bool      `json:"supervisorLive"`
+	Activity            string    `json:"activity"`
+	HoldReason          string    `json:"holdReason,omitempty"`
+	HoldDetail          string    `json:"holdDetail,omitempty"`
+	NextCheckAt         time.Time `json:"nextCheckAt,omitzero"`
 }
 
 // BabysitStatusResponse is the daemon's single reply to a

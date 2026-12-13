@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -632,6 +633,75 @@ func TestBabysitControl_EndToEnd_ForwardedStatusReportsTheHostState(t *testing.T
 	}
 	if strings.Contains(out, stateHome) || strings.Contains(out, "/host/checkout") {
 		t.Errorf("stdout %q names a host path", out)
+	}
+}
+
+// TestBabysitControl_EndToEnd_ForwardedStatusKeepsAPathFreeHoldDetail pins the
+// narrowed relay (#1713): a recorded wait (the merge-repair causes, a capacity
+// wait) is a template with no host path, so its detail reaches the sandbox client
+// beside the reason, and only the launch-target detail is stripped.
+func TestBabysitControl_EndToEnd_ForwardedStatusKeepsAPathFreeHoldDetail(t *testing.T) {
+	_, stateHome := newE2EDaemon(t)
+	body := `{"schemaVersion":2,"pr":"42","repo":"o/r","status":"running","waitReason":"local mode off",` +
+		`"waitDetail":"merge-repair attempts: 1/3","launchSession":"main"}`
+	writeBabysitState(t, stateHome, "o/r", "42", body)
+
+	host, err := hostBabysitStatus("o/r", 42)
+	if err != nil {
+		t.Fatalf("hostBabysitStatus: %v", err)
+	}
+	if host.HoldReason != "local mode off" || host.HoldDetail != "merge-repair attempts: 1/3" {
+		t.Errorf("relayed status hold = {%q, %q}, want the recorded wait relayed whole", host.HoldReason, host.HoldDetail)
+	}
+}
+
+// TestBabysitControl_EndToEnd_ForwardedStatusCarriesTheNextCheckOfALiveSupervisor is
+// P7 on the sandbox path: for a live supervisor with a wait recorded, the status
+// the sandbox client prints carries holdReason, holdDetail and nextCheckAt. The
+// supervisor is a real throwaway process whose command line names babysit and the
+// PR, which is what the daemon's ownership check reads.
+func TestBabysitControl_EndToEnd_ForwardedStatusCarriesTheNextCheckOfALiveSupervisor(t *testing.T) {
+	_, stateHome := newE2EDaemon(t)
+	sleeper, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skipf("no sleep binary: %v", err)
+	}
+	child := exec.Command(sleeper, "60")
+	child.Args = []string{"babysit", "60"}
+	if err := child.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	})
+	const nextCheck = "2026-12-12T10:30:00Z"
+	body := fmt.Sprintf(`{"schemaVersion":2,"pr":"60","repo":"o/r","pid":%d,"status":"running","waitReason":"local mode off",`+
+		`"waitDetail":"merge-repair attempts: 1/3","nextCheckAt":%q}`, child.Process.Pid, nextCheck)
+	writeBabysitState(t, stateHome, "o/r", "60", body)
+
+	done := captureStdout(t)
+	statusErr := babysit.Status("60", "")
+	out := done()
+
+	if statusErr != nil {
+		t.Fatalf("Status: %v", statusErr)
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("stdout %q is not one JSON object: %v", out, err)
+	}
+	if got["supervisorLive"] != true {
+		t.Fatalf("supervisorLive = %v in %q, want the live supervisor the daemon verified", got["supervisorLive"], out)
+	}
+	for key, want := range map[string]string{
+		"holdReason":  "local mode off",
+		"holdDetail":  "merge-repair attempts: 1/3",
+		"nextCheckAt": nextCheck,
+	} {
+		if got[key] != want {
+			t.Errorf("%s = %v in %q, want %q relayed to the sandbox client", key, got[key], out, want)
+		}
 	}
 }
 

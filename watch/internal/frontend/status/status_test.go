@@ -2,6 +2,7 @@ package status
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -1400,5 +1401,112 @@ func TestFormat_ModelSwitchesLeaveTooltipAndTextUnchanged(t *testing.T) {
 	a, b := Format(with, testConfig()), Format(without, testConfig())
 	if a.Text != b.Text || a.Tooltip != b.Tooltip || a.Class != b.Class || a.Alt != b.Alt {
 		t.Errorf("model switches changed the rendered text/tooltip/class:\nwith:    %+v\nwithout: %+v", a, b)
+	}
+}
+
+// --- babysit_needs_input (#1713 P6) ------------------------------------------
+
+func babysitSnapshot() *ipc.StateSnapshot {
+	return &ipc.StateSnapshot{
+		Timestamp: "2024-01-01T00:00:00Z",
+		Windows:   []ipc.WindowState{{Session: "main", WindowIndex: "0", TaskName: "writing tests", Status: "running"}},
+		Summary:   ipc.StatusSummary{Total: 1, Running: 1},
+	}
+}
+
+func marshalOutput(t *testing.T, out output) map[string]json.RawMessage {
+	t.Helper()
+	data, err := json.Marshal(out)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("decode %s: %v", data, err)
+	}
+	return decoded
+}
+
+func intPtr(n int) *int { return &n }
+
+// The key carries the count the Config function returns, 0 included: a zero
+// count is a real answer ("nothing needs input"), not a missing one.
+func TestFormat_BabysitNeedsInputKeyCarriesTheCount(t *testing.T) {
+	for _, want := range []int{3, 0} {
+		cfg := testConfig()
+		cfg.BabysitNeedsInput = func() *int { return intPtr(want) }
+
+		got, ok := marshalOutput(t, Format(babysitSnapshot(), cfg))["babysit_needs_input"]
+		if !ok {
+			t.Fatalf("count %d: babysit_needs_input key is absent", want)
+		}
+		if string(got) != fmt.Sprint(want) {
+			t.Errorf("babysit_needs_input = %s, want %d", got, want)
+		}
+	}
+}
+
+// With no function, or one that answers nil (the babysit state could not be
+// read, or this is a sandbox), the key is absent and the rest of the output is
+// byte-identical to the output of a Config that never heard of babysit.
+func TestFormat_BabysitNeedsInputAbsentWhenUnsetOrNil(t *testing.T) {
+	unset := Format(babysitSnapshot(), testConfig())
+	if _, ok := marshalOutput(t, unset)["babysit_needs_input"]; ok {
+		t.Fatalf("babysit_needs_input present with no function configured")
+	}
+
+	cfg := testConfig()
+	cfg.BabysitNeedsInput = func() *int { return nil }
+	nilOut := Format(babysitSnapshot(), cfg)
+	if _, ok := marshalOutput(t, nilOut)["babysit_needs_input"]; ok {
+		t.Errorf("babysit_needs_input present although the function answered nil")
+	}
+	a, _ := json.Marshal(unset)
+	b, _ := json.Marshal(nilOut)
+	if string(a) != string(b) {
+		t.Errorf("a nil answer changed the output:\nunset: %s\nnil:   %s", a, b)
+	}
+}
+
+// The count rides the JSON key only: text, tooltip and class stay as they were.
+func TestFormat_BabysitNeedsInputLeavesTextTooltipAndClassUnchanged(t *testing.T) {
+	cfg := testConfig()
+	cfg.BabysitNeedsInput = func() *int { return intPtr(2) }
+	with, without := Format(babysitSnapshot(), cfg), Format(babysitSnapshot(), testConfig())
+	if with.Text != without.Text || with.Tooltip != without.Tooltip || with.Class != without.Class || with.Alt != without.Alt {
+		t.Errorf("babysit_needs_input changed the rendered output:\nwith:    %+v\nwithout: %+v", with, without)
+	}
+}
+
+// The function reads the babysit state directory, so it must not run when
+// there is no snapshot to print: an unreachable daemon hides the module before
+// any babysit read happens.
+func TestRun_BabysitNeedsInputNotCalledWithoutASnapshot(t *testing.T) {
+	calls := 0
+	cfg := testConfig()
+	cfg.SocketPath = t.TempDir() + "/nope.sock"
+	cfg.BabysitNeedsInput = func() *int { calls++; return intPtr(1) }
+
+	if err := Run(cfg); !errors.Is(err, ErrNoOutput) {
+		t.Fatalf("Run err = %v, want ErrNoOutput", err)
+	}
+	if calls != 0 {
+		t.Errorf("BabysitNeedsInput ran %d times without a snapshot, want 0", calls)
+	}
+}
+
+// A hidden module (no sessions and no dispatch loop) prints nothing, so the
+// function is not asked either.
+func TestFormat_BabysitNeedsInputNotCalledForAHiddenModule(t *testing.T) {
+	calls := 0
+	cfg := testConfig()
+	cfg.BabysitNeedsInput = func() *int { calls++; return intPtr(1) }
+
+	out := Format(&ipc.StateSnapshot{Timestamp: "2024-01-01T00:00:00Z"}, cfg)
+	if out.Alt != "none" {
+		t.Fatalf("alt = %q, want none", out.Alt)
+	}
+	if calls != 0 {
+		t.Errorf("BabysitNeedsInput ran %d times for a hidden module, want 0", calls)
 	}
 }

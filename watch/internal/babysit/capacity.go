@@ -434,6 +434,13 @@ func recordCapacityWait(s *State, kind capacity.Kind, reason string) {
 	}
 	s.CapacityWait = &capacityWait{Reason: reason, Since: since, RefreshedAt: now}
 	fmt.Printf("PR #%s: %s; %s waits for capacity, no window opened\n", s.PR, reason, kind)
+	// #1713: the same words, with the reason cut at its leading clause (an error
+	// text carries paths) and the attempts for the merge-repair kind.
+	detail := ""
+	if kind == capacity.KindMergeRepair {
+		detail = mergeRepairDetail(s)
+	}
+	recordWait(s, fmt.Sprintf("%s; %s waits for capacity", leadingClause(reason), kind), detail, "")
 	ticket, _ := strconv.Atoi(s.PR)
 	if reason != capacity.ReasonMachineCap {
 		if err := capacityLedgerFn().DropWait(s.Repo, ticket); err != nil {
