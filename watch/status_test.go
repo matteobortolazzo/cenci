@@ -1432,7 +1432,15 @@ func TestStatusAndDispatchLoopStatus_PrintOneStalledLinePerStalledRepo(t *testin
 // (watch/docs/test-isolation.md).
 func isolateBabysitState(t *testing.T) {
 	t.Helper()
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	// A short directory, not t.TempDir(): the daemon's state-tier socket lives
+	// under $XDG_STATE_HOME/cenci/run, and a long per-test path pushes it past
+	// the Unix socket limit, which prints a warning into the command output.
+	dir, err := os.MkdirTemp("", "bs")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("XDG_STATE_HOME", dir)
 	t.Setenv("CENCI_SANDBOX", "")
 }
 
