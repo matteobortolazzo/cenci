@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 )
 
 func TestConflictRepairAlwaysUsesOpusWithoutChangingSupervisorAgent(t *testing.T) {
@@ -343,5 +345,311 @@ func TestForeignMergeRepairWindowDoesNotBlock(t *testing.T) {
 	}
 	if countWorkflowLaunches(calls, "ci-repair") != 1 || ci.FixAttempts != 1 {
 		t.Fatalf("a foreign merge-repair window blocked this PR's CI repair: state=%+v calls=%v", ci, calls)
+	}
+}
+
+// -- #1738: merge-repair is pinned to Claude whatever the repo enrollment says --
+
+const (
+	// codexBaseEnrollment is the #1738 reproduction: a Codex base with a Codex
+	// planning stage and a Claude implementation stage, which lets WorkHold pass.
+	codexBaseEnrollment = `{"repo":"o/r","mode":"pr-only","agent":"codex","planAgent":"codex","implementAgent":"claude"}`
+	// mergeRepairRecovery is the fragment every missing-Claude detail carries: the
+	// recovery the operator needs.
+	mergeRepairRecovery = "update cenci"
+)
+
+// withMergeRepairCapability installs a capability seam that reports every
+// (agent, workflow) pair present except, when claudeMissing, (claude,
+// merge-repair). It restores the previous seam on cleanup.
+func withMergeRepairCapability(t *testing.T, claudeMissing bool) {
+	t.Helper()
+	var denied [][2]string
+	if claudeMissing {
+		denied = append(denied, [2]string{"claude", "merge-repair"})
+	}
+	t.Cleanup(SetWorkflowCapability(hasAllExcept(denied...)))
+}
+
+// conflictState is a supervisor armed with agent on PR 42 with no repair history.
+func conflictState(agent string) State {
+	return State{PR: "42", Repo: "o/r", Agent: agent, LaunchSession: "work", LaunchDir: "/repo/root", IntervalSeconds: 300, CurrentDelaySeconds: 900}
+}
+
+// requireClaudeOpusRepair asserts calls hold exactly one merge-repair launch with
+// `--agent claude --model opus` and no other `cenci run`.
+func requireClaudeOpusRepair(t *testing.T, calls [][]string) []string {
+	t.Helper()
+	if runs := runOrder(calls); len(runs) != 1 {
+		t.Fatalf("cenci run calls = %v, want exactly one merge-repair", runs)
+	}
+	args, ok := launchCallArgs(calls, "merge-repair")
+	if !ok {
+		t.Fatalf("missing merge-repair launch: %v", calls)
+	}
+	assertFlagValue(t, args, "--agent", "claude")
+	assertFlagValue(t, args, "--model", "opus")
+	return args
+}
+
+// The reproduction through tick: a Codex-base enrollment with stage overrides
+// must not reach merge-repair's argv.
+func TestConflictRepairStaysClaudeUnderCodexBaseEnrollment(t *testing.T) {
+	withEnrollment(t, codexBaseEnrollment)
+	var calls [][]string
+	withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+	s := conflictState("codex")
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatal(err)
+	}
+
+	requireClaudeOpusRepair(t, calls)
+	if s.ConflictFixAttempts != 1 || s.ConflictRepairSHA != "abc" || s.Status != "running" {
+		t.Fatalf("unexpected repair state: %+v", s)
+	}
+}
+
+// A repo that selects no agent of its own, or selects Claude, launches
+// merge-repair the same way: `--agent claude --model opus`.
+func TestConflictRepairClaudeControlAndInheritedAgents(t *testing.T) {
+	for _, tc := range []struct{ name, enrollment, armed string }{
+		{"control: enrollment agent claude, supervisor armed claude", `{"repo":"o/r","mode":"pr-only","agent":"claude"}`, "claude"},
+		{"legacy enrollment with no mode or agent under a codex supervisor", `{"repo":"o/r"}`, "codex"},
+		{"pr-only enrollment with no agent field (defaults to claude)", `{"repo":"o/r","mode":"pr-only"}`, "codex"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withEnrollment(t, tc.enrollment)
+			var calls [][]string
+			withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+			s := conflictState(tc.armed)
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatal(err)
+			}
+
+			requireClaudeOpusRepair(t, calls)
+			if s.ConflictFixAttempts != 1 {
+				t.Fatalf("ConflictFixAttempts = %d, want 1", s.ConflictFixAttempts)
+			}
+		})
+	}
+}
+
+// The recorded worker target and permit kind survive the pin: --session, the
+// --tmux-socket only when recorded, --dir, --unattended last, and a
+// merge-repair permit in the ledger.
+func TestConflictRepairKeepsTargetUnattendedAndPermitKind(t *testing.T) {
+	for _, tc := range []struct{ name, socket string }{
+		{"recorded socket", "/run/tmux/work.sock"},
+		{"no recorded socket", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCapHarness(t, 3)
+			withEnrollment(t, codexBaseEnrollment)
+			s := conflictState("codex")
+			s.LaunchSocket = tc.socket
+
+			calls, _ := h.tick(&s, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`})
+
+			args := requireClaudeOpusRepair(t, calls)
+			assertFlagValue(t, args, "--session", "work")
+			assertFlagValue(t, args, "--dir", "/repo/root")
+			assertPinnedUnattendedOnce(t, args)
+			if tc.socket != "" {
+				assertFlagValue(t, args, "--tmux-socket", tc.socket)
+			} else if slices.Contains(args, "--tmux-socket") {
+				t.Fatalf("argv %v carries --tmux-socket with no recorded socket", args)
+			}
+			entries := h.entries()
+			if len(entries) != 1 || entries[0].Kind != capacity.KindMergeRepair {
+				t.Fatalf("ledger entries = %+v, want one %s permit", entries, capacity.KindMergeRepair)
+			}
+		})
+	}
+}
+
+// After fixCap merge-repair launches in one conflict episode, the next
+// conflicting tick opens babysit-attention instead of a fourth merge-repair,
+// still under the Codex-base enrollment.
+func TestConflictRepairRetryCapOpensAttentionUnderCodexBaseEnrollment(t *testing.T) {
+	withEnrollment(t, codexBaseEnrollment)
+	s := conflictState("codex")
+	for attempt := 1; attempt <= fixCap; attempt++ {
+		var calls [][]string
+		withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+		if _, _, err := tick(&s); err != nil {
+			t.Fatal(err)
+		}
+		requireClaudeOpusRepair(t, calls)
+		if s.ConflictFixAttempts != attempt {
+			t.Fatalf("attempt %d: ConflictFixAttempts = %d", attempt, s.ConflictFixAttempts)
+		}
+	}
+
+	var calls [][]string
+	withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+	if _, _, err := tick(&s); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := countWorkflowLaunches(calls, "merge-repair"); n != 0 || s.ConflictFixAttempts != fixCap {
+		t.Fatalf("a merge-repair launched past the cap: launches=%d attempts=%d", n, s.ConflictFixAttempts)
+	}
+	args, ok := launchCallArgs(calls, "babysit-attention")
+	if !ok || args[3] != "42 merge repair retry cap reached" {
+		t.Fatalf("missing merge repair retry cap attention: %v", calls)
+	}
+	assertFlagValue(t, args, "--agent", "codex")
+}
+
+// A work hold gates merge-repair before anything else: no `cenci run`, and the
+// hold's own reason is recorded, not the missing-Claude one.
+func TestConflictRepairWorkHoldsStillGateMergeRepair(t *testing.T) {
+	for _, tc := range []struct{ name, enrollment, want string }{
+		{"mode off", `{"repo":"o/r","mode":"off","agent":"codex"}`, "local mode off"},
+		{"codex-only handoff unverified", `{"repo":"o/r","mode":"eligible-automerge","agent":"codex"}`, "codex unattended handoff unverified"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withEnrollment(t, tc.enrollment)
+			withMergeRepairCapability(t, true)
+			var calls [][]string
+			withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+			s := conflictState("codex")
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatal(err)
+			}
+
+			if runs := runOrder(calls); len(runs) != 0 {
+				t.Fatalf("cenci run called under a work hold: %v", runs)
+			}
+			if !strings.Contains(s.AutomergeReason, tc.want) || s.ConflictFixAttempts != 0 {
+				t.Fatalf("AutomergeReason = %q attempts=%d, want %q and no attempt", s.AutomergeReason, s.ConflictFixAttempts, tc.want)
+			}
+		})
+	}
+}
+
+// Claude missing (a denying seam or no seam at all) holds the conflicting PR
+// before admission: no `cenci run`, no capacity permit, no attempt, no repair
+// SHA, and the reason is recorded.
+func TestConflictRepairHoldsBeforeAdmissionWhenClaudeIsMissing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		has  func(agent, workflow string) bool
+	}{
+		{"seam denies claude merge-repair", hasAllExcept([2]string{"claude", "merge-repair"})},
+		{"no seam installed", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(SetWorkflowCapability(tc.has))
+			h := newCapHarness(t, 3)
+			counting := &countingLedger{ledgerHandle: h.handle}
+			capacityLedgerFn = func() ledgerHandle { return counting }
+			withEnrollment(t, codexBaseEnrollment)
+			var calls [][]string
+			withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+			s := conflictState("codex")
+
+			terminal, delay, err := tick(&s)
+
+			if err != nil || terminal || delay != 300*time.Second {
+				t.Fatalf("tick terminal=%v delay=%v err=%v, want a non-terminal tick at the base interval", terminal, delay, err)
+			}
+			if runs := runOrder(calls); len(runs) != 0 {
+				t.Fatalf("cenci run called while Claude is missing: %v", runs)
+			}
+			if counting.admits != 0 || len(h.entries()) != 0 || len(h.waits()) != 0 {
+				t.Fatalf("capacity touched: admits=%d entries=%v waits=%v", counting.admits, h.entries(), h.waits())
+			}
+			if s.ConflictFixAttempts != 0 || s.ConflictRepairSHA != "" || s.ConflictNotifiedSHA != "" {
+				t.Fatalf("hold changed the conflict episode: %+v", s)
+			}
+			if s.AutomergeReason != reasonMergeRepairClaudeMissing || s.AutomergeDecision != "held" || !strings.Contains(s.AutomergeDetail, mergeRepairRecovery) {
+				t.Fatalf("hold = decision %q reason %q detail %q, want held %q naming the recovery", s.AutomergeDecision, s.AutomergeReason, s.AutomergeDetail, reasonMergeRepairClaudeMissing)
+			}
+			if s.Status != "needs-input" || s.HoldReason != "" {
+				t.Fatalf("Status=%q HoldReason=%q, want needs-input with HoldReason left to launch target missing", s.Status, s.HoldReason)
+			}
+		})
+	}
+}
+
+// The hold is rechecked every tick: the first tick with Claude present launches
+// merge-repair with --agent claude --model opus and the reason is gone.
+func TestConflictRepairHoldLiftsWhenClaudeReturns(t *testing.T) {
+	withEnrollment(t, codexBaseEnrollment)
+	withMergeRepairCapability(t, true)
+	s := conflictState("codex")
+
+	var held [][]string
+	withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &held)
+	if _, _, err := tick(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s.AutomergeReason != reasonMergeRepairClaudeMissing || len(runOrder(held)) != 0 {
+		t.Fatalf("first tick: reason %q runs %v, want the hold and no launch", s.AutomergeReason, runOrder(held))
+	}
+
+	withMergeRepairCapability(t, false)
+	var recovered [][]string
+	withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &recovered)
+	if _, _, err := tick(&s); err != nil {
+		t.Fatal(err)
+	}
+
+	requireClaudeOpusRepair(t, recovered)
+	if s.AutomergeReason == reasonMergeRepairClaudeMissing || s.ConflictFixAttempts != 1 || s.ConflictRepairSHA != "abc" || s.Status != "running" {
+		t.Fatalf("after recovery: reason %q, state %+v", s.AutomergeReason, s)
+	}
+}
+
+// A live repair window while Claude is missing: the existing "repair already
+// dispatched" path wins, so there is no second writer and no hold record.
+func TestConflictRepairLiveWriterWinsOverTheMissingClaudeHold(t *testing.T) {
+	for _, window := range []string{"42-merge-repair", "42-ci-repair"} {
+		t.Run(window, func(t *testing.T) {
+			withMergeRepairCapability(t, true)
+			h := newCapHarness(t, 3)
+			counting := &countingLedger{ledgerHandle: h.handle}
+			capacityLedgerFn = func() ledgerHandle { return counting }
+			var calls [][]string
+			withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+			stubPanes(t, panesAlways(paneRowOf(window, false, "/repo/root")))
+			s := conflictState("codex")
+
+			if _, _, err := tick(&s); err != nil {
+				t.Fatal(err)
+			}
+
+			if runs := runOrder(calls); len(runs) != 0 || counting.admits != 0 {
+				t.Fatalf("a second writer was started beside %s: runs=%v admits=%d", window, runs, counting.admits)
+			}
+			if s.AutomergeReason == reasonMergeRepairClaudeMissing || s.ConflictRepairSHA != "abc" || s.ConflictFixAttempts != 0 || s.Status != "running" {
+				t.Fatalf("live writer path not taken: reason %q state %+v", s.AutomergeReason, s)
+			}
+		})
+	}
+}
+
+// The retry cap keeps priority over the capability check: at the cap the
+// attention opens even with Claude missing, since the cap needs no merge-repair.
+func TestConflictRepairRetryCapKeepsPriorityOverTheMissingClaudeHold(t *testing.T) {
+	withMergeRepairCapability(t, true)
+	var calls [][]string
+	withCommands(t, []string{conflictingOpenPR("abc"), `[]`, `[]`, `[]`}, &calls)
+	s := conflictState("codex")
+	s.ConflictRepairSHA, s.ConflictFixAttempts = "abc", fixCap
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatal(err)
+	}
+
+	if n := countWorkflowLaunches(calls, "babysit-attention"); n != 1 || s.ConflictNotifiedSHA != "abc" {
+		t.Fatalf("cap attention launches=%d notified=%q, want 1 and abc", n, s.ConflictNotifiedSHA)
+	}
+	if s.AutomergeReason == reasonMergeRepairClaudeMissing {
+		t.Fatalf("the missing-Claude hold masked the retry cap")
 	}
 }

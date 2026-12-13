@@ -1067,8 +1067,12 @@ own.
 
 `PR has merge conflicts` automatically launches Claude Opus to resolve the conflicts
 against the fetched remote base, run local verification, and update the same PR with
-a SHA-pinned `--force-with-lease`. This happens for every supervising client and
-independently of automerge being enabled. CI/review repair dispatch waits while that
+a SHA-pinned `--force-with-lease`. This happens for every supervising client,
+whatever the repo's `agent`, `planAgent` and `implementAgent` say, and independently of
+automerge being enabled. If Claude's `merge-repair` workflow is unavailable, babysit holds
+the PR before admission with `merge-repair needs claude` (no launch, no capacity permit,
+no attempt counted, `needs-input`), rechecks every tick, and resumes once Claude is
+enabled or cenci is updated. CI/review repair dispatch waits while that
 conflict episode is active. An active repair window suppresses duplicate launches,
 including across head changes. If that worker exits with conflicts remaining, babysit
 retries at the same head SHA, up to three launches per continuous conflict episode;

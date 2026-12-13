@@ -1176,6 +1176,16 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		if err != nil {
 			return false, 0, err
 		}
+		if outcome == repairHeld {
+			// #1738: the missing-Claude hold is this tick's automerge decision, and
+			// runAutomerge below would overwrite it. Mirror the WorkHold return
+			// above: no capacity wait, and the delay back at the base interval, so
+			// the hold is rechecked every tick.
+			dropCapacityWait(s)
+			s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, ledgerHeld, ledgerKnown)
+			s.CurrentDelaySeconds = s.IntervalSeconds
+			return false, time.Duration(s.CurrentDelaySeconds) * time.Second, nil
+		}
 		capWaiting = outcome == repairWaiting
 		repairStarted = outcome == repairLaunched
 	case !conflictHeld && len(failing) > 0:
@@ -1662,9 +1672,11 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 // ownership, means no launch: the episode is recorded (a manual worker keeps
 // ownership across a later UNKNOWN tick) and an ended worker is retried on the
 // first tick after it ends. Otherwise the cap branch opens attention once per
-// head, or merge-repair launches -- if the admission ledger grants it a slot
-// (#1469). A refusal is repairWaiting: it is recorded as a capacity wait and
-// leaves the attempt count and the conflict episode untouched.
+// head, or merge-repair launches -- if Claude's merge-repair workflow is
+// available (#1738) and the admission ledger grants it a slot (#1469). Without
+// Claude it is repairHeld, checked before admission so no permit exists. A
+// refusal is repairWaiting: it is recorded as a capacity wait and leaves the
+// attempt count and the conflict episode untouched.
 func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (repairOutcome, error) {
 	// Probe even before our first recorded dispatch: a manually-started
 	// repair owns the same branch and must not receive a second writer.
@@ -1692,6 +1704,15 @@ func repairConflict(s *State, pr prView, live func() (workerLiveness, error)) (r
 		}
 		s.Status = "needs-input"
 	default:
+		// #1738: merge-repair always runs Claude, so check Claude's workflow before
+		// anything is admitted. Held here, no permit exists, no attempt is counted
+		// and the conflict episode is untouched; the next tick rechecks.
+		if InstalledMergeRepairRefusal() != "" {
+			recordHold(s, reasonMergeRepairClaudeMissing, "merge-repair needs the built-in claude merge-repair workflow, which is not available; enable Claude or update cenci. Rechecked every tick, so the hold lifts once it is available.", "")
+			s.Status = "needs-input"
+			fmt.Printf("PR #%s has merge conflicts at head commit %s; %s, no merge-repair launched\n", s.PR, pr.HeadRefOID, reasonMergeRepairClaudeMissing)
+			return repairHeld, nil
+		}
 		permit, reason := admitRepair(s, pr, capacity.KindMergeRepair, w)
 		if permit == nil {
 			recordCapacityWait(s, capacity.KindMergeRepair, reason)
@@ -2081,15 +2102,18 @@ func runWorkflow(s *State, workflow, arg string) (ran bool, err error) {
 		return false, fmt.Errorf("launch %s: recorded tmux session %q no longer exists: %w", workflow, s.LaunchSession, errLaunchTargetGone)
 	}
 	agent := s.Agent
-	if workflow == "merge-repair" {
-		agent = "claude"
-	}
 	policy := supervisorPolicy(s.Repo)
 	if hold := policy.WorkHold(); hold != "" {
 		return false, fmt.Errorf("launch %s held: %s", workflow, hold)
 	}
 	if policy.Agent != "" {
 		agent = policy.Agent
+	}
+	if workflow == "merge-repair" {
+		// #1738: merge-repair is exempt from the repo-agent override above. Its
+		// built-in adapter is Claude-only and always runs Opus, so an enrollment's
+		// agent, planAgent or implementAgent never reaches it.
+		agent = mergeRepairAgent
 	}
 	args := []string{"run", workflow, arg, "--agent", agent, "--session", s.LaunchSession}
 	if s.LaunchSocket != "" {

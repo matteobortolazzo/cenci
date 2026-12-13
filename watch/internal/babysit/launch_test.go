@@ -848,24 +848,48 @@ func TestLaunchPinsEveryWorkflowUnattended(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name, workflow, arg, agent, launchDir string
+		enrollment                            string   // dispatch.repos[] entries for o/r; empty means none
 		wantTail                              []string // everything after `run <workflow> <arg>`
 	}{
-		{"babysit-review", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "codex", dir,
+		{"babysit-review", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "codex", dir, "",
 			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
-		{"ci-repair", "ci-repair", "42 PR #42 (feature) has failing CI checks: test.", "codex", dir,
+		{"ci-repair", "ci-repair", "42 PR #42 (feature) has failing CI checks: test.", "codex", dir, "",
 			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
-		{"merge-repair forces claude and opus", "merge-repair", "42", "codex", dir,
+		{"merge-repair forces claude and opus", "merge-repair", "42", "codex", dir, "",
 			[]string{"--agent", "claude", "--session", session, "--model", "opus", "--dir", dir, "--unattended"}},
-		{"babysit-attention CI retry cap", "babysit-attention", "42 CI retry cap reached", "codex", dir,
+		{"merge-repair stays claude under a Codex-base enrollment", "merge-repair", "42", "codex", dir,
+			`{"repo":"o/r","mode":"pr-only","agent":"codex","planAgent":"codex","implementAgent":"claude"}`,
+			[]string{"--agent", "claude", "--session", session, "--model", "opus", "--dir", dir, "--unattended"}},
+		{"merge-repair stays claude when the supervisor is armed claude under a Codex enrollment", "merge-repair", "42", "claude", dir, codexBaseEnrollment,
+			[]string{"--agent", "claude", "--session", session, "--model", "opus", "--dir", dir, "--unattended"}},
+		// #1738: the other workflows keep their routing: the repo agent when set
+		// (here codex, whatever the supervisor was armed with), no --model.
+		{"ci-repair follows the Codex-base enrollment agent", "ci-repair", "42 PR #42 (feature) has failing CI checks: test.", "claude", dir, codexBaseEnrollment,
 			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
-		{"babysit-attention merge repair retry cap", "babysit-attention", "42 merge repair retry cap reached", "claude", dir,
+		{"babysit-review follows the Codex-base enrollment agent", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "claude", dir, codexBaseEnrollment,
+			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
+		{"babysit-attention follows the Codex-base enrollment agent", "babysit-attention", "42 CI retry cap reached", "claude", dir, codexBaseEnrollment,
+			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
+		// With no repo agent (a legacy enrollment) they use the arming agent.
+		{"ci-repair uses the arming agent under a legacy enrollment", "ci-repair", "42 PR #42 (feature) has failing CI checks: test.", "claude", dir, `{"repo":"o/r"}`,
 			[]string{"--agent", "claude", "--session", session, "--dir", dir, "--unattended"}},
-		{"empty LaunchDir still pinned", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "codex", "",
+		{"babysit-review uses the arming agent under a legacy enrollment", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "claude", dir, `{"repo":"o/r"}`,
+			[]string{"--agent", "claude", "--session", session, "--dir", dir, "--unattended"}},
+		{"babysit-attention uses the arming agent under a legacy enrollment", "babysit-attention", "42 CI retry cap reached", "claude", dir, `{"repo":"o/r"}`,
+			[]string{"--agent", "claude", "--session", session, "--dir", dir, "--unattended"}},
+		{"babysit-attention CI retry cap", "babysit-attention", "42 CI retry cap reached", "codex", dir, "",
+			[]string{"--agent", "codex", "--session", session, "--dir", dir, "--unattended"}},
+		{"babysit-attention merge repair retry cap", "babysit-attention", "42 merge repair retry cap reached", "claude", dir, "",
+			[]string{"--agent", "claude", "--session", session, "--dir", dir, "--unattended"}},
+		{"empty LaunchDir still pinned", "babysit-review", "42 --receipt-nonce " + testReviewNonce, "codex", "", "",
 			[]string{"--agent", "codex", "--session", session, "--unattended"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls [][]string
 			withCommands(t, nil, &calls)
+			if tc.enrollment != "" {
+				withEnrollment(t, tc.enrollment)
+			}
 			s := State{PR: "42", Repo: "o/r", Agent: tc.agent, LaunchSession: session, LaunchDir: tc.launchDir}
 
 			if err := launch(&s, tc.workflow, tc.arg, grantPermit(t, tc.workflow)); err != nil {

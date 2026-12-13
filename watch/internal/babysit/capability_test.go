@@ -103,6 +103,52 @@ func TestCapabilityRefusal(t *testing.T) {
 	})
 }
 
+func TestMergeRepairRefusal(t *testing.T) {
+	t.Run("claude merge-repair present is accepted", func(t *testing.T) {
+		if got := MergeRepairRefusal(hasAllExcept()); got != "" {
+			t.Fatalf("MergeRepairRefusal = %q, want empty", got)
+		}
+	})
+
+	t.Run("claude merge-repair denied is refused naming both", func(t *testing.T) {
+		got := MergeRepairRefusal(hasAllExcept([2]string{"claude", "merge-repair"}))
+		if !strings.Contains(got, "claude") || !strings.Contains(got, "merge-repair") {
+			t.Fatalf("reason %q must be non-empty and name claude and merge-repair", got)
+		}
+	})
+
+	t.Run("nil predicate refuses (fail closed)", func(t *testing.T) {
+		if got := MergeRepairRefusal(nil); got == "" {
+			t.Fatal("MergeRepairRefusal accepted a nil predicate")
+		}
+	})
+
+	t.Run("only the claude pair is checked", func(t *testing.T) {
+		if got := MergeRepairRefusal(hasAllExcept([2]string{"codex", "merge-repair"})); got != "" {
+			t.Fatalf("MergeRepairRefusal = %q, want empty: the denial is for another agent", got)
+		}
+	})
+}
+
+func TestInstalledMergeRepairRefusalReadsTheInstalledSeam(t *testing.T) {
+	restore := SetWorkflowCapability(nil)
+	if got := InstalledMergeRepairRefusal(); got == "" {
+		t.Error("no seam installed: InstalledMergeRepairRefusal = empty, want a refusal")
+	}
+	restoreAllowing := SetWorkflowCapability(hasAllExcept())
+	if got := InstalledMergeRepairRefusal(); got != "" {
+		t.Errorf("claude-capable seam installed: InstalledMergeRepairRefusal = %q, want empty", got)
+	}
+	restoreAllowing()
+	if got := InstalledMergeRepairRefusal(); got == "" {
+		t.Error("after restoring the nil seam: InstalledMergeRepairRefusal = empty, want a refusal")
+	}
+	restore()
+	if got := InstalledMergeRepairRefusal(); got != "" {
+		t.Errorf("after restoring the TestMain pin: InstalledMergeRepairRefusal = %q, want empty", got)
+	}
+}
+
 // launchWorkflowRe matches a babysit launch call site and captures its workflow
 // literal: launch(<state>, "<workflow>", ...).
 var launchWorkflowRe = regexp.MustCompile(`launch\(\w+,\s*"([a-z-]+)"`)

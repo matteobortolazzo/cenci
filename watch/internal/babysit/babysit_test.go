@@ -89,7 +89,9 @@ func TestMain(m *testing.M) {
 	orphanCountFn = func() (int, error) { return 0, nil }
 	cleanupInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, nil }
 	limitsPath = func() string { return filepath.Join(stateHome, "no-config.json") }
+	restoreCapability := SetWorkflowCapability(func(string, string) bool { return true })
 	code := m.Run()
+	restoreCapability()
 	restoreSettle()
 	loadHostSettings, wakePollInterval = originalHostSettings, originalPoll
 	fleetConfigPath = original
@@ -277,8 +279,14 @@ func withCommands(t *testing.T, responses []string, calls *[][]string) {
 	originalTmuxHasSession := tmuxHasSession
 	originalInventory := tmuxPaneInventory
 	i := 0
+	// #1738: every `cenci run` argv recorded here, kept apart from *calls because
+	// a test may reset that slice mid-test. The cleanup below checks the whole lot.
+	var runs [][]string
 	command = func(name string, args ...string) ([]byte, error) {
 		*calls = append(*calls, append([]string{name}, args...))
+		if len(args) > 0 && args[0] == "run" {
+			runs = append(runs, slices.Clone(args))
+		}
 		return []byte(""), nil
 	}
 	execGh = func(args ...string) (string, string, error) {
@@ -305,7 +313,32 @@ func withCommands(t *testing.T, responses []string, calls *[][]string) {
 		currentTmuxSession = originalCurrentTmuxSession
 		tmuxHasSession = originalTmuxHasSession
 		tmuxPaneInventory = originalInventory
+		for _, args := range runs {
+			requireNoCodexOpusRun(t, args)
+		}
 	})
+}
+
+// requireNoCodexOpusRun fails t when a recorded `cenci run` argv sends Opus to
+// Codex (--agent codex with --model opus) or runs merge-repair under any agent
+// but claude (#1738).
+func requireNoCodexOpusRun(t *testing.T, args []string) {
+	t.Helper()
+	flagValue := func(flag string) string {
+		for i, a := range args {
+			if a == flag && i+1 < len(args) {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+	agent, model := flagValue("--agent"), flagValue("--model")
+	if agent == "codex" && model == "opus" {
+		t.Errorf("cenci run argv %q carries --agent codex and --model opus", args)
+	}
+	if len(args) > 1 && args[1] == "merge-repair" && agent != "claude" {
+		t.Errorf("cenci run argv %q: merge-repair names agent %q, want claude", args, agent)
+	}
 }
 
 // -- #1472: PR conversation comments and collaborator permission -------------

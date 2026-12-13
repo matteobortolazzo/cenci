@@ -361,8 +361,19 @@ func runBabysit(args []string) {
 		fmt.Fprintf(os.Stderr, "cenci babysit: %s\n", reason)
 		os.Exit(2)
 	}
+	installBabysitCapability()
 	if err := babysit.Run(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci babysit: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+// installBabysitCapability wires run.BuiltinCapability as the predicate the
+// supervisor consults before it admits a merge-repair (#1738). babysit cannot
+// import internal/run itself, and an unwired supervisor fails closed and holds
+// every conflicting PR. Every in-process tick runs under runBabysit, the
+// foreground --once, the detached child, the daemon arm and the reset/resolve
+// re-arms alike. The returned func restores the previous predicate.
+func installBabysitCapability() (restore func()) {
+	return babysit.SetWorkflowCapability(run.BuiltinCapability)
 }
