@@ -1058,7 +1058,7 @@ absent when it has no value. The first three are the wait; the last four are the
 | `probeIntervalSeconds` | before every sleep | `babysit.probeInterval` in seconds; absent when the probe is off |
 | `wakeSupport` | after the supervisor takes its lock, like `localModeSupport` | `true` when this supervisor polls for the marker; the arming parent clears it, since its record does not attest to its child. A supervisor started before this change never has it, which is the `predates cenci babysit wake` refusal above |
 | `waitReason`, `waitDetail`, `clearCommand` | by the site that holds the PR, cleared when each tick starts | Why the supervisor is waiting, its detail and, for `needs-input`, the command that clears it |
-| `waitReasonSupport` | after the supervisor takes its lock, like `wakeSupport` | `true` when this supervisor records the three fields above; the arming parent clears it. A state without it is shown as `not recorded` |
+| `waitReasonSupport` | after the supervisor takes its lock, like `wakeSupport` | `true` when this supervisor records the three fields above; the arming parent clears it. A state without it is shown as `not recorded`, except one recorded `arming` or `stopped` |
 
 Every supervisor start, `--once` included, clears `nextCheckAt` and `probeIntervalSeconds` after
 taking its lock, because a check scheduled by an earlier supervisor is not this one's; `--once`
@@ -1123,7 +1123,7 @@ TUI or Lazyboards view will read; none is built here (P42).
 | `retrying` | A live supervisor whose last tick failed and is backing off |
 | `needs-input` | A live supervisor waiting for a human; the row names the cause and the command that clears it |
 | `not running` | No recorded PID, a gone PID, a live PID `processOwned` does not verify as this PR's supervisor, a `stopped` state, or an `arming` one past the grace. This is stricter than `SupervisorLive`, which still counts an old PID-0 `needs-input` state for the close guard |
-| `state unreadable` | The file cannot be read or decoded. The PR comes from the file name, else `?`; the other rows still print |
+| `state unreadable` | The file cannot be read or decoded, or its JSON value is `{}` (an object with no keys) or `null`. The PR comes from the file name, else `?`; the other rows still print |
 
 **Next check.** `-` (`""` in JSON) for a row that is not running or is still arming. For a live
 supervisor it is the recorded `nextCheckAt`, or `updatedAt + currentDelaySeconds` for a state that has
@@ -1177,9 +1177,11 @@ every tick and at supervisor start, in a fixed order, and `clearCommand` is the 
 
 **`not recorded` and `state unreadable`.** A state written by a supervisor that predates hold reasons
 has no `waitReasonSupport`, so the row shows the hold reason `not recorded` instead of a blank that
-could be read as "no hold" (an `arming` row and the `stopped` state `cenci babysit stop` leaves are exempt: neither predates hold reasons).
+could be read as "no hold" (a state recorded `arming`, inside the arming grace or past it, and the
+`stopped` state `cenci babysit stop` leaves are exempt: neither predates hold reasons).
 `not recorded` appears in the list only; `cenci babysit status` prints no hold for such a state. A file
-that cannot be decoded shows `state unreadable` as its status and makes the command exit 1.
+that cannot be decoded shows `state unreadable` as its status and makes the command exit 1, and so does
+a file whose JSON value is `{}` (an object with no keys) or `null`, whitespace allowed.
 
 **In `cenci status` and the widget.** `cenci status` prints a `babysit:` section with one line per row,
 `#<pr> <repo> <status>[; hold: <reason>]; next: <time or ->`, or one of three single lines: `babysit:

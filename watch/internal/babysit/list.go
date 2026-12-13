@@ -17,10 +17,11 @@ import (
 
 // `cenci babysit list` (#1713): what every supervised PR is waiting for and when it
 // is checked next, read from the state files alone. List makes no gh call and
-// writes nothing: it opens each state file read-only through readStateStrict, asks
-// processOwned whether the recorded supervisor still runs, and derives everything
-// else from the recorded fields. The renderers below are what `cenci babysit list`,
-// `cenci status` and the widget count call.
+// writes nothing: it reads each state file once, read-only, decodes it through
+// decodeStateStrict (a file that is empty, `{}` or `null` is unreadable, not a
+// zero state), asks processOwned whether the recorded supervisor still runs, and
+// derives everything else from the recorded fields. The renderers below are what
+// `cenci babysit list`, `cenci status` and the widget count call.
 
 const (
 	// ListStatusNeedsInput is the status of a live supervisor waiting for a human.
@@ -30,10 +31,12 @@ const (
 	// state, or an arming one past armingLivenessGrace.
 	ListStatusNotRunning = "not running"
 	// ListStatusUnreadable is the status of a state file that cannot be read or
-	// decoded.
+	// decoded, or whose top-level JSON value is an object with no keys or `null`
+	// (a blanked file, not a state).
 	ListStatusUnreadable = "state unreadable"
 	// HoldNotRecorded is the hold reason of a state a supervisor that predates hold
-	// reasons wrote (no WaitReasonSupport).
+	// reasons wrote (no WaitReasonSupport). A state recorded `arming` or `stopped`
+	// never carries it, whatever its derived status.
 	HoldNotRecorded = "not recorded"
 	// NoSupervisorsText is the text output when there is no row.
 	NoSupervisorsText = "No armed babysit supervisors."
@@ -82,7 +85,8 @@ type ListRow struct {
 // number. It follows TargetHolds' and LiveSupervisors' listing rules: a directory
 // that does not exist is empty (nil, nil, nil), one that cannot be listed is an
 // error, only *.json entries are state, and an entry that vanished between the
-// listing and the read is skipped. A state file that cannot be read or decoded is a
+// listing and the read is skipped. A state file that cannot be read or decoded, or
+// whose top-level JSON value is an object with no keys or `null`, is a
 // `state unreadable` row (its PR taken from the file name, else "?") and its path is
 // also returned in unreadable, so the caller can fail without losing the other rows.
 func List(stateDirOverride string) (rows []ListRow, unreadable []string, err error) {
@@ -103,11 +107,17 @@ func List(stateDirOverride string) (rows []ListRow, unreadable []string, err err
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		s, err := readStateStrict(path)
+		b, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err != nil {
+		var s State
+		ok := err == nil && !blankStateJSON(b)
+		if ok {
+			s, err = decodeStateStrict(path, b)
+			ok = err == nil
+		}
+		if !ok {
 			unreadable = append(unreadable, path)
 			rows = append(rows, ListRow{PR: prFromStateFileName(e.Name()), Status: ListStatusUnreadable})
 			continue
@@ -116,6 +126,14 @@ func List(stateDirOverride string) (rows []ListRow, unreadable []string, err err
 	}
 	slices.SortStableFunc(rows, compareListRows)
 	return rows, unreadable, nil
+}
+
+// blankStateJSON reports whether b is a JSON object with no keys or `null`
+// (whitespace allowed): what a blanked state file holds. Empty or truncated
+// input is not blank, it already fails to decode.
+func blankStateJSON(b []byte) bool {
+	var m map[string]json.RawMessage
+	return json.Unmarshal(b, &m) == nil && len(m) == 0
 }
 
 // compareListRows orders by repo (case-insensitively), then by PR number.
@@ -166,10 +184,11 @@ func listRowOf(s State, fileName string, now time.Time) ListRow {
 	switch reason, detail := shownHold(&s); {
 	case reason != "":
 		row.HoldReason, row.HoldDetail, row.ClearCommand = reason, detail, s.ClearCommand
-	case !s.WaitReasonSupport && status != listStatusArming && s.Status != listStatusStopped:
-		// The arming parent never attests to its child, so an arming state is not
-		// an old one, and the state `cenci babysit stop` writes (stoppedState) never
-		// carries the flag: neither predates hold reasons.
+	case !s.WaitReasonSupport && s.Status != listStatusArming && s.Status != listStatusStopped:
+		// The arming parent never attests to its child, so a state recorded arming is
+		// not an old one, inside armingLivenessGrace or past it (its derived status is
+		// then not running), whatever its pid; and the state `cenci babysit stop`
+		// writes (stoppedState) never carries the flag: neither predates hold reasons.
 		row.HoldReason = HoldNotRecorded
 	}
 	row.HoldReason = sanitizeBounded(row.HoldReason, workerNoteMaxLen)

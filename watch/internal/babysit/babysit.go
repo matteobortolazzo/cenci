@@ -2280,12 +2280,20 @@ func readStrictForRun(path string) (State, error) {
 // decoding failed midway, exactly what load returns -- plus the read or decode
 // error, which names path.
 func readStateStrict(path string) (State, error) {
-	var s State
 	b, err := os.ReadFile(path)
 	if err != nil {
-		return s, fmt.Errorf("read babysit state %s: %w", path, err)
+		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
 	}
-	err = json.Unmarshal(b, &s)
+	return decodeStateStrict(path, b)
+}
+
+// decodeStateStrict is readStateStrict's decode step over bytes the caller
+// already read from path: the migrated State it managed to decode, possibly
+// partly filled when decoding failed midway, plus the decode error, which names
+// path. List reads each file itself so it can inspect the bytes first.
+func decodeStateStrict(path string, b []byte) (State, error) {
+	var s State
+	err := json.Unmarshal(b, &s)
 	migrateState(&s)
 	if err != nil {
 		return s, fmt.Errorf("decode babysit state %s: %w", path, err)
