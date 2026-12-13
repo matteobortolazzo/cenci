@@ -438,7 +438,7 @@ plugin_table() {
 		# Stack the two results to avoid wrapping a version transition.
 		for p in $SELECTED; do
 			printf '  %s%s%s\n' "$BOLD" "$(plugin_label "$p")" "$RESET"
-			printf '    Claude Code   %s\n    Codex         %s\n' "${claude_results[i]:-—}" "${codex_results[i]:-—}"
+			printf '   %-12s%s\n' "Claude Code" "${claude_results[i]:-—}" Codex "${codex_results[i]:-—}"
 			i=$((i + 1))
 		done
 	else
@@ -1633,7 +1633,7 @@ setup_choices() {
 	fi
 	case "$HOST_PERMISSIONS" in
 	ask) add_choice grants no "Allow all host gh commands" "Includes GitHub API writes" ;;
-	yes) fixed+=("Allow all host gh commands including API writes") ;;
+	yes) fixed+=("Allow all host gh commands · includes API writes") ;;
 	esac
 }
 
@@ -1678,6 +1678,9 @@ draw_review() {
 	if [ "$spacious" -eq 1 ]; then printf '\n'; fi
 	install_heading Install review
 	for note in ${fixed[@]+"${fixed[@]}"}; do
+		if [ "$((${#note} + 4))" -gt "$TERM_COLUMNS" ]; then
+			note="${note/ · /$'\n    '}"
+		fi
 		if [ "$TERM_COLUMNS" -lt 40 ]; then
 			printf '  %s\n' "$note"
 		else
@@ -2164,7 +2167,12 @@ step_sandbox_setup() {
 			return 0
 		fi
 		if [ "$MODE" = update ]; then
-			say "  ${DIM}Image may be stale. Run cenci sandbox build.${RESET}"
+			if [ "$TERM_COLUMNS" -lt 46 ]; then
+				say "  ${DIM}Image may be stale.${RESET}"
+				say "  Run cenci sandbox build."
+			else
+				say "  ${DIM}Image may be stale. Run cenci sandbox build.${RESET}"
+			fi
 			return 0
 		fi
 	fi
@@ -2185,7 +2193,7 @@ step_sandbox_setup() {
 # Preserve child diagnostics as they arrive. Avoid announcing a successful
 # refresh when the child actually found no running containers or volumes.
 run_refresh() {
-	local line
+	local line chunk limit=$((TERM_COLUMNS - 2))
 	step "$1"
 	shift
 	if [ "$TUI" -eq 0 ]; then
@@ -2193,6 +2201,16 @@ run_refresh() {
 		return
 	fi
 	"$@" 2>&1 | while IFS= read -r line || [ -n "$line" ]; do
+		# Break at spaces in narrow panes. Leave long, indivisible paths
+		# and identifiers intact so they can still be copied.
+		while [ "$limit" -gt 0 ] && [ "${#line}" -gt "$limit" ]; do
+			chunk="${line:0:limit+1}"
+			[[ "$chunk" = *' '* ]] || break
+			chunk="${chunk% *}"
+			[ -n "$chunk" ] || break
+			say "  $chunk"
+			line="${line:${#chunk}+1}"
+		done
 		say "  $line"
 	done
 	return "${PIPESTATUS[0]}"
@@ -2221,9 +2239,7 @@ step_sandbox_refresh_plugins() {
 		return 0
 	fi
 
-	if run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all; then
-		detail_ok "refreshed plugins in running sandbox containers"
-	else
+	if ! run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all; then
 		warn "'$cenci_bin sandbox update-plugins --all' did not succeed — refresh running sandboxes manually with: cenci sandbox update-plugins --all"
 	fi
 }
@@ -2251,7 +2267,18 @@ step_sandbox_update_agents() {
 	# The agent updater uses a shared image on each owning runtime, which
 	# can be stale even when the current repo's image passed build --check.
 	set -- sandbox update-agent --all
-	if [ "$BUILD_IMAGE" != yes ]; then set -- "$@" --no-build; fi
+	if [ "$BUILD_IMAGE" != yes ]; then
+		# A pinned older client would print its entire usage and reject
+		# --no-build. Never retry without the user's build restriction.
+		local help
+		if ! help="$(run_bounded 5 "$cenci_bin" sandbox update-agent --help 2>&1)" ||
+			! grep -Eq '^[[:space:]]+--?no-build([[:space:]]|$)' <<<"$help"; then
+			warn "Agent refresh deferred. This cenci version may build an image."
+			say "  When ready to build, run cenci sandbox update-agent --all."
+			return 0
+		fi
+		set -- "$@" --no-build
+	fi
 	if ! run_refresh "Refreshing shared agent CLI volumes" "$cenci_bin" "$@"; then
 		warn "'$cenci_bin $*' did not succeed — refresh the shared agent CLI volumes manually with: cenci sandbox update-agent --all"
 	fi
@@ -3129,7 +3156,7 @@ step_lazyboards_setup() {
 				INSTALL_FAILED=1
 			fi
 		elif [ "$MODE" = update ]; then
-			ok "lazyboards · managed externally"
+			if [ "$TERM_COLUMNS" -lt 35 ]; then ok "lazyboards · external"; else ok "lazyboards · managed externally"; fi
 		fi
 	fi
 }
@@ -3226,15 +3253,20 @@ terminal_summary() {
 	fi
 	say "  ${GREEN}${BOLD}$action complete${RESET}"
 	if [ "$MODE" = update ]; then
-		say "  Restart agent sessions to load changes."
+		say "  Restart agent sessions."
 	else
-		say "  Run ${BOLD}cenci doctor${RESET} to check your setup."
+		say "  Check setup with ${BOLD}cenci doctor${RESET}."
 		if selected cenci && [ "$HAS_CLAUDE" -eq 1 ]; then
-			say "  Run ${BOLD}/cenci:configure${RESET} in Claude Code to set up a project."
+			if [ "$TERM_COLUMNS" -lt 58 ]; then
+				say "  In Claude Code, run"
+				say "  ${BOLD}/cenci:configure${RESET}."
+			else
+				say "  Run ${BOLD}/cenci:configure${RESET} in Claude Code to set up a project."
+			fi
 		fi
 	fi
 	if [ "$HAS_CODEX" -eq 1 ]; then
-		say "  Review Codex hooks with ${BOLD}/hooks${RESET}."
+		say "  Check Codex hooks with ${BOLD}/hooks${RESET}."
 	fi
 	say ""
 }

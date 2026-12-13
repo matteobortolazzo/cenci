@@ -407,10 +407,11 @@ assert_contains "${CASE_OUTPUT}" "tmux defaults"
 [[ ! -e "${CASE_CONF}" ]]
 assert_not_contains "${CASE_OUTPUT}" "tmux -L cenci"
 
-echo "case: the step is skipped when cenci-watch is not among the installed components, even with an explicit --tmux-defaults (boundary)"
+echo "case: an unconfirmed cenci-watch install fails and skips even explicit --tmux-defaults"
 CASE_NO_WATCH=1
 run_installer no-watch --yes --no-build --tmux-defaults
-expect_exit_ok
+expect_exit_fail
+assert_contains "${CASE_OUTPUT}" "Claude Code could not confirm cenci-watch"
 # Guard against a vacuous pass: the mock must really have hidden cenci-watch
 # while leaving the rest of the install running.
 assert_not_contains "${CASE_BIN}/claude" "cenci-watch@cenci"

@@ -30,7 +30,7 @@ trap cleanup EXIT
 make_tools() {
     local bin="$1" tool
     mkdir -p "${bin}"
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum; do
+    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum stty tr; do
         ln -s "$(command -v "${tool}")" "${bin}/${tool}"
     done
     cat >"${bin}/docker" <<'EOF'
@@ -149,6 +149,10 @@ if [ "\$*" = 'daemon service-status' ]; then
     echo "service: \${TEST_SERVICE_STATUS:-not-installed}"
     exit 0
 fi
+if [ "\$*" = 'daemon hook-health' ]; then
+    echo 'hook health: healthy'
+    exit 0
+fi
 if [ "\${1:-}" = daemon ] && [ -z "\${2:-}" ]; then
     echo "\$\$" >>"\${PIDS_FILE}"
     trap 'exit 0' TERM INT
@@ -161,7 +165,16 @@ fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = build ] && [ "\${3:-}" = --check ]; then
     exit ${check_exit}
 fi
+if [ "\$*" = 'sandbox update-agent --help' ]; then
+    printf 'Usage of sandbox update-agent:\n  -all\n  -agent string (OpenCode is temporarily disabled)\n' >&2
+    if [ "\${TEST_OLD_AGENT_CLI:-}" != 1 ]; then printf '  -no-build\n' >&2; fi
+    exit 0
+fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = update-agent ] && [ "\${3:-}" = --all ]; then
+    if [ "\${TEST_OLD_AGENT_CLI:-}" = 1 ] && [ "\${4:-}" = --no-build ]; then
+        printf 'flag provided but not defined: -no-build\nUsage of sandbox update-agent:\n  -agent string (OpenCode is temporarily disabled)\n' >&2
+        exit 2
+    fi
     printf 'Skipping pinned agent.\n' >&2
     exit ${agent_update_exit}
 fi
@@ -245,8 +258,10 @@ run_installer_pty() {
     local wrapper="${WORK}/pty-wrapper-$$-${RANDOM}.sh"
     cat >"${wrapper}" <<EOF
 #!/bin/sh
+stty cols ${TEST_COLS:-80} rows 24 || exit 1
 exec env -i HOME="${LAYOUT_HOME}" PATH="${LAYOUT_BIN}:${LAYOUT_HOME}/.local/bin" TERM=xterm-256color CALL_LOG="${LAYOUT_CALL_LOG}" \
     PIDS_FILE="${PIDS_FILE}" PKILL_LOG="${LAYOUT_PKILL_LOG}" TEST_SERVICE_STATUS="${TEST_SERVICE_STATUS:-not-installed}" \
+    TEST_OLD_AGENT_CLI="${TEST_OLD_AGENT_CLI:-}" \
     bash "${ROOT}/install.sh" ${mode_arg} --no-lazyboards --no-tmux-defaults --no-host-ccline --no-host-permissions ${args}
 EOF
     chmod +x "${wrapper}"
@@ -436,6 +451,9 @@ codex_state_json() {
 # verbatim into a `case "$2:$3" in ... esac` dispatch, so a scenario with no
 # matching arm leaves the meta file completely untouched (used by the
 # missing/corrupt-state cases).
+# Keep both parentheses on case patterns inside $(cat <<CASE_EOF ...).
+# Bash 3.2 otherwise reads a lone ')' as the end of the substitution and
+# can exit this suite during parsing with status zero.
 make_claude_version_stub() {
     local bin="$1" plugin_list="$2" update_cases="$3"
     printf '%s\n' "${plugin_list}" >"${bin}/claude-list"
@@ -833,6 +851,8 @@ echo "case: update refreshes plugins in running sandbox containers via 'sandbox 
 setup_layout sandbox-refresh claude 0
 run_update
 [[ "${UPDATE_EXIT}" -eq 0 ]]
+grep -Fq 'No running sandbox containers to refresh.' "${WORK}/last-output"
+! grep -Fq 'refreshed plugins in running sandbox containers' "${WORK}/last-output" || exit 1
 if ! grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected 'sandbox update-plugins --all' invocation in ${LAYOUT_CALL_LOG}" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
@@ -928,7 +948,7 @@ META="$(claude_meta_file "${LAYOUT_HOME}")"
 printf '%s\n' "$(claude_meta_json "cenci-watch@cenci=1.0.0=${CACHE_DIR}/1.0.0")" >"${META}"
 AFTER_JSON="$(claude_meta_json "cenci-watch@cenci=2.0.0=${CACHE_DIR}/2.0.0")"
 UPDATE_CASES=$(cat <<CASE_EOF
-update:cenci-watch@cenci)
+(update:cenci-watch@cenci)
     printf '%s\n' '${AFTER_JSON}' > "${META}"
     ;;
 CASE_EOF
@@ -964,7 +984,7 @@ touch -r "${CACHE_DIR}/1.0.0/.codex-plugin/plugin.json" "${CACHE_DIR}/2.0.0/.cod
 STATE_FILE="${WORK}/codex-transition/codex-state.json"
 printf '%s\n' "$(codex_state_json "cenci-watch@cenci=1.0.0")" >"${STATE_FILE}"
 ADD_CASES=$(cat <<CASE_EOF
-add:cenci-watch@cenci)
+(add:cenci-watch@cenci)
     printf '%s\n' '$(codex_state_json "cenci-watch@cenci=2.0.0")' > "${STATE_FILE}"
     ;;
 CASE_EOF
@@ -1044,7 +1064,7 @@ META="$(claude_meta_file "${LAYOUT_HOME}")"
 STATE_JSON="$(claude_meta_json "cenci-watch@cenci=2.0.0=${CACHE_DIR}/2.0.0")"
 printf '%s\n' "${STATE_JSON}" >"${META}"
 UPDATE_CASES=$(cat <<CASE_EOF
-update:cenci-watch@cenci)
+(update:cenci-watch@cenci)
     printf '%s\n' '${STATE_JSON}' > "${META}"
     ;;
 CASE_EOF
@@ -1065,7 +1085,7 @@ STATE_FILE="${WORK}/codex-noop/codex-state.json"
 STATE_JSON="$(codex_state_json "cenci-watch@cenci=2.0.0")"
 printf '%s\n' "${STATE_JSON}" >"${STATE_FILE}"
 ADD_CASES=$(cat <<CASE_EOF
-add:cenci-watch@cenci)
+(add:cenci-watch@cenci)
     printf '%s\n' '${STATE_JSON}' > "${STATE_FILE}"
     ;;
 CASE_EOF
@@ -1087,7 +1107,7 @@ META="$(claude_meta_file "${LAYOUT_HOME}")"
 rm -f "${META}"
 AFTER_JSON="$(claude_meta_json "cenci-watch@cenci=2.0.0=${CACHE_DIR}/2.0.0")"
 UPDATE_CASES=$(cat <<CASE_EOF
-update:cenci-watch@cenci)
+(update:cenci-watch@cenci)
     printf '%s\n' '${AFTER_JSON}' > "${META}"
     ;;
 CASE_EOF
@@ -1151,13 +1171,13 @@ STATE_JSON="$(claude_meta_json \
 printf '%s\n' "${STATE_JSON}" >"${META}"
 PLUGIN_LIST=$'cenci@cenci\ncenci-watch@cenci\ncenci-sandbox@cenci'
 UPDATE_CASES=$(cat <<CASE_EOF
-update:cenci@cenci)
+(update:cenci@cenci)
     printf '%s\n' '${STATE_JSON}' > "${META}"
     ;;
-update:cenci-watch@cenci)
+(update:cenci-watch@cenci)
     printf '%s\n' '${STATE_JSON}' > "${META}"
     ;;
-update:cenci-sandbox@cenci)
+(update:cenci-sandbox@cenci)
     printf '%s\n' '${STATE_JSON}' > "${META}"
     ;;
 CASE_EOF
@@ -1192,7 +1212,7 @@ STATE_JSON="$(claude_meta_json \
 printf '%s\n' "${STATE_JSON}" >"${META}"
 AFTER_JSON="$(claude_meta_json "cenci-watch@cenci=2.0.0=/fake/cache/cenci-watch/2.0.0=user")"
 UPDATE_CASES=$(cat <<CASE_EOF
-update:cenci-watch@cenci)
+(update:cenci-watch@cenci)
     printf '%s\n' '${AFTER_JSON}' > "${META}"
     ;;
 CASE_EOF
@@ -1213,7 +1233,7 @@ seed_watch_cache "${LAYOUT_HOME}" codex 1.0.0
 STATE_FILE="${WORK}/codex-sandbox-transition/codex-state.json"
 printf '%s\n' "$(codex_state_json "cenci-sandbox@cenci=1.0.0")" >"${STATE_FILE}"
 ADD_CASES=$(cat <<CASE_EOF
-add:cenci-sandbox@cenci)
+(add:cenci-sandbox@cenci)
     printf '%s\n' '$(codex_state_json "cenci-sandbox@cenci=2.0.0")' > "${STATE_FILE}"
     ;;
 CASE_EOF
@@ -1236,7 +1256,7 @@ seed_watch_cache "${LAYOUT_HOME}" codex 1.0.0
 # invalid-JSON guard (covered separately below).
 STATE_FILE="${WORK}/codex-list-fails/codex-state.json"
 ADD_CASES=$(cat <<CASE_EOF
-add:cenci-watch@cenci)
+(add:cenci-watch@cenci)
     printf '%s\n' '$(codex_state_json "cenci-watch@cenci=2.0.0")' > "${STATE_FILE}"
     ;;
 CASE_EOF
@@ -1306,6 +1326,21 @@ grep -Eq 'Watch .*1\.0\.0 → 2\.0\.0 +2\.0\.0 .*current' "${WORK}/last-output"
 grep -Fq 'No running sandbox containers to refresh.' "${WORK}/last-output"
 grep -Fq 'Skipping pinned agent.' "${WORK}/last-output"
 ! grep -Eq 'already up to date|refreshed plugins in running sandbox containers' "${WORK}/last-output" || exit 1
+
+echo "case: a 32-column update keeps each client status and recovery command readable"
+TEST_COLS=32 run_installer_pty update ""
+[[ "${PTY_EXIT}" -eq 0 ]]
+python3 - "${WORK}/last-output" <<'PY'
+import re, sys
+data = re.sub(rb"\033\[[0-9;?]*[a-zA-Z]", b"", open(sys.argv[1], "rb").read()).decode()
+lines = [line.rstrip() for line in data.splitlines()]
+assert sum("current" in line for line in lines) == 2, lines
+assert any("cenci sandbox build" in line for line in lines), lines
+assert "No running sandbox containers to refresh." in " ".join(" ".join(lines).split())
+assert any("Hooks healthy" in line for line in lines), lines
+too_wide = [line for line in lines if len(line) > 32]
+assert not too_wide, too_wide
+PY
 
 # The installed binary checks image freshness AFTER the plugin refresh.
 # A routine update must finish even with a stale image and no input.
@@ -1383,6 +1418,21 @@ run_installer_pty update "" --no-build
 [[ "${PTY_EXIT}" -eq 0 ]]
 ! grep -q '^sandbox build' "${LAYOUT_CALL_LOG}" || exit 1
 grep -qx 'sandbox update-agent --all --no-build' "${LAYOUT_CALL_LOG}"
+
+echo "case: an older Watch binary never retries without the build restriction or leaks usage"
+for output_mode in terminal scripted; do
+    setup_layout "old-agent-${output_mode}" claude 0
+    if [[ "${output_mode}" == terminal ]]; then
+        TEST_OLD_AGENT_CLI=1 run_installer_pty update ""
+        [[ "${PTY_EXIT}" -eq 0 ]]
+    else
+        run_update TEST_OLD_AGENT_CLI=1
+        [[ "${UPDATE_EXIT}" -eq 0 ]]
+    fi
+    ! grep -qx 'sandbox update-agent --all' "${LAYOUT_CALL_LOG}" || exit 1
+    ! grep -Eq 'OpenCode|Usage of sandbox|flag provided but not defined' "${WORK}/last-output" || exit 1
+    grep -Fq 'cenci sandbox update-agent --all' "${WORK}/last-output"
+done
 
 echo "case: a failed terminal update keeps the error, remedy and nonzero status"
 setup_layout restart-error-tty claude 1 0 0 0 'login service unreachable'
