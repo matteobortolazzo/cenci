@@ -10,12 +10,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
@@ -1459,5 +1461,335 @@ func TestRemoteHerdrInvalidReceiptKeepsTheReservation(t *testing.T) {
 	}
 	if h.out.Len() != 0 {
 		t.Errorf("stdout = %q, want no address for a launch that was never confirmed", h.out.String())
+	}
+}
+
+// --- the host-private generation (#1678) ------------------------------------------
+
+const (
+	// rcStaleGeneration is what the stale wrapper writes over a record's generation:
+	// valid 32-hex, so the record still decodes and only its owner differs.
+	rcStaleGeneration = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+
+	// The fixed, path-free text of a launch whose Confirm the store refused. It
+	// names only the run's terminal.
+	rcStaleReason = "this run's reservation was no longer held when its launch was confirmed"
+	// rcStaleUntrackedFormat is the clause a post-spawn failure carries when the confirm
+	// was refused, so exit 3 still tells the operator the terminal is untracked.
+	rcStaleUntrackedFormat = "the reservation was no longer held when the launch was confirmed, so the terminal named %q is still running but no record tracks it: close that terminal, then run this command again"
+	rcStaleRecoveryFormat  = "the launch was refused after its terminal opened, so the terminal named %q (the tmux window or the Herdr terminal) is still running but no record tracks it: close that terminal, then run this command again"
+)
+
+var rcGenerationPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// genCall is the owner a Confirm or Release presented to the store.
+type genCall struct{ launchID, generation string }
+
+// genStore is the real store seen through a recorder: the generation Reserve
+// returned and the owner each Confirm and Release presented. With
+// replaceOnConfirm it also plays another launch that replaced the reservation
+// between Reserve and Confirm, by rewriting the record file's generation just
+// before the real Confirm runs.
+type genStore struct {
+	*refinerun.Store
+	t                *testing.T
+	storeDir         string
+	replaceOnConfirm bool
+
+	reserved  string
+	confirmed []genCall
+	released  []genCall
+}
+
+func (g *genStore) Reserve(ctx context.Context, k refinerun.Key, l refinerun.Launch) (refinerun.Result, error) {
+	res, err := g.Store.Reserve(ctx, k, l)
+	if res.State == refinerun.Fresh {
+		g.reserved = res.Record.Generation
+	}
+	return res, err
+}
+
+func (g *genStore) Confirm(k refinerun.Key, launchID, generation string, p refinerun.Placement) error {
+	g.confirmed = append(g.confirmed, genCall{launchID, generation})
+	if g.replaceOnConfirm {
+		g.replaceGeneration(generation)
+	}
+	return g.Store.Confirm(k, launchID, generation, p)
+}
+
+func (g *genStore) Release(k refinerun.Key, launchID, generation string) error {
+	g.released = append(g.released, genCall{launchID, generation})
+	return g.Store.Release(k, launchID, generation)
+}
+
+// replaceGeneration rewrites the one record's generation in place, keeping its mode.
+func (g *genStore) replaceGeneration(generation string) {
+	g.t.Helper()
+	entries, err := os.ReadDir(g.storeDir)
+	if err != nil {
+		g.t.Fatal(err)
+	}
+	changed := 0
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(g.storeDir, e.Name())
+		data, err := os.ReadFile(path)
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		next := bytes.ReplaceAll(data, []byte(`"generation":"`+generation+`"`), []byte(`"generation":"`+rcStaleGeneration+`"`))
+		if bytes.Equal(next, data) {
+			continue
+		}
+		if err := os.WriteFile(path, next, 0o600); err != nil {
+			g.t.Fatal(err)
+		}
+		changed++
+	}
+	if changed != 1 {
+		g.t.Fatalf("rewrote the generation in %d record files, want exactly 1", changed)
+	}
+}
+
+// resultJSON is the `--json` object of res, the form a script reads.
+func resultJSON(t *testing.T, res RemoteResult) string {
+	t.Helper()
+	data, err := json.Marshal(res)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// herdrArgv is every argument of every herdr-core call, one per line.
+func (h *herdrWorld) herdrArgv() string {
+	h.t.Helper()
+	var all []string
+	for _, c := range h.calls() {
+		all = append(all, c...)
+	}
+	return strings.Join(all, "\n")
+}
+
+// requireGenerationStaysOnTheHost asserts the generation appears in none of the
+// places a launch can export or print a value: the result, the window command or
+// herdr-core argv, stdout and stderr.
+func requireGenerationStaysOnTheHost(t *testing.T, generation string, places map[string]string) {
+	t.Helper()
+	if !rcGenerationPattern.MatchString(generation) {
+		t.Fatalf("generation = %q, want 32 lowercase hex characters", generation)
+	}
+	for place, text := range places {
+		for _, secret := range []string{generation, rcStaleGeneration} {
+			if strings.Contains(text, secret) {
+				t.Errorf("%s carries the host-private generation %q: %q", place, secret, text)
+			}
+		}
+	}
+}
+
+// requireConfirmedWithTheReservedGeneration asserts the launch confirmed exactly
+// once, with the launch ID it ran under and the generation Reserve returned (a
+// 32-hex token that is not the launch ID, which is exported), and never released.
+func requireConfirmedWithTheReservedGeneration(t *testing.T, g *genStore) {
+	t.Helper()
+	if !rcGenerationPattern.MatchString(g.reserved) || g.reserved == rcLaunchID1 {
+		t.Fatalf("Reserve returned generation %q, want 32 hex characters that differ from the launch ID", g.reserved)
+	}
+	if want := []genCall{{rcLaunchID1, g.reserved}}; !slices.Equal(g.confirmed, want) {
+		t.Errorf("Confirm calls = %+v, want exactly %+v", g.confirmed, want)
+	}
+	if len(g.released) != 0 {
+		t.Errorf("Release calls = %+v, want none for a launch that confirmed", g.released)
+	}
+}
+
+func TestRemoteLaunchConfirmsWithTheGenerationReserveReturned(t *testing.T) {
+	t.Run("tmux", func(t *testing.T) {
+		w := newRCWorld(t)
+		g := &genStore{Store: w.store, t: t, storeDir: w.storeDir}
+
+		res := w.mustRun(func(o *Opts) { o.Refine.Store = g })
+
+		requireState(t, res, StateLaunched)
+		requireConfirmedWithTheReservedGeneration(t, g)
+		requireGenerationStaysOnTheHost(t, g.reserved, map[string]string{
+			"the result": resultJSON(t, res), "the window command": w.ctrl.idsWindows[0].cmd,
+			"stdout": w.out.String(), "stderr": w.warn.String(),
+		})
+	})
+	t.Run("herdr", func(t *testing.T) {
+		h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+		g := &genStore{Store: h.store, t: t, storeDir: h.storeDir}
+
+		res, err := h.run(func(o *Opts) { o.Refine.Store = g })
+
+		if err != nil {
+			t.Fatalf("RunResult: %v", err)
+		}
+		requireState(t, res, StateLaunched)
+		requireConfirmedWithTheReservedGeneration(t, g)
+		requireGenerationStaysOnTheHost(t, g.reserved, map[string]string{
+			"the result": resultJSON(t, res), "the herdr-core argv": h.herdrArgv(),
+			"stdout": h.out.String(), "stderr": h.warn.String(),
+		})
+	})
+}
+
+func TestRemoteReleaseUsesTheGenerationReserveReturned(t *testing.T) {
+	w := newRCWorld(t)
+	g := &genStore{Store: w.store, t: t, storeDir: w.storeDir}
+	w.ctrl.newWindowErr = errors.New("tmux: no space for new window")
+
+	if _, err := w.run(func(o *Opts) { o.Refine.Store = g }); err == nil {
+		t.Fatal("RunResult err = nil, want the launch failure")
+	}
+
+	if !rcGenerationPattern.MatchString(g.reserved) || g.reserved == rcLaunchID1 {
+		t.Fatalf("Reserve returned generation %q, want 32 hex characters that differ from the launch ID", g.reserved)
+	}
+	if want := []genCall{{rcLaunchID1, g.reserved}}; !slices.Equal(g.released, want) {
+		t.Errorf("Release calls = %+v, want exactly %+v", g.released, want)
+	}
+	if len(g.confirmed) != 0 {
+		t.Errorf("Confirm calls = %+v, want none: no window was created", g.confirmed)
+	}
+	if n := w.recordFiles(); n != 0 {
+		t.Errorf("record files = %d, want 0: the owned release deletes the reservation", n)
+	}
+}
+
+// requireStaleConfirmIsUnknown asserts what a launch whose Confirm the store
+// refused for a stale generation reports: state unknown with a nil error (so the
+// caller exits 1), no printed address, a terminal handle without an address, window
+// or pane id, fixed path-free text that names only the run's terminal, and the
+// record kept as the other launch left it. backend is the launching backend.
+func requireStaleConfirmIsUnknown(t *testing.T, w *rcWorld, g *genStore, res RemoteResult, err error, backend string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("RunResult err = %v, want nil: a stale confirm is an unprovable state, not a launch failure", err)
+	}
+	requireState(t, res, StateUnknown)
+	if w.out.Len() != 0 {
+		t.Errorf("stdout = %q, want no printed address", w.out.String())
+	}
+	if want := (RemoteTerminal{Backend: backend, Name: rcRefineTerminal}); res.Terminal != want {
+		t.Errorf("terminal = %+v, want %+v: no address, no window or pane id", res.Terminal, want)
+	}
+	if res.LaunchID != "" {
+		t.Errorf("launchId = %q, want none: no record tracks this run", res.LaunchID)
+	}
+	if res.Reason != rcStaleReason {
+		t.Errorf("reason = %q, want %q", res.Reason, rcStaleReason)
+	}
+	wantRecovery := fmt.Sprintf(rcStaleRecoveryFormat, rcRefineTerminal)
+	if res.Recovery == nil || *res.Recovery != wantRecovery {
+		t.Errorf("recovery = %v, want %q", res.Recovery, wantRecovery)
+	}
+	if !strings.Contains(w.warn.String(), remoteControlLine(rcSession)) {
+		t.Errorf("stderr = %q, want the remote-control note: the terminal exists", w.warn.String())
+	}
+	places := map[string]string{"the result": resultJSON(t, res), "reason": res.Reason, "stdout": w.out.String(), "stderr": w.warn.String()}
+	if res.Recovery != nil {
+		places["recovery"] = *res.Recovery
+	}
+	requireGenerationStaysOnTheHost(t, g.reserved, places)
+	for _, text := range []string{res.Reason, wantRecovery} {
+		for _, path := range []string{w.storeDir, w.dir, "/"} {
+			if strings.Contains(text, path) {
+				t.Errorf("%q names the path %q, want fixed path-free text", text, path)
+			}
+		}
+	}
+	if want := []genCall{{rcLaunchID1, g.reserved}}; !slices.Equal(g.confirmed, want) {
+		t.Errorf("Confirm calls = %+v, want exactly the one the store refused, %+v", g.confirmed, want)
+	}
+	if len(g.released) != 0 {
+		t.Errorf("Release calls = %+v, want none: the terminal exists", g.released)
+	}
+	// The record is kept exactly as the other launch left it: still reserved, with the
+	// generation that launch wrote, and nothing from the refused placement.
+	entries, readErr := os.ReadDir(w.storeDir)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	files := 0
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		files++
+		data, err := os.ReadFile(filepath.Join(w.storeDir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{`"generation":"` + rcStaleGeneration + `"`, `"status":"reserved"`} {
+			if !strings.Contains(string(data), want) {
+				t.Errorf("record = %s, want it kept with %s", data, want)
+			}
+		}
+		if strings.Contains(string(data), `"container":"`+rcContainer+`"`) {
+			t.Errorf("record = %s, want the refused placement not recorded", data)
+		}
+	}
+	if files != 1 {
+		t.Errorf("record files = %d, want the 1 kept record", files)
+	}
+}
+
+func TestRemoteStaleConfirmOnTmuxIsUnknownWithNoAddressAndStillFinishesTheWindow(t *testing.T) {
+	w := newRCWorld(t)
+	g := &genStore{Store: w.store, t: t, storeDir: w.storeDir, replaceOnConfirm: true}
+
+	res, err := w.run(func(o *Opts) { o.Refine.Store = g })
+
+	requireStaleConfirmIsUnknown(t, w, g, res, err, "tmux")
+	w.requireWindows(1)
+	// The window exists, so the steps after the confirm still ran.
+	var keys []string
+	for _, o := range w.ctrl.options {
+		keys = append(keys, o.key)
+	}
+	if want := []string{"automatic-rename", frontend.RepoDirOption}; !slices.Equal(keys, want) {
+		t.Errorf("window options set = %v, want %v after the refused confirm", keys, want)
+	}
+}
+
+func TestRemoteStaleConfirmThenFailingWindowOptionStillTellsTheOperatorTheTerminalIsUntracked(t *testing.T) {
+	w := newRCWorld(t)
+	g := &genStore{Store: w.store, t: t, storeDir: w.storeDir, replaceOnConfirm: true}
+	w.ctrl.optErrByKey = map[string]error{"automatic-rename": errors.New("tmux refused")}
+
+	_, err := w.run(func(o *Opts) { o.Refine.Store = g })
+
+	if !errors.Is(err, ErrWindowSpawned) {
+		t.Fatalf("RunResult err = %v, want it to keep wrapping ErrWindowSpawned (exit 3)", err)
+	}
+	wantClause := fmt.Sprintf(rcStaleUntrackedFormat, rcRefineTerminal)
+	if !strings.Contains(err.Error(), wantClause) {
+		t.Errorf("RunResult err = %q, want the fixed clause %q: the terminal is untracked", err, wantClause)
+	}
+	for _, secret := range []string{g.reserved, rcStaleGeneration, w.storeDir, w.dir} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("RunResult err = %q, want no generation or path (%q)", err, secret)
+		}
+	}
+	w.requireWindows(1)
+}
+
+func TestRemoteStaleConfirmOnHerdrIsUnknownWithNoAddressButKeepsTheNote(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	g := &genStore{Store: h.store, t: t, storeDir: h.storeDir, replaceOnConfirm: true}
+
+	res, err := h.run(func(o *Opts) { o.Refine.Store = g })
+
+	requireStaleConfirmIsUnknown(t, h.rcWorld, g, res, err, "herdr")
+	if strings.Contains(resultJSON(t, res), "t1a2") {
+		t.Errorf("result = %s, want the terminal's address kept out of it", resultJSON(t, res))
+	}
+	if got := len(h.calls()); got != 1 {
+		t.Errorf("herdr-core calls = %d, want the one launch", got)
 	}
 }

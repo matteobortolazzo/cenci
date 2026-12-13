@@ -32,6 +32,9 @@ type Seams struct {
 	Process func(pid int) (start string, alive bool)
 	// Now is the clock for the recorded times.
 	Now func() time.Time
+	// NewGeneration mints a reservation's private generation
+	// (sandbox.NewLaunchID: 32 hex characters from crypto/rand).
+	NewGeneration func() (string, error)
 }
 
 func (s Seams) withDefaults() Seams {
@@ -56,7 +59,78 @@ func (s Seams) withDefaults() Seams {
 	if s.Now == nil {
 		s.Now = time.Now
 	}
+	if s.NewGeneration == nil {
+		s.NewGeneration = sandbox.NewLaunchID
+	}
 	return s
+}
+
+// reasonChanged is the Unknown reason when the record changed between the
+// snapshot a verdict was reached on and the apply step.
+const reasonChanged = "the run's record changed while it was being checked"
+
+// snapshot reads the key's record under the store lock and releases it, so the
+// probes that classify the record run unlocked. When there is no record and
+// onEmpty is set, onEmpty runs under that same lock (a Reserve writes there).
+func (s *Store) snapshot(name string, k Key, onEmpty func() error) (Record, bool, error) {
+	var rec Record
+	var ok bool
+	err := s.store.WithLock(func() error {
+		var err error
+		if rec, ok, err = s.read(name, k); err != nil || ok || onEmpty == nil {
+			return err
+		}
+		return onEmpty()
+	})
+	return rec, ok, err
+}
+
+// apply acts on the verdict reached about snap. Under the lock it re-reads the
+// key's record and acts only when it is still snap (same launch ID, generation,
+// schema and status); a record that is gone or differs is kept and the result
+// is Unknown. On a proven exit it deletes the record and, when replace is set
+// (Reserve), writes replace and returns Fresh. A returned Record other than a
+// Fresh one has its generation zeroed.
+func (s *Store) apply(name string, k Key, snap Record, state State, reason string, replace *Record) (Result, error) {
+	public := snap
+	public.Generation = ""
+	res := Result{State: state, Reason: reason, Record: public}
+	err := s.store.WithLock(func() error {
+		cur, ok, err := s.read(name, k)
+		if err != nil {
+			return err
+		}
+		if !ok || !sameRun(cur, snap) {
+			res = Result{State: Unknown, Reason: reasonChanged}
+			return nil
+		}
+		if state != Exited {
+			return nil
+		}
+		if err := s.remove(name); err != nil {
+			res = Result{State: Unknown, Reason: "the run exited but its record could not be removed", Record: public}
+			return nil
+		}
+		if replace == nil {
+			return nil
+		}
+		if err := s.write(name, *replace); err != nil {
+			return err
+		}
+		res = Result{State: Fresh, Record: *replace}
+		return nil
+	})
+	if err != nil {
+		return unknown(err)
+	}
+	return res, nil
+}
+
+// sameRun reports whether cur is still snap, the record a verdict was reached
+// on.
+func sameRun(cur, snap Record) bool {
+	return cur.LaunchID == snap.LaunchID && cur.Generation == snap.Generation &&
+		cur.Schema == snap.Schema && cur.Status == snap.Status
 }
 
 // verdict is a three-value answer from one probe: was it proven, disproven or

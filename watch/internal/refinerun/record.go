@@ -4,12 +4,24 @@
 // a window or terminal, and released when a launch fails before it spawned.
 //
 // The store is a capacity.Store (directory and parent 0700, owned by the uid, no
-// symlink, a whole-store flock, bounded reads, temp+rename writes), so every
-// read-modify-write happens under one lock. A record is read only after an
-// Lstat shows a regular file owned by the caller's uid with no group or other
-// write bit, and it decodes strictly. Anything the store cannot read with
-// certainty classifies Unknown and is never rewritten or deleted: a record is
-// removed only on a proven exit or an explicit pre-spawn Release.
+// symlink, a whole-store flock, bounded reads, temp+rename writes). A record is
+// read only after an Lstat shows a regular file owned by the caller's uid with
+// no group or other write bit, and it decodes strictly. Anything the store
+// cannot read with certainty classifies Unknown and is never rewritten or
+// deleted: a record is removed only on a proven exit or an explicit pre-spawn
+// Release.
+//
+// Every record written is schema 2. It carries a generation: a random 32-hex
+// token Reserve mints, distinct from the launch ID (which is exported into the
+// agent's environment), that only this host store and the reserving caller
+// know. Confirm and Release need it as well as the launch ID. A schema 1 record
+// from an older release has none: it is classified by the same rule, deleted
+// only on a proven exit, and never confirmed, released or rewritten. An older
+// release reads a schema 2 record as unknown.
+//
+// The probes behind a classification run with the store lock released: Lookup
+// and Reserve read a snapshot under the lock, probe without it, then take the
+// lock again and act only when the record is still the one they probed.
 //
 // Errors and reasons are path-free and never echo a stored or probed value.
 //
@@ -32,6 +44,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -57,12 +70,15 @@ var (
 	ErrLockUnavailable = errors.New("the refine-run store lock is unavailable")
 	ErrIO              = errors.New("the refine-run store could not be read or written")
 	// ErrNotOwned refuses a Confirm or Release: there is no record, it is not a
-	// reservation, or another launch holds it.
+	// schema 2 reservation, or another launch or generation holds it.
 	ErrNotOwned = errors.New("the refine-run record is not a reservation held by this launch")
 )
 
 const (
-	schemaVersion = 1
+	// schemaVersion is the only schema written. legacySchema records are read
+	// and classified, never written.
+	schemaVersion = 2
+	legacySchema  = 1
 	// WorkflowRefine and WorkflowImplement are the two workflows in the closed
 	// set; every other workflow name is refused.
 	WorkflowRefine    = "refine"
@@ -92,10 +108,13 @@ var (
 const maxRecordBytes = 4096
 
 // State is a record's classification. The zero value is Unknown, so a result
-// nothing set fails closed: nothing launches.
+// nothing set fails closed: the caller must not launch.
 type State int
 
 const (
+	// Unknown: the state could not be proven. Any record is kept, and the
+	// classifier never rewrites it. Unknown says nothing about whether a window
+	// or terminal of the run exists, so a caller must assume neither.
 	Unknown State = iota
 	// Fresh: there was no record (or an exited one). Reserve returns it after
 	// writing a reservation; Lookup returns it for "no record" and writes nothing.
@@ -179,7 +198,12 @@ type Placement struct {
 	WindowID, PaneID, Address, Container, Runtime string
 }
 
-// Record is the schema 1 record file.
+// Record is a record file: schema 2, or a read-only schema 1 record, whose
+// Generation is empty.
+//
+// Generation is the host-private token that authorizes Confirm and Release.
+// Only the Fresh result of the Reserve that minted it carries it; every other
+// Result has it zeroed, and it must never be printed, logged or exported.
 type Record struct {
 	Schema        int       `json:"schema"`
 	Repo          string    `json:"repo"`
@@ -200,20 +224,29 @@ type Record struct {
 	Status        string    `json:"status"`
 	ReservedAt    time.Time `json:"reservedAt"`
 	ConfirmedAt   time.Time `json:"confirmedAt"`
+	Generation    string    `json:"generation"`
 }
 
-// recordKeys is every key a record must carry, in this case, with no other key
-// and no null. It is checked on the key set, not on occurrences: a key repeated
-// in the file collapses in that set and encoding/json keeps the last value, so
-// the full struct is validated afterwards as well.
-var recordKeys = []string{
+// legacyKeys is the schema 1 key set.
+var legacyKeys = []string{
 	"schema", "repo", "issue", "workflow", "launcherPid", "launcherStart", "backend",
 	"socket", "session", "windowId", "paneId", "address", "launchId", "container",
 	"runtime", "name", "status", "reservedAt", "confirmedAt",
 }
 
+// recordKeys is, per schema, every key a record must carry, in this case, with
+// no other key and no null: schema 2 is schema 1 plus generation. It is checked
+// on the key set, not on occurrences: a key repeated in the file collapses in
+// that set and encoding/json keeps the last value, so the full struct is
+// validated afterwards as well.
+var recordKeys = map[int][]string{
+	legacySchema:  legacyKeys,
+	schemaVersion: append(slices.Clone(legacyKeys), "generation"),
+}
+
 // Result is a classification. Reason is a fixed, path-free explanation for
-// anything other than Fresh; Record is the record read (or written), when any.
+// anything other than Fresh; Record is the record read (or written), when any,
+// with its Generation zeroed unless State is Fresh from Reserve.
 type Result struct {
 	State  State
 	Reason string
@@ -251,10 +284,19 @@ func New(dir string, opts Options) *Store {
 	return &Store{dir: dir, store: capacity.NewStore(dir), seams: opts.Seams.withDefaults(), uid: os.Getuid}
 }
 
-// Reserve classifies the key's record under the store lock and, when there is
-// none or it proves exited (the exited record is deleted first), writes a new
-// reserved record and returns Fresh. Any other classification is returned as
-// is and nothing is written; only Fresh lets the caller launch.
+// reasonNoGeneration is Reserve's Unknown reason when it cannot mint a
+// generation. It names no value.
+const reasonNoGeneration = "a private launch generation could not be created"
+
+// Reserve mints a generation, then classifies the key's record. When there is
+// none, or it proves exited (the exited record is deleted first), it writes a
+// new schema 2 reserved record carrying the generation and returns Fresh, whose
+// Record holds that generation. Any other classification is returned as is
+// with nothing written; only Fresh lets the caller launch.
+//
+// The generation is minted before anything is read, deleted or written, so a
+// mint that fails (or yields a value that is not a valid generation distinct
+// from the launch ID) is Unknown and leaves the store as it was.
 func (s *Store) Reserve(ctx context.Context, k Key, l Launch) (Result, error) {
 	k, name, err := s.prepare(k)
 	if err != nil {
@@ -263,65 +305,52 @@ func (s *Store) Reserve(ctx context.Context, k Key, l Launch) (Result, error) {
 	if !validLaunch(l) {
 		return unknown(ErrInvalid)
 	}
-	var res Result
-	err = s.store.WithLock(func() error {
-		rec, ok, err := s.read(name, k)
-		if err != nil {
-			return err
-		}
-		if ok {
-			if res = s.classifyAndApply(ctx, name, rec); res.State != Exited {
-				return nil
-			}
-		}
-		rec = Record{
-			Schema: schemaVersion, Repo: k.Repo, Issue: k.Issue, Workflow: k.Workflow,
-			LauncherPID: l.LauncherPID, LauncherStart: l.LauncherStart, Backend: l.Backend,
-			Socket: l.Socket, Session: l.Session, LaunchID: l.LaunchID, Name: k.runName(),
-			Status: StatusReserved, ReservedAt: s.seams.Now().UTC(),
-		}
-		if err := s.write(name, rec); err != nil {
-			return err
-		}
-		res = Result{State: Fresh, Record: rec}
-		return nil
-	})
+	gen, err := s.seams.NewGeneration()
+	if err != nil || !sandbox.ValidLaunchID(gen) || gen == l.LaunchID {
+		return Result{State: Unknown, Reason: reasonNoGeneration}, nil
+	}
+	fresh := Record{
+		Schema: schemaVersion, Repo: k.Repo, Issue: k.Issue, Workflow: k.Workflow,
+		LauncherPID: l.LauncherPID, LauncherStart: l.LauncherStart, Backend: l.Backend,
+		Socket: l.Socket, Session: l.Session, LaunchID: l.LaunchID, Name: k.runName(),
+		Status: StatusReserved, ReservedAt: s.seams.Now().UTC(), Generation: gen,
+	}
+	// With no record there is nothing to probe: the reservation is written under
+	// the snapshot's own lock, so exactly one of concurrent reservers wins.
+	rec, ok, err := s.snapshot(name, k, func() error { return s.write(name, fresh) })
 	if err != nil {
 		return unknown(err)
 	}
-	return res, nil
+	if !ok {
+		return Result{State: Fresh, Record: fresh}, nil
+	}
+	state, reason := s.classify(ctx, rec)
+	return s.apply(name, k, rec, state, reason, &fresh)
 }
 
-// Lookup classifies the key's record under the store lock. No record is
-// Fresh; an exited record is deleted and returned as Exited.
+// Lookup classifies the key's record. No record is Fresh; an exited record is
+// deleted and returned as Exited.
 func (s *Store) Lookup(ctx context.Context, k Key) (Result, error) {
 	k, name, err := s.prepare(k)
 	if err != nil {
 		return unknown(err)
 	}
-	var res Result // the zero State is Unknown: nothing below sets it unless proven
-	err = s.store.WithLock(func() error {
-		rec, ok, err := s.read(name, k)
-		if err != nil {
-			return err
-		}
-		if !ok {
-			res = Result{State: Fresh}
-			return nil
-		}
-		res = s.classifyAndApply(ctx, name, rec)
-		return nil
-	})
+	rec, ok, err := s.snapshot(name, k, nil)
 	if err != nil {
 		return unknown(err)
 	}
-	return res, nil
+	if !ok {
+		return Result{State: Fresh}, nil
+	}
+	state, reason := s.classify(ctx, rec)
+	return s.apply(name, k, rec, state, reason, nil)
 }
 
-// Confirm records where a reservation's launch now lives. Only a reserved
-// record carrying launchID is confirmed; anything else is ErrNotOwned.
-func (s *Store) Confirm(k Key, launchID string, p Placement) error {
-	return s.owned(k, launchID, func(name string, rec Record) error {
+// Confirm records where a reservation's launch now lives. Only a schema 2
+// reserved record carrying both launchID and generation is confirmed; anything
+// else is ErrNotOwned and the record is left as it was.
+func (s *Store) Confirm(k Key, launchID, generation string, p Placement) error {
+	return s.owned(k, launchID, generation, func(name string, rec Record) error {
 		if !validPlacement(rec.Backend, p) {
 			return ErrInvalid
 		}
@@ -333,16 +362,18 @@ func (s *Store) Confirm(k Key, launchID string, p Placement) error {
 }
 
 // Release deletes a reservation whose launch failed before it spawned. Only a
-// reserved record carrying launchID is released; anything else is ErrNotOwned.
-func (s *Store) Release(k Key, launchID string) error {
-	return s.owned(k, launchID, func(name string, _ Record) error {
+// schema 2 reserved record carrying both launchID and generation is released;
+// anything else is ErrNotOwned and the record is left as it was.
+func (s *Store) Release(k Key, launchID, generation string) error {
+	return s.owned(k, launchID, generation, func(name string, _ Record) error {
 		return s.remove(name)
 	})
 }
 
-// owned runs fn under the lock on the key's record when it is a reservation
-// carrying launchID.
-func (s *Store) owned(k Key, launchID string, fn func(name string, rec Record) error) error {
+// owned runs fn under the lock on the key's record when it is a schema 2
+// reservation carrying launchID and generation. A schema 1 record has no
+// generation, so it is never owned.
+func (s *Store) owned(k Key, launchID, generation string, fn func(name string, rec Record) error) error {
 	k, name, err := s.prepare(k)
 	if err != nil {
 		return err
@@ -352,7 +383,7 @@ func (s *Store) owned(k Key, launchID string, fn func(name string, rec Record) e
 		if err != nil {
 			return err
 		}
-		if !ok || rec.Status != StatusReserved || rec.LaunchID != launchID {
+		if !ok || rec.Schema != schemaVersion || rec.Status != StatusReserved || rec.LaunchID != launchID || rec.Generation != generation {
 			return ErrNotOwned
 		}
 		return fn(name, rec)
@@ -369,18 +400,6 @@ func (s *Store) prepare(k Key) (Key, string, error) {
 	}
 	name, err := k.fileName()
 	return k, name, err
-}
-
-// classifyAndApply classifies rec and deletes it on a proven exit. A failed
-// delete keeps the record and is Unknown.
-func (s *Store) classifyAndApply(ctx context.Context, name string, rec Record) Result {
-	state, reason := s.classify(ctx, rec)
-	if state == Exited {
-		if err := s.remove(name); err != nil {
-			return Result{State: Unknown, Reason: "the run exited but its record could not be removed", Record: rec}
-		}
-	}
-	return Result{State: state, Reason: reason, Record: rec}
 }
 
 // read returns the key's record: (zero, false, nil) when there is none. The
@@ -415,9 +434,10 @@ func (s *Store) read(name string, k Key) (Record, bool, error) {
 	return rec, true, nil
 }
 
-// decodeRecord reads schema first, then requires the recordKeys key set with no
-// null, a DisallowUnknownFields decode and valid fields (see recordKeys on
-// duplicated keys).
+// decodeRecord reads schema first (1 or 2; any other is ErrUnknownSchema), then
+// requires that schema's recordKeys key set with no null, a
+// DisallowUnknownFields decode and valid fields (see recordKeys on duplicated
+// keys).
 func decodeRecord(data []byte) (Record, error) {
 	var probe struct {
 		Schema *int `json:"schema"`
@@ -425,14 +445,15 @@ func decodeRecord(data []byte) (Record, error) {
 	if json.Unmarshal(data, &probe) != nil || probe.Schema == nil {
 		return Record{}, ErrCorrupt
 	}
-	if *probe.Schema != schemaVersion {
+	keys, known := recordKeys[*probe.Schema]
+	if !known {
 		return Record{}, ErrUnknownSchema
 	}
 	var raw map[string]json.RawMessage
-	if json.Unmarshal(data, &raw) != nil || len(raw) != len(recordKeys) {
+	if json.Unmarshal(data, &raw) != nil || len(raw) != len(keys) {
 		return Record{}, ErrCorrupt
 	}
-	for _, key := range recordKeys {
+	for _, key := range keys {
 		if v, ok := raw[key]; !ok || string(v) == "null" {
 			return Record{}, ErrCorrupt
 		}
@@ -469,6 +490,14 @@ func validRecord(r Record) bool {
 	if err != nil || k.Repo != r.Repo || r.Name != k.runName() || r.ReservedAt.IsZero() {
 		return false
 	}
+	// A schema 1 record has no generation; a schema 2 one has a well-formed
+	// generation that is not its exported launch ID.
+	if r.Schema == legacySchema && r.Generation != "" {
+		return false
+	}
+	if r.Schema == schemaVersion && (!sandbox.ValidLaunchID(r.Generation) || r.Generation == r.LaunchID) {
+		return false
+	}
 	launch := Launch{r.LauncherPID, r.LauncherStart, r.Backend, r.Socket, r.Session, r.LaunchID}
 	if !validLaunch(launch) {
 		return false
@@ -482,7 +511,12 @@ func validRecord(r Record) bool {
 	return false
 }
 
+// write stores rec. Only schema 2 is ever written: a schema 1 record is never
+// re-encoded.
 func (s *Store) write(name string, rec Record) error {
+	if rec.Schema != schemaVersion {
+		return ErrInvalid
+	}
 	data, err := json.Marshal(rec)
 	if err != nil {
 		return ErrIO
