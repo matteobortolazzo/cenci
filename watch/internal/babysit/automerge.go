@@ -259,6 +259,15 @@ const (
 	// fails to launch for the same cause: the recorded tmux session, or the
 	// server on its socket, is gone. It is also State.HoldReason's one value.
 	reasonLaunchTargetMissing = "launch target missing"
+
+	// reasonMergeRepairClaudeMissing (#1738) holds a conflicting PR before any
+	// capacity permit exists: merge-repair always runs `--agent claude --model
+	// opus`, and the injected capability seam reports Claude's merge-repair
+	// workflow absent (a disabled Claude, a build without the workflow, or no
+	// seam installed). Fixed and path-free. The supervisor rechecks it every
+	// tick, so the recovery is enabling Claude or updating cenci; the hold then
+	// lifts by itself.
+	reasonMergeRepairClaudeMissing = "merge-repair needs claude"
 )
 
 // The seven #870 grant-input holds: the pin-drift, fork and missing-pin holds

@@ -139,6 +139,10 @@ const (
 	repairLaunched
 	// repairWaiting: the admission refused the repair; it waits for capacity.
 	repairWaiting
+	// repairHeld: merge-repair was held before admission because Claude is
+	// missing (#1738). The hold is the tick's automerge decision, so tick returns
+	// without running the rest of the tick, which would overwrite it.
+	repairHeld
 )
 
 // chargedKind maps a launch workflow to the ledger kind it is charged as. Only

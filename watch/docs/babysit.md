@@ -6,10 +6,23 @@ A host enrollment with local mode `off` retains its monitors and holds new autom
 
 The supervisor rereads the host config on every tick and launch (`localmode.Read`). Entries it cannot attribute to a repo (a null or blank-named entry, `"dispatch": null`, a null or missing `repos`, a top-level `null`) are skipped exactly as the dispatch loader skips them, and another repo's entry never affects this one, so a repo with no valid entry of its own reads as legacy. A config that cannot be read or parsed at all (an I/O error, a file over 1 MiB, invalid JSON, a `dispatch` or `repos` of the wrong shape, an unresolved path) leaves the repo's mode unknowable, since an explicit `off` cannot be ruled out: merging stays denied and new workers and behind-branch updates are held, recorded as `local mode config unreadable: <cause>` (a fixed cause string, never config content). The hold lifts on the first tick that can read the config again; a missing file is the legacy profile, not a hold.
 
-Merge conflicts dispatch `merge-repair` automatically through Claude Opus, including
-supervisors armed with Codex or OpenCode. The supervisor retains its original agent for CI
-repair and review feedback (the finite `babysit-review` worker), and retains its recorded
-tmux session and directory.
+Merge conflicts dispatch `merge-repair` automatically through Claude Opus (`--agent claude
+--model opus`), including supervisors armed with Codex or OpenCode, and whatever the repo's
+`dispatch.repos[]` enrollment says: `agent`, `planAgent` and `implementAgent` never reach
+`merge-repair` (#1738). CI repair, `babysit-review` and `babysit-attention` use the repo
+`agent` when the enrollment has one (a configured `mode` with no `agent` defaults it to
+`claude`; a legacy enrollment with no `mode` has none) and otherwise the supervisor's arming
+agent, and pass no `--model`. The supervisor retains its recorded tmux session and directory.
+`WorkHold()` still gates `merge-repair` first (local mode `off`, an invalid config or an
+unverified Codex-only handoff). When Claude's built-in `merge-repair` workflow is not
+available (a disabled Claude, a build without the workflow, or a supervisor no caller wired
+the capability check into, which fails closed), a conflicting PR holds before admission, after
+the live-worker and retry-cap checks: no `cenci run`, no capacity permit and no attempt
+counted, with `Status` `needs-input`. The reason `merge-repair needs claude` is recorded as
+the state's `automergeReason` and in the supervisor log's `held:` line, and
+`cenci babysit status` shows `needs-input` (`holdReason` stays reserved for `launch target
+missing`). The hold is rechecked every tick at the base interval and lifts by itself once
+Claude is available again: enable Claude or update cenci, no re-arm needed.
 The built-in repair template runs Claude in one-shot print mode, streaming JSON
 (`--print --output-format stream-json --verbose`) under `cenci format-stream` (#1604).
 On the host the window runs `cenci format-stream -- claude [--model <m>] --print

@@ -194,6 +194,25 @@ func TestBabysitCapabilityRefusal_UsesBuiltinCapabilityQuery(t *testing.T) {
 	})
 }
 
+// TestInstallBabysitCapability_ReportsClaudeMergeRepairAvailable pins the
+// predicate runBabysit wires into the supervisor (#1738): with the real
+// run.BuiltinCapability, (claude, merge-repair) is available. Nothing is
+// installed before, so the supervisor would hold every conflicting PR.
+func TestInstallBabysitCapability_ReportsClaudeMergeRepairAvailable(t *testing.T) {
+	restoreSeam := babysit.SetWorkflowCapability(nil)
+	defer restoreSeam()
+	if got := babysit.InstalledMergeRepairRefusal(); got == "" {
+		t.Fatal("precondition: with no predicate installed the refusal must be non-empty")
+	}
+
+	restore := installBabysitCapability()
+	defer restore()
+
+	if got := babysit.InstalledMergeRepairRefusal(); got != "" {
+		t.Fatalf("InstalledMergeRepairRefusal() = %q, want empty with the real run.BuiltinCapability", got)
+	}
+}
+
 // #1431: `--tmux-socket <path>` names the server the recorded --session lives
 // on. A value that fails the tmux.ValidSocket shape check is a usage error (the
 // caller prints babysitUsage and exits 2), never a silent fallback.
