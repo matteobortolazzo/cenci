@@ -514,13 +514,24 @@ elif [ -n "$TOOL_COMMAND" ]; then
     # round 2, Fix D), or when wc is missing from PATH (#795 round 3, needed by
     # the length pre-check) -- an empty result in any of these cases must never
     # be treated as "no write targets found" (which would silently allow the
-    # command). These failure modes get distinct exit codes (3, 4, 5, 6, 7) from
+    # command). These failure modes get distinct exit codes (3 through 8) from
     # bwt_extract_targets so the message here is accurate rather than
     # misreporting one failure as another.
-    BWT_TARGETS=$(bwt_extract_targets "$TOOL_COMMAND")
+    # Only a verified mismatch (1) proceeds to extraction. Preserve any
+    # inspection error for the same denial handler without a second try.
+    bwt_is_literal_search "$TOOL_COMMAND"
     BWT_EXTRACT_STATUS=$?
+    case "$BWT_EXTRACT_STATUS" in
+      0) exit 0 ;;
+      1)
+        BWT_TARGETS=$(bwt_extract_targets "$TOOL_COMMAND")
+        BWT_EXTRACT_STATUS=$?
+        ;;
+    esac
     if [ "$BWT_EXTRACT_STATUS" -ne 0 ]; then
-      if [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
+      if [ "$BWT_EXTRACT_STATUS" -eq 8 ]; then
+        echo "BLOCKED: Shell inspection failed. Check the installed guard and parser tools." >&2
+      elif [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
         echo "BLOCKED: check-sensitive-files.sh: command too long to inspect for write targets (bwt_extract_targets)." >&2
       elif [ "$BWT_EXTRACT_STATUS" -eq 5 ]; then
         echo "BLOCKED: check-sensitive-files.sh requires wc (via lib/bash-write-targets.sh) to inspect this Bash command's write targets, but wc was not found on PATH." >&2

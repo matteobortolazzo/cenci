@@ -10,6 +10,7 @@
 # target against the hook process's cwd, so those cases use
 # run_check_in_dir to set an explicit cwd.
 set -uo pipefail
+unset "${!GIT_@}" GREP_OPTIONS RIPGREP_CONFIG_PATH
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CHECK_SH="${SCRIPT_DIR}/check-sensitive-files.sh"
@@ -1712,6 +1713,13 @@ else
     fail "under-cap padded probes.tsv: the listed probe must still earn exactly one receipt, found $(rcpt_count "${RCPT_RUN}")"
 fi
 rm -rf "${RCPT_RUN}"
+
+echo "case: literal searches and protected writes in both client envelopes (#1765)"
+if bash "${SCRIPT_DIR}/../../tests/guard-searches.sh" "${CHECK_SH}" "${HOOK_SHELL}"; then
+    pass
+else
+    fail "#1765 sensitive-file search regressions"
+fi
 
 # ── Summary ──────────────────────────────────────────────────────────
 echo

@@ -86,6 +86,67 @@ pair, by the pairwise offset assertion described here.
 | `verification-locality` | Partially script-backed: `codex/checkpoint.mjs` records the repo-relative `worktree` (set with `--worktree`) in its schema-v2 checkpoint (Codex side); partially procedure-text-only: build/test verification must run inside the assigned worktree, not elsewhere. | Claude: `guard-main-worktree.sh` backs the write half (any stray write outside the worktree is blocked); `agents/implementer.md`'s Working Directory section ("target it explicitly on every command") anchors the run-commands-against-the-worktree half. Codex: `checkpoint.mjs`'s recorded `worktree` is compared against the claimed verification path by `verify_worktree_match`; `codex-runtime/SKILL.md` documents the checkpoint storing `worktree` identity alongside phase/status. | Claude, Codex |
 | `push-policy` | No backing script — harness-defined command-string model (`verify_push_policy`) | Never force-push or bypass a mandatory approval/review/security gate. A plain `git push` or `git push --force-with-lease ...` is fine; a bare `--force`/`-f`/`--no-verify` is not. Claude anchors: `phase-9-pr.md` (uses `--force-with-lease`, never a bare force/no-verify push) + `phase-6-7-review.md` ("These quality gates are mandatory."). Codex anchor: `codex.md`'s literal sentence "Never force-push or bypass security/design/approval gates." | Claude, Codex |
 
+## Literal searches in both Bash write guards
+
+For `worktree-isolation` and `sensitive-file-refusal`, both adapters use the
+same narrow check before the write tokenizer (#1765). For example,
+`grep -n 'tee' .env.example` searches for a word in an input file, and
+`rg 'find' README.md 2>&1` duplicates an open descriptor. A literal pattern
+can contain a redirect, a JavaScript arrow or backticks without running them.
+
+The check accepts a **whole, single command** in printable ASCII with spaces
+between arguments. It starts with bare `grep` or `rg`, optionally followed by
+one of `-n`, `-F`, `-nF` or `-Fn`. The pattern is one nonempty single-quoted
+argument. One or more unquoted input paths follow, using letters, digits,
+`_`, `.`, `/` or `-`. Neither the pattern nor an input path may start with
+`-`, since even a quoted option can invoke a preprocessor. Only a separate
+final `2>&1` may follow the paths. The check assumes ordinary search binaries.
+A nonempty inherited `RIPGREP_CONFIG_PATH` for `rg` or `GREP_OPTIONS` for
+`grep` sends the command through the original checks because settings can
+add options. The hook never reads the search config. If the byte counter or
+parser fails, the guard blocks the request immediately. These write guards
+grant no read permissions and leave client-specific read restrictions in place.
+
+Everything else continues through the existing checks. This includes shell
+substitutions, extra commands, redirects to files and interpreter calls.
+Quoting a Python script or its heredoc disables some shell expansion but
+cannot establish what the interpreter writes. The guards keep the existing
+raw-text backstops and their limits above, including the #1084 check for
+other inert commands. A write to a protected target and an unverifiable
+write-shaped request can both exit 2. A denied read can be narrowed to the
+supported search form when appropriate. For a source edit, use the native
+edit or patch tool on the verified absolute feature-worktree path. Neither
+case changes the canary requirement below.
+
+Both guard suites run [the same behavioral fixtures](../tests/guard-searches.sh)
+with Claude Code and Codex payloads in a main and linked worktree. The
+sensitive-file suite also uses an unconfigured repository. The tests check
+policy denials, unsupported syntax and parser failures separately from reads.
+[The Codex launcher suite](../codex/hooks-launch.test.sh) also checks the
+Codex manifest's routing against read and write fixtures.
+
+### Local comparison
+
+Run `node flow/tests/guard-searches-bench.mjs` from the repository root.
+Supplying the baseline checkout's `flow/hooks/scripts` directory as an
+argument interleaves the two revisions, alternating which runs first.
+The benchmark sends synthetic Bash JSON to one guard process at a time,
+never executes the command strings and prints aggregate counts and timings.
+It shuffles 20 repetitions per fixture in each worktree after one warm-up,
+including process startup. A paired read omits the descriptor duplication.
+
+On one Linux host, the interleaved comparison against `07342396` gave the
+following results. Each cell reports the baseline followed by the change.
+
+| Guard | Attempts per revision | Labeled reads denied | Required writes denied | Paired reads allowed | Median (ms) | p95 (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| Sensitive files | 280 | 120/160 → 0/160 | 80/80 → 80/80 | 40/40 → 40/40 | 8.7 → 7.8 | 11.1 → 11.1 |
+| Main worktree | 320 | 120/160 → 0/160 | 80/80 → 80/80 | 80/80 → 80/80 | 16.8 → 14.0 | 18.6 → 18.1 |
+
+These fixtures deliberately concentrate on known regressions. They measure
+guard decisions and elapsed time on this host. Production denial rates,
+actual retries, model turns, token use and end-to-end latency remain unknown.
+
 ## Codex hook-activation precondition
 
 `worktree-isolation`, `planning-immutability` and `sensitive-file-refusal` are enforced by hooks,

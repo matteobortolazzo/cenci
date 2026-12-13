@@ -82,7 +82,7 @@ fi
 # TMPDIR would widen the guards' allowlist and GIT_* would redirect git; the
 # suite must run with neither. GITHUB_REPOSITORY is cleared for parity with the
 # other hook suites.
-unset TMPDIR GITHUB_REPOSITORY GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+unset TMPDIR GITHUB_REPOSITORY "${!GIT_@}" GREP_OPTIONS RIPGREP_CONFIG_PATH
 unset BASH_ENV ENV ZDOTDIR CLAUDE_PLUGIN_ROOT
 
 # Not under /tmp: the guards allowlist /tmp/* paths, which would make every
@@ -532,11 +532,15 @@ add_payload patch-sensitive sensitive apply_patch "${PATCH_NAMES}" "${CMD_PATCH_
 add_payload patch-main main apply_patch "${PATCH_NAMES}" "${CMD_PATCH_MAIN}"
 add_payload patch-allow allow apply_patch "${PATCH_NAMES}" "${CMD_PATCH_ALLOW}"
 add_payload patch-chars allow apply_patch "${PATCH_NAMES}" "${CMD_PATCH_CHARS}"
+add_payload bash-quoted-search allow Bash "${BASH_NAMES}" "grep -n 'tee' ${CONF}/.env.example"
+add_payload bash-search-descriptor allow Bash "${BASH_NAMES}" "rg 'find' ${CONF}/README.md 2>&1"
+add_payload bash-search-sensitive sensitive Bash "${BASH_NAMES}" "rg '.env' README.md 2>&1 > ${WT}/.env"
+add_payload bash-search-main main Bash "${BASH_NAMES}" "rg 'awk' README.md 2>&1 > ${CONF}/AGENTS.md"
 
-if [[ "${PL_N}" -eq 8 ]]; then
+if [[ "${PL_N}" -eq 12 ]]; then
     pass
 else
-    fail "expected 8 guard payloads, built ${PL_N}"
+    fail "expected 12 guard payloads, built ${PL_N}"
 fi
 
 # Index of the plain Bash allow payload: reused by the launch-failure fixtures

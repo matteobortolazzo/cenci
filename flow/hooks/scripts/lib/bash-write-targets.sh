@@ -43,6 +43,11 @@
 #   fixes to chase completeness — that loop does not converge (#795 review
 #   rounds 1-5); the backstop is the terminating design.
 #
+#   Before extraction, bwt_is_literal_search (#1765) recognizes one complete
+#   read-only grammar. This is the point where a quoted "tee" can be proven
+#   to be a search pattern before the tokenizer arms tee detection. All
+#   other candidates keep the tokenizer and each guard's backstops.
+#
 #   Unquoted brace expansion in WRITE-TARGET position (`tee f{1,2}`,
 #   `> f{1..3}`) is no longer a backstop-only case (#810): it is caught
 #   directly at extraction and fails the whole call closed with exit code 6
@@ -327,6 +332,7 @@
 #
 # Functions:
 #   bwt_has_write_candidate <command>    -- cheap early-exit predicate
+#   bwt_is_literal_search <command>      -- complete, inert grep/rg invocation
 #   bwt_extract_targets <command>        -- emits one raw target per line
 #   bwt_zero_parse_suspicious <command>  -- empty-parse backstop trigger
 #   bwt_has_delimited_tee <command>      -- delimited-tee raw-text scan (#810)
@@ -356,6 +362,59 @@ bwt_has_write_candidate() {
   case "$1" in
     *'>'* | *tee*) return 0 ;;
     *) return 1 ;;
+  esac
+}
+
+# Both the literal-search proof and the general tokenizer pass the entire
+# string through ENVIRON. Keep #795's dependency and byte limits on BOTH
+# paths, below Linux's 128 KiB per-string limit. Check wc's own status
+# before trimming its optional leading padding (a pipeline ending in tr
+# would mask a failed count). Preserve the tokenizer's distinct exit codes.
+bwt_check_input() {
+  command -v awk >/dev/null 2>&1 || return 3
+  command -v wc >/dev/null 2>&1 || return 5
+  _bwt_cmd_len=$(printf '%s' "$1" | wc -c) || return 8
+  _bwt_cmd_len=${_bwt_cmd_len#"${_bwt_cmd_len%%[![:space:]]*}"}
+  case "$_bwt_cmd_len" in
+    '' | *[!0-9]*) return 8 ;;
+  esac
+  [ "$_bwt_cmd_len" -le 100000 ] || return 4
+}
+
+# #1765. Prove the whole command before extracting targets. A single-quoted
+# argument alone proves nothing: a shell or interpreter can parse it again,
+# and even rg can launch a --pre command. Require an exact bare verb, only
+# search flags, a single literal pattern, and plain non-option input paths.
+# Nothing may follow except a detached stderr-to-stdout duplication. The
+# first closing quote ends the pattern, even after a backslash, as in Bash.
+# No quote concatenation, expansions, wrappers, extra commands or redirects.
+# Return 0 for a proven search, 1 for a shape requiring ordinary extraction,
+# and 3/4/5/8 for a failed inspection. A failure must never become a retry.
+bwt_is_literal_search() {
+  # Inherited options may change the meaning of the visible arguments
+  # (including an rg preprocessor). Never load the config here.
+  case "$1" in
+    'grep '*) [ -z "${GREP_OPTIONS:-}" ] || return 1 ;;
+    'rg '*) [ -z "${RIPGREP_CONFIG_PATH:-}" ] || return 1 ;;
+    *) return 1 ;;
+  esac
+  bwt_check_input "$1" || return $?
+  _bwt_search=$(LC_ALL=C BWT_CMD="$1" awk '
+    function literal(cmd,   sq, endquote, tail) {
+      if (cmd ~ /[^ -~]/ || !sub(/^(grep|rg) +(-(n|F|nF|Fn) +)?/, "", cmd)) return 0
+      sq = sprintf("%c", 39)
+      if (substr(cmd, 1, 1) != sq || substr(cmd, 2, 1) == "-") return 0
+      endquote = index(substr(cmd, 2), sq)
+      if (endquote <= 1) return 0
+      tail = substr(cmd, endquote + 2)
+      return tail ~ /^( +[A-Za-z0-9_.\/][A-Za-z0-9_.\/-]*)+( +2>&1)? *$/
+    }
+    BEGIN { print (literal(ENVIRON["BWT_CMD"]) ? "literal-search" : "extract") }
+  ') || return 8
+  case "$_bwt_search" in
+    literal-search) return 0 ;;
+    extract) return 1 ;;
+    *) return 8 ;;
   esac
 }
 
@@ -556,7 +615,7 @@ bwt_zero_parse_inert() {
   fi
   # Explicitly checked, never unchecked command substitution on this
   # security-critical path (root AGENTS.md): bwt_extract_targets fails closed
-  # with 3/4/5/6/7 and emits nothing, and an empty or unexpected value can
+  # with 3/4/5/6/7/8 and emits nothing, and an empty or unexpected value can
   # never equal "0" below, so both failure shapes land on "not inert".
   if ! _bwt_inert_ws=$(bwt_extract_targets "$1" writesyntax); then
     return 1
@@ -1212,7 +1271,8 @@ bwt_is_unresolved_literal() {
 # from PATH this function returns 5 (also emitting nothing) -- a third,
 # distinct fail-closed signal for diagnostic accuracy, mirroring the `awk`-
 # missing check (a `wc` failure must never silently collapse to a length of
-# 0, which would be misread as "under threshold"). An unquoted brace
+# 0, which would be misread as "under threshold"). A present counter that
+# fails or produces an invalid length returns 8. An unquoted brace
 # expansion (`{a,b}`, `{1..3}`) reaching write-target position (a redirect
 # target, a `>&` non-fd operand, or a `tee`/`tee -a` operand) is a fourth
 # distinct fail-closed signal, returning 6 (#810): handing back the raw
@@ -1262,36 +1322,12 @@ bwt_is_unresolved_literal() {
 # this mode identically and still emits nothing, so a caller that treats
 # non-zero as "assume write syntax present" stays fail-closed.
 bwt_extract_targets() {
-  command -v awk >/dev/null 2>&1 || return 3
+  bwt_check_input "$1" || return $?
 
   _bwt_cmd="$1"
   # `${2-}`, not `$2`: this library is sourced by test suites running under
   # `set -u`, where a bare `$2` on a one-argument call would abort the caller.
   _bwt_mode="${2-}"
-
-  # Fix D (#795 round 2): the OS's MAX_ARG_STRLEN ceiling (128 KiB / 131072
-  # bytes on Linux) caps a single env-var string handed to execve. An
-  # unusually long (but legitimate) command would make the `awk` exec below
-  # itself fail (E2BIG -> "Argument list too long", exit 126) -- a failure
-  # mode indistinguishable, to the caller, from "awk is not installed"
-  # (which also surfaces as non-zero from this function). Pre-check the
-  # length here, comfortably under the ceiling, and fail closed with a
-  # distinct, documented exit code (4) so callers can report an accurate
-  # "command too long" message instead of misreporting "awk not found".
-  # `wc -c` is used rather than a bash-ism (${#var}) since this file must
-  # stay portable POSIX /bin/sh. Fail closed (return 5), distinct from the
-  # awk-missing (3) and command-too-long (4) codes, if `wc` itself is not on
-  # PATH -- otherwise a missing `wc` would silently collapse `_bwt_cmd_len` to
-  # 0 below (treated as "under threshold"), defeating this check's purpose.
-  command -v wc >/dev/null 2>&1 || return 5
-
-  _bwt_cmd_len=$(printf '%s' "$_bwt_cmd" | wc -c | tr -d '[:space:]')
-  case "$_bwt_cmd_len" in
-    '' | *[!0-9]*) _bwt_cmd_len=0 ;;
-  esac
-  if [ "$_bwt_cmd_len" -gt 100000 ]; then
-    return 4
-  fi
 
   BWT_CMD="$_bwt_cmd" BWT_MODE="$_bwt_mode" awk '
     BEGIN {
