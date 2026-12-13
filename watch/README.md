@@ -247,8 +247,15 @@ outside the approved plugin contents, under `$PLUGIN_DATA/<version>/bin/` or
 the [manual-bootstrap cache](plugin/codex/README.md#binary-and-daemon-self-bootstrapping),
 so installing the binary does not invalidate hook approval.
 
-The on-`$PATH` symlink is re-pointed on every session (so it follows version
-bumps) and lets bare `cenci` invocations resolve — shell, tmux `run-shell`,
+The on-`$PATH` symlink is re-pointed on a session only when it is missing or
+broken, or when that plugin's binary is the same version or newer than the one
+the link already points at (so it follows version bumps but an older plugin
+never downgrades it). A version is read from the `.cenci-version` marker beside
+the binary, else from `cenci --version`; when either side cannot be parsed, a
+working link is kept. Concurrent sessions are serialized by a per-user link
+lock, and each kept link logs one `kept cenci …` line in
+`${TMPDIR:-/tmp}/cenci-bootstrap.log`. The link lets bare `cenci` invocations
+resolve — shell, tmux `run-shell`,
 Codex hooks, and waybar-from-shell. **GUI/compositor bars** (DMS, noctalia) are
 different: they inherit the *login* PATH, which usually lacks `~/.local/bin`. To
 make them find the binary, `install.sh` offers a one-time `sudo` link into
@@ -6649,7 +6656,11 @@ two more outcomes: a fallback binary was adopted from another known location
 (`/usr/local/bin/cenci`, a sibling plugin-cache version, `$PATH`, …) when the release
 download failed, naming the source path; or no binary could be resolved anywhere,
 naming that too. Either line still means the download itself failed — the log
-records it as the reason regardless of whether a fallback was found. If bootstrap
+records it as the reason regardless of whether a fallback was found. A
+`kept cenci …` line means `~/.local/bin/cenci` was deliberately left alone
+because it points at a newer (or unparseable) version, and `could not acquire
+link lock; left … unchanged` means another bootstrap held the link lock for the
+whole wait, so the link was not touched. If bootstrap
 can't run, install the binary manually and start the daemon (see
 [Advanced / development](#advanced--development)). A failed install also leaves a
 `bootstrap-failure` record that `cenci daemon hook-health` reports (and that

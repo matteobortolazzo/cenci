@@ -1,14 +1,16 @@
 # shellcheck shell=sh
-# Shared cenci bootstrap logic sourced by watch/plugin/codex/bootstrap.sh and
-# watch/plugin/hooks/bootstrap.sh.
+# Shared cenci bootstrap logic sourced by watch/plugin/codex/bootstrap.sh,
+# watch/plugin/hooks/bootstrap.sh and watch/plugin/opencode/bootstrap.sh.
 #
 # Runs detached from the SessionStart hook, so it MUST never block the agent
 # and MUST never exit non-zero: every failure path logs one line and exits 0.
 # When the release artifact matching the plugin version is missing from
 # bin/, it is downloaded (with sha256 verification) from the GitHub release.
-# The binary is then symlinked onto $PATH. The daemon is finally started if
-# it isn't already (the daemon's own already-running guard makes a redundant
-# start a harmless no-op).
+# The binary is then symlinked onto $PATH, but only when that link is missing
+# or broken, or when this plugin's binary is the same version or newer than the
+# one the link already points at (#1600): an older plugin never downgrades it.
+# The daemon is finally started if it isn't already (the daemon's own
+# already-running guard makes a redundant start a harmless no-op).
 #
 # Callers must set, before sourcing this file:
 #   ROOT                  - resolved plugin root directory
@@ -232,11 +234,306 @@ install_binary() {
 	return 1
 }
 
+# _cenci_semver_num succeeds when $1 is a semver numeric identifier: digits
+# only, no leading zero, and at most 18 digits so shell arithmetic never
+# overflows. The link lock's owner record fields use the same shape.
+_cenci_semver_num() (
+	case "$1" in
+	'' | *[!0-9]* | 0?*) return 1 ;;
+	esac
+	[ "${#1}" -le 18 ]
+)
+
+# _cenci_semver_norm <version> prints the version without its build metadata
+# and fails when it is not MAJOR.MINOR.PATCH[-prerelease][+build] (semver 2.0:
+# numeric fields and numeric pre-release identifiers carry no leading zero, a
+# leading "v" or any other shape is unparseable).
+_cenci_semver_norm() (
+	_n_v="$1"
+	case "$_n_v" in
+	*+*)
+		_n_build="${_n_v#*+}"
+		_n_v="${_n_v%%+*}"
+		case "$_n_build" in
+		'' | *[!A-Za-z0-9.-]* | .* | *. | *..*) return 1 ;;
+		esac
+		;;
+	esac
+	_n_pre=""
+	case "$_n_v" in
+	*-*)
+		_n_pre="${_n_v#*-}"
+		_n_v="${_n_v%%-*}"
+		case "$_n_pre" in
+		'' | *[!A-Za-z0-9.-]* | .* | *. | *..*) return 1 ;;
+		esac
+		;;
+	esac
+	case "$_n_v" in
+	*.*.*.*) return 1 ;;
+	*.*.*) ;;
+	*) return 1 ;;
+	esac
+	_n_mid="${_n_v#*.}"
+	_cenci_semver_num "${_n_v%%.*}" || return 1
+	_cenci_semver_num "${_n_mid%%.*}" || return 1
+	_cenci_semver_num "${_n_mid#*.}" || return 1
+	_n_rest="$_n_pre"
+	while [ -n "$_n_rest" ]; do
+		case "$_n_rest" in
+		*.*)
+			_n_id="${_n_rest%%.*}"
+			_n_rest="${_n_rest#*.}"
+			;;
+		*)
+			_n_id="$_n_rest"
+			_n_rest=""
+			;;
+		esac
+		case "$_n_id" in
+		*[!0-9]*) ;;
+		*) _cenci_semver_num "$_n_id" || return 1 ;;
+		esac
+	done
+	if [ -n "$_n_pre" ]; then
+		printf '%s-%s\n' "$_n_v" "$_n_pre"
+	else
+		printf '%s\n' "$_n_v"
+	fi
+)
+
+# _cenci_semver_ge <a> <b> succeeds when version a ranks at or above version b
+# under semver 2.0 ordering (build metadata ignored) and fails when it ranks
+# below or when either one is unparseable. A release ranks above its
+# pre-releases, numeric pre-release identifiers rank below alphanumeric ones,
+# and with an equal shared prefix the shorter identifier list ranks lower.
+_cenci_semver_ge() (
+	_g_a=$(_cenci_semver_norm "$1") || return 1
+	_g_b=$(_cenci_semver_norm "$2") || return 1
+	_g_ac="${_g_a%%-*}"
+	_g_bc="${_g_b%%-*}"
+	_g_ap=""
+	_g_bp=""
+	case "$_g_a" in *-*) _g_ap="${_g_a#*-}" ;; esac
+	case "$_g_b" in *-*) _g_bp="${_g_b#*-}" ;; esac
+	_g_i=0
+	while [ "$_g_i" -lt 3 ]; do
+		_g_x="${_g_ac%%.*}"
+		_g_y="${_g_bc%%.*}"
+		if [ "$_g_x" -gt "$_g_y" ]; then
+			return 0
+		fi
+		if [ "$_g_x" -lt "$_g_y" ]; then
+			return 1
+		fi
+		_g_ac="${_g_ac#*.}"
+		_g_bc="${_g_bc#*.}"
+		_g_i=$((_g_i + 1))
+	done
+	[ -n "$_g_ap" ] || return 0
+	[ -n "$_g_bp" ] || return 1
+	while :; do
+		_g_x="${_g_ap%%.*}"
+		_g_y="${_g_bp%%.*}"
+		if [ "$_g_x" != "$_g_y" ]; then
+			case "$_g_x" in *[!0-9]*) _g_xn=0 ;; *) _g_xn=1 ;; esac
+			case "$_g_y" in *[!0-9]*) _g_yn=0 ;; *) _g_yn=1 ;; esac
+			if [ "$_g_xn$_g_yn" = 11 ]; then
+				[ "$_g_x" -gt "$_g_y" ]
+				return
+			fi
+			if [ "$_g_xn" = 1 ]; then
+				return 1
+			fi
+			if [ "$_g_yn" = 1 ]; then
+				return 0
+			fi
+			# POSIX [ has no string ordering; the x prefix keeps expr from
+			# reading an identifier as a number or a keyword.
+			[ "$(LC_ALL=C expr "x$_g_x" \> "x$_g_y")" = 1 ]
+			return
+		fi
+		case "$_g_ap" in *.*) _g_ap="${_g_ap#*.}" ;; *) _g_ap="" ;; esac
+		case "$_g_bp" in *.*) _g_bp="${_g_bp#*.}" ;; *) _g_bp="" ;; esac
+		if [ -z "$_g_ap" ]; then
+			[ -z "$_g_bp" ]
+			return
+		fi
+		[ -n "$_g_bp" ] || return 0
+	done
+)
+
+# _cenci_bin_version <binary> prints the version of a cenci binary: the
+# .cenci-version marker beside it when it holds a valid semver, else the
+# `<binary> --version` output without its "cenci " prefix. When neither is
+# parseable it prints the first line of that output (control and other odd
+# characters dropped, at most 64 characters, "unknown" when empty) and fails.
+# --version only runs for a binary with no semver marker, and `cenci
+# --version` does no I/O, so a hung binary is not a practical risk.
+_cenci_bin_version() (
+	_bv_m=""
+	if [ -r "${1%/*}/.cenci-version" ]; then
+		IFS= read -r _bv_m <"${1%/*}/.cenci-version" || true
+	fi
+	if _cenci_semver_norm "$_bv_m" >/dev/null; then
+		printf '%s\n' "$_bv_m"
+		return 0
+	fi
+	_bv_v=$("$1" --version 2>/dev/null </dev/null | head -n1)
+	_bv_v="${_bv_v#cenci }"
+	if _cenci_semver_norm "$_bv_v" >/dev/null; then
+		printf '%s\n' "$_bv_v"
+		return 0
+	fi
+	_bv_v=$(printf '%s' "$_bv_v" | tr -cd 'A-Za-z0-9._+:/ -' | cut -c1-64)
+	printf '%s\n' "${_bv_v:-unknown}"
+	return 1
+)
+
+# _cenci_lock_owner reads the owner record of the lock in $_lk_dir into
+# _lk_opid and _lk_ots; both are empty when there is no record.
+_cenci_lock_owner() {
+	_lk_opid=""
+	_lk_ots=""
+	if [ -r "$_lk_dir/owner" ]; then
+		IFS=' ' read -r _lk_opid _lk_ots _ <"$_lk_dir/owner" || true
+	fi
+}
+
+# _cenci_link_lock takes the per-user link lock <S>/cenci/link.lock (a mkdir
+# lock; S is the hook-health state root: $XDG_STATE_HOME when absolute, else
+# $HOME/.local/state) and sets _lk_dir to it. Its owner file holds
+# "<pid> <epoch>". Waits about 5 s, polling every 0.1 s. A lock is stale when
+# its owner pid is dead, its record is over 30 s old or more than 5 s in the
+# future; a lock with no valid owner record is stale only on the final
+# attempt. A stale lock is reclaimed with one rename-then-remove after the
+# record is re-read unchanged. Fails when the state root is unsafe (the same
+# test as hook-health.sh's _hh_safe_dir, inlined because that file may be
+# missing) or the lock is not obtained in time.
+_cenci_link_lock() {
+	case "${XDG_STATE_HOME:-}" in
+	/*) _lk_s="$XDG_STATE_HOME" ;;
+	*)
+		case "${HOME:-}" in
+		/*) _lk_s="$HOME/.local/state" ;;
+		*) return 1 ;;
+		esac
+		;;
+	esac
+	_lk_root="$_lk_s/cenci"
+	mkdir -p "$_lk_s" 2>/dev/null || return 1
+	mkdir -m 700 "$_lk_root" 2>/dev/null || true
+	[ ! -L "$_lk_root" ] || return 1
+	[ -d "$_lk_root" ] || return 1
+	_lk_uid=$(id -u 2>/dev/null) || return 1
+	[ -n "$_lk_uid" ] || return 1
+	_lk_ok=$(find "$_lk_root" -prune -user "$_lk_uid" ! -perm -020 ! -perm -002 -print 2>/dev/null) || return 1
+	[ -n "$_lk_ok" ] || return 1
+	_lk_dir="$_lk_root/link.lock"
+	_lk_end=""
+	_lk_rn=0
+	while :; do
+		_lk_now=$(date +%s 2>/dev/null) || return 1
+		case "$_lk_now" in
+		'' | *[!0-9]*) return 1 ;;
+		esac
+		[ -n "$_lk_end" ] || _lk_end=$((_lk_now + 5))
+		if mkdir "$_lk_dir" 2>/dev/null; then
+			if printf '%s %s\n' "$$" "$_lk_now" >"$_lk_dir/owner" 2>/dev/null; then
+				return 0
+			fi
+			rm -rf "$_lk_dir"
+			return 1
+		fi
+		_lk_last=0
+		[ "$_lk_now" -lt "$_lk_end" ] || _lk_last=1
+		_cenci_lock_owner
+		_lk_pid="$_lk_opid"
+		_lk_ts="$_lk_ots"
+		_lk_stale=0
+		if _cenci_semver_num "$_lk_pid" && [ "$_lk_pid" -gt 0 ] && _cenci_semver_num "$_lk_ts"; then
+			if ! kill -0 "$_lk_pid" 2>/dev/null ||
+				[ $((_lk_now - _lk_ts)) -gt 30 ] ||
+				[ "$_lk_ts" -gt $((_lk_now + 5)) ]; then
+				_lk_stale=1
+			fi
+		elif [ "$_lk_last" = 1 ]; then
+			_lk_stale=1
+		fi
+		if [ "$_lk_stale" = 1 ] && [ "$_lk_rn" -lt 3 ]; then
+			_lk_rn=$((_lk_rn + 1))
+			_cenci_lock_owner
+			if [ "$_lk_opid" = "$_lk_pid" ] && [ "$_lk_ots" = "$_lk_ts" ] &&
+				mv "$_lk_dir" "$_lk_dir.stale.$$" 2>/dev/null; then
+				rm -rf "$_lk_dir.stale.$$"
+			fi
+			continue
+		fi
+		[ "$_lk_last" = 0 ] || return 1
+		sleep 0.1 2>/dev/null || sleep 1
+	done
+}
+
+# _cenci_link_unlock releases the lock _cenci_link_lock took, only while its
+# owner record still names this process.
+_cenci_link_unlock() {
+	_cenci_lock_owner
+	if [ "$_lk_opid" = "$$" ]; then
+		rm -rf "$_lk_dir"
+	fi
+	return 0
+}
+
+# _cenci_relink is install_on_path's critical section, run under the link
+# lock: it re-points $dest at $BIN only when $dest is missing or broken (a
+# dangling link, a link to a directory or to a non-executable) or when $BIN's
+# version is the same as or newer than the one $dest works with, and logs one
+# line for every outcome. An unparseable version on either side keeps a
+# working link. Always returns 0.
+_cenci_relink() {
+	if [ -e "$dest" ] && [ ! -L "$dest" ]; then
+		log "$dest exists and is not a symlink; left untouched"
+		return 0
+	fi
+	if [ -L "$dest" ] && [ -f "$dest" ] && [ -x "$dest" ]; then
+		_rl_target=$(readlink "$dest" 2>/dev/null) || _rl_target="$dest"
+		case "$_rl_target" in
+		/*) ;;
+		*) _rl_target="$dir/$_rl_target" ;;
+		esac
+		_rl_bad=0
+		_rl_cur=$(_cenci_bin_version "$_rl_target") || _rl_bad=1
+		_rl_cand=$(_cenci_bin_version "$BIN") || _rl_bad=1
+		if [ "$_rl_bad" = 1 ]; then
+			log "kept cenci at $dest: unparseable version (current '$_rl_cur', this plugin '$_rl_cand')"
+			return 0
+		fi
+		if ! _cenci_semver_ge "$_rl_cand" "$_rl_cur"; then
+			log "kept cenci $_rl_cur at $dest; this plugin is $_rl_cand"
+			return 0
+		fi
+	fi
+	if ! ln -sfn "$BIN" "$dest" 2>/dev/null; then
+		log "could not link cenci at $dest"
+		return 0
+	fi
+	case ":$PATH:" in
+	*":$dir:"*) log "linked cenci at $dest" ;;
+	*) log "linked cenci at $dest; add \"$dir\" to your PATH so $PATH_AUDIENCE" ;;
+	esac
+	return 0
+}
+
 # install_on_path maintains one predictable launcher at ~/.local/bin/cenci.
-# Symlinks are re-pointed on version bumps; regular files and directories are
-# never overwritten. The operation is idempotent and non-fatal. Uses
-# $PATH_AUDIENCE (set by the caller) as the tail clause of the log hint when
-# the resolved bin dir isn't already on $PATH.
+# The link is re-pointed at this plugin's binary only when it is missing or
+# broken, or when that binary is the same version or newer than the one the
+# link works with (#1600): the last SessionStart no longer wins, so an older
+# plugin never downgrades it. Regular files and directories are never
+# overwritten. A per-user lock serializes concurrent bootstraps so the final
+# link is the newest; when it cannot be taken in time the link is left alone.
+# The operation is idempotent and non-fatal. Uses $PATH_AUDIENCE (set by the
+# caller) as the tail clause of the log hint when the resolved bin dir isn't
+# already on $PATH.
 install_on_path() {
 	[ -x "$BIN" ] || return 0
 	dir="$HOME/.local/bin"
@@ -246,14 +543,12 @@ install_on_path() {
 		log "$dest exists and is not a symlink; left untouched"
 		return 0
 	fi
-	if ! ln -sf "$BIN" "$dest" 2>/dev/null; then
-		log "could not link cenci at $dest"
+	if ! _cenci_link_lock; then
+		log "could not acquire link lock; left $dest unchanged"
 		return 0
 	fi
-	case ":$PATH:" in
-	*":$dir:"*) log "linked cenci at $dest" ;;
-	*) log "linked cenci at $dest; add \"$dir\" to your PATH so $PATH_AUDIENCE" ;;
-	esac
+	_cenci_relink
+	_cenci_link_unlock
 	return 0
 }
 
