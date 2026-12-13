@@ -385,6 +385,10 @@ release. Normal updates refresh that copy with checksum verification.
 command is missing from `PATH`. In that case, `cenci doctor` and an explicit
 `--lazyboards` request tell you which directory to add to `PATH`.
 
+If you have both copies, cenci still verifies and updates its own copy.
+When the external one comes first on `PATH`, the updater identifies it as
+active and leaves it alone. Run `cenci doctor` to see both paths.
+
 A normal update also refreshes an existing, unmodified tmux defaults copy (the new
 defaults apply the next time the cenci tmux server starts) but never creates one. To
 create a missing copy, run the installer directly: `cenci-installer tmux-defaults`

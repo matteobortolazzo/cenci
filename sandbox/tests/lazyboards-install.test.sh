@@ -37,7 +37,7 @@ make_common_tools() {
     # SessionStart payload exclusively through jq), so without it on PATH
     # doctor hard-fails before the lazyboards step is ever reached.
     for tool in bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
-        pkill pgrep nohup chmod sed head rm mktemp cp mv tar gzip cut sha256sum jq; do
+        pkill pgrep nohup chmod sed head rm mktemp cp mv tar gzip cut sha256sum jq stty; do
         ln -s "$(command -v "${tool}")" "${bin}/${tool}"
     done
     cat >"${bin}/docker" <<'EOF'
@@ -249,7 +249,7 @@ run_installer() {
     if [[ -n "${REVIEW_KEYS:-}" ]]; then
         local command
         printf -v command '%q ' "${installer[@]}"
-        printf '%b' "${REVIEW_KEYS}" | timeout 15 script -qec "${command}" /dev/null >"${CASE_OUTPUT}" 2>&1
+        printf '%b' "${REVIEW_KEYS}" | timeout 15 script -qec "stty cols ${TEST_COLS:-80} rows 24 && ${command}" /dev/null >"${CASE_OUTPUT}" 2>&1
     else
         "${installer[@]}" >"${CASE_OUTPUT}" 2>&1
     fi
@@ -474,15 +474,49 @@ run_installer "${name}" --yes --no-build
 [[ "${CASE_EXIT}" -eq 0 ]]
 [[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards ${FAKE_VER}" ]]
 
-echo "case: a PATH-shadowing lazyboards is reported instead of false update success"
-name="path-shadow"
-make_installed_lazyboards "${WORK}/${name}/home" 1.0.0
-make_path_lazyboards "${WORK}/${name}/bin/lazyboards" 1.0.0
-run_installer "${name}" update --yes --no-build
+echo "case: an active external lazyboards and an older managed copy coexist"
+for mode in update doctor terminal terminal-current; do
+    name="path-shadow-${mode}"
+    version=1.0.0
+    if [[ "${mode}" == terminal-current ]]; then version="${FAKE_VER}"; fi
+    make_installed_lazyboards "${WORK}/${name}/home" "${version}"
+    go_bin="${WORK}/${name}/home/go/bin/lazyboards"
+    make_path_lazyboards "${go_bin}" v1.2.3
+    cp "${go_bin}" "${WORK}/original-external"
+    case "${mode}" in
+        terminal*) TEST_COLS=32 REVIEW_KEYS='\n' run_installer "${name}" update --no-build ;;
+        *) run_installer "${name}" "${mode}" --yes --no-build ;;
+    esac
+    [[ "${CASE_EXIT}" -eq 0 ]]
+    cmp "${go_bin}" "${WORK}/original-external"
+    if [[ "${mode}" == doctor ]]; then
+        assert_not_contains "${CASE_CURL_LOG}" "/lazyboards/releases"
+    else
+        [[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards ${FAKE_VER}" ]]
+    fi
+    if [[ "${mode}" == terminal* ]]; then
+        assert_contains "${CASE_OUTPUT}" "lazyboards · managed copy"
+        if [[ "${mode}" == terminal-current ]]; then
+            assert_contains "${CASE_OUTPUT}" "    v${FAKE_VER} · current"
+        else
+            assert_contains "${CASE_OUTPUT}" "    v${FAKE_VER} · installed"
+        fi
+        assert_contains "${CASE_OUTPUT}" "PATH uses an external copy."
+        assert_contains "${CASE_OUTPUT}" "Update complete"
+    else
+        assert_contains "${CASE_OUTPUT}" "PATH uses ${go_bin} (managed externally)"
+        assert_contains "${CASE_OUTPUT}" "cenci manages ${CASE_HOME}/.local/bin/lazyboards"
+    fi
+    assert_not_contains "${CASE_OUTPUT}" "remove the older copy"
+    assert_not_contains "${CASE_OUTPUT}" "PATH resolution needs attention"
+done
+
+echo "case: a managed lazyboards with no runnable command on PATH still fails"
+name=managed-outside-path
+make_installed_lazyboards "${WORK}/${name}/home" "${FAKE_VER}"
+OMIT_LOCAL_BIN=1 run_installer "${name}" update --yes --no-build
 [[ "${CASE_EXIT}" -ne 0 ]]
-[[ "$("${CASE_HOME}/.local/bin/lazyboards" --version)" == "lazyboards ${FAKE_VER}" ]]
-[[ "$("${WORK}/${name}/bin/lazyboards" --version)" == "lazyboards 1.0.0" ]]
-assert_contains "${CASE_OUTPUT}" "shadows the managed lazyboards"
+assert_contains "${CASE_OUTPUT}" ".local/bin is not on PATH"
 
 echo "case: an existing lazyboards symlink is never followed or overwritten"
 name=symlink-target

@@ -3104,19 +3104,42 @@ install_lazyboards_binary() {
 	rm -rf "$tmp"
 	BOARD_SOURCE=cenci
 	BOARD_BIN="$dest"
-	ok "lazyboards v${ver} installed → ~/.local/bin/lazyboards"
+	managed_lazyboards_result "$ver" installed
+}
+
+managed_lazyboards_result() {
+	local label="lazyboards · managed copy" result="v$1 · $2"
+	if [ "$TUI" -eq 1 ]; then
+		if [ "$((5 + ${#label} + ${#result}))" -gt "$TERM_COLUMNS" ]; then
+			ok "$label"
+			say "    $result"
+		else
+			ok "$label $result"
+		fi
+	elif [ "$2" = installed ]; then
+		ok "lazyboards v$1 installed → ~/.local/bin/lazyboards"
+	else
+		ok "Managed lazyboards v$1 is already up to date"
+	fi
 }
 
 verify_lazyboards_resolution() {
 	local managed="$HOME/.local/bin/lazyboards" resolved
 	resolved="$(type -P lazyboards || true)"
-	if [ -z "$resolved" ]; then
+	if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
 		fail "lazyboards installed at $managed, but ~/.local/bin is not on PATH"
 		return 1
 	fi
 	if ! [ "$resolved" -ef "$managed" ]; then
-		fail "$resolved shadows the managed lazyboards at $managed — remove the older copy or put ~/.local/bin first on PATH"
-		return 1
+		# A separate install can intentionally take precedence. Identify
+		# the active command without implying we updated that copy.
+		if [ "$TUI" -eq 1 ]; then
+			say "    PATH uses an external copy."
+		else
+			ok "PATH uses $resolved (managed externally)"
+			say "    cenci manages $managed"
+		fi
+		return 0
 	fi
 	detail_ok "lazyboards command resolves to the managed binary"
 }
@@ -3130,7 +3153,7 @@ refresh_lazyboards() {
 		return 1
 	fi
 	if [ -n "$installed_ver" ] && [ "$installed_ver" = "$latest_ver" ]; then
-		ok "lazyboards v${installed_ver} is already up to date"
+		managed_lazyboards_result "$installed_ver" current
 	else
 		install_lazyboards_binary "$latest_ver"
 	fi
