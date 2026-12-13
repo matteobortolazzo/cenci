@@ -333,6 +333,18 @@ func TestBehindUpdate_TwoSupervisorsForOnePRGiveOneLiveSupervisorAndOneUpdateCal
 	b.seed(State{Status: "running"})
 	lockPath := b.path + ".lock"
 
+	// #1739: the first supervisor is the detached child of an arm that wrote the
+	// requested record, so it confirms it with the handoff env vars once it holds
+	// the lock. An arming competitor then sees a confirmed live owner.
+	if err := os.Chmod(b.dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := openSupervision(b.dir).request("o/r", "42", originOf("", selfProc()), selfProc()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(envGeneration, "1")
+	t.Setenv(envRepo, "o/r")
+
 	started := 0
 	originalStart := startSupervisor
 	startSupervisor = func(*exec.Cmd) error { started++; return nil }
@@ -416,6 +428,10 @@ func TestBehindUpdate_TwoSupervisorsForOnePRGiveOneLiveSupervisorAndOneUpdateCal
 	requirePinnedMergeUpdate(t, b.mutations[0], "head-1")
 	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
 		t.Errorf("the lock outlived its supervisor (stat err = %v): one supervisor held it to the end", err)
+	}
+	// The first supervisor confirmed generation 1 and, on the merged PR, stopped it.
+	if rec, exists, err := openSupervision(b.dir).read("o/r", "42"); err != nil || !exists || rec.State != supStopped || rec.Generation != 1 || rec.Owner != selfProc() {
+		t.Errorf("record = %+v (exists %v, err %v), want stopped generation 1 owned by the first supervisor", rec, exists, err)
 	}
 }
 

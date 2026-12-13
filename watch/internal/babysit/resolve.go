@@ -167,7 +167,7 @@ func Resolve(pr, key, explicit string, refusal func(agent string) string) error 
 	if stoppedFeedbackOnly(s) {
 		return nil
 	}
-	if err := reArm(dir, cleanPR, s); err != nil {
+	if err := armedOrErr(reArm(dir, cleanPR, s)); err != nil {
 		return fmt.Errorf("resolved %s for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", key, cleanPR, err, cleanPR, s.Agent)
 	}
 	return nil
@@ -240,7 +240,7 @@ func resolveHeadMove(pr, sha, explicit string, refusal func(agent string) string
 		return nil
 	}
 	fmt.Printf("Resolved the head-move hold at %s for PR #%s.\n", sha, pr)
-	if err := reArm(dir, pr, s); err != nil {
+	if err := armedOrErr(reArm(dir, pr, s)); err != nil {
 		return fmt.Errorf("resolved the head-move hold at %s for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", sha, pr, err, pr, s.Agent)
 	}
 	return nil
@@ -321,7 +321,7 @@ func resolveActorHeld(pr, key, explicit string, refusal func(agent string) strin
 		return nil
 	}
 	fmt.Printf("Resolved %s for PR #%s.\n", key, pr)
-	if err := reArm(dir, pr, s); err != nil {
+	if err := armedOrErr(reArm(dir, pr, s)); err != nil {
 		return fmt.Errorf("resolved %s for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", key, pr, err, pr, s.Agent)
 	}
 	return nil

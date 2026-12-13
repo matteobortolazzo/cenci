@@ -493,6 +493,11 @@ func TestSupervisorLogFileIs0600Append(t *testing.T) {
 	if err := Run(Options{PR: "42", Agent: "claude", StateDir: dir, Interval: time.Minute}); err != nil {
 		t.Fatalf("Run (arm 1): %v", err)
 	}
+	// The first arm's supervisor now owns the PR; stop it so arm 2 is a fresh arm
+	// rather than a duplicate of a live owner (#1739).
+	if err := openSupervision(dir).stop("o/r", "42", 1, nil); err != nil {
+		t.Fatalf("stop the first arm's record: %v", err)
+	}
 	if err := Run(Options{PR: "42", Agent: "claude", StateDir: dir, Interval: time.Minute}); err != nil {
 		t.Fatalf("Run (arm 2): %v", err)
 	}

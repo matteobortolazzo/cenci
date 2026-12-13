@@ -1,0 +1,532 @@
+package babysit
+
+// The host supervision record (#1739): one schema 1 file per (repository, PR) in
+// <babysit state dir>/supervision/, written before the host `cenci babysit <pr>`
+// spawns a supervisor and confirmed by the detached child once it holds the
+// lock. A lock file, a pid without its start time or a copied receipt is never an
+// owner; only a confirmed record naming a live process is.
+//
+// The store is a capacity.Store rooted at the subdirectory (so the *.json globs
+// of BlocksCloseStrict and LiveSupervisors never see a record), and every
+// transition is a read-modify-write under its flock. A record is read only after
+// an Lstat shows a regular file owned by the uid with no group or other write bit,
+// decodes strictly and matches the key it was filed under; anything else is
+// errSupervisionUnreadable and is never rewritten, reset or deleted. A record is
+// never deleted at all, so a generation only ever increases. Errors and reasons
+// are fixed and path-free and never echo a stored value.
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+)
+
+// Typed, path-free errors. Detect them with errors.Is.
+var (
+	// errSupervisionUnreadable means the record, its directory or its file is not
+	// trusted or does not decode strictly. It is never rewritten.
+	errSupervisionUnreadable = errors.New("the supervision record is unreadable or untrusted")
+	// errSupervisionStale means a transition named a generation, state or owner
+	// the record no longer has (or there is no record to transition).
+	errSupervisionStale = errors.New("the supervision record has moved on")
+	// errSupervisionBusy means the store lock could not be taken in time, or a
+	// lock-free read kept losing to a writer.
+	errSupervisionBusy = errors.New("the supervision record is busy")
+	// errSupervisionIO means any other read or write failure, or an unresolved
+	// state directory.
+	errSupervisionIO = errors.New("the supervision record could not be read or written")
+	// errSupervisionInvalid means a caller passed a repo, PR, origin, identity or
+	// reason that can never be stored.
+	errSupervisionInvalid = errors.New("invalid supervision record argument")
+)
+
+const (
+	supervisionSchema  = 1
+	supervisionDirName = "supervision"
+	// maxSupervisionBytes is capacity's read cap (its unexported maxFileBytes): a
+	// longer record would be refused by every later read, so write refuses it.
+	maxSupervisionBytes = 4096
+	maxReasonBytes      = 256
+	maxStartBytes       = 20
+	// maxPR keeps the PR number a short positive int.
+	maxPR = 1_000_000_000
+)
+
+// The five record states. The set is closed: decoding refuses anything else.
+const (
+	// supRequested: the arming parent wrote its intent; no child owns the PR yet.
+	supRequested = "requested"
+	// supPending: the parent's bounded wait ended without a confirmation; the
+	// child may still confirm the same generation.
+	supPending = "pending"
+	// supConfirmed: the detached child holds the lock and recorded itself as owner.
+	supConfirmed = "confirmed"
+	// supRefused: the arm will not start a supervisor; Reason says why.
+	supRefused = "refused"
+	// supStopped: the supervision ended (stop or a terminal PR); terminal.
+	supStopped = "stopped"
+)
+
+// armVerdict is request's classification of the existing record.
+type armVerdict int
+
+const (
+	// verdictFresh: request wrote a new requested record; the caller may spawn.
+	verdictFresh armVerdict = iota + 1
+	// verdictDuplicate: a confirmed, live owner exists; nothing was written.
+	verdictDuplicate
+	// verdictInFlight: another arm is under way; nothing was written.
+	verdictInFlight
+)
+
+var (
+	// supervisionProbe is the process probe behind every liveness decision
+	// (capacity.ProbeProcess in production): start time and aliveness.
+	supervisionProbe = capacity.ProbeProcess
+	// supervisionUID is the uid a record file must be owned by; tests replace it
+	// to make a record foreign-owned without a chown.
+	supervisionUID = os.Getuid
+	// supervisionNow is the clock for UpdatedAt and the in-flight grace window.
+	supervisionNow = time.Now
+
+	repoKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,39}/[A-Za-z0-9_.-]{1,100}$`)
+	startPattern   = regexp.MustCompile(`^[0-9]*$`)
+	originPattern  = regexp.MustCompile(`^(launch:[0-9a-f]{64}|process:[0-9]+:[0-9]*)$`)
+
+	supervisionKeys = []string{
+		"schema", "repo", "pr", "generation", "state", "origin",
+		"requester", "child", "owner", "reason", "updatedAt",
+	}
+	procKeys = []string{"pid", "start"}
+)
+
+// procID names a process by pid and /proc start time, so a reused pid is not the
+// process that was recorded. The zero value is "no process".
+type procID struct {
+	PID   int    `json:"pid"`
+	Start string `json:"start"`
+}
+
+// supervisionRecord is the schema 1 record file. Requester is the arming parent,
+// Child the process it spawned and Owner the process that confirmed; Origin is
+// the originating run (originOf).
+type supervisionRecord struct {
+	Schema     int       `json:"schema"`
+	Repo       string    `json:"repo"`
+	PR         int       `json:"pr"`
+	Generation int64     `json:"generation"`
+	State      string    `json:"state"`
+	Origin     string    `json:"origin"`
+	Requester  procID    `json:"requester"`
+	Child      procID    `json:"child"`
+	Owner      procID    `json:"owner"`
+	Reason     string    `json:"reason"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+}
+
+// supervisionStore is the <state dir>/supervision directory.
+type supervisionStore struct {
+	dir   string
+	store *capacity.Store
+}
+
+// openSupervision returns the store under stateDir. An empty stateDir makes every
+// operation fail with errSupervisionIO.
+func openSupervision(stateDir string) *supervisionStore {
+	dir := ""
+	if stateDir != "" {
+		dir = filepath.Join(stateDir, supervisionDirName)
+	}
+	return &supervisionStore{dir: dir, store: capacity.NewStore(dir)}
+}
+
+// originOf is the originating run: the SHA-256 of the launch ID when there is
+// one, else the invoking process's pid and start time. The launch ID itself is a
+// bearer value and is never stored.
+func originOf(launchID string, self procID) string {
+	if launchID != "" {
+		sum := sha256.Sum256([]byte(launchID))
+		return "launch:" + hex.EncodeToString(sum[:])
+	}
+	return "process:" + strconv.Itoa(self.PID) + ":" + self.Start
+}
+
+// liveOwner reports whether rec names a live supervisor: confirmed, and its owner
+// process is neither gone nor reused by an unrelated process. A lock file, a
+// pending or requested record or a pid with a different start time is never one.
+func liveOwner(rec supervisionRecord) bool {
+	return rec.State == supConfirmed && !capacity.ProcessGone(supervisionProbe, rec.Owner.PID, rec.Owner.Start)
+}
+
+// inFlight reports whether another arm is under way: requested with a live
+// requester inside armingLivenessGrace, or pending with a live child. Every other
+// record that is not a live owner is superseded.
+func inFlight(rec supervisionRecord) bool {
+	switch rec.State {
+	case supRequested:
+		return supervisionNow().Sub(rec.UpdatedAt) < armingLivenessGrace &&
+			!capacity.ProcessGone(supervisionProbe, rec.Requester.PID, rec.Requester.Start)
+	case supPending:
+		return !capacity.ProcessGone(supervisionProbe, rec.Child.PID, rec.Child.Start)
+	}
+	return false
+}
+
+// request classifies the key's record under the store lock. With no record, or a
+// record that is neither a live owner nor an arm in flight, it writes a new
+// requested record (generation 1, or the old generation plus one) naming
+// requester and returns verdictFresh; only then may the caller spawn. A live
+// confirmed owner is verdictDuplicate and an arm in flight is verdictInFlight;
+// both write nothing and return the record read. An unreadable record is
+// errSupervisionUnreadable and is left untouched.
+func (s *supervisionStore) request(repo, pr, origin string, requester procID) (armVerdict, supervisionRecord, error) {
+	name, n, err := supervisionKey(repo, pr)
+	if err != nil || !originPattern.MatchString(origin) || !validProc(requester) || requester.PID <= 0 {
+		return 0, supervisionRecord{}, errSupervisionInvalid
+	}
+	var (
+		verdict armVerdict
+		out     supervisionRecord
+	)
+	err = s.store.WithLock(func() error {
+		rec, exists, err := s.readRecord(name, repo, n)
+		if err != nil {
+			return err
+		}
+		gen := int64(1)
+		if exists {
+			switch {
+			case liveOwner(rec):
+				verdict, out = verdictDuplicate, rec
+				return nil
+			case inFlight(rec):
+				verdict, out = verdictInFlight, rec
+				return nil
+			}
+			gen = rec.Generation + 1
+		}
+		next := supervisionRecord{
+			Schema: supervisionSchema, Repo: repo, PR: n, Generation: gen, State: supRequested,
+			Origin: origin, Requester: requester, UpdatedAt: supervisionNow().UTC(),
+		}
+		if err := s.write(name, next); err != nil {
+			return err
+		}
+		verdict, out = verdictFresh, next
+		return nil
+	})
+	if err != nil {
+		return 0, supervisionRecord{}, mapSupervisionErr(err)
+	}
+	return verdict, out, nil
+}
+
+// spawned records the child the requester started. The record stays requested;
+// the child may have confirmed before this write, which is a no-op for the same
+// process.
+func (s *supervisionStore) spawned(repo, pr string, gen int64, child procID) error {
+	if !validProc(child) {
+		return errSupervisionInvalid
+	}
+	return s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		switch {
+		case rec.State == supRequested:
+			rec.Child = child
+			return true, nil
+		case rec.State == supConfirmed && rec.Owner == child:
+			return false, nil
+		}
+		return false, errSupervisionStale
+	})
+}
+
+// confirm records owner, the process that now holds the lock, as the supervisor.
+// It moves a requested or pending record of generation gen to confirmed; the same
+// owner confirming again is a no-op. A refused or stopped record, another owner
+// or another generation is errSupervisionStale: a stale receipt never replaces a
+// newer owner and a stopped record never becomes confirmed again.
+func (s *supervisionStore) confirm(repo, pr string, gen int64, owner procID) error {
+	if !validProc(owner) || owner.PID <= 0 {
+		return errSupervisionInvalid
+	}
+	return s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		switch {
+		case rec.State == supRequested || rec.State == supPending:
+			rec.State, rec.Owner = supConfirmed, owner
+			return true, nil
+		case rec.State == supConfirmed && rec.Owner == owner:
+			return false, nil
+		}
+		return false, errSupervisionStale
+	})
+}
+
+// markPending records that the parent's bounded wait ended without a
+// confirmation. Only a requested record becomes pending (pending again is a
+// no-op); a record the child confirmed meanwhile is errSupervisionStale and the
+// caller re-reads it.
+func (s *supervisionStore) markPending(repo, pr string, gen int64) error {
+	return s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		switch rec.State {
+		case supRequested:
+			rec.State = supPending
+			return true, nil
+		case supPending:
+			return false, nil
+		}
+		return false, errSupervisionStale
+	})
+}
+
+// refuse records that the arm will not start a supervisor. Only a requested or
+// pending record can be refused; reason must be fixed and path-free.
+func (s *supervisionStore) refuse(repo, pr string, gen int64, reason string) error {
+	if !validReason(reason) || reason == "" {
+		return errSupervisionInvalid
+	}
+	return s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		if rec.State != supRequested && rec.State != supPending {
+			return false, errSupervisionStale
+		}
+		rec.State, rec.Reason = supRefused, reason
+		return true, nil
+	})
+}
+
+// stop ends the supervision. With owner nil (a host stop) any requested, pending
+// or confirmed record of generation gen becomes stopped; with owner set (the
+// child on a terminal PR) the record must be confirmed to that very owner. A
+// stopped record stays stopped (no-op) and a refused one is errSupervisionStale.
+func (s *supervisionStore) stop(repo, pr string, gen int64, owner *procID) error {
+	if owner != nil && (!validProc(*owner) || owner.PID <= 0) {
+		return errSupervisionInvalid
+	}
+	return s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		if rec.State == supStopped {
+			return false, nil
+		}
+		if rec.State == supRefused {
+			return false, errSupervisionStale
+		}
+		if owner != nil && (rec.State != supConfirmed || rec.Owner != *owner) {
+			return false, errSupervisionStale
+		}
+		rec.State = supStopped
+		return true, nil
+	})
+}
+
+// read returns the key's record without taking the lock or creating anything:
+// (zero, false, nil) when there is none.
+func (s *supervisionStore) read(repo, pr string) (supervisionRecord, bool, error) {
+	name, n, err := supervisionKey(repo, pr)
+	if err != nil {
+		return supervisionRecord{}, false, err
+	}
+	rec, exists, err := s.readRecord(name, repo, n)
+	if err != nil {
+		return supervisionRecord{}, false, mapSupervisionErr(err)
+	}
+	return rec, exists, nil
+}
+
+// transition runs fn on the key's record under the store lock when its
+// generation is gen. fn reports whether the (mutated) record must be written;
+// the write refreshes UpdatedAt. No record, another generation or a rejected
+// state or owner is errSupervisionStale and writes nothing.
+func (s *supervisionStore) transition(repo, pr string, gen int64, fn func(rec *supervisionRecord) (write bool, err error)) error {
+	name, n, err := supervisionKey(repo, pr)
+	if err != nil {
+		return err
+	}
+	return mapSupervisionErr(s.store.WithLock(func() error {
+		rec, exists, err := s.readRecord(name, repo, n)
+		if err != nil {
+			return err
+		}
+		if !exists || rec.Generation != gen {
+			return errSupervisionStale
+		}
+		write, err := fn(&rec)
+		if err != nil || !write {
+			return err
+		}
+		rec.UpdatedAt = supervisionNow().UTC()
+		return s.write(name, rec)
+	}))
+}
+
+// readRecord returns the key's record. The file must be a regular file owned by
+// the uid with no group or other write bit before it is opened, must decode
+// strictly and must carry the repo and PR it is filed under; anything else is
+// errSupervisionUnreadable. An absent store or file is (zero, false, nil).
+func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRecord, bool, error) {
+	if s.dir == "" {
+		return supervisionRecord{}, false, errSupervisionIO
+	}
+	if info, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !info.Mode().IsRegular() || !ok || int(st.Uid) != supervisionUID() || info.Mode().Perm()&0o022 != 0 {
+			return supervisionRecord{}, false, errSupervisionUnreadable
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return supervisionRecord{}, false, errSupervisionUnreadable
+	}
+	data, exists, err := s.store.ReadFile(name)
+	if err != nil {
+		return supervisionRecord{}, false, err
+	}
+	if !exists {
+		return supervisionRecord{}, false, nil
+	}
+	rec, err := decodeSupervision(data)
+	if err != nil {
+		return supervisionRecord{}, false, err
+	}
+	if rec.Repo != repo || rec.PR != pr {
+		return supervisionRecord{}, false, errSupervisionUnreadable
+	}
+	return rec, true, nil
+}
+
+// write validates rec and replaces the key's file with it.
+func (s *supervisionStore) write(name string, rec supervisionRecord) error {
+	if !validSupervision(rec) {
+		return errSupervisionInvalid
+	}
+	data, err := json.Marshal(rec)
+	if err != nil || len(data) > maxSupervisionBytes {
+		return errSupervisionIO
+	}
+	return s.store.WriteFile(name, data)
+}
+
+// decodeSupervision reads schema first, then requires exactly the
+// supervisionKeys key set (and procKeys inside each process) with no null, a
+// DisallowUnknownFields decode and a valid record. The key sets are checked on
+// the key set, not on occurrences: a repeated key collapses in that set and
+// encoding/json keeps the last value, so the full record is validated afterwards
+// as well.
+func decodeSupervision(data []byte) (supervisionRecord, error) {
+	var probe struct {
+		Schema *int `json:"schema"`
+	}
+	if json.Unmarshal(data, &probe) != nil || probe.Schema == nil || *probe.Schema != supervisionSchema {
+		return supervisionRecord{}, errSupervisionUnreadable
+	}
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) != nil || !hasExactKeys(raw, supervisionKeys) {
+		return supervisionRecord{}, errSupervisionUnreadable
+	}
+	for _, key := range []string{"requester", "child", "owner"} {
+		var inner map[string]json.RawMessage
+		if json.Unmarshal(raw[key], &inner) != nil || !hasExactKeys(inner, procKeys) {
+			return supervisionRecord{}, errSupervisionUnreadable
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var rec supervisionRecord
+	if dec.Decode(&rec) != nil || dec.Decode(&struct{}{}) != io.EOF || !validSupervision(rec) {
+		return supervisionRecord{}, errSupervisionUnreadable
+	}
+	return rec, nil
+}
+
+// hasExactKeys reports whether raw holds exactly keys, none of them null.
+func hasExactKeys(raw map[string]json.RawMessage, keys []string) bool {
+	if len(raw) != len(keys) {
+		return false
+	}
+	for _, key := range keys {
+		if v, ok := raw[key]; !ok || string(v) == "null" {
+			return false
+		}
+	}
+	return true
+}
+
+// validSupervision is the closed-set and per-state check run on every read and
+// before every write. The state set is closed: any other state is invalid.
+func validSupervision(r supervisionRecord) bool {
+	if r.Schema != supervisionSchema || !repoKeyPattern.MatchString(r.Repo) || r.PR <= 0 || r.PR >= maxPR ||
+		r.Generation < 1 || !originPattern.MatchString(r.Origin) || r.UpdatedAt.IsZero() ||
+		!validProc(r.Requester) || r.Requester.PID <= 0 || !validProc(r.Child) || !validProc(r.Owner) ||
+		!validReason(r.Reason) {
+		return false
+	}
+	switch r.State {
+	case supRequested, supPending:
+		return r.Owner == procID{} && r.Reason == ""
+	case supConfirmed:
+		return r.Owner.PID > 0 && r.Reason == ""
+	case supRefused:
+		return r.Owner == procID{} && r.Reason != ""
+	case supStopped:
+		return r.Reason == ""
+	}
+	return false
+}
+
+// validProc accepts the zero value (no process) or a pid with a bounded decimal
+// start time.
+func validProc(p procID) bool {
+	return p.PID >= 0 && len(p.Start) <= maxStartBytes && startPattern.MatchString(p.Start) && (p.PID > 0 || p.Start == "")
+}
+
+// validReason accepts the empty string or a bounded text with no control or
+// non-graphic character, so a reason can never shift a log or status line.
+func validReason(reason string) bool {
+	if len(reason) > maxReasonBytes {
+		return false
+	}
+	for _, r := range reason {
+		if r == unicode.ReplacementChar || !unicode.IsPrint(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// supervisionKey validates repo and pr and returns the file name, which mirrors
+// statePath (<sha256(repo)[:6]>-<pr>.json), and the PR number.
+func supervisionKey(repo, pr string) (name string, n int, err error) {
+	n, convErr := strconv.Atoi(pr)
+	if convErr != nil || n <= 0 || n >= maxPR || strconv.Itoa(n) != pr || !repoKeyPattern.MatchString(repo) {
+		return "", 0, errSupervisionInvalid
+	}
+	return statePath("", repo, pr), n, nil
+}
+
+// mapSupervisionErr turns a capacity store error into this package's path-free
+// error; this package's own errors pass through.
+func mapSupervisionErr(err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, capacity.ErrUntrusted), errors.Is(err, capacity.ErrNotRegular),
+		errors.Is(err, capacity.ErrCorrupt), errors.Is(err, capacity.ErrUnknownSchema):
+		return errSupervisionUnreadable
+	case errors.Is(err, capacity.ErrLockUnavailable), errors.Is(err, capacity.ErrRaced):
+		return errSupervisionBusy
+	}
+	for _, own := range []error{errSupervisionUnreadable, errSupervisionStale, errSupervisionBusy, errSupervisionInvalid} {
+		if errors.Is(err, own) {
+			return own
+		}
+	}
+	return errSupervisionIO
+}

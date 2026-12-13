@@ -3552,11 +3552,15 @@ or closed. The one exception is a state file that cannot be read or decoded: a h
 `cenci babysit stop <pr>` removes it (the documented recovery for `babysit state
 unreadable`, below), while a forwarded stop refuses it and keeps the file.
 
+`cenci babysit <pr> --agent <agent> --json` (#1739) arms the same way and prints exactly one object with the keys `outcome`, `pr`, `repo`, `generation`, `where` (`host` or `forwarded`) and `reason` (empty for `confirmed` and `duplicate`). `outcome` is `confirmed` or `duplicate` (exit 0), or `pending`, `unknown` or `refused` (exit 1); `--json` with `--once`, or a malformed call, exits 2. A forwarded arm reports `generation` 0 and maps a bare daemon ack to `pending`. The human output is unchanged. See [Supervision handoff](docs/babysit.md#supervision-handoff-1739).
+
 `cenci babysit status <pr>` prints exactly one JSON object and exits 0:
 
 ```json
 {"pr":42,"repo":"owner/repo","status":"needs-input","ciFixAttempts":3,"conflictFixAttempts":0,"fixCap":3,"supervisorLive":true,"activity":"needs-input"}
 ```
+
+When the host has a supervision record for the PR, the object also carries `"supervision":{"state":"confirmed","generation":1}`: `state` is `requested`, `pending`, `confirmed`, `refused`, `stopped` or `unreadable` (generation 0), and `reason` appears only for `refused` and `unreadable`. The key is omitted with no record. A `requested`, `pending` or `refused` arm with no state file prints `status` `arming` (`stopped` for `refused`) instead of `no supervisor found`.
 
 `activity` is what the supervisor is doing now, derived from the persisted state with this
 precedence: `needs-input` (the status is `needs-input`), then `repairing` (the last tick saw

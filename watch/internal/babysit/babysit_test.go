@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -90,7 +91,14 @@ func TestMain(m *testing.M) {
 	cleanupInventoryFn = func(string) (tmux.CleanupInventory, error) { return tmux.CleanupInventory{}, nil }
 	limitsPath = func() string { return filepath.Join(stateHome, "no-config.json") }
 	restoreCapability := SetWorkflowCapability(func(string, string) bool { return true })
+	// #1739: the arm fixtures that stub startSupervisor never run a child, so
+	// nothing would confirm the supervision record. The fake confirms it as this
+	// process, then runs the real wait; the supervision tests that need the
+	// unconfirmed paths install their own wait (armEnv.await/realWait).
+	originalAwait := awaitConfirmation
+	awaitConfirmation = confirmingAwait
 	code := m.Run()
+	awaitConfirmation = originalAwait
 	restoreCapability()
 	restoreSettle()
 	loadHostSettings, wakePollInterval = originalHostSettings, originalPoll
@@ -2691,19 +2699,30 @@ func TestRunParentArmRefusesWhenSupervisorLockIsHeld(t *testing.T) {
 		started = true
 		return nil
 	}
+	// A live, verified babysit process holds the lock but no confirmed
+	// supervision record names it (#1739 P4/P38: a lock alone is no owner).
+	originalOwned := processOwned
+	processOwned = func(pid int, _ string) bool { return pid == 4242 }
 	t.Cleanup(func() {
 		command = originalCommand
 		execGh = originalExecGh
 		currentTmuxSession = originalCurrentTmuxSession
 		startSupervisor = originalStartSupervisor
+		processOwned = originalOwned
 	})
 
 	runErr := Run(Options{PR: "42", Agent: "claude", StateDir: dir, Interval: time.Minute})
 	if runErr == nil {
-		t.Fatal("Run (arm over a held lock): err = nil, want the already-running refusal")
+		t.Fatal("Run (arm over a held lock): err = nil, want the not-armed refusal")
 	}
-	if want := "supervisor already running for PR #42"; !strings.Contains(runErr.Error(), want) {
-		t.Errorf("Run error = %q, want it to contain %q", runErr, want)
+	for _, want := range []string{"not armed", "supervisor already running for PR #42", "cenci babysit stop 42"} {
+		if !strings.Contains(runErr.Error(), want) {
+			t.Errorf("Run error = %q, want it to contain %q", runErr, want)
+		}
+	}
+	rec, exists, err := openSupervision(dir).read("o/r", "42")
+	if err != nil || !exists || rec.State != supRefused || rec.Generation != 1 || rec.Reason == "" {
+		t.Errorf("record = %+v (exists %v, err %v), want refused generation 1 with a reason", rec, exists, err)
 	}
 	if started {
 		t.Error("startSupervisor was invoked; a held lock must not spawn a second supervisor")
@@ -7150,5 +7169,414 @@ func TestStatusPrintsOneJSONObjectWithTheActivityKeyAndEveryExistingKey(t *testi
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("status object = %v, want %v", got, want)
+	}
+}
+
+// confirmingAwait is TestMain's wait: it confirms the record the way a detached
+// child would, then runs the production wait. The owner is this process's real pid
+// and start time, a live owner the wait accepts (so the printed pid is checkable);
+// a fixture that arms one PR twice stops the first record between the arms.
+func confirmingAwait(sup *supervisionStore, repo, pr string, gen int64, cmd *exec.Cmd) waitResult {
+	_ = sup.confirm(repo, pr, gen, selfProc())
+	return defaultAwaitConfirmation(sup, repo, pr, gen, cmd)
+}
+
+// P3: the arm reports the PR as watched only once the record shows the child as
+// owner, and says who owns it.
+func TestArmConfirmedOnlyAfterTheChildRecordsItselfOwner(t *testing.T) {
+	e := newArmEnv(t)
+	restore := captureStdout(t)
+	err := Run(e.opts())
+	out := restore()
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	rec := e.requireRecord(supConfirmed, 1)
+	if rec.Owner.PID != os.Getpid() {
+		t.Errorf("owner = %+v, want pid %d", rec.Owner, os.Getpid())
+	}
+	want := fmt.Sprintf("Babysitting PR #42 in the background (pid %d). Supervisor log: ", os.Getpid())
+	if !strings.Contains(out, want) {
+		t.Errorf("stdout = %q, want it to contain %q", out, want)
+	}
+}
+
+// P3: a child that exits before it confirms is a refusal with a reason, never
+// "Babysitting PR".
+func TestArmRefusedWhenTheChildExitsBeforeConfirming(t *testing.T) {
+	e := newArmEnv(t)
+	e.realWait()
+	exe, err := exec.LookPath("true")
+	if err != nil {
+		t.Skipf("no true binary: %v", err)
+	}
+	startSupervisor = func(cmd *exec.Cmd) error {
+		e.started.Add(1)
+		cmd.Path, cmd.Args = exe, []string{"true"}
+		return cmd.Start()
+	}
+	supervisionConfirmWait = 5 * time.Second
+
+	restore := captureStdout(t)
+	res, err := e.arm()
+	out := restore()
+	if res.Outcome != OutcomeRefused || res.Reason != reasonChildExited || err == nil || !strings.HasPrefix(err.Error(), "not armed: ") {
+		t.Fatalf("Arm = %+v, %v; want refused with the child-exited reason", res, err)
+	}
+	if strings.Contains(out, "Babysitting PR") {
+		t.Errorf("stdout %q reports the PR as watched", out)
+	}
+	if rec := e.requireRecord(supRefused, 1); rec.Reason != reasonChildExited {
+		t.Errorf("record reason = %q", rec.Reason)
+	}
+}
+
+// P3: a host stop during the arm window leaves the record stopped with no owner, so
+// the child never confirmed; that is a refusal, never "Babysitting PR".
+func TestArmRefusedWhenStoppedBeforeTheChildConfirms(t *testing.T) {
+	e := newArmEnv(t)
+	awaitConfirmation = func(sup *supervisionStore, repo, pr string, gen int64, cmd *exec.Cmd) waitResult {
+		_ = sup.stop(repo, pr, gen, nil)
+		return defaultAwaitConfirmation(sup, repo, pr, gen, cmd)
+	}
+	res, err := e.arm()
+	if res.Outcome != OutcomeRefused || res.Reason != reasonStoppedBeforeConfirm || err == nil || !strings.HasPrefix(err.Error(), "not armed: ") {
+		t.Fatalf("Arm = %+v, %v; want refused with the stopped-before-confirm reason", res, err)
+	}
+	e.requireRecord(supStopped, 1)
+
+	restore := captureStdout(t)
+	runErr := Run(e.opts())
+	if out := restore(); runErr == nil || strings.Contains(out, "Babysitting PR") {
+		t.Errorf("Run = %v, stdout %q; want an error and no watched line", runErr, out)
+	}
+}
+
+// P3 and P22: a child not confirmed within the bound is pending (naming the status
+// command, exit-1 text); its late confirmation of the same generation then reads
+// confirmed through status.
+func TestArmPendingThenLateConfirmationIsConfirmedForTheSameGeneration(t *testing.T) {
+	e := newArmEnv(t)
+	e.realWait()
+
+	res, err := e.arm()
+	if res.Outcome != OutcomePending || res.Generation != 1 || err == nil {
+		t.Fatalf("Arm = %+v, %v; want pending generation 1", res, err)
+	}
+	for _, want := range []string{"arm status unknown", "cenci babysit status 42"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to contain %q", err, want)
+		}
+	}
+	if st, serr := StatusRepo("o/r", "42", e.dir); serr != nil || st.Supervision == nil || st.Supervision.State != supPending {
+		t.Fatalf("status before the confirmation = %+v, %v; want supervision pending", st.Supervision, serr)
+	}
+
+	if cerr := e.sup().confirm("o/r", "42", 1, selfProc()); cerr != nil {
+		t.Fatalf("late confirm: %v", cerr)
+	}
+	st, serr := StatusRepo("o/r", "42", e.dir)
+	if serr != nil || st.Supervision == nil || st.Supervision.State != supConfirmed || st.Supervision.Generation != 1 {
+		t.Errorf("status after the late confirmation = %+v, %v; want supervision confirmed generation 1", st.Supervision, serr)
+	}
+}
+
+// P4: a confirmed live owner is a duplicate; nothing is written and nothing starts.
+func TestArmDuplicateWhileAConfirmedOwnerIsLive(t *testing.T) {
+	e := newArmEnv(t)
+	e.seed(true)
+	before, err := os.ReadFile(e.recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := e.arm()
+	if res.Outcome != OutcomeDuplicate || res.Generation != 1 || err == nil || !strings.Contains(err.Error(), "supervisor already running for PR #42") {
+		t.Fatalf("Arm = %+v, %v; want duplicate generation 1 with the already-running error", res, err)
+	}
+	if e.started.Load() != 0 {
+		t.Error("a duplicate started a supervisor")
+	}
+	if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(after, before) {
+		t.Error("a duplicate rewrote the record")
+	}
+}
+
+// P4 and P16: a lock naming a dead pid, with no record, is not an owner and does
+// not block the arm; the stale lock is cleared.
+func TestArmStaleLockWithNoConfirmedRecordDoesNotBlock(t *testing.T) {
+	e := newArmEnv(t)
+	lock := statePath(e.dir, "o/r", "42") + ".lock"
+	e.mkdir()
+	if err := os.WriteFile(lock, []byte("2147483646\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := e.arm()
+	if err != nil || res.Outcome != OutcomeConfirmed {
+		t.Fatalf("Arm = %+v, %v; want confirmed over a stale lock", res, err)
+	}
+	if _, serr := os.Stat(lock); !os.IsNotExist(serr) {
+		t.Errorf("the stale lock survived the arm (stat err %v)", serr)
+	}
+	if e.started.Load() != 1 {
+		t.Errorf("supervisors started = %d, want 1", e.started.Load())
+	}
+}
+
+// P19: two simultaneous arms end with one supervisor: one confirmed and the other
+// duplicate or pending.
+func TestSimultaneousArmsStartExactlyOneSupervisor(t *testing.T) {
+	e := newArmEnv(t)
+	// The child that wins is live (this process), so the other arm cannot start a
+	// second one however late it asks.
+	awaitConfirmation = func(sup *supervisionStore, repo, pr string, gen int64, cmd *exec.Cmd) waitResult {
+		_ = sup.confirm(repo, pr, gen, selfProc())
+		return defaultAwaitConfirmation(sup, repo, pr, gen, cmd)
+	}
+	results := make([]ArmResult, 2)
+	var wg sync.WaitGroup
+	for i := range results {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results[i], _ = e.arm()
+		}()
+	}
+	wg.Wait()
+
+	confirmed := 0
+	for _, r := range results {
+		switch r.Outcome {
+		case OutcomeConfirmed:
+			confirmed++
+		case OutcomeDuplicate, OutcomePending:
+		default:
+			t.Errorf("outcome %q, want confirmed, duplicate or pending", r.Outcome)
+		}
+	}
+	if confirmed != 1 || e.started.Load() != 1 {
+		t.Errorf("confirmed = %d, supervisors started = %d, want exactly one of each (%+v)", confirmed, e.started.Load(), results)
+	}
+}
+
+// P6: the supervision key is omitted with no record, and reported with one.
+func TestStatusSupervisionKeyOmittedWithoutARecordAndReportedWithOne(t *testing.T) {
+	e := newArmEnv(t)
+	if err := save(statePath(e.dir, "o/r", "42"), State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := StatusRepo("o/r", "42", e.dir)
+	if err != nil || st.Supervision != nil {
+		t.Fatalf("status without a record = %+v, %v; want no supervision", st.Supervision, err)
+	}
+	if raw, _ := json.Marshal(st); bytes.Contains(raw, []byte("supervision")) {
+		t.Errorf("status JSON %s carries a supervision key", raw)
+	}
+
+	e.seed(true)
+	st, err = StatusRepo("o/r", "42", e.dir)
+	if err != nil || st.Supervision == nil || st.Supervision.State != supConfirmed || st.Supervision.Generation != 1 {
+		t.Errorf("status with a record = %+v, %v; want confirmed generation 1", st.Supervision, err)
+	}
+}
+
+// P6: a pending or refused arm is reported even though no state file exists; a
+// confirmed or stopped record without one stays "no supervisor found".
+func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
+	e := newArmEnv(t)
+	e.seed(false)
+	if err := e.sup().markPending("o/r", "42", 1); err != nil {
+		t.Fatal(err)
+	}
+	st, err := StatusRepo("o/r", "42", e.dir)
+	if err != nil || st.Status != "arming" || st.SupervisorLive || st.CIFixAttempts != 0 || st.Supervision == nil || st.Supervision.State != supPending {
+		t.Errorf("pending: status = %+v, %v; want an arming status with supervision pending", st, err)
+	}
+
+	if err := e.sup().refuse("o/r", "42", 1, "no free slot"); err != nil {
+		t.Fatal(err)
+	}
+	st, err = StatusRepo("o/r", "42", e.dir)
+	if err != nil || st.Status != "stopped" || st.Supervision == nil || st.Supervision.State != supRefused || st.Supervision.Reason != "no free slot" {
+		t.Errorf("refused: status = %+v, %v; want a stopped status with the refusal reason", st, err)
+	}
+
+	other := newArmEnv(t)
+	other.seed(true)
+	if _, err := StatusRepo("o/r", "42", other.dir); !errors.Is(err, ErrNoSupervisor) {
+		t.Errorf("confirmed record, no state file: err = %v, want ErrNoSupervisor", err)
+	}
+	if err := other.sup().stop("o/r", "42", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StatusRepo("o/r", "42", other.dir); !errors.Is(err, ErrNoSupervisor) {
+		t.Errorf("stopped record, no state file: err = %v, want ErrNoSupervisor", err)
+	}
+}
+
+// P6: an unreadable record beside a readable state file is reported as
+// unreadable, path-free, and the status still prints.
+func TestStatusReportsUnreadableRecordBesideAReadableState(t *testing.T) {
+	e := newArmEnv(t)
+	e.seed(false)
+	if err := os.WriteFile(e.recordPath(), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := save(statePath(e.dir, "o/r", "42"), State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := StatusRepo("o/r", "42", e.dir)
+	if err != nil || st.Supervision == nil || st.Supervision.State != "unreadable" || st.Supervision.Generation != 0 || st.Supervision.Reason == "" {
+		t.Fatalf("status = %+v, %v; want supervision unreadable generation 0 with a reason", st.Supervision, err)
+	}
+	if strings.Contains(st.Supervision.Reason, e.dir) {
+		t.Errorf("reason %q names a path", st.Supervision.Reason)
+	}
+}
+
+// P6 and P7: stop records `stopped` for the current generation, the record is
+// kept, and the supervisor's own state file is stopped.
+func TestStopRecordsStoppedForTheCurrentGeneration(t *testing.T) {
+	e := newArmEnv(t)
+	if res, err := e.arm(); err != nil || res.Outcome != OutcomeConfirmed {
+		t.Fatalf("Arm = %+v, %v", res, err)
+	}
+	if _, err := stopRepo("o/r", "42", e.dir, true); err != nil {
+		t.Fatalf("stopRepo: %v", err)
+	}
+	e.requireRecord(supStopped, 1)
+}
+
+// Close guard (#1739, no code change): a pending or requested arm carries the
+// parent's `arming` state file, which BlocksClose already treats as live within the
+// grace. A wait that cannot read the record leaves it requested.
+func TestUnsettledArmsStillBlockTheCloseGuard(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wait  waitResult
+		state string
+	}{{"pending", waitTimeout, supPending}, {"requested", waitUnknown, supRequested}} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			e.await(tc.wait)
+			if res, _ := e.arm(); res.Outcome == OutcomeConfirmed {
+				t.Fatalf("Arm outcome = %q, want an unsettled arm", res.Outcome)
+			}
+			e.requireRecord(tc.state, 1)
+			if blocked, reason := BlocksClose("782", "", e.dir); !blocked {
+				t.Errorf("BlocksClose = (%v, %q), want a %s arm to block the close", blocked, reason, tc.state)
+			}
+		})
+	}
+}
+
+// P3: the arm reports the PR as watched only when the owner the child recorded is
+// live with a matching start time; a confirmed record naming a reused pid is not.
+func TestArmReportsWatchedOnlyForALiveOwnerWithAMatchingStartTime(t *testing.T) {
+	if s := selfProc().Start; s == "" || s == "1" {
+		t.Skip("this process cannot be told apart by its start time")
+	}
+	for _, tc := range []struct{ name, start, want string }{
+		{"matching start time", selfProc().Start, OutcomeConfirmed},
+		{"mismatched start time", "1", OutcomeUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			e.realWait()
+			startSupervisor = func(*exec.Cmd) error {
+				e.started.Add(1)
+				return e.sup().confirm("o/r", "42", 1, procID{PID: os.Getpid(), Start: tc.start})
+			}
+			if res, _ := e.arm(); res.Outcome != tc.want {
+				t.Errorf("outcome = %q (%q), want %q", res.Outcome, res.Reason, tc.want)
+			}
+		})
+	}
+}
+
+// P4: a confirmed record whose pid now has another start time is not a live owner,
+// so the next arm starts a fresh supervisor instead of reporting a duplicate.
+func TestArmStartsFreshWhenTheConfirmedOwnerStartTimeNoLongerMatches(t *testing.T) {
+	if s := selfProc().Start; s == "" || s == "1" {
+		t.Skip("this process cannot be told apart by its start time")
+	}
+	e := newArmEnv(t)
+	e.seed(false)
+	if err := e.sup().confirm("o/r", "42", 1, procID{PID: os.Getpid(), Start: "1"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.arm()
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != 2 || e.started.Load() != 1 {
+		t.Errorf("Arm = %+v, %v (started %d); want a fresh confirmed generation 2", res, err, e.started.Load())
+	}
+}
+
+// P38: a pipeline state file that claims a supervisor, a claimed PR URL and a
+// lock-free state grant no control: the arm starts fresh, and the record it leaves
+// is not a live owner.
+func TestPipelineFileAndClaimedURLGrantNoSupervisionControl(t *testing.T) {
+	e := newArmEnv(t)
+	e.await(waitTimeout)
+	repo := t.TempDir()
+	pipelineDir := filepath.Join(repo, ".cenci", "pipeline")
+	if err := os.MkdirAll(pipelineDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claim := fmt.Sprintf(`{"pr":"https://example/pr/42","supervisor":"confirmed","pid":%d}`, os.Getpid())
+	if err := os.WriteFile(filepath.Join(pipelineDir, "782.json"), []byte(claim), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(repo)
+
+	res, _ := e.arm()
+	if res.Outcome == OutcomeDuplicate || res.Generation != 1 || e.started.Load() != 1 {
+		t.Errorf("Arm = %+v (started %d), want a fresh generation 1 arm, not a duplicate", res, e.started.Load())
+	}
+	if rec := e.requireRecord(supPending, 1); liveOwner(rec) {
+		t.Errorf("record %+v is a live owner", rec)
+	}
+}
+
+// #1739: a detached supervisor started with the handoff env confirms its record
+// before any gh call and skips the repo lookup; one started without it runs as
+// before, looks the repo up and writes no record.
+func TestSupervisorConfirmsBeforeAnyGhCallOnlyWithTheHandoffEnv(t *testing.T) {
+	for _, handoff := range []bool{true, false} {
+		t.Run(fmt.Sprintf("handoff=%v", handoff), func(t *testing.T) {
+			e := newArmEnv(t)
+			e.mkdir()
+			t.Setenv("CENCI_BABYSIT_SUPERVISOR", "1")
+			if handoff {
+				e.seed(false)
+				t.Setenv(envGeneration, "1")
+				t.Setenv(envRepo, "o/r")
+			}
+			var calls, statesAtCall []string
+			execGh = func(args ...string) (string, string, error) {
+				rec, _, _ := e.sup().read("o/r", "42")
+				calls, statesAtCall = append(calls, args[0]), append(statesAtCall, rec.State)
+				if args[0] == "repo" {
+					return "o/r\n", "", nil
+				}
+				return `{"number":42,"title":"Change","state":"CLOSED"}`, "", nil
+			}
+			if err := Run(e.opts()); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if handoff {
+				if len(calls) == 0 || slices.Contains(calls, "repo") || slices.Contains(statesAtCall, supRequested) {
+					t.Errorf("gh calls %v saw record states %v, want no repo lookup and the record already confirmed at each", calls, statesAtCall)
+				}
+				e.requireRecord(supStopped, 1)
+				return
+			}
+			if !slices.Contains(calls, "repo") {
+				t.Errorf("gh calls %v, want the repo lookup", calls)
+			}
+			if _, err := os.Stat(filepath.Join(e.dir, supervisionDirName)); !os.IsNotExist(err) {
+				t.Errorf("a supervisor without the handoff env created a supervision store (stat err %v)", err)
+			}
+		})
 	}
 }

@@ -207,6 +207,12 @@ type BabysitStatusRequest struct {
 // NextCheckAt (#1713) is when the supervisor's next scheduled check runs. It is set
 // only while SupervisorLive (a state with no live supervisor has no schedule) and
 // omitted otherwise: omitzero, because omitempty never omits a zero time.Time.
+//
+// Supervision (#1739) is the host supervision record's state for the PR: the
+// arm's outcome so far, kept apart from the supervisor's own state file so a
+// requested, pending or refused arm is reported before any state file exists. It
+// is omitted when there is no record, so the JSON of a status with no record is
+// byte-identical to what it was. Like every other key it carries no path.
 type BabysitStatus struct {
 	PR                  int       `json:"pr"`
 	Repo                string    `json:"repo"`
@@ -219,6 +225,18 @@ type BabysitStatus struct {
 	HoldReason          string    `json:"holdReason,omitempty"`
 	HoldDetail          string    `json:"holdDetail,omitempty"`
 	NextCheckAt         time.Time `json:"nextCheckAt,omitzero"`
+
+	Supervision *BabysitSupervision `json:"supervision,omitempty"`
+}
+
+// BabysitSupervision is the `supervision` key of BabysitStatus (#1739). State is
+// one of the record's five states (requested, pending, confirmed, refused,
+// stopped) or "unreadable" for a record that could not be read (generation 0);
+// Reason is a fixed, path-free explanation, set only for refused and unreadable.
+type BabysitSupervision struct {
+	State      string `json:"state"`
+	Generation int64  `json:"generation"`
+	Reason     string `json:"reason,omitempty"`
 }
 
 // BabysitStatusResponse is the daemon's single reply to a
