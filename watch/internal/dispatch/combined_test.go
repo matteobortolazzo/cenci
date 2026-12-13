@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1243,5 +1245,448 @@ func TestRunCombinedLoop_TurningTheLoopOffDiscardsTheAbsenceCount(t *testing.T) 
 	stop()
 	if n := strings.Count(l.log.String(), "loop stalled"); n != 1 {
 		t.Errorf("`loop stalled` logged %d times across the whole run, want once:\n%s", n, l.log.String())
+	}
+}
+
+// -- #1784: combined-pass read sharing -- count fixture, baseline and parity ------
+//
+// The fixture drives runPassHalves (the dispatch half, then the reconcile half) over
+// real git checkouts, a fake `gh` whose answers are files the test rewrites, and a
+// served daemon snapshot. Every counted read reports through countPassCallFn, so a
+// test asserts how many reads a pass made, not how the code made them.
+
+// passCounter records every counted read of a pass, per kind and repo. hook, when
+// set, runs on each call after it is recorded (nth is that call's 1-based index for
+// its kind and repo), so a test can change the world between the two halves of one
+// pass.
+type passCounter struct {
+	mu     sync.Mutex
+	counts map[passCall]map[string]int
+	hook   func(kind passCall, repo string, nth int)
+}
+
+// installPassCounter swaps countPassCallFn for a recorder until the test ends.
+func installPassCounter(t *testing.T) *passCounter {
+	t.Helper()
+	c := &passCounter{counts: map[passCall]map[string]int{}}
+	prev := countPassCallFn
+	countPassCallFn = c.record
+	t.Cleanup(func() { countPassCallFn = prev })
+	return c
+}
+
+func (c *passCounter) record(kind passCall, repo string) {
+	c.mu.Lock()
+	if c.counts[kind] == nil {
+		c.counts[kind] = map[string]int{}
+	}
+	c.counts[kind][repo]++
+	nth := c.counts[kind][repo]
+	hook := c.hook
+	c.mu.Unlock()
+	if hook != nil {
+		hook(kind, repo, nth)
+	}
+}
+
+// of is the number of kind reads attributed to repo ("" is the global bucket).
+func (c *passCounter) of(kind passCall, repo string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts[kind][repo]
+}
+
+// totals is the per-kind total across every repo.
+func (c *passCounter) totals() passTotals {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := passTotals{}
+	for kind, byRepo := range c.counts {
+		for _, n := range byRepo {
+			out[kind] += n
+		}
+	}
+	return out
+}
+
+func (c *passCounter) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts = map[passCall]map[string]int{}
+}
+
+// passTotals is a pass's per-kind read counts. A kind never read is absent, which
+// reads as zero.
+type passTotals map[passCall]int
+
+func (p passTotals) sum() int {
+	n := 0
+	for _, v := range p {
+		n += v
+	}
+	return n
+}
+
+// passKind is one of the three pass shapes the issue names.
+type passKind string
+
+const (
+	// passIdle is a pass over a world nothing changed in since the pass before.
+	passIdle passKind = "idle"
+	// passChangedIssue is the pass after one issue changed: #42 lost its Manual
+	// label, so it now dispatches.
+	passChangedIssue passKind = "changed-issue"
+	// passRestart is the first pass of a fresh process: a fresh reconcile store, a
+	// fresh stall tracker and no pending launches.
+	passRestart passKind = "restart"
+)
+
+// combinedWorld is the real-git, fake-gh, served-snapshot world of the count tests.
+//
+// o/r holds #42 (Planned, planned and authorized plan, Manual by default) and #43
+// (Working, with a plan and a live `43-implement` window in the served snapshot).
+// o/s holds #7 (Planned with a plan, Manual). The fake gh reads its issue JSON from
+// files in state, answers an empty open-PR page, the login `octocat` and an empty
+// comments thread, and logs every call to calls.log. One-shot overrides: a file
+// `failn-r` holding N fails the next N `issue list` calls for o/r, a file
+// `gql-once-<r|s>` is served once, then removed, for that repo's next GraphQL page,
+// and a file `user-fail` makes every `api user` call fail while it exists.
+type combinedWorld struct {
+	t       *testing.T
+	state   string
+	dirR    string
+	dirS    string
+	cfgR    Config
+	counter *passCounter
+	spawned *[]string
+}
+
+type combinedWorldOpts struct {
+	// planRefined makes o/r a lean repo with planRefined on and adds #44, a Refined
+	// issue with no plan: the unattended planning pickup the trust gate probes.
+	planRefined bool
+}
+
+func combinedIssue(number int, labels ...string) string {
+	names := make([]string, len(labels))
+	for i, l := range labels {
+		names[i] = fmt.Sprintf(`{"name":%q}`, l)
+	}
+	return fmt.Sprintf(`{"number":%d,"title":"Ticket %d","labels":[%s],"assignees":[{"login":"octocat"}],"author":{"login":"octocat","is_bot":false},"milestone":null}`,
+		number, number, strings.Join(names, ","))
+}
+
+const combinedTruncatedPRPage = `{"data":{"repository":{"pullRequests":{"totalCount":1,"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"number":5,"closingIssuesReferences":{"pageInfo":{"hasNextPage":true},"nodes":[{"number":42}]}}]}}}}`
+
+func newCombinedWorld(t *testing.T, opts ...combinedWorldOpts) *combinedWorld {
+	t.Helper()
+	var o combinedWorldOpts
+	if len(opts) > 0 {
+		o = opts[0]
+	}
+	mainSyncGitEnv(t)
+	useLedger(t)
+	serveChainSnapshot(t, watch.StateSnapshot{
+		Windows: []watch.WindowState{{WindowName: "43-implement", Status: "running"}},
+		Summary: watch.StatusSummary{Running: 1},
+	})
+
+	w := &combinedWorld{t: t, state: t.TempDir()}
+	var originR string
+	w.dirR, originR = initOriginAndLocal(t)
+	w.dirS, _ = initOriginAndLocal(t)
+	for _, repo := range []struct {
+		dir     string
+		tickets []int
+	}{{w.dirR, []int{42, 43}}, {w.dirS, []int{7}}} {
+		planSha := gitTest(t, repo.dir, "rev-parse", "HEAD")
+		for _, n := range repo.tickets {
+			writeAuthorizedPlan(t, repo.dir, fmt.Sprintf("%d-x.md", n),
+				fmt.Sprintf("---\nticketId: %d\nstatus: planned\nplanCommitSha: %s\n---\nbody\n", n, planSha))
+		}
+	}
+	if o.planRefined {
+		writeCommittedConfig(t, originR, leanConfigJSON)
+	}
+
+	installFakeGHOnPath(t, fmt.Sprintf(`
+D=%q
+printf '%%s\n' "$*" >> "$D/calls.log"
+case "$1 $2" in
+  "issue list")
+    case "$*" in
+      *"--repo o/r "*)
+        if [ -f "$D/failn-r" ]; then
+          n=$(cat "$D/failn-r")
+          if [ "$n" -gt 0 ]; then echo $((n-1)) > "$D/failn-r"; echo "gh: simulated outage" >&2; exit 1; fi
+        fi
+        cat "$D/issues-r.json" ;;
+      *"--repo o/s "*) cat "$D/issues-s.json" ;;
+      *) exit 1 ;;
+    esac ;;
+  "api graphql")
+    case "$*" in
+      *"name=r"*) f="$D/gql-once-r" ;;
+      *"name=s"*) f="$D/gql-once-s" ;;
+      *) exit 1 ;;
+    esac
+    if [ -f "$f" ]; then cat "$f"; rm "$f"; else printf '%%s' '%s'; fi ;;
+  "api user")
+    if [ -f "$D/user-fail" ]; then echo "gh: simulated outage" >&2; exit 1; fi
+    printf 'octocat\n' ;;
+  "issue view") printf '{"comments":[]}' ;;
+  "api repos/o/r/issues/44/comments?per_page=100") printf '[]' ;;
+  "api repos/o/r/collaborators/octocat/permission") printf '{"permission":"admin"}' ;;
+  *) exit 1 ;;
+esac
+`, w.state, emptyOpenPRPageJSON))
+
+	w.cfgR = testConfig()
+	w.cfgR.Repos = []RepoConfig{{Repo: "o/r", Dir: w.dirR, Session: "test-session"}}
+	w.cfgR.PlanRefined = o.planRefined
+	w.counter = installPassCounter(t)
+	w.spawned = recordSpawns(t)
+	w.arrange(passIdle)
+	return w
+}
+
+// cfgBoth is the Config enrolling both repos.
+func (w *combinedWorld) cfgBoth() Config {
+	cfg := w.cfgR
+	cfg.Repos = append([]RepoConfig(nil), w.cfgR.Repos...)
+	cfg.Repos = append(cfg.Repos, RepoConfig{Repo: "o/s", Dir: w.dirS, Session: "test-session"})
+	return cfg
+}
+
+func (w *combinedWorld) writeState(name, content string) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.state, name), []byte(content), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// setIssues replaces repo's open-issue JSON.
+func (w *combinedWorld) setIssues(repo string, issues ...string) {
+	w.t.Helper()
+	w.writeState("issues-"+strings.TrimPrefix(repo, "o/")+".json", "["+strings.Join(issues, ",")+"]")
+}
+
+// arrange sets the issue world a pass of kind runs against.
+func (w *combinedWorld) arrange(kind passKind) {
+	w.t.Helper()
+	w42 := combinedIssue(42, "Planned", "Manual")
+	if kind == passChangedIssue {
+		w42 = combinedIssue(42, "Planned")
+	}
+	issues := []string{w42, combinedIssue(43, "Working")}
+	if w.cfgR.PlanRefined {
+		issues = append(issues, combinedIssue(44, "Refined"))
+	}
+	w.setIssues("o/r", issues...)
+	w.setIssues("o/s", combinedIssue(7, "Planned", "Manual"))
+}
+
+// ghCalls is every logged fake-gh call whose argv contains substr.
+func (w *combinedWorld) ghCalls(substr string) int {
+	w.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(w.state, "calls.log"))
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	n := 0
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// useSharing swaps newPassObsFn so the next passes run with the pass-scoped store
+// (true) or as the unshared baseline (false, a nil store).
+func useSharing(t *testing.T, shared bool) {
+	t.Helper()
+	prev := newPassObsFn
+	newPassObsFn = newPassObs
+	if !shared {
+		newPassObsFn = func() *passObs { return nil }
+	}
+	t.Cleanup(func() { newPassObsFn = prev })
+}
+
+// passOutcome is everything a pass decided and did that sharing must leave alone:
+// the decision tuples, the reconcile outcome and every gh mutation and spawn.
+type passOutcome struct {
+	Decisions    []string
+	Recoveries   []string
+	Failed       []string
+	Escalated    []string
+	Observations []string
+	Mutations    []string
+	Spawned      []string
+	Errors       []string
+}
+
+func ticketKeys(ts []Ticket) []string {
+	keys := make([]string, 0, len(ts))
+	for _, tk := range ts {
+		keys = append(keys, planKey(tk.Repo, tk.Number))
+	}
+	return keys
+}
+
+func outcomeOf(h passHalves, mut *fakeMutator, spawned []string) passOutcome {
+	var out passOutcome
+	for _, d := range h.Decisions {
+		out.Decisions = append(out.Decisions, fmt.Sprintf("%s#%d|%s|%s|spawned=%v", d.Ticket.Repo, d.Ticket.Number, d.Action, d.Reason, d.Spawned))
+	}
+	for _, r := range h.Result.Recoveries {
+		out.Recoveries = append(out.Recoveries, fmt.Sprintf("%s#%d|%s", r.Ticket.Repo, r.Ticket.Number, r.Kind))
+	}
+	out.Failed = ticketKeys(h.Result.Failed)
+	out.Escalated = ticketKeys(h.Result.Escalated)
+	for k := range h.Result.NextObservations {
+		out.Observations = append(out.Observations, k)
+	}
+	sort.Strings(out.Observations)
+	out.Mutations = append(out.Mutations, mut.callOrder...)
+	for _, e := range mut.labelEdits {
+		out.Mutations = append(out.Mutations, fmt.Sprintf("edit %s#%d +%v -%v", e.repo, e.number, e.add, e.remove))
+	}
+	out.Spawned = append(out.Spawned, spawned...)
+	for _, err := range []error{h.DispatchErr, h.ReconcileErr} {
+		if err != nil {
+			out.Errors = append(out.Errors, err.Error())
+		}
+	}
+	return out
+}
+
+// runPass runs one pass of kind over cfg and returns what it decided and the reads
+// it made. idle and changed-issue passes follow a priming pass over the idle world
+// that shares its reconcile store and stall tracker, so they are not a first pass;
+// a restart pass is a first pass with fresh ones.
+func (w *combinedWorld) runPass(cfg Config, kind passKind) (passOutcome, passTotals) {
+	w.t.Helper()
+	store := &memStore{}
+	stall := newStallTracker()
+	if kind == passRestart {
+		resetPendingLaunches()
+	} else {
+		w.arrange(passIdle)
+		runPassHalves(cfg, fakeController{}, &fakeMutator{}, io.Discard, store, stall)
+	}
+	w.arrange(kind)
+	w.counter.reset()
+	mut := &fakeMutator{}
+	before := len(*w.spawned)
+	h := runPassHalves(cfg, fakeController{}, mut, io.Discard, store, stall)
+	return outcomeOf(h, mut, (*w.spawned)[before:]), w.counter.totals()
+}
+
+// baselineCounts is the unshared read count of one runCombinedPass over the o/r
+// world (#43 Working with a live window, #42 held or dispatching), per pass kind.
+// watch/docs/dispatch-reconcile.md records the same table. The git row counts every
+// execGit/execGitSeparateRaw process of the local-main sync, the repo-autonomy
+// probe and the plan-staleness `rev-list`s, so a change to mainsync's call sequence
+// changes it.
+//
+// The three shapes read the same counts: a changed issue only adds a spawn and a
+// claim, which read nothing counted, and a restart only starts the reconcile store
+// and the stall tracker empty, which are not counted reads.
+var baselineCounts = map[passKind]passTotals{
+	passIdle:         recordedBaseline(),
+	passChangedIssue: recordedBaseline(),
+	passRestart:      recordedBaseline(),
+}
+
+// recordedBaseline is the measured unshared count of one pass over the o/r world:
+// each half makes its own issue list, open-PR page, plan scan, login and snapshot
+// read (2 of each) and reads the state file of both issues (4 stage reads). The 12
+// git processes are the dispatch half's local-main sync (7: symbolic-ref,
+// check-ref-format, fetch, for-each-ref, ls-remote and two is-ancestor), its
+// repo-autonomy probe (1 ls-tree) and one plan-staleness `rev-list` per plan per
+// half (2 plans x 2 halves = 4).
+func recordedBaseline() passTotals {
+	return passTotals{
+		passCallIssueList:  2,
+		passCallOpenPRPage: 2,
+		passCallStageRead:  4,
+		passCallPlanScan:   2,
+		passCallLogin:      2,
+		passCallSnapshot:   2,
+		passCallGit:        12,
+	}
+}
+
+// P12: the unshared pass makes exactly the baseline number of each counted read.
+func TestCombinedPassBaselineCounts(t *testing.T) {
+	for _, kind := range []passKind{passIdle, passChangedIssue, passRestart} {
+		t.Run(string(kind), func(t *testing.T) {
+			w := newCombinedWorld(t)
+			useSharing(t, false)
+
+			_, got := w.runPass(w.cfgR, kind)
+
+			if !reflect.DeepEqual(got, baselineCounts[kind]) {
+				t.Errorf("%s pass read counts = %v, want the recorded baseline %v", kind, got, baselineCounts[kind])
+			}
+		})
+	}
+}
+
+// sharedIdleCounts is the read count of one idle pass with the store on: the
+// reconcile half reuses the dispatch half's collection (issue list, open-PR page and
+// both state reads), plan scan (and so its two staleness `rev-list`s), snapshot and
+// login, so each is read once. The 10 git processes are the dispatch half's 8 (the
+// local-main sync and the repo-autonomy probe) plus its 2 staleness `rev-list`s.
+// watch/docs/dispatch-reconcile.md records the same table.
+var sharedIdleCounts = passTotals{
+	passCallIssueList:  1,
+	passCallOpenPRPage: 1,
+	passCallStageRead:  2,
+	passCallPlanScan:   1,
+	passCallLogin:      1,
+	passCallSnapshot:   1,
+	passCallGit:        10,
+}
+
+// P13: with the store on, an idle pass makes exactly the shared counts, which are
+// below the recorded baseline, because the reconcile half reuses what the dispatch
+// half read.
+func TestCombinedPassSharingReadsLessThanBaselineWhenIdle(t *testing.T) {
+	w := newCombinedWorld(t)
+	useSharing(t, true)
+
+	_, got := w.runPass(w.cfgR, passIdle)
+
+	if !reflect.DeepEqual(got, sharedIdleCounts) {
+		t.Errorf("shared idle pass read counts = %v, want %v", got, sharedIdleCounts)
+	}
+	if want := baselineCounts[passIdle].sum(); got.sum() >= want {
+		t.Errorf("shared idle pass made %d counted reads (%v), want fewer than the baseline %d (%v)", got.sum(), got, want, baselineCounts[passIdle])
+	}
+}
+
+// P15: for the idle, changed-issue and restart passes the decisions, the reconcile
+// outcome and every mutation and spawn are the same with sharing on as off.
+func TestCombinedPassSharingLeavesOutcomesUnchanged(t *testing.T) {
+	for _, kind := range []passKind{passIdle, passChangedIssue, passRestart} {
+		t.Run(string(kind), func(t *testing.T) {
+			outcomes := map[bool]passOutcome{}
+			for _, shared := range []bool{false, true} {
+				t.Run(fmt.Sprintf("shared=%v", shared), func(t *testing.T) {
+					w := newCombinedWorld(t)
+					useSharing(t, shared)
+					outcomes[shared], _ = w.runPass(w.cfgR, kind)
+				})
+			}
+			if !reflect.DeepEqual(outcomes[true], outcomes[false]) {
+				t.Errorf("%s pass outcome with sharing = %+v, want the unshared %+v", kind, outcomes[true], outcomes[false])
+			}
+			if kind == passChangedIssue && !reflect.DeepEqual(outcomes[false].Spawned, []string{"42"}) {
+				t.Errorf("changed-issue pass spawned %v, want #42 dispatched", outcomes[false].Spawned)
+			}
+		})
 	}
 }

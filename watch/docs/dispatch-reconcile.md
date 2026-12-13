@@ -1218,6 +1218,157 @@ never calls it**: it does no re-read and prints `Decide`'s decisions. The read i
 cached or shared with another observation of the same pass (the combined-pass sharing of
 #1784 excludes it).
 
+## Combined-pass read sharing (#1784)
+
+One `runCombinedPass` runs the dispatch half (`runOnce`) and then the reconcile half
+(`runReconcileOnce`), and the two read much of the same world: the same issue lists, open-PR
+inventories, state files, `.plans` scans, gh login and daemon snapshot. A pass-scoped store
+(`passobs.go`) lets the reconcile half reuse the reads the dispatch half proved complete. It
+shares nothing across passes, adds no setting and caches nothing: `RunOnce`, `RunReconcileOnce`
+and `RunLoop` pass a nil store and read exactly as before.
+
+**What is counted.** Each read reports its kind through the `countPassCallFn` seam (a no-op in
+production and in `TestMain`; a test installs a recorder with `t.Cleanup`). The kinds are a
+closed set (`passCall`): `gh issue list` (`issue-list`), one open-PR inventory GraphQL page
+(`open-pr-page`), one `probeStageState` state-file read (`stage-read`), one `ReadPlans` scan
+(`plan-scan`), one `currentGitHubLogin` call (`login`), one `ReadSnapshot` read (`snapshot`) and
+one git subprocess (`git`): every process started through `execGit`/`execGitSeparateRaw`
+(`mainsync.go`, which also serves `autonomy.go` and `readiness_policy.go`) plus each plan-staleness
+`rev-list` that `ReadPlans` starts for a valid plan commit sha. `run.Run` internals and the CLI-only
+`ResolveSensitiveExemptions` are not counted. `newPassObsFn` returning nil is the unshared
+baseline: every read in both halves happens as it did before #1784.
+
+**Counts for one pass.** The fixture is one repo (`o/r`) with two open issues and two plans: #42
+(`Planned`, `Manual`, so held by default) and #43 (`Working`, a live `43-implement` window in the
+served snapshot). The idle pass follows a priming pass over the same world; the changed-issue
+pass is the pass after #42 lost `Manual`, so it dispatches; the restart pass is the first pass of a
+fresh process (empty reconcile store, empty stall tracker, no pending launches).
+
+| Read | Idle, unshared | Changed issue, unshared | Restart, unshared | Idle, shared |
+|---|---|---|---|---|
+| `issue-list` | 2 | 2 | 2 | 1 |
+| `open-pr-page` | 2 | 2 | 2 | 1 |
+| `stage-read` | 4 | 4 | 4 | 2 |
+| `plan-scan` | 2 | 2 | 2 | 1 |
+| `login` | 2 | 2 | 2 | 1 |
+| `snapshot` | 2 | 2 | 2 | 1 |
+| `git` | 12 | 12 | 12 | 10 |
+| Total | 26 | 26 | 26 | 17 |
+
+The three unshared shapes read the same counts: a spawn and a claim read nothing counted, and a
+restart only starts the reconcile store and the stall tracker empty. Unshared, each half makes its
+own issue list, open-PR page, plan scan, login and snapshot read, and reads both issues' state
+files. The 12 git processes are the dispatch half's local-main sync (7: `symbolic-ref`,
+`check-ref-format`, `fetch`, `for-each-ref`, `ls-remote` and two `is-ancestor`), its repo-autonomy
+probe (1 `ls-tree`) and one plan-staleness `rev-list` per plan per half (2 plans x 2 halves = 4).
+Shared, the reconcile half reuses the collection, the plan scan, the snapshot and the login, so
+git drops by the two `rev-list` calls of its plan scan. The exact git count depends on
+`mainsync.go`'s call sequence: a change to the sync must update this table and
+`baselineCounts`/`sharedIdleCounts` in `combined_test.go`. A pass that dispatches (the
+changed-issue shape) drops its repo (below), so its reconcile half re-reads that repo and only the
+login stays shared.
+
+**The sharing contract.** Four kinds of read are shared, and the dispatch half only records them
+while the reconcile half only reads them, so the dispatch half's inputs, and with them its eligible
+and held sets, are exactly an unshared pass's:
+
+1. Each repo's collection, kept as one unit (`repoFetch`): the `gh issue list` result, the open-PR
+   inventory and the per-issue `probeStageState` reads. Building tickets from it adds only what the
+   halves do not share, the main-sync gate and the dependency gate, which the reconcile half never
+   reads (it passes no sync status and does not resolve dependencies).
+2. Each repo's `ReadPlans` scan.
+3. A non-nil daemon snapshot together with its `snapshotReadAt`, so the finished-worker release
+   (#1637) keeps judging a ledger entry against the time the snapshot was actually taken. The earlier
+   stamp can only keep more entries.
+4. A successful `currentGitHubLogin`.
+
+The store is keyed by repo. One pass runs both halves over one `Config`, so the dir and the ref are
+pass invariants for a single `RepoConfig` per repo. A repo configured twice (`LoadConfig` accepts
+it, with different dirs) is dropped, never shared: a second record for a repo already held in the
+store drops it, so each row's reconcile read is its own. The plans context is enforced by recording
+a scan only when `ref == "HEAD"`, the pass's post-sync revision: no extra `git rev-parse` runs,
+because `syncMains` is the pass's only HEAD writer and runs before every dispatch-half read. A plan
+scan read against a fetched ref instead of `HEAD` (the sync left a `FreshRef`) is never recorded,
+since the reconcile half scans `HEAD`. The store lives for one `runPassHalves` call, holds no
+settings, does no file I/O and is never persisted: the next pass builds a new one.
+
+**When a read is recorded.** A collection only when the issue list decoded, the open-PR probe is
+`OpenPRProbeComplete` and no issue read as `StageProbeError`. A plan scan only when it ran against
+`HEAD`, returned no error, has a `PlanInventoryVerified` inventory and no probe is
+`PlanProbeStalenessError`, `PlanProbeReadError` or `PlanProbeParseError` (a file that could not be
+read or parsed may be a transient failure; `PlanProbeAmbiguous`, `PlanProbeIDMismatch` and
+`PlanProbePathAnomaly` describe the directory layout and stay shareable). A nil snapshot and an empty login are never recorded. A failed, partial
+or uncertain read of a shared kind drops its repo instead (below), so it is never served.
+
+**When a repo is dropped.** A drop tombstones the repo: whatever the store holds for it is
+discarded, every later record for it is refused, and the global snapshot is discarded with it
+(the snapshot describes the world a mutation may have changed). The reconcile half then makes
+those reads itself. A successful login is never dropped, because no ticket mutation changes the gh
+identity. A repo drops on:
+
+- any `TicketMutator` call naming it from the dispatch half (`EditLabels`, `Comment`,
+  `EnsureLabels`), through the `dropMutator` wrapper `runPassHalves` puts around the dispatch
+  half's mutator; the reconcile half keeps the caller's mutator;
+- any decision of that repo that dispatches, applied right before `recheckBeforeLaunch`
+  (`applyDispatch`): that covers a launch the pre-launch re-read skips, admission, the resume or
+  working claim, `clearLaunchFn` and a spawn, including one that fails before a window exists
+  (no claim, still dropped);
+- a failed, partial or uncertain read of a shared kind in that repo (the record rules above).
+
+A future mutation site that bypasses both the mutator and the spawn path would not drop; the
+drop-rule tests pin today's triggers.
+
+**Never served from the store.** The pre-launch re-read (`prelaunch.go`), the per-pass
+`reloadConfig`/`LoadConfig` enrollment read and the planning-trust permission reads
+(`permission.go`, `planningtrust.go`). An edit to the config between two passes takes effect on the
+second.
+
+**Reads left duplicated, and why.**
+
+- *Reads after a drop.* A mutated or launched repo's earlier read may no longer describe it, so
+  the reconcile half reads it again.
+- *Failed, partial, staleness-error or plan-file read or parse failures.* An incomplete open-PR
+  inventory, an unreadable state file, a failed issue list, an unverified `.plans` inventory, a
+  `PlanProbeStalenessError`, `PlanProbeReadError` or `PlanProbeParseError`, or a repo configured
+  twice is never trusted (`watch/docs/error-handling.md`, default-deny), so the reconcile half makes its own
+  read and judges it itself.
+- *The pre-launch issue re-read.* Its purpose is to see what changed after `Decide`; a shared copy
+  would defeat it.
+- *The ledger and tmux inventory reads* (`reconcileCapacity`, `settleOwnReservations`, the
+  admission inventory). They are scoped to the ledger lock and the moment of a ledger write, and
+  other launchers change the ledger between the halves.
+- *The reconciler's two `store.Load` reads* (#883). The pre-collection hold probe and
+  `applyReconcile`'s authoritative load deliberately do not share a result, so the probe can never
+  diverge from the abort contract.
+- *`countAttempts`.* Only the reconcile half makes it, per `Working` ticket and under the active
+  login, so there is nothing to share.
+
+**Logs, not outcomes.** With sharing on, the reconcile half no longer repeats the `dispatch: plan
+file ...` anomaly lines from its own second scan. Decisions, the reconcile `Recoveries`, `Failed`,
+`Escalated` and `NextObservations`, and every mutator call are unchanged.
+
+**Tests.** `combined_test.go` drives `runPassHalves` over real git checkouts, a fake `gh` and a
+served snapshot:
+
+- `TestCombinedPassBaselineCounts`: the unshared per-kind counts above for the idle,
+  changed-issue and restart passes.
+- `TestCombinedPassSharingReadsLessThanBaselineWhenIdle`: the shared idle counts, with a total below
+  the baseline.
+- `TestCombinedPassSharingLeavesOutcomesUnchanged`: decisions, reconcile outcome, mutations and
+  spawns equal with sharing on and off, for all three shapes.
+
+`passobs_test.go` pins the rules: `TestPassObsDropsRepoOnDispatchHalfActivity` (a spawn, a failed
+spawn, a pre-launch skip, a failed issue list and a partial `.plans` read each make the reconcile
+half re-read that repo while a second repo stays shared) and `TestPassObsMutatorCallDropsOnlyItsRepo`
+(each mutator call), `TestPassObsIncompleteOpenPRInventoryIsNotShared`,
+`TestPassObsUncertainReadsAreNotShared` (a `StageProbeError` and a `PlanProbeStalenessError`),
+`TestPassObsPlanFileReadAndParseFailuresAreNotShared` (an unreadable and an unterminated plan
+file), `TestPassObsUnreadableSnapshotOrLoginIsNotShared` (a failed snapshot or login read),
+`TestPassObsNeverRecordsPlanScanOfAnotherRef` (a scan against a ref other than `HEAD`),
+`TestPassObsNeverSharesARepoConfiguredTwice` (the same repo enrolled with two dirs),
+`TestPassObsLivesForOnePassOnly` and, for the excluded reads, `TestPassObsNeverServesThePrelaunchReread`,
+`TestPassObsNeverSharesPlanningTrustPermissionReads` and `TestPassObsNeverServesTheConfigRead`.
+
 ## Escalation recovery across restarts (#1464)
 
 The planner-escalation resume (#827/#849/#882) keeps no in-memory state, so it survives

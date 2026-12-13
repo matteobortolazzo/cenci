@@ -369,7 +369,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -400,7 +400,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -441,7 +441,7 @@ case "$1 $2" in
 esac
 `)
 
-	_, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	_, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err == nil {
 		t.Fatal("expected an error when gh does not know the blockedBy field")
 	}

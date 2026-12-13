@@ -278,6 +278,12 @@ type dispatchDeps struct {
 	// combined loop's stall tracker. Only runCombinedPass asks for one; RunOnce
 	// leaves it nil, so a one-shot pass and a dry run never feed a tracker.
 	SessionReport *sessionReport
+
+	// Obs (#1784) is the pass-scoped observation store of a combined pass, nil for
+	// an unshared pass. applyDispatch only drops from it: every repo with a
+	// dispatching decision is dropped before the pre-launch re-read, so the
+	// reconcile half re-reads what a launch is about to change.
+	Obs *passObs
 }
 
 // RunOnce gathers inputs (tickets, plans, snapshot, clock), runs the pure
@@ -289,13 +295,16 @@ type dispatchDeps struct {
 // logging is unchanged, this only additionally surfaces the error to the caller
 // instead of swallowing it.
 func RunOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, out io.Writer) ([]Decision, error) {
-	return runOnce(cfg, ctrl, mut, dryRun, out, nil)
+	return runOnce(cfg, ctrl, mut, dryRun, out, nil, nil)
 }
 
 // runOnce is RunOnce with the session report (#1710): a non-nil report is filled
 // with each probed repo's session outcome by a real pass, which is how the
-// daemon's combined loop learns the pass's verdicts without a second probe.
-func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, out io.Writer, report *sessionReport) ([]Decision, error) {
+// daemon's combined loop learns the pass's verdicts without a second probe. A
+// non-nil obs (#1784) is the combined pass's observation store: this half records
+// into it what the reconcile half may reuse, and never reads from it, so every
+// dispatch input is what an unshared pass reads.
+func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, out io.Writer, report *sessionReport, obs *passObs) ([]Decision, error) {
 	if out == nil {
 		out = os.Stdout
 	}
@@ -332,7 +341,7 @@ func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 	// replacement for it.
 	narrowAutonomiesAttended(autonomies, cfg, out)
 
-	tickets, err := CollectTickets(cfg.Repos, syncStatuses(syncs), true, out)
+	tickets, err := collectTickets(cfg.Repos, syncStatuses(syncs), true, out, recordingFetch(obs))
 	if err != nil {
 		logf(out, "dispatch: collecting tickets: %v\n", err)
 	}
@@ -348,9 +357,10 @@ func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 			logf(out, "dispatch: detecting current GitHub user: %v\n", err)
 			return nil, fmt.Errorf("detecting current GitHub user: %w", err)
 		}
+		obs.recordLogin(currentUser)
 	}
 
-	plans, planProbes, planInventories, err := readPlansForRepos(cfg.Repos, syncs, out)
+	plans, planProbes, planInventories, err := readPlansForRepos(cfg.Repos, syncs, out, obs)
 	if err != nil && collectErr == nil {
 		collectErr = err
 	}
@@ -360,6 +370,7 @@ func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 	// snapshot may not describe yet is never judged finished by it.
 	snapshotReadAt := capacityClock()
 	snap, _ := ReadSnapshot(watch.DefaultSocketPath()) // nil on error ⇒ Decide skips safely
+	obs.recordSnapshot(snap, snapshotReadAt)
 
 	// Orphaned container sessions (#1218) count against the concurrency cap
 	// alongside the daemon's Running count, probed at most once per pass and
@@ -442,6 +453,7 @@ func runOnce(cfg Config, ctrl run.Controller, mut TicketMutator, dryRun bool, ou
 		OOMBackoffSince:           oomBackoffSince,
 		PlanningTrust:             planningTrust,
 		SessionReport:             report,
+		Obs:                       obs,
 	}, ctrl, mut, dryRun, out)
 
 	// #927, #1464: the per-repo session sentinel(s) must outrank a same-pass
@@ -512,7 +524,13 @@ func narrowAutonomiesAttended(autonomies map[string]RepoAutonomy, cfg Config, ou
 // indistinguishable from verified absence), a failed read now records its
 // PlanInventoryUnreadable/PlanInventoryPartial classification here so the
 // repo-wide hold (Q5) actually reaches Decide via Inputs.PlanInventories.
-func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out io.Writer) ([]Plan, map[string]PlanProbe, map[string]PlanInventory, error) {
+//
+// A non-nil obs (#1784) is offered each repo's scan for the reconcile half to reuse,
+// but only a scan read against local HEAD: the reconcile half scans against HEAD, so
+// a scan scoped to a fetched ref (the dry-run fast-forward-pending case) is a
+// different context and is not offered. obs keeps a scan only when it is complete
+// and certain, and drops the repo otherwise.
+func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out io.Writer, obs *passObs) ([]Plan, map[string]PlanProbe, map[string]PlanInventory, error) {
 	var plans []Plan
 	planProbes := map[string]PlanProbe{}
 	planInventories := map[string]PlanInventory{}
@@ -541,6 +559,9 @@ func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out 
 			}
 		}
 		scan, err := ReadPlans(rc.Repo, rc.Dir, commitsBehind, out)
+		if ref == "HEAD" {
+			obs.recordPlans(rc.Repo, scan, err)
+		}
 		planInventories[rc.Repo] = scan.Inventory
 		if err != nil {
 			logf(out, "dispatch: reading plans in %s: %v\n", rc.Dir, err)
@@ -710,6 +731,17 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		// a label added, an assignee changed, a closed issue or an edited plan since
 		// Decide read them rewrites the decision to a skip BEFORE it reserves a slot.
 		// A dry run never gets here, so it does no re-read.
+		//
+		// Every repo with a dispatching decision also drops its pass observations here
+		// (#1784): a decision that reaches the re-read goes on to admission, a claim, a
+		// label edit and a spawn, all of which change what the reconcile half would read,
+		// so it re-reads that repo itself. Dropping before the re-read, not at each later
+		// step, also covers a launch the re-read skips or a spawn that fails early.
+		for _, d := range decisions {
+			if d.Action == ActionDispatch {
+				deps.Obs.drop(d.Ticket.Repo)
+			}
+		}
 		recheckBeforeLaunch(cfg, decisions, eligibility, deps.CurrentUser, dirByRepo, out)
 		adm = newAdmitter(cfg, deps, modes, sockets, dirByRepo, out)
 		// First, retry the settle of any reservation an earlier pass of this process

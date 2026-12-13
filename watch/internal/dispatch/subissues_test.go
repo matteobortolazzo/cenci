@@ -241,7 +241,7 @@ func TestCollectRepoTickets_SubIssuesSummaryShapes(t *testing.T) {
 	}
 	callLog := installMilestoneFakeGH(t, "["+strings.Join(issues, ",")+"]")
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned %v; a malformed subIssuesSummary must never fail the repo's collection", err)
 	}
@@ -293,7 +293,7 @@ func TestCollectRepoTickets_SubIssuesSummaryShapes(t *testing.T) {
 // and costs no call, so it is stamped on every collection.
 func TestCollectRepoTickets_SubIssuesAreCollectedWithoutResolveDeps(t *testing.T) {
 	installMilestoneFakeGH(t, `[{"number":5,"title":"T","body":"","subIssuesSummary":{"completed":0,"percentCompleted":0,"total":2}}]`)
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, false, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, false, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestCollectRepoTickets_SubIssuesAreCollectedWithoutResolveDeps(t *testing.T
 func TestCollectRepoTickets_SubIssuesAllClosedParentIsHeldByDecide(t *testing.T) {
 	installMilestoneFakeGH(t, `[{"number":42,"title":"T","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}],"milestone":null,"subIssuesSummary":{"completed":2,"percentCompleted":100,"total":2}},`+
 		`{"number":43,"title":"T","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}],"milestone":null,"subIssuesSummary":{"completed":0,"percentCompleted":0,"total":0}}]`)
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -330,7 +330,7 @@ func TestCollectRepoTickets_SubIssuesAllClosedParentIsHeldByDecide(t *testing.T)
 // without the sub-issue summary and is skipped as a parent with it.
 func TestCollectRepoTickets_CollectedParentIsSkippedByDecide(t *testing.T) {
 	installMilestoneFakeGH(t, `[{"number":42,"title":"T","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}],"milestone":null,"subIssuesSummary":{"completed":1,"percentCompleted":50,"total":2}}]`)
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -350,7 +350,7 @@ case "$1 $2" in
   *) exit 1 ;;
 esac
 `)
-	_, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	_, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err == nil {
 		t.Fatal("expected an error when gh does not know the sub-issues field")
 	}

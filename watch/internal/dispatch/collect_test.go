@@ -112,7 +112,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestCollectRepoTickets_AuthorFromIssueList(t *testing.T) {
 		`{"number":4,"title":"D","labels":[],"assignees":[],"author":null}`+
 		`]`)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -227,7 +227,7 @@ func TestCollectRepoTickets_MilestoneShapes(t *testing.T) {
 	}
 	callLog := installMilestoneFakeGH(t, "["+strings.Join(issues, ",")+"]")
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned %v; a malformed milestone must never fail the repo's collection", err)
 	}
@@ -331,7 +331,7 @@ func TestCollectRepoTickets_FilterExcludedIssueStillBlocksIncludedDependents(t *
 		issue(12, 3, "", nativeBlocker),
 	}, ",")+"]")
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -366,7 +366,7 @@ func TestCollectRepoTickets_MilestoneFilterKeysOnNumberNotMilestoneTitle(t *test
 	decide := func(t *testing.T, milestoneTitle string, filterMilestones []int) [2]string {
 		t.Helper()
 		installMilestoneFakeGH(t, fmt.Sprintf(`[{"number":10,"title":"T10","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}],"milestone":{"number":3,"title":%q}}]`, milestoneTitle))
-		tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+		tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 		if err != nil {
 			t.Fatalf("collectRepoTickets: %v", err)
 		}
@@ -423,7 +423,7 @@ esac
 `)
 
 	var buf strings.Builder
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, &buf)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, &buf, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v (Q1: an incomplete/unreadable open-PR probe must gate, never fail the whole collection)", err)
 	}
@@ -460,7 +460,7 @@ case "$1 $2" in
 esac
 `)
 
-	_, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	_, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -1369,7 +1369,7 @@ func TestCollectRepoTickets_FillsLaunchFromStateFile(t *testing.T) {
 	dir := t.TempDir()
 	writeStateFile(t, dir, 10, `{"schemaVersion":2,"id":"10","stage":"plan_approved","session":{"launchId":"`+testLaunchID+`","container":"`+testLaunchContainer+`","runtime":"`+testLaunchRuntime+`"}}`)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r", Dir: dir}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r", Dir: dir}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -1497,7 +1497,7 @@ func TestCollectRepoTickets_FillsBranchFromStateFile(t *testing.T) {
 	dir := t.TempDir()
 	writeStateFile(t, dir, 10, `{"schemaVersion":2,"id":"10","stage":"prepared","branch":"feature/ten"}`)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r", Dir: dir}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r", Dir: dir}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -1542,7 +1542,7 @@ func TestCollectRepoTickets_FillsAuthorizationFromStateFile(t *testing.T) {
 	dir := t.TempDir()
 	writeStateFile(t, dir, 10, `{"schemaVersion":2,"id":"10","stage":"waiting_for_plan_approval","authorization":{"kind":"held","planSha256":"`+testPlanSha+`","recordedAt":"2026-11-08T12:00:00Z"}}`)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r", Dir: dir}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r", Dir: dir}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
@@ -1573,7 +1573,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -1611,7 +1611,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -1638,7 +1638,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -1675,7 +1675,7 @@ case "$1 $2" in
 esac
 `, emptyOpenPRPageJSON, marker))
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, false, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, false, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -1735,7 +1735,7 @@ func TestCollectTickets_FixtureOmittingBody_LeavesDependencyFieldsNil(t *testing
 func TestCollectRepoTickets_HealthyOpenPRProbe_StampsCompleteExplicitly(t *testing.T) {
 	installFakeGHOnPath(t, twoIssuesFakeGHScript)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v", err)
 	}
@@ -1766,7 +1766,7 @@ case "$1 $2" in
 esac
 `)
 
-	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard, fetchRepo)
 	if err != nil {
 		t.Fatalf("collectRepoTickets returned unexpected error: %v (Q1: must gate, never fail collection)", err)
 	}

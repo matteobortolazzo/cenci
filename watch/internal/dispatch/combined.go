@@ -168,13 +168,9 @@ func runCombinedPass(ctx context.Context, cfg Config, ctrl run.Controller, mut T
 	state.Stalled = stall.records()
 	publish(ctx, attention, state, withStallWindows(*windows, stall), *headroom)
 
-	var report *sessionReport
-	if stall != nil {
-		report = &sessionReport{}
-	}
-	decisions, dispatchErr := runOnce(cfg, ctrl, mut, false, out, report)
-	stall.observe(cfg, report, out)
-	result, reconcileErr := RunReconcileOnce(cfg, mut, false, out, store)
+	halves := runPassHalves(cfg, ctrl, mut, out, store, stall)
+	decisions, dispatchErr := halves.Decisions, halves.DispatchErr
+	result, reconcileErr := halves.Result, halves.ReconcileErr
 
 	state.PassRunning = false
 	state.LastRunAt = time.Now().UTC().Format(time.RFC3339)
@@ -199,6 +195,34 @@ func runCombinedPass(ctx context.Context, cfg Config, ctrl run.Controller, mut T
 	*headroom = computeHeadroom(cfg)
 	state.Stalled = stall.records()
 	publish(ctx, attention, state, withStallWindows(*windows, stall), *headroom)
+}
+
+// passHalves is what the two halves of one combined pass produced: the dispatch
+// half's decisions and error and the reconcile half's result and error.
+type passHalves struct {
+	Decisions    []Decision
+	DispatchErr  error
+	Result       ReconcileResult
+	ReconcileErr error
+}
+
+// runPassHalves runs the dispatch half and then the reconcile half of one combined
+// pass (#1784) and returns both halves' outcomes unpublished, so the parity tests
+// can compare a shared pass with an unshared one without reading log lines.
+// stall is the loop's absence tracker, nil when the caller keeps none; only a pass
+// given one asks dispatch for its session report. The pass-scoped observation
+// store is built here, once per call, through newPassObsFn: a pass never inherits
+// one from the pass before it.
+func runPassHalves(cfg Config, ctrl run.Controller, mut TicketMutator, out io.Writer, store ReconcileStore, stall *stallTracker) passHalves {
+	obs := newPassObsFn()
+	var report *sessionReport
+	if stall != nil {
+		report = &sessionReport{}
+	}
+	decisions, dispatchErr := runOnce(cfg, ctrl, withPassObs(mut, obs), false, out, report, obs)
+	stall.observe(cfg, report, out)
+	result, reconcileErr := runReconcileOnce(cfg, mut, false, out, store, obs)
+	return passHalves{Decisions: decisions, DispatchErr: dispatchErr, Result: result, ReconcileErr: reconcileErr}
 }
 
 // withStallWindows is the attention list to publish: the reconcile badges plus

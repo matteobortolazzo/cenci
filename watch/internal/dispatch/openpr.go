@@ -168,6 +168,7 @@ func openPRInventory(repo string, out io.Writer) (map[int]bool, OpenPRProbe) {
 		}
 
 		pageCtx, pageCancel := context.WithTimeout(probeCtx, ghTimeout)
+		countPassCallFn(passCallOpenPRPage, repo)
 		stdout, stderr, err := execGhBoundedCtx(pageCtx, maxOpenPRStdoutBytes, args...)
 		pageCancel()
 		if err != nil {
