@@ -22,14 +22,19 @@ type coreRun struct {
 	code           int
 }
 
-// #1669: the real herdr-core is asked for the same --name twice, with the exact
-// argv a Remote Control launch builds. Core documents --name as "unique among live
-// terminals"; this records what the pinned binary does, and what herdr.Probe
-// reports for a live, a missing and a finished terminal.
-//
-// CI supplies the pinned Core executable (the Herdr step of watch-ci.yml). Without
-// CENCI_TEST_HERDR_CORE the test skips, exactly like TestHerdrContainer.
-func TestHerdrCoreDuplicateRefineName(t *testing.T) {
+// isolatedCore is the pinned herdr-core running in its own throwaway home, reached
+// through the process environment (herdr.Probe and herdr.SpaceOf resolve
+// "herdr-core" on PATH), which is why a test that uses one never runs in parallel.
+type isolatedCore struct {
+	t        *testing.T
+	dir, bin string
+}
+
+// startIsolatedCore starts the Core named by CENCI_TEST_HERDR_CORE, or skips. CI
+// supplies the pinned Core executable (the Herdr step of watch-ci.yml), exactly
+// like TestHerdrContainer.
+func startIsolatedCore(t *testing.T) *isolatedCore {
+	t.Helper()
 	core := os.Getenv("CENCI_TEST_HERDR_CORE")
 	if core == "" {
 		t.Skip("set CENCI_TEST_HERDR_CORE to run the Herdr Core integration")
@@ -48,9 +53,6 @@ func TestHerdrCoreDuplicateRefineName(t *testing.T) {
 			t.Error(err)
 		}
 	})
-	// herdr.Probe resolves "herdr-core" on PATH and inherits this process's
-	// environment, so the isolated Core is reached through the process environment.
-	// That is why this test never runs in parallel.
 	bin := filepath.Join(dir, "bin")
 	if err := os.Mkdir(bin, 0o700); err != nil {
 		t.Fatal(err)
@@ -67,41 +69,54 @@ func TestHerdrCoreDuplicateRefineName(t *testing.T) {
 	} {
 		t.Setenv(k, v)
 	}
-	run := func(args ...string) coreRun {
-		t.Helper()
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, filepath.Join(bin, "herdr-core"), args...)
-		var stdout, stderr bytes.Buffer
-		cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = dir, &stdout, &stderr, time.Second
-		var res coreRun
-		var exitErr *exec.ExitError
-		switch err := cmd.Run(); {
-		case err == nil:
-		case errors.As(err, &exitErr):
-			res.code = exitErr.ExitCode()
-		default:
-			t.Fatalf("herdr-core %s: %v", args[0], err)
-		}
-		res.stdout, res.stderr = strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())
-		return res
+	c := &isolatedCore{t: t, dir: dir, bin: bin}
+	t.Logf("herdr-core --version: %s", c.mustRun("--version"))
+	c.mustRun("server", "start")
+	t.Cleanup(func() { c.run("server", "stop") })
+	return c
+}
+
+func (c *isolatedCore) run(args ...string) coreRun {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, filepath.Join(c.bin, "herdr-core"), args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = c.dir, &stdout, &stderr, time.Second
+	var res coreRun
+	var exitErr *exec.ExitError
+	switch err := cmd.Run(); {
+	case err == nil:
+	case errors.As(err, &exitErr):
+		res.code = exitErr.ExitCode()
+	default:
+		c.t.Fatalf("herdr-core %s: %v", args[0], err)
 	}
-	mustRun := func(args ...string) string {
-		t.Helper()
-		res := run(args...)
-		if res.code != 0 {
-			t.Fatalf("herdr-core %s = exit %d, stderr %q", args[0], res.code, res.stderr)
-		}
-		return res.stdout
+	res.stdout, res.stderr = strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())
+	return res
+}
+
+func (c *isolatedCore) mustRun(args ...string) string {
+	c.t.Helper()
+	res := c.run(args...)
+	if res.code != 0 {
+		c.t.Fatalf("herdr-core %s = exit %d, stderr %q", args[0], res.code, res.stderr)
 	}
-	t.Logf("herdr-core --version: %s", mustRun("--version"))
-	mustRun("server", "start")
-	t.Cleanup(func() { run("server", "stop") })
+	return res.stdout
+}
+
+// #1669: the real herdr-core is asked for the same --name twice, with the exact
+// argv a Remote Control launch builds. Core documents --name as "unique among live
+// terminals"; this records what the pinned binary does, and what herdr.Probe
+// reports for a live, a missing and a finished terminal.
+func TestHerdrCoreDuplicateRefineName(t *testing.T) {
+	c := startIsolatedCore(t)
+	dir, run, mustRun := c.dir, c.run, c.mustRun
 
 	const name = "42-refine"
 	launch := func(launchID string) coreRun {
 		t.Helper()
-		return run(herdrArgs(dir, name, "", "", launchID, []string{"sleep", "600"})...)
+		return run(herdrArgs(dir, name, "", "", launchID, "", []string{"sleep", "600"})...)
 	}
 
 	first := launch("0123456789abcdef0123456789abcdef")
@@ -162,5 +177,74 @@ func TestHerdrCoreDuplicateRefineName(t *testing.T) {
 	third := launch("00112233445566778899aabbccddeeff")
 	if third.code != 0 {
 		t.Errorf("third run = exit %d, stderr %q; want exit 0 once the first terminal is no longer live", third.code, third.stderr)
+	}
+}
+
+// #1778: against the real pinned herdr-core, a terminal started with the exact
+// argv a launch from an app terminal builds (--label herdr.space=<id>) is read back
+// by the lookup `cenci run` makes, and the resolved launch carries that id. This
+// also records the `get --json` shape the lookup parses: `labels` is an object of
+// string values.
+func TestHerdrCoreSpaceLabel(t *testing.T) {
+	c := startIsolatedCore(t)
+	const space = "s3"
+
+	// The terminal an app would own: labelled with its space and tab.
+	app := c.mustRun("--json", "run", "--bg", "--no-parent", "--cwd", c.dir,
+		"--label", "herdr.space="+space, "--label", "herdr.tab=tab4", "--", "sleep", "600")
+	var appReceipt struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal([]byte(app), &appReceipt); err != nil || !herdrLocalAddress.MatchString(appReceipt.Address) {
+		t.Fatalf("app terminal receipt = %q, want a JSON object with a terminal address", app)
+	}
+	got := c.mustRun("get", appReceipt.Address, "--json")
+	t.Logf("get %s --json = %s", appReceipt.Address, got)
+	var record struct {
+		Labels map[string]string `json:"labels"`
+	}
+	if err := json.Unmarshal([]byte(got), &record); err != nil || record.Labels["herdr.space"] != space {
+		t.Fatalf("get reply labels = %v (err %v), want the object form carrying herdr.space=%s", record.Labels, err, space)
+	}
+
+	if id, ok := herdr.SpaceOf(context.Background(), appReceipt.Address); !ok || id != space {
+		t.Fatalf("SpaceOf(%s) = (%q, %v), want (%q, true)", appReceipt.Address, id, ok, space)
+	}
+
+	// A terminal without the label has no space.
+	plain := c.mustRun("--json", "run", "--bg", "--no-parent", "--cwd", c.dir, "--label", "cenci=7-refine", "--", "sleep", "600")
+	var plainReceipt struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal([]byte(plain), &plainReceipt); err != nil {
+		t.Fatalf("plain terminal receipt = %q: %v", plain, err)
+	}
+	if id, ok := herdr.SpaceOf(context.Background(), plainReceipt.Address); ok {
+		t.Errorf("SpaceOf(%s) = (%q, true) for a terminal without the label, want no space", plainReceipt.Address, id)
+	}
+
+	// `cenci run --dry-run` from the app terminal resolves an argv carrying the id.
+	t.Setenv("HC_TERMINAL_ID", appReceipt.Address)
+	var out bytes.Buffer
+	opts := noConfigOpts(t)
+	opts.Workflow, opts.Ticket, opts.Backend, opts.Dir, opts.DryRun, opts.Out = "refine", "42", "herdr", c.dir, true, &out
+	if err := Run(opts, &mockCtrl{session: "work"}); err != nil {
+		t.Fatalf("dry run: %v", err)
+	}
+	if want := "--label cenci=42-refine --label herdr.space=" + space + " --"; !strings.Contains(out.String(), want) {
+		t.Errorf("dry run = %q, want it to contain %q", out.String(), want)
+	}
+
+	// The real launch argv, label included, is accepted by Core and the new terminal
+	// carries both labels.
+	launched := c.mustRun(herdrArgs(c.dir, "42-refine", "", "", "", space, []string{"sleep", "600"})...)
+	var launchedReceipt struct {
+		Address string `json:"address"`
+	}
+	if err := json.Unmarshal([]byte(launched), &launchedReceipt); err != nil || !herdrLocalAddress.MatchString(launchedReceipt.Address) {
+		t.Fatalf("launch receipt = %q, want a JSON object with a terminal address", launched)
+	}
+	if id, ok := herdr.SpaceOf(context.Background(), launchedReceipt.Address); !ok || id != space {
+		t.Errorf("SpaceOf(%s) of the launched terminal = (%q, %v), want (%q, true)", launchedReceipt.Address, id, ok, space)
 	}
 }

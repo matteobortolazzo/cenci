@@ -982,13 +982,15 @@ printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__type
 // nothing created) a non-empty --name a live terminal already holds, as Core's
 // documented "unique among live terminals" rule says (#1669); a terminal marked
 // gone no longer holds its name. `get` resolves an address or a terminal name
-// (Present, Absent as exit 3, Unreachable as exit 9).
+// (Present, Absent as exit 3, Unreachable as exit 9). The calling app terminal
+// (#1778, address tcaller) answers with the verbatim reply in ctl/caller-reply.
 const refineFakeHerdrCore = `#!/bin/sh
 printf '%s\000' "$#" "$@" >> @LOG@
 S=@FAKE@; C=@CTL@
 case "$1" in
 get)
   if [ -e "$C/core-down" ]; then echo 'core server unavailable' >&2; exit 9; fi
+  if [ -e "$C/caller-reply" ] && [ "$2" = tcaller ]; then cat "$C/caller-reply"; exit 0; fi
   case "$2" in
     t*)
       d="$S/term.${2#t}"

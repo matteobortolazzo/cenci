@@ -397,6 +397,45 @@ Claude Code's native reporting requires 2.1.295 or later and is disabled by
 terminal to let its status updates reach Core.
 [Claude Code terminal status](https://code.claude.com/docs/en/terminal-config#see-session-status-in-your-terminal)
 
+### Runs started from a Herdr app terminal open as a tab
+
+A terminal that `herdr-core run --bg --no-parent` starts has no Herdr window
+labels, so the Herdr app never shows it. When `cenci run refine` or
+`cenci run implement` is started from a **terminal of the Herdr app** (the
+terminal's `HC_TERMINAL_ID` is set), cenci reads that terminal's labels from
+Herdr Core (`herdr-core get "$HC_TERMINAL_ID" --json`, bounded to 5 seconds)
+and, when it carries `herdr.space=<id>`, adds `--label herdr.space=<id>` to the
+`herdr-core run` call. Herdr shows a Core terminal that carries a space label
+without `herdr.tab` as a new tab of that space, so the run opens next to the
+terminal you started it from. The terminal's name, `cenci=` label, attended pin,
+Remote Control reservation and reopen line are unchanged, and a Remote Control
+launch carries the same label.
+
+The label lives in the Core on the machine that runs cenci, so this works when
+the app runs on the same machine and when it runs on another one connected to
+this host's Core (for example a laptop over SSH). Nothing is called on the
+app's machine, and `herdr-app` need not be installed on the host. The space id
+is read from Core and passed to `herdr-core` verbatim as one argument
+(`--label herdr.space=<id>`), never through a shell, so quotes, spaces, `$()`,
+`/` or non-ASCII text in an id are carried as they are. Only an id that is
+empty, whitespace only, not valid UTF-8, longer than 256 bytes or contains a
+control character is treated as no space.
+
+Outside the app nothing changes: a terminal from `herdr-core attach`, Herdr
+Mobile, or a plain shell with an explicit `--backend herdr` has no
+`herdr.space` label, so the run launches exactly as before and prints nothing
+extra. The same holds when the lookup fails or times out; it never blocks or
+fails the launch. `--dry-run` performs the same read-only lookup and prints the
+command with the label when there is one.
+
+The app turns on Core's `keep` for a terminal it adopts. When the agent exits,
+the tab therefore stays open as a shell in the run's last folder, at the same
+terminal address, instead of closing. Close the tab in the app when the run is
+over. Until you do, the terminal still holds its name, so a repeated
+`--remote-control` launch for the same issue reports `unknown` and its recovery
+line says to close the terminal (a shell is not the agent: no process in the
+sandbox carries the run's launch ID, so such a tab is never reported `active`).
+
 ### Refine from the Claude app
 
 `cenci run refine <number> --remote-control` carries a refinement interview on

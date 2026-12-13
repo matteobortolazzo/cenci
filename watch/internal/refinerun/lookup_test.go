@@ -125,7 +125,10 @@ func TestLookup_ClassifiesByLaunchIDEvidence(t *testing.T) {
 		{"probe failed, container stopped", BackendTmux, true, world{panesErr: gone, procsErr: errUnreadable, running: []string{"claude-cenci-else"}}, Exited},
 		// Confirmed Herdr runs (P2, P15).
 		{"active on Herdr", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Present}, procs: 1}, Active},
-		{"Herdr address present, no process", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Present}}, Unknown},
+		// #1778: an app tab turns on Core's keep, so after the agent is lost the same
+		// address stays live as a host shell. It carries no container launch-ID
+		// process, so it is Unknown (never Active) until the tab is closed.
+		{"Herdr address present, no process (a kept shell after the agent exited)", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Present}}, Unknown},
 		{"Herdr address absent, no process", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Absent}}, Exited},
 		{"Herdr address absent, process alive", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Absent}, procs: 1}, Unknown},
 		{"Herdr unreachable, process alive", BackendHerdr, true, world{procs: 1}, Unknown},
