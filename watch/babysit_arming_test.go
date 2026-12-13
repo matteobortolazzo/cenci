@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
@@ -1125,6 +1126,244 @@ func TestBabysitArmRefusesAnUnreadableStateAtArm(t *testing.T) {
 		if _, err := os.Stat(leftover); !os.IsNotExist(err) {
 			t.Errorf("%s exists (stat err = %v), want no supervisor started", leftover, err)
 		}
+	}
+}
+
+// -- #1739: `cenci babysit <pr> --json` through the real binary ---------------
+
+// armJSON is the one object `cenci babysit <pr> --json` prints.
+type armJSON struct {
+	Outcome    string
+	PR         int
+	Repo       string
+	Generation int64
+	Where      string
+	Reason     string
+}
+
+// decodeArmJSON requires stdout to be exactly one JSON line with exactly the six
+// documented keys.
+func decodeArmJSON(t *testing.T, stdout string) armJSON {
+	t.Helper()
+	if strings.Count(stdout, "\n") != 1 || !strings.HasSuffix(stdout, "\n") {
+		t.Fatalf("stdout = %q, want exactly one JSON line", stdout)
+	}
+	var keys map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(stdout), &keys); err != nil {
+		t.Fatalf("stdout %q is not one JSON object: %v", stdout, err)
+	}
+	for _, want := range []string{"outcome", "pr", "repo", "generation", "where", "reason"} {
+		if _, ok := keys[want]; !ok {
+			t.Errorf("object %q lacks the %q key", stdout, want)
+		}
+	}
+	var out armJSON
+	dec := json.NewDecoder(strings.NewReader(stdout))
+	dec.DisallowUnknownFields() // with the six keys required above: exactly those keys
+	if err := dec.Decode(&out); err != nil {
+		t.Fatalf("decode %q: %v", stdout, err)
+	}
+	return out
+}
+
+// hostRecordPath is the supervision record file for owner/repo PR pr under the
+// isolated XDG_STATE_HOME.
+func hostRecordPath(t *testing.T, pr string) string {
+	t.Helper()
+	state := hostResetStatePath(t, pr)
+	if err := os.Chmod(filepath.Dir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(filepath.Dir(state), "supervision")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(dir, filepath.Base(state))
+}
+
+// writeConfirmedRecord seeds a confirmed generation-1 record for owner/repo PR 42
+// owned by this test process, the way a live detached supervisor would leave it.
+func writeConfirmedRecord(t *testing.T, path string) {
+	t.Helper()
+	pid := os.Getpid()
+	start, alive := capacity.ProbeProcess(pid)
+	if !alive {
+		t.Fatal("the test process is not live")
+	}
+	proc := `{"pid":` + strconv.Itoa(pid) + `,"start":"` + start + `"}`
+	body := `{"schema":1,"repo":"owner/repo","pr":42,"generation":1,"state":"confirmed","origin":"process:` +
+		strconv.Itoa(pid) + `:` + start + `","requester":` + proc + `,"child":{"pid":0,"start":""},"owner":` + proc +
+		`,"reason":"","updatedAt":"` + time.Now().UTC().Format(time.RFC3339Nano) + `"}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// P5 host: a duplicate (a confirmed record owned by a live process) prints one
+// object and exits 0, and starts nothing.
+func TestBabysitArmJSONDuplicateExitsZero(t *testing.T) {
+	armTestSocketPath(t)
+	record := hostRecordPath(t, "42")
+	writeConfirmedRecord(t, record)
+
+	stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), "babysit", "42", "--agent", "claude", "--json")
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stdout %q stderr %q)", code, stdout, stderr)
+	}
+	got := decodeArmJSON(t, stdout)
+	if got.Outcome != "duplicate" || got.PR != 42 || got.Repo != "owner/repo" || got.Generation != 1 || got.Where != "host" {
+		t.Errorf("object = %+v, want a host duplicate of owner/repo#42 generation 1", got)
+	}
+	log := strings.TrimSuffix(hostResetStatePath(t, "42"), ".json") + ".log"
+	if _, err := os.Stat(log); !os.IsNotExist(err) {
+		t.Errorf("a supervisor log exists (stat err %v): a duplicate must start nothing", err)
+	}
+}
+
+// P5 host: a confirmed arm through a real detached child. The gh shim answers the
+// PR as closed, so the child confirms its record, meets the terminal PR, stops the
+// record and exits by itself (nothing is left running); the parent reports
+// confirmed with one object and exit 0 whether it polled the record before or after
+// that stop.
+func TestBabysitArmJSONConfirmedExitsZero(t *testing.T) {
+	armTestSocketPath(t)
+	ghDir := t.TempDir()
+	script := "#!/bin/sh\nif [ \"$1 $2\" = \"pr view\" ]; then\n  echo '{\"number\":42,\"title\":\"t\",\"state\":\"CLOSED\"}'\nelse\n  echo owner/repo\nfi\n"
+	if err := os.WriteFile(filepath.Join(ghDir, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runBabysitCLI(t, append(armChildEnv(t, ghDir), "CENCI_SANDBOX="), "babysit", "42", "--agent", "claude", "--json")
+
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0 (stdout %q stderr %q)", code, stdout, stderr)
+	}
+	got := decodeArmJSON(t, stdout)
+	if got.Outcome != "confirmed" || got.PR != 42 || got.Repo != "owner/repo" || got.Generation != 1 || got.Where != "host" || got.Reason != "" {
+		t.Errorf("object = %+v, want a host confirmed owner/repo#42 generation 1 with no reason", got)
+	}
+	waitForDetachedChildDone(t, "42")
+}
+
+// waitForDetachedChildDone waits for the detached child of a confirmed arm to
+// finish its terminal tick: it stops its supervision record, then removes its
+// lock as its last write to the state directory. The child outlives the CLI, so
+// without this wait it can still be writing when t.TempDir's cleanup removes the
+// directory.
+func waitForDetachedChildDone(t *testing.T, pr string) {
+	t.Helper()
+	state := hostResetStatePath(t, pr)
+	record := filepath.Join(filepath.Dir(state), "supervision", filepath.Base(state))
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		body, _ := os.ReadFile(record)
+		_, lockErr := os.Stat(state + ".lock")
+		if strings.Contains(string(body), `"state":"stopped"`) && os.IsNotExist(lockErr) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("the detached child for PR #%s did not stop its record and release its lock within 10s", pr)
+}
+
+// P5 host: an unreadable record refuses the arm (exit 1) with a path-free reason
+// and leaves the file byte-identical.
+func TestBabysitArmJSONUnreadableRecordIsRefused(t *testing.T) {
+	armTestSocketPath(t)
+	record := hostRecordPath(t, "42")
+	const garbage = `{"schema":1,"repo":`
+	if err := os.WriteFile(record, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), "babysit", "42", "--agent", "claude", "--json")
+
+	if code != 1 {
+		t.Fatalf("exit code = %d, want 1 (stdout %q stderr %q)", code, stdout, stderr)
+	}
+	got := decodeArmJSON(t, stdout)
+	if got.Outcome != "refused" || got.Reason == "" || strings.Contains(got.Reason, record) || got.Where != "host" {
+		t.Errorf("object = %+v, want a host refusal with a non-empty, path-free reason", got)
+	}
+	if after, _ := os.ReadFile(record); string(after) != garbage {
+		t.Errorf("record = %q, want it byte-identical", after)
+	}
+}
+
+// P5: --json with --once, and every malformed call, is a usage error: exit 2,
+// nothing on stdout.
+func TestBabysitArmJSONUsageErrorsExitTwo(t *testing.T) {
+	armTestSocketPath(t)
+	for name, args := range map[string][]string{
+		"with --once":       {"babysit", "42", "--agent", "claude", "--json", "--once"},
+		"without a PR":      {"babysit", "--json"},
+		"without an agent":  {"babysit", "42", "--json"},
+		"an unknown flag":   {"babysit", "42", "--agent", "claude", "--json", "--nope"},
+		"an extra argument": {"babysit", "42", "--agent", "claude", "--json", "extra"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), args...)
+			if code != 2 || stdout != "" || !strings.Contains(stderr, "usage") {
+				t.Errorf("exit %d, stdout %q, stderr %q; want exit 2, no stdout and a usage line", code, stdout, stderr)
+			}
+		})
+	}
+}
+
+// P5 forwarded: a daemon ack with no outcome is pending (exit 1), a nack is
+// refused with the daemon's reason verbatim (exit 1), silence is unknown and a
+// request nothing was listening for is refused (exit 1); every object says where:
+// forwarded, generation 0.
+func TestBabysitArmJSONForwarded(t *testing.T) {
+	const reason = "a reason the daemon defines"
+	for _, tc := range []struct {
+		name        string
+		resp        *ipc.ArmResponse
+		undelivered bool
+		outcome     string
+		reason      string
+	}{
+		{"ack", &ipc.ArmResponse{OK: true}, false, "pending", ""},
+		{"nack", &ipc.ArmResponse{OK: false, Reason: reason}, false, "refused", reason},
+		{"silence", nil, false, "unknown", ""},
+		{"undelivered", nil, true, "refused", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			socket := armTestSocketPath(t)
+			switch {
+			case tc.undelivered:
+			case tc.resp == nil:
+				startSilentListener(t, socket)
+			default:
+				recv, err := ipc.NewEventReceiver(socket)
+				if err != nil {
+					t.Fatalf("listen: %v", err)
+				}
+				defer func() { _ = recv.Close() }()
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				recv.SetArmHandler(func(ipc.ArmRequest) ipc.ArmResponse { return *tc.resp })
+				go recv.Accept(ctx)
+				time.Sleep(20 * time.Millisecond)
+			}
+
+			stdout, stderr, code := runBabysitCLI(t, armChildEnv(t, writeArmTestGhShim(t)), "babysit", "42", "--agent", "claude", "--json")
+
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout %q stderr %q)", code, stdout, stderr)
+			}
+			got := decodeArmJSON(t, stdout)
+			if got.Outcome != tc.outcome || got.Where != "forwarded" || got.Generation != 0 || got.PR != 42 || got.Repo != "owner/repo" {
+				t.Errorf("object = %+v, want a forwarded %s with generation 0", got, tc.outcome)
+			}
+			if tc.reason != "" && got.Reason != tc.reason {
+				t.Errorf("reason = %q, want the daemon's %q verbatim", got.Reason, tc.reason)
+			}
+			if tc.reason == "" && got.Reason == "" {
+				t.Error("reason is empty, want an explanation")
+			}
+		})
 	}
 }
 

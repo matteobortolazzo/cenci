@@ -15,6 +15,11 @@ import (
 // decided no new CLI flags on babysit.
 var armSocketPath = ipc.DefaultEventSocketPath
 
+// forwardedArmedFmt is the human line for a forwarded arm. It stays here, the
+// client's source of truth for outcome strings, which flow's
+// babysit-host-supervisor-contract test reads.
+const forwardedArmedFmt = "Babysitting PR #%d: request forwarded, the supervisor now runs on the host.\n"
+
 // armOnHost sends an arm request for o (with repo already resolved) to the
 // host daemon over the event socket and maps the transport outcome onto the
 // three user-visible contract outcomes (#1094 Decisions):
@@ -30,6 +35,20 @@ var armSocketPath = ipc.DefaultEventSocketPath
 //     verification/re-arm command printed (re-arming is safe: Run's lock
 //     refuses a duplicate).
 func armOnHost(o Options, repo string) error {
+	res, err := forwardArm(o, repo)
+	if err == nil {
+		announce(res)
+	}
+	return err
+}
+
+// forwardArm is armOnHost with its outcome as an ArmResult (#1739, where
+// "forwarded"): a daemon ack that reports no outcome is pending (the arm may still
+// confirm; the generation is the daemon's and not yet reported, so 0), a nack is
+// refused with the daemon's reason verbatim, a request that was never delivered is
+// refused, and no reply is unknown. The error is what armOnHost always returned.
+func forwardArm(o Options, repo string) (ArmResult, error) {
+	res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereForwarded}
 	req := ipc.ArmRequest{
 		PR:       o.PR,
 		Repo:     repo,
@@ -47,16 +66,19 @@ func armOnHost(o Options, repo string) error {
 	resp, err := ipc.SendArmRequest(armSocketPath(), req)
 	if err != nil {
 		if errors.Is(err, ipc.ErrArmUndelivered) {
-			return fmt.Errorf("not armed: no cenci daemon reachable on the host event socket: %w", err)
+			res.Outcome, res.Reason = OutcomeRefused, "no cenci daemon reachable on the host event socket"
+			return res, fmt.Errorf("not armed: no cenci daemon reachable on the host event socket: %w", err)
 		}
-		return fmt.Errorf("arm status unknown: no response from the host daemon before the deadline; verify or re-arm from a host tmux pane: cenci babysit %s --agent %s: %w", o.PR, o.Agent, err)
+		res.Outcome, res.Reason = OutcomeUnknown, "no response from the host daemon before the deadline"
+		return res, fmt.Errorf("arm status unknown: no response from the host daemon before the deadline; verify or re-arm from a host tmux pane: cenci babysit %s --agent %s: %w", o.PR, o.Agent, err)
 	}
 	if !resp.OK {
-		return fmt.Errorf("not armed: %s", resp.Reason)
+		res.Outcome, res.Reason = OutcomeRefused, resp.Reason
+		return res, fmt.Errorf("not armed: %s", resp.Reason)
 	}
 
-	fmt.Printf("Babysitting PR #%s: request forwarded, the supervisor now runs on the host.\n", o.PR)
-	return nil
+	res.Outcome, res.Reason = OutcomePending, "the host daemon accepted the request without reporting a supervisor; check with `cenci babysit status "+o.PR+"` from a host tmux pane"
+	return res, nil
 }
 
 // stopOnHost forwards a stop for (repo, pr) to the host daemon and maps the

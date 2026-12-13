@@ -475,6 +475,53 @@ func TestReset_ReArmFailureReportsBudgetResetButNotReArmed(t *testing.T) {
 	}
 }
 
+// #1739 P7: the re-arm goes through the supervision record: a confirmed arm
+// prints the reset lines and the watched line, and the record is confirmed.
+func TestReset_ReArmGoesThroughTheSupervisionRecord(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateFile(t, e.path, pausedState())
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	out := done()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	for _, want := range []string{"Reset the retry budget for PR #42.", "Babysitting PR #42 in the background"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("stdout = %q, want it to contain %q", out, want)
+		}
+	}
+	rec, exists, rerr := openSupervision(e.dir).read("o/r", "42")
+	if rerr != nil || !exists || rec.State != supConfirmed || rec.Generation != 1 {
+		t.Errorf("record = %+v (exists %v, err %v), want confirmed generation 1", rec, exists, rerr)
+	}
+}
+
+// #1739 P7: a re-arm the child has not confirmed is reported as not re-armed,
+// with the outcome text, instead of being assumed.
+func TestReset_ReArmThatIsNotConfirmedIsReportedNotAssumed(t *testing.T) {
+	e := newResetEnv(t)
+	original := awaitConfirmation
+	awaitConfirmation = func(*supervisionStore, string, string, int64, *exec.Cmd) waitResult { return waitTimeout }
+	t.Cleanup(func() { awaitConfirmation = original })
+	writeStateFile(t, e.path, pausedState())
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	out := done()
+
+	if err == nil || !strings.Contains(err.Error(), "budget reset for PR #42 but not re-armed: arm status unknown") || !strings.Contains(err.Error(), "cenci babysit status 42") {
+		t.Fatalf("Reset err = %v, want the not-re-armed error carrying the pending outcome", err)
+	}
+	if strings.Contains(out, "Babysitting PR") {
+		t.Errorf("stdout = %q reports the PR as watched", out)
+	}
+	if rec, _, _ := openSupervision(e.dir).read("o/r", "42"); rec.State != supPending {
+		t.Errorf("record state = %q, want pending", rec.State)
+	}
+}
+
 // A save that fails after the supervisor was quiesced says it was stopped and not
 // re-armed, and how to re-arm; the cause stays matchable. The temp file's path is a
 // directory, which fails the write whatever the uid.

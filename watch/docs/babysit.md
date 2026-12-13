@@ -1198,6 +1198,28 @@ byte-identical to before. The stderr `hold:` line prints for a wait too, and `--
 The sandbox relay strips only the `launch target missing` detail (the host socket) and forwards every
 other hold detail, which is a path-free template.
 
+## Supervision handoff (#1739)
+
+A host `cenci babysit <pr>` reports the PR as watched only after the detached child confirms it owns the PR. The code is `internal/babysit/supervision.go` (record) and `Arm` in `babysit.go` (parent and child).
+
+**Record.** One file per (repo, PR) at `<babysit state dir>/supervision/<sha256(repo)[:6]>-<pr>.json`, directory 0700, file 0600, owner-checked, written by temp file and rename under a store lock. It sits in a subdirectory so the `*.json` globs of the close guard never read it. Its state is one of `requested|pending|confirmed|refused|stopped`; `refused` carries a fixed, path-free `reason`. The originating run is the SHA-256 of `CENCI_LAUNCH_ID` when set (the ID itself is never stored), else the invoking pid plus start time. An unreadable, forged (repo/PR not matching its file key, foreign owner, group/other-writable) or unknown-schema record refuses the arm and is never rewritten.
+
+**Owner and generation.** An owner is a pid plus its process start time. Only a `confirmed` record whose owner pid is live with a matching start time is a live owner: a lock file, a reused pid or a start-time mismatch never is (where the platform cannot read a process start time, which is anything but Linux, the check falls back to pid liveness only). The generation starts at 1 and increases on every supersede; the record is never deleted, so it never goes back. A transition naming another generation or owner is rejected, so a stale receipt cannot replace a newer owner and a `stopped` record never becomes `confirmed`. A stop (host or daemon-forwarded) and the owning child on a merged or closed PR write `stopped`.
+
+**In flight.** A record that is `requested` with a live requester inside `ArmingLivenessGrace`, or `pending` with a live child, is another arm in flight: the new arm writes nothing, starts nothing and reports `pending`. Any other non-live record (dead requester or child, `refused`, `stopped`, `confirmed` with a gone owner) is superseded with generation+1. A live lock with no confirmed record (a supervisor from before this record, or `--once`) is `refused`.
+
+**Wait and handoff.** The parent writes `requested`, spawns the child with `CENCI_BABYSIT_GENERATION` and `CENCI_BABYSIT_REPO`, then polls the record lock-free every 25ms for up to 3s (`supervisionConfirmWait`, under the daemon's 4s `armSpawnBudget`). The child takes the lock and confirms before any `gh` call; a rejected confirmation exits without supervising. A child started without both variables runs as before and writes no record. A child that confirms after the wait ends the record `confirmed` at the same generation, visible in `cenci babysit status`.
+
+| Outcome | When | Exit |
+|---------|------|------|
+| `confirmed` | the child recorded itself owner within the wait and that owner is live with a matching start time | 0 |
+| `duplicate` | a confirmed live owner already holds the PR; nothing started | 0 |
+| `pending` | the wait ended unconfirmed, or another arm is in flight | 1 |
+| `unknown` | the record could not be read, a `confirmed` record whose owner is no longer running, or no daemon reply (forwarded) | 1 |
+| `refused` | the child exited unconfirmed, an unreadable record, an unverified live lock, the arm was stopped before the supervisor confirmed, or a `not armed` refusal | 1 |
+
+A usage error (including `--json` with `--once`) exits 2.
+
 ## Rules
 
 - **Distinguish comment staleness from review-resolution completeness.** In `tick()`, comments are detected asynchronously via `detectNewFeedbackKeys()` and can arrive mid-tick on already-resolved review threads (a new comment on a closed thread is a valid, late event). Review resolution, by contrast, is fully determined by the `reviews` slice fetched at tick-start and cannot become stale within the tick — a `CHANGES_REQUESTED` review that appears alongside a later `APPROVED` review in the same first-ever tick is a valid supersession, not a race. When reordering `tick()` operations (e.g., moving `reconcileFeedback` before `detectNewFeedbackKeys` to fix new-comment detection), verify the reorder's scope against the data source's guarantee: a reorder that protects asynchronous comment arrival must preserve the existing same-tick review-supersession logic for already-fetched data, or fix it separately with a narrowly-scoped block gated on `reviewsComplete`. Do not assume that breaking existing cross-package tests with a reorder means the old code was incorrect — audit the data source's completeness first (#897).

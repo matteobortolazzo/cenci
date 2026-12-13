@@ -165,7 +165,7 @@ func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string)
 	if chosen.source != "" {
 		fmt.Printf("launch target: %s (%s)\n", describeTarget(chosen.session, chosen.socket), chosen.source)
 	}
-	if err := reArm(dir, cleanPR, s); err != nil {
+	if err := armedOrErr(reArm(dir, cleanPR, s)); err != nil {
 		return fmt.Errorf("budget reset for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", cleanPR, err, cleanPR, s.Agent)
 	}
 	return nil
@@ -213,12 +213,12 @@ func stoppedFeedbackOnly(s State) bool { return s.Status == "stopped" }
 // reArm starts a supervisor for s's PR with the settings s recorded: its agent,
 // polling interval (defaultResetInterval when none was recorded) and launch
 // target.
-func reArm(dir, pr string, s State) error {
+func reArm(dir, pr string, s State) (ArmResult, error) {
 	interval := time.Duration(s.IntervalSeconds) * time.Second
 	if s.IntervalSeconds <= 0 {
 		interval = defaultResetInterval
 	}
-	return Run(Options{PR: pr, Agent: s.Agent, Interval: interval, StateDir: dir, Session: s.LaunchSession, TmuxSocket: s.LaunchSocket, Dir: s.LaunchDir})
+	return run(Options{PR: pr, Agent: s.Agent, Interval: interval, StateDir: dir, Session: s.LaunchSession, TmuxSocket: s.LaunchSocket, Dir: s.LaunchDir})
 }
 
 // quiesceSupervisor is the verify/terminate/lock/re-read sequence Reset and

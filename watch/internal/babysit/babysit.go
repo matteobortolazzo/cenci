@@ -57,6 +57,9 @@ type Options struct {
 	// lives on (#1431): the `--tmux-socket` flag, which the arming parent and
 	// the daemon-spawned path thread onto the detached supervisor's argv.
 	TmuxSocket string
+	// JSON asks the CLI for the structured arm result (#1739); Run and Arm ignore
+	// it.
+	JSON bool
 }
 type State struct {
 	// Published by the running supervisor after it owns the lock. A detached
@@ -562,6 +565,272 @@ func defaultStartSupervisor(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
 
+// The five outcomes of one host arm (#1739) and where it ran.
+const (
+	OutcomeConfirmed = "confirmed"
+	OutcomeDuplicate = "duplicate"
+	OutcomePending   = "pending"
+	OutcomeUnknown   = "unknown"
+	OutcomeRefused   = "refused"
+
+	WhereHost      = "host"
+	WhereForwarded = "forwarded"
+)
+
+// ArmResult is what Arm reports (#1739). Generation is the supervision record's
+// launch generation (0 when none was written, as for a forwarded arm); Reason is
+// empty for confirmed and duplicate. The unexported fields feed the human line.
+type ArmResult struct {
+	Outcome    string `json:"outcome"`
+	PR         int    `json:"pr"`
+	Repo       string `json:"repo"`
+	Generation int64  `json:"generation"`
+	Where      string `json:"where"`
+	Reason     string `json:"reason"`
+
+	ownerPID int
+	logPath  string
+}
+
+// Env names the arming parent hands the detached supervisor so it can confirm its
+// record before any gh call (#1739).
+const (
+	envGeneration = "CENCI_BABYSIT_GENERATION"
+	envRepo       = "CENCI_BABYSIT_REPO"
+)
+
+// Fixed, path-free reasons: they are stored in the record and may reach a sandbox.
+const (
+	reasonArmInFlight   = "another arm of this PR is in flight"
+	reasonChildExited   = "the supervisor process exited before it confirmed ownership; see the supervisor log"
+	reasonUnconfirmed   = "the supervisor has not confirmed ownership yet"
+	reasonRecordUnknown = "the supervision record could not be read"
+	reasonOwnerNotLive  = "the supervisor recorded as owner is not running"
+
+	reasonStoppedBeforeConfirm = "the arm was stopped before the supervisor confirmed"
+	reasonNotStarted           = "the supervisor process could not be started"
+	reasonStateRefused         = "the supervisor state could not be used"
+	reasonLockUncleared        = "the stale supervisor lock could not be cleared"
+)
+
+// waitResult is awaitConfirmation's verdict on one arm's bounded wait.
+type waitResult int
+
+const (
+	// waitConfirmed: the record shows a live owner (pid alive, start time matching)
+	// or is already stopped (settleArm tells an owner's own stop from an earlier one).
+	waitConfirmed waitResult = iota + 1
+	// waitChildExited: the child exited and the record never showed it as owner.
+	waitChildExited
+	// waitTimeout: supervisionConfirmWait elapsed with the record unconfirmed.
+	waitTimeout
+	// waitUnknown: the record could not be read, or moved to another generation.
+	waitUnknown
+)
+
+// supervisionConfirmWait bounds the parent's wait for the child's confirmation; it
+// leaves headroom under the daemon's 4s armSpawnBudget (#1786). supervisionPoll is
+// the lock-free poll period.
+var (
+	supervisionConfirmWait = 3 * time.Second
+	supervisionPoll        = 25 * time.Millisecond
+)
+
+// awaitConfirmation is a test seam over defaultAwaitConfirmation, like
+// startSupervisor.
+var awaitConfirmation = defaultAwaitConfirmation
+
+// defaultAwaitConfirmation polls the record lock-free until the child confirms it,
+// the child exits (watched through cmd.Wait when cmd.Process is set), the record
+// cannot be read or the wait is up.
+func defaultAwaitConfirmation(sup *supervisionStore, repo, pr string, gen int64, cmd *exec.Cmd) waitResult {
+	var exited chan struct{}
+	if cmd != nil && cmd.Process != nil {
+		exited = make(chan struct{})
+		go func() {
+			_ = cmd.Wait()
+			close(exited)
+		}()
+	}
+	poll := func() (waitResult, bool) {
+		rec, exists, err := sup.read(repo, pr)
+		switch {
+		case errors.Is(err, errSupervisionBusy):
+			return 0, false
+		case err != nil || !exists || rec.Generation != gen:
+			return waitUnknown, true
+		case rec.State == supStopped || liveOwner(rec):
+			return waitConfirmed, true
+		}
+		return 0, false
+	}
+	deadline := time.NewTimer(supervisionConfirmWait)
+	defer deadline.Stop()
+	ticker := time.NewTicker(supervisionPoll)
+	defer ticker.Stop()
+	for {
+		if w, done := poll(); done {
+			return w
+		}
+		select {
+		case <-exited:
+			if w, done := poll(); done {
+				return w
+			}
+			return waitChildExited
+		case <-deadline.C:
+			return waitTimeout
+		case <-ticker.C:
+		}
+	}
+}
+
+// Arm is the structured host arm behind `cenci babysit <pr> --json` (#1739): the
+// same path Run takes for an arm, reported as an ArmResult instead of prose. A
+// determined outcome other than confirmed also comes with the human error text
+// Run prints; an error with no outcome (a gh failure, say) is reported as refused.
+// It never runs a supervisor: --once and the supervisor child are Run's.
+func Arm(o Options) (ArmResult, error) {
+	if o.Once || os.Getenv("CENCI_BABYSIT_SUPERVISOR") != "" {
+		res := ArmResult{Outcome: OutcomeRefused, PR: prNumber(o.PR), Where: WhereHost, Reason: "arming is not available for --once or inside a supervisor"}
+		return res, errors.New(res.Reason)
+	}
+	res, err := run(o)
+	if err != nil && res.Outcome == "" {
+		res = ArmResult{Outcome: OutcomeRefused, PR: prNumber(o.PR), Where: WhereHost, Reason: err.Error()}
+	}
+	return res, err
+}
+
+func prNumber(pr string) int {
+	n, _ := strconv.Atoi(pr)
+	return n
+}
+
+// announce prints the human line for an arm that succeeded: the forwarded request
+// or the confirmed supervisor.
+func announce(res ArmResult) {
+	switch {
+	case res.Where == WhereForwarded:
+		fmt.Printf(forwardedArmedFmt, res.PR)
+	case res.Outcome == OutcomeConfirmed:
+		fmt.Printf("Babysitting PR #%d in the background (pid %d). Supervisor log: %s\n", res.PR, res.ownerPID, res.logPath)
+	}
+}
+
+// armedOrErr is the re-arm verdict reset and resolve share: confirmed prints the
+// watched line, a duplicate (a confirmed owner already holds the PR) is success,
+// and anything else is the arm's own error, which carries the outcome text.
+func armedOrErr(res ArmResult, err error) error {
+	switch {
+	case res.Outcome == OutcomeDuplicate:
+		return nil
+	case err != nil:
+		return err
+	}
+	announce(res)
+	return nil
+}
+
+// handoffEnv reads the generation and repo the arming parent handed this detached
+// supervisor (#1739). ok is false for a supervisor started without them (a manual
+// run, --once): it runs as before and writes no record. Only one of the two, or a
+// malformed value, is an error: the supervisor never runs on a half handoff.
+func handoffEnv(o Options) (gen int64, ok bool, err error) {
+	g, r := os.Getenv(envGeneration), os.Getenv(envRepo)
+	if o.Once || os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" || (g == "" && r == "") {
+		return 0, false, nil
+	}
+	gen, perr := strconv.ParseInt(g, 10, 64)
+	if perr != nil || gen < 1 || !repoKeyPattern.MatchString(r) {
+		return 0, false, errors.New("invalid supervision handoff in the supervisor environment")
+	}
+	return gen, true, nil
+}
+
+// refusedArm reports a refusal. reason is stored and may reach a sandbox, so it is
+// fixed and path-free.
+func refusedArm(res ArmResult, reason string) (ArmResult, error) {
+	res.Outcome, res.Reason = OutcomeRefused, reason
+	return res, fmt.Errorf("not armed: %s", reason)
+}
+
+// armFailed ends a fresh arm that failed before a supervisor started: the record
+// is refused with a fixed reason so it never reads as an arm in flight, and err is
+// returned as it always was. A refusal that cannot be written leaves the record
+// requested, which expires with its requester.
+func armFailed(res ArmResult, sup *supervisionStore, repo, pr string, err error, reason string) (ArmResult, error) {
+	_ = sup.refuse(repo, pr, res.Generation, reason)
+	res.Outcome, res.Reason = OutcomeRefused, reason
+	return res, err
+}
+
+// unsettledArm reports an arm that is not known to watch the PR (pending or
+// unknown) as the human error Run prints.
+func unsettledArm(res ArmResult, pr, outcome, reason string) (ArmResult, error) {
+	res.Outcome, res.Reason = outcome, reason
+	return res, fmt.Errorf("arm status unknown: %s; check with `cenci babysit status %s`", reason, pr)
+}
+
+// settleArm waits for the child's confirmation and maps the wait onto an outcome:
+// the child exiting unconfirmed is a refusal, a wait that ran out is pending, and a
+// record that cannot be read is unknown. A transition lost to the child's own
+// confirmation is re-read and reported as confirmed.
+func settleArm(res ArmResult, sup *supervisionStore, repo, pr string, cmd *exec.Cmd) (ArmResult, error) {
+	gen := res.Generation
+	switch awaitConfirmation(sup, repo, pr, gen, cmd) {
+	case waitChildExited:
+		if sup.refuse(repo, pr, gen, reasonChildExited) == nil {
+			return refusedArm(res, reasonChildExited)
+		}
+	case waitTimeout:
+		if sup.markPending(repo, pr, gen) == nil {
+			return unsettledArm(res, pr, OutcomePending, reasonUnconfirmed)
+		}
+	}
+	rec, exists, err := sup.read(repo, pr)
+	if err == nil && exists && rec.Generation == gen {
+		switch {
+		case rec.State == supStopped && rec.Owner.PID <= 0:
+			// Stopped with no owner: the stop beat the child's confirmation, so
+			// nothing ever supervised the PR. The record is already terminal.
+			return refusedArm(res, reasonStoppedBeforeConfirm)
+		case rec.State == supStopped || liveOwner(rec):
+			res.Outcome, res.ownerPID = OutcomeConfirmed, rec.Owner.PID
+			return res, nil
+		case rec.State == supConfirmed:
+			// Confirmed, but the recorded owner is gone or its pid belongs to another
+			// process now: nothing is known to watch the PR.
+			return unsettledArm(res, pr, OutcomeUnknown, reasonOwnerNotLive)
+		}
+	}
+	return unsettledArm(res, pr, OutcomeUnknown, reasonRecordUnknown)
+}
+
+// recordStopped marks the current generation of (repo, pr) stopped after a host
+// stop. The record is never deleted; an unreadable or refused one is left alone and
+// said so.
+func recordStopped(dir, repo, pr string) {
+	sup := openSupervision(dir)
+	rec, exists, err := sup.read(repo, pr)
+	if err == nil && exists {
+		err = sup.stop(repo, pr, rec.Generation, nil)
+	}
+	if err != nil && !errors.Is(err, errSupervisionStale) {
+		fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: the supervision record was not marked stopped: %v\n", pr, err)
+	}
+}
+
+// selfProc is this process's identity (pid and start time) for the record.
+func selfProc() procID { return procOf(os.Getpid()) }
+
+// procOf is pid's identity through the supervision probe; a start time that cannot
+// be read stays empty, which the liveness rule then judges by pid alone.
+func procOf(pid int) procID {
+	start, _ := supervisionProbe(pid)
+	return procID{PID: pid, Start: start}
+}
+
 // resolveLaunchTarget resolves the tmux session, the tmux server socket it
 // lives on and the start directory every launch() call will target, at arm time
 // (#975): an explicit Options field wins over ambient resolution, mirroring
@@ -642,9 +911,21 @@ func openSupervisorLog(path string) (*os.File, error) {
 	return f, nil
 }
 
+// Run arms a supervisor for o.PR (and prints the human outcome), or, as the
+// detached child or with --once, runs it. The arming path itself is Arm's.
 func Run(o Options) error {
+	res, err := run(o)
+	if err == nil {
+		announce(res)
+	}
+	return err
+}
+
+// run is Run's body. The arming branch reports its ArmResult (every non-confirmed
+// outcome with the human error text); the supervisor paths return the zero one.
+func run(o Options) (ArmResult, error) {
 	if reason := sandbox.AgentDisabledReason(o.Agent); reason != "" {
-		return fmt.Errorf("%s", reason)
+		return ArmResult{}, fmt.Errorf("%s", reason)
 	}
 	if o.Interval < time.Minute {
 		o.Interval = time.Minute
@@ -653,11 +934,19 @@ func Run(o Options) error {
 		o.Interval = time.Hour
 	}
 	if _, err := strconv.Atoi(o.PR); err != nil {
-		return fmt.Errorf("PR must be a number")
+		return ArmResult{}, fmt.Errorf("PR must be a number")
 	}
-	repo, err := repository()
+	// A detached supervisor started with its generation and repo (#1739) skips the
+	// gh lookup: it confirms its record before any gh call.
+	gen, handoff, err := handoffEnv(o)
 	if err != nil {
-		return err
+		return ArmResult{}, err
+	}
+	repo := os.Getenv(envRepo)
+	if !handoff {
+		if repo, err = repository(); err != nil {
+			return ArmResult{}, err
+		}
 	}
 	// Forward to the host daemon over the event socket instead of spawning a
 	// local supervisor (#1094): CENCI_SANDBOX=1 marks a container-side
@@ -665,23 +954,47 @@ func Run(o Options) error {
 	// supervisor child itself (never the container's outer invocation), and
 	// --once never forwards -- unchanged in and out of the container.
 	if !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" && os.Getenv("CENCI_SANDBOX") == "1" {
-		return armOnHost(o, repo)
+		return forwardArm(o, repo)
 	}
 	dir, err := stateDir(o.StateDir)
 	if err != nil {
-		return err
+		return ArmResult{}, err
 	}
 	path := statePath(dir, repo, o.PR)
 	lockPath := path + ".lock"
 	if !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" {
-		if owner, err := os.ReadFile(lockPath); err == nil {
-			return fmt.Errorf("supervisor already running for PR #%s (%s)", o.PR, strings.TrimSpace(string(owner)))
-		}
 		if err := os.MkdirAll(dir, 0700); err != nil {
-			return err
+			return ArmResult{}, err
 		}
 		if err := os.Chmod(dir, 0700); err != nil {
-			return err
+			return ArmResult{}, err
+		}
+		// #1739: the supervision record decides who may start a supervisor. A live
+		// confirmed owner is a duplicate and an arm in flight is pending, both
+		// writing nothing; an unreadable record refuses the arm untouched. Only
+		// then is a lock looked at, and a lock alone is never an owner.
+		sup := openSupervision(dir)
+		res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost}
+		self := selfProc()
+		verdict, rec, err := sup.request(repo, o.PR, originOf(os.Getenv(sandbox.LaunchIDEnvName), self), self)
+		if err != nil {
+			return refusedArm(res, err.Error())
+		}
+		res.Generation = rec.Generation
+		switch verdict {
+		case verdictDuplicate:
+			res.Outcome, res.ownerPID = OutcomeDuplicate, rec.Owner.PID
+			return res, fmt.Errorf("supervisor already running for PR #%s (%d)", o.PR, rec.Owner.PID)
+		case verdictInFlight:
+			return unsettledArm(res, o.PR, OutcomePending, reasonArmInFlight)
+		}
+		if err := clearStaleLock(lockPath, o.PR); err != nil {
+			if errors.Is(err, ErrSupervisorUnverified) {
+				reason := fmt.Sprintf("supervisor already running for PR #%s with no confirmed supervision record; run `cenci babysit stop %s`, then arm again", o.PR, o.PR)
+				_ = sup.refuse(repo, o.PR, res.Generation, reason)
+				return refusedArm(res, reason)
+			}
+			return armFailed(res, sup, repo, o.PR, err, reasonLockUncleared)
 		}
 		// Resolve the PR's closing issues and publish the close guard's
 		// join key *before* forking the child (#924 D3): `cenci babysit`
@@ -701,12 +1014,12 @@ func Run(o Options) error {
 		// file, which is the documented recovery.
 		s, err := readStrictForRun(path)
 		if err != nil {
-			return err
+			return armFailed(res, sup, repo, o.PR, err, reasonStateRefused)
 		}
 		// A stopped state (and one an earlier supervisor cleared) records no agent:
 		// any agent may adopt it, keeping its feedback bookkeeping.
 		if s.Repo != "" && (s.Repo != repo || (s.Agent != "" && s.Agent != o.Agent)) {
-			return errors.New("existing supervisor state belongs to different repository or agent")
+			return armFailed(res, sup, repo, o.PR, errors.New("existing supervisor state belongs to different repository or agent"), reasonStateRefused)
 		}
 		// Before the "arming" overwrite below, which would hide the old
 		// needs-input status the derivation keys on.
@@ -757,13 +1070,13 @@ func Run(o Options) error {
 		}
 		s.UpdatedAt = time.Now().UTC()
 		if err := save(path, s); err != nil {
-			return err
+			return armFailed(res, sup, repo, o.PR, err, reasonStateRefused)
 		}
 		session, socket, launchDir := resolveLaunchTarget(o)
 		lp := logPath(dir, repo, o.PR)
 		logFile, err := openSupervisorLog(lp)
 		if err != nil {
-			return fmt.Errorf("open supervisor log %s: %w", lp, err)
+			return armFailed(res, sup, repo, o.PR, fmt.Errorf("open supervisor log %s: %w", lp, err), reasonNotStarted)
 		}
 		argv := []string{"babysit", o.PR, "--agent", o.Agent, "--interval", o.Interval.String(), "--state-dir", dir, "--session", session, "--dir", launchDir}
 		// The supervisor re-resolves its launch target from this argv, so the
@@ -773,7 +1086,7 @@ func Run(o Options) error {
 			argv = append(argv, "--tmux-socket", socket)
 		}
 		cmd := exec.Command(os.Args[0], argv...)
-		cmd.Env = append(os.Environ(), "CENCI_BABYSIT_SUPERVISOR=1")
+		cmd.Env = append(os.Environ(), "CENCI_BABYSIT_SUPERVISOR=1", envGeneration+"="+strconv.FormatInt(res.Generation, 10), envRepo+"="+repo)
 		cmd.Stdin = nil
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
@@ -796,37 +1109,50 @@ func Run(o Options) error {
 					_ = os.Remove(path)
 				}
 			}
-			return fmt.Errorf("start supervisor: %w", err)
+			return armFailed(res, sup, repo, o.PR, fmt.Errorf("start supervisor: %w", err), reasonNotStarted)
 		}
 		// The parent's own fd is no longer needed once the child inherits it
 		// across Start(); the child keeps writing to the same underlying file
 		// via its own inherited descriptor.
 		_ = logFile.Close()
-		pid := 0
 		if cmd.Process != nil {
-			pid = cmd.Process.Pid
+			if err := sup.spawned(repo, o.PR, res.Generation, procOf(cmd.Process.Pid)); err != nil {
+				fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: could not record the supervisor process: %v\n", o.PR, err)
+			}
 		}
-		fmt.Printf("Babysitting PR #%s in the background (pid %d). Supervisor log: %s\n", o.PR, pid, lp)
-		return nil
+		res.logPath = lp
+		return settleArm(res, sup, repo, o.PR, cmd)
 	}
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		if os.IsExist(err) {
-			return fmt.Errorf("supervisor already owns PR #%s; stop it before using --once", o.PR)
+			return ArmResult{}, fmt.Errorf("supervisor already owns PR #%s; stop it before using --once", o.PR)
 		}
-		return err
+		return ArmResult{}, err
 	}
 	_, _ = fmt.Fprintf(lock, "%d\n", os.Getpid())
 	_ = lock.Close()
 	defer func() {
 		_ = os.Remove(lockPath)
 	}()
+	// #1739: the detached child confirms its record as soon as it holds the lock,
+	// before any gh call. A rejected confirmation (a stale generation, a refused or
+	// stopped record, an unreadable one) ends it without supervising; the deferred
+	// lock removal above runs.
+	var sup *supervisionStore
+	owner := selfProc()
+	if handoff {
+		sup = openSupervision(dir)
+		if err := sup.confirm(repo, o.PR, gen, owner); err != nil {
+			return ArmResult{}, fmt.Errorf("supervision handoff rejected: %w", err)
+		}
+	}
 	s, err := readStrictForRun(path)
 	if err != nil {
-		return err
+		return ArmResult{}, err
 	}
 	if s.Repo != "" && (s.Repo != repo || (s.Agent != "" && s.Agent != o.Agent)) {
-		return errors.New("existing supervisor state belongs to different repository or agent")
+		return ArmResult{}, errors.New("existing supervisor state belongs to different repository or agent")
 	}
 	// Before the startup status write below, which would hide the old
 	// needs-input status the derivation keys on.
@@ -887,7 +1213,7 @@ func Run(o Options) error {
 	// which the supervisor is live but invisible to the guard (#787).
 	s.UpdatedAt = time.Now().UTC()
 	if err := save(path, s); err != nil {
-		return err
+		return ArmResult{}, err
 	}
 	// #1475: the branch update persists its attempt through this before the call,
 	// so a supervisor that dies mid-call restarts to find the pair already tried.
@@ -939,23 +1265,30 @@ func Run(o Options) error {
 			}
 			if o.Once {
 				s.PID = 0
-				return err
+				return ArmResult{}, err
 			}
 			waits.waitForNextTick(wait)
 			continue
 		}
 		if terminal {
 			_ = os.Remove(path)
-			return nil
+			// The PR is over: the owning child ends its own supervision record
+			// (owner and generation checked); it stays, so generations only grow.
+			if sup != nil {
+				if err := sup.stop(repo, o.PR, gen, &owner); err != nil {
+					fmt.Fprintf(os.Stderr, "babysit: PR #%s: the supervision record was not marked stopped: %v\n", o.PR, err)
+				}
+			}
+			return ArmResult{}, nil
 		}
 		if !o.Once {
 			recordNextCheck(&s, delay, settings)
 		}
 		if err := save(path, s); err != nil {
-			return err
+			return ArmResult{}, err
 		}
 		if o.Once {
-			return nil
+			return ArmResult{}, nil
 		}
 		waits.waitForNextTick(delay)
 	}
@@ -2438,6 +2771,12 @@ func stopRepo(repo, pr, explicit string, strict bool) (gonePID int, err error) {
 	}
 	cleanPR := strings.TrimPrefix(pr, "#")
 	path := statePath(dir, repo, cleanPR)
+	// #1739: a stop that succeeded ends the supervision record's current generation.
+	defer func() {
+		if err == nil {
+			recordStopped(dir, repo, cleanPR)
+		}
+	}()
 	// The host CLI reads leniently: an unreadable file is the documented recovery
 	// case for `stop`, so it is removed below instead of kept. The daemon's
 	// container-driven stop reads strictly and keeps it.
@@ -2605,9 +2944,32 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 	if err != nil {
 		return ipc.BabysitStatus{}, err
 	}
+	// #1739: the supervision record, read lock-free; an unreadable one is reported
+	// as such (path-free) beside the state rather than failing the status.
+	rec, hasRec, recErr := openSupervision(dir).read(repo, cleanPR)
+	var supervision *ipc.BabysitSupervision
+	switch {
+	case recErr != nil:
+		supervision = &ipc.BabysitSupervision{State: "unreadable", Reason: recErr.Error()}
+	case hasRec:
+		supervision = &ipc.BabysitSupervision{State: rec.State, Generation: rec.Generation, Reason: rec.Reason}
+	}
 	s, err := readStateStrict(statePath(dir, repo, cleanPR))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			// An arm that is requested, pending or refused has no state file to
+			// show: report it from the record. Confirmed or stopped without a state
+			// file is still no supervisor.
+			if hasRec && (rec.State == supRequested || rec.State == supPending || rec.State == supRefused) {
+				status := "arming"
+				if rec.State == supRefused {
+					status = "stopped"
+				}
+				return ipc.BabysitStatus{
+					PR: n, Repo: repo, Status: status, FixCap: fixCap,
+					Activity: activityOf(State{Status: status}, time.Now()), Supervision: supervision,
+				}, nil
+			}
 			return ipc.BabysitStatus{}, &classifiedError{class: ErrNoSupervisor, cause: err, msg: fmt.Sprintf("no supervisor found for PR #%s", cleanPR)}
 		}
 		return ipc.BabysitStatus{}, &classifiedError{class: ErrStateUnreadable, cause: err, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
@@ -2624,6 +2986,7 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 		Activity:            activityOf(s, time.Now()),
 		HoldReason:          holdReason,
 		HoldDetail:          holdDetail,
+		Supervision:         supervision,
 	}
 	// The next check is the supervisor's own schedule: a state with no live
 	// supervisor has none.

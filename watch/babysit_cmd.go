@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,7 +19,7 @@ import (
 
 // babysitUsage is the one-line usage hint for `cenci babysit <pr> --agent
 // ...`, printed to stderr on a malformed-CLI invocation (exit 2).
-const babysitUsage = "cenci babysit: usage: cenci babysit <pr> --agent <claude|codex> [--interval 15m] [--once] [--session <name>] [--dir <path>] [--tmux-socket <path>]"
+const babysitUsage = "cenci babysit: usage: cenci babysit <pr> --agent <claude|codex> [--interval 15m] [--once | --json] [--session <name>] [--dir <path>] [--tmux-socket <path>]"
 
 // parseBabysitArgs parses and validates the arguments for the main (non-
 // "stop") `cenci babysit <pr> --agent <agent> ...` invocation. It performs no
@@ -33,6 +34,7 @@ func parseBabysitArgs(args []string) (babysit.Options, bool) {
 	agent := fs.String("agent", "", "agent to launch for actionable work (claude or codex; OpenCode is temporarily disabled)")
 	interval := fs.Duration("interval", 15*time.Minute, "base polling interval")
 	once := fs.Bool("once", false, "run one tick in the foreground")
+	jsonOut := fs.Bool("json", false, "print the arm outcome as one JSON object (not with --once)")
 	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
 	session := fs.String("session", "", "tmux session every launch() call targets (default: resolved from the current tmux pane at arm time)")
 	dir := fs.String("dir", "", "working directory every launch() call's window starts in (default: resolved from the local repo root at arm time)")
@@ -47,12 +49,34 @@ func parseBabysitArgs(args []string) (babysit.Options, bool) {
 	if len(fs.Args()) != 0 || (*agent != "claude" && *agent != "codex" && *agent != "opencode") {
 		return babysit.Options{}, false
 	}
+	// --json reports an arm; a foreground --once tick has none (#1739).
+	if *jsonOut && *once {
+		return babysit.Options{}, false
+	}
 	// A shape-invalid socket is a usage error, never a silent fallback to the
 	// ambient server (#1431).
 	if *tmuxSocket != "" && !tmux.ValidSocket(*tmuxSocket) {
 		return babysit.Options{}, false
 	}
-	return babysit.Options{PR: pr, Agent: *agent, Interval: *interval, Once: *once, StateDir: *stateDir, Session: *session, Dir: *dir, TmuxSocket: *tmuxSocket}, true
+	return babysit.Options{PR: pr, Agent: *agent, Interval: *interval, Once: *once, StateDir: *stateDir, Session: *session, Dir: *dir, TmuxSocket: *tmuxSocket, JSON: *jsonOut}, true
+}
+
+// runBabysitArmJSON implements `cenci babysit <pr> --json` (#1739): it arms through
+// babysit.Arm and prints exactly one object with the keys outcome, pr, repo,
+// generation, where and reason (HTML escaping off, so a reason reads as written).
+// Exit 0 for confirmed and duplicate, 1 for pending, unknown and refused. The
+// human error text is not printed: the object carries the reason.
+func runBabysitArmJSON(opts babysit.Options) {
+	res, _ := babysit.Arm(opts)
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(res); err != nil {
+		fmt.Fprintf(os.Stderr, "cenci babysit: %v\n", err)
+		os.Exit(1)
+	}
+	if res.Outcome != babysit.OutcomeConfirmed && res.Outcome != babysit.OutcomeDuplicate {
+		os.Exit(1)
+	}
 }
 
 // babysitResetArgs is what parseBabysitResetArgs returns: the PR (without a
@@ -362,6 +386,10 @@ func runBabysit(args []string) {
 		os.Exit(2)
 	}
 	installBabysitCapability()
+	if opts.JSON {
+		runBabysitArmJSON(opts)
+		return
+	}
 	if err := babysit.Run(opts); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci babysit: %v\n", err)
 		os.Exit(1)
