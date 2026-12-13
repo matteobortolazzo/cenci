@@ -1133,6 +1133,13 @@ through the selected agent's CLI (a no-op for an empty list; see
 Claude home volumes are migrated off the old `muxwatch`/`ccflow` plugins and the
 renamed `claude-tools` marketplace at the same time.
 
+Claude plugins are installed at `--scope user`, because user scope is the only scope that
+applies to every project path, `/workspace` and every worktree under it included. A
+`local`/`project` record (for example from an interactive `/plugin install` in
+`/workspace`) applies to that one project path only; it is refreshed per scope alongside
+the user record and never replaces it, and a volume holding only such a record still gets
+the user-scope install. `managed` records are never touched.
+
 Codex validates plugin hook files by hash. A new Codex session loads newly installed
 plugins, but if an update changes `hooks.json`, open `/hooks` in Codex and trust the
 pending cenci-watch hooks again. This trust decision is intentionally interactive and
@@ -1249,7 +1256,12 @@ Nothing to do normally: on each container start the entrypoint uses the selected
 agent's native CLI to refresh the `cenci` marketplace and update the configured plugins
 (default both `cenci` and `cenci-watch`, see
 [Plugin selection](#plugin-selection-sandboxplugins)) in that agent's home volume
-(TTL-gated to 30 minutes).
+(TTL-gated to 30 minutes). For Claude, every install record of a plugin is checked
+against the marketplace version on its own: each stale `user`, `project` or `local` record
+gets one `claude plugin update <plugin> --scope <scope>` (a `local`/`project` update runs
+from the record's `projectPath` and is skipped with a warning if that directory is gone),
+so a stale `user` record is refreshed even when a `local` record is current. `managed`
+records are never touched.
 To force provisioning of anything missing and refresh immediately — e.g. right
 after merging a plugin change — run the following (it acts on the container's configured
 plugin list, so an empty list makes it a no-op for Claude and Codex):
