@@ -180,6 +180,7 @@ func TestSandboxUpdateAgent_UsageErrorsMakeNoRuntimeCalls(t *testing.T) {
 		{"sandbox", "update-agent", "--all", "--agent", "codex"},
 		{"sandbox", "update-agent", "--all", "--version", "1.2.3"},
 		{"sandbox", "update-agent", "--all", "--unpin"},
+		{"sandbox", "update-agent", "--no-build"},
 		// #709: --unpin clears the pin and updates to latest, so a
 		// simultaneous --version (which would instead re-pin to that
 		// version) is a conflicting-input usage error.
@@ -350,6 +351,44 @@ func TestSandboxUpdateAgent_All_NeverBootstraps_OnlyRefreshesExistingVolume(t *t
 	}
 	if count != 2 {
 		t.Fatalf("expected exactly two updater calls (claude in both docker and podman, which both own the volume; codex/opencode never bootstrapped), got %d; calls:\n%s", count, strings.Join(lines, "\n"))
+	}
+}
+
+// The installer's image check can refer to a repo image. Each runtime's
+// shared updater needs its own current monolith, even with no repo in scope.
+func TestSandboxUpdateAgent_AllNoBuild(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		wantError bool
+	}{
+		{"missing", "FAKE_IMAGES_DOCKER=", false},
+		{"stale", "FAKE_IMAGE_BASE_VERSION_DOCKER=old", false},
+		{"inspect failed", "FAKE_IMAGE_INSPECT_EXIT_DOCKER=1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			dockerLog, podmanLog := writeScriptedRuntimePair(t, dir)
+			cmd := exec.Command(binaryPath, "sandbox", "update-agent", "--all", "--no-build")
+			cmd.Env = append(batchEnv(t, dir, writeAssetFixture(t)),
+				"FAKE_VOLUMES=cenci-agent-cli-claude\ncenci-agent-cli-codex\n", tc.env)
+			cmd.Dir = t.TempDir()
+			out, err := cmd.CombinedOutput()
+			if (err != nil) != tc.wantError {
+				t.Fatalf("update-agent --all --no-build: %v\n%s", err, out)
+			}
+			docker := callLogLines(t, dockerLog)
+			if !anyLineContains(docker, "images ") || anyLineContains(docker, "build ") || anyLineContains(docker, "run ") {
+				t.Fatalf("expected read-only Docker check, got %v", docker)
+			}
+			podman := callLogLines(t, podmanLog)
+			if anyLineContains(podman, "build ") || !anyLineContains(podman, "update claude --skip-if-pinned") ||
+				!anyLineContains(podman, "update codex --skip-if-pinned") {
+				t.Fatalf("expected both updates on current Podman image, got %v", podman)
+			}
+			if !tc.wantError && (strings.Count(string(out), "cenci sandbox update-agent --all") != 1 || !strings.Contains(string(out), "docker")) {
+				t.Fatalf("expected one Docker recovery hint, got %s", out)
+			}
+		})
 	}
 }
 

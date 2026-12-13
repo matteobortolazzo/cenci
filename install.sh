@@ -411,10 +411,10 @@ installed_plugin_version() {
 	esac
 }
 
-# The plain log keeps one line per action. In a terminal, collect only
-# confirmed successes in selection order. Failures still print immediately.
+# Keep successful actions until the final client inventories confirm them.
+# Failures still print immediately, including in the plain log.
 plugin_result() {
-	local label="$1" plugin="$2" action="$3" old="${4:-}" new="${5:-}" result
+	local label="$1" action="$2" old="${3:-}" new="${4:-}" result
 	result="$action"
 	if [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ]; then
 		result="$old → $new"
@@ -423,9 +423,7 @@ plugin_result() {
 	elif [ -n "$new" ]; then
 		result="updated to $new"
 	fi
-	if [ "$TUI" -eq 0 ]; then
-		ok "$label: $plugin $result"
-	elif [ "$label" = Claude ]; then
+	if [ "$label" = Claude ]; then
 		claude_results[row]="$result"
 	else
 		codex_results[row]="$result"
@@ -440,7 +438,7 @@ plugin_table() {
 		# Stack the two results to avoid wrapping a version transition.
 		for p in $SELECTED; do
 			printf '  %s%s%s\n' "$BOLD" "$(plugin_label "$p")" "$RESET"
-			printf '    Claude Code   %s\n    Codex         %s\n' "${claude_results[i]:-—}" "${codex_results[i]:-—}"
+			printf '   %-12s%s\n' "Claude Code" "${claude_results[i]:-—}" Codex "${codex_results[i]:-—}"
 			i=$((i + 1))
 		done
 	else
@@ -1512,7 +1510,11 @@ run_doctor() {
 			warn "lazyboards PATH resolution needs attention"
 		fi
 	elif [ "$BOARD_SOURCE" = external ]; then
-		ok "lazyboards installed at $BOARD_BIN (managed externally)"
+		if type -P lazyboards >/dev/null; then
+			ok "lazyboards installed at $BOARD_BIN (managed externally)"
+		else
+			warn "lazyboards is outside PATH. Add ${BOARD_BIN%/*} to PATH to use it."
+		fi
 	elif [ "$MODE" = doctor ]; then
 		warn "lazyboards not installed — optional; install with: cenci-installer --lazyboards"
 	elif [ "$LAZYBOARDS" = yes ]; then
@@ -1631,7 +1633,7 @@ setup_choices() {
 	fi
 	case "$HOST_PERMISSIONS" in
 	ask) add_choice grants no "Allow all host gh commands" "Includes GitHub API writes" ;;
-	yes) fixed+=("Allow all host gh commands including API writes") ;;
+	yes) fixed+=("Allow all host gh commands · includes API writes") ;;
 	esac
 }
 
@@ -1676,6 +1678,9 @@ draw_review() {
 	if [ "$spacious" -eq 1 ]; then printf '\n'; fi
 	install_heading Install review
 	for note in ${fixed[@]+"${fixed[@]}"}; do
+		if [ "$((${#note} + 4))" -gt "$TERM_COLUMNS" ]; then
+			note="${note/ · /$'\n    '}"
+		fi
 		if [ "$TERM_COLUMNS" -lt 40 ]; then
 			printf '  %s\n' "$note"
 		else
@@ -1784,7 +1789,7 @@ read_review_key() {
 # process to recover if the terminal disappears during the review.
 review_install() {
 	local -a choice_id choice_state choice_label choice_hint fixed
-	local count=0 focus=0 key part spacious=1 narrow=0 fullscreen=0 resized=1
+	local count=0 focus=0 key part number_prefix="" spacious=1 narrow=0 fullscreen=0 resized=1
 	local ANSI="$ANSI"
 	setup_choices
 	clear_progress
@@ -1795,7 +1800,15 @@ review_install() {
 		if [ "$resized" -eq 1 ]; then resized=0; review_layout; fi
 		draw_review
 		if [ "$ANSI" -eq 1 ]; then
+			number_prefix=""
 			read_review_key || continue
+			# WINCH may arrive during the single-key read. If the next
+			# layout uses numbered lines, keep the digit with its newline
+			# so that Enter finishes the toggle instead of approving setup.
+			if [ "$resized" -eq 1 ] && [[ "$key" = [0-9] ]]; then
+				number_prefix="$key"
+				continue
+			fi
 			if [ "$key" = $'\033' ]; then
 				IFS= read -rsn1 -t 1 part </dev/tty || cancel_review
 				[[ "$part" = '[' || "$part" = O ]] || cancel_review
@@ -1803,11 +1816,14 @@ review_install() {
 				case "$part" in A) key=k ;; B) key=j ;; *) continue ;; esac
 			fi
 		else
+			printf '%s' "$number_prefix"
 			IFS= read -r key </dev/tty || cancel_review
+			key="$number_prefix$key"
+			number_prefix=""
 		fi
 		case "$key" in
 		"" | $'\r') break ;;
-		q | Q | $'\004') cancel_review ;;
+		q | Q | $'\004' | $'\033') cancel_review ;;
 		esac
 		[ "$count" -gt 0 ] || continue
 		if [ "$ANSI" -eq 0 ]; then
@@ -1980,7 +1996,7 @@ step_reconcile_plugins() {
 			if plugin_installed "$p"; then
 				old="$(installed_plugin_version claude "$p")"
 				if plugin_cmd update "$p"; then
-					plugin_result "Claude" "$p" updated "$old" "$(installed_plugin_version claude "$p")"
+					plugin_result Claude updated "$old" "$(installed_plugin_version claude "$p")"
 				else
 					fail "Claude: $p failed to update. Run manually: claude plugin update $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -1992,7 +2008,7 @@ step_reconcile_plugins() {
 					INSTALL_FAILED=1
 					break
 				elif plugin_cmd install "$p"; then
-					plugin_result "Claude" "$p" installed
+					plugin_result Claude installed
 				else
 					fail "Claude: $p failed to install. Run manually: claude plugin install $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -2009,7 +2025,7 @@ step_reconcile_plugins() {
 			if codex_plugin_installed "$p"; then
 				old="$(installed_plugin_version codex "$p")"
 				if codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					plugin_result "Codex" "$p" updated "$old" "$(installed_plugin_version codex "$p")"
+					plugin_result Codex updated "$old" "$(installed_plugin_version codex "$p")"
 				else
 					fail "Codex: $p failed to update. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -2021,7 +2037,7 @@ step_reconcile_plugins() {
 					INSTALL_FAILED=1
 					break
 				elif codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					plugin_result "Codex" "$p" installed
+					plugin_result Codex installed
 				else
 					fail "Codex: $p failed to install. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
 					INSTALL_FAILED=1
@@ -2043,6 +2059,7 @@ prune_selected_to_installed() {
 		active=0
 		if claude_lists_plugin "$p" "$claude_list"; then
 			active=1
+			if [ -n "${claude_results[i]:-}" ]; then detail_ok "Claude: $p ${claude_results[i]}"; fi
 		elif [ -n "${claude_results[i]:-}" ]; then
 			claude_results[i]="unconfirmed"
 			fail "Claude Code could not confirm $p. Check claude plugin list."
@@ -2050,6 +2067,7 @@ prune_selected_to_installed() {
 		fi
 		if codex_lists_plugin "$p" "$codex_list"; then
 			active=1
+			if [ -n "${codex_results[i]:-}" ]; then detail_ok "Codex: $p ${codex_results[i]}"; fi
 		elif [ -n "${codex_results[i]:-}" ]; then
 			codex_results[i]="unconfirmed"
 			fail "Codex could not confirm $p. Check codex plugin list."
@@ -2149,7 +2167,12 @@ step_sandbox_setup() {
 			return 0
 		fi
 		if [ "$MODE" = update ]; then
-			say "  ${DIM}Image may be stale. Run cenci sandbox build.${RESET}"
+			if [ "$TERM_COLUMNS" -lt 46 ]; then
+				say "  ${DIM}Image may be stale.${RESET}"
+				say "  Run cenci sandbox build."
+			else
+				say "  ${DIM}Image may be stale. Run cenci sandbox build.${RESET}"
+			fi
 			return 0
 		fi
 	fi
@@ -2170,7 +2193,7 @@ step_sandbox_setup() {
 # Preserve child diagnostics as they arrive. Avoid announcing a successful
 # refresh when the child actually found no running containers or volumes.
 run_refresh() {
-	local line
+	local line chunk limit=$((TERM_COLUMNS - 2))
 	step "$1"
 	shift
 	if [ "$TUI" -eq 0 ]; then
@@ -2178,6 +2201,16 @@ run_refresh() {
 		return
 	fi
 	"$@" 2>&1 | while IFS= read -r line || [ -n "$line" ]; do
+		# Break at spaces in narrow panes. Leave long, indivisible paths
+		# and identifiers intact so they can still be copied.
+		while [ "$limit" -gt 0 ] && [ "${#line}" -gt "$limit" ]; do
+			chunk="${line:0:limit+1}"
+			[[ "$chunk" = *' '* ]] || break
+			chunk="${chunk% *}"
+			[ -n "$chunk" ] || break
+			say "  $chunk"
+			line="${line:${#chunk}+1}"
+		done
 		say "  $line"
 	done
 	return "${PIPESTATUS[0]}"
@@ -2206,9 +2239,7 @@ step_sandbox_refresh_plugins() {
 		return 0
 	fi
 
-	if run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all; then
-		detail_ok "refreshed plugins in running sandbox containers"
-	else
+	if ! run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all; then
 		warn "'$cenci_bin sandbox update-plugins --all' did not succeed — refresh running sandboxes manually with: cenci sandbox update-plugins --all"
 	fi
 }
@@ -2233,10 +2264,23 @@ step_sandbox_update_agents() {
 		return 0
 	fi
 
-	if run_refresh "Refreshing shared agent CLI volumes" "$cenci_bin" sandbox update-agent --all; then
-		detail_ok "refreshed shared agent CLI volumes"
-	else
-		warn "'$cenci_bin sandbox update-agent --all' did not succeed — refresh the shared agent CLI volumes manually with: cenci sandbox update-agent --all"
+	# The agent updater uses a shared image on each owning runtime, which
+	# can be stale even when the current repo's image passed build --check.
+	set -- sandbox update-agent --all
+	if [ "$BUILD_IMAGE" != yes ]; then
+		# A pinned older client would print its entire usage and reject
+		# --no-build. Never retry without the user's build restriction.
+		local help
+		if ! help="$(run_bounded 5 "$cenci_bin" sandbox update-agent --help 2>&1)" ||
+			! grep -Eq '^[[:space:]]+--?no-build([[:space:]]|$)' <<<"$help"; then
+			warn "Agent refresh deferred. This cenci version may build an image."
+			say "  When ready to build, run cenci sandbox update-agent --all."
+			return 0
+		fi
+		set -- "$@" --no-build
+	fi
+	if ! run_refresh "Refreshing shared agent CLI volumes" "$cenci_bin" "$@"; then
+		warn "'$cenci_bin $*' did not succeed — refresh the shared agent CLI volumes manually with: cenci sandbox update-agent --all"
 	fi
 }
 
@@ -2714,9 +2758,33 @@ detect_lazyboards() {
 		else
 			BOARD_SOURCE=external # An unreadable binary is never safe to replace.
 		fi
-	elif BOARD_BIN="$(type -P lazyboards)" && [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ]; then
+	elif [ -L "$BOARD_BIN" ] && [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ]; then
+		BOARD_SOURCE=external
+	elif BOARD_BIN="$(external_lazyboards_path)"; then
 		BOARD_SOURCE=external
 	fi
+}
+
+# A second installation may share config even when cenci's copy comes
+# first on PATH. A non-login shell can also omit Go's bin directory.
+external_lazyboards_path() {
+	local path dir root="${GOPATH:-}" managed="$HOME/.local/bin/lazyboards"
+	while IFS= read -r path; do
+		if [ -f "$path" ] && [ -x "$path" ] && ! [ "$path" -ef "$managed" ]; then
+			printf '%s\n' "$path"
+			return 0
+		fi
+	done < <(type -aP lazyboards 2>/dev/null)
+	root="${root%%:*}"
+	for dir in "${GOBIN:-}" "${root:+$root/bin}" "$HOME/go/bin"; do
+		[[ "$dir" = /* ]] || continue
+		path="$dir/lazyboards"
+		if [ -f "$path" ] && [ -x "$path" ] && ! [ "$path" -ef "$managed" ]; then
+			printf '%s\n' "$path"
+			return 0
+		fi
+	done
+	return 1
 }
 
 # lazyboards_latest_version resolves the newest release by following the
@@ -2947,6 +3015,8 @@ lazyboards_installed_version() {
 # install the binary at ~/.local/bin/lazyboards.
 install_lazyboards_binary() {
 	local ver="$1" goos sumtool archive url_base tmp sum dest_dir dest staged staged_ver
+	local replace=-n
+	if [ "$BOARD_SOURCE" = cenci ]; then replace=-f; fi
 	case "$OS" in
 	macos) goos=darwin ;;
 	*) goos=linux ;;
@@ -3016,58 +3086,101 @@ install_lazyboards_binary() {
 		rm -rf "$tmp"
 		return 1
 	fi
-	if ! mv -f "$staged" "$dest"; then
+	# A separate install may have finished while the release downloaded.
+	# Only a previously managed file is eligible for replacement. With
+	# mv -n, a skipped move can exit successfully and leave the stage behind.
+	detect_lazyboards
+	if [ "$BOARD_SOURCE" = external ]; then
+		rm -f "$staged"
+		rm -rf "$tmp"
+		return 0
+	fi
+	if ! mv "$replace" "$staged" "$dest" || [ -e "$staged" ]; then
 		fail "lazyboards: could not atomically install to $dest"
 		rm -f "$staged"
 		rm -rf "$tmp"
 		return 1
 	fi
 	rm -rf "$tmp"
-	ok "lazyboards v${ver} installed → ~/.local/bin/lazyboards"
+	BOARD_SOURCE=cenci
+	BOARD_BIN="$dest"
+	managed_lazyboards_result "$ver" installed
+}
+
+managed_lazyboards_result() {
+	local label="lazyboards · managed copy" result="v$1 · $2"
+	if [ "$TUI" -eq 1 ]; then
+		if [ "$((5 + ${#label} + ${#result}))" -gt "$TERM_COLUMNS" ]; then
+			ok "$label"
+			say "    $result"
+		else
+			ok "$label $result"
+		fi
+	elif [ "$2" = installed ]; then
+		ok "lazyboards v$1 installed → ~/.local/bin/lazyboards"
+	else
+		ok "Managed lazyboards v$1 is already up to date"
+	fi
 }
 
 verify_lazyboards_resolution() {
 	local managed="$HOME/.local/bin/lazyboards" resolved
 	resolved="$(type -P lazyboards || true)"
-	if [ -z "$resolved" ]; then
+	if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
 		fail "lazyboards installed at $managed, but ~/.local/bin is not on PATH"
 		return 1
 	fi
 	if ! [ "$resolved" -ef "$managed" ]; then
-		fail "$resolved shadows the managed lazyboards at $managed — remove the older copy or put ~/.local/bin first on PATH"
-		return 1
+		# A separate install can intentionally take precedence. Identify
+		# the active command without implying we updated that copy.
+		if [ "$TUI" -eq 1 ]; then
+			say "    PATH uses an external copy."
+		else
+			ok "PATH uses $resolved (managed externally)"
+			say "    cenci manages $managed"
+		fi
+		return 0
 	fi
 	detail_ok "lazyboards command resolves to the managed binary"
 }
 
-step_lazyboards_setup() {
+refresh_lazyboards() {
 	local installed_ver latest_ver
-	[ "$LAZYBOARDS" != no ] || return 0
-	# Even an explicit request is satisfied by a working external command.
-	# Installing a second copy would create a permanent PATH conflict.
-	if [ "$BOARD_SOURCE" = external ]; then
-		if [ "$MODE" = update ]; then ok "lazyboards · managed externally"; fi
-		return 0
-	fi
-	[ "$BOARD_SOURCE" = cenci ] || [ "$LAZYBOARDS" = yes ] || return 0
-
 	step "Setting up lazyboards"
 	installed_ver="$(lazyboards_installed_version || true)"
 	if ! latest_ver="$(lazyboards_latest_version)"; then
 		fail "could not resolve the latest lazyboards release — see https://github.com/${LAZYBOARDS_REPO}/releases"
-		INSTALL_FAILED=1
-		return 0
+		return 1
 	fi
 	if [ -n "$installed_ver" ] && [ "$installed_ver" = "$latest_ver" ]; then
-		ok "lazyboards v${installed_ver} is already up to date"
-	elif ! install_lazyboards_binary "$latest_ver"; then
-		INSTALL_FAILED=1
-		return 0
+		managed_lazyboards_result "$installed_ver" current
+	else
+		install_lazyboards_binary "$latest_ver"
 	fi
-	BOARD_SOURCE=cenci
-	BOARD_BIN="$HOME/.local/bin/lazyboards"
-	if ! verify_lazyboards_resolution; then
-		INSTALL_FAILED=1
+}
+
+step_lazyboards_setup() {
+	[ "$LAZYBOARDS" != no ] || return 0
+	# The review, plugin installs and sandbox build may have taken minutes.
+	# Refresh ownership before probing a binary or requesting a release.
+	detect_lazyboards
+	if [ "$BOARD_SOURCE" = cenci ] || { [ "$BOARD_SOURCE" = absent ] && [ "$LAZYBOARDS" = yes ]; }; then
+		if ! refresh_lazyboards; then
+			INSTALL_FAILED=1
+			return 0
+		fi
+	fi
+	if [ "$BOARD_SOURCE" = cenci ]; then
+		verify_lazyboards_resolution || INSTALL_FAILED=1
+	elif [ "$BOARD_SOURCE" = external ]; then
+		if ! type -P lazyboards >/dev/null; then
+			if [ "$LAZYBOARDS" = yes ]; then
+				fail "lazyboards is outside PATH. Add ${BOARD_BIN%/*} to PATH to use it."
+				INSTALL_FAILED=1
+			fi
+		elif [ "$MODE" = update ]; then
+			if [ "$TERM_COLUMNS" -lt 35 ]; then ok "lazyboards · external"; else ok "lazyboards · managed externally"; fi
+		fi
 	fi
 }
 
@@ -3163,15 +3276,20 @@ terminal_summary() {
 	fi
 	say "  ${GREEN}${BOLD}$action complete${RESET}"
 	if [ "$MODE" = update ]; then
-		say "  Restart agent sessions to load changes."
+		say "  Restart agent sessions."
 	else
-		say "  Run ${BOLD}cenci doctor${RESET} to check your setup."
+		say "  Check setup with ${BOLD}cenci doctor${RESET}."
 		if selected cenci && [ "$HAS_CLAUDE" -eq 1 ]; then
-			say "  Run ${BOLD}/cenci:configure${RESET} in Claude Code to set up a project."
+			if [ "$TERM_COLUMNS" -lt 58 ]; then
+				say "  In Claude Code, run"
+				say "  ${BOLD}/cenci:configure${RESET}."
+			else
+				say "  Run ${BOLD}/cenci:configure${RESET} in Claude Code to set up a project."
+			fi
 		fi
 	fi
 	if [ "$HAS_CODEX" -eq 1 ]; then
-		say "  Review Codex hooks with ${BOLD}/hooks${RESET}."
+		say "  Check Codex hooks with ${BOLD}/hooks${RESET}."
 	fi
 	say ""
 }
@@ -3254,7 +3372,11 @@ collect_uninstall_targets() {
 	fi
 	say "  • desktop bar widgets for any detected bar (GNOME/Plasma/DMS/noctalia/SwiftBar)"
 	if [ "$LAZYBOARDS" = yes ] && [ "$BOARD_SOURCE" != external ]; then
-		say "  • cenci-managed lazyboards and ${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml (--lazyboards)"
+		if external_lazyboards_path >/dev/null; then
+			say "  • cenci-managed lazyboards binary only (--lazyboards)"
+		else
+			say "  • cenci-managed lazyboards and ${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml (--lazyboards)"
+		fi
 	fi
 }
 
@@ -3818,12 +3940,13 @@ uninstall_tmux_defaults() {
 # an interactive prompt defaulting to no. Declined/absent leaves the managed
 # binary and its config untouched.
 uninstall_lazyboards() {
-	local do_remove=0
+	local do_remove=0 question="Also remove lazyboards and its config?"
 	[ "$BOARD_SOURCE" != external ] || return 0
 	if [ "$LAZYBOARDS" = yes ]; then
 		do_remove=1
 	elif [ "$LAZYBOARDS" = ask ] && [ "$INTERACTIVE" -eq 1 ]; then
-		if ask_yn "Also remove lazyboards and its config?" n; then
+		if external_lazyboards_path >/dev/null; then question="Also remove the cenci-managed lazyboards binary?"; fi
+		if ask_yn "$question" n; then
 			do_remove=1
 		fi
 	fi
@@ -3838,8 +3961,11 @@ uninstall_lazyboards() {
 			ok "removed $bin"
 		else
 			warn "could not remove $bin — remove it manually: rm $bin"
+			return 0
 		fi
 	fi
+	# The managed binary is gone. Keep config for any remaining command.
+	if external_lazyboards_path >/dev/null; then return 0; fi
 	cfg="${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml"
 	if [ -e "$cfg" ]; then
 		if rm -f "$cfg"; then
@@ -4101,8 +4227,34 @@ install_host_ccline() {
 	HOST_CCLINE_BIN="$dest"
 }
 
+setup_codex_host_permissions() {
+	local rules="${CODEX_HOME:-$HOME/.codex}/rules/cenci-host.rules" tmp
+	local policy='# Managed by cenci host permissions
+prefix_rule(pattern=["gh"], decision="allow")'
+	# A managed header can survive manual edits. Keep any added prompt or
+	# deny rules, and leave an exact copy alone on subsequent runs.
+	if [ -e "$rules" ] || [ -L "$rules" ]; then
+		if [ -f "$rules" ] && [ ! -L "$rules" ] && printf '%s\n' "$policy" | cmp -s - "$rules"; then
+			return 0
+		fi
+		fail "Existing Codex rules at $rules differ from cenci defaults. Review them before enabling host gh access."
+		return 1
+	fi
+	if ! mkdir -p "${rules%/*}" || ! tmp="$(mktemp "${rules}.XXXXXX")"; then
+		fail "Could not prepare Codex rules at $rules"
+		return 1
+	fi
+	# Publish without replacing a rules file created during setup.
+	if ! printf '%s\n' "$policy" >"$tmp" || ! chmod 600 "$tmp" || ! ln "$tmp" "$rules"; then
+		rm -f "$tmp"
+		fail "Could not install Codex rules at $rules"
+		return 1
+	fi
+	rm -f "$tmp"
+}
+
 step_host_setup() {
-	local settings rules tmp command
+	local settings command
 	settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
 	if [ "$HAS_CLAUDE" -eq 1 ] && [ "$HOST_CCLINE" = yes ]; then
 		step "Host Claude status line"
@@ -4134,16 +4286,7 @@ step_host_setup() {
 			host_settings_update "$settings" '.permissions.allow = (((.permissions.allow // []) + ["Bash(gh:*)"]) | unique)' '' || INSTALL_FAILED=1
 		fi
 		if [ "$HAS_CODEX" -eq 1 ]; then
-			rules="${CODEX_HOME:-$HOME/.codex}/rules/cenci-host.rules"
-			if [ -L "$rules" ] || { [ -e "$rules" ] && { [ ! -f "$rules" ] || ! grep -qx '# Managed by cenci host permissions' "$rules"; }; }; then
-				fail "host permissions: $rules is not a cenci-managed regular file; left untouched"
-				INSTALL_FAILED=1
-			elif mkdir -p "$(dirname "$rules")" && tmp="$(mktemp "${rules}.XXXXXX")"; then
-				if ! printf '%s\n' '# Managed by cenci host permissions' 'prefix_rule(pattern=["gh"], decision="allow")' >"$tmp" ||
-					! chmod 600 "$tmp" || ! mv "$tmp" "$rules"; then
-					INSTALL_FAILED=1; rm -f "$tmp"
-				fi
-			else INSTALL_FAILED=1; fi
+			setup_codex_host_permissions || INSTALL_FAILED=1
 		fi
 		if [ "$INSTALL_FAILED" -eq 0 ]; then
 			ok "GitHub setup finished; existing deny/prompt policies still apply. Restart host clients to load settings."
@@ -4472,8 +4615,8 @@ if [ "$MODE" = update ] && [ -z "$CENCI_REF" ]; then
 	fi
 fi
 
-if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
 if [ "$MODE" = install ]; then
+	if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
 	if [ "$TUI" -eq 1 ]; then
 		step "Checking your setup"
 		check_install

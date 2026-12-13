@@ -610,10 +610,14 @@ assert_has_line_matching "${WORK}/header.txt" "cenci-watch.*(mandatory|required)
 # Keep stdin occupied by the verified installer path. Menu input must come
 # from the controlling terminal and must never be consumed by the bootstrap.
 run_review() {
-    local name="$1" keys="$2" args ccline=--no-host-ccline
+    local name="$1" keys="$2" args ccline=--no-host-ccline board=--no-lazyboards
     shift 2
     prepare_case "${name}" claude
     ln -s "$(command -v stty)" "${CASE_BIN}/stty"
+    if [[ -n "${TEST_EXTERNAL_BOARD:-}" ]]; then
+        board=""
+        ln -s /bin/true "${CASE_BIN}/lazyboards"
+    fi
     if [[ -n "${TEST_CCLINE:-}" ]]; then
         ccline=""
         printf '#!/bin/sh\nexit 0\n' >"${CASE_BIN}/ccline"
@@ -632,12 +636,12 @@ EOF
     printf -v args '%q ' "$@"
     cat >"${CASE_DIR}/start" <<EOF
 #!/bin/sh
-stty cols 80 rows 24 || exit 1
+stty cols ${TEST_COLS:-80} rows 24 || exit 1
 exec env -i HOME="${CASE_HOME}" PATH="${CASE_BIN}:${CASE_HOME}/.local/bin" TERM=xterm-256color NO_COLOR=1 \
     TEST_NO_INSTALL="${TEST_NO_INSTALL:-}" \
     ROOT="${ROOT}" CALLS_FILE="${CASE_CALLS}" CURL_LOG="${CASE_CURL_LOG}" COSIGN_LOG="${CASE_DIR}/cosign-log" \
     CLAUDE_MARKETPLACE_FILE="${CASE_DIR}/claude-marketplace" CLAUDE_INSTALLED_FILE="${CASE_DIR}/claude-installed" \
-    bash -s -- --only cenci-watch --no-lazyboards ${ccline} --no-login-service ${args} <"${ROOT}/install.sh"
+    bash -s -- --only cenci-watch ${board} ${ccline} --no-login-service ${args} <"${ROOT}/install.sh"
 EOF
     chmod +x "${CASE_DIR}/start"
     set +e
@@ -657,6 +661,18 @@ assert_not_contains "${CASE_CALLS}" 'marketplace add'
 assert_not_contains "${CASE_CALLS}" 'plugin install'
 [[ ! -e "${CASE_HOME}/.claude/settings.json" && ! -L "${CASE_HOME}/.local/bin/cenci" ]]
 
+echo "case: fixed external board and host permission notes fit a 32-column review"
+TEST_COLS=32 TEST_EXTERNAL_BOARD=1 run_review fixed-narrow 'q\n' --host-permissions
+assert_exit 130
+assert_contains "${CASE_OUTPUT}" 'lazyboards'
+assert_contains "${CASE_OUTPUT}" 'API writes'
+python3 - "${CASE_OUTPUT}" <<'PY'
+import re, sys
+data = re.sub(rb"\033\[[0-9;?]*[a-zA-Z]", b"", open(sys.argv[1], "rb").read()).decode()
+notes = [line for line in data.splitlines() if "lazyboards" in line or "API writes" in line]
+assert all(len(line) <= 32 for line in notes), notes
+PY
+
 echo "case: shrinking the terminal restores the cursor and keeps the selected options"
 run_review resize 'q\n' --no-build
 assert_exit 130
@@ -675,6 +691,15 @@ def through(needle):
         assert select.select([tty], [], [], 5)[0], (needle, seen[-500:])
         seen += os.read(tty, 4096)
     return seen
+
+def shrink_during_read():
+    through(b"q Cancel")
+    deadline = time.monotonic() + 3
+    while termios.tcgetattr(tty)[3] & termios.ICANON:
+        assert time.monotonic() < deadline, "single-key reader never started"
+        time.sleep(0.01)
+    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
+    time.sleep(0.1)
 
 pid, tty = start()
 try:
@@ -696,7 +721,9 @@ try:
     assert max(map(len, lines)) <= 32, lines
     os.write(tty, b"1\n")
     assert b"1 selected" in through(b"Type a number")
-    os.write(tty, b"q\n")
+    # In numbered mode Escape is line buffered. Its newline must cancel
+    # even with another (otherwise approving) Enter queued behind it.
+    os.write(tty, b"\x1b\n\n")
     through(b"Cancelled")
     assert os.waitpid(pid, 0)[1] == 130 << 8
 finally:
@@ -706,9 +733,19 @@ finally:
 # when followed immediately by Enter before the resized screen appears.
 pid, tty = start()
 try:
-    through(b"q Cancel")
-    fcntl.ioctl(tty, termios.TIOCSWINSZ, struct.pack("HHHH", 6, 32, 0, 0))
-    time.sleep(0.1)
+    shrink_during_read()
+    os.write(tty, b"q\n")
+    assert os.waitpid(pid, 0)[1] == 130 << 8
+finally:
+    os.close(tty)
+
+# The old single-key reader may consume the first digit. Its newline
+# belongs to the toggle and cannot authorize the installation.
+pid, tty = start()
+try:
+    shrink_during_read()
+    os.write(tty, b"1\n")
+    through(b"0 selected")
     os.write(tty, b"q\n")
     assert os.waitpid(pid, 0)[1] == 130 << 8
 finally:
