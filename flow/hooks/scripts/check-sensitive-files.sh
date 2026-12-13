@@ -1,4 +1,8 @@
 #!/bin/sh
+# Keep a channel for fixed denials even when parser stderr is suppressed.
+true 8>&2 || exec 2>/dev/null  # stderr may already be closed
+exec 8>&2
+
 # PreToolUse hook: warn before writing to sensitive files (env files,
 # credentials/secrets/keys, SSH/keystore files). Runs unconditionally in
 # every repo — unlike guard-main-worktree.sh, this hook does not gate on
@@ -528,10 +532,14 @@ elif [ -n "$TOOL_COMMAND" ]; then
         BWT_EXTRACT_STATUS=$?
         ;;
     esac
+    if [ "$BWT_EXTRACT_STATUS" -eq 8 ]; then
+      trap '' PIPE
+      _guard_reason=unverifiable/parser
+      printf 'BLOCKED: [%s] Shell inspection failed. Check the installed guard and parser tools.\n' "$_guard_reason" >&8
+      exit 2
+    fi
     if [ "$BWT_EXTRACT_STATUS" -ne 0 ]; then
-      if [ "$BWT_EXTRACT_STATUS" -eq 8 ]; then
-        echo "BLOCKED: Shell inspection failed. Check the installed guard and parser tools." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
+      if [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
         echo "BLOCKED: check-sensitive-files.sh: command too long to inspect for write targets (bwt_extract_targets)." >&2
       elif [ "$BWT_EXTRACT_STATUS" -eq 5 ]; then
         echo "BLOCKED: check-sensitive-files.sh requires wc (via lib/bash-write-targets.sh) to inspect this Bash command's write targets, but wc was not found on PATH." >&2

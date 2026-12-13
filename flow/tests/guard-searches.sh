@@ -200,7 +200,7 @@ SHIM
     export FAULT_FILE="${bin}/injected"
     REAL_TOOL=$(command -v "${missing}") || exit 1
     export REAL_TOOL
-    PATH="${bin}" check_call "transient-${missing}" 2 "${control}" 'Shell inspection failed'
+    PATH="${bin}" check_call "transient-${missing}" 2 "${control}" '[unverifiable/parser] Shell inspection failed'
     [[ -f "${FAULT_FILE}" ]] || exit 1
     PATH="${bin}" check_call "recovered-${missing}" 0 "${control}"
     unset FAULT_FILE REAL_TOOL
