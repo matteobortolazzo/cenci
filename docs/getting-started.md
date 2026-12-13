@@ -258,6 +258,8 @@ the [portable project and implementation guidance](../flow/docs/codex.md); the
 interactive configure skill is Claude Code-only. See
 [flow/README.md's "What `/cenci:configure` creates"](../flow/README.md#what-cenciconfigure-creates)
 for the generated file layout, including the monorepo progressive-disclosure structure.
+[Configuration defaults](configuration-defaults.md) lists every setup control with its
+default, and the rollback path for each deprecated choice.
 
 ## 6. Keep the project healthy
 
