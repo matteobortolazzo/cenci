@@ -3,7 +3,10 @@ package main_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -26,6 +29,7 @@ import (
 // daemon on the socket they exit 1 with no output — never the "unknown
 // subcommand" error, and never route to the new human-readable `status`.
 func TestWidgetJSONAndWaybarSubcommandsBothRoute(t *testing.T) {
+	isolateBabysitState(t)
 	for _, sub := range []string{"widget-json", "waybar"} {
 		cmd := exec.Command(binaryPath, sub, "-socket", filepath.Join(t.TempDir(), "nope.sock"))
 		output, err := cmd.CombinedOutput()
@@ -48,6 +52,7 @@ func TestWidgetJSONAndWaybarSubcommandsBothRoute(t *testing.T) {
 // identical output — the split (#daemon-lifecycle PR) must not change a
 // single byte of what widget frontends parse as JSON.
 func TestWidgetJSONAndWaybarOutputByteIdentical(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -92,6 +97,7 @@ func TestWidgetJSONAndWaybarOutputByteIdentical(t *testing.T) {
 // text: the default "?" symbol renders for a broadcast snapshot carrying
 // Summary.Escalated, and -symbol-escalated overrides it.
 func TestWidgetJSON_EscalatedDefaultSymbolAndFlagOverride(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "esc.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -138,6 +144,7 @@ func TestWidgetJSON_EscalatedDefaultSymbolAndFlagOverride(t *testing.T) {
 // exit 0 — never the "unknown subcommand" error, and never a non-zero exit
 // (unlike `daemon status`, which exits 1 when not running).
 func TestStatusSubcommand_HumanReadable_DegradesGracefullyWithNoDaemon(t *testing.T) {
+	isolateBabysitState(t)
 	dir := t.TempDir()
 	cmd := exec.Command(binaryPath, "status",
 		"-socket", filepath.Join(dir, "nope.sock"),
@@ -164,6 +171,7 @@ func TestStatusSubcommand_HumanReadable_DegradesGracefullyWithNoDaemon(t *testin
 // "sessions: unavailable (error reading snapshot: <err>)" so a corrupt
 // snapshot is distinguishable from the daemon simply not running.
 func TestStatusSubcommand_HumanReadable_CorruptSnapshotShowsRealError(t *testing.T) {
+	isolateBabysitState(t)
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "corrupt.sock")
 	ln, err := net.Listen("unix", socket)
@@ -216,6 +224,7 @@ func TestStatusSubcommand_HumanReadable_CorruptSnapshotShowsRealError(t *testing
 // when running as root since root bypasses Unix file permission checks
 // entirely, making the simulation unreliable in that environment.
 func TestStatusSubcommand_HumanReadable_PermissionDeniedSocketShowsRealError(t *testing.T) {
+	isolateBabysitState(t)
 	if os.Geteuid() == 0 {
 		t.Skip("running as root bypasses Unix socket permission checks; cannot simulate permission-denied")
 	}
@@ -256,6 +265,7 @@ func TestStatusSubcommand_HumanReadable_PermissionDeniedSocketShowsRealError(t *
 // the dispatch section looking identical to "no daemon at all" -- the real
 // ReadSnapshot error must surface as a "resolve_error:" line.
 func TestStatusSubcommand_HumanReadable_DispatchSectionShowsResolveErrorOnCorruptSnapshot(t *testing.T) {
+	isolateBabysitState(t)
 	dir := t.TempDir()
 	socket := filepath.Join(dir, "corrupt.sock")
 	ln, err := net.Listen("unix", socket)
@@ -299,6 +309,7 @@ func TestStatusSubcommand_HumanReadable_DispatchSectionShowsResolveErrorOnCorrup
 // broadcast snapshot (same pattern as TestClose_DryRun_PrintsCloseAndSkipDecisions)
 // through the human `status` overview and asserts the session line renders.
 func TestStatusSubcommand_HumanReadable_ListsLiveSessions(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -343,6 +354,7 @@ func TestStatusSubcommand_HumanReadable_ListsLiveSessions(t *testing.T) {
 // (status)" shape via renderHumanStatus(), the same as status.Format()'s
 // tooltip.
 func TestStatusSubcommand_HumanReadable_SessionlessBlankShowsPlaceholders(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -379,6 +391,7 @@ func TestStatusSubcommand_HumanReadable_SessionlessBlankShowsPlaceholders(t *tes
 // sessionless instance with a known agent but no task name yet: the name
 // placeholder must still show, alongside the real agent.
 func TestStatusSubcommand_HumanReadable_SessionlessKnownAgentNoTaskName(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -415,6 +428,7 @@ func TestStatusSubcommand_HumanReadable_SessionlessKnownAgentNoTaskName(t *testi
 // fully-known tmux-backed session: session:index prefix, name, agent, and
 // status must all be present in the unified order.
 func TestStatusSubcommand_HumanReadable_TmuxAllFieldsKnown(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -454,6 +468,7 @@ func TestStatusSubcommand_HumanReadable_TmuxAllFieldsKnown(t *testing.T) {
 // (status)". #405's fix must land in both render sites identically, not
 // just one, so this line shape can't silently drift out of sync again.
 func TestFormatEquivalence_WidgetJSONTooltipMatchesHumanStatusLine(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -544,6 +559,7 @@ func broadcastModelSwitchSnapshot(t *testing.T) string {
 // fallback label only on the automatic switch, and the `+<n> more` overflow)
 // are printed indented under the session that has them, and only there.
 func TestStatusSubcommand_HumanReadable_ShowsModelSwitchesUnderTheSession(t *testing.T) {
+	isolateBabysitState(t)
 	socket := broadcastModelSwitchSnapshot(t)
 
 	cmd := exec.Command(binaryPath, "status",
@@ -580,6 +596,7 @@ func TestStatusSubcommand_HumanReadable_ShowsModelSwitchesUnderTheSession(t *tes
 // the human renderer does not trust the snapshot: a switch whose model or agent
 // type carries an escape sequence renders the placeholder, never the raw bytes.
 func TestStatusSubcommand_HumanReadable_ResanitizesModelSwitchesAtRender(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "ms.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -625,6 +642,7 @@ func TestStatusSubcommand_HumanReadable_ResanitizesModelSwitchesAtRender(t *test
 // TestWidgetJSON_ExposesModelSwitchesField asserts AC6's widget half through
 // the real binary: widget-json carries the top-level model_switches array.
 func TestWidgetJSON_ExposesModelSwitchesField(t *testing.T) {
+	isolateBabysitState(t)
 	socket := broadcastModelSwitchSnapshot(t)
 
 	out, err := exec.Command(binaryPath, "widget-json", "-socket", socket).CombinedOutput()
@@ -676,6 +694,10 @@ const (
 	// nativeDispatchState, so a golden output never reads the ambient config.
 	nativeDispatchText = "Dispatch loop: enabled\n  daemon:   running\n  interval: 5m\n  pass_running: false\n  last_dispatched: 0\n  last_skipped: 0\n"
 
+	// nativeBabysitText is the babysit section of a run with an empty state directory,
+	// which follows the Dispatch section (#1713).
+	nativeBabysitText = "babysit: none\n"
+
 	nativeHeadroomLine = "budget headroom (configured estimate): claude 73%  codex 15%"
 )
 
@@ -721,6 +743,7 @@ func runNativeStatus(t *testing.T, snap ipc.StateSnapshot) string {
 		"XDG_CONFIG_HOME="+filepath.Join(base, "config"),
 		"XDG_STATE_HOME="+filepath.Join(base, "state"),
 		"CENCI_SOCKET_DIR="+socketDir,
+		"CENCI_SANDBOX=", // an ambient sandbox flag would print `babysit: host only` (#1713)
 	)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -856,7 +879,7 @@ func TestStatusSubcommand_BudgetHeadroomLine(t *testing.T) {
 			"sessions (1):\n" +
 			"  sess-a:0 - implement thing (claude) (running)\n" +
 			nativeHeadroomLine + "\n" +
-			nativeDispatchText
+			nativeDispatchText + nativeBabysitText
 		if output != want {
 			t.Errorf("output mismatch.\nwant:\n%s\ngot:\n%s", want, output)
 		}
@@ -867,7 +890,7 @@ func TestStatusSubcommand_BudgetHeadroomLine(t *testing.T) {
 		want := "daemon: not running\n" +
 			"sessions: none\n" +
 			nativeHeadroomLine + "\n" +
-			nativeDispatchText
+			nativeDispatchText + nativeBabysitText
 		if output != want {
 			t.Errorf("output mismatch.\nwant:\n%s\ngot:\n%s", want, output)
 		}
@@ -885,7 +908,7 @@ func TestStatusSubcommand_NoNativeData_OutputIsUnchangedExceptHeadroomLine(t *te
 	const golden = "daemon: not running\n" +
 		"sessions (1):\n" +
 		"  sess-a:0 - implement thing (claude) (running)\n" +
-		nativeDispatchText
+		nativeDispatchText + nativeBabysitText
 
 	without := runNativeStatus(t, ipc.StateSnapshot{Windows: windows, Summary: summary})
 	if without != golden {
@@ -1239,6 +1262,7 @@ func lineAfter(t *testing.T, output, marker string) string {
 // command, directly under its session line. Bound and Claude sessions get none,
 // and a session id that fails the id pattern is never printed.
 func TestStatusSubcommand_HumanReadable_UnprovenCodexShowsBindHint(t *testing.T) {
+	isolateBabysitState(t)
 	output := runNativeStatus(t, ipc.StateSnapshot{
 		Windows: []ipc.WindowState{
 			{Session: "main", WindowIndex: "2", PaneID: "%20", TaskName: "bound work", Status: "running", Agent: "codex", Association: watch.AssociationBound},
@@ -1278,6 +1302,7 @@ func TestStatusSubcommand_HumanReadable_UnprovenCodexShowsBindHint(t *testing.T)
 // widget-json never shows the association fields: its output for a snapshot
 // with them is byte-identical to the same snapshot without them.
 func TestWidgetJSON_ShapeUnchangedByAssociationFields(t *testing.T) {
+	isolateBabysitState(t)
 	socket := filepath.Join(t.TempDir(), "aw.sock")
 	srv, err := ipc.NewServer(socket)
 	if err != nil {
@@ -1347,6 +1372,7 @@ func runStatusAndLoopStatus(t *testing.T, dispatchState watch.DispatchState) (st
 		"XDG_CONFIG_HOME="+filepath.Join(base, "config"),
 		"XDG_STATE_HOME="+filepath.Join(base, "state"),
 		"CENCI_SOCKET_DIR="+socketDir,
+		"CENCI_SANDBOX=",
 	)
 	run := func(args ...string) string {
 		cmd := exec.Command(binaryPath, args...)
@@ -1395,5 +1421,410 @@ func TestStatusAndDispatchLoopStatus_PrintOneStalledLinePerStalledRepo(t *testin
 		if strings.Contains(out, "stalled") {
 			t.Errorf("%s printed a stalled line with no stalled repo:\n%s", name, out)
 		}
+	}
+}
+
+// --- babysit section, widget count and the read-only rule (#1713) -------------
+
+// isolateBabysitState points the babysit state directory at an empty temp
+// directory and clears the sandbox flag for every binary the test runs, so a
+// widget or status run never reads the developer's real supervisors
+// (watch/docs/test-isolation.md).
+func isolateBabysitState(t *testing.T) {
+	t.Helper()
+	// A short directory, not t.TempDir(): the daemon's state-tier socket lives
+	// under $XDG_STATE_HOME/cenci/run, and a long per-test path pushes it past
+	// the Unix socket limit, which prints a warning into the command output.
+	dir, err := os.MkdirTemp("", "bs")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	t.Setenv("XDG_STATE_HOME", dir)
+	t.Setenv("CENCI_SANDBOX", "")
+}
+
+const (
+	fixtureNextCheck = "2026-12-13T12:00:00Z"
+	// The needs-input fixture's recorded wait, in the words recordNeedsInput stores.
+	fixtureWaitReason   = "merge-repair attempts exhausted"
+	fixtureClearCommand = "cenci babysit reset 4242"
+)
+
+// babysitWorld is one isolated run environment for the babysit-reading
+// commands: its own home, config, state and socket directories, and a counting
+// `gh` shim first on PATH, so a command that reaches GitHub is caught.
+type babysitWorld struct {
+	t         *testing.T
+	root      string
+	stateHome string
+	stateDir  string
+	ghLog     string
+}
+
+func newBabysitWorld(t *testing.T) *babysitWorld {
+	t.Helper()
+	root, err := os.MkdirTemp("", "cenci") // shallow: it also holds unix sockets
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	w := &babysitWorld{t: t, root: root, stateHome: filepath.Join(root, "state"), ghLog: filepath.Join(root, "gh-calls")}
+	w.stateDir = filepath.Join(w.stateHome, "cenci", "babysit")
+	for _, dir := range []string{w.stateDir, filepath.Join(root, "run"), filepath.Join(root, "bin")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	shim := "#!/bin/sh\necho \"$@\" >> '" + w.ghLog + "'\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(root, "bin", "gh"), []byte(shim), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return w
+}
+
+// env is the child environment: ambient gh credentials are neutralized as well,
+// so a gh that escaped the shim could not authenticate (test-isolation.md).
+func (w *babysitWorld) env(sandbox string) []string {
+	return []string{
+		"PATH=" + filepath.Join(w.root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"HOME=" + filepath.Join(w.root, "home"),
+		"XDG_CONFIG_HOME=" + filepath.Join(w.root, "config"),
+		"XDG_STATE_HOME=" + w.stateHome,
+		"CENCI_SOCKET_DIR=" + filepath.Join(w.root, "run"),
+		"CENCI_SANDBOX=" + sandbox,
+		"GH_TOKEN=", "GITHUB_TOKEN=", "GH_ENTERPRISE_TOKEN=", "GITHUB_ENTERPRISE_TOKEN=", "GH_HOST=",
+		"GH_CONFIG_DIR=" + filepath.Join(w.root, "ghconfig"),
+	}
+}
+
+type worldRun struct {
+	stdout, stderr string
+	code           int
+}
+
+func (w *babysitWorld) run(sandbox string, args ...string) worldRun {
+	w.t.Helper()
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = w.env(sandbox)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	code := 0
+	if err := cmd.Run(); err != nil {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			w.t.Fatalf("run %v: %v", args, err)
+		}
+		code = exitErr.ExitCode()
+	}
+	return worldRun{stdout: stdout.String(), stderr: stderr.String(), code: code}
+}
+
+// statusArgs reads no daemon: both sockets are nobody's.
+func (w *babysitWorld) statusArgs() []string {
+	return []string{"status", "-socket", filepath.Join(w.root, "nope.sock"), "-event-socket", filepath.Join(w.root, "nope-events.sock")}
+}
+
+func (w *babysitWorld) writeState(repo, pr, body string) {
+	w.t.Helper()
+	sum := sha256.Sum256([]byte(repo))
+	path := filepath.Join(w.stateDir, hex.EncodeToString(sum[:6])+"-"+pr+".json")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+func (w *babysitWorld) writeRaw(name, body string) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.stateDir, name), []byte(body), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// startSupervisor starts a throwaway process whose command line names babysit and
+// pr, which is what the supervisor ownership check reads, and returns it. The test
+// owns the process and reaps it; its pid is never the test runner's own.
+func (w *babysitWorld) startSupervisor(pr string) *exec.Cmd {
+	w.t.Helper()
+	cmd := exec.Command("sleep", "300")
+	cmd.Args[0] = "babysit-supervisor-" + pr
+	if err := cmd.Start(); err != nil {
+		w.t.Fatalf("start fake supervisor: %v", err)
+	}
+	w.t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	return cmd
+}
+
+// writeNeedsInput records a needs-input supervisor for o/r PR pr owned by proc.
+func (w *babysitWorld) writeNeedsInput(pr string, proc *exec.Cmd) {
+	w.t.Helper()
+	w.writeState("o/r", pr, fmt.Sprintf(
+		`{"schemaVersion":2,"pr":%q,"repo":"o/r","agent":"claude","pid":%d,"status":"needs-input","updatedAt":%q,`+
+			`"currentDelaySeconds":900,"nextCheckAt":%q,"waitReasonSupport":true,"waitReason":%q,"clearCommand":%q}`,
+		pr, proc.Process.Pid, time.Now().UTC().Format(time.RFC3339), fixtureNextCheck, fixtureWaitReason, "cenci babysit reset "+pr))
+}
+
+// breakStateDir replaces the state directory with a file, so listing it fails.
+func (w *babysitWorld) breakStateDir() {
+	w.t.Helper()
+	if err := os.RemoveAll(w.stateDir); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(w.stateDir, []byte("not a directory"), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+const stoppedFixture = `{"schemaVersion":2,"pr":"7","repo":"o/r","agent":"claude","status":"stopped","updatedAt":"2026-12-01T10:00:00Z"}`
+
+func (w *babysitWorld) ghCalls() int {
+	data, err := os.ReadFile(w.ghLog)
+	if err != nil {
+		return 0
+	}
+	return strings.Count(string(data), "\n")
+}
+
+// broadcast serves snap on a throwaway socket and returns its path.
+func (w *babysitWorld) broadcast(snap ipc.StateSnapshot) string {
+	w.t.Helper()
+	socket := filepath.Join(w.root, "w.sock")
+	srv, err := ipc.NewServer(socket)
+	if err != nil {
+		w.t.Fatalf("NewServer: %v", err)
+	}
+	w.t.Cleanup(func() { _ = srv.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	w.t.Cleanup(cancel)
+	go srv.Accept(ctx)
+	time.Sleep(20 * time.Millisecond)
+	srv.Broadcast(snap)
+	time.Sleep(20 * time.Millisecond)
+	return socket
+}
+
+var runningSnapshot = ipc.StateSnapshot{
+	Windows: []ipc.WindowState{{Session: "sess-a", WindowIndex: "0", WindowName: "77-implement", Status: "running"}},
+	Summary: ipc.StatusSummary{Total: 1, Running: 1},
+}
+
+// P6: `cenci status` prints a `babysit:` section with one compact line per row.
+func TestStatusBabysitSectionPrintsOneLinePerRow(t *testing.T) {
+	w := newBabysitWorld(t)
+	w.writeState("o/r", "7", stoppedFixture)
+	w.writeNeedsInput("4242", w.startSupervisor("4242"))
+	w.writeRaw("deadbeef0000-9.json", "{not json")
+
+	got := w.run("", w.statusArgs()...)
+
+	if got.code != 0 {
+		t.Fatalf("exit code = %d, want 0; stderr = %q", got.code, got.stderr)
+	}
+	// Rows sort by repo then PR; an unreadable file has no repo, so it comes first.
+	want := "babysit:\n" +
+		"  #9 ? state unreadable; next: -\n" +
+		"  #7 o/r not running; next: -\n" +
+		"  #4242 o/r needs-input; hold: " + fixtureWaitReason + "; next: " + fixtureNextCheck + "\n"
+	if !strings.HasSuffix(got.stdout, want) {
+		t.Errorf("output does not end with the babysit section.\nwant suffix:\n%s\ngot:\n%s", want, got.stdout)
+	}
+}
+
+// Nothing armed, an unlistable directory and a sandbox each have their own
+// one-line section, and none of them fails the command.
+func TestStatusBabysitSectionOneLineStates(t *testing.T) {
+	t.Run("none armed", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		got := w.run("", w.statusArgs()...)
+		if got.code != 0 || !strings.HasSuffix(got.stdout, "babysit: none\n") {
+			t.Errorf("code %d, output:\n%s\nwant exit 0 and a final `babysit: none` line", got.code, got.stdout)
+		}
+	})
+
+	t.Run("directory cannot be listed", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.breakStateDir()
+		got := w.run("", w.statusArgs()...)
+		lines := strings.Split(strings.TrimSuffix(got.stdout, "\n"), "\n")
+		last := lines[len(lines)-1]
+		if got.code != 0 || !strings.HasPrefix(last, "babysit: unavailable (") || !strings.HasSuffix(last, ")") {
+			t.Errorf("code %d, last line %q, want exit 0 and `babysit: unavailable (<reason>)`", got.code, last)
+		}
+	})
+
+	t.Run("sandbox", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.writeState("o/r", "7", stoppedFixture)
+		got := w.run("1", w.statusArgs()...)
+		if got.code != 0 || !strings.HasSuffix(got.stdout, "babysit: host only\n") {
+			t.Errorf("code %d, output:\n%s\nwant exit 0 and a final `babysit: host only` line", got.code, got.stdout)
+		}
+		if strings.Contains(got.stdout, "#7") {
+			t.Errorf("a sandbox printed a babysit row:\n%s", got.stdout)
+		}
+	})
+}
+
+// P6: widget-json carries babysit_needs_input, the count of needs-input rows.
+func TestWidgetJSONBabysitNeedsInputCount(t *testing.T) {
+	decode := func(t *testing.T, out string) map[string]json.RawMessage {
+		t.Helper()
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(out), &m); err != nil {
+			t.Fatalf("decode widget-json output: %v\n%s", err, out)
+		}
+		return m
+	}
+
+	t.Run("counts needs-input rows only", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.writeNeedsInput("4242", w.startSupervisor("4242"))
+		w.writeNeedsInput("4243", w.startSupervisor("4243"))
+		w.writeState("o/r", "7", stoppedFixture)
+		got := w.run("", "widget-json", "-socket", w.broadcast(runningSnapshot))
+		if got.code != 0 {
+			t.Fatalf("exit code = %d; stderr = %q", got.code, got.stderr)
+		}
+		if n := decode(t, got.stdout)["babysit_needs_input"]; string(n) != "2" {
+			t.Errorf("babysit_needs_input = %q, want 2 in %s", n, got.stdout)
+		}
+	})
+
+	t.Run("zero is present", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.writeState("o/r", "7", stoppedFixture)
+		got := w.run("", "widget-json", "-socket", w.broadcast(runningSnapshot))
+		if n, ok := decode(t, got.stdout)["babysit_needs_input"]; !ok || string(n) != "0" {
+			t.Errorf("babysit_needs_input = %q (present %v), want 0 in %s", n, ok, got.stdout)
+		}
+	})
+
+	t.Run("absent when the directory cannot be listed", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.breakStateDir()
+		got := w.run("", "widget-json", "-socket", w.broadcast(runningSnapshot))
+		if got.code != 0 {
+			t.Fatalf("exit code = %d; stderr = %q", got.code, got.stderr)
+		}
+		if _, ok := decode(t, got.stdout)["babysit_needs_input"]; ok {
+			t.Errorf("babysit_needs_input present although the babysit state could not be read: %s", got.stdout)
+		}
+	})
+
+	// An unreadable state file may be a needs-input supervisor: the count would be
+	// a definite number that can under-count, so the key is omitted (unknown).
+	t.Run("absent when a state file is unreadable", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.writeNeedsInput("4242", w.startSupervisor("4242"))
+		w.writeRaw("deadbeef0000-9.json", "{not json")
+		got := w.run("", "widget-json", "-socket", w.broadcast(runningSnapshot))
+		if got.code != 0 {
+			t.Fatalf("exit code = %d; stderr = %q", got.code, got.stderr)
+		}
+		if n, ok := decode(t, got.stdout)["babysit_needs_input"]; ok {
+			t.Errorf("babysit_needs_input = %s although a state file is unreadable, want the key omitted: %s", n, got.stdout)
+		}
+	})
+
+	t.Run("omitted in a sandbox", func(t *testing.T) {
+		w := newBabysitWorld(t)
+		w.writeNeedsInput("4242", w.startSupervisor("4242"))
+		got := w.run("1", "widget-json", "-socket", w.broadcast(runningSnapshot))
+		if got.code != 0 {
+			t.Fatalf("exit code = %d; stderr = %q", got.code, got.stderr)
+		}
+		if _, ok := decode(t, got.stdout)["babysit_needs_input"]; ok {
+			t.Errorf("babysit_needs_input present inside a sandbox: %s", got.stdout)
+		}
+	})
+}
+
+// P1/P5 through the binary: a live supervisor's needs-input row shows the recorded
+// reason, the command that clears it and the next check; once the process is gone
+// the same file reads `not running`.
+func TestBabysitListShowsNeedsInputRowAndNotRunningOnceTheProcessIsGone(t *testing.T) {
+	w := newBabysitWorld(t)
+	proc := w.startSupervisor("4242")
+	w.writeNeedsInput("4242", proc)
+
+	live := w.run("", "babysit", "list")
+	want := "o/r #4242 | needs-input | hold: " + fixtureWaitReason + " | clear: " + fixtureClearCommand + " | automerge: - | last tick: "
+	if live.code != 0 || !strings.HasPrefix(live.stdout, want) || !strings.Contains(live.stdout, "| next check: "+fixtureNextCheck+"\n") {
+		t.Errorf("live row, code %d:\n%s\nwant it to start with %q and end with `next check: %s`", live.code, live.stdout, want, fixtureNextCheck)
+	}
+
+	_ = proc.Process.Kill()
+	_ = proc.Wait()
+	gone := w.run("", "babysit", "list", "--json")
+	var rows []struct {
+		Status      string `json:"status"`
+		NextCheckAt string `json:"nextCheckAt"`
+	}
+	if err := json.Unmarshal([]byte(gone.stdout), &rows); err != nil || len(rows) != 1 {
+		t.Fatalf("decode %q: %v (%d rows)", gone.stdout, err, len(rows))
+	}
+	if rows[0].Status != "not running" || rows[0].NextCheckAt != "" {
+		t.Errorf("after the process exited: status %q next check %q, want `not running` and none", rows[0].Status, rows[0].NextCheckAt)
+	}
+}
+
+// P8: `cenci babysit list`, `cenci status` and `widget-json` over fixture state
+// files invoke no gh and create, modify or remove nothing in the state directory.
+func TestBabysitListStatusAndWidgetNeverCallGhOrTouchState(t *testing.T) {
+	w := newBabysitWorld(t)
+	w.writeNeedsInput("4242", w.startSupervisor("4242"))
+	w.writeState("o/r", "7", stoppedFixture)
+	w.writeState("o/old", "8", `{"schemaVersion":2,"pr":"8","repo":"o/old","agent":"claude","status":"stopped","updatedAt":"2026-11-01T10:00:00Z"}`)
+	socket := w.broadcast(runningSnapshot)
+
+	// The widget count is omitted while any state file is unreadable, so it runs
+	// first, over the readable fixture, and must reach the needs-input row.
+	beforeWidget := dirSnapshot(t, w.stateHome)
+	widget := w.run("", "widget-json", "-socket", socket)
+	if !strings.Contains(widget.stdout, `"babysit_needs_input":1`) {
+		t.Errorf("widget-json did not reach the fixture state (code %d):\nstdout: %s\nstderr: %s", widget.code, widget.stdout, widget.stderr)
+	}
+	if after := dirSnapshot(t, w.stateHome); after != beforeWidget {
+		t.Errorf("widget-json changed the state directory.\nbefore:\n%s\nafter:\n%s", beforeWidget, after)
+	}
+
+	w.writeRaw("deadbeef0000-9.json", "{not json")
+	before := dirSnapshot(t, w.stateHome)
+	if strings.Count(before, "bytes=") < 4 {
+		t.Fatalf("fixture too small to prove anything:\n%s", before)
+	}
+
+	runs := map[string][]string{
+		"babysit list":        {"babysit", "list"},
+		"babysit list --json": {"babysit", "list", "--json"},
+		"status":              w.statusArgs(),
+	}
+	for name, args := range runs {
+		got := w.run("", args...)
+		// The command must have reached the fixture rows, not short-circuited.
+		if !strings.Contains(got.stdout, "needs-input") {
+			t.Errorf("%s did not reach the fixture state (code %d):\nstdout: %s\nstderr: %s", name, got.code, got.stdout, got.stderr)
+		}
+	}
+
+	if n := w.ghCalls(); n != 0 {
+		t.Errorf("gh was invoked %d times, want 0", n)
+	}
+	// dirSnapshot (hookhealth_test.go) lists every entry with its mode, owner, size,
+	// mtime and bytes.
+	if after := dirSnapshot(t, w.stateHome); after != before {
+		t.Errorf("the state directory changed.\nbefore:\n%s\nafter:\n%s", before, after)
+	}
+
+	// Positive controls: the counter sees a gh call and the snapshot sees a change.
+	if err := exec.Command(filepath.Join(w.root, "bin", "gh"), "pr", "view").Run(); err == nil {
+		t.Fatalf("the counting gh shim should exit non-zero")
+	}
+	if n := w.ghCalls(); n != 1 {
+		t.Errorf("positive control: the gh shim recorded %d calls, want 1", n)
+	}
+	w.writeRaw("added.json", "{}")
+	if dirSnapshot(t, w.stateHome) == before {
+		t.Errorf("positive control: the snapshot did not notice a created file")
 	}
 }

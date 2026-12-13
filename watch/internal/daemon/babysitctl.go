@@ -58,12 +58,16 @@ func hostBabysitStop(repo string, pr int) error {
 }
 
 // hostBabysitStatus is the real status seam. The status it returns is relayed into
-// a sandbox, where ipc.BabysitStatus is path-free by contract, so the hold's
-// detail -- it names the host socket and the recovery command -- is cleared and
-// only the reason travels (#1711). The host CLI prints the full detail itself.
+// a sandbox, where ipc.BabysitStatus is path-free by contract, so the launch-target
+// hold's detail -- it names the host socket and the recovery command -- is cleared
+// and only the reason travels (#1711). Every other hold's detail is a path-free
+// template (the merge-repair attempts, a capacity refusal cut at its leading clause)
+// and is relayed with the reason (#1713). The host CLI prints the full detail itself.
 func hostBabysitStatus(repo string, pr int) (ipc.BabysitStatus, error) {
 	st, err := babysit.StatusRepo(repo, strconv.Itoa(pr), "")
-	st.HoldDetail = ""
+	if st.HoldReason == babysit.LaunchTargetMissingReason {
+		st.HoldDetail = ""
+	}
 	return st, err
 }
 

@@ -918,8 +918,10 @@ rest of what it does not keep.
 
 **Where it shows.** `cenci babysit status <pr>` prints `hold: <reason> — <detail>` on stderr,
 adds `holdReason` and `holdDetail` to the stdout object when a hold is recorded, and with
-`--json` leaves the stderr line out. `holdDetail` names a host path, so the host daemon strips it
-before relaying a status into a sandbox (`holdReason` stays). The daemon also scans the babysit
+`--json` leaves the stderr line out. This hold's `holdDetail` names a host path, so the host daemon
+strips it before relaying a status into a sandbox (`holdReason` stays); it strips no other hold's
+detail, since those are path-free ([hold reasons](#listing-supervisors-and-hold-reasons-1713)). The
+daemon also scans the babysit
 state files on its own off-loop ticker (`babysit.TargetHolds`) and adds one `failed` entry named
 `<owner/repo>#<pr> babysit target missing` per held supervisor to the snapshot `cenci status`
 reads, independent of the dispatch loop and without touching tmux; the entry goes when the
@@ -1033,19 +1035,25 @@ PR #42 quiet — no new actionable work. Next check in ~2m (backing off; probe o
 The first form is printed whenever the probe is on, even for a sleep no longer than the probe
 interval, which makes no probe; the second whenever it is off.
 
-**State fields for readers (#1713).** Three additive fields, no `stateSchemaVersion` bump, each
-absent when it has no value:
+**State fields for readers (#1713).** Seven additive fields, no `stateSchemaVersion` bump, each
+absent when it has no value. The first three are the wait; the last four are the hold reason
+([below](#listing-supervisors-and-hold-reasons-1713)):
 
 | Field | Written | Meaning |
 |-------|---------|---------|
 | `nextCheckAt` | RFC3339, before every sleep (the failed-tick path too) | When the scheduled full tick runs. It is not cleared when a wait ends early or a tick starts, so while a tick runs it still holds the previous sleep's value |
 | `probeIntervalSeconds` | before every sleep | `babysit.probeInterval` in seconds; absent when the probe is off |
 | `wakeSupport` | after the supervisor takes its lock, like `localModeSupport` | `true` when this supervisor polls for the marker; the arming parent clears it, since its record does not attest to its child. A supervisor started before this change never has it, which is the `predates cenci babysit wake` refusal above |
+| `waitReason`, `waitDetail`, `clearCommand` | by the site that holds the PR, cleared when each tick starts | Why the supervisor is waiting, its detail and, for `needs-input`, the command that clears it |
+| `waitReasonSupport` | after the supervisor takes its lock, like `wakeSupport` | `true` when this supervisor records the three fields above; the arming parent clears it. A state without it is shown as `not recorded` |
 
 Every supervisor start, `--once` included, clears `nextCheckAt` and `probeIntervalSeconds` after
 taking its lock, because a check scheduled by an earlier supervisor is not this one's; `--once`
-then records neither, since it never sleeps (it still records `wakeSupport`). `cenci babysit
-status` does not print them yet; a `stopped` state drops them with the rest.
+then records neither, since it never sleeps (it still records `wakeSupport`). It clears the wait
+fields too and, for a restarted `needs-input` supervisor, records the cause again before the first
+tick. `cenci babysit status` prints `nextCheckAt` (only while the supervisor is live) and the wait
+as `holdReason`/`holdDetail`, and does not print `probeIntervalSeconds` or `wakeSupport`; a
+`stopped` state drops them with the rest.
 
 **The probe budget.** A 60m sleep at the `2m` default is one baseline plus a probe every 2 minutes,
 about 30 `gh` calls per supervisor-hour per PR, on top of the tick's own calls. Several armed PRs
@@ -1053,6 +1061,127 @@ add up against the host's GitHub rate limit. `"probeInterval": "off"` is the esc
 call is made and the supervisor sleeps the full delay, still woken by `cenci babysit wake <pr>`. A
 backed-off supervisor that is not probed notices a change at its next scheduled check, up to
 `babysit.maxInterval` away (`docs/autonomous-loop.md`, Known limits).
+
+## Listing supervisors and hold reasons (#1713)
+
+`cenci babysit list [--json] [--state-dir <dir>]` shows on one screen what every supervised PR is
+waiting for and when it is checked next, without opening a per-PR log. The code is
+`internal/babysit/list.go` (the read-only scan and the renderers) and `internal/babysit/waitreason.go`
+(the write side). `cenci status`, the widget count and `cenci babysit status` read the same fields.
+
+**Read-only.** `List` makes no `gh` call and writes nothing: it opens each `*.json` file in the state
+directory read-only, asks `processOwned` whether the recorded supervisor still runs, and derives the
+rest from the recorded fields. Nothing in the list, the status section or the widget changes a merge
+gate, a repair budget or a delay (P41): the hold reason lives in display-only fields, apart from
+`State.HoldReason`, which stays the launch-target hold that forces `needs-input` and drives polling.
+
+**It is host-only**, like `reset` and `wake`: the state files live on the host, and there is no
+daemon relay for `list`. The directory defaults to `$XDG_STATE_HOME/cenci/babysit`; `--state-dir`
+overrides it. Rows are sorted by repo (case-insensitively), then PR number.
+
+| Exit | Meaning |
+|------|---------|
+| 0 | Listed, or nothing armed (a missing or empty directory prints `No armed babysit supervisors.`, and `--json` prints `[]`) |
+| 1 | In a sandbox (`CENCI_SANDBOX=1`): `cenci babysit list is host-only, because the babysit supervisors run on the host; run it from a host shell`; the directory cannot be listed; or at least one state file is unreadable (its row still prints, then stderr names the file) |
+| 2 | Usage: `cenci babysit list: usage: cenci babysit list [--json] [--state-dir <dir>]`, for an unknown flag or an extra argument |
+
+**Text.** One line per state file, `-` for an empty value:
+
+```
+owner/repo #42 | needs-input | hold: merge repair retry cap reached — merge-repair attempts: 3/3 | clear: cenci babysit reset 42 | automerge: held (label: ticket lacks automerge:ok) | last tick: 2026-12-13T09:30:00Z | next check: 2026-12-13T09:45:00Z probe every 2m
+```
+
+The `clear:` part appears only when a command is recorded. `probe every <n>m` follows the next check
+while the supervisor's PR probe is on. A `state unreadable` row prints only `? #<pr> | state
+unreadable`.
+
+**JSON.** `--json` prints one array on one line, `[]` when there is no row, with these keys always
+present on every object: `repo`, `pr` (a string), `status`, `holdReason`, `holdDetail`,
+`clearCommand`, `automergeDecision`, `automergeStage`, `automergeReason`, `lastTickAt`,
+`nextCheckAt` (RFC 3339 in UTC, `""` for none) and `probeIntervalSeconds`. It is the input a later
+TUI or Lazyboards view will read; none is built here (P42).
+
+**Status.** The supervisor status of a row is one of:
+
+| Status | Meaning |
+|--------|---------|
+| `arming` | The detaching parent wrote the state and the supervisor has not started, inside the arming grace |
+| `running` | A live supervisor, recorded `running` |
+| `retrying` | A live supervisor whose last tick failed and is backing off |
+| `needs-input` | A live supervisor waiting for a human; the row names the cause and the command that clears it |
+| `not running` | No recorded PID, a gone PID, a live PID `processOwned` does not verify as this PR's supervisor, a `stopped` state, or an `arming` one past the grace. This is stricter than `SupervisorLive`, which still counts an old PID-0 `needs-input` state for the close guard |
+| `state unreadable` | The file cannot be read or decoded. The PR comes from the file name, else `?`; the other rows still print |
+
+**Next check.** `-` (`""` in JSON) for a row that is not running or is still arming. For a live
+supervisor it is the recorded `nextCheckAt`, or `updatedAt + currentDelaySeconds` for a state that has
+none. `lastTickAt` is the state's `updatedAt`.
+
+**Automerge.** `automergeDecision` is the recorded decision. For a held one `automergeStage` is the
+first stage of the condition chain that was reached and failed, rendered `<key>: <reason>` (for
+example `label: ticket lacks automerge:ok`), or `held: <reason>` when no stage failed (no conditions
+recorded, or a merge the chain passed but GitHub rejected). It is worked out at read time from the
+recorded conditions; no new field holds it.
+
+**Hold reason.** The row shows the words the supervisor logs for the site that holds the PR, plus a
+detail. Every site writes `waitReason`, `waitDetail` and `clearCommand`, and each tick clears them
+first, so a tick that ends with no hold leaves none (the row shows `-`, never a stale reason).
+Reasons that carry an error keep only its leading clause (the text before the first `: `), because
+the rest of an error carries socket and host paths; the full error stays in the host log. A launch
+target hold keeps its own `holdReason`/`holdDetail` and wins in the row; its detail names the host tmux socket, so it is never copied into `waitDetail`. A failed tick at a site that records no reason of its own shows the status word `retrying` as the hold reason.
+
+A PR with merge conflicts and no running merge-repair shows exactly one of these eight, each with
+the detail `merge-repair attempts: <n>/<cap>` (the cap is 3):
+
+| Cause | Hold reason |
+|-------|-------------|
+| Local mode holds work | The policy's hold: `local mode off`, `codex unattended handoff unverified`, or the invalid-policy text |
+| The PR or its checks cannot be read | `PR view unreadable` or `CI checks unreadable`, the reason the supervisor logs (`held: PR view unreadable (<detail>)`); its detail is the `gh` command line and its `class=` sits in the log's condition bracket, so neither is recorded |
+| The head SHA is unknown | `has merge conflicts but its head commit SHA is unknown; not opening a new merge-repair window` |
+| The pane inventory cannot be read | `workflow launch failed (<leading clause>)`, for example `workflow launch failed (read the pane inventory of tmux session "<s>")` |
+| A repair worker is live or its owner unknown | `repair already dispatched or <kind> window <pr>-<kind> is still running, no new window opened` |
+| The attempt cap is reached | `merge repair retry cap reached`; status `needs-input`, cleared by `cenci babysit reset <pr>` |
+| Capacity refused the repair | `<reason>; merge-repair waits for capacity`, for example `concurrency cap reached; merge-repair waits for capacity`. A ci-repair or review refusal records the same words with its own kind and no attempts detail |
+| The launch failed | `workflow launch failed (<leading clause>)` |
+
+The local-mode hold, the read failures and the pane inventory failure can also hold a PR with no
+conflict; they then name the attempts only while the PR is conflicting or a conflict episode is in
+progress, so a PR with no conflict never shows `merge-repair attempts`.
+
+**`needs-input` causes and clear commands.** The reason is recomputed from the state at the end of
+every tick and at supervisor start, in a fixed order, and `clearCommand` is the command that ends it:
+
+| Cause (in precedence order) | Clear command |
+|-----------------------------|---------------|
+| `launch target missing` | `cenci babysit reset <pr> --session <name> --tmux-socket <path>` |
+| Head moved during an untrusted review launch | `cenci babysit resolve <pr> head:<sha>` |
+| Held untrusted discussion or comment keys | `cenci babysit resolve <pr> <key>` (the first key, a discussion first) |
+| Review resolution by an unauthorized actor | `cenci babysit resolve <pr> <key>` |
+| Behind-branch update unsupported or exhausted | `cenci babysit reset <pr>` |
+| CI retry cap reached | `cenci babysit reset <pr>` (detail `ci-repair attempts: <n>/<cap>`) |
+| `merge repair retry cap reached` | `cenci babysit reset <pr>` |
+| A review worker reported blocked or failed | `cenci babysit resolve <pr> <key>` |
+| Anything else (reason `needs-input`, the status word) | `merge by hand` |
+
+**`not recorded` and `state unreadable`.** A state written by a supervisor that predates hold reasons
+has no `waitReasonSupport`, so the row shows the hold reason `not recorded` instead of a blank that
+could be read as "no hold" (an `arming` row and the `stopped` state `cenci babysit stop` leaves are exempt: neither predates hold reasons).
+`not recorded` appears in the list only; `cenci babysit status` prints no hold for such a state. A file
+that cannot be decoded shows `state unreadable` as its status and makes the command exit 1.
+
+**In `cenci status` and the widget.** `cenci status` prints a `babysit:` section with one line per row,
+`#<pr> <repo> <status>[; hold: <reason>]; next: <time or ->`, or one of three single lines: `babysit:
+none` (nothing armed), `babysit: unavailable (<reason>)` (the directory cannot be listed) and `babysit:
+host only` (inside a sandbox). An unreadable file shows as a `state unreadable` line, and the report
+still exits 0. `cenci widget-json` carries `babysit_needs_input`, the number of `needs-input` rows (0
+included), and omits the key in a sandbox, when the directory cannot be listed, when any state file is unreadable, when the daemon
+snapshot could not be read, or for a hidden module (`alt` is `none`); the count is read only after a
+snapshot was.
+
+**`cenci babysit status`.** `holdReason` and `holdDetail` now also carry the recorded wait, and
+`nextCheckAt` appears while the supervisor is live (`SupervisorLive`); a status with no hold is
+byte-identical to before. The stderr `hold:` line prints for a wait too, and `--json` leaves it out.
+The sandbox relay strips only the `launch target missing` detail (the host socket) and forwards every
+other hold detail, which is a path-free template.
 
 ## Rules
 

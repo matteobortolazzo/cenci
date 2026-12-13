@@ -214,6 +214,59 @@ func runBabysitWake(args []string) {
 	}
 }
 
+// babysitListUsage is the usage line for `cenci babysit list`, printed to stderr
+// on a malformed invocation (exit 2).
+const babysitListUsage = "cenci babysit list: usage: cenci babysit list [--json] [--state-dir <dir>]"
+
+// inSandbox reports whether this process runs inside a cenci sandbox, where the
+// babysit supervisors' state directory is not the host's.
+func inSandbox() bool { return os.Getenv("CENCI_SANDBOX") == "1" }
+
+// runBabysitList implements the host-only `cenci babysit list [--json]` (#1713):
+// one row per supervisor state file with what it is waiting for and when it is
+// checked next, read from the state files alone (no gh call, nothing written). A
+// missing or empty directory prints `No armed babysit supervisors.` (`[]` with
+// --json) and exits 0. A malformed invocation exits 2; every runtime refusal or
+// failure (inside a sandbox, a directory that cannot be listed, any unreadable
+// state file, whose row is still printed) exits 1.
+func runBabysitList(args []string) {
+	fs := flag.NewFlagSet("babysit list", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	jsonOut := fs.Bool("json", false, "print one JSON array instead of one text line per supervisor")
+	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
+	if err := fs.Parse(args); err != nil || len(fs.Args()) != 0 {
+		fmt.Fprintln(os.Stderr, babysitListUsage)
+		os.Exit(2)
+	}
+	if inSandbox() {
+		fmt.Fprintln(os.Stderr, "cenci babysit list is host-only, because the babysit supervisors run on the host; run it from a host shell")
+		os.Exit(1)
+	}
+	fail := func(err error) {
+		fmt.Fprintf(os.Stderr, "cenci babysit list: %v\n", err)
+		os.Exit(1)
+	}
+	rows, unreadable, err := babysit.List(*stateDir)
+	if err != nil {
+		fail(err)
+	}
+	if *jsonOut {
+		data, err := babysit.RenderListJSON(rows)
+		if err == nil {
+			_, err = os.Stdout.Write(data)
+		}
+		if err != nil {
+			fail(err)
+		}
+	} else {
+		fmt.Print(babysit.RenderListText(rows))
+	}
+	if len(unreadable) > 0 {
+		fmt.Fprintf(os.Stderr, "cenci babysit list: %d state file(s) unreadable: %s\n", len(unreadable), strings.Join(unreadable, ", "))
+		os.Exit(1)
+	}
+}
+
 // babysitResolveUsage is the usage line for `cenci babysit resolve <pr> <key>`,
 // printed to stderr on a malformed invocation (exit 2).
 const babysitResolveUsage = "cenci babysit resolve: usage: cenci babysit resolve <pr> discussion:<id>|comment:<id>|review:<id>|head:<sha> [--state-dir <dir>]"
@@ -292,6 +345,10 @@ func runBabysit(args []string) {
 	}
 	if len(args) > 0 && args[0] == "wake" {
 		runBabysitWake(args[1:])
+		return
+	}
+	if len(args) > 0 && args[0] == "list" {
+		runBabysitList(args[1:])
 		return
 	}
 
