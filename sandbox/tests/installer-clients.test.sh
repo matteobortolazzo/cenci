@@ -382,7 +382,7 @@ EOF
     chmod +x "${bin}/claude"
 }
 
-# make_codex <bin> — fake `codex` executable. Mirrors make_claude's ref
+# make_codex <bin> [list-format] — fake `codex` executable. Mirrors make_claude's ref
 # recording/enforcement (#625, #490) for Codex's distinct `--ref <value>`
 # flag form: `plugin marketplace add <repo> --ref <ref>` is only accepted
 # with a non-empty --ref value, rejected otherwise. CODEX_MARKETPLACE_FILE
@@ -390,8 +390,15 @@ EOF
 # same Q4 remove+re-add modeling as Claude). `plugin add` (used for both
 # fresh installs and updates — see step_reconcile_plugins) stamps
 # CODEX_INSTALLED_FILE-<plugin> with the currently-registered ref's content.
+#
+# `plugin list` prints the table Codex 0.177 prints: a header per registered
+# marketplace, then one row per plugin with a status column of `installed,
+# enabled` or `not installed`. [list-format] `legacy` selects the bare
+# `<plugin>@cenci installed` lines older releases printed, with no row for a
+# plugin that is not installed.
 make_codex() {
-    local bin="$1"
+    local bin="$1" list_format="${2:-current}"
+    printf '%s\n' "${list_format}" >"${bin}/codex-list-format"
     cat > "${bin}/codex" <<'EOF'
 #!/bin/sh
 printf 'codex %s\n' "$*" >>"${CALLS_FILE}"
@@ -408,8 +415,26 @@ case "$*" in
     ;;
   "plugin marketplace remove "*) rm -f "${CODEX_MARKETPLACE_FILE}"; exit 0 ;;
   "plugin list")
+    list_format=$(cat "$(dirname "$0")/codex-list-format")
+    if [ "${list_format}" = legacy ]; then
+      for p in cenci cenci-watch cenci-sandbox; do
+        [ -f "${CODEX_INSTALLED_FILE}-${p}" ] && printf '%s@cenci installed\n' "${p}"
+      done
+      exit 0
+    fi
+    if [ -f "${CODEX_MARKETPLACE_FILE}" ]; then
+      printf 'Marketplace `cenci`\n/fixture/marketplaces/cenci/.claude-plugin/marketplace.json\n\n'
+      printf '%-20s %-19s %-8s %s\n' PLUGIN STATUS VERSION SOURCE
+    fi
     for p in cenci cenci-watch cenci-sandbox; do
-      [ -f "${CODEX_INSTALLED_FILE}-${p}" ] && printf '%s@cenci installed\n' "${p}"
+      if [ -f "${CODEX_INSTALLED_FILE}-${p}" ]; then
+        status='installed, enabled'
+      elif [ -f "${CODEX_MARKETPLACE_FILE}" ]; then
+        status='not installed'
+      else
+        continue
+      fi
+      printf '%-20s %-19s %-8s %s\n' "${p}@cenci" "${status}" 1.0.0 "/fixture/marketplaces/cenci/${p}"
     done
     exit 0
     ;;
@@ -712,8 +737,8 @@ run_case() {
     make_common_tools "${bin}"
     case "${clients}" in
       claude) make_claude "${bin}"; prepare_checkout "${home}" claude; prepare_bootstrap_cenci "${home}" claude ;;
-      codex) make_codex "${bin}"; prepare_checkout "${home}" codex; prepare_bootstrap_cenci "${home}" codex ;;
-      dual) make_claude "${bin}"; make_codex "${bin}"; prepare_checkout "${home}" claude; prepare_bootstrap_cenci "${home}" claude ;;
+      codex) make_codex "${bin}" "${TEST_CODEX_LIST_FORMAT:-current}"; prepare_checkout "${home}" codex; prepare_bootstrap_cenci "${home}" codex ;;
+      dual) make_claude "${bin}"; make_codex "${bin}" "${TEST_CODEX_LIST_FORMAT:-current}"; prepare_checkout "${home}" claude; prepare_bootstrap_cenci "${home}" claude ;;
     esac
 
     set +e
@@ -1985,6 +2010,50 @@ assert_contains "${CASE_CALLS}" "codex plugin add cenci@cenci"
 [[ ! -e "${CASE_HOME}/.local/bin/sb" ]]
 [[ ! -e "${CASE_HOME}/.local/bin/codex-sand" ]]
 assert_cenci_installer_utility
+# Codex 0.177 lists an installed plugin as `installed, enabled`. The final
+# inventory must confirm it instead of failing the whole install.
+for p in cenci cenci-watch cenci-sandbox; do
+    assert_contains "${CASE_OUTPUT}" "✓ Codex: ${p} installed"
+done
+assert_not_contains "${CASE_OUTPUT}" "could not confirm"
+assert_not_contains "${CASE_OUTPUT}" "Some steps failed"
+
+echo "case: doctor reports Codex plugins from the status-column listing, and never a 'not installed' row as installed"
+invoke_doctor dual
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+for p in cenci cenci-watch cenci-sandbox; do
+    assert_contains "${DOCTOR_OUTPUT}" "✓ Codex: ${p}"
+    assert_not_contains "${DOCTOR_OUTPUT}" "Codex: ${p} not installed"
+done
+# The marketplace stays registered, so Codex still lists the removed plugin, as `not installed`.
+rm "${WORK}/dual/codex-installed-cenci-watch"
+invoke_doctor dual
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+assert_contains "${DOCTOR_OUTPUT}" "! Codex: cenci-watch not installed"
+assert_not_contains "${DOCTOR_OUTPUT}" "✓ Codex: cenci-watch"
+assert_contains "${DOCTOR_OUTPUT}" "✓ Codex: cenci-sandbox"
+
+echo "case: updating an existing Codex install reports each plugin as updated and confirms it"
+mkdir -p "${WORK}/codex-update-listed"
+printf 'watch/v0.9.0' >"${WORK}/codex-update-listed/codex-marketplace"
+for p in cenci cenci-watch cenci-sandbox; do : >"${WORK}/codex-update-listed/codex-installed-${p}"; done
+run_case codex-update-listed codex --no-build update
+[[ "${CASE_EXIT}" -eq 0 ]]
+for p in cenci cenci-watch cenci-sandbox; do
+    assert_contains "${CASE_OUTPUT}" "✓ Codex: ${p} updated"
+    assert_not_contains "${CASE_OUTPUT}" "Codex: ${p} installed"
+done
+assert_not_contains "${CASE_OUTPUT}" "could not confirm"
+
+echo "case: the bare 'installed' lines older Codex releases print are still recognized"
+TEST_CODEX_LIST_FORMAT=legacy run_case codex-legacy-list codex
+[[ "${CASE_EXIT}" -eq 0 ]]
+assert_contains "${CASE_OUTPUT}" "✓ Codex: cenci-watch installed"
+assert_not_contains "${CASE_OUTPUT}" "could not confirm"
+invoke_doctor codex-legacy-list
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+assert_contains "${DOCTOR_OUTPUT}" "✓ Codex: cenci-watch"
+assert_not_contains "${DOCTOR_OUTPUT}" "Codex: cenci-watch not installed"
 
 # --- Supply chain: an already-registered marketplace is removed and
 # re-added at the resolved ref rather than merely refreshed in place (#625,

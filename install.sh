@@ -350,8 +350,11 @@ codex_plugin_installed() {
 	codex_lists_plugin "$1" "$list"
 }
 
+# Codex 0.177 prints the status column as "installed, enabled"; older releases
+# printed a bare "installed". The status must start the column, so a
+# "not installed" row never counts.
 codex_lists_plugin() {
-	grep -Eq "^$1@${MARKETPLACE_NAME}[[:space:]]+installed([[:space:]]|$)" <<<"$2"
+	grep -Eq "^$1@${MARKETPLACE_NAME}[[:space:]]+installed([[:space:],]|$)" <<<"$2"
 }
 
 codex_marketplace_registered() {
