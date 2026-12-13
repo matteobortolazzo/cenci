@@ -1486,6 +1486,108 @@ func TestDispatchStatusFilters_HumanOutput(t *testing.T) {
 	})
 }
 
+// -- default holds in `dispatch status` (#1783) --------------------------------
+
+// defaultHoldsStatusCases is each filters value with the held labels and the
+// human line `dispatch status` must report for it: only the labels still held
+// after positive-filter releases (labelsAll/labelsAny, any letter case), in the
+// fixed order and default spelling, plus the unreleasable parent rule.
+var defaultHoldsStatusCases = []struct {
+	name     string
+	filters  string // "" omits the key
+	wantJSON string
+	wantLine string
+}{
+	{"no filters", "", `["Manual","Host","Followup","epic"]`,
+		`Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with sub-issues`},
+	{"milestones only", `{"milestones": [3]}`, `["Manual","Host","Followup","epic"]`,
+		`Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with sub-issues`},
+	{"labelsNone releases nothing", `{"labelsNone": ["Manual"]}`, `["Manual","Host","Followup","epic"]`,
+		`Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with sub-issues`},
+	{"labelsAny releases Manual", `{"labelsAny": ["manual", "bug"]}`, `["Host","Followup","epic"]`,
+		`Default holds: labels ["Host" "Followup" "epic"], parents with sub-issues`},
+	{"labelsAll releases two", `{"labelsAll": ["EPIC", "host"]}`, `["Manual","Followup"]`,
+		`Default holds: labels ["Manual" "Followup"], parents with sub-issues`},
+	{"every label released", `{"labelsAll": ["Manual", "Host"], "labelsAny": ["Followup", "epic"]}`, `[]`,
+		`Default holds: parents with sub-issues`},
+}
+
+func TestDispatchStatusDefaultHolds_JSON(t *testing.T) {
+	for _, tc := range defaultHoldsStatusCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initGitRemote(t, "git@github.com:owner/name.git")
+			configPath := writeFilteredStatusConfig(t, dir, tc.filters)
+
+			_, lists := statusFilterJSON(t, dir, configPath)
+
+			if lists["defaultHolds"] != tc.wantJSON {
+				t.Errorf("filters.defaultHolds = %q, want %s (an array, never null)", lists["defaultHolds"], tc.wantJSON)
+			}
+		})
+	}
+
+	t.Run("repo that is not enrolled", func(t *testing.T) {
+		dir := initGitRemote(t, "git@github.com:owner/name.git")
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		other := `{"dispatch": {"repos": [{"repo": "other/repo", "dir": "/x", "filters": {"labelsAny": ["Manual"]}}]}}`
+		if err := os.WriteFile(configPath, []byte(other), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		_, lists := statusFilterJSON(t, dir, configPath)
+
+		if want := `["Manual","Host","Followup","epic"]`; lists["defaultHolds"] != want {
+			t.Errorf("filters.defaultHolds = %q, want %s (another repo's release must not leak)", lists["defaultHolds"], want)
+		}
+	})
+}
+
+func TestDispatchStatusDefaultHolds_HumanOutput(t *testing.T) {
+	statusOutput := func(t *testing.T, dir, configPath string) string {
+		t.Helper()
+		output, err := exec.Command(binaryPath, "dispatch", "status", "--dir", dir, "--config", configPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("dispatch status: %v\n%s", err, output)
+		}
+		return string(output)
+	}
+
+	for _, tc := range defaultHoldsStatusCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := initGitRemote(t, "git@github.com:owner/name.git")
+			configPath := writeFilteredStatusConfig(t, dir, tc.filters)
+
+			out := statusOutput(t, dir, configPath)
+
+			if got := strings.Count(out, "Default holds: "); got != 1 || !strings.Contains(out, tc.wantLine+"\n") {
+				t.Errorf("status output must carry exactly the line %q:\n%s", tc.wantLine, out)
+			}
+			// The line follows the Filters line(s) and precedes the config path.
+			lastFilters := strings.LastIndex(out, "Filters: ")
+			holds := strings.Index(out, "Default holds: ")
+			config := strings.Index(out, "Config: ")
+			if lastFilters < 0 || holds < lastFilters || config < holds {
+				t.Errorf("want the Default holds line after the Filters lines and before Config:\n%s", out)
+			}
+		})
+	}
+
+	t.Run("repo that is not enrolled", func(t *testing.T) {
+		dir := initGitRemote(t, "git@github.com:owner/name.git")
+		configPath := filepath.Join(t.TempDir(), "config.json")
+		if err := os.WriteFile(configPath, []byte(`{"dispatch": {}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		out := statusOutput(t, dir, configPath)
+
+		want := `Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with sub-issues` + "\n"
+		if !strings.Contains(out, want) {
+			t.Errorf("status output lacks %q:\n%s", want, out)
+		}
+	})
+}
+
 // Filters come only from the selected user config: a committed
 // .cenci/config.json filter block has no effect on status.
 func TestDispatchStatusFilters_CommittedRepoConfigIsIgnored(t *testing.T) {

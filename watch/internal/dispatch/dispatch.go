@@ -564,6 +564,14 @@ func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out 
 // the spawn already happened, and the reconciler recovers label drift. It is
 // the testable core of RunOnce.
 //
+// A real pass first re-reads every issue about to launch (#1783, prelaunch.go):
+// its live labels, assignees and state, and for a decision with a plan the plan
+// file's fingerprint. One that gained a default-held label, is no longer solely
+// the current user's, was closed, or has an edited plan becomes a `pre-launch:`
+// skip, and a read that fails or times out does too. This happens after Decide and
+// before admission, so a skipped ticket takes no capacity slot, quota record,
+// label edit or window. A dry run does no re-read.
+//
 // Every decision that would spawn is admitted by the shared capacity ledger
 // (#1469) between Decide and the decision log: a refusal becomes a skip, a launch
 // that fails before any window exists gives its reservation back, and one that
@@ -698,6 +706,11 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			}
 		}
 	} else {
+		// Pre-launch re-read (#1783): the issues about to launch are read again, so
+		// a label added, an assignee changed, a closed issue or an edited plan since
+		// Decide read them rewrites the decision to a skip BEFORE it reserves a slot.
+		// A dry run never gets here, so it does no re-read.
+		recheckBeforeLaunch(cfg, decisions, eligibility, deps.CurrentUser, dirByRepo, out)
 		adm = newAdmitter(cfg, deps, modes, sockets, dirByRepo, out)
 		// First, retry the settle of any reservation an earlier pass of this process
 		// left reserved (#1578), so the slot it holds is free for this pass's Admit.

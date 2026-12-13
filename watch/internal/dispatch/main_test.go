@@ -74,6 +74,20 @@ func TestMain(m *testing.M) {
 	memoryProbeFn = func([]RepoConfig, io.Writer) map[string]RepoMemory { return map[string]RepoMemory{} }
 	oomProbeFn = func([]Ticket, []RepoConfig, io.Writer) oomProbeResult { return oomProbeResult{} }
 	oomBackoffLoadFn = func() (map[string]time.Time, error) { return nil, nil }
+	// #1783: the pre-launch re-read (prelaunch.go) shells out to `gh` and reads the
+	// repo's `.plans` unless stubbed. The default is a pass-through: the live issue
+	// is the collected one (its labels and assignees, state OPEN) and the live plan
+	// fingerprint is the one the decision carries, so no existing test is held by
+	// it. The tests that exercise the re-read swap in their own stub
+	// (stubPrelaunchIssue, stubPrelaunchPlan) or call readLiveIssue over a fake `gh`
+	// (prelaunch_test.go). Installed before the helper branch below, so the
+	// cross-process helpers inherit them.
+	prelaunchIssueFn = func(t Ticket) (liveIssue, error) {
+		return liveIssue{Labels: t.Labels, Assignees: t.Assignees, State: issueStateOpen}, nil
+	}
+	prelaunchPlanFn = func(string) planFingerprintReader {
+		return func(p Plan) (string, error) { return p.Sha256, nil }
+	}
 	// #1710: the absence classification and the default-server hint exec the
 	// real tmux (and read the real TMUX_TMPDIR) unless stubbed. An error answer
 	// means "could not classify": the note and the hint are left off and the

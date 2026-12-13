@@ -2,8 +2,10 @@ package dispatch
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -706,4 +708,297 @@ func TestFilterSkip_ReasonIsBoundedAndSingleLine(t *testing.T) {
 			t.Errorf("reason %q must be a single line", reason)
 		}
 	})
+}
+
+// -- #1783: default label hold --------------------------------------------------
+
+// defaultHeldLabelsWant is the fixed order the hold checks labels in (#1783); the
+// first one the ticket carries names the skip reason, in this spelling.
+var defaultHeldLabelsWant = []string{"Manual", "Host", "Followup", "epic"}
+
+func defaultHoldReason(label string) string {
+	return fmt.Sprintf("default hold: label %q", label)
+}
+
+// withLabels returns in with extra labels appended to its only ticket.
+func withLabels(in Inputs, extra ...string) Inputs {
+	tk := in.Tickets[0]
+	tk.Labels = append(append([]string{}, tk.Labels...), extra...)
+	in.Tickets = []Ticket{tk}
+	return in
+}
+
+// withRepoFilter enrolls "o/r" with filter, with no milestone stamping.
+func withRepoFilter(in Inputs, filter RepoFilter) Inputs {
+	in.Config.Repos = []RepoConfig{{Repo: "o/r", Filter: filter.withEmptyLists()}}
+	return in
+}
+
+// TestDecideDefaultHold_EveryLabelOnEveryPickupPath (P1, P17): each held label,
+// in any letter case, skips the ticket on Planned dispatch, Refined planning
+// pickup, stale re-plan and answered Input Needed resume, and the reason always
+// prints the default spelling, never the issue's.
+func TestDecideDefaultHold_EveryLabelOnEveryPickupPath(t *testing.T) {
+	for _, p := range parentGatePaths {
+		for _, label := range defaultHeldLabelsWant {
+			for _, spelling := range []string{label, strings.ToUpper(label), strings.ToLower(label)} {
+				t.Run(p.name+"/"+spelling, func(t *testing.T) {
+					got := decideSingle(t, withLabels(p.inputs(), spelling))
+					if got.Action != ActionSkip || got.Reason != defaultHoldReason(label) {
+						t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, defaultHoldReason(label))
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestDecideDefaultHold_FirstHeldLabelInFixedOrderNamesTheReason: the order is
+// Manual, Host, Followup, epic whatever order the issue lists its labels in.
+func TestDecideDefaultHold_FirstHeldLabelInFixedOrderNamesTheReason(t *testing.T) {
+	cases := []struct {
+		labels []string
+		want   string
+	}{
+		{[]string{"epic", "Followup", "Host", "Manual"}, "Manual"},
+		{[]string{"epic", "Followup", "Host"}, "Host"},
+		{[]string{"epic", "Followup"}, "Followup"},
+		{[]string{"epic"}, "epic"},
+	}
+	for _, c := range cases {
+		t.Run(c.want, func(t *testing.T) {
+			got := decideSingle(t, withLabels(baseInputs(), c.labels...))
+			if got.Action != ActionSkip || got.Reason != defaultHoldReason(c.want) {
+				t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, defaultHoldReason(c.want))
+			}
+		})
+	}
+}
+
+// TestDecideDefaultHold_PositiveFilterReleasesThatLabelOnly (P3, P16): a
+// labelsAll or labelsAny entry naming a held label, in any letter case, releases
+// that one label and the ticket continues to the remaining gates; another held
+// label on the same ticket still holds it.
+func TestDecideDefaultHold_PositiveFilterReleasesThatLabelOnly(t *testing.T) {
+	for _, p := range parentGatePaths {
+		for _, label := range defaultHeldLabelsWant {
+			for _, dim := range []string{"labelsAll", "labelsAny"} {
+				for _, spelling := range []string{label, strings.ToUpper(label), strings.ToLower(label)} {
+					t.Run(p.name+"/"+dim+"/"+spelling, func(t *testing.T) {
+						filter := filterFrom(t, fmt.Sprintf(`{%q: [%q]}`, dim, spelling))
+						got := decideSingle(t, withRepoFilter(withLabels(p.inputs(), label), filter))
+						if got.Action != ActionDispatch || got.Reason != p.dispatchReason {
+							t.Errorf("released %s: decision = %s %q, want dispatch %q", label, got.Action, got.Reason, p.dispatchReason)
+						}
+					})
+				}
+			}
+		}
+	}
+
+	for _, dim := range []string{"labelsAll", "labelsAny"} {
+		t.Run("Manual and Host under "+dim+" Manual stays held for Host", func(t *testing.T) {
+			filter := filterFrom(t, fmt.Sprintf(`{%q: ["Manual"]}`, dim))
+			got := decideSingle(t, withRepoFilter(withLabels(baseInputs(), "Manual", "Host"), filter))
+			if got.Action != ActionSkip || got.Reason != defaultHoldReason("Host") {
+				t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, defaultHoldReason("Host"))
+			}
+		})
+	}
+
+	t.Run("a release applies to its own repo only", func(t *testing.T) {
+		in := withLabels(baseInputs(), "Manual")
+		in.Config.Repos = []RepoConfig{{Repo: "o/other", Filter: filterFrom(t, `{"labelsAny": ["Manual"]}`)}}
+		got := decideSingle(t, in)
+		if got.Action != ActionSkip || got.Reason != defaultHoldReason("Manual") {
+			t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, defaultHoldReason("Manual"))
+		}
+	})
+
+	t.Run("labelsNone does not release", func(t *testing.T) {
+		filter := filterFrom(t, `{"labelsNone": ["Host"]}`)
+		got := decideSingle(t, withRepoFilter(withLabels(baseInputs(), "Manual"), filter))
+		if got.Action != ActionSkip || got.Reason != defaultHoldReason("Manual") {
+			t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, defaultHoldReason("Manual"))
+		}
+	})
+}
+
+// TestDecideDefaultHold_ExistingFilterReasonWins (P4): the hold runs right after
+// filterSkip, so a ticket the filter already excludes keeps its `filter:` reason.
+func TestDecideDefaultHold_ExistingFilterReasonWins(t *testing.T) {
+	cases := []struct {
+		name   string
+		filter string
+		want   string
+	}{
+		{"labelsNone", `{"labelsNone": ["Manual"]}`, `filter: excluded label "Manual" present`},
+		{"labelsNone beats a release", `{"labelsAny": ["Manual"], "labelsNone": ["Manual"]}`, `filter: excluded label "Manual" present`},
+		{"milestone", `{"milestones": [9]}`, "filter: milestone 3 not in [9]"},
+		{"missing required label", `{"labelsAll": ["Area"]}`, `filter: required label "Area" missing`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := withFilter(withLabels(baseInputs(), "Manual"), filterFrom(t, c.filter), 3)
+			got := decideSingle(t, in)
+			if got.Action != ActionSkip || got.Reason != c.want {
+				t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, c.want)
+			}
+		})
+	}
+}
+
+// TestDecideDefaultHold_GateOrder: the two gates before the filter keep their
+// reasons, and the hold precedes every later gate (board state, ownership, plan,
+// parent), so a held ticket never reaches them.
+func TestDecideDefaultHold_GateOrder(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(in *Inputs)
+		want   string
+	}{
+		{"main sync diverged", func(in *Inputs) { in.Tickets[0].MainSync = MainSyncDiverged }, reasonMainDiverged},
+		{"plan inventory unreadable", func(in *Inputs) {
+			in.PlanInventories = map[string]PlanInventory{"o/r": PlanInventoryUnreadable}
+		}, reasonPlanInventoryUnreadable},
+		{"not Planned", func(in *Inputs) { in.Tickets[0].Labels = []string{"Manual"} }, defaultHoldReason("Manual")},
+		{"unassigned", func(in *Inputs) { in.Tickets[0].Assignees = nil }, defaultHoldReason("Manual")},
+		{"no plan file", func(in *Inputs) { in.Plans = nil }, defaultHoldReason("Manual")},
+		{"open sub-issues", func(in *Inputs) {
+			in.Tickets[0].OpenSubIssues, in.Tickets[0].SubIssueTotal = 2, 3
+		}, defaultHoldReason("Manual")},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := withLabels(baseInputs(), "Manual")
+			c.mutate(&in)
+			got := decideSingle(t, in)
+			if got.Action != ActionSkip || got.Reason != c.want {
+				t.Errorf("decision = %s %q, want a skip %q", got.Action, got.Reason, c.want)
+			}
+		})
+	}
+}
+
+// TestDecideDefaultHold_ManualWithRefinedOrPlanned (P18): a Manual ticket that
+// also carries Refined (a planning candidate) or Planned with a valid plan is
+// held, not picked up.
+func TestDecideDefaultHold_ManualWithRefinedOrPlanned(t *testing.T) {
+	t.Run("Refined", func(t *testing.T) {
+		in := withLabels(planningCandidateInputs(), "Manual")
+		if !hasLabel(in.Tickets[0].Labels, "Refined") {
+			t.Fatal("fixture must carry Refined")
+		}
+		got := decideSingle(t, in)
+		if got.Action != ActionSkip || got.Planning || got.Reason != defaultHoldReason("Manual") {
+			t.Errorf("decision = %+v, want a held skip %q", got, defaultHoldReason("Manual"))
+		}
+	})
+	t.Run("Planned with a valid plan", func(t *testing.T) {
+		in := withLabels(baseInputs(), "Manual")
+		if len(in.Plans) != 1 || in.Plans[0].Status != "planned" || !hasLabel(in.Tickets[0].Labels, "Planned") {
+			t.Fatal("fixture must carry Planned and a valid planned plan")
+		}
+		got := decideSingle(t, in)
+		if got.Action != ActionSkip || got.Reason != defaultHoldReason("Manual") {
+			t.Errorf("decision = %+v, want a held skip %q", got, defaultHoldReason("Manual"))
+		}
+	})
+}
+
+// TestDecideDefaultHold_OrdinaryTicketDispatchesAsBefore (P19): a Planned ticket
+// with none of the held labels and no sub-issues dispatches; labels that merely
+// resemble a held one do not hold it.
+func TestDecideDefaultHold_OrdinaryTicketDispatchesAsBefore(t *testing.T) {
+	for _, extra := range [][]string{nil, {"bug"}, {"Manually"}, {"Host-2"}, {"epics"}, {"followup-needed"}, {"Manual work"}} {
+		t.Run(strings.Join(extra, "+"), func(t *testing.T) {
+			got := decideSingle(t, withLabels(baseInputs(), extra...))
+			if got.Action != ActionDispatch || got.Reason != "dispatch" {
+				t.Errorf("decision = %s %q, want dispatch", got.Action, got.Reason)
+			}
+		})
+	}
+}
+
+// TestDecideDefaultHold_HeldTicketTakesNoSlot: a held ticket never counts
+// against the concurrency cap, so the next ticket still dispatches at cap 1.
+func TestDecideDefaultHold_HeldTicketTakesNoSlot(t *testing.T) {
+	in := baseInputs()
+	in.Config.ConcurrencyCap = 1
+	held := authorized(Ticket{Repo: "o/r", Number: 41, Labels: []string{"Planned", "Manual"}, Assignees: []string{"octocat"}})
+	in.Tickets = []Ticket{held, in.Tickets[0]}
+	in.Plans = append([]Plan{{Repo: "o/r", Path: ".plans/41-x.md", TicketID: 41, Status: "planned", Sha256: testPlanSha}}, in.Plans...)
+	assertDecisions(t, Decide(in), []wantDecision{
+		{41, ActionSkip, defaultHoldReason("Manual"), ""},
+		{42, ActionDispatch, "dispatch", ""},
+	})
+}
+
+// TestDefaultHolds_ListsLabelsStillHeldAfterReleases: the exported list is the
+// held labels in the fixed order and default spelling, released by a positive
+// filter entry in any letter case, and never nil.
+func TestDefaultHolds_ListsLabelsStillHeldAfterReleases(t *testing.T) {
+	cases := []struct {
+		name   string
+		filter string
+		want   []string
+	}{
+		{"no filter", `{}`, []string{"Manual", "Host", "Followup", "epic"}},
+		{"milestones only", `{"milestones": [3]}`, []string{"Manual", "Host", "Followup", "epic"}},
+		{"labelsAny releases Manual", `{"labelsAny": ["MANUAL"]}`, []string{"Host", "Followup", "epic"}},
+		{"labelsAll releases two", `{"labelsAll": ["epic", "host"]}`, []string{"Manual", "Followup"}},
+		{"both lists release", `{"labelsAll": ["manual"], "labelsAny": ["Followup", "bug"]}`, []string{"Host", "epic"}},
+		{"labelsNone releases nothing", `{"labelsNone": ["Manual"]}`, []string{"Manual", "Host", "Followup", "epic"}},
+		{"unrelated labels release nothing", `{"labelsAny": ["bug"]}`, []string{"Manual", "Host", "Followup", "epic"}},
+		{"all released", `{"labelsAny": ["Manual", "Host", "Followup", "epic"]}`, []string{}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := DefaultHolds(filterFrom(t, c.filter))
+			if got == nil || !slices.Equal(got, c.want) {
+				t.Errorf("DefaultHolds = %#v, want %#v (non-nil)", got, c.want)
+			}
+		})
+	}
+
+	t.Run("zero value filter", func(t *testing.T) {
+		if got := DefaultHolds(RepoFilter{}); !slices.Equal(got, defaultHeldLabelsWant) {
+			t.Errorf("DefaultHolds(zero) = %#v, want %#v", got, defaultHeldLabelsWant)
+		}
+	})
+	t.Run("returns a copy", func(t *testing.T) {
+		first := DefaultHolds(RepoFilter{})
+		if len(first) == 0 {
+			t.Fatal("want held labels")
+		}
+		first[0] = "mutated"
+		if got := DefaultHolds(RepoFilter{}); got[0] != "Manual" {
+			t.Errorf("DefaultHolds after a caller mutation = %#v, want the default list", got)
+		}
+	})
+	t.Run("marshals as an empty array when all are released", func(t *testing.T) {
+		data, err := json.Marshal(DefaultHolds(filterFrom(t, `{"labelsAny": ["Manual", "Host", "Followup", "epic"]}`)))
+		if err != nil || string(data) != "[]" {
+			t.Errorf("json = %s (%v), want []", data, err)
+		}
+	})
+}
+
+// TestLoadConfig_Filters_NoDefaultHoldKey (P25): the default hold adds no
+// configuration key; a filters object with any key other than the four known
+// ones is still rejected, naming the full field path.
+func TestLoadConfig_Filters_NoDefaultHoldKey(t *testing.T) {
+	for _, key := range []string{"defaultHolds", "holds", "release", "labelsHold"} {
+		t.Run(key, func(t *testing.T) {
+			path := writeFilterConfig(t, filterConfigBody(fmt.Sprintf(`{%q: ["Manual"]}`, key)))
+			_, err := LoadConfig(path)
+			if err == nil {
+				t.Fatalf("LoadConfig with filters key %q returned nil error, want an unknown-key error", key)
+			}
+			want := fmt.Sprintf("dispatch.repos[0] (owner/name).filters.%s: unknown key (known: milestones, labelsAll, labelsAny, labelsNone)", key)
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("error %q must contain %q", err, want)
+			}
+		})
+	}
 }

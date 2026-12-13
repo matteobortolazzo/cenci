@@ -175,7 +175,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 		}
 		state := probeStageState(rc.Dir, is.Number)
 		milestone, milestoneProbe := classifyMilestone(is.Milestone)
-		openSubIssues, subIssuesUnreadable := classifySubIssues(is.SubIssuesSummary)
+		openSubIssues, subIssueTotal, subIssuesUnreadable := classifySubIssues(is.SubIssuesSummary)
 
 		// resolveDeps==false (the reconciler's call, #825 review fix #1) skips
 		// the whole dependency gate input -- native blocked-by conversion and
@@ -232,6 +232,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 			MilestoneProbe: milestoneProbe,
 
 			OpenSubIssues:           openSubIssues,
+			SubIssueTotal:           subIssueTotal,
 			SubIssueStateUnreadable: subIssuesUnreadable,
 		})
 	}

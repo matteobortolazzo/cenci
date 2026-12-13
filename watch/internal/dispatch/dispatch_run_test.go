@@ -5126,3 +5126,695 @@ func TestPendingLaunches_DoNotLeakBetweenTests(t *testing.T) {
 		assertPending(t, time.Time{}, 0)
 	})
 }
+
+// -- #1783: the default hold and the pre-launch re-read, through applyDispatch -----
+
+// stubPrelaunchIssue swaps the pre-launch issue re-read seam for fn and returns
+// the numbers of the tickets it was asked about, in call order.
+func stubPrelaunchIssue(t *testing.T, fn func(Ticket) (liveIssue, error)) *[]int {
+	t.Helper()
+	var asked []int
+	prev := prelaunchIssueFn
+	prelaunchIssueFn = func(tk Ticket) (liveIssue, error) {
+		asked = append(asked, tk.Number)
+		return fn(tk)
+	}
+	t.Cleanup(func() { prelaunchIssueFn = prev })
+	return &asked
+}
+
+// planReads records what the pre-launch plan seam was asked: the repo
+// directories it opened an inventory for, and the ticket of every plan it read.
+type planReads struct {
+	opened []string
+	read   []int
+}
+
+// stubPrelaunchPlan swaps the pre-launch plan re-read seam for one whose readers
+// answer with fingerprint.
+func stubPrelaunchPlan(t *testing.T, fingerprint func(Plan) (string, error)) *planReads {
+	t.Helper()
+	reads := &planReads{}
+	prev := prelaunchPlanFn
+	prelaunchPlanFn = func(dir string) planFingerprintReader {
+		reads.opened = append(reads.opened, dir)
+		return func(p Plan) (string, error) {
+			reads.read = append(reads.read, p.TicketID)
+			return fingerprint(p)
+		}
+	}
+	t.Cleanup(func() { prelaunchPlanFn = prev })
+	return reads
+}
+
+// failOnPrelaunchRead makes any pre-launch re-read, issue or plan, fail the test.
+func failOnPrelaunchRead(t *testing.T) {
+	t.Helper()
+	stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+		t.Errorf("the issue of #%d was re-read, want no pre-launch re-read here", tk.Number)
+		return liveIssue{}, errors.New("unexpected re-read")
+	})
+	stubPrelaunchPlan(t, func(p Plan) (string, error) {
+		t.Errorf("the plan of #%d was re-read, want no pre-launch re-read here", p.TicketID)
+		return "", errors.New("unexpected re-read")
+	})
+}
+
+// echoIssue is the live read of tk as collected, with mutate applied on top.
+func echoIssue(tk Ticket, mutate func(*liveIssue)) (liveIssue, error) {
+	live := liveIssue{Labels: append([]string(nil), tk.Labels...), Assignees: append([]string(nil), tk.Assignees...), State: issueStateOpen}
+	if mutate != nil {
+		mutate(&live)
+	}
+	return live, nil
+}
+
+// passRig is one real applyDispatch pass over a ledger, quota store and spawn
+// recorder of its own, with what a held or re-checked ticket must never touch.
+type passRig struct {
+	t       *testing.T
+	now     time.Time
+	mut     *fakeMutator
+	spawned *[]string
+	ledger  *capacity.Ledger
+	quota   *capacity.DailyQuota
+}
+
+func newPassRig(t *testing.T) *passRig {
+	t.Helper()
+	ledger, _ := useLedger(t)
+	return &passRig{
+		t:       t,
+		now:     time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC),
+		mut:     &fakeMutator{},
+		spawned: recordSpawns(t),
+		ledger:  ledger,
+		quota:   useQuotaDir(t),
+	}
+}
+
+// apply runs one pass with a daily quota set, so a launch is visible in the store.
+func (r *passRig) apply(cfg Config, deps dispatchDeps, dryRun bool) ([]Decision, string) {
+	r.t.Helper()
+	var buf bytes.Buffer
+	decisions, err := applyDispatch(withQuota(cfg), deps, fakeController{}, r.mut, dryRun, &buf)
+	if err != nil {
+		r.t.Fatalf("applyDispatch returned unexpected error: %v\n%s", err, buf.String())
+	}
+	return decisions, buf.String()
+}
+
+// assertNothingLaunched fails unless the pass reserved no capacity, recorded no
+// daily-quota launch, edited no label, wrote no comment and spawned nothing.
+func (r *passRig) assertNothingLaunched() {
+	r.t.Helper()
+	if len(r.mut.labelEdits) != 0 || len(r.mut.comments) != 0 || len(r.mut.ensureCalls) != 0 {
+		r.t.Errorf("a held ticket must cause no gh mutation, got edits %+v comments %+v ensures %+v", r.mut.labelEdits, r.mut.comments, r.mut.ensureCalls)
+	}
+	if len(*r.spawned) != 0 {
+		r.t.Errorf("spawned %v, want nothing", *r.spawned)
+	}
+	snap, err := r.ledger.Peek()
+	if err != nil {
+		r.t.Fatalf("reading the admission ledger: %v", err)
+	}
+	if len(snap.Entries) != 0 {
+		r.t.Errorf("ledger entries = %+v, want none (no capacity admission for a held ticket)", snap.Entries)
+	}
+	if got := quotaUsed(r.t, r.quota, r.now); got != 0 {
+		r.t.Errorf("persisted daily quota = %d, want 0 (no launch recorded)", got)
+	}
+}
+
+// refinedConfig is dispatchTestConfig with stage-aware planning pickup on.
+func refinedConfig() Config {
+	cfg := dispatchTestConfig()
+	cfg.PlanRefined = true
+	return cfg
+}
+
+// pickupPath is one way a ticket reaches a dispatch decision.
+type pickupPath struct {
+	name   string
+	config func() Config
+	deps   func(time.Time) dispatchDeps
+	// reason is the dispatch reason Decide gives the path's happy ticket.
+	reason string
+}
+
+var pickupPaths = []pickupPath{
+	{"refined planning pickup", refinedConfig, planningDispatchDeps, "plan — Refined, no plan file"},
+	{"stale re-plan", refinedConfig, replanDispatchDeps, "re-plan — plan stale"},
+	{"planned dispatch", dispatchTestConfig, dispatchableDeps, "dispatch"},
+	{"answered input needed resume", dispatchTestConfig, resumeDispatchDeps, "resume — human answered"},
+}
+
+// assertOneDecision asserts the pass decided exactly one ticket, number, with the
+// given action and reason. Unlike assertDecisions it does not require a plan on a
+// dispatch: a planning pickup carries none by design.
+func assertOneDecision(t *testing.T, got []Decision, number int, action Action, reason string) {
+	t.Helper()
+	if len(got) != 1 {
+		t.Fatalf("got %d decisions, want 1: %+v", len(got), got)
+	}
+	if g := got[0]; g.Ticket.Number != number || g.Action != action || g.Reason != reason {
+		t.Errorf("decision = #%d %s %q, want #%d %s %q", g.Ticket.Number, g.Action, g.Reason, number, action, reason)
+	}
+}
+
+// withLabel returns deps with label added to ticket #42, on a copy.
+func withLabel(deps dispatchDeps, label string) dispatchDeps {
+	tickets := append([]Ticket(nil), deps.Tickets...)
+	tickets[0].Labels = append(append([]string(nil), tickets[0].Labels...), label)
+	deps.Tickets = tickets
+	return deps
+}
+
+// Control for the hold tests below: each pickup path launches when no held label
+// is present, so a held skip is the label's doing and not a broken fixture.
+func TestApplyDispatch_DefaultHold_ControlEveryPickupPathLaunches(t *testing.T) {
+	for _, p := range pickupPaths {
+		t.Run(p.name, func(t *testing.T) {
+			rig := newPassRig(t)
+			decisions, log := rig.apply(p.config(), p.deps(rig.now), false)
+			assertOneDecision(t, decisions, 42, ActionDispatch, p.reason)
+			if want := []string{"42"}; !reflect.DeepEqual(*rig.spawned, want) {
+				t.Errorf("spawned %v, want %v\n%s", *rig.spawned, want, log)
+			}
+		})
+	}
+}
+
+// P1, P5: a Manual, Host, Followup or epic ticket (any letter case) is skipped on
+// every pickup path with the reason naming the label in its default spelling, and
+// the pass admits no capacity, records no launch, edits and comments nothing,
+// spawns nothing and never re-reads the held issue.
+func TestApplyDispatch_DefaultHold_EveryPickupPathAndLabel(t *testing.T) {
+	for _, p := range pickupPaths {
+		for _, label := range []string{"Manual", "Host", "Followup", "epic"} {
+			t.Run(p.name+"/"+label, func(t *testing.T) {
+				rig := newPassRig(t)
+				asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+
+				decisions, log := rig.apply(p.config(), withLabel(p.deps(rig.now), strings.ToUpper(label)), false)
+
+				reason := fmt.Sprintf("default hold: label %q", label)
+				assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, reason, ""}})
+				if want := "o/r#42 skip: " + reason; !strings.Contains(log, want) {
+					t.Errorf("log lacks the decision line %q:\n%s", want, log)
+				}
+				rig.assertNothingLaunched()
+				if len(*asked) != 0 {
+					t.Errorf("the held issue was re-read (%v), want no gh read for a ticket Decide already held", *asked)
+				}
+			})
+		}
+	}
+}
+
+// P23: a held Input Needed ticket with a qualifying answer keeps Input Needed:
+// no Working swap and no spawn. The same ticket without the label is resumed with
+// exactly that swap, so the held case is the label's doing.
+func TestApplyDispatch_DefaultHold_HeldInputNeededKeepsItsLabelAndIsNotResumed(t *testing.T) {
+	t.Run("held", func(t *testing.T) {
+		rig := newPassRig(t)
+		decisions, _ := rig.apply(dispatchTestConfig(), withLabel(resumeDispatchDeps(rig.now), "Manual"), false)
+
+		assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, `default hold: label "Manual"`, ""}})
+		if decisions[0].Resume {
+			t.Errorf("a held ticket must not be a resume decision: %+v", decisions[0])
+		}
+		rig.assertNothingLaunched()
+	})
+	t.Run("control: not held", func(t *testing.T) {
+		rig := newPassRig(t)
+		decisions, _ := rig.apply(dispatchTestConfig(), resumeDispatchDeps(rig.now), false)
+
+		assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "resume — human answered", ""}})
+		want := []labelEdit{{repo: "o/r", number: 42, add: []string{labelWorking}, remove: []string{labelInputNeeded}}}
+		if !reflect.DeepEqual(rig.mut.labelEdits, want) {
+			t.Errorf("label edits = %+v, want the Input Needed -> Working swap %+v", rig.mut.labelEdits, want)
+		}
+	})
+}
+
+// -- the pre-launch re-read (P8, P21, P22) --------------------------------------
+
+// prelaunchCase is one way the live issue or plan differs from what Decide saw.
+type prelaunchCase struct {
+	name   string
+	issue  func(Ticket) (liveIssue, error)
+	plan   func(Plan) (string, error) // nil: the plan is unchanged
+	reason string
+	detail string // a substring the pre-launch log line must carry, when set
+}
+
+var changedPlanFingerprint = pipeline.PlanFingerprint("a plan edited after Decide read it\n")
+
+var prelaunchCases = []prelaunchCase{
+	{
+		name: "a held label was added",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Labels = append(l.Labels, "Manual") })
+		},
+		reason: `pre-launch: default hold: label "Manual"`,
+	},
+	{
+		name: "a held label was added in another letter case",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Labels = append(l.Labels, "HOST") })
+		},
+		reason: `pre-launch: default hold: label "Host"`,
+	},
+	{
+		name: "a second assignee was added",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Assignees = append(l.Assignees, "someone-else") })
+		},
+		reason: "pre-launch: assignees changed",
+	},
+	{
+		name: "the issue was reassigned to someone else",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Assignees = []string{"someone-else"} })
+		},
+		reason: "pre-launch: assignees changed",
+	},
+	{
+		name:   "the issue was unassigned",
+		issue:  func(tk Ticket) (liveIssue, error) { return echoIssue(tk, func(l *liveIssue) { l.Assignees = nil }) },
+		reason: "pre-launch: assignees changed",
+	},
+	{
+		name: "the issue was closed",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.State = issueStateClosed })
+		},
+		reason: "pre-launch: issue closed",
+	},
+	{
+		name:   "the plan file changed",
+		issue:  func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) },
+		plan:   func(Plan) (string, error) { return changedPlanFingerprint, nil },
+		reason: "pre-launch: plan changed",
+	},
+	{
+		name:   "the plan file can no longer be read",
+		issue:  func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) },
+		plan:   func(Plan) (string, error) { return "", errors.New("plan file is gone") },
+		reason: "pre-launch: plan re-read failed",
+	},
+	{
+		name:   "the issue read failed",
+		issue:  func(Ticket) (liveIssue, error) { return liveIssue{}, errors.New("gh issue view failed: exit status 1") },
+		reason: "pre-launch: issue re-read failed",
+	},
+	{
+		name:   "the issue read timed out",
+		issue:  func(Ticket) (liveIssue, error) { return liveIssue{}, fmt.Errorf("gh issue view: %w", errGhTimeout) },
+		reason: "pre-launch: issue re-read failed",
+		detail: errGhTimeout.Error(),
+	},
+	{
+		name: "the issue read was truncated",
+		issue: func(Ticket) (liveIssue, error) {
+			return liveIssue{}, fmt.Errorf("gh issue view: %w", errGhOutputTruncated)
+		},
+		reason: "pre-launch: issue re-read failed",
+		detail: errGhOutputTruncated.Error(),
+	},
+	{
+		name:   "the live state is not one the reader knows",
+		issue:  func(tk Ticket) (liveIssue, error) { return echoIssue(tk, func(l *liveIssue) { l.State = "MERGED" }) },
+		reason: "pre-launch: issue re-read failed",
+	},
+	{
+		name:   "the live state is missing",
+		issue:  func(tk Ticket) (liveIssue, error) { return echoIssue(tk, func(l *liveIssue) { l.State = "" }) },
+		reason: "pre-launch: issue re-read failed",
+	},
+	// The checks run in a fixed order and the first failure names the skip.
+	{
+		name: "closed wins over a held label, other assignees and a changed plan",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) {
+				l.State = issueStateClosed
+				l.Labels = append(l.Labels, "Manual")
+				l.Assignees = []string{"someone-else"}
+			})
+		},
+		plan:   func(Plan) (string, error) { return changedPlanFingerprint, nil },
+		reason: "pre-launch: issue closed",
+	},
+	{
+		name: "a held label wins over other assignees and a changed plan",
+		issue: func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) {
+				l.Labels = append(l.Labels, "Followup", "Manual")
+				l.Assignees = []string{"someone-else"}
+			})
+		},
+		plan:   func(Plan) (string, error) { return changedPlanFingerprint, nil },
+		reason: `pre-launch: default hold: label "Manual"`,
+	},
+	{
+		name:   "other assignees win over a changed plan",
+		issue:  func(tk Ticket) (liveIssue, error) { return echoIssue(tk, func(l *liveIssue) { l.Assignees = nil }) },
+		plan:   func(Plan) (string, error) { return changedPlanFingerprint, nil },
+		reason: "pre-launch: assignees changed",
+	},
+}
+
+// P8, P21: after Decide and before capacity admission, each of these live
+// differences rewrites the dispatch to a skip whose reason starts with
+// `pre-launch:`, with no admission, no label edit, no comment, no launch record
+// and no spawn, and exactly one decision line for the ticket.
+func TestApplyDispatch_PreLaunch_RewritesToASkipBeforeAdmission(t *testing.T) {
+	for _, c := range prelaunchCases {
+		t.Run(c.name, func(t *testing.T) {
+			rig := newPassRig(t)
+			asked := stubPrelaunchIssue(t, c.issue)
+			plan := c.plan
+			if plan == nil {
+				plan = func(p Plan) (string, error) { return p.Sha256, nil }
+			}
+			stubPrelaunchPlan(t, plan)
+
+			decisions, log := rig.apply(dispatchTestConfig(), dispatchableDeps(rig.now), false)
+
+			assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, c.reason, ""}})
+			if want := []int{42}; !reflect.DeepEqual(*asked, want) {
+				t.Errorf("re-read tickets = %v, want %v (one read for the dispatching ticket)", *asked, want)
+			}
+			rig.assertNothingLaunched()
+
+			if lines := logLinesWith(log, "o/r#42 "); len(lines) != 1 || lines[0] != "o/r#42 skip: "+c.reason {
+				t.Errorf("decision lines for #42 = %q, want exactly [%q]", lines, "o/r#42 skip: "+c.reason)
+			}
+			detail := logLinesWith(log, "dispatch: #42 pre-launch")
+			if len(detail) == 0 {
+				t.Fatalf("log has no `dispatch: #42 pre-launch` line:\n%s", log)
+			}
+			for _, line := range detail {
+				if strings.Contains(line, " skip:") || strings.Contains(line, " dispatch ") {
+					t.Errorf("log line %q carries a substring downstream consumers classify decision lines by", line)
+				}
+				if !strings.Contains(line, c.detail) {
+					t.Errorf("log line %q lacks %q", line, c.detail)
+				}
+			}
+		})
+	}
+}
+
+// A planning pickup carries no plan, so only its issue is re-read: there is no
+// fingerprint to compare. A resume has a draft, and it is compared.
+func TestApplyDispatch_PreLaunch_ReReadsTheIssueAndOnlyADecisionsPlan(t *testing.T) {
+	changed := func(Plan) (string, error) { return changedPlanFingerprint, nil }
+	t.Run("planning pickup has no plan to compare", func(t *testing.T) {
+		rig := newPassRig(t)
+		asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+		plans := stubPrelaunchPlan(t, changed)
+
+		decisions, _ := rig.apply(refinedConfig(), planningDispatchDeps(rig.now), false)
+
+		assertOneDecision(t, decisions, 42, ActionDispatch, "plan — Refined, no plan file")
+		if !reflect.DeepEqual(*asked, []int{42}) || len(plans.read) != 0 {
+			t.Errorf("re-read issues %v plans %v, want the issue of #42 and no plan", *asked, plans.read)
+		}
+	})
+	t.Run("resume compares its draft", func(t *testing.T) {
+		rig := newPassRig(t)
+		stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+		stubPrelaunchPlan(t, changed)
+
+		decisions, _ := rig.apply(dispatchTestConfig(), resumeDispatchDeps(rig.now), false)
+
+		assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, "pre-launch: plan changed", ""}})
+		rig.assertNothingLaunched()
+	})
+	t.Run("resume keeps Input Needed when a held label arrives", func(t *testing.T) {
+		rig := newPassRig(t)
+		stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.Labels = append(l.Labels, "Manual") })
+		})
+
+		decisions, _ := rig.apply(dispatchTestConfig(), resumeDispatchDeps(rig.now), false)
+
+		assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, `pre-launch: default hold: label "Manual"`, ""}})
+		rig.assertNothingLaunched()
+	})
+}
+
+// The plan inventory is opened once per repo per pass, however many decisions it
+// serves, and each plan is compared by its own ticket.
+func TestApplyDispatch_PreLaunch_OpensOnePlanInventoryPerRepo(t *testing.T) {
+	rig := newPassRig(t)
+	stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+	plans := stubPrelaunchPlan(t, func(p Plan) (string, error) { return p.Sha256, nil })
+
+	decisions, _ := rig.apply(dispatchTestConfig(), plannedAcross(rig.now, repoTicket{"o/r", 41}, repoTicket{"o/r", 42}), false)
+
+	assertDecisions(t, decisions, []wantDecision{{41, ActionDispatch, "dispatch", ""}, {42, ActionDispatch, "dispatch", ""}})
+	if len(plans.opened) != 1 {
+		t.Errorf("plan inventories opened = %v, want exactly one for the one repo", plans.opened)
+	}
+	if want := []int{41, 42}; !reflect.DeepEqual(plans.read, want) {
+		t.Errorf("plans compared = %v, want %v", plans.read, want)
+	}
+}
+
+// Only a decision that admission would consider is re-read: a ticket Decide
+// skipped and a dispatch into a repo with no session verdict are not.
+func TestApplyDispatch_PreLaunch_ReReadsOnlyWhatAdmissionConsiders(t *testing.T) {
+	t.Run("a ticket Decide skipped", func(t *testing.T) {
+		rig := newPassRig(t)
+		asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) { return echoIssue(tk, nil) })
+		deps := plannedAcross(rig.now, repoTicket{"o/r", 41}, repoTicket{"o/r", 42})
+		deps.Tickets[0].Labels = []string{"Planned", "Working"}
+
+		decisions, _ := rig.apply(dispatchTestConfig(), deps, false)
+
+		assertDecisions(t, decisions, []wantDecision{{41, ActionSkip, "already Working", ""}, {42, ActionDispatch, "dispatch", ""}})
+		if !reflect.DeepEqual(*asked, []int{42}) {
+			t.Errorf("re-read tickets = %v, want only #42", *asked)
+		}
+	})
+	t.Run("a dispatch into a repo with no session verdict", func(t *testing.T) {
+		rig := newPassRig(t)
+		asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+			return echoIssue(tk, func(l *liveIssue) { l.State = issueStateClosed })
+		})
+
+		decisions, log := rig.apply(testConfig(), dispatchableDeps(rig.now), false)
+
+		assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
+		if len(*asked) != 0 {
+			t.Errorf("re-read tickets = %v, want none for a decision the spawn loop leaves untouched", *asked)
+		}
+		if !strings.Contains(log, "not spawned: no session verdict") {
+			t.Errorf("log lacks the no-verdict note:\n%s", log)
+		}
+	})
+}
+
+// A positive filter releases a default hold on the live labels the same way it
+// does at Decide time, so the pre-launch hold is the same rule over fresher input.
+func TestApplyDispatch_PreLaunch_HoldHonorsThePositiveFilterRelease(t *testing.T) {
+	rig := newPassRig(t)
+	stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+		return echoIssue(tk, func(l *liveIssue) { l.Labels = append(l.Labels, "Manual", "Host") })
+	})
+	cfg := dispatchTestConfig()
+	cfg.Repos = []RepoConfig{{Repo: "o/r", Session: "test-session", Filter: RepoFilter{LabelsAny: []string{"Manual"}}}}
+	deps := withLabel(dispatchableDeps(rig.now), "Manual")
+
+	decisions, _ := rig.apply(cfg, deps, false)
+
+	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, `pre-launch: default hold: label "Host"`, ""}})
+	rig.assertNothingLaunched()
+}
+
+// A pre-launch skip is per ticket: the pass carries on and launches the others.
+func TestApplyDispatch_PreLaunch_ReadFailureSkipsOnlyThatTicketAndReturnsNoError(t *testing.T) {
+	rig := newPassRig(t)
+	stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+		if tk.Number == 41 {
+			return liveIssue{}, fmt.Errorf("gh issue view: %w", errGhTimeout)
+		}
+		return echoIssue(tk, nil)
+	})
+
+	decisions, _ := rig.apply(dispatchTestConfig(), plannedAcross(rig.now, repoTicket{"o/r", 41}, repoTicket{"o/r", 42}), false)
+
+	assertDecisions(t, decisions, []wantDecision{
+		{41, ActionSkip, "pre-launch: issue re-read failed", ""},
+		{42, ActionDispatch, "dispatch", ""},
+	})
+	if want := []string{"42"}; !reflect.DeepEqual(*rig.spawned, want) {
+		t.Errorf("spawned %v, want only %v", *rig.spawned, want)
+	}
+	if len(rig.mut.labelEdits) != 1 || rig.mut.labelEdits[0].number != 42 {
+		t.Errorf("label edits = %+v, want the Working claim on #42 only", rig.mut.labelEdits)
+	}
+}
+
+// Control: when nothing changed the dispatch goes through, the issue is read once
+// and the plan is compared by its own fingerprint.
+func TestApplyDispatch_PreLaunch_UnchangedIssueStillLaunches(t *testing.T) {
+	rig := newPassRig(t)
+	var gotRepo string
+	asked := stubPrelaunchIssue(t, func(tk Ticket) (liveIssue, error) {
+		gotRepo = tk.Repo
+		return echoIssue(tk, nil)
+	})
+	plans := stubPrelaunchPlan(t, func(p Plan) (string, error) { return p.Sha256, nil })
+
+	decisions, _ := rig.apply(dispatchTestConfig(), dispatchableDeps(rig.now), false)
+
+	assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
+	if !reflect.DeepEqual(*asked, []int{42}) || gotRepo != "o/r" {
+		t.Errorf("re-read %v of %q, want #42 of o/r", *asked, gotRepo)
+	}
+	if !reflect.DeepEqual(plans.read, []int{42}) {
+		t.Errorf("plans compared = %v, want [42]", plans.read)
+	}
+	if want := []string{"42"}; !reflect.DeepEqual(*rig.spawned, want) {
+		t.Errorf("spawned %v, want %v", *rig.spawned, want)
+	}
+}
+
+// P22: a dry run performs no pre-launch re-read, and so reports Decide's
+// dispatch as it is.
+func TestApplyDispatch_PreLaunch_DryRunDoesNoReRead(t *testing.T) {
+	for _, p := range pickupPaths {
+		t.Run(p.name, func(t *testing.T) {
+			rig := newPassRig(t)
+			failOnPrelaunchRead(t)
+
+			decisions, _ := rig.apply(p.config(), p.deps(rig.now), true)
+
+			assertOneDecision(t, decisions, 42, ActionDispatch, p.reason)
+			if len(*rig.spawned) != 0 || len(rig.mut.labelEdits) != 0 {
+				t.Errorf("a dry run spawned %v and edited %+v, want neither", *rig.spawned, rig.mut.labelEdits)
+			}
+		})
+	}
+}
+
+// -- P9, P26: the default hold through a real config, collect, decide and dispatch --
+
+// heldPassFixture is a real-git, fake-gh fixture for repo o/r whose one Planned
+// issue #42 carries the labels the returned setLabels last wrote, enrolled by a
+// config file with no `filters` block. It returns the loaded Config, the config
+// file's path and setLabels.
+func heldPassFixture(t *testing.T) (cfg Config, cfgPath string, setLabels func(names ...string)) {
+	t.Helper()
+	base := setupFilterPass(t, watch.StateSnapshot{}, filterPassIssue{number: 42})
+	cfgPath = filepath.Join(t.TempDir(), "config.json")
+	body := fmt.Sprintf(`{"dispatch":{"repos":[{"repo":"o/r","dir":%q,"session":"test-session"}]}}`, base.Repos[0].Dir)
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if len(loaded.Repos) != 1 || loaded.Repos[0].Filter.Restricted() {
+		t.Fatalf("fixture repos = %+v, want one repo with no filter", loaded.Repos)
+	}
+	cfg = base
+	cfg.Path = cfgPath
+	cfg.Repos = loaded.Repos
+
+	issuesFile := filepath.Join(t.TempDir(), "issues.json")
+	setLabels = func(names ...string) {
+		t.Helper()
+		labels := make([]string, 0, len(names))
+		for _, n := range names {
+			labels = append(labels, fmt.Sprintf(`{"name":%q}`, n))
+		}
+		issues := fmt.Sprintf(`[{"number":42,"title":"Ticket 42","labels":[%s],"assignees":[{"login":"octocat"}],"milestone":null}]`, strings.Join(labels, ","))
+		if err := os.WriteFile(issuesFile, []byte(issues), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setLabels("Planned")
+	installFakeGHOnPath(t, `
+case "$1 $2" in
+  "issue list") cat '`+issuesFile+`' ;;
+  "api graphql") printf '`+emptyOpenPRPageJSON+`' ;;
+  "api user") printf 'octocat\n' ;;
+  *) exit 1 ;;
+esac
+`)
+	return cfg, cfgPath, setLabels
+}
+
+// P9: an enrolled repo with no filters block holds a Manual ticket on one pass and
+// dispatches it on the next pass once the label is removed.
+func TestRunOnce_DefaultHold_NoFiltersBlockHoldsManualUntilTheLabelIsRemoved(t *testing.T) {
+	cfg, _, setLabels := heldPassFixture(t)
+	spawned := recordSpawns(t)
+	mut := &fakeMutator{}
+
+	setLabels("Planned", "Manual")
+	var held bytes.Buffer
+	decisions, err := RunOnce(cfg, fakeController{}, mut, false, &held)
+	if err != nil {
+		t.Fatalf("RunOnce (Manual): %v", err)
+	}
+	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, `default hold: label "Manual"`, ""}})
+	if want := `o/r#42 skip: default hold: label "Manual"`; !strings.Contains(held.String(), want) {
+		t.Errorf("log lacks %q:\n%s", want, held.String())
+	}
+	if len(*spawned) != 0 || len(mut.labelEdits) != 0 || len(mut.comments) != 0 {
+		t.Fatalf("the held pass spawned %v, edited %+v, commented %+v; want none", *spawned, mut.labelEdits, mut.comments)
+	}
+
+	setLabels("Planned")
+	decisions, err = RunOnce(cfg, fakeController{}, mut, false, io.Discard)
+	if err != nil {
+		t.Fatalf("RunOnce (label removed): %v", err)
+	}
+	assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
+	if want := []string{"42"}; !reflect.DeepEqual(*spawned, want) {
+		t.Errorf("spawned %v after the label was removed, want %v", *spawned, want)
+	}
+	if len(mut.labelEdits) != 1 || !containsStr(mut.labelEdits[0].add, labelWorking) {
+		t.Errorf("label edits = %+v, want the Working claim", mut.labelEdits)
+	}
+}
+
+// P26: dispatch never writes the user's config: the file's bytes after passes that
+// hold, release and dispatch tickets equal its bytes before.
+func TestRunOnce_DefaultHold_NeverWritesTheUserConfig(t *testing.T) {
+	cfg, cfgPath, setLabels := heldPassFixture(t)
+	recordSpawns(t)
+	before, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, labels := range [][]string{{"Planned", "Manual"}, {"Planned", "Host", "epic"}, {"Planned"}} {
+		setLabels(labels...)
+		if _, err := RunOnce(cfg, fakeController{}, &fakeMutator{}, false, io.Discard); err != nil {
+			t.Fatalf("RunOnce (%v): %v", labels, err)
+		}
+	}
+
+	after, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Errorf("the config file changed:\nbefore: %s\nafter:  %s", before, after)
+	}
+	entries, err := os.ReadDir(filepath.Dir(cfgPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("config directory holds %d entries after the passes, want only the config file", len(entries))
+	}
+}

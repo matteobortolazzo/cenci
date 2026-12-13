@@ -762,6 +762,12 @@ type Ticket struct {
 	// zero values (0, false) are the ungated case.
 	OpenSubIssues           int
 	SubIssueStateUnreadable bool
+	// SubIssueTotal is the number of the ticket's native sub-issues, open and
+	// closed (collector-filled from `subIssuesSummary`, #1783). A ticket whose
+	// sub-issues are all closed (SubIssueTotal > 0, OpenSubIssues == 0) is a
+	// finished split parent that ships no PR of its own, so it is held by default
+	// (parentGateSkip). The zero value is "no sub-issues".
+	SubIssueTotal int
 
 	// Stage is the ticket's persisted `cenci pipeline` stage, verbatim
 	// (collector-filled, #732; mirrors Plan.CommitsBehind above). Set

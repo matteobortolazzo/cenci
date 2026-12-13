@@ -30,8 +30,9 @@ var parentGatePaths = []struct {
 
 // TestDecideParentGate_EveryPickupPath pins the headline contract: a ticket
 // with at least one open native sub-issue is skipped with its own reason on the
-// planning, re-plan, Planned and resume paths, while a ticket with no
-// sub-issues or only closed ones (OpenSubIssues 0) decides exactly as today.
+// planning, re-plan, Planned and resume paths, a ticket whose sub-issues are all
+// closed is held with the default-hold reason (#1783, P2), and a ticket with no
+// sub-issues decides exactly as today.
 func TestDecideParentGate_EveryPickupPath(t *testing.T) {
 	for _, p := range parentGatePaths {
 		t.Run(p.name, func(t *testing.T) {
@@ -40,23 +41,45 @@ func TestDecideParentGate_EveryPickupPath(t *testing.T) {
 				t.Fatalf("baseline decisions = %+v, want one dispatch with reason %q", baseline, p.dispatchReason)
 			}
 
-			for _, open := range []int{1, 19} {
+			for _, c := range []struct{ open, total int }{{1, 1}, {1, 3}, {19, 19}} {
 				in := p.inputs()
-				in.Tickets[0].OpenSubIssues = open
+				in.Tickets[0].OpenSubIssues, in.Tickets[0].SubIssueTotal = c.open, c.total
 				got := Decide(in)
 				if len(got) != 1 || got[0].Action != ActionSkip || got[0].Reason != reasonParentOpenSubIssues {
-					t.Errorf("%d open sub-issues: decisions = %+v, want one skip %q", open, got, reasonParentOpenSubIssues)
+					t.Errorf("%d open of %d sub-issues: decisions = %+v, want one skip %q", c.open, c.total, got, reasonParentOpenSubIssues)
 				}
 			}
 
-			// All sub-issues closed collects as zero open: byte-identical to the
-			// no-sub-issue baseline.
+			// All sub-issues closed (P2): a finished parent is held with its own
+			// default-hold reason, distinct from the open-children one.
+			for _, total := range []int{1, 6} {
+				in := p.inputs()
+				in.Tickets[0].OpenSubIssues, in.Tickets[0].SubIssueTotal = 0, total
+				got := Decide(in)
+				if len(got) != 1 || got[0].Action != ActionSkip || got[0].Reason != "default hold: parent with only closed sub-issues" {
+					t.Errorf("%d closed sub-issues: decisions = %+v, want one skip %q", total, got, "default hold: parent with only closed sub-issues")
+				}
+			}
+
+			// No sub-issues at all collects as total 0: byte-identical to the baseline.
 			in := p.inputs()
-			in.Tickets[0].OpenSubIssues = 0
+			in.Tickets[0].OpenSubIssues, in.Tickets[0].SubIssueTotal = 0, 0
 			if got := Decide(in); !reflect.DeepEqual(got, baseline) {
-				t.Errorf("zero open sub-issues decided %+v, want the baseline %+v", got, baseline)
+				t.Errorf("zero sub-issues decided %+v, want the baseline %+v", got, baseline)
 			}
 		})
+	}
+}
+
+// TestDecideParentGate_ClosedChildrenHoldIsNotReleasedByAFilter: unlike a held
+// label, the closed-children hold has no positive-filter release.
+func TestDecideParentGate_ClosedChildrenHoldIsNotReleasedByAFilter(t *testing.T) {
+	in := baseInputs()
+	in.Tickets[0].SubIssueTotal = 2
+	in.Config.Repos = []RepoConfig{{Repo: "o/r", Filter: filterFrom(t, `{"labelsAny": ["Planned", "Manual", "Host", "Followup", "epic"]}`)}}
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, reasonParentClosedSubIssues, ""}})
+	if reasonParentClosedSubIssues != "default hold: parent with only closed sub-issues" {
+		t.Errorf("reasonParentClosedSubIssues = %q, want the documented text", reasonParentClosedSubIssues)
 	}
 }
 
@@ -67,9 +90,14 @@ func TestDecideParentGate_EveryPickupPath(t *testing.T) {
 func TestDecideParentGate_UnreadableStateHoldsEveryPickupPath(t *testing.T) {
 	for _, p := range parentGatePaths {
 		t.Run(p.name, func(t *testing.T) {
-			in := p.inputs()
-			in.Tickets[0].SubIssueStateUnreadable = true
-			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, reasonSubIssueStateUnreadable, ""}})
+			// P20: unreadable outranks both the open-children and the
+			// closed-children holds, whatever counts the ticket carries.
+			for _, c := range []struct{ open, total int }{{0, 0}, {0, 4}, {3, 5}} {
+				in := p.inputs()
+				in.Tickets[0].SubIssueStateUnreadable = true
+				in.Tickets[0].OpenSubIssues, in.Tickets[0].SubIssueTotal = c.open, c.total
+				assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, reasonSubIssueStateUnreadable, ""}})
+			}
 		})
 	}
 	if reasonSubIssueStateUnreadable == reasonParentOpenSubIssues {
@@ -103,6 +131,7 @@ func TestDecideParentGate_OnlyPickupCandidatesReportIt(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			in := baseInputs()
 			in.Tickets[0].OpenSubIssues = 3
+			in.Tickets[0].SubIssueTotal = 5
 			in.Tickets[0].SubIssueStateUnreadable = true
 			c.mutate(&in)
 			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, c.reason, ""}})
@@ -142,21 +171,30 @@ func TestResolvePlanningTrust_ParentIsNotProbed(t *testing.T) {
 			in.Plans = []Plan{{Repo: "o/r", TicketID: 42, Status: "planned", CommitsBehind: 10}}
 		}},
 	}
+	parents := []struct {
+		name        string
+		open, total int
+	}{
+		{"open sub-issues", 1, 1},
+		{"only closed sub-issues (#1783)", 0, 2},
+	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			f := installTrustFakeGH(t)
-			tk := trustCandidate(42)
-			tk.OpenSubIssues = 1
-			in := trustInputs(tk)
-			c.mutate(&in)
-			got := resolvePlanningTrust(in, &bytes.Buffer{})
-			if calls := f.calls(t); len(calls) != 0 {
-				t.Errorf("made gh calls %q, want zero for a parent", calls)
-			}
-			if _, ok := got["o/r#42"]; ok {
-				t.Errorf("o/r#42 got a trust entry %+v, want none for a parent", got["o/r#42"])
-			}
-		})
+		for _, parent := range parents {
+			t.Run(c.name+"/"+parent.name, func(t *testing.T) {
+				f := installTrustFakeGH(t)
+				tk := trustCandidate(42)
+				tk.OpenSubIssues, tk.SubIssueTotal = parent.open, parent.total
+				in := trustInputs(tk)
+				c.mutate(&in)
+				got := resolvePlanningTrust(in, &bytes.Buffer{})
+				if calls := f.calls(t); len(calls) != 0 {
+					t.Errorf("made gh calls %q, want zero for a parent", calls)
+				}
+				if _, ok := got["o/r#42"]; ok {
+					t.Errorf("o/r#42 got a trust entry %+v, want none for a parent", got["o/r#42"])
+				}
+			})
+		}
 	}
 }
 
@@ -175,22 +213,23 @@ func TestCollectRepoTickets_SubIssuesSummaryShapes(t *testing.T) {
 		name           string
 		summary        string // "" omits the key
 		wantOpen       int
+		wantTotal      int
 		wantUnreadable bool
 	}{
-		{1, "open and closed children", `{"completed":1,"percentCompleted":50,"total":2}`, 1, false},
-		{2, "all children closed", `{"completed":6,"percentCompleted":100,"total":6}`, 0, false},
-		{3, "no children", `{"completed":0,"percentCompleted":0,"total":0}`, 0, false},
-		{4, "many open children", `{"completed":0,"percentCompleted":0,"total":19}`, 19, false},
-		{5, "key missing", ``, 0, false},
-		{6, "explicit null", `null`, 0, true},
-		{7, "string instead of object", `"oops"`, 0, true},
-		{8, "array instead of object", `[]`, 0, true},
-		{9, "completed above total", `{"completed":3,"total":2}`, 0, true},
-		{10, "negative total", `{"completed":0,"total":-1}`, 0, true},
-		{11, "negative completed", `{"completed":-1,"total":2}`, 0, true},
-		{12, "fractional total", `{"completed":0,"total":1.5}`, 0, true},
-		{13, "total missing", `{"completed":0}`, 0, true},
-		{14, "string total", `{"completed":0,"total":"2"}`, 0, true},
+		{1, "open and closed children", `{"completed":1,"percentCompleted":50,"total":2}`, 1, 2, false},
+		{2, "all children closed", `{"completed":6,"percentCompleted":100,"total":6}`, 0, 6, false},
+		{3, "no children", `{"completed":0,"percentCompleted":0,"total":0}`, 0, 0, false},
+		{4, "many open children", `{"completed":0,"percentCompleted":0,"total":19}`, 19, 19, false},
+		{5, "key missing", ``, 0, 0, false},
+		{6, "explicit null", `null`, 0, 0, true},
+		{7, "string instead of object", `"oops"`, 0, 0, true},
+		{8, "array instead of object", `[]`, 0, 0, true},
+		{9, "completed above total", `{"completed":3,"total":2}`, 0, 0, true},
+		{10, "negative total", `{"completed":0,"total":-1}`, 0, 0, true},
+		{11, "negative completed", `{"completed":-1,"total":2}`, 0, 0, true},
+		{12, "fractional total", `{"completed":0,"total":1.5}`, 0, 0, true},
+		{13, "total missing", `{"completed":0}`, 0, 0, true},
+		{14, "string total", `{"completed":0,"total":"2"}`, 0, 0, true},
 	}
 	issues := make([]string, 0, len(cases))
 	for _, c := range cases {
@@ -219,8 +258,9 @@ func TestCollectRepoTickets_SubIssuesSummaryShapes(t *testing.T) {
 			if !ok {
 				t.Fatalf("ticket #%d missing", c.number)
 			}
-			if tk.OpenSubIssues != c.wantOpen || tk.SubIssueStateUnreadable != c.wantUnreadable {
-				t.Errorf("OpenSubIssues=%d SubIssueStateUnreadable=%v, want %d/%v", tk.OpenSubIssues, tk.SubIssueStateUnreadable, c.wantOpen, c.wantUnreadable)
+			if tk.OpenSubIssues != c.wantOpen || tk.SubIssueTotal != c.wantTotal || tk.SubIssueStateUnreadable != c.wantUnreadable {
+				t.Errorf("OpenSubIssues=%d SubIssueTotal=%d SubIssueStateUnreadable=%v, want %d/%d/%v",
+					tk.OpenSubIssues, tk.SubIssueTotal, tk.SubIssueStateUnreadable, c.wantOpen, c.wantTotal, c.wantUnreadable)
 			}
 			if !equalStrings(tk.Labels, []string{"Planned"}) || !equalStrings(tk.Assignees, []string{"octocat"}) {
 				t.Errorf("a summary shape must not disturb the other fields: %+v", tk)
@@ -257,9 +297,32 @@ func TestCollectRepoTickets_SubIssuesAreCollectedWithoutResolveDeps(t *testing.T
 	if err != nil {
 		t.Fatalf("collectRepoTickets: %v", err)
 	}
-	if len(tickets) != 1 || tickets[0].OpenSubIssues != 2 {
-		t.Fatalf("tickets = %+v, want one ticket with 2 open sub-issues", tickets)
+	if len(tickets) != 1 || tickets[0].OpenSubIssues != 2 || tickets[0].SubIssueTotal != 2 {
+		t.Fatalf("tickets = %+v, want one ticket with 2 open of 2 sub-issues", tickets)
 	}
+}
+
+// TestCollectRepoTickets_SubIssuesAllClosedParentIsHeldByDecide is the collector
+// to gate path end to end for a Planned ticket whose native sub-issues are all
+// closed (#1783, P2): it is held with the closed-children default-hold reason,
+// while a ticket with no sub-issues dispatches.
+func TestCollectRepoTickets_SubIssuesAllClosedParentIsHeldByDecide(t *testing.T) {
+	installMilestoneFakeGH(t, `[{"number":42,"title":"T","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}],"milestone":null,"subIssuesSummary":{"completed":2,"percentCompleted":100,"total":2}},`+
+		`{"number":43,"title":"T","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"octocat"}],"milestone":null,"subIssuesSummary":{"completed":0,"percentCompleted":0,"total":0}}]`)
+	tickets, err := collectRepoTickets(RepoConfig{Repo: "o/r"}, MainSyncSkipped, true, io.Discard)
+	if err != nil {
+		t.Fatalf("collectRepoTickets: %v", err)
+	}
+	in := baseInputs()
+	in.Tickets = tickets
+	in.Plans = append(in.Plans, Plan{Repo: "o/r", Path: ".plans/43-x.md", TicketID: 43, Status: "planned", Sha256: testPlanSha})
+	for i := range in.Tickets {
+		in.Tickets[i] = authorized(in.Tickets[i])
+	}
+	assertDecisions(t, Decide(in), []wantDecision{
+		{42, ActionSkip, "default hold: parent with only closed sub-issues", ""},
+		{43, ActionDispatch, "dispatch", ""},
+	})
 }
 
 // TestCollectRepoTickets_CollectedParentIsSkippedByDecide is the collector to

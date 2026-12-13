@@ -294,6 +294,7 @@ func runDispatchStatus(args []string) {
 	fmt.Println(renderDailyQuotaLine(cfg.DailyQuota, capacity.NewDailyQuota(capacity.Dir()), time.Now()))
 	fmt.Print(renderCapacityLines(dispatch.ReadCapacityStatus(cfg)))
 	fmt.Print(renderFilterLines(filter))
+	fmt.Print(renderDefaultHoldsLine(filter))
 	printRepoModes(os.Stdout, cfg)
 	fmt.Printf("Config: %s\n", cfg.Path)
 }
@@ -348,28 +349,46 @@ func renderCapacityLines(st dispatch.CapacityStatus) string {
 }
 
 // statusFilters is the `filters` object of `dispatch status --json` (#1385):
-// restricted plus the four lists, always arrays and never null.
+// restricted plus the four lists, always arrays and never null. DefaultHolds
+// (#1783) lists the default-held labels still held after positive-filter
+// releases; the fixed parent rule is not listed.
 type statusFilters struct {
-	Restricted bool     `json:"restricted"`
-	Milestones []int    `json:"milestones"`
-	LabelsAll  []string `json:"labelsAll"`
-	LabelsAny  []string `json:"labelsAny"`
-	LabelsNone []string `json:"labelsNone"`
+	Restricted   bool     `json:"restricted"`
+	Milestones   []int    `json:"milestones"`
+	LabelsAll    []string `json:"labelsAll"`
+	LabelsAny    []string `json:"labelsAny"`
+	LabelsNone   []string `json:"labelsNone"`
+	DefaultHolds []string `json:"defaultHolds"`
 }
 
 func newStatusFilters(f dispatch.RepoFilter) statusFilters {
 	s := statusFilters{
-		Restricted: f.Restricted(),
-		Milestones: make([]int, 0, len(f.Milestones)),
-		LabelsAll:  make([]string, 0, len(f.LabelsAll)),
-		LabelsAny:  make([]string, 0, len(f.LabelsAny)),
-		LabelsNone: make([]string, 0, len(f.LabelsNone)),
+		Restricted:   f.Restricted(),
+		Milestones:   make([]int, 0, len(f.Milestones)),
+		LabelsAll:    make([]string, 0, len(f.LabelsAll)),
+		LabelsAny:    make([]string, 0, len(f.LabelsAny)),
+		LabelsNone:   make([]string, 0, len(f.LabelsNone)),
+		DefaultHolds: dispatch.DefaultHolds(f),
 	}
 	s.Milestones = append(s.Milestones, f.Milestones...)
 	s.LabelsAll = append(s.LabelsAll, f.LabelsAll...)
 	s.LabelsAny = append(s.LabelsAny, f.LabelsAny...)
 	s.LabelsNone = append(s.LabelsNone, f.LabelsNone...)
 	return s
+}
+
+// renderDefaultHoldsLine renders the human `Default holds:` line (#1783): the
+// labels still held for the repo after positive-filter releases, quoted in the
+// `%q` slice style of renderFilterLines, plus the fixed parent rule, for example
+// `Default holds: labels ["Manual" "Host" "Followup" "epic"], parents with
+// sub-issues`. When every label is released the line is `Default holds: parents
+// with sub-issues`.
+func renderDefaultHoldsLine(f dispatch.RepoFilter) string {
+	held := dispatch.DefaultHolds(f)
+	if len(held) == 0 {
+		return "Default holds: parents with sub-issues\n"
+	}
+	return fmt.Sprintf("Default holds: labels %q, parents with sub-issues\n", held)
 }
 
 // renderFilterLines renders the human `Filters:` lines: `Filters: unrestricted`,

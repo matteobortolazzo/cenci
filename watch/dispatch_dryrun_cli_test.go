@@ -467,9 +467,10 @@ func TestDispatchApproveVerb_IsRouted(t *testing.T) {
 // TestDispatchDryRun_PrintsParentWithOpenSubIssuesReason (#1616): `cenci
 // dispatch --dry-run --once` reads the sub-issue summary from the one `gh issue
 // list` call and prints the parent skip reason for a Planned ticket with an
-// open native sub-issue, while a ticket whose sub-issues are all closed keeps
-// the reason it has without the gate (`daemon unreachable`, the first gate
-// past the parent gate in this hermetic fixture).
+// open native sub-issue, while a ticket whose sub-issues are all closed is held
+// by default with its own reason (#1783, P6). The ticket whose sub-issues were
+// never created (#9) keeps the reason it has without the gate (`daemon
+// unreachable`, the first gate past the parent gate in this hermetic fixture).
 func TestDispatchDryRun_PrintsParentWithOpenSubIssuesReason(t *testing.T) {
 	issue := func(number int, summary string) string {
 		return fmt.Sprintf(`{"number":%d,"title":"T%d","body":"","labels":[{"name":"Planned"}],"assignees":[{"login":"tester"}],"milestone":null,"subIssuesSummary":%s}`,
@@ -477,12 +478,13 @@ func TestDispatchDryRun_PrintsParentWithOpenSubIssuesReason(t *testing.T) {
 	}
 	f := newDispatchCLIFixture(t, "["+
 		issue(7, `{"completed":1,"percentCompleted":50,"total":2}`)+","+
-		issue(8, `{"completed":2,"percentCompleted":100,"total":2}`)+"]")
+		issue(8, `{"completed":2,"percentCompleted":100,"total":2}`)+","+
+		issue(9, `{"completed":0,"percentCompleted":0,"total":0}`)+"]")
 	plans := filepath.Join(filepath.Dir(f.configPath), "repo", ".plans")
 	if err := os.MkdirAll(plans, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", plans, err)
 	}
-	for _, n := range []int{7, 8} {
+	for _, n := range []int{7, 8, 9} {
 		body := fmt.Sprintf("---\nticketId: %d\nstatus: planned\n---\nbody\n", n)
 		if err := os.WriteFile(filepath.Join(plans, fmt.Sprintf("%d-x.md", n)), []byte(body), 0o600); err != nil {
 			t.Fatalf("write plan %d: %v", n, err)
@@ -498,12 +500,85 @@ func TestDispatchDryRun_PrintsParentWithOpenSubIssuesReason(t *testing.T) {
 		t.Errorf("stdout = %q, want the line %q", stdout, want)
 	}
 	if strings.Contains(stdout, dispatchCLIRepo+"#8 skip: parent with open sub-issues") {
-		t.Errorf("stdout = %q: #8's sub-issues are all closed, so it must not be reported as a parent", stdout)
+		t.Errorf("stdout = %q: #8's sub-issues are all closed, so it must not be reported as having open ones", stdout)
 	}
-	if want := dispatchCLIRepo + "#8 skip: daemon unreachable"; !strings.Contains(stdout, want) {
-		t.Errorf("stdout = %q, want #8 decided as today (%q)", stdout, want)
+	if want := dispatchCLIRepo + "#8 skip: default hold: parent with only closed sub-issues"; !strings.Contains(stdout, want) {
+		t.Errorf("stdout = %q, want #8 held as a finished parent (%q)", stdout, want)
+	}
+	if want := dispatchCLIRepo + "#9 skip: daemon unreachable"; !strings.Contains(stdout, want) {
+		t.Errorf("stdout = %q, want #9 (no sub-issues) decided as today (%q)", stdout, want)
 	}
 	if got := f.ghIssueListCalls(); got != 1 {
 		t.Errorf("gh issue list calls = %d, want exactly one (no per-ticket sub-issue call)", got)
 	}
+}
+
+// TestDispatchDryRun_PrintsDefaultHoldLabelReason (#1783, P6, P3): the dry run
+// prints `default hold: label "<Default>"` for a ticket carrying a held label in
+// any letter case, names the first held label in the fixed order, leaves an
+// ordinary ticket undecided by the hold, and a repo whose positive filter names
+// the label releases it. Nothing is mutated.
+func TestDispatchDryRun_PrintsDefaultHoldLabelReason(t *testing.T) {
+	issue := func(number int, labels ...string) string {
+		quoted := make([]string, len(labels))
+		for i, l := range labels {
+			quoted[i] = fmt.Sprintf(`{"name":%q}`, l)
+		}
+		return fmt.Sprintf(`{"number":%d,"title":"T%d","body":"","labels":[%s],"assignees":[{"login":"tester"}],"milestone":null}`,
+			number, number, strings.Join(quoted, ","))
+	}
+	f := newDispatchCLIFixture(t, "["+strings.Join([]string{
+		issue(7, "Planned", "Manual"),
+		issue(8, "Planned", "HOST"),
+		issue(9, "Planned", "followup"),
+		issue(10, "Planned", "epic"),
+		issue(11, "Planned", "epic", "Followup", "Host"),
+		issue(12, "Planned"),
+	}, ",")+"]")
+	plans := filepath.Join(filepath.Dir(f.configPath), "repo", ".plans")
+	if err := os.MkdirAll(plans, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", plans, err)
+	}
+	for _, n := range []int{7, 8, 9, 10, 11, 12} {
+		body := fmt.Sprintf("---\nticketId: %d\nstatus: planned\n---\nbody\n", n)
+		if err := os.WriteFile(filepath.Join(plans, fmt.Sprintf("%d-x.md", n)), []byte(body), 0o600); err != nil {
+			t.Fatalf("write plan %d: %v", n, err)
+		}
+	}
+
+	stdout, stderr, code := f.run("--dry-run", "--once")
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	for number, label := range map[int]string{7: "Manual", 8: "Host", 9: "Followup", 10: "epic", 11: "Host"} {
+		want := fmt.Sprintf("%s#%d skip: default hold: label %q", dispatchCLIRepo, number, label)
+		if !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want the line %q", stdout, want)
+		}
+	}
+	if want := dispatchCLIRepo + "#12 skip: daemon unreachable"; !strings.Contains(stdout, want) {
+		t.Errorf("stdout = %q, want the ordinary ticket decided as today (%q)", stdout, want)
+	}
+	if muts := f.mutations(); len(muts) != 0 {
+		t.Errorf("a dry run mutated: %q", muts)
+	}
+
+	t.Run("a positive filter entry releases the label", func(t *testing.T) {
+		released := filepath.Join(filepath.Dir(f.configPath), "released.json")
+		cfg := fmt.Sprintf(`{"dispatch":{"repos":[{"repo":%q,"dir":%q,"session":%q,"filters":{"labelsAny":["manual"]}}]}}`,
+			dispatchCLIRepo, filepath.Join(filepath.Dir(f.configPath), "repo"), dispatchCLISession)
+		if err := os.WriteFile(released, []byte(cfg), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := f.runWithConfig(released, "--dry-run", "--once")
+		if code != 0 {
+			t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if want := dispatchCLIRepo + "#7 skip: daemon unreachable"; !strings.Contains(stdout, want) {
+			t.Errorf("stdout = %q, want the released Manual ticket to reach the later gates (%q)", stdout, want)
+		}
+		if strings.Contains(stdout, dispatchCLIRepo+`#7 skip: default hold`) {
+			t.Errorf("stdout = %q: #7 must not be held once its label is released", stdout)
+		}
+	})
 }
