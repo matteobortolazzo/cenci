@@ -317,6 +317,16 @@ type reconcileDeps struct {
 // (releaseFinishedWorkers, #1637: entries of workers whose ticket is In Review or
 // Input Needed and whose every session is done). Neither closes a window.
 func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer, store ReconcileStore) (ReconcileResult, error) {
+	return runReconcileOnce(cfg, mut, dryRun, out, store, nil)
+}
+
+// runReconcileOnce is RunReconcileOnce with the combined pass's observation store
+// (#1784). A non-nil obs lets this half reuse, per read and only when the dispatch
+// half recorded it and nothing dropped it, each repo's collection, each repo's
+// `.plans` scan, the daemon snapshot with its read time and the gh login; every
+// other read, and every read obs does not hold, is made here exactly as in an
+// unshared pass. It never records into obs.
+func runReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer, store ReconcileStore, obs *passObs) (ReconcileResult, error) {
 	if out == nil {
 		out = os.Stdout
 	}
@@ -352,7 +362,7 @@ func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 	// maxDependencyResolutions gh issue view budget per repo on a result
 	// that's immediately discarded, doubling the API-rate-limit exposure of
 	// a combined pass for no benefit.
-	tickets, err := CollectTickets(cfg.Repos, nil, false, out)
+	tickets, err := collectTickets(cfg.Repos, nil, false, out, reusingFetch(obs))
 	if err != nil {
 		logf(out, "reconcile: collecting tickets: %v\n", err)
 	}
@@ -362,7 +372,11 @@ func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 	planProbes := map[string]PlanProbe{}
 	planInventories := map[string]PlanInventory{}
 	for _, rc := range cfg.Repos {
-		scan, err := ReadPlans(rc.Repo, rc.Dir, nil, out)
+		scan, shared := obs.planScan(rc.Repo)
+		var err error
+		if !shared {
+			scan, err = ReadPlans(rc.Repo, rc.Dir, nil, out)
+		}
 		planInventories[rc.Repo] = scan.Inventory
 		if err != nil {
 			logf(out, "reconcile: reading plans in %s: %v\n", rc.Dir, err)
@@ -377,8 +391,14 @@ func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 		}
 	}
 
-	snapshotReadAt := capacityClock()
-	snap, _ := ReadSnapshot(watch.DefaultSocketPath()) // nil on error ⇒ Reconcile never reconciles blind
+	// A snapshot the dispatch half read is reused with its own read time, which is
+	// never later than a read made here would be: the finished-worker release keeps
+	// every ledger entry that changed at or after it, so an earlier stamp only keeps more.
+	snap, snapshotReadAt, shared := obs.snapshotRead()
+	if !shared {
+		snapshotReadAt = capacityClock()
+		snap, _ = ReadSnapshot(watch.DefaultSocketPath()) // nil on error ⇒ Reconcile never reconciles blind
+	}
 
 	// Finished-worker release (#1637): free the ledger slot of every worker whose
 	// ticket carries In Review or Input Needed (not Working) and whose every
@@ -427,7 +447,11 @@ func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 	}
 	viewer := ""
 	if len(working) > 0 {
-		login, err := currentGitHubLogin()
+		login, shared := obs.currentLogin()
+		var err error
+		if !shared {
+			login, err = currentGitHubLogin()
+		}
 		if err != nil {
 			logf(out, "reconcile: detecting current GitHub user: %v\n", err)
 			if collectErr == nil {

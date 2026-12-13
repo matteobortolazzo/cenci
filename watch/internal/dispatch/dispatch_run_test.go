@@ -1809,7 +1809,7 @@ func TestReadPlansForRepos_DryRunCommitsBehindMatchesPostFastForwardRealPass(t *
 
 	// Dry-run pass: fetch + classify only, never merge.
 	dryRunSyncs := syncMains(repos, io.Discard, true)
-	dryPlans, _, _, err := readPlansForRepos(repos, dryRunSyncs, io.Discard)
+	dryPlans, _, _, err := readPlansForRepos(repos, dryRunSyncs, io.Discard, nil)
 	if err != nil {
 		t.Fatalf("readPlansForRepos (dry-run) returned unexpected error: %v", err)
 	}
@@ -1825,7 +1825,7 @@ func TestReadPlansForRepos_DryRunCommitsBehindMatchesPostFastForwardRealPass(t *
 
 	// Real pass: fetch + fast-forward.
 	realSyncs := syncMains(repos, io.Discard, false)
-	realPlans, _, _, err := readPlansForRepos(repos, realSyncs, io.Discard)
+	realPlans, _, _, err := readPlansForRepos(repos, realSyncs, io.Discard, nil)
 	if err != nil {
 		t.Fatalf("readPlansForRepos (real pass) returned unexpected error: %v", err)
 	}
@@ -1859,7 +1859,7 @@ func TestReadPlansForRepos_PopulatesInventoryForEveryRepoEveryPass(t *testing.T)
 	}
 
 	repos := []RepoConfig{{Repo: "healthy/repo", Dir: healthyDir}, {Repo: "broken/repo", Dir: brokenDir}}
-	plans, _, inventories, err := readPlansForRepos(repos, nil, io.Discard)
+	plans, _, inventories, err := readPlansForRepos(repos, nil, io.Discard, nil)
 	if err == nil {
 		t.Fatal("readPlansForRepos: want a non-nil error (one repo's .plans directory is unreadable)")
 	}
@@ -1986,7 +1986,7 @@ func TestProbeRepoAutonomies_DryRunAndRealPassAgreeUsingSameFreshRef(t *testing.
 
 	dryRunSyncs := syncMains(repos, io.Discard, true)
 	dryAutonomy := probeRepoAutonomies(repos, dryRunSyncs, io.Discard)
-	dryPlans, _, _, err := readPlansForRepos(repos, dryRunSyncs, io.Discard)
+	dryPlans, _, _, err := readPlansForRepos(repos, dryRunSyncs, io.Discard, nil)
 	if err != nil {
 		t.Fatalf("readPlansForRepos (dry-run) returned unexpected error: %v", err)
 	}
@@ -2003,7 +2003,7 @@ func TestProbeRepoAutonomies_DryRunAndRealPassAgreeUsingSameFreshRef(t *testing.
 
 	realSyncs := syncMains(repos, io.Discard, false)
 	realAutonomy := probeRepoAutonomies(repos, realSyncs, io.Discard)
-	realPlans, _, _, err := readPlansForRepos(repos, realSyncs, io.Discard)
+	realPlans, _, _, err := readPlansForRepos(repos, realSyncs, io.Discard, nil)
 	if err != nil {
 		t.Fatalf("readPlansForRepos (real pass) returned unexpected error: %v", err)
 	}
@@ -2301,7 +2301,7 @@ func TestReadPlansForRepos_NonMainDefault_DryRunCommitsBehindMatchesRealPass(t *
 	repos := []RepoConfig{{Repo: "o/r", Dir: local}}
 
 	dryRunSyncs := syncMains(repos, io.Discard, true)
-	dryPlans, _, _, err := readPlansForRepos(repos, dryRunSyncs, io.Discard)
+	dryPlans, _, _, err := readPlansForRepos(repos, dryRunSyncs, io.Discard, nil)
 	if err != nil {
 		t.Fatalf("readPlansForRepos (dry-run): %v", err)
 	}
@@ -2313,7 +2313,7 @@ func TestReadPlansForRepos_NonMainDefault_DryRunCommitsBehindMatchesRealPass(t *
 	}
 
 	realSyncs := syncMains(repos, io.Discard, false)
-	realPlans, _, _, err := readPlansForRepos(repos, realSyncs, io.Discard)
+	realPlans, _, _, err := readPlansForRepos(repos, realSyncs, io.Discard, nil)
 	if err != nil {
 		t.Fatalf("readPlansForRepos (real pass): %v", err)
 	}

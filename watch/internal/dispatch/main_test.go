@@ -88,6 +88,11 @@ func TestMain(m *testing.M) {
 	prelaunchPlanFn = func(string) planFingerprintReader {
 		return func(p Plan) (string, error) { return p.Sha256, nil }
 	}
+	// #1784: the call-count seam is a no-op, so no pass counts anything unless a test
+	// installs a recorder (installPassCounter), and newPassObsFn builds the real
+	// pass-scoped store; a test that needs the unshared baseline returns nil.
+	countPassCallFn = func(passCall, string) {}
+	newPassObsFn = newPassObs
 	// #1710: the absence classification and the default-server hint exec the
 	// real tmux (and read the real TMUX_TMPDIR) unless stubbed. An error answer
 	// means "could not classify": the note and the hint are left off and the

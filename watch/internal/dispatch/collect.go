@@ -18,6 +18,7 @@ import (
 // this identity instead of Git commit metadata because author name/email are
 // not reliable GitHub-account identifiers.
 func currentGitHubLogin() (string, error) {
+	countPassCallFn(passCallLogin, "")
 	stdout, stderr, err := execGh("api", "user", "--jq", ".login")
 	if err != nil {
 		// Detail is truncated to maxProbeLogDetailBytes (#852 review finding
@@ -62,10 +63,22 @@ func currentGitHubLogin() (string, error) {
 // expected to guarantee a non-nil out (RunOnce/RunReconcileOnce already
 // default it to os.Stdout before calling here).
 func CollectTickets(repos []RepoConfig, mainSync map[string]MainSync, resolveDeps bool, out io.Writer) ([]Ticket, error) {
+	return collectTickets(repos, mainSync, resolveDeps, out, fetchRepo)
+}
+
+// repoFetcher is the read half of one repo's collection (#1784): it returns the
+// repo's issue list, open-PR inventory and per-issue state reads. fetchRepo reads
+// them from gh and the filesystem; the combined pass swaps in a fetcher that
+// records the reads (recordingFetch) or reuses what the dispatch half recorded
+// (reusingFetch).
+type repoFetcher func(rc RepoConfig, out io.Writer) (*repoFetch, error)
+
+// collectTickets is CollectTickets over an explicit fetcher.
+func collectTickets(repos []RepoConfig, mainSync map[string]MainSync, resolveDeps bool, out io.Writer, fetch repoFetcher) ([]Ticket, error) {
 	var tickets []Ticket
 	var errs []error
 	for _, rc := range repos {
-		ts, err := collectRepoTickets(rc, mainSync[rc.Repo], resolveDeps, out)
+		ts, err := collectRepoTickets(rc, mainSync[rc.Repo], resolveDeps, out, fetch)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -75,8 +88,101 @@ func CollectTickets(repos []RepoConfig, mainSync map[string]MainSync, resolveDep
 	return tickets, errors.Join(errs...)
 }
 
-func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.Writer) ([]Ticket, error) {
+// recordingFetch is fetchRepo that also hands each repo's read to obs, which keeps
+// it only when it is fully trusted and drops the repo otherwise (#1784). A nil obs
+// records nothing.
+func recordingFetch(obs *passObs) repoFetcher {
+	return func(rc RepoConfig, out io.Writer) (*repoFetch, error) {
+		f, err := fetchRepo(rc, out)
+		obs.recordCollection(rc.Repo, f, err)
+		return f, err
+	}
+}
+
+// reusingFetch serves a repo's read from obs when the dispatch half recorded one
+// and nothing has dropped it since, and reads it itself otherwise (#1784). A nil
+// obs always reads.
+func reusingFetch(obs *passObs) repoFetcher {
+	return func(rc RepoConfig, out io.Writer) (*repoFetch, error) {
+		if f, ok := obs.collection(rc.Repo); ok {
+			return f, nil
+		}
+		return fetchRepo(rc, out)
+	}
+}
+
+// listedIssue is one entry of a repo's `gh issue list` JSON.
+type listedIssue struct {
+	Number int    `json:"number"`
+	Title  string `json:"title"`
+	Body   string `json:"body"`
+	Labels []struct {
+		Name string `json:"name"`
+	} `json:"labels"`
+	Assignees []struct {
+		Login string `json:"login"`
+	} `json:"assignees"`
+	BlockedBy blockedByConnection `json:"blockedBy"`
+	// Milestone (#1385) stays raw: a malformed value must classify as
+	// unknown for this one ticket (classifyMilestone), never fail the
+	// decode of the whole inventory. A missing key leaves it nil.
+	Milestone json.RawMessage `json:"milestone"`
+	// SubIssuesSummary (#1616) stays raw for the same reason: a malformed
+	// value is unreadable for this one ticket (classifySubIssues), never
+	// a failure of the whole inventory. It rides the one list call.
+	SubIssuesSummary json.RawMessage `json:"subIssuesSummary"`
+	// Author (#847) feeds the planning trust probe; it comes from this
+	// call so no per-ticket gh call is needed to find it. A missing key or
+	// null leaves the login empty, which the trust classifier denies.
+	Author struct {
+		Login string `json:"login"`
+		IsBot bool   `json:"is_bot"`
+	} `json:"author"`
+}
+
+// repoFetch is everything one repo's collection reads before it builds tickets
+// (#1784): the decoded issue list, each issue's state-file read (stages, parallel
+// to issues) and the open-PR inventory with its completeness verdict. Building
+// tickets from it adds only inputs that differ between the two halves of a combined
+// pass (MainSync, the dependency gate) and does no further read of these. A
+// repoFetch is never changed after it is built, so both halves may hold the same one.
+type repoFetch struct {
+	issues      []listedIssue
+	stages      []stageRead
+	openPR      map[int]bool
+	openPRProbe OpenPRProbe
+}
+
+// shareable reports whether the read is complete enough for the reconcile half to
+// reuse it: the open-PR inventory is complete and no issue's state file was
+// unreadable (#1784). An uncertain read is never shared.
+func (f *repoFetch) shareable() bool {
+	if f.openPRProbe != OpenPRProbeComplete {
+		return false
+	}
+	for _, s := range f.stages {
+		if s.Probe == StageProbeError {
+			return false
+		}
+	}
+	return true
+}
+
+func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.Writer, fetch repoFetcher) ([]Ticket, error) {
+	f, err := fetch(rc, out)
+	if err != nil {
+		return nil, err
+	}
+	return buildRepoTickets(rc, f, sync, resolveDeps, out), nil
+}
+
+// fetchRepo reads one repo's issue list, open-PR inventory and per-issue state
+// files. It returns an error only for the issue list (a failed or undecodable
+// list); the open-PR probe and the state reads are gate inputs carried in the
+// result.
+func fetchRepo(rc RepoConfig, out io.Writer) (*repoFetch, error) {
 	repo := rc.Repo
+	countPassCallFn(passCallIssueList, repo)
 	stdout, stderr, err := execGh("issue", "list",
 		"--repo", repo, "--state", "open",
 		"--json", "number,title,body,labels,assignees,blockedBy,milestone,author,subIssuesSummary", "--limit", "200")
@@ -100,33 +206,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 		}
 		return nil, fmt.Errorf("gh issue list %s: %w: %s", repo, err, detail)
 	}
-	var issues []struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		Labels []struct {
-			Name string `json:"name"`
-		} `json:"labels"`
-		Assignees []struct {
-			Login string `json:"login"`
-		} `json:"assignees"`
-		BlockedBy blockedByConnection `json:"blockedBy"`
-		// Milestone (#1385) stays raw: a malformed value must classify as
-		// unknown for this one ticket (classifyMilestone), never fail the
-		// decode of the whole inventory. A missing key leaves it nil.
-		Milestone json.RawMessage `json:"milestone"`
-		// SubIssuesSummary (#1616) stays raw for the same reason: a malformed
-		// value is unreadable for this one ticket (classifySubIssues), never
-		// a failure of the whole inventory. It rides the one list call.
-		SubIssuesSummary json.RawMessage `json:"subIssuesSummary"`
-		// Author (#847) feeds the planning trust probe; it comes from this
-		// call so no per-ticket gh call is needed to find it. A missing key or
-		// null leaves the login empty, which the trust classifier denies.
-		Author struct {
-			Login string `json:"login"`
-			IsBot bool   `json:"is_bot"`
-		} `json:"author"`
-	}
+	var issues []listedIssue
 	if err := json.Unmarshal([]byte(stdout), &issues); err != nil {
 		return nil, fmt.Errorf("parsing issues for %s: %w", repo, err)
 	}
@@ -141,6 +221,25 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 	// dispatch.go:133-137's rule) -- openPRInventory itself does the
 	// bounded logging to out.
 	openPR, openPRProbe := openPRInventory(repo, out)
+
+	stages := make([]stageRead, len(issues))
+	for i, is := range issues {
+		if rc.Dir != "" {
+			countPassCallFn(passCallStageRead, repo)
+		}
+		stages[i] = probeStageState(rc.Dir, is.Number)
+	}
+	return &repoFetch{issues: issues, stages: stages, openPR: openPR, openPRProbe: openPRProbe}, nil
+}
+
+// buildRepoTickets turns one repo's read into tickets for a caller whose context is
+// sync and resolveDeps: the dispatch half stamps the local-main sync and builds the
+// dependency gate input, the reconcile half does neither. It makes no read of the
+// repo's issues, open PRs or state files (only the dependency fallback's own
+// `gh issue view`, and only with resolveDeps).
+func buildRepoTickets(rc RepoConfig, f *repoFetch, sync MainSync, resolveDeps bool, out io.Writer) []Ticket {
+	repo := rc.Repo
+	issues, openPR, openPRProbe := f.issues, f.openPR, f.openPRProbe
 
 	// openNumbers is the pass's own collected open-issue set for repo,
 	// consulted by resolveDependencyStates as the fast path (#825): a number
@@ -164,7 +263,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 	}
 
 	tickets := make([]Ticket, 0, len(issues))
-	for _, is := range issues {
+	for idx, is := range issues {
 		labels := make([]string, len(is.Labels))
 		for i, l := range is.Labels {
 			labels[i] = l.Name
@@ -173,7 +272,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 		for i, a := range is.Assignees {
 			assignees[i] = a.Login
 		}
-		state := probeStageState(rc.Dir, is.Number)
+		state := f.stages[idx]
 		milestone, milestoneProbe := classifyMilestone(is.Milestone)
 		openSubIssues, subIssueTotal, subIssuesUnreadable := classifySubIssues(is.SubIssuesSummary)
 
@@ -236,7 +335,7 @@ func collectRepoTickets(rc RepoConfig, sync MainSync, resolveDeps bool, out io.W
 			SubIssueStateUnreadable: subIssuesUnreadable,
 		})
 	}
-	return tickets, nil
+	return tickets
 }
 
 // classifyMilestone reads one issue's raw `milestone` JSON into the
@@ -414,6 +513,7 @@ func ReadPlans(repo, dir string, commitsBehind func(sha string, paths []string) 
 		}
 	}
 
+	countPassCallFn(passCallPlanScan, repo)
 	inv := planfile.Read(dir)
 	if !inv.Complete() {
 		classification := PlanInventoryUnreadable
@@ -471,6 +571,9 @@ func ReadPlans(repo, dir string, commitsBehind func(sha string, paths []string) 
 		case planfile.SelectSingle:
 			p := buildPlan(repo, *sel.Entry)
 			if p.PlanCommitSha != "" {
+				if planfile.IsValidCommitSha(p.PlanCommitSha) {
+					countPassCallFn(passCallGit, repo)
+				}
 				n, err := commitsBehind(p.PlanCommitSha, p.StalenessPaths)
 				if err != nil {
 					logf(out, "dispatch: plan file %s: staleness could not be determined: %v\n", p.Path, err)
@@ -576,6 +679,7 @@ func validEscalationCommentID(v string) int64 {
 // ReadSnapshot dials the daemon broadcast socket, reads one snapshot, and
 // closes. Any error yields a nil snapshot so Decide skips safely.
 func ReadSnapshot(socketPath string) (*watch.StateSnapshot, error) {
+	countPassCallFn(passCallSnapshot, "")
 	c, err := watch.Dial(socketPath)
 	if err != nil {
 		return nil, err

@@ -39,6 +39,7 @@ const gitWaitDelay = 5 * time.Second
 // package-level runGit test helper with a different signature
 // (runGit(t *testing.T, dir string, args ...string)) predating #822.
 func execGit(dir string, args ...string) (string, error) {
+	countPassCallFn(passCallGit, "")
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 	full := append([]string{"-C", dir}, args...)
@@ -66,6 +67,7 @@ func execGitSeparate(dir string, args ...string) (stdout string, stderr string, 
 // --porcelain -z` starts a " M path" entry with a space that a trim would eat
 // (#1475). Same bounded context, gitEnv hardening and WaitDelay.
 func execGitSeparateRaw(dir string, args ...string) (stdout string, stderr string, err error) {
+	countPassCallFn(passCallGit, "")
 	ctx, cancel := context.WithTimeout(context.Background(), gitTimeout)
 	defer cancel()
 	full := append([]string{"-C", dir}, args...)
