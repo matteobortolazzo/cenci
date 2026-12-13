@@ -249,15 +249,25 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 	if json.Unmarshal(data, &receipt) != nil || !herdrLocalAddress.MatchString(receipt.Address) {
 		return fmt.Errorf("invalid Herdr Core launch receipt; inspect herdr-core ls before retrying")
 	}
+	confirmRefused := false
 	if rr != nil {
 		placement := refinerun.Placement{Address: receipt.Address}
-		if err := rr.confirm(placement); err != nil {
+		if confirmRefused, err = rr.confirm(placement); err != nil {
 			return fmt.Errorf("the Herdr terminal %q was created but %w: %w; inspect herdr-core ls before retrying", name, err, ErrWindowSpawned)
 		}
-		*result = rr.launched(placement)
+		if confirmRefused {
+			// The reservation was no longer held: the terminal exists but no record
+			// tracks it. Report unknown and print no address; the note below still
+			// prints because the terminal exists.
+			*result = rr.notOwned()
+		} else {
+			*result = rr.launched(placement)
+		}
 	}
-	if _, err = fmt.Fprintln(out, receipt.Address); err != nil {
-		return err
+	if !confirmRefused {
+		if _, err = fmt.Fprintln(out, receipt.Address); err != nil {
+			return err
+		}
 	}
 	if remoteControl != "" {
 		_, err = fmt.Fprintln(opts.warnWriter(), remoteControlLine(remoteControl))

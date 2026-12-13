@@ -21,12 +21,14 @@ import (
 // Remote Control, by --remote-control or by remoteControl.refine /
 // remoteControl.implement (#1659, #1703, #1704).
 // The zero value is StateUnknown, so a result nothing filled in fails closed: a
-// caller that sees it launches nothing and exits 1.
+// caller that sees it takes no further launch action and exits 1. Unknown does not
+// say that nothing is running (see StateUnknown).
 type RemoteState int
 
 const (
-	// StateUnknown: the run's state could not be proven. Nothing was launched
-	// and the record, if any, was kept.
+	// StateUnknown: the run's state could not be proven. The record, if any, was
+	// kept. Callers must not assume nothing is running: after a refused confirm
+	// (notOwned) the run's terminal may still be alive although no record tracks it.
 	StateUnknown RemoteState = iota
 	// StateLaunched: this call started a new run.
 	StateLaunched
@@ -110,8 +112,8 @@ type RemoteResult struct {
 type RunStore interface {
 	Lookup(ctx context.Context, k refinerun.Key) (refinerun.Result, error)
 	Reserve(ctx context.Context, k refinerun.Key, l refinerun.Launch) (refinerun.Result, error)
-	Confirm(k refinerun.Key, launchID string, p refinerun.Placement) error
-	Release(k refinerun.Key, launchID string) error
+	Confirm(k refinerun.Key, launchID, generation string, p refinerun.Placement) error
+	Release(k refinerun.Key, launchID, generation string) error
 }
 
 // RefineSeams are the collaborators of a Remote Control launch. A nil field uses
@@ -173,7 +175,11 @@ type remoteRun struct {
 	socket, session    string
 	container, runtime string
 
-	launchID    string
+	launchID string
+	// generation is the host-private token Reserve minted for this run's record. It
+	// authorizes Confirm and Release and is never exported: not in the environment,
+	// the herdr-core argv, any Reason or the RemoteResult.
+	generation  string
 	previous    string
 	ticketState *string
 }
@@ -279,7 +285,7 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	}
 	switch reserved.State {
 	case refinerun.Fresh:
-		r.launchID = launchID
+		r.launchID, r.generation = launchID, reserved.Record.Generation
 		return RemoteResult{}, true, nil
 	case refinerun.Starting:
 		return r.fromRecord(StateStarting, reserved.Record), false, nil
@@ -333,19 +339,29 @@ func readIssueOutcome(ctx context.Context, repo ticketstate.Repo, issue int) tic
 
 // confirm records where the new run lives. A failure leaves the reservation in
 // place: the window or terminal exists.
-func (r *remoteRun) confirm(p refinerun.Placement) error {
+//
+// stale is true when the store refused the confirm because the record is no longer
+// this launch's reservation (refinerun.ErrNotOwned: it was replaced by another
+// launch, is gone, or was already confirmed); err is nil then, and the caller reports notOwned()
+// instead of a launched run. Every other failure is err and keeps wrapping
+// ErrWindowSpawned at the call sites.
+func (r *remoteRun) confirm(p refinerun.Placement) (stale bool, err error) {
 	p.Container, p.Runtime = r.container, r.runtime
-	if err := r.store.Confirm(r.key, r.launchID, p); err != nil {
-		return fmt.Errorf("recording the %s run: %w", r.key.Workflow, err)
+	err = r.store.Confirm(r.key, r.launchID, r.generation, p)
+	switch {
+	case err == nil:
+		return false, nil
+	case errors.Is(err, refinerun.ErrNotOwned):
+		return true, nil
 	}
-	return nil
+	return false, fmt.Errorf("recording the %s run: %w", r.key.Workflow, err)
 }
 
 // release gives the reservation back after a launch that provably created no
 // window or terminal, and returns cause. A release that itself fails is added to
 // the message, so the stuck reservation is visible.
 func (r *remoteRun) release(cause error) error {
-	if err := r.store.Release(r.key, r.launchID); err != nil {
+	if err := r.store.Release(r.key, r.launchID, r.generation); err != nil {
 		return fmt.Errorf("%w (the reservation could not be released: %v)", cause, err)
 	}
 	return cause
@@ -417,6 +433,30 @@ func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
 	res.LaunchID = rec.LaunchID
 	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue, r.key.Workflow)
 	recovery := fmt.Sprintf("close the terminal named %q (the tmux window or the Herdr terminal) or wait for the backend to answer, then run this command again", res.Terminal.Name)
+	res.Recovery = &recovery
+	return res
+}
+
+// staleConfirmReason is the fixed reason of a launch whose confirm the store
+// refused. It echoes no stored or probed value.
+const staleConfirmReason = "this run's reservation was no longer held when its launch was confirmed"
+
+// untrackedNote is the fixed clause a post-spawn failure carries after a refused
+// confirm, so the exit 3 error still says the terminal is running and untracked.
+// Like notOwned's recovery it names only the run's terminal: no generation, no path.
+func (r *remoteRun) untrackedNote() string {
+	return fmt.Sprintf("the reservation was no longer held when the launch was confirmed, so the terminal named %q is still running but no record tracks it: close that terminal, then run this command again", runName(r.key.Issue, r.key.Workflow))
+}
+
+// notOwned is the result for a launch whose Confirm the store refused: the
+// terminal exists but no record tracks it, so the state is unknown (exit 1 with a
+// nil error), never launched. It carries no record handle (the launch ID, address,
+// window id and pane id are all left out) and fixed, path-free text that names only
+// the run's terminal; the generation never reaches it.
+func (r *remoteRun) notOwned() RemoteResult {
+	res := r.base(StateUnknown)
+	res.Reason = staleConfirmReason
+	recovery := fmt.Sprintf("the launch was refused after its terminal opened, so the terminal named %q (the tmux window or the Herdr terminal) is still running but no record tracks it: close that terminal, then run this command again", res.Terminal.Name)
 	res.Recovery = &recovery
 	return res
 }

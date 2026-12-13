@@ -228,7 +228,10 @@ func Run(opts Opts, ctrl Controller) error {
 // did (#1659). Only a real (not dry-run) Remote Control run reserves, looks up or
 // reuses a run, and only it fills the result; every other call returns the zero
 // RemoteResult, whose state is StateUnknown. err is a launch failure: a result
-// with state unknown is a successful read of an unprovable state, not an error.
+// with state unknown is a successful read of an unprovable state, not an error,
+// and it does not mean nothing is running: a launch whose confirm the store refused
+// (the reservation was no longer held) reports unknown although its terminal
+// exists, with no address, no window id and a recovery line naming that terminal.
 //
 // A Remote Control run first reads the dispatch ledger and the refine-run record
 // of (repository, issue). When a worker or a run already holds the issue, or its
@@ -513,9 +516,13 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlLine(remoteName))
 	}
 	// Record where the run lives before any other post-spawn step, so a failure of
-	// one of them still leaves a record the next call can classify.
+	// one of them still leaves a record the next call can classify. A confirm the
+	// store refused as stale (the reservation was no longer held) does not stop
+	// the steps below: the window exists, so they still run, but the result becomes
+	// unknown instead of launched.
+	confirmRefused := false
 	if rr != nil {
-		if err := rr.confirm(placement); err != nil {
+		if confirmRefused, err = rr.confirm(placement); err != nil {
 			return fmt.Errorf("window %q was created but %w: %w", name, err, ErrWindowSpawned)
 		}
 	}
@@ -524,7 +531,11 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	target := exactSession + ":=" + name
 	if err := ctrl.SetWindowOption(socket, target, "automatic-rename", "off"); err != nil {
 		displayTarget := session + ":" + name
-		return fmt.Errorf("setting automatic-rename off on %q: %w: %w", displayTarget, err, ErrWindowSpawned)
+		note := ""
+		if confirmRefused {
+			note = "; " + rr.untrackedNote()
+		}
+		return fmt.Errorf("setting automatic-rename off on %q: %w: %w%s", displayTarget, err, ErrWindowSpawned, note)
 	}
 
 	// Record the launch directory so the window-cleanup pass can resolve this
@@ -536,7 +547,10 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		_, _ = fmt.Fprintf(opts.warnWriter(), "warning: could not record the launch directory on window %s: %v; window will not be auto-closed\n",
 			session+":"+name, err)
 	}
-	if rr != nil {
+	switch {
+	case confirmRefused:
+		*result = rr.notOwned()
+	case rr != nil:
 		*result = rr.launched(placement)
 	}
 	return nil

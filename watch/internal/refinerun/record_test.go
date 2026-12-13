@@ -3,11 +3,14 @@ package refinerun
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -17,14 +20,19 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
 const (
 	testLaunchID  = "0123456789abcdef0123456789abcdef"
 	otherLaunchID = "fedcba9876543210fedcba9876543210"
-	testSocket    = "/tmp/tmux-1000/cenci"
-	testSession   = "cenci"
+	// testGeneration is a well-formed generation no reservation in these tests
+	// is ever minted with (the real mint is random), so it never owns a record.
+	testGeneration = "00112233445566778899aabbccddeeff"
+	testSocket     = "/tmp/tmux-1000/cenci"
+	testSession    = "cenci"
 )
 
 func testKey() Key { return Key{Repo: "Owner/Repo", Issue: 42, Workflow: WorkflowRefine} }
@@ -55,12 +63,15 @@ func recordPath(t *testing.T, dir string, k Key) string {
 	return filepath.Join(dir, name)
 }
 
-func mustReserve(t *testing.T, s *Store, k Key, l Launch) {
+// mustReserve reserves k and returns the Fresh result, whose Record carries the
+// generation a Confirm or Release of this reservation needs.
+func mustReserve(t *testing.T, s *Store, k Key, l Launch) Result {
 	t.Helper()
 	res, err := s.Reserve(context.Background(), k, l)
 	if err != nil || res.State != Fresh {
 		t.Fatalf("Reserve = %v, %v; want fresh", res.State, err)
 	}
+	return res
 }
 
 // fileState is what "left unchanged" means: the Lstat mode, size and mtime, and
@@ -232,10 +243,10 @@ func TestLookup_ForeignOwnedRecordIsUnknownWithoutBeingRead(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			s, dir := newTestStore(t, Seams{})
-			mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+			gen := mustReserve(t, s, k, liveLaunch(t, testLaunchID)).Record.Generation
 			path := recordPath(t, dir, k)
 			if tc.corrupt {
-				if err := os.WriteFile(path, []byte(`{"schema":1,`), 0o600); err != nil {
+				if err := os.WriteFile(path, []byte(`{"schema":2,`), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			} else if res, err := s.Lookup(context.Background(), k); err != nil || res.State != Starting {
@@ -248,9 +259,9 @@ func TestLookup_ForeignOwnedRecordIsUnknownWithoutBeingRead(t *testing.T) {
 			for _, op := range []string{"Confirm", "Release"} {
 				var err error
 				if op == "Confirm" {
-					err = s.Confirm(k, testLaunchID, Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"})
+					err = s.Confirm(k, testLaunchID, gen, Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"})
 				} else {
-					err = s.Release(k, testLaunchID)
+					err = s.Release(k, testLaunchID, gen)
 				}
 				if !errors.Is(err, ErrUntrustedRecord) {
 					t.Errorf("%s of a foreign-owned record = %v; want ErrUntrustedRecord", op, err)
@@ -311,9 +322,9 @@ func TestLookupAndReserve_ForeignOwnedStoreDirectoryIsUnknownAndUntouched(t *tes
 	}
 	for _, op := range []string{"Confirm", "Release"} {
 		if op == "Confirm" {
-			err = s.Confirm(k, testLaunchID, Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"})
+			err = s.Confirm(k, testLaunchID, testGeneration, Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"})
 		} else {
-			err = s.Release(k, testLaunchID)
+			err = s.Release(k, testLaunchID, testGeneration)
 		}
 		if !errors.Is(err, ErrUntrustedStore) {
 			t.Errorf("%s in a foreign-owned directory = %v; want ErrUntrustedStore", op, err)
@@ -336,25 +347,44 @@ func TestLookupAndReserve_ForeignOwnedStoreDirectoryIsUnknownAndUntouched(t *tes
 
 func TestLookup_UnreadableRecordIsUnknownAndByteIdentical(t *testing.T) {
 	k := testKey()
-	// A valid record for k, and one for another key, taken from real reservations.
+	// A valid record for k, and one for another key, taken from real reservations
+	// minted with testGeneration so a row can rewrite it.
 	valid := func(t *testing.T, key Key) []byte {
-		s, dir := newTestStore(t, Seams{})
+		s, dir := newTestStore(t, Seams{NewGeneration: func() (string, error) { return testGeneration, nil }})
 		mustReserve(t, s, key, liveLaunch(t, testLaunchID))
 		data, err := os.ReadFile(recordPath(t, dir, key))
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !bytes.Contains(data, []byte(`"generation":"`+testGeneration+`"`)) {
+			t.Fatalf("the reserved record does not carry the minted generation: %s", data)
+		}
 		return data
 	}
-	oversize := []byte(`{"schema":1,"pad":"` + strings.Repeat("x", 4100) + `"}`)
+	withGeneration := func(gen string) func(t *testing.T) []byte {
+		return func(t *testing.T) []byte {
+			return bytes.Replace(valid(t, k), []byte(`"generation":"`+testGeneration+`"`), []byte(`"generation":"`+gen+`"`), 1)
+		}
+	}
+	oversize := []byte(`{"schema":2,"pad":"` + strings.Repeat("x", 4100) + `"}`)
 	cases := []struct {
 		name string
 		data func(t *testing.T) []byte
 		want error
 	}{
-		{"corrupt", func(*testing.T) []byte { return []byte(`{"schema":1,`) }, ErrCorrupt},
+		{"corrupt", func(*testing.T) []byte { return []byte(`{"schema":2,`) }, ErrCorrupt},
 		{"over-size", func(*testing.T) []byte { return oversize }, ErrNotRegular},
-		{"unknown schema", func(*testing.T) []byte { return []byte(`{"schema":2,"entries":[]}`) }, ErrUnknownSchema},
+		{"unknown schema", func(*testing.T) []byte { return []byte(`{"schema":3,"entries":[]}`) }, ErrUnknownSchema},
+		{"generation equal to the launch id", withGeneration(testLaunchID), ErrCorrupt},
+		{"malformed generation", withGeneration("not-a-generation"), ErrCorrupt},
+		{"upper-case generation", withGeneration(strings.ToUpper(testGeneration)), ErrCorrupt},
+		{"empty generation", withGeneration(""), ErrCorrupt},
+		{"schema 2 without a generation", func(t *testing.T) []byte {
+			return bytes.Replace(legacyRecordJSON(t, k, BackendTmux, false), []byte(`"schema":1`), []byte(`"schema":2`), 1)
+		}, ErrCorrupt},
+		{"schema 1 carrying a generation", func(t *testing.T) []byte {
+			return bytes.Replace(valid(t, k), []byte(`"schema":2`), []byte(`"schema":1`), 1)
+		}, ErrCorrupt},
 		{"missing schema", func(*testing.T) []byte { return []byte(`{"repo":"owner/repo"}`) }, ErrCorrupt},
 		{"null field", func(t *testing.T) []byte {
 			return bytes.Replace(valid(t, k), []byte(`"session":"cenci"`), []byte(`"session":null`), 1)
@@ -449,7 +479,7 @@ func TestReserve_KeysAreDistinctPerRepoIssueAndWorkflow(t *testing.T) {
 			t.Errorf("%+v: no record file: %v", k, err)
 		}
 	}
-	// An implement run for the same ticket has its own record: schema 1, under the
+	// An implement run for the same ticket has its own record: schema 2, under the
 	// unchanged refine-runs directory, named <issue>-implement (P36).
 	if filepath.Base(dir) != "refine-runs" {
 		t.Errorf("store directory = %q; want it named refine-runs", dir)
@@ -458,8 +488,8 @@ func TestReserve_KeysAreDistinctPerRepoIssueAndWorkflow(t *testing.T) {
 	if err != nil || implementRecord.State != Starting {
 		t.Fatalf("Lookup of the implement run = %v, %v; want starting", implementRecord.State, err)
 	}
-	if rec := implementRecord.Record; rec.Schema != 1 || rec.Workflow != WorkflowImplement || rec.Name != "42-implement" {
-		t.Errorf("implement record = schema %d workflow %q name %q; want schema 1, implement, 42-implement", rec.Schema, rec.Workflow, rec.Name)
+	if rec := implementRecord.Record; rec.Schema != 2 || rec.Workflow != WorkflowImplement || rec.Name != "42-implement" {
+		t.Errorf("implement record = schema %d workflow %q name %q; want schema 2, implement, 42-implement", rec.Schema, rec.Workflow, rec.Name)
 	}
 	if implementPath, refinePath := recordPath(t, dir, implementKey), recordPath(t, dir, Key{Repo: "owner/a", Issue: 42, Workflow: WorkflowRefine}); implementPath == refinePath {
 		t.Errorf("refine and implement runs of one ticket share the record file %q", implementPath)
@@ -597,15 +627,15 @@ func TestConfirm_RecordPastTheReadCapIsRefusedAndTheReservationIsUnchanged(t *te
 	// Measure a plain reservation, then pad the socket (with escape-expanding
 	// '<' plus a few plain characters) so the reserved record is 10 bytes under
 	// the cap: the placement adds more than that.
-	mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+	first := mustReserve(t, s, k, liveLaunch(t, testLaunchID))
 	base := snapshot(t, recordPath(t, dir, k)).size
-	if err := s.Release(k, testLaunchID); err != nil {
+	if err := s.Release(k, testLaunchID, first.Record.Generation); err != nil {
 		t.Fatal(err)
 	}
 	extra := int(4096 - 10 - base)
 	l := liveLaunch(t, testLaunchID)
 	l.Socket = testSocket + strings.Repeat("<", extra/6) + strings.Repeat("a", extra%6)
-	mustReserve(t, s, k, l)
+	gen := mustReserve(t, s, k, l).Record.Generation
 	path := recordPath(t, dir, k)
 	before := snapshot(t, path)
 	if before.size > 4096 || before.size < 4096-27 {
@@ -614,7 +644,7 @@ func TestConfirm_RecordPastTheReadCapIsRefusedAndTheReservationIsUnchanged(t *te
 	agePath(t, path)
 	before = snapshot(t, path)
 
-	err := s.Confirm(k, testLaunchID, place)
+	err := s.Confirm(k, testLaunchID, gen, place)
 	if !errors.Is(err, ErrInvalid) {
 		t.Fatalf("Confirm that overflows the cap = %v; want ErrInvalid", err)
 	}
@@ -630,26 +660,26 @@ func TestConfirmAndRelease_OnlyTheOwningReservation(t *testing.T) {
 	path := recordPath(t, dir, k)
 	place := Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"}
 
-	if err := s.Confirm(k, testLaunchID, place); !errors.Is(err, ErrNotOwned) {
+	if err := s.Confirm(k, testLaunchID, testGeneration, place); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("Confirm with no record = %v; want ErrNotOwned", err)
 	}
-	if err := s.Release(k, testLaunchID); !errors.Is(err, ErrNotOwned) {
+	if err := s.Release(k, testLaunchID, testGeneration); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("Release with no record = %v; want ErrNotOwned", err)
 	}
-	mustReserve(t, s, k, liveLaunch(t, testLaunchID))
-	if err := s.Confirm(k, otherLaunchID, place); !errors.Is(err, ErrNotOwned) {
+	gen := mustReserve(t, s, k, liveLaunch(t, testLaunchID)).Record.Generation
+	if err := s.Confirm(k, otherLaunchID, gen, place); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("Confirm by another launch = %v; want ErrNotOwned", err)
 	}
-	if err := s.Release(k, otherLaunchID); !errors.Is(err, ErrNotOwned) {
+	if err := s.Release(k, otherLaunchID, gen); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("Release by another launch = %v; want ErrNotOwned", err)
 	}
-	if err := s.Confirm(k, testLaunchID, Placement{Address: "t1", Container: "claude-cenci-repo", Runtime: "docker"}); !errors.Is(err, ErrInvalid) {
+	if err := s.Confirm(k, testLaunchID, gen, Placement{Address: "t1", Container: "claude-cenci-repo", Runtime: "docker"}); !errors.Is(err, ErrInvalid) {
 		t.Errorf("Confirm with a Herdr placement on a tmux record = %v; want ErrInvalid", err)
 	}
 	if data, _ := os.ReadFile(path); !bytes.Contains(data, []byte(`"status":"reserved"`)) {
 		t.Fatalf("a refused confirm changed the record: %s", data)
 	}
-	if err := s.Confirm(k, testLaunchID, place); err != nil {
+	if err := s.Confirm(k, testLaunchID, gen, place); err != nil {
 		t.Fatalf("Confirm by the owner = %v", err)
 	}
 	data, _ := os.ReadFile(path)
@@ -659,10 +689,10 @@ func TestConfirmAndRelease_OnlyTheOwningReservation(t *testing.T) {
 		}
 	}
 	// A confirmed run is no longer a pre-spawn reservation.
-	if err := s.Confirm(k, testLaunchID, place); !errors.Is(err, ErrNotOwned) {
+	if err := s.Confirm(k, testLaunchID, gen, place); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("second Confirm = %v; want ErrNotOwned", err)
 	}
-	if err := s.Release(k, testLaunchID); !errors.Is(err, ErrNotOwned) {
+	if err := s.Release(k, testLaunchID, gen); !errors.Is(err, ErrNotOwned) {
 		t.Errorf("Release of a confirmed run = %v; want ErrNotOwned", err)
 	}
 	if _, err := os.Lstat(path); err != nil {
@@ -670,12 +700,358 @@ func TestConfirmAndRelease_OnlyTheOwningReservation(t *testing.T) {
 	}
 
 	other := Key{Repo: "owner/repo", Issue: 7, Workflow: WorkflowRefine}
-	mustReserve(t, s, other, liveLaunch(t, testLaunchID))
-	if err := s.Release(other, testLaunchID); err != nil {
+	otherGen := mustReserve(t, s, other, liveLaunch(t, testLaunchID)).Record.Generation
+	if err := s.Release(other, testLaunchID, otherGen); err != nil {
 		t.Fatalf("Release by the owner = %v", err)
 	}
 	if _, err := os.Lstat(recordPath(t, dir, other)); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("released record still present: %v", err)
+	}
+}
+
+var generationPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// readRecordKeys decodes a record file into its raw keys, so a test checks what
+// Reserve wrote without going through the package's own decoder.
+func readRecordKeys(t *testing.T, path string) map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read record: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatalf("decode record: %v", err)
+	}
+	return raw
+}
+
+// The generation is the host-private token that authorizes Confirm and Release.
+// The launch ID is exported into the agent's environment, so the two must
+// differ, and only the Fresh result of the Reserve that wrote it carries it.
+func TestReserve_WritesASchema2RecordWithAPrivateGenerationBeforeFresh(t *testing.T) {
+	s, dir := newTestStore(t, Seams{})
+	k := testKey()
+	res := mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+
+	// The record is already on disk when Reserve returns Fresh.
+	raw := readRecordKeys(t, recordPath(t, dir, k))
+	if raw["schema"] != float64(2) {
+		t.Errorf("record schema = %v; want 2", raw["schema"])
+	}
+	gen, _ := raw["generation"].(string)
+	if !generationPattern.MatchString(gen) {
+		t.Fatalf("record generation is not 32 lower-case hex characters (%d bytes)", len(gen))
+	}
+	if gen == testLaunchID || gen == raw["launchId"] {
+		t.Errorf("the record's generation equals its launch ID")
+	}
+	if res.Record.Schema != 2 || res.Record.Generation != gen {
+		t.Errorf("Fresh result = schema %d, generation matches the file %v; want schema 2 and the file's generation", res.Record.Schema, res.Record.Generation == gen)
+	}
+
+	// Another reservation gets its own generation, even for the same launch ID.
+	other := mustReserve(t, s, Key{Repo: "owner/repo", Issue: 43, Workflow: WorkflowRefine}, liveLaunch(t, testLaunchID))
+	if other.Record.Generation == gen {
+		t.Errorf("two reservations share a generation")
+	}
+
+	// No other result carries it.
+	look, err := s.Lookup(context.Background(), k)
+	if err != nil || look.State != Starting || look.Record.LaunchID != testLaunchID {
+		t.Fatalf("Lookup = %v launch %q, %v; want the reservation starting", look.State, look.Record.LaunchID, err)
+	}
+	again, err := s.Reserve(context.Background(), k, liveLaunch(t, otherLaunchID))
+	if err != nil || again.State != Starting {
+		t.Fatalf("second Reserve = %v, %v; want starting", again.State, err)
+	}
+	for name, r := range map[string]Result{"Lookup": look, "second Reserve": again} {
+		if r.Record.Generation != "" {
+			t.Errorf("%s result carries the generation; only the Fresh result may", name)
+		}
+		if strings.Contains(r.Reason, gen) {
+			t.Errorf("%s reason echoes the generation", name)
+		}
+	}
+}
+
+func TestConfirmAndRelease_MismatchedGenerationIsNotOwnedAndByteIdentical(t *testing.T) {
+	s, dir := newTestStore(t, Seams{})
+	k := testKey()
+	gen := mustReserve(t, s, k, liveLaunch(t, testLaunchID)).Record.Generation
+	path := recordPath(t, dir, k)
+	agePath(t, path)
+	before := snapshot(t, path)
+	place := Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"}
+
+	for _, wrong := range []struct{ name, gen string }{
+		{"another generation", testGeneration},
+		{"no generation", ""},
+		{"the launch ID", testLaunchID},
+		{"the generation upper-cased", strings.ToUpper(gen)},
+	} {
+		if err := s.Confirm(k, testLaunchID, wrong.gen, place); !errors.Is(err, ErrNotOwned) {
+			t.Errorf("Confirm with %s = %v; want ErrNotOwned", wrong.name, err)
+		}
+		assertUnchanged(t, path, before)
+		if err := s.Release(k, testLaunchID, wrong.gen); !errors.Is(err, ErrNotOwned) {
+			t.Errorf("Release with %s = %v; want ErrNotOwned", wrong.name, err)
+		}
+		assertUnchanged(t, path, before)
+	}
+
+	// The reservation is intact: its holder still confirms it.
+	if err := s.Confirm(k, testLaunchID, gen, place); err != nil {
+		t.Fatalf("Confirm by the holder = %v", err)
+	}
+}
+
+// Reserve mints the generation before it deletes or writes anything: a mint
+// that fails, or yields a value that cannot be a private generation, reports
+// Unknown and leaves the store exactly as it was, including a proven-exited
+// record it would otherwise have replaced.
+func TestReserve_GenerationThatCannotBeMintedFailsClosedAndWritesNothing(t *testing.T) {
+	gone := fmt.Errorf("%w", tmux.ErrWindowGone)
+	mints := []struct {
+		name  string
+		mint  func() (string, error)
+		value string // a minted value that must never be echoed
+	}{
+		{"mint error", func() (string, error) { return "", errors.New("entropy unavailable") }, ""},
+		{"generation equal to the launch ID", func() (string, error) { return otherLaunchID, nil }, otherLaunchID},
+		{"malformed generation", func() (string, error) { return "not-a-generation", nil }, "not-a-generation"},
+	}
+	newLaunch := Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: BackendTmux, Socket: testSocket, Session: testSession, LaunchID: otherLaunchID}
+	checkRefused := func(t *testing.T, res Result, value string) {
+		t.Helper()
+		if res.State != Unknown {
+			t.Fatalf("Reserve = %v; want unknown", res.State)
+		}
+		if res.Reason == "" || strings.Contains(res.Reason, string(os.PathSeparator)) || (value != "" && strings.Contains(res.Reason, value)) {
+			t.Errorf("reason %q: want a fixed, path-free reason that echoes no minted value", res.Reason)
+		}
+		if res.Record.Generation != "" {
+			t.Errorf("an unknown result carries a generation")
+		}
+	}
+	for _, m := range mints {
+		t.Run(m.name+", no record", func(t *testing.T) {
+			s, dir := newTestStore(t, Seams{NewGeneration: m.mint})
+			k := testKey()
+			res, _ := s.Reserve(context.Background(), k, newLaunch)
+			checkRefused(t, res, m.value)
+			if _, err := os.Lstat(recordPath(t, dir, k)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a record was written without a generation: %v", err)
+			}
+		})
+		t.Run(m.name+", proven-exited record", func(t *testing.T) {
+			mint := sandbox.NewLaunchID
+			seams := world{panesErr: gone}.seams()
+			seams.NewGeneration = func() (string, error) { return mint() }
+			s, dir := newTestStore(t, seams)
+			k := testKey()
+			setupRecord(t, s, k, BackendTmux, true)
+			path := recordPath(t, dir, k)
+			agePath(t, path)
+			before := snapshot(t, path)
+
+			mint = m.mint
+			res, _ := s.Reserve(context.Background(), k, newLaunch)
+			checkRefused(t, res, m.value)
+			assertUnchanged(t, path, before)
+
+			// The kept record is the exited one: with a working mint the same
+			// Reserve replaces it, so the refusal above was the mint's.
+			mint = sandbox.NewLaunchID
+			res, err := s.Reserve(context.Background(), k, newLaunch)
+			if err != nil || res.State != Fresh || res.Record.LaunchID != otherLaunchID {
+				t.Fatalf("Reserve with a working mint = %v launch %q, %v; want a fresh reservation for the new launch", res.State, res.Record.LaunchID, err)
+			}
+		})
+	}
+}
+
+// legacyRecordJSON is a schema 1 record as the previous release wrote it: the
+// schema 1 key set, with no generation.
+func legacyRecordJSON(t *testing.T, k Key, backend string, confirmed bool) []byte {
+	t.Helper()
+	k, err := k.normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	socket, session := testSocket, testSession
+	if backend == BackendHerdr {
+		socket, session = "", ""
+	}
+	status, confirmedAt := StatusReserved, "0001-01-01T00:00:00Z"
+	var window, paneID, address, container, runtime string
+	if confirmed {
+		status, confirmedAt = StatusConfirmed, "2026-12-01T10:05:00Z"
+		container, runtime = testContainer, testRuntime
+		if backend == BackendHerdr {
+			address = testAddress
+		} else {
+			window, paneID = testWindow, testPane
+		}
+	}
+	return []byte(fmt.Sprintf(`{"schema":1,"repo":%q,"issue":%d,"workflow":%q,"launcherPid":%d,"launcherStart":%q,"backend":%q,"socket":%q,"session":%q,"windowId":%q,"paneId":%q,"address":%q,"launchId":%q,"container":%q,"runtime":%q,"name":%q,"status":%q,"reservedAt":"2026-12-01T10:00:00Z","confirmedAt":%q}`,
+		k.Repo, k.Issue, k.Workflow, testPID, testStart, backend, socket, session, window, paneID, address, testLaunchID, container, runtime, k.runName(), status, confirmedAt))
+}
+
+// writeRecordFile writes data as k's record in a trusted store directory.
+func writeRecordFile(t *testing.T, dir string, k Key, data []byte) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := recordPath(t, dir, k)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A schema 1 record, written by the previous release, is classified by the same
+// rule as before and is read-only: it is never confirmed, released or
+// rewritten, and it leaves the store only through a proven exit.
+func TestLegacySchema1Record_ClassifiedReadOnlyAndDeletedOnlyOnAProvenExit(t *testing.T) {
+	gone := fmt.Errorf("%w", tmux.ErrWindowGone)
+	cases := []struct {
+		name      string
+		backend   string
+		confirmed bool
+		w         world
+		want      State
+	}{
+		{"live reserver", BackendTmux, false, world{reserverStart: testStart}, Starting},
+		{"live Herdr reserver", BackendHerdr, false, world{reserverStart: testStart}, Starting},
+		{"dead reserver, named window present", BackendTmux, false, world{named: named(testSession, "42-refine")}, Unknown},
+		{"active on tmux", BackendTmux, true, world{panes: []tmux.PaneProc{pane(testLaunchID, "0")}, procs: 1}, Active},
+		{"active on Herdr", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Present}, procs: 1}, Active},
+		{"tmux window gone, no process", BackendTmux, true, world{panesErr: gone}, Exited},
+		{"dead reserver, Herdr terminal absent", BackendHerdr, false, world{herdr: map[string]herdr.Result{"42-refine": herdr.Absent}}, Exited},
+	}
+	k := testKey()
+	place := map[string]Placement{
+		BackendTmux:  {WindowID: testWindow, PaneID: testPane, Container: testContainer, Runtime: testRuntime},
+		BackendHerdr: {Address: testAddress, Container: testContainer, Runtime: testRuntime},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := newTestStore(t, tc.w.seams())
+			path := writeRecordFile(t, dir, k, legacyRecordJSON(t, k, tc.backend, tc.confirmed))
+			agePath(t, path)
+			before := snapshot(t, path)
+
+			res, err := s.Lookup(context.Background(), k)
+			if err != nil || res.State != tc.want {
+				t.Fatalf("Lookup = %v (%q), %v; want %v", res.State, res.Reason, err, tc.want)
+			}
+			if res.Record.Schema != 1 || res.Record.LaunchID != testLaunchID {
+				t.Errorf("Lookup record = schema %d launch %q; want the schema 1 record", res.Record.Schema, res.Record.LaunchID)
+			}
+			if tc.want == Exited {
+				// Deleted, not re-encoded: no record of this key is left.
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("a proven-exited schema 1 record was not deleted: %v", err)
+				}
+				return
+			}
+			assertUnchanged(t, path, before)
+
+			again, err := s.Reserve(context.Background(), k, Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: tc.backend, LaunchID: otherLaunchID})
+			if err != nil || again.State != tc.want {
+				t.Errorf("Reserve = %v (%q), %v; want %v and no new reservation", again.State, again.Reason, err, tc.want)
+			}
+			assertUnchanged(t, path, before)
+
+			// The schema 1 record has no generation, so an empty one (or any other)
+			// must not stand in for it: even its own launch ID owns nothing.
+			for _, gen := range []string{"", testGeneration} {
+				if err := s.Confirm(k, testLaunchID, gen, place[tc.backend]); !errors.Is(err, ErrNotOwned) {
+					t.Errorf("Confirm(generation %q) of a schema 1 record = %v; want ErrNotOwned", gen, err)
+				}
+				assertUnchanged(t, path, before)
+				if err := s.Release(k, testLaunchID, gen); !errors.Is(err, ErrNotOwned) {
+					t.Errorf("Release(generation %q) of a schema 1 record = %v; want ErrNotOwned", gen, err)
+				}
+				assertUnchanged(t, path, before)
+			}
+		})
+	}
+}
+
+// decodeRecordPreviousRelease models the previous release's reader: a faithful
+// copy of its decodeRecord schema and key-set checks (schema exactly 1, then
+// exactly the schema 1 keys, none null). Its strict struct decode and field
+// validation ran only after these, so they could only refuse more.
+func decodeRecordPreviousRelease(data []byte) error {
+	var probe struct {
+		Schema *int `json:"schema"`
+	}
+	if json.Unmarshal(data, &probe) != nil || probe.Schema == nil {
+		return ErrCorrupt
+	}
+	if *probe.Schema != 1 {
+		return ErrUnknownSchema
+	}
+	keys := []string{
+		"schema", "repo", "issue", "workflow", "launcherPid", "launcherStart", "backend",
+		"socket", "session", "windowId", "paneId", "address", "launchId", "container",
+		"runtime", "name", "status", "reservedAt", "confirmedAt",
+	}
+	var raw map[string]json.RawMessage
+	if json.Unmarshal(data, &raw) != nil || len(raw) != len(keys) {
+		return ErrCorrupt
+	}
+	for _, key := range keys {
+		if v, ok := raw[key]; !ok || string(v) == "null" {
+			return ErrCorrupt
+		}
+	}
+	return nil
+}
+
+// An older cenci turns a record it cannot decode into Unknown (its unknown(err)),
+// so it never launches over, confirms, releases or deletes a schema 2 record.
+func TestOlderBinaryReadsASchema2RecordAsUnknown(t *testing.T) {
+	k := testKey()
+	// The model accepts what the previous release itself wrote.
+	if err := decodeRecordPreviousRelease(legacyRecordJSON(t, k, BackendTmux, true)); err != nil {
+		t.Fatalf("the previous release's reader refuses a schema 1 record: %v", err)
+	}
+
+	s, dir := newTestStore(t, Seams{})
+	gen := mustReserve(t, s, k, liveLaunch(t, testLaunchID)).Record.Generation
+	path := recordPath(t, dir, k)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decodeRecordPreviousRelease(data); !errors.Is(err, ErrUnknownSchema) {
+		t.Errorf("previous release reading the reserved record = %v; want ErrUnknownSchema (unknown)", err)
+	}
+	if res, err := s.Lookup(context.Background(), k); err != nil || res.State != Starting {
+		t.Errorf("this release reading the reserved record = %v (%q), %v; want starting", res.State, res.Reason, err)
+	}
+
+	if err := s.Confirm(k, testLaunchID, gen, Placement{WindowID: "@4", PaneID: "%9", Container: "claude-cenci-repo", Runtime: "docker"}); err != nil {
+		t.Fatalf("Confirm by the holder = %v", err)
+	}
+	// A Lookup here would run the real tmux and container probes, so the
+	// confirmed record is checked at the decoder: this release still reads it.
+	data, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decodeRecordPreviousRelease(data); !errors.Is(err, ErrUnknownSchema) {
+		t.Errorf("previous release reading the confirmed record = %v; want ErrUnknownSchema (unknown)", err)
+	}
+	if rec, err := decodeRecord(data); err != nil || rec.Schema != 2 || rec.Status != StatusConfirmed {
+		t.Errorf("this release decoding the confirmed record = schema %d status %q, %v; want schema 2 confirmed", rec.Schema, rec.Status, err)
 	}
 }
 

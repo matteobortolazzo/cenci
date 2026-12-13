@@ -645,7 +645,7 @@ cenci run implement 42 --remote-control --dry-run
   `active` or `starting`. A second implement launch for the ticket reports
   `active:` or `starting:` with its `reopen:` line and starts nothing (see
   [Reopening an existing run](#reopening-an-existing-run)). The state directory
-  stays `refine-runs/` and the record schema stays 1.
+  stays `refine-runs/` and the record schema is 2 for both workflows.
 - **Dispatch and babysit.** A dispatch-launched implement session never gets
   Remote Control or `CENCI_ATTENDED=1`, whatever `remoteControl.implement` says,
   and babysit never launches implement. What an unattended run does with a stop
@@ -671,7 +671,7 @@ run: it does not start a second one. This section describes both; the examples s
 a refine run, and an implement run differs only in the names given below. Before it
 spawns anything the command reserves the run in a record under
 `$XDG_STATE_HOME/cenci/refine-runs/` (default `~/.local/state/cenci/refine-runs/`),
-one file per repository, issue and workflow (the directory name and record schema 1
+one file per repository, issue and workflow (the directory name and record schema 2
 are the same for both workflows), so two callers on one host never both launch. A
 refine run and an implement run for the same issue use different record files, so
 neither blocks nor reports the other. It reports one of four states:
@@ -681,7 +681,7 @@ neither blocks nor reports the other. It reports one of four states:
 | `launched` | This call started a new run | yes | `0` |
 | `active` | A run is already working on the issue: a process carries the recorded launch ID and the recorded tmux pane or Herdr terminal is the one that carries it | no | `0` |
 | `starting` | A run was reserved or launched but is not provably working yet (for example the launching command is still running, or the agent has not registered) | no | `0` |
-| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, or the record file is unreadable) | no, and the record is kept | `1` |
+| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, the record file is unreadable, the record changed while it was being checked, a launch generation could not be created, or the reservation was no longer held when the launch was confirmed, for example because another launch replaced it) | not proven: a terminal may or may not exist, and the record is kept | `1` |
 
 `previous` is `finished` when this call found an earlier run of the same issue
 that had provably ended (see **Retry after a run ended** below) and `none`
@@ -775,12 +775,27 @@ prints as in the `reopen` example above), or on Herdr run
 tmux in `TestReopenLineAttachesOnRealTmux`. Phone and terminal share one
 conversation, as above.
 
-**`unknown`: close the terminal or wait, then re-run.** An unknown result launches
-nothing and keeps the record, because starting another session could race the
+**`unknown`: close the terminal or wait, then re-run.** An unknown result means the
+run's state was not proven, so a terminal may or may not exist. It starts no further
+run and keeps the record, because starting another session could race the
 interview this command exists to prevent. The `recovery` line says what to do:
 close the terminal named `<number>-refine` or `<number>-implement` (the tmux
 window or the Herdr terminal), or wait for the backend that could not be read to answer, then run
 the command again. There is deliberately no release flag.
+
+When this run's reservation was no longer held before this call could confirm it
+(for example another launch replaced it; the store refuses a confirm that does not
+present the record's host-private generation), the terminal this call opened is
+still running but no record tracks it. The result is `unknown` with the reason `this
+run's reservation was no longer held when its launch was confirmed`, no address or window id is printed
+(a Herdr launch prints nothing on stdout), and the `remote-control:` note still prints
+because the terminal exists. The `recovery` line is fixed and names only the
+terminal: `the launch was refused after its terminal opened, so the terminal named
+"<number>-refine" (the tmux window or the Herdr terminal) is still running but no
+record tracks it: close that terminal, then run this command again`. A tmux launch
+whose later window-option step then fails still exits 3, and its error carries the
+same fixed point: the reservation was no longer held and the terminal is running but
+untracked.
 
 **Retry after a run ended.** When the recorded run is gone (its pane or terminal
 is gone or carries a different launch ID, and no process carries the recorded
@@ -796,7 +811,15 @@ already gone, so running the command again launches normally.
 regular file owned by you with no group or other write permission, and decodes
 it strictly. Anything else (corrupt, an unknown schema, foreign-owned or
 writable by others) makes the result `unknown` with that reason, and cenci never
-rewrites or deletes such a file itself. The record file is named by the run, not
+rewrites or deletes such a file itself. Every new reservation is written as schema 2,
+which adds a host-private launch generation that only the record holds (it is never
+printed and never exported to the agent, unlike the launch ID); a schema 1 record from
+an earlier cenci is still read and classified, deleted only when its run provably
+ended, and never confirmed, released or rewritten. An older cenci reads a schema 2
+record as `unknown`: recover it as described here. The generation protects the record
+from sandboxed agents and other launch holders; a process running as the same user
+outside the sandbox can still read `refine-runs/*.json`, so it is not a defence
+against that user. The record file is named by the run, not
 readable by eye: `<sha256-hex>.json`, where the hash covers the lowercased
 `owner/name`, the issue number and the workflow word (`refine` or `implement`),
 each followed by a NUL separator except the last. Compute the name (the command
