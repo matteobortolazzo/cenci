@@ -34,6 +34,13 @@ a stopping condition.
 
 ## Client Notes
 
+In Claude Code and Codex, check the worker's own Flow guard guidance after
+delegation or a checkout change. If the client omits the startup hint, have
+the worker run the installed plugin's `hooks/scripts/guard-guidance.sh` with
+its client name (`claude` or `codex`) and `summary` in the assigned checkout.
+Keep the worker within its tool restrictions. A parent's claim of guard
+readiness cannot stand in for the worker's required verification.
+
 ### Claude Code
 
 `AskUserQuestion` is main-agent-only. Claude Code subagents can silently stall on

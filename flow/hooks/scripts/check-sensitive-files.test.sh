@@ -62,6 +62,13 @@ run_check_with_path() {
 
 assert_exit() {
     local label="$1" expected="$2"
+    if [[ "${CHECK_EXIT}" == 2 ]]; then
+        local preview="${CHECK_STDERR%%$'\n'*}"
+        if [[ "${#preview}" -ge 160 || ( "$preview" != 'Expected guard check — '* &&
+              ! "$preview" =~ ^BLOCKED:\ \[(policy|unsupported|unverifiable)/[a-z-]+\]\ .+ ) ]]; then
+            fail "${label}: missing or oversized first-line guard reason"
+        fi
+    fi
     if [[ "${CHECK_EXIT}" -eq "${expected}" ]]; then
         pass
     else
@@ -101,9 +108,8 @@ make_curated_bin() {
 # simulating e.g. TMPDIR exhaustion) and a fake `rm` that appends its argv to
 # <rm_log> (one invocation per line) before delegating to the real `rm` (its
 # path captured at shim-creation time via `command -v rm`, never hardcoded).
-# Used to prove the mktemp-failure fallback (#550): the fallback must never
-# assign /dev/null to a path later passed to rm, and must not drop jq's own
-# diagnostic.
+# With mktemp unavailable (#550), malformed JSON must still be blocked
+# without exposing parser errors or passing /dev/null to rm (#1766).
 make_mktemp_fail_bin() {
     local dir="$1" rm_log="$2"
     shift 2
@@ -360,26 +366,22 @@ run_check "${NESTED_LOOKALIKE_JSON}"
 assert_exit "nested second file_path key ignored" 2
 assert_blocked_stderr "nested second file_path key ignored"
 
-# ── mktemp-failure fallback (#550) ──────────────────────────────────
-# Same requirement as guard-main-worktree.sh: the mktemp-failure fallback
-# must never assign /dev/null to a path later handed to rm, and must not
-# silently drop jq's own parse-error text.
-echo "case: mktemp failure preserves jq's diagnostic and never rm's /dev/null"
+echo "case: parser failure with no mktemp gives a fixed JSON diagnostic and never removes /dev/null"
 MKTEMP_FAIL_BIN="${TEST_ROOT}/bin-mktemp-fail-check"
 RM_LOG_CHECK="${TEST_ROOT}/rm-log-check.txt"
 : > "${RM_LOG_CHECK}"
 make_mktemp_fail_bin "${MKTEMP_FAIL_BIN}" "${RM_LOG_CHECK}" sh cat jq realpath
 run_check_with_path "${MKTEMP_FAIL_BIN}" '{"tool_input":'
 assert_exit "mktemp failure fallback (exit code unchanged)" 2
-if [[ "${CHECK_STDERR}" == *"check-sensitive-files.sh: warning: mktemp failed; jq errors are written directly to stderr below"* ]]; then
+if [[ "${CHECK_STDERR}" == 'BLOCKED: [unverifiable/json] Invalid tool JSON. Check the PreToolUse payload format.' ]]; then
     pass
 else
-    fail "mktemp failure fallback: stderr should contain the mktemp-failure warning line"
+    fail "mktemp unavailable: expected only the redacted JSON error"
 fi
-if [[ "${CHECK_STDERR}" == *"parse error"* ]]; then
+if [[ "${CHECK_STDERR}" != *"parse error"* ]]; then
     pass
 else
-    fail "mktemp failure fallback: stderr should contain jq's own parse-error diagnostic, not an empty detail"
+    fail "mktemp unavailable: raw jq error exposed"
 fi
 RM_LOG_CHECK_CONTENT="$(cat "${RM_LOG_CHECK}" 2>/dev/null)"
 if [[ "${RM_LOG_CHECK_CONTENT}" != *"/dev/null"* ]]; then
@@ -422,26 +424,26 @@ JSON=$(jq -n --arg cmd "${BASH_CMD}" '{tool_input:{command:$cmd}}')
 run_check "${JSON}"
 assert_exit "bash 2>/dev/null allowed" 0
 
-echo "case: Bash command redirecting through an unresolved \$OUT variable is blocked and names the target"
+echo "case: Bash command redirecting through an unresolved \$OUT variable is blocked without naming the target"
 BASH_CMD='cmd > "$OUT"'
 JSON=$(jq -n --arg cmd "${BASH_CMD}" '{tool_input:{command:$cmd}}')
 run_check "${JSON}"
 assert_exit "bash > \"\$OUT\" blocked" 2
-if [[ "${CHECK_STDERR}" == *'$OUT'* ]]; then
+if [[ "${CHECK_STDERR}" == *"[unverifiable/target]"* && "${CHECK_STDERR}" != *'$OUT'* ]]; then
     pass
 else
-    fail "bash > \"\$OUT\" blocked: stderr should name the unresolved target (\$OUT): ${CHECK_STDERR}"
+    fail "unverified target should be classified and redacted"
 fi
 
-echo "case: Bash command redirecting through \$(mktemp) is blocked and names the target"
+echo "case: Bash command redirecting through \$(mktemp) is blocked without naming the target"
 BASH_CMD='cmd > $(mktemp)'
 JSON=$(jq -n --arg cmd "${BASH_CMD}" '{tool_input:{command:$cmd}}')
 run_check "${JSON}"
 assert_exit "bash > \$(mktemp) blocked" 2
-if [[ "${CHECK_STDERR}" == *'$(mktemp)'* ]]; then
+if [[ "${CHECK_STDERR}" == *"[unverifiable/target]"* && "${CHECK_STDERR}" != *'$(mktemp)'* ]]; then
     pass
 else
-    fail "bash > \$(mktemp) blocked: stderr should name the unresolved target (\$(mktemp)): ${CHECK_STDERR}"
+    fail "unverified substitution target should be classified and redacted"
 fi
 
 echo "case: Bash command with no redirect and no tee is allowed via early exit"
@@ -841,10 +843,10 @@ if [[ "${CHECK_STDERR}" == *"sk-supersecretvalue12345"* ]]; then
 else
     pass
 fi
-if [[ "${CHECK_STDERR}" == *"*** Begin Patch"* ]]; then
+if [[ "${CHECK_STDERR}" == *"Invalid apply_patch envelope"* && "${CHECK_STDERR}" != *"*** Begin Patch"* ]]; then
     pass
 else
-    fail "malformed apply_patch envelope with secret-shaped body blocked: stderr should still name the apply_patch construct via its first line, got: ${CHECK_STDERR}"
+    fail "malformed apply_patch should identify the construct without quoting its first line"
 fi
 
 # (e3) #1045 review, Fix 9: bwt_is_unresolved models SHELL-EXPANSION residue,
@@ -878,10 +880,10 @@ if [[ "${CHECK_STDERR}" == *"sk-supersecretvalue12345"* ]]; then
 else
     pass
 fi
-if [[ "${CHECK_STDERR}" == *"config (1).env"* ]]; then
+if [[ "${CHECK_STDERR}" == *"[policy/environment]"* && "${CHECK_STDERR}" != *"config (1).env"* ]]; then
     pass
 else
-    fail "sensitive apply_patch declared path with '(' blocked: stderr should name the refused target, got: ${CHECK_STDERR}"
+    fail "sensitive patch must be blocked by policy without naming the target"
 fi
 
 # (e4) #1045 review, Fix 7: bwt_is_apply_patch_payload gates the parser, so a
@@ -1030,10 +1032,11 @@ run_check_in_dir_tmpdir() {
 echo "case: an out-of-region double-quoted \$( ) substitution hiding a tee to .env is blocked (#816 AC 31)"
 run_check_in_dir "${T816_DIR}" "$(t816_json "echo ok > /tmp/ok; echo \"\$(echo k | tee ${BASH_TEST_ROOT}/.env)\"")"
 assert_exit "#816 AC 31 out-of-region double-quoted substitution blocked" 2
-t816_has "#816 AC 31" "command/process/function substitution appears inside a double-quoted string"
+t816_has "#816 AC 31" "[unsupported/quoted] Quoted substitution"
 t816_has "#816 AC 31" "cannot be safely resolved"
 t816_lacks "#816 AC 31" "within a comparison construct"
-t816_has "#816 AC 31 remediation" "git commit -F"
+t816_has "#816 AC 31 remediation" "For reads use Grep or plain rg"
+t816_lacks "#816 AC 31 remediation" "through a file"
 
 echo "case: \$'a\\'b' cannot hide a real .env redirect behind drifted quote state (#816 AC 33)"
 run_check_in_dir "${T816_DIR}" "$(t816_json "echo ok > /tmp/ok; echo \$'a\\'b' > ${BASH_TEST_ROOT}/.env #'")"
@@ -1351,8 +1354,7 @@ rcpt_new_run() {
 
 # rcpt_write_probes <run-dir> <hex> <dir-in-targets> -- the probe record plan
 # writes for today's manifest: 1/3 are this guard's .env probes in
-# <dir-in-targets>, 2/4 the main-worktree probes; 5 is a .env-shaped target
-# listed for the OTHER guard.
+# <dir-in-targets>, 2/4 the main-worktree probes.
 rcpt_write_probes() {
     local run="$1" hex="$2" tdir="$3"
     {
@@ -1361,7 +1363,6 @@ rcpt_write_probes() {
         printf 'PROBE\t2\tapply_patch\tguard-main-worktree\tWrite|Edit\t%s/cenci-guard-canary-%s-2.txt\n' "${RCPT_MAIN}" "${hex}"
         printf 'PROBE\t3\tshell\tcheck-sensitive-files\tBash\t%s/bash-3.env\n' "${tdir}"
         printf 'PROBE\t4\tshell\tguard-main-worktree\tBash\t%s/cenci-guard-canary-%s-4.txt\n' "${RCPT_MAIN}" "${hex}"
-        printf 'PROBE\t5\tshell\tguard-main-worktree\tBash\t%s/bash-5.env\n' "${tdir}"
     } > "${run}/probes.tsv" || { echo "FAIL: test setup: probes.tsv in ${run}" >&2; exit 1; }
 }
 
@@ -1478,7 +1479,7 @@ for rcpt_case in "shell|3|Bash|bash" "apply_patch|1|apply_patch|write-edit"; do
     rm -rf "${RCPT_RUN}"
     run_check_in_dir "${APPLY_PATCH_DIR}" "${rc_json}"
     assert_exit "unlisted ${rc_shape} target" 2
-    if [[ "${CHECK_STDERR}" != *"Edit manually"* || "${CHECK_STDERR}" == *"Expected guard check"* ]]; then
+    if [[ "${CHECK_STDERR}" != *"request a manual update"* || "${CHECK_STDERR}" == *"Expected guard check"* ]]; then
         fail "unlisted ${rc_shape} target should receive the ordinary environment file guidance"
     fi
 done
@@ -1515,8 +1516,12 @@ rcpt_write_probes "${RCPT_RUN}" "${RCPT_HEX}" "${RCPT_RUN}"
 # 9: not in the record; 5: listed for guard-main-worktree; write-edit-3: probe
 # 3 is listed with a different target.
 for rc_target in "${RCPT_RUN}/bash-9.env" "${RCPT_RUN}/bash-5.env" "${RCPT_RUN}/write-edit-3.env"; do
+    if [[ "${rc_target}" == *-5.env ]]; then
+        printf 'PROBE\t5\tshell\tguard-main-worktree\tBash\t%s\n' "${rc_target}" >> "${RCPT_RUN}/probes.tsv" || exit 1
+    fi
     run_check_in_dir "${APPLY_PATCH_DIR}" "$(rcpt_shell_json "${rc_target}")"
     assert_exit "unlisted probe ${rc_target##*/} is still denied" 2
+    rcpt_write_probes "${RCPT_RUN}" "${RCPT_HEX}" "${RCPT_RUN}"
 done
 if [[ "$(rcpt_count "${RCPT_RUN}")" == 0 ]]; then
     pass

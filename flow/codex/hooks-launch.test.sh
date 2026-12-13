@@ -691,7 +691,7 @@ h_base_rc() {
 
 # Restricted PATHs: genuinely missing tools, not exit-127 shims (a shim leaves
 # `command -v jq` succeeding, so the guard would take its JSON-parse-failure
-# path instead of its real "jq is required" path).
+# path instead of its real "unverifiable/jq" path).
 FARM_BASH="${FARMS_DIR}/no-bash"
 FARM_JQ="${FARMS_DIR}/no-jq"
 FARM_AWK="${FARMS_DIR}/no-awk"
@@ -833,12 +833,10 @@ for i in "${!H_CMD[@]}"; do
         farm="${rest#*:}"
         exec_handler "${i}" "restricted:${farm}" codex "${cwd}" "${stdin}" export "${FLOW_DIR}"
         observe "(${tag}) ${tool} missing from PATH: ${label}"
-        case "${tag}" in
-            f) tool_sig='jq is required' ;;
-            *) tool_sig='requires awk' ;;
-        esac
+        tool_sig="[unverifiable/${tool}]"
         if [[ "${H_EVENT[i]}" == PreToolUse ]]; then
-            if [[ "${R_RC}" == 2 && "${R_CLASS}" == denied-fail-closed ]] && grep -qF -- "${tool_sig}" "${OUT}/stderr"; then
+            if [[ "${R_RC}" == 2 && "${R_CLASS}" == denied-fail-closed &&
+                  "${R_ERR1}" == "BLOCKED: ${tool_sig} "*"Restore ${tool} "* ]]; then
                 pass
             else
                 fail "(${tag}) ${label}: guard without ${tool} must fail closed (exit 2, reason '${tool_sig}') (rc=${R_RC}, ${R_CLASS}, stderr='${R_ERR1}')"

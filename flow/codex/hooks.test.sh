@@ -40,7 +40,7 @@ else
 fi
 
 if [[ -f "${CODEX_HOOKS}" ]] && jq -e '
-  (([.hooks | keys[]] | sort) == ["PreCompact","PreToolUse","SessionStart","Stop"]) and
+  (([.hooks | keys[]] | sort) == ["PreCompact","PreToolUse","SessionStart","Stop","SubagentStart"]) and
   ([.hooks | to_entries[] | .value[] | .hooks[] | .timeout] | all(. > 0 and . <= 30)) and
   ([.hooks | to_entries[] | .value[] | .hooks[] | .command] | all(contains("${PLUGIN_ROOT}")))
 ' "${CODEX_HOOKS}" >/dev/null; then

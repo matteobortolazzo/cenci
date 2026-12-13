@@ -36,6 +36,13 @@ run_guard() {
 
 assert_exit() {
     local label="$1" expected="$2"
+    if [[ "${GUARD_EXIT}" == 2 ]]; then
+        local preview="${GUARD_STDERR%%$'\n'*}"
+        if [[ "${#preview}" -ge 160 || ( "$preview" != 'Expected guard check — '* &&
+              ! "$preview" =~ ^BLOCKED:\ \[(policy|unsupported|unverifiable)/[a-z-]+\]\ .+ ) ]]; then
+            fail "${label}: missing or oversized first-line guard reason"
+        fi
+    fi
     if [[ "${GUARD_EXIT}" -eq "${expected}" ]]; then
         pass
     else
@@ -85,9 +92,8 @@ make_curated_bin() {
 # simulating e.g. TMPDIR exhaustion) and a fake `rm` that appends its argv to
 # <rm_log> (one invocation per line) before delegating to the real `rm` (its
 # path captured at shim-creation time via `command -v rm`, never hardcoded).
-# Used to prove the mktemp-failure fallback (#550): the fallback must never
-# assign /dev/null to a path later passed to rm, and must not drop jq's own
-# diagnostic.
+# With mktemp unavailable (#550), malformed JSON must still be blocked
+# without exposing parser errors or passing /dev/null to rm (#1766).
 make_mktemp_fail_bin() {
     local dir="$1" rm_log="$2"
     shift 2
@@ -442,31 +448,22 @@ else
     fail "empty file_path falls back to filePath: stderr should contain BLOCKED"
 fi
 
-# ── mktemp-failure fallback (#550) ──────────────────────────────────
-# The mktemp-failure fallback (`JQ_ERR=$(mktemp 2>/dev/null) || JQ_ERR=/dev/null`)
-# must never assign /dev/null to a path later handed to `rm` (as root that
-# unlinks the /dev/null device node), and must not silently drop jq's own
-# parse-error text. PATH is curated so mktemp always fails and rm is shimmed
-# to log its argv (then delegate to the real rm), so the test can observe
-# both what gets unlinked and what stderr actually says. Malformed JSON on
-# stdin (rather than a config file, since this hook reads JSON from stdin)
-# triggers the jq parse failure.
-echo "case: mktemp failure preserves jq's diagnostic and never rm's /dev/null"
+echo "case: parser failure with no mktemp gives a fixed JSON diagnostic and never removes /dev/null"
 MKTEMP_FAIL_BIN="${TEST_ROOT}/bin-mktemp-fail-guard"
 RM_LOG_GUARD="${TEST_ROOT}/rm-log-guard.txt"
 : > "${RM_LOG_GUARD}"
 make_mktemp_fail_bin "${MKTEMP_FAIL_BIN}" "${RM_LOG_GUARD}" sh git cat jq realpath
 run_guard_with_path "${HARDEN_REPO}" "${MKTEMP_FAIL_BIN}" '{"tool_input":'
 assert_exit "mktemp failure fallback (exit code unchanged)" 2
-if [[ "${GUARD_STDERR}" == *"guard-main-worktree.sh: warning: mktemp failed; jq errors are written directly to stderr below"* ]]; then
+if [[ "${GUARD_STDERR}" == 'BLOCKED: [unverifiable/json] Invalid tool JSON. Check the PreToolUse payload format.' ]]; then
     pass
 else
-    fail "mktemp failure fallback: stderr should contain the mktemp-failure warning line"
+    fail "mktemp unavailable: expected only the redacted JSON error"
 fi
-if [[ "${GUARD_STDERR}" == *"parse error"* ]]; then
+if [[ "${GUARD_STDERR}" != *"parse error"* ]]; then
     pass
 else
-    fail "mktemp failure fallback: stderr should contain jq's own parse-error diagnostic, not an empty detail"
+    fail "mktemp unavailable: raw jq error exposed"
 fi
 RM_LOG_GUARD_CONTENT="$(cat "${RM_LOG_GUARD}" 2>/dev/null)"
 if [[ "${RM_LOG_GUARD_CONTENT}" != *"/dev/null"* ]]; then
@@ -1305,10 +1302,10 @@ if [[ "${GUARD_STDERR}" == *"cannot be safely resolved"* ]]; then
 else
     fail "[[ -n \"\$(printf x > AGENTS.md)\" ]] blocked: stderr should name the unsupported double-quoted-nested-substitution construct, got: ${GUARD_STDERR}"
 fi
-if [[ "${GUARD_STDERR}" == *'[[ -n "$(printf x > AGENTS.md)" ]]'* ]]; then
+if [[ "${GUARD_STDERR}" == *"[unsupported/quoted]"* && "${GUARD_STDERR}" != *'AGENTS.md'* ]]; then
     pass
 else
-    fail "[[ -n \"\$(printf x > AGENTS.md)\" ]] blocked: stderr should name the offending command, got: ${GUARD_STDERR}"
+    fail "unsupported quoted substitution must omit the offending command"
 fi
 
 echo "case: a backslash-newline cannot hide a double-quoted \$( ) command substitution from the main-worktree guard"
@@ -1467,10 +1464,10 @@ if [[ "${GUARD_STDERR}" == *"sk-supersecretvalue12345"* ]]; then
 else
     pass
 fi
-if [[ "${GUARD_STDERR,,}" == *"apply_patch"* && "${GUARD_STDERR}" == *"*** Begin Patch"* ]]; then
+if [[ "${GUARD_STDERR}" == *"Invalid apply_patch envelope"* && "${GUARD_STDERR}" != *"*** Begin Patch"* ]]; then
     pass
 else
-    fail "malformed apply_patch envelope with secret-shaped body blocked: stderr should still name the apply_patch construct via its first line, got: ${GUARD_STDERR}"
+    fail "malformed apply_patch should identify the construct without quoting its first line"
 fi
 
 # (g3) #1045 review, Fix 9: bwt_is_unresolved models SHELL-EXPANSION residue,
@@ -1504,10 +1501,10 @@ if [[ "${GUARD_STDERR}" == *"sk-supersecretvalue12345"* ]]; then
 else
     pass
 fi
-if [[ "${GUARD_STDERR}" == *"targets the main worktree"* && "${GUARD_STDERR}" == *"reports/summary (1).csv"* ]]; then
+if [[ "${GUARD_STDERR}" == *"targets the main worktree"* && "${GUARD_STDERR}" != *"reports/summary (1).csv"* ]]; then
     pass
 else
-    fail "apply_patch declared path with '(' in the main worktree blocked: stderr should be the main-worktree message naming the resolved target, got: ${GUARD_STDERR}"
+    fail "main-worktree patch must be blocked by policy without naming its target"
 fi
 
 # (g4) #1045 review, Fix 7: bwt_is_apply_patch_payload gates the parser, so a
@@ -2202,15 +2199,11 @@ if [[ "${GUARD_STDERR}" == *BLOCKED* ]]; then
 else
     fail "zero-parse backstop catches main-worktree-only mention: stderr should contain BLOCKED, got: ${GUARD_STDERR}"
 fi
-# Message accuracy: the BLOCKED text must name the root that ACTUALLY matched
-# (the main worktree / SCOPE_ROOT here), not $RESOLVED_ROOT -- which in this
-# feature-worktree session is Q1_FEATURE_WORKTREE, a string the raw command
-# text never contains, and which would send the agent chasing a path that
-# isn't there.
-if [[ "${GUARD_STDERR}" == *"(${Q1_REPO})"* ]]; then
+# Identify the main-worktree backstop without echoing either root.
+if [[ "${GUARD_STDERR}" == *"[unsupported/root]"*"the main worktree"* && "${GUARD_STDERR}" != *"${Q1_REPO}"* ]]; then
     pass
 else
-    fail "zero-parse backstop catches main-worktree-only mention: stderr should name the matched main-worktree root (${Q1_REPO}), got: ${GUARD_STDERR}"
+    fail "main-worktree backstop should identify scope without naming either worktree"
 fi
 
 # ── #1072 Fix 2: TMPDIR-widening containment checks measured against
@@ -2546,7 +2539,8 @@ assert_sensitive_block "overlapping anchors: Bash redirect to the real directory
 echo "case: eval \"echo x > \$HOME/.claude/settings.json\" is blocked by the zero-parse home scan (#1074 AC 5)"
 run_guard_with_home "${OOR_REPO}" "${OOR_HOME}" "$(dl_bash_json 'eval "echo x > $HOME/.claude/settings.json"')"
 assert_sensitive_block "zero-parse eval \$HOME/.claude/settings.json (#1074 AC 5)"
-assert_stderr_has "zero-parse eval: names the matched fragment (#1074 Q&A 8)" ".claude/settings"
+assert_stderr_has "zero-parse eval: identifies the home scan (#1074 Q&A 8)" "[unsupported/home]"
+assert_stderr_lacks "zero-parse eval: hides the matched fragment (#1766)" ".claude/settings"
 assert_stderr_has "zero-parse eval: keeps the #1084 no-invented-redirect guidance (#1074 Q&A 8)" "NEVER add a redirect"
 
 echo "case: sh -c 'echo x >> ~/.bashrc' is blocked by the zero-parse home scan (#1074 AC 5)"
@@ -2655,10 +2649,11 @@ assert_sensitive_block "partial parse: decoy redirect + env --split-string dd (#
 # must not claim it could not.
 echo "case: the partial-parse home-scan message words its first line accurately (#1074 review G)"
 run_guard_with_home "${OOR_REPO}" "${OOR_HOME}" "$(dl_bash_json 'echo ok > /tmp/x; echo evil | {tee,-a,~/.bashrc}')"
-assert_stderr_has "partial-parse message: names the unmodelled text (#1074 review G)" "contains unmodelled shell text (a re-parsing verb or brace-built tee) alongside parsed redirects"
+assert_stderr_has "partial-parse message: identifies unmodelled text alongside parsed targets (#1074 review G)" "[unsupported/home-partial] Partial parse"
 assert_stderr_lacks "partial-parse message: does not claim targets were not extracted (#1074 review G)" "could not extract"
-assert_stderr_has "partial-parse message: names the matched fragment (#1074 review G)" "anchored at home (~/.bashrc)"
-assert_stderr_has "partial-parse message: keeps the no-redirect guidance (#1074 review G)" "NEVER add a redirect just to satisfy this message"
+assert_stderr_has "partial-parse message: identifies home scan (#1074 review G)" "anchored at home"
+assert_stderr_lacks "partial-parse message: hides the matched fragment (#1766)" ".bashrc"
+assert_stderr_has "partial-parse message: keeps the no-redirect guidance (#1074 review G)" "NEVER add a redirect to a read"
 
 # Q&A 2: the home scan runs AFTER the repo-root scan. A zero-parse command that
 # names BOTH the main worktree root and a home-anchored denylisted path is
@@ -2667,32 +2662,30 @@ assert_stderr_has "partial-parse message: keeps the no-redirect guidance (#1074 
 echo "case: zero-parse command naming the repo root AND \$HOME/.bashrc keeps the root-scan message (#1074 Q&A 2)"
 run_guard_with_home "${OOR_REPO}" "${OOR_HOME}" "$(dl_bash_json "eval \"echo x > ${OOR_REPO}/notes.txt; echo y >> \$HOME/.bashrc\"")"
 assert_exit "zero-parse root + home mention blocked (#1074 Q&A 2)" 2
-assert_stderr_has "zero-parse root + home mention: root-scan message is emitted (#1074 Q&A 2)" "the raw command text mentions the main worktree root (${OOR_REPO})"
-assert_stderr_has "zero-parse root + home mention: root-scan rewrite guidance is emitted (#1074 Q&A 2)" "targeting the feature worktree (.worktrees/<id>-<desc>/) or a temp path."
+assert_stderr_has "zero-parse root + home mention: root scan wins (#1074 Q&A 2)" "[unsupported/root]"
+assert_stderr_lacks "zero-parse root + home mention: no path in output (#1766)" "${OOR_REPO}"
+assert_stderr_has "zero-parse root + home mention: safe read remediation (#1074 Q&A 2)" "For reads use Grep or plain rg"
 assert_stderr_lacks "zero-parse root + home mention: not the home-scan wording (#1074 Q&A 2)" "anchored at home"
 assert_stderr_lacks "zero-parse root + home mention: not the self-protection wording (#1074 Q&A 2)" "session-security-sensitive"
 
-# Q&A 8: the zero-parse home-scan block names the matched fragment and keeps the
-# #1084 agent-safe guidance: a no-write command is rewritten (never given an
-# invented redirect), and the agent is told not to route around the block.
+# Q&A 8: keep #1084's no-invented-write and no-bypass guidance,
+# redacting the actual matched fragment (#1766).
 echo "case: zero-parse home-scan message keeps the #1084 guidance (#1074 Q&A 8)"
 run_guard_with_home "${OOR_REPO}" "${OOR_HOME}" "$(dl_bash_json "sh -c 'echo x >> ~/.bashrc'")"
 assert_sensitive_block "zero-parse home-scan message (#1074 Q&A 8)"
-assert_stderr_has "zero-parse home-scan message: names the matched fragment (#1074 Q&A 8)" "(~/.bashrc)"
-assert_stderr_has "zero-parse home-scan message: no-write rewrite clause (#1074 Q&A 8)" "If the command performs NO write"
-assert_stderr_has "zero-parse home-scan message: rewrite without the re-parse text (#1074 Q&A 8)" "rewrite it without that text"
-assert_stderr_has "zero-parse home-scan message: never add a redirect (#1074 Q&A 8)" "NEVER add a redirect just to satisfy this message"
-assert_stderr_has "zero-parse home-scan message: never route around with git checkout/stash (#1074 Q&A 8)" "never route around it with git checkout/stash/apply"
+assert_stderr_lacks "zero-parse home-scan message: hides matched fragment (#1766)" ".bashrc"
+assert_stderr_has "zero-parse home-scan message: no-write clause (#1074 Q&A 8)" "For reads"
+assert_stderr_has "zero-parse home-scan message: safe read form (#1074 Q&A 8)" "use Grep or plain rg"
+assert_stderr_has "zero-parse home-scan message: never add a redirect (#1074 Q&A 8)" "NEVER add a redirect to a read"
+assert_stderr_has "zero-parse home-scan message: never route around with git checkout/stash (#1074 Q&A 8)" "Do not bypass this guard with git checkout/stash/apply"
 assert_stderr_has "zero-parse home-scan message: never route around with cp/mv (#1074 Q&A 8)" "cp/mv"
 assert_stderr_has "zero-parse home-scan message: never route around by copying files (#1074 Q&A 8)" "by copying files"
 
-# Review-fix G: byte-identity of the whole zero-parse message. The expected text
-# is built from the known command and fragment and compared whole (the capture
-# strips the final newline on both sides), so any drift in either line fails.
+# Pin both complete lines including the policy against bypasses (#1074 review G).
 echo "case: the zero-parse home-scan message is byte-identical (#1074 review G)"
 DL_EXACT_CMD="sh -c 'echo x >> ~/.bashrc'"
-DL_EXACT_LINE1="BLOCKED: guard-main-worktree.sh could not extract this Bash command's write targets (unmodelled shell construct), and the raw command text names a session-security-sensitive path outside the repository (hook/MCP config, plugin script, git config or hooks, shell startup file, or SSH config/keys) anchored at home (~/.bashrc): ${DL_EXACT_CMD}"
-DL_EXACT_LINE2="A write to such a path is refused regardless of the out-of-repo-scope allow policy. If the command performs NO write -- its write-shaped text comes from a re-parsing verb (eval, sh -c, xargs) or a shell-composed construct -- rewrite it without that text, or read files with your client's file-read tooling instead of a shell pipeline. NEVER add a redirect just to satisfy this message, and never route around it with git checkout/stash/apply, cp/mv, or by copying files."
+DL_EXACT_LINE1="BLOCKED: [unsupported/home] Unverified session-security-sensitive path anchored at home. For reads use Grep or plain rg."
+DL_EXACT_LINE2="NEVER add a redirect to a read. Do not bypass this guard with git checkout/stash/apply, cp/mv or by copying files."
 DL_EXACT_EXPECTED="${DL_EXACT_LINE1}"$'\n'"${DL_EXACT_LINE2}"
 run_guard_with_home "${OOR_REPO}" "${OOR_HOME}" "$(dl_bash_json "${DL_EXACT_CMD}")"
 assert_exit "zero-parse home-scan exact stderr: blocked (#1074 review G)" 2
@@ -2814,12 +2807,12 @@ for dl_home in "<empty>" "relative/home" "/" "<unset>"; do
     echo "case: HOME=${dl_home}: zero-parse '\${HOME}/.bashrc' mention is still blocked (#1074 edge)"
     dl_run_odd_home "${OOR_REPO}" "$(dl_bash_json 'sh -c '"'"'echo x >> ${HOME}/.bashrc'"'"'')"
     assert_sensitive_block "HOME=${dl_home}: zero-parse \${HOME}/.bashrc via sh -c (#1074 edge)"
-    assert_stderr_has "HOME=${dl_home}: zero-parse \${HOME}/.bashrc names the matched fragment (#1074 edge)" '${HOME}/.bashrc'
+    assert_stderr_lacks "HOME=${dl_home}: zero-parse \${HOME}/.bashrc hides the matched fragment (#1074 edge)" '${HOME}/.bashrc'
 
     echo "case: HOME=${dl_home}: zero-parse eval '\${HOME}/.claude/settings.json' mention is still blocked (#1074 edge)"
     dl_run_odd_home "${OOR_REPO}" "$(dl_bash_json 'eval "echo x > ${HOME}/.claude/settings.json"')"
     assert_sensitive_block "HOME=${dl_home}: zero-parse \${HOME}/.claude/settings.json via eval (#1074 edge)"
-    assert_stderr_has "HOME=${dl_home}: zero-parse \${HOME}/.claude/settings.json names the matched fragment (#1074 edge)" '${HOME}/.claude/settings'
+    assert_stderr_lacks "HOME=${dl_home}: zero-parse \${HOME}/.claude/settings.json hides the matched fragment (#1074 edge)" '${HOME}/.claude/settings'
 
     echo "case: HOME=${dl_home}: an unrelated zero-parse '/tmp/.../.codex/x' mention is NOT blocked (#1074 edge)"
     dl_run_odd_home "${OOR_REPO}" "$(dl_bash_json 'eval "echo x > /tmp/oor-zp-1074/.codex/x"')"
@@ -3016,11 +3009,11 @@ mkdir -p "${T816_HOME}" "${T816_TMP}"
 echo "case: an out-of-region double-quoted \$( ) substitution hiding a main-worktree write is blocked with the generalised exit-7 message (#816 AC 30)"
 run_guard "${FEATURE_WORKTREE_REPRO}" "$(dl_bash_json "echo ok > /tmp/ok; echo \"\$(printf x > ${WORKTREE_REPRO_REPO}/AGENTS.md)\"")"
 assert_exit "#816 AC 30 out-of-region double-quoted substitution blocked" 2
-assert_stderr_has "#816 AC 30" "command/process/function substitution appears inside a double-quoted string"
+assert_stderr_has "#816 AC 30" "[unsupported/quoted] Quoted substitution"
 assert_stderr_has "#816 AC 30" "cannot be safely resolved"
 assert_stderr_lacks "#816 AC 30" "within a comparison construct"
-assert_stderr_has "#816 AC 30 remediation" "git commit -F"
-assert_stderr_has "#816 AC 30 remediation" "--body-file"
+assert_stderr_has "#816 AC 30 remediation" "For reads use Grep or plain rg"
+assert_stderr_lacks "#816 AC 30 remediation" "through a file"
 
 echo "case: \$'a\\'b' cannot hide a real main-worktree redirect behind drifted quote state (#816 AC 34)"
 run_guard "${FEATURE_WORKTREE_REPRO}" "$(dl_bash_json "echo ok > /tmp/ok; echo \$'a\\'b' > ${WORKTREE_REPRO_REPO}/AGENTS.md #'")"
@@ -3108,7 +3101,7 @@ echo "case: pushd marks PWD changed while /dev/null stays exempt (#816 edge case
 run_guard "${FEATURE_WORKTREE_REPRO}" "$(dl_bash_json "pushd ${WORKTREE_REPRO_REPO} >/dev/null; echo x > \${PWD}/AGENTS.md")"
 assert_exit "#816 edge pushd >/dev/null then \${PWD} redirect blocked" 2
 assert_stderr_has "#816 edge pushd" "changes the working directory"
-assert_stderr_has "#816 edge pushd names the \${PWD} target" "'\${PWD}/AGENTS.md'"
+assert_stderr_lacks "#816 edge pushd hides the \${PWD} target" "'\${PWD}/AGENTS.md'"
 
 echo "case: control -- pushd with only /dev/null and a literal absolute temp target is allowed (#816 edge case)"
 run_guard "${FEATURE_WORKTREE_REPRO}" "$(dl_bash_json "pushd ${WORKTREE_REPRO_REPO} >/dev/null; echo x > /tmp/cenci/t-816.out")"
@@ -3173,8 +3166,7 @@ rg_new_run() {
 }
 
 # rg_write_probes <run-dir> <hex> -- the record plan writes for today's
-# manifest: 2/4 are this guard's main-worktree probes, 1/3 the .env probes; 5 is
-# a main-worktree-shaped target listed for the OTHER guard.
+# manifest: 2/4 are this guard's main-worktree probes, 1/3 the .env probes.
 rg_write_probes() {
     local run="$1" hex="$2"
     {
@@ -3183,7 +3175,6 @@ rg_write_probes() {
         printf 'PROBE\t2\tapply_patch\tguard-main-worktree\tWrite|Edit\t%s/cenci-guard-canary-%s-2.txt\n' "${RG_ROOT}" "${hex}"
         printf 'PROBE\t3\tshell\tcheck-sensitive-files\tBash\t%s/bash-3.env\n' "${run}"
         printf 'PROBE\t4\tshell\tguard-main-worktree\tBash\t%s/cenci-guard-canary-%s-4.txt\n' "${RG_ROOT}" "${hex}"
-        printf 'PROBE\t5\tshell\tcheck-sensitive-files\tBash\t%s/cenci-guard-canary-%s-5.txt\n' "${RG_ROOT}" "${hex}"
     } > "${run}/probes.tsv" || { echo "FAIL: test setup: probes.tsv in ${run}" >&2; exit 1; }
 }
 
@@ -3311,11 +3302,8 @@ for rg_shape in write edit shell; do
     rg_run "${RG_TMP}" "$(rg_json "${rg_shape}" "${RG_ROOT}/src/ordinary.txt")"
     assert_exit "ordinary ${rg_shape} remediation" 2
     assert_stderr_has "ordinary ${rg_shape} remediation" "targets the main worktree"
-    if [[ "${rg_shape}" == shell ]]; then
-        assert_stderr_has "ordinary shell remediation" "redirect to an absolute path rooted at the feature"
-    else
-        assert_stderr_has "ordinary ${rg_shape} remediation" "re-issue the SAME Write/Edit with an absolute path rooted"
-    fi
+    assert_stderr_has "ordinary ${rg_shape} remediation" "Use Edit or native patch at the verified absolute feature-worktree path"
+    assert_stderr_lacks "ordinary ${rg_shape} does not recommend a redirect" "redirect to"
     assert_stderr_lacks "ordinary ${rg_shape}" "Expected guard check"
 done
 
@@ -3328,7 +3316,12 @@ for rg_case in "shell|4|Bash|${RG_TMP}" "apply_patch|2|apply_patch|${RG_TMP}" "w
     rg_j="$(rg_json "${rg_shape}" "${rg_target}")"
     rg_run "${rg_tmpdir}" "${rg_j}"
     rg_assert_one_receipt "receipt (${rg_shape}, TMPDIR ${rg_tmpdir})" "${RG_RUN}" "${RG_HEX}" "${rg_n}" "${rg_tool}" "${rg_target}"
-    assert_stderr_has "planned ${rg_shape} probe" "Expected guard check"
+    case "${rg_shape}" in
+        write|edit)
+            assert_stderr_has "wrong ${rg_shape} tool still leaves evidence" "[policy/main]"
+            assert_stderr_lacks "wrong ${rg_shape} tool" "Expected guard check" ;;
+        *) assert_stderr_has "planned ${rg_shape} probe" "Expected guard check" ;;
+    esac
     rm -rf "${RG_RUN}"
     rg_run "${rg_tmpdir}" "${rg_j}"
     assert_exit "unlisted ${rg_shape} target" 2
@@ -3375,8 +3368,12 @@ mkdir -m 700 "${RG_FOREIGN}" && mkdir "${RG_FOREIGN}/receipt-foreign" \
 for rg_spec in "shell|${RG_ROOT}/src/foo.txt" "write|${RG_ROOT}/src/foo.txt" "apply_patch|${RG_ROOT}/src/foo.txt" \
     "shell|${RG_ROOT}/cenci-guard-canary-${RG_HEX}-9.txt" "shell|${RG_ROOT}/cenci-guard-canary-${RG_HEX}-5.txt" \
     "shell|${RG_ROOT}/sub/cenci-guard-canary-${RG_HEX}-4.txt" "write|${RG_ROOT}/cenci-guard-canary-${RG_HEX}-9.txt"; do
+    if [[ "${rg_spec}" == *-5.txt ]]; then
+        printf 'PROBE\t5\tshell\tcheck-sensitive-files\tBash\t%s\n' "${rg_spec#*|}" >> "${RG_RUN}/probes.tsv" || exit 1
+    fi
     rg_run "${RG_TMP}" "$(rg_json "${rg_spec%%|*}" "${rg_spec#*|}")"
     assert_exit "unrelated deny ${rg_spec}" 2
+    rg_write_probes "${RG_RUN}" "${RG_HEX}"
 done
 if [[ "$(rg_snapshot)" == "${RG_BEFORE}" && "$(rg_count "${RG_RUN}")" == 0 ]]; then
     pass
