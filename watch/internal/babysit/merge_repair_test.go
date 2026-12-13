@@ -371,17 +371,6 @@ func withMergeRepairCapability(t *testing.T, claudeMissing bool) {
 	t.Cleanup(SetWorkflowCapability(hasAllExcept(denied...)))
 }
 
-// runCalls returns every recorded `cenci run` self-exec.
-func runCalls(calls [][]string) [][]string {
-	var runs [][]string
-	for _, c := range calls {
-		if len(c) > 2 && c[1] == "run" {
-			runs = append(runs, c)
-		}
-	}
-	return runs
-}
-
 // conflictState is a supervisor armed with agent on PR 42 with no repair history.
 func conflictState(agent string) State {
 	return State{PR: "42", Repo: "o/r", Agent: agent, LaunchSession: "work", LaunchDir: "/repo/root", IntervalSeconds: 300, CurrentDelaySeconds: 900}
@@ -391,7 +380,7 @@ func conflictState(agent string) State {
 // `--agent claude --model opus` and no other `cenci run`.
 func requireClaudeOpusRepair(t *testing.T, calls [][]string) []string {
 	t.Helper()
-	if runs := runCalls(calls); len(runs) != 1 {
+	if runs := runOrder(calls); len(runs) != 1 {
 		t.Fatalf("cenci run calls = %v, want exactly one merge-repair", runs)
 	}
 	args, ok := launchCallArgs(calls, "merge-repair")
@@ -532,7 +521,7 @@ func TestConflictRepairWorkHoldsStillGateMergeRepair(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if runs := runCalls(calls); len(runs) != 0 {
+			if runs := runOrder(calls); len(runs) != 0 {
 				t.Fatalf("cenci run called under a work hold: %v", runs)
 			}
 			if !strings.Contains(s.AutomergeReason, tc.want) || s.ConflictFixAttempts != 0 {
@@ -568,7 +557,7 @@ func TestConflictRepairHoldsBeforeAdmissionWhenClaudeIsMissing(t *testing.T) {
 			if err != nil || terminal || delay != 300*time.Second {
 				t.Fatalf("tick terminal=%v delay=%v err=%v, want a non-terminal tick at the base interval", terminal, delay, err)
 			}
-			if runs := runCalls(calls); len(runs) != 0 {
+			if runs := runOrder(calls); len(runs) != 0 {
 				t.Fatalf("cenci run called while Claude is missing: %v", runs)
 			}
 			if counting.admits != 0 || len(h.entries()) != 0 || len(h.waits()) != 0 {
@@ -599,8 +588,8 @@ func TestConflictRepairHoldLiftsWhenClaudeReturns(t *testing.T) {
 	if _, _, err := tick(&s); err != nil {
 		t.Fatal(err)
 	}
-	if s.AutomergeReason != reasonMergeRepairClaudeMissing || len(runCalls(held)) != 0 {
-		t.Fatalf("first tick: reason %q runs %v, want the hold and no launch", s.AutomergeReason, runCalls(held))
+	if s.AutomergeReason != reasonMergeRepairClaudeMissing || len(runOrder(held)) != 0 {
+		t.Fatalf("first tick: reason %q runs %v, want the hold and no launch", s.AutomergeReason, runOrder(held))
 	}
 
 	withMergeRepairCapability(t, false)
@@ -634,7 +623,7 @@ func TestConflictRepairLiveWriterWinsOverTheMissingClaudeHold(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if runs := runCalls(calls); len(runs) != 0 || counting.admits != 0 {
+			if runs := runOrder(calls); len(runs) != 0 || counting.admits != 0 {
 				t.Fatalf("a second writer was started beside %s: runs=%v admits=%d", window, runs, counting.admits)
 			}
 			if s.AutomergeReason == reasonMergeRepairClaudeMissing || s.ConflictRepairSHA != "abc" || s.ConflictFixAttempts != 0 || s.Status != "running" {

@@ -4021,7 +4021,7 @@ when its selected client is Codex or OpenCode and whatever the repo's `dispatch.
 `agent`, `planAgent` and `implementAgent` say (CI repair, review and attention still use the
 repo `agent`). When Claude's `merge-repair` workflow is unavailable, the PR holds before
 admission with `merge-repair needs claude` (no launch, no capacity permit, no attempt counted,
-`needs-input`), rechecked every tick: enable Claude or update cenci. Its one-shot Claude print-mode
+`needs-input`), rechecked every tick: enable Claude or update cenci. The one-shot Claude print-mode
 worker (`--print --output-format stream-json --verbose`, run under `cenci format-stream`)
 exits after completion or failure, closing its window, so retries cannot stall at an
 interactive prompt. Host tool permissions remain in effect. Opus fetches the actual PR base from
