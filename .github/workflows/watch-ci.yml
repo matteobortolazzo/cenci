@@ -91,7 +91,7 @@ jobs:
           tar -xzf "${core_dir}/core.tar.gz" -C "${core_dir}" herdr-core
           docker pull ubuntu:24.04
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
-          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel)$' -v -count=1
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel|TestHerdrCoreObservations)$' -v -count=1
       - run: go build ./...
       - run: go build -o cenci .
       - run: ./plugin/hooks/test.sh
