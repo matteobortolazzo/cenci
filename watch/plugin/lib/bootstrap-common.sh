@@ -405,11 +405,22 @@ _cenci_lock_owner() {
 # $HOME/.local/state) and sets _lk_dir to it. Its owner file holds
 # "<pid> <epoch>". Waits about 5 s, polling every 0.1 s. A lock is stale when
 # its owner pid is dead, its record is over 30 s old or more than 5 s in the
-# future; a lock with no valid owner record is stale only on the final
-# attempt. A stale lock is reclaimed with one rename-then-remove after the
-# record is re-read unchanged. Fails when the state root is unsafe (the same
-# test as hook-health.sh's _hh_safe_dir, inlined because that file may be
-# missing) or the lock is not obtained in time.
+# future. A peer's live lock has no owner record between its mkdir and its
+# owner write, so a lock with no valid owner record is stale only on the final
+# attempt, and only when this waiter never read a valid record during the wait
+# (_lk_seen): a lock whose record was seen and then vanished is not taken over.
+# A stale lock is reclaimed with one rename-then-remove after the record is
+# re-read unchanged, and the reclaim is logged. A failed owner write removes
+# the lock with rmdir, so a directory that holds a peer's record survives. A
+# partly written owner file survives the rmdir too, so the next waiter reclaims
+# that owner-less lock on its final attempt.
+# Fails when the state root is unsafe (the same test as hook-health.sh's
+# _hh_safe_dir, inlined because that file may be missing) or the lock is not
+# obtained in time.
+# Not a full serialization: for waiters that never saw an owner record, with a
+# leftover owner-less link.lock, two waiters whose final attempts land within
+# the same instant can both take over, and the older version can link last.
+# Two waiters reclaiming one dead-owner lock at once is a known gap as well.
 _cenci_link_lock() {
 	case "${XDG_STATE_HOME:-}" in
 	/*) _lk_s="$XDG_STATE_HOME" ;;
@@ -432,6 +443,7 @@ _cenci_link_lock() {
 	_lk_dir="$_lk_root/link.lock"
 	_lk_end=""
 	_lk_rn=0
+	_lk_seen=0
 	while :; do
 		_lk_now=$(date +%s 2>/dev/null) || return 1
 		case "$_lk_now" in
@@ -442,7 +454,7 @@ _cenci_link_lock() {
 			if printf '%s %s\n' "$$" "$_lk_now" >"$_lk_dir/owner" 2>/dev/null; then
 				return 0
 			fi
-			rm -rf "$_lk_dir"
+			rmdir "$_lk_dir" 2>/dev/null || true
 			return 1
 		fi
 		_lk_last=0
@@ -452,12 +464,13 @@ _cenci_link_lock() {
 		_lk_ts="$_lk_ots"
 		_lk_stale=0
 		if _cenci_semver_num "$_lk_pid" && [ "$_lk_pid" -gt 0 ] && _cenci_semver_num "$_lk_ts"; then
+			_lk_seen=1
 			if ! kill -0 "$_lk_pid" 2>/dev/null ||
 				[ $((_lk_now - _lk_ts)) -gt 30 ] ||
 				[ "$_lk_ts" -gt $((_lk_now + 5)) ]; then
 				_lk_stale=1
 			fi
-		elif [ "$_lk_last" = 1 ]; then
+		elif [ "$_lk_last" = 1 ] && [ "$_lk_seen" = 0 ]; then
 			_lk_stale=1
 		fi
 		if [ "$_lk_stale" = 1 ] && [ "$_lk_rn" -lt 3 ]; then
@@ -466,6 +479,7 @@ _cenci_link_lock() {
 			if [ "$_lk_opid" = "$_lk_pid" ] && [ "$_lk_ots" = "$_lk_ts" ] &&
 				mv "$_lk_dir" "$_lk_dir.stale.$$" 2>/dev/null; then
 				rm -rf "$_lk_dir.stale.$$"
+				log "reclaimed a stale link lock"
 			fi
 			continue
 		fi
@@ -531,6 +545,10 @@ _cenci_relink() {
 # plugin never downgrades it. Regular files and directories are never
 # overwritten. A per-user lock serializes concurrent bootstraps so the final
 # link is the newest; when it cannot be taken in time the link is left alone.
+# The lock is not a full serialization (see _cenci_link_lock): for waiters that
+# never saw an owner record, with a leftover owner-less link.lock, two waiters
+# whose final attempts land within the same instant can both take over, and the
+# older version can link last.
 # The operation is idempotent and non-fatal. Uses $PATH_AUDIENCE (set by the
 # caller) as the tail clause of the log hint when the resolved bin dir isn't
 # already on $PATH.
