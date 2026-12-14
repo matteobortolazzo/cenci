@@ -16,6 +16,10 @@ import (
 // Decode only the display fields, with a bound even on a partial line.
 const maxLine = 8 << 20
 
+// StaleAfter bounds the age of both the live stream and cached views.
+// Core normally sends a heartbeat every 15 seconds when quiet.
+const StaleAfter = 35 * time.Second
+
 type settings struct {
 	retry, maxRetry, timeout, silence, machines, resync, flush time.Duration
 }
@@ -23,7 +27,7 @@ type settings struct {
 func defaults() settings {
 	return settings{
 		retry: time.Second, maxRetry: 30 * time.Second, timeout: 2 * time.Second,
-		silence:  35 * time.Second, // Core sends a heartbeat every 15s when quiet.
+		silence:  StaleAfter,
 		machines: 5 * time.Second, resync: 5 * time.Minute, flush: 50 * time.Millisecond,
 	}
 }
@@ -215,6 +219,9 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 	timeout := time.NewTimer(o.silence)
 	defer timeout.Stop()
 	var flush <-chan time.Time
+	// A connected line precedes its mirror. An unfiltered Core subscription
+	// receives a missed snapshot when that mirror has been replaced.
+	mirrorReplaced := false
 	last := v.Updated
 	for {
 		select {
@@ -225,6 +232,9 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 		case <-resync.C:
 			return true, true
 		case <-flush:
+			if time.Since(last) > o.silence {
+				return true, false
+			}
 			flush = nil
 			o.publish(v)
 		case <-check.C:
@@ -238,18 +248,28 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 				return true, false
 			}
 			probe.close()
-			if maps.Equal(v.Machines, current) {
-				continue
-			}
+			reconciled := mirrorReplaced
+			mirrorReplaced = false
 			for name, m := range current {
 				old := v.Machines[name]
-				// Don't mark cached mirrors fresh on reconnect or alias reuse.
-				if old.ID != m.ID || m.State == "connected" && old.State != "connected" {
+				if old.ID != m.ID {
 					return true, true
+				}
+				if m.State == "connected" && old.State != "connected" {
+					if reconciled {
+						// Replace any offline locators, including for peers
+						// whose new snapshot was completely empty.
+						return true, true
+					}
+					m.State = "connecting"
+					current[name] = m
 				}
 			}
 			if len(current) != len(v.Machines) {
 				return true, true
+			}
+			if maps.Equal(v.Machines, current) {
+				continue
 			}
 			v.Machines = current
 			o.publish(v)
@@ -267,6 +287,7 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 				continue // replays are not liveness evidence
 			}
 			if event.Method == "missed" {
+				mirrorReplaced = true
 				v.retainOffline(before)
 			}
 			last = now

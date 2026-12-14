@@ -56,10 +56,20 @@ type Labels struct {
 	Agent string `json:"cenci.agent"`
 }
 
-// Process describes a recognized foreground client, never its command line.
+// Process retains the foreground PID to distinguish successive reporters in
+// one shell. Only known client names survive, never command lines.
 type Process struct {
 	Name string `json:"name"`
 	PID  uint32 `json:"pid"`
+}
+
+func (t *Terminal) sanitizeForeground() {
+	if p := t.Foreground; p != nil {
+		p.Name = client(p.Name)
+		if p.Name == "" && p.PID == 0 {
+			t.Foreground = nil
+		}
+	}
 }
 
 // Report is the non-content part of one OSC 7501 program report.
@@ -178,9 +188,7 @@ func (t *Terminal) normalize() bool {
 		t.Name = ""
 	}
 	t.Template = client(t.Template)
-	if t.Foreground != nil && client(t.Foreground.Name) == "" {
-		t.Foreground = nil
-	}
+	t.sanitizeForeground()
 	switch t.State {
 	case "finished":
 		t.end("finished")
@@ -328,9 +336,7 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 		if json.Unmarshal(raw, &t.Foreground) != nil {
 			return false, false
 		}
-		if t.Foreground != nil && client(t.Foreground.Name) == "" {
-			t.Foreground = nil
-		}
+		t.sanitizeForeground()
 	default:
 		return false, false
 	}

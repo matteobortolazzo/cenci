@@ -20,6 +20,8 @@ the previous view becomes stale. Retries back off from one to 30 seconds.
 Every five seconds Watch checks `machine.list` on the local socket because
 link state can change without a terminal event. It renews the subscription
 when a machine joins, returns or disappears and at least every five minutes.
+After a link outage Watch waits for Core's mirror refresh before treating a
+reconnected peer as current. A connected transport can precede its snapshot.
 A disconnected machine can retain stale locators until the next authoritative
 snapshot for that peer. A new Core identity or a reused alias cannot inherit
 another machine's cached rows.

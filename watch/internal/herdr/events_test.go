@@ -104,6 +104,21 @@ func TestObservationRequiresFreshSnapshot(t *testing.T) {
 	}
 }
 
+func TestReportersInsideOneShell(t *testing.T) {
+	var v Observation
+	if !v.replace([]byte(`{"seq":0,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":77,"status":{"app":"codex","state":"working"},"foreground":{"name":"private","pid":88}}]}`)) {
+		t.Fatal("snapshot rejected")
+	}
+	first := v.Terminals["t1"].Foreground
+	if _, ok := v.apply("event", []byte(`{"seq":1,"type":"foreground","terminal":"t1","data":{"name":"private","pid":99}}`)); !ok {
+		t.Fatal("replacement rejected")
+	}
+	second := v.Terminals["t1"].Foreground
+	if first == nil || first.Name != "" || first.PID != 88 || second == nil || second.Name != "" || second.PID != 99 {
+		t.Fatalf("want two distinct anonymous foreground programs, got %+v and %+v", first, second)
+	}
+}
+
 func TestObservationForegroundAndSilentPrograms(t *testing.T) {
 	var v Observation
 	if !v.replace([]byte(`{"seq":0,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":77,"status":null,"reported":true,"labels":{"cenci":"123-private-prompt"},"template":"secret","foreground":{"name":"secret","cwd":"secret"}}]}`)) {

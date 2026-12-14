@@ -167,7 +167,7 @@ func TestObserveMachineChangesWithoutTerminalEvents(t *testing.T) {
 	ln, opts := observerFixture(t)
 	opts.machines = 50 * time.Millisecond
 	out := observe(t.Context(), opts)
-	answer(t, ln, onePeer, sample)
+	stream := answer(t, ln, onePeer, sample)
 	if got := next(t, out); got.Stale || len(got.Terminals) != 2 {
 		t.Fatal("no initial view")
 	}
@@ -177,7 +177,20 @@ func TestObserveMachineChangesWithoutTerminalEvents(t *testing.T) {
 		t.Fatalf("offline peer hid local work or removed stale records: %+v", got)
 	}
 	answer(t, ln, onePeer, "")
-	answer(t, ln, onePeer, strings.Replace(sample, `"pid":99`, `"pid":101`, 1))
+	// Core marks the link connected before receiving the peer snapshot.
+	// A fresh local subscription here could still contain the old mirror.
+	if got := next(t, out); got.Stale || got.Machines["box"].State != "connecting" || got.Machines[""].State != "connected" {
+		t.Fatalf("the link alone made old programs current: %+v", got)
+	}
+	updated := strings.Replace(sample, `"pid":99`, `"pid":101`, 1)
+	if _, err := fmt.Fprintf(stream, `{"jsonrpc":"2.0","method":"missed","params":%s}`+"\n", updated); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(t, out); got.Terminals["box/t3"].PID != 101 {
+		t.Fatalf("missed did not replace the old mirror: %+v", got)
+	}
+	answer(t, ln, onePeer, "")
+	answer(t, ln, onePeer, updated)
 	if got := next(t, out); got.Stale || got.Machines["box"].State != "connected" || len(got.Terminals) != 2 || got.Terminals["box/t3"].PID != 101 {
 		t.Fatalf("reconnected peer reused stale state: %+v", got)
 	}
