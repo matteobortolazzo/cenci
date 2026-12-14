@@ -2,10 +2,15 @@ package refinerun
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -594,5 +599,904 @@ func TestLookup_SpentContextIsUnknown(t *testing.T) {
 	cancel()
 	if res, err := s.Lookup(ctx, k); err != nil || res.State != Unknown {
 		t.Fatalf("Lookup with a spent context = %v, %v; want unknown", res.State, err)
+	}
+}
+
+// ---- LookupLaunch (#1834): the read-only lookup of an Active run by launch ID ----
+
+const (
+	thirdLaunchID   = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	exitedContainer = "claude-cenci-exited"
+	herdrContainer  = "codex-cenci-herdr"
+	herdrRuntime    = "podman"
+	herdrAddress    = "t3c3"
+	// reasonRecordChanged is the fixed reason for a record that changed or
+	// vanished while it was being probed (the same text Lookup reports).
+	reasonRecordChanged = "the run's record changed while it was being checked"
+)
+
+var (
+	activeRunKey = Key{Repo: "Owner/Repo", Issue: 42, Workflow: WorkflowRefine}
+	exitedRunKey = Key{Repo: "Owner/Repo", Issue: 43, Workflow: WorkflowRefine}
+	herdrRunKey  = Key{Repo: "Owner/Other", Issue: 42, Workflow: WorkflowImplement}
+)
+
+// probeLog records every probe a store runs, so a test can name exactly which
+// ones ran.
+type probeLog struct{ calls []string }
+
+func (l *probeLog) note(format string, args ...any) {
+	l.calls = append(l.calls, fmt.Sprintf(format, args...))
+}
+
+func (l *probeLog) reset() { l.calls = nil }
+
+// wrap counts every probe seam s sets; a nil seam stays nil.
+func (l *probeLog) wrap(s Seams) Seams {
+	if p := s.Process; p != nil {
+		s.Process = func(pid int) (string, bool) { l.note("Process %d", pid); return p(pid) }
+	}
+	if p := s.WindowPanes; p != nil {
+		s.WindowPanes = func(socket, window string) ([]tmux.PaneProc, error) {
+			l.note("WindowPanes %s", window)
+			return p(socket, window)
+		}
+	}
+	if p := s.Panes; p != nil {
+		s.Panes = func(socket string) ([]tmux.PaneInfo, error) { l.note("Panes"); return p(socket) }
+	}
+	if p := s.LaunchProcesses; p != nil {
+		s.LaunchProcesses = func(ctx context.Context, rt, container, id string) ([]sandbox.ProcTarget, error) {
+			l.note("LaunchProcesses %s", id)
+			return p(ctx, rt, container, id)
+		}
+	}
+	if p := s.RunningContainers; p != nil {
+		s.RunningContainers = func(ctx context.Context, rt string) ([]string, error) {
+			l.note("RunningContainers")
+			return p(ctx, rt)
+		}
+	}
+	if p := s.Herdr; p != nil {
+		s.Herdr = func(ctx context.Context, target string) herdr.Result {
+			l.note("Herdr %s", target)
+			return p(ctx, target)
+		}
+	}
+	return s
+}
+
+func (l *probeLog) assert(t *testing.T, want ...string) {
+	t.Helper()
+	got := slices.Clone(l.calls)
+	slices.Sort(got)
+	want = slices.Clone(want)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("probes run = %v; want %v", got, want)
+	}
+}
+
+func newCountingStore(t *testing.T, seams Seams) (*Store, string, *probeLog) {
+	t.Helper()
+	log := &probeLog{}
+	s, dir := newTestStore(t, log.wrap(seams))
+	return s, dir, log
+}
+
+// storeImage is the store's directory listing and every record file's mode,
+// size, mtime and bytes: what "left unchanged" means for a read-only lookup.
+type storeImage struct {
+	names []string
+	files map[string]fileState
+}
+
+func imageOf(t *testing.T, dir string) storeImage {
+	t.Helper()
+	img := storeImage{names: dirEntryNames(t, dir), files: map[string]fileState{}}
+	for _, name := range img.names {
+		path := filepath.Join(dir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().IsRegular() && strings.HasSuffix(name, ".json") {
+			img.files[name] = snapshot(t, path)
+		}
+	}
+	return img
+}
+
+func (img storeImage) assertSame(t *testing.T, dir string) {
+	t.Helper()
+	if after := dirEntryNames(t, dir); !slices.Equal(after, img.names) {
+		t.Fatalf("store entries changed: before %v, after %v", img.names, after)
+	}
+	for name, before := range img.files {
+		assertUnchanged(t, filepath.Join(dir, name), before)
+	}
+}
+
+// assertNoLaunchMatch checks a no-match answer: no field set, a fixed reason and
+// neither it nor the error naming the store path or the looked-up ID.
+func assertNoLaunchMatch(t *testing.T, dir string, m LaunchMatch, err error) {
+	t.Helper()
+	if m.Matched || m.Repo != "" || m.Container != "" || m.Runtime != "" {
+		t.Errorf("LookupLaunch = %+v; want no match and no repository, container or runtime", m)
+	}
+	if m.Reason == "" {
+		t.Errorf("a no-match has no reason")
+	}
+	for _, leaked := range []string{dir, testLaunchID, otherLaunchID, thirdLaunchID} {
+		if leaked == "" {
+			continue
+		}
+		if strings.Contains(m.Reason, leaked) || (err != nil && strings.Contains(err.Error(), leaked)) {
+			t.Errorf("reason %q / error %v name %q", m.Reason, err, leaked)
+		}
+	}
+}
+
+func assertLaunchMatch(t *testing.T, m LaunchMatch, err error, repo, container, runtime string) {
+	t.Helper()
+	if err != nil || !m.Matched {
+		t.Fatalf("LookupLaunch = %+v, %v; want a match", m, err)
+	}
+	if m.Repo != repo || m.Container != container || m.Runtime != runtime {
+		t.Errorf("match = repo %q container %q runtime %q; want %q %q %q", m.Repo, m.Container, m.Runtime, repo, container, runtime)
+	}
+	if m.Reason != "" {
+		t.Errorf("a match carries the reason %q", m.Reason)
+	}
+}
+
+// placeRecord reserves k with launchID and confirms it at p, so several runs can
+// share one store.
+func placeRecord(t *testing.T, s *Store, k Key, backend, launchID string, p Placement) {
+	t.Helper()
+	l := Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: backend, LaunchID: launchID}
+	if backend == BackendTmux {
+		l.Socket, l.Session = testSocket, testSession
+	}
+	gen := mustReserve(t, s, k, l).Record.Generation
+	if err := s.Confirm(k, launchID, gen, p); err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+}
+
+// threeRunsSeams answers for three runs and nothing else: an active tmux run
+// (testLaunchID, window @4), a tmux run whose window is gone and has no process
+// (otherLaunchID, window @5: Exited) and an active Herdr run (thirdLaunchID).
+// Anything else a probe is asked is an error, which can never read as proof.
+func threeRunsSeams() Seams {
+	return Seams{
+		Process: func(int) (string, bool) { return "", false },
+		WindowPanes: func(socket, window string) ([]tmux.PaneProc, error) {
+			switch {
+			case socket != testSocket:
+				return nil, errors.New("unexpected socket")
+			case window == testWindow:
+				return []tmux.PaneProc{pane(testLaunchID, "0")}, nil
+			case window == "@5":
+				return nil, fmt.Errorf("%w", tmux.ErrWindowGone)
+			}
+			return nil, errors.New("unexpected window")
+		},
+		Panes: func(string) ([]tmux.PaneInfo, error) { return nil, errUnreadable },
+		LaunchProcesses: func(_ context.Context, rt, container, id string) ([]sandbox.ProcTarget, error) {
+			switch {
+			case id == testLaunchID && container == testContainer && rt == testRuntime,
+				id == thirdLaunchID && container == herdrContainer && rt == herdrRuntime:
+				return make([]sandbox.ProcTarget, 1), nil
+			case id == otherLaunchID && container == exitedContainer && rt == testRuntime:
+				return nil, nil
+			}
+			return nil, errors.New("unexpected launch")
+		},
+		RunningContainers: func(context.Context, string) ([]string, error) { return nil, errUnreadable },
+		Herdr: func(_ context.Context, target string) herdr.Result {
+			if target == herdrAddress {
+				return herdr.Present
+			}
+			return herdr.Unreachable
+		},
+		Now: func() time.Time { return time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC) },
+	}
+}
+
+func seedThreeRuns(t *testing.T, s *Store) {
+	t.Helper()
+	placeRecord(t, s, activeRunKey, BackendTmux, testLaunchID, Placement{WindowID: testWindow, PaneID: testPane, Container: testContainer, Runtime: testRuntime})
+	placeRecord(t, s, exitedRunKey, BackendTmux, otherLaunchID, Placement{WindowID: "@5", PaneID: "%10", Container: exitedContainer, Runtime: testRuntime})
+	placeRecord(t, s, herdrRunKey, BackendHerdr, thirdLaunchID, Placement{Address: herdrAddress, Container: herdrContainer, Runtime: herdrRuntime})
+}
+
+// activeWorld is a world in which the tmux run of setupRecord classifies Active.
+func activeWorld() world {
+	return world{panes: []tmux.PaneProc{pane(testLaunchID, "0")}, procs: 1}
+}
+
+// P1: only a record the classifier calls Active is a match.
+func TestLookupLaunch_MatchesOnlyARecordThatClassifiesActive(t *testing.T) {
+	gone := fmt.Errorf("tmux list-panes: exit status 1: %w: can't find window", tmux.ErrWindowGone)
+	cases := []struct {
+		name      string
+		backend   string
+		confirmed bool
+		w         world
+		id        string // the launch ID looked up; "" is testLaunchID
+		matched   bool
+		// wantReason is the exact no-match reason: the lookup's own for an ID no
+		// record carries, else the classifier's fixed reason for that verdict.
+		wantReason string
+	}{
+		{"active on tmux", BackendTmux, true, activeWorld(), "", true, ""},
+		{"active on Herdr", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Present}, procs: 1}, "", true, ""},
+		{"unknown launch ID", BackendTmux, true, activeWorld(), otherLaunchID, false, reasonNoLaunch},
+		{"starting: tagged pane, no process", BackendTmux, true, world{panes: []tmux.PaneProc{pane(testLaunchID, "0")}}, "", false, "the run's pane is live and its agent is not running yet"},
+		{"starting: live reserver", BackendTmux, false, world{reserverStart: testStart}, "", false, "the reserving launcher is still running"},
+		{"exited: Herdr terminal gone, no process", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Absent}}, "", false, "the run's Herdr terminal is gone and no process carries its launch ID"},
+		{"exited: tmux window gone, no process", BackendTmux, true, world{panesErr: gone}, "", false, "the run's pane is gone or reused and no process carries its launch ID"},
+		{"unknown: dead pane, process alive", BackendTmux, true, world{panes: []tmux.PaneProc{pane(testLaunchID, "1")}, procs: 1}, "", false, "the run's pane is not running"},
+		{"unknown: reused pane id with another launch ID, process alive", BackendTmux, true, world{panes: []tmux.PaneProc{pane(otherLaunchID, "0")}, procs: 1}, "", false, "a process carries the run's launch ID but its pane is gone or reused"},
+		{"unreachable Herdr Core, process alive", BackendHerdr, true, world{procs: 1}, "", false, "the run's Herdr terminal or processes cannot be read"},
+		{"Herdr address resolves, no process carries the launch ID", BackendHerdr, true, world{herdr: map[string]herdr.Result{testAddress: herdr.Present}}, "", false, "the run's Herdr address resolves but no process carries its launch ID"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir, log := newCountingStore(t, tc.w.seams())
+			setupRecord(t, s, testKey(), tc.backend, tc.confirmed)
+			img := imageOf(t, dir)
+			log.reset()
+			id := tc.id
+			if id == "" {
+				id = testLaunchID
+			}
+
+			m, err := s.LookupLaunch(context.Background(), id)
+
+			if tc.matched {
+				assertLaunchMatch(t, m, err, "owner/repo", testContainer, testRuntime)
+			} else {
+				if err != nil {
+					t.Errorf("LookupLaunch error = %v; want none for a classifier no-match", err)
+				}
+				assertNoLaunchMatch(t, dir, m, err)
+				if m.Reason != tc.wantReason {
+					t.Errorf("reason = %q; want %q", m.Reason, tc.wantReason)
+				}
+				// An ID no record carries never reaches the classifier; every other
+				// no-match is the classifier's verdict on the one matching record.
+				if consulted := len(log.calls) > 0; consulted != (tc.wantReason != reasonNoLaunch) {
+					t.Errorf("classifier consulted = %v (probes %v); want %v", consulted, log.calls, tc.wantReason != reasonNoLaunch)
+				}
+			}
+			img.assertSame(t, dir)
+		})
+	}
+}
+
+// recordJSONAsSchema is the confirmed tmux record of k carrying schema and that
+// schema's key set. A new schema needs its own fixture rules here: a fixture the
+// decoder refuses would make the test below pass without reaching the gate.
+func recordJSONAsSchema(t *testing.T, k Key, schema int) []byte {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal(legacyRecordJSON(t, k, BackendTmux, true), &m); err != nil {
+		t.Fatal(err)
+	}
+	m["schema"] = schema
+	if slices.Contains(recordKeys[schema], "generation") {
+		m["generation"] = testGeneration
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := decodeRecord(data); err != nil {
+		t.Fatalf("the schema %d fixture does not decode (%v); extend recordJSONAsSchema for it", schema, err)
+	}
+	return data
+}
+
+// P1 (schema): a record of any schema but the current one is refused before any
+// probe runs, even though the classifier would call it Active.
+func TestLookupLaunch_RecordOfAnotherSchemaIsNoMatchAndNeverProbed(t *testing.T) {
+	k := testKey()
+	t.Run("control: the current schema in the same world is a match", func(t *testing.T) {
+		s, _, _ := newCountingStore(t, activeWorld().seams())
+		setupRecord(t, s, k, BackendTmux, true)
+		m, err := s.LookupLaunch(context.Background(), testLaunchID)
+		assertLaunchMatch(t, m, err, "owner/repo", testContainer, testRuntime)
+	})
+	covered := 0
+	for schema := range recordKeys {
+		if schema == schemaVersion {
+			continue
+		}
+		covered++
+		t.Run(fmt.Sprintf("schema %d", schema), func(t *testing.T) {
+			s, dir, log := newCountingStore(t, activeWorld().seams())
+			writeRecordFile(t, dir, k, recordJSONAsSchema(t, k, schema))
+			// The classifier alone calls this record Active, so a no-match below is
+			// the schema gate and not the world.
+			if res, err := s.Lookup(context.Background(), k); err != nil || res.State != Active {
+				t.Fatalf("Lookup of the schema %d record = %v, %v; want active", schema, res.State, err)
+			}
+			img := imageOf(t, dir)
+			log.reset()
+
+			m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+			if err != nil {
+				t.Errorf("LookupLaunch error = %v; want none", err)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			log.assert(t)
+			img.assertSame(t, dir)
+		})
+	}
+	if covered == 0 {
+		t.Fatal("recordKeys lists no schema besides the current one to test")
+	}
+}
+
+// Counting seams: with several runs on disk only the run carrying the launch ID
+// is probed, and an unknown ID, or one that differs from a record's by a
+// character, probes nothing.
+func TestLookupLaunch_ProbesOnlyTheRecordCarryingTheLaunchID(t *testing.T) {
+	s, dir, log := newCountingStore(t, threeRunsSeams())
+	seedThreeRuns(t, s)
+	img := imageOf(t, dir)
+	nearFirst := "1" + testLaunchID[1:]
+	nearLast := testLaunchID[:31] + "0"
+	cases := []struct {
+		name                     string
+		id                       string
+		matched                  bool
+		repo, container, runtime string
+		probes                   []string
+	}{
+		{"active tmux run", testLaunchID, true, "owner/repo", testContainer, testRuntime,
+			[]string{"WindowPanes " + testWindow, "LaunchProcesses " + testLaunchID}},
+		{"active Herdr run", thirdLaunchID, true, "owner/other", herdrContainer, herdrRuntime,
+			[]string{"Herdr " + herdrAddress, "LaunchProcesses " + thirdLaunchID}},
+		{"exited tmux run is no match", otherLaunchID, false, "", "", "",
+			[]string{"WindowPanes @5", "LaunchProcesses " + otherLaunchID}},
+		{"unknown launch ID", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", false, "", "", "", nil},
+		{"differs in the first character", nearFirst, false, "", "", "", nil},
+		{"differs in the last character", nearLast, false, "", "", "", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			log.reset()
+			m, err := s.LookupLaunch(context.Background(), tc.id)
+			if tc.matched {
+				assertLaunchMatch(t, m, err, tc.repo, tc.container, tc.runtime)
+			} else {
+				if err != nil {
+					t.Errorf("LookupLaunch error = %v; want none", err)
+				}
+				assertNoLaunchMatch(t, dir, m, err)
+			}
+			log.assert(t, tc.probes...)
+			img.assertSame(t, dir)
+		})
+	}
+}
+
+// P2: no lookup deletes, rewrites or creates anything, an Exited record's file
+// included (Store.Lookup would delete it).
+func TestLookupLaunch_LeavesEveryRecordFileByteIdenticalIncludingAnExitedOne(t *testing.T) {
+	s, dir, _ := newCountingStore(t, threeRunsSeams())
+	seedThreeRuns(t, s)
+	for _, k := range []Key{activeRunKey, exitedRunKey, herdrRunKey} {
+		agePath(t, recordPath(t, dir, k))
+	}
+	img := imageOf(t, dir)
+
+	for _, id := range []string{testLaunchID, otherLaunchID, thirdLaunchID, otherLaunchID} {
+		if _, err := s.LookupLaunch(context.Background(), id); err != nil {
+			t.Fatalf("LookupLaunch(%s) = %v", id, err)
+		}
+	}
+
+	img.assertSame(t, dir)
+	if len(img.files) != 3 {
+		t.Fatalf("the fixture holds %d record files; want 3", len(img.files))
+	}
+	// The same run is proven exited by Lookup, which deletes it: so the files
+	// above were kept by the lookup, not by a world that proves nothing.
+	if res, err := s.Lookup(context.Background(), exitedRunKey); err != nil || res.State != Exited {
+		t.Fatalf("Lookup of the exited run = %v, %v; want exited", res.State, err)
+	}
+	if _, err := os.Lstat(recordPath(t, dir, exitedRunKey)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Lookup did not delete the exited record: %v", err)
+	}
+}
+
+// Two records carrying one launch ID are an ambiguity hold, not a first match.
+func TestLookupLaunch_TwoRecordsWithTheSameLaunchIDAreNoMatchAndNeverProbed(t *testing.T) {
+	s, dir, log := newCountingStore(t, activeWorld().seams())
+	setupRecord(t, s, testKey(), BackendTmux, true)
+	setupRecord(t, s, exitedRunKey, BackendTmux, true)
+	img := imageOf(t, dir)
+	unknown, err := s.LookupLaunch(context.Background(), otherLaunchID)
+	if err != nil || unknown.Matched {
+		t.Fatalf("lookup of an unknown ID = %+v, %v; want a plain no-match", unknown, err)
+	}
+	log.reset()
+
+	m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+	if err != nil {
+		t.Errorf("LookupLaunch error = %v; want none", err)
+	}
+	assertNoLaunchMatch(t, dir, m, err)
+	if m.Reason == unknown.Reason {
+		t.Errorf("an ambiguous ID reads as an unknown one: %q", m.Reason)
+	}
+	log.assert(t)
+	img.assertSame(t, dir)
+}
+
+// A file the lookup cannot read with certainty could be a broken second claim on
+// the launch ID, so any one of them stops every match, and nothing is probed.
+func TestLookupLaunch_AnUnreadableOrUntrustedSiblingFileIsNoMatchAndNeverProbed(t *testing.T) {
+	sibling := Key{Repo: "Owner/Repo", Issue: 43, Workflow: WorkflowRefine}
+	unknownSchema := 1
+	for schema := range recordKeys {
+		unknownSchema = max(unknownSchema, schema+1)
+	}
+	write := func(data []byte) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) {
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	otherKeysRecord := Key{Repo: "Owner/Repo", Issue: 44, Workflow: WorkflowRefine}
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, path string)
+		want  error
+	}{
+		{"corrupt file", write([]byte(`{"schema":2,`)), ErrCorrupt},
+		{"over-size file", write([]byte(`{"schema":2,"pad":"` + strings.Repeat("x", 4100) + `"}`)), ErrNotRegular},
+		{"unknown-schema record carrying the launch ID", func(t *testing.T, path string) {
+			write([]byte(strings.Replace(string(legacyRecordJSON(t, sibling, BackendTmux, true)), `"schema":1`, fmt.Sprintf(`"schema":%d`, unknownSchema), 1)))(t, path)
+		}, ErrUnknownSchema},
+		{"record of another key under this key's file name", func(t *testing.T, path string) {
+			write(legacyRecordJSON(t, otherKeysRecord, BackendTmux, true))(t, path)
+		}, ErrKeyMismatch},
+		{"group-writable record", func(t *testing.T, path string) {
+			write(legacyRecordJSON(t, sibling, BackendTmux, true))(t, path)
+			if err := os.Chmod(path, 0o620); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrUntrustedRecord},
+		{"symlinked record", func(t *testing.T, path string) {
+			target := filepath.Join(t.TempDir(), "record.json")
+			write(legacyRecordJSON(t, sibling, BackendTmux, true))(t, target)
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrUntrustedRecord},
+		{"directory with a record's file name", func(t *testing.T, path string) {
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrUntrustedRecord},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir, log := newCountingStore(t, activeWorld().seams())
+			setupRecord(t, s, testKey(), BackendTmux, true)
+			// Without the sibling the same lookup is a match, so the refusal below
+			// is the sibling's.
+			if m, err := s.LookupLaunch(context.Background(), testLaunchID); !m.Matched || err != nil {
+				t.Fatalf("control lookup = %+v, %v; want a match", m, err)
+			}
+			tc.setup(t, recordPath(t, dir, sibling))
+			img := imageOf(t, dir)
+			log.reset()
+
+			m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+			if !errors.Is(err, tc.want) {
+				t.Errorf("LookupLaunch error = %v; want %v", err, tc.want)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			log.assert(t)
+			img.assertSame(t, dir)
+		})
+	}
+}
+
+// The lock file and a writer's leftover temp file are not records: they never
+// block a match.
+func TestLookupLaunch_LockAndStrayFilesDoNotBlockAMatch(t *testing.T) {
+	s, dir, _ := newCountingStore(t, activeWorld().seams())
+	setupRecord(t, s, testKey(), BackendTmux, true)
+	name, err := testKey().fileName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stray := range []string{"." + name + ".123456.tmp", "notes.txt", strings.ToUpper(name)} {
+		if err := os.WriteFile(filepath.Join(dir, stray), []byte("not a record"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".lock")); err != nil {
+		t.Fatalf("the fixture has no .lock: %v", err)
+	}
+	img := imageOf(t, dir)
+
+	m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+	assertLaunchMatch(t, m, err, "owner/repo", testContainer, testRuntime)
+	img.assertSame(t, dir)
+}
+
+// A directory listing can fail part way and return only some names: the missing
+// ones could hold a second claim on the ID, so it is no match, nothing probed.
+func TestLookupLaunch_DirectoryThatCannotBeListedIsNoMatchAndNeverProbed(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can list any directory")
+	}
+	s, dir, log := newCountingStore(t, activeWorld().seams())
+	setupRecord(t, s, testKey(), BackendTmux, true)
+	if err := os.Chmod(dir, 0o300); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	log.reset()
+
+	m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+	if !errors.Is(err, ErrIO) {
+		t.Errorf("LookupLaunch error = %v; want ErrIO", err)
+	}
+	assertNoLaunchMatch(t, dir, m, err)
+	log.assert(t)
+}
+
+// The lookup must not create the store: an absent store is simply no record.
+func TestLookupLaunch_AbsentStoreIsNoMatchAndCreatesNothing(t *testing.T) {
+	for _, parentExists := range []bool{false, true} {
+		t.Run(fmt.Sprintf("parent directory exists %v", parentExists), func(t *testing.T) {
+			s, dir, log := newCountingStore(t, activeWorld().seams())
+			root := filepath.Dir(filepath.Dir(dir))
+			if parentExists {
+				if err := os.Mkdir(filepath.Dir(dir), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			before := dirEntryNames(t, root)
+			parentBefore := []string{}
+			if parentExists {
+				parentBefore = dirEntryNames(t, filepath.Dir(dir))
+			}
+
+			m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+			if err != nil {
+				t.Errorf("LookupLaunch error = %v; want none for an absent store", err)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			log.assert(t)
+			if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the store directory was created: %v", err)
+			}
+			if after := dirEntryNames(t, root); !slices.Equal(after, before) {
+				t.Errorf("the state root changed: %v before, %v after", before, after)
+			}
+			if parentExists {
+				if after := dirEntryNames(t, filepath.Dir(dir)); !slices.Equal(after, parentBefore) {
+					t.Errorf("the store's parent changed: %v before, %v after", parentBefore, after)
+				}
+			}
+		})
+	}
+}
+
+// An Lstat of the store directory that fails for any reason but its absence says
+// nothing about whether the store holds the ID, and the lock it would otherwise
+// take creates the store: it is a no-match with an error, nothing probed or made.
+func TestLookupLaunch_StoreDirectoryThatCannotBeStatedIsNoMatchAndCreatesNothing(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, parent string)
+		skip  func() bool
+	}{
+		{"a parent that is not a directory", func(t *testing.T, parent string) {
+			if err := os.WriteFile(parent, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, func() bool { return false }},
+		{"a parent that cannot be searched", func(t *testing.T, parent string) {
+			if err := os.Mkdir(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(parent, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+		}, func() bool { return os.Getuid() == 0 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip() {
+				t.Skip("root can search any directory")
+			}
+			s, dir, log := newCountingStore(t, activeWorld().seams())
+			parent := filepath.Dir(dir)
+			tc.setup(t, parent)
+
+			m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+			if !errors.Is(err, ErrUntrustedStore) {
+				t.Errorf("LookupLaunch error = %v; want ErrUntrustedStore", err)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			log.assert(t)
+			if err := os.Chmod(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if info, err := os.Lstat(parent); err != nil {
+				t.Fatal(err)
+			} else if info.IsDir() {
+				if names := dirEntryNames(t, parent); len(names) != 0 {
+					t.Errorf("the store's parent gained %v", names)
+				}
+			}
+		})
+	}
+}
+
+func TestLookupLaunch_UntrustedStoreDirectoryIsNoMatchAndNeverProbed(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, dir string) string // returns the directory holding the records
+	}{
+		{"symlinked directory", func(t *testing.T, dir string) string {
+			real := filepath.Join(t.TempDir(), "elsewhere")
+			if err := os.Rename(dir, real); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(real, dir); err != nil {
+				t.Fatal(err)
+			}
+			return real
+		}},
+		{"group-writable directory", func(t *testing.T, dir string) string {
+			if err := os.Chmod(dir, 0o770); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+			return dir
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir, log := newCountingStore(t, activeWorld().seams())
+			setupRecord(t, s, testKey(), BackendTmux, true)
+			records := tc.setup(t, dir)
+			img := imageOf(t, records)
+			log.reset()
+
+			m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+			if !errors.Is(err, ErrUntrustedStore) {
+				t.Errorf("LookupLaunch error = %v; want ErrUntrustedStore", err)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			log.assert(t)
+			img.assertSame(t, records)
+		})
+	}
+}
+
+func TestLookupLaunch_StoreWithoutADirectoryIsNoMatch(t *testing.T) {
+	s := New("", Options{Seams: activeWorld().seams()})
+	m, err := s.LookupLaunch(context.Background(), testLaunchID)
+	if !errors.Is(err, ErrUnresolved) {
+		t.Errorf("LookupLaunch error = %v; want ErrUnresolved", err)
+	}
+	assertNoLaunchMatch(t, "", m, err)
+}
+
+// The record's owner is checked before it is opened. The uid is store-wide, so
+// this makes the matching record itself foreign-owned.
+func TestLookupLaunch_ForeignOwnedRecordIsNoMatchAndNeverProbed(t *testing.T) {
+	s, dir, log := newCountingStore(t, activeWorld().seams())
+	setupRecord(t, s, testKey(), BackendTmux, true)
+	if m, err := s.LookupLaunch(context.Background(), testLaunchID); !m.Matched || err != nil {
+		t.Fatalf("lookup as the owner = %+v, %v; want a match", m, err)
+	}
+	s.uid = func() int { return os.Getuid() + 1 }
+	img := imageOf(t, dir)
+	log.reset()
+
+	m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+	if !errors.Is(err, ErrUntrustedRecord) {
+		t.Errorf("LookupLaunch error = %v; want ErrUntrustedRecord", err)
+	}
+	assertNoLaunchMatch(t, dir, m, err)
+	log.assert(t)
+	img.assertSame(t, dir)
+}
+
+func TestLookupLaunch_LockHeldElsewhereIsNoMatchAndNeverProbed(t *testing.T) {
+	s, dir, log := newCountingStore(t, activeWorld().seams())
+	setupRecord(t, s, testKey(), BackendTmux, true)
+	f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	img := imageOf(t, dir)
+
+	m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+	if !errors.Is(err, ErrLockUnavailable) {
+		t.Errorf("LookupLaunch error = %v; want ErrLockUnavailable", err)
+	}
+	assertNoLaunchMatch(t, dir, m, err)
+	log.assert(t)
+	img.assertSame(t, dir)
+}
+
+// A malformed ID is refused before anything is scanned, and it is never echoed.
+func TestLookupLaunch_MalformedLaunchIDIsInvalidAndNeverProbed(t *testing.T) {
+	for _, id := range []string{
+		"", "0123", strings.ToUpper(testLaunchID), testLaunchID + "0", testLaunchID + "\n",
+		"../" + testLaunchID[:29], "0123456789abcdef0123456789abcdeé",
+	} {
+		t.Run(fmt.Sprintf("%q", id), func(t *testing.T) {
+			s, dir, log := newCountingStore(t, activeWorld().seams())
+			setupRecord(t, s, testKey(), BackendTmux, true)
+			img := imageOf(t, dir)
+			log.reset()
+
+			m, err := s.LookupLaunch(context.Background(), id)
+
+			if !errors.Is(err, ErrInvalid) {
+				t.Errorf("LookupLaunch error = %v; want ErrInvalid", err)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			if id != "" && (strings.Contains(m.Reason, id) || (err != nil && strings.Contains(err.Error(), id))) {
+				t.Errorf("reason %q / error %v echo the malformed ID", m.Reason, err)
+			}
+			log.assert(t)
+			img.assertSame(t, dir)
+		})
+	}
+}
+
+func TestLookupLaunch_SpentContextIsNoMatchAndNeverProbed(t *testing.T) {
+	s, dir, log := newCountingStore(t, activeWorld().seams())
+	setupRecord(t, s, testKey(), BackendTmux, true)
+	img := imageOf(t, dir)
+	log.reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	m, err := s.LookupLaunch(ctx, testLaunchID)
+
+	if err != nil {
+		t.Errorf("LookupLaunch error = %v; want none for a classifier no-match", err)
+	}
+	assertNoLaunchMatch(t, dir, m, err)
+	if want := "the lookup ran out of time"; m.Reason != want {
+		t.Errorf("reason = %q; want %q", m.Reason, want)
+	}
+	log.assert(t)
+	img.assertSame(t, dir)
+}
+
+// The lock is released while the run is probed. A record that vanished, was
+// replaced or stopped being trustworthy meanwhile is re-read under the lock
+// before any match, so the Active verdict about the old file is never reported.
+func TestLookupLaunch_RecordChangedDuringTheProbeIsNoMatch(t *testing.T) {
+	replace := func(launchID string) func(t *testing.T, dir, path string) {
+		return func(t *testing.T, dir, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			l := Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: BackendTmux, Socket: testSocket, Session: testSession, LaunchID: launchID}
+			if res, err := New(dir, Options{}).Reserve(context.Background(), testKey(), l); err != nil || res.State != Fresh {
+				t.Fatalf("replacing Reserve = %v, %v", res.State, err)
+			}
+			agePath(t, path)
+		}
+	}
+	cases := []struct {
+		name       string
+		mutate     func(t *testing.T, dir, path string)
+		wantReason string // "" = the error's own text
+		wantErr    error
+	}{
+		{"removed", func(t *testing.T, _, path string) {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, reasonRecordChanged, nil},
+		{"replaced by another launch", replace(otherLaunchID), reasonRecordChanged, nil},
+		{"replaced by the same launch ID with a new generation", replace(testLaunchID), reasonRecordChanged, nil},
+		{"made group-writable", func(t *testing.T, _, path string) {
+			if err := os.Chmod(path, 0o620); err != nil {
+				t.Fatal(err)
+			}
+		}, "", ErrUntrustedRecord},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			seams := activeWorld().seams()
+			var (
+				dir, path string
+				after     storeImage
+				once      sync.Once
+			)
+			duringLaunchProcesses(&seams, func() {
+				once.Do(func() {
+					tc.mutate(t, dir, path)
+					after = imageOf(t, dir)
+				})
+			})
+			s, d := newTestStore(t, seams)
+			dir, path = d, recordPath(t, d, testKey())
+			setupRecord(t, s, testKey(), BackendTmux, true)
+
+			m, err := s.LookupLaunch(context.Background(), testLaunchID)
+
+			if after.names == nil {
+				t.Fatal("the record was not changed during the probe")
+			}
+			if !errors.Is(err, tc.wantErr) || (tc.wantErr == nil && err != nil) {
+				t.Errorf("LookupLaunch error = %v; want %v", err, tc.wantErr)
+			}
+			assertNoLaunchMatch(t, dir, m, err)
+			if tc.wantReason != "" && m.Reason != tc.wantReason {
+				t.Errorf("reason = %q; want %q", m.Reason, tc.wantReason)
+			}
+			after.assertSame(t, dir)
+		})
+	}
+}
+
+// A match is only ever built from a record that names a repository, a container
+// and a runtime: the lookup never answers with a half-empty target. The classifier
+// cannot call a record without them Active, so this checks the gate directly.
+func TestActiveMatch_RefusesARecordWithoutRepoContainerOrRuntime(t *testing.T) {
+	full := Record{Repo: "owner/repo", Container: testContainer, Runtime: testRuntime}
+	cases := []struct {
+		name   string
+		mutate func(r *Record)
+		want   bool
+	}{
+		{"complete record", func(*Record) {}, true},
+		{"empty repository", func(r *Record) { r.Repo = "" }, false},
+		{"empty container", func(r *Record) { r.Container = "" }, false},
+		{"empty runtime", func(r *Record) { r.Runtime = "" }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := full
+			tc.mutate(&rec)
+			m := activeMatch(rec)
+			if m.Matched != tc.want {
+				t.Fatalf("activeMatch(%+v) = %+v; want matched %v", rec, m, tc.want)
+			}
+			if tc.want {
+				assertLaunchMatch(t, m, nil, full.Repo, full.Container, full.Runtime)
+				return
+			}
+			assertNoLaunchMatch(t, "", m, nil)
+		})
 	}
 }
