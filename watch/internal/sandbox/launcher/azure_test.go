@@ -4,6 +4,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 // writeAzureCreds writes a full host-shaped ~/.azure auth set under home,
@@ -158,6 +160,81 @@ func TestRepoAzureConfig_OffStates(t *testing.T) {
 			}
 			if on {
 				t.Error("RepoAzureConfig = true, want false")
+			}
+		})
+	}
+}
+
+// TestRepoAzureConfig_AgreesWithTheSetupToolRequest cross-checks the launcher
+// against setupdefaults (#1808): both read the same `sandbox.azure` request, and
+// setup keeps that request apart from host consent and from resolved access,
+// both of which stay off with a reported limitation.
+//
+// This is a cross-check only. Until #1803 (the owner of the launcher staging
+// gate) ships the host consent key, ResolveAzure still stages credentials on
+// `sandbox.azure` alone. So "off" in setupdefaults is not launch behaviour, and
+// the assertion below that ResolveAzure follows the request is expected to change
+// with #1803, not before.
+func TestRepoAzureConfig_AgreesWithTheSetupToolRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		body        string // "" means write no config file at all
+		request     bool
+		launcherErr bool // a malformed value is a hard error at launch, a blocking diagnostic in setup
+	}{
+		{"no config file", "", false, false},
+		{"empty object", `{}`, false, false},
+		{"explicit false", `{"sandbox":{"azure":false}}`, false, false},
+		{"explicit true", `{"sandbox":{"azure":true}}`, true, false},
+		{"malformed value", `{"sandbox":{"azure":1}}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := t.TempDir()
+			in := setupdefaults.Inputs{
+				Host:     []byte(`{}`),
+				RepoName: "Owner/Repo",
+				Facts:    setupdefaults.Facts{OS: setupdefaults.OSLinux, Docker: true, Sysbox: true},
+			}
+			if tc.body != "" {
+				writeSandboxConfig(t, repo, tc.body)
+				in.Repo = []byte(tc.body)
+			}
+			resolution := setupdefaults.Resolve(in)
+			got := resolution.Sandbox
+
+			if resolution.Blocked() != tc.launcherErr {
+				t.Errorf("setup Blocked() = %v, want %v: a malformed value blocks setup exactly when it is a hard error at launch",
+					resolution.Blocked(), tc.launcherErr)
+			}
+			if got.Azure.Value != tc.request {
+				t.Errorf("setup records the tool request as %v, want %v", got.Azure.Value, tc.request)
+			}
+			if got.AzureConsent.Value || got.AzureEffective.Value {
+				t.Errorf("host consent %+v and resolved access %+v must stay off", got.AzureConsent, got.AzureEffective)
+			}
+			if tc.request && got.AzureEffective.Note == "" {
+				t.Error("a requested capability that stays off must report the limitation")
+			}
+
+			on, err := RepoAzureConfig(repo)
+			if tc.launcherErr {
+				if err == nil {
+					t.Fatal("RepoAzureConfig accepted a malformed value; want a hard error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("RepoAzureConfig: %v", err)
+			}
+			if on != got.Azure.Value {
+				t.Errorf("RepoAzureConfig = %v, setup's tool request = %v: they must agree", on, got.Azure.Value)
+			}
+			staged, err := ResolveAzure(Scope{WorkspaceScope: "repo", RepoRoot: repo})
+			if err != nil {
+				t.Fatalf("ResolveAzure: %v", err)
+			}
+			if staged != tc.request {
+				t.Errorf("ResolveAzure = %v, want the request %v until #1803 adds the host gate", staged, tc.request)
 			}
 		})
 	}

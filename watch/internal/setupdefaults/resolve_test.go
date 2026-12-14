@@ -59,6 +59,9 @@ func allFacts() setupdefaults.Facts {
 	return setupdefaults.Facts{
 		OS: setupdefaults.OSLinux, Herdr: true, SwiftBarPlugin: true, Sysbox: true,
 		Docker: true, DindTrigger: true,
+		// A present Dockerfile is the fact a wrongly honoured value would show in:
+		// it must never move a permission.
+		Dockerfile: setupdefaults.DockerfilePresent,
 		RepoPolicy: setupdefaults.RepoPolicy{Lean: true, AutomergeEligible: true},
 	}
 }
@@ -220,25 +223,27 @@ func TestDarwin_SandboxStaysOnAndDockerInDockerIsOff(t *testing.T) {
 	requireNotBlocked(t, r)
 }
 
-func TestLinux_DindIsOnlyEffectiveWhenRequestedAndSysboxIsVerified(t *testing.T) {
+func TestLinux_DindIsOnlyEffectiveWhenRequestedAndSysboxAndDockerAreVerified(t *testing.T) {
 	cases := []struct {
 		name      string
 		repo      string
 		sysbox    bool
+		docker    bool
 		trigger   bool
 		requested bool
 		effective bool
 	}{
-		{"requested and verified", `{"sandbox":{"dind":true}}`, true, false, true, true},
-		{"requested but sysbox unverifiable", `{"sandbox":{"dind":true}}`, false, false, true, false},
-		{"trigger alone never turns it on", `{}`, true, true, false, false},
-		{"explicit false stays off", `{"sandbox":{"dind":false}}`, true, true, false, false},
+		{"requested and verified", `{"sandbox":{"dind":true}}`, true, true, false, true, true},
+		{"requested but sysbox unverifiable", `{"sandbox":{"dind":true}}`, false, true, false, true, false},
+		{"requested and sysbox registered but docker unverifiable", `{"sandbox":{"dind":true}}`, true, false, false, true, false},
+		{"trigger alone never turns it on", `{}`, true, true, true, false, false},
+		{"explicit false stays off", `{"sandbox":{"dind":false}}`, true, true, true, false, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			in := fresh()
 			in.Repo = b(tc.repo)
-			in.Facts.Sysbox, in.Facts.Docker, in.Facts.DindTrigger = tc.sysbox, true, tc.trigger
+			in.Facts.Sysbox, in.Facts.Docker, in.Facts.DindTrigger = tc.sysbox, tc.docker, tc.trigger
 			r := resolve(in)
 			if r.Sandbox.DindRequested.Value != tc.requested {
 				t.Errorf("requested = %v, want %v", r.Sandbox.DindRequested.Value, tc.requested)
@@ -248,6 +253,9 @@ func TestLinux_DindIsOnlyEffectiveWhenRequestedAndSysboxIsVerified(t *testing.T)
 			}
 			if tc.effective && !r.Sandbox.DindEffective.Verified {
 				t.Error("an effective dind must be Verified")
+			}
+			if tc.requested && !tc.effective && (r.Sandbox.DindEffective.Verified || r.Sandbox.DindEffective.Note == "") {
+				t.Errorf("a requested dind that stays off must be unverified and say why, got %+v", r.Sandbox.DindEffective)
 			}
 		})
 	}
@@ -294,6 +302,8 @@ func permissions(r setupdefaults.Resolution) string {
 		vs("mode", r.Mode.Value, r.Mode.Source),
 		vs("loop", r.Activation.Loop.Value, r.Activation.Loop.Source),
 		vs("cloud", r.Grants.CloudAccess.Value, r.Grants.CloudAccess.Source),
+		vs("azure-consent", r.Sandbox.AzureConsent.Value, r.Sandbox.AzureConsent.Source),
+		vs("azure-access", r.Sandbox.AzureEffective.Value, r.Sandbox.AzureEffective.Source),
 		vs("privileged", r.Grants.PrivilegedContainers.Value, r.Grants.PrivilegedContainers.Source),
 		vs("credentials", r.Grants.SharedCredentials.Value, r.Grants.SharedCredentials.Source),
 		vs("plugins", r.Grants.ExternalPlugins.Value, r.Grants.ExternalPlugins.Source),
@@ -1228,7 +1238,7 @@ func TestObserverHostNarrowsLoopAndNestedDocker(t *testing.T) {
 	in := fresh()
 	in.Host = b(`{"dispatch":{"loopEnabled":true}}`)
 	in.Repo = b(`{"sandbox":{"dind":true}}`)
-	in.Facts.Sysbox = true
+	in.Facts.Sysbox, in.Facts.Docker = true, true
 
 	// Control: without the SwiftBar plugin both stay on.
 	r := resolve(in)
@@ -1252,9 +1262,9 @@ func TestObserverHostNarrowsLoopAndNestedDocker(t *testing.T) {
 func TestDindIsOffWhenTheHostOSIsUnverifiable(t *testing.T) {
 	in := fresh()
 	in.Repo = b(`{"sandbox":{"dind":true}}`)
-	in.Facts.Sysbox = true
+	in.Facts.Sysbox, in.Facts.Docker = true, true
 	if !resolve(in).Sandbox.DindEffective.Value {
-		t.Fatal("control: linux with a verified sysbox must have dind effective")
+		t.Fatal("control: linux with a verified sysbox and Docker must have dind effective")
 	}
 
 	for _, goos := range []string{"", "freebsd"} {
@@ -1280,12 +1290,18 @@ func TestUntrustedHostNeverLeavesNestedDockerEffective(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			in := fresh()
 			in.Repo = b(`{"sandbox":{"dind":true}}`)
-			in.Facts.Sysbox = true
+			// Sysbox and Docker are both verified, so only the held-host check
+			// (not the Docker or sysbox gate) can keep nested Docker off here.
+			in.Facts.Sysbox, in.Facts.Docker = true, true
 			setup(&in)
 			r := resolve(in)
 			requireSetting(t, "dind requested", r.Sandbox.DindRequested, true, setupdefaults.SourceExisting)
-			if r.Sandbox.DindEffective.Value || r.Sandbox.DindEffective.Verified || r.Sandbox.DindEffective.Note == "" {
-				t.Errorf("dind effective = %+v, want off with a note", r.Sandbox.DindEffective)
+			if r.Sandbox.DindEffective.Value || r.Sandbox.DindEffective.Verified {
+				t.Errorf("dind effective = %+v, want off", r.Sandbox.DindEffective)
+			}
+			const heldNote = "host configuration cannot be trusted: nested Docker stays off"
+			if r.Sandbox.DindEffective.Note != heldNote {
+				t.Errorf("dind effective note = %q, want the held-host note %q", r.Sandbox.DindEffective.Note, heldNote)
 			}
 		})
 	}
@@ -1354,6 +1370,11 @@ func TestMalformedInputBlocksAndFailsClosed(t *testing.T) {
 		{"azure is a number", func(in *setupdefaults.Inputs) { in.Repo = b(`{"sandbox":{"azure":1}}`) }, "sandbox.azure", func(t *testing.T, r setupdefaults.Resolution) {
 			if r.Grants.CloudAccess.Value {
 				t.Error("a malformed azure must not grant")
+			}
+			// The request itself reads as off, not as the malformed value.
+			requireSetting(t, "azure request", r.Sandbox.Azure, false, setupdefaults.SourceDefault)
+			if r.Sandbox.AzureConsent.Value || r.Sandbox.AzureEffective.Value {
+				t.Error("a malformed azure must leave host consent and access off")
 			}
 		}},
 		{"plugins is a string", func(in *setupdefaults.Inputs) { in.Repo = b(`{"sandbox":{"plugins":"cenci"}}`) }, "sandbox.plugins", nil},
