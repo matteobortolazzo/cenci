@@ -271,6 +271,9 @@ function run() {
       else other.push(row)
     })
     var extra = Object.keys(localInput).filter(function (t) { return !coreInput[t] }).length
+    // Older partial responses can hide an alerting helper on the same
+    // terminal as a local hook. Attention counts distinct terminals.
+    if (herdr.truncated) extra = Math.min(extra, Math.max(0, count(m.total) - count(m.attention)))
     var attention = live(m) ? count(m.attention) + extra : 0
     var summary = attention + '/' + count(m.total) + ' need attention'
     if (!live(m)) {

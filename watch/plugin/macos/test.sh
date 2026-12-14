@@ -524,6 +524,24 @@ check "failed status retains priority over local stop" "$out" "--Failed · t4 ·
 check_count "local completion never overrides working" "$out" "Locally done" 1
 check_count "local stop never overrides done or enriches a helper" "$out" "Locally stopped" 1
 
+# An older, partial widget response may omit the helper responsible for
+# attention on a terminal whose local hook is also waiting for input.
+cat > "$TMP/partial-helper.json" <<'JSON'
+{"alt":"active","herdr":{"total":1,"attention":1,"truncated":true,"stale":false,"machines":[
+  {"name":"local","local":true,"state":"connected","stale":false,"total":1,"attention":1,"agents":[
+    {"terminal":"t3","agent":"claude","status":"working","local_status":"need-input","stale":false}
+  ]}
+]}}
+JSON
+out="$(run_plugin "$TMP/partial-helper.json" 0)"
+check "partial helper alert and hook count once" "$out" "H 1/1 ?"
+check "partial machine attention stays within total" "$out" "This Mac · 1/1 need attention"
+check "local alert remains visible" "$out" "--Working · Local input needed · t3"
+sed 's/"working","local_status":"need-input"/"failed"/' "$TMP/partial-helper.json" > "$TMP/folded-helper.json"
+out="$(run_plugin "$TMP/folded-helper.json" 0)"
+check "retained root shows the omitted helper alert" "$out" "--Failed · t3 · claude"
+check "retained alert and full counts agree" "$out" "H 1/1 ?"
+
 # --- Case 17: GUI PATH, install, upgrade, ownership and uninstall -----------
 cp "$TMP/stub" "$HOME/.local/bin/cenci" || exit 1
 # The fallback is a failing shim, never the tester's installed binary.
