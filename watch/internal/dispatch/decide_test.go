@@ -150,6 +150,29 @@ func assertDecisions(t *testing.T, got []Decision, want []wantDecision) {
 	}
 }
 
+func TestHerdrObservationNeverControlsDispatch(t *testing.T) {
+	in := baseInputs()
+	in.Config.NeedInputThreshold, in.Config.ConcurrencyCap = 1, 1
+	in.Snapshot.Herdr = &watch.HerdrView{Total: 2, Attention: 1, Machines: []watch.HerdrMachine{
+		{Local: true, Name: "local", State: "connected", Total: 1, Agents: []watch.HerdrAgent{
+			{Terminal: "t3", Name: "42-implement", Status: "working", Agent: "codex"},
+		}},
+		{Name: "box", State: "connected", Total: 1, Attention: 1, Agents: []watch.HerdrAgent{
+			{Terminal: "box/t3", Name: "42-implement", Status: "blocked", Agent: "codex"},
+		}},
+	}}
+	if sessions := sessionsOf(in.Snapshot); len(sessions) != 0 {
+		t.Fatalf("unowned agents used worker slots: %+v", sessions)
+	}
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionDispatch, "dispatch", "claude"}})
+	in.Tickets[0].Authorization = pipeline.Authorization{}
+	in.Tickets[0].AuthorizationProbe = AuthorizationProbeAbsent
+	got := Decide(in)
+	if len(got) != 1 || got[0].Action != ActionSkip {
+		t.Fatalf("observations authorized pickup: %+v", got)
+	}
+}
+
 func TestDecideGates(t *testing.T) {
 	tests := []struct {
 		name   string

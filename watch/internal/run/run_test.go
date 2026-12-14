@@ -1650,10 +1650,9 @@ func TestRunExplicitSocketWinsOverTMUX(t *testing.T) {
 
 // --- #1645: the opt-in off leaves every launch byte-identical ---
 
-// TestRunOptInOffOutputsAreGolden pins, as literals captured from the code as it
-// stood before --remote-control existed, the dry-run output of the launches the
+// TestRunOptInOffOutputsAreGolden pins the dry-run output of the launches the
 // opt-in must never change, plus the recorded argv of a real tmux launch and the
-// absence of any stderr note.
+// absence of any stderr note. Herdr includes the display label for the agent.
 func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 	override := `{"agents":{"claude":{"workflows":{"refine":{"args":["--","/custom {ticket}"],"sandboxArgs":["--","/custom {ticket}"]}}}}}`
 	for _, tc := range []struct {
@@ -1665,7 +1664,7 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"refine herdr", "", func(o *Opts) {
 			o.Workflow, o.Ticket, o.Backend, o.Dir = "refine", "42", "herdr", "/work/repo"
-		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"implement tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "implement", "42" },
 			"session: work\nwindow:  42-implement\ncommand: cenci open -- '/cenci:implement 42'\ntemplate: built-in\n"},
 		{"refine codex", "", func(o *Opts) { o.Workflow, o.Ticket, o.Agent = "refine", "42", "codex" },
@@ -1677,6 +1676,9 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CENCI_ATTENDED", "")
+			if tc.name == "refine herdr" {
+				t.Setenv("PATH", t.TempDir()) // The literal /work/repo cannot supply a host Git identity.
+			}
 			var warn bytes.Buffer
 			o := runCase(t, tc.config, true, func(opts *Opts) {
 				opts.Session = "work"

@@ -2,10 +2,10 @@ package ipc
 
 import (
 	"context"
-	"encoding/json"
 	"log"
 	"net"
 	"sync"
+	"time"
 )
 
 const maxClients = 16
@@ -15,8 +15,8 @@ type Server struct {
 	listener  net.Listener
 	path      string
 	mu        sync.Mutex
-	clients   map[net.Conn]struct{}
-	lastState []byte // cached JSON+newline of last broadcast
+	clients   map[net.Conn]chan snapshotFrame
+	lastState snapshotFrame
 }
 
 // NewServer creates a server listening on the given Unix socket path.
@@ -29,7 +29,7 @@ func NewServer(socketPath string) (*Server, error) {
 	return &Server{
 		listener: ln,
 		path:     socketPath,
-		clients:  make(map[net.Conn]struct{}),
+		clients:  make(map[net.Conn]chan snapshotFrame),
 	}, nil
 }
 
@@ -49,23 +49,18 @@ func (s *Server) Accept(ctx context.Context) {
 		}
 
 		s.mu.Lock()
-		if len(s.clients) >= maxClients {
+		if s.clients == nil || len(s.clients) >= maxClients {
 			s.mu.Unlock()
 			_ = conn.Close()
 			continue
 		}
-		s.clients[conn] = struct{}{}
-		// Send cached state to new client immediately.
-		if s.lastState != nil {
-			_, err := conn.Write(s.lastState)
-			if err != nil {
-				delete(s.clients, conn)
-				_ = conn.Close()
-				s.mu.Unlock()
-				continue
-			}
+		out := make(chan snapshotFrame, 1)
+		s.clients[conn] = out
+		if s.lastState.line != nil {
+			out <- s.lastState
 		}
 		s.mu.Unlock()
+		go writeSnapshots(conn, out)
 
 		// Monitor for client disconnect so dead clients are
 		// removed eagerly instead of waiting for the next Broadcast.
@@ -73,39 +68,63 @@ func (s *Server) Accept(ctx context.Context) {
 			buf := make([]byte, 1)
 			_, _ = conn.Read(buf) // blocks until client closes
 			s.mu.Lock()
-			delete(s.clients, conn)
+			if _, ok := s.clients[conn]; ok {
+				delete(s.clients, conn)
+				close(out)
+				_ = conn.Close()
+			}
 			s.mu.Unlock()
 		}()
 	}
 }
 
-// Broadcast JSON-encodes the snapshot and writes it as an NDJSON line to all clients.
-// Broken clients are removed.
+// The write deadline also releases clients that stopped reading without
+// closing their socket. Closing the connection wakes the disconnect monitor.
+func writeSnapshots(conn net.Conn, out <-chan snapshotFrame) {
+	defer func() { _ = conn.Close() }()
+	for frame := range out {
+		data, err := frame.currentLine()
+		if err != nil {
+			return
+		}
+		if err := conn.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return
+		}
+		if _, err := conn.Write(data); err != nil {
+			return
+		}
+	}
+}
+
+// Broadcast queues a complete NDJSON line for each client. A slow reader can
+// skip superseded snapshots, but never block the daemon or other readers.
 func (s *Server) Broadcast(snap StateSnapshot) {
-	data, err := json.Marshal(snap)
+	frame, err := newSnapshotFrame(snap)
 	if err != nil {
 		log.Printf("ipc: marshal error: %v", err)
 		return
 	}
-	data = append(data, '\n')
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.lastState = data
+	s.lastState = frame
 
-	for conn := range s.clients {
-		if _, err := conn.Write(data); err != nil {
-			_ = conn.Close()
-			delete(s.clients, conn)
+	for _, out := range s.clients {
+		// mu serializes sends and closes. The writer can only free space.
+		select {
+		case <-out:
+		default:
 		}
+		out <- frame
 	}
 }
 
 // Close shuts down the listener, closes all clients, and removes the socket file.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	for conn := range s.clients {
+	for conn, out := range s.clients {
+		close(out)
 		_ = conn.Close()
 	}
 	s.clients = nil

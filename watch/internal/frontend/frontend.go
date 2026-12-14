@@ -78,6 +78,10 @@ type SessionState struct {
 	// samples (#1450). Display only: they never feed Status or LastEvent.
 	NativeMeasurement *watch.NativeMeasurement
 	NativeMeasuredAt  time.Time
+	// A paneless hook's display hint. Neither value participates in Key,
+	// pane ownership, liveness or cleanup.
+	HerdrTerminal string
+	HerdrScope    string
 }
 
 // PaneBinding is the (socket, pane, server pid) a `cenci bind` recorded for a

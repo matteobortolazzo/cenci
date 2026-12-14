@@ -896,7 +896,8 @@ func resolveAttendedFlag() (value, origin string, err error) {
 // list every agent exec session receives: the attach user, pane identity
 // (TMUX_PANE and, alongside it, the owning tmux socket CENCI_TMUX_SOCKET —
 // #1007, consumed by the reaper's (socket, pane) fallback matching, and the
-// socket the launch ID is looked up on), the
+// socket the launch ID is looked up on), a scoped display hint for a
+// direct Herdr terminal (never its socket path), the
 // CENCI_SANDBOX marker/agent name, the resolved CENCI_ATTENDED planning
 // posture (#1087 — see resolveAttendedFlag; forwarded at exec time, not
 // container-create time, so a mid-session host toggle takes effect on the
@@ -931,6 +932,9 @@ func assembleExecEnv(agent string, secrets secretEnvSet) []string {
 		"-e", "CENCI_SANDBOX_AGENT=" + agent,
 		"-e", attendedEnvName + "=" + attended,
 		"-e", attendedOriginEnvName + "=" + attendedOrigin}
+	if terminal, scope := herdr.TerminalHint(); terminal != "" {
+		execEnvArgs = append(execEnvArgs, "-e", herdr.TerminalEnv+"="+terminal, "-e", herdr.ScopeEnv+"="+scope)
+	}
 	if stopQuestionsForward(attended) {
 		execEnvArgs = append(execEnvArgs, "-e", run.StopQuestionsEnv+"="+run.StopQuestionsPaneValue)
 	}

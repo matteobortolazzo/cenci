@@ -164,7 +164,8 @@ func TestHerdrRemoteControlLaunchFromAnAppTerminalCarriesTheSpaceLabelAndConfirm
 		t.Fatalf("herdr-core run calls = %v, want one", runs)
 	}
 	argv := runs[0]
-	wantRun := []string{"--label", "cenci=42-refine", "--label", spaceLabel, "--name", "42-refine", "--", "/bin/sh", "-c"}
+	wantRun := []string{"--label", "cenci=42-refine", "--label", spaceLabel,
+		"--label", "cenci.repo=d782c874402305a00adcd10a58001c70", "--label", "cenci.agent=claude", "--name", "42-refine", "--", "/bin/sh", "-c"}
 	if at := slices.Index(argv, "--label"); at < 0 || len(argv) < at+len(wantRun) || !slices.Equal(argv[at:at+len(wantRun)], wantRun) {
 		t.Fatalf("argv = %q, want the labels and name %q", argv, wantRun)
 	}

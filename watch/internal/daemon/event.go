@@ -11,6 +11,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/modelswitch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/procancestry"
@@ -97,6 +98,16 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 	// read before sanitizing, since an untrusted socket falls back to the
 	// default server and its pid is then compared against that server's.
 	sentSocket := event.TmuxSocket != ""
+	// Raw socket writers can bypass notify. Reject mixed identities before
+	// tmux sanitization can clear evidence that the sender claimed a pane.
+	if (event.HerdrTerminal != "" || event.HerdrScope != "") &&
+		(sentSocket || event.TmuxPane != "" || event.TmuxServerPID != "" || event.AgentID != "" ||
+			!herdr.ValidTerminalHint(event.HerdrTerminal, event.HerdrScope)) {
+		if d.cfg.Verbose {
+			log.Print("event: ignoring invalid or conflicting herdr_terminal hint")
+		}
+		event.HerdrTerminal, event.HerdrScope = "", ""
+	}
 	var rejection string
 	event.TmuxSocket, rejection = d.sanitizeTmuxSocket(event.TmuxSocket)
 	malformedPID := event.TmuxServerPID != "" && !validServerPID(event.TmuxServerPID)
@@ -260,6 +271,11 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 	// the gaps between the subagent's tool calls. Suppressed/dropped events
 	// return above and never clear it either.
 	if event.AgentID == "" {
+		// Moving to a plain terminal clears the previous hint. Pane adoption
+		// and explicit binds clear it even if the pane later disappears.
+		if sess.TmuxPane == "" && !sess.Unproven {
+			sess.HerdrTerminal, sess.HerdrScope = event.HerdrTerminal, event.HerdrScope
+		}
 		sess.BackgroundHold = event.EventType == "Stop" && (event.BackgroundWork || event.BackgroundTasksActive)
 		sess.BackgroundTasksActive = sess.BackgroundHold && event.BackgroundTasksActive
 	}
@@ -282,6 +298,46 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 	obs := d.frontend.OnEvent(sess, event)
 	d.applyObservations(key, sess, obs)
 	d.broadcast()
+}
+
+// A retained terminal can outlive its foreground process. Drop only the
+// display hint for a replaced local root, leaving its hook session to the
+// usual SessionEnd or TTL. A stale copy with the same ID survives reconnect.
+func (d *Daemon) retireHerdrHints(scope string, next *watch.HerdrView) {
+	if d.herdrView == nil || d.herdrScope == "" || len(d.sessions) == 0 {
+		return
+	}
+	retired := make(map[string]watch.HerdrAgent)
+	for _, a := range localHerdrAgents(d.herdrView) {
+		if !a.Helper {
+			retired[a.Terminal] = a
+		}
+	}
+	if scope == d.herdrScope {
+		for _, a := range localHerdrAgents(next) {
+			if !a.Helper && retired[a.Terminal].ID == a.ID {
+				delete(retired, a.Terminal)
+			}
+		}
+	}
+	if len(retired) == 0 {
+		return
+	}
+	for _, sess := range d.sessions {
+		a, ok := retired[sess.HerdrTerminal]
+		if ok && sess.HerdrScope == d.herdrScope && herdr.MatchesAgent(sess.Agent, a.Agent) {
+			sess.HerdrTerminal, sess.HerdrScope = "", ""
+		}
+	}
+}
+
+func localHerdrAgents(view *watch.HerdrView) []watch.HerdrAgent {
+	for _, m := range view.Machines {
+		if m.Local {
+			return m.Agents
+		}
+	}
+	return nil
 }
 
 // paneAdoptable decides whether the event's pane may become the session's
@@ -350,6 +406,7 @@ func (d *Daemon) boundElsewhere(key, socket, pane string) bool {
 // and the claimed server pid and process-ancestry proof (a copy of its pids)
 // travel with the pane.
 func adoptEventPane(sess *frontend.SessionState, event ipc.HookEvent, requirePID bool) {
+	sess.HerdrTerminal, sess.HerdrScope = "", ""
 	sess.TmuxPane = event.TmuxPane
 	sess.TmuxSocket = event.TmuxSocket
 	sess.RequireServerPID = requirePID

@@ -1,0 +1,205 @@
+package ipc
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
+)
+
+func liveBroadcast(t *testing.T, initial StateSnapshot) (*Server, func() *watch.Client) {
+	t.Helper()
+	path := tempSocket(t)
+	srv, err := NewServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go srv.Accept(t.Context())
+	srv.Broadcast(initial)
+	return srv, func() *watch.Client {
+		t.Helper()
+		c, err := watch.Dial(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		timer := time.AfterFunc(5*time.Second, func() { _ = c.Close() })
+		t.Cleanup(func() {
+			timer.Stop()
+			_ = c.Close()
+		})
+		return c
+	}
+}
+
+func fleet(size int) *watch.HerdrView {
+	view := &watch.HerdrView{Total: 2 * size, Attention: 2, RefreshedAt: time.Now().UTC().Format(time.RFC3339)}
+	for _, host := range []string{"east", "west"} {
+		m := watch.HerdrMachine{Name: host, State: "connected", Total: size, Attention: 1}
+		for i := 1; i <= size; i++ {
+			terminal := fmt.Sprintf("%s/t%d", host, i)
+			m.Agents = append(m.Agents, watch.HerdrAgent{
+				ID: fmt.Sprintf("%s%028d", host, i), Agent: "codex", Terminal: terminal,
+				Name: "开発", Status: "working",
+			})
+		}
+		m.Agents[0].Status = "blocked"
+		view.Machines = append(view.Machines, m)
+	}
+	return view
+}
+
+func TestServerExpiresSleepingHerdrCache(t *testing.T) {
+	// A subscriber can wake up before the Core reader or daemon loop.
+	// Preserve the legacy local fields and locator, but never a stale alert.
+	h := fleet(1)
+	h.RefreshedAt = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339)
+	s := StateSnapshot{Windows: []WindowState{{WindowName: "1-local"}}, Herdr: h}
+	srv, connect := liveBroadcast(t, s)
+	c := connect()
+	got, err := c.ReadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Windows, s.Windows) || got.Herdr == nil || !got.Herdr.Stale || got.Herdr.Total != 0 || got.Herdr.Attention != 0 || got.Herdr.RefreshedAt != h.RefreshedAt {
+		t.Fatalf("cached alert was not expired: %+v", got.Herdr)
+	}
+	m := got.Herdr.Machines[0]
+	if !m.Stale || m.Total != 0 || m.Attention != 0 || m.Agents[0].Terminal != "east/t1" || !m.Agents[0].Stale || m.Agents[0].Status != "unknown" {
+		t.Fatalf("expired machine: %+v", m)
+	}
+	s.Herdr = fleet(1)
+	srv.Broadcast(s)
+	fresh, err := c.ReadSnapshot()
+	if err != nil || fresh.Herdr.Stale || fresh.Herdr.Attention != 2 {
+		t.Fatalf("fresh alert did not recover: %+v %v", fresh, err)
+	}
+}
+
+func TestServerLargeHerdrSnapshot(t *testing.T) {
+	snap := StateSnapshot{
+		Windows: []WindowState{{TaskName: strings.Repeat("<a&b>\n", 500), Status: "running", HerdrTerminal: "t1"}},
+		Summary: StatusSummary{Total: 1, Running: 1},
+		Herdr:   fleet(2000),
+	}
+	before, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, connect := liveBroadcast(t, snap)
+	c := connect()
+	got, err := c.ReadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.Windows, snap.Windows) || got.Summary != snap.Summary {
+		t.Fatal("local sessions changed")
+	}
+	v := got.Herdr
+	if v == nil || !v.Truncated || v.Total != 4000 || v.Attention != 2 || len(v.Machines) != 2 {
+		t.Fatal("expected a truncated view with complete counts on both machines")
+	}
+	for i, m := range v.Machines {
+		want := snap.Herdr.Machines[i]
+		n := len(m.Agents)
+		if m.Total != 2000 || m.Attention != 1 || n < 100 || n >= m.Total || !reflect.DeepEqual(m.Agents, want.Agents[:n]) {
+			t.Errorf("%s lost counts or leading agents, retained %d of %d", m.Name, n, m.Total)
+		}
+	}
+	after, err := json.Marshal(snap)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("broadcast mutated the source snapshot")
+	}
+
+	// The same subscriber can recover on the next, smaller snapshot.
+	snap.Herdr = fleet(1)
+	srv.Broadcast(snap)
+	if next, err := c.ReadSnapshot(); err != nil || !reflect.DeepEqual(next, &snap) {
+		t.Fatalf("small update missing or changed: %v", err)
+	}
+}
+
+func TestServerHerdrExactFit(t *testing.T) {
+	for _, headersOnly := range []bool{false, true} {
+		want := StateSnapshot{Windows: []WindowState{{Status: "running"}}, Herdr: fleet(1)}
+		if headersOnly {
+			want.Herdr.Truncated = true
+			want.Herdr.Machines = want.Herdr.Machines[:1]
+			want.Herdr.Machines[0].Agents = []watch.HerdrAgent{}
+		}
+		base, err := json.Marshal(want)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.Windows[0].TaskName = strings.Repeat("x", 65535-len(base))
+		_, connect := liveBroadcast(t, StateSnapshot{Windows: want.Windows, Herdr: fleet(1)})
+		if got, err := connect().ReadSnapshot(); err != nil || !reflect.DeepEqual(got, &want) {
+			t.Errorf("lost data that fit exactly, headers only = %t: %v", headersOnly, err)
+		}
+	}
+}
+
+func TestServerPreservesFullLocalLine(t *testing.T) {
+	// Fill the 64 KiB scanner exactly, including the newline. Neither the
+	// optional view nor even a single new local hint fits.
+	legacy := StateSnapshot{Windows: []WindowState{{Status: "running"}}}
+	base, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Windows[0].TaskName = strings.Repeat("a", 65535-len(base))
+	snap := legacy
+	snap.Windows = []WindowState{legacy.Windows[0]}
+	snap.Windows[0].HerdrTerminal = "t3"
+	snap.Herdr = fleet(1)
+	srv, connect := liveBroadcast(t, snap)
+	c := connect()
+	for i := range 2 {
+		if i == 1 {
+			snap.Herdr = nil
+			srv.Broadcast(snap)
+		}
+		if got, err := c.ReadSnapshot(); err != nil || !reflect.DeepEqual(got, &legacy) || snap.Windows[0].HerdrTerminal != "t3" {
+			t.Fatalf("legacy snapshot changed or unreadable on pass %d: %v", i, err)
+		}
+	}
+}
+
+func TestServerStalledReaderDoesNotBlockOthers(t *testing.T) {
+	srv, connect := liveBroadcast(t, StateSnapshot{Timestamp: "start"})
+	slow, fast := connect(), connect()
+	for _, c := range []*watch.Client{slow, fast} {
+		if got, err := c.ReadSnapshot(); err != nil || got.Timestamp != "start" {
+			t.Fatalf("missing initial state: %v", err)
+		}
+	}
+
+	// Fill the non-reader's socket while a second subscriber keeps reading.
+	// Fail before the safety timer could close the slow client for us.
+	timer := time.AfterFunc(4*time.Second, func() { _ = fast.Close() })
+	defer timer.Stop()
+	burst := StateSnapshot{Herdr: fleet(150)}
+	go func() {
+		for range 64 {
+			srv.Broadcast(burst)
+		}
+		srv.Broadcast(StateSnapshot{Timestamp: "latest"})
+	}()
+	for {
+		got, err := fast.ReadSnapshot()
+		if err != nil {
+			t.Fatalf("active reader stalled or disconnected: %v", err)
+		}
+		if got.Timestamp == "latest" {
+			break
+		}
+	}
+	if got, err := connect().ReadSnapshot(); err != nil || got.Timestamp != "latest" {
+		t.Fatalf("new reader did not get latest state: %v", err)
+	}
+}

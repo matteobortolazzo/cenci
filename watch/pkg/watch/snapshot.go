@@ -23,6 +23,10 @@ type StateSnapshot struct {
 	// Nil until a daemon populates it (#220), in which case the "dispatch" key
 	// is omitted entirely so pre-#219 NDJSON consumers are unaffected.
 	Dispatch *DispatchState `json:"dispatch,omitempty"`
+	// Herdr is a read-only view of the local Core and its connected machines.
+	// These observations never populate Windows, Summary or dispatch inputs.
+	// Older daemons and hosts without Herdr omit the field.
+	Herdr *HerdrView `json:"herdr,omitempty"`
 }
 
 // AttentionUpdate is the reconciler's per-tick push onto the daemon's
@@ -52,6 +56,9 @@ type WindowState struct {
 	// operations use it throughout shutdown; session indexes can be reused.
 	// Empty for paneless sessions and synthetic attention entries.
 	PaneID string `json:"pane_id,omitempty"`
+	// HerdrTerminal is a local, paneless hook's optional display hint. It
+	// cannot establish ownership, select a machine or authorize an action.
+	HerdrTerminal string `json:"herdr_terminal,omitempty"`
 	// Socket is the tmux server socket the window lives on. Empty means the
 	// default server, which is also what a snapshot from an older daemon (one
 	// that predates this field) means.

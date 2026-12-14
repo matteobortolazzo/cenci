@@ -20,7 +20,9 @@ PluginComponent {
     property bool hasOutput: false
 
     readonly property var tooltipLines: tooltipText.length > 0 ? tooltipText.split("\n").filter(function (l) { return l.length > 0 }) : []
-    readonly property int sessionCount: tooltipLines.length
+    // Herdr can add helper rows and stale notices. Older snapshots omit the count.
+    property int reportedSessionCount: -1
+    readonly property int sessionCount: reportedSessionCount >= 0 ? reportedSessionCount : tooltipLines.length
 
     onHasOutputChanged: setVisibilityOverride(hasOutput)
     Component.onCompleted: setVisibilityOverride(false)
@@ -84,6 +86,7 @@ PluginComponent {
                     const j = JSON.parse(out)
                     root.statusText = j.text || ""
                     root.tooltipText = j.tooltip || ""
+                    root.reportedSessionCount = Number.isInteger(j.session_count) && j.session_count >= 0 ? j.session_count : -1
                     root.cssClass = j["class"] || "none"
                     root.cssAlt = j["alt"] || "none"
                     root.hasOutput = root.cssAlt !== "none"
@@ -216,7 +219,7 @@ PluginComponent {
 
                 StyledText {
                     width: parent.width
-                    visible: root.sessionCount === 0
+                    visible: root.sessionCount === 0 && root.tooltipLines.length === 0
                     text: "No active sessions."
                     font.pixelSize: Theme.fontSizeSmall
                     color: Theme.surfaceVariantText

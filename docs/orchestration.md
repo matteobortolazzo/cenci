@@ -274,6 +274,16 @@ name. The prefix boundary (`23-`) keeps card `#23` from matching `230-refine`. T
 backward-compatible with the older `<number>-<slug>` names, so it never needs to know
 which skill is running.
 
+**Herdr observations are display-only.** The Watch socket lists Core agents
+under `herdr.machines` with local or machine-qualified terminal addresses.
+Numbered Herdr launches also carry a display label for the agent and, when a
+single GitHub origin is known, `cenci.repo`. That key is the first 16 bytes of
+SHA-256 of lowercase `owner/repo`, encoded as 32 lowercase hex characters.
+It lets board clients match `repo_key` and the numbered workflow together,
+so `42-implement` in a different repository stays off the card. The key is
+omitted from widget JSON. Neither labels nor observed status establish local
+ownership. Only the local registry supplies workflow and cleanup targets.
+
 ## The board config
 
 `/cenci:configure` generates the whole per-repo `.lazyboards.yml`, including its

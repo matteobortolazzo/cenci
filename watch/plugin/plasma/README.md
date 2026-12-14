@@ -2,16 +2,14 @@
 
 > A [cenci-watch](../../README.md) status surface for KDE Plasma.
 
-Live counts of Claude Code and Codex agent sessions in the KDE Plasma panel
-(Kubuntu's default desktop). Polls `cenci widget-json` and renders the snapshot —
-a read-only frontend over the same Waybar JSON contract as the waybar, noctalia,
-dms, and macOS widgets. No daemon or Go changes.
+The KDE Plasma panel shows local Claude Code and Codex sessions alongside
+Herdr terminals on this computer and connected machines. This read-only
+widget polls `cenci widget-json`.
 
 ## Requirements
 
 - **KDE Plasma 6** (Qt 6). Plasma 5 is not supported.
-- [cenci](https://github.com/matteobortolazzo/cenci/tree/main/watch)
-  daemon running on your tmux server.
+- A running [cenci](https://github.com/matteobortolazzo/cenci/tree/main/watch) daemon.
 - The `cenci` binary reachable by the widget — either on the Plasma session
   `PATH`, or set its absolute path in the widget's settings.
 
@@ -74,12 +72,10 @@ change takes effect immediately.
 ## Behavior
 
 - Polls every `pollIntervalMs` (default 2000 ms).
-- Hides from the panel when cenci reports `alt: "none"` (no sessions and
-  the fleet dispatch loop is disabled/absent) or the daemon is down (non-zero
-  exit).
+- Hides from the panel when cenci reports `alt: "none"` or the daemon is down.
 - Compact panel view shows a status icon + the count string (`▶ 2  ! 1`). The
   icon color reflects the highest-priority status:
-  `failed`/`need-input` (negative) > `escalated` (neutral) >
+  `failed` (negative) > `escalated` (neutral) > `need-input` (negative) >
   `running` (highlight) > `done` (positive) > `stopped` (neutral) >
   `idle` (disabled).
 - When the daemon's fleet dispatch loop is enabled, a compact `⟳` glyph appears
@@ -88,6 +84,11 @@ change takes effect immediately.
   `alt: "none"` hides it.
 - Click to expand a list of each session (`session:index - name`) with a
   per-session status icon and badge, colored independently.
+- With Herdr enabled, look for a local terminal like `t3` or a remote one
+  like `box/t3`. The header counts each fresh terminal once, alongside local
+  sessions that Watch could not match to a Herdr terminal. Helpers and stale
+  rows remain visible without increasing the count. A `?` flags stale or
+  truncated data.
 - The expanded view also shows a **Budget headroom** section (hidden when the
   status JSON carries no `headroom` data) with one `<agent> <pct>%` row per
   agent. Row color reflects the remaining budget: >25% positive (normal),
@@ -108,12 +109,14 @@ change takes effect immediately.
 
 - **Widget never appears / stays hidden**: run `cenci widget-json` in a terminal.
   If it prints JSON, set the absolute binary path in the widget settings (the
-  Plasma session PATH may not include it). If it prints nothing, no sessions are
-  live — start a Claude Code / Codex tmux pane.
+  Plasma session PATH may not include it). If it prints nothing, check that
+  the daemon is running. For `"alt": "none"`, start a local agent or check the
+  Herdr connection.
 - **Errors**: run `plasmashell --replace` from a terminal and watch its output,
   or check `journalctl --user -f`.
 
 ## Test
 
-`./test.sh` — a drift check that fails if `cenci widget-json` gains a status
-class that `main.qml` doesn't map. It does not launch Plasma.
+Run `./test.sh` to check status mappings, headroom and visibility. When
+Node.js is available, it also exercises the QML JavaScript for Herdr counts,
+status badges and older snapshots without launching Plasma.

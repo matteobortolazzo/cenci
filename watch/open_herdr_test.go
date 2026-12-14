@@ -1,6 +1,8 @@
 package main_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -11,7 +13,7 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 	dir := t.TempDir()
 	log := writeScriptedRuntimes(t, dir)
 	env, _, socketDir := openTestEnv(t, dir, writeAssetFixture(t))
-	env = append(env, "TMUX=", "TMUX_PANE=", "HC_TERMINAL_ID=t7", "HC_TERMINAL_SOCKET=/private/core.sock")
+	env = append(env, "TMUX=", "TMUX_PANE=", "TERM_PROGRAM=ghostty", "HC_TERMINAL_ID=t7", "HC_TERMINAL_SOCKET=/private/core.sock")
 	cwd := t.TempDir()
 	open := func(args ...string) string {
 		t.Helper()
@@ -37,9 +39,14 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 	open()
 
 	identity := regexp.MustCompile(` -e CENCI_LAUNCH_ID=([0-9a-f]{32}) `)
+	hash := sha256.Sum256([]byte("/private/core.sock"))
+	scope := hex.EncodeToString(hash[:16])
 	ids := map[string]bool{}
 	for _, line := range callLogLines(t, log) {
 		if !strings.HasPrefix(line, "exec -it ") {
+			if strings.Contains(line, "CENCI_HERDR_") {
+				t.Fatalf("Herdr hint outside the agent attach: %s", line)
+			}
 			if strings.Contains(line, " -e CENCI_LAUNCH_ID=") {
 				t.Fatalf("launch ID outside the agent attach: %s", line)
 			}
@@ -57,11 +64,40 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 		if strings.Contains(line, "HC_TERMINAL_") || strings.Contains(line, "/private/core.sock") {
 			t.Fatalf("Herdr control environment crossed the sandbox boundary: %s", line)
 		}
+		if !strings.Contains(line, " -e CENCI_HERDR_TERMINAL=t7 ") || !strings.Contains(line, " -e CENCI_HERDR_SCOPE="+scope+" ") {
+			t.Errorf("missing scoped display hint: %s", line)
+		}
 	}
 	if len(ids) != 2 {
 		t.Errorf("got %d distinct launch IDs for two attaches", len(ids))
 	}
 	if calls := callLogLines(t, fakeTmuxLogPath(dir)); len(calls) != 0 {
 		t.Errorf("tmux calls from Herdr: %v", calls)
+	}
+}
+
+func TestOpenHerdrHintExcluded(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  []string
+	}{
+		{"nested tmux", []string{"TERM_PROGRAM=tmux", "HC_TERMINAL_ID=t1"}},
+		{"remote", []string{"TERM_PROGRAM=ghostty", "HC_TERMINAL_ID=box/t3"}},
+		{"oversize", []string{"TERM_PROGRAM=ghostty", "HC_TERMINAL_ID=t12345678901234"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := writeScriptedRuntimes(t, dir)
+			env, _, _ := openTestEnv(t, dir, writeAssetFixture(t))
+			env = append(env, "HC_TERMINAL_SOCKET=/private/core.sock", "CENCI_HERDR_TERMINAL=t9")
+			cmd := exec.Command(binaryPath, "open", "ch")
+			cmd.Env, cmd.Dir = append(env, tc.env...), t.TempDir()
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("open: %v\n%s", err, out)
+			}
+			if line := attachLine(t, callLogLines(t, log)); strings.Contains(line, "CENCI_HERDR_") || strings.Contains(line, "/private/core.sock") {
+				t.Fatalf("unexpected hint or path: %s", line)
+			}
+		})
 	}
 }

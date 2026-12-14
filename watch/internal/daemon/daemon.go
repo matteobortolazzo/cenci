@@ -12,6 +12,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/reap"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
@@ -40,6 +41,12 @@ type windowProcKiller interface {
 // Daemon manages the event-driven loop and per-session core state. All tmux
 // interaction lives behind the injected frontend.
 type Daemon struct {
+	// Fingerprint of the currently observed Core endpoint. Only matching
+	// local hook hints can be shown alongside its terminal addresses.
+	herdrScope  string
+	herdrEvents <-chan herdr.Observation
+	herdrView   *watch.HerdrView
+
 	cfg                config.Config
 	frontend           frontend.Frontend
 	sessions           map[string]*frontend.SessionState // key: session ID (fallback "pane:<id>")
@@ -387,6 +394,7 @@ func Run(ctx context.Context, cfg config.Config, fe frontend.Frontend, attention
 			return err
 		}
 		d.ipc = srv
+		d.herdrEvents = herdr.Observe(ctx)
 		go srv.Accept(ctx)
 		defer func() { _ = srv.Close() }()
 		if cfg.Verbose {
@@ -474,6 +482,15 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 			return nil
 		case event := <-d.events:
 			d.handleEvent(event)
+		case observation, open := <-d.herdrEvents:
+			if !open {
+				d.herdrEvents = nil
+				continue
+			}
+			scope, view := herdr.TerminalScope(observation.Endpoint), projectHerdr(observation)
+			d.retireHerdrHints(scope, view)
+			d.herdrScope, d.herdrView = scope, view
+			d.broadcast()
 		case pc := <-d.pendingCloses:
 			d.registerPendingClose(pc)
 		case m := <-d.nativeMeasurements:
