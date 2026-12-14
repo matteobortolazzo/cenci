@@ -400,10 +400,29 @@ _cenci_lock_owner() {
 	fi
 }
 
-# _cenci_link_lock takes the per-user link lock <S>/cenci/link.lock (a mkdir
-# lock; S is the hook-health state root: $XDG_STATE_HOME when absolute, else
-# $HOME/.local/state) and sets _lk_dir to it. Its owner file holds
-# "<pid> <epoch>". Waits about 5 s, polling every 0.1 s. A lock is stale when
+# uutils 0.10.0 can report success to concurrent mkdir callers (#1878).
+# Claim the record with noclobber in a subshell so $$ still names the
+# bootstrap and the option stays local. Return 0 for ownership, 1 for
+# contention and 2 for an I/O failure.
+_cenci_claim_link_owner() (
+	set -C
+	if { printf '%s %s\n' "$$" "$_lk_now" || return 2; } >"$_lk_dir/owner"; then
+		return 0
+	fi
+
+	# Only a failed open reaches here. A peer may have already released
+	# the directory by the time our successful mkdir returns.
+	if [ -f "$_lk_dir/owner" ] || [ ! -d "$_lk_dir" ]; then
+		return 1
+	fi
+	return 2
+)
+
+# _cenci_link_lock takes the per-user link lock <S>/cenci/link.lock and sets
+# _lk_dir to it. S is the hook-health state root ($XDG_STATE_HOME when
+# absolute, else $HOME/.local/state). Only the bootstrap that exclusively
+# creates the "<pid> <epoch>" owner file may relink.
+# Waits about 5 s, polling every 0.1 s. A lock is stale when
 # its owner pid is dead, its record is over 30 s old or more than 5 s in the
 # future. A peer's live lock has no owner record between its mkdir and its
 # owner write, so a lock with no valid owner record is stale only on the final
@@ -451,11 +470,15 @@ _cenci_link_lock() {
 		esac
 		[ -n "$_lk_end" ] || _lk_end=$((_lk_now + 5))
 		if mkdir "$_lk_dir" 2>/dev/null; then
-			if printf '%s %s\n' "$$" "$_lk_now" >"$_lk_dir/owner" 2>/dev/null; then
-				return 0
-			fi
-			rmdir "$_lk_dir" 2>/dev/null || true
-			return 1
+			_cenci_claim_link_owner 2>/dev/null
+			case $? in
+			0) return 0 ;;
+			1) ;; # A peer won. Join the normal wait below.
+			*)
+				rmdir "$_lk_dir" 2>/dev/null || true
+				return 1
+				;;
+			esac
 		fi
 		_lk_last=0
 		[ "$_lk_now" -lt "$_lk_end" ] || _lk_last=1
