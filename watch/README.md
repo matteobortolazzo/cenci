@@ -645,7 +645,7 @@ cenci run implement 42 --remote-control --dry-run
   `active` or `starting`. A second implement launch for the ticket reports
   `active:` or `starting:` with its `reopen:` line and starts nothing (see
   [Reopening an existing run](#reopening-an-existing-run)). The state directory
-  stays `refine-runs/` and the record schema is 2 for both workflows.
+  stays `refine-runs/` and the record schema is 3 for both workflows.
 - **Dispatch and babysit.** A dispatch-launched implement session never gets
   Remote Control or `CENCI_ATTENDED=1`, whatever `remoteControl.implement` says,
   and babysit never launches implement. What an unattended run does with a stop
@@ -671,17 +671,49 @@ run: it does not start a second one. This section describes both; the examples s
 a refine run, and an implement run differs only in the names given below. Before it
 spawns anything the command reserves the run in a record under
 `$XDG_STATE_HOME/cenci/refine-runs/` (default `~/.local/state/cenci/refine-runs/`),
-one file per repository, issue and workflow (the directory name and record schema 2
+one file per repository, number and workflow (the directory name and record schema 3
 are the same for both workflows), so two callers on one host never both launch. A
 refine run and an implement run for the same issue use different record files, so
-neither blocks nor reports the other. It reports one of four states:
+neither blocks nor reports the other. The store's closed workflow set is five
+(`refine`, `implement`, `ci-repair`, `merge-repair` and `babysit-review`; the last
+three are keyed by a pull request number, and `cenci run` launches only the first
+two), so the same number used as an issue and as a pull request, or in two
+repositories, never shares a record file. It reports one of four states:
 
 | `state` | Meaning | Launched anything? | Exit |
 |---|---|---|---|
 | `launched` | This call started a new run | yes | `0` |
-| `active` | A run is already working on the issue: a process carries the recorded launch ID and the recorded tmux pane or Herdr terminal is the one that carries it | no | `0` |
+| `active` | A run is already working on the issue. On tmux: a process carries the recorded launch ID and the recorded tmux pane is the one that carries it. On Herdr: the run is verified, so Herdr Core's own record of the terminal (its address, name, creation time and process id, and a live state) still matches what was recorded when the launch was confirmed, that terminal process still has its recorded start time and still runs under the same Core instance (the instance is derived from the terminal process's parent), and a process carries the launch ID. Terminal labels, titles and status are never read as evidence | no | `0` |
 | `starting` | A run was reserved or launched but is not provably working yet (for example the launching command is still running, or the agent has not registered) | no | `0` |
-| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, the record file is unreadable, the record changed while it was being checked, a launch generation could not be created, or the reservation was no longer held when the launch was confirmed, for example because another launch replaced it) | not proven: a terminal may or may not exist, and the record is kept | `1` |
+| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, the record file is unreadable, the record changed while it was being checked, a launch generation could not be created, or the reservation was no longer held when the launch was confirmed, for example because another launch replaced it). On Herdr it is also `unknown` whenever the evidence behind `active` is missing or does not all match (see **Herdr evidence** below) | not proven: a terminal may or may not exist, and the record is kept | `1` |
+
+**Herdr evidence.** When a Herdr launch is confirmed, cenci makes one `herdr-core get`
+of the new terminal and reads the terminal process (the Core-owned `pid` of the
+reply) on the host: its start time (on Linux the process start ticks together with
+the kernel boot id, so a reboot never matches; on macOS the process start time from a
+bounded `ps`) and a Core instance, the terminal process's parent pid with that
+parent's start time (Herdr Core's reply has no instance id of its own; if the
+terminal is not a direct child of the Core server this proves only that the parent it
+runs under is unchanged; a terminal reparented to a per-user subreaper such as
+`systemd --user` makes the derived instance prove little about Core, while the
+address, creation time and process id still verify). These are stored in the record, which a caller cannot
+supply. Every later call makes one `herdr-core get` and one host read and reports
+`active` only when everything matches. If any of those reads fails when the launch is
+confirmed, the run is still recorded but with no evidence, and cenci never reports it
+`active` afterwards: a repeat call reports `unknown` (exit `1`) instead, and it is
+`finished` only when its sandbox container proves nothing of the launch remains. A
+record is judged `finished` (deleted) on Herdr only when the terminal is proven gone
+(Core reports no such terminal, or the recorded address now names a terminal with
+another name or creation time, which is read from Core's reply alone and so holds
+even when the recorded terminal process is gone) and no process carries the launch ID: for a sandboxed launch the container probe finds
+none, and for a launch with no container (a host launch) the recorded terminal
+process is itself gone, for example after a host restart changed the boot. A reading
+that cannot be completed never proves an exit, and a host launch whose evidence is
+empty can never prove one: it stays `unknown` until you close its terminal and remove
+its record as described under **Recovering an unreadable record file**. A recycled
+process id alone never revokes or confirms anything. On macOS the launch ID cannot be
+read from a host process, so a host launch there is never `active`; sandboxed
+launches verify through their container.
 
 `previous` is `finished` when this call found an earlier run of the same issue
 that had provably ended (see **Retry after a run ended** below) and `none`
@@ -811,23 +843,28 @@ already gone, so running the command again launches normally.
 regular file owned by you with no group or other write permission, and decodes
 it strictly. Anything else (corrupt, an unknown schema, foreign-owned or
 writable by others) makes the result `unknown` with that reason, and cenci never
-rewrites or deletes such a file itself. Every new reservation is written as schema 2,
-which adds a host-private launch generation that only the record holds (it is never
-printed and never exported to the agent, unlike the launch ID); a schema 1 record from
-an earlier cenci is still read and classified, deleted only when its run provably
-ended, and never confirmed, released or rewritten. An older cenci reads a schema 2
-record as `unknown`: recover it as described here. The generation protects the record
-from sandboxed agents and other launch holders; a process running as the same user
-outside the sandbox can still read `refine-runs/*.json`, so it is not a defence
-against that user. The record file is named by the run, not
-readable by eye: `<sha256-hex>.json`, where the hash covers the lowercased
-`owner/name`, the issue number and the workflow word (`refine` or `implement`),
-each followed by a NUL separator except the last. Compute the name (the command
-lowercases the repository for you, so `Acme/Widgets` and `acme/widgets` give the
-same name), then delete that one file only after you have confirmed the run is
-gone (no `<number>-refine` or `<number>-implement` tmux window or Herdr terminal,
-and no sandbox process for it). The example is for a refine run; use `implement`
-in place of `refine` for an implement run:
+rewrites or deletes such a file itself. Every new reservation is written as schema 3,
+which keys the run by repository, number and workflow, records the subject (`issue` or
+`pr`, derived from the workflow), and holds the Herdr evidence described under **Herdr
+evidence** next to the host-private launch generation that only the record holds (the
+generation is never printed and never exported to the agent, unlike the launch ID); a
+schema 1 or schema 2 record from an earlier cenci is still read and classified by its
+own rules, deleted only when its run provably ended, and never confirmed, released or
+rewritten. An older cenci reads a schema 3 record as `unknown`: recover it as described
+here. The generation and the evidence protect the record from sandboxed agents and other
+launch holders; a process running as the same user outside the sandbox can still read
+`refine-runs/*.json`, so it is not a defence against that user. The record file is named
+by the run, not readable by eye: `<sha256-hex>.json`, where the hash covers the
+lowercased `owner/name`, the issue or pull request number and the workflow word
+(`refine`, `implement`, `ci-repair`, `merge-repair` or `babysit-review`), each followed
+by a NUL separator except the last. Compute the name (the command lowercases the
+repository for you, so `Acme/Widgets` and `acme/widgets` give the same name), then
+delete that one file only after you have confirmed the run is gone (no
+`<number>-refine` or `<number>-implement` tmux window or Herdr terminal, and no
+sandbox process for it; a Herdr terminal of a schema 3 record may also carry the
+repo-scoped name `<number>-<workflow>-<8 hex digits>`, the first 8 hex digits of the
+SHA-256 of the lowercased repository). The example is for a refine run; use
+`implement` in place of `refine` for an implement run:
 
 ```bash
 printf '%s\0%s\0%s' "$(printf '%s' Acme/Widgets | tr '[:upper:]' '[:lower:]')" 42 refine | sha256sum

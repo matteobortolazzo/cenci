@@ -59,8 +59,11 @@ type rcWorld struct {
 	outcome  ticketstate.OutcomeResult
 	ctrl     *mockCtrl
 
-	live           bool
-	paneOnly       bool
+	live     bool
+	paneOnly bool
+	// terminalName is the name Core reports for the Herdr terminal, set to the
+	// run's own <ticket>-<workflow> by run.
+	terminalName   string
 	issued         []string
 	placementCalls int
 	outcomeCalls   int
@@ -152,9 +155,49 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 			}
 			return herdr.Absent
 		},
+		// The schema 3 Herdr evidence: one Core get returns the Core-owned identity of
+		// a live terminal while the world is live (or only has its pane), and Absent
+		// otherwise; the host process reads as one fixed, live process. They are the
+		// same readings at Confirm and at every later check, so a Herdr run is
+		// confirmed with evidence and a repeat call verifies it with no real Core.
+		Terminal: func(_ context.Context, address string) (herdr.Terminal, herdr.Result) {
+			// Confirm reads Core right after the launch, while the record is still the
+			// reservation: the terminal Core just created is live whatever the world
+			// says about a later check.
+			if !w.live && !w.paneOnly && !w.hasReservation() {
+				return herdr.Terminal{}, herdr.Absent
+			}
+			return herdr.Terminal{Address: address, Name: w.terminalName, CreatedMs: rcCreatedMs, Pid: rcTerminalPid, State: "live"}, herdr.Present
+		},
+		HostProcess: func(int) refinerun.HostState {
+			return refinerun.HostState{Start: rcTerminalStart, Instance: rcCoreInstance}
+		},
 	}})
 	return w
 }
+
+// hasReservation reports whether a record of the store is still a reservation, the
+// state a Herdr launch's Confirm reads Core in.
+func (w *rcWorld) hasReservation() bool {
+	entries, err := os.ReadDir(w.storeDir)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		if data, err := os.ReadFile(filepath.Join(w.storeDir, e.Name())); err == nil && bytes.Contains(data, []byte(`"status":"reserved"`)) {
+			return true
+		}
+	}
+	return false
+}
+
+// The fixed evidence of the world's one terminal and its host process.
+const (
+	rcCreatedMs     = 1700000000000
+	rcTerminalPid   = 4321
+	rcTerminalStart = "5000@0123abcd-0123-4abc-8def-0123456789ab"
+	rcCoreInstance  = "300:4000@0123abcd-0123-4abc-8def-0123456789ab"
+)
 
 // current is the launch ID the most recent launch was given.
 func (w *rcWorld) current() string {
@@ -200,6 +243,8 @@ func (w *rcWorld) run(set func(*Opts)) (RemoteResult, error) {
 	if set != nil {
 		set(&opts)
 	}
+	// The Herdr terminal Core would report is named like the run's own terminal.
+	w.terminalName = opts.Ticket + "-" + opts.Workflow
 	return RunResult(opts, w.ctrl)
 }
 

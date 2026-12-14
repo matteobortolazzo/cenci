@@ -26,8 +26,22 @@ type Seams struct {
 	// RunningContainers lists a runtime's running containers
 	// (sandbox.RunningContainerNames).
 	RunningContainers func(ctx context.Context, runtime string) ([]string, error)
-	// Herdr probes a Herdr Core address or terminal name (herdr.Probe).
+	// Herdr probes a Herdr Core address or terminal name (herdr.Probe). Only
+	// legacy (schema 1 and 2) records and the name probe of a dead reserver use
+	// it; a schema 3 run is read through Terminal.
 	Herdr func(ctx context.Context, target string) herdr.Result
+	// Terminal makes one Core get of a terminal address and returns its Core-owned
+	// identity (herdr.Inspect). It is the only Core read of a schema 3 Herdr
+	// classification, and of Confirm's evidence.
+	Terminal func(ctx context.Context, target string) (herdr.Terminal, herdr.Result)
+	// HostProcess reads one host process: its start identity and the Core instance
+	// derived from its parent. The defaults are the Linux and Darwin readers.
+	HostProcess func(pid int) HostState
+	// LaunchEnv reports whether the host process pid, with start identity start,
+	// carries the launch ID in its environment (carries), or is gone (gone). Both
+	// false means unproven: an unreadable, capped or Darwin environment, or no
+	// evidence. Only gone may prove an exit.
+	LaunchEnv func(pid int, start, launchID string) (carries, gone bool)
 	// Process returns a pid's start time and liveness (capacity.ProbeProcess).
 	Process func(pid int) (start string, alive bool)
 	// Now is the clock for the recorded times.
@@ -53,6 +67,15 @@ func (s Seams) withDefaults() Seams {
 	if s.Herdr == nil {
 		s.Herdr = herdr.Probe
 	}
+	if s.Terminal == nil {
+		s.Terminal = herdr.Inspect
+	}
+	if s.HostProcess == nil {
+		s.HostProcess = readHostState
+	}
+	if s.LaunchEnv == nil {
+		s.LaunchEnv = readLaunchEnv
+	}
 	if s.Process == nil {
 		s.Process = capacity.ProbeProcess
 	}
@@ -63,6 +86,43 @@ func (s Seams) withDefaults() Seams {
 		s.NewGeneration = sandbox.NewLaunchID
 	}
 	return s
+}
+
+// HostState is one reading of a host process.
+type HostState struct {
+	// Start is the process's start identity (`<ticks>@<boot id>` on Linux, a UTC
+	// RFC 3339 time on Darwin); empty when it could not be read.
+	Start string
+	// Instance is the Core instance derived from the process's parent
+	// (`<ppid>:<ppid start>`); empty when there is no evidence.
+	Instance string
+	// Gone is true only when the process is positively missing, a zombie or dead.
+	// An unreadable process is neither Gone nor has a Start.
+	Gone bool
+}
+
+// readHostState is the real HostProcess: it reads the process once, and the
+// parent for the instance. A read failure is the zero HostState, never Gone.
+func readHostState(pid int) HostState {
+	info, err := readProc(pid)
+	switch {
+	case errors.Is(err, errNoProcess), err == nil && deadState(info.state):
+		return HostState{Gone: true}
+	case err != nil:
+		return HostState{}
+	}
+	return HostState{Start: info.start, Instance: coreInstance(pid)}
+}
+
+// readLaunchEnv is the real LaunchEnv over launchEnvMatches.
+func readLaunchEnv(pid int, start, launchID string) (carries, gone bool) {
+	switch launchEnvMatches(pid, start, launchID) {
+	case proofYes:
+		return true, false
+	case proofNo:
+		return false, true
+	}
+	return false, false
 }
 
 // reasonChanged is the Unknown reason when the record changed between the
@@ -94,21 +154,21 @@ func (s *Store) snapshot(name string, k Key, onEmpty func() error) (Record, bool
 func (s *Store) apply(name string, k Key, snap Record, state State, reason string, replace *Record) (Result, error) {
 	public := snap
 	public.Generation = ""
-	res := Result{State: state, Reason: reason, Record: public}
+	res := result(state, reason, public)
 	err := s.store.WithLock(func() error {
 		cur, ok, err := s.read(name, k)
 		if err != nil {
 			return err
 		}
 		if !ok || !sameRun(cur, snap) {
-			res = Result{State: Unknown, Reason: reasonChanged}
+			res = result(Unknown, reasonChanged, Record{})
 			return nil
 		}
 		if state != Exited {
 			return nil
 		}
 		if err := s.remove(name); err != nil {
-			res = Result{State: Unknown, Reason: "the run exited but its record could not be removed", Record: public}
+			res = result(Unknown, "the run exited but its record could not be removed", public)
 			return nil
 		}
 		if replace == nil {
@@ -117,7 +177,7 @@ func (s *Store) apply(name string, k Key, snap Record, state State, reason strin
 		if err := s.write(name, *replace); err != nil {
 			return err
 		}
-		res = Result{State: Fresh, Record: *replace}
+		res = result(Fresh, "", *replace)
 		return nil
 	})
 	if err != nil {
@@ -155,6 +215,9 @@ func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
 	if rec.Status == StatusReserved {
 		return s.classifyReserved(ctx, rec)
 	}
+	if rec.Backend == BackendHerdr && rec.Schema == schemaVersion {
+		return s.classifyVerified(ctx, rec)
+	}
 	procs := s.launchAlive(ctx, rec)
 	if rec.Backend == BackendHerdr {
 		return classifyHerdr(s.seams.Herdr(ctx, rec.Address), procs)
@@ -162,11 +225,107 @@ func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
 	return s.classifyTmux(rec, procs)
 }
 
+// Reasons of the verified Herdr classifier. Each is fixed: no probed or recorded
+// value reaches one.
+const (
+	reasonTerminalUnreadable = "the run's Herdr terminal cannot be read"
+	reasonNoEvidence         = "the run recorded no terminal evidence to verify, so it cannot be told from a kept shell"
+	reasonUnverified         = "the run's Herdr terminal does not match the evidence recorded for it"
+	reasonProcessChanged     = "the run's terminal process is no longer the recorded one"
+	reasonProcsUnreadable    = "the run's launch processes cannot be read"
+)
+
+// classifyVerified judges a schema 3 confirmed Herdr run with ONE Core get (the
+// Terminal seam) and the host and launch-process evidence recorded at Confirm.
+// A run is Active only when every piece matches (herdr.Match: address, name,
+// created_ms, pid, a live state and the same Core instance), the recorded
+// terminal process still has its recorded start, and a process carries the
+// launch ID. Exited needs the terminal proven gone or replaced (Absent, or an
+// address now naming another name or created_ms, judged from Core's fields
+// alone, so it holds even when the recorded terminal process is gone or
+// reparented and reads with no Core instance) and every process of the launch
+// proven gone: a container probe finding none, or for a host launch the recorded
+// terminal process gone. Every other outcome, and a run that recorded no
+// evidence unless its container proves it dead, is Unknown. The same name and
+// created_ms with an unreadable instance or a gone process is Unknown, never
+// Exited. A reused pid alone never revokes anything, and an unreadable process
+// never proves an exit.
+func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string) {
+	term, res := s.seams.Terminal(ctx, rec.Address)
+	if res == herdr.Unreachable {
+		return Unknown, reasonTerminalUnreadable
+	}
+	ev := rec.evidence()
+	var (
+		seen  herdr.Verification
+		host  HostState
+		other bool
+	)
+	if res == herdr.Present && !ev.empty() {
+		// Another incarnation of the address is decided from Core's own name and
+		// created_ms alone (the meaning of herdr.VerifyOther), never from the host
+		// read: a gone or reparented terminal process reads with no Core instance,
+		// and the address must still prove to be someone else's.
+		other = term.Name != rec.Name || term.CreatedMs != ev.createdMs
+		if !other {
+			host = s.seams.HostProcess(ev.pid)
+			ident := herdr.Identity{Address: rec.Address, Name: rec.Name, CreatedMs: ev.createdMs, Pid: ev.pid, Instance: ev.instance}
+			seen = herdr.Match(ident, term, host.Instance)
+		}
+	}
+	switch {
+	case res == herdr.Absent || other:
+		switch s.launchProcs(ctx, rec) {
+		case no:
+			return Exited, "the run's Herdr terminal is gone or replaced and no process carries its launch ID"
+		case yes:
+			return Unknown, "a process carries the run's launch ID but its Herdr terminal is gone or replaced"
+		}
+		return Unknown, "the run's Herdr terminal is gone or replaced but its launch processes cannot be proven gone"
+	case res == herdr.Present && ev.empty():
+		return Unknown, reasonNoEvidence
+	case seen != herdr.VerifyVerified:
+		return Unknown, reasonUnverified
+	case host.Gone || host.Start != ev.start:
+		return Unknown, reasonProcessChanged
+	}
+	switch s.launchProcs(ctx, rec) {
+	case yes:
+		return Active, "the run's Herdr terminal, its host process and a process carrying the launch ID match the recorded evidence"
+	case no:
+		return Unknown, "the run's Herdr terminal matches but no process carries its launch ID"
+	}
+	return Unknown, reasonProcsUnreadable
+}
+
+// launchProcs is the three-valued answer to "does a process of this launch
+// remain": the container probe for a sandboxed launch, or for a host launch the
+// environment of the recorded terminal process. Only no proves an exit. A host
+// launch with no recorded evidence has nothing to read, so it is unproven: it can
+// never prove an exit.
+func (s *Store) launchProcs(ctx context.Context, rec Record) verdict {
+	if rec.Container != "" {
+		return s.launchAlive(ctx, rec)
+	}
+	if rec.TerminalPid <= 0 {
+		return unproven
+	}
+	carries, gone := s.seams.LaunchEnv(rec.TerminalPid, rec.TerminalStart, rec.LaunchID)
+	switch {
+	case gone && !carries:
+		return no
+	case carries && !gone:
+		return yes
+	}
+	return unproven
+}
+
 // classifyReserved judges a run that recorded no pane or address yet (P18). A
 // live reserver is still launching. A dead one (pid gone, or its /proc start
 // time changed) may have spawned the window or terminal before it died, so it
-// is released only when nothing named <n>-<workflow> exists (the record's own
-// Name: <n>-refine or <n>-implement).
+// is released only when nothing named by the record's own Name exists: the bare
+// <n>-<workflow> (<n>-refine, <n>-implement) or, for a Herdr PR workflow, the
+// repo-scoped <n>-<workflow>-<8 hex>.
 func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string) {
 	if !capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
 		return Starting, "the reserving launcher is still running"

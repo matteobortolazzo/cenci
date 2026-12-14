@@ -101,16 +101,29 @@ printf '{"address":"t43","state":"live"}\n'
 	}
 }
 
+// herdrRunCalls are the `--json run` calls Herdr Core received, in order. The
+// `get` reads (the store's evidence at Confirm and at each repeat call) are not
+// launches and are not counted.
+func herdrRunCalls(w *refineWorld) [][]string {
+	var runs [][]string
+	for _, c := range w.backendCalls() {
+		if len(c) > 1 && c[0] == "--json" && c[1] == "run" {
+			runs = append(runs, c)
+		}
+	}
+	return runs
+}
+
 // requireOneHerdrRunCall asserts the world's Herdr Core saw exactly one `run --bg`
 // call that names the terminal (--name and --label) with one --cwd argument, passes
 // the wanted attended pin, an empty host profile and the 32-hex launch ID the
 // record keeps (carried by the printed address t1), and returns the argv the
-// launcher script execs.
+// launcher script execs. Only `run` calls count: the `get` reads are allowed.
 func requireOneHerdrRunCall(t *testing.T, w *refineWorld, repo, terminal, wantPin string) []string {
 	t.Helper()
-	calls := w.backendCalls()
+	calls := herdrRunCalls(w)
 	if len(calls) != 1 {
-		t.Fatalf("Herdr calls = %q, want exactly one run --bg", calls)
+		t.Fatalf("Herdr run calls = %q, want exactly one run --bg", calls)
 	}
 	args := calls[0]
 	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=" + terminal, "--name", terminal, "--"}
