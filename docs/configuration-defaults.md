@@ -23,13 +23,45 @@ These are fixed by #1750 and its children. No row below may contradict them.
 | `--yes` still needs `--mode` | Autonomy setup with `--yes` and no valid recorded mode is refused. `--yes` skips the apply prompt, never the mode choice. |
 | An unverifiable capability is never granted | A proposal that cannot verify a capability leaves it off and says so. |
 
-Until #1808 merges, `flow/skills/configure/phases/write-config.md` still says the build
-consumes `sandbox.enabled`. The first two facts are the rule, and #1808 aligns that text and
-adds the decision-table rows. This page lists the sandbox keys only.
-
 Any control that stages host credentials or adds container privileges is never `derived`
 without explicit consent. `sandbox.azure` stages host Azure login files into the sandbox, so
 it stays `advanced`.
+
+## Sandbox decision table
+
+Setup resolves the sandbox choices in `watch/internal/setupdefaults/sandbox.go` (#1808). The
+flag decides only whether setup proposes generating `.cenci/Dockerfile`. The image it reports
+follows the file, the same presence-only choice the launcher makes, and never the flag.
+
+| `sandbox.enabled` | `.cenci/Dockerfile` | Proposal | Image | Note |
+|---|---|---|---|---|
+| absent | missing | none | shared | No generation is proposed for an absent flag. Starter adoption belongs to #1773 |
+| absent | present | keep | repo | |
+| `false` | missing | none | shared | |
+| `false` | present | keep | repo | Reported: the flag disagrees with the file, the launcher uses the file and setup keeps it |
+| `true` | missing | generate | shared | The shared image is used until the generated file merges |
+| `true` | present | keep | repo | |
+
+- A present file is always kept, whatever the flag says and whoever maintains it. There is no
+  overwrite proposal, so an owner-maintained Dockerfile is never replaced. Refreshing managed
+  content belongs to #1773.
+- When the caller cannot say whether the file exists, setup proposes nothing, leaves the image
+  empty and unverified, and reports a note. An unknown fact is never read as `missing`.
+- The legacy `sandboxEnabled` alias and a malformed flag follow the same rows: neither can
+  turn a present file into a `generate` proposal.
+
+| Capability | Requested by | Effective when | Otherwise |
+|---|---|---|---|
+| Nested Docker | `sandbox.dind` | The request is set, the host is Linux, the sysbox runtime is registered and Docker is verified | Off and unverified, with a note naming what could not be verified. Linux with sysbox but Docker unverified is off, and so is darwin, an observer host and an untrusted host configuration |
+| Azure credentials | `sandbox.azure` (a tool request only) | Not yet: host consent is recorded separately and stays off until #1803 defines the host key | Resolved access stays off, with a reported limitation |
+
+`sandbox.azure` is carried as the project's tool request. Host consent is a separate setting
+(`Sandbox.AzureConsent`, off) and the resolved access (`Sandbox.AzureEffective`) stays off with
+a reported limitation until a host can grant and verify it (#1803). `Grants.CloudAccess` is
+unchanged: it still reports the existing or explicit value and is never wider. The launcher is
+unchanged too: it still stages Azure login files on `sandbox.azure` alone until #1803 lands,
+so an off in `Sandbox.AzureConsent` or `Sandbox.AzureEffective` must not be read as launch
+behavior.
 
 ## Reading the tables
 
@@ -154,10 +186,10 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `cenci.gateOutputLines` | `flow/skills/configure/references/config-schema.md` | `120` | advanced | None: hand-edited |
 | `cicd.enabled` | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | omitted when declined | advanced | Prompt removed by #1825 |
 | `cicd.platform` | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | `github-actions` | derived | Rendering (#1813) |
-| `sandbox.enabled` | `flow/skills/configure/phases/ci-dockerfile.md` | omitted when declined | derived | Dockerfile decision table (#1808) |
+| `sandbox.enabled` | `flow/skills/configure/phases/ci-dockerfile.md` | omitted when declined | derived | Controls Dockerfile generation only, see [Sandbox decision table](#sandbox-decision-table) |
 | `sandbox.baseVersion` | `flow/skills/maintain/scripts/check.sh` | retired, tolerated when present | deprecated | See [Deprecated and obsolete choices](#deprecated-and-obsolete-choices) |
-| `sandbox.dind` | `watch/internal/sandbox/launcher/dind.go` | `true` when a Testcontainers or Docker SDK trigger is detected, else `false` | derived | Proposed only with explicit consent. The decision table (#1808) must keep it fail-closed: it needs Docker and a registered sysbox runtime, and is off otherwise |
-| `sandbox.azure` | `watch/internal/sandbox/launcher/azure.go` | `false` when absent, with no dependency scan | advanced | Explicit input only. Yes stages the host Azure login files read-only into the sandbox, so it needs deliberate consent. Detection (#1752) and the decision table (#1808) must never turn it on |
+| `sandbox.dind` | `watch/internal/sandbox/launcher/dind.go` | `true` when a Testcontainers or Docker SDK trigger is detected, else `false` | derived | Proposed only with explicit consent. The [decision table](#sandbox-decision-table) keeps it fail-closed: it is effective only when requested, with a registered sysbox runtime and verified Docker, and is off otherwise |
+| `sandbox.azure` | `watch/internal/sandbox/launcher/azure.go` | `false` when absent, with no dependency scan | advanced | Explicit input only. Yes stages the host Azure login files read-only into the sandbox, so it needs deliberate consent. Detection (#1752) and the decision table must never turn it on. It is the project's tool request only: host consent is recorded separately and resolved access stays off until a host can grant and verify it (#1803). The launcher still stages on this key alone until #1803 lands |
 | `sandbox.plugins` | `watch/internal/sandbox/launcher/plugins.go` | both `cenci` and `cenci-watch` | advanced | None: hand-edited |
 | `sandbox.memoryLimit` | `watch/internal/sandbox/launcher/limits.go` | 50 percent of the runtime's host memory | advanced | None: hand-edited |
 | `sandbox.pidsLimit` | `watch/internal/sandbox/launcher/limits.go` | `4096` | advanced | None: hand-edited |
@@ -460,8 +492,8 @@ redirect docs and runtime messages, then four deletion batches.
 
 `sandbox.enabled` and `.cenci/Dockerfile` are not duplicates and no row above removes
 either. The key decides whether configure generates the file. The file's presence decides
-which image the launcher uses. #1808 adds the decision-table rows for their combinations
-and removes no key.
+which image the launcher uses. The [sandbox decision table](#sandbox-decision-table) lists
+their combinations and removes no key.
 
 ## Deprecated and obsolete choices
 

@@ -88,6 +88,8 @@ Omit `cicd` entirely when the user says No.
 
 The `sandbox` field carries three **independently toggled** sub-answers (questions 9, 9b and 9c). Its schema, its merge into `existingConfig` and its outcomes are in the `sandbox` merge section of `phases/write-config.md`.
 
+`sandbox.enabled` controls Dockerfile generation only: it decides whether configure generates `.cenci/Dockerfile`. It never selects an image. The launcher and `cenci sandbox build` choose the image by whether `.cenci/Dockerfile` exists, so a present file is used and kept even when the flag is `false`, and a missing file means the shared image even when the flag is `true`. `sandbox.azure` is the project's tool request only; it does not record host consent. The flag-by-file rows are in the sandbox decision table in `docs/configuration-defaults.md`.
+
 The `lazyboards` field is present when question 10 was answered Yes **or** a
 `.lazyboards.yml` already existed (the suggest-or-skip branch also records
 `enabled: true`). Schema:

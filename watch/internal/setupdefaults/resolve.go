@@ -58,7 +58,10 @@ type Facts struct {
 	Sysbox         bool
 	Docker         bool
 	DindTrigger    bool
-	RepoPolicy     RepoPolicy
+	// Dockerfile is whether .cenci/Dockerfile exists. The zero value is unknown,
+	// not missing: it proposes nothing and leaves the image choice unverified.
+	Dockerfile DockerfileState
+	RepoPolicy RepoPolicy
 }
 
 // Detection carries the detected local gates.
@@ -102,11 +105,25 @@ type Inputs struct {
 
 // Sandbox is the sandbox part of a resolution.
 type Sandbox struct {
+	// Enabled controls only whether setup proposes generating .cenci/Dockerfile.
 	Enabled       Setting[Tri]  `json:"enabled"`
 	Launch        Setting[bool] `json:"launch"`
 	DindRequested Setting[bool] `json:"dindRequested"`
 	DindEffective Setting[bool] `json:"dindEffective"`
-	Azure         Setting[bool] `json:"azure"`
+	// Azure is the project's tool request only (`sandbox.azure`). It is neither
+	// host consent nor resolved access, and the launcher still stages credentials
+	// on this request alone until #1803.
+	Azure Setting[bool] `json:"azure"`
+	// AzureConsent is the host's consent, recorded apart from the request. It is
+	// always off until #1803 defines the host key.
+	AzureConsent Setting[bool] `json:"azureConsent"`
+	// AzureEffective is the resolved access: off whatever the request says, with
+	// the limitation reported. Off here is not launch behaviour.
+	AzureEffective Setting[bool] `json:"azureEffective"`
+	// Dockerfile is the proposed action for .cenci/Dockerfile and Image the image
+	// the launcher selects: by whether the file exists, never by Enabled.
+	Dockerfile Setting[DockerfileAction] `json:"dockerfile"`
+	Image      Setting[ImageChoice]      `json:"image"`
 }
 
 // Activation is local runner activation.
@@ -842,7 +859,9 @@ func (r *resolver) gates(repo map[string]json.RawMessage) Setting[[]string] {
 }
 
 // dindEffective is the host-effective nested Docker value. Detection can only
-// turn the requested value off: nothing detected ever turns it on.
+// turn the requested value off: nothing detected ever turns it on. It needs the
+// sysbox runtime and Docker both verified; an unverified Docker is reported in the
+// note, not read as a verified host.
 //
 // held is a fixed note when the host cannot be trusted to run it (an observer, an
 // unreadable or malformed host config, an enrollment that cannot be trusted); it
@@ -861,6 +880,8 @@ func dindEffective(requested Setting[bool], f Facts, held string) Setting[bool] 
 		eff.Note = "the host OS could not be verified: nested Docker stays off"
 	case !f.Sysbox:
 		eff.Note = "the sysbox runtime could not be verified: nested Docker stays off"
+	case !f.Docker:
+		eff.Note = "Docker could not be verified: nested Docker stays off"
 	default:
 		eff.Value, eff.Verified = true, true
 		return eff
@@ -949,6 +970,8 @@ func (r *resolver) resolve() Resolution {
 	}
 	out.Sandbox.DindEffective = dindEffective(out.Sandbox.DindRequested, in.Facts, dindHeld)
 	out.Sandbox.Azure, _ = r.boolMember(sandbox, "azure", "sandbox.azure", ScopeRepo)
+	out.Sandbox.AzureConsent, out.Sandbox.AzureEffective = azureAccess(out.Sandbox.Azure)
+	out.Sandbox.Dockerfile, out.Sandbox.Image = decideDockerfile(out.Sandbox.Enabled, in.Facts.Dockerfile)
 	out.Components = r.components(sandbox)
 
 	dispatch := e.dispatch

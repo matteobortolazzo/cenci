@@ -179,6 +179,63 @@ func TestComputeScope_RepoMode(t *testing.T) {
 	}
 }
 
+// TestComputeScope_ImageDependsOnlyOnDockerfilePresence pins the #1808 setting:
+// `sandbox.enabled` controls only whether setup generates .cenci/Dockerfile.
+// The launcher chooses the image by whether that file exists, whatever the flag
+// says (no config file, false, true, the legacy alias or a malformed value).
+func TestComputeScope_ImageDependsOnlyOnDockerfilePresence(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+
+	configs := []struct {
+		name string
+		body string // "" means write no config file at all
+	}{
+		{"no config file", ""},
+		{"flag false", `{"sandbox":{"enabled":false}}`},
+		{"flag true", `{"sandbox":{"enabled":true}}`},
+		{"legacy alias true", `{"sandboxEnabled":true}`},
+		{"malformed flag", `{"sandbox":{"enabled":"yes"}}`},
+	}
+	for _, withFile := range []bool{false, true} {
+		for _, cfg := range configs {
+			name := cfg.name + "/dockerfile missing"
+			if withFile {
+				name = cfg.name + "/dockerfile present"
+			}
+			t.Run(name, func(t *testing.T) {
+				repo := filepath.Join(t.TempDir(), "My Repo")
+				if err := os.MkdirAll(repo, 0o755); err != nil {
+					t.Fatalf("mkdir: %v", err)
+				}
+				if out, err := exec.Command("git", "-C", repo, "init", "-q").CombinedOutput(); err != nil {
+					t.Fatalf("git init: %v\n%s", err, out)
+				}
+				resolved, err := filepath.EvalSymlinks(repo)
+				if err != nil {
+					t.Fatalf("eval symlinks: %v", err)
+				}
+				if cfg.body != "" {
+					writeFile(t, filepath.Join(repo, ".cenci", "config.json"), cfg.body)
+				}
+				if withFile {
+					writeFile(t, filepath.Join(repo, ".cenci", "Dockerfile"), "FROM cenci-sandbox-base:latest\n")
+				}
+
+				scope := ComputeScope("claude", "", resolved, t.TempDir())
+				wantImage, wantRepoImage := MonolithImage, false
+				if withFile {
+					wantImage, wantRepoImage = "cenci-sandbox-my-repo:latest", true
+				}
+				if scope.Image != wantImage || scope.UsingRepoImage != wantRepoImage {
+					t.Errorf("Image/UsingRepoImage = %q/%v, want %q/%v", scope.Image, scope.UsingRepoImage, wantImage, wantRepoImage)
+				}
+			})
+		}
+	}
+}
+
 // TestScopeForContainer covers the support-bundle path (ticket #573): unlike
 // ComputeScope, which derives scope from the current cwd/repo,
 // ScopeForContainer derives it directly from an already-known container name
