@@ -428,7 +428,9 @@ const (
 	// or renamed remote default branch, a stale
 	// refs/remotes/origin/<default>, an ls-remote failure or a concurrent push
 	// -- the reason is mainSyncResult.AutonomyDetail), or the repo had no entry
-	// at all in the syncs map. Distinct from RepoAutonomyUnreadable (the probe ran and the
+	// at all in the syncs map. ResolvePlanningPolicy (#1845) also reports it
+	// when its own confirmed-tip read could not confirm the remote default
+	// branch's tip. Distinct from RepoAutonomyUnreadable (the probe ran and the
 	// git command itself failed) and from RepoAutonomyMissing (the probe ran
 	// against a resolvable ref/dir but found no committed config, or dir ==
 	// "" -- never probed for an unrelated reason). Fails closed exactly like
