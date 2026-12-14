@@ -285,6 +285,26 @@ all-or-nothing: it re-checks eligibility for every named role first and refuses 
 written) an ineligible, unknown, duplicated or `domain-specialist` role. Maintain and SessionStart
 never flag pins.
 
+**Legacy `.codex/config.toml` tables.** Early configure output declared each role as
+`[agents.<role>]` with `instructions_file = ".codex/agents/<role>.toml"`. That is no Codex key and
+the table has no `description`, so Codex 0.177.x, as reported downstream in #1768, logs `must define
+a description` every turn. Step 0 of configure runs
+`codex/clean-legacy-config.sh [<root>] --preview`, then `--apply <role>...` only after the user
+answers Remove. A table is removable only when `<role>` is one of the seven known roles, the header
+is byte-exact `[agents.<role>]`, and its one key line is exactly that `instructions_file` value,
+plus blank or full-line comment lines. Anything else on a known role is a `review:` line and stays
+byte-identical: sub-tables, `[[...]]` arrays, duplicate, quoted, spaced or commented headers,
+dotted-key or inline definitions, another path or extra keys. A multi-line string or a CR byte is a
+whole-file `review:`, checked only when the file contains the text `agents`. Tables of other names
+are never touched. `--apply` re-checks every named role, writes all-or-nothing through a temp file
+plus `mv`, keeps comment lines, and deletes the file when only blank and comment lines remain. Exit
+2 refuses with nothing written: a symlinked `.codex` directory, a symlinked or non-regular
+`config.toml`, a `<root>` or `.codex` that is not a searchable directory, bad arguments, a named
+role that is no longer removable, `--apply` when the file is missing, and `--apply` when the file's
+bytes changed while it was being rewritten (compared with a snapshot just before the replace or
+delete). Exit 1 is an operational failure. The script cleans only the configure worktree's
+tracked `.codex/config.toml`; an untracked config elsewhere is not cleaned.
+
 **Unavailable model or effort.** An override is unverified until a native spawn confirms it; the
 validator never checks model names offline. Nothing is substituted. The built-in-worker fallback
 applies only to a missing role file. When a spawn fails because the role's configured model or
