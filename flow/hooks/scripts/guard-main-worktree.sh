@@ -1,4 +1,8 @@
 #!/bin/sh
+# Keep a channel for fixed denials even when parser stderr is suppressed.
+true 8>&2 || exec 2>/dev/null  # stderr may already be closed
+exec 8>&2
+
 # PreToolUse hook: keep the main worktree read-only for Write/Edit and for
 # Bash redirection/tee write targets (#795) — only in repos configured for
 # cenci (gated on neutral config with legacy fallback).
@@ -1203,11 +1207,26 @@ elif [ -n "$TOOL_COMMAND" ]; then
     # round 2, Fix D), or when wc is missing from PATH (#795 round 3, needed by
     # the length pre-check) -- an empty result in any of these cases must never
     # be treated as "no write targets found" (which would silently allow the
-    # command). These failure modes get distinct exit codes (3, 4, 5, 6, 7) from
+    # command). These failure modes get distinct exit codes (3 through 8) from
     # bwt_extract_targets so the message here is accurate rather than
     # misreporting one failure as another.
-    BWT_TARGETS=$(bwt_extract_targets "$TOOL_COMMAND")
+    # Only a verified mismatch (1) proceeds to extraction. Preserve any
+    # inspection error for the same denial handler without a second try.
+    bwt_is_literal_search "$TOOL_COMMAND"
     BWT_EXTRACT_STATUS=$?
+    case "$BWT_EXTRACT_STATUS" in
+      0) exit 0 ;;
+      1)
+        BWT_TARGETS=$(bwt_extract_targets "$TOOL_COMMAND")
+        BWT_EXTRACT_STATUS=$?
+        ;;
+    esac
+    if [ "$BWT_EXTRACT_STATUS" -eq 8 ]; then
+      trap '' PIPE
+      _guard_reason=unverifiable/parser
+      printf 'BLOCKED: [%s] Shell inspection failed. Check the installed guard and parser tools.\n' "$_guard_reason" >&8
+      exit 2
+    fi
     if [ "$BWT_EXTRACT_STATUS" -ne 0 ]; then
       if [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
         echo "BLOCKED: guard-main-worktree.sh: command too long to inspect for write targets (bwt_extract_targets)." >&2

@@ -5,6 +5,7 @@
 # Each case runs in a fresh directory under one mktemp root and drives the
 # hook script with PreToolUse-style JSON on stdin.
 set -uo pipefail
+unset "${!GIT_@}" GREP_OPTIONS RIPGREP_CONFIG_PATH
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 GUARD_SH="${SCRIPT_DIR}/guard-main-worktree.sh"
@@ -3593,6 +3594,13 @@ rg_target="${RG_ROOT}/cenci-guard-canary-${RG_HEX}-4.txt"
 rg_run_timed "${RG_TMP}" "$(rg_json shell "${rg_target}")"
 rg_assert_one_receipt "under-cap padded probes.tsv" "${RG_RUN}" "${RG_HEX}" 4 Bash "${rg_target}"
 rm -rf "${RG_RUN}"
+
+echo "case: literal searches and protected writes in both client envelopes (#1765)"
+if bash "${SCRIPT_DIR}/../../tests/guard-searches.sh" "${GUARD_SH}" "${HOOK_SHELL}"; then
+    pass
+else
+    fail "#1765 main-worktree search regressions"
+fi
 
 # ── Summary ──────────────────────────────────────────────────────────
 echo
