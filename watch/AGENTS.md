@@ -22,6 +22,7 @@ Project topic docs — read the one matching your work area:
 - `watch/docs/test-strategy.md` — verifying test assumptions, fixture/fake discipline, direct coverage for unplanned changes
 - `watch/docs/test-isolation.md` — env-var gates and ambient daemon-socket isolation in tests
 - `watch/docs/hook-events.md` — implementing and testing new `ipc.HookEvent` fields
+- `watch/docs/herdr-observation.md` — read-only Core event and machine discovery, freshness, privacy limits and pinned two-session verification for `internal/herdr.Observe`
 - `watch/docs/claude-native-measurements.md` — the native Claude measurement producer (#1451): the `nativeMeasurements` mods option, the stdin transport and allowlist, no daemon autostart, per-session coalescing, the verified Claude Code API facts and the evidence still required before native quota may control dispatch
 - `watch/docs/tmux.md` — non-obvious tmux command behavior
 - `watch/docs/codex-tmux-association.md` — the Codex `bound|proven|unproven` tmux association contract, the server-pid rule, the process-ancestry rule (#1530), `cenci bind` reasons and limits (#1529), and the native host reproduction record
