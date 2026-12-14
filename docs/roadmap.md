@@ -10,6 +10,12 @@ terminal work. Keep macOS distribution, launchd, SwiftBar and ordinary Mac
 sandboxes. Docker-in-Docker on Mac stays out of scope. Use a Linux runner for
 the installed phone-to-merge pilot.
 
+The **2026-12-14** re-triage made each milestone title carry its priority and
+moved every open ticket to the milestone that matches it. `01 START HERE` had
+grown to about a hundred tickets, because split children and follow-ups inherit
+their parent’s milestone. It now holds live defects only. See
+[Where a new ticket goes](#where-a-new-ticket-goes) before filing or moving one.
+
 ## What works today
 
 [Manual Herdr Mobile launches](../watch/README.md#refine-and-implement-from-herdr-mobile)
@@ -25,23 +31,54 @@ are planned until their acceptance evidence is available.
 
 ## Delivery queues
 
-| Milestone | Outcome |
-|---|---|
-| [Herdr Mobile · Phone to merge](https://github.com/matteobortolazzo/cenci/milestone/22) | [#1677] takes a new issue through delivery, intervention and cleanup without tmux. |
-| [Delivery reliability](https://github.com/matteobortolazzo/cenci/milestone/23) | The CLI validates and publishes work, verifies supervision and recovers after interruption. |
-| [Configure](https://github.com/matteobortolazzo/cenci/milestone/24) | [#1750] replaces the setup interview with a terminal UI and fewer decisions. |
-| [Mac Watch](https://github.com/matteobortolazzo/cenci/milestone/26) | [#1749] shows local and remote Herdr agents in SwiftBar. |
-| [Installed evidence](https://github.com/matteobortolazzo/cenci/milestone/20) | Verify installed Claude and Codex behavior. Keep optional client and telemetry evidence independent of the phone pilot. |
-| [Sandbox and installation](https://github.com/matteobortolazzo/cenci/milestone/21) | Preserve selected components on upgrade and isolate approved host preferences and plugins. |
-| [Infrastructure](https://github.com/matteobortolazzo/cenci/milestone/25) | Track trusted CI and Azure staging separately from product delivery. |
+| Priority | Milestone | Holds |
+|---|---|---|
+| 01 START HERE | [Protect credentials and fix PR automation](https://github.com/matteobortolazzo/cenci/milestone/23) | Live defects that expose credentials, cross a trust boundary, or make PR automation report or do the wrong thing, and the direct prerequisite of each fix. |
+| 02 NOW | [Go from issue to merge with Herdr Mobile](https://github.com/matteobortolazzo/cenci/milestone/22) | What [#1677] and the phone pilot [#1524] cannot finish without, including supervision recovery in [#1740]. |
+| 03 NOW | [Replace the configure skill with a terminal UI](https://github.com/matteobortolazzo/cenci/milestone/24) | What [#1750] needs to replace the setup interview, including the installer handoff in [#1006]. |
+| 04 NEXT | [Fix sandbox builds and installer updates](https://github.com/matteobortolazzo/cenci/milestone/21) | Sandbox image, build and plugin isolation work that no NOW outcome needs. |
+| 05 NEXT | [Show Herdr agents across machines in the Mac menu bar](https://github.com/matteobortolazzo/cenci/milestone/26) | The installed Mac check in [#1749]. |
+| 06 LATER | [Test Claude and Codex on real installations](https://github.com/matteobortolazzo/cenci/milestone/20) | Installed evidence, and real work that no NOW or NEXT outcome needs yet. |
+| 07 OWNER-LED | [Set up CI runners and verify Azure staging](https://github.com/matteobortolazzo/cenci/milestone/25) | Work that needs the owner’s accounts, credentials, devices or infrastructure approvals. |
 
-Start runtime and reliability work together. The setup and Mac Watch teams can
-work against their shared dependencies as those land. Follow each ticket’s
-native blockers. Milestone numbers do not impose an execution order.
+The title prefix is the priority. GitHub’s milestone numbers (20 to 26) are
+identifiers and impose no order. Start `01` and `02` together. The setup and
+Mac Watch work can proceed against their shared dependencies as those land.
+Follow each ticket’s native blockers.
+
+### Where a new ticket goes
+
+Use these rules when you file a ticket, triage a `Followup`, or re-check a split
+child. Apply the first rule that matches.
+
+1. A defect that exposes credentials or crosses a trust boundary today, or that
+   makes PR automation report or do the wrong thing today, goes to
+   `01 START HERE`. So does the direct prerequisite of such a fix. An
+   enhancement, a port of working instructions into Go, or hardening with no
+   observed failure never goes there.
+2. Work that [#1677] or [#1524] cannot finish without goes to `02 NOW`. Work
+   that [#1750] cannot finish without goes to `03 NOW`. Work already in flight
+   (a merged sibling, an open PR or a saved plan) stays with its family until
+   it lands.
+3. Sandbox image, build and plugin isolation work that no NOW outcome needs
+   goes to `04 NEXT`. Mac Watch across machines goes to `05 NEXT`.
+4. Installed-client evidence captures go to `06 LATER`. So does real work on
+   any theme that no NOW or NEXT outcome needs yet. Say so in the ticket and
+   name the milestone it returns to when an outcome starts to depend on it.
+5. Work that only the owner can do goes to `07 OWNER-LED`. An evidence capture
+   that the owner runs stays in `06 LATER`.
+
+Split children and `Followup` tickets inherit their parent’s milestone when they
+are created (see [followup triage](../flow/docs/followup-triage.md)). Treat
+that as a starting point. Re-check the milestone against these rules when you
+refine a split, promote a `Followup`, or notice a family that no longer matches
+its milestone. Keep a parent and its children together unless one child is the
+only live defect. A ticket with no milestone is untriaged.
 
 ## Phone to merge
 
-1. **Start and reconnect.** [#1678] gives each launch a verified identity.
+1. **Start and reconnect.** [#1678] gives each launch a verified identity, and
+   [#1799], [#1800], [#1801] and [#1802] complete it.
    [#1743] reopens the same interview, [#1745] checks runner readiness and
    [#1747] migrates board commands. A second tap must never start another agent.
 2. **Observe work.** [#1756] reads Core snapshots and events. [#1683] translates
@@ -52,11 +89,15 @@ native blockers. Milestone numbers do not impose an execution order.
 3. **Dispatch and supervise.** [#1681] runs authorized plans and implementations.
    [#1682] arms babysit and launches CI repair, merge repair, review and
    attention workers. [#1746] returns a blocked step to the phone.
-   [#1741] lets the owner hand off verified split children in one decision.
+   [#1741] would let the owner hand off verified split children in one
+   decision. It waits in `06 LATER` until the pilot needs it.
 4. **Recover and clean up.** [#1744] verifies ownership before stopping orphan
    processes and confirms exit before releasing their slots or reclaiming a
    worktree. An unreachable Core preserves claims and worktrees. Cleanup
-   never treats a mobile disconnect as an exit.
+   never treats a mobile disconnect as an exit. [#1740] reconciles supervision
+   lost in a crash or restart in the existing daemon, while honoring explicit
+   stops, prior approvals, repair budgets and single-writer rules. No second
+   scheduling agent is needed.
 5. **Prove the result.** [#1524] starts with a new issue on a real phone away
    from the runner’s network. Demonstrate automatic planning, one PR, failed
    checks and conflict repair, a policy-granted merge, an ineligible hold,
@@ -65,33 +106,46 @@ native blockers. Milestone numbers do not impose an execution order.
    the remaining tmux runtime. Protect or drain old sessions without silently
    migrating them or deleting personal configuration.
 
-## Delivery reliability
+## Start here: credentials and PR automation
 
-Resolve plugin drift and version skew in [#1599], [#1600] and [#1601].
-Bind forwarded supervisor controls to their launch in [#1568]. Preserve the
-Claude merge-repair adapter under split routing in [#1738].
+`01 START HERE` holds four defect chains.
 
-[#1713] shows existing supervisors and hold reasons. [#1739] distinguishes a
-published PR from a confirmed watcher. [#1740] reconciles missing supervision
-in the existing daemon while honoring explicit stops, prior approvals,
-repair budgets and single-writer rules. No second scheduling agent is needed.
+- **Azure credentials.** [#1771] labels and classifies the image, [#1803]
+  requires a host grant before any credential is staged, and [#1804] warns
+  about copies kept after a grant is withdrawn. Until [#1803] lands, a
+  repository’s `sandbox.azure` setting alone stages host credentials.
+- **Confirmed supervision.** [#1739] distinguishes a published PR from a
+  confirmed watcher. [#1786] bounds the forwarded arm acknowledgement and
+  [#1787] classifies its result.
+- **Forwarded controls.** [#1568] binds forwarded supervisor stop and status
+  to the requesting launch. [#1835] is its remaining slice.
+- **Bootstrap link.** [#1878] stops concurrent plugin bootstraps from leaving
+  `cenci` linked to an older version.
+
+[#1601] explains incompatible arm clients. It blocks [#1682], so it sits with
+the Herdr work in `02 NOW`.
 
 ## What belongs in the CLI
 
-Continue the [pipeline migration in #479](https://github.com/matteobortolazzo/cenci/issues/479)
-as each step changes. The model reasons about requirements, plans, implements, reviews
+The [pipeline migration in #479](https://github.com/matteobortolazzo/cenci/issues/479)
+set the pattern. Continue it as each step changes. The model reasons about requirements, plans, implements, reviews
 and resolves ambiguity. Tested Go operations own the mechanics. Each migration
 returns structured state, next actions, artifacts, warnings and errors, and
 removes the matching instructions from both Claude and Codex skills in the
 same PR. These changes support mobile delivery without adding a rollout gate.
 
-| Workflow step | Owner |
-|---|---|
-| Verify split coverage, reconcile children and hand off only with consent | [#1741] |
-| Validate automatic eligibility against the actual plan and policy | [#1762] |
-| Save plans, reconcile questions and transition issue labels once | [#1763] |
-| Choose a safe resume point and verify the answer or approval | [#1746] |
-| Publish the reviewed head once, confirm supervision and recover it | [#1764], [#1739], [#1740] |
+| Workflow step | Owner | Milestone |
+|---|---|---|
+| Validate automatic eligibility against the actual plan and policy | [#1762] | `02 NOW`, in flight |
+| Choose a safe resume point and verify the answer or approval | [#1746] | `02 NOW` |
+| Confirm supervision and recover it | [#1739], [#1740] | `01 START HERE`, `02 NOW` |
+| Verify split coverage, reconcile children and hand off only with consent | [#1741] | `06 LATER` |
+| Save plans, reconcile questions and transition issue labels once | [#1763] | `06 LATER` |
+| Publish the reviewed head once and recover a lost push or PR response | [#1764] | `06 LATER` |
+
+The three ports in `06 LATER` replace instructions that work today, and no
+failure has been reported against them. Move one to `02 NOW` when the pilot or
+[#1746] starts to depend on it.
 
 **Keep authority explicit.** Markdown plans hold the work, configuration sets
 policy and GitHub owns shared lifecycle state. Only trusted host records plus
@@ -120,11 +174,12 @@ bounded reconciliation on gaps, restart and reconnect.
 
 ## Mac Watch across machines
 
-Use the Mac’s existing Herdr Desktop connections. [#1758] builds a read-only
+Use the Mac’s existing Herdr Desktop connections. [#1758] built a read-only
 view that includes agents launched outside cenci and distinguishes identical
 terminal addresses on different machines. [#1759] groups them in SwiftBar
-with attention counts and stale indicators. [#1749] compares the installed
-menu with Desktop across disconnects, reconnects and sleep.
+with attention counts and stale indicators. Both have shipped. [#1749], the
+remaining ticket, compares the installed menu with Desktop across disconnects,
+reconnects and sleep. It needs the owner’s Macs.
 
 Observation gives no right to send input, launch, merge, close or prune.
 Only verified owned work contributes to local dispatch and cleanup decisions.
@@ -133,11 +188,16 @@ The viewer needs no local runner enrollment or Docker-in-Docker.
 ## One setup path
 
 The proposed setup UI in [#1750] should run in a phone-width terminal without
-a model session. [#1751] consolidates defaults, [#1752] detects the
+a model session. [#1751] consolidated defaults, [#1752] detects the
 project and [#1753] publishes the exact reviewed repository diff through a PR.
-[#1754] presents the terminal UI and [#1755] retires the old interviews.
+[#1754] presents the terminal UI. [#1773], the reviewed sandbox recipe, blocks
+the renderers and cannot be refined until its parent [#1770] is re-cut.
+
 [#1005] preserves installed subsets on upgrade. [#1006] connects the installer
-to setup without a second wizard.
+to setup without a second wizard. Both sit in `03 NOW`, because [#1748] cannot
+retire tmux without them. The four deletion batches [#1823] to [#1826] remove
+files that the redirect has already made unreachable. They wait in `06 LATER`
+with [#1755], the installed check that closes the retirement.
 
 Offer one delivery choice among off, PR-only and eligible automerge. Recommend
 PR-only for a new runner. Show host enrollment and fleet effects
@@ -150,8 +210,8 @@ the full set of current PR checks and review gates.
 
 On an enrolled host, review the [machine-local filters](../watch/README.md#machine-local-filters).
 A runner still restricted to the archived milestone 19 will miss current work.
-For a runner dedicated to delivery, select milestones 22 and 23 and review the
-dry-run before activation. The [#1742] default hold is built in: unattended
+For a runner dedicated to delivery, select milestones 23 (`01 START HERE`) and
+22 (`02 NOW`) and review the dry-run before activation. The [#1742] default hold is built in: unattended
 dispatch skips `Manual`, `Host`, `Followup` and `epic` tickets and parents whose
 sub-issues are all closed, and the dry-run prints each as `default hold:`. Only a binary
 whose dry-run prints no `default hold:` reason needs `Manual`, `Host`, `Followup` and
@@ -167,8 +227,6 @@ test. A closed implementation issue does not substitute for installed evidence.
 [#1006]: https://github.com/matteobortolazzo/cenci/issues/1006
 [#1524]: https://github.com/matteobortolazzo/cenci/issues/1524
 [#1568]: https://github.com/matteobortolazzo/cenci/issues/1568
-[#1599]: https://github.com/matteobortolazzo/cenci/issues/1599
-[#1600]: https://github.com/matteobortolazzo/cenci/issues/1600
 [#1601]: https://github.com/matteobortolazzo/cenci/issues/1601
 [#1647]: https://github.com/matteobortolazzo/cenci/issues/1647
 [#1648]: https://github.com/matteobortolazzo/cenci/issues/1648
@@ -178,8 +236,6 @@ test. A closed implementation issue does not substitute for installed evidence.
 [#1681]: https://github.com/matteobortolazzo/cenci/issues/1681
 [#1682]: https://github.com/matteobortolazzo/cenci/issues/1682
 [#1683]: https://github.com/matteobortolazzo/cenci/issues/1683
-[#1713]: https://github.com/matteobortolazzo/cenci/issues/1713
-[#1738]: https://github.com/matteobortolazzo/cenci/issues/1738
 [#1739]: https://github.com/matteobortolazzo/cenci/issues/1739
 [#1740]: https://github.com/matteobortolazzo/cenci/issues/1740
 [#1741]: https://github.com/matteobortolazzo/cenci/issues/1741
@@ -206,3 +262,18 @@ test. A closed implementation issue does not substitute for installed evidence.
 [#1764]: https://github.com/matteobortolazzo/cenci/issues/1764
 [#1765]: https://github.com/matteobortolazzo/cenci/issues/1765
 [#1766]: https://github.com/matteobortolazzo/cenci/issues/1766
+[#1770]: https://github.com/matteobortolazzo/cenci/issues/1770
+[#1771]: https://github.com/matteobortolazzo/cenci/issues/1771
+[#1773]: https://github.com/matteobortolazzo/cenci/issues/1773
+[#1786]: https://github.com/matteobortolazzo/cenci/issues/1786
+[#1787]: https://github.com/matteobortolazzo/cenci/issues/1787
+[#1799]: https://github.com/matteobortolazzo/cenci/issues/1799
+[#1800]: https://github.com/matteobortolazzo/cenci/issues/1800
+[#1801]: https://github.com/matteobortolazzo/cenci/issues/1801
+[#1802]: https://github.com/matteobortolazzo/cenci/issues/1802
+[#1803]: https://github.com/matteobortolazzo/cenci/issues/1803
+[#1804]: https://github.com/matteobortolazzo/cenci/issues/1804
+[#1823]: https://github.com/matteobortolazzo/cenci/issues/1823
+[#1826]: https://github.com/matteobortolazzo/cenci/issues/1826
+[#1835]: https://github.com/matteobortolazzo/cenci/issues/1835
+[#1878]: https://github.com/matteobortolazzo/cenci/issues/1878
