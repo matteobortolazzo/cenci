@@ -223,6 +223,8 @@ companion) for every skill, including the internal ones not listed above.
 - `docs/codex-native-evidence.md`
 - `docs/comment-attribution.md`
 - `docs/followup-triage.md`
+- `docs/guard-diagnostics.md`
+- `docs/guard-guidance.md`
 - `docs/model-escalation.md`
 - `docs/pipeline-safety.md`
 - `docs/shell-scripting-gotchas.md`
@@ -785,6 +787,14 @@ External integrations use the `gh` CLI rather than MCP servers, keeping permissi
 
 ## Troubleshooting
 
+### A write guard stopped a call
+
+Read the first line for the reason and the supported next step. For a search,
+shorten the literal and use Grep or plain `rg`. For an authorized source edit,
+verify the feature worktree and use Edit or `apply_patch` at the absolute path.
+Keep protected files unchanged. See [guard guidance](docs/guard-guidance.md)
+for the session scope, live checks and local diagnostics.
+
 ### `git push` fails inside the container
 The container has no SSH keys — only the `gh` CLI's HTTPS credentials are injected. An SSH remote (`git@github.com:...`) has nothing to authenticate with. Options:
 1. Switch to HTTPS so the `gh` credential helper authenticates the push: `git remote set-url origin https://github.com/<owner>/<repo>.git`
@@ -862,7 +872,7 @@ flow/
 ├── hooks/
 │   └── hooks.json
 ├── codex/
-│   ├── hooks.json             # Explicitly empty: isolates Claude lifecycle hooks
+│   ├── hooks.json             # Codex lifecycle hooks and PreToolUse guards
 │   ├── hooks.test.sh          # Codex hook-path and client-separation regression
 │   └── hooks-launch.test.sh   # Manifest-driven launch, login-shell, and failure-table verification
 ├── opencode/

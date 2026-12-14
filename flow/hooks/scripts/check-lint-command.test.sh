@@ -492,7 +492,7 @@ cleanup_fixture
 # =====================================================================
 
 # --- Case 30 (AC12): hooks.json registers the hook in SessionStart ----------
-timeout_ms="$(jq -r '[.hooks.SessionStart[].hooks[] | select(.command == "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-lint-command.sh") | .timeout] | first // "absent"' "${HOOKS_JSON}")"
+timeout_ms="$(jq -r '[.hooks.SessionStart[].hooks[] | select(.command == "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-lint-command.sh\"") | .timeout] | first // "absent"' "${HOOKS_JSON}")"
 assert_eq "${timeout_ms}" "5000" "case30 SessionStart entry for check-lint-command.sh with timeout 5000"
 if [[ ! -x "${HOOK}" ]]; then
   fail "case30 check-lint-command.sh must be executable (hooks.json invokes it directly)"

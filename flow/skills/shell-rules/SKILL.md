@@ -73,6 +73,12 @@ Use the client's patch or edit tool for source changes. Shell-based generation i
 appropriate only for mechanical output, formatter/codegen output, or tools whose
 normal interface writes files.
 
+After a guard refusal, follow the first-line action within your existing tool
+permissions. For reads, simplify the search. For authorized edits, verify the
+absolute feature-worktree path before using a native edit. Never resend the
+blocked call unchanged, save a script to evade inspection, or switch to an
+in-place shell editor.
+
 ### Claude Code subagents
 
 This is the canonical tool-discipline rule for Claude Code subagents. The agents that preload this skill through their `skills:` frontmatter keep only a one-line banner that restates it with their own Bash exception.
@@ -179,6 +185,12 @@ portable command syntax and avoid bash-only arrays, `mapfile`/`readarray`,
 needed, put it in a reviewed repository script with an explicit interpreter.
 
 ## Worktrees and Cross-Directory Writes
+
+After switching repositories or worktrees, check `pwd -P` and `git worktree list`
+again. When using Flow in Claude Code or Codex, refresh the session guidance
+from the installed plugin with `hooks/scripts/guard-guidance.sh <claude|codex> summary`
+in the new checkout. A session hint cannot grant permission or replace a
+workflow's required live canary.
 
 - Keep the main worktree read-only for implementation and direct edits to the feature
   worktree with an absolute path or the tool's working-directory option.

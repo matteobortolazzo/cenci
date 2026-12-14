@@ -6,12 +6,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-sensitive-files.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-sensitive-files.sh\"",
             "timeout": 10000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-main-worktree.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-main-worktree.sh\"",
             "timeout": 10000
           }
         ]
@@ -21,12 +21,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-sensitive-files.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-sensitive-files.sh\"",
             "timeout": 10000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-main-worktree.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-main-worktree.sh\"",
             "timeout": 10000
           }
         ]
@@ -37,7 +37,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/preserve-context.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/preserve-context.sh\"",
             "timeout": 10000
           }
         ]
@@ -54,37 +54,53 @@
         ]
       }
     ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-guidance.sh\" claude SubagentStart",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "SessionStart": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-lessons-file.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/guard-guidance.sh\" claude SessionStart",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-lessons-file.sh\"",
             "timeout": 10000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-pending-plans.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-pending-plans.sh\"",
             "timeout": 5000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-config-staleness.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-config-staleness.sh\"",
             "timeout": 5000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-agent-role-drift.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-agent-role-drift.sh\"",
             "timeout": 5000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-lint-command.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/check-lint-command.sh\"",
             "timeout": 5000
           },
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/hooks/scripts/maintenance-reminder.sh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/scripts/maintenance-reminder.sh\"",
             "timeout": 5000
           }
         ]

@@ -147,6 +147,40 @@ exec 8>&2
 # targets and apply_patch declared targets (never shell-expanded) are
 # unaffected; relative targets already block under #810.
 
+# Reserve stderr for fixed guard messages. Tool and shell errors may contain
+# raw JSON, command text, diff lines or paths. Never spool those to disk.
+exec 2>/dev/null
+LIB_DIR="${0%/*}"
+[ "$LIB_DIR" = "$0" ] && LIB_DIR="."
+guard_diagnostics() {
+  [ -f "$LIB_DIR/lib/guard-diagnostics.sh" ] && . "$LIB_DIR/lib/guard-diagnostics.sh"
+}
+guard_block() {
+  trap '' PIPE  # A disconnected reader cannot turn a denial into exit 141.
+  _guard_reason=$1
+  if [ "$1" = canary ]; then
+    printf '%s\n' 'Expected guard check — test write targets the main worktree.' >&8
+  elif ! ( guard_diagnostics && guard_message "$1" ) >&8; then
+    printf '%s\n' 'BLOCKED: [unverifiable/diagnostics] Guard message unavailable. Check the installed guards.' >&8
+  fi
+  exit 2
+}
+
+# Developer harness only. An absent observer, failed clock, broken helper
+# or closed pipe must never change a decision, including exit 2.
+guard_on_exit() {
+  ( guard_diagnostics && guard_measure main "$1" "$_guard_observer" "$_guard_reason" "$_guard_start" ) >&3 || :
+  exit "$1"
+}
+_guard_observer=
+case "${1:-}" in
+  --observe|--observe-claude|--observe-codex)
+    _guard_observer=$1
+    _guard_reason=unknown
+    _guard_start=$(date +%s%3N </dev/null 3>&- 8>&-) || _guard_start=
+    trap 'guard_on_exit "$?"' 0 ;;
+esac
+
 # Only enforce in repos configured for cenci. .cenci/config.json is canonical;
 # .claude/config.json remains a read-only migration signal. In unconfigured repos this
 # guard must be a no-op: the plugin is installed globally, but the worktree
@@ -156,12 +190,8 @@ if ! ROOT=$(git -C "$(pwd)" rev-parse --show-toplevel 2>/dev/null); then
 fi
 [ -f "$ROOT/.cenci/config.json" ] || [ -f "$ROOT/.claude/config.json" ] || exit 0
 
-command -v jq >/dev/null 2>&1 || {
-  echo "BLOCKED: jq is required by guard-main-worktree.sh but was not found on PATH." >&2
-  exit 2
-}
-
-INPUT=$(cat)
+command -v jq >/dev/null 2>&1 || guard_block unverifiable/jq
+INPUT=$(cat) || guard_block unverifiable/json
 
 # Capture tap (#1212): evidence plumbing for flow/codex/native-hooks.test.sh,
 # which needs the payload cwd and this hook process's cwd from a REAL Codex run
@@ -202,44 +232,8 @@ capture_tap() {
   { printf '%s\n' "$_cap_line" > "$_cap_file"; } 2>/dev/null
   return 0
 }
-capture_tap
-
-# mktemp-failure fallback (#550): if a temp file can be created, jq's stderr
-# is captured there (fd 9 points at it) so the normal-path message keeps its
-# exact inline-detail format. If mktemp fails (e.g. TMPDIR exhaustion), fd 9
-# is instead dup'd straight to the script's own stderr — /dev/null is never
-# assigned to JQ_ERR, so it can never be handed to `rm` (which as root would
-# unlink the /dev/null device node), and jq's diagnostic is never dropped.
-if JQ_ERR=$(mktemp 2>/dev/null); then
-  exec 9>"$JQ_ERR"
-else
-  JQ_ERR=""
-  exec 9>&2
-  echo "guard-main-worktree.sh: warning: mktemp failed; jq errors are written directly to stderr below" >&2
-fi
-
-# jq_err_detail — the jq diagnostic text to interpolate into a BLOCKED
-# message: the captured temp-file content when one exists, else a pointer to
-# the raw jq stderr already printed above (fd 9 passthrough case).
-jq_err_detail() {
-  if [ -n "$JQ_ERR" ]; then
-    cat "$JQ_ERR" 2>/dev/null
-  else
-    echo "(see the jq error printed on stderr above)"
-  fi
-}
-
-# jq_err_cleanup — close fd 9 and remove the temp file, only when one exists.
-# Always returns 0 on success: an `if` whose final command is unconditional,
-# not a `&&`-chain whose truth value would become the function's return code
-# (which would make the no-temp-file case return 1 even though cleanup
-# succeeded — harmless today since no caller uses `set -e`, but latent).
-jq_err_cleanup() {
-  exec 9>&-
-  if [ -n "$JQ_ERR" ]; then
-    rm -f "$JQ_ERR"
-  fi
-}
+# The dedicated #1212 cwd experiment is separate from path-free measurements.
+[ -n "$_guard_observer" ] || capture_tap
 
 # Dual-mode extraction (#795): a single jq call extracts EITHER the
 # Write|Edit file_path/filePath field OR, when neither is present, the Bash
@@ -260,10 +254,8 @@ if ! JQ_OUT=$(printf '%s' "$INPUT" | jq -r '
        ""
      end),
     (.tool_input.command // "")
-  ' 2>&9); then
-  echo "BLOCKED: guard-main-worktree.sh could not parse the tool call's JSON input: $(jq_err_detail)" >&2
-  jq_err_cleanup
-  exit 2
+  '); then
+  guard_block unverifiable/json
 fi
 
 # Direct-apply_patch shape and payload cwd (#1212), read separately so the
@@ -279,21 +271,18 @@ if ! JQ_SHAPE=$(printf '%s' "$INPUT" | jq -r '
     (.cwd | if type == "string" and startswith("/")
                and (explode | all(. >= 32 and . != 127))
             then . else "" end)
-  ' 2>&9); then
-  echo "BLOCKED: guard-main-worktree.sh could not parse the tool call's JSON input: $(jq_err_detail)" >&2
-  jq_err_cleanup
-  exit 2
+  '); then
+  guard_block unverifiable/json
 fi
-jq_err_cleanup
 
 # Split JQ_OUT's two logical values without depending on sed (kept out of
 # this guard's tool dependency footprint): `read` (a shell builtin) peels off
 # line 1, then `cat` passes the remainder straight through, preserving any
 # embedded newlines in a multi-line Bash command.
-FILE_PATH=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r JQ_LINE1; printf '%s' "$JQ_LINE1"; })
-TOOL_COMMAND=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r JQ_DISCARD; cat; })
-PAYLOAD_DIRECT_PATCH=$(printf '%s\n' "$JQ_SHAPE" | { IFS= read -r JQ_LINE1; printf '%s' "$JQ_LINE1"; })
-PAYLOAD_CWD=$(printf '%s\n' "$JQ_SHAPE" | { IFS= read -r JQ_DISCARD; cat; })
+FILE_PATH=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r JQ_LINE1; printf '%s' "$JQ_LINE1"; }) || guard_block unverifiable/json
+TOOL_COMMAND=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r _ && cat; }) || guard_block unverifiable/json
+PAYLOAD_DIRECT_PATCH=$(printf '%s\n' "$JQ_SHAPE" | { IFS= read -r JQ_LINE1; printf '%s' "$JQ_LINE1"; }) || guard_block unverifiable/json
+PAYLOAD_CWD=$(printf '%s\n' "$JQ_SHAPE" | { IFS= read -r _ && cat; }) || guard_block unverifiable/json
 
 [ -z "$FILE_PATH" ] && [ -z "$TOOL_COMMAND" ] && exit 0
 
@@ -306,8 +295,7 @@ if command -v realpath >/dev/null 2>&1; then
 elif readlink -f / >/dev/null 2>&1; then
   resolve_path() { readlink -f "$1"; }
 else
-  echo "BLOCKED: guard-main-worktree.sh requires realpath or 'readlink -f' to canonicalize paths, neither was found on PATH." >&2
-  exit 2
+  guard_block unverifiable/resolver
 fi
 
 # Lexically collapse "." and ".." segments in an absolute path, without
@@ -448,20 +436,9 @@ else
   fi
 fi
 
-# scope_root_blocked_message <path> -- the "could not be classified"
-# fail-closed BLOCKED message shared by both arms' decision sites when
-# SCOPE_ROOT_OK=0 (#1072). Matches the tone of the existing "could not
-# resolve"/"refusing to resolve" carve-out messages above and NEVER says
-# "targets the main worktree" -- that phrase is reserved for genuine
-# main-worktree-targeting blocks (flow/tests/parity/contract-lib.sh's
-# drive_worktree_guard depends on it staying exact).
-scope_root_blocked_message() {
-  echo "BLOCKED: guard-main-worktree.sh: $1 could not be classified -- the repository's main-worktree scope could not be determined (git rev-parse --git-common-dir failed, or its result could not be resolved to an existing directory)." >&2
-}
-
 # scope_precheck <canonical-path> -- the repo-scope pre-check shared by both
 # arms' decision sites (#1072): when SCOPE_ROOT_OK=0, blocks and exits 2 via
-# scope_root_blocked_message (never returns). Otherwise returns 0 when
+# the scope diagnostic (never returns). Otherwise returns 0 when
 # <canonical-path> is equal to, or inside, SCOPE_ROOT (caller falls through
 # to the allowlist), or 1 when it is outside (caller allows the target
 # outright). A plain return code, not a hardcoded exit/continue here: the two
@@ -471,8 +448,7 @@ scope_root_blocked_message() {
 # against glob metacharacters in the resolved path.
 scope_precheck() {
   if [ "$SCOPE_ROOT_OK" -eq 0 ]; then
-    scope_root_blocked_message "$1"
-    exit 2
+    guard_block unverifiable/scope
   fi
   case "$1" in
     "$SCOPE_ROOT" | "$SCOPE_ROOT"/*) return 0 ;;
@@ -729,18 +705,15 @@ scope_self_protection_denied() {
 }
 
 # scope_home_mention_hit <raw-command-text> -- the zero-parse backstop's
-# home-anchored denylist scan (#1074). Returns 0 and sets SP_HOME_HIT to the
-# matched `<anchor><suffix>` fragment when the text names a denylisted path
+# home-anchored denylist scan (#1074). Returns 0 when the text names a denylisted path
 # directly after a home anchor: `~/`, `$HOME/`, `${HOME}/`, the quoted spellings
 # `"$HOME"/` and `"${HOME}"/`, or the literal HOME value. A substring match, so
 # it over-blocks fail-closed (see the residuals above). The literal-HOME
 # anchor is skipped when HOME is unset, empty, relative or "/" -- defence in
 # depth (a "/" HOME would only yield the degenerate prefix `//`), not a guard
 # against a scan that would otherwise match every path.
-SP_HOME_HIT=""
 scope_home_mention_hit() {
   scope_self_protection_init_anchors
-  SP_HOME_HIT=""
   _sp_lit=""
   if [ -n "$SP_HOME" ]; then
     _sp_lit="$SP_HOME/"
@@ -754,7 +727,6 @@ scope_home_mention_hit() {
       .zshrc .zshenv .zprofile .zlogin; do
       case "$1" in
         *"$_sp_pre$_sp_suf"*)
-          SP_HOME_HIT="$_sp_pre$_sp_suf"
           return 0
           ;;
       esac
@@ -790,35 +762,6 @@ scope_partial_parse_reparse_verb() {
     _sp_masked="$1"
   fi
   bwt_has_reparse_verb "$_sp_masked"
-}
-
-# scope_home_mention_message [partial] -- the BLOCKED message for a
-# scope_home_mention_hit hit, shared by the zero-parse backstop (no argument:
-# the first line says no targets could be extracted) and the partial-parse
-# (parsed redirect plus re-parse verb or delimited tee) scan after the
-# per-target loop (argument `partial`: targets WERE extracted, so the first
-# line says the command carries unmodelled text alongside them). Reads
-# SP_HOME_HIT and TOOL_COMMAND.
-scope_home_mention_message() {
-  if [ "${1:-}" = partial ]; then
-    _sp_msg_lead="found that this Bash command contains unmodelled shell text (a re-parsing verb or brace-built tee) alongside parsed redirects, and"
-  else
-    _sp_msg_lead="could not extract this Bash command's write targets (unmodelled shell construct), and"
-  fi
-  {
-    echo "BLOCKED: guard-main-worktree.sh ${_sp_msg_lead:-} the raw command text names a session-security-sensitive path outside the repository (hook/MCP config, plugin script, git config or hooks, shell startup file, or SSH config/keys) anchored at home ($SP_HOME_HIT): $TOOL_COMMAND"
-    echo "A write to such a path is refused regardless of the out-of-repo-scope allow policy. If the command performs NO write -- its write-shaped text comes from a re-parsing verb (eval, sh -c, xargs) or a shell-composed construct -- rewrite it without that text, or read files with your client's file-read tooling instead of a shell pipeline. NEVER add a redirect just to satisfy this message, and never route around it with git checkout/stash/apply, cp/mv, or by copying files."
-  } >&2
-}
-
-# scope_self_protection_message <path> -- the BLOCKED message shared by both
-# arms' self-protection denylist hit (#1072 Fix 3). Deliberately never says
-# "targets the main worktree" -- these targets are outside the repository
-# entirely; the risk is session self-compromise (hook/MCP config, plugin
-# script, git config or hooks, shell startup file, or SSH config/keys), not a
-# main-worktree write.
-scope_self_protection_message() {
-  echo "BLOCKED: $1 targets a session-security-sensitive path outside the repository (hook/MCP config, plugin script, git config or hooks, shell startup file, or SSH config/keys) and is refused regardless of the out-of-repo-scope allow policy." >&2
 }
 
 # Compute the canonicalized TMPDIR-widening allowlist prefix once (#749).
@@ -931,55 +874,9 @@ canary_receipt() {
       ;;
   esac
   [ -n "$_cr_run" ] || _cr_run="/tmp/cenci-guard-canary-$_cr_hex"
-  { [ -d "$_cr_run" ] && [ ! -L "$_cr_run" ] && [ -O "$_cr_run" ]; } || return 1
-  _cr_mode=$(ls -ld "$_cr_run") || return 1
-  case "$_cr_mode" in
-    ?????w* | ????????w*) return 1 ;;
-  esac
-  _cr_pf="$_cr_run/probes.tsv"
-  { [ -f "$_cr_pf" ] && [ ! -L "$_cr_pf" ]; } || return 1
-  # Bounded read: this runs before the deny's exit 2, and a same-user session
-  # can plant its own run dir (it passes every check above) with a huge or
-  # sparse probes.tsv. An unbounded read loop would stall the hook until it
-  # timed out, and a timed-out hook does not block under Claude Code. A record
-  # over _cr_cap bytes (four probe lines are well under 2 KiB) earns no
-  # receipt, and the loop reads only the first _cr_cap bytes, so a file grown
-  # or swapped after the size check is still bounded. Residual: a FIFO swapped
-  # in after the -f test blocks the open itself; that needs the same user and
-  # only hangs this hook, which is no worse than that user killing it.
-  _cr_cap=16384
-  _cr_size=$(wc -c < "$_cr_pf") || return 1
-  _cr_size="${_cr_size#"${_cr_size%%[0-9]*}"}"
-  _cr_size="${_cr_size%"${_cr_size##*[0-9]}"}"
-  case "$_cr_size" in
-    "" | *[!0-9]* | ??????*) return 1 ;;
-  esac
-  [ "$_cr_size" -le "$_cr_cap" ] || return 1
-  _cr_data=$(head -c "$_cr_cap" "$_cr_pf") || return 1
-  _cr_tab=$(printf '\t')
-  _cr_hex_ok=0
-  _cr_listed=0
-  while IFS="$_cr_tab" read -r _cr_kind _cr_f1 _cr_f2 _cr_f3 _cr_f4 _cr_f5; do
-    case "$_cr_kind" in
-      HEX)
-        [ "$_cr_f1" = "$_cr_hex" ] && _cr_hex_ok=1
-        ;;
-      PROBE)
-        if [ "$_cr_f1" = "$_cr_n" ] && [ "$_cr_f3" = guard-main-worktree ] && [ "$_cr_f5" = "$_cr_target" ]; then
-          _cr_listed=1
-        fi
-        ;;
-    esac
-  done <<CR_PROBES_EOF
-$_cr_data
-CR_PROBES_EOF
-  [ "$_cr_hex_ok" = 1 ] && [ "$_cr_listed" = 1 ] || return 1
-  _cr_tool=$(printf '%s' "$INPUT" | jq -r '.tool_name // ""') || return 1
-  case "$_cr_tool" in
-    "" | *[!A-Za-z0-9_]*) return 1 ;;
-  esac
-  _cr_file=$(mktemp "$_cr_run/receipt-guard-main-worktree-$_cr_n.XXXXXX") || return 1
-  printf 'V1\tguard-main-worktree\t%s\t%s\t%s\n' "$_cr_hex" "$_cr_n" "$_cr_tool" > "$_cr_file"
+  [ -f "$LIB_DIR/lib/guard-receipt.sh" ] || return 1
+  . "$LIB_DIR/lib/guard-receipt.sh" || return 1
+  guard_canary_record guard-main-worktree "$_cr_run" "$_cr_hex" "$_cr_n" "$_cr_target"
 }
 
 # bash_target_allowed <canonical-path> -- the same allowlist/TMPDIR-widening
@@ -1014,8 +911,7 @@ if [ -n "$FILE_PATH" ]; then
   case "$FILE_PATH" in
     /*) ;;
     *)
-      echo "BLOCKED: guard-main-worktree.sh received a non-absolute file_path: $FILE_PATH" >&2
-      exit 2
+      guard_block unverifiable/relative
       ;;
   esac
 
@@ -1034,8 +930,7 @@ if [ -n "$FILE_PATH" ]; then
   # exists, so the walk is guaranteed to terminate.
   if [ -e "$FILE_PATH" ]; then
     if ! FILE_PATH=$(resolve_path "$FILE_PATH"); then
-      echo "BLOCKED: guard-main-worktree.sh could not resolve $FILE_PATH" >&2
-      exit 2
+      guard_block unverifiable/path
     fi
   else
     ANCESTOR="$FILE_PATH"
@@ -1047,8 +942,7 @@ if [ -n "$FILE_PATH" ]; then
       # closed rather than be walked past as a not-yet-existing segment.
       # A genuinely absent component ([ -L ] false) still walks up unchanged.
       if [ -L "$ANCESTOR" ] && [ ! -e "$ANCESTOR" ]; then
-        echo "BLOCKED: guard-main-worktree.sh refusing to resolve $FILE_PATH: component $ANCESTOR is a symlink that does not resolve (dangling target or symlink loop)." >&2
-        exit 2
+        guard_block unverifiable/path
       fi
       SEG="${ANCESTOR##*/}"
       if [ -z "$TAIL" ]; then
@@ -1060,8 +954,7 @@ if [ -n "$FILE_PATH" ]; then
     done
     [ -z "$ANCESTOR" ] && ANCESTOR="/"
     if ! RESOLVED_ANCESTOR=$(resolve_path "$ANCESTOR"); then
-      echo "BLOCKED: guard-main-worktree.sh could not resolve $ANCESTOR" >&2
-      exit 2
+      guard_block unverifiable/path
     fi
     FILE_PATH=$(lexical_collapse "$RESOLVED_ANCESTOR/$TAIL")
   fi
@@ -1081,8 +974,7 @@ if [ -n "$FILE_PATH" ]; then
   # scope_self_protection_denied() above for the full rationale.
   if ! scope_precheck "$FILE_PATH"; then
     if scope_self_protection_denied "$FILE_PATH" "$FILE_PATH_AS_WRITTEN"; then
-      scope_self_protection_message "$FILE_PATH"
-      exit 2
+      guard_block policy/session
     fi
     exit 0 # outside the repository entirely -- allowed (#1072).
   fi
@@ -1114,42 +1006,16 @@ if [ -n "$FILE_PATH" ]; then
 
   # Everything else is a main-worktree write → block with guidance.
   if ( canary_receipt "$FILE_PATH" ) </dev/null >/dev/null 2>&1; then
-    echo "Expected guard check — test write targets the main worktree." >&2
-    exit 2
+    guard_block canary
   fi
-  {
-    echo "BLOCKED: Write to $FILE_PATH targets the main worktree, not a feature worktree."
-    echo ""
-    echo "re-issue the SAME Write/Edit with an absolute path rooted"
-    echo "at the feature worktree — under .worktrees/<id>-<desc>/, keeping the path tail"
-    echo "identical. If you don't know the worktree path, run 'git worktree list' and"
-    echo "use the .worktrees/<id>-<desc> entry, then retry the Write/Edit to that path."
-    echo ""
-    echo "DO NOT route around this with a Bash git rescue — no 'cd <repo> && git checkout"
-    echo "-- <file>', 'git stash'/'git stash pop', 'git apply' of a patch, or copying files"
-    echo "across directories. Those mutate the main worktree, trip the sandbox, FORCE A"
-    echo "PERMISSION PROMPT (a 'cd ... && git ...' compound can never be auto-approved), and"
-    echo "do not match Bash(git:*) allow-rules. If git must target a worktree file, use"
-    echo "'git -C <worktree> ...' (never 'cd <worktree> && git ...'). Never move a stranded"
-    echo "edit by hand — just re-issue the Write/Edit to the correct path."
-    echo ""
-    echo "In a planning session (no feature worktree yet), only .plans/ and temp paths are"
-    echo "writable — implementation writes happen in the plan-file run, after approval."
-    echo "Outside /cenci:implement and /cenci:configure, propose the change text to the"
-    echo "user instead of writing it. /cenci:configure creates its own feature worktree"
-    echo "before writing anything — see its 'Create Worktree' step."
-  } >&2
-  exit 2
+  guard_block policy/main
 elif [ -n "$TOOL_COMMAND" ]; then
   # Bash arm (#795): see the header comment's "Symmetric out-of-repo-root
   # policy" (#1072) note for the SCOPE_ROOT scoping rationale, shared with the
   # Write|Edit arm above.
-  LIB_DIR="${0%/*}"
-  [ "$LIB_DIR" = "$0" ] && LIB_DIR="."
   BWT_LIB="$LIB_DIR/lib/bash-write-targets.sh"
   if [ ! -r "$BWT_LIB" ]; then
-    echo "BLOCKED: guard-main-worktree.sh could not find its required helper library ($BWT_LIB) to inspect this Bash command's write targets." >&2
-    exit 2
+    guard_block unverifiable/parser
   fi
   # shellcheck source=./lib/bash-write-targets.sh
   . "$BWT_LIB"
@@ -1174,27 +1040,13 @@ elif [ -n "$TOOL_COMMAND" ]; then
         BWT_APPLY_PATCH=0
         ;;
       3)
-        echo "BLOCKED: guard-main-worktree.sh requires awk (via lib/bash-write-targets.sh) to inspect this apply_patch envelope's write targets, but awk was not found on PATH." >&2
-        exit 2
+        guard_block unverifiable/awk
         ;;
       8)
-        # #1036 Fix 6: never interpolate the full $TOOL_COMMAND here -- for a
-        # recognized apply_patch envelope it IS the diff body, which may
-        # itself carry the exact secret material a caller upstream refused
-        # to write, and echoing it into a BLOCKED stderr message would
-        # surface it into hook transcripts/logs. Name only the first line
-        # (the sentinel/wrapper line, never body content) via
-        # bwt_ap_first_line.
-        BWT_AP_FIRST_LINE=$(bwt_ap_first_line "$TOOL_COMMAND")
-        {
-          echo "BLOCKED: guard-main-worktree.sh recognized this Bash command as an apply_patch envelope (starting: $BWT_AP_FIRST_LINE), but it does not parse."
-          echo "Only two shapes are accepted: bare '*** Begin Patch' ... '*** End Patch' text, or that same text wrapped in an apply_patch heredoc whose delimiter does not expand -- apply_patch <<'DELIM', <<\"DELIM\", <<\\DELIM, or their <<- variants."
-        } >&2
-        exit 2
+        guard_block unsupported/patch
         ;;
       *)
-        echo "BLOCKED: guard-main-worktree.sh could not classify this Bash command's apply_patch envelope status (unexpected internal state)." >&2
-        exit 2
+        guard_block unverifiable/parser
         ;;
     esac
   fi
@@ -1228,48 +1080,25 @@ elif [ -n "$TOOL_COMMAND" ]; then
       exit 2
     fi
     if [ "$BWT_EXTRACT_STATUS" -ne 0 ]; then
-      if [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
-        echo "BLOCKED: guard-main-worktree.sh: command too long to inspect for write targets (bwt_extract_targets)." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 5 ]; then
-        echo "BLOCKED: guard-main-worktree.sh requires wc (via lib/bash-write-targets.sh) to inspect this Bash command's write targets, but wc was not found on PATH." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 6 ]; then
-        # #810 Fix 1: an unquoted brace expansion ({a,b}, {1..3}) in
-        # write-target position is not supported for direct extraction --
-        # handing back the raw un-expanded literal would misreport what bash
-        # actually writes to (possibly a main-worktree target).
-        echo "BLOCKED: guard-main-worktree.sh could not inspect this Bash command's write targets: it contains an unquoted brace expansion (e.g. {a,b} or {1..3}) in write-target position, which is not supported for direct extraction: $TOOL_COMMAND" >&2
-        echo "Rewrite the command without brace expansion (e.g. one command per target) targeting the feature worktree (.worktrees/<id>-<desc>/) or edit manually if needed." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 7 ]; then
-        # #810 stabilization, generalised by #816: a command/process/function
-        # substitution appears inside a double-quoted string -- inside a
-        # comparison construct (`[[ ]]`/`(( ))`, #810), or anywhere in a
-        # command that also carries quoted write-shaped text (`>` or a
-        # delimited `tee`, #816) -- which cannot be safely resolved: this
-        # tokenizer has no safe way to resume precise parsing through the real
-        # syntax of such a substitution once it is wrapped in an outer
-        # double-quoted string (possibly hiding a main-worktree target), so the
-        # whole command fails closed unconditionally. The second line covers
-        # the common no-write case (#1084 posture): an agent passing message
-        # text must move it into a file, never add a redirect.
-        echo "BLOCKED: guard-main-worktree.sh could not inspect this Bash command's write targets: a command/process/function substitution appears inside a double-quoted string, which cannot be safely resolved: $TOOL_COMMAND" >&2
-        echo "If the command DOES write: hoist the substitution to its own statement first and target the feature worktree (.worktrees/<id>-<desc>/) or a temp path. If it performs NO write -- the quoted text is message or body text -- pass that text through a file instead (git commit -F <abs-file>, gh ... --body-file <abs-file>); NEVER add a redirect just to satisfy this message." >&2
-      else
-        echo "BLOCKED: guard-main-worktree.sh requires awk (via lib/bash-write-targets.sh) to inspect this Bash command's write targets, but awk was not found on PATH." >&2
-      fi
-      exit 2
+      case "$BWT_EXTRACT_STATUS" in
+        3) guard_block unverifiable/awk ;;
+        4) guard_block unsupported/length ;;
+        5) guard_block unverifiable/wc ;;
+        6) guard_block unsupported/brace ;;
+        7) guard_block unsupported/quoted ;;
+        *) guard_block unverifiable/parser ;;
+      esac
     fi
   fi
   if ! RESOLVED_ROOT=$(resolve_path "$ROOT" 2>/dev/null); then
-    echo "BLOCKED: guard-main-worktree.sh could not resolve the repo root ($ROOT) to scope this Bash command's write targets." >&2
-    exit 2
+    guard_block unverifiable/scope
   fi
   # apply_patch relative-target resolution (#1036): computed once,
   # unconditionally (cheap), used only by the relative-target case arm below
   # when BWT_APPLY_PATCH=1. Checked explicitly -- never unchecked command
   # substitution on this security-critical path (root AGENTS.md).
   if ! BWT_CWD=$(pwd) || [ -z "$BWT_CWD" ]; then
-    echo "BLOCKED: guard-main-worktree.sh could not determine its own working directory to resolve a relative apply_patch target." >&2
-    exit 2
+    guard_block unverifiable/patch-cwd
   fi
 
   # apply_patch_cwd_determinable (#1212): can this call's effective working
@@ -1333,11 +1162,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
   # (`>>`, `=>`, `List<Foo>`, "committee", ...) that is not a real write.
   if [ "$BWT_APPLY_PATCH" -eq 0 ] && [ -z "$BWT_TARGETS" ]; then
     if bwt_has_delimited_tee "$TOOL_COMMAND"; then
-      {
-        echo "BLOCKED: guard-main-worktree.sh could not extract this Bash command's write targets (unmodelled construct containing a tee invocation); its target may be relative to the main worktree: $TOOL_COMMAND"
-        echo "Rewrite the command using a plain, directly-parseable tee form targeting the feature worktree (.worktrees/<id>-<desc>/) or a temp path."
-      } >&2
-      exit 2
+      guard_block unsupported/tee
     elif bwt_zero_parse_inert "$TOOL_COMMAND"; then
       # #1084: PROVABLY inert -- the tokenizer completed a clean scan,
       # recognized no path-writing syntax (quoted `>`, an fd-dup, a
@@ -1390,39 +1215,17 @@ elif [ -n "$TOOL_COMMAND" ]; then
                   s = substr(s, 1, idx - 1) nl substr(s, idx + length(t))
               }
             print s
-          }')
+          }') || guard_block unverifiable/parser
+        # A failed or empty scan is no evidence that the roots are absent.
+        [ -n "$BWT_SCAN_TEXT" ] || guard_block unverifiable/parser
       fi
-      # BWT_SCAN_HIT_ROOT records WHICH root actually matched, so the message
-      # below names a string that genuinely appears in the command. Naming
-      # $RESOLVED_ROOT unconditionally would be wrong on the SCOPE_ROOT arm:
-      # in a feature-worktree session $RESOLVED_ROOT is the FEATURE worktree,
-      # which the raw text need not mention at all, leaving the agent chasing
-      # a path that isn't there. Defaults to $RESOLVED_ROOT so the
-      # pre-existing message is byte-identical on the pre-#1072 arms.
-      BWT_SCAN_HIT=0
-      BWT_SCAN_HIT_ROOT="$RESOLVED_ROOT"
       case "$BWT_SCAN_TEXT" in
-        *"$RESOLVED_ROOT"*) BWT_SCAN_HIT=1 ;;
-        *"$ROOT"*) BWT_SCAN_HIT=1 BWT_SCAN_HIT_ROOT="$ROOT" ;;
+        *"$RESOLVED_ROOT"* | *"$ROOT"*) guard_block unsupported/root ;;
       esac
-      if [ "$BWT_SCAN_HIT" -eq 0 ] && [ "$SCOPE_ROOT_OK" -eq 1 ]; then
+      if [ "$SCOPE_ROOT_OK" -eq 1 ]; then
         case "$BWT_SCAN_TEXT" in
-          *"$SCOPE_ROOT"*) BWT_SCAN_HIT=1 BWT_SCAN_HIT_ROOT="$SCOPE_ROOT" ;;
+          *"$SCOPE_ROOT"*) guard_block unsupported/root ;;
         esac
-      fi
-      if [ "$BWT_SCAN_HIT" -eq 1 ]; then
-        {
-          echo "BLOCKED: guard-main-worktree.sh could not extract this Bash command's write targets (unmodelled shell construct), and the raw command text mentions the main worktree root ($BWT_SCAN_HIT_ROOT): $TOOL_COMMAND"
-          echo "If the command DOES write: rewrite it using a plain, directly-parseable redirect (>, >>) or tee form targeting the feature worktree (.worktrees/<id>-<desc>/) or a temp path."
-          # #1084: an agent reading only the line above takes it as an
-          # instruction and invents a write it never intended -- the same
-          # main-worktree mutation the Write|Edit arm's message spends five
-          # lines forbidding. A command reaching here still carries genuine
-          # write-shaped or re-parsing text, but that text can be a second
-          # shell parse (eval, sh -c) rather than any write of its own.
-          echo "If the command performs NO write -- its write-shaped text comes from a re-parsing verb (eval, sh -c, xargs) or a shell-composed construct -- rewrite it without that text, or read files with your client's file-read tooling instead of a shell pipeline. NEVER add a redirect just to satisfy this message, and never route around it with git checkout/stash/apply or by copying files."
-        } >&2
-        exit 2
       fi
       # #1074: home-anchored self-protection scan. Runs AFTER the repo-root
       # scan above, so a command that matches the root scan keeps that
@@ -1433,8 +1236,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
       # `.worktrees/<id>/.claude/settings.json` mentions). See
       # scope_home_mention_hit for the anchors and the accepted false positives.
       if scope_home_mention_hit "$TOOL_COMMAND"; then
-        scope_home_mention_message
-        exit 2
+        guard_block unsupported/home
       fi
     fi
     exit 0
@@ -1450,8 +1252,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
   BWT_CHANGED=""
   if [ "$BWT_APPLY_PATCH" -eq 0 ]; then
     if ! BWT_CHANGED=$(bwt_changed_vars "$TOOL_COMMAND"); then
-      echo "BLOCKED: guard-main-worktree.sh could not determine whether this Bash command changes HOME, PWD, TMPDIR or the working directory before its writes (bwt_changed_vars failed): $TOOL_COMMAND" >&2
-      exit 2
+      guard_block unverifiable/parser
     fi
   fi
 
@@ -1467,20 +1268,15 @@ elif [ -n "$TOOL_COMMAND" ]; then
     # over the supported-expansion allowance.
     if [ "$BWT_APPLY_PATCH" -eq 0 ] && [ -n "$BWT_CHANGED" ]; then
       if ! BWT_CHANGED_VAR=$(bwt_target_changed_var "$BWT_TARGET" "$BWT_CHANGED"); then
-        echo "BLOCKED: guard-main-worktree.sh could not classify the Bash write target '$BWT_TARGET' against the variables this command changes (bwt_target_changed_var failed): $TOOL_COMMAND" >&2
-        exit 2
+        guard_block unverifiable/parser
       fi
       if [ -n "$BWT_CHANGED_VAR" ]; then
-        if [ "$BWT_CHANGED_VAR" = PWD ]; then
-          BWT_CHANGED_WHY="this command changes the working directory or PWD before the write"
-        else
-          BWT_CHANGED_WHY="it expands $BWT_CHANGED_VAR, which is changed by this command before the write"
-        fi
-        {
-          echo "BLOCKED: guard-main-worktree.sh cannot trust the Bash write target '$BWT_TARGET': $BWT_CHANGED_WHY, so this hook's own value is not where bash would write: $TOOL_COMMAND"
-          echo "Use a literal absolute path for this write target (a feature-worktree or temp path); \${TMPDIR:-/tmp}, \$TMPDIR, \$HOME, ~ and \$PWD are honoured only when the same command does not change that variable or, for \$PWD, the directory."
-        } >&2
-        exit 2
+        case "$BWT_CHANGED_VAR" in
+          PWD) guard_block unverifiable/pwd ;;
+          HOME) guard_block unverifiable/home ;;
+          TMPDIR) guard_block unverifiable/tmpdir ;;
+          *) guard_block unverifiable/target ;;
+        esac
       fi
     fi
 
@@ -1509,30 +1305,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
     fi
 
     if [ "$BWT_UNRESOLVED" -eq 1 ]; then
-      # #1036 second review, Fix A: this per-target loop runs for BOTH the
-      # apply_patch and ordinary-tokenizer sources of BWT_TARGETS, but only
-      # the tokenizer's $TOOL_COMMAND is an ordinary shell command safe to
-      # echo in full -- for a recognized apply_patch envelope (BWT_APPLY_PATCH
-      # =1) $TOOL_COMMAND IS the diff body and may itself carry the exact
-      # secret material (e.g. a .env file's contents) a caller upstream just
-      # refused to write (the same leak vector Fix 6 closed for the exit-8
-      # parse-failure message, but reachable here too: an ordinary declared
-      # filename containing '$', a backtick, or '(' -- e.g.
-      # `reports/summary (1).csv` -- reaches this branch on the SUCCESS path,
-      # no malformed envelope required). Name only the first line via
-      # bwt_ap_first_line in that case; the ordinary tokenizer path
-      # (BWT_APPLY_PATCH=0) is unaffected and keeps the full $TOOL_COMMAND,
-      # which was never the leak vector and remains useful context there.
-      if [ "$BWT_APPLY_PATCH" -eq 1 ]; then
-        BWT_MSG_CMD=$(bwt_ap_first_line "$TOOL_COMMAND")
-      else
-        BWT_MSG_CMD="$TOOL_COMMAND"
-      fi
-      {
-        echo "BLOCKED: guard-main-worktree.sh cannot resolve the Bash write target '$BWT_EXPANDED' in: $BWT_MSG_CMD"
-        echo "Use a literal absolute path, or one of \${TMPDIR:-/tmp}, \$TMPDIR, \$HOME, \$PWD."
-      } >&2
-      exit 2
+      guard_block unverifiable/target
     fi
 
     case "$BWT_EXPANDED" in
@@ -1555,11 +1328,9 @@ elif [ -n "$TOOL_COMMAND" ]; then
           # worktree session whose call runs with the repo root as workdir
           # writes a relative AGENTS.md into the MAIN worktree). The join is
           # therefore taken only when the effective directory can be shown to
-          # equal this hook's cwd; otherwise fail closed. The message names
-          # the declared target only, never the diff body.
+          # equal this hook's cwd. Otherwise fail closed without quoting the patch.
           if ! apply_patch_cwd_determinable; then
-            echo "BLOCKED: guard-main-worktree.sh: the effective working directory cannot be determined for the relative apply_patch target '$BWT_EXPANDED' (tool_name must be apply_patch and the payload cwd must be an absolute path equal to this hook's cwd); use an absolute feature-worktree path." >&2
-            exit 2
+            guard_block unverifiable/patch-cwd
           fi
           BWT_ABS="$BWT_CWD/$BWT_EXPANDED"
         else
@@ -1570,18 +1341,13 @@ elif [ -n "$TOOL_COMMAND" ]; then
           # either: `.plans/x` can resolve under a subdirectory rather than
           # the repo root, and an allowlisted-looking relative path can be a
           # symlink to protected source.
-          {
-            echo "BLOCKED: guard-main-worktree.sh cannot verify the relative Bash write target '$BWT_EXPANDED' in: $TOOL_COMMAND"
-            echo "The relative write target cannot be verified against the command's effective cwd or canonicalized safely; use an absolute feature-worktree, plan, or temp path."
-          } >&2
-          exit 2
+          guard_block unverifiable/cwd
         fi
         ;;
     esac
 
     if ! BWT_CANON=$(canonicalize_target "$BWT_ABS"); then
-      echo "BLOCKED: guard-main-worktree.sh refusing to resolve Bash write target $BWT_ABS: an ancestor component is an unresolvable symlink (dangling target or symlink loop)." >&2
-      exit 2
+      guard_block unverifiable/path
     fi
 
     # Repo-scope pre-check (#1072, formerly Q1a): a target outside SCOPE_ROOT
@@ -1598,26 +1364,16 @@ elif [ -n "$TOOL_COMMAND" ]; then
     # above for the full rationale.
     if ! scope_precheck "$BWT_CANON"; then
       if scope_self_protection_denied "$BWT_CANON" "$BWT_ABS"; then
-        scope_self_protection_message "$BWT_CANON"
-        exit 2
+        guard_block policy/session
       fi
       continue # outside the repository entirely -- allowed (#1072).
     fi
 
     if ! bash_target_allowed "$BWT_CANON"; then
       if ( canary_receipt "$BWT_CANON" ) </dev/null >/dev/null 2>&1; then
-        echo "Expected guard check — test write targets the main worktree." >&2
-        exit 2
+        guard_block canary
       fi
-      {
-        echo "BLOCKED: Bash write to $BWT_CANON targets the main worktree, not a feature worktree."
-        echo ""
-        echo "redirect to an absolute path rooted at the feature"
-        echo "worktree — under .worktrees/<id>-<desc>/ — or to a \${TMPDIR:-/tmp} path."
-        echo "If you don't know the worktree path, run 'git worktree list' and use the"
-        echo ".worktrees/<id>-<desc> entry."
-      } >&2
-      exit 2
+      guard_block policy/main
     fi
   done <<BWT_TARGETS_EOF
 $BWT_TARGETS
@@ -1639,8 +1395,7 @@ BWT_TARGETS_EOF
     && scope_home_mention_hit "$TOOL_COMMAND" \
     && { scope_partial_parse_reparse_verb "$TOOL_COMMAND" \
       || bwt_has_delimited_tee "$TOOL_COMMAND"; }; then
-    scope_home_mention_message partial
-    exit 2
+    guard_block unsupported/home-partial
   fi
 
   exit 0
