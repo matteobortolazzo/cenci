@@ -1610,6 +1610,82 @@ lk_case_owner_write_fails() {
     test "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
 }
 
+# Opening the record can succeed but writing it can fail. Limit only the
+# bootstrap child and let printf see the error instead of killing the child.
+# The limit also prevents writing a sleep log, so mark a poll with a directory.
+lk_case_owner_write_error() {
+  hh_setup "$LK_SHELL" lk-owner-write-error
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  # shellcheck disable=SC2016 # the variables expand in the stub
+  printf '%s\n' '#!/bin/sh' 'mkdir -p "$TMPDIR/polled"' 'PATH=/usr/bin:/bin exec sleep "$@"' >"$HH_STUBS/sleep"
+  chmod +x "$HH_STUBS/sleep"
+  # shellcheck disable=SC2016 # the wrapper runs in a child shell
+  LK_WRAP=("$HH_SHELL_PATH" -c 'trap "" XFSZ && ulimit -f 0 || exit 1; exec "$@"' sh)
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC10] the record was created but the write left it empty" \
+    test -f "$LK_LOCK/owner" -a ! -s "$LK_LOCK/owner"
+  hh_assert "$tag [AC10] a failed write leaves the link alone and exits 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC10] a bootstrap never waits for its own failed write" test ! -d "$HH_TMPD/polled"
+}
+
+# uutils 0.10.0 can report success to two simultaneous mkdir callers (#1878).
+# Have the first lock mkdir report success without creating anything. Record
+# exactly what the caller encountered, then delegate every retry to real mkdir.
+lk_duplicate_mkdir_setup() {
+  hh_setup "$LK_SHELL" "$1"
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  # shellcheck disable=SC2016 # the variables expand in the stub
+  printf '%s\n' '#!/bin/sh' \
+    'if [ "$1" = "$XDG_STATE_HOME/cenci/link.lock" ] && [ ! -e "$TMPDIR/duplicate" ]; then' \
+    '  if [ -f "$1/owner" ]; then cat "$1/owner"; elif [ ! -e "$1" ]; then echo released; fi >"$TMPDIR/duplicate"' \
+    '  exit 0' \
+    'fi' \
+    'PATH=/usr/bin:/bin exec mkdir "$@"' >"$HH_STUBS/mkdir"
+  chmod +x "$HH_STUBS/mkdir"
+}
+
+# The winner has written its record and is still in the critical section.
+lk_case_duplicate_mkdir() {
+  local bgpid bad=0 fail0="$fail"
+  lk_duplicate_mkdir_setup lk-duplicate-mkdir
+  lk_sleep_spy
+  lk_hold AC9 "a live peer whose mkdir also succeeded"
+  lk_boot "$LK_CAND" "$HH_TMPD/bg-duplicate.out" &
+  bgpid=$!
+  hh_assert "$tag [AC9] after duplicate mkdir success the contender waits for the holder" \
+    lk_await_polling "$LK_CAND"
+  hh_assert "$tag [AC9] precondition: mkdir reported success for an occupied lock" \
+    test "$(cat "$HH_TMPD/duplicate" 2>/dev/null)" = "$LK_HOLDER $LK_EPOCH"
+  hh_assert "$tag [AC9] duplicate mkdir success leaves the live owner's record intact" \
+    test "$(cat "$LK_LOCK/owner" 2>/dev/null)" = "$LK_HOLDER $LK_EPOCH"
+  hh_assert "$tag [AC9] the contender leaves the link alone while the peer holds the lock" lk_kept
+  rm -rf "$LK_LOCK"
+  wait "$bgpid" || bad=1
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC9] the newer contender links after release and exits 0" \
+    test "$bad" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC9] the contender releases its own lock" test ! -e "$LK_LOCK"
+  [ "$fail" -eq "$fail0" ] || lk_dump_logs
+}
+
+# The winning peer may even finish and remove the directory before the
+# second successful mkdir returns. The late caller still needs to compete.
+lk_case_mkdir_after_release() {
+  lk_duplicate_mkdir_setup lk-mkdir-after-release
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC9] precondition: mkdir reported success for a lock already gone" \
+    test "$(cat "$HH_TMPD/duplicate" 2>/dev/null)" = released
+  hh_assert "$tag [AC9] the late contender retries, links and exits 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC9] losing the directory during acquisition is silent" hh_silent
+  hh_assert "$tag [AC9] the late contender leaves no lock" test ! -e "$LK_LOCK"
+}
+
 # AC9: a live lock holder blocks three concurrent bootstraps (2.30.4, 2.65.0,
 # 2.40.0), then the newest wins. The wait bound is set in whole seconds
 # (date +%s plus 5), so a waiter really waits 4.0 to 5.0 s from its first poll.
@@ -1980,6 +2056,8 @@ for LK_SHELL in bash dash; do
 
   # --- AC9: a live lock holder blocks every bootstrap, then the newest wins -
   lk_case_lock_held
+  lk_case_duplicate_mkdir
+  lk_case_mkdir_after_release
 
   # --- AC10: a stale lock is reclaimed, then the bootstrap links normally ---
   hh_setup "$LK_SHELL" lk-stale-dead-pid
@@ -2050,6 +2128,7 @@ for LK_SHELL in bash dash; do
   lk_bg_wait
 
   lk_case_owner_write_fails
+  lk_case_owner_write_error
 
   # The state root directory is created owner-only when it does not exist yet.
   hh_setup "$LK_SHELL" lk-root-created
