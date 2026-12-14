@@ -1,0 +1,7 @@
+[agents.reviewer-bot]
+description = "A user-defined reviewer"
+config_file = ".codex/agents/reviewer-bot.toml"
+
+[agents.planner]
+description = "A user-tuned planner"
+config_file = ".codex/agents/planner.toml"

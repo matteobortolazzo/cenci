@@ -1,0 +1,16 @@
+# Project Codex settings
+model = "gpt-5.6"
+
+[agents.planner]
+# a note the user added inside a legacy table
+instructions_file = ".codex/agents/planner.toml"
+
+[agents.implementer]
+instructions_file = ".codex/agents/implementer.toml"
+description = "an extra key makes this table a review case"
+
+[agents.critical-reviewer]
+instructions_file = ".codex/agents/critical-reviewer.toml"
+
+[agents.custom-role]
+description = "a role cenci does not know"
