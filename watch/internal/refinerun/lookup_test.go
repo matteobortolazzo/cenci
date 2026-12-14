@@ -811,6 +811,121 @@ func TestLookup_VerifiedHerdrEvidenceMatrix(t *testing.T) {
 	}
 }
 
+// confirmCase is a reservation whose record moves on while its Process probe
+// runs: interfere acts through a second store, as another cenci run would.
+type confirmCase struct {
+	name      string
+	w         world
+	want      State // the verdict when nothing interferes
+	mint      func() (string, error)
+	setup     func(t *testing.T, s *Store, dir string, k Key) (gen string)
+	interfere func(t *testing.T, other *Store, path string, k Key, gen string) error
+}
+
+var testPlacement = Placement{WindowID: testWindow, PaneID: testPane, Container: testContainer, Runtime: testRuntime}
+
+func tmuxLaunch(id string) Launch {
+	return Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: BackendTmux, Socket: testSocket, Session: testSession, LaunchID: id}
+}
+
+func reservedTmux(t *testing.T, s *Store, _ string, k Key) string {
+	return setupRecord(t, s, k, BackendTmux, false)
+}
+
+func confirmOwn(t *testing.T, other *Store, _ string, k Key, gen string) error {
+	return other.Confirm(k, testLaunchID, gen, testPlacement)
+}
+
+// reReserveAndConfirm releases the reservation and confirms a new one for id
+// (a new generation, unless the case fixes the mint).
+func reReserveAndConfirm(id string) func(*testing.T, *Store, string, Key, string) error {
+	return func(t *testing.T, other *Store, _ string, k Key, gen string) error {
+		if err := other.Release(k, testLaunchID, gen); err != nil {
+			return err
+		}
+		res, err := other.Reserve(context.Background(), k, tmuxLaunch(id))
+		if err != nil || res.State != Fresh {
+			return fmt.Errorf("re-Reserve = %v, %v", res.State, err)
+		}
+		return other.Confirm(k, id, res.Record.Generation, testPlacement)
+	}
+}
+
+// interfered is what one Lookup or Reserve returned while tc's interference ran
+// inside its probe, with the record file as the interference left it.
+type interfered struct {
+	res       Result
+	err       error
+	path      string
+	confirmed fileState
+}
+
+func runInterfered(t *testing.T, op string, tc confirmCase) interfered {
+	t.Helper()
+	k := testKey()
+	seams := tc.w.seams()
+	if tc.mint != nil {
+		seams.NewGeneration = tc.mint
+	}
+	var (
+		out     interfered
+		dir     string
+		gen     string
+		hookErr error
+		ran     bool
+		once    sync.Once
+	)
+	duringProcess(&seams, func() {
+		once.Do(func() {
+			ran = true
+			if hookErr = tc.interfere(t, New(dir, Options{Seams: Seams{NewGeneration: tc.mint}}), out.path, k, gen); hookErr == nil {
+				agePath(t, out.path)
+				out.confirmed = snapshot(t, out.path)
+			}
+		})
+	})
+	s, d := newTestStore(t, seams)
+	dir, out.path = d, recordPath(t, d, k)
+	gen = tc.setup(t, s, dir, k)
+
+	out.res, out.err = lookupOrReserve(s, op, k)
+
+	if !ran || hookErr != nil {
+		t.Fatalf("interfering during the probe: ran %v, %v", ran, hookErr)
+	}
+	return out
+}
+
+// A reservation its own launch confirms while a caller probes it is the winning
+// launch making progress, not a replacement: the caller keeps the Starting
+// verdict it reached on the reservation, and nothing is written, so a Reserve
+// never lays its own reservation over the confirmed record.
+func TestLookupAndReserve_ReservationConfirmedByItsOwnLaunchDuringTheProbeStaysStarting(t *testing.T) {
+	tc := confirmCase{"live reserver", world{reserverStart: testStart}, Starting, nil, reservedTmux, confirmOwn}
+	t.Run("control", func(t *testing.T) {
+		s, _ := newTestStore(t, tc.w.seams())
+		tc.setup(t, s, "", testKey())
+		if res, err := s.Lookup(context.Background(), testKey()); err != nil || res.State != Starting {
+			t.Fatalf("uninterfered Lookup = %v (%q), %v; want starting", res.State, res.Reason, err)
+		}
+	})
+	for _, op := range []string{"Lookup", "Reserve"} {
+		t.Run(op, func(t *testing.T) {
+			got := runInterfered(t, op, tc)
+			rec := got.res.Record
+			if got.err != nil || got.res.State != Starting {
+				t.Fatalf("%s = %v (%q), %v; want starting", op, got.res.State, got.res.Reason, got.err)
+			}
+			// The snapshot's reservation, not the re-read confirmed record.
+			if rec.LaunchID != testLaunchID || rec.Generation != "" || rec.Status != StatusReserved ||
+				rec.WindowID != "" || rec.PaneID != "" || rec.Address != "" {
+				t.Errorf("record = %+v; want the reserved record, launch ID set, generation and placement empty", rec)
+			}
+			assertUnchanged(t, got.path, got.confirmed)
+		})
+	}
+}
+
 // A run whose Confirm could not read its evidence is confirmed with every evidence
 // field empty and is never verified: a matching Core terminal is Unknown, never
 // Active. Such a run is Exited only when its container proves the launch dead; a
@@ -924,6 +1039,55 @@ func TestLookup_LegacyHerdrRecordsKeepTheAddressProbeRule(t *testing.T) {
 					return
 				}
 				assertUnchanged(t, path, before)
+			})
+		}
+	}
+}
+
+// Only the exact move the fix exempts keeps its verdict: a same-run reserved to
+// confirmed move whose verdict was Starting. Every other change the probe sees
+// is still Unknown with the record kept byte-identical, including the verdicts
+// the exemption must not cover and each identity term of its guard.
+func TestLookupAndReserve_RecordConfirmedDuringTheProbeIsKeptAndUnknownUnlessTheLiveReservationIsStarting(t *testing.T) {
+	live := world{reserverStart: testStart}
+	fixedGen := func() (string, error) { return testGeneration, nil }
+	cases := []confirmCase{
+		{"dead reserver, exited", world{named: named(testSession, "41-refine")}, Exited, nil, reservedTmux, confirmOwn},
+		{"dead reserver with its own window, unknown", world{named: named(testSession, "42-refine")}, Unknown, nil, reservedTmux, confirmOwn},
+		{"same launch ID, new generation", live, Starting, nil, reservedTmux, reReserveAndConfirm(testLaunchID)},
+		{"another launch ID, same generation", live, Starting, fixedGen, reservedTmux, reReserveAndConfirm(otherLaunchID)},
+		{"schema 1 record", live, Starting, nil,
+			func(t *testing.T, _ *Store, dir string, k Key) string {
+				writeRecordFile(t, dir, k, legacyRecordJSON(t, k, BackendTmux, false))
+				return ""
+			},
+			func(t *testing.T, _ *Store, path string, k Key, _ string) error {
+				return os.WriteFile(path, legacyRecordJSON(t, k, BackendTmux, true), 0o600)
+			}},
+		// Schema 2 is legacy since #1799. Its fixture carries the same generation
+		// reserved and confirmed, so only the guard's schema term refuses it.
+		{"schema 2 record", live, Starting, nil,
+			func(t *testing.T, _ *Store, dir string, k Key) string {
+				writeRecordFile(t, dir, k, legacyRecordJSONSchema(t, 2, k, BackendTmux, false))
+				return ""
+			},
+			func(t *testing.T, _ *Store, path string, k Key, _ string) error {
+				return os.WriteFile(path, legacyRecordJSONSchema(t, 2, k, BackendTmux, true), 0o600)
+			}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name+", control", func(t *testing.T) {
+			s, dir := newTestStore(t, tc.w.seams())
+			tc.setup(t, s, dir, testKey())
+			if res, err := s.Lookup(context.Background(), testKey()); err != nil || res.State != tc.want {
+				t.Fatalf("uninterfered Lookup = %v (%q), %v; want %v", res.State, res.Reason, err, tc.want)
+			}
+		})
+		for _, op := range []string{"Lookup", "Reserve"} {
+			t.Run(tc.name+", "+op, func(t *testing.T) {
+				got := runInterfered(t, op, tc)
+				assertChangedUnknown(t, op, got.res, got.err)
+				assertUnchanged(t, got.path, got.confirmed)
 			})
 		}
 	}

@@ -1,0 +1,3 @@
+[agents.planner]
+instructions_file = ".codex/agents/planner.toml"
+model = "gpt-5.6"

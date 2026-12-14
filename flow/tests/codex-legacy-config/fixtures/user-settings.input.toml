@@ -1,0 +1,21 @@
+model = "gpt-5.6"
+approval_policy = "on-request"
+
+[agents]
+max_threads = 4
+max_depth = 1
+
+[agents.planner]
+instructions_file = ".codex/agents/planner.toml"
+
+[agents.implementer]
+instructions_file = ".codex/agents/implementer.toml"
+
+[plugins]
+cenci = true
+
+[agents.context-gatherer]
+instructions_file = ".codex/agents/context-gatherer.toml"
+
+[features]
+multi_agent = true

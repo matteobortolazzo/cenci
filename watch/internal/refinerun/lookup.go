@@ -153,10 +153,12 @@ func (s *Store) snapshot(name string, k Key, onEmpty func() error) (Record, bool
 
 // apply acts on the verdict reached about snap. Under the lock it re-reads the
 // key's record and acts only when it is still snap (same launch ID, generation,
-// schema and status); a record that is gone or differs is kept and the result
-// is Unknown. On a proven exit it deletes the record and, when replace is set
-// (Reserve), writes replace and returns Fresh. A returned Record other than a
-// Fresh one has its generation zeroed.
+// schema and status). A reservation its own launch confirmed during the probe
+// (confirmedByOwnLaunch) keeps its Starting verdict, built from snap, and
+// nothing is written. Any other record that is gone or differs is kept and the
+// result is Unknown. On a proven exit it deletes the record and, when replace is
+// set (Reserve), writes replace and returns Fresh. A returned Record other than
+// a Fresh one has its generation zeroed.
 func (s *Store) apply(name string, k Key, snap Record, state State, reason string, replace *Record) (Result, error) {
 	public := snap
 	public.Generation = ""
@@ -165,6 +167,9 @@ func (s *Store) apply(name string, k Key, snap Record, state State, reason strin
 		cur, ok, err := s.read(name, k)
 		if err != nil {
 			return err
+		}
+		if ok && confirmedByOwnLaunch(cur, snap, state) {
+			return nil
 		}
 		if !ok || !sameRun(cur, snap) {
 			res = result(Unknown, reasonChanged, Record{})
@@ -197,6 +202,18 @@ func (s *Store) apply(name string, k Key, snap Record, state State, reason strin
 func sameRun(cur, snap Record) bool {
 	return cur.LaunchID == snap.LaunchID && cur.Generation == snap.Generation &&
 		cur.Schema == snap.Schema && cur.Status == snap.Status
+}
+
+// confirmedByOwnLaunch reports whether cur is snap's own reservation, confirmed
+// by its launch while a Starting verdict was being reached on it: a current
+// schema reserved snap and a confirmed cur with the same launch ID, generation
+// and schema. That is the winning launch making progress, not a replacement. A
+// legacy schema record (no generation) never qualifies, and neither does any
+// other verdict, so every other change stays Unknown.
+func confirmedByOwnLaunch(cur, snap Record, state State) bool {
+	return state == Starting && snap.Status == StatusReserved && cur.Status == StatusConfirmed &&
+		snap.Schema == schemaVersion && cur.Schema == snap.Schema &&
+		cur.LaunchID == snap.LaunchID && cur.Generation == snap.Generation
 }
 
 // verdict is a three-value answer from one probe: was it proven, disproven or

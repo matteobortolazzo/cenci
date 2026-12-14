@@ -1578,6 +1578,7 @@ assert_before "$refine_md" "refine canary before the shared question policy" "$C
 configure_md="${ROOT}/skills/configure/codex.md"
 assert_before "$configure_md" "configure canary before the config write" "$CANARY_REF" 'write `.cenci/config.json`'
 assert_before "$configure_md" "configure canary before the agent install" "$CANARY_REF" 'Install missing native agents'
+assert_before "$configure_md" "configure canary before the legacy config cleanup" "$CANARY_REF" '**Legacy `.codex/config.toml` tables.**'
 maintain_md="${ROOT}/skills/maintain/codex.md"
 assert_before "$maintain_md" "maintain canary before the backlog apply path" "$CANARY_REF" 'Mode `backlog` uses a different apply path'
 assert_before "$maintain_md" "maintain canary before the goal create step" "$CANARY_REF" 'Verify `apply` read the approved apply plan'
