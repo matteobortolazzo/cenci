@@ -6195,6 +6195,10 @@ When Core is available, `herdr` adds `refreshed_at`, `stale`, `total`,
 flag, connection state, counts and `agents`. Each agent has an opaque ID,
 full terminal address, client, safe name, status, helper flag and freshness.
 Very large views set `truncated`. Counts still describe the full view.
+If a helper alert would be cut off, its terminal's retained root shows
+the strongest missing alert (`failed` before `blocked`). A visible helper
+with that alert keeps the root's original status intact. A hook whose
+entire terminal is absent remains separate because it cannot be matched.
 
 `text` and `tooltip` combine local activity and Herdr for existing plugins.
 `local_text` and `local_tooltip` let plugins render those groups separately.

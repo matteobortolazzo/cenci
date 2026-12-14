@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 )
 
 // Only these display hints cross the sandbox boundary. Neither value grants
@@ -27,6 +28,19 @@ func TerminalScope(endpoint string) string {
 }
 
 var scopePattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+// ValidLocator checks a display address against the original machine identity.
+// In particular a sanitized name must never become a valid address prefix.
+func ValidLocator(name string, local bool, address string) bool {
+	if !validLocator(address) {
+		return false
+	}
+	prefix, _, remote := strings.Cut(address, "/")
+	if local {
+		return name == "local" && !remote
+	}
+	return remote && name == prefix
+}
 
 // ValidTerminalHint accepts only a local address and endpoint fingerprint.
 // The terminal number is at most 13 base-36 digits.

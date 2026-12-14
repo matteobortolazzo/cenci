@@ -200,6 +200,32 @@ func TestHerdrWidgetStaleAndTruncated(t *testing.T) {
 	}
 }
 
+func TestHerdrWidgetValidatesOriginalLocator(t *testing.T) {
+	for _, tt := range []struct {
+		machine, address string
+		local, valid     bool
+	}{
+		{"bad/name", "unknown/t3", false, false},
+		{"unknown", "unknown/t3", false, true},
+		{"--peer", "--peer/t3", false, false},
+		{"t1", "t1/t3", false, false},
+		{"box", "box/t3", false, true},
+		{"box", "box/token", false, false},
+		{"box", "t3", true, false},
+		{"local", "t3", true, true},
+		{"local", "box/t3", true, false},
+	} {
+		snap := herdrSnapshot("done")
+		m := &snap.Herdr.Machines[0]
+		m.Name, m.Local, m.Agents[0].Terminal = tt.machine, tt.local, tt.address
+		a := Format(snap, testConfig()).Herdr.Machines[0].Agents[0]
+		if tt.valid && (a.Stale || a.Terminal != tt.address || a.Status != "done") ||
+			!tt.valid && (!a.Stale || a.Terminal != "unknown" || a.Status != "unknown") {
+			t.Errorf("%+v: wrong locator: %+v", tt, a)
+		}
+	}
+}
+
 func TestHerdrWidgetRejectsUntrustedFields(t *testing.T) {
 	snap := herdrSnapshot("idle")
 	m := &snap.Herdr.Machines[0]

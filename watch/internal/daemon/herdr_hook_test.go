@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,42 @@ import (
 )
 
 const hookScope = "1234567890abcdef1234567890abcdef"
+
+func TestHerdrTruncatedHelperDoesNotDoubleCountHook(t *testing.T) {
+	v := twoCores()
+	delete(v.Machines, "box")
+	delete(v.Machines, "away")
+	a := v.Terminals["t3"]
+	a.Status.State = "working"
+	a.Records = herdr.Records{"one": {App: "codex", State: "blocked"}}
+	v.Terminals["t3"] = a
+	s := watch.StateSnapshot{
+		Windows: []watch.WindowState{{Agent: "codex", HerdrTerminal: "t3", Status: "need-input"}},
+		Summary: watch.StatusSummary{Total: 1, NeedInput: 1}, Herdr: projectHerdr(v),
+	}
+	// Leave room for only the root and the truncation marker.
+	s.Herdr.Truncated = true
+	s.Herdr.Machines[0].Agents = s.Herdr.Machines[0].Agents[:1]
+	base, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Windows[0].TaskName = strings.Repeat("x", 65535-len(base))
+	s.Herdr = projectHerdr(v)
+	path := shortSocketPath(t)
+	srv, err := ipc.NewServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go srv.Accept(t.Context())
+	srv.Broadcast(s)
+	got := awaitSnapshot(t, path, "truncated Core", func(s *watch.StateSnapshot) bool { return s.Herdr != nil })
+	out := status.Format(got, status.Config{SymbolNeedInput: "!"})
+	if !got.Herdr.Truncated || out.SessionCount == nil || *out.SessionCount != 1 || out.Text != "Herdr 1 ! 1 ?" {
+		t.Fatalf("expected one terminal needing attention, got %q with %d unmatched windows", out.Text, len(status.ForDisplay(got).Windows))
+	}
+}
 
 func TestHerdrHookDoesNotFollowTerminalReuse(t *testing.T) {
 	for _, change := range []string{"new foreground process", "root disappears", "switch Core"} {

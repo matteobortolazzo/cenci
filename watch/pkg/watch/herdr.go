@@ -28,6 +28,8 @@ type HerdrMachine struct {
 // HerdrAgent describes a program or one of its helper records. ID is an
 // opaque display key. Terminal is a full Core address (t3 locally, box/t3
 // remotely). Status is working, idle, blocked, done, failed or unknown.
+// In a truncated view a root can carry the strongest alert from omitted
+// helpers on its terminal so clients still see the need for attention.
 // A done turn makes no claim about the workflow or process having finished.
 type HerdrAgent struct {
 	// RepoKey is a board display hint for numbered cenci runs. It is the
