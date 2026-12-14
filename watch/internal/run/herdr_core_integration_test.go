@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 )
 
@@ -116,7 +117,7 @@ func TestHerdrCoreDuplicateRefineName(t *testing.T) {
 	const name = "42-refine"
 	launch := func(launchID string) coreRun {
 		t.Helper()
-		return run(herdrArgs(dir, name, "", "", launchID, "", []string{"sleep", "600"})...)
+		return run(herdrArgs(dir, name, "", "", launchID, herdrLabels{}, []string{"sleep", "600"})...)
 	}
 
 	first := launch("0123456789abcdef0123456789abcdef")
@@ -186,6 +187,7 @@ func TestHerdrCoreDuplicateRefineName(t *testing.T) {
 // also records the `get --json` shape the lookup parses: `labels` is an object of
 // string values.
 func TestHerdrCoreSpaceLabel(t *testing.T) {
+	t.Setenv("HC_SOCKET", "")
 	c := startIsolatedCore(t)
 	const space = "s3"
 
@@ -223,28 +225,38 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 		t.Errorf("SpaceOf(%s) = (%q, true) for a terminal without the label, want no space", plainReceipt.Address, id)
 	}
 
-	// `cenci run --dry-run` from the app terminal resolves an argv carrying the id.
+	// A numbered run carries both the app space and the launch directory's
+	// repository digest. Keep a harmless client running while Core is queried.
 	t.Setenv("HC_TERMINAL_ID", appReceipt.Address)
+	exectest.WriteExecutable(t, filepath.Join(c.bin, "cenci"), "#!/bin/sh\nexec sleep 600\n")
+	repo := rcRepo(t, "checkout", "git@github.com:Acme/Widgets.git")
+	const digest = "d782c874402305a00adcd10a58001c70"
 	var out bytes.Buffer
 	opts := noConfigOpts(t)
-	opts.Workflow, opts.Ticket, opts.Backend, opts.Dir, opts.DryRun, opts.Out = "refine", "42", "herdr", c.dir, true, &out
+	opts.Workflow, opts.Ticket, opts.Backend, opts.Dir, opts.DryRun, opts.Out = "refine", "42", "herdr", repo, true, &out
 	if err := Run(opts, &mockCtrl{session: "work"}); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
-	if want := "--label cenci=42-refine --label herdr.space=" + space + " --"; !strings.Contains(out.String(), want) {
+	if want := "--label cenci=42-refine --label herdr.space=" + space + " --label cenci.repo=" + digest + " --label cenci.agent=claude --"; !strings.Contains(out.String(), want) {
 		t.Errorf("dry run = %q, want it to contain %q", out.String(), want)
 	}
 
-	// The real launch argv, label included, is accepted by Core and the new terminal
-	// carries both labels.
-	launched := c.mustRun(herdrArgs(c.dir, "42-refine", "", "", "", space, []string{"sleep", "600"})...)
-	var launchedReceipt struct {
-		Address string `json:"address"`
+	out.Reset()
+	opts.DryRun = false
+	if err := Run(opts, &mockCtrl{session: "work"}); err != nil {
+		t.Fatalf("launch: %v", err)
 	}
-	if err := json.Unmarshal([]byte(launched), &launchedReceipt); err != nil || !herdrLocalAddress.MatchString(launchedReceipt.Address) {
-		t.Fatalf("launch receipt = %q, want a JSON object with a terminal address", launched)
+	address := strings.TrimSpace(out.String())
+	if !herdrLocalAddress.MatchString(address) {
+		t.Fatalf("launch output = %q, want a terminal address", address)
 	}
-	if id, ok := herdr.SpaceOf(context.Background(), launchedReceipt.Address); !ok || id != space {
-		t.Errorf("SpaceOf(%s) of the launched terminal = (%q, %v), want (%q, true)", launchedReceipt.Address, id, ok, space)
+	if id, ok := herdr.SpaceOf(context.Background(), address); !ok || id != space {
+		t.Errorf("SpaceOf(%s) of the launched terminal = (%q, %v), want (%q, true)", address, id, ok, space)
+	}
+	got = c.mustRun("get", address, "--json")
+	record.Labels = nil
+	if err := json.Unmarshal([]byte(got), &record); err != nil || record.Labels["cenci"] != "42-refine" ||
+		record.Labels["cenci.repo"] != digest || record.Labels["cenci.agent"] != "claude" {
+		t.Errorf("launched terminal labels = %v (err %v), want the ticket, repository and agent", record.Labels, err)
 	}
 }

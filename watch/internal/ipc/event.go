@@ -23,6 +23,10 @@ type HookEvent struct {
 	// BackgroundTasksActive means Stop reported active tasks, not just
 	// scheduled wakeups. Silence cannot prove that these tasks completed.
 	BackgroundTasksActive bool `json:"background_tasks_active,omitempty"`
+	// Optional display hint for paneless main-agent hooks. The daemon checks
+	// the pair at ingest and never broadcasts the endpoint fingerprint.
+	HerdrTerminal string `json:"herdr_terminal,omitempty"`
+	HerdrScope    string `json:"herdr_scope,omitempty"`
 	// PostModelSwitch fields (#1179). Models, source and agent type are
 	// validated by `cenci notify` and again by the daemon (the event socket also
 	// receives events from containers); an invalid value is replaced by a
@@ -39,6 +43,17 @@ type HookEvent struct {
 	AncestryPIDs         []string `json:"ancestry_pids,omitempty"`
 	AncestrySingleClient bool     `json:"ancestry_single_client,omitempty"`
 	Timestamp            string   `json:"timestamp"`
+}
+
+// SetHerdrHint adds a display hint to a fully assembled hook only when the
+// event and its trailing newline still fit in the receiver's one-line frame.
+func (e *HookEvent) SetHerdrHint(terminal, scope string) {
+	e.HerdrTerminal, e.HerdrScope = terminal, scope
+	if terminal != "" {
+		if data, err := json.Marshal(e); err != nil || len(data) >= eventMaxBytes {
+			e.HerdrTerminal, e.HerdrScope = "", ""
+		}
+	}
 }
 
 // pendingCloseKind is the "kind" discriminator value for a PendingClose

@@ -3,6 +3,8 @@ package run
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,11 +12,13 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"strings"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 )
 
 var herdrLocalAddress = regexp.MustCompile(`^t[0-9a-z]+$`)
@@ -47,18 +51,62 @@ const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTEND
 const herdrRemoteLaunchScript = herdrLaunchEnvSetup +
 	`export ` + sandbox.RunLaunchIDEnvName + `="$3"; shift 3; exec "$@"`
 
+type herdrLabels struct {
+	space, repo, agent string
+}
+
+// herdrBoardLabels supplies display hints for numbered launches. A free-text
+// task can have a numbered-looking slug, so check the ticket used for naming.
+// The repository digest lets another machine match a GitHub ticket without
+// putting the origin URL, owner/name or checkout path in a terminal label.
+func herdrBoardLabels(dir, ticket, agent string, request remoteRequest) herdrLabels {
+	var labels herdrLabels
+	fields := strings.Fields(ticket)
+	if len(fields) == 0 {
+		return labels
+	}
+	if _, ok := leadingTicketNumber(strings.TrimPrefix(fields[0], "#")); !ok {
+		return labels
+	}
+	if agent == "claude" || agent == "codex" {
+		labels.agent = agent
+	}
+	repo, github := request.identity.Repo, request.github
+	if !request.originRead {
+		// Metadata alone must never refuse a launch or expose a Git diagnostic.
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		id, ok, err := ticketstate.ResolveLaunch(ctx, dir)
+		if err != nil {
+			return labels
+		}
+		repo, github = id.Repo, ok
+	}
+	if github && repo.Owner != "" && repo.Name != "" {
+		sum := sha256.Sum256([]byte(strings.ToLower(repo.Owner + "/" + repo.Name)))
+		labels.repo = hex.EncodeToString(sum[:16])
+	}
+	return labels
+}
+
 // herdrArgs builds the herdr-core argv. launchID is "" for every launch but a
 // reserved Remote Control one, which also names the terminal (--name) so a
 // reserver that died before Confirm can still find it (refinerun.Store probes
-// the name); the --label stays as it always was. space is "" or the validated
+// the name). labels.space is "" or the validated
 // Herdr app space of the calling terminal (#1778): it adds one `--label
 // herdr.space=<id>` right after the cenci label, which makes the app show the new
 // terminal as a tab of that space. It is one argv element; no herdr.tab label is
 // ever added, so the app creates the tab.
-func herdrArgs(dir, name, pin, hostProfile, launchID, space string, argv []string) []string {
+func herdrArgs(dir, name, pin, hostProfile, launchID string, labels herdrLabels, argv []string) []string {
 	args := []string{"--json", "run", "--bg", "--no-parent", "--cwd", dir, "--label", "cenci=" + name}
-	if space != "" {
-		args = append(args, "--label", herdrSpaceLabel+space)
+	if labels.space != "" {
+		args = append(args, "--label", herdrSpaceLabel+labels.space)
+	}
+	if labels.repo != "" {
+		args = append(args, "--label", "cenci.repo="+labels.repo)
+	}
+	if labels.agent != "" {
+		args = append(args, "--label", "cenci.agent="+labels.agent)
 	}
 	if launchID == "" {
 		args = append(args, "--", "/bin/sh", "-c", herdrLaunchScript, "cenci-run", pin, hostProfile)
@@ -132,15 +180,10 @@ func (h *heldStderr) flush() {
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
 //
-// remoteControl is the Remote Control session name (#1645), or "" when the
-// opt-in is off, which leaves every byte of the output unchanged. argv already
-// carries the name; this only adds the "requested" line to the dry run and the
-// note to stderr once the terminal exists. source is the dry run's
-// `remote-control source:` value (#1703), or "" for no such line; only the dry run
-// prints it, and the soft `off:` line was already printed by run.
+// request carries the Remote Control session name (#1645) and dry-run source
+// (#1703). argv already carries the name. The soft off line was printed by run.
 //
-// reserving is non-nil only for a real (not dry-run) Remote Control launch
-// (#1659): the run is then reserved before the terminal is created, and either
+// A real Remote Control run (#1659) is reserved before terminal creation, and either
 // released or confirmed after it. When a worker or a run already holds the
 // issue, *result holds that state and nothing is launched. The address is printed
 // only once the run is confirmed.
@@ -152,7 +195,8 @@ func (h *heldStderr) flush() {
 // A reserved launch that Core refuses while a live terminal already holds the
 // terminal name (Core keeps --name unique among live terminals) fails with one
 // line naming the cause and the fix instead of Core's own stderr (#1669).
-func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance, remoteControl, source string, out io.Writer, ensureDaemon func(), reserving *remoteIdentity, result *RemoteResult) error {
+func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance string, request remoteRequest, ticket, agent string, out io.Writer, ensureDaemon func(), result *RemoteResult) error {
+	remoteControl := request.identity.Name
 	dir, err := launchRepoDir(opts.Dir)
 	if err != nil {
 		return fmt.Errorf("resolving Herdr working directory: %w", err)
@@ -168,15 +212,16 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 	if remoteControl != "" && opts.Workflow == refinerun.WorkflowImplement {
 		pin = "1"
 	}
-	// The dry run reads the same space the launch would, so its command matches it.
-	space := callerSpace(opts)
-	args := herdrArgs(dir, name, pin, hostProfile, "", space, argv)
+	// Compute labels once for the dry run, plain launch or reserved launch.
+	labels := herdrBoardLabels(dir, ticket, agent, request)
+	labels.space = callerSpace(opts)
+	args := herdrArgs(dir, name, pin, hostProfile, "", labels, argv)
 	if opts.DryRun {
 		text := fmt.Sprintf("backend: herdr\nterminal: %s\ncommand: herdr-core %s\ntemplate: %s\n", name, shellJoin(args), provenance)
 		if remoteControl != "" {
 			text += remoteControlLine(remoteControl) + "\n"
 		}
-		if source != "" {
+		if source := request.dryRunSource(opts); source != "" {
 			text += remoteControlSourceLine(source) + "\n"
 		}
 		_, err := io.WriteString(out, text)
@@ -187,8 +232,8 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 		return fmt.Errorf("locating Herdr Core launcher: %w", err)
 	}
 	var rr *remoteRun
-	if reserving != nil {
-		if rr, err = newRemoteRun(opts, *reserving, refinerun.BackendHerdr, "", ""); err != nil {
+	if remoteControl != "" {
+		if rr, err = newRemoteRun(opts, request.identity, refinerun.BackendHerdr, "", ""); err != nil {
 			return err
 		}
 		res, launch, err := rr.admit()
@@ -199,7 +244,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance,
 			*result = res
 			return nil
 		}
-		args = herdrArgs(dir, name, pin, hostProfile, rr.launchID, space, argv)
+		args = herdrArgs(dir, name, pin, hostProfile, rr.launchID, labels, argv)
 	}
 	ensureDaemon()
 	// run --bg only waits for Core to create the terminal. The agent remains

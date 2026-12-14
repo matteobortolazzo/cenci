@@ -13,7 +13,11 @@ import (
 
 func (d *Daemon) broadcast() {
 	if d.ipc != nil {
-		d.ipc.Broadcast(d.buildSnapshot())
+		// Only subscribers receive Core observations. Cleanup and other
+		// operational callers of buildSnapshot see only the local registry.
+		snap := d.buildSnapshot()
+		snap.Herdr = d.herdrView
+		d.ipc.Broadcast(snap)
 	}
 }
 
@@ -67,6 +71,9 @@ func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 			// Paneless (or window unknown): no tmux fields; the task name is
 			// the only display name available.
 			w.WindowName = sess.TaskName
+			if d.herdrScope != "" && d.herdrScope == sess.HerdrScope && sess.TmuxPane == "" && !sess.Unproven {
+				w.HerdrTerminal = sess.HerdrTerminal
+			}
 		}
 		e.w = w
 		entries = append(entries, e)

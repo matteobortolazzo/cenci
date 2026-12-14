@@ -151,6 +151,7 @@ func (d *Daemon) applyBind(req ipc.BindRequest) ipc.BindResponse {
 	}
 
 	sess.Binding = &frontend.PaneBinding{Socket: socket, Pane: req.TmuxPane, ServerPID: req.TmuxServerPID}
+	sess.HerdrTerminal, sess.HerdrScope = "", ""
 	sess.TmuxPane, sess.TmuxSocket = req.TmuxPane, socket
 	sess.TmuxServerPID, sess.RequireServerPID = req.TmuxServerPID, true
 	// A binding outranks any process-ancestry proof (#1530): the bound pane is

@@ -124,6 +124,63 @@ func TestResolveOriginShapes(t *testing.T) {
 	}
 }
 
+// A host-agnostic identity remains usable by existing callers. Only an
+// unambiguous github.com origin can identify the ticket on an external board.
+func TestResolveLaunchSeparatesGitHubOrigins(t *testing.T) {
+	for _, tc := range []struct {
+		origin string
+		github bool
+	}{
+		{"https://user:" + leakToken + "@GitHub.com/acme/widgets.git/", true},
+		{"ssh://git@github.com:22/acme/widgets.git", true},
+		{"git@github.com:acme/widgets.git", true},
+		{"github.com:acme/widgets", true},
+		{"git@github.com.example.net:acme/widgets.git", false},
+		{"ssh://git@github-work/acme/widgets.git", false},
+		{"https://github.com@other.example/acme/widgets", false},
+		{"https://github.com/group/acme/widgets", false},
+		{"file:///github.com/acme/widgets", false},
+	} {
+		top := newGitRepo(t, tc.origin)
+		got, github, err := ResolveLaunch(context.Background(), top)
+		if err != nil || got.Repo != (Repo{Owner: "acme", Name: "widgets"}) || github != tc.github {
+			t.Errorf("ResolveLaunch(%q) = %+v, %v, %v; want acme/widgets, github=%v", redactURL(tc.origin), got, github, err, tc.github)
+		}
+	}
+}
+
+func TestResolveLaunchKeepsFirstFetchIdentityWhenMultipleOriginsPreventMatching(t *testing.T) {
+	top := newGitRepo(t, "git@github.com:acme/widgets.git")
+	runRealGit(t, top, "remote", "set-url", "--add", "origin", "git@github.com:team/other.git")
+	calls := installRecordingGit(t)
+	got, github, err := ResolveLaunch(context.Background(), top)
+	if err != nil || github || got.Repo != (Repo{Owner: "acme", Name: "widgets"}) || calls() != 2 {
+		t.Errorf("ResolveLaunch = %+v, %v, %v, %d calls; want acme/widgets, no unambiguous GitHub origin, two git calls", got, github, err, calls())
+	}
+}
+
+func TestResolveLaunchDoesNotAttributeAnInheritedGitDirectory(t *testing.T) {
+	caller := newGitRepo(t, "git@github.com:acme/widgets.git")
+	target := newGitRepo(t, "git@github.com:team/other.git")
+	t.Setenv("GIT_DIR", filepath.Join(caller, ".git"))
+	_, github, _ := ResolveLaunch(context.Background(), target)
+	if github {
+		t.Fatal("an inherited GIT_DIR must not supply a launch label for another checkout")
+	}
+}
+
+func TestResolveLaunchNeverLabelsATrimmedSibling(t *testing.T) {
+	isolateGit(t)
+	parent := t.TempDir()
+	for _, name := range []string{"repo", "repo "} {
+		runRealGit(t, parent, "init", "-q", name)
+	}
+	runRealGit(t, filepath.Join(parent, "repo"), "remote", "add", "origin", "git@github.com:acme/widgets.git")
+	if _, github, _ := ResolveLaunch(context.Background(), filepath.Join(parent, "repo ")); github {
+		t.Fatal("the repository without an origin received its sibling's label")
+	}
+}
+
 // TestResolveRejectsInvalidDirWithoutAnyGitCall: the recorded dir is trusted
 // only as an absolute, existing directory. Every other shape is rejected
 // before git ever runs.

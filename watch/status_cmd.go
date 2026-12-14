@@ -109,12 +109,15 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 		fmt.Fprintf(&b, "sessions: unavailable (error reading snapshot: %v)\n", err)
 	case snap == nil:
 		fmt.Fprintf(&b, "sessions: unavailable (daemon not reachable)\n")
-	case len(snap.Windows) == 0:
-		fmt.Fprintf(&b, "sessions: none\n")
 	default:
-		fmt.Fprintf(&b, "sessions (%d):\n", len(snap.Windows))
+		display := status.ForDisplay(snap)
+		if len(display.Windows) != 0 {
+			fmt.Fprintf(&b, "sessions (%d):\n", len(display.Windows))
+		} else if display.Herdr == nil {
+			b.WriteString("sessions: none\n")
+		}
 		unprovenCodex := false
-		for _, w := range snap.Windows {
+		for _, w := range display.Windows {
 			fmt.Fprintf(&b, "  %s\n", status.FormatSessionLine(w, status.Identity))
 			if w.Association == watch.AssociationUnproven {
 				fmt.Fprintf(&b, "    %s\n", bindHint(w.SessionID))
@@ -122,22 +125,13 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 					unprovenCodex = true
 				}
 			}
-			for _, sw := range w.ModelSwitches {
-				// The snapshot comes from a socket, so the values are
-				// sanitized again before they reach the terminal.
-				fmt.Fprintf(&b, "    %s\n", modelswitch.FormatLine(
-					modelswitch.SanitizeModel(sw.FromModel), modelswitch.SanitizeModel(sw.ToModel),
-					sw.Subagent, modelswitch.SanitizeAgentType(sw.AgentType), sw.Fallback))
-			}
-			if w.ModelSwitchesMore > 0 {
-				fmt.Fprintf(&b, "    %s\n", modelswitch.FormatMore(w.ModelSwitchesMore))
-			}
-			if w.NativeMeasurement != nil {
-				renderNativeLines(&b, w.NativeMeasurement, now)
-			}
+			renderSessionDetails(&b, w, now)
 		}
 		if unprovenCodex && runtime.GOOS == "linux" {
 			b.WriteString("For automatic pane detection in a new tmux session, launch 'codex --no-daemon'.\n")
+		}
+		if display.Herdr != nil {
+			renderHerdr(&b, display, now)
 		}
 	}
 
@@ -152,6 +146,54 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 	b.WriteString(renderBabysitSection())
 
 	return b.String()
+}
+
+func renderSessionDetails(b *strings.Builder, w watch.WindowState, now time.Time) {
+	for _, sw := range w.ModelSwitches {
+		// The snapshot comes from a socket, so the values are
+		// sanitized again before they reach the terminal.
+		fmt.Fprintf(b, "    %s\n", modelswitch.FormatLine(
+			modelswitch.SanitizeModel(sw.FromModel), modelswitch.SanitizeModel(sw.ToModel),
+			sw.Subagent, modelswitch.SanitizeAgentType(sw.AgentType), sw.Fallback))
+	}
+	if w.ModelSwitchesMore > 0 {
+		fmt.Fprintf(b, "    %s\n", modelswitch.FormatMore(w.ModelSwitchesMore))
+	}
+	if w.NativeMeasurement != nil {
+		renderNativeLines(b, w.NativeMeasurement, now)
+	}
+}
+
+func renderHerdr(b *strings.Builder, d status.Display, now time.Time) {
+	v := d.Herdr
+	attention := v.Attention
+	for _, m := range v.Machines {
+		attention += status.AdditionalAttention(m)
+	}
+	fmt.Fprintf(b, "Herdr (read-only, %d total, %d needing attention)", v.Total, attention)
+	if v.RefreshedAt != "" {
+		fmt.Fprintf(b, " · refreshed %s", v.RefreshedAt)
+	}
+	if v.Stale {
+		b.WriteString(" · stale")
+	}
+	if v.Truncated {
+		b.WriteString(" · truncated")
+	}
+	b.WriteByte('\n')
+	for _, m := range v.Machines {
+		state := strings.ReplaceAll(m.State, "_", " ")
+		if m.Stale {
+			state += ", stale"
+		}
+		fmt.Fprintf(b, "  %s (%s, %d total, %d needing attention)\n", m.Name, state, m.Total, m.Attention+status.AdditionalAttention(m))
+		for _, a := range m.Agents {
+			fmt.Fprintf(b, "    %s\n", status.HerdrLine(m, a))
+			if w, ok := d.Hooks[a.Terminal]; ok && m.Local && !a.Helper {
+				renderSessionDetails(b, w, now)
+			}
+		}
+	}
 }
 
 // babysitNeedsInput is the widget's babysit_needs_input source (#1713): how many

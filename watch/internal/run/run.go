@@ -370,18 +370,18 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	if request.offReason != "" {
 		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlOffLine(request.offReason))
 	}
-	source := request.dryRunSource(opts)
 	ensure := opts.EnsureDaemon
 	if ensure == nil {
 		ensure = daemon.EnsureRunning
 	}
 	switch opts.Backend {
 	case "herdr":
-		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), remoteName, source, out, ensure, reserving, result)
+		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), request, nameArg, agent, out, ensure, result)
 	case "", "tmux":
 	default:
 		return fmt.Errorf("unknown terminal backend %q", opts.Backend)
 	}
+	source := request.dryRunSource(opts)
 	shellCommand := shellJoin(argv)
 
 	// Pin the attended flag off for an unattended (dispatch or babysit) spawn, as a
@@ -610,6 +610,11 @@ func (r remoteRefusal) reason() string {
 type remoteRequest struct {
 	identity  remoteIdentity
 	offReason string
+
+	// A Herdr launch can reuse the same local git read for board labels,
+	// including a failed read that declined a soft request.
+	originRead bool
+	github     bool
 }
 
 // remoteSourceOff is the dry-run source of a refine or implement run that requests
@@ -647,7 +652,7 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 	case opts.RemoteControl && opts.NoRemoteControl:
 		return req, errors.New("--remote-control conflicts with --no-remote-control")
 	case opts.RemoteControl:
-		id, refusal := checkRemoteControl(opts, cfg, agent, sandbox)
+		id, refusal := req.checkRemoteControl(opts, cfg, agent, sandbox)
 		if refusal.refused() {
 			return req, refusal.err()
 		}
@@ -655,7 +660,7 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 		req.identity = id
 	case opts.NoRemoteControl:
 	case opts.UseConfigRemoteControl && cfg.RemoteControl.requested(opts.Workflow):
-		id, refusal := checkRemoteControl(opts, cfg, agent, sandbox)
+		id, refusal := req.checkRemoteControl(opts, cfg, agent, sandbox)
 		if refusal.refused() {
 			req.offReason = refusal.reason()
 			break
@@ -701,7 +706,7 @@ func (r remoteRequest) dryRunSource(opts Opts) string {
 // the resolved GitHub repository, the issue number, the launch directory and the
 // workflow (#1659). An unsupported combination or a repository whose GitHub origin
 // cannot be read is a refusal. Nothing has been spawned either way.
-func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, remoteRefusal) {
+func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, remoteRefusal) {
 	unsupported := func(detail string) (remoteIdentity, remoteRefusal) {
 		return remoteIdentity{}, remoteRefusal{detail: detail}
 	}
@@ -734,7 +739,13 @@ func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
 	defer cancel()
-	id, err := (&ticketstate.Resolver{}).Resolve(ctx, dir)
+	var id ticketstate.Identity
+	if opts.Backend == "herdr" {
+		id, r.github, err = ticketstate.ResolveLaunch(ctx, dir)
+		r.originRead = true
+	} else {
+		id, err = (&ticketstate.Resolver{}).Resolve(ctx, dir)
+	}
 	if err != nil {
 		return remoteIdentity{}, noOrigin
 	}

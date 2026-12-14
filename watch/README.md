@@ -179,6 +179,27 @@ the paneless TTL sweep. All window work is delegated to an injected frontend:
 - **tmux frontend** (`internal/frontend/tmux/`): the one interactive frontend — window rename, style, pane-based stale sweep, renumber migration.
 - **status JSON** (`internal/frontend/status/`): read-only broadcast in the [Waybar custom module protocol](https://github.com/Alexays/Waybar/wiki/Module:-Custom); consumed by `cenci widget-json` (hidden alias `waybar`) and the Waybar, noctalia, [DMS](plugin/dms/README.md), [GNOME Shell](plugin/gnome/README.md), [KDE Plasma](plugin/plasma/README.md), and macOS menu bar ([SwiftBar](https://swiftbar.app), [setup](plugin/macos/README.md)) display widgets.
 
+### See agents from Herdr Desktop
+
+Run Watch under the same OS account and Core session as Herdr Desktop. Connect
+other machines in Desktop as usual. Check `cenci status` for their agents, or
+run `cenci widget-json` for the data used by the desktop plugins. No tmux
+pane, per-machine Watch install, separate SSH configuration or agent hook is
+required to display a Core report.
+
+The daemon discovers a running Core automatically. If Desktop uses another
+session, give the daemon that `HC_SESSION` or its absolute `HC_SOCKET` path
+and restart the daemon. Setting either variable only in the widget's environment
+cannot change what the daemon observes. A machine waiting for login needs to
+be reconnected in Desktop.
+
+Watch keeps `t3` and `box/t3` separate. A blocked or failed helper raises
+attention for its terminal once. A quiet, recognized client appears as
+`unknown`. Plain shells and finished programs are omitted. An offline
+machine can keep stale locators, excluded from current counts. A `done`
+report describes one turn. It never authorizes close, cleanup or dispatch.
+The [observation guide](docs/herdr-observation.md) covers recovery and limits.
+
 ## Installation
 
 The [installer](../docs/getting-started.md#review-your-setup) lets you choose
@@ -6166,6 +6187,25 @@ cenci widget-json
 | `-symbol-escalated` | `?` | Symbol for a planner-escalated (`Input Needed` label) ticket count (ticket #826) — a different concept from need-input above (a live session waiting mid-turn) and deliberately a different glyph from both `-symbol-input`'s `!` and the failed-count symbol `✗` |
 | `-symbol-dispatch` | `⟳` | Symbol for the fleet dispatch loop indicator (idle/enabled state) |
 | `-symbol-dispatch-running` | `⚙` | Symbol for a fleet dispatch pass actively running |
+
+#### Herdr in widget JSON
+
+When Core is available, `herdr` adds `refreshed_at`, `stale`, `total`,
+`attention` and a `machines` array. Each machine carries its alias, local
+flag, connection state, counts and `agents`. Each agent has an opaque ID,
+full terminal address, client, safe name, status, helper flag and freshness.
+Very large views set `truncated`. Counts still describe the full view.
+If a helper alert would be cut off, its terminal's retained root shows
+the strongest missing alert (`failed` before `blocked`). A visible helper
+with that alert keeps the root's original status intact. A hook whose
+entire terminal is absent remains separate because it cannot be matched.
+
+`text` and `tooltip` combine local activity and Herdr for existing plugins.
+`local_text` and `local_tooltip` let plugins render those groups separately.
+`session_count` counts each fresh terminal once. A unique paneless hook
+from the same Core session can supply a stronger `local_status` without
+changing Core's own report. The raw socket keeps its operational `windows`
+and `summary` separate from `herdr`.
 
 #### Waybar config
 

@@ -1309,7 +1309,7 @@ func TestRemoteHerdrPlainLaunchNeverProbesAndStreamsCoreStderr(t *testing.T) {
 	opts := h.opts()
 	opts.Backend = "herdr"
 
-	err := launchHerdr(opts, "42-refine", []string{"cenci", "open"}, "", "built-in", "", "", &h.out, func() {}, nil, nil)
+	err := launchHerdr(opts, "42-refine", []string{"cenci", "open"}, "", "built-in", remoteRequest{}, "42", "claude", &h.out, func() {}, nil)
 
 	if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
 		t.Fatalf("launchHerdr err = %v, want the launch error", err)

@@ -80,7 +80,11 @@ printf '{"address":"t43","state":"live"}\n'
 				t.Fatal(err)
 			}
 			args = strings.Split(string(bytes.TrimSuffix(data, []byte{0})), "\x00")
-			wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", tt.dir, "--label", "cenci=" + tt.label, "--"}
+			wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", tt.dir, "--label", "cenci=" + tt.label}
+			if tt.label != "mobile" {
+				wantPrefix = append(wantPrefix, "--label", "cenci.agent="+tt.agent)
+			}
+			wantPrefix = append(wantPrefix, "--")
 			if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
 				t.Fatalf("unexpected Herdr argv %q", args)
 			}
@@ -113,7 +117,8 @@ func requireOneHerdrRunCall(t *testing.T, w *refineWorld, repo, terminal, wantPi
 		t.Fatalf("Herdr calls = %q, want exactly one run --bg", calls)
 	}
 	args := calls[0]
-	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=" + terminal, "--name", terminal, "--"}
+	wantPrefix := []string{"--json", "run", "--bg", "--no-parent", "--cwd", repo, "--label", "cenci=" + terminal,
+		"--label", widgetsLabel, "--label", "cenci.agent=claude", "--name", terminal, "--"}
 	if len(args) < len(wantPrefix) || !slices.Equal(args[:len(wantPrefix)], wantPrefix) {
 		t.Fatalf("Herdr argv = %q, want prefix %q (one --cwd argument)", args, wantPrefix)
 	}
@@ -296,7 +301,7 @@ func TestRunHerdrRemoteControlDryRunReservesNothing(t *testing.T) {
 
 	res := execCenci(t, w.env, "run", "refine", "42", "--remote-control", "--backend", "herdr", "--dry-run", "--dir", repo)
 
-	if res.code != 0 || !strings.Contains(res.stdout, "--label cenci=42-refine") ||
+	if res.code != 0 || !strings.Contains(res.stdout, "--label cenci=42-refine --label "+widgetsLabel+" --label cenci.agent=claude --") ||
 		strings.Contains(res.stdout, "--name") || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") {
 		t.Errorf("dry run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
 	}

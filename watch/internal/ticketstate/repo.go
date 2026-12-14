@@ -3,6 +3,7 @@ package ticketstate
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -44,26 +45,10 @@ func (r *Resolver) Resolve(ctx context.Context, dir string) (Identity, error) {
 		return id, nil
 	}
 
-	stdout, stderr, err := execGit(ctx, key, "rev-parse", "--show-toplevel")
+	id, _, err := resolveOrigin(ctx, key, false)
 	if err != nil {
-		return Identity{}, fmt.Errorf("resolving git toplevel of %s: %w", key, withStderr(err, stderr))
+		return Identity{}, err
 	}
-	toplevel := strings.TrimSpace(stdout)
-	if !filepath.IsAbs(toplevel) {
-		return Identity{}, fmt.Errorf("resolving git toplevel of %s: git reported %q, want an absolute path", key, toplevel)
-	}
-
-	// The remote URL is never echoed into an error: it may embed credentials.
-	stdout, _, err = execGit(ctx, toplevel, "remote", "get-url", "origin")
-	if err != nil {
-		return Identity{}, fmt.Errorf("reading the origin remote of %s: %w", toplevel, err)
-	}
-	owner, name, err := parseRemoteURL(strings.TrimSpace(stdout))
-	if err != nil {
-		return Identity{}, fmt.Errorf("parsing the origin remote of %s: %w", toplevel, err)
-	}
-
-	id = Identity{Toplevel: toplevel, Repo: Repo{Owner: owner, Name: name}}
 	r.mu.Lock()
 	if r.cache == nil {
 		r.cache = make(map[string]Identity)
@@ -71,6 +56,84 @@ func (r *Resolver) Resolve(ctx context.Context, dir string) (Identity, error) {
 	r.cache[key] = id
 	r.mu.Unlock()
 	return id, nil
+}
+
+// ResolveLaunch reads the current identity once, without caching. Its second
+// result says whether a board can safely match that identity to github.com.
+// The identity itself retains Resolve's host-agnostic first fetch URL semantics.
+func ResolveLaunch(ctx context.Context, dir string) (Identity, bool, error) {
+	if err := validateDir(dir); err != nil {
+		return Identity{}, false, err
+	}
+	return resolveOrigin(ctx, filepath.Clean(dir), true)
+}
+
+func resolveOrigin(ctx context.Context, key string, checkGitHub bool) (Identity, bool, error) {
+	stdout, stderr, err := execGit(ctx, key, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w", key, withStderr(err, stderr))
+	}
+	toplevel := strings.TrimSpace(stdout)
+	if !filepath.IsAbs(toplevel) {
+		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: git reported %q, want an absolute path", key, toplevel)
+	}
+	// A checkout name can end in whitespace. The legacy trimmed path can
+	// name a sibling, so it cannot establish a board match in that case.
+	checkGitHub = checkGitHub && toplevel == strings.TrimSuffix(stdout, "\n")
+
+	// The remote URL is never echoed into an error: it may embed credentials.
+	args := []string{"remote", "get-url"}
+	if checkGitHub {
+		args = append(args, "--all")
+	}
+	stdout, _, err = execGit(ctx, toplevel, append(args, "origin")...)
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w", toplevel, err)
+	}
+	raw := strings.TrimSuffix(stdout, "\n")
+	var multiple bool
+	if checkGitHub {
+		raw, _, multiple = strings.Cut(raw, "\n")
+	}
+	owner, name, err := parseRemoteURL(strings.TrimSpace(raw))
+	if err != nil {
+		return Identity{}, false, fmt.Errorf("parsing the origin remote of %s: %w", toplevel, err)
+	}
+
+	id := Identity{Toplevel: toplevel, Repo: Repo{Owner: owner, Name: name}}
+	// Git location overrides can make even "git -C dir" read another checkout.
+	github := checkGitHub && !multiple && os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" &&
+		os.Getenv("GIT_COMMON_DIR") == "" && githubOrigin(raw, id.Repo)
+	return id, github, nil
+}
+
+// githubOrigin requires the actual host and exactly the validated owner/name
+// path. A host alias, an extra path prefix or github.com in userinfo cannot
+// establish a match. The URL and any credentials stay local to the reader.
+func githubOrigin(raw string, repo Repo) bool {
+	if strings.ContainsAny(raw, "?#") || repo.Owner == "." || repo.Owner == ".." || repo.Name == "." || repo.Name == ".." {
+		return false
+	}
+	var path string
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil {
+			return false
+		}
+		switch u.Scheme + "://" + strings.ToLower(u.Host) {
+		case "https://github.com", "https://github.com:443", "ssh://github.com", "ssh://github.com:22", "ssh://ssh.github.com:443":
+		default:
+			return false
+		}
+		path = strings.TrimPrefix(u.EscapedPath(), "/")
+	} else {
+		host, p, ok := strings.Cut(raw, ":")
+		if !ok || (!strings.EqualFold(host, "git@github.com") && !strings.EqualFold(host, "github.com")) {
+			return false
+		}
+		path = p
+	}
+	return strings.TrimSuffix(strings.TrimSuffix(path, "/"), ".git") == repo.Owner+"/"+repo.Name
 }
 
 // validateDir accepts only a non-empty absolute path, free of NUL and newline,

@@ -62,7 +62,9 @@ PlasmoidItem {
             return l.length > 0 && !(summary.length > 0 && l === summary)
         })
     }
-    readonly property int sessionCount: tooltipLines.length
+    // Herdr can add helper rows and stale notices. Older snapshots omit the count.
+    property int reportedSessionCount: -1
+    readonly property int sessionCount: reportedSessionCount >= 0 ? reportedSessionCount : tooltipLines.length
 
     // Drop out of the panel entirely when there is nothing live.
     Plasmoid.status: hasOutput ? PlasmaCore.Types.ActiveStatus : PlasmaCore.Types.HiddenStatus
@@ -139,6 +141,7 @@ PlasmoidItem {
                 const j = JSON.parse(out)
                 root.statusText = j.text || ""
                 root.tooltipText = j.tooltip || ""
+                root.reportedSessionCount = Number.isInteger(j.session_count) && j.session_count >= 0 ? j.session_count : -1
                 root.cssClass = j["class"] || "none"
                 root.cssAlt = j["alt"] || "none"
                 root.headroom = j.headroom || ({})
@@ -240,7 +243,7 @@ PlasmoidItem {
 
             PlasmaComponents.Label {
                 Layout.fillWidth: true
-                visible: root.sessionCount === 0
+                visible: root.sessionCount === 0 && root.tooltipLines.length === 0
                 text: i18n("No active sessions.")
                 horizontalAlignment: Text.AlignHCenter
                 opacity: 0.7

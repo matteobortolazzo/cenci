@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Dependency-free drift test for the DankMaterialShell (DMS) bar widget.
+# Static checks for the DMS bar widget plus optional QML JavaScript tests in Node.
 #
 # The widget can't be exercised headlessly (it needs a running DMS/Quickshell
 # instance), so this asserts the two things that silently rot:
@@ -63,6 +63,12 @@ if grep -qE 'hasOutput\s*=\s*root\.cssClass\s*!==\s*"none"' "$WIDGET"; then
     fail=1
 else
     echo "ok   - CenciWidget.qml does not gate hasOutput on cssClass"
+fi
+
+if command -v node >/dev/null 2>&1; then
+    node "$DIR/../../internal/frontend/status/testdata/session-count.mjs" "$WIDGET" || fail=1
+else
+    echo "SKIP - Node unavailable for QML session count tests"
 fi
 
 echo

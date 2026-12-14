@@ -12,6 +12,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hookhealth"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/measurement"
@@ -387,6 +388,9 @@ func runNotify(args []string) {
 		modelswitch.Record(modelswitch.Dir(), event.SessionID, modelSwitch, time.Now())
 	}
 
+	if event.AgentID == "" {
+		event.SetHerdrHint(herdr.TerminalHint())
+	}
 	// Delivery is silent and non-fatal. For the default socket it starts a
 	// missing daemon on demand and retries this exact event once.
 	daemon.DeliverEvent(*socketPath, event)
