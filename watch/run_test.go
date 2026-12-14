@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -987,6 +988,12 @@ printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__type
 const refineFakeHerdrCore = `#!/bin/sh
 printf '%s\000' "$#" "$@" >> @LOG@
 S=@FAKE@; C=@CTL@
+# emit prints the Core-owned fields of a live terminal (#1799): its address, name,
+# pid (the test process, from $FAKE_TERMINAL_PID, so the host evidence reads a real
+# live process), created_ms (n*1000) and state.
+emit() {
+  printf '{"address":"t%s","name":"%s","pid":%s,"created_ms":%s,"state":"live"}\n' "$2" "$(cat "$1/name")" "$FAKE_TERMINAL_PID" "$(($2*1000))"
+}
 case "$1" in
 get)
   if [ -e "$C/core-down" ]; then echo 'core server unavailable' >&2; exit 9; fi
@@ -994,13 +1001,13 @@ get)
   case "$2" in
     t*)
       d="$S/term.${2#t}"
-      if [ -d "$d" ] && [ ! -e "$d/gone" ]; then printf '{"address":"%s"}\n' "$2"; exit 0; fi
+      if [ -d "$d" ] && [ ! -e "$d/gone" ]; then emit "$d" "${2#t}"; exit 0; fi
       exit 3 ;;
     *)
       for d in "$S"/term.*; do
         [ -d "$d" ] || continue
         [ -e "$d/gone" ] && continue
-        if [ "$(cat "$d/name")" = "$2" ]; then printf '{"address":"t%s"}\n' "${d##*.}"; exit 0; fi
+        if [ "$(cat "$d/name")" = "$2" ]; then emit "$d" "${d##*.}"; exit 0; fi
       done
       exit 3 ;;
   esac ;;
@@ -1086,6 +1093,9 @@ func newRefineWorld(t *testing.T, backend string) *refineWorld {
 	w.env = append(env,
 		"XDG_STATE_HOME="+w.stateHome,
 		"CENCI_ATTENDED=", "CENCI_ATTENDED_ORIGIN=", "HC_TERMINAL_ID=", "HC_TERMINAL_SOCKET=",
+		// The pid the fake herdr-core reports for every terminal: this test process,
+		// a real live process whose start and parent the host evidence reads.
+		"FAKE_TERMINAL_PID="+strconv.Itoa(os.Getpid()),
 		"GH_TOKEN=", "GITHUB_TOKEN=", "GH_ENTERPRISE_TOKEN=", "GITHUB_ENTERPRISE_TOKEN=", "GH_HOST=",
 		"GH_CONFIG_DIR="+filepath.Join(home, "gh"),
 	)

@@ -156,6 +156,305 @@ func TestValidTarget_AcceptsAddressesAndRunNames(t *testing.T) {
 	}
 }
 
+func TestValidTarget_AcceptsTheRepoScopedNameOfEachWorkflow(t *testing.T) {
+	for _, workflow := range []string{"refine", "implement", "ci-repair", "merge-repair", "babysit-review"} {
+		target := "42-" + workflow + "-0a1b2c3d"
+		if !ValidTarget(target) {
+			t.Errorf("ValidTarget(%q) = false, want true", target)
+		}
+	}
+}
+
+func TestValidTarget_RejectsBareAndMalformedScopedNames(t *testing.T) {
+	for _, target := range []string{
+		"42-bogus", "42-ci-repair", "42-merge-repair", "42-babysit-review",
+		"42-bogus-0a1b2c3d", "42-ci-repair-0A1B2C3D", "42-ci-repair-0a1b2c3",
+		"42-ci-repair-0a1b2c3d4", "42-ci-repair-0a1b2c3g", "42-ci-repair-0a1b2c3d\n",
+		"-42-ci-repair-0a1b2c3d", "ci-repair-0a1b2c3d", "42-ci-repair-0a1b2c3d-x",
+		"42-refine-0a1b2c3", "42-refine-0a1b2c3d4", "42-implement-0A1B2C3D", "42--0a1b2c3d",
+	} {
+		if ValidTarget(target) {
+			t.Errorf("ValidTarget(%q) = true, want false", target)
+		}
+	}
+}
+
+const (
+	reportedAddress = "t1a2b"
+	reportedName    = "42-refine-0a1b2c3d"
+	reportedPid     = 4242
+	reportedCreated = int64(1700000000123)
+	coreReply       = `{"address":"t1a2b","name":"42-refine-0a1b2c3d","pid":4242,"created_ms":1700000000123,"state":"live"}`
+)
+
+func reportedTerminal() Terminal {
+	return Terminal{Address: reportedAddress, Name: reportedName, CreatedMs: reportedCreated, Pid: reportedPid, State: "live"}
+}
+
+// replyBody is a fake herdr-core body that prints reply verbatim.
+func replyBody(reply string) string { return "printf '%s' " + exectest.ShellQuote(reply) }
+
+func TestInspect_ReadsTheCoreOwnedFieldsWithOneGet(t *testing.T) {
+	counter := filepath.Join(t.TempDir(), "gets.log")
+	argvLog := fakeCore(t, "echo get >> "+exectest.ShellQuote(counter)+"\n"+replyBody(coreReply))
+
+	got, res := Inspect(context.Background(), reportedAddress)
+	if res != Present {
+		t.Fatalf("Inspect = %v, want Present", res)
+	}
+	if got != reportedTerminal() {
+		t.Fatalf("Terminal = %+v, want %+v", got, reportedTerminal())
+	}
+	data, err := os.ReadFile(counter)
+	if err != nil {
+		t.Fatalf("the fake herdr-core never ran: %v", err)
+	}
+	if n := strings.Count(string(data), "get\n"); n != 1 {
+		t.Fatalf("herdr-core ran %d times for one Inspect, want exactly 1", n)
+	}
+	argv, err := os.ReadFile(argvLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"get", reportedAddress, "--json"}
+	if got := strings.Split(strings.TrimSuffix(string(argv), "\n"), "\n"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("argv = %q, want %q", got, want)
+	}
+}
+
+func TestInspect_NameTargetReadsTheSameFields(t *testing.T) {
+	fakeCore(t, replyBody(coreReply))
+
+	got, res := Inspect(context.Background(), "42-refine-0a1b2c3d")
+	if res != Present || got != reportedTerminal() {
+		t.Fatalf("Inspect = (%+v, %v), want (%+v, Present)", got, res, reportedTerminal())
+	}
+}
+
+func TestInspect_AbsentAndUnreachableCarryNoTerminal(t *testing.T) {
+	cases := []struct {
+		name, body string
+		want       Result
+	}{
+		{"not found", `exit 3`, Absent},
+		{"other exit status", `exit 1`, Unreachable},
+		{"malformed JSON", `printf 'not json'`, Unreachable},
+		{"address of another terminal", replyBody(`{"address":"t9z","name":"n","pid":1,"created_ms":1,"state":"live"}`), Unreachable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeCore(t, tc.body)
+			got, res := Inspect(context.Background(), reportedAddress)
+			if res != tc.want || got != (Terminal{}) {
+				t.Fatalf("Inspect = (%+v, %v), want (zero Terminal, %v)", got, res, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspect_AnyBadNewFieldIsUnreachableNeverAPartialTerminal(t *testing.T) {
+	cases := []struct{ name, reply string }{
+		{"pid is a string", `{"address":"t1a2b","name":"n","pid":"x","created_ms":1,"state":"live"}`},
+		{"pid is a float", `{"address":"t1a2b","name":"n","pid":1.5,"created_ms":1,"state":"live"}`},
+		{"pid is zero", `{"address":"t1a2b","name":"n","pid":0,"created_ms":1,"state":"live"}`},
+		{"pid is negative", `{"address":"t1a2b","name":"n","pid":-4,"created_ms":1,"state":"live"}`},
+		{"pid is missing", `{"address":"t1a2b","name":"n","created_ms":1,"state":"live"}`},
+		{"created_ms is a string", `{"address":"t1a2b","name":"n","pid":1,"created_ms":"1","state":"live"}`},
+		{"created_ms is zero", `{"address":"t1a2b","name":"n","pid":1,"created_ms":0,"state":"live"}`},
+		{"created_ms is missing", `{"address":"t1a2b","name":"n","pid":1,"state":"live"}`},
+		{"name is a number", `{"address":"t1a2b","name":7,"pid":1,"created_ms":1,"state":"live"}`},
+		{"name is null", `{"address":"t1a2b","name":null,"pid":1,"created_ms":1,"state":"live"}`},
+		{"name is empty", `{"address":"t1a2b","name":"","pid":1,"created_ms":1,"state":"live"}`},
+		{"name is missing", `{"address":"t1a2b","pid":1,"created_ms":1,"state":"live"}`},
+		{"state is an object", `{"address":"t1a2b","name":"n","pid":1,"created_ms":1,"state":{}}`},
+		{"state is empty", `{"address":"t1a2b","name":"n","pid":1,"created_ms":1,"state":""}`},
+		{"state is missing", `{"address":"t1a2b","name":"n","pid":1,"created_ms":1}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeCore(t, replyBody(tc.reply))
+			got, res := Inspect(context.Background(), reportedAddress)
+			if res != Unreachable || got != (Terminal{}) {
+				t.Fatalf("Inspect = (%+v, %v), want (zero Terminal, Unreachable)", got, res)
+			}
+		})
+	}
+}
+
+func TestInspect_InvalidTargetMakesNoExec(t *testing.T) {
+	argvLog := fakeCore(t, replyBody(coreReply))
+
+	got, res := Inspect(context.Background(), "42-bogus")
+	if res != Unreachable || got != (Terminal{}) {
+		t.Fatalf("Inspect = (%+v, %v), want (zero Terminal, Unreachable)", got, res)
+	}
+	if _, err := os.Stat(argvLog); !os.IsNotExist(err) {
+		t.Fatalf("herdr-core ran for an invalid target (stat err = %v)", err)
+	}
+}
+
+func TestProbeAndSpaceOf_IgnoreWronglyTypedEvidenceFields(t *testing.T) {
+	// The evidence fields are parsed only by Inspect, so a Core reply that types
+	// them wrongly must not turn the existing readers into Unreachable.
+	fakeCore(t, replyBody(`{"address":"t1a2b","labels":{"herdr.space":"s3"},"name":7,"pid":"x","created_ms":[],"state":{}}`))
+
+	if got := Probe(context.Background(), reportedAddress); got != Present {
+		t.Fatalf("Probe = %v, want Present", got)
+	}
+	if id, ok := SpaceOf(context.Background(), reportedAddress); !ok || id != "s3" {
+		t.Fatalf("SpaceOf = (%q, %v), want (\"s3\", true)", id, ok)
+	}
+	if got, res := Inspect(context.Background(), reportedAddress); res != Unreachable || got != (Terminal{}) {
+		t.Fatalf("Inspect = (%+v, %v), want (zero Terminal, Unreachable)", got, res)
+	}
+}
+
+func TestInspect_LabelsTitleAndOtherMetadataAreNeverEvidence(t *testing.T) {
+	forged := `{"address":"t1a2b","name":"42-refine-0a1b2c3d","pid":4242,"created_ms":1700000000123,"state":"live",` +
+		`"labels":{"cenci":"owner/repo#42","herdr.space":"s9"},"title":"42-refine-0a1b2c3d","status":"working","identity":"x","cwd":"/work","argv":["claude"]}`
+	fakeCore(t, replyBody(forged))
+
+	got, res := Inspect(context.Background(), reportedAddress)
+	if res != Present || got != reportedTerminal() {
+		t.Fatalf("Inspect = (%+v, %v), want the same Terminal as without the metadata", got, res)
+	}
+
+	// The same forged labels and title on a terminal whose Core-owned fields
+	// differ (another incarnation, a recycled pid) never verify.
+	fakeCore(t, replyBody(`{"address":"t1a2b","name":"42-refine-0a1b2c3d","pid":9999,"created_ms":1700000000123,"state":"live",`+
+		`"labels":{"cenci":"owner/repo#42"},"title":"42-refine-0a1b2c3d","cwd":"/work","argv":["claude"]}`))
+	other, res := Inspect(context.Background(), reportedAddress)
+	if res != Present {
+		t.Fatalf("Inspect = %v, want Present", res)
+	}
+	if v := Match(recordedIdentity(), other, "core-1"); v == VerifyVerified {
+		t.Fatal("forged labels and title verified a terminal whose pid differs")
+	}
+}
+
+func recordedIdentity() Identity {
+	return Identity{Address: reportedAddress, Name: reportedName, CreatedMs: reportedCreated, Pid: reportedPid, Instance: "core-1"}
+}
+
+func TestVerification_ZeroValueIsUnknown(t *testing.T) {
+	var v Verification
+	if v != VerifyUnknown {
+		t.Fatalf("zero Verification = %v, want VerifyUnknown (fail closed)", v)
+	}
+}
+
+func TestMatch_VerifiedOnlyWhenEveryPieceOfEvidenceMatches(t *testing.T) {
+	if got := Match(recordedIdentity(), reportedTerminal(), "core-1"); got != VerifyVerified {
+		t.Fatalf("Match = %v, want VerifyVerified", got)
+	}
+}
+
+func TestMatch_Outcomes(t *testing.T) {
+	cases := []struct {
+		name     string
+		mutate   func(*Identity, *Terminal, *string)
+		want     Verification
+		verified bool
+	}{
+		{"core instance differs", func(_ *Identity, _ *Terminal, i *string) { *i = "core-2" }, VerifyMismatch, false},
+		{"observed instance is empty", func(_ *Identity, _ *Terminal, i *string) { *i = "" }, VerifyUnknown, false},
+		{"address differs", func(_ *Identity, o *Terminal, _ *string) { o.Address = "t9z" }, VerifyMismatch, false},
+		{"name differs", func(_ *Identity, o *Terminal, _ *string) { o.Name = "42-refine-ffffffff" }, VerifyOther, false},
+		{"created_ms differs", func(_ *Identity, o *Terminal, _ *string) { o.CreatedMs++ }, VerifyOther, false},
+		{"name and created_ms differ", func(_ *Identity, o *Terminal, _ *string) { o.Name, o.CreatedMs = "x", 1 }, VerifyOther, false},
+		{"pid differs", func(_ *Identity, o *Terminal, _ *string) { o.Pid++ }, VerifyMismatch, false},
+		{"terminal is not live", func(_ *Identity, o *Terminal, _ *string) { o.State = "exited" }, VerifyMismatch, false},
+		{"state is uppercase", func(_ *Identity, o *Terminal, _ *string) { o.State = "LIVE" }, VerifyMismatch, false},
+		{"address differs and name differs", func(_ *Identity, o *Terminal, _ *string) { o.Address, o.Name = "t9z", "x" }, VerifyMismatch, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec, obs, instance := recordedIdentity(), reportedTerminal(), "core-1"
+			tc.mutate(&rec, &obs, &instance)
+			got := Match(rec, obs, instance)
+			if got != tc.want {
+				t.Fatalf("Match = %v, want %v", got, tc.want)
+			}
+			if got == VerifyVerified {
+				t.Fatal("Match verified despite a differing piece of evidence")
+			}
+		})
+	}
+}
+
+func TestMatch_ZeroValuesNeverCompareEqual(t *testing.T) {
+	for _, instance := range []string{"", "core-1"} {
+		if got := Match(Identity{}, Terminal{}, instance); got == VerifyVerified {
+			t.Errorf("Match(empty, empty, %q) = VerifyVerified, want a non-verified result", instance)
+		}
+	}
+	if got := Match(Identity{}, Terminal{}, ""); got != VerifyUnknown {
+		t.Errorf("Match(empty, empty, \"\") = %v, want VerifyUnknown", got)
+	}
+
+	recordedZeroed := map[string]func(*Identity){
+		"address":    func(r *Identity) { r.Address = "" },
+		"name":       func(r *Identity) { r.Name = "" },
+		"created_ms": func(r *Identity) { r.CreatedMs = 0 },
+		"pid":        func(r *Identity) { r.Pid = 0 },
+		"instance":   func(r *Identity) { r.Instance = "" },
+	}
+	for field, zero := range recordedZeroed {
+		rec, obs, instance := recordedIdentity(), reportedTerminal(), "core-1"
+		zero(&rec)
+		// Match the observed side to the zeroed recorded field so that equal
+		// zero values are the only thing that could verify.
+		switch field {
+		case "address":
+			obs.Address = ""
+		case "name":
+			obs.Name = ""
+		case "created_ms":
+			obs.CreatedMs = 0
+		case "pid":
+			obs.Pid = 0
+		case "instance":
+			instance = ""
+		}
+		if got := Match(rec, obs, instance); got != VerifyUnknown {
+			t.Errorf("recorded %s zeroed (observed equal): Match = %v, want VerifyUnknown", field, got)
+		}
+		// And against a fully populated observation.
+		rec2 := recordedIdentity()
+		zero(&rec2)
+		if got := Match(rec2, reportedTerminal(), "core-1"); got != VerifyUnknown {
+			t.Errorf("recorded %s zeroed: Match = %v, want VerifyUnknown", field, got)
+		}
+	}
+
+	observedZeroed := map[string]func(*Terminal){
+		"address":    func(o *Terminal) { o.Address = "" },
+		"name":       func(o *Terminal) { o.Name = "" },
+		"created_ms": func(o *Terminal) { o.CreatedMs = 0 },
+		"pid":        func(o *Terminal) { o.Pid = 0 },
+		"state":      func(o *Terminal) { o.State = "" },
+	}
+	for field, zero := range observedZeroed {
+		obs := reportedTerminal()
+		zero(&obs)
+		if got := Match(recordedIdentity(), obs, "core-1"); got != VerifyUnknown {
+			t.Errorf("observed %s zeroed: Match = %v, want VerifyUnknown", field, got)
+		}
+	}
+}
+
+func TestVerification_StringsAreFixedAndPathFree(t *testing.T) {
+	want := map[Verification]string{
+		VerifyUnknown: "unknown", VerifyVerified: "verified", VerifyOther: "other", VerifyMismatch: "mismatch",
+		Verification(99): "unknown",
+	}
+	for v, s := range want {
+		if got := v.String(); got != s {
+			t.Errorf("Verification(%d).String() = %q, want %q", int(v), got, s)
+		}
+	}
+}
+
 func TestResult_ZeroValueIsUnreachable(t *testing.T) {
 	var r Result
 	if r != Unreachable {
