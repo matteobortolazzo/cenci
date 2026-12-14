@@ -2,8 +2,14 @@ package refinerun
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
@@ -288,4 +294,194 @@ func (s *Store) launchAlive(ctx context.Context, rec Record) verdict {
 		return unproven
 	}
 	return no
+}
+
+// LaunchMatch is LookupLaunch's answer. Repo, Container and Runtime are set only
+// when Matched, and are all non-empty then. Reason is a fixed, path-free
+// explanation for a no-match and empty for a match; it never echoes a stored or
+// probed value, the launch ID looked up included.
+type LaunchMatch struct {
+	Matched                  bool
+	Reason                   string
+	Repo, Container, Runtime string
+}
+
+// Fixed reasons of a no-match that no classifier or store error words. The
+// classifier's own fixed reasons are returned as they are for a record that is
+// not Active.
+const (
+	reasonNoLaunch         = "no record carries the launch ID"
+	reasonLaunchAmbiguous  = "more than one record carries the launch ID"
+	reasonStoreUnreadable  = "a record in the store could not be read"
+	reasonNotCurrentSchema = "the record is not of the current schema"
+	reasonNoLaunchTarget   = "the record names no repository, container and runtime"
+)
+
+// recordFileName is the name of a record file: Key.fileName's SHA-256 hex and
+// ".json". The store's `.lock` and a writer's temp file never match it.
+var recordFileName = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
+
+// namedRecord is a record with the file name it was read under.
+type namedRecord struct {
+	name string
+	rec  Record
+}
+
+// LookupLaunch finds the one record carrying launchID and matches it only when
+// the classifier calls it Active, returning its repository, container and
+// runtime. It is read-only: it never calls apply, so even a record it finds
+// Exited is left in place, and it creates nothing, an absent store included.
+//
+// Every other state is a no-match with a fixed reason: no record, more than one
+// record with the ID (an ambiguity hold, whatever else they are), a record file
+// anywhere in the store that cannot be read with certainty (it could be a broken
+// second claim on the ID), a record of a schema other than the current one, and
+// a record that is not Active. A malformed launchID is ErrInvalid and nothing is
+// scanned. A store error is returned, path-free, with the no-match, for the
+// caller's log; a classifier no-match has no error.
+//
+// IDs are compared in constant time and the scan never stops early. Only the
+// single matching record is probed, with the lock released, and it is re-read
+// under the lock before it matches: a record that vanished, changed or stopped
+// being trustworthy meanwhile is a no-match. The fields returned are the probed
+// snapshot's.
+func (s *Store) LookupLaunch(ctx context.Context, launchID string) (LaunchMatch, error) {
+	if !sandbox.ValidLaunchID(launchID) {
+		return noLaunchMatch(ErrInvalid)
+	}
+	if s.dir == "" {
+		return noLaunchMatch(ErrUnresolved)
+	}
+	// WithLock creates the store; a lookup must not. An absent directory is no
+	// record. Any other failure to stat it (a parent that cannot be searched, a
+	// parent that is not a directory) cannot prove the store empty and must not
+	// reach the lock, so it is an untrusted store. A directory that exists (a
+	// symlink, a wrong owner) is left to the store's own checks.
+	if _, err := os.Lstat(s.dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return LaunchMatch{Reason: reasonNoLaunch}, nil
+		}
+		return noLaunchMatch(ErrUntrustedStore)
+	}
+
+	var (
+		found      []namedRecord
+		unreadable error
+	)
+	err := s.store.WithLock(func() error {
+		// A failed listing can return only some of the names, and the missing ones
+		// could carry the ID, so it is an error, never a partial scan.
+		entries, err := os.ReadDir(s.dir)
+		if err != nil {
+			return ErrIO
+		}
+		for _, e := range entries {
+			if !recordFileName.MatchString(e.Name()) {
+				continue
+			}
+			rec, err := s.readByName(e.Name())
+			if err != nil {
+				if unreadable == nil {
+					unreadable = err
+				}
+				continue
+			}
+			if subtle.ConstantTimeCompare([]byte(rec.LaunchID), []byte(launchID)) == 1 {
+				found = append(found, namedRecord{name: e.Name(), rec: rec})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return noLaunchMatch(err)
+	}
+	switch {
+	case unreadable != nil:
+		return LaunchMatch{Reason: reasonStoreUnreadable}, mapErr(unreadable)
+	case len(found) == 0:
+		return LaunchMatch{Reason: reasonNoLaunch}, nil
+	case len(found) > 1:
+		return LaunchMatch{Reason: reasonLaunchAmbiguous}, nil
+	}
+
+	snap := found[0]
+	// Refused before any probe: a schema other than the current one is never a
+	// match, however the classifier would judge it.
+	if snap.rec.Schema != schemaVersion {
+		return LaunchMatch{Reason: reasonNotCurrentSchema}, nil
+	}
+	state, reason := s.classify(ctx, snap.rec)
+	if state != Active {
+		return LaunchMatch{Reason: reason}, nil
+	}
+
+	// Read-only re-check through the same trusted read every other path uses, so
+	// any drift in readByName's copy of that gate can only refuse.
+	k := Key{Repo: snap.rec.Repo, Issue: snap.rec.Issue, Workflow: snap.rec.Workflow}
+	changed := false
+	err = s.store.WithLock(func() error {
+		cur, ok, err := s.read(snap.name, k)
+		if err != nil {
+			return err
+		}
+		changed = !ok || !sameRun(cur, snap.rec)
+		return nil
+	})
+	if err != nil {
+		return noLaunchMatch(err)
+	}
+	if changed {
+		return LaunchMatch{Reason: reasonChanged}, nil
+	}
+	return activeMatch(snap.rec), nil
+}
+
+// activeMatch is the match for a record the classifier called Active. It never
+// answers with a half-empty target.
+func activeMatch(rec Record) LaunchMatch {
+	if rec.Repo == "" || rec.Container == "" || rec.Runtime == "" {
+		return LaunchMatch{Reason: reasonNoLaunchTarget}
+	}
+	return LaunchMatch{Matched: true, Repo: rec.Repo, Container: rec.Container, Runtime: rec.Runtime}
+}
+
+// noLaunchMatch is a no-match for a store error, with the path-free typed error.
+func noLaunchMatch(err error) (LaunchMatch, error) {
+	err = mapErr(err)
+	return LaunchMatch{Reason: err.Error()}, err
+}
+
+// readByName is read for a file found by listing the store, not by key: the
+// same trusted read, with the file name taken as given and the key its record
+// names required to hash to it. It is the twin of read in record.go (which this
+// file's change may not touch): the Lstat, owner and permission gate and the
+// uid it uses must stay in sync with read's. A file that has gone since the
+// listing is an error, not an absence.
+func (s *Store) readByName(name string) (Record, error) {
+	info, err := os.Lstat(filepath.Join(s.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return Record{}, ErrIO
+	}
+	if err != nil {
+		return Record{}, ErrUntrustedRecord
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || int(st.Uid) != s.uid() || info.Mode().Perm()&0o022 != 0 {
+		return Record{}, ErrUntrustedRecord
+	}
+	data, exists, err := s.store.ReadFile(name)
+	if err != nil {
+		return Record{}, err
+	}
+	if !exists {
+		return Record{}, ErrIO
+	}
+	rec, err := decodeRecord(data)
+	if err != nil {
+		return Record{}, err
+	}
+	if want, err := (Key{Repo: rec.Repo, Issue: rec.Issue, Workflow: rec.Workflow}).fileName(); err != nil || want != name {
+		return Record{}, ErrKeyMismatch
+	}
+	return rec, nil
 }
