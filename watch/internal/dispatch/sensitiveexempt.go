@@ -206,7 +206,13 @@ func readRepoConfigAtConfirmedTip(dir, repo string) repoConfigRead {
 // resolveSensitiveExemptionsAt is ResolveSensitiveExemptions after the identity
 // check: it maps the shared tip read onto the exemption status set.
 func resolveSensitiveExemptionsAt(dir, repo string) SensitiveExemptions {
-	read := readRepoConfigAtConfirmedTip(dir, repo)
+	return sensitiveExemptionsFromRead(readRepoConfigAtConfirmedTip(dir, repo))
+}
+
+// sensitiveExemptionsFromRead maps one tip read onto the exemption status set.
+// ResolvePlanningPolicy uses it too, so both paths report identical exemptions
+// for the same read.
+func sensitiveExemptionsFromRead(read repoConfigRead) SensitiveExemptions {
 	switch read.Status {
 	case repoConfigTipOK:
 		return parseSensitiveExemptions(read.Content, read.Ref)
@@ -317,6 +323,152 @@ func parseGlobList(raw json.RawMessage, key string) (globs []string, ignored int
 		globs = append(globs, glob)
 	}
 	return globs, ignored, ""
+}
+
+// SensitivePathsStatus is the closed set of outcomes the planning policy reports
+// for `security.sensitivePaths` (#1845). Only SensitivePathsOK can carry globs.
+// The zero value is not OK.
+type SensitivePathsStatus string
+
+const (
+	SensitivePathsOK          SensitivePathsStatus = "ok"
+	SensitivePathsMalformed   SensitivePathsStatus = "malformed"
+	SensitivePathsUnconfirmed SensitivePathsStatus = "unconfirmed"
+	SensitivePathsUnreadable  SensitivePathsStatus = "unreadable"
+)
+
+// SensitivePathsPolicy is the `security.sensitivePaths` result. Globs is never
+// nil on a resolved policy.
+type SensitivePathsPolicy struct {
+	Status SensitivePathsStatus
+	Globs  []string
+	Detail string
+}
+
+// PlanningPolicy is the trusted policy snapshot of one confirmed-tip read. Ref is
+// informational (the confirmed tip oid when a tip was read); the per-key
+// statuses are the only gate. A consumer must treat a SensitivePaths.Status other
+// than ok as inconclusive (hold or escalate), never as an empty glob list.
+// Missing config and an absent key both read ok with no globs; Autonomy and
+// Exemptions.Status tell them apart when that matters.
+type PlanningPolicy struct {
+	Ref            string
+	Exemptions     SensitiveExemptions
+	SensitivePaths SensitivePathsPolicy
+	Autonomy       RepoAutonomy
+}
+
+// ResolvePlanningPolicy reads exemptions, `security.sensitivePaths` and
+// `planning.autonomy` from one readRepoConfigAtConfirmedTip read (#1845), so the
+// three results are one consistent snapshot at the default-branch tip that
+// `git ls-remote` confirms during this call, the trust anchor shared with
+// ResolveSensitiveExemptions (#1621): an uncommitted edit, an unpushed local
+// commit or a moved tracking ref is never read.
+//
+// An absent key, or no config file at the tip, is an OK sensitivePaths policy
+// with no globs. A malformed value, an unconfirmed tip or an unreadable tip is a
+// non-OK status, deliberately stricter than a working-tree read. dir must be a
+// repository root with an `origin` remote whose URL names owner/name; anything
+// else resolves all three keys unreadable.
+//
+// Detail never carries .cenci/config.json content, configured globs or a network
+// call's stderr. The identity-failure detail may name the local directory and the
+// redacted remote (from DetectRepoIdentity). Consumers follow the PlanningPolicy
+// rule: a non-ok SensitivePaths.Status is inconclusive, never an empty glob list.
+// Nothing calls this yet.
+func ResolvePlanningPolicy(dir string) PlanningPolicy {
+	identity, err := DetectRepoIdentity(dir)
+	if err != nil {
+		detail := "repository identity unavailable: " + collapseLines(err.Error())
+		return PlanningPolicy{
+			Exemptions:     sensitiveExemptResult(SensitiveExemptUnreadable, "", detail),
+			SensitivePaths: sensitivePathsResult(SensitivePathsUnreadable, detail),
+			Autonomy:       RepoAutonomyUnreadable,
+		}
+	}
+	return resolvePlanningPolicyAt(identity.Dir, identity.Repo)
+}
+
+// resolvePlanningPolicyAt is ResolvePlanningPolicy after the identity check:
+// one tip read, mapped by planningPolicyFromRead.
+func resolvePlanningPolicyAt(dir, repo string) PlanningPolicy {
+	return planningPolicyFromRead(readRepoConfigAtConfirmedTip(dir, repo))
+}
+
+// planningPolicyFromRead maps one tip read onto the three keys. Every tip
+// status maps the same way for all three, and a status the switch does not name
+// reads as unreadable.
+func planningPolicyFromRead(read repoConfigRead) PlanningPolicy {
+	exemptions := sensitiveExemptionsFromRead(read)
+	policy := PlanningPolicy{Ref: exemptions.Ref, Exemptions: exemptions}
+	switch read.Status {
+	case repoConfigTipOK:
+		policy.SensitivePaths = parseSensitivePaths(read.Content)
+		policy.Autonomy = parseRepoAutonomyContent(read.Content)
+	case repoConfigTipAbsent:
+		policy.SensitivePaths = sensitivePathsResult(SensitivePathsOK, "")
+		policy.Autonomy = RepoAutonomyMissing
+	case repoConfigTipUnconfirmed:
+		policy.SensitivePaths = sensitivePathsResult(SensitivePathsUnconfirmed, read.Detail)
+		policy.Autonomy = RepoAutonomyFetchUnconfirmed
+	case repoConfigTipUnreadable:
+		policy.SensitivePaths = sensitivePathsResult(SensitivePathsUnreadable, read.Detail)
+		policy.Autonomy = RepoAutonomyUnreadable
+	default:
+		policy.SensitivePaths = sensitivePathsResult(SensitivePathsUnreadable, "unknown tip read status")
+		policy.Autonomy = RepoAutonomyUnreadable
+	}
+	return policy
+}
+
+// sensitivePathsResult builds a result with the never-nil empty list.
+func sensitivePathsResult(status SensitivePathsStatus, detail string) SensitivePathsPolicy {
+	return SensitivePathsPolicy{Status: status, Globs: make([]string, 0), Detail: detail}
+}
+
+// parseSensitivePaths decodes the committed config's `security.sensitivePaths`
+// list, with parseSensitiveExemptions' exact-key lookup and null handling. An
+// absent key (or an absent `security` block) is OK with no globs.
+//
+// Unlike exemptions, every string entry is kept as written, star-only and empty
+// included: the list only adds sensitive paths, so a catch-all entry can make
+// review stricter, never looser. A non-array, an explicit null or one
+// non-string element makes the whole key malformed: no partial list is ever
+// returned.
+func parseSensitivePaths(content string) SensitivePathsPolicy {
+	malformed := func(what string) SensitivePathsPolicy {
+		return sensitivePathsResult(SensitivePathsMalformed, what)
+	}
+	top, ok := decodeJSONObject([]byte(content))
+	if !ok {
+		return malformed(repoConfigPath + " is not a JSON object")
+	}
+	securityRaw, ok := top["security"]
+	if !ok {
+		return sensitivePathsResult(SensitivePathsOK, "")
+	}
+	security, ok := decodeJSONObject(securityRaw)
+	if !ok {
+		return malformed("security is not a JSON object")
+	}
+	raw, ok := security["sensitivePaths"]
+	if !ok {
+		return sensitivePathsResult(SensitivePathsOK, "")
+	}
+	// A pointer element keeps a null element visible as nil; a literal null
+	// value leaves entries nil, while an empty array decodes non-nil.
+	var entries []*string
+	if err := json.Unmarshal(raw, &entries); err != nil || entries == nil {
+		return malformed("security.sensitivePaths is not an array")
+	}
+	result := sensitivePathsResult(SensitivePathsOK, "")
+	for _, entry := range entries {
+		if entry == nil {
+			return malformed("security.sensitivePaths has a non-string element")
+		}
+		result.Globs = append(result.Globs, *entry)
+	}
+	return result
 }
 
 // decodeJSONObject decodes raw as a JSON object. A literal null (which
