@@ -104,7 +104,13 @@ func appendProgram(rows []watch.HerdrAgent, machine string, t herdr.Terminal, of
 	var foreground string
 	var pid uint32
 	if t.Foreground != nil {
-		foreground, pid = t.Foreground.Name, t.Foreground.PID
+		foreground = t.Foreground.Name
+		// The initial report can precede Core's first foreground sample.
+		// The terminal PID is already in the key. Only a distinct process
+		// in that terminal needs an additional identity component.
+		if t.Foreground.PID != t.PID {
+			pid = t.Foreground.PID
+		}
 	}
 	stale := offline || t.State != "live"
 	add := func(r herdr.Report, record string) {
