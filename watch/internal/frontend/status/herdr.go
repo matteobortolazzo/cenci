@@ -103,7 +103,6 @@ func cleanView(v watch.HerdrView) *watch.HerdrView {
 	}
 	machines := make([]watch.HerdrMachine, 0, len(v.Machines))
 	for _, m := range v.Machines {
-		m.Name = cleanToken(m.Name)
 		switch m.State {
 		case "connected", "connecting", "unreachable", "needs_login", "needs_update":
 		default:
@@ -119,12 +118,7 @@ func cleanView(v watch.HerdrView) *watch.HerdrView {
 			a.LocalStatus = ""
 			a.RepoKey = "" // Only LazyBoards needs this repository hint.
 			a.Stale = a.Stale || m.Stale
-			prefix := ""
-			if !m.Local {
-				prefix = m.Name + "/"
-			}
-			addr, ok := strings.CutPrefix(a.Terminal, prefix)
-			if !ok || len(addr) > 32 || !herdr.ValidAddress(addr) {
+			if !herdr.ValidLocator(m.Name, m.Local, a.Terminal) {
 				a.Terminal, a.Stale = "unknown", true
 			}
 			switch a.Status {
@@ -137,6 +131,7 @@ func cleanView(v watch.HerdrView) *watch.HerdrView {
 			}
 			agents = append(agents, a)
 		}
+		m.Name = cleanToken(m.Name)
 		m.Agents = agents
 		machines = append(machines, m)
 	}

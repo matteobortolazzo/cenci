@@ -19,12 +19,20 @@ the previous view becomes stale. Retries back off from one to 30 seconds.
 
 Every five seconds Watch checks `machine.list` on the local socket because
 link state can change without a terminal event. It renews the subscription
-when a machine joins, returns or disappears and at least every five minutes.
-After a link outage Watch waits for Core's mirror refresh before treating a
-reconnected peer as current. A connected transport can precede its snapshot.
-A disconnected machine can retain stale locators until the next authoritative
-snapshot for that peer. A new Core identity or a reused alias cannot inherit
-another machine's cached rows.
+when a machine joins, changes identity or disappears and at least every five
+minutes. After an outage, a connected transport can still have old terminal
+data. Neither a subscription renewal nor a `missed` notification identifies
+which peer refreshed. Watch shows returning peers with retained programs as
+`connecting` until it can confirm their records.
+
+On reconnect only, one asynchronous `terminal.list` checks all returning
+peers over Core's existing connections. A peer's identity and terminal data
+must agree with the stream before its rows become current. A slow or missing
+reply leaves the affected rows stale. This check times out after four seconds
+and retries with backoff up to 30 seconds. Local updates continue throughout.
+Watch keeps offline locators separate from the stream, so an empty mirror
+clears them when the machine returns. A new Core identity or a reused alias
+cannot inherit another machine's cached rows.
 
 One reader publishes the latest complete state to a single buffered slot,
 coalescing bursts over 50 ms. Ordinary display reads never call a CLI. The

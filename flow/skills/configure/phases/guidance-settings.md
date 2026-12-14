@@ -9,7 +9,8 @@ Read this file on every run, after the questions and `### Auth Verification` in 
    question ID and write nothing to `question-keys.json`; every question below goes through
    `AskUserQuestion`. Order: override question, then `--migrate-preview`, then one
    `install-agents.sh .` run with the collected `--role-override` flags, then `--migrate-apply`
-   for every listed file, then the validator.
+   for every listed file, then the validator, then the legacy `.codex/config.toml` cleanup
+   (preview, one question, apply).
    - **Inherit by default.** The six normal roles (`planner`, `implementer`,
      `critical-reviewer`, `acceptance-reviewer`, `context-gatherer`, `structure-analyzer`)
      carry no `model` or `model_reasoning_effort`, so a spawned role follows the parent session's
@@ -45,6 +46,21 @@ Read this file on every run, after the questions and `### Auth Verification` in 
      `found: unusable`): report that prerequisite, not an invalid role. Exit 1 means at least one
      failing finding: report those findings (they are drift in the role files) and do not claim
      success.
+   - **Legacy `.codex/config.toml` tables.** Last in this step, after the validator, run
+     `sh "${CLAUDE_PLUGIN_ROOT}/codex/clean-legacy-config.sh" . --preview` (read-only). The script
+     alone decides what is removable and what needs review; never classify or edit the file
+     yourself. It prints nothing when there is no `.codex/config.toml`. Otherwise it prints one
+     `remove: [agents.<role>]` line per removable table, then a `diff -u` or a
+     `delete: .codex/config.toml` notice with the file's content, then one `review:` line per case it
+     leaves alone. When the preview has no `remove:` line, ask nothing and run nothing further. When
+     it has at least one, show the output and ask one `AskUserQuestion` question with
+     "Remove the legacy tables (Recommended)" and "Keep unchanged". Only after "Remove", run
+     `sh "${CLAUDE_PLUGIN_ROOT}/codex/clean-legacy-config.sh" . --apply <role>...` once, naming
+     exactly the roles the preview listed. "Keep unchanged" skips `--apply`. On exit 2 (refused,
+     nothing written), stop and report the script's message. On
+     any non-zero exit other than 2: stop with no commit.
+     Report each removed table, a deleted `.codex/config.toml` and every `review:` line in the final
+     report (`phases/commit-pr.md`); a `review:` line never stops the run.
    - **Truthful diagnostics.** An override stays unverified until a native Codex spawn confirms
      it; the validator never checks model names. Nothing is substituted. If a spawn later fails
      because its configured model or effort is unavailable, the native procedure stops and reports

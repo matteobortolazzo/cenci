@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +142,79 @@ func TestServerHerdrExactFit(t *testing.T) {
 		if got, err := connect().ReadSnapshot(); err != nil || !reflect.DeepEqual(got, &want) {
 			t.Errorf("lost data that fit exactly, headers only = %t: %v", headersOnly, err)
 		}
+	}
+}
+
+func TestServerTruncatedHerdrAlerts(t *testing.T) {
+	for _, tt := range []struct {
+		name, root, lastHelper, want string
+		visible                      int
+		stale                        bool
+	}{
+		{"larger status", "idle", "done", "blocked", 1, false},
+		{"stronger hidden failure", "working", "failed", "failed", 2, false},
+		{"failed root", "failed", "done", "failed", 1, false},
+		{"stale helpers", "working", "done", "working", 1, true},
+		{"complete alert", "idle", "done", "idle", 2, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := StateSnapshot{Windows: []WindowState{{Status: "running"}}, Herdr: fleet(1)}
+			m := &s.Herdr.Machines[0]
+			m.Agents[0].Status = tt.root
+			helper := watch.HerdrAgent{
+				ID: strings.Repeat("a", 32), Name: "longer than the west root", Agent: "codex",
+				Terminal: m.Agents[0].Terminal, Helper: true, Status: "blocked", Stale: tt.stale,
+			}
+			m.Agents = append(m.Agents, helper)
+			helper.ID = strings.Repeat("b", 32)
+			helper.Status = tt.lastHelper
+			m.Agents = append(m.Agents, helper)
+			// Fit the exact expected prefix of east, plus all of west.
+			want := *s.Herdr
+			want.Truncated = true
+			want.Machines = slices.Clone(s.Herdr.Machines)
+			want.Machines[0].Agents = slices.Clone(m.Agents[:tt.visible])
+			want.Machines[0].Agents[0].Status = tt.want
+			base, err := json.Marshal(StateSnapshot{Windows: s.Windows, Herdr: &want})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Windows[0].TaskName = strings.Repeat("x", 65535-len(base))
+			_, connect := liveBroadcast(t, s)
+			got, err := connect().ReadSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got.Herdr, &want) || m.Agents[0].Status != tt.root {
+				t.Fatalf("wrong alert, lost peer or mutated input: %+v", got.Herdr)
+			}
+			// With one fewer byte a row must give way, including when a
+			// longer promoted status is the only reason it no longer fits.
+			s.Windows[0].TaskName += "x"
+			_, smaller := liveBroadcast(t, s)
+			if got, err := smaller().ReadSnapshot(); err != nil || got.Herdr == nil || !got.Herdr.Truncated ||
+				len(got.Herdr.Machines) != 2 || len(got.Herdr.Machines[0].Agents)+len(got.Herdr.Machines[1].Agents) != tt.visible {
+				t.Fatalf("one byte over budget: wrong row count or unreadable snapshot: %v", err)
+			}
+		})
+	}
+}
+
+func TestServerTruncatedHerdrSkipsOversizeRoot(t *testing.T) {
+	s := StateSnapshot{Windows: []WindowState{{Status: "running"}}, Herdr: fleet(1)}
+	// An oversized first root cannot fit, even by itself. A helper with no
+	// root report on the second machine still deserves its own alert.
+	s.Herdr.Machines[0].Agents[0].Name = strings.Repeat("x", 65536)
+	s.Herdr.Machines[1].Agents[0].Helper = true
+	_, connect := liveBroadcast(t, s)
+	got, err := connect().ReadSnapshot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := got.Herdr
+	if h == nil || !h.Truncated || h.Total != 2 || h.Attention != 2 || len(h.Machines) != 2 ||
+		len(h.Machines[0].Agents) != 0 || !reflect.DeepEqual(h.Machines[1], s.Herdr.Machines[1]) {
+		t.Fatalf("oversized root starved a peer: %+v", h)
 	}
 }
 

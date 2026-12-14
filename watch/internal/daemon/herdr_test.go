@@ -138,6 +138,27 @@ func TestHerdrBroadcast(t *testing.T) {
 	}
 }
 
+func TestHerdrForegroundDiscoveryKeepsFocusIdentity(t *testing.T) {
+	v := twoCores()
+	program := v.Terminals["t3"]
+	program.Records = herdr.Records{"child": {App: "codex", State: "blocked"}}
+	rows := func(pid uint32) []watch.HerdrAgent {
+		if pid != 0 {
+			program.Foreground = &herdr.Process{PID: pid}
+		}
+		v.Terminals["t3"] = program
+		return projectHerdr(v).Machines[0].Agents
+	}
+	// Core may publish the first report before its foreground sample.
+	before, same, next := rows(0), rows(program.PID), rows(program.PID+1)
+	if len(before) != 2 || before[0].Helper || !before[1].Helper || !reflect.DeepEqual(before, same) {
+		t.Fatalf("discovering the terminal's own PID changed a root or helper: %v -> %v", before, same)
+	}
+	if len(next) != 2 || next[0].ID == before[0].ID || next[1].ID == before[1].ID {
+		t.Fatalf("replacement process inherited a previous focus target: %v -> %v", before, next)
+	}
+}
+
 func TestHerdrDisplayLifecycle(t *testing.T) {
 	v := twoCores()
 	rows := func() []watch.HerdrAgent { return projectHerdr(v).Machines[0].Agents }

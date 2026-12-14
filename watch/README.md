@@ -6195,6 +6195,10 @@ When Core is available, `herdr` adds `refreshed_at`, `stale`, `total`,
 flag, connection state, counts and `agents`. Each agent has an opaque ID,
 full terminal address, client, safe name, status, helper flag and freshness.
 Very large views set `truncated`. Counts still describe the full view.
+If a helper alert would be cut off, its terminal's retained root shows
+the strongest missing alert (`failed` before `blocked`). A visible helper
+with that alert keeps the root's original status intact. A hook whose
+entire terminal is absent remains separate because it cannot be matched.
 
 `text` and `tooltip` combine local activity and Herdr for existing plugins.
 `local_text` and `local_tooltip` let plugins render those groups separately.
@@ -6718,8 +6722,15 @@ naming that too. Either line still means the download itself failed — the log
 records it as the reason regardless of whether a fallback was found. A
 `kept cenci …` line means `~/.local/bin/cenci` was deliberately left alone
 because it points at a newer (or unparseable) version, and `could not acquire
-link lock; left … unchanged` means another bootstrap held the link lock for the
-whole wait, so the link was not touched. If bootstrap
+link lock; left … unchanged` means the bootstrap did not get the link lock within
+its wait (about 5 s), so the link was not touched: another bootstrap held it for
+the whole wait, or a lock whose owner record disappeared after the bootstrap had
+read it was left in place. The same line is logged at once when the lock could not
+be created at all (an unsafe state directory, a failed owner write). `reclaimed a stale link lock` means the bootstrap removed a lock whose
+owner had died, whose record was over 30 s old or more than 5 s in the future
+(a record can be dated well beyond 5 s ahead), or which had no valid owner record
+for its whole wait. It is followed by a new lock attempt, which can still end in
+`could not acquire link lock`. If bootstrap
 can't run, install the binary manually and start the daemon (see
 [Advanced / development](#advanced--development)). A failed install also leaves a
 `bootstrap-failure` record that `cenci daemon hook-health` reports (and that

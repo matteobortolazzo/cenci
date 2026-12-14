@@ -88,21 +88,51 @@ func marshalSnapshot(snap StateSnapshot) ([]byte, error) {
 	}
 }
 
+// The daemon keeps each root immediately before its helpers. If truncation
+// hides an alert, leave the strongest one on the root so a matching local
+// hook cannot count the same terminal twice.
+func terminalAlert(rows []watch.HerdrAgent) string {
+	status := rows[0].Status
+	if rows[0].Stale || status == "failed" {
+		return status
+	}
+	for _, a := range rows[1:] {
+		if !a.Helper || a.Terminal != rows[0].Terminal {
+			break
+		}
+		if a.Stale {
+			continue
+		}
+		switch a.Status {
+		case "failed":
+			return "failed"
+		case "blocked":
+			status = "blocked"
+		}
+	}
+	return status
+}
+
 // Keep the first agent of each machine, then fill round-robin in the daemon's
 // priority order so a busy machine cannot crowd out every other machine.
-// Only slice headers change, on the private copy.
 func fitMachines(view *watch.HerdrView, machines []watch.HerdrMachine, budget int) (bool, error) {
 	fits := func(index int, row any) (bool, error) {
 		data, err := json.Marshal(row)
 		if err != nil {
 			return false, err
 		}
+		cost := len(data)
 		if index > 0 {
-			budget-- // comma between array elements
+			cost++ // comma between array elements
 		}
-		budget -= len(data)
-		return budget >= 0, nil
+		if cost > budget {
+			return false, nil
+		}
+		budget -= cost
+		return true, nil
 	}
+	complete := true
+	roots := make([]int, len(machines))
 	for n := 0; ; n++ {
 		added := false
 		for i, m := range machines {
@@ -114,17 +144,44 @@ func fitMachines(view *watch.HerdrView, machines []watch.HerdrMachine, budget in
 				}
 				view.Machines = append(view.Machines, header)
 			}
-			if n >= len(m.Agents) {
+			kept := &view.Machines[i]
+			if n >= len(m.Agents) || n != len(kept.Agents) {
 				continue
 			}
-			if ok, err := fits(n, m.Agents[n]); err != nil || !ok {
-				return false, err
+			row := m.Agents[n]
+			if view.Truncated && !row.Helper {
+				roots[i] = n
+				row.Status = terminalAlert(m.Agents[n:])
 			}
-			view.Machines[i].Agents = m.Agents[:n+1]
+			// If the alerting helper fits, restore the original root. Charge
+			// its status on the helper instead: the two JSON lengths add up
+			// exactly, including when "idle" was promoted to "blocked".
+			cost := row
+			r := roots[i]
+			restore := view.Truncated && row.Helper && !row.Stale && n > r && !kept.Agents[r].Helper &&
+				kept.Agents[r].Terminal == row.Terminal && kept.Agents[r].Status == row.Status
+			if restore {
+				cost.Status = m.Agents[r].Status
+			}
+			if ok, err := fits(n, cost); err != nil || !ok {
+				if err != nil || !view.Truncated {
+					return false, err
+				}
+				complete = false
+				continue // a smaller row on another machine may still fit
+			}
+			if view.Truncated {
+				if restore {
+					kept.Agents[r] = m.Agents[r]
+				}
+				kept.Agents = append(kept.Agents, row)
+			} else {
+				kept.Agents = m.Agents[:n+1]
+			}
 			added = true
 		}
 		if !added {
-			return true, nil
+			return complete, nil
 		}
 	}
 }

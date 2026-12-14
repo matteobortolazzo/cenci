@@ -104,6 +104,19 @@ func TestObservationRequiresFreshSnapshot(t *testing.T) {
 	}
 }
 
+func TestObservationTerminalIDBounds(t *testing.T) {
+	// Core v0.1.23 terminals.rs::address(u32::MAX) is t6kf3jk5.
+	for address, valid := range map[string]bool{
+		"t9zzzzz": true, "box/t6kf3jk5": true, "t6kf3jk6": false,
+		"box/t10000000": false, "t9zzzzzzzzzzzzzzzz/t3": false,
+	} {
+		var v Observation
+		if v.replace([]byte(strings.Replace(sample, "box/t3", address, 1))) != valid {
+			t.Errorf("address %q: want accepted=%t", address, valid)
+		}
+	}
+}
+
 func TestReportersInsideOneShell(t *testing.T) {
 	var v Observation
 	if !v.replace([]byte(`{"seq":0,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":77,"status":{"app":"codex","state":"working"},"foreground":{"name":"private","pid":88}}]}`)) {

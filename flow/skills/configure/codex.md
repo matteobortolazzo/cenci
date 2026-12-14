@@ -12,7 +12,8 @@ as `codex-runtime` describes; on any refusal stop with nothing changed, reportin
 `LEFTOVER:` path. The persist turn runs the same guard canary before it writes either the artifact or the checkpoint.
 Only after `CANARY_STATUS=active`, in apply,
 write `.cenci/config.json`, the `AGENTS.md` guidance files, `.claude/settings.json`,
-and `.codex/agents/*.toml`; preserve unknown keys and diff-gate substantive guidance.
+`.codex/agents/*.toml`, and the legacy `.codex/config.toml` cleanup (its `[agents.<role>]` tables
+removed, or the file deleted); preserve unknown keys and diff-gate substantive guidance.
 Guidance is AGENTS.md-only by default: configure generates no `CLAUDE.md`, and a fallback adapter
 exists only when the user opted in. Apply step 1 of `phases/guidance-settings.md`: an inert
 `CLAUDE.md` or `.claude/CLAUDE.md` is removed without a prompt, a fallback-marked file and
@@ -132,6 +133,22 @@ an existing agent file; the script skips it.
   with `tomllib` is missing or unusable (the validator printed `found: unusable`): report that
   prerequisite, not an invalid role. Exit 1 means at least one failing finding: report those findings
   (they are drift in the role files) and do not claim success.
+- **Legacy `.codex/config.toml` tables.** The script alone decides what is removable and what needs
+  review; never classify or edit the file yourself. In Plan mode, run
+  `sh "${PLUGIN_ROOT}/codex/clean-legacy-config.sh" . --preview` (read-only) and show its output in
+  the plan. When the preview has at least one `remove: [agents.<role>]` line, ask one Plan-mode
+  question, "Remove the legacy tables (Recommended)" or "Keep unchanged", and carry the listed role
+  names and the answer in the approved-plan artifact. With no `remove:` line, ask nothing. In apply,
+  only after `CANARY_STATUS=active` and only after "Remove", check that each role name read from the
+  artifact exactly equals one of `planner`, `implementer`, `critical-reviewer`,
+  `acceptance-reviewer`, `context-gatherer`, `structure-analyzer` or `domain-specialist`; any other
+  value stops the run with nothing executed. Then run
+  `sh "${PLUGIN_ROOT}/codex/clean-legacy-config.sh" . --apply <role>...` once with exactly those
+  roles. "Keep unchanged" skips `--apply`. On exit 2 (refused, nothing written), stop and report the
+  script's message. On
+  any non-zero exit other than 2: stop with no commit. Report each removed table, a deleted
+  `.codex/config.toml` and every `review:` line in the final report (`phases/commit-pr.md`); a
+  `review:` line never stops the run.
 - **Truthful diagnostics.** An override stays unverified until a native Codex spawn confirms it,
   and the validator never checks model names. Nothing is substituted. If a spawn later fails because
   the configured model or effort is unavailable, the run stops and reports the role, the configured
