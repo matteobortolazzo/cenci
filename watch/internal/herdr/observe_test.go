@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -41,8 +42,8 @@ func observerFixture(t *testing.T) (*net.UnixListener, settings) {
 	return ln, opts
 }
 
-// The fake only answers the three public read methods. Any CLI invocation,
-// per-terminal fetch, extra subscription or mutation breaks the conversation.
+// The fake only answers the public read methods. A peer check on the same
+// connection must be explicitly answered by the test.
 func answer(t *testing.T, ln *net.UnixListener, peers, snapshot string) net.Conn {
 	t.Helper()
 	if err := ln.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
@@ -176,7 +177,7 @@ func TestObserveMachineChangesWithoutTerminalEvents(t *testing.T) {
 	if got := next(t, out); got.Stale || got.Machines["box"].State != "needs_login" || got.Terminals["box/t3"].PID != 99 || got.Machines[""].State != "connected" {
 		t.Fatalf("offline peer hid local work or removed stale records: %+v", got)
 	}
-	answer(t, ln, onePeer, "")
+	probe := answer(t, ln, onePeer, "")
 	// Core marks the link connected before receiving the peer snapshot.
 	// A fresh local subscription here could still contain the old mirror.
 	if got := next(t, out); got.Stale || got.Machines["box"].State != "connecting" || got.Machines[""].State != "connected" {
@@ -189,10 +190,185 @@ func TestObserveMachineChangesWithoutTerminalEvents(t *testing.T) {
 	if got := next(t, out); got.Terminals["box/t3"].PID != 101 {
 		t.Fatalf("missed did not replace the old mirror: %+v", got)
 	}
-	answer(t, ln, onePeer, "")
-	answer(t, ln, onePeer, updated)
+	answerList(t, probe, onePeer, updated)
 	if got := next(t, out); got.Stale || got.Machines["box"].State != "connected" || len(got.Terminals) != 2 || got.Terminals["box/t3"].PID != 101 {
 		t.Fatalf("reconnected peer reused stale state: %+v", got)
+	}
+}
+
+// Unlike the subscription, terminal.list asks the peers over Core's existing
+// connections. A slow peer may be omitted even when its line is connected.
+func answerList(t *testing.T, c net.Conn, machines, snapshot string) {
+	t.Helper()
+	var req struct {
+		Method string
+		ID     int
+		Params map[string]any
+	}
+	if err := json.NewDecoder(c).Decode(&req); err != nil {
+		t.Fatal(err)
+	}
+	if req.Method != "terminal.list" || len(req.Params) != 1 || req.Params["all"] != true {
+		t.Fatalf("unexpected reconnect check: %+v", req)
+	}
+	var body struct{ Terminals json.RawMessage }
+	if err := json.Unmarshal([]byte(snapshot), &body); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(c, `{"jsonrpc":"2.0","id":%d,"result":{"machines":%s,"terminals":%s}}`+"\n", req.ID, machines, body.Terminals); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestObservePeerNeedsOwnEvidenceAcrossSubscriptions(t *testing.T) {
+	for _, renew := range []bool{false, true} {
+		t.Run(fmt.Sprintf("renew=%t", renew), func(t *testing.T) {
+			ln, opts := observerFixture(t)
+			if renew {
+				opts.resync = 100 * time.Millisecond
+			}
+			out := observe(t.Context(), opts)
+			offline := strings.Replace(onePeer, "connected", "unreachable", 1)
+			first := answer(t, ln, offline, sample)
+			if got := next(t, out); got.Machines["box"].State != "unreachable" {
+				t.Fatal("peer not initially offline")
+			}
+			if !renew {
+				_ = first.Close()
+				if !next(t, out).Stale {
+					t.Fatal("stream disconnect did not mark cached view stale")
+				}
+			}
+			answer(t, ln, onePeer, sample)
+			if got := next(t, out); got.Stale || got.Machines["box"].State != "connecting" || got.Terminals["box/t3"].PID != 99 {
+				t.Fatalf("subscription revived an old mirror: %+v", got)
+			}
+			answerList(t, answer(t, ln, onePeer, ""), onePeer, sample)
+			if got := next(t, out); got.Stale || got.Machines["box"].State != "connected" {
+				t.Fatalf("quiet peer did not recover after renewal: %+v", got)
+			}
+		})
+	}
+}
+
+func TestObserveMissedForAnotherPeerCannotReviveOldMirror(t *testing.T) {
+	ln, opts := observerFixture(t)
+	opts.machines = 50 * time.Millisecond
+	out := observe(t.Context(), opts)
+	peers := strings.TrimSuffix(onePeer, "]") + `,{"name":"east","state":"connected","id":"cccccccccccccccccccccccccccccccc"}]`
+	both := strings.TrimSuffix(sample, "]}") + `,{"address":"east/t3","state":"live","created_ms":789,"pid":100}]}`
+	stream := answer(t, ln, strings.Replace(peers, "connected", "unreachable", 1), both)
+	if got := next(t, out); got.Machines["box"].State != "unreachable" || got.Machines["east"].State != "connected" {
+		t.Fatal("bad initial state")
+	}
+	updated := strings.Replace(both, `"pid":100`, `"pid":101`, 1)
+	if _, err := fmt.Fprintf(stream, `{"jsonrpc":"2.0","method":"missed","params":%s}`+"\n", updated); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(t, out); got.Terminals["east/t3"].PID != 101 {
+		t.Fatal("healthy peer did not update")
+	}
+	probe := answer(t, ln, peers, "")
+	if got := next(t, out); got.Stale || got.Machines["box"].State != "connecting" || got.Machines["east"].State != "connected" {
+		t.Fatalf("another peer's mirror refreshed box: %+v", got)
+	}
+	// A stalled check must not block local events.
+	if _, err := fmt.Fprintln(stream, `{"jsonrpc":"2.0","method":"event","params":{"seq":6,"type":"turn","terminal":"t3","data":{"turn":3}}}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(t, out); got.Stale || got.Terminals["t3"].Turn != 3 || got.Machines["box"].State != "connecting" {
+		t.Fatalf("slow peer disrupted local observation: %+v", got)
+	}
+	answerList(t, probe, peers, `{"terminals":[]}`)
+	for _, check := range []struct{ machines, snapshot string }{
+		{strings.Replace(peers, remoteID, strings.Repeat("d", 32), 1), updated},
+		{strings.Replace(peers, "connected", "needs_login", 1), updated},
+		{peers, strings.Replace(updated, `"pid":99`, `"pid":110`, 1)},
+		{peers, strings.Replace(updated, `"state":"error"`, `"state":"working"`, 1)},
+		{peers, strings.Replace(updated, "east/t3", "box/t4", 1)},
+		{peers, updated},
+	} {
+		probe = answer(t, ln, peers, "")
+		if _, err := fmt.Fprintln(stream, `{"jsonrpc":"2.0","method":"heartbeat","params":{"seq":6}}`); err != nil {
+			t.Fatal(err)
+		}
+		if got := next(t, out); got.Stale || got.Machines["box"].State != "connecting" {
+			t.Fatalf("missing or mismatched records restored box: %+v", got)
+		}
+		answerList(t, probe, check.machines, check.snapshot)
+	}
+	if got := next(t, out); got.Stale || got.Machines["box"].State != "connected" || got.Terminals["box/t3"].PID != 99 || got.Terminals["t3"].Turn != 3 {
+		t.Fatalf("quiet peer did not recover independently: %+v", got)
+	}
+}
+
+func TestObserveMirrorCheckBacksOffOnPartialReply(t *testing.T) {
+	ln, opts := observerFixture(t)
+	opts.machines = 100 * time.Millisecond
+	opts.maxRetry = time.Second
+	out := observe(t.Context(), opts)
+	answer(t, ln, strings.Replace(onePeer, "connected", "unreachable", 1), sample)
+	if got := next(t, out); got.Machines["box"].State != "unreachable" {
+		t.Fatal("bad fixture")
+	}
+	answerList(t, answer(t, ln, onePeer, ""), onePeer, `{"terminals":[]}`)
+	if got := next(t, out); got.Stale || got.Machines["box"].State != "connecting" {
+		t.Fatal("incomplete response revived the peer")
+	}
+	// Local connection checks continue while the more expensive remote
+	// read backs off. A second terminal.list would write to this socket.
+	probe := answer(t, ln, onePeer, "")
+	if _, err := bufio.NewReader(probe).ReadByte(); err != io.EOF {
+		t.Fatalf("expected a local-only machine check, got %v", err)
+	}
+}
+
+func TestObserveReturningPeerIsIndependentOfSlowPeer(t *testing.T) {
+	ln, opts := observerFixture(t)
+	opts.machines = 100 * time.Millisecond
+	opts.maxRetry = time.Second
+	out := observe(t.Context(), opts)
+	peers := strings.TrimSuffix(onePeer, "]") + `,{"name":"east","state":"connected","id":"cccccccccccccccccccccccccccccccc"}]`
+	both := strings.TrimSuffix(sample, "]}") + `,{"address":"east/t3","state":"live","created_ms":789,"pid":100}]}`
+	allDown := strings.ReplaceAll(peers, "connected", "unreachable")
+	answer(t, ln, allDown, both)
+	if got := next(t, out); got.Machines["box"].State != "unreachable" || got.Machines["east"].State != "unreachable" {
+		t.Fatal("bad fixture")
+	}
+	boxOnly := strings.Replace(allDown, "unreachable", "connected", 1)
+	answerList(t, answer(t, ln, boxOnly, ""), boxOnly, `{"terminals":[]}`)
+	if got := next(t, out); got.Machines["box"].State != "connecting" {
+		t.Fatal("box should still be waiting")
+	}
+	// East need not wait for box's retry delay. Its own records must be
+	// enough to restore east while box is still missing.
+	probe := answer(t, ln, peers, "")
+	if got := next(t, out); got.Machines["east"].State != "connecting" {
+		t.Fatal("east should be awaiting its first check")
+	}
+	answerList(t, probe, peers, `{"terminals":[{"address":"east/t3","state":"live","created_ms":789,"pid":100}]}`)
+	if got := next(t, out); got.Stale || got.Machines["east"].State != "connected" || got.Machines["box"].State != "connecting" {
+		t.Fatalf("incorrect peer freshness: %+v", got)
+	}
+}
+
+func TestObserveEmptyMirrorDropsOfflineLocators(t *testing.T) {
+	ln, opts := observerFixture(t)
+	opts.machines = 50 * time.Millisecond
+	out := observe(t.Context(), opts)
+	stream := answer(t, ln, strings.Replace(onePeer, "connected", "unreachable", 1), sample)
+	if got := next(t, out); got.Terminals["box/t3"].PID != 99 {
+		t.Fatal("offline locator missing")
+	}
+	if _, err := fmt.Fprintln(stream, `{"jsonrpc":"2.0","method":"missed","params":{"seq":6,"terminals":[]}}`); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(t, out); got.Terminals["box/t3"].PID != 99 || got.Machines["box"].State != "unreachable" {
+		t.Fatal("lost the offline locator before reconnect")
+	}
+	answer(t, ln, onePeer, "")
+	if got := next(t, out); got.Stale || got.Machines["box"].State != "connected" || len(got.Terminals) != 0 {
+		t.Fatalf("empty current mirror retained old rows: %+v", got)
 	}
 }
 

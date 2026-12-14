@@ -8,6 +8,8 @@ import (
 	"maps"
 	"net"
 	"os"
+	"reflect"
+	"strings"
 	"time"
 )
 
@@ -83,6 +85,9 @@ type observer struct {
 
 func (o *observer) publish(v Observation) {
 	v.Terminals = maps.Clone(v.Terminals)
+	// Keep last-known locators out of the stream's real mirror. An empty
+	// replacement must stay empty when its machine comes back online.
+	v.retainOffline(o.last)
 	o.last = v
 	select {
 	case <-o.out:
@@ -127,10 +132,19 @@ func (o *observer) connect(ctx context.Context, path string) (*connection, map[s
 		c.close()
 		return nil, nil
 	}
-	machines := map[string]Machine{"": {ID: hello.Core.ID, State: "connected"}}
-	ids := map[string]bool{hello.Core.ID: true}
-	if !decodeList(peers.Machines, 1024, func(m Machine) bool {
-		if !aliasPattern.MatchString(m.Name) || terminalID.MatchString(m.Name) || !digest.MatchString(m.ID) || ids[m.ID] || machines[m.Name].ID != "" {
+	machines := decodeMachines(peers.Machines, hello.Core.ID)
+	if machines == nil {
+		c.close()
+		return nil, nil
+	}
+	return c, machines
+}
+
+func decodeMachines(raw []byte, local string) map[string]Machine {
+	machines := map[string]Machine{"": {ID: local, State: "connected"}}
+	ids := map[string]bool{local: true}
+	if !decodeList(raw, 1024, func(m Machine) bool {
+		if !aliasPattern.MatchString(m.Name) || idShaped.MatchString(m.Name) || !digest.MatchString(m.ID) || ids[m.ID] || machines[m.Name].ID != "" {
 			return false
 		}
 		switch m.State {
@@ -142,10 +156,81 @@ func (o *observer) connect(ctx context.Context, path string) (*connection, map[s
 		machines[m.Name] = m
 		return true
 	}) {
-		c.close()
-		return nil, nil
+		return nil
 	}
-	return c, machines
+	return machines
+}
+
+// A connected line can still have its pre-outage mirror. Neither a new
+// subscription nor a missed snapshot tells us which peer was refreshed.
+// Only peers with rows that could become current need confirmation.
+func (v *Observation) holdReturning(previous Observation) map[string]Machine {
+	if previous.Machines[""].ID != v.Machines[""].ID {
+		return nil
+	}
+	pending := make(map[string]Machine)
+	for address, row := range v.Terminals {
+		name, _, remote := strings.Cut(address, "/")
+		m, old := v.Machines[name], previous.Machines[name]
+		if remote && row.State != "finished" && m.State == "connected" && m.ID == old.ID && (old.State != "connected" || previous.Stale) {
+			pending[name] = m
+			m.State = "connecting"
+			v.Machines[name] = m
+		}
+	}
+	return pending
+}
+
+// terminal.list asks over Core's existing links. Run one bounded request
+// off the event reader on the machine probe's connection. Core waits up
+// to three seconds for slow peers and can omit them from a successful reply.
+func (c *connection) checkMirrors(local string, pending map[string]Machine) <-chan Observation {
+	out := make(chan Observation, 1)
+	go func() {
+		defer close(out)
+		defer c.close()
+		var reply struct{ Machines, Terminals json.RawMessage }
+		fresh := Observation{Machines: pending}
+		if c.SetDeadline(time.Now().Add(4*time.Second)) != nil ||
+			!c.call(3, "terminal.list", `{"all":true}`, &reply) || !fresh.decodeTerminals(reply.Terminals) {
+			return
+		}
+		machines := decodeMachines(reply.Machines, local)
+		for name, m := range pending {
+			if machines[name] != m {
+				delete(pending, name)
+			}
+		}
+		out <- fresh
+	}()
+	return out
+}
+
+// A list never overwrites stream data. A quiet peer can return with
+// identical rows, but every row must agree, including foreground and helpers.
+func (v *Observation) confirmMirrors(fresh Observation) bool {
+	for address, row := range v.Terminals {
+		name, _, remote := strings.Cut(address, "/")
+		if !remote || fresh.Machines[name].ID == "" {
+			continue
+		}
+		if !reflect.DeepEqual(row, fresh.Terminals[address]) {
+			delete(fresh.Machines, name)
+		}
+		delete(fresh.Terminals, address)
+	}
+	// Any remaining peer row is still missing from the stream.
+	for address := range fresh.Terminals {
+		if name, _, remote := strings.Cut(address, "/"); remote {
+			delete(fresh.Machines, name)
+		}
+	}
+	if len(fresh.Machines) == 0 {
+		return false
+	}
+	v.Machines = maps.Clone(v.Machines)
+	maps.Copy(v.Machines, fresh.Machines)
+	return true
 }
 
 func (c *connection) close() {
@@ -208,20 +293,23 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 	if !c.call(3, "events.subscribe", "{}", &raw) || !v.replace(raw) || c.SetDeadline(time.Time{}) != nil {
 		return false, false
 	}
-	v.retainOffline(o.last)
+	pending := v.holdReturning(o.last)
 	v.Updated = time.Now().UTC()
 	o.publish(v)
 	events := c.notifications(ctx)
-	check := time.NewTicker(o.machines)
+	check := time.NewTimer(o.machines)
 	defer check.Stop()
+	if len(pending) > 0 {
+		check.Reset(0)
+	}
 	resync := time.NewTimer(o.resync)
 	defer resync.Stop()
 	timeout := time.NewTimer(o.silence)
 	defer timeout.Stop()
 	var flush <-chan time.Time
-	// A connected line precedes its mirror. An unfiltered Core subscription
-	// receives a missed snapshot when that mirror has been replaced.
-	mirrorReplaced := false
+	var mirrors <-chan Observation
+	var nextList time.Time
+	var delay time.Duration
 	last := v.Updated
 	for {
 		select {
@@ -237,58 +325,67 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 			}
 			flush = nil
 			o.publish(v)
+		case fresh, ok := <-mirrors:
+			mirrors = nil
+			if time.Since(last) > o.silence {
+				return true, false
+			}
+			if ok && v.confirmMirrors(fresh) {
+				o.publish(v)
+			}
 		case <-check.C:
+			check.Reset(o.machines)
 			// Link changes have no terminal event. machine.list reads
 			// Core's local connection table without asking the peers.
 			if time.Since(last) > o.silence {
 				return true, false
 			}
+			if mirrors != nil {
+				continue
+			}
 			probe, current := o.connect(ctx, path)
 			if probe == nil {
 				return true, false
 			}
-			probe.close()
-			reconciled := mirrorReplaced
-			mirrorReplaced = false
-			for name, m := range current {
-				old := v.Machines[name]
-				if old.ID != m.ID {
-					return true, true
-				}
-				if m.State == "connected" && old.State != "connected" {
-					if reconciled {
-						// Replace any offline locators, including for peers
-						// whose new snapshot was completely empty.
-						return true, true
-					}
-					m.State = "connecting"
-					current[name] = m
-				}
-			}
-			if len(current) != len(v.Machines) {
+			if !maps.EqualFunc(current, v.Machines, func(a, b Machine) bool { return a.ID == b.ID }) {
+				probe.close()
 				return true, true
 			}
-			if maps.Equal(v.Machines, current) {
+			before := v
+			v.Machines = current
+			returning := v.holdReturning(before)
+			// A newly returning peer gets its own first check, even
+			// while a different peer has been slow to answer.
+			for name := range returning {
+				if _, waited := pending[name]; !waited {
+					nextList, delay = time.Time{}, 0
+					break
+				}
+			}
+			pending = returning
+			if len(pending) > 0 && !time.Now().Before(nextList) {
+				mirrors = probe.checkMirrors(current[""].ID, maps.Clone(pending))
+				delay = min(o.maxRetry, 2*max(o.machines, delay))
+				nextList = time.Now().Add(delay)
+			} else {
+				probe.close()
+			}
+			if maps.Equal(before.Machines, current) {
 				continue
 			}
-			v.Machines = current
 			o.publish(v)
 		case event, open := <-events:
 			now := time.Now().UTC() // Wall time also advances during suspend.
 			if !open || now.Sub(last) > o.silence {
 				return true, false
 			}
-			before := v
+			before := v.seq
 			changed, ok := v.apply(event.Method, event.Params)
 			if !ok {
 				return true, false
 			}
-			if !changed && v.seq == before.seq {
+			if !changed && v.seq == before {
 				continue // replays are not liveness evidence
-			}
-			if event.Method == "missed" {
-				mirrorReplaced = true
-				v.retainOffline(before)
 			}
 			last = now
 			timeout.Reset(o.silence)

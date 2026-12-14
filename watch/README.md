@@ -6722,8 +6722,15 @@ naming that too. Either line still means the download itself failed — the log
 records it as the reason regardless of whether a fallback was found. A
 `kept cenci …` line means `~/.local/bin/cenci` was deliberately left alone
 because it points at a newer (or unparseable) version, and `could not acquire
-link lock; left … unchanged` means another bootstrap held the link lock for the
-whole wait, so the link was not touched. If bootstrap
+link lock; left … unchanged` means the bootstrap did not get the link lock within
+its wait (about 5 s), so the link was not touched: another bootstrap held it for
+the whole wait, or a lock whose owner record disappeared after the bootstrap had
+read it was left in place. The same line is logged at once when the lock could not
+be created at all (an unsafe state directory, a failed owner write). `reclaimed a stale link lock` means the bootstrap removed a lock whose
+owner had died, whose record was over 30 s old or more than 5 s in the future
+(a record can be dated well beyond 5 s ahead), or which had no valid owner record
+for its whole wait. It is followed by a new lock attempt, which can still end in
+`could not acquire link lock`. If bootstrap
 can't run, install the binary manually and start the daemon (see
 [Advanced / development](#advanced--development)). A failed install also leaves a
 `bootstrap-failure` record that `cenci daemon hook-health` reports (and that
