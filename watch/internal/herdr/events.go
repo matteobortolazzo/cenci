@@ -85,7 +85,7 @@ const (
 
 var (
 	aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
-	terminalID   = regexp.MustCompile(`^t[1-9][0123456789bcdfghjkmnpqrstvwxyz]{0,12}$`)
+	idShaped     = regexp.MustCompile(`^t[1-9][0123456789bcdfghjkmnpqrstvwxyz]*$`)
 	digest       = regexp.MustCompile(`^[a-f0-9]{32}$`)
 	workflow     = regexp.MustCompile(`^[1-9][0-9]{0,17}-(refine|implement|design|plan|review|ci-repair|merge-repair|babysit-review)$`)
 	appPattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$`)
@@ -94,9 +94,14 @@ var (
 func validLocator(address string) bool {
 	m, id, remote := strings.Cut(address, "/")
 	if !remote {
-		return terminalID.MatchString(m)
+		id = m
+	} else if !aliasPattern.MatchString(m) || idShaped.MatchString(m) {
+		return false
 	}
-	return aliasPattern.MatchString(m) && !terminalID.MatchString(m) && terminalID.MatchString(id)
+	// Core v0.1.23 uses a u32 counter. Its base-30 symbols are ordered
+	// like ASCII. Even an overflowing ID shape is reserved as a name.
+	const last = "t6kf3jk5"
+	return (len(id) < len(last) || len(id) == len(last) && id <= last) && idShaped.MatchString(id)
 }
 
 // Silent programs can be identified only from a known client name. In
@@ -212,12 +217,17 @@ func (v *Observation) replace(raw []byte) bool {
 		Seq       *uint64
 		Terminals json.RawMessage
 	}
-	if json.Unmarshal(raw, &snap) != nil || snap.Seq == nil {
+	if json.Unmarshal(raw, &snap) != nil || snap.Seq == nil || !v.decodeTerminals(snap.Terminals) {
 		return false
 	}
+	v.seq = *snap.Seq
+	return true
+}
+
+func (v *Observation) decodeTerminals(raw []byte) bool {
 	rows := make(map[string]Terminal)
 	helpers := 0
-	if !decodeList(snap.Terminals, maxTerminals, func(row Terminal) bool {
+	if !decodeList(raw, maxTerminals, func(row Terminal) bool {
 		if _, duplicate := rows[row.Address]; duplicate || !row.normalize() {
 			return false
 		}
@@ -227,7 +237,7 @@ func (v *Observation) replace(raw []byte) bool {
 	}) {
 		return false
 	}
-	v.Terminals, v.seq, v.helpers = rows, *snap.Seq, helpers
+	v.Terminals, v.helpers = rows, helpers
 	return true
 }
 
