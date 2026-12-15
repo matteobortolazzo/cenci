@@ -274,9 +274,6 @@ func TestBabysitAttention_AtMostOneScanInFlight(t *testing.T) {
 func TestInstallHostSeams_InstallsTheRealBabysitHoldScanner(t *testing.T) {
 	stateHome := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateHome)
-	orig := armResolveHostRepo
-	armResolveHostRepo = resolvesTo("/h")
-	t.Cleanup(func() { armResolveHostRepo = orig })
 	writeBabysitState(t, stateHome, "o/r", "42", holdBody("o/r", "42", "main", "/s"))
 
 	d := newTestDaemon(&tmuxtest.MockClient{})
