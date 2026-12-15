@@ -2,13 +2,16 @@ package herdr
 
 import (
 	"context"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
 
 const (
 	testLaunchID   = "0123456789abcdef0123456789abcdef"
+	testLaunchID2  = "fedcba9876543210fedcba9876543210"
 	testCoreSocket = "/run/user/1000/herdr-core/test.sock"
 )
 
@@ -21,15 +24,15 @@ func readLines(t *testing.T, path string) []string {
 	return strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 }
 
-func TestLabelLaunch_WritesTheLaunchLabelOnTheTerminalOfThatCore(t *testing.T) {
+func TestLabelLaunch_WritesAPerLaunchKeyOnTheTerminalOfThatCore(t *testing.T) {
 	dir := t.TempDir()
 	argvLog := fakeCore(t, `printf '%s' "$HC_SOCKET" > `+dir+`/socket`)
 
 	if err := LabelLaunch(context.Background(), testCoreSocket, "t7", testLaunchID); err != nil {
 		t.Fatalf("LabelLaunch: %v", err)
 	}
-	want := []string{"label", "t7", LaunchLabel + "=" + testLaunchID}
-	if got := readLines(t, argvLog); strings.Join(got, " ") != strings.Join(want, " ") {
+	want := []string{"label", "t7", LaunchLabelKey(testLaunchID) + "=1"}
+	if got := readLines(t, argvLog); !slices.Equal(got, want) {
 		t.Fatalf("argv = %q, want %q", got, want)
 	}
 	if got := readLines(t, dir+"/socket"); got[0] != testCoreSocket {
@@ -62,47 +65,86 @@ func TestLabelLaunch_RefusesOrReportsFailure(t *testing.T) {
 	}
 }
 
-func TestLaunchLive_ClassifiesTheLabelListing(t *testing.T) {
+// snapshotCore is a fake Core body: `ls --json` prints ls, and `get <t> --json`
+// prints gets[t] (a missing terminal exits 3, not_found). Every call is
+// appended to a call log in dir.
+func snapshotCore(dir, ls string, gets map[string]string) string {
+	body := `printf '%s\n' "$*" >> ` + dir + `/calls
+case "$1" in
+ls) printf '%s' '` + ls + `' ;;
+get)
+  case "$2" in
+`
+	for t, reply := range gets {
+		body += "  " + t + ") printf '%s' '" + reply + "' ;;\n"
+	}
+	return body + "  *) exit 3 ;;\n  esac ;;\nesac\n"
+}
+
+func liveTerm(address, labels string) string {
+	return `{"address":"` + address + `","state":"live","labels":` + labels + `}`
+}
+
+func TestLiveLaunches_OneSnapshotOfCoresOwnTerminals(t *testing.T) {
+	key1, key2 := LaunchLabelKey(testLaunchID), LaunchLabelKey(testLaunchID2)
 	cases := []struct {
-		name, body string
-		want       Result
+		name string
+		ls   string
+		gets map[string]string
+		want []string
+		res  Result
 	}{
-		{"a live terminal carries the label", `printf '{"hidden_finished":0,"terminals":[{"address":"t7","state":"live"}]}'`, Present},
-		{"no live terminal carries it", `printf '{"hidden_finished":3,"terminals":[]}'`, Absent},
-		{"core unavailable", `printf '{"error":{"kind":"unavailable"}}'; exit 5`, Unreachable},
-		{"malformed JSON", `printf 'nope'`, Unreachable},
-		{"terminals missing", `printf '{"hidden_finished":0}'`, Unreachable},
-		{"terminals null", `printf '{"terminals":null}'`, Unreachable},
-		{"terminals not a list", `printf '{"terminals":{}}'`, Unreachable},
-		{"killed by a signal", `kill -9 $$`, Unreachable},
+		{"two launches labelled on one terminal are both live",
+			`{"terminals":[{"address":"t7"}]}`,
+			map[string]string{"t7": liveTerm("t7", `{"`+key1+`":"1","`+key2+`":"1","herdr.space":"s1"}`)},
+			[]string{testLaunchID, testLaunchID2}, Present},
+		{"a terminal gone between ls and get is skipped",
+			`{"terminals":[{"address":"t7"},{"address":"t8"}]}`,
+			map[string]string{"t8": liveTerm("t8", `{"`+key1+`":"1"}`)},
+			[]string{testLaunchID}, Present},
+		{"a finished terminal keeps nothing alive",
+			`{"terminals":[{"address":"t7"}]}`,
+			map[string]string{"t7": `{"address":"t7","state":"finished","labels":{"` + key1 + `":"1"}}`},
+			nil, Present},
+		{"other labels and malformed launch keys are ignored",
+			`{"terminals":[{"address":"t7"}]}`,
+			map[string]string{"t7": liveTerm("t7", `{"cenci.launch.XYZ":"1","cenci.launch":"`+testLaunchID+`","cenci":"7-refine"}`)},
+			nil, Present},
+		{"no terminals", `{"hidden_finished":2,"terminals":[]}`, nil, nil, Present},
+		{"ls fails", `x`, nil, nil, Unreachable},
+		{"terminals missing", `{"hidden_finished":0}`, nil, nil, Unreachable},
+		{"an address of the wrong shape", `{"terminals":[{"address":"../x"}]}`, nil, nil, Unreachable},
+		{"a get reply for another address",
+			`{"terminals":[{"address":"t7"}]}`, map[string]string{"t7": liveTerm("t9", `{}`)}, nil, Unreachable},
+		{"labels that are not an object",
+			`{"terminals":[{"address":"t7"}]}`, map[string]string{"t7": liveTerm("t7", `["x"]`)}, nil, Unreachable},
+		{"a get that fails",
+			`{"terminals":[{"address":"t7"}]}`, map[string]string{"t7": `nope`}, nil, Unreachable},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			argvLog := fakeCore(t, tc.body)
-			if got := LaunchLive(context.Background(), testCoreSocket, testLaunchID); got != tc.want {
-				t.Fatalf("LaunchLive = %v, want %v", got, tc.want)
+			dir := t.TempDir()
+			fakeCore(t, snapshotCore(dir, tc.ls, tc.gets))
+			got, res := LiveLaunches(context.Background(), testCoreSocket)
+			if res != tc.res {
+				t.Fatalf("LiveLaunches result = %v, want %v", res, tc.res)
 			}
-			want := []string{"ls", "--json", "--label", LaunchLabel + "=" + testLaunchID}
-			if got := readLines(t, argvLog); strings.Join(got, " ") != strings.Join(want, " ") {
-				t.Fatalf("argv = %q, want %q", got, want)
+			if ids := slices.Sorted(maps.Keys(got)); !slices.Equal(ids, tc.want) && (len(ids) != 0 || len(tc.want) != 0) {
+				t.Fatalf("live launches = %v, want %v", ids, tc.want)
+			}
+			if tc.res == Unreachable && len(got) != 0 {
+				t.Fatalf("an unreachable snapshot returned launches %v", got)
 			}
 		})
 	}
 }
 
-func TestLaunchLive_InvalidInputRunsNothing(t *testing.T) {
-	for _, tc := range []struct{ name, socket, id string }{
-		{"malformed id", testCoreSocket, "nothex"},
-		{"no socket", "", testLaunchID},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			argvLog := fakeCore(t, `printf '{"terminals":[{"address":"t7"}]}'`)
-			if got := LaunchLive(context.Background(), tc.socket, tc.id); got != Unreachable {
-				t.Fatalf("LaunchLive = %v, want Unreachable", got)
-			}
-			if _, err := os.Stat(argvLog); err == nil {
-				t.Fatal("herdr-core ran for invalid input")
-			}
-		})
+func TestLiveLaunches_InvalidSocketRunsNothing(t *testing.T) {
+	argvLog := fakeCore(t, `exit 0`)
+	if _, res := LiveLaunches(context.Background(), "relative.sock"); res != Unreachable {
+		t.Fatalf("result = %v, want Unreachable", res)
+	}
+	if _, err := os.Stat(argvLog); err == nil {
+		t.Fatal("herdr-core ran for an invalid socket")
 	}
 }

@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
@@ -486,7 +488,13 @@ func runSandboxWatchLaunch(args []string) {
 		os.Exit(2)
 	}
 	rejectExtraArgs("watch-launch", fs)
-	if err := launcher.WatchLaunch(context.Background(), w, launcher.WatchOptions{}, os.Stdout, os.Stderr); err != nil {
+	// The terminal it was started from hangs up when it closes: that is the
+	// event being watched, never a reason to stop. SIGTERM stops a watch that
+	// is still waiting; a kill attempt already in progress finishes first.
+	signal.Ignore(syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	if err := launcher.RunWatchLaunch(ctx, w, launcher.WatchOptions{}); err != nil {
 		fmt.Fprintf(os.Stderr, "cenci sandbox watch-launch: %v\n", err)
 		if launcher.IsWatchUsageError(err) {
 			os.Exit(2)

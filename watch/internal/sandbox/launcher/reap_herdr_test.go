@@ -25,20 +25,23 @@ func herdrSweepRow(pid, launchID string) string {
 	return pid + "\t\t" + pid + "000\t\t" + launchID + "\t" + herdr.TerminalScope(reapHerdrSocket) + "\n"
 }
 
-// writeReapFakeCore writes a fake herdr-core answering the launch-label listing:
-// live IDs (and an unrelated live terminal's ID) have a live terminal, every
-// other ID none; down makes Core unavailable.
+// writeReapFakeCore writes a fake herdr-core answering a Core snapshot: one
+// live terminal, t4, labelled cenci.launch.<id> for every id in live (an
+// unrelated launch's ID included by the callers); down makes Core unavailable.
 func writeReapFakeCore(t *testing.T, dir, callLog string, down bool, live ...string) {
 	t.Helper()
 	body := "#!/bin/sh\nprintf 'herdr-core %s\\n' \"$*\" >> " + exectest.ShellQuote(callLog) + "\n"
 	if down {
 		body += "exit 5\n"
 	} else {
-		body += "case \"$4\" in\n"
+		labels := make([]string, 0, len(live))
 		for _, id := range live {
-			body += "  " + exectest.ShellQuote(herdr.LaunchLabel+"="+id) + `) printf '{"terminals":[{"address":"t4"}]}'; exit 0 ;;` + "\n"
+			labels = append(labels, `"`+herdr.LaunchLabelKey(id)+`":"1"`)
 		}
-		body += "esac\nprintf '{\"terminals\":[]}'\n"
+		body += "case \"$1\" in\n" +
+			"ls) printf '%s' '{\"terminals\":[{\"address\":\"t4\"}]}' ;;\n" +
+			"get) printf '%s' " + exectest.ShellQuote(`{"address":"t4","state":"live","labels":{`+strings.Join(labels, ",")+`}}`) + " ;;\n" +
+			"esac\n"
 	}
 	exectest.WriteExecutable(t, filepath.Join(dir, "herdr-core"), body)
 }

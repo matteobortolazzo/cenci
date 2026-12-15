@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
@@ -53,7 +54,11 @@ func ReapOrphans(stdout, stderr io.Writer) error {
 		_, _ = fmt.Fprintln(stderr, "Error: no container runtime (docker/podman) found on PATH.")
 		return fmt.Errorf("no container runtime found")
 	}
-	return reapOrphans(context.Background(), runtimes, "", stdout, stderr)
+	err = reapOrphans(context.Background(), runtimes, "", stdout, stderr)
+	// A Herdr launch watchdog that could not stop its launch left a marker
+	// (#1884); report it here, where an operator looks.
+	ReportWatchFailures(stdout, time.Now())
+	return err
 }
 
 // onlyContainer scopes an attach-time sweep to the container being reopened.

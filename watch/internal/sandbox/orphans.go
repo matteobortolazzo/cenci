@@ -8,6 +8,7 @@ import (
 	"io"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -123,8 +124,9 @@ type OrphanRowClass int
 
 const (
 	// OrphanMalformedPane: the TMUX_PANE value is not a real tmux pane id
-	// (rows with an empty pane are dropped before classification). Never a
-	// target.
+	// (rows with an empty pane are dropped before classification unless they
+	// carry the Herdr marker, #1884, and are then judged by classifyHerdr).
+	// Never a target.
 	OrphanMalformedPane OrphanRowClass = iota
 	// OrphanContainerInit: PID 1, the container init. Never a target,
 	// whatever its pane says.
@@ -245,21 +247,30 @@ type OrphanScanner struct {
 	// now is the clock that orders a container's scan against a socket snapshot's
 	// start (see resolveSocketLiveness); tests inject a fake.
 	now func() time.Time
-	// herdrCache memoizes Core's answer per Herdr launch ID for the sweep
-	// (#1884). A launch ID is never reused, and the launcher labels the
-	// terminal before the agent exists, so a scan that saw the agent was taken
-	// after the label was written. herdrDown records that Core could not answer
-	// once, so a down Core costs one timeout per sweep, not one per launch.
-	herdrCache map[string]herdr.Result
-	herdrDown  bool
+	// herdrSnap is the latest clean Herdr Core snapshot of live launch labels
+	// (#1884): one `ls` plus one `get` per live terminal, never one call per
+	// container-supplied launch ID. Like a socket snapshot it is reused only by
+	// a container whose scan finished at or before it was started (the launcher
+	// labels the terminal before the agent exists, so a snapshot started after
+	// the scan lists every launch the scan saw), else it is taken again.
+	// herdrDown records that Core could not answer once, so a down Core costs
+	// one timeout per sweep.
+	herdrSnap *herdrSnapshot
+	herdrDown bool
 	// herdrEndpoint is the Core endpoint this scanner asks, resolved once.
 	herdrEndpoint *string
 }
 
+// herdrSnapshot is one clean Core snapshot: the launch IDs labelled on live
+// terminals, and when its query started.
+type herdrSnapshot struct {
+	live map[string]bool
+	at   time.Time
+}
+
 // NewOrphanScanner returns a scanner that writes diagnostics to stdout/stderr.
 func NewOrphanScanner(stdout, stderr io.Writer) *OrphanScanner {
-	return &OrphanScanner{stdout: stdout, stderr: stderr, socketCache: map[string]socketLiveness{}, now: time.Now,
-		herdrCache: map[string]herdr.Result{}}
+	return &OrphanScanner{stdout: stdout, stderr: stderr, socketCache: map[string]socketLiveness{}, now: time.Now}
 }
 
 // herdrRow reports whether r is a Herdr launch row: no tmux pane, and the
@@ -279,39 +290,48 @@ func (s *OrphanScanner) herdrSocket() (socket, scope string) {
 	return *s.herdrEndpoint, herdr.TerminalScope(*s.herdrEndpoint)
 }
 
-// resolveHerdrLaunch asks Core about each distinct launch ID among rows that
-// classify can judge (a well-formed ID labelled on this scanner's Core), once
-// per sweep. It stops asking after the first unreachable answer. Only an ended
-// caller context is an error.
-func (s *OrphanScanner) resolveHerdrLaunches(ctx context.Context, rows []OrphanScanRow) error {
-	for _, r := range rows {
-		if !herdrRow(r) || r.PID == "1" || !ValidLaunchID(r.LaunchID) {
-			continue
-		}
-		socket, scope := s.herdrSocket()
-		if scope == "" || r.HerdrScope != scope {
-			continue
-		}
-		if _, ok := s.herdrCache[r.LaunchID]; ok || s.herdrDown {
-			continue
-		}
-		res := herdr.LaunchLive(ctx, socket, r.LaunchID)
-		if err := ctx.Err(); err != nil {
-			return fmt.Errorf("asking Herdr Core about launch %s: %w", r.LaunchID, err)
-		}
-		if res == herdr.Unreachable {
-			s.herdrDown = true
-			continue
-		}
-		s.herdrCache[r.LaunchID] = res
+// herdrJudgeable reports whether classifyHerdr can judge r by this scanner's
+// Core: not the container init, a well-formed launch ID, and a marker naming
+// exactly this scanner's Core scope.
+func (s *OrphanScanner) herdrJudgeable(r OrphanScanRow) bool {
+	if !herdrRow(r) || r.PID == "1" || !ValidLaunchID(r.LaunchID) {
+		return false
 	}
+	_, scope := s.herdrSocket()
+	return scope != "" && r.HerdrScope == scope
+}
+
+// resolveHerdrLaunches makes sure a fresh Core snapshot exists for a container
+// whose scan finished at scannedAt, when any of its rows can be judged. An
+// unreachable or malformed snapshot marks Core down for the sweep. Only an
+// ended caller context is an error.
+func (s *OrphanScanner) resolveHerdrLaunches(ctx context.Context, rows []OrphanScanRow, scannedAt time.Time) error {
+	if s.herdrDown || !slices.ContainsFunc(rows, s.herdrJudgeable) {
+		return nil
+	}
+	if s.herdrSnap != nil && !s.herdrSnap.at.Before(scannedAt) {
+		return nil
+	}
+	socket, _ := s.herdrSocket()
+	started := s.now()
+	live, res := herdr.LiveLaunches(ctx, socket)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("asking Herdr Core for its live launches: %w", err)
+	}
+	if res != herdr.Present {
+		s.herdrDown, s.herdrSnap = true, nil
+		return nil
+	}
+	s.herdrSnap = &herdrSnapshot{live: live, at: started}
 	return nil
 }
 
 // classifyHerdr classifies a Herdr launch row: the container init, a malformed
-// launch ID, then Core's answer. Present is live, Absent is a dead launch, and
-// anything Core could not settle (unreachable, another Core's scope, a
-// malformed scope) is OrphanUnresolvedHerdr.
+// launch ID, then, only for a row whose own marker names this scanner's Core,
+// the snapshot: a launch labelled on a live terminal is live, one labelled on
+// none is a dead launch. Everything Core could not settle (no clean snapshot,
+// another Core's scope, a malformed scope) is OrphanUnresolvedHerdr, whatever
+// another row with the same launch ID resolved to.
 func (s *OrphanScanner) classifyHerdr(r OrphanScanRow) OrphanRowClass {
 	if r.PID == "1" {
 		return OrphanContainerInit
@@ -319,13 +339,13 @@ func (s *OrphanScanner) classifyHerdr(r OrphanScanRow) OrphanRowClass {
 	if !ValidLaunchID(r.LaunchID) {
 		return OrphanMalformedLaunchID
 	}
-	switch s.herdrCache[r.LaunchID] {
-	case herdr.Present:
-		return OrphanLive
-	case herdr.Absent:
-		return OrphanDeadPane
+	if !s.herdrJudgeable(r) || s.herdrDown || s.herdrSnap == nil {
+		return OrphanUnresolvedHerdr
 	}
-	return OrphanUnresolvedHerdr
+	if s.herdrSnap.live[r.LaunchID] {
+		return OrphanLive
+	}
+	return OrphanDeadPane
 }
 
 // maxErrorTextBytes caps how much of an untrusted string (a runtime/tmux
@@ -511,7 +531,7 @@ func (s *OrphanScanner) ScanContainer(ctx context.Context, rt, container string)
 	}
 
 	// Herdr launch rows are judged by Core, asked after the scan finished.
-	if err := s.resolveHerdrLaunches(ctx, rows); err != nil {
+	if err := s.resolveHerdrLaunches(ctx, rows, scannedAt); err != nil {
 		return ContainerOrphanScan{SocketFailures: scanned.SocketFailures}, err
 	}
 

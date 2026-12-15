@@ -86,7 +86,7 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 	labels := callLogLines(t, fakeHerdrCoreLogPath(dir))
 	calls := callLogLines(t, log)
 	for id := range ids {
-		if !slices.Contains(labels, "label t7 cenci.launch="+id) {
+		if !slices.Contains(labels, "label t7 cenci.launch."+id+"=1") {
 			t.Errorf("terminal t7 was not labelled with launch %s: %q", id, labels)
 		}
 		if !slices.ContainsFunc(calls, func(l string) bool { return strings.HasSuffix(l, " _ "+id) }) {

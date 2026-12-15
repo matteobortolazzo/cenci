@@ -60,23 +60,43 @@ func (w LaunchWatch) validate() error {
 }
 
 // WatchOptions are WatchLaunch's seams. A zero Interval is
-// defaultWatchInterval, a nil Probe is capacity.ProbeProcess, and a nil Kill is
-// sandbox.KillLaunch.
+// defaultWatchInterval, a nil Probe is capacity.ProbeProcess, a nil Kill is
+// sandbox.KillLaunch and a nil Sleep waits on a timer (returning early when
+// ctx ends).
 type WatchOptions struct {
 	Interval time.Duration
 	Probe    func(pid int) (start string, alive bool)
 	Kill     func(ctx context.Context, rt, container, id string, grace time.Duration, stdout, stderr io.Writer) error
+	Sleep    func(ctx context.Context, d time.Duration)
 }
 
-// defaultWatchInterval is how often the watchdog checks the launcher process.
-const defaultWatchInterval = 500 * time.Millisecond
+const (
+	// defaultWatchInterval is how often the watchdog checks the launcher process.
+	defaultWatchInterval = 500 * time.Millisecond
+	// watchAttempts bounds the kill attempts; watchBackoff is the wait before
+	// the second one, doubled before each later one (2s, 4s).
+	watchAttempts = 3
+	watchBackoff  = 2 * time.Second
+)
+
+func sleepCtx(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-t.C:
+	}
+}
 
 // WatchLaunch polls w.PID until it is gone (capacity.ProcessGone: not alive, a
 // zombie, or another start time), then kills w.LaunchID in w.Container with
 // sandbox.KillLaunch: SIGTERM, SIGKILL after sandbox.GraceFromEnv, one re-list,
-// bounded by the grace plus sandbox.CloseKillMargin. Other launches in the same
-// container are never touched. Invalid input is refused before any call, and a
-// ctx that ends first returns its error without killing anything.
+// each attempt bounded by the grace plus sandbox.CloseKillMargin. A failed
+// attempt is retried up to watchAttempts times with backoff; an attempt in
+// progress always finishes, but no new one starts once ctx has ended. Other
+// launches in the same container are never touched. Invalid input is refused
+// before any call, and a ctx that ends while the owner is alive returns its
+// error without killing anything.
 func WatchLaunch(ctx context.Context, w LaunchWatch, o WatchOptions, stdout, stderr io.Writer) error {
 	if err := w.validate(); err != nil {
 		return fmt.Errorf("%w: %w", errWatchUsage, err)
@@ -90,6 +110,9 @@ func WatchLaunch(ctx context.Context, w LaunchWatch, o WatchOptions, stdout, std
 	if o.Kill == nil {
 		o.Kill = sandbox.KillLaunch
 	}
+	if o.Sleep == nil {
+		o.Sleep = sleepCtx
+	}
 	ticker := time.NewTicker(o.Interval)
 	defer ticker.Stop()
 	for !capacity.ProcessGone(o.Probe, w.PID, w.Start) {
@@ -100,12 +123,23 @@ func WatchLaunch(ctx context.Context, w LaunchWatch, o WatchOptions, stdout, std
 		}
 	}
 	grace := sandbox.GraceFromEnv()
-	kctx, cancel := context.WithTimeout(context.Background(), grace+sandbox.CloseKillMargin)
-	defer cancel()
-	if err := o.Kill(kctx, w.Runtime, w.Container, w.LaunchID, grace, stdout, stderr); err != nil {
-		return fmt.Errorf("killing launch %s in %s: %w", w.LaunchID, w.Container, err)
+	var err error
+	for attempt := 1; attempt <= watchAttempts; attempt++ {
+		if attempt > 1 {
+			_, _ = fmt.Fprintf(stderr, "Error: attempt %d to stop launch %s failed: %v\n", attempt-1, w.LaunchID, err)
+			if ctx.Err() != nil {
+				break
+			}
+			o.Sleep(ctx, watchBackoff<<(attempt-2))
+		}
+		kctx, cancel := context.WithTimeout(context.Background(), grace+sandbox.CloseKillMargin)
+		err = o.Kill(kctx, w.Runtime, w.Container, w.LaunchID, grace, stdout, stderr)
+		cancel()
+		if err == nil {
+			return nil
+		}
 	}
-	return nil
+	return fmt.Errorf("killing launch %s in %s: %w", w.LaunchID, w.Container, err)
 }
 
 // launchWatchVerb is the hidden `cenci sandbox` verb that runs WatchLaunch.

@@ -100,6 +100,27 @@ func TestTagLaunchPane_HerdrLabelsTheTerminalAndStartsTheWatchdog(t *testing.T) 
 	}
 }
 
+// Where the launcher's start time cannot be read (no /proc), the watchdog only
+// sees liveness, so a reused pid would keep it waiting: say so once.
+func TestTagLaunchPane_HerdrWarnsWhenPidReuseDetectionIsOff(t *testing.T) {
+	inHerdrTerminal(t)
+	rec := installHerdrRecorder(t)
+	orig := probeSelf
+	probeSelf = func(int) (string, bool) { return "", true }
+	t.Cleanup(func() { probeSelf = orig })
+	var stderr bytes.Buffer
+	e := &Engine{Runtime: "docker", Stderr: &stderr}
+
+	e.tagLaunchPane("claude-cenci-repo")
+
+	if len(rec.watches) != 1 || rec.watches[0].Start != "" {
+		t.Fatalf("watchdog starts = %+v, want one with no start time", rec.watches)
+	}
+	if got := stderr.String(); strings.Count(got, "\n") != 1 || !strings.Contains(got, "pid-reuse detection is off") {
+		t.Errorf("stderr = %q, want one pid-reuse warning", got)
+	}
+}
+
 // A tmux launch is unchanged: no Core label, no marker, no watchdog.
 func TestTagLaunchPane_TmuxNeverTouchesHerdr(t *testing.T) {
 	inTmux(t)

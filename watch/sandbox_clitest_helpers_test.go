@@ -574,7 +574,7 @@ inspect)
   esac
   ;;
 logs) fv LOGS "" ;;
-exec) if [ "$2" = "-it" ]; then exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
+exec) if [ "$2" = "-it" ]; then [ -n "${FAKE_ATTACH_BLOCK:-}" ] && exec sleep 300; exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
 esac
 exit 0
 `

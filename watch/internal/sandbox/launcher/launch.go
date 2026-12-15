@@ -197,7 +197,7 @@ func (e *Engine) tagLaunchPane(container string) []string {
 }
 
 // labelHerdrLaunch is the seam through which a Herdr launch records its launch
-// ID as its own terminal's cenci.launch label (#1884). A package var so
+// ID as a cenci.launch.<id>=1 label on its own terminal (#1884). A package var so
 // launcher tests never reach a real Core.
 var labelHerdrLaunch = func(socket, address, id string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), herdr.ProbeTimeout+2*time.Second)
@@ -205,13 +205,17 @@ var labelHerdrLaunch = func(socket, address, id string) error {
 	return herdr.LabelLaunch(ctx, socket, address, id)
 }
 
+// probeSelf reads the launcher's own start time for its watchdog; a seam so a
+// test can simulate a platform without /proc.
+var probeSelf = capacity.ProbeProcess
+
 // trackHerdrLaunch makes a launch from a direct Herdr Core terminal (#1884)
 // cleanable when that terminal ends, and returns the exec env to attach with.
 // Core hangs the terminal's program up and SIGKILLs it within about a second,
 // and Docker does not forward the hangup into the container, so the agent
 // would otherwise keep running. Two independent steps:
 //
-//   - The launch ID is recorded as the terminal's cenci.launch label, and only
+//   - The launch ID is recorded as a per-launch cenci.launch.<id>=1 label, and only
 //     when that succeeded does the exec env also carry CENCI_SANDBOX_HERDR_SCOPE
 //     (the Core endpoint's scope). The orphan reaper then reaps the launch once
 //     no live terminal of that Core carries the label; an unmarked launch is
@@ -234,7 +238,10 @@ func (e *Engine) trackHerdrLaunch(env []string, id, container string) []string {
 	} else {
 		_, _ = fmt.Fprintf(e.Stderr, "Warning: could not label Herdr terminal %s with this launch (%q); orphan cleanup cannot check it against Herdr Core.\n", logSafeValue(address), err.Error())
 	}
-	start, _ := capacity.ProbeProcess(os.Getpid())
+	start, _ := probeSelf(os.Getpid())
+	if start == "" {
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: this process's start time is unreadable here, so pid-reuse detection is off: the launch watchdog only sees whether the pid is alive.")
+	}
 	if err := startLaunchWatch(LaunchWatch{Runtime: e.Runtime, Container: container, LaunchID: id, PID: os.Getpid(), Start: start}); err != nil {
 		_, _ = fmt.Fprintf(e.Stderr, "Warning: could not start the launch watchdog (%q); closing this Herdr terminal will not stop the agent in the container until the next orphan sweep.\n", err.Error())
 	}

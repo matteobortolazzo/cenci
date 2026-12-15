@@ -3,6 +3,7 @@ package sandbox
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"path/filepath"
 	"runtime"
@@ -38,24 +39,37 @@ func scanLineHerdr(pid, start, launchID, scope string) string {
 }
 
 // writeFakeHerdrCore writes a fake herdr-core into dir that logs its argv to
-// callLog (prefixed "herdr-core") and answers `ls --json --label
-// cenci.launch=<id>` with one live terminal for every id in live and an empty
-// list otherwise. unreachable makes every call fail like a Core that is down.
+// callLog (prefixed "herdr-core") and answers a Core snapshot: `ls --json`
+// lists one live terminal, t9, when live is not empty (none otherwise), and
+// `get t9 --json` carries a cenci.launch.<id> label for every id in live.
+// unreachable makes every call fail like a Core that is down.
 func writeFakeHerdrCore(t *testing.T, dir, callLog string, unreachable bool, live ...string) {
 	t.Helper()
+	exectest.WriteExecutable(t, filepath.Join(dir, "herdr-core"), fakeCoreSnapshotScript(callLog, unreachable, live...))
+}
+
+// fakeCoreSnapshotScript is writeFakeHerdrCore's script body.
+func fakeCoreSnapshotScript(callLog string, unreachable bool, live ...string) string {
 	var b strings.Builder
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString(`printf 'herdr-core %s\n' "$*" >> ` + exectest.ShellQuote(callLog) + "\n")
 	if unreachable {
 		b.WriteString("printf '{\"error\":{\"kind\":\"unavailable\"}}'\nexit 5\n")
-	} else {
-		b.WriteString("case \"$4\" in\n")
-		for _, id := range live {
-			b.WriteString("  " + exectest.ShellQuote(herdr.LaunchLabel+"="+id) + `) printf '{"terminals":[{"address":"t9","state":"live"}]}' ;;` + "\n")
-		}
-		b.WriteString(`  *) printf '{"hidden_finished":1,"terminals":[]}' ;;` + "\nesac\n")
+		return b.String()
 	}
-	exectest.WriteExecutable(t, filepath.Join(dir, "herdr-core"), b.String())
+	labels := make([]string, 0, len(live))
+	for _, id := range live {
+		labels = append(labels, `"`+herdr.LaunchLabelKey(id)+`":"1"`)
+	}
+	terms := ""
+	if len(live) > 0 {
+		terms = `{"address":"t9"}`
+	}
+	b.WriteString("case \"$1\" in\n")
+	b.WriteString("ls) printf '%s' " + exectest.ShellQuote(`{"hidden_finished":1,"terminals":[`+terms+`]}`) + " ;;\n")
+	b.WriteString("get) [ \"$2\" = t9 ] || exit 3; printf '%s' " + exectest.ShellQuote(`{"address":"t9","state":"live","labels":{`+strings.Join(labels, ",")+`}}`) + " ;;\n")
+	b.WriteString("esac\n")
+	return b.String()
 }
 
 // herdrCoreCalls returns the herdr-core lines of the call log.
@@ -69,9 +83,9 @@ func herdrCoreCalls(lines []string) []string {
 	return out
 }
 
-func herdrLsCall(id string) string {
-	return "herdr-core ls --json --label " + herdr.LaunchLabel + "=" + id
-}
+// herdrSnapshotCalls is the Core snapshot the fake answers: one listing plus
+// one get of its live terminal.
+var herdrSnapshotCalls = []string{"herdr-core ls --json", "herdr-core get t9 --json"}
 
 func scanOne(t *testing.T, container string) (ContainerOrphanScan, string) {
 	t.Helper()
@@ -92,6 +106,7 @@ func TestScanContainer_HerdrRowsAreJudgedByTheirCoreLabel(t *testing.T) {
 		scanLineHerdr("11", "101", herdrDeadID, herdrTestScope) +
 		scanLineHerdr("12", "102", herdrDeadID, herdrTestScope) + // a child of the same dead launch
 		scanLineHerdr("13", "103", herdrOtherID, otherScope) + // labelled on another Core
+		scanLineHerdr("19", "109", herdrLiveID, otherScope) + // the live ID, but another Core's marker
 		scanLineHerdr("14", "104", malformedFieldMarker, herdrTestScope) +
 		scanLineHerdr("15", "105", herdrOtherID, malformedFieldMarker) +
 		scanLineLaunch("16", "", "106", "", herdrOtherID) + // no marker: never judged
@@ -113,6 +128,7 @@ func TestScanContainer_HerdrRowsAreJudgedByTheirCoreLabel(t *testing.T) {
 		{"11", OrphanDeadPane, "no live terminal carries the launch label"},
 		{"12", OrphanDeadPane, "a child of the dead launch"},
 		{"13", OrphanUnresolvedHerdr, "labelled on a Core this scanner does not talk to"},
+		{"19", OrphanUnresolvedHerdr, "its own marker names another Core, whatever another row with its ID resolved to"},
 		{"14", OrphanMalformedLaunchID, "malformed launch ID"},
 		{"15", OrphanUnresolvedHerdr, "malformed Core scope"},
 		{"1", OrphanContainerInit, "the container init"},
@@ -124,14 +140,33 @@ func TestScanContainer_HerdrRowsAreJudgedByTheirCoreLabel(t *testing.T) {
 	if slices.ContainsFunc(got.Rows, func(r OrphanScanRow) bool { return r.PID == "16" }) {
 		t.Error("a paneless row without the Herdr marker was classified; it must be skipped as before")
 	}
-	if got.HerdrUnresolvedCount != 2 {
-		t.Errorf("HerdrUnresolvedCount = %d, want 2", got.HerdrUnresolvedCount)
+	if got.HerdrUnresolvedCount != 3 {
+		t.Errorf("HerdrUnresolvedCount = %d, want 3", got.HerdrUnresolvedCount)
 	}
-	// One query per distinct launch, never for the other Core, the malformed
-	// rows, PID 1 or the tmux row.
-	wantCalls := []string{herdrLsCall(herdrLiveID), herdrLsCall(herdrDeadID)}
-	if calls := herdrCoreCalls(readOrphanCallLog(t, callLog)); !slices.Equal(calls, wantCalls) {
-		t.Errorf("herdr-core calls = %q, want %q", calls, wantCalls)
+	// One Core snapshot for the whole container.
+	if calls := herdrCoreCalls(readOrphanCallLog(t, callLog)); !slices.Equal(calls, herdrSnapshotCalls) {
+		t.Errorf("herdr-core calls = %q, want %q", calls, herdrSnapshotCalls)
+	}
+}
+
+// Launch IDs come from container processes, so many of them must not cost
+// many Core calls: one snapshot settles them all.
+func TestScanContainer_ManyHerdrLaunchIDsCostOneCoreSnapshot(t *testing.T) {
+	dir, callLog := orphanFixture(t)
+	t.Setenv("HC_SOCKET", herdrTestSocket)
+	var scan strings.Builder
+	for i := range 40 {
+		scan.WriteString(scanLineHerdr(strconv.Itoa(100+i), "1", fmt.Sprintf("%032x", i+1), herdrTestScope))
+	}
+	writeOrphanFakeRuntime(t, dir, callLog, orphanFakeRuntime{name: "docker", scans: map[string]string{orphanDockerContainer: scan.String()}})
+	writeFakeHerdrCore(t, dir, callLog, false, fmt.Sprintf("%032x", 1))
+
+	got, _ := scanOne(t, orphanDockerContainer)
+
+	requireRowClass(t, got, "100", OrphanLive, "labelled on the live terminal")
+	requireRowClass(t, got, "139", OrphanDeadPane, "labelled on no live terminal")
+	if calls := herdrCoreCalls(readOrphanCallLog(t, callLog)); !slices.Equal(calls, herdrSnapshotCalls) {
+		t.Errorf("herdr-core calls = %q, want one snapshot %q", calls, herdrSnapshotCalls)
 	}
 }
 

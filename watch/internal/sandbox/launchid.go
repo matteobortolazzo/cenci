@@ -29,7 +29,7 @@ const RunLaunchIDEnvName = "CENCI_RUN_LAUNCH_ID"
 
 // HerdrScopeEnvName is the per-exec env var a launch from a direct Herdr Core
 // terminal carries once the launcher has recorded its launch ID as that
-// terminal's cenci.launch label (#1884). Its value is the Core endpoint's scope
+// terminal's cenci.launch.<id>=1 label (#1884). Its value is the Core endpoint's scope
 // (herdr.TerminalScope, 32 lowercase hex). The orphan scanner judges a paneless
 // row by Core's label state only when this marker is present and names the Core
 // the scanner talks to; a launch whose label write failed never carries it, so
