@@ -24,9 +24,9 @@ The phone needs a reachable host. Leaving the viewer does not stop the job.
 The [Claude app handoff](claude-mobile-refine.md) is a separate attended option.
 
 The existing [autonomous loop](autonomous-loop.md) still uses tmux for dispatch,
-supervision and cleanup. The current [Mac menu](../watch/plugin/macos/README.md)
-reads local status. The [installed pilot record](claude-pilot-evidence.md)
-distinguishes observed outcomes from tests and pending runs. The changes below
+supervision and cleanup. The [Mac menu](../watch/plugin/macos/README.md)
+shows local Watch status and Herdr agents across connected machines. The
+[installed pilot record](claude-pilot-evidence.md) distinguishes observed outcomes from tests and pending runs. The changes below
 are planned until their acceptance evidence is available.
 
 ## Delivery queues
@@ -177,9 +177,10 @@ bounded reconciliation on gaps, restart and reconnect.
 Use the Mac’s existing Herdr Desktop connections. [#1758] built a read-only
 view that includes agents launched outside cenci and distinguishes identical
 terminal addresses on different machines. [#1759] groups them in SwiftBar
-with attention counts and stale indicators. Both have shipped. [#1749], the
-remaining ticket, compares the installed menu with Desktop across disconnects,
-reconnects and sleep. It needs the owner’s Macs.
+with attention counts and stale indicators. Both have shipped. [#1749]
+compared the installed menu with Desktop across disconnects, reconnects and
+sleep. Its [installed record](../watch/plugin/macos/README.md#installed-mac-verification)
+lists each scenario's outcome.
 
 Observation gives no right to send input, launch, merge, close or prune.
 Only verified owned work contributes to local dispatch and cleanup decisions.
