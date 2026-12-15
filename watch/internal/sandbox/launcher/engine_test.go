@@ -175,7 +175,7 @@ func TestBuildMonolith_BuildsBaseFirstWhenMissing(t *testing.T) {
 	if !containsLine(calls, wantBase) {
 		t.Errorf("base build missing; calls:\n%s", strings.Join(calls, "\n"))
 	}
-	wantMonolith := "build --build-arg BASE_VERSION=abc123def456 --label cenci.agent-cli=shared-v2 --label cenci.base-version=abc123def456 -t cenci-sandbox:latest -f /assets/Dockerfile /assets"
+	wantMonolith := "build --build-arg BASE_VERSION=abc123def456 --label cenci.agent-cli=shared-v2 --label cenci.base-version=abc123def456 --label cenci.tool.azure-cli=absent -t cenci-sandbox:latest -f /assets/Dockerfile /assets"
 	if !containsLine(calls, wantMonolith) {
 		t.Errorf("monolith build argv missing %q; calls:\n%s", wantMonolith, strings.Join(calls, "\n"))
 	}
@@ -194,12 +194,97 @@ func TestBuildRepoImage_UsesRepoDockerfileContext(t *testing.T) {
 	}
 
 	calls := readCallLog(t, callLog)
-	wantRepo := "build --build-arg BASE_VERSION=abc123def456 --label cenci.agent-cli=shared-v2 --label cenci.base-version=abc123def456 -t cenci-sandbox-myrepo:latest -f /repo/.cenci/Dockerfile /repo/.cenci"
+	wantRepo := "build --build-arg BASE_VERSION=abc123def456 --label cenci.agent-cli=shared-v2 --label cenci.base-version=abc123def456 --label cenci.tool.azure-cli=unverified -t cenci-sandbox-myrepo:latest -f /repo/.cenci/Dockerfile /repo/.cenci"
 	if !containsLine(calls, wantRepo) {
 		t.Errorf("repo build argv missing %q; calls:\n%s", wantRepo, strings.Join(calls, "\n"))
 	}
 	if containsPrefix(calls, "build -f /assets/Dockerfile.base") {
 		t.Errorf("base rebuilt although inspect succeeded; calls:\n%s", strings.Join(calls, "\n"))
+	}
+}
+
+// capabilityEngine wires an Engine to a fake docker whose `image inspect`
+// prints FAKE_LABELS_JSON verbatim (what `{{json .Config.Labels}}` prints) and
+// exits FAKE_LABELS_EXIT (default 0). Every argv is logged, one line per call.
+func capabilityEngine(t *testing.T, baseTag string) (*Engine, string) {
+	t.Helper()
+	dir := t.TempDir()
+	callLog := filepath.Join(dir, "calls.txt")
+	body := `#!/bin/sh
+printf '%s\n' "$*" >> ` + exectest.ShellQuote(callLog) + `
+if [ "$1" = image ] && [ "$2" = inspect ]; then
+  printf '%s\n' "$FAKE_LABELS_JSON"
+  exit "${FAKE_LABELS_EXIT:-0}"
+fi
+exit 0
+`
+	exectest.WriteExecutable(t, filepath.Join(dir, "docker"), body)
+	t.Setenv("PATH", dir)
+	t.Setenv("FAKE_LABELS_JSON", "")
+	t.Setenv("FAKE_LABELS_EXIT", "")
+	var out bytes.Buffer
+	return &Engine{Runtime: "docker", AssetDir: "/assets", BaseTag: baseTag, Stdin: strings.NewReader(""), Stdout: &out, Stderr: &out}, callLog
+}
+
+// P3: the classifier reads one image's labels and default-denies everything
+// it cannot prove. Only an exact "present" with a recorded base-version equal
+// to the engine's tag is supported; "present" with no base-version to compare
+// is unverifiable (imageCurrent treats an empty base-version as not provable
+// drift too), never stale.
+func TestAzureCLICapability(t *testing.T) {
+	const current = "abc123def456"
+	const image = "cenci-sandbox-myrepo:latest"
+	labels := func(azure, base string) string {
+		return `{"cenci.tool.azure-cli":"` + azure + `","cenci.base-version":"` + base + `"}`
+	}
+	tests := []struct {
+		name        string
+		labels      string
+		exit        string
+		noEngineTag bool
+		want        imageCapability
+	}{
+		{name: "present with the current base tag", labels: labels("present", current), want: imageCapabilitySupported},
+		{name: "absent with the current base tag", labels: labels("absent", current), want: imageCapabilityUnsupported},
+		{name: "absent with another base tag", labels: labels("absent", "000000000000"), want: imageCapabilityUnsupported},
+		{name: "absent with no base-version label", labels: `{"cenci.tool.azure-cli":"absent"}`, want: imageCapabilityUnsupported},
+		{name: "unverified", labels: labels("unverified", current), want: imageCapabilityUnverifiable},
+		{name: "no azure label", labels: `{"cenci.base-version":"` + current + `"}`, want: imageCapabilityUnverifiable},
+		{name: "empty label object", labels: `{}`, want: imageCapabilityUnverifiable},
+		{name: "null labels", labels: `null`, want: imageCapabilityUnverifiable},
+		{name: "failed inspect", labels: labels("present", current), exit: "1", want: imageCapabilityUnverifiable},
+		{name: "present with another base tag", labels: labels("present", "000000000000"), want: imageCapabilityStale},
+		{name: "present with an empty base-version", labels: labels("present", ""), want: imageCapabilityUnverifiable},
+		{name: "present with no base-version label", labels: `{"cenci.tool.azure-cli":"present"}`, want: imageCapabilityUnverifiable},
+		{name: "present while the engine has no base tag", labels: labels("present", current), noEngineTag: true, want: imageCapabilityUnverifiable},
+		{name: "capitalized present", labels: labels("Present", current), want: imageCapabilityUnverifiable},
+		{name: "yes", labels: labels("yes", current), want: imageCapabilityUnverifiable},
+		{name: "present with surrounding space", labels: labels(" present ", current), want: imageCapabilityUnverifiable},
+		{name: "empty azure value", labels: labels("", current), want: imageCapabilityUnverifiable},
+		{name: "malformed JSON", labels: `{"cenci.tool.azure-cli":"present"`, want: imageCapabilityUnverifiable},
+		{name: "not a JSON object", labels: `["present"]`, want: imageCapabilityUnverifiable},
+		{name: "empty output", labels: ``, want: imageCapabilityUnverifiable},
+		{name: "boolean azure value", labels: `{"cenci.tool.azure-cli":true,"cenci.base-version":"` + current + `"}`, want: imageCapabilityUnverifiable},
+		{name: "non-string label elsewhere", labels: `{"cenci.tool.azure-cli":"present","cenci.base-version":"` + current + `","other":1}`, want: imageCapabilityUnverifiable},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			tag := current
+			if tc.noEngineTag {
+				tag = ""
+			}
+			e, callLog := capabilityEngine(t, tag)
+			t.Setenv("FAKE_LABELS_JSON", tc.labels)
+			t.Setenv("FAKE_LABELS_EXIT", tc.exit)
+
+			if got := e.azureCLICapability(image); got != tc.want {
+				t.Errorf("azureCLICapability(%q) with labels %s = %q, want %q", image, tc.labels, got, tc.want)
+			}
+			wantArgv := "image inspect --format {{json .Config.Labels}} " + image
+			if calls := readCallLog(t, callLog); len(calls) != 1 || calls[0] != wantArgv {
+				t.Errorf("runtime calls = %q, want exactly [%q]", calls, wantArgv)
+			}
+		})
 	}
 }
 

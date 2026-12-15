@@ -61,7 +61,7 @@ func TestSandboxBuild_MonolithBuildsBaseFirstWhenMissing(t *testing.T) {
 	if !anyLineContains(lines, "-t cenci-sandbox-base:"+tag) {
 		t.Errorf("expected the missing base image to be built first, got calls:\n%s", strings.Join(lines, "\n"))
 	}
-	want := "build --build-arg BASE_VERSION=" + tag + " --label cenci.agent-cli=shared-v2 --label cenci.base-version=" + tag + " -t cenci-sandbox:latest -f " + assets + "/Dockerfile " + assets
+	want := "build --build-arg BASE_VERSION=" + tag + " --label cenci.agent-cli=shared-v2 --label cenci.base-version=" + tag + " --label cenci.tool.azure-cli=absent -t cenci-sandbox:latest -f " + assets + "/Dockerfile " + assets
 	if !anyLineContains(lines, want) {
 		t.Errorf("expected monolith build call %q, got calls:\n%s", want, strings.Join(lines, "\n"))
 	}
@@ -107,7 +107,7 @@ func TestSandboxBuild_RepoImageFromRepoDockerfile(t *testing.T) {
 	}
 
 	lines := callLogLines(t, callLog)
-	want := "build --build-arg BASE_VERSION=" + tag + " --label cenci.agent-cli=shared-v2 --label cenci.base-version=" + tag + " -t cenci-sandbox-" + slug + ":latest -f " + repoRoot + "/.cenci/Dockerfile " + repoRoot + "/.cenci"
+	want := "build --build-arg BASE_VERSION=" + tag + " --label cenci.agent-cli=shared-v2 --label cenci.base-version=" + tag + " --label cenci.tool.azure-cli=unverified -t cenci-sandbox-" + slug + ":latest -f " + repoRoot + "/.cenci/Dockerfile " + repoRoot + "/.cenci"
 	if !anyLineContains(lines, want) {
 		t.Errorf("expected repo-image build call %q, got calls:\n%s", want, strings.Join(lines, "\n"))
 	}
