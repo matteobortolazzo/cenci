@@ -519,6 +519,10 @@ func planKey(repo string, id int) string {
 	return repo + "#" + strconv.Itoa(id)
 }
 
+func solelyAssignedTo(assignees []string, login string) bool {
+	return login != "" && len(assignees) == 1 && strings.EqualFold(assignees[0], login)
+}
+
 // indexPlans builds a plan lookup keyed by planKey(repo, ticketId), first
 // wins on duplicates (#849): shared by Decide (matching a plan to each
 // ticket in the pure gate chain) and RunOnce/resolveAnswerProbes (matching a
@@ -694,7 +698,7 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	case 0:
 		return skip("unassigned")
 	case 1:
-		if !strings.EqualFold(t.Assignees[0], in.CurrentUser) {
+		if !solelyAssignedTo(t.Assignees, in.CurrentUser) {
 			return skip("assigned to @" + t.Assignees[0])
 		}
 	default:

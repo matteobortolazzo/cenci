@@ -57,7 +57,7 @@ func buildSessionByRepo(repos []RepoConfig) map[string]string {
 // treats as an end to their absence, not as an idle pass. A hold derived from a
 // configuration problem (Policy.Invalid) is left out of that map: it can lift
 // without anyone deciding anything, so it must not end a stall.
-func passSessions(cfg Config, modes localmode.Index, tickets []Ticket, ctrl run.Controller, dryRun bool, out io.Writer) (map[string]SessionEligibility, map[string]string, map[string]sessionOutcome, map[string]string) {
+func passSessions(cfg Config, modes localmode.Index, candidates map[string]bool, ctrl run.Controller, dryRun bool, out io.Writer) (map[string]SessionEligibility, map[string]string, map[string]sessionOutcome, map[string]string) {
 	var legacy, configured []RepoConfig
 	held := map[string]string{}
 	for _, repo := range cfg.Repos {
@@ -86,7 +86,7 @@ func passSessions(cfg Config, modes localmode.Index, tickets []Ticket, ctrl run.
 		if !dryRun {
 			socket, err = resolve()
 		}
-		groupEligible, groupOutcomes := resolveSessionEligibility(repos, isLegacy, tickets, ctrl, socket, err, dryRun, cfg.Path, out)
+		groupEligible, groupOutcomes := resolveSessionEligibility(repos, isLegacy, candidates, ctrl, socket, err, dryRun, cfg.Path, out)
 		maps.Copy(eligible, groupEligible)
 		maps.Copy(outcomes, groupOutcomes)
 		for _, repo := range repos {
@@ -98,15 +98,17 @@ func passSessions(cfg Config, modes localmode.Index, tickets []Ticket, ctrl run.
 	return eligible, sockets, outcomes, held
 }
 
-// sessionCandidateRepos is the set of repos holding at least one ticket that
-// could become a dispatch this pass: one carrying Planned, Input Needed or
-// Refined. Decide's board-state rule turns every other ticket away before any
-// launch, so this is a superset of the repos with an ActionDispatch decision --
-// a repo outside it never needs a probe.
-func sessionCandidateRepos(tickets []Ticket) map[string]bool {
+func (t Ticket) pickupCandidate() bool {
+	return hasLabel(t.Labels, labelPlanned) || hasLabel(t.Labels, labelInputNeeded) || hasLabel(t.Labels, labelRefined)
+}
+
+// A combined pass also needs a verdict for an owned Working ticket even
+// when the repository has no pickup candidates. A standalone dispatch has
+// no recoveryUser and keeps its usual set of probes.
+func sessionCandidateRepos(tickets []Ticket, recoveryUser string) map[string]bool {
 	repos := make(map[string]bool)
 	for _, t := range tickets {
-		if hasLabel(t.Labels, labelPlanned) || hasLabel(t.Labels, labelInputNeeded) || hasLabel(t.Labels, labelRefined) {
+		if t.pickupCandidate() || (hasLabel(t.Labels, labelWorking) && !hasTerminalLabel(t.Labels) && solelyAssignedTo(t.Assignees, recoveryUser)) {
 			repos[t.Repo] = true
 		}
 	}
@@ -140,8 +142,7 @@ func sessionCandidateRepos(tickets []Ticket) map[string]bool {
 // probed repo's sessionOutcome. An absent verdict is classified once per
 // distinct session per pass (the absence notes and the default-server hint, both
 // read-only probes that never change the verdict).
-func resolveSessionEligibility(repos []RepoConfig, legacy bool, tickets []Ticket, ctrl run.Controller, socket string, socketErr error, dryRun bool, configPath string, out io.Writer) (map[string]SessionEligibility, map[string]sessionOutcome) {
-	candidates := sessionCandidateRepos(tickets)
+func resolveSessionEligibility(repos []RepoConfig, legacy bool, candidates map[string]bool, ctrl run.Controller, socket string, socketErr error, dryRun bool, configPath string, out io.Writer) (map[string]SessionEligibility, map[string]sessionOutcome) {
 	sessionByRepo := buildSessionByRepo(repos)
 	type probeResult struct {
 		live bool
@@ -298,11 +299,11 @@ type sessionOutcome struct {
 	Recover string
 }
 
-// sessionReport carries one real pass's per-repo outcomes, keyed by repos[].repo,
-// out of applyDispatch to the combined loop's stall tracker. Only a repo the pass
-// actually probed (a candidate ticket, a resolved session) has an entry.
+// sessionReport carries the real pass's GitHub login and per-repo outcomes
+// from applyDispatch to automatic reconciliation and the stall tracker.
 type sessionReport struct {
-	Outcomes map[string]sessionOutcome
+	CurrentUser string
+	Outcomes    map[string]sessionOutcome
 	// Excluded maps each repo passSessions deliberately left out of the probe
 	// because a decided work hold keeps it from launching (mode off, the unverified
 	// codex handoff) to that hold's reason. A hold that comes from a configuration

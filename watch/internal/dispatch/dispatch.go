@@ -274,9 +274,8 @@ type dispatchDeps struct {
 	PlanningTrust map[string]PlanningTrustProbe
 
 	// SessionReport (#1710) is an out-field: when non-nil, a real (non-dry-run)
-	// applyDispatch stores each probed repo's session outcome in it, for the
-	// combined loop's stall tracker. Only runCombinedPass asks for one; RunOnce
-	// leaves it nil, so a one-shot pass and a dry run never feed a tracker.
+	// applyDispatch records the login and session outcomes for automatic
+	// recovery and stall tracking. Standalone RunOnce leaves it nil.
 	SessionReport *sessionReport
 
 	// Obs (#1784) is the pass-scoped observation store of a combined pass, nil for
@@ -639,8 +638,14 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 
 	// The same per-repo socket is used to probe, reserve and launch.
 	modes := PassModes(cfg)
-	eligibility, sockets, outcomes, held := passSessions(cfg, modes, deps.Tickets, ctrl, dryRun, out)
+	var recoveryUser string
 	if deps.SessionReport != nil && !dryRun {
+		recoveryUser = deps.CurrentUser
+	}
+	candidates := sessionCandidateRepos(deps.Tickets, recoveryUser)
+	eligibility, sockets, outcomes, held := passSessions(cfg, modes, candidates, ctrl, dryRun, out)
+	if deps.SessionReport != nil && !dryRun {
+		deps.SessionReport.CurrentUser = recoveryUser
 		deps.SessionReport.Outcomes = outcomes
 		deps.SessionReport.Excluded = held
 	}

@@ -233,7 +233,7 @@ func prelaunchSkip(d Decision, filter RepoFilter, currentUser string, planReader
 	if held, isHeld := defaultHoldSkip(filter, Ticket{Labels: live.Labels}); isHeld {
 		return prelaunchHoldPrefix + held, ""
 	}
-	if len(live.Assignees) != 1 || !strings.EqualFold(live.Assignees[0], currentUser) {
+	if !solelyAssignedTo(live.Assignees, currentUser) {
 		return reasonPrelaunchAssigneesMoved, ""
 	}
 	if d.Plan != nil {

@@ -7,6 +7,7 @@ import (
 	"io"
 	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -273,6 +274,8 @@ func countAttempts(repo string, number int, viewer string) (attempts, ooms int, 
 // them from RunReconcileOnce lets applyReconcile be exercised without gh.
 type reconcileDeps struct {
 	Tickets         []Ticket
+	SessionReport   *sessionReport // nil for an explicit --reconcile
+	UnreadRepos     map[string]bool
 	Plans           []Plan
 	Snapshot        *watch.StateSnapshot
 	Attempts        map[string]int
@@ -317,7 +320,62 @@ type reconcileDeps struct {
 // (releaseFinishedWorkers, #1637: entries of workers whose ticket is In Review or
 // Input Needed and whose every session is done). Neither closes a window.
 func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer, store ReconcileStore) (ReconcileResult, error) {
-	return runReconcileOnce(cfg, mut, dryRun, out, store, nil)
+	return runReconcileOnce(cfg, mut, dryRun, out, store, nil, nil)
+}
+
+// Only an explicit --reconcile runs without a dispatch report. In the daemon,
+// require a live target on this pass and check the owner on the ticket as
+// collected for recovery, which may have changed since the pickup decision.
+func (deps reconcileDeps) reconciliationHolds(state ReconcileState) map[string]bool {
+	r := deps.SessionReport
+	if r == nil {
+		return nil
+	}
+	held := make(map[string]bool)
+	for _, t := range deps.Tickets {
+		if hasTerminalLabel(t.Labels) || (!t.pickupCandidate() && !hasLabel(t.Labels, labelWorking)) {
+			continue
+		}
+		if r.Outcomes[t.Repo].Verdict != SessionEligible || !solelyAssignedTo(t.Assignees, r.CurrentUser) {
+			held[planKey(t.Repo, t.Number)] = true
+		}
+	}
+	// A failed list is no evidence that the tickets closed. Keep only the
+	// affected repos' state, including counters with no grace observation.
+	if len(deps.UnreadRepos) > 0 {
+		keep := func(key string) {
+			if repo, _, ok := strings.Cut(key, "#"); ok && deps.UnreadRepos[repo] {
+				held[key] = true
+			}
+		}
+		for key := range state.Observations {
+			keep(key)
+		}
+		for key := range state.ApplyFailures {
+			keep(key)
+		}
+	}
+	return held
+}
+
+// An issue from the shared collection may have changed during dispatch or
+// while other tickets were being repaired. Check each automatic edit,
+// including a second edit to escalate an ambiguous first failure.
+func (r *sessionReport) confirmRecovery(t Ticket, out io.Writer) bool {
+	if r == nil {
+		return true
+	}
+	live, err := prelaunchIssueFn(t)
+	if err != nil {
+		logf(out, "reconcile: %s deferred, issue re-read failed: %s\n", planKey(t.Repo, t.Number), truncateDetail(collapseLines(err.Error()), maxProbeLogDetailBytes))
+		return false
+	}
+	if live.State != issueStateOpen || !solelyAssignedTo(live.Assignees, r.CurrentUser) ||
+		!maps.Equal(labelKeySet(t.Labels), labelKeySet(live.Labels)) {
+		logf(out, "reconcile: %s deferred, issue changed since collection\n", planKey(t.Repo, t.Number))
+		return false
+	}
+	return true
 }
 
 // runReconcileOnce is RunReconcileOnce with the combined pass's observation store
@@ -326,7 +384,7 @@ func RunReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 // `.plans` scan, the daemon snapshot with its read time and the gh login; every
 // other read, and every read obs does not hold, is made here exactly as in an
 // unshared pass. It never records into obs.
-func runReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer, store ReconcileStore, obs *passObs) (ReconcileResult, error) {
+func runReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer, store ReconcileStore, obs *passObs, report *sessionReport) (ReconcileResult, error) {
 	if out == nil {
 		out = os.Stdout
 	}
@@ -362,7 +420,15 @@ func runReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 	// maxDependencyResolutions gh issue view budget per repo on a result
 	// that's immediately discarded, doubling the API-rate-limit exposure of
 	// a combined pass for no benefit.
-	tickets, err := collectTickets(cfg.Repos, nil, false, out, reusingFetch(obs))
+	unread := map[string]bool{}
+	fetch := reusingFetch(obs)
+	tickets, err := collectTickets(cfg.Repos, nil, false, out, func(rc RepoConfig, out io.Writer) (*repoFetch, error) {
+		f, err := fetch(rc, out)
+		if err != nil {
+			unread[rc.Repo] = true
+		}
+		return f, err
+	})
 	if err != nil {
 		logf(out, "reconcile: collecting tickets: %v\n", err)
 	}
@@ -483,6 +549,8 @@ func runReconcileOnce(cfg Config, mut TicketMutator, dryRun bool, out io.Writer,
 
 	result, applyErr := applyReconcile(cfg, reconcileDeps{
 		Tickets:         tickets,
+		SessionReport:   report,
+		UnreadRepos:     unread,
 		Plans:           plans,
 		Snapshot:        snap,
 		Attempts:        attempts,
@@ -539,8 +607,10 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 	}
 	oomRetryAt := make(map[string]time.Time, len(state.OOMRetryAt))
 	maps.Copy(oomRetryAt, state.OOMRetryAt)
+	held := deps.reconciliationHolds(state)
 	result := Reconcile(ReconcileInputs{
 		Tickets:         deps.Tickets,
+		HeldTickets:     held,
 		Plans:           deps.Plans,
 		Snapshot:        deps.Snapshot,
 		Now:             deps.Now,
@@ -557,12 +627,10 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 		OOMBaselines:    state.OOMBaselines,
 		OOMRetries:      deps.OOMRetries,
 	})
-
-	for _, rec := range result.Recoveries {
-		logf(out, "%s\n", formatRecovery(rec))
-	}
-
 	if dryRun {
+		for _, rec := range result.Recoveries {
+			logf(out, "%s\n", formatRecovery(rec))
+		}
 		return result, firstErr
 	}
 
@@ -601,13 +669,29 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 	// cfg.ApplyRetryBudget passes to escalate (or never escalate) while
 	// outages and partial recoveries interleave.
 	recoveredKeys := make(map[string]bool, len(result.Recoveries))
+	deferredEdits := map[string]bool{}
+	restoreObservation := func(key string) {
+		deferObservation(obs, result.NextObservations, key)
+		// The OOM baseline follows the observation back in so a later
+		// attempt can still measure the same delta (#1291).
+		if base, ok := state.OOMBaselines[key]; ok {
+			result.NextOOMBaselines[key] = base
+		}
+	}
 
 	for _, rec := range result.Recoveries {
 		if len(rec.AddLabels) == 0 && len(rec.RemoveLabels) == 0 {
 			// Report-only (orphan-plan): nothing to apply, nothing to track.
+			logf(out, "%s\n", formatRecovery(rec))
 			continue
 		}
 		key := planKey(rec.Ticket.Repo, rec.Ticket.Number)
+		if !deps.SessionReport.confirmRecovery(rec.Ticket, out) {
+			deferredEdits[key] = true
+			restoreObservation(key)
+			continue
+		}
+		logf(out, "%s\n", formatRecovery(rec))
 		recoveredKeys[key] = true
 		mutated, err := applyRecovery(mut, rec, out)
 		if mutated {
@@ -645,14 +729,7 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 		// the store, before Reconcile ran) rather than let the grace clock
 		// silently restart next pass. Bump the bounded apply-retry counter
 		// separately from the dispatch-attempt RetryBudget.
-		if ts, ok := obs[key]; ok {
-			result.NextObservations[key] = ts
-		}
-		// The OOM baseline (#1291) follows the observation back in, so the next
-		// pass still measures the same delta; no backoff time is recorded.
-		if base, ok := state.OOMBaselines[key]; ok {
-			result.NextOOMBaselines[key] = base
-		}
+		restoreObservation(key)
 		applyFailures[key]++
 		if applyFailures[key] < cfg.ApplyRetryBudget {
 			firstErr = firstNonNil(firstErr, err)
@@ -684,6 +761,11 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 			Comment:      reconcileStuckComment(),
 			Detail:       fmt.Sprintf("apply-retry budget (%d) exhausted: %s", cfg.ApplyRetryBudget, rec.Detail),
 		}
+		if !deps.SessionReport.confirmRecovery(rec.Ticket, out) {
+			deferredEdits[key] = true
+			firstErr = firstNonNil(firstErr, err)
+			continue
+		}
 		logf(out, "%s\n", formatRecovery(escRec))
 		escMutated, escErr := applyRecovery(mut, escRec, out)
 		if !escMutated {
@@ -710,8 +792,17 @@ func applyReconcile(cfg Config, deps reconcileDeps, mut TicketMutator, dryRun bo
 		}
 	}
 
+	// The engine projected these edits and their failure badges before the
+	// live re-read. Publish neither for an issue we could no longer verify.
+	if len(deferredEdits) > 0 {
+		deferred := func(t Ticket) bool { return deferredEdits[planKey(t.Repo, t.Number)] }
+		result.Failed = slices.DeleteFunc(result.Failed, deferred)
+		result.Recoveries = slices.DeleteFunc(result.Recoveries, func(r Recovery) bool { return deferred(r.Ticket) })
+	}
 	for key := range applyFailures {
-		if recoveredKeys[key] {
+		// With zero grace a failed edit can have a counter but no observation.
+		// A held ticket has no new evidence that would clear that counter.
+		if recoveredKeys[key] || held[key] || deferredEdits[key] {
 			continue
 		}
 		if _, deferred := result.NextObservations[key]; deferred {

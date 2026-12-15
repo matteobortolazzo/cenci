@@ -563,7 +563,7 @@ func TestPassObsNeverRecordsPlanScanOfAnotherRef(t *testing.T) {
 		t.Error("o/s's scan against HEAD was not recorded")
 	}
 
-	if _, err := runReconcileOnce(w.cfgBoth(), &fakeMutator{}, false, io.Discard, &memStore{}, obs); err != nil {
+	if _, err := runReconcileOnce(w.cfgBoth(), &fakeMutator{}, false, io.Discard, &memStore{}, obs, &sessionReport{}); err != nil {
 		t.Fatalf("runReconcileOnce: %v", err)
 	}
 	c := w.counter
