@@ -28,6 +28,35 @@ func testConfig() Config {
 	}
 }
 
+func TestFormatAlertSessionCounts(t *testing.T) {
+	snap := &ipc.StateSnapshot{
+		Windows: []ipc.WindowState{
+			{WindowName: "42-implement", Status: "failed"},
+			{WindowName: "o/r<&> dispatch stalled", Status: "failed"},
+			{WindowName: "o/r#4 babysit target missing", Status: "failed"},
+			{WindowName: "45-implement", Status: "escalated"},
+		},
+		Summary: ipc.StatusSummary{Total: 4, Failed: 3, Escalated: 1},
+	}
+	const alerts = "Alert · Ticket #42 (failed)\nAlert · o/r&lt;&amp;&gt; dispatch stalled (failed)\n" +
+		"Alert · o/r#4 babysit target missing (failed)\nAlert · Ticket #45 (escalated)"
+	out := Format(snap, testConfig())
+	if string(marshalOutput(t, out)["session_count"]) != "0" || out.Tooltip != alerts || out.Class != "failed" {
+		t.Errorf("expected visible alerts with zero sessions: %+v", out)
+	}
+	snap.Windows = append(snap.Windows,
+		ipc.WindowState{TaskName: "paneless", Status: "running"},
+		ipc.WindowState{WindowName: "42-implement", Agent: "codex", Status: "failed"})
+	snap.Summary.Total += 2
+	snap.Summary.Running++
+	snap.Summary.Failed++
+	mixed := Format(snap, testConfig())
+	if string(marshalOutput(t, mixed)["session_count"]) != "2" ||
+		mixed.Tooltip != "(no session) - paneless (unknown) (running)\n(no session) - 42-implement (codex) (failed)\n"+alerts {
+		t.Errorf("real sessions must stay separate, even with a matching name: %+v", mixed)
+	}
+}
+
 func TestFormat_FailedOnly(t *testing.T) {
 	snap := &ipc.StateSnapshot{
 		Timestamp: "2024-01-01T00:00:00Z",

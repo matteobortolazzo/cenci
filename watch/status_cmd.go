@@ -133,6 +133,12 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 		if display.Herdr != nil {
 			renderHerdr(&b, display, now)
 		}
+		if len(display.Alerts) > 0 {
+			fmt.Fprintf(&b, "alerts (%d):\n", len(display.Alerts))
+			for _, w := range display.Alerts {
+				fmt.Fprintf(&b, "  %s\n", status.FormatAlertLine(w, status.Identity))
+			}
+		}
 	}
 
 	// The configured estimate is the dispatch input; it is printed on its own

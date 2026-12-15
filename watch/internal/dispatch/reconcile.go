@@ -142,6 +142,7 @@ type Recovery struct {
 // daemon is unreachable — Reconcile then never reconciles blind.
 type ReconcileInputs struct {
 	Tickets      []Ticket
+	HeldTickets  map[string]bool // ticket keys the daemon may observe but must not repair this pass
 	Plans        []Plan
 	Snapshot     *watch.StateSnapshot // nil ⇒ daemon unreachable
 	Now          time.Time            // injected clock value
@@ -254,6 +255,13 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 	}
 
 	res := ReconcileResult{NextObservations: make(map[string]time.Time)}
+	// Holds include previously observed tickets whose repository could not
+	// be read at all. Those tickets won't appear in the loop below.
+	for key, held := range in.HeldTickets {
+		if held {
+			deferObservation(in.Observations, res.NextObservations, key)
+		}
+	}
 	recreated := oomRecreatedContainers(in)
 
 	for _, t := range tickets {
@@ -281,9 +289,18 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 		// matched plan already reads status: planned, and the stray-Working
 		// cleanup (#853) otherwise. An awaiting-input plan, or no matched plan,
 		// produces no Recovery and no grace observation.
-		if hasLabel(t.Labels, labelInputNeeded) {
+		escalated := hasLabel(t.Labels, labelInputNeeded)
+		if escalated {
 			res.Escalated = append(res.Escalated, t)
+		}
 
+		// Existing GitHub alerts remain visible during a hold. Defer before
+		// every recovery, including both repairs of an escalated ticket.
+		if in.HeldTickets[key] {
+			continue
+		}
+
+		if escalated {
 			// Plan heal B (#926): an Input Needed ticket whose matched plan
 			// already reads status: planned is a stale escalation -- the
 			// escalation restore (flow phase-1 "Resume From Draft" step 6) can
@@ -561,11 +578,13 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 			// always a leak: plan files are ephemeral and may be mid-write, or
 			// the plan legitimately lives on another host (cenci treats
 			// "Planned, no local plan" as a normal state). So this path
-			// mirrors the failure path's guards — never act blind on a nil
-			// snapshot, and require the signal to hold past the grace period
-			// before escalating to plan-invalid.
-			if in.Snapshot == nil {
+			// mirrors the failure path's guards. A live window or an open
+			// linked PR is positive evidence of progress and resets grace.
+			if in.Snapshot == nil || t.OpenPRProbe != OpenPRProbeComplete {
 				deferObservation(in.Observations, res.NextObservations, key)
+				continue
+			}
+			if hasLiveWindow(t.Number, in.Snapshot) || t.HasOpenPR {
 				continue
 			}
 			firstSeen, ok := in.Observations[key]

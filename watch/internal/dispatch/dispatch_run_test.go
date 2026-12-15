@@ -1902,7 +1902,7 @@ case "$1 $2" in
       *) printf '[]' ;;
     esac
     ;;
-  "pr list") printf '[]' ;;
+  "api graphql") printf '`+emptyOpenPRPageJSON+`' ;;
   *) exit 1 ;;
 esac
 `)

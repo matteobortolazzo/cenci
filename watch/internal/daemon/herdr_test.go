@@ -26,7 +26,7 @@ func twoCores() herdr.Observation {
 			"box":  {Name: "box", ID: "secret-peer", State: "connected"},
 			"away": {Name: "away", ID: "secret-third", State: "needs_login"},
 		},
-		Terminals: map[string]herdr.Terminal{
+		Terminals: map[string]herdr.ObservedTerminal{
 			"t3": {Address: "t3", CreatedMS: 12, State: "live", PID: 12, Status: &herdr.Report{App: "codex", State: "idle"}},
 			"box/t3": {Address: "box/t3", CreatedMS: 12, State: "live", PID: 12,
 				Status: &herdr.Report{App: "claude-code", State: "working"}, Labels: herdr.Labels{Cenci: "42-refine", Repo: "0123456789abcdef0123456789abcdef"},

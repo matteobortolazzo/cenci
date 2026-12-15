@@ -327,6 +327,32 @@ func TestReconcilePlannedNoPlanIsInvalid(t *testing.T) {
 	}
 }
 
+func TestReconcileMissingPlanChecksWorkInProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		change      func(*ReconcileInputs)
+		wantPending bool
+	}{
+		{"open linked PR", func(in *ReconcileInputs) { in.Tickets[0].HasOpenPR = true }, false},
+		{"live window", func(in *ReconcileInputs) {
+			in.Snapshot.Windows = []watch.WindowState{{WindowName: "42-implement", Status: "running"}}
+		}, false},
+		{"incomplete inventory", func(in *ReconcileInputs) { in.Tickets[0].OpenPRProbe = OpenPRProbeTruncated }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := workingInputs()
+			in.Tickets[0].Labels, in.Plans = []string{"Planned"}, nil
+			tc.change(&in)
+			res := Reconcile(in)
+			stamp, pending := res.NextObservations["o/r#42"]
+			if len(res.Recoveries) != 0 || len(res.Failed) != 0 || pending != tc.wantPending ||
+				(pending && !stamp.Equal(in.Observations["o/r#42"])) {
+				t.Fatalf("unexpected missing-plan decision: %+v", res)
+			}
+		})
+	}
+}
+
 func TestReconcilePlanInvalidGraceNotElapsed(t *testing.T) {
 	in := workingInputs()
 	in.Tickets = []Ticket{{Repo: "o/r", Number: 42, Labels: []string{"Planned"}}}

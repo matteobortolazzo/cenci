@@ -1530,12 +1530,12 @@ for a legacy-mode one. A `dir` containing anything outside `[A-Za-z0-9_./~+-]` i
 `failed` attention entry named `<owner/repo> dispatch stalled` and one
 `dispatch: loop stalled for <owner/repo>: session "<s>" missing on <socket>; recover: <command>`
 log line. Both, and the `stalled:` line, clear on the first probed pass that finds the
-session. The loop counts in memory only: a pass that probed nothing for the repo (no
-`Planned`, `Input Needed` or `Refined` ticket) or whose probe failed neither counts nor
-clears, a repo put on a deliberate work hold (for example mode `off`) drops its stall at
-once, a daemon restart starts at 0, and turning the loop off drops every count and stall. Only the daemon's loop tracks this; `cenci dispatch --once`, `--dry-run` and the
-foreground `--interval` loop never raise one. `cenci status` prints the same line
-through the shared renderer.
+session. The loop counts in memory only. A pass that skipped the repo's probe or whose
+probe failed leaves the count unchanged. A deliberate work hold (for example mode
+`off`) clears the repo's stall immediately. A daemon restart resets the count to
+zero, and turning off the loop clears every count and stall. Only the daemon tracks
+stalls. `cenci dispatch --once`, `--dry-run` and the foreground `--interval` loop
+never raise one. `cenci status` prints the same line through the shared renderer.
 
 This daemon-embedded path (`dispatch loop on` alongside a running `cenci daemon`)
 is the canonical way to run dispatch continuously. `cenci dispatch --interval
@@ -2003,8 +2003,10 @@ failing gate is the logged skip reason):
    whitespace-only `session`), `session absent` (`tmux has-session` reports it
    missing) or `session probe failed` (the probe itself errored). The verdict is
    resolved once per pass, before any decision, for every repo holding a `Planned`,
-   `Input Needed` or `Refined` ticket, with one probe per distinct trimmed session
-   name, so repos sharing a session share one probe. Each ineligible repo logs one
+   `Input Needed` or `Refined` ticket. The daemon also checks repos with a nonterminal
+   `Working` ticket assigned solely to the current GitHub user so it can recover work
+   when nothing is queued for pickup. Repos sharing a session on the same server
+   share one probe. Each ineligible repo logs one
    `dispatch:` line naming its remedy: an absent session names the probed tmux server and
    a per-mode recovery (a configured-mode repo: `cd <dir> && cenci up`, which creates the
    repo's session; a legacy-mode repo: start the session on that server, or re-point it
@@ -3048,6 +3050,20 @@ leaves its ticket in `Working`, and pickup requires `Planned`, so the ticket is 
 forever. Reconciliation is the recovery half — a pass that detects stranded work and
 either re-queues or surfaces it.
 
+After a reboot, the daemon can start before tmux. **Automatic recovery waits for a
+live configured session** on the repository's tmux server, starting with the first
+pass. The `sessionMissingPasses` threshold controls when Watch reports a stall.
+A stall describes the repository's missing session. Existing failure and
+`Input Needed` labels on GitHub can also reappear in Watch after a restart.
+
+The daemon only repairs tickets assigned solely to the active `gh` login. It
+rechecks the issue before each edit and skips it if the read failed, the issue
+closed, or the assignees or labels changed. While recovery is on hold, Watch
+preserves pending retry state without starting a new grace period. Recovery
+resumes on an eligible pass. A missing local plan cannot trigger `plan-invalid`
+while a matching worker window is live, a linked PR is open, or Watch cannot
+verify the PR inventory.
+
 A `Working` ticket is treated as stranded only when **all** hold: it has no live tmux
 window (gone, or `stopped`; or, when the ticket has a recorded sandbox launch, no live
 launch — see "Launch-ID liveness" below), no open linked PR,
@@ -3151,10 +3167,10 @@ planning candidate next pass. At `retryBudget` it still escalates to
 `dispatch-failed` exactly like any other stranded `Working` ticket; only the
 retry branch's label payload is stage-aware.
 
-The inverse leak — a `Planned` ticket whose planned plan file cannot be read — becomes
-`plan-invalid` (also grace-gated, to tolerate a plan that is mid-write or has not yet
-synced). An orphan `.plans/` file whose ticket is not open is reported in the log only, no
-mutation.
+A `Planned` ticket with a verified missing plan becomes `plan-invalid` after
+the grace period. A live window or an open linked PR clears the timer.
+An unreadable plan or incomplete PR inventory defers the decision. Watch
+only logs an orphan `.plans/` file whose ticket is no longer open.
 
 `dispatch-failed` and `plan-invalid` tickets have no tmux window, so the reconciler feeds
 the daemon synthetic `failed` entries that the status output and the noctalia/dms widgets
@@ -3213,9 +3229,11 @@ cenci dispatch --reconcile
 # dispatch + reconcile loop itself, on that interval
 ```
 
-> **Host requirement:** reconciliation reads each repo's local `.plans/` directory, so run
-> it on the host where plans are persisted. A `Planned` ticket whose plan file lives only
-> on another host is grace-gated but will eventually be marked `plan-invalid`.
+> **Run recovery on the host that stores the plans.** The explicit
+> `cenci dispatch --reconcile` command, including cron invocations, runs independently
+> of the daemon's session and assignee checks. Two hosts with live sessions sharing
+> one GitHub account can still mistake each other's local plans for missing files
+> and mark a ticket `plan-invalid` after the grace period.
 
 **Corrupt reconciliation state (ticket #883).** Reconciliation's grace-observation and
 apply-retry-counter state lives at
@@ -5994,6 +6012,11 @@ the daemon is down — it still prints a report and always exits 0. This is dist
 from `cenci daemon status` above, which is a narrower running/not-running + PID
 check that exits 1 when not running (for scripting).
 
+The `sessions` count includes agent sessions, even when they have no tmux pane.
+Ticket failures, planning escalations, missing dispatch sessions and missing
+babysit targets appear under `alerts`. Those rows have no agent process to
+stop. Watch can reconstruct them from GitHub and local checks after a reboot.
+
 ```console
 $ cenci status
 daemon: running (pid 12345)
@@ -6224,6 +6247,10 @@ cenci widget-json
 | `-symbol-escalated` | `?` | Symbol for a planner-escalated (`Input Needed` label) ticket count (ticket #826) — a different concept from need-input above (a live session waiting mid-turn) and deliberately a different glyph from both `-symbol-input`'s `!` and the failed-count symbol `✗` |
 | `-symbol-dispatch` | `⟳` | Symbol for the fleet dispatch loop indicator (idle/enabled state) |
 | `-symbol-dispatch-running` | `⚙` | Symbol for a fleet dispatch pass actively running |
+
+Widget tooltips mark these rows with `Alert ·`. When alerts are present,
+`session_count` excludes them and can be zero. The failure and escalation
+symbols still show how many items need attention.
 
 #### Herdr in widget JSON
 

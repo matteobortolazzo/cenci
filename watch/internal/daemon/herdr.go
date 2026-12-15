@@ -22,7 +22,7 @@ func projectHerdr(v herdr.Observation) *watch.HerdrView {
 	if !v.Updated.IsZero() {
 		h.RefreshedAt = v.Updated.UTC().Format(time.RFC3339)
 	}
-	groups := make(map[string][]herdr.Terminal)
+	groups := make(map[string][]herdr.ObservedTerminal)
 	for addr, t := range v.Terminals {
 		name, _, remote := strings.Cut(addr, "/")
 		if !remote {
@@ -100,7 +100,7 @@ func helperPriority(status string) int {
 	}
 }
 
-func appendProgram(rows []watch.HerdrAgent, machine string, t herdr.Terminal, offline bool) []watch.HerdrAgent {
+func appendProgram(rows []watch.HerdrAgent, machine string, t herdr.ObservedTerminal, offline bool) []watch.HerdrAgent {
 	var foreground string
 	var pid uint32
 	if t.Foreground != nil {

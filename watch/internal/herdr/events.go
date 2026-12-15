@@ -19,7 +19,7 @@ type Observation struct {
 	Updated   time.Time
 	Stale     bool
 	Machines  map[string]Machine
-	Terminals map[string]Terminal
+	Terminals map[string]ObservedTerminal
 	seq       uint64
 	helpers   int
 }
@@ -31,10 +31,10 @@ type Machine struct {
 	State string `json:"state"`
 }
 
-// Terminal keeps program status independent of both turn and process lifetime.
+// ObservedTerminal keeps program status independent of both turn and process lifetime.
 // A cleared report has nil Status even if Reported is true. Records are keyed
 // by opaque digests, never the program's free-form record identifiers.
-type Terminal struct {
+type ObservedTerminal struct {
 	Address    string   `json:"address"`
 	CreatedMS  uint64   `json:"created_ms"`
 	PID        uint32   `json:"pid"`
@@ -63,7 +63,7 @@ type Process struct {
 	PID  uint32 `json:"pid"`
 }
 
-func (t *Terminal) sanitizeForeground() {
+func (t *ObservedTerminal) sanitizeForeground() {
 	if p := t.Foreground; p != nil {
 		p.Name = client(p.Name)
 		if p.Name == "" && p.PID == 0 {
@@ -179,12 +179,12 @@ func decodeList[T any](raw json.RawMessage, limit int, accept func(T) bool) bool
 	return true
 }
 
-func (t *Terminal) end(state string) {
+func (t *ObservedTerminal) end(state string) {
 	t.State, t.Status, t.Records, t.Foreground = state, nil, nil, nil
 	t.PID = 0
 }
 
-func (t *Terminal) normalize() bool {
+func (t *ObservedTerminal) normalize() bool {
 	if !validLocator(t.Address) || t.CreatedMS == 0 {
 		return false
 	}
@@ -225,9 +225,9 @@ func (v *Observation) replace(raw []byte) bool {
 }
 
 func (v *Observation) decodeTerminals(raw []byte) bool {
-	rows := make(map[string]Terminal)
+	rows := make(map[string]ObservedTerminal)
 	helpers := 0
-	if !decodeList(raw, maxTerminals, func(row Terminal) bool {
+	if !decodeList(raw, maxTerminals, func(row ObservedTerminal) bool {
 		if _, duplicate := rows[row.Address]; duplicate || !row.normalize() {
 			return false
 		}
@@ -286,7 +286,7 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 		delete(v.Terminals, address)
 		return true, true
 	case "created", "restarted":
-		var t Terminal
+		var t ObservedTerminal
 		if json.Unmarshal(raw, &t) != nil || t.Address != address || !t.normalize() {
 			return false, false
 		}
@@ -353,7 +353,7 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 	return true, v.put(t)
 }
 
-func (v *Observation) put(t Terminal) bool {
+func (v *Observation) put(t ObservedTerminal) bool {
 	next := v.helpers + len(t.Records) - len(v.Terminals[t.Address].Records)
 	if next > maxHelpers {
 		return false

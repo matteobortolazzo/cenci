@@ -23,7 +23,27 @@ In `applyReconcile`:
    - Call `applyRecovery()` to apply state-changing mutations; track `mutated` (true if label edit succeeded, regardless of comment).
    - If `mutated`, delete counter and observation (recovery landed).
    - If NOT `mutated`, re-inject the prior observation and increment counter; if counter exceeds budget, escalate.
-4. After all recoveries, clear stale counters: only clear if the key is absent from BOTH `recoveredKeys` (no recovery this pass) AND `result.NextObservations` (not deferred).
+4. Clear a stale counter only when the ticket has no recovery, no pending observation
+   and no hold or deferred edit. With zero grace, a failed edit can leave a counter
+   without an observation.
+
+## Automatic recovery after a restart
+
+The daemon's combined pass requires a positive session verdict for the ticket's
+repository and the active GitHub login as its sole assignee. The report starts
+empty each pass, even when the observation cache or stall tracker is disabled.
+An early dispatch error therefore cannot authorize recovery. The hold applies
+immediately, before the stall warning threshold. Existing terminal labels and
+`Input Needed` still appear in the snapshot. Local capacity cleanup still runs.
+
+The pass preserves existing grace timestamps, OOM baselines and apply counters
+for held candidates and for repositories whose issue list could not be read.
+Tickets that have left the recovery states, for example on reaching `In Review`
+alone, clear stale state. Before each proposed edit, including a `reconcile-stuck`
+escalation, Watch re-reads the issue outside the shared cache. A failed read,
+closed issue, changed labels or changed ownership defers the edit and suppresses
+its proposed failure badge. The explicit `--reconcile` command remains independent
+of the dispatch session and assignee gates.
 
 ## Interrupted-resume recovery (ticket #853)
 
@@ -83,7 +103,7 @@ stays resumable on the very next pass without waiting on the grace period.
 
 `Reconcile`'s `hasLiveWindow(...) || t.HasOpenPR` label-mutation sites (the
 `Input Needed` + `Working` crash-cleanup branch, the ordinary failure path,
-and the plan-driven heals: #926 A/B, #1241 C) all additionally guard on
+missing-plan escalation and the plan-driven heals #926 A/B and #1241 C) all guard on
 `t.OpenPRProbe`, mirroring the existing blind `in.Snapshot == nil` guard's
 shape immediately above each: a non-complete probe means `t.HasOpenPR` could
 not actually be proven false this pass, so no site may mutate a
@@ -818,8 +838,10 @@ ticket took the only slot and a healthy repo's ticket never launched.
 `resolveSessionEligibility` (`session.go`) now resolves a per-repo verdict once per pass,
 before `Decide`, and hands it in as `Inputs.SessionEligibility`. `gateSessions` is gone.
 
-- **Candidates.** Only repos holding a `Planned`, `Input Needed` or `Refined` ticket are
-  resolved, in config order. Each logs one line with its remedy when ineligible.
+- **Candidates.** Dispatch checks repos holding a `Planned`, `Input Needed` or
+  `Refined` ticket in config order. The combined pass also checks repos with a
+  nonterminal `Working` ticket assigned solely to the current GitHub user.
+  Each ineligible repo logs one line with its remedy.
 - **Verdicts.** An empty or whitespace-only `repos[].session` is `session unconfigured`
   (sentinel `ErrSessionUnconfigured`). Otherwise the trimmed name is probed with
   `ctrl.HasSession` on the pass's resolved launch socket (the first field of `$TMUX`,
@@ -1485,11 +1507,13 @@ behavior, pinned by `reconcile_test.go`, `decide_test.go`, `capacity_test.go`,
   the shared retry budget (the *Interrupted-resume recovery* section above). An unanswered
   pane question is therefore never lost; it comes back as an ordinary escalation a human
   answers on the ticket.
-- **Daemon restart.** A restart empties the snapshot, and a session with no recorded
-  launch triple is judged by the window-name rule alone, so an empty snapshot reads as
-  dead. The grace observation persists in `reconcile.json` across the restart, so the
-  first pass after it restores `Input Needed` the same way. The limit, by design: a pane
-  session that is still alive but not yet back in the snapshot is restored after one grace
+- **Daemon restart.** Automatic recovery waits for the configured tmux session
+  and exclusive assignment to the active GitHub login. Once those checks pass,
+  a worker with no recorded launch triple is judged by the window-name rule,
+  so an empty snapshot reads as dead. The grace observation persists in
+  `reconcile.json` across the restart. The first eligible pass after grace can
+  restore `Input Needed`. A pane session that is still alive but has yet to
+  return to the snapshot is restored after one grace
   period, and a session that recorded a launch triple (the sandbox case) survives the
   restart through `LaunchVerdictLive` instead of the window rule. The first sighting
   after a restart with no stored observation only starts the clock.
