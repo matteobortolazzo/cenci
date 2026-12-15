@@ -10,19 +10,39 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
-// Display separates ordinary sessions from the read-only Core view. Hook
+// Display separates ordinary sessions, alerts and the read-only Core view. Hook
 // details such as native measurements stay attached to their local terminal.
 // The daemon's actual Windows and Summary always remain untouched.
 type Display struct {
 	Windows []watch.WindowState
+	Alerts  []watch.WindowState
 	Herdr   *watch.HerdrView
 	Hooks   map[string]watch.WindowState
 	summary watch.StatusSummary
 }
 
-// ForDisplay pairs a paneless hook only with the same agent on a fresh local
-// root terminal. Remote aliases, helpers and ticket names never match hooks.
+// ForDisplay keeps operational alerts visible without counting them as agents.
+// Split after matching so the summary keeps the alerts' priority, including
+// when a duplicate local hook was removed from the Core view.
 func ForDisplay(snap *watch.StateSnapshot) Display {
+	d := matchHerdr(snap)
+	var sessions []watch.WindowState
+	for _, w := range d.Windows {
+		if (w.Status == "failed" || w.Status == "escalated") &&
+			w.Agent == "" && w.Session == "" && w.WindowIndex == "" && w.PaneID == "" &&
+			w.SessionID == "" && w.HerdrTerminal == "" && w.Association == "" {
+			d.Alerts = append(d.Alerts, w)
+			continue
+		}
+		sessions = append(sessions, w)
+	}
+	d.Windows = sessions
+	return d
+}
+
+// matchHerdr pairs a paneless hook only with the same agent on a fresh local
+// root terminal. Remote aliases, helpers and ticket names never match hooks.
+func matchHerdr(snap *watch.StateSnapshot) Display {
 	d := Display{Windows: snap.Windows, summary: snap.Summary}
 	if snap.Herdr == nil {
 		return d

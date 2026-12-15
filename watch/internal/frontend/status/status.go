@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -91,6 +92,19 @@ func FormatSessionLine(w ipc.WindowState, escape func(string) string) string {
 	return fmt.Sprintf("%s:%s - %s (%s) (%s)", escape(w.Session), w.WindowIndex, name, agent, w.Status)
 }
 
+// FormatAlertLine turns the reconciler's ticket join key into a ticket
+// reference. Stall and babysit messages already describe their source.
+// Keep the final status token for desktop plugins that parse it.
+func FormatAlertLine(w ipc.WindowState, escape func(string) string) string {
+	name := w.WindowName
+	if number, ok := strings.CutSuffix(name, "-implement"); ok {
+		if n, err := strconv.ParseUint(number, 10, 64); err == nil && n > 0 {
+			name = "Ticket #" + number
+		}
+	}
+	return fmt.Sprintf("%s (%s)", escape(name), w.Status)
+}
+
 // Config holds the symbol settings for waybar output.
 type Config struct {
 	SocketPath      string
@@ -132,8 +146,8 @@ type output struct {
 	Herdr        *watch.HerdrView `json:"herdr,omitempty"`
 	LocalText    *string          `json:"local_text,omitempty"`
 	LocalTooltip *string          `json:"local_tooltip,omitempty"`
-	// With Herdr, a tooltip can include helpers and stale rows alongside
-	// sessions. Supply the header count even when it is zero.
+	// Alerts, helpers and stale Core rows are visible without contributing
+	// to the session count. Supply the count even when it is zero.
 	SessionCount *int `json:"session_count,omitempty"`
 }
 
@@ -252,10 +266,13 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	}
 	text := strings.Join(parts, "  ")
 
-	// Build tooltip: one line per session.
+	// List real sessions first, then identify each non-session alert.
 	var lines []string
 	for _, w := range display.Windows {
 		lines = append(lines, FormatSessionLine(w, escapePango))
+	}
+	for _, w := range display.Alerts {
+		lines = append(lines, "Alert · "+FormatAlertLine(w, escapePango))
 	}
 	tooltip := strings.Join(lines, "\n")
 
@@ -292,6 +309,9 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	}
 	if display.Herdr != nil {
 		display.appendHerdr(&out, cfg)
+	} else if len(display.Alerts) > 0 {
+		count := len(display.Windows)
+		out.SessionCount = &count
 	}
 
 	return out

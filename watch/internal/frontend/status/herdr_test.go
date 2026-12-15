@@ -78,6 +78,21 @@ func TestHerdrWidgetSessionCountAndBoardPrivacy(t *testing.T) {
 	}
 }
 
+func TestHerdrWidgetSeparatesLocalAlerts(t *testing.T) {
+	snap := herdrSnapshot("failed")
+	snap.Windows = []watch.WindowState{
+		{WindowName: "42-implement", Status: "failed"},
+		{HerdrTerminal: "t3", Agent: "codex", TaskName: "duplicate", Status: "running"},
+	}
+	snap.Summary = watch.StatusSummary{Total: 2, Failed: 1, Running: 1}
+	out := Format(snap, testConfig())
+	if string(marshalOutput(t, out)["session_count"]) != "1" || out.LocalTooltip == nil ||
+		*out.LocalTooltip != "Alert · Ticket #42 (failed)" || !strings.Contains(out.Tooltip, "Herdr t3") ||
+		strings.Count(out.Tooltip, "(failed)") != 2 || strings.Contains(out.Tooltip, "duplicate") {
+		t.Errorf("expected one failed Herdr terminal and one separate local alert: %+v", out)
+	}
+}
+
 func TestHerdrWidgetLocalHookDedup(t *testing.T) {
 	snap := herdrSnapshot("idle")
 	snap.Windows = []watch.WindowState{

@@ -6012,6 +6012,11 @@ the daemon is down — it still prints a report and always exits 0. This is dist
 from `cenci daemon status` above, which is a narrower running/not-running + PID
 check that exits 1 when not running (for scripting).
 
+The `sessions` count includes agent sessions, even when they have no tmux pane.
+Ticket failures, planning escalations, missing dispatch sessions and missing
+babysit targets appear under `alerts`. Those rows have no agent process to
+stop. Watch can reconstruct them from GitHub and local checks after a reboot.
+
 ```console
 $ cenci status
 daemon: running (pid 12345)
@@ -6242,6 +6247,10 @@ cenci widget-json
 | `-symbol-escalated` | `?` | Symbol for a planner-escalated (`Input Needed` label) ticket count (ticket #826) — a different concept from need-input above (a live session waiting mid-turn) and deliberately a different glyph from both `-symbol-input`'s `!` and the failed-count symbol `✗` |
 | `-symbol-dispatch` | `⟳` | Symbol for the fleet dispatch loop indicator (idle/enabled state) |
 | `-symbol-dispatch-running` | `⚙` | Symbol for a fleet dispatch pass actively running |
+
+Widget tooltips mark these rows with `Alert ·`. When alerts are present,
+`session_count` excludes them and can be zero. The failure and escalation
+symbols still show how many items need attention.
 
 #### Herdr in widget JSON
 

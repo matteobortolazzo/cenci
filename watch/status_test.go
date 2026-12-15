@@ -863,6 +863,33 @@ func TestStatusSubcommand_NativeMeasurement_RendersContextAndQuotaUnderSession(t
 	}
 }
 
+func TestStatusSeparatesAlertsFromSessions(t *testing.T) {
+	snap := ipc.StateSnapshot{
+		Windows: []ipc.WindowState{
+			{WindowName: "42-implement", Status: "failed"},
+			{WindowName: "43-implement", Status: "failed"},
+			{WindowName: "44-implement", Status: "failed"},
+			{WindowName: "o/r dispatch stalled", Status: "failed"},
+			{WindowName: "o/s dispatch stalled", Status: "failed"},
+			{WindowName: "45-implement", Status: "escalated"},
+		},
+		Summary: ipc.StatusSummary{Total: 6, Failed: 5, Escalated: 1},
+	}
+	const alerts = "alerts (6):\n  Ticket #42 (failed)\n  Ticket #43 (failed)\n  Ticket #44 (failed)\n" +
+		"  o/r dispatch stalled (failed)\n  o/s dispatch stalled (failed)\n  Ticket #45 (escalated)\n"
+	only := runNativeStatus(t, snap)
+	if !strings.Contains(only, "sessions: none\n"+alerts) || strings.Contains(only, "(no session)") {
+		t.Errorf("alerts appeared as agent sessions:\n%s", only)
+	}
+	snap.Windows = append(snap.Windows, ipc.WindowState{TaskName: "real task", Agent: "codex", Status: "running"})
+	snap.Summary.Total++
+	snap.Summary.Running++
+	mixed := runNativeStatus(t, snap)
+	if !strings.Contains(mixed, "sessions (1):\n  (no session) - real task (codex) (running)\n"+alerts) {
+		t.Errorf("expected one paneless session and six alerts:\n%s", mixed)
+	}
+}
+
 // TestStatusSubcommand_BudgetHeadroomLine covers P3's line and its placement:
 // one line after the sessions block (also after `sessions: none`) and before the
 // Dispatch loop section.
