@@ -125,7 +125,56 @@ const (
 	// (watch/docs/error-handling.md default-deny). A missing directory counts
 	// as zero and is not this reason.
 	ReasonArmSupervisorCountUnavailable = "supervisor count unavailable"
+
+	// -- #1786: the forwarded arm's acknowledgement. Same conventions as above:
+	// plain constants, no host detail (no path, no pid, no launch ID), never built
+	// from a record's or an error's text. The ipc.ArmResponse.Outcome says which
+	// outcome a reason belongs to: pending for ReasonArmInFlight and
+	// ReasonArmUnconfirmed, refused for every other one below.
+
+	// ReasonArmInFlight is the pending reply to a delivery of an arm whose earlier
+	// delivery is still under way (a requested record with a live requester, or a
+	// pending one with a live child): nothing is spawned for it.
+	ReasonArmInFlight = "another arm of this PR is in flight"
+	// ReasonArmUnconfirmed is the pending reply when the bounded wait ended with the
+	// supervisor not yet confirmed. The record stays requested or pending and the
+	// supervisor may still confirm it: the follow-up is `cenci babysit status`.
+	ReasonArmUnconfirmed = "the supervisor has not confirmed ownership yet"
+	// ReasonArmChildExited refuses an arm whose spawned process exited before it
+	// confirmed ownership (written to the record by the reaper), and is the fixed
+	// reason answered for a record refused with any text this daemon did not write:
+	// a stored reason is relayed only when it is one of the daemon's own, so an
+	// arbitrary record text can never carry host data into a sandbox.
+	ReasonArmChildExited = "the supervisor process exited before it confirmed ownership; see the supervisor log"
+	// ReasonArmNotAdopted refuses an arm whose spawned process exited while the
+	// daemon's record was still requested by the daemon itself: the child never took
+	// the record over (it armed another repository, or died first).
+	ReasonArmNotAdopted = "the spawned process exited without taking over the arm"
+	// ReasonArmRecordUnreadable refuses an arm whose supervision record is not
+	// trusted or does not decode, before or during the wait. No process is started
+	// for it and the record is never rewritten.
+	ReasonArmRecordUnreadable = "the supervision record is unreadable"
+	// ReasonArmRecordUnavailable refuses an arm whose supervision record could not
+	// be written or read for any reason other than being unreadable.
+	ReasonArmRecordUnavailable = "the supervision record is unavailable"
+	// ReasonArmRecordMoved refuses an arm whose record vanished or changed
+	// generation during the wait: another arm owns the PR now.
+	ReasonArmRecordMoved = "the supervision record moved on to another arm"
+	// ReasonArmSupervisionStopped refuses an arm whose record was stopped during the
+	// wait; a stopped supervision is never answered confirmed, even one that had
+	// confirmed first.
+	ReasonArmSupervisionStopped = "the supervision was stopped before the arm was acknowledged"
+	// ReasonArmOwnerNotLive refuses an arm whose record is confirmed but whose
+	// recorded owner is no longer running.
+	ReasonArmOwnerNotLive = "the supervisor recorded as owner is not running"
 )
+
+// armRefused is the one nack every arm refusal is built from: ok false, outcome
+// refused (#1786) and a fixed reason. A refusal tied to a supervision record adds
+// that record's generation to the copy it returns.
+func armRefused(reason string) ipc.ArmResponse {
+	return ipc.ArmResponse{OK: false, Reason: reason, Outcome: ipc.ArmOutcomeRefused}
+}
 
 // armRepoPattern matches a single "owner/repo" pair shaped like GitHub's own
 // owner/repo charset: an owner segment (alphanumeric, starting with an
@@ -160,7 +209,7 @@ var armAgents = map[string]bool{"claude": true, "codex": true, "opencode": true}
 // (#1095's d.hostArmSpawn, armspawn.go) so newDaemon-based tests keep
 // defaulting to this seam and never shell out.
 func defaultArmSpawn(ipc.ArmRequest) ipc.ArmResponse {
-	return ipc.ArmResponse{OK: false, Reason: ReasonHostRepoResolutionUnavailable}
+	return armRefused(ReasonHostRepoResolutionUnavailable)
 }
 
 // handleArmRequest validates a forwarded babysit-arm request and, only once
@@ -176,41 +225,41 @@ func (d *Daemon) handleArmRequest(req ipc.ArmRequest) ipc.ArmResponse {
 	n, err := strconv.Atoi(req.PR)
 	if err != nil || n <= 0 {
 		d.logArmReject(req, ReasonInvalidPR)
-		return ipc.ArmResponse{OK: false, Reason: ReasonInvalidPR}
+		return armRefused(ReasonInvalidPR)
 	}
 	if !armRepoPattern.MatchString(req.Repo) || isArmRepoDotSegment(req.Repo) {
 		d.logArmReject(req, ReasonInvalidRepo)
-		return ipc.ArmResponse{OK: false, Reason: ReasonInvalidRepo}
+		return armRefused(ReasonInvalidRepo)
 	}
 	if !armAgents[req.Agent] {
 		d.logArmReject(req, ReasonInvalidAgent)
-		return ipc.ArmResponse{OK: false, Reason: ReasonInvalidAgent}
+		return armRefused(ReasonInvalidAgent)
 	}
 	if reason := sandbox.AgentDisabledReason(req.Agent); reason != "" {
 		d.logArmReject(req, reason)
-		return ipc.ArmResponse{OK: false, Reason: reason}
+		return armRefused(reason)
 	}
 	if d.armCapable == nil {
 		d.logArmReject(req, ReasonArmCapabilityUnavailable)
-		return ipc.ArmResponse{OK: false, Reason: ReasonArmCapabilityUnavailable}
+		return armRefused(ReasonArmCapabilityUnavailable)
 	}
 	if reason := babysit.CapabilityRefusal(req.Agent, d.armCapable); reason != "" {
 		d.logArmReject(req, reason)
-		return ipc.ArmResponse{OK: false, Reason: reason}
+		return armRefused(reason)
 	}
 	if req.Interval < armIntervalMin || req.Interval > armIntervalMax {
 		d.logArmReject(req, ReasonInvalidInterval)
-		return ipc.ArmResponse{OK: false, Reason: ReasonInvalidInterval}
+		return armRefused(ReasonInvalidInterval)
 	}
 	if !armTmuxPanePattern.MatchString(req.TmuxPane) {
 		d.logArmReject(req, ReasonInvalidTmuxPane)
-		return ipc.ArmResponse{OK: false, Reason: ReasonInvalidTmuxPane}
+		return armRefused(ReasonInvalidTmuxPane)
 	}
 	// The launch ID's shape (#1135), before any tmux, runtime or git call;
 	// armSpawn then matches it against the pane's own recorded ID.
 	if !sandbox.ValidLaunchID(req.LaunchID) {
 		d.logArmReject(req, ReasonArmLaunchUnverified)
-		return ipc.ArmResponse{OK: false, Reason: ReasonArmLaunchUnverified}
+		return armRefused(ReasonArmLaunchUnverified)
 	}
 	// The pane's server socket crosses the same trust boundary as the pane id
 	// (#1431). A rejected value becomes empty -- the daemon's ambient server and

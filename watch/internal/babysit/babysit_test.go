@@ -2,6 +2,7 @@ package babysit
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -7602,5 +7603,659 @@ func TestSupervisorConfirmsBeforeAnyGhCallOnlyWithTheHandoffEnv(t *testing.T) {
 				t.Errorf("a supervisor without the handoff env created a supervision store (stat err %v)", err)
 			}
 		})
+	}
+}
+
+// -- #1786: the daemon-written record, parent-bound adoption -------------------
+
+const forwardedLaunchID = "0123456789abcdef0123456789abcdef"
+
+// forwardedParent is the process an arming child started by the daemon sees as its
+// parent. The test process's own parent is live and is not this process.
+func forwardedParent() procID { return procOf(os.Getppid()) }
+
+// adoptionEnv is newArmEnv with the parent seam pinned to parent, gh calls
+// recorded, and a requested record seeded the way the daemon writes it.
+type adoptionEnv struct {
+	*armEnv
+	ghCalls []string
+	seeded  supervisionRecord
+}
+
+func newAdoptionEnv(t *testing.T, requester, parent procID, origin string) *adoptionEnv {
+	t.Helper()
+	e := &adoptionEnv{armEnv: newArmEnv(t)}
+	e.mkdir()
+	_, seeded, err := e.sup().request("o/r", "42", origin, requester)
+	if err != nil {
+		t.Fatalf("seed the daemon's record: %v", err)
+	}
+	e.seeded = seeded
+	inner := execGh
+	execGh = func(args ...string) (string, string, error) {
+		e.ghCalls = append(e.ghCalls, strings.Join(args[:min(2, len(args))], " "))
+		return inner(args...)
+	}
+	originalParent := supervisionParent
+	supervisionParent = func() procID { return parent }
+	t.Cleanup(func() { supervisionParent = originalParent })
+	return e
+}
+
+// Q&A 1: the arming child started by the daemon takes over the daemon's requested
+// record (same generation, same origin) when the daemon is its live parent. It
+// still resolves the repo and the PR with gh and goes through requestAdopting().
+func TestRun_DaemonChildAdoptsItsParentsRequestedRecord(t *testing.T) {
+	parent := forwardedParent()
+	origin := originOf(forwardedLaunchID, procID{})
+	e := newAdoptionEnv(t, parent, parent, origin)
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want confirmed at the daemon's generation %d", res, err, e.seeded.Generation)
+	}
+	rec := e.requireRecord(supConfirmed, e.seeded.Generation)
+	if rec.Origin != origin {
+		t.Errorf("origin = %q, want the daemon's %q kept", rec.Origin, origin)
+	}
+	if rec.Requester != selfProc() {
+		t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, selfProc())
+	}
+	if !slices.Equal(e.ghCalls, []string{"repo view", "pr view"}) {
+		t.Errorf("gh calls = %v, want the repo lookup and the PR view, as before", e.ghCalls)
+	}
+	if e.started.Load() != 1 {
+		t.Errorf("supervisors started = %d, want 1", e.started.Load())
+	}
+}
+
+// P33: what adopting the daemon's record costs the arming child, measured at the
+// seams (docs/babysit.md cites it). It adds no gh call over a host arm (the repo
+// lookup and the PR view, as before) and no extra process start, and the probes
+// are the adoption's own: the parent's identity, this process and the confirmed
+// owner's liveness reads.
+func TestRun_DaemonChildAdoptionCosts(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnv(t, parent, parent, originOf(forwardedLaunchID, procID{}))
+	var probes int
+	restore := SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		probes++
+		return capacity.ProbeProcess(pid)
+	})
+	t.Cleanup(restore)
+
+	if res, err := e.arm(); err != nil || res.Outcome != OutcomeConfirmed {
+		t.Fatalf("Arm = %+v, %v", res, err)
+	}
+
+	// Four probes: this process's identity for the request, the parent's identity for
+	// the adoption, the confirming fake's own identity (it plays the supervisor) and
+	// the one owner-liveness read that sees the confirmation.
+	const wantProbes = 4
+	if len(e.ghCalls) != 2 || e.started.Load() != 1 || probes != wantProbes {
+		t.Errorf("gh calls %v, starts %d, probes %d; want 2 gh calls, 1 start and %d probes", e.ghCalls, e.started.Load(), probes, wantProbes)
+	}
+}
+
+// Q&A 1: every other record is classified as before. A record is adopted only when
+// it is requested, requested by this process's live parent, from a launch origin,
+// names no child and is inside the arming grace; a zero parent never adopts.
+func TestRun_RecordRequestedByANonParentIsInFlight(t *testing.T) {
+	parent := forwardedParent()
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	for _, tc := range []struct {
+		name       string
+		origin     string
+		seedParent procID // the parent seam
+		setup      func(t *testing.T, e *adoptionEnv)
+		wantOut    string
+		wantGen    int64
+	}{
+		{name: "requested by someone else", origin: launchOrigin, seedParent: procID{PID: parent.PID, Start: parent.Start + "9"}, wantOut: OutcomePending, wantGen: 1},
+		{name: "a zero parent", origin: launchOrigin, seedParent: procID{}, wantOut: OutcomePending, wantGen: 1},
+		{name: "a host arm's process origin", origin: originOf("", parent), seedParent: parent, wantOut: OutcomePending, wantGen: 1},
+		{name: "a record that already names a child", origin: launchOrigin, seedParent: parent, wantOut: OutcomePending, wantGen: 1,
+			setup: func(t *testing.T, e *adoptionEnv) {
+				if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "a pending record", origin: launchOrigin, seedParent: parent, wantOut: OutcomePending, wantGen: 1,
+			setup: func(t *testing.T, e *adoptionEnv) {
+				if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.sup().markPending("o/r", "42", 1); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "outside the arming grace", origin: launchOrigin, seedParent: parent, wantOut: OutcomeConfirmed, wantGen: 2,
+			setup: func(t *testing.T, _ *adoptionEnv) {
+				original := supervisionNow
+				later := original().Add(armingLivenessGrace + time.Second)
+				supervisionNow = func() time.Time { return later }
+				t.Cleanup(func() { supervisionNow = original })
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAdoptionEnv(t, parent, tc.seedParent, tc.origin)
+			if tc.setup != nil {
+				tc.setup(t, e)
+			}
+
+			res, err := e.arm()
+
+			if res.Outcome != tc.wantOut || res.Generation != tc.wantGen {
+				t.Fatalf("Arm = %+v, %v; want %s at generation %d", res, err, tc.wantOut, tc.wantGen)
+			}
+			if tc.wantOut == OutcomePending {
+				if res.Reason != reasonArmInFlight || e.started.Load() != 0 {
+					t.Errorf("reason %q, supervisors started %d; want an in-flight pending and no start", res.Reason, e.started.Load())
+				}
+				rec, exists, readErr := e.sup().read("o/r", "42")
+				if readErr != nil || !exists || rec.Generation != 1 || rec.Requester != parent {
+					t.Errorf("record = %+v (exists %v, err %v), want generation 1 with its original requester untouched", rec, exists, readErr)
+				}
+			}
+		})
+	}
+}
+
+// noStartProbe is the supervision probe of a host that cannot read a process start
+// time (capacity.ProbeProcess off Linux): aliveness only, the start always empty.
+func noStartProbe(t *testing.T) {
+	t.Helper()
+	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		_, alive := capacity.ProbeProcess(pid)
+		return "", alive
+	}))
+}
+
+// F1 (#1786): off Linux a start time can never be read, so the daemon's record and
+// its arming child's parent both carry an empty start. The pid alone then identifies
+// the parent, as capacity.ProcessGone judges it, and the child adopts the record.
+func TestRun_DaemonChildAdoptsWhenNoStartTimeIsReadable(t *testing.T) {
+	noStartProbe(t)
+	parent := procID{PID: os.Getppid()}
+	origin := originOf(forwardedLaunchID, procID{})
+	e := newAdoptionEnv(t, parent, parent, origin)
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want confirmed at the daemon's generation %d", res, err, e.seeded.Generation)
+	}
+	rec := e.requireRecord(supConfirmed, e.seeded.Generation)
+	if rec.Origin != origin || rec.Requester != selfProc() {
+		t.Errorf("origin %q requester %+v, want the daemon's origin kept and the adopting child %+v", rec.Origin, rec.Requester, selfProc())
+	}
+}
+
+// F1 (#1786): an empty start on one side only is still no adoption. A record the
+// daemon wrote with a start time never matches a child whose probe read none, and a
+// pid-only record never matches a parent that now reads a start time, so the arm is
+// the in-flight pending as for any other requester.
+func TestRun_OneSidedStartTimeIsNotAdopted(t *testing.T) {
+	ppid := os.Getppid()
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	for _, tc := range []struct {
+		name      string
+		requester procID
+		parent    procID
+	}{
+		{name: "record has a start, parent has none", requester: procID{PID: ppid, Start: "123"}, parent: procID{PID: ppid}},
+		{name: "record has none, parent has a start", requester: procID{PID: ppid}, parent: procID{PID: ppid, Start: "123"}},
+		{name: "starts differ", requester: procID{PID: ppid, Start: "123"}, parent: procID{PID: ppid, Start: "124"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			noStartProbe(t)
+			e := newAdoptionEnv(t, tc.requester, tc.parent, launchOrigin)
+
+			res, err := e.arm()
+
+			if res.Outcome != OutcomePending || res.Reason != reasonArmInFlight || e.started.Load() != 0 {
+				t.Fatalf("Arm = %+v, %v, starts %d; want the in-flight pending and no start", res, err, e.started.Load())
+			}
+			rec, exists, readErr := e.sup().read("o/r", "42")
+			if readErr != nil || !exists || rec.Generation != 1 || rec.Requester != tc.requester {
+				t.Errorf("record = %+v (exists %v, err %v), want generation 1 with its original requester untouched", rec, exists, readErr)
+			}
+		})
+	}
+}
+
+// Constraint 2: a handoff in the environment does not let a `cenci babysit` that is
+// not the detached supervisor skip the request step or the host's repo lookup, and
+// the repo it arms is the one gh resolved, never the one the environment named.
+func TestRun_HandoffEnvWithoutSupervisorFlagStillRequestsAndLooksUpRepo(t *testing.T) {
+	e := newArmEnv(t)
+	t.Setenv(envGeneration, "7")
+	t.Setenv(envRepo, "evil/repo")
+	var repoLookups int
+	inner := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if args[0] == "repo" {
+			repoLookups++
+		}
+		return inner(args...)
+	}
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Repo != "o/r" || res.Generation != 1 {
+		t.Fatalf("Arm = %+v, %v; want a confirmed arm of o/r at generation 1", res, err)
+	}
+	if repoLookups != 1 {
+		t.Errorf("repo lookups = %d, want the host's gh repo view exactly once", repoLookups)
+	}
+	e.requireRecord(supConfirmed, 1)
+	if _, exists, err := e.sup().read("evil/repo", "42"); err != nil || exists {
+		t.Errorf("a record for the environment's repo exists (exists %v, err %v), want none", exists, err)
+	}
+}
+
+// -- #1786: the exported forwarded-arm API the daemon uses --------------------
+
+// forwardedStore is the store RequestForwarded writes to, under the isolated
+// XDG_STATE_HOME newArmEnv sets.
+func forwardedStore(t *testing.T) *supervisionStore {
+	t.Helper()
+	dir, err := stateDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return openSupervision(dir)
+}
+
+// deadProc is a process that ran and exited.
+func deadProc(t *testing.T) procID {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return procID{PID: cmd.Process.Pid, Start: "1"}
+}
+
+func TestRequestForwarded_WritesTheRecordHardenedWithOnlyTheLaunchFingerprint(t *testing.T) {
+	newArmEnv(t)
+
+	arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+
+	if err != nil || arm.Verdict != ForwardedFresh || arm.Generation != 1 || arm.Repo != "o/r" || arm.PR != "42" {
+		t.Fatalf("RequestForwarded = %+v, %v; want a fresh generation 1 for o/r#42", arm, err)
+	}
+	rec, exists, err := forwardedStore(t).read("o/r", "42")
+	if err != nil || !exists || rec.State != supRequested || rec.Requester != selfProc() || rec.Origin != originOf(forwardedLaunchID, procID{}) {
+		t.Fatalf("record = %+v (exists %v, err %v), want requested by this process with the launch fingerprint", rec, exists, err)
+	}
+	raw, err := os.ReadFile(SupervisionRecordPathForTest("o/r", "42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(forwardedLaunchID)) {
+		t.Error("the record stores the launch ID; only its SHA-256 fingerprint may be kept")
+	}
+	if info, err := os.Stat(filepath.Dir(filepath.Dir(SupervisionRecordPathForTest("o/r", "42")))); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("state directory = %v (err %v), want mode 0700", info, err)
+	}
+}
+
+func TestRequestForwarded_ClassifiesAnExistingRecordAndWritesNothing(t *testing.T) {
+	newArmEnv(t)
+	first, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(SupervisionRecordPathForTest("o/r", "42"))
+
+	again, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil || again.Verdict != ForwardedInFlight || again.Generation != first.Generation {
+		t.Errorf("a second request = %+v, %v; want in flight at generation %d", again, err, first.Generation)
+	}
+	if after, _ := os.ReadFile(SupervisionRecordPathForTest("o/r", "42")); !bytes.Equal(before, after) {
+		t.Error("an in-flight request rewrote the record")
+	}
+
+	if err := ConfirmSupervisionForTest("o/r", "42", first.Generation); err != nil {
+		t.Fatal(err)
+	}
+	dup, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil || dup.Verdict != ForwardedDuplicate || dup.Generation != first.Generation {
+		t.Errorf("a request over a live owner = %+v, %v; want a duplicate at generation %d", dup, err, first.Generation)
+	}
+}
+
+// Constraint 3 and 5: an unreadable record is reported as such and left byte for
+// byte as it was; nothing is written and no generation is made up.
+func TestRequestForwarded_UnreadableRecordIsReportedAndNeverRewritten(t *testing.T) {
+	newArmEnv(t)
+	if _, err := RequestForwarded("o/r", "42", forwardedLaunchID); err != nil {
+		t.Fatal(err)
+	}
+	path := SupervisionRecordPathForTest("o/r", "42")
+	const garbage = `{"schema":1,"repo":`
+	if err := os.WriteFile(path, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+
+	if !errors.Is(err, ErrSupervisionUnreadable) || arm.Verdict != 0 {
+		t.Fatalf("RequestForwarded = %+v, %v; want ErrSupervisionUnreadable and no verdict", arm, err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != garbage {
+		t.Errorf("record = %q, want it byte-identical", got)
+	}
+	if strings.Contains(err.Error(), path) {
+		t.Errorf("error %q names the record path", err)
+	}
+}
+
+// F2 (#1786): the reaper's refusal write that could not be made is reported to its
+// caller, path-free and with the record untouched, so the daemon can log that the arm
+// will sit requested until its grace ends; a bad reason writes nothing either.
+func TestRefuseForwardedOnExit_ReportsAWriteThatCouldNotBeMade(t *testing.T) {
+	newArmEnv(t)
+	arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := SupervisionRecordPathForTest("o/r", "42")
+
+	if refused, err := RefuseForwardedOnExit(arm, "", "child exited"); refused || err == nil {
+		t.Errorf("an empty reason = %v, %v; want nothing refused and an error", refused, err)
+	}
+
+	const garbage = `{"schema":1,"repo":`
+	if err := os.WriteFile(path, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused, err := RefuseForwardedOnExit(arm, "not adopted", "child exited")
+
+	if refused || !errors.Is(err, ErrSupervisionUnreadable) {
+		t.Fatalf("RefuseForwardedOnExit = %v, %v; want nothing refused and ErrSupervisionUnreadable", refused, err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != garbage {
+		t.Errorf("record = %q, want it byte-identical", got)
+	}
+	if strings.Contains(err.Error(), path) {
+		t.Errorf("error %q names the record path", err)
+	}
+}
+
+func TestRequestForwarded_InvalidKeyWritesNothing(t *testing.T) {
+	newArmEnv(t)
+	for _, tc := range []struct{ repo, pr, launch string }{
+		{"not a repo", "42", forwardedLaunchID},
+		{"o/r", "042", forwardedLaunchID},
+		{"o/r", "42", ""},
+	} {
+		if arm, err := RequestForwarded(tc.repo, tc.pr, tc.launch); err == nil {
+			t.Errorf("RequestForwarded(%q, %q, %q) = %+v, want an error", tc.repo, tc.pr, tc.launch, arm)
+		}
+	}
+	if _, err := os.Stat(SupervisionRecordPathForTest("o/r", "42")); !os.IsNotExist(err) {
+		t.Errorf("a record exists after invalid requests (stat err %v)", err)
+	}
+}
+
+// awaitWith runs AwaitForwarded for arm under a context that ends after budget.
+func awaitWith(arm ForwardedArm, budget time.Duration, exited <-chan struct{}) (ForwardedWait, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	return AwaitForwarded(ctx, arm, exited)
+}
+
+// Constraint 3: during the wait, what the record shows decides the answer, and
+// only a live confirmed owner is confirmed. Everything else that is not a plain
+// wait is a refusal-class result, never confirmed, and the wait never writes.
+func TestAwaitForwarded_AnswersFromTheRecordAndNeverConfirmsAnAnomaly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutate     func(t *testing.T, arm ForwardedArm)
+		want       ForwardedWait
+		wantReason string
+	}{
+		{name: "still requested at the end of the budget", mutate: func(*testing.T, ForwardedArm) {}, want: ForwardedPending},
+		{name: "confirmed by a live owner", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedConfirmed},
+		{name: "pending with the child marked", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := forwardedStore(t).markPending(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedPending},
+		{name: "refused by the child", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := forwardedStore(t).refuse(a.Repo, a.PR, a.Generation, "the supervisor state could not be used"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedRefused, wantReason: "the supervisor state could not be used"},
+		{name: "stopped before confirming", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedStopped},
+		{name: "stopped after confirming", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedStopped},
+		{name: "a corrupted record", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := os.WriteFile(SupervisionRecordPathForTest(a.Repo, a.PR), []byte(`{"schema":1,`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedUnreadable},
+		{name: "a newer generation", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+			if next, err := RequestForwarded(a.Repo, a.PR, forwardedLaunchID); err != nil || next.Generation != a.Generation+1 {
+				t.Fatalf("second request = %+v, %v", next, err)
+			}
+		}, want: ForwardedMoved},
+		{name: "a removed record", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := os.Remove(SupervisionRecordPathForTest(a.Repo, a.PR)); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedMoved},
+		{name: "confirmed, then the owner is gone", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+			restore := SetSupervisionProbeForTest(func(int) (string, bool) { return "", false })
+			t.Cleanup(restore)
+		}, want: ForwardedOwnerNotLive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newArmEnv(t)
+			arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, arm)
+			before, readErr := os.ReadFile(SupervisionRecordPathForTest("o/r", "42"))
+
+			got, reason := awaitWith(arm, 150*time.Millisecond, nil)
+
+			if got != tc.want || reason != tc.wantReason {
+				t.Errorf("AwaitForwarded = %v, %q; want %v, %q", got, reason, tc.want, tc.wantReason)
+			}
+			if after, err := os.ReadFile(SupervisionRecordPathForTest("o/r", "42")); (err == nil) != (readErr == nil) || !bytes.Equal(before, after) {
+				t.Error("the wait wrote to the record")
+			}
+		})
+	}
+}
+
+// A confirmation that lands after the wait began is seen on the next poll, well
+// before the budget ends, and a child that exited (the reaper refused the record
+// before closing the channel) ends the wait with its stored reason.
+func TestAwaitForwarded_ReturnsAsSoonAsTheRecordSettles(t *testing.T) {
+	t.Run("a late confirmation", func(t *testing.T) {
+		newArmEnv(t)
+		arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			_ = ConfirmSupervisionForTest(arm.Repo, arm.PR, arm.Generation)
+		}()
+
+		start := time.Now()
+		got, _ := awaitWith(arm, 3*time.Second, nil)
+
+		if got != ForwardedConfirmed || time.Since(start) > time.Second {
+			t.Errorf("AwaitForwarded = %v after %v, want confirmed shortly after the confirmation", got, time.Since(start))
+		}
+	})
+
+	t.Run("a child that exited", func(t *testing.T) {
+		newArmEnv(t)
+		arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exited := make(chan struct{})
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := RefuseForwardedOnExit(arm, "not adopted", "child exited"); err != nil {
+				t.Errorf("RefuseForwardedOnExit: %v", err)
+			}
+			close(exited)
+		}()
+
+		start := time.Now()
+		got, reason := awaitWith(arm, 3*time.Second, exited)
+
+		if got != ForwardedRefused || reason != "not adopted" || time.Since(start) > time.Second {
+			t.Errorf("AwaitForwarded = %v, %q after %v, want the reaper's refusal shortly after the exit", got, reason, time.Since(start))
+		}
+	})
+}
+
+// Q&A 4: the reaper refuses only what it owns. It writes the not-adopted reason for
+// a record still requested by the daemon, the exited reason for a record whose
+// adopted requester is gone with no live child or whose pending child is gone, and
+// leaves every other state alone.
+func TestRefuseForwardedOnExit_RefusesOnlyWhatTheReaperOwns(t *testing.T) {
+	dead := deadProc(t)
+	adopt := func(t *testing.T, arm ForwardedArm, requester procID) {
+		t.Helper()
+		// The daemon's record is adopted by a child whose parent is the daemon.
+		if _, rec, err := forwardedStore(t).requestAdopting("o/r", "42", originOf(forwardedLaunchID, procID{}), requester, arm.requester); err != nil || rec.Generation != arm.Generation || rec.Requester != requester {
+			t.Fatalf("adoption = %+v, %v; want generation %d adopted by %+v", rec, err, arm.Generation, requester)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T, arm ForwardedArm)
+		want      bool
+		wantState string
+		wantWhy   string
+	}{
+		{name: "still requested by the daemon", setup: func(*testing.T, ForwardedArm) {}, want: true, wantState: supRefused, wantWhy: "not adopted"},
+		{name: "adopted, requester gone, no child", setup: func(t *testing.T, a ForwardedArm) { adopt(t, a, dead) }, want: true, wantState: supRefused, wantWhy: "child exited"},
+		{name: "adopted, requester gone, child gone", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, dead); err != nil {
+				t.Fatal(err)
+			}
+		}, want: true, wantState: supRefused, wantWhy: "child exited"},
+		{name: "adopted, requester gone, child live", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, forwardedParent()); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supRequested},
+		{name: "adopted, requester live", setup: func(t *testing.T, a ForwardedArm) { adopt(t, a, forwardedParent()) }, want: false, wantState: supRequested},
+		{name: "pending, child gone", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, dead); err != nil {
+				t.Fatal(err)
+			}
+			if err := forwardedStore(t).markPending(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: true, wantState: supRefused, wantWhy: "child exited"},
+		{name: "pending, child live", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, forwardedParent()); err != nil {
+				t.Fatal(err)
+			}
+			if err := forwardedStore(t).markPending(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supPending},
+		{name: "confirmed", setup: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supConfirmed},
+		{name: "already refused by the child", setup: func(t *testing.T, a ForwardedArm) {
+			if err := forwardedStore(t).refuse(a.Repo, a.PR, a.Generation, "child said no"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supRefused, wantWhy: "child said no"},
+		{name: "stopped", setup: func(t *testing.T, a ForwardedArm) {
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supStopped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newArmEnv(t)
+			arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, arm)
+
+			got, gotErr := RefuseForwardedOnExit(arm, "not adopted", "child exited")
+
+			if got != tc.want || gotErr != nil {
+				t.Errorf("RefuseForwardedOnExit = %v, %v; want %v and no error", got, gotErr, tc.want)
+			}
+			rec, exists, err := forwardedStore(t).read("o/r", "42")
+			if err != nil || !exists || rec.State != tc.wantState || rec.Generation != arm.Generation || rec.Reason != tc.wantWhy {
+				t.Errorf("record = %+v (exists %v, err %v), want %s at generation %d with reason %q", rec, exists, err, tc.wantState, arm.Generation, tc.wantWhy)
+			}
+		})
+	}
+}
+
+// A refusal of an older generation never touches a newer record.
+func TestRefuseForwarded_OnlyTheArmsOwnGeneration(t *testing.T) {
+	newArmEnv(t)
+	old, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StopSupervisionForTest(old.Repo, old.PR, old.Generation); err != nil {
+		t.Fatal(err)
+	}
+	newer, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil || newer.Generation != old.Generation+1 {
+		t.Fatalf("newer = %+v, %v", newer, err)
+	}
+
+	if err := RefuseForwarded(old, "the supervisor process could not be started"); err == nil {
+		t.Error("RefuseForwarded of a superseded generation succeeded, want an error")
+	}
+	if refused, err := RefuseForwardedOnExit(old, "not adopted", "child exited"); refused || err != nil {
+		t.Errorf("RefuseForwardedOnExit of another generation = %v, %v; want nothing refused and no error", refused, err)
+	}
+	if rec, _, _ := forwardedStore(t).read("o/r", "42"); rec.State != supRequested || rec.Generation != newer.Generation {
+		t.Errorf("record = %+v, want the newer requested record untouched", rec)
+	}
+	if err := RefuseForwarded(newer, "the supervisor process could not be started"); err != nil {
+		t.Errorf("RefuseForwarded of its own generation: %v", err)
 	}
 }

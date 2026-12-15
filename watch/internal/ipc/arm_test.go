@@ -602,3 +602,172 @@ func TestSendControl_EOFWithoutReplyClassifiesAsNoResponse(t *testing.T) {
 		})
 	}
 }
+
+// -- #1786: the structured arm outcome on the wire ---------------------------
+
+// rawArmReply writes line to a running receiver and returns the one reply line
+// as a generic JSON object, or nil when the receiver closed with no reply.
+func rawArmReply(t *testing.T, path, line string) map[string]any {
+	t.Helper()
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte(line + "\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	reply, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return nil
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(reply)), &got); err != nil {
+		t.Fatalf("reply %q is not one JSON object: %v", reply, err)
+	}
+	return got
+}
+
+// The receiver's own nacks, sent before any handler runs, carry the structured
+// outcome "refused" so a new client never has to guess. The paths that fail
+// before the "babysit-arm" kind is decoded (an oversize line, an undecodable
+// envelope) still write no reply: replying there would change the hook-event
+// path, and the client maps the silence to unknown.
+func TestEventReceiver_PreHandlerNacksCarryRefusedOutcome(t *testing.T) {
+	t.Run("a body that fails to unmarshal", func(t *testing.T) {
+		path := tempSocket(t)
+		recv, err := NewEventReceiver(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recv.Close() }()
+		recv.SetArmHandler(func(ArmRequest) ArmResponse {
+			t.Error("the handler must not run for a body that fails to unmarshal")
+			return ArmResponse{OK: true}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go recv.Accept(ctx)
+		time.Sleep(10 * time.Millisecond)
+
+		got := rawArmReply(t, path, `{"kind":"babysit-arm","pr":12345,"repo":"o/r","agent":"claude"}`)
+		if got["ok"] != false || got["outcome"] != ArmOutcomeRefused || got["reason"] == "" {
+			t.Errorf("reply = %v, want ok false, outcome %q and a reason", got, ArmOutcomeRefused)
+		}
+	})
+
+	t.Run("no handler installed", func(t *testing.T) {
+		path := tempSocket(t)
+		recv, err := NewEventReceiver(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recv.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go recv.Accept(ctx)
+		time.Sleep(10 * time.Millisecond)
+
+		resp, err := SendArmRequest(path, validArmRequest())
+		if err != nil {
+			t.Fatalf("SendArmRequest: %v", err)
+		}
+		if resp.OK || resp.Outcome != ArmOutcomeRefused || resp.Reason == "" {
+			t.Errorf("resp = %+v, want a nack with outcome %q and a reason", resp, ArmOutcomeRefused)
+		}
+	})
+
+	t.Run("an oversize line and an undecodable envelope get no reply", func(t *testing.T) {
+		path := tempSocket(t)
+		recv, err := NewEventReceiver(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recv.Close() }()
+		recv.SetArmHandler(func(ArmRequest) ArmResponse { return ArmResponse{OK: true} })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go recv.Accept(ctx)
+		time.Sleep(10 * time.Millisecond)
+
+		for name, line := range map[string]string{
+			"oversize":    `{"kind":"babysit-arm","repo":"` + strings.Repeat("X", 5000) + `"}`,
+			"undecodable": `not json at all`,
+		} {
+			if got := rawArmReply(t, path, line); got != nil {
+				t.Errorf("%s: reply = %v, want none before the kind is known", name, got)
+			}
+		}
+	})
+}
+
+// A handler's reply crosses the wire whole: outcome, generation and reason come
+// back exactly, through the real receiver and SendArmRequest.
+func TestArmResponse_StructuredOutcomeRoundTrips(t *testing.T) {
+	for _, want := range []ArmResponse{
+		{OK: true, Outcome: ArmOutcomeConfirmed, Generation: 4},
+		{OK: true, Outcome: ArmOutcomeDuplicate, Generation: 2},
+		{OK: false, Outcome: ArmOutcomePending, Generation: 7, Reason: "the supervisor has not confirmed ownership yet"},
+		{OK: false, Outcome: ArmOutcomeRefused, Generation: 9, Reason: "a daemon reason"},
+		{OK: false, Outcome: ArmOutcomeRefused, Reason: "no generation when no record was written"},
+	} {
+		t.Run(want.Outcome+want.Reason, func(t *testing.T) {
+			path := tempSocket(t)
+			recv, err := NewEventReceiver(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = recv.Close() }()
+			recv.SetArmHandler(func(ArmRequest) ArmResponse { return want })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go recv.Accept(ctx)
+			time.Sleep(10 * time.Millisecond)
+
+			got, err := SendArmRequest(path, validArmRequest())
+			if err != nil {
+				t.Fatalf("SendArmRequest: %v", err)
+			}
+			if got != want {
+				t.Errorf("reply = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Old daemons and old clients keep working: the two new keys are omitted when
+// empty, so a bare ack and a plain nack are byte-identical to what they were, and
+// a reply carrying the new keys still decodes for a client that knows only ok and
+// reason.
+func TestArmResponse_OldDaemonShapeIsUnchangedAndNewKeysAreAdditive(t *testing.T) {
+	for _, tc := range []struct {
+		resp ArmResponse
+		want string
+	}{
+		{ArmResponse{OK: true}, `{"ok":true}`},
+		{ArmResponse{OK: false, Reason: "x"}, `{"ok":false,"reason":"x"}`},
+		{ArmResponse{OK: true, Outcome: ArmOutcomeConfirmed, Generation: 3}, `{"ok":true,"outcome":"confirmed","generation":3}`},
+	} {
+		data, err := json.Marshal(tc.resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != tc.want {
+			t.Errorf("marshal(%+v) = %s, want %s", tc.resp, data, tc.want)
+		}
+	}
+
+	var bare ArmResponse
+	if err := json.Unmarshal([]byte(`{"ok":true}`), &bare); err != nil || bare.OK != true || bare.Outcome != "" || bare.Generation != 0 {
+		t.Errorf("a bare old-daemon ack decoded to %+v (err %v), want ok with no outcome and no generation", bare, err)
+	}
+
+	var old struct {
+		OK     bool   `json:"ok"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(`{"ok":false,"outcome":"pending","generation":5,"reason":"r"}`), &old); err != nil || old.OK || old.Reason != "r" {
+		t.Errorf("an old client decoded a new reply to %+v (err %v), want ok false and the reason", old, err)
+	}
+}

@@ -1017,10 +1017,19 @@ indeterminate, not successful.
 
 **Arming from a sandbox is forwarded, not local.** Inside a `cenci sandbox` container,
 sandboxed arming is forwarded to the host daemon, which spawns the supervisor host-side —
-`cenci babysit` never starts a supervisor inside the container itself. A rejected forward is
-**not armed**: implement's Phase 9 prints the reason and the host re-arm command instead of
-claiming the PR is being watched, and the loop stalls honestly on that PR — an unarmed PR
-never reaches an automerge tick — rather than silently pretending it is supervised.
+`cenci babysit` never starts a supervisor inside the container itself. Only `confirmed` waits for
+the supervisor to record itself as the PR's owner; the daemon waits at most about 4 seconds for
+that and answers `pending` at the end of the wait. `duplicate`, a `pending` for an arm already in
+flight and a refusal can come earlier (a refusal as soon as the spawned process is seen to have
+exited). `cenci babysit status <pr>` shows the record. A rejected forward, or a spawned supervisor that
+exits before confirming, is **not armed** (`refused`): implement's Phase 9 prints the reason and
+the host re-arm command instead of claiming the PR is being watched, and the loop stalls
+honestly on that PR — an unarmed PR never reaches an automerge tick — rather than silently
+pretending it is supervised. Two more results claim nothing either: `pending` (the supervisor
+had not confirmed in time, or an older daemon acknowledged without saying so) and `unknown` (no
+usable reply before the deadline). Both print `arm status unknown` and the same not-watched
+report, so the PR is not called watched on either. The wire contract and the timing
+are in [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
 
 ## Reading a decision
 

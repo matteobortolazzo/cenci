@@ -20,20 +20,25 @@ var armSocketPath = ipc.DefaultEventSocketPath
 // babysit-host-supervisor-contract test reads.
 const forwardedArmedFmt = "Babysitting PR #%d: request forwarded, the supervisor now runs on the host.\n"
 
+// sendArmRequest is a test seam over ipc.SendArmRequest, like armSocketPath.
+var sendArmRequest = ipc.SendArmRequest
+
 // armOnHost sends an arm request for o (with repo already resolved) to the
-// host daemon over the event socket and maps the transport outcome onto the
-// three user-visible contract outcomes (#1094 Decisions):
+// host daemon over the event socket and maps the reply onto the user-visible
+// outcomes (#1094, #1786):
 //
-//   - armed: nil error, a stdout message that the supervisor runs on the
-//     host.
+//   - confirmed: nil error and a stdout message that the supervisor now runs on
+//     the host. Only a confirmed outcome prints it.
+//   - duplicate: an error starting "supervisor already running for PR #".
 //   - not armed: a dial failure (ipc.ErrArmUndelivered, nothing was ever
-//     written) or a daemon nack -- a non-nil error; a nack's reason is
+//     written) or a daemon refusal -- a non-nil error; a refusal's reason is
 //     relayed verbatim, never re-derived or re-worded.
-//   - arm status unknown: every other transport failure (write failure,
-//     clean EOF with no response, read-deadline timeout, unparseable
-//     response) -- textually distinct from "not armed", with the host
-//     verification/re-arm command printed (re-arming is safe: Run's lock
-//     refuses a duplicate).
+//   - arm status unknown: a pending reply, a bare ack from a daemon that predates
+//     the outcome, every other transport failure (write failure, clean EOF with
+//     no response, read-deadline timeout, unparseable response) and any reply
+//     that contradicts itself -- textually distinct from "not armed", naming the
+//     `cenci babysit status` command that reads the record. It never says to
+//     re-arm: whether a supervisor exists is for the record to answer.
 func armOnHost(o Options, repo string) error {
 	res, err := forwardArm(o, repo)
 	if err == nil {
@@ -43,10 +48,13 @@ func armOnHost(o Options, repo string) error {
 }
 
 // forwardArm is armOnHost with its outcome as an ArmResult (#1739, where
-// "forwarded"): a daemon ack that reports no outcome is pending (the arm may still
-// confirm; the generation is the daemon's and not yet reported, so 0), a nack is
-// refused with the daemon's reason verbatim, a request that was never delivered is
-// refused, and no reply is unknown. The error is what armOnHost always returned.
+// "forwarded"). The reply is mapped with a closed set: confirmed and duplicate
+// need ok true; pending needs ok false; a nack (ok false) with outcome refused or
+// none is refused with the daemon's reason verbatim; a bare ack (ok true, no
+// outcome: an old daemon) is pending; a request that was never delivered is
+// refused; no usable reply is unknown; and any other combination is unknown, so
+// nothing the daemon says that is not exactly the contract is ever read as a
+// success. The generation is the reply's. The error is what armOnHost returns.
 func forwardArm(o Options, repo string) (ArmResult, error) {
 	res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereForwarded}
 	req := ipc.ArmRequest{
@@ -63,22 +71,49 @@ func forwardArm(o Options, repo string) (ArmResult, error) {
 		LaunchID: os.Getenv(sandbox.LaunchIDEnvName),
 	}
 
-	resp, err := ipc.SendArmRequest(armSocketPath(), req)
+	resp, err := sendArmRequest(armSocketPath(), req)
 	if err != nil {
 		if errors.Is(err, ipc.ErrArmUndelivered) {
 			res.Outcome, res.Reason = OutcomeRefused, "no cenci daemon reachable on the host event socket"
 			return res, fmt.Errorf("not armed: no cenci daemon reachable on the host event socket: %w", err)
 		}
+		// Every other failure, whatever its class, is unknown: the request may have
+		// been read and acted on.
 		res.Outcome, res.Reason = OutcomeUnknown, "no response from the host daemon before the deadline"
-		return res, fmt.Errorf("arm status unknown: no response from the host daemon before the deadline; verify or re-arm from a host tmux pane: cenci babysit %s --agent %s: %w", o.PR, o.Agent, err)
+		return res, fmt.Errorf("arm status unknown: %s; check with `cenci babysit status %s`: %w", res.Reason, o.PR, err)
 	}
-	if !resp.OK {
-		res.Outcome, res.Reason = OutcomeRefused, resp.Reason
-		return res, fmt.Errorf("not armed: %s", resp.Reason)
+	if resp.Generation > 0 {
+		res.Generation = resp.Generation
 	}
 
-	res.Outcome, res.Reason = OutcomePending, "the host daemon accepted the request without reporting a supervisor; check with `cenci babysit status "+o.PR+"` from a host tmux pane"
-	return res, nil
+	switch {
+	case resp.OK && resp.Outcome == OutcomeConfirmed:
+		res.Outcome = OutcomeConfirmed
+		return res, nil
+	case resp.OK && resp.Outcome == OutcomeDuplicate:
+		res.Outcome = OutcomeDuplicate
+		return res, fmt.Errorf("supervisor already running for PR #%s on the host", o.PR)
+	case !resp.OK && (resp.Outcome == "" || resp.Outcome == OutcomeRefused):
+		reason := resp.Reason
+		if reason == "" {
+			reason = "the host daemon refused the request without a reason"
+		}
+		res.Outcome, res.Reason = OutcomeRefused, reason
+		return res, fmt.Errorf("not armed: %s", reason)
+	case !resp.OK && resp.Outcome == OutcomePending:
+		reason := resp.Reason
+		if reason == "" {
+			reason = "the supervisor has not confirmed ownership yet"
+		}
+		return unsettledArm(res, o.PR, OutcomePending, reason)
+	case resp.OK && resp.Outcome == "":
+		return unsettledArm(res, o.PR, OutcomePending, "the host daemon accepted the request without reporting a supervisor")
+	}
+	// A reply that contradicts the contract (ok with a refusal or a pending
+	// outcome, a nack that says confirmed, an outcome nobody defined) claims
+	// nothing, and carries no generation either.
+	res.Generation = 0
+	return unsettledArm(res, o.PR, OutcomeUnknown, "the host daemon's reply was not understood")
 }
 
 // stopOnHost forwards a stop for (repo, pr) to the host daemon and maps the

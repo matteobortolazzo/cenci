@@ -565,20 +565,24 @@ func defaultStartSupervisor(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
 
-// The five outcomes of one host arm (#1739) and where it ran.
+// The five outcomes of one arm (#1739) and where it ran. Four of them are what the
+// daemon says on the wire, so they alias the ipc constants (#1786); unknown is the
+// client's own conclusion when no usable reply arrived and is never on the wire.
 const (
-	OutcomeConfirmed = "confirmed"
-	OutcomeDuplicate = "duplicate"
-	OutcomePending   = "pending"
+	OutcomeConfirmed = ipc.ArmOutcomeConfirmed
+	OutcomeDuplicate = ipc.ArmOutcomeDuplicate
+	OutcomePending   = ipc.ArmOutcomePending
 	OutcomeUnknown   = "unknown"
-	OutcomeRefused   = "refused"
+	OutcomeRefused   = ipc.ArmOutcomeRefused
 
 	WhereHost      = "host"
 	WhereForwarded = "forwarded"
 )
 
 // ArmResult is what Arm reports (#1739). Generation is the supervision record's
-// launch generation (0 when none was written, as for a forwarded arm); Reason is
+// launch generation: the host's own for a host arm, the daemon's reported one for a
+// forwarded arm (0 when it reported none: an old daemon, a refusal before any record
+// was written, or no reply at all); Reason is
 // empty for confirmed and duplicate. The unexported fields feed the human line.
 type ArmResult struct {
 	Outcome    string `json:"outcome"`
@@ -628,9 +632,15 @@ const (
 	waitUnknown
 )
 
-// supervisionConfirmWait bounds the parent's wait for the child's confirmation; it
-// leaves headroom under the daemon's 4s armSpawnBudget (#1786). supervisionPoll is
-// the lock-free poll period.
+// supervisionConfirmWait bounds the parent's wait for the child's confirmation. For
+// an arm forwarded from a sandbox the parent is the daemon's arming child (#1786),
+// and the daemon answers from the same record inside its own 4s armSpawnBudget, the
+// reply deadline being 5s. The two waits are not ordered: this one starts only after
+// the child's gh repo view, stale-lock check, gh pr view, state save and exec, while
+// the daemon's budget started at the spawn. The daemon may therefore answer pending
+// before this wait marks the record pending, and a confirmation after either one is
+// still taken for the same generation.
+// supervisionPoll is the lock-free poll period (also AwaitForwarded's).
 var (
 	supervisionConfirmWait = 3 * time.Second
 	supervisionPoll        = 25 * time.Millisecond
@@ -707,15 +717,19 @@ func prNumber(pr string) int {
 	return n
 }
 
-// announce prints the human line for an arm that succeeded: the forwarded request
-// or the confirmed supervisor.
+// announce prints the human line for an arm that is known to watch the PR: only a
+// confirmed outcome prints one, the supervisor's own for a host arm and the
+// forwarded line for a request the daemon confirmed. Pending, unknown, refused and
+// duplicate print nothing here; their text is the error the arm returned.
 func announce(res ArmResult) {
-	switch {
-	case res.Where == WhereForwarded:
-		fmt.Printf(forwardedArmedFmt, res.PR)
-	case res.Outcome == OutcomeConfirmed:
-		fmt.Printf("Babysitting PR #%d in the background (pid %d). Supervisor log: %s\n", res.PR, res.ownerPID, res.logPath)
+	if res.Outcome != OutcomeConfirmed {
+		return
 	}
+	if res.Where == WhereForwarded {
+		fmt.Printf(forwardedArmedFmt, res.PR)
+		return
+	}
+	fmt.Printf("Babysitting PR #%d in the background (pid %d). Supervisor log: %s\n", res.PR, res.ownerPID, res.logPath)
 }
 
 // armedOrErr is the re-arm verdict reset and resolve share: confirmed prints the
@@ -823,6 +837,13 @@ func recordStopped(dir, repo, pr string) {
 
 // selfProc is this process's identity (pid and start time) for the record.
 func selfProc() procID { return procOf(os.Getpid()) }
+
+// supervisionParent is this process's parent (pid and start time), the only
+// process whose requested record request may adopt (#1786): the daemon, for an
+// arming child it spawned. It is read from the process table, never from the
+// environment, so nothing a caller exports lets a `cenci babysit` skip the request
+// or take over a record. A test seam, like startSupervisor.
+var supervisionParent = func() procID { return procOf(os.Getppid()) }
 
 // procOf is pid's identity through the supervision probe; a start time that cannot
 // be read stays empty, which the liveness rule then judges by pid alone.
@@ -976,7 +997,9 @@ func run(o Options) (ArmResult, error) {
 		sup := openSupervision(dir)
 		res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost}
 		self := selfProc()
-		verdict, rec, err := sup.request(repo, o.PR, originOf(os.Getenv(sandbox.LaunchIDEnvName), self), self)
+		// The record the daemon wrote for a forwarded arm is adopted here when the
+		// daemon is this process's parent (#1786); a shell-run arm cannot adopt.
+		verdict, rec, err := sup.requestAdopting(repo, o.PR, originOf(os.Getenv(sandbox.LaunchIDEnvName), self), self, supervisionParent())
 		if err != nil {
 			return refusedArm(res, err.Error())
 		}
