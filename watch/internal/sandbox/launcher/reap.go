@@ -83,6 +83,9 @@ func reapOrphans(ctx context.Context, runtimes []string, onlyContainer string, s
 	}
 
 	reapedCount := 0
+	// herdrUnknown records a Herdr launch row Core could not settle (#1884):
+	// like a failed socket's rows it is unknown, not absent.
+	herdrUnknown := false
 	for _, rt := range runtimes {
 		containers := []string{onlyContainer}
 		if onlyContainer == "" {
@@ -160,6 +163,11 @@ func reapOrphans(ctx context.Context, runtimes []string, onlyContainer string, s
 				_, _ = fmt.Fprintf(stdout, "Note: %d process(es) in container %s carried a malformed CENCI_LAUNCH_ID; failing open and treating as live so no in-flight agent work is ever killed.\n", scanned.MalformedLaunchIDCount, container)
 			}
 
+			if scanned.HerdrUnresolvedCount > 0 {
+				herdrUnknown = true
+				_, _ = fmt.Fprintf(stdout, "Note: %d Herdr launch process(es) in container %s could not be checked against Herdr Core; failing open and treating as live so no in-flight agent work is ever killed.\n", scanned.HerdrUnresolvedCount, container)
+			}
+
 			if scanned.UnreadableCount > 0 {
 				_, _ = fmt.Fprintf(stdout, "Note: %d process environ(s) in container %s were unreadable during the -u dev scan; if this persists it may mean the scan user's UID no longer matches the agent process UID, so orphans could go undetected.\n", scanned.UnreadableCount, container)
 			}
@@ -179,10 +187,10 @@ func reapOrphans(ctx context.Context, runtimes []string, onlyContainer string, s
 
 	// A failed socket's rows are unknown, not absent: with nothing reaped, the
 	// no-op summary would claim a clean sweep, so it is only for a sweep where
-	// no socket failed.
+	// no socket failed and Core settled every Herdr launch row.
 	if reapedCount > 0 {
 		_, _ = fmt.Fprintf(stdout, "Reaped %d orphaned process(es).\n", reapedCount)
-	} else if len(socketErrs) == 0 {
+	} else if len(socketErrs) == 0 && !herdrUnknown {
 		_, _ = fmt.Fprintln(stdout, "No orphaned processes found.")
 	}
 	return errors.Join(socketErrs...)

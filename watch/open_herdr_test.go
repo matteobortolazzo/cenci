@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,6 +43,9 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 	hash := sha256.Sum256([]byte("/private/core.sock"))
 	scope := hex.EncodeToString(hash[:16])
 	ids := map[string]bool{}
+	// #1884: each launch starts a detached watchdog that kills it once the
+	// launcher (by then the runtime client) is gone; let both finish first.
+	awaitLaunchWatchdogs(t)
 	for _, line := range callLogLines(t, log) {
 		if !strings.HasPrefix(line, "exec -it ") {
 			if strings.Contains(line, "CENCI_HERDR_") {
@@ -67,9 +71,30 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 		if !strings.Contains(line, " -e CENCI_HERDR_TERMINAL=t7 ") || !strings.Contains(line, " -e CENCI_HERDR_SCOPE="+scope+" ") {
 			t.Errorf("missing scoped display hint: %s", line)
 		}
+		// The terminal label was written, so the attach carries the marker the
+		// orphan reaper judges Herdr launches by.
+		if !strings.Contains(line, " -e CENCI_SANDBOX_HERDR_SCOPE="+scope+" ") {
+			t.Errorf("missing Herdr reap marker: %s", line)
+		}
 	}
 	if len(ids) != 2 {
 		t.Errorf("got %d distinct launch IDs for two attaches", len(ids))
+	}
+	// Each launch labelled its own terminal with its own ID before attaching,
+	// and its watchdog probed exactly that launch in the container once the
+	// client had exited.
+	labels := callLogLines(t, fakeHerdrCoreLogPath(dir))
+	calls := callLogLines(t, log)
+	for id := range ids {
+		if !slices.Contains(labels, "label t7 cenci.launch="+id) {
+			t.Errorf("terminal t7 was not labelled with launch %s: %q", id, labels)
+		}
+		if !slices.ContainsFunc(calls, func(l string) bool { return strings.HasSuffix(l, " _ "+id) }) {
+			t.Errorf("no watchdog kill probe for launch %s after the client exited", id)
+		}
+	}
+	if len(labels) != 2 {
+		t.Errorf("herdr-core calls = %q, want one label per launch", labels)
 	}
 	if calls := callLogLines(t, fakeTmuxLogPath(dir)); len(calls) != 0 {
 		t.Errorf("tmux calls from Herdr: %v", calls)

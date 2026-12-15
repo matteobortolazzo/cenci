@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -47,6 +48,9 @@ func runSandboxGroup(args []string) {
 		runSandboxLs(rest)
 	case "stop":
 		runSandboxStop(rest)
+	case "watch-launch":
+		// Hidden (#1884): the detached watchdog a Herdr launch starts for itself.
+		runSandboxWatchLaunch(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "cenci sandbox: unknown subcommand %q\n", verb)
 		os.Exit(2)
@@ -459,6 +463,34 @@ func runSandboxReapOrphans(args []string) {
 	rejectExtraArgs("reap-orphans", fs)
 
 	if err := launcher.ReapOrphans(os.Stdout, os.Stderr); err != nil {
+		os.Exit(1)
+	}
+}
+
+// runSandboxWatchLaunch implements the hidden `cenci sandbox watch-launch
+// --runtime R --container C --launch-id ID --pid N [--start S]` (#1884). The
+// launcher starts it detached (setsid, no terminal) right before a Herdr
+// attach; it waits until pid N (the launcher, by then the runtime client) is
+// gone and then kills that launch in the container (launcher.WatchLaunch).
+// It is not listed in the usage text: nothing but the launcher calls it.
+// Invalid arguments exit 2 before any runtime call; a failed kill exits 1.
+func runSandboxWatchLaunch(args []string) {
+	fs := flag.NewFlagSet("sandbox watch-launch", flag.ContinueOnError)
+	var w launcher.LaunchWatch
+	fs.StringVar(&w.Runtime, "runtime", "", "container runtime of the launch (docker or podman)")
+	fs.StringVar(&w.Container, "container", "", "sandbox container of the launch")
+	fs.StringVar(&w.LaunchID, "launch-id", "", "the launch's CENCI_LAUNCH_ID")
+	fs.IntVar(&w.PID, "pid", 0, "the process whose exit ends the launch")
+	fs.StringVar(&w.Start, "start", "", "that process's start time")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	rejectExtraArgs("watch-launch", fs)
+	if err := launcher.WatchLaunch(context.Background(), w, launcher.WatchOptions{}, os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "cenci sandbox watch-launch: %v\n", err)
+		if launcher.IsWatchUsageError(err) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }

@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -32,10 +33,18 @@ func TestMain(m *testing.M) {
 	}
 	// Running go test from a Herdr terminal must not change the default
 	// attach argv in unrelated launcher cases. Herdr cases set their own ID.
-	if err := os.Unsetenv("HC_TERMINAL_ID"); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	// No test may reach a real Herdr Core or spawn a real watchdog (#1884):
+	// from a Core terminal a launch would otherwise label the developer's own
+	// terminal and start this test binary as a detached `sandbox
+	// watch-launch`. Herdr cases install recorders (inHerdrTerminal).
+	for _, k := range []string{"HC_TERMINAL_ID", "HC_TERMINAL_SOCKET", "HC_SOCKET"} {
+		if err := os.Unsetenv(k); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	}
+	labelHerdrLaunch = func(_, _, _ string) error { return errors.New("test: launcher tests never reach Herdr Core") }
+	startLaunchWatch = func(LaunchWatch) error { return errors.New("test: launcher tests never start a watchdog") }
 	dir, err := os.MkdirTemp("", "cenci-launcher-xdg-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "launcher tests: creating the pinned XDG_CONFIG_HOME: %v\n", err)

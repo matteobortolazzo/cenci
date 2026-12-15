@@ -1097,10 +1097,13 @@ func inTmux(t *testing.T) {
 }
 
 // inHerdrTerminal makes the process a direct Herdr Core terminal: a terminal id
-// and no tmux pane identity at all.
+// and no tmux pane identity at all. The terminal label write and the watchdog
+// start are recorded and succeed (#1884), so no test reaches a real Core.
 func inHerdrTerminal(t *testing.T) {
 	t.Helper()
+	installHerdrRecorder(t)
 	t.Setenv("HC_TERMINAL_ID", "t1")
+	t.Setenv("HC_TERMINAL_SOCKET", testCoreSocket)
 	t.Setenv("TMUX", "")
 	t.Setenv("TMUX_PANE", "")
 	t.Setenv(runLaunchIDEnvName, "")

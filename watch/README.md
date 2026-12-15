@@ -389,6 +389,20 @@ Closing the mobile viewer leaves the agent running. To reconnect from the
 host, run `herdr-core attach t3` with the address you received.
 [Herdr Core commands](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md)
 
+**Closing the terminal stops its sandboxed agent.** Closing the tab, running
+`herdr-core kill t3`, or the agent exiting ends the terminal's program, the
+`docker exec`/`podman exec` client. Docker does not pass that hangup to the
+process inside the container. Before attaching, the launcher therefore starts
+a small detached watchdog (`cenci sandbox watch-launch`, not meant to be run by
+hand). When the client is gone, the watchdog stops that launch's processes in
+the container: `SIGTERM`, then `SIGKILL` after `CENCI_SANDBOX_REAP_GRACE_SECS`
+(default 5s). It matches them by their `CENCI_LAUNCH_ID`, so other agents in
+the same container keep running. Background processes the agent left behind
+when it exited normally are stopped the same way. Closing a viewer, on the
+phone or the desktop, does not end the program, so nothing is stopped. If the
+watchdog could not run, the orphan reaper stops the launch later (see
+**Sandbox orphan reap** below).
+
 In an existing Herdr Core shell, `cn` opens sandboxed Claude in the current
 terminal. Enter `/cenci:refine 42` there. For Codex, start
 `cenci open --agent codex` and enter `/plan $cenci:refine 42`. After approving
@@ -4853,7 +4867,7 @@ cenci sandbox update-plugins --all
                                 # force-refresh plugins in every running sandbox container on the host;
                                 # usage error if combined with an explicit --agent or --name
 cenci sandbox reseed-creds      # alias for: cenci open --reseed-creds
-cenci sandbox reap-orphans      # kill container-side agent processes whose tmux pane is gone
+cenci sandbox reap-orphans      # kill container-side agent processes whose tmux pane or Herdr terminal is gone
 
 # List / stop sandbox containers
 cenci sandbox ls                # NAME/STATUS/IMAGE/RUNTIME table across every installed runtime
@@ -6584,7 +6598,7 @@ The daemon has two sweep mechanisms:
 
 **Paneless TTL sweep**: Sessions without a tmux pane (plain terminals, cenci-sandbox without a pane) are tracked by session id only. They are removed on `SessionEnd`; if no `SessionEnd` fires (e.g. a crash, a Codex client that predates native `SessionEnd`, or an abrupt exit), the daemon expires them after the idle TTL (default `2h`, configurable with `-session-ttl`).
 
-**Sandbox orphan reap**: When the pane-based sweep detects one or more tmux-backed sessions whose pane no longer exists, the daemon triggers a single `cenci sandbox reap-orphans` pass (coalesced — not one per stale window, self-exec'd via the daemon's own binary) to kill any orphaned container-side agent processes for those sessions. The daemon also runs one reap pass at startup, covering panes that closed while it was down or restarting, and one on a periodic backstop tick (default `5m`, configurable with `-reap-interval`, `0` to disable). The backstop exists because the pane-gone trigger only fires while the daemon still holds a pane binding at the moment the pane dies: every path that drops that binding earlier — a `SessionEnd` teardown, a `clear`/`resume` handoff whose successor never reports, tracking that never succeeded — leaves that pane's death unobservable, stranding a live container process until the next daemon restart. A `SessionEnd` teardown of a pane-bound session triggers a pass for the same reason, covering the process left behind when cenci's own pending-close kill destroys the window. The reap is fire-and-forget, non-blocking for the event loop, and self-no-ops when there's nothing to reap. A tmux sandbox attach records its unique `CENCI_LAUNCH_ID` on the pane and in the agent process. The reaper keeps that process while a live pane on the same socket carries its ID. This also handles a pane number reused after a tmux restart. Older tmux launches and failed pane tags use the `(CENCI_TMUX_SOCKET, TMUX_PANE)` pair. A direct Herdr Core attach also receives a unique launch ID for the dispatcher's process probe. The tmux orphan reaper skips it because its pane is empty. A tmux error, stall, or malformed `list-panes` output on one socket fails open for that socket only: its processes are never signaled and an `Error:` line is printed, but the pass keeps reaping dead processes on the other sockets, containers and runtimes and exits non-zero at the end.
+**Sandbox orphan reap**: When the pane-based sweep detects one or more tmux-backed sessions whose pane no longer exists, the daemon triggers a single `cenci sandbox reap-orphans` pass (coalesced — not one per stale window, self-exec'd via the daemon's own binary) to kill any orphaned container-side agent processes for those sessions. The daemon also runs one reap pass at startup, covering panes that closed while it was down or restarting, and one on a periodic backstop tick (default `5m`, configurable with `-reap-interval`, `0` to disable). The backstop exists because the pane-gone trigger only fires while the daemon still holds a pane binding at the moment the pane dies: every path that drops that binding earlier — a `SessionEnd` teardown, a `clear`/`resume` handoff whose successor never reports, tracking that never succeeded — leaves that pane's death unobservable, stranding a live container process until the next daemon restart. A `SessionEnd` teardown of a pane-bound session triggers a pass for the same reason, covering the process left behind when cenci's own pending-close kill destroys the window. The reap is fire-and-forget, non-blocking for the event loop, and self-no-ops when there's nothing to reap. A tmux sandbox attach records its unique `CENCI_LAUNCH_ID` on the pane and in the agent process. The reaper keeps that process while a live pane on the same socket carries its ID. This also handles a pane number reused after a tmux restart. Older tmux launches and failed pane tags use the `(CENCI_TMUX_SOCKET, TMUX_PANE)` pair. A direct Herdr Core attach also receives a unique launch ID, used by the dispatcher's process probe and by the Herdr rule here. A Herdr attach records its launch ID as the `cenci.launch` label of its own Core terminal, and only when that write succeeds does the agent also carry `CENCI_SANDBOX_HERDR_SCOPE`, the scope of that Core's endpoint. The reaper keeps such a process while `herdr-core ls --json --label cenci.launch=<id>` on the same Core lists a live terminal, and reaps it once none does. It never judges a paneless process without the marker (a failed label write, an older launcher), one whose marker names another Core than the one the reaper reaches (`$HC_SOCKET`, `$HC_SESSION` or the default session), or any when Core cannot answer: those are kept, with one `Note:` per container, and the pass does not report a clean sweep. A label is writable by the terminal's own program, so it can only keep a launch alive, never get one reaped. The detached watchdog described under "Refine and implement from Herdr Mobile" normally stops a closed terminal's agent within seconds; this rule covers a watchdog that could not start or was killed. A tmux error, stall, or malformed `list-panes` output on one socket fails open for that socket only: its processes are never signaled and an `Error:` line is printed, but the pass keeps reaping dead processes on the other sockets, containers and runtimes and exits non-zero at the end.
 
 Before attaching Codex to an existing sandbox, `cenci open` also completes a
 bounded orphan sweep of that container, so an immediate resume does not race the
