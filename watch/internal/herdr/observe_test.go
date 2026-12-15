@@ -491,7 +491,7 @@ func TestObserveLimitedMachineAndTerminalDecoding(t *testing.T) {
 	for _, limit := range []int{1024, maxTerminals} {
 		raw := []byte("[" + strings.Repeat("{},", limit) + "{}]")
 		seen := 0
-		ok := decodeList(raw, limit, func(row Terminal) bool {
+		ok := decodeList(raw, limit, func(row ObservedTerminal) bool {
 			seen++
 			return true
 		})
