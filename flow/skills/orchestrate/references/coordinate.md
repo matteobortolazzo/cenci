@@ -122,15 +122,71 @@ Use the host handoff for unsupported credentials.
   Review and publish stops need attended recovery. Never manufacture
   an approval, marker-free GitHub reply, reviewer identity or hold release.
 
+## L stories
+
+Make routine sizing decisions on the user's behalf. The user's limits and the
+owning workflow's gates take precedence. Require the worker to apply this rule
+before implementation even if no question appears. If it cannot honor that
+constraint, hand off before launch.
+
+Check each story that would ship a PR, including proposed children. Ignore
+the aggregate size of a tracking parent for this decision.
+Reconcile the worker's `Sizing Evidence` and any `Sizing Delta` against
+[ticket sizing](../../../docs/ticket-sizing.md). Use the supported upper
+estimates, generated ceiling, shape and lane budgets. After the workflow's
+correction pass, unresolved evidence stops the decision.
+
+An L is **mechanical** when its size comes from one repeatable change with
+predictable risk and a clear check, such as updating every caller of a settled
+API rename. Having to design a compatibility strategy makes it non-mechanical.
+Check the work itself. A label or file count alone cannot establish this.
+
+| Supported estimate | Split child | Standalone story |
+|---|---|---|
+| Mechanical L | Keep one PR | Keep one PR |
+| Non-mechanical L | Re-partition the parent | Split this story |
+| Beyond L | Re-partition the parent | Split this story |
+
+**Keep one PR.** Choose the offered `Proceed` yourself only when the workflow
+permits a delegated answer. An ordinary L still needs a reason the changes
+cannot ship as stacked M PRs. Follow the workflow's sizing recovery if one PR
+is barred. Never accept an M-to-L correction for the user. Leave verification
+of prior acceptance to the workflow and surface any required human decision
+with your recommendation. Every L PR requires several exclusive lanes of at
+most M each, full founder review and no automerge.
+
+**Split.** Stop before implementation. Never proceed beyond L, even for
+repetitive work. In a pending proposal, have the worker revise the current
+partition before creation. For an existing child, verify the parent-child link
+on GitHub and target the parent. Never choose `Split this child anyway`.
+For a standalone story, target that issue itself. If the link is uncertain
+or no valid partition fits, stop and report the constraint with the evidence.
+
+**Recover an existing issue.** Recommend the offered `Refine now` or
+`Refine parent now` for that target. Both require the user's own choice in
+the interactive session. If the child prompt offers only `Decline` to return
+to the parent, give that answer where delegated and follow up on the parent.
+`Decline` makes no changes. Once authorized, run `refine` on the verified
+target with the sizing recovery packet and settled answers. Continue any
+in-progress handoff without starting a second one. Reconcile existing siblings,
+dependencies and coverage before writes. Verify the saved partition before
+reporting success. Never implement the parent or pick up a sibling.
+
+If authority is missing or there's an unattended sizing stop, give the human
+the exact next action and packet. Never answer an `Input Needed` issue for
+them or restart implementation from the packet.
+
 ## Advance and verify
 
 Enter at the first unfinished step. After each worker reports success, check
 the persisted result and the stopping point before giving the next instruction.
 
 1. **Refine.** Run `refine`. Answer scope and evidence questions. Check the
-   proposed criteria, dependencies and size against the request. Respect
-   confirmation and split gates. Verify the saved issue and `Refined` label.
-2. **Plan and implement.** Use `implement`. Match each criterion to concrete
+   proposed criteria, dependencies and size against the request. Apply
+   **L stories** and respect confirmation and split gates. Verify the saved
+   issue and `Refined` label.
+2. **Plan and implement.** Use `implement`. Recheck **L stories** against
+   the plan before implementation. Match each criterion to concrete
    tests, challenge missing risks and send corrections back. Follow the client's
    approval and resume rules. A held or changed plan needs its own review.
    Verify the worktree, branch, failing test, passing gate, required reviews
