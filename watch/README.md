@@ -5251,7 +5251,7 @@ cenci sandbox update-agent --all
 cenci sandbox update-plugins [--agent claude|codex] [--name <n>]
                                 # force-refresh the plugins inside the container/volume (ttl 0)
 cenci sandbox update-plugins --all
-                                # force-refresh plugins in every running sandbox container on the host;
+                                # refresh running sandboxes, deferring those with active Codex hooks
                                 # usage error if combined with an explicit --agent or --name
 cenci sandbox reseed-creds      # alias for: cenci open --reseed-creds
 cenci sandbox reap-orphans      # kill container-side agent processes whose tmux pane or Herdr terminal is gone
@@ -6027,11 +6027,22 @@ installed, the newer active version supplies the shared binary. If provisioning
 fails, the installer preserves an available older binary but exits nonzero with
 an incomplete-update message. See [update recovery](../docs/getting-started.md#troubleshooting-cenci-update-reports-success-but-the-version-never-changes).
 
+Before updating existing Codex plugins, close Codex and any shared app-server.
+The installer checks for running Codex processes before marketplace changes
+and again before replacing Flow or Watch. Keep Codex closed until the update
+finishes so that a session cannot lose its trusted hook paths. See the
+[update and trust instructions](../docs/getting-started.md#update).
+
 `cenci update` also best-effort refreshes plugins in every currently running
 sandbox container (`cenci sandbox update-plugins --all`, after the image
 build/daemon-restart steps), so an already-running sandbox doesn't stay on a
 stale plugin cache until you manually run `cenci sandbox update-plugins`. A
-per-container refresh failure only warns — it never fails the update.
+per-container refresh failure warns and leaves the rest of the update running.
+If a container cannot confirm that Codex is idle, the refresh skips it.
+Close Codex there and rerun `cenci sandbox update-plugins --all`.
+The installer passes `--require-idle-codex` to prevent older binaries
+from refreshing hooks without this check. Direct invocations always
+enforce the same check. It cannot be disabled.
 
 After refreshing plugins, `cenci update` runs
 `cenci sandbox update-agent --all --no-build` to refresh existing agent CLI

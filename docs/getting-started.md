@@ -356,6 +356,10 @@ an explicit owner decision. Shared Claude/Codex work follows the
 
 ## Update
 
+If you use Codex, finish your sessions and close Codex, including any shared
+app-server, before updating. Run the command from a separate terminal. Keep
+Codex closed until it finishes.
+
 ```bash
 cenci update
 ```
@@ -365,6 +369,25 @@ missing components and updates existing ones for each detected client. A termina
 shows the result for each plugin and client. The updater refreshes launchers,
 restarts the daemon and refreshes existing cenci desktop widgets. It skips new
 widgets, login-service setup and the system-wide link.
+
+Codex sessions remember the exact versioned paths to trusted hooks. Replacing
+an installed plugin can remove those paths even when the version is unchanged.
+Before refreshing an existing Flow or Watch plugin, the installer checks for
+Codex processes owned by your user. If it sees one or cannot check, it stops.
+The first check precedes marketplace changes. A second check before each
+replacement can stop an update partway through if you reopened Codex.
+Close Codex, check that `ps` works, then rerun the update. The installer
+never redirects an old hook path or accepts new hook trust for you.
+Review pending changes in `/hooks` after reopening Codex.
+
+On Linux, a Codex process in a container can appear in the host process list
+under your user ID and stop the host update too. Close those sessions first.
+For containers with separate process lists, the installer also checks inside
+each running sandbox. If a sandbox cannot confirm that Codex is idle, its
+refresh warns and the rest of the update continues. Close Codex there and
+rerun `cenci sandbox update-plugins --all`. If the selected Watch binary
+predates this check, the installer defers the sandbox refresh until you
+update Watch.
 
 By default a terminal update checks image freshness after refreshing the plugins.
 If the image may be stale, run `cenci sandbox build` when convenient. Use

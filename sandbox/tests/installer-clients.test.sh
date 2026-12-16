@@ -13,6 +13,30 @@ make_common_tools() {
     for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep pkill pgrep nohup chmod sed head tail cut tr rm mktemp jq mv sort cp cmp sha256sum; do
         ln -s "$(command -v "${tool}")" "${bin}/${tool}"
     done
+    # Keep the caller's real Codex sessions out of every installer fixture.
+    cat >"${bin}/ps" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in *args*|*command*|*env*) exit 2 ;; esac
+case "${TEST_CODEX_PS:-idle}" in
+    failed) exit 1 ;;
+    empty) exit 0 ;;
+    malformed) printf '42 invalid S bash\n'; exit 0 ;;
+    partial) printf '42 %s S bash\n' "$EUID"; exit 0 ;;
+esac
+printf '%s %s S bash\n' "$PPID" "$EUID"
+case "${TEST_CODEX_PS:-idle}" in
+    running) printf '101 %s S codex\n' "$EUID" ;;
+    desktop) printf '102 %s R /Applications/Codex App.app/Contents/MacOS/Codex\n' "$EUID" ;;
+    truncated) printf '103 %s S codex-x86_64-un\n' "$EUID" ;;
+    late) if grep -q '^codex plugin marketplace add ' "$CALLS_FILE"; then printf '104 %s S codex\n' "$EUID"; fi ;;
+    later) if grep -q '^codex plugin add cenci@' "$CALLS_FILE"; then printf '105 %s S codex\n' "$EUID"; fi ;;
+    idle)
+        printf '106 %s S codex\n' "$((EUID + 1))"
+        printf '107 %s S codex-helper\n108 %s Z codex\n' "$EUID" "$EUID"
+        ;;
+esac
+EOF
+    chmod +x "${bin}/ps"
     # docker mock: `image inspect` fails (no cenci-sandbox:latest yet, the
     # existing convention). `info --format '{{json .Runtimes}}'` answers with
     # DOCKER_INFO_RUNTIMES when set (tests use this to script sysbox-runc
@@ -440,6 +464,10 @@ case "$*" in
     ;;
   "plugin add "*)
     p=${3%%@*}
+    # Simulate the real CLI replacing the cached version, including a
+    # pinned hook that a running session still needs at its original path.
+    old="${CODEX_HOME:-$HOME/.codex}/plugins/cache/cenci/$p/0.9.0"
+    if [ -f "$old/codex/trusted.sh" ]; then mv "$old" "$old.replaced" || exit 1; fi
     [ -f "${CODEX_MARKETPLACE_FILE}" ] && cp "${CODEX_MARKETPLACE_FILE}" "${CODEX_INSTALLED_FILE}-${p}" || touch "${CODEX_INSTALLED_FILE}-${p}"
     exit 0
     ;;
@@ -749,6 +777,7 @@ run_case() {
         CLAUDE_INSTALLED_FILE="${case_dir}/claude-installed" \
         CODEX_MARKETPLACE_FILE="${case_dir}/codex-marketplace" \
         CODEX_INSTALLED_FILE="${case_dir}/codex-installed" \
+        CODEX_HOME="${TEST_CODEX_HOME:-${home}/.codex}" TEST_CODEX_PS="${TEST_CODEX_PS:-idle}" \
         CLAUDE_SKIP_INSTALL_PLUGIN="${TEST_SKIP_CLAUDE_PLUGIN:-}" \
         bash "${ROOT}/install.sh" --yes "${build_flag}" ${extra[@]+"${extra[@]}"} >"${output}" 2>&1
     CASE_EXIT=$?
@@ -2032,6 +2061,93 @@ invoke_doctor dual
 assert_contains "${DOCTOR_OUTPUT}" "! Codex: cenci-watch not installed"
 assert_not_contains "${DOCTOR_OUTPUT}" "✓ Codex: cenci-watch"
 assert_contains "${DOCTOR_OUTPUT}" "✓ Codex: cenci-sandbox"
+
+seed_codex_hook() {
+    local name="$1" plugin="$2" base="${3:-${WORK}/$1/home/.codex}"
+    PINNED_HOOK="${base}/plugins/cache/cenci/${plugin}/0.9.0/codex/trusted.sh"
+    mkdir -p "${PINNED_HOOK%/*}"
+    printf '%s\n' '#!/bin/sh' 'echo original-hook' >"${PINNED_HOOK}"
+    chmod +x "${PINNED_HOOK}"
+    printf '{}\n' >"${PINNED_HOOK%/*}/hooks.json"
+    printf 'watch/v0.9.0' >"${WORK}/${name}/codex-marketplace"
+    : >"${WORK}/${name}/codex-installed-${plugin}"
+}
+
+echo "case: a running Codex client or an inconclusive process check preserves the exact trusted hook before either marketplace changes"
+for mode in running desktop truncated failed empty partial malformed; do
+    name="codex-hook-${mode}"
+    seed_codex_hook "${name}" cenci
+    TEST_CODEX_PS="${mode}" run_case "${name}" dual --no-build update
+    [[ "${CASE_EXIT}" -eq 1 ]]
+    assert_contains "${CASE_OUTPUT}" 'cenci update'
+    case "${mode}" in
+        running|desktop|truncated) assert_contains "${CASE_OUTPUT}" 'Codex is running' ;;
+        *) assert_contains "${CASE_OUTPUT}" 'cannot verify whether hooks are in use' ;;
+    esac
+    assert_not_contains "${CASE_CALLS}" 'plugin marketplace remove'
+    assert_not_contains "${CASE_CALLS}" 'plugin marketplace add'
+    assert_not_contains "${CASE_CALLS}" 'plugin add '
+    assert_not_contains "${CASE_CALLS}" 'cenci daemon restart'
+    [[ ! -L "${PINNED_HOOK}" && -x "${PINNED_HOOK}" && "$("${PINNED_HOOK}")" = original-hook ]]
+done
+
+echo "case: installed Codex plugins are protected even when the cache path is unavailable"
+name=codex-hook-listed-only
+mkdir -p "${WORK}/${name}"
+: >"${WORK}/${name}/codex-installed-cenci-watch"
+TEST_CODEX_HOME="${WORK}/${name}/other" TEST_CODEX_PS=running run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" 'Codex is running'
+assert_not_contains "${CASE_CALLS}" 'plugin marketplace add'
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: a cached hook in a custom CODEX_HOME is protected even without the marketplace listing or hook manifest"
+name=codex-hook-orphan
+custom="${WORK}/${name}/Codex Home"
+seed_codex_hook "${name}" cenci-watch "${custom}"
+mv "${WORK}/${name}/codex-installed-cenci-watch" "${WORK}/${name}/unlisted"
+mv "${PINNED_HOOK%/*}/hooks.json" "${WORK}/${name}/old-manifest"
+TEST_CODEX_HOME="${custom}" TEST_CODEX_PS=running run_case "${name}" codex --no-build update --only cenci-watch
+[[ "${CASE_EXIT}" -eq 1 && -x "${PINNED_HOOK}" && "$("${PINNED_HOOK}")" = original-hook ]]
+assert_not_contains "${CASE_CALLS}" 'plugin marketplace remove'
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: re-running install also protects existing hook paths"
+seed_codex_hook codex-hook-reinstall cenci-watch
+TEST_CODEX_PS=running run_case codex-hook-reinstall codex
+[[ "${CASE_EXIT}" -eq 1 && -x "${PINNED_HOOK}" ]]
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: recheck immediately before replacement if Codex starts during the update"
+for mode in late later; do
+    name="codex-hook-${mode}"
+    seed_codex_hook "${name}" cenci-watch
+    if [[ "${mode}" = late ]]; then
+        mv "${WORK}/${name}/codex-installed-cenci-watch" "${WORK}/${name}/unlisted"
+    fi
+    TEST_CODEX_PS="${mode}" run_case "${name}" codex --no-build update
+    [[ "${CASE_EXIT}" -eq 1 && -x "${PINNED_HOOK}" ]]
+    assert_contains "${CASE_CALLS}" 'codex plugin marketplace add '
+    assert_not_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
+    assert_not_contains "${CASE_CALLS}" 'cenci daemon restart'
+done
+
+echo "case: idle replacement, first install and a selection that omits the cached hook still work"
+seed_codex_hook codex-hook-idle cenci-watch
+run_case codex-hook-idle codex --no-build update
+[[ "${CASE_EXIT}" -eq 0 && ! -e "${PINNED_HOOK}" ]]
+assert_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
+# prepare_bootstrap_cenci pre-creates a Watch binary cache in the fixture's
+# default home. Point the client at a truly empty cache for first install.
+TEST_CODEX_HOME="${WORK}/codex-hook-first/fresh" TEST_CODEX_PS=running run_case codex-hook-first codex
+[[ "${CASE_EXIT}" -eq 0 ]]
+assert_contains "${CASE_CALLS}" 'codex plugin add cenci@cenci'
+custom="${WORK}/codex-hook-subset/selected"
+seed_codex_hook codex-hook-subset cenci "${custom}"
+TEST_CODEX_HOME="${custom}" TEST_CODEX_PS=running run_case codex-hook-subset codex --no-build update --only=cenci-watch
+[[ "${CASE_EXIT}" -eq 0 && -x "${PINNED_HOOK}" ]]
+assert_not_contains "${CASE_CALLS}" 'codex plugin add cenci@cenci'
+assert_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
 
 echo "case: updating an existing Codex install reports each plugin as updated and confirms it"
 mkdir -p "${WORK}/codex-update-listed"
