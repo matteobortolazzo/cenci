@@ -563,6 +563,7 @@ not restated here.
 | The repository config schema, field by field | [configure schema reference](../flow/skills/configure/references/config-schema.md) |
 | Legacy config migration and board migration notes | [configure migrations](../flow/skills/configure/references/migrations.md) |
 | Host configuration fields | [cenci-watch README — run configuration](../watch/README.md#configuration) and [dispatch and planning configuration](../watch/README.md#configuration-1) |
+| Optional Herdr workers | [Controller registry and placement](../watch/README.md#run-agents-on-other-hosts). No workers by default. Only `cenci fleet` reads `fleet.json`. The operator supplies each name, Core ID, slot ceiling, agent list and checkout map. The installer and repository setup never create it. |
 | The autonomy controls and their order | [The autonomous loop](autonomous-loop.md) |
 | CLI grammar and environment-variable naming | [CLI conventions](cli-conventions.md) |
 | Installing and the review screen | [Getting started](getting-started.md#review-your-setup) |

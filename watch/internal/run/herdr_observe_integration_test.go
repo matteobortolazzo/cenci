@@ -14,7 +14,8 @@ import (
 // Two disposable Core sessions use the real machine protocol over local pipes.
 // No SSH, tmux, cenci hooks or real accounts are involved.
 func TestHerdrCoreObservations(t *testing.T) {
-	t.Setenv("HC_SOCKET", "")
+	// The shared setup must override an explicit socket as well as HC_SESSION.
+	t.Setenv("HC_SOCKET", filepath.Join(t.TempDir(), "inherited.sock"))
 	c := startIsolatedCore(t)
 	t.Cleanup(func() {
 		c.run("machine", "rm", "box")

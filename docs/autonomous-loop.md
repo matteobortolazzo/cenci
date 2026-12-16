@@ -337,6 +337,13 @@ the same approval. `cenci dispatch approve` refuses to run in an unattended sess
 and nothing posted on GitHub (a comment, a label, an answered question) can release a
 held plan.
 
+When you delegate to `orchestrate`, the coordinator cannot approve a plan
+by typing an attended Claude command. Review the current file yourself and
+run `cenci dispatch approve <id>` to release a hold. The coordinator checks
+the recorded approval against the plan's SHA-256 at handoff and again before
+execution. An edited plan needs a fresh review. For Codex, keep using the
+human checkpoint and apply steps.
+
 **Planner decisions.** In lean mode the planner no longer stops to ask the contradiction
 and product-ambiguity questions it can justify from the repo (one option, with a rationale
 citing the ticket, the codebase, or project docs); it decides them and tells you. The

@@ -348,11 +348,11 @@ cenci run implement 40 focus on the API layer
 cenci run implement add dark mode toggle
 ```
 
-When the first token is a numeric ticket id, the window is named `<number>-<skill>`
-(the skill being the workflow: `refine` / `implement`) — short, uniform, and
-matched by external tools on the number prefix, so the ticket title is deliberately
-omitted. A tracked Herdr Core terminal adds the repository to that name (see
-[Tracked launches](#tracked-launches-on-herdr-core)). `--slug` and trailing context do not change a numbered window's name. A
+For a numbered ticket, tmux windows and new [Herdr app tabs](#runs-started-from-a-herdr-app-terminal-open-as-a-tab)
+use the short name `<number>-<workflow>`, such as `40-implement`. A tracked
+Herdr Core terminal also includes a repository suffix in its underlying name
+(see [Tracked launches](#tracked-launches-on-herdr-core)).
+`--slug` and trailing context do not change a numbered window's name. A
 non-numeric first token (a free-text task description) has no ticket number and keeps a
 descriptive slug: `--slug` if given, else the whole description slugified.
 
@@ -378,6 +378,135 @@ A board column action shrinks to a single line:
 ```yaml
 command: "cenci run implement {number}"
 ```
+
+### Run agents on other hosts
+
+Use **one controller** to submit numbered `refine` and `implement` workflows
+to connected Herdr Core machines. The controller picks a worker each time you
+submit a new ticket. You can close the controller's terminal after launch.
+The worker owns the agent, sandbox, Git checkout and worktrees.
+
+1. Connect the workers to the controller's Herdr Core session. Use trusted
+   peers, since a Core connection permits remote execution. Run the same
+   version of cenci on each host. The remote Core process needs `cenci`,
+   `herdr-core`, Git and the worker's container runtime on its `PATH`.
+   Core can import its login shell's path. To check the worker's executables,
+   substitute its name for `build-a` and run the following command.
+
+   ```sh
+   herdr-core exec --on build-a -- /bin/sh -ec 'command -v cenci; command -v herdr-core; command -v git; command -v podman || command -v docker'
+   ```
+
+2. On each worker, prepare a GitHub clone with the correct `origin`, its
+   sandbox image, GitHub access and the client credentials you intend to use.
+   Give each checkout on a worker a distinct directory name. For example,
+   `/srv/team-a/tools` and `/srv/team-b/tools` would share a sandbox name.
+   Cenci lowercases names and replaces characters outside `a-z0-9_.-`
+   with dashes. A tracked launch also checks the running container's
+   `/workspace` mount before attaching. Keep the checkout current.
+   The controller sends a ticket request over
+   Core, with no transfer of files, credentials or local changes.
+3. Use a single submission path per repository. Keep automatic pickup for
+   those repositories disabled on the controller and workers. A detected
+   overlapping dispatch loop, tracked ticket or reserved dispatch job blocks
+   placement. An offline peer's independent work and untracked sessions
+   cannot be discovered.
+4. On the controller, run `cenci fleet machines` in the desired Core session.
+   Copy each worker's name and Core ID into
+   `$XDG_CONFIG_HOME/cenci/fleet.json` (default `~/.config/cenci/fleet.json`).
+   Create this file on the controller only. Use a regular file owned by you
+   (mode `0600` recommended), with no group or other write access to the file
+   or its containing directories. Substitute your own IDs and checkout roots
+   for these examples.
+
+```json
+{
+  "workers": [
+    {
+      "name": "build-a",
+      "id": "0123456789abcdef0123456789abcdef",
+      "slots": 2,
+      "agents": ["claude", "codex"],
+      "repos": {"acme/widgets": "/srv/widgets"}
+    },
+    {
+      "name": "build-b",
+      "id": "fedcba9876543210fedcba9876543210",
+      "slots": 1,
+      "agents": ["codex"],
+      "repos": {"acme/widgets": "/home/dev/src/widgets"}
+    }
+  ]
+}
+```
+
+Run from the controller's clone to infer the GitHub repository, or use
+`--repo owner/name` anywhere. The agent defaults to the controller's
+`defaultAgent` (built-in `claude`). All public commands accept `--json`.
+
+```sh
+cenci fleet status
+cenci fleet run refine 42 --repo acme/widgets --agent codex --dry-run
+cenci fleet run refine 42 --repo acme/widgets --agent codex
+cenci fleet run implement 57 --repo acme/widgets --agent codex --on build-b
+cenci fleet status --json
+```
+
+The dry run contacts workers and checks placement without reserving a slot
+or starting an agent. The controller considers connected workers with the
+registered Core ID, repository and agent. It takes the most free slots,
+breaking ties by machine name. `--on` restricts placement to one machine.
+Workers check their GitHub origin and tracked sandbox launch template. A
+real launch runs the workflow with the worker's built-in sandbox command
+through Herdr Core. A configured model is supported. A template that
+changes the sandbox command or arguments makes the worker ineligible.
+Fleet has no host-launch or Remote Control override.
+
+The registry accepts 1–32 workers. Each worker's `slots` (1–1024) is a
+ceiling. Worker limits in `config.json` also apply, including
+`dispatch.concurrencyCap` (default 3), `repairReserve` and per-repository
+caps. Tracked runs, outstanding reservations and waiting repairs consume
+capacity. Status shows host usage. Use a job's dry run to check its
+repository-specific eligibility. A full fleet returns an error so you can
+retry later. There is no background queue or automatic fleet pickup.
+The inventory stops admitting work at 1,024 retained run records per worker,
+including exited records. Individual tickets can still be reconciled.
+
+#### Reconnect or start the next stage
+
+An `active` result includes the verified terminal, for example
+`herdr-core attach build-a/t1`. Repeating a live request returns its existing
+assignment. `pending` means startup is unconfirmed. Keep the same controller
+and state directory across invocations. It records the assignment **before**
+sending the launch in `$XDG_STATE_HOME/cenci/fleet/assignments.json`
+(default `~/.local/state/cenci/fleet/assignments.json`).
+
+```sh
+cenci fleet reconcile
+cenci fleet run implement 42 --repo acme/widgets --agent codex
+cenci fleet release 42 --repo acme/widgets
+```
+
+Use `status` for a read-only view. `reconcile` saves confirmed launches
+and exits. A real `run` also refreshes assignments. After a confirmed exit,
+the ticket becomes `idle` and frees its slot. A subsequent `run` starts a
+new attempt on the same worker and checkout, including a change from
+refinement to implementation. Finish any required planning and approval on
+that checkout first. `release` forgets the pin only when idle or after
+verifying exit. It leaves the worker's checkout and worktrees intact.
+Core can retain a finished terminal in its history. Fleet frees that slot
+when the terminal identity matches, the host process is gone and the sandbox
+has no process carrying that launch ID. A kept shell or an unreadable
+process check leaves the assignment in place.
+
+If a connection drops or a launch reply is lost, the controller retains
+the assignment. A worker it cannot verify appears unavailable or unknown.
+Other tickets can still use healthy workers. Restore the original Core
+identity, checkout and local run records, then use `reconcile`. A missing
+receipt or record alone never proves exit. An interrupted launch with no
+recoverable evidence requires manual investigation on that worker. There
+is no automatic migration, restart on another host or timeout that drops
+a claim. Keep the controller ledger intact while investigating.
 
 ### Tracked launches on Herdr Core
 
@@ -553,10 +682,22 @@ terminal's `HC_TERMINAL_ID` is set), cenci reads that terminal's labels from
 Herdr Core (`herdr-core get "$HC_TERMINAL_ID" --json`, bounded to 5 seconds)
 and, when it carries `herdr.space=<id>`, adds `--label herdr.space=<id>` to the
 `herdr-core run` call. Herdr shows a Core terminal that carries a space label
-without `herdr.tab` as a new tab of that space, so the run opens next to the
-terminal you started it from. The terminal's name, `cenci=` label, attended pin,
+without `herdr.tab` as a new tab at the end of that space. The terminal's
+name, `cenci=` label, attended pin,
 Remote Control reservation and reopen line are unchanged, and a Remote Control
 launch carries the same label.
+
+For a numbered launch, cenci names the new tab in place, for example
+`42-implement`. The name stays put as the agent updates its title. To see the
+live title, use `herdr-core get t3 --json | jq -r .title` with the address
+printed at launch. In the **Agents** sidebar, choose **Grouped by space** to
+follow the tab order. **Priority** sorts agents by activity independently.
+
+On the host, cenci waits up to 1.5 seconds for Desktop to save the tab in the
+caller's Core session. It updates only an unnamed, single-pane tab for the new
+address. If the layout changed, cenci reads it again and respects any rename,
+move or split. A timeout or failed update prints a warning and leaves the
+launch successful. Free-text runs, existing tabs and dry runs keep their names.
 
 The label lives in the Core on the machine that runs cenci, so this works when
 the app runs on the same machine and when it runs on another one connected to
@@ -4652,6 +4793,20 @@ Behavior:
   refuses an unreadable one, pointing to `cenci dispatch approve`. Adoption
   (below) goes through the same gate: an unattended adoption with no record is
   refused, an attended one records `human`.
+- For a new coordinated plan, add `--new-plan-sha256 <sha256>` to the
+  first `plan 42 --authorization <kind>` call. Use the digest computed
+  from the worker's private candidate. The call requires the prepared
+  stage, no prior authorization, no worktree or PR and one complete plan
+  with those exact bytes. A competing hold or different plan stops the
+  write. The ordinary persist rules above still apply to other launches.
+- Coordinators use `cenci pipeline plan 42 --use-authorization <sha256>`
+  followed by `cenci pipeline execute 42 --use-authorization <sha256>`.
+  Both check the exact SHA-256 from the authorized handoff below against
+  the plan and the existing release under the ticket lock, even on a no-op.
+  Neither can record approval. A changed plan, a missing or invalid record
+  or a hold stops the transition with exit 1 and leaves state untouched.
+  Use the full 64 lowercase hex characters. An invalid digest, another
+  stage or combining this flag with `--approve` or `--authorization` exits 2.
 - `await-input` (ticket #826) is the unattended planner-escalation stage:
   `prepared -> waiting_for_input`, reusing bare `plan`'s own "too early"
   sentinel (a ticket that never reached `prepared` cannot escalate either).
@@ -4725,7 +4880,7 @@ cenci pipeline worktree 42 --attach /path/to/existing-worktree     # reuse mode:
 cenci pipeline worktree-cleanup 42 --slug add-thing               # removes both the worktree dir and the branch (creation-failure rollback only)
 cenci pipeline artifact 42 --plan .plans/42-add-thing.md --branch feature/42-add-thing --session runId=abc123
 cenci pipeline artifact 42 --get                                  # read-only fetch of the current artifacts
-cenci pipeline plan-check 42 [--replan-requested] [--repo-slug OWNER/REPO]
+cenci pipeline plan-check 42 [--replan-requested|--dispatch-replan|--require-authorized] [--repo-slug OWNER/REPO]
                                                                    # discovers/validates .plans/42-*.md and classifies it
 cenci pipeline reset 42   # deletes .cenci/pipeline/42.json: stage returns to "new", all recorded artifacts dropped from tracking
 cenci pipeline followup 42|--ticketless --source implement|address-review --items-file PATH --pr-url URL \
@@ -4797,13 +4952,20 @@ Behavior:
   computes a deterministic freshness verdict from git commits-behind (scoped
   to the plan's `stalenessPaths`) and the ticket's `gh issue view`
   state/`updatedAt`. The `awaiting-input` check runs with zero `git`/`gh`
-  calls, same as `--replan-requested`. It never gates on or mutates the
-  persisted pipeline stage — read-only, like `artifact --get`. Its JSON
+  calls, same as `--replan-requested`. This read-only command leaves the
+  persisted pipeline stage untouched. Its JSON
   output adds three fields beyond the shared contract: `decision` (one of
   `resume` | `stale` | `replan` | `awaiting-input` | `none` | `multiple`),
   `plan` (the validated front-matter metadata, present on every
   decision except `none` and `multiple`), and `pipeline` (ticket #1293,
   below).
+  - **Authorized handoff.** Ordinary discovery reports freshness alone.
+    `--require-authorized` requires readable state, a single valid plan with
+    `status: planned` and an existing release for its exact bytes. Only a
+    successful `resume` or `stale` includes `plan.authorizedSha256`. A stale
+    plan still needs a premise check. Any other outcome, including no file
+    or multiple files, exits 1 without a decision or digest. The flag is
+    mutually exclusive with both replan options.
   - **`pipeline` object** (present on *every* decision, including the
     hard-stop empty one): the persisted state the implement skill routes a
     resumed run on — `stage`, `worktreePath`, `branch`, `prUrl`, `prNumber`
@@ -4822,7 +4984,7 @@ Behavior:
     file yields an object with no `stage` and `worktreeRegistered: false`
     plus one `could not read pipeline state for <id>: …` warning. A stage
     value outside the known set is echoed verbatim in `stage`.
-  - **Exit-code framing deliberately deviates from the other mechanics
+  - **Ordinary discovery's exit-code framing deliberately deviates from the other mechanics
     verbs' blanket "errors[] non-empty → exit 1"**: `none` (no plan file
     yet — the everyday first-run outcome) and `multiple` (ambiguous — ask
     the human which file; now also covers two or more identity-based claims

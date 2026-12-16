@@ -33,8 +33,8 @@ import (
 var (
 	// ErrUnresolved means the state directory could not be resolved.
 	ErrUnresolved = errors.New("the state directory cannot be resolved")
-	// ErrUntrusted means the capacity directory, or the directory above it, is
-	// a symlink, not a directory, foreign-owned or group/other-writable.
+	// ErrUntrusted means a store directory is unsafe or ReadLedgerFile found
+	// a foreign-owned or group/other-writable file.
 	ErrUntrusted = errors.New("the capacity store is untrusted (symlink, not a directory, foreign-owned or group/other-writable)")
 	// ErrNotRegular means a store file is a symlink, not a regular file, or
 	// larger than the size cap.
@@ -180,9 +180,7 @@ func (s *Store) check() (present bool, err error) {
 }
 
 // lock takes the whole-store flock, polling so a stuck holder cannot hang a
-// pass past the timeout. Without create, an absent lock file with no data file
-// beside it means no writer has ever run, so there is nothing to wait for and
-// unlock is a no-op (withReadLock decides which case it is).
+// pass past the timeout. Without create, a missing lock returns a nil unlock.
 func (s *Store) lock(create bool) (unlock func(), err error) {
 	flags := os.O_RDWR | syscall.O_NOFOLLOW
 	if create {
@@ -190,7 +188,7 @@ func (s *Store) lock(create bool) (unlock func(), err error) {
 	}
 	f, err := os.OpenFile(filepath.Join(s.dir, lockName), flags, 0o600)
 	if errors.Is(err, fs.ErrNotExist) && !create {
-		return func() {}, nil
+		return nil, nil
 	}
 	if err != nil {
 		return nil, ErrLockUnavailable
@@ -223,6 +221,31 @@ func (s *Store) WithLock(fn func() error) error {
 	return fn()
 }
 
+// WithReadLock reads an existing directory without creating the store or lock.
+// An absent store is empty and skips fn. If the first writer takes a lock
+// during an unlocked read, the caller must discard the result and retry.
+func (s *Store) WithReadLock(fn func() error) error {
+	present, err := s.check()
+	if err != nil || !present {
+		return err
+	}
+	unlock, err := s.lock(false)
+	if err != nil {
+		return err
+	}
+	if unlock != nil {
+		defer unlock()
+		return fn()
+	}
+	if err := fn(); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(s.dir, lockName)); !errors.Is(err, fs.ErrNotExist) {
+		return ErrRaced
+	}
+	return nil
+}
+
 // withReadLock runs fn under the lock when the store already exists, and
 // creates neither the store directory nor the data file name: an absent store is
 // read as empty. When name exists the lock is always taken, creating `.lock` if
@@ -242,7 +265,9 @@ func (s *Store) withReadLock(name string, fn func() error) error {
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	if unlock != nil {
+		defer unlock()
+	}
 	return fn()
 }
 
@@ -258,6 +283,15 @@ func (s *Store) ReadFile(name string) (data []byte, exists bool, err error) {
 	return s.readFileLimit(name, maxFileBytes)
 }
 
+// LedgerFileLimit is the largest ledger a writer can safely persist and read back.
+const LedgerFileLimit = maxLedgerBytes
+
+// ReadLedgerFile applies the ledger size bound and requires a file controlled
+// by the current user, in addition to the checks made by ReadFile.
+func (s *Store) ReadLedgerFile(name string) (data []byte, exists bool, err error) {
+	return s.readFile(name, LedgerFileLimit, true)
+}
+
 // readAttempts bounds a lock-free read that keeps losing a race with a writer's
 // rename.
 const readAttempts = 3
@@ -271,9 +305,13 @@ const readAttempts = 3
 // A read that loses every attempt is ErrRaced, not ErrNotRegular, so a log can
 // tell a busy writer from a symlink or special file; it still fails closed.
 func (s *Store) readFileLimit(name string, limit int64) (data []byte, exists bool, err error) {
+	return s.readFile(name, limit, false)
+}
+
+func (s *Store) readFile(name string, limit int64, verifyOwner bool) (data []byte, exists bool, err error) {
 	for range readAttempts {
 		var raced bool
-		data, exists, raced, err = s.readFileOnce(name, limit)
+		data, exists, raced, err = s.readFileOnce(name, limit, verifyOwner)
 		if !raced {
 			return data, exists, err
 		}
@@ -283,7 +321,7 @@ func (s *Store) readFileLimit(name string, limit int64) (data []byte, exists boo
 
 // readFileOnce is one read attempt. raced reports that the file was replaced
 // between the Lstat and the open, the only outcome worth another attempt.
-func (s *Store) readFileOnce(name string, limit int64) (data []byte, exists, raced bool, err error) {
+func (s *Store) readFileOnce(name string, limit int64, verifyOwner bool) (data []byte, exists, raced bool, err error) {
 	if !validName(name) {
 		return nil, false, false, ErrIO
 	}
@@ -319,6 +357,12 @@ func (s *Store) readFileOnce(name string, limit int64) (data []byte, exists, rac
 	}
 	if !os.SameFile(info, fi) {
 		return nil, true, true, ErrRaced
+	}
+	if verifyOwner {
+		st, ok := fi.Sys().(*syscall.Stat_t)
+		if !ok || int(st.Uid) != s.uid() || fi.Mode().Perm()&0o022 != 0 {
+			return nil, true, false, ErrUntrusted
+		}
 	}
 	buf, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {

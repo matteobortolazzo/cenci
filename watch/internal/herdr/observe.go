@@ -117,16 +117,16 @@ type connection struct {
 	stop  func() bool
 }
 
-// connect never auto-starts a server, opens an SSH connection or attaches a
+// dialCore never auto-starts a server, opens an SSH connection or attaches a
 // viewer. Only the user's local Unix socket receives requests.
-func (o *observer) connect(ctx context.Context, path string) (*connection, map[string]Machine) {
+func dialCore(ctx context.Context, path string, timeout time.Duration) (*connection, string) {
 	if !socketExists(path) {
-		return nil, nil
+		return nil, ""
 	}
-	d := net.Dialer{Timeout: o.timeout}
+	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
-		return nil, nil
+		return nil, ""
 	}
 	c := &connection{Conn: conn, lines: bufio.NewScanner(conn)}
 	c.lines.Buffer(make([]byte, 4096), maxLine)
@@ -135,14 +135,25 @@ func (o *observer) connect(ctx context.Context, path string) (*connection, map[s
 		Generation int
 		Core       struct{ ID string }
 	}
+	if conn.SetDeadline(time.Now().Add(timeout)) != nil ||
+		!c.call(1, "hello", `{"generation":1}`, &hello) || hello.Generation != 1 || !digest.MatchString(hello.Core.ID) {
+		c.close()
+		return nil, ""
+	}
+	return c, hello.Core.ID
+}
+
+func (o *observer) connect(ctx context.Context, path string) (*connection, map[string]Machine) {
+	c, local := dialCore(ctx, path, o.timeout)
+	if c == nil {
+		return nil, nil
+	}
 	var peers struct{ Machines json.RawMessage }
-	if conn.SetDeadline(time.Now().Add(o.timeout)) != nil ||
-		!c.call(1, "hello", `{"generation":1}`, &hello) || hello.Generation != 1 || !digest.MatchString(hello.Core.ID) ||
-		!o.listMachines(c, &peers) {
+	if !o.listMachines(c, &peers) {
 		c.close()
 		return nil, nil
 	}
-	machines := decodeMachines(peers.Machines, hello.Core.ID)
+	machines := decodeMachines(peers.Machines, local)
 	if machines == nil {
 		c.close()
 		return nil, nil
@@ -261,16 +272,23 @@ type message struct {
 }
 
 func (c *connection) read(m *message) bool {
-	return c.lines.Scan() && json.Unmarshal(c.lines.Bytes(), m) == nil && m.JSONRPC == "2.0" && m.Error == nil
+	return c.lines.Scan() && json.Unmarshal(c.lines.Bytes(), m) == nil && m.JSONRPC == "2.0"
+}
+
+// exchange returns the reply envelope so a writer can distinguish a version
+// conflict from a transport failure. Methods are constants, params are JSON.
+func (c *connection) exchange(id int, method, params string) (message, bool) {
+	var m message
+	if _, err := fmt.Fprintf(c.Conn, `{"jsonrpc":"2.0","id":%d,"method":"%s","params":%s}`+"\n", id, method, params); err != nil {
+		return m, false
+	}
+	ok := c.read(&m) && m.ID != nil && *m.ID == id && m.Method == ""
+	return m, ok
 }
 
 func (c *connection) call(id int, method, params string, result any) bool {
-	// All requests are constants. No machine or terminal value is sent.
-	if _, err := fmt.Fprintf(c.Conn, `{"jsonrpc":"2.0","id":%d,"method":"%s","params":%s}`+"\n", id, method, params); err != nil {
-		return false
-	}
-	var m message
-	return c.read(&m) && m.ID != nil && *m.ID == id && m.Method == "" && json.Unmarshal(m.Result, result) == nil
+	m, ok := c.exchange(id, method, params)
+	return ok && m.Error == nil && json.Unmarshal(m.Result, result) == nil
 }
 
 func (c *connection) notifications(ctx context.Context) <-chan message {
@@ -279,7 +297,7 @@ func (c *connection) notifications(ctx context.Context) <-chan message {
 		defer close(ch)
 		for {
 			var m message
-			if !c.read(&m) || m.ID != nil || m.Method == "" {
+			if !c.read(&m) || m.Error != nil || m.ID != nil || m.Method == "" {
 				return
 			}
 			select {

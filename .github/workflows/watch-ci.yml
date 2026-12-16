@@ -156,6 +156,7 @@ jobs:
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel|TestHerdrCoreObservations|TestHerdrCoreReopenOrdinaryRefine)$' -v -count=1
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test . -run '^TestHerdrCoreWatchCLI$' -v -count=1
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test . -run '^TestHerdrCoreFleetCLI$' -v -count=1
       - name: Verify the refine reopen line on real tmux
         run: |
           sudo apt-get update
