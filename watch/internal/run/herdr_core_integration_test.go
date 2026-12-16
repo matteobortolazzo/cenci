@@ -241,6 +241,12 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 		t.Errorf("dry run = %q, want it to contain %q", out.String(), want)
 	}
 
+	// A numbered built-in launch is tracked (#1800): it needs a sandbox placement
+	// resolver, and its ledger and run record go to a test-owned state directory.
+	// The placement is a valid but fictional container: the launch only records it.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	opts.Refine.Placement = func(string, string) (string, string, error) { return rcContainer, "docker", nil }
+
 	out.Reset()
 	opts.DryRun = false
 	if err := Run(opts, &mockCtrl{session: "work"}); err != nil {
