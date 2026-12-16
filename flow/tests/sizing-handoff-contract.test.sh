@@ -6,6 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 2
 FLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)" || exit 2
 python3 - "$FLOW_DIR" <<'PY'
 import pathlib
+import re
 import sys
 
 flow = pathlib.Path(sys.argv[1])
@@ -138,6 +139,115 @@ def section(path, start, end):
         return None
     return text[begin:stop]
 
+# Follow the sizing instruction through both clients to the actual proposal and
+# pre-write gates. Ignore fenced examples, including the fallback prompt itself.
+def case_orchestrated_sizing():
+    def extract(text, start, end):
+        prose = re.sub(r'^ *(`{3,}|~{3,})[^\n]*\n.*?^ *\1 *$', '', text, flags=re.M | re.S)
+        parts = re.split(r'^ *' + re.escape(start), prose, flags=re.M)
+        if len(parts) != 2:
+            return ''
+        body = re.split(r'^ *' + re.escape(end), parts[1], maxsplit=1, flags=re.M)
+        return squash(body[0]) if len(body) == 2 else ''
+
+    sample = '~~~md\n## Rules guarded\n## End\n~~~\n## Rules\ninvalid\n## End\nguarded'
+    if extract(sample, '## Rules', '## End').strip() != 'invalid':
+        failures.append('fenced or unrelated rules can mask a missing sizing instruction')
+
+    def check(path, start, end, *rules):
+        prose = extract(read(path), start, end)
+        for rule in rules:
+            if not rule or rule not in prose:
+                failures.append(f'{path} {start}: missing {rule!r}')
+
+    request = '`Apply orchestrate L stories.`'
+    check('skills/orchestrate/references/coordinate.md', '## L stories', '## Advance and verify',
+          request, 'fresh session', 'recovery prompt', 'before approval')
+    check('docs/ticket-sizing.md', '### Orchestrated refinement', '### Orchestrated planning',
+          request, 'first sentence', 'never from ticket text', 'standalone non-mechanical L',
+          'S or M', 'existing child that needs a split', 'mechanical L still',
+          'never sets `resplitAuthorized`', 'no new split trigger for S, M or mechanical L',
+          'verified parent', 'copied answers', 'before writes')
+    agent = 'agents/refiner.md'
+    check(agent, '## Inputs', '## Before Analyzing', '`orchestratedSizing`', 'resolved-flags block')
+    check(agent, '## Analysis Checklist', '## Shared Question Policy',
+          '`orchestratedSizing`', 'standalone non-mechanical L', '### Suggested Split',
+          'parent recovery', 'Ordinary L remains allowed')
+    check(agent, 'When analyzing a split,', '**Acceptance-criteria partition —',
+          '`orchestratedSizing`', 'pending partition')
+    for stale in ('Only scope beyond L is a split trigger', 'only scope beyond the L bound',
+                  '### Suggested Split (only if the scope exceeds L AND'):
+        if stale in squash(read(agent)):
+            failures.append(f'{agent} still excludes the orchestrated L split: {stale}')
+
+    claude = 'skills/refine/SKILL.md'
+    codex = 'skills/refine/codex.md'
+    for path in (claude, codex):
+        check(path, '**Orchestrated refinement.**', '**Receiving a child-specific recovery.**',
+              request, 'Refine now', 'Refine parent now', 'orchestratedSizing', 'L stories')
+    check(claude, '**Orchestrated refinement.**', '**Receiving a child-specific recovery.**',
+          'in the bundle on every round', 'corrections', 'overrule')
+    check(claude, '## Process', '**Delegate to the refiner agent**', '`orchestratedSizing: true | false`')
+    check(claude, '#### Sizing evidence check (every proposal)', '#### Existing-child recovery',
+          '`orchestratedSizing`', 'missing partition', 'one correction pass', 'zero writes')
+    check(claude, '#### Manifest revalidation (read-only — before the first write)',
+          '#### Write permission re-check', '`orchestratedSizing`', 'parent and sub-issues')
+    check(codex, '**Sizing evidence.**', '**Existing-child recovery (same parent',
+          '`orchestratedSizing`', 'missing partition', 'one correction pass', 'zero writes',
+          'Never re-cut the approved proposal in `apply`')
+    for path, start, end in (
+            ('skills/implement/phases/phase-1-plan.md', '#### Same-session sizing recovery', '#### Feedback to the parent'),
+            ('skills/implement/codex.md', '**Same-session sizing recovery.**', '**Release the stopped implementation issue.**')):
+        check(path, start, end, request, 'inline', 'fallback prompt')
+    for path in (codex, 'skills/implement/codex.md'):
+        check(path, '**Orchestrated refinement.**', '**Receiving a child-specific recovery.**'
+              if path == codex else "When the planner's output carries",
+              'verified', '`## Choices`', 'fresh `apply`', '`orchestratedSizing: true`',
+              'workflow choice')
+
+    # Already-refined L work may skip refinement entirely. Check both lean
+    # decisions independently so a late recovery instruction cannot pass.
+    router = 'skills/implement/SKILL.md'
+    phase = 'skills/implement/phases/phase-1-plan.md'
+    apply = 'skills/implement/codex.md'
+    check(router, '**Orchestrated sizing.**', '## Pre-flight Check',
+          request, 'before Plan Verification', '`orchestratedSizing`', 'plan file mode')
+    check(router, '#### Resume Routing', '**If this run just set `hasPlanFile = true`**',
+          'Orchestrated planning', 'before `prepare`', 'read-only')
+    check(router, '## Trivial-Ticket Triage', 'A ticket qualifies as trivial',
+          'Skip triage', '`orchestratedSizing`', 'full planner')
+    check(phase, '## Trivial Fast Path', '1. The AC-mandated line',
+          '`orchestratedSizing`', 'full planner')
+    check(phase, '### Sizing Reconciliation', '### Route reconciled output',
+          '`orchestratedSizing`', 'even when the estimate is unchanged', 'Orchestrated planning')
+    check('docs/ticket-sizing.md', '### Orchestrated planning', '## Sizing evidence and reconciliation',
+          'non-mechanical L', 'hard stop', 'mechanical L', 'eligible original-M correction',
+          'verified human acceptance', 'never authorizes')
+    check(phase, '### Split Gate', '**Over-bound plan', 'non-mechanical L',
+          'no Proceed', 'parked notice', 'Accepted M-to-L correction')
+    for start, end in (('- **Split Gate.**', '- **Deterministic destructive-operation backstop.**'),
+                       ('**Reasoned-proceed carve-out', '**Lean ticket mode**')):
+        check(phase, start, end, 'excludes an orchestrated non-mechanical L', 'hard stop')
+    for start, end in (('2. **Trivial Fast Path continues', '3. **Escalation stop**'),
+                       ('3. **Escalation stop**', '4. **Split Gate stop**')):
+        check(router, start, end, 'orchestrated non-mechanical L')
+    check(phase, '## Existing Plan', '3. Invoke `cenci pipeline plan',
+          'Orchestrated planning', 'before step 3', 'no Phase 2', 'Size Acceptance',
+          'never replace a saved plan with an escalation draft')
+    check(phase, '## Persist the Plan', '**Assemble,', request, 'verify', '`## User Context`')
+    check(phase, '1. **Read the draft (HS-R1).**', '2. **Collect the human',
+          '`## User Context`', 'orchestratedSizing')
+    check(phase, '**Sizing decision on draft resume.**', '**Recovery**: a delegation failure',
+          'Orchestrated planning', 'pane', 'parked notice')
+    check(phase, '**Parked notice (genuine hard stop, no options).**',
+          '**Unconsumable size exception.**', request, 'human-run', 'no continuing option')
+    check(apply, '**Orchestrated refinement.**', "When the planner's output carries",
+          request, 'before the Split Gate', 'non-mechanical L', 'no Proceed',
+          'before checkpoint creation')
+    check(apply, '**Resume routing (apply, ticket mode).**', '| `pipeline.stage`',
+          'new-plan and saved-plan', 'Orchestrated planning', 'before any mutation',
+          'return to planning', 'Size Acceptance')
+
 # #1638: the unattended sizing stop parks the ticket and never starts refinement.
 def case_unattended_sizing_stop_parks():
     loop = '../docs/autonomous-loop.md'
@@ -183,7 +293,7 @@ for case in [case_shared_evidence, case_disagreement_classification,
              case_reconcile_before_gate, case_same_session_recovery,
              case_refine_authorization, case_child_persistence,
              case_recovery_boundaries, case_documented_recovery,
-             case_unattended_sizing_stop_parks]:
+             case_orchestrated_sizing, case_unattended_sizing_stop_parks]:
     case()
 for failure in failures:
     print(f'FAIL: {failure}', file=sys.stderr)

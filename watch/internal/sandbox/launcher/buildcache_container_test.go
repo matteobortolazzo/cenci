@@ -36,8 +36,14 @@ func TestBuildCacheContainer(t *testing.T) {
 	assets := filepath.Join(dir, "assets")
 	repo := filepath.Join(dir, "repo")
 	image := fmt.Sprintf("cenci-build-cache-test:%d", time.Now().UnixNano())
+	// CI points this at a mirror it has already pulled, so the build does not
+	// depend on Docker Hub's anonymous rate limit.
+	baseImage := os.Getenv("CENCI_TEST_BUILD_CACHE_BASE_IMAGE")
+	if baseImage == "" {
+		baseImage = "alpine:latest"
+	}
 	// A unique ENV also isolates these cache layers from previous test runs.
-	base := fmt.Sprintf(`FROM alpine:latest AS toolchain
+	base := fmt.Sprintf(`FROM %s AS toolchain
 ENV CACHE_TEST=%s FOUNDATION_REVISION=one
 RUN addgroup -g 1000 dev && adduser -D -u 1000 -G dev dev
 USER dev
@@ -46,7 +52,7 @@ ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 FROM toolchain AS runtime
 COPY --chown=dev:dev entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY --chown=dev:dev lib/ /usr/local/bin/lib/
-`, image)
+`, baseImage, image)
 	recipe := `# cenci:managed-begin
 ARG BASE_VERSION=latest
 FROM cenci-sandbox-base:${BASE_VERSION}

@@ -23,6 +23,16 @@ const ghTimeout = 60 * time.Second
 // guarantee.
 const ghWaitDelay = 5 * time.Second
 
+// ghCallTimeout and ghCallWaitDelay are the bounds execGh, execGhBounded and
+// the open-PR page loop actually apply. They start at the production constants
+// above and are variables only so a test can shorten them: proving that a hung
+// `gh` is killed and classified as a timeout otherwise costs a real
+// ghTimeout+ghWaitDelay (65s) per test. Nothing outside a test assigns them.
+var (
+	ghCallTimeout   = ghTimeout
+	ghCallWaitDelay = ghWaitDelay
+)
+
 // execGh runs `gh <args...>` under a fresh ghTimeout-bounded context per
 // call, with cmd.WaitDelay bounding how long Wait can stall on a lingering
 // grandchild (watch/AGENTS.md #825: every new internal/dispatch subprocess
@@ -35,10 +45,10 @@ const ghWaitDelay = 5 * time.Second
 // (mainsync.go): consistency with the sibling bounded-exec helper this
 // ticket (#852) introduces it alongside.
 func execGh(args ...string) (stdout, stderr string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), ghTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), ghCallTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.WaitDelay = ghWaitDelay
+	cmd.WaitDelay = ghCallWaitDelay
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
@@ -140,7 +150,7 @@ func (w *boundedGhWriter) String() string { return w.buf.String() }
 // probe needs an explicit output cap and classification sentinels execGh's
 // existing callers (collectRepoTickets, currentGitHubLogin) do not.
 func execGhBounded(maxStdout int, args ...string) (stdout, stderr string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), ghTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), ghCallTimeout)
 	defer cancel()
 	return execGhBoundedCtx(ctx, maxStdout, args...)
 }
@@ -157,7 +167,7 @@ func execGhBounded(maxStdout int, args ...string) (stdout, stderr string, err er
 // function needing to tell the two apart itself.
 func execGhBoundedCtx(ctx context.Context, maxStdout int, args ...string) (stdout, stderr string, err error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.WaitDelay = ghWaitDelay
+	cmd.WaitDelay = ghCallWaitDelay
 	outBuf := boundedGhWriter{max: maxStdout}
 	errBuf := boundedGhWriter{max: maxStdout}
 	cmd.Stdout = &outBuf

@@ -43,6 +43,29 @@
 #      suite failed, or if zero suites actually ran (false-green guard per
 #      docs/health-gates.md's discovery-loop rule -- covers both "nothing
 #      discovered" and "everything excluded").
+#
+# Parallel execution: suites run through a bounded worker pool (xargs -P
+# driving a small worker script) instead of one after another.
+#   - Worker count: CENCI_FLOW_CHECK_JOBS when set to a non-empty value (must
+#     be a positive integer, 1-999999, else exit 2); otherwise the CPU count
+#     (nproc, then getconf _NPROCESSORS_ONLN, then 1). An empty value counts
+#     as unset. CENCI_FLOW_CHECK_JOBS=1 runs the suites strictly one at a time.
+#   - Each suite's combined stdout+stderr is captured to its own file in a
+#     private temp directory, so suites never interleave. The main process
+#     prints one block per suite in discovery order, streaming each block as
+#     soon as it and every earlier block are complete:
+#         === <relative path> ===
+#         <the suite's combined stdout+stderr>
+#         --- <relative path> : <N>s rc=<exit code>
+#     The "=== ... ===" header is unchanged; the wall-clock timing rides on
+#     the separate "--- " line after the block, so nothing that matches the
+#     header shape ever sees the timing. Excluded suites keep their single
+#     "=== <rel> === (skipped: excluded)" line and have no block.
+#   - Longest-first scheduling: suites are handed to the pool by descending
+#     file size (the slowest suites are the largest files), which bounds the
+#     tail; printing order is unaffected. No timings are hardcoded.
+#   - Each suite still runs as `bash <suite> </dev/null` from this script's
+#     working directory.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || {
@@ -62,6 +85,26 @@ FLOW_ROOT="$(cd "${RAW_FLOW_ROOT}" && pwd)" || {
 if ! command -v jq >/dev/null 2>&1; then
   echo "run-checks.sh: jq is required but was not found on PATH." >&2
   exit 2
+fi
+
+# --- Worker count -------------------------------------------------------------
+# CENCI_FLOW_CHECK_JOBS (non-empty) must be a positive integer of at most six
+# digits; otherwise the CPU count, falling back to 1. Resolved before any
+# suite or JSON work so a bad value fails fast with exit 2.
+JOBS="${CENCI_FLOW_CHECK_JOBS:-}"
+if [[ -n "${JOBS}" ]]; then
+  if [[ ! "${JOBS}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    echo "run-checks.sh: CENCI_FLOW_CHECK_JOBS must be a positive integer (1-999999), got: ${JOBS}" >&2
+    exit 2
+  fi
+else
+  JOBS="$(nproc 2>/dev/null)" || JOBS=""
+  if [[ ! "${JOBS}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null)" || JOBS=""
+  fi
+  if [[ ! "${JOBS}" =~ ^[1-9][0-9]{0,5}$ ]]; then
+    JOBS=1
+  fi
 fi
 
 # --- 1. JSON validation ------------------------------------------------------
@@ -464,7 +507,18 @@ LIST="$(mktemp)" || {
   echo "run-checks.sh: failed to create discovery list temp file." >&2
   exit 2
 }
-trap 'rm -f "${LIST}"; rm -rf "${COV_TMPDIR:-}"' EXIT
+# WORK (per-suite capture directory) and POOL_PID (the xargs worker pool) are
+# always defined here, never inherited from the environment, so the trap below
+# only ever removes/kills what this run created.
+WORK=""
+POOL_PID=""
+cleanup() {
+  [[ -n "${POOL_PID}" ]] && kill "${POOL_PID}" 2>/dev/null
+  rm -f "${LIST}"
+  rm -rf "${COV_TMPDIR:-}"
+  [[ -n "${WORK}" ]] && rm -rf "${WORK}"
+}
+trap cleanup EXIT
 
 if ! find "${FLOW_ROOT}" -type f -name '*.test.sh' -print0 | sort -z > "${LIST}"; then
   echo "run-checks.sh: suite discovery failed under ${FLOW_ROOT}." >&2
@@ -486,37 +540,143 @@ done < "${LIST}" || {
 }
 
 # --- 3. Aggregate execution ----------------------------------------------------
+WORK="$(mktemp -d)" || {
+  echo "run-checks.sh: failed to create suite output temp directory." >&2
+  exit 2
+}
+
+# 3a. Classify every discovered suite. Only "run" suites go to the pool;
+# excluded/unreadable/empty ones are reported when their turn comes up in
+# discovery order below. SIZES_FILE holds one "<bytes> <index>" line per
+# runnable suite for the longest-first schedule.
+SUITE_FILE=()
+SUITE_REL=()
+SUITE_KIND=()
+SUITE_COUNT=0
+TO_RUN=0
+SIZES_FILE="${WORK}/sizes"
+: > "${SIZES_FILE}"
 for f in "${SUITES[@]:-}"; do
   [[ -n "${f}" ]] || continue
   rel="${f#"${FLOW_ROOT}"/}"
+  SUITE_FILE[SUITE_COUNT]="${f}"
+  SUITE_REL[SUITE_COUNT]="${rel}"
   if is_excluded "${rel}"; then
-    echo "=== ${rel} === (skipped: excluded)"
-    skipped=$((skipped + 1))
-    continue
-  fi
-  echo "=== ${rel} ==="
-  if [[ ! -r "${f}" ]]; then
-    echo "run-checks.sh: suite is not readable: ${rel}" >&2
-    run=$((run + 1))
-    failed=$((failed + 1))
-    FAILED_SUITES+=("${rel}")
-    continue
-  fi
-  if [[ ! -s "${f}" ]]; then
-    echo "run-checks.sh: suite is empty: ${rel}" >&2
-    run=$((run + 1))
-    failed=$((failed + 1))
-    FAILED_SUITES+=("${rel}")
-    continue
-  fi
-  if bash "${f}" </dev/null; then
-    run=$((run + 1))
+    SUITE_KIND[SUITE_COUNT]="excluded"
+  elif [[ ! -r "${f}" ]]; then
+    SUITE_KIND[SUITE_COUNT]="unreadable"
+  elif [[ ! -s "${f}" ]]; then
+    SUITE_KIND[SUITE_COUNT]="empty"
   else
-    run=$((run + 1))
-    failed=$((failed + 1))
-    FAILED_SUITES+=("${rel}")
+    SUITE_KIND[SUITE_COUNT]="run"
+    size="$(wc -c < "${f}" | tr -d '[:space:]')"
+    [[ "${size}" =~ ^[0-9]+$ ]] || size=0
+    printf '%s %s\n' "${size}" "${SUITE_COUNT}" >> "${SIZES_FILE}"
+    TO_RUN=$((TO_RUN + 1))
   fi
+  SUITE_COUNT=$((SUITE_COUNT + 1))
 done
+
+# 3b. Start the pool. The worker runs one suite with its combined output sent
+# to <index>.out, then publishes "<rc> <seconds>" atomically as <index>.done
+# (written to a temp name first, then renamed), so the printer below never
+# reads a half-written result. The worker always exits 0: a suite's failure is
+# data in its .done file, never an xargs abort. The quoted heredoc keeps every
+# $ literal; the worker finds its capture directory from its own location.
+cat > "${WORK}/worker.sh" <<'WORKER'
+#!/usr/bin/env bash
+# worker.sh <index> <suite path>
+set -uo pipefail
+dir="$(cd "$(dirname "$0")" && pwd)" || exit 0
+idx="$1"
+suite="$2"
+start="$(date +%s)"
+bash "${suite}" </dev/null >"${dir}/${idx}.out" 2>&1
+rc=$?
+end="$(date +%s)"
+printf '%s %s\n' "${rc}" "$((end - start))" > "${dir}/${idx}.tmp"
+mv "${dir}/${idx}.tmp" "${dir}/${idx}.done"
+exit 0
+WORKER
+
+if [[ "${TO_RUN}" -gt 0 ]]; then
+  # Longest (largest file) first; ties keep discovery order.
+  if ! sort -k1,1nr -k2,2n "${SIZES_FILE}" > "${WORK}/order"; then
+    echo "run-checks.sh: failed to order suites for scheduling." >&2
+    exit 1
+  fi
+  : > "${WORK}/schedule"
+  while read -r _ i; do
+    printf '%s\0%s\0' "${i}" "${SUITE_FILE[i]}" >> "${WORK}/schedule"
+  done < "${WORK}/order" || {
+    echo "run-checks.sh: failed to read suite schedule: ${WORK}/order" >&2
+    exit 1
+  }
+  xargs -0 -r -n 2 -P "${JOBS}" bash "${WORK}/worker.sh" < "${WORK}/schedule" &
+  POOL_PID=$!
+fi
+
+# 3c. Print one block per suite in discovery order, as soon as that suite and
+# every earlier one are complete. A suite whose result never appears after the
+# pool has exited is a failed suite (never a silent pass).
+i=0
+while [[ "${i}" -lt "${SUITE_COUNT}" ]]; do
+  rel="${SUITE_REL[i]}"
+  case "${SUITE_KIND[i]}" in
+    excluded)
+      echo "=== ${rel} === (skipped: excluded)"
+      skipped=$((skipped + 1))
+      ;;
+    unreadable|empty)
+      echo "=== ${rel} ==="
+      if [[ "${SUITE_KIND[i]}" == "unreadable" ]]; then
+        echo "run-checks.sh: suite is not readable: ${rel}" >&2
+      else
+        echo "run-checks.sh: suite is empty: ${rel}" >&2
+      fi
+      run=$((run + 1))
+      failed=$((failed + 1))
+      FAILED_SUITES+=("${rel}")
+      ;;
+    *)
+      while [[ ! -e "${WORK}/${i}.done" ]]; do
+        kill -0 "${POOL_PID}" 2>/dev/null || break
+        sleep 0.1
+      done
+      echo "=== ${rel} ==="
+      if [[ ! -e "${WORK}/${i}.done" ]]; then
+        echo "run-checks.sh: suite did not complete (worker pool exited early): ${rel}" >&2
+        run=$((run + 1))
+        failed=$((failed + 1))
+        FAILED_SUITES+=("${rel}")
+      else
+        rc=1
+        secs=0
+        read -r rc secs < "${WORK}/${i}.done" || true
+        [[ "${rc}" =~ ^[0-9]+$ ]] || rc=1
+        [[ "${secs}" =~ ^[0-9]+$ ]] || secs=0
+        cat "${WORK}/${i}.out"
+        # A suite whose output lacks a trailing newline must not swallow the timing line.
+        if [[ -s "${WORK}/${i}.out" && -n "$(tail -c 1 "${WORK}/${i}.out")" ]]; then
+          echo
+        fi
+        echo "--- ${rel} : ${secs}s rc=${rc}"
+        rm -f "${WORK}/${i}.out" "${WORK}/${i}.done"
+        run=$((run + 1))
+        if [[ "${rc}" -ne 0 ]]; then
+          failed=$((failed + 1))
+          FAILED_SUITES+=("${rel}")
+        fi
+      fi
+      ;;
+  esac
+  i=$((i + 1))
+done
+
+if [[ -n "${POOL_PID}" ]]; then
+  wait "${POOL_PID}" 2>/dev/null
+  POOL_PID=""
+fi
 
 if [[ "${run}" -eq 0 ]]; then
   echo "run-checks.sh: zero suites executed (false-green guard) -- discovered=${#SUITES[@]} skipped=${skipped}" >&2

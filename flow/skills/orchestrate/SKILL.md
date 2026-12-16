@@ -22,8 +22,9 @@ apply `references/coordinate.md` to `$ARGUMENTS`. Route every question or
 confirmation for the user, including recovery, through `AskUserQuestion`.
 If unavailable, return the proposed answer and blocker.
 
-For **Open a worker**, use the shared terminal instructions with the installed
-helper and the approved access choice. For example, in a controllable PTY run
+For **Open a worker**, use the installed helper and approved access choice.
+Follow the shared instructions and use tmux for any stage that can arm
+`babysit`. This direct PTY example is for refinement only.
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" claude standard
