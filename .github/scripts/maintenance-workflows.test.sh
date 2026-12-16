@@ -33,6 +33,18 @@ lacks "$FLOW" "run: bash flow/skills/maintain/scripts/check.sh" "flow-ci has a c
 contains "$FLOW" 'git -C "$CHECKOUT_ROOT" diff --name-only "${BASE_SHA}"...HEAD > "$CHANGED_FILE"' "flow-ci must check changed-file discovery before mapfile"
 lacks "$FLOW" 'mapfile -t CHANGED < <(' "flow-ci must not hide git diff failure behind process substitution"
 
+# flow-maintenance skips its gate-command run (--skip-gate) only when flow-test runs the identical
+# flow/scripts/run-checks.sh in the same workflow run, i.e. exactly when needs.changes.outputs.flow
+# is 'true'. Both checker invocations (PR changed-files and push full report-only) must use the
+# same condition, and no non-comment line may pass the flag outside it.
+FLOW_NO_COMMENTS="$(grep -vE '^[[:space:]]*#' "$FLOW")"
+contains "$FLOW" 'FLOW_TEST_RUNS: ${{ needs.changes.outputs.flow }}' "flow-ci maintenance checker must derive --skip-gate from the flow-test condition (needs.changes.outputs.flow)"
+[[ "$(printf '%s\n' "$FLOW_NO_COMMENTS" | grep -cF -- '--skip-gate')" -eq 2 ]] || fail "flow-ci must pass --skip-gate exactly twice (changed-files and full report-only checker invocations)"
+[[ "$(printf '%s\n' "$FLOW_NO_COMMENTS" | grep -cF -- 'if [[ "${FLOW_TEST_RUNS}" == "true" ]]; then')" -eq 2 ]] || fail "flow-ci must guard every --skip-gate behind FLOW_TEST_RUNS == true"
+[[ "$(printf '%s\n' "$FLOW_NO_COMMENTS" | grep -cE -- '^[[:space:]]+bash flow/skills/maintain/scripts/check\.sh.* --skip-gate$')" -eq 2 ]] || fail "flow-ci --skip-gate must be the trailing argument of a check.sh invocation"
+# The gate can still run in this job (flow filter false), so its login shells must stay installed.
+contains "$FLOW" "Install login shells for hook launch tests" "flow-ci must keep installing login shells: flow-maintenance still runs the gate when flow-test does not"
+
 contains "$FLOW" "bash flow/scripts/run-checks.sh" "flow-ci must run the shared flow test discovery script"
 lacks_re "$FLOW" 'run: bash flow/.*\.test\.sh' "flow-ci must not enumerate per-suite test steps (ticket #720 replaces them with run-checks.sh discovery)"
 lacks "$FLOW" "Validate flow JSON" "flow-ci must not have a standalone Validate flow JSON step (run-checks.sh owns JSON validation)"
