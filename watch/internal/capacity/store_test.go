@@ -44,6 +44,75 @@ func listDir(t *testing.T, dir string) []string {
 	return names
 }
 
+func TestStoreReadLedgerFileUsesLedgerBound(t *testing.T) {
+	dir := trustedDir(t)
+	s := NewStore(dir)
+	data := strings.Repeat("x", LedgerFileLimit)
+	if err := s.WriteFile("state", []byte(data)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReadFile("state"); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("ordinary read: %v, want the smaller cap", err)
+	}
+	if got, ok, err := s.ReadLedgerFile("state"); err != nil || !ok || string(got) != data {
+		t.Fatalf("ledger read: %d bytes, exists=%t, err=%v", len(got), ok, err)
+	}
+	if err := s.WriteFile("state", []byte(data+"x")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.ReadLedgerFile("state"); !errors.Is(err, ErrNotRegular) {
+		t.Fatalf("oversize ledger: %v, want ErrNotRegular", err)
+	}
+}
+
+func TestStoreReadLedgerFileChecksOpenedFilePermissions(t *testing.T) {
+	dir := trustedDir(t)
+	s := NewStore(dir)
+	if err := s.WriteFile("state", []byte("safe")); err != nil {
+		t.Fatal(err)
+	}
+	afterReadLstat = func() {
+		if err := os.Chmod(filepath.Join(dir, "state"), 0o622); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { afterReadLstat = nil })
+	if data, _, err := s.ReadLedgerFile("state"); !errors.Is(err, ErrUntrusted) || data != nil {
+		t.Fatalf("read a writable ledger: %q, err=%v", data, err)
+	}
+}
+
+func TestStoreWithReadLockCreatesNothingAndDetectsFirstWriter(t *testing.T) {
+	_, parent, dir := storeDirs(t)
+	s := NewStore(dir)
+	called := false
+	read := func() error { called = true; return nil }
+	if err := s.WithReadLock(read); err != nil || called {
+		t.Fatalf("absent store: called=%t, err=%v", called, err)
+	}
+	if _, err := os.Lstat(parent); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read created a directory: %v", err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WithReadLock(read); err != nil || !called || len(listDir(t, dir)) != 0 {
+		t.Fatalf("store with no lock: called=%t, err=%v", called, err)
+	}
+	writer := NewStore(dir)
+	if err := s.WithReadLock(func() error {
+		return writer.WithLock(func() error { return writer.WriteFile("record", []byte("first")) })
+	}); !errors.Is(err, ErrRaced) {
+		t.Fatalf("concurrent first write: %v, want ErrRaced", err)
+	}
+	writer.lockTimeout = time.Millisecond
+	if err := s.WithReadLock(func() error {
+		return writer.WithLock(func() error { return nil })
+	}); !errors.Is(err, ErrLockUnavailable) {
+		t.Fatalf("concurrent second write: %v, want ErrLockUnavailable", err)
+	}
+}
+
 func TestDir(t *testing.T) {
 	t.Run("absolute XDG_STATE_HOME wins", func(t *testing.T) {
 		state := t.TempDir()

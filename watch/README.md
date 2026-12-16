@@ -417,6 +417,115 @@ the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
 label) from a local-git-only origin read, without reserving anything or calling
 `herdr-core`.
 
+### Run agents on other hosts
+
+Use **one controller** to submit numbered `refine` and `implement` workflows
+to connected Herdr Core machines. The controller picks a worker each time you
+submit a new ticket. You can close the controller's terminal after launch.
+The worker owns the agent, sandbox, Git checkout and worktrees.
+
+1. Connect the workers to the controller's Herdr Core session. Use trusted
+   peers, since a Core connection permits remote execution. Run the same
+   version of cenci on each host. The remote Core process needs `cenci`,
+   `herdr-core`, Git and the worker's container runtime on its `PATH`.
+2. On each worker, prepare a GitHub clone with the correct `origin`, its
+   sandbox image, GitHub access and the client credentials you intend to use.
+   Keep the checkout current. The controller sends a ticket request over
+   Core, with no transfer of files, credentials or local changes.
+3. Use a single submission path per repository. Keep automatic pickup for
+   those repositories disabled on the controller and workers. A detected
+   overlapping dispatch loop, tracked ticket or reserved dispatch job blocks
+   placement. An offline peer's independent work and untracked sessions
+   cannot be discovered.
+4. On the controller, run `cenci fleet machines` in the desired Core session.
+   Copy each worker's name and Core ID into
+   `$XDG_CONFIG_HOME/cenci/fleet.json` (default `~/.config/cenci/fleet.json`).
+   Create this file on the controller only. Use a regular file owned by you
+   (mode `0600` recommended), with no group or other write access to the file
+   or its containing directories. Substitute your own IDs and checkout roots
+   for these examples.
+
+```json
+{
+  "workers": [
+    {
+      "name": "build-a",
+      "id": "0123456789abcdef0123456789abcdef",
+      "slots": 2,
+      "agents": ["claude", "codex"],
+      "repos": {"acme/widgets": "/srv/widgets"}
+    },
+    {
+      "name": "build-b",
+      "id": "fedcba9876543210fedcba9876543210",
+      "slots": 1,
+      "agents": ["codex"],
+      "repos": {"acme/widgets": "/home/dev/src/widgets"}
+    }
+  ]
+}
+```
+
+Run from the controller's clone to infer the GitHub repository, or use
+`--repo owner/name` anywhere. The agent defaults to the controller's
+`defaultAgent` (built-in `claude`). All public commands accept `--json`.
+
+```sh
+cenci fleet status
+cenci fleet run refine 42 --repo acme/widgets --agent codex --dry-run
+cenci fleet run refine 42 --repo acme/widgets --agent codex
+cenci fleet run implement 57 --repo acme/widgets --agent codex --on build-b
+cenci fleet status --json
+```
+
+The dry run contacts workers and checks placement without reserving a slot
+or starting an agent. The controller considers connected workers with the
+registered Core ID, repository and agent. It takes the most free slots,
+breaking ties by machine name. `--on` restricts placement to one machine.
+Workers check their GitHub origin and tracked sandbox launch template. A
+real launch runs the workflow with the worker's built-in sandbox command
+through Herdr Core. Fleet has no host-launch or Remote Control override.
+
+The registry accepts 1–32 workers. Each worker's `slots` (1–1024) is a
+ceiling. Worker limits in `config.json` also apply, including
+`dispatch.concurrencyCap` (default 3), `repairReserve` and per-repository
+caps. Tracked runs, outstanding reservations and waiting repairs consume
+capacity. Status shows host usage. Use a job's dry run to check its
+repository-specific eligibility. A full fleet returns an error so you can
+retry later. There is no background queue or automatic fleet pickup.
+
+#### Reconnect or start the next stage
+
+An `active` result includes the verified terminal, for example
+`herdr-core attach build-a/t1`. Repeating a live request returns its existing
+assignment. `pending` means startup is unconfirmed. Keep the same controller
+and state directory across invocations. It records the assignment **before**
+sending the launch in `$XDG_STATE_HOME/cenci/fleet/assignments.json`
+(default `~/.local/state/cenci/fleet/assignments.json`).
+
+```sh
+cenci fleet reconcile
+cenci fleet run implement 42 --repo acme/widgets --agent codex
+cenci fleet release 42 --repo acme/widgets
+```
+
+Use `status` for a read-only view. `reconcile` saves confirmed launches
+and exits. A real `run` also refreshes assignments. After a confirmed exit,
+the ticket becomes `idle` and frees its slot. A subsequent `run` starts a
+new attempt on the same worker and checkout, including a change from
+refinement to implementation. Finish any required planning and approval on
+that checkout first. `release` forgets the pin only when idle or after
+verifying exit. It leaves the worker's checkout and worktrees intact.
+
+If a connection drops or a launch reply is lost, the controller retains
+the assignment. A worker it cannot verify appears unavailable or unknown.
+Other tickets can still use healthy workers. Restore the original Core
+identity, checkout and local run records, then use `reconcile`. A missing
+receipt or record alone never proves exit. An interrupted launch with no
+recoverable evidence requires manual investigation on that worker. There
+is no automatic migration, restart on another host or timeout that drops
+a claim. Keep the controller ledger intact while investigating.
+
 ### Refine and implement from Herdr Mobile
 
 Install Herdr Core on the machine that runs cenci and add that machine over

@@ -76,6 +76,8 @@ Details: docs/migrating-to-cenci.md in the cenci repo.
 		runBabysit(os.Args[2:])
 	case "dispatch":
 		runDispatch(os.Args[2:])
+	case "fleet":
+		os.Exit(runFleet(os.Args[2:]))
 	case "incident":
 		runIncident(os.Args[2:])
 	case "autonomy":
@@ -144,6 +146,7 @@ Commands:
                                      render a Claude print-mode worker's stream-json as text and stop it after its result so its tmux window closes (cenci run wraps the finite workers in it)
   babysit                            supervise an open PR until it merges or closes
   dispatch                           fleet auto-dispatch (enroll/unenroll/status/loop/plan-refined)
+  fleet                              place and monitor sandboxed workflows on Herdr machines
   incident run|verify|status|cancel|setup
                                      opt-in local Azure incident worker, identity verification, durable status and cancellation, identity setup (read-only preview, or --apply to create role assignments and write the config's auth)
   incident verify --config PATH [--propagation-wait D]

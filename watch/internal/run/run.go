@@ -74,6 +74,9 @@ type Opts struct {
 	// value stays tmux for dispatch and babysit; only the `cenci run` flag defaults to
 	// herdr (#1800).
 	Backend string
+	// RequireTrackedRepo binds a worker request to a tracked Herdr launch in
+	// this GitHub owner/repository. Empty preserves ordinary launch behavior.
+	RequireTrackedRepo string
 	// Ticket is the full skill argument: a ticket id or task description plus
 	// any additional context (e.g. "42 focus on the API layer"). It is
 	// substituted whole into {ticket}; only its first token drives the
@@ -396,6 +399,9 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	} else if remoteName != "" && !opts.DryRun {
 		reserving = &remote
 		name = runName(remote.Issue, remote.Workflow)
+	}
+	if opts.RequireTrackedRepo != "" && (request.tracked.Issue == 0 || !strings.EqualFold(request.tracked.key().Repo, opts.RequireTrackedRepo)) {
+		return errors.New("a tracked Herdr launch in the requested GitHub repository is required")
 	}
 	// A config request this launch cannot honor says so once, here, before either
 	// backend branch, and the run goes on without Remote Control (#1703).

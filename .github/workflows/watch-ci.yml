@@ -93,6 +93,7 @@ jobs:
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel|TestHerdrCoreObservations|TestHerdrCoreReopenOrdinaryRefine)$' -v -count=1
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test . -run '^TestHerdrCoreWatchCLI$' -v -count=1
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test . -run '^TestHerdrCoreFleetCLI$' -v -count=1
       - run: go build ./...
       - run: go build -o cenci .
       - run: ./plugin/hooks/test.sh

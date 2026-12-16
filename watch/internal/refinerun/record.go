@@ -145,7 +145,8 @@ const (
 	// same ID (tmux), or Core's terminal, the host process and the launch's
 	// process all match the evidence recorded at Confirm (schema 3 Herdr).
 	Active
-	// Exited: the launch is proven gone; the record was deleted.
+	// Exited: the launch is proven gone. Lookup deletes the record and
+	// Inventory leaves it in place.
 	Exited
 )
 
@@ -181,7 +182,7 @@ const (
 	// process start, the derived Core instance and the process carrying the
 	// launch ID. It is the only Active that is verified.
 	VerdictVerified
-	// VerdictExited: the run is proven gone; its record was deleted.
+	// VerdictExited: the run is proven gone. Inventory retains its record.
 	VerdictExited
 )
 
