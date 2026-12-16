@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -7865,13 +7866,28 @@ type adoptionEnv struct {
 	seeded  supervisionRecord
 }
 
+// newAdoptionEnv seeds the record the way the daemon leaves it once it recorded the
+// child it started (#1888): this process is that child, so the arm under test is the
+// one the record names.
 func newAdoptionEnv(t *testing.T, requester, parent procID, origin string) *adoptionEnv {
+	t.Helper()
+	return newAdoptionEnvChild(t, requester, parent, origin, selfProc())
+}
+
+// newAdoptionEnvChild is newAdoptionEnv with the record's child set to child; the
+// zero child leaves the record as the daemon writes it before it records the child.
+func newAdoptionEnvChild(t *testing.T, requester, parent procID, origin string, child procID) *adoptionEnv {
 	t.Helper()
 	e := &adoptionEnv{armEnv: newArmEnv(t)}
 	e.mkdir()
 	_, seeded, err := e.sup().request("o/r", "42", origin, requester)
 	if err != nil {
 		t.Fatalf("seed the daemon's record: %v", err)
+	}
+	if child != (procID{}) {
+		if err := e.sup().spawned("o/r", "42", seeded.Generation, child); err != nil {
+			t.Fatalf("seed the daemon's record of its child: %v", err)
+		}
 	}
 	e.seeded = seeded
 	inner := execGh
@@ -7934,31 +7950,51 @@ func TestRun_DaemonChildAdoptionCosts(t *testing.T) {
 
 	// Four probes: this process's identity for the request, the parent's identity for
 	// the adoption, the confirming fake's own identity (it plays the supervisor) and
-	// the one owner-liveness read that sees the confirmation.
+	// the one owner-liveness read that sees the confirmation. Binding the adoption to
+	// the recorded child (#1888) adds none: adoptable compares the record's child with
+	// the identity this process already read for the request, and a record that names
+	// the child never enters the bounded re-read.
 	const wantProbes = 4
 	if len(e.ghCalls) != 2 || e.started.Load() != 1 || probes != wantProbes {
 		t.Errorf("gh calls %v, starts %d, probes %d; want 2 gh calls, 1 start and %d probes", e.ghCalls, e.started.Load(), probes, wantProbes)
 	}
 }
 
-// Q&A 1: every other record is classified as before. A record is adopted only when
-// it is requested, requested by this process's live parent, from a launch origin,
-// names no child and is inside the arming grace; a zero parent never adopts.
+// Q&A 1, #1888: every other record is classified as before. A record is adopted only
+// when it is requested, requested by this process's live parent, from a launch
+// origin, names this process as its child and is inside the arming grace; a zero
+// parent never adopts. Every in-flight answer is immediate: a record that cannot be
+// the daemon's, or that already names another process, is never waited on. The rows
+// whose record names no child prove it is the parent and origin rules, not the
+// child, that keep the arm from the bounded re-read.
 func TestRun_RecordRequestedByANonParentIsInFlight(t *testing.T) {
 	parent := forwardedParent()
 	launchOrigin := originOf(forwardedLaunchID, procID{})
+	// Another process: the next pid, with this process's own start time, so only the
+	// pid tells it from this process.
+	otherChild := procID{PID: os.Getpid() + 1, Start: selfProc().Start}
 	for _, tc := range []struct {
 		name       string
 		origin     string
 		seedParent procID // the parent seam
+		noChild    bool   // the record names no child, as before the daemon records it
 		setup      func(t *testing.T, e *adoptionEnv)
 		wantOut    string
 		wantGen    int64
+		// wantChild, when set, is the child the row seeded: an in-flight arm must leave
+		// the record naming it. The zero value is a row that seeds no such child.
+		wantChild procID
 	}{
-		{name: "requested by someone else", origin: launchOrigin, seedParent: procID{PID: parent.PID, Start: parent.Start + "9"}, wantOut: OutcomePending, wantGen: 1},
-		{name: "a zero parent", origin: launchOrigin, seedParent: procID{}, wantOut: OutcomePending, wantGen: 1},
-		{name: "a host arm's process origin", origin: originOf("", parent), seedParent: parent, wantOut: OutcomePending, wantGen: 1},
-		{name: "a record that already names a child", origin: launchOrigin, seedParent: parent, wantOut: OutcomePending, wantGen: 1,
+		{name: "requested by someone else", origin: launchOrigin, seedParent: procID{PID: parent.PID, Start: parent.Start + "9"}, noChild: true, wantOut: OutcomePending, wantGen: 1},
+		{name: "a zero parent", origin: launchOrigin, seedParent: procID{}, noChild: true, wantOut: OutcomePending, wantGen: 1},
+		{name: "a host arm's process origin", origin: originOf("", parent), seedParent: parent, noChild: true, wantOut: OutcomePending, wantGen: 1},
+		{name: "child names another process", origin: launchOrigin, seedParent: parent, wantOut: OutcomePending, wantGen: 1, wantChild: otherChild,
+			setup: func(t *testing.T, e *adoptionEnv) {
+				if err := e.sup().spawned("o/r", "42", 1, otherChild); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "child names this process", origin: launchOrigin, seedParent: parent, wantOut: OutcomeConfirmed, wantGen: 1,
 			setup: func(t *testing.T, e *adoptionEnv) {
 				if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
 					t.Fatal(err)
@@ -7982,12 +8018,18 @@ func TestRun_RecordRequestedByANonParentIsInFlight(t *testing.T) {
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			e := newAdoptionEnv(t, parent, tc.seedParent, tc.origin)
+			child := selfProc()
+			if tc.noChild {
+				child = procID{}
+			}
+			e := newAdoptionEnvChild(t, parent, tc.seedParent, tc.origin, child)
 			if tc.setup != nil {
 				tc.setup(t, e)
 			}
 
+			began := time.Now()
 			res, err := e.arm()
+			elapsed := time.Since(began)
 
 			if res.Outcome != tc.wantOut || res.Generation != tc.wantGen {
 				t.Fatalf("Arm = %+v, %v; want %s at generation %d", res, err, tc.wantOut, tc.wantGen)
@@ -8000,6 +8042,19 @@ func TestRun_RecordRequestedByANonParentIsInFlight(t *testing.T) {
 				if readErr != nil || !exists || rec.Generation != 1 || rec.Requester != parent {
 					t.Errorf("record = %+v (exists %v, err %v), want generation 1 with its original requester untouched", rec, exists, readErr)
 				}
+				if tc.wantChild != (procID{}) && (rec.Child.PID != tc.wantChild.PID || rec.Child.Start != tc.wantChild.Start) {
+					t.Errorf("record child = %+v, want the seeded child %+v left unchanged", rec.Child, tc.wantChild)
+				}
+				// The answer is immediate: nothing here is the daemon's child still to
+				// be recorded, so the bounded re-read never starts.
+				if elapsed >= adoptionChildWait {
+					t.Errorf("the in-flight answer took %v, want it without the %v re-read", elapsed, adoptionChildWait)
+				}
+			}
+			if tc.wantOut == OutcomeConfirmed && tc.wantGen == 1 {
+				if rec := e.requireRecord(supConfirmed, 1); rec.Requester != selfProc() {
+					t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, selfProc())
+				}
 			}
 		})
 	}
@@ -8009,9 +8064,17 @@ func TestRun_RecordRequestedByANonParentIsInFlight(t *testing.T) {
 // time (capacity.ProbeProcess off Linux): aliveness only, the start always empty.
 func noStartProbe(t *testing.T) {
 	t.Helper()
+	fixedStartProbe(t, "")
+}
+
+// fixedStartProbe is the supervision probe of a host that reads start for every
+// process (aliveness as the real probe judges it); an empty start is a host that
+// reads none.
+func fixedStartProbe(t *testing.T, start string) {
+	t.Helper()
 	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
 		_, alive := capacity.ProbeProcess(pid)
-		return "", alive
+		return start, alive
 	}))
 }
 
@@ -8046,14 +8109,32 @@ func TestRun_OneSidedStartTimeIsNotAdopted(t *testing.T) {
 		name      string
 		requester procID
 		parent    procID
+		// child is the record's child; the zero value is this process as the probe
+		// reads it. selfStart, when set, is the start time the probe reads for every
+		// process (this one included); empty is a host that reads none.
+		child     procID
+		selfStart string
 	}{
 		{name: "record has a start, parent has none", requester: procID{PID: ppid, Start: "123"}, parent: procID{PID: ppid}},
 		{name: "record has none, parent has a start", requester: procID{PID: ppid}, parent: procID{PID: ppid, Start: "123"}},
 		{name: "starts differ", requester: procID{PID: ppid, Start: "123"}, parent: procID{PID: ppid, Start: "124"}},
+		// #1888: the same two one-sided rules hold for the recorded child.
+		{name: "child has a start, this process reads none", requester: procID{PID: ppid}, parent: procID{PID: ppid},
+			child: procID{PID: os.Getpid(), Start: "123"}},
+		{name: "child has none, this process reads a start", requester: procID{PID: ppid}, parent: procID{PID: ppid},
+			child: procID{PID: os.Getpid()}, selfStart: "777"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			noStartProbe(t)
-			e := newAdoptionEnv(t, tc.requester, tc.parent, launchOrigin)
+			if tc.selfStart != "" {
+				fixedStartProbe(t, tc.selfStart)
+			} else {
+				noStartProbe(t)
+			}
+			child := tc.child
+			if child == (procID{}) {
+				child = selfProc()
+			}
+			e := newAdoptionEnvChild(t, tc.requester, tc.parent, launchOrigin, child)
 
 			res, err := e.arm()
 
@@ -8065,6 +8146,243 @@ func TestRun_OneSidedStartTimeIsNotAdopted(t *testing.T) {
 				t.Errorf("record = %+v (exists %v, err %v), want generation 1 with its original requester untouched", rec, exists, readErr)
 			}
 		})
+	}
+}
+
+// #1888: the record is taken over only by the process it names as its child. The
+// table drives requestAdopting directly: a record whose child is this process
+// (pid and start time) is adopted, keeping its generation and origin; every other
+// child (none, another pid, the same pid with another start time, a start time on one
+// side only) leaves the record exactly as it was, and the parent, origin and grace
+// rules keep their own verdicts.
+func TestRequestAdopting_AdoptsOnlyTheRecordedChild(t *testing.T) {
+	daemon := forwardedParent()
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	self := procID{PID: os.Getpid(), Start: "4242"}
+	selfNoStart := procID{PID: self.PID}
+	for _, tc := range []struct {
+		name        string
+		origin      string
+		child       procID // the record's child; the zero value names none
+		self        procID // the adopting process
+		parent      procID // the adopting process's parent
+		later       time.Duration
+		wantVerdict armVerdict
+		wantGen     int64
+	}{
+		{name: "child is this process", origin: launchOrigin, child: self, self: self, parent: daemon, wantVerdict: verdictFresh, wantGen: 1},
+		{name: "child is this process, no start time on either side", origin: launchOrigin, child: selfNoStart, self: selfNoStart, parent: daemon, wantVerdict: verdictFresh, wantGen: 1},
+		{name: "no child recorded", origin: launchOrigin, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child is another pid", origin: launchOrigin, child: procID{PID: self.PID + 1, Start: self.Start}, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child is the same pid with another start", origin: launchOrigin, child: procID{PID: self.PID, Start: "4243"}, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child has a start, this process none", origin: launchOrigin, child: self, self: selfNoStart, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child has none, this process has a start", origin: launchOrigin, child: selfNoStart, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "a process origin, as a host arm writes", origin: originOf("", daemon), child: self, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "requested by someone other than the parent", origin: launchOrigin, child: self, self: self, parent: procID{PID: daemon.PID, Start: daemon.Start + "9"}, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "a zero parent", origin: launchOrigin, child: self, self: self, parent: procID{}, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "outside the arming grace", origin: launchOrigin, child: self, self: self, parent: daemon, later: armingLivenessGrace + time.Second, wantVerdict: verdictFresh, wantGen: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			e.mkdir()
+			if _, _, err := e.sup().request("o/r", "42", tc.origin, daemon); err != nil {
+				t.Fatalf("seed the daemon's record: %v", err)
+			}
+			if tc.child != (procID{}) {
+				if err := e.sup().spawned("o/r", "42", 1, tc.child); err != nil {
+					t.Fatalf("seed the recorded child: %v", err)
+				}
+			}
+			before, err := os.ReadFile(e.recordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.later > 0 {
+				pinSupervisionNow(t, supervisionNow().Add(tc.later))
+			}
+			childOrigin := originOf("", tc.self)
+
+			verdict, rec, err := e.sup().requestAdopting("o/r", "42", childOrigin, tc.self, tc.parent)
+
+			if err != nil || verdict != tc.wantVerdict || rec.Generation != tc.wantGen {
+				t.Fatalf("requestAdopting = verdict %d, generation %d, %v; want verdict %d at generation %d", verdict, rec.Generation, err, tc.wantVerdict, tc.wantGen)
+			}
+			after, readErr := os.ReadFile(e.recordPath())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			switch {
+			case tc.wantVerdict == verdictInFlight:
+				if !bytes.Equal(before, after) {
+					t.Errorf("the record was rewritten: before %s, after %s; want it untouched", before, after)
+				}
+				if rec.Requester != daemon {
+					t.Errorf("requester = %+v, want the daemon %+v kept", rec.Requester, daemon)
+				}
+			case tc.wantGen == 1:
+				if rec.State != supRequested || rec.Requester != tc.self || rec.Origin != tc.origin || rec.Child != tc.child {
+					t.Errorf("adopted record = %+v, want requested by %+v with the daemon's origin and its recorded child kept", rec, tc.self)
+				}
+			default:
+				if rec.Requester != tc.self || rec.Origin != childOrigin || rec.Child != (procID{}) {
+					t.Errorf("new record = %+v, want a fresh one for %+v with no child and its own origin", rec, tc.self)
+				}
+			}
+		})
+	}
+}
+
+// #1888 (two sandboxes, one daemon): a second arming child of the daemon that
+// resolves the same (repo, PR) but is not the recorded child never takes the record.
+// It answers in flight at once, and the first arm's record keeps the daemon as its
+// requester and its recorded child, byte for byte.
+func TestRun_SecondDaemonChildIsNotTheRecordedChild(t *testing.T) {
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("needs a `sleep` binary to stand in for the first sandbox's arming child")
+	}
+	first := exec.Command(sleepPath, "60")
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = first.Process.Kill()
+		_ = first.Wait()
+	})
+	firstChild := procOf(first.Process.Pid)
+	parent := forwardedParent()
+	e := newAdoptionEnvChild(t, parent, parent, originOf(forwardedLaunchID, procID{}), firstChild)
+	before, err := os.ReadFile(e.recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	began := time.Now()
+	res, armErr := e.arm()
+	elapsed := time.Since(began)
+
+	if res.Outcome != OutcomePending || res.Reason != reasonArmInFlight || res.Generation != 1 || e.started.Load() != 0 {
+		t.Fatalf("Arm = %+v, %v, starts %d; want the in-flight pending at generation 1 and no start", res, armErr, e.started.Load())
+	}
+	if elapsed >= adoptionChildWait {
+		t.Errorf("the in-flight answer took %v, want it without the %v re-read: the record already names a child", elapsed, adoptionChildWait)
+	}
+	rec, exists, readErr := e.sup().read("o/r", "42")
+	if readErr != nil || !exists || rec.Requester != parent || rec.Child != firstChild {
+		t.Errorf("record = %+v (exists %v, err %v), want the daemon as requester and %+v as child", rec, exists, readErr, firstChild)
+	}
+	if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(before, after) {
+		t.Errorf("the second child rewrote the first arm's record: before %s, after %s", before, after)
+	}
+}
+
+// #1888: the arming child can read the record before the daemon's child write
+// lands. It re-reads at supervisionPoll and adopts as soon as the record names it. The
+// write is made by a goroutine the child's first read releases, after that read has
+// left the store lock: a probe runs under the lock, so writing from it would block.
+func TestRun_DaemonChildWaitsForItsChildRecordThenAdopts(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnvChild(t, parent, parent, originOf(forwardedLaunchID, procID{}), procID{})
+	self := selfProc()
+
+	released := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(released) }) }
+	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		if pid == parent.PID { // the first read judging the record's requester
+			release()
+		}
+		return capacity.ProbeProcess(pid)
+	}))
+	var wg sync.WaitGroup
+	var recordErr error
+	var requesterBeforeChild procID // who requested the record when the child was recorded
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-released
+		if rec, _, err := e.sup().read("o/r", "42"); err == nil {
+			requesterBeforeChild = rec.Requester
+		}
+		for range 100 {
+			if recordErr = e.sup().spawned("o/r", "42", e.seeded.Generation, self); !errors.Is(recordErr, errSupervisionBusy) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	began := time.Now()
+	res, err := e.arm()
+	elapsed := time.Since(began)
+	release() // never leave the writer waiting if the arm never read the record
+	wg.Wait()
+
+	if recordErr != nil {
+		t.Fatalf("recording the child: %v", recordErr)
+	}
+	if requesterBeforeChild != parent {
+		t.Errorf("requester when the child was recorded = %+v, want the daemon %+v still: the arm took the record before the daemon named its child", requesterBeforeChild, parent)
+	}
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want confirmed at the daemon's generation %d once the child was recorded", res, err, e.seeded.Generation)
+	}
+	if elapsed >= adoptionChildWait {
+		t.Errorf("the arm took %v, want it to adopt as soon as the child was recorded, well inside the %v wait", elapsed, adoptionChildWait)
+	}
+	if rec := e.requireRecord(supConfirmed, e.seeded.Generation); rec.Requester != self {
+		t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, self)
+	}
+	if !slices.Equal(e.ghCalls, []string{"repo view", "pr view"}) || e.started.Load() != 1 {
+		t.Errorf("gh calls %v, supervisors started %d; want the repo lookup and the PR view, and 1 start", e.ghCalls, e.started.Load())
+	}
+}
+
+// #1888 (never recorded, and an old daemon's child-less record): the arming child
+// re-reads for at most adoptionChildWait and then ends pending exactly as an
+// in-flight arm does. The record stays requested by the daemon with no child and no
+// supervisor is started. The bound is asserted three ways: the number of re-reads is
+// capped by the poll period, the wait is not cut short, and the whole arm stays near
+// the bound (generous, for a loaded or -race run).
+func TestRun_DaemonChildWithNoRecordedChildEndsPendingWithinTheWait(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnvChild(t, parent, parent, originOf(forwardedLaunchID, procID{}), procID{})
+	var reads atomic.Int32
+	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		if pid == parent.PID { // one per read: each judges the record's requester
+			reads.Add(1)
+		}
+		return capacity.ProbeProcess(pid)
+	}))
+
+	began := time.Now()
+	res, err := e.arm()
+	elapsed := time.Since(began)
+	gotReads := int(reads.Load())
+
+	if res.Outcome != OutcomePending || res.Reason != reasonArmInFlight || res.Generation != 1 || e.started.Load() != 0 {
+		t.Fatalf("Arm = %+v, %v, starts %d; want the in-flight pending at generation 1 and no start", res, err, e.started.Load())
+	}
+	rec, exists, readErr := e.sup().read("o/r", "42")
+	if readErr != nil || !exists || rec.State != supRequested || rec.Requester != parent || rec.Child != (procID{}) {
+		t.Errorf("record = %+v (exists %v, err %v), want it requested by the daemon with no child", rec, exists, readErr)
+	}
+	if elapsed < adoptionChildWait {
+		t.Errorf("the arm took %v, want the whole %v wait for the daemon to record its child", elapsed, adoptionChildWait)
+	}
+	if elapsed >= adoptionChildWait+2*time.Second {
+		t.Errorf("the arm took %v, want it to end within about %v", elapsed, adoptionChildWait)
+	}
+	if maxReads := int(adoptionChildWait/supervisionPoll) + 1; gotReads < 2 || gotReads > maxReads {
+		t.Errorf("record reads = %d, want a re-read every %v and no more than %d inside %v", gotReads, supervisionPoll, maxReads, adoptionChildWait)
+	}
+}
+
+// #1888: the re-read must fit inside the daemon's own wait for the confirmation, or a
+// late adoption could never be answered confirmed.
+func TestAdoptionChildWait_FitsInsideTheConfirmWait(t *testing.T) {
+	if adoptionChildWait <= 0 || adoptionChildWait >= supervisionConfirmWait {
+		t.Errorf("adoptionChildWait = %v, supervisionConfirmWait = %v; want 0 < adoptionChildWait < supervisionConfirmWait", adoptionChildWait, supervisionConfirmWait)
 	}
 }
 
@@ -8384,6 +8702,121 @@ func TestAwaitForwarded_ReturnsAsSoonAsTheRecordSettles(t *testing.T) {
 	})
 }
 
+// #1888: the daemon records the child it started, and only on the record it asked
+// for. On a requested record of the arm's own generation ForwardedSpawned writes
+// the child's pid and the start time the probe reads for it and nothing else; in any
+// other state (a confirmed record whose owner is that very pid included, which the
+// store's own spawned() would take as a no-op), another generation or an invalid
+// pid it returns an error and leaves the record file byte for byte as it was.
+func TestForwardedSpawned_RecordsTheChildOnlyOnItsOwnRequestedRecord(t *testing.T) {
+	const childPID = 4242 // never signalled: only the injected probe reads it
+	for _, tc := range []struct {
+		name       string
+		pid        int
+		probeStart string
+		// setup moves the record to the state under test and returns the arm the
+		// call is made with.
+		setup     func(t *testing.T, arm ForwardedArm) ForwardedArm
+		wantErr   error
+		wantChild procID
+	}{
+		{name: "requested, own generation", pid: childPID, probeStart: "987654", wantChild: procID{PID: childPID, Start: "987654"}},
+		{name: "requested, no start time readable", pid: childPID, probeStart: "", wantChild: procID{PID: childPID}},
+		{name: "pending", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := forwardedStore(t).markPending(arm.Repo, arm.PR, arm.Generation); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "confirmed, owned by that very pid", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := forwardedStore(t).confirm(arm.Repo, arm.PR, arm.Generation, procID{PID: childPID, Start: "987654"}); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "refused", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := forwardedStore(t).refuse(arm.Repo, arm.PR, arm.Generation, "child said no"); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "stopped", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := StopSupervisionForTest(arm.Repo, arm.PR, arm.Generation); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "an older arm's generation", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, old ForwardedArm) ForwardedArm {
+				if err := StopSupervisionForTest(old.Repo, old.PR, old.Generation); err != nil {
+					t.Fatal(err)
+				}
+				if next, err := RequestForwarded(old.Repo, old.PR, forwardedLaunchID); err != nil || next.Generation != old.Generation+1 {
+					t.Fatalf("second request = %+v, %v", next, err)
+				}
+				return old
+			}},
+		{name: "pid 0", pid: 0, probeStart: "987654", wantErr: errSupervisionInvalid},
+		{name: "a negative pid", pid: -1, probeStart: "987654", wantErr: errSupervisionInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newArmEnv(t)
+			arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				arm = tc.setup(t, arm)
+			}
+			t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+				if pid == childPID {
+					return tc.probeStart, true
+				}
+				return capacity.ProbeProcess(pid)
+			}))
+			path := SupervisionRecordPathForTest("o/r", "42")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = ForwardedSpawned(arm, tc.pid)
+
+			after, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("ForwardedSpawned = %v, want %v", err, tc.wantErr)
+				}
+				if !bytes.Equal(before, after) {
+					t.Errorf("the record was rewritten: before %s, after %s; want it byte for byte as it was", before, after)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ForwardedSpawned: %v", err)
+			}
+			rec, exists, err := forwardedStore(t).read("o/r", "42")
+			if err != nil || !exists {
+				t.Fatalf("record read = (exists %v, err %v)", exists, err)
+			}
+			if rec.Child != tc.wantChild {
+				t.Errorf("child = %+v, want %+v", rec.Child, tc.wantChild)
+			}
+			if rec.State != supRequested || rec.Generation != arm.Generation || rec.Requester != arm.requester ||
+				rec.Origin != originOf(forwardedLaunchID, procID{}) || rec.Owner != (procID{}) || rec.Reason != "" {
+				t.Errorf("record = %+v, want it still requested by the daemon at generation %d with only the child added", rec, arm.Generation)
+			}
+		})
+	}
+}
+
 // Q&A 4: the reaper refuses only what it owns. It writes the not-adopted reason for
 // a record still requested by the daemon, the exited reason for a record whose
 // adopted requester is gone with no live child or whose pending child is gone, and
@@ -8392,7 +8825,11 @@ func TestRefuseForwardedOnExit_RefusesOnlyWhatTheReaperOwns(t *testing.T) {
 	dead := deadProc(t)
 	adopt := func(t *testing.T, arm ForwardedArm, requester procID) {
 		t.Helper()
-		// The daemon's record is adopted by a child whose parent is the daemon.
+		// The daemon records the child it started, which is the adopting process
+		// (#1888), and then that child adopts the record: its parent is the daemon.
+		if err := forwardedStore(t).spawned(arm.Repo, arm.PR, arm.Generation, requester); err != nil {
+			t.Fatalf("recording the daemon's child: %v", err)
+		}
 		if _, rec, err := forwardedStore(t).requestAdopting("o/r", "42", originOf(forwardedLaunchID, procID{}), requester, arm.requester); err != nil || rec.Generation != arm.Generation || rec.Requester != requester {
 			t.Fatalf("adoption = %+v, %v; want generation %d adopted by %+v", rec, err, arm.Generation, requester)
 		}
@@ -8405,7 +8842,17 @@ func TestRefuseForwardedOnExit_RefusesOnlyWhatTheReaperOwns(t *testing.T) {
 		wantWhy   string
 	}{
 		{name: "still requested by the daemon", setup: func(*testing.T, ForwardedArm) {}, want: true, wantState: supRefused, wantWhy: "not adopted"},
-		{name: "adopted, requester gone, no child", setup: func(t *testing.T, a ForwardedArm) { adopt(t, a, dead) }, want: true, wantState: supRefused, wantWhy: "child exited"},
+		// #1888: the daemon recorded the child it started, but nothing took the record
+		// over, so the daemon is still its requester and the child's exit is "not adopted".
+		{name: "still requested by the daemon, daemon-recorded child", setup: func(t *testing.T, a ForwardedArm) {
+			if err := ForwardedSpawned(a, dead.PID); err != nil {
+				t.Fatalf("ForwardedSpawned: %v", err)
+			}
+			if rec, _, err := forwardedStore(t).read(a.Repo, a.PR); err != nil || rec.Child.PID != dead.PID || rec.Requester != a.requester || rec.State != supRequested {
+				t.Fatalf("record = %+v (err %v), want it requested by the daemon and naming the child %d", rec, err, dead.PID)
+			}
+		}, want: true, wantState: supRefused, wantWhy: "not adopted"},
+		{name: "adopted, requester gone, only itself recorded as the child", setup: func(t *testing.T, a ForwardedArm) { adopt(t, a, dead) }, want: true, wantState: supRefused, wantWhy: "child exited"},
 		{name: "adopted, requester gone, child gone", setup: func(t *testing.T, a ForwardedArm) {
 			adopt(t, a, dead)
 			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, dead); err != nil {

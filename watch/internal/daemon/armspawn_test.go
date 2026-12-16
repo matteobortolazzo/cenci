@@ -33,6 +33,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -117,6 +118,11 @@ type armRecord struct {
 	State      string `json:"state"`
 	Origin     string `json:"origin"`
 	Reason     string `json:"reason"`
+	// Child is the process the daemon recorded as the one it started (#1888).
+	Child struct {
+		PID   int    `json:"pid"`
+		Start string `json:"start"`
+	} `json:"child"`
 }
 
 // decodeArmRecord decodes the record file bytes.
@@ -281,6 +287,7 @@ func installArmSeams(t *testing.T, pane armPaneFn, resolve armResolveFn, start f
 	calls := &armSeamCalls{stateDir: isolateArmEnv(t)}
 	installSelfExe(t, func() (string, error) { return fakeSelfExe, nil })
 	origPane, origResolve, origStart, origLive, origWait := armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors, armConfirmWait
+	origRecordChild := armRecordChild
 	armConfirmWait = testArmConfirmWait
 	armPaneIdentity = func(ctx context.Context, socket, p string) (armPaneInfo, error) {
 		calls.pane.Add(1)
@@ -299,6 +306,7 @@ func installArmSeams(t *testing.T, pane armPaneFn, resolve armResolveFn, start f
 	}
 	t.Cleanup(func() {
 		armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors, armConfirmWait = origPane, origResolve, origStart, origLive, origWait
+		armRecordChild = origRecordChild
 	})
 	return calls
 }
@@ -2829,11 +2837,21 @@ func TestForwardedArm_ReaperLogsOnlyTheRefusalItWrote(t *testing.T) {
 		t.Errorf("lines = %q, want both to name the refusal", lines)
 	}
 
-	// A confirmed record is left alone by the reaper: no refusal, no extra line.
+	// A confirmed record is left alone by the reaper: no refusal, no extra line. The
+	// supervisor confirms after the daemon recorded the child it started (#1888), as in
+	// production, so the confirmation is made inside the record-child seam, after the
+	// real record: confirming in the start fake would make the record refuse the child
+	// and log its own line.
 	buf.Reset()
 	armStartBabysit = func(cmd *exec.Cmd) error {
 		calls.start.Add(1)
-		return confirmAnd(realStart(t))(cmd)
+		return realStart(t)(cmd)
+	}
+	armRecordChild = func(arm babysit.ForwardedArm, pid int) error {
+		if err := babysit.ForwardedSpawned(arm, pid); err != nil {
+			return err
+		}
+		return confirmRequestedRecords(arm.PR)
 	}
 	resp = d.hostArmSpawn(armReqFor("o/r", 43))
 	if resp.Outcome != ipc.ArmOutcomeConfirmed {
@@ -2898,6 +2916,200 @@ func TestForwardedArm_ReaperLogsARefusalItCouldNotWrite(t *testing.T) {
 	}
 }
 
+// #1888: adoption is bound to the child the daemon started, so the daemon records
+// that child (pid and start time) in the record's child field right after it started
+// it and before the supervisor can confirm. The seam wrapper plays the production
+// order: the real record, then a look at the record file, then the supervisor's
+// confirmation. The child is a real process.
+func TestForwardedArm_RecordsTheStartedChildBeforeItConfirms(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), realStart(t))
+	var (
+		attempts    atomic.Int32
+		recordedPID int
+		atRecord    armRecord
+	)
+	armRecordChild = func(arm babysit.ForwardedArm, pid int) error {
+		attempts.Add(1)
+		recordedPID = pid
+		if err := babysit.ForwardedSpawned(arm, pid); err != nil {
+			return err
+		}
+		atRecord = armRecordOf(t, "o/r", "42")
+		return confirmRequestedRecords(arm.PR)
+	}
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if got := attempts.Load(); got != 1 {
+		t.Fatalf("armRecordChild calls = %d, want 1 for the one child that was started (reply %+v)", got, resp)
+	}
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+	started := calls.capturedCmd()
+	if started == nil || started.Process == nil || started.Process.Pid != recordedPID || recordedPID == os.Getpid() {
+		t.Fatalf("the seam was given pid %d, want the pid of the process that was started (%+v)", recordedPID, started)
+	}
+	if atRecord.State != "requested" || atRecord.Generation != 1 || atRecord.Child.PID != recordedPID {
+		t.Errorf("record when the child was recorded = %+v, want it still requested with child.pid %d: the supervisor had not confirmed yet", atRecord, recordedPID)
+	}
+	if runtime.GOOS == "linux" && atRecord.Child.Start == "" {
+		t.Errorf("record child = %+v, want the start time /proc reports for the child", atRecord.Child)
+	}
+	if end := armRecordOf(t, "o/r", "42"); end.State != "confirmed" || end.Child.PID != recordedPID {
+		t.Errorf("record after the reply = %+v, want it confirmed with the recorded child kept", end)
+	}
+	// The reaper sees the `true` child exit at once and leaves the confirmed record
+	// alone; give it time to be done with the state directory before cleanup.
+	time.Sleep(300 * time.Millisecond)
+}
+
+// #1888: when the daemon cannot record the child it fails closed. It writes one
+// always-on line (the PR, the repo, the generation and the package's path-free error,
+// never a launch ID), does not kill the child, still starts the reaper and waits, and
+// never answers confirmed, because nothing can adopt a record that names no child.
+// After the child exits the reaper refuses the record as not adopted. The failure is
+// the real ForwardedSpawned's own, for an invalid pid.
+func TestForwardedArm_ChildRecordFailureIsLoggedAndNeverConfirmed(t *testing.T) {
+	failRecord := func(attempts *atomic.Int32, got *error) {
+		armRecordChild = func(arm babysit.ForwardedArm, _ int) error {
+			attempts.Add(1)
+			*got = babysit.ForwardedSpawned(arm, 0)
+			return *got
+		}
+	}
+	requireOneFailureLine := func(t *testing.T, lines []string, recordErr error) {
+		t.Helper()
+		var failure []string
+		for _, line := range lines {
+			if strings.Contains(line, recordErr.Error()) {
+				failure = append(failure, line)
+			}
+			if strings.Contains(line, armTestLaunchID) || strings.Contains(line, fingerprintOf(armTestLaunchID)) {
+				t.Errorf("line %q carries the launch ID or its fingerprint", line)
+			}
+		}
+		if len(failure) != 1 {
+			t.Fatalf("lines naming the record failure %q = %d (all lines %q), want exactly 1", recordErr, len(failure), lines)
+		}
+		for _, must := range []string{`pr="42"`, `repo="o/r"`, "generation=1", "; the record cannot be adopted by the started child"} {
+			if !strings.Contains(failure[0], must) {
+				t.Errorf("failure line = %q, want it to contain %q", failure[0], must)
+			}
+		}
+		if strings.Contains(failure[0], "refused") {
+			t.Errorf("failure line = %q promises a refusal, which a stopped or moved record never gets", failure[0])
+		}
+		if stateHome := os.Getenv("XDG_STATE_HOME"); strings.Contains(failure[0], stateHome) {
+			t.Errorf("failure line = %q names the state directory, want the path-free error", failure[0])
+		}
+	}
+
+	t.Run("a child that hangs", func(t *testing.T) {
+		d := newArmSpawnTestDaemon()
+		d.cfg.Verbose = false
+		children := newHangingChildren(t, "o/r")
+		calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), children.start)
+		children.reapOnCleanup(t)
+		var attempts atomic.Int32
+		var recordErr error
+		failRecord(&attempts, &recordErr)
+		buf := captureLog(t)
+
+		resp := d.hostArmSpawn(validArmRequest())
+		lines := logLines(buf) // before the child is killed: the reaper's line comes later
+
+		if attempts.Load() != 1 || recordErr == nil {
+			t.Fatalf("armRecordChild calls = %d, error %v; want 1 call that failed (reply %+v)", attempts.Load(), recordErr, resp)
+		}
+		if resp.OK || resp.Outcome == ipc.ArmOutcomeConfirmed || (resp.Outcome != ipc.ArmOutcomePending && resp.Outcome != ipc.ArmOutcomeRefused) || resp.Generation != 1 {
+			t.Errorf("resp = %+v, want pending or refused at generation 1, never confirmed", resp)
+		}
+		requireOneFailureLine(t, lines, recordErr)
+		child := calls.capturedCmd().Process
+		if err := child.Signal(syscall.Signal(0)); err != nil {
+			t.Errorf("the child is gone after the failed record (%v), want it left running", err)
+		}
+
+		if err := child.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		if rec := awaitRecordState(t, "o/r", "42", "refused", 5*time.Second); rec.Reason != ReasonArmNotAdopted || rec.Child.PID != 0 {
+			t.Errorf("record after the child exited = %+v, want refused as %q with no child", rec, ReasonArmNotAdopted)
+		}
+	})
+
+	t.Run("a child that exits", func(t *testing.T) {
+		d := newArmSpawnTestDaemon()
+		d.cfg.Verbose = false
+		calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), realStart(t))
+		armConfirmWait = 3 * time.Second // the reply waits for the reaper's refusal, as in production
+		var attempts atomic.Int32
+		var recordErr error
+		failRecord(&attempts, &recordErr)
+		buf := captureLog(t)
+
+		resp := d.hostArmSpawn(validArmRequest())
+
+		if attempts.Load() != 1 || recordErr == nil {
+			t.Fatalf("armRecordChild calls = %d, error %v; want 1 call that failed (reply %+v)", attempts.Load(), recordErr, resp)
+		}
+		if want := nackGen(ReasonArmNotAdopted, 1); resp != want {
+			t.Errorf("resp = %+v, want %+v", resp, want)
+		}
+		if calls.start.Load() != 1 {
+			t.Errorf("starts = %d, want the one child", calls.start.Load())
+		}
+		requireOneFailureLine(t, logLines(buf), recordErr)
+		if rec := armRecordOf(t, "o/r", "42"); rec.State != "refused" || rec.Reason != ReasonArmNotAdopted || rec.Child.PID != 0 {
+			t.Errorf("record = %+v, want refused as %q with no child", rec, ReasonArmNotAdopted)
+		}
+	})
+}
+
+// #1888 (a spawned child that exits before it is recorded): the record is still
+// requested by the daemon, so the reaper refuses it as not adopted and the reply is
+// that refusal, never confirmed. The start fake returns only once the probe reports the
+// child gone (a zombie, still unreaped, keeps its start time), so the child is dead
+// before the daemon records it, and the record then names that process.
+func TestForwardedArm_ChildExitedBeforeItWasRecordedIsRefusedNotAdopted(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	inner := realStart(t)
+	var startedPID int
+	start := func(cmd *exec.Cmd) error {
+		if err := inner(cmd); err != nil {
+			return err
+		}
+		startedPID = cmd.Process.Pid
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, alive := capacity.ProbeProcess(startedPID); !alive {
+				return nil
+			}
+			if time.Now().After(deadline) {
+				return errors.New("the stand-in child did not exit")
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+	armConfirmWait = 3 * time.Second
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if want := nackGen(ReasonArmNotAdopted, 1); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+	rec := armRecordOf(t, "o/r", "42")
+	if rec.State != "refused" || rec.Reason != ReasonArmNotAdopted {
+		t.Errorf("record = %+v, want refused as %q", rec, ReasonArmNotAdopted)
+	}
+	if startedPID == 0 || rec.Child.PID != startedPID {
+		t.Errorf("record child = %+v, want the process that was started (%d), recorded although it had already exited", rec.Child, startedPID)
+	}
+}
+
 // installCountingGh puts a `gh` first on PATH that logs each call and fails: the
 // daemon's arm path must never run one (the arming child's host `gh repo view` is
 // the only call, constraint 1). It returns the call-log path.
@@ -2926,22 +3138,30 @@ func TestForwardedArm_SeamCounts(t *testing.T) {
 	const (
 		wantStarts = 1
 		// wantProbes counts the daemon's own supervision-record probes for the
-		// arm: its identity when it writes the record, and the owner's liveness
-		// when the wait reads the confirmed record. The count is exact by design, not
-		// by timing: the start fake confirms before it returns, so the wait's first
-		// poll sees the confirmed record and reads the owner once, and a fake starts
-		// no process, so no reaper probes either.
-		wantProbes = 2
+		// arm: its identity when it writes the record, the started child's start
+		// time when it records the child (#1888), and the owner's liveness when the
+		// wait reads the confirmed record. The count is exact by design, not by
+		// timing: the supervisor's confirmation is made inside the record-child seam,
+		// after the child record and before the reaper exists, so the wait's first poll
+		// sees the confirmed record and reads the owner once, and the reaper, which
+		// starts after the confirmation, leaves a confirmed record alone and probes
+		// nothing.
+		wantProbes = 3
 	)
 	d := newArmSpawnTestDaemon()
 	var probes, fakeProbes atomic.Int32
-	start := func(cmd *exec.Cmd) error {
+	// The child is a real process (the child record is made only for a started one),
+	// which confirms nothing itself.
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), realStart(t))
+	armRecordChild = func(arm babysit.ForwardedArm, pid int) error {
+		if err := babysit.ForwardedSpawned(arm, pid); err != nil {
+			return err
+		}
 		before := probes.Load()
-		err := confirmAnd(nil)(cmd) // the supervisor's own confirmation, not the daemon's
+		err := confirmRequestedRecords(arm.PR) // the supervisor's own confirmation, not the daemon's
 		fakeProbes.Store(probes.Load() - before)
 		return err
 	}
-	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
 	restore := babysit.SetSupervisionProbeForTest(func(pid int) (string, bool) {
 		probes.Add(1)
 		return capacity.ProbeProcess(pid)
@@ -2957,6 +3177,10 @@ func TestForwardedArm_SeamCounts(t *testing.T) {
 		t.Fatalf("resp = %+v, want confirmed", resp)
 	}
 	daemonProbes := int(probes.Load() - fakeProbes.Load())
+	// The reaper sees the `true` child exit at once and leaves the confirmed record
+	// alone. An absence cannot be awaited: give it time to be done with the state
+	// directory before the test's cleanup removes it.
+	time.Sleep(300 * time.Millisecond)
 	t.Logf("seam counts for one confirmed forwarded arm: starts=%d probes=%d gh calls=%d pane reads=%d resolves=%d wall time=%v",
 		calls.start.Load(), daemonProbes, len(readCallLog(t, ghLog)), calls.pane.Load(), calls.resolve.Load(), elapsed)
 	if got := calls.start.Load(); got != wantStarts {

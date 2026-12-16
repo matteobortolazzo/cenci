@@ -217,20 +217,38 @@ func reportedSupervision(rec supervisionRecord) (state, reason string, stale boo
 	return rec.State, rec.Reason, false
 }
 
-// adoptable reports whether rec is the daemon's forwarded-arm record and parent is
-// the daemon that wrote it (#1786): requested, requested by that very process
-// (pid and start time, so a reused pid is not it), from a launch origin (a host
-// arm's process origin is never adoptable), naming no child yet and still inside
-// the arming grace. A zero parent (no pid) never adopts. Where a start time cannot
-// be read (anything but Linux) both sides carry an empty start and the pid alone
-// identifies the parent, as capacity.ProcessGone judges liveness; a start time on one
-// side only never matches, so a Linux daemon's record is never adopted by a child
-// that read none. The caller holds the store lock.
-func adoptable(rec supervisionRecord, parent procID) bool {
+// daemonRecord reports whether rec is the record the daemon wrote for a forwarded
+// arm and parent is the daemon that wrote it (#1786): requested, requested by that
+// very process (pid and start time, so a reused pid is not it), from a launch origin
+// (a host arm's process origin is never the daemon's) and still inside the arming
+// grace. A zero parent (no pid) matches nothing. Where a start time cannot be read
+// (anything but Linux) both sides carry an empty start and the pid alone identifies
+// the parent, as capacity.ProcessGone judges liveness; a start time on one side only
+// never matches, so a Linux daemon's record is never taken by a child that read none.
+// The caller holds the store lock.
+func daemonRecord(rec supervisionRecord, parent procID) bool {
 	return parent.PID > 0 &&
 		rec.State == supRequested && rec.Requester == parent &&
-		strings.HasPrefix(rec.Origin, "launch:") && rec.Child == procID{} &&
+		strings.HasPrefix(rec.Origin, "launch:") &&
 		supervisionNow().Sub(rec.UpdatedAt) < armingLivenessGrace
+}
+
+// awaitingDaemonChild reports whether rec is the parent's daemon record and the
+// daemon has not recorded the child it started yet (#1888): the one state in which
+// the arming child re-reads for adoptionChildWait. A record that names any child,
+// this process or another, is never waited on.
+func awaitingDaemonChild(rec supervisionRecord, parent procID) bool {
+	return daemonRecord(rec, parent) && rec.Child == procID{}
+}
+
+// adoptable reports whether rec is the daemon's forwarded-arm record and self, the
+// adopting process, is the child the daemon started (#1888): the daemon's record
+// (daemonRecord) whose child is self, pid and start time. A record that names no
+// child, another process, or this pid with a start time on one side only is never
+// adopted, so the daemon never answers confirmed for a supervisor it did not start
+// for that request. The caller holds the store lock.
+func adoptable(rec supervisionRecord, parent, self procID) bool {
+	return self.PID > 0 && daemonRecord(rec, parent) && rec.Child == self
 }
 
 // request is requestAdopting for a caller whose parent is never the daemon: the
@@ -247,12 +265,15 @@ func (s *supervisionStore) request(repo, pr, origin string, requester procID) (a
 // both write nothing and return the record read. An unreadable record is
 // errSupervisionUnreadable and is left untouched.
 //
-// A record the daemon wrote for a forwarded arm (adoptable) is taken over by its
-// child instead of being written again (#1786): it keeps its generation and origin
-// and names requester, the arming child, as its requester, and the verdict is
-// verdictFresh. parent is the child's own parent process, never a value read from
-// the environment, so a record can only be adopted by the process the daemon
-// spawned, and only once: after it the requester is the child, not parent.
+// A record the daemon wrote for a forwarded arm is taken over by the child it
+// started instead of being written again (#1786, #1888): when adoptable holds, it
+// keeps its generation and origin and names requester, the arming child, as its
+// requester, and the verdict is verdictFresh. The record must name requester as its
+// child, which the daemon wrote right after it started the process, so only the
+// child the daemon started can take it over; a record that names no child yet or
+// another process is verdictInFlight, like any other arm in flight. parent is the
+// child's own parent process, never a value read from the environment, and the
+// adoption happens only once: after it the requester is the child, not parent.
 func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, parent procID) (armVerdict, supervisionRecord, error) {
 	name, n, err := supervisionKey(repo, pr)
 	if err != nil || !originPattern.MatchString(origin) || !validProc(requester) || requester.PID <= 0 {
@@ -273,7 +294,7 @@ func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, p
 			case liveOwner(rec):
 				verdict, out = verdictDuplicate, rec
 				return nil
-			case adoptable(rec, parent):
+			case adoptable(rec, parent, requester):
 				rec.Requester, rec.UpdatedAt = requester, supervisionNow().UTC()
 				if err := s.write(name, rec); err != nil {
 					return err
@@ -724,6 +745,30 @@ func AwaitForwarded(ctx context.Context, arm ForwardedArm, exited <-chan struct{
 	}
 }
 
+// ForwardedSpawned records the child the daemon started for the arm (#1888): pid and
+// the start time the supervision probe reads for it, written into the record's child
+// once, right after the start and before the daemon waits. Only a requested record
+// of the arm's own generation takes it, and adoptable then accepts that child alone.
+// Any other state (a confirmed record included, unlike spawned) or another generation
+// is errSupervisionStale and writes nothing, a pid that is not positive is
+// errSupervisionInvalid, and every error is this package's own path-free sentinel.
+// A child that already exited is recorded as the probe reads it (an empty start when
+// the pid is gone) and the record stays requested by the daemon, so the reaper still
+// refuses it as not adopted.
+func ForwardedSpawned(arm ForwardedArm, pid int) error {
+	if pid <= 0 {
+		return errSupervisionInvalid
+	}
+	child := procOf(pid)
+	return openSupervision(arm.dir).transition(arm.Repo, arm.PR, arm.Generation, func(rec *supervisionRecord) (bool, error) {
+		if rec.State != supRequested {
+			return false, errSupervisionStale
+		}
+		rec.Child = child
+		return true, nil
+	})
+}
+
 // RefuseForwarded refuses the arm's record with reason (a fixed, path-free text)
 // after the daemon failed to start the child, so the record never reads as an arm in
 // flight. Only a requested or pending record of the arm's own generation is
@@ -736,9 +781,11 @@ func RefuseForwarded(arm ForwardedArm, reason string) error {
 // (#1786), and reports whether it refused. Under the store lock, for the arm's own
 // generation only, it refuses:
 //   - a requested record still requested by the daemon (the child never adopted it),
-//     with notAdopted;
-//   - a requested record whose adopted requester is gone and whose child is missing
-//     or gone, with exited;
+//     with notAdopted: this includes one that names the child the daemon started
+//     (ForwardedSpawned) when that child exited without taking it over;
+//   - a requested record whose adopted requester and recorded child are both gone,
+//     with exited (an adopted record always names the adopting child, so its gone
+//     requester is normally that child itself);
 //   - a pending record whose child is gone (or never recorded), with exited.
 //
 // Every other record (confirmed, refused, stopped, a live requester or child) is

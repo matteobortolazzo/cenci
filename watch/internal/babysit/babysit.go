@@ -646,6 +646,16 @@ var (
 	supervisionPoll        = 25 * time.Millisecond
 )
 
+// adoptionChildWait bounds the arming child's re-read of its parent's record while
+// the daemon has not yet recorded the child it started (#1888). The daemon writes
+// that child within milliseconds of starting it, while the child first runs gh repo
+// view, so the first read normally already names it; the re-read, every
+// supervisionPoll, only covers the race. It stays well under supervisionConfirmWait
+// and the daemon's 4s armSpawnBudget, so an adoption that lands late still fits the
+// daemon's own wait for the confirmation. A record that names another child, or a
+// parent that is not the daemon, is never waited on.
+const adoptionChildWait = time.Second
+
 // awaitConfirmation is a test seam over defaultAwaitConfirmation, like
 // startSupervisor.
 var awaitConfirmation = defaultAwaitConfirmation
@@ -840,9 +850,11 @@ func selfProc() procID { return procOf(os.Getpid()) }
 
 // supervisionParent is this process's parent (pid and start time), the only
 // process whose requested record request may adopt (#1786): the daemon, for an
-// arming child it spawned. It is read from the process table, never from the
-// environment, so nothing a caller exports lets a `cenci babysit` skip the request
-// or take over a record. A test seam, like startSupervisor.
+// arming child it spawned. Adoption also needs the record to name this process as
+// the child the daemon started (#1888), so a sibling child of the same daemon cannot
+// take it. It is read from the process table, never from the environment, so
+// nothing a caller exports lets a `cenci babysit` skip the request or take over a
+// record. A test seam, like startSupervisor.
 var supervisionParent = func() procID { return procOf(os.Getppid()) }
 
 // procOf is pid's identity through the supervision probe; a start time that cannot
@@ -997,9 +1009,24 @@ func run(o Options) (ArmResult, error) {
 		sup := openSupervision(dir)
 		res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost}
 		self := selfProc()
-		// The record the daemon wrote for a forwarded arm is adopted here when the
-		// daemon is this process's parent (#1786); a shell-run arm cannot adopt.
-		verdict, rec, err := sup.requestAdopting(repo, o.PR, originOf(os.Getenv(sandbox.LaunchIDEnvName), self), self, supervisionParent())
+		// The record the daemon wrote for a forwarded arm is adopted here only when
+		// the daemon is this process's parent and the record names this process as
+		// the child the daemon started (#1786, #1888); a shell-run arm cannot adopt.
+		// The daemon records its child right after the start, so a first read can
+		// still see the parent's record with no child: it is read again every
+		// supervisionPoll for at most adoptionChildWait. A record that names
+		// another child, or one that is not the parent's launch-origin record, is
+		// in flight at once and never waited on.
+		parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
+		verdict, rec, err := sup.requestAdopting(repo, o.PR, origin, self, parent)
+		for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			time.Sleep(min(supervisionPoll, remaining))
+			verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
+		}
 		if err != nil {
 			return refusedArm(res, err.Error())
 		}

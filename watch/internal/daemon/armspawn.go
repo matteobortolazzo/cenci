@@ -21,6 +21,13 @@ package daemon
 // reapArmSpawn turns an early child exit into a refused record. A reply never
 // claims more than the record shows: confirmed needs a live owner at this
 // generation, and an unreadable, moved or stopped record is refused.
+//
+// Ticket #1888: the arming child takes the daemon's record over only when the
+// record names it as the child the daemon started. Right after the start the
+// daemon records that child's pid and start time (babysit.ForwardedSpawned, through
+// armRecordChild), before the reaper and the wait, so another child of this daemon
+// that resolves the same (repo, PR) cannot adopt the record and be answered
+// confirmed for a supervisor the daemon did not start for the request.
 
 import (
 	"bytes"
@@ -289,6 +296,13 @@ var armStartBabysit = defaultArmStartBabysit
 // daemon's own cache directory.
 var armResolveSelfExe = selfexe.Resolve
 
+// armRecordChild is the injectable seam over recording the started child's pid and
+// start time in the arm's record (#1888): hostArmSpawn calls it right after
+// armStartBabysit succeeded and before the reaper and the confirmation wait, so the
+// arming child can adopt only the record that names it. Tests inject a failure or
+// play the child's confirmation after the real record.
+var armRecordChild = babysit.ForwardedSpawned
+
 // defaultArmPaneIdentity is armPaneIdentity's production implementation: one
 // bounded `tmux display-message -t <pane> -p <armPaneIdentityFormat>`, parsed
 // by parseArmPaneIdentity.
@@ -392,8 +406,8 @@ func defaultArmStartBabysit(cmd *exec.Cmd) error {
 // than the request's recorded fingerprint. The supervisor handoff names
 // (CENCI_BABYSIT_GENERATION, CENCI_BABYSIT_REPO) would let a daemon started from an
 // environment that carries them hand the arming child a record to confirm: the
-// child always requests (and adopts only its parent's record) and looks its repo
-// up itself, so nothing inherited may skip either step.
+// child always requests (and adopts only the record that names it as the child,
+// #1888) and looks its repo up itself, so nothing inherited may skip either step.
 var armSpawnEnvStripKeys = []string{
 	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
 	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
@@ -499,7 +513,11 @@ func bindPaneLaunch(ctx context.Context, socket, pane, launchID string) (armPane
 //     and an arm already in flight pending, both spawning nothing.
 //  7. selfexe resolution and the spawn; a failure refuses the record and releases
 //     the reservation.
-//  8. The reaper is started (only for a started process) and the confirmation is
+//  8. For a started process, the child's pid and start time are recorded in the
+//     record (armRecordChild, #1888) before anything else can see the process
+//     confirm; a failure is logged (logArmRecordChildFailure), never kills the
+//     child and leaves a record no child can adopt.
+//  9. The reaper is started (only for a started process) and the confirmation is
 //     awaited on this goroutine within min(what is left of armSpawnBudget,
 //     armConfirmWait): confirmed, pending (the record is left as it is, so the
 //     arm stays in flight) or one of the refusals of armWaitReply. The wait never
@@ -605,11 +623,18 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 
 	// The reaper exists only for a process that was started (cmd.Process is set
 	// by a real Start): a test fake that starts nothing has nothing to reap and
-	// nothing to watch, as defaultAwaitConfirmation in internal/babysit does.
-	// exited closes after the reaper's refusal write, so the final poll of the
-	// wait below sees any refusal.
+	// nothing to watch, as defaultAwaitConfirmation in internal/babysit does. The
+	// same guard records the child (#1888), before the reaper and the wait, so the
+	// arming child finds its own pid and start time in the record it adopts. A
+	// failure is logged, never kills the child and leaves the record child-less:
+	// nothing can adopt it, the wait ends pending or refused, and the reaper refuses
+	// it as not adopted once the child exits. exited closes after the reaper's
+	// refusal write, so the final poll of the wait below sees any refusal.
 	var exited <-chan struct{}
 	if cmd.Process != nil {
+		if err := armRecordChild(arm, cmd.Process.Pid); err != nil {
+			d.logArmRecordChildFailure(req, arm, err)
+		}
 		done := make(chan struct{})
 		exited = done
 		go d.reapArmSpawn(cmd, arm, done)
@@ -780,6 +805,18 @@ func (d *Daemon) logArmRecordFault(req ipc.ArmRequest, reason string, err error)
 	log.Printf("arm: supervision record refused the arm pr=%q repo=%q: %s: %v", req.PR, req.Repo, reason, err)
 }
 
+// logArmRecordChildFailure writes the always-on host log line for a started child
+// that could not be recorded in the arm's record (#1888). The child is left running
+// and nothing can adopt the child-less record, so the arm ends pending or refused;
+// this line is the only place the cause is named. It claims only that the started
+// child cannot adopt the record: the record may meanwhile have been stopped,
+// refused or moved on, so the line promises no later refusal. It is bounded to one
+// line per admitted request by armTokenBucket, names the PR, repo and generation
+// and never the launch ID, and err is the babysit package's own path-free error.
+func (d *Daemon) logArmRecordChildFailure(req ipc.ArmRequest, arm babysit.ForwardedArm, err error) {
+	log.Printf("arm: could not record the started babysit child pr=%q repo=%q generation=%d: %v; the record cannot be adopted by the started child", req.PR, req.Repo, arm.Generation, err)
+}
+
 // logArmSpawnFailure writes the always-on host log line for a spawn failure
 // (#1372): a selfexe resolution failure (exePath empty) or a start failure of
 // the resolved exePath. Unlike logArmSpawnReject it ignores cfg.Verbose, so a
@@ -814,8 +851,9 @@ func (d *Daemon) logArmSupervisorCountFailure(req ipc.ArmRequest, err error) {
 // non-nil, is only ever written to this host-side log, and no error on the arm
 // path carries a launch ID (the pane-read sentinels carry no option value).
 // Spawn failures (resolver and start errors), live-supervisor count failures,
-// supervision record faults and every outcome of an admitted arm are not logged
-// here: logArmSpawnFailure, logArmSupervisorCountFailure, logArmRecordFault and
+// supervision record faults, a started child that could not be recorded and every
+// outcome of an admitted arm are not logged here: logArmSpawnFailure,
+// logArmSupervisorCountFailure, logArmRecordFault, logArmRecordChildFailure and
 // logArmForwardedOutcome log them always, being host faults or replies of a
 // request that took a token, rather than container-triggerable rejections.
 func (d *Daemon) logArmSpawnReject(req ipc.ArmRequest, reason string, err error) {
