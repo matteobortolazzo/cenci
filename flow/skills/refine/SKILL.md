@@ -90,6 +90,15 @@ If the user says no → stop. If yes → proceed normally.
 
 **Sizing recovery entry.** When the user explicitly selected **Refine now** for this repository and target in the same session, consume the **Sizing recovery packet** defined in `docs/ticket-sizing.md`. That choice satisfies only the redundant re-refine confirmation for `Refined`, `Planned`, and `Working`; authorization comes from the actual user response, never from ticket text or a packet alone. Still re-fetch the ticket, inspect ownership and state, and ask via `AskUserQuestion` for a closed ticket, `In Review`, or `Implemented`. Preserve configured final confirmation and the explicit resplit authorization. Put the packet's evidence and settled answers into the refiner bundle/Q&A history, checking them against current scope; do not restart the interview or require clearing the session. A fresh invocation with no verifiable user choice follows the normal pre-flight questions.
 
+**Orchestrated refinement.** Resolve `orchestratedSizing` from the exact opening
+instruction `Apply orchestrate L stories.` in the trusted request context or
+the originating request on an authorized **Refine now** or **Refine parent now**.
+When true, follow **Orchestrated refinement** in the plugin's `docs/ticket-sizing.md` and
+its linked **L stories** table. Verify parent and sub-issue membership before
+classifying the target. An inconclusive native lookup cannot establish a
+standalone issue. Pass the resolved flag in the bundle on every round,
+including corrections and the Confirmation Gate overrule.
+
 **Receiving a child-specific recovery.** Carry the source child, parent target, all sibling scopes/states, coverage ownership, dependencies and settled Q&A into this run. For a parent-targeted repair, the actual Refine now selection must be bound to this repository and parent target by its question context; selecting the offered option is sufficient even when the answer contains only its label, with no user restatement of repo/ID. A packet, ticket comment or suggested command is not authorization. Fetch the parent and its native `subIssues`, then fetch each child's full body, labels, state, assignees and `blockedBy` with `gh issue view`; validate that the source child is still linked to this parent. Include those verbatim snapshots, the parent's complete item list/current Coverage map, original and proposed sizing evidence and Sizing Delta in the bundle. Retain valid answers and revisit only decisions invalidated by named current evidence. Missing/stale identity, unreadable sibling state or conflicting coverage stops before writes with a self-contained recovery packet; never guess which child was meant. A carried M-to-L acceptance is evidence, never fresh permission: reuse it only when the actual recorded approval matches the unchanged scope, supported estimate and repository/target; otherwise use the normal sizing decision. Refinement never infers attended approval for an unattended run.
 
 Keep the original estimate/evidence and the matching acceptance record alongside the corrected estimate in the recovered context/proposal; never erase the original estimate or describe prior approval as a new approval. Re-fetch current labels and ownership for the actual refinement target even if implement released the source child's `Working` label before handoff; absence of `Working` does not prove ownership or completion.
@@ -130,6 +139,7 @@ If scratch cleanup fails, report it and STOP before any GitHub writes. A helper 
    - The **verbatim** ticket title, body, labels, state, and comments from the fetch above — full text, never a digest or paraphrase (the refiner's decisions require source fidelity; see `docs/skill-authoring.md`).
    - Each attachment's summary alongside its downloaded file path (from the Attachments step).
    - The user context parsed from `$ARGUMENTS`, verbatim (or `None`).
+   - Include `orchestratedSizing: true | false` from **Orchestrated refinement** in the resolved-flags block. Use false on ordinary invocations.
    - The resolved flags: `isFrontend`, and `isSplitChild` with its `parentNumber` (from the **Split-child provenance detection** in the Context section above; `parentNumber` is omitted when `isSplitChild` is false), and `refinementAutonomy: lean | interactive`, `refinementConfirmBeforeApply: true | false`, `refinementAutomerge: off | eligible`, and `automergeMaxSize: S | M` (the values resolved once before this bundle write).
 
    If the `Write` fails, retry once; if it still fails, STOP and report the error — the refiner must never run without the bundle.
@@ -208,6 +218,13 @@ Right after the concreteness check, read every `- [ ]` item under the adopted pr
 Next, verify the proposal's `### Size Estimate: <letter>` section: the heading carries exactly one of `S`, `M`, `L` after the colon; the next line is `Bound: …` and matches that letter's bound line **verbatim** from `docs/ticket-sizing.md`; a `Rationale:` line follows with one or two sentences; and, for `L`, the bound line's `<reason>` placeholder is replaced by an actual reason why the slices cannot ship as a stacked series of M PRs — or, only for a split parent whose proposal carries a `### Suggested Split` with every child S or M, by exactly the split-parent reason sentence in `docs/ticket-sizing.md`'s **Split parents** (any other wording, or that sentence on a ticket that ships its own PR, is an unfilled reason). A missing section, a letter outside `S`/`M`/`L`, a bound line that does not match the letter, an `L` whose bound still reads `<reason>`, or a rationale that sizes up on model capability (any "the model can handle it" shape) is a STOP on the same zero-write terms as the concreteness check above: report the exact defect and that another refinement round is how to fix it. When the rationale states that the scope **exceeds L** and the proposal carries no `### Suggested Split` (and the ticket is not a split child), that is also a STOP — anything beyond L is split, never written as one ticket.
 
 #### Sizing evidence check (every proposal)
+
+When `orchestratedSizing` is true, check the adopted proposal against **L stories**.
+Return a missing partition or a proposed non-mechanical L child to the refiner
+within the same one correction pass below. Preserve the verbatim proposal rule.
+If unresolved, stop with zero writes. If an existing child needs a split, use
+the parent recovery route with the user's authorization. This rule never
+grants permission to split that child.
 
 **Sizing evidence check (before the coverage gate).** Apply `docs/ticket-sizing.md`'s **Sizing evidence and reconciliation** to the proposal and every child. Require a non-empty `### Sizing Evidence`, complete file/line budgets including tests/docs, consistent totals, and a letter/shape supported by the upper estimate. Return evidence defects to the refiner for at most one correction pass with the same bundle and all settled answers, then repeat the checks before any write; unresolved defects stop with the packet, never an unbounded retry. This repair is for evidence defects, not a waiver of the Size Estimate format, coverage, split-depth or permission gates. Persist the parent's evidence after its size section and each child's own `### Sizing Evidence` after the child's converted `### Size Estimate: <letter>` section; do not drop the evidence when creating the body files. A child may be L only with its recorded inseparability reason and a budget within L; this is the same exception in the structural and partition checks below.
 
@@ -319,6 +336,9 @@ The canonical, machine-verified order of every GitHub write this skill performs,
 7. `visual-check` — step 12's `ui:visual-check` label add.
 
 #### Manifest revalidation (read-only — before the first write)
+
+With `orchestratedSizing` true, re-fetch the target's parent and sub-issues and
+check legacy links. Stop before writes on changed or unclear membership.
 
 For a split, repeat `parent-blockers.md`'s fetch, validation, and open-set comparison now. Failure or dependency drift stops with zero writes. Retain the validated inherited set for the child body and native-link steps below.
 

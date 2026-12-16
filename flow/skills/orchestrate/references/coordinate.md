@@ -129,6 +129,14 @@ owning workflow's gates take precedence. Require the worker to apply this rule
 before implementation even if no question appears. If it cannot honor that
 constraint, hand off before launch.
 
+Start the context of each interactive refinement and planning request with
+`Apply orchestrate L stories.` after the ID and any control tokens. Include
+it in every fresh session and recovery prompt. Direct the worker to read
+**L stories** here and **Orchestrated refinement** in the plugin's
+`docs/ticket-sizing.md`. For Codex, check that the sizing choice appears in
+the proposal before approval and survives the verified handoff. Keep the
+native `persist`, `apply` and dispatch arguments unchanged.
+
 Check each story that would ship a PR, including proposed children. Ignore
 the aggregate size of a tracking parent for this decision.
 Reconcile the worker's `Sizing Evidence` and any `Sizing Delta` against
