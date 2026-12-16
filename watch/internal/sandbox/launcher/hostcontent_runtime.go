@@ -77,7 +77,7 @@ func (e *Engine) hostContentIdentity(name string) (string, error) {
 }
 
 func (e *Engine) checkHostContentReuse(ctx launchCtx, mounts []reuseMount) error {
-	if ctx.Profile.Authorized {
+	if ctx.Profile.Authorized || ctx.requireRepoMount {
 		if err := checkHostProfileWorkspace(ctx.Scope, mounts); err != nil {
 			return err
 		}

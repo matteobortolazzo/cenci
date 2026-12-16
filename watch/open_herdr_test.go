@@ -4,10 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
 
 func TestOpenHerdrLaunchIdentity(t *testing.T) {
@@ -98,6 +101,57 @@ func TestOpenHerdrLaunchIdentity(t *testing.T) {
 	}
 	if calls := callLogLines(t, fakeTmuxLogPath(dir)); len(calls) != 0 {
 		t.Errorf("tmux calls from Herdr: %v", calls)
+	}
+}
+
+func TestOpenTrackedHerdrRequiresRepositoryScope(t *testing.T) {
+	repo := configuredRepoEnv(t, "{}")
+	dir := t.TempDir()
+	log := writeScriptedRuntimes(t, dir)
+	// Git worked at admission time but is unavailable in the new terminal.
+	exectest.WriteExecutable(t, filepath.Join(dir, "git"), "#!/bin/sh\nexit 1\n")
+	env, _, _ := openTestEnv(t, dir, writeAssetFixture(t))
+	cmd := exec.CommandContext(t.Context(), binaryPath, "open", "--", "/cenci:implement 42")
+	cmd.Dir = repo
+	cmd.Env = append(env, "TMUX=", "TMUX_PANE=", "HC_TERMINAL_ID=t7", "HC_TERMINAL_SOCKET=/private/core.sock",
+		runLaunchIDEnv+"="+suppliedRunLaunchID)
+	out, err := cmd.CombinedOutput()
+	awaitLaunchWatchdogs(t)
+	if err == nil || !strings.Contains(string(out), "repository") {
+		t.Errorf("missing checkout was not refused: %v, %s", err, out)
+	}
+	for _, line := range callLogLines(t, log) {
+		if strings.HasPrefix(line, "run ") || strings.HasPrefix(line, "exec -it ") || strings.HasPrefix(line, "build ") {
+			t.Fatalf("used a fallback workspace: %s", line)
+		}
+	}
+}
+
+func TestOpenTrackedHerdrReuseRequiresTheRequestedCheckout(t *testing.T) {
+	for _, matching := range []bool{false, true} {
+		repo := configuredRepoEnv(t, "{}")
+		source := repo
+		if !matching {
+			source = mkdirAll(t, t.TempDir(), filepath.Base(repo))
+		}
+		dir := t.TempDir()
+		log := writeScriptedRuntimes(t, dir)
+		env, _, socketDir := openTestEnv(t, dir, writeAssetFixture(t))
+		env = withRunningContainer(env, "claude", containerNameFor(repo), socketDir)
+		env = append(env, "TMUX=", "TMUX_PANE=", "HC_TERMINAL_ID=t7", "HC_TERMINAL_SOCKET=/private/core.sock",
+			runLaunchIDEnv+"="+suppliedRunLaunchID, "FAKE_REUSE_POSTURE=off|runc|0\n"+source+"::/workspace\n\n")
+		cmd := exec.CommandContext(t.Context(), binaryPath, "open", "--", "/cenci:implement 42")
+		cmd.Env, cmd.Dir = env, repo
+		out, err := cmd.CombinedOutput()
+		awaitLaunchWatchdogs(t)
+		_, attached := findLineWithPrefix(callLogLines(t, log), "exec -it ")
+		if matching {
+			if err != nil || !attached {
+				t.Fatalf("matching checkout did not attach: %v, %s", err, out)
+			}
+		} else if err == nil || !strings.Contains(string(out), "workspace") || attached {
+			t.Fatalf("wrong checkout was not refused before attach: %v, %s", err, out)
+		}
 	}
 }
 

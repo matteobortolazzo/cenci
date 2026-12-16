@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
@@ -42,11 +43,19 @@ func LoadWorkers(dir string) ([]Worker, error) {
 			agents[agent] = true
 		}
 		repos := make(map[string]string)
+		slugs := make(map[string]bool)
 		for repo, path := range w.Repos {
 			key := strings.ToLower(repo)
 			if !ValidRepo(key) || !validDir(path) || repos[key] != "" {
 				return nil, errors.New("invalid fleet repo, use owner/name and an absolute checkout path")
 			}
+			// A worker's sandbox containers and volumes are named by
+			// checkout basename, independently of the GitHub owner.
+			slug := sandbox.Slugify(filepath.Base(path))
+			if slugs[slug] {
+				return nil, errors.New("fleet checkouts on the same worker must have distinct sandbox names, rename a checkout directory")
+			}
+			slugs[slug] = true
 			repos[key] = path
 		}
 		cfg.Workers[i].Repos = repos

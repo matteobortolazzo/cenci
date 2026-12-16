@@ -428,9 +428,21 @@ The worker owns the agent, sandbox, Git checkout and worktrees.
    peers, since a Core connection permits remote execution. Run the same
    version of cenci on each host. The remote Core process needs `cenci`,
    `herdr-core`, Git and the worker's container runtime on its `PATH`.
+   Core can import its login shell's path. To check the worker's executables,
+   substitute its name for `build-a` and run the following command.
+
+   ```sh
+   herdr-core exec --on build-a -- /bin/sh -ec 'command -v cenci; command -v herdr-core; command -v git; command -v podman || command -v docker'
+   ```
+
 2. On each worker, prepare a GitHub clone with the correct `origin`, its
    sandbox image, GitHub access and the client credentials you intend to use.
-   Keep the checkout current. The controller sends a ticket request over
+   Give each checkout on a worker a distinct directory name. For example,
+   `/srv/team-a/tools` and `/srv/team-b/tools` would share a sandbox name.
+   Cenci lowercases names and replaces characters outside `a-z0-9_.-`
+   with dashes. A tracked launch also checks the running container's
+   `/workspace` mount before attaching. Keep the checkout current.
+   The controller sends a ticket request over
    Core, with no transfer of files, credentials or local changes.
 3. Use a single submission path per repository. Keep automatic pickup for
    those repositories disabled on the controller and workers. A detected
@@ -484,7 +496,9 @@ registered Core ID, repository and agent. It takes the most free slots,
 breaking ties by machine name. `--on` restricts placement to one machine.
 Workers check their GitHub origin and tracked sandbox launch template. A
 real launch runs the workflow with the worker's built-in sandbox command
-through Herdr Core. Fleet has no host-launch or Remote Control override.
+through Herdr Core. A configured model is supported. A template that
+changes the sandbox command or arguments makes the worker ineligible.
+Fleet has no host-launch or Remote Control override.
 
 The registry accepts 1–32 workers. Each worker's `slots` (1–1024) is a
 ceiling. Worker limits in `config.json` also apply, including

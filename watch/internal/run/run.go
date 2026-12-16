@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,8 +75,9 @@ type Opts struct {
 	// value stays tmux for dispatch and babysit; only the `cenci run` flag defaults to
 	// herdr (#1800).
 	Backend string
-	// RequireTrackedRepo binds a worker request to a tracked Herdr launch in
-	// this GitHub owner/repository. Empty preserves ordinary launch behavior.
+	// RequireTrackedRepo binds a worker request to a tracked Herdr launch
+	// with the built-in sandbox argv in this GitHub owner/repository.
+	// Empty preserves ordinary launch behavior.
 	RequireTrackedRepo string
 	// Ticket is the full skill argument: a ticket id or task description plus
 	// any additional context (e.g. "42 focus on the API layer"). It is
@@ -323,6 +325,19 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	if remoteName != "" {
 		if argv, err = insertRemoteControl(argv, remoteName); err != nil {
 			return err
+		}
+	}
+	if opts.RequireTrackedRepo != "" {
+		// A terminal and launch ID cannot prove which prompt or container
+		// an override selected. Check the effective command before LookPath
+		// replaces its first word, keeping the worker's model selection.
+		model := opts.Model
+		if model == "" {
+			model = cfg.Agents[agent].Model
+		}
+		want, err := builtinConfig().BuildCommand(agent, opts.Workflow, opts.Ticket, model, true)
+		if !sandbox || err != nil || !slices.Equal(argv, want) {
+			return errors.New("a tracked fleet launch requires the built-in sandbox workflow")
 		}
 	}
 	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
