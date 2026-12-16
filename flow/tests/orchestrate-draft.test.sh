@@ -181,6 +181,16 @@ def section(path, start, end=None):
 
 
 class Procedures(unittest.TestCase):
+    def test_launch_examples_keep_sizing_after_publication_controls(self):
+        codex = (skills / "orchestrate/codex.md").read_text()
+        for stage in ("refine", "implement"):
+            self.assertIn(f"`/plan $cenci:{stage} 42 Apply orchestrate L stories.`", codex)
+        handoff = section("orchestrate/references/coordinate.md", "## Hand off a draft", "## Learn while using cenci")
+        for command in ("/cenci:implement 42 --orchestrated=new",
+                        "/cenci:implement 42 --orchestrated=<sha256>",
+                        "/plan $cenci:implement 42"):
+            self.assertIn(f"`{command} --draft-handoff Apply orchestrate L stories.`", handoff)
+
     def test_implement_plan_uses_choices_without_other_workflows_wrapper(self):
         runtime = section("codex-runtime/SKILL.md", "### Persist step", "### Apply")
         self.assertIn("Implement is the exception", runtime)

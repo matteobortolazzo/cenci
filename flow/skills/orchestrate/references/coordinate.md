@@ -235,12 +235,21 @@ Finish independent checks in a verified sandbox with less access when possible.
 This route takes precedence over **Supervise** and **Merge**.
 
 1. Before starting implementation require the installed worker to support
-   `--draft-handoff`. Append it after the Claude ticket ID and any required
-   coordinator token on every launch, including approved resume. For Codex
-   use `/plan $cenci:implement 42 --draft-handoff` and verify the publication
-   limit survives human review, persist and fresh apply. It never grants
-   approval. If the limit arrives late or cannot be enforced, stop before
-   publication and hand off the saved plan or local worktree instead.
+   `--draft-handoff`. Put it after the ticket ID and any required coordinator
+   token, before the sizing sentence. Use it on every launch, including
+   approved resume. The publication limit never grants approval.
+
+   * For new Claude work use
+     `/cenci:implement 42 --orchestrated=new --draft-handoff Apply orchestrate L stories.`
+   * For an authorized Claude resume use
+     `/cenci:implement 42 --orchestrated=<sha256> --draft-handoff Apply orchestrate L stories.`
+     with the verified digest from **Claude implementation**.
+   * For Codex use
+     `/plan $cenci:implement 42 --draft-handoff Apply orchestrate L stories.`
+     and verify both choices survive human review, persist and fresh apply.
+
+   If the limit arrives late or cannot be enforced, stop before publication
+   and hand off the saved plan or local worktree instead.
 2. Keep the same branch and one draft PR (`gh pr create --draft`) only if
    publication gates pass. Verify the source issue's closing link, `isDraft`,
    head, holds and final `In Review` transition with `Working` and `Planned`
