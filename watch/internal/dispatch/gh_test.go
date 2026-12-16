@@ -10,11 +10,73 @@ import (
 
 // -- #852 AC6: execGh bounding -----------------------------------------------
 
+// shortGhTimeout and shortGhWaitDelay are the deadline and WaitDelay the timeout
+// tests run `gh` under instead of the production 60s and 5s, which would make
+// each such test wait 65 real seconds.
+const (
+	shortGhTimeout   = 500 * time.Millisecond
+	shortGhWaitDelay = 500 * time.Millisecond
+)
+
+// setGhCallBounds shortens the bounds execGh, execGhBounded and the open-PR page
+// loop apply, and restores the previous values when the test ends. The tests that
+// use it must not run in parallel.
+func setGhCallBounds(t *testing.T, timeout, waitDelay time.Duration) {
+	t.Helper()
+	prevTimeout, prevWaitDelay := ghCallTimeout, ghCallWaitDelay
+	ghCallTimeout, ghCallWaitDelay = timeout, waitDelay
+	t.Cleanup(func() { ghCallTimeout, ghCallWaitDelay = prevTimeout, prevWaitDelay })
+}
+
+// setGitCallWaitDelay shortens the WaitDelay execGit and execGitSeparate apply
+// and restores the previous value when the test ends. The tests that use it
+// must not run in parallel.
+func setGitCallWaitDelay(t *testing.T, waitDelay time.Duration) {
+	t.Helper()
+	prev := gitCallWaitDelay
+	gitCallWaitDelay = waitDelay
+	t.Cleanup(func() { gitCallWaitDelay = prev })
+}
+
+// TestGhProductionBoundsUnchanged pins the production bounds: the test seams
+// above let a test shorten the bounds execGh and execGit apply, so they must
+// never be able to change what ships. A change to any of these numbers is a
+// decision for production, not a side effect of speeding up a test.
+func TestGhProductionBoundsUnchanged(t *testing.T) {
+	if gitTimeout != 60*time.Second {
+		t.Errorf("gitTimeout = %v, want 60s", gitTimeout)
+	}
+	if gitWaitDelay != 5*time.Second {
+		t.Errorf("gitWaitDelay = %v, want 5s", gitWaitDelay)
+	}
+	if gitCallWaitDelay != gitWaitDelay {
+		t.Errorf("gitCallWaitDelay = %v, want the production gitWaitDelay %v outside a test that shortens it", gitCallWaitDelay, gitWaitDelay)
+	}
+	if ghTimeout != 60*time.Second {
+		t.Errorf("ghTimeout = %v, want 60s", ghTimeout)
+	}
+	if ghWaitDelay != 5*time.Second {
+		t.Errorf("ghWaitDelay = %v, want 5s", ghWaitDelay)
+	}
+	if ghCallTimeout != ghTimeout {
+		t.Errorf("ghCallTimeout = %v, want the production ghTimeout %v outside a test that shortens it", ghCallTimeout, ghTimeout)
+	}
+	if ghCallWaitDelay != ghWaitDelay {
+		t.Errorf("ghCallWaitDelay = %v, want the production ghWaitDelay %v outside a test that shortens it", ghCallWaitDelay, ghWaitDelay)
+	}
+	if maxOpenPRProbeDuration != 2*ghTimeout {
+		t.Errorf("maxOpenPRProbeDuration = %v, want %v", maxOpenPRProbeDuration, 2*ghTimeout)
+	}
+}
+
 // TestExecGh_TimeoutBounded covers AC6's "PATH-shimmed gh that sleeps past
-// ghTimeout returns bounded" requirement: a `gh` invocation that sleeps for
-// far longer than ghTimeout must be killed by the context deadline and
-// return well before the full sleep duration elapses, not hang for it.
+// the timeout returns bounded" requirement: a `gh` invocation that sleeps for
+// far longer than the deadline must be killed by the context deadline and
+// return well before the full sleep duration elapses, not hang for it. The
+// deadline is shortened (setGhCallBounds) so the test does not wait out the
+// production 60s; TestGhProductionBoundsUnchanged pins that default.
 func TestExecGh_TimeoutBounded(t *testing.T) {
+	setGhCallBounds(t, shortGhTimeout, shortGhWaitDelay)
 	shimDir := t.TempDir()
 	script := "#!/bin/sh\nsleep 120\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(shimDir, "gh"), []byte(script), 0o755); err != nil {
@@ -27,10 +89,13 @@ func TestExecGh_TimeoutBounded(t *testing.T) {
 	elapsed := time.Since(start)
 
 	if err == nil {
-		t.Fatal("expected execGh to return an error when gh is killed by ghTimeout")
+		t.Fatal("expected execGh to return an error when gh is killed by its timeout")
 	}
-	if elapsed >= 100*time.Second {
-		t.Fatalf("execGh took %v, want it bounded well within ghTimeout (%v), not the full 120s sleep", elapsed, ghTimeout)
+	if elapsed < ghCallTimeout {
+		t.Fatalf("execGh returned after %v, before its %v deadline: the shim was not what it waited for", elapsed, ghCallTimeout)
+	}
+	if elapsed >= 10*time.Second {
+		t.Fatalf("execGh took %v, want it bounded by its %v deadline (+ %v WaitDelay), not the full 120s sleep", elapsed, ghCallTimeout, ghCallWaitDelay)
 	}
 }
 
@@ -42,6 +107,7 @@ func TestExecGh_TimeoutBounded(t *testing.T) {
 // grandchild could stall a dispatch/reconcile pass indefinitely even though
 // gh itself finished.
 func TestExecGh_HungGrandchildHoldingStdout_ReturnsWithinWaitDelay(t *testing.T) {
+	setGhCallBounds(t, ghTimeout, shortGhWaitDelay)
 	shimDir := t.TempDir()
 	script := "#!/bin/sh\n(sleep 30 &) \nexit 0\n"
 	if err := os.WriteFile(filepath.Join(shimDir, "gh"), []byte(script), 0o755); err != nil {
@@ -60,11 +126,11 @@ func TestExecGh_HungGrandchildHoldingStdout_ReturnsWithinWaitDelay(t *testing.T)
 	if err == nil {
 		t.Fatal("execGh returned nil error; expected the documented WaitDelay-forced-close error")
 	}
-	if elapsed > 20*time.Second {
-		t.Fatalf("execGh took %v, want it to return well within ghTimeout thanks to WaitDelay (~%v)", elapsed, ghWaitDelay)
+	if elapsed > 10*time.Second {
+		t.Fatalf("execGh took %v, want it to return well within ghTimeout thanks to WaitDelay (~%v)", elapsed, ghCallWaitDelay)
 	}
-	if elapsed < ghWaitDelay {
-		t.Fatalf("execGh returned in %v, faster than ghWaitDelay (%v) -- test may not be exercising the intended lingering-grandchild path", elapsed, ghWaitDelay)
+	if elapsed < ghCallWaitDelay {
+		t.Fatalf("execGh returned in %v, faster than the WaitDelay (%v) -- test may not be exercising the intended lingering-grandchild path", elapsed, ghCallWaitDelay)
 	}
 }
 
@@ -100,6 +166,7 @@ func TestExecGh_SeparatesStdoutAndStderr(t *testing.T) {
 // classify as errGhTimeout via errors.Is, and return well before the full
 // sleep duration elapses.
 func TestExecGhBounded_TimeoutBounded(t *testing.T) {
+	setGhCallBounds(t, shortGhTimeout, shortGhWaitDelay)
 	shimDir := t.TempDir()
 	script := "#!/bin/sh\nsleep 120\nexit 0\n"
 	if err := os.WriteFile(filepath.Join(shimDir, "gh"), []byte(script), 0o755); err != nil {
@@ -117,8 +184,11 @@ func TestExecGhBounded_TimeoutBounded(t *testing.T) {
 	if !errors.Is(err, errGhTimeout) {
 		t.Fatalf("execGhBounded err = %v, want errors.Is(err, errGhTimeout)", err)
 	}
-	if elapsed >= 100*time.Second {
-		t.Fatalf("execGhBounded took %v, want it bounded well within ghTimeout (%v), not the full 120s sleep", elapsed, ghTimeout)
+	if elapsed < ghCallTimeout {
+		t.Fatalf("execGhBounded returned after %v, before its %v deadline: the shim was not what it waited for", elapsed, ghCallTimeout)
+	}
+	if elapsed >= 10*time.Second {
+		t.Fatalf("execGhBounded took %v, want it bounded by its %v deadline (+ %v WaitDelay), not the full 120s sleep", elapsed, ghCallTimeout, ghCallWaitDelay)
 	}
 }
 

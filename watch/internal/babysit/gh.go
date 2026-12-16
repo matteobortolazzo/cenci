@@ -23,6 +23,16 @@ const ghTimeout = 60 * time.Second
 // #822).
 const ghWaitDelay = 5 * time.Second
 
+// ghCallTimeout and ghCallWaitDelay are the bounds defaultExecGh actually
+// applies. They start at the production constants above and are variables only
+// so a test can shorten them: proving that a hung `gh` is killed and classified
+// as a timeout otherwise costs a real ghTimeout+ghWaitDelay (65s) per test.
+// Nothing outside a test assigns them.
+var (
+	ghCallTimeout   = ghTimeout
+	ghCallWaitDelay = ghWaitDelay
+)
+
 // ghOutputCap bounds how many bytes of stdout/stderr execGh will buffer per
 // stream -- generous enough for large GraphQL thread pages, but exceeding
 // it is an explicit truncation error, never a silently-short JSON body
@@ -176,10 +186,10 @@ func (w *boundedWriter) String() string { return w.buf.String() }
 var execGh = defaultExecGh
 
 func defaultExecGh(args ...string) (stdout, stderr string, err error) {
-	ctx, cancel := context.WithTimeout(ghParentContext(), ghTimeout)
+	ctx, cancel := context.WithTimeout(ghParentContext(), ghCallTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "gh", args...)
-	cmd.WaitDelay = ghWaitDelay
+	cmd.WaitDelay = ghCallWaitDelay
 	cmd.Stdin = nil
 	cmd.Env = append(os.Environ(),
 		"GH_PROMPT_DISABLED=1",
