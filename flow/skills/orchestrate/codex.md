@@ -27,9 +27,10 @@ bash "${PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" codex standard
 
 Give the worker the **L stories** rule with every refinement and planning
 request. Keep Plan mode read-only during sizing recovery too.
-At the verified Codex prompt enter `/plan $cenci:refine 42`,
-`/plan $cenci:implement 42` or
-`/plan $cenci:address-review 73` for the selected stage. Follow the
+At the verified Codex prompt enter `/plan $cenci:refine 42 Apply orchestrate L stories.`,
+`/plan $cenci:implement 42 Apply orchestrate L stories.` or
+`/plan $cenci:address-review 73` for the selected stage. For draft-only
+publication use the command in **Hand off a draft** instead. Follow the
 `codex-runtime` **Approved-plan handoff**. Return the plan to the human for
 review and the same-session Default-mode `persist` turn. Only a human issues
 the fresh `apply` for that verified checkpoint. Give the exact next invocation

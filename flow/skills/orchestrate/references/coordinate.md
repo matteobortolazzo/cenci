@@ -282,24 +282,62 @@ redaction and attribution rules throughout. They take precedence over delegation
 
 Use this route for a draft request, reserved host work or a missing capability.
 Finish independent checks in a verified sandbox with less access when possible.
-Tell the worker **before publication**
-to keep the same branch and open one draft PR (`gh pr create --draft`) if the
-workflow gates allow publication. Verify `isDraft` and the head on GitHub.
-Leave unavailable checks explicitly pending and stop before merge. Never publish ready first, create
-a duplicate, change an existing PR's state without permission or bypass a gate
-to get a draft. If publication is blocked, hand off the saved plan or worktree
-and confirmed local changes instead.
+This route takes precedence over **Supervise** and **Merge**.
+
+1. Before starting implementation require the installed worker to support
+   `--draft-handoff`. Put it after the ticket ID and any required coordinator
+   token, before the sizing sentence. Use it on every launch, including
+   approved resume. The publication limit never grants approval.
+
+   * For new Claude work use
+     `/cenci:implement 42 --orchestrated=new --draft-handoff Apply orchestrate L stories.`
+   * For an authorized Claude resume use
+     `/cenci:implement 42 --orchestrated=<sha256> --draft-handoff Apply orchestrate L stories.`
+     with the verified digest from **Claude implementation**.
+   * For Codex use
+     `/plan $cenci:implement 42 --draft-handoff Apply orchestrate L stories.`
+     and verify both choices survive human review, persist and fresh apply.
+
+   If the limit arrives late or cannot be enforced, stop before publication
+   and hand off the saved plan or local worktree instead.
+2. Keep the same branch and one draft PR (`gh pr create --draft`) only if
+   publication gates pass. Verify the source issue's closing link, `isDraft`,
+   head, holds and final `In Review` transition with `Working` and `Planned`
+   retired. Leave missing checks pending.
+   Never publish ready first, create a duplicate or change the PR's state.
+   Skip all arms, including suggested retries. A draft blocks automerge but
+   a supervisor can still dispatch repairs.
+3. Before transferring any writes, verify the sandbox writer has stopped.
+   Check host sessions, `cenci status`, dispatch and worker activity for this
+   repo, issue, PR and branch. Require every dispatched repair to have ended
+   and no queued worker, arm or recovery. For local-only work check for linked
+   PRs and other writers again before taking ownership. For a published draft,
+   on the verified host run the installed `skills/implement/scripts/draft-handoff.sh`
+   with Bash as `draft-handoff.sh host <owner>/<repo> <pr> <base> <branch> <head-sha> <ticketId> <pr-url>`.
+   Pass the original source ticket and expected PR URL from the handoff.
+   Require exit 0 and exactly `draft=verified`. The helper requires
+   `cenci babysit status <pr> --require-idle --json` to verify an absent
+   or explicitly stopped supervisor on the host. It then re-reads the exact
+   open draft and source issue link. An older CLI, ordinary status output
+   or a no-supervisor error never suffices. Do not fall back.
+   Repeat immediately before the host writes and on recovery. A sandbox
+   result, a stale record or `supervisorLive=false` alone is insufficient.
+   Never stop or reset a supervisor to pass this check. On uncertainty,
+   keep the brief read-only.
 
 Give the host agent a ready-to-use brief in this conversation. Include repo,
 issue, PR or local artifact, branch and SHA, completed checks, outstanding proof,
 exact authorized verification step and resume instruction. Take the command
 and target from the approved plan. If unknown, identify the missing decision
-instead of guessing. Confirm the sandbox writer has stopped before transferring
-write ownership. If you are on the host and the user delegated host verification,
+instead of guessing. If you are on the host and the user delegated host verification,
 perform that bounded step yourself. Otherwise return the brief. The host agent
 must verify the same head, use only the approved host capability, rerun the
 gates and report evidence before marking ready or resuming supervision.
 Keep a draft-only request in draft even when checks pass.
+The installed helper reserves an empty `.plans/.draft-handoff-<id>` directory
+in the main checkout to block unflagged retries. Only the owner may retire
+it after explicitly ending the handoff and reconciling all writers. Never
+delete it during automatic cleanup or treat its absence as approval.
 
 ## Learn while using cenci
 

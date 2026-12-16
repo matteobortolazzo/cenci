@@ -1423,6 +1423,11 @@ cenci pipeline artifact <id> --plan .plans/<filename>
 
 After the plan file is written and (in ticket mode) any optional comment, the `cenci pipeline plan` call, the label transition, and artifact recording above are done, the **only remaining actions** are those `cenci pipeline`/`gh` calls plus the final message below — no other tool calls, and never read `phases/phase-2-worktree.md` or any later phase file in this session. The session that created a plan always ends here; implementation runs in a fresh session. (This "always ends here" rule is what `## New Plan` follows; the **Trivial Fast Path** and the **Lean Approval Path** above both reuse this section's front-matter/write/comment/label/artifact machinery but do not stop — see the Trivial Fast Path's step 8 and the Lean Approval Path's step 9.)
 
+For a draft handoff, adapt the next-session instructions below. Use the
+numeric ticket ID and repeat `--draft-handoff` after any required coordinator
+token on both pickup and replan. Preserve the approval procedure for the
+saved plan. Never reuse a fresh-planning token to approve a saved plan.
+
 Stop and present the full plan together with the save notice — this final message is the user's review point before launching implementation, so never abbreviate the plan here:
 
 ```text

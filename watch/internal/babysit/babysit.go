@@ -2813,7 +2813,8 @@ var (
 	// recorded supervisor could not be verified: the state records a live PID
 	// that is not the recorded cenci babysit process ("refusing to signal
 	// pid"), or its PID is gone but the lock names a live supervisor for the PR
-	// or cannot be parsed ("supervisor already running", #1490).
+	// or cannot be parsed ("supervisor already running", #1490). Status also
+	// uses it when a lock or supervision record prevents proving absence.
 	ErrSupervisorUnverified = errors.New("recorded supervisor process could not be verified")
 	// ErrStopFailed: signalling the verified supervisor or removing its state
 	// failed.
@@ -3102,8 +3103,8 @@ func StatusWith(pr, explicit string, jsonOnly bool) error {
 }
 
 // StatusRepo reads the supervisor summary for (repo, pr) from the state
-// directory (explicit, or the default). Its errors wrap ErrNoSupervisor or
-// ErrStateUnreadable and, unlike readStateStrict's, never name the state
+// directory (explicit, or the default). Its errors wrap ErrNoSupervisor,
+// ErrSupervisorUnverified or ErrStateUnreadable and never name the state
 // path. SupervisorLive requires a recorded PID that processOwned verifies:
 // supervisorLive's broader rule (which also counts needs-input and arming as
 // live) would misreport an old PID-0 needs-input state as running (#1390 P24).
@@ -3153,14 +3154,26 @@ func statusRepo(repo, pr, explicit string, requireOwner bool) (ipc.BabysitStatus
 		state, reason, stale = reportedSupervision(rec)
 		supervision = &ipc.BabysitSupervision{State: state, Generation: rec.Generation, Reason: reason}
 	}
-	s, err := readStateStrict(statePath(dir, repo, cleanPR))
+	path := statePath(dir, repo, cleanPR)
+	s, err := readStateStrict(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			// An arm that is requested, pending or refused has no state file to
-			// show: report it from the record, as "arming" while it is live and as
-			// "stopped" when it was refused or went stale. Confirmed or stopped
-			// without a state file is still no supervisor, stale or not.
-			if hasRec && (rec.State == supRequested || rec.State == supPending || rec.State == supRefused) {
+			// A dangling link (or a state that appeared during the read) is
+			// not evidence of absence. Never repair state from a status read.
+			if _, statErr := os.Lstat(path); !errors.Is(statErr, os.ErrNotExist) {
+				return ipc.BabysitStatus{}, &classifiedError{class: ErrStateUnreadable, cause: err, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
+			}
+			// A live owner still blocks a new arm, even if its state file
+			// was lost. An unreadable record may hide the same owner.
+			if recErr != nil {
+				return ipc.BabysitStatus{}, &classifiedError{class: ErrSupervisorUnverified, cause: recErr, msg: fmt.Sprintf("supervision record for PR #%s could not be read and state is missing", cleanPR)}
+			}
+			if hasRec && rec.State == supConfirmed && !stale {
+				return ipc.BabysitStatus{}, &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("PR #%s has a confirmed supervisor but its state is missing", cleanPR)}
+			}
+			// Preserve an in-flight arm, refusal or stale generation. A
+			// stale generation is distinct from an explicit stop.
+			if hasRec && rec.State != supStopped {
 				status := "arming"
 				if rec.State == supRefused || stale {
 					status = "stopped"
@@ -3170,6 +3183,9 @@ func statusRepo(repo, pr, explicit string, requireOwner bool) (ipc.BabysitStatus
 					Activity: activityOf(State{Status: status}, time.Now()), Supervision: supervision,
 				}, nil
 			}
+			if lockErr := checkStatusLock(path, cleanPR); lockErr != nil {
+				return ipc.BabysitStatus{}, lockErr
+			}
 			return ipc.BabysitStatus{}, &classifiedError{class: ErrNoSupervisor, cause: err, msg: fmt.Sprintf("no supervisor found for PR #%s", cleanPR)}
 		}
 		return ipc.BabysitStatus{}, &classifiedError{class: ErrStateUnreadable, cause: err, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
@@ -3178,6 +3194,11 @@ func statusRepo(repo, pr, explicit string, requireOwner bool) (ipc.BabysitStatus
 	// repository.
 	if requireOwner && !ownsState(s, repo) {
 		return ipc.BabysitStatus{}, repoNotOwned(cleanPR)
+	}
+	if s.Status == "stopped" {
+		if err := checkStatusLock(path, cleanPR); err != nil {
+			return ipc.BabysitStatus{}, err
+		}
 	}
 	holdReason, holdDetail := shownHold(&s)
 	st := ipc.BabysitStatus{
@@ -3199,6 +3220,17 @@ func statusRepo(repo, pr, explicit string, requireOwner bool) (ipc.BabysitStatus
 		st.NextCheckAt = s.NextCheckAt
 	}
 	return st, nil
+}
+
+// A lock cannot prove ownership, but it can contradict an otherwise stopped
+// or absent supervisor. Even an empty lock can belong to a child starting
+// up. Status must never follow, wait on or clear a suspect lock.
+func checkStatusLock(path, pr string) error {
+	_, err := os.Lstat(path + ".lock")
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return &classifiedError{class: ErrSupervisorUnverified, cause: err, msg: fmt.Sprintf("cannot verify absence of the supervisor lock for PR #%s", pr)}
 }
 
 // printStatus writes st as exactly one JSON line on stdout. A status that

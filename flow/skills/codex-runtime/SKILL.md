@@ -135,6 +135,9 @@ When a workflow's apply reaches its successful end, it runs `node "${PLUGIN_ROOT
 
 address-review's local notes mode completes at `verify` (no push, reply or re-request).
 
+For an implement draft handoff the verified draft and final label transition
+replace the babysit attempt. Never arm supervision to complete a checkpoint.
+
 Nothing completes a run early: a stopped, blocked, declined or failed apply never runs `complete`. That covers a `verify` failure, a `block`, refine's Confirmation Gate Decline (the checkpoint stays `planned`), a pre-write STOP or lean-contract STOP, maintain's unresolved UNKNOWN mergeability (the checkpoint stays `pr` and `running`), and implement's PR stop and unknown-stage stop, which touch nothing.
 
 If `complete` fails after the final mutation succeeded, report the deliverable (PR URL, ticket numbers or pushed SHA) together with the `complete` failure, never as a clean success. The mutation is never undone. Since `complete` is the last checkpoint write, no later mutation is left to stop. The remedy is the user-run `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" clear <ckpt> <wf> <target>`.
