@@ -116,6 +116,7 @@ esac
                         "destination": "/workspace", "readOnly": False}],
             "env": [{"name": "WORKSPACE_SCOPE", "secret": False}],
             "forwardedEnv": [{"name": "CENCI_ATTENDED", "secret": False}],
+            "azureCredentials": {"staged": False, "reason": "not-requested"},
             "credentialSources": [{"type": "azure", "staged": False, "probe": "missing"}],
         }
 
@@ -161,11 +162,64 @@ esac
         self.audit["forwardedEnv"].append({"name": "UNEXPECTED", "secret": True})
         self.launch("claude", "openai", success=False)
 
+    def test_azure_decision_must_match_access_even_when_the_mounts_already_match(self):
+        # A missing or stale image can be rebuilt during open. A running
+        # container's mounts can also differ from the next launch decision.
+        config = self.root / ".cenci/config.json"
+        config.parent.mkdir()
+        config.write_text('{"sandbox":{"azure":true}}')
+        workspace = self.audit["mounts"][0]
+        for basis in ("planned", "running"):
+            self.audit["basis"] = basis
+            for access in ("standard", "openai", "azure", "both"):
+                azure = access in ("azure", "both")
+                key = access in ("openai", "both")
+                suffix = "key-present" if key else ""
+                self.audit["forwardedEnv"] = [{"name": "OPENAI_API_KEY", "secret": True}] if key else []
+                self.audit["credentialSources"][0].update(probe="present", staged=azure)
+                self.audit["mounts"] = [workspace]
+                if azure:
+                    self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
+                allowed_reasons = ("staged",) if azure else ("denied", "no-grant")
+                for reason in allowed_reasons:
+                    with self.subTest(basis=basis, access=access, reason=reason):
+                        self.audit["azureCredentials"] = {"staged": azure, "reason": reason}
+                        self.assertEqual(self.launch("codex", access)[-1], f"open xa|{suffix}")
+
+                matching_reason = allowed_reasons[0]
+                opposite_reason = "denied" if azure else "staged"
+                for decision in (
+                    {"staged": False, "reason": "capability-stale"},
+                    {"staged": False, "reason": "capability-unverifiable"},
+                    {"staged": False, "reason": "capability-unsupported"},
+                    {"staged": not azure, "reason": opposite_reason},
+                    {"staged": not azure, "reason": matching_reason},
+                    {"staged": azure, "reason": opposite_reason},
+                    {"staged": azure, "reason": "private-host-path"},
+                    {"staged": azure}, {"reason": matching_reason}, None,
+                ):
+                    with self.subTest(basis=basis, access=access, decision=decision):
+                        if decision is None:
+                            self.audit.pop("azureCredentials")
+                        else:
+                            self.audit["azureCredentials"] = decision
+                        self.assertEqual(self.launch("codex", access, success=False),
+                                         [f"audit --agent codex --json|{suffix}"])
+
+    def test_policy_block_cannot_override_a_running_mount_or_staged_source(self):
+        self.audit["basis"] = "running"
+        self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
+        self.launch("codex", "standard", success=False)
+        self.audit["mounts"].pop()
+        self.audit["credentialSources"][0]["staged"] = True
+        self.launch("codex", "standard", success=False)
+
     def test_azure_needs_both_scope_and_actual_staging(self):
         config = self.root / ".cenci/config.json"
         config.parent.mkdir()
         config.write_text('{"sandbox":{"azure":true}}')
         self.launch("codex", "azure", success=False)
+        self.audit["azureCredentials"] = {"staged": True, "reason": "staged"}
         self.audit["credentialSources"][0].update(probe="present", staged=True)
         self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
         self.launch("codex", "standard", success=False)
@@ -195,6 +249,7 @@ esac
         target = self.root / "elsewhere"
         target.write_text('{"sandbox":{"azure":true}}')
         config.symlink_to(target)
+        self.audit["azureCredentials"] = {"staged": True, "reason": "staged"}
         self.audit["credentialSources"][0].update(probe="present", staged=True)
         self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
         self.assertFalse(self.launch("codex", "azure", success=False))

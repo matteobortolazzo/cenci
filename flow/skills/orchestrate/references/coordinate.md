@@ -75,16 +75,24 @@ moving to a stage with less access. The helper omits the ambient Context7 key.
 | `azure` | The task requires an authorized Azure operation on the specified target. Require explicit owner consent, the repo's `sandbox.azure` opt-in, a repo image with `az` and audited read-only staging. |
 | `both` | Both needs and both grants are present. |
 
-Repository configuration alone cannot grant cloud access. Cenci can stage
-Azure files on creation and keep copies in the home volume. A running sandbox
-may retain earlier access. An audit describes mounts and next-exec forwarding,
-and cannot prove a usable login or a clean home. Check the required capability
-at point of use without revealing account details. Hold on stale access,
-unexpected mounts, missing grants or an unverified sandbox. Keep credentials
-out of prompts, argv, logs, files, commits, PRs and handoffs. Never read or
-copy token files, enable forwarding, reseed, log in or change the image to get
-past a refusal. A project-specific OpenAPI key is distinct from OpenAI auth.
-Use the host handoff for unsupported credentials.
+Repository configuration alone cannot grant cloud access. For planned and
+running sandboxes the helper checks the `azureCredentials` launch decision
+as well as credential sources and mounts. For `standard` and `openai`, require
+no staging and a policy reason of `not-requested`, `denied` or `no-grant`.
+An image capability failure can disappear when `open` rebuilds the image.
+For `azure` and `both`, require a `staged` decision and read-only staging.
+Hold on missing or conflicting evidence.
+
+Cenci can keep copies of staged Azure files in the home volume across
+launches. An audit cannot prove a usable login or a clean home. Even for a
+new session, hand off before launch if prior access may exceed this stage's
+scope. Check the required capability at point of use without revealing account
+details. Hold on stale access, unexpected mounts, missing required grants or
+an unverified sandbox. Keep credentials out of prompts, argv, logs, files,
+commits, PRs and handoffs. Never read or copy token files, enable forwarding,
+reseed, log in or change the image to get past a refusal. A project-specific
+OpenAPI key is distinct from OpenAI auth. Use the host handoff for unsupported
+credentials.
 
 ## Answer the live question
 
