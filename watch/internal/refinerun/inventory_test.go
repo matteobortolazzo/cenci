@@ -87,6 +87,49 @@ func TestInventoryDistinguishesUnreachablePendingAndProvenExit(t *testing.T) {
 	}
 }
 
+func TestKnownClaimFindsUnreadableLaunchButNotProvenExit(t *testing.T) {
+	s, dir := herdrRun(t, healthyWorld(), world{}, containerPlacement)
+	key := testKey()
+	broken := key
+	broken.Workflow = WorkflowMergeRepair
+	name, err := broken.fileName()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := imageOf(t, dir)
+	if _, err := s.Inventory(t.Context()); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("expected broken inventory: %v", err)
+	}
+	s.seams = world{core: herdr.Unreachable}.seams().withDefaults()
+	if !s.KnownClaim(t.Context(), key.Repo, key.Issue) || s.KnownClaim(t.Context(), key.Repo, key.Issue+1) {
+		t.Fatal("only the requested ticket with a retained run should conflict")
+	}
+	s.seams = world{core: herdr.Absent}.seams().withDefaults()
+	if s.KnownClaim(t.Context(), key.Repo, key.Issue) {
+		t.Fatal("counted an exited launch or a corrupt file as a known claim")
+	}
+	before.assertSame(t, dir)
+}
+
+func TestKnownClaimRetainsChangingRunWithCorruptNeighbor(t *testing.T) {
+	s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+	writeRecordFile(t, dir, exitedRunKey, []byte("{"))
+	key := testKey()
+	probe := s.seams.Terminal
+	changed := false
+	s.seams.Terminal = func(ctx context.Context, address string) (herdr.Terminal, herdr.Result) {
+		rewriteRecord(t, recordPath(t, dir, key), map[string]any{"generation": testGeneration})
+		changed = true
+		return probe(ctx, address)
+	}
+	if !s.KnownClaim(t.Context(), key.Repo, key.Issue) || !changed {
+		t.Fatal("lost the ticket claim while its run was being replaced")
+	}
+}
+
 func TestInventoryDeadReservationIsNotAnExit(t *testing.T) {
 	s, dir := newTestStore(t, Seams{
 		Process: func(int) (string, bool) { return "", false },

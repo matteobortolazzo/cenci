@@ -12,6 +12,8 @@ import (
 // leave room for every new reservation so the next inventory will still fit.
 const InventoryLimit = 1024
 
+var errRecordChanged = errors.New(reasonChanged)
+
 // NewForFleet applies the fleet's exit rules to both read-only probes and
 // the launcher's final Lookup and Reserve. Ordinary local runs keep their
 // existing recovery rules.
@@ -56,7 +58,7 @@ func (s *Store) Inspect(ctx context.Context, key Key) (Result, error) {
 		return result(Unknown, err.Error(), Record{}), err
 	}
 	if before != after {
-		return result(Unknown, reasonChanged, Record{}), errors.New(reasonChanged)
+		return result(Unknown, reasonChanged, Record{}), errRecordChanged
 	}
 	return row, nil
 }
@@ -70,6 +72,20 @@ func (s *Store) inventoryResult(ctx context.Context, rec Record) Result {
 	}
 	rec.Generation = ""
 	return result(state, reason, rec)
+}
+
+// KnownClaim checks a single ticket independently of the full inventory.
+// A change after reading a valid record prevents us from returning its
+// identity, but the claim still blocks placement. False is inconclusive
+// and must never be used to admit a launch.
+func (s *Store) KnownClaim(ctx context.Context, repo string, issue int) bool {
+	for workflow := range workflowSubject {
+		row, err := s.Inspect(ctx, Key{Repo: repo, Issue: issue, Workflow: workflow})
+		if errors.Is(err, errRecordChanged) || (err == nil && row.State != Fresh && row.Verdict != VerdictExited) {
+			return true
+		}
+	}
+	return false
 }
 
 // Inventory classifies all local run records without deleting exited runs
@@ -93,7 +109,7 @@ func (s *Store) Inventory(ctx context.Context) ([]Result, error) {
 		return nil, err
 	}
 	if !slices.Equal(before, after) {
-		return nil, errors.New(reasonChanged)
+		return nil, errRecordChanged
 	}
 	return rows, nil
 }

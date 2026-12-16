@@ -82,8 +82,19 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 	if req.Ticket != 0 {
 		_, preflightErr = host.run(opts, nil)
 	}
-	rows, err := host.runs.Inventory(ctx)
-	if err != nil {
+	if req.Action == "probe" && req.Ticket != 0 {
+		// An unrelated Core timeout must not conceal a known ticket conflict
+		// from the controller. These early checks can only veto placement.
+		// Admission still requires the complete, current snapshots below.
+		if _, conflict, _ := dispatchSnapshot(req); conflict {
+			return refuse("dispatch")
+		}
+		if host.runs.KnownClaim(ctx, req.Repo, req.Ticket) {
+			return refuse("tracked")
+		}
+	}
+	rows, inventoryErr := host.runs.Inventory(ctx)
+	if inventoryErr != nil {
 		// An unrelated damaged or changing record can invalidate the whole
 		// snapshot. Recover a replay from its own key before refusing.
 		if req.Action == "launch" {
@@ -91,8 +102,16 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 			if err == nil && row.Record.LaunchID == req.LaunchID {
 				return inspectRun(req, reply, row), nil
 			}
+			return readFailure()
 		}
-		return readFailure()
+		if req.Ticket == 0 {
+			return readFailure()
+		}
+		// A partial inventory can never prove spare capacity. A readable
+		// claim can still prevent a duplicate on a different worker.
+		if host.runs.KnownClaim(ctx, req.Repo, req.Ticket) {
+			return refuse("tracked")
+		}
 	}
 	// A repeated launch may recover the same live locator. Never reuse its ID
 	// to start another terminal, even if the original run has exited.
@@ -102,11 +121,11 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 		}
 	}
 	ready, reason, err := workerCapacity(req, rows)
-	if err != nil || ctx.Err() != nil {
-		return readFailure()
-	}
 	if reason != "" {
 		return refuse(reason)
+	}
+	if inventoryErr != nil || err != nil || ctx.Err() != nil {
+		return readFailure()
 	}
 	if preflightErr != nil {
 		return refuse("template")
@@ -257,6 +276,29 @@ func dispatchConflict(repo string) (bool, error) {
 	return false, nil
 }
 
+// dispatchSnapshot reports a known conflict even if the other source is
+// unreadable. Neither a broken config nor broken limits erase a reservation.
+func dispatchSnapshot(req Request) (capacity.Snapshot, bool, error) {
+	var configErr error
+	if req.Ticket != 0 {
+		var conflict bool
+		conflict, configErr = dispatchConflict(req.Repo)
+		if conflict {
+			return capacity.Snapshot{}, true, nil
+		}
+	}
+	snap, err := capacity.NewLedger(capacity.Dir(), capacity.Options{}).Peek()
+	if err != nil {
+		return capacity.Snapshot{}, false, err
+	}
+	for _, entry := range snap.Entries {
+		if req.Ticket != 0 && entry.Ticket == req.Ticket && strings.EqualFold(entry.Repo, req.Repo) {
+			return snap, true, nil
+		}
+	}
+	return snap, false, configErr
+}
+
 // workerCapacity takes a fresh snapshot for both probe and launch. Only a
 // proven exit frees a tracked slot. A dispatch entry for the same launch uses
 // the tracked slot once, and repair waits retain their place in line.
@@ -278,36 +320,27 @@ func workerCapacity(req Request, rows []refinerun.Result) (Report, string, error
 		tracked[rec.LaunchID] = true
 		rep.Busy = append(rep.Busy, rec.LaunchID)
 	}
-	if req.Ticket != 0 {
-		conflict, err := dispatchConflict(req.Repo)
-		if err != nil {
-			return Report{}, "", err
-		}
-		if conflict {
-			return Report{}, "dispatch", nil
+	snap, conflict, err := dispatchSnapshot(req)
+	if conflict {
+		return Report{}, "dispatch", nil
+	}
+	if err != nil {
+		return Report{}, "", err
+	}
+	rep.Other = snap.LiveWaits(time.Now())
+	for _, entry := range snap.Entries {
+		if !tracked[entry.LaunchID] {
+			rep.Other++
+			if strings.EqualFold(entry.Repo, req.Repo) {
+				repoUse++
+			}
 		}
 	}
 	limits, err := capacity.LoadLimits(run.DefaultConfigPath())
 	if err != nil {
 		return Report{}, "", err
 	}
-	snap, err := capacity.NewLedger(capacity.Dir(), capacity.Options{}).Peek()
-	if err != nil {
-		return Report{}, "", err
-	}
-	rep.Limit, rep.Other = limits.Machine-limits.RepairReserve, snap.LiveWaits(time.Now())
-	for _, entry := range snap.Entries {
-		sameRepo := strings.EqualFold(entry.Repo, req.Repo)
-		if sameRepo && req.Ticket != 0 && entry.Ticket == req.Ticket {
-			return Report{}, "dispatch", nil
-		}
-		if !tracked[entry.LaunchID] {
-			rep.Other++
-			if sameRepo {
-				repoUse++
-			}
-		}
-	}
+	rep.Limit = limits.Machine - limits.RepairReserve
 	if req.Ticket != 0 {
 		// Exits free machine slots but remain on disk. Bound concurrent
 		// admissions by the number of records that will still fit.

@@ -402,7 +402,10 @@ func TestWorkerInspectDoesNotDependOnUnrelatedRuns(t *testing.T) {
 	if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	f.send(t, probeRequest(), "unknown", "")
+	f.send(t, probeRequest(), "refused", "tracked")
+	unrelated := probeRequest()
+	unrelated.Ticket++
+	f.send(t, unrelated, "unknown", "")
 	f.send(t, req, Active, "") // Recover a replay without relying on the broken inventory.
 	fresh := req
 	fresh.LaunchID, fresh.Ticket = strings.Repeat("3", 32), req.Ticket+1
@@ -415,6 +418,103 @@ func TestWorkerInspectDoesNotDependOnUnrelatedRuns(t *testing.T) {
 	f.send(t, req, "unknown", "")
 	if args, err := os.ReadFile(f.log); err != nil || strings.Count(string(args), "\nrun\n") != 1 {
 		t.Fatal("replayed a launch with a damaged inventory")
+	}
+}
+
+func TestWorkerReportsTicketConflictBeforeUnrelatedTerminalProbes(t *testing.T) {
+	for _, reason := range []string{"tracked", "dispatch"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newWorkerFixture(t)
+			req := probeRequest()
+			other := req
+			other.Action, other.LaunchID = "launch", workerLaunchID
+			f.send(t, other, Active, "")
+			req.Ticket++
+			if reason == "tracked" {
+				row, err := f.host.runs.Reserve(t.Context(), runKey(req), refinerun.Launch{
+					LauncherPID: os.Getpid(), Backend: refinerun.BackendHerdr, LaunchID: strings.Repeat("3", 32),
+				})
+				if err != nil || row.State != refinerun.Fresh {
+					t.Fatalf("reserve: %v, %v", row.State, err)
+				}
+			} else {
+				dec, err := capacity.NewLedger(capacity.Dir(), capacity.Options{}).Admit(capacity.Request{
+					Kind: capacity.KindImplement, Ticket: req.Ticket, Repo: req.Repo, Limits: capacity.Limits{Machine: 5},
+				})
+				if err != nil || !dec.Admitted {
+					t.Fatalf("reserve dispatch slot: %v, %s", err, dec.Reason)
+				}
+			}
+			// A single unrelated Core call can consume the remaining deadline.
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			f.onProbe = cancel
+			report, err := f.host.handle(ctx, req, nil)
+			if err != nil || ctx.Err() != nil || report.State != "refused" || report.Reason != reason || !report.Valid(req) {
+				t.Fatalf("lost %s conflict behind unrelated probe: %+v, %v", reason, report, err)
+			}
+		})
+	}
+}
+
+func TestWorkerConflictBlocksAnotherWorkerDespitePartialState(t *testing.T) {
+	for _, tc := range []struct {
+		name, workflow, config, reason string
+		ledger, damageInventory        bool
+	}{
+		{"other workflow", "refine", "", "tracked", false, true},
+		{"repair reservation", "ci-repair", "", "tracked", false, true},
+		{"dispatch loop", "", `{"dispatch":{"loopEnabled":true,"repos":[{"repo":"Acme/Widgets"}]}}`, "dispatch", false, true},
+		{"dispatch ledger", "", "", "dispatch", true, true},
+		{"ledger despite invalid config", "", "{", "dispatch", true, false},
+		{"ledger despite invalid limits", "", `{"dispatch":{"repairReserve":99}}`, "dispatch", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerFixture(t)
+			req := probeRequest()
+			if tc.config != "" {
+				workerConfig(t, tc.config)
+			}
+			if tc.workflow != "" {
+				key := refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: tc.workflow}
+				row, err := f.host.runs.Reserve(t.Context(), key, refinerun.Launch{
+					LauncherPID: os.Getpid(), Backend: refinerun.BackendHerdr, LaunchID: workerLaunchID,
+				})
+				if err != nil || row.State != refinerun.Fresh {
+					t.Fatalf("reserve: %v, %v", row.State, err)
+				}
+			} else if tc.ledger {
+				dec, err := capacity.NewLedger(capacity.Dir(), capacity.Options{}).Admit(capacity.Request{
+					Kind: capacity.KindImplement, Ticket: req.Ticket, Repo: req.Repo, Limits: capacity.Limits{Machine: 5},
+				})
+				if err != nil || !dec.Admitted {
+					t.Fatalf("reserve dispatch slot: %v, %s", err, dec.Reason)
+				}
+			}
+			if tc.damageInventory {
+				if err := capacity.NewStore(refinerun.Dir()).WriteFile(strings.Repeat("a", 64)+".json", []byte("{")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Capture the real probe before switching to the controller's
+			// separate state and config directories.
+			report, err := f.host.handle(t.Context(), req, nil)
+			if err != nil || !report.Valid(req) {
+				t.Fatalf("invalid worker report: %+v, %v", report, err)
+			}
+			sim := &simulatedWorkers{}
+			c := demoController(t, sim)
+			c.Call = func(ctx context.Context, name, dir string, r Request) (Report, error) {
+				if name == "one" && r == req {
+					return report, nil
+				}
+				return sim.call(ctx, name, dir, r)
+			}
+			_, err = c.Run(t.Context(), req.Job, "two", false)
+			if err == nil || !strings.Contains(err.Error(), "("+tc.reason+")") || len(sim.launched) != 0 {
+				t.Fatalf("worker one reported %+v, controller made %d launches on two: %v", report, len(sim.launched), err)
+			}
+		})
 	}
 }
 
