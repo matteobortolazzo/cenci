@@ -2,6 +2,11 @@
 
 Read this file only when Phase 9 starts.
 
+On any draft recovery, perform the read-only identity and ownership checks
+in **Draft safeguards** below before the first write, including before
+rebase, grant changes or parent reconciliation. Every publication gate still
+applies after this preflight.
+
 This phase is pre-approved — commit, push, and create the PR without asking for confirmation. The only exceptions are the error cases defined below (a rebase conflict that needs a product decision, build/test/lint failures after rebase, an unresolved maintenance `fail`, push auth/network failures; in an unattended session, a push or PR-create failure takes `## Unattended Publish Stop` instead of asking). A rebase conflict by itself is never a stop: `## Rebase Conflicts` below resolves it inside the run.
 
 **Atomicity rule — always restart at Rebase.** Any (re)entry into this phase — a fresh run, or a re-run after an earlier attempt stopped mid-phase — MUST restart at the Rebase step below and run the steps in order: Rebase → build → test → lint → Maintenance Gate → Commit → Push → PR. Never resume directly at Commit, Push, or PR creation, even if a prior turn already reached one of those steps. This guarantees push/PR creation is always immediately preceded, in the same turn, by a passing rebase + build + test + lint on the current tree — main may have moved between turns, and a stale rebase/verify from an earlier turn cannot be trusted. This is a stateless, markdown-level rule (no marker file, no new state): rebase and re-verify are cheap and idempotent, so restarting from the top on every entry is always safe. The Commit step below handles the case where a prior turn already committed (nothing left to stage) so the restart cannot double-commit or error out. On last-child runs, this restart must also reconcile every externally effective parent-closing reference — the commit trailer, the PR body, and GitHub's `closingIssuesReferences` — to the fresh verdict this entry's Parent Close Gate produces; the phase never reuses a commit or PR whose parent reference disagrees with the current verdict.
@@ -239,6 +244,9 @@ Never `git -C <worktree-path> commit --allow-empty` at any point in this reconci
 
 ## Push
 
+For tickets, enforce **Draft safeguards** in `## PR` below before any push
+or retry. The restriction takes precedence over every push and recovery path.
+
 Push the branch:
 
 - Ticket mode: source the branch to push from the recorded pipeline artifact rather than reconstructing it — `cenci pipeline artifact <id> --get` returns the frozen `{state, next_actions, artifacts, warnings, errors}` contract; its `branch` value is one of the self-describing `key:value` entries in `artifacts[]`, extracted with:
@@ -321,6 +329,35 @@ The script reads the ticket's letter from the plan's confirmed `### Size Estimat
 
 ## PR
 
+**Draft safeguards** (both clients, ticket mode). Use the installed
+`scripts/draft-handoff.sh` with Bash. Before each push and creation attempt,
+including on resume, run `draft-handoff.sh check <id> <mode>` with the original
+mode (`draft` for `--draft-handoff`, otherwise `normal`). Require exit 0 and
+exactly `publication=<mode>`. Lost or inconsistent context stops publication.
+Never infer permission from a marker. Keep all existing gates and holds.
+
+In draft mode, check `gh pr list --repo <owner>/<repo> --head <branch> --state all --limit 2 --json number,url`
+before pushing or creating. Only a successful empty list with no prior PR
+permits a new publication after the gates below. Never publish ready
+first or change a PR's state. For a single
+existing PR, skip push and create, and take the recovery path only for this
+run's verified draft. Stop on ambiguous or failed reads, a missing known
+PR or any change requiring another push. Never retry a create with an
+uncertain outcome until the live result is reconciled.
+
+After creation and on **every recovery**, including "already exists" and
+"Created, continue", before reconciliation, artifact recording or cleanup, require
+`draft-handoff.sh worker <owner>/<repo> <pr> <base> <branch> <head-sha> <ticketId> <pr-url>`
+to exit 0 with exactly `draft=verified`. Use the intended base and branch and
+the full local commit SHA that passed the gates. Supply the verified source
+ticket, never its parent or an issue inferred from the PR. The helper requires
+its immutable issue node ID in GitHub's `closingIssuesReferences`. Pass the
+recorded PR number and URL whenever present. A conflict with the creation
+result or live lookup stops recovery. Only for a missing record use the
+creation result or unique live match. For recovery also require the host's
+writer checks from the handoff before any write. Any failure stops without
+arming or a label transition. Report the PR or local work for inspection.
+
 **Accepted-size hold — before every creation attempt.** For any validated Size Acceptance,
 regardless of the measured size (even S), revoke the live grant before `gh pr create`:
 
@@ -347,7 +384,8 @@ Acceptance and ticketless runs skip this narrow gate and preserve their merge gr
 
 **Pending-row hold — the same gate, a second trigger.** In ticket mode, run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows` before every PR creation attempt when `$RUN_DIR/acceptance-verdict.txt` reports `pending-pr=<k>` with `<k>` above zero, or the file is absent or unreadable (fail closed). It carries the same requirement as above — only exit 0 with `hold=verified` permits creation — and a non-zero exit stops creation and is reported as `automerge hold not verified`. `<ticketId>` is this run's own ticket from the plan front matter. A ticket without `automerge:ok` exits 0 reporting `hold=verified` with `grant=absent`, and creation continues. When `$RUN_DIR` is lost the hold still runs, and the PR body keeps the `Acceptance: unknown (RUN_DIR lost …)` line below. Babysit never reads the PR body, so the `### Pending PR-time items` list is not a hold by itself; the revoked grant is. Never restore `automerge:ok` during cleanup or retries: a human who has verified the pending items re-grants it. Ticketless runs skip this trigger.
 
-Create the PR with `gh pr create`. Write body content to `${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-pr-body.md` first and read it back; do not use heredocs or a large inline body string.
+After the holds, use `gh pr create --draft` on the same branch in draft mode.
+Otherwise create the PR with `gh pr create`. Write body content to `${TMPDIR:-/tmp}/cenci/cenci-<ticket-id-or-slug>-pr-body.md` first and read it back. Do not use heredocs or a large inline body string.
 
 **Single-deliverable invariant, restated at this write point**: exactly one `gh pr create` per run — the "already exists" recovery below is the only re-entry this step ever takes; never a second/stacked PR for overflow. Scope discovered mid-run beyond the plan belongs in `## Followup Ticket` below, never in a second PR.
 
@@ -687,6 +725,15 @@ The `## Babysit` launch below is exempt: `cenci babysit` detaches its own superv
 
 ## Babysit
 
+**Publication limit first.** For tickets repeat `draft-handoff.sh check <id> <mode>`
+as above. In draft mode **never arm**, including forwarded launches, recovery
+and retries. Still run the applicable accepted-size and pending-row rechecks
+below. Before looking for existing supervision, repeat the worker verification
+from **Draft safeguards**. On success report the draft URL, head and deliberate absence of
+an arm by this run, then go directly to `## Labels`. Omit even the suggested
+manual arm. In normal mode require a fresh read of the same PR with
+`isDraft` explicitly false before any arm. Any failed check stops here.
+
 Do this only after `## Cleanup` above has settled the session's own completion (the plan file was archived) — but *before* `## Labels` below moves the card out of `Working` (#924). Ordering matters two ways: this step arms an *unattended* `cenci babysit` supervisor that keeps running after this session exits, so the session's own cleanup must be finished before an external watcher is live; and the supervisor must be armed, and its close guard live, before the `Working` → `In Review` label swap can fire a board-cleanup pass against this ticket's window (see `## Labels` below for the full rationale).
 
 The PR is open but unverified — CI has not run, review feedback has not arrived, and the ticket is still `In Review`, not `Implemented`. Hand the PR off to the persistent supervisor, which carries it the rest of the way (CI watch, review handling, and the final `In Review` → `Implemented` relabel on merge) exactly as the standalone `babysit` skill does when invoked by hand. `cenci babysit` detaches its own background supervisor and returns immediately, so this launch is non-blocking — the session ends here; babysit runs on.
@@ -758,6 +805,12 @@ When `where` is `forwarded`, add one line stating the supervisor runs on the hos
 Relay the `reason` exactly as the CLI printed it — never re-derive or re-word it.
 
 ## Labels
+
+For a verified draft handoff, this remains the last action after cleanup,
+hold rechecks and the deliberate skip of supervision. Report the handoff
+before the transition because no supervisor protects the window. Verify
+the actual labels on the host before transfer. The ordering explanation
+below otherwise applies to ordinary supervised publication.
 
 This is the **final** Phase-9 action — moved here, after `## Cleanup` and `## Babysit` above, instead of its old position right after `## PR` (#924). Ordering matters: `cenci babysit`'s close guard only blocks a `cenci close` once a supervisor state file names this ticket's closing PR, and moving this label swap ahead of arming left a window — sometimes minutes wide — where `Working` had already flipped to `In Review` with no supervisor yet live to stop lazyboards' `cleanup: "cenci close {number}"` from reaping the ticket's agent window mid-flight. Doing the label swap last closes that window: by the time this step runs, `## Babysit` above has already armed the supervisor (or reported why it could not), so the guard is live before this transition can ever fire a board-cleanup pass against this ticket. This proceeds regardless of `## Babysit`'s own arm outcome — a `pending` arm may already have written an `arming` state file that the close guard counts, while a `refused` or `unknown` arm may have written none, in which case the guard fails open exactly as it did before this ticket, same as any other not-yet-armed PR; this step never blocks on, or retries against, `## Babysit`'s result.
 

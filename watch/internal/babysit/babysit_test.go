@@ -7636,8 +7636,8 @@ func TestStatusSupervisionKeyOmittedWithoutARecordAndReportedWithOne(t *testing.
 	}
 }
 
-// P6: a pending or refused arm is reported even though no state file exists; a
-// confirmed or stopped record without one stays "no supervisor found".
+// P6: a pending or refused arm is reported even though no state file exists.
+// Only an explicitly stopped record with no lock can establish absence.
 func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 	e := newArmEnv(t)
 	e.seed(false)
@@ -7664,8 +7664,10 @@ func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 
 	other := newArmEnv(t)
 	other.seed(true)
-	if _, err := StatusRepo("o/r", "42", other.dir); !errors.Is(err, ErrNoSupervisor) {
-		t.Errorf("confirmed record, no state file: err = %v, want ErrNoSupervisor", err)
+	for _, status := range []func(string, string, string) (ipc.BabysitStatus, error){StatusRepo, StatusForwarded} {
+		if _, err := status("o/r", "42", other.dir); !errors.Is(err, ErrSupervisorUnverified) || strings.Contains(err.Error(), other.dir) {
+			t.Errorf("confirmed record, no state file: err = %v, want path-free ErrSupervisorUnverified", err)
+		}
 	}
 	if err := other.sup().stop("o/r", "42", 1, nil); err != nil {
 		t.Fatal(err)
@@ -7674,14 +7676,52 @@ func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 		t.Errorf("stopped record, no state file: err = %v, want ErrNoSupervisor", err)
 	}
 
-	// #1798 Edge 2: a confirmed record whose owner is gone is stale, but with no
-	// state file it is still no supervisor, not a stopped status.
+	// #1798 Edge 2: a stale record without state is still relevant to
+	// recovery. Do not lose that information by reporting absence.
 	gone := newArmEnv(t)
 	gone.seed(true)
 	fake := stubSupervisionProbe(t)
 	fake.set(os.Getpid(), probeAnswer{})
-	if _, err := StatusRepo("o/r", "42", gone.dir); !errors.Is(err, ErrNoSupervisor) {
-		t.Errorf("confirmed record with a gone owner, no state file: err = %v, want ErrNoSupervisor", err)
+	if st, err := StatusRepo("o/r", "42", gone.dir); err != nil || st.Status != "stopped" || st.SupervisorLive || st.Supervision == nil || st.Supervision.State != supStale {
+		t.Errorf("confirmed record with a gone owner, no state file: status = %+v, %v, want stale", st, err)
+	}
+}
+
+func TestStatusMissingStateWithUnverifiableOwnership(t *testing.T) {
+	for _, tc := range []string{"unreadable record", "malformed lock", "dangling state link"} {
+		t.Run(tc, func(t *testing.T) {
+			e := newArmEnv(t)
+			if err := os.MkdirAll(e.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := statePath(e.dir, "o/r", "42")
+			want := ErrSupervisorUnverified
+			switch tc {
+			case "unreadable record":
+				e.seed(true)
+				path = e.recordPath()
+			case "malformed lock":
+				path += ".lock"
+			case "dangling state link":
+				want = ErrStateUnreadable
+				if err := os.Symlink("missing", path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc != "dangling state link" {
+				if err := os.WriteFile(path, []byte("malformed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, status := range []func(string, string, string) (ipc.BabysitStatus, error){StatusRepo, StatusForwarded} {
+				if _, err := status("o/r", "42", e.dir); !errors.Is(err, want) || strings.Contains(err.Error(), e.dir) {
+					t.Errorf("got %v, want path-free %v", err, want)
+				}
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatalf("status changed ownership evidence: %v", err)
+			}
+		})
 	}
 }
 

@@ -491,6 +491,12 @@ func (s *supervisionStore) transition(repo, pr string, gen int64, fn func(rec *s
 // strictly and must carry the repo and PR it is filed under; anything else is
 // errSupervisionUnreadable. An absent store or file is (zero, false, nil).
 func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRecord, bool, error) {
+	return s.readRecordWith(name, repo, pr, decodeSupervision)
+}
+
+// readRecordWith keeps the file trust and identity checks common to normal
+// reads and the stricter decoder used for an idle handoff.
+func (s *supervisionStore) readRecordWith(name, repo string, pr int, decode func([]byte) (supervisionRecord, error)) (supervisionRecord, bool, error) {
 	if s.dir == "" {
 		return supervisionRecord{}, false, errSupervisionIO
 	}
@@ -504,7 +510,7 @@ func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRec
 	if !exists {
 		return supervisionRecord{}, false, nil
 	}
-	rec, err := decodeSupervision(data)
+	rec, err := decode(data)
 	if err != nil {
 		return supervisionRecord{}, false, err
 	}

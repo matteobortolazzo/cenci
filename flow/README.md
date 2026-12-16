@@ -105,7 +105,10 @@ approved Azure target. Keep key values out of the request. Claude needs
 for OpenAI. Azure needs the repo opt-in and read-only credential staging.
 If the worker cannot get the right access, the coordinator leaves a draft PR
 where publication is allowed, or hands off the saved work and remaining checks
-to a host agent.
+to a host agent. [Draft handoffs](skills/orchestrate/references/coordinate.md#hand-off-a-draft)
+skip automatic supervision. The host verifies the exact draft head and
+checks for active or pending writers before taking over. This requires
+Watch support for `cenci babysit status <pr> --require-idle --json`.
 
 ## Skill portability
 
@@ -226,7 +229,7 @@ companion) for every skill, including the internal ones not listed above.
 | `codex-runtime` | — | address-review, babysit, babysit-attention, ci-repair, configure, implement, maintain, orchestrate, project-core, refactor, refine, sync | — | — |
 | `configure` | codex.md, phases/autonomy-settings.md, phases/ci-dockerfile.md, phases/commit-pr.md, phases/detection-and-delta.md, phases/fleet-enrollment.md, phases/guidance-settings.md, phases/lazyboards.md, phases/mcp-lsp-ui-questions.md, phases/project-questions.md, phases/runtime-ci-sandbox-questions.md, phases/write-config.md, references/config-schema.md, references/lazyboards-example.md, references/migrations.md, references/settings-template.md | babysit, codex-runtime, project-core, shell-rules, testing, verify-ui | detect-project.sh, merge-sandbox-config.sh, resolve-delta.sh | acceptance-reviewer, code-reviewer, context-gatherer, domain-specialist, implementer, planner, structure-analyzer |
 | `frontend-classification` | — | implement, refine | — | — |
-| `implement` | codex.md, phases/phase-1-plan.md, phases/phase-2-worktree.md, phases/phase-3-test-red.md, phases/phase-4-implement-green.md, phases/phase-5-refactor.md, phases/phase-6-7-review.md, phases/phase-8-docs.md, phases/phase-9-pr.md, timing.md | attachments, babysit, ci-repair, close, codex-runtime, frontend-classification, project-core, review, shell-rules, subagent-safety, testing, ticket-ownership, verify-ui | accepted-size-hold.sh, doc-conventions.sh, docs-policy.sh, pr-size.sh, run-artifact-dir.sh | acceptance-reviewer, code-reviewer, context-gatherer, domain-specialist, implementer, lessons-collector, planner, security-reviewer, silent-failure-hunter |
+| `implement` | codex.md, phases/phase-1-plan.md, phases/phase-2-worktree.md, phases/phase-3-test-red.md, phases/phase-4-implement-green.md, phases/phase-5-refactor.md, phases/phase-6-7-review.md, phases/phase-8-docs.md, phases/phase-9-pr.md, timing.md | attachments, babysit, ci-repair, close, codex-runtime, frontend-classification, project-core, review, shell-rules, subagent-safety, testing, ticket-ownership, verify-ui | accepted-size-hold.sh, doc-conventions.sh, docs-policy.sh, draft-handoff.sh, pr-size.sh, run-artifact-dir.sh | acceptance-reviewer, code-reviewer, context-gatherer, domain-specialist, implementer, lessons-collector, planner, security-reviewer, silent-failure-hunter |
 | `maintain` | base-freshness.md, codex.md, finding-schema.md, modes/backlog.md, modes/clients.md, modes/docs.md, modes/rules.md, modes/structure.md | codex-runtime, project-core, shell-rules, subagent-safety, worktrees | check.sh | backlog-maintainer, docs-maintainer, domain-specialist, portability-maintainer, rules-maintainer, structure-maintainer |
 | `merge-repair` | — | project-core, shell-rules, worktrees | — | — |
 | `orchestrate` | codex.md, references/coordinate.md | address-review, babysit, codex-runtime, implement, project-core, refine, shell-rules, subagent-safety | open.sh | — |

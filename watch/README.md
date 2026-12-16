@@ -3871,7 +3871,15 @@ unreadable`, below), while a forwarded stop refuses it and keeps the file.
 {"pr":42,"repo":"owner/repo","status":"needs-input","ciFixAttempts":3,"conflictFixAttempts":0,"fixCap":3,"supervisorLive":true,"activity":"needs-input"}
 ```
 
-When the host has a supervision record for the PR, the object also carries `"supervision":{"state":"confirmed","generation":1}`: `state` is `requested`, `pending`, `confirmed`, `refused`, `stopped`, `unreadable` (generation 0) or `stale`, and `reason` appears only for `refused`, `unreadable` and `stale`. `stale` (#1798) is reported only, never stored: a `confirmed` record whose owner is gone, a `requested` one whose requester is gone or past the arming grace, or a `pending` one whose child is gone, with the record's generation and a fixed `reason` (`owner no longer running`, `requester gone or arming grace expired` or `child no longer running`). The key is omitted with no record. A `requested`, `pending` or `refused` arm with no state file prints `status` `arming` instead of `no supervisor found`, or `stopped` for `refused` and for a `stale` arm; a `stale` `confirmed` record with no state file is still `no supervisor found`.
+When the host has a supervision record for the PR, the object also carries `"supervision":{"state":"confirmed","generation":1}`: `state` is `requested`, `pending`, `confirmed`, `refused`, `stopped`, `unreadable` (generation 0) or `stale`, and `reason` appears only for `refused`, `unreadable` and `stale`. `stale` (#1798) is reported only, never stored: a `confirmed` record whose owner is gone, a `requested` one whose requester is gone or past the arming grace, or a `pending` one whose child is gone, with the record's generation and a fixed `reason` (`owner no longer running`, `requester gone or arming grace expired` or `child no longer running`). The key is omitted with no record.
+
+Without a state file, a live `requested` or `pending` arm reports `status` `arming`.
+A refused or stale record, including a confirmed owner that went away, reports
+`status` `stopped` and preserves the refusal or staleness in `supervision.state`.
+A live confirmed owner or an unreadable record with missing state makes
+status exit 1 because ownership cannot be verified. A remaining supervisor
+lock also prevents reporting absence or accepting a stopped state file.
+Status leaves all records and locks untouched.
 
 `activity` is what the supervisor is doing now, derived from the persisted state with this
 precedence: `needs-input` (the status is `needs-input`), then `repairing` (the last tick saw
@@ -3922,8 +3930,9 @@ under its own PID, so it reports `true`, as in the example. A state file written
 the CI cap kept the supervisor running (`needs-input` with PID 0 and no process) reports
 `false` until it is armed again, and still blocks closing the window. The output contains no filesystem path. On the host it is read from
 the state file; in a sandbox it comes from the host daemon. A stopped PR prints
-`"status":"stopped"` with `"supervisorLive":false`. With no state for the PR
-it exits 1 with `no supervisor found for PR #<pr>`. A state file that cannot be read or
+`"status":"stopped"` with `"supervisorLive":false`. On the host, with no state
+file, no lock and an absent or explicitly stopped supervision record, it
+exits 1 with `no supervisor found for PR #<pr>`. A state file that cannot be read or
 decoded exits 1 with `babysit state unreadable: <path>: <cause>` on stderr (a daemon-relayed
 status keeps the reason path-free); recover with a host `cenci babysit stop <pr>`, then
 re-arm. In a sandbox a rejection or a
@@ -3931,6 +3940,23 @@ missing reply exits 1 and prints the host command `cenci babysit status <pr>`. A
 malformed invocation (no PR, a PR that is not a positive integer, extra arguments)
 exits 2. `--state-dir` is honored on the host and accepted but ignored in a sandbox,
 where the host uses its own state directory.
+
+`cenci babysit status <pr> --require-idle --json` checks the current repository
+and PR against the host's default state directory for a draft handoff. Exit 0
+prints exactly one object with these four fields.
+
+```json
+{"repo":"owner/repo","pr":42,"status":"absent","supervisorLive":false}
+```
+
+`absent` means both the state file and the supervision record are missing.
+`stopped` requires an explicit stopped supervision record. Any state file must
+also record a stop for this repository and PR with no PID or live repair worker.
+Both outcomes require the supervisor lock to be absent. A remaining lock, an
+active, stale or refused arm, unreadable or inconsistent records, or running
+inside a sandbox yields exit 1 and no stdout. Supplying `--state-dir` or omitting
+`--json` yields exit 2. This snapshot checks supervision only. Check for separate
+repair sessions before a handoff.
 
 `cenci babysit list [--json] [--state-dir <dir>]` (#1713) shows on one screen what every
 supervised PR is waiting for and when it is checked next. It prints one row per state file in the

@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
@@ -540,6 +541,189 @@ func TestBabysitStatusHostMode(t *testing.T) {
 	})
 }
 
+// Ordinary status must reserve its no-supervisor diagnostic for confirmed
+// absence, including when an arm lost its state file.
+func TestBabysitStatusHostRequiresEvidenceOfAbsence(t *testing.T) {
+	const repo, pr = "owner/repo", "42"
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"confirmed", "confirmed"},
+		{"unreadable", "supervision record"},
+		{"lock only", "lock"},
+		{"stopped with lock", "lock"},
+		{"stopped state with lock", "lock"},
+		{"stopped", "no supervisor found for PR #42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			armTestSocketPath(t)
+			dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "cenci", "babysit")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			record := babysit.SupervisionRecordPathForTest(repo, pr)
+			path := filepath.Join(dir, filepath.Base(record))
+			if tc.name != "lock only" {
+				arm, err := babysit.RequestForwarded(repo, pr, armTestLaunchID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := babysit.ConfirmSupervisionForTest(repo, pr, arm.Generation); err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(tc.name, "stopped") {
+					if err := babysit.StopSupervisionForTest(repo, pr, arm.Generation); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.name == "unreadable" {
+				if err := os.WriteFile(record, []byte("{broken"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "stopped state with lock" {
+				if err := os.WriteFile(path, []byte(`{"schemaVersion":2,"pr":"42","repo":"owner/repo","status":"stopped"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Contains(tc.name, "lock") {
+				if err := os.WriteFile(path+".lock", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), "babysit", "status", pr, "--json")
+			if code != 1 || stdout != "" || !strings.Contains(stderr, tc.want) ||
+				strings.Contains(stderr, "no supervisor found") != (tc.name == "stopped") {
+				t.Errorf("status exit %d, stdout %q, stderr %q, want exit 1 and %q", code, stdout, stderr, tc.want)
+			}
+		})
+	}
+}
+
+func TestBabysitStatusRequireIdle(t *testing.T) {
+	const stopped = `{"schemaVersion":2,"pr":"42","repo":"owner/repo","status":"stopped"}`
+	for _, tc := range []struct {
+		name, supervision, state, want string
+	}{
+		{"empty store", "", "", "absent"},
+		{"explicit stop without state", "stopped", "", "stopped"},
+		{"explicit stop with state", "stopped", stopped, "stopped"},
+		{"host stop command", "requested", strings.Replace(stopped, "stopped", "running", 1), "stopped"},
+		{"requested", "requested", "", ""},
+		{"pending", "pending", "", ""},
+		{"refused", "refused", "", ""},
+		{"stale", "stale", "", ""},
+		{"confirmed without state", "confirmed", "", ""},
+		{"confirmed with stopped state", "confirmed", stopped, ""},
+		{"lock without records", "lock", "", ""},
+		{"lock after stop", "locked stop", stopped, ""},
+		{"bad supervision", "broken", stopped, ""},
+		{"ambiguous supervision", "duplicate", stopped, ""},
+		{"stopped state alone", "", stopped, ""},
+		{"running", "stopped", strings.Replace(stopped, "stopped", "running", 1), ""},
+		{"wrong owner", "stopped", strings.Replace(stopped, "owner/", "other/", 1), ""},
+		{"wrong PR", "stopped", strings.Replace(stopped, "42", "41", 1), ""},
+		{"wrong schema", "stopped", strings.Replace(stopped, ":2", ":9", 1), ""},
+		{"pid after stop", "stopped", `{"pid":123,` + stopped[1:], ""},
+		{"repair after stop", "stopped", `{"repairWorkerLive":true,` + stopped[1:], ""},
+		{"repair pending", "stopped", `{"ciRepairPending":true,` + stopped[1:], ""},
+		{"unknown state field", "stopped", `{"supervisorLive":true,` + stopped[1:], ""},
+		{"null pid", "stopped", `{"pid":null,` + stopped[1:], ""},
+		{"ambiguous state", "stopped", `{"status":"running",` + stopped[1:], ""},
+		{"trailing state", "stopped", stopped + "{}", ""},
+		{"bad state", "stopped", "{broken", ""},
+		{"dangling state", "", "link", ""},
+		{"sandbox", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			armTestSocketPath(t)
+			if tc.supervision != "" && tc.supervision != "lock" {
+				writeIdleTestRecord(t, tc.supervision)
+			}
+			if tc.supervision == "lock" || tc.supervision == "locked stop" {
+				if err := os.WriteFile(hostResetStatePath(t, "42")+".lock", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.state == "link" {
+				if err := os.Symlink("missing", hostResetStatePath(t, "42")); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.state != "" {
+				if err := os.WriteFile(hostResetStatePath(t, "42"), []byte(tc.state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := hostChildEnv(t)
+			if tc.name == "sandbox" {
+				env = armChildEnv(t, writeArmTestGhShim(t))
+			}
+			if tc.name == "host stop command" {
+				if _, stderr, code := runBabysitCLI(t, env, "babysit", "stop", "42"); code != 0 {
+					t.Fatalf("stop exited %d: %s", code, stderr)
+				}
+			}
+			stdout, stderr, code := runBabysitCLI(t, env, "babysit", "status", "42", "--require-idle", "--json")
+			if tc.want == "" {
+				if code != 1 || stdout != "" || stderr == "" || strings.Contains(stderr, "no supervisor found") {
+					t.Fatalf("want refusal without idle evidence, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+				}
+				if tc.name == "sandbox" && !strings.Contains(stderr, "host only") {
+					t.Fatalf("expected host-only refusal, got %q", stderr)
+				}
+				return
+			}
+			want := map[string]any{"pr": 42.0, "repo": "owner/repo", "status": tc.want, "supervisorLive": false}
+			var got map[string]any
+			if code != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &got) != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("want %v, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
+			}
+		})
+	}
+}
+
+func writeIdleTestRecord(t *testing.T, state string) {
+	t.Helper()
+	const repo, pr = "owner/repo", "42"
+	arm, err := babysit.RequestForwarded(repo, pr, armTestLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch state {
+	case "requested":
+	case "confirmed":
+		err = babysit.ConfirmSupervisionForTest(repo, pr, arm.Generation)
+	case "stopped", "locked stop":
+		err = babysit.StopSupervisionForTest(repo, pr, arm.Generation)
+	case "refused":
+		err = babysit.RefuseForwarded(arm, "capacity unavailable")
+	case "broken":
+		err = os.WriteFile(hostRecordPath(t, pr), []byte("{broken"), 0o600)
+	case "pending", "stale", "duplicate":
+		if state == "pending" {
+			if err := babysit.ForwardedSpawned(arm, os.Getpid()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := hostRecordPath(t, pr)
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		record := strings.Replace(string(data), `"requested"`, `"pending"`, 1)
+		if state == "duplicate" {
+			record = strings.Replace(record, `"state":"pending"`, `"state":"pending","state":"stopped"`, 1)
+		}
+		err = os.WriteFile(path, []byte(record), 0o600)
+	default:
+		t.Fatalf("unknown supervision fixture %q", state)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBabysitStatusUsageErrorsExitTwo(t *testing.T) {
 	armTestSocketPath(t)
 	for _, tc := range []struct {
@@ -549,6 +733,9 @@ func TestBabysitStatusUsageErrorsExitTwo(t *testing.T) {
 		{"no pr", []string{"babysit", "status"}},
 		{"extra argument", []string{"babysit", "status", "42", "extra"}},
 		{"non-numeric pr", []string{"babysit", "status", "abc"}},
+		{"idle without json", []string{"babysit", "status", "42", "--require-idle"}},
+		{"idle with state override", []string{"babysit", "status", "42", "--require-idle", "--json", "--state-dir", t.TempDir()}},
+		{"idle with empty override", []string{"babysit", "status", "42", "--state-dir=", "--require-idle", "--json"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, stderr, code := runBabysitCLI(t, hostChildEnv(t), tc.args...)

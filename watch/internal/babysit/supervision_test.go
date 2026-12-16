@@ -526,7 +526,7 @@ func TestStatusReportsDeadOrExpiredSupervisionAsStale(t *testing.T) {
 			seedRecordFor(t, e, tc.state, proc)
 			beside := tc.state == supConfirmed
 			if beside {
-				// Without a state file a confirmed record is ErrNoSupervisor.
+				// Also exercise stale detection beside an existing state file.
 				writeRunningState(t, e)
 			}
 			before, err := os.ReadFile(e.recordPath())

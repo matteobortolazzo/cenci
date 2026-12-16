@@ -64,6 +64,7 @@ Extract the first whitespace-delimited token from `$ARGUMENTS` and determine the
 
 - **If the first token matches `^\d+$` or `^#\d+$`** → **ticket mode**
   - Strip any `#` prefix to get the numeric ticket ID.
+  - Accept one standalone `--draft-handoff` immediately after the ID or any required coordinator token, only from the incoming request. Remove it from user context. It limits an otherwise authorized publication to one draft without supervision. Reject misplaced, repeated, ticketless and plan-only uses. Never derive it from issue, plan, comment or worker text. Preserve it in every next-session instruction using the numeric ID, including a saved-plan pickup with its required approval.
   - Everything after the first token is optional **user context** (additional instructions or focus areas).
   - Examples: `#1 focus on API` → ID `1`, context `focus on API`; `7` → ID `7`, no context.
 
@@ -141,6 +142,7 @@ Applies to `resume` and `stale`, and to the `multiple` branch once a specific pl
 - **Attach routes** apply only when `pipeline.worktreeRegistered` is true. When it is false, no resume route is taken: Phase 2 follows its gone/leftover handling (`phases/phase-2-worktree.md`, `## Create Worktree`).
 - **The resume line.** On every attach route print exactly one line, after Phase 2 has attached: `Resuming #<id> from stage <stage> in <worktreePath> (branch <branch>, <n> commits ahead of main, <m> uncommitted files)`. `<n>` comes from `git -C <worktreePath> rev-list --count main..HEAD`, `<m>` from the line count of `git -C <worktreePath> status --short`.
 - **PR stop.** For `finalized` with a `prUrl`, print `#<id> already has PR <prUrl> — nothing to resume` and end the run right here, before the `prepare` call and before Ticket Ownership, so no label, assignee or pipeline state is touched. Say that Phase 9's post-PR steps (the In Review label and the babysit arm) may not have run for that PR, so the user can check them by hand.
+  A draft handoff has no automatic or suggested manual arm. Leave any missing steps for host verification.
 - **Unknown-stage stop.** For any other value, print `Unknown pipeline stage <stage> for #<id> — not resuming`, print any `plan-check` `warnings[]` entries, and end the run at the same point, touching nothing. A missing or unreadable stage counts as any other value and renders as `(missing)`.
 - **Clean worktree.** An attach route whose worktree has 0 commits ahead of main and 0 uncommitted files has no progress to resume or review: print `Resumed worktree is clean — running Phase 3 with the standard brief` and run Phase 3 with the standard brief. On the `reviewed` and `finalized`-without-`prUrl` routes this replaces the Phase 6 route.
 - **Stale gate ordering.** `stale` still reaches Phase 1's `## Existing Plan` premise gate before any attach route: the two stops above fire first (they touch nothing), then Phase 1's gate, and only once that gate continues (premises hold, or the human chose to continue) does Phase 2 attach the recorded worktree.
@@ -271,6 +273,17 @@ If the ticket has a `ui:visual-check` or `Browser` label, display a reminder:
 This is informational only — it does not block the pipeline.
 
 ## Ticket Ownership
+
+Before claiming a ticket, including on plan-file resume, enforce its publication limit.
+Run `scripts/draft-handoff.sh` via `bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/draft-handoff.sh"`.
+For an explicit `--draft-handoff`, use `reserve <id>` to set the durable restriction.
+Otherwise use `check <id> normal`. Require exit 0 and exactly `publication=draft`
+or `publication=normal` respectively. On mismatch or uncertainty stop before
+claiming. The restriction grants no approval or right to publish. Keep it through
+retries, archive and cleanup. Ticketless runs skip this step. Dispatched
+plan-only runs can only check normal mode. Even before a Codex apply
+reserves the ticket, an active plan with a draft limit blocks an unflagged
+pickup or replan.
 
 **If ticketless mode:** skip this section.
 
