@@ -85,8 +85,17 @@ Use `pr 73` to pick up a PR. Two ways to scope the work are
 The [coordinator](skills/orchestrate/SKILL.md) checks existing work, opens an
 interactive worker through `cenci open` and answers routine questions using your
 constraints and repository evidence. It leaves human approvals with you and
-reports specific improvements to cenci as it goes. It uses existing supervision
-and merge policy. No new daemon or setup change is needed.
+reports specific improvements to cenci as it goes. With `through merge and pull`,
+it follows the repo's merge policy, verifies the merge on GitHub and fast-forwards
+your clean, idle local default branch. No new daemon or setup change is needed.
+
+For [L stories](skills/orchestrate/references/coordinate.md#l-stories), the
+coordinator keeps repetitive work such as updating callers after an API rename
+in one PR when the sizing rules allow it. For other L stories and anything
+beyond L, it revisits the parent's split or splits the story itself if it
+stands alone. It never creates grandchildren on your behalf. You still make
+required decisions such as authorizing parent refinement or accepting an
+M-to-L correction. L requires a full founder review and cannot automerge.
 
 The [launch procedure](skills/orchestrate/references/coordinate.md#open-a-worker)
 checks the sandbox with `cenci audit`. The default omits `OPENAI_API_KEY` and

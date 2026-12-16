@@ -24,6 +24,8 @@ reach the session for approval. For example, in a shared PTY run
 bash "${PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" codex standard
 ```
 
+Give the worker the **L stories** rule with every refinement and planning
+request. Keep Plan mode read-only during sizing recovery too.
 At the verified Codex prompt enter `/plan $cenci:refine 42`,
 `/plan $cenci:implement 42` or
 `/plan $cenci:address-review 73` for the selected stage. Follow the

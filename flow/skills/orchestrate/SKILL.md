@@ -29,6 +29,8 @@ helper and the approved access choice. For example, in a controllable PTY run
 bash "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" claude standard
 ```
 
+Give the worker the **L stories** rule with every refinement and planning
+request, including lean runs that can continue without a prompt.
 In the verified Claude input, issue `/cenci:refine 42`, `/cenci:implement 42`
 or `/cenci:address-review 73` as appropriate. Give constraints with the request.
 Finish refinement before starting a separate planning session. If planning
