@@ -55,11 +55,13 @@ RUN sleep 2 && cat /proc/sys/kernel/random/uuid > /stack-token
 COPY allowed.txt /allowed.txt
 ENV PROJECT_SETTING=preserved
 LABEL project.setting=preserved
+LABEL cenci.tool.azure-cli=present
 USER dev
 WORKDIR /home/dev
 CMD ["project-command"]
 # cenci:managed-end
 `
+	writeFile(t, filepath.Join(assets, "fragments", "azure.dockerfile"), cacheAzureFragment)
 	writeFile(t, filepath.Join(assets, "Dockerfile.base"), base)
 	writeFile(t, filepath.Join(assets, "entrypoint.sh"), "#!/bin/sh\necho old-entrypoint\n")
 	writeFile(t, filepath.Join(assets, "lib", "helper.sh"), "old-helper\n")
@@ -123,8 +125,14 @@ CMD ["project-command"]
 	if got := read("cat /usr/local/bin/entrypoint.sh /usr/local/bin/lib/helper.sh; test ! -e /usr/local/bin/lib/removed.sh; cat /allowed.txt; id -u; stat -c %u:%g /usr/local/bin/lib/helper.sh"); got != "#!/bin/sh\necho new-entrypoint\nnew-helper\nproject-context\n1000\n1000:1000" {
 		t.Fatalf("final runtime assets/context/user/ownership mismatch: %q", got)
 	}
-	format := `{{.Config.User}}|{{.Config.WorkingDir}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{index .Config.Labels "project.setting"}}|{{index .Config.Labels "cenci.base-version"}}`
-	if got, want := run("image", "inspect", "--format", format, image), "dev|/home/dev|[\"/usr/local/bin/entrypoint.sh\"]|[\"project-command\"]|preserved|"+e.BaseTag; got != want {
+	// P25 inherited case (toolchain-overlay path): the managed recipe's own
+	// `LABEL cenci.tool.azure-cli=present` lands on the dependency-stack image
+	// and the overlay inherits it, so the build-time --label must override an
+	// inherited value. The recipe has no azure fragment, so the real label is
+	// "absent". CI runs docker only: Podman's override semantics are not
+	// covered by CI, only by a local CENCI_TEST_BUILD_CACHE_RUNTIME=podman run.
+	format := `{{.Config.User}}|{{.Config.WorkingDir}}|{{json .Config.Entrypoint}}|{{json .Config.Cmd}}|{{index .Config.Labels "project.setting"}}|{{index .Config.Labels "cenci.base-version"}}|{{index .Config.Labels "cenci.tool.azure-cli"}}`
+	if got, want := run("image", "inspect", "--format", format, image), "dev|/home/dev|[\"/usr/local/bin/entrypoint.sh\"]|[\"project-command\"]|preserved|"+e.BaseTag+"|absent"; got != want {
 		t.Fatalf("final metadata = %s, want %s", got, want)
 	}
 	if got := read("printf %s \"$PROJECT_SETTING\""); got != "preserved" {
@@ -137,5 +145,31 @@ CMD ["project-command"]
 	}
 	if got, err := os.ReadFile(dockerfile); err != nil || string(got) != recipe {
 		t.Fatalf("committed project Dockerfile was modified: %v", err)
+	}
+
+	// P25 same-Dockerfile case (complete-base path): an unmanaged recipe that
+	// sets the label itself must still end up "unverified", so the build-time
+	// --label has to win over a LABEL in the very Dockerfile being built. The
+	// complete base is pre-built with only its content-hash tag so
+	// ensureBaseImage finds it and never runs buildBase, which would also move
+	// a developer's cenci-sandbox-base:latest alias. As above, this proves
+	// docker only; Podman is not covered by CI.
+	claimRepo := filepath.Join(dir, "claim-repo")
+	claimImage := fmt.Sprintf("cenci-build-cache-test-claim:%d", time.Now().UnixNano())
+	writeFile(t, filepath.Join(claimRepo, ".cenci", "Dockerfile"), "ARG BASE_VERSION=latest\nFROM cenci-sandbox-base:${BASE_VERSION}\nLABEL cenci.tool.azure-cli=present\nUSER dev\n")
+	var err error
+	if e.BaseTag, err = BaseTag(assets); err != nil {
+		t.Fatal(err)
+	}
+	fullBase := e.BaseImage()
+	// The derived image goes first so the cleanup untags it before its parent.
+	ownedImages = append(ownedImages, claimImage, fullBase)
+	run("build", "-f", filepath.Join(assets, "Dockerfile.base"), "-t", fullBase, assets)
+	log.Reset()
+	if err := e.BuildRepoImage(claimRepo, claimImage); err != nil {
+		t.Fatalf("BuildRepoImage (same-Dockerfile label): %v\n%s", err, log.String())
+	}
+	if got := run("image", "inspect", "--format", `{{index .Config.Labels "cenci.tool.azure-cli"}}`, claimImage); got != "unverified" {
+		t.Fatalf("same-Dockerfile LABEL beat the build-time label: got %q, want unverified", got)
 	}
 }

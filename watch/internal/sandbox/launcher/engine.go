@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,11 +21,66 @@ const (
 	imageAgentLifecycleValue = "shared-v2"
 	imageBaseVersionLabel    = "cenci.base-version"
 
+	// imageAzureCLILabel records, at build time, whether a derived image
+	// provides the Azure CLI. Its values are the azureCLI* constants below.
+	imageAzureCLILabel = "cenci.tool.azure-cli"
+
+	azureCLIPresent    = "present"
+	azureCLIAbsent     = "absent"
+	azureCLIUnverified = "unverified"
+
 	// imageFreshnessLabelsFormat is the combined agent-cli|base-version
 	// `image inspect --format` template shared by imageCurrent and
 	// imageBaseVersion, so one format string serves both call sites.
 	imageFreshnessLabelsFormat = `{{ index .Config.Labels "` + imageAgentLifecycleLabel + `" }}|{{ index .Config.Labels "` + imageBaseVersionLabel + `" }}`
+
+	// imageLabelsJSONFormat prints every label as one JSON object. A joined
+	// template would let a foreign image's label value move a field boundary.
+	imageLabelsJSONFormat = "{{json .Config.Labels}}"
 )
+
+// imageCapability is the closed set of verdicts about whether an image provides
+// a tool, derived from build-time labels. The zero value is not a verdict.
+type imageCapability string
+
+const (
+	imageCapabilitySupported    imageCapability = "supported"
+	imageCapabilityUnsupported  imageCapability = "unsupported"
+	imageCapabilityUnverifiable imageCapability = "unverifiable"
+	imageCapabilityStale        imageCapability = "stale"
+)
+
+// azureCLICapability classifies image's Azure CLI capability from its
+// cenci.tool.azure-cli and cenci.base-version labels. Default-deny: a failed
+// inspect, an undecodable or non-string label set, a missing label and any
+// value outside present|absent|unverified (matched exactly) are unverifiable.
+// A present label with no recorded base-version, or an engine with no BaseTag,
+// is also unverifiable: imageCurrent treats an absent base-version as not
+// provable drift, so only a recorded, different base-version is stale.
+func (e *Engine) azureCLICapability(image string) imageCapability {
+	out, err := e.imageInspectFormat(image, imageLabelsJSONFormat, "")
+	if err != nil {
+		return imageCapabilityUnverifiable
+	}
+	var labels map[string]string
+	if err := json.Unmarshal(out, &labels); err != nil {
+		return imageCapabilityUnverifiable
+	}
+	switch labels[imageAzureCLILabel] {
+	case azureCLIPresent:
+		baseVersion := labels[imageBaseVersionLabel]
+		if baseVersion == "" || e.BaseTag == "" {
+			return imageCapabilityUnverifiable
+		}
+		if baseVersion != e.BaseTag {
+			return imageCapabilityStale
+		}
+		return imageCapabilitySupported
+	case azureCLIAbsent:
+		return imageCapabilityUnsupported
+	}
+	return imageCapabilityUnverifiable
+}
 
 // Engine bundles what every launcher operation needs: the resolved container
 // runtime, the sandbox asset directory, the content-hash base tag derived
