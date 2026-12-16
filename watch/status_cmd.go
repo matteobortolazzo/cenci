@@ -149,6 +149,7 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 
 	dstate := dispatch.ResolveDispatchState("", socketPath, io.Discard)
 	b.WriteString(renderDispatchState(dstate))
+	b.WriteString(renderBabysitRecovery(snap, err))
 	b.WriteString(renderBabysitSection())
 
 	return b.String()
@@ -218,6 +219,53 @@ func babysitNeedsInput() *int {
 	}
 	n := babysit.NeedsInputCount(rows)
 	return &n
+}
+
+// renderBabysitRecovery is the `babysit recovery:` part of `cenci status` (#1850),
+// printed right before the `babysit:` section: the latest recovery scan's counts
+// (`(stale)` when that scan failed, timed out or is overdue) and one line per blocked
+// PR with its reason and next action. snap and err are the snapshot read the report
+// already made: no daemon is `unknown (daemon not running)`, a read that failed any other
+// way `unknown (snapshot unreadable)` and a snapshot without the object (no scan has
+// finished, or an older daemon) `unknown (not reported)`. Inside a sandbox it prints
+// nothing: the scan runs on the host. The values came from a socket, so each is
+// sanitized and bounded again.
+func renderBabysitRecovery(snap *watch.StateSnapshot, err error) string {
+	switch {
+	case inSandbox():
+		return ""
+	case errors.Is(err, watch.ErrDaemonUnreachable), err == nil && snap == nil:
+		return "babysit recovery: unknown (daemon not running)\n"
+	case err != nil:
+		return "babysit recovery: unknown (snapshot unreadable)\n"
+	case snap.BabysitRecovery == nil:
+		return "babysit recovery: unknown (not reported)\n"
+	}
+	r := snap.BabysitRecovery
+	var b strings.Builder
+	fmt.Fprintf(&b, "babysit recovery: %d pending, %d recovered, %d blocked", r.Pending, r.Recovered, r.Blocked)
+	if r.Stale {
+		b.WriteString(" (stale)")
+	}
+	b.WriteByte('\n')
+	for _, e := range r.Entries {
+		if e.Outcome != "blocked" {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s#%s blocked: %s; next: %s\n",
+			recoveryText(e.Repo, 100), recoveryText(e.PR, 20), recoveryText(e.Reason, 200), recoveryText(e.NextAction, 300))
+	}
+	return b.String()
+}
+
+// recoveryText is a socket-sourced value made safe for one terminal line (oneLine: a
+// newline, an escape and the bidi controls become spaces) and cut at limit runes.
+func recoveryText(s string, limit int) string {
+	s = oneLine(s)
+	if runes := []rune(s); len(runes) > limit {
+		return string(runes[:limit]) + "..."
+	}
+	return s
 }
 
 // renderBabysitSection is the `babysit:` part of `cenci status` (#1713): one

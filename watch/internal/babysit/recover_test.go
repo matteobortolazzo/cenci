@@ -44,12 +44,16 @@ const (
 	wantUnconfirmed      = "supervisor confirmation pending"
 	wantScheduled        = "recovery retry scheduled"
 	wantStartFailed      = "supervisor start failed"
+	// wantRefused is the one fixed class a refused record reports (#1850 review
+	// amendment 6): its stored text is printable and bounded but not path-free, so it
+	// never reaches an entry, the snapshot or `cenci status`.
+	wantRefused = "supervisor arm refused"
 
 	wantReArm = "cenci babysit 42 --agent claude"
 	wantReset = "cenci babysit reset 42 --session <name> --tmux-socket <path>"
 
 	ghStderrMarker = "RAW-GH-STDERR-MARKER"
-	storedRefusal  = "no free slot"
+	storedRefusal  = "no free slot in /home/dev/secret/state"
 )
 
 var (
@@ -472,7 +476,8 @@ func TestRecoveryScanClassifiesLostSupervisors(t *testing.T) {
 }
 
 // P7: a stopped record is left alone and uncounted; a refused record is blocked with
-// its stored reason and the manual arm as next action; the record of a merged or
+// the fixed refused class (never its stored text, amendment 6) and the manual arm as
+// next action; the record of a merged or
 // closed PR moves to stopped through a generation-checked stop and nothing is deleted.
 func TestRecoveryScanStoppedRefusedAndTerminalPR(t *testing.T) {
 	cases := []struct {
@@ -484,13 +489,13 @@ func TestRecoveryScanStoppedRefusedAndTerminalPR(t *testing.T) {
 	}{
 		{"a stopped record", func(r *recoverEnv) { r.lost("o/r", 42, supStopped) }, nil, supStopped, true},
 		{"a refused record", func(r *recoverEnv) { r.lost("o/r", 42, supRefused) },
-			[]RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: storedRefusal, NextAction: wantReArm}}, supRefused, true},
+			[]RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantRefused, NextAction: wantReArm}}, supRefused, true},
 		{"a refused record with no state file", func(r *recoverEnv) { r.seed("o/r", 42, supRefused) },
-			[]RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: storedRefusal, NextAction: "cenci babysit 42 --agent <agent>"}}, supRefused, true},
+			[]RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantRefused, NextAction: "cenci babysit 42 --agent <agent>"}}, supRefused, true},
 		{"a refused record with no state file and a policy agent", func(r *recoverEnv) {
 			withEnrollment(r.t, `{"repo":"o/r","mode":"eligible-automerge","agent":"claude"}`)
 			r.seed("o/r", 42, supRefused)
-		}, []RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: storedRefusal, NextAction: wantReArm}}, supRefused, true},
+		}, []RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantRefused, NextAction: wantReArm}}, supRefused, true},
 		{"a merged PR", func(r *recoverEnv) { r.lost("o/r", 42, supConfirmed); r.prStates["o/r#42"] = "MERGED" }, nil, supStopped, false},
 		{"a closed PR", func(r *recoverEnv) { r.lost("o/r", 42, supPending); r.prStates["o/r#42"] = "CLOSED" }, nil, supStopped, false},
 	}
@@ -750,6 +755,7 @@ func TestRecoveryScanBackoffAndBudget(t *testing.T) {
 			}
 		}
 
+		r.advance(2 * defaultMaxInterval) // far past the healthy window (#1850 amendment 2)
 		r.revive(owner)
 		r.requireEntries(r.scan())
 		requireAttempts(t, r.budget(), "o/r", "42", 0)
@@ -820,9 +826,10 @@ func TestRecoveryScanBackoffAndBudget(t *testing.T) {
 	})
 }
 
-// Review amendment 3: the count settles only once the persisted retry time has passed,
+// Review amendment 3 (#1849) and review amendment 2 (#1850): the count settles only once
+// the owner has stayed live for a healthy window clearly longer than any retry delay,
 // so a supervisor that confirms and dies keeps spending attempts and ends exhausted at
-// 3, while one that stays confirmed past that time returns the count to 0.
+// 3, while one that stays confirmed that long returns the count to 0.
 func TestRecoveryScanConfirmThenDieExhaustsBudget(t *testing.T) {
 	t.Run("a supervisor that confirms and dies", func(t *testing.T) {
 		r := newRecoverEnv(t)
@@ -853,10 +860,138 @@ func TestRecoveryScanConfirmThenDieExhaustsBudget(t *testing.T) {
 		r.requireEntries(r.scan())
 		requireAttempts(t, r.budget(), "o/r", "42", 1)
 
+		// The retry time alone no longer settles: a live owner at that moment may be one
+		// that dies a minute later.
 		r.advance(2 * time.Second)
+		r.requireEntries(r.scan())
+		requireAttempts(t, r.budget(), "o/r", "42", 1)
+
+		r.advance(2 * defaultMaxInterval)
 		r.requireEntries(r.scan())
 		requireAttempts(t, r.budget(), "o/r", "42", 0)
 	})
+}
+
+// Review amendment 2 (#1850): the daemon's 60 second timer is the first production
+// caller of the scan, so a supervisor that is restarted, stays up for two minutes (past
+// every retry delay of the first launches) and dies must not get its budget back each
+// time: the loop exhausts at 3 launches and the PR is reported blocked.
+func TestRecoveryScanSupervisorThatDiesAfterTwoMinutesExhaustsTheBudgetAt3(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	r.confirmAsNewProcess()
+	for launch := 1; launch <= maxRecoveryLaunches; launch++ {
+		r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+		next := requireAttempts(t, r.budget(), "o/r", "42", launch).NextRetryAt
+		for range 4 { // the owner is live for two minutes, scanned every 30 seconds
+			r.advance(30 * time.Second)
+			r.requireEntries(r.scan())
+		}
+		r.probe.set(r.owner.PID, probeAnswer{}) // and then dies
+		if r.now.Before(next) {
+			r.advance(next.Sub(*r.now) + time.Second)
+		}
+	}
+
+	r.requireEntries(r.scan(), RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantExhausted, NextAction: wantReArm})
+
+	if r.started.Load() != maxRecoveryLaunches {
+		t.Errorf("supervisors started = %d, want %d and no more", r.started.Load(), maxRecoveryLaunches)
+	}
+	requireAttempts(t, r.budget(), "o/r", "42", maxRecoveryLaunches)
+}
+
+// Review amendment 5 (#1850): the per-PR state file is read without the record's trust
+// checks, and a FIFO named like one would hang a reader that opens it blocking (inside
+// the daemon's reservation mutex, for the cap count). Anything that is not a regular
+// file is refused before it is read, and the scan reports the PR blocked and returns.
+func TestRecoveryScanRefusesAFIFOStateFileWithoutBlocking(t *testing.T) {
+	cases := []struct {
+		name  string
+		state string
+		want  RecoveryEntry
+	}{
+		{"a lost supervisor", supConfirmed, entry42(RecoveryBlocked, wantRecordUnreadable)},
+		{"a refused record", supRefused, RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantRefused, NextAction: "cenci babysit 42 --agent <agent>"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.seed("o/r", 42, tc.state)
+			unblock := makeFIFO(t, r.stateFile("o/r", 42))
+			defer unblock()
+
+			rep, err := scanWithin(r.rec, 5*time.Second)
+			if err != nil {
+				t.Fatalf("Scan: %v", err)
+			}
+
+			r.requireEntries(rep, tc.want)
+			r.requireNoStart()
+		})
+	}
+}
+
+// Review amendment 5 (#1850): the same FIFO in the state directory must not hang the
+// live-supervisor count the daemon's admission takes under its mutex; an unreadable
+// state counts toward the host total, as every other unreadable file does.
+func TestLiveSupervisorsRefusesAFIFOStateFileWithoutBlocking(t *testing.T) {
+	r := newRecoverEnv(t)
+	unblock := makeFIFO(t, filepath.Join(r.dir, "0123456789ab-7.json"))
+	defer unblock()
+
+	type result struct {
+		counts LiveCounts
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		counts, err := LiveSupervisors("")
+		done <- result{counts, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil || got.counts.Total != 1 {
+			t.Errorf("LiveSupervisors = %+v, %v, want the FIFO counted as one unreadable state", got.counts, got.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LiveSupervisors blocked on a FIFO named like a state file")
+	}
+}
+
+// makeFIFO creates a FIFO at path and returns the function that releases a reader
+// stuck opening it (a read-write open counts as a writer), so a red run cannot leak a
+// goroutine that blocks the binary's exit.
+func makeFIFO(t *testing.T, path string) (unblock func()) {
+	t.Helper()
+	if err := syscall.Mkfifo(path, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	return func() {
+		if f, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
+			_ = f.Close()
+		}
+	}
+}
+
+// scanWithin runs one Scan and gives up after d, so a scan that blocks fails the test
+// instead of hanging it.
+func scanWithin(rec *Recovery, d time.Duration) (RecoveryReport, error) {
+	type result struct {
+		rep RecoveryReport
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rep, err := rec.Scan(context.Background())
+		done <- result{rep, err}
+	}()
+	select {
+	case got := <-done:
+		return got.rep, got.err
+	case <-time.After(d):
+		return RecoveryReport{}, fmt.Errorf("the scan did not return within %s", d)
+	}
 }
 
 // A start that fails after its attempt was recorded spends the attempt, leaves the

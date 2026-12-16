@@ -28,6 +28,7 @@ func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 		Timestamp:         time.Now().UTC().Format(time.RFC3339),
 		Headroom:          d.headroom,
 		Dispatch:          d.dispatch,
+		BabysitRecovery:   d.babysitRecovery,
 	}
 
 	type entry struct {

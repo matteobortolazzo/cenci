@@ -1,6 +1,8 @@
 package babysit
 
 import (
+	"os"
+	"os/exec"
 	"path/filepath"
 	"time"
 )
@@ -63,4 +65,74 @@ func SetSupervisionProbeForTest(probe func(pid int) (start string, alive bool)) 
 	original := supervisionProbe
 	supervisionProbe = probe
 	return func() { supervisionProbe = original }
+}
+
+// RecoveryHost is the host side of a recovery start (#1850): what the daemon's
+// tests replace so the real Recovery.Scan runs without gh, tmux or a process.
+// A nil field leaves the real behavior in place.
+type RecoveryHost struct {
+	// Gh answers every `gh` call of the scan and of the start.
+	Gh func(args ...string) (stdout, stderr string, err error)
+	// HasSession answers the launch-target probe.
+	HasSession func(socket, session string) (bool, error)
+	// Start stands in for the detached supervisor's process start.
+	Start func(cmd *exec.Cmd) error
+	// Await stands in for the bounded wait on the child's confirmation: true reports
+	// the claim confirmed, false that the wait ran out. It confirms through
+	// ConfirmSupervisionForTest when the test wants a live owner.
+	Await func(repo, pr string, gen int64) (confirmed bool)
+}
+
+// SetRecoveryHostForTest installs h and returns a function that restores the
+// previous seams (#1850, plan Q10). Like the other hooks it exists only so tests in
+// other packages can drive the real Recovery.Scan; production code must not call it.
+func SetRecoveryHostForTest(h RecoveryHost) (restore func()) {
+	originalGh, originalSession, originalStart, originalAwait := execGh, tmuxHasSession, startSupervisor, awaitConfirmation
+	if h.Gh != nil {
+		execGh = h.Gh
+	}
+	if h.HasSession != nil {
+		tmuxHasSession = h.HasSession
+	}
+	if h.Start != nil {
+		startSupervisor = h.Start
+	}
+	if h.Await != nil {
+		awaitConfirmation = func(_ *supervisionStore, repo, pr string, gen int64, _ *exec.Cmd) waitResult {
+			if h.Await(repo, pr, gen) {
+				return waitConfirmed
+			}
+			return waitTimeout
+		}
+	}
+	return func() {
+		execGh, tmuxHasSession, startSupervisor, awaitConfirmation = originalGh, originalSession, originalStart, originalAwait
+	}
+}
+
+// lostSupervisorPID is a pid no process is expected to hold: a record naming it
+// reads as a supervisor that died.
+const lostSupervisorPID = 4_100_000
+
+// SeedLostSupervisionForTest writes a confirmed supervision record of (repo, pr)
+// whose owner is gone, as a supervisor that died leaves it (#1850), in the state
+// directory the forwarded API uses.
+func SeedLostSupervisionForTest(repo, pr string) error {
+	dir, err := stateDir("")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	gone := procID{PID: lostSupervisorPID, Start: "5"}
+	sup := openSupervision(dir)
+	_, rec, err := sup.request(repo, pr, originOf("", gone), gone)
+	if err != nil {
+		return err
+	}
+	return sup.confirm(repo, pr, rec.Generation, gone)
 }

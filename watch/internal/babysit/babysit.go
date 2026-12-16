@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"os"
@@ -2748,8 +2749,24 @@ func readStrictForRun(path string) (State, error) {
 // decode -- zero when the file could not be read, possibly partly filled when
 // decoding failed midway, exactly what load returns -- plus the read or decode
 // error, which names path.
+//
+// The file is opened non-blocking and must be a regular file (#1850): a FIFO named
+// like a state file would otherwise hang the reader, and the daemon's live-supervisor
+// count reads every state file under its reservation mutex.
 func readStateStrict(path string) (State, error) {
-	b, err := os.ReadFile(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a regular file")
+	}
+	if err != nil {
+		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
+	}
+	b, err := io.ReadAll(f)
 	if err != nil {
 		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
 	}

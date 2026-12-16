@@ -27,6 +27,31 @@ type StateSnapshot struct {
 	// These observations never populate Windows, Summary or dispatch inputs.
 	// Older daemons and hosts without Herdr omit the field.
 	Herdr *HerdrView `json:"herdr,omitempty"`
+	// BabysitRecovery is the latest host recovery scan's summary (#1850). Omitted
+	// until the first scan finishes, in a sandbox daemon and by older daemons.
+	BabysitRecovery *BabysitRecovery `json:"babysitRecovery,omitempty"`
+}
+
+// BabysitRecovery is the babysit recovery summary (#1850): the counts of the latest
+// scan's outcomes and one entry per pending or blocked PR (a recovered PR is only
+// counted). Entries is never nil. Stale says the last scan failed, timed out or is
+// overdue, so the summary is the one before it.
+type BabysitRecovery struct {
+	Pending   int                    `json:"pending"`
+	Recovered int                    `json:"recovered"`
+	Blocked   int                    `json:"blocked"`
+	Stale     bool                   `json:"stale,omitempty"`
+	Entries   []BabysitRecoveryEntry `json:"entries"`
+}
+
+// BabysitRecoveryEntry is one pending or blocked PR of a recovery scan (#1850). Reason
+// and NextAction are fixed texts.
+type BabysitRecoveryEntry struct {
+	Repo       string `json:"repo"`
+	PR         string `json:"pr"`
+	Outcome    string `json:"outcome"`
+	Reason     string `json:"reason"`
+	NextAction string `json:"nextAction"`
 }
 
 // AttentionUpdate is the reconciler's per-tick push onto the daemon's
