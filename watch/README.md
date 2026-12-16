@@ -4767,6 +4767,20 @@ Behavior:
   refuses an unreadable one, pointing to `cenci dispatch approve`. Adoption
   (below) goes through the same gate: an unattended adoption with no record is
   refused, an attended one records `human`.
+- For a new coordinated plan, add `--new-plan-sha256 <sha256>` to the
+  first `plan 42 --authorization <kind>` call. Use the digest computed
+  from the worker's private candidate. The call requires the prepared
+  stage, no prior authorization, no worktree or PR and one complete plan
+  with those exact bytes. A competing hold or different plan stops the
+  write. The ordinary persist rules above still apply to other launches.
+- Coordinators use `cenci pipeline plan 42 --use-authorization <sha256>`
+  followed by `cenci pipeline execute 42 --use-authorization <sha256>`.
+  Both check the exact SHA-256 from the authorized handoff below against
+  the plan and the existing release under the ticket lock, even on a no-op.
+  Neither can record approval. A changed plan, a missing or invalid record
+  or a hold stops the transition with exit 1 and leaves state untouched.
+  Use the full 64 lowercase hex characters. An invalid digest, another
+  stage or combining this flag with `--approve` or `--authorization` exits 2.
 - `await-input` (ticket #826) is the unattended planner-escalation stage:
   `prepared -> waiting_for_input`, reusing bare `plan`'s own "too early"
   sentinel (a ticket that never reached `prepared` cannot escalate either).
@@ -4840,7 +4854,7 @@ cenci pipeline worktree 42 --attach /path/to/existing-worktree     # reuse mode:
 cenci pipeline worktree-cleanup 42 --slug add-thing               # removes both the worktree dir and the branch (creation-failure rollback only)
 cenci pipeline artifact 42 --plan .plans/42-add-thing.md --branch feature/42-add-thing --session runId=abc123
 cenci pipeline artifact 42 --get                                  # read-only fetch of the current artifacts
-cenci pipeline plan-check 42 [--replan-requested] [--repo-slug OWNER/REPO]
+cenci pipeline plan-check 42 [--replan-requested|--dispatch-replan|--require-authorized] [--repo-slug OWNER/REPO]
                                                                    # discovers/validates .plans/42-*.md and classifies it
 cenci pipeline reset 42   # deletes .cenci/pipeline/42.json: stage returns to "new", all recorded artifacts dropped from tracking
 cenci pipeline followup 42|--ticketless --source implement|address-review --items-file PATH --pr-url URL \
@@ -4912,13 +4926,20 @@ Behavior:
   computes a deterministic freshness verdict from git commits-behind (scoped
   to the plan's `stalenessPaths`) and the ticket's `gh issue view`
   state/`updatedAt`. The `awaiting-input` check runs with zero `git`/`gh`
-  calls, same as `--replan-requested`. It never gates on or mutates the
-  persisted pipeline stage — read-only, like `artifact --get`. Its JSON
+  calls, same as `--replan-requested`. This read-only command leaves the
+  persisted pipeline stage untouched. Its JSON
   output adds three fields beyond the shared contract: `decision` (one of
   `resume` | `stale` | `replan` | `awaiting-input` | `none` | `multiple`),
   `plan` (the validated front-matter metadata, present on every
   decision except `none` and `multiple`), and `pipeline` (ticket #1293,
   below).
+  - **Authorized handoff.** Ordinary discovery reports freshness alone.
+    `--require-authorized` requires readable state, a single valid plan with
+    `status: planned` and an existing release for its exact bytes. Only a
+    successful `resume` or `stale` includes `plan.authorizedSha256`. A stale
+    plan still needs a premise check. Any other outcome, including no file
+    or multiple files, exits 1 without a decision or digest. The flag is
+    mutually exclusive with both replan options.
   - **`pipeline` object** (present on *every* decision, including the
     hard-stop empty one): the persisted state the implement skill routes a
     resumed run on — `stage`, `worktreePath`, `branch`, `prUrl`, `prNumber`
@@ -4937,7 +4958,7 @@ Behavior:
     file yields an object with no `stage` and `worktreeRegistered: false`
     plus one `could not read pipeline state for <id>: …` warning. A stage
     value outside the known set is echoed verbatim in `stage`.
-  - **Exit-code framing deliberately deviates from the other mechanics
+  - **Ordinary discovery's exit-code framing deliberately deviates from the other mechanics
     verbs' blanket "errors[] non-empty → exit 1"**: `none` (no plan file
     yet — the everyday first-run outcome) and `multiple` (ambiguous — ask
     the human which file; now also covers two or more identity-based claims

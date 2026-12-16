@@ -742,6 +742,17 @@ missing record there is an in-flight legacy execution. This is the execution-bou
 check behind the admission gate below. A dispatcher launch of a `human`-released plan
 passes it, because the record and hash match.
 
+Coordinated Claude sessions can look attended to the launcher. For a fresh
+plan the worker publishes a private candidate without replacing any existing
+file. Its initial `--authorization` call carries `--new-plan-sha256` and the
+candidate digest, so it cannot overwrite another writer's authorization.
+To start or resume execution, workers read
+`plan.authorizedSha256` from `cenci pipeline plan-check <id> --require-authorized`
+and pass the same digest to `plan` and `execute` with `--use-authorization`.
+Each transition verifies that exact plan and its release under the ticket
+lock, even during resume. These calls never write an authorization record.
+Ordinary dispatch admission and human launches keep their existing rules.
+
 **Admission (`authorizationSkip`, `decide.go`).** The gate applies to ordinary
 `Planned` dispatch only, never to a resume, a fresh planning pickup or an autonomous
 re-plan: an awaiting-input draft carries no record by design, and Resume From Draft

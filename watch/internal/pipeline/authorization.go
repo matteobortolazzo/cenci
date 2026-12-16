@@ -661,6 +661,15 @@ func currentPlanHash(o Opts) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if o.NewPlanSHA256 != "" {
+		fm, _, err := parseAndValidatePlan(entry.Path, entry.Content)
+		if err != nil {
+			return "", err
+		}
+		if fm["status"] != "planned" {
+			return "", fmt.Errorf("first authorization requires a plan with status planned")
+		}
+	}
 	return PlanFingerprint(entry.Content), nil
 }
 
@@ -670,6 +679,15 @@ func currentPlanHash(o Opts) (string, error) {
 // and --hold-match are valid only with `--authorization held` on bare `plan`,
 // and their values must build a valid reason. No message echoes a flag value.
 func checkAuthorizationOpts(o Opts) error {
+	if o.NewPlanSHA256 != "" && (o.Authorization == "" || !IsPlanFingerprint(o.NewPlanSHA256)) {
+		return fmt.Errorf("--new-plan-sha256 requires --authorization and a SHA-256: %w", ErrAuthorizationUsage)
+	}
+	if o.UseAuthorization != "" {
+		validStage := (o.Stage == "plan" && o.Approve) || (o.Stage == "execute" && !o.Approve)
+		if !validStage || !IsPlanFingerprint(o.UseAuthorization) || o.Authorization != "" {
+			return fmt.Errorf("--use-authorization requires plan or execute and a SHA-256: %w", ErrAuthorizationUsage)
+		}
+	}
 	if len(o.HoldReasons) > 0 || len(o.HoldMatches) > 0 {
 		switch {
 		case o.Stage != "plan":
@@ -703,12 +721,15 @@ func withRelease(err error, id string) error {
 
 // applyAuthorization runs the rule set that applies to this call after its
 // stage transition was accepted: the persist rules for bare `plan
-// --authorization K`, the approve gate for `plan --approve`, nothing for every
+// --authorization K`, the pinned check for plan or execute with --use-authorization,
+// the approve gate for `plan --approve`, nothing for every
 // other call. It may rewrite s.Authorization in memory (the caller saves) and
 // returns warnings to surface; a non-nil error means the call is refused and
 // nothing may be saved.
 func applyAuthorization(o Opts, s *State, noop bool) ([]string, error) {
 	switch {
+	case o.UseAuthorization != "":
+		return nil, verifyPlanHandoff(o, *s)
 	case o.Authorization != "":
 		return applyPersistRule(o, s)
 	case o.Stage == "plan" && o.Approve:
@@ -732,9 +753,22 @@ func applyAuthorization(o Opts, s *State, noop bool) ([]string, error) {
 //     it overwrites and warns with the replaced raw kind;
 //   - anything else is written bound to the plan's current bytes.
 func applyPersistRule(o Opts, s *State) ([]string, error) {
+	if o.NewPlanSHA256 != "" {
+		// Once any writer has advanced or recorded a hold, a coordinator
+		// must rediscover the plan, even if its own bytes still match.
+		if _, class := ParseAuthorization(s.Authorization); class != AuthorizationAbsent || s.Stage != StagePrepared {
+			return nil, fmt.Errorf("plan for #%s already has state or authorization, repeat discovery", o.ID)
+		}
+		if err := CheckDispatchReplanState(*s); err != nil {
+			return nil, err
+		}
+	}
 	hash, err := currentPlanHash(o)
 	if err != nil {
 		return nil, fmt.Errorf("plan --authorization %s for #%s: %w", o.Authorization, o.ID, err)
+	}
+	if o.NewPlanSHA256 != "" && hash != o.NewPlanSHA256 {
+		return nil, fmt.Errorf("plan changed before first authorization for #%s", o.ID)
 	}
 	kind := AuthorizationKind(o.Authorization)
 	var warnings []string
@@ -832,9 +866,43 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 	return nil
 }
 
-// checkCurrentAuthorization is shared by the unattended execution gate and the
-// read-only dispatched replan preflight. Neither can proceed on approval that
-// is missing, unparseable, held, or for different bytes.
+// authorizedPlanSHA uses the same bytes as discovery and validation. A
+// coordinated launch may consume an existing approval, never grant one.
+func authorizedPlanSHA(s State, fm map[string]string, content string) (string, error) {
+	if fm["status"] != "planned" {
+		return "", fmt.Errorf("authorization requires a plan with status planned")
+	}
+	hash := PlanFingerprint(content)
+	cur, class := ParseAuthorization(s.Authorization)
+	if err := checkCurrentAuthorization(cur, class, hash); err != nil {
+		return "", err
+	}
+	return hash, nil
+}
+
+// verifyPlanHandoff runs inside Run's per-ticket lock, even on a no-op.
+// A new authorization on different bytes also needs a fresh handoff.
+func verifyPlanHandoff(o Opts, s State) error {
+	entry, err := currentPlan(o.ID, o.RepoRoot)
+	if err != nil {
+		return err
+	}
+	fm, _, err := parseAndValidatePlan(entry.Path, entry.Content)
+	if err != nil {
+		return err
+	}
+	hash, err := authorizedPlanSHA(s, fm, entry.Content)
+	if err != nil {
+		return fmt.Errorf("%s for #%s: %w", o.Stage, o.ID, err)
+	}
+	if hash != o.UseAuthorization {
+		return fmt.Errorf("plan changed since handoff for #%s: repeat plan-check --require-authorized", o.ID)
+	}
+	return nil
+}
+
+// checkCurrentAuthorization is shared by unattended execution, coordinated
+// handoffs and dispatched replanning. All require a current release.
 func checkCurrentAuthorization(cur Authorization, class AuthorizationClass, hash string) error {
 	switch {
 	case class == AuthorizationAbsent:

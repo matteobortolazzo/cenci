@@ -23,6 +23,23 @@ Verify:
 
 If either check fails, stop and tell the user to run `/cenci:implement .plans/<filename>` in a fresh session.
 
+**Coordinated Claude launch replaces step 3 below**, including no-op transitions
+on every resume. For an existing plan keep the invocation digest. For a new
+lean or trivial plan, first run `cenci pipeline plan-check <id> --require-authorized`
+after Phase 1 records authorization. Require a successful `resume` or `stale`
+for the same file, with `plan.authorizedSha256` matching the digest from
+`publish-new-plan.sh` retained in Phase 1. Use that full lowercase SHA-256
+for both calls in order.
+
+1. `cenci pipeline plan <id> --use-authorization <sha256>`
+2. `cenci pipeline execute <id> --use-authorization <sha256>`
+
+Render the same state, next actions, warnings and errors as in step 3. Stop
+immediately on a missing digest, mismatch, unsupported flag, error or uncertain
+result. Never retry with `--approve` or an unguarded execute. Return control
+to the coordinator for human review or a fresh handoff. After both calls
+succeed, skip ordinary step 3 and continue at **Create Worktree**.
+
 3. Ticket mode: pass the authorization gate and enter execute. The Gate Check passing above is not itself approval: a plan-file run launched by `cenci dispatch` is an unattended session, and a saved `## New Plan` plan is recorded `held` until a human releases it. Invoke `cenci pipeline plan <id> --approve` to advance to `plan_approved` — `plan --approve` takes no `--authorization` kind; it verifies the authorization already recorded for the plan file this session read. An attended session records `human` (source `attended-launch`) bound to that plan's SHA-256 when the record is `held`, absent or for different plan bytes, and leaves a matching `lean`, `trivial`, `lean-resumed` or `lean-decided` record unchanged; an unattended session refuses a `held`, changed or unrecorded plan. Then invoke `cenci pipeline execute <id>` to advance to `executed`. Render the returned `next_actions`/`warnings`/`errors`; if either call returns non-empty `errors[]`, treat it the same as a Gate Check failure above — stop and tell the user to run `/cenci:implement .plans/<filename>` in a fresh session. When the refused `plan --approve` names a held, changed, unrecorded or unreadable authorization (`awaiting human plan review`, `plan changed since approval`, `plan authorization unrecorded`, `plan authorization unreadable`), the stop message instead tells the human to review the plan and, from an attended session, run `cenci dispatch approve <id>` (or launch `/cenci:implement .plans/<filename>` attended); never retry the call, never edit `.plans/<filename>` or `.cenci/pipeline/<id>.json` to get past it, and never set `CENCI_ATTENDED` to change the outcome. `plan --approve` will self-adopt a pre-stage-tracking plan here when the session is attended: when the ticket's persisted pipeline stage predates or lacks `waiting_for_plan_approval` tracking (e.g. `.cenci/pipeline/` was deleted, or this plan was written before the tracking CLI existed) but the `.plans/<filename>` this session read is a valid, unambiguous match for `<id>`, the call still succeeds, records `human` for that plan and lands at `plan_approved` instead of erroring. An unattended session never adopts: with no authorization record to verify, the call is refused like any other unrecorded plan, so a pre-tracking plan reaches Phase 2 only after `cenci dispatch approve <id>` or an attended launch. A resulting `warnings[]` entry naming the adopted plan file is informational, not a failure — do not treat it as a Gate Check failure; render it as part of the status update like any other warning. On a resume (`SKILL.md`'s `#### Resume Routing`), both calls run unchanged and are monotonic no-ops at the stages that route here; show their no-op warnings in the status update, never as failures. Ticketless mode: skip both calls — the pipeline commands operate on ticket IDs. The `next_actions` obtained from `execute` here are what Phases 3–5 and the Baseline Gate Check's Proceed step below render as the "what's next" status, in place of per-phase transition prose.
 
 ## Create Worktree

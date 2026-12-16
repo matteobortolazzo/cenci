@@ -35,6 +35,8 @@ package main
 // front matter carries no ticketId at all (Q4: no legacy exemption). All
 // four sources share the same "" decision and exit-1 framing; each is
 // detectable via errors.Is and carries a content-distinct message.
+// The strict --require-authorized and --dispatch-replan modes clear the
+// decision on refusal, including missing and ambiguous plans.
 // #1293 adds a `pipeline` object to the output of EVERY decision (including
 // ""): the persisted stage, worktreePath, branch, prUrl and prNumber (empty
 // ones omitted) plus worktreeRegistered, true only when the recorded worktree
@@ -99,7 +101,7 @@ import (
 )
 
 const pipelinePlanCheckUsage = "cenci pipeline plan-check: usage: cenci pipeline plan-check <id> " +
-	"[--replan-requested|--dispatch-replan] [--repo-slug OWNER/REPO] [--state-dir DIR] [--repo PATH]"
+	"[--replan-requested|--dispatch-replan|--require-authorized] [--repo-slug OWNER/REPO] [--state-dir DIR] [--repo PATH]"
 
 func pipelinePlanCheckUsageExit() {
 	fmt.Fprintln(os.Stderr, pipelinePlanCheckUsage)
@@ -107,7 +109,7 @@ func pipelinePlanCheckUsageExit() {
 }
 
 // runPipelinePlanCheck implements `cenci pipeline plan-check <id>
-// [--replan-requested] [--repo-slug O/R] [--state-dir DIR] [--repo PATH]`.
+// [--replan-requested|--dispatch-replan|--require-authorized] [--repo-slug O/R] [--state-dir DIR] [--repo PATH]`.
 func runPipelinePlanCheck(rest []string) {
 	id := mechanicsID(rest, pipelinePlanCheckUsageExit)
 
@@ -115,23 +117,25 @@ func runPipelinePlanCheck(rest []string) {
 	fs.SetOutput(io.Discard)
 	replanRequested := fs.Bool("replan-requested", false, "short-circuit straight to the replan decision, skipping freshness")
 	dispatchReplan := fs.Bool("dispatch-replan", false, "require a stale, authorized plan with no recorded execution before dispatched re-planning")
+	requireAuthorized := fs.Bool("require-authorized", false, "require one planned file authorized for its exact bytes and return its SHA-256")
 	repoSlug := fs.String("repo-slug", "", "override the resolved owner/repo gh target (test hook)")
 	stateDir := fs.String("state-dir", "", "override the pipeline state directory (test hook)")
 	repo := fs.String("repo", "", "override the resolved repo root (test hook)")
 	if err := fs.Parse(rest[1:]); err != nil {
 		pipelinePlanCheckUsageExit()
 	}
-	if len(fs.Args()) > 0 || (*replanRequested && *dispatchReplan) {
+	if len(fs.Args()) > 0 || (*replanRequested && *dispatchReplan) || (*requireAuthorized && (*dispatchReplan || *replanRequested)) {
 		pipelinePlanCheckUsageExit()
 	}
 
 	state, check, err := pipeline.CheckPlan(pipeline.PlanCheckOpts{
-		ID:              id,
-		ReplanRequested: *replanRequested,
-		DispatchReplan:  *dispatchReplan,
-		RepoRoot:        *repo,
-		StateDir:        *stateDir,
-		RepoSlug:        *repoSlug,
+		ID:                id,
+		ReplanRequested:   *replanRequested,
+		DispatchReplan:    *dispatchReplan,
+		RequireAuthorized: *requireAuthorized,
+		RepoRoot:          *repo,
+		StateDir:          *stateDir,
+		RepoSlug:          *repoSlug,
 	})
 
 	artifacts := check.Paths
@@ -172,9 +176,8 @@ func runPipelinePlanCheck(rest []string) {
 		}
 		out.Warnings = append(out.Warnings, warning)
 	}
-	// #1293: advisory failures from building the `pipeline` object (an
-	// unreadable state file, a failed `git worktree list`) -- warnings only,
-	// never a decision or exit-code change.
+	// #1293: append advisory failures from building the pipeline object.
+	// Strict modes already rejected any state read error in CheckPlan.
 	out.Warnings = append(out.Warnings, check.PipelineWarnings...)
 
 	b, marshalErr := json.Marshal(out)
@@ -184,10 +187,8 @@ func runPipelinePlanCheck(rest []string) {
 	}
 	fmt.Println(string(b))
 
-	// See this file's package-level doc comment: only the "" (unset)
-	// decision -- ErrPlanMalformed -- is a genuine domain-error hard stop
-	// here. "none" and "multiple" also carry a non-nil err/errors[] entry
-	// but are normal continuation branches, so they exit 0.
+	// A refused check clears the decision. Plain "none" and "multiple"
+	// also carry errors[] but remain normal continuation branches.
 	if err != nil && check.Decision == "" {
 		os.Exit(1)
 	}
