@@ -417,6 +417,57 @@ the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
 label) from a local-git-only origin read, without reserving anything or calling
 `herdr-core`.
 
+### Inspecting tracked runs (`cenci runs`)
+
+`cenci runs` reads the host's refine-run store, the one source of which runs this
+host owns. A Core terminal whose name, labels, title or status merely look like a
+cenci run is never listed. It is host-only (exit `1` inside a sandbox) and read-only:
+no record is ever modified, deleted or rewritten, and an `exited` record is left in
+place (deleting or stopping a run is #1906). Each verb takes `--json`.
+
+- `cenci runs ls` lists every record file in the store: one row per run, in
+  directory order. An absent or empty store is an empty list (`[]` with `--json`,
+  nothing otherwise) and creates nothing.
+- `cenci runs inspect <handle>` prints one run's fields as `key: value` lines (`-`
+  for a null).
+- `cenci runs probe <handle>` re-classifies one run and prints
+  `<state>: <reason>`.
+
+A run is addressed by its handle, 16 lowercase hex characters (no prefix, no upper
+case). It is derived from the record's host-private generation without revealing it,
+so it changes with every new reservation of the same run: a handle never resolves to
+a newer run. The launch ID, the generation, the container name, the store path and
+anything from the environment or Core never appear in any output.
+
+`--json` prints, for `ls` an array (`[]`, never `null`) and for `inspect` one object,
+these keys, always all present: `handle` (null for a run with no handle or an
+unreadable record), `repository`, `subject` (`issue` or `pr`), `number`, `workflow`,
+`state`, `reason`, `terminal` (the recorded terminal name), `address` (null unless
+recorded) and `attach` (null unless the run is a Herdr run with an address:
+`herdr-core attach <address>`, the same command `reopen` prints). `probe --json` has
+the keys `handle`, `state` and `reason`.
+
+`state` is one of `starting`, `active`, `exited` or `unknown`. `active` means the
+run was verified: one Core read matched the recorded terminal, its process and the
+launch. A tmux run, a run whose evidence could not be read and any run Core or the
+host cannot confirm are `unknown`, never `active`. Records written by older
+releases (schemas 1 and 2) are listed `unknown` with a fixed legacy reason and are
+never probed; a record file that cannot be read is still one `unknown` row with empty
+fields and no handle.
+
+Exit codes: `0` on success, including a `ls` where Core is down (the rows are
+`unknown`: an unknown row is a successful listing) and an `inspect` of an `unknown`
+run; `1` for an unknown handle, a handle two records share, an unreadable or
+untrusted store, a failed listing, a held lock, a `ls` with any unreadable record
+file (its rows still print first) and a `probe` whose state is `unknown`, including
+`herdr-core` being unreachable; `2` for every usage error: a missing or unknown verb,
+an unknown flag, a missing or extra argument or a malformed handle, with one stderr
+line and nothing probed. Every stderr line is a fixed reason.
+
+Each verb takes the store's lock, which recreates a deleted `.lock` (empty, 0600) and
+makes a concurrent `cenci run` reservation or confirmation wait briefly. A listing
+probes the Herdr runs one after another, each bounded to a few seconds.
+
 ### Refine and implement from Herdr Mobile
 
 Install Herdr Core on the machine that runs cenci and add that machine over
