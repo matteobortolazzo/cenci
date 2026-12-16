@@ -84,7 +84,7 @@ Dispositions:
 | `advanced` | Explicit input only. Never prompted, and the value comes from the existing preference or the documented default. |
 | `derived` | The resolver derives it from detection or existing preferences. |
 | `deprecated` | Has a migration and a rollback in [Deprecated and obsolete choices](#deprecated-and-obsolete-choices). |
-| `remove` | A duplicate. It is assigned to a child ticket in [Duplicate removals](#duplicate-removals). |
+| `remove` | A duplicate. It is assigned to a child ticket or a Followup in [Duplicate removals](#duplicate-removals). |
 | `internal` | Not a setup control: cenci sets it for itself or a test hook reads it. Never counted. |
 
 ## Before and after
@@ -102,7 +102,7 @@ The count rule:
   decided its removal stays `advanced` and counts in after until the owner removes it. That
   covers the host `sandbox` boolean, `defaultAgent`, `dispatch.defaultAgent`,
   `remoteControl.refine`, `remoteControl.implement`, `--backend`, `--remote-control` and
-  `--no-remote-control` (#1677 and the default-source duplicates of #1809).
+  `--no-remote-control` (#1677, #1898 and the default-source duplicates of #1809).
 - A row whose first cell lacks a leading backtick is not counted.
 - Required prompts before counts the prompts a fresh first run on a single-repo host asks
   without any flag and without a condition, summed over the three entry points: the
@@ -256,9 +256,9 @@ field text.
 | `dispatch.repos[].planAgent` | `watch/internal/localmode/policy.go` | inherits the base client | advanced | None: explicit flag only |
 | `dispatch.repos[].implementAgent` | `watch/internal/localmode/policy.go` | inherits the base client | advanced | None: explicit flag only |
 | `dispatch.repos[].filters` | `watch/internal/dispatch/config.go` | none | advanced | None: see the [machine-local filters](../watch/README.md#machine-local-filters) |
-| `dispatch.repos[].concurrencyCap` | `watch/internal/dispatch/config.go` | none, no repository ceiling | advanced | Documented default through #1807 and #1809 |
+| `dispatch.repos[].concurrencyCap` | `watch/internal/dispatch/config.go` | none, no repository ceiling | advanced | Documented default through #1807 and #1898 |
 | `dispatch.repos[].stopQuestions` | `watch/internal/dispatch/config.go` | `ticket` | advanced | None: see [Pane questions](autonomous-loop.md#pane-questions) |
-| `dispatch.concurrencyCap` | `watch/internal/dispatch/config.go` | `3` | advanced | Documented default through #1807 and #1809 |
+| `dispatch.concurrencyCap` | `watch/internal/dispatch/config.go` | `3` | advanced | Documented default through #1807 and #1898 |
 | `dispatch.memoryHeadroom` | `watch/internal/dispatch/config.go` | `25` | advanced | None |
 | `dispatch.oomRetryBudget` | `watch/internal/dispatch/config.go` | `3` | advanced | None |
 | `dispatch.oomBackoff` | `watch/internal/dispatch/config.go` | `10m` | advanced | None |
@@ -363,7 +363,7 @@ The `cenci run` flags in `watch/run_cmd.go`, the autonomy setup flags in
 |---|---|---|---|---|
 | `--backend` (run) | `watch/run_cmd.go` | `herdr` (`--session` or `--tmux-socket` alone selects `tmux`, the legacy option retired by #1748) | advanced | Terminal backend duplicate assigned to #1677 |
 | `--agent` (run) | `watch/run_cmd.go` | from the config or `claude` | advanced | One default source through #1809 |
-| `--sandbox` (run) | `watch/run_cmd.go` | `false`, and launches already run in the sandbox | remove | Assigned to #1809 as a no-op duplicate of the default |
+| `--sandbox` (run) | `watch/run_cmd.go` | `false`, and launches already run in the sandbox | remove | Assigned to #1898 (the Followup of #1809) as a no-op duplicate of the default |
 | `--no-sandbox` (run) | `watch/run_cmd.go` | `false` | advanced | None |
 | `--model` (run) | `watch/run_cmd.go` | none | advanced | None |
 | `--session` (run) | `watch/run_cmd.go` | the current session | advanced | None |
@@ -380,7 +380,7 @@ The `cenci run` flags in `watch/run_cmd.go`, the autonomy setup flags in
 | `--agent` (autonomy setup) | `watch/autonomy_cmd.go` | the recorded client, else `claude` | keep | The base client choice (#1816) |
 | `--plan-agent` (autonomy setup) | `watch/autonomy_cmd.go` | none, inherits the base client | advanced | None |
 | `--implement-agent` (autonomy setup) | `watch/autonomy_cmd.go` | none, inherits the base client | advanced | None |
-| `--capacity` (autonomy setup) | `watch/autonomy_cmd.go` | none, the recorded capacity | advanced | Documented default through #1807 and #1809 |
+| `--capacity` (autonomy setup) | `watch/autonomy_cmd.go` | none, the recorded capacity | advanced | Documented default through #1807 and #1898 |
 | `--yes` (autonomy setup) | `watch/autonomy_cmd.go` | `false` | advanced | None: still needs `--mode` |
 | `--decline` (autonomy setup) | `watch/autonomy_cmd.go` | `false` | advanced | None |
 | `--all` (configure) | `flow/skills/configure/SKILL.md` | absent, a delta run | deprecated | See [Deprecated and obsolete choices](#deprecated-and-obsolete-choices) |
@@ -451,10 +451,10 @@ removes or replaces the prompt.
 | `Question 20` attended planning switch (conditional) | `flow/skills/configure/phases/fleet-enrollment.md` | keep current | remove | Explicit CLI verb only, phase deleted by #1823 |
 | `Installer review screen` (required) | `install.sh` | up to eight kinds of option, shown on a terminal (see the entry-point table above) | remove | No questionnaire after #1822, verified by #1755 |
 | `Autonomy setup mode` (required) | `watch/autonomy_cmd.go` | the recorded mode | keep | The delivery choice (#1816) |
-| `Autonomy setup client` (required) | `watch/autonomy_cmd.go` | the recorded client, else `claude` | advanced | Flag only (#1809) |
-| `Autonomy setup planning client` (required) | `watch/autonomy_cmd.go` | inherit | advanced | Flag only (#1809) |
-| `Autonomy setup implementation client` (required) | `watch/autonomy_cmd.go` | inherit | advanced | Flag only (#1809) |
-| `Autonomy setup repository capacity` (required) | `watch/autonomy_cmd.go` | the recorded capacity | advanced | Documented default (#1807, #1809) |
+| `Autonomy setup client` (required) | `watch/autonomy_cmd.go` | the recorded client, else `claude` | advanced | Flag only (#1898) |
+| `Autonomy setup planning client` (required) | `watch/autonomy_cmd.go` | inherit | advanced | Flag only (#1898) |
+| `Autonomy setup implementation client` (required) | `watch/autonomy_cmd.go` | inherit | advanced | Flag only (#1898) |
+| `Autonomy setup repository capacity` (required) | `watch/autonomy_cmd.go` | the recorded capacity | advanced | Documented default (#1807, #1898) |
 | `Autonomy setup apply confirmation` (required) | `watch/autonomy_cmd.go` | no | keep | Accept or cancel (#1816) |
 
 ### Target required prompts
@@ -468,15 +468,17 @@ The #1750 target. Both prompts are planned.
 
 ## Duplicate removals
 
-Each remaining duplicate is assigned to a child of #1750 or to #1677. #1809 does the
-consumer wiring itself. The configure entry points are retired in the order #1750 fixes:
+Each remaining duplicate is assigned to a child of #1750, to #1677 or to #1898, the
+Followup of #1809 for the rows it deferred (the `--sandbox` run flag, the flag-only
+autonomy client prompts and the documented capacity default). #1809 does the consumer
+wiring itself. The configure entry points are retired in the order #1750 fixes:
 relocate shared resources, trim router assertions, redirect stubs, move the schema,
 redirect docs and runtime messages, then four deletion batches.
 
 | Duplicate | Sites | Done by |
 |---|---|---|
 | Mode, client and capacity defaults repeated per consumer | `watch/autonomy_cmd.go`, `watch/internal/dispatch/config.go`, `watch/internal/localmode/policy.go`, `watch/internal/readiness/report.go`, `watch/internal/run/run.go` | #1809 |
-| `--sandbox` as a no-op beside the sandbox default and the `--no-sandbox` opt-out | `watch/run_cmd.go`, host `sandbox` boolean | #1809 |
+| `--sandbox` as a no-op beside the sandbox default and the `--no-sandbox` opt-out | `watch/run_cmd.go`, host `sandbox` boolean | #1898 |
 | Two default agent sources (`dispatch.defaultAgent`, host `defaultAgent`) and `--agent` | `watch/internal/dispatch/config.go`, `watch/internal/run/template.go` | #1809 |
 | Autonomy and enrollment questions 11 to 20 that repeat host CLI verbs | `flow/skills/configure/phases/autonomy-settings.md`, `flow/skills/configure/phases/fleet-enrollment.md` | #1823 |
 | Delta and project questions 1 to 3, delta resolution and `question-keys.json` | `flow/skills/configure/phases/detection-and-delta.md`, `flow/skills/configure/phases/project-questions.md`, `flow/skills/configure/question-keys.json` | #1824 |

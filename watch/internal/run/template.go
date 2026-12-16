@@ -19,6 +19,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 // WorkflowTemplate is the command-line template for one (agent, workflow) pair.
@@ -388,7 +389,7 @@ func builtinConfig() FileConfig {
 		}
 	}
 	return FileConfig{
-		DefaultAgent: "claude",
+		DefaultAgent: setupdefaults.DefaultAgent,
 		Agents: map[string]AgentConfig{
 			"claude": {
 				Command:        "claude",

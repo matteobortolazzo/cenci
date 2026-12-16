@@ -2,8 +2,13 @@ package readiness
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 func TestEffectiveModeAndRequiredHolds(t *testing.T) {
@@ -89,6 +94,87 @@ func TestMergePolicyStatusHoldsExplicitEligibleAutomerge(t *testing.T) {
 			}
 			if r.ProbeError {
 				t.Error("a successful negative merge-policy probe must keep exit 0")
+			}
+		})
+	}
+}
+
+// TestSummarySetupDefaultDecisions pins readiness's actual decision for an
+// omitted agent, an explicit `off` and a legacy enrollment with no mode, all
+// resolved from the shared setupdefaults values.
+func TestSummarySetupDefaultDecisions(t *testing.T) {
+	// Summary reads the capacity ledger through Peek, so keep it off the real one.
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	const repo = "o/r"
+	for _, tc := range []struct {
+		name, dispatchBlock string
+		want                Report
+		wantMode            string
+	}{
+		{
+			name:          "omitted agent with pr-only takes the default client for every stage",
+			dispatchBlock: `"repos":[{"repo":"o/r","dir":"/x","session":"s","mode":"` + setupdefaults.ModePROnly + `"}]`,
+			want: Report{
+				LocalMode: setupdefaults.ModePROnly, ModeSource: "dispatch.repos[].mode",
+				Agent: setupdefaults.DefaultAgent, PlanAgent: setupdefaults.DefaultAgent, ImplementAgent: setupdefaults.DefaultAgent,
+			},
+			wantMode: "not checked (" + setupdefaults.ModePROnly + " configured; run cenci autonomy status)",
+		},
+		{
+			name:          "explicit off holds the repository",
+			dispatchBlock: `"repos":[{"repo":"o/r","dir":"/x","session":"s","mode":"` + setupdefaults.ModeOff + `"}]`,
+			want: Report{
+				LocalMode: setupdefaults.ModeOff, ModeSource: "dispatch.repos[].mode",
+				Agent: setupdefaults.DefaultAgent, PlanAgent: setupdefaults.DefaultAgent, ImplementAgent: setupdefaults.DefaultAgent,
+			},
+			wantMode: "not ready (local mode off)",
+		},
+		{
+			name:          "legacy enrollment with no mode follows dispatch.defaultAgent",
+			dispatchBlock: `"defaultAgent":"` + setupdefaults.AgentCodex + `","repos":[{"repo":"o/r","dir":"/x","session":"s"}]`,
+			want: Report{
+				LocalMode: setupdefaults.UnsetEnrollmentMode, ModeSource: "legacy (no local mode)",
+				Agent: setupdefaults.AgentCodex, PlanAgent: setupdefaults.AgentCodex, ImplementAgent: setupdefaults.AgentCodex,
+			},
+			wantMode: "not checked (" + setupdefaults.ModeLegacy + " configured; run cenci autonomy status)",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(`{"dispatch":{`+tc.dispatchBlock+`}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got := Summary(path, dispatch.RepoIdentity{Repo: repo, Dir: "/x"})
+			if got.LocalMode != tc.want.LocalMode || got.ModeSource != tc.want.ModeSource ||
+				got.Agent != tc.want.Agent || got.PlanAgent != tc.want.PlanAgent || got.ImplementAgent != tc.want.ImplementAgent {
+				t.Errorf("report = {mode %q source %q agent %q plan %q implement %q}, want {%q %q %q %q %q}",
+					got.LocalMode, got.ModeSource, got.Agent, got.PlanAgent, got.ImplementAgent,
+					tc.want.LocalMode, tc.want.ModeSource, tc.want.Agent, tc.want.PlanAgent, tc.want.ImplementAgent)
+			}
+			if got.Mode != tc.wantMode {
+				t.Errorf("Mode = %q, want %q", got.Mode, tc.wantMode)
+			}
+		})
+	}
+}
+
+// TestRuntimeSandboxDecision pins the runtime probe's sandbox decision: an unset
+// host `sandbox` key launches in the sandbox, and an explicit value is kept.
+func TestRuntimeSandboxDecision(t *testing.T) {
+	no, yes := false, true
+	for _, tc := range []struct {
+		name string
+		host *bool
+		want bool
+	}{
+		{"unset key uses the sandbox", nil, true},
+		{"explicit false uses the host", &no, false},
+		{"explicit true uses the sandbox", &yes, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := launchesInSandbox(tc.host); got != tc.want {
+				t.Errorf("launchesInSandbox = %v, want %v", got, tc.want)
 			}
 		})
 	}
