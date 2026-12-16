@@ -129,6 +129,12 @@ func NewForLaunch(stdin io.Reader, stdout, stderr io.Writer) (*Engine, error) {
 // tokens into a report. Unlike New/NewForLaunch, it performs no asset-dir/
 // base-tag/container-runtime resolution — Audit is entirely read-only and
 // never shells out to the container runtime or needs the sandbox asset dir.
+// The one exception is the Azure staging decision (#1803): Audit needs the base
+// tag to tell a current image from a stale one, so for a requested, granted
+// repository with its own image it resolves the tag lazily and best-effort
+// (azureImageCapability: ResolveAssetDir then BaseTag), and only when a runtime
+// is set. This engine has none, so it classifies that image
+// capability-unverifiable without running anything.
 func NewForAudit(stdin io.Reader, stdout io.Writer) *Engine {
 	return &Engine{Stdin: stdin, Stdout: stdout, Stderr: io.Discard}
 }
@@ -140,7 +146,11 @@ func NewForAudit(stdin io.Reader, stdout io.Writer) *Engine {
 // container's actual running state. A resolution failure (no runtime
 // installed) degrades to a runtime-less Engine rather than returning an
 // error — Audit must still produce a planned-only report when no container
-// runtime is available at all, exactly as it always has.
+// runtime is available at all, exactly as it always has. With a runtime, the
+// Azure staging decision inspects the selected image's labels and resolves the
+// base tag this engine lacks lazily and best-effort (see NewForAudit), so audit
+// reports what a launch would stage; a failed resolution reads as
+// capability-unverifiable, never as supported.
 func NewForAuditWithRuntime(stdin io.Reader, stdout io.Writer) *Engine {
 	e := NewForAudit(stdin, stdout)
 	if runtime, err := sandbox.ContainerRuntime(); err == nil {

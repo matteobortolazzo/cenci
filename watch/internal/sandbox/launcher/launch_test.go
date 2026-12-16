@@ -1685,3 +1685,242 @@ func TestTagLaunchPane_UnsupportedRuntimeTagsNothing(t *testing.T) {
 		})
 	}
 }
+
+// -- ticket #1803: the Azure staging decision in create, reuse, reseed and the note --
+
+// TestAssembleRunArgs_StampsTheAzureStagingLabel is the create half of P9: every
+// container carries `cenci-sand.azure-staging=staged|none`, once, matching the
+// staging decision the create argv was built from (assembleRunArgs' bool is the
+// decision's Staged). The Azure binds are the other half of the same flag, each
+// read-only.
+func TestAssembleRunArgs_StampsTheAzureStagingLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		staged    bool
+		wantLabel string
+	}{
+		{"staged", true, "staged"},
+		{"not staged", false, "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Engine{Runtime: "docker", Stderr: &bytes.Buffer{}}
+			home := t.TempDir()
+			writeAzureCreds(t, home)
+
+			args, err := e.assembleRunArgs("claude", "/usr/local/bin/cenci", "/run/user/1000/cenci", true, limitsTestScope(t), Options{Agent: "claude"}, home, false, tc.staged, DefaultSandboxPlugins(), nil, nil)
+			if err != nil {
+				t.Fatalf("assembleRunArgs: %v", err)
+			}
+
+			requireStagingLabel(t, args, tc.wantLabel)
+			labels := 0
+			for _, a := range args {
+				if strings.HasPrefix(a, "cenci-sand.azure-staging=") {
+					labels++
+				}
+			}
+			if labels != 1 {
+				t.Errorf("the create argv carries %d cenci-sand.azure-staging labels, want exactly one:\n%s", labels, strings.Join(args, " "))
+			}
+			if tc.staged {
+				requireAzureMounts(t, args, home)
+				return
+			}
+			requireNoAzureMounts(t, args)
+		})
+	}
+}
+
+// runningAzureContainer scripts the fake runtime so the repository's scoped
+// container is running and otherwise compatible (shared read-only agent mount, no
+// host socket, dind off), created with the given cenci-sand.azure-staging label
+// value and with mounts (one "<source>::<destination>" line each) on top of the
+// workspace. It returns the container name.
+func runningAzureContainer(t *testing.T, h azureHost, label string, mounts ...string) string {
+	t.Helper()
+	scope := ComputeScope("claude", "", h.repo, h.home)
+	t.Setenv("FAKE_PS", scope.ContainerName+"\n")
+	t.Setenv("FAKE_INSPECT_MOUNTS", AgentCLIVolumeName("claude")+"|/opt/cenci-agent|false\n")
+	posture := "off|runc|0\nworkspace-vol::/workspace\n"
+	for _, m := range mounts {
+		posture += m + "\n"
+	}
+	t.Setenv("FAKE_REUSE_POSTURE", posture+"\n")
+	t.Setenv("FAKE_AZURE_STAGING", label)
+	return scope.ContainerName
+}
+
+// TestDryRun_Reuse_AzureStagingMustMatchTheCurrentDecision is the reuse half of
+// P9 and the legacy rule of Q1, through the attach path shared by Launch and
+// `cenci open --dry-run`. A running container is reused only when the staging it
+// was created with equals the current decision; a mismatch is refused with a
+// `cenci sandbox stop <container>` remedy, because mounts are fixed for a
+// container's lifetime. A container created before the label existed counts as
+// staged when any of its mounts sits under the Azure staging directory and as
+// none otherwise; a label that is neither staged nor none is refused.
+func TestDryRun_Reuse_AzureStagingMustMatchTheCurrentDecision(t *testing.T) {
+	supported := azureLabels("present", azureTestBaseTag)
+	noGrant := azureScenario{request: true, repoImage: true, labels: supported}
+	notRequested := azureScenario{}
+	azureMount := "/home/dev-host/.azure/azureProfile.json::" + azureCredsStageDir + "/azureProfile.json"
+
+	for _, tc := range []struct {
+		name        string
+		scenario    azureScenario // the current decision: azureStageable stages, the others do not
+		label       string
+		mounts      []string
+		wantRefused bool
+	}{
+		{"none container, decision none", noGrant, "none", nil, false},
+		{"none container, decision not requested", notRequested, "none", nil, false},
+		{"staged container, decision none", noGrant, "staged", []string{azureMount}, true},
+		{"staged container, decision not requested", notRequested, "staged", []string{azureMount}, true},
+		{"staged container, decision staged", azureStageable, "staged", []string{azureMount}, false},
+		{"none container, decision staged", azureStageable, "none", nil, true},
+		{"unknown label, decision none", noGrant, "maybe", nil, true},
+		{"unknown label, decision staged", azureStageable, "maybe", nil, true},
+		{"capitalized label", noGrant, "None", nil, true},
+		{"no label with an Azure mount counts as staged, decision none", noGrant, "", []string{azureMount}, true},
+		{"no label with an Azure mount counts as staged, decision staged", azureStageable, "", []string{azureMount}, false},
+		{"no label and no Azure mount counts as none, decision none", noGrant, "", nil, false},
+		{"no label and no Azure mount counts as none, decision staged", azureStageable, "", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAzureHost(t)
+			h.apply(t, tc.scenario)
+			container := runningAzureContainer(t, h, tc.label, tc.mounts...)
+
+			plan, err := azureDryRunEngine().DryRun(Options{Agent: "claude"})
+			if !tc.wantRefused {
+				if err != nil {
+					t.Fatalf("reuse was refused: %v", err)
+				}
+				if plan.Mode != "attach" || plan.CreateArgv != nil {
+					t.Errorf("plan = mode %q with create argv %q, want a plain attach", plan.Mode, plan.CreateArgv)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("reuse of the running container was accepted (mode %q), want a refusal", plan.Mode)
+			}
+			if want := "cenci sandbox stop " + container; !strings.Contains(err.Error(), want) {
+				t.Errorf("refusal %q does not name the remedy %q", err, want)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "azure") {
+				t.Errorf("refusal %q does not say it is about Azure staging", err)
+			}
+		})
+	}
+}
+
+// TestDryRun_Reuse_AzureStagingLabelReadFailure_IsRefused pins fail-closed reuse:
+// when the label cannot be read, the container is not reused on a guess.
+func TestDryRun_Reuse_AzureStagingLabelReadFailure_IsRefused(t *testing.T) {
+	h := newAzureHost(t)
+	h.apply(t, azureScenario{})
+	runningAzureContainer(t, h, "none")
+	t.Setenv("FAKE_AZURE_STAGING_EXIT", "1")
+
+	if plan, err := azureDryRunEngine().DryRun(Options{Agent: "claude"}); err == nil {
+		t.Fatalf("an unreadable staging label was accepted (mode %q), want an error", plan.Mode)
+	}
+}
+
+// TestDryRun_ReseedCreds_AzureStagingFollowsTheCurrentDecision is P10. An
+// explicit reseed adds CENCI_SANDBOX_RESEED_CREDS=1, and the Azure staging mounts
+// only while the decision is staged: after the grant is withdrawn, or the
+// repository is denied, the reseed create argv carries none.
+func TestDryRun_ReseedCreds_AzureStagingFollowsTheCurrentDecision(t *testing.T) {
+	h := newAzureHost(t)
+	h.apply(t, azureStageable)
+	opts := Options{Agent: "claude", ReseedCreds: true}
+
+	plan, err := azureDryRunEngine().DryRun(opts)
+	if err != nil {
+		t.Fatalf("DryRun (granted): %v", err)
+	}
+	if !containsSubsequence(plan.CreateArgv, []string{"-e", "CENCI_SANDBOX_RESEED_CREDS=1"}) {
+		t.Fatalf("the reseed env is missing from the create argv:\n%s", strings.Join(plan.CreateArgv, " "))
+	}
+	requireAzureMounts(t, plan.CreateArgv, h.home)
+	requireStagingLabel(t, plan.CreateArgv, "staged")
+
+	h.writeGrant(t, nil, nil)
+	plan, err = azureDryRunEngine().DryRun(opts)
+	if err != nil {
+		t.Fatalf("DryRun (grant withdrawn): %v", err)
+	}
+	if !containsSubsequence(plan.CreateArgv, []string{"-e", "CENCI_SANDBOX_RESEED_CREDS=1"}) {
+		t.Errorf("the reseed env is missing after the grant was withdrawn:\n%s", strings.Join(plan.CreateArgv, " "))
+	}
+	requireNoAzureMounts(t, plan.CreateArgv)
+	requireStagingLabel(t, plan.CreateArgv, "none")
+	requireDecision(t, "reseed after withdrawal", plan.Posture.AzureCredentials, false, "no-grant")
+
+	h.writeGrant(t, []string{h.repo}, []string{h.repo})
+	plan, err = azureDryRunEngine().DryRun(opts)
+	if err != nil {
+		t.Fatalf("DryRun (denied): %v", err)
+	}
+	requireNoAzureMounts(t, plan.CreateArgv)
+	requireDecision(t, "reseed while denied", plan.Posture.AzureCredentials, false, "denied")
+}
+
+// TestWarnAzureNotStaged_PrintsOneLineNamingTheReasonAndItsRemedy is P11: when the
+// repository requested Azure and the decision is not staged for any reason other
+// than denied, `cenci open` prints exactly one stderr line that names the reason
+// and the remedy, never a multi-line block.
+func TestWarnAzureNotStaged_PrintsOneLineNamingTheReasonAndItsRemedy(t *testing.T) {
+	for _, reason := range []string{"no-grant", "capability-unsupported", "capability-unverifiable", "capability-stale"} {
+		t.Run(reason, func(t *testing.T) {
+			var stderr bytes.Buffer
+			e := &Engine{Stderr: &stderr}
+			remedy := "REMEDY-" + reason + " run this"
+
+			e.warnAzureNotStaged(launchCtx{Azure: AzureDecision{Reason: reason, Remedy: remedy}})
+
+			out := stderr.String()
+			if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
+				t.Fatalf("the note is not exactly one line: %q", out)
+			}
+			for _, want := range []string{reason, remedy} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the note %q does not name %q", out, want)
+				}
+			}
+		})
+	}
+}
+
+// TestWarnAzureNotStaged_IsSilentWhenThereIsNothingToSay is the other half of
+// P11: a denied repository prints nothing, so a tool-only repository can opt out
+// of the note; not-requested and staged have nothing to report either.
+func TestWarnAzureNotStaged_IsSilentWhenThereIsNothingToSay(t *testing.T) {
+	// Control: the same call does print for a reason that has something to say,
+	// so the silence below is a decision and not a helper that never writes.
+	var control bytes.Buffer
+	(&Engine{Stderr: &control}).warnAzureNotStaged(launchCtx{Azure: AzureDecision{Reason: "no-grant", Remedy: "add it to sandboxAzure.repositories"}})
+	if control.Len() == 0 {
+		t.Fatal("the note printed nothing for no-grant, so the silence assertions below would be vacuous")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		decision AzureDecision
+	}{
+		{"denied", AzureDecision{Reason: "denied", Remedy: "remove it from sandboxAzure.deniedRepositories"}},
+		{"not requested", AzureDecision{Reason: "not-requested", Remedy: "set sandbox.azure"}},
+		{"staged", AzureDecision{Staged: true, Reason: "staged"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			e := &Engine{Stderr: &stderr}
+
+			e.warnAzureNotStaged(launchCtx{Azure: tc.decision})
+
+			if out := stderr.String(); out != "" {
+				t.Errorf("the note printed %q for %s, want nothing", out, tc.name)
+			}
+		})
+	}
+}

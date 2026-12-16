@@ -92,7 +92,7 @@ func TestAudit_JSONOutput_ParsesWithExpectedFields(t *testing.T) {
 	for _, key := range []string{
 		"agent", "scope", "image", "workspace", "network", "dind",
 		"mounts", "volumes", "env", "forwardedEnv", "credentialSources",
-		"boundaryWeakenings", "reseedCreds",
+		"boundaryWeakenings", "azureCredentials", "reseedCreds",
 	} {
 		if _, ok := parsed[key]; !ok {
 			t.Errorf("cenci audit --json output missing field %q; got:\n%s", key, output)
@@ -293,7 +293,7 @@ func TestAudit_JSONOutput_KeyShapePinned(t *testing.T) {
 	}
 
 	wantTop := []string{
-		"agent", "basis", "boundaryWeakenings", "credentialSources", "dind",
+		"agent", "azureCredentials", "basis", "boundaryWeakenings", "credentialSources", "dind",
 		"env", "forwardedEnv", "image", "mounts", "network", "repoRoot",
 		"reseedCreds", "scope", "volumes", "workspace",
 	}
@@ -956,5 +956,155 @@ func TestAudit_NoMutation_CallLogOnlyPsAndInspect(t *testing.T) {
 		if verb := fields[0]; verb != "ps" && verb != "inspect" {
 			t.Errorf("audit issued a non-read-only runtime call %q; want only ps/inspect, full log:\n%s", line, data)
 		}
+	}
+}
+
+// -- ticket #1803: Azure staging needs a host grant and a compatible image ------
+
+// azureRequestingRepoDir returns the symlink-resolved root of an audit fixture
+// repository whose .cenci/config.json sets `sandbox.azure: true`: the root is
+// the canonical form a host grant must list.
+func azureRequestingRepoDir(t *testing.T) string {
+	t.Helper()
+	repo, err := filepath.EvalSymlinks(auditRepoDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, ".cenci"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".cenci", "config.json"), []byte(`{"sandbox":{"azure":true}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return repo
+}
+
+// TestAudit_AzureRequestOnTheSharedImage_StagesNothingAndSaysWhy is the P8
+// reproduction. A host with a dummy Azure profile and a repository that sets
+// `sandbox.azure: true` but has no .cenci/Dockerfile selects the shared image,
+// which never provides the Azure CLI. `cenci audit --json` therefore lists no
+// azure-creds mount, with the reason no-grant while the host has not granted the
+// repository and capability-unsupported once it has; no audit output carries a
+// value from the profile.
+func TestAudit_AzureRequestOnTheSharedImage_StagesNothingAndSaysWhy(t *testing.T) {
+	const (
+		subscription = "00000000-subscription-sentinel-1803"
+		token        = "msal-refresh-token-sentinel-1803"
+		secret       = "service-principal-secret-sentinel-1803"
+	)
+	repo := azureRequestingRepoDir(t)
+	home := t.TempDir()
+	for name, body := range map[string]string{
+		"azureProfile.json":              `{"subscriptions":[{"id":"` + subscription + `"}]}`,
+		"msal_token_cache.json":          `{"RefreshToken":{"secret":"` + token + `"}}`,
+		"service_principal_entries.json": `[{"client_secret":"` + secret + `"}]`,
+	} {
+		if err := os.MkdirAll(filepath.Join(home, ".azure"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".azure", name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	runAudit := func(t *testing.T, args ...string) []byte {
+		t.Helper()
+		cmd := exec.Command(binaryPath, append([]string{"audit", "--agent", "claude"}, args...)...)
+		cmd.Env = auditSecurityEnv(t, home, t.TempDir())
+		cmd.Dir = repo
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("cenci audit %v: %v\n%s", args, err, output)
+		}
+		for _, s := range []string{subscription, token, secret} {
+			if strings.Contains(string(output), s) {
+				t.Errorf("cenci audit %v output carries the Azure profile value %q:\n%s", args, s, output)
+			}
+		}
+		return output
+	}
+
+	for _, tc := range []struct {
+		name       string
+		grant      bool
+		wantReason string
+		wantRemedy string
+	}{
+		{"no host grant", false, "no-grant", "sandboxAzure.repositories"},
+		{"with a host grant", true, "capability-unsupported", "cenci sandbox build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.grant {
+				body, err := json.Marshal(map[string]any{"sandboxAzure": map[string]any{
+					"repositories":       []string{repo},
+					"deniedRepositories": []string{},
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFleetConfigFixture(t, home, string(body))
+			}
+
+			output := runAudit(t, "--json")
+			var parsed struct {
+				Image struct {
+					Reference string `json:"reference"`
+					Type      string `json:"type"`
+				} `json:"image"`
+				Mounts []struct {
+					Kind        string `json:"kind"`
+					Destination string `json:"destination"`
+				} `json:"mounts"`
+				AzureCredentials struct {
+					Staged bool   `json:"staged"`
+					Reason string `json:"reason"`
+					Remedy string `json:"remedy"`
+				} `json:"azureCredentials"`
+			}
+			if err := json.Unmarshal(output, &parsed); err != nil {
+				t.Fatalf("cenci audit --json produced invalid JSON: %v\noutput:\n%s", err, output)
+			}
+			if parsed.Image.Reference != launcher.MonolithImage || parsed.Image.Type != launcher.ImageTypeMonolith {
+				t.Errorf("image = %+v, want the shared image %q", parsed.Image, launcher.MonolithImage)
+			}
+			for _, m := range parsed.Mounts {
+				if m.Kind == launcher.MountKindAzureCreds || strings.Contains(m.Destination, "host-azure-creds") {
+					t.Errorf("audit lists the Azure mount %+v although nothing can be staged", m)
+				}
+			}
+			if parsed.AzureCredentials.Staged || parsed.AzureCredentials.Reason != tc.wantReason {
+				t.Errorf("azureCredentials = %+v, want staged false with reason %q", parsed.AzureCredentials, tc.wantReason)
+			}
+			if !strings.Contains(parsed.AzureCredentials.Remedy, tc.wantRemedy) || strings.ContainsAny(parsed.AzureCredentials.Remedy, "\r\n") {
+				t.Errorf("remedy %q is not one line naming %q", parsed.AzureCredentials.Remedy, tc.wantRemedy)
+			}
+
+			text := string(runAudit(t))
+			if got := strings.Count(text, tc.wantReason); got != 1 {
+				t.Errorf("the text report names the reason %q on %d places, want exactly one line:\n%s", tc.wantReason, got, text)
+			}
+		})
+	}
+}
+
+// TestAudit_MalformedAzureGrant_Exits1NamingTheHostConfig is the audit half of P21
+// at the command level: a malformed sandboxAzure block in the host config fails
+// the audit of a repository that requests Azure, naming the file, rather than
+// reporting a silent no-grant.
+func TestAudit_MalformedAzureGrant_Exits1NamingTheHostConfig(t *testing.T) {
+	repo := azureRequestingRepoDir(t)
+	home := t.TempDir()
+	writeFleetConfigFixture(t, home, `{"sandboxAzure":{"repositories":["relative/repo"]}}`)
+
+	cmd := exec.Command(binaryPath, "audit", "--agent", "claude", "--json")
+	cmd.Env = auditSecurityEnv(t, home, t.TempDir())
+	cmd.Dir = repo
+	output, err := cmd.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != 1 {
+		t.Fatalf("expected a malformed sandboxAzure block to exit 1, got %T %v\n%s", err, err, output)
+	}
+	if want := filepath.Join(home, ".config", "cenci", "config.json"); !strings.Contains(string(output), want) {
+		t.Errorf("the error does not name the host config file %q:\n%s", want, output)
 	}
 }

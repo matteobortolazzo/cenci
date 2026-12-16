@@ -297,6 +297,10 @@ func (e *Engine) deriveObservedPosture(scope Scope, agent, home string, opts Opt
 		CredentialSources:  credentialSources(home, agent, stagedKinds),
 		BoundaryWeakenings: weakenings,
 
+		// The decision a next launch takes has no inspect source either: copied
+		// from planned like Preferences (#1803).
+		AzureCredentials: planned.AzureCredentials,
+
 		ReseedCreds: opts.ReseedCreds,
 	}, nil
 }

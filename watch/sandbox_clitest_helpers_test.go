@@ -139,6 +139,20 @@ func joinArgv(argv []string) string {
 //	                        with internal/sandbox/launcher/faketest_test.go's
 //	                        writeFakeRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_LABEL   — container `inspect` stdout for label lookups
+//	FAKE_AZURE_STAGING   — (#1803) container `inspect` stdout for the
+//	                        `cenci-sand.azure-staging` reuse-label read, told
+//	                        apart by that token and answered BEFORE the
+//	                        FAKE_INSPECT_LABEL catch-all (its format also
+//	                        contains `Labels`), so the lifecycle label values
+//	                        like `detached` can never be read as a staging
+//	                        value. Defaults to "none", mirroring a container
+//	                        created without Azure staging, so every existing
+//	                        attach test keeps reusing; set it to the empty
+//	                        string to script a container created before the
+//	                        label existed. FAKE_AZURE_STAGING_EXIT (default 0)
+//	                        is that read's exit code. Must stay byte-parallel
+//	                        with internal/sandbox/launcher/faketest_test.go's
+//	                        writeFakeRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_MOUNTS  — container `inspect` stdout for warnIfUnwired's
 //	                        mount probe. One "<source>::<destination>" line
 //	                        per mount — the same shape as FAKE_REUSE_POSTURE's
@@ -568,6 +582,7 @@ inspect)
     fvb REUSE_POSTURE "|runc|0\nworkspace-vol::/workspace\n\n"; exit "$(fe CONTAINER_INSPECT)" ;;
   *'.Config.Env'*) fvb CONTAINER_ENV ""; exit "$(fe CONTAINER_ENV)" ;;
   *State.Status*) printf '%s\n' "$(fv INSPECT_STATE "running 0")"; exit "$(fe CONTAINER_INSPECT)" ;;
+  *'cenci-sand.azure-staging'*) printf '%s\n' "$(fv AZURE_STAGING "none")"; exit "$(fe AZURE_STAGING)" ;;
   *Labels*) printf '%s\n' "$(fv INSPECT_LABEL "")" ;;
   *'.RW'*) fvb AGENT_MOUNTS "cenci-agent-cli-claude|/opt/cenci-agent|false\n"; exit "$(fe CONTAINER_INSPECT)" ;;
   *Mounts*) fvb INSPECT_MOUNTS ""; exit "$(fe CONTAINER_INSPECT)" ;;
