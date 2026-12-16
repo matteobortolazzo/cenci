@@ -10,6 +10,8 @@ import (
 )
 
 func TestAutonomyCommandsReportDisabledRepoAndPreserveDispatchJSON(t *testing.T) {
+	useTempSocketDir(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	dir := t.TempDir()
 	for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", "https://github.com/test/repo.git"}} {
 		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
@@ -37,7 +39,8 @@ func TestAutonomyCommandsReportDisabledRepoAndPreserveDispatchJSON(t *testing.T)
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	// Full readiness still lists containers when the local mode is off.
+	t.Setenv("PATH", bin+":"+noContainerRuntimesPath(t))
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(binaryPath, args...)

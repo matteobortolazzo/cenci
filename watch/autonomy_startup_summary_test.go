@@ -61,12 +61,13 @@ func statusRepo(t *testing.T, config func(dir string) string) string {
 const unverifiedMode = "not checked (pr-only configured; run cenci autonomy status)"
 
 func TestDispatchStatusModeLineRunsNoRemoteProbe(t *testing.T) {
+	useTempSocketDir(t)
 	dir := statusRepo(t, func(dir string) string {
 		return `{"dispatch":{"repos":[{"repo":"test/repo","dir":"` + dir + `","mode":"pr-only","agent":"claude","session":"example"}]}}`
 	})
 	bin := t.TempDir()
 	log := writeProbeLog(t, bin, "gh")
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	t.Setenv("PATH", bin+":"+noContainerRuntimesPath(t))
 	cmd := exec.Command(binaryPath, "dispatch", "status")
 	cmd.Dir = dir
 	out, err := cmd.Output()
