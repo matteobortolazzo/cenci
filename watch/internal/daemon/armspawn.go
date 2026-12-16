@@ -13,6 +13,14 @@ package daemon
 // never by scanning every container. Live supervisors are then capped per repo
 // and per host, counting the babysit state directory plus this daemon's own
 // in-flight arms (armReservations).
+//
+// Ticket #1786: the reply is no longer a bare ack after the start. The daemon
+// writes the requested supervision record (babysit.RequestForwarded) before it
+// starts the child, waits for the child to confirm within armSpawnBudget and
+// answers confirmed, duplicate, pending or refused with the record's generation;
+// reapArmSpawn turns an early child exit into a refused record. A reply never
+// claims more than the record shows: confirmed needs a live owner at this
+// generation, and an unreadable, moved or stopped record is refused.
 
 import (
 	"bytes"
@@ -27,6 +35,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hostrepo"
@@ -61,10 +71,12 @@ const (
 	armHostSupervisorCap = 24
 )
 
-// armSpawnBudget bounds the pane- and repo-resolution work hostArmSpawn does
-// before ever starting a process, comfortably inside ipc.armResponseDeadline
-// (5s) so a truthful-but-late nack is never read by the client as "arm
-// status unknown".
+// armSpawnBudget bounds the whole of hostArmSpawn: the pane- and repo-resolution
+// work it does before starting a process and then (#1786) the wait for the
+// spawned supervisor to confirm. It is comfortably inside ipc.armResponseDeadline
+// (5s) so a truthful-but-late reply -- a nack, or pending -- is never read by
+// the client as "arm status unknown": the wait is bounded by whatever is left of
+// this budget, not added to it.
 const armSpawnBudget = 4 * time.Second
 
 // armExecWaitDelay bounds how long cmd.Wait can block after a subprocess
@@ -373,7 +385,20 @@ func defaultArmStartBabysit(cmd *exec.Cmd) error {
 // would make babysit.Run re-forward to the daemon again (an arm->spawn->arm
 // loop), and CENCI_BABYSIT_SUPERVISOR would make the child run its tick loop
 // in the foreground instead of detaching.
-var armSpawnEnvStripKeys = []string{"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR"}
+//
+// #1786 adds the names the child could otherwise read. The launch ID names
+// (CENCI_LAUNCH_ID, CENCI_RUN_LAUNCH_ID) are bearer values that must never reach
+// the child, where they would pick its origin from the daemon's own launch rather
+// than the request's recorded fingerprint. The supervisor handoff names
+// (CENCI_BABYSIT_GENERATION, CENCI_BABYSIT_REPO) would let a daemon started from an
+// environment that carries them hand the arming child a record to confirm: the
+// child always requests (and adopts only its parent's record) and looks its repo
+// up itself, so nothing inherited may skip either step.
+var armSpawnEnvStripKeys = []string{
+	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
+	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
+	"CENCI_BABYSIT_GENERATION", "CENCI_BABYSIT_REPO",
+}
 
 // scrubArmSpawnEnv returns env (an os.Environ()-shaped slice) with every key
 // in armSpawnEnvStripKeys removed.
@@ -468,16 +493,31 @@ func bindPaneLaunch(ctx context.Context, socket, pane, launchID string) (armPane
 //     failed.
 //  4. The repo is resolved from that container alone (ResolveContainer).
 //  5. The live-supervisor caps admit and reserve the arm.
-//  6. selfexe resolution and the spawn; a failure releases the reservation.
+//  6. The requested supervision record is written (babysit.RequestForwarded,
+//     #1786) BEFORE anything is started. An unreadable record is refused with no
+//     process and the file untouched; a live confirmed owner is answered duplicate
+//     and an arm already in flight pending, both spawning nothing.
+//  7. selfexe resolution and the spawn; a failure refuses the record and releases
+//     the reservation.
+//  8. The reaper is started (only for a started process) and the confirmation is
+//     awaited on this goroutine within min(what is left of armSpawnBudget,
+//     armConfirmWait): confirmed, pending (the record is left as it is, so the
+//     arm stays in flight) or one of the refusals of armWaitReply. The wait never
+//     runs on d.loop and holds only this connection's goroutine.
 //
 // A context.DeadlineExceeded-wrapped resolution failure classifies as
 // ReasonArmResolutionTimedOut ahead of the step-specific reason. Neither the
 // request's nor the pane's launch ID ever reaches a reply, a log line, the
-// child's argv or its environment.
+// child's argv or its environment, and the record keeps only its fingerprint.
+//
+// Every reply past step 5 carries the record's generation. Only requests that took
+// a token reach the always-on outcome line (logArmForwardedOutcome), so the log is
+// bounded by armTokenBucket; the rate-limited and pre-record rejects stay
+// verbose-only, being container-triggerable.
 func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	if !d.armLimiter.take() {
 		d.logArmSpawnReject(req, ReasonArmRateLimited, nil)
-		return ipc.ArmResponse{OK: false, Reason: ReasonArmRateLimited}
+		return armRefused(ReasonArmRateLimited)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), armSpawnBudget)
@@ -493,14 +533,14 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 			reason = ReasonArmPaneUnresolvable
 		}
 		d.logArmSpawnReject(req, reason, err)
-		return ipc.ArmResponse{OK: false, Reason: reason}
+		return armRefused(reason)
 	}
 
 	dir, err := armResolveContainerRepo(ctx, pane.runtime, pane.container, req.Repo)
 	if err != nil {
 		reason := armHostRepoFailureReason(err)
 		d.logArmSpawnReject(req, reason, err)
-		return ipc.ArmResponse{OK: false, Reason: reason}
+		return armRefused(reason)
 	}
 
 	release, reason, err := d.armReservations.admit(req.Repo, req.PR)
@@ -510,14 +550,38 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 		} else {
 			d.logArmSpawnReject(req, reason, err)
 		}
-		return ipc.ArmResponse{OK: false, Reason: reason}
+		return armRefused(reason)
+	}
+
+	// The record is written before anything is started (#1786), so the arm is
+	// visible to status, and to a second delivery, from the first instant. Only a
+	// fresh record may spawn: the key is the request's repo, already verified
+	// against the bound container's origin, never the repo the child will resolve.
+	arm, err := babysit.RequestForwarded(req.Repo, req.PR, req.LaunchID)
+	if err != nil {
+		release()
+		reason := ReasonArmRecordUnavailable
+		if errors.Is(err, babysit.ErrSupervisionUnreadable) {
+			reason = ReasonArmRecordUnreadable
+		}
+		d.logArmRecordFault(req, reason, err)
+		return armRefused(reason)
+	}
+	switch arm.Verdict {
+	case babysit.ForwardedDuplicate:
+		release()
+		return d.armReply(req, arm, ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeDuplicate}, "")
+	case babysit.ForwardedInFlight:
+		release()
+		return d.armReply(req, arm, ipc.ArmResponse{Reason: ReasonArmInFlight, Outcome: ipc.ArmOutcomePending}, "")
 	}
 
 	exePath, err := armResolveSelfExe()
 	if err != nil {
 		release()
+		d.refuseSpawnFailed(req, arm)
 		d.logArmSpawnFailure(req, "", err)
-		return ipc.ArmResponse{OK: false, Reason: ReasonArmSpawnFailed}
+		return withGeneration(armRefused(ReasonArmSpawnFailed), arm)
 	}
 
 	args := []string{"babysit", req.PR, "--agent", req.Agent, "--interval", req.Interval.String(), "--session", pane.session, "--dir", dir}
@@ -534,24 +598,186 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 
 	if err := armStartBabysit(cmd); err != nil {
 		release()
+		d.refuseSpawnFailed(req, arm)
 		d.logArmSpawnFailure(req, exePath, err)
-		return ipc.ArmResponse{OK: false, Reason: ReasonArmSpawnFailed}
+		return withGeneration(armRefused(ReasonArmSpawnFailed), arm)
 	}
 
-	// Never block the ack on the child: a bounded reaper goroutine reaps it
-	// and logs a non-zero exit under cfg.Verbose (#1095 Q&A #1).
-	go d.reapArmSpawn(cmd)
+	// The reaper exists only for a process that was started (cmd.Process is set
+	// by a real Start): a test fake that starts nothing has nothing to reap and
+	// nothing to watch, as defaultAwaitConfirmation in internal/babysit does.
+	// exited closes after the reaper's refusal write, so the final poll of the
+	// wait below sees any refusal.
+	var exited <-chan struct{}
+	if cmd.Process != nil {
+		done := make(chan struct{})
+		exited = done
+		go d.reapArmSpawn(cmd, arm, done)
+	}
 
-	return ipc.ArmResponse{OK: true}
+	// The wait is bounded by what is left of armSpawnBudget (ctx) and by
+	// armConfirmWait, whichever ends first, and runs on this connection goroutine
+	// only. Whatever it finds, the daemon never writes the record from here: the
+	// reaper is the one writer of the exit refusal.
+	waitCtx, cancelWait := context.WithTimeout(ctx, armConfirmWait)
+	defer cancelWait()
+	result, stored := babysit.AwaitForwarded(waitCtx, arm, exited)
+	return d.armReply(req, arm, armWaitReply(result, stored), stored)
 }
 
-// reapArmSpawn waits for a successfully-started spawned babysit supervisor
-// and logs a non-zero exit under cfg.Verbose -- it never blocks
-// hostArmSpawn's own ack, and it touches no daemon state besides d.cfg.
-func (d *Daemon) reapArmSpawn(cmd *exec.Cmd) {
+// armConfirmWait bounds how long hostArmSpawn waits for the spawned supervisor to
+// confirm. Its default is the whole armSpawnBudget, and the wait is cut by what
+// is left of it (the budget also paid for the pane read, the repo resolution and
+// the record write), so the reply always lands inside ipc.armResponseDeadline.
+// Tests shorten it.
+var armConfirmWait = armSpawnBudget
+
+// armWaitReply maps what babysit.AwaitForwarded found onto the reply, without the
+// generation (armReply adds it). Only a confirmed record with a live owner is
+// ok; a wait that ended with the record still requested or pending is pending,
+// and every record anomaly is a refusal with its own fixed reason -- an
+// unreadable or vanished record, another generation, a stopped supervision (even
+// one that had confirmed) and an owner that is gone are never answered confirmed.
+// An unknown wait value fails closed as refused.
+//
+// A refusal the record stores is relayed only when it is one the daemon itself
+// writes (the reaper's, the spawn failure's); any other stored text, which a
+// future host writer could fill with detail, is answered ReasonArmChildExited, so
+// no record text ever reaches a sandbox.
+func armWaitReply(result babysit.ForwardedWait, stored string) ipc.ArmResponse {
+	switch result {
+	case babysit.ForwardedConfirmed:
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed}
+	case babysit.ForwardedPending:
+		return ipc.ArmResponse{Reason: ReasonArmUnconfirmed, Outcome: ipc.ArmOutcomePending}
+	case babysit.ForwardedRefused:
+		switch stored {
+		case ReasonArmNotAdopted, ReasonArmChildExited, ReasonArmSpawnFailed:
+			return armRefused(stored)
+		}
+		return armRefused(ReasonArmChildExited)
+	case babysit.ForwardedUnreadable:
+		return armRefused(ReasonArmRecordUnreadable)
+	case babysit.ForwardedMoved:
+		return armRefused(ReasonArmRecordMoved)
+	case babysit.ForwardedStopped:
+		return armRefused(ReasonArmSupervisionStopped)
+	case babysit.ForwardedOwnerNotLive:
+		return armRefused(ReasonArmOwnerNotLive)
+	}
+	return armRefused(ReasonArmRecordUnavailable)
+}
+
+// withGeneration is resp tied to the supervision record arm names.
+func withGeneration(resp ipc.ArmResponse, arm babysit.ForwardedArm) ipc.ArmResponse {
+	resp.Generation = arm.Generation
+	return resp
+}
+
+// armReply finishes a reply that is tied to arm's record: it adds the generation
+// and writes the one always-on outcome line (logArmForwardedOutcome). stored is the
+// refusal text the record held when the wait found it refused, "" otherwise; it
+// reaches the log line only.
+func (d *Daemon) armReply(req ipc.ArmRequest, arm babysit.ForwardedArm, resp ipc.ArmResponse, stored string) ipc.ArmResponse {
+	resp = withGeneration(resp, arm)
+	d.logArmForwardedOutcome(req, resp, stored)
+	return resp
+}
+
+// refuseSpawnFailed marks arm's record refused after the daemon failed to start
+// its child, so the record never reads as an arm in flight until its grace
+// expires. A record that cannot be refused (it moved on, or is unreadable now) is
+// left as it is and said so, bounded like logArmSpawnFailure.
+func (d *Daemon) refuseSpawnFailed(req ipc.ArmRequest, arm babysit.ForwardedArm) {
+	if err := babysit.RefuseForwarded(arm, ReasonArmSpawnFailed); err != nil {
+		log.Printf("arm: could not refuse the supervision record after a failed spawn pr=%q repo=%q generation=%d: %v", req.PR, req.Repo, arm.Generation, err)
+	}
+}
+
+// reapArmSpawn waits for a successfully-started spawned babysit supervisor, logs
+// a non-zero exit under cfg.Verbose, and then makes the one write of the exit
+// refusal (#1786): babysit.RefuseForwardedOnExit refuses the arm's own generation
+// when the record shows nothing took it over (ReasonArmNotAdopted) or the child
+// that did is gone unconfirmed (ReasonArmChildExited), and leaves every other
+// record -- a confirmed one above all -- as it is. The order is load-bearing: Wait,
+// then the refusal, then close(exited), so the wait's last poll sees the refusal.
+// It never blocks hostArmSpawn's reply and touches no daemon state besides d.cfg.
+//
+// The refusal line, and the one line that says the refusal could not be written
+// (the record may then read in flight until its arming grace ends, and the daemon may
+// have answered pending), are always-on and bounded: a child is started only for a
+// request that took a token and wrote a fresh record, so there is at most one
+// line per admitted request. The error is the babysit package's own path-free one.
+func (d *Daemon) reapArmSpawn(cmd *exec.Cmd, arm babysit.ForwardedArm, exited chan<- struct{}) {
 	if err := cmd.Wait(); err != nil && d.cfg.Verbose {
 		log.Printf("arm: spawned babysit supervisor (%v) exited: %v", cmd.Args, err)
 	}
+	refused, err := babysit.RefuseForwardedOnExit(arm, ReasonArmNotAdopted, ReasonArmChildExited)
+	switch {
+	case err != nil:
+		log.Printf("arm: could not refuse the supervision record after the spawned process exited pr=%q repo=%q generation=%d: %v; the record may read in flight until its arming grace ends", arm.PR, arm.Repo, arm.Generation, err)
+	case refused:
+		log.Printf("arm: refused the supervision record after the spawned process exited unconfirmed pr=%q repo=%q generation=%d", arm.PR, arm.Repo, arm.Generation)
+	}
+	close(exited)
+}
+
+// logArmForwardedOutcome writes the always-on host log line for a forwarded arm
+// that has a supervision record: its outcome (confirmed, duplicate, pending or
+// refused), the PR, the repo, the record generation and the fixed reason. It is
+// the operator's trace beside the `supervision` status key. It ignores
+// cfg.Verbose and is bounded the way logArmSpawnFailure is: it is reached only by
+// a request that took a token from armTokenBucket, one line per request, while
+// the rate-limited and pre-record rejects, which a container can trigger freely,
+// stay verbose-only. Like every arm log line it names the PR and repo, never the
+// launch ID (the record's fingerprint stays out of it too).
+//
+// stored is the refusal text the record held when it differs from the reply's
+// reason: the reply never relays a text the daemon did not write itself, so the
+// line is where an operator reads the real one. It is host-written and path-free by
+// the record's own rules, and is still stripped of control characters and cut to
+// armLogTextMax bytes before it is logged, as one more field on the same line.
+func (d *Daemon) logArmForwardedOutcome(req ipc.ArmRequest, resp ipc.ArmResponse, stored string) {
+	detail := ""
+	if stored != "" && stored != resp.Reason {
+		detail = fmt.Sprintf(" stored=%q", armLogText(stored))
+	}
+	log.Printf("arm: forwarded arm outcome=%s pr=%q repo=%q generation=%d reason=%q%s", resp.Outcome, req.PR, req.Repo, resp.Generation, resp.Reason, detail)
+}
+
+// armLogTextMax caps a stored record text in a log line.
+const armLogTextMax = 256
+
+// armLogText is s without control characters, cut to armLogTextMax bytes on a rune
+// boundary.
+func armLogText(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, s)
+	if len(s) <= armLogTextMax {
+		return s
+	}
+	cut := armLogTextMax
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+// logArmRecordFault writes the always-on host log line for a supervision record
+// that could not be written or read before anything was started: usually a host
+// fault (a misplaced or untrusted babysit state directory, or a record the daemon
+// must not rewrite) that refuses every arm of the key until fixed. A container can
+// also reach it: handleArmRequest accepts any positive PR number, one at or above
+// the record's cap (a billion) included, and the record store refuses that key. It
+// is bounded by armTokenBucket like logArmSpawnFailure either way, being reached
+// only by a request that took a token; err is the package's own path-free error,
+// and the reply carries only the fixed reason.
+func (d *Daemon) logArmRecordFault(req ipc.ArmRequest, reason string, err error) {
+	log.Printf("arm: supervision record refused the arm pr=%q repo=%q: %s: %v", req.PR, req.Repo, reason, err)
 }
 
 // logArmSpawnFailure writes the always-on host log line for a spawn failure
@@ -587,10 +813,11 @@ func (d *Daemon) logArmSupervisorCountFailure(req ipc.ArmRequest, err error) {
 // client carries no host detail (arm.go's Reason* constants); err, when
 // non-nil, is only ever written to this host-side log, and no error on the arm
 // path carries a launch ID (the pane-read sentinels carry no option value).
-// Spawn failures (resolver and start errors) and live-supervisor count
-// failures are not logged here: logArmSpawnFailure and
-// logArmSupervisorCountFailure log them always, being host faults rather than
-// container-triggerable rejections.
+// Spawn failures (resolver and start errors), live-supervisor count failures,
+// supervision record faults and every outcome of an admitted arm are not logged
+// here: logArmSpawnFailure, logArmSupervisorCountFailure, logArmRecordFault and
+// logArmForwardedOutcome log them always, being host faults or replies of a
+// request that took a token, rather than container-triggerable rejections.
 func (d *Daemon) logArmSpawnReject(req ipc.ArmRequest, reason string, err error) {
 	if !d.cfg.Verbose {
 		return

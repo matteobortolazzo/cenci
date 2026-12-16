@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hostrepo"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
@@ -872,5 +873,192 @@ func TestBabysitControl_EndToEnd_ForwardedStatusStripsTheHoldDetail(t *testing.T
 		if strings.Contains(out, leak) {
 			t.Errorf("stdout %q contains %q, want the relay path-free", out, leak)
 		}
+	}
+}
+
+// -- #1786 (P11): forwarded replies carry no host path and no launch ID -------------
+
+// replyJSON is a reply as it goes on the wire.
+func replyJSON(t *testing.T, reply any) string {
+	t.Helper()
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// assertHostFree fails when a wire reply names any of the host's paths, the launch
+// ID, its fingerprint or a process: what a sandbox must never learn.
+func assertHostFree(t *testing.T, what, wire string, hostPaths ...string) {
+	t.Helper()
+	forbidden := append([]string{
+		armTestLaunchID, armOtherLaunchID, fingerprintOf(armTestLaunchID), "launch:",
+		".json", ".lock", "/proc", `"pid"`, `"origin"`, `"requester"`, `"owner"`, `"child"`, `"updatedAt"`,
+	}, hostPaths...)
+	for _, leak := range forbidden {
+		if strings.Contains(wire, leak) {
+			t.Errorf("%s reply %s contains %q", what, wire, leak)
+		}
+	}
+}
+
+// P11: no arm, stop or status reply, whatever its outcome, contains a host
+// filesystem path or the launch ID. The arm replies cover every outcome the daemon
+// can answer (confirmed, duplicate, pending in flight, pending after the wait,
+// refused by a failed start, refused by an unreadable record) next to the stop and
+// status replies for the same PRs.
+func TestForwardedReplies_CarryNoHostPathOrLaunchID(t *testing.T) {
+	const hostCheckout = "/resolved/host/checkout"
+	d := newArmSpawnTestDaemon()
+	d.babysitStop = hostBabysitStop
+	d.babysitStatus = hostBabysitStatus
+	start := func(cmd *exec.Cmd) error {
+		switch cmd.Args[2] {
+		case "2":
+			return nil // never confirms: pending
+		case "3":
+			return errors.New("fork/exec " + hostCheckout + ": start refused")
+		}
+		return confirmAnd(nil)(cmd)
+	}
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir(hostCheckout), start)
+	stateHome := filepath.Dir(filepath.Dir(calls.stateDir))
+	hostPaths := []string{stateHome, hostCheckout, calls.stateDir}
+	advance := freezeArmClock(t) // six arms: one more than the bucket's burst
+	captureLog(t)
+
+	unreadable := babysit.SupervisionRecordPathForTest("o/r", "5")
+	if err := os.MkdirAll(filepath.Dir(unreadable), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unreadable, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		name    string
+		pr      int
+		outcome string
+		reason  string
+	}{
+		{"confirmed", 1, ipc.ArmOutcomeConfirmed, ""},
+		{"duplicate", 1, ipc.ArmOutcomeDuplicate, ""},
+		{"pending after the wait", 2, ipc.ArmOutcomePending, ReasonArmUnconfirmed},
+		{"pending in flight", 2, ipc.ArmOutcomePending, ReasonArmInFlight},
+		{"refused by a failed start", 3, ipc.ArmOutcomeRefused, ReasonArmSpawnFailed},
+		{"refused by an unreadable record", 5, ipc.ArmOutcomeRefused, ReasonArmRecordUnreadable},
+	} {
+		if i == armBucketBurst {
+			advance(armBucketRefill)
+		}
+		resp := d.hostArmSpawn(armReqFor("o/r", tc.pr))
+		if resp.Outcome != tc.outcome || resp.Reason != tc.reason {
+			t.Fatalf("arm %s = %+v, want outcome %q reason %q (or the check below is vacuous)", tc.name, resp, tc.outcome, tc.reason)
+		}
+		assertHostFree(t, "arm "+tc.name, replyJSON(t, resp), hostPaths...)
+	}
+
+	writeBabysitState(t, stateHome, "o/r", "1", runningBody("o/r", "1"))
+	status := d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("1", "o/r")))
+	if !status.OK || status.Status == nil || status.Status.Supervision == nil {
+		t.Fatalf("status of PR 1 = %+v, want an ack carrying the supervision key", status)
+	}
+	assertHostFree(t, "status", replyJSON(t, status), hostPaths...)
+	assertHostFree(t, "status nack", replyJSON(t, d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("99", "o/r")))), hostPaths...)
+
+	stop := d.handleBabysitStop(paneRequest("1", "o/r"))
+	if !stop.OK {
+		t.Fatalf("stop of PR 1 = %+v, want an ack", stop)
+	}
+	assertHostFree(t, "stop", replyJSON(t, stop), hostPaths...)
+	assertHostFree(t, "stop nack", replyJSON(t, d.handleBabysitStop(paneRequest("99", "o/r"))), hostPaths...)
+}
+
+// P11: the `supervision` object relayed into a sandbox holds only state,
+// generation and reason, for every state the record can report: requested,
+// confirmed, refused, stopped, the reported-only unreadable (a record that fails to
+// decode) and the reported-only stale (a confirmed owner that is gone).
+func TestForwardedStatus_SupervisionCarriesOnlyStateGenerationReason(t *testing.T) {
+	cases := []struct {
+		name  string
+		start func(*exec.Cmd) error
+		// after changes the world once the arm was answered.
+		after func(t *testing.T)
+		want  ipc.BabysitSupervision
+		// wantAnyReason is set for the unreadable record, whose reason is the
+		// package's own path-free error text.
+		wantAnyReason bool
+	}{
+		{"requested", silentStart(), nil,
+			ipc.BabysitSupervision{State: "requested", Generation: 1}, false},
+		{"confirmed", okStart(), nil,
+			ipc.BabysitSupervision{State: "confirmed", Generation: 1}, false},
+		{"refused", func(*exec.Cmd) error { return errors.New("fork/exec: start refused") }, nil,
+			ipc.BabysitSupervision{State: "refused", Generation: 1, Reason: ReasonArmSpawnFailed}, false},
+		{"stopped", okStart(), func(t *testing.T) {
+			if err := babysit.StopSupervisionForTest("o/r", "42", 1); err != nil {
+				t.Fatal(err)
+			}
+		}, ipc.BabysitSupervision{State: "stopped", Generation: 1}, false},
+		{"unreadable", silentStart(), func(t *testing.T) {
+			if err := os.WriteFile(babysit.SupervisionRecordPathForTest("o/r", "42"), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, ipc.BabysitSupervision{State: "unreadable"}, true},
+		{"stale", okStart(), func(t *testing.T) {
+			t.Cleanup(babysit.SetSupervisionProbeForTest(func(pid int) (string, bool) {
+				if pid == os.Getpid() {
+					return "", false
+				}
+				return capacity.ProbeProcess(pid)
+			}))
+		}, ipc.BabysitSupervision{State: "stale", Generation: 1, Reason: "owner no longer running"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const hostCheckout = "/resolved/host/checkout"
+			d := newArmSpawnTestDaemon()
+			d.babysitStatus = hostBabysitStatus
+			calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir(hostCheckout), tc.start)
+			stateHome := filepath.Dir(filepath.Dir(calls.stateDir))
+			captureLog(t)
+
+			d.hostArmSpawn(validArmRequest())
+			writeBabysitState(t, stateHome, "o/r", "42", runningBody("o/r", "42"))
+			if tc.after != nil {
+				tc.after(t)
+			}
+			resp := d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("42", "o/r")))
+
+			if !resp.OK || resp.Status == nil || resp.Status.Supervision == nil {
+				t.Fatalf("status = %+v, want an ack carrying the supervision key", resp)
+			}
+			got := *resp.Status.Supervision
+			if tc.wantAnyReason {
+				if got.Reason == "" {
+					t.Errorf("supervision = %+v, want a reason for an unreadable record", got)
+				}
+				got.Reason = ""
+			}
+			if got != tc.want {
+				t.Errorf("supervision = %+v, want %+v", *resp.Status.Supervision, tc.want)
+			}
+			wire := replyJSON(t, resp)
+			var decoded struct {
+				Status struct {
+					Supervision map[string]json.RawMessage `json:"supervision"`
+				} `json:"status"`
+			}
+			if err := json.Unmarshal([]byte(wire), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			for key := range decoded.Status.Supervision {
+				if key != "state" && key != "generation" && key != "reason" {
+					t.Errorf("the supervision object carries the key %q, want only state, generation and reason: %s", key, wire)
+				}
+			}
+			assertHostFree(t, "status", wire, stateHome, hostCheckout, calls.stateDir)
+		})
 	}
 }

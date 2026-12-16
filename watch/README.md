@@ -3369,13 +3369,16 @@ Caveats on the babysit guard:
   that close the same issue number concurrently cross-match; the only effect is
   a window staying open longer, and `--force` overrides.
 - Arming from inside a sandboxed `/cenci:implement` run forwards to the host
-  daemon instead of forking a supervisor locally; the daemon acknowledges the
-  arm request as soon as the host-side parent process has started, before
-  that parent's `gh pr view` call and state-file write actually complete,
-  leaving a brief (sub-second-to-low-single-digit-second) window where arming
-  reported success but the guard is not yet live. A host-run
-  `/cenci:implement` has no such gap — the guard is live before the process
-  that requested the arm returns.
+  daemon instead of forking a supervisor locally; since #1786 the daemon
+  answers `confirmed` only after the spawned supervisor has recorded itself as
+  the PR's owner (see the arm outcomes above), no longer as soon as the
+  host-side process has started. The arming child writes the `arming` state
+  file the close guard reads, with the PR's closing issues, before it starts
+  that supervisor, so `confirmed` never precedes the file. The one residual gap
+  is best-effort: when the arming child's own `gh pr view` fails it still writes
+  the file but without the closing issues (and says `could not resolve closing
+  issues yet` on its stderr), so the guard joins on the ticket only from the
+  supervisor's first tick.
 
 This is the recommended cleanup command for any tool driving cenci-managed
 tmux windows, e.g. a kanban board's column-cleanup hook:
@@ -3668,11 +3671,31 @@ supervisor prints the reason (`concurrency cap reached`, `capacity ledger unread
 Running `cenci babysit` from inside a `cenci sandbox`-launched
 container (`CENCI_SANDBOX=1`) never supervises locally — the container has no host
 tmux to arm against. Instead it forwards the request to the host daemon over the
-event socket and reports one of three outcomes: **armed**, **not armed** (the host
-rejected the request; the reason is relayed verbatim), or **arm status unknown**
-(the host didn't respond within 5s — verify or repair by running
-`cenci babysit <pr> --agent <agent>` from a host tmux pane, which safely no-ops if a
-supervisor is already running).
+event socket (#1786). The daemon writes the supervision record first, starts the
+supervisor, waits up to 4s for it to confirm that it owns the PR, and replies within
+the 5s deadline. The client reports one of five outcomes:
+
+- **`confirmed`** — the supervisor recorded itself owner on the host. Only this
+  prints `…the supervisor now runs on the host`.
+- **`duplicate`** — a live confirmed supervisor already holds the PR; nothing was
+  started. An error starting `supervisor already running for PR #`.
+- **`pending`** — the supervisor had not confirmed within the budget, another arm of
+  the PR is in flight, or an older daemon acknowledged without an outcome. The arm
+  stays in flight on the host, so a repeated request starts no second one.
+- **`unknown`** — no usable reply: silence, a write failure, an undecodable or
+  contradictory reply, or the daemon closing after it read the request.
+- **`refused`** — the host rejected the request, the spawned process exited before it
+  confirmed, or the record was unreadable, moved on or stopped; the reason is relayed
+  verbatim as `not armed: <reason>`.
+
+`pending` and `unknown` print `arm status unknown: …; check with cenci babysit status
+<pr>` and never claim the PR is watched; the `supervision` key of that command shows the
+record's state and generation. If the child's `gh repo view` resolves a different repo
+than the daemon verified, the daemon's record is never taken over and ends `refused`
+when the child exits, never `confirmed`. An older sandbox client sees `not armed: …`
+for `pending`, because the daemon's `ok` is true only for `confirmed` and `duplicate`.
+The wait, the reaper and the cost comparison with the previous flow are in
+[`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786).
 
 The forwarded arm request also carries `tmux_socket`, taken from the
 `CENCI_TMUX_SOCKET` the sandbox launcher exports (omitted when unset). The daemon
@@ -3722,7 +3745,7 @@ or closed. The one exception is a state file that cannot be read or decoded: a h
 `cenci babysit stop <pr>` removes it (the documented recovery for `babysit state
 unreadable`, below), while a forwarded stop refuses it and keeps the file.
 
-`cenci babysit <pr> --agent <agent> --json` (#1739) arms the same way and prints exactly one object with the keys `outcome`, `pr`, `repo`, `generation`, `where` (`host` or `forwarded`) and `reason` (empty for `confirmed` and `duplicate`). `outcome` is `confirmed` or `duplicate` (exit 0), or `pending`, `unknown` or `refused` (exit 1); `--json` with `--once`, or a malformed call, exits 2. A forwarded arm reports `generation` 0 and maps a bare daemon ack to `pending`. The human output is unchanged. See [Supervision handoff](docs/babysit.md#supervision-handoff-1739).
+`cenci babysit <pr> --agent <agent> --json` (#1739) arms the same way and prints exactly one object with the keys `outcome`, `pr`, `repo`, `generation`, `where` (`host` or `forwarded`) and `reason` (empty for `confirmed` and `duplicate`). `outcome` is `confirmed` or `duplicate` (exit 0), or `pending`, `unknown` or `refused` (exit 1); `--json` with `--once`, or a malformed call, exits 2. A forwarded arm reports the `generation` the daemon's reply carries (0 when the daemon wrote no record) and maps a bare daemon ack, from a daemon that predates `outcome`, to `pending`. The human literals are unchanged, but only `confirmed` prints the watched line. See [Supervision handoff](docs/babysit.md#supervision-handoff-1739).
 
 `cenci babysit status <pr>` prints exactly one JSON object and exits 0:
 

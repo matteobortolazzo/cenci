@@ -80,8 +80,8 @@ func TestHandleArmRequest_InvalidLaunchIDRejectedWithoutInvokingSpawn(t *testing
 			req.LaunchID = id
 			resp := d.handleArmRequest(req)
 
-			if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmLaunchUnverified}) {
-				t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmLaunchUnverified)
+			if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmLaunchUnverified, Outcome: ipc.ArmOutcomeRefused}) {
+				t.Errorf("resp = %+v, want a refused {OK:false Reason:%q}", resp, ReasonArmLaunchUnverified)
 			}
 			if len(spawn.calls) != 0 {
 				t.Errorf("armSpawn calls = %d, want 0 -- the launch_id shape check must fail closed before the spawn seam", len(spawn.calls))
@@ -415,6 +415,65 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 		seen[reason] = category
 	}
 }
+
+// -- #1786: every refusal names its outcome ----------------------------------------
+
+// TestHandleArmRequest_EveryNackCarriesTheRefusedOutcome pins that each way the
+// handler refuses a forwarded arm -- every validation reject, the missing or
+// denying capability predicate and the default seam -- answers outcome
+// "refused" (never an empty outcome a client would have to guess from), with the
+// stable reason and no generation: nothing was recorded for any of them.
+func TestHandleArmRequest_EveryNackCarriesTheRefusedOutcome(t *testing.T) {
+	edit := func(f func(*ipc.ArmRequest)) ipc.ArmRequest {
+		req := validArmRequest()
+		f(&req)
+		return req
+	}
+	for _, tc := range []struct {
+		name        string
+		req         ipc.ArmRequest
+		capable     func(agent, workflow string) bool
+		defaultSeam bool // use newDaemon's own default armSpawn seam
+		wantReason  string
+	}{
+		{"bad PR", edit(func(r *ipc.ArmRequest) { r.PR = "abc" }), allowArm, false, ReasonInvalidPR},
+		{"bad repo", edit(func(r *ipc.ArmRequest) { r.Repo = "not-owner-repo-shaped" }), allowArm, false, ReasonInvalidRepo},
+		{"bad agent", edit(func(r *ipc.ArmRequest) { r.Agent = "not-a-real-agent" }), allowArm, false, ReasonInvalidAgent},
+		{"disabled agent", edit(func(r *ipc.ArmRequest) { r.Agent = "opencode" }), allowArm, false, ""},
+		{"bad interval", edit(func(r *ipc.ArmRequest) { r.Interval = 0 }), allowArm, false, ReasonInvalidInterval},
+		{"bad tmux pane", edit(func(r *ipc.ArmRequest) { r.TmuxPane = "not-a-pane-id" }), allowArm, false, ReasonInvalidTmuxPane},
+		{"bad launch ID", edit(func(r *ipc.ArmRequest) { r.LaunchID = "" }), allowArm, false, ReasonArmLaunchUnverified},
+		{"capability unavailable", validArmRequest(), nil, false, ReasonArmCapabilityUnavailable},
+		{"capability denied", edit(func(r *ipc.ArmRequest) { r.Agent = "codex" }), denyArmCapability("codex", "ci-repair"), false, ""},
+		{"default seam", validArmRequest(), allowArm, true, ReasonHostRepoResolutionUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
+			d := newTestDaemon(&tmuxtest.MockClient{})
+			if !tc.defaultSeam {
+				d.armSpawn = spawn.spawn
+			} else {
+				d.armSpawn = newDaemon(testConfig(), nil, make(chan ipc.HookEvent), &mockReaper{}).armSpawn
+			}
+			d.armCapable = tc.capable
+
+			resp := d.handleArmRequest(tc.req)
+
+			if resp.OK || resp.Outcome != ipc.ArmOutcomeRefused || resp.Generation != 0 {
+				t.Errorf("resp = %+v, want OK=false, outcome %q and no generation", resp, ipc.ArmOutcomeRefused)
+			}
+			if resp.Reason == "" || (tc.wantReason != "" && resp.Reason != tc.wantReason) {
+				t.Errorf("resp.Reason = %q, want %q", resp.Reason, tc.wantReason)
+			}
+			if len(spawn.calls) != 0 {
+				t.Errorf("armSpawn calls = %d, want 0: a refusal never reaches the spawn seam", len(spawn.calls))
+			}
+		})
+	}
+}
+
+// allowArm is the permissive capability predicate newTestDaemon installs.
+func allowArm(string, string) bool { return true }
 
 // -- ack/nack passthrough -----------------------------------------------------
 

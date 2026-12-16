@@ -18,6 +18,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,8 +35,10 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hostrepo"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
@@ -79,9 +83,120 @@ func failingResolve(err error) armResolveFn {
 	return func(context.Context, string, string, string) (string, error) { return "", err }
 }
 
-func okStart() func(*exec.Cmd) error {
+// okStart is the start fake of a supervisor that starts and confirms ownership at
+// once: it confirms the requested record hostArmSpawn wrote before starting it
+// (#1786), as the detached child does once it holds the lock, so a request that
+// reaches it is answered confirmed. silentStart is the one that never confirms.
+func okStart() func(*exec.Cmd) error { return confirmAnd(nil) }
+
+// silentStart starts nothing and confirms nothing: the supervisor is slow or hung,
+// so the daemon's bounded wait ends and it answers pending.
+func silentStart() func(*exec.Cmd) error {
 	return func(*exec.Cmd) error { return nil }
 }
+
+// confirmAnd confirms the arm's requested record and then runs next (when set), so
+// a fake that really starts a process still leaves a confirmed record behind.
+func confirmAnd(next func(*exec.Cmd) error) func(*exec.Cmd) error {
+	return func(cmd *exec.Cmd) error {
+		if err := confirmRequestedRecords(cmd.Args[2]); err != nil {
+			return err
+		}
+		if next != nil {
+			return next(cmd)
+		}
+		return nil
+	}
+}
+
+// armRecord is the part of a supervision record file the tests assert on.
+type armRecord struct {
+	Repo       string `json:"repo"`
+	PR         int    `json:"pr"`
+	Generation int64  `json:"generation"`
+	State      string `json:"state"`
+	Origin     string `json:"origin"`
+	Reason     string `json:"reason"`
+}
+
+// decodeArmRecord decodes the record file bytes.
+func decodeArmRecord(t *testing.T, raw []byte) armRecord {
+	t.Helper()
+	var rec armRecord
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("supervision record %q does not decode: %v", raw, err)
+	}
+	return rec
+}
+
+// armRecordBytes is the raw record file of (repo, pr) in the isolated state directory.
+func armRecordBytes(t *testing.T, repo, pr string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(babysit.SupervisionRecordPathForTest(repo, pr))
+	if err != nil {
+		t.Fatalf("reading the supervision record of %s#%s: %v", repo, pr, err)
+	}
+	return raw
+}
+
+// armRecordOf is the decoded record of (repo, pr).
+func armRecordOf(t *testing.T, repo, pr string) armRecord {
+	t.Helper()
+	return decodeArmRecord(t, armRecordBytes(t, repo, pr))
+}
+
+// confirmRequestedRecords confirms, as this live process, every requested or pending
+// record of pr in the isolated state directory (the arm's repo is not in the spawned
+// argv, so the records are found by their PR). It fails when none was confirmed.
+func confirmRequestedRecords(pr string) error {
+	dir := filepath.Dir(babysit.SupervisionRecordPathForTest("o/r", pr))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	confirmed := 0
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), "-"+pr+".json") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			return err
+		}
+		var rec armRecord
+		if err := json.Unmarshal(raw, &rec); err != nil {
+			return err
+		}
+		if rec.State != "requested" && rec.State != "pending" {
+			continue
+		}
+		if err := babysit.ConfirmSupervisionForTest(rec.Repo, pr, rec.Generation); err != nil {
+			return err
+		}
+		confirmed++
+	}
+	if confirmed == 0 {
+		return fmt.Errorf("no requested record of PR %s to confirm", pr)
+	}
+	return nil
+}
+
+// nack is the exact reply of a refusal that is not tied to a supervision record:
+// ok false, outcome refused (#1786) and the fixed reason.
+func nack(reason string) ipc.ArmResponse {
+	return ipc.ArmResponse{OK: false, Reason: reason, Outcome: ipc.ArmOutcomeRefused}
+}
+
+// nackGen is nack for a refusal tied to the supervision record generation gen.
+func nackGen(reason string, gen int64) ipc.ArmResponse {
+	resp := nack(reason)
+	resp.Generation = gen
+	return resp
+}
+
+// testArmConfirmWait is the short wait installArmSeams gives every test, so an
+// arm whose supervisor never confirms is answered pending without a 4s sleep.
+const testArmConfirmWait = 150 * time.Millisecond
 
 // armPaneRead and armResolveCall are the recorded arguments of one pane read
 // and one bound-container resolution.
@@ -165,7 +280,8 @@ func installArmSeams(t *testing.T, pane armPaneFn, resolve armResolveFn, start f
 	t.Helper()
 	calls := &armSeamCalls{stateDir: isolateArmEnv(t)}
 	installSelfExe(t, func() (string, error) { return fakeSelfExe, nil })
-	origPane, origResolve, origStart, origLive := armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors
+	origPane, origResolve, origStart, origLive, origWait := armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors, armConfirmWait
+	armConfirmWait = testArmConfirmWait
 	armPaneIdentity = func(ctx context.Context, socket, p string) (armPaneInfo, error) {
 		calls.pane.Add(1)
 		calls.recordPaneRead(socket, p)
@@ -182,7 +298,7 @@ func installArmSeams(t *testing.T, pane armPaneFn, resolve armResolveFn, start f
 		return start(cmd)
 	}
 	t.Cleanup(func() {
-		armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors = origPane, origResolve, origStart, origLive
+		armPaneIdentity, armResolveContainerRepo, armStartBabysit, armLiveSupervisors, armConfirmWait = origPane, origResolve, origStart, origLive, origWait
 	})
 	return calls
 }
@@ -297,7 +413,7 @@ func TestHostArmSpawn_PaneUnresolvable_NacksAndStopsBeforeRepoResolution(t *test
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmPaneUnresolvable}) {
+	if resp != (nack(ReasonArmPaneUnresolvable)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmPaneUnresolvable)
 	}
 	if got := calls.resolve.Load(); got != 0 {
@@ -323,7 +439,7 @@ func TestHostArmSpawn_GonePane_NacksPaneUnresolvable(t *testing.T) {
 
 			resp := d.hostArmSpawn(validArmRequest())
 
-			if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmPaneUnresolvable}) {
+			if resp != (nack(ReasonArmPaneUnresolvable)) {
 				t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmPaneUnresolvable)
 			}
 			if r, s := calls.resolve.Load(), calls.start.Load(); r != 0 || s != 0 {
@@ -341,7 +457,7 @@ func TestHostArmSpawn_PaneResolutionTimedOut_NacksDistinctReason(t *testing.T) {
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmResolutionTimedOut}) {
+	if resp != (nack(ReasonArmResolutionTimedOut)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmResolutionTimedOut)
 	}
 }
@@ -379,7 +495,7 @@ func TestHostArmSpawn_LaunchIdentityFailures_NackLaunchUnverifiedBeforeResolve(t
 
 			resp := d.hostArmSpawn(validArmRequest())
 
-			if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmLaunchUnverified}) {
+			if resp != (nack(ReasonArmLaunchUnverified)) {
 				t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmLaunchUnverified)
 			}
 			if got := calls.resolve.Load(); got != 0 {
@@ -443,7 +559,7 @@ func TestHostArmSpawn_BoundResolveFailures_Nack(t *testing.T) {
 
 			resp := d.hostArmSpawn(validArmRequest())
 
-			if resp != (ipc.ArmResponse{OK: false, Reason: tc.want}) {
+			if resp != (nack(tc.want)) {
 				t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, tc.want)
 			}
 			if got := calls.start.Load(); got != 0 {
@@ -464,7 +580,7 @@ func TestHostArmSpawn_SpawnFailed_Nacks(t *testing.T) {
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSpawnFailed}) {
+	if resp != (nackGen(ReasonArmSpawnFailed, 1)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmSpawnFailed)
 	}
 }
@@ -655,9 +771,10 @@ func TestHostArmSpawn_TwoSandboxesOfOneRepo_BoundContainerWins(t *testing.T) {
 		}
 	}
 
-	for _, tc := range []struct{ container, wantDir string }{{containerA, srcA}, {containerB, srcB}} {
+	for i, tc := range []struct{ container, wantDir string }{{containerA, srcA}, {containerB, srcB}} {
 		bound.Store(tc.container)
-		resp := d.hostArmSpawn(validArmRequest())
+		// One PR each: a repeat of a confirmed PR is a duplicate and spawns nothing.
+		resp := d.hostArmSpawn(armReqFor("o/r", 42+i))
 		if resp.Reason == ReasonArmHostRepoAmbiguous {
 			t.Fatalf("bound to %s: nack %q -- another sandbox's origin must never block a bound arm", tc.container, resp.Reason)
 		}
@@ -688,7 +805,7 @@ func TestHostArmSpawn_TwoSandboxesOfOneRepo_BoundContainerWins(t *testing.T) {
 // assertCapNack asserts a ReasonArmSupervisorCapReached nack and no new spawn.
 func assertCapNack(t *testing.T, resp ipc.ArmResponse, calls *armSeamCalls, startsBefore int32) {
 	t.Helper()
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSupervisorCapReached}) {
+	if resp != (nack(ReasonArmSupervisorCapReached)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmSupervisorCapReached)
 	}
 	if got := calls.start.Load(); got != startsBefore {
@@ -808,11 +925,11 @@ func TestHostArmSpawn_ConcurrentArmsAtSevenLive_OneSpawnFourCapNacks(t *testing.
 func TestHostArmSpawn_Reservations_ReleasedOnFailureAndExpire(t *testing.T) {
 	advance := freezeArmClock(t)
 	var failStart atomic.Bool
-	start := func(*exec.Cmd) error {
+	start := func(cmd *exec.Cmd) error {
 		if failStart.Load() {
 			return errors.New("fork/exec: start refused")
 		}
-		return nil
+		return okStart()(cmd)
 	}
 	d := newArmSpawnTestDaemon()
 	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
@@ -880,7 +997,7 @@ func TestHostArmSpawn_SupervisorCountUnavailable_ViaSeam(t *testing.T) {
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSupervisorCountUnavailable}) {
+	if resp != (nack(ReasonArmSupervisorCountUnavailable)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmSupervisorCountUnavailable)
 	}
 	if got := calls.start.Load(); got != 0 {
@@ -904,7 +1021,7 @@ func TestHostArmSpawn_SupervisorCountUnavailable_LogsWithoutVerbose(t *testing.T
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSupervisorCountUnavailable}) {
+	if resp != (nack(ReasonArmSupervisorCountUnavailable)) {
 		t.Fatalf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmSupervisorCountUnavailable)
 	}
 	if !strings.Contains(buf.String(), stateErr) {
@@ -941,7 +1058,7 @@ func TestHostArmSpawn_SupervisorCountUnavailable_UnreadableStateDir(t *testing.T
 
 	resp := d.hostArmSpawn(armReqFor("o/r", 2))
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSupervisorCountUnavailable}) {
+	if resp != (nack(ReasonArmSupervisorCountUnavailable)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmSupervisorCountUnavailable)
 	}
 	if got := calls.start.Load(); got != 1 {
@@ -989,29 +1106,35 @@ func TestHostArmSpawn_CorruptStateFile_CountsTowardHostTotalOnly(t *testing.T) {
 // -- no launch ID in replies or logs ----------------------------------------
 
 // With Verbose on, no reply and no host log line on the arm path carries the
-// request's launch ID or the pane's: a mismatch, a spawn failure and a success
-// (through handleArmRequest, so the validation and socket-rejection logs are
-// covered too).
+// request's launch ID or the pane's, and neither does the supervision record
+// (#1786): a mismatch, a spawn failure, a success, a pending arm and a child that
+// exits unconfirmed (through handleArmRequest, so the validation and
+// socket-rejection logs are covered too). The always-on outcome lines of the
+// forwarded acknowledgement are inside that check.
 func TestArmRequest_LaunchIDNeverInRepliesOrLogs(t *testing.T) {
 	mismatch := boundPane()
 	mismatch.launchID = armOtherLaunchID
 	for _, tc := range []struct {
-		name   string
-		pane   armPaneFn
-		start  func(t *testing.T) func(*exec.Cmd) error
-		wantOK bool
+		name    string
+		pane    armPaneFn
+		start   func(t *testing.T) func(*exec.Cmd) error
+		wantOK  bool
+		wantRec bool // a record was written for the arm
 	}{
-		{"mismatch", fixedPane(mismatch), func(*testing.T) func(*exec.Cmd) error { return okStart() }, false},
+		{"mismatch", fixedPane(mismatch), func(*testing.T) func(*exec.Cmd) error { return okStart() }, false, false},
 		{"spawn failure", fixedPane(boundPane()), func(*testing.T) func(*exec.Cmd) error {
 			return func(*exec.Cmd) error { return errors.New("fork/exec: start refused") }
-		}, false},
-		{"success", fixedPane(boundPane()), realStart, true},
+		}, false, true},
+		{"success", fixedPane(boundPane()), func(*testing.T) func(*exec.Cmd) error { return okStart() }, true, true},
+		{"pending", fixedPane(boundPane()), func(*testing.T) func(*exec.Cmd) error { return silentStart() }, false, true},
+		{"child exited unconfirmed", fixedPane(boundPane()), realStart, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := newArmSpawnTestDaemon()
 			d.armSpawn = d.hostArmSpawn
 			d.cfg.Verbose = true
 			installArmSeams(t, tc.pane, fixedRepoDir(t.TempDir()), tc.start(t))
+			armConfirmWait = 3 * time.Second // the `true` child's refusal always lands first
 			buf := captureLog(t)
 
 			req := validArmRequest()
@@ -1024,12 +1147,19 @@ func TestArmRequest_LaunchIDNeverInRepliesOrLogs(t *testing.T) {
 			if buf.Len() == 0 {
 				t.Fatal("verbose log is empty, want the arm path to log (or the assertion below is vacuous)")
 			}
+			var record []byte
+			if tc.wantRec {
+				record = armRecordBytes(t, "o/r", "42")
+			}
 			for _, id := range []string{armTestLaunchID, armOtherLaunchID} {
 				if strings.Contains(resp.Reason, id) {
 					t.Errorf("reply %+v carries a launch ID", resp)
 				}
 				if strings.Contains(buf.String(), id) {
 					t.Errorf("log %q carries a launch ID", buf.String())
+				}
+				if strings.Contains(string(record), id) {
+					t.Errorf("supervision record %q carries a launch ID", record)
 				}
 			}
 		})
@@ -1171,8 +1301,8 @@ func TestHostArmSpawn_DeletedExecutable_SpawnsInstallLink(t *testing.T) {
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: true}) {
-		t.Fatalf("resp = %+v, want an ack despite the deleted daemon executable", resp)
+	if resp != (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}) {
+		t.Fatalf("resp = %+v, want a confirmed ack despite the deleted daemon executable", resp)
 	}
 	cmd := calls.capturedCmd()
 	if cmd == nil {
@@ -1225,7 +1355,7 @@ func TestHostArmSpawn_SpawnFailure_AlwaysLogsAndNacksBareReason(t *testing.T) {
 
 				resp := d.hostArmSpawn(validArmRequest())
 
-				if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSpawnFailed}) {
+				if resp != (nackGen(ReasonArmSpawnFailed, 1)) {
 					t.Errorf("resp = %+v, want exactly {OK:false Reason:%q}", resp, ReasonArmSpawnFailed)
 				}
 				for _, detail := range tc.hostDetail {
@@ -1267,7 +1397,7 @@ func TestHostArmSpawn_BinaryDeletedBeforeStart_NacksAndLogsPath(t *testing.T) {
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmSpawnFailed}) {
+	if resp != (nackGen(ReasonArmSpawnFailed, 1)) {
 		t.Errorf("resp = %+v, want exactly {OK:false Reason:%q}", resp, ReasonArmSpawnFailed)
 	}
 	if startErr == nil {
@@ -1372,8 +1502,10 @@ func TestHostArmSpawn_BurstUpToCapacityAdmitted(t *testing.T) {
 	d := newArmSpawnTestDaemon()
 	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
 
+	// One PR each: an arm of a PR whose supervisor already confirmed is a duplicate
+	// (#1786) and spawns nothing, which would not exercise the spawn this test counts.
 	for i := 0; i < armBucketBurst; i++ {
-		resp := d.hostArmSpawn(validArmRequest())
+		resp := d.hostArmSpawn(armReqFor("o/r", i+1))
 		if !resp.OK {
 			t.Fatalf("request %d/%d: resp.OK = false (reason %q), want every request up to burst capacity (%d) admitted", i+1, armBucketBurst, resp.Reason, armBucketBurst)
 		}
@@ -1388,7 +1520,7 @@ func TestHostArmSpawn_OverCapacity_NacksRateLimited_SeamsNeverInvoked(t *testing
 	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
 
 	for i := 0; i < armBucketBurst; i++ {
-		if resp := d.hostArmSpawn(validArmRequest()); !resp.OK {
+		if resp := d.hostArmSpawn(armReqFor("o/r", i+1)); !resp.OK {
 			t.Fatalf("priming request %d: resp.OK = false (reason %q), want admitted", i, resp.Reason)
 		}
 	}
@@ -1396,7 +1528,7 @@ func TestHostArmSpawn_OverCapacity_NacksRateLimited_SeamsNeverInvoked(t *testing
 
 	resp := d.hostArmSpawn(validArmRequest())
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmRateLimited}) {
+	if resp != (nack(ReasonArmRateLimited)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmRateLimited)
 	}
 	if got := calls.pane.Load(); got != paneBefore {
@@ -1419,7 +1551,7 @@ func TestHostArmSpawn_RateLimitReplenishesAfterRefillInterval(t *testing.T) {
 	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
 
 	for i := 0; i < armBucketBurst; i++ {
-		if resp := d.hostArmSpawn(validArmRequest()); !resp.OK {
+		if resp := d.hostArmSpawn(armReqFor("o/r", i+1)); !resp.OK {
 			t.Fatalf("priming request %d: resp.OK = false (reason %q), want admitted", i, resp.Reason)
 		}
 	}
@@ -1448,12 +1580,14 @@ func TestHostArmSpawn_RateLimiterRaceClean(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Add(concurrentRequests)
 	for i := 0; i < concurrentRequests; i++ {
-		go func() {
+		go func(pr int) {
 			defer wg.Done()
-			if resp := d.hostArmSpawn(validArmRequest()); resp.OK {
+			// One PR each, so every admitted arm spawns and confirms (a repeat of a
+			// confirmed PR would be a duplicate: ok too, but spawning nothing).
+			if resp := d.hostArmSpawn(armReqFor("o/r", pr)); resp.OK {
 				admitted.Add(1)
 			}
-		}()
+		}(i + 1)
 	}
 	wg.Wait()
 
@@ -1492,7 +1626,7 @@ func TestHostArmSpawn_PaneResolutionRealDeadlineExceeded_NacksResolutionTimedOut
 	resp := d.hostArmSpawn(validArmRequest())
 	elapsed := time.Since(start)
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmResolutionTimedOut}) {
+	if resp != (nack(ReasonArmResolutionTimedOut)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmResolutionTimedOut)
 	}
 	if r, s := calls.resolve.Load(), calls.start.Load(); r != 0 || s != 0 {
@@ -1520,7 +1654,7 @@ func TestHostArmSpawn_HostRepoResolutionRealDeadlineExceeded_NacksResolutionTime
 	resp := d.hostArmSpawn(validArmRequest())
 	elapsed := time.Since(start)
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmResolutionTimedOut}) {
+	if resp != (nack(ReasonArmResolutionTimedOut)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmResolutionTimedOut)
 	}
 	if got := calls.start.Load(); got != 0 {
@@ -1571,7 +1705,9 @@ func newArmWorld(t *testing.T) *armWorld {
 	d := newArmSpawnTestDaemon()
 	d.armSpawn = d.hostArmSpawn
 	w := &armWorld{d: d, socketDir: trustedSocketDir(t, d)}
-	w.calls = installArmSeams(t, nil, fixedRepoDir(armWorldRepoDir), realStart(t))
+	// A start that confirms and starts nothing: with no process there is no reaper
+	// goroutine left to write the record after the test has returned.
+	w.calls = installArmSeams(t, nil, fixedRepoDir(armWorldRepoDir), okStart())
 	armPaneIdentity = defaultArmPaneIdentity // the real reader; installArmSeams' cleanup restores the seam
 
 	shimDir := t.TempDir()
@@ -1604,8 +1740,14 @@ func (w *armWorld) socket(name string) string { return filepath.Join(w.socketDir
 
 // arm sends a valid request for pane on socket through handleArmRequest.
 func (w *armWorld) arm(pane, socket string) ipc.ArmResponse {
+	return w.armPR(pane, socket, validArmRequest().PR)
+}
+
+// armPR is arm for another PR: an arm of a PR whose supervisor already confirmed
+// is a duplicate (#1786) and spawns nothing.
+func (w *armWorld) armPR(pane, socket, pr string) ipc.ArmResponse {
 	req := validArmRequest()
-	req.TmuxPane, req.TmuxSocket = pane, socket
+	req.TmuxPane, req.TmuxSocket, req.PR = pane, socket, pr
 	return w.d.handleArmRequest(req)
 }
 
@@ -1638,9 +1780,9 @@ func TestArmRequest_PaneResolvesOnTheRequestsOwnSocket(t *testing.T) {
 	w := newArmWorld(t)
 	captureLog(t)
 
-	for _, tc := range []struct{ name, wantSession string }{{"a", "session-a"}, {"b", "session-b"}} {
+	for i, tc := range []struct{ name, wantSession string }{{"a", "session-a"}, {"b", "session-b"}} {
 		sock := w.socket(tc.name)
-		if resp := w.arm("%5", sock); !resp.OK {
+		if resp := w.armPR("%5", sock, strconv.Itoa(42+i)); !resp.OK {
 			t.Fatalf("arm on %s: nack %q, want an ack", sock, resp.Reason)
 		}
 		args := w.supervisorArgs(t)
@@ -1702,8 +1844,14 @@ func TestArmRequest_UntrustedSocketSendsNoDashS(t *testing.T) {
 				if verbose && !strings.Contains(out, "socket") {
 					t.Errorf("verbose log = %q, want a line naming the rejected socket", out)
 				}
-				if !verbose && out != "" {
-					t.Errorf("log = %q, want nothing without Verbose", out)
+				// Without Verbose only the arm's own always-on outcome line (#1786)
+				// is written; the socket rejection stays verbose-only.
+				if !verbose {
+					for _, line := range logLines(buf) {
+						if !strings.Contains(line, "forwarded arm outcome=") {
+							t.Errorf("log line %q without Verbose, want only the forwarded-arm outcome line", line)
+						}
+					}
 				}
 				if strings.Contains(out, "evil") || strings.Contains(out, "\x1b") || strings.Contains(out, "\t") {
 					t.Errorf("log = %q echoes a malformed socket value", out)
@@ -1758,7 +1906,7 @@ func TestArmRequest_RealPaneReadShapes(t *testing.T) {
 
 				resp := w.arm(tc.pane, sock)
 
-				if resp != (ipc.ArmResponse{OK: false, Reason: tc.want}) {
+				if resp != (nack(tc.want)) {
 					t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, tc.want)
 				}
 				if r, s := w.calls.resolve.Load(), w.calls.start.Load(); r != 0 || s != 0 {
@@ -1814,7 +1962,7 @@ func TestArmRequest_SocketResolutionRealDeadlineNacksResolutionTimedOut(t *testi
 	resp := d.handleArmRequest(req)
 	elapsed := time.Since(start)
 
-	if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmResolutionTimedOut}) {
+	if resp != (nack(ReasonArmResolutionTimedOut)) {
 		t.Errorf("resp = %+v, want {OK:false Reason:%q}", resp, ReasonArmResolutionTimedOut)
 	}
 	if r, s := calls.resolve.Load(), calls.start.Load(); r != 0 || s != 0 {
@@ -1838,13 +1986,30 @@ func TestReapArmSpawn_LogsUnderVerbose(t *testing.T) {
 			d := newArmSpawnTestDaemon()
 			d.cfg.Verbose = verbose
 
+			// A record the reaper has nothing to refuse (it is already refused), so
+			// the only output is the verbose non-zero-exit line.
+			isolateArmEnv(t)
+			arm, err := babysit.RequestForwarded("o/r", "42", armTestLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := babysit.RefuseForwarded(arm, ReasonArmSpawnFailed); err != nil {
+				t.Fatal(err)
+			}
+
 			cmd := exec.Command("sh", "-c", "exit 1")
 			if err := cmd.Start(); err != nil {
 				t.Fatalf("starting real failing child: %v", err)
 			}
 
 			buf := captureLog(t)
-			d.reapArmSpawn(cmd)
+			exited := make(chan struct{})
+			d.reapArmSpawn(cmd, arm, exited)
+			select {
+			case <-exited:
+			default:
+				t.Error("exited is still open after reapArmSpawn returned, want it closed once the child was reaped")
+			}
 
 			switch {
 			case verbose && buf.Len() == 0:
@@ -1853,5 +2018,960 @@ func TestReapArmSpawn_LogsUnderVerbose(t *testing.T) {
 				t.Errorf("log output with cfg.Verbose=false: %q, want no output", buf.String())
 			}
 		})
+	}
+}
+
+// -- #1786: the forwarded acknowledgement ----------------------------------------
+//
+// hostArmSpawn writes the requested supervision record before it starts anything,
+// waits for the spawned supervisor to confirm inside armSpawnBudget and answers
+// confirmed, duplicate, pending or refused with the record's generation. Every
+// test here drives the real record (a real XDG_STATE_HOME under t.TempDir()) and
+// plays the detached supervisor through the babysit test hooks.
+
+// armClientDeadline is ipc's armResponseDeadline (unexported there): the time a
+// sandbox client waits for the reply before it concludes "unknown".
+const armClientDeadline = 5 * time.Second
+
+func fingerprintOf(launchID string) string {
+	sum := sha256.Sum256([]byte(launchID))
+	return "launch:" + hex.EncodeToString(sum[:])
+}
+
+// lookupSleep is the real `sleep` that stands in for a supervisor that is hung
+// (a hung `gh repo view` in the arming child): a process that never confirms.
+func lookupSleep(t *testing.T) string {
+	t.Helper()
+	path, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("needs a `sleep` binary to stand in for a hung supervisor process")
+	}
+	return path
+}
+
+// hangingChildren starts a real `sleep 60` in place of each spawned supervisor.
+// Its cleanup kills the children and waits for each record to read refused, so the
+// reaper has finished writing before t.TempDir() is removed.
+type hangingChildren struct {
+	sleepPath string
+	repo      string
+
+	mu   sync.Mutex
+	cmds []*exec.Cmd
+	prs  []string
+}
+
+func newHangingChildren(t *testing.T, repo string) *hangingChildren {
+	t.Helper()
+	return &hangingChildren{sleepPath: lookupSleep(t), repo: repo}
+}
+
+// reapOnCleanup registers the kill-and-wait cleanup. It must run after
+// installArmSeams (which isolates XDG_STATE_HOME): cleanups run last-in first, so
+// the records are still readable from the isolated state directory when it runs.
+func (h *hangingChildren) reapOnCleanup(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() { h.killAll(t) })
+}
+
+func (h *hangingChildren) start(cmd *exec.Cmd) error {
+	pr := cmd.Args[2]
+	cmd.Path, cmd.Args, cmd.Dir = h.sleepPath, []string{"sleep", "60"}, ""
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.cmds, h.prs = append(h.cmds, cmd), append(h.prs, pr)
+	return nil
+}
+
+func (h *hangingChildren) killAll(t *testing.T) {
+	t.Helper()
+	h.mu.Lock()
+	cmds, prs := slices.Clone(h.cmds), slices.Clone(h.prs)
+	h.mu.Unlock()
+	for i, cmd := range cmds {
+		_ = cmd.Process.Kill()
+		awaitRecordState(t, h.repo, prs[i], "refused", 5*time.Second)
+	}
+}
+
+// awaitRecordState polls the record of (repo, pr) until it reads state, and fails
+// after limit. It returns the record.
+func awaitRecordState(t *testing.T, repo, pr, state string, limit time.Duration) armRecord {
+	t.Helper()
+	deadline := time.Now().Add(limit)
+	for {
+		raw, err := os.ReadFile(babysit.SupervisionRecordPathForTest(repo, pr))
+		if err == nil {
+			if rec := decodeArmRecord(t, raw); rec.State == state {
+				return rec
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the record of %s#%s did not reach %q within %v (last read: %q, err %v)", repo, pr, state, limit, raw, err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// serveArmDaemon serves d's arm and status handlers on a real event socket (a short
+// CENCI_SOCKET_DIR) and returns the socket path and the receiver's hook events.
+func serveArmDaemon(t *testing.T, d *Daemon) (socket string, events <-chan ipc.HookEvent) {
+	t.Helper()
+	shortSocketDir(t)
+	socket = ipc.DefaultEventSocketPath()
+	recv, err := ipc.NewEventReceiver(socket)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = recv.Close() })
+	recv.SetArmHandler(d.handleArmRequest)
+	recv.SetBabysitStatusHandler(d.handleBabysitStatus)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go recv.Accept(ctx)
+	time.Sleep(20 * time.Millisecond)
+	return socket, recv.Events()
+}
+
+// P8: the requested record exists, at generation 1 with the launch's fingerprint
+// as origin, when the supervisor is started; a supervisor that confirms is answered
+// confirmed with that generation, and the record ends confirmed.
+func TestForwardedArm_WritesRequestedRecordBeforeStartAndAnswersConfirmed(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	var atStart armRecord
+	start := func(cmd *exec.Cmd) error {
+		atStart = armRecordOf(t, "o/r", "42")
+		return confirmAnd(nil)(cmd)
+	}
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+	if got := calls.start.Load(); got != 1 {
+		t.Fatalf("armStartBabysit calls = %d, want 1", got)
+	}
+	if atStart.State != "requested" || atStart.Generation != 1 || atStart.Origin != fingerprintOf(armTestLaunchID) {
+		t.Errorf("the record when the supervisor was started = %+v, want requested, generation 1, origin %q", atStart, fingerprintOf(armTestLaunchID))
+	}
+	if end := armRecordOf(t, "o/r", "42"); end.State != "confirmed" || end.Generation != 1 {
+		t.Errorf("the record after the reply = %+v, want confirmed at generation 1", end)
+	}
+}
+
+// P8: a supervisor that never confirms is answered pending with the generation
+// inside the client's 5s response deadline, through the real receiver and the real
+// client, at the real armSpawnBudget wait. This is the one real-time test (~4s).
+func TestForwardedArm_UnconfirmedChildAnsweredPendingWithinResponseDeadline(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	d.armSpawn = d.hostArmSpawn
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), silentStart())
+	armConfirmWait = armSpawnBudget // the production wait, not the shortened test one
+	socket, _ := serveArmDaemon(t, d)
+
+	began := time.Now()
+	resp, err := ipc.SendArmRequest(socket, validArmRequest())
+	elapsed := time.Since(began)
+
+	if err != nil {
+		t.Fatalf("SendArmRequest: %v (elapsed %v), want a reply inside the client's %v deadline", err, elapsed, armClientDeadline)
+	}
+	if want := (ipc.ArmResponse{OK: false, Reason: ReasonArmUnconfirmed, Outcome: ipc.ArmOutcomePending, Generation: 1}); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+	if elapsed >= armClientDeadline {
+		t.Errorf("the reply took %v, want it inside %v", elapsed, armClientDeadline)
+	}
+	if elapsed < armSpawnBudget-500*time.Millisecond {
+		t.Errorf("the reply took only %v, want the wait to use the armSpawnBudget (%v)", elapsed, armSpawnBudget)
+	}
+	if rec := armRecordOf(t, "o/r", "42"); rec.State != "requested" {
+		t.Errorf("the record after a pending reply = %q, want it left requested (the daemon never marks it)", rec.State)
+	}
+}
+
+// P9: a spawned process that exits before confirming is answered refused, never
+// confirmed, and the record is refused for `cenci babysit status`.
+func TestForwardedArm_ChildExitBeforeConfirmIsRefused(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), realStart(t)) // a `true` child
+	armConfirmWait = armSpawnBudget                                                 // the production wait: the refusal must not wait for it
+
+	began := time.Now()
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if want := nackGen(ReasonArmNotAdopted, 1); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+	// A bound with real margin under load or -race, yet a second under the 4s wait
+	// the refusal would take if it came from the wait's end, not the child's exit.
+	if elapsed := time.Since(began); elapsed >= 3*time.Second {
+		t.Errorf("the refusal took %v, want it as soon as the child exited, not at the end of the %v wait", elapsed, armSpawnBudget)
+	}
+	if rec := armRecordOf(t, "o/r", "42"); rec.State != "refused" || rec.Reason != ReasonArmNotAdopted {
+		t.Errorf("record = %+v, want refused with %q", rec, ReasonArmNotAdopted)
+	}
+}
+
+// P9: an exit observed after the pending reply leaves the record refused, and
+// `cenci babysit status` reports it so, never as confirmed.
+func TestForwardedArm_ChildExitAfterPendingReplyLeavesRecordRefused(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	children := newHangingChildren(t, "o/r")
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), children.start)
+	children.reapOnCleanup(t)
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if want := (ipc.ArmResponse{OK: false, Reason: ReasonArmUnconfirmed, Outcome: ipc.ArmOutcomePending, Generation: 1}); resp != want {
+		t.Fatalf("resp = %+v, want %+v", resp, want)
+	}
+	st, err := babysit.StatusRepo("o/r", "42", "")
+	if err != nil || st.Supervision == nil || st.Supervision.State != "requested" {
+		t.Fatalf("status while the child lives = %+v (err %v), want supervision requested", st, err)
+	}
+
+	if err := calls.capturedCmd().Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	awaitRecordState(t, "o/r", "42", "refused", 5*time.Second)
+
+	st, err = babysit.StatusRepo("o/r", "42", "")
+	if err != nil || st.Supervision == nil {
+		t.Fatalf("status after the exit = %+v (err %v), want a supervision key", st, err)
+	}
+	if got := *st.Supervision; got != (ipc.BabysitSupervision{State: "refused", Generation: 1, Reason: ReasonArmNotAdopted}) {
+		t.Errorf("supervision after the exit = %+v, want refused at generation 1 with %q", got, ReasonArmNotAdopted)
+	}
+}
+
+// Constraint 5: the time from a spawned child's exit to a refused record is the
+// reaper's own, not a wait for a budget or a grace window.
+func TestForwardedArm_RecoveryTimeFromChildExitToRefusedRecord(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	children := newHangingChildren(t, "o/r")
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), children.start)
+	children.reapOnCleanup(t)
+	if resp := d.hostArmSpawn(validArmRequest()); resp.Outcome != ipc.ArmOutcomePending {
+		t.Fatalf("resp = %+v, want pending", resp)
+	}
+
+	killed := time.Now()
+	if err := calls.capturedCmd().Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	awaitRecordState(t, "o/r", "42", "refused", 5*time.Second)
+	recovery := time.Since(killed)
+
+	t.Logf("recovery time from the child's exit to a refused record: %v", recovery)
+	// Generous for a loaded or -race run; the contrast is the 4s armSpawnBudget and the
+	// arming grace a refusal that waited for either would take.
+	if recovery >= 3*time.Second {
+		t.Errorf("recovery took %v, want under 3s", recovery)
+	}
+}
+
+// P12: while one forwarded arm waits for a hung supervisor, another arm, a status
+// request and a hook event on the same socket are all answered inside their
+// deadlines: the wait holds one connection goroutine, never d.loop or the socket.
+func TestForwardedArm_OtherRequestsAnsweredWhileOneArmWaits(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	d.armSpawn = d.hostArmSpawn
+	d.babysitStatus = hostBabysitStatus
+	children := newHangingChildren(t, "o/r")
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), children.start)
+	children.reapOnCleanup(t)
+	const wait = 2 * time.Second
+	armConfirmWait = wait
+	socket, events := serveArmDaemon(t, d)
+
+	type result struct {
+		resp    ipc.ArmResponse
+		err     error
+		elapsed time.Duration
+	}
+	first := make(chan result, 1)
+	go func() {
+		began := time.Now()
+		resp, err := ipc.SendArmRequest(socket, armReqFor("o/r", 42))
+		first <- result{resp, err, time.Since(began)}
+	}()
+	for deadline := time.Now().Add(time.Second); calls.start.Load() < 1; {
+		if time.Now().After(deadline) {
+			t.Fatal("the first arm never started its supervisor")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	began := time.Now()
+	status, err := ipc.SendBabysitStatus(socket, ipc.BabysitStatusRequest(paneRequest("42", "o/r")))
+	if err != nil || !status.OK || status.Status == nil || status.Status.Supervision == nil || status.Status.Supervision.State != "requested" {
+		t.Fatalf("status during the wait = %+v (err %v), want an ack reporting the requested record", status, err)
+	}
+	if elapsed := time.Since(began); elapsed >= wait/2 {
+		t.Errorf("the status request took %v while an arm waited %v, want it answered at once", elapsed, wait)
+	}
+
+	if err := ipc.SendEvent(socket, ipc.HookEvent{EventType: "Stop", SessionID: "sess-p12", TmuxPane: "%5"}); err != nil {
+		t.Fatalf("SendEvent during the wait: %v", err)
+	}
+	select {
+	case ev := <-events:
+		if ev.SessionID != "sess-p12" {
+			t.Errorf("hook event = %+v, want the one just sent", ev)
+		}
+	case <-time.After(wait / 2):
+		t.Error("the hook event was not delivered while an arm waited")
+	}
+
+	other, err := ipc.SendArmRequest(socket, armReqFor("o/r", 43))
+	if err != nil || other.Outcome != ipc.ArmOutcomePending {
+		t.Errorf("second arm during the wait = %+v (err %v), want pending inside its own deadline", other, err)
+	}
+
+	got := <-first
+	if got.err != nil || got.resp.Outcome != ipc.ArmOutcomePending || got.resp.Generation != 1 {
+		t.Errorf("first arm = %+v (err %v), want pending at generation 1", got.resp, got.err)
+	}
+	if got.elapsed >= armClientDeadline {
+		t.Errorf("first arm took %v, want it inside %v", got.elapsed, armClientDeadline)
+	}
+}
+
+// P23: a confirmation that arrives after the pending reply moves the record to
+// confirmed for its generation, and one that carries an older generation is ignored.
+func TestForwardedArm_LateConfirmationAfterPendingIsConfirmedAndOlderGenerationIgnored(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), silentStart())
+
+	if resp := d.hostArmSpawn(validArmRequest()); resp.Outcome != ipc.ArmOutcomePending || resp.Generation != 1 {
+		t.Fatalf("first arm = %+v, want pending at generation 1", resp)
+	}
+	if err := babysit.StopSupervisionForTest("o/r", "42", 1); err != nil {
+		t.Fatalf("stopping generation 1: %v", err)
+	}
+	if resp := d.hostArmSpawn(validArmRequest()); resp.Outcome != ipc.ArmOutcomePending || resp.Generation != 2 {
+		t.Fatalf("re-arm of the stopped PR = %+v, want pending at generation 2", resp)
+	}
+
+	if err := babysit.ConfirmSupervisionForTest("o/r", "42", 1); err == nil {
+		t.Error("a confirmation of generation 1 was accepted while generation 2 is the record, want it ignored")
+	}
+	if rec := armRecordOf(t, "o/r", "42"); rec.State != "requested" || rec.Generation != 2 {
+		t.Fatalf("record after the stale confirmation = %+v, want generation 2 still requested", rec)
+	}
+
+	if err := babysit.ConfirmSupervisionForTest("o/r", "42", 2); err != nil {
+		t.Fatalf("the late confirmation of generation 2: %v", err)
+	}
+	if rec := armRecordOf(t, "o/r", "42"); rec.State != "confirmed" || rec.Generation != 2 {
+		t.Errorf("record after the late confirmation = %+v, want confirmed at generation 2", rec)
+	}
+}
+
+// P24: a second delivery of the same arm while the first is pending spawns no
+// second child and is answered pending (in flight) with the same generation; once
+// the supervisor confirmed, a further delivery is a duplicate and spawns nothing.
+func TestForwardedArm_DuplicateDeliveryWhilePendingSpawnsNoSecondChild(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), silentStart())
+
+	first := d.hostArmSpawn(validArmRequest())
+	second := d.hostArmSpawn(validArmRequest())
+
+	if first.Outcome != ipc.ArmOutcomePending || first.Generation != 1 {
+		t.Fatalf("first delivery = %+v, want pending at generation 1", first)
+	}
+	if want := (ipc.ArmResponse{OK: false, Reason: ReasonArmInFlight, Outcome: ipc.ArmOutcomePending, Generation: 1}); second != want {
+		t.Errorf("second delivery = %+v, want %+v", second, want)
+	}
+	if got := calls.start.Load(); got != 1 {
+		t.Errorf("armStartBabysit calls = %d, want 1: the second delivery spawns nothing", got)
+	}
+
+	if err := babysit.ConfirmSupervisionForTest("o/r", "42", 1); err != nil {
+		t.Fatal(err)
+	}
+	third := d.hostArmSpawn(validArmRequest())
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeDuplicate, Generation: 1}); third != want {
+		t.Errorf("delivery after the confirmation = %+v, want %+v", third, want)
+	}
+	if got := calls.start.Load(); got != 1 {
+		t.Errorf("armStartBabysit calls = %d after the duplicate, want still 1", got)
+	}
+}
+
+// P25: two simultaneous arms of one repo and PR spawn exactly one child; the other
+// is answered duplicate or pending, never confirmed by a second spawn.
+func TestForwardedArm_SimultaneousArmsSpawnExactlyOneChild(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	slowConfirm := func(cmd *exec.Cmd) error {
+		time.Sleep(100 * time.Millisecond) // the other arm meets the record in flight
+		return confirmAnd(nil)(cmd)
+	}
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), slowConfirm)
+	armConfirmWait = 2 * time.Second
+
+	gate := make(chan struct{})
+	var wg sync.WaitGroup
+	resps := make([]ipc.ArmResponse, 2)
+	for i := range resps {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-gate
+			resps[i] = d.hostArmSpawn(validArmRequest())
+		}()
+	}
+	close(gate)
+	wg.Wait()
+
+	if got := calls.start.Load(); got != 1 {
+		t.Fatalf("armStartBabysit calls = %d, want exactly 1 for two simultaneous arms of one PR", got)
+	}
+	var confirmed int
+	for _, resp := range resps {
+		switch resp.Outcome {
+		case ipc.ArmOutcomeConfirmed:
+			confirmed++
+		case ipc.ArmOutcomePending, ipc.ArmOutcomeDuplicate:
+		default:
+			t.Errorf("reply %+v, want confirmed, duplicate or pending", resp)
+		}
+		if resp.Generation != 1 {
+			t.Errorf("reply %+v, want generation 1: both arms share one record", resp)
+		}
+	}
+	if confirmed != 1 {
+		t.Errorf("confirmed replies = %d (%+v), want exactly the spawning arm's", confirmed, resps)
+	}
+}
+
+// P27: a stale lock (a lock file naming a dead pid) with no confirmed record is not
+// a duplicate: the arm spawns a child.
+func TestForwardedArm_StaleLockWithoutConfirmedRecordSpawnsChild(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
+
+	gone := exec.Command("sleep", "30")
+	if err := gone.Start(); err != nil {
+		t.Skipf("no throwaway child to take a dead pid from: %v", err)
+	}
+	dead := gone.Process.Pid
+	_ = gone.Process.Kill()
+	_ = gone.Wait()
+	stateHome := filepath.Dir(filepath.Dir(calls.stateDir))
+	lock := hostStateFile(stateHome, "o/r", "42") + ".lock"
+	if err := os.MkdirAll(filepath.Dir(lock), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lock, []byte(strconv.Itoa(dead)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if got := calls.start.Load(); got != 1 {
+		t.Errorf("armStartBabysit calls = %d, want 1: a stale lock is not a duplicate", got)
+	}
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}); resp != want {
+		t.Errorf("resp = %+v, want %+v", resp, want)
+	}
+}
+
+// Constraint 3: whatever happens to the record while the daemon waits, the reply is
+// a refusal with a fixed reason, never confirmed, and the daemon writes nothing to
+// the record (the file is byte-identical after the reply).
+func TestForwardedArm_MidWaitAnomaliesAreRefusedNeverConfirmed(t *testing.T) {
+	const hostText = "/home/dev/.local/state/cenci/secret refused it"
+	refusedWith := func(reason string) func(t *testing.T, path string) {
+		return func(t *testing.T, path string) {
+			t.Helper()
+			var rec map[string]any
+			if err := json.Unmarshal(armRecordBytes(t, "o/r", "42"), &rec); err != nil {
+				t.Fatal(err)
+			}
+			rec["state"], rec["reason"] = "refused", reason
+			raw, err := json.Marshal(rec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	stop := func(t *testing.T, _ string) {
+		t.Helper()
+		if err := babysit.StopSupervisionForTest("o/r", "42", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	confirm := func(t *testing.T, _ string) {
+		t.Helper()
+		if err := confirmRequestedRecords("42"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cases := []struct {
+		name       string
+		mutate     func(t *testing.T, path string)
+		wantReason string
+		wantGen    int64
+	}{
+		{"corrupted record", func(t *testing.T, path string) {
+			t.Helper()
+			if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, ReasonArmRecordUnreadable, 1},
+		{"newer generation", func(t *testing.T, _ string) {
+			t.Helper()
+			stop(t, "")
+			if _, err := babysit.RequestForwarded("o/r", "42", armTestLaunchID); err != nil {
+				t.Fatal(err)
+			}
+		}, ReasonArmRecordMoved, 1},
+		{"record removed", func(t *testing.T, path string) {
+			t.Helper()
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		}, ReasonArmRecordMoved, 1},
+		{"stopped after confirming", func(t *testing.T, path string) {
+			t.Helper()
+			confirm(t, path)
+			stop(t, path)
+		}, ReasonArmSupervisionStopped, 1},
+		{"stopped before confirming", stop, ReasonArmSupervisionStopped, 1},
+		{"owner no longer running", func(t *testing.T, path string) {
+			t.Helper()
+			confirm(t, path)
+			restore := babysit.SetSupervisionProbeForTest(func(pid int) (string, bool) {
+				if pid == os.Getpid() {
+					return "", false
+				}
+				return capacity.ProbeProcess(pid)
+			})
+			t.Cleanup(restore)
+		}, ReasonArmOwnerNotLive, 1},
+		{"refused with a known reason", refusedWith(ReasonArmChildExited), ReasonArmChildExited, 1},
+		{"refused with text the daemon did not write", refusedWith(hostText), ReasonArmChildExited, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newArmSpawnTestDaemon()
+			var afterMutation []byte
+			start := func(*exec.Cmd) error {
+				path := babysit.SupervisionRecordPathForTest("o/r", "42")
+				tc.mutate(t, path)
+				afterMutation, _ = os.ReadFile(path)
+				return nil
+			}
+			installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+
+			resp := d.hostArmSpawn(validArmRequest())
+
+			if want := nackGen(tc.wantReason, tc.wantGen); resp != want {
+				t.Errorf("resp = %+v, want %+v", resp, want)
+			}
+			if resp.OK || resp.Outcome == ipc.ArmOutcomeConfirmed {
+				t.Errorf("resp = %+v: a record anomaly must never be answered confirmed", resp)
+			}
+			if strings.Contains(resp.Reason, "/") || strings.Contains(resp.Reason, "secret") {
+				t.Errorf("reason %q carries host text", resp.Reason)
+			}
+			after, _ := os.ReadFile(babysit.SupervisionRecordPathForTest("o/r", "42"))
+			if !bytes.Equal(after, afterMutation) {
+				t.Errorf("the daemon rewrote the record while answering: %q before, %q after", afterMutation, after)
+			}
+		})
+	}
+}
+
+// F3 (#1786): a stored refusal text the daemon did not write is never relayed (the
+// reply is the exit text), but the one always-on outcome line shows it, so the host
+// log keeps the real reason. A text the daemon wrote itself adds nothing to the line.
+func TestForwardedArm_OutcomeLineCarriesTheStoredRefusalText(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		stored     string
+		wantStored string // the quoted text the line must carry; "" means no stored= field
+	}{
+		{name: "a text of the daemon's own", stored: ReasonArmChildExited},
+		{name: "foreign text", stored: "the child said no", wantStored: `"the child said no"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newArmSpawnTestDaemon()
+			d.cfg.Verbose = false
+			start := func(*exec.Cmd) error {
+				var rec map[string]any
+				if err := json.Unmarshal(armRecordBytes(t, "o/r", "42"), &rec); err != nil {
+					t.Fatal(err)
+				}
+				rec["state"], rec["reason"] = "refused", tc.stored
+				raw, err := json.Marshal(rec)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return os.WriteFile(babysit.SupervisionRecordPathForTest("o/r", "42"), raw, 0o600)
+			}
+			installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+			buf := captureLog(t)
+
+			resp := d.hostArmSpawn(validArmRequest())
+
+			want := tc.stored
+			if tc.wantStored != "" {
+				want = ReasonArmChildExited // the reply never relays a foreign text
+			}
+			if resp.Reason != want || resp.Outcome != ipc.ArmOutcomeRefused {
+				t.Errorf("resp = %+v, want refused with %q", resp, want)
+			}
+			lines := logLines(buf)
+			if len(lines) != 1 {
+				t.Fatalf("log lines = %d (%q), want the one outcome line", len(lines), buf.String())
+			}
+			_, after, found := strings.Cut(lines[0], " stored=")
+			switch {
+			case tc.wantStored == "" && found:
+				t.Errorf("line = %q, want no stored= field for the daemon's own text", lines[0])
+			case tc.wantStored != "" && (!found || after != tc.wantStored):
+				t.Errorf("line = %q, want it to end with stored=%s", lines[0], tc.wantStored)
+			}
+		})
+	}
+}
+
+// armLogText is the last guard on a stored text before it is logged. The record
+// decoder already refuses a reason that is over 256 bytes or holds a control
+// character, so no record reaches it with either; it is the one unit test here
+// because only a direct call can show the guard, which an integration test cannot.
+func TestArmLogText_StripsControlCharactersAndCutsOnARuneBoundary(t *testing.T) {
+	if got, want := armLogText("line one\nline\x1b[31m two\x00\u0085"), "line oneline[31m two"; got != want {
+		t.Errorf("armLogText = %q, want %q", got, want)
+	}
+	got := armLogText(strings.Repeat("é", 200)) // 400 bytes, two per rune
+	if want := strings.Repeat("é", armLogTextMax/2); got != want {
+		t.Errorf("armLogText of 400 bytes = %d bytes, want %d bytes cut on a rune boundary", len(got), len(want))
+	}
+	// One leading byte puts every rune start on an odd offset, so byte 256 is the second
+	// byte of a rune and the cut has to back off one byte to 255.
+	got = armLogText("x" + strings.Repeat("é", 200))
+	if len(got) != armLogTextMax-1 || !utf8.ValidString(got) {
+		t.Errorf("armLogText with byte %d inside a rune = %d bytes, valid=%t, want %d valid bytes", armLogTextMax, len(got), utf8.ValidString(got), armLogTextMax-1)
+	}
+	if got := armLogText(strings.Repeat("é", 100) + "x"); len(got) != 201 {
+		t.Errorf("armLogText of a text under the cap = %d bytes, want it unchanged at 201", len(got))
+	}
+}
+
+// Constraint 5: a forwarded arm whose record is unreadable is refused with no
+// process started and the file's bytes untouched.
+func TestForwardedArm_UnreadableRecordRefusedWithNoProcessStarted(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	d.cfg.Verbose = false
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
+	path := babysit.SupervisionRecordPathForTest("o/r", "42")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const garbage = "{not json, and not a record the daemon may rewrite"
+	if err := os.WriteFile(path, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buf := captureLog(t)
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if resp != nack(ReasonArmRecordUnreadable) {
+		t.Errorf("resp = %+v, want %+v", resp, nack(ReasonArmRecordUnreadable))
+	}
+	if got := calls.start.Load(); got != 0 {
+		t.Errorf("armStartBabysit calls = %d, want 0: no process for an unreadable record", got)
+	}
+	if after, err := os.ReadFile(path); err != nil || string(after) != garbage {
+		t.Errorf("record = %q (err %v), want its bytes unchanged", after, err)
+	}
+	if lines := logLines(buf); len(lines) != 1 {
+		t.Errorf("log lines = %d (%q), want exactly one always-on line for the host fault", len(lines), buf.String())
+	}
+}
+
+// P39: the launch ID never reaches the spawned child's argv or environment, and the
+// record holds only its SHA-256 fingerprint, whatever the daemon's own environment
+// carries (the names the child would read as a handoff are stripped too).
+func TestForwardedArm_LaunchIDNeverInChildArgvEnvOrRecord(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	var args, env []string
+	var record []byte
+	start := func(cmd *exec.Cmd) error {
+		args, env = slices.Clone(cmd.Args), slices.Clone(cmd.Env)
+		record = armRecordBytes(t, "o/r", "42")
+		return confirmAnd(nil)(cmd)
+	}
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+	ambient := map[string]string{
+		"CENCI_LAUNCH_ID":          armTestLaunchID,
+		"CENCI_RUN_LAUNCH_ID":      armOtherLaunchID,
+		"CENCI_BABYSIT_GENERATION": "7",
+		"CENCI_BABYSIT_REPO":       "o/other",
+		"CENCI_SANDBOX":            "1",
+		"CENCI_BABYSIT_SUPERVISOR": "1",
+	}
+	for k, v := range ambient {
+		t.Setenv(k, v)
+	}
+
+	if resp := d.hostArmSpawn(validArmRequest()); !resp.OK {
+		t.Fatalf("resp = %+v, want an ack", resp)
+	}
+
+	for _, e := range env {
+		for k := range ambient {
+			if strings.HasPrefix(e, k+"=") {
+				t.Errorf("the child's environment carries %q, want %s stripped", e, k)
+			}
+		}
+		for _, id := range []string{armTestLaunchID, armOtherLaunchID} {
+			if strings.Contains(e, id) {
+				t.Errorf("the child's environment carries a launch ID in %q", e)
+			}
+		}
+	}
+	for _, a := range args {
+		if strings.Contains(a, armTestLaunchID) {
+			t.Errorf("the child's argv %q carries the launch ID", args)
+		}
+	}
+	if strings.Contains(string(record), armTestLaunchID) {
+		t.Errorf("record %q carries the launch ID", record)
+	}
+	if rec := decodeArmRecord(t, record); rec.Origin != fingerprintOf(armTestLaunchID) {
+		t.Errorf("record origin = %q, want the fingerprint %q only", rec.Origin, fingerprintOf(armTestLaunchID))
+	}
+}
+
+// Constraint 4: the always-on outcome lines (confirmed, duplicate, pending,
+// refused) are written only for requests that took a token, one each, so a
+// container that floods the daemon cannot grow the log past the bucket; requests
+// the bucket refuses stay verbose-only. Verbose is off and the clock frozen.
+func TestForwardedArm_AlwaysOnLinesBoundedByTokenBucket(t *testing.T) {
+	freezeArmClock(t)
+	d := newArmSpawnTestDaemon()
+	d.cfg.Verbose = false
+	start := func(cmd *exec.Cmd) error {
+		if cmd.Args[2] == "4" {
+			return nil // never confirms: pending
+		}
+		return confirmAnd(nil)(cmd)
+	}
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+	buf := captureLog(t)
+
+	// confirmed, confirmed, duplicate, pending, pending (the second arm of PR 4
+	// meets its unconfirmed record: in flight), then five over the bucket.
+	prs := []int{1, 2, 1, 4, 4}
+	want := []string{ipc.ArmOutcomeConfirmed, ipc.ArmOutcomeConfirmed, ipc.ArmOutcomeDuplicate, ipc.ArmOutcomePending, ipc.ArmOutcomePending}
+	for i, pr := range prs {
+		if got := d.hostArmSpawn(armReqFor("o/r", pr)); got.Outcome != want[i] {
+			t.Fatalf("request %d (PR %d) = %+v, want outcome %q", i, pr, got, want[i])
+		}
+	}
+	for i := 0; i < armBucketBurst; i++ {
+		if got := d.hostArmSpawn(armReqFor("o/r", 10+i)); got.Reason != ReasonArmRateLimited {
+			t.Fatalf("over-rate request %d = %+v, want the rate-limited nack", i, got)
+		}
+	}
+
+	lines := logLines(buf)
+	if len(lines) != armBucketBurst {
+		t.Fatalf("log lines = %d (%q), want exactly %d: one per admitted request, none for the rate-limited ones", len(lines), buf.String(), armBucketBurst)
+	}
+	for i, line := range lines {
+		for _, must := range []string{`pr="` + strconv.Itoa(prs[i]) + `"`, `repo="o/r"`, "outcome=" + want[i], "generation="} {
+			if !strings.Contains(line, must) {
+				t.Errorf("line %d = %q, want it to contain %q", i, line, must)
+			}
+		}
+		if strings.Contains(line, armTestLaunchID) || strings.Contains(line, fingerprintOf(armTestLaunchID)) {
+			t.Errorf("line %d = %q carries the launch ID or its fingerprint", i, line)
+		}
+	}
+}
+
+// The reaper's one write is the exit refusal, and its always-on line is bounded the
+// same way: one line per refusal it wrote, children being spawned only for
+// admitted requests. A child that leaves a confirmed record is not refused and
+// writes no line.
+func TestForwardedArm_ReaperLogsOnlyTheRefusalItWrote(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	d.cfg.Verbose = false
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), realStart(t))
+	armConfirmWait = 3 * time.Second
+	buf := captureLog(t)
+
+	resp := d.hostArmSpawn(validArmRequest())
+
+	if resp.Reason != ReasonArmNotAdopted {
+		t.Fatalf("resp = %+v, want refused as not adopted", resp)
+	}
+	lines := logLines(buf)
+	if len(lines) != 2 {
+		t.Fatalf("log lines = %d (%q), want the outcome line plus the reaper's refusal line", len(lines), buf.String())
+	}
+	if !strings.Contains(lines[0], "refused") || !strings.Contains(lines[1], "refused") {
+		t.Errorf("lines = %q, want both to name the refusal", lines)
+	}
+
+	// A confirmed record is left alone by the reaper: no refusal, no extra line.
+	buf.Reset()
+	armStartBabysit = func(cmd *exec.Cmd) error {
+		calls.start.Add(1)
+		return confirmAnd(realStart(t))(cmd)
+	}
+	resp = d.hostArmSpawn(armReqFor("o/r", 43))
+	if resp.Outcome != ipc.ArmOutcomeConfirmed {
+		t.Fatalf("resp = %+v, want confirmed", resp)
+	}
+	// An absence cannot be awaited: give the reaper, which sees the `true` child
+	// exit at once, ample time to have refused (it must not) before the check, and
+	// to be done with the state directory before the test's cleanup removes it.
+	time.Sleep(300 * time.Millisecond)
+	if lines := logLines(buf); len(lines) != 1 {
+		t.Errorf("log lines = %d (%q), want only the confirmed outcome line", len(lines), buf.String())
+	}
+}
+
+// F2 (#1786): a refusal the reaper could not write is not silent. The record is
+// unreadable when the child exits, so nothing can be refused; the reaper writes one
+// always-on line that says so (path-free, the record untouched), still closes the
+// channel the wait watches and does not panic.
+func TestForwardedArm_ReaperLogsARefusalItCouldNotWrite(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	d.cfg.Verbose = false
+	isolateArmEnv(t)
+	arm, err := babysit.RequestForwarded("o/r", "42", armTestLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := babysit.SupervisionRecordPathForTest("o/r", "42")
+	const garbage = `{"schema":1,"repo":`
+	if err := os.WriteFile(path, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting the child: %v", err)
+	}
+	buf := captureLog(t)
+	exited := make(chan struct{})
+
+	d.reapArmSpawn(cmd, arm, exited)
+
+	select {
+	case <-exited:
+	default:
+		t.Error("exited is still open after reapArmSpawn returned, want it closed whatever the write did")
+	}
+	lines := logLines(buf)
+	if len(lines) != 1 {
+		t.Fatalf("log lines = %d (%q), want the one line that says the refusal was not written", len(lines), buf.String())
+	}
+	for _, must := range []string{"could not refuse", `pr="42"`, `repo="o/r"`, "generation=1", babysit.ErrSupervisionUnreadable.Error()} {
+		if !strings.Contains(lines[0], must) {
+			t.Errorf("line = %q, want it to contain %q", lines[0], must)
+		}
+	}
+	for _, mustNot := range []string{path, filepath.Dir(path), armTestLaunchID} {
+		if strings.Contains(lines[0], mustNot) {
+			t.Errorf("line = %q carries %q", lines[0], mustNot)
+		}
+	}
+	if got, _ := os.ReadFile(path); string(got) != garbage {
+		t.Errorf("record = %q, want it byte-identical", got)
+	}
+}
+
+// installCountingGh puts a `gh` first on PATH that logs each call and fails: the
+// daemon's arm path must never run one (the arming child's host `gh repo view` is
+// the only call, constraint 1). It returns the call-log path.
+func installCountingGh(t *testing.T) string {
+	t.Helper()
+	shim := t.TempDir()
+	log := filepath.Join(t.TempDir(), "gh.log")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + log + "'\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(shim, "gh"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", shim+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, k := range []string{"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST"} {
+		t.Setenv(k, "")
+	}
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
+	return log
+}
+
+// P33: the seam counts the docs compare with the prior flow, for one forwarded arm
+// whose supervisor confirms at once: process starts, supervision-record process
+// probes, `gh` calls and wall time. The prior flow did 1 start, no record read and
+// no probe, and acknowledged straight after the start; the numbers below are what
+// the acknowledgement costs now.
+func TestForwardedArm_SeamCounts(t *testing.T) {
+	const (
+		wantStarts = 1
+		// wantProbes counts the daemon's own supervision-record probes for the
+		// arm: its identity when it writes the record, and the owner's liveness
+		// when the wait reads the confirmed record. The count is exact by design, not
+		// by timing: the start fake confirms before it returns, so the wait's first
+		// poll sees the confirmed record and reads the owner once, and a fake starts
+		// no process, so no reaper probes either.
+		wantProbes = 2
+	)
+	d := newArmSpawnTestDaemon()
+	var probes, fakeProbes atomic.Int32
+	start := func(cmd *exec.Cmd) error {
+		before := probes.Load()
+		err := confirmAnd(nil)(cmd) // the supervisor's own confirmation, not the daemon's
+		fakeProbes.Store(probes.Load() - before)
+		return err
+	}
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), start)
+	restore := babysit.SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		probes.Add(1)
+		return capacity.ProbeProcess(pid)
+	})
+	t.Cleanup(restore)
+	ghLog := installCountingGh(t)
+
+	began := time.Now()
+	resp := d.hostArmSpawn(validArmRequest())
+	elapsed := time.Since(began)
+
+	if resp.Outcome != ipc.ArmOutcomeConfirmed {
+		t.Fatalf("resp = %+v, want confirmed", resp)
+	}
+	daemonProbes := int(probes.Load() - fakeProbes.Load())
+	t.Logf("seam counts for one confirmed forwarded arm: starts=%d probes=%d gh calls=%d pane reads=%d resolves=%d wall time=%v",
+		calls.start.Load(), daemonProbes, len(readCallLog(t, ghLog)), calls.pane.Load(), calls.resolve.Load(), elapsed)
+	if got := calls.start.Load(); got != wantStarts {
+		t.Errorf("process starts = %d, want %d", got, wantStarts)
+	}
+	if daemonProbes != wantProbes {
+		t.Errorf("supervision-record process probes = %d, want %d", daemonProbes, wantProbes)
+	}
+	if got := readCallLog(t, ghLog); got != nil {
+		t.Errorf("gh calls by the daemon = %q, want none (the arming child's repo lookup is its own)", got)
+	}
+	// The start fake confirms synchronously, so this is the daemon's own floor, never
+	// a real supervisor's. Generous for a loaded or -race run, and still under the
+	// 4s budget a wait that ran to its end would take.
+	if elapsed >= 3*time.Second {
+		t.Errorf("wall time to a confirmed reply = %v, want well under the %v budget", elapsed, armSpawnBudget)
 	}
 }

@@ -247,15 +247,22 @@ const armRequestNoHandlerNack = "no arm handler installed"
 // failure without ever invoking the handler), then write exactly one
 // ack-or-nack JSON line under a write deadline before the caller's deferred
 // conn.Close() runs.
+//
+// The receiver's own nacks carry Outcome ArmOutcomeRefused (#1786). The paths
+// that fail before the "babysit-arm" kind is decoded write no reply at all and
+// the client reads that as unknown: the connection-limit close in Accept, an
+// oversize line and an envelope that does not decode. They cannot answer, because
+// the same code path carries hook events, and replying there would change what a
+// hook sender sees.
 func (r *EventReceiver) handleArmRequestConn(conn net.Conn, raw []byte) {
 	var resp ArmResponse
 	var req ArmRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		log.Printf("event: invalid arm-request JSON: %v", err)
-		resp = ArmResponse{OK: false, Reason: armRequestUnmarshalNack}
+		resp = ArmResponse{OK: false, Reason: armRequestUnmarshalNack, Outcome: ArmOutcomeRefused}
 	} else if r.armHandler == nil {
 		log.Printf("event: arm request received with no handler installed")
-		resp = ArmResponse{OK: false, Reason: armRequestNoHandlerNack}
+		resp = ArmResponse{OK: false, Reason: armRequestNoHandlerNack, Outcome: ArmOutcomeRefused}
 	} else {
 		resp = r.armHandler(req)
 	}
