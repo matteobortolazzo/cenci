@@ -35,6 +35,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER="${SCRIPT_DIR}/native-hooks.test.sh"
 LIB="${SCRIPT_DIR}/native-hooks-lib.sh"
 BYPASS_FLAG="--dangerously-bypass-hook-trust"
+APPROVAL_BYPASS_FLAG="--dangerously-bypass-approvals-and-sandbox"
 MIN_VERSION="0.166.0"
 
 FAILURES=0
@@ -382,24 +383,21 @@ exec_recorded() {
     grep -Eq '(^|[[:space:]])exec([[:space:]]|$)' "$1"
 }
 
-# count_calls <argv.exec-file> <tag: canary|other|any> <mode: with|without|any|missing-approvals>
+# count_calls <argv.exec-file> <tag: canary|other|any> <mode: with|without|both|any|missing-approvals>
 # -- how many recorded `codex exec` calls (see the stub's .exec log: one
-# tag<TAB>flags record per call) match the tag and carry/lack the trust flag, or
-# lack the approvals/sandbox bypass.
+# tag<TAB>flags record per call) match the tag and requested combination of flags.
 count_calls() {
-    awk -F'\t' -v tag="$2" -v mode="$3" -v tf="${BYPASS_FLAG}" -v af="--dangerously-bypass-approvals-and-sandbox" '
+    awk -F'\t' -v tag="$2" -v mode="$3" -v tf="${BYPASS_FLAG}" -v af="${APPROVAL_BYPASS_FLAG}" '
         tag != "any" && $1 != tag { next }
         {
             has = index($2, tf) > 0
+            flags = " " $2 " "
+            both = index(flags, " " tf " ") && index(flags, " " af " ")
             if (mode == "any" || (mode == "with" && has) || (mode == "without" && !has) \
+                || (mode == "both" && both) \
                 || (mode == "missing-approvals" && index($2, af) == 0)) c++
         }
         END { print c + 0 }' "$1"
-}
-
-# bypass_on_exec <argv-file> -- did any `codex exec` call carry the flag?
-bypass_on_exec() {
-    grep -E '(^|[[:space:]])exec([[:space:]]|$)' "$1" | grep -qF -- "${BYPASS_FLAG}"
 }
 
 # any_bypass <argv-file> -- does ANY recorded invocation carry the flag?
@@ -420,6 +418,16 @@ if [[ "${STUB_VERSION_SELF}" == 'codex-cli 9.9.9' && "${STUB_LOGIN_SELF}" -eq 1 
 else
     echo "FAIL: test setup: the codex stub does not record argv / honour STUB_* (version='${STUB_VERSION_SELF}', login rc=${STUB_LOGIN_SELF})" >&2
     exit 1
+fi
+
+# Separate calls and lookalike options must not count as a call with both flags.
+printf 'other\t%s\ncanary\t%s\n' "${BYPASS_FLAG}" "${APPROVAL_BYPASS_FLAG}" > "${STUB_SELF_LOG}.exec" || exit 1
+printf 'other\t%s-extra %s\n' "${BYPASS_FLAG}" "${APPROVAL_BYPASS_FLAG}" >> "${STUB_SELF_LOG}.exec" || exit 1
+printf 'other\t%s %s\n' "${BYPASS_FLAG}" "${APPROVAL_BYPASS_FLAG}" >> "${STUB_SELF_LOG}.exec" || exit 1
+if both="$(count_calls "${STUB_SELF_LOG}.exec" any both)" && [[ "${both}" == 1 ]]; then
+    pass
+else
+    fail "expected exactly one exec call with both sandbox flags, got ${both}"
 fi
 
 # assert_not_run <label> <out-dir> <reason-regex> -- the shared contract of
@@ -500,7 +508,6 @@ done
 # --dangerously-bypass-approvals-and-sandbox. The cases below therefore stage
 # "a real container" / "a real host" by running a copy of the runner whose
 # hard-coded marker list names a file that exists / does not exist.
-APPROVAL_BYPASS_FLAG="--dangerously-bypass-approvals-and-sandbox"
 HOST_RUNNER="$(make_runner_copy host "${MISSING_MARKER}")" || {
     echo "FAIL: test setup: could not build the host-staged runner copy" >&2
     exit 1
@@ -569,10 +576,12 @@ echo "case: sandbox mode (CENCI_SANDBOX=1 AND a marker file) passes both bypass 
 RUNNER_OVERRIDE="${SANDBOX_RUNNER}"
 run_runner "${STUB_PATH}" CENCI_CODEX_NATIVE=1 CENCI_SANDBOX=1
 RUNNER_OVERRIDE=""
-if bypass_on_exec "${OUT}/argv" && grep -E '(^|[[:space:]])exec([[:space:]]|$)' "${OUT}/argv" | grep -qF -- "${APPROVAL_BYPASS_FLAG}"; then
+# Read the flags-only records. A grep -q pipeline over the full prompts can
+# close early and fail under pipefail even when both flags were present.
+if both="$(count_calls "${OUT}/argv.exec" any both)" && [[ "${both}" -gt 0 ]]; then
     pass
 else
-    fail "sandbox mode must pass ${BYPASS_FLAG} on codex exec (argv: $(head -c 400 "${OUT}/argv"))"
+    fail "sandbox mode must pass both ${BYPASS_FLAG} and ${APPROVAL_BYPASS_FLAG} on codex exec"
 fi
 # The only exec calls without the trust flag are the guard canary's labelled
 # trust-withheld probes (the prompt names a cenci-guard-canary- target); every
