@@ -69,6 +69,14 @@ verdict="$(
       elif ([.forwardedEnv[] | select(.name == "OPENAI_API_KEY")] | map(.secret)) !=
            (if $key then [true] else [] end)
       then "OpenAI forwarding differs from the requested access"
+      # open can rebuild the image before deciding whether to stage Azure.
+      # Only policy blocks survive a rebuild. Check the next-launch decision
+      # separately from the planned or observed files on both audit bases.
+      elif .azureCredentials.staged != $azure or
+           (.azureCredentials.reason |
+             if $azure then . != "staged"
+             else IN("not-requested", "denied", "no-grant") | not end)
+      then "cannot verify the requested Azure access for the next launch"
       elif ($az | length) != 1 or $az[0].staged != $azure or
            ($azure and (.image.type != "repo" or $az[0].probe != "present" or
              ($mounts | length) == 0 or any($mounts[]; .readOnly != true))) or
