@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Host only. Check the same checkout, client and environment that open will
+# use. Never put credentials or untrusted task text on a command line.
+set -euo pipefail
+
+refuse() {
+  printf 'orchestrate: %s\n' "$1" >&2
+  exit 1
+}
+
+[[ $# == 2 ]] || refuse "expected a client and an access choice"
+case $1 in
+  claude) shortcut=cf ;;
+  codex) shortcut=xa ;;
+  *) refuse "expected claude or codex" ;;
+esac
+[[ -z ${CENCI_SANDBOX:-} ]] || refuse "already in a sandbox"
+root="$(pwd -P)" || refuse "cannot resolve checkout"
+common="$(git rev-parse --path-format=absolute --git-common-dir)" || refuse "cannot resolve repository"
+[[ $common == "$root/.git" ]] || refuse "start at the main checkout root"
+
+key=false
+azure=false
+case $2 in
+  standard) ;;
+  openai) key=true ;;
+  azure) azure=true ;;
+  both) key=true; azure=true ;;
+  *) refuse "unknown access choice" ;;
+esac
+# Cenci forwards this ambient key to every client when present.
+unset CONTEXT7_API_KEY
+if [[ $key == true ]]; then
+  [[ -n ${OPENAI_API_KEY:+present} ]] || refuse "OpenAI key unavailable on this host"
+else
+  unset OPENAI_API_KEY
+fi
+if [[ $azure == true ]]; then
+  # A running container may still have the mount after the repo opted out.
+  [[ ! -L .cenci && -f .cenci/config.json && ! -L .cenci/config.json ]] ||
+    refuse "missing or linked repository configuration"
+  jq -se 'length == 1 and .[0].sandbox.azure == true' .cenci/config.json >/dev/null 2>&1 ||
+    refuse "no verified sandbox.azure request"
+fi
+
+# Read only the launcher's public posture. A failed inspect can still exit 0.
+# Keep raw diagnostics (including paths and malformed config entries) private.
+verdict="$(
+  cenci audit --agent "$1" --json 2>/dev/null |
+    jq -ser --arg root "$root" --arg agent "$1" --argjson key "$key" --argjson azure "$azure" '
+      if length != 1 then error("audit count") else .[0] end |
+      [.credentialSources[] | select(.type == "azure")] as $az |
+      [.mounts[] | select(.kind == "azure-creds")] as $mounts |
+      if (.basis != "running" and .basis != "planned") or .inspectWarning != null or
+         .agent != $agent or .scope != "repo" or .repoRoot != $root or
+         .workspace.hostPath != $root or .workspace.containerPath != "/workspace" or
+         .workspace.readOnly != false or
+         ([.credentialSources, .mounts, .boundaryWeakenings, .env, .forwardedEnv] | any(type != "array"))
+      then "cannot verify sandbox identity or posture"
+      # On a running container the workspace summary can fall back to the plan.
+      elif [.mounts[] | select(.kind == "workspace") | [.source, .destination, .readOnly]] !=
+           [[$root, "/workspace", false]] or any(.mounts[]; .kind == "unknown" or .kind == null)
+      then "unexpected or missing sandbox mount"
+      elif (.boundaryWeakenings | map([.option, .active])) !=
+           (if $agent == "claude" and $key then [["sandboxEnv.forward", true]] else [] end) or
+           any(.env[]; .secret != false) or
+           any(.forwardedEnv[]; .secret != false and (.secret != true or .name != "OPENAI_API_KEY"))
+      then "unexpected sandbox access"
+      elif ([.forwardedEnv[] | select(.name == "OPENAI_API_KEY")] | map(.secret)) !=
+           (if $key then [true] else [] end)
+      then "OpenAI forwarding differs from the requested access"
+      elif ($az | length) != 1 or $az[0].staged != $azure or
+           ($azure and (.image.type != "repo" or $az[0].probe != "present" or
+             ($mounts | length) == 0 or any($mounts[]; .readOnly != true))) or
+           (($azure | not) and ($mounts | length) != 0)
+      then "Azure staging differs from the requested access"
+      else "ready" end
+    ' 2>/dev/null
+)" || refuse "sandbox audit failed"
+[[ $verdict == ready ]] || refuse "$verdict"
+
+# A blank interactive client lets the operator verify the prompt first.
+exec cenci open "$shortcut"

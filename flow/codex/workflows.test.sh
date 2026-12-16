@@ -7,7 +7,7 @@ fail(){ echo "FAIL: $1" >&2; failures=$((failures+1)); }
 # The workflows whose Claude skill dispatches to a native Codex procedure. The dispatch
 # line must name `<workflow>/codex.md` exactly, so a companion renamed or copied from a
 # sibling cannot pass on the loose `Client dispatch.*Codex` shape alone.
-for workflow in configure refine implement review address-review refactor sync maintain ci-repair babysit-attention; do
+for workflow in configure refine implement review address-review refactor sync maintain ci-repair babysit-attention orchestrate; do
   skill="${ROOT}/skills/${workflow}/SKILL.md"
   procedure="${ROOT}/skills/${workflow}/codex.md"
   grep -q 'Client dispatch.*Codex' "$skill" || fail "$workflow dispatcher"
@@ -880,8 +880,8 @@ for wf in $handoff_workflows; do
     fi
   fi
 done
-# The five non-planning dispatchers stay gate-free.
-for wf in review sync close ci-repair babysit-attention; do
+# The non-planning dispatchers stay gate-free.
+for wf in review sync close ci-repair babysit-attention orchestrate; do
   forbid_in "#1584 ${wf}/SKILL.md carries no Plan-mode gate" "$(normalize "${ROOT}/skills/${wf}/SKILL.md")" '**Codex Plan-mode gate**'
 done
 # codex-runtime stays canonical and says the dispatcher gate runs both checks before it is read; the docs say the same.
@@ -1467,9 +1467,8 @@ test "$count" -ge 5 || fail "Codex agent templates"
 # --- Guard canary preflight contract (#1213) -----------------------------------
 # Codex skips pending or untrusted plugin hooks, so every MUTATING Codex surface
 # runs codex/guard-canary.sh after project-core's configured-repo check and
-# before its first mutation. Later mutating companions extend this list (#1411 added the
-# supervisor-started ci-repair and babysit-attention sessions, refine, configure, maintain and sync).
-MUTATING_CODEX=(implement address-review refactor ci-repair babysit-attention refine configure maintain sync)
+# before its first mutation. Extend this list when adding a mutating companion.
+MUTATING_CODEX=(implement address-review refactor ci-repair babysit-attention refine configure maintain sync orchestrate)
 CANARY_REF='codex/guard-canary.sh'
 REPO_ROOT="$(cd "${ROOT}/.." && pwd)"
 
@@ -1593,6 +1592,10 @@ sync_md="${ROOT}/skills/sync/codex.md"
 assert_before "$sync_md" "sync canary after project-core" 'Read `project-core`' "$CANARY_REF"
 assert_before "$sync_md" "sync canary before the inventory checkpoint" "$CANARY_REF" 'Checkpoint the worktree inventory'
 assert_before "$sync_md" "sync canary before the fetch" "$CANARY_REF" 'fetch in the root agent'
+orchestrate_md="${ROOT}/skills/orchestrate/codex.md"
+order_in "orchestrate guards the shared procedure and its sandbox launch" "$(normalize "$orchestrate_md")" \
+  'codex/require-runtime.sh' 'Read `project-core`' "$CANARY_REF" 'CANARY_STATUS=active' \
+  '`references/coordinate.md`' 'scripts/open.sh'
 for wf in refine configure maintain; do
   require_in "${wf} persist turn runs the same canary" "$(normalize "${ROOT}/skills/${wf}/codex.md")" 'The persist turn runs the same guard canary before it writes either'
   require_in "${wf} canary runs in apply, after verify" "$(normalize "${ROOT}/skills/${wf}/codex.md")" 'In `apply`, after `verify`, first run the guard canary preflight'
@@ -1636,7 +1639,7 @@ grep -qF -- "babysit check runs once, when arming" "$runtime" || fail "codex-run
 forbid_in "codex-runtime canary coverage" "$runtime_all" 'not yet covered'
 require_in "codex-runtime babysit arm check" "$runtime_all" 'babysit check runs once, when arming; the supervisor-started sessions run their own canary'
 # #1411: every mutating surface, guard receipts, the four session verdict tokens and the printed COMMAND line.
-for wf in implement address-review refactor ci-repair babysit-attention refine configure maintain sync; do
+for wf in "${MUTATING_CODEX[@]}"; do
   require_in "codex-runtime canary coverage names ${wf}" "$runtime_all" "\`${wf}\`"
 done
 for phrase in 'guard receipt' 'COMMAND' 'denied|not-denied|blocked|not-attempted' '`blocked`' '`not-attempted`' '`not-denied`'; do
@@ -1666,7 +1669,7 @@ require_in "babysit/SKILL.md canary coverage" "$babysit_all" 'which run their ow
 for phrase in 'blocked' 'not-attempted' 'COMMAND'; do
   require_in "babysit/SKILL.md canary paragraph" "$babysit_canary" "$phrase"
 done
-for wf in implement address-review refactor ci-repair babysit-attention refine configure maintain sync; do
+for wf in "${MUTATING_CODEX[@]}"; do
   require_in "docs/codex.md canary coverage names ${wf}" "$(section "$codex_doc" '## Guard canary preflight')" "\`${wf}\`"
   require_in "adapter-contract canary coverage names ${wf}" "$adapter_all" "\`${wf}\`"
   require_in "getting-started canary coverage names ${wf}" "$(normalize "${REPO_ROOT}/docs/getting-started.md")" "${wf}"

@@ -1,0 +1,35 @@
+# Coordinate a cenci run with Astra
+
+Use `$cenci:orchestrate issue 42 through merge and pull` in a host Astra session.
+Codex selects its conversation model outside the skill. Never claim a model
+switch or substitute the read-only specialist for the operator. In Plan mode
+stay read-only and return the proposed coordination steps. Run in Default mode.
+
+Start with `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"` and stop on failure.
+Read `project-core`, resolve the project, then read `shell-rules` and
+`subagent-safety`. For each mutating invocation, before launching, sending
+input or making any other change, follow the `codex-runtime` Guard canary preflight
+with `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`. On failure or
+on any refusal stop, report the helper's text verbatim and any `LEFTOVER:` path.
+Proceed only on `CANARY_STATUS=active`. Each mutating Codex workflow in a
+different session or turn runs its own preflight.
+
+Follow `references/coordinate.md` beside this file. Keep user input in the
+root conversation through the client's available user-input mechanism.
+For **Open a worker**, use the shared terminal instructions with the installed
+`scripts/open.sh` and the approved access choice. Make sure the user can
+reach the session for approval. For example, in a shared PTY run
+
+```bash
+bash "${PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" codex standard
+```
+
+At the verified Codex prompt enter `/plan $cenci:refine 42`,
+`/plan $cenci:implement 42` or
+`/plan $cenci:address-review 73` for the selected stage. Follow the
+`codex-runtime` **Approved-plan handoff**. Return the plan to the human for
+review and the same-session Default-mode `persist` turn. Only a human issues
+the fresh `apply` for that verified checkpoint. Give the exact next invocation
+and session at each handoff. Never synthesize a user turn, edit authorization
+or reuse the host canary in the sandbox. Observe an existing authorized dispatch
+in place. Coordination creates no checkpoint, goal or dispatch loop of its own.
