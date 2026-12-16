@@ -5626,6 +5626,249 @@ func TestStatusRepo_CorruptStateIsPathFree(t *testing.T) {
 	}
 }
 
+// -- #1835: forwarded stop/status repository ownership -----------------------
+
+// stateTreeSnapshot reads every regular file under dir (state file, lock and the
+// supervision record) into path -> bytes, so a test can prove a refused request
+// left all of them byte-identical and created nothing.
+func stateTreeSnapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			out[path] = string(readFileBytes(t, path))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// foreignRepoFixture is a state directory holding PR 42 of "o/r" whose recorded
+// Repo is recordedRepo, supervised by a real owned process, with a lock naming it
+// and a supervision record, so a request that wrongly proceeded would signal the
+// process and rewrite the state, the lock and the record.
+func foreignRepoFixture(t *testing.T, recordedRepo string) (dir string, owner *fixtureProc) {
+	t.Helper()
+	dir = t.TempDir()
+	owner = startOwnedFixture(t, false)
+	path := statePath(dir, "o/r", "42")
+	writeStateFile(t, path, State{PR: "42", Repo: recordedRepo, PID: owner.pid, Status: "running"})
+	writeLock(t, path+".lock", owner.pid)
+	if _, _, err := openSupervision(dir).request("o/r", "42", "process:1:1", selfProc()); err != nil {
+		t.Fatalf("seed supervision record: %v", err)
+	}
+	return dir, owner
+}
+
+// foreignRepoCases are the recorded Repo values that are not the verified
+// repository "o/r": another repository, and a state that records none.
+var foreignRepoCases = []struct{ name, recorded string }{
+	{"another repository", "o/other"},
+	{"no recorded repository", ""},
+}
+
+// requireRepoNotOwned pins the refusal's class and that its text is path-free and
+// names neither the other repository nor the directory.
+func requireRepoNotOwned(t *testing.T, err error, dir, recorded string) {
+	t.Helper()
+	if !errors.Is(err, ErrRepoNotOwned) {
+		t.Fatalf("err = %v, want errors.Is(err, ErrRepoNotOwned)", err)
+	}
+	for _, other := range []error{ErrNoSupervisor, ErrStopFailed, ErrStateUnreadable, ErrSupervisorUnverified} {
+		if errors.Is(err, other) {
+			t.Errorf("a repository refusal must not also classify as %v", other)
+		}
+	}
+	if strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), ".json") {
+		t.Errorf("err text %q names the state path", err.Error())
+	}
+	if recorded != "" && strings.Contains(err.Error(), recorded) {
+		t.Errorf("err text %q leaks the recorded repository", err.Error())
+	}
+}
+
+// TestStopForwarded_RefusesAStateRecordedForAnotherRepo covers P11 for stop: the
+// owner check runs after the state read and before any signal, lock removal,
+// state write or supervision update.
+func TestStopForwarded_RefusesAStateRecordedForAnotherRepo(t *testing.T) {
+	for _, tc := range foreignRepoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, owner := foreignRepoFixture(t, tc.recorded)
+			before := stateTreeSnapshot(t, dir)
+
+			err := StopForwarded("o/r", "42", dir)
+
+			requireRepoNotOwned(t, err, dir, tc.recorded)
+			requireStillRunning(t, owner)
+			if after := stateTreeSnapshot(t, dir); !maps.Equal(before, after) {
+				t.Errorf("state directory changed by a refused stop:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
+// TestStopForwarded_StopsAStateRecordedForTheVerifiedRepo pins the success side:
+// the same fixture with a matching Repo, compared case-insensitively, is stopped.
+func TestStopForwarded_StopsAStateRecordedForTheVerifiedRepo(t *testing.T) {
+	for _, recorded := range []string{"o/r", "O/R"} {
+		t.Run(recorded, func(t *testing.T) {
+			dir, owner := foreignRepoFixture(t, recorded)
+
+			if err := StopForwarded("o/r", "42", dir); err != nil {
+				t.Fatalf("StopForwarded: %v", err)
+			}
+
+			select {
+			case <-owner.done:
+			case <-time.After(5 * time.Second):
+				t.Error("the supervisor was not signalled")
+			}
+			got := mustReadState(t, statePath(dir, "o/r", "42"))
+			if got.Status != "stopped" || got.PID != 0 {
+				t.Errorf("state = status %q pid %d, want stopped with no pid", got.Status, got.PID)
+			}
+		})
+	}
+}
+
+// TestStatusForwarded_RefusesAStateRecordedForAnotherRepo covers P11 for status:
+// no status object comes back for a state the verified repository does not own.
+func TestStatusForwarded_RefusesAStateRecordedForAnotherRepo(t *testing.T) {
+	for _, tc := range foreignRepoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, owner := foreignRepoFixture(t, tc.recorded)
+			before := stateTreeSnapshot(t, dir)
+
+			got, err := StatusForwarded("o/r", "42", dir)
+
+			requireRepoNotOwned(t, err, dir, tc.recorded)
+			if !reflect.DeepEqual(got, ipc.BabysitStatus{}) {
+				t.Errorf("status = %+v, want no status object", got)
+			}
+			requireStillRunning(t, owner)
+			if after := stateTreeSnapshot(t, dir); !maps.Equal(before, after) {
+				t.Errorf("state directory changed by a refused status:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
+func TestStatusForwarded_ReportsAStateRecordedForTheVerifiedRepo(t *testing.T) {
+	for _, recorded := range []string{"o/r", "O/R"} {
+		t.Run(recorded, func(t *testing.T) {
+			dir, _ := foreignRepoFixture(t, recorded)
+
+			got, err := StatusForwarded("o/r", "42", dir)
+			if err != nil {
+				t.Fatalf("StatusForwarded: %v", err)
+			}
+			if got.PR != 42 || got.Repo != "o/r" || got.Status != "running" || !got.SupervisorLive {
+				t.Errorf("status = %+v, want PR 42 of o/r, running and live", got)
+			}
+		})
+	}
+}
+
+// TestForwardedRepoCheck_KeepsTheOtherFailureClasses pins that the owner check
+// sits after the state read: a missing or corrupt state keeps its own class.
+func TestForwardedRepoCheck_KeepsTheOtherFailureClasses(t *testing.T) {
+	t.Run("missing state is ErrNoSupervisor", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := StopForwarded("o/r", "42", dir); !errors.Is(err, ErrNoSupervisor) {
+			t.Errorf("StopForwarded err = %v, want errors.Is(err, ErrNoSupervisor)", err)
+		}
+		if _, err := StatusForwarded("o/r", "42", dir); !errors.Is(err, ErrNoSupervisor) {
+			t.Errorf("StatusForwarded err = %v, want errors.Is(err, ErrNoSupervisor)", err)
+		}
+	})
+	t.Run("corrupt state is ErrStateUnreadable and kept", func(t *testing.T) {
+		dir := t.TempDir()
+		path := statePath(dir, "o/r", "42")
+		if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := StopForwarded("o/r", "42", dir); !errors.Is(err, ErrStateUnreadable) {
+			t.Errorf("StopForwarded err = %v, want errors.Is(err, ErrStateUnreadable)", err)
+		}
+		if _, err := StatusForwarded("o/r", "42", dir); !errors.Is(err, ErrStateUnreadable) {
+			t.Errorf("StatusForwarded err = %v, want errors.Is(err, ErrStateUnreadable)", err)
+		}
+		if got := string(readFileBytes(t, path)); got != "{not json" {
+			t.Errorf("corrupt state changed to %q", got)
+		}
+	})
+}
+
+// TestHostStopAndStatus_DoNotApplyTheForwardedRepoCheck covers P12: with
+// CENCI_SANDBOX unset the host CLI (Stop, StatusWith) and the daemon-facing
+// StopRepo/StatusRepo keep acting on a state whose recorded Repo differs.
+func TestHostStopAndStatus_DoNotApplyTheForwardedRepoCheck(t *testing.T) {
+	t.Run("host Stop stops it", func(t *testing.T) {
+		dir, path := hostStopFixture(t, "o/r", "42")
+		writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+
+		done := captureStdout(t)
+		err := Stop("42", dir)
+		out := done()
+
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if out != "Stopped babysitting PR #42.\n" {
+			t.Errorf("stdout = %q", out)
+		}
+		if got := mustReadState(t, path); got.Status != "stopped" {
+			t.Errorf("state Status = %q, want stopped", got.Status)
+		}
+	})
+
+	t.Run("host StatusWith reports it", func(t *testing.T) {
+		dir, path := hostStopFixture(t, "o/r", "42")
+		writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+
+		done := captureStdout(t)
+		err := StatusWith("42", dir, true)
+		out := done()
+
+		if err != nil {
+			t.Fatalf("StatusWith: %v", err)
+		}
+		if !strings.Contains(out, `"status":"running"`) {
+			t.Errorf("stdout = %q, want a status object reporting running", out)
+		}
+	})
+
+	t.Run("StopRepo stops it", func(t *testing.T) {
+		dir := t.TempDir()
+		path := statePath(dir, "o/r", "42")
+		writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+		if err := StopRepo("o/r", "42", dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+		if got := mustReadState(t, path); got.Status != "stopped" {
+			t.Errorf("state Status = %q, want stopped", got.Status)
+		}
+	})
+
+	t.Run("StatusRepo reports it", func(t *testing.T) {
+		dir := t.TempDir()
+		writeStateFile(t, statePath(dir, "o/r", "42"), State{PR: "42", Repo: "o/other", Status: "running"})
+		got, err := StatusRepo("o/r", "42", dir)
+		if err != nil {
+			t.Fatalf("StatusRepo: %v", err)
+		}
+		if got.Status != "running" {
+			t.Errorf("status = %+v, want running", got)
+		}
+	})
+}
+
 // -- #1390 P9: attention launch reasons are plain labels ---------------------
 
 func launchArg(calls [][]string, workflow string) (string, bool) {

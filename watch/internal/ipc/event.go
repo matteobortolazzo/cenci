@@ -178,9 +178,20 @@ const (
 // Repo (#1390). PR and Repo cross the container->host trust boundary and are
 // validated daemon-side before any host state is read or any process is
 // signalled.
+//
+// TmuxPane, TmuxSocket and LaunchID are the launch identity the request is bound
+// to (#1835), with ArmRequest's exact JSON tags and meaning: the sandbox launch's
+// own CENCI_LAUNCH_ID, the pane it runs in and the tmux server socket that pane
+// lives on. TmuxPane is always sent (an empty pane is "" on the wire, which the
+// daemon reads as a paneless launch); TmuxSocket and LaunchID are omitted when
+// empty. They are bearer values inside the launch: the daemon never echoes the
+// launch ID in a reply or a log line.
 type BabysitStopRequest struct {
-	PR   string `json:"pr"`
-	Repo string `json:"repo"`
+	PR         string `json:"pr"`
+	Repo       string `json:"repo"`
+	TmuxPane   string `json:"tmux_pane"`
+	TmuxSocket string `json:"tmux_socket,omitempty"`
+	LaunchID   string `json:"launch_id,omitempty"`
 }
 
 // BabysitStopResponse is the daemon's single ack-or-nack reply to a
@@ -193,10 +204,14 @@ type BabysitStopResponse struct {
 }
 
 // BabysitStatusRequest asks the host daemon for the supervisor state of PR in
-// Repo (#1390); the same trust-boundary rules as BabysitStopRequest apply.
+// Repo (#1390); the same trust-boundary rules and the same launch identity
+// fields (#1835) as BabysitStopRequest apply.
 type BabysitStatusRequest struct {
-	PR   string `json:"pr"`
-	Repo string `json:"repo"`
+	PR         string `json:"pr"`
+	Repo       string `json:"repo"`
+	TmuxPane   string `json:"tmux_pane"`
+	TmuxSocket string `json:"tmux_socket,omitempty"`
+	LaunchID   string `json:"launch_id,omitempty"`
 }
 
 // BabysitStatus is the machine-readable supervisor summary `cenci babysit
