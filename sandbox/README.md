@@ -898,7 +898,7 @@ Limits are fixed when a container is created and running containers are never re
 | `~/.codex/auth.json` (Codex only) | `/tmp/host-codex-creds/` (staging) | Codex OAuth tokens (copied to home on start) |
 | `~/.local/share/opencode/auth.json` (OpenCode only) | `/tmp/host-opencode-creds/` (staging) | OpenCode OAuth tokens (copied to home on start) |
 | `~/.config/gh/hosts.yml` | `/tmp/host-gh-config/` (staging) | GitHub CLI tokens (copied to home on start, only when the file carries an `oauth_token` — see [GitHub CLI auth](#github-cli-auth)) |
-| `~/.azure/{azureProfile,msal_token_cache,service_principal_entries}.json` (`sandbox.azure` repos only) | `/tmp/host-azure-creds/` (staging) | Azure CLI login (copied to home on start — see [Azure CLI](#azure-cli)) |
+| `~/.azure/{azureProfile,msal_token_cache,service_principal_entries}.json` (granted repos only) | `/tmp/host-azure-creds/` (staging) | Azure CLI login (copied to home on start — see [Azure CLI](#azure-cli)) |
 
 ### MCP servers
 
@@ -926,31 +926,113 @@ selects `fragments/azure.dockerfile`. Without it an agent has no way to check a
 command's real syntax — `az <group> <cmd> --help` is what turns a guessed command into
 a verified one.
 
-`sandbox.azure` is unrelated to the incident worker's identity. The worker
+`sandbox.azure` is a **tool request only**: it installs `az` and never stages a login by
+itself. Staging the host's Azure login needs a host grant and an image that provides the
+CLI (see below).
+
+Azure staging is unrelated to the incident worker's identity tracked in #1210. The worker
 (`cenci incident run`) authenticates only from the `auth` section of its own config,
-on the worker host, and incident agent containers get no Azure credentials. The
+on the worker host, and incident agent containers get no Azure credentials. See
+[watch/docs/incident-worker.md](../watch/docs/incident-worker.md). The
 staging below is for an interactive agent session's own `az` use.
 
 Two things to know:
 
 - **There is no monolith fallback.** Unlike dind, the shared `cenci-sandbox:latest`
   image carries no `az`, so `sandbox.azure` only takes effect together with a per-repo
-  `.cenci/Dockerfile` (question 9). Setting it alone changes the mount plan but leaves
-  the image without a CLI to use it.
-- **Login is staged, not shared.** For `sandbox.azure` repos only, the launcher
-  bind-mounts the host's `~/.azure/azureProfile.json`, `msal_token_cache.json` and
-  `service_principal_entries.json` read-only under `/tmp/host-azure-creds`, and
-  `entrypoint.sh` seeds them into `/home/dev/.azure` (mode 600, directory 700). Nothing
-  else from `~/.azure` — telemetry, command caches, logs — crosses the boundary, and no
-  credential is ever baked into an image layer.
+  `.cenci/Dockerfile` (question 9). Setting it alone leaves the image without a CLI to
+  use it, and the shared image is never granted a login.
+- **Login is staged, not shared.** The launcher stages the host's
+  `~/.azure/azureProfile.json`, `msal_token_cache.json` and
+  `service_principal_entries.json` only when all three hold: the repository sets
+  `sandbox.azure`, the host config grants it, and the selected image is `supported`. It
+  bind-mounts them read-only under `/tmp/host-azure-creds`, and `entrypoint.sh` seeds
+  them into `/home/dev/.azure` (mode 600, directory 700). Nothing else from `~/.azure`
+  — telemetry, command caches, logs — crosses the boundary, and no credential is ever
+  baked into an image layer.
 
 The set is seeded **atomically and only once**: if the volume already holds any Azure
 credential, none are copied. MSAL refresh tokens rotate, so a container that has
 refreshed its own tokens must never be overwritten by the diverged host copy — and a
 per-file copy could pair the host's profile with the container's token cache, producing
-a login that fails in a confusing way. `cenci open --reseed-creds` forces a re-copy for
-recovery. With no host login, `az login` inside the container works normally and
-persists in the home volume.
+a login that fails in a confusing way. With no host login, `az login` inside the
+container works normally and persists in the home volume.
+
+#### Grant the host login
+
+The grant is a host config key, not a CLI verb, and a repository's own config can never
+grant itself. Add the repository root (a canonical absolute path) to the host config's
+`sandboxAzure.repositories`:
+
+```json
+{ "sandboxAzure": { "repositories": ["/home/me/src/widgets"] } }
+```
+
+`sandboxAzure.deniedRepositories` takes the same list and **wins over a grant**: a
+denied repository stages nothing and `cenci open` prints no note for it, so a repository
+that only wants the `az` tool can silence the not-staged line. A relative or
+non-canonical entry, a non-array value or an unknown `sandboxAzure` key is a hard error
+for `cenci open` and `cenci audit`.
+
+The image must also be `supported`. The per-repo image is stamped with the
+`cenci.tool.azure-cli` label (`present`, `absent` or `unverified`). It is `supported` only
+when the label is `present` and the image was built against the current sandbox base; the
+shared image, an `absent` label, an `unverified` or unreadable one and a stale base each
+give their own reason (`capability-unsupported`, `capability-unverifiable`,
+`capability-stale`). After upgrading, run `cenci sandbox build` once so the image carries
+the label. When nothing is staged
+and `sandbox.azure` is set, `cenci open` prints one line with the reason and remedy
+before attach, and `cenci audit --json` reports the same decision as `azureCredentials`
+(see the watch README's
+[audit section](../watch/README.md#effective-security-posture-cenci-audit)).
+
+#### Withdraw the grant
+
+Removing a repository from `sandboxAzure.repositories`, or adding it to
+`sandboxAzure.deniedRepositories`, stops the next staging. Three things follow:
+
+- **A running container is not reused.** The container carries a
+  `cenci-sand.azure-staging=staged|none` label from create time, and `cenci open`
+  refuses to reuse one whose label differs from the current decision, naming
+  `cenci sandbox stop <container>`.
+- **Copies already in the home volume are kept.** Cenci deletes nothing on withdrawal.
+  The entrypoint records `~/.azure/.cenci-host-seeded` (mode 600) after it seeds the host
+  login. While that marker exists and the launch does not stage Azure credentials,
+  `cenci open` prints one warning before attach (one extra short-lived container run per
+  such launch, including repositories that never requested Azure):
+
+  ```
+  Warning: host Azure copies seeded under an earlier grant were kept in the home volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`.
+  ```
+
+  If the marker cannot be read, a different warning says so and the launch still attaches.
+  A launch that stages the login never prints it.
+- **Recovery.** Either run `az logout` inside the sandbox and then remove
+  `~/.azure/.cenci-host-seeded` by hand, or remove the home volume with
+  `cenci sandbox prune --volumes`. The entrypoint also drops the marker itself once none
+  of the three auth files remain. (That `az logout` empties or removes the auth files is
+  azure-cli behaviour, not verified in this repository.)
+
+The marker is writable from inside the container, so treat the warning as informational:
+code in the sandbox could delete it, though it could equally delete the credentials.
+
+`cenci open --reseed-creds` forces a re-copy for recovery. It only acts while the
+repository is granted and the image is `supported`: the whole set is replaced, the marker
+is rewritten, and any Azure auth file in the container that the host did not stage (for
+example a container-only `service_principal_entries.json`) is removed, so the volume
+holds exactly the host's set. This happens only after every copy succeeded, and never on
+withdrawal or an ordinary launch.
+
+#### Migrate from `sandbox.azure` alone
+
+Before the grant existed, `sandbox.azure: true` also staged the host login. After
+upgrading, such a repository keeps the `az` tool but loses credential staging, and
+`cenci open` prints a one-line remedy. To restore it: add the repository root to
+`sandboxAzure.repositories` in the host config, run `cenci sandbox build`, then relaunch
+(`cenci sandbox stop <container>` first if the container is running). Copies already
+seeded into home volumes are kept. Volumes seeded before this release carry no marker,
+so withdrawing after upgrading gives no kept-copies warning for them; remove those copies
+with `az logout` inside the sandbox or `cenci sandbox prune --volumes`.
 
 ### Nested Docker (sysbox)
 

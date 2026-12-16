@@ -21,6 +21,17 @@ import (
 // without the other silently stops Azure auth from reaching the sandbox.
 const azureCredsStageDir = "/tmp/host-azure-creds"
 
+// azureSeededMarkerPath is the marker seed_azure_creds (sandbox/lib/seed-auth.sh,
+// AZURE_SEEDED_MARKER_NAME, with the content AZURE_SEEDED_MARKER_TOKEN) writes
+// into the home volume after it seeded the host's Azure copies. warnAzureKeptCopies probes its presence on every launch
+// whose decision is not staged, so a withdrawn grant that kept those copies is
+// not silent. Like azureCredsStageDir the path is a contract with seed-auth.sh:
+// changing one side without the other silently stops the warning. The marker is
+// container-controlled (the `dev` user can replace it with a symlink to a device
+// or a FIFO), so it is only ever probed with a bounded `test -f` and its content
+// is never read or printed.
+const azureSeededMarkerPath = "/home/dev/.azure/.cenci-host-seeded"
+
 // azureCredFiles are the files under the host's ~/.azure that carry auth
 // state, and the ONLY ones ever staged into a container. Kept byte-identical
 // to AZURE_CRED_FILES in sandbox/lib/seed-auth.sh, which consumes them on the

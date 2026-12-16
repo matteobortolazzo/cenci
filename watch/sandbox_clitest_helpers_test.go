@@ -279,6 +279,20 @@ func joinArgv(argv []string) string {
 //	                        readHomeVolumeFile's read-failed classification;
 //	                        any other non-zero exit (e.g. 1) scripts the
 //	                        legitimately-absent classification instead.
+//	FAKE_AZURE_SEEDED_MARKER — whether the short-lived `run --entrypoint
+//	                        /usr/bin/test ... -f ...cenci-host-seeded`
+//	                        home-volume probe finds the marker (#1804's
+//	                        kept-Azure-copies marker, probed by
+//	                        warnAzureKeptCopies, which never reads its content,
+//	                        so the fake never prints any): a non-empty value is
+//	                        a present marker (exit 0); unset/empty is an absent
+//	                        one (exit 1), so launches that never set it print no
+//	                        warning. FAKE_AZURE_SEEDED_MARKER_EXIT, when set to
+//	                        a non-zero code, wins over that answer and is the
+//	                        probe's exit code: 1 is absent, anything else (125,
+//	                        126, 127, 137, ...) is a failed probe (#1163). Must
+//	                        stay parallel with faketest_test.go's case in the
+//	                        launcher package.
 //	FAKE_EVENTS_MARKER   — content returned by the short-lived
 //	                        `run --entrypoint /bin/cat ... .cenci-events-
 //	                        undelivered` home-volume read (#1122's
@@ -539,6 +553,11 @@ run) case "$*" in
     *'.cenci-events-undelivered'*) fv EVENTS_MARKER ""; exit "$(fe EVENTS_MARKER)" ;;
     *'marketplace.json'*) fv PLUGIN_MANIFEST ""; exit "$(fe PLUGIN_MANIFEST)" ;;
     esac
+    ;;
+  *'/usr/bin/test'*'.cenci-host-seeded'*)
+    ex="$(fe AZURE_SEEDED_MARKER)"; [ "$ex" = 0 ] || exit "$ex"
+    [ -n "$(fv AZURE_SEEDED_MARKER "")" ] || exit 1
+    exit 0
     ;;
   *'agent-cli.sh unpin'*) exit "$(fe AGENT_UNPIN)" ;;
   *'agent-cli.sh update'*) rs="$(fv RUN_STDERR "")"; [ -z "$rs" ] || printf '%s\n' "$rs" >&2; exit "$(fe RUN)" ;;
