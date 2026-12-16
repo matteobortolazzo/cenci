@@ -397,6 +397,10 @@ func TestOpenPRInventory_MalformedPage(t *testing.T) {
 // before the full sleep duration elapses. errors.Is(err, errGhTimeout) at
 // the execGhBounded boundary itself is pinned directly in gh_test.go (#412).
 func TestOpenPRInventory_Timeout_SleepingShimClassifiesTimeout(t *testing.T) {
+	// The page's own deadline is shortened (the shared probe deadline stays at
+	// its 120s default, so the per-page bound is what fires); the production
+	// 60s is pinned by TestGhProductionBoundsUnchanged.
+	setGhCallBounds(t, shortGhTimeout, shortGhWaitDelay)
 	installOpenPRScriptedGH(t, []openPRScriptedPage{{sleep: 120 * time.Second}})
 
 	start := time.Now()
@@ -406,8 +410,11 @@ func TestOpenPRInventory_Timeout_SleepingShimClassifiesTimeout(t *testing.T) {
 	if probe != OpenPRProbeTimeout {
 		t.Fatalf("probe = %q, want OpenPRProbeTimeout", probe)
 	}
-	if elapsed >= 100*time.Second {
-		t.Fatalf("openPRInventory took %v, want it bounded well within ghTimeout, not the full 120s sleep", elapsed)
+	if elapsed < ghCallTimeout {
+		t.Fatalf("openPRInventory returned after %v, before the page's %v deadline: the shim was not what it waited for", elapsed, ghCallTimeout)
+	}
+	if elapsed >= 10*time.Second {
+		t.Fatalf("openPRInventory took %v, want it bounded by the page's %v deadline (+ %v WaitDelay), not the full 120s sleep", elapsed, ghCallTimeout, ghCallWaitDelay)
 	}
 }
 
@@ -439,11 +446,15 @@ func TestOpenPRInventory_Timeout_SleepingShimClassifiesTimeout(t *testing.T) {
 // the test itself to run for tens of seconds or minutes.
 func TestOpenPRInventory_SharedDeadline_ExceededAcrossPages(t *testing.T) {
 	orig := maxOpenPRProbeDuration
-	maxOpenPRProbeDuration = 3 * time.Second
+	maxOpenPRProbeDuration = 2 * time.Second
 	t.Cleanup(func() { maxOpenPRProbeDuration = orig })
+	// Only the WaitDelay is shortened: the per-page deadline stays at the 60s
+	// production default, far above the shared budget, so it is the shared
+	// deadline that must cut page 2 short.
+	setGhCallBounds(t, ghTimeout, shortGhWaitDelay)
 
 	pages := []openPRScriptedPage{
-		{stdout: openPRPageJSON(2, true, "c2", fillerPRs(0, 1)), sleep: 1 * time.Second},
+		{stdout: openPRPageJSON(2, true, "c2", fillerPRs(0, 1)), sleep: 300 * time.Millisecond},
 		{sleep: 120 * time.Second},
 	}
 	installOpenPRScriptedGH(t, pages)
@@ -455,8 +466,11 @@ func TestOpenPRInventory_SharedDeadline_ExceededAcrossPages(t *testing.T) {
 	if probe != OpenPRProbeTimeout {
 		t.Fatalf("probe = %q, want OpenPRProbeTimeout (the shared probe deadline elapsing mid-page-2 must classify the same as an individual page timeout)", probe)
 	}
-	if elapsed >= 20*time.Second {
-		t.Fatalf("openPRInventory took %v, want the shared 3s probe deadline (plus ghWaitDelay headroom) to cut page 2 short well before either its own 120s scripted sleep or ghTimeout's 60s per-call bound", elapsed)
+	if elapsed < maxOpenPRProbeDuration {
+		t.Fatalf("openPRInventory returned after %v, before the shared %v deadline: page 2 was not what it waited for", elapsed, maxOpenPRProbeDuration)
+	}
+	if elapsed >= 10*time.Second {
+		t.Fatalf("openPRInventory took %v, want the shared %v probe deadline (plus WaitDelay headroom) to cut page 2 short well before either its own 120s scripted sleep or the %v per-call bound", elapsed, maxOpenPRProbeDuration, ghCallTimeout)
 	}
 }
 
