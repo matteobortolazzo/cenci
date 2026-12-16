@@ -31,8 +31,10 @@ class Approval(unittest.TestCase):
         claude = prose("orchestrate/SKILL.md")
         self.assertIn("plan-check <id> --require-authorized", claude)
         self.assertIn("plan.authorizedSha256", claude)
+        self.assertIn("`/cenci:refine 42 Apply orchestrate L stories.`", claude)
         self.assertCountEqual(re.findall(r"`/cenci:implement 42([^`]*)`", claude),
-                              [" --orchestrated=new", " --orchestrated=<sha256>"])
+                              [" --orchestrated=new Apply orchestrate L stories.",
+                               " --orchestrated=<sha256> Apply orchestrate L stories."])
         self.assertIn("Only the human", claude)
         self.assertIn("cenci dispatch approve <id>", claude)
 

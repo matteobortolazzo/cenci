@@ -31,20 +31,23 @@ bash "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" claude standard
 
 Give the worker the **L stories** rule with every refinement and planning
 request, including lean runs that can continue without a prompt.
-In the verified Claude input, issue `/cenci:refine 42` or
+In the verified Claude input, issue `/cenci:refine 42 Apply orchestrate L stories.` or
 `/cenci:address-review 73` as appropriate. Finish refinement before starting
-a separate planning session. Give constraints after the control tokens.
+a separate planning session. Give constraints after the sizing sentence.
 
 **Claude implementation.** A plain attended launch can grant human approval.
 Verify that the worker's installed `implement` supports coordinated launches
 before sending anything. Recheck ownership and `cenci pipeline plan-check <id>`
 before every handoff, including recovery.
 
-* For `none` with no existing work, send `/cenci:implement 42 --orchestrated=new`.
-  Let an authorized lean or trivial run continue in place.
+* For `none` with no existing work, send
+  `/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.`.
+  Let an authorized lean run continue in place. Keep the sizing check even
+  for tickets that appear trivial.
 * For `resume` or `stale`, require `cenci pipeline plan-check <id> --require-authorized`
   to succeed for the same file. Use its full 64-character lowercase hex
-  `plan.authorizedSha256` in `/cenci:implement 42 --orchestrated=<sha256>`
+  `plan.authorizedSha256` in
+  `/cenci:implement 42 --orchestrated=<sha256> Apply orchestrate L stories.`
   in a fresh session. Leave the stale-plan premise check in force.
 * On a hold, missing authorization or changed plan, stop and present the
   current plan for review. Only the human may run `cenci dispatch approve <id>`
