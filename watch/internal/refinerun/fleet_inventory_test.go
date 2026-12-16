@@ -14,7 +14,7 @@ import (
 
 func TestInventoryEmptyStoreCreatesNothing(t *testing.T) {
 	s, dir := newTestStore(t, Seams{})
-	if row, err := s.Inspect(t.Context(), testKey()); err != nil || row.State != Fresh || row.Record != (Record{}) {
+	if row, err := s.InspectKey(t.Context(), testKey()); err != nil || row.State != Fresh || row.Record != (Record{}) {
 		t.Fatalf("inspect absent store: %v, %v", row.State, err)
 	}
 	if rows, err := s.Inventory(t.Context()); err != nil || len(rows) != 0 {
@@ -87,7 +87,7 @@ func TestInventoryDistinguishesUnreachablePendingAndProvenExit(t *testing.T) {
 	}
 }
 
-func TestKnownClaimFindsUnreadableLaunchButNotProvenExit(t *testing.T) {
+func TestTicketClaimFindsUnreadableLaunchButNotProvenExit(t *testing.T) {
 	s, dir := herdrRun(t, healthyWorld(), world{}, containerPlacement)
 	key := testKey()
 	broken := key
@@ -104,17 +104,20 @@ func TestKnownClaimFindsUnreadableLaunchButNotProvenExit(t *testing.T) {
 		t.Fatalf("expected broken inventory: %v", err)
 	}
 	s.seams = world{core: herdr.Unreachable}.seams().withDefaults()
-	if !s.KnownClaim(t.Context(), key.Repo, key.Issue) || s.KnownClaim(t.Context(), key.Repo, key.Issue+1) {
-		t.Fatal("only the requested ticket with a retained run should conflict")
+	if workflow, err := s.TicketClaim(t.Context(), key.Repo, key.Issue); err != nil || workflow != key.Workflow {
+		t.Fatalf("lost the requested ticket with a retained run: %q, %v", workflow, err)
+	}
+	if workflow, err := s.TicketClaim(t.Context(), key.Repo, key.Issue+1); err != nil || workflow != "" {
+		t.Fatalf("unrelated ticket: %q, %v", workflow, err)
 	}
 	s.seams = world{core: herdr.Absent}.seams().withDefaults()
-	if s.KnownClaim(t.Context(), key.Repo, key.Issue) {
-		t.Fatal("counted an exited launch or a corrupt file as a known claim")
+	if workflow, err := s.TicketClaim(t.Context(), key.Repo, key.Issue); !errors.Is(err, ErrCorrupt) || workflow != "" {
+		t.Fatalf("expected the corrupt key after a proven exit: %q, %v", workflow, err)
 	}
 	before.assertSame(t, dir)
 }
 
-func TestKnownClaimRetainsChangingRunWithCorruptNeighbor(t *testing.T) {
+func TestTicketClaimRetainsChangingRunWithCorruptNeighbor(t *testing.T) {
 	s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
 	writeRecordFile(t, dir, exitedRunKey, []byte("{"))
 	key := testKey()
@@ -125,8 +128,8 @@ func TestKnownClaimRetainsChangingRunWithCorruptNeighbor(t *testing.T) {
 		changed = true
 		return probe(ctx, address)
 	}
-	if !s.KnownClaim(t.Context(), key.Repo, key.Issue) || !changed {
-		t.Fatal("lost the ticket claim while its run was being replaced")
+	if workflow, err := s.TicketClaim(t.Context(), key.Repo, key.Issue); err != nil || workflow != key.Workflow || !changed {
+		t.Fatalf("lost the ticket claim while its run was being replaced: %q, %v", workflow, err)
 	}
 }
 
@@ -141,7 +144,7 @@ func TestInventoryDeadReservationIsNotAnExit(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].State != Unknown || rows[0].Verdict != VerdictUnknown {
 		t.Fatalf("dead launcher with no named terminal must retain its slot: %v, %v", rows, err)
 	}
-	if row, err := s.Inspect(t.Context(), testKey()); err != nil || row.State != Unknown || row.Record.Generation != "" {
+	if row, err := s.InspectKey(t.Context(), testKey()); err != nil || row.State != Unknown || row.Record.Generation != "" {
 		t.Fatalf("dead launcher inspect: %v, %v", row.State, err)
 	}
 	before.assertSame(t, dir)
@@ -178,7 +181,7 @@ func TestFleetRetainedTerminalNeedsFinishedIdentityAndBothProcessChecks(t *testi
 				t.Fatalf("ordinary lookup changed: %v, %v", row.Verdict, err)
 			}
 			fleet := NewForFleet(dir, Options{Seams: w.seams()})
-			if row, err := fleet.Inspect(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
+			if row, err := fleet.InspectKey(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
 				t.Fatalf("inspection = %v, %v", row.Verdict, err)
 			}
 			if rows, err := fleet.Inventory(t.Context()); err != nil || len(rows) != 1 || rows[0].Verdict != tc.want {
@@ -201,12 +204,12 @@ func TestInspectIsBoundedToOneUnchangedRecord(t *testing.T) {
 		want  Verdict
 	}{{healthyWorld(), VerdictVerified}, {world{core: herdr.Absent}, VerdictExited}} {
 		s.seams = tc.world.seams().withDefaults()
-		got, err := s.Inspect(t.Context(), testKey())
+		got, err := s.InspectKey(t.Context(), testKey())
 		if err != nil || got.Verdict != tc.want || got.Record.Generation != "" || got.Record.LaunchID != testLaunchID {
 			t.Fatalf("inspect with damaged neighbor: %v, %v", got.Verdict, err)
 		}
 	}
-	if got, err := s.Inspect(t.Context(), exitedRunKey); err == nil || got.State != Unknown {
+	if got, err := s.InspectKey(t.Context(), exitedRunKey); err == nil || got.State != Unknown {
 		t.Fatalf("inspected corrupt record: %v, %v", got.State, err)
 	}
 	before.assertSame(t, dir)
@@ -216,7 +219,7 @@ func TestInspectIsBoundedToOneUnchangedRecord(t *testing.T) {
 		rewriteRecord(t, recordPath(t, dir, testKey()), map[string]any{"generation": testGeneration})
 		return probe(ctx, address)
 	}
-	got, err := s.Inspect(t.Context(), testKey())
+	got, err := s.InspectKey(t.Context(), testKey())
 	if err == nil || got.State != Unknown || got.Record != (Record{}) {
 		t.Fatalf("exposed a replaced record: %v, %v", got.State, err)
 	}
@@ -245,7 +248,7 @@ func TestInventoryAtLimitAndInspectBeyondLimit(t *testing.T) {
 	if rows, err := s.Inventory(t.Context()); err == nil || len(rows) != 0 {
 		t.Fatalf("oversized inventory: %d rows, %v", len(rows), err)
 	}
-	if row, err := s.Inspect(t.Context(), testKey()); err != nil || row.Verdict != VerdictPending {
+	if row, err := s.InspectKey(t.Context(), testKey()); err != nil || row.Verdict != VerdictPending {
 		t.Fatalf("cannot inspect an existing assignment: %v, %v", row.Verdict, err)
 	}
 }

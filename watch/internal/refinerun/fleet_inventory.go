@@ -23,9 +23,9 @@ func NewForFleet(dir string, opts Options) *Store {
 	return s
 }
 
-// Inspect probes just one key without creating, deleting or disclosing a
+// InspectKey probes just one key without creating, deleting or disclosing a
 // reservation generation. A missing record is Fresh, never proof of an exit.
-func (s *Store) Inspect(ctx context.Context, key Key) (Result, error) {
+func (s *Store) InspectKey(ctx context.Context, key Key) (Result, error) {
 	k, name, err := s.prepare(key)
 	if err != nil {
 		return unknown(err)
@@ -74,18 +74,23 @@ func (s *Store) inventoryResult(ctx context.Context, rec Record) Result {
 	return result(state, reason, rec)
 }
 
-// KnownClaim checks a single ticket independently of the full inventory.
-// A change after reading a valid record prevents us from returning its
-// identity, but the claim still blocks placement. False is inconclusive
-// and must never be used to admit a launch.
-func (s *Store) KnownClaim(ctx context.Context, repo string, issue int) bool {
+// TicketClaim returns the workflow holding a ticket, or an empty string
+// if none is known. A changed record cannot supply a locator, but is still
+// a conflict. An unreadable key cannot hide evidence on another workflow.
+// The controller requires a clean result. Workers also require a complete
+// capacity snapshot before admission.
+func (s *Store) TicketClaim(ctx context.Context, repo string, issue int) (string, error) {
+	var readErr error
 	for workflow := range workflowSubject {
-		row, err := s.Inspect(ctx, Key{Repo: repo, Issue: issue, Workflow: workflow})
+		row, err := s.InspectKey(ctx, Key{Repo: repo, Issue: issue, Workflow: workflow})
 		if errors.Is(err, errRecordChanged) || (err == nil && row.State != Fresh && row.Verdict != VerdictExited) {
-			return true
+			return workflow, nil
+		}
+		if err != nil {
+			readErr = err
 		}
 	}
-	return false
+	return "", readErr
 }
 
 // Inventory classifies all local run records without deleting exited runs

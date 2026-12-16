@@ -89,7 +89,7 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 		if _, conflict, _ := dispatchSnapshot(req); conflict {
 			return refuse("dispatch")
 		}
-		if host.runs.KnownClaim(ctx, req.Repo, req.Ticket) {
+		if workflow, _ := host.runs.TicketClaim(ctx, req.Repo, req.Ticket); workflow != "" {
 			return refuse("tracked")
 		}
 	}
@@ -98,7 +98,7 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 		// An unrelated damaged or changing record can invalidate the whole
 		// snapshot. Recover a replay from its own key before refusing.
 		if req.Action == "launch" {
-			row, err := host.runs.Inspect(ctx, runKey(req))
+			row, err := host.runs.InspectKey(ctx, runKey(req))
 			if err == nil && row.Record.LaunchID == req.LaunchID {
 				return inspectRun(req, reply, row), nil
 			}
@@ -109,7 +109,7 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 		}
 		// A partial inventory can never prove spare capacity. A readable
 		// claim can still prevent a duplicate on a different worker.
-		if host.runs.KnownClaim(ctx, req.Repo, req.Ticket) {
+		if workflow, _ := host.runs.TicketClaim(ctx, req.Repo, req.Ticket); workflow != "" {
 			return refuse("tracked")
 		}
 	}
@@ -193,7 +193,7 @@ func (host workerHost) launch(ctx context.Context, opts run.Opts, req Request, r
 				reply.State, reply.Reason = "refused", "runtime"
 			}
 		case res.State != run.StateLaunched && res.Runner == req.Workflow && validID(res.LaunchID):
-			row, err := host.runs.Inspect(ctx, runKey(req))
+			row, err := host.runs.InspectKey(ctx, runKey(req))
 			if err == nil && row.Record.LaunchID == res.LaunchID && row.Verdict != refinerun.VerdictExited {
 				reply.State, reply.Reason = "refused", "tracked"
 			}
@@ -228,7 +228,7 @@ func runKey(req Request) refinerun.Key {
 }
 
 func (host workerHost) inspect(ctx context.Context, req Request, reply Report) Report {
-	row, err := host.runs.Inspect(ctx, runKey(req))
+	row, err := host.runs.InspectKey(ctx, runKey(req))
 	if err != nil {
 		return reply
 	}

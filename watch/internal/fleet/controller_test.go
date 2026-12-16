@@ -153,15 +153,15 @@ func TestControllerRejectsReusedAliasAndHoldsWorkerConflicts(t *testing.T) {
 }
 
 func TestControllerChecksLocalOwnershipBeforePlacement(t *testing.T) {
-	for _, conflict := range []string{"tracked", "dispatch", "loop", "unreadable"} {
+	for _, conflict := range []string{"refine", "implement", "ci-repair", "merge-repair", "babysit-review", "dispatch", "loop", "unreadable"} {
 		t.Run(conflict, func(t *testing.T) {
 			sim := &simulatedWorkers{}
 			c := demoController(t, sim)
 			job := Job{Repo: demoRepo, Ticket: 9, Agent: "codex", Workflow: "implement"}
 			switch conflict {
-			case "tracked":
+			case "refine", "implement", "ci-repair", "merge-repair", "babysit-review":
 				store := refinerun.New(refinerun.Dir(), refinerun.Options{})
-				key := refinerun.Key{Repo: "Acme/Widgets", Issue: job.Ticket, Workflow: "refine"}
+				key := refinerun.Key{Repo: "Acme/Widgets", Issue: job.Ticket, Workflow: conflict}
 				if res, err := store.Reserve(t.Context(), key, refinerun.Launch{
 					LauncherPID: os.Getpid(), Backend: refinerun.BackendHerdr, LaunchID: workerLaunchID,
 				}); err != nil || res.State != refinerun.Fresh {

@@ -202,14 +202,12 @@ func checkLocal(ctx context.Context, job Job) error {
 		}
 	}
 	store := refinerun.NewForFleet(refinerun.Dir(), refinerun.Options{})
-	for _, workflow := range []string{"refine", "implement"} {
-		row, err := store.Inspect(ctx, refinerun.Key{Repo: job.Repo, Issue: job.Ticket, Workflow: workflow})
-		if err != nil {
-			return errors.New("cannot verify local runs on the controller")
-		}
-		if row.State != refinerun.Fresh && row.Verdict != refinerun.VerdictExited {
-			return fmt.Errorf("the controller already tracks a %s run for this ticket", workflow)
-		}
+	workflow, err := store.TicketClaim(ctx, job.Repo, job.Ticket)
+	if err != nil {
+		return errors.New("cannot verify local runs on the controller")
+	}
+	if workflow != "" {
+		return fmt.Errorf("the controller already tracks a %s run for this ticket", workflow)
 	}
 	return nil
 }

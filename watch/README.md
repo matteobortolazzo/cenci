@@ -379,44 +379,6 @@ A board column action shrinks to a single line:
 command: "cenci run implement {number}"
 ```
 
-### Tracked launches on Herdr Core
-
-A Herdr Core launch is tracked (reserved, then confirmed or released) when its
-workflow is `refine`, `implement`, `ci-repair`, `merge-repair` or `babysit-review`,
-the first word of the ticket is a positive integer, the repository's `origin`
-remote is on GitHub, and it is a host launch or a sandbox launch of `claude` or
-`codex` with the built-in `sandboxCommand`. A tracked terminal, its `cenci=` label,
-its `--name` and its record share one repo-scoped name,
-`<number>-<workflow>-<first 8 hex of the SHA-256 of the lowercased owner/repo>`
-such as `42-refine-d782c874`, because Core keeps `--name` unique among live
-terminals: the same issue number in two repositories launches in both, each with
-its own record. A repeat call finds the run: it launches nothing and prints
-`active: <terminal name>` or `starting: <terminal name>` with a
-`reopen:` line and exits `0` (on Herdr the line names the terminal to open in Herdr
-Mobile and ends with `herdr-core attach <address>`); a run it cannot
-prove (a backend that cannot be read, a process it cannot see) exits `1` with
-`cenci run: unknown: <reason>` and a recovery line on stderr, and launches
-nothing. A timeout, a launcher killed by a signal or an unreadable launch receipt
-keeps the reservation, so the next call never duplicates the run. `--json` reports
-every tracked `refine` or `implement` launch, with or without Remote Control (see
-[Reopening an existing run](#reopening-an-existing-run)).
-
-Every other Herdr launch stays untracked and keeps today's launch: free-text
-tickets, `review`, `address-review`, `configure` and other workflows, a repository
-with no GitHub `origin`, and a custom `sandboxCommand`. They pass no `--name`, write
-no record and print only the terminal address, so repeating one launches again. An
-origin that is not confirmed absent is not an absent origin: only git saying it is
-no repository or has no `origin` remote, or an origin that is not GitHub, is
-confirmed. Git missing, timed out, failing to start, killed by a signal or failing
-with any other error (such as dubious ownership), a `GIT_DIR`, `GIT_WORK_TREE` or
-`GIT_COMMON_DIR` override, an `origin` with several URLs and a checkout path ending
-in whitespace are all unconfirmed, so a numbered built-in launch refuses with `cenci run: the repository's
-origin remote could not be read, so this run cannot be tracked; try again` before
-anything spawns, and a dry run does too. A `--dry-run` prints `backend: herdr` and
-the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
-label) from a local-git-only origin read, without reserving anything or calling
-`herdr-core`.
-
 ### Run agents on other hosts
 
 Use **one controller** to submit numbered `refine` and `implement` workflows
@@ -545,6 +507,44 @@ receipt or record alone never proves exit. An interrupted launch with no
 recoverable evidence requires manual investigation on that worker. There
 is no automatic migration, restart on another host or timeout that drops
 a claim. Keep the controller ledger intact while investigating.
+
+### Tracked launches on Herdr Core
+
+A Herdr Core launch is tracked (reserved, then confirmed or released) when its
+workflow is `refine`, `implement`, `ci-repair`, `merge-repair` or `babysit-review`,
+the first word of the ticket is a positive integer, the repository's `origin`
+remote is on GitHub, and it is a host launch or a sandbox launch of `claude` or
+`codex` with the built-in `sandboxCommand`. A tracked terminal, its `cenci=` label,
+its `--name` and its record share one repo-scoped name,
+`<number>-<workflow>-<first 8 hex of the SHA-256 of the lowercased owner/repo>`
+such as `42-refine-d782c874`, because Core keeps `--name` unique among live
+terminals: the same issue number in two repositories launches in both, each with
+its own record. A repeat call finds the run: it launches nothing and prints
+`active: <terminal name>` or `starting: <terminal name>` with a
+`reopen:` line and exits `0` (on Herdr the line names the terminal to open in Herdr
+Mobile and ends with `herdr-core attach <address>`); a run it cannot
+prove (a backend that cannot be read, a process it cannot see) exits `1` with
+`cenci run: unknown: <reason>` and a recovery line on stderr, and launches
+nothing. A timeout, a launcher killed by a signal or an unreadable launch receipt
+keeps the reservation, so the next call never duplicates the run. `--json` reports
+every tracked `refine` or `implement` launch, with or without Remote Control (see
+[Reopening an existing run](#reopening-an-existing-run)).
+
+Every other Herdr launch stays untracked and keeps today's launch: free-text
+tickets, `review`, `address-review`, `configure` and other workflows, a repository
+with no GitHub `origin`, and a custom `sandboxCommand`. They pass no `--name`, write
+no record and print only the terminal address, so repeating one launches again. An
+origin that is not confirmed absent is not an absent origin: only git saying it is
+no repository or has no `origin` remote, or an origin that is not GitHub, is
+confirmed. Git missing, timed out, failing to start, killed by a signal or failing
+with any other error (such as dubious ownership), a `GIT_DIR`, `GIT_WORK_TREE` or
+`GIT_COMMON_DIR` override, an `origin` with several URLs and a checkout path ending
+in whitespace are all unconfirmed, so a numbered built-in launch refuses with `cenci run: the repository's
+origin remote could not be read, so this run cannot be tracked; try again` before
+anything spawns, and a dry run does too. A `--dry-run` prints `backend: herdr` and
+the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
+label) from a local-git-only origin read, without reserving anything or calling
+`herdr-core`.
 
 ### Refine and implement from Herdr Mobile
 
