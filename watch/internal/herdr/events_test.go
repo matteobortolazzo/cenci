@@ -3,6 +3,7 @@ package herdr
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -75,6 +76,34 @@ func TestObservationSequenceAndLifecycle(t *testing.T) {
 	step("event", `{"seq":44,"type":"removed","terminal":"t4","data":{}}`)
 	if len(v.Terminals) != 1 || v.Terminals["t4"].Status.State != "unknown" || v.Terminals["t4"].Status.App != "" {
 		t.Fatalf("missed or malformed status: %+v", v)
+	}
+}
+
+// Core reuses an address only after removing it. The new terminal must not
+// inherit anything from the one that held the address before.
+func TestObservationAddressReuseAfterRemoval(t *testing.T) {
+	var v Observation
+	if !v.replace([]byte(sample)) {
+		t.Fatal("snapshot rejected")
+	}
+	old := v.Terminals["t3"]
+	if old.Labels.Cenci == "" || old.Turn == 0 || len(old.Records) == 0 || !old.Reported {
+		t.Fatalf("fixture lacks state to carry over: %+v", old)
+	}
+	for _, raw := range []string{
+		`{"seq":6,"type":"removed","terminal":"t3","data":{}}`,
+		`{"seq":7,"type":"created","terminal":"t3","data":{"address":"t3","state":"live","pid":55,"created_ms":456,"status":{"state":"idle","app":"codex"}}}`,
+	} {
+		if _, ok := v.apply("event", []byte(raw)); !ok {
+			t.Fatalf("rejected: %s", raw)
+		}
+	}
+	want := ObservedTerminal{Address: "t3", State: "live", PID: 55, CreatedMS: 456, Status: &Report{App: "codex", State: "idle"}}
+	if got := v.Terminals["t3"]; !reflect.DeepEqual(got, want) || v.helpers != 0 {
+		t.Fatalf("reused address kept the old terminal's state: %+v helpers=%d", got, v.helpers)
+	}
+	if v.Terminals["t3"].PID == old.PID || v.Terminals["t3"].CreatedMS == old.CreatedMS {
+		t.Fatal("new terminal is indistinguishable from the old one")
 	}
 }
 
@@ -172,7 +201,7 @@ func TestPartialStatusPreservesHelperUntilExplicitClear(t *testing.T) {
 func TestOversizeHelperListRejected(t *testing.T) {
 	var v Observation
 	row := `{"address":"t1","state":"live","created_ms":22,"pid":1,"records":{`
-	for i := 0; i < 257; i++ {
+	for i := range 257 {
 		row += fmt.Sprintf(`"%d":{"state":"working"},`, i)
 	}
 	row = strings.TrimSuffix(row, ",") + "}}"

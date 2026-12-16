@@ -15,13 +15,48 @@ import (
 // this Core. Terminal addresses are qualified relative to it, e.g. "box/t3".
 // Published maps and their values are immutable. Nothing here proves ownership.
 type Observation struct {
-	Endpoint  string `json:"-"`
+	Endpoint string `json:"-"`
+	// Epoch counts this observer's successful events.subscribe replies, from
+	// 1. Zero means it never subscribed. A new epoch means every earlier
+	// verification of a terminal must be repeated. A missed notification, a
+	// stale republish and a machine check leave it alone. It is meaningful
+	// only within one observer: never persist it or compare it across daemon
+	// restarts.
+	Epoch     uint64 `json:"-"`
+	Stats     Stats  `json:"-"`
 	Updated   time.Time
 	Stale     bool
 	Machines  map[string]Machine
 	Terminals map[string]ObservedTerminal
 	seq       uint64
 	helpers   int
+}
+
+// Stats measures what the event path costs. It holds counts and one duration
+// only, never an address, path or Core identity. Every field is maintained by
+// the observer goroutine and stamped onto each published view.
+type Stats struct {
+	// Wakeups counts notifications accepted as liveness evidence. Replays,
+	// meaning events and missed notifications below the current sequence,
+	// are not counted.
+	Wakeups uint64
+	// SnapshotRequests counts events.subscribe requests sent.
+	SnapshotRequests uint64
+	// MachineLists counts machine.list requests sent, by the subscription
+	// and by each periodic machine check.
+	MachineLists uint64
+	// TerminalLists counts terminal.list peer mirror checks started.
+	TerminalLists uint64
+	// Missed counts missed notifications at or above the current sequence.
+	Missed uint64
+	// Duplicates counts event notifications at or below the current sequence.
+	Duplicates uint64
+	// Reconnects counts subscription dials after the observer's first,
+	// whatever ended the previous session.
+	Reconnects uint64
+	// Converge is the time from the end of the last connected session, or
+	// from the observer's start, to the latest fresh snapshot published.
+	Converge time.Duration
 }
 
 // Machine omits the SSH target, account, host, command and connection errors.

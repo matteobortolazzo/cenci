@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -445,6 +448,9 @@ func TestReplaysDoNotExtendFreshness(t *testing.T) {
 			if !got.Stale || got.Updated != initial.Updated || got.Terminals["t3"].PID != 88 {
 				t.Fatalf("replay changed observation: %+v", got)
 			}
+			if s := got.Stats; s.Wakeups != 0 || s.Missed != 0 || s.Duplicates == 0 {
+				t.Fatalf("replays counted as liveness evidence or never seen: %+v", s)
+			}
 			return
 		case <-deadline:
 			t.Fatal("a replay kept the connection fresh")
@@ -482,6 +488,283 @@ func TestOfflineAgentSurvivesCoreRestartUntilPeerIsReconciled(t *testing.T) {
 	answer(t, ln, strings.Replace(offline, remoteID, strings.Repeat("c", 32), 1), empty)
 	if got := next(t, out); got.Stale || len(got.Terminals) != 0 {
 		t.Fatalf("reused machine alias inherited a stale terminal: %+v", got)
+	}
+}
+
+func notice(method, params string) string {
+	return `{"jsonrpc":"2.0","method":"` + method + `","params":` + params + `}`
+}
+
+func send(t *testing.T, c net.Conn, line string) {
+	t.Helper()
+	if _, err := fmt.Fprintln(c, line); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// until reads published views until one satisfies done.
+func until(t *testing.T, out <-chan Observation, done func(Observation) bool) Observation {
+	t.Helper()
+	for {
+		if v := next(t, out); done(v) {
+			return v
+		}
+	}
+}
+
+func TestObserveEpoch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		resync time.Duration
+		drive  func(t *testing.T, ln *net.UnixListener, out <-chan Observation, conn net.Conn) []uint64
+		want   []uint64 // the first view's epoch, then whatever drive observed
+	}{
+		{"the first subscribe is epoch 1", 0, func(*testing.T, *net.UnixListener, <-chan Observation, net.Conn) []uint64 { return nil }, []uint64{1}},
+		{"a missed notification keeps the epoch", 0, func(t *testing.T, _ *net.UnixListener, out <-chan Observation, conn net.Conn) []uint64 {
+			send(t, conn, notice("missed", `{"seq":9,"terminals":[]}`))
+			return []uint64{until(t, out, func(v Observation) bool { return len(v.Terminals) == 0 }).Epoch}
+		}, []uint64{1, 1}},
+		{"a reconnect increments it and the stale republish keeps it", 0, func(t *testing.T, ln *net.UnixListener, out <-chan Observation, conn net.Conn) []uint64 {
+			_ = conn.Close()
+			stale := next(t, out)
+			if !stale.Stale {
+				t.Fatalf("closed connection stayed fresh: %+v", stale)
+			}
+			answer(t, ln, onePeer, sample)
+			return []uint64{stale.Epoch, next(t, out).Epoch}
+		}, []uint64{1, 1, 2}},
+		{"a periodic resync increments it", 50 * time.Millisecond, func(t *testing.T, ln *net.UnixListener, out <-chan Observation, _ net.Conn) []uint64 {
+			answer(t, ln, onePeer, sample)
+			return []uint64{next(t, out).Epoch}
+		}, []uint64{1, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, opts := observerFixture(t)
+			if tc.resync != 0 {
+				opts.resync = tc.resync
+			}
+			out := observe(t.Context(), opts)
+			conn := answer(t, ln, onePeer, sample)
+			got := []uint64{next(t, out).Epoch}
+			got = append(got, tc.drive(t, ln, out, conn)...)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("epochs = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Counters are stamped on the next published view, so every case ends with a
+// heartbeat that forces one.
+func TestObserveCounters(t *testing.T) {
+	removed := func(seq int) string {
+		return notice("event", fmt.Sprintf(`{"seq":%d,"type":"removed","terminal":"t3","data":{}}`, seq))
+	}
+	beat := func(seq int) string { return notice("heartbeat", fmt.Sprintf(`{"seq":%d}`, seq)) }
+	missed := func(seq int) string { return notice("missed", fmt.Sprintf(`{"seq":%d,"terminals":[]}`, seq)) }
+	for _, tc := range []struct {
+		name      string
+		lines     []string
+		final     int // sequence of the closing heartbeat
+		want      Stats
+		terminals int
+	}{
+		{"events at or below the sequence are duplicates", []string{removed(5), removed(3)}, 5, Stats{Wakeups: 1, Duplicates: 2}, 2},
+		{"a missed notification below the sequence is not counted", []string{missed(4)}, 5, Stats{Wakeups: 1}, 2},
+		{"a missed notification at the sequence is counted", []string{missed(5)}, 5, Stats{Wakeups: 2, Missed: 1}, 0},
+		{"a missed notification above the sequence is counted", []string{missed(9)}, 9, Stats{Wakeups: 2, Missed: 1}, 0},
+		{"each heartbeat is one wakeup", []string{beat(5), beat(5)}, 5, Stats{Wakeups: 3}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, opts := observerFixture(t)
+			out := observe(t.Context(), opts)
+			conn := answer(t, ln, onePeer, sample)
+			next(t, out)
+			for _, line := range append(tc.lines, beat(tc.final)) {
+				send(t, conn, line)
+			}
+			got := until(t, out, func(v Observation) bool { return v.Stats.Wakeups >= tc.want.Wakeups })
+			s := got.Stats
+			if s.Wakeups != tc.want.Wakeups || s.Duplicates != tc.want.Duplicates || s.Missed != tc.want.Missed || len(got.Terminals) != tc.terminals {
+				t.Fatalf("stats = %+v with %d terminals, want %+v with %d", s, len(got.Terminals), tc.want, tc.terminals)
+			}
+			if tc.terminals == 2 && got.Terminals["t3"].PID != 88 {
+				t.Fatalf("a replay changed the terminals: %+v", got.Terminals)
+			}
+		})
+	}
+}
+
+func TestObserveFailedConnectionConverges(t *testing.T) {
+	ln, opts := observerFixture(t)
+	out := observe(t.Context(), opts)
+	first := answer(t, ln, onePeer, sample)
+	if v := next(t, out); v.Stats.Reconnects != 0 || v.Epoch != 1 {
+		t.Fatalf("initial view = %+v", v.Stats)
+	}
+	_ = first.Close()
+	if !next(t, out).Stale {
+		t.Fatal("closed connection stayed fresh")
+	}
+	// Core accepts and answers the probe calls, then drops before subscribing.
+	_ = answer(t, ln, onePeer, "").Close()
+	answer(t, ln, onePeer, sample)
+	got := until(t, out, func(v Observation) bool { return !v.Stale })
+	if s := got.Stats; s.Reconnects != 2 || s.SnapshotRequests != 3 || s.Converge <= 0 || got.Epoch != 2 || len(got.Terminals) != 2 {
+		t.Fatalf("no convergence after the failed connection: epoch=%d %+v", got.Epoch, s)
+	}
+}
+
+// One subscription serves every read. Anything else on the wire, or a second
+// connection while the interval is stable, would be a per-consumer cost.
+func TestObserveSingleSubscriptionServesReads(t *testing.T) {
+	ln, opts := observerFixture(t)
+	out := observe(t.Context(), opts)
+	conn := answer(t, ln, onePeer, sample)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	t.Cleanup(func() { _ = conn.Close(); wg.Wait() })
+	go func() {
+		defer wg.Done()
+		rd := json.NewDecoder(conn)
+		for {
+			var req struct{ Method string }
+			if rd.Decode(&req) != nil {
+				return
+			}
+			switch req.Method {
+			case "hello", "machine.list", "events.subscribe", "terminal.list":
+			default:
+				t.Errorf("unexpected method %q", req.Method)
+			}
+		}
+	}()
+	got := next(t, out)
+	const reads = 10
+	for range reads {
+		send(t, conn, notice("heartbeat", `{"seq":5}`))
+		got = next(t, out)
+	}
+	if err := ln.SetDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if extra, err := ln.Accept(); err == nil {
+		_ = extra.Close()
+		t.Error("a second connection was opened")
+	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Error(err)
+	}
+	if s := got.Stats; s.SnapshotRequests != 1 || s.MachineLists != 1 || s.TerminalLists != 0 || s.Reconnects != 0 || s.Wakeups != reads || got.Epoch != 1 {
+		t.Fatalf("stats after %d reads = %+v epoch=%d", reads, s, got.Epoch)
+	}
+}
+
+func TestObserveCostComparison(t *testing.T) {
+	ln, opts := observerFixture(t)
+	opts.flush = 100 * time.Millisecond
+	out := observe(t.Context(), opts)
+	conn := answer(t, ln, onePeer, sample)
+	view := next(t, out)
+	t.Logf("start: epoch=%d %+v", view.Epoch, view.Stats)
+	// check logs a phase and asserts what it added since the previous one.
+	check := func(phase string, got Observation, snapshots, reconnects uint64) {
+		t.Helper()
+		t.Logf("%s: epoch=%d %+v", phase, got.Epoch, got.Stats)
+		if s, r := got.Stats.SnapshotRequests-view.Stats.SnapshotRequests, got.Stats.Reconnects-view.Stats.Reconnects; s != snapshots || r != reconnects {
+			t.Fatalf("%s added %d snapshot requests and %d reconnects, want %d and %d", phase, s, r, snapshots, reconnects)
+		}
+		view = got
+	}
+
+	select {
+	case v := <-out:
+		t.Fatalf("an idle stream published %+v", v.Stats)
+	case <-time.After(150 * time.Millisecond):
+	}
+	send(t, conn, notice("heartbeat", `{"seq":5}`))
+	check("idle", next(t, out), 0, 0)
+
+	const events = 50
+	for i := 6; i < 6+events; i++ {
+		send(t, conn, notice("event", fmt.Sprintf(`{"seq":%d,"type":"turn","terminal":"t3","data":{"turn":%d}}`, i, i)))
+	}
+	views := 0
+	burst := until(t, out, func(v Observation) bool { views++; return v.Terminals["t3"].Turn == 5+events })
+	if views >= events || burst.Stats.Wakeups-view.Stats.Wakeups != events {
+		t.Fatalf("burst of %d events published %d views and %d wakeups", events, views, burst.Stats.Wakeups-view.Stats.Wakeups)
+	}
+	check("burst", burst, 0, 0)
+
+	send(t, conn, notice("event", `{"seq":99,"type":"turn","terminal":"t3","data":{"turn":99}}`))
+	if !next(t, out).Stale {
+		t.Fatal("a sequence gap stayed fresh")
+	}
+	// No peers from here on: a returning peer would add a mirror check.
+	conn = answer(t, ln, "[]", sample)
+	dropped := next(t, out)
+	if dropped.Terminals["t3"].Turn != 2 {
+		t.Fatalf("snapshot did not replace the terminals: %+v", dropped.Terminals["t3"])
+	}
+	check("dropped event", dropped, 1, 1)
+
+	_ = conn.Close()
+	if !next(t, out).Stale {
+		t.Fatal("a closed connection stayed fresh")
+	}
+	conn = answer(t, ln, "[]", sample)
+	check("reconnect", next(t, out), 1, 1)
+
+	_ = conn.Close()
+	if !next(t, out).Stale {
+		t.Fatal("a closed connection stayed fresh")
+	}
+	conn = answer(t, ln, "[]", `{"seq":0,"terminals":[]}`)
+	restarted := next(t, out)
+	check("restart with a sequence reset", restarted, 1, 1)
+	send(t, conn, notice("heartbeat", `{"seq":0}`))
+	if after := next(t, out); after.Stale || len(after.Terminals) != 0 || after.Epoch != restarted.Epoch {
+		t.Fatalf("the reset sequence was not accepted: %+v", after)
+	}
+}
+
+// A consumer that reads nothing never blocks the observer or sees a partial
+// state: one slot holds the latest complete view, and each periodic resync
+// costs exactly one snapshot request.
+func TestObserveSlowConsumerPeriodicResync(t *testing.T) {
+	ln, opts := observerFixture(t)
+	opts.resync = 40 * time.Millisecond
+	out := observe(t.Context(), opts)
+	snapshot := func(i int) string {
+		return fmt.Sprintf(`{"seq":%d,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":%d}]}`, i, 100+i)
+	}
+	const served = 4
+	answer(t, ln, "[]", snapshot(1))
+	paused := time.Now()
+	for i := 2; i <= served; i++ {
+		answer(t, ln, "[]", snapshot(i))
+	}
+	if elapsed := time.Since(paused); elapsed < 3*opts.resync {
+		t.Fatalf("the consumer paused %v, want at least 3 resync intervals", elapsed)
+	}
+	// Core stops answering at hello, so nothing newer than snapshot 4 exists.
+	if err := ln.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	stuck, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = stuck.Close() })
+	var req struct{ Method string }
+	if err := json.NewDecoder(stuck).Decode(&req); err != nil || req.Method != "hello" {
+		t.Fatalf("expected a hello request, got %q (%v)", req.Method, err)
+	}
+	if cap(out) != 1 || len(out) != 1 {
+		t.Fatalf("buffered %d of %d views, want exactly one slot in use", len(out), cap(out))
+	}
+	got := next(t, out)
+	if got.Stale || got.Terminals["t1"].PID != 100+served || got.Epoch != served || got.Stats.SnapshotRequests != served {
+		t.Fatalf("first read after the pause = epoch %d, %+v, %+v", got.Epoch, got.Stats, got.Terminals)
 	}
 }
 

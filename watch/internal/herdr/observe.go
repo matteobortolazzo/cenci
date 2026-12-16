@@ -45,13 +45,16 @@ func observe(ctx context.Context, opts settings) <-chan Observation {
 	out := make(chan Observation, 1)
 	go func() {
 		defer close(out)
-		o := observer{settings: opts, out: out}
+		o := observer{settings: opts, out: out, lostAt: time.Now()}
 		delay := opts.retry
 		for ctx.Err() == nil {
 			path := Endpoint()
 			connected, renew := o.session(ctx, path)
 			if ctx.Err() != nil {
 				return
+			}
+			if connected {
+				o.lostAt = time.Now()
 			}
 			if renew {
 				delay = opts.retry
@@ -77,13 +80,20 @@ func observe(ctx context.Context, opts settings) <-chan Observation {
 	return out
 }
 
+// observer's counters belong to its one goroutine. A new session starts a new
+// Observation, so they live here and publish stamps them onto each view.
 type observer struct {
 	settings
-	out  chan Observation
-	last Observation
+	out    chan Observation
+	last   Observation
+	epoch  uint64
+	stats  Stats
+	dialed bool      // a subscription dial has happened
+	lostAt time.Time // observer start, then the end of the last connected session
 }
 
 func (o *observer) publish(v Observation) {
+	v.Epoch, v.Stats = o.epoch, o.stats // a stale republish keeps the epoch
 	v.Terminals = maps.Clone(v.Terminals)
 	// Keep last-known locators out of the stream's real mirror. An empty
 	// replacement must stay empty when its machine comes back online.
@@ -128,7 +138,7 @@ func (o *observer) connect(ctx context.Context, path string) (*connection, map[s
 	var peers struct{ Machines json.RawMessage }
 	if conn.SetDeadline(time.Now().Add(o.timeout)) != nil ||
 		!c.call(1, "hello", `{"generation":1}`, &hello) || hello.Generation != 1 || !digest.MatchString(hello.Core.ID) ||
-		!c.call(2, "machine.list", "{}", &peers) {
+		!o.listMachines(c, &peers) {
 		c.close()
 		return nil, nil
 	}
@@ -138,6 +148,11 @@ func (o *observer) connect(ctx context.Context, path string) (*connection, map[s
 		return nil, nil
 	}
 	return c, machines
+}
+
+func (o *observer) listMachines(c *connection, peers any) bool {
+	o.stats.MachineLists++
+	return c.call(2, "machine.list", "{}", peers)
 }
 
 func decodeMachines(raw []byte, local string) map[string]Machine {
@@ -283,6 +298,12 @@ func (c *connection) notifications(ctx context.Context) <-chan message {
 func (o *observer) session(parent context.Context, path string) (connected, renew bool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if socketExists(path) {
+		if o.dialed {
+			o.stats.Reconnects++
+		}
+		o.dialed = true
+	}
 	c, machines := o.connect(ctx, path)
 	if c == nil {
 		return false, false
@@ -290,11 +311,14 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 	defer c.close()
 	var raw json.RawMessage
 	v := Observation{Endpoint: path, Machines: machines}
+	o.stats.SnapshotRequests++
 	if !c.call(3, "events.subscribe", "{}", &raw) || !v.replace(raw) || c.SetDeadline(time.Time{}) != nil {
 		return false, false
 	}
+	o.epoch++
 	pending := v.holdReturning(o.last)
 	v.Updated = time.Now().UTC()
+	o.stats.Converge = time.Since(o.lostAt)
 	o.publish(v)
 	events := c.notifications(ctx)
 	check := time.NewTimer(o.machines)
@@ -364,6 +388,7 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 			}
 			pending = returning
 			if len(pending) > 0 && !time.Now().Before(nextList) {
+				o.stats.TerminalLists++
 				mirrors = probe.checkMirrors(current[""].ID, maps.Clone(pending))
 				delay = min(o.maxRetry, 2*max(o.machines, delay))
 				nextList = time.Now().Add(delay)
@@ -385,8 +410,15 @@ func (o *observer) session(parent context.Context, path string) (connected, rene
 				return true, false
 			}
 			if !changed && v.seq == before {
+				if event.Method == "event" {
+					o.stats.Duplicates++
+				}
 				continue // replays are not liveness evidence
 			}
+			if event.Method == "missed" {
+				o.stats.Missed++ // a missed below the sequence was a replay
+			}
+			o.stats.Wakeups++
 			last = now
 			timeout.Reset(o.silence)
 			if changed || now.Sub(v.Updated) >= 15*time.Second {
