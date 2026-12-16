@@ -25,7 +25,16 @@ reaches CI. Three consumers rely on it:
   (`flow/skills/maintain/scripts/check.sh`): reports `fail` when a configured
   gate is red or missing, and `skip` (never a false `pass`) when the gate
   can't be resolved or run in the current environment (e.g. `run-gate.sh` is
-  unreachable, or the gate command itself isn't found).
+  unreachable, or the gate command itself isn't found). `check.sh --skip-gate`
+  is the explicit opt-out for a caller whose CI run already executes the
+  identical gate in another job: it records `gate-command` as a `skip` naming
+  the opt-out, never runs the gate and never reports `pass`, while every other
+  check is unaffected. `flow-ci.yml`'s `flow-maintenance` job passes it, on both
+  its PR and push-to-main invocations, only when `needs.changes.outputs.flow ==
+  'true'` — the `flow-test` job's own condition, so `flow-test` runs the same
+  `flow/scripts/run-checks.sh` in that run. For changes that match only the
+  `maintenance` filter (`docs/**`, `watch/**`, `sandbox/**`, ...), `flow-test`
+  is skipped, so `flow-maintenance` keeps running the gate there.
 
 The maintain checker also hosts a sibling check that is not a gate consumer: `lint-command`, with a matching never-blocking SessionStart advisory for consumer repos, where the maintain checker never runs. Both read one resolver, `flow/hooks/scripts/check-lint-command.sh`, so they cannot disagree. They report a missing `lintCommand` for stacks that have a Lint row in the Stack-to-CI mapping table, because "no linter" and "forgot to configure the linter" otherwise look identical.
 
@@ -134,6 +143,14 @@ This repo configures a `gateCommand` for each of its three projects in
 `flow`'s gate delegates its JSON-validation and discovery/execution false-green
 guards (the two bullets above) to `flow/scripts/run-checks.sh` — the same
 script CI's `flow-test` job invokes, so the two never drift apart.
+
+`run-checks.sh` runs the discovered suites through a bounded worker pool:
+`CENCI_FLOW_CHECK_JOBS` sets the worker count (a positive integer, else exit
+`2`), defaulting to the CPU count, and `CENCI_FLOW_CHECK_JOBS=1` runs the suites
+strictly one at a time. Each suite's combined output is captured and printed as
+one block in discovery order (`=== <rel> ===`, the output, then a
+`--- <rel> : <N>s rc=<rc>` timing line), so a suite must not depend on running
+alone or before another suite.
 
 Every CI job that runs the flow gate (`flow-ci.yml`'s `flow-test` and `flow-maintenance` jobs and `cenci-maintenance.yml`'s `audit` job) must install `zsh` and `fish`, because under `CI=true` `flow/codex/hooks-launch.test.sh` fails rather than skips when a login shell is missing.
 

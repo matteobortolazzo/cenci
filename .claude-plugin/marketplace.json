@@ -8,7 +8,7 @@
       "name": "cenci",
       "source": "./flow",
       "description": "cenci workflow layer: portable engineering conventions and Claude Code's gated GitHub ticket-to-PR pipeline",
-      "version": "1.59.1",
+      "version": "1.59.2",
       "author": {
         "name": "Matteo Bortolazzo"
       },
@@ -18,7 +18,7 @@
       "name": "cenci-watch",
       "source": "./watch/plugin",
       "description": "cenci attention layer for Claude Code and Codex: live status, dispatch, and optional display integrations",
-      "version": "2.108.0",
+      "version": "2.108.1",
       "author": {
         "name": "Matteo Bortolazzo"
       },
@@ -28,7 +28,7 @@
       "name": "cenci-sandbox",
       "source": "./sandbox",
       "description": "cenci isolation layer: Docker/Podman security boundary for full-permission Claude Code and Codex sessions",
-      "version": "3.17.5",
+      "version": "3.17.6",
       "author": {
         "name": "Matteo Bortolazzo"
       },

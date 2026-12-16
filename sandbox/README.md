@@ -544,7 +544,10 @@ permission, hook and status integration remain in effect.
 
 Updates and removals apply before starting the next agent process, including
 when attaching to a running container. Removing the host's `preferences`
-object cleans up unchanged imports on the next open. The sandbox tracks field
+object cleans up unchanged imports on the next open. So does a repository
+opt-out (`{"sandbox":{"hostProfile":false}}` in `.cenci/config.json`): it
+removes unchanged imported values on the next open and keeps sandbox-local
+overrides. The sandbox tracks field
 ownership in `.cenci-preferences.json` beside its native settings. A malformed
 source stops the launch before reconciliation. Correct the indicated file and
 reopen. If a sandbox built before this feature reports a missing helper, stop
