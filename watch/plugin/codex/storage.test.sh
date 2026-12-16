@@ -73,6 +73,50 @@ STUB
         diff -r "$baseline" "$HH_ROOT"
     done
 
+    # The script may be run from an unusual plugin cache, through a symlink
+    # to that cache, or manually as "sh notify.sh" from its own directory.
+    # Always use the first matching version line and external binary.
+    hh_setup "$shell" 'install path [test] #1'
+    mkdir -p "$HH_BIN_DIR"
+    printf '%s\n' "$VERSION" >"$HH_BIN_DIR/.cenci-version"
+    cat >"$HH_BIN_DIR/cenci" <<'STUB'
+#!/bin/sh
+[ "$1" = --version ] && exit 0
+printf '%s\n' "$*" >>"$STORAGE_CALLS"
+STUB
+    chmod +x "$HH_BIN_DIR/cenci"
+    printf '{\n "version" : "%s",\n "other": { "version": "0.0.1" }\n}\n' "$VERSION" >"$HH_ROOT/.codex-plugin/plugin.json"
+    ln -s "$HH_ROOT" "$HH_TMPD/linked plugin"
+    for mode in direct linked manual; do
+      calls="$HH_TMPD/calls-$mode"
+      (
+        case "$mode" in
+          direct) root="$HH_ROOT/codex/" ;;
+          linked) root="$HH_TMPD/linked plugin/codex/" ;;
+          manual) CDPATH='' cd -P -- "$HH_ROOT/codex" || exit 1; root="" ;;
+        esac
+        hh_env HOME="$HH_HOME/$mode" PLUGIN_ROOT= CLAUDE_PLUGIN_ROOT= CENCI_SANDBOX=1 STORAGE_CALLS="$calls" \
+          "$HH_SHELL_PATH" "${root}bootstrap.sh" || exit 1
+        hh_env PLUGIN_ROOT= CLAUDE_PLUGIN_ROOT= STORAGE_CALLS="$calls" \
+          "$HH_SHELL_PATH" "${root}notify.sh" <"$HH_PAYLOAD"
+      )
+      hh_assert "[$shell][$mode] bootstrap found the first version without plugin variables" \
+        test "$(readlink "$HH_HOME/$mode/.local/bin/cenci")" = "$HH_BIN_DIR/cenci"
+      hh_assert "[$shell][$mode] notify resolved the external binary without plugin variables" \
+        test "$(cat "$calls" 2>/dev/null)" = "notify -agent codex"
+    done
+
+    # A failed version read may have emitted a plausible partial result.
+    # It cannot select the corresponding executable, even when present.
+    hh_setup "$shell" partial-version
+    printf '#!/bin/sh\necho 9.99.99\nexit 1\n' >"$HH_STUBS/sed"
+    mkdir -p "$HH_ROOT-data/9.99.99/bin" "$HH_ROOT/bin"
+    printf '#!/bin/sh\necho partial\n' >"$HH_ROOT-data/9.99.99/bin/cenci"
+    printf '#!/bin/sh\necho fallback\n' >"$HH_ROOT/bin/cenci"
+    chmod +x "$HH_STUBS/sed" "$HH_ROOT-data/9.99.99/bin/cenci" "$HH_ROOT/bin/cenci"
+    hh_assert "[$shell] failed version lookup stays on the readable legacy fallback" \
+      test "$(hh_env "$HH_ROOT/codex/notify.sh" <"$HH_PAYLOAD")" = fallback
+
     hh_setup "$shell" fallback-immutable
     baseline="$HH_TMPD/plugin-before"
     cp -R "$HH_ROOT" "$baseline"

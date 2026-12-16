@@ -24,6 +24,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/logging"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/modelswitch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/statushooks"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -381,9 +382,23 @@ func runDaemonStatus(args []string) {
 // whatever the state; it never creates or repairs anything.
 func runDaemonHookHealth(args []string) {
 	fs := flag.NewFlagSet("daemon hook-health", flag.ExitOnError)
+	var client string
+	fs.Func("registrations", "inspect a Watch marketplace hooks.json on stdin for claude or codex", func(value string) error {
+		if client != "" || (value != "claude" && value != "codex") {
+			return errors.New("specify one client, claude or codex")
+		}
+		client = value
+		return nil
+	})
 	_ = fs.Parse(args)
 	rejectExtra("cenci daemon hook-health", fs.Args())
 
+	// Registration is separate from the stable delivery report that older
+	// installers parse. A successful delivery can come from an older client.
+	if client != "" {
+		fmt.Println("registrations:", statushooks.Inspect(client, os.Stdin))
+		return
+	}
 	fmt.Print(hookhealth.Render(hookhealth.Read(hookhealth.Dir(), time.Now())))
 }
 
