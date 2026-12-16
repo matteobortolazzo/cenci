@@ -599,5 +599,118 @@ gh issue view <number> --repo <owner>/<repo> --json labels,assignees"
   cleanup_replay_log "${UNREADABLE_LOG}"
 fi
 
+# =====================================================================
+# 2f. Write-permission re-check (#1743). Both refine docs re-check the
+# authenticated login's write permission right after the pre-write ticket
+# re-fetch and before the first GitHub write: one `gh api
+# repos/<owner>/<repo> --jq .permissions.push` read, then a fail-closed
+# stop (any value other than exactly `true`, or a failed read) with zero
+# GitHub writes and retry guidance. One table-driven loop covers both docs.
+# check_permission_recheck is pure (it prints one reason per violation and
+# never calls fail()), so every assertion below is proven against a
+# deliberately broken COPY of each doc, never the real one.
+# =====================================================================
+
+PERMISSION_READ_CMD='gh api repos/<owner>/<repo> --jq .permissions.push'
+PERMISSION_FAIL_CLOSED_MARKERS=('other than exactly `true`' 'the read fails' 'zero GitHub writes' 're-run')
+
+# check_permission_recheck <doc> <re-fetch-anchor> <first-write-anchor> <heading-or-empty>
+check_permission_recheck() {
+  local file="$1" refetch="$2" write="$3" heading="$4"
+  local content flat tail window left right cmd after cls m reasons="" bt='`'
+  content="$(cat "${file}" 2>/dev/null)" || { echo "doc unreadable: ${file}"; return 1; }
+  flat="${content//$'\n'/ }"
+  [[ "${flat}" == *"${refetch}"* ]] || { echo "re-fetch anchor not found: ${refetch}"; return 1; }
+  tail="${flat#*"${refetch}"}"
+  [[ "${tail}" == *"${write}"* ]] || { echo "first-write anchor not found after the re-fetch: ${write}"; return 1; }
+  window="${tail%%"${write}"*}"
+  [[ "${window}" == *".permissions.push"* ]] || { echo "permissions.push read not found between the re-fetch and the first write"; return 1; }
+  if [[ -n "${heading}" && "${window}" != *"${heading}"* ]]; then
+    reasons+="heading missing between the re-fetch and the first write: ${heading}"$'\n'
+  fi
+  left="${window%%.permissions.push*}"
+  left="${left##*gh api}"
+  right="${window#*.permissions.push}"
+  right="${right%%"${bt}"*}"
+  cmd="$(_trim "gh api${left}.permissions.push${right}")"
+  if [[ "${cmd}" != "${PERMISSION_READ_CMD}" ]]; then
+    reasons+="permission read is [${cmd}], expected [${PERMISSION_READ_CMD}]"$'\n'
+  fi
+  cls="$(classify_gh_call "${cmd}")"
+  if [[ "${cls}" != "read" ]]; then
+    reasons+="permission read classifies as ${cls}, expected read"$'\n'
+  fi
+  after="${window#*.permissions.push}"
+  for m in "${PERMISSION_FAIL_CLOSED_MARKERS[@]}"; do
+    if [[ "${after}" != *"${m}"* ]]; then
+      reasons+="fail-closed marker missing after the read: ${m}"$'\n'
+    fi
+  done
+  [[ -z "${reasons}" ]] || { printf '%s' "${reasons}"; return 1; }
+  return 0
+}
+
+# row: label | doc | re-fetch anchor | first-write anchor | heading
+PERMISSION_DOC_LABELS=("refine/SKILL.md" "refine/codex.md")
+PERMISSION_DOC_PATHS=("${REFINE_SKILL}" "${REFINE_CODEX}")
+PERMISSION_REFETCH_ANCHORS=(
+  'gh issue view <number> --repo <owner>/<repo> --json milestone,labels > ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-parent-meta.json'
+  "Before any of those writes, re-fetch the parent's milestone/labels"
+)
+PERMISSION_WRITE_ANCHORS=('#### Ownership claim (first write)' 're-verify exclusive ownership')
+PERMISSION_HEADINGS=('#### Write permission re-check (read-only — before the first write)' '')
+
+PERMISSION_COPY_DIR="$(mktemp -d)" || { fail "mktemp -d failed for the permission re-check broken copies"; PERMISSION_COPY_DIR=""; }
+if [[ -n "${PERMISSION_COPY_DIR}" ]]; then
+  for idx in "${!PERMISSION_DOC_LABELS[@]}"; do
+    label="${PERMISSION_DOC_LABELS[idx]}"
+    doc="${PERMISSION_DOC_PATHS[idx]}"
+    refetch="${PERMISSION_REFETCH_ANCHORS[idx]}"
+    write="${PERMISSION_WRITE_ANCHORS[idx]}"
+    heading="${PERMISSION_HEADINGS[idx]}"
+
+    reason="$(check_permission_recheck "${doc}" "${refetch}" "${write}" "${heading}")"; rc=$?
+    assert_ok "${rc}" "${label}: write-permission re-check contract: ${reason}"
+
+    # Broken copies: "<mode>|<expected reason substring>". Each mutates a
+    # COPY of the real doc and must be rejected for exactly its own reason.
+    doc_text="$(cat "${doc}")" || { fail "${label}: cannot read doc for broken-copy self-tests"; continue; }
+    without_cmd="${doc_text//"${PERMISSION_READ_CMD}"/}"
+    declare -A broken=(
+      [drop-read]="${without_cmd}"
+      [read-before-refetch]="${PERMISSION_READ_CMD}"$'\n\n'"${without_cmd}"
+      [read-after-first-write]="${without_cmd}"$'\n\n'"${PERMISSION_READ_CMD}"
+      [wrong-endpoint]="${doc_text//"${PERMISSION_READ_CMD}"/gh api user --jq .permissions.push}"
+      [write-classified-read]="${doc_text//"${PERMISSION_READ_CMD}"/"${PERMISSION_READ_CMD} --method POST"}"
+    )
+    declare -A expect=(
+      [drop-read]="permissions.push read not found between the re-fetch and the first write"
+      [read-before-refetch]="permissions.push read not found between the re-fetch and the first write"
+      [read-after-first-write]="permissions.push read not found between the re-fetch and the first write"
+      [wrong-endpoint]="permission read is [gh api user --jq .permissions.push]"
+      [write-classified-read]="permission read classifies as write"
+    )
+    if [[ -n "${heading}" ]]; then
+      broken[drop-heading]="${doc_text//"${heading}"/}"
+      expect[drop-heading]="heading missing between the re-fetch and the first write"
+    fi
+    for marker in "${PERMISSION_FAIL_CLOSED_MARKERS[@]}"; do
+      broken["drop-marker:${marker}"]="${doc_text//"${marker}"/}"
+      expect["drop-marker:${marker}"]="fail-closed marker missing after the read: ${marker}"
+    done
+    copy_n=0
+    for mode in "${!broken[@]}"; do
+      copy_n=$((copy_n+1))
+      copy="${PERMISSION_COPY_DIR}/${idx}-${copy_n}.md"
+      printf '%s\n' "${broken[${mode}]}" > "${copy}" || { fail "${label}: cannot write broken copy ${mode}"; continue; }
+      reason="$(check_permission_recheck "${copy}" "${refetch}" "${write}" "${heading}")"; rc=$?
+      assert_reason_contains "${rc}" "${reason}" "${expect[${mode}]}" \
+        "${label}: broken copy [${mode}] must be rejected by check_permission_recheck"
+    done
+    unset broken expect
+  done
+  rm -rf "${PERMISSION_COPY_DIR}"
+fi
+
 echo "refine-write-order.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

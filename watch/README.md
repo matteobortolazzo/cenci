@@ -368,7 +368,7 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
 | `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
 | `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Prints no `remote-control:` line and writes no Remote Control record; on Herdr Core a numbered launch is still tracked like any other (see [Tracked launches](#tracked-launches-on-herdr-core)). Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
-| `--json` | Only when Remote Control is requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. When nothing requests Remote Control (no flag, the key off or absent, or `--no-remote-control`), when a config request turns out ineligible for the launch, or together with `--dry-run` (a dry run has no run state), it exits `2` before anything spawns with one stderr line (`cenci run: --json needs a Remote Control run: ...` for the first two) |
+| `--json` | `refine` and `implement` only, for a tracked run: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, `verdict`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. On Herdr Core that is every tracked launch (see [Tracked launches](#tracked-launches-on-herdr-core)), with or without Remote Control: `requestedBy` is `none` when nothing requested it, including `--no-remote-control` and a config request the launch declines (`--agent codex`, `--unattended`), which prints its `remote-control: off: <reason>` line on stderr and still launches. On tmux it needs Remote Control requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`. Exit `2` before anything spawns, with nothing on stdout, together with `--dry-run` (a dry run has no run state), for an untracked Herdr launch, for a Herdr launch of a workflow other than `refine` or `implement` (such as a tracked `ci-repair`), and for a tmux launch with no Remote Control request or whose config request is ineligible. The stderr line starts `cenci run: --json needs a tracked run:` and then says why (`--json reports refine and implement runs only`; `this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, a GitHub origin remote, and the host or the built-in sandboxCommand)`; or on tmux what to pass or set) |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
 | `--dry-run` | Print the resolved session, window name, command, and template provenance without spawning; refusals (missing template, unsatisfied sandbox, disabled agent) still fail, but the host Codex adapter check does not run (the installed plugin is not inspected) |
@@ -392,12 +392,14 @@ such as `42-refine-d782c874`, because Core keeps `--name` unique among live
 terminals: the same issue number in two repositories launches in both, each with
 its own record. A repeat call finds the run: it launches nothing and prints
 `active: <terminal name>` or `starting: <terminal name>` with a
-`reopen: ... herdr-core attach <address>` line and exits `0`; a run it cannot
+`reopen:` line and exits `0` (on Herdr the line names the terminal to open in Herdr
+Mobile and ends with `herdr-core attach <address>`); a run it cannot
 prove (a backend that cannot be read, a process it cannot see) exits `1` with
 `cenci run: unknown: <reason>` and a recovery line on stderr, and launches
 nothing. A timeout, a launcher killed by a signal or an unreadable launch receipt
-keeps the reservation, so the next call never duplicates the run. `--json` stays
-Remote Control only.
+keeps the reservation, so the next call never duplicates the run. `--json` reports
+every tracked `refine` or `implement` launch, with or without Remote Control (see
+[Reopening an existing run](#reopening-an-existing-run)).
 
 Every other Herdr launch stays untracked and keeps today's launch: free-text
 tickets, `review`, `address-review`, `configure` and other workflows, a repository
@@ -642,7 +644,8 @@ Only the `refine` and `implement` workflows read it: `cenci run review <number>`
 every other workflow print no `remote-control:` line and reserve nothing.
 
 - **A config request is soft.** When the launch is ineligible for Remote Control,
-  it still runs without it, reserves no refine-run record, exits with the plain
+  it still runs without it, reserves no Remote Control record (a tracked Herdr
+  launch is still reserved like any ordinary one), exits with the plain
   run's status and prints exactly one stderr line `remote-control: off: <reason>`.
   The reasons are fixed, URL-free strings: `not supported with --unattended`,
   `not supported without the sandbox (--no-sandbox)`,
@@ -664,11 +667,18 @@ every other workflow print no `remote-control:` line and reserve nothing.
   config request the launch cannot honor), so a plain `cenci run implement --dry-run`
   now ends with `remote-control source: off`. Other workflows, dispatch and babysit
   print no source line. A dry run reserves nothing in any case. The `--json` object carries
-  the same fact as `requestedBy` (`flag` or `config`) in every state.
-- **`--json` follows the request.** `--json` is accepted without
-  `--remote-control` when the key requests Remote Control. When nothing requests it,
-  or the config request is ineligible, `--json` exits `2` with one stderr line
-  `cenci run: --json needs a Remote Control run: ...` and starts nothing.
+  the same fact as `requestedBy` (`flag`, `config` or `none`) in every state.
+- **`--json` follows the tracked run, not the request.** On Herdr Core `--json`
+  is accepted for every tracked `refine` or `implement` launch, whether or not Remote
+  Control was requested, and `requestedBy` is `none` when it was not (see
+  [Reopening an existing run](#reopening-an-existing-run)). A config request the
+  launch declines (`--agent codex`, `--unattended` with the key on) used to exit `2`
+  under `--json`; it now launches, prints the `remote-control: off: <reason>` line on
+  stderr and reports one object with `requestedBy` `none`, and `--json
+  --no-remote-control` is accepted the same way. On tmux `--json` still needs
+  Remote Control requested by the flag or the key: when nothing requests it, or the
+  config request is ineligible, it exits `2` with one stderr line
+  `cenci run: --json needs a tracked run: ...` and starts nothing.
 - **`R` shows no result lines.** The board's `R` action has no terminal, so with
   the key on it requests Remote Control but its `launched`, `active:`, `starting:`
   and `reopen:` lines and any `remote-control: off:` line are discarded. Use `M`
@@ -750,8 +760,10 @@ Running `cenci run refine <number> --remote-control` again, or plain
 that already has a refinement does not start a second interview. The same holds for
 `cenci run implement <number> --remote-control`, or plain `cenci run implement <number>`
 when `remoteControl.implement` is `true`, for an issue that already has an implement
-run: it does not start a second one. This section describes both; the examples show
-a refine run, and an implement run differs only in the names given below. Before it
+run: it does not start a second one. On Herdr Core the same holds for an ordinary
+launch with no Remote Control, which is tracked too (see
+[Tracked launches](#tracked-launches-on-herdr-core)). This section describes all of
+them; the examples show a refine run, and an implement run differs only in the names given below. Before it
 spawns anything the command reserves the run in a record under
 `$XDG_STATE_HOME/cenci/refine-runs/` (default `~/.local/state/cenci/refine-runs/`),
 one file per repository, number and workflow (the directory name and record schema 3
@@ -806,12 +818,13 @@ in the dispatch capacity ledger: that result is `active`, launches nothing and
 has no terminal handle to attach to.
 
 Without `--json`, a `launched` run prints what it always printed. An `active` or
-`starting` run prints `<state>: <session name>` and a `reopen:` line on stdout (a
-tracked launch with no Remote Control has no session name, so it prints the terminal
-name and a reopen line that only names `herdr-core attach <address>`).
+`starting` run prints `<state>: <session name>` and a `reopen:` line on stdout (an
+ordinary run, with no Remote Control, has no session name, so it prints
+`active: <terminal name>` or `starting: <terminal name>` and then its reopen line).
 An `unknown` run prints `cenci run: unknown: <reason>` and a `recovery:` line on
 stderr. With `--json`, stdout carries exactly one object and nothing else, with
-the same 15 keys in every state. A key that does not apply is JSON `null`:
+the same 16 keys in every state. A key that does not apply is JSON `null`, except
+`sessionName` and `nativeUrlNote`, which are empty strings for an ordinary run:
 
 ```json
 {
@@ -832,22 +845,33 @@ the same 15 keys in every state. A key that does not apply is JSON `null`:
     "address": "t3"
   },
   "ticketState": null,
-  "reopen": "open \"acme/widgets #42\" in the Claude app, or attach the terminal: herdr-core attach t3",
+  "reopen": "open \"acme/widgets #42\" in the Claude app, or open the terminal \"42-refine-d782c874\" at t3 in Herdr Mobile (Inbox or Search), or attach the terminal: herdr-core attach t3",
   "recovery": null,
   "nativeUrl": null,
   "nativeUrlNote": "no native URL is captured: the installed client exposes only the in-app name and the terminal handle (open \"acme/widgets #42\" in the Claude app, or attach the terminal)",
   "launchId": "0123456789abcdef0123456789abcdef",
-  "requestedBy": "flag"
+  "requestedBy": "flag",
+  "verdict": "verified"
 }
 ```
 
-(The command prints it on one line.) The fields:
+(The command prints it on one line.) For an ordinary Herdr run, `sessionName` and
+`nativeUrlNote` are `""`, `requestedBy` is `none` and `reopen` names the terminal
+only:
+
+```json
+{ "state": "active", "sessionName": "", "nativeUrlNote": "", "requestedBy": "none", "verdict": "verified",
+  "reopen": "open the terminal \"42-refine-d782c874\" at t3 in Herdr Mobile (Inbox or Search), or attach the terminal: herdr-core attach t3" }
+```
+
+(Every other key is as above.) The fields:
 
 - `state`, `previous`, `runner`: as above.
 - `repo`, `issue`, `workflow`, `sessionName`: the GitHub `origin` repository as
   `owner/name`, the ticket number, the workflow (`refine` or `implement`), and the
   in-app name `<owner>/<repo> #<number>` for refine or
-  `<owner>/<repo> #<number> implement` for implement.
+  `<owner>/<repo> #<number> implement` for implement; `sessionName` is `""` for a
+  run with no Remote Control, which has no Claude app session.
 - `terminal`: always the same seven keys, an empty string when one does not
   apply: `backend` (`tmux` or `herdr`), `name` (`<number>-refine` or
   `<number>-implement` on tmux, `<number>-refine-<8 hex>` or `<number>-implement-<8 hex>`
@@ -856,24 +880,34 @@ the same 15 keys in every state. A key that does not apply is JSON `null`:
   `address`. `launchId` is the run's launch ID, the value the session's
   `CENCI_RUN_LAUNCH_ID` carries so cenci can tell its own live process from a
   reused terminal; it is an empty string when there is no record to name.
-- `requestedBy`: who asked for Remote Control, `flag` for `--remote-control` or
-  `config` for `remoteControl.refine` or `remoteControl.implement`; the same value
-  in every state.
+- `requestedBy`: who asked for Remote Control, `flag` for `--remote-control`,
+  `config` for `remoteControl.refine` or `remoteControl.implement`, or `none` for a
+  tracked launch that requested none; the same value in every state.
+- `verdict`: what the evidence behind the result proves, one of `pending`,
+  `verified`, `exited` and `unknown`. It is derived from the run's evidence when the
+  result is built and never stored, so the record stays at schema 3. `pending` is a
+  `launched` or `starting` run, `verified` a Herdr `active` run whose evidence all
+  matched, and `unknown` an `unknown` result, a tmux `active` run and an `active`
+  dispatch worker. `exited` is part of the set but `cenci run` never prints it: a run
+  with a proven exit is relaunched and reported `launched`, with `previous`
+  `finished`.
 - `ticketState`: `open` or `closed`, read again from GitHub only when
   `previous` is `finished`; otherwise `null`.
 - `reopen`: how to get back into the run (see below), `null` for `unknown` and for a
   `worker`.
 - `recovery`: the instruction for an `unknown` result, `null` for every other state.
 - `nativeUrl` and `nativeUrlNote`: always `null` and a fixed sentence (see
-  **No native URL** below).
+  **No native URL** below), the sentence `""` for a run with no Remote Control.
 
 **Exit codes.** `0` for `launched`, `active` and `starting`; `1` for `unknown`,
 and for any failure before a window or terminal exists (a refusal such as a
 missing template, no GitHub `origin`, a `new-window` or `herdr-core run` error,
 an unresolvable sandbox container); `2` for a usage error, including
-`--remote-control` together with `--no-remote-control`, `--json` when nothing
-requests Remote Control (or the config request is ineligible) or together with
-`--dry-run`, always before anything spawns; `3` for a partial launch, where the window or terminal exists
+`--remote-control` together with `--no-remote-control`, and `--json` together with
+`--dry-run`, for an untracked Herdr launch, for a Herdr launch of a workflow other than
+`refine` or `implement`, or on tmux when nothing requests Remote Control (or the
+config request is ineligible), always before anything spawns and with nothing on stdout
+(the stderr line starts `cenci run: --json needs a tracked run:`); `3` for a partial launch, where the window or terminal exists
 but a later step failed. A failure other than the four states prints its usual
 stderr line with its exit code and **no JSON**. After a failure before anything
 exists the reservation is released, so the next call launches. After exit `3`
@@ -882,16 +916,24 @@ second launch. An exit `1` from an unconfirmed spawn (unexpected tmux output, a
 timeout, an unreadable Herdr receipt, or a launcher killed by a signal) keeps the
 record the same way, because the window or terminal may already exist.
 
-**Reopening.** For `active` and `starting`, the `reopen` line names the in-app
-session and the terminal: open `<owner>/<repo> #<number>` (for implement,
-`<owner>/<repo> #<number> implement`) in the Claude app, or
-on tmux attach with `tmux -S <socket> attach -t =<session>:<window id>` (the
-socket and window id are the recorded ones; the target is shell-quoted only
-when it needs it, for example a session name with a space, so an ordinary name
-prints as in the `reopen` example above), or on Herdr run
-`herdr-core attach <address>`. CI runs that exact printed line against a real
-tmux in `TestReopenLineAttachesOnRealTmux`. Phone and terminal share one
-conversation, as above.
+**Reopening.** For `active` and `starting`, the `reopen` line names where to get
+back into the run. A Remote Control run starts with the in-app session: open
+`<owner>/<repo> #<number>` (for implement, `<owner>/<repo> #<number> implement`) in
+the Claude app, or use the terminal text. On Herdr the terminal text names the Core
+terminal to open in Herdr Mobile, Inbox or Search: `open the terminal "<name>" at
+<address> in Herdr Mobile (Inbox or Search), or attach the terminal: herdr-core attach
+<address>`. No Claude app is needed for an ordinary run, whose line is only that
+terminal text. A `starting` run
+with no recorded address yet gets `open the terminal "<name>" in Herdr Mobile (Inbox
+or Search)` with no attach command, so `reopen` can be non-null there. On tmux it
+attaches with `tmux -S <socket> attach -t =<session>:<window id>` (the socket and
+window id are the recorded ones; the target is shell-quoted only when it needs it,
+for example a session name with a space, so an ordinary name prints as in the
+`reopen` example above). CI runs that exact printed line against a real tmux in
+`TestReopenLineAttachesOnRealTmux`. Phone and terminal share one conversation, as
+above. A repeat call against an `active` run spawns nothing and reads no ticket
+outcome, so it makes no model turn and loads no context again
+(see [the first-launch vs reopen comparison](../docs/claude-pilot-evidence.md#first-launch-vs-reopen)).
 
 **`unknown`: close the terminal or wait, then re-run.** An unknown result means the
 run's state was not proven, so a terminal may or may not exist. It starts no further

@@ -136,7 +136,14 @@ children+links → Pass 2 → Refined/-Working → ui:visual-check (see `### Wri
 at the end of this file). For that Refined step,
 on a re-refine the already-present Refined label is first removed, then re-added.
 Before any of those writes, re-fetch the parent's milestone/labels
-(unconditionally, even on a parent-only run) and re-verify exclusive ownership; a conflict on
+(unconditionally, even on a parent-only run). Right after that re-fetch, and before the ownership
+claim, re-check the authenticated login's write permission: run
+`gh api repos/<owner>/<repo> --jq .permissions.push` as its own call, never combined with another
+command. The value must be exactly `true`; any value other than exactly `true` (`false`, empty or
+`null`), or the read fails (non-zero exit, no output), STOPs the run with zero GitHub writes — report
+that the login cannot write to `<owner>/<repo>` (or that its permission could not be read) and that
+re-running `$cenci:refine <ticket>` after fixing the access or authentication is how to retry; never
+assume `true`. Then re-verify exclusive ownership; a conflict on
 the re-verify stops with zero writes, same as the pre-confirm check. Diff the re-fetched labels
 against the gate-time snapshot: **authorization-sensitive drift** (`automerge:ok`, `Browser`, or
 `ui:visual-check` changed on the parent) stops the run with zero writes and requires a fresh refinement run from scratch — no in-session re-gate; **cosmetic drift** (milestone,

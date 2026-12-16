@@ -2571,6 +2571,65 @@ func TestRunRequireRemoteControlRefusesALaunchThatRequestsNone(t *testing.T) {
 	}
 }
 
+// #1743: on Herdr Core, RequireRemoteControl (`--json`) follows the tracking
+// decision instead of the Remote Control request: every tracked refine or implement
+// launch is accepted with requestedBy none when nothing requested Remote Control,
+// including a config request the launch declined (agent codex, --unattended), which
+// launches and prints the off line where tmux refuses it. An untracked launch and a
+// tracked workflow other than refine and implement are refused before anything is
+// reserved or spawned.
+func TestRunRequireRemoteControlOnHerdrFollowsTheTrackingDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		set          func(t *testing.T, o *Opts)
+		refusal      string // empty: accepted
+		offLine      bool
+	}{
+		{"accepted: ordinary refine", `{}`, nil, "", false},
+		{"accepted: ordinary implement", `{}`, func(_ *testing.T, o *Opts) { o.Workflow = "implement" }, "", false},
+		{"accepted: --no-remote-control with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.NoRemoteControl = true }, "", false},
+		{"accepted: config request declined for agent codex", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Agent = "codex" }, "", true},
+		{"accepted: config request declined for --unattended", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Unattended = true }, "", true},
+		{"refused: free-text ticket", `{}`, func(_ *testing.T, o *Opts) { o.Ticket = "tidy the readme" }, "untracked", false},
+		{"refused: no GitHub origin", `{}`, func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") }, "untracked", false},
+		{"refused: tracked ci-repair", `{}`, func(_ *testing.T, o *Opts) { o.Workflow = "ci-repair" }, "refine and implement", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+
+			res, err := h.run(h.cenciRun(tc.config, func(o *Opts) {
+				o.RequireRemoteControl = true
+				if tc.set != nil {
+					tc.set(t, o)
+				}
+			}))
+
+			if tc.refusal != "" {
+				if !errors.Is(err, ErrRemoteControlRequired) || errors.Is(err, ErrWindowSpawned) ||
+					!strings.Contains(err.Error(), "--json needs a tracked run") || !strings.Contains(err.Error(), tc.refusal) {
+					t.Fatalf("Run err = %v, want ErrRemoteControlRequired naming %q", err, tc.refusal)
+				}
+				if calls := h.calls(); len(calls) != 0 || h.ledger.peeks != 0 || len(h.issued) != 0 {
+					t.Errorf("herdr-core calls = %v, ledger peeks = %d, launch IDs = %d, want nothing reserved or spawned", calls, h.ledger.peeks, len(h.issued))
+				}
+				h.requireNoRecordFile()
+				return
+			}
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			requireState(t, res, StateLaunched)
+			if res.RequestedBy != RequestedByNone || res.SessionName != "" {
+				t.Errorf("requestedBy = %q, session = %q, want none and no session", res.RequestedBy, res.SessionName)
+			}
+			if got := strings.Contains(h.warn.String(), "remote-control: off: "); got != tc.offLine {
+				t.Errorf("stderr = %q, want the off line: %v", h.warn.String(), tc.offLine)
+			}
+		})
+	}
+}
+
 // P24: the keys mean refine and implement only (#1704). Another workflow prints no
 // remote-control text, in a dry run or a real one, and reserves nothing, whichever
 // key is on.

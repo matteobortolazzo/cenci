@@ -30,7 +30,7 @@ Cards in Refined, Planned and In Review do not offer `Refine in Claude`. Only `N
 The terminal shows one of these before the Enter prompt:
 
 - **Launched.** The run started. stderr carries `remote-control: requested as "<owner>/<repo> #<n>"` and the prompt line. This says Remote Control was requested, not that a phone connected: Claude's own `/rc active` indicator in the session terminal is the truth. Exit status 0.
-- **`active: <owner>/<repo> #<n>` or `starting: <owner>/<repo> #<n>`.** A run for this story already exists, or is about to be proven working. Nothing new was launched. A `reopen:` line names the session in the Claude app and the `tmux ... attach` command for the terminal. Exit status 0.
+- **`active: <owner>/<repo> #<n>` or `starting: <owner>/<repo> #<n>`.** A run for this story already exists, or is about to be proven working. Nothing new was launched. A `reopen:` line names the session in the Claude app and the terminal. On Herdr that is the terminal to open in Herdr Mobile and the `herdr-core attach <address>` command, and on `--backend tmux` the `tmux ... attach` command. Exit status 0.
 - **`unknown: <reason>`** (printed after the prefix "cenci run:"). cenci cannot prove the state of the run and kept its record, so a terminal may or may not exist. A `recovery:` line says what to do: close the terminal named `<n>-refine`, or wait for the backend that could not be read, then press `M` again. When a launch was refused after its terminal opened (the reservation was no longer held when the launch was confirmed), the terminal is still running but no record tracks it, and the `recovery:` line says to close it before pressing `M` again. Exit status 1.
 
 A run config (`$XDG_CONFIG_HOME/cenci/config.json`) that sets `"sandbox": false` is refused with a line that starts with "cenci run:" and says `not supported without the sandbox`, and exit status 2. A checkout with no GitHub `origin` shows the refusal line, exits 1 and creates no window.
@@ -61,9 +61,35 @@ When the card leaves `New` while the interview is still waiting for an answer, t
 
 ## Falling back to the terminal
 
-If remote access drops, or the login is not eligible for Remote Control, the interview is still running locally. Copy the `tmux ... attach` command from the `reopen:` line and run it on the host to answer in the same terminal. A login without Remote Control eligibility still starts the local interview; only the phone handoff is missing.
+If remote access drops, or the login is not eligible for Remote Control, the interview is still running locally. Copy the attach command from the `reopen:` line (`herdr-core attach <address>` on Herdr, the `tmux ... attach` command with `--backend tmux`) and run it on the host to answer in the same terminal. A login without Remote Control eligibility still starts the local interview; only the phone handoff is missing.
 
 A phone disconnect is invisible to cenci. While the run is alive the result stays `active`. Check Claude's `/remote-control` status in the session terminal.
+
+## Reopen an ordinary refinement from Herdr Mobile
+
+A refinement started without Remote Control (plain `cenci run refine <n>` with the key off, `--no-remote-control`, or a launch that declined the request) has no Claude app session, and none is needed. It runs in a Herdr Core terminal, and running the same command again gets you back into it instead of starting a second interview. On Herdr every numbered `refine` and `implement` launch in a GitHub repository is tracked this way.
+
+Run `cenci run refine <n>` again from a terminal. It prints a state line and a `reopen:` line:
+
+```
+active: 42-refine-d782c874
+reopen: open the terminal "42-refine-d782c874" at t3 in Herdr Mobile (Inbox or Search), or attach the terminal: herdr-core attach t3
+```
+
+Open the terminal named in the `reopen:` line in Herdr Mobile, from the Inbox or by searching for its name, and answer there. On the host, `herdr-core attach <address>` reaches the same terminal. A Remote Control run adds `open "<owner>/<repo> #<n>" in the Claude app, or` in front of the same text.
+
+What the state line means:
+
+- **`active`.** The run is working: Herdr Core still has the recorded terminal, its process is unchanged and the agent process carries the run's launch ID. Nothing was launched and no ticket outcome was read. Closing the phone viewer leaves it `active`. Exit status 0.
+- **`starting`.** The run is reserved or launched but not proven working yet. Nothing new was launched. Until its terminal address is recorded, the `reopen:` line gives only `open the terminal "<name>" in Herdr Mobile (Inbox or Search)`, with no attach command. Exit status 0.
+- **`unknown`.** cenci cannot prove the state (Core unreachable, the address now names another terminal, the Core instance changed, or a host launch with no process evidence). Nothing is launched and the record is kept, so a second interview cannot start. The `recovery:` line on stderr says which terminal to close or to wait for, then run the command again. Exit status 1.
+
+A new terminal starts only after the old terminal and every process of its launch are proven gone.
+
+The same facts are available as one JSON object with `cenci run refine <n> --json` (`requestedBy` is `none` and `sessionName` is empty for an ordinary run, and `verdict` says what the evidence proves). See [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The first launch spawns one terminal and a reopen of an active run spawns none; see [first launch vs reopen](claude-pilot-evidence.md#first-launch-vs-reopen).
+
+- **`R` shows no result lines yet.** The board's `R` action has no terminal of its own, so its `launched`, `active:`, `starting:` and `reopen:` lines are discarded until #1747. Pressing `R` twice still creates one terminal. Use `M`, or run the command in a terminal, to see the lines.
+- **`M` after an ordinary `R`.** The run record does not store whether Remote Control was requested, so an `M` for an issue that an ordinary `R` already launched prints the Claude app clause for a session that does not exist. Open the Herdr terminal named in the `reopen:` line instead.
 
 ## Making `R` request Remote Control
 
@@ -76,9 +102,9 @@ A phone disconnect is invisible to cenci. While the run is alive the result stay
 Absent or `false` means off, which is today's behavior. The object also accepts an `implement` key, which `cenci run implement <n>` reads the same way (see [Implementing from the Claude app](#implementing-from-the-claude-app)). A malformed value, such as `"remoteControl": true`, makes `cenci run` fail with `parsing config <path>` and launch nothing. Only `cenci run` reads the keys. Dispatch, babysit, other workflows and `cenci remote` ignore them.
 
 - **Same launch as `M`.** With the key on and an eligible launch (agent `claude`, the sandbox, an attended run, a numeric ticket, the built-in refine template, a GitHub `origin`), `R` launches with the same `<owner>/<repo> #<n>` session name `M` uses, and a second press starts nothing while that run is `active` or `starting` (see the last point for where its `reopen:` line shows). `R` runs the host's `defaultAgent`: with Codex it starts a plain run (see the next point), so use `M` to get Claude.
-- **A launch that cannot request it still runs.** With the key on, an ineligible launch (Codex, `--unattended`, no sandbox, a non-numeric ticket, a config that overrides the Claude refine template or `sandboxCommand`, an inherited `CENCI_ATTENDED` other than `1`, or no GitHub `origin`) starts without Remote Control, writes no refine-run record and prints one stderr line, `remote-control: off: <reason>`. The exit status is the plain run's. An explicit `--remote-control` stays strict: an unsupported combination exits 2 and a missing `origin` exits 1, whatever the key says.
+- **A launch that cannot request it still runs.** With the key on, an ineligible launch (Codex, `--unattended`, no sandbox, a non-numeric ticket, a config that overrides the Claude refine template or `sandboxCommand`, an inherited `CENCI_ATTENDED` other than `1`, or no GitHub `origin`) starts without Remote Control, writes no Remote Control record (on Herdr it is still tracked like any ordinary launch, see [Reopen an ordinary refinement from Herdr Mobile](#reopen-an-ordinary-refinement-from-herdr-mobile)) and prints one stderr line, `remote-control: off: <reason>`. The exit status is the plain run's. An explicit `--remote-control` stays strict: an unsupported combination exits 2 and a missing `origin` exits 1, whatever the key says.
 - **`--no-remote-control`** (refine and implement only) turns the request off for one run when the matching key is on. Combined with `--remote-control` it exits 2 with one usage line saying `--remote-control` conflicts with `--no-remote-control`.
-- **Where the request came from.** `--dry-run` prints `remote-control source: flag`, `config` or `off` after the unchanged `remote-control: requested as ...` line. With `--json`, the result object carries `requestedBy` (`flag` or `config`).
+- **Where the request came from.** `--dry-run` prints `remote-control source: flag`, `config` or `off` after the unchanged `remote-control: requested as ...` line. With `--json`, the result object carries `requestedBy` (`flag`, `config`, or `none` for a tracked run that requested no Remote Control).
 - **`R` shows no result lines.** The key makes `R` request Remote Control, but `R` has no terminal, so the `launched`, `active:` and `starting:` lines, the `reopen:` line and any `remote-control: off:` line are discarded. Use `M`, or run `cenci run refine <n>` in a terminal, to see them. The session still appears by name in the Claude app.
 
 The source line, the `off:` line and `requestedBy` carry only the session name, the source and the reason, never a session link or login material. The README has the full contract: [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app).
