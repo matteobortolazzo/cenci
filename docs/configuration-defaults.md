@@ -172,15 +172,15 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `testCommand`, `projects[].testCommand` | `flow/skills/configure/references/config-schema.md` | detected from the stack | derived | Detection (#1752) |
 | `lintCommand`, `projects[].lintCommand` | `flow/skills/configure/references/config-schema.md` | detected from the stack, omitted when the stack has no lint row | derived | Detection (#1752) |
 | `gateCommand`, `projects[].gateCommand` | `flow/hooks/scripts/run-gate.sh` | omitted | advanced | None: see [health gates](health-gates.md) |
-| `serveCommand`, `projects[].serveCommand` | `flow/skills/configure/references/config-schema.md` | detected from the stack | derived | Detection (#1752) |
+| `serveCommand`, `projects[].serveCommand` | `flow/skills/configure/references/config-schema.md` | detected from the stack | derived | Board actions rendering (#1813) |
 | `stack.backend` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
 | `stack.frontend` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
 | `stack.testing` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
 | `projects` | `flow/skills/configure/references/config-schema.md` | detected for a monorepo | derived | Detection (#1752) |
-| `projects[].slug` | `flow/skills/configure/references/config-schema.md` | derived from the path | derived | Detection (#1752) |
+| `projects[].slug` | `flow/skills/configure/references/config-schema.md` | derived from the path | derived | Rendering (#1811) |
 | `projects[].path` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
-| `projects[].name` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
-| `projects[].description` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
+| `projects[].name` | `flow/skills/configure/references/config-schema.md` | detected | derived | Rendering (#1811) |
+| `projects[].description` | `flow/skills/configure/references/config-schema.md` | detected | derived | Rendering (#1811) |
 | `projects[].stack.framework` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
 | `projects[].stack.testing` | `flow/skills/configure/references/config-schema.md` | detected | derived | Detection (#1752) |
 | `projects[].boardKey` | `flow/skills/configure/phases/lazyboards.md` | derived per project | derived | Board actions rendering (#1813) |
