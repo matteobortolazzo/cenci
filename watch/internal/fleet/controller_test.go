@@ -3,11 +3,13 @@ package fleet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
@@ -210,5 +212,53 @@ func TestControllerReadOnlyStatusAndExplicitReconciliation(t *testing.T) {
 	}
 	if a, err := c.Ledger.List(); err != nil || len(a) != 1 || a[0].State != Idle {
 		t.Fatalf("reconcile lost exit: %+v, %v", a, err)
+	}
+}
+
+// Each slow call unblocks only when the healthy peer has been reached.
+// The deadline keeps a regression from hanging the suite.
+func TestControllerSlowPeersDoNotStarvePlacementOrInspection(t *testing.T) {
+	for _, inspect := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inspect=%t", inspect), func(t *testing.T) {
+			sim := &simulatedWorkers{inspect: Active}
+			c := demoController(t, sim)
+			fast := c.Workers[1]
+			c.Workers = nil
+			job := Job{Repo: demoRepo, Ticket: 20, Agent: "codex", Workflow: "refine"}
+			for i := range 8 {
+				name := fmt.Sprintf("slow-%d", i)
+				w := Worker{Name: name, ID: fmt.Sprintf("%032x", i+1), Slots: 1,
+					Agents: fast.Agents, Repos: map[string]string{demoRepo: "/srv/" + name}}
+				c.Machines[name] = herdr.Machine{Name: name, ID: w.ID, State: "connected"}
+				c.Workers = append(c.Workers, w)
+				if inspect {
+					slowJob := job
+					slowJob.Ticket = i + 1
+					reserveForTest(t, c.Ledger, slowJob, Candidate{Worker: w})
+				}
+			}
+			c.Workers = append(c.Workers, fast)
+			if inspect {
+				reserveForTest(t, c.Ledger, job, Candidate{Worker: fast})
+			}
+			reached := make(chan struct{})
+			c.Call = func(ctx context.Context, name, dir string, r Request) (Report, error) {
+				if name == fast.Name {
+					close(reached)
+					return sim.call(ctx, name, dir, r)
+				}
+				select {
+				case <-reached:
+				case <-ctx.Done():
+				}
+				return Report{}, errors.New("unresponsive peer")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			got, err := c.Run(ctx, job, fast.Name, true)
+			if err != nil || got.Worker != fast.Name || inspect && got.State != Active || !inspect && got.State != "planned" {
+				t.Fatalf("healthy worker was starved: %+v, %v", got, err)
+			}
+		})
 	}
 }

@@ -272,7 +272,9 @@ const (
 // evidence unless its container proves it dead, is Unknown. The same name and
 // created_ms with an unreadable instance or a gone process is Unknown, never
 // Exited. A reused pid alone never revokes anything, and an unreadable process
-// never proves an exit.
+// never proves an exit. For fleet runs Core can retain a finished terminal
+// after its program exits. That case needs a matching identity, a proven dead
+// host process and an empty launch probe in the sandbox.
 func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string) {
 	term, res := s.seams.Terminal(ctx, rec.Address)
 	if res == herdr.Unreachable {
@@ -307,6 +309,14 @@ func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string
 		return Unknown, "the run's Herdr terminal is gone or replaced but its launch processes cannot be proven gone"
 	case res == herdr.Present && ev.empty():
 		return Unknown, reasonNoEvidence
+	case s.fleet && res == herdr.Present && term.State == "finished" && term.Address == rec.Address &&
+		term.Pid == ev.pid && host.Gone && rec.Container != "":
+		// Different names or creation times already took the replacement
+		// branch above. A retained terminal is not an exit on its own.
+		if s.launchProcs(ctx, rec) == no {
+			return Exited, "the terminal program finished and all launch processes are gone"
+		}
+		return Unknown, "the terminal finished but launch processes may remain"
 	case seen != herdr.VerifyVerified:
 		return Unknown, reasonUnverified
 	case host.Gone || host.Start != ev.start:
@@ -352,6 +362,9 @@ func (s *Store) launchProcs(ctx context.Context, rec Record) verdict {
 func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string) {
 	if !capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
 		return Starting, "the reserving launcher is still running"
+	}
+	if s.fleet {
+		return Unknown, "the launcher exited before confirming this reservation"
 	}
 	if rec.Backend == BackendHerdr {
 		// The name probe can prove a terminal absent only if the launch names

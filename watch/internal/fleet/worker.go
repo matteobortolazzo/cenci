@@ -26,7 +26,7 @@ type workerHost struct {
 // Handle answers one request inside the checkout selected by Herdr. The worker
 // resolves all paths, templates and sandbox placement locally.
 func Handle(ctx context.Context, req Request, placement func(agent, dir string) (container, runtime string, err error)) (Report, error) {
-	host := workerHost{machines: herdr.Machines, runs: refinerun.New(refinerun.Dir(), refinerun.Options{}), run: run.RunResult}
+	host := workerHost{machines: herdr.Machines, runs: refinerun.NewForFleet(refinerun.Dir(), refinerun.Options{}), run: run.RunResult}
 	return host.handle(ctx, req, placement)
 }
 
@@ -42,9 +42,18 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 		}
 		return r, nil
 	}
+	// No spawn is possible until launch is called. A failed read during
+	// admission should not strand a new controller claim. A probe or inspect
+	// with the same read failure still has no trustworthy answer.
+	readFailure := func() (Report, error) {
+		if req.Action == "launch" {
+			return refuse("runtime")
+		}
+		return reply, nil
+	}
 	machines, err := host.machines(ctx)
 	if err != nil || ctx.Err() != nil {
-		return reply, nil
+		return readFailure()
 	}
 	if machines[""].ID != req.ID {
 		return refuse("identity")
@@ -75,7 +84,15 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 	}
 	rows, err := host.runs.Inventory(ctx)
 	if err != nil {
-		return reply, nil
+		// An unrelated damaged or changing record can invalidate the whole
+		// snapshot. Recover a replay from its own key before refusing.
+		if req.Action == "launch" {
+			row, err := host.runs.Inspect(ctx, runKey(req))
+			if err == nil && row.Record.LaunchID == req.LaunchID {
+				return inspectRun(req, reply, row), nil
+			}
+		}
+		return readFailure()
 	}
 	// A repeated launch may recover the same live locator. Never reuse its ID
 	// to start another terminal, even if the original run has exited.
@@ -86,7 +103,7 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 	}
 	ready, reason, err := workerCapacity(req, rows)
 	if err != nil || ctx.Err() != nil {
-		return reply, nil
+		return readFailure()
 	}
 	if reason != "" {
 		return refuse(reason)
@@ -101,7 +118,7 @@ func (host workerHost) handle(ctx context.Context, req Request, placement func(s
 		return refuse("full")
 	}
 	if ctx.Err() != nil {
-		return reply, nil
+		return readFailure()
 	}
 	return host.launch(ctx, opts, req, reply), nil
 }
@@ -141,8 +158,30 @@ func (host workerHost) launch(ctx context.Context, opts run.Opts, req Request, r
 		}
 		return reply
 	}
-	if !res.Tracked || res.LaunchID != req.LaunchID || res.Terminal.Backend != refinerun.BackendHerdr ||
-		!strings.EqualFold(res.Repo, req.Repo) || res.Issue != req.Ticket || res.Workflow != req.Workflow || res.Runner != req.Workflow {
+	if !res.Tracked || res.Terminal.Backend != refinerun.BackendHerdr ||
+		!strings.EqualFold(res.Repo, req.Repo) || res.Issue != req.Ticket || res.Workflow != req.Workflow {
+		return reply
+	}
+	if !attempt.held && res.LaunchID != req.LaunchID {
+		// Run can finish admission without an error or a reservation. The
+		// same empty ID after a lost confirmation is ambiguous and still
+		// has a held reservation, so it never reaches this branch.
+		switch {
+		case res.LaunchID == "" && res.Terminal.Address == "":
+			if res.State == run.StateActive && res.Runner == run.RunnerWorker {
+				reply.State, reply.Reason = "refused", "dispatch"
+			} else if res.State == run.StateUnknown && res.Runner == req.Workflow {
+				reply.State, reply.Reason = "refused", "runtime"
+			}
+		case res.State != run.StateLaunched && res.Runner == req.Workflow && validID(res.LaunchID):
+			row, err := host.runs.Inspect(ctx, runKey(req))
+			if err == nil && row.Record.LaunchID == res.LaunchID && row.Verdict != refinerun.VerdictExited {
+				reply.State, reply.Reason = "refused", "tracked"
+			}
+		}
+		return reply
+	}
+	if res.LaunchID != req.LaunchID || res.Runner != req.Workflow {
 		return reply
 	}
 	switch res.State {
@@ -165,8 +204,12 @@ func (host workerHost) launch(ctx context.Context, opts run.Opts, req Request, r
 	return reply
 }
 
+func runKey(req Request) refinerun.Key {
+	return refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: req.Workflow}
+}
+
 func (host workerHost) inspect(ctx context.Context, req Request, reply Report) Report {
-	row, err := host.runs.Inspect(ctx, refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: req.Workflow})
+	row, err := host.runs.Inspect(ctx, runKey(req))
 	if err != nil {
 		return reply
 	}

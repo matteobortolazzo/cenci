@@ -17,6 +17,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 )
 
 const workerLaunchID = "0123456789abcdef0123456789abcdef"
@@ -26,6 +27,7 @@ type workerFixture struct {
 	core     herdr.Result
 	log      string
 	starting bool
+	onProbe  func()
 }
 
 // Exercise real Git resolution, launch tracking and local capacity files. No
@@ -64,10 +66,19 @@ echo '{"address":"t1"}'
 	}
 	f.host.run = func(opts run.Opts, ctrl run.Controller) (run.RemoteResult, error) {
 		opts.EnsureDaemon = func() {}
+		if opts.Refine.Outcomes == nil {
+			opts.Refine.Outcomes = func(context.Context, ticketstate.Repo, int) ticketstate.OutcomeResult {
+				t.Fatal("unexpected ticket state lookup")
+				return ticketstate.OutcomeResult{}
+			}
+		}
 		return run.RunResult(opts, ctrl)
 	}
-	f.host.runs = refinerun.New(refinerun.Dir(), refinerun.Options{Seams: refinerun.Seams{
+	f.host.runs = refinerun.NewForFleet(refinerun.Dir(), refinerun.Options{Seams: refinerun.Seams{
 		Terminal: func(context.Context, string) (herdr.Terminal, herdr.Result) {
+			if f.onProbe != nil {
+				f.onProbe()
+			}
 			key := refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: req.Workflow}
 			return herdr.Terminal{Address: "t1", Name: key.TerminalName(), Pid: 4242, CreatedMs: 42, State: "live"}, f.core
 		},
@@ -392,10 +403,147 @@ func TestWorkerInspectDoesNotDependOnUnrelatedRuns(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.send(t, probeRequest(), "unknown", "")
+	f.send(t, req, Active, "") // Recover a replay without relying on the broken inventory.
+	fresh := req
+	fresh.LaunchID, fresh.Ticket = strings.Repeat("3", 32), req.Ticket+1
+	f.send(t, fresh, "refused", "runtime")
 	req.Action = "inspect"
 	f.send(t, req, Active, "")
 	f.core = herdr.Absent
 	f.send(t, req, Idle, "")
+	req.Action = "launch"
+	f.send(t, req, "unknown", "")
+	if args, err := os.ReadFile(f.log); err != nil || strings.Count(string(args), "\nrun\n") != 1 {
+		t.Fatal("replayed a launch with a damaged inventory")
+	}
+}
+
+func TestWorkerRefusesAdmissionReadFailureBeforeSpawn(t *testing.T) {
+	for _, mode := range []string{"machine", "config", "ledger", "changing inventory"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newWorkerFixture(t)
+			req := probeRequest()
+			req.Action, req.LaunchID = "launch", workerLaunchID
+			switch mode {
+			case "machine":
+				f.host.machines = func(context.Context) (map[string]herdr.Machine, error) {
+					return nil, errors.New("Core unavailable")
+				}
+			case "config":
+				workerConfig(t, "{")
+			case "ledger":
+				if err := capacity.NewStore(capacity.Dir()).WriteFile("ledger.json", []byte("{")); err != nil {
+					t.Fatal(err)
+				}
+			case "changing inventory":
+				f.send(t, req, Active, "")
+				req.Ticket, req.LaunchID = req.Ticket+1, strings.Repeat("3", 32)
+				f.onProbe = func() {
+					f.onProbe = nil
+					key := refinerun.Key{Repo: req.Repo, Issue: req.Ticket + 1, Workflow: req.Workflow}
+					_, err := f.host.runs.Reserve(t.Context(), key, refinerun.Launch{
+						LauncherPID: os.Getpid(), Backend: refinerun.BackendHerdr, LaunchID: strings.Repeat("4", 32),
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			call := f.host.run
+			f.host.run = func(opts run.Opts, ctrl run.Controller) (run.RemoteResult, error) {
+				if !opts.DryRun {
+					t.Fatal("launch attempted despite invalid admission")
+				}
+				return call(opts, ctrl)
+			}
+			f.send(t, req, "refused", "runtime")
+			if mode != "changing inventory" {
+				f.send(t, probeRequest(), "unknown", "")
+			}
+			req.Action = "inspect"
+			f.send(t, req, "unknown", "")
+		})
+	}
+}
+
+func TestWorkerRefusesFailedOutcomeBeforeReservation(t *testing.T) {
+	f := newWorkerFixture(t)
+	req := probeRequest()
+	req.Action, req.LaunchID = "launch", workerLaunchID
+	f.send(t, req, Active, "")
+	f.core = herdr.Absent
+	req.LaunchID = strings.Repeat("3", 32)
+	call, checked := f.host.run, false
+	f.host.run = func(opts run.Opts, ctrl run.Controller) (run.RemoteResult, error) {
+		opts.Refine.Outcomes = func(context.Context, ticketstate.Repo, int) ticketstate.OutcomeResult {
+			checked = true
+			return ticketstate.OutcomeResult{Err: errors.New("offline")}
+		}
+		return call(opts, ctrl)
+	}
+	f.send(t, req, "refused", "runtime")
+	if args, err := os.ReadFile(f.log); !checked || err != nil || strings.Count(string(args), "\nrun\n") != 1 {
+		t.Fatal("expected an offline outcome read and only the original launch")
+	}
+}
+
+type unconfirmedStore struct{ run.RunStore }
+
+func (unconfirmedStore) Confirm(refinerun.Key, string, string, refinerun.Placement) error {
+	return refinerun.ErrNotOwned
+}
+
+func TestWorkerLateAdmissionConflictsAndUncertainConfirmation(t *testing.T) {
+	for _, tc := range []struct{ mode, state, reason string }{
+		{"dispatch", "refused", "dispatch"},
+		{"unreadable ledger", "refused", "runtime"},
+		{"competing reservation", "refused", "tracked"},
+		{"same reservation", Pending, ""},
+		{"stale confirmation", "unknown", ""},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			f := newWorkerFixture(t)
+			req := probeRequest()
+			req.Action, req.LaunchID = "launch", workerLaunchID
+			call := f.host.run
+			f.host.run = func(opts run.Opts, ctrl run.Controller) (run.RemoteResult, error) {
+				if opts.DryRun {
+					return call(opts, ctrl)
+				}
+				switch tc.mode {
+				case "dispatch":
+					dec, err := capacity.NewLedger(capacity.Dir(), capacity.Options{}).Admit(capacity.Request{
+						Kind: capacity.KindImplement, Ticket: req.Ticket, Repo: req.Repo, Limits: capacity.Limits{Machine: 5},
+					})
+					if err != nil || !dec.Admitted {
+						t.Fatalf("seed dispatch reservation: %v, %s", err, dec.Reason)
+					}
+				case "unreadable ledger":
+					if err := capacity.NewStore(capacity.Dir()).WriteFile("ledger.json", []byte("{")); err != nil {
+						t.Fatal(err)
+					}
+				case "competing reservation", "same reservation":
+					id := req.LaunchID
+					if tc.mode == "competing reservation" {
+						id = strings.Repeat("b", 32)
+					}
+					key := refinerun.Key{Repo: req.Repo, Issue: req.Ticket, Workflow: req.Workflow}
+					if _, err := f.host.runs.Reserve(t.Context(), key, refinerun.Launch{
+						LauncherPID: os.Getpid(), Backend: refinerun.BackendHerdr, LaunchID: id,
+					}); err != nil {
+						t.Fatal(err)
+					}
+				case "stale confirmation":
+					opts.Refine.Store = unconfirmedStore{opts.Refine.Store}
+				}
+				return call(opts, ctrl)
+			}
+			f.send(t, req, tc.state, tc.reason)
+			if _, err := os.Stat(f.log); (tc.mode == "stale confirmation") != (err == nil) {
+				t.Fatalf("unexpected Core launch evidence: %v", err)
+			}
+		})
+	}
 }
 
 type unreleasedStore struct{ run.RunStore }

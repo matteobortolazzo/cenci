@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
 
 func TestInventoryEmptyStoreCreatesNothing(t *testing.T) {
@@ -101,6 +102,51 @@ func TestInventoryDeadReservationIsNotAnExit(t *testing.T) {
 		t.Fatalf("dead launcher inspect: %v, %v", row.State, err)
 	}
 	before.assertSame(t, dir)
+	fleet := NewForFleet(dir, Options{Seams: s.seams})
+	if row, err := fleet.Lookup(t.Context(), testKey()); err != nil || row.State != Unknown {
+		t.Fatalf("admission released a dead launcher while its child may still start: %+v, %v", row, err)
+	}
+	before.assertSame(t, dir)
+}
+
+func TestFleetRetainedTerminalNeedsFinishedIdentityAndBothProcessChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*world)
+		want   Verdict
+	}{
+		{"finished", func(*world) {}, VerdictExited},
+		{"live", func(w *world) { w.term.State = "live" }, VerdictUnknown},
+		{"lost", func(w *world) { w.term.State = "lost" }, VerdictUnknown},
+		{"different pid", func(w *world) { w.term.Pid++ }, VerdictUnknown},
+		{"different address", func(w *world) { w.term.Address = "t3" }, VerdictUnknown},
+		{"host still present", func(w *world) { w.envGone = false }, VerdictUnknown},
+		{"host unreadable", func(w *world) { w.envGone = false; w.host = HostState{} }, VerdictUnknown},
+		{"sandbox still running", func(w *world) { w.procs = 1 }, VerdictUnknown},
+		{"sandbox unreadable", func(w *world) { w.procsErr = sandbox.ErrUnreadableProcesses }, VerdictUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := healthyWorld()
+			w.term.State, w.envGone, w.procs = "finished", true, 0
+			tc.change(&w)
+			ordinary, dir := herdrRun(t, healthyWorld(), w, containerPlacement)
+			before := imageOf(t, dir)
+			if row, err := ordinary.Lookup(t.Context(), testKey()); err != nil || row.Verdict != VerdictUnknown {
+				t.Fatalf("ordinary lookup changed: %v, %v", row.Verdict, err)
+			}
+			fleet := NewForFleet(dir, Options{Seams: w.seams()})
+			if row, err := fleet.Inspect(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
+				t.Fatalf("inspection = %v, %v", row.Verdict, err)
+			}
+			if rows, err := fleet.Inventory(t.Context()); err != nil || len(rows) != 1 || rows[0].Verdict != tc.want {
+				t.Fatalf("inventory = %+v, %v", rows, err)
+			}
+			before.assertSame(t, dir)
+			if row, err := fleet.Lookup(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
+				t.Fatalf("admission = %v, %v", row.Verdict, err)
+			}
+		})
+	}
 }
 
 func TestInspectIsBoundedToOneUnchangedRecord(t *testing.T) {

@@ -17,13 +17,13 @@ func LoadWorkers(dir string) ([]Worker, error) {
 	}
 	data, exists, err := capacity.NewStore(dir).ReadLedgerFile("fleet.json")
 	if err != nil || !exists {
-		return nil, errors.New("cannot read trusted fleet.json; run cenci fleet machines and configure an owner-controlled registry")
+		return nil, errors.New("cannot read trusted fleet.json. Run cenci fleet machines and configure an owner-controlled registry")
 	}
 	var cfg struct {
 		Workers []Worker `json:"workers"`
 	}
 	if Decode(data, &cfg) != nil || len(cfg.Workers) < 1 || len(cfg.Workers) > 32 {
-		return nil, errors.New("invalid fleet.json; expected 1 to 32 workers")
+		return nil, errors.New("fleet.json must register 1 to 32 workers")
 	}
 	names, ids := make(map[string]bool), make(map[string]bool)
 	for i, w := range cfg.Workers {
@@ -45,7 +45,7 @@ func LoadWorkers(dir string) ([]Worker, error) {
 		for repo, path := range w.Repos {
 			key := strings.ToLower(repo)
 			if !ValidRepo(key) || !validDir(path) || repos[key] != "" {
-				return nil, errors.New("invalid fleet repo; use owner/name and an absolute checkout path")
+				return nil, errors.New("invalid fleet repo, use owner/name and an absolute checkout path")
 			}
 			repos[key] = path
 		}

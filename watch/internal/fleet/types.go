@@ -143,7 +143,7 @@ func (r Report) Valid(req Request) bool {
 		return req.Action != "probe" && herdr.ValidLocator("local", true, r.Address)
 	}
 	return r.Address == "" && (r.State == "unknown" ||
-		r.State == "refused" && req.Action != "inspect" ||
+		r.State == "refused" && r.Reason != "" && req.Action != "inspect" ||
 		r.State == Idle && req.Action == "inspect" ||
 		r.State == Pending && req.Action != "probe")
 }

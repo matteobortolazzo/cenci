@@ -180,9 +180,35 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 		len(status.Workers) != 2 || status.Workers[0].Used != 1 || status.Workers[1].Used != 1 {
 		t.Fatalf("status did not verify one active ticket per worker: %s", raw)
 	}
-	t.Cleanup(func() { run(0, "test", core, "kill", status.Assignments[1].Terminal) })
+	spareTerminal := status.Assignments[1].Terminal
+	t.Cleanup(func() {
+		if spareTerminal != "" {
+			run(0, "test", core, "kill", spareTerminal)
+		}
+	})
 	args[3] = "44"
 	run(1, "test", binaryPath, args...)
+	release := []string{"fleet", "release", "43", "--repo", "acme/widgets"}
+	run(1, "test", binaryPath, release...)
+	run(0, "test", core, "kill", spareTerminal)
+	spareTerminal = ""
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		raw = run(0, "test", binaryPath, "fleet", "reconcile", "--json")
+		if json.Unmarshal(raw, &status) != nil || len(status.Assignments) != 2 || status.Assignments[0] != second || len(status.Workers) != 2 {
+			t.Fatalf("reconcile lost a ticket: %s", raw)
+		}
+		if status.Assignments[1].State == "idle" && status.Workers[1].Used == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("exited worker still held a slot: %s", raw)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	run(0, "test", binaryPath, release...)
+	if raw := run(0, "test", binaryPath, append(args, "--dry-run")...); json.Unmarshal(raw, &plan) != nil || plan.Worker != "spare" {
+		t.Fatalf("could not reuse the free worker: %s", raw)
+	}
 	starts, err := os.ReadFile(filepath.Join(repo, ".git", "starts"))
 	id, argv, _ := strings.Cut(string(starts), "\n")
 	if err != nil || len(id) != 32 || argv != address+"\n"+repo+"\nopen\n--agent\ncodex\n--\n$cenci:implement 42\n" {

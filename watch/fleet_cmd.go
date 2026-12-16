@@ -39,7 +39,7 @@ func fleetError(err error) int {
 }
 
 func fleetUsage() int {
-	fmt.Fprintln(os.Stderr, "cenci fleet: invalid arguments; see cenci fleet --help")
+	fmt.Fprintln(os.Stderr, "cenci fleet: invalid arguments, see cenci fleet --help")
 	return 2
 }
 
@@ -53,7 +53,7 @@ func runFleet(args []string) int {
 		return 0
 	}
 	if inSandbox() {
-		return fleetError(errors.New("host only; run this command on the controller or worker host"))
+		return fleetError(errors.New("run this command on the controller or worker host"))
 	}
 	ctx := context.Background()
 	if verb == "worker" {
@@ -112,11 +112,11 @@ func runFleet(args []string) int {
 	if job.Ticket != 0 && job.Repo == "" {
 		dir, err := os.Getwd()
 		if err != nil {
-			return fleetError(errors.New("cannot read the current directory; use --repo owner/name"))
+			return fleetError(errors.New("cannot read the current directory, use --repo owner/name"))
 		}
 		id, github, err := ticketstate.ResolveLaunch(ctx, dir)
 		if err != nil || !github {
-			return fleetError(errors.New("cannot resolve a GitHub origin; use --repo owner/name"))
+			return fleetError(errors.New("cannot resolve a GitHub origin, use --repo owner/name"))
 		}
 		job.Repo = strings.ToLower(id.Repo.Owner + "/" + id.Repo.Name)
 	}

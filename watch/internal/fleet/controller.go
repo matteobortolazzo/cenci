@@ -52,23 +52,15 @@ func view(a Assignment) TicketView {
 	return v
 }
 
-// Bound a round of reads, including queued work. A slow peer cannot consume
-// the whole launch timeout or keep a disconnected peer's terminal current.
-func readRound(ctx context.Context, n int, read func(context.Context, int)) {
+// Allow one call per configured worker (at most 32) at a time. Every peer
+// gets the full deadline even if earlier peers do not respond.
+func (c Controller) readWorkers(ctx context.Context, read func(context.Context, int, Worker)) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var wg sync.WaitGroup
-	slots := make(chan struct{}, 8)
-	for i := range n {
-		select {
-		case slots <- struct{}{}:
-			wg.Go(func() {
-				defer func() { <-slots }()
-				read(ctx, i)
-			})
-		case <-ctx.Done():
-			wg.Wait()
-			return
+	for i, w := range c.Workers {
+		if c.connected(w) {
+			wg.Go(func() { read(ctx, i, w) })
 		}
 	}
 	wg.Wait()
@@ -100,14 +92,29 @@ func (c Controller) inspect(ctx context.Context, a Assignment) Report {
 
 // refresh projects unknown state for display while preserving the original
 // reservation on disk. A stale response never overwrites a newer generation.
-func (c Controller) refresh(ctx context.Context, persist bool) ([]Assignment, error) {
+func (c Controller) refresh(ctx context.Context, persist bool, focus Job) ([]Assignment, error) {
 	list, err := c.Ledger.List()
 	if err != nil {
 		return nil, err
 	}
+	queued := make(map[string][]int)
+	for i, a := range list {
+		if a.State == Idle {
+			continue
+		}
+		indices := append(queued[a.Worker], i)
+		if a.Repo == focus.Repo && a.Ticket == focus.Ticket {
+			// A requested ticket is first in line on its worker.
+			indices[0], indices[len(indices)-1] = i, indices[0]
+		}
+		queued[a.Worker] = indices
+	}
 	reports := make([]Report, len(list))
-	readRound(ctx, len(list), func(ctx context.Context, i int) {
-		if list[i].State != Idle {
+	c.readWorkers(ctx, func(ctx context.Context, _ int, w Worker) {
+		for _, i := range queued[w.Name] {
+			if ctx.Err() != nil {
+				break
+			}
 			reports[i] = c.inspect(ctx, list[i])
 		}
 	})
@@ -134,11 +141,7 @@ func (c Controller) refresh(ctx context.Context, persist bool) ([]Assignment, er
 
 func (c Controller) probe(ctx context.Context, job Job) []Report {
 	reports := make([]Report, len(c.Workers))
-	readRound(ctx, len(c.Workers), func(ctx context.Context, i int) {
-		w := c.Workers[i]
-		if !c.connected(w) {
-			return
-		}
+	c.readWorkers(ctx, func(ctx context.Context, i int, w Worker) {
 		j := job
 		if j.Repo == "" {
 			// Status checks capacity at a deterministic registered checkout.
@@ -160,7 +163,7 @@ func workerCandidate(w Worker, r Report) Candidate {
 }
 
 func (c Controller) Status(ctx context.Context, reconcile bool) (Summary, error) {
-	list, err := c.refresh(ctx, reconcile)
+	list, err := c.refresh(ctx, reconcile, Job{})
 	if err != nil {
 		return Summary{}, err
 	}
@@ -198,7 +201,7 @@ func checkLocal(ctx context.Context, job Job) error {
 			return errors.New("the controller already holds a dispatch reservation for this ticket")
 		}
 	}
-	store := refinerun.New(refinerun.Dir(), refinerun.Options{})
+	store := refinerun.NewForFleet(refinerun.Dir(), refinerun.Options{})
 	for _, workflow := range []string{"refine", "implement"} {
 		row, err := store.Inspect(ctx, refinerun.Key{Repo: job.Repo, Issue: job.Ticket, Workflow: workflow})
 		if err != nil {
@@ -217,7 +220,7 @@ func (c Controller) Run(ctx context.Context, job Job, on string, dry bool) (Tick
 	if !job.Valid() || on != "" && !ValidName(on) {
 		return TicketView{}, errors.New("invalid fleet job or worker")
 	}
-	list, err := c.refresh(ctx, !dry)
+	list, err := c.refresh(ctx, !dry, job)
 	if err != nil {
 		return TicketView{}, err
 	}
@@ -229,7 +232,7 @@ func (c Controller) Run(ctx context.Context, job Job, on string, dry bool) (Tick
 			return view(a), fmt.Errorf("ticket already assigned to %s for %s with %s", a.Worker, a.Workflow, a.Agent)
 		}
 		if a.State == "unknown" {
-			return view(a), errors.New("worker state unknown, assignment retained; run cenci fleet reconcile")
+			return view(a), errors.New("worker state unknown, assignment retained. Run cenci fleet reconcile")
 		}
 		if a.State != Idle {
 			return view(a), nil
@@ -310,7 +313,7 @@ func (c Controller) launch(ctx context.Context, a Assignment) (TicketView, error
 		return view(a), fmt.Errorf("worker %s refused the launch (%s)", a.Worker, r.Reason)
 	default:
 		a.State = "unknown"
-		return view(a), errors.New("launch unconfirmed, assignment retained; run cenci fleet reconcile")
+		return view(a), errors.New("launch unconfirmed, assignment retained. Run cenci fleet reconcile")
 	}
 }
 

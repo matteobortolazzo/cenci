@@ -493,6 +493,8 @@ caps. Tracked runs, outstanding reservations and waiting repairs consume
 capacity. Status shows host usage. Use a job's dry run to check its
 repository-specific eligibility. A full fleet returns an error so you can
 retry later. There is no background queue or automatic fleet pickup.
+The inventory stops admitting work at 1,024 retained run records per worker,
+including exited records. Individual tickets can still be reconciled.
 
 #### Reconnect or start the next stage
 
@@ -516,6 +518,10 @@ new attempt on the same worker and checkout, including a change from
 refinement to implementation. Finish any required planning and approval on
 that checkout first. `release` forgets the pin only when idle or after
 verifying exit. It leaves the worker's checkout and worktrees intact.
+Core can retain a finished terminal in its history. Fleet frees that slot
+when the terminal identity matches, the host process is gone and the sandbox
+has no process carrying that launch ID. A kept shell or an unreadable
+process check leaves the assignment in place.
 
 If a connection drops or a launch reply is lost, the controller retains
 the assignment. A worker it cannot verify appears unavailable or unknown.

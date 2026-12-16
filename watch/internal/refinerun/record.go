@@ -455,6 +455,7 @@ type Store struct {
 	dir   string
 	store *capacity.Store
 	seams Seams
+	fleet bool
 	// uid is the caller's uid a record must be owned by; tests replace it to make
 	// a record foreign-owned without a chown.
 	uid func() int

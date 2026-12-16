@@ -12,6 +12,15 @@ import (
 // leave room for every new reservation so the next inventory will still fit.
 const InventoryLimit = 1024
 
+// NewForFleet applies the fleet's exit rules to both read-only probes and
+// the launcher's final Lookup and Reserve. Ordinary local runs keep their
+// existing recovery rules.
+func NewForFleet(dir string, opts Options) *Store {
+	s := New(dir, opts)
+	s.fleet = true
+	return s
+}
+
 // Inspect probes just one key without creating, deleting or disclosing a
 // reservation generation. A missing record is Fresh, never proof of an exit.
 func (s *Store) Inspect(ctx context.Context, key Key) (Result, error) {

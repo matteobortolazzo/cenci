@@ -31,6 +31,10 @@ func TestFleetWireIdentityAndOutcomes(t *testing.T) {
 	if !req.Valid() || !live.Valid(req) {
 		t.Fatal("valid launch or matching reply was rejected")
 	}
+	withoutReason := Report{Version: 1, ID: id, LaunchID: token, State: "refused"}
+	if withoutReason.Valid(req) {
+		t.Fatal("accepted a refusal with no reason to release the pending claim")
+	}
 	for name, change := range map[string]func(*Report){
 		"wrong worker":        func(r *Report) { r.ID = token },
 		"previous generation": func(r *Report) { r.LaunchID = id },
