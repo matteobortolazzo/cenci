@@ -2685,7 +2685,25 @@ var (
 	// ErrStateUnreadable: the state file exists but could not be read or
 	// decoded.
 	ErrStateUnreadable = errors.New("babysit state could not be read")
+	// ErrRepoNotOwned (#1835): StopForwarded or StatusForwarded read a readable
+	// state whose recorded Repo is not the verified repository (an empty Repo
+	// included), and refused before any signal, lock removal, state write,
+	// supervision update or status. Its text names neither the recorded
+	// repository nor a path.
+	ErrRepoNotOwned = errors.New("babysit state does not belong to the requested repository")
 )
+
+// repoNotOwned is the refusal for a state recorded for another repository.
+func repoNotOwned(cleanPR string) error {
+	return &classifiedError{class: ErrRepoNotOwned, msg: fmt.Sprintf("babysit state for PR #%s does not belong to the requested repository", cleanPR)}
+}
+
+// ownsState is the forwarded-path ownership rule: the state's recorded Repo is
+// the verified repository, compared case-insensitively. A state that records no
+// Repo is not owned.
+func ownsState(s State, repo string) bool {
+	return s.Repo != "" && strings.EqualFold(s.Repo, repo)
+}
 
 // classifiedError carries a host-facing message and the sentinel class (and,
 // when there is one, the underlying cause) that errors.Is can find.
@@ -2759,12 +2777,28 @@ func StopRepo(repo, pr, explicit string) error {
 	return err
 }
 
+// StopForwarded is StopRepo for a request the daemon forwarded from a sandbox
+// (#1835): after the strict state read and before any signal, lock removal,
+// state write or supervision update it refuses, with ErrRepoNotOwned, a state
+// whose recorded Repo is not repo (compared case-insensitively; an empty Repo
+// is not owned). StopRepo and the host Stop keep acting on any state.
+func StopForwarded(repo, pr, explicit string) error {
+	_, err := stopRepoOwned(repo, pr, explicit, true, true)
+	return err
+}
+
 // stopRepo is StopRepo with the state read mode chosen by strict. The host
 // CLI passes false to keep its pre-#1390 handling of an unreadable state
 // byte for byte (#1390 P34). It returns the recorded PID when it was gone, so
 // the host Stop can note the cleared stale state and StopRepo stays silent;
 // otherwise 0.
 func stopRepo(repo, pr, explicit string, strict bool) (gonePID int, err error) {
+	return stopRepoOwned(repo, pr, explicit, strict, false)
+}
+
+// stopRepoOwned is stopRepo with the forwarded-path ownership check switched on
+// by requireOwner.
+func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePID int, err error) {
 	dir, err := stateDir(explicit)
 	if err != nil {
 		return 0, err
@@ -2787,6 +2821,11 @@ func stopRepo(repo, pr, explicit string, strict bool) (gonePID int, err error) {
 	unreadable := rerr != nil
 	if unreadable && strict {
 		return 0, &classifiedError{class: ErrStateUnreadable, cause: rerr, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
+	}
+	// #1835: a forwarded stop acts only on a state recorded for the verified
+	// repository, decided before the first side effect below.
+	if requireOwner && !ownsState(s, repo) {
+		return 0, repoNotOwned(cleanPR)
 	}
 	if s.PID > 0 {
 		if processOwned(s.PID, cleanPR) {
@@ -2937,6 +2976,21 @@ func StatusWith(pr, explicit string, jsonOnly bool) error {
 // Supervision key reports a record that fails Arm's liveness rules as "stale"
 // (#1798); StatusRepo only reads, so the stored record is never touched.
 func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
+	return statusRepo(repo, pr, explicit, false)
+}
+
+// StatusForwarded is StatusRepo for a request the daemon forwarded from a
+// sandbox (#1835): after the strict state read it returns ErrRepoNotOwned and no
+// status object for a state whose recorded Repo is not repo (compared
+// case-insensitively; an empty Repo is not owned). StatusRepo and the host
+// StatusWith report any state.
+func StatusForwarded(repo, pr, explicit string) (ipc.BabysitStatus, error) {
+	return statusRepo(repo, pr, explicit, true)
+}
+
+// statusRepo is StatusRepo with the forwarded-path ownership check switched on
+// by requireOwner.
+func statusRepo(repo, pr, explicit string, requireOwner bool) (ipc.BabysitStatus, error) {
 	cleanPR := strings.TrimPrefix(pr, "#")
 	n, err := strconv.Atoi(cleanPR)
 	if err != nil || n <= 0 {
@@ -2983,6 +3037,11 @@ func StatusRepo(repo, pr, explicit string) (ipc.BabysitStatus, error) {
 			return ipc.BabysitStatus{}, &classifiedError{class: ErrNoSupervisor, cause: err, msg: fmt.Sprintf("no supervisor found for PR #%s", cleanPR)}
 		}
 		return ipc.BabysitStatus{}, &classifiedError{class: ErrStateUnreadable, cause: err, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
+	}
+	// #1835: a forwarded status reports only a state recorded for the verified
+	// repository.
+	if requireOwner && !ownsState(s, repo) {
+		return ipc.BabysitStatus{}, repoNotOwned(cleanPR)
 	}
 	holdReason, holdDetail := shownHold(&s)
 	st := ipc.BabysitStatus{

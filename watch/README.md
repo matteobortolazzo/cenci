@@ -3991,19 +3991,40 @@ reason and no host log line carries the launch ID. The host also bounds the rate
 forwarded arm requests — a burst past that bound nacks with its own distinguishable
 reason and is safe to retry once the rate has settled.
 
-Forwarded stop and status requests are validated like arm requests (a positive
-integer PR, an `owner/repo`-shaped repo) and then need the repo to match a running
-sandbox. Unlike arm, they carry no launch binding: the host inspects every running
-sandbox, and the match is against any of them, not specifically the caller's, so a
-container can stop or inspect the supervisor of any repo that has a running sandbox. A
-repo matching two or more running sandboxes is **accepted**, because the host state
-file depends only on the repo and the PR, not on which checkout is meant; zero matches
-and a failed container inspect still nack. They share their own rate bound (a burst of
-5, one more request every 30s), separate from the arm one. Before signalling, the host re-checks the recorded PID (on Linux by inspecting the
-process command line for this PR's babysit process; elsewhere it is a liveness check
-only), and every reply carries only a fixed reason: never a host path, a PID or
-command output. A state file that cannot be read or decoded is never treated as an
-empty state: the stop is refused with a fixed reason and the file is kept.
+Forwarded stop and status requests are bound to the sandbox launch that sent them
+too (ticket #1835). Like an arm request they carry the launch's `CENCI_LAUNCH_ID` as
+`launch_id`, its pane as `tmux_pane` (always sent; empty for a launch with no pane)
+and the pane's server as `tmux_socket`. The host checks them in this order: a
+positive integer PR, an `owner/repo`-shaped repo, their own rate bound (a burst of 5,
+one more request every 30s, separate from the arm one, and taken before any pane
+read, record lookup or container inspect), the launch, then the repo. A request with
+a pane is judged by the pane binding alone, exactly as an arm is: the pane's
+`@cenci-launch-id` must equal the request's, and a failed pane check never falls back
+to anything else. A request without a pane (a Remote Control `cenci run refine` or
+`implement` launch, for example a Herdr Core terminal) needs an **Active** refine-run
+record carrying its launch ID, and that record's own repository must be the
+requested one. The repo is then resolved from that launch's own container only, and
+its `origin` must name the requested repo; no other container is inspected, so the
+request can only reach its own repository's supervisor, and a second running
+sandbox of the same repo neither blocks nor redirects it. Every launch failure — a
+missing launch ID (an older client), a malformed or mismatched one, a pane that is
+gone, untagged or now carries a newer launch's ID, a bad recorded container or
+runtime, and a record that is missing, not Active (for example Exited) or cannot be
+checked because Herdr Core is unreachable — nacks **babysit control request could
+not be matched to its sandbox launch**, so the caller cannot tell which check failed.
+A container or record that does not resolve to the requested repo nacks **host repo
+not found**, and a check that runs past its time budget nacks with the timeout
+reason. Finally the host acts only on a state file whose recorded repository is the
+verified one (compared case-insensitively): a state file recorded for another
+repository is answered as **no supervisor found** and is left untouched, with
+nothing signalled and no status returned. The host CLI `cenci babysit stop` and
+`status` do not apply this check. Before signalling, the host re-checks the recorded
+PID (on Linux by inspecting the process command line for this PR's babysit process;
+elsewhere it is a liveness check only), and every reply carries only a fixed reason:
+never a host path, a PID, the launch ID or command output, and the host's verbose
+log names only the PR, the repo, the reason and the step that refused it. A state
+file that cannot be read or decoded is never treated as an empty state: the stop is
+refused with a fixed reason and the file is kept.
 
 - The fleet-wide kill switch `automerge.enabled` is `true` in
   `~/.config/cenci/config.json` (default `false` — off everywhere until set).

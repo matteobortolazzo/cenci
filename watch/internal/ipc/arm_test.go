@@ -579,6 +579,160 @@ func TestControlResponseDeadline_ProductionValueIsFiveSeconds(t *testing.T) {
 	}
 }
 
+// -- #1835: launch identity on the stop/status requests ----------------------
+//
+// The two control kinds carry the same identity triple as ArmRequest, with the
+// same JSON tags: tmux_pane always (an empty pane is "" on the wire, which the
+// daemon reads as paneless), tmux_socket and launch_id only when set.
+
+const (
+	identityTestPane     = "%3"
+	identityTestSocket   = "/tmp/tmux-1000/cenci"
+	identityTestLaunchID = "0123456789abcdef0123456789abcdef"
+)
+
+// identityCase adapts a control kind so one table drives stop and status: serve
+// registers a recording handler on a receiver and returns a reader of the
+// identity triple that handler decoded; send sends the triple to a socket path.
+type identityCase struct {
+	name  string
+	serve func(recv *EventReceiver) (seen func() (pane, socket, launchID string))
+	send  func(path, pane, socket, launchID string) error
+}
+
+func identityCases() []identityCase {
+	return []identityCase{
+		{
+			name: "stop",
+			serve: func(recv *EventReceiver) func() (string, string, string) {
+				var got BabysitStopRequest
+				recv.SetBabysitStopHandler(func(req BabysitStopRequest) BabysitStopResponse {
+					got = req
+					return BabysitStopResponse{OK: true}
+				})
+				return func() (string, string, string) { return got.TmuxPane, got.TmuxSocket, got.LaunchID }
+			},
+			send: func(path, pane, socket, launchID string) error {
+				_, err := SendBabysitStop(path, BabysitStopRequest{PR: "42", Repo: "o/r", TmuxPane: pane, TmuxSocket: socket, LaunchID: launchID})
+				return err
+			},
+		},
+		{
+			name: "status",
+			serve: func(recv *EventReceiver) func() (string, string, string) {
+				var got BabysitStatusRequest
+				recv.SetBabysitStatusHandler(func(req BabysitStatusRequest) BabysitStatusResponse {
+					got = req
+					return BabysitStatusResponse{OK: true, Status: &BabysitStatus{PR: 42, Repo: "o/r"}}
+				})
+				return func() (string, string, string) { return got.TmuxPane, got.TmuxSocket, got.LaunchID }
+			},
+			send: func(path, pane, socket, launchID string) error {
+				_, err := SendBabysitStatus(path, BabysitStatusRequest{PR: "42", Repo: "o/r", TmuxPane: pane, TmuxSocket: socket, LaunchID: launchID})
+				return err
+			},
+		},
+	}
+}
+
+// captureWireLine serves one connection on a raw listener, returns the request
+// line it read, and acks so the client call completes.
+func captureWireLine(t *testing.T) (path string, line func() string) {
+	t.Helper()
+	path = tempSocket(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	lines := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		l, _ := bufio.NewReader(conn).ReadString('\n')
+		lines <- l
+		_, _ = conn.Write([]byte(`{"ok":true}` + "\n"))
+	}()
+	return path, func() string {
+		select {
+		case l := <-lines:
+			return l
+		case <-time.After(5 * time.Second):
+			t.Fatal("the raw listener never received the request line")
+			return ""
+		}
+	}
+}
+
+func TestControlRequests_RoundTripTheLaunchIdentity(t *testing.T) {
+	for _, tc := range identityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			path, recv := startControlReceiver(t)
+			seen := tc.serve(recv)
+			acceptControl(t, recv)
+			if err := tc.send(path, identityTestPane, identityTestSocket, identityTestLaunchID); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			pane, socket, launchID := seen()
+			if pane != identityTestPane || socket != identityTestSocket || launchID != identityTestLaunchID {
+				t.Errorf("handler saw (pane %q, socket %q, launch %q), want (%q, %q, %q)",
+					pane, socket, launchID, identityTestPane, identityTestSocket, identityTestLaunchID)
+			}
+		})
+	}
+}
+
+func TestControlRequests_WireLineCarriesTheIdentityKeys(t *testing.T) {
+	for _, tc := range identityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			path, line := captureWireLine(t)
+			if err := tc.send(path, identityTestPane, identityTestSocket, identityTestLaunchID); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal([]byte(line()), &wire); err != nil {
+				t.Fatalf("wire line is not one JSON object: %v", err)
+			}
+			for key, want := range map[string]string{"tmux_pane": identityTestPane, "tmux_socket": identityTestSocket, "launch_id": identityTestLaunchID} {
+				if wire[key] != want {
+					t.Errorf("wire %s = %#v, want %q", key, wire[key], want)
+				}
+			}
+		})
+	}
+}
+
+// An empty launch_id and tmux_socket are absent from the wire line, while an
+// empty tmux_pane is still sent (as "", the same tag ArmRequest uses): the daemon
+// reads it as a paneless launch.
+func TestControlRequests_EmptyIdentityKeepsTheWireShapeOfArm(t *testing.T) {
+	for _, tc := range identityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			path, line := captureWireLine(t)
+			if err := tc.send(path, "", "", ""); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			raw := line()
+			var wire map[string]any
+			if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+				t.Fatalf("wire line %q is not one JSON object: %v", raw, err)
+			}
+			if _, ok := wire["launch_id"]; ok {
+				t.Errorf("wire line %q carries a launch_id key, want it absent when empty", raw)
+			}
+			if _, ok := wire["tmux_socket"]; ok {
+				t.Errorf("wire line %q carries a tmux_socket key, want it absent when empty", raw)
+			}
+			if pane, ok := wire["tmux_pane"]; !ok || pane != "" {
+				t.Errorf("wire line %q: tmux_pane = %#v (present=%v), want an empty string on the wire", raw, pane, ok)
+			}
+		})
+	}
+}
+
 func TestSendControl_EOFWithoutReplyClassifiesAsNoResponse(t *testing.T) {
 	for _, tc := range controlCases() {
 		t.Run(tc.name, func(t *testing.T) {

@@ -94,10 +94,64 @@ func managedDependencyRecipe(path string) (bool, error) {
 	return seenBegin && seenEnd && froms == 1, nil
 }
 
+// repoAzureCLILabel derives the cenci.tool.azure-cli value for a repo image from
+// its committed recipe. It never fails the build: every read error and every
+// unprovable case is azureCLIUnverified, so a recipe cannot claim the capability
+// with a LABEL or with comments alone. The value is textual evidence only: it
+// shows the installed azure fragment text sits in the managed block, not that
+// az runs or survives later steps, so it never authorizes credential staging by
+// itself. The checks run in this order:
+//  1. an unreadable recipe, or one with no readable regular file: unverified
+//  2. no valid managed block: unverified
+//  3. the installed azure fragment unreadable or blank: unverified
+//  4. the block does not select azure: absent when the fragment has a banner
+//     (the legacy anchor was checkable), otherwise unverified
+//  5. selected, and the installed fragment content is inside the region: present
+//  6. selected, but the content does not match: unverified (the fragment-drift
+//     warning that BuildRepoImage prints names azure)
+func repoAzureCLILabel(assetDir, recipe string) string {
+	content, ok, err := readManagedRecipe(recipe)
+	if err != nil {
+		return azureCLIUnverified
+	}
+	if !ok {
+		return azureCLIUnverified
+	}
+	block, ok := extractManagedBlock(content)
+	if !ok {
+		return azureCLIUnverified
+	}
+	azure, err := loadFragment(assetDir, "azure")
+	if err != nil {
+		return azureCLIUnverified
+	}
+	if strings.TrimSpace(azure.content) == "" {
+		return azureCLIUnverified
+	}
+	region, selected := selectedRegion(block, azure)
+	if !selected {
+		if fragmentBanner(azure.content) == "" {
+			return azureCLIUnverified
+		}
+		return azureCLIAbsent
+	}
+	if !containsNormalizedFragment(region, azure.content) {
+		return azureCLIUnverified
+	}
+	return azureCLIPresent
+}
+
 // buildDerivedImage preserves the legacy build for older installed assets and
 // custom repo recipes. Both paths retain the original -f and context, including
-// the builder's Dockerfile-specific ignore-file handling.
+// the builder's Dockerfile-specific ignore-file handling. The final image carries
+// the cenci.agent-cli, cenci.base-version and cenci.tool.azure-cli labels on
+// both paths: the monolith is always azureCLIAbsent, a repo image gets
+// repoAzureCLILabel's value.
 func (e *Engine) buildDerivedImage(recipe, contextDir, image string, repo bool) error {
+	azureCLI := azureCLIAbsent
+	if repo {
+		azureCLI = repoAzureCLILabel(e.AssetDir, recipe)
+	}
 	tag, err := toolchainTag(e.AssetDir)
 	if err != nil {
 		return err
@@ -112,7 +166,7 @@ func (e *Engine) buildDerivedImage(recipe, contextDir, image string, repo bool) 
 		}
 	}
 	if tag != "" {
-		return e.buildWithRuntimeOverlay(recipe, contextDir, image, tag)
+		return e.buildWithRuntimeOverlay(recipe, contextDir, image, tag, azureCLI)
 	}
 	if err := e.ensureBaseImage(); err != nil {
 		return err
@@ -121,6 +175,7 @@ func (e *Engine) buildDerivedImage(recipe, contextDir, image string, repo bool) 
 	args := []string{"build", "--build-arg", "BASE_VERSION=" + e.BaseTag,
 		"--label", imageAgentLifecycleLabel + "=" + imageAgentLifecycleValue,
 		"--label", imageBaseVersionLabel + "=" + e.BaseTag,
+		"--label", imageAzureCLILabel + "=" + azureCLI,
 		"-t", image, "-f", recipe, contextDir}
 	if err := e.command(args...).Run(); err != nil {
 		return fmt.Errorf("%s build %s: %w", e.Runtime, image, err)
@@ -130,7 +185,12 @@ func (e *Engine) buildDerivedImage(recipe, contextDir, image string, repo bool) 
 
 var buildImageIDPattern = regexp.MustCompile(`^(sha256:)?[0-9a-f]{64}$`)
 
-func (e *Engine) buildWithRuntimeOverlay(recipe, contextDir, image, tag string) error {
+// buildWithRuntimeOverlay builds the dependency stack on the toolchain base,
+// then stamps the final overlay image with the three cenci.* labels. Only the
+// final overlay build is labelled: the toolchain build and the --iidfile stack
+// build stay unlabelled, and the overlay's --label overrides any LABEL the
+// recipe set in the stack image the overlay inherits from.
+func (e *Engine) buildWithRuntimeOverlay(recipe, contextDir, image, tag, azureCLI string) error {
 	base := baseImageRepo + ":" + tag
 	exists, err := e.imageExists(base)
 	if err != nil {
@@ -192,6 +252,7 @@ func (e *Engine) buildWithRuntimeOverlay(recipe, contextDir, image, tag string) 
 	args := []string{"build",
 		"--label", imageAgentLifecycleLabel + "=" + imageAgentLifecycleValue,
 		"--label", imageBaseVersionLabel + "=" + e.BaseTag,
+		"--label", imageAzureCLILabel + "=" + azureCLI,
 		"-t", image, "-f", overlayFile, e.AssetDir}
 	if err := e.command(args...).Run(); err != nil {
 		return fmt.Errorf("%s build runtime overlay for %s: %w", e.Runtime, image, err)

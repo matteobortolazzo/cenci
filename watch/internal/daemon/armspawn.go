@@ -198,16 +198,13 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 	}, "", nil
 }
 
-// armResolveHostRepo is the injectable seam over hostrepo.Resolve (#1095),
-// used by the forwarded babysit stop/status requests (#1390, babysitctl.go),
-// which stay identity-blind; the arm path resolves through
-// armResolveContainerRepo instead (#1135). Tests substitute a scripted fake so
-// the daemon suite never shells out to a real container runtime or git.
-var armResolveHostRepo = hostrepo.Resolve
-
 // armResolveContainerRepo is the injectable seam over
-// hostrepo.ResolveContainer (#1135): the arm path's repo resolution from the
-// one container its pane records. It mirrors armResolveHostRepo's seam style.
+// hostrepo.ResolveContainer (#1135): the repo resolution from the one container
+// a verified launch records -- the arm path's pane, and the forwarded babysit
+// stop/status requests' pane or Active refine-run record (#1835,
+// babysitctl.go). No daemon path scans every container (hostrepo.Resolve).
+// Tests substitute a scripted fake so the daemon suite never shells out to a
+// real container runtime or git.
 var armResolveContainerRepo = hostrepo.ResolveContainer
 
 // armLiveSupervisors is the injectable seam over babysit.LiveSupervisors, the
@@ -216,12 +213,12 @@ var armResolveContainerRepo = hostrepo.ResolveContainer
 // to inject a count failure that does not depend on the runner's uid.
 var armLiveSupervisors = babysit.LiveSupervisors
 
-// armHostRepoFailureReason maps an armResolveContainerRepo or
-// armResolveHostRepo error to its nack reason: a timeout ahead of the
-// step-specific classes, and the probe-failed reason for everything
-// unrecognized. Shared by the arm spawn and the babysit stop/status requests
-// (#1390); ErrAmbiguous comes only from the stop/status scan, never from
-// ResolveContainer.
+// armHostRepoFailureReason maps an armResolveContainerRepo error to its nack
+// reason: a timeout ahead of the step-specific classes, and the probe-failed
+// reason for everything unrecognized. Shared by the arm spawn and the babysit
+// stop/status requests (#1390, #1835). ResolveContainer never returns
+// ErrAmbiguous (only hostrepo.Resolve's every-container scan does, and no
+// daemon path calls it); the mapping keeps that class for completeness.
 func armHostRepoFailureReason(err error) string {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -403,6 +400,55 @@ func armLaunchMatches(pane armPaneInfo, requestID string) bool {
 	return sandbox.ValidLaunchID(pane.launchID) && subtle.ConstantTimeCompare([]byte(pane.launchID), []byte(requestID)) == 1
 }
 
+// paneBinding is bindPaneLaunch's verdict on a pane's launch binding. Its zero
+// value is paneUnverified, so a binding nobody set fails closed.
+type paneBinding int
+
+const (
+	// paneUnverified: the pane read was malformed, or the pane's launch ID is
+	// missing, malformed or not the request's, or its container or runtime
+	// option fails the sandbox validators.
+	paneUnverified paneBinding = iota
+	// paneBound: the pane carries the request's launch ID and a valid sandbox
+	// container and runtime.
+	paneBound
+	// paneTimedOut: the pane read ran past the caller's ctx deadline.
+	paneTimedOut
+	// paneUnresolvable: the pane is gone, has no session, or the read failed
+	// for any other reason.
+	paneUnresolvable
+)
+
+// bindPaneLaunch is the one pane launch binding (#1135) the arm request and the
+// forwarded babysit stop/status requests (#1835) share: one pane-identity read
+// on socket (already sanitized by the caller), then the constant-time launch-ID
+// match and the container and runtime validators. It returns the pane read (its
+// session, container and runtime are meaningful only when bound), the verdict,
+// and the read error, when there was one, for the caller's own host log. The
+// error never carries a pane option value, the launch ID included.
+//
+// A read error classifies as a timeout ahead of a malformed read, and a
+// malformed read ahead of every other failure (arm's precedence).
+func bindPaneLaunch(ctx context.Context, socket, pane, launchID string) (armPaneInfo, paneBinding, error) {
+	info, err := armPaneIdentity(ctx, socket, pane)
+	if err == nil && info.session == "" {
+		err = errArmPaneGone
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, context.DeadlineExceeded):
+			return armPaneInfo{}, paneTimedOut, err
+		case errors.Is(err, errArmPaneMalformed):
+			return armPaneInfo{}, paneUnverified, err
+		}
+		return armPaneInfo{}, paneUnresolvable, err
+	}
+	if !armLaunchMatches(info, launchID) || !sandbox.IsSandboxContainerName(info.container) || !sandbox.ValidLaunchRuntime(info.runtime) {
+		return armPaneInfo{}, paneUnverified, nil
+	}
+	return info, paneBound, nil
+}
+
 // hostArmSpawn is the real armSpawn seam Ticket #1095 supplies, installed
 // by daemon.Run as d.armSpawn = d.hostArmSpawn. It executes on the
 // ipc.EventReceiver's connection goroutine, not d.loop -- the only daemon
@@ -412,12 +458,14 @@ func armLaunchMatches(pane armPaneInfo, requestID string) bool {
 // Sequencing (#1095 Decisions, #1135):
 //  1. The token-bucket take is the FIRST action, so an over-rate request never
 //     burns a tmux read, an inspect, a git call or a fork/exec.
-//  2. One pane-identity read (session plus launch options) on the request's
-//     socket; a gone pane or empty session is ReasonArmPaneUnresolvable.
-//  3. The pane's launch ID must be well formed and equal req.LaunchID
-//     (constant-time), and its container and runtime must pass the sandbox
-//     validators; every identity failure is the one ReasonArmLaunchUnverified,
-//     so a caller learns nothing about which check failed.
+//  2. bindPaneLaunch: one pane-identity read (session plus launch options) on
+//     the request's socket; a gone pane or empty session is
+//     ReasonArmPaneUnresolvable.
+//  3. Still in bindPaneLaunch: the pane's launch ID must be well formed and
+//     equal req.LaunchID (constant-time), and its container and runtime must
+//     pass the sandbox validators; every identity failure is the one
+//     ReasonArmLaunchUnverified, so a caller learns nothing about which check
+//     failed.
 //  4. The repo is resolved from that container alone (ResolveContainer).
 //  5. The live-supervisor caps admit and reserve the arm.
 //  6. selfexe resolution and the spawn; a failure releases the reservation.
@@ -435,25 +483,17 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	ctx, cancel := context.WithTimeout(context.Background(), armSpawnBudget)
 	defer cancel()
 
-	pane, err := armPaneIdentity(ctx, req.TmuxSocket, req.TmuxPane)
-	if err == nil && pane.session == "" {
-		err = errArmPaneGone
-	}
-	if err != nil {
-		reason := ReasonArmPaneUnresolvable
-		switch {
-		case errors.Is(err, context.DeadlineExceeded):
+	pane, binding, err := bindPaneLaunch(ctx, req.TmuxSocket, req.TmuxPane, req.LaunchID)
+	if binding != paneBound {
+		reason := ReasonArmLaunchUnverified
+		switch binding {
+		case paneTimedOut:
 			reason = ReasonArmResolutionTimedOut
-		case errors.Is(err, errArmPaneMalformed):
-			reason = ReasonArmLaunchUnverified
+		case paneUnresolvable:
+			reason = ReasonArmPaneUnresolvable
 		}
 		d.logArmSpawnReject(req, reason, err)
 		return ipc.ArmResponse{OK: false, Reason: reason}
-	}
-
-	if !armLaunchMatches(pane, req.LaunchID) || !sandbox.IsSandboxContainerName(pane.container) || !sandbox.ValidLaunchRuntime(pane.runtime) {
-		d.logArmSpawnReject(req, ReasonArmLaunchUnverified, nil)
-		return ipc.ArmResponse{OK: false, Reason: ReasonArmLaunchUnverified}
 	}
 
 	dir, err := armResolveContainerRepo(ctx, pane.runtime, pane.container, req.Repo)

@@ -57,8 +57,10 @@ func writeArmTestGhShim(t *testing.T) string {
 // armChildEnv builds the child `cenci babysit` process's environment: the gh
 // shim prepended to PATH, the six gh-credential env vars neutralized
 // (watch/docs/test-isolation.md), CENCI_SANDBOX=1 (the forward-branch gate),
-// and a fixed TMUX_PANE so the arm request's TmuxPane field is
-// deterministic.
+// and a fixed TMUX_PANE, CENCI_TMUX_SOCKET and CENCI_LAUNCH_ID so the identity
+// triple every forwarded request carries is deterministic. They come after
+// os.Environ() so an ambient launch (a cenci-launched agent session exports all
+// three) never leaks into a request.
 func armChildEnv(t *testing.T, ghShimDir string) []string {
 	t.Helper()
 	return append(os.Environ(),
@@ -72,8 +74,17 @@ func armChildEnv(t *testing.T, ghShimDir string) []string {
 		"CENCI_SANDBOX=1",
 		"CENCI_BABYSIT_SUPERVISOR=",
 		"TMUX_PANE=%3",
+		"CENCI_TMUX_SOCKET="+armTestTmuxSocket,
+		sandbox.LaunchIDEnvName+"="+armTestLaunchID,
 	)
 }
+
+// The identity triple armChildEnv exports to the child. TMUX_PANE keeps its
+// historical literal %3, which the arm assertions below spell out.
+const (
+	armTestTmuxSocket = "/tmp/tmux-1000/cenci-arming-test"
+	armTestLaunchID   = "0123456789abcdef0123456789abcdef"
+)
 
 // armTestSocketPath isolates CENCI_SOCKET_DIR to a temp dir (so both this
 // test process's ipc.NewEventReceiver and the child's own
@@ -136,6 +147,9 @@ func TestBabysitArmWireFormat_Ack(t *testing.T) {
 	}
 	if got.Interval != 15*time.Minute {
 		t.Errorf("parsed arm request Interval = %v, want the default 15m0s", got.Interval)
+	}
+	if got.TmuxSocket != armTestTmuxSocket || got.LaunchID != armTestLaunchID {
+		t.Errorf("parsed arm request identity = (socket %q, launch %q), want (%q, %q)", got.TmuxSocket, got.LaunchID, armTestTmuxSocket, armTestLaunchID)
 	}
 }
 
@@ -292,6 +306,10 @@ func TestBabysitStopWireFormat(t *testing.T) {
 		if calls != 1 || got.PR != "42" || got.Repo != "owner/repo" {
 			t.Errorf("handler calls=%d request=%+v, want one request for PR 42 owner/repo", calls, got)
 		}
+		wantIdentity := ipc.BabysitStopRequest{PR: "42", Repo: "owner/repo", TmuxPane: "%3", TmuxSocket: armTestTmuxSocket, LaunchID: armTestLaunchID}
+		if got != wantIdentity {
+			t.Errorf("stop request = %+v, want the exported identity triple too: %+v", got, wantIdentity)
+		}
 	})
 
 	t.Run("nack relays the reason with the host command", func(t *testing.T) {
@@ -357,6 +375,10 @@ func TestBabysitStatusWireFormat(t *testing.T) {
 		defer mu.Unlock()
 		if got.PR != "42" || got.Repo != "owner/repo" {
 			t.Errorf("handler saw %+v, want PR 42 owner/repo", got)
+		}
+		wantIdentity := ipc.BabysitStatusRequest{PR: "42", Repo: "owner/repo", TmuxPane: "%3", TmuxSocket: armTestTmuxSocket, LaunchID: armTestLaunchID}
+		if got != wantIdentity {
+			t.Errorf("status request = %+v, want the exported identity triple too: %+v", got, wantIdentity)
 		}
 	})
 
