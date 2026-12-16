@@ -5528,6 +5528,153 @@ func TestOpen_AzureNoteIsSilentWhenDeniedOrNotRequested(t *testing.T) {
 	}
 }
 
+// keptCopiesLaunchPaths are the two pre-attach call sites of the kept-copies
+// warning: the attach path (the repository's container is already running) and
+// the create path (the container is created, then the readiness wait runs).
+var keptCopiesLaunchPaths = []struct {
+	name    string
+	running bool
+}{
+	{"attach to a running container", true},
+	{"create a new container", false},
+}
+
+// keptCopiesLaunchMarkerContent is what the fixture's runtime answers for the
+// seeded-marker read. The launcher must never print it.
+const keptCopiesLaunchMarkerContent = "MARKER-CONTENT-SENTINEL-1804"
+
+// TestOpen_AzureKeptCopiesMarker_PrintsOneWarningBeforeAttach is the black-box
+// P15 on both call sites: the grant is withdrawn (none was ever given here) and
+// the home volume holds the marker, so `cenci open` prints exactly one
+// kept-copies line naming both recoveries before the attach, then attaches.
+func TestOpen_AzureKeptCopiesMarker_PrintsOneWarningBeforeAttach(t *testing.T) {
+	for _, path := range keptCopiesLaunchPaths {
+		t.Run(path.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
+			fx.env = append(fx.env, "FAKE_AZURE_SEEDED_MARKER="+keptCopiesLaunchMarkerContent)
+
+			out, code := fx.open(t)
+			if code != 0 {
+				t.Fatalf("open: exit %d\n%s", code, out)
+			}
+
+			warnings := linesContaining(out, "earlier grant")
+			if len(warnings) != 1 {
+				t.Fatalf("%d output lines name the kept copies, want exactly one:\n%s", len(warnings), out)
+			}
+			for _, want := range []string{"Warning:", "`az logout`", "~/.azure/.cenci-host-seeded", "`cenci sandbox prune --volumes`"} {
+				if !strings.Contains(warnings[0], want) {
+					t.Errorf("the warning %q does not name %q", warnings[0], want)
+				}
+			}
+			warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)
+			if attach < 0 {
+				t.Fatalf("the attach was never reached:\n%s", out)
+			}
+			if warning > attach {
+				t.Errorf("the warning was printed after the attach:\n%s", out)
+			}
+			if strings.Contains(out, keptCopiesLaunchMarkerContent) {
+				t.Errorf("the output carries the container-written marker content:\n%s", out)
+			}
+			requireKeptCopiesStatusOnlyProbe(t, fx)
+		})
+	}
+}
+
+// requireKeptCopiesStatusOnlyProbe asserts, from the fake runtime's call log,
+// that the launch looked at the seeded marker exactly once and only through
+// `test -f` as the entrypoint (false for a device, FIFO or directory, and it
+// never opens the file), never through `cat`: the marker path is
+// container-controlled, so its content must never be read.
+func requireKeptCopiesStatusOnlyProbe(t *testing.T, fx azureOpenFixture) {
+	t.Helper()
+	var probes []string
+	for _, line := range callLogLines(t, fx.callLog) {
+		if strings.Contains(line, ".cenci-host-seeded") {
+			probes = append(probes, line)
+		}
+	}
+	if len(probes) != 1 {
+		t.Fatalf("%d runtime calls name the seeded marker, want exactly 1:\n%s", len(probes), strings.Join(probes, "\n"))
+	}
+	if !strings.Contains(probes[0], " --entrypoint /usr/bin/test ") || !strings.HasSuffix(probes[0], " -f /home/dev/.azure/.cenci-host-seeded") || strings.Contains(probes[0], "/bin/cat") {
+		t.Errorf("the marker call %q is not a `test -f` probe", probes[0])
+	}
+}
+
+// TestOpen_AzureKeptCopiesMarkerAbsent_PrintsNoWarning is the other half of P15
+// on both call sites: with no marker in the home volume, a launch prints no
+// kept-copies line and attaches.
+func TestOpen_AzureKeptCopiesMarkerAbsent_PrintsNoWarning(t *testing.T) {
+	for _, path := range keptCopiesLaunchPaths {
+		t.Run(path.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
+
+			out, code := fx.open(t)
+			if code != 0 {
+				t.Fatalf("open: exit %d\n%s", code, out)
+			}
+
+			if !strings.Contains(out, azureAttachMarker) {
+				t.Fatalf("the attach was never reached, so the silence proves nothing:\n%s", out)
+			}
+			if lines := linesContaining(out, "earlier grant"); len(lines) != 0 {
+				t.Errorf("the output names kept copies although there is no marker:\n%s", out)
+			}
+			if lines := linesContaining(out, ".cenci-host-seeded"); len(lines) != 0 {
+				t.Errorf("the output names the marker although there is none:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestOpen_AzureKeptCopiesMarkerReadFailed_WarnsDistinctlyAndStillAttaches is
+// the black-box P23 on both call sites: a marker probe the runtime could not even
+// attempt (exit 125) or that died like a killed process (exit 137) prints a
+// warning distinct from the kept-copies one, and the launch still attaches.
+// "Could not look" is never shown as "nothing to report".
+func TestOpen_AzureKeptCopiesMarkerReadFailed_WarnsDistinctlyAndStillAttaches(t *testing.T) {
+	for _, exit := range []string{"125", "137"} {
+		for _, path := range keptCopiesLaunchPaths {
+			t.Run("exit "+exit+", "+path.name, func(t *testing.T) {
+				fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
+				fx.env = append(fx.env,
+					"FAKE_AZURE_SEEDED_MARKER="+keptCopiesLaunchMarkerContent,
+					"FAKE_AZURE_SEEDED_MARKER_EXIT="+exit,
+				)
+
+				out, code := fx.open(t)
+				if code != 0 {
+					t.Fatalf("open: exit %d, want the launch to go on\n%s", code, out)
+				}
+
+				warnings := linesContaining(out, "could not read the Azure seeded-copies marker")
+				if len(warnings) != 1 {
+					t.Fatalf("%d output lines report the failed marker read, want exactly one:\n%s", len(warnings), out)
+				}
+				if !strings.HasPrefix(warnings[0], "Warning:") {
+					t.Errorf("the read-failure line %q is not a Warning:", warnings[0])
+				}
+				if lines := linesContaining(out, "earlier grant"); len(lines) != 0 {
+					t.Errorf("a failed read was reported as kept copies:\n%s", out)
+				}
+				warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)
+				if attach < 0 {
+					t.Fatalf("the launch did not attach after the failed read:\n%s", out)
+				}
+				if warning > attach {
+					t.Errorf("the read-failure warning was printed after the attach:\n%s", out)
+				}
+				if strings.Contains(out, keptCopiesLaunchMarkerContent) {
+					t.Errorf("the output carries the container-written marker content:\n%s", out)
+				}
+				requireKeptCopiesStatusOnlyProbe(t, fx)
+			})
+		}
+	}
+}
+
 // TestOpen_ReuseRefusedWhenTheAzureStagingLabelDiffers is the black-box P9: a
 // running container whose cenci-sand.azure-staging label differs from the
 // current decision (here: none, because the host has not granted the repository)

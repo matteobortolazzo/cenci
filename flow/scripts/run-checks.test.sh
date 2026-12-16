@@ -787,5 +787,320 @@ assert_contains "${out}" "coverage-map sync check"
 assert_contains "${out}" "flow-ci.yml"
 rm -rf "${ROOT}"
 
+# =====================================================================
+# Cases 26-33: parallel suite execution. Suites run through a bounded worker
+# pool (CENCI_FLOW_CHECK_JOBS, default = CPU count) but each suite's output
+# is captured and printed as one block, in discovery order: the unchanged
+# "=== <rel> ===" header, the suite's combined stdout+stderr, then a
+# "--- <rel> : <N>s rc=<rc>" timing line. Every call below passes
+# CENCI_FLOW_CHECK_JOBS explicitly so an exported value in the caller's
+# environment cannot change what a case proves, and every call uses a
+# fixture root (see the RECURSION WARNING above).
+# =====================================================================
+
+# block_of <output> <rel> -- prints the lines strictly between the suite's
+# "=== <rel> ===" header and its "--- <rel> : " timing line.
+block_of() {
+  printf '%s\n' "$1" | awk -v h="=== $2 ===" -v t="--- $2 : " '
+    index($0, t) == 1 { inb = 0 }
+    inb { print }
+    $0 == h { inb = 1 }
+  '
+}
+
+# line_of <output> <fixed line> -- prints the 1-based line number of the
+# first line exactly equal to <fixed line>, or nothing.
+line_of() {
+  printf '%s\n' "$1" | grep -nFx -- "$2" | head -n1 | cut -d: -f1
+}
+
+# =====================================================================
+# Case 26: parallel run still reports every failing suite and the right
+# summary counts, exits non-zero, and leaves nothing behind in TMPDIR.
+# =====================================================================
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 26)." >&2; exit 2; }
+TMPBASE="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create TMPDIR fixture (case 26)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+for n in f1 f2 f3; do
+  cat > "${ROOT}/tests/${n}.test.sh" <<EOF
+#!/usr/bin/env bash
+echo "${n} ran"
+echo "${n} stderr line" >&2
+exit 1
+EOF
+done
+for n in p1 p2 p3; do
+  cat > "${ROOT}/tests/${n}.test.sh" <<EOF
+#!/usr/bin/env bash
+echo "${n} ran"
+exit 0
+EOF
+done
+out="$(TMPDIR="${TMPBASE}" CENCI_FLOW_CHECK_JOBS=4 bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "1"
+assert_contains "${out}" "summary: suites run=6 failed=3 skipped=0"
+assert_eq "$(count_headers "${out}")" "6"
+assert_contains "${out}" $'failing suites:\n  tests/f1.test.sh\n  tests/f2.test.sh\n  tests/f3.test.sh'
+assert_not_contains "${out}" "  tests/p1.test.sh"
+assert_contains "$(block_of "${out}" "tests/f2.test.sh")" "f2 stderr line"
+printf '%s\n' "${out}" | grep -Eq '^--- tests/f1\.test\.sh : [0-9]+s rc=1$' || fail "case 26: missing timing line '--- tests/f1.test.sh : <N>s rc=1'"$'\n'"  actual: ${out}"
+printf '%s\n' "${out}" | grep -Eq '^--- tests/p1\.test\.sh : [0-9]+s rc=0$' || fail "case 26: missing timing line '--- tests/p1.test.sh : <N>s rc=0'"$'\n'"  actual: ${out}"
+[[ -z "$(find "${TMPBASE}" -mindepth 1 2>/dev/null)" ]] || fail "case 26: run-checks.sh left temp files behind in TMPDIR: $(find "${TMPBASE}" -mindepth 1 2>/dev/null)"
+rm -rf "${ROOT}" "${TMPBASE}"
+
+# =====================================================================
+# Case 27: output blocks are never interleaved and appear in discovery
+# order even when later suites finish first; the "=== <rel> ===" header
+# stays byte-identical and each block is closed by its timing line.
+# =====================================================================
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 27)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+# alpha is the slowest to start and discovered first; delta finishes first.
+for spec in "alpha 1" "bravo 0.6" "charlie 0.3" "delta 0"; do
+  set -- ${spec}
+  cat > "${ROOT}/tests/$1.test.sh" <<EOF
+#!/usr/bin/env bash
+sleep $2
+for i in \$(seq 1 15); do
+  echo "$1 line \${i}"
+  sleep 0.02
+done
+exit 0
+EOF
+done
+out="$(CENCI_FLOW_CHECK_JOBS=4 bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "0"
+prev=0
+for n in alpha bravo charlie delta; do
+  hl="$(line_of "${out}" "=== tests/${n}.test.sh ===")"
+  if [[ -z "${hl}" ]]; then
+    fail "case 27: header line '=== tests/${n}.test.sh ===' missing or not byte-identical"$'\n'"  actual: ${out}"
+    continue
+  fi
+  [[ "${hl}" -gt "${prev}" ]] || fail "case 27: block for ${n} is not in discovery order (header at line ${hl}, previous block header at ${prev})"
+  prev="${hl}"
+  blk="$(block_of "${out}" "tests/${n}.test.sh")"
+  assert_eq "$(printf '%s\n' "${blk}" | wc -l | tr -d '[:space:]')" "15"
+  assert_eq "$(printf '%s\n' "${blk}" | grep -c "^${n} line [0-9]*$")" "15"
+  printf '%s\n' "${out}" | grep -Eq "^--- tests/${n}\.test\.sh : [0-9]+s rc=0\$" || fail "case 27: missing timing line for ${n}"
+done
+rm -rf "${ROOT}"
+
+# =====================================================================
+# Case 28: blocks stream as soon as the block and every earlier one are
+# complete, instead of only after the whole run. z-last blocks until the
+# test sees a-first's finished block in the live output, so an
+# end-of-run-only printer would time out and fail z-last.
+# =====================================================================
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 28)." >&2; exit 2; }
+OUTF="$(mktemp)" || { echo "run-checks.test.sh: failed to create output file (case 28)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+cat > "${ROOT}/tests/a-first.test.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "a-first ran"
+exit 0
+EOF
+cat > "${ROOT}/tests/z-last.test.sh" <<'EOF'
+#!/usr/bin/env bash
+D="$(dirname "$0")"
+for _ in $(seq 1 200); do
+  [[ -e "${D}/streamed.marker" ]] && { echo "z-last saw a-first streamed"; exit 0; }
+  sleep 0.1
+done
+echo "z-last: a-first's block was not streamed while z-last was still running"
+exit 1
+EOF
+CENCI_FLOW_CHECK_JOBS=2 bash "${RUN_CHECKS}" "${ROOT}" > "${OUTF}" 2>&1 &
+RC_PID=$!
+for _ in $(seq 1 150); do
+  if grep -Eq '^--- tests/a-first\.test\.sh : [0-9]+s rc=0$' "${OUTF}"; then
+    touch "${ROOT}/tests/streamed.marker"
+    break
+  fi
+  sleep 0.1
+done
+[[ -e "${ROOT}/tests/streamed.marker" ]] || { fail "case 28: a-first's block never appeared in the live output while z-last was running"; touch "${ROOT}/tests/streamed.marker"; }
+wait "${RC_PID}"
+code=$?
+out="$(cat "${OUTF}")"
+assert_eq "${code}" "0"
+assert_contains "${out}" "z-last saw a-first streamed"
+assert_contains "${out}" "summary: suites run=2 failed=0 skipped=0"
+rm -rf "${ROOT}"
+rm -f "${OUTF}"
+
+# =====================================================================
+# Case 29: suites really run concurrently. Each of two suites waits for the
+# other's started-marker (up to 30s), so they only pass when both run at
+# the same time. Negative control: with CENCI_FLOW_CHECK_JOBS=1 the same
+# shape cannot pass, which proves the variable bounds the pool.
+# =====================================================================
+write_peer_suite() {
+  # write_peer_suite <root> <name> <other> <poll-iterations>
+  cat > "$1/tests/$2.test.sh" <<EOF
+#!/usr/bin/env bash
+D="\$(dirname "\$0")"
+touch "\${D}/$2.started"
+for _ in \$(seq 1 $4); do
+  [[ -e "\${D}/$3.started" ]] && { echo "$2 saw $3 running"; exit 0; }
+  sleep 0.1
+done
+echo "$2 never saw $3 running"
+exit 1
+EOF
+}
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 29)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+write_peer_suite "${ROOT}" peer-a peer-b 300
+write_peer_suite "${ROOT}" peer-b peer-a 300
+out="$(CENCI_FLOW_CHECK_JOBS=2 bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "0"
+assert_contains "${out}" "peer-a saw peer-b running"
+assert_contains "${out}" "peer-b saw peer-a running"
+assert_contains "${out}" "summary: suites run=2 failed=0 skipped=0"
+rm -rf "${ROOT}"
+
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 29 control)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+write_peer_suite "${ROOT}" peer-a peer-b 20
+write_peer_suite "${ROOT}" peer-b peer-a 20
+out="$(CENCI_FLOW_CHECK_JOBS=1 bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "1"
+assert_contains "${out}" "never saw"
+assert_contains "${out}" "summary: suites run=2 failed=1 skipped=0"
+rm -rf "${ROOT}"
+
+# =====================================================================
+# Case 30: the pool is bounded by CENCI_FLOW_CHECK_JOBS. Each suite records
+# how many suites (itself included) are running when it starts; the maximum
+# must not exceed the configured worker count, and with 2 workers and 6
+# overlapping suites must reach it. CENCI_FLOW_CHECK_JOBS=1 is serial.
+# =====================================================================
+run_bounded_case() {
+  # run_bounded_case <jobs>
+  local jobs="$1" root max
+  root="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 30, jobs=${jobs})." >&2; exit 2; }
+  mkdir -p "${root}/tests" "${root}/tests/running"
+  local n
+  for n in s1 s2 s3 s4 s5 s6; do
+    cat > "${root}/tests/${n}.test.sh" <<EOF
+#!/usr/bin/env bash
+D="\$(dirname "\$0")"
+mkdir "\${D}/running/${n}"
+set -- "\${D}"/running/*
+echo "\$#" >> "\${D}/counts"
+sleep 0.3
+rmdir "\${D}/running/${n}"
+exit 0
+EOF
+  done
+  out="$(CENCI_FLOW_CHECK_JOBS="${jobs}" bash "${RUN_CHECKS}" "${root}" 2>&1)"
+  code=$?
+  assert_eq "${code}" "0"
+  assert_contains "${out}" "summary: suites run=6 failed=0 skipped=0"
+  max="$(sort -rn "${root}/tests/counts" | head -n1)"
+  assert_eq "$(wc -l < "${root}/tests/counts" | tr -d '[:space:]')" "6"
+  [[ "${max}" -le "${jobs}" ]] || fail "case 30: jobs=${jobs} but ${max} suites ran at once"
+  if [[ "${jobs}" -ge 2 ]]; then
+    assert_eq "${max}" "${jobs}"
+  fi
+  rm -rf "${root}"
+}
+run_bounded_case 1
+run_bounded_case 2
+
+# =====================================================================
+# Case 31: an invalid CENCI_FLOW_CHECK_JOBS exits 2 with a clear message
+# and runs nothing; an empty value is treated as unset.
+# =====================================================================
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 31)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+cat > "${ROOT}/tests/pass.test.sh" <<'EOF'
+#!/usr/bin/env bash
+touch "$(dirname "$0")/pass-ran.marker"
+echo "pass ran"
+exit 0
+EOF
+for bad in 0 abc -1 1.5 3x " 2" 0004x 1000000; do
+  rm -f "${ROOT}/tests/pass-ran.marker"
+  out="$(CENCI_FLOW_CHECK_JOBS="${bad}" bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+  code=$?
+  assert_eq "${code}" "2"
+  assert_contains "${out}" "CENCI_FLOW_CHECK_JOBS"
+  assert_not_contains "${out}" "=== "
+  [[ ! -e "${ROOT}/tests/pass-ran.marker" ]] || fail "case 31: a suite ran despite invalid CENCI_FLOW_CHECK_JOBS='${bad}'"
+done
+rm -f "${ROOT}/tests/pass-ran.marker"
+out="$(CENCI_FLOW_CHECK_JOBS="" bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "0"
+assert_contains "${out}" "summary: suites run=1 failed=0 skipped=0"
+rm -rf "${ROOT}"
+
+# =====================================================================
+# Case 32: each suite still gets /dev/null on stdin (a suite reading stdin
+# must see EOF, never the caller's stdin) when run through the pool.
+# =====================================================================
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 32)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+cat > "${ROOT}/tests/stdin.test.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "stdin-bytes=$(cat | wc -c | tr -d '[:space:]')"
+exit 0
+EOF
+out="$(printf 'leaked caller stdin\n' | CENCI_FLOW_CHECK_JOBS=2 bash "${RUN_CHECKS}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "0"
+assert_contains "${out}" "stdin-bytes=0"
+rm -rf "${ROOT}"
+
+# =====================================================================
+# Case 33: unreadable-style rejects and EXCLUDE entries keep their
+# per-suite header/skip reporting and ordering inside the parallel run:
+# an empty suite is a failed suite with its message, an excluded suite is
+# reported as skipped and never executed (EXCLUDE injected into a copy,
+# same sed idiom as case 5), and neighbouring suites still run.
+# =====================================================================
+COPY="$(mktemp)" || { echo "run-checks.test.sh: failed to create run-checks.sh copy (case 33)." >&2; exit 2; }
+cp "${RUN_CHECKS}" "${COPY}"
+sed -i 's/EXCLUDE=()/EXCLUDE=("tests\/b-excluded.test.sh")/' "${COPY}"
+ROOT="$(mktemp -d)" || { echo "run-checks.test.sh: failed to create fixture root (case 33)." >&2; exit 2; }
+mkdir -p "${ROOT}/tests"
+cat > "${ROOT}/tests/a-pass.test.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "a-pass ran"
+exit 0
+EOF
+cat > "${ROOT}/tests/b-excluded.test.sh" <<'EOF'
+#!/usr/bin/env bash
+touch "$(dirname "$0")/excluded-ran.marker"
+exit 1
+EOF
+: > "${ROOT}/tests/c-empty.test.sh"
+cat > "${ROOT}/tests/d-pass.test.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "d-pass ran"
+exit 0
+EOF
+out="$(CENCI_FLOW_CHECK_JOBS=3 bash "${COPY}" "${ROOT}" 2>&1)"
+code=$?
+assert_eq "${code}" "1"
+[[ ! -e "${ROOT}/tests/excluded-ran.marker" ]] || fail "case 33: excluded suite executed in the parallel run"
+assert_contains "${out}" "=== tests/b-excluded.test.sh === (skipped: excluded)"
+assert_contains "${out}" "run-checks.sh: suite is empty: tests/c-empty.test.sh"
+assert_contains "${out}" "summary: suites run=3 failed=1 skipped=1"
+assert_contains "${out}" $'failing suites:\n  tests/c-empty.test.sh'
+a_line="$(line_of "${out}" "=== tests/a-pass.test.sh ===")"
+c_line="$(line_of "${out}" "=== tests/c-empty.test.sh ===")"
+d_line="$(line_of "${out}" "=== tests/d-pass.test.sh ===")"
+[[ -n "${a_line}" && -n "${c_line}" && -n "${d_line}" && "${a_line}" -lt "${c_line}" && "${c_line}" -lt "${d_line}" ]] \
+  || fail "case 33: headers not in discovery order (a=${a_line} c=${c_line} d=${d_line})"
+rm -f "${COPY}"
+rm -rf "${ROOT}"
+
 echo "run-checks.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

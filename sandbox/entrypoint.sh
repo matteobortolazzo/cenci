@@ -451,11 +451,17 @@ seed_credential /tmp/host-codex-creds/auth.json /home/dev/.codex/auth.json
 # — so only the subscription/OAuth auth.json needs staging here)
 seed_credential /tmp/host-opencode-creds/auth.json /home/dev/.local/share/opencode/auth.json
 
-# Azure CLI auth — only present when the launcher found host Azure credentials
-# to stage (see assembleVolumeMounts in watch/internal/sandbox/launcher/
-# launch.go); a no-op otherwise, including in images with no `az` at all. The
-# set is seeded atomically, never per-file, so a container-side `az login`
-# never ends up with the host's profile spliced onto its own token cache.
+# Azure CLI auth — only present when the launcher staged host Azure credentials,
+# which needs the host's per-repository grant (see assembleVolumeMounts in
+# watch/internal/sandbox/launcher/launch.go); a no-op otherwise, including in
+# images with no `az` at all. The set is seeded atomically, never per-file, so a
+# container-side `az login` never ends up with the host's profile spliced onto
+# its own token cache. A successful seed writes the .cenci-host-seeded marker
+# next to the files; the launcher reads it to warn after a grant is withdrawn.
+# Withdrawal never deletes anything: the copies and the marker are kept, and the
+# marker is dropped only once none of the auth files remain. Only an explicit
+# reseed (CENCI_SANDBOX_RESEED_CREDS=1) under a grant replaces the set and
+# removes the container-side Azure auth files the host did not stage.
 seed_azure_creds /tmp/host-azure-creds /home/dev/.azure
 
 # ── Verify the shared agent CLI before signaling ready ─────────────

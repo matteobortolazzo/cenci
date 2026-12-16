@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# Exercise the installed skill's launcher at the cenci CLI boundary. No real
-# credentials, model requests, container runtime or GitHub writes are needed.
+# Check the shared instructions and exercise the launcher at the cenci CLI
+# boundary. No credentials, models, container runtime or GitHub writes needed.
 set -euo pipefail
 directory="$(dirname "${BASH_SOURCE[0]}")" || exit 2
 here="$(cd "$directory" && pwd -P)" || exit 2
 python3 - "$here/../skills/orchestrate" <<'PY'
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,74 @@ import unittest
 
 skill = Path(sys.argv.pop()).resolve()
 launcher = skill / "scripts/open.sh"
+
+
+class DelegatedSizing(unittest.TestCase):
+    """Read the actual decision table shared by the two clients. No live model."""
+
+    def setUp(self):
+        self.guide = (skill / "references/coordinate.md").read_text()
+
+    def test_both_clients_pass_the_rule_to_refine_and_implement(self):
+        for client in ("SKILL.md", "codex.md"):
+            with self.subTest(client=client):
+                instructions = " ".join((skill / client).read_text().split())
+                self.assertIn("references/coordinate.md", instructions)
+                self.assertIn("Give the worker the **L stories** rule with every refinement and planning request",
+                              instructions)
+
+    def section(self, guide, title="L stories"):
+        prose = re.sub(r"^```.*?^```[ \t]*$", "", guide, flags=re.M | re.S)
+        sections = re.split(r"^## ", prose, flags=re.M)
+        matches = [s for s in sections[1:] if s.startswith(title + "\n")]
+        self.assertEqual(len(matches), 1, f"expected one {title} section")
+        return matches[0]
+
+    def test_check_both_stages_even_without_a_prompt(self):
+        steps = " ".join(self.section(self.guide, "Advance and verify").split())
+        refine, plan = steps.split("2. **Plan and implement.**")
+        self.assertIn("size against the request", refine)
+        self.assertIn("Apply **L stories**", refine)
+        self.assertIn("Recheck **L stories**", plan.split("3. **Check the PR.**")[0])
+        self.assertIn("before implementation even if no question appears",
+                      " ".join(self.section(self.guide).split()))
+
+    def test_story_size_and_relationship_determine_the_action(self):
+        policy = self.section(self.guide)
+        rows = [tuple(cell.strip() for cell in line.strip("|").split("|"))
+                for line in policy.splitlines() if line.startswith("|")]
+        self.assertTrue(rows, "missing sizing table")
+        self.assertEqual(rows[0], ("Supported estimate", "Split child", "Standalone story"))
+        self.assertCountEqual(rows[2:], [
+            ("Mechanical L", "Keep one PR", "Keep one PR"),
+            ("Non-mechanical L", "Re-partition the parent", "Split this story"),
+            ("Beyond L", "Re-partition the parent", "Split this story"),
+        ])
+
+    def test_sizing_decisions_respect_native_stops(self):
+        policy = " ".join(self.section(self.guide).split())
+        for rule in ("on the user's behalf", "one repeatable change", "Sizing Evidence",
+                     "unresolved evidence stops", "cannot ship as stacked M PRs",
+                     "Choose the offered `Proceed` yourself only when the workflow permits a delegated answer",
+                     "Never accept an M-to-L correction for the user", "full founder review", "no automerge"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, policy)
+
+    def test_recovery_follows_through_on_the_verified_target(self):
+        policy = " ".join(self.section(self.guide).split())
+        for rule in ("revise the current partition before creation", "verify the parent-child link",
+                     "Never choose `Split this child anyway`", "`Decline` makes no changes",
+                     "Once authorized, run `refine` on the verified target",
+                     "Reconcile existing siblings, dependencies and coverage",
+                     "require the user's own choice", "unattended sizing stop",
+                     "Never answer an `Input Needed` issue for them"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, policy)
+
+    def test_example_or_unrelated_section_cannot_supply_a_missing_rule(self):
+        example = "```md\n## L stories\nKeep one PR\n```"
+        self.assertNotIn("Keep one PR", self.section(
+            example + "\n## L stories\nStop\n## Other\nKeep one PR\n"))
 
 
 class Sandbox(unittest.TestCase):
@@ -47,6 +116,7 @@ esac
                         "destination": "/workspace", "readOnly": False}],
             "env": [{"name": "WORKSPACE_SCOPE", "secret": False}],
             "forwardedEnv": [{"name": "CENCI_ATTENDED", "secret": False}],
+            "azureCredentials": {"staged": False, "reason": "not-requested"},
             "credentialSources": [{"type": "azure", "staged": False, "probe": "missing"}],
         }
 
@@ -92,11 +162,64 @@ esac
         self.audit["forwardedEnv"].append({"name": "UNEXPECTED", "secret": True})
         self.launch("claude", "openai", success=False)
 
+    def test_azure_decision_must_match_access_even_when_the_mounts_already_match(self):
+        # A missing or stale image can be rebuilt during open. A running
+        # container's mounts can also differ from the next launch decision.
+        config = self.root / ".cenci/config.json"
+        config.parent.mkdir()
+        config.write_text('{"sandbox":{"azure":true}}')
+        workspace = self.audit["mounts"][0]
+        for basis in ("planned", "running"):
+            self.audit["basis"] = basis
+            for access in ("standard", "openai", "azure", "both"):
+                azure = access in ("azure", "both")
+                key = access in ("openai", "both")
+                suffix = "key-present" if key else ""
+                self.audit["forwardedEnv"] = [{"name": "OPENAI_API_KEY", "secret": True}] if key else []
+                self.audit["credentialSources"][0].update(probe="present", staged=azure)
+                self.audit["mounts"] = [workspace]
+                if azure:
+                    self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
+                allowed_reasons = ("staged",) if azure else ("denied", "no-grant")
+                for reason in allowed_reasons:
+                    with self.subTest(basis=basis, access=access, reason=reason):
+                        self.audit["azureCredentials"] = {"staged": azure, "reason": reason}
+                        self.assertEqual(self.launch("codex", access)[-1], f"open xa|{suffix}")
+
+                matching_reason = allowed_reasons[0]
+                opposite_reason = "denied" if azure else "staged"
+                for decision in (
+                    {"staged": False, "reason": "capability-stale"},
+                    {"staged": False, "reason": "capability-unverifiable"},
+                    {"staged": False, "reason": "capability-unsupported"},
+                    {"staged": not azure, "reason": opposite_reason},
+                    {"staged": not azure, "reason": matching_reason},
+                    {"staged": azure, "reason": opposite_reason},
+                    {"staged": azure, "reason": "private-host-path"},
+                    {"staged": azure}, {"reason": matching_reason}, None,
+                ):
+                    with self.subTest(basis=basis, access=access, decision=decision):
+                        if decision is None:
+                            self.audit.pop("azureCredentials")
+                        else:
+                            self.audit["azureCredentials"] = decision
+                        self.assertEqual(self.launch("codex", access, success=False),
+                                         [f"audit --agent codex --json|{suffix}"])
+
+    def test_policy_block_cannot_override_a_running_mount_or_staged_source(self):
+        self.audit["basis"] = "running"
+        self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
+        self.launch("codex", "standard", success=False)
+        self.audit["mounts"].pop()
+        self.audit["credentialSources"][0]["staged"] = True
+        self.launch("codex", "standard", success=False)
+
     def test_azure_needs_both_scope_and_actual_staging(self):
         config = self.root / ".cenci/config.json"
         config.parent.mkdir()
         config.write_text('{"sandbox":{"azure":true}}')
         self.launch("codex", "azure", success=False)
+        self.audit["azureCredentials"] = {"staged": True, "reason": "staged"}
         self.audit["credentialSources"][0].update(probe="present", staged=True)
         self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
         self.launch("codex", "standard", success=False)
@@ -126,6 +249,7 @@ esac
         target = self.root / "elsewhere"
         target.write_text('{"sandbox":{"azure":true}}')
         config.symlink_to(target)
+        self.audit["azureCredentials"] = {"staged": True, "reason": "staged"}
         self.audit["credentialSources"][0].update(probe="present", staged=True)
         self.audit["mounts"].append({"kind": "azure-creds", "readOnly": True})
         self.assertFalse(self.launch("codex", "azure", success=False))

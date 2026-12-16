@@ -564,7 +564,7 @@ func (r *remoteRun) reopen(t RemoteTerminal) *string {
 	}
 	switch {
 	case t.Backend == "herdr" && t.Address != "":
-		parts = append(parts, "attach the terminal: herdr-core attach "+t.Address)
+		parts = append(parts, "attach the terminal: "+HerdrAttachCommand(t.Address))
 	case t.Backend == "tmux" && t.Socket != "" && t.Session != "" && t.WindowID != "":
 		parts = append(parts, "attach the terminal: tmux -S "+shellQuote(t.Socket)+" attach -t "+shellQuote("="+t.Session+":"+t.WindowID))
 	}
@@ -574,6 +574,10 @@ func (r *remoteRun) reopen(t RemoteTerminal) *string {
 	line := strings.Join(parts, ", or ")
 	return &line
 }
+
+// HerdrAttachCommand is the command that attaches to the Herdr Core terminal at
+// address: the one wording `reopen` and `cenci runs` show.
+func HerdrAttachCommand(address string) string { return "herdr-core attach " + address }
 
 // nativeURLNote is the fixed statement that no native URL is returned (#1659):
 // the installed client exposes the in-app name and the terminal handle only.

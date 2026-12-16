@@ -198,6 +198,16 @@ func (r *Records) UnmarshalJSON(raw []byte) error {
 	return nil
 }
 
+// canonical stores an empty helper set as nil. Core's event stream can send
+// "records":{} for a row that terminal.list sends without the field, and
+// confirmMirrors compares stored rows with reflect.DeepEqual.
+func (r Records) canonical() Records {
+	if len(r) == 0 {
+		return nil
+	}
+	return r
+}
+
 // decodeList consumes a validated JSON field without first allocating an
 // unbounded typed slice. Each element must be accepted before reading on.
 func decodeList[T any](raw json.RawMessage, limit int, accept func(T) bool) bool {
@@ -228,6 +238,7 @@ func (t *ObservedTerminal) normalize() bool {
 		t.Name = ""
 	}
 	t.Template = client(t.Template)
+	t.Records = t.Records.canonical()
 	t.sanitizeForeground()
 	switch t.State {
 	case "finished":
@@ -389,7 +400,8 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 }
 
 func (v *Observation) put(t ObservedTerminal) bool {
-	next := v.helpers + len(t.Records) - len(v.Terminals[t.Address].Records)
+	t.Records = t.Records.canonical()
+	next :=v.helpers + len(t.Records) - len(v.Terminals[t.Address].Records)
 	if next > maxHelpers {
 		return false
 	}

@@ -16,14 +16,17 @@ different session or turn runs its own preflight.
 
 Follow `references/coordinate.md` beside this file. Keep user input in the
 root conversation through the client's available user-input mechanism.
-For **Open a worker**, use the shared terminal instructions with the installed
-`scripts/open.sh` and the approved access choice. Make sure the user can
-reach the session for approval. For example, in a shared PTY run
+For **Open a worker**, use the installed `scripts/open.sh` and approved access
+choice. Follow the shared instructions and use tmux for any stage that can
+arm `babysit`. Make sure the user can reach the session for approval.
+This direct PTY example is for refinement only.
 
 ```bash
 bash "${PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" codex standard
 ```
 
+Give the worker the **L stories** rule with every refinement and planning
+request. Keep Plan mode read-only during sizing recovery too.
 At the verified Codex prompt enter `/plan $cenci:refine 42`,
 `/plan $cenci:implement 42` or
 `/plan $cenci:address-review 73` for the selected stage. Follow the

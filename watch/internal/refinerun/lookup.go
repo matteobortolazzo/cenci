@@ -164,14 +164,14 @@ func (s *Store) apply(name string, k Key, snap Record, state State, reason strin
 	public.Generation = ""
 	res := result(state, reason, public)
 	err := s.store.WithLock(func() error {
-		cur, ok, err := s.read(name, k)
+		still, ownConfirmed, err := s.recheck(name, k, snap, state)
 		if err != nil {
 			return err
 		}
-		if ok && confirmedByOwnLaunch(cur, snap, state) {
+		if ownConfirmed {
 			return nil
 		}
-		if !ok || !sameRun(cur, snap) {
+		if !still {
 			res = result(Unknown, reasonChanged, Record{})
 			return nil
 		}
@@ -195,6 +195,23 @@ func (s *Store) apply(name string, k Key, snap Record, state State, reason strin
 		return unknown(err)
 	}
 	return res, nil
+}
+
+// recheck is the read-only half of apply: it re-reads the key's record and
+// reports whether it is still snap (still), or is snap's own reservation
+// confirmed by its launch while a Starting verdict was being reached on it
+// (ownConfirmed, with still false). A record that is gone or differs is neither.
+// It writes nothing and must be called under the store lock, so apply still
+// checks and deletes under one lock.
+func (s *Store) recheck(name string, k Key, snap Record, state State) (still, ownConfirmed bool, err error) {
+	cur, ok, err := s.read(name, k)
+	if err != nil {
+		return false, false, err
+	}
+	if ok && confirmedByOwnLaunch(cur, snap, state) {
+		return false, true, nil
+	}
+	return ok && sameRun(cur, snap), false, nil
 }
 
 // sameRun reports whether cur is still snap, the record a verdict was reached
@@ -516,6 +533,30 @@ type namedRecord struct {
 	rec  Record
 }
 
+// scan lists the store and reads every record file through the trusted
+// readByName: the readable records in directory order, and one error per record
+// file that cannot be read with certainty. A failed listing can return only some
+// of the names, so it is ErrIO, never a partial scan. It must be called under the
+// store lock, on a store that exists.
+func (s *Store) scan() (recs []namedRecord, unreadable []error, err error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, nil, ErrIO
+	}
+	for _, e := range entries {
+		if !recordFileName.MatchString(e.Name()) {
+			continue
+		}
+		rec, err := s.readByName(e.Name())
+		if err != nil {
+			unreadable = append(unreadable, err)
+			continue
+		}
+		recs = append(recs, namedRecord{name: e.Name(), rec: rec})
+	}
+	return recs, unreadable, nil
+}
+
 // LookupLaunch finds the one record carrying launchID and matches it only when
 // the classifier calls it Active, returning its repository, container and
 // runtime. It is read-only: it never calls apply, so even a record it finds
@@ -554,39 +595,26 @@ func (s *Store) LookupLaunch(ctx context.Context, launchID string) (LaunchMatch,
 	}
 
 	var (
-		found      []namedRecord
-		unreadable error
+		recs       []namedRecord
+		unreadable []error
 	)
 	err := s.store.WithLock(func() error {
-		// A failed listing can return only some of the names, and the missing ones
-		// could carry the ID, so it is an error, never a partial scan.
-		entries, err := os.ReadDir(s.dir)
-		if err != nil {
-			return ErrIO
-		}
-		for _, e := range entries {
-			if !recordFileName.MatchString(e.Name()) {
-				continue
-			}
-			rec, err := s.readByName(e.Name())
-			if err != nil {
-				if unreadable == nil {
-					unreadable = err
-				}
-				continue
-			}
-			if subtle.ConstantTimeCompare([]byte(rec.LaunchID), []byte(launchID)) == 1 {
-				found = append(found, namedRecord{name: e.Name(), rec: rec})
-			}
-		}
-		return nil
+		var err error
+		recs, unreadable, err = s.scan()
+		return err
 	})
 	if err != nil {
 		return noLaunchMatch(err)
 	}
+	var found []namedRecord
+	for _, nr := range recs {
+		if subtle.ConstantTimeCompare([]byte(nr.rec.LaunchID), []byte(launchID)) == 1 {
+			found = append(found, nr)
+		}
+	}
 	switch {
-	case unreadable != nil:
-		return LaunchMatch{Reason: reasonStoreUnreadable}, mapErr(unreadable)
+	case len(unreadable) > 0:
+		return LaunchMatch{Reason: reasonStoreUnreadable}, mapErr(unreadable[0])
 	case len(found) == 0:
 		return LaunchMatch{Reason: reasonNoLaunch}, nil
 	case len(found) > 1:
@@ -609,12 +637,9 @@ func (s *Store) LookupLaunch(ctx context.Context, launchID string) (LaunchMatch,
 	k := Key{Repo: snap.rec.Repo, Issue: snap.rec.Issue, Workflow: snap.rec.Workflow}
 	changed := false
 	err = s.store.WithLock(func() error {
-		cur, ok, err := s.read(snap.name, k)
-		if err != nil {
-			return err
-		}
-		changed = !ok || !sameRun(cur, snap.rec)
-		return nil
+		still, _, err := s.recheck(snap.name, k, snap.rec, state)
+		changed = !still
+		return err
 	})
 	if err != nil {
 		return noLaunchMatch(err)

@@ -94,6 +94,8 @@ Details: docs/migrating-to-cenci.md in the cenci repo.
 		runSandboxGroup(os.Args[2:])
 	case "worktrees":
 		runWorktrees(os.Args[2:])
+	case "runs":
+		runRuns(os.Args[2:])
 	case "open":
 		runOpen(os.Args[2:])
 	case "remote":
@@ -165,6 +167,9 @@ Commands:
   sandbox                            manage the sandbox container (build|build-base|prune|update-agent|update-plugins|reseed-creds|reap-orphans|ls|stop)
   worktrees ls                       list this repo's .worktrees/* worktrees with verdict, reason and size, changing nothing
   worktrees prune [--dry-run]        remove this repo's finished and stale worktrees, or with --dry-run print what would go
+  runs ls [--json]                   list the refine runs this host tracks with state, reason and handle, changing nothing
+  runs inspect <handle> [--json]     show one tracked run's record fields and attach hint
+  runs probe <handle> [--json]       re-check one tracked run: active, starting, exited or unknown (exit 1 when unknown)
   open [shortcut]                    launch or attach an interactive sandbox session (aliased by the "cn" binary name)
   remote claude|codex                native host remote control (also: cn remote); Codex start|pair|stop
   diagnose [flags]                   read-only report on a sandbox session's container/daemon/version health

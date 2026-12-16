@@ -67,8 +67,11 @@ reconfiguration. When Yes, the generated `.cenci/Dockerfile` must include
 `sandbox/fragments/azure.dockerfile`, and unlike dind there is no monolith
 fallback: a Yes here with a No to the Dockerfile question leaves the repo with
 no `az` at all, which the user should be told. When Yes, also tell the user
-that `cenci open` stages their host `~/.azure` login read-only and seeds it
-once into the sandbox's home volume.
+that `sandbox.azure` only installs `az` and does not stage their host
+`~/.azure` login: staging needs the host grant `sandboxAzure.repositories`
+(a host-only key that configure never writes) and an image that provides the
+Azure CLI, and then `cenci open` stages the login read-only and seeds it once
+into the sandbox's home volume.
 
 Produce the `sandbox` field the same way step 6 in `phases/write-config.md` does — by invoking
 the shared, deterministic merge script rather than hand-merging the object,

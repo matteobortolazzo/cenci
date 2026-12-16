@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
 )
@@ -1923,4 +1924,261 @@ func TestWarnAzureNotStaged_IsSilentWhenThereIsNothingToSay(t *testing.T) {
 			}
 		})
 	}
+}
+
+// keptCopiesMarkerContent is the marker content the fake runtime is told to
+// hold. The marker is container-writable, so the launcher probes its presence
+// only (`test -f`): it never reads the content, and the fake never emits it.
+const keptCopiesMarkerContent = "MARKER-CONTENT-SENTINEL-1804"
+
+// keptCopiesEngine returns an Engine over a fake docker whose argv log is
+// returned, with stderr captured. The marker answer is scripted through
+// FAKE_AZURE_SEEDED_MARKER[_EXIT|_SLEEP|_SIGNAL].
+func keptCopiesEngine(t *testing.T) (e *Engine, stderr *bytes.Buffer, callLog string) {
+	t.Helper()
+	fakeDir := t.TempDir()
+	callLog = filepath.Join(fakeDir, "calls.txt")
+	writeFakeRuntime(t, fakeDir, "docker", callLog)
+	stderr = &bytes.Buffer{}
+	return &Engine{Runtime: filepath.Join(fakeDir, "docker"), Stderr: stderr}, stderr, callLog
+}
+
+var keptCopiesScope = Scope{VolumeName: "claude-cenci-home-test", Image: "cenci-sandbox:test"}
+
+// markerReads counts the home-volume probes of the seeded marker in the call
+// log: one `run ... --entrypoint /usr/bin/test ... -f <marker>` per probe.
+func markerReads(t *testing.T, callLog string) int {
+	t.Helper()
+	return len(markerCallLines(t, callLog, azureSeededMarkerPath))
+}
+
+// markerCallLines returns every runtime call in the log that names the marker
+// path, whatever its shape, so a test can see how the marker was touched.
+func markerCallLines(t *testing.T, callLog, marker string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(callLog)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, marker) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// requireStatusOnlyProbe asserts the observable contract that the launcher
+// never reads the marker's content: every call that names the marker runs
+// `test -f` as the entrypoint (false for a device, FIFO or directory, and it
+// never opens the file), and none runs `cat`.
+func requireStatusOnlyProbe(t *testing.T, callLog string, wantCalls int) {
+	t.Helper()
+	lines := markerCallLines(t, callLog, azureSeededMarkerPath)
+	if len(lines) != wantCalls {
+		t.Fatalf("%d runtime calls name the marker, want %d:\n%s", len(lines), wantCalls, strings.Join(lines, "\n"))
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "--entrypoint /usr/bin/test ") || !strings.HasSuffix(line, " -f "+azureSeededMarkerPath) {
+			t.Errorf("the marker call %q is not a `test -f` probe", line)
+		}
+		if strings.Contains(line, "/bin/cat") {
+			t.Errorf("the marker call %q reads content through cat", line)
+		}
+	}
+}
+
+// shortenAzureMarkerProbeTimeout lets a test see the probe's bound without
+// waiting out the production value.
+func shortenAzureMarkerProbeTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := azureMarkerProbeTimeout
+	azureMarkerProbeTimeout = d
+	t.Cleanup(func() { azureMarkerProbeTimeout = old })
+}
+
+// TestWarnAzureKeptCopies_NotStagedWithMarker_WarnsOnceNamingTheRecovery is P15
+// at the helper: whatever the reason the decision is not staged (a withdrawn
+// grant, a denial, a repository that no longer requests Azure, an image without
+// the CLI), a present marker prints exactly one Warning line that says host
+// Azure copies seeded under an earlier grant were kept in the home volume and
+// names both recoveries, and never prints the container-written marker content.
+func TestWarnAzureKeptCopies_NotStagedWithMarker_WarnsOnceNamingTheRecovery(t *testing.T) {
+	for _, reason := range []string{"not-requested", "denied", "no-grant", "capability-unsupported", "capability-unverifiable", "capability-stale"} {
+		t.Run(reason, func(t *testing.T) {
+			e, stderr, callLog := keptCopiesEngine(t)
+			t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+
+			e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: reason}})
+
+			out := stderr.String()
+			if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") || !strings.HasPrefix(out, "Warning:") {
+				t.Fatalf("the warning is not exactly one Warning: line: %q", out)
+			}
+			for _, want := range []string{
+				"host Azure copies seeded under an earlier grant were kept in the home volume",
+				"`az logout`",
+				"~/.azure/.cenci-host-seeded",
+				"`cenci sandbox prune --volumes`",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the warning %q does not name %q", out, want)
+				}
+			}
+			// The marker is removed AFTER az logout empties the auth files.
+			if logout, remove := strings.Index(out, "az logout"), strings.Index(out, "~/.azure/.cenci-host-seeded"); logout < 0 || remove < logout {
+				t.Errorf("the warning does not put the marker removal after az logout: %q", out)
+			}
+			if strings.Contains(out, keptCopiesMarkerContent) {
+				t.Errorf("the warning prints the container-written marker content: %q", out)
+			}
+			requireStatusOnlyProbe(t, callLog, 1)
+		})
+	}
+}
+
+// TestWarnAzureKeptCopies_StagedLaunch_NeverReadsTheMarker is the other half of
+// P15: a staged launch prints no such warning and does not even read the marker.
+func TestWarnAzureKeptCopies_StagedLaunch_NeverReadsTheMarker(t *testing.T) {
+	// Control: the same engine and marker warn for a non-staged decision, so the
+	// silence below is a decision and not a fake that never answers.
+	ce, cstderr, ccallLog := keptCopiesEngine(t)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+	ce.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+	if cstderr.Len() == 0 || markerReads(t, ccallLog) != 1 {
+		t.Fatalf("the control printed %q after %d reads, so the staged assertions would be vacuous", cstderr.String(), markerReads(t, ccallLog))
+	}
+
+	e, stderr, callLog := keptCopiesEngine(t)
+	e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Staged: true, Reason: "staged"}})
+
+	if out := stderr.String(); out != "" {
+		t.Errorf("a staged launch printed %q, want nothing", out)
+	}
+	if n := markerReads(t, callLog); n != 0 {
+		t.Errorf("a staged launch read the marker %d times, want 0", n)
+	}
+}
+
+// TestWarnAzureKeptCopies_AbsentMarker_PrintsNothing pins that a legitimately
+// absent marker (`test -f` exits 1, or the fake holds no marker at all) is
+// silent, after a real probe happened.
+func TestWarnAzureKeptCopies_AbsentMarker_PrintsNothing(t *testing.T) {
+	for _, tc := range []struct{ name, exit string }{
+		{"test -f exits 1", "1"},
+		{"no marker held", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, stderr, callLog := keptCopiesEngine(t)
+			if tc.exit != "" {
+				t.Setenv("FAKE_AZURE_SEEDED_MARKER_EXIT", tc.exit)
+			}
+
+			e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "not-requested"}})
+
+			if out := stderr.String(); out != "" {
+				t.Errorf("an absent marker printed %q, want nothing", out)
+			}
+			requireStatusOnlyProbe(t, callLog, 1)
+		})
+	}
+}
+
+// requireDistinctFailedReadWarning asserts out is exactly the one failed-read
+// Warning line, in wording distinct from the kept-copies warning, with nothing
+// else beside it (a probe that failed prints no line of its own).
+func requireDistinctFailedReadWarning(t *testing.T, out string) {
+	t.Helper()
+	if strings.Count(out, "\n") != 1 || !strings.HasPrefix(out, "Warning:") {
+		t.Fatalf("the read-failure warning is not exactly one Warning: line: %q", out)
+	}
+	if !strings.Contains(out, "could not read the Azure seeded-copies marker") || !strings.Contains(out, "unknown") {
+		t.Errorf("the warning %q does not say the read failed and the state is unknown", out)
+	}
+	for _, notWant := range []string{"earlier grant", "`az logout`", "prune --volumes", keptCopiesMarkerContent} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("the read-failure warning %q carries %q from the kept-copies wording", out, notWant)
+		}
+	}
+}
+
+// TestWarnAzureKeptCopies_FailedRead_PrintsADistinctWarning is P23: any outcome
+// that is not a clean `test -f` answer (the runtime rejected or could not run
+// the request, exit 125/126/127; a kill-style exit 137; any other unexpected exit
+// code) says the launcher could not look, in wording distinct from the
+// kept-copies warning, and never collapses that into "absent" (#1163). It
+// returns normally, which is what lets the launch go on to attach (the
+// black-box open test asserts the attach).
+func TestWarnAzureKeptCopies_FailedRead_PrintsADistinctWarning(t *testing.T) {
+	for _, exit := range []string{"2", "125", "126", "127", "137"} {
+		t.Run("exit "+exit, func(t *testing.T) {
+			e, stderr, callLog := keptCopiesEngine(t)
+			t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+			t.Setenv("FAKE_AZURE_SEEDED_MARKER_EXIT", exit)
+
+			e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+
+			requireDistinctFailedReadWarning(t, stderr.String())
+			requireStatusOnlyProbe(t, callLog, 1)
+		})
+	}
+}
+
+// TestWarnAzureKeptCopies_ProbeKilledBySignal_PrintsADistinctWarning: a probe
+// whose runtime died of a signal has no exit code at all; it is "could not
+// look", never "absent".
+func TestWarnAzureKeptCopies_ProbeKilledBySignal_PrintsADistinctWarning(t *testing.T) {
+	e, stderr, _ := keptCopiesEngine(t)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER_SIGNAL", "KILL")
+
+	e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+
+	requireDistinctFailedReadWarning(t, stderr.String())
+}
+
+// TestWarnAzureKeptCopies_RuntimeCannotBeRun_PrintsOnlyTheDistinctWarning: when
+// the runtime binary itself cannot be started the launcher prints the one
+// failed-read line and nothing else, so the "exactly one line" contract holds
+// for every way the probe can fail.
+func TestWarnAzureKeptCopies_RuntimeCannotBeRun_PrintsOnlyTheDistinctWarning(t *testing.T) {
+	var stderr bytes.Buffer
+	e := &Engine{Runtime: filepath.Join(t.TempDir(), "no-such-runtime"), Stderr: &stderr}
+
+	e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+
+	requireDistinctFailedReadWarning(t, stderr.String())
+}
+
+// TestWarnAzureKeptCopies_HungProbe_TimesOutWarnsAndReturns pins the bound: the
+// marker path is container-controlled (a FIFO or a symlink to a device would
+// block or stream forever under a read), so a probe that never answers is cut
+// off at azureMarkerProbeTimeout, reported as "could not look", and the launch
+// goes on rather than hanging every later `cenci open` for the scope.
+func TestWarnAzureKeptCopies_HungProbe_TimesOutWarnsAndReturns(t *testing.T) {
+	shortenAzureMarkerProbeTimeout(t, 200*time.Millisecond)
+	e, stderr, callLog := keptCopiesEngine(t)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER_SLEEP", "30")
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("warnAzureKeptCopies did not return for a hung probe")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the hung probe held the launch for %s, want about the shortened timeout", elapsed)
+	}
+
+	requireDistinctFailedReadWarning(t, stderr.String())
+	requireStatusOnlyProbe(t, callLog, 1)
 }

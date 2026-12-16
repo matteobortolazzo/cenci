@@ -348,11 +348,11 @@ cenci run implement 40 focus on the API layer
 cenci run implement add dark mode toggle
 ```
 
-When the first token is a numeric ticket id, the window is named `<number>-<skill>`
-(the skill being the workflow: `refine` / `implement`) — short, uniform, and
-matched by external tools on the number prefix, so the ticket title is deliberately
-omitted. A tracked Herdr Core terminal adds the repository to that name (see
-[Tracked launches](#tracked-launches-on-herdr-core)). `--slug` and trailing context do not change a numbered window's name. A
+For a numbered ticket, tmux windows and new [Herdr app tabs](#runs-started-from-a-herdr-app-terminal-open-as-a-tab)
+use the short name `<number>-<workflow>`, such as `40-implement`. A tracked
+Herdr Core terminal also includes a repository suffix in its underlying name
+(see [Tracked launches](#tracked-launches-on-herdr-core)).
+`--slug` and trailing context do not change a numbered window's name. A
 non-numeric first token (a free-text task description) has no ticket number and keeps a
 descriptive slug: `--slug` if given, else the whole description slugified.
 
@@ -546,6 +546,57 @@ the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
 label) from a local-git-only origin read, without reserving anything or calling
 `herdr-core`.
 
+### Inspecting tracked runs (`cenci runs`)
+
+`cenci runs` reads the host's refine-run store, the one source of which runs this
+host owns. A Core terminal whose name, labels, title or status merely look like a
+cenci run is never listed. It is host-only (exit `1` inside a sandbox) and read-only:
+no record is ever modified, deleted or rewritten, and an `exited` record is left in
+place (deleting or stopping a run is #1906). Each verb takes `--json`.
+
+- `cenci runs ls` lists every record file in the store: one row per run, in
+  directory order. An absent or empty store is an empty list (`[]` with `--json`,
+  nothing otherwise) and creates nothing.
+- `cenci runs inspect <handle>` prints one run's fields as `key: value` lines (`-`
+  for a null).
+- `cenci runs probe <handle>` re-classifies one run and prints
+  `<state>: <reason>`.
+
+A run is addressed by its handle, 16 lowercase hex characters (no prefix, no upper
+case). It is derived from the record's host-private generation without revealing it,
+so it changes with every new reservation of the same run: a handle never resolves to
+a newer run. The launch ID, the generation, the container name, the store path and
+anything from the environment or Core never appear in any output.
+
+`--json` prints, for `ls` an array (`[]`, never `null`) and for `inspect` one object,
+these keys, always all present: `handle` (null for a run with no handle or an
+unreadable record), `repository`, `subject` (`issue` or `pr`), `number`, `workflow`,
+`state`, `reason`, `terminal` (the recorded terminal name), `address` (null unless
+recorded) and `attach` (null unless the run is a Herdr run with an address:
+`herdr-core attach <address>`, the same command `reopen` prints). `probe --json` has
+the keys `handle`, `state` and `reason`.
+
+`state` is one of `starting`, `active`, `exited` or `unknown`. `active` means the
+run was verified: one Core read matched the recorded terminal, its process and the
+launch. A tmux run, a run whose evidence could not be read and any run Core or the
+host cannot confirm are `unknown`, never `active`. Records written by older
+releases (schemas 1 and 2) are listed `unknown` with a fixed legacy reason and are
+never probed; a record file that cannot be read is still one `unknown` row with empty
+fields and no handle.
+
+Exit codes: `0` on success, including a `ls` where Core is down (the rows are
+`unknown`: an unknown row is a successful listing) and an `inspect` of an `unknown`
+run; `1` for an unknown handle, a handle two records share, an unreadable or
+untrusted store, a failed listing, a held lock, a `ls` with any unreadable record
+file (its rows still print first) and a `probe` whose state is `unknown`, including
+`herdr-core` being unreachable; `2` for every usage error: a missing or unknown verb,
+an unknown flag, a missing or extra argument or a malformed handle, with one stderr
+line and nothing probed. Every stderr line is a fixed reason.
+
+Each verb takes the store's lock, which recreates a deleted `.lock` (empty, 0600) and
+makes a concurrent `cenci run` reservation or confirmation wait briefly. A listing
+probes the Herdr runs one after another, each bounded to a few seconds.
+
 ### Refine and implement from Herdr Mobile
 
 Install Herdr Core on the machine that runs cenci and add that machine over
@@ -631,10 +682,22 @@ terminal's `HC_TERMINAL_ID` is set), cenci reads that terminal's labels from
 Herdr Core (`herdr-core get "$HC_TERMINAL_ID" --json`, bounded to 5 seconds)
 and, when it carries `herdr.space=<id>`, adds `--label herdr.space=<id>` to the
 `herdr-core run` call. Herdr shows a Core terminal that carries a space label
-without `herdr.tab` as a new tab of that space, so the run opens next to the
-terminal you started it from. The terminal's name, `cenci=` label, attended pin,
+without `herdr.tab` as a new tab at the end of that space. The terminal's
+name, `cenci=` label, attended pin,
 Remote Control reservation and reopen line are unchanged, and a Remote Control
 launch carries the same label.
+
+For a numbered launch, cenci names the new tab in place, for example
+`42-implement`. The name stays put as the agent updates its title. To see the
+live title, use `herdr-core get t3 --json | jq -r .title` with the address
+printed at launch. In the **Agents** sidebar, choose **Grouped by space** to
+follow the tab order. **Priority** sorts agents by activity independently.
+
+On the host, cenci waits up to 1.5 seconds for Desktop to save the tab in the
+caller's Core session. It updates only an unnamed, single-pane tab for the new
+address. If the layout changed, cenci reads it again and respects any rename,
+move or split. A timeout or failed update prints a warning and leaves the
+launch successful. Free-text runs, existing tabs and dry runs keep their names.
 
 The label lives in the Core on the machine that runs cenci, so this works when
 the app runs on the same machine and when it runs on another one connected to
@@ -5705,7 +5768,7 @@ entries come from the same classified mounts, so they agree.
 `cenci audit --json` emits the same data with stable field names
 (`basis`, `agent`, `scope`, `image`, `workspace`, `network`, `dind`,
 `mounts`, `volumes`, `env`, `forwardedEnv`, `credentialSources`,
-`boundaryWeakenings`, `reseedCreds`, `inspectWarning`) suitable for
+`boundaryWeakenings`, `azureCredentials`, `reseedCreds`, `inspectWarning`) suitable for
 scripting or CI checks. An `--add-dir` entry in `boundaryWeakenings` carries
 `"option":"--add-dir"`, `active`, `effect`, and the structured `hostPath` and
 `containerPath` of the mount it describes; those two fields are omitted from
@@ -5723,7 +5786,17 @@ entry carries `type`, `hostPath`, `present` (host file is a readable regular
 file), `probe` (`"present"` | `"missing"` | `"error"` — distinguishes a
 missing file from an unreadable/stat-error one), `applicable` (whether this
 credential type applies to the selected `--agent`), and `staged` (whether it
-is actually staged into this session by the real mount plan). Each `env`
+is actually staged into this session by the real mount plan). The
+`azureCredentials` object (always present, #1803) is the launcher's one Azure
+staging decision, shared with #1751 and #1754: `staged` (boolean), `reason` and
+`remedy` (a one-line fix, empty when staged). `reason` is `staged` or the first
+check that fails, in order `not-requested`, `denied`, `no-grant`,
+`capability-unsupported`, `capability-unverifiable` or `capability-stale`. It is the
+decision the **next** launch will take, also on a `running` basis; it says nothing
+about what a home volume already holds, so `staged:false` does not mean no Azure
+login is present there (copies seeded under an earlier grant are kept, and `cenci
+open` warns about them before attach; see
+[sandbox/README.md](../sandbox/README.md#withdraw-the-grant)). Each `env`
 entry carries `name` and `secret` (whether the name is classified
 secret-bearing; no built-in secret is a create-time name today, so this is a
 guard that still flags one if it ever appears there), matching how

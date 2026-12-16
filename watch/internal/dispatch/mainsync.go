@@ -28,6 +28,12 @@ const gitTimeout = 60 * time.Second
 // delay past the point the process itself has been waited on.
 const gitWaitDelay = 5 * time.Second
 
+// gitCallWaitDelay is the WaitDelay execGit and execGitSeparateRaw actually
+// apply. It starts at gitWaitDelay and is a variable only so a test can shorten
+// it: proving that a lingering grandchild is released otherwise costs a real
+// gitWaitDelay (5s) per test. Nothing outside a test assigns it.
+var gitCallWaitDelay = gitWaitDelay
+
 // execGit runs `git -C dir <args...>` under a fresh gitTimeout-bounded
 // context per call, with GIT_TERMINAL_PROMPT=0 plus SSH/askpass hardening
 // (gitEnv) appended to the inherited environment so a missing credential can
@@ -45,7 +51,7 @@ func execGit(dir string, args ...string) (string, error) {
 	full := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Env = gitEnv()
-	cmd.WaitDelay = gitWaitDelay
+	cmd.WaitDelay = gitCallWaitDelay
 	out, err := cmd.CombinedOutput()
 	return strings.TrimSpace(string(out)), err
 }
@@ -73,7 +79,7 @@ func execGitSeparateRaw(dir string, args ...string) (stdout string, stderr strin
 	full := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", full...)
 	cmd.Env = gitEnv()
-	cmd.WaitDelay = gitWaitDelay
+	cmd.WaitDelay = gitCallWaitDelay
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
