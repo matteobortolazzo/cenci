@@ -53,13 +53,14 @@ const herdrRemoteLaunchScript = herdrLaunchEnvSetup +
 
 type herdrLabels struct {
 	space, repo, agent string
+	tabName            string
 }
 
 // herdrBoardLabels supplies display hints for numbered launches. A free-text
 // task can have a numbered-looking slug, so check the ticket used for naming.
 // The repository digest lets another machine match a GitHub ticket without
 // putting the origin URL, owner/name or checkout path in a terminal label.
-func herdrBoardLabels(dir, ticket, agent string, request remoteRequest) herdrLabels {
+func herdrBoardLabels(dir, ticket, agent, workflow string, request remoteRequest) herdrLabels {
 	var labels herdrLabels
 	fields := strings.Fields(ticket)
 	if len(fields) == 0 {
@@ -68,6 +69,7 @@ func herdrBoardLabels(dir, ticket, agent string, request remoteRequest) herdrLab
 	if _, ok := leadingTicketNumber(strings.TrimPrefix(fields[0], "#")); !ok {
 		return labels
 	}
+	labels.tabName = windowName(ticket, workflow, "")
 	if agent == "claude" || agent == "codex" {
 		labels.agent = agent
 	}
@@ -217,7 +219,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		pin = "1"
 	}
 	// Compute labels once for the dry run, plain launch or reserved launch.
-	labels := herdrBoardLabels(dir, ticket, agent, request)
+	labels := herdrBoardLabels(dir, ticket, agent, opts.Workflow, request)
 	labels.space = callerSpace(opts)
 	args := herdrArgs(dir, name, pin, hostProfile, "", labels, argv)
 	if opts.DryRun {
@@ -314,6 +316,13 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		}
 	}
 	if !confirmRefused {
+		// The receipt and reservation use Core's unique terminal identity.
+		// Naming the app's tab is cosmetic and must never invite a second run.
+		if labels.space != "" && labels.tabName != "" {
+			if err := herdr.NameLaunchTab(ctx, receipt.Address, labels.space, name, labels.tabName); err != nil {
+				_, _ = fmt.Fprintf(opts.warnWriter(), "Herdr terminal %s launched, but its tab could not be named\n", receipt.Address)
+			}
+		}
 		if _, err = fmt.Fprintln(out, receipt.Address); err != nil {
 			return err
 		}

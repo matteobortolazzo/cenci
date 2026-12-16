@@ -348,11 +348,11 @@ cenci run implement 40 focus on the API layer
 cenci run implement add dark mode toggle
 ```
 
-When the first token is a numeric ticket id, the window is named `<number>-<skill>`
-(the skill being the workflow: `refine` / `implement`) — short, uniform, and
-matched by external tools on the number prefix, so the ticket title is deliberately
-omitted. A tracked Herdr Core terminal adds the repository to that name (see
-[Tracked launches](#tracked-launches-on-herdr-core)). `--slug` and trailing context do not change a numbered window's name. A
+For a numbered ticket, tmux windows and new [Herdr app tabs](#runs-started-from-a-herdr-app-terminal-open-as-a-tab)
+use the short name `<number>-<workflow>`, such as `40-implement`. A tracked
+Herdr Core terminal also includes a repository suffix in its underlying name
+(see [Tracked launches](#tracked-launches-on-herdr-core)).
+`--slug` and trailing context do not change a numbered window's name. A
 non-numeric first token (a free-text task description) has no ticket number and keeps a
 descriptive slug: `--slug` if given, else the whole description slugified.
 
@@ -553,10 +553,22 @@ terminal's `HC_TERMINAL_ID` is set), cenci reads that terminal's labels from
 Herdr Core (`herdr-core get "$HC_TERMINAL_ID" --json`, bounded to 5 seconds)
 and, when it carries `herdr.space=<id>`, adds `--label herdr.space=<id>` to the
 `herdr-core run` call. Herdr shows a Core terminal that carries a space label
-without `herdr.tab` as a new tab of that space, so the run opens next to the
-terminal you started it from. The terminal's name, `cenci=` label, attended pin,
+without `herdr.tab` as a new tab at the end of that space. The terminal's
+name, `cenci=` label, attended pin,
 Remote Control reservation and reopen line are unchanged, and a Remote Control
 launch carries the same label.
+
+For a numbered launch, cenci names the new tab in place, for example
+`42-implement`. The name stays put as the agent updates its title. To see the
+live title, use `herdr-core get t3 --json | jq -r .title` with the address
+printed at launch. In the **Agents** sidebar, choose **Grouped by space** to
+follow the tab order. **Priority** sorts agents by activity independently.
+
+On the host, cenci waits up to 1.5 seconds for Desktop to save the tab in the
+caller's Core session. It updates only an unnamed, single-pane tab for the new
+address. If the layout changed, cenci reads it again and respects any rename,
+move or split. A timeout or failed update prints a warning and leaves the
+launch successful. Free-text runs, existing tabs and dry runs keep their names.
 
 The label lives in the Core on the machine that runs cenci, so this works when
 the app runs on the same machine and when it runs on another one connected to
