@@ -49,6 +49,7 @@ engineering conventions and native workflow foundations described in
 | Skill | Description |
 |-------|-------------|
 | `/cenci:configure` | Interactive project setup: tech stack, sandboxing, MCP/LSP servers |
+| `/cenci:orchestrate [issue\|pr] <number> [goal]` | [Coordinate one workflow](#temporary-workflow-coordinator) with sandboxed workers and delegated replies |
 | `/cenci:refine <ticket-id>` | Iterative ticket refinement until it's ready for planning |
 | `/cenci:implement <ticket-id>` | Full pipeline: plan, test, implement, refactor, security review, code review, lessons, PR |
 | `/cenci:refactor [scope]` | Analyze a codebase with specialized subagents and propose refactoring tickets |
@@ -70,6 +71,32 @@ legacy cenci symlinks remains available. Implementation and the portable-skill i
 below are retained for a future restart, not an active support claim. Work resumes only
 upon owner opt-in in the [deferred milestone](https://github.com/matteobortolazzo/cenci/milestone/18).
 See [`docs/opencode.md`](docs/opencode.md).
+
+## Temporary workflow coordinator
+
+Start in the host checkout with the flow plugin installed. Use
+`/cenci:orchestrate issue 42 through merge and pull` in Claude Code (Fable) or
+`$cenci:orchestrate issue 42 through merge and pull` in a Codex Astra session.
+Use `pr 73` to pick up a PR. Two ways to scope the work are
+
+- `$cenci:orchestrate pr 73 verify CI and answer review questions, stop before merge`
+- `/cenci:orchestrate issue 42 draft only, leave Azure verification for the host`
+
+The [coordinator](skills/orchestrate/SKILL.md) checks existing work, opens an
+interactive worker through `cenci open` and answers routine questions using your
+constraints and repository evidence. It leaves human approvals with you and
+reports specific improvements to cenci as it goes. It uses existing supervision
+and merge policy. No new daemon or setup change is needed.
+
+The [launch procedure](skills/orchestrate/references/coordinate.md#open-a-worker)
+checks the sandbox with `cenci audit`. The default omits `OPENAI_API_KEY` and
+`CONTEXT7_API_KEY`. Say when the worker needs the host's OpenAI key or an
+approved Azure target. Keep key values out of the request. Claude needs
+[host forwarding](../watch/README.md#forwarding-extra-host-env-vars-sandboxenvforward)
+for OpenAI. Azure needs the repo opt-in and read-only credential staging.
+If the worker cannot get the right access, the coordinator leaves a draft PR
+where publication is allowed, or hands off the saved work and remaining checks
+to a host agent.
 
 ## Skill portability
 
@@ -100,6 +127,7 @@ Codex and OpenCode so neither mistakes a pipeline command for a supported workfl
 | `configure` | Yes | In development | No | Neutral/adapters foundation present |
 | `implement` | Yes | In development | No | Agents/checkpoints foundation |
 | `maintain` | Yes | Yes | No | Full six-phase deterministic-check + worker-audit procedure |
+| `orchestrate` | Yes | Yes | No | Temporary Fable/Astra operator. OpenCode delivery is paused. |
 | `refactor` | Yes | In development | No | Native analysis foundation |
 | `refine` | Yes | In development | No | Plan/apply foundation |
 | `review` | Yes | In development | No | Native reviewer foundation |
@@ -132,6 +160,7 @@ companion) for every skill, including the internal ones not listed above.
 | `implement` | Run the full cenci plan, test, implementation, review, and pull-request pipeline. | No | Yes | Yes | Yes |
 | `maintain` | Audit and repair structure, documentation, client-portability, and rule/lesson-hygiene drift through a deterministic check plus specialized agents, gated by human approval. | No | Yes | Yes | Yes |
 | `merge-repair` | Resolve an existing pull request's conflicts with its remote base, verify locally, and update that PR branch. | No | Yes | Yes | No |
+| `orchestrate` | Use when the user delegates a cenci issue or PR to Fable or Astra. Coordinate sandboxed work, answer routine questions from refinement through merge and pull, and report cenci improvements. | No | Yes | Yes | Yes |
 | `pr-comment-filter` | Decide which pull-request review comments are actionable. Use when addressing review feedback, monitoring a PR, or filtering already-handled comments. | Yes | No | Yes | Yes |
 | `project-core` | Resolve cenci's neutral project configuration and shared guidance consistently. | Yes | No | Yes | Yes |
 | `refactor` | Analyze a codebase with specialized agents and propose refactoring tickets. | No | Yes | Yes | Yes |
@@ -185,12 +214,13 @@ companion) for every skill, including the internal ones not listed above.
 | `babysit` | — | babysit-attention, ci-repair, merge-repair, project-core, shell-rules | — | — |
 | `ci-repair` | codex.md | codex-runtime, project-core, shell-rules, subagent-safety, testing | — | domain-specialist |
 | `close` | codex.md | babysit, codex-runtime, project-core, shell-rules, subagent-safety | close-parent.sh | acceptance-reviewer |
-| `codex-runtime` | — | address-review, babysit, babysit-attention, ci-repair, configure, implement, maintain, project-core, refactor, refine, sync | — | — |
+| `codex-runtime` | — | address-review, babysit, babysit-attention, ci-repair, configure, implement, maintain, orchestrate, project-core, refactor, refine, sync | — | — |
 | `configure` | codex.md, phases/autonomy-settings.md, phases/ci-dockerfile.md, phases/commit-pr.md, phases/detection-and-delta.md, phases/fleet-enrollment.md, phases/guidance-settings.md, phases/lazyboards.md, phases/mcp-lsp-ui-questions.md, phases/project-questions.md, phases/runtime-ci-sandbox-questions.md, phases/write-config.md, references/config-schema.md, references/lazyboards-example.md, references/migrations.md, references/settings-template.md | babysit, codex-runtime, project-core, shell-rules, testing, verify-ui | detect-project.sh, merge-sandbox-config.sh, resolve-delta.sh | acceptance-reviewer, code-reviewer, context-gatherer, domain-specialist, implementer, planner, structure-analyzer |
 | `frontend-classification` | — | implement, refine | — | — |
 | `implement` | codex.md, phases/phase-1-plan.md, phases/phase-2-worktree.md, phases/phase-3-test-red.md, phases/phase-4-implement-green.md, phases/phase-5-refactor.md, phases/phase-6-7-review.md, phases/phase-8-docs.md, phases/phase-9-pr.md, timing.md | attachments, babysit, ci-repair, close, codex-runtime, frontend-classification, project-core, review, shell-rules, subagent-safety, testing, ticket-ownership, verify-ui | accepted-size-hold.sh, doc-conventions.sh, docs-policy.sh, pr-size.sh, run-artifact-dir.sh | acceptance-reviewer, code-reviewer, context-gatherer, domain-specialist, implementer, lessons-collector, planner, security-reviewer, silent-failure-hunter |
 | `maintain` | base-freshness.md, codex.md, finding-schema.md, modes/backlog.md, modes/clients.md, modes/docs.md, modes/rules.md, modes/structure.md | codex-runtime, project-core, shell-rules, subagent-safety, worktrees | check.sh | backlog-maintainer, docs-maintainer, domain-specialist, portability-maintainer, rules-maintainer, structure-maintainer |
 | `merge-repair` | — | project-core, shell-rules, worktrees | — | — |
+| `orchestrate` | codex.md, references/coordinate.md | address-review, babysit, codex-runtime, implement, project-core, refine, shell-rules, subagent-safety | open.sh | — |
 | `pr-comment-filter` | — | address-review, babysit | — | — |
 | `project-core` | — | — | — | — |
 | `refactor` | codex.md | codex-runtime, project-core, shell-rules, subagent-safety | — | domain-specialist |

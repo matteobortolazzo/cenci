@@ -238,7 +238,7 @@ version floor, that suppression trap and the fallback.
 
 If Codex reports updated plugin hooks as pending, review them with `/hooks`: pending hooks are
 inactive protection, and every mutating Codex workflow (implement, address-review, refactor,
-ci-repair, babysit-attention, refine, configure, maintain, sync, and babysit's Codex step) runs a
+ci-repair, babysit-attention, refine, configure, maintain, orchestrate, sync, and babysit's Codex step) runs a
 guard canary first and refuses to start until it passes. `cn xt`
 sessions pass the trust-bypass flag, so they are labelled
 "hook trust bypassed by launcher (explicit flag)"; cenci never changes hook trust, and

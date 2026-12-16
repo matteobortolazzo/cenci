@@ -39,7 +39,7 @@ user-invocable: false
   workflow runs `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan` at the start of each normal-mode
   (mutating) invocation, after `project-core`'s configured-repo check and before its first
   mutation: `implement` apply and dispatched plan-only, `address-review`, `refactor`, `refine`, `configure`, `maintain`
-  (apply, including `backlog`'s GitHub path) and `sync`, the supervisor-started `ci-repair` and
+  (apply, including `backlog`'s GitHub path), `sync`, `orchestrate` before launch or input, the supervisor-started `ci-repair` and
   `babysit-attention` sessions (the latter before `cenci babysit reset` and before `cenci babysit stop`),
   and `babysit`'s Codex arm step. For `implement`, `address-review`, `refactor`, `refine`, `configure`
   and `maintain` that includes the `persist` turn (see the Persist step), which writes the artifact and

@@ -15,7 +15,7 @@ codex plugin add cenci@cenci
 Codex skips plugin hooks that are pending or not yet trusted, so a freshly installed or
 updated plugin gives no hook protection until you review its hooks with `/hooks`. Pending
 hooks are inactive protection: every mutating Codex workflow (`implement`, `address-review`,
-`refactor`, `ci-repair`, `babysit-attention`, `refine`, `configure`, `maintain` and `sync`) and
+`refactor`, `ci-repair`, `babysit-attention`, `refine`, `configure`, `maintain`, `orchestrate` and `sync`) and
 `babysit`'s arm step detect that with a [guard canary](#guard-canary-preflight) and refuse to
 start. cenci never changes hook trust automatically, and `cenci doctor` does not verify hook
 protection.
@@ -24,7 +24,12 @@ protection.
 
 Explicitly mention `$cenci:configure`, `$cenci:refine`, `$cenci:implement`,
 `$cenci:review`, `$cenci:address-review`, `$cenci:refactor`, `$cenci:sync`,
-`$cenci:maintain`, or `$cenci:babysit`.
+`$cenci:maintain`, `$cenci:orchestrate`, or `$cenci:babysit`.
+
+In a host Astra session, `$cenci:orchestrate issue 42 through merge and pull`
+delegates routine answers to the [temporary coordinator](../README.md#temporary-workflow-coordinator).
+Its sandbox session still needs the human approval, same-session persist and
+fresh apply described below.
 
 The staged procedures are under active development. Their intended interactive contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
 without mutations. A persist step then writes the plan artifact and its checkpoint, and a
@@ -414,7 +419,8 @@ installed flow plugin is not proof that `check-sensitive-files.sh` and
 `guard-main-worktree.sh` are watching a session. Every mutating Codex workflow therefore
 runs `bash "${PLUGIN_ROOT}/codex/guard-canary.sh"` first. The `persist` turn (it writes the plan
 artifact and the checkpoint) and the normal-mode `apply` of `implement`, `address-review`,
-`refactor`, `refine`, `configure` and `maintain` run it, and so do `sync`, the supervisor-started
+`refactor`, `refine`, `configure` and `maintain` run it, and so do `sync`, `orchestrate` before
+launch or input, the supervisor-started
 `ci-repair` session, `babysit-attention` (before `cenci babysit reset` and before
 `cenci babysit stop`, never for its summary, its question or a headless `codex exec` run), and
 `babysit`'s Codex arm step. `/plan` stays mutation-free and does not run it, and the
