@@ -312,8 +312,15 @@ type launchCtx struct {
 	Home    string
 	Scope   Scope
 	DindOn  bool
-	AzureOn bool
-	Plugins []string
+	// azurePolicy is the config-only half of the Azure staging decision (the
+	// repository's request and the host's grant and denial, #1803), read here so a
+	// malformed config fails before any runtime call. Azure is the decision itself:
+	// the policy plus the selected image's capability, which needs the runtime and
+	// possibly a built image, so Launch and DryRun set it with decideAzure after
+	// resolveLaunchContext. Its zero value is not staged.
+	azurePolicy azurePolicy
+	Azure       AzureDecision
+	Plugins     []string
 	// Limits is the parsed sandbox.memoryLimit/pidsLimit configuration (#1216).
 	// Only the config is resolved here; the runtime's total memory is queried
 	// later, in planArgvs' create branch, so an attach never depends on it.
@@ -335,7 +342,8 @@ type launchCtx struct {
 // UsageError on conflicting/misplaced --dind flags), container-runtime
 // resolution (mutates e.Runtime only when unset — docker-first under dind,
 // else podman-first), and dindPreflight when dind is on. The sandbox.plugins,
-// sandbox.azure and sandbox.memoryLimit/pidsLimit config reads, the --add-dir
+// Azure staging policy (readAzurePolicy: sandbox.azure plus the host grant and
+// denial) and sandbox.memoryLimit/pidsLimit config reads, the --add-dir
 // resolution (resolveAddDirs, #737), and the user fleet config's
 // sandboxEnv.forward read (loadSecretEnvSet, #1016), happen before runtime
 // resolution, so a malformed value or a rejected path makes no runtime call. A
@@ -391,10 +399,12 @@ func (e *Engine) resolveLaunchContext(opts Options) (launchCtx, error) {
 	}
 
 	// Resolved alongside dind/plugins and subject to the same fail-closed rule
-	// (#632): a malformed "sandbox.azure" hard-fails the launch rather than
-	// silently resolving to "no Azure credentials staged", which inside the
-	// sandbox would look like a broken `az login` rather than a config error.
-	azureOn, err := ResolveAzure(scope)
+	// (#632): a malformed "sandbox.azure", or a malformed host grant or denial for
+	// a repository that requests it, hard-fails the launch rather than silently
+	// resolving to "no Azure credentials staged", which inside the sandbox would
+	// look like a broken `az login` rather than a config error. Only the config is
+	// read here; the image capability half of the decision comes later (decideAzure).
+	azureConfig, err := readAzurePolicy(scope, home)
 	if err != nil {
 		return launchCtx{}, err
 	}
@@ -450,7 +460,7 @@ func (e *Engine) resolveLaunchContext(opts Options) (launchCtx, error) {
 		}
 	}
 
-	ctx := launchCtx{Agent: agent, Model: model, Home: home, Scope: scope, DindOn: dindOn, AzureOn: azureOn, Plugins: plugins, Limits: limits, Secrets: secrets, AddDirs: addDirs}
+	ctx := launchCtx{Agent: agent, Model: model, Home: home, Scope: scope, DindOn: dindOn, azurePolicy: azureConfig, Plugins: plugins, Limits: limits, Secrets: secrets, AddDirs: addDirs}
 	ctx.Profile = profile
 	e.warnUnsetForwardNames(ctx)
 	e.warnAttendedConfigUnreadable()
@@ -499,7 +509,10 @@ func (e *Engine) warnUnsetForwardNames(ctx launchCtx) {
 //     `cenci-sand.dind` label, or a DinD-mode mismatch against the
 //     requested launch all reject with a plain error (ticket #628), and so
 //     does an added-dir set (the container's /repos/ mounts, #737) that
-//     differs from the requested --add-dir set in either direction.
+//     differs from the requested --add-dir set in either direction, and a
+//     container whose cenci-sand.azure-staging label (or, for one created before
+//     the label, its Azure mounts) differs from ctx.Azure, the Azure staging
+//     decision Launch and DryRun set before calling this (#1803).
 //     Otherwise a best-effort limits drift warning is printed
 //     (warnLimitsDrift, #1216) and attaching=true, createArgv=nil — a real
 //     launch only attaches, never creates.
@@ -581,6 +594,13 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 		if err := e.checkHostContentReuse(ctx, posture.Mounts); err != nil {
 			return nil, nil, false, err
 		}
+		// Azure staging is fixed at create time like every other mount, so the
+		// container must have been created under the decision this launch takes
+		// now (#1803): after a withdrawn grant, or a newly granted repository, a
+		// reused container would stage the wrong set.
+		if err := e.checkAzureStagingReuse(ctx, posture.Mounts); err != nil {
+			return nil, nil, false, err
+		}
 
 		e.warnLimitsDrift(ctx)
 		return nil, attachArgv, true, nil
@@ -594,7 +614,7 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 		return nil, nil, false, err
 	}
 	limitArgs = append(limitArgs, ctx.Profile.createArgs(e.Runtime)...)
-	createArgv, err = e.buildRunArgv(ctx.Agent, cenciBin, socketDir, cenciAvailable, ctx.Scope, opts, ctx.Home, ctx.DindOn, ctx.AzureOn, ctx.Plugins, ctx.AddDirs, limitArgs)
+	createArgv, err = e.buildRunArgv(ctx.Agent, cenciBin, socketDir, cenciAvailable, ctx.Scope, opts, ctx.Home, ctx.DindOn, ctx.Azure.Staged, ctx.Plugins, ctx.AddDirs, limitArgs)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -627,6 +647,11 @@ func (e *Engine) Launch(opts Options) error {
 	if err := e.EnsureImage(ctx.Scope); err != nil {
 		return err
 	}
+
+	// After EnsureImage: whether the selected image provides the Azure CLI is read
+	// from the image's labels, so a missing or stale image is built first and a
+	// launch stages exactly what its fresh image can use (#1803).
+	ctx.Azure = e.decideAzure(ctx.azurePolicy, ctx.Scope)
 
 	// Hoisted ahead of EnsureAgentVolume (ticket #710): a running scoped
 	// container keeps its started-with agent version regardless, so the
@@ -674,6 +699,10 @@ func (e *Engine) Launch(opts Options) error {
 	if err != nil {
 		return err
 	}
+
+	// One line, before the create or the attach, once the launch is known to go
+	// ahead (a reuse refusal above never reaches it).
+	e.warnAzureNotStaged(ctx)
 
 	if attaching {
 		// Attach to an already-running container: its mounts are fixed for
@@ -1093,9 +1122,13 @@ func isSocket(path string) bool {
 // behaviorally identical since docker/podman treat flag order between
 // distinct -v/-e flags as independent — only the trailing image + command
 // (appended by the caller, buildRunArgv, after this returns) must stay last.
-func (e *Engine) assembleRunArgs(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureOn bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
+func (e *Engine) assembleRunArgs(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureStaged bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
 	args := e.baseRunArgs(scope, dindOn)
-	args = append(args, e.assembleVolumeMounts(agent, cenciBin, socketDir, cenciAvailable, scope, home, dindOn, azureOn, addDirs)...)
+	// azureStaged is the Azure decision's Staged. The label records it for the
+	// reuse check (#1803): mounts are fixed for a container's lifetime, and the
+	// label is what a later launch compares its own decision against.
+	args = append(args, "--label", azureStagingLabel+"="+azureStagingValue(azureStaged))
+	args = append(args, e.assembleVolumeMounts(agent, cenciBin, socketDir, cenciAvailable, scope, home, dindOn, azureStaged, addDirs)...)
 	args = append(args, e.assembleEnv(agent, scope, opts, dindOn, plugins)...)
 
 	credArgs, err := e.validateCredentials(agent, home)
@@ -1129,8 +1162,8 @@ func (e *Engine) assembleRunArgs(agent, cenciBin, socketDir string, cenciAvailab
 // container. Shared by Launch and DryRun so the create argv can never drift
 // between a real launch and its dry-run preview. The validateCredentials hard
 // error (inside assembleRunArgs) propagates through unchanged.
-func (e *Engine) buildRunArgv(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureOn bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
-	runArgs, err := e.assembleRunArgs(agent, cenciBin, socketDir, cenciAvailable, scope, opts, home, dindOn, azureOn, plugins, addDirs, limitArgs)
+func (e *Engine) buildRunArgv(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureStaged bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
+	runArgs, err := e.assembleRunArgs(agent, cenciBin, socketDir, cenciAvailable, scope, opts, home, dindOn, azureStaged, plugins, addDirs, limitArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -1206,6 +1239,20 @@ func (e *Engine) warnDockerdStartupFailure(ctx launchCtx) {
 	}
 }
 
+// warnAzureNotStaged prints the one-line note `cenci open` shows before attach
+// when the repository requested Azure and the decision is not staged (#1803): the
+// reason and its remedy, so a repository that used to get credentials from its
+// `sandbox.azure` alone learns why it no longer does. It is silent when there is
+// nothing to say: staged, not-requested (nothing was requested) and denied (the
+// host said no on purpose, which lets a tool-only repository opt out of the
+// note). It never blocks the launch, and prints no credential data.
+func (e *Engine) warnAzureNotStaged(ctx launchCtx) {
+	switch ctx.Azure.Reason {
+	case azureReasonNoGrant, azureReasonUnsupported, azureReasonUnverifiable, azureReasonStale:
+		_, _ = fmt.Fprintf(e.Stderr, "Note: sandbox.azure is set but the host's Azure credentials are not staged in this sandbox (%s): %s\n", ctx.Azure.Reason, ctx.Azure.Remedy)
+	}
+}
+
 // baseRunArgs builds the container identity/lifecycle flags shared by every
 // launch: name, hostname, the detached lifecycle label, the authoritative
 // cenci-sand.dind=<on|off> posture label (ticket #628 — stamped on every
@@ -1237,12 +1284,13 @@ func (e *Engine) baseRunArgs(scope Scope, dindOn bool) []string {
 // CENCI_SOCKET_DIR envs under the same cenciAvailable guard as the mount
 // itself),
 // claude credentials staging, GitHub CLI credentials staging, and — only
-// under azureOn, the repo's `sandbox.azure` opt-in — Azure CLI auth
+// under azureStaged, the Azure staging decision's Staged (#1803: requested,
+// granted by the host, and an image that provides the CLI) — Azure CLI auth
 // staging. Agent CLIs
 // live in the persistent home, so no agent binary is mounted here. Codex
 // credentials are handled separately by validateCredentials, since a missing
 // codex auth source is a hard launch error rather than an optional mount.
-func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, home string, dindOn, azureOn bool, addDirs []addDirMount) []string {
+func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, home string, dindOn, azureStaged bool, addDirs []addDirMount) []string {
 	args := []string{
 		"-v", scope.WorkspaceBindHost + ":" + workspaceContainer,
 		"-v", scope.VolumeName + ":/home/dev",
@@ -1314,12 +1362,13 @@ func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAv
 
 	// Azure CLI auth (read-only staging — entrypoint seeds into /home/dev only
 	// when the volume has none, since MSAL refresh tokens rotate exactly like
-	// the OAuth chains of #259). Gated on the repo's `sandbox.azure` opt-in,
+	// the OAuth chains of #259). Gated on the Azure staging decision (#1803),
 	// unlike the credentials above: these reach a cloud subscription, so they
-	// are staged only where an `az` was baked in to use them. Each auth file is
-	// mounted individually rather than binding the whole ~/.azure, so the
-	// container never sees the telemetry, caches and logs that share it.
-	if azureOn {
+	// are staged only where the repo asked for the CLI, the host granted the
+	// repo and the image has an `az` to use them. Each auth file is mounted
+	// individually rather than binding the whole ~/.azure, so the container
+	// never sees the telemetry, caches and logs that share it.
+	if azureStaged {
 		for _, name := range azureCredFiles {
 			src := filepath.Join(home, ".azure", name)
 			if isRegularFile(src) {

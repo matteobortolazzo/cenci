@@ -96,6 +96,10 @@ func (e *Engine) DryRun(opts Options) (DryRunPlan, error) {
 
 	cenciBin, socketDir, cenciAvailable := cenciWiringReadOnly()
 
+	// The same decision Launch takes, minus the image build: an image that is not
+	// built yet reads capability-unverifiable here where Launch builds it first.
+	ctx.Azure = e.decideAzure(ctx.azurePolicy, ctx.Scope)
+
 	createArgv, attachArgv, attaching, err := e.planArgvs(ctx, opts, cenciBin, socketDir, cenciAvailable)
 	if err != nil {
 		return DryRunPlan{}, err
@@ -129,7 +133,10 @@ func (e *Engine) DryRun(opts Options) (DryRunPlan, error) {
 	clone := *e
 	clone.Stderr = io.Discard
 	clone.Runtime = ""
-	posture, err := clone.auditWithSecrets(opts, ctx.Secrets)
+	// The clone is also handed the Azure decision made above: with no Runtime it
+	// would classify the image unverifiable and disagree with the create argv this
+	// preview shows.
+	posture, err := clone.auditWithSecrets(opts, ctx.Secrets, &ctx.Azure)
 	if err != nil {
 		return DryRunPlan{}, err
 	}

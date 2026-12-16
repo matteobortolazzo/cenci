@@ -309,6 +309,13 @@ type Posture struct {
 	CredentialSources  []CredentialSource  `json:"credentialSources"`
 	BoundaryWeakenings []BoundaryWeakening `json:"boundaryWeakenings"`
 
+	// AzureCredentials is the launcher's Azure staging decision (#1803): the one
+	// decision the audit's Azure mounts, the create argv and a reuse check are all
+	// gated on. Always present, on both bases; the running basis copies it from
+	// the planned posture (it reports what the next launch decides, and the
+	// inspect data has no source for it).
+	AzureCredentials AzureCredentialsPosture `json:"azureCredentials"`
+
 	ReseedCreds bool `json:"reseedCreds"`
 
 	// InspectWarning is non-empty exactly when a running scoped container's
@@ -320,6 +327,31 @@ type Posture struct {
 	// both a genuinely absent/stopped container and a successful observed
 	// inspect — neither is an inspect failure.
 	InspectWarning string `json:"inspectWarning,omitempty"`
+}
+
+// AzureCredentialsPosture is Posture.AzureCredentials: whether the launcher
+// stages the host's Azure credentials, the closed-set reason and a one-line
+// remedy (#1803). Remedy is always present and empty when staged. It never
+// carries credential contents.
+type AzureCredentialsPosture struct {
+	Staged bool   `json:"staged"`
+	Reason string `json:"reason"`
+	Remedy string `json:"remedy"`
+}
+
+// writeText renders the decision as one line of the human report, under the
+// credential sources: "staged", or the closed-set reason with its remedy. A
+// posture with no recorded decision (an empty Reason, never one Audit builds)
+// prints nothing rather than a line that claims either outcome.
+func (a AzureCredentialsPosture) writeText(w io.Writer) {
+	switch {
+	case a.Reason == "":
+		return
+	case a.Staged:
+		_, _ = fmt.Fprintf(w, "  azure staging: %s\n", a.Reason)
+	default:
+		_, _ = fmt.Fprintf(w, "  azure staging: not staged (%s): %s\n", a.Reason, a.Remedy)
+	}
 }
 
 // -- Audit -----------------------------------------------------------------
@@ -365,12 +397,14 @@ func (e *Engine) Audit(opts Options) (Posture, error) {
 	if err != nil {
 		return Posture{}, err
 	}
-	return e.auditWithSecrets(opts, secrets)
+	return e.auditWithSecrets(opts, secrets, nil)
 }
 
 // auditWithSecrets is Audit's body, classifying and reporting secrets against
-// the caller-supplied resolved set.
-func (e *Engine) auditWithSecrets(opts Options, secrets secretEnvSet) (result Posture, auditErr error) {
+// the caller-supplied resolved set. azure is the Azure staging decision the
+// caller already took (DryRun, whose clone has no runtime to classify the image
+// with); nil makes it decide here, the way Audit does.
+func (e *Engine) auditWithSecrets(opts Options, secrets secretEnvSet, azure *AzureDecision) (result Posture, auditErr error) {
 	agent := opts.Agent
 	if agent == "" {
 		agent = "claude"
@@ -400,9 +434,12 @@ func (e *Engine) auditWithSecrets(opts Options, secrets secretEnvSet) (result Po
 	}
 
 	// Same fail-closed treatment as dind and plugins above: a malformed
-	// "sandbox.azure" is a hard error, never an audit report rendered under an
-	// assumed "no Azure credentials staged" posture.
-	azureOn, err := ResolveAzure(scope)
+	// "sandbox.azure", or a malformed host grant or denial for a repository that
+	// requests it, is a hard error, never an audit report rendered under an
+	// assumed "no Azure credentials staged" posture. Only the config is read here;
+	// the decision (which also classifies the image) is taken below, after every
+	// other config read.
+	azureConfig, err := readAzurePolicy(scope, home)
 	if err != nil {
 		return Posture{}, err
 	}
@@ -441,7 +478,16 @@ func (e *Engine) auditWithSecrets(opts Options, secrets secretEnvSet) (result Po
 
 	cenciBin, socketDir, cenciAvailable := cenciWiringReadOnly()
 
-	mountArgs := e.assembleVolumeMounts(agent, cenciBin, socketDir, cenciAvailable, scope, home, dindOn, azureOn, addDirs)
+	// The one decision launch creates under: the mounts below are gated on it, so
+	// the report and the create argv cannot disagree about what is staged.
+	var decision AzureDecision
+	if azure != nil {
+		decision = *azure
+	} else {
+		decision = e.decideAzure(azureConfig, scope)
+	}
+
+	mountArgs := e.assembleVolumeMounts(agent, cenciBin, socketDir, cenciAvailable, scope, home, dindOn, decision.Staged, addDirs)
 	envArgs := e.assembleEnv(agent, scope, opts, dindOn, plugins)
 	featureArgs := e.assembleOptionalFeatures(opts)
 
@@ -474,6 +520,7 @@ func (e *Engine) auditWithSecrets(opts Options, secrets secretEnvSet) (result Po
 	allEnvArgs = append(allEnvArgs, envArgs...)
 
 	planned := buildPlannedPosture(agent, scope, home, opts, dindOn, dindDegraded, mounts, allEnvArgs, featureArgs, stagedKinds, secrets)
+	planned.AzureCredentials = decision.posture()
 	if profile.preferences.Source != "" {
 		planned.Preferences = &profile.preferences.PreferencePosture
 	}
@@ -1104,6 +1151,7 @@ func (p Posture) WriteText(w io.Writer) error {
 	for _, c := range p.CredentialSources {
 		_, _ = fmt.Fprintf(bw, "  %s: %s (%s)\n", c.Type, c.HostPath, credentialStatusText(c, p.Agent))
 	}
+	p.AzureCredentials.writeText(bw)
 
 	_, _ = fmt.Fprintln(bw, "\nNested Docker (sysbox-isolated):")
 	_, _ = fmt.Fprintf(bw, "  enabled: %t\n", p.Dind.Enabled)

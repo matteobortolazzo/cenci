@@ -160,6 +160,27 @@ import (
 //	                     to "sha256:fresh".
 //	FAKE_IMAGE_ID_EXIT  — that probe's exit code (default 0); nonzero
 //	                     simulates the image-ID probe itself failing.
+//	FAKE_IMAGE_LABELS   — (#1803) `image inspect --format '{{json
+//	                     .Config.Labels}}' <image>` stdout, the label object
+//	                     azureCLICapability classifies (cenci.tool.azure-cli
+//	                     and cenci.base-version). Told apart by the
+//	                     `{{json .Config.Labels}}` format-string token.
+//	                     Defaults to "" (no output), which the classifier reads
+//	                     as unverifiable, so an unscripted image is never
+//	                     taken for one that provides the Azure CLI.
+//	                     FAKE_IMAGE_LABELS_EXIT (default 0) is that probe's
+//	                     exit code.
+//	FAKE_AZURE_STAGING  — (#1803) `inspect --format '{{index .Config.Labels
+//	                     "cenci-sand.azure-staging"}}' <container>` stdout, the
+//	                     reuse label a running container was created with,
+//	                     told apart by the `cenci-sand.azure-staging` token.
+//	                     Defaults to "none", mirroring a container created
+//	                     without Azure staging; set it to the empty string to
+//	                     script a container created before the label existed.
+//	                     FAKE_AZURE_STAGING_EXIT (default 0) is that read's
+//	                     exit code. Must stay byte-parallel with
+//	                     sandbox_clitest_helpers_test.go's writeScriptedRuntime
+//	                     (#493 keep-in-sync note).
 //	FAKE_CONTAINER_IMAGES — space-separated `name=<ref>|<id>` pairs
 //	                     answering the combined per-container probe
 //	                     `inspect --format '{{.Config.Image}}|{{.Image}}'
@@ -316,6 +337,7 @@ image)
   if [ "$2" = inspect ]; then
     case "$*" in
     *'{{.Id}}'*) fv IMAGE_ID "sha256:fresh"; exit "$(fe IMAGE_ID)" ;;
+    *'{{json .Config.Labels}}'*) fv IMAGE_LABELS ""; printf '\n'; exit "$(fe IMAGE_LABELS)" ;;
     esac
   fi
   ;;
@@ -369,6 +391,7 @@ inspect)
     printf '%s\n' "$result"
     exit "$(fe INSPECT_IMAGE)"
     ;;
+  *'cenci-sand.azure-staging'*) fv AZURE_STAGING "none"; printf '\n'; exit "$(fe AZURE_STAGING)" ;;
   *'cenci-sand.dind'*)
     rs="$(fv REUSE_POSTURE_STDERR "")"; [ -z "$rs" ] || printf '%s\n' "$rs" >&2
     fvb REUSE_POSTURE "|runc|0\nworkspace-vol::/workspace\n\n" ;;

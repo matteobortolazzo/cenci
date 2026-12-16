@@ -53,15 +53,29 @@ follows the file, the same presence-only choice the launcher makes, and never th
 | Capability | Requested by | Effective when | Otherwise |
 |---|---|---|---|
 | Nested Docker | `sandbox.dind` | The request is set, the host is Linux, the sysbox runtime is registered and Docker is verified | Off and unverified, with a note naming what could not be verified. Linux with sysbox but Docker unverified is off, and so is darwin, an observer host and an untrusted host configuration |
-| Azure credentials | `sandbox.azure` (a tool request only) | Not yet: host consent is recorded separately and stays off until #1803 defines the host key | Resolved access stays off, with a reported limitation |
+| Azure credentials | `sandbox.azure` (a tool request only) | The request is set, the host config lists the repository root in `sandboxAzure.repositories` and not in `sandboxAzure.deniedRepositories`, and the selected image provides the Azure CLI (the launcher's `azureCredentials` decision is `staged`) | Nothing is staged, with one closed-set reason and a one-line remedy: `not-requested`, `denied`, `no-grant`, `capability-unsupported`, `capability-unverifiable` or `capability-stale` |
 
-`sandbox.azure` is carried as the project's tool request. Host consent is a separate setting
-(`Sandbox.AzureConsent`, off) and the resolved access (`Sandbox.AzureEffective`) stays off with
-a reported limitation until a host can grant and verify it (#1803). `Grants.CloudAccess` is
-unchanged: it still reports the existing or explicit value and is never wider. The launcher is
-unchanged too: it still stages Azure login files on `sandbox.azure` alone until #1803 lands,
-so an off in `Sandbox.AzureConsent` or `Sandbox.AzureEffective` must not be read as launch
-behavior.
+`sandbox.azure` is carried as the project's tool request. Setup does not read the host grant yet:
+host consent (`Sandbox.AzureConsent`, off) and the resolved access (`Sandbox.AzureEffective`)
+stay off with a reported limitation. `Grants.CloudAccess` is unchanged: it still reports the
+existing or explicit value and is never wider.
+
+The launcher decides on its own, from three inputs, and `sandbox.azure` alone stages nothing
+(#1803). The reason is the first check that fails, in this order: `not-requested` (the request
+is off, or the launch is outside a repository, where the host config is not read), `denied` (the
+root is in `sandboxAzure.deniedRepositories`, which wins over a grant), `no-grant` (the root is
+not in `sandboxAzure.repositories`), then the image's capability from its build labels. The
+shared image is always `capability-unsupported`. A repository image whose Azure CLI label is
+`absent` is `capability-unsupported`, one that is `unverified`, unreadable or built without a
+managed block is `capability-unverifiable`, and one built against an older sandbox base is
+`capability-stale`. Audit, container create, reuse, `--reseed-creds` and the `cenci open` note
+all read this one decision. `cenci audit --json` carries it as `azureCredentials` (`staged`,
+`reason`, `remedy`), and a container is created with the label `cenci-sand.azure-staging`
+set to `staged` or `none`: `cenci open` refuses to reuse a running container whose label
+differs from the current decision and names `cenci sandbox stop <container>`. When the request
+is set and nothing is staged for any reason but `denied`, `cenci open` prints one stderr line
+with the reason and remedy before attach. An off in `Sandbox.AzureConsent` or
+`Sandbox.AzureEffective` must still not be read as launch behavior.
 
 ## Reading the tables
 
@@ -117,13 +131,13 @@ Reproduce the counts from this file, run from the repository root:
 awk -F'|' '/^## /{s=""} /^### /{s=$0} s ~ /^### (Repository keys|Host keys|Environment overrides|Installer choices|Run and setup flags|Client templates)/ && /^\| `/ {d=$5; gsub(/ /,"",d); if (d!="deprecated" && d!="internal") b++; if (d=="keep" || d=="advanced") a++} s ~ /^### Prompts/ && /^\| `/ && $2 ~ /\(required\)/ {pb++} s ~ /^### Target required prompts/ && /^\| `/ {pa++} END{if (b=="" || a=="" || pb=="" || pa=="") {print "error: a counter is empty" > "/dev/stderr"; exit 1} print "public-before=" b, "public-after=" a, "prompts-before=" pb, "prompts-after=" pa}' docs/configuration-defaults.md
 ```
 
-The command prints `public-before=192 public-after=146 prompts-before=24 prompts-after=2`,
+The command prints `public-before=194 public-after=148 prompts-before=24 prompts-after=2`,
 which are the numbers in this table. Change a disposition or add a row and update both.
 
 | Measure | Before | After |
 |---|---|---|
 | Required prompts | 24 | 2 |
-| Public options | 192 | 146 |
+| Public options | 194 | 148 |
 
 The after values are the design target that #1807 to #1816 implement against. They are not
 measured values.
@@ -189,7 +203,7 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `sandbox.enabled` | `flow/skills/configure/phases/ci-dockerfile.md` | omitted when declined | derived | Controls Dockerfile generation only, see [Sandbox decision table](#sandbox-decision-table) |
 | `sandbox.baseVersion` | `flow/skills/maintain/scripts/check.sh` | retired, tolerated when present | deprecated | See [Deprecated and obsolete choices](#deprecated-and-obsolete-choices) |
 | `sandbox.dind` | `watch/internal/sandbox/launcher/dind.go` | `true` when a Testcontainers or Docker SDK trigger is detected, else `false` | derived | Proposed only with explicit consent. The [decision table](#sandbox-decision-table) keeps it fail-closed: it is effective only when requested, with a registered sysbox runtime and verified Docker, and is off otherwise |
-| `sandbox.azure` | `watch/internal/sandbox/launcher/azure.go` | `false` when absent, with no dependency scan | advanced | Explicit input only. Yes stages the host Azure login files read-only into the sandbox, so it needs deliberate consent. Detection (#1752) and the decision table must never turn it on. It is the project's tool request only: host consent is recorded separately and resolved access stays off until a host can grant and verify it (#1803). The launcher still stages on this key alone until #1803 lands |
+| `sandbox.azure` | `watch/internal/sandbox/launcher/azure.go` | `false` when absent, with no dependency scan | advanced | Explicit input only. Yes stages the host Azure login files read-only into the sandbox, so it needs deliberate consent. Detection (#1752) and the decision table must never turn it on. It is the project's tool request only: the launcher stages nothing without the host grant `sandboxAzure.repositories` and an image that provides the Azure CLI (#1803), see the [decision table](#sandbox-decision-table). Setup records host consent separately and keeps resolved access off |
 | `sandbox.plugins` | `watch/internal/sandbox/launcher/plugins.go` | both `cenci` and `cenci-watch` | advanced | None: hand-edited |
 | `sandbox.memoryLimit` | `watch/internal/sandbox/launcher/limits.go` | 50 percent of the runtime's host memory | advanced | None: hand-edited |
 | `sandbox.pidsLimit` | `watch/internal/sandbox/launcher/limits.go` | `4096` | advanced | None: hand-edited |
@@ -238,8 +252,8 @@ Container and element paths that the rows above cover: `stack`, `stack.testing[]
 Read from the host `config.json` (`$XDG_CONFIG_HOME/cenci/config.json`, normally
 `~/.config/cenci/config.json`), never from the repository. The reader for most keys is
 `watch/internal/dispatch/config.go`. The top-level blocks it reads are `dispatch` and
-`planning`. The launcher and run readers add `sandboxEnv`, `watch`, `babysit`, `agents`,
-`remoteControl`, `sandbox`, `defaultAgent` and `automerge`. See the
+`planning`. The launcher and run readers add `sandboxEnv`, `sandboxAzure`, `watch`, `babysit`,
+`agents`, `remoteControl`, `sandbox`, `defaultAgent` and `automerge`. See the
 [cenci-watch README run configuration](../watch/README.md#configuration) and
 [its dispatch and planning configuration](../watch/README.md#configuration-1) for the full
 field text.
@@ -290,6 +304,8 @@ field text.
 | `babysit.probeInterval` | `watch/internal/babysit/hostconfig.go` | `2m` | advanced | None |
 | `watch.excludeCwd` | `watch/notify_cmd.go` | none | advanced | None |
 | `sandboxEnv.forward` | `watch/internal/sandbox/launcher/forwardenv.go` | none | advanced | None |
+| `sandboxAzure.repositories` | `watch/internal/sandbox/launcher/azure.go` | none, so no repository is granted | advanced | None: hand-edited, never derived. A list of canonical absolute repository roots whose `sandbox.azure` request may stage the host Azure login files; a repository's own config can never grant itself. A relative or non-canonical entry, a non-array value or an unknown `sandboxAzure` key is a hard error naming this file. See the [decision table](#sandbox-decision-table) |
+| `sandboxAzure.deniedRepositories` | `watch/internal/sandbox/launcher/azure.go` | none, so no repository is denied | advanced | None: hand-edited, never derived. The same list shape, and it wins over a grant: a listed repository is `denied`, and `cenci open` prints no note for it |
 | `sandbox` (host boolean) | `watch/internal/run/template.go` | unset, launches run in the sandbox | advanced | Duplicate of the run flag, see [Duplicate removals](#duplicate-removals) |
 | `defaultAgent` (host run config) | `watch/internal/run/template.go` | `claude` | advanced | One default source through #1809 |
 | `remoteControl.refine` | `watch/internal/run/template.go` | `false` | advanced | Duplicate of the run flag, assigned to #1677 |
