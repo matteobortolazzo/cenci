@@ -24,7 +24,6 @@ class Guard(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        (self.root / ".git").mkdir()
         self.plans = self.root / ".plans"
         self.plans.mkdir()
         self.marker = self.plans / ".draft-handoff-42"
@@ -33,11 +32,12 @@ class Guard(unittest.TestCase):
                        baseRefName="main", headRefName=target[3], headRefOid=sha,
                        url=target[6], closingIssuesReferences=[self.issue])
         self.stopped = dict(pr=73, repo="owner/repo", status="stopped", supervisorLive=False)
-        self.env = dict(os.environ, PATH=f"{self.root}:{os.environ['PATH']}", CENCI_SANDBOX="",
+        self.env = dict(PATH=f"{self.root}:{os.environ['PATH']}", CENCI_SANDBOX="",
+                        HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                         REPO=target[0], PULLS=json.dumps([self.pr]), STATUS=json.dumps(self.stopped),
                         ISSUE=json.dumps(self.issue))
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
         for name, body in {
-            "git": 'test "$*" = "rev-parse --path-format=absolute --git-common-dir" && echo "$PWD/.git"',
             "gh": '''case "$*" in
     "repo view --json nameWithOwner --jq .nameWithOwner") echo "$REPO" ;;
     "issue view 42 --repo owner/repo --json id,number") echo "$ISSUE"; exit "${ISSUE_EXIT:-0}" ;;
@@ -55,8 +55,8 @@ exit "${RESULT:-0}"''',
             path.write_text('#!/bin/sh\necho "$0 $*" >> calls\n' + body + '\n')
             path.chmod(0o700)
 
-    def check(self, *args, expected=None, **extra):
-        result = subprocess.run(["bash", guard, *args], cwd=self.root, env={**self.env, **extra},
+    def check(self, *args, expected=None, cwd=None, **extra):
+        result = subprocess.run(["bash", guard, *args], cwd=cwd or self.root, env={**self.env, **extra},
                                 text=True, capture_output=True)
         if expected is None:
             self.assertEqual(result.returncode, 2, result)
@@ -64,6 +64,23 @@ exit "${RESULT:-0}"''',
         else:
             self.assertEqual(result.returncode, 0, result)
             self.assertEqual(result.stdout, expected + "\n")
+
+    def test_linked_worker_and_main_share_one_publication_limit(self):
+        worker = self.root / ".worktrees" / "ticket"
+
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True)
+
+        git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "commit", "-q", "--allow-empty", "-m", "fixture")
+        git("worktree", "add", "-q", "--detach", str(worker))
+        self.check("reserve", "42", expected="publication=draft", cwd=worker)
+        self.assertTrue(self.marker.is_dir())
+        self.assertFalse((worker / ".plans").exists())
+        self.check("check", "42", "normal")
+        self.check("check", "42", "draft", expected="publication=draft")
+        self.check("check", "42", "normal", cwd=worker)
+        self.check("check", "42", "draft", expected="publication=draft", cwd=worker)
 
     def test_codex_persisted_limit_blocks_unflagged_resume_before_apply(self):
         # A Codex persist writes the approved artifact and checkpoint only.
