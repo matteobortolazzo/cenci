@@ -182,9 +182,10 @@ var holdPatternRe = regexp.MustCompile(`^[A-Za-z0-9 _.*/-]{1,64}$`)
 // flow/skills/implement/SKILL.md `### Sensitive-path backstop (deterministic)`,
 // one per line, in that list's order. A sensitive-path match is stored only with
 // one of these or HoldConfigPattern, so a `security.sensitivePaths` glob is never
-// stored. This table checks what is stored; it never matches a path. The flow
-// contract test resume-approval-backstops-contract.test.sh pins it to the skill
-// list.
+// stored. validateHoldMatch uses this table to check what is stored, and
+// eligibility.go (EvaluateEligibility) matches each path a plan names against it
+// in this order, recording the first literal that matches. The flow contract test
+// resume-approval-backstops-contract.test.sh pins it to the skill list.
 var HoldSensitivePathLiterals = []string{
 	"*auth*",
 	"*login*",

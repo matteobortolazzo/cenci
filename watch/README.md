@@ -417,6 +417,57 @@ the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
 label) from a local-git-only origin read, without reserving anything or calling
 `herdr-core`.
 
+### Inspecting tracked runs (`cenci runs`)
+
+`cenci runs` reads the host's refine-run store, the one source of which runs this
+host owns. A Core terminal whose name, labels, title or status merely look like a
+cenci run is never listed. It is host-only (exit `1` inside a sandbox) and read-only:
+no record is ever modified, deleted or rewritten, and an `exited` record is left in
+place (deleting or stopping a run is #1906). Each verb takes `--json`.
+
+- `cenci runs ls` lists every record file in the store: one row per run, in
+  directory order. An absent or empty store is an empty list (`[]` with `--json`,
+  nothing otherwise) and creates nothing.
+- `cenci runs inspect <handle>` prints one run's fields as `key: value` lines (`-`
+  for a null).
+- `cenci runs probe <handle>` re-classifies one run and prints
+  `<state>: <reason>`.
+
+A run is addressed by its handle, 16 lowercase hex characters (no prefix, no upper
+case). It is derived from the record's host-private generation without revealing it,
+so it changes with every new reservation of the same run: a handle never resolves to
+a newer run. The launch ID, the generation, the container name, the store path and
+anything from the environment or Core never appear in any output.
+
+`--json` prints, for `ls` an array (`[]`, never `null`) and for `inspect` one object,
+these keys, always all present: `handle` (null for a run with no handle or an
+unreadable record), `repository`, `subject` (`issue` or `pr`), `number`, `workflow`,
+`state`, `reason`, `terminal` (the recorded terminal name), `address` (null unless
+recorded) and `attach` (null unless the run is a Herdr run with an address:
+`herdr-core attach <address>`, the same command `reopen` prints). `probe --json` has
+the keys `handle`, `state` and `reason`.
+
+`state` is one of `starting`, `active`, `exited` or `unknown`. `active` means the
+run was verified: one Core read matched the recorded terminal, its process and the
+launch. A tmux run, a run whose evidence could not be read and any run Core or the
+host cannot confirm are `unknown`, never `active`. Records written by older
+releases (schemas 1 and 2) are listed `unknown` with a fixed legacy reason and are
+never probed; a record file that cannot be read is still one `unknown` row with empty
+fields and no handle.
+
+Exit codes: `0` on success, including a `ls` where Core is down (the rows are
+`unknown`: an unknown row is a successful listing) and an `inspect` of an `unknown`
+run; `1` for an unknown handle, a handle two records share, an unreadable or
+untrusted store, a failed listing, a held lock, a `ls` with any unreadable record
+file (its rows still print first) and a `probe` whose state is `unknown`, including
+`herdr-core` being unreachable; `2` for every usage error: a missing or unknown verb,
+an unknown flag, a missing or extra argument or a malformed handle, with one stderr
+line and nothing probed. Every stderr line is a fixed reason.
+
+Each verb takes the store's lock, which recreates a deleted `.lock` (empty, 0600) and
+makes a concurrent `cenci run` reservation or confirmation wait briefly. A listing
+probes the Herdr runs one after another, each bounded to a few seconds.
+
 ### Refine and implement from Herdr Mobile
 
 Install Herdr Core on the machine that runs cenci and add that machine over
@@ -5602,7 +5653,7 @@ entries come from the same classified mounts, so they agree.
 `cenci audit --json` emits the same data with stable field names
 (`basis`, `agent`, `scope`, `image`, `workspace`, `network`, `dind`,
 `mounts`, `volumes`, `env`, `forwardedEnv`, `credentialSources`,
-`boundaryWeakenings`, `reseedCreds`, `inspectWarning`) suitable for
+`boundaryWeakenings`, `azureCredentials`, `reseedCreds`, `inspectWarning`) suitable for
 scripting or CI checks. An `--add-dir` entry in `boundaryWeakenings` carries
 `"option":"--add-dir"`, `active`, `effect`, and the structured `hostPath` and
 `containerPath` of the mount it describes; those two fields are omitted from
@@ -5620,7 +5671,17 @@ entry carries `type`, `hostPath`, `present` (host file is a readable regular
 file), `probe` (`"present"` | `"missing"` | `"error"` — distinguishes a
 missing file from an unreadable/stat-error one), `applicable` (whether this
 credential type applies to the selected `--agent`), and `staged` (whether it
-is actually staged into this session by the real mount plan). Each `env`
+is actually staged into this session by the real mount plan). The
+`azureCredentials` object (always present, #1803) is the launcher's one Azure
+staging decision, shared with #1751 and #1754: `staged` (boolean), `reason` and
+`remedy` (a one-line fix, empty when staged). `reason` is `staged` or the first
+check that fails, in order `not-requested`, `denied`, `no-grant`,
+`capability-unsupported`, `capability-unverifiable` or `capability-stale`. It is the
+decision the **next** launch will take, also on a `running` basis; it says nothing
+about what a home volume already holds, so `staged:false` does not mean no Azure
+login is present there (copies seeded under an earlier grant are kept, and `cenci
+open` warns about them before attach; see
+[sandbox/README.md](../sandbox/README.md#withdraw-the-grant)). Each `env`
 entry carries `name` and `secret` (whether the name is classified
 secret-bearing; no built-in secret is a create-time name today, so this is a
 guard that still flags one if it ever appears there), matching how

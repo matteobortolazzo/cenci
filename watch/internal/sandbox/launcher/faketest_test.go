@@ -105,6 +105,26 @@ import (
 //	                     classification for this marker; any other non-zero
 //	                     exit (e.g. 1) scripts the legitimately-absent
 //	                     classification instead.
+//	FAKE_AZURE_SEEDED_MARKER → whether the short-lived
+//	                     `run --entrypoint /usr/bin/test ... -f ...cenci-host-
+//	                     seeded` home-volume probe finds the marker (#1804's
+//	                     kept-Azure-copies marker, written by
+//	                     sandbox/lib/seed-auth.sh and probed by
+//	                     warnAzureKeptCopies, which never reads its content, so
+//	                     the fake never prints any): a non-empty value is a
+//	                     present marker (exit 0), unset/empty an absent one
+//	                     (exit 1). FAKE_AZURE_SEEDED_MARKER_EXIT, when set to a
+//	                     non-zero code, wins over that answer and is that
+//	                     probe's exit code: 1 is absent, anything else (125,
+//	                     126, 127, 137, ...) is a failed probe (#1163), unlike
+//	                     the cat-based reads above where only 125/126/127 fail.
+//	                     FAKE_AZURE_SEEDED_MARKER_SLEEP (seconds) delays the
+//	                     answer, to script a hung probe, and
+//	                     FAKE_AZURE_SEEDED_MARKER_SIGNAL (a kill(1) signal name)
+//	                     makes the probe die of that signal. Without this case
+//	                     the generic fallthrough would answer
+//	                     `fake-container-id` with exit 0 (a present marker) and
+//	                     every launch would print the warning.
 //	FAKE_EVENTS_MARKER  → content returned by the short-lived
 //	                     `run --entrypoint /bin/cat ... .cenci-events-
 //	                     undelivered` home-volume read (#1122's dropped-
@@ -360,6 +380,13 @@ run)
     *'.cenci-dockerd-startup-error'*) fv DOCKERD_MARKER ""; exit "$(fe DOCKERD_MARKER)" ;;
     *'.cenci-events-undelivered'*) fv EVENTS_MARKER ""; exit "$(fe EVENTS_MARKER)" ;;
     esac
+    ;;
+  *'/usr/bin/test'*'.cenci-host-seeded'*)
+    sl="$(fv AZURE_SEEDED_MARKER_SLEEP "")"; [ -z "$sl" ] || sleep "$sl"
+    sg="$(fv AZURE_SEEDED_MARKER_SIGNAL "")"; [ -z "$sg" ] || kill -s "$sg" $$
+    ex="$(fe AZURE_SEEDED_MARKER)"; [ "$ex" = 0 ] || exit "$ex"
+    [ -n "$(fv AZURE_SEEDED_MARKER "")" ] || exit 1
+    exit 0
     ;;
   esac
   ;;

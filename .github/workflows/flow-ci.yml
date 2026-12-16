@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's superseded run. Pushes to main get a
+# per-commit group and are never cancelled (check-pr-concurrency.sh).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: flow-changes
@@ -107,14 +113,26 @@ jobs:
       # The checker's gate-command check runs the flow gateCommand
       # (flow/scripts/run-checks.sh), which includes codex/hooks-launch.test.sh;
       # under CI=true that suite fails, rather than skips, when a login shell is missing.
+      # The checker only runs that gate when flow-test does not (see FLOW_TEST_RUNS
+      # below), which is still the case for maintenance-only changes such as
+      # docs/**, watch/** or sandbox/** that leave the flow filter false, so the
+      # login shells stay installed.
       - name: Install login shells for hook launch tests
         run: |
           sudo apt-get update
           sudo apt-get install -y zsh fish
+      # FLOW_TEST_RUNS is the flow-test job's own condition (needs.changes.outputs.flow
+      # == 'true'), so it is true exactly when flow-test runs the identical
+      # flow/scripts/run-checks.sh in this workflow run. The checker then records
+      # gate-command as a skip (--skip-gate) instead of running the whole flow suite a
+      # second time. When it is false (maintenance-only changes: docs/**, watch/**,
+      # sandbox/** ... that the flow filter does not match, yet flow's contract suites
+      # read) flow-test is skipped, so this job's gate run is the only one and stays.
       - name: Run maintain checker (changed files)
         if: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FLOW_TEST_RUNS: ${{ needs.changes.outputs.flow }}
         run: |
           set -euo pipefail
           CHECKOUT_ROOT="${GITHUB_WORKSPACE}"
@@ -127,10 +145,16 @@ jobs:
           git -C "$CHECKOUT_ROOT" diff --name-only "${BASE_SHA}"...HEAD > "$CHANGED_FILE"
           mapfile -t CHANGED < "$CHANGED_FILE"
           cd "$CHECKOUT_ROOT"
-          bash flow/skills/maintain/scripts/check.sh --changed "${CHANGED[@]}"
+          if [[ "${FLOW_TEST_RUNS}" == "true" ]]; then
+            bash flow/skills/maintain/scripts/check.sh --changed "${CHANGED[@]}" --skip-gate
+          else
+            bash flow/skills/maintain/scripts/check.sh --changed "${CHANGED[@]}"
+          fi
       - name: Run maintain checker (full report-only)
         if: ${{ github.event_name != 'pull_request' }}
         continue-on-error: true
+        env:
+          FLOW_TEST_RUNS: ${{ needs.changes.outputs.flow }}
         run: |
           set -euo pipefail
           CHECKOUT_ROOT="${GITHUB_WORKSPACE}"
@@ -139,7 +163,11 @@ jobs:
             exit 2
           fi
           cd "$CHECKOUT_ROOT"
-          bash flow/skills/maintain/scripts/check.sh
+          if [[ "${FLOW_TEST_RUNS}" == "true" ]]; then
+            bash flow/skills/maintain/scripts/check.sh --skip-gate
+          else
+            bash flow/skills/maintain/scripts/check.sh
+          fi
 
   test:
     name: flow-test

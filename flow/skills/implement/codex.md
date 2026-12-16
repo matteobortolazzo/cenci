@@ -133,6 +133,17 @@ non-empty body line for older convention-linked tickets or a non-zero primary co
 run once during context gathering, before the Split Gate is ever evaluated.
 Before routing a sizing disagreement, apply `docs/ticket-sizing.md`'s **Sizing evidence and reconciliation**: compare the ticket's evidence with the planner's `### Sizing Evidence` and `### Sizing Delta`, reconstructing legacy evidence inline. Check named required work, old/new budgets and the exact constraint crossed. Return missing or unsupported evidence to the planner for at most one correction pass with the existing bundle, candidate plan and all Q&A; preserve unanswered non-sizing questions. Never re-run context gathering or the interview merely to seek a smaller number. Unsupported evidence after that pass takes the recovery route below as uncertainty, never an implementation approval. An honest over-bound estimate correction uses Accepted M-to-L correction when eligible; all other hard stops remain. Saved-plan reuse re-verifies the acceptance provenance and applies `docs/ticket-sizing.md`'s **Reuse within the accepted bound** before implementation.
 
+**Orchestrated refinement.** If the live ticket context starts with
+`Apply orchestrate L stories.`, show `orchestratedSizing: true` during preparation
+and record that workflow choice in `## Choices` even with existing planning Q&A.
+Verify it during persist before checkpoint creation. If missing, stop without
+authorizing the artifact. On fresh `apply` use only that
+verified workflow choice for this target. When set, apply **Orchestrated planning**
+in the plugin's `docs/ticket-sizing.md` before the Split Gate, including an
+unchanged estimate. Preserve **Accepted M-to-L correction** when eligible.
+Otherwise a non-mechanical L or uncertain classification requires sizing
+recovery with no Proceed option. This takes precedence over the choices below.
+
 When the planner's output carries a non-empty, non-`None`
 `### Split Recommendation` (`None` here means exactly `None`/`None.` or a single-line
 well-formed `None — <rationale>`, never a prefix match) or a `### Size Estimate` of `L`, the Split Gate asks, via
@@ -151,6 +162,10 @@ never blocks either outcome, and this write never happens for a non-child ticket
 exact procedure). One run persists at most one plan file and opens at most one PR:
 never persist a second plan file or open a second or stacked PR for one ticket.
 **Same-session sizing recovery.** Refine now is interactive-only: it is offered only through the client's available user-input mechanism in an interactive session, never in the detached `--plan-only` lane and never selected by a ticket reply. On a ticket-mode sizing stop, prepare the **Sizing recovery packet** from `docs/ticket-sizing.md` with both estimates, their evidence/delta, unresolved constraints, partition proposal and settled answers. Name `<parentId>` as target for a split child, otherwise the ticket ID. Present **Refine now** / **Stop — keep the recovery packet** through the client's available user-input mechanism; combine these with Proceed in one question only where Proceed was already allowed. An ineligible over-bound or single-lane L plan has no Proceed option. An eligible M-to-L correction offers its explicit acceptance option below. Selecting Refine now does not authorize splitting a child. Run **Release the stopped implementation issue**, then end the implementation procedure and read and execute `refine/codex.md` in the same session with the packet and actual user choice as context, re-fetching scope and preserving all ownership, state, explicit Plan mode, confirmation and split-depth gates. This handoff takes precedence over stop-and-restart wording above and below; it never approves an implementation plan or automatically restarts implementation. In explicit Plan mode refinement remains read-only. Run the existing split-child parent-feedback write on either recovery choice only where writes are already allowed (never in explicit Plan mode); report failures without claiming success. If the user stops or the handoff fails, return the packet and exact refine invocation without requiring the user to request a prompt. Refinement failures use its normal partial-write/checkpoint recovery; never retry a create blindly or loop back into implementation. Ticketless mode returns the packet without inventing an issue or calling refine.
+
+For an orchestrated recovery carry `Apply orchestrate L stories.` into an authorized
+inline refinement and put it immediately after the target in any fallback prompt. The packet
+alone never activates this rule or changes who may select Refine now.
 
 **Inline recovery dispatch and fallback.** A missing slash dispatcher does not prevent a handoff: when slash-command invocation is unavailable, execute the procedure inline by reading `refine/codex.md` and its required references, preserving child/parent identity, current sibling partition/coverage, dependencies and complete settled Q&A. Advance through its next authorized step instead of only announcing the handoff. If inline execution is genuinely impossible (including required explicit Plan-mode preparation that this session cannot enter), immediately return one self-contained, copyable Codex-native prompt without a second request. Use `/plan $cenci:refine <target>` for required Plan-mode preparation; do not infer Plan mode from text. If the user selected Stop, return this prepared prompt with the packet, making clear refinement has not run:
 
@@ -238,6 +253,13 @@ branch uses the shared Phase 1 authorization and does not use this apply path.
 
 **Resume routing (apply, ticket mode).**
 Ticketless (task) mode skips this block, every `cenci pipeline` call below and all resume routing.
+
+On both new-plan and saved-plan apply, after the read-only stop checks below and
+before any mutation, apply **Orchestrated planning** to the verified choice and
+current evidence. Revalidate any `### Size Acceptance`. On a sizing stop return
+to planning read-only with the recovery packet, preserving the approved artifact
+and worktree. Never attach, advance, approve or implement through that stop.
+
 In ticket mode, right after the blocked-dependency check and before any checkpoint advance, worktree call or label write, run the apply-time `plan-check`. The verified checkpoint decides which kind of apply this is: a checkpoint whose `phase` is `planned` is a new-plan apply (the approved plan was persisted and nothing has been applied), and any later phase is a saved-plan apply: run `cenci pipeline plan-check <id>` for a saved-plan apply (`apply <ticket>`, `resume <ticket>` or a `.plans/<file>` target), or `cenci pipeline plan-check <id> --replan-requested` for a new-plan apply. This rule only picks the first-apply or saved-plan route; the `cenci pipeline` stage table below still picks the resume route.
 Read `stage`, `worktreePath`, `branch`, `prUrl` and `worktreeRegistered` only from that one result's `pipeline` object, which the CLI echoes for every decision; never read `.cenci/pipeline/` yourself and never make a second `plan-check` call. Each stage is recorded when its phase starts, so a crashed run's stage names the phase it entered.
 `plan-check`'s own `errors[]` for the `none` and `multiple` decisions is a normal branch (exit 0), not the lifecycle hard-stop below.
