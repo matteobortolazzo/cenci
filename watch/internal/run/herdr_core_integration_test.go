@@ -237,7 +237,7 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 	if err := Run(opts, &mockCtrl{session: "work"}); err != nil {
 		t.Fatalf("dry run: %v", err)
 	}
-	if want := "--label cenci=42-refine --label herdr.space=" + space + " --label cenci.repo=" + digest + " --label cenci.agent=claude --"; !strings.Contains(out.String(), want) {
+	if want := "--label cenci=" + rcHerdrRefineTerminal + " --label herdr.space=" + space + " --label cenci.repo=" + digest + " --label cenci.agent=claude --"; !strings.Contains(out.String(), want) {
 		t.Errorf("dry run = %q, want it to contain %q", out.String(), want)
 	}
 
@@ -261,8 +261,8 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 	}
 	got = c.mustRun("get", address, "--json")
 	record.Labels = nil
-	if err := json.Unmarshal([]byte(got), &record); err != nil || record.Labels["cenci"] != "42-refine" ||
+	if err := json.Unmarshal([]byte(got), &record); err != nil || record.Labels["cenci"] != rcHerdrRefineTerminal ||
 		record.Labels["cenci.repo"] != digest || record.Labels["cenci.agent"] != "claude" {
-		t.Errorf("launched terminal labels = %v (err %v), want the ticket, repository and agent", record.Labels, err)
+		t.Errorf("launched terminal labels = %v (err %v), want the repo-scoped terminal name %s, repository and agent", record.Labels, err, rcHerdrRefineTerminal)
 	}
 }
