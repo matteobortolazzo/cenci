@@ -712,6 +712,8 @@ the required full read. Runs without acceptance skip this recheck, unless the pa
 
 **Pending-row hold before arming.** When the `## PR` section's pending-row hold applied (`pending-pr=<k>` above zero, or the verdict file absent or unreadable), run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows --pr "<pr>"` before arming, with the same `hold=verified` requirement and the same rule that nothing restores `automerge:ok`. A non-zero exit stops before arming and before the Labels transition, and is reported as `automerge hold not verified`. `$RUN_DIR` is gone after Cleanup, so use the decision made at the `## PR` step of this same entry, which stays in hand because every entry restarts at Rebase; if it is somehow not in hand, hold.
 
+**Resume check — before arming.** This entry did not create the PR when it reached this step through the `## PR` step's "already exists" recovery or its "Created, continue" recovery: an earlier attempt opened the PR and may already have armed it. A fresh `gh pr create` from this entry cannot have a supervisor yet, so it skips this check and goes to step 1. On a recovery path, first verify the PR: run `gh pr view <branch> --json url,number,state` and continue only when it succeeds with a non-empty url and number and `state` `OPEN`. A PR that cannot be verified is never armed; report the not-watched form below with the reason "PR could not be verified". The number to arm always comes from this entry's own `gh pr create` or `gh pr view` result, never from a recorded URL alone, and no second PR is created — the single-PR rule (`## PR`'s **Single-deliverable invariant**) holds on every re-entry. Then read the supervision status as its own call: `cenci babysit status <pr-number> --json`. When the command exits 0, its output decodes as one JSON object, `supervision.state` is `confirmed` and `supervisorLive` is `true`, a live `confirmed` supervision already watches this PR: skip steps 1 to 3 and report the watched form below. Any other result — a non-zero exit, undecodable output, any other state, or a `supervisorLive` that is not `true` — goes on to step 1; the arm's own `duplicate` and `pending` outcomes still keep a second supervisor from starting.
+
 1. **Resolve the interval.** The watch cadence is the optional `babysitInterval` field in `.cenci/config.json`, resolved with the shared resolver — top-level for a single-repo, or the affected project's value in a monorepo. Pass the single affected project slug when one was resolved at Phase 2's Baseline Gate Check (the same `projects[].slug` used for the baseline gate); otherwise resolve top-level with no slug argument:
 
    ```bash
@@ -723,37 +725,41 @@ the required full read. Runs without acceptance skip this recheck, unless the pa
 2. **Launch the supervisor** for the PR number already captured for the `cenci pipeline artifact <id> --pr-number` call above:
 
    ```bash
-   cenci babysit <pr-number> --agent claude --interval <interval>
+   cenci babysit <pr-number> --agent claude --interval <interval> --json
    ```
 
-   Drop `--interval <interval>` when step 1 resolved nothing.
+   Drop `--interval <interval>` when step 1 resolved nothing: `cenci babysit <pr-number> --agent claude --json`. With `--json` the CLI prints exactly one JSON object on stdout whatever happened — `{outcome, pr, repo, generation, where, reason}` — and exits 0 only for `confirmed` and `duplicate`.
 
-3. **Classify the outcome — every branch below keeps the phase green.** `cenci babysit`'s own stdout/stderr is what distinguishes which of these happened; never guess from `CENCI_SANDBOX` — that variable only changes what the CLI does internally, not what this step reports. None of these six outcomes fails the phase: the PR already exists and is the pipeline's real deliverable, so a failed or unknown arm just means the user should re-arm it by hand. No PR comment is posted for any of the failure outcomes below — this is terminal-output-only reporting.
+3. **Classify by the `outcome` key — every branch below keeps the phase green.** Decode stdout as one JSON object and read its `outcome` key, whatever the exit code; the human text, the exit code alone and `CENCI_SANDBOX` never decide the classification. The key is one of five values:
 
-   - **Host-armed** — the launch exits 0 outside a sandboxed session. The supervisor is now running, right here on the host.
-   - **Forwarded-armed** — the launch exits 0 and prints that the supervisor now runs on the host (`cenci babysit`, invoked inside `cenci sandbox`, forwarded the arm request to the host daemon — see the babysit skill's `## Where the supervisor runs` section). The supervisor is now running, but on the host, never inside this sandbox.
-   - **Already-running** — the launch prints `supervisor already running for PR #<pr-number>`. Expected success, exactly as before: an earlier attempt already armed the watcher, and `cenci babysit` refuses to start a second supervisor for the same PR. Treat it like the "PR already exists" / "label already exists" cases earlier in this phase.
-   - **Not armed** — the launch fails with an error whose text starts with `not armed: `. The daemon rejected the arm request; relay the reason verbatim after that prefix in the report below — never re-derive or re-word it.
-   - **Arm status unknown** — the launch fails with an error whose text starts with `arm status unknown: `. The host daemon did not respond before the deadline — this is genuinely unknown, textually distinct from a rejection, and is not the same outcome as "not armed."
-   - **Other launch failure** — any other non-zero exit (auth, network, missing binary). Report it to the user; do not fail the phase over it.
+   - **`confirmed`** — the supervisor took its lock and is running. When `where` is `forwarded`, the arm request was forwarded from inside `cenci sandbox` to the host daemon (see the babysit skill's `## Where the supervisor runs` section): the supervisor runs on the host, never inside this sandbox.
+   - **`duplicate`** — a live supervisor already watches this PR. Expected success: an earlier attempt already armed the watcher, and `cenci babysit` never starts a second supervisor for the same PR. Treat it like the "PR already exists" / "label already exists" cases earlier in this phase.
+   - **`pending`** — the arm was recorded, but the supervisor had not confirmed within the CLI's bounded wait. It may still come up, so do not claim it is watching; the follow-up is `cenci babysit status <pr-number>`.
+   - **`unknown`** — no usable receipt arrived, for example the host daemon did not respond before its deadline.
+   - **`refused`** — the arm was rejected, or the supervisor died before it confirmed.
+
+   Output that cannot be classified — stdout that does not decode as one JSON object, an object without an `outcome` key, an unrecognised value, or no output at all (an older `cenci` that rejects `--json` with exit 2, a missing binary, auth or network trouble) — is classified as `unknown`. None of these outcomes fails the phase: the PR already exists and is the pipeline's real deliverable, so a PR that is not being watched is reported, never retried here. No PR comment is posted for any outcome — this is terminal-output-only reporting.
 
 Then, report the terminal state using whichever of these two forms matches the classification above — never a single unconditional claim that the PR is being watched:
 
-**Watched form** — host-armed, forwarded-armed, or already-running:
+**Watched form** — `outcome` `confirmed` or `duplicate` only, or a resume check that found a live `confirmed` supervision:
 
 > PR #<pr-number> open and being watched by babysit → <pr-url> (stop with `cenci babysit stop <pr-number>`)
 
-On the forwarded-armed outcome, add one line stating the supervisor runs on the host, not inside this sandbox.
+When `where` is `forwarded`, add one line stating the supervisor runs on the host, not inside this sandbox.
 
-**Not-watched form** — not armed, arm status unknown, or other launch failure. This form never claims the PR is being watched, and the phase still stays green:
+**Not-watched form** — `outcome` `pending`, `unknown` or `refused`, output that could not be classified, or a PR that could not be verified. This form never claims the PR is being watched, and the phase still stays green:
 
 > PR #<pr-number> open, not being watched by babysit → <pr-url>
-> Reason: <the CLI's verbatim reason/error text>
-> Re-arm from a host tmux pane: `cenci babysit <pr-number> --agent claude`
+> Outcome: <the `outcome` value; `unknown` for unclassifiable output; none for an unverified PR>
+> Reason: <the CLI's `reason` verbatim; for unclassifiable output the exit code and first stderr line; for an unverified PR "PR could not be verified">
+> Check with `cenci babysit status <pr-number>`; if it does not show a live `confirmed` supervision, arm from a host tmux pane: `cenci babysit <pr-number> --agent claude`
+
+Relay the `reason` exactly as the CLI printed it — never re-derive or re-word it.
 
 ## Labels
 
-This is the **final** Phase-9 action — moved here, after `## Cleanup` and `## Babysit` above, instead of its old position right after `## PR` (#924). Ordering matters: `cenci babysit`'s close guard only blocks a `cenci close` once a supervisor state file names this ticket's closing PR, and moving this label swap ahead of arming left a window — sometimes minutes wide — where `Working` had already flipped to `In Review` with no supervisor yet live to stop lazyboards' `cleanup: "cenci close {number}"` from reaping the ticket's agent window mid-flight. Doing the label swap last closes that window: by the time this step runs, `## Babysit` above has already armed the supervisor (or reported why it could not), so the guard is live before this transition can ever fire a board-cleanup pass against this ticket. This proceeds regardless of `## Babysit`'s own arm outcome — a not-armed or arm-status-unknown PR simply has no supervisor state file yet, so the close guard fails open exactly as it did before this ticket, same as any other not-yet-armed PR; this step never blocks on, or retries against, `## Babysit`'s result.
+This is the **final** Phase-9 action — moved here, after `## Cleanup` and `## Babysit` above, instead of its old position right after `## PR` (#924). Ordering matters: `cenci babysit`'s close guard only blocks a `cenci close` once a supervisor state file names this ticket's closing PR, and moving this label swap ahead of arming left a window — sometimes minutes wide — where `Working` had already flipped to `In Review` with no supervisor yet live to stop lazyboards' `cleanup: "cenci close {number}"` from reaping the ticket's agent window mid-flight. Doing the label swap last closes that window: by the time this step runs, `## Babysit` above has already armed the supervisor (or reported why it could not), so the guard is live before this transition can ever fire a board-cleanup pass against this ticket. This proceeds regardless of `## Babysit`'s own arm outcome — a `pending` arm may already have written an `arming` state file that the close guard counts, while a `refused` or `unknown` arm may have written none, in which case the guard fails open exactly as it did before this ticket, same as any other not-yet-armed PR; this step never blocks on, or retries against, `## Babysit`'s result.
 
 Ticket mode: after PR creation, apply "In Review" and retire both working-lifecycle labels, "Working" and "Planned" (the PR is open but not yet merged, and the ticket is no longer queued for pickup):
 

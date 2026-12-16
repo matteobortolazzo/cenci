@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # implement-babysit-launch.test.sh — contract test for ticket #616: at the end
 # of implement Phase 9 (after the PR exists), the Claude adapter must auto-launch
-# the persistent `cenci babysit` supervisor for the new PR, non-blocking, treating
-# "supervisor already running" as expected success (re-run idempotency). Per
-# #924, `## Babysit` is no longer the literal final Phase-9 action -- `## Labels`
+# the persistent `cenci babysit` supervisor for the new PR, non-blocking, with
+# re-run idempotency. Since #1787 the launch uses `--json` and classifies the
+# arm by its structured `outcome` key: `duplicate` (an earlier attempt already
+# armed it) is expected success, exactly like `confirmed`; the retired
+# `supervisor already running for PR #` text match is no longer the contract.
+# Per #924, `## Babysit` is no longer the literal final Phase-9 action -- `## Labels`
 # (the Working -> In Review swap) was moved after it, so the supervisor is armed
 # before the card moves and fires lazyboards' cleanup. The watch interval
 # is resolved from `.cenci/config.json`'s optional `babysitInterval` via the new
@@ -90,6 +93,26 @@ assert_before() {
   [[ "${#before_first}" -lt "${#before_second}" ]] || fail "${label}: markers are out of order"
 }
 
+# extract_section <content> <exact-heading-line> — prints the body under that
+# heading, up to the next `## ` heading. Pure, safe inside $(...). Binds an
+# assertion to its section so a match elsewhere in the file cannot satisfy it.
+extract_section() {
+  local content="$1" heading="$2"
+  awk -v h="${heading}" '
+    $0 == h { inside = 1; next }
+    inside && /^## / { exit }
+    inside { print }
+  ' <<<"${content}"
+}
+
+# text_after <content> <literal-marker> — prints everything from the first
+# occurrence of the marker on (empty when it is absent). Pure.
+text_after() {
+  local content="$1" marker="$2"
+  [[ "${content}" == *"${marker}"* ]] || return 0
+  printf '%s' "${marker}${content#*"${marker}"}"
+}
+
 # =====================================================================
 # The shared resolver script must exist and be non-empty (the interval source
 # of truth both adapters and the standalone babysit skill reference).
@@ -110,7 +133,16 @@ if require_doc CONTENT "${FILE}"; then
   assert_contains "${CONTENT}" "cenci babysit" "${FILE} (babysit launch)"
   assert_contains "${CONTENT}" "--agent claude" "${FILE} (babysit launch)"
   assert_contains "${CONTENT}" "resolve-babysit-interval.sh" "${FILE} (interval resolution)"
-  assert_contains "${CONTENT}" "supervisor already running for PR #" "${FILE} (idempotent re-entry treated as success)"
+  # #1787: the launch is classified by the structured `outcome` key, so the
+  # idempotent re-entry (`duplicate`) is asserted inside `## Babysit` only,
+  # never by the retired `supervisor already running for PR #` text.
+  BABYSIT_SECTION="$(extract_section "${CONTENT}" '## Babysit')"
+  if [[ -z "${BABYSIT_SECTION}" ]]; then
+    fail "${FILE}: ## Babysit section not found"
+  else
+    assert_contains "${BABYSIT_SECTION}" "--json" "${FILE} (## Babysit launches with --json)"
+    assert_contains "${BABYSIT_SECTION}" '`duplicate`' "${FILE} (## Babysit treats the duplicate outcome as expected success on re-entry)"
+  fi
   assert_before "${CONTENT}" $'\n## Babysit\n' $'\n## Labels\n' "${FILE} (#924: babysit must arm before the Labels card move)"
 fi
 
@@ -124,6 +156,17 @@ FILE="skills/implement/codex.md"
 if require_doc CONTENT "${FILE}"; then
   assert_contains "${CONTENT}" "cenci babysit" "${FILE} (babysit launch)"
   assert_contains "${CONTENT}" "--agent codex" "${FILE} (babysit launch)"
+  # #1787: the Codex hand-off classifies by the same `outcome` key. Bound to the
+  # text from the supervisor hand-off sentence on (whitespace-normalized, since
+  # codex.md is hard-wrapped), so other `--json` mentions earlier in the file
+  # cannot satisfy it.
+  CODEX_HANDOFF="$(text_after "${CONTENT}" "hand the open PR to the persistent supervisor")"
+  if [[ -z "${CODEX_HANDOFF}" ]]; then
+    fail "${FILE}: babysit hand-off sentence 'hand the open PR to the persistent supervisor' not found"
+  else
+    assert_contains_ws "${CODEX_HANDOFF}" "--agent codex --interval <interval> --json" "${FILE} (babysit launch carries --json)"
+    assert_contains_ws "${CODEX_HANDOFF}" '`duplicate`' "${FILE} (hand-off treats the duplicate outcome as expected success on re-entry)"
+  fi
   assert_contains_ws "${CONTENT}" "Never force-push or bypass security/design/approval gates." "${FILE} (push-policy anchor intact)"
 fi
 
