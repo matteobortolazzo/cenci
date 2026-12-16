@@ -13,9 +13,8 @@ package pipeline
 // seams exactly like labels.go). See planfile_test.go's package doc comment
 // for the full decision table this implementation satisfies.
 //
-// CheckPlan never gates on or mutates the persisted pipeline Stage: it only
-// echoes whatever GetArtifacts already reports for o.ID, exactly like every
-// other read-only mechanics verb.
+// CheckPlan never mutates pipeline state. Plain discovery echoes the state
+// best effort. Dispatched replanning and authorized handoffs require it.
 
 import (
 	"encoding/json"
@@ -94,9 +93,12 @@ type PlanCheckOpts struct {
 	// DispatchReplan only accepts a stale, currently authorized plan in a
 	// pre-execution stage. It never advances the stage.
 	DispatchReplan bool
-	RepoRoot       string
-	StateDir       string
-	RepoSlug       string
+	// RequireAuthorized accepts both fresh and stale plans, but only
+	// with a current release. It never advances or grants authorization.
+	RequireAuthorized bool
+	RepoRoot          string
+	StateDir          string
+	RepoSlug          string
 }
 
 // PlanCheck is CheckPlan's decision result.
@@ -187,14 +189,15 @@ type PlanMeta struct {
 	ParentID            int    `json:"parentId"`
 	EscalationNonce     string `json:"escalationNonce"`
 	EscalationCommentID int64  `json:"escalationCommentId"`
+	AuthorizedSHA256    string `json:"authorizedSha256,omitempty"` // --require-authorized success only
 }
 
 // CheckPlan discovers, validates, and classifies the `.plans/<id>-*.md`
 // plan file for o.ID, and (#1293) fills PlanCheck.Pipeline /
 // PipelineWarnings from the persisted state it loads. See this file's
 // package-level doc comment and planfile_test.go for the full
-// decision/error-pairing contract: the pipeline info is purely additive and
-// never changes the decision or the returned error.
+// decision/error-pairing contract. Explicit authorization and dispatch
+// checks fail closed if the underlying state cannot be read.
 func CheckPlan(o PlanCheckOpts) (State, PlanCheck, error) {
 	if !idPattern.MatchString(o.ID) {
 		return State{Stage: StageNew}, PlanCheck{}, fmt.Errorf("invalid ticket id %q: must match ^\\d+$", o.ID)
@@ -205,6 +208,14 @@ func CheckPlan(o PlanCheckOpts) (State, PlanCheck, error) {
 	// call just because the state file can't be loaded. The load error is
 	// kept so the pipeline info can report it.
 	state, stateErr := GetArtifacts(ArtifactOpts{ID: o.ID, RepoRoot: o.RepoRoot, StateDir: o.StateDir})
+	if o.RequireAuthorized {
+		if stateErr != nil {
+			return state, PlanCheck{}, fmt.Errorf("could not read pipeline state for authorization: %w", stateErr)
+		}
+		if o.ReplanRequested || o.DispatchReplan {
+			return state, PlanCheck{}, fmt.Errorf("authorization check cannot replan")
+		}
+	}
 	if o.DispatchReplan && stateErr != nil {
 		return state, PlanCheck{}, fmt.Errorf("could not read pipeline state for dispatched replan: %w", stateErr)
 	}
@@ -214,6 +225,10 @@ func CheckPlan(o PlanCheckOpts) (State, PlanCheck, error) {
 
 	state, check, err := checkPlan(o, state)
 	check.Pipeline, check.PipelineWarnings = pipelineInfo(o, state, stateErr)
+	if o.RequireAuthorized && err != nil {
+		// In particular, "none" and "multiple" must exit nonzero here.
+		check.Decision = ""
+	}
 	if o.DispatchReplan && check.Decision != "stale" {
 		if err == nil {
 			err = fmt.Errorf("dispatched replan requires a stale plan, got %s", check.Decision)
@@ -339,6 +354,14 @@ func checkPlan(o PlanCheckOpts, state State) (State, PlanCheck, error) {
 		return state, PlanCheck{Decision: "replan", Paths: matches, Plan: meta}, nil
 	}
 
+	var authorizedSHA string
+	if o.RequireAuthorized {
+		authorizedSHA, err = authorizedPlanSHA(state, fm, sel.Entry.Content)
+		if err != nil {
+			return state, PlanCheck{Paths: matches, Plan: meta}, fmt.Errorf("plan-check for #%s: %w", o.ID, err)
+		}
+	}
+
 	// #826: a draft persisted by the unattended escalation path
 	// (status: awaiting-input) is not implementable yet -- it is blocked on
 	// a human answering the open questions on the ticket. Checked after the
@@ -385,6 +408,7 @@ func checkPlan(o PlanCheckOpts, state State) (State, PlanCheck, error) {
 	if stale {
 		decision = "stale"
 	}
+	meta.AuthorizedSHA256 = authorizedSHA
 	return state, PlanCheck{Decision: decision, Paths: matches, Plan: meta}, nil
 }
 

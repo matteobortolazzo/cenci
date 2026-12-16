@@ -188,7 +188,11 @@ the persisted result and the stopping point before giving the next instruction.
 2. **Plan and implement.** Use `implement`. Recheck **L stories** against
    the plan before implementation. Match each criterion to concrete
    tests, challenge missing risks and send corrections back. Follow the client's
-   approval and resume rules. A held or changed plan needs its own review.
+   approval and resume rules. The ordinary `plan-check` decision reports
+   freshness only. A held or changed plan needs its own review. Follow
+   **Claude implementation** for a coordinated Claude launch or the human
+   checkpoint and apply procedure for Codex. Never turn a coordinator's
+   terminal input into an attended human release.
    Verify the worktree, branch, failing test, passing gate, required reviews
    and single linked PR.
 3. **Check the PR.** Verify the current head and draft status. Read

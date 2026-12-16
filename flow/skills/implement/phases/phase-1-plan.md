@@ -110,6 +110,11 @@ If `hasPlanFile` is true, skip new planning:
 
 ## Trivial Fast Path
 
+For `--orchestrated=new`, assemble and check the private candidate in
+**Persist the Plan**, publish only via `publish-new-plan.sh` and add
+`--new-plan-sha256 <sha256>` with its exact output to step 5's
+`--authorization trivial` call. Stop on any failure and never drop the pin.
+
 If `hasPlanFile` is false and the main agent's Trivial-Ticket Triage (see `SKILL.md`) set `trivial = true`, take this branch instead of `## New Plan`:
 
 1. The AC-mandated line (`` Judged trivial: `<reason>` — skipping planning, implementing directly ``) was already printed once by `SKILL.md`'s `## Trivial-Ticket Triage` when it set `trivial = true`. Do **not** print it again here.
@@ -142,6 +147,11 @@ If `hasPlanFile` is false and the main agent's Trivial-Ticket Triage (see `SKILL
 8. Set `hasPlanFile = true` and continue into Phase 2 in the same session, per the `next_actions` step 5's `cenci pipeline plan` call returned. This is the final step: `hasPlanFile` is set only after step 5's `plan` call and step 6's `--trivial` label call succeeded; step 7's artifact call is non-blocking and does not gate it. Do **not** stop, do **not** present the plan for review, do **not** end the turn — this is the sole exception to "a session that creates a new plan always ends at Phase 1" (see `SKILL.md`'s Pipeline section).
 
 ## Lean Approval Path
+
+For `--orchestrated=new`, assemble and check the private candidate in
+**Persist the Plan**, publish only via `publish-new-plan.sh` and add
+`--new-plan-sha256 <sha256>` with its exact output to step 5's `lean`
+or `lean-decided` call. Stop on any failure and never drop the pin.
 
 Entry conditions (all must hold, evaluated in `## Route Planner Output` below): `hasPlanFile` is false; the Trivial Fast Path did not apply (it takes precedence — a trivial ticket never reaches this section); `resolvedAutonomy` is `lean` (see `## Resolve Planning Autonomy` below — an attended session's `resolvedAutonomy` is `interactive`, so it never reaches this path); the planner returned no escalations and `escalated` was never set this session **and** the durable-draft check confirms no `awaiting-input` draft is active for this ticket (#849 — replaces the retired shared temp-file escalation-marker check with the draft itself, which is durable state already on disk rather than a second bookkeeping file): `planCheckDecision` (recorded during Plan Verification, already in hand — zero new tool calls) is not `"awaiting-input"`, **and** a deterministic on-disk backstop confirms no `.plans/<id>-*.md` file's front matter carries `status: awaiting-input`. A `decided:` entry in `## Auto-Adopted Answers` is not an escalation and does not disqualify this path: the planner already decided it, and the decision is notified through `## Decision Comment` and the pull request body rather than asked.
 
@@ -338,6 +348,14 @@ The `HS-P` rows belong to `## Pane Stop Question`, a fourth escalating section t
 
 ## Unattended Escalation Path
 
+For `--orchestrated=new`, step 1 must assemble and check the draft in a
+private run directory and publish it once with `publish-new-plan.sh` as in
+**Coordinated first publication**. Check all four required headings before
+publication. On collision, changed bytes, a previous draft or a failed check,
+stop before posting or changing labels. This overrides direct writes,
+whole-file retry and repair of a discovered draft. Keep the existing nonce
+and comment-ID checks for this run's own draft. A draft grants no approval.
+
 Entry: two routes lead here instead of `AskUserQuestion`, whenever `resolvedAutonomy` is `lean` (see `## Resolve Planning Autonomy` below) and this is ticket mode — `## Route Planner Output`'s "questions exist" bullet, and separately its `### Split Gate`'s lean-ticket branch. Lean autonomy is itself the unattended signal, so every ticket-mode lean-mode escalation, including a Split-Gate-synthesized split question, uses this path, never the inline question/answer loop. Interactive mode is unaffected (see that bullet). An attended session never enters this path: the override already resolved `resolvedAutonomy` to `interactive`, so its questions go to `AskUserQuestion` instead — no ticket comment is posted, the `Input Needed` label is not applied, and no `status: awaiting-input` draft is written. **Ticket mode only** — every step below posts a comment to a specific GitHub issue and swaps board labels via `cenci pipeline <verb> <id>`, both of which require a ticket ID; ticketless mode has no ticket to post an escalation to, so a ticketless lean-mode run cannot take this path (see `## Lean Approval Path`'s entry conditions above for the matching backstop scoping). Once this path runs, the plan is never implicitly approved even after the human answers it, even if the planner would report no further questions on some hypothetical re-invocation — there is no re-invocation: this session stops for good at step 6 below, and only a **fresh** `/cenci:implement <id>` session, after `cenci pipeline plan-check` reads the draft's `status: awaiting-input`, can move the ticket forward (see `SKILL.md`'s Plan Verification `awaiting-input` branch). **Pane carve-out**: when `stopQuestions` is `pane` (`## Resolve Planning Autonomy` Step D), these two routes go to `## Pane Stop Question` instead, the one case where the session asks in its own pane and does not stop for good at step 6; every other value keeps this path exactly as written.
 
 **Sizing escalation failure cleanup.** This narrow rule applies to the Split Gate route, including a later repair/resume whose draft's `## Open Questions` retains that gate's synthesized sizing question; never infer sizing provenance from an error or an L estimate alone. Carry the source implementation issue ID (the original child even when refinement targets its parent) and the gate's recovery packet through every step. On every failed sizing exit (steps 0 through 5, or a failure inside `## Restore Awaiting-Input State`), first attempt the normal restoration where a valid draft permits it, then run **Release the stopped implementation issue** to verify exact `Working` absent, with source-only removal as the best-effort fallback. If restoration was already attempted, do not repeat it; do not recursively retry restoration from this cleanup. Read the source labels, remove only exact `Working` if present, then re-fetch and verify absence, following that routine's retry-once and uncertain-edit re-read rules. Preserve `Input Needed` if already valid, the assignee and all unrelated labels; preserve the existing draft, escalationNonce, escalationCommentId, human answers, planCommitSha and stalenessPaths. Never replace valid recovery state to make cleanup succeed. Without a valid draft, do not invent `Input Needed` or call `await-input`; return the recovery packet and actual residual stage/labels, including `Working removal unverified` when appropriate. This rule applies never in explicit Plan mode or ticketless mode, never on an unrelated non-sizing escalation, and never authorizes implementation or refinement. It supersedes bare-`Working` stop wording below only for these sizing failures.
@@ -424,6 +442,15 @@ Beyond that fixed banner and the hidden anchor, the comment body must hold the q
 Every case leaves the session exactly as `## Unattended Escalation Path` step 6 does: `hasPlanFile` unset, no further phase file read this session, and a short summary reporting which case ran and the repaired anchor's location — so the human reviewing this run's output knows the ticket is still waiting on a reply, not newly planned.
 
 ## Pane Stop Question
+
+For `--orchestrated=new`, if this route applies, assemble the first draft
+in a private run directory, check all four required headings there and use
+`publish-new-plan.sh` as in **Coordinated first publication**. On collision,
+changed bytes, an earlier draft or failed validation, stop before posting or
+changing labels. Never replace or repair a competing draft. The ordinary
+direct write and retry instructions cannot override this restriction.
+Leave finalization to a separate authorized recovery. Never grant approval
+or enter Phase 2 directly from a coordinated pane answer.
 
 Entry: `stopQuestions` is `pane` (`## Resolve Planning Autonomy` Step D), `resolvedAutonomy` is `lean`, this is ticket mode, and the planner's stop question reaches one of exactly two fresh routes — `## Route Planner Output`'s lean ticket-mode questions bullet, or `### Split Gate`'s lean-ticket branch (after its split-child parent-feedback write) — which send it here instead of to `## Unattended Escalation Path`. A genuine Split Gate hard stop never enters: it has no question and no continuing option, so its parked notice goes through `## Unattended Escalation Path` in pane mode too. **Pane mode covers Phase 1 planning stop questions only.** `## Resume From Draft`'s re-escalation and `## Repair Escalation Anchor` keep the ticket path; `## Lean Approval Path` is unchanged and reads no `stopQuestions` value (a planner that returns no questions never reaches this section); Phase 9's `## Rebase Conflicts`, Phase 6 + 7's review-stage stop and babysit-launched sessions keep today's paths; Codex never reads Step D. **Ticket mode only** — every step below posts to a specific GitHub issue and needs a ticket ID.
 
@@ -1130,6 +1157,28 @@ The draft's `## Open Questions` holds this notice for a hard stop, so `## Resume
 **Resume-mode note**: the routing bullets above apply only to a fresh planner delegation from `## Planner Delegation`. When the planner was instead re-delegated from `## Resume From Draft`'s step 5 and returns further, non-"None" `## Clarifying Questions`, none of the routing above applies — that is a resume-mode planner return with further questions, and it routes back to `## Resume From Draft`'s own step 3 re-escalation path, never to `AskUserQuestion` and never to `## Unattended Escalation Path`. Separately, resume-mode re-plans apply **Sizing decision on draft resume** before step 6, never silently persisting an unaccepted correction or bypassing hard sizing stops; they retain their own re-escalation mechanics instead of routing to the fresh gate's interactive question or Unattended Escalation Path. Likewise, the `### Blocked-Dependency Stop` above does not apply here: this stop governs only a fresh `## Planner Delegation` return, never `## Resume From Draft` step 5's re-delegation (which passes the draft, not a digest, so it carries no `blockers:` input; a blocked resume is already stopped at pre-flight before `Working` is applied).
 
 ## Persist the Plan
+
+**Coordinated first publication.** With `--orchestrated=new`, use the
+installed `scripts/run-artifact-dir.sh` to obtain a private directory.
+Require success and a nonempty absolute path. In all three assembly steps
+below, including the bundle append and heading checks, substitute
+`<run-dir>/plan.md` for the final file. From the verified main checkout
+ensure `.plans` is a real directory. After validation and a fresh `none`
+decision, publish once via `scripts/publish-new-plan.sh` before any plan comment,
+label or authorization.
+
+```bash
+bash "${CLAUDE_PLUGIN_ROOT}/skills/implement/scripts/publish-new-plan.sh" <id> <slug> "<run-dir>/plan.md"
+```
+
+Use only the resolved numeric ID and validated slug. Require success and
+one lowercase 64-hex digest. Save that value as `<sha256>` for this session.
+Use the published path for subsequent reads. Add `--new-plan-sha256 <sha256>`
+to this section's `--authorization held --hold-reason <code>` call and to the corresponding
+autonomous calls in the Trivial and Lean paths. On error, collision or
+uncertainty stop for rediscovery and preserve both files. This overrides
+ordinary compatibility retries, including exit 2. Never retry unguarded and
+never drop the pin. A saved-plan resume never makes a first grant.
 
 Once the planner has no remaining questions, create `.plans/` and assemble the plan file — the single-deliverable invariant applies here at the write point: exactly one plan file per run; never a second `.plans/<id>-*.md` for the same ticket, whether by re-running planning or by any branch above:
 
