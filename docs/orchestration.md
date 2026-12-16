@@ -426,12 +426,14 @@ by itself once CI passes or the supervisor stops. Caveats:
   genuine `gh pr view`/`gh pr checks` read failure), so a lost network connection or
   bad `gh` auth cannot wedge a window open forever with no self-heal; past the
   grace the guard stops blocking even if the supervisor's own polls keep failing.
-- **Arming from inside a sandboxed `/cenci:implement` run has a residual race.**
-  Arming forwards to the host daemon, which acknowledges the request as soon as the
-  host-side parent process has started — before that parent's `gh pr view` call and
-  state-file write actually complete — leaving a brief window where arming reports
-  success but the guard is not yet live. A host-run `/cenci:implement` has no such
-  gap.
+- **Arming from inside a sandboxed `/cenci:implement` run answers `confirmed` only
+  once the host supervisor owns the PR.** Arming forwards to the host daemon, which
+  (since #1786) waits for the spawned supervisor to record itself as the PR's owner,
+  and the arming child has already written the state file the guard reads before it
+  starts that supervisor. Any other answer (`pending`, `refused`, `unknown`) claims
+  nothing, and Phase 9 reports the PR as not watched. The one residual gap, when the
+  arming child's own `gh pr view` fails, and the full contract are in
+  [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
 
 When no window matches at all, `cenci close` produces no output and exits
 `0` — safe on cards that never had an agent, and quiet enough that lazyboards never

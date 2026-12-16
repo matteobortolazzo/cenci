@@ -121,7 +121,7 @@ func TestBabysitArmWireFormat_Ack(t *testing.T) {
 		got = req
 		calls++
 		mu.Unlock()
-		return ipc.ArmResponse{OK: true}
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
 	})
 	go recv.Accept(ctx)
 	time.Sleep(20 * time.Millisecond)
@@ -150,6 +150,36 @@ func TestBabysitArmWireFormat_Ack(t *testing.T) {
 	}
 	if got.TmuxSocket != armTestTmuxSocket || got.LaunchID != armTestLaunchID {
 		t.Errorf("parsed arm request identity = (socket %q, launch %q), want (%q, %q)", got.TmuxSocket, got.LaunchID, armTestTmuxSocket, armTestLaunchID)
+	}
+}
+
+// TestBabysitArmWireFormat_BareAckFromAnOldDaemonIsNotWatched covers the
+// old-daemon shape (#1786): a daemon that acks with no outcome never gets the
+// watched line. The client reports it as pending: exit 1, the status command,
+// no claim that the supervisor runs on the host.
+func TestBabysitArmWireFormat_BareAckFromAnOldDaemonIsNotWatched(t *testing.T) {
+	socket := armTestSocketPath(t)
+	recv, err := ipc.NewEventReceiver(socket)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = recv.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recv.SetArmHandler(func(ipc.ArmRequest) ipc.ArmResponse { return ipc.ArmResponse{OK: true} })
+	go recv.Accept(ctx)
+	time.Sleep(20 * time.Millisecond)
+
+	stdout, stderr, code := runBabysitCLI(t, armChildEnv(t, writeArmTestGhShim(t)), "babysit", "42", "--agent", "claude")
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1 (stdout %q stderr %q)", code, stdout, stderr)
+	}
+	if strings.Contains(stdout+stderr, "runs on the host") {
+		t.Errorf("output %q / %q claims the supervisor runs on the host", stdout, stderr)
+	}
+	if !strings.Contains(stderr, "arm status unknown") || !strings.Contains(stderr, "cenci babysit status 42") {
+		t.Errorf("stderr = %q, want arm status unknown and the status command", stderr)
 	}
 }
 
@@ -1336,7 +1366,8 @@ func TestBabysitArmJSONUsageErrorsExitTwo(t *testing.T) {
 // P5 forwarded: a daemon ack with no outcome is pending (exit 1), a nack is
 // refused with the daemon's reason verbatim (exit 1), silence is unknown and a
 // request nothing was listening for is refused (exit 1); every object says where:
-// forwarded, generation 0.
+// forwarded. The generation is the one the daemon reported, 0 when it reported
+// none (#1786); confirmed and duplicate exit 0.
 func TestBabysitArmJSONForwarded(t *testing.T) {
 	const reason = "a reason the daemon defines"
 	for _, tc := range []struct {
@@ -1344,12 +1375,19 @@ func TestBabysitArmJSONForwarded(t *testing.T) {
 		resp        *ipc.ArmResponse
 		undelivered bool
 		outcome     string
+		generation  int64
 		reason      string
+		exit        int
 	}{
-		{"ack", &ipc.ArmResponse{OK: true}, false, "pending", ""},
-		{"nack", &ipc.ArmResponse{OK: false, Reason: reason}, false, "refused", reason},
-		{"silence", nil, false, "unknown", ""},
-		{"undelivered", nil, true, "refused", ""},
+		{"bare ack from an old daemon", &ipc.ArmResponse{OK: true}, false, "pending", 0, "", 1},
+		{"nack", &ipc.ArmResponse{OK: false, Reason: reason}, false, "refused", 0, reason, 1},
+		{"refused with a generation", &ipc.ArmResponse{Outcome: ipc.ArmOutcomeRefused, Generation: 6, Reason: reason}, false, "refused", 6, reason, 1},
+		{"pending", &ipc.ArmResponse{Outcome: ipc.ArmOutcomePending, Generation: 3, Reason: reason}, false, "pending", 3, reason, 1},
+		{"confirmed", &ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 4}, false, "confirmed", 4, "", 0},
+		{"duplicate", &ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeDuplicate, Generation: 2}, false, "duplicate", 2, "", 0},
+		{"an inconsistent reply", &ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeRefused, Generation: 2, Reason: reason}, false, "unknown", 0, "", 1},
+		{"silence", nil, false, "unknown", 0, "", 1},
+		{"undelivered", nil, true, "refused", 0, "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := armTestSocketPath(t)
@@ -1372,17 +1410,17 @@ func TestBabysitArmJSONForwarded(t *testing.T) {
 
 			stdout, stderr, code := runBabysitCLI(t, armChildEnv(t, writeArmTestGhShim(t)), "babysit", "42", "--agent", "claude", "--json")
 
-			if code != 1 {
-				t.Fatalf("exit code = %d, want 1 (stdout %q stderr %q)", code, stdout, stderr)
+			if code != tc.exit {
+				t.Fatalf("exit code = %d, want %d (stdout %q stderr %q)", code, tc.exit, stdout, stderr)
 			}
 			got := decodeArmJSON(t, stdout)
-			if got.Outcome != tc.outcome || got.Where != "forwarded" || got.Generation != 0 || got.PR != 42 || got.Repo != "owner/repo" {
-				t.Errorf("object = %+v, want a forwarded %s with generation 0", got, tc.outcome)
+			if got.Outcome != tc.outcome || got.Where != "forwarded" || got.Generation != tc.generation || got.PR != 42 || got.Repo != "owner/repo" {
+				t.Errorf("object = %+v, want a forwarded %s with generation %d", got, tc.outcome, tc.generation)
 			}
 			if tc.reason != "" && got.Reason != tc.reason {
 				t.Errorf("reason = %q, want the daemon's %q verbatim", got.Reason, tc.reason)
 			}
-			if tc.reason == "" && got.Reason == "" {
+			if tc.reason == "" && tc.exit != 0 && got.Reason == "" {
 				t.Error("reason is empty, want an explanation")
 			}
 		})

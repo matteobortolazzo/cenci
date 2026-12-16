@@ -124,13 +124,32 @@ type ArmRequest struct {
 	LaunchID   string        `json:"launch_id,omitempty"`
 }
 
-// ArmResponse is the daemon's single ack-or-nack reply to an ArmRequest,
-// written on the same connection before it closes (#1094). Reason is only
-// meaningful when OK is false; the client relays it verbatim and never
-// re-derives or re-words it.
+// The structured outcomes of a forwarded arm (#1786), carried in
+// ArmResponse.Outcome. "unknown" is deliberately not one of them: it is what the
+// client concludes when no usable reply arrived, never something the daemon says.
+const (
+	ArmOutcomeConfirmed = "confirmed"
+	ArmOutcomeDuplicate = "duplicate"
+	ArmOutcomePending   = "pending"
+	ArmOutcomeRefused   = "refused"
+)
+
+// ArmResponse is the daemon's single reply to an ArmRequest, written on the same
+// connection before it closes (#1094). Reason is only meaningful when OK is
+// false; the client relays it verbatim and never re-derives or re-words it.
+//
+// Outcome and Generation (#1786) say what became of the arm and which supervision
+// record generation the daemon wrote for it. OK is true only for ArmOutcomeConfirmed
+// and ArmOutcomeDuplicate, so a client that predates the outcome never reads a
+// pending or refused arm as success. Both keys are omitted when empty: an old
+// daemon sends neither, and a reply with OK true and no Outcome is read by a new
+// client as pending, never as success. Generation is omitted when the daemon wrote
+// no record.
 type ArmResponse struct {
-	OK     bool   `json:"ok"`
-	Reason string `json:"reason,omitempty"`
+	OK         bool   `json:"ok"`
+	Reason     string `json:"reason,omitempty"`
+	Outcome    string `json:"outcome,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
 }
 
 // bindKind is the "kind" discriminator value for the `cenci bind` request to the

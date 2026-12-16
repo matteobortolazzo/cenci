@@ -1208,19 +1208,61 @@ A host `cenci babysit <pr>` reports the PR as watched only after the detached ch
 
 **In flight.** A record that is `requested` with a live requester inside `ArmingLivenessGrace`, or `pending` with a live child, is another arm in flight: the new arm writes nothing, starts nothing and reports `pending`. Any other non-live record (dead requester or child, `refused`, `stopped`, `confirmed` with a gone owner) is superseded with generation+1. A live lock with no confirmed record (a supervisor from before this record, or `--once`) is `refused`.
 
-**Wait and handoff.** The parent writes `requested`, spawns the child with `CENCI_BABYSIT_GENERATION` and `CENCI_BABYSIT_REPO`, then polls the record lock-free every 25ms for up to 3s (`supervisionConfirmWait`, under the daemon's 4s `armSpawnBudget`). The child takes the lock and confirms before any `gh` call; a rejected confirmation exits without supervising. A child started without both variables runs as before and writes no record. A child that confirms after the wait ends the record `confirmed` at the same generation, visible in `cenci babysit status`.
+**Wait and handoff.** The parent writes `requested`, spawns the child with `CENCI_BABYSIT_GENERATION` and `CENCI_BABYSIT_REPO`, then polls the record lock-free every 25ms for up to 3s (`supervisionConfirmWait`, under the daemon's 4s `armSpawnBudget`). The two waits are not ordered: the arming child's 3s starts only after its `gh repo view`, stale-lock check, `gh pr view`, state save and exec, while the daemon's budget started at the spawn, so the daemon may answer `pending` before the child marks the record `pending`; a confirmation after either is still taken for the same generation. The child takes the lock and confirms before any `gh` call; a rejected confirmation exits without supervising. A child started without both variables runs as before and writes no record. A child that confirms after the wait ends the record `confirmed` at the same generation, visible in `cenci babysit status`.
 
 | Outcome | When | Exit |
 |---------|------|------|
 | `confirmed` | the child recorded itself owner within the wait and that owner is live with a matching start time | 0 |
 | `duplicate` | a confirmed live owner already holds the PR; nothing started | 0 |
-| `pending` | the wait ended unconfirmed, or another arm is in flight | 1 |
-| `unknown` | the record could not be read, a `confirmed` record whose owner is no longer running, or no daemon reply (forwarded) | 1 |
-| `refused` | the child exited unconfirmed, an unreadable record, an unverified live lock, the arm was stopped before the supervisor confirmed, or a `not armed` refusal | 1 |
+| `pending` | the wait ended unconfirmed, or another arm is in flight; forwarded, also a bare ack from a daemon that predates `outcome` | 1 |
+| `unknown` | the record could not be read, a `confirmed` record whose owner is no longer running, or (forwarded) no usable daemon reply: silence, a write failure, an undecodable or self-contradicting reply, or the daemon closing after it read the request | 1 |
+| `refused` | the child exited unconfirmed, an unreadable record, an unverified live lock, the arm was stopped before the supervisor confirmed, or a `not armed` refusal; forwarded, also an unreachable daemon or any daemon reason listed under Forwarded acknowledgement | 1 |
 
 A usage error (including `--json` with `--once`) exits 2.
 
 **Status (#1798).** `cenci babysit status` applies the same owner, requester and child liveness rules as the arm (`liveOwner` and `inFlight`). A `confirmed` record whose owner is not live, a `requested` one whose requester is gone or past `ArmingLivenessGrace`, and a `pending` one whose child is gone read `supervision.state` `stale` with the record's generation and a fixed `reason` (`owner no longer running`, `requester gone or arming grace expired`, `child no longer running`). `stale` is reported only: it is never stored and the decoder still refuses it, and `refused`, `stopped` and an unreadable record are reported as they are, without a liveness probe. Status never rewrites, supersedes or locks the record; superseding stays the next arm's job. With no state file a `stale` `requested` or `pending` arm prints `status` `stopped` rather than `arming`. Off Linux the owner check is pid-only (see Owner and generation), so a reused pid there can still read `confirmed`.
+
+### Forwarded acknowledgement (#1786)
+
+A sandboxed `cenci babysit <pr>` forwards the arm to the host daemon (`hostArmSpawn`, `internal/daemon/armspawn.go`), which no longer acknowledges straight after starting the child. One request gets one reply with an `outcome` (`confirmed`, `duplicate`, `pending` or `refused`) and the record's `generation`.
+
+**Record before start.** After the rate limit, the pane and launch binding, the repo resolution and the supervisor caps (`admit`), the daemon writes the `requested` record (`babysit.RequestForwarded`) before `armStartBabysit`. Its requester is the daemon and its origin is `launch:<sha256 of the launch ID>`, never the ID. The key is the request's repo, already verified against the bound container's `origin`. An unreadable record is refused with no process started and the file untouched; a live confirmed owner is answered `duplicate` and an arm in flight `pending`, and neither starts anything.
+
+**Parent-bound adoption.** The arming child keeps its host `gh repo view` and `requestAdopting()`; no environment variable or request field hands it a repo or a record, and `CENCI_LAUNCH_ID`, `CENCI_RUN_LAUNCH_ID`, `CENCI_BABYSIT_GENERATION` and `CENCI_BABYSIT_REPO` are stripped from its environment. `requestAdopting` adopts the daemon's record (generation and origin kept, the child becomes the requester) only when it is `requested`, its requester is the child's own parent (pid plus start time from `os.Getppid()`, read through the same probe the daemon used for its own identity; off Linux neither side can read a start time, both are empty and the pid alone decides, the rule `capacity.ProcessGone` applies to liveness, while a start time on one side only never matches), its origin is a `launch:` fingerprint, it names no child and it is inside `ArmingLivenessGrace`. Anything else is classified as before, and a host arm, whose parent is a shell, never adopts. Accepted gap: if the child's `gh repo view` names a repo other than the daemon's key, the record is never adopted. The daemon answers `pending` or `refused`, the reaper refuses the record when the child exits, and it is never `confirmed`.
+
+**Wait.** After the start the daemon polls the record lock-free, on the connection goroutine and never `d.loop`, for `min(what is left of armSpawnBudget, armConfirmWait)`. `armSpawnBudget` (4s) also paid for the pane read, the repo resolution and the record write, and sits under the client's 5s response deadline. The daemon never writes the record during the wait. The arming child saves the `arming` state file the close guard reads, with the PR's closing issues, before it starts the supervisor, and the supervisor confirms only after that, so `confirmed` never precedes the file. If the child's own `gh pr view` failed, it still saves the file but without the closing issues (it prints `could not resolve closing issues yet`), and the guard joins on the ticket from the supervisor's first tick.
+
+| Found by the wait | Reply (`ok`) | Reason |
+|-------------------|--------------|--------|
+| confirmed, live owner, this generation | `confirmed` (true) | |
+| still `requested` or `pending` at the end | `pending` (false); the record is left as it is, so a duplicate delivery spawns nothing | `the supervisor has not confirmed ownership yet` |
+| refused | `refused` (false) | the stored text if it is one of the three the Reaper paragraph names, else the exit text |
+| unreadable | `refused` | `the supervision record is unreadable` |
+| unreadable for another reason | `refused` | `the supervision record is unavailable` |
+| absent or another generation | `refused` | `the supervision record moved on to another arm` |
+| `stopped`, even after confirming | `refused` | `the supervision was stopped before the arm was acknowledged` |
+| confirmed, owner gone | `refused` | `the supervisor recorded as owner is not running` |
+
+`ok` is true only for `confirmed` and `duplicate`, so an older sandbox client never reads `pending` as success: it prints `not armed: …`. A new client reads `ok` true with no `outcome` (an older daemon) as `pending`. `unknown` exists only in the client. The ipc receiver's own nacks (an undecodable `babysit-arm` body, no handler) carry `refused`; the connection-limit close, an oversize line and an undecodable envelope never reach the kind and reply nothing, which the client reads as `unknown`.
+
+**Reaper.** `reapArmSpawn` is the one writer after the child exits, in this order: `Wait`, `RefuseForwardedOnExit`, then closing the channel the wait watches, so the wait's last poll sees the refusal. It refuses only a `requested` record still requested by the daemon (`the spawned process exited without taking over the arm`), and a `requested` record whose adopted requester is gone with its child missing or gone, or a `pending` one whose child is gone (`the supervisor process exited before it confirmed ownership; see the supervisor log`). A failed start is refused with `failed to spawn host babysit supervisor`. Any other record, a confirmed one above all, is left alone. Only those three texts are relayed to a sandbox; any other stored reason is answered with the exit text and stays readable through host `cenci babysit status`.
+
+**Client.** A dial failure is `refused`; a transport error or silence is `unknown`; a nack with outcome `refused` or none is `refused` with the reason verbatim; `pending` and a bare ack are `pending`; `confirmed` and `duplicate` need `ok` true; any other combination is `unknown`. `--json` reports `where` `forwarded` and the daemon's generation. Only `confirmed` prints `…the supervisor now runs on the host`; `duplicate` is an error starting `supervisor already running for PR #`, `pending` and `unknown` print `arm status unknown: …; check with cenci babysit status <pr>`, and `refused` prints `not armed: <reason>`. The old `verify or re-arm` instruction is gone from the client.
+
+**Log.** Each outcome that has a record writes one always-on line, `arm: forwarded arm outcome=… pr=… repo=… generation=… reason=…`; when the record held a refusal text the daemon did not write itself (answered with the exit text), the same line ends with ` stored="…"`, the stored text stripped of control characters and cut to 256 bytes, so the host log keeps the real reason. Each reaper refusal writes one more line, and a refusal the reaper could not write (an unreadable record, a busy lock, an I/O error; the record may then read in flight until its arming grace ends and the daemon may already have answered `pending`) writes one line saying so, with the package's path-free error. All of them run only after a token from the rate limiter, and a child starts only for an admitted request, so the lines are bounded by the token bucket (`TestForwardedArm_AlwaysOnLinesBoundedByTokenBucket`). Rate-limited requests and rejects before the record stay verbose-only, so a container cannot flood the log. No line carries the launch ID.
+
+**Comparison with the prior flow (P33).** The prior flow answered ok right after `Start`, with no record, no wait and no read. Counts come from the seams, not a benchmark: `TestForwardedArm_SeamCounts` (`internal/daemon/armspawn_test.go`) for one forwarded arm that confirms at once, `TestRun_DaemonChildAdoptionCosts` (`internal/babysit/babysit_test.go`) for the child, and `TestForwardedArm_RecoveryTimeFromChildExitToRefusedRecord`.
+
+| Measure | Prior flow | This flow |
+|---------|------------|-----------|
+| Process starts | 1 | 1 |
+| Daemon supervision-record process probes | 0 | 2 (its own identity when it writes the record, the owner's liveness at the first poll) |
+| Daemon `gh` calls | 0 | 0 |
+| Arming child `gh` calls | 2 (`gh repo view`, `gh pr view`) | 2, the same, with 1 supervisor start and 4 probes counted for the adoption |
+| Pane reads and bound-container resolves | 1 and 1 | 1 and 1 |
+| Daemon-side wall time to a `confirmed` reply (the floor, with a fake supervisor that confirms synchronously) | none: ok straight after `Start`, before any supervisor confirmed | tens of milliseconds (13 ms in the last run; asserted under 3 s, a generous bound for a loaded or `-race` run). A real `confirmed` reply also waits for the arming child's `gh repo view`, `gh pr view`, the exec and the supervisor's own confirm, bounded by the 4s budget |
+| Wait for a child that never confirms | none: the ack claimed success | 4s (`armSpawnBudget`); the client's elapsed time is asserted under the 5s deadline |
+| Recovery from a child exit to a `refused` record | never: no record, and the daemon had already said ok | about 20 ms (asserted under 3 s) |
 
 ## Rules
 

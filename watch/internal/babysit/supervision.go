@@ -17,6 +17,7 @@ package babysit
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unicode"
@@ -215,14 +217,43 @@ func reportedSupervision(rec supervisionRecord) (state, reason string, stale boo
 	return rec.State, rec.Reason, false
 }
 
-// request classifies the key's record under the store lock. With no record, or a
-// record that is neither a live owner nor an arm in flight, it writes a new
-// requested record (generation 1, or the old generation plus one) naming
+// adoptable reports whether rec is the daemon's forwarded-arm record and parent is
+// the daemon that wrote it (#1786): requested, requested by that very process
+// (pid and start time, so a reused pid is not it), from a launch origin (a host
+// arm's process origin is never adoptable), naming no child yet and still inside
+// the arming grace. A zero parent (no pid) never adopts. Where a start time cannot
+// be read (anything but Linux) both sides carry an empty start and the pid alone
+// identifies the parent, as capacity.ProcessGone judges liveness; a start time on one
+// side only never matches, so a Linux daemon's record is never adopted by a child
+// that read none. The caller holds the store lock.
+func adoptable(rec supervisionRecord, parent procID) bool {
+	return parent.PID > 0 &&
+		rec.State == supRequested && rec.Requester == parent &&
+		strings.HasPrefix(rec.Origin, "launch:") && rec.Child == procID{} &&
+		supervisionNow().Sub(rec.UpdatedAt) < armingLivenessGrace
+}
+
+// request is requestAdopting for a caller whose parent is never the daemon: the
+// host arm and every classification that must not adopt.
+func (s *supervisionStore) request(repo, pr, origin string, requester procID) (armVerdict, supervisionRecord, error) {
+	return s.requestAdopting(repo, pr, origin, requester, procID{})
+}
+
+// requestAdopting classifies the key's record under the store lock. With no
+// record, or a record that is neither a live owner nor an arm in flight, it writes
+// a new requested record (generation 1, or the old generation plus one) naming
 // requester and returns verdictFresh; only then may the caller spawn. A live
 // confirmed owner is verdictDuplicate and an arm in flight is verdictInFlight;
 // both write nothing and return the record read. An unreadable record is
 // errSupervisionUnreadable and is left untouched.
-func (s *supervisionStore) request(repo, pr, origin string, requester procID) (armVerdict, supervisionRecord, error) {
+//
+// A record the daemon wrote for a forwarded arm (adoptable) is taken over by its
+// child instead of being written again (#1786): it keeps its generation and origin
+// and names requester, the arming child, as its requester, and the verdict is
+// verdictFresh. parent is the child's own parent process, never a value read from
+// the environment, so a record can only be adopted by the process the daemon
+// spawned, and only once: after it the requester is the child, not parent.
+func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, parent procID) (armVerdict, supervisionRecord, error) {
 	name, n, err := supervisionKey(repo, pr)
 	if err != nil || !originPattern.MatchString(origin) || !validProc(requester) || requester.PID <= 0 {
 		return 0, supervisionRecord{}, errSupervisionInvalid
@@ -241,6 +272,13 @@ func (s *supervisionStore) request(repo, pr, origin string, requester procID) (a
 			switch {
 			case liveOwner(rec):
 				verdict, out = verdictDuplicate, rec
+				return nil
+			case adoptable(rec, parent):
+				rec.Requester, rec.UpdatedAt = requester, supervisionNow().UTC()
+				if err := s.write(name, rec); err != nil {
+					return err
+				}
+				verdict, out = verdictFresh, rec
 				return nil
 			case inFlight(rec):
 				verdict, out = verdictInFlight, rec
@@ -539,6 +577,207 @@ func supervisionKey(repo, pr string) (name string, n int, err error) {
 		return "", 0, errSupervisionInvalid
 	}
 	return statePath("", repo, pr), n, nil
+}
+
+// ErrSupervisionUnreadable is what RequestForwarded returns for a record that is
+// not trusted or does not decode: the daemon refuses the arm, starts no process and
+// never rewrites the file. Detect it with errors.Is.
+var ErrSupervisionUnreadable = errSupervisionUnreadable
+
+// ForwardedVerdict is what RequestForwarded found for a forwarded arm.
+type ForwardedVerdict int
+
+const (
+	// ForwardedFresh: a new requested record was written; the daemon may spawn.
+	ForwardedFresh ForwardedVerdict = iota + 1
+	// ForwardedDuplicate: a live confirmed owner already supervises the PR.
+	ForwardedDuplicate
+	// ForwardedInFlight: another arm of the PR is under way; nothing was written.
+	ForwardedInFlight
+)
+
+// ForwardedArm names the supervision record generation a forwarded arm owns
+// (#1786). The daemon makes it with RequestForwarded and hands it to the other
+// forwarded calls; it carries no path and no launch ID.
+type ForwardedArm struct {
+	Repo       string
+	PR         string
+	Generation int64
+	Verdict    ForwardedVerdict
+
+	dir       string
+	requester procID
+}
+
+// RequestForwarded writes the requested record of a forwarded arm before any
+// process is started, as the daemon: requester is this process and there is no
+// parent to adopt through. launchID is the request's bearer launch ID; only its
+// SHA-256 fingerprint is stored. The state directory is created and hardened as
+// the host arm does. A duplicate or an arm in flight writes nothing and is reported
+// through the verdict; an unreadable record is ErrSupervisionUnreadable, any other
+// failure a path-free error, and none of them starts or implies a process.
+func RequestForwarded(repo, pr, launchID string) (ForwardedArm, error) {
+	if _, _, err := supervisionKey(repo, pr); err != nil || launchID == "" {
+		return ForwardedArm{}, errSupervisionInvalid
+	}
+	dir, err := stateDir("")
+	if err != nil {
+		return ForwardedArm{}, errSupervisionIO
+	}
+	if os.MkdirAll(dir, 0o700) != nil || os.Chmod(dir, 0o700) != nil {
+		return ForwardedArm{}, errSupervisionIO
+	}
+	self := selfProc()
+	verdict, rec, err := openSupervision(dir).request(repo, pr, originOf(launchID, self), self)
+	if err != nil {
+		return ForwardedArm{}, err
+	}
+	arm := ForwardedArm{Repo: repo, PR: pr, Generation: rec.Generation, dir: dir, requester: self}
+	switch verdict {
+	case verdictFresh:
+		arm.Verdict = ForwardedFresh
+	case verdictDuplicate:
+		arm.Verdict = ForwardedDuplicate
+	case verdictInFlight:
+		arm.Verdict = ForwardedInFlight
+	default:
+		return ForwardedArm{}, errSupervisionInvalid
+	}
+	return arm, nil
+}
+
+// ForwardedWait is AwaitForwarded's verdict. The set is closed, and only
+// ForwardedConfirmed is a success: every record anomaly is its own refusal-class
+// value, never confirmed.
+type ForwardedWait int
+
+const (
+	// ForwardedConfirmed: the record shows a live owner at this generation.
+	ForwardedConfirmed ForwardedWait = iota + 1
+	// ForwardedPending: the budget (or the child's life) ended with the record
+	// still requested or pending; the child may yet confirm the same generation.
+	ForwardedPending
+	// ForwardedRefused: the record is refused; the stored reason is returned.
+	ForwardedRefused
+	// ForwardedUnreadable: the record is not trusted or does not decode.
+	ForwardedUnreadable
+	// ForwardedUnavailable: the record could not be read for any other reason.
+	ForwardedUnavailable
+	// ForwardedMoved: the record is gone or is another generation.
+	ForwardedMoved
+	// ForwardedStopped: the record is stopped, with or without an owner.
+	ForwardedStopped
+	// ForwardedOwnerNotLive: the record is confirmed but its owner is gone.
+	ForwardedOwnerNotLive
+)
+
+// AwaitForwarded polls the arm's record lock-free, every supervisionPoll, until it
+// settles, ctx ends or exited closes (the daemon closes it after the reaper's
+// RefuseForwardedOnExit, so the poll after it sees any refusal). A busy store keeps
+// the poll going. Only a confirmed record with a live owner is ForwardedConfirmed;
+// a stopped record is never confirmed, even one that was. The second result is the
+// stored reason, set for ForwardedRefused only. It never writes the record, and
+// when ctx or exited ends the wait the last poll still decides the answer.
+func AwaitForwarded(ctx context.Context, arm ForwardedArm, exited <-chan struct{}) (ForwardedWait, string) {
+	sup := openSupervision(arm.dir)
+	poll := func() (ForwardedWait, string, bool) {
+		rec, exists, err := sup.read(arm.Repo, arm.PR)
+		switch {
+		case errors.Is(err, errSupervisionBusy):
+			return 0, "", false
+		case errors.Is(err, errSupervisionUnreadable):
+			return ForwardedUnreadable, "", true
+		case err != nil:
+			return ForwardedUnavailable, "", true
+		case !exists || rec.Generation != arm.Generation:
+			return ForwardedMoved, "", true
+		}
+		switch rec.State {
+		case supStopped:
+			return ForwardedStopped, "", true
+		case supRefused:
+			return ForwardedRefused, rec.Reason, true
+		case supConfirmed:
+			if liveOwner(rec) {
+				return ForwardedConfirmed, "", true
+			}
+			return ForwardedOwnerNotLive, "", true
+		}
+		return 0, "", false
+	}
+	ticker := time.NewTicker(supervisionPoll)
+	defer ticker.Stop()
+	for {
+		if w, reason, done := poll(); done {
+			return w, reason
+		}
+		select {
+		case <-exited:
+		case <-ctx.Done():
+		case <-ticker.C:
+			continue
+		}
+		if w, reason, done := poll(); done {
+			return w, reason
+		}
+		return ForwardedPending, ""
+	}
+}
+
+// RefuseForwarded refuses the arm's record with reason (a fixed, path-free text)
+// after the daemon failed to start the child, so the record never reads as an arm in
+// flight. Only a requested or pending record of the arm's own generation is
+// refused; anything else is an error and leaves the record as it was.
+func RefuseForwarded(arm ForwardedArm, reason string) error {
+	return openSupervision(arm.dir).refuse(arm.Repo, arm.PR, arm.Generation, reason)
+}
+
+// RefuseForwardedOnExit is the reaper's one write after the spawned child exited
+// (#1786), and reports whether it refused. Under the store lock, for the arm's own
+// generation only, it refuses:
+//   - a requested record still requested by the daemon (the child never adopted it),
+//     with notAdopted;
+//   - a requested record whose adopted requester is gone and whose child is missing
+//     or gone, with exited;
+//   - a pending record whose child is gone (or never recorded), with exited.
+//
+// Every other record (confirmed, refused, stopped, a live requester or child) is
+// left exactly as it was, and a record that is gone or is another generation has
+// nothing to refuse: both are (false, nil). A refusal that could not be written (the
+// record is unreadable, the store is busy or an I/O error) is (false, err) with the
+// record untouched, err being this package's own path-free error, so the caller can
+// say the arm will sit requested until its grace ends. Both reasons must be fixed,
+// non-empty, path-free texts; otherwise nothing is written and err is
+// errSupervisionInvalid.
+func RefuseForwardedOnExit(arm ForwardedArm, notAdopted, exited string) (bool, error) {
+	if notAdopted == "" || exited == "" || !validReason(notAdopted) || !validReason(exited) {
+		return false, errSupervisionInvalid
+	}
+	gone := func(p procID) bool { return capacity.ProcessGone(supervisionProbe, p.PID, p.Start) }
+	refused := false
+	err := openSupervision(arm.dir).transition(arm.Repo, arm.PR, arm.Generation, func(rec *supervisionRecord) (bool, error) {
+		reason := ""
+		switch {
+		case rec.State == supRequested && rec.Requester == arm.requester:
+			reason = notAdopted
+		case rec.State == supRequested && gone(rec.Requester) && gone(rec.Child):
+			reason = exited
+		case rec.State == supPending && gone(rec.Child):
+			reason = exited
+		default:
+			return false, nil
+		}
+		rec.State, rec.Reason = supRefused, reason
+		refused = true
+		return true, nil
+	})
+	switch {
+	case errors.Is(err, errSupervisionStale):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return refused, nil
 }
 
 // mapSupervisionErr turns a capacity store error into this package's path-free
