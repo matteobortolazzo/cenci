@@ -5627,7 +5627,7 @@ entries come from the same classified mounts, so they agree.
 `cenci audit --json` emits the same data with stable field names
 (`basis`, `agent`, `scope`, `image`, `workspace`, `network`, `dind`,
 `mounts`, `volumes`, `env`, `forwardedEnv`, `credentialSources`,
-`boundaryWeakenings`, `reseedCreds`, `inspectWarning`) suitable for
+`boundaryWeakenings`, `azureCredentials`, `reseedCreds`, `inspectWarning`) suitable for
 scripting or CI checks. An `--add-dir` entry in `boundaryWeakenings` carries
 `"option":"--add-dir"`, `active`, `effect`, and the structured `hostPath` and
 `containerPath` of the mount it describes; those two fields are omitted from
@@ -5645,7 +5645,17 @@ entry carries `type`, `hostPath`, `present` (host file is a readable regular
 file), `probe` (`"present"` | `"missing"` | `"error"` — distinguishes a
 missing file from an unreadable/stat-error one), `applicable` (whether this
 credential type applies to the selected `--agent`), and `staged` (whether it
-is actually staged into this session by the real mount plan). Each `env`
+is actually staged into this session by the real mount plan). The
+`azureCredentials` object (always present, #1803) is the launcher's one Azure
+staging decision, shared with #1751 and #1754: `staged` (boolean), `reason` and
+`remedy` (a one-line fix, empty when staged). `reason` is `staged` or the first
+check that fails, in order `not-requested`, `denied`, `no-grant`,
+`capability-unsupported`, `capability-unverifiable` or `capability-stale`. It is the
+decision the **next** launch will take, also on a `running` basis; it says nothing
+about what a home volume already holds, so `staged:false` does not mean no Azure
+login is present there (copies seeded under an earlier grant are kept, and `cenci
+open` warns about them before attach; see
+[sandbox/README.md](../sandbox/README.md#withdraw-the-grant)). Each `env`
 entry carries `name` and `secret` (whether the name is classified
 secret-bearing; no built-in secret is a create-time name today, so this is a
 guard that still flags one if it ever appears there), matching how

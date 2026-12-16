@@ -24,8 +24,9 @@ These are fixed by #1750 and its children. No row below may contradict them.
 | An unverifiable capability is never granted | A proposal that cannot verify a capability leaves it off and says so. |
 
 Any control that stages host credentials or adds container privileges is never `derived`
-without explicit consent. `sandbox.azure` stages host Azure login files into the sandbox, so
-it stays `advanced`.
+without explicit consent. `sandbox.azure` requests the Azure CLI tool, and staging the host
+Azure login files needs the separate host grant `sandboxAzure.repositories`, so both stay
+`advanced`.
 
 ## Sandbox decision table
 
@@ -74,7 +75,9 @@ all read this one decision. `cenci audit --json` carries it as `azureCredentials
 set to `staged` or `none`: `cenci open` refuses to reuse a running container whose label
 differs from the current decision and names `cenci sandbox stop <container>`. When the request
 is set and nothing is staged for any reason but `denied`, `cenci open` prints one stderr line
-with the reason and remedy before attach. An off in `Sandbox.AzureConsent` or
+with the reason and remedy before attach. Withdrawing a grant keeps the Azure copies already
+in a home volume: while the `.cenci-host-seeded` marker exists and the launch does not stage,
+`cenci open` warns before attach (#1804), and cenci never deletes the copies itself. An off in `Sandbox.AzureConsent` or
 `Sandbox.AzureEffective` must still not be read as launch behavior.
 
 ## Reading the tables
@@ -203,7 +206,7 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `sandbox.enabled` | `flow/skills/configure/phases/ci-dockerfile.md` | omitted when declined | derived | Controls Dockerfile generation only, see [Sandbox decision table](#sandbox-decision-table) |
 | `sandbox.baseVersion` | `flow/skills/maintain/scripts/check.sh` | retired, tolerated when present | deprecated | See [Deprecated and obsolete choices](#deprecated-and-obsolete-choices) |
 | `sandbox.dind` | `watch/internal/sandbox/launcher/dind.go` | `true` when a Testcontainers or Docker SDK trigger is detected, else `false` | derived | Proposed only with explicit consent. The [decision table](#sandbox-decision-table) keeps it fail-closed: it is effective only when requested, with a registered sysbox runtime and verified Docker, and is off otherwise |
-| `sandbox.azure` | `watch/internal/sandbox/launcher/azure.go` | `false` when absent, with no dependency scan | advanced | Explicit input only. Yes stages the host Azure login files read-only into the sandbox, so it needs deliberate consent. Detection (#1752) and the decision table must never turn it on. It is the project's tool request only: the launcher stages nothing without the host grant `sandboxAzure.repositories` and an image that provides the Azure CLI (#1803), see the [decision table](#sandbox-decision-table). Setup records host consent separately and keeps resolved access off |
+| `sandbox.azure` | `watch/internal/sandbox/launcher/azure.go` | `false` when absent, with no dependency scan | advanced | Explicit input only. Yes installs the Azure CLI, and staging the host Azure login files read-only is a separate host grant, so both need deliberate consent. Detection (#1752) and the decision table must never turn it on. It is the project's tool request only: the launcher stages nothing without the host grant `sandboxAzure.repositories` and an image that provides the Azure CLI (#1803), see the [decision table](#sandbox-decision-table). Setup records host consent separately and keeps resolved access off |
 | `sandbox.plugins` | `watch/internal/sandbox/launcher/plugins.go` | both `cenci` and `cenci-watch` | advanced | None: hand-edited |
 | `sandbox.memoryLimit` | `watch/internal/sandbox/launcher/limits.go` | 50 percent of the runtime's host memory | advanced | None: hand-edited |
 | `sandbox.pidsLimit` | `watch/internal/sandbox/launcher/limits.go` | `4096` | advanced | None: hand-edited |
@@ -453,7 +456,7 @@ removes or replaces the prompt.
 | `Question 8` CI/CD pipeline (required) | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | none | advanced | Phase deleted by #1825 |
 | `Question 9` sandbox Dockerfile (required) | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | none | derived | Decision table (#1808), phase deleted by #1825 |
 | `Question 9b` nested Docker (required) | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | yes with a detected trigger, else no | derived | Decision table (#1808) keeps it fail-closed, phase deleted by #1825 |
-| `Question 9c` Azure CLI (required) | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | no, with no dependency scan | advanced | Explicit input only, never derived: it stages host Azure login files. Phase deleted by #1825 |
+| `Question 9c` Azure CLI (required) | `flow/skills/configure/phases/runtime-ci-sandbox-questions.md` | no, with no dependency scan | advanced | Explicit input only, never derived: it requests the Azure CLI, and staging host Azure login files needs the host grant `sandboxAzure.repositories`. Phase deleted by #1825 |
 | `Question 10` board config (conditional) | `flow/skills/configure/phases/lazyboards.md` | asked only without a `.lazyboards.yml` | derived | Board actions rendering (#1813), phase deleted by #1826 |
 | `Question 11` host autonomy offer (required) | `flow/skills/configure/phases/fleet-enrollment.md` | the machine-local onboarding decision | remove | Delivery choice (#1816), phase deleted by #1823 |
 | `Question 12` apply confirmation (required) | `flow/skills/configure/phases/fleet-enrollment.md` | none | remove | Accept or cancel (#1816), phase deleted by #1823 |

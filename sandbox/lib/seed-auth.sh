@@ -116,24 +116,148 @@ _azure_dest_has_creds() {
     return 1
 }
 
+# The marker records that this volume holds Azure copies seeded from the host.
+# The launcher reads it (watch/internal/sandbox/launcher/azure.go,
+# azureSeededMarkerPath) to warn, once a host grant is withdrawn, that those
+# copies were kept. Its content is a fixed non-empty token: the launcher reads
+# empty content as absent, and never prints what it reads (the container can
+# write it). Cenci never deletes seeded copies on withdrawal; the marker is
+# cleared only when no auth file remains (e.g. after the user removed them).
+AZURE_SEEDED_MARKER_NAME=".cenci-host-seeded"
+AZURE_SEEDED_MARKER_TOKEN="cenci-host-seeded-v1"
+
+# _azure_write_marker <dest-dir> — mode 600, never following a symlink. A
+# failure (including a failed final chmod) fails closed and leaves any existing
+# marker as it was: the new content is written aside, then renamed into place.
+_azure_write_marker() {
+    local marker="$1/${AZURE_SEEDED_MARKER_NAME}" tmp="$1/.${AZURE_SEEDED_MARKER_NAME}.cenci-tmp"
+    [[ -d "${marker}" ]] && return 1
+    rm -f "${tmp}" || return 1
+    if ! (umask 077 && printf '%s\n' "${AZURE_SEEDED_MARKER_TOKEN}" > "${tmp}") || ! chmod 600 "${tmp}"; then
+        rm -f "${tmp}"
+        return 1
+    fi
+    if [[ -L "${marker}" ]] && ! rm -f "${marker}"; then
+        rm -f "${tmp}"
+        return 1
+    fi
+    mv -f "${tmp}" "${marker}" || { rm -f "${tmp}"; return 1; }
+}
+
+# _azure_tmp_path <dest-dir> <name> — where a staged file is copied before it
+# replaces its final name.
+_azure_tmp_path() {
+    printf '%s/.%s.cenci-tmp' "$1" "$2"
+}
+
+# _azure_remove_temps <dest-dir> — removes the temporary copies, by exact name.
+_azure_remove_temps() {
+    local dest_dir="$1" name
+    [[ -n "${dest_dir}" ]] || return 0
+    for name in "${AZURE_CRED_FILES[@]}"; do
+        rm -f "$(_azure_tmp_path "${dest_dir}" "${name}")"
+    done
+}
+
 # seed_azure_creds <staged-dir> <dest-dir>
+#
+# With a staged directory the host's auth files are seeded as one all-or-nothing
+# set (see above):
+#   1. every staged name's destination is checked first — a directory (or any
+#      other non-file entry) there rejects the seed before anything changes;
+#   2. each staged file is copied to a temporary name inside <dest-dir>;
+#   3. only when every copy succeeded is the marker written, FIRST, so seeded
+#      copies always imply a marker;
+#   4. then each temporary copy is renamed over its final name.
+# Any failure up to step 3 removes the temporary copies and changes nothing: no
+# final file, no marker, no deletion. Under CENCI_SANDBOX_RESEED_CREDS=1 the
+# volume must then hold exactly the host's set, so the container-side auth files
+# the host did not stage are removed — by exact name, one logged line each, and
+# only after every rename succeeded.
+#
+# With no staged directory (grant withdrawn, or none ever given) no auth file
+# is ever touched or deleted, not even under a reseed; only the marker is
+# dropped, and only when none of the auth files remain.
 seed_azure_creds() {
-    local staged_dir="$1" dest_dir="$2" name
-    [[ -d "${staged_dir}" ]] || return 0
+    local staged_dir="$1" dest_dir="$2" name tmp final
+    local -a seed_names=()
+
+    if [[ ! -d "${staged_dir}" ]]; then
+        if [[ -n "${dest_dir}" ]] && ! _azure_dest_has_creds "${dest_dir}"; then
+            rm -f "${dest_dir}/${AZURE_SEEDED_MARKER_NAME}"
+        fi
+        return 0
+    fi
 
     if _azure_dest_has_creds "${dest_dir}" && [[ "${CENCI_SANDBOX_RESEED_CREDS:-0}" != "1" ]]; then
         return 0
     fi
 
-    mkdir -p "${dest_dir}"
-    chmod 700 "${dest_dir}"
     for name in "${AZURE_CRED_FILES[@]}"; do
-        [[ -f "${staged_dir}/${name}" ]] || continue
-        if [[ -L "${dest_dir}/${name}" ]]; then
-            rm -f "${dest_dir}/${name}"
-        fi
-        cp "${staged_dir}/${name}" "${dest_dir}/${name}"
-        chmod 600 "${dest_dir}/${name}"
+        [[ -f "${staged_dir}/${name}" ]] && seed_names+=("${name}")
     done
+
+    # A staged directory holding none of the auth files is not a seed.
+    if [[ "${#seed_names[@]}" -eq 0 ]]; then
+        return 0
+    fi
+
+    # Pre-flight, before anything is mutated: a destination that exists but is
+    # not a file (or a symlink to one) can never be replaced by a copy.
+    for name in "${seed_names[@]}"; do
+        if [[ -e "${dest_dir}/${name}" && ! -f "${dest_dir}/${name}" ]]; then
+            echo "warning: could not seed ${name} into ${dest_dir} — ${dest_dir}/${name} is not a regular file; nothing was changed" >&2
+            return 0
+        fi
+    done
+
+    if ! mkdir -p "${dest_dir}" || ! chmod 700 "${dest_dir}"; then
+        echo "warning: could not prepare ${dest_dir} for the Azure login; nothing was changed" >&2
+        return 0
+    fi
+
+    for name in "${seed_names[@]}"; do
+        tmp="$(_azure_tmp_path "${dest_dir}" "${name}")"
+        if ! rm -f "${tmp}" \
+            || ! (umask 077 && cp "${staged_dir}/${name}" "${tmp}") \
+            || ! chmod 600 "${tmp}"; then
+            echo "warning: could not seed ${name} into ${dest_dir} — nothing was changed" >&2
+            _azure_remove_temps "${dest_dir}"
+            return 0
+        fi
+    done
+
+    if ! _azure_write_marker "${dest_dir}"; then
+        echo "warning: could not record the host-seeded marker in ${dest_dir} — nothing was changed" >&2
+        _azure_remove_temps "${dest_dir}"
+        return 0
+    fi
+
+    for name in "${seed_names[@]}"; do
+        tmp="$(_azure_tmp_path "${dest_dir}" "${name}")"
+        final="${dest_dir}/${name}"
+        if [[ -L "${final}" ]] && ! rm -f "${final}"; then
+            echo "warning: could not replace ${final} — the Azure login may hold a partial seed; reseed was not run" >&2
+            _azure_remove_temps "${dest_dir}"
+            return 0
+        fi
+        if ! mv -f "${tmp}" "${final}"; then
+            echo "warning: could not seed ${name} into ${dest_dir} — the Azure login may hold a partial seed; reseed was not run" >&2
+            _azure_remove_temps "${dest_dir}"
+            return 0
+        fi
+    done
+
+    if [[ "${CENCI_SANDBOX_RESEED_CREDS:-0}" == "1" && -n "${dest_dir}" ]]; then
+        for name in "${AZURE_CRED_FILES[@]}"; do
+            [[ -f "${staged_dir}/${name}" ]] && continue
+            [[ -e "${dest_dir}/${name}" || -L "${dest_dir}/${name}" ]] || continue
+            if rm -f "${dest_dir}/${name}"; then
+                echo "removed container-side ${name}: the host did not stage it (reseed)" >&2
+            else
+                echo "warning: could not remove container-side ${name} during the reseed" >&2
+            fi
+        done
+    fi
     return 0
 }

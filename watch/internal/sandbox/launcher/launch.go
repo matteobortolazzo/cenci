@@ -723,6 +723,7 @@ func (e *Engine) Launch(opts Options) error {
 			}
 		}
 		e.warnDockerdStartupFailure(ctx)
+		e.warnAzureKeptCopies(ctx)
 		if err := e.activateHostProfile(ctx); err != nil {
 			return err
 		}
@@ -798,6 +799,7 @@ func (e *Engine) Launch(opts Options) error {
 		return err
 	}
 	e.warnDockerdStartupFailure(ctx)
+	e.warnAzureKeptCopies(ctx)
 	if err := e.activateHostProfile(ctx); err != nil {
 		return err
 	}
@@ -1251,6 +1253,80 @@ func (e *Engine) warnAzureNotStaged(ctx launchCtx) {
 	case azureReasonNoGrant, azureReasonUnsupported, azureReasonUnverifiable, azureReasonStale:
 		_, _ = fmt.Fprintf(e.Stderr, "Note: sandbox.azure is set but the host's Azure credentials are not staged in this sandbox (%s): %s\n", ctx.Azure.Reason, ctx.Azure.Remedy)
 	}
+}
+
+// warnAzureKeptCopies tells the user, before the first agent attach, that host
+// Azure copies seeded into the home volume under an earlier grant were kept
+// (#1804). Withdrawing the grant never deletes seeded copies; this one line is
+// how that stays visible. It reads the seed marker on every launch whose
+// decision is not staged (not-requested included) and never on a staged one,
+// where the entrypoint is seeding right now. Called after readiness on both the
+// attach and the create path, so the entrypoint's own marker cleanup has run.
+//
+// The probe follows the three-state homeVolumeReadStatus contract (#1163): a
+// present marker prints the recovery, an absent one prints nothing, and a
+// failed probe prints a distinct line, so "could not look" is never shown as
+// "nothing to report". The marker path is container-controlled (the `dev` user
+// can point it at /dev/zero or a FIFO) and only its presence matters, so it is
+// never read: probeHomeVolumeFile is a bounded status-only `test -f`, not
+// readHomeVolumeFile's unbounded `cat` as root, and no marker content is ever
+// printed. Cenci deletes nothing itself, and the warning never blocks the
+// attach.
+func (e *Engine) warnAzureKeptCopies(ctx launchCtx) {
+	if ctx.Azure.Staged {
+		return
+	}
+	switch e.probeHomeVolumeFile(ctx.Scope, azureSeededMarkerPath) {
+	case homeVolumeReadOK:
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: host Azure copies seeded under an earlier grant were kept in the home volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`.")
+	case homeVolumeReadFailed:
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: could not read the Azure seeded-copies marker; the read failed, so whether host Azure copies were kept in this sandbox's home volume is unknown.")
+	}
+}
+
+// azureMarkerProbeTimeout bounds probeHomeVolumeFile, so a wedged runtime cannot
+// hang a launch. A variable only so a test can shorten it.
+var azureMarkerProbeTimeout = 30 * time.Second
+
+// probeHomeVolumeFile reports whether path is a regular file in scope's home
+// volume, through a short-lived container (`run --rm --user root --entrypoint
+// /usr/bin/test ... -f <path>`), without ever reading content. The path is
+// container-controlled: the `dev` user can make it a symlink to /dev/zero or a
+// FIFO, so a `cat` as root would stream or block forever. `test -f` is false
+// for devices, FIFOs and directories and never opens the file.
+//
+// The classification is strict for this caller (#1163): exit 0 is
+// homeVolumeReadOK (present) and exit 1 is homeVolumeReadAbsent; every other
+// outcome (125/126/127, an exit of 128 or more such as 137, a signal, the
+// azureMarkerProbeTimeout deadline, or a runtime that cannot be run) is
+// homeVolumeReadFailed, so "could not look" is never shown as "nothing to
+// report". It prints nothing itself: the caller owns the one warning line. The
+// call follows runtimeOutput's bounds: a context deadline plus WaitDelay so a
+// grandchild holding the pipes cannot defeat it, with stdout and stderr
+// discarded.
+func (e *Engine) probeHomeVolumeFile(scope Scope, path string) homeVolumeReadStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), azureMarkerProbeTimeout)
+	defer cancel()
+	// --pull=never and --network none: the probe only needs the already-built
+	// image and the volume, so a missing tag must fail the probe, never pull an
+	// image that would then run as root with the home volume mounted.
+	// Stdout and stderr stay nil so Go wires them to /dev/null, with no pipe for
+	// a grandchild to hold open.
+	cmd := exec.CommandContext(ctx, e.Runtime, "run", "--rm", "--pull=never", "--network", "none", "--user", "root", "--entrypoint", "/usr/bin/test",
+		"-v", scope.VolumeName+":/home/dev", scope.Image, "-f", path)
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return homeVolumeReadFailed
+	}
+	if err == nil {
+		return homeVolumeReadOK
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return homeVolumeReadAbsent
+	}
+	return homeVolumeReadFailed
 }
 
 // baseRunArgs builds the container identity/lifecycle flags shared by every

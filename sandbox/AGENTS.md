@@ -127,12 +127,17 @@ the inner daemon needs, and lived in `Dockerfile.base` until #831 — so a `dind
 reports by name in `~/.cenci-dockerd-startup-error` (non-fatal; the container stays usable). `azure` is
 config-selected the same way (`sandbox.azure: true`, #1080): it installs the Azure CLI from Microsoft's apt
 repo so an agent can verify `az` syntax with `--help` instead of guessing it, and — unlike `docker` — has **no**
-monolith fallback, so `sandbox.azure` without a per-repo `.cenci/Dockerfile` yields no `az` at all. The same key
-also gates the launcher's Azure credential staging (`ResolveAzure`, `watch/internal/sandbox/launcher/azure.go`):
-the host's `~/.azure` auth files are bind-mounted read-only under `/tmp/host-azure-creds` and seeded once into
+monolith fallback, so `sandbox.azure` without a per-repo `.cenci/Dockerfile` yields no `az` at all. The key is a
+tool request only: credential staging needs the host grant `sandboxAzure.repositories` (and no entry in
+`sandboxAzure.deniedRepositories`) **and** an image whose `cenci.tool.azure-cli` capability is `supported` — one
+decision, `decideAzure` in `watch/internal/sandbox/launcher/azure.go` (#1803). When it is `staged`, the host's
+`~/.azure` auth files are bind-mounted read-only under `/tmp/host-azure-creds` and seeded once into
 `/home/dev/.azure` by `entrypoint.sh` (`seed_azure_creds`, `lib/seed-auth.sh`) — atomically, since a per-file
-copy could splice the host's profile onto a container-side token cache. Cloud credentials are staged only where
-`az` exists to use them; every other credential is staged for every sandbox. Per-repo images include the shared
+copy could splice the host's profile onto a container-side token cache — followed by a `.cenci-host-seeded`
+marker (#1804) that the launcher reads to warn, before attach, that copies seeded under an earlier grant were
+kept after a withdrawal. Cenci never deletes seeded copies on withdrawal; only an explicit `--reseed-creds` under
+a grant replaces the set and removes container-side auth files the host did not stage. Cloud credentials are
+staged only where `az` exists to use them; every other credential is staged for every sandbox. Per-repo images include the shared
 Node runtime, never the agent packages. **Invariant:** each fragment and its corresponding block in `Dockerfile` must stay
 byte-identical — hand-duplicated on every change (e.g. bumping `DOTNET_SDK_VERSION` or adding a
 package to a stack block means editing both `Dockerfile` and `fragments/<stack>.dockerfile`
