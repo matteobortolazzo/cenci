@@ -135,10 +135,11 @@ func withStderr(err error, stderr string) error {
 
 // gitEnv is the inherited environment plus GIT_TERMINAL_PROMPT=0 and the
 // ssh/askpass hardening from dispatch/mainsync.go, each added only when the
-// caller's environment does not already set it.
+// caller's environment does not already set it. LC_ALL=C is always appended (the
+// last entry wins) so the diagnostics a caller matches are git's English ones.
 func gitEnv() []string {
 	base := os.Environ()
-	env := append(append([]string{}, base...), "GIT_TERMINAL_PROMPT=0")
+	env := append(append([]string{}, base...), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	if !envHasKey(base, "GIT_SSH_COMMAND") {
 		env = append(env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new")
 	}

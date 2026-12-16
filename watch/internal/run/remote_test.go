@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -63,12 +64,16 @@ type rcWorld struct {
 	paneOnly bool
 	// terminalName is the name Core reports for the Herdr terminal, set to the
 	// run's own <ticket>-<workflow> by run.
-	terminalName   string
-	issued         []string
-	placementCalls int
-	outcomeCalls   int
-	warn           bytes.Buffer
-	out            bytes.Buffer
+	terminalName string
+	// reusedBy, when set, is the name of another terminal that now holds every
+	// recorded Herdr address (Core reuses an address once its terminal is gone).
+	reusedBy        string
+	issued          []string
+	placementCalls  int
+	placementAgents []string
+	outcomeCalls    int
+	warn            bytes.Buffer
+	out             bytes.Buffer
 }
 
 // exitErrorOf runs sh -c script and returns its *exec.ExitError, the error a
@@ -161,6 +166,9 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 		// same readings at Confirm and at every later check, so a Herdr run is
 		// confirmed with evidence and a repeat call verifies it with no real Core.
 		Terminal: func(_ context.Context, address string) (herdr.Terminal, herdr.Result) {
+			if w.reusedBy != "" && !w.hasReservation() {
+				return herdr.Terminal{Address: address, Name: w.reusedBy, CreatedMs: rcCreatedMs + 1, Pid: rcTerminalPid + 1, State: "live"}, herdr.Present
+			}
 			// Confirm reads Core right after the launch, while the record is still the
 			// reservation: the terminal Core just created is live whatever the world
 			// says about a later check.
@@ -216,9 +224,10 @@ func (w *rcWorld) seams() RefineSeams {
 			w.outcomeCalls++
 			return w.outcome
 		},
-		Placement: func(string) (string, string, error) {
+		Placement: func(agent, _ string) (string, string, error) {
 			w.placementCalls++
-			return rcContainer, "docker", nil
+			w.placementAgents = append(w.placementAgents, agent)
+			return strings.Replace(rcContainer, "claude", agent, 1), "docker", nil
 		},
 		NewLaunchID: func() (string, error) {
 			id := ids[len(w.issued)%len(ids)]
@@ -243,8 +252,12 @@ func (w *rcWorld) run(set func(*Opts)) (RemoteResult, error) {
 	if set != nil {
 		set(&opts)
 	}
-	// The Herdr terminal Core would report is named like the run's own terminal.
+	// The Herdr terminal Core would report is named like the run's own terminal: the
+	// repo-scoped name of a numbered ticket, the bare one of any other (#1800).
 	w.terminalName = opts.Ticket + "-" + opts.Workflow
+	if issue, err := strconv.Atoi(opts.Ticket); err == nil && opts.Backend == "herdr" {
+		w.terminalName = refinerun.Key{Repo: "acme/widgets", Issue: issue, Workflow: opts.Workflow}.TerminalName()
+	}
 	return RunResult(opts, w.ctrl)
 }
 
@@ -467,6 +480,13 @@ const (
 	rcRefineTerminal    = "42-refine"
 )
 
+// The names a tracked Herdr launch gives acme/widgets #42's terminal: repo-scoped,
+// so the same issue number in two repositories never collides in Core (#1800).
+var (
+	rcHerdrRefineTerminal    = refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "refine"}.TerminalName()
+	rcHerdrImplementTerminal = refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "implement"}.TerminalName()
+)
+
 // asImplementRun makes the Remote Control launch an implement of ticket 42.
 func asImplementRun(o *Opts) { o.Workflow = "implement" }
 
@@ -627,8 +647,8 @@ func TestRemoteRefineAndImplementRunsOfOneTicketDoNotBlockEachOther(t *testing.T
 	}
 }
 
-// P11 on Herdr: the terminal is named 42-implement (--name and --label) and the
-// result carries the implement identity and the address.
+// P11 on Herdr: the terminal is named <n>-implement-<repo digest> (--name and
+// --label) and the result carries the implement identity and the address.
 func TestRemoteHerdrImplementLaunchNamesTheImplementTerminal(t *testing.T) {
 	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
 
@@ -639,18 +659,18 @@ func TestRemoteHerdrImplementLaunchNamesTheImplementTerminal(t *testing.T) {
 	}
 	requireState(t, res, StateLaunched)
 	if res.Runner != RunnerImplement || res.Workflow != "implement" || res.SessionName != rcImplementName ||
-		res.Terminal.Backend != "herdr" || res.Terminal.Address != "t1a2" || res.Terminal.Name != rcImplementTerminal {
-		t.Errorf("result = %+v, want the implement run at address t1a2 named %s", res, rcImplementTerminal)
+		res.Terminal.Backend != "herdr" || res.Terminal.Address != "t1a2" || res.Terminal.Name != rcHerdrImplementTerminal {
+		t.Errorf("result = %+v, want the implement run at address t1a2 named %s", res, rcHerdrImplementTerminal)
 	}
 	calls := h.calls()
 	if len(calls) != 1 {
 		t.Fatalf("herdr-core calls = %v, want one run", calls)
 	}
-	if i := slices.Index(calls[0], "--name"); i < 0 || calls[0][i+1] != rcImplementTerminal {
-		t.Errorf("argv = %v, want --name %s", calls[0], rcImplementTerminal)
+	if i := slices.Index(calls[0], "--name"); i < 0 || calls[0][i+1] != rcHerdrImplementTerminal {
+		t.Errorf("argv = %v, want --name %s", calls[0], rcHerdrImplementTerminal)
 	}
-	if !slices.Contains(calls[0], "cenci="+rcImplementTerminal) {
-		t.Errorf("argv = %v, want --label cenci=%s", calls[0], rcImplementTerminal)
+	if !slices.Contains(calls[0], "cenci="+rcHerdrImplementTerminal) {
+		t.Errorf("argv = %v, want --label cenci=%s", calls[0], rcHerdrImplementTerminal)
 	}
 	if !slices.Contains(calls[0], "--remote-control="+rcImplementName) {
 		t.Errorf("argv = %v, want the agent argv to carry the implement session name", calls[0])
@@ -681,6 +701,23 @@ func TestRemoteLedgerEntryForTheSameIssueIsActiveForAWorker(t *testing.T) {
 			}
 		})
 	}
+	// An ordinary Herdr Core launch goes through the same admit() (#1800).
+	t.Run("ordinary herdr", func(t *testing.T) {
+		h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+		h.ordinary = true
+		h.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: "acme/widgets", Ticket: 42}}}
+
+		res := h.mustRun()
+
+		requireState(t, res, StateActive)
+		if res.Runner != RunnerWorker {
+			t.Errorf("runner = %q, want worker", res.Runner)
+		}
+		if calls := h.calls(); len(calls) != 0 {
+			t.Errorf("herdr-core calls = %v, want none: a worker already owns the issue", calls)
+		}
+		h.requireNoRecordFile()
+	})
 }
 
 func TestRemoteLedgerEntriesForOtherWorkLaunch(t *testing.T) {
@@ -889,7 +926,7 @@ func TestRemoteInvalidPlacementIsAPlainPreSpawnFailureAndReservesNothing(t *test
 			w := newRCWorld(t)
 
 			_, err := w.run(func(o *Opts) {
-				o.Refine.Placement = func(string) (string, string, error) { return tc.container, tc.runtime, nil }
+				o.Refine.Placement = func(string, string) (string, string, error) { return tc.container, tc.runtime, nil }
 			})
 
 			if err == nil || errors.Is(err, ErrWindowSpawned) {
@@ -945,7 +982,7 @@ func TestRemotePlacementFailureReservesNothing(t *testing.T) {
 	w := newRCWorld(t)
 
 	_, err := w.run(func(o *Opts) {
-		o.Refine.Placement = func(string) (string, string, error) { return "", "", errors.New("podman: not found") }
+		o.Refine.Placement = func(string, string) (string, string, error) { return "", "", errors.New("podman: not found") }
 	})
 
 	if err == nil || errors.Is(err, ErrWindowSpawned) {
@@ -1117,6 +1154,11 @@ func TestRemoteStateNamesAreTheDocumentedFour(t *testing.T) {
 type herdrWorld struct {
 	*rcWorld
 	log string
+	// bin holds the fake executables on PATH.
+	bin string
+	// ordinary makes every run a plain `cenci run` launch, with no Remote Control
+	// request, instead of the default Remote Control one.
+	ordinary bool
 }
 
 func newHerdrWorld(t *testing.T, receipt string, exitCode int) *herdrWorld {
@@ -1133,13 +1175,13 @@ func newHerdrWorldScript(t *testing.T, tail string) *herdrWorld {
 	log := filepath.Join(t.TempDir(), "herdr-calls.log")
 	script := fmt.Sprintf("#!/bin/sh\nfor a in \"$@\"; do printf '%%s\\n' \"$a\" >> %q; done\nprintf -- '---\\n' >> %q\n%s",
 		log, log, tail)
-	for name, body := range map[string]string{"herdr-core": script, "cenci": "#!/bin/sh\nexit 0\n"} {
+	for name, body := range map[string]string{"herdr-core": script, "cenci": "#!/bin/sh\nexit 0\n", "claude": "#!/bin/sh\nexit 0\n"} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(body), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return &herdrWorld{rcWorld: w, log: log}
+	return &herdrWorld{rcWorld: w, log: log, bin: bin}
 }
 
 // calls returns the argv of each herdr-core invocation, in order.
@@ -1164,6 +1206,7 @@ func (h *herdrWorld) calls() [][]string {
 func (h *herdrWorld) run(set func(*Opts)) (RemoteResult, error) {
 	return h.rcWorld.run(func(o *Opts) {
 		o.Backend, o.Session, o.TmuxSocket = "herdr", "", ""
+		o.RemoteControl = !h.ordinary
 		if set != nil {
 			set(o)
 		}
@@ -1193,11 +1236,11 @@ func TestRemoteHerdrLaunchNamesTheTerminalPassesTheLaunchIDAndConfirmsTheAddress
 		t.Fatalf("herdr-core calls = %v, want one run", calls)
 	}
 	argv := calls[0]
-	if i := slices.Index(argv, "--name"); i < 0 || argv[i+1] != "42-refine" {
-		t.Errorf("argv = %v, want --name 42-refine so a dead reserver's terminal can be found", argv)
+	if i := slices.Index(argv, "--name"); i < 0 || argv[i+1] != rcHerdrRefineTerminal {
+		t.Errorf("argv = %v, want --name %s so a dead reserver's terminal can be found", argv, rcHerdrRefineTerminal)
 	}
-	if !slices.Contains(argv, "cenci=42-refine") {
-		t.Errorf("argv = %v, want the unchanged --label cenci=42-refine", argv)
+	if !slices.Contains(argv, "cenci="+rcHerdrRefineTerminal) {
+		t.Errorf("argv = %v, want --label cenci=%s, the same repo-scoped name", argv, rcHerdrRefineTerminal)
 	}
 	if i := slices.Index(argv, "cenci-run"); i < 0 || argv[i+3] != rcLaunchID1 {
 		t.Errorf("argv = %v, want the launch ID as the third positional after cenci-run", argv)
@@ -1267,7 +1310,11 @@ func newHerdrRefusingWorld(t *testing.T, getTail string) *herdrWorld {
 const (
 	herdrRefusalStderr = "herdr-core: refused the launch"
 	herdrGetPresent    = `printf '{"address":"t9"}\n'; exit 0`
-	herdrNamedRefusal  = `the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux`
+)
+
+var (
+	herdrNamedRefusal = fmt.Sprintf(`the Herdr terminal name %q is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux`, rcHerdrRefineTerminal)
+	herdrLaunchFailed = fmt.Sprintf(`launching Herdr terminal %q:`, rcHerdrRefineTerminal)
 )
 
 // #1669: when herdr-core refuses the launch and a live terminal holds the name,
@@ -1312,7 +1359,7 @@ func TestRemoteHerdrRefusalWithoutAProvenLiveTerminalKeepsTheLaunchError(t *test
 
 			_, err := h.run(nil)
 
-			if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
+			if err == nil || !strings.HasPrefix(err.Error(), herdrLaunchFailed) {
 				t.Fatalf("RunResult err = %v, want the launch error", err)
 			}
 			if strings.Contains(err.Error(), "already used") {
@@ -1339,7 +1386,7 @@ func TestRemoteHerdrCoreStderrPastTheHoldCapIsStreamed(t *testing.T) {
 
 	_, err := h.run(nil)
 
-	if err == nil || !strings.HasPrefix(err.Error(), `launching Herdr terminal "42-refine":`) {
+	if err == nil || !strings.HasPrefix(err.Error(), herdrLaunchFailed) {
 		t.Fatalf("RunResult err = %v, want the launch error", err)
 	}
 	if got := h.warn.Len(); got != written {
@@ -1367,13 +1414,6 @@ func TestRemoteHerdrPlainLaunchNeverProbesAndStreamsCoreStderr(t *testing.T) {
 			t.Errorf("herdr-core call %v: a plain launch must not probe", c)
 		}
 	}
-}
-
-func TestRemoteHerdrLauncherKilledBySignalKeepsTheReservation(t *testing.T) {
-	// herdr-core is killed after it was asked to create the terminal: it may have.
-	h := newHerdrWorldScript(t, "kill -9 $$\n")
-
-	requireHerdrUnknownStatusKeepsTheRecord(t, h)
 }
 
 func TestRemoteHerdrLauncherThatCannotStartReleasesTheReservation(t *testing.T) {
@@ -1405,9 +1445,9 @@ func TestRemoteHerdrLauncherThatCannotStartReleasesTheReservation(t *testing.T) 
 
 // requireHerdrUnknownStatusKeepsTheRecord is the shared assertion for a launch
 // whose herdr-core outcome is unknowable: a terminal may exist, so the call fails
-// without releasing, prints no address, and the next call neither launches nor
-// reports the run as released.
-func requireHerdrUnknownStatusKeepsTheRecord(t *testing.T, h *herdrWorld) {
+// with wantErr without releasing, prints no address, and the next call neither
+// launches nor reports the run as released.
+func requireHerdrUnknownStatusKeepsTheRecord(t *testing.T, h *herdrWorld, wantErr string) {
 	t.Helper()
 
 	res, err := h.run(nil)
@@ -1415,8 +1455,8 @@ func requireHerdrUnknownStatusKeepsTheRecord(t *testing.T, h *herdrWorld) {
 	if err == nil || errors.Is(err, ErrWindowSpawned) {
 		t.Fatalf("RunResult err = %v, want the unknown-launch-status failure", err)
 	}
-	if !strings.Contains(err.Error(), "unknown Herdr Core launch status") {
-		t.Errorf("RunResult err = %v, want the unknown-launch-status message", err)
+	if !strings.Contains(err.Error(), wantErr) {
+		t.Errorf("RunResult err = %v, want %q", err, wantErr)
 	}
 	if res.State == StateLaunched {
 		t.Errorf("state = %v, want no launched result for an unconfirmed launch", res.State)
@@ -1440,73 +1480,84 @@ func requireHerdrUnknownStatusKeepsTheRecord(t *testing.T, h *herdrWorld) {
 	}
 }
 
-func TestRemoteHerdrConfirmFailureAfterTheTerminalExistsWrapsErrWindowSpawnedAndKeepsTheRecord(t *testing.T) {
-	// herdr-core succeeds and prints a valid receipt, but leaves the reserved
-	// record group- and other-writable, which the store refuses to read: Confirm
-	// fails after the terminal exists.
-	h := newHerdrWorldScript(t, "chmod 666 \"$RC_STORE_DIR\"/*.json\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n")
-	t.Setenv("RC_STORE_DIR", h.storeDir)
+// Every Core launch keeps its record when Confirm fails after the terminal exists
+// (#1800), Remote Control or not.
+func TestRemoteHerdrOrdinaryConfirmFailureKeepsTheRecord(t *testing.T) {
+	for _, ordinary := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ordinary=%v", ordinary), func(t *testing.T) {
+			// herdr-core succeeds and prints a valid receipt, but leaves the reserved
+			// record group- and other-writable, which the store refuses to read: Confirm
+			// fails after the terminal exists.
+			h := newHerdrWorldScript(t, "chmod 666 \"$RC_STORE_DIR\"/*.json\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n")
+			h.ordinary = ordinary
+			t.Setenv("RC_STORE_DIR", h.storeDir)
 
-	_, err := h.run(nil)
+			_, err := h.run(nil)
 
-	if !errors.Is(err, ErrWindowSpawned) {
-		t.Fatalf("RunResult err = %v, want ErrWindowSpawned: the terminal exists", err)
-	}
-	if h.out.Len() != 0 {
-		t.Errorf("stdout = %q, want no address: it is printed only after Confirm succeeds", h.out.String())
-	}
-	entries, readErr := os.ReadDir(h.storeDir)
-	if readErr != nil || !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.HasSuffix(e.Name(), ".json") }) {
-		t.Fatalf("store directory entries = %v (err %v), want the kept record", entries, readErr)
-	}
-	again := h.mustRun()
-	if again.State != StateStarting && again.State != StateUnknown {
-		t.Errorf("next call state = %v, want starting or unknown, never a second launch", again.State)
-	}
-	if got := len(h.calls()); got != 1 {
-		t.Errorf("herdr-core calls = %d, want 1: a terminal exists, so nothing launches again", got)
-	}
-	if h.out.Len() != 0 {
-		t.Errorf("stdout = %q, want still no address", h.out.String())
+			if !errors.Is(err, ErrWindowSpawned) {
+				t.Fatalf("RunResult err = %v, want ErrWindowSpawned: the terminal exists", err)
+			}
+			if h.out.Len() != 0 {
+				t.Errorf("stdout = %q, want no address: it is printed only after Confirm succeeds", h.out.String())
+			}
+			entries, readErr := os.ReadDir(h.storeDir)
+			if readErr != nil || !slices.ContainsFunc(entries, func(e os.DirEntry) bool { return strings.HasSuffix(e.Name(), ".json") }) {
+				t.Fatalf("store directory entries = %v (err %v), want the kept record", entries, readErr)
+			}
+			again := h.mustRun()
+			if again.State != StateStarting && again.State != StateUnknown {
+				t.Errorf("next call state = %v, want starting or unknown, never a second launch", again.State)
+			}
+			if got := len(h.calls()); got != 1 {
+				t.Errorf("herdr-core calls = %d, want 1: a terminal exists, so nothing launches again", got)
+			}
+			if h.out.Len() != 0 {
+				t.Errorf("stdout = %q, want still no address", h.out.String())
+			}
+		})
 	}
 }
 
-func TestRemoteHerdrTimeoutKeepsTheReservation(t *testing.T) {
-	old := herdrLaunchTimeout
-	herdrLaunchTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { herdrLaunchTimeout = old })
-	h := newHerdrWorldScript(t, "exec sleep 30\n")
+// A launch whose herdr-core outcome is unknowable keeps its reservation: a timeout,
+// a WaitDelay kill, a signal-killed launcher and an unreadable receipt, for a Remote
+// Control launch and an ordinary one alike (#1800).
+func TestRemoteHerdrOrdinaryLaunchUnknownStatusKeepsTheReservation(t *testing.T) {
+	const unknownStatus, invalidReceipt = "unknown Herdr Core launch status", "invalid Herdr Core launch receipt"
+	for _, tc := range []struct {
+		name, script, wantErr string
+		timeout, waitDelay    bool
+	}{
+		{"timeout", "exec sleep 30\n", unknownStatus, true, false},
+		// A valid receipt and a clean exit, but a background child keeps stdout open
+		// past the WaitDelay: the receipt cannot be trusted as complete.
+		{"wait delay", "sleep 3 &\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n", unknownStatus, false, true},
+		// herdr-core is killed after it was asked to create the terminal: it may have.
+		{"launcher killed by a signal", "kill -9 $$\n", unknownStatus, false, false},
+		{"invalid receipt", "printf '%s' '{\"address\":\"not valid\"}'\nexit 0\n", invalidReceipt, false, false},
+	} {
+		for _, ordinary := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/ordinary=%v", tc.name, ordinary), func(t *testing.T) {
+				if tc.timeout {
+					setVar(t, &herdrLaunchTimeout, 200*time.Millisecond)
+				}
+				if tc.waitDelay {
+					setVar(t, &herdrLaunchWaitDelay, 200*time.Millisecond)
+				}
+				h := newHerdrWorldScript(t, tc.script)
+				h.ordinary = ordinary
 
-	requireHerdrUnknownStatusKeepsTheRecord(t, h)
+				requireHerdrUnknownStatusKeepsTheRecord(t, h, tc.wantErr)
+			})
+		}
+	}
 }
 
-func TestRemoteHerdrWaitDelayKeepsTheReservation(t *testing.T) {
-	old := herdrLaunchWaitDelay
-	herdrLaunchWaitDelay = 200 * time.Millisecond
-	t.Cleanup(func() { herdrLaunchWaitDelay = old })
-	// A valid receipt and a clean exit, but a background child keeps stdout open
-	// past the WaitDelay: the receipt cannot be trusted as complete.
-	h := newHerdrWorldScript(t, "sleep 3 &\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n")
-
-	requireHerdrUnknownStatusKeepsTheRecord(t, h)
-}
-
-func TestRemoteHerdrInvalidReceiptKeepsTheReservation(t *testing.T) {
-	h := newHerdrWorld(t, `{"address":"not valid"}`, 0)
-
-	_, err := h.run(nil)
-
-	if err == nil {
-		t.Fatal("RunResult err = nil, want an invalid-receipt failure")
-	}
-	res := h.mustRun()
-	requireState(t, res, StateStarting)
-	if got := len(h.calls()); got != 1 {
-		t.Errorf("herdr-core calls = %d, want 1: a terminal may exist, so the record is kept", got)
-	}
-	if h.out.Len() != 0 {
-		t.Errorf("stdout = %q, want no address for a launch that was never confirmed", h.out.String())
-	}
+// setVar overrides *p for the test and restores it afterwards.
+func setVar[T any](t *testing.T, p *T, v T) {
+	t.Helper()
+	old := *p
+	*p = v
+	t.Cleanup(func() { *p = old })
 }
 
 // --- the host-private generation (#1678) ------------------------------------------
@@ -1720,7 +1771,11 @@ func requireStaleConfirmIsUnknown(t *testing.T, w *rcWorld, g *genStore, res Rem
 	if w.out.Len() != 0 {
 		t.Errorf("stdout = %q, want no printed address", w.out.String())
 	}
-	if want := (RemoteTerminal{Backend: backend, Name: rcRefineTerminal}); res.Terminal != want {
+	terminal := rcRefineTerminal
+	if backend == "herdr" {
+		terminal = rcHerdrRefineTerminal
+	}
+	if want := (RemoteTerminal{Backend: backend, Name: terminal}); res.Terminal != want {
 		t.Errorf("terminal = %+v, want %+v: no address, no window or pane id", res.Terminal, want)
 	}
 	if res.LaunchID != "" {
@@ -1729,7 +1784,7 @@ func requireStaleConfirmIsUnknown(t *testing.T, w *rcWorld, g *genStore, res Rem
 	if res.Reason != rcStaleReason {
 		t.Errorf("reason = %q, want %q", res.Reason, rcStaleReason)
 	}
-	wantRecovery := fmt.Sprintf(rcStaleRecoveryFormat, rcRefineTerminal)
+	wantRecovery := fmt.Sprintf(rcStaleRecoveryFormat, terminal)
 	if res.Recovery == nil || *res.Recovery != wantRecovery {
 		t.Errorf("recovery = %v, want %q", res.Recovery, wantRecovery)
 	}
@@ -1836,5 +1891,283 @@ func TestRemoteStaleConfirmOnHerdrIsUnknownWithNoAddressButKeepsTheNote(t *testi
 	}
 	if got := len(h.calls()); got != 1 {
 		t.Errorf("herdr-core calls = %d, want the one launch", got)
+	}
+}
+
+// --- every trackable Core launch reserves its run (#1800) ------------------------
+
+// rcSaved is what a record file holds of the run's name and placement.
+type rcSaved struct{ Name, Backend, Status, Address, Container, Runtime string }
+
+// savedRecords decodes the store's record files as written. Unlike Lookup it never
+// classifies, so it cannot delete a record whose terminal the world reports gone.
+func (w *rcWorld) savedRecords() []rcSaved {
+	w.t.Helper()
+	entries, err := os.ReadDir(w.storeDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var saved []rcSaved
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(w.storeDir, e.Name()))
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		var rec rcSaved
+		if err := json.Unmarshal(data, &rec); err != nil {
+			w.t.Fatal(err)
+		}
+		saved = append(saved, rec)
+	}
+	return saved
+}
+
+// An ordinary launch (no Remote Control request) reserves, spawns and confirms with
+// the generation Reserve returned, and its repeat finds the run instead of
+// launching a second terminal.
+func TestRemoteOrdinaryCoreLaunchReservesAndConfirmsWithItsGeneration(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	h.ordinary = true
+	g := &genStore{Store: h.store, t: t, storeDir: h.storeDir}
+	useStore := func(o *Opts) { o.Refine.Store = g }
+
+	res, err := h.run(useStore)
+
+	if err != nil {
+		t.Fatalf("RunResult: %v", err)
+	}
+	requireState(t, res, StateLaunched)
+	requireConfirmedWithTheReservedGeneration(t, g)
+	requireGenerationStaysOnTheHost(t, g.reserved, map[string]string{
+		"the result": resultJSON(t, res), "the herdr-core argv": h.herdrArgv(), "stdout": h.out.String(), "stderr": h.warn.String(),
+	})
+	if res.SessionName != "" || res.RequestedBy != "" || h.warn.Len() != 0 {
+		t.Errorf("result = %+v, stderr = %q, want no Remote Control session, requester or note", res, h.warn.String())
+	}
+	if res.Terminal.Address != "t1a2" || res.Terminal.Name != rcHerdrRefineTerminal {
+		t.Errorf("terminal = %+v, want address t1a2 named %s", res.Terminal, rcHerdrRefineTerminal)
+	}
+	argv := h.calls()[0]
+	if i := slices.Index(argv, "--name"); i < 0 || argv[i+1] != rcHerdrRefineTerminal || !slices.Contains(argv, "cenci="+rcHerdrRefineTerminal) {
+		t.Errorf("argv = %v, want --name and the cenci label both %s", argv, rcHerdrRefineTerminal)
+	}
+	if i := slices.Index(argv, "cenci-run"); i < 0 || argv[i+3] != rcLaunchID1 {
+		t.Errorf("argv = %v, want the reserved launch ID as the third positional after cenci-run", argv)
+	}
+	if got := h.out.String(); got != "t1a2\n" {
+		t.Errorf("stdout = %q, want the address printed once, after the confirm", got)
+	}
+
+	h.live = true
+	again, err := h.run(useStore)
+
+	if err != nil {
+		t.Fatalf("second RunResult: %v", err)
+	}
+	if again.State != StateActive && again.State != StateStarting {
+		t.Fatalf("second state = %v (%s), want active or starting", again.State, again.Reason)
+	}
+	if again.LaunchID != res.LaunchID || again.Reopen == nil || !strings.Contains(*again.Reopen, "herdr-core attach t1a2") || strings.Contains(*again.Reopen, "Claude app") {
+		t.Errorf("second result = %+v, reopen = %v, want the first run's launch ID and an attach line with no Claude app clause", again, again.Reopen)
+	}
+	if n := h.runCalls(); n != 1 {
+		t.Errorf("herdr-core run calls = %d, want exactly one: the repeat launches nothing", n)
+	}
+}
+
+// The classes of launch that are tracked, each under the repo-scoped name and with
+// the placement of the agent it runs: a host launch has no container (schema 3 allows
+// an empty one), a sandbox launch has its own agent's container.
+func TestRemoteHerdrTrackedIdentityClasses(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		set                 func(*Opts)
+		workflow            string
+		container, runtime  string
+		wantPlacementAgents []string
+	}{
+		{"TestRemoteHerdrHostLaunchIsTrackedWithoutAContainer", func(o *Opts) { o.SandboxSet, o.Sandbox = true, false }, "refine", "", "", nil},
+		{"TestRemoteHerdrClaudeSandboxLaunchTracksItsContainer", nil, "refine", rcContainer, "docker", []string{"claude"}},
+		{"TestRemoteHerdrCodexSandboxLaunchTracksItsOwnContainer", func(o *Opts) { o.Agent = "codex" }, "refine", "codex-cenci-widgets-1a2b3c4d", "docker", []string{"codex"}},
+		{"pull request workflow", nil, "ci-repair", rcContainer, "docker", []string{"claude"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			wantName := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: tc.workflow}.TerminalName()
+
+			res, err := h.run(func(o *Opts) {
+				o.Workflow = tc.workflow
+				if tc.set != nil {
+					tc.set(o)
+				}
+			})
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			requireState(t, res, StateLaunched)
+			if res.Terminal.Name != wantName || res.Terminal.Address != "t1a2" {
+				t.Errorf("terminal = %+v, want address t1a2 named %s", res.Terminal, wantName)
+			}
+			calls := h.calls()
+			if len(calls) != 1 {
+				t.Fatalf("herdr-core calls = %v, want one run", calls)
+			}
+			if i := slices.Index(calls[0], "--name"); i < 0 || calls[0][i+1] != wantName || !slices.Contains(calls[0], "cenci="+wantName) {
+				t.Errorf("argv = %v, want --name and the cenci label both %s", calls[0], wantName)
+			}
+			if !slices.Equal(h.placementAgents, tc.wantPlacementAgents) {
+				t.Errorf("placement resolved for agents %v, want %v", h.placementAgents, tc.wantPlacementAgents)
+			}
+			want := rcSaved{Name: wantName, Backend: "herdr", Status: "confirmed", Address: "t1a2", Container: tc.container, Runtime: tc.runtime}
+			if got := h.savedRecords(); !slices.Equal(got, []rcSaved{want}) {
+				t.Errorf("records = %+v, want exactly %+v", got, want)
+			}
+		})
+	}
+}
+
+// A launch that cannot be keyed to a run keeps today's plain launch: it still
+// happens, with no --name, no placement, no ledger read and no record.
+func TestRemoteHerdrUntrackedLaunchWritesNoRecord(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(t *testing.T, o *Opts)
+	}{
+		{"free text", func(_ *testing.T, o *Opts) { o.Ticket = "tidy the readme" }},
+		{"address-review workflow", func(_ *testing.T, o *Opts) { o.Workflow = "address-review" }},
+		{"review workflow", func(_ *testing.T, o *Opts) { o.Workflow, o.Agent = "review", "codex" }},
+		{"configure workflow", func(_ *testing.T, o *Opts) { o.Workflow, o.Agent = "configure", "codex" }},
+		{"no origin remote", func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") }},
+		{"origin not on GitHub", func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "https://example.com/acme/widgets.git") }},
+		{"not a git repository", func(t *testing.T, o *Opts) { o.Dir = t.TempDir() }},
+		{"custom sandbox command", func(t *testing.T, o *Opts) {
+			o.ConfigPath = writeConfigFile(t, `{"agents":{"claude":{"sandboxCommand":"cenci open --extra"}}}`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+
+			res, err := h.run(func(o *Opts) { tc.set(t, o) })
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			if resultJSON(t, res) != resultJSON(t, RemoteResult{}) {
+				t.Errorf("result = %+v, want the zero result: nothing was tracked", res)
+			}
+			calls := h.calls()
+			if len(calls) != 1 || slices.Contains(calls[0], "--name") {
+				t.Errorf("herdr-core calls = %v, want one run without --name", calls)
+			}
+			if got := h.out.String(); got != "t1a2\n" {
+				t.Errorf("stdout = %q, want the launched terminal's address", got)
+			}
+			h.requireNoRecordFile()
+			if h.placementCalls != 0 || h.ledger.peeks != 0 || len(h.issued) != 0 {
+				t.Errorf("placement calls = %d, ledger peeks = %d, launch IDs = %d, want none: nothing is reserved", h.placementCalls, h.ledger.peeks, len(h.issued))
+			}
+		})
+	}
+}
+
+// git that cannot answer proves nothing about the origin, so a launch that would
+// be tracked by repository refuses, in a dry run too, before it reserves or spawns.
+func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
+	// onlyGit makes PATH hold nothing but h.bin, with a git shim running script when
+	// script is not empty (no script: no git at all).
+	onlyGit := func(script string) func(t *testing.T, h *herdrWorld) {
+		return func(t *testing.T, h *herdrWorld) {
+			if script != "" {
+				if err := os.WriteFile(filepath.Join(h.bin, "git"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			t.Setenv("PATH", h.bin)
+		}
+	}
+	for _, tc := range []struct {
+		name        string
+		breakOrigin func(t *testing.T, h *herdrWorld)
+	}{
+		{"git cannot start", onlyGit("#!/nonexistent/interpreter\n")},
+		{"git not installed", onlyGit("")},
+		{"git killed by a signal", onlyGit("#!/bin/sh\nkill -9 $$\n")},
+		{"dubious ownership", onlyGit("#!/bin/sh\necho 'fatal: detected dubious ownership' >&2\nexit 128\n")},
+		{"GIT_DIR set", func(t *testing.T, h *herdrWorld) { t.Setenv("GIT_DIR", filepath.Join(h.dir, ".git")) }},
+		{"origin with more than one URL", func(t *testing.T, h *herdrWorld) {
+			rcGit(t, h.dir, "remote", "set-url", "--add", "origin", "https://github.com/team/other.git")
+		}},
+	} {
+		for _, dryRun := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dryRun=%v", tc.name, dryRun), func(t *testing.T) {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				h.ordinary = true
+				tc.breakOrigin(t, h)
+
+				_, err := h.run(func(o *Opts) { o.DryRun = dryRun })
+
+				if !errors.Is(err, errTrackingOrigin) || errors.Is(err, ErrWindowSpawned) || strings.Contains(err.Error(), h.dir) {
+					t.Fatalf("RunResult err = %v, want the fixed, path-free pre-spawn failure %q", err, errTrackingOrigin)
+				}
+				if calls := h.calls(); len(calls) != 0 || h.out.Len() != 0 {
+					t.Errorf("herdr-core calls = %v, stdout = %q, want nothing launched or printed", calls, h.out.String())
+				}
+				h.requireNoRecordFile()
+				if h.placementCalls != 0 || h.ledger.peeks != 0 || len(h.issued) != 0 {
+					t.Errorf("placement calls = %d, ledger peeks = %d, launch IDs = %d, want none", h.placementCalls, h.ledger.peeks, len(h.issued))
+				}
+			})
+		}
+	}
+}
+
+// Core can hand a gone terminal's address to another terminal. A recorded address
+// is evidence only while it still names the run's own terminal: when it names
+// another one and the run's process is gone, the run is over and relaunches; while
+// the process is alive the state is unknown and nothing launches or attaches.
+func TestRemoteHerdrReusedAddressNeverAttachesToAnotherTerminal(t *testing.T) {
+	for _, ordinary := range []bool{false, true} {
+		for _, tc := range []struct {
+			name         string
+			processAlive bool
+			want         RemoteState
+			wantRuns     int
+		}{
+			{"process gone relaunches", false, StateLaunched, 2},
+			{"process alive is unknown", true, StateUnknown, 1},
+		} {
+			t.Run(fmt.Sprintf("%s/ordinary=%v", tc.name, ordinary), func(t *testing.T) {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				h.ordinary = ordinary
+				h.mustRun()
+				h.reusedBy, h.live = "9-refine-0badc0de", tc.processAlive
+				h.out.Reset()
+
+				res, err := h.run(nil)
+
+				if err != nil {
+					t.Fatalf("second RunResult: %v", err)
+				}
+				requireState(t, res, tc.want)
+				if got := h.runCalls(); got != tc.wantRuns {
+					t.Errorf("herdr-core run calls = %d, want %d", got, tc.wantRuns)
+				}
+				if tc.processAlive && (res.Reopen != nil || h.out.Len() != 0) {
+					t.Errorf("reopen = %v, stdout = %q, want no attach line and no address for an unproven run", res.Reopen, h.out.String())
+				}
+				if !tc.processAlive && res.Previous != PreviousFinished {
+					t.Errorf("previous = %q, want %q: the first run was proven gone", res.Previous, PreviousFinished)
+				}
+			})
+		}
 	}
 }

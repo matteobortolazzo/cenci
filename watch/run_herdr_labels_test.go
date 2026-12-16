@@ -59,24 +59,16 @@ func TestRunHerdrBoardLabelsFollowLaunchDirAndAgent(t *testing.T) {
 	}
 }
 
-func TestRunHerdrMissingOrAmbiguousOriginLaunchesWithoutRepoLabel(t *testing.T) {
+func TestRunHerdrConfirmedNoGitHubOriginLaunchesWithoutRepoLabel(t *testing.T) {
 	for _, tc := range []struct{ name, origin string }{
 		{"missing", ""},
 		{"malformed", "https://user:secret@github.com/incomplete"},
 		{"another host", "https://github.com:secret@example.net/acme/widgets.git"},
 		{"extra path", "git@github.com:group/acme/widgets.git"},
-		{"multiple", remoteControlOrigin},
-		{"failed Git", remoteControlOrigin},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRefineWorld(t, "herdr")
 			repo := remoteControlRepo(t, "target", tc.origin)
-			switch tc.name {
-			case "multiple":
-				runGit(t, repo, "remote", "set-url", "--add", "origin", "git@github.com:team/other.git")
-			case "failed Git":
-				w.install("git", "#!/bin/sh\necho secret >&2\nexit 1\n", "")
-			}
 			res, argv := w.plainLaunch(w.env, repo)
 			if res.code != 0 || res.stdout != "t1\n" || res.stderr != "" {
 				t.Fatalf("run = %+v, want a successful launch with only its address", res)

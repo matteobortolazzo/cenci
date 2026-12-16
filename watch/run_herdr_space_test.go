@@ -44,6 +44,13 @@ func (w *refineWorld) plainArgs(repo string, extra ...string) []string {
 	return append([]string{"run", "refine", "42", "--backend", "herdr", "--dir", repo}, extra...)
 }
 
+// untrackedArgs is `cenci run address-review` on Herdr: a workflow that is never
+// tracked (#1800), so repeating the launch launches again and the argv stays
+// comparable (a numbered refine reserves its run and the repeat reuses it).
+func (w *refineWorld) untrackedArgs(repo string) []string {
+	return []string{"run", "address-review", "42", "--backend", "herdr", "--dir", repo}
+}
+
 // runCalls are the `herdr-core run` argv the fake received, in order.
 func (w *refineWorld) runCalls() [][]string {
 	w.t.Helper()
@@ -57,11 +64,22 @@ func (w *refineWorld) runCalls() [][]string {
 }
 
 // plainLaunch makes one plain launch from the terminal env and returns its result
-// and the `run` argv it issued.
+// and the `run` argv it issued. untrackedLaunch is the same for a launch that is
+// never tracked, which a test can repeat.
 func (w *refineWorld) plainLaunch(env []string, repo string) (cenciRun, []string) {
 	w.t.Helper()
+	return w.launchOnce(env, w.plainArgs(repo))
+}
+
+func (w *refineWorld) untrackedLaunch(env []string, repo string) (cenciRun, []string) {
+	w.t.Helper()
+	return w.launchOnce(env, w.untrackedArgs(repo))
+}
+
+func (w *refineWorld) launchOnce(env, args []string) (cenciRun, []string) {
+	w.t.Helper()
 	before := len(w.runCalls())
-	res := execCenci(w.t, env, w.plainArgs(repo)...)
+	res := execCenci(w.t, env, args...)
 	runs := w.runCalls()
 	if len(runs) != before+1 {
 		w.t.Fatalf("herdr-core run calls = %d, want %d; run = exit %d, stderr %q", len(runs), before+1, res.code, res.stderr)
@@ -71,9 +89,9 @@ func (w *refineWorld) plainLaunch(env []string, repo string) (cenciRun, []string
 
 func appWithSpace(t *testing.T, argv []string, label string) []string {
 	t.Helper()
-	i := slices.Index(argv, "cenci=42-refine")
+	i := slices.Index(argv, "cenci=42-address-review")
 	if i < 1 || argv[i-1] != "--label" {
-		t.Fatalf("argv = %q, want a --label cenci=42-refine", argv)
+		t.Fatalf("argv = %q, want a --label cenci=42-address-review", argv)
 	}
 	return slices.Insert(slices.Clone(argv), i+1, "--label", label)
 }
@@ -82,10 +100,10 @@ func TestRunHerdrFromAppTerminalAddsOnlyTheSpaceLabel(t *testing.T) {
 	w := newRefineWorld(t, "herdr")
 	repo := w.repo("widgets", "acme/widgets")
 	outside := w.env
-	_, baseline := w.plainLaunch(outside, repo)
+	_, baseline := w.untrackedLaunch(outside, repo)
 	w.inAppTerminal(appReply(map[string]string{"herdr.space": "s3", "herdr.tab": "tab4"}))
 
-	res, got := w.plainLaunch(w.env, repo)
+	res, got := w.untrackedLaunch(w.env, repo)
 
 	if res.code != 0 || res.stdout != "t2\n" || res.stderr != "" {
 		t.Errorf("run = exit %d, stdout %q, stderr %q; want exit 0, only the address, nothing on stderr", res.code, res.stdout, res.stderr)
@@ -111,8 +129,9 @@ func TestRunHerdrRemoteControlFromAppTerminalCarriesTheSpaceLabelAndReusesTheRun
 	if len(runs) != 1 {
 		t.Fatalf("herdr-core run calls = %q, want one", runs)
 	}
-	wantRun := []string{"--label", "cenci=42-refine", "--label", appSpaceLabel,
-		"--label", widgetsLabel, "--label", "cenci.agent=claude", "--name", "42-refine", "--"}
+	name := w.terminalName(42)
+	wantRun := []string{"--label", "cenci=" + name, "--label", appSpaceLabel,
+		"--label", widgetsLabel, "--label", "cenci.agent=claude", "--name", name, "--"}
 	if at := slices.Index(runs[0], "--label"); at < 0 || len(runs[0]) < at+len(wantRun) || !slices.Equal(runs[0][at:at+len(wantRun)], wantRun) {
 		t.Errorf("argv = %q, want the labels and name %q", runs[0], wantRun)
 	}
@@ -146,13 +165,13 @@ func TestRunHerdrFromAppTerminalWithoutAUsableSpaceKeepsTodaysLaunch(t *testing.
 			w := newRefineWorld(t, "herdr")
 			repo := w.repo("widgets", "acme/widgets")
 			outside := w.env
-			base, baseline := w.plainLaunch(outside, repo)
+			base, baseline := w.untrackedLaunch(outside, repo)
 			w.inAppTerminal(tc.reply)
 			if tc.ctl != "" {
 				w.ctl(tc.ctl)
 			}
 
-			res, got := w.plainLaunch(w.env, repo)
+			res, got := w.untrackedLaunch(w.env, repo)
 
 			if !slices.Equal(got, baseline) {
 				t.Errorf("argv = %q, want today's argv %q", got, baseline)
@@ -176,9 +195,9 @@ func TestRunHerdrFromAppTerminalSpaceIdReachesHerdrCoreAsOneArgvElement(t *testi
 		w := newRefineWorld(t, "herdr")
 		repo := w.repo("widgets", "acme/widgets")
 		outside := w.env
-		_, baseline = w.plainLaunch(outside, repo)
+		_, baseline = w.untrackedLaunch(outside, repo)
 		w.inAppTerminal(appReply(map[string]string{"herdr.space": id}))
-		_, got = w.plainLaunch(w.env, repo)
+		_, got = w.untrackedLaunch(w.env, repo)
 		if _, err := os.Stat(marker); err == nil {
 			t.Fatalf("the id %q was executed by a shell", id)
 		}
@@ -223,7 +242,7 @@ func TestRunHerdrDryRunFromAppTerminalPrintsTheSpaceLabelAndSpawnsNothing(t *tes
 
 			res := execCenci(t, w.env, args...)
 
-			const cenciLabel = "--label cenci=42-refine"
+			cenciLabel := "--label cenci=" + w.terminalName(42)
 			want := strings.Replace(baseline.stdout, cenciLabel, cenciLabel+" --label "+appSpaceLabel, 1)
 			if res.code != 0 || res.stderr != baseline.stderr || res.stdout != want || !strings.Contains(res.stdout, cenciLabel+" --label "+appSpaceLabel+" ") {
 				t.Errorf("dry run = exit %d, stdout %q, stderr %q; want the baseline %q plus --label %s", res.code, res.stdout, res.stderr, baseline.stdout, appSpaceLabel)

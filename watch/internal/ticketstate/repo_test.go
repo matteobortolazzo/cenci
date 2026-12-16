@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
@@ -149,35 +150,104 @@ func TestResolveLaunchSeparatesGitHubOrigins(t *testing.T) {
 	}
 }
 
-func TestResolveLaunchKeepsFirstFetchIdentityWhenMultipleOriginsPreventMatching(t *testing.T) {
-	top := newGitRepo(t, "git@github.com:acme/widgets.git")
-	runRealGit(t, top, "remote", "set-url", "--add", "origin", "git@github.com:team/other.git")
-	calls := installRecordingGit(t)
-	got, github, err := ResolveLaunch(context.Background(), top)
-	if err != nil || github || got.Repo != (Repo{Owner: "acme", Name: "widgets"}) || calls() != 2 {
-		t.Errorf("ResolveLaunch = %+v, %v, %v, %d calls; want acme/widgets, no unambiguous GitHub origin, two git calls", got, github, err, calls())
+// A launch that tracks its run by repository refuses only when git did not
+// answer. A git that answered "no origin", an origin that does not parse, no
+// repository at all are definite answers, never ErrOriginUnreadable; a git that
+// hangs, cannot start or is not installed is not an answer, so it fails closed.
+func TestResolveLaunchSeparatesAnUnreadableOriginFromAnAbsentOne(t *testing.T) {
+	absent := map[string]func(t *testing.T) string{
+		"no origin remote":  func(t *testing.T) string { return newGitRepo(t, "") },
+		"unparsable origin": func(t *testing.T) string { return newGitRepo(t, "https://github.com/onlyone") },
+		"not a repository":  func(t *testing.T) string { isolateGit(t); return t.TempDir() },
+		"another host":      func(t *testing.T) string { return newGitRepo(t, "https://example.com/acme/widgets.git") },
+	}
+	for name, dir := range absent {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := ResolveLaunch(context.Background(), dir(t))
+			if errors.Is(err, ErrOriginUnreadable) {
+				t.Errorf("ResolveLaunch err = %v, want a definite answer, not an unreadable origin", err)
+			}
+		})
+	}
+	// Anything short of a confirmed absence is unreadable: the launch must refuse.
+	// failGitFor makes git exit with a fixed diagnostic for one subcommand.
+	failGitFor := func(sub, script string) func(t *testing.T, top string) {
+		return func(t *testing.T, top string) {
+			realGit, err := exec.LookPath("git")
+			if err != nil {
+				t.Fatal(err)
+			}
+			installShim(t, "git", `[ "$3" = `+sub+` ] && { `+script+`; }
+exec `+exectest.ShellQuote(realGit)+` "$@"`)
+		}
+	}
+	unreadable := map[string]func(t *testing.T, top string){
+		"a git that hangs": func(t *testing.T, _ string) {
+			installShim(t, "git", "exec sleep 30")
+			setVar(t, &gitTimeout, 200*time.Millisecond)
+			setVar(t, &waitDelay, 200*time.Millisecond)
+		},
+		"git not installed": func(t *testing.T, _ string) {
+			t.Setenv("PATH", t.TempDir())
+		},
+		"a git that cannot start": func(t *testing.T, _ string) {
+			bin := t.TempDir()
+			exectest.WriteExecutable(t, filepath.Join(bin, "git"), "#!/nonexistent/interpreter\n")
+			t.Setenv("PATH", bin)
+		},
+		"a git killed by a signal":          func(t *testing.T, _ string) { installShim(t, "git", "kill -9 $$") },
+		"dubious ownership (exit 128)":      failGitFor("rev-parse", "echo 'fatal: detected dubious ownership in repository' >&2; exit 128"),
+		"an unreadable config (exit 128)":   failGitFor("rev-parse", "echo 'fatal: bad config line 1' >&2; exit 128"),
+		"an origin read that exits 128":     failGitFor("remote", "echo 'fatal: bad config line 1' >&2; exit 128"),
+		"an origin read killed by a signal": failGitFor("remote", "kill -9 $$"),
+		"a toplevel that is not absolute":   failGitFor("rev-parse", "echo relative/top; exit 0"),
+		"an empty toplevel":                 failGitFor("rev-parse", "exit 0"),
+		"an origin with more than one URL": func(t *testing.T, top string) {
+			runRealGit(t, top, "remote", "set-url", "--add", "origin", "git@github.com:team/other.git")
+		},
+	}
+	for _, env := range []string{"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"} {
+		unreadable["inherited "+env] = func(t *testing.T, top string) { t.Setenv(env, filepath.Join(top, ".git")) }
+	}
+	for name, breakGit := range unreadable {
+		t.Run(name, func(t *testing.T) {
+			top := newGitRepo(t, "git@github.com:acme/widgets.git")
+			breakGit(t, top)
+
+			got, github, err := ResolveLaunch(context.Background(), top)
+
+			if !errors.Is(err, ErrOriginUnreadable) || github || got != (Identity{}) {
+				t.Errorf("ResolveLaunch = %+v, %v, %v; want ErrOriginUnreadable and no identity: absence is not confirmed", got, github, err)
+			}
+		})
+	}
+	// A directory git is never asked about proves nothing either, and its path stays out of the error.
+	for name, dir := range map[string]string{
+		"a directory holding a newline": filepath.Join(t.TempDir(), "a\nb"),
+		"a missing directory":           filepath.Join(t.TempDir(), "gone"),
+		"a relative directory":          "some/relative/dir",
+		"an empty directory":            "",
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := ResolveLaunch(context.Background(), dir)
+			if !errors.Is(err, ErrOriginUnreadable) || (dir != "" && strings.Contains(err.Error(), dir)) {
+				t.Errorf("ResolveLaunch err = %v, want a path-free ErrOriginUnreadable", err)
+			}
+		})
 	}
 }
 
-func TestResolveLaunchDoesNotAttributeAnInheritedGitDirectory(t *testing.T) {
-	caller := newGitRepo(t, "git@github.com:acme/widgets.git")
-	target := newGitRepo(t, "git@github.com:team/other.git")
-	t.Setenv("GIT_DIR", filepath.Join(caller, ".git"))
-	_, github, _ := ResolveLaunch(context.Background(), target)
-	if github {
-		t.Fatal("an inherited GIT_DIR must not supply a launch label for another checkout")
-	}
-}
-
-func TestResolveLaunchNeverLabelsATrimmedSibling(t *testing.T) {
+// A checkout whose name ends in whitespace cannot be told from its trimmed sibling,
+// so the launch is unreadable rather than labelled with the sibling's repository.
+func TestResolveLaunchRefusesATrimmedSibling(t *testing.T) {
 	isolateGit(t)
 	parent := t.TempDir()
 	for _, name := range []string{"repo", "repo "} {
 		runRealGit(t, parent, "init", "-q", name)
 	}
 	runRealGit(t, filepath.Join(parent, "repo"), "remote", "add", "origin", "git@github.com:acme/widgets.git")
-	if _, github, _ := ResolveLaunch(context.Background(), filepath.Join(parent, "repo ")); github {
-		t.Fatal("the repository without an origin received its sibling's label")
+	if _, github, err := ResolveLaunch(context.Background(), filepath.Join(parent, "repo ")); github || !errors.Is(err, ErrOriginUnreadable) {
+		t.Fatalf("ResolveLaunch = github %v, %v; want ErrOriginUnreadable and no label", github, err)
 	}
 }
 

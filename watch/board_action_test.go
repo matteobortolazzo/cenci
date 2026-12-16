@@ -164,7 +164,8 @@ func (r *boardActionRunner) run() (string, int) {
 	r.t.Helper()
 	cmd := exec.Command("sh", "-c", r.command)
 	cmd.Dir = r.repo
-	cmd.Env = append(slices.Clone(r.w.env), "PATH="+r.w.binDir+":"+r.cenci+":/usr/bin:/bin", "PWD="+r.repo)
+	// The `cenci` link comes first: a Herdr world's own fake `cenci` must not shadow it.
+	cmd.Env = append(slices.Clone(r.w.env), "PATH="+r.cenci+":"+r.w.binDir+":/usr/bin:/bin", "PWD="+r.repo)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return string(out), 0
@@ -176,23 +177,12 @@ func (r *boardActionRunner) run() (string, int) {
 	return string(out), ee.ExitCode()
 }
 
-// requireOneRefineWindow asserts exactly one tmux window was created and
-// returns the command it runs.
-func requireOneRefineWindow(t *testing.T, w *refineWorld) string {
+// requireOneRefineLaunch asserts exactly one Herdr Core terminal was created, named
+// for the repository's refine #42 (a board action runs `cenci run` with no backend
+// flag, so it launches on Core, #1800), and returns the agent command it runs.
+func requireOneRefineLaunch(t *testing.T, w *refineWorld, repo string) string {
 	t.Helper()
-	if n := w.launches(); n != 1 {
-		t.Fatalf("launches = %d, want 1", n)
-	}
-	calls := w.newWindowCalls()
-	if len(calls) != 1 {
-		t.Fatalf("new-window calls = %q, want exactly one", calls)
-	}
-	call := calls[0]
-	i := slices.Index(call, "-n")
-	if i < 0 || i+1 >= len(call) || call[i+1] != "42-refine" {
-		t.Errorf("new-window call = %q, want a window named 42-refine", call)
-	}
-	return call[len(call)-1]
+	return strings.Join(requireOneHerdrRunCall(t, w, repo, w.terminalName(42), ""), " ")
 }
 
 func requireOutputContains(t *testing.T, out string, wants ...string) {
@@ -221,16 +211,17 @@ func TestBoardActionRefineFollowsTheRemoteControlKey(t *testing.T) {
 			}
 
 			t.Run("key on requests Remote Control", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 				boardActionConfig(t, w, hostKeyOn)
 
-				out, code := newBoardActionRunner(t, w, command, boardActionRepo(t, w)).run()
+				repo := boardActionRepo(t, w)
+				out, code := newBoardActionRunner(t, w, command, repo).run()
 
 				if code != 0 {
 					t.Errorf("exit = %d, want 0\n%s", code, out)
 				}
 				requireOutputContains(t, out, `remote-control: requested as "`+session+`"`)
-				requireOutputContains(t, requireOneRefineWindow(t, w), windowArg, "/cenci:refine 42")
+				requireOutputContains(t, requireOneRefineLaunch(t, w, repo), windowArg, "/cenci:refine 42")
 				if strings.Contains(out, "Press Enter") {
 					t.Errorf("R printed an Enter prompt, want none: it has no terminal\n%s", out)
 				}
@@ -240,18 +231,19 @@ func TestBoardActionRefineFollowsTheRemoteControlKey(t *testing.T) {
 			})
 
 			t.Run("key absent launches plain", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 
-				out, code := newBoardActionRunner(t, w, command, boardActionRepo(t, w)).run()
+				repo := boardActionRepo(t, w)
+				out, code := newBoardActionRunner(t, w, command, repo).run()
 
 				if code != 0 || strings.Contains(out, "remote-control") {
 					t.Errorf("exit = %d, output %q, want exit 0 and no remote-control text", code, out)
 				}
-				windowCmd := requireOneRefineWindow(t, w)
+				windowCmd := requireOneRefineLaunch(t, w, repo)
 				if strings.Contains(windowCmd, "--remote-control") || !strings.Contains(windowCmd, "/cenci:refine 42") {
-					t.Errorf("window command = %q, want the plain refine launch", windowCmd)
+					t.Errorf("agent command = %q, want the plain refine launch", windowCmd)
 				}
-				w.requireNoRecords()
+				w.requirePlainRecords(true)
 			})
 		})
 	}
@@ -286,19 +278,20 @@ func TestBoardAction(t *testing.T) {
 		command := commands[src.name]
 		t.Run(src.name, func(t *testing.T) {
 			t.Run("launched", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
-				out, code := newBoardActionRunner(t, w, command, boardActionRepo(t, w)).run()
+				w := newRefineWorld(t, "herdr")
+				repo := boardActionRepo(t, w)
+				out, code := newBoardActionRunner(t, w, command, repo).run()
 
 				if code != 0 {
 					t.Errorf("exit = %d, want 0\n%s", code, out)
 				}
 				requireOutputContains(t, out, requestedMsg, pressEnter)
-				windowCmd := requireOneRefineWindow(t, w)
+				windowCmd := requireOneRefineLaunch(t, w, repo)
 				requireOutputContains(t, windowCmd, windowArg, "/cenci:refine 42")
 			})
 
 			t.Run("active", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 				runner := newBoardActionRunner(t, w, command, boardActionRepo(t, w))
 				if _, code := runner.run(); code != 0 {
 					t.Fatalf("first run exit = %d, want 0", code)
@@ -322,7 +315,7 @@ func TestBoardAction(t *testing.T) {
 			})
 
 			t.Run("unknown", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 				runner := newBoardActionRunner(t, w, command, boardActionRepo(t, w))
 				if _, code := runner.run(); code != 0 {
 					t.Fatalf("first run exit = %d, want 0", code)
@@ -341,7 +334,7 @@ func TestBoardAction(t *testing.T) {
 			})
 
 			t.Run("default agent codex still launches claude", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 				boardActionConfig(t, w, `{"defaultAgent":"codex"}`)
 				repo := boardActionRepo(t, w)
 
@@ -363,11 +356,11 @@ func TestBoardAction(t *testing.T) {
 					t.Errorf("exit = %d, want 0\n%s", code, out)
 				}
 				requireOutputContains(t, out, requestedMsg)
-				requireOutputContains(t, requireOneRefineWindow(t, w), windowArg, "/cenci:refine 42")
+				requireOutputContains(t, requireOneRefineLaunch(t, w, repo), windowArg, "/cenci:refine 42")
 			})
 
 			t.Run("sandbox false exits 2", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 				boardActionConfig(t, w, `{"sandbox":false}`)
 				out, code := newBoardActionRunner(t, w, command, boardActionRepo(t, w)).run()
 
@@ -381,7 +374,7 @@ func TestBoardAction(t *testing.T) {
 			})
 
 			t.Run("no GitHub origin exits 1", func(t *testing.T) {
-				w := newRefineWorld(t, "tmux")
+				w := newRefineWorld(t, "herdr")
 				repo, err := filepath.EvalSymlinks(remoteControlRepo(t, "widgets", ""))
 				if err != nil {
 					t.Fatal(err)

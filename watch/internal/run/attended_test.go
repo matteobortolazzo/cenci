@@ -1,6 +1,9 @@
 package run
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -314,6 +317,50 @@ func TestRunHerdrAttendedPinIsOnlyForRemoteControlImplement(t *testing.T) {
 			}
 			if got := calls[0][at+1]; got != tc.wantPin {
 				t.Errorf("attended pin = %q, want %q", got, tc.wantPin)
+			}
+		})
+	}
+}
+
+// #1800: the default Core path exports the attended pin to the agent itself. The fake
+// Core execs the launcher script with a stale CENCI_ATTENDED=1 in its own environment,
+// as a long-running Core server that kept one would, and the fake agent records the
+// value and the origin it received: `0` for an unattended run, `1` for a Remote
+// Control implement run, and nothing at all, the stale value cleared, for a plain one.
+func TestRunHerdrDefaultCorePathExportsTheAttendedPin(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*Opts)
+		want string
+	}{
+		{"unattended run", func(o *Opts) { o.Workflow, o.RemoteControl, o.Unattended = "implement", false, true }, "0 pinned"},
+		{"Remote Control implement run", func(o *Opts) { o.Workflow = "implement" }, "1 pinned"},
+		{"plain run", func(o *Opts) { o.RemoteControl = false }, "unset unset"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorldScript(t, "while [ \"$#\" -gt 0 ] && [ \"$1\" != -- ]; do shift; done\nshift\n"+
+				"CENCI_ATTENDED=1 CENCI_ATTENDED_ORIGIN=host-config \"$@\" || exit 1\nprintf '%s' '{\"address\":\"t1a2\"}'\n")
+			seen := filepath.Join(t.TempDir(), "agent-env")
+			t.Setenv("AGENT_ENV", seen)
+			agent, err := exec.LookPath("cenci")
+			if err != nil {
+				t.Fatal(err)
+			}
+			const record = "#!/bin/sh\nprintf '%s %s' \"${CENCI_ATTENDED-unset}\" \"${CENCI_ATTENDED_ORIGIN-unset}\" > \"$AGENT_ENV\"\n"
+			if err := os.WriteFile(agent, []byte(record), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := h.run(tc.set); err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+
+			got, err := os.ReadFile(seen)
+			if err != nil {
+				t.Fatalf("the agent never ran: %v", err)
+			}
+			if string(got) != tc.want {
+				t.Errorf("the agent saw CENCI_ATTENDED and its origin as %q, want %q", got, tc.want)
 			}
 		})
 	}

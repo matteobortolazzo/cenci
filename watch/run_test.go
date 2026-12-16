@@ -19,9 +19,30 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 )
+
+// fakeGitScript is the body of a fake `git` that answers every call the same way.
+type fakeGitScript string
+
+const (
+	// gitNotARepo answers as outside a repository (exit 128): a definite "no GitHub
+	// origin", so a numbered built-in launch stays untracked and unchanged.
+	gitNotARepo fakeGitScript = "echo 'fatal: not a git repository' >&2\nexit 128"
+	// gitKilled dies of a signal: git gave no answer, an unreadable origin, which
+	// refuses a numbered built-in launch before it spawns (#1800).
+	gitKilled fakeGitScript = "kill -9 $$"
+)
+
+// writeFakeGit puts a `git` running script into dir. Tests that narrow PATH to a
+// directory of fakes need one, since a git that cannot be run is an unreadable
+// origin too.
+func writeFakeGit(t *testing.T, dir string, script fakeGitScript) {
+	t.Helper()
+	exectest.WriteExecutable(t, filepath.Join(dir, "git"), "#!/bin/sh\n"+string(script)+"\n")
+}
 
 // writeRunConfig writes a `cenci run --config` file and returns its path.
 func writeRunConfig(t *testing.T, body string) string {
@@ -1432,12 +1453,22 @@ func (w *refineWorld) wantReopen(res refineResult) string {
 	return line + "tmux -S " + res.Terminal.Socket + " attach -t =" + res.Terminal.Session + ":" + res.Terminal.WindowID
 }
 
-// pendingTerminal is the handle a call knows before the terminal has an id.
-func (w *refineWorld) pendingTerminal(issue string) refineTerminal {
+// terminalName is the name of acme/widgets' terminal for the issue: bare on tmux,
+// repo-scoped on Herdr Core (#1800), where --name must be unique across repositories.
+func (w *refineWorld) terminalName(issue int) string {
+	key := refinerun.Key{Repo: "acme/widgets", Issue: issue, Workflow: w.workflow}
 	if w.backend == "herdr" {
-		return refineTerminal{Backend: "herdr", Name: issue + "-" + w.workflow}
+		return key.TerminalName()
 	}
-	return refineTerminal{Backend: "tmux", Name: issue + "-" + w.workflow, Socket: refineSocket, Session: refineSession}
+	return strconv.Itoa(issue) + "-" + w.workflow
+}
+
+// pendingTerminal is the handle a call knows before the terminal has an id.
+func (w *refineWorld) pendingTerminal(issue int) refineTerminal {
+	if w.backend == "herdr" {
+		return refineTerminal{Backend: "herdr", Name: w.terminalName(issue)}
+	}
+	return refineTerminal{Backend: "tmux", Name: w.terminalName(issue), Socket: refineSocket, Session: refineSession}
 }
 
 func (w *refineWorld) terminalDir(res refineResult) string {
@@ -1570,8 +1601,8 @@ func scenarioLaunchReportsTheRun(t *testing.T, backend string) {
 	if res.Reopen == nil || *res.Reopen != w.wantReopen(res) {
 		t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(res))
 	}
-	if res.Terminal.Backend != backend || res.Terminal.Name != "42-refine" {
-		t.Errorf("terminal = %+v, want backend %s named 42-refine", res.Terminal, backend)
+	if res.Terminal.Backend != backend || res.Terminal.Name != w.terminalName(42) {
+		t.Errorf("terminal = %+v, want backend %s named %s", res.Terminal, backend, w.terminalName(42))
 	}
 	w.requireHandleCarriesLaunchID(res)
 	if n := w.launches(); n != 1 {
@@ -1694,8 +1725,8 @@ func scenarioCallerDuringLaunchIsStarting(t *testing.T, backend string) {
 	second, run := w.refineJSON(repo, "42")
 
 	requireRefine(t, second, run, "starting", 0)
-	if second.SessionName != "acme/widgets #42" || second.Terminal != w.pendingTerminal("42") || !launchIDPattern.MatchString(second.LaunchID) {
-		t.Errorf("starting result = %+v, want the pending handle %+v and a launch ID", second, w.pendingTerminal("42"))
+	if second.SessionName != "acme/widgets #42" || second.Terminal != w.pendingTerminal(42) || !launchIDPattern.MatchString(second.LaunchID) {
+		t.Errorf("starting result = %+v, want the pending handle %+v and a launch ID", second, w.pendingTerminal(42))
 	}
 	if second.Reopen == nil || !strings.Contains(*second.Reopen, `open "acme/widgets #42" in the Claude app`) {
 		t.Errorf("reopen = %v, want the Claude app session name", second.Reopen)
@@ -1783,7 +1814,8 @@ func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
 			if res.Reopen != nil {
 				t.Errorf("reopen = %q, want null for an unknown state", *res.Reopen)
 			}
-			if res.Recovery == nil || !strings.Contains(*res.Recovery, `close the terminal named "42-refine"`) ||
+			named := fmt.Sprintf("close the terminal named %q", w.terminalName(42))
+			if res.Recovery == nil || !strings.Contains(*res.Recovery, named) ||
 				!strings.Contains(*res.Recovery, "wait for the backend") || !strings.Contains(*res.Recovery, "run this command again") {
 				t.Errorf("recovery = %v, want: close the named terminal or wait for the backend, then run again", res.Recovery)
 			}
@@ -1796,7 +1828,7 @@ func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
 
 			human := w.refine(repo, "42")
 			if human.code != 1 || human.stdout != "" || !strings.HasPrefix(human.stderr, "cenci run: unknown: ") ||
-				!strings.Contains(human.stderr, "\nrecovery: close the terminal named \"42-refine\"") {
+				!strings.Contains(human.stderr, "\nrecovery: "+named) {
 				t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 1 with the unknown reason and the recovery line on stderr", human.code, human.stdout, human.stderr)
 			}
 			if n := w.launches(); n != 1 {
@@ -1918,7 +1950,7 @@ func scenarioDifferentIssueLaunches(t *testing.T, backend string) {
 
 	second := w.launchRefine(repo, "43")
 
-	if second.SessionName != "acme/widgets #43" || second.Issue != 43 || second.Terminal.Name != "43-refine" {
+	if second.SessionName != "acme/widgets #43" || second.Issue != 43 || second.Terminal.Name != w.terminalName(43) {
 		t.Errorf("second run = %+v", second)
 	}
 	if second.LaunchID == first.LaunchID || second.Terminal == first.Terminal {
@@ -2184,6 +2216,21 @@ func (w *refineWorld) requireNoRecords() {
 	}
 }
 
+// requirePlainRecords asserts what a launch with no Remote Control left: on Herdr
+// Core a numbered refine or implement whose repository has a GitHub origin is
+// tracked like any other run (#1800) and keeps its one record; every other launch,
+// and tmux, keeps none.
+func (w *refineWorld) requirePlainRecords(tracked bool) {
+	w.t.Helper()
+	if tracked && w.backend == "herdr" {
+		if n := len(w.records()); n != 1 {
+			w.t.Errorf("records = %d (%s), want the one tracked run", n, w.recordsText())
+		}
+		return
+	}
+	w.requireNoRecords()
+}
+
 // P1, P5, P7, P10: with the key on, a flag-free refine requests Remote Control: one
 // run is reserved and launched with the session name, the requested note is the
 // only stderr line, and --json says the config asked.
@@ -2256,7 +2303,7 @@ func scenarioConfigIneligibleRunsWithoutIt(t *testing.T, backend string) {
 			if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
 				t.Errorf("launch argv = %q, want no Remote Control element", argv)
 			}
-			w.requireNoRecords()
+			w.requirePlainRecords(tc.origin)
 		})
 	}
 }
@@ -2281,7 +2328,7 @@ func scenarioNoRemoteControlLaunchesPlain(t *testing.T, backend string) {
 			if argv := w.launchedArgv(); strings.Contains(argv, "--remote-control") {
 				t.Errorf("launch argv = %q, want no Remote Control element", argv)
 			}
-			w.requireNoRecords()
+			w.requirePlainRecords(true)
 		})
 	}
 }
@@ -2772,8 +2819,8 @@ func scenarioImplementLaunchReportsTheRun(t *testing.T, backend string) {
 	if res.Reopen == nil || *res.Reopen != w.wantReopen(res) {
 		t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(res))
 	}
-	if res.Terminal.Backend != backend || res.Terminal.Name != "42-implement" {
-		t.Errorf("terminal = %+v, want backend %s named 42-implement", res.Terminal, backend)
+	if res.Terminal.Backend != backend || res.Terminal.Name != w.terminalName(42) {
+		t.Errorf("terminal = %+v, want backend %s named %s", res.Terminal, backend, w.terminalName(42))
 	}
 	w.requireHandleCarriesLaunchID(res)
 	if run.stderr != implementNote+"\n" {
@@ -2839,12 +2886,13 @@ func scenarioRefineAndImplementAreSeparateRuns(t *testing.T, backend string) {
 	w := newRefineWorld(t, backend)
 	repo := w.repo("widgets", "acme/widgets")
 	refineRun := w.launchRefine(repo, "42")
+	refineName := w.terminalName(42)
 	w.workflow = "implement"
 
 	implementRun := w.launchRefine(repo, "42")
 
 	if implementRun.SessionName != implementSession || refineRun.SessionName != "acme/widgets #42" ||
-		implementRun.Terminal.Name != "42-implement" || refineRun.Terminal.Name != "42-refine" ||
+		implementRun.Terminal.Name != w.terminalName(42) || refineRun.Terminal.Name != refineName ||
 		implementRun.LaunchID == refineRun.LaunchID {
 		t.Errorf("implement run = %+v, refine run = %+v, want different session names, terminal names and launch IDs", implementRun, refineRun)
 	}
@@ -2921,7 +2969,7 @@ func scenarioImplementConfigRequest(t *testing.T, backend string) {
 			t.Errorf("launch argv = %q, want no Remote Control element", argv)
 		}
 		w.requireAttendedPin("")
-		w.requireNoRecords()
+		w.requirePlainRecords(true)
 	})
 }
 
@@ -2956,7 +3004,7 @@ func scenarioImplementConfigIneligibleRunsWithoutIt(t *testing.T, backend string
 				t.Errorf("launch argv = %q, want no Remote Control element", argv)
 			}
 			w.requireAttendedPin(tc.wantPin)
-			w.requireNoRecords()
+			w.requirePlainRecords(true)
 		})
 	}
 }
@@ -2982,7 +3030,7 @@ func scenarioImplementNoRemoteControlLaunchesPlain(t *testing.T, backend string)
 				t.Errorf("launch argv = %q, want no Remote Control element", argv)
 			}
 			w.requireAttendedPin("")
-			w.requireNoRecords()
+			w.requirePlainRecords(true)
 		})
 	}
 }

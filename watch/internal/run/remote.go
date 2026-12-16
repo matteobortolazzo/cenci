@@ -19,7 +19,8 @@ import (
 
 // RemoteState is what `cenci run refine|implement <n>` reports when it requests
 // Remote Control, by --remote-control or by remoteControl.refine /
-// remoteControl.implement (#1659, #1703, #1704).
+// remoteControl.implement (#1659, #1703, #1704), and what any other Herdr Core
+// launch of a trackable workflow reports (#1800).
 // The zero value is StateUnknown, so a result nothing filled in fails closed: a
 // caller that sees it takes no further launch action and exits 1. Unknown does not
 // say that nothing is running (see StateUnknown).
@@ -86,7 +87,9 @@ type RemoteTerminal struct {
 // native URL is never captured (#1659): NativeURL is always null and the note
 // says what to use instead. ticketState, reopen and recovery are null unless they
 // apply. RequestedBy is RequestedByFlag or RequestedByConfig in every state. Reason
-// is for the human output only and never serialized.
+// is for the human output only and never serialized, and so is Tracked, which is
+// true for every result of a reserved launch (Remote Control or not, #1800) and
+// false for the zero result of a launch that reserved nothing.
 type RemoteResult struct {
 	State         RemoteState    `json:"state"`
 	Previous      string         `json:"previous"`
@@ -104,10 +107,11 @@ type RemoteResult struct {
 	LaunchID      string         `json:"launchId"`
 	RequestedBy   string         `json:"requestedBy"`
 
-	Reason string `json:"-"`
+	Reason  string `json:"-"`
+	Tracked bool   `json:"-"`
 }
 
-// RunStore is the part of *refinerun.Store a Remote Control launch uses; it is an
+// RunStore is the part of *refinerun.Store a tracked launch uses; it is an
 // interface only so a test can make the store misbehave.
 type RunStore interface {
 	Lookup(ctx context.Context, k refinerun.Key) (refinerun.Result, error)
@@ -116,10 +120,10 @@ type RunStore interface {
 	Release(k refinerun.Key, launchID, generation string) error
 }
 
-// RefineSeams are the collaborators of a Remote Control launch. A nil field uses
-// the real one, except Placement, which only the caller can supply (package
-// internal/run cannot import the sandbox launcher): a real launch without it
-// fails before anything is reserved.
+// RefineSeams are the collaborators of a tracked launch (Remote Control or not). A
+// nil field uses the real one, except Placement, which only the caller can supply
+// (package internal/run cannot import the sandbox launcher): a real sandbox launch
+// without it fails before anything is reserved.
 type RefineSeams struct {
 	// Store is the refine-run record store (refinerun.New over refinerun.Dir()).
 	Store RunStore
@@ -130,8 +134,8 @@ type RefineSeams struct {
 	// Outcomes re-reads one issue's open/closed state after a confirmed exit.
 	Outcomes func(ctx context.Context, repo ticketstate.Repo, issue int) ticketstate.OutcomeResult
 	// Placement resolves the sandbox container and container runtime the run's
-	// agent will live in, for the launch directory.
-	Placement func(dir string) (container, runtime string, err error)
+	// agent will live in, for the launch directory. A host launch never calls it.
+	Placement func(agent, dir string) (container, runtime string, err error)
 	// NewLaunchID returns a fresh launch ID (sandbox.NewLaunchID).
 	NewLaunchID func() (string, error)
 	// Self returns this process's pid and /proc start time, the reserver the
@@ -143,36 +147,51 @@ type RefineSeams struct {
 // read and the reservation together.
 const remoteAdmitTimeout = 30 * time.Second
 
-// remoteIdentity names the run a Remote Control launch starts: the session name,
-// the GitHub repository the origin resolved to, the issue number, the launch
-// directory, the workflow (refinerun.WorkflowRefine or refinerun.WorkflowImplement)
-// and who requested Remote Control (RequestedByFlag or RequestedByConfig).
+// remoteIdentity names the run a tracked launch starts: the Remote Control session
+// name (empty for an ordinary launch, #1800), the GitHub repository the origin
+// resolved to, the issue number, the launch directory, the workflow (one of the five
+// refinerun workflows; Remote Control is refine or implement only), the agent, whether
+// it runs on the host with no sandbox container, and who requested Remote Control
+// (RequestedByFlag or RequestedByConfig, empty without one).
 type remoteIdentity struct {
 	Name        string
 	Repo        ticketstate.Repo
 	Issue       int
 	Dir         string
 	Workflow    string
+	Agent       string
+	Host        bool
 	RequestedBy string
 }
 
-// runName is the window or terminal name of a run: <issue>-<workflow>
-// (`<n>-refine` or `<n>-implement`), the form the record store matches.
+// key is the run's record key.
+func (id remoteIdentity) key() refinerun.Key {
+	return refinerun.Key{Repo: id.Repo.Owner + "/" + id.Repo.Name, Issue: id.Issue, Workflow: id.Workflow}
+}
+
+// runName is the tmux window name of a run: <issue>-<workflow> (`<n>-refine` or
+// `<n>-implement`), the form the record store matches. A Herdr run is named
+// refinerun.Key.TerminalName instead.
 func runName(issue int, workflow string) string { return strconv.Itoa(issue) + "-" + workflow }
 
-// remoteRun is one Remote Control launch's reservation flow: ledger Peek, record
-// Lookup, ticket-state read, Reserve, then Confirm or Release around the spawn. Its
-// record key carries the workflow, so a refine run and an implement run of one
-// issue are two records.
+// remoteRun is one tracked launch's reservation flow: ledger Peek, record Lookup,
+// ticket-state read, Reserve, then Confirm or Release around the spawn. Its record
+// key carries the workflow, so a refine run and an implement run of one issue are
+// two records.
 type remoteRun struct {
 	opts    Opts
 	id      remoteIdentity
 	key     refinerun.Key
 	store   RunStore
 	backend string
+	// name is the window or terminal name the launch gives the run, recorded with
+	// it: runName for tmux, refinerun.Key.TerminalName for Herdr.
+	name string
 	// socket and session are the tmux server and the bare session name the window
 	// is created in; both empty for Herdr.
-	socket, session    string
+	socket, session string
+	// container and runtime are the sandbox the agent lives in; both empty for a host
+	// launch.
 	container, runtime string
 
 	launchID string
@@ -184,30 +203,35 @@ type remoteRun struct {
 	ticketState *string
 }
 
-// newRemoteRun resolves the sandbox placement of the launch, the one step that
-// can fail before the reservation. Nothing has been reserved when it fails.
-func newRemoteRun(opts Opts, id remoteIdentity, backend, socket, session string) (*remoteRun, error) {
-	if opts.Refine.Placement == nil {
-		return nil, errors.New("remote control has no sandbox placement resolver to track the run with")
-	}
-	container, runtime, err := opts.Refine.Placement(id.Dir)
-	if err != nil {
-		return nil, fmt.Errorf("remote control could not resolve the sandbox container of this repository: %w", err)
-	}
-	// Confirm refuses an invalid placement, but only after the window exists: check
-	// it with the same validators now, while nothing is reserved. The values are
-	// not echoed.
-	if !sandbox.ValidSandboxContainerName(container) || !sandbox.ValidLaunchRuntime(runtime) {
-		return nil, errors.New("remote control resolved an invalid sandbox container or container runtime for this repository")
+// newRemoteRun resolves the sandbox placement of a sandbox launch (a host launch has
+// none, and records an empty container and runtime), the one step that can fail
+// before the reservation. Nothing has been reserved when it fails. name is the
+// window or terminal name the launch gives the run.
+func newRemoteRun(opts Opts, id remoteIdentity, backend, socket, session, name string) (*remoteRun, error) {
+	var container, runtime string
+	if !id.Host {
+		if opts.Refine.Placement == nil {
+			return nil, errors.New("the launch has no sandbox placement resolver to track the run with")
+		}
+		var err error
+		container, runtime, err = opts.Refine.Placement(id.Agent, id.Dir)
+		if err != nil {
+			return nil, fmt.Errorf("the launch could not resolve the sandbox container of this repository: %w", err)
+		}
+		// Confirm refuses an invalid placement, but only after the window exists: check
+		// it with the same validators now, while nothing is reserved. The values are
+		// not echoed.
+		if !sandbox.ValidSandboxContainerName(container) || !sandbox.ValidLaunchRuntime(runtime) {
+			return nil, errors.New("the launch resolved an invalid sandbox container or container runtime for this repository")
+		}
 	}
 	store := opts.Refine.Store
 	if store == nil {
 		store = refinerun.New(refinerun.Dir(), refinerun.Options{})
 	}
 	return &remoteRun{
-		opts: opts, id: id, store: store, backend: backend, socket: socket, session: session,
-		container: container, runtime: runtime, previous: PreviousNone,
-		key: refinerun.Key{Repo: id.Repo.Owner + "/" + id.Repo.Name, Issue: id.Issue, Workflow: id.Workflow},
+		opts: opts, id: id, store: store, backend: backend, name: name, socket: socket, session: session,
+		container: container, runtime: runtime, previous: PreviousNone, key: id.key(),
 	}, nil
 }
 
@@ -276,7 +300,7 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	}
 	reserved, rerr := r.store.Reserve(ctx, r.key, refinerun.Launch{
 		LauncherPID: pid, LauncherStart: start, Backend: r.backend,
-		Socket: r.socket, Session: r.session, LaunchID: launchID,
+		Socket: r.socket, Session: r.session, LaunchID: launchID, Name: r.name,
 	})
 	if rerr != nil {
 		// Fail closed whatever State came back with the error: nothing launches.
@@ -402,7 +426,7 @@ func (r *remoteRun) launched(p refinerun.Placement) RemoteResult {
 	res := r.base(StateLaunched)
 	res.LaunchID = r.launchID
 	res.Terminal = RemoteTerminal{
-		Backend: r.backend, Name: runName(r.key.Issue, r.key.Workflow), Socket: r.socket, Session: r.session,
+		Backend: r.backend, Name: r.name, Socket: r.socket, Session: r.session,
 		WindowID: p.WindowID, PaneID: p.PaneID, Address: p.Address,
 	}
 	res.Reopen = r.reopen(res.Terminal)
@@ -420,7 +444,7 @@ func (r *remoteRun) worker() RemoteResult {
 func (r *remoteRun) fromRecord(state RemoteState, rec refinerun.Record) RemoteResult {
 	res := r.base(state)
 	res.LaunchID = rec.LaunchID
-	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue, r.key.Workflow)
+	res.Terminal = recordTerminal(rec, r.backend, r.name)
 	res.Reopen = r.reopen(res.Terminal)
 	return res
 }
@@ -431,7 +455,7 @@ func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
 	res := r.base(StateUnknown)
 	res.Reason = reason
 	res.LaunchID = rec.LaunchID
-	res.Terminal = recordTerminal(rec, r.backend, r.key.Issue, r.key.Workflow)
+	res.Terminal = recordTerminal(rec, r.backend, r.name)
 	recovery := fmt.Sprintf("close the terminal named %q (the tmux window or the Herdr terminal) or wait for the backend to answer, then run this command again", res.Terminal.Name)
 	res.Recovery = &recovery
 	return res
@@ -445,7 +469,7 @@ const staleConfirmReason = "this run's reservation was no longer held when its l
 // confirm, so the exit 3 error still says the terminal is running and untracked.
 // Like notOwned's recovery it names only the run's terminal: no generation, no path.
 func (r *remoteRun) untrackedNote() string {
-	return fmt.Sprintf("the reservation was no longer held when the launch was confirmed, so the terminal named %q is still running but no record tracks it: close that terminal, then run this command again", runName(r.key.Issue, r.key.Workflow))
+	return fmt.Sprintf("the reservation was no longer held when the launch was confirmed, so the terminal named %q is still running but no record tracks it: close that terminal, then run this command again", r.name)
 }
 
 // notOwned is the result for a launch whose Confirm the store refused: the
@@ -461,29 +485,34 @@ func (r *remoteRun) notOwned() RemoteResult {
 	return res
 }
 
-// base is the result every state starts from. Its runner is the workflow (refine
-// or implement) that holds the issue, which worker() replaces for a dispatch worker.
+// base is the result every state starts from. Its runner is the workflow that holds
+// the issue, which worker() replaces for a dispatch worker. The native URL note
+// belongs to a Remote Control session, so an ordinary launch carries none.
 func (r *remoteRun) base(state RemoteState) RemoteResult {
-	return RemoteResult{
-		State:         state,
-		Previous:      r.previous,
-		Runner:        r.key.Workflow,
-		Repo:          r.key.Repo,
-		Issue:         r.key.Issue,
-		Workflow:      r.key.Workflow,
-		SessionName:   r.id.Name,
-		Terminal:      RemoteTerminal{Backend: r.backend, Name: runName(r.key.Issue, r.key.Workflow)},
-		TicketState:   r.ticketState,
-		NativeURLNote: nativeURLNote(r.id.Name),
-		RequestedBy:   r.id.RequestedBy,
+	res := RemoteResult{
+		State:       state,
+		Previous:    r.previous,
+		Runner:      r.key.Workflow,
+		Repo:        r.key.Repo,
+		Issue:       r.key.Issue,
+		Workflow:    r.key.Workflow,
+		SessionName: r.id.Name,
+		Terminal:    RemoteTerminal{Backend: r.backend, Name: r.name},
+		TicketState: r.ticketState,
+		RequestedBy: r.id.RequestedBy,
+		Tracked:     true,
 	}
+	if r.id.Name != "" {
+		res.NativeURLNote = nativeURLNote(r.id.Name)
+	}
+	return res
 }
 
 // recordTerminal is a record's terminal handle; a call with no record yet falls
 // back to the launching backend and the run's name.
-func recordTerminal(rec refinerun.Record, backend string, issue int, workflow string) RemoteTerminal {
+func recordTerminal(rec refinerun.Record, backend, name string) RemoteTerminal {
 	if rec.Backend == "" {
-		return RemoteTerminal{Backend: backend, Name: runName(issue, workflow)}
+		return RemoteTerminal{Backend: backend, Name: name}
 	}
 	return RemoteTerminal{
 		Backend: rec.Backend, Name: rec.Name, Socket: rec.Socket, Session: rec.Session,
@@ -492,16 +521,24 @@ func recordTerminal(rec refinerun.Record, backend string, issue int, workflow st
 }
 
 // reopen is the line that tells a developer how to get back into the run: the
-// Claude app session name always, and the attach command once the terminal's
-// handle is recorded. A worker's session has no terminal cenci can name.
+// Claude app session name for a Remote Control run (an ordinary run has none), and
+// the attach command once the terminal's handle is recorded. A worker's session has
+// no terminal cenci can name. nil when there is nothing to say.
 func (r *remoteRun) reopen(t RemoteTerminal) *string {
-	line := fmt.Sprintf("open %q in the Claude app", r.id.Name)
+	var parts []string
+	if r.id.Name != "" {
+		parts = append(parts, fmt.Sprintf("open %q in the Claude app", r.id.Name))
+	}
 	switch {
 	case t.Backend == "herdr" && t.Address != "":
-		line += ", or attach the terminal: herdr-core attach " + t.Address
+		parts = append(parts, "attach the terminal: herdr-core attach "+t.Address)
 	case t.Backend == "tmux" && t.Socket != "" && t.Session != "" && t.WindowID != "":
-		line += ", or attach the terminal: tmux -S " + shellQuote(t.Socket) + " attach -t " + shellQuote("="+t.Session+":"+t.WindowID)
+		parts = append(parts, "attach the terminal: tmux -S "+shellQuote(t.Socket)+" attach -t "+shellQuote("="+t.Session+":"+t.WindowID))
 	}
+	if len(parts) == 0 {
+		return nil
+	}
+	line := strings.Join(parts, ", or ")
 	return &line
 }
 

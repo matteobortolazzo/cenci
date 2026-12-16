@@ -690,7 +690,7 @@ func (r *resolver) runtime() Setting[string] {
 	if herdr {
 		return Setting[string]{
 			Value: RuntimeHerdr, Source: SourceDefault, Verified: true,
-			Note: "recommended; `cenci run --backend` still defaults to tmux",
+			Note: "recommended; `cenci run --backend` defaults to herdr",
 		}
 	}
 	return Setting[string]{

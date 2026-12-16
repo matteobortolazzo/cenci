@@ -43,9 +43,9 @@ const herdrLaunchEnvSetup = `unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTEND
 	`if [ -n "$2" ]; then export CODEX_HOME="$2"; fi; `
 
 // herdrRemoteLaunchScript is herdrLaunchScript plus a third positional argument,
-// the launch ID of a reserved Remote Control run (#1659), exported as
+// the launch ID of a reserved run (#1659, #1800), exported as
 // sandbox.RunLaunchIDEnvName so `cenci open` tags the pane or terminal with it.
-// Only a Remote Control launch uses it; every other launch keeps the script above
+// Only a reserved launch uses it; every other launch keeps the script above
 // and its exact argv. The ID is positional data like every other argument, and
 // the clear-inherited-environment design is unchanged.
 const herdrRemoteLaunchScript = herdrLaunchEnvSetup +
@@ -72,6 +72,9 @@ func herdrBoardLabels(dir, ticket, agent string, request remoteRequest) herdrLab
 		labels.agent = agent
 	}
 	repo, github := request.identity.Repo, request.github
+	if request.tracking() {
+		repo = request.tracked.Repo
+	}
 	if !request.originRead {
 		// Metadata alone must never refuse a launch or expose a Git diagnostic.
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -90,9 +93,9 @@ func herdrBoardLabels(dir, ticket, agent string, request remoteRequest) herdrLab
 }
 
 // herdrArgs builds the herdr-core argv. launchID is "" for every launch but a
-// reserved Remote Control one, which also names the terminal (--name) so a
-// reserver that died before Confirm can still find it (refinerun.Store probes
-// the name). labels.space is "" or the validated
+// reserved one (Remote Control or not, #1800), which also names the terminal
+// (--name) so a reserver that died before Confirm can still find it
+// (refinerun.Store probes the name). labels.space is "" or the validated
 // Herdr app space of the calling terminal (#1778): it adds one `--label
 // herdr.space=<id>` right after the cenci label, which makes the app show the new
 // terminal as a tab of that space. It is one argv element; no herdr.tab label is
@@ -180,13 +183,14 @@ func (h *heldStderr) flush() {
 // stale pane information on the program it runs, even if its server started
 // under tmux. Only the CLI's printed command is shell-quoted.
 //
-// request carries the Remote Control session name (#1645) and dry-run source
-// (#1703). argv already carries the name. The soft off line was printed by run.
+// request carries the Remote Control session name (#1645), the run to reserve and
+// dry-run source (#1703). argv already carries the name, and name is the run's
+// repo-scoped terminal name when it is tracked. The soft off line was printed by run.
 //
-// A real Remote Control run (#1659) is reserved before terminal creation, and either
-// released or confirmed after it. When a worker or a run already holds the
-// issue, *result holds that state and nothing is launched. The address is printed
-// only once the run is confirmed.
+// A real tracked run (#1659 Remote Control, #1800 every other trackable launch) is
+// reserved before terminal creation, and either released or confirmed after it. When
+// a worker or a run already holds the issue, *result holds that state and nothing is
+// launched. The address is printed only once the run is confirmed.
 //
 // A launch started in a Herdr app terminal carries that terminal's herdr.space
 // label (callerSpace, #1778), in a reserved launch as in a plain one, so the app
@@ -232,8 +236,8 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 		return fmt.Errorf("locating Herdr Core launcher: %w", err)
 	}
 	var rr *remoteRun
-	if remoteControl != "" {
-		if rr, err = newRemoteRun(opts, request.identity, refinerun.BackendHerdr, "", ""); err != nil {
+	if request.tracking() {
+		if rr, err = newRemoteRun(opts, request.tracked, refinerun.BackendHerdr, "", "", name); err != nil {
 			return err
 		}
 		res, launch, err := rr.admit()
@@ -254,7 +258,7 @@ func launchHerdr(opts Opts, name string, argv []string, hostProfile, provenance 
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.WaitDelay = herdrLaunchWaitDelay
 	cmd.Stderr = opts.warnWriter()
-	// A Remote Control launch holds Core's stderr until it knows whether the
+	// A reserved launch holds Core's stderr until it knows whether the
 	// refusal is a proven duplicate name (#1669), which prints one line of its own.
 	var held *heldStderr
 	if rr != nil {

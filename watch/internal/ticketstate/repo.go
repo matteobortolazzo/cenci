@@ -2,9 +2,11 @@ package ticketstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -58,42 +60,94 @@ func (r *Resolver) Resolve(ctx context.Context, dir string) (Identity, error) {
 	return id, nil
 }
 
+// ErrOriginUnreadable marks a resolution failure that does not confirm the absence
+// of a usable origin. Only a confirmed absence is a definite answer: git saying "not
+// a git repository" (exit 128), git saying "No such remote" (exit 2), or an origin
+// that does not parse. Everything else is unreadable: a timeout, an over-cap output,
+// a git that cannot be run or was killed by a signal, any other exit (dubious
+// ownership, an unreadable config, permission denied) and, for ResolveLaunch, a
+// location override, several origin URLs, a toplevel that is empty, not absolute or
+// ending in whitespace, or a directory git was never asked about. A caller
+// that must not guess, such as a launch that tracks its run by repository, refuses on
+// this one and only on this one.
+var ErrOriginUnreadable = errors.New("origin could not be read")
+
+// gitAnswered reports whether err is git's own definite "nothing here" answer: it ran,
+// exited with code and, when marker is not empty, said so on stderr. It is an
+// allow-list, so a timeout, an over-cap output, a git that cannot be run or died of a
+// signal (ExitCode -1) and every other exit all fail closed.
+func gitAnswered(err error, code int, stderr, marker string) bool {
+	var exitErr *exec.ExitError
+	if errors.Is(err, errTimeout) || errors.Is(err, errOutputTruncated) || !errors.As(err, &exitErr) {
+		return false
+	}
+	return exitErr.ExitCode() == code && strings.Contains(stderr, marker)
+}
+
+// unreadable is the path-bearing, URL-free error of a read that confirms nothing.
+func unreadable(what, where, why string) error {
+	return fmt.Errorf("%s of %s: %w: %s", what, where, ErrOriginUnreadable, why)
+}
+
 // ResolveLaunch reads the current identity once, without caching. Its second
 // result says whether a board can safely match that identity to github.com.
 // The identity itself retains Resolve's host-agnostic first fetch URL semantics.
+// An error that wraps ErrOriginUnreadable means the absence of a GitHub origin is
+// not confirmed: git did not answer, a git location override is set, the origin has
+// several URLs, the toplevel is not usable or dir is not an absolute, existing
+// directory. Such an error carries no identity.
 func ResolveLaunch(ctx context.Context, dir string) (Identity, bool, error) {
 	if err := validateDir(dir); err != nil {
-		return Identity{}, false, err
+		// git is never asked, so nothing is confirmed absent; the path stays out of the error.
+		return Identity{}, false, fmt.Errorf("validating the launch directory: %w: it is not an absolute, existing directory", ErrOriginUnreadable)
 	}
 	return resolveOrigin(ctx, filepath.Clean(dir), true)
 }
 
 func resolveOrigin(ctx context.Context, key string, checkGitHub bool) (Identity, bool, error) {
+	// Git location overrides can make even "git -C dir" read another checkout, so
+	// a launch cannot tell which repository it would be tracking.
+	if checkGitHub && (os.Getenv("GIT_DIR") != "" || os.Getenv("GIT_WORK_TREE") != "" || os.Getenv("GIT_COMMON_DIR") != "") {
+		return Identity{}, false, unreadable("resolving git toplevel", key, "a GIT_DIR, GIT_WORK_TREE or GIT_COMMON_DIR override is set")
+	}
 	stdout, stderr, err := execGit(ctx, key, "rev-parse", "--show-toplevel")
 	if err != nil {
-		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w", key, withStderr(err, stderr))
+		if gitAnswered(err, 128, stderr, "not a git repository") {
+			return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w", key, withStderr(err, stderr))
+		}
+		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w: %w", key, ErrOriginUnreadable, withStderr(err, stderr))
 	}
 	toplevel := strings.TrimSpace(stdout)
 	if !filepath.IsAbs(toplevel) {
+		if checkGitHub {
+			return Identity{}, false, unreadable("resolving git toplevel", key, "git reported no absolute path")
+		}
 		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: git reported %q, want an absolute path", key, toplevel)
 	}
 	// A checkout name can end in whitespace. The legacy trimmed path can
 	// name a sibling, so it cannot establish a board match in that case.
-	checkGitHub = checkGitHub && toplevel == strings.TrimSuffix(stdout, "\n")
+	if checkGitHub && toplevel != strings.TrimSuffix(stdout, "\n") {
+		return Identity{}, false, unreadable("resolving git toplevel", key, "the toplevel ends in whitespace")
+	}
 
 	// The remote URL is never echoed into an error: it may embed credentials.
 	args := []string{"remote", "get-url"}
 	if checkGitHub {
 		args = append(args, "--all")
 	}
-	stdout, _, err = execGit(ctx, toplevel, append(args, "origin")...)
+	stdout, stderr, err = execGit(ctx, toplevel, append(args, "origin")...)
 	if err != nil {
-		return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w", toplevel, err)
+		if gitAnswered(err, 2, stderr, "") {
+			return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w", toplevel, err)
+		}
+		return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w: %w", toplevel, ErrOriginUnreadable, err)
 	}
 	raw := strings.TrimSuffix(stdout, "\n")
-	var multiple bool
 	if checkGitHub {
-		raw, _, multiple = strings.Cut(raw, "\n")
+		var multiple bool
+		if raw, _, multiple = strings.Cut(raw, "\n"); multiple {
+			return Identity{}, false, unreadable("reading the origin remote", toplevel, "the origin has more than one URL")
+		}
 	}
 	owner, name, err := parseRemoteURL(strings.TrimSpace(raw))
 	if err != nil {
@@ -101,10 +155,7 @@ func resolveOrigin(ctx context.Context, key string, checkGitHub bool) (Identity,
 	}
 
 	id := Identity{Toplevel: toplevel, Repo: Repo{Owner: owner, Name: name}}
-	// Git location overrides can make even "git -C dir" read another checkout.
-	github := checkGitHub && !multiple && os.Getenv("GIT_DIR") == "" && os.Getenv("GIT_WORK_TREE") == "" &&
-		os.Getenv("GIT_COMMON_DIR") == "" && githubOrigin(raw, id.Repo)
-	return id, github, nil
+	return id, checkGitHub && githubOrigin(raw, id.Repo), nil
 }
 
 // githubOrigin requires the actual host and exactly the validated owner/name

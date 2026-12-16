@@ -361,7 +361,7 @@ The `cenci run` flags in `watch/run_cmd.go`, the autonomy setup flags in
 
 | Control | Owner | Default | Disposition | Replacement |
 |---|---|---|---|---|
-| `--backend` (run) | `watch/run_cmd.go` | `tmux` | advanced | Terminal backend duplicate assigned to #1677 |
+| `--backend` (run) | `watch/run_cmd.go` | `herdr` (`--session` or `--tmux-socket` alone selects `tmux`, the legacy option retired by #1748) | advanced | Terminal backend duplicate assigned to #1677 |
 | `--agent` (run) | `watch/run_cmd.go` | from the config or `claude` | advanced | One default source through #1809 |
 | `--sandbox` (run) | `watch/run_cmd.go` | `false`, and launches already run in the sandbox | remove | Assigned to #1809 as a no-op duplicate of the default |
 | `--no-sandbox` (run) | `watch/run_cmd.go` | `false` | advanced | None |
