@@ -29,6 +29,21 @@ USER dev
 # cenci:managed-end
 `
 
+// cacheAzureBanner is the installed azure fragment's identity banner line
+// (fragmentBanner's "# ── " prefix). cacheAzureFragment is overlay-safe: no
+// second FROM, ONBUILD, heredoc or startup-script reference, so a managed
+// block carrying it still takes the toolchain-overlay path.
+const cacheAzureBanner = "# ── Azure CLI ─────────────────────────────"
+
+const cacheAzureFragment = cacheAzureBanner + "\nRUN echo install-azure-cli\n"
+
+const cacheAzureMarked = "# cenci:fragment-begin azure\n" + cacheAzureFragment + "# cenci:fragment-end azure\n"
+
+// cacheManagedRecipe wraps body in a recipe the optimized overlay path accepts.
+func cacheManagedRecipe(body string) string {
+	return "# cenci:managed-begin\nARG BASE_VERSION=latest\nFROM cenci-sandbox-base:${BASE_VERSION}\n" + body + "USER dev\n# cenci:managed-end\n"
+}
+
 const cacheImageID = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
 type cacheBuildFixture struct {
@@ -57,6 +72,7 @@ func newCacheBuildFixture(t *testing.T, runtime string, repo bool) *cacheBuildFi
 	writeFile(t, filepath.Join(assets, "Dockerfile"), strings.ReplaceAll(strings.ReplaceAll(cacheRepoRecipe, "# cenci:managed-begin\n", ""), "# cenci:managed-end\n", ""))
 	writeFile(t, filepath.Join(assets, "entrypoint.sh"), "#!/bin/sh\necho first-entrypoint\n")
 	writeFile(t, filepath.Join(assets, "lib", "helper.sh"), "echo first-helper\n")
+	writeFile(t, filepath.Join(assets, "fragments", "azure.dockerfile"), cacheAzureFragment)
 	writeFile(t, filepath.Join(f.repo, ".cenci", "Dockerfile"), cacheRepoRecipe)
 	writeFile(t, filepath.Join(f.repo, ".cenci", "Dockerfile.dockerignore"), "private.txt\n")
 	t.Setenv("CACHE_BUILD_LOG", f.log)
@@ -398,6 +414,141 @@ func TestBuildCache_LegacyAndCustomRecipesKeepOriginalBuild(t *testing.T) {
 				t.Fatalf("committed recipe changed: %s (%v)", got, err)
 			}
 		})
+	}
+}
+
+// assertAzureCLILabel finds the build that publishes image and asserts its
+// argv carries `--label cenci.base-version=<tag> --label cenci.tool.azure-cli=<want>`
+// as one adjacent run (the label goes right after the base-version pair), and
+// that the capability label is stamped exactly once across every runtime call
+// (the dependency-stack and toolchain builds never carry it).
+func assertAzureCLILabel(t *testing.T, calls [][]string, image, baseTag, want string) {
+	t.Helper()
+	var final []string
+	for _, args := range calls {
+		if args[0] == "build" && cacheArg(args, "-t") == image {
+			final = args
+		}
+	}
+	if final == nil {
+		t.Fatalf("no build publishes %s; calls: %v", image, calls)
+	}
+	pair := []string{"--label", "cenci.base-version=" + baseTag, "--label", "cenci.tool.azure-cli=" + want}
+	if !containsSubsequence(final, pair) {
+		t.Errorf("final build lacks %v as one adjacent run: %v", pair, final)
+	}
+	stamps := 0
+	for _, args := range calls {
+		for _, arg := range args {
+			if strings.HasPrefix(arg, "cenci.tool.azure-cli=") {
+				stamps++
+			}
+		}
+	}
+	if stamps != 1 {
+		t.Errorf("cenci.tool.azure-cli stamped %d times across all calls, want exactly once: %v", stamps, calls)
+	}
+}
+
+// P1, P2, P16 and review constraints 1 and 3: the capability label of every
+// derived image, on both build paths and both asset shapes. A repo's value
+// comes from its managed block: "present" only when the block selects the
+// azure fragment AND carries the installed fragment's content (markers or a
+// banner alone are claims, not evidence); anything unproven is "unverified";
+// a read problem never fails the build.
+func TestBuildCache_AzureCLILabel(t *testing.T) {
+	type labelCase struct {
+		name     string
+		monolith bool
+		recipe   string
+		setup    func(t *testing.T, f *cacheBuildFixture)
+		want     string
+	}
+	fragmentPath := func(f *cacheBuildFixture) string {
+		return filepath.Join(f.e.AssetDir, "fragments", "azure.dockerfile")
+	}
+	removeFragment := func(t *testing.T, f *cacheBuildFixture) {
+		t.Helper()
+		if err := os.Remove(fragmentPath(f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	markedRecipe := cacheManagedRecipe(cacheAzureMarked)
+	cases := []labelCase{
+		{name: "monolith is always absent", monolith: true, want: "absent"},
+		{name: "marker-identified block with matching content is present", recipe: markedRecipe, want: "present"},
+		{name: "CRLF recipe with matching content is present", recipe: strings.ReplaceAll(markedRecipe, "\n", "\r\n"), want: "present"},
+		{name: "managed block without azure is absent", recipe: cacheRepoRecipe, want: "absent"},
+		{name: "unmanaged recipe claiming the label is unverified", recipe: "ARG BASE_VERSION=latest\nFROM cenci-sandbox-base:${BASE_VERSION}\nLABEL cenci.tool.azure-cli=present\n", want: "unverified"},
+		{name: "managed block claiming the label with LABEL alone is absent", recipe: cacheManagedRecipe("LABEL cenci.tool.azure-cli=present\n"), want: "absent"},
+		{name: "banner-only block with matching content is present", recipe: cacheManagedRecipe(cacheAzureFragment), want: "present"},
+		{name: "marker pair wrapping comments only is unverified", recipe: cacheManagedRecipe("# cenci:fragment-begin azure\n# claims azure, installs nothing\n# cenci:fragment-end azure\n"), want: "unverified"},
+		{name: "banner line with no body is unverified", recipe: cacheManagedRecipe(cacheAzureBanner + "\n"), want: "unverified"},
+		{name: "marked region with a drifted body is unverified", recipe: cacheManagedRecipe("# cenci:fragment-begin azure\n" + cacheAzureBanner + "\nRUN echo older-azure-cli\n# cenci:fragment-end azure\n"), want: "unverified"},
+		{name: "missing installed fragment is unverified", recipe: markedRecipe, setup: removeFragment, want: "unverified"},
+		{name: "empty installed fragment is unverified", recipe: markedRecipe, setup: func(t *testing.T, f *cacheBuildFixture) {
+			t.Helper()
+			writeFile(t, fragmentPath(f), "")
+		}, want: "unverified"},
+		{name: "bannerless installed fragment with an unmarked block is unverified", recipe: cacheManagedRecipe("RUN echo install-azure-cli\n"), setup: func(t *testing.T, f *cacheBuildFixture) {
+			t.Helper()
+			writeFile(t, fragmentPath(f), "RUN echo install-azure-cli\n")
+		}, want: "unverified"},
+		{name: "installed fragment path is a directory (read error) is unverified", recipe: markedRecipe, setup: func(t *testing.T, f *cacheBuildFixture) {
+			t.Helper()
+			removeFragment(t, f)
+			if err := os.Mkdir(fragmentPath(f), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, want: "unverified"},
+	}
+	for _, shape := range []string{"toolchain", "legacy"} {
+		for _, tc := range cases {
+			t.Run(shape+"/"+tc.name, func(t *testing.T) {
+				f := newCacheBuildFixture(t, "docker", !tc.monolith)
+				if shape == "legacy" {
+					writeFile(t, filepath.Join(f.e.AssetDir, "Dockerfile.base"), "FROM ubuntu:24.04\n")
+				}
+				if !tc.monolith {
+					writeFile(t, filepath.Join(f.repo, ".cenci", "Dockerfile"), tc.recipe)
+				}
+				if tc.setup != nil {
+					tc.setup(t, f)
+				}
+				f.refreshTag(t)
+				if err := f.build(); err != nil {
+					t.Fatalf("build failed (a label read problem must never fail it): %v", err)
+				}
+				assertAzureCLILabel(t, f.calls(t), f.image, f.e.BaseTag, tc.want)
+			})
+		}
+	}
+}
+
+// Review constraint 3 with an unexpected recipe read error that is root-proof:
+// a regular file where .cenci should be makes the recipe path ENOTDIR for any
+// uid. Only the legacy asset shape reaches the label helper with it, because
+// the toolchain shape's own managedDependencyRecipe read fails the build first
+// (a pre-existing behavior this ticket leaves alone). The label is stamped
+// unverified, the build succeeds, and the only stderr warning is the existing
+// fragment-drift probe's (the label helper adds none).
+func TestBuildCache_AzureCLILabelRecipeReadErrorIsUnverified(t *testing.T) {
+	f := newCacheBuildFixture(t, "docker", true)
+	writeFile(t, filepath.Join(f.e.AssetDir, "Dockerfile.base"), "FROM ubuntu:24.04\n")
+	if err := os.RemoveAll(filepath.Join(f.repo, ".cenci")); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, filepath.Join(f.repo, ".cenci"), "not a directory\n")
+	if _, err := os.Stat(filepath.Join(f.repo, ".cenci", "Dockerfile")); err == nil || os.IsNotExist(err) {
+		t.Fatalf("fixture must make the recipe read fail with a non-not-exist error, got %v", err)
+	}
+	f.refreshTag(t)
+	if err := f.build(); err != nil {
+		t.Fatalf("an unreadable recipe must not fail the label stamping: %v", err)
+	}
+	assertAzureCLILabel(t, f.calls(t), f.image, f.e.BaseTag, "unverified")
+	if got := strings.Count(f.e.Stderr.(*bytes.Buffer).String(), "Warning:"); got != 1 {
+		t.Errorf("Warning: count = %d, want exactly 1 (the existing drift probe); output:\n%s", got, f.e.Stderr.(*bytes.Buffer).String())
 	}
 }
 

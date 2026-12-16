@@ -15,10 +15,11 @@ import (
 // into an already-committed per-repo Dockerfile, and nothing says so. This
 // file implements a label-free, read-only comparison of the repo's committed
 // managed block against the installed fragments at freshness-check time (see
-// the plan's decision: Option 1 — no cenci.fragments-version label, no
-// build-argv change, so the check works day-one on already-built images and
-// survives a rebuild by construction, since BuildRepoImage never writes
-// .cenci/Dockerfile).
+// the plan's decision: Option 1 — no cenci.fragments-version label, so the
+// check works day-one on already-built images and survives a rebuild by
+// construction, since BuildRepoImage never writes .cenci/Dockerfile). Drift
+// itself is never a label; the cenci.tool.azure-cli build label (#1771) reuses
+// this file's block and fragment readers to record one tool's capability.
 //
 // Constraints (ticket #1048, owner comment 3):
 //  1. Bounded to the "# cenci:managed-begin" .. "# cenci:managed-end" region;
@@ -252,6 +253,45 @@ func containsNormalizedFragment(region, fragmentContent string) bool {
 	return strings.Contains(normalizeManagedContent(region), normalizeManagedContent(fragmentContent))
 }
 
+// readManagedRecipe reads a repo's committed .cenci/Dockerfile with the bounds
+// the managed-block readers share and returns its line-ending-normalized
+// content. A missing, non-regular (a directory or symlink) or oversized file is
+// ok=false with a nil error: none of those carry a managed block. Any other
+// failure (permission denied, ENOTDIR, a corrupt file, ...) is an error.
+func readManagedRecipe(path string) (content string, ok bool, err error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("checking repo Dockerfile %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxManagedDockerfileSize {
+		return "", false, nil
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("reading repo Dockerfile %s: %w", path, err)
+	}
+	return normalizeLineEndings(string(data)), true, nil
+}
+
+// loadFragment reads one installed <assetDir>/fragments/<name>.dockerfile with
+// its line endings normalized. Unlike loadFragments, which skips directories,
+// every failure here (including a missing file or a directory at that path) is
+// an error: the caller asked for this fragment by name.
+func loadFragment(assetDir, name string) (fragment, error) {
+	data, err := os.ReadFile(filepath.Join(assetDir, "fragments", name+".dockerfile"))
+	if err != nil {
+		return fragment{}, fmt.Errorf("reading sandbox fragment %s: %w", name, err)
+	}
+	return fragment{name: name, content: normalizeLineEndings(string(data))}, nil
+}
+
 // detectFragmentDrift compares repoRoot's committed <repoRoot>/.cenci/Dockerfile
 // managed block against every fragment installed under <assetDir>/fragments,
 // returning the installed fragment names (file basename without
@@ -265,28 +305,12 @@ func containsNormalizedFragment(region, fragmentContent string) bool {
 // unreadable fragments/ directory below, so warnFragmentDrift prints the same
 // one-line stderr probe-failure warning for either.
 func detectFragmentDrift(assetDir, repoRoot string) ([]string, error) {
-	dockerfilePath := filepath.Join(repoRoot, ".cenci", "Dockerfile")
-
-	info, err := os.Lstat(dockerfilePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("checking repo Dockerfile %s: %w", dockerfilePath, err)
-	}
-	if !info.Mode().IsRegular() || info.Size() > maxManagedDockerfileSize {
-		return nil, nil
+	content, ok, err := readManagedRecipe(filepath.Join(repoRoot, ".cenci", "Dockerfile"))
+	if err != nil || !ok {
+		return nil, err
 	}
 
-	data, err := os.ReadFile(dockerfilePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("reading repo Dockerfile %s: %w", dockerfilePath, err)
-	}
-
-	block, ok := extractManagedBlock(normalizeLineEndings(string(data)))
+	block, ok := extractManagedBlock(content)
 	if !ok {
 		return nil, nil
 	}

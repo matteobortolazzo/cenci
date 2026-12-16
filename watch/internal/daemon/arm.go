@@ -65,17 +65,18 @@ const (
 	// run at all for a reason other than the resolution budget expiring).
 	ReasonArmPaneUnresolvable = "tmux pane could not be resolved to a session"
 	// ReasonArmHostRepoNotFound is returned when the host repo cannot be
-	// matched (hostrepo.ErrNoMatch): on the arm path, the pane's bound
-	// container is not running, has no /workspace mount, or its origin does
-	// not name the request's repo (hostrepo.ResolveContainer, #1135); on
-	// stop/status, no running sandbox container's origin matches
-	// (hostrepo.Resolve).
+	// matched (hostrepo.ErrNoMatch): the verified launch's own container is not
+	// running, has no /workspace mount, or its origin does not name the
+	// request's repo (hostrepo.ResolveContainer) -- on the arm path through the
+	// pane binding (#1135), on stop/status through the pane binding or an
+	// Active refine-run record (#1835), where a record whose own repo is not
+	// the requested one is refused with it too, before any inspect.
 	ReasonArmHostRepoNotFound = "host repo could not be resolved"
 	// ReasonArmHostRepoAmbiguous maps hostrepo.ErrAmbiguous: more than one
 	// distinct host checkout matching the repo. Only hostrepo.Resolve's
-	// every-container scan can produce it; the arm path resolves the one bound
-	// container (#1135), so an arm is never refused with it, and stop/status
-	// accept a multi-match (#1390).
+	// every-container scan can produce it, and no daemon path calls it: arm and
+	// stop/status resolve the one container their verified launch records
+	// (#1135, #1835), so no request is refused with it today.
 	ReasonArmHostRepoAmbiguous = "host repo is ambiguous"
 	// ReasonArmHostRepoProbeFailed is returned when the host-repo resolution
 	// fails for any reason other than ErrNoMatch/ErrAmbiguous (a failed or

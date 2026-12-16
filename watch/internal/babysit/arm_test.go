@@ -93,7 +93,7 @@ func startSilentArmListener(t *testing.T) string {
 func TestRun_ForwardsArmRequestWhenSandboxed(t *testing.T) {
 	t.Setenv("CENCI_SANDBOX", "1")
 	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "")
-	t.Setenv("TMUX_PANE", "%7")
+	setFixtureIdentity(t)
 	dir := t.TempDir()
 
 	path := tempArmSocket(t)
@@ -147,8 +147,9 @@ func TestRun_ForwardsArmRequestWhenSandboxed(t *testing.T) {
 		t.Fatalf("arm requests received = %d, want exactly 1", len(gotReceived))
 	}
 	got := gotReceived[0]
-	if got.PR != "42" || got.Repo != "o/r" || got.Agent != "claude" || got.Interval != 15*time.Minute || got.TmuxPane != "%7" {
-		t.Errorf("arm request = %+v, want PR=42 Repo=o/r Agent=claude Interval=15m0s TmuxPane=%%7", got)
+	want := ipc.ArmRequest{PR: "42", Repo: "o/r", Agent: "claude", Interval: 15 * time.Minute, TmuxPane: fixturePane, TmuxSocket: fixtureSocket, LaunchID: fixtureLaunchID}
+	if got != want {
+		t.Errorf("arm request = %+v, want %+v", got, want)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -594,11 +595,31 @@ func TestRun_BareAckFromAnOldDaemonIsPendingNotWatched(t *testing.T) {
 
 // -- #1390: Stop and Status forwarded from the sandbox -----------------------
 
+// The launch identity the control fixtures export (#1835). Every test that
+// forwards sets the three variables explicitly, so a cenci-launched agent
+// session's ambient TMUX_PANE, CENCI_TMUX_SOCKET and CENCI_LAUNCH_ID never reach
+// a request.
+const (
+	fixturePane     = "%7"
+	fixtureSocket   = "/tmp/tmux-1000/cenci"
+	fixtureLaunchID = "0123456789abcdef0123456789abcdef"
+)
+
+// setFixtureIdentity exports the fixture's identity triple.
+func setFixtureIdentity(t *testing.T) {
+	t.Helper()
+	t.Setenv("TMUX_PANE", fixturePane)
+	t.Setenv("CENCI_TMUX_SOCKET", fixtureSocket)
+	t.Setenv(sandbox.LaunchIDEnvName, fixtureLaunchID)
+}
+
 // sandboxControlFixture puts the process in forwarding mode: CENCI_SANDBOX=1,
-// the gh repo lookup answered with "o/r", and armSocketPath pointed at path.
+// the identity triple exported, the gh repo lookup answered with "o/r", and
+// armSocketPath pointed at path.
 func sandboxControlFixture(t *testing.T, path string) {
 	t.Helper()
 	t.Setenv("CENCI_SANDBOX", "1")
+	setFixtureIdentity(t)
 	originalSocket := armSocketPath
 	armSocketPath = func() string { return path }
 	t.Cleanup(func() { armSocketPath = originalSocket })
@@ -667,8 +688,9 @@ func TestStop_SandboxAckPrintsHostMessageAndWritesNoLocalState(t *testing.T) {
 	if out != "Stopped babysitting PR #42 on the host.\n" {
 		t.Errorf("stdout = %q, want %q", out, "Stopped babysitting PR #42 on the host.\n")
 	}
-	if got.PR != "42" || got.Repo != "o/r" {
-		t.Errorf("stop request = %+v, want PR=42 Repo=o/r", got)
+	want := ipc.BabysitStopRequest{PR: "42", Repo: "o/r", TmuxPane: fixturePane, TmuxSocket: fixtureSocket, LaunchID: fixtureLaunchID}
+	if got != want {
+		t.Errorf("stop request = %+v, want PR, Repo and the identity triple: %+v", got, want)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("state dir has %d entries, want 0", len(entries))
@@ -872,14 +894,78 @@ func TestStatus_SandboxStateDirIsAcceptedAndIgnored(t *testing.T) {
 	if decoded != want {
 		t.Errorf("status = %+v, want %+v", decoded, want)
 	}
-	if got != (ipc.BabysitStatusRequest{PR: "42", Repo: "o/r"}) {
-		t.Errorf("status request = %+v, want only PR=42 Repo=o/r", got)
+	if want := (ipc.BabysitStatusRequest{PR: "42", Repo: "o/r", TmuxPane: fixturePane, TmuxSocket: fixtureSocket, LaunchID: fixtureLaunchID}); got != want {
+		t.Errorf("status request = %+v, want only PR, Repo and the identity triple: %+v", got, want)
 	}
 	if strings.Contains(fmt.Sprintf("%+v", got), dir) {
 		t.Errorf("status request %+v leaked the local state dir %q", got, dir)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("state dir has %d entries, want 0", len(entries))
+	}
+}
+
+// TestStop_StopStatusAndArmSendTheSameLaunchIdentity pins that a forwarded stop
+// and status carry exactly the identity triple forwardArm sends for the same
+// environment (#1835): one reader of TMUX_PANE, CENCI_TMUX_SOCKET and
+// CENCI_LAUNCH_ID, so the three kinds can never bind to different launches. The
+// values differ from the fixture's so a client that hard-coded them would fail.
+func TestStop_StopStatusAndArmSendTheSameLaunchIdentity(t *testing.T) {
+	const (
+		pane     = "%12"
+		socket   = "/tmp/tmux-1000/other"
+		launchID = "fedcba9876543210fedcba9876543210"
+	)
+	t.Setenv("TMUX_PANE", pane)
+	t.Setenv("CENCI_TMUX_SOCKET", socket)
+	t.Setenv(sandbox.LaunchIDEnvName, launchID)
+
+	path := tempArmSocket(t)
+	recv, err := ipc.NewEventReceiver(path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = recv.Close() })
+	var arm ipc.ArmRequest
+	var stop ipc.BabysitStopRequest
+	var status ipc.BabysitStatusRequest
+	recv.SetArmHandler(func(req ipc.ArmRequest) ipc.ArmResponse {
+		arm = req
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
+	})
+	recv.SetBabysitStopHandler(stopWith(ipc.BabysitStopResponse{OK: true}, &stop))
+	recv.SetBabysitStatusHandler(func(req ipc.BabysitStatusRequest) ipc.BabysitStatusResponse {
+		status = req
+		return ipc.BabysitStatusResponse{OK: true, Status: &ipc.BabysitStatus{PR: 42, Repo: "o/r"}}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go recv.Accept(ctx)
+	time.Sleep(10 * time.Millisecond)
+	originalSocket := armSocketPath
+	armSocketPath = func() string { return path }
+	t.Cleanup(func() { armSocketPath = originalSocket })
+
+	done := captureStdout(t)
+	_, armErr := forwardArm(Options{PR: "42", Agent: "claude", Interval: 15 * time.Minute}, "o/r")
+	stopErr := stopOnHost("o/r", "42")
+	statusErr := statusOnHost("o/r", "42", true)
+	_ = done()
+	for name, err := range map[string]error{"forwardArm": armErr, "stopOnHost": stopErr, "statusOnHost": statusErr} {
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	wantArm := [3]string{arm.TmuxPane, arm.TmuxSocket, arm.LaunchID}
+	if wantArm != [3]string{pane, socket, launchID} {
+		t.Fatalf("forwardArm identity = %v, want the exported triple (%q, %q, %q)", wantArm, pane, socket, launchID)
+	}
+	if got := [3]string{stop.TmuxPane, stop.TmuxSocket, stop.LaunchID}; got != wantArm {
+		t.Errorf("stop identity = %v, want forwardArm's %v", got, wantArm)
+	}
+	if got := [3]string{status.TmuxPane, status.TmuxSocket, status.LaunchID}; got != wantArm {
+		t.Errorf("status identity = %v, want forwardArm's %v", got, wantArm)
 	}
 }
 

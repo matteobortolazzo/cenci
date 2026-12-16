@@ -2283,9 +2283,6 @@ func TestForwardedArm_OtherRequestsAnsweredWhileOneArmWaits(t *testing.T) {
 	d := newArmSpawnTestDaemon()
 	d.armSpawn = d.hostArmSpawn
 	d.babysitStatus = hostBabysitStatus
-	origResolve := armResolveHostRepo
-	armResolveHostRepo = resolvesTo("/host/checkout")
-	t.Cleanup(func() { armResolveHostRepo = origResolve })
 	children := newHangingChildren(t, "o/r")
 	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), children.start)
 	children.reapOnCleanup(t)
@@ -2312,7 +2309,7 @@ func TestForwardedArm_OtherRequestsAnsweredWhileOneArmWaits(t *testing.T) {
 	}
 
 	began := time.Now()
-	status, err := ipc.SendBabysitStatus(socket, ipc.BabysitStatusRequest{PR: "42", Repo: "o/r"})
+	status, err := ipc.SendBabysitStatus(socket, ipc.BabysitStatusRequest(paneRequest("42", "o/r")))
 	if err != nil || !status.OK || status.Status == nil || status.Status.Supervision == nil || status.Status.Supervision.State != "requested" {
 		t.Fatalf("status during the wait = %+v (err %v), want an ack reporting the requested record", status, err)
 	}

@@ -23,6 +23,31 @@ const forwardedArmedFmt = "Babysitting PR #%d: request forwarded, the supervisor
 // sendArmRequest is a test seam over ipc.SendArmRequest, like armSocketPath.
 var sendArmRequest = ipc.SendArmRequest
 
+// forwardedLaunch is the sandbox launch identity a forwarded request carries
+// (#1135, #1835): the pane the client runs in, the tmux server socket that pane
+// lives on and the launch's own ID. The daemon binds the request to the pane's
+// host-written @cenci-launch-id (or, with no pane, to an active refine-run record
+// for the launch ID); it never trusts these values beyond that comparison.
+type forwardedLaunch struct {
+	pane     string
+	socket   string
+	launchID string
+}
+
+// forwardedIdentity reads the identity every forwarded request (arm, stop and
+// status) sends, from one place so the three kinds can never bind to different
+// launches. TMUX_PANE is the pane; the sandbox launcher exports the host
+// server's socket as CENCI_TMUX_SOCKET (the daemon validates it on receipt,
+// #1431) and this launch's ID per exec as CENCI_LAUNCH_ID (#1252). An unset
+// variable reads as empty.
+func forwardedIdentity() forwardedLaunch {
+	return forwardedLaunch{
+		pane:     os.Getenv("TMUX_PANE"),
+		socket:   os.Getenv("CENCI_TMUX_SOCKET"),
+		launchID: os.Getenv(sandbox.LaunchIDEnvName),
+	}
+}
+
 // armOnHost sends an arm request for o (with repo already resolved) to the
 // host daemon over the event socket and maps the reply onto the user-visible
 // outcomes (#1094, #1786):
@@ -57,18 +82,15 @@ func armOnHost(o Options, repo string) error {
 // success. The generation is the reply's. The error is what armOnHost returns.
 func forwardArm(o Options, repo string) (ArmResult, error) {
 	res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereForwarded}
+	id := forwardedIdentity()
 	req := ipc.ArmRequest{
-		PR:       o.PR,
-		Repo:     repo,
-		Agent:    o.Agent,
-		Interval: o.Interval,
-		TmuxPane: os.Getenv("TMUX_PANE"),
-		// The sandbox launcher exports the host server's socket as
-		// CENCI_TMUX_SOCKET; the daemon validates it on receipt (#1431).
-		TmuxSocket: os.Getenv("CENCI_TMUX_SOCKET"),
-		// The launcher exports this launch's ID per exec (#1252); the daemon
-		// binds the request to the pane's host-written @cenci-launch-id (#1135).
-		LaunchID: os.Getenv(sandbox.LaunchIDEnvName),
+		PR:         o.PR,
+		Repo:       repo,
+		Agent:      o.Agent,
+		Interval:   o.Interval,
+		TmuxPane:   id.pane,
+		TmuxSocket: id.socket,
+		LaunchID:   id.launchID,
 	}
 
 	resp, err := sendArmRequest(armSocketPath(), req)
@@ -129,7 +151,10 @@ func forwardArm(o Options, repo string) (ArmResult, error) {
 //     command is printed. Re-running it is safe.
 func stopOnHost(repo, pr string) error {
 	hostCmd := "cenci babysit stop " + pr
-	resp, err := ipc.SendBabysitStop(armSocketPath(), ipc.BabysitStopRequest{PR: pr, Repo: repo})
+	id := forwardedIdentity()
+	resp, err := ipc.SendBabysitStop(armSocketPath(), ipc.BabysitStopRequest{
+		PR: pr, Repo: repo, TmuxPane: id.pane, TmuxSocket: id.socket, LaunchID: id.launchID,
+	})
 	if err != nil {
 		if errors.Is(err, ipc.ErrArmUndelivered) {
 			return fmt.Errorf("not stopped: no cenci daemon reachable on the host event socket; run `%s` from a host tmux pane: %w", hostCmd, err)
@@ -151,7 +176,10 @@ func stopOnHost(repo, pr string) error {
 // reason (#1711); jsonOnly leaves it out.
 func statusOnHost(repo, pr string, jsonOnly bool) error {
 	hostCmd := "cenci babysit status " + pr
-	resp, err := ipc.SendBabysitStatus(armSocketPath(), ipc.BabysitStatusRequest{PR: pr, Repo: repo})
+	id := forwardedIdentity()
+	resp, err := ipc.SendBabysitStatus(armSocketPath(), ipc.BabysitStatusRequest{
+		PR: pr, Repo: repo, TmuxPane: id.pane, TmuxSocket: id.socket, LaunchID: id.launchID,
+	})
 	if err != nil {
 		if errors.Is(err, ipc.ErrArmUndelivered) {
 			return fmt.Errorf("status unavailable: no cenci daemon reachable on the host event socket; run `%s` from a host tmux pane: %w", hostCmd, err)

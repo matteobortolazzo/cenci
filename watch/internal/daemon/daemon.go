@@ -15,6 +15,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/reap"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc"
@@ -216,13 +217,20 @@ type Daemon struct {
 	binds chan bindCall
 
 	// babysitStop and babysitStatus are the injectable seams a validated,
-	// host-matched stop/status request delegates to (#1390). They run on the
-	// connection goroutine. newDaemon leaves them inert (they report
+	// launch-verified stop/status request delegates to (#1390, #1835). They run
+	// on the connection goroutine. newDaemon leaves them inert (they report
 	// "babysit control unavailable"); installHostSeams wires the real
-	// babysit.StopRepo/StatusRepo, which read and remove host state and signal
-	// host processes.
+	// babysit.StopForwarded/StatusForwarded, which read and remove host state
+	// and signal host processes, refusing a state recorded for another repo.
 	babysitStop   func(repo string, pr int) error
 	babysitStatus func(repo string, pr int) (ipc.BabysitStatus, error)
+
+	// babysitLaunchLookup finds the Active refine-run record carrying a paneless
+	// stop/status request's launch ID (#1835, refinerun.Store.LookupLaunch). It
+	// runs on the connection goroutine. newDaemon leaves it inert (never a match,
+	// so a paneless request is refused with the launch-unverified reason);
+	// installHostSeams wires the real store, resolved on each call.
+	babysitLaunchLookup func(ctx context.Context, launchID string) (refinerun.LaunchMatch, error)
 
 	// tmuxSocketDir resolves the directory a hook event's tmux_socket must live
 	// directly under to be trusted (#1429). Production is tmux.TrustedSocketDir;
@@ -251,11 +259,12 @@ func newDaemon(cfg config.Config, fe frontend.Frontend, events <-chan ipc.HookEv
 		closeGuard: func(ticket string) (bool, string) {
 			return babysit.BlocksClose(ticket, "", "")
 		},
-		armSpawn:       defaultArmSpawn,
-		babysitStop:    defaultBabysitStop,
-		babysitStatus:  defaultBabysitStatus,
-		tmuxSocketDir:  tmux.TrustedSocketDir,
-		tmuxSocketFile: tmux.CheckSocketFile,
+		armSpawn:            defaultArmSpawn,
+		babysitStop:         defaultBabysitStop,
+		babysitStatus:       defaultBabysitStatus,
+		babysitLaunchLookup: defaultBabysitLaunchLookup,
+		tmuxSocketDir:       tmux.TrustedSocketDir,
+		tmuxSocketFile:      tmux.CheckSocketFile,
 		// cleanupReader, cleanupInventory and cleanupRevalidate stay nil here:
 		// installHostSeams installs the real ones.
 		cleanupEnabled: ticketstate.CleanupEnabled,
@@ -284,15 +293,16 @@ func (d *Daemon) attachReceiver(recv *ipc.EventReceiver) {
 // installHostSeams installs the daemon's real host-side seams, the ones that
 // shell out or signal processes: the babysit-arm resolver/spawn (#1095), its
 // capability predicate (#1215), the babysit-stop / babysit-status seams
-// (#1390, TestInstallHostSeams_InstallsTheRealBabysitControlSeams pins them),
+// (#1390) and their refine-run launch lookup (#1835;
+// TestInstallHostSeams_InstallsTheRealBabysitControlSeams pins all three),
 // and the window-process killer (#1253, its diagnostics going to the daemon
 // log), and the window-cleanup pass's ticket reader and resolver factory
 // (#1251) with its retained-window inventory and revalidation readers (#1458),
 // and the worktree-cleanup pass's outcome reader, resolver factory,
 // tmux pane lister, sandbox gate and registry and user-config paths (#1267),
 // and the babysit attention scan's hold reader (#1711).
-// newDaemon leaves them inert -- the arm and stop/status seams nack,
-// procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
+// newDaemon leaves them inert -- the arm and stop/status seams nack, the launch
+// lookup never matches, procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
 // babysitHolds and worktreeReader are nil -- so newDaemon-based
 // tests never shell out, read the babysit state directory or signal real
 // processes. Run is the only production caller,
@@ -306,6 +316,7 @@ func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) 
 	d.armCapable = armCapable
 	d.babysitStop = hostBabysitStop
 	d.babysitStatus = hostBabysitStatus
+	d.babysitLaunchLookup = hostBabysitLaunchLookup
 	d.procKiller = windowproc.New(log.Writer())
 	d.cleanupReader = &ticketstate.Reader{}
 	d.newCleanupResolver = func() repoResolver { return &ticketstate.Resolver{} }
