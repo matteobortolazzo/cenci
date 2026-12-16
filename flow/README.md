@@ -87,7 +87,9 @@ interactive worker through `cenci open` and answers routine questions using your
 constraints and repository evidence. It leaves human approvals with you and
 reports specific improvements to cenci as it goes. With `through merge and pull`,
 it follows the repo's merge policy, verifies the merge on GitHub and fast-forwards
-your clean, idle local default branch. No new daemon or setup change is needed.
+your clean, idle local default branch. A stage that can start `babysit` needs
+a live, ungrouped host tmux session you can attach to. Keep it available for
+repair windows. Without a verified target the coordinator hands off that stage.
 
 For [L stories](skills/orchestrate/references/coordinate.md#l-stories), the
 coordinator keeps repetitive work such as updating callers after an API rename

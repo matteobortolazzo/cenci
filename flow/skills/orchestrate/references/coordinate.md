@@ -40,11 +40,17 @@ session lets you check the client, model, plugin and guard guidance before
 sending a workflow. If the requested model is unavailable, report it.
 Never silently substitute another model.
 
-Use an interactive PTY you control. If the user needs to join or the client
-cannot drive a PTY directly, open a dedicated window on the verified host
-cenci tmux server. For the default server and session use the following,
-substituting the verified main checkout, installed helper path, client and
-access choice from your client procedure.
+Use a direct PTY only for a stage that cannot arm `babysit` and that you can
+control and share as needed. Otherwise, before sending the workflow, open
+a dedicated window on the verified host cenci tmux server. This includes
+ticket implementation that can publish and auto-arm, even through lean
+planning, fresh apply or recovery. A sandbox cannot forward an arm from a
+direct PTY. Verify the trusted socket and server PID. Check the exact name
+of a live, ungrouped session that the user can attach to. If unavailable,
+hand off before launch.
+
+For the default server and session use the following, substituting the verified
+main checkout, installed helper path, client and approved access choice.
 
 ```bash
 tmux -L cenci new-window -dP -F '#{pane_id}' -t '=cenci:' -c "<main-checkout>" bash "<installed-helper>" claude standard
@@ -54,8 +60,15 @@ Keep the returned pane ID. The tmux server supplies the environment here.
 Never paste credentials into tmux. To hand control to the user, give the
 verified session and window ID. From outside tmux the default server accepts
 `tmux -L cenci attach -t '=cenci:@N'` with that window ID.
-If neither terminal route works, prepare the handoff.
+Keep that session available for repair windows after the worker exits.
 Never feed an interactive prompt to a one-shot print or exec job.
+
+For a supervised sandbox stage, including reuse of an existing worker,
+verify the launch identity as in **Answer the live question** before sending
+the task and again before publication or arm. The launcher must supply
+`TMUX_PANE`, `CENCI_TMUX_SOCKET` and `CENCI_LAUNCH_ID` matching that pane,
+server and launch. Compare privately and never fabricate or override them.
+If unverified, stop the transition and hand off to the host.
 
 If already inside cenci (`CENCI_SANDBOX=1`), stay there. Use the installed procedure
 in place when supported. For any existing worker, verify its launch record,
@@ -198,11 +211,28 @@ the persisted result and the stopping point before giving the next instruction.
 4. **Supervise.** Check `repo`, `pr`, `status`, holds and `supervisorLive`
    with `cenci babysit status <pr>`. Let a live supervisor own repair and
    retries. A missing supervisor and an unreadable status both exit 1. Only
-   the explicit no-supervisor response proves absence. If supervision is
-   requested and confirmed absent, use the native `babysit` procedure with
-   `--json`. Only `confirmed` and `duplicate` indicate
-   success. Reconcile `pending`, `unknown`, `refused` or invalid results with
-   live host status before proceeding. Respect explicit stops and retry caps.
+   the explicit no-supervisor response proves absence. Respect explicit stops
+   and retry caps. Reconcile `pending`, `unknown`, `refused` or invalid results
+   with live host status before proceeding. Never race an in-flight arm.
+
+   For an existing PR or a failed sandbox handoff, arm only if requested
+   and confirmed absent. Use the native `babysit` procedure from a verified
+   host tmux pane in the right checkout. Recheck the target as in **Open a
+   worker**. Pass that exact session and absolute socket explicitly, for example
+   `cenci babysit <pr> --agent <agent> --session "<session>" --tmux-socket "<socket>" --json`.
+   Include the resolved interval when set. If unavailable, hand off instead.
+
+   Only `confirmed` and `duplicate` mean watched. They do not prove a repair
+   target. A host arm outside tmux can confirm without one. Check that the
+   receipt's `where` matches the route (`host` or `forwarded`). Require live
+   host status for the same PR and repo, `supervisorLive` true, a
+   `supervision.state` of `confirmed` and a positive `supervision.generation`
+   matching the original arm. Recheck that arm's session and socket before
+   relying on repair. A duplicate keeps the earlier target. If the evidence
+   is missing or inconsistent, the target disappeared or `launch target missing`
+   is reported, observe only and report the gap. To avoid competing writers,
+   never reset or re-arm a live supervisor.
+
    For manual feedback outside supervision use `address-review` and verify
    the fix, reply and new head.
 5. **Merge.** Let babysit apply its existing policy. Never add a grant,
