@@ -2,6 +2,7 @@ package babysit
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8947,5 +8948,478 @@ func TestRefuseForwarded_OnlyTheArmsOwnGeneration(t *testing.T) {
 	}
 	if err := RefuseForwarded(newer, "the supervisor process could not be started"); err != nil {
 		t.Errorf("RefuseForwarded of its own generation: %v", err)
+	}
+}
+
+// -- #1848: the recovery start --------------------------------------------------
+
+// crashedAndClaimed seeds o/r PR 42 as a supervisor that died after confirming
+// (a confirmed record whose owner is gone, and a readable state file), claims it as
+// this process and returns the claimed generation.
+func (e *armEnv) crashedAndClaimed(t *testing.T) int64 {
+	t.Helper()
+	owner := procID{PID: probeFakePID, Start: "5"}
+	stubSupervisionProbe(t).set(owner.PID, probeAnswer{})
+	seedRecordFor(t, e, supConfirmed, owner)
+	writeRunningState(t, e)
+	rec, err := e.sup().claimRecovery("o/r", "42", 1, selfProc())
+	if err != nil {
+		t.Fatalf("claimRecovery: %v", err)
+	}
+	return rec.Generation
+}
+
+// forbidRepoLookup fails the test on any `gh repo` call: a recovery start is handed
+// its repository.
+func forbidRepoLookup(t *testing.T) {
+	t.Helper()
+	base := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if len(args) > 0 && args[0] == "repo" {
+			t.Errorf("a recovery start ran gh %v", args)
+		}
+		return base(args...)
+	}
+}
+
+// #1848 P5: a start refuses, with no spawn and no write to the supervision record
+// or the state file, when it is not a host start, when the state file cannot seed a
+// supervisor, or when the record is no longer the requested one at the claimed
+// generation.
+func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
+	cases := []struct {
+		name     string
+		env      map[string]string
+		once     bool
+		direct   bool   // startClaimed with the arm's options instead of startRecovery
+		pr       string // startRecovery's PR argument, "42" when empty
+		reason   string // the fixed refusal reason, reasonClaimMovedOn when empty
+		genDelta int64
+		prep     func(t *testing.T, e *armEnv, gen int64)
+	}{
+		{name: "inside a sandbox", env: map[string]string{"CENCI_SANDBOX": "1"}, direct: true, reason: reasonRecoveryHostOnly},
+		{name: "inside a supervisor", env: map[string]string{"CENCI_BABYSIT_SUPERVISOR": "1"}, direct: true, reason: reasonRecoveryHostOnly},
+		{name: "with --once", once: true, direct: true, reason: reasonRecoveryHostOnly},
+		{name: "a PR that is not a plain number", pr: "1/../../x", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
+			// The traversed path is a decodable state file outside dir: only the key guard refuses it.
+			if err := save(statePath(e.dir, "o/r", "1/../../x"), State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "no state file", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
+			if err := os.Remove(statePath(e.dir, "o/r", "42")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unreadable state file", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
+			if err := os.WriteFile(statePath(e.dir, "o/r", "42"), []byte("{broken"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "stopped state file", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
+			if err := save(statePath(e.dir, "o/r", "42"), State{PR: "42", Repo: "o/r", Status: "stopped"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record stopped after the claim", prep: func(t *testing.T, e *armEnv, _ int64) { recordStopped(e.dir, "o/r", "42") }},
+		{name: "record confirmed by a live owner", prep: func(t *testing.T, e *armEnv, gen int64) {
+			if err := e.sup().confirm("o/r", "42", gen, selfProc()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record refused", prep: func(t *testing.T, e *armEnv, gen int64) {
+			if err := e.sup().refuse("o/r", "42", gen, "no free slot"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record superseded by a newer arm", prep: func(t *testing.T, e *armEnv, gen int64) {
+			if err := e.sup().stop("o/r", "42", gen, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := e.sup().request("o/r", "42", originOf("", selfProc()), selfProc()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "claimed generation behind the record", genDelta: -1},
+		{name: "claimed generation ahead of the record", genDelta: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			gen := e.crashedAndClaimed(t)
+			e.await(waitConfirmed)
+			forbidRepoLookup(t)
+			if tc.prep != nil {
+				tc.prep(t, e, gen)
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			recordBefore, _ := os.ReadFile(e.recordPath())
+			stateBefore, _ := os.ReadFile(statePath(e.dir, "o/r", "42"))
+
+			var res ArmResult
+			var err error
+			if tc.direct {
+				o := e.opts()
+				o.Once = tc.once
+				res, err = startClaimed(o, "o/r", gen)
+			} else {
+				res, err = startRecovery(e.dir, "o/r", cmp.Or(tc.pr, "42"), gen+tc.genDelta)
+			}
+
+			if err == nil || res.Outcome != OutcomeRefused || res.Reason != cmp.Or(tc.reason, reasonClaimMovedOn) {
+				t.Errorf("start = %+v, %v; want a refusal with reason %q", res, err, cmp.Or(tc.reason, reasonClaimMovedOn))
+			}
+			if e.started.Load() != 0 {
+				t.Errorf("supervisors started = %d, want 0", e.started.Load())
+			}
+			if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(after, recordBefore) {
+				t.Errorf("supervision record = %q, want it byte-identical to %q", after, recordBefore)
+			}
+			if after, _ := os.ReadFile(statePath(e.dir, "o/r", "42")); !bytes.Equal(after, stateBefore) {
+				t.Errorf("state file = %q, want it byte-identical to %q", after, stateBefore)
+			}
+		})
+	}
+}
+
+// recoveryFixture is o/r PR 42 after its supervisor crashed (#1848 P4, P5): a state
+// file full of budgets and holds, the dead supervisor's lock, a confirmed record
+// whose owner is gone, and a recovery claim of the next generation. The supervisor
+// child is never spawned; the test runs it in this process from the captured argv
+// and environment.
+type recoveryFixture struct {
+	e       *ciCapEnv
+	pre     State
+	claimed int64
+	started int
+	cmd     *exec.Cmd
+}
+
+// preservedFields are the eight state-file fields P4 names.
+type preservedFields struct {
+	FixAttempts, ConflictFixAttempts int
+	CIRepairPaused                   bool
+	HoldReason                       string
+	HeadMoveHold                     *headMoveHold
+	PendingKeys                      []string
+	ActorHeldKeys                    map[string]string
+	BranchUpdate                     *branchUpdate
+}
+
+func preservedOf(s State) preservedFields {
+	return preservedFields{s.FixAttempts, s.ConflictFixAttempts, s.CIRepairPaused, s.HoldReason, s.HeadMoveHold, s.PendingKeys, s.ActorHeldKeys, s.BranchUpdate}
+}
+
+// newRecoveryFixture leaves the lock naming lockOwner. The PR is unchanged and
+// conflicting at head-a, so the child's first tick launches nothing and only
+// observes: its ticks never lift a cap, a hold or a pending key.
+func newRecoveryFixture(t *testing.T, lockOwner *fixtureProc) *recoveryFixture {
+	t.Helper()
+	e := newCICapEnv(t,
+		ciCapStep{view: ciCapOpen("head-a", rwIssue)}, // the start's own pr view
+		ciCapStep{view: ciCapDirty("head-a", rwIssue), checks: ciCapFailing, comments: hdInlineComment, discussion: "[]"}, // the child's first tick
+	)
+	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "")
+	// The recorded launch target stays missing, so the first tick keeps the hold.
+	e.sessionUp = func(int) bool { return false }
+	base := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if len(args) > 1 && args[0] == "api" && (args[1] == "user" || args[1] == "graphql") {
+			if out, err, ok := ghPathAnswer(args); ok {
+				return out, "", err
+			}
+			// Comment 7's thread is resolved by the automation login: an actor hold.
+			return resolvedThreadBy(7, defaultAutomationLogin, "reviewer"), "", nil
+		}
+		return base(args...)
+	}
+
+	pre := State{
+		SchemaVersion: stateSchemaVersion, PR: "42", Repo: "o/r", Agent: "claude",
+		IntervalSeconds: 300, CurrentDelaySeconds: 300, Status: "needs-input", PID: lockOwner.pid,
+		LaunchSession: "work", LaunchDir: ownedRepoDir,
+		LastHeadSHA: "head-a", LastRepairedSHA: "head-a", CIStatus: ciStatusFailing,
+		FixAttempts: fixCap, RepairPending: true, CIRepairPaused: true, CICapNotified: true,
+		ConflictFixAttempts: fixCap, ConflictNotifiedSHA: "head-a", ConflictRepairSHA: "head-a",
+		TargetGoneTicks: targetGoneCap, HoldReason: reasonLaunchTargetMissing, HoldDetail: "session \"work\" is gone",
+		HeadMoveHold:  &headMoveHold{HeadSHA: "head-a", Nonce: "n-1", RaisedAt: time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)},
+		PendingKeys:   []string{"comment:7"},
+		LaunchedKeys:  []string{"comment:7"},
+		ActorHeldKeys: map[string]string{"comment:7": defaultAutomationLogin},
+		BranchUpdate:  &branchUpdate{HeadSHA: "head-a", BaseSHA: "base-a", Outcome: branchUpdateFailed, FailedAttempts: branchUpdateCap, AttemptedAt: time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)},
+	}
+	if err := save(e.path, pre); err != nil {
+		t.Fatal(err)
+	}
+	pre = mustReadState(t, e.path)
+	writeLock(t, e.path+".lock", lockOwner.pid)
+
+	crashed := procID{PID: probeFakePID, Start: "5"}
+	stubSupervisionProbe(t).set(crashed.PID, probeAnswer{})
+	requester := procID{PID: probeFakeRequesterID, Start: "1"}
+	sup := openSupervision(e.dir)
+	if _, _, err := sup.request("o/r", "42", originOf("", requester), requester); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.confirm("o/r", "42", 1, crashed); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := sup.claimRecovery("o/r", "42", 1, selfProc())
+	if err != nil {
+		t.Fatalf("claimRecovery: %v", err)
+	}
+
+	f := &recoveryFixture{e: e, pre: pre, claimed: claim.Generation}
+	originalStart, originalAwait := startSupervisor, awaitConfirmation
+	t.Cleanup(func() { startSupervisor, awaitConfirmation = originalStart, originalAwait })
+	startSupervisor = func(cmd *exec.Cmd) error { f.started++; f.cmd = cmd; return nil }
+	// The wait runs out: the record is left pending and the child confirms it.
+	awaitConfirmation = func(*supervisionStore, string, string, int64, *exec.Cmd) waitResult { return waitTimeout }
+	return f
+}
+
+func (f *recoveryFixture) start() (ArmResult, error) {
+	return startRecovery(f.e.dir, "o/r", "42", f.claimed)
+}
+
+// argvOptions is the Options the supervisor child would parse from its argv.
+func argvOptions(t *testing.T, args []string) Options {
+	t.Helper()
+	if len(args) < 3 || args[1] != "babysit" {
+		t.Fatalf("supervisor argv %q is not `babysit <pr> ...`", args)
+	}
+	o := Options{PR: args[2]}
+	for i := 3; i+1 < len(args); i += 2 {
+		v := args[i+1]
+		switch args[i] {
+		case "--agent":
+			o.Agent = v
+		case "--interval":
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				t.Fatalf("--interval %q: %v", v, err)
+			}
+			o.Interval = d
+		case "--state-dir":
+			o.StateDir = v
+		case "--session":
+			o.Session = v
+		case "--dir":
+			o.Dir = v
+		case "--tmux-socket":
+			o.TmuxSocket = v
+		default:
+			t.Fatalf("unexpected supervisor flag %q in %q", args[i], args)
+		}
+	}
+	return o
+}
+
+// runChild runs the captured supervisor child in this process, with its environment
+// and argv, until its first wait, and returns the state it saved.
+func (f *recoveryFixture) runChild(t *testing.T) State {
+	t.Helper()
+	if f.cmd == nil {
+		t.Fatal("no supervisor was started")
+	}
+	for _, kv := range f.cmd.Env {
+		if k, v, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "CENCI_BABYSIT_") {
+			t.Setenv(k, v)
+		}
+	}
+	o := argvOptions(t, f.cmd.Args)
+	f.e.killAtSleep = 1
+	killed := false
+	var runErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(ciCapKill); !ok {
+					panic(r)
+				}
+				killed = true
+			}
+		}()
+		runErr = Run(o)
+	}()
+	f.e.killAtSleep = 0
+	if !killed {
+		t.Fatalf("the supervisor returned before its first wait (Run returned: %v)", runErr)
+	}
+	return mustReadState(t, f.e.path)
+}
+
+// #1848 P4: a recovery start runs the supervisor over the PR's existing state file
+// with its recorded agent, interval and launch target, and after the first tick on
+// an unchanged PR the eight budget and hold fields equal their pre-crash values.
+func TestRecoveryStartKeepsEveryBudgetAndHold(t *testing.T) {
+	f := newRecoveryFixture(t, startUnrelatedFixture(t))
+	want := preservedOf(f.pre)
+	if want.FixAttempts == 0 || want.ConflictFixAttempts == 0 || !want.CIRepairPaused || want.HoldReason == "" ||
+		want.HeadMoveHold == nil || len(want.PendingKeys) == 0 || len(want.ActorHeldKeys) == 0 || want.BranchUpdate == nil {
+		t.Fatalf("fixture = %+v, want every one of the eight fields non-zero", want)
+	}
+
+	if _, err := f.start(); err == nil || f.started != 1 {
+		t.Fatalf("start = %v with %d supervisors started, want one start whose wait ran out", err, f.started)
+	}
+	for flag, value := range map[string]string{"--agent": "claude", "--interval": "5m0s", "--session": "work", "--dir": ownedRepoDir, "--state-dir": f.e.dir} {
+		assertFlagValue(t, f.cmd.Args, flag, value)
+	}
+	post := f.runChild(t)
+
+	if got := preservedOf(post); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the first tick = %+v, want the pre-crash %+v", got, want)
+	}
+}
+
+// #1848 P5: a recovery start is given its repository and the claimed generation (no
+// gh repo view), clears the dead supervisor's lock without signalling anything or
+// stopping the record, and its child confirms exactly the claimed generation.
+func TestRecoveryStartTakesRepoAndGenerationAndNeverStops(t *testing.T) {
+	bystander := startUnrelatedFixture(t) // the pid the dead supervisor's lock now names
+	f := newRecoveryFixture(t, bystander)
+
+	res, _ := f.start()
+
+	if f.started != 1 || res.Generation != f.claimed || res.Repo != "o/r" {
+		t.Fatalf("start = %+v with %d supervisors started, want one for o/r at generation %d", res, f.started, f.claimed)
+	}
+	if f.e.ghCalled("repo") {
+		t.Errorf("a recovery start ran gh repo view: %v", f.e.calls)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("%s=%d", envGeneration, f.claimed), envRepo + "=o/r", "CENCI_BABYSIT_SUPERVISOR=1",
+	} {
+		if !slices.Contains(f.cmd.Env, want) {
+			t.Errorf("supervisor env lacks %q", want)
+		}
+	}
+	if _, err := os.Stat(f.e.path + ".lock"); !os.IsNotExist(err) {
+		t.Errorf("the dead supervisor's lock still exists (stat err %v)", err)
+	}
+	requireStillRunning(t, bystander)
+
+	f.runChild(t)
+
+	rec, _, err := openSupervision(f.e.dir).read("o/r", "42")
+	if err != nil || rec.State != supConfirmed || rec.Generation != f.claimed || rec.Owner != selfProc() {
+		t.Errorf("record = %+v, %v; want confirmed at the claimed generation %d by the child", rec, err, f.claimed)
+	}
+	requireStillRunning(t, bystander)
+}
+
+// #1848 P5: a lock naming a live supervisor of the PR refuses the start and spawns
+// nothing; the live supervisor is not signalled.
+func TestRecoveryStartRefusesAndSignalsNothingForALiveLock(t *testing.T) {
+	owner := startOwnedFixture(t, false)
+	f := newRecoveryFixture(t, owner)
+
+	res, err := f.start()
+
+	if err == nil || res.Outcome != OutcomeRefused {
+		t.Errorf("start = %+v, %v; want a refusal", res, err)
+	}
+	if f.started != 0 {
+		t.Errorf("supervisors started = %d, want 0", f.started)
+	}
+	requireStillRunning(t, owner)
+	// A failed recovery start is never terminal: the record stays claimable.
+	rec, _, rerr := openSupervision(f.e.dir).read("o/r", "42")
+	if rerr != nil || rec.State != supPending || rec.Generation != f.claimed {
+		t.Errorf("record = %+v, %v; want pending at the claimed generation %d, never refused", rec, rerr, f.claimed)
+	}
+}
+
+// #1848 Q5: a recovery start that fails (the process cannot start, the child exits
+// before confirming, the wait runs out) consumes one attempt and leaves the record
+// claimable, never refused or stopped, so a later claim starts again until the
+// persisted budget of three launches is spent. The caller claims, records the
+// attempt, then starts; a failed start never refunds it.
+func TestRecoveryFailedStartConsumesAttempt(t *testing.T) {
+	const launches = 3
+	base := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	modes := []struct {
+		name string
+		fail func(e *armEnv)
+	}{
+		{"the process cannot be started", func(e *armEnv) {
+			startSupervisor = func(*exec.Cmd) error { e.started.Add(1); return errors.New("exec failed") }
+		}},
+		{"the child exits before it confirms", func(e *armEnv) { e.await(waitChildExited) }},
+		{"the confirmation wait runs out", func(e *armEnv) { e.await(waitTimeout) }},
+	}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			now := pinSupervisionNow(t, base)
+			gen := e.crashedAndClaimed(t)
+			m.fail(e)
+			budget := openRecoveryBudget(e.dir)
+
+			for launch := 1; launch <= launches; launch++ {
+				if launch > 1 {
+					// The previous claim's arming grace ran out, so its requester no
+					// longer holds the arm in flight.
+					*now = now.Add(armingLivenessGrace + time.Second)
+					claim, err := e.sup().claimRecovery("o/r", "42", gen, selfProc())
+					if err != nil {
+						t.Fatalf("launch %d: claimRecovery of the failed start's record: %v", launch, err)
+					}
+					gen = claim.Generation
+				}
+				if err := budget.record("o/r", "42", budgetNext); err != nil {
+					t.Fatalf("launch %d: record: %v", launch, err)
+				}
+
+				res, err := startRecovery(e.dir, "o/r", "42", gen)
+
+				if err == nil || res.Outcome == OutcomeConfirmed {
+					t.Fatalf("launch %d: start = %+v, %v; want a failure", launch, res, err)
+				}
+				got, exists, rerr := e.sup().read("o/r", "42")
+				if rerr != nil || !exists || got.Generation != gen || got.State != supPending {
+					t.Fatalf("launch %d: record = %+v (%v); want pending at generation %d, claimable again", launch, got, rerr, gen)
+				}
+				if _, serr := os.Stat(statePath(e.dir, "o/r", "42")); serr != nil {
+					t.Errorf("launch %d: the state file is gone: %v", launch, serr)
+				}
+				requireAttempts(t, budget, "o/r", "42", launch)
+			}
+			if e.started.Load() != launches {
+				t.Errorf("supervisors started = %d, want %d", e.started.Load(), launches)
+			}
+			requireAttempts(t, budget, "o/r", "42", launches)
+
+			// The budget fails closed: a fourth launch is refused by record with the
+			// fixed sentinel, leaves the file as it was, and so is never started.
+			*now = now.Add(armingLivenessGrace + time.Second)
+			if _, err := e.sup().claimRecovery("o/r", "42", gen, selfProc()); err != nil {
+				t.Fatalf("fourth claim: %v", err)
+			}
+			before := readFileBytes(t, budgetFile(e.dir, "o/r", "42"))
+			err := budget.record("o/r", "42", budgetNext)
+			if !errors.Is(err, errRecoveryBudgetExhausted) || err.Error() != "recovery attempts exhausted" {
+				t.Fatalf("fourth record = %v, want exactly `recovery attempts exhausted`", err)
+			}
+			if after := readFileBytes(t, budgetFile(e.dir, "o/r", "42")); !bytes.Equal(after, before) {
+				t.Errorf("attempt file = %q, want it unchanged from %q", after, before)
+			}
+			if e.started.Load() != launches {
+				t.Errorf("supervisors started = %d after the refused record, want still %d", e.started.Load(), launches)
+			}
+			requireAttempts(t, budget, "o/r", "42", launches)
+
+			// A confirmed live owner returns the count to 0, so launches are possible again.
+			if err := budget.settle("o/r", "42", budgetRec(supConfirmed, selfProc(), "o/r", 42)); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			requireAttempts(t, budget, "o/r", "42", 0)
+			if err := budget.record("o/r", "42", budgetNext); err != nil {
+				t.Errorf("record after the reset = %v, want a launch to be possible again", err)
+			}
+		})
 	}
 }

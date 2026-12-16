@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -714,4 +715,235 @@ func TestCrashAfterRequestedIsReportedAndSupersededByTheNextArm(t *testing.T) {
 		t.Fatalf("next Arm = %+v, %v; want confirmed generation 2", res, err)
 	}
 	e.requireRecord(supConfirmed, 2)
+}
+
+// #1848 P1, P2, P41: a recovery claim writes `requested` at the next generation, as
+// the claimer with a process origin, only when the record still carries the
+// generation the scan read and is neither a live owner, an arm in flight, stopped
+// nor refused. Every other row returns its sentinel and leaves the file
+// byte-identical; the written record keeps schema 1 and exactly supervisionKeys.
+func TestClaimRecovery(t *testing.T) {
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	proc := procID{PID: probeFakePID, Start: "5"}
+	live, gone, reused := probeAnswer{start: "5", alive: true}, probeAnswer{}, probeAnswer{start: "99", alive: true}
+	cases := []struct {
+		name    string
+		state   string // "" seeds no record
+		answer  probeAnswer
+		elapsed time.Duration
+		prep    func(t *testing.T, e *armEnv)
+		want    error // nil: claimed
+	}{
+		{"requested, requester gone", supRequested, gone, time.Second, nil, nil},
+		{"requested, live requester past the arming grace", supRequested, live, armingLivenessGrace + time.Second, nil, nil},
+		{"pending, child gone", supPending, gone, 0, nil, nil},
+		{"confirmed, owner gone", supConfirmed, gone, 0, nil, nil},
+		{"confirmed, owner pid reused by another process", supConfirmed, reused, 0, nil, nil},
+
+		{"confirmed, live owner", supConfirmed, live, 0, nil, errSupervisionStale},
+		{"requested, live requester inside the arming grace", supRequested, live, armingLivenessGrace - time.Second, nil, errSupervisionStale},
+		{"pending, live child", supPending, live, 0, nil, errSupervisionStale},
+		{"generation moved on since the scan", supRequested, gone, time.Second, func(t *testing.T, e *armEnv) {
+			if _, _, err := e.sup().request("o/r", "42", originOf("", proc), proc); err != nil {
+				t.Fatal(err)
+			}
+		}, errSupervisionStale},
+		{"stopped, owner gone", supConfirmed, gone, 0, func(t *testing.T, e *armEnv) {
+			if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+		}, errSupervisionStale},
+		{"refused, requester gone", supRequested, gone, time.Second, func(t *testing.T, e *armEnv) {
+			if err := e.sup().refuse("o/r", "42", 1, "no free slot"); err != nil {
+				t.Fatal(err)
+			}
+		}, errSupervisionStale},
+		{"no record", "", gone, 0, nil, errSupervisionStale},
+		{"unreadable record", supRequested, gone, time.Second, func(t *testing.T, e *armEnv) {
+			if err := os.WriteFile(e.recordPath(), []byte("{broken"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, errSupervisionUnreadable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			fake := stubSupervisionProbe(t)
+			now := pinSupervisionNow(t, base)
+			fake.set(proc.PID, tc.answer)
+			if tc.state == "" {
+				e.mkdir()
+			} else {
+				seedRecordFor(t, e, tc.state, proc)
+			}
+			if tc.prep != nil {
+				tc.prep(t, e)
+			}
+			*now = base.Add(tc.elapsed)
+			before, _ := os.ReadFile(e.recordPath())
+			claimer := selfProc()
+
+			got, err := e.sup().claimRecovery("o/r", "42", 1, claimer)
+
+			if tc.want != nil {
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("claimRecovery = %v, want %v", err, tc.want)
+				}
+				if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(after, before) {
+					t.Errorf("record = %q, want it byte-identical to %q", after, before)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("claimRecovery: %v", err)
+			}
+			rec := e.requireRecord(supRequested, 2)
+			if got.State != rec.State || got.Generation != rec.Generation || got.Requester != rec.Requester || got.Origin != rec.Origin {
+				t.Errorf("returned record %+v differs from the stored one %+v", got, rec)
+			}
+			if rec.Requester != claimer || rec.Origin != originOf("", claimer) || !strings.HasPrefix(rec.Origin, "process:") {
+				t.Errorf("requester %+v origin %q, want the claimer %+v and its process origin", rec.Requester, rec.Origin, claimer)
+			}
+			if rec.Child != (procID{}) || rec.Owner != (procID{}) || rec.Reason != "" || !rec.UpdatedAt.Equal(*now) {
+				t.Errorf("record = %+v, want no child, owner or reason and updatedAt now", rec)
+			}
+			raw, err := os.ReadFile(e.recordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var keys map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &keys); err != nil {
+				t.Fatal(err)
+			}
+			if gotKeys, wantKeys := slices.Sorted(maps.Keys(keys)), slices.Sorted(slices.Values(supervisionKeys)); !slices.Equal(gotKeys, wantKeys) {
+				t.Errorf("record keys = %v, want exactly %v", gotKeys, wantKeys)
+			}
+			if string(keys["schema"]) != "1" {
+				t.Errorf("schema = %s, want 1", keys["schema"])
+			}
+		})
+	}
+}
+
+// #1848: a claimer that is not a real process (no pid, a negative pid, a start time
+// without a pid or a malformed start time) is errSupervisionInvalid even when the
+// record is otherwise claimable, and nothing is written.
+func TestClaimRecoveryRejectsAnInvalidRequester(t *testing.T) {
+	cases := []struct {
+		name      string
+		requester procID
+	}{
+		{"zero value", procID{}},
+		{"negative pid", procID{PID: -1, Start: "5"}},
+		{"start time without a pid", procID{Start: "5"}},
+		{"non-numeric start time", procID{PID: probeFakePID, Start: "x"}},
+		{"start time too long", procID{PID: probeFakePID, Start: strings.Repeat("1", maxStartBytes+1)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			fake := stubSupervisionProbe(t)
+			owner := procID{PID: probeFakePID, Start: "5"}
+			fake.set(owner.PID, probeAnswer{})
+			seedRecordFor(t, e, supConfirmed, owner)
+			before, err := os.ReadFile(e.recordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := e.sup().claimRecovery("o/r", "42", 1, tc.requester); !errors.Is(err, errSupervisionInvalid) {
+				t.Fatalf("claimRecovery(%+v) = %v, want errSupervisionInvalid", tc.requester, err)
+			}
+			if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(after, before) {
+				t.Errorf("record = %q, want it byte-identical to %q", after, before)
+			}
+		})
+	}
+}
+
+// #1848 P2: a `stopped` written by `cenci babysit stop` after the scan read the
+// generation and before the claim is never superseded.
+func TestClaimRecoveryNeverBeatsAStopWrittenAfterTheScan(t *testing.T) {
+	e := newArmEnv(t)
+	fake := stubSupervisionProbe(t)
+	owner := procID{PID: probeFakePID, Start: "5"}
+	fake.set(owner.PID, probeAnswer{})
+	seedRecordFor(t, e, supConfirmed, owner)
+
+	scanned, _, err := e.sup().read("o/r", "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordStopped(e.dir, "o/r", "42")
+
+	if _, err := e.sup().claimRecovery("o/r", "42", scanned.Generation, selfProc()); !errors.Is(err, errSupervisionStale) {
+		t.Fatalf("claimRecovery after the stop = %v, want errSupervisionStale", err)
+	}
+	e.requireRecord(supStopped, scanned.Generation)
+}
+
+// #1848 P21: a confirmation or stop from the pre-crash child, carrying the old
+// generation and arriving after recovery claimed the next one, leaves the record at
+// the new generation and owner.
+func TestOldGenerationReceiptsNeverMoveARecoveryClaim(t *testing.T) {
+	e := newArmEnv(t)
+	fake := stubSupervisionProbe(t)
+	ownerA := procID{PID: probeFakePID, Start: "5"}
+	ownerB := procID{PID: probeFakePID + 1, Start: "6"}
+	fake.set(ownerA.PID, probeAnswer{})
+	seedRecordFor(t, e, supConfirmed, ownerA)
+	sup := e.sup()
+
+	if _, err := sup.claimRecovery("o/r", "42", 1, selfProc()); err != nil {
+		t.Fatalf("claimRecovery: %v", err)
+	}
+	if err := sup.confirm("o/r", "42", 2, ownerB); err != nil {
+		t.Fatalf("new owner confirm: %v", err)
+	}
+	before, err := os.ReadFile(e.recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := sup.confirm("o/r", "42", 1, ownerA); !errors.Is(err, errSupervisionStale) {
+		t.Errorf("old owner confirm(1) = %v, want errSupervisionStale", err)
+	}
+	if err := sup.stop("o/r", "42", 1, &ownerA); !errors.Is(err, errSupervisionStale) {
+		t.Errorf("old owner stop(1) = %v, want errSupervisionStale", err)
+	}
+	if after, err := os.ReadFile(e.recordPath()); err != nil || !bytes.Equal(after, before) {
+		t.Errorf("record changed by the old generation's receipts (read err %v)", err)
+	}
+	if rec := e.requireRecord(supConfirmed, 2); rec.Owner != ownerB {
+		t.Errorf("owner = %+v, want the new owner %+v", rec.Owner, ownerB)
+	}
+}
+
+// #1848 P41: recovery adds no record state, key or origin prefix; the contract an
+// older binary's strict decodeSupervision reads is pinned by value.
+func TestSupervisionRecordContractIsUnchangedByRecovery(t *testing.T) {
+	if supervisionSchema != 1 {
+		t.Errorf("supervisionSchema = %d, want 1", supervisionSchema)
+	}
+	if got, want := []string{supRequested, supPending, supConfirmed, supRefused, supStopped}, []string{"requested", "pending", "confirmed", "refused", "stopped"}; !slices.Equal(got, want) {
+		t.Errorf("states = %v, want %v", got, want)
+	}
+	wantKeys := []string{"schema", "repo", "pr", "generation", "state", "origin", "requester", "child", "owner", "reason", "updatedAt"}
+	if !slices.Equal(supervisionKeys, wantKeys) {
+		t.Errorf("supervisionKeys = %v, want %v", supervisionKeys, wantKeys)
+	}
+	if got, want := originPattern.String(), `^(launch:[0-9a-f]{64}|process:[0-9]+:[0-9]*)$`; got != want {
+		t.Errorf("originPattern = %s, want %s", got, want)
+	}
+	rec := supervisionRecord{
+		Schema: supervisionSchema, Repo: "o/r", PR: 42, Generation: 1, State: supRequested,
+		Origin: originOf("", selfProc()), Requester: selfProc(), UpdatedAt: time.Now(),
+	}
+	if !validSupervision(rec) {
+		t.Fatal("the baseline record is invalid")
+	}
+	rec.State = "recovering"
+	if validSupervision(rec) {
+		t.Error("a sixth state, recovering, is a valid record")
+	}
 }

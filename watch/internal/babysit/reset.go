@@ -165,7 +165,7 @@ func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string)
 	if chosen.source != "" {
 		fmt.Printf("launch target: %s (%s)\n", describeTarget(chosen.session, chosen.socket), chosen.source)
 	}
-	if err := armedOrErr(reArm(dir, cleanPR, s)); err != nil {
+	if err := armedOrErr(reArm(dir, repo, cleanPR, s)); err != nil {
 		return fmt.Errorf("budget reset for PR #%s but not re-armed: %w; re-arm with cenci babysit %s --agent %s", cleanPR, err, cleanPR, s.Agent)
 	}
 	return nil
@@ -210,15 +210,20 @@ func resolveResetTarget(repo, pr string, s State, target ResetTarget) (resolvedT
 // has nothing to zero or re-arm in it, and Resolve writes it without re-arming.
 func stoppedFeedbackOnly(s State) bool { return s.Status == "stopped" }
 
-// reArm starts a supervisor for s's PR with the settings s recorded: its agent,
-// polling interval (defaultResetInterval when none was recorded) and launch
-// target.
-func reArm(dir, pr string, s State) (ArmResult, error) {
+// recordedOptions are the arm options s recorded: its agent, polling interval
+// (defaultResetInterval when none was recorded) and launch target.
+func recordedOptions(dir, pr string, s State) Options {
 	interval := time.Duration(s.IntervalSeconds) * time.Second
 	if s.IntervalSeconds <= 0 {
 		interval = defaultResetInterval
 	}
-	return run(Options{PR: pr, Agent: s.Agent, Interval: interval, StateDir: dir, Session: s.LaunchSession, TmuxSocket: s.LaunchSocket, Dir: s.LaunchDir})
+	return Options{PR: pr, Agent: s.Agent, Interval: interval, StateDir: dir, Session: s.LaunchSession, TmuxSocket: s.LaunchSocket, Dir: s.LaunchDir}
+}
+
+// reArm starts a supervisor for s's PR in repo, the repository its caller already
+// resolved, with the settings s recorded.
+func reArm(dir, repo, pr string, s State) (ArmResult, error) {
+	return runWith(recordedOptions(dir, pr, s), armStart{repo: repo})
 }
 
 // quiesceSupervisor is the verify/terminate/lock/re-read sequence Reset and

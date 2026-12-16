@@ -418,6 +418,34 @@ func (s *supervisionStore) stop(repo, pr string, gen int64, owner *procID) error
 	})
 }
 
+// claimRecovery is the recovery claim (#1848): when the key's record still carries
+// generation gen, it writes a requested record at gen+1 with a process origin naming
+// requester, the claiming process, and returns it; only then may the caller start a
+// supervisor. A stopped or refused record, a live owner, an arm in flight, a moved-on
+// generation or no record is errSupervisionStale and writes nothing, so an explicit
+// stop always beats a claim.
+func (s *supervisionStore) claimRecovery(repo, pr string, gen int64, requester procID) (supervisionRecord, error) {
+	if !validProc(requester) || requester.PID <= 0 {
+		return supervisionRecord{}, errSupervisionInvalid
+	}
+	var claimed supervisionRecord
+	err := s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		if rec.State == supStopped || rec.State == supRefused || liveOwner(*rec) || inFlight(*rec) {
+			return false, errSupervisionStale
+		}
+		rec.Generation++
+		rec.State, rec.Origin, rec.Requester = supRequested, originOf("", requester), requester
+		rec.Child, rec.Owner, rec.Reason = procID{}, procID{}, ""
+		rec.UpdatedAt = supervisionNow().UTC()
+		claimed = *rec
+		return true, nil
+	})
+	if err != nil {
+		return supervisionRecord{}, err
+	}
+	return claimed, nil
+}
+
 // read returns the key's record without taking the lock or creating anything:
 // (zero, false, nil) when there is none.
 func (s *supervisionStore) read(repo, pr string) (supervisionRecord, bool, error) {
@@ -466,12 +494,7 @@ func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRec
 	if s.dir == "" {
 		return supervisionRecord{}, false, errSupervisionIO
 	}
-	if info, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !info.Mode().IsRegular() || !ok || int(st.Uid) != supervisionUID() || info.Mode().Perm()&0o022 != 0 {
-			return supervisionRecord{}, false, errSupervisionUnreadable
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if !trustedFile(filepath.Join(s.dir, name)) {
 		return supervisionRecord{}, false, errSupervisionUnreadable
 	}
 	data, exists, err := s.store.ReadFile(name)
@@ -489,6 +512,21 @@ func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRec
 		return supervisionRecord{}, false, errSupervisionUnreadable
 	}
 	return rec, true, nil
+}
+
+// trustedFile reports whether path is absent or a regular file owned by the uid with
+// no group or other write bit: the check made before a supervision record or a
+// recovery attempt file is opened.
+func trustedFile(path string) bool {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return info.Mode().IsRegular() && ok && int(st.Uid) == supervisionUID() && info.Mode().Perm()&0o022 == 0
 }
 
 // write validates rec and replaces the key's file with it.

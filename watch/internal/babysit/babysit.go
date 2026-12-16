@@ -583,7 +583,9 @@ const (
 // launch generation: the host's own for a host arm, the daemon's reported one for a
 // forwarded arm (0 when it reported none: an old daemon, a refusal before any record
 // was written, or no reply at all); Reason is
-// empty for confirmed and duplicate. The unexported fields feed the human line.
+// empty for confirmed and duplicate. ownerPID and logPath feed the human line;
+// recovery marks a recovery start (#1848), whose failed arm leaves its record
+// claimable instead of refused.
 type ArmResult struct {
 	Outcome    string `json:"outcome"`
 	PR         int    `json:"pr"`
@@ -594,6 +596,7 @@ type ArmResult struct {
 
 	ownerPID int
 	logPath  string
+	recovery bool
 }
 
 // Env names the arming parent hands the detached supervisor so it can confirm its
@@ -615,6 +618,9 @@ const (
 	reasonNotStarted           = "the supervisor process could not be started"
 	reasonStateRefused         = "the supervisor state could not be used"
 	reasonLockUncleared        = "the stale supervisor lock could not be cleared"
+
+	reasonRecoveryHostOnly = "a recovery start runs on the host, outside a supervisor, and not with --once"
+	reasonClaimMovedOn     = "the recovery claim is no longer the requested record"
 )
 
 // waitResult is awaitConfirmation's verdict on one arm's bounded wait.
@@ -722,6 +728,53 @@ func Arm(o Options) (ArmResult, error) {
 	return res, err
 }
 
+// startClaimed starts a supervisor for a recovery claim already written at gen
+// (#1848): the host arm, run for the explicit repo with the request step skipped, so
+// the child confirms exactly gen and nothing runs `gh repo view`. It is host-only and
+// spawns only while the record is still the requested one at gen; anything else is
+// refused with no write and no spawn. A start that then fails (the process cannot
+// start, the child exits unconfirmed, the wait runs out) leaves the record pending,
+// never refused or stopped, so a later claim can start again. The caller records
+// the attempt in the recovery budget before calling.
+func startClaimed(o Options, repo string, gen int64) (ArmResult, error) {
+	res := ArmResult{PR: prNumber(o.PR), Repo: repo, Generation: gen, Where: WhereHost}
+	if o.Once || os.Getenv("CENCI_BABYSIT_SUPERVISOR") != "" || os.Getenv("CENCI_SANDBOX") == "1" {
+		return refusedArm(res, reasonRecoveryHostOnly)
+	}
+	dir, err := stateDir(o.StateDir)
+	if err != nil {
+		return refusedArm(res, reasonRecordUnknown)
+	}
+	rec, exists, err := openSupervision(dir).read(repo, o.PR)
+	if err != nil {
+		return refusedArm(res, reasonRecordUnknown)
+	}
+	if !exists || rec.Generation != gen || rec.State != supRequested {
+		return refusedArm(res, reasonClaimMovedOn)
+	}
+	started, err := runWith(o, armStart{repo: repo, claimed: gen})
+	if err != nil && started.Outcome == "" {
+		started, _ = refusedArm(res, reasonNotStarted)
+	}
+	return started, err
+}
+
+// startRecovery starts a supervisor over pr's recorded state file for the claim at
+// gen (#1848): its recorded agent, interval and launch target, so every budget and
+// hold the file carries survives the restart. A missing, unreadable or stopped state
+// refuses the start with nothing written.
+func startRecovery(dir, repo, pr string, gen int64) (ArmResult, error) {
+	res := ArmResult{PR: prNumber(pr), Repo: repo, Generation: gen, Where: WhereHost}
+	if _, _, err := supervisionKey(repo, pr); err != nil {
+		return refusedArm(res, reasonStateRefused)
+	}
+	s, err := readStateStrict(statePath(dir, repo, pr))
+	if err != nil || stoppedFeedbackOnly(s) {
+		return refusedArm(res, reasonStateRefused)
+	}
+	return startClaimed(recordedOptions(dir, pr, s), repo, gen)
+}
+
 func prNumber(pr string) int {
 	n, _ := strconv.Atoi(pr)
 	return n
@@ -780,13 +833,24 @@ func refusedArm(res ArmResult, reason string) (ArmResult, error) {
 }
 
 // armFailed ends a fresh arm that failed before a supervisor started: the record
-// is refused with a fixed reason so it never reads as an arm in flight, and err is
-// returned as it always was. A refusal that cannot be written leaves the record
-// requested, which expires with its requester.
+// is refused, or left pending for a recovery start, with a fixed reason so it never
+// reads as an arm in flight, and err is returned as it always was. A refusal that
+// cannot be written leaves the record requested, which expires with its requester.
 func armFailed(res ArmResult, sup *supervisionStore, repo, pr string, err error, reason string) (ArmResult, error) {
-	_ = sup.refuse(repo, pr, res.Generation, reason)
+	_ = endFailedArm(res, sup, repo, pr, reason)
 	res.Outcome, res.Reason = OutcomeRefused, reason
 	return res, err
+}
+
+// endFailedArm records a failed arm in its record: refused with reason. A recovery
+// start (#1848) is never refused: its record is marked pending, which the next claim
+// supersedes once its child is gone, so the persisted attempt budget, not the
+// record, bounds how often recovery starts again.
+func endFailedArm(res ArmResult, sup *supervisionStore, repo, pr, reason string) error {
+	if res.recovery {
+		return sup.markPending(repo, pr, res.Generation)
+	}
+	return sup.refuse(repo, pr, res.Generation, reason)
 }
 
 // unsettledArm reports an arm that is not known to watch the PR (pending or
@@ -804,7 +868,7 @@ func settleArm(res ArmResult, sup *supervisionStore, repo, pr string, cmd *exec.
 	gen := res.Generation
 	switch awaitConfirmation(sup, repo, pr, gen, cmd) {
 	case waitChildExited:
-		if sup.refuse(repo, pr, gen, reasonChildExited) == nil {
+		if endFailedArm(res, sup, repo, pr, reasonChildExited) == nil {
 			return refusedArm(res, reasonChildExited)
 		}
 	case waitTimeout:
@@ -956,7 +1020,20 @@ func Run(o Options) error {
 
 // run is Run's body. The arming branch reports its ArmResult (every non-confirmed
 // outcome with the human error text); the supervisor paths return the zero one.
-func run(o Options) (ArmResult, error) {
+func run(o Options) (ArmResult, error) { return runWith(o, armStart{}) }
+
+// armStart is what a caller that already knows more than `cenci babysit <pr>` does
+// hands the arming branch. A set repo is used instead of a `gh repo view`; a set
+// claimed is a recovery claim already written at that generation (#1848), so the
+// request step is skipped and the supervisor confirms exactly that generation.
+type armStart struct {
+	repo    string
+	claimed int64
+}
+
+// runWith is run with an explicit repository and, for recovery, an already-claimed
+// generation. The zero armStart is run.
+func runWith(o Options, start armStart) (ArmResult, error) {
 	if reason := sandbox.AgentDisabledReason(o.Agent); reason != "" {
 		return ArmResult{}, fmt.Errorf("%s", reason)
 	}
@@ -976,7 +1053,10 @@ func run(o Options) (ArmResult, error) {
 		return ArmResult{}, err
 	}
 	repo := os.Getenv(envRepo)
-	if !handoff {
+	switch {
+	case start.repo != "":
+		repo = start.repo
+	case !handoff:
 		if repo, err = repository(); err != nil {
 			return ArmResult{}, err
 		}
@@ -1007,7 +1087,7 @@ func run(o Options) (ArmResult, error) {
 		// writing nothing; an unreadable record refuses the arm untouched. Only
 		// then is a lock looked at, and a lock alone is never an owner.
 		sup := openSupervision(dir)
-		res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost}
+		res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost, recovery: start.claimed > 0}
 		self := selfProc()
 		// The record the daemon wrote for a forwarded arm is adopted here only when
 		// the daemon is this process's parent and the record names this process as
@@ -1017,15 +1097,21 @@ func run(o Options) (ArmResult, error) {
 		// supervisionPoll for at most adoptionChildWait. A record that names
 		// another child, or one that is not the parent's launch-origin record, is
 		// in flight at once and never waited on.
-		parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
-		verdict, rec, err := sup.requestAdopting(repo, o.PR, origin, self, parent)
-		for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {
-			remaining := time.Until(deadline)
-			if remaining <= 0 {
-				break
-			}
-			time.Sleep(min(supervisionPoll, remaining))
+		// A recovery claim (#1848) already wrote its requested record at the claimed
+		// generation, so it asks for nothing and adopts nothing.
+		verdict, rec := verdictFresh, supervisionRecord{Generation: start.claimed}
+		var err error
+		if start.claimed == 0 {
+			parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
 			verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
+			for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {
+				remaining := time.Until(deadline)
+				if remaining <= 0 {
+					break
+				}
+				time.Sleep(min(supervisionPoll, remaining))
+				verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
+			}
 		}
 		if err != nil {
 			return refusedArm(res, err.Error())
@@ -1041,7 +1127,7 @@ func run(o Options) (ArmResult, error) {
 		if err := clearStaleLock(lockPath, o.PR); err != nil {
 			if errors.Is(err, ErrSupervisorUnverified) {
 				reason := fmt.Sprintf("supervisor already running for PR #%s with no confirmed supervision record; run `cenci babysit stop %s`, then arm again", o.PR, o.PR)
-				_ = sup.refuse(repo, o.PR, res.Generation, reason)
+				_ = endFailedArm(res, sup, repo, o.PR, reason)
 				return refusedArm(res, reason)
 			}
 			return armFailed(res, sup, repo, o.PR, err, reasonLockUncleared)
