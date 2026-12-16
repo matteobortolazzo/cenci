@@ -144,10 +144,13 @@ type Opts struct {
 	// Control whatever the config says. Setting it together with RemoteControl is
 	// refused.
 	NoRemoteControl bool
-	// RequireRemoteControl (#1703) is `--json`, which reports a Remote Control run
-	// and so has none to report when nothing requested one or the config's request
-	// is ineligible: Run then returns ErrRemoteControlRequired before anything is
-	// spawned or reserved, instead of the soft off line.
+	// RequireRemoteControl (#1703) is `--json`, which reports a tracked run's
+	// result. On Herdr Core (#1743) every tracked refine or implement launch has one,
+	// Remote Control or not; an untracked launch or another workflow has none. On
+	// tmux only a Remote Control run is tracked, so a launch that requested none or
+	// whose config request is ineligible has none. Run then returns
+	// ErrRemoteControlRequired before anything is spawned or reserved (on tmux
+	// instead of the soft off line). The name predates #1743.
 	RequireRemoteControl bool
 
 	// Refine holds the collaborators of a tracked launch's reservation flow (#1659);
@@ -222,8 +225,9 @@ type Opts struct {
 // --remote-control combination (ErrRemoteControlUnsupported). A request taken from
 // the config (Opts.UseConfigRemoteControl) is never refused: a launch that cannot
 // honor it prints one `remote-control: off:` line to Opts.Warn and runs without
-// Remote Control, unless Opts.RequireRemoteControl turns that into
-// ErrRemoteControlRequired.
+// Remote Control, unless Opts.RequireRemoteControl on tmux turns that into
+// ErrRemoteControlRequired. With Opts.RequireRemoteControl a Herdr Core launch that
+// is untracked, or tracked but not refine or implement, is ErrRemoteControlRequired.
 func Run(opts Opts, ctrl Controller) error {
 	var result RemoteResult
 	return run(opts, ctrl, &result)
@@ -240,6 +244,8 @@ func Run(opts Opts, ctrl Controller) error {
 // and it does not mean nothing is running: a launch whose confirm the store refused
 // (the reservation was no longer held) reports unknown although its terminal
 // exists, with no address, no window id and a recovery line naming that terminal.
+// `cenci run --json` prints this result (#1743: for every tracked Herdr refine or
+// implement launch, and for a Remote Control run on tmux).
 //
 // A tracked run first reads the dispatch ledger and the refine-run record
 // of (repository, issue). When a worker or a run already holds the issue, or its
@@ -380,6 +386,12 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		if ok {
 			request.tracked = tracked
 			name = tracked.key().TerminalName()
+		}
+		// --json on Herdr Core follows this tracking decision (#1743): it reports any
+		// tracked refine or implement launch, and is refused here, before the off line
+		// and before anything is reserved or spawned, for every other launch.
+		if opts.RequireRemoteControl && (!ok || !remoteControlWorkflow(opts.Workflow)) {
+			return herdrRequiredError(opts.Workflow)
 		}
 	} else if remoteName != "" && !opts.DryRun {
 		reserving = &remote
@@ -671,8 +683,9 @@ func remoteControlKey(wf string) string {
 // error, before anything is spawned), then --no-remote-control (off), then, for a
 // `cenci run` refine or implement launch, that workflow's key in the host config
 // (remoteControl.refine or remoteControl.implement; soft: a refusal is offReason,
-// not an error). With RequireRemoteControl a launch that ends with no Remote
-// Control run is ErrRemoteControlRequired instead.
+// not an error). With RequireRemoteControl a tmux launch that ends with no Remote
+// Control run is ErrRemoteControlRequired instead; a Herdr Core launch is judged
+// after its tracking decision (#1743), in run.
 func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteRequest, error) {
 	var req remoteRequest
 	switch {
@@ -695,13 +708,25 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 		id.RequestedBy = RequestedByConfig
 		req.identity = id
 	}
-	if opts.RequireRemoteControl && req.identity.Name == "" {
+	if opts.RequireRemoteControl && req.identity.Name == "" && opts.Backend != "herdr" {
 		return req, req.requiredError(opts, cfg)
 	}
 	return req, nil
 }
 
-// requiredError is ErrRemoteControlRequired with what the caller can do about it.
+// herdrRequiredError is ErrRemoteControlRequired for a Herdr Core launch `--json`
+// cannot report (#1743): a workflow other than refine and implement, or an untracked
+// launch. The text is fixed and echoes no argument.
+func herdrRequiredError(workflow string) error {
+	if !remoteControlWorkflow(workflow) {
+		return fmt.Errorf("%w: --json reports refine and implement runs only", ErrRemoteControlRequired)
+	}
+	return fmt.Errorf("%w: this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, "+
+		"a GitHub origin remote, and the host or the built-in sandboxCommand)", ErrRemoteControlRequired)
+}
+
+// requiredError is ErrRemoteControlRequired on tmux, with what the caller can do
+// about it.
 func (r remoteRequest) requiredError(opts Opts, cfg FileConfig) error {
 	key := remoteControlKey(opts.Workflow)
 	switch {

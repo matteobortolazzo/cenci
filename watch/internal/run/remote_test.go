@@ -996,7 +996,7 @@ func TestRemotePlacementFailureReservesNothing(t *testing.T) {
 
 var rcTopLevelKeys = []string{
 	"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal",
-	"ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId", "requestedBy",
+	"ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId", "requestedBy", "verdict",
 }
 
 var rcTerminalKeys = []string{"backend", "name", "socket", "session", "windowId", "paneId", "address"}
@@ -1947,8 +1947,8 @@ func TestRemoteOrdinaryCoreLaunchReservesAndConfirmsWithItsGeneration(t *testing
 	requireGenerationStaysOnTheHost(t, g.reserved, map[string]string{
 		"the result": resultJSON(t, res), "the herdr-core argv": h.herdrArgv(), "stdout": h.out.String(), "stderr": h.warn.String(),
 	})
-	if res.SessionName != "" || res.RequestedBy != "" || h.warn.Len() != 0 {
-		t.Errorf("result = %+v, stderr = %q, want no Remote Control session, requester or note", res, h.warn.String())
+	if res.SessionName != "" || res.NativeURLNote != "" || res.RequestedBy != RequestedByNone || h.warn.Len() != 0 {
+		t.Errorf("result = %+v, stderr = %q, want no Remote Control session or note and requestedBy none", res, h.warn.String())
 	}
 	if res.Terminal.Address != "t1a2" || res.Terminal.Name != rcHerdrRefineTerminal {
 		t.Errorf("terminal = %+v, want address t1a2 named %s", res.Terminal, rcHerdrRefineTerminal)
@@ -2169,5 +2169,150 @@ func TestRemoteHerdrReusedAddressNeverAttachesToAnotherTerminal(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// --- #1743: verdict, requestedBy none, the Herdr Mobile reopen clause, free reopens ---
+
+// requireJSONValue asserts one top-level key of the result's JSON object.
+func requireJSONValue(t *testing.T, res RemoteResult, key, want string) {
+	t.Helper()
+	top, _, _ := decodeKeys(t, res)
+	if got := string(top[key]); got != want {
+		t.Errorf("%s = %s, want %s (state %v: %s)", key, got, want, res.State, res.Reason)
+	}
+}
+
+// The verdict is derived from the store's result when the result is built: pending
+// for a launch and a reservation still starting, unknown for a worker, an unknown
+// state and an active tmux run (only a Herdr run is ever verified).
+func TestRemoteResultVerdictFollowsTheTmuxState(t *testing.T) {
+	want := map[string]string{"launched": "pending", "active": "unknown", "starting": "pending", "worker": "unknown", "unknown": "unknown"}
+	for _, tc := range rcStateCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.setup(newRCWorld(t), nil)
+
+			requireState(t, res, tc.state)
+			requireJSONValue(t, res, "verdict", `"`+want[tc.name]+`"`)
+		})
+	}
+}
+
+// On Herdr Core, Remote Control or not: a verified active run is verified, and an
+// ordinary run says requestedBy none with an empty session name and note in every
+// state.
+func TestRemoteHerdrResultVerdictAndRequestedByInEveryState(t *testing.T) {
+	for _, ordinary := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, verdict string
+			state         RemoteState
+			setup         func(h *herdrWorld) RemoteResult
+		}{
+			{"launched", "pending", StateLaunched, func(h *herdrWorld) RemoteResult { return h.mustRun() }},
+			{"active", "verified", StateActive, func(h *herdrWorld) RemoteResult { h.mustRun(); h.live = true; return h.mustRun() }},
+			{"worker", "unknown", StateActive, func(h *herdrWorld) RemoteResult {
+				h.ledger.snap = capacity.Snapshot{Entries: []capacity.Entry{{Kind: capacity.KindImplement, Repo: "acme/widgets", Ticket: 42}}}
+				return h.mustRun()
+			}},
+			{"unknown", "unknown", StateUnknown, func(h *herdrWorld) RemoteResult {
+				h.ledger.err = capacity.ErrCorrupt
+				res, _ := h.run(nil)
+				return res
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s/ordinary=%v", tc.name, ordinary), func(t *testing.T) {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				h.ordinary = ordinary
+
+				res := tc.setup(h)
+
+				requireState(t, res, tc.state)
+				requireJSONValue(t, res, "verdict", `"`+tc.verdict+`"`)
+				if !ordinary {
+					requireJSONValue(t, res, "requestedBy", `"flag"`)
+					return
+				}
+				requireJSONValue(t, res, "requestedBy", `"none"`)
+				requireJSONValue(t, res, "sessionName", `""`)
+				requireJSONValue(t, res, "nativeUrlNote", `""`)
+			})
+		}
+	}
+}
+
+// The reopen line of a Herdr run names the Core terminal (and its address once
+// recorded) to open in Herdr Mobile, before the host attach command; it names a
+// Claude app session only for a Remote Control run, and a run still starting with no
+// address gets the terminal name alone.
+func TestRemoteHerdrReopenNamesTheMobileTerminalBeforeTheAttachCommand(t *testing.T) {
+	mobile := `open the terminal "` + rcHerdrRefineTerminal + `"`
+	const attach = ", or attach the terminal: herdr-core attach t1a2"
+	app := `open "` + rcSession + `" in the Claude app, or `
+	for _, tc := range []struct {
+		name, session, address, want string
+	}{
+		{"ordinary with an address", "", "t1a2", mobile + " at t1a2 in Herdr Mobile (Inbox or Search)" + attach},
+		{"ordinary with no address", "", "", mobile + " in Herdr Mobile (Inbox or Search)"},
+		{"remote control with an address", rcSession, "t1a2", app + mobile + " at t1a2 in Herdr Mobile (Inbox or Search)" + attach},
+		{"remote control with no address", rcSession, "", app + mobile + " in Herdr Mobile (Inbox or Search)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &remoteRun{id: remoteIdentity{Name: tc.session}}
+			got := r.reopen(RemoteTerminal{Backend: "herdr", Name: rcHerdrRefineTerminal, Address: tc.address})
+			if got == nil || *got != tc.want {
+				t.Fatalf("reopen = %v, want %q", got, tc.want)
+			}
+			if tc.address == "" {
+				return
+			}
+			// The same line through a real repeat call against an active run.
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = tc.session == ""
+			h.mustRun()
+			h.live = true
+			res := h.mustRun()
+			requireState(t, res, StateActive)
+			if res.Reopen == nil || *res.Reopen != tc.want {
+				t.Errorf("active reopen = %v, want %q", res.Reopen, tc.want)
+			}
+		})
+	}
+}
+
+// A reopen costs nothing: a repeat call against an active run makes no spawn call
+// and reads no ticket outcome, while the first launch makes exactly one spawn call.
+func TestRemoteReopenOfAnActiveRunSpawnsNothingAndReadsNoOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		world func(t *testing.T) (*rcWorld, func() RemoteResult, func() int)
+	}{
+		{"tmux remote control", func(t *testing.T) (*rcWorld, func() RemoteResult, func() int) {
+			w := newRCWorld(t)
+			return w, func() RemoteResult { return w.mustRun(nil) }, func() int { return len(w.ctrl.idsWindows) }
+		}},
+		{"herdr remote control", func(t *testing.T) (*rcWorld, func() RemoteResult, func() int) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			return h.rcWorld, h.mustRun, h.runCalls
+		}},
+		{"herdr ordinary", func(t *testing.T) (*rcWorld, func() RemoteResult, func() int) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			return h.rcWorld, h.mustRun, h.runCalls
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, launch, spawns := tc.world(t)
+
+			requireState(t, launch(), StateLaunched)
+			if n := spawns(); n != 1 || w.outcomeCalls != 0 {
+				t.Fatalf("first launch: spawn calls = %d, outcome reads = %d; want 1 and 0", n, w.outcomeCalls)
+			}
+			w.live = true
+
+			requireState(t, launch(), StateActive)
+			if n := spawns(); n != 1 || w.outcomeCalls != 0 {
+				t.Errorf("reopen: spawn calls = %d, outcome reads = %d; want still 1 and 0", n, w.outcomeCalls)
+			}
+		})
 	}
 }

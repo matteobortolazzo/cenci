@@ -249,6 +249,28 @@ func TestBoardActionRefineFollowsTheRemoteControlKey(t *testing.T) {
 	}
 }
 
+// #1743: tapping the board's refine actions twice for one issue, `R` (an ordinary
+// launch) or `M` (Remote Control) in any order, starts one Herdr Core terminal: the
+// second tap finds the run the first one launched.
+func TestBoardActionDoubleTapLaunchesOnce(t *testing.T) {
+	src := boardActionSources[0]
+	commands := map[string]string{"R": boardActionCommand(t, src.path, src.fenced, "R"), "M": boardActionCommand(t, src.path, src.fenced, "M")}
+	for _, taps := range [][2]string{{"R", "R"}, {"M", "M"}, {"R", "M"}, {"M", "R"}} {
+		t.Run(taps[0]+" then "+taps[1], func(t *testing.T) {
+			w := newRefineWorld(t, "herdr")
+			repo := boardActionRepo(t, w)
+			for i, key := range taps {
+				if out, code := newBoardActionRunner(t, w, commands[key], repo).run(); code != 0 {
+					t.Fatalf("tap %d (%s) = exit %d, want 0\n%s", i+1, key, code, out)
+				}
+			}
+			if n := w.launches(); n != 1 || len(w.records()) != 1 {
+				t.Errorf("launches = %d, records = %d after two taps, want exactly one terminal and one record", n, len(w.records()))
+			}
+		})
+	}
+}
+
 func TestBoardAction(t *testing.T) {
 	const (
 		session      = `acme/widgets #42`

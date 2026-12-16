@@ -5,16 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 )
 
 // coreRun is one finished herdr-core call.
@@ -264,5 +269,117 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 	if err := json.Unmarshal([]byte(got), &record); err != nil || record.Labels["cenci"] != rcHerdrRefineTerminal ||
 		record.Labels["cenci.repo"] != digest || record.Labels["cenci.agent"] != "claude" {
 		t.Errorf("launched terminal labels = %v (err %v), want the repo-scoped terminal name %s, repository and agent", record.Labels, err, rcHerdrRefineTerminal)
+	}
+}
+
+// coreTerminal is the part of a `get --json` reply these tests read.
+type coreTerminal struct {
+	Name  string `json:"name"`
+	Pid   int    `json:"pid"`
+	State string `json:"state"`
+}
+
+// liveTerminalsNamed counts the live terminals Core lists under name: `ls --json`,
+// then one `get` per listed address.
+func (c *isolatedCore) liveTerminalsNamed(name string) int {
+	c.t.Helper()
+	var list struct {
+		Terminals []struct {
+			Address string `json:"address"`
+		} `json:"terminals"`
+	}
+	if err := json.Unmarshal([]byte(c.mustRun("ls", "--json")), &list); err != nil {
+		c.t.Fatalf("ls --json: %v", err)
+	}
+	n := 0
+	for _, term := range list.Terminals {
+		var got coreTerminal
+		if res := c.run("get", term.Address, "--json"); res.code == 0 && json.Unmarshal([]byte(res.stdout), &got) == nil && got.Name == name && got.State == "live" {
+			n++
+		}
+	}
+	return n
+}
+
+// #1743: against the pinned real Core, an ordinary host refine launch (no Remote
+// Control; the agent is a fake `claude` that sleeps) is found by a repeat call, which
+// reports it active on the same address. After a Core restart at most one live
+// terminal carries the run's name, and no call reports launched while the first
+// launch's process is alive. The test only checks these invariants, which hold
+// whether or not Core's terminals survive its restart.
+func TestHerdrCoreReopenOrdinaryRefine(t *testing.T) {
+	c := startIsolatedCore(t)
+	exectest.WriteExecutable(t, filepath.Join(c.bin, "claude"), "#!/bin/sh\nexec sleep 600\n")
+	repo := rcRepo(t, "checkout", "git@github.com:Acme/Widgets.git")
+	opts := noConfigOpts(t)
+	opts.Workflow, opts.Ticket, opts.Backend, opts.Dir, opts.Out = "refine", "42", "herdr", repo, io.Discard
+	opts.SandboxSet, opts.Sandbox = true, false
+	// A test-owned store and ledger, and a relaunch after a restart never asks gh.
+	opts.Refine.Store = refinerun.New(filepath.Join(t.TempDir(), "cenci", "refine-runs"), refinerun.Options{})
+	opts.Refine.Ledger = &fakeLedger{}
+	opts.Refine.Outcomes = func(context.Context, ticketstate.Repo, int) ticketstate.OutcomeResult {
+		return ticketstate.OutcomeResult{Outcome: ticketstate.OutcomeOpen}
+	}
+	call := func() RemoteResult {
+		t.Helper()
+		res, err := RunResult(opts, &mockCtrl{session: "work"})
+		if err != nil {
+			t.Fatalf("RunResult: %v", err)
+		}
+		return res
+	}
+	// poll repeats a call until done accepts its result or 30s pass. A repeat right
+	// after the launch can read unknown until the launcher shell has exec'd the agent
+	// with the launch ID in its environment, and Core can take a moment after a
+	// restart, so neither is read once.
+	poll := func(check func(RemoteResult), done func(RemoteResult) bool) RemoteResult {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			res := call()
+			check(res)
+			if done(res) || time.Now().After(deadline) {
+				return res
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+
+	first := call()
+	requireState(t, first, StateLaunched)
+	if !herdrLocalAddress.MatchString(first.Terminal.Address) || first.RequestedBy != RequestedByNone {
+		t.Fatalf("first launch = %+v, want a terminal address and requestedBy none", first)
+	}
+	var term coreTerminal
+	if err := json.Unmarshal([]byte(c.mustRun("get", first.Terminal.Address, "--json")), &term); err != nil || term.Pid <= 0 {
+		t.Fatalf("get %s: pid %d (err %v), want the launch process", first.Terminal.Address, term.Pid, err)
+	}
+	start, alive := capacity.ProbeProcess(term.Pid)
+	if !alive {
+		t.Fatalf("the launch process %d is not alive", term.Pid)
+	}
+	stillAlive := func() bool { return !capacity.ProcessGone(capacity.ProbeProcess, term.Pid, start) }
+	neverRelaunchedWhileAlive := func(res RemoteResult) {
+		t.Helper()
+		if res.State == StateLaunched && stillAlive() {
+			t.Fatalf("a call launched %+v while the first launch's process %d is alive", res, term.Pid)
+		}
+	}
+
+	again := poll(neverRelaunchedWhileAlive, func(res RemoteResult) bool { return res.State == StateActive })
+	requireState(t, again, StateActive)
+	if again.Terminal.Address != first.Terminal.Address || again.LaunchID != first.LaunchID || again.Verdict.String() != "verified" {
+		t.Errorf("repeat = %+v, want the first run's address %s and launch ID, verified", again, first.Terminal.Address)
+	}
+
+	c.mustRun("server", "stop")
+	c.mustRun("server", "start")
+	after := poll(neverRelaunchedWhileAlive, func(res RemoteResult) bool { return res.State != StateUnknown })
+	t.Logf("after the restart: state %v (%s), verdict %v, first launch process alive: %v", after.State, after.Reason, after.Verdict, stillAlive())
+	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n > 1 {
+		t.Errorf("live terminals named %s = %d after the restart, want at most one", rcHerdrRefineTerminal, n)
+	}
+	if stillAlive() {
+		_ = syscall.Kill(term.Pid, syscall.SIGKILL)
 	}
 }

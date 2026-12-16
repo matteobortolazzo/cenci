@@ -163,12 +163,14 @@ var (
 	// raised by Run before anything is resolved or spawned, `cenci run` exits 2 on
 	// it, and it never wraps ErrWindowSpawned.
 	ErrRemoteControlUnsupported = errors.New("--remote-control is not supported")
-	// ErrRemoteControlRequired marks a launch that must report a Remote Control run
-	// (Opts.RequireRemoteControl, `cenci run --json`) but cannot: nothing requested
-	// Remote Control, or the config's request is ineligible (#1703). It is raised by
-	// Run before anything is spawned or reserved, `cenci run` exits 2 on it, and it
-	// never wraps ErrWindowSpawned.
-	ErrRemoteControlRequired = errors.New("--json needs a Remote Control run")
+	// ErrRemoteControlRequired marks a launch that must report a tracked run
+	// (Opts.RequireRemoteControl, `cenci run --json`) but has none: on Herdr Core an
+	// untracked launch or a workflow other than refine and implement (#1743); on tmux
+	// a launch that requested no Remote Control or whose config request is
+	// ineligible (#1703). It is raised by Run before anything is spawned or
+	// reserved, `cenci run` exits 2 on it, and it never wraps ErrWindowSpawned. The
+	// name predates #1743.
+	ErrRemoteControlRequired = errors.New("--json needs a tracked run")
 )
 
 // DisabledAgent reports whether launches of agent are refused and why. It

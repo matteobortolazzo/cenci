@@ -184,60 +184,143 @@ func TestRunHerdrRemoteControlLaunch(t *testing.T) {
 }
 
 func TestRunHerdrRemoteControlLaunchReportsTheRun(t *testing.T) {
-	scenarioLaunchReportsTheRun(t, "herdr")
+	scenarioLaunchReportsTheRun(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlRepeatWhileActiveReopens(t *testing.T) {
-	scenarioRepeatWhileActiveReopens(t, "herdr")
+	scenarioRepeatWhileActiveReopens(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlConcurrentCallersLaunchOnce(t *testing.T) {
-	scenarioConcurrentCallersLaunchOnce(t, "herdr")
+	scenarioConcurrentCallersLaunchOnce(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlCallerDuringLaunchIsStarting(t *testing.T) {
-	scenarioCallerDuringLaunchIsStarting(t, "herdr")
+	scenarioCallerDuringLaunchIsStarting(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlCallerDuringLaunchHumanFormIsStarting(t *testing.T) {
-	scenarioCallerDuringLaunchHumanFormIsStarting(t, "herdr")
+	scenarioCallerDuringLaunchHumanFormIsStarting(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlUnprovableStateIsUnknown(t *testing.T) {
-	scenarioUnprovableStateIsUnknown(t, "herdr")
+	scenarioUnprovableStateIsUnknown(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T) {
-	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "herdr")
+	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlRetryAfterConfirmedExitRelaunches(t *testing.T) {
-	scenarioRetryAfterConfirmedExitRelaunches(t, "herdr")
+	scenarioRetryAfterConfirmedExitRelaunches(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlUnreadableTicketStateAfterExitIsUnknown(t *testing.T) {
-	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "herdr")
+	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "herdr", formRemoteControl)
+}
+func TestRunHerdrRemoteControlUnknownWithoutSpawning(t *testing.T) {
+	scenarioHerdrUnknownWithoutSpawning(t, formRemoteControl)
 }
 
 // #1669, #1800: Herdr Core keeps a terminal name unique among live terminals (the
 // fake Core refuses a second --name), so a launch is named after its repository too.
 // The same issue number in a second repository launches while the first run is live,
-// in a terminal of its own, each with its own record; Remote Control or not.
+// in a terminal of its own, each with its own record; Remote Control or not
+// (TestRunHerdrOrdinarySameNumberInTwoRepositories).
 func TestRunHerdrSameNumberInTwoRepositoriesLaunchesBoth(t *testing.T) {
-	t.Run("remote control", func(t *testing.T) { scenarioSameNumberInTwoRepositories(t, "herdr") })
-	t.Run("ordinary", func(t *testing.T) {
-		w := newRefineWorld(t, "herdr")
-		for _, repo := range []string{w.repo("widgets", "acme/widgets"), w.repo("gadgets", "acme/gadgets")} {
-			if res := w.byConfig(repo, "42"); res.code != 0 || !strings.HasPrefix(res.stdout, "t") {
-				t.Fatalf("refine in %s = exit %d, stdout %q, stderr %q; want exit 0 and a launched terminal", repo, res.code, res.stdout, res.stderr)
-			}
-		}
-		names := map[string]bool{}
-		for _, call := range herdrRunCalls(w) {
-			names[call[slices.Index(call, "--name")+1]] = true
-		}
-		if len(names) != 2 || len(w.records()) != 2 {
-			t.Errorf("terminal names %v, records %d; want two distinct repo-scoped names and two records", names, len(w.records()))
-		}
-	})
+	scenarioSameNumberInTwoRepositories(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlDifferentIssueLaunches(t *testing.T) {
-	scenarioDifferentIssueLaunches(t, "herdr")
+	scenarioDifferentIssueLaunches(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrRemoteControlPhoneDisconnectStaysActive(t *testing.T) {
-	scenarioPhoneDisconnectStaysActive(t, "herdr")
+	scenarioPhoneDisconnectStaysActive(t, "herdr", formRemoteControl)
+}
+
+// #1743: the shared scenarios for an ordinary launch (no Remote Control request),
+// which Herdr Core tracks like any other run.
+func TestRunHerdrOrdinaryLaunchReportsTheRun(t *testing.T) {
+	scenarioLaunchReportsTheRun(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryRepeatWhileActiveReopens(t *testing.T) {
+	scenarioRepeatWhileActiveReopens(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryConcurrentCallersLaunchOnce(t *testing.T) {
+	scenarioConcurrentCallersLaunchOnce(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryCallerDuringLaunchIsStarting(t *testing.T) {
+	scenarioCallerDuringLaunchIsStarting(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryCallerDuringLaunchHumanFormIsStarting(t *testing.T) {
+	scenarioCallerDuringLaunchHumanFormIsStarting(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryUnprovableStateIsUnknown(t *testing.T) {
+	scenarioUnprovableStateIsUnknown(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryUnknownWithoutSpawning(t *testing.T) {
+	scenarioHerdrUnknownWithoutSpawning(t, formOrdinary)
+}
+func TestRunHerdrOrdinaryRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T) {
+	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryRetryAfterConfirmedExitRelaunches(t *testing.T) {
+	scenarioRetryAfterConfirmedExitRelaunches(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryUnreadableTicketStateAfterExitIsUnknown(t *testing.T) {
+	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinarySameNumberInTwoRepositories(t *testing.T) {
+	scenarioSameNumberInTwoRepositories(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryDifferentIssueLaunches(t *testing.T) {
+	scenarioDifferentIssueLaunches(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryPhoneDisconnectStaysActive(t *testing.T) {
+	scenarioPhoneDisconnectStaysActive(t, "herdr", formOrdinary)
+}
+func TestRunHerdrOrdinaryRefineAndImplementAreSeparateRuns(t *testing.T) {
+	scenarioRefineAndImplementAreSeparateRuns(t, "herdr", formOrdinary)
+}
+
+// An ordinary refine launch hands the agent no --remote-control argument and no
+// CENCI_ATTENDED value: the launcher script's pin positional is empty, so the script
+// unsets the variable and exports none.
+func TestRunHerdrOrdinaryRefinePassesNoRemoteControlOrAttendedPin(t *testing.T) {
+	w := newFormWorld(t, "herdr", formOrdinary)
+	repo := w.repo("widgets", "acme/widgets")
+
+	w.launchRefine(repo, "42")
+
+	launched := requireOneHerdrRunCall(t, w, repo, w.terminalName(42), "")
+	if joined := strings.Join(launched, " "); strings.Contains(joined, "--remote-control") || strings.Contains(joined, "CENCI_ATTENDED") {
+		t.Errorf("launched argv = %q, want no Remote Control argument and no attended pin", launched)
+	}
+}
+
+// The phone viewer closing changes nothing cenci can see: while the terminal is live
+// and a process carries the launch ID a repeat is active on the same address and
+// spawns nothing. With the terminal gone but the process alive it is still not over
+// (unknown, no spawn); only once every launch process is gone too does one new
+// terminal launch, reporting the previous run finished, and a further call finds that
+// new run instead of launching again (the stale record allowed exactly one).
+func TestRunHerdrOrdinaryViewerClosedStaysActiveUntilProvenGone(t *testing.T) {
+	w := newFormWorld(t, "herdr", formOrdinary)
+	repo := w.repo("widgets", "acme/widgets")
+	first := w.launchRefine(repo, "42")
+
+	res, run := w.refineJSON(repo, "42")
+	requireRefine(t, res, run, "active", 0)
+	if res.Terminal.Address != first.Terminal.Address || w.launches() != 1 {
+		t.Fatalf("viewer closed = %+v with %d launches, want active on %s and no spawn", res, w.launches(), first.Terminal.Address)
+	}
+
+	w.writeTerminalFile(first, "gone", "")
+	if res, run = w.refineJSON(repo, "42"); res.State != "unknown" || run.code != 1 || w.launches() != 1 {
+		t.Fatalf("terminal gone, process alive = %+v exit %d with %d launches, want unknown and no spawn", res, run.code, w.launches())
+	}
+
+	w.agentExits(first.LaunchID)
+	w.setIssueState("OPEN")
+	res, run = w.refineJSON(repo, "42")
+	requireRefine(t, res, run, "launched", 0)
+	if res.Previous != "finished" || res.LaunchID == first.LaunchID || w.launches() != 2 {
+		t.Errorf("relaunch = %+v with %d launches, want previous finished, a new launch ID and 2 launches", res, w.launches())
+	}
+	if again, run := w.refineJSON(repo, "42"); again.State != "active" || run.code != 0 || again.LaunchID != res.LaunchID || w.launches() != 2 {
+		t.Errorf("after the relaunch = %+v exit %d with %d launches, want the new run active and no third launch", again, run.code, w.launches())
+	}
 }
 
 // An address that still resolves is not proof of a running agent: with no process
@@ -533,7 +616,7 @@ func TestRunHerdrRemoteControlImplementRepeatReopens(t *testing.T) {
 	scenarioImplementRepeatReopens(t, "herdr")
 }
 func TestRunHerdrRemoteControlRefineAndImplementAreSeparateRuns(t *testing.T) {
-	scenarioRefineAndImplementAreSeparateRuns(t, "herdr")
+	scenarioRefineAndImplementAreSeparateRuns(t, "herdr", formRemoteControl)
 }
 func TestRunHerdrConfigRemoteControlRequestsItForImplement(t *testing.T) {
 	scenarioImplementConfigRequest(t, "herdr")

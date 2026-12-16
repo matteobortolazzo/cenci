@@ -341,6 +341,14 @@ If the `cat` command errors (non-zero exit, e.g. `No such file or directory`), O
 - **Cosmetic drift** — any other label or milestone change (e.g. `area:*`, priority, team, milestone): proceed with the freshly fetched snapshot (not the gate-time one) for every inheritance decision below, and disclose the cosmetic label drift in the **Final Message**.
 - **No drift**: proceed with the freshly fetched snapshot as normal.
 
+#### Write permission re-check (read-only — before the first write)
+
+Reached right after the re-fetch above and before the ownership claim, so a login that cannot write stops before it claims or labels anything. Read the authenticated login's push permission on the repository as its own Bash call (never combined with another command):
+```bash
+gh api repos/<owner>/<repo> --jq .permissions.push
+```
+The value must be exactly `true`. Any value other than exactly `true` (`false`, empty or `null`), or the read fails (non-zero exit, no output), is a **STOP**: zero GitHub writes have occurred anywhere in this run, so stopping here is free. Report that the authenticated login cannot write to `<owner>/<repo>` (or that its permission could not be read) and that re-running `/cenci:refine <number>` after fixing the access or authentication is how to retry. Do not claim ownership, do not add `Working`, do not update the parent body, do not create children. Never retry the read into a pass and never assume `true`.
+
 #### Ownership claim (first write)
 
 The first GitHub write of the run. Read the `ticket-ownership` reference skill's `## Claim ownership (mutating)` section and follow it — re-verify exclusive ownership before claiming on both the policy-ready and configured Confirm paths, using a fresh fetch: the `ownershipState` recorded in `## Ownership Inspection (read-only)` above may be stale after the Q&A loop and the gate's checks. If a conflict is found (a different assignee, or multiple assignees since the inspection), **STOP**: a conflict stops here with zero other writes — no `Working`, no parent body edit, no child creation — and report the observed state exactly as `ticket-ownership` specifies. Otherwise the claim proceeds and this run is now the ticket's sole assignee.

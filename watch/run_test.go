@@ -1,6 +1,7 @@
 package main_test
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
@@ -10,10 +11,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1006,14 +1009,17 @@ printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__type
 // gone no longer holds its name. `get` resolves an address or a terminal name
 // (Present, Absent as exit 3, Unreachable as exit 9). The calling app terminal
 // (#1778, address tcaller) answers with the verbatim reply in ctl/caller-reply.
+// ctl/terminal-pid replaces the pid every terminal reports (#1743).
 const refineFakeHerdrCore = `#!/bin/sh
 printf '%s\000' "$#" "$@" >> @LOG@
 S=@FAKE@; C=@CTL@
 # emit prints the Core-owned fields of a live terminal (#1799): its address, name,
 # pid (the test process, from $FAKE_TERMINAL_PID, so the host evidence reads a real
-# live process), created_ms (n*1000) and state.
+# live process, unless ctl/terminal-pid names another), created_ms (n*1000) and state.
 emit() {
-  printf '{"address":"t%s","name":"%s","pid":%s,"created_ms":%s,"state":"live"}\n' "$2" "$(cat "$1/name")" "$FAKE_TERMINAL_PID" "$(($2*1000))"
+  pid=$FAKE_TERMINAL_PID
+  if [ -e "$C/terminal-pid" ]; then pid=$(cat "$C/terminal-pid"); fi
+  printf '{"address":"t%s","name":"%s","pid":%s,"created_ms":%s,"state":"live"}\n' "$2" "$(cat "$1/name")" "$pid" "$(($2*1000))"
 }
 case "$1" in
 get)
@@ -1079,6 +1085,61 @@ type refineWorld struct {
 	// workflow is the workflow the world's helpers launch: refine, or implement
 	// (#1704). The helpers' names say refine for history.
 	workflow string
+	// form is how the world's helpers ask for the run: --remote-control (the zero
+	// value) or an ordinary launch (#1743).
+	form launchForm
+}
+
+// launchForm is how a shared scenario's calls ask for their run (#1743): with
+// --remote-control, or as an ordinary launch with no Remote Control request, which
+// only Herdr Core tracks.
+type launchForm int
+
+const (
+	formRemoteControl launchForm = iota
+	formOrdinary
+)
+
+// newFormWorld is newRefineWorld whose calls use form. An ordinary form on tmux is a
+// test-setup error: tmux tracks only a Remote Control run.
+func newFormWorld(t *testing.T, backend string, form launchForm) *refineWorld {
+	t.Helper()
+	if form == formOrdinary && backend != "herdr" {
+		t.Fatal("test setup: an ordinary launch is tracked on Herdr Core only")
+	}
+	w := newRefineWorld(t, backend)
+	w.form = form
+	return w
+}
+
+// sessionFor is the Remote Control session name of ownerRepo's run of issue, ""
+// for an ordinary launch.
+func (w *refineWorld) sessionFor(ownerRepo string, issue int) string {
+	if w.form == formOrdinary {
+		return ""
+	}
+	name := fmt.Sprintf("%s #%d", ownerRepo, issue)
+	if w.workflow == "implement" {
+		name += " implement"
+	}
+	return name
+}
+
+// requestedBy is the requestedBy value of the world's form.
+func (w *refineWorld) requestedBy() string {
+	if w.form == formOrdinary {
+		return "none"
+	}
+	return "flag"
+}
+
+// shownName is the name the human form prints for a run: its session name, else its
+// terminal's.
+func shownName(res refineResult) string {
+	if res.SessionName != "" {
+		return res.SessionName
+	}
+	return res.Terminal.Name
 }
 
 func newRefineWorld(t *testing.T, backend string) *refineWorld {
@@ -1190,16 +1251,14 @@ func execCenci(t *testing.T, env []string, args ...string) cenciRun {
 }
 
 // refineArgs is `cenci run <workflow> <issue> --remote-control --dir <repo>` (refine
-// unless the world launches implement) aimed at the world's backend, plus extra
-// flags.
+// unless the world launches implement; no --remote-control for an ordinary form)
+// aimed at the world's backend, plus extra flags.
 func (w *refineWorld) refineArgs(repo, issue string, extra ...string) []string {
-	args := []string{"run", w.workflow, issue, "--remote-control", "--dir", repo}
-	if w.backend == "herdr" {
-		args = append(args, "--backend", "herdr")
-	} else {
-		args = append(args, "--session", refineSession)
+	args := w.configArgs(repo, issue, extra...)
+	if w.form == formRemoteControl {
+		args = slices.Insert(args, 3, "--remote-control")
 	}
-	return append(args, extra...)
+	return args
 }
 
 // refine runs one Remote Control call and checks that no URL leaked (P6).
@@ -1243,10 +1302,11 @@ type refineResult struct {
 	NativeURLNote string         `json:"nativeUrlNote"`
 	LaunchID      string         `json:"launchId"`
 	RequestedBy   string         `json:"requestedBy"`
+	Verdict       string         `json:"verdict"`
 }
 
 var (
-	refineTopKeys      = []string{"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal", "ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId", "requestedBy"}
+	refineTopKeys      = []string{"state", "previous", "runner", "repo", "issue", "workflow", "sessionName", "terminal", "ticketState", "reopen", "recovery", "nativeUrl", "nativeUrlNote", "launchId", "requestedBy", "verdict"}
 	refineTerminalKeys = []string{"backend", "name", "socket", "session", "windowId", "paneId", "address"}
 	launchIDPattern    = regexp.MustCompile(`^[0-9a-f]{32}$`)
 )
@@ -1286,8 +1346,14 @@ func decodeRefineResult(t *testing.T, run cenciRun) refineResult {
 	if err := json.Unmarshal([]byte(run.stdout), &res); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(res.NativeURLNote, "in-app name") || !strings.Contains(res.NativeURLNote, "terminal handle") {
+	switch {
+	case res.SessionName == "" && res.NativeURLNote != "":
+		t.Errorf("nativeUrlNote = %q, want the empty string for a run with no Remote Control session", res.NativeURLNote)
+	case res.SessionName != "" && (!strings.Contains(res.NativeURLNote, "in-app name") || !strings.Contains(res.NativeURLNote, "terminal handle")):
 		t.Errorf("nativeUrlNote = %q, want the in-app name and terminal handle statement", res.NativeURLNote)
+	}
+	if !slices.Contains([]string{"pending", "verified", "exited", "unknown"}, res.Verdict) {
+		t.Errorf("verdict = %q, want one of pending, verified, exited and unknown", res.Verdict)
 	}
 	return res
 }
@@ -1444,13 +1510,24 @@ func (w *refineWorld) requireHandleCarriesLaunchID(res refineResult) {
 	}
 }
 
-// wantReopen is the `reopen` line of a result whose terminal is known.
+// wantReopen is the `reopen` line of a result: the Claude app session of a Remote
+// Control run, then on Herdr Core the terminal to open in Herdr Mobile (#1743), and
+// the attach command once the terminal's handle is known.
 func (w *refineWorld) wantReopen(res refineResult) string {
-	line := fmt.Sprintf("open %q in the Claude app, or attach the terminal: ", res.SessionName)
-	if w.backend == "herdr" {
-		return line + "herdr-core attach " + res.Terminal.Address
+	var parts []string
+	if res.SessionName != "" {
+		parts = append(parts, fmt.Sprintf("open %q in the Claude app", res.SessionName))
 	}
-	return line + "tmux -S " + res.Terminal.Socket + " attach -t =" + res.Terminal.Session + ":" + res.Terminal.WindowID
+	switch t := res.Terminal; {
+	case w.backend == "herdr" && t.Address != "":
+		parts = append(parts, fmt.Sprintf("open the terminal %q at %s in Herdr Mobile (Inbox or Search)", t.Name, t.Address),
+			"attach the terminal: herdr-core attach "+t.Address)
+	case w.backend == "herdr":
+		parts = append(parts, fmt.Sprintf("open the terminal %q in Herdr Mobile (Inbox or Search)", t.Name))
+	case t.WindowID != "":
+		parts = append(parts, "attach the terminal: tmux -S "+t.Socket+" attach -t ="+t.Session+":"+t.WindowID)
+	}
+	return strings.Join(parts, ", or ")
 }
 
 // terminalName is the name of acme/widgets' terminal for the issue: bare on tmux,
@@ -1508,9 +1585,7 @@ func (w *refineWorld) processCarries(launchID string) bool {
 func (w *refineWorld) finish(res refineResult) {
 	w.t.Helper()
 	w.agentExits(res.LaunchID)
-	if err := os.WriteFile(filepath.Join(w.terminalDir(res), "gone"), nil, 0o644); err != nil {
-		w.t.Fatal(err)
-	}
+	w.writeTerminalFile(res, "gone", "")
 }
 
 // backendDown makes the backend unreadable: tmux list-panes fails, or Herdr Core
@@ -1537,10 +1612,7 @@ func (w *refineWorld) disagree(res refineResult) {
 
 // setPaneLaunchID is a tmux pane that now carries another launch ID (a reused pane).
 func (w *refineWorld) setPaneLaunchID(res refineResult, id string) {
-	w.t.Helper()
-	if err := os.WriteFile(filepath.Join(w.terminalDir(res), "launch"), []byte(id), 0o644); err != nil {
-		w.t.Fatal(err)
-	}
+	w.writeTerminalFile(res, "launch", id)
 }
 
 // restartDaemon replaces the listener on the events socket, as a restarted daemon
@@ -1581,19 +1653,19 @@ func (w *refineWorld) launchRefine(repo, issue string) refineResult {
 // --- shared scenarios: every one runs on tmux (here) and on Herdr (run_herdr_test.go) ---
 
 // P1, P6, P26: a first call launches, and reports the run in the fixed shape.
-func scenarioLaunchReportsTheRun(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioLaunchReportsTheRun(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 
 	res, run := w.refineJSON(repo, "42")
 
 	requireRefine(t, res, run, "launched", 0)
 	if res.Previous != "none" || res.Runner != "refine" || res.Repo != "acme/widgets" || res.Issue != 42 ||
-		res.Workflow != "refine" || res.SessionName != "acme/widgets #42" {
+		res.Workflow != "refine" || res.SessionName != w.sessionFor("acme/widgets", 42) {
 		t.Errorf("identity = %+v", res)
 	}
-	if res.RequestedBy != "flag" {
-		t.Errorf("requestedBy = %q, want flag for a --remote-control launch", res.RequestedBy)
+	if res.RequestedBy != w.requestedBy() || res.Verdict != "pending" {
+		t.Errorf("requestedBy = %q, verdict = %q, want %s and pending", res.RequestedBy, res.Verdict, w.requestedBy())
 	}
 	if res.TicketState != nil || res.Recovery != nil {
 		t.Errorf("ticketState %v and recovery %v, want both null for a first launch", res.TicketState, res.Recovery)
@@ -1615,8 +1687,8 @@ func scenarioLaunchReportsTheRun(t *testing.T, backend string) {
 
 // P4, P26: a repeat call while the run is active launches nothing and returns the
 // run's name, handle, launch ID and the reopen line; the human form prints them.
-func scenarioRepeatWhileActiveReopens(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioRepeatWhileActiveReopens(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	first := w.launchRefine(repo, "42")
 	calls := len(w.backendCalls())
@@ -1625,8 +1697,12 @@ func scenarioRepeatWhileActiveReopens(t *testing.T, backend string) {
 
 	requireRefine(t, res, run, "active", 0)
 	if res.Previous != "none" || res.Runner != "refine" || res.SessionName != first.SessionName ||
-		res.Terminal != first.Terminal || res.LaunchID != first.LaunchID {
+		res.Terminal != first.Terminal || res.LaunchID != first.LaunchID || res.RequestedBy != w.requestedBy() {
 		t.Errorf("repeat = %+v, want the first run's name, handle and launch ID %+v", res, first)
+	}
+	// Only a Herdr run is verified; a tmux Active is never more than unknown evidence.
+	if want := map[string]string{"herdr": "verified", "tmux": "unknown"}[backend]; res.Verdict != want {
+		t.Errorf("verdict = %q, want %q", res.Verdict, want)
 	}
 	if res.Reopen == nil || *res.Reopen != w.wantReopen(first) {
 		t.Errorf("reopen = %v, want %q", res.Reopen, w.wantReopen(first))
@@ -1641,7 +1717,7 @@ func scenarioRepeatWhileActiveReopens(t *testing.T, backend string) {
 	w.requireReadOnlySince(calls)
 
 	human := w.refine(repo, "42")
-	if want := "active: acme/widgets #42\nreopen: " + w.wantReopen(first) + "\n"; human.code != 0 || human.stdout != want || human.stderr != "" {
+	if want := "active: " + shownName(first) + "\nreopen: " + w.wantReopen(first) + "\n"; human.code != 0 || human.stdout != want || human.stderr != "" {
 		t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr empty", human.code, human.stdout, human.stderr, want)
 	}
 }
@@ -1649,8 +1725,8 @@ func scenarioRepeatWhileActiveReopens(t *testing.T, backend string) {
 // P3: callers started at the same time for one repository and issue make exactly
 // one tmux new-window or herdr-core run; the rest return starting or active with
 // the launching call's session name and launch ID, and the ticket is never labeled.
-func scenarioConcurrentCallersLaunchOnce(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioConcurrentCallersLaunchOnce(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	const callers = 4
 	runs := make([]cenciRun, callers)
@@ -1683,8 +1759,8 @@ func scenarioConcurrentCallersLaunchOnce(t *testing.T, backend string) {
 		default:
 			t.Errorf("a concurrent caller reported %q, want launched, starting or active", res.State)
 		}
-		if res.SessionName != "acme/widgets #42" {
-			t.Errorf("sessionName = %q", res.SessionName)
+		if res.SessionName != w.sessionFor("acme/widgets", 42) || res.RequestedBy != w.requestedBy() {
+			t.Errorf("sessionName = %q, requestedBy = %q", res.SessionName, res.RequestedBy)
 		}
 	}
 	t.Logf("concurrent callers reported %v", states)
@@ -1713,8 +1789,8 @@ func scenarioConcurrentCallersLaunchOnce(t *testing.T, backend string) {
 
 // P3 without a race: while the first call is inside the backend's create call, a
 // second call returns starting with the same name and launch ID and creates nothing.
-func scenarioCallerDuringLaunchIsStarting(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioCallerDuringLaunchIsStarting(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	w.ctl("hold-launch")
 	t.Cleanup(func() { w.clearCtl("hold-launch") })
@@ -1725,11 +1801,14 @@ func scenarioCallerDuringLaunchIsStarting(t *testing.T, backend string) {
 	second, run := w.refineJSON(repo, "42")
 
 	requireRefine(t, second, run, "starting", 0)
-	if second.SessionName != "acme/widgets #42" || second.Terminal != w.pendingTerminal(42) || !launchIDPattern.MatchString(second.LaunchID) {
-		t.Errorf("starting result = %+v, want the pending handle %+v and a launch ID", second, w.pendingTerminal(42))
+	if second.SessionName != w.sessionFor("acme/widgets", 42) || second.Terminal != w.pendingTerminal(42) ||
+		!launchIDPattern.MatchString(second.LaunchID) || second.Verdict != "pending" || second.RequestedBy != w.requestedBy() {
+		t.Errorf("starting result = %+v, want the pending handle %+v, a launch ID and verdict pending", second, w.pendingTerminal(42))
 	}
-	if second.Reopen == nil || !strings.Contains(*second.Reopen, `open "acme/widgets #42" in the Claude app`) {
-		t.Errorf("reopen = %v, want the Claude app session name", second.Reopen)
+	// No address yet: the Claude app session of a Remote Control run and, on Herdr
+	// Core, the terminal name to open in Herdr Mobile; never an attach command.
+	if second.Reopen == nil || *second.Reopen != w.wantReopen(second) || strings.Contains(*second.Reopen, "attach") {
+		t.Errorf("reopen = %v, want %q", second.Reopen, w.wantReopen(second))
 	}
 	w.clearCtl("hold-launch")
 	var first refineResult
@@ -1759,8 +1838,8 @@ func scenarioCallerDuringLaunchIsStarting(t *testing.T, backend string) {
 // The human form of a call that arrives while the first launch is still starting
 // prints `starting: <name>` and the reopen line on stdout, exits 0, creates
 // nothing and prints no URL.
-func scenarioCallerDuringLaunchHumanFormIsStarting(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioCallerDuringLaunchHumanFormIsStarting(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	w.ctl("hold-launch")
 	t.Cleanup(func() { w.clearCtl("hold-launch") })
@@ -1770,7 +1849,8 @@ func scenarioCallerDuringLaunchHumanFormIsStarting(t *testing.T, backend string)
 
 	second := w.refine(repo, "42")
 
-	want := "starting: acme/widgets #42\nreopen: open \"acme/widgets #42\" in the Claude app\n"
+	pending := refineResult{SessionName: w.sessionFor("acme/widgets", 42), Terminal: w.pendingTerminal(42)}
+	want := "starting: " + shownName(pending) + "\nreopen: " + w.wantReopen(pending) + "\n"
 	if second.code != 0 || second.stdout != want || second.stderr != "" {
 		t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 0, stdout %q, stderr empty", second.code, second.stdout, second.stderr, want)
 	}
@@ -1789,7 +1869,7 @@ func scenarioCallerDuringLaunchHumanFormIsStarting(t *testing.T, backend string)
 
 // P7: when the evidence cannot be trusted nothing launches, the record is kept
 // and the call is unknown (exit 1) with a recovery line.
-func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
+func scenarioUnprovableStateIsUnknown(t *testing.T, backend string, form launchForm) {
 	for _, tc := range []struct {
 		name    string
 		perturb func(w *refineWorld, first refineResult)
@@ -1799,7 +1879,7 @@ func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
 		{"terminal and launch-ID evidence disagree", func(w *refineWorld, first refineResult) { w.disagree(first) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := newRefineWorld(t, backend)
+			w := newFormWorld(t, backend, form)
 			repo := w.repo("widgets", "acme/widgets")
 			first := w.launchRefine(repo, "42")
 			recordBefore := w.recordsText()
@@ -1808,7 +1888,8 @@ func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
 			res, run := w.refineJSON(repo, "42")
 
 			requireRefine(t, res, run, "unknown", 1)
-			if res.Previous != "none" || res.Runner != "refine" || res.LaunchID != first.LaunchID || res.Terminal != first.Terminal {
+			if res.Previous != "none" || res.Runner != "refine" || res.LaunchID != first.LaunchID || res.Terminal != first.Terminal ||
+				res.Verdict != "unknown" || res.RequestedBy != w.requestedBy() {
 				t.Errorf("unknown result = %+v, want the kept record's launch ID and handle %+v", res, first)
 			}
 			if res.Reopen != nil {
@@ -1840,8 +1921,8 @@ func scenarioUnprovableStateIsUnknown(t *testing.T, backend string) {
 
 // P9: after the launching `cenci run` exited, and again after the daemon's
 // listener was replaced, a repeat call returns the same name, handle and launch ID.
-func scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	first := w.launchRefine(repo, "42")
 
@@ -1863,10 +1944,10 @@ func scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T, backend st
 
 // P8 at the binary: after the run's exit is confirmed a retry deletes the record,
 // re-reads the ticket's open/closed state and launches a fresh run.
-func scenarioRetryAfterConfirmedExitRelaunches(t *testing.T, backend string) {
+func scenarioRetryAfterConfirmedExitRelaunches(t *testing.T, backend string, form launchForm) {
 	for _, tc := range []struct{ gh, want string }{{"OPEN", "open"}, {"CLOSED", "closed"}} {
 		t.Run(tc.want, func(t *testing.T) {
-			w := newRefineWorld(t, backend)
+			w := newFormWorld(t, backend, form)
 			repo := w.repo("widgets", "acme/widgets")
 			first := w.launchRefine(repo, "42")
 			w.finish(first)
@@ -1894,8 +1975,8 @@ func scenarioRetryAfterConfirmedExitRelaunches(t *testing.T, backend string) {
 
 // P20 at the binary: a ticket state that cannot be read after a confirmed exit is
 // unknown and nothing launches.
-func scenarioUnreadableTicketStateAfterExitIsUnknown(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioUnreadableTicketStateAfterExitIsUnknown(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	first := w.launchRefine(repo, "42")
 	w.finish(first)
@@ -1910,15 +1991,16 @@ func scenarioUnreadableTicketStateAfterExitIsUnknown(t *testing.T, backend strin
 
 // P11: the same issue number in two repositories launches twice and keeps two
 // records.
-func scenarioSameNumberInTwoRepositories(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioSameNumberInTwoRepositories(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	widgets := w.repo("widgets", "acme/widgets")
 	gadgets := w.repo("gadgets", "acme/gadgets")
 
 	a := w.launchRefine(widgets, "42")
 	b := w.launchRefine(gadgets, "42")
 
-	if a.SessionName != "acme/widgets #42" || b.SessionName != "acme/gadgets #42" || a.Repo != "acme/widgets" || b.Repo != "acme/gadgets" {
+	if a.SessionName != w.sessionFor("acme/widgets", 42) || b.SessionName != w.sessionFor("acme/gadgets", 42) ||
+		a.Repo != "acme/widgets" || b.Repo != "acme/gadgets" {
 		t.Errorf("session names %q and %q, repos %q and %q", a.SessionName, b.SessionName, a.Repo, b.Repo)
 	}
 	if a.LaunchID == b.LaunchID || a.Terminal == b.Terminal {
@@ -1943,14 +2025,14 @@ func scenarioSameNumberInTwoRepositories(t *testing.T, backend string) {
 }
 
 // P12: a different issue in the same repository launches while #42 is active.
-func scenarioDifferentIssueLaunches(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioDifferentIssueLaunches(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	first := w.launchRefine(repo, "42")
 
 	second := w.launchRefine(repo, "43")
 
-	if second.SessionName != "acme/widgets #43" || second.Issue != 43 || second.Terminal.Name != w.terminalName(43) {
+	if second.SessionName != w.sessionFor("acme/widgets", 43) || second.Issue != 43 || second.Terminal.Name != w.terminalName(43) {
 		t.Errorf("second run = %+v", second)
 	}
 	if second.LaunchID == first.LaunchID || second.Terminal == first.Terminal {
@@ -1967,8 +2049,8 @@ func scenarioDifferentIssueLaunches(t *testing.T, backend string) {
 // P24: a phone disconnect or lost Remote Control connection changes nothing cenci
 // can observe: the run's terminal is live and a process carries its launch ID, so
 // a call reports it active, and only reads.
-func scenarioPhoneDisconnectStaysActive(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioPhoneDisconnectStaysActive(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	first := w.launchRefine(repo, "42")
 	if !w.processCarries(first.LaunchID) {
@@ -1985,39 +2067,284 @@ func scenarioPhoneDisconnectStaysActive(t *testing.T, backend string) {
 	w.requireReadOnlySince(calls)
 }
 
-func TestRunRemoteControlLaunchReportsTheRun(t *testing.T) { scenarioLaunchReportsTheRun(t, "tmux") }
+func TestRunRemoteControlLaunchReportsTheRun(t *testing.T) {
+	scenarioLaunchReportsTheRun(t, "tmux", formRemoteControl)
+}
 func TestRunRemoteControlRepeatWhileActiveReopens(t *testing.T) {
-	scenarioRepeatWhileActiveReopens(t, "tmux")
+	scenarioRepeatWhileActiveReopens(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlConcurrentCallersLaunchOnce(t *testing.T) {
-	scenarioConcurrentCallersLaunchOnce(t, "tmux")
+	scenarioConcurrentCallersLaunchOnce(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlCallerDuringLaunchIsStarting(t *testing.T) {
-	scenarioCallerDuringLaunchIsStarting(t, "tmux")
+	scenarioCallerDuringLaunchIsStarting(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlCallerDuringLaunchHumanFormIsStarting(t *testing.T) {
-	scenarioCallerDuringLaunchHumanFormIsStarting(t, "tmux")
+	scenarioCallerDuringLaunchHumanFormIsStarting(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlUnprovableStateIsUnknown(t *testing.T) {
-	scenarioUnprovableStateIsUnknown(t, "tmux")
+	scenarioUnprovableStateIsUnknown(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlRepeatSurvivesLauncherExitAndDaemonRestart(t *testing.T) {
-	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "tmux")
+	scenarioRepeatSurvivesLauncherExitAndDaemonRestart(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlRetryAfterConfirmedExitRelaunches(t *testing.T) {
-	scenarioRetryAfterConfirmedExitRelaunches(t, "tmux")
+	scenarioRetryAfterConfirmedExitRelaunches(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlUnreadableTicketStateAfterExitIsUnknown(t *testing.T) {
-	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "tmux")
+	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlSameNumberInTwoRepositories(t *testing.T) {
-	scenarioSameNumberInTwoRepositories(t, "tmux")
+	scenarioSameNumberInTwoRepositories(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlDifferentIssueLaunches(t *testing.T) {
-	scenarioDifferentIssueLaunches(t, "tmux")
+	scenarioDifferentIssueLaunches(t, "tmux", formRemoteControl)
 }
 func TestRunRemoteControlPhoneDisconnectStaysActive(t *testing.T) {
-	scenarioPhoneDisconnectStaysActive(t, "tmux")
+	scenarioPhoneDisconnectStaysActive(t, "tmux", formRemoteControl)
+}
+
+// --- #1743: ordinary launches on Herdr Core, --json for every tracked run ---
+
+// writeTerminalFile sets one file of the fake terminal a result names: name (the
+// terminal Core now reports at the address), gone (the terminal ended) or launch (the
+// launch ID a tmux pane now carries).
+func (w *refineWorld) writeTerminalFile(res refineResult, file, content string) {
+	w.t.Helper()
+	if err := os.WriteFile(filepath.Join(w.terminalDir(res), file), []byte(content), 0o644); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// reparentableProcess starts a sleep whose parent is a shell the returned func
+// kills: the sleep keeps its pid and start time but gets a new parent, so the Core
+// instance its evidence recorded no longer matches. The Core instance is read from
+// /proc, so this is Linux only.
+func reparentableProcess(t *testing.T) (pid int, killParent func()) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the Core instance is read from /proc: Linux only")
+	}
+	cmd := exec.Command("/bin/sh", "-c", "sleep 600 >/dev/null 2>&1 & echo $!; wait")
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	line, readErr := bufio.NewReader(out).ReadString('\n')
+	if pid, err = strconv.Atoi(strings.TrimSpace(line)); err != nil {
+		t.Fatalf("reading the sleep's pid: %q: %v (read: %v)", line, err, readErr)
+	}
+	killParent = func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }
+	t.Cleanup(func() { _ = syscall.Kill(pid, syscall.SIGKILL); killParent() })
+	return pid, killParent
+}
+
+// requireUnknownWithoutSpawning is the fail-closed half of the unknown scenarios: a
+// --json repeat reports unknown (exit 1) with a recovery line and verdict unknown,
+// the human form names the fixed reason, and neither call creates a terminal.
+func (w *refineWorld) requireUnknownWithoutSpawning(repo, reason string, extra ...string) {
+	w.t.Helper()
+	res, run := w.refineJSON(repo, "42", extra...)
+	requireRefine(w.t, res, run, "unknown", 1)
+	if res.Recovery == nil || res.Reopen != nil || res.Verdict != "unknown" || res.RequestedBy != w.requestedBy() {
+		w.t.Errorf("unknown result = %+v, want a recovery line, no reopen, verdict unknown and requestedBy %s", res, w.requestedBy())
+	}
+	human := w.refine(repo, "42", extra...)
+	if human.code != 1 || human.stdout != "" || !strings.HasPrefix(human.stderr, "cenci run: unknown: "+reason+"\nrecovery: ") {
+		w.t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 1 and the reason %q", human.code, human.stdout, human.stderr, reason)
+	}
+	if n := w.launches(); n != 1 {
+		w.t.Errorf("launches = %d, want 1: nothing spawns on unknown", n)
+	}
+}
+
+// #1743: each of these leaves a Herdr run unprovable, so a repeat is unknown, exits
+// 1 and spawns nothing. The run is proven active and verified first, so the reason
+// each case ends with is its own and not, say, a confirm that recorded no evidence.
+func scenarioHerdrUnknownWithoutSpawning(t *testing.T, form launchForm) {
+	const replaced = "a process carries the run's launch ID but its Herdr terminal is gone or replaced"
+	for _, tc := range []struct {
+		name, reason string
+		// arm runs before the first launch and returns the perturbation.
+		arm func(w *refineWorld) func(first refineResult)
+	}{
+		{"unreachable Core", "the run's Herdr terminal cannot be read", func(w *refineWorld) func(refineResult) {
+			return func(refineResult) { w.backendDown() }
+		}},
+		{"address names another terminal while the launch process is alive", replaced, func(w *refineWorld) func(refineResult) {
+			return func(first refineResult) { w.writeTerminalFile(first, "name", "9-refine-0badc0de") }
+		}},
+		{"terminal gone while the launch process is alive", replaced, func(w *refineWorld) func(refineResult) {
+			return func(first refineResult) { w.writeTerminalFile(first, "gone", "") }
+		}},
+		{"recorded Core instance no longer matches", "the run's Herdr terminal does not match the evidence recorded for it", func(w *refineWorld) func(refineResult) {
+			pid, killParent := reparentableProcess(w.t)
+			w.writeCtl("terminal-pid", strconv.Itoa(pid))
+			return func(refineResult) { killParent() }
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", form)
+			repo := w.repo("widgets", "acme/widgets")
+			perturb := tc.arm(w)
+			first := w.launchRefine(repo, "42")
+			if before, run := w.refineJSON(repo, "42"); before.State != "active" || before.Verdict != "verified" || run.code != 0 {
+				t.Fatalf("before the perturbation: %+v exit %d, want active and verified", before, run.code)
+			}
+
+			perturb(first)
+
+			w.requireUnknownWithoutSpawning(repo, tc.reason)
+		})
+	}
+	// A partial start: the launcher died after Core created the terminal and before it
+	// confirmed, while the terminal and its launch process are alive.
+	t.Run("partial start: launcher died after the spawn", func(t *testing.T) {
+		w := newFormWorld(t, "herdr", form)
+		repo := w.repo("widgets", "acme/widgets")
+		w.ctl("hold-launch")
+		t.Cleanup(func() { w.clearCtl("hold-launch") })
+		launcher := exec.Command(binaryPath, w.refineArgs(repo, "42", "--json")...)
+		launcher.Env = w.env
+		if err := launcher.Start(); err != nil {
+			t.Fatal(err)
+		}
+		waitForFile(t, filepath.Join(w.ctlDir, "launch-entered"), 15*time.Second)
+		before, run := w.refineJSON(repo, "42")
+		requireRefine(t, before, run, "starting", 0)
+		if before.Verdict != "pending" {
+			t.Fatalf("verdict = %q while the launcher lives, want pending", before.Verdict)
+		}
+
+		_ = launcher.Process.Kill()
+		_ = launcher.Wait()
+		w.clearCtl("hold-launch") // the orphaned create call now makes the terminal
+		deadline := time.Now().Add(15 * time.Second)
+		for len(w.carriers(before.LaunchID)) != 1 || !w.processCarries(before.LaunchID) {
+			if time.Now().After(deadline) {
+				t.Fatal("the orphaned create call never made the terminal")
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+
+		w.requireUnknownWithoutSpawning(repo, "the reserving launcher died and a Herdr terminal of this run may exist")
+	})
+}
+
+// A host launch whose Confirm could not read its terminal process records no
+// evidence, which never proves an exit: whether the terminal is still there or gone,
+// a repeat is unknown and spawns nothing (#1743).
+func TestRunHerdrHostLaunchWithEmptyEvidenceNeverProvesAnExit(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason string
+		gone         bool
+	}{
+		{"terminal present", "the run recorded no terminal evidence to verify, so it cannot be told from a kept shell", false},
+		{"terminal gone", "the run's Herdr terminal is gone or replaced but its launch processes cannot be proven gone", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", formOrdinary)
+			exectest.WriteExecutable(t, filepath.Join(w.binDir, "claude"), "#!/bin/sh\nexit 0\n")
+			gone := exec.Command("true")
+			if err := gone.Run(); err != nil {
+				t.Fatal(err)
+			}
+			w.writeCtl("terminal-pid", strconv.Itoa(gone.Process.Pid)) // a reaped pid: unreadable at Confirm
+			repo := w.repo("widgets", "acme/widgets")
+			first, run := w.refineJSON(repo, "42", "--no-sandbox")
+			requireRefine(t, first, run, "launched", 0)
+			if tc.gone {
+				w.writeTerminalFile(first, "gone", "")
+			}
+
+			w.requireUnknownWithoutSpawning(repo, tc.reason, "--no-sandbox")
+		})
+	}
+}
+
+// --json reports every tracked Herdr Core refine or implement launch, Remote Control
+// or not: one object with requestedBy none, exit 0 for launched and active (starting:
+// TestRunHerdrOrdinaryCallerDuringLaunchIsStarting) and 1 for unknown.
+// --no-remote-control and a config request the launch declines (agent codex,
+// --unattended, which tmux refuses with exit 2) launch the same way.
+func TestRunHerdrJSONWithoutRemoteControl(t *testing.T) {
+	t.Run("launched, active, unknown", func(t *testing.T) {
+		w := newFormWorld(t, "herdr", formOrdinary)
+		repo := w.repo("widgets", "acme/widgets")
+		for _, step := range []struct {
+			state, verdict string
+			code           int
+		}{{"launched", "pending", 0}, {"active", "verified", 0}, {"unknown", "unknown", 1}} {
+			if step.state == "unknown" {
+				w.backendDown()
+			}
+			res, run := w.refineJSON(repo, "42")
+			requireRefine(t, res, run, step.state, step.code)
+			if res.RequestedBy != "none" || res.Verdict != step.verdict || res.SessionName != "" || res.NativeURLNote != "" || run.stderr != "" {
+				t.Errorf("%s = %+v, stderr %q; want requestedBy none, verdict %s, empty session name and note", step.state, res, run.stderr, step.verdict)
+			}
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		stderr string
+	}{
+		{"--no-remote-control with the key on", []string{"--no-remote-control"}, ""},
+		{"config request declined for agent codex", []string{"--agent", "codex"}, `remote-control: off: not supported with agent "codex" (Claude only)` + "\n"},
+		{"config request declined for --unattended", []string{"--unattended"}, "remote-control: off: not supported with --unattended\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", formOrdinary)
+			boardActionConfig(t, w, hostKeyOn)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res, run := w.refineJSON(repo, "42", tc.args...)
+
+			requireRefine(t, res, run, "launched", 0)
+			if res.RequestedBy != "none" || res.SessionName != "" || run.stderr != tc.stderr {
+				t.Errorf("result = %+v, stderr %q; want requestedBy none, no session and stderr %q", res, run.stderr, tc.stderr)
+			}
+			if strings.Contains(w.launchedArgv(), "--remote-control") {
+				t.Errorf("launch argv = %q, want no Remote Control element", w.launchedArgv())
+			}
+		})
+	}
+}
+
+// --json needs a tracked refine or implement run: an untracked launch (tmux without
+// Remote Control, a free-text Herdr launch), a tracked Herdr ci-repair and any dry run
+// are usage errors (exit 2, one stderr line, nothing on stdout) before anything is
+// spawned or reserved.
+func TestRunJSONNeedsATrackedRefineOrImplementRun(t *testing.T) {
+	for _, tc := range []struct {
+		name, backend string
+		args          []string
+		hint          string
+	}{
+		{"tmux launch without Remote Control", "tmux", []string{"run", "refine", "42", "--json", "--session", refineSession}, "--json needs a tracked run"},
+		{"Herdr ordinary launch with --dry-run", "herdr", []string{"run", "refine", "42", "--json", "--dry-run"}, "--dry-run"},
+		{"Herdr untracked free-text launch", "herdr", []string{"run", "refine", "tidy", "the", "readme", "--json"}, "--json needs a tracked run"},
+		{"Herdr tracked ci-repair", "herdr", []string{"run", "ci-repair", "42", "--json"}, "refine and implement"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newRefineWorld(t, tc.backend)
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := execCenci(t, w.env, append(tc.args, "--dir", repo)...)
+
+			requireOneLineUsageError(t, res.stderr, res.code, w.backendCalls(), tc.hint)
+			if res.stdout != "" {
+				t.Errorf("stdout = %q, want nothing", res.stdout)
+			}
+			if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("the refused call touched the state directory: %v", err)
+			}
+		})
+	}
 }
 
 // A human-form result that cannot be written to stdout (a full disk) is a failure,
@@ -2162,7 +2489,13 @@ const (
 // backend, with no Remote Control flag: the request, if any, comes from the host
 // run config.
 func (w *refineWorld) configArgs(repo, issue string, extra ...string) []string {
-	return slices.Delete(w.refineArgs(repo, issue, extra...), 3, 4) // drops --remote-control
+	args := []string{"run", w.workflow, issue, "--dir", repo}
+	if w.backend == "herdr" {
+		args = append(args, "--backend", "herdr")
+	} else {
+		args = append(args, "--session", refineSession)
+	}
+	return append(args, extra...)
 }
 
 // byConfig runs `cenci run refine <issue>` without a Remote Control flag and checks
@@ -2375,7 +2708,9 @@ func TestRunConfigRemoteControlRequestsItForRefine(t *testing.T) {
 func TestRunConfigRemoteControlIneligibleLaunchRunsWithoutIt(t *testing.T) {
 	scenarioConfigIneligibleRunsWithoutIt(t, "tmux")
 }
-func TestRunNoRemoteControlLaunchesPlain(t *testing.T) { scenarioNoRemoteControlLaunchesPlain(t, "tmux") }
+func TestRunNoRemoteControlLaunchesPlain(t *testing.T) {
+	scenarioNoRemoteControlLaunchesPlain(t, "tmux")
+}
 func TestRunConfigRemoteControlRepeatReopens(t *testing.T) {
 	scenarioConfigRepeatReopens(t, "tmux")
 }
@@ -2882,16 +3217,16 @@ func scenarioImplementRepeatReopens(t *testing.T, backend string) {
 
 // P14: a refine run and an implement run of one ticket both launch, write two
 // record files, and each repeat call reports its own run and never the other.
-func scenarioRefineAndImplementAreSeparateRuns(t *testing.T, backend string) {
-	w := newRefineWorld(t, backend)
+func scenarioRefineAndImplementAreSeparateRuns(t *testing.T, backend string, form launchForm) {
+	w := newFormWorld(t, backend, form)
 	repo := w.repo("widgets", "acme/widgets")
 	refineRun := w.launchRefine(repo, "42")
-	refineName := w.terminalName(42)
+	refineName, refineSessionName := w.terminalName(42), w.sessionFor("acme/widgets", 42)
 	w.workflow = "implement"
 
 	implementRun := w.launchRefine(repo, "42")
 
-	if implementRun.SessionName != implementSession || refineRun.SessionName != "acme/widgets #42" ||
+	if implementRun.SessionName != w.sessionFor("acme/widgets", 42) || refineRun.SessionName != refineSessionName ||
 		implementRun.Terminal.Name != w.terminalName(42) || refineRun.Terminal.Name != refineName ||
 		implementRun.LaunchID == refineRun.LaunchID {
 		t.Errorf("implement run = %+v, refine run = %+v, want different session names, terminal names and launch IDs", implementRun, refineRun)
@@ -3042,7 +3377,7 @@ func TestRunRemoteControlImplementRepeatReopens(t *testing.T) {
 	scenarioImplementRepeatReopens(t, "tmux")
 }
 func TestRunRemoteControlRefineAndImplementAreSeparateRuns(t *testing.T) {
-	scenarioRefineAndImplementAreSeparateRuns(t, "tmux")
+	scenarioRefineAndImplementAreSeparateRuns(t, "tmux", formRemoteControl)
 }
 func TestRunConfigRemoteControlRequestsItForImplement(t *testing.T) {
 	scenarioImplementConfigRequest(t, "tmux")
