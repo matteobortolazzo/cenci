@@ -24,7 +24,6 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -335,8 +334,11 @@ func newCtlHarness(t *testing.T) *ctlHarness {
 // three.
 func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 	t.Helper()
-	cmd := exec.Command("sh", "-c", "sleep 30", "babysit-"+pr+"-fixture")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	identity := "babysit-" + pr + "-fixture"
+	// A shell can exec its last command and lose the babysit identity
+	// between status and stop. Give the long-lived process its own name.
+	cmd := exec.Command("sleep", "30")
+	cmd.Args[0] = identity
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start supervisor stand-in: %v", err)
 	}
@@ -346,12 +348,32 @@ func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 		close(s.done)
 	}()
 	t.Cleanup(func() {
-		_ = syscall.Kill(-s.pid, syscall.SIGKILL)
+		_ = cmd.Process.Kill()
 		select {
 		case <-s.done:
 		case <-time.After(5 * time.Second):
 		}
 	})
+	// Linux can expose an empty cmdline just after Start. Publish the
+	// supervisor only once its identity is readable by the real check.
+	path := filepath.Join("/proc", strconv.Itoa(s.pid), "cmdline")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read supervisor stand-in identity: %v", err)
+		}
+		if len(raw) != 0 {
+			if name, _, _ := strings.Cut(string(raw), "\x00"); name != identity {
+				t.Fatalf("supervisor stand-in argv[0] = %q, want %q", name, identity)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("supervisor stand-in cmdline stayed empty")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	h.forbidden = append(h.forbidden, strconv.Itoa(s.pid))
 
 	s.state = writeBabysitState(t, h.stateHome, repo, pr,
