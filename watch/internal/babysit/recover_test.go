@@ -1,0 +1,1378 @@
+package babysit
+
+// #1849: the recovery scan. Every test drives the real supervision-record and
+// recovery-attempt stores over the standard host state directory (a temporary
+// XDG_STATE_HOME) with a fake gh, tmux and process probe, and reads back what the
+// scan reports and what is on disk. The scan reads the supervision clock
+// (supervisionNow); every test pins it.
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
+
+// The fixed reasons and next actions the ticket names (P7, P8, P10, P12), spelled
+// out so a change to either is a visible change to the contract #1850 relays.
+const (
+	wantRestarted        = "supervisor restarted"
+	wantArmInProgress    = "arm in progress"
+	wantRecordUnreadable = "supervision record unreadable"
+	wantLivenessUnknown  = "supervisor liveness unknown"
+	wantGitHubDown       = "GitHub unavailable"
+	wantExhausted        = "recovery attempts exhausted (3/3)"
+	wantBudgetUnreadable = "recovery budget unreadable"
+	wantTargetMissing    = "launch target missing"
+	wantTargetUnknown    = "launch target unknown"
+	wantNoAgent          = "no recorded agent"
+	wantCapReached       = "supervisor cap reached"
+	wantCountUnavailable = "supervisor count unavailable"
+	wantUnconfirmed      = "supervisor confirmation pending"
+	wantScheduled        = "recovery retry scheduled"
+	wantStartFailed      = "supervisor start failed"
+
+	wantReArm = "cenci babysit 42 --agent claude"
+	wantReset = "cenci babysit reset 42 --session <name> --tmux-socket <path>"
+
+	ghStderrMarker = "RAW-GH-STDERR-MARKER"
+	storedRefusal  = "no free slot"
+)
+
+var (
+	scanBase = time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	absPath  = regexp.MustCompile(`(^|[\s=:'"])/[A-Za-z0-9._-]`)
+	longHex  = regexp.MustCompile(`[0-9a-f]{32}`)
+)
+
+// recoverEnv is one scan fixture on top of armEnv: its state directory is the
+// standard one (stateDir("")), gh answers `pr view` from prStates, tmux from live,
+// and a supervisor start is counted and captured, never spawned. Process liveness
+// is the probe fake's: every process seed allocates is gone unless a test revives it.
+type recoverEnv struct {
+	*armEnv
+	probe    *probeFake
+	now      *time.Time
+	rec      *Recovery
+	prStates map[string]string // "repo#pr" -> OPEN (default), MERGED, CLOSED or ERROR
+	live     map[string]bool   // "socket|session" -> live
+	ghErr    error
+	tmuxErr  error
+	startErr error
+	onGh     func()
+	onTmux   func()
+	onAdmit  func()
+
+	admitErr    error
+	admitReason string
+	admitted    []string
+	released    int
+	ghCalls     int
+	cmds        []*exec.Cmd
+	nextPID     int
+	owner       procID
+}
+
+func newRecoverEnv(t *testing.T) *recoverEnv {
+	t.Helper()
+	e := newArmEnv(t)
+	dir, err := stateDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.dir = dir
+	e.mkdir()
+	r := &recoverEnv{
+		armEnv: e, probe: stubSupervisionProbe(t), now: pinSupervisionNow(t, scanBase),
+		prStates: map[string]string{}, live: map[string]bool{"/sock/a|work": true}, nextPID: 4_100_000,
+	}
+	r.rec = NewRecovery(r.admit)
+	execGh = r.gh
+	originalSessions, originalStart := tmuxHasSession, startSupervisor
+	tmuxHasSession = func(socket, session string) (bool, error) {
+		if r.onTmux != nil {
+			r.onTmux()
+		}
+		return r.live[socket+"|"+session], r.tmuxErr
+	}
+	startSupervisor = func(cmd *exec.Cmd) error {
+		r.started.Add(1)
+		r.cmds = append(r.cmds, cmd)
+		return r.startErr
+	}
+	t.Cleanup(func() { tmuxHasSession, startSupervisor = originalSessions, originalStart })
+	return r
+}
+
+// gh answers the one call a scan and a recovery start make, `gh pr view`.
+func (r *recoverEnv) gh(args ...string) (string, string, error) {
+	if len(args) < 5 || args[0] != "pr" || args[1] != "view" {
+		return "", "", fmt.Errorf("unexpected gh call: %v", args)
+	}
+	r.ghCalls++
+	if r.onGh != nil {
+		r.onGh()
+	}
+	state := cmp.Or(r.prStates[args[4]+"#"+args[2]], "OPEN")
+	if r.ghErr != nil || state == "ERROR" {
+		return "", ghStderrMarker + " " + r.dir, cmp.Or(r.ghErr, errors.New("exit status 1"))
+	}
+	return fmt.Sprintf(`{"number":%s,"state":%q,"headRefName":"feature","headRefOid":"sha-1","closingIssuesReferences":[]}`, args[2], state), "", nil
+}
+
+// admit is the daemon's admission hook: it records the call, runs the test's hook
+// and answers as the daemon does (a refusal, an error with its own text, or a
+// release that gives the reservation back).
+func (r *recoverEnv) admit(repo, pr string) (func(), string, error) {
+	r.admitted = append(r.admitted, repo+"#"+pr)
+	if r.onAdmit != nil {
+		r.onAdmit()
+	}
+	switch {
+	case r.admitErr != nil:
+		return nil, r.admitReason, r.admitErr
+	case r.admitReason != "":
+		return nil, r.admitReason, nil
+	}
+	return func() { r.released++ }, "", nil
+}
+
+func (r *recoverEnv) advance(d time.Duration)      { *r.now = r.now.Add(d) }
+func (r *recoverEnv) budget() *recoveryBudgetStore { return openRecoveryBudget(r.dir) }
+
+func (r *recoverEnv) recordFile(repo string, pr int) string {
+	return filepath.Join(r.dir, supervisionDirName, statePath("", repo, strconv.Itoa(pr)))
+}
+
+func (r *recoverEnv) stateFile(repo string, pr int) string {
+	return statePath(r.dir, repo, strconv.Itoa(pr))
+}
+
+// proc allocates a process identity the probe fake answers for.
+func (r *recoverEnv) proc(alive bool) procID {
+	p := procID{PID: r.nextPID, Start: "5"}
+	r.nextPID++
+	r.probe.set(p.PID, probeAnswer{start: p.Start, alive: alive})
+	return p
+}
+
+func (r *recoverEnv) revive(p procID) { r.probe.set(p.PID, probeAnswer{start: p.Start, alive: true}) }
+
+// confirmAsNewProcess makes every start's child confirm its claim as a fresh live
+// process, kept in r.owner; the test kills it by answering gone for its pid.
+func (r *recoverEnv) confirmAsNewProcess() {
+	awaitConfirmation = func(sup *supervisionStore, repo, pr string, gen int64, _ *exec.Cmd) waitResult {
+		r.owner = r.proc(true)
+		if err := sup.confirm(repo, pr, gen, r.owner); err != nil {
+			r.t.Errorf("confirm: %v", err)
+			return waitUnknown
+		}
+		return waitConfirmed
+	}
+}
+
+// seedIn writes a generation 1 record of repo#pr in state to sup, naming gone
+// processes, and returns the process the state's liveness is judged by (the requester
+// of a requested record, the child of a pending one, the owner of a confirmed one).
+func (r *recoverEnv) seedIn(sup *supervisionStore, repo string, pr int, state string) procID {
+	r.t.Helper()
+	n := strconv.Itoa(pr)
+	requester := r.proc(false)
+	if _, _, err := sup.request(repo, n, originOf("", requester), requester); err != nil {
+		r.t.Fatalf("seed request: %v", err)
+	}
+	judged := requester
+	var err error
+	switch state {
+	case supPending:
+		judged = r.proc(false)
+		if err = sup.spawned(repo, n, 1, judged); err == nil {
+			err = sup.markPending(repo, n, 1)
+		}
+	case supConfirmed:
+		judged = r.proc(false)
+		err = sup.confirm(repo, n, 1, judged)
+	case supRefused:
+		err = sup.refuse(repo, n, 1, storedRefusal)
+	case supStopped:
+		err = sup.stop(repo, n, 1, nil)
+	}
+	if err != nil {
+		r.t.Fatalf("seed %s: %v", state, err)
+	}
+	return judged
+}
+
+func (r *recoverEnv) seed(repo string, pr int, state string) procID {
+	return r.seedIn(r.sup(), repo, pr, state)
+}
+
+func writeStateAt(t *testing.T, dir, repo string, pr int, edit ...func(*State)) {
+	t.Helper()
+	s := State{
+		PR: strconv.Itoa(pr), Repo: repo, Agent: "claude", Status: "running", IntervalSeconds: 300,
+		LaunchSession: "work", LaunchSocket: "/sock/a", LaunchDir: "/work/" + strings.ReplaceAll(repo, "/", "-"),
+	}
+	for _, f := range edit {
+		f(&s)
+	}
+	writeStateFile(t, statePath(dir, repo, strconv.Itoa(pr)), s)
+}
+
+func (r *recoverEnv) writeState(repo string, pr int, edit ...func(*State)) {
+	r.t.Helper()
+	writeStateAt(r.t, r.dir, repo, pr, edit...)
+}
+
+// lost is a supervisor that died: a record in state naming a gone process and the
+// readable state file it left.
+func (r *recoverEnv) lost(repo string, pr int, state string, edit ...func(*State)) procID {
+	r.t.Helper()
+	p := r.seed(repo, pr, state)
+	r.writeState(repo, pr, edit...)
+	return p
+}
+
+// scan runs one Scan and checks the report's own contract: the counts add up to the
+// entries, every outcome is in the closed set and Entries is never nil.
+func (r *recoverEnv) scan() RecoveryReport {
+	r.t.Helper()
+	rep, err := r.rec.Scan(context.Background())
+	if err != nil {
+		r.t.Fatalf("Scan: %v", err)
+	}
+	if rep.Entries == nil {
+		r.t.Error("Entries is nil, want a non-nil empty slice")
+	}
+	counts := map[RecoveryOutcome]int{}
+	for _, e := range rep.Entries {
+		counts[e.Outcome]++
+	}
+	if rep.Pending != counts[RecoveryPending] || rep.Recovered != counts[RecoveryRecovered] ||
+		rep.Blocked != counts[RecoveryBlocked] || len(counts) > 3 {
+		r.t.Errorf("counts = %d pending, %d recovered, %d blocked, want them to match the entries %+v", rep.Pending, rep.Recovered, rep.Blocked, rep.Entries)
+	}
+	return rep
+}
+
+// snapshotTree maps every path under root to its mode and, for a file, its content hash.
+func snapshotTree(t *testing.T, root string) map[string]string {
+	t.Helper()
+	snap := map[string]string{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		desc := info.Mode().String()
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			desc += fmt.Sprintf(" %x", sha256.Sum256(data))
+		}
+		snap[rel] = desc
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("snapshot %s: %v", root, err)
+	}
+	return snap
+}
+
+// scanTree is the shared runner (P43): it scans and requires that no record, state
+// file, lock or attempt file was deleted and, when unchanged, that nothing was
+// written, created or modified at all.
+func (r *recoverEnv) scanTree(unchanged bool) RecoveryReport {
+	r.t.Helper()
+	before := snapshotTree(r.t, r.dir)
+	rep := r.scan()
+	after := snapshotTree(r.t, r.dir)
+	for path := range before {
+		if _, ok := after[path]; !ok {
+			r.t.Errorf("the scan deleted %s", path)
+		}
+	}
+	if unchanged && !maps.Equal(before, after) {
+		r.t.Errorf("the scan changed the state tree: before %v, after %v", before, after)
+	}
+	return rep
+}
+
+// requireKept is P43 for a start: the record, the state file and both store locks remain.
+func (r *recoverEnv) requireKept(repo string, pr int) {
+	r.t.Helper()
+	for _, path := range []string{
+		r.recordFile(repo, pr), r.stateFile(repo, pr),
+		filepath.Join(r.dir, supervisionDirName, ".lock"), filepath.Join(r.dir, recoveryBudgetDirName, ".lock"),
+	} {
+		if _, err := os.Lstat(path); err != nil {
+			r.t.Errorf("after the start: %v", err)
+		}
+	}
+}
+
+func entry42(outcome RecoveryOutcome, reason string) RecoveryEntry {
+	return RecoveryEntry{Repo: "o/r", PR: "42", Outcome: outcome, Reason: reason}
+}
+
+// requirePathFree is P11: every entry has a closed outcome, a fixed reason and a next
+// action, and none of them carries a filesystem path, a launch ID or a raw gh error.
+func (r *recoverEnv) requirePathFree(rep RecoveryReport) {
+	r.t.Helper()
+	for _, e := range rep.Entries {
+		if !slices.Contains([]RecoveryOutcome{RecoveryPending, RecoveryRecovered, RecoveryBlocked}, e.Outcome) {
+			r.t.Errorf("entry %+v has an outcome outside the closed set", e)
+		}
+		if e.Reason == "" || e.NextAction == "" {
+			r.t.Errorf("entry %+v lacks a reason or a next action", e)
+		}
+		for _, text := range []string{e.Reason, e.NextAction} {
+			for _, bad := range []string{r.dir, "/work", "/sock", "/secret", ghStderrMarker, "exit status", "launch:"} {
+				if strings.Contains(text, bad) {
+					r.t.Errorf("entry %+v carries %q", e, bad)
+				}
+			}
+			if absPath.MatchString(text) || longHex.MatchString(text) {
+				r.t.Errorf("entry %+v carries a path or a launch ID", e)
+			}
+		}
+	}
+}
+
+// requireEntries compares the scan's entries, in repo and PR order, with want: the
+// repo, PR, outcome and reason exactly, the next action exactly when want names one.
+func (r *recoverEnv) requireEntries(rep RecoveryReport, want ...RecoveryEntry) {
+	r.t.Helper()
+	order := func(a, b RecoveryEntry) int {
+		an, _ := strconv.Atoi(a.PR)
+		bn, _ := strconv.Atoi(b.PR)
+		return cmp.Or(cmp.Compare(a.Repo, b.Repo), cmp.Compare(an, bn))
+	}
+	got := slices.SortedFunc(slices.Values(rep.Entries), order)
+	want = slices.SortedFunc(slices.Values(want), order)
+	if len(got) != len(want) {
+		r.t.Fatalf("entries = %+v, want %+v", got, want)
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.Repo != w.Repo || g.PR != w.PR || g.Outcome != w.Outcome || g.Reason != w.Reason {
+			r.t.Errorf("entry = %+v, want %+v", g, w)
+		}
+		if w.NextAction != "" && g.NextAction != w.NextAction {
+			r.t.Errorf("entry %s#%s next action = %q, want %q", g.Repo, g.PR, g.NextAction, w.NextAction)
+		}
+	}
+	r.requirePathFree(rep)
+}
+
+func (r *recoverEnv) requireNoStart() {
+	r.t.Helper()
+	if n := r.started.Load(); n != 0 || len(r.admitted) != 0 {
+		r.t.Errorf("supervisors started = %d, admissions = %v, want none", n, r.admitted)
+	}
+}
+
+func oneShot(f func()) func() {
+	done := false
+	return func() {
+		if !done {
+			done = true
+			f()
+		}
+	}
+}
+
+// P6: a stale confirmed record (crash after the first successful tick), a stale
+// pending record (crash after start, before the receipt) and a requested record
+// whose requester is gone (crash after PR creation) are restarted at the next
+// generation; a live owner is skipped; a pending record with a live child, an arm
+// in flight and a requested record with a live recorded child are reported pending
+// and never claimed. P43: only a start clears the dead supervisor's lock, and the
+// record, the state file and both store locks remain.
+func TestRecoveryScanClassifiesLostSupervisors(t *testing.T) {
+	restarted := []RecoveryEntry{entry42(RecoveryRecovered, wantRestarted)}
+	inProgress := []RecoveryEntry{entry42(RecoveryPending, wantArmInProgress)}
+	cases := []struct {
+		name    string
+		prep    func(r *recoverEnv)
+		want    []RecoveryEntry
+		started bool
+	}{
+		{"a confirmed record whose owner is gone", func(r *recoverEnv) { r.lost("o/r", 42, supConfirmed) }, restarted, true},
+		{"a pending record whose child is gone", func(r *recoverEnv) { r.lost("o/r", 42, supPending) }, restarted, true},
+		{"a requested record whose requester is gone", func(r *recoverEnv) { r.lost("o/r", 42, supRequested) }, restarted, true},
+		{"a confirmed record with a live owner", func(r *recoverEnv) { r.revive(r.lost("o/r", 42, supConfirmed)) }, nil, false},
+		{"a pending record with a live child", func(r *recoverEnv) { r.revive(r.lost("o/r", 42, supPending)) }, inProgress, false},
+		{"a requested record with a live requester inside its grace", func(r *recoverEnv) { r.revive(r.lost("o/r", 42, supRequested)) }, inProgress, false},
+		{"a requested record whose recorded child is alive", func(r *recoverEnv) {
+			r.lost("o/r", 42, supRequested)
+			if err := r.sup().spawned("o/r", "42", 1, r.proc(true)); err != nil {
+				r.t.Fatal(err)
+			}
+		}, inProgress, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			tc.prep(r)
+			lock := r.stateFile("o/r", 42) + ".lock"
+			writeLock(t, lock, probeFakePID)
+
+			// A start clears the dead supervisor's lock (#1848), so only the scans that
+			// start nothing may be held to the whole-tree deletion check.
+			var rep RecoveryReport
+			if tc.started {
+				rep = r.scan()
+			} else {
+				rep = r.scanTree(true)
+			}
+
+			r.requireEntries(rep, tc.want...)
+			requireAttempts(t, r.budget(), "o/r", "42", map[bool]int{true: 1}[tc.started])
+			if !tc.started {
+				r.requireNoStart()
+				if _, err := os.Stat(lock); err != nil {
+					t.Errorf("the dead supervisor's lock = %v, want it left alone by a scan that starts nothing", err)
+				}
+				return
+			}
+			if r.started.Load() != 1 || r.released != 0 {
+				t.Errorf("supervisors started = %d, released = %d, want one start holding its reservation", r.started.Load(), r.released)
+			}
+			r.requireRecord(supConfirmed, 2)
+			assertFlagValue(t, r.cmds[0].Args, "--state-dir", r.dir)
+			if !slices.Contains(r.cmds[0].Env, envGeneration+"=2") || !slices.Contains(r.cmds[0].Env, envRepo+"=o/r") {
+				t.Errorf("supervisor env = %v, want the claimed generation 2 and the repo", r.cmds[0].Env)
+			}
+			if _, err := os.Stat(lock); !errors.Is(err, fs.ErrNotExist) {
+				t.Errorf("the dead supervisor's lock stat = %v, want it cleared by the start", err)
+			}
+			r.requireKept("o/r", 42)
+		})
+	}
+}
+
+// P7: a stopped record is left alone and uncounted; a refused record is blocked with
+// its stored reason and the manual arm as next action; the record of a merged or
+// closed PR moves to stopped through a generation-checked stop and nothing is deleted.
+func TestRecoveryScanStoppedRefusedAndTerminalPR(t *testing.T) {
+	cases := []struct {
+		name      string
+		prep      func(r *recoverEnv)
+		want      []RecoveryEntry
+		record    string
+		unchanged bool
+	}{
+		{"a stopped record", func(r *recoverEnv) { r.lost("o/r", 42, supStopped) }, nil, supStopped, true},
+		{"a refused record", func(r *recoverEnv) { r.lost("o/r", 42, supRefused) },
+			[]RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: storedRefusal, NextAction: wantReArm}}, supRefused, true},
+		{"a refused record with no state file", func(r *recoverEnv) { r.seed("o/r", 42, supRefused) },
+			[]RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: storedRefusal, NextAction: "cenci babysit 42 --agent <agent>"}}, supRefused, true},
+		{"a refused record with no state file and a policy agent", func(r *recoverEnv) {
+			withEnrollment(r.t, `{"repo":"o/r","mode":"eligible-automerge","agent":"claude"}`)
+			r.seed("o/r", 42, supRefused)
+		}, []RecoveryEntry{{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: storedRefusal, NextAction: wantReArm}}, supRefused, true},
+		{"a merged PR", func(r *recoverEnv) { r.lost("o/r", 42, supConfirmed); r.prStates["o/r#42"] = "MERGED" }, nil, supStopped, false},
+		{"a closed PR", func(r *recoverEnv) { r.lost("o/r", 42, supPending); r.prStates["o/r#42"] = "CLOSED" }, nil, supStopped, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			tc.prep(r)
+
+			rep := r.scanTree(tc.unchanged)
+
+			r.requireEntries(rep, tc.want...)
+			r.requireRecord(tc.record, 1)
+			r.requireNoStart()
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+		})
+	}
+}
+
+// P8: a work hold, an unreadable record or state file, a liveness probe error and a
+// failed PR read each report blocked with a fixed reason, start nothing, spend no
+// attempt and leave every file byte-identical.
+func TestRecoveryScanFailsClosed(t *testing.T) {
+	cases := []struct {
+		name      string
+		enroll    string
+		rawPolicy string
+		prep      func(r *recoverEnv)
+		repo      string
+		reasons   []string
+	}{
+		{name: "a work hold", enroll: `{"repo":"o/r","mode":"off"}`, reasons: []string{"local mode off"}},
+		{name: "an unverified codex handoff", enroll: `{"repo":"o/r","mode":"eligible-automerge","agent":"codex"}`,
+			reasons: []string{"codex unattended handoff unverified"}},
+		{name: "an invalid mode", enroll: `{"repo":"o/r","mode":"bogus"}`, reasons: []string{"invalid local mode"}},
+		{name: "an unreadable policy", rawPolicy: `{"dispatch":`, reasons: []string{"local mode config unreadable"}},
+		{name: "a hold text outside the known set", enroll: `{"repo":"o/r","mode":"eligible-automerge","planAgent":"/secret"}`,
+			reasons: []string{"local policy hold"}},
+		{name: "an unreadable record", repo: "?", reasons: []string{wantRecordUnreadable}, prep: func(r *recoverEnv) {
+			if err := os.WriteFile(r.recordFile("o/r", 42), []byte(`{"schema":1,`), 0o600); err != nil {
+				r.t.Fatal(err)
+			}
+		}},
+		{name: "an unreadable state file", reasons: []string{wantRecordUnreadable}, prep: func(r *recoverEnv) {
+			if err := os.WriteFile(r.stateFile("o/r", 42), []byte("{broken"), 0o600); err != nil {
+				r.t.Fatal(err)
+			}
+		}},
+		{name: "a liveness probe error", reasons: []string{wantLivenessUnknown}, prep: func(r *recoverEnv) {
+			// Alive, but its start time cannot be read while the record has one.
+			r.probe.set(r.owner.PID, probeAnswer{start: "", alive: true})
+		}},
+		{name: "a failed PR read", reasons: []string{wantGitHubDown}, prep: func(r *recoverEnv) { r.ghErr = errors.New("exit status 1") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.owner = r.lost("o/r", 42, supConfirmed)
+			switch {
+			case tc.enroll != "":
+				withEnrollment(t, tc.enroll)
+			case tc.rawPolicy != "":
+				path := filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(path, []byte(tc.rawPolicy), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				original := localPolicyPath
+				localPolicyPath = func() string { return path }
+				t.Cleanup(func() { localPolicyPath = original })
+			}
+			if tc.prep != nil {
+				tc.prep(r)
+			}
+
+			rep := r.scanTree(true)
+
+			if len(rep.Entries) != 1 {
+				t.Fatalf("entries = %+v, want one blocked entry", rep.Entries)
+			}
+			got := rep.Entries[0]
+			if got.Repo != cmp.Or(tc.repo, "o/r") || got.PR != "42" || got.Outcome != RecoveryBlocked || !slices.Contains(tc.reasons, got.Reason) {
+				t.Errorf("entry = %+v, want blocked o/r#42 with one of %q", got, tc.reasons)
+			}
+			r.requirePathFree(rep)
+			r.requireNoStart()
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+			if hold := tc.enroll != "" || tc.rawPolicy != ""; hold && r.ghCalls != 0 {
+				t.Errorf("gh was called %d times, want a work hold evaluated before the PR read", r.ghCalls)
+			}
+		})
+	}
+}
+
+// P9: before a claim the scan has re-read the repository's enrollment, the PR and the
+// launch target, each with neither the supervision nor the attempt store lock held,
+// and the record is still the one it classified when the restart is admitted.
+func TestRecoveryScanRereadsWithoutLocks(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	if err := r.budget().store.WithLock(func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var events []string
+	observe := func(name string) {
+		for _, store := range []string{supervisionDirName, recoveryBudgetDirName} {
+			f, err := os.OpenFile(filepath.Join(r.dir, store, ".lock"), os.O_RDWR, 0)
+			if err != nil {
+				t.Errorf("%s: open the %s lock: %v", name, store, err)
+				continue
+			}
+			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+				t.Errorf("%s: the %s store lock is held: %v", name, store, err)
+			}
+			_ = f.Close()
+		}
+		events = append(events, name)
+	}
+	original := localPolicyPath
+	localPolicyPath = func() string { observe("policy"); return original() }
+	t.Cleanup(func() { localPolicyPath = original })
+	r.onGh = func() { observe("gh") }
+	r.onTmux = func() { observe("tmux") }
+	r.onAdmit = func() {
+		observe("admit")
+		r.requireRecord(supConfirmed, 1)
+	}
+
+	r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+
+	admitAt := slices.Index(events, "admit")
+	for _, name := range []string{"policy", "gh", "tmux"} {
+		if at := slices.Index(events, name); at < 0 || at > admitAt {
+			t.Errorf("events = %v, want %s read before the restart was admitted", events, name)
+		}
+	}
+	r.requireRecord(supConfirmed, 2)
+}
+
+// P10: the retry delay of a PR starts at 60 seconds and doubles to the 60-minute
+// ceiling; 3 launches with no confirmed live owner end blocked with the exhausted
+// reason; a GitHub or supervisor-cap failure delays the retry and spends no attempt.
+func TestRecoveryScanBackoffAndBudget(t *testing.T) {
+	unconfirmed := entry42(RecoveryPending, wantUnconfirmed)
+	exhausted := RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantExhausted, NextAction: wantReArm}
+
+	t.Run("launches back off and end exhausted", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.lost("o/r", 42, supConfirmed)
+		r.await(waitTimeout)
+		for i, delay := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
+			launchedAt := *r.now
+			r.requireEntries(r.scan(), unconfirmed)
+			got := requireAttempts(t, r.budget(), "o/r", "42", i+1)
+			if !got.NextRetryAt.Equal(launchedAt.Add(delay)) {
+				t.Errorf("launch %d: next retry = %s, want %s after the launch", i+1, got.NextRetryAt, delay)
+			}
+			if r.started.Load() != int32(i+1) || r.released != i+1 {
+				t.Errorf("launch %d: started %d, released %d, want an unconfirmed start to give its reservation back", i+1, r.started.Load(), r.released)
+			}
+			r.advance(delay - time.Second)
+			calls := r.ghCalls
+			r.requireEntries(r.scan(), unconfirmed)
+			if r.started.Load() != int32(i+1) || r.ghCalls != calls {
+				t.Errorf("launch %d: a scan before the retry time started a supervisor or called gh", i+1)
+			}
+			r.advance(2 * time.Second)
+		}
+		r.requireEntries(r.scan(), exhausted)
+		requireAttempts(t, r.budget(), "o/r", "42", 3)
+		if r.started.Load() != 3 {
+			t.Errorf("supervisors started = %d, want 3 and no fourth", r.started.Load())
+		}
+	})
+
+	kinds := []struct {
+		name  string
+		fail  func(r *recoverEnv)
+		heal  func(r *recoverEnv)
+		want  RecoveryEntry
+		calls func(r *recoverEnv) int
+	}{
+		{"a GitHub failure", func(r *recoverEnv) { r.ghErr = errors.New("exit status 1") }, func(r *recoverEnv) { r.ghErr = nil },
+			entry42(RecoveryBlocked, wantGitHubDown), func(r *recoverEnv) int { return r.ghCalls }},
+		{"a supervisor cap refusal", func(r *recoverEnv) { r.admitReason = "daemon text" }, func(r *recoverEnv) { r.admitReason = "" },
+			entry42(RecoveryPending, wantCapReached), func(r *recoverEnv) int { return len(r.admitted) }},
+		{"a launch target failure", func(r *recoverEnv) { r.live = map[string]bool{} }, func(r *recoverEnv) { r.live["/sock/a|work"] = true },
+			entry42(RecoveryBlocked, wantTargetMissing), func(r *recoverEnv) int { return r.ghCalls }},
+	}
+	for _, k := range kinds {
+		t.Run(k.name+" backs off to the ceiling and spends no attempt", func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.lost("o/r", 42, supConfirmed)
+			k.fail(r)
+			steps := []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute, 8 * time.Minute, 16 * time.Minute, 32 * time.Minute, defaultMaxInterval, defaultMaxInterval}
+			for i, delay := range steps {
+				r.requireEntries(r.scan(), k.want)
+				calls := k.calls(r)
+				r.advance(delay - time.Second)
+				r.requireEntries(r.scan(), k.want)
+				if k.calls(r) != calls {
+					t.Errorf("failure %d: a scan %s early retried instead of waiting", i+1, time.Second)
+				}
+				r.advance(2 * time.Second)
+			}
+			// The cap case is asked for a slot on every due scan, so only the starts count.
+			if r.started.Load() != 0 {
+				t.Errorf("supervisors started = %d, want none", r.started.Load())
+			}
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+
+			k.heal(r)
+			r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+			requireAttempts(t, r.budget(), "o/r", "42", 1)
+		})
+	}
+
+	t.Run("a liveness failure doubles its delay and spends no attempt", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		owner := r.lost("o/r", 42, supConfirmed)
+		unknown := entry42(RecoveryBlocked, wantLivenessUnknown)
+		r.probe.set(owner.PID, probeAnswer{start: "", alive: true})
+		r.requireEntries(r.scan(), unknown)
+		r.advance(time.Minute + time.Second)
+		r.requireEntries(r.scan(), unknown)
+		r.probe.set(owner.PID, probeAnswer{start: owner.Start, alive: false}) // the process is gone: stale
+
+		r.advance(2*time.Minute - time.Second)
+		r.requireEntries(r.scan(), unknown)
+		r.requireNoStart()
+		requireAttempts(t, r.budget(), "o/r", "42", 0)
+
+		r.advance(2 * time.Second)
+		r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+		requireAttempts(t, r.budget(), "o/r", "42", 1)
+	})
+
+	t.Run("the delay step is the persisted attempts plus the consecutive failures and a live owner resets both", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		owner := r.lost("o/r", 42, supConfirmed)
+		if err := r.budget().record("o/r", "42", scanBase); err != nil {
+			t.Fatal(err)
+		}
+		r.ghErr = errors.New("exit status 1")
+		down := entry42(RecoveryBlocked, wantGitHubDown)
+		retries := func(wait time.Duration) bool {
+			r.advance(wait)
+			calls := r.ghCalls
+			r.requireEntries(r.scan(), down)
+			return r.ghCalls != calls
+		}
+		r.requireEntries(r.scan(), down) // one persisted attempt: a 2 minute delay, not 1
+		for _, delay := range []time.Duration{2 * time.Minute, 4 * time.Minute} {
+			if retries(delay - time.Second) {
+				t.Errorf("a scan %s early retried gh, want the %s delay", time.Second, delay)
+			}
+			if !retries(2 * time.Second) {
+				t.Errorf("a scan %s late did not retry gh, want the %s delay over", time.Second, delay)
+			}
+		}
+
+		r.revive(owner)
+		r.requireEntries(r.scan())
+		requireAttempts(t, r.budget(), "o/r", "42", 0)
+		r.probe.set(owner.PID, probeAnswer{start: owner.Start, alive: false})
+		r.requireEntries(r.scan(), down) // both counts are 0 again: a 1 minute delay
+		if retries(time.Minute-time.Second) || !retries(2*time.Second) {
+			t.Error("after a live owner the delay did not restart at 1 minute")
+		}
+	})
+
+	t.Run("a restart keeps the persisted retry time", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.lost("o/r", 42, supConfirmed)
+		r.await(waitTimeout)
+		r.requireEntries(r.scan(), unconfirmed)
+		r.rec = NewRecovery(r.admit)
+		r.advance(30 * time.Second)
+		calls := r.ghCalls
+
+		r.requireEntries(r.scan(), entry42(RecoveryPending, wantScheduled))
+
+		if r.started.Load() != 1 || r.ghCalls != calls {
+			t.Errorf("started = %d, gh calls %d -> %d, want a restarted daemon to wait for the persisted retry time", r.started.Load(), calls, r.ghCalls)
+		}
+		requireAttempts(t, r.budget(), "o/r", "42", 1)
+	})
+
+	for name, tc := range map[string]struct {
+		prep func(r *recoverEnv)
+		want RecoveryEntry
+	}{
+		"an exhausted PR whose launch target is missing": {func(r *recoverEnv) {
+			for range maxRecoveryLaunches {
+				if err := r.budget().record("o/r", "42", scanBase); err != nil {
+					r.t.Fatal(err)
+				}
+			}
+		}, exhausted},
+		"a PR read failure whose launch target is missing": {func(r *recoverEnv) { r.ghErr = errors.New("x") }, entry42(RecoveryBlocked, wantGitHubDown)},
+	} {
+		t.Run(name+" reports the earlier reason (Q&A 10)", func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.lost("o/r", 42, supConfirmed)
+			r.live = map[string]bool{}
+			tc.prep(r)
+			r.requireEntries(r.scan(), tc.want)
+			r.requireNoStart()
+		})
+	}
+
+	t.Run("an exhausted PR still stops once it merges", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.lost("o/r", 42, supConfirmed)
+		r.await(waitTimeout)
+		for range maxRecoveryLaunches {
+			r.requireEntries(r.scan(), unconfirmed)
+			r.advance(5 * time.Minute)
+		}
+		r.requireEntries(r.scan(), exhausted)
+		r.prStates["o/r#42"] = "MERGED"
+		r.advance(defaultMaxInterval + time.Second)
+
+		r.requireEntries(r.scan())
+
+		r.requireRecord(supStopped, 4) // the seed is generation 1, each of the three launches claimed one more
+		requireAttempts(t, r.budget(), "o/r", "42", 3)
+		r.requireKept("o/r", 42)
+	})
+}
+
+// Review amendment 3: the count settles only once the persisted retry time has passed,
+// so a supervisor that confirms and dies keeps spending attempts and ends exhausted at
+// 3, while one that stays confirmed past that time returns the count to 0.
+func TestRecoveryScanConfirmThenDieExhaustsBudget(t *testing.T) {
+	t.Run("a supervisor that confirms and dies", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.lost("o/r", 42, supConfirmed)
+		r.confirmAsNewProcess()
+		for launch := 1; launch <= maxRecoveryLaunches; launch++ {
+			r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+			requireAttempts(t, r.budget(), "o/r", "42", launch)
+			r.probe.set(r.owner.PID, probeAnswer{})
+			r.advance(5 * time.Minute)
+		}
+
+		r.requireEntries(r.scan(), RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantExhausted, NextAction: wantReArm})
+
+		if r.started.Load() != maxRecoveryLaunches {
+			t.Errorf("supervisors started = %d, want %d and no more", r.started.Load(), maxRecoveryLaunches)
+		}
+	})
+
+	t.Run("a supervisor that stays confirmed", func(t *testing.T) {
+		r := newRecoverEnv(t)
+		r.lost("o/r", 42, supConfirmed)
+		r.confirmAsNewProcess()
+		r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+		next := requireAttempts(t, r.budget(), "o/r", "42", 1).NextRetryAt
+
+		r.advance(next.Sub(*r.now) - time.Second)
+		r.requireEntries(r.scan())
+		requireAttempts(t, r.budget(), "o/r", "42", 1)
+
+		r.advance(2 * time.Second)
+		r.requireEntries(r.scan())
+		requireAttempts(t, r.budget(), "o/r", "42", 0)
+	})
+}
+
+// A start that fails after its attempt was recorded spends the attempt, leaves the
+// record claimable (pending, never refused or stopped) and keeps the cause out of the entry.
+func TestRecoveryScanFailedStartConsumesAnAttempt(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	r.startErr = errors.New("exec failed: /usr/bin/secret")
+
+	r.requireEntries(r.scan(), entry42(RecoveryPending, wantStartFailed))
+
+	r.requireRecord(supPending, 2)
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+	if r.released != 1 {
+		t.Errorf("released = %d, want the failed start to give its reservation back", r.released)
+	}
+}
+
+// Review amendment 2: an attempt that cannot be recorded after a successful claim (the
+// attempt file turns unreadable between the read and the record) starts nothing, gives
+// the reservation back and reports the PR blocked.
+func TestRecoveryScanRecordFailureAfterClaimStartsNothing(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	r.onAdmit = oneShot(func() {
+		file := budgetFile(r.dir, "o/r", "42")
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			r.t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte("{broken"), 0o600); err != nil {
+			r.t.Fatal(err)
+		}
+	})
+
+	r.requireEntries(r.scan(), entry42(RecoveryBlocked, wantBudgetUnreadable))
+
+	if r.started.Load() != 0 || r.released != 1 {
+		t.Errorf("supervisors started = %d, released = %d, want none started and the reservation given back", r.started.Load(), r.released)
+	}
+}
+
+// P11: a scan that recovers, blocks and holds PRs for many different reasons reports
+// entries that carry no path, launch ID or raw gh error.
+func TestRecoveryScanEntriesArePathFree(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 1, supConfirmed)
+	r.lost("o/r", 2, supRefused)
+	r.lost("o/r", 3, supConfirmed)
+	if err := os.WriteFile(r.recordFile("o/r", 3), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r.lost("o/r", 4, supConfirmed, func(s *State) { s.LaunchSession = "gone" })
+	r.lost("o/r", 5, supConfirmed)
+	r.prStates["o/r#5"] = "ERROR"
+	r.revive(r.lost("o/r", 6, supPending))
+	requester := r.proc(false)
+	if _, _, err := r.sup().request("o/r", "7", originOf("bearer-launch-id", requester), requester); err != nil {
+		t.Fatal(err)
+	}
+	r.writeState("o/r", 7)
+
+	rep := r.scan()
+
+	want := map[string]RecoveryOutcome{
+		"1": RecoveryRecovered, "2": RecoveryBlocked, "3": RecoveryBlocked, "4": RecoveryBlocked,
+		"5": RecoveryBlocked, "6": RecoveryPending, "7": RecoveryRecovered,
+	}
+	got := map[string]RecoveryOutcome{}
+	for _, e := range rep.Entries {
+		got[e.PR] = e.Outcome
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("outcomes by PR = %v, want %v", got, want)
+	}
+	r.requirePathFree(rep)
+}
+
+// P12: a start uses the recorded launch target when it is live, else the live enrolled
+// session, else reports blocked; an empty recorded session or directory is a gone
+// target, never the ambient tmux session; a requested record with no state file uses
+// the policy's agent, the enrolled session and directory and the default interval.
+func TestRecoveryScanLaunchTargetAndNoStateFile(t *testing.T) {
+	cenciSock := filepath.Join(filepath.Dir(trustedTmuxSocket(t)), "cenci")
+	const (
+		enrolled      = `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main","dir":"/work/enrolled"}`
+		enrolledNoDir = `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`
+		legacy        = `{"repo":"o/r","session":"main","dir":"/work/enrolled"}`
+	)
+	mainLive := []string{cenciSock + "|main"}
+	missing := RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantTargetMissing, NextAction: wantReset}
+	cases := []struct {
+		name    string
+		enroll  string
+		noState bool
+		edit    func(*State)
+		live    []string
+		tmuxErr error
+		blocked *RecoveryEntry
+		want    Options
+	}{
+		{name: "the recorded target is live", live: []string{"/sock/a|work"},
+			want: Options{Agent: "claude", Interval: 5 * time.Minute, Session: "work", TmuxSocket: "/sock/a", Dir: "/work/o-r"}},
+		{name: "the recorded target is gone and the enrolled session is live", enroll: enrolledNoDir, live: mainLive,
+			want: Options{Agent: "claude", Interval: 5 * time.Minute, Session: "main", TmuxSocket: cenciSock, Dir: "/work/o-r"}},
+		{name: "the recorded target is gone and nothing is enrolled", blocked: &missing},
+		{name: "the recorded target is gone and the enrolled session is not live", enroll: enrolled, blocked: &missing},
+		{name: "the recorded target probe fails", live: []string{"/sock/a|work"}, tmuxErr: errors.New("tmux timed out"),
+			blocked: &RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantTargetUnknown}},
+		{name: "the recorded session is empty", edit: func(s *State) { s.LaunchSession = "" }, blocked: &missing},
+		{name: "the recorded directory is empty", edit: func(s *State) { s.LaunchDir = "" }, live: []string{"/sock/a|work"}, blocked: &missing},
+		{name: "no state file and an enrolled repository", enroll: enrolled, noState: true, live: mainLive,
+			want: Options{Agent: "claude", Interval: defaultResetInterval, Session: "main", TmuxSocket: cenciSock, Dir: "/work/enrolled"}},
+		{name: "no state file and a policy with no agent", enroll: legacy, noState: true, live: mainLive,
+			blocked: &RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantNoAgent}},
+		{name: "no state file and an enrollment with no directory", enroll: enrolledNoDir, noState: true, live: mainLive, blocked: &missing},
+		{name: "no state file and an enrolled session that is not live", enroll: enrolled, noState: true, blocked: &missing},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			if tc.enroll != "" {
+				withEnrollment(t, tc.enroll)
+			}
+			r.live = map[string]bool{}
+			for _, key := range tc.live {
+				r.live[key] = true
+			}
+			r.tmuxErr = tc.tmuxErr
+			if tc.noState {
+				r.seed("o/r", 42, supRequested)
+			} else {
+				r.lost("o/r", 42, supConfirmed, func(s *State) {
+					if tc.edit != nil {
+						tc.edit(s)
+					}
+				})
+			}
+
+			rep := r.scanTree(tc.blocked != nil)
+
+			if tc.blocked != nil {
+				r.requireEntries(rep, *tc.blocked)
+				r.requireNoStart()
+				requireAttempts(t, r.budget(), "o/r", "42", 0)
+				return
+			}
+			r.requireEntries(rep, entry42(RecoveryRecovered, wantRestarted))
+			if r.started.Load() != 1 {
+				t.Fatalf("supervisors started = %d, want 1", r.started.Load())
+			}
+			got := argvOptions(t, r.cmds[0].Args)
+			if got.Agent != tc.want.Agent || got.Interval != tc.want.Interval || got.Session != tc.want.Session ||
+				got.TmuxSocket != tc.want.TmuxSocket || got.Dir != tc.want.Dir {
+				t.Errorf("supervisor argv options = %+v, want agent, interval, session, socket and dir of %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Review amendment 1: a stopped or unreadable state file never restarts a PR, whatever
+// the record says (`stop` writes the state file before the record, and a failed
+// recordStopped is only logged), and both files stay byte-identical.
+func TestRecoveryScanStoppedStateFileNeverRestarts(t *testing.T) {
+	files := map[string]func(r *recoverEnv){
+		"a stopped state file": func(r *recoverEnv) {
+			writeStateFile(r.t, r.stateFile("o/r", 42), State{PR: "42", Repo: "o/r", Status: "stopped"})
+		},
+		"an unreadable state file": func(r *recoverEnv) {
+			if err := os.WriteFile(r.stateFile("o/r", 42), []byte("{broken"), 0o600); err != nil {
+				r.t.Fatal(err)
+			}
+		},
+	}
+	for name, write := range files {
+		for _, state := range []string{supConfirmed, supPending, supRequested} {
+			t.Run(name+" under a "+state+" record", func(t *testing.T) {
+				r := newRecoverEnv(t)
+				r.seed("o/r", 42, state)
+				write(r)
+
+				rep := r.scanTree(true)
+
+				r.requireEntries(rep, entry42(RecoveryBlocked, wantRecordUnreadable))
+				r.requireNoStart()
+				requireAttempts(t, r.budget(), "o/r", "42", 0)
+			})
+		}
+	}
+}
+
+// Review amendment 1: only a requested record starts with no state file; a confirmed or
+// pending one with none is blocked and starts nothing.
+func TestRecoveryScanMissingStateFileOnlyRequested(t *testing.T) {
+	cenciSock := filepath.Join(filepath.Dir(trustedTmuxSocket(t)), "cenci")
+	for state, starts := range map[string]int32{supConfirmed: 0, supPending: 0, supRequested: 1} {
+		t.Run(state, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			withEnrollment(t, `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main","dir":"/work/enrolled"}`)
+			r.live = map[string]bool{cenciSock + "|main": true}
+			r.seed("o/r", 42, state)
+
+			rep := r.scanTree(starts == 0)
+
+			if r.started.Load() != starts {
+				t.Errorf("supervisors started = %d, want %d", r.started.Load(), starts)
+			}
+			if starts == 1 {
+				r.requireEntries(rep, entry42(RecoveryRecovered, wantRestarted))
+				return
+			}
+			if len(rep.Entries) != 1 || rep.Entries[0].Outcome != RecoveryBlocked || rep.Entries[0].Reason == "" {
+				t.Errorf("entries = %+v, want one blocked entry with a reason", rep.Entries)
+			}
+			r.requirePathFree(rep)
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+		})
+	}
+}
+
+// Review amendment 2: an attempt file that does not decode or is writable by others
+// blocks that PR alone, an untrusted attempt directory blocks every PR, nothing starts
+// for a blocked PR and no unreadable file is rewritten.
+func TestRecoveryScanRecoveryBudgetUnreadable(t *testing.T) {
+	cases := []struct {
+		name     string
+		corrupt  func(t *testing.T, r *recoverEnv)
+		othersOK bool
+	}{
+		{"an attempt file that does not decode", func(t *testing.T, r *recoverEnv) {
+			if err := os.MkdirAll(filepath.Dir(budgetFile(r.dir, "o/r", "42")), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(budgetFile(r.dir, "o/r", "42"), []byte("{broken"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"an attempt file anyone can write", func(t *testing.T, r *recoverEnv) {
+			if err := os.MkdirAll(filepath.Dir(budgetFile(r.dir, "o/r", "42")), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(budgetFile(r.dir, "o/r", "42"), []byte(validBudgetFile), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(budgetFile(r.dir, "o/r", "42"), 0o666); err != nil {
+				t.Fatal(err)
+			}
+		}, true},
+		{"an untrusted attempt directory", func(t *testing.T, r *recoverEnv) {
+			if err := r.budget().store.WithLock(func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(filepath.Join(r.dir, recoveryBudgetDirName), 0o777); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.lost("o/r", 42, supConfirmed)
+			r.lost("o/r", 43, supConfirmed)
+			tc.corrupt(t, r)
+			before, readErr := os.ReadFile(budgetFile(r.dir, "o/r", "42"))
+
+			rep := r.scan()
+
+			want := []RecoveryEntry{entry42(RecoveryBlocked, wantBudgetUnreadable), {Repo: "o/r", PR: "43", Outcome: RecoveryBlocked, Reason: wantBudgetUnreadable}}
+			wantStarts := int32(0)
+			if tc.othersOK {
+				want[1], wantStarts = RecoveryEntry{Repo: "o/r", PR: "43", Outcome: RecoveryRecovered, Reason: wantRestarted}, 1
+			}
+			r.requireEntries(rep, want...)
+			if r.started.Load() != wantStarts {
+				t.Errorf("supervisors started = %d, want %d", r.started.Load(), wantStarts)
+			}
+			if after, err := os.ReadFile(budgetFile(r.dir, "o/r", "42")); readErr == nil && (err != nil || string(after) != string(before)) {
+				t.Errorf("the unreadable attempt file = %q (%v), want it left as %q", after, err, before)
+			}
+		})
+	}
+}
+
+// P23 and P26: a `cenci babysit stop` or a late confirmation that lands between the
+// scan's classification and its claim, observed in the gh read or in the admission
+// (after the pre-claim re-read, so the claim itself must fail), leaves the record
+// stopped or confirmed at its generation, starts nothing and spends no attempt.
+func TestRecoveryScanClaimRaces(t *testing.T) {
+	hooks := []struct {
+		name   string
+		run    func(r *recoverEnv)
+		record string
+	}{
+		{"stop", func(r *recoverEnv) {
+			if err := r.sup().stop("o/r", "42", 1, nil); err != nil {
+				r.t.Errorf("stop: %v", err)
+			}
+		}, supStopped},
+		{"late confirmation", func(r *recoverEnv) {
+			if err := r.sup().confirm("o/r", "42", 1, r.proc(true)); err != nil {
+				r.t.Errorf("confirm: %v", err)
+			}
+		}, supConfirmed},
+	}
+	for _, hook := range hooks {
+		for _, at := range []string{"gh", "admit"} {
+			t.Run(hook.name+" in "+at, func(t *testing.T) {
+				r := newRecoverEnv(t)
+				r.lost("o/r", 42, supPending)
+				run := oneShot(func() { hook.run(r) })
+				if at == "gh" {
+					r.onGh = run
+				} else {
+					r.onAdmit = run
+				}
+
+				r.requireEntries(r.scan())
+
+				r.requireRecord(hook.record, 1)
+				if r.started.Load() != 0 {
+					t.Errorf("supervisors started = %d, want none", r.started.Load())
+				}
+				requireAttempts(t, r.budget(), "o/r", "42", 0)
+				wantAdmitted, wantReleased := 0, 0
+				if at == "admit" {
+					wantAdmitted, wantReleased = 1, 1
+				}
+				if len(r.admitted) != wantAdmitted || r.released != wantReleased {
+					t.Errorf("admissions = %v, released = %d, want %d and %d (a stale claim gives its reservation back)", r.admitted, r.released, wantAdmitted, wantReleased)
+				}
+			})
+		}
+	}
+}
+
+// P24 and P25: a record under a repository's .cenci/pipeline directory, in a copied
+// state directory or in a custom --state-dir is never read: no entry, no gh call, no
+// start, and nothing under it is created, modified or removed.
+func TestRecoveryScanOnlyStandardDirectory(t *testing.T) {
+	dirs := map[string]string{
+		"a repository's .cenci/pipeline directory": filepath.Join("repo", ".cenci", "pipeline"),
+		"a copied state directory":                 "copy",
+		"a custom --state-dir":                     "custom",
+	}
+	for name, rel := range dirs {
+		t.Run(name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			other := filepath.Join(t.TempDir(), rel)
+			if err := os.MkdirAll(other, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			r.seedIn(openSupervision(other), "o/r", 42, supConfirmed)
+			writeStateAt(t, other, "o/r", 42)
+			before := snapshotTree(t, other)
+			r.lost("o/r", 7, supConfirmed) // the control: a lost supervisor in the standard directory is recovered
+
+			rep := r.scanTree(false)
+
+			r.requireEntries(rep, RecoveryEntry{Repo: "o/r", PR: "7", Outcome: RecoveryRecovered, Reason: wantRestarted})
+			if r.started.Load() != 1 || argvOptions(t, r.cmds[0].Args).PR != "7" {
+				t.Errorf("supervisors started = %d, want only the standard directory's PR 7", r.started.Load())
+			}
+			if after := snapshotTree(t, other); !maps.Equal(before, after) {
+				t.Errorf("the scan changed %s: before %v, after %v", name, before, after)
+			}
+		})
+	}
+}
+
+// P24: a record file in the host state directory that another uid owns, or that group
+// or others can write, is reported unreadable and left byte-identical.
+func TestRecoveryScanUntrustedRecordFile(t *testing.T) {
+	cases := map[string]func(t *testing.T, r *recoverEnv){
+		"owned by another uid": func(t *testing.T, _ *recoverEnv) {
+			original := supervisionUID
+			supervisionUID = func() int { return os.Getuid() + 1 }
+			t.Cleanup(func() { supervisionUID = original })
+		},
+		"writable by the group": func(t *testing.T, r *recoverEnv) {
+			if err := os.Chmod(r.recordFile("o/r", 42), 0o660); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"writable by others": func(t *testing.T, r *recoverEnv) {
+			if err := os.Chmod(r.recordFile("o/r", 42), 0o606); err != nil {
+				t.Fatal(err)
+			}
+		},
+	}
+	for name, untrust := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.lost("o/r", 42, supConfirmed)
+			untrust(t, r)
+
+			rep := r.scanTree(true)
+
+			r.requireEntries(rep, RecoveryEntry{Repo: "?", PR: "42", Outcome: RecoveryBlocked, Reason: wantRecordUnreadable})
+			r.requireNoStart()
+		})
+	}
+}
+
+// P27: a repository in legacy mode (no local mode configured) whose state file records
+// an agent is recovered, and another repository's work hold never reaches it.
+func TestRecoveryScanRecoversLegacyModeRepository(t *testing.T) {
+	r := newRecoverEnv(t)
+	withEnrollment(t, `{"repo":"x/y","mode":"off"}`)
+	r.lost("o/r", 42, supConfirmed)
+	r.lost("x/y", 7, supConfirmed)
+
+	r.requireEntries(r.scan(),
+		entry42(RecoveryRecovered, wantRestarted),
+		RecoveryEntry{Repo: "x/y", PR: "7", Outcome: RecoveryBlocked, Reason: "local mode off"})
+
+	if r.started.Load() != 1 {
+		t.Fatalf("supervisors started = %d, want only the legacy repository's", r.started.Load())
+	}
+	if got := argvOptions(t, r.cmds[0].Args); got.PR != "42" || got.Agent != "claude" {
+		t.Errorf("started supervisor = %+v, want PR 42 with the state file's agent", got)
+	}
+}
+
+// P42: a state file with no supervision record (a crash before the record existed
+// belongs to #1764) gives no entry, with or without a supervision directory.
+func TestRecoveryScanIgnoresAStateFileWithNoRecord(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.writeState("o/r", 42)
+	r.lost("o/r", 43, supConfirmed) // the control: the same state file with a record is recovered
+
+	r.requireEntries(r.scanTree(false), RecoveryEntry{Repo: "o/r", PR: "43", Outcome: RecoveryRecovered, Reason: wantRestarted})
+
+	if r.started.Load() != 1 || argvOptions(t, r.cmds[0].Args).PR != "43" {
+		t.Errorf("supervisors started = %d, want only PR 43's", r.started.Load())
+	}
+}
+
+// With no supervision directory the scan is an empty report and no error, and creates nothing.
+func TestRecoveryScanNoSupervisionDirectory(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.writeState("o/r", 42)
+	if _, err := os.Lstat(filepath.Join(r.dir, supervisionDirName)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the supervision directory stat = %v, want it absent", err)
+	}
+
+	rep := r.scanTree(true)
+
+	if len(rep.Entries) != 0 || rep.Pending != 0 || rep.Recovered != 0 || rep.Blocked != 0 {
+		t.Errorf("report = %+v, want it empty", rep)
+	}
+	r.requireNoStart()
+}
+
+// A record filed under a name that does not match its repo and PR is unreadable and untouched.
+func TestRecoveryScanRecordUnderAnotherName(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	if err := os.Rename(r.recordFile("o/r", 42), r.recordFile("o/r", 43)); err != nil {
+		t.Fatal(err)
+	}
+
+	rep := r.scanTree(true)
+
+	r.requireEntries(rep, RecoveryEntry{Repo: "?", PR: "43", Outcome: RecoveryBlocked, Reason: wantRecordUnreadable})
+	r.requireNoStart()
+}
+
+// The admission fails closed: a nil hook, a hook that errors and a refusal each report
+// pending with a fixed reason, claim nothing and start nothing, whatever text the
+// daemon gave.
+func TestRecoveryScanAdmitFailsClosed(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(r *recoverEnv)
+		want  string
+	}{
+		{"a nil admit", func(r *recoverEnv) { r.rec = NewRecovery(nil) }, wantCountUnavailable},
+		{"an admit error", func(r *recoverEnv) {
+			r.admitErr, r.admitReason = errors.New("count failed at /secret"), "daemon text /secret"
+		}, wantCountUnavailable},
+		{"a refused admission", func(r *recoverEnv) { r.admitReason = "daemon text /secret" }, wantCapReached},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.lost("o/r", 42, supConfirmed)
+			tc.setup(r)
+
+			rep := r.scanTree(true)
+
+			r.requireEntries(rep, entry42(RecoveryPending, tc.want))
+			if r.started.Load() != 0 {
+				t.Errorf("supervisors started = %d, want none", r.started.Load())
+			}
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+		})
+	}
+}
+
+// A state directory whose supervision directory cannot be listed is an error with no
+// path in it, never an empty report, and starts nothing.
+func TestRecoveryScanUnlistableDirectoryIsAnError(t *testing.T) {
+	r := newRecoverEnv(t)
+	if err := os.WriteFile(filepath.Join(r.dir, supervisionDirName), []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := r.rec.Scan(context.Background())
+
+	if err == nil {
+		t.Fatalf("Scan = %+v, want an error", rep)
+	}
+	if strings.Contains(err.Error(), r.dir) {
+		t.Errorf("error %q names the state directory", err)
+	}
+	r.requireNoStart()
+	if _, statErr := os.Stat(filepath.Join(r.dir, supervisionDirName)); statErr != nil {
+		t.Errorf("the supervision path = %v, want it left alone", statErr)
+	}
+}
