@@ -8,10 +8,12 @@ import (
 	"io"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -20,8 +22,9 @@ import (
 // container via `exec -u dev sh -c`; see ScanContainer's comment for why,
 // #361 for the environ-unreadable diagnostics added below, #373 for the
 // null-delimited match below, #1007 for the 4th socket field, and #1252 for
-// the 5th launch-ID field and the field sanitization): emits
-// "<pid>\t<pane>\t<start>\t<socket>\t<launch id>" for every process whose
+// the 5th launch-ID field and the field sanitization, #1884 for the 6th Herdr
+// scope field, CENCI_SANDBOX_HERDR_SCOPE, sanitized like the launch ID): emits
+// "<pid>\t<pane>\t<start>\t<socket>\t<launch id>\t<herdr scope>" for every process whose
 // environ carries a TMUX_PANE key (pane may be empty; <start> is
 // /proc/<pid>/stat field 22, read in the same loop pass, empty if the stat
 // line couldn't be read/parsed; <socket> is that process's CENCI_TMUX_SOCKET
@@ -76,9 +79,12 @@ const reapScanScript = parentEnvironScript + `for e in /proc/[0-9]*/environ; do
   lid=$(grep --null-data --text --only-matching --max-count=1 '^` + LaunchIDEnvName + `=.*' "$e" 2>/dev/null); lidrc=$?
   if [ "$lidrc" -eq 0 ]; then lid=${lid#` + LaunchIDEnvName + `=}; else lid=""; fi
   case "$lid" in *[!0123456789abcdef]*) lid=` + malformedFieldMarker + `;; esac
+  hs=$(grep --null-data --text --only-matching --max-count=1 '^` + HerdrScopeEnvName + `=.*' "$e" 2>/dev/null); hsrc=$?
+  if [ "$hsrc" -eq 0 ]; then hs=${hs#` + HerdrScopeEnvName + `=}; else hs=""; fi
+  case "$hs" in *[!0123456789abcdef]*) hs=` + malformedFieldMarker + `;; esac
   st=$(cat "/proc/$p/stat" 2>/dev/null); st=${st##*) }; set -- $st
   if [ "$#" -ge 20 ]; then shift 19; start=$1; else start=""; fi
-  printf "%s\t%s\t%s\t%s\t%s\n" "$p" "$pane" "$start" "$sock" "$lid"
+  printf "%s\t%s\t%s\t%s\t%s\t%s\n" "$p" "$pane" "$start" "$sock" "$lid" "$hs"
 done`
 
 // panePattern is tmux's real pane-id format; anything else in a TMUX_PANE
@@ -110,13 +116,17 @@ const containerCmdWaitDelay = 5 * time.Second
 // launch ID, then liveness: a row carrying a launch ID is live iff that ID is
 // recorded (@cenci-launch-id) on a live pane of its socket (strict: a live pane
 // without that ID does not keep it alive); a row without one is live iff its
-// (socket, pane) pair is a live pane (the pre-#1252 rule).
+// (socket, pane) pair is a live pane (the pre-#1252 rule). A Herdr launch row
+// (#1884: an empty pane plus the CENCI_SANDBOX_HERDR_SCOPE marker) is judged
+// apart by classifyHerdr: container init, malformed launch ID, then Herdr Core's
+// answer for that launch ID; every other paneless row is skipped.
 type OrphanRowClass int
 
 const (
 	// OrphanMalformedPane: the TMUX_PANE value is not a real tmux pane id
-	// (rows with an empty pane are dropped before classification). Never a
-	// target.
+	// (rows with an empty pane are dropped before classification unless they
+	// carry the Herdr marker, #1884, and are then judged by classifyHerdr).
+	// Never a target.
 	OrphanMalformedPane OrphanRowClass = iota
 	// OrphanContainerInit: PID 1, the container init. Never a target,
 	// whatever its pane says.
@@ -142,6 +152,11 @@ const (
 	// is not counted in NoSocketCount: the failure is reported once per socket in
 	// ContainerOrphanScan.SocketFailures.
 	OrphanUnresolvedSocket
+	// OrphanUnresolvedHerdr: a Herdr launch row (#1884) whose liveness Herdr
+	// Core could not settle: Core is unreachable or gave an unreadable reply,
+	// the row names another Core's scope, or its scope is malformed. Fails open:
+	// never a target, counted in HerdrUnresolvedCount.
+	OrphanUnresolvedHerdr
 )
 
 // OrphanScanRow is one scanned process with its classification.
@@ -151,7 +166,11 @@ type OrphanScanRow struct {
 	// for a process from before launch IDs, or the malformed marker for an
 	// unsafe value (#1252).
 	LaunchID string
-	Class    OrphanRowClass
+	// HerdrScope is the scan's 6th field: the process's CENCI_SANDBOX_HERDR_SCOPE
+	// (#1884), set only on a Herdr launch whose terminal label was recorded,
+	// empty otherwise, or the malformed marker.
+	HerdrScope string
+	Class      OrphanRowClass
 }
 
 // SocketFailure is one tmux socket whose liveness query failed. Err names the
@@ -178,6 +197,8 @@ type ContainerOrphanScan struct {
 	NoSocketCount int
 	// MalformedLaunchIDCount counts rows classified OrphanMalformedLaunchID.
 	MalformedLaunchIDCount int
+	// HerdrUnresolvedCount counts rows classified OrphanUnresolvedHerdr.
+	HerdrUnresolvedCount int
 }
 
 // ScanError is returned by ScanContainer when the in-container scan command
@@ -226,11 +247,105 @@ type OrphanScanner struct {
 	// now is the clock that orders a container's scan against a socket snapshot's
 	// start (see resolveSocketLiveness); tests inject a fake.
 	now func() time.Time
+	// herdrSnap is the latest clean Herdr Core snapshot of live launch labels
+	// (#1884): one `ls` plus one `get` per live terminal, never one call per
+	// container-supplied launch ID. Like a socket snapshot it is reused only by
+	// a container whose scan finished at or before it was started (the launcher
+	// labels the terminal before the agent exists, so a snapshot started after
+	// the scan lists every launch the scan saw), else it is taken again.
+	// herdrDown records that Core could not answer once, so a down Core costs
+	// one timeout per sweep.
+	herdrSnap *herdrSnapshot
+	herdrDown bool
+	// herdrEndpoint is the Core endpoint this scanner asks, resolved once.
+	herdrEndpoint *string
+}
+
+// herdrSnapshot is one clean Core snapshot: the launch IDs labelled on live
+// terminals, and when its query started.
+type herdrSnapshot struct {
+	live map[string]bool
+	at   time.Time
 }
 
 // NewOrphanScanner returns a scanner that writes diagnostics to stdout/stderr.
 func NewOrphanScanner(stdout, stderr io.Writer) *OrphanScanner {
 	return &OrphanScanner{stdout: stdout, stderr: stderr, socketCache: map[string]socketLiveness{}, now: time.Now}
+}
+
+// herdrRow reports whether r is a Herdr launch row: no tmux pane, and the
+// launcher's label marker present (#1884). Every other paneless row is skipped
+// exactly as before.
+func herdrRow(r OrphanScanRow) bool {
+	return r.Pane == "" && r.HerdrScope != ""
+}
+
+// herdrSocket returns the Core endpoint this scanner asks and its scope, or ""
+// when none resolves.
+func (s *OrphanScanner) herdrSocket() (socket, scope string) {
+	if s.herdrEndpoint == nil {
+		ep := herdr.Endpoint()
+		s.herdrEndpoint = &ep
+	}
+	return *s.herdrEndpoint, herdr.TerminalScope(*s.herdrEndpoint)
+}
+
+// herdrJudgeable reports whether classifyHerdr can judge r by this scanner's
+// Core: not the container init, a well-formed launch ID, and a marker naming
+// exactly this scanner's Core scope.
+func (s *OrphanScanner) herdrJudgeable(r OrphanScanRow) bool {
+	if !herdrRow(r) || r.PID == "1" || !ValidLaunchID(r.LaunchID) {
+		return false
+	}
+	_, scope := s.herdrSocket()
+	return scope != "" && r.HerdrScope == scope
+}
+
+// resolveHerdrLaunches makes sure a fresh Core snapshot exists for a container
+// whose scan finished at scannedAt, when any of its rows can be judged. An
+// unreachable or malformed snapshot marks Core down for the sweep. Only an
+// ended caller context is an error.
+func (s *OrphanScanner) resolveHerdrLaunches(ctx context.Context, rows []OrphanScanRow, scannedAt time.Time) error {
+	if s.herdrDown || !slices.ContainsFunc(rows, s.herdrJudgeable) {
+		return nil
+	}
+	if s.herdrSnap != nil && !s.herdrSnap.at.Before(scannedAt) {
+		return nil
+	}
+	socket, _ := s.herdrSocket()
+	started := s.now()
+	live, res := herdr.LiveLaunches(ctx, socket)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("asking Herdr Core for its live launches: %w", err)
+	}
+	if res != herdr.Present {
+		s.herdrDown, s.herdrSnap = true, nil
+		return nil
+	}
+	s.herdrSnap = &herdrSnapshot{live: live, at: started}
+	return nil
+}
+
+// classifyHerdr classifies a Herdr launch row: the container init, a malformed
+// launch ID, then, only for a row whose own marker names this scanner's Core,
+// the snapshot: a launch labelled on a live terminal is live, one labelled on
+// none is a dead launch. Everything Core could not settle (no clean snapshot,
+// another Core's scope, a malformed scope) is OrphanUnresolvedHerdr, whatever
+// another row with the same launch ID resolved to.
+func (s *OrphanScanner) classifyHerdr(r OrphanScanRow) OrphanRowClass {
+	if r.PID == "1" {
+		return OrphanContainerInit
+	}
+	if !ValidLaunchID(r.LaunchID) {
+		return OrphanMalformedLaunchID
+	}
+	if !s.herdrJudgeable(r) || s.herdrDown || s.herdrSnap == nil {
+		return OrphanUnresolvedHerdr
+	}
+	if s.herdrSnap.live[r.LaunchID] {
+		return OrphanLive
+	}
+	return OrphanDeadPane
 }
 
 // maxErrorTextBytes caps how much of an untrusted string (a runtime/tmux
@@ -366,7 +481,7 @@ func (s *OrphanScanner) ScanContainer(ctx context.Context, rt, container string)
 			continue
 		}
 
-		parts := strings.SplitN(line, "\t", 5)
+		parts := strings.SplitN(line, "\t", 6)
 		row := OrphanScanRow{PID: parts[0]}
 		if len(parts) > 1 {
 			row.Pane = parts[1]
@@ -380,7 +495,11 @@ func (s *OrphanScanner) ScanContainer(ctx context.Context, rt, container string)
 		if len(parts) > 4 {
 			row.LaunchID = parts[4]
 		}
-		if row.PID == "" || row.Pane == "" {
+		if len(parts) > 5 {
+			row.HerdrScope = parts[5]
+		}
+		// A paneless row is kept only as a Herdr launch row (#1884).
+		if row.PID == "" || (row.Pane == "" && !herdrRow(row)) {
 			continue
 		}
 		rows = append(rows, row)
@@ -411,13 +530,24 @@ func (s *OrphanScanner) ScanContainer(ctx context.Context, rt, container string)
 		}
 	}
 
+	// Herdr launch rows are judged by Core, asked after the scan finished.
+	if err := s.resolveHerdrLaunches(ctx, rows, scannedAt); err != nil {
+		return ContainerOrphanScan{SocketFailures: scanned.SocketFailures}, err
+	}
+
 	for _, r := range rows {
-		r.Class = s.classify(r)
+		if herdrRow(r) {
+			r.Class = s.classifyHerdr(r)
+		} else {
+			r.Class = s.classify(r)
+		}
 		switch r.Class {
 		case OrphanNoSocket:
 			scanned.NoSocketCount++
 		case OrphanMalformedLaunchID:
 			scanned.MalformedLaunchIDCount++
+		case OrphanUnresolvedHerdr:
+			scanned.HerdrUnresolvedCount++
 		}
 		scanned.Rows = append(scanned.Rows, r)
 	}
@@ -470,9 +600,11 @@ func (s *OrphanScanner) classify(r OrphanScanRow) OrphanRowClass {
 	// A row with a launch ID is judged by that ID alone: live iff it is
 	// recorded on a live pane of this socket. A live pane that records no ID
 	// (a pane id reused after a tmux server restart) does not keep it alive.
-	// An empty value is "no launch ID", not malformed.
-	if r.LaunchID != "" {
-		if !ValidLaunchID(r.LaunchID) {
+	// An empty value is "no launch ID", not malformed. A tmux row never carries
+	// the Herdr scope (#1884): one that does was shifted by a value holding a tab
+	// (the old 5th field's tail), so its launch ID cannot be trusted.
+	if r.LaunchID != "" || r.HerdrScope != "" {
+		if !ValidLaunchID(r.LaunchID) || r.HerdrScope != "" {
 			return OrphanMalformedLaunchID
 		}
 		if sl.launchIDs[r.LaunchID] {

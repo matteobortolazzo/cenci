@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
@@ -573,7 +574,7 @@ inspect)
   esac
   ;;
 logs) fv LOGS "" ;;
-exec) if [ "$2" = "-it" ]; then exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
+exec) if [ "$2" = "-it" ]; then [ -n "${FAKE_ATTACH_BLOCK:-}" ] && exec sleep 300; exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
 esac
 exit 0
 `
@@ -614,6 +615,37 @@ fi
 exit 0
 `
 	exectest.WriteExecutable(t, filepath.Join(dir, "tmux"), body)
+}
+
+// fakeHerdrCoreLogPath is the call log writeFakeHerdrCore's fake appends to.
+func fakeHerdrCoreLogPath(dir string) string {
+	return filepath.Join(dir, "herdr-core-calls.txt")
+}
+
+// writeFakeHerdrCore writes a fake herdr-core into dir that logs its argv and
+// succeeds, so no launch test can reach (or start) a real Core.
+func writeFakeHerdrCore(t *testing.T, dir string) {
+	t.Helper()
+	exectest.WriteExecutable(t, filepath.Join(dir, "herdr-core"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+exectest.ShellQuote(fakeHerdrCoreLogPath(dir))+"\nexit 0\n")
+}
+
+// awaitLaunchWatchdogs waits until no detached `sandbox watch-launch` started
+// by this test binary's cenci is running (#1884), so a watchdog never writes to
+// a fixture that is being removed. It fails the test after 20s.
+func awaitLaunchWatchdogs(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		out, err := exec.Command("ps", "-eo", "args=").Output()
+		if err != nil || !strings.Contains(string(out), binaryPath+" sandbox watch-launch ") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("a launch watchdog was still running 20s after the test")
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // writeScriptedRuntimes writes the same scripted fake as both docker and
@@ -769,6 +801,15 @@ func openTestEnv(t *testing.T, fakeDir, assets string) (env []string, home, sock
 	if _, statErr := os.Stat(filepath.Join(fakeDir, "tmux")); errors.Is(statErr, fs.ErrNotExist) {
 		writeFakeTmux(t, fakeDir)
 	}
+	// The same safeguard for Herdr Core (#1884): a launch from a Herdr
+	// terminal labels that terminal through `herdr-core` on PATH.
+	if _, statErr := os.Stat(filepath.Join(fakeDir, "herdr-core")); errors.Is(statErr, fs.ErrNotExist) {
+		writeFakeHerdrCore(t, fakeDir)
+	}
+	// A Herdr launch also starts a detached `cenci sandbox watch-launch` that
+	// outlives the command and drives the fake runtime once it exits. Wait for
+	// it before the fixture directories are removed (this cleanup runs first).
+	t.Cleanup(func() { awaitLaunchWatchdogs(t) })
 	home = t.TempDir()
 	socketDir = t.TempDir()
 	if err := os.Chmod(socketDir, 0700); err != nil {

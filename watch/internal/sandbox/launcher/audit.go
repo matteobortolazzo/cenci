@@ -697,7 +697,9 @@ func classifyEnvNames(args []string, secrets secretEnvSet) []EnvVarName {
 // (#1252), CENCI_SANDBOX_CONTAINER and CENCI_SANDBOX_RUNTIME (#1292) are the
 // same kind of identity forward: Launch adds them outside assembleExecEnv (only
 // after the pane tag succeeds), so audit never sees them, and the only place
-// they surface is the dry-run attach argv.
+// they surface is the dry-run attach argv. CENCI_SANDBOX_HERDR_SCOPE (#1884) is
+// one more: added only on a Herdr launch whose terminal label was written, and
+// never in a dry run.
 //
 // CENCI_ATTENDED_ORIGIN (#1464) belongs here too: it records whether that
 // attended value was pinned by the dispatcher or read from the host config,
