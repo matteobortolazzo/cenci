@@ -86,13 +86,22 @@ arm Claude `/loop`, create a Codex goal, or maintain `${TMPDIR:-/tmp}/cenci` sta
 
 The supervisor always runs on the host — never inside a `cenci sandbox` container. Running
 `cenci babysit` from inside a sandboxed session (`CENCI_SANDBOX=1`) never starts a local
-supervisor there; the CLI forwards the arm request to the host daemon over its event socket
-and reports one of three outcomes: **armed** (the supervisor now runs on the host), **not
-armed** (the host daemon rejected the request — its reason is relayed verbatim, never
-re-derived or re-worded), or **arm status unknown** (the host daemon did not respond before
-the deadline; verify or re-arm from a host tmux pane: `cenci babysit <pr> --agent <agent>`,
-which safely no-ops if a supervisor is already running). `cenci babysit stop <pr>` is
-forwarded the same way from inside a sandbox and reports one of three outcomes: **stopped**
+supervisor there; the CLI forwards the arm request to the host daemon over its event socket.
+An automated caller launches with `--json`: the CLI then prints exactly one JSON object
+(`outcome`, `pr`, `repo`, `generation`, `where`, `reason`) and the caller classifies by its
+`outcome` key alone. Only `confirmed` and `duplicate` mean the PR is watched, and the CLI
+exits 0 for just those two: `confirmed` means the supervisor took its lock and runs on the
+host (`where` says whether the arm was `host` or `forwarded`), and `duplicate` means a live
+supervisor already watches the PR. `pending` (the arm was recorded, but the supervisor had
+not confirmed within the bounded wait), `unknown` (no usable receipt, for example the host
+daemon did not respond before the deadline) and `refused` (the request was rejected, or the
+supervisor died before it confirmed — the `reason` is relayed verbatim, never re-derived or
+re-worded) mean the PR is not being watched, and the CLI exits 1. After `pending`, check
+`cenci babysit status <pr>` for a live `confirmed` supervision; after `unknown` or `refused`,
+or when that status shows none, arm from a host tmux pane:
+`cenci babysit <pr> --agent <agent>`.
+
+`cenci babysit stop <pr>` is forwarded the same way from inside a sandbox and reports one of three outcomes: **stopped**
 (`Stopped babysitting PR #<pr> on the host.`, exit 0), **not stopped** (`not stopped: <reason>`,
 the host daemon rejected the request and its reason is relayed verbatim, exit 1), or **stop
 status unknown** (the host daemon did not respond before the deadline, exit 1). Both failures

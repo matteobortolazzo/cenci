@@ -625,7 +625,7 @@ and a `## Checklist` line
 `- [ ] Acceptance: <k> PR-time item(s) pending — not mergeable on green checks alone`
 reporting how many are pending (`pending-pr=<k>`). A PR one size above its ticket is
 flagged in the body, in the checklist, and to the founder in the final summary, and must not be
-merged on green checks alone. If `gh pr create` fails because a pull request for the branch already exists, run `gh pr view <branch> --json url,number,state` and treat it as a successful create only when it succeeds with a non-empty url and number and state `OPEN`; otherwise stop and report the original `gh pr create` error. That stop runs `checkpoint.mjs block` at `pr` and the **Goal lifecycle** stop step.
+merged on green checks alone. If `gh pr create` fails because a pull request for the branch already exists, run `gh pr view <branch> --json url,number,state` and treat it as a successful create only when it succeeds with a non-empty url and number and state `OPEN`; otherwise stop and report the original `gh pr create` error. That stop runs `checkpoint.mjs block` at `pr` and the **Goal lifecycle** stop step. A recovered PR was not created by this entry, so an earlier attempt may already have armed it: the babysit hand-off below arms only the PR this entry itself verified, with its own `gh pr create` or with this `gh pr view` (state `OPEN`), never a PR taken from a recorded URL alone, and no second PR is created. Before arming a recovered PR, read the supervision as its own call, `cenci babysit status <pr> --json`. When it exits 0, its output decodes as one JSON object, `supervision.state` is `confirmed` and `supervisorLive` is `true`, a live `confirmed` supervision already watches the PR: skip the launch below, and only the launch. The archive step and the accepted-size / pending-rows hold below still run on this path, and a hold that is not verified overrides the watched report; with every hold verified, report the PR as watched. Any other result goes on to the launch, whose `duplicate` and `pending` outcomes still keep a second supervisor from starting. A PR that this `gh pr view` could not verify takes the stop above and is never armed.
 Model switches are a Claude Code surface. The Claude Code procedure (`phases/phase-9-pr.md`) builds a `## Model switches` PR-body section from `cenci daemon model-switches`, one line per switch recorded for its session and subagents: `Model switch: <from> → <to> (main session)` or `Model switch: <from> → <to> (subagent <agent_type>)`, with ` — fallback` appended only when the switch source is `auto`, and `Model switch: +<n> more` past the record's cap. When that record cannot be read the section holds the single line `Model switch status unknown`, never a claim that no fallback happened.
 A Codex run emits no model-switch line and no `Model switch status unknown` line: `PostModelSwitch` is a Claude Code hook event that `watch/plugin/codex/hooks.json` does not register, and Codex has no flag-triggered model fallback to record. Do not run `cenci daemon model-switches` for a Codex run, and omit the `## Model switches` section entirely from its PR body; an absent section is the correct Codex state, not an unknown one. OpenCode is the same: it is paused, its manifest registers nothing for this event, and it emits neither line.
 After a successful PR creation (never on a failed `gh pr create`; a recovered "already exists" counts as a success), run the **Goal lifecycle** complete step, then record it in ticket mode with `cenci pipeline artifact <id> --pr <pr-url> --pr-number <n>` (if that call fails after the PR was created, the stop message prints the PR URL), then archive the consumed plan file instead of deleting it. `.plans/` lives
@@ -670,16 +670,27 @@ As the final step once the complete step has run (babysit is outside the goal ob
 the final `In Review` → `Implemented` relabel: resolve the watch interval from
 `.cenci/config.json`'s optional `babysitInterval` via
 `${PLUGIN_ROOT}/hooks/scripts/resolve-babysit-interval.sh` (top-level, or the affected
-project's slug), then launch `cenci babysit <pr> --agent codex --interval <interval>` — omit
+project's slug), then launch
+`cenci babysit <pr> --agent codex --interval <interval> --json` — omit
 `--interval` when the resolver prints nothing, letting the CLI use its built-in `15m` default.
 This launch is non-blocking (the supervisor detaches and survives session exit) and
-best-effort: treat `supervisor already running for PR #<pr>` as expected success (a re-entry
-already armed it), same as an exit-0 arm — whether it armed a supervisor right here (host-armed)
-or forwarded the request to the host daemon from inside `cenci sandbox` and armed one there
-instead (forwarded-armed) — report which of the two happened. An arm failure whose message starts with `not armed: `
-or `arm status unknown: ` never fails the run — the open PR is the real deliverable — but never
-report the PR as being watched either: report "PR open, not being watched," the CLI's reason
-verbatim (never re-derived or re-worded), and the host re-arm command, `cenci babysit <pr>
---agent codex`, run from a host tmux pane. Any other launch failure (auth, network, missing
-binary) is reported the same not-watched way, without failing the run. Never force-push or bypass
+best-effort. With `--json` the CLI prints exactly one JSON object on stdout whatever
+happened and exits 0 only for `confirmed` and `duplicate`; decode it and classify by its
+`outcome` key alone, never by the exit code or the human text. `confirmed` means the
+supervisor is running (when `where` is `forwarded` it was forwarded from inside
+`cenci sandbox` and runs on the host, never inside the sandbox — report which of the two
+happened), and `duplicate` means a live supervisor already watches the PR (a re-entry already
+armed it), which is expected success exactly like `confirmed`. Only `confirmed` and `duplicate` report the PR as
+being watched. `pending` (the supervisor had not confirmed within the CLI's bounded wait),
+`unknown` (no usable receipt) and `refused` (the arm was rejected, or the supervisor died
+before it confirmed) never fail the run — the open PR is the real deliverable — but never
+report the PR as being watched either: report "PR open, not being watched," the `outcome`, the CLI's
+`reason` verbatim (never re-derived or re-worded), the follow-up check
+`cenci babysit status <pr>`, and, when that does not show a live `confirmed` supervision, the
+host arm command `cenci babysit <pr> --agent codex`, run from a host tmux pane. Output that
+does not decode as one object with a known `outcome` (an older `cenci` that rejects `--json`,
+a missing binary, auth or network trouble) is classified `unknown` and reported the same
+not-watched way, without failing the run; its reason is the exit code and first stderr
+line. The not-watched report is session output only: no PR or issue comment is posted for any
+outcome. Never force-push or bypass
 security/design/approval gates.

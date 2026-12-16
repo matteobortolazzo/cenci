@@ -1,38 +1,54 @@
 #!/usr/bin/env bash
-# babysit-host-supervisor-contract.test.sh — contract test for ticket #977:
-# "Make Phase 9 and the babysit skill tell the truth about where the
-# supervisor runs (3/3)". The flow-side text still claims implement Phase 9's
-# `cenci babysit` launch always ends with the PR "open and being watched" —
-# an unconditional claim the mechanism shipped by #1094/#1095 no longer
-# supports: `cenci babysit` (watch/internal/babysit/arm.go) reports one of
-# three outcomes (armed / not armed / arm status unknown), and inside a
-# `cenci sandbox` container the supervisor itself always ends up running on
-# the host, never in the sandbox. Neither the babysit skill nor
-# docs/autonomous-loop.md says so today.
+# babysit-host-supervisor-contract.test.sh — contract test for tickets #977
+# ("Make Phase 9 and the babysit skill tell the truth about where the
+# supervisor runs") and #1787 ("classify the babysit arm by its structured
+# result in Phase 9 and Codex", 3/3 of #1739).
+#
+# #977 made the clients stop claiming the PR is always "open and being
+# watched". #1787 replaces the text-prefix guesses (`not armed: `,
+# `arm status unknown: `) and the "re-arm is safe" advice with the structured
+# result of `cenci babysit <pr> --json`: the client classifies by the
+# `outcome` key (`confirmed`, `duplicate`, `pending`, `unknown`, `refused`),
+# reports "watched" only for `confirmed` and `duplicate`, and on a resume
+# verifies the existing PR and reads `cenci babysit status <pr> --json`
+# before arming. The CLI contract itself (`watch/babysit_cmd.go`,
+# `watch/internal/babysit/babysit.go`, `watch/internal/ipc/event.go`) shipped
+# with #1785 and #1786.
 #
 # This test asserts, by grepping the real committed doc/skill content (never
 # by re-implementing the procedure or the CLI), that:
-#   1. phase-9-pr.md's `## Babysit` section distinguishes "not armed" and
-#      "arm status unknown" from "armed", instructs relaying the CLI's reason
-#      verbatim (never re-deriving/re-wording it), names the host re-arm
-#      command, and states the phase stays green on this outcome.
-#   2. phase-9-pr.md no longer frames the "open and being watched" report as
-#      the phase's unconditional, singular terminal state.
-#   3. implement/SKILL.md and implement/codex.md each carry the same
-#      not-armed distinction (the multi-site restatement rule, flow/AGENTS.md
-#      #979).
-#   4. babysit/SKILL.md documents that the supervisor always runs on the
-#      host, the host state-dir path (with its `$XDG_STATE_HOME`/fallback
-#      pair), and the `<pr>.json`/`.log` verification file pattern — without
-#      widening `allowed-tools` (pinned by allowed-tools-sweep.test.sh
-#      elsewhere; this test independently guards the exact grant string).
+#   1. (P13) phase-9-pr.md's `## Babysit` launches `--json`, classifies by the
+#      `outcome` key, scopes the watched form to `confirmed`/`duplicate`
+#      only, names `pending`/`unknown`/`refused` in the not-watched form with
+#      `cenci babysit status <pr-number>` as the follow-up, relays the reason
+#      verbatim, keeps the host tmux-pane arm command and the green phase.
+#   2. (P14) the same section, before the launch, verifies the existing PR
+#      with `gh pr view`, reads `cenci babysit status <pr-number> --json`,
+#      skips arming on a live `confirmed` supervision, never arms from a
+#      recorded URL alone and points at the single-PR rule; and the
+#      `## Labels` sentence no longer calls a not-armed PR stateless.
+#   3. (P35) implement/SKILL.md's single-deliverable paragraph reports
+#      "watched" by `outcome` (`confirmed` or `duplicate`).
+#   4. (P35) babysit/SKILL.md's `## Where the supervisor runs` names the five
+#      `--json` outcomes, follows `pending` up with `cenci babysit status`,
+#      no longer says a re-arm "safely no-ops", and keeps the host state-dir
+#      facts and the unchanged `allowed-tools` grant.
 #   5. docs/autonomous-loop.md's `## What still stops the machine` section
 #      names the forwarded/sandboxed arming path and the not-armed outcome.
-#   6. Anti-drift cross-check: every outcome literal the docs above are
-#      expected to quote verbatim actually appears in
-#      watch/internal/babysit/arm.go, the client's own source of truth for
-#      those strings (Q&A 2's "cannot drift" rule) — an unreadable arm.go
-#      fails closed rather than skipping the check.
+#   6. Anti-drift cross-check: the `outcome` literals the clients classify by
+#      exist in the CLI's own source of truth (ipc.ArmOutcome*, the
+#      `json:"outcome"` field, the status `[--json]` usage); the `not armed`
+#      human literal docs/autonomous-loop.md still quotes stays in arm.go.
+#   7. (P15) codex.md carries the same `outcome` classification and resume
+#      check as Phase 9 (whitespace-normalized: codex.md is hard-wrapped),
+#      and neither file keeps the text-prefix classification or the
+#      "re-arm is safe" advice.
+#
+# Every assertion is bound to its section or line (extract_section,
+# extract_line, extract_paragraph, text before a marker) per
+# docs/shell-scripting-gotchas.md rule 3, so the many unrelated mentions of
+# `pending`, `confirmed` or `cenci babysit` elsewhere in these files can
+# never satisfy it.
 #
 # Follows the fixture-free idiom of
 # autonomous-loop-protectedpaths-trailing-slash.test.sh (REPO_ROOT resolved
@@ -97,6 +113,29 @@ assert_contains_any() {
   return 1
 }
 
+# assert_line_matches <content> <ERE> <label> — pass if some line of <content>
+# matches the extended regex. Used for the Go source literals, whose
+# alignment whitespace gofmt controls.
+assert_line_matches() {
+  local content="$1" pattern="$2" label="$3"
+  [[ -n "${pattern}" ]] || { fail "${label}: empty required pattern (test bug)"; return; }
+  grep -Eq -e "${pattern}" <<<"${content}" || fail "${label}: no line matches [${pattern}]"
+}
+
+# assert_before <content> <first> <second> <label> — ordering contract (same
+# shape as implement-babysit-launch.test.sh's helper): both markers must be
+# present and <first> must start earlier than <second>.
+assert_before() {
+  local content="$1" first="$2" second="$3" label="$4"
+  local before_first before_second
+  [[ -n "${first}" && -n "${second}" ]] || { fail "${label}: empty ordering marker (test bug)"; return; }
+  [[ "${content}" == *"${first}"* ]] || { fail "${label}: first marker missing: [${first}]"; return; }
+  [[ "${content}" == *"${second}"* ]] || { fail "${label}: second marker missing: [${second}]"; return; }
+  before_first="${content%%"${first}"*}"
+  before_second="${content%%"${second}"*}"
+  [[ "${#before_first}" -lt "${#before_second}" ]] || fail "${label}: markers are out of order"
+}
+
 # extract_section <content> <exact-heading-line> — prints the body under that
 # heading, up to the next `## ` heading. Pure, safe inside $(...). Assertions
 # scoped through this cannot pass on a match that landed somewhere else in
@@ -118,87 +157,354 @@ extract_line() {
   grep -F -m1 -e "${needle}" <<<"${content}"
 }
 
+# extract_paragraph <content> <literal-substring> — prints the paragraph
+# (consecutive non-blank lines) that starts at the first line containing the
+# substring. Survives hard-wrapping of that paragraph; stops at the blank
+# line, so it never leaks into the quoted report block that follows it.
+extract_paragraph() {
+  local content="$1" needle="$2"
+  awk -v n="${needle}" '
+    !on && index($0, n) { on = 1 }
+    on { if ($0 == "") exit; print }
+  ' <<<"${content}"
+}
+
+# extract_from <content> <literal-substring> — prints from the first line
+# containing the substring through the end of <content>.
+extract_from() {
+  local content="$1" needle="$2"
+  awk -v n="${needle}" '
+    !on && index($0, n) { on = 1 }
+    on { print }
+  ' <<<"${content}"
+}
+
+# normalize_ws <text> — collapses every run of whitespace (newlines included)
+# to one space, so a phrase hard-wrapped across source lines still matches
+# (flow/docs/shell-scripting-gotchas.md rule 6; mirrors parity's
+# `_contains_ws_insensitive`).
+normalize_ws() {
+  printf '%s' "$1" | tr -s '[:space:]' ' '
+}
+
+# text_before <content> <literal-marker> — prints everything before the first
+# occurrence of the marker (the whole content when it is absent).
+text_before() {
+  local content="$1" marker="$2"
+  printf '%s' "${content%%"${marker}"*}"
+}
+
+# text_after <content> <literal-marker> — prints everything from the first
+# occurrence of the marker on (empty when it is absent).
+text_after() {
+  local content="$1" marker="$2"
+  [[ "${content}" == *"${marker}"* ]] || return 0
+  printf '%s' "${marker}${content#*"${marker}"}"
+}
+
+LAUNCH_MARKER='cenci babysit <pr-number> --agent claude --interval <interval>'
+
 # =====================================================================
-# 1. phase-9-pr.md `## Babysit` — outcome classification: not-armed and
-#    arm-status-unknown are named, the reason is relayed verbatim (never
-#    re-derived/re-worded), the host re-arm command is printed, and the
-#    phase is stated to stay green on this outcome.
+# 1. (P13) phase-9-pr.md `## Babysit` — launches with --json, classifies by
+#    the `outcome` key, scopes the watched form to confirmed/duplicate, names
+#    pending/unknown/refused in the not-watched form together with
+#    `cenci babysit status <pr-number>`, relays the reason verbatim, keeps the
+#    host tmux-pane arm command and the green phase.
 # =====================================================================
 FILE="${FLOW_DIR}/skills/implement/phases/phase-9-pr.md"
+P9_CONTENT=""
+BABYSIT_SECTION=""
 if require_file CONTENT "${FILE}"; then
+  P9_CONTENT="${CONTENT}"
   BABYSIT_SECTION="$(extract_section "${CONTENT}" '## Babysit')"
   if [[ -z "${BABYSIT_SECTION}" ]]; then
     fail "phase-9-pr.md: ## Babysit section not found"
   else
-    assert_contains "${BABYSIT_SECTION}" "not armed" \
-      "phase-9-pr.md (## Babysit names the not-armed outcome)"
-    assert_contains "${BABYSIT_SECTION}" "arm status unknown" \
-      "phase-9-pr.md (## Babysit names the arm-status-unknown outcome)"
-    assert_contains "${BABYSIT_SECTION}" "verbatim" \
-      "phase-9-pr.md (## Babysit instructs relaying the CLI's reason verbatim)"
+    # The launch line (step 2's fenced command) carries --json; bound to the
+    # exact launch command so a --json elsewhere cannot satisfy it.
+    LAUNCH_LINE="$(extract_line "${BABYSIT_SECTION}" "${LAUNCH_MARKER}")"
+    if [[ -z "${LAUNCH_LINE}" ]]; then
+      fail "phase-9-pr.md (## Babysit has no launch line starting [${LAUNCH_MARKER}])"
+    else
+      assert_contains "${LAUNCH_LINE}" "--json" \
+        "phase-9-pr.md (## Babysit launch line carries --json)"
+    fi
+    assert_contains "${BABYSIT_SECTION}" "cenci babysit <pr-number> --agent claude --json" \
+      "phase-9-pr.md (## Babysit spells out the drop-interval launch with --json)"
+    assert_contains "${BABYSIT_SECTION}" '`outcome` key' \
+      "phase-9-pr.md (## Babysit classifies by the outcome key)"
+
+    # Step 3 (classification) bound to its own text: from the step's heading to
+    # the "Then, report the terminal state" lead-in of the two forms. The Resume
+    # check paragraph before it also says "undecodable output", so a section-wide
+    # match could not tell whether step 3 itself classifies that output.
+    STEP3_BODY="$(text_before "$(text_after "${BABYSIT_SECTION}" '3. **Classify by the `outcome` key')" 'Then, report the terminal state')"
+    if [[ -z "${STEP3_BODY}" ]]; then
+      fail "phase-9-pr.md (## Babysit has no step 3 classification text)"
+    else
+      assert_contains "${STEP3_BODY}" 'stdout that does not decode as one JSON object, an object without an `outcome` key, an unrecognised value, or no output at all' \
+        "phase-9-pr.md (Q&A 4: step 3 names every unclassifiable-output case)"
+      assert_contains "${STEP3_BODY}" 'is classified as `unknown`' \
+        "phase-9-pr.md (Q&A 4: step 3 classifies unclassifiable output as unknown)"
+      assert_contains "${STEP3_BODY}" 'an older `cenci` that rejects `--json` with exit 2' \
+        "phase-9-pr.md (Q&A 4: step 3 names an older binary rejecting --json as the example)"
+      assert_contains "${STEP3_BODY}" 'No PR comment is posted for any outcome' \
+        "phase-9-pr.md (Q&A boundary: arm reporting stays terminal-only, no PR comment)"
+      assert_contains "${STEP3_BODY}" 'terminal-output-only reporting' \
+        "phase-9-pr.md (Q&A boundary: the no-comment rule names terminal-output-only reporting)"
+      assert_contains "${STEP3_BODY}" 'the human text, the exit code alone and `CENCI_SANDBOX` never decide the classification' \
+        "phase-9-pr.md (step 3 classifies by outcome alone, never by the exit code or the human text)"
+      # Each remaining outcome bullet carries its own meaning: `duplicate` is
+      # expected success, `pending` is never claimed as watching and is
+      # followed up with the status read.
+      DUPLICATE_BULLET="$(extract_line "${STEP3_BODY}" '- **`duplicate`**')"
+      if [[ -z "${DUPLICATE_BULLET}" ]]; then
+        fail "phase-9-pr.md (step 3 has no **duplicate** bullet)"
+      else
+        assert_contains "${DUPLICATE_BULLET}" 'a live supervisor already watches this PR' \
+          "phase-9-pr.md (step 3: duplicate means a live supervisor already watches the PR)"
+        assert_contains "${DUPLICATE_BULLET}" 'Expected success' \
+          "phase-9-pr.md (step 3: duplicate is expected success)"
+      fi
+      PENDING_BULLET="$(extract_line "${STEP3_BODY}" '- **`pending`**')"
+      if [[ -z "${PENDING_BULLET}" ]]; then
+        fail "phase-9-pr.md (step 3 has no **pending** bullet)"
+      else
+        assert_contains "${PENDING_BULLET}" 'do not claim it is watching; the follow-up is `cenci babysit status <pr-number>`' \
+          "phase-9-pr.md (step 3: pending is never claimed as watching and is followed up with status)"
+      fi
+      UNKNOWN_BULLET="$(extract_line "${STEP3_BODY}" '- **`unknown`**')"
+      if [[ -z "${UNKNOWN_BULLET}" ]]; then
+        fail "phase-9-pr.md (step 3 has no **unknown** bullet)"
+      else
+        assert_contains "${UNKNOWN_BULLET}" 'no usable receipt arrived' \
+          "phase-9-pr.md (step 3: unknown means no usable receipt arrived)"
+      fi
+      REFUSED_BULLET="$(extract_line "${STEP3_BODY}" '- **`refused`**')"
+      if [[ -z "${REFUSED_BULLET}" ]]; then
+        fail "phase-9-pr.md (step 3 has no **refused** bullet)"
+      else
+        assert_contains "${REFUSED_BULLET}" 'the arm was rejected, or the supervisor died before it confirmed' \
+          "phase-9-pr.md (step 3: refused means the arm was rejected or the supervisor died)"
+      fi
+      # The `confirmed` bullet adds the host line when `where` is `forwarded`.
+      CONFIRMED_BULLET="$(extract_line "${STEP3_BODY}" '- **`confirmed`**')"
+      if [[ -z "${CONFIRMED_BULLET}" ]]; then
+        fail "phase-9-pr.md (step 3 has no **confirmed** bullet)"
+      else
+        assert_contains "${CONFIRMED_BULLET}" 'When `where` is `forwarded`' \
+          "phase-9-pr.md (step 3: confirmed with where=forwarded is called out)"
+        assert_contains "${CONFIRMED_BULLET}" 'the supervisor runs on the host, never inside this sandbox' \
+          "phase-9-pr.md (step 3: a forwarded confirmed arm runs on the host, not in the sandbox)"
+      fi
+    fi
+
+    # Watched form: confirmed and duplicate only — never pending. Bound to the
+    # **Watched form** paragraph (up to its blank line), not the whole section,
+    # where `pending` is legitimately named by the not-watched form.
+    WATCHED_PARA="$(extract_paragraph "${BABYSIT_SECTION}" '**Watched form**')"
+    if [[ -z "${WATCHED_PARA}" ]]; then
+      fail "phase-9-pr.md (## Babysit has no **Watched form** paragraph)"
+    else
+      assert_contains "${WATCHED_PARA}" '`confirmed`' \
+        "phase-9-pr.md (**Watched form** names confirmed)"
+      assert_contains "${WATCHED_PARA}" '`duplicate`' \
+        "phase-9-pr.md (**Watched form** names duplicate)"
+      assert_not_contains "${WATCHED_PARA}" '`pending`' \
+        "phase-9-pr.md (**Watched form** never names pending)"
+      assert_not_contains "${WATCHED_PARA}" '`unknown`' \
+        "phase-9-pr.md (**Watched form** never names unknown)"
+      assert_not_contains "${WATCHED_PARA}" '`refused`' \
+        "phase-9-pr.md (**Watched form** never names refused)"
+    fi
+    # The host line for a forwarded `confirmed` arm sits on the line after the
+    # Watched form's quoted report, before the Not-watched form begins.
+    WATCHED_TAIL="$(text_before "$(extract_from "${BABYSIT_SECTION}" '**Watched form**')" '**Not-watched form**')"
+    assert_contains "${WATCHED_TAIL}" 'When `where` is `forwarded`, add one line stating the supervisor runs on the host, not inside this sandbox' \
+      "phase-9-pr.md (Watched form adds a host line when where is forwarded)"
+
+    # Not-watched form: pending, unknown and refused, the status follow-up,
+    # the verbatim reason, and the host tmux-pane arm command.
+    NOT_WATCHED_PARA="$(extract_paragraph "${BABYSIT_SECTION}" '**Not-watched form**')"
+    NOT_WATCHED_TAIL="$(extract_from "${BABYSIT_SECTION}" '**Not-watched form**')"
+    if [[ -z "${NOT_WATCHED_PARA}" ]]; then
+      fail "phase-9-pr.md (## Babysit has no **Not-watched form** paragraph)"
+    else
+      assert_contains "${NOT_WATCHED_PARA}" '`pending`' \
+        "phase-9-pr.md (**Not-watched form** names pending)"
+      assert_contains "${NOT_WATCHED_PARA}" '`unknown`' \
+        "phase-9-pr.md (**Not-watched form** names unknown)"
+      assert_contains "${NOT_WATCHED_PARA}" '`refused`' \
+        "phase-9-pr.md (**Not-watched form** names refused)"
+      assert_contains "${NOT_WATCHED_TAIL}" "cenci babysit status <pr-number>" \
+        "phase-9-pr.md (not-watched report names the status follow-up check)"
+      assert_contains "${NOT_WATCHED_TAIL}" "verbatim" \
+        "phase-9-pr.md (not-watched report relays the CLI's reason verbatim)"
+      # The report carries the outcome (plan Files to Modify), on its own line
+      # ahead of the Reason line, with the unclassifiable and unverified cases.
+      OUTCOME_LINE="$(extract_line "${NOT_WATCHED_TAIL}" '> Outcome:')"
+      if [[ -z "${OUTCOME_LINE}" ]]; then
+        fail "phase-9-pr.md (not-watched report has no '> Outcome:' line)"
+      else
+        assert_contains "${OUTCOME_LINE}" 'the `outcome` value' \
+          "phase-9-pr.md (not-watched report's Outcome line carries the outcome value)"
+        assert_contains "${OUTCOME_LINE}" '`unknown` for unclassifiable output' \
+          "phase-9-pr.md (not-watched report's Outcome line is unknown for unclassifiable output)"
+        assert_contains "${OUTCOME_LINE}" 'none for an unverified PR' \
+          "phase-9-pr.md (not-watched report's Outcome line is none for an unverified PR)"
+      fi
+      assert_before "${NOT_WATCHED_TAIL}" '> Outcome:' '> Reason:' \
+        "phase-9-pr.md (not-watched report states the outcome before the reason)"
+      assert_contains "${NOT_WATCHED_TAIL}" 'for unclassifiable output the exit code and first stderr line' \
+        "phase-9-pr.md (not-watched Reason line covers unclassifiable output)"
+      assert_contains "${NOT_WATCHED_PARA}" 'output that could not be classified' \
+        "phase-9-pr.md (**Not-watched form** names unclassifiable output as a trigger)"
+      # Bind the arm command to its "host tmux pane" context (grep -A, like
+      # autonomous-loop-protectedpaths-trailing-slash.test.sh's BULLET_BLOCK):
+      # `cenci babysit <pr-number> --agent claude` is also a prefix of the
+      # launch command, so a bare substring check would pass vacuously.
+      REARM_BLOCK="$(printf '%s\n' "${NOT_WATCHED_TAIL}" | grep -A 3 -F 'host tmux pane')"
+      if [[ -z "${REARM_BLOCK}" ]]; then
+        fail "phase-9-pr.md (not-watched report does not name a host tmux pane for the arm)"
+      else
+        assert_contains "${REARM_BLOCK}" "cenci babysit <pr-number> --agent claude" \
+          "phase-9-pr.md (not-watched report prints the host arm command near the host tmux pane mention)"
+      fi
+    fi
     assert_contains_any "${BABYSIT_SECTION}" \
       "phase-9-pr.md (## Babysit forbids re-deriving/re-wording the reason)" \
       "re-derive" "re-word" "reword" "rederive"
-    # Bind the re-arm command to its "host tmux pane" context (grep -A, like
-    # autonomous-loop-protectedpaths-trailing-slash.test.sh's BULLET_BLOCK) —
-    # a bare substring check on "cenci babysit <pr-number> --agent claude"
-    # would pass vacuously today: that exact string is already a prefix of
-    # the unrelated initial-launch command a few lines above
-    # ("cenci babysit <pr-number> --agent claude --interval <interval>").
-    REARM_BLOCK="$(printf '%s\n' "${BABYSIT_SECTION}" | grep -A 3 -F 'host tmux pane')"
-    if [[ -z "${REARM_BLOCK}" ]]; then
-      fail "phase-9-pr.md (## Babysit does not name a host tmux pane for the re-arm)"
-    else
-      assert_contains "${REARM_BLOCK}" "cenci babysit <pr-number> --agent claude" \
-        "phase-9-pr.md (## Babysit prints the host re-arm command near the host tmux pane mention)"
-    fi
     assert_contains_any "${BABYSIT_SECTION}" \
       "phase-9-pr.md (## Babysit states the phase stays green on this outcome)" \
       "stays green" "stay green" "keeps the phase green" "keeping the phase green" \
       "remains green" "phase remains green"
 
-    # 2. The old unconditional framing sentence ("Finally, report the
-    # terminal state as the PR being open and watched, not as done/merged")
-    # must be gone — the terminal report must become an outcome-classified
-    # two-form report (watched / not-watched), never a single unconditional
-    # claim. Assert the specific replacement text at the edit site, per
-    # docs/shell-scripting-gotchas.md rule 3 — never a bare keyword like
-    # "watched", which the armed-outcome form legitimately keeps.
+    # The old unconditional framing sentence ("Finally, report the terminal
+    # state as the PR being open and watched, not as done/merged") must stay
+    # gone — the terminal report is an outcome-classified two-form report,
+    # never a single unconditional claim. Assert the specific replaced text at
+    # the edit site (docs/shell-scripting-gotchas.md rule 3).
     assert_not_contains "${BABYSIT_SECTION}" \
       "Finally, report the terminal state as the PR being open and watched, not as done/merged:" \
       "phase-9-pr.md (## Babysit no longer frames the watched report as the phase's one unconditional terminal state)"
+
+    # =================================================================
+    # 2. (P14) The resume check, before the launch: everything in the section
+    # ahead of the launch command. Bound that way so the not-watched form's
+    # own "if it does not show a live `confirmed`" sentence, which follows the
+    # launch, can never satisfy a resume assertion.
+    # =================================================================
+    PRE_LAUNCH="$(text_before "${BABYSIT_SECTION}" "${LAUNCH_MARKER}")"
+    assert_contains "${PRE_LAUNCH}" "gh pr view" \
+      "phase-9-pr.md (P14: resume verifies the existing PR with gh pr view before the launch)"
+    assert_contains "${PRE_LAUNCH}" "OPEN" \
+      "phase-9-pr.md (P14: resume requires the verified PR to be OPEN before the launch)"
+    assert_contains "${PRE_LAUNCH}" "cenci babysit status <pr-number> --json" \
+      "phase-9-pr.md (P14: resume reads the supervision status as JSON before the launch)"
+    assert_before "${BABYSIT_SECTION}" "cenci babysit status <pr-number> --json" "${LAUNCH_MARKER}" \
+      "phase-9-pr.md (P14: status is read before the launch line)"
+    assert_contains "${PRE_LAUNCH}" 'live `confirmed`' \
+      "phase-9-pr.md (P14: a live confirmed supervision skips arming)"
+    assert_contains "${PRE_LAUNCH}" "supervisorLive" \
+      "phase-9-pr.md (P14: the skip condition reads supervisorLive)"
+    assert_contains_any "${PRE_LAUNCH}" \
+      "phase-9-pr.md (P14: never arms from a recorded URL alone)" \
+      "recorded URL" "recorded PR URL" "recorded artifact"
+    assert_contains_any "${PRE_LAUNCH}" \
+      "phase-9-pr.md (P14: points to the single-PR rule in ## PR, creating no second PR)" \
+      "Single-deliverable" "single-deliverable" "single-PR rule"
+
+    # Resume trigger scope (Q&A 1) and the unverified-PR path (Q&A 3), bound to
+    # the **Resume check** paragraph itself: the check runs only on the two
+    # recovery paths ("already exists" and "Created, continue"), a fresh
+    # `gh pr create` from this entry skips it, and a PR that `gh pr view`
+    # cannot confirm is never armed.
+    RESUME_PARA="$(extract_paragraph "${BABYSIT_SECTION}" '**Resume check')"
+    if [[ -z "${RESUME_PARA}" ]]; then
+      fail "phase-9-pr.md (## Babysit has no **Resume check** paragraph)"
+    else
+      assert_contains "${RESUME_PARA}" 'did not create the PR when it reached this step through' \
+        "phase-9-pr.md (Q&A 1: the resume check applies only when this entry did not create the PR)"
+      assert_contains "${RESUME_PARA}" '"already exists" recovery' \
+        "phase-9-pr.md (Q&A 1: the \"already exists\" recovery triggers the resume check)"
+      assert_contains "${RESUME_PARA}" '"Created, continue" recovery' \
+        "phase-9-pr.md (Q&A 1: the \"Created, continue\" recovery triggers the resume check)"
+      assert_contains "${RESUME_PARA}" 'A fresh `gh pr create` from this entry cannot have a supervisor yet, so it skips this check and goes to step 1' \
+        "phase-9-pr.md (Q&A 1: a freshly created PR skips the resume check)"
+      assert_contains "${RESUME_PARA}" 'a live `confirmed` supervision already watches this PR: skip steps 1 to 3 and report the watched form below' \
+        "phase-9-pr.md (a live confirmed supervision skips the launch and its classification, steps 1 to 3)"
+      assert_contains "${RESUME_PARA}" 'A PR that cannot be verified is never armed' \
+        "phase-9-pr.md (Q&A 3: an unverified PR is never armed)"
+      assert_contains "${RESUME_PARA}" 'report the not-watched form below with the reason "PR could not be verified"' \
+        "phase-9-pr.md (Q&A 3: an unverified PR is reported in the not-watched form with its reason)"
+    fi
+    assert_contains "${BABYSIT_SECTION}" 'for an unverified PR "PR could not be verified"' \
+      "phase-9-pr.md (Q&A 3: the not-watched form's Reason line carries the unverified-PR reason)"
+    # The not-watched form never claims a watch and keeps the phase green,
+    # which is what makes the unverified-PR report a green-phase outcome.
+    assert_contains "${NOT_WATCHED_PARA}" 'a PR that could not be verified' \
+      "phase-9-pr.md (Q&A 3: **Not-watched form** names the unverified PR as a trigger)"
+    assert_contains "${NOT_WATCHED_PARA}" 'the phase still stays green' \
+      "phase-9-pr.md (Q&A 3: **Not-watched form** keeps the phase green)"
+  fi
+
+  # `## Labels` keeps its position (#924, asserted by implement-babysit-launch)
+  # but may no longer call a not-armed PR stateless: a `pending` arm can
+  # already have an `arming` state file that the close guard counts.
+  LABELS_SECTION="$(extract_section "${CONTENT}" '## Labels')"
+  if [[ -z "${LABELS_SECTION}" ]]; then
+    fail "phase-9-pr.md: ## Labels section not found"
+  else
+    assert_not_contains "${LABELS_SECTION}" "a not-armed or arm-status-unknown PR simply has no supervisor state file yet" \
+      "phase-9-pr.md (## Labels no longer states the outcome in text-prefix terms)"
+    assert_contains "${LABELS_SECTION}" 'a `pending` arm may already have written an `arming` state file that the close guard counts' \
+      "phase-9-pr.md (Q&A 8: ## Labels states a pending arm can already have an arming state file the close guard counts)"
+    assert_contains "${LABELS_SECTION}" 'a `refused` or `unknown` arm may have written none' \
+      "phase-9-pr.md (Q&A 8: ## Labels states a refused or unknown arm may have written no state file)"
   fi
 fi
 
 # =====================================================================
-# 3. implement/SKILL.md and implement/codex.md — the same not-armed
-# distinction must be restated at both sites (flow/AGENTS.md #979's
-# multi-site restatement rule). Whole-file scope, matching
-# implement-babysit-launch.test.sh's own precedent for this same file pair;
-# safe from a vacuous pass since neither file mentions any of these phrases
-# today (verified while writing this test).
+# 3. (P35) implement/SKILL.md — the single-deliverable paragraph reports
+# "PR open and being watched" by `outcome` (confirmed or duplicate) and no
+# longer enumerates the old host-armed/forwarded-armed/already-running forms
+# (the multi-site restatement rule, flow/AGENTS.md #979). Bound to the
+# **Single-deliverable invariant** line, not the whole file.
 # =====================================================================
 FILE="${FLOW_DIR}/skills/implement/SKILL.md"
 if require_file CONTENT "${FILE}"; then
-  assert_contains_any "${CONTENT}" \
-    "implement/SKILL.md (:333 restatement carries the not-armed distinction)" \
-    "not armed" "arm status unknown" "not being watched" "PR open, not being watched"
-fi
-
-FILE="${FLOW_DIR}/skills/implement/codex.md"
-if require_file CONTENT "${FILE}"; then
-  assert_contains_any "${CONTENT}" \
-    "implement/codex.md (babysit hand-off carries the not-armed distinction)" \
-    "not armed" "arm status unknown" "not being watched" "PR open, not being watched"
+  SINGLE_LINE="$(extract_line "${CONTENT}" '**Single-deliverable invariant**')"
+  if [[ -z "${SINGLE_LINE}" ]]; then
+    fail "implement/SKILL.md: **Single-deliverable invariant** paragraph not found"
+  else
+    assert_contains "${SINGLE_LINE}" '`outcome`' \
+      "implement/SKILL.md (P35: single-deliverable paragraph classifies by outcome)"
+    assert_contains "${SINGLE_LINE}" '`confirmed`' \
+      "implement/SKILL.md (P35: single-deliverable paragraph names confirmed)"
+    assert_contains "${SINGLE_LINE}" '`duplicate`' \
+      "implement/SKILL.md (P35: single-deliverable paragraph names duplicate)"
+    assert_contains "${SINGLE_LINE}" 'only reports "PR open and being watched" when the `outcome` is `confirmed` or `duplicate`' \
+      "implement/SKILL.md (P35: only confirmed or duplicate report the PR as watched)"
+    assert_contains "${SINGLE_LINE}" '`pending`, `unknown` and `refused` (and output that cannot be classified) report "PR open, not being watched"' \
+      "implement/SKILL.md (P35: pending, unknown and refused never report the PR as watched)"
+    assert_not_contains "${SINGLE_LINE}" "host-armed, forwarded-armed, or already-running" \
+      "implement/SKILL.md (P35: single-deliverable paragraph drops the old armed-form enumeration)"
+    assert_contains "${SINGLE_LINE}" "not being watched" \
+      "implement/SKILL.md (P35: single-deliverable paragraph keeps the not-watched report)"
+  fi
 fi
 
 # =====================================================================
-# 4. babysit/SKILL.md — "the supervisor always runs on the host", the host
-# state-dir path (with its fallback), and the <pr>.json/.log verification
-# file pattern. `allowed-tools` must stay byte-identical (captured from the
-# current committed file, not hardcoded, per this suite's own instructions —
-# allowed-tools-sweep.test.sh independently pins the grant set, this is a
-# second, narrower guard scoped to this ticket's own no-new-grant constraint).
+# 4. (P35) babysit/SKILL.md `## Where the supervisor runs` — the five --json
+# outcomes, `pending` followed up with `cenci babysit status <pr>`, no
+# "safely no-ops" advice; plus "the supervisor always runs on the host", the
+# host state-dir path (with its fallback), and the <pr>.json/.log
+# verification file pattern. `allowed-tools` must stay byte-identical
+# (captured from the current committed file, not hardcoded, per this suite's
+# own instructions — allowed-tools-sweep.test.sh independently pins the grant
+# set, this is a second, narrower guard scoped to the no-new-grant constraint).
+# The section is hard-wrapped, so its outcome prose is matched
+# whitespace-normalized.
 # =====================================================================
 FILE="${FLOW_DIR}/skills/babysit/SKILL.md"
 if require_file CONTENT "${FILE}"; then
@@ -210,9 +516,42 @@ if require_file CONTENT "${FILE}"; then
     fail "babysit/SKILL.md: allowed-tools frontmatter must stay unchanged for this ticket — got [${CURRENT_ALLOWED_TOOLS_LINE}], expected [${EXPECTED_ALLOWED_TOOLS_LINE}]"
   fi
 
-  assert_contains_any "${CONTENT}" \
-    "babysit/SKILL.md (states the supervisor always runs on the host)" \
-    "always runs on the host" "runs on the host" "supervisor always runs on the host"
+  WHERE_SECTION="$(extract_section "${CONTENT}" '## Where the supervisor runs')"
+  if [[ -z "${WHERE_SECTION}" ]]; then
+    fail "babysit/SKILL.md: ## Where the supervisor runs section not found"
+  else
+    WHERE_FLAT="$(normalize_ws "${WHERE_SECTION}")"
+    assert_contains_any "${WHERE_FLAT}" \
+      "babysit/SKILL.md (states the supervisor always runs on the host)" \
+      "always runs on the host" "runs on the host" "supervisor always runs on the host"
+    assert_contains "${WHERE_FLAT}" "--json" \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs names the --json result)"
+    assert_contains "${WHERE_FLAT}" '`outcome`' \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs classifies by outcome)"
+    assert_contains "${WHERE_FLAT}" '`confirmed`' \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs names confirmed)"
+    assert_contains "${WHERE_FLAT}" '`duplicate`' \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs names duplicate)"
+    assert_contains "${WHERE_FLAT}" '`pending`' \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs names pending)"
+    assert_contains "${WHERE_FLAT}" '`unknown`' \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs names unknown)"
+    assert_contains "${WHERE_FLAT}" '`refused`' \
+      "babysit/SKILL.md (P35: ## Where the supervisor runs names refused)"
+    assert_contains "${WHERE_FLAT}" 'Only `confirmed` and `duplicate` mean the PR is watched' \
+      "babysit/SKILL.md (P35: only confirmed and duplicate mean watched)"
+    assert_contains "${WHERE_FLAT}" 'mean the PR is not being watched' \
+      "babysit/SKILL.md (P35: pending, unknown and refused mean the PR is not being watched)"
+    # `pending` is followed up with the status read: the follow-up must sit
+    # within a sentence's reach of the `pending` mention, so the separate
+    # "Verify with `status`" paragraph further down cannot satisfy it.
+    PENDING_FOLLOWUP_RE='`pending`.{0,250}cenci babysit status <pr>'
+    [[ "${WHERE_FLAT}" =~ ${PENDING_FOLLOWUP_RE} ]] \
+      || fail "babysit/SKILL.md (P35: pending is followed up with cenci babysit status <pr>): no match for [${PENDING_FOLLOWUP_RE}]"
+    assert_not_contains "${WHERE_FLAT}" "safely no-ops" \
+      "babysit/SKILL.md (P35: no longer advises that a re-arm safely no-ops)"
+  fi
+
   assert_contains_any "${CONTENT}" \
     "babysit/SKILL.md (host state-dir path)" \
     "\$XDG_STATE_HOME/cenci/babysit" "XDG_STATE_HOME/cenci/babysit"
@@ -230,6 +569,7 @@ fi
 # heading: the bare substring "forward" already appears elsewhere in this
 # same section today (an unrelated "delegation's forwarded provenance"
 # sentence), so the assertion below must not use a bare "forward" keyword.
+# The CLI's human text is unchanged by #1787, so this doc is not edited.
 # =====================================================================
 FILE="${REPO_ROOT}/docs/autonomous-loop.md"
 if require_file CONTENT "${FILE}"; then
@@ -247,19 +587,199 @@ if require_file CONTENT "${FILE}"; then
 fi
 
 # =====================================================================
-# 6. Anti-drift cross-check — every outcome literal the docs above are
-# expected to quote verbatim must actually exist in
-# watch/internal/babysit/arm.go, the client's own source of truth. An
-# unreadable arm.go fails closed (require_file already does this).
+# 6. Anti-drift cross-check — the structured `outcome` literals the clients
+# classify by must exist in the CLI's own source of truth, so the prose in
+# section 1-4 and 7 cannot drift from the shipped contract (#1785/#1786). An
+# unreadable source fails closed (require_file already does this).
 # =====================================================================
+FILE="${REPO_ROOT}/watch/internal/ipc/event.go"
+if require_file EVENT_CONTENT "${FILE}"; then
+  assert_line_matches "${EVENT_CONTENT}" '^[[:space:]]*ArmOutcomeConfirmed[[:space:]]*=[[:space:]]*"confirmed"' \
+    "watch/internal/ipc/event.go (ArmOutcomeConfirmed is \"confirmed\")"
+  assert_line_matches "${EVENT_CONTENT}" '^[[:space:]]*ArmOutcomeDuplicate[[:space:]]*=[[:space:]]*"duplicate"' \
+    "watch/internal/ipc/event.go (ArmOutcomeDuplicate is \"duplicate\")"
+  assert_line_matches "${EVENT_CONTENT}" '^[[:space:]]*ArmOutcomePending[[:space:]]*=[[:space:]]*"pending"' \
+    "watch/internal/ipc/event.go (ArmOutcomePending is \"pending\")"
+  assert_line_matches "${EVENT_CONTENT}" '^[[:space:]]*ArmOutcomeRefused[[:space:]]*=[[:space:]]*"refused"' \
+    "watch/internal/ipc/event.go (ArmOutcomeRefused is \"refused\")"
+fi
+
+FILE="${REPO_ROOT}/watch/internal/babysit/babysit.go"
+if require_file BABYSIT_GO_CONTENT "${FILE}"; then
+  assert_contains "${BABYSIT_GO_CONTENT}" 'json:"outcome"' \
+    "watch/internal/babysit/babysit.go (the arm result carries a json outcome key)"
+  assert_line_matches "${BABYSIT_GO_CONTENT}" '^[[:space:]]*OutcomeUnknown[[:space:]]*=[[:space:]]*"unknown"' \
+    "watch/internal/babysit/babysit.go (OutcomeUnknown is \"unknown\")"
+fi
+
+FILE="${REPO_ROOT}/watch/babysit_cmd.go"
+if require_file BABYSIT_CMD_CONTENT "${FILE}"; then
+  assert_contains "${BABYSIT_CMD_CONTENT}" "cenci babysit status <pr> [--state-dir <dir>] [--json]" \
+    "watch/babysit_cmd.go (status usage line offers --json)"
+fi
+
+# `not armed` is still the human literal docs/autonomous-loop.md quotes (the
+# CLI's human text is unchanged), so it must stay in arm.go.
 FILE="${REPO_ROOT}/watch/internal/babysit/arm.go"
 if require_file ARM_CONTENT "${FILE}"; then
   assert_contains "${ARM_CONTENT}" "not armed" \
-    "watch/internal/babysit/arm.go (source of truth for the 'not armed' outcome string)"
-  assert_contains "${ARM_CONTENT}" "arm status unknown" \
-    "watch/internal/babysit/arm.go (source of truth for the 'arm status unknown' outcome string)"
-  assert_contains "${ARM_CONTENT}" "the supervisor now runs on the host" \
-    "watch/internal/babysit/arm.go (source of truth for the armed-outcome message)"
+    "watch/internal/babysit/arm.go (source of truth for the 'not armed' text docs/autonomous-loop.md quotes)"
+fi
+
+# =====================================================================
+# 7. (P15) codex.md carries the same outcome-based classification and resume
+# check as Phase 9, and neither file keeps the text-prefix classification or
+# the "re-arm is safe" advice. codex.md is hard-wrapped, so every prose
+# assertion runs on the whitespace-normalized text (the launch command alone
+# is also pinned on one raw line, because the reap and launch tests find it
+# with a first-line search).
+# =====================================================================
+FILE="${FLOW_DIR}/skills/implement/codex.md"
+CODEX_RAW=""
+if require_file CODEX_RAW "${FILE}"; then
+  CODEX_FLAT="$(normalize_ws "${CODEX_RAW}")"
+  CODEX_LAUNCH='cenci babysit <pr> --agent codex --interval <interval> --json'
+
+  CODEX_LAUNCH_LINE="$(extract_line "${CODEX_RAW}" 'cenci babysit <pr> --agent codex')"
+  if [[ -z "${CODEX_LAUNCH_LINE}" ]]; then
+    fail "codex.md (P15: no raw line carries the codex launch command)"
+  else
+    assert_contains "${CODEX_LAUNCH_LINE}" "${CODEX_LAUNCH}" \
+      "codex.md (P15: the codex launch stays on one line and carries --json after --interval)"
+  fi
+
+  # The hand-off paragraph: classification by outcome. Bound to the text from
+  # the supervisor hand-off sentence on, so the many other `--json` and
+  # `pending` mentions earlier in codex.md cannot satisfy it.
+  CODEX_HANDOFF="$(text_after "${CODEX_FLAT}" "hand the open PR to the persistent supervisor")"
+  if [[ -z "${CODEX_HANDOFF}" ]]; then
+    fail "codex.md (P15: babysit hand-off sentence 'hand the open PR to the persistent supervisor' not found)"
+  else
+    assert_contains "${CODEX_HANDOFF}" "--json" \
+      "codex.md (P15: hand-off launches with --json)"
+    assert_contains "${CODEX_HANDOFF}" '`outcome`' \
+      "codex.md (P15: hand-off classifies by the outcome key)"
+    assert_contains "${CODEX_HANDOFF}" '`confirmed`' \
+      "codex.md (P15: hand-off names confirmed)"
+    assert_contains "${CODEX_HANDOFF}" '`duplicate`' \
+      "codex.md (P15: hand-off names duplicate)"
+    assert_contains "${CODEX_HANDOFF}" '`pending`' \
+      "codex.md (P15: hand-off names pending)"
+    assert_contains "${CODEX_HANDOFF}" '`unknown`' \
+      "codex.md (P15: hand-off names unknown)"
+    assert_contains "${CODEX_HANDOFF}" '`refused`' \
+      "codex.md (P15: hand-off names refused)"
+    assert_contains "${CODEX_HANDOFF}" "cenci babysit status <pr>" \
+      "codex.md (P15: hand-off names the status follow-up check)"
+    assert_contains "${CODEX_HANDOFF}" "not being watched" \
+      "codex.md (P15: hand-off keeps the not-watched report)"
+    assert_contains "${CODEX_HANDOFF}" 'report "PR open, not being watched," the `outcome`, the CLI'"'"'s `reason` verbatim' \
+      "codex.md (P15: the not-watched report carries the outcome and the verbatim reason)"
+    assert_contains "${CODEX_HANDOFF}" 'when `where` is `forwarded` it was forwarded from inside `cenci sandbox` and runs on the host, never inside the sandbox' \
+      "codex.md (P15: a forwarded confirmed arm runs on the host, not inside the sandbox)"
+    assert_contains "${CODEX_HANDOFF}" 'report which of the two happened' \
+      "codex.md (P15: the hand-off reports whether the supervisor runs on the host or locally)"
+    assert_contains "${CODEX_HANDOFF}" 'classify by its `outcome` key alone, never by the exit code or the human text' \
+      "codex.md (hand-off classifies by outcome alone, never by the exit code or the human text)"
+    assert_contains "${CODEX_HANDOFF}" 'Only `confirmed` and `duplicate` report the PR as being watched' \
+      "codex.md (hand-off: only confirmed and duplicate report the PR as watched)"
+    assert_contains "${CODEX_HANDOFF}" '`refused` (the arm was rejected, or the supervisor died before it confirmed) never fail the run' \
+      "codex.md (hand-off: pending, unknown and refused never fail the run)"
+    assert_contains "${CODEX_HANDOFF}" 'but never report the PR as being watched either' \
+      "codex.md (hand-off: pending, unknown and refused never report the PR as watched)"
+  fi
+
+  # The resume check: from the "already exists" `gh pr view` recovery on, the
+  # status read must come before the launch, with the live-confirmed skip and
+  # the never-from-a-recorded-URL rule stated before the launch too.
+  CODEX_RESUME_ANCHOR="If \`gh pr create\` fails because a pull request for the branch already exists"
+  CODEX_FROM_RESUME="$(text_after "${CODEX_FLAT}" "${CODEX_RESUME_ANCHOR}")"
+  if [[ -z "${CODEX_FROM_RESUME}" ]]; then
+    fail "codex.md (P15: the 'already exists' gh pr view recovery sentence not found)"
+  else
+    CODEX_PRE_LAUNCH="$(text_before "${CODEX_FROM_RESUME}" "${CODEX_LAUNCH}")"
+    assert_contains "${CODEX_FROM_RESUME}" "cenci babysit status <pr> --json" \
+      "codex.md (P15: resume reads the supervision status as JSON)"
+    assert_before "${CODEX_FROM_RESUME}" "cenci babysit status <pr> --json" "${CODEX_LAUNCH}" \
+      "codex.md (P15: status is read before the launch)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'live `confirmed`' \
+      "codex.md (P15: a live confirmed supervision skips arming)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'When it exits 0, its output decodes as one JSON object, `supervision.state` is `confirmed` and `supervisorLive` is `true`, a live `confirmed` supervision already watches the PR: skip the launch below' \
+      "codex.md (Q&A 2: the skip needs exit 0, a decoded object, state confirmed and supervisorLive true)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'skip the launch below, and only the launch. The archive step and the accepted-size / pending-rows hold below still run on this path, and a hold that is not verified overrides the watched report' \
+      "codex.md (the resume skip covers only the launch: the archive step and the accepted-size / pending-rows hold still run, and an unverified hold overrides the watched report)"
+    assert_not_contains "${CODEX_PRE_LAUNCH}" 'skip the launch below and report the PR as watched' \
+      "codex.md (the resume skip no longer reports the PR as watched ahead of the hold)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'Any other result goes on to the launch' \
+      "codex.md (Q&A 2: any other status result goes on to the launch)"
+    assert_contains_any "${CODEX_PRE_LAUNCH}" \
+      "codex.md (P15: never arms from a recorded URL alone)" \
+      "recorded URL" "recorded PR URL" "recorded artifact"
+
+    # Resume scope (Q&A 1) and the unverified-PR path (Q&A 3), as codex.md
+    # states them: the check is for a recovered PR only (one this entry did
+    # not create), a fresh `gh pr create` is armed as its own, and a PR that
+    # `gh pr view` could not verify stops the run and is never armed (codex.md
+    # stops rather than printing a not-watched report, and it has no
+    # "Created, continue" recovery).
+    assert_contains "${CODEX_PRE_LAUNCH}" 'A recovered PR was not created by this entry' \
+      "codex.md (Q&A 1: a recovered PR is one this entry did not create)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'arms only the PR this entry itself verified, with its own `gh pr create` or with this `gh pr view`' \
+      "codex.md (Q&A 1: a fresh gh pr create is armed as this entry's own PR, a recovered one only after gh pr view)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'Before arming a recovered PR, read the supervision as its own call' \
+      "codex.md (Q&A 1: the status read applies before arming a recovered PR only)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'treat it as a successful create only when it succeeds with a non-empty url and number and state `OPEN`; otherwise stop and report the original `gh pr create` error' \
+      "codex.md (Q&A 3: an existing PR gh pr view cannot confirm stops the run)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'A PR that this `gh pr view` could not verify takes the stop above and is never armed' \
+      "codex.md (Q&A 3: an unverified PR is never armed)"
+    assert_contains "${CODEX_PRE_LAUNCH}" 'no second PR is created' \
+      "codex.md (Q&A 1: the resume path creates no second PR)"
+  fi
+
+  # Q&A 4: output that does not decode, or carries no/unknown outcome, is
+  # `unknown` and reported the not-watched way. Bound to the sentence group
+  # that starts at "Output that does not decode", inside the hand-off region.
+  CODEX_UNCLASSIFIED="$(text_after "${CODEX_HANDOFF}" 'Output that does not decode')"
+  if [[ -z "${CODEX_UNCLASSIFIED}" ]]; then
+    fail "codex.md (Q&A 4: hand-off has no 'Output that does not decode' unclassifiable-output rule)"
+  else
+    assert_contains "${CODEX_UNCLASSIFIED}" 'does not decode as one object with a known `outcome`' \
+      "codex.md (Q&A 4: undecodable, outcome-less or unknown-outcome output is the unclassifiable case)"
+    assert_contains "${CODEX_UNCLASSIFIED}" 'an older `cenci` that rejects `--json`' \
+      "codex.md (Q&A 4: an older binary rejecting --json is the named example)"
+    assert_contains "${CODEX_UNCLASSIFIED}" 'is classified `unknown`' \
+      "codex.md (Q&A 4: unclassifiable output is classified unknown)"
+    assert_contains "${CODEX_UNCLASSIFIED}" 'reported the same not-watched way, without failing the run' \
+      "codex.md (Q&A 4: unclassifiable output uses the not-watched report and keeps the run green)"
+    assert_contains "${CODEX_UNCLASSIFIED}" 'its reason is the exit code and first stderr line' \
+      "codex.md (unclassifiable output's reason is the exit code and first stderr line)"
+    assert_contains "${CODEX_UNCLASSIFIED}" 'The not-watched report is session output only: no PR or issue comment is posted for any outcome' \
+      "codex.md (the not-watched report is session output only, never a PR or issue comment)"
+  fi
+
+  assert_not_contains "${CODEX_FLAT}" "arm status unknown: " \
+    "codex.md (P15: no text-prefix classification by 'arm status unknown: ')"
+  assert_not_contains "${CODEX_FLAT}" "not armed: " \
+    "codex.md (P15: no text-prefix classification by 'not armed: ')"
+  assert_not_contains "${CODEX_FLAT}" "supervisor already running for PR #" \
+    "codex.md (P15: no text-based already-running success rule)"
+  assert_not_contains "${CODEX_FLAT}" "safely no-ops" \
+    "codex.md (P15: no 'safely no-ops' re-arm advice)"
+  assert_not_contains "${CODEX_FLAT}" "re-arm it by hand" \
+    "codex.md (P15: no 're-arm it by hand' advice)"
+fi
+
+if [[ -n "${P9_CONTENT}" ]]; then
+  assert_not_contains "${P9_CONTENT}" "arm status unknown: " \
+    "phase-9-pr.md (P15: no text-prefix classification by 'arm status unknown: ')"
+  assert_not_contains "${P9_CONTENT}" "not armed: " \
+    "phase-9-pr.md (P15: no text-prefix classification by 'not armed: ')"
+  assert_not_contains "${P9_CONTENT}" "supervisor already running for PR #" \
+    "phase-9-pr.md (P15: no text-based already-running success rule)"
+  assert_not_contains "${P9_CONTENT}" "safely no-ops" \
+    "phase-9-pr.md (P15: no 'safely no-ops' re-arm advice)"
+  assert_not_contains "${P9_CONTENT}" "re-arm it by hand" \
+    "phase-9-pr.md (P15: no 're-arm it by hand' advice)"
 fi
 
 echo "babysit-host-supervisor-contract.test.sh: failures=${failures}"
