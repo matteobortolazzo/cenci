@@ -254,6 +254,32 @@ func TestObservePeerNeedsOwnEvidenceAcrossSubscriptions(t *testing.T) {
 	}
 }
 
+// Core's stream can send an empty helper set as "records":{} while
+// terminal.list omits the field for the same row. Both mean no helpers, so a
+// returning peer must still be confirmed instead of staying "connecting".
+func TestObserveReturningPeerEmptyRecordsMatchOmittedRecords(t *testing.T) {
+	ln, opts := observerFixture(t)
+	out := observe(t.Context(), opts)
+	withEmpty := strings.Replace(sample, `"pid":99,`, `"pid":99,"records":{},`, 1)
+	if withEmpty == sample {
+		t.Fatal("fixture did not add empty records")
+	}
+	offline := strings.Replace(onePeer, "connected", "unreachable", 1)
+	_ = answer(t, ln, offline, withEmpty).Close()
+	next(t, out)
+	if !next(t, out).Stale {
+		t.Fatal("stream disconnect did not mark cached view stale")
+	}
+	answer(t, ln, onePeer, withEmpty)
+	if got := next(t, out); got.Machines["box"].State != "connecting" {
+		t.Fatalf("returning peer was not held for confirmation: %+v", got.Machines["box"])
+	}
+	answerList(t, answer(t, ln, onePeer, ""), onePeer, sample)
+	if got := next(t, out); got.Stale || got.Machines["box"].State != "connected" {
+		t.Fatalf("empty records kept the peer connecting: %+v", got.Machines["box"])
+	}
+}
+
 func TestObserveMissedForAnotherPeerCannotReviveOldMirror(t *testing.T) {
 	ln, opts := observerFixture(t)
 	opts.machines = 50 * time.Millisecond
