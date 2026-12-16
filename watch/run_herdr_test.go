@@ -29,6 +29,7 @@ func TestRunHerdrLaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir)
+	writeFakeGit(t, binDir, gitNotARepo)
 	t.Setenv("TMUX", "stale")
 	t.Setenv("TMUX_PANE", "%7")
 	t.Setenv("CENCI_TMUX_SOCKET", "/old/server")
@@ -175,7 +176,7 @@ func TestRunHerdrRemoteControlLaunch(t *testing.T) {
 	if res.stderr != remoteControlNote+"\n" {
 		t.Errorf("stderr = %q, want the requested note", res.stderr)
 	}
-	launched := requireOneHerdrRunCall(t, w, repo, "42-refine", "")
+	launched := requireOneHerdrRunCall(t, w, repo, w.terminalName(42), "")
 	tmuxArgv := remoteControlTmuxArgv(t, repo, cfg)
 	if launched[0] != w.cenciBin || !slices.Equal(launched[1:], tmuxArgv[1:]) {
 		t.Errorf("launched argv = %q, want %q with the executable %q", launched, tmuxArgv, w.cenciBin)
@@ -210,41 +211,27 @@ func TestRunHerdrRemoteControlUnreadableTicketStateAfterExitIsUnknown(t *testing
 	scenarioUnreadableTicketStateAfterExitIsUnknown(t, "herdr")
 }
 
-// #1669: Herdr Core keeps a terminal name unique among live terminals and the
-// refine terminal is named <issue>-refine without the repository, so the same issue
-// number in a second repository is refused while the first run is live. The
-// refusal is one stderr line that names the terminal and the fix, exits 1 and
-// prints no JSON, in both forms; it releases the reservation, so the same call
-// launches once the first terminal is gone. The tmux backend launches both (see
-// TestRunRemoteControlSameNumberInTwoRepositories).
-func TestRunHerdrRemoteControlSameNumberInTwoRepositoriesIsRefused(t *testing.T) {
-	const wantRefusal = `cenci run: the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux` + "\n"
-	w := newRefineWorld(t, "herdr")
-	widgets := w.repo("widgets", "acme/widgets")
-	gadgets := w.repo("gadgets", "acme/gadgets")
-	a := w.launchRefine(widgets, "42")
-
-	for _, extra := range [][]string{{"--json"}, nil} {
-		refused := w.refine(gadgets, "42", extra...)
-
-		if refused.code != 1 || refused.stdout != "" || refused.stderr != wantRefusal {
-			t.Errorf("refine with %q = exit %d, stdout %q, stderr %q; want exit 1, no stdout and exactly %q",
-				extra, refused.code, refused.stdout, refused.stderr, wantRefusal)
+// #1669, #1800: Herdr Core keeps a terminal name unique among live terminals (the
+// fake Core refuses a second --name), so a launch is named after its repository too.
+// The same issue number in a second repository launches while the first run is live,
+// in a terminal of its own, each with its own record; Remote Control or not.
+func TestRunHerdrSameNumberInTwoRepositoriesLaunchesBoth(t *testing.T) {
+	t.Run("remote control", func(t *testing.T) { scenarioSameNumberInTwoRepositories(t, "herdr") })
+	t.Run("ordinary", func(t *testing.T) {
+		w := newRefineWorld(t, "herdr")
+		for _, repo := range []string{w.repo("widgets", "acme/widgets"), w.repo("gadgets", "acme/gadgets")} {
+			if res := w.byConfig(repo, "42"); res.code != 0 || !strings.HasPrefix(res.stdout, "t") {
+				t.Fatalf("refine in %s = exit %d, stdout %q, stderr %q; want exit 0 and a launched terminal", repo, res.code, res.stdout, res.stderr)
+			}
 		}
-		if n := len(w.records()); n != 1 {
-			t.Errorf("records after the refusal (%q) = %d, want 1: only the first repository's run, the reservation released", extra, n)
+		names := map[string]bool{}
+		for _, call := range herdrRunCalls(w) {
+			names[call[slices.Index(call, "--name")+1]] = true
 		}
-	}
-
-	w.finish(a)
-	rerun := w.refine(gadgets, "42")
-
-	if rerun.code != 0 || rerun.stdout != "t2\n" {
-		t.Errorf("rerun after the first terminal is gone = exit %d, stdout %q, stderr %q; want exit 0 and the second terminal t2", rerun.code, rerun.stdout, rerun.stderr)
-	}
-	if n := len(w.records()); n != 2 {
-		t.Errorf("records after the rerun = %d, want 2", n)
-	}
+		if len(names) != 2 || len(w.records()) != 2 {
+			t.Errorf("terminal names %v, records %d; want two distinct repo-scoped names and two records", names, len(w.records()))
+		}
+	})
 }
 func TestRunHerdrRemoteControlDifferentIssueLaunches(t *testing.T) {
 	scenarioDifferentIssueLaunches(t, "herdr")
@@ -298,7 +285,7 @@ func TestRunHerdrRemoteControlUnreadableReceiptKeepsTheRecord(t *testing.T) {
 	res, run := w.refineJSON(repo, "42")
 
 	requireRefine(t, res, run, "unknown", 1)
-	if res.Terminal.Name != "42-refine" || res.Recovery == nil {
+	if res.Terminal.Name != w.terminalName(42) || res.Recovery == nil {
 		t.Errorf("unknown result = %+v, want the named terminal and a recovery line", res)
 	}
 	if n := w.launches(); n != 1 {
@@ -314,7 +301,7 @@ func TestRunHerdrRemoteControlDryRunReservesNothing(t *testing.T) {
 
 	res := execCenci(t, w.env, "run", "refine", "42", "--remote-control", "--backend", "herdr", "--dry-run", "--dir", repo)
 
-	if res.code != 0 || !strings.Contains(res.stdout, "--label cenci=42-refine --label "+widgetsLabel+" --label cenci.agent=claude --") ||
+	if res.code != 0 || !strings.Contains(res.stdout, "--label cenci="+w.terminalName(42)+" --label "+widgetsLabel+" --label cenci.agent=claude --") ||
 		strings.Contains(res.stdout, "--name") || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") {
 		t.Errorf("dry run = exit %d, stdout %q, stderr %q", res.code, res.stdout, res.stderr)
 	}
@@ -326,9 +313,118 @@ func TestRunHerdrRemoteControlDryRunReservesNothing(t *testing.T) {
 	}
 }
 
-// #1645 AC1 and the auto-selection edge: inside a Herdr terminal with no
-// --backend, the opt-in picks Herdr, prints the same remote-control: line and
-// ends the command with the same agent argv as --backend tmux.
+// requireTmuxUntouched asserts the world's fake tmux was never invoked.
+func requireTmuxUntouched(t *testing.T, w *refineWorld) {
+	t.Helper()
+	if data, err := os.ReadFile(w.tmuxLog); err == nil && len(data) != 0 {
+		t.Errorf("tmux was invoked: %q", data)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+}
+
+// #1800: `cenci run refine <n>` with no --backend, --session or Remote Control
+// launches on Herdr Core and never touches tmux, whatever terminal it runs in. The
+// launch is tracked: a repeat finds the run and launches nothing.
+func TestRunWithoutBackendLaunchesOnHerdrCoreNeverTmux(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+	args := []string{"run", "refine", "42", "--dir", repo}
+
+	first := execCenci(t, w.env, args...)
+
+	if first.code != 0 || first.stdout != "t1\n" || first.stderr != "" {
+		t.Fatalf("first run = exit %d, stdout %q, stderr %q; want exit 0 and only the terminal address", first.code, first.stdout, first.stderr)
+	}
+	if runs := herdrRunCalls(w); len(runs) != 1 {
+		t.Fatalf("herdr-core run calls = %q, want exactly one", runs)
+	}
+	name := w.terminalName(42)
+
+	second := execCenci(t, w.env, args...)
+
+	if second.code != 0 || second.stderr != "" || !strings.HasPrefix(second.stdout, "active: "+name+"\n") || !strings.Contains(second.stdout, "herdr-core attach t1") {
+		t.Errorf("repeat = exit %d, stdout %q, stderr %q; want exit 0 and `active: %s` with the attach line", second.code, second.stdout, second.stderr, name)
+	}
+	if runs := herdrRunCalls(w); len(runs) != 1 {
+		t.Errorf("herdr-core run calls after the repeat = %d, want still 1", len(runs))
+	}
+	requireTmuxUntouched(t, w)
+}
+
+// #1800: a dry run with no --backend names Herdr Core and the repo-scoped terminal,
+// without --name or a launch ID, and reserves and spawns nothing.
+func TestRunWithoutBackendDryRunNamesTheRepoScopedTerminalReadOnly(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+
+	res := execCenci(t, w.env, "run", "refine", "42", "--dry-run", "--dir", repo)
+
+	const name = "42-refine-d782c874"
+	if res.code != 0 || res.stderr != "" || !strings.HasPrefix(res.stdout, "backend: herdr\nterminal: "+name+"\n") ||
+		!strings.Contains(res.stdout, "--label cenci="+name+" ") {
+		t.Errorf("dry run = exit %d, stdout %q, stderr %q; want the herdr backend and the terminal %s", res.code, res.stdout, res.stderr, name)
+	}
+	if strings.Contains(res.stdout, "--name") || strings.Contains(res.stdout, "CENCI_RUN_LAUNCH_ID") {
+		t.Errorf("dry-run stdout = %q, want nothing reserved or named", res.stdout)
+	}
+	if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the dry run touched the state directory: %v", err)
+	}
+	if calls := w.backendCalls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %q, want none", calls)
+	}
+	requireTmuxUntouched(t, w)
+}
+
+// #1800: an ordinary launch that finds its run unprovable exits 1 with one fixed,
+// path-free reason and the recovery line on stderr, and launches nothing again.
+func TestRunOrdinaryUnknownLaunchExitsOne(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+	if first := w.byConfig(repo, "42"); first.code != 0 {
+		t.Fatalf("first run = exit %d, stderr %q", first.code, first.stderr)
+	}
+	w.backendDown()
+
+	res := w.byConfig(repo, "42")
+
+	if res.code != 1 || res.stdout != "" || !strings.HasPrefix(res.stderr, "cenci run: unknown: ") ||
+		!strings.Contains(res.stderr, "\nrecovery: close the terminal named \""+w.terminalName(42)+"\"") {
+		t.Errorf("repeat = exit %d, stdout %q, stderr %q; want exit 1, no stdout, the unknown reason and the recovery line", res.code, res.stdout, res.stderr)
+	}
+	if strings.Contains(res.stderr, repo) || strings.Contains(res.stderr, w.stateHome) {
+		t.Errorf("stderr %q names a path, want a fixed reason", res.stderr)
+	}
+	if n := w.launches(); n != 1 {
+		t.Errorf("launches = %d, want still 1: nothing launches on unknown", n)
+	}
+}
+
+// #1800: a git that cannot answer about the origin refuses a numbered built-in launch
+// with exit 1 and one fixed, path-free line, before anything is reserved or spawned.
+func TestRunUnreadableOriginRefusesWithExitOne(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo := w.repo("widgets", "acme/widgets")
+	writeFakeGit(t, w.binDir, gitKilled)
+
+	res := execCenci(t, w.env, "run", "refine", "42", "--dir", repo)
+
+	const want = "cenci run: the repository's origin remote could not be read, so this run cannot be tracked; try again\n"
+	if res.code != 1 || res.stdout != "" || res.stderr != want {
+		t.Errorf("run = exit %d, stdout %q, stderr %q; want exit 1, no stdout and exactly %q", res.code, res.stdout, res.stderr, want)
+	}
+	if calls := w.backendCalls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %q, want none", calls)
+	}
+	if _, err := os.Stat(filepath.Join(w.stateHome, "cenci")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the refused launch touched the state directory: %v", err)
+	}
+}
+
+// #1645 AC1: inside a Herdr terminal with no --backend (Herdr is the default,
+// #1800), the opt-in picks Herdr, prints the same remote-control: line and ends the
+// command with the same agent argv as --backend tmux.
 func TestRunHerdrRemoteControlDryRun(t *testing.T) {
 	isolateRemoteControlDryRun(t)
 	repo := remoteControlRepo(t, "my repo", remoteControlOrigin)
@@ -397,7 +493,7 @@ func TestRunHerdrRemoteControlImplementLaunch(t *testing.T) {
 	if res.stdout != "t1\n" || res.stderr != implementNote+"\n" {
 		t.Errorf("stdout = %q, stderr = %q, want only the terminal address and the requested note", res.stdout, res.stderr)
 	}
-	launched := requireOneHerdrRunCall(t, w, repo, "42-implement", "1")
+	launched := requireOneHerdrRunCall(t, w, repo, w.terminalName(42), "1")
 	want := []string{w.cenciBin, "open", "--", implementSessionArg, "/cenci:implement 42"}
 	if !slices.Equal(launched, want) {
 		t.Errorf("launched argv = %q, want %q", launched, want)
@@ -418,7 +514,7 @@ func TestRunHerdrRemoteControlImplementDryRun(t *testing.T) {
 
 	out, stderr, code := runDryRun(t, "implement", "42", "--remote-control", "--dir", repo, "--config", cfg)
 
-	if code != 0 || stderr != "" || !strings.HasPrefix(out, "backend: herdr\nterminal: 42-implement\n") {
+	if code != 0 || stderr != "" || !strings.HasPrefix(out, "backend: herdr\nterminal: 42-implement-d782c874\n") {
 		t.Fatalf("dry run = %d, stdout %q, stderr %q", code, out, stderr)
 	}
 	wantTail := "cenci-run 1 '' cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'\ntemplate: built-in\n" + implementNote + "\nremote-control source: flag\n"
@@ -487,6 +583,7 @@ func TestRunHerdrDryRunNamesTheSourceOfTheRemoteControlRequest(t *testing.T) {
 func TestRunHerdrDryRunAndFailure(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
+	writeFakeGit(t, dir, gitNotARepo)
 	t.Setenv("CODEX_HOME", dir)
 	t.Setenv("CENCI_ATTENDED", "1")
 	t.Setenv("TMUX", "malformed")
@@ -533,9 +630,13 @@ func TestRunHerdrDryRunAndFailure(t *testing.T) {
 func TestRunHerdrTerminalSelection(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("PATH", dir)
+	writeFakeGit(t, dir, gitNotARepo)
 	t.Setenv("TMUX_TMPDIR", dir)
 	t.Setenv("HC_TERMINAL_ID", "t42")
 	t.Setenv("HC_TERMINAL_SOCKET", "/private/core.sock")
+	// Herdr Core is the default whatever the caller's terminal (#1800); only an
+	// explicit tmux request selects tmux: --backend tmux, or --session / --tmux-socket
+	// alone, which is how babysit (#1682 moves it) still launches.
 	for _, test := range []struct {
 		name, program, tmux, pane string
 		flags                     []string
@@ -545,10 +646,11 @@ func TestRunHerdrTerminalSelection(t *testing.T) {
 		{"explicit session", "ghostty", "", "", []string{"--session", "work"}, false},
 		{"explicit socket", "ghostty", "", "", []string{"--tmux-socket="}, false},
 		{"explicit backend", "ghostty", "", "", []string{"--backend", "tmux"}, false},
-		{"unattended", "ghostty", "", "", []string{"--unattended"}, false},
-		{"inner tmux", "tmux", "/tmp/test-sock,123,0", "%1", nil, false},
+		{"babysit's argv", "ghostty", "", "", []string{"--agent", "claude", "--session", "work", "--unattended"}, false},
+		{"unattended", "ghostty", "", "", []string{"--unattended"}, true},
+		{"inner tmux", "tmux", "/tmp/test-sock,123,0", "%1", nil, true},
 		{"Core started inside tmux", "ghostty", "/tmp/test-sock,123,0", "%1", nil, true},
-		{"pane only", "", "", "%1", nil, false},
+		{"pane only", "", "", "%1", nil, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			t.Setenv("TERM_PROGRAM", test.program)
@@ -610,6 +712,7 @@ func TestRunHerdrHostCodexUsesProbedProfileAndRepo(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", binDir)
+	writeFakeGit(t, binDir, gitNotARepo)
 	t.Setenv("CENCI_SANDBOX", "1")
 	t.Setenv("HOME", dir)
 	repo := t.TempDir()

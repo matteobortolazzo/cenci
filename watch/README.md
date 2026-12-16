@@ -309,20 +309,25 @@ a Codex-only installation—see the
 
 ## Dispatching workflows (`cenci run`)
 
-`cenci run` launches a coding-agent workflow in a new terminal. A manual run
-from a Herdr Core terminal opens another Core terminal. Elsewhere the default
-is a detached tmux window whose `<number>-<skill>` name connects board cards,
-tmux windows and watcher snapshots.
+`cenci run` launches a coding-agent workflow in a new Herdr Core terminal. Herdr
+Core is the default backend wherever you run the command, with no tmux or backend
+configuration; `--backend tmux` is the explicit legacy option, retired by #1748,
+and `--session` or `--tmux-socket` without `--backend` also selects tmux (that is
+how `cenci babysit` still launches until #1682 moves it). Automated dispatch keeps
+its tmux windows until #1681. A numbered `refine`, `implement`, `ci-repair`,
+`merge-repair` or `babysit-review` launch on Core is tracked: it reserves its run
+under a repo-scoped terminal name, so a repeat finds the run instead of
+duplicating it (see [Tracked launches](#tracked-launches-on-herdr-core)).
 
 ```bash
-# Refine/implement ticket 40 with Claude in the current tmux session
+# Refine/implement ticket 40 with Claude in a new Herdr Core terminal
 cenci run implement 40
 
 # Inspect the resolution without spawning anything
 cenci run implement 40 --dry-run
-# session: my-tmux-session
-# window:  40-implement
-# command: cenci open -- '/cenci:implement 40'
+# backend: herdr
+# terminal: 40-implement-d782c874
+# command: herdr-core --json run --bg --no-parent --cwd /path/to/widgets --label cenci=40-implement-d782c874 ...
 # template: built-in
 ```
 
@@ -342,22 +347,23 @@ cenci run implement add dark mode toggle
 When the first token is a numeric ticket id, the window is named `<number>-<skill>`
 (the skill being the workflow: `refine` / `implement`) — short, uniform, and
 matched by external tools on the number prefix, so the ticket title is deliberately
-omitted. `--slug` and trailing context do not change a numbered window's name. A
+omitted. A tracked Herdr Core terminal adds the repository to that name (see
+[Tracked launches](#tracked-launches-on-herdr-core)). `--slug` and trailing context do not change a numbered window's name. A
 non-numeric first token (a free-text task description) has no ticket number and keeps a
 descriptive slug: `--slug` if given, else the whole description slugified.
 
 | Flag | Purpose |
 |------|---------|
-| `--backend herdr` / `--backend tmux` | Select the terminal for this launch. An explicit tmux session or socket targets tmux and conflicts with an explicit Herdr backend. Unattended launches default to tmux. |
+| `--backend herdr` / `--backend tmux` | Select the terminal for this launch. The default is `herdr` (a direct Herdr Core terminal), whatever terminal the command runs in and with or without `--unattended`. `--backend tmux` is the explicit legacy option, retired by #1748. An explicit `--session` or `--tmux-socket` without `--backend` selects tmux; either one together with `--backend herdr` exits `2` |
 | `--agent <name>` | Agent to launch (`claude`, `codex`, …); default from config, else `claude` |
 | `--sandbox` / `--no-sandbox` | Sandbox is the default (`claude`→`cenci open`, the container being the mandatory runtime); `--no-sandbox` is the host opt-out. Both override the config default. A sandbox request for an agent with no `sandboxCommand` fails before spawn (no host fallback) — see [Configuration](#configuration) |
 | `--model <model>` | Model override passed to the agent (substituted into `{model}`, else appended as `--model`) |
-| `--session <name>` | Target tmux session (default: the current session) |
-| `--tmux-socket <path>` | tmux server socket to launch on, an absolute path with no tab or newline (default: the first field of `$TMUX`, else the `cenci` socket). Without the flag every tmux call goes to that one resolved socket, so a headless or outside-tmux run, and `cenci dispatch`, use the `cenci` socket rather than the default server. A shape-invalid value, or an explicit socket that is not `$TMUX`'s first field while `--session` is empty, exits `2` (see the exit statuses below) |
+| `--session <name>` | Target tmux session (default: the current session). Without `--backend` it selects the tmux backend |
+| `--tmux-socket <path>` | tmux server socket to launch on, an absolute path with no tab or newline (default: the first field of `$TMUX`, else the `cenci` socket). Without `--backend` it selects the tmux backend. Without the flag every tmux call goes to that one resolved socket, so a headless or outside-tmux run, and `cenci dispatch`, use the `cenci` socket rather than the default server. A shape-invalid value, or an explicit socket that is not `$TMUX`'s first field while `--session` is empty, exits `2` (see the exit statuses below) |
 | `--dir <path>` | Working directory for the new terminal (default: current). Herdr receives an absolute directory and tmux uses a `cd` prefix. |
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
 | `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
-| `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Writes no refine-run record and prints no `remote-control:` line. Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
+| `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Prints no `remote-control:` line and writes no Remote Control record; on Herdr Core a numbered launch is still tracked like any other (see [Tracked launches](#tracked-launches-on-herdr-core)). Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
 | `--json` | Only when Remote Control is requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. When nothing requests Remote Control (no flag, the key off or absent, or `--no-remote-control`), when a config request turns out ineligible for the launch, or together with `--dry-run` (a dry run has no run state), it exits `2` before anything spawns with one stderr line (`cenci run: --json needs a Remote Control run: ...` for the first two) |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
@@ -369,6 +375,42 @@ A board column action shrinks to a single line:
 command: "cenci run implement {number}"
 ```
 
+### Tracked launches on Herdr Core
+
+A Herdr Core launch is tracked (reserved, then confirmed or released) when its
+workflow is `refine`, `implement`, `ci-repair`, `merge-repair` or `babysit-review`,
+the first word of the ticket is a positive integer, the repository's `origin`
+remote is on GitHub, and it is a host launch or a sandbox launch of `claude` or
+`codex` with the built-in `sandboxCommand`. A tracked terminal, its `cenci=` label,
+its `--name` and its record share one repo-scoped name,
+`<number>-<workflow>-<first 8 hex of the SHA-256 of the lowercased owner/repo>`
+such as `42-refine-d782c874`, because Core keeps `--name` unique among live
+terminals: the same issue number in two repositories launches in both, each with
+its own record. A repeat call finds the run: it launches nothing and prints
+`active: <terminal name>` or `starting: <terminal name>` with a
+`reopen: ... herdr-core attach <address>` line and exits `0`; a run it cannot
+prove (a backend that cannot be read, a process it cannot see) exits `1` with
+`cenci run: unknown: <reason>` and a recovery line on stderr, and launches
+nothing. A timeout, a launcher killed by a signal or an unreadable launch receipt
+keeps the reservation, so the next call never duplicates the run. `--json` stays
+Remote Control only.
+
+Every other Herdr launch stays untracked and keeps today's launch: free-text
+tickets, `review`, `address-review`, `configure` and other workflows, a repository
+with no GitHub `origin`, and a custom `sandboxCommand`. They pass no `--name`, write
+no record and print only the terminal address, so repeating one launches again. An
+origin that is not confirmed absent is not an absent origin: only git saying it is
+no repository or has no `origin` remote, or an origin that is not GitHub, is
+confirmed. Git missing, timed out, failing to start, killed by a signal or failing
+with any other error (such as dubious ownership), a `GIT_DIR`, `GIT_WORK_TREE` or
+`GIT_COMMON_DIR` override, an `origin` with several URLs and a checkout path ending
+in whitespace are all unconfirmed, so a numbered built-in launch refuses with `cenci run: the repository's
+origin remote could not be read, so this run cannot be tracked; try again` before
+anything spawns, and a dry run does too. A `--dry-run` prints `backend: herdr` and
+the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
+label) from a local-git-only origin read, without reserving anything or calling
+`herdr-core`.
+
 ### Refine and implement from Herdr Mobile
 
 Install Herdr Core on the machine that runs cenci and add that machine over
@@ -379,8 +421,8 @@ separate server. [Herdr Mobile setup](https://herdr.dev/mobile/)
 From the repository on that machine, start a sandboxed workflow:
 
 ```bash
-cenci run refine 42 --agent claude --backend herdr
-cenci run implement 42 --agent codex --backend herdr
+cenci run refine 42 --agent claude
+cenci run implement 42 --agent codex
 ```
 
 Each command prints a terminal address such as `t3`. Open the agent in the
@@ -419,14 +461,14 @@ implementation. [Codex plan handoff](../flow/docs/codex.md#plan-persist-and-appl
 To resume a sandboxed session in the current Core terminal, run
 `cn -- --resume` for the Claude picker or `cn --agent codex -- resume --last`
 for the most recent Codex session. Both announce the agent to the mobile Inbox.
-For a built-in Codex workflow launched with `--no-sandbox --backend herdr`,
+For a built-in Codex workflow launched with `--no-sandbox`,
 cenci checks the plugin in the target directory and opens Codex with the same
 profile (`CODEX_HOME`, or `~/.codex` by default).
 
 The existing Lazyboards Refine and Implement bindings use `cenci run`, so
-starting the board in a Core shell selects Herdr for those actions. Start
-the board inside tmux to keep those actions in tmux. Automated dispatch,
-babysit workers and tmux window cleanup continue to use tmux. Exit the
+they launch on Herdr Core wherever the board runs. Automated dispatch,
+babysit workers and tmux window cleanup continue to use tmux until #1681 and
+#1682 move them. Exit the
 agent in its terminal when finished. Herdr's terminal list does not protect
 a clean, stale worktree from `cenci worktrees prune`. Use a Git worktree
 lock if that checkout must stay available between sessions.
@@ -470,7 +512,7 @@ empty, whitespace only, not valid UTF-8, longer than 256 bytes or contains a
 control character is treated as no space.
 
 Outside the app nothing changes: a terminal from `herdr-core attach`, Herdr
-Mobile, or a plain shell with an explicit `--backend herdr` has no
+Mobile, or a plain shell has no
 `herdr.space` label, so the run launches exactly as before and prints nothing
 extra. The same holds when the lookup fails or times out; it never blocks or
 fails the launch. `--dry-run` performs the same read-only lookup and prints the
@@ -496,51 +538,46 @@ login:
 
 ```bash
 cenci run refine 42 --remote-control --dry-run
-# session: my-tmux-session
-# window:  42-refine
-# command: cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'
+# backend: herdr
+# terminal: 42-refine-d782c874
+# command: herdr-core --json run --bg --no-parent --cwd /path/to/widgets --label cenci=42-refine-d782c874 ... cenci open -- '--remote-control=acme/widgets #42' '/cenci:refine 42'
 # template: built-in
 # remote-control: requested as "acme/widgets #42" (not a confirmed mobile connection)
 # remote-control source: flag
 ```
 
-With `--dir <path>` the `command:` line starts with `cd <path> && `. A
-`--backend herdr` dry-run prints the same `remote-control:` and
-`remote-control source:` lines, and its
-`command: herdr-core ...` vector ends with `cenci open -- --remote-control=acme/widgets #42 /cenci:refine 42`
-as separate positional elements. Drop `--dry-run` to launch. A real tmux launch
-prints the same `remote-control:` line on stderr right after the window is
-created; a Herdr launch prints it on stderr after the terminal address, and
-stdout stays only the address.
+The `command: herdr-core ...` vector ends with `cenci open -- --remote-control=acme/widgets #42 /cenci:refine 42`
+as separate positional elements. With `--backend tmux` (or `--session`) the dry run
+prints `session:` and `window:` lines and a `cenci open -- ...` command instead,
+and `--dir <path>` starts that `command:` line with `cd <path> && `. Drop
+`--dry-run` to launch. A Herdr launch prints the `remote-control:` line on stderr
+after the terminal address, and stdout stays only the address; a tmux launch prints
+it right after the window is created.
 
 - **Session name.** The name is `<owner>/<repo> #<number>`, read from the
   repository's GitHub `origin` remote, such as `acme/widgets #42`. In the Claude
   app, open the Code list and select that name. Two repositories that both
-  refine ticket 42 get different in-app names. The tmux window (or Herdr terminal)
-  keeps its `42-refine` name, so the board join key and `cenci close` are
-  unchanged. Without a GitHub `origin` remote the command exits `1` and names no
+  refine ticket 42 get different in-app names. The tmux window keeps its bare
+  `42-refine` name, so the board join key and `cenci close` are unchanged; the
+  Herdr terminal is named `42-refine-<8 hex>` (see **Herdr terminal name**).
+  Without a GitHub `origin` remote the command exits `1` and names no
   URL; it never falls back to the directory name.
-- **Herdr terminal name.** The Herdr terminal name `<number>-refine` (or
-  `<number>-implement` for an implement run) must be
+- **Herdr terminal name.** The Herdr terminal name must be
   unique among live Herdr Core terminals, as documented in
   [Herdr Core commands](https://github.com/herdrdev/herdr-core/blob/v0.1.23/docs/commands.md).
   CI exercises this rule against the pinned herdr-core 0.1.23 with
-  `TestHerdrCoreDuplicateRefineName`. The tmux window name has no such rule.
-- **Limitation: one issue number, one repository at a time on Herdr.** The same
-  issue number cannot run a Herdr Remote Control refine (or implement) in two
-  repositories at the same time, because both would use the terminal name
-  `<number>-refine` (or `<number>-implement`). When
-  Herdr Core refuses the second launch and a live terminal holds the name, the
-  command prints one stderr line, exits `1` and prints no JSON:
-  `cenci run: the Herdr terminal name "42-refine" is already used by a live Herdr Core terminal; close that terminal, or rerun with --backend tmux`.
-  The reservation is released. Close that terminal, or run the second refine with
-  `--backend tmux`, which does not share the name.
+  `TestHerdrCoreDuplicateRefineName`. So a Herdr launch is named
+  `<number>-refine-<8 hex>` (`<number>-implement-<8 hex>` for an implement run),
+  the 8 hex being the first 8 hex of the SHA-256 of the lowercased `owner/repo`,
+  for example `42-refine-d782c874`. The same issue number in two repositories
+  therefore launches in both at once, each in its own terminal with its own
+  record. The tmux window name has no such rule and stays `<number>-refine`.
 - **Returning after closing the app.** The session keeps running in the sandbox
   when you close the phone app. Reopen the app and select the same name, or run
   the command again to be told where the run lives (see
   [Reopening an existing run](#reopening-an-existing-run)).
 - **Answering locally too.** The terminal that runs the session can answer the
-  same question: `tmux attach` to the window `42-refine`, or on Herdr run
+  same question: on tmux, `tmux attach` to the window `42-refine`, or on Herdr run
   `herdr-core attach <address>` with the address the command printed. Phone and
   terminal share one conversation.
 - **Where Claude shows the real status.** Claude owns the connection state.
@@ -656,9 +693,9 @@ only the names differ:
 
 ```bash
 cenci run implement 42 --remote-control --dry-run
-# session: my-tmux-session
-# window:  42-implement
-# command: CENCI_ATTENDED=1 cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'
+# backend: herdr
+# terminal: 42-implement-d782c874
+# command: herdr-core --json run --bg --no-parent --cwd /path/to/widgets ... cenci-run 1 '' cenci open -- '--remote-control=acme/widgets #42 implement' '/cenci:implement 42'
 # template: built-in
 # remote-control: requested as "acme/widgets #42 implement" (not a confirmed mobile connection)
 # remote-control source: flag
@@ -666,10 +703,11 @@ cenci run implement 42 --remote-control --dry-run
 
 - **Session name and run name.** The in-app name is `<owner>/<repo> #<number> implement`,
   such as `acme/widgets #42 implement`, so it never collides with the refine
-  session `acme/widgets #42`. The tmux window (or Herdr terminal) is named
-  `<number>-implement`, such as `42-implement`. A `--backend herdr` dry run prints
-  the same lines, with the `CENCI_ATTENDED` value passed as the Herdr launch pin
-  `1` instead of a command prefix.
+  session `acme/widgets #42`. The Herdr terminal is named
+  `<number>-implement-<8 hex>`, such as `42-implement-d782c874`, and the tmux
+  window `<number>-implement`, such as `42-implement`. The Herdr dry run passes the
+  `CENCI_ATTENDED` value as the launch pin `1` (the `cenci-run 1` above); a
+  `--backend tmux` dry run prints it as a `CENCI_ATTENDED=1` command prefix instead.
 - **`CENCI_ATTENDED=1`.** Only a Remote Control implement launch forwards it, so
   planning asks its questions in the session and stops for plan review even when
   the host's `planning.attended` is `0`. Phone and terminal share one
@@ -764,7 +802,9 @@ in the dispatch capacity ledger: that result is `active`, launches nothing and
 has no terminal handle to attach to.
 
 Without `--json`, a `launched` run prints what it always printed. An `active` or
-`starting` run prints `<state>: <session name>` and a `reopen:` line on stdout.
+`starting` run prints `<state>: <session name>` and a `reopen:` line on stdout (a
+tracked launch with no Remote Control has no session name, so it prints the terminal
+name and a reopen line that only names `herdr-core attach <address>`).
 An `unknown` run prints `cenci run: unknown: <reason>` and a `recovery:` line on
 stderr. With `--json`, stdout carries exactly one object and nothing else, with
 the same 15 keys in every state. A key that does not apply is JSON `null`:
@@ -779,16 +819,16 @@ the same 15 keys in every state. A key that does not apply is JSON `null`:
   "workflow": "refine",
   "sessionName": "acme/widgets #42",
   "terminal": {
-    "backend": "tmux",
-    "name": "42-refine",
-    "socket": "/tmp/tmux-1000/cenci",
-    "session": "cenci",
-    "windowId": "@7",
-    "paneId": "%12",
-    "address": ""
+    "backend": "herdr",
+    "name": "42-refine-d782c874",
+    "socket": "",
+    "session": "",
+    "windowId": "",
+    "paneId": "",
+    "address": "t3"
   },
   "ticketState": null,
-  "reopen": "open \"acme/widgets #42\" in the Claude app, or attach the terminal: tmux -S /tmp/tmux-1000/cenci attach -t =cenci:@7",
+  "reopen": "open \"acme/widgets #42\" in the Claude app, or attach the terminal: herdr-core attach t3",
   "recovery": null,
   "nativeUrl": null,
   "nativeUrlNote": "no native URL is captured: the installed client exposes only the in-app name and the terminal handle (open \"acme/widgets #42\" in the Claude app, or attach the terminal)",
@@ -806,7 +846,8 @@ the same 15 keys in every state. A key that does not apply is JSON `null`:
   `<owner>/<repo> #<number> implement` for implement.
 - `terminal`: always the same seven keys, an empty string when one does not
   apply: `backend` (`tmux` or `herdr`), `name` (`<number>-refine` or
-  `<number>-implement`), and for tmux
+  `<number>-implement` on tmux, `<number>-refine-<8 hex>` or `<number>-implement-<8 hex>`
+  on Herdr), and for tmux
   the `socket`, bare `session`, `windowId` and `paneId`, or for Herdr the
   `address`. `launchId` is the run's launch ID, the value the session's
   `CENCI_RUN_LAUNCH_ID` carries so cenci can tell its own live process from a
@@ -853,7 +894,8 @@ run's state was not proven, so a terminal may or may not exist. It starts no fur
 run and keeps the record, because starting another session could race the
 interview this command exists to prevent. The `recovery` line says what to do:
 close the terminal named `<number>-refine` or `<number>-implement` (the tmux
-window or the Herdr terminal), or wait for the backend that could not be read to answer, then run
+window), or `<number>-refine-<8 hex>` or `<number>-implement-<8 hex>` (the Herdr
+terminal), or wait for the backend that could not be read to answer, then run
 the command again. There is deliberately no release flag.
 
 When this run's reservation was no longer held before this call could confirm it
@@ -864,7 +906,7 @@ run's reservation was no longer held when its launch was confirmed`, no address 
 (a Herdr launch prints nothing on stdout), and the `remote-control:` note still prints
 because the terminal exists. The `recovery` line is fixed and names only the
 terminal: `the launch was refused after its terminal opened, so the terminal named
-"<number>-refine" (the tmux window or the Herdr terminal) is still running but no
+"<terminal name>" (the tmux window or the Herdr terminal) is still running but no
 record tracks it: close that terminal, then run this command again`. A tmux launch
 whose later window-option step then fails still exits 3, and its error carries the
 same fixed point: the reservation was no longer held and the terminal is running but
@@ -935,21 +977,23 @@ is deferred to a follow-up ticket.
 - Runs are serialized per host. A refinement started on another machine is
   caught only by the refine skill's existing `Working` label and ticket
   ownership checks, not by this command.
-- Only a `cenci run refine <number>` or `cenci run implement <number>` that
-  requests Remote Control, by `--remote-control` or by `remoteControl.refine` /
-  `remoteControl.implement` (and is eligible), reserves or reuses a run. Dispatch,
-  babysit, other `cenci run` workflows, Codex launches and `cenci remote` never
-  touch the record, and a refine or implement launch that requests nothing
-  (`--no-remote-control`, the key off, or a declined config request) is not
-  blocked by an existing record. `--dry-run` writes no record
-  and prints no launch ID.
+- On tmux only a `cenci run refine <number>` or `cenci run implement <number>`
+  that requests Remote Control, by `--remote-control` or by `remoteControl.refine` /
+  `remoteControl.implement` (and is eligible), reserves or reuses a run; a tmux
+  launch that requests nothing (`--no-remote-control`, the key off, or a declined
+  config request) is not blocked by an existing record. On Herdr Core every tracked
+  launch reserves or reuses a run, Remote Control or not (see
+  [Tracked launches](#tracked-launches-on-herdr-core)); an untracked one (free text,
+  `review`, `address-review`, `configure`, no GitHub `origin`, a custom
+  `sandboxCommand`) never touches the record. Dispatch, babysit and `cenci remote`
+  never touch the record. `--dry-run` writes no record and prints no launch ID.
 
 **Installed-client smoke procedure.** Run this once on a real host to check the
 `--remote-control=<name>` argument form and the phone path end to end:
 
 1. From a repository whose `origin` is a GitHub remote, run
-   `cenci run refine <number> --remote-control` (add `--backend herdr` to check
-   Herdr). Attach to the terminal.
+   `cenci run refine <number> --remote-control` (add `--backend tmux` to check
+   tmux). Attach to the terminal.
 2. Accept the first-use Remote Control consent and trust prompts locally in that
    terminal.
 3. Confirm the session appears in the Claude app's Code list under

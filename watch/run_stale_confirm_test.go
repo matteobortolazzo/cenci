@@ -22,7 +22,7 @@ import (
 const (
 	staleGeneration     = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
 	staleConfirmReason  = "this run's reservation was no longer held when its launch was confirmed"
-	staleConfirmRecover = `the launch was refused after its terminal opened, so the terminal named "42-refine" (the tmux window or the Herdr terminal) is still running but no record tracks it: close that terminal, then run this command again`
+	staleConfirmRecover = `the launch was refused after its terminal opened, so the terminal named %q (the tmux window or the Herdr terminal) is still running but no record tracks it: close that terminal, then run this command again`
 )
 
 // staleShim runs the rewrite when the call it wraps creates the terminal, then
@@ -106,15 +106,15 @@ func scenarioStaleConfirmIsUnknownExit1(t *testing.T, backend string) {
 		res, run := w.refineJSON(repo, "42")
 
 		requireRefine(t, res, run, "unknown", 1)
-		want := refineTerminal{Backend: backend, Name: "42-refine"}
+		want := refineTerminal{Backend: backend, Name: w.terminalName(42)}
 		if res.Terminal != want {
 			t.Errorf("terminal = %+v, want %+v: no printed address, window or pane id", res.Terminal, want)
 		}
 		if res.LaunchID != "" {
 			t.Errorf("launchId = %q, want none: no record tracks this run", res.LaunchID)
 		}
-		if res.Recovery == nil || *res.Recovery != staleConfirmRecover {
-			t.Errorf("recovery = %v, want %q", res.Recovery, staleConfirmRecover)
+		if wantRecovery := fmt.Sprintf(staleConfirmRecover, want.Name); res.Recovery == nil || *res.Recovery != wantRecovery {
+			t.Errorf("recovery = %v, want %q", res.Recovery, wantRecovery)
 		}
 		requireStaleRecordKept(t, w, run)
 	})
@@ -130,7 +130,7 @@ func scenarioStaleConfirmIsUnknownExit1(t *testing.T, backend string) {
 		if run.stdout != "" {
 			t.Errorf("stdout = %q, want no printed address", run.stdout)
 		}
-		wantErr := remoteControlNote + "\n" + "cenci run: unknown: " + staleConfirmReason + "\n" + "recovery: " + staleConfirmRecover + "\n"
+		wantErr := remoteControlNote + "\n" + "cenci run: unknown: " + staleConfirmReason + "\n" + "recovery: " + fmt.Sprintf(staleConfirmRecover, w.terminalName(42)) + "\n"
 		if run.stderr != wantErr {
 			t.Errorf("stderr = %q, want the requested note, then the reason and the recovery line: %q", run.stderr, wantErr)
 		}

@@ -1676,20 +1676,27 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CENCI_ATTENDED", "")
+			want, dir := tc.want, ""
 			if tc.name == "refine herdr" {
-				t.Setenv("PATH", t.TempDir()) // The literal /work/repo cannot supply a host Git identity.
+				// A launch directory git cannot answer for is refused, so the
+				// directory is a real repository whose origin is confirmed absent.
+				dir = rcRepo(t, "repo", "")
+				want = strings.ReplaceAll(want, "/work/repo", dir)
 			}
 			var warn bytes.Buffer
 			o := runCase(t, tc.config, true, func(opts *Opts) {
 				opts.Session = "work"
 				opts.Warn = &warn
 				tc.set(opts)
+				if dir != "" {
+					opts.Dir = dir
+				}
 			})
 			if o.err != nil {
 				t.Fatalf("Run: %v", o.err)
 			}
-			if o.out != tc.want {
-				t.Errorf("dry-run output = %q, want %q", o.out, tc.want)
+			if o.out != want {
+				t.Errorf("dry-run output = %q, want %q", o.out, want)
 			}
 			if warn.Len() != 0 {
 				t.Errorf("stderr = %q, want nothing", warn.String())
@@ -1869,12 +1876,40 @@ func TestRunRemoteControlHerdrDryRun(t *testing.T) {
 		t.Fatalf("Run: %v", o.err)
 	}
 	wantTail := "cenci open -- " + rcWidgetsPrompt + "\ntemplate: built-in\n" + rcWidgetsNote + "\n" + rcSourceFlag + "\n"
-	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
-		t.Errorf("dry-run output = %q, want a herdr-core command ending %q", o.out, wantTail)
+	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: "+rcHerdrRefineTerminal+"\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
+		t.Errorf("dry-run output = %q, want a herdr-core command for %s ending %q", o.out, rcHerdrRefineTerminal, wantTail)
 	}
 	requireNoURL(t, "stdout", o.out)
 	if warn.Len() != 0 {
 		t.Errorf("dry-run stderr = %q, want nothing", warn.String())
+	}
+}
+
+// #1800: a Herdr dry run of an ordinary launch names the terminal it would create,
+// the repo-scoped name, in the terminal: line and the cenci label, from a local-git
+// read alone. The printed command still carries no --name and no launch ID: nothing
+// is reserved, spawned or written.
+func TestRunHerdrDryRunNamesTheRepoScopedTerminalAndReservesNothing(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	h.ordinary = true
+
+	if _, err := h.run(func(o *Opts) { o.DryRun = true }); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	out := h.out.String()
+	if !strings.HasPrefix(out, "backend: herdr\nterminal: "+rcHerdrRefineTerminal+"\ncommand: herdr-core ") || !strings.Contains(out, " --label cenci="+rcHerdrRefineTerminal+" ") {
+		t.Errorf("dry-run output = %q, want the scoped terminal %s in the terminal line and the cenci label", out, rcHerdrRefineTerminal)
+	}
+	if strings.Contains(out, "--name") || !strings.Contains(out, "cenci-run '' '' cenci open") {
+		t.Errorf("dry-run output = %q, want no --name and no launch-ID script argument", out)
+	}
+	if calls := h.calls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %v, want none from a dry run", calls)
+	}
+	h.requireNoRecordFile()
+	if h.placementCalls != 0 || h.ledger.peeks != 0 || len(h.issued) != 0 {
+		t.Errorf("placement calls = %d, ledger peeks = %d, launch IDs = %d, want nothing reserved", h.placementCalls, h.ledger.peeks, len(h.issued))
 	}
 }
 
@@ -1944,8 +1979,8 @@ func TestRunRemoteControlImplementHerdrDryRun(t *testing.T) {
 		t.Fatalf("Run: %v", o.err)
 	}
 	wantTail := "cenci-run 1 '' cenci open -- " + rcImplementPrompt + "\ntemplate: built-in\n" + rcImplementNote + "\n" + rcSourceFlag + "\n"
-	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-implement\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
-		t.Errorf("dry-run output = %q, want a herdr-core command for 42-implement ending %q", o.out, wantTail)
+	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: "+rcHerdrImplementTerminal+"\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
+		t.Errorf("dry-run output = %q, want a herdr-core command for %s ending %q", o.out, rcHerdrImplementTerminal, wantTail)
 	}
 	requireNoURL(t, "stdout", o.out)
 	if warn.Len() != 0 {
