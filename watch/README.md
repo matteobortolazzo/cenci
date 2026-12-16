@@ -3710,9 +3710,13 @@ the 5s deadline. The client reports one of five outcomes:
 
 `pending` and `unknown` print `arm status unknown: …; check with cenci babysit status
 <pr>` and never claim the PR is watched; the `supervision` key of that command shows the
-record's state and generation. If the child's `gh repo view` resolves a different repo
-than the daemon verified, the daemon's record is never taken over and ends `refused`
-when the child exits, never `confirmed`. An older sandbox client sees `not armed: …`
+record's state and generation. The daemon records the pid and start time of the child
+it started in the record before it waits, and only the child the daemon started can
+take the record over (#1888): another child of the same daemon that resolves the same
+repo and PR, or a daemon that could not record its child, leaves the record untaken.
+If the child's `gh repo view` resolves a different repo than the daemon verified, the
+daemon's record is never taken over and ends `refused` when the child exits, never
+`confirmed`. An older sandbox client sees `not armed: …`
 for `pending`, because the daemon's `ok` is true only for `confirmed` and `duplicate`.
 The wait, the reaper and the cost comparison with the previous flow are in
 [`docs/babysit.md`](docs/babysit.md#forwarded-acknowledgement-1786).
