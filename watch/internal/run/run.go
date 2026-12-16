@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -74,6 +75,10 @@ type Opts struct {
 	// value stays tmux for dispatch and babysit; only the `cenci run` flag defaults to
 	// herdr (#1800).
 	Backend string
+	// RequireTrackedRepo binds a worker request to a tracked Herdr launch
+	// with the built-in sandbox argv in this GitHub owner/repository.
+	// Empty preserves ordinary launch behavior.
+	RequireTrackedRepo string
 	// Ticket is the full skill argument: a ticket id or task description plus
 	// any additional context (e.g. "42 focus on the API layer"). It is
 	// substituted whole into {ticket}; only its first token drives the
@@ -322,6 +327,19 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 			return err
 		}
 	}
+	if opts.RequireTrackedRepo != "" {
+		// A terminal and launch ID cannot prove which prompt or container
+		// an override selected. Check the effective command before LookPath
+		// replaces its first word, keeping the worker's model selection.
+		model := opts.Model
+		if model == "" {
+			model = cfg.Agents[agent].Model
+		}
+		want, err := builtinConfig().BuildCommand(agent, opts.Workflow, opts.Ticket, model, true)
+		if !sandbox || err != nil || !slices.Equal(argv, want) {
+			return errors.New("a tracked fleet launch requires the built-in sandbox workflow")
+		}
+	}
 	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
 		command := argv[0]
 		if strings.ContainsRune(command, filepath.Separator) && !filepath.IsAbs(command) {
@@ -396,6 +414,9 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	} else if remoteName != "" && !opts.DryRun {
 		reserving = &remote
 		name = runName(remote.Issue, remote.Workflow)
+	}
+	if opts.RequireTrackedRepo != "" && (request.tracked.Issue == 0 || !strings.EqualFold(request.tracked.key().Repo, opts.RequireTrackedRepo)) {
+		return errors.New("a tracked Herdr launch in the requested GitHub repository is required")
 	}
 	// A config request this launch cannot honor says so once, here, before either
 	// backend branch, and the run goes on without Remote Control (#1703).

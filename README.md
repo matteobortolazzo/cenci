@@ -112,6 +112,10 @@ required.
 
 [Explore tmux, status commands, and desktop integrations →](watch/README.md)
 
+If you already connect hosts with Herdr Core, [use `cenci fleet`](watch/README.md#run-agents-on-other-hosts)
+to place a numbered refinement or implementation on a worker with a free
+slot. Later stages of that ticket stay on the same checkout.
+
 ## Approve decisions, not commands
 
 ![cenci moves a ticket through human-gated refinement and planning, an autonomous engineering run, and PR follow-through](docs/assets/cenci-pipeline.svg)

@@ -312,6 +312,9 @@ type launchCtx struct {
 	Home    string
 	Scope   Scope
 	DindOn  bool
+	// A tracked Core run must attach to the same checkout it reserved,
+	// even without a host profile. Container names encode only a basename.
+	requireRepoMount bool
 	// azurePolicy is the config-only half of the Azure staging decision (the
 	// repository's request and the host's grant and denial, #1803), read here so a
 	// malformed config fails before any runtime call. Azure is the decision itself:
@@ -635,13 +638,20 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 func (e *Engine) Launch(opts Options) error {
 	// First, before any config read, image build or runtime call: a malformed
 	// CENCI_RUN_LAUNCH_ID refuses the launch without touching anything (#1658).
-	if _, err := runLaunchIDFromEnv(); err != nil {
+	runID, err := runLaunchIDFromEnv()
+	if err != nil {
 		return err
 	}
 
 	ctx, err := e.resolveLaunchContext(opts)
 	if err != nil {
 		return err
+	}
+	// A tracked Core launch was admitted for a specific Git checkout. Never
+	// fall back to the shared ~/Repos workspace if Git fails in the terminal.
+	ctx.requireRepoMount = runID != "" && herdr.InTerminal()
+	if ctx.requireRepoMount && ctx.Scope.RepoRoot == "" {
+		return errors.New("tracked Herdr launch requires a Git repository")
 	}
 
 	if err := e.EnsureImage(ctx.Scope); err != nil {

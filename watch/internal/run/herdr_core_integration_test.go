@@ -71,7 +71,9 @@ func startIsolatedCore(t *testing.T) *isolatedCore {
 	for k, v := range map[string]string{
 		"HOME": dir, "XDG_DATA_HOME": dir + "/data", "XDG_STATE_HOME": dir + "/state",
 		"XDG_CONFIG_HOME": dir + "/config", "XDG_RUNTIME_DIR": dir, "XDG_CACHE_HOME": dir + "/cache",
-		"HC_SESSION": "test", "HC_TEST_ISOLATED": "1", "SHELL": "/bin/sh", "TERM": "xterm-256color",
+		// An inherited socket takes precedence over the isolated session,
+		// including for restart and the cleanup stop.
+		"HC_SOCKET": "", "HC_SESSION": "test", "HC_TEST_ISOLATED": "1", "SHELL": "/bin/sh", "TERM": "xterm-256color",
 		"HC_TERMINAL_ID": "", "HC_TERMINAL_SOCKET": "", "TMUX": "", "TMUX_PANE": "",
 	} {
 		t.Setenv(k, v)
@@ -193,7 +195,6 @@ func TestHerdrCoreDuplicateRefineName(t *testing.T) {
 // also records the `get --json` shape the lookup parses: `labels` is an object of
 // string values.
 func TestHerdrCoreSpaceLabel(t *testing.T) {
-	t.Setenv("HC_SOCKET", "")
 	c := startIsolatedCore(t)
 	const space = "s3"
 
