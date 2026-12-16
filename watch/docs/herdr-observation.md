@@ -49,13 +49,113 @@ proves local ownership, workflow success or permission to act. Operational
 callers still use their own launch checks and the bounded single-terminal
 `herdr.Probe`.
 
+## One subscription
+
+The daemon makes the only `herdr.Observe` call (`internal/daemon/daemon.go`).
+Status, widgets and menus read the daemon's snapshot (`projectHerdr`), so no
+terminal, widget or menu starts a subprocess, a poll or a second subscription.
+A viewer has no launch or mutation rights: the observer sends only `hello`,
+`machine.list`, `events.subscribe` and `terminal.list`.
+`TestObserveSingleSubscriptionServesReads` pins this. The reaper's
+`herdr.LiveLaunches` sweep keeps its own bounded snapshot, once per sweep.
+
+## Binding to a verified launch
+
+`herdr.Bind(view, address, identity, epoch)` is pure. It judges the one terminal
+observed at `address` against an identity the caller verified through
+`herdr.Inspect` (#1678), and returns a `Binding` of three closed sets and a
+turn count. Each set has an `unknown` zero value and a `String()` that reads
+`unknown` for anything outside it. None has a value meaning merged, safe to
+terminate or workflow succeeded.
+
+- Program: `unknown`, `none`, `cleared`, `working`, `blocked`, `idle`, `done`,
+  `failed`. A live terminal that reported once and cleared its status is
+  `cleared`. A terminal that never reported, or is not live, is `none`. A Core
+  report state of `error` is `failed`, and any unrecognized state is `unknown`.
+  `Turn` is separate, and `done` describes a turn, not the process.
+- Lifecycle: `unknown`, `live`, `lost`, `finished`, `restarted`, `replaced`,
+  `removed`. Another `created_ms` or name at the address is `replaced`. A live
+  terminal with another pid is `restarted`. No row is `removed`. The pid is
+  compared only while the terminal is live.
+- Verdict: `unknown`, `bound`, `reverify`, `degraded`, `refused`.
+
+The verdict is the first rule that applies:
+
+1. A remote address (it contains `/`) or an invalid locator is `refused`, even
+   when every other field matches.
+2. An incomplete identity (a zero address, name, `created_ms` or pid) is
+   `unknown`.
+3. An identity for another address is `refused`: nothing verified this
+   terminal, whatever its labels say.
+4. A stale observation is `degraded`, with the last observed lifecycle.
+5. Epoch 0, never subscribed, is `unknown`. It has no terminals, so it carries
+   no lifecycle, program or turn (an empty map is not evidence of `removed`),
+   and a stale one is `degraded` with none either.
+6. A verification stamped with another epoch, older or newer, is `reverify`.
+7. A lifecycle of `restarted`, `replaced` or `removed` is `unknown` with that
+   lifecycle stated.
+8. Otherwise `bound`. A `lost` or `finished` terminal stays `bound`, because
+   its lifecycle already says the launch is over.
+
+`refused` is only for remote, unrelated or unverified terminals. The program
+and turn of a restarted, replaced or removed row, and of a `refused` or
+`unknown` identity, are not reported: another process's report is not this
+launch's. Labels, title, template and program status never decide a verdict.
+Restart detection compares the pid, and the pid is compared as a full-width
+integer, never narrowed to 32 bits. A restarted process that gets the same pid
+back is therefore invisible to `Bind`, so the caller (#1683) must also re-check
+the process start time (the #1678 `HostProcess` evidence) before acting on
+`bound`. `Identity.Instance` is not compared: the caller's own #1678
+verification owns it.
+
+`Observation.Epoch` counts from 1 per observer and advances on every
+successful `events.subscribe`: a reconnect, the five minute resync and a change
+of the peer set all count. It is meaningful only within one observer, so never
+persist it or compare it across daemon restarts. `Bind` takes a bare epoch, so
+stamp the observation's current `Epoch` first, then run the verification read
+(`herdr.Inspect`), then call `Bind` with that stamp. A reconnect in between
+then leaves the stamp older than the read, which `Bind` answers with
+`reverify`. Stamping after the read could bind across a reconnect. After a
+`reverify`, verify again with a new stamp. `bind.go` ships with no caller until
+#1683.
+
+## Counters
+
+`Observation.Stats` holds counts and one duration, never an address, path or
+Core identity. The observer goroutine maintains them and stamps them on each
+published view, and they are not part of `pkg/watch.HerdrView`.
+
+| Field | Meaning |
+|---|---|
+| `Wakeups` | Notifications accepted as liveness evidence. Replays are not counted. |
+| `SnapshotRequests` | `events.subscribe` requests sent. |
+| `MachineLists` | `machine.list` requests sent, by the subscription and by each periodic machine check. |
+| `TerminalLists` | `terminal.list` peer mirror checks started. |
+| `Missed` | `missed` notifications at or above the current sequence. |
+| `Duplicates` | `event` notifications at or below the current sequence. |
+| `Reconnects` | Subscription dials after the observer's first, whatever ended the previous session. |
+| `Converge` | Time from the end of the last connected session, or the observer's start, to the latest fresh snapshot published. |
+
 ## Verification
 
 Run `go test -race ./internal/herdr` in `watch/` for controlled disconnects,
-gaps, missed snapshots, stale replays, burst delivery and slow consumers.
-On Linux, set `CENCI_TEST_HERDR_CORE` to the absolute path of the pinned
-binary and run `go test -count=1 -v -run '^TestHerdrCoreObservations$' ./internal/run`.
-This starts two disposable Core sessions over local pipes. It compares ten
-local CLI probes with ten reads of one shared observation, times a status
-change and a restart, removes the peer and verifies the program survives
-viewer cancellation. The reporters emit OSC 7501 without a Watch hook.
+gaps, missed snapshots, stale replays, duplicates, burst delivery, slow
+consumers and the binding rules. On Linux, set `CENCI_TEST_HERDR_CORE` to the
+absolute path of the pinned binary and run, from `watch/`:
+
+```sh
+CENCI_TEST_HERDR_CORE=<abs path to herdr-core 0.1.23> go test -count=1 -v -run '^TestHerdrCoreObservations$' ./internal/run
+go test -count=1 -v -run 'TestObserveCostComparison' ./internal/herdr
+```
+
+The first starts two disposable Core sessions over local pipes. It compares
+ten local CLI probes with ten reads of one shared observation and logs the
+stream's `Stats` around them. It binds a reporter without a hook, expects
+`reverify` after `server restart` and `bound` after a fresh verification,
+checks that an exited program reports `finished` or `removed` and that a new
+terminal never binds to the earlier identity, times a status change and a
+restart, and removes the peer. It also verifies the program survives viewer
+cancellation, then stops and restarts Core to see the stream go stale and
+converge, logging `Converge` for the restart and the failed connection. The
+reporters emit OSC 7501 without a Watch hook. The second logs `Stats` for idle,
+burst, dropped event, reconnect and restart phases.
