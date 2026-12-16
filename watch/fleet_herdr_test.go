@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,14 @@ func TestHerdrCoreFleetCLI(t *testing.T) {
 	if err := os.Symlink(core, filepath.Join(bin, "herdr-core")); err != nil {
 		t.Fatal(err)
 	}
+	// Core 0.1.23 imports a login shell's PATH. Without this profile a
+	// system cenci can receive the worker request, or a real container
+	// runtime can receive the launch probe even when the fake agent ran.
+	path := bin + ":/usr/bin:/bin"
+	profile := "export PATH=" + exectest.ShellQuote(path) + "\n"
+	if err := os.WriteFile(filepath.Join(dir, ".profile"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// Answer the launcher's daemon liveness dial without starting a daemon.
 	events, err := net.Listen("unix", filepath.Join(dir, watch.EventSocketBasename))
 	if err != nil {
@@ -61,13 +70,16 @@ set -eu
 export XDG_STATE_HOME="$PWD/.git"
 [ "$1" = open ] || exec `+exectest.ShellQuote(binaryPath)+` "$@"
 printf '%s\n' "$CENCI_RUN_LAUNCH_ID" "$HC_TERMINAL_ID" "$PWD" "$@" >> "$PWD/.git/starts"
-printf '%s\n' "$$" > "$PWD/.git/agent-pid"
+# Publish the PID only once the runtime probe can read the entire line.
+printf '%s\n' "$$" > "$PWD/.git/agent-pid.tmp"
+mv "$PWD/.git/agent-pid.tmp" "$PWD/.git/agent-pid"
 exec /bin/sleep 120
 `)
 	for _, name := range []string{"docker", "podman"} {
 		exectest.WriteExecutable(t, filepath.Join(bin, name), `#!/bin/sh
 set -eu
 [ "$1 $2 $3 $4" = "exec -u dev codex-cenci-worker-checkout" ] || exit 1
+[ ! -e "$PWD/.git/runtime-offline" ] || exit 1
 read -r id < "$PWD/.git/starts"
 read -r pid < "$PWD/.git/agent-pid"
 [ "$9" = "$id" ] || exit 1
@@ -81,7 +93,7 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 		cmd := exec.CommandContext(ctx, exe, args...)
 		cmd.Dir, cmd.WaitDelay = dir, time.Second
 		cmd.Env = []string{
-			"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + dir, "SHELL=/bin/sh", "TERM=xterm-256color",
+			"PATH=" + path, "HOME=" + dir, "SHELL=/bin/sh", "TERM=xterm-256color",
 			"XDG_DATA_HOME=" + dir + "/data", "XDG_STATE_HOME=" + dir + "/state",
 			"XDG_CONFIG_HOME=" + dir + "/config", "XDG_RUNTIME_DIR=" + dir, "XDG_CACHE_HOME=" + dir + "/cache",
 			"HC_SESSION=" + session, "HC_TEST_ISOLATED=1", "CENCI_SOCKET_DIR=" + dir, "GIT_CONFIG_NOSYSTEM=1",
@@ -94,6 +106,7 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 		}
 		return out
 	}
+	t.Logf("herdr-core --version: %s", bytes.TrimSpace(run(0, "test", core, "--version")))
 	run(0, "test", core, "server", "start")
 	t.Cleanup(func() { run(0, "test", core, "server", "stop") })
 	repos := map[string]string{}
@@ -120,6 +133,15 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 			t.Fatalf("peer did not connect: %s", raw)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+	// Check the worker's own environment over the real connection before
+	// running any command by name. The controller's PATH proves nothing here.
+	for _, peer := range peers {
+		out := run(0, "test", core, "exec", "--on", peer.Name, "--cwd", repos[peer.Name],
+			"--", "/bin/sh", "-ec", "command -v cenci; command -v herdr-core; command -v podman; command -v docker")
+		if string(out) != bin+"/cenci\n"+bin+"/herdr-core\n"+bin+"/podman\n"+bin+"/docker\n" {
+			t.Fatalf("worker %s did not resolve the isolated executables: %q", peer.Name, out)
+		}
 	}
 	cfg := filepath.Join(dir, "config", "cenci", "fleet.json")
 	if err := os.MkdirAll(filepath.Dir(cfg), 0o700); err != nil {
@@ -155,7 +177,7 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 	if json.Unmarshal(raw, &first) != nil || first.Worker != "box" || (first.State != "active" && first.State != "pending") {
 		t.Fatalf("expected a remote launch: %s", raw)
 	}
-	waitForFile(t, filepath.Join(repo, ".git", "agent-pid"), 5*time.Second)
+	waitForFleetAgent(t, repo)
 	raw = run(0, "test", binaryPath, args...)
 	if json.Unmarshal(raw, &second) != nil || second.Worker != "box" || second.State != "active" ||
 		!herdr.ValidLocator("box", false, second.Terminal) || (first.State == "active" && second != first) {
@@ -163,13 +185,27 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 	}
 	address := strings.TrimPrefix(second.Terminal, "box/")
 	t.Cleanup(func() { run(0, "box", core, "kill", address) })
+	// A live Core terminal alone cannot substitute for launch-process
+	// evidence. Lose just that probe, then recover the original assignment.
+	offline := filepath.Join(repo, ".git", "runtime-offline")
+	if err := os.WriteFile(offline, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var unknown ticket
+	raw = run(1, "test", binaryPath, args...)
+	if json.Unmarshal(raw, &unknown) != nil || unknown.Worker != "box" || unknown.State != "unknown" || unknown.Terminal != "" {
+		t.Fatalf("unavailable runtime should retain the claim without a terminal: %s", raw)
+	}
+	if err := os.Remove(offline); err != nil {
+		t.Fatal(err)
+	}
 	args[3] = "43"
 	var third ticket
 	raw = run(0, "test", binaryPath, args...)
 	if json.Unmarshal(raw, &third) != nil || third.Worker != "spare" || (third.State != "active" && third.State != "pending") {
 		t.Fatalf("new ticket did not use the free worker: %s", raw)
 	}
-	waitForFile(t, filepath.Join(repos["spare"], ".git", "agent-pid"), 5*time.Second)
+	waitForFleetAgent(t, repos["spare"])
 	var status struct {
 		Assignments []ticket
 		Workers     []struct{ Used int }
@@ -214,4 +250,32 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 	if err != nil || len(id) != 32 || argv != address+"\n"+repo+"\nopen\n--agent\ncodex\n--\n$cenci:implement 42\n" {
 		t.Fatalf("expected one sandbox start with a launch ID on the requested checkout: %v, %q", err, starts)
 	}
+}
+
+// Wait only for the test agent to finish exec. The repeat request and the
+// worker's production identity checks must succeed on their first attempt.
+func waitForFleetAgent(t *testing.T, repo string) {
+	t.Helper()
+	path := filepath.Join(repo, ".git", "agent-pid")
+	waitForFile(t, path, 5*time.Second)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSuffix(string(data), "\n"))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid agent PID in %s: %q", path, data)
+	}
+	want, err := os.Stat("/bin/sleep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := fmt.Sprintf("/proc/%d/exe", pid)
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); {
+		if got, err := os.Stat(exe); err == nil && os.SameFile(got, want) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("test agent %d did not exec /bin/sleep", pid)
 }
