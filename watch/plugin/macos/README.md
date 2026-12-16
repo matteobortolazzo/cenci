@@ -252,5 +252,64 @@ command lines and paths.
   other platforms, Node can run the embedded JavaScript with a simulated
   Foundation bridge. Both paths use fixture agents and fake application
   commands for the install, upgrade, removal and focus checks.
-  [Installed Mac verification](https://github.com/matteobortolazzo/cenci/issues/1749)
-  covers the live menu, machine connections, sleep and login separately.
+  [Installed Mac verification](#installed-mac-verification) records the
+  live menu, machine connections, sleep and login checks.
+
+## Installed Mac verification
+
+The owner ran this installed check for
+[#1749](https://github.com/matteobortolazzo/cenci/issues/1749) on 2026-12-15,
+attended, on their own Mac with Herdr Desktop connected to other machines.
+An agent session on the same Mac read `cenci status`, `cenci widget-json`,
+`cenci dispatch status`, the plugin output and launchd. The owner compared
+the live menu with Desktop. They reported the transition and login checks
+as one summary, without per-step notes. A row says which source it relies
+on, and a step nobody recorded is `not observed`.
+
+- macOS: 27.2.1 (arm64)
+- Herdr Core: 0.1.23
+- Herdr Desktop: 0.1.21
+- SwiftBar: 2.1.1
+- cenci: cenci-watch 2.101.2, a release (`cenci-watch/v2.101.2`)
+- Install: an upgrade from cenci-watch 0.57.0. The daemon previously ran
+  unsupervised. This run installed the launchd service.
+
+Fixture legend:
+
+- **This Mac**: the Mac that runs Desktop, Watch and SwiftBar.
+- `box-a`: a connected machine running Claude Code and Codex agents.
+- `box-b`: a second connected machine.
+
+Hostnames, account names, repository names, terminal content, screenshots
+of work, credentials and transcripts are excluded from this record.
+
+| Scenario | Outcome |
+|---|---|
+| Startup after install or upgrade | pass — after the upgrade, `cenci version` printed `cenci 2.101.2`, `cenci daemon service-status` printed `service: enabled`, and SwiftBar showed the item after `install.sh` |
+| Watch reads the same Core instance as Desktop | pass — `cenci widget-json` contained a `herdr` object with no `HC_SESSION` or `HC_SOCKET` set, and the owner confirmed the machines matched Desktop |
+| Persistence across a login or restart through the launchd service | pass — the owner reported the menu returned after a login; the service is loaded under launchd as `io.github.matteobortolazzo.cenci-watch` |
+| A local agent | pass — **This Mac** listed `Working · t4 · claude-code`, matching `cenci status` |
+| Agents on two connected machines, with totals and attention per machine | pass — the menu read `H 0/7`, with **This Mac** at `0/1` and `box-a` at `0/6 need attention`; the owner reported `box-b` connected and listed too, but its totals were not recorded |
+| A non-cenci agent started directly by Herdr | pass — a Codex agent appeared on `box-a` as `codex` (idle), and the owner confirmed it |
+| A remote-only view | not observed (This Mac always had a local agent during the run) |
+| Colliding short terminal addresses on different machines | not observed (no two machines used the same short address during the run) |
+| `(helper)` tags and unrelated shells | pass — helper rows on `box-a` carried `(helper)` next to their root agent on the same terminal, and no plain shell appeared as an agent row (no shell was compared with Desktop) |
+| Blocked, working and `Done` states compared with Desktop | pass — `Working` and `Done` rows appeared on This Mac and `box-a`; the owner reported a blocked agent matched Desktop during the blocked-to-running check |
+| A remote agent going from blocked to running | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Disconnecting one machine while another is still used | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Reconnecting | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Sleep and wake | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Core restart | pass — the owner reported the menu recovered; whether it showed `H ?` while Core was offline was not recorded |
+| Machine removal | pass — the owner reported the menu followed Desktop; whether the removed machine was added back afterward was not recorded |
+| Stale markers (`Unknown (stale)`, trailing `?`, `H ?`) | not observed (the owner's summary did not name the markers seen) |
+| Recovery without duplicate rows | not observed (the owner's summary did not itemize a duplicate check) |
+| Focus or locator on a local row and on a remote row | not observed (`~/.local/bin/herdr-app` is installed, but no click was recorded) |
+| No cenci on a remote host | not observed (whether `box-a` or `box-b` runs cenci was not recorded) |
+| No local delivery runner | pass — `cenci dispatch status` printed `Not enrolled` for the repository, and no `cenci run`, `dispatch` or `babysit` process ran on This Mac |
+| No tmux or Docker-in-Docker on the Mac | not observed (Docker is not installed, but tmux is installed on This Mac) |
+| No remote work signaled or controlled | pass — `cenci status` showed `Dispatch loop: disabled` and `babysit: none`, with nothing dispatched |
+| Observed remote agents add no slots to `cenci dispatch status`'s capacity line | pass — with 9 Herdr agents observed, the line read `capacity: 0/3 slots` |
+
+### Differences
+
+None observed.
