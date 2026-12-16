@@ -1,12 +1,14 @@
 package localmode
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 func writeFleet(t *testing.T, body string) string {
@@ -167,6 +169,35 @@ func TestReadSessionUnreadableFileIsEmpty(t *testing.T) {
 				t.Fatalf("ReadSession = %q, want empty", got)
 			}
 		})
+	}
+}
+
+// The decisions the shared defaults give localmode (#1809): an omitted value, an
+// explicit denial, a legacy alias and a value setup would accept but localmode
+// holds.
+func TestParseSetupDefaultDecisions(t *testing.T) {
+	raw := func(s string) json.RawMessage { return json.RawMessage(s) }
+	for name, tc := range map[string]struct {
+		mode, agent, plan json.RawMessage
+		wantMode          string
+		wantAgent         string
+		wantHold          string
+	}{
+		"omitted agent takes the default": {raw(`"pr-only"`), nil, nil, setupdefaults.ModePROnly, setupdefaults.DefaultAgent, ""},
+		"explicit off denies":             {raw(`"off"`), nil, nil, setupdefaults.ModeOff, setupdefaults.DefaultAgent, "local mode off"},
+		"legacy entry with no mode":       {nil, nil, nil, setupdefaults.UnsetEnrollmentMode, "", ""},
+		"inherit is not a local agent":    {raw(`"pr-only"`), raw(`"inherit"`), nil, setupdefaults.ModeOff, "", `invalid local agent "inherit"`},
+		"inherit is not a stage agent":    {raw(`"pr-only"`), nil, raw(`"inherit"`), setupdefaults.ModeOff, setupdefaults.DefaultAgent, "invalid local planning agent (expected claude or codex)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := Parse(tc.mode, tc.agent, tc.plan)
+			if p.Mode != tc.wantMode || p.Agent != tc.wantAgent || p.WorkHold() != tc.wantHold {
+				t.Fatalf("Parse = %+v (hold %q), want mode %q agent %q hold %q", p, p.WorkHold(), tc.wantMode, tc.wantAgent, tc.wantHold)
+			}
+		})
+	}
+	if got := (Index{}).For("o/unknown"); got != (Policy{Mode: setupdefaults.UnsetEnrollmentMode}) {
+		t.Fatalf("an unknown repo = %+v, want the unset-enrollment mode", got)
 	}
 }
 

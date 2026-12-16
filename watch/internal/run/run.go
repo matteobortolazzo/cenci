@@ -15,6 +15,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
@@ -79,7 +80,7 @@ type Opts struct {
 	// numeric window-name prefix (babysit's ci-repair argument leads with the
 	// PR number for that reason, #1455).
 	Ticket  string
-	Agent   string // --agent; empty falls back to config defaultAgent then "claude"
+	Agent   string // --agent; empty falls back to config defaultAgent then setupdefaults.DefaultAgent
 	Sandbox bool   // resolved --sandbox value; only honored when SandboxSet
 	// SandboxSet is whether --sandbox/--no-sandbox was passed (flag > config).
 	SandboxSet bool
@@ -264,13 +265,13 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		return err
 	}
 
-	// 1. Resolve agent: flag > config defaultAgent > "claude".
+	// 1. Resolve agent: flag > config defaultAgent > setupdefaults.DefaultAgent.
 	agent := strings.TrimSpace(opts.Agent)
 	if agent == "" {
 		agent = cfg.DefaultAgent
 	}
 	if agent == "" {
-		agent = "claude"
+		agent = setupdefaults.DefaultAgent
 	}
 	// A disabled agent is refused before sandbox resolution or session lookup.
 	// BuildCommand repeats the check so it protects its other callers too.
@@ -288,7 +289,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	case cfg.Sandbox != nil:
 		sandbox, sandboxSource = *cfg.Sandbox, `by "sandbox": true in `+cfg.configRef()
 	default:
-		sandbox, sandboxSource = true, "by the sandbox-on default (#98)"
+		sandbox, sandboxSource = setupdefaults.LaunchInSandbox(nil), "by the sandbox-on default (#98)"
 	}
 
 	// The Remote Control request (#1645, #1703) is resolved, refused or declined,
@@ -345,7 +346,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	// ErrWindowSpawned. Dry-run never probes, sandbox launches rely on boot-time
 	// provisioning, and user-defined workflows declare no adapter.
 	var hostProfile string
-	if !sandbox && agent == "codex" && (!opts.DryRun || opts.Backend == "herdr") {
+	if !sandbox && agent == setupdefaults.AgentCodex && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
 			hostProfile, err = opts.hostCodexProfile(argv[0], adapter)
 			if err != nil {
@@ -744,7 +745,7 @@ func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent stri
 		return unsupported("without the sandbox (--no-sandbox)")
 	case !sandbox:
 		return unsupported(`without the sandbox ("sandbox": false in ` + cfg.configRef() + ")")
-	case agent != "claude":
+	case agent != setupdefaults.AgentClaude:
 		return unsupported(fmt.Sprintf("with agent %q (Claude only)", agent))
 	case !remoteControlWorkflow(opts.Workflow):
 		return unsupported(fmt.Sprintf("with workflow %q (refine and implement only)", opts.Workflow))

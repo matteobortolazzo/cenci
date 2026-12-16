@@ -101,7 +101,11 @@ For an enrolled repo, change the clients without changing its mode, capacity, or
 cenci autonomy setup --plan-agent codex --implement-agent claude --yes
 ```
 
+With `--yes` this needs an enrolled repo that already records a valid mode; with none recorded (a legacy entry or an invalid mode) setup exits 2, so pass `--mode` (and `--capacity` or `--agent` as needed).
+
 Either override can be set independently. Use `inherit` to remove one and fall back to the existing agent selection. Without overrides, `--agent` still selects the shared client as before. Status shows the effective planning and implementation defaults (before any per-ticket selection or budget fallback used by legacy dispatch). Codex can plan a split run, but automated Codex implementation of a handed-off plan is unsupported. Client selection grants no permission to merge.
+
+The setup command, dispatch config, readiness, local mode policy and `cenci run` (including its built-in default agent) take their defaults from `internal/setupdefaults`; a test fails when any of those files spells a mode, client or stage-client default as a literal of its own. The [setup controls inventory](../docs/configuration-defaults.md) lists every control with its owner, default and disposition. An omitted value takes that default, an explicit denial is kept, and a legacy alias keeps its existing behavior. `dispatch.repos[].session` (and the legacy top-level `dispatch.session`) is never back-filled by these defaults.
 
 Local choices live in the host's cenci config under `dispatch.repos[]`. Shared planning and merge policy come from the remote-confirmed default branch. The status report identifies which prerequisite held the runner. `cenci autonomy status` runs only on the host; inside the sandbox it prints the host command and exits 1. `cenci up` and `cenci dispatch status` print one `<repo> mode:` line per enrolled repo from local config alone (no GitHub, container-runtime or daemon probe): a local hold reads `not ready (<reason>)`, and anything else reads `not checked (<mode> configured; run cenci autonomy status)` until `cenci autonomy status` verifies the prerequisites. [Setup and pilot evidence](../docs/autonomous-loop.md#claude-code-quick-start)
 
@@ -1018,6 +1022,8 @@ spawn into a grouped session (non-zero exit, no window created). Pass an ungroup
 `--session` to target a specific session.
 
 ### Configuration
+
+The built-in defaults for the client and the sandbox launch come from `internal/setupdefaults`; [`docs/configuration-defaults.md`](../docs/configuration-defaults.md) lists each control with its owner and default. `dispatch.repos[].session` is never back-filled by them.
 
 Every Codex workflow launches in Default mode, on both the host and in the
 sandbox: `cenci run <workflow> <target> --agent codex` sends the bare prompt
@@ -2967,6 +2973,8 @@ dependency touching shared files), so there's little practical benefit to
 planning before a dependency resolves.
 
 ### Configuration
+
+The defaults below for the mode, client and host capacity come from `internal/setupdefaults`; [`docs/configuration-defaults.md`](../docs/configuration-defaults.md) lists each control with its owner and default. `dispatch.repos[].session` (and the legacy `dispatch.session`) is never back-filled by them.
 
 Dispatch reads the same `config.json` as `run`, under a top-level `"dispatch"` block
 (defaults apply when it is absent):

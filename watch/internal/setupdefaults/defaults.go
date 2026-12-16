@@ -9,6 +9,7 @@ package setupdefaults
 import (
 	"cmp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -41,8 +42,8 @@ const (
 	DispositionDerived  Disposition = "derived"
 )
 
-// Delivery modes. Copied from internal/localmode, which #1809 makes consume
-// these.
+// Delivery modes. internal/localmode aliases these constants, so this package
+// is the one definition.
 const (
 	ModeLegacy            = "legacy"
 	ModeOff               = "off"
@@ -56,6 +57,47 @@ const (
 	AgentCodex   = "codex"
 	AgentInherit = "inherit"
 )
+
+// The defaults the consumers (autonomy setup, localmode, dispatch, readiness,
+// run) read from here instead of declaring their own.
+const (
+	// DefaultAgent is the client when none is recorded or given.
+	DefaultAgent = AgentClaude
+	// DefaultStageAgent is the plan or implement client when none is recorded:
+	// the stage follows the repository client.
+	DefaultStageAgent = AgentInherit
+	// DefaultSandboxLaunch is whether a run launches in the sandbox when neither
+	// the flag nor the host `sandbox` key says otherwise.
+	DefaultSandboxLaunch = true
+	// UnsetEnrollmentMode is the mode of an enrollment that records none, and of a
+	// repository with no enrollment: the legacy, unrestricted profile.
+	UnsetEnrollmentMode = ModeLegacy
+	// DefaultPromptMode is the mode the interactive setup prompt offers when no
+	// valid mode is recorded. It is off, never a mode that enables unattended
+	// work, so pressing Enter cannot widen anything.
+	DefaultPromptMode = ModeOff
+)
+
+// ValidMode reports whether s is a mode a setup can record.
+func ValidMode(s string) bool {
+	return s == ModeOff || s == ModePROnly || s == ModeEligibleAutomerge
+}
+
+// ValidAgent reports whether s names a client.
+func ValidAgent(s string) bool { return s == AgentClaude || s == AgentCodex }
+
+// ValidStageAgent reports whether s is a plan or implement client: a client, or
+// inherit.
+func ValidStageAgent(s string) bool { return ValidAgent(s) || s == AgentInherit }
+
+// LaunchInSandbox reports whether a run launches in the sandbox given the host
+// `sandbox` key, where nil is an unset key.
+func LaunchInSandbox(host *bool) bool {
+	if host == nil {
+		return DefaultSandboxLaunch
+	}
+	return *host
+}
 
 // Terminal runtimes, the values of `cenci run --backend`.
 const (
@@ -144,23 +186,23 @@ func buildTable() []Row {
 	)
 	rows := []Row{
 		{Key: "automerge.enabled", Scope: host, Default: "false", Disposition: advanced},
-		{Key: "defaultAgent", Scope: host, Default: AgentClaude, Disposition: advanced},
+		{Key: "defaultAgent", Scope: host, Default: DefaultAgent, Disposition: advanced},
 		{Key: "dispatch.agentBudgetFloors", Scope: host, Default: "", Disposition: advanced},
 		{Key: "dispatch.agentLimits", Scope: host, Default: "", Disposition: advanced},
-		{Key: "dispatch.concurrencyCap", Scope: host, Default: "3", Disposition: advanced},
-		{Key: "dispatch.defaultAgent", Scope: host, Default: AgentClaude, Disposition: advanced},
+		{Key: "dispatch.concurrencyCap", Scope: host, Default: strconv.Itoa(DefaultHostCapacity), Disposition: advanced},
+		{Key: "dispatch.defaultAgent", Scope: host, Default: DefaultAgent, Disposition: advanced},
 		{Key: "dispatch.loopEnabled", Scope: host, Default: "false", Disposition: advanced},
 		{Key: "dispatch.model", Scope: host, Default: "", Disposition: advanced},
 		{Key: "dispatch.planRefined", Scope: host, Default: "false", Disposition: advanced, Grant: GrantUnattendedWrites},
-		{Key: "dispatch.repos[].agent", Scope: host, Default: AgentClaude, Disposition: keep},
+		{Key: "dispatch.repos[].agent", Scope: host, Default: DefaultAgent, Disposition: keep},
 		{Key: "dispatch.repos[].concurrencyCap", Scope: host, Default: "", Disposition: advanced},
-		{Key: "dispatch.repos[].implementAgent", Scope: host, Default: AgentInherit, Disposition: advanced},
+		{Key: "dispatch.repos[].implementAgent", Scope: host, Default: DefaultStageAgent, Disposition: advanced},
 		{Key: "dispatch.repos[].mode", Scope: host, Default: ModePROnly, Disposition: keep, Prompt: PromptDelivery},
-		{Key: "dispatch.repos[].planAgent", Scope: host, Default: AgentInherit, Disposition: advanced},
+		{Key: "dispatch.repos[].planAgent", Scope: host, Default: DefaultStageAgent, Disposition: advanced},
 		{Key: "dispatch.repos[].session", Scope: host, Default: DefaultSession, Disposition: keep},
 		{Key: "gateCommand", Scope: repo, Default: "", Disposition: derived},
 		{Key: "inheritHostPlugins", Scope: explicit, Default: "false", Disposition: advanced, Grant: GrantExternalPlugins},
-		{Key: "noSandbox", Scope: explicit, Default: "false", Disposition: advanced},
+		{Key: "noSandbox", Scope: explicit, Default: strconv.FormatBool(!DefaultSandboxLaunch), Disposition: advanced},
 		{Key: "planning.attended", Scope: host, Default: "false", Disposition: advanced},
 		{Key: "refinement.automerge", Scope: repo, Default: RefinementAutomergeOff, Disposition: advanced, Grant: GrantBroaderTrust},
 		{Key: "refinement.confirmBeforeApply", Scope: repo, Default: "false", Disposition: advanced},

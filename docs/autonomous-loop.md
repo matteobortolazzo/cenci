@@ -44,6 +44,8 @@ cenci autonomy setup --plan-agent codex --implement-agent claude --yes
 cenci autonomy status
 ```
 
+With `--yes` this needs an enrolled repo that already records a valid mode; with none recorded (a legacy entry or an invalid mode) setup exits 2, so pass `--mode` (and `--capacity` or `--agent` as needed).
+
 Update both cenci-watch and the cenci workflow plugin in the environments where
 the clients run before enabling split routing. Restart an older host daemon when
 setup reports that it does not support stage overrides.

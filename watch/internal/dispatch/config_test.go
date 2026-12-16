@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 // TestLoadConfigMergesModel locks in that a "model" key in the "dispatch"
@@ -1081,6 +1082,69 @@ func TestLoadConfig_RepairReserve_InvalidReturnsUnmergedDefaults(t *testing.T) {
 func TestDefaultConfig_ConcurrencyCapIsTheCapacityDefault(t *testing.T) {
 	if got := DefaultConfig().ConcurrencyCap; got != capacity.DefaultMachineCap {
 		t.Errorf("DefaultConfig().ConcurrencyCap = %d, want capacity.DefaultMachineCap (%d)", got, capacity.DefaultMachineCap)
+	}
+}
+
+// TestLoadConfig_SetupDefaults_OmittedDenialLegacy pins dispatch's actual
+// decision for an omitted value (the shared setupdefaults default), an explicit
+// denial (kept, never widened back to the default) and a legacy alias (the bare
+// daemonInterval, the legacy dispatch.session and the top-level defaultAgent,
+// none of which grants or fills anything).
+func TestLoadConfig_SetupDefaults_OmittedDenialLegacy(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		check     func(t *testing.T, cfg Config)
+	}{
+		{"omitted: no dispatch block takes the shared host defaults", `{}`, func(t *testing.T, cfg Config) {
+			if cfg.ConcurrencyCap != setupdefaults.DefaultHostCapacity {
+				t.Errorf("ConcurrencyCap = %d, want setupdefaults.DefaultHostCapacity (%d)", cfg.ConcurrencyCap, setupdefaults.DefaultHostCapacity)
+			}
+			if cfg.DefaultAgent != setupdefaults.DefaultAgent {
+				t.Errorf("DefaultAgent = %q, want setupdefaults.DefaultAgent (%q)", cfg.DefaultAgent, setupdefaults.DefaultAgent)
+			}
+		}},
+		{"denial: concurrencyCap 0 pauses and is kept", `{"dispatch":{"concurrencyCap":0}}`, func(t *testing.T, cfg Config) {
+			if cfg.ConcurrencyCap != 0 {
+				t.Errorf("ConcurrencyCap = %d, want 0 kept", cfg.ConcurrencyCap)
+			}
+		}},
+		{"denial: planRefined false stays off", `{"dispatch":{"planRefined":false}}`, func(t *testing.T, cfg Config) {
+			if cfg.PlanRefined {
+				t.Error("PlanRefined = true, want false")
+			}
+		}},
+		{"denial: loopEnabled false beats an interval", `{"dispatch":{"loopEnabled":false,"daemonInterval":"5m"}}`, func(t *testing.T, cfg Config) {
+			if cfg.LoopEnabled {
+				t.Error("LoopEnabled = true, want false")
+			}
+		}},
+		{"legacy: a bare daemonInterval does not enable the loop", `{"dispatch":{"daemonInterval":"5m"}}`, func(t *testing.T, cfg Config) {
+			if cfg.LoopEnabled || cfg.DaemonInterval != 5*time.Minute {
+				t.Errorf("LoopEnabled = %v, DaemonInterval = %s, want false and 5m", cfg.LoopEnabled, cfg.DaemonInterval)
+			}
+		}},
+		{"legacy: dispatch.session is detected and never back-filled", `{"dispatch":{"session":"old","repos":[{"repo":"o/r","dir":"/x"}]}}`, func(t *testing.T, cfg Config) {
+			if !cfg.LegacyTopLevelSession || len(cfg.Repos) != 1 || cfg.Repos[0].Session != "" {
+				t.Errorf("LegacyTopLevelSession = %v, repos = %+v, want detected with an empty repo session", cfg.LegacyTopLevelSession, cfg.Repos)
+			}
+		}},
+		{"legacy: a top-level defaultAgent is not read", `{"defaultAgent":"codex"}`, func(t *testing.T, cfg Config) {
+			if cfg.DefaultAgent != setupdefaults.DefaultAgent {
+				t.Errorf("DefaultAgent = %q, want %q", cfg.DefaultAgent, setupdefaults.DefaultAgent)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.json")
+			if err := os.WriteFile(path, []byte(tc.raw), 0o600); err != nil {
+				t.Fatalf("writing config: %v", err)
+			}
+			cfg, err := LoadConfig(path)
+			if err != nil {
+				t.Fatalf("LoadConfig: %v", err)
+			}
+			tc.check(t, cfg)
+		})
 	}
 }
 

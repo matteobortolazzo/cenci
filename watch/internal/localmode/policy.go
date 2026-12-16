@@ -9,13 +9,15 @@ import (
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
+// The modes are setupdefaults' constants, so the two can never drift.
 const (
-	Legacy            = "legacy"
-	Off               = "off"
-	PROnly            = "pr-only"
-	EligibleAutomerge = "eligible-automerge"
+	Legacy            = setupdefaults.ModeLegacy
+	Off               = setupdefaults.ModeOff
+	PROnly            = setupdefaults.ModePROnly
+	EligibleAutomerge = setupdefaults.ModeEligibleAutomerge
 )
 
 type Policy struct {
@@ -31,13 +33,13 @@ func (p Policy) HasStageAgents() bool { return p.PlanAgent != "" || p.ImplementA
 // Parse preserves the permissive legacy behavior only for an absent field. A
 // present null, empty string, or unrecognized value cannot grant permission.
 func Parse(mode, agent json.RawMessage, stages ...json.RawMessage) Policy {
-	p := Policy{Mode: Legacy}
+	p := Policy{Mode: setupdefaults.UnsetEnrollmentMode}
 	if len(mode) > 0 {
 		value, err := stringValue(mode)
 		switch {
 		case err != nil:
 			return Policy{Mode: Off, Invalid: "invalid local mode (expected a string)"}
-		case value == Off || value == PROnly || value == EligibleAutomerge:
+		case setupdefaults.ValidMode(value):
 			p.Mode = value
 		default:
 			return Policy{Mode: Off, Invalid: fmt.Sprintf("invalid local mode %q", value)}
@@ -48,13 +50,13 @@ func Parse(mode, agent json.RawMessage, stages ...json.RawMessage) Policy {
 		switch {
 		case err != nil:
 			return Policy{Mode: Off, Invalid: "invalid local agent (expected a string)"}
-		case value == "claude" || value == "codex":
+		case setupdefaults.ValidAgent(value):
 			p.Agent = value
 		default:
 			return Policy{Mode: Off, Invalid: fmt.Sprintf("invalid local agent %q", value)}
 		}
-	} else if p.Mode != Legacy {
-		p.Agent = "claude"
+	} else if p.Mode != setupdefaults.UnsetEnrollmentMode {
+		p.Agent = setupdefaults.DefaultAgent
 	}
 	for i, stage := range []struct {
 		name string
@@ -64,7 +66,9 @@ func Parse(mode, agent json.RawMessage, stages ...json.RawMessage) Policy {
 			continue
 		}
 		value, err := stringValue(stages[i])
-		if err != nil || (value != "claude" && value != "codex") {
+		// A stage client is stricter than setup's: `inherit` is not a client, so an
+		// unattended runner never reads it as one.
+		if err != nil || !setupdefaults.ValidAgent(value) {
 			p.Invalid = "invalid local " + stage.name + " agent (expected claude or codex)"
 			p.Mode = Off
 			return p
@@ -90,7 +94,7 @@ func (p Policy) WorkHold() string {
 		return p.Invalid
 	case p.Mode == Off:
 		return "local mode off"
-	case p.Agent == "codex" && !p.HasStageAgents():
+	case p.Agent == setupdefaults.AgentCodex && !p.HasStageAgents():
 		return "codex unattended handoff unverified"
 	}
 	return ""
@@ -123,7 +127,7 @@ func (index Index) For(repo string) Policy {
 	if p, ok := index[strings.ToLower(repo)]; ok {
 		return p
 	}
-	return Policy{Mode: Legacy}
+	return Policy{Mode: setupdefaults.UnsetEnrollmentMode}
 }
 
 // Read returns the selection for a detached supervisor. No config yet is a

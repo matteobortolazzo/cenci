@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -260,6 +261,55 @@ func TestRunNoSandboxForcesHost(t *testing.T) {
 	}
 	if !strings.Contains(cmd, "claude") {
 		t.Errorf("command = %q, want host claude launcher", cmd)
+	}
+}
+
+// TestRunSetupDefaultDecisions pins run's actual agent and sandbox decisions for
+// an omitted value (the shared setupdefaults defaults), an explicit denial (the
+// flag or the host `sandbox:false`, never widened back to the sandbox) and the
+// host `sandbox` boolean, which duplicates the run flag.
+func TestRunSetupDefaultDecisions(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name, config string
+		flag         *bool // --sandbox / --no-sandbox; nil when neither is passed
+		wantSandbox  bool
+		wantAgent    string
+	}{
+		{"omitted: no flag and no config launches claude in the sandbox", ``, nil, setupdefaults.LaunchInSandbox(nil), setupdefaults.DefaultAgent},
+		{"denial: --no-sandbox launches on the host", ``, &no, false, setupdefaults.DefaultAgent},
+		{"denial: config sandbox false launches on the host", `{"sandbox":false}`, nil, false, setupdefaults.DefaultAgent},
+		{"alias: config sandbox true launches in the sandbox", `{"sandbox":true}`, nil, true, setupdefaults.DefaultAgent},
+		{"alias: --sandbox overrides config sandbox false", `{"sandbox":false}`, &yes, true, setupdefaults.DefaultAgent},
+		{"alias: --no-sandbox overrides config sandbox true", `{"sandbox":true}`, &no, false, setupdefaults.DefaultAgent},
+		{"config defaultAgent beats the built-in default", `{"defaultAgent":"` + setupdefaults.AgentCodex + `"}`, nil, true, setupdefaults.AgentCodex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mockCtrl{session: "work"}
+			opts := noConfigOpts(t)
+			if tc.config != "" {
+				opts.ConfigPath = filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(opts.ConfigPath, []byte(tc.config), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts.Workflow, opts.Ticket, opts.DryRun = "implement", "40", true
+			var out bytes.Buffer
+			opts.Out = &out
+			if tc.flag != nil {
+				opts.SandboxSet, opts.Sandbox = true, *tc.flag
+			}
+			if err := Run(opts, m); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			got := out.String()
+			if sandboxed := strings.Contains(got, "cenci open"); sandboxed != tc.wantSandbox {
+				t.Errorf("sandbox launch = %v, want %v in %q", sandboxed, tc.wantSandbox, got)
+			}
+			if codex := strings.Contains(got, "codex"); codex != (tc.wantAgent == setupdefaults.AgentCodex) {
+				t.Errorf("agent = codex? %v, want %q in %q", codex, tc.wantAgent, got)
+			}
+		})
 	}
 }
 

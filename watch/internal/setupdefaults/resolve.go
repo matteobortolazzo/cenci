@@ -323,14 +323,6 @@ func sortedCopy(in []string) []string {
 	return out
 }
 
-func validMode(s string) bool {
-	return s == ModeOff || s == ModePROnly || s == ModeEligibleAutomerge
-}
-
-func validAgent(s string) bool { return s == AgentClaude || s == AgentCodex }
-
-func validStageAgent(s string) bool { return validAgent(s) || s == AgentInherit }
-
 // Top-level keys the repository and host files may hold, for the case-variant
 // check. A key in the other scope's list is a scope conflict, not unknown.
 var (
@@ -524,16 +516,16 @@ func (r *resolver) readEntry(e *enrollment) {
 		e.untrusted = true
 	}
 	var ok bool
-	if e.mode, ok = r.choice(e.entry, "mode", prefix+"mode", ScopeHost, validMode); !ok {
+	if e.mode, ok = r.choice(e.entry, "mode", prefix+"mode", ScopeHost, ValidMode); !ok {
 		e.untrusted = true
 	}
-	if e.agent, ok = r.choice(e.entry, "agent", prefix+"agent", ScopeHost, validAgent); !ok {
+	if e.agent, ok = r.choice(e.entry, "agent", prefix+"agent", ScopeHost, ValidAgent); !ok {
 		e.untrusted = true
 	}
-	if e.plan, ok = r.choice(e.entry, "planAgent", prefix+"planAgent", ScopeHost, validAgent); !ok {
+	if e.plan, ok = r.choice(e.entry, "planAgent", prefix+"planAgent", ScopeHost, ValidAgent); !ok {
 		e.untrusted = true
 	}
-	if e.implement, ok = r.choice(e.entry, "implementAgent", prefix+"implementAgent", ScopeHost, validAgent); !ok {
+	if e.implement, ok = r.choice(e.entry, "implementAgent", prefix+"implementAgent", ScopeHost, ValidAgent); !ok {
 		e.untrusted = true
 	}
 }
@@ -616,7 +608,7 @@ func (r *resolver) checkHostScope(host map[string]json.RawMessage) {
 func (r *resolver) mode(e enrollment) Setting[string] {
 	o := r.in.Overrides.Mode
 	switch {
-	case o != "" && !validMode(o):
+	case o != "" && !ValidMode(o):
 		r.add(DiagInvalidInput, "mode", ScopeExplicit)
 		return Setting[string]{Value: ModeOff, Source: SourceExplicit, Note: "invalid mode: delivery stays off"}
 	case e.untrusted:
@@ -630,7 +622,7 @@ func (r *resolver) mode(e enrollment) Setting[string] {
 	case e.count == 1 && e.mode != "":
 		return setting(e.mode, SourceExisting)
 	case e.count == 1:
-		return Setting[string]{Value: ModeLegacy, Source: SourceExisting, Note: "enrollment has no mode: kept as it is"}
+		return Setting[string]{Value: UnsetEnrollmentMode, Source: SourceExisting, Note: "enrollment has no mode: kept as it is"}
 	default:
 		return setting(ModePROnly, SourceDefault)
 	}
@@ -640,7 +632,7 @@ func (r *resolver) mode(e enrollment) Setting[string] {
 // then inherit. An invalid explicit value is reported and ignored.
 func (r *resolver) stageAgent(explicit, existing, diagKey string) Setting[string] {
 	if explicit != "" {
-		if validStageAgent(explicit) {
+		if ValidStageAgent(explicit) {
 			return setting(explicit, SourceExplicit)
 		}
 		r.add(DiagInvalidInput, diagKey, ScopeExplicit)
@@ -648,21 +640,21 @@ func (r *resolver) stageAgent(explicit, existing, diagKey string) Setting[string
 	if existing != "" {
 		return setting(existing, SourceExisting)
 	}
-	return setting(AgentInherit, SourceDefault)
+	return setting(DefaultStageAgent, SourceDefault)
 }
 
 // agent resolves the client: explicit, the enrollment, dispatch.defaultAgent, the
 // host defaultAgent, then claude. The host run config's defaultAgent is read here
 // although dispatch reads only its own key.
 func (r *resolver) agent(host map[string]json.RawMessage, e enrollment) Setting[string] {
-	dispatchAgent, _ := r.choice(e.dispatch, "defaultAgent", "dispatch.defaultAgent", ScopeHost, validAgent)
-	hostAgent, _ := r.choice(host, "defaultAgent", "defaultAgent", ScopeHost, validAgent)
+	dispatchAgent, _ := r.choice(e.dispatch, "defaultAgent", "dispatch.defaultAgent", ScopeHost, ValidAgent)
+	hostAgent, _ := r.choice(host, "defaultAgent", "defaultAgent", ScopeHost, ValidAgent)
 	if dispatchAgent != "" && hostAgent != "" && dispatchAgent != hostAgent {
 		r.add(DiagDefaultAgentConflict, "defaultAgent", ScopeHost)
 	}
 
 	if o := r.in.Overrides.Agent; o != "" {
-		if validAgent(o) {
+		if ValidAgent(o) {
 			return setting(o, SourceExplicit)
 		}
 		r.add(DiagInvalidInput, "agent", ScopeExplicit)
@@ -675,7 +667,7 @@ func (r *resolver) agent(host map[string]json.RawMessage, e enrollment) Setting[
 	case hostAgent != "":
 		return setting(hostAgent, SourceExisting)
 	default:
-		return setting(AgentClaude, SourceDefault)
+		return setting(DefaultAgent, SourceDefault)
 	}
 }
 
@@ -956,7 +948,7 @@ func (r *resolver) resolve() Resolution {
 	if enabled != TriAbsent {
 		out.Sandbox.Enabled.Source = SourceExisting
 	}
-	out.Sandbox.Launch = setting(true, SourceDefault)
+	out.Sandbox.Launch = setting(LaunchInSandbox(nil), SourceDefault)
 	if in.Overrides.NoSandbox {
 		out.Sandbox.Launch = setting(false, SourceExplicit)
 	}
