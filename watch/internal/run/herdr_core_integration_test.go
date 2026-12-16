@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -232,6 +233,13 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 
 	// A numbered run carries both the app space and the launch directory's
 	// repository digest. Keep a harmless client running while Core is queried.
+	socket := herdr.Endpoint()
+	if !strings.HasPrefix(socket, c.dir+"/") {
+		t.Fatalf("expected the disposable Core socket, got %q", socket)
+	}
+	t.Setenv("HC_SOCKET", socket)
+	t.Setenv("HC_TERMINAL_SOCKET", socket)
+	t.Setenv("CENCI_SANDBOX", "")
 	t.Setenv("HC_TERMINAL_ID", appReceipt.Address)
 	exectest.WriteExecutable(t, filepath.Join(c.bin, "cenci"), "#!/bin/sh\nexec sleep 600\n")
 	repo := rcRepo(t, "checkout", "git@github.com:Acme/Widgets.git")
@@ -251,6 +259,15 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 	// The placement is a valid but fictional container: the launch only records it.
 	t.Setenv("XDG_STATE_HOME", t.TempDir())
 	opts.Refine.Placement = func(string, string) (string, string, error) { return rcContainer, "docker", nil }
+	// Stand in for Desktop at the point where the launch has an address.
+	// Core itself owns the layout document, version checks and live terminal.
+	opts.Refine.Store = refinerun.New(refinerun.Dir(), refinerun.Options{Seams: refinerun.Seams{
+		Terminal: func(ctx context.Context, address string) (herdr.Terminal, herdr.Result) {
+			c.desktopDoc("doc.set", map[string]any{"name": "herdr-app", "version": 0,
+				"value": json.RawMessage(strings.ReplaceAll(tabLayout, "t1a2", address))})
+			return herdr.Inspect(ctx, address)
+		},
+	}})
 
 	out.Reset()
 	opts.DryRun = false
@@ -270,6 +287,42 @@ func TestHerdrCoreSpaceLabel(t *testing.T) {
 		record.Labels["cenci.repo"] != digest || record.Labels["cenci.agent"] != "claude" {
 		t.Errorf("launched terminal labels = %v (err %v), want the repo-scoped terminal name %s, repository and agent", record.Labels, err, rcHerdrRefineTerminal)
 	}
+	layout := c.desktopDoc("doc.get", map[string]any{"name": "herdr-app"})
+	want := strings.ReplaceAll(tabLayout, "t1a2", address)
+	checkTabLayout(t, layout, strings.Replace(want, `"name":""`, `"name":"42-refine"`, 1))
+}
+
+func (c *isolatedCore) desktopDoc(method string, params map[string]any) string {
+	c.t.Helper()
+	conn, err := net.DialTimeout("unix", herdr.Endpoint(), time.Second)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		c.t.Fatal(err)
+	}
+	enc, dec := json.NewEncoder(conn), json.NewDecoder(conn)
+	for id, call := range []string{"hello", method} {
+		args := params
+		if call == "hello" {
+			args = map[string]any{"generation": 1}
+		}
+		if err := enc.Encode(map[string]any{"jsonrpc": "2.0", "id": id, "method": call, "params": args}); err != nil {
+			c.t.Fatal(err)
+		}
+		var reply struct {
+			Result struct{ Value json.RawMessage }
+			Error  json.RawMessage
+		}
+		if err := dec.Decode(&reply); err != nil || reply.Error != nil {
+			c.t.Fatalf("%s: %v, RPC error %s", call, err, reply.Error)
+		}
+		if call == method {
+			return string(reply.Result.Value)
+		}
+	}
+	return ""
 }
 
 // coreTerminal is the part of a `get --json` reply these tests read.
