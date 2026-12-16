@@ -1934,3 +1934,32 @@ func TestResetTo_ANewTargetResumesTheSupervisorsLaunches(t *testing.T) {
 		t.Errorf("after the resumed tick: holdReason=%q ticks=%d, want none", s.HoldReason, s.TargetGoneTicks)
 	}
 }
+
+// #1848: the re-arm takes the repository the reset already resolved, so a reset
+// makes exactly one `gh repo view`, and still starts the supervisor it always did.
+func TestReset_ReArmMakesExactlyOneRepoLookup(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateFile(t, e.path, pausedState())
+	base := execGh
+	repoLookups := 0
+	execGh = func(args ...string) (string, string, error) {
+		if len(args) > 0 && args[0] == "repo" {
+			repoLookups++
+		}
+		return base(args...)
+	}
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_ = done()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+
+	if repoLookups != 1 {
+		t.Errorf("gh repo lookups = %d, want 1", repoLookups)
+	}
+	if len(e.started) != 1 {
+		t.Errorf("supervisor starts = %d, want 1", len(e.started))
+	}
+}
