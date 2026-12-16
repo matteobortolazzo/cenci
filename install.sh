@@ -357,6 +357,60 @@ codex_lists_plugin() {
 	grep -Eq "^$1@${MARKETPLACE_NAME}[[:space:]]+installed([[:space:],]|$)" <<<"$2"
 }
 
+# The client keeps each trusted hook's versioned PLUGIN_ROOT for the lifetime
+# of a session. Even a same-version "plugin add" can replace that directory.
+# A stale or unregistered cache can still be in use by an older session.
+codex_may_replace_hooks() {
+	local plugin="$1" list="$2" cache
+	case "$plugin" in
+	cenci | cenci-watch) ;;
+	*) return 1 ;;
+	esac
+	if codex_lists_plugin "$plugin" "$list"; then return 0; fi
+	cache="${CODEX_HOME:-$HOME/.codex}/plugins/cache/$MARKETPLACE_NAME/$plugin"
+	[ -e "$cache" ] || [ -L "$cache" ]
+}
+
+# Look only at process names, never arguments or environments. A shared
+# app-server can own hook paths even when no interactive CLI is visible.
+# Require our own row to distinguish an empty or filtered listing from idle.
+require_idle_codex() {
+	local processes pid uid state comm seen_self=0
+	local retry="cenci update"
+	if [ "$MODE" = install ]; then retry="the installer"; fi
+	local remedy="Close Codex and any shared app-server, then rerun $retry from a separate terminal. Keep Codex closed until it finishes."
+	local unknown="Codex: cannot verify whether hooks are in use. Check that ps works. $remedy"
+	processes="$(LC_ALL=C exec ps -A -ww -o pid= -o uid= -o state= -o comm= 2>/dev/null)" || die "$unknown"
+	while read -r pid uid state comm; do
+		if [[ ! "$pid" =~ ^[0-9]+$ || ! "$uid" =~ ^[0-9]+$ || -z "$state" || -z "$comm" ]]; then
+			die "$unknown"
+		fi
+		[ "$uid" = "$EUID" ] || continue
+		if [ "$pid" = "$$" ]; then seen_self=1; fi
+		case "$state" in Z*) continue ;; esac
+		# macOS can include the path. Linux can truncate comm to 15 bytes.
+		case "${comm##*/}" in
+		codex | Codex | codex-x86_64-* | codex-aarch64-* | codex-arm64-* | codex-x64-*)
+			die "Codex is running. Replacing its plugin files could break trusted hooks. $remedy"
+			;;
+		esac
+	done <<<"$processes"
+	[ "$seen_self" -eq 1 ] || die "$unknown"
+}
+
+preflight_codex_hooks() {
+	[ "$HAS_CODEX" -eq 1 ] || return 0
+	selected cenci || selected cenci-watch || return 0
+	local list p
+	list="$(codex plugin list 2>/dev/null)" || die "Codex: could not query installed plugins before checking hook use"
+	for p in $SELECTED; do
+		if codex_may_replace_hooks "$p" "$list"; then
+			require_idle_codex
+			return 0
+		fi
+	done
+}
+
 codex_marketplace_registered() {
 	local list
 	list="$(codex plugin marketplace list 2>/dev/null)" || return 2
@@ -1985,7 +2039,7 @@ step_marketplace() {
 }
 
 step_reconcile_plugins() {
-	local p old state row=0
+	local p old state list action row=0
 	local -a claude_results codex_results
 	step "Reconciling plugins"
 	# No ref argument needed here: step_marketplace already pinned the
@@ -2025,26 +2079,25 @@ step_reconcile_plugins() {
 		row=0
 		for p in $SELECTED; do
 			if [ "$TUI" -eq 1 ]; then step "Codex · $(plugin_label "$p")"; fi
-			if codex_plugin_installed "$p"; then
+			if ! list="$(codex plugin list 2>/dev/null)"; then
+				fail "Codex: could not query installed plugins"
+				INSTALL_FAILED=1
+				break
+			fi
+			action=install
+			if codex_lists_plugin "$p" "$list"; then
+				action=update
 				old="$(installed_plugin_version codex "$p")"
-				if codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					plugin_result Codex updated "$old" "$(installed_plugin_version codex "$p")"
-				else
-					fail "Codex: $p failed to update. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
-					INSTALL_FAILED=1
-				fi
+			fi
+			# A client may have started while either marketplace was updating.
+			if codex_may_replace_hooks "$p" "$list"; then require_idle_codex; fi
+			if ! codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
+				fail "Codex: $p failed to $action. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
+				INSTALL_FAILED=1
+			elif [ "$action" = update ]; then
+				plugin_result Codex updated "$old" "$(installed_plugin_version codex "$p")"
 			else
-				state=$?
-				if [ "$state" -eq 2 ]; then
-					fail "Codex: could not query installed plugins"
-					INSTALL_FAILED=1
-					break
-				elif codex plugin add "$p@$MARKETPLACE_NAME" >/dev/null 2>&1; then
-					plugin_result Codex installed
-				else
-					fail "Codex: $p failed to install. Run manually: codex plugin add $p@$MARKETPLACE_NAME"
-					INSTALL_FAILED=1
-				fi
+				plugin_result Codex installed
 			fi
 			row=$((row + 1))
 		done
@@ -2227,8 +2280,8 @@ run_refresh() {
 # point whenever there's no container runtime or BUILD_IMAGE=no — both cases
 # that must still let this refresh attempt to run. Best-effort: a failure
 # only warns (never sets INSTALL_FAILED) — RefreshRunningPlugins is itself
-# best-effort per-container, and an older cached binary might not understand
-# --all yet.
+# best-effort per-container. Older cached binaries without the Codex hook
+# guard cannot safely perform the --all sweep.
 step_sandbox_refresh_plugins() {
 	selected cenci-sandbox || return 0
 	local runtime
@@ -2242,7 +2295,17 @@ step_sandbox_refresh_plugins() {
 		return 0
 	fi
 
-	if ! run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all; then
+	# A pinned older binary may support --all but replace live hooks. Check
+	# support before invoking it, then require the guard on the invocation as
+	# well. Never retry with just --all if the binary has changed.
+	local help
+	if ! help="$(run_bounded 5 "$cenci_bin" sandbox update-plugins --help 2>&1)" ||
+		! grep -Eq '^[[:space:]]+--?require-idle-codex([[:space:]]|$)' <<<"$help"; then
+		warn "Sandbox plugin refresh deferred. This cenci version cannot confirm that Codex hooks are idle."
+		say "  Update cenci-watch and rerun cenci update."
+		return 0
+	fi
+	if ! run_refresh "Refreshing plugins in running sandboxes" "$cenci_bin" sandbox update-plugins --all --require-idle-codex; then
 		warn "'$cenci_bin sandbox update-plugins --all' did not succeed — refresh running sandboxes manually with: cenci sandbox update-plugins --all"
 	fi
 }
@@ -4636,6 +4699,7 @@ elif [ "$TUI" -eq 1 ]; then
 fi
 if [ "$TUI" -eq 1 ]; then say ""; fi
 
+preflight_codex_hooks
 step_marketplace
 step_reconcile_plugins
 step_cli_setup

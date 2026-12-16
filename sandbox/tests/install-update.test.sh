@@ -33,6 +33,12 @@ make_tools() {
     for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum stty tr; do
         ln -s "$(command -v "${tool}")" "${bin}/${tool}"
     done
+    # The installer requires an idle client before replacing Codex hooks.
+    cat >"${bin}/ps" <<'EOF'
+#!/usr/bin/env bash
+printf '%s %s S bash\n' "$PPID" "$EUID"
+EOF
+    chmod +x "${bin}/ps"
     cat >"${bin}/docker" <<'EOF'
 #!/bin/sh
 exit 0
@@ -157,6 +163,11 @@ if [ "\${1:-}" = daemon ] && [ -z "\${2:-}" ]; then
     echo "\$\$" >>"\${PIDS_FILE}"
     trap 'exit 0' TERM INT
     while :; do sleep 1; done
+fi
+if [ "\$*" = 'sandbox update-plugins --help' ]; then
+    printf 'Usage of sandbox update-plugins:\n  -all\n' >&2
+    if [ "\${TEST_OLD_PLUGIN_CLI:-}" != 1 ]; then printf '  -require-idle-codex\n' >&2; fi
+    exit 0
 fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = update-plugins ] && [ "\${3:-}" = --all ]; then
     printf 'No running sandbox containers to refresh.\n'
@@ -847,13 +858,22 @@ assert_not_leaked "sk-test-sentinel-should-not-leak" "${WORK}/last-output"
 assert_not_leaked "ctx7-test-sentinel-should-not-leak" "${LAYOUT_CALL_LOG}"
 assert_not_leaked "ctx7-test-sentinel-should-not-leak" "${WORK}/last-output"
 
+echo "case: an older binary supporting --all without the Codex hook guard never refreshes running sandboxes"
+setup_layout sandbox-old-plugin-refresh claude 0
+run_update TEST_OLD_PLUGIN_CLI=1
+[[ "${UPDATE_EXIT}" -eq 0 ]]
+grep -Fq 'Codex hooks' "${WORK}/last-output"
+! grep -q '^sandbox update-plugins --all' "${LAYOUT_CALL_LOG}" || exit 1
+! grep -Fq 'Usage of sandbox update-plugins' "${WORK}/last-output" || exit 1
+grep -qx 'sandbox update-agent --all --no-build' "${LAYOUT_CALL_LOG}"
+
 echo "case: update refreshes plugins in running sandbox containers via 'sandbox update-plugins --all' (#461)"
 setup_layout sandbox-refresh claude 0
 run_update
 [[ "${UPDATE_EXIT}" -eq 0 ]]
 grep -Fq 'No running sandbox containers to refresh.' "${WORK}/last-output"
 ! grep -Fq 'refreshed plugins in running sandbox containers' "${WORK}/last-output" || exit 1
-if ! grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
+if ! grep -qx "sandbox update-plugins --all --require-idle-codex" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected 'sandbox update-plugins --all' invocation in ${LAYOUT_CALL_LOG}" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -862,7 +882,7 @@ fi
 echo "case: a sandbox plugin refresh failure warns but does not fail the update (#461)"
 setup_layout sandbox-refresh-fails claude 0 1
 run_update
-if ! grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
+if ! grep -qx "sandbox update-plugins --all --require-idle-codex" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected 'sandbox update-plugins --all' to still be attempted" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -886,7 +906,7 @@ if ! grep -q "cenci binary not available — skipping running-sandbox plugin ref
     cat "${WORK}/last-output" >&2
     exit 1
 fi
-if grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
+if grep -q "^sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected the refresh to never invoke 'sandbox update-plugins --all' without a resolvable binary" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -1352,7 +1372,7 @@ for freshness in 0 1; do
     grep -qx "sandbox build --check" "${LAYOUT_CALL_LOG}"
     ! grep -qx "sandbox build" "${LAYOUT_CALL_LOG}" || exit 1
     grep -qx "daemon restart" "${LAYOUT_CALL_LOG}"
-    grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"
+    grep -qx "sandbox update-plugins --all --require-idle-codex" "${LAYOUT_CALL_LOG}"
     grep -qx "sandbox update-agent --all --no-build" "${LAYOUT_CALL_LOG}"
     grep -q "Update complete" "${WORK}/last-output"
     if grep -Eq 'Build the sandbox container|\[Y/n\]|\[y/N\]|Try it out|sudo ln' "${WORK}/last-output"; then

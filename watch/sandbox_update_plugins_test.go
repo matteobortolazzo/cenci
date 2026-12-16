@@ -57,11 +57,20 @@ func TestSandboxUpdatePlugins_BadAgent_Exits2NoRuntimeCalls(t *testing.T) {
 }
 
 func TestSandboxUpdatePluginsAll_RefreshesEveryRunningContainer(t *testing.T) {
+	testSandboxPluginSweep(t)
+}
+
+func TestSandboxUpdatePluginsInstallerRequiresIdleCodex(t *testing.T) {
+	testSandboxPluginSweep(t, "--require-idle-codex")
+}
+
+func testSandboxPluginSweep(t *testing.T, extra ...string) {
+	t.Helper()
 	fakeDir := t.TempDir()
 	callLog := writeScriptedRuntimes(t, fakeDir)
 	assets := writeAssetFixture(t)
 
-	cmd := exec.Command(binaryPath, "sandbox", "update-plugins", "--all")
+	cmd := exec.Command(binaryPath, append([]string{"sandbox", "update-plugins", "--all"}, extra...)...)
 	cmd.Env = append(batchEnv(t, fakeDir, assets), "FAKE_PS=claude-cenci-one\nclaude-cenci-two\ncodex-cenci-three\nopencode-cenci-paused\n")
 	cmd.Dir = t.TempDir()
 	output, err := cmd.CombinedOutput()
@@ -77,6 +86,18 @@ func TestSandboxUpdatePluginsAll_RefreshesEveryRunningContainer(t *testing.T) {
 	}
 	if anyLineContains(lines, "exec -u dev opencode-cenci-paused") {
 		t.Fatalf("bulk plugin refresh touched disabled OpenCode: %v", lines)
+	}
+}
+
+func TestSandboxUpdatePluginsCannotDisableHookGuard(t *testing.T) {
+	dir := t.TempDir()
+	log := writeScriptedRuntimes(t, dir)
+	cmd := exec.CommandContext(t.Context(), binaryPath, "sandbox", "update-plugins", "--all", "--require-idle-codex=false")
+	cmd.Env = batchEnv(t, dir, writeAssetFixture(t))
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if err == nil || cmd.ProcessState.ExitCode() != 2 || !strings.Contains(string(out), "cannot disable") || len(callLogLines(t, log)) != 0 {
+		t.Fatalf("disabled Codex hook guard: %v, %s", err, out)
 	}
 }
 
