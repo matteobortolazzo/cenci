@@ -185,6 +185,10 @@ class Procedures(unittest.TestCase):
         codex = (skills / "orchestrate/codex.md").read_text()
         for stage in ("refine", "implement"):
             self.assertIn(f"`/plan $cenci:{stage} 42 Apply orchestrate L stories.`", codex)
+        worker = section("implement/codex.md", "## Interactive planning and apply")
+        self.assertLess(worker.index("Remove `--draft-handoff` from the live ticket context"),
+                        worker.index("If the live ticket context starts with"))
+        self.assertIn("both choices in the same `## Choices` section", worker)
         handoff = section("orchestrate/references/coordinate.md", "## Hand off a draft", "## Learn while using cenci")
         for command in ("/cenci:implement 42 --orchestrated=new",
                         "/cenci:implement 42 --orchestrated=<sha256>",
