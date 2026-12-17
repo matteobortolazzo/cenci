@@ -124,8 +124,9 @@ const (
 	// state directory cannot be listed (for example permission denied): the cap
 	// cannot be checked, so the arm is refused rather than guessed
 	// (watch/docs/error-handling.md default-deny). A missing directory counts
-	// as zero and is not this reason.
-	ReasonArmSupervisorCountUnavailable = "supervisor count unavailable"
+	// as zero and is not this reason. babysit's recovery entry shares the text
+	// (babysit.SupervisorCountUnavailableReason), so the two cannot drift.
+	ReasonArmSupervisorCountUnavailable = babysit.SupervisorCountUnavailableReason
 
 	// -- #1786: the forwarded arm's acknowledgement. Same conventions as above:
 	// plain constants, no host detail (no path, no pid, no launch ID), never built

@@ -15,7 +15,6 @@ package babysit
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -29,7 +28,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
-	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 )
 
 // RecoveryOutcome is the closed set of results a scan entry reports.
@@ -85,6 +84,10 @@ const (
 	recReasonPolicyHold    = "local policy hold"
 	recReasonRefused       = "supervisor arm refused"
 )
+
+// SupervisorCountUnavailableReason is recReasonCount, exported because the daemon's
+// forwarded-arm nack gives the same text when the supervisor count cannot be read.
+const SupervisorCountUnavailableReason = recReasonCount
 
 // The next actions that are not a command built from the PR.
 const (
@@ -316,8 +319,14 @@ func (p *scanPass) settle(rec supervisionRecord) {
 		return
 	}
 	if err := p.budget.settle(repo, pr, rec); err != nil {
-		fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the attempt count was not settled: %v\n", repo, pr, err)
+		p.warn(rec, "the attempt count was not settled", err)
 	}
+}
+
+// warn writes one host-side stderr line for a recovery step that failed. The cause stays
+// on the host: the scan's entries carry fixed texts only.
+func (p *scanPass) warn(rec supervisionRecord, what string, err error) {
+	fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%d: %s: %v\n", rec.Repo, rec.PR, what, err)
 }
 
 // recoverStale restarts the supervisor of a stale record: retry time, work hold, PR,
@@ -354,7 +363,7 @@ func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntr
 	}
 	if view.State != "OPEN" {
 		if err := p.sup.stop(repo, pr, rec.Generation, nil); err != nil && !errors.Is(err, errSupervisionStale) {
-			fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the record of a closed PR was not stopped: %v\n", repo, pr, err)
+			p.warn(rec, "the record of a closed PR was not stopped", err)
 			return delayed(RecoveryBlocked, recReasonUnreadable)
 		}
 		delete(p.r.memo, key)
@@ -373,7 +382,7 @@ func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntr
 	// entry is the visible, fixed start failure, delayed like any start that ran nothing.
 	exe, err := resolveSupervisorExe()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the supervisor binary could not be resolved: %v\n", repo, pr, err)
+		p.warn(rec, "the supervisor binary could not be resolved", err)
 		return delayed(RecoveryPending, recReasonStartFailed)
 	}
 
@@ -398,7 +407,7 @@ func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntr
 		case errors.Is(err, errSupervisionUnreadable):
 			return delayed(RecoveryBlocked, recReasonUnreadable)
 		}
-		fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the claim failed: %v\n", repo, pr, err)
+		p.warn(rec, "the claim failed", err)
 		return delayed(RecoveryPending, recReasonScheduled)
 	}
 	if err := p.budget.record(repo, pr, supervisionNow().Add(recoveryDelay(a.Attempts))); err != nil {
@@ -419,14 +428,14 @@ func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntr
 		reason = recReasonUnconfirmed
 	default:
 		reason = recReasonStartFailed
-		fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the start failed: %v\n", repo, pr, err)
+		p.warn(rec, "the start failed", err)
 		if !res.spawned {
 			// Nothing ran, so the attempt recorded above bought nothing (#1934). A child
 			// that was started and failed to confirm keeps its attempt: it may be running
 			// or crash-looping, and the budget is what bounds that. A refund that fails
 			// leaves the attempt spent, on stderr rather than silent.
 			if rerr := p.budget.refund(repo, pr); rerr != nil {
-				fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the attempt of the failed start was not refunded: %v\n", repo, pr, rerr)
+				p.warn(rec, "the attempt of the failed start was not refunded", rerr)
 			}
 			release()
 			return delayed(RecoveryPending, reason)
@@ -472,7 +481,7 @@ func (p *scanPass) launchOptions(rec supervisionRecord) (Options, string) {
 // arm's). It returns the reason when there is no usable target.
 func resolveRecoveryTarget(repo string, o *Options) string {
 	if o.Dir == "" || !filepath.IsAbs(o.Dir) {
-		o.Dir = enrolledDir(repo)
+		o.Dir = localmode.ReadDir(localPolicyPath(), repo)
 	}
 	session, socket, live := o.Session, o.TmuxSocket, false
 	if session != "" {
@@ -492,43 +501,6 @@ func resolveRecoveryTarget(repo string, o *Options) string {
 	}
 	o.Session, o.TmuxSocket = session, socket
 	return ""
-}
-
-// enrolledDir is the absolute repos[].dir enrolled for repo, "" for anything it cannot
-// say for certain: the lenient reading localmode.ReadSession gives the session.
-func enrolledDir(repo string) string {
-	path := localPolicyPath()
-	if path == "" {
-		return ""
-	}
-	data, err := config.ReadFleet(path)
-	if err != nil {
-		return ""
-	}
-	var fleet struct {
-		Dispatch *struct{ Repos []json.RawMessage }
-	}
-	if json.Unmarshal(data, &fleet) != nil || fleet.Dispatch == nil {
-		return ""
-	}
-	dir, matches := "", 0
-	for _, raw := range fleet.Dispatch.Repos {
-		var entry struct {
-			Repo string
-			Dir  json.RawMessage
-		}
-		if json.Unmarshal(raw, &entry) != nil || !strings.EqualFold(strings.TrimSpace(entry.Repo), repo) {
-			continue
-		}
-		matches++
-		dir = ""
-		_ = json.Unmarshal(entry.Dir, &dir) // not a string: no directory, the entry still counts
-		dir = strings.TrimSpace(dir)
-	}
-	if matches != 1 || !filepath.IsAbs(dir) {
-		return ""
-	}
-	return dir
 }
 
 // workHoldReason is the fixed text an entry gives a work hold.

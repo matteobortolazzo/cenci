@@ -27,36 +27,46 @@ func SetCheckSettleForTest(reads int, interval time.Duration) (restore func()) {
 // forwarded API uses (stateDir with no override), so a test isolates
 // XDG_STATE_HOME first.
 
+// hostSupervision opens the supervision store under the host state directory
+// (stateDir with no override), as the forwarded API does.
+func hostSupervision() (*supervisionStore, error) {
+	dir, err := stateDir("")
+	if err != nil {
+		return nil, err
+	}
+	return openSupervision(dir), nil
+}
+
 // ConfirmSupervisionForTest confirms generation gen of (repo, pr) with this process
 // as the owner, as the detached supervisor does once it holds the lock. This
 // process is live, so the record then reads as a live confirmed owner.
 func ConfirmSupervisionForTest(repo, pr string, gen int64) error {
-	dir, err := stateDir("")
+	sup, err := hostSupervision()
 	if err != nil {
 		return err
 	}
-	return openSupervision(dir).confirm(repo, pr, gen, selfProc())
+	return sup.confirm(repo, pr, gen, selfProc())
 }
 
 // StopSupervisionForTest stops generation gen of (repo, pr) as a host stop does
 // (no owner required), so the record reads stopped.
 func StopSupervisionForTest(repo, pr string, gen int64) error {
-	dir, err := stateDir("")
+	sup, err := hostSupervision()
 	if err != nil {
 		return err
 	}
-	return openSupervision(dir).stop(repo, pr, gen, nil)
+	return sup.stop(repo, pr, gen, nil)
 }
 
 // SupervisionRecordPathForTest is where the record of (repo, pr) is filed, so a
 // test can corrupt, replace or compare the file. It is "" when the state
 // directory cannot be resolved.
 func SupervisionRecordPathForTest(repo, pr string) string {
-	dir, err := stateDir("")
+	sup, err := hostSupervision()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(dir, supervisionDirName, statePath("", repo, pr))
+	return filepath.Join(sup.dir, statePath("", repo, pr))
 }
 
 // SetSupervisionProbeForTest replaces the process probe behind every liveness
