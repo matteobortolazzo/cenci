@@ -192,17 +192,14 @@ func resolveResetTarget(repo, pr string, s State, target ResetTarget) (resolvedT
 		return resolvedTarget{}, nil
 	}
 	choose := "pass --session <name> --tmux-socket <path> to choose the target"
-	live, err := tmuxHasSession(socket, session)
-	if err != nil {
+	liveSession, liveSocket, source, err := liveOrEnrolledTarget(repo, session, socket)
+	switch {
+	case errors.Is(err, errNoLiveTarget):
+		return resolvedTarget{}, fmt.Errorf("the recorded launch target (%s) is gone and no enrolled session is live on the dedicated tmux socket; %s", describeTarget(session, socket), choose)
+	case err != nil:
 		return resolvedTarget{}, fmt.Errorf("cannot tell whether the recorded launch target (%s) is live: %w; %s", describeTarget(session, socket), err, choose)
 	}
-	if live {
-		return resolvedTarget{session, socket, "recorded"}, nil
-	}
-	if enrolledSession, enrolledSocket, ok := enrolledTarget(repo, session, socket); ok {
-		return resolvedTarget{enrolledSession, enrolledSocket, "from enrollment"}, nil
-	}
-	return resolvedTarget{}, fmt.Errorf("the recorded launch target (%s) is gone and no enrolled session is live on the dedicated tmux socket; %s", describeTarget(session, socket), choose)
+	return resolvedTarget{liveSession, liveSocket, source}, nil
 }
 
 // stoppedFeedbackOnly reports whether s is what `cenci babysit stop` leaves

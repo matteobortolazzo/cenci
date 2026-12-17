@@ -1794,18 +1794,27 @@ func TestResetTo_RefusesWithNothingSignalledOrWrittenWhenNoTargetIsLive(t *testi
 	enrolledLive := func(cenciSock string) func(string, string) (bool, error) {
 		return func(socket, session string) (bool, error) { return socket == cenciSock && session == "main", nil }
 	}
+	// The refusal sentences are user-visible and pinned whole: the recorded
+	// target (heldPausedState) is named, never the enrolled one.
+	const (
+		choose = "pass --session <name> --tmux-socket <path> to choose the target"
+		gone   = `the recorded launch target (session "work" on /s/a) is gone and no enrolled session is live on the dedicated tmux socket; ` + choose
+		unsure = `cannot tell whether the recorded launch target (session "work" on /s/a) is live: tmux timed out; ` + choose
+	)
 	for _, tc := range []struct {
 		name       string
 		enrollment string
 		probe      func(cenciSock string) func(socket, session string) (bool, error)
+		want       string
+		wantIs     error
 	}{
-		{"no enrollment", ``, none},
-		{"legacy-mode enrollment", `{"repo":"o/r","session":"main"}`, enrolledLive},
-		{"mode-off enrollment", `{"repo":"o/r","mode":"off","session":"main"}`, enrolledLive},
-		{"enrolled session not live", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, none},
+		{"no enrollment", ``, none, gone, nil},
+		{"legacy-mode enrollment", `{"repo":"o/r","session":"main"}`, enrolledLive, gone, nil},
+		{"mode-off enrollment", `{"repo":"o/r","mode":"off","session":"main"}`, enrolledLive, gone, nil},
+		{"enrolled session not live", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, none, gone, nil},
 		{"recorded probe errors", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, func(string) func(string, string) (bool, error) {
 			return func(string, string) (bool, error) { return false, probeErr }
-		}},
+		}, unsure, probeErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := trustedTmuxSocket(t)
@@ -1830,6 +1839,12 @@ func TestResetTo_RefusesWithNothingSignalledOrWrittenWhenNoTargetIsLive(t *testi
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("refusal %q does not name %s", err, want)
 				}
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("refusal = %q, want it to contain %q", err, tc.want)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("refusal %q does not wrap %v", err, tc.wantIs)
 			}
 			requireStillRunning(t, p)
 			if !bytes.Equal(readFileBytes(t, e.path), stateBefore) || !bytes.Equal(readFileBytes(t, e.lock), lockBefore) {
