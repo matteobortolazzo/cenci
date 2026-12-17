@@ -28,14 +28,111 @@ func tickWith(s *State, checkpoint func() error) (bool, time.Duration, error) {
 // state before the branch update's one mutation (#1475): if it fails, no update
 // is made. Run passes a closure over save; tick passes nil. settings caps the
 // quiet backoff and names what ends the wait in the quiet line (#1712).
+//
+// The tick is five steps over one tickRun (#1945), run in the order their side
+// effects must happen: the terminal PR, the repair-writer selection, the feedback
+// and discussion pass, the review launch and the automerge hand-off. A step that
+// ends the tick says so in its result; this function owns the defer and the
+// clearWait, so they cover every exit.
 func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) (bool, time.Duration, error) {
 	// The pre-step's has-session answer (#1711) is good for this tick only.
 	defer func() { s.probe = nil }()
 	// #1713: this tick records its own wait, so one that ends with no hold leaves
 	// none (P30).
 	clearWait(s)
-	var pr prView
-	if err := ghJSON(&pr, "pr", "view", s.PR, "--repo", s.Repo, "--json", prViewFields); err != nil {
+	t := &tickRun{s: s, checkpoint: checkpoint, settings: settings}
+	if done, terminal, err := handleTerminalPR(t); done {
+		return terminal, 0, err
+	}
+	if delay, done, err := selectRepairWriter(t); done || err != nil {
+		return false, delay, err
+	}
+	if err := feedbackAndDiscussionPass(t); err != nil {
+		return false, 0, err
+	}
+	if err := reviewLaunchStep(t); err != nil {
+		return false, 0, err
+	}
+	return false, handOffToAutomerge(t), nil
+}
+
+// tickRun is the state one tick's steps share (#1945). tickWithSettings used to
+// hold these as locals that later blocks read and changed in place, so a value a
+// step reads from an earlier step, or changes for a later one, lives here and is
+// only ever read and written as t.<field>: never copied into a local and written
+// back. The only locals a step makes of it are s and pr, which no step changes
+// once handleTerminalPR has read the PR. Every field is zero until the step that
+// owns it runs.
+type tickRun struct {
+	s          *State
+	checkpoint func() error
+	settings   hostSettings
+
+	// pr is read once by handleTerminalPR; checks by selectRepairWriter.
+	pr     prView
+	checks []check
+
+	// The ledger's answer for this tick (selectRepairWriter), and the flags the
+	// repair-writer selection leaves for the review launch and the hand-off.
+	ledgerHeld, ledgerKnown bool
+	actionable              bool
+	conflictHeld            bool
+	ciLaunched              bool
+	capWaiting              bool
+	repairStarted           bool
+	updateIssued            bool
+
+	// observed is the tick's pane inventory, read lazily by live and memoized here.
+	observed *workerLiveness
+	// workerNotes carries this tick's recovery instructions into AutomergeDetail.
+	workerNotes []string
+
+	// The feedback reads (feedbackAndDiscussionPass) and what they were judged to.
+	comments           []comment
+	commentsComplete   bool
+	reviews            []review
+	reviewsComplete    bool
+	discussion         []discussionComment
+	discussionComplete bool
+	permission         func(login string) writePermission
+	discussionVerdict  feedbackVerdict
+	receiptRejections  []string
+	verdict            feedbackVerdict
+
+	// fleetEnabled is the fleet automerge switch, read once by reviewLaunchStep.
+	fleetEnabled bool
+}
+
+// live is the tick's one pane inventory (#1457): branch-writer liveness comes from
+// one pane inventory per tick, read lazily the first time a decision needs it and
+// memoized in t.observed, so a quiet green tick never probes. With no recorded
+// session there is nothing to read: launch() refuses with its own error instead.
+// An unreadable inventory fails the tick (watch/docs/error-handling.md), never
+// "no worker".
+func (t *tickRun) live() (workerLiveness, error) {
+	s := t.s
+	if t.observed == nil {
+		w := workerLiveness{}
+		if s.LaunchSession != "" {
+			var err error
+			if w, err = observeWorkers(s); err != nil {
+				recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
+				recordFailureWait(s, reasonWorkflowLaunchFailed, err, conflictDetail(s, prConflicting(t.pr)))
+				return w, err
+			}
+		}
+		t.observed = &w
+	}
+	return *t.observed, nil
+}
+
+// handleTerminalPR is the first step: it reads the PR and ends the tick for one
+// that is MERGED or CLOSED. done says the tick ends here, with terminal as its
+// first result and err as its error; a PR that is still open reads into t.pr and
+// continues.
+func handleTerminalPR(t *tickRun) (done, terminal bool, err error) {
+	s := t.s
+	if err := ghJSON(&t.pr, "pr", "view", s.PR, "--repo", s.Repo, "--json", prViewFields); err != nil {
 		s.CIStatus = ciStatusUnknown
 		// The PR body never decoded, so there is no fresh HeadRefOID to bind
 		// the clock to; noteChecksUnknown with a blank headSHA neither
@@ -47,8 +144,9 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		// The logged reason only: the log's detail is the gh command line and its
 		// class sits in the condition bracket, neither of them a hold reason.
 		recordWait(s, reasonUpstreamPRUnreadable, conflictDetail(s, false), "")
-		return false, 0, err
+		return true, false, err
 	}
+	pr := t.pr
 	if pr.State == "MERGED" || pr.State == "CLOSED" {
 		// #1469: a repair waiting for capacity is over with the PR. The wait is
 		// dropped before Run removes the state file, so no record outlives it.
@@ -78,12 +176,29 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 				}
 			}
 			if err := errors.Join(append(childErrs, parentErr)...); err != nil {
-				return false, 0, err
+				return true, false, err
 			}
 		}
 		fmt.Printf("PR #%s %s: %s %s\n", s.PR, strings.ToLower(pr.State), pr.Title, pr.URL)
-		return true, 0, nil
+		return true, true, nil
 	}
+	return false, false, nil
+}
+
+// selectRepairWriter is the second step: the tick's inputs (launch target,
+// ledger, closing issues, pin, checks, CI clock), the work hold, and the one
+// branch writer a tick may start, in priority order: merge repair, then CI repair,
+// then the branch update. done says the tick ends here with delay as its wait (the
+// work hold and a held repair); an error ends it with a zero delay. It fills
+// t.checks, the ledger flags, t.actionable and the writer flags the later steps
+// read.
+//
+// The results are ordered delay, done, err on purpose: the old body's
+// `return false, 0, err` and `return false, delay, nil` fail to compile here until
+// they are converted.
+func selectRepairWriter(t *tickRun) (delay time.Duration, done bool, err error) {
+	s := t.s
+	pr := t.pr
 	// #1711: a supervisor counting target-gone launch failures, or held for a
 	// missing launch target, probes its recorded target once before anything
 	// launches this tick. A live target ends the count and the hold; a gone one
@@ -94,7 +209,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// #1469: every live tick lets the shared admission ledger release the
 	// reservations a complete tmux inventory proves gone, whoever made them, so the
 	// next admitter sees the freed slots.
-	ledgerHeld, ledgerKnown := reconcileCapacity(s)
+	t.ledgerHeld, t.ledgerKnown = reconcileCapacity(s)
 	// Publish the close guard's join key from data this tick already fetched
 	// — no extra API calls (#787) -- before the checks fetch runs, so a
 	// checks failure still leaves it populated (#923).
@@ -106,15 +221,15 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// or a state written before the pin existed) pins here, before the checks
 	// fetch, so a checks failure still leaves the pin persisted.
 	pinGrantIfAbsent(s, pr)
-	checks, err := fetchChecks(s.PR, s.Repo)
+	t.checks, err = fetchChecks(s.PR, s.Repo)
 	if err != nil {
 		s.CIStatus = ciStatusUnknown
 		noteChecksUnknown(s, pr.HeadRefOID)
 		recordUpstreamReadFailure(s, reasonUpstreamChecksUnreadable, err)
 		recordWait(s, reasonUpstreamChecksUnreadable, conflictDetail(s, prConflicting(pr)), "")
-		return false, 0, err
+		return 0, false, err
 	}
-	s.CIStatus = ciStatus(checks)
+	s.CIStatus = ciStatus(t.checks)
 	if s.CIStatus == ciStatusUnknown {
 		// Zero checks reported (#924 D2): start/maintain the same settle
 		// clock a genuine read failure above uses.
@@ -132,34 +247,11 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		recordHold(s, hold, "", "")
 		recordWait(s, hold, conflictDetail(s, prConflicting(pr)), "")
 		dropCapacityWait(s)
-		s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, ledgerHeld, ledgerKnown)
+		s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, t.ledgerHeld, t.ledgerKnown)
 		s.CurrentDelaySeconds = s.IntervalSeconds
-		return false, time.Duration(s.CurrentDelaySeconds) * time.Second, nil
+		return time.Duration(s.CurrentDelaySeconds) * time.Second, true, nil
 	}
-	actionable := s.CIStatus == ciStatusPending || (s.CIStatus == ciStatusFailing && s.RepairPending)
-	// #1457: branch-writer liveness comes from one pane inventory per tick,
-	// read lazily the first time a decision needs it and memoized, so a quiet
-	// green tick never probes. With no recorded session there is nothing to
-	// read: launch() refuses with its own error instead. An unreadable inventory
-	// fails the tick (watch/docs/error-handling.md), never "no worker".
-	var observed *workerLiveness
-	live := func() (workerLiveness, error) {
-		if observed == nil {
-			w := workerLiveness{}
-			if s.LaunchSession != "" {
-				var err error
-				if w, err = observeWorkers(s); err != nil {
-					recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
-					recordFailureWait(s, reasonWorkflowLaunchFailed, err, conflictDetail(s, prConflicting(pr)))
-					return w, err
-				}
-			}
-			observed = &w
-		}
-		return *observed, nil
-	}
-	// workerNotes carries this tick's recovery instructions into AutomergeDetail.
-	var workerNotes []string
+	t.actionable = s.CIStatus == ciStatusPending || (s.CIStatus == ciStatusFailing && s.RepairPending)
 	// Conflict repair owns the branch ahead of CI repair and review work.
 	conflicting := prConflicting(pr)
 	if prConflictCleared(pr) && (s.ConflictNotifiedSHA != "" || s.ConflictRepairSHA != "" || s.ConflictFixAttempts != 0) {
@@ -167,9 +259,9 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		// the authoritative observation that this conflict episode ended. A
 		// merge-repair worker that outlives GitHub's clear read may still push,
 		// so the release waits for the first clear tick after it has ended.
-		w, err := live()
+		w, err := t.live()
 		if err != nil {
-			return false, 0, err
+			return 0, false, err
 		}
 		if w.mergeLive {
 			fmt.Printf("PR #%s reports no merge conflicts, but merge-repair window %s-merge-repair is still running; keeping the conflict episode until it ends\n", s.PR, s.PR)
@@ -182,12 +274,12 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	}
 	// UNKNOWN is not proof that a repair finished. Keep other branch writers
 	// deferred until GitHub authoritatively reports this episode clear.
-	conflictHeld := conflicting || s.ConflictRepairSHA != "" || s.ConflictNotifiedSHA != "" || s.ConflictFixAttempts != 0
-	if conflictHeld {
-		actionable = true
+	t.conflictHeld = conflicting || s.ConflictRepairSHA != "" || s.ConflictNotifiedSHA != "" || s.ConflictFixAttempts != 0
+	if t.conflictHeld {
+		t.actionable = true
 	}
 	var failing []string
-	for _, c := range checks {
+	for _, c := range t.checks {
 		if c.Bucket == "fail" {
 			failing = append(failing, c.Name)
 		}
@@ -195,15 +287,15 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// At most one branch writer launches per tick, in priority order: merge
 	// repair for an observed conflict, then CI repair, then babysit-review
 	// below. A live CI or merge worker for this PR suppresses all of them.
-	ciLaunched := false
+	t.ciLaunched = false
 	// #1469: capWaiting is set when the admission ledger refused a repair this
 	// tick (it waits for capacity); repairStarted when one was launched.
-	capWaiting, repairStarted := false, false
+	t.capWaiting, t.repairStarted = false, false
 	switch {
 	case conflicting:
 		// Merge repair is independent of automerge policy. A successful
 		// dispatch keeps polling so a repaired push can release the hold.
-		actionable = true
+		t.actionable = true
 		if pr.HeadRefOID == "" {
 			// No key to dedup on -- opening a window every tick would be
 			// wrong (the Assumptions' degenerate case), so this only
@@ -214,9 +306,9 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 			recordWait(s, mergeRepairUnknownHead, mergeRepairDetail(s), "")
 			break
 		}
-		outcome, err := repairConflict(s, pr, live)
+		outcome, err := repairConflict(s, pr, t.live)
 		if err != nil {
-			return false, 0, err
+			return 0, false, err
 		}
 		if outcome == repairHeld {
 			// #1738: the missing-Claude hold is this tick's automerge decision, and
@@ -224,13 +316,13 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 			// above: no capacity wait, and the delay back at the base interval, so
 			// the hold is rechecked every tick.
 			dropCapacityWait(s)
-			s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, ledgerHeld, ledgerKnown)
+			s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, false, nil, t.ledgerHeld, t.ledgerKnown)
 			s.CurrentDelaySeconds = s.IntervalSeconds
-			return false, time.Duration(s.CurrentDelaySeconds) * time.Second, nil
+			return time.Duration(s.CurrentDelaySeconds) * time.Second, true, nil
 		}
-		capWaiting = outcome == repairWaiting
-		repairStarted = outcome == repairLaunched
-	case !conflictHeld && len(failing) > 0:
+		t.capWaiting = outcome == repairWaiting
+		t.repairStarted = outcome == repairLaunched
+	case !t.conflictHeld && len(failing) > 0:
 		if !s.CIRepairTracked && s.LastRepairedSHA != "" && s.LastRepairedSHA == pr.HeadRefOID {
 			// Legacy hold: a state written before #1457 recorded this head's
 			// launch without the tracking marker, and that worker (possibly a
@@ -239,12 +331,12 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 			// treating the worker as gone. A head change or a reset ends it.
 			note := fmt.Sprintf("ci-repair was already launched for head commit %s by an earlier cenci version and cannot be tracked; let that worker finish in tmux session %s, or run cenci babysit reset %s to retry this head", pr.HeadRefOID, s.LaunchSession, s.PR)
 			fmt.Printf("PR #%s has failing CI checks: %s\n", s.PR, note)
-			workerNotes = append(workerNotes, note)
+			t.workerNotes = append(t.workerNotes, note)
 			break
 		}
-		w, err := live()
+		w, err := t.live()
 		if err != nil {
-			return false, 0, err
+			return 0, false, err
 		}
 		if w.any() {
 			// No launch and no attempt consumed, at this head or a new one:
@@ -271,7 +363,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 					// displayed. CICapNotified stays false, so Run's retry
 					// backoff retries the notification on a later tick.
 					recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
-					return false, 0, err
+					return 0, false, err
 				}
 				s.CICapNotified = true
 			}
@@ -280,19 +372,19 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		outcome, err := dispatchCIRepair(s, pr, failing, w)
 		if err != nil {
 			recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
-			return false, 0, err
+			return 0, false, err
 		}
 		if outcome == repairWaiting {
 			// #1469: the host is full. Nothing is consumed -- no retry budget, no
 			// LastRepairedSHA -- and the tick stays at its base interval so the
 			// repair is retried on the next poll.
-			capWaiting = true
-			actionable = true
+			t.capWaiting = true
+			t.actionable = true
 			break
 		}
 		// Consume the CI retry budget only for work dispatched.
-		ciLaunched = true
-		repairStarted = true
+		t.ciLaunched = true
+		t.repairStarted = true
 		s.FixAttempts++
 		s.RepairPending = true
 		s.LastHeadSHA = pr.HeadRefOID
@@ -301,8 +393,8 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		// is never mistaken for the legacy same-head hold above.
 		s.LastRepairedSHA = pr.HeadRefOID
 		s.CIRepairTracked = true
-		actionable = true
-	case !conflictHeld && s.CIStatus == ciStatusGreen:
+		t.actionable = true
+	case !t.conflictHeld && s.CIStatus == ciStatusGreen:
 		// #1456: only a fresh green result read from GitHub in this tick proves
 		// a repair succeeded or the pause is over -- never a CIStatus saved from
 		// an earlier tick, and never pending/unknown/zero checks, a read error
@@ -314,9 +406,9 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		// read while a branch writer is live is not yet success (it may still
 		// push), so the reset waits for the first green tick after it ends.
 		if s.FixAttempts > 0 || s.RepairPending || s.CIRepairPaused || s.CICapNotified {
-			w, err := live()
+			w, err := t.live()
 			if err != nil {
-				return false, 0, err
+				return 0, false, err
 			}
 			if w.any() {
 				fmt.Printf("PR #%s CI is green at head commit %s, but %s; keeping the CI retry episode until it ends\n", s.PR, pr.HeadRefOID, w.describe(s.PR))
@@ -343,35 +435,49 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// it; a live pane or ledger writer defers it inside. updateIssued keeps the
 	// babysit-review launch below off the tick that moved the branch.
 	launchedWriter := ""
-	if ciLaunched {
+	if t.ciLaunched {
 		launchedWriter = "ci-repair"
 	}
-	updateInFlight, updateIssued, err := branchUpdateStep(s, pr, branchUpdateTick{
-		conflictHeld: conflictHeld, launched: launchedWriter, waiting: capWaiting, live: live, checkpoint: checkpoint,
+	var updateInFlight bool
+	updateInFlight, t.updateIssued, err = branchUpdateStep(s, pr, branchUpdateTick{
+		conflictHeld: t.conflictHeld, launched: launchedWriter, waiting: t.capWaiting, live: t.live, checkpoint: t.checkpoint,
 	})
 	if err != nil {
-		return false, 0, err
+		return 0, false, err
 	}
 	if updateInFlight {
-		actionable = true
+		t.actionable = true
 	}
+	return 0, false, nil
+}
+
+// feedbackAndDiscussionPass is the third step: the comment, review and discussion
+// reads, the receipt consumption, the feedback reconcile and the detection of new
+// feedback keys. It reads into t.comments, t.reviews and t.discussion, and leaves
+// t.verdict, t.discussionVerdict, t.receiptRejections and t.permission for the
+// review launch and the hand-off. A failed read ends the tick with its error
+// before anything is touched.
+func feedbackAndDiscussionPass(t *tickRun) error {
+	s := t.s
+	pr := t.pr
+	var err error
 	// Fully paginated (#854): fetchPaged follows every page up to
 	// maxFeedbackPages, so a PR with more comments than one page no longer
 	// silently misses them; commentsComplete records whether the traversal
 	// actually proved completeness (a short/empty terminating page) or hit
 	// the page cap while still full-sized.
-	comments, commentsComplete, err := fetchPaged[comment]("repos/" + s.Repo + "/pulls/" + s.PR + "/comments")
+	t.comments, t.commentsComplete, err = fetchPaged[comment]("repos/" + s.Repo + "/pulls/" + s.PR + "/comments")
 	if err != nil {
 		recordUpstreamReadFailure(s, reasonUpstreamCommentsUnreadable, err)
-		return false, 0, err
+		return err
 	}
 	// Fully paginated (#854): reviewsComplete feeds feedbackState.ReviewsComplete
 	// (feedback.go), replacing #850's reviewsPageSize length tripwire with the
 	// actual completeness signal from the traversal.
-	reviews, reviewsComplete, err := fetchPaged[review]("repos/" + s.Repo + "/pulls/" + s.PR + "/reviews")
+	t.reviews, t.reviewsComplete, err = fetchPaged[review]("repos/" + s.Repo + "/pulls/" + s.PR + "/reviews")
 	if err != nil {
 		recordUpstreamReadFailure(s, reasonUpstreamReviewsUnreadable, err)
-		return false, 0, err
+		return err
 	}
 	// #1472: ordinary PR discussion (`issues/<pr>/comments`). An unreadable read
 	// returns before anything is touched (every key byte-identical, never an empty
@@ -381,22 +487,20 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// receipt of the outstanding launch (the only way a key becomes addressed from
 	// here), then reconciles and detects discussion keys; reconcileFeedback's own
 	// pass leaves discussion keys alone.
-	discussion, discussionComplete, err := fetchDiscussion(s.Repo, s.PR)
+	t.discussion, t.discussionComplete, err = fetchDiscussion(s.Repo, s.PR)
 	if err != nil {
 		recordUpstreamReadFailure(s, reasonUpstreamDiscussionUnreadable, err)
-		return false, 0, err
+		return err
 	}
-	var discussionVerdict feedbackVerdict
-	var receiptRejections []string
 	// One lookup per login per tick, shared by receipt verification and the
 	// launch's author-trust marking.
-	permission := permissionResolver(s.Repo)
-	if discussionComplete {
-		receiptRejections = consumeReviewReceipt(s, discussion, permission)
+	t.permission = permissionResolver(s.Repo)
+	if t.discussionComplete {
+		t.receiptRejections = consumeReviewReceipt(s, t.discussion, t.permission)
 		var changed bool
-		discussionVerdict, changed = reconcileDiscussion(s, discussion)
+		t.discussionVerdict, changed = reconcileDiscussion(s, t.discussion)
 		if changed {
-			actionable = true
+			t.actionable = true
 		}
 	}
 	// #897: snapshot the entry-time watermark before reconcileFeedback runs
@@ -418,17 +522,17 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// against fresh GitHub state (#885), so a reopened thread or review is
 	// caught here even though its key already lives in AddressedKeys;
 	// verdict.Reopened names any such key.
-	actors := newLiveActorContext(s, permission)
-	verdict := reconcileFeedback(s, reviews, reviewsComplete, actors)
-	if len(verdict.Reopened) > 0 {
-		actionable = true
+	actors := newLiveActorContext(s, t.permission)
+	t.verdict = reconcileFeedback(s, t.reviews, t.reviewsComplete, actors)
+	if len(t.verdict.Reopened) > 0 {
+		t.actionable = true
 	}
-	keys, newest := detectNewFeedbackKeys(s, comments, reviews, since)
+	keys, newest := detectNewFeedbackKeys(s, t.comments, t.reviews, since)
 	if len(keys) > 0 {
 		s.PendingKeys = append(s.PendingKeys, keys...)
 		s.PendingCommentAt = newest
 		s.PendingHeadSHA = pr.HeadRefOID
-		actionable = true
+		t.actionable = true
 	}
 	// #897 (guards a #920 chain-suite regression): a newly-detected
 	// CHANGES_REQUESTED review already superseded by a later effective
@@ -448,8 +552,8 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// through classifyKey with this tick's actorContext, so a supersession by the
 	// automation login (or any actor that fails the rule) leaves the key pending in
 	// ActorHeldKeys, and a failed lookup leaves it pending under its own hold.
-	if reviewsComplete {
-		state := feedbackState{Reviews: reviews, ReviewsComplete: true, Attestations: s.ActorAttestations, Actors: actors, PR: s.PR}
+	if t.reviewsComplete {
+		state := feedbackState{Reviews: t.reviews, ReviewsComplete: true, Attestations: s.ActorAttestations, Actors: actors, PR: s.PR}
 		judged := map[string]keyVerdict{}
 		for _, key := range keys {
 			if strings.HasPrefix(key, "review:") {
@@ -459,7 +563,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		// A failed identity or timeline read holds the whole pass: no key moves.
 		if actors.err != nil {
 			hold, detail := feedbackErrHold(actors.err)
-			verdict = combineHolds(verdict, feedbackVerdict{Hold: hold, Detail: detail})
+			t.verdict = combineHolds(t.verdict, feedbackVerdict{Hold: hold, Detail: detail})
 			judged = nil
 		}
 		resolvedAny := false
@@ -481,7 +585,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 					s.ActorHeldKeys[key] = v.Actor
 				}
 				hold, detail := holdFor(key, v, s.PR)
-				verdict = combineHolds(verdict, feedbackVerdict{Hold: hold, Detail: detail})
+				t.verdict = combineHolds(t.verdict, feedbackVerdict{Hold: hold, Detail: detail})
 			}
 		}
 		if resolvedAny && len(s.PendingKeys) == 0 && s.PendingCommentAt != "" {
@@ -489,6 +593,18 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 			s.PendingCommentAt, s.PendingHeadSHA = "", ""
 		}
 	}
+	return nil
+}
+
+// reviewLaunchStep is the fourth step: the single per-tick babysit-review launch,
+// the head-move check, the holds a launched key can raise and the clearing of a
+// settled launch record. It reads the feedback the third step left in t, and
+// writes t.verdict, t.discussionVerdict, t.fleetEnabled, t.workerNotes and the
+// writer flags the hand-off reads. A failed pane read or launch ends the tick with
+// its error.
+func reviewLaunchStep(t *tickRun) error {
+	s := t.s
+	pr := t.pr
 	// #885/#897/#1472: the single per-tick review launch trigger
 	// (babysit-review), driven by PendingKeys \ LaunchedKeys \ HeldUntrustedKeys
 	// (#1539) \ ActorHeldKeys (#862) \ ActorAttestations (#862) -- covers both this tick's brand-new keys
@@ -509,13 +625,13 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// ended-without-receipt hold knows the window has ended. A quiet tick with
 	// automerge off and nothing outstanding still skips the probe.
 	unreceipted := unreceiptedDiscussionKeys(s)
-	fleetEnabled := loadFleetEnabled()
-	if s.ReviewLaunch != nil || len(unreceipted) > 0 || fleetEnabled {
-		if _, err := live(); err != nil {
-			return false, 0, err
+	t.fleetEnabled = loadFleetEnabled()
+	if s.ReviewLaunch != nil || len(unreceipted) > 0 || t.fleetEnabled {
+		if _, err := t.live(); err != nil {
+			return err
 		}
 	}
-	reviewWindowLive := observed != nil && observed.reviewLive
+	reviewWindowLive := t.observed != nil && t.observed.reviewLive
 	launchedNow := false
 	// #1539: the head-move check runs once per launch, on the first tick that sees
 	// its window ended with a known live head, before this tick's own launch and
@@ -537,14 +653,14 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// holds, lowest precedence, with no relaunch (it is still in LaunchedKeys)
 	// until `cenci babysit resolve` or an edit. Evaluated before this tick's own
 	// launch so a key launched just now is never "ended".
-	if discussionComplete && !reviewWindowLive && len(unreceipted) > 0 {
-		discussionVerdict = combineHolds(discussionVerdict, feedbackVerdict{
+	if t.discussionComplete && !reviewWindowLive && len(unreceipted) > 0 {
+		t.discussionVerdict = combineHolds(t.discussionVerdict, feedbackVerdict{
 			Hold:   reasonReviewWorkerEndedWithoutReceipt,
 			Detail: unreceipted[0] + ": the review worker ended without a valid receipt; once handled, run " + resolveHint(s.PR, unreceipted),
 		})
 	}
 	// The head-move hold is combined first, so it wins a tie at the top rank.
-	verdict = combineHolds(headMoveVerdict, combineHolds(verdict, discussionVerdict))
+	t.verdict = combineHolds(headMoveVerdict, combineHolds(t.verdict, t.discussionVerdict))
 	// #1539: a held untrusted key stays held only while it is pending; one that
 	// resolved on GitHub (comment:/review:) or was resolved leaves the set.
 	s.HeldUntrustedKeys = slices.DeleteFunc(s.HeldUntrustedKeys, func(k string) bool { return !slices.Contains(s.PendingKeys, k) })
@@ -568,10 +684,10 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	// excluded until the thread reappears or the attestation is dropped: it already
 	// holds under reasonReviewStateUnknown and a worker has nothing to act on.
 	heldKeys := slices.Concat(s.HeldUntrustedKeys, slices.Collect(maps.Keys(s.ActorHeldKeys)), slices.Collect(maps.Keys(s.ActorAttestations)))
-	if toLaunch := removeKeys(removeKeys(s.PendingKeys, s.LaunchedKeys), heldKeys); discussionComplete && !conflictHeld && !ciLaunched && !capWaiting && !updateIssued && len(toLaunch) > 0 {
-		w, err := live()
+	if toLaunch := removeKeys(removeKeys(s.PendingKeys, s.LaunchedKeys), heldKeys); t.discussionComplete && !t.conflictHeld && !t.ciLaunched && !t.capWaiting && !t.updateIssued && len(toLaunch) > 0 {
+		w, err := t.live()
 		if err != nil {
-			return false, 0, err
+			return err
 		}
 		if w.any() {
 			fmt.Printf("PR #%s has new review feedback, but %s; babysit-review waits for it\n", s.PR, w.describe(s.PR))
@@ -581,9 +697,9 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 			// and unlaunched, no nonce is minted, and a tick with a known head launches.
 			fmt.Printf("PR #%s has new review feedback, but the previous babysit-review launch's head check waits for a known PR head; babysit-review waits for it\n", s.PR)
 		} else {
-			plan := reviewLaunchKeys(s, toLaunch, discussion, comments, reviews, permission)
+			plan := reviewLaunchKeys(s, toLaunch, t.discussion, t.comments, t.reviews, t.permission)
 			for _, k := range plan.skipped {
-				workerNotes = append(workerNotes, "author permission lookup failed for "+k+"; will retry")
+				t.workerNotes = append(t.workerNotes, "author permission lookup failed for "+k+"; will retry")
 			}
 			if len(plan.held) > 0 {
 				for _, k := range plan.held {
@@ -597,14 +713,14 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 				outcome, err := launchBabysitReview(s, pr, plan.keys, plan.trusted, w)
 				if err != nil {
 					recordUpstreamReadFailure(s, reasonWorkflowLaunchFailed, err)
-					return false, 0, err
+					return err
 				}
 				// A refused review (#1469) leaves the keys pending and unlaunched,
 				// the tick actionable, and launches the review on a later tick.
-				capWaiting = capWaiting || outcome == repairWaiting
+				t.capWaiting = t.capWaiting || outcome == repairWaiting
 				launchedNow = outcome == repairLaunched
-				repairStarted = repairStarted || launchedNow
-				actionable = true
+				t.repairStarted = t.repairStarted || launchedNow
+				t.actionable = true
 			}
 		}
 	}
@@ -618,6 +734,16 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	if s.ReviewLaunch != nil && !launchedNow && !reviewWindowLive && !reviewHeadCheckOwed(s) && reviewLaunchSettled(s) {
 		s.ReviewLaunch = nil
 	}
+	return nil
+}
+
+// handOffToAutomerge is the last step: it settles the tick's status, hold notes
+// and capacity wait, hands the decision to runAutomerge and returns the wait until
+// the next tick. It cannot fail: every error the tick can return came from an
+// earlier step.
+func handOffToAutomerge(t *tickRun) time.Duration {
+	s := t.s
+	pr := t.pr
 	// blocked/failed receipts and the recovery for every hold the supervisor
 	// cannot clear itself lead AutomergeDetail; status is recomputed every tick,
 	// after the green reset above.
@@ -643,7 +769,7 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 	}
 	needsHuman := needsHumanDiscussionKeys(s)
 	if len(needsHuman) > 0 {
-		workerNotes = append(workerNotes, needsHumanNote(s.PR, needsHuman))
+		t.workerNotes = append(t.workerNotes, needsHumanNote(s.PR, needsHuman))
 	}
 	// #1711: a recorded launch-target hold keeps it needs-input too, and keeps the
 	// tick actionable, so a held supervisor polls at its armed interval with no
@@ -654,59 +780,59 @@ func tickWithSettings(s *State, checkpoint func() error, settings hostSettings) 
 		s.Status = "running"
 	}
 	if s.HoldReason != "" {
-		actionable = true
+		t.actionable = true
 	}
 	// #1713: a needs-input tick records its cause and the command that clears it.
 	recordNeedsInput(s)
-	workerNotes = append(workerNotes, receiptRejections...)
+	t.workerNotes = append(t.workerNotes, t.receiptRejections...)
 	// A live writer keeps the tick actionable, holds automerge, and its
 	// unknown-ownership notes lead the recorded AutomergeDetail, after the
 	// human-recovery notes above.
-	workerLive := observed != nil && observed.any()
-	actionable = actionable || workerLive
+	workerLive := t.observed != nil && t.observed.any()
+	t.actionable = t.actionable || workerLive
 	// #1469: the capacity wait lasts exactly as long as a repair is still refused;
 	// a tick that needs none (it launched, or nothing is wanted) ends it. The live
 	// repair worker is persisted for `cenci babysit status`; a quiet tick takes it
 	// from the ledger's release above, with no pane read.
-	if !capWaiting {
+	if !t.capWaiting {
 		dropCapacityWait(s)
 	}
-	s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, repairStarted, observed, ledgerHeld, ledgerKnown)
-	if observed != nil {
-		workerNotes = append(slices.Clone(observed.notes), workerNotes...)
+	s.RepairWorkerLive = repairWorkerLive(s.RepairWorkerLive, t.repairStarted, t.observed, t.ledgerHeld, t.ledgerKnown)
+	if t.observed != nil {
+		t.workerNotes = append(slices.Clone(t.observed.notes), t.workerNotes...)
 	}
-	workerNotes = append(leadingNotes, workerNotes...)
-	if runAutomerge(s, pr, checks, verdict, commentsComplete, reviewsComplete, discussionComplete, workerLive, fleetEnabled, strings.Join(workerNotes, "; ")) {
-		actionable = true
+	t.workerNotes = append(leadingNotes, t.workerNotes...)
+	if runAutomerge(s, pr, t.checks, t.verdict, t.commentsComplete, t.reviewsComplete, t.discussionComplete, workerLive, t.fleetEnabled, strings.Join(t.workerNotes, "; ")) {
+		t.actionable = true
 	}
 	// #1539: on a complete discussion read (never a partial one, which cannot say
 	// which receipts are still on the PR), the consumed nonces shrink to the ones a
 	// current receipt comment still carries plus the outstanding launch's, after
 	// this tick's own launch.
-	if discussionComplete {
+	if t.discussionComplete {
 		outstanding := ""
 		if s.ReviewLaunch != nil {
 			outstanding = s.ReviewLaunch.Nonce
 		}
 		before := len(s.ConsumedReviewNonces)
-		s.ConsumedReviewNonces = pruneConsumedReviewNonces(s.ConsumedReviewNonces, discussion, outstanding)
+		s.ConsumedReviewNonces = pruneConsumedReviewNonces(s.ConsumedReviewNonces, t.discussion, outstanding)
 		if pruned := before - len(s.ConsumedReviewNonces); pruned > 0 {
 			fmt.Printf("PR #%s: pruned %d consumed review nonce(s) no current receipt comment carries\n", s.PR, pruned)
 		}
 	}
-	if actionable {
+	if t.actionable {
 		s.CurrentDelaySeconds = s.IntervalSeconds
 	} else {
 		s.CurrentDelaySeconds *= 2
-		capDelay(s, settings.ceiling)
+		capDelay(s, t.settings.ceiling)
 		// #1712 P15: the quiet line says what ends the wait early.
-		if settings.probe > 0 {
-			fmt.Printf("PR #%s quiet — no new actionable work. Next check in ~%dm (backing off); a PR change ends the wait early (probe every %s), or run cenci babysit wake %s.\n", s.PR, s.CurrentDelaySeconds/60, durationText(settings.probe), s.PR)
+		if t.settings.probe > 0 {
+			fmt.Printf("PR #%s quiet — no new actionable work. Next check in ~%dm (backing off); a PR change ends the wait early (probe every %s), or run cenci babysit wake %s.\n", s.PR, s.CurrentDelaySeconds/60, durationText(t.settings.probe), s.PR)
 		} else {
 			fmt.Printf("PR #%s quiet — no new actionable work. Next check in ~%dm (backing off; probe off) — run cenci babysit wake %s to check now.\n", s.PR, s.CurrentDelaySeconds/60, s.PR)
 		}
 	}
-	return false, time.Duration(s.CurrentDelaySeconds) * time.Second, nil
+	return time.Duration(s.CurrentDelaySeconds) * time.Second
 }
 
 // repairConflict handles a conflicting tick with a known head (#1457: one
