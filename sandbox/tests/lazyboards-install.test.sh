@@ -59,8 +59,8 @@ case "$*" in
   # Minimal #625/#490 interface-contract guard: this suite is about
   # lazyboards install/verify, not ref pinning, but a regression back to a
   # ref-less `marketplace add` must not pass silently just because this fake
-  # never checked. See installer-clients.test.sh's make_claude for the full
-  # reference pattern.
+  # never checked. See make_claude in sandbox/tests/lib/installer-clients-lib.sh
+  # for the full reference pattern.
   "plugin marketplace add "*)
     if [ -f "$HOME/during-setup" ]; then
       cp "$HOME/during-setup" "$HOME/.local/bin/lazyboards" || exit 1

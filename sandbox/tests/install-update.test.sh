@@ -252,7 +252,8 @@ EOF
 # reported installed (make_client), but a version-pinned cenci-watch cache
 # manifest with no bootstrap script and no binary — current_cenci_binary can
 # never provision a binary from this cache (mirrors
-# prepare_broken_cenci_cache in installer-clients.test.sh). Regression for
+# prepare_broken_cenci_cache in sandbox/tests/lib/installer-clients-lib.sh).
+# Regression for
 # step_sandbox_refresh_plugins's silent-failure guard (#461 follow-up): an
 # update run with cenci-sandbox selected must warn instead of silently
 # skipping the running-sandbox plugin refresh when current_cenci_binary
@@ -447,8 +448,8 @@ fi
 # Minimal #625/#490 interface-contract guard: this suite is about the
 # daemon-restart and authoritative-state (#492) flows, not ref pinning, but a
 # regression back to a ref-less \`marketplace add\` must not pass silently
-# just because this fake never checked. See installer-clients.test.sh's
-# make_claude for the full reference pattern.
+# just because this fake never checked. See make_claude in
+# sandbox/tests/lib/installer-clients-lib.sh for the full reference pattern.
 if [ "\${1:-}" = plugin ] && [ "\${2:-}" = marketplace ] && [ "\${3:-}" = add ]; then
     case "\${4:-}" in
       *@*) : ;;
