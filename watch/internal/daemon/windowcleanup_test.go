@@ -903,6 +903,37 @@ func TestWindowCleanup_ResolverFailureLogQuotesTheRecordedDirectory(t *testing.T
 	}
 }
 
+// A panic in the worker (here, in the ticket reader) is recovered into a failed
+// pass: it logs under the window-cleanup prefix with the panic text sanitized by
+// logText (no forged second line, no URL), closes nothing although the verdict
+// said finished, and clears the in-flight flag so the next pass runs and closes.
+func TestWindowCleanup_PanickingPassIsLoggedClosesNothingAndLetsTheNextPassRun(t *testing.T) {
+	fx := newWCFixture(t)
+	dir, repo := fx.addRepo("alpha", "")
+	w := fx.addWindow(782, dir)
+	fx.reader.script(repo, 782, ticketstate.Finished)
+	fx.reader.beforeRead = func(context.Context) { panic("boom\nforged: line https://user:secret@example.com/x") }
+	logs := captureLog(t)
+
+	fx.startAndApply()
+
+	fx.requireClosed()
+	const want = "window-cleanup: pass failed: panic: boom forged: line <url>"
+	if !hasLine(logs.String(), want) {
+		t.Errorf("log has no sanitized %q line; log:\n%s", want, logs)
+	}
+	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "\nforged") {
+		t.Errorf("the panic text reached the log unsanitized:\n%s", logs)
+	}
+	if fx.d.cleanupInFlight {
+		t.Fatal("the in-flight flag is still set after the failed pass was applied")
+	}
+
+	fx.reader.beforeRead = nil
+	fx.startAndApply()
+	fx.requireClosed(w)
+}
+
 // A ticket number with a leading zero in a window name is not the ticket with
 // that numeric value: "042-x" must never be read as (and closed on the verdict
 // of) ticket 42.

@@ -114,7 +114,7 @@ type Daemon struct {
 	// babysitAttention is the scan's synthetic "failed" entries, kept apart from
 	// attention so the dispatch loop's updates never replace them. All the other
 	// babysit* scan fields are loop-owned; the worker reports through
-	// babysitResults, whose capacity of 1 lets it finish without the loop receiving.
+	// babysitResults (see runPass).
 	babysitHolds      func(stateDirOverride string) ([]babysit.TargetHold, []string, error)
 	babysitAttention  []ipc.WindowState
 	babysitInFlight   bool
@@ -128,9 +128,8 @@ type Daemon struct {
 	// installs babysit.NewRecovery(d.armReservations.admit).Scan, except in a sandbox or
 	// a supervisor's environment. babysitRecovery is the latest summary. The
 	// in-flight, started, follow-up, overrun and error fields are loop-owned; the worker reports
-	// through babysitRecoverResults, whose capacity of 1 lets it finish without the loop
-	// receiving, and any goroutine may wake the loop through babysitRecoverWake
-	// (capacity 1, so wakes coalesce).
+	// through babysitRecoverResults (see runPass), and any goroutine may wake the loop
+	// through babysitRecoverWake (capacity 1, so wakes coalesce).
 	babysitRecover         func(ctx context.Context) (babysit.RecoveryReport, error)
 	babysitRecovery        *watch.BabysitRecovery
 	babysitRecoverResults  chan babysitRecoverResult
@@ -167,8 +166,7 @@ type Daemon struct {
 	// cleanupReader is nil (newDaemon's default) so the pass does nothing and
 	// newDaemon-based tests never shell out to gh; installHostSeams installs the
 	// real reader and resolver factory. cleanupInFlight is loop-owned; the worker
-	// reports through cleanupResults, whose capacity of 1 lets it finish without
-	// the loop receiving.
+	// reports through cleanupResults (see runPass).
 	//
 	// cleanupInventory and cleanupRevalidate (#1458) are the retained-window
 	// readers: the per-socket inventory the worker turns into untracked candidates,
@@ -187,8 +185,9 @@ type Daemon struct {
 	// worktreeReader is nil (newDaemon's default) so the pass does nothing and
 	// newDaemon-based tests never shell out to gh, git or tmux; installHostSeams
 	// installs the real reader, resolver factory, tmux pane lister, sandbox gate
-	// and default paths. worktreeInFlight is loop-owned; the two workers report
-	// through channels of capacity 1.
+	// and default paths. worktreeInFlight is loop-owned; the evaluate worker reports
+	// through worktreeEvalResults (see runPass) and the remove worker through
+	// worktreeRemoveDone, a channel of capacity 1.
 	worktreeReader         outcomeReader
 	worktreeBabysit        func(ticket string) (blocked bool, reason string, err error)
 	newWorktreeResolver    func() repoResolver
@@ -385,6 +384,62 @@ func (d *Daemon) runInGoroutine(timeout time.Duration, fn func(ctx context.Conte
 	}()
 }
 
+// runPass starts one off-loop pass: run on a worker under timeout, its result handed
+// to the loop through results. It runs on the loop, the only writer of *inFlight, and
+// returns false, starting nothing, while the previous pass has not been applied yet.
+//
+// The result is sent in a defer so the loop's in-flight flag always clears; results
+// has a capacity of 1, so the send never blocks, even after the loop has exited. A
+// panic in run is recovered before that send and becomes failed(panic: <value>), so
+// the loop applies it like any other failed pass (and a babysit pass keeps its previous
+// state) instead of the daemon crashing, or the loop reading a zero result as a success.
+// The panic text carries no stack, so logOnce still collapses a repeated one. failed
+// may run on the worker: it must touch no loop-owned state.
+func runPass[R any](d *Daemon, timeout time.Duration, inFlight *bool, results chan<- R, run func(context.Context) R, failed func(error) R) bool {
+	if *inFlight {
+		return false
+	}
+	*inFlight = true
+	d.runOffLoop(timeout, func(ctx context.Context) {
+		var res R
+		defer func() { results <- res }()
+		defer func() {
+			if p := recover(); p != nil {
+				res = failed(fmt.Errorf("panic: %v", p))
+			}
+		}()
+		res = run(ctx)
+	})
+	return true
+}
+
+// optionalTicker is a ticker that is off for a non-positive interval: it returns a nil
+// channel, which a select never receives from, and a no-op stop.
+func optionalTicker(interval time.Duration) (<-chan time.Time, func()) {
+	if interval <= 0 {
+		return nil, func() {}
+	}
+	t := time.NewTicker(interval)
+	return t.C, t.Stop
+}
+
+// logOnce logs err through format (one %v verb) unless it has the same text as the
+// last one logged, which *last remembers (raw, so a repeat still collapses). The
+// logged text goes through logText, so a recovered panic or an error carrying a
+// control character or a URL cannot forge a log line or leak a credential. A nil
+// err forgets it, so the same failure logs again after a success. It runs on the
+// loop.
+func logOnce(last *string, err error, format string) {
+	if err == nil {
+		*last = ""
+		return
+	}
+	if msg := err.Error(); msg != *last {
+		log.Printf(format, logText(msg))
+		*last = msg
+	}
+}
+
 // Run starts the event-driven daemon with the given interactive frontend.
 // It blocks until ctx is cancelled, then cleans up. attention is the optional
 // channel of reconciler failure overlays (#46); pass nil to leave the daemon's
@@ -484,55 +539,35 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 	defer sweep.Stop()
 
 	// Periodic orphan-reap backstop (#1171). A non-positive interval leaves
-	// reapC nil, so the select case is never selectable -- a real off switch
-	// rather than a very fast tick.
-	var reapC <-chan time.Time
-	if d.cfg.ReapInterval > 0 {
-		reapTick := time.NewTicker(d.cfg.ReapInterval)
-		defer reapTick.Stop()
-		reapC = reapTick.C
-	}
+	// reapC nil (see optionalTicker), so the select case is never selectable -- a
+	// real off switch rather than a very fast tick.
+	reapC, stopReap := optionalTicker(d.cfg.ReapInterval)
+	defer stopReap()
 
 	// Finished-ticket window-cleanup pass (#1251), on its own interval and never
 	// on the sweep tick. A non-positive interval leaves cleanupC nil, as for reapC.
-	var cleanupC <-chan time.Time
-	if d.cfg.WindowCleanupInterval > 0 {
-		cleanupTick := time.NewTicker(d.cfg.WindowCleanupInterval)
-		defer cleanupTick.Stop()
-		cleanupC = cleanupTick.C
-	}
+	cleanupC, stopCleanup := optionalTicker(d.cfg.WindowCleanupInterval)
+	defer stopCleanup()
 
 	// Finished/stale worktree-cleanup pass (#1267), on its own interval and never
 	// on the sweep tick, and with no startup pass: the first one runs at the first
 	// tick. A non-positive interval leaves worktreeC nil, as for reapC.
-	var worktreeC <-chan time.Time
-	if d.cfg.WorktreeCleanupInterval > 0 {
-		worktreeTick := time.NewTicker(d.cfg.WorktreeCleanupInterval)
-		defer worktreeTick.Stop()
-		worktreeC = worktreeTick.C
-	}
+	worktreeC, stopWorktree := optionalTicker(d.cfg.WorktreeCleanupInterval)
+	defer stopWorktree()
 
 	// Babysit attention scan (#1711): one scan at loop start, so a hold that predates
 	// the daemon shows at once, then one per interval. A non-positive interval keeps
 	// only the startup scan. The seam is nil until installHostSeams, which makes
 	// both a no-op.
-	var babysitC <-chan time.Time
-	if babysitAttentionInterval > 0 {
-		babysitTick := time.NewTicker(babysitAttentionInterval)
-		defer babysitTick.Stop()
-		babysitC = babysitTick.C
-	}
+	babysitC, stopBabysit := optionalTicker(babysitAttentionInterval)
+	defer stopBabysit()
 	d.startBabysitAttention()
 
 	// Babysit recovery scan (#1850): one scan at loop start, then one per interval and
 	// one per coalesced wake. A non-positive interval keeps the startup scan and the
 	// wakes. The seam is nil until installHostSeams, which makes all of it a no-op.
-	var recoverC <-chan time.Time
-	if babysitRecoverInterval > 0 {
-		recoverTick := time.NewTicker(babysitRecoverInterval)
-		defer recoverTick.Stop()
-		recoverC = recoverTick.C
-	}
+	recoverC, stopRecover := optionalTicker(babysitRecoverInterval)
+	defer stopRecover()
 	d.startBabysitRecovery()
 
 	for {

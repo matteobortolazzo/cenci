@@ -245,6 +245,40 @@ func TestBabysitAttention_ListingErrorKeepsPreviousEntries(t *testing.T) {
 	requireNames(t, d)
 }
 
+// A scan that panics is a failed scan (#1939): the holds the daemon already applied
+// stay (a zero result would wipe them), the failure is logged once with the panic
+// value, and the next good scan replaces the entries as usual.
+func TestBabysitAttention_APanickingScanKeepsThePreviousEntries(t *testing.T) {
+	buf := captureLog(t)
+	d, stateHome := newAttentionDaemon(t)
+	writeBabysitState(t, stateHome, "o/r", "42", holdBody("o/r", "42", "main", "/s"))
+	scan(d)
+	requireNames(t, d, "o/r#42 babysit target missing")
+
+	d.babysitHolds = func(string) ([]babysit.TargetHold, []string, error) {
+		panic("corrupt state file\nforged: line https://user:secret@example.com/x")
+	}
+	scan(d)
+	scan(d)
+
+	requireNames(t, d, "o/r#42 babysit target missing")
+	if n := strings.Count(buf.String(), "babysit-attention: scan failed"); n != 1 {
+		t.Errorf("log = %q, want one scan-failed line", buf.String())
+	}
+	const want = "babysit-attention: scan failed, keeping the previous entries: panic: corrupt state file forged: line <url>"
+	if !hasLine(buf.String(), want) {
+		t.Errorf("log has no sanitized %q line; log:\n%s", want, buf)
+	}
+	if strings.Contains(buf.String(), "secret") || strings.Contains(buf.String(), "\nforged") {
+		t.Errorf("the panic text reached the log unsanitized:\n%s", buf)
+	}
+
+	d.babysitHolds = babysit.TargetHolds
+	writeBabysitState(t, stateHome, "o/r", "42", runningBody("o/r", "42"))
+	scan(d)
+	requireNames(t, d)
+}
+
 // A scan in flight is never doubled: a second start while the first has not been
 // applied neither runs the seam again nor queues a second result.
 func TestBabysitAttention_AtMostOneScanInFlight(t *testing.T) {

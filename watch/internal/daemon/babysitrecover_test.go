@@ -596,6 +596,68 @@ func TestBabysitRecovery_TimedOutScanKeepsTheSummaryAndMarksItStale(t *testing.T
 	}
 }
 
+// -- A panicking scan is a failed scan (#1939) --------------------------------
+
+const recoveryPanicValue = "corrupt record"
+
+// A scan that panics must not take the daemon down: the production runner (a goroutine)
+// would crash the process, and systemd would restart it into the same crash. The loop
+// recovers it into a failed result, so the in-flight flag clears (the scans go on), the
+// failure is logged once with the panic value however many scans panic, and no summary
+// is invented.
+func TestBabysitRecovery_APanickingScanLeavesTheLoopRunning(t *testing.T) {
+	setRecoverTimings(t, 10*time.Millisecond, time.Minute)
+	buf := captureLog(t)
+	var calls atomic.Int32
+	d := newLoopDaemon(t)
+	d.babysitRecover = func(context.Context) (babysit.RecoveryReport, error) {
+		calls.Add(1)
+		panic(recoveryPanicValue)
+	}
+
+	runLoop(t, d, func() bool { return calls.Load() >= 3 }, 5*time.Second)
+
+	if calls.Load() < 3 {
+		t.Fatalf("scans = %d, want the loop to scan again after each panic", calls.Load())
+	}
+	if n := recoveryLogLines(buf); n != 1 {
+		t.Errorf("log lines = %d after repeated panics, want exactly 1\n%s", n, buf.String())
+	}
+	if want := "panic: " + recoveryPanicValue; !strings.Contains(buf.String(), want) {
+		t.Errorf("log = %q, want the panic value reported as %q", buf.String(), want)
+	}
+	if got := d.buildSnapshot().BabysitRecovery; got != nil {
+		t.Errorf("a panicking scan published %+v, want no summary", got)
+	}
+}
+
+// A panic after a good scan is a failure like any other: the previous summary stays,
+// marked stale, and never an empty "good" one that would clear what the daemon knew.
+func TestBabysitRecovery_APanickingScanKeepsThePreviousSummaryMarkedStale(t *testing.T) {
+	buf := captureLog(t)
+	pending := wantEntry{"o/r", "41", "pending", "arm in progress"}
+	calls := 0
+	d, _ := newRecoveryDaemon(t, func(context.Context) (babysit.RecoveryReport, error) {
+		calls++
+		if calls == 2 {
+			panic(recoveryPanicValue)
+		}
+		return babysit.RecoveryReport{Pending: 1, Entries: []babysit.RecoveryEntry{
+			{Repo: "o/r", PR: "41", Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}, nil
+	})
+
+	mustScan(t, d)
+	requireSummary(t, d, 1, 0, 0, false, pending)
+	mustScan(t, d)
+	requireSummary(t, d, 1, 0, 0, true, pending)
+	if n := recoveryLogLines(buf); n != 1 || !strings.Contains(buf.String(), "panic: "+recoveryPanicValue) {
+		t.Errorf("log lines = %d, want 1 naming the panic\n%s", n, buf.String())
+	}
+
+	mustScan(t, d)
+	requireSummary(t, d, 1, 0, 0, false, pending)
+}
+
 // -- P29: a listing error keeps the summary and logs once --------------------
 
 // The supervision directory is replaced by a file, so the real scan cannot list it. The

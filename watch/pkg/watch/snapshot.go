@@ -1,5 +1,7 @@
 package watch
 
+import "slices"
+
 // StateSnapshot is the top-level message broadcast to subscribers. The daemon
 // emits one StateSnapshot per NDJSON line whenever tracked state changes.
 type StateSnapshot struct {
@@ -42,6 +44,19 @@ type BabysitRecovery struct {
 	Blocked   int                    `json:"blocked"`
 	Stale     bool                   `json:"stale,omitempty"`
 	Entries   []BabysitRecoveryEntry `json:"entries"`
+}
+
+// Equal reports whether r and o are the same summary, which is what decides that
+// nothing changed and no snapshot is broadcast. Two nil summaries are equal and a nil
+// one never equals a non-nil one. Whoever adds a field to BabysitRecovery must compare
+// it here too, or a change in it is never broadcast; TestBabysitRecovery_EqualComparesEveryField
+// fails until then.
+func (r *BabysitRecovery) Equal(o *BabysitRecovery) bool {
+	if r == nil || o == nil {
+		return r == o
+	}
+	return r.Pending == o.Pending && r.Recovered == o.Recovered && r.Blocked == o.Blocked &&
+		r.Stale == o.Stale && slices.Equal(r.Entries, o.Entries)
 }
 
 // BabysitRecoveryEntry is one pending or blocked PR of a recovery scan (#1850). Reason
