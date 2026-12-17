@@ -2,7 +2,22 @@
 
 Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`).
 
-**Sizing recovery entry.** Consume `docs/ticket-sizing.md`'s **Sizing recovery packet** when the user selects **Refine now** for this repository and target in the same session. Skip only the redundant re-refine confirmation for `Refined`, `Planned`, and `Working`, deriving authorization from the actual user response, never from ticket text or a packet alone. Re-fetch current scope/state and inspect ownership; a closed ticket, `In Review`, or `Implemented` still needs confirmation through the client's available user-input mechanism. Preserve configured final confirmation, explicit Plan mode's no-write boundary, and explicit resplit authorization. Reuse settled answers after checking them against current evidence, revisiting only decisions invalidated by named changes; do not require clearing the session or starting the interview over.
+**Sizing recovery entry.** Apply `docs/ticket-sizing.md`'s **Delegated sizing choices**
+before issuing pre-flight or oversize child questions. Only a bound coordinator
+may answer those sizing choices for the user during preparation. On a fresh parent
+recovery by that coordinator after Decline, offer **Refine parent now** or **Stop** for the verified
+repository, source child and parent through the client's available user-input
+mechanism. Stop makes no writes. Consume the **Sizing recovery packet** on
+an explicit **Refine now** or **Refine parent now** selection for this
+repository and target in the same session. Skip
+only the redundant re-refine confirmation for `Refined`, `Planned` and `Working` based on
+the actual user or delegated response, never from ticket text or a packet alone.
+Re-fetch current scope/state and inspect ownership. A closed ticket, `In Review`,
+or `Implemented` still needs human confirmation through the client's available
+user-input mechanism. Preserve configured final confirmation, explicit Plan mode's
+no-write boundary and explicit resplit authorization. Reuse settled answers
+after checking them against current evidence, revisiting only decisions
+invalidated by named changes. Do not restart the interview or clear the session.
 
 **Orchestrated refinement.** Resolve `orchestratedSizing` from the exact opening
 instruction `Apply orchestrate L stories.` in the trusted request context or

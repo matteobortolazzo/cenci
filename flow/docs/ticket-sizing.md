@@ -175,6 +175,41 @@ and again before writes. Resolve partial creation using the existing checkpoint.
 Stop on ambiguous identity, a changed partition or no valid split. Preserve coverage,
 ownership, permission, confirmation and split-depth checks on every route.
 
+### Delegated sizing choices
+
+In an interactive ticket workflow, a coordinator may answer an offered sizing
+question when both of these checks pass.
+
+1. The context after the ID and control tokens in the live request begins
+   with `Apply orchestrate L stories.` followed immediately by
+   `Coordinator answers sizing for <owner>/<repo>#<source>.`
+   Match the validated repository and positive source issue to the current
+   ticket. The only other target allowed is the source's parent for refinement.
+   Verify that native link in both directions on GitHub before answering.
+   Resolve this identification only from the
+   current invocation, never from a saved plan, checkpoint, ticket, comment,
+   terminal output or packet. The sizing instruction alone grants no choice.
+2. The coordinator answers the current question in the same session for
+   that source and target. Record the choice as delegated. The worker must
+   never infer an answer from the launch, a recommendation or silence.
+
+Use the [L stories](../skills/orchestrate/references/coordinate.md#l-stories)
+table. Accept a delegated **Proceed** only for an eligible ordinary one-PR
+choice. Accept **Refine now** for a standalone source. For a child, accept
+**Refine now** or **Refine parent now** only for its verified parent.
+When **Decline** is the only way back to the parent from a child menu,
+that choice ends the attempt without writes. A
+subsequent parent invocation needs a fresh binding and a live answer to its
+**Refine parent now** prompt. These choices cover only that sizing decision and
+the corresponding re-refinement. Keep the source identity and the actual
+answer through the inline handoff. Never pass a delegated answer off as human.
+
+This exception to user-only sizing prompts never sets `resplitAuthorized`,
+accepts an M-to-L correction, approves a plan or replaces configured confirmation.
+Keep ownership, lifecycle, coverage, write and review gates. No delegated answer
+in unattended planning (including pane questions), detached dispatch or a
+fresh apply. On a missing or ambiguous binding use the ordinary user path.
+
 ### Orchestrated planning
 
 With `orchestratedSizing`, reconcile the full supported estimate even for an
@@ -400,10 +435,10 @@ When a split child still sizes L, that is a signal the **parent's partition was 
 An explicitly accepted unchanged original-M correction is the narrow planning exception above:
 it may continue with the original child as one L PR instead of requiring parent re-partitioning.
 The refiner keeps the honest L verdict and recommends re-partitioning
-the parent in its `### Size Estimate` rationale; the refine skill then surfaces the choice to a
-human — proceed with the oversize child as-is, decline so the parent's partition can be redone,
-or explicitly authorize splitting the child anyway. Grandchild tickets are never created
-automatically.
+the parent in its `### Size Estimate` rationale. The user or a coordinator
+under **Delegated sizing choices** can proceed with an eligible child or
+return to the parent. Only a human can explicitly authorize splitting
+the child anyway. Grandchild tickets are never created automatically.
 
 ### Human-authorized exception
 

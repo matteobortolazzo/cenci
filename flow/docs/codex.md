@@ -27,9 +27,11 @@ Explicitly mention `$cenci:configure`, `$cenci:refine`, `$cenci:implement`,
 `$cenci:maintain`, `$cenci:orchestrate`, `$cenci:close`, or `$cenci:babysit`.
 
 In a host Astra session, `$cenci:orchestrate issue 42 through merge and pull`
-delegates routine answers to the [temporary coordinator](../README.md#temporary-workflow-coordinator).
-Its sandbox session still needs the human approval, same-session persist and
-fresh apply described below.
+delegates routine answers, eligible L and split decisions, and the permitted
+merge to the [temporary coordinator](../README.md#temporary-workflow-coordinator).
+It follows pending checks and tells you immediately when a step needs you.
+Its sandbox session still needs human approval, same-session persist and
+fresh apply as described below.
 
 The staged procedures are under active development. Their intended interactive contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
 without mutations. A persist step then writes the plan artifact and its checkpoint, and a
