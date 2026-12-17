@@ -370,11 +370,20 @@ func recordStopped(dir, repo, pr string) {
 // outcome with the human error text); the supervisor paths return the zero one.
 func run(o Options) (ArmResult, error) { return runWith(o, armStart{}) }
 
-// runWith is run with an explicit repository and, for recovery, an already-claimed
-// generation. The zero armStart is run.
-func runWith(o Options, start armStart) (ArmResult, error) {
+// runTarget is what prepareRun hands the steps after it: the options with the
+// interval clamped, the repository and the supervision handoff.
+type runTarget struct {
+	o       Options
+	repo    string
+	gen     int64
+	handoff bool
+}
+
+// prepareRun refuses a disabled agent or a non-numeric PR, clamps the interval and
+// resolves the repository and the handoff, before anything is read or written.
+func prepareRun(o Options, start armStart) (runTarget, error) {
 	if reason := sandbox.AgentDisabledReason(o.Agent); reason != "" {
-		return ArmResult{}, fmt.Errorf("%s", reason)
+		return runTarget{}, fmt.Errorf("%s", reason)
 	}
 	if o.Interval < time.Minute {
 		o.Interval = time.Minute
@@ -383,13 +392,13 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 		o.Interval = time.Hour
 	}
 	if _, err := strconv.Atoi(o.PR); err != nil {
-		return ArmResult{}, fmt.Errorf("PR must be a number")
+		return runTarget{}, fmt.Errorf("PR must be a number")
 	}
 	// A detached supervisor started with its generation and repo (#1739) skips the
 	// gh lookup: it confirms its record before any gh call.
 	gen, handoff, err := handoffEnv(o)
 	if err != nil {
-		return ArmResult{}, err
+		return runTarget{}, err
 	}
 	repo := os.Getenv(envRepo)
 	switch {
@@ -397,9 +406,20 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 		repo = start.repo
 	case !handoff:
 		if repo, err = repository(); err != nil {
-			return ArmResult{}, err
+			return runTarget{}, err
 		}
 	}
+	return runTarget{o: o, repo: repo, gen: gen, handoff: handoff}, nil
+}
+
+// runWith is run with an explicit repository and, for recovery, an already-claimed
+// generation. The zero armStart is run.
+func runWith(o Options, start armStart) (ArmResult, error) {
+	t, err := prepareRun(o, start)
+	if err != nil {
+		return ArmResult{}, err
+	}
+	o, repo := t.o, t.repo
 	// Forward to the host daemon over the event socket instead of spawning a
 	// local supervisor (#1094): CENCI_SANDBOX=1 marks a container-side
 	// invocation, CENCI_BABYSIT_SUPERVISOR is only ever set on the detached
@@ -415,192 +435,241 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 	path := statePath(dir, repo, o.PR)
 	lockPath := path + ".lock"
 	if !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" {
-		if err := os.MkdirAll(dir, 0700); err != nil {
-			return ArmResult{}, err
+		res, sup, done, err := claimArm(t, start, dir, lockPath)
+		if done {
+			return res, err
 		}
-		if err := os.Chmod(dir, 0700); err != nil {
-			return ArmResult{}, err
+		res, cmd, done, err := spawnArm(t, start, dir, path, res, sup)
+		if done {
+			return res, err
 		}
-		// #1739: the supervision record decides who may start a supervisor. A live
-		// confirmed owner is a duplicate and an arm in flight is pending, both
-		// writing nothing; an unreadable record refuses the arm untouched. Only
-		// then is a lock looked at, and a lock alone is never an owner.
-		sup := openSupervision(dir)
-		res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost, recovery: start.claimed > 0}
-		self := selfProc()
-		// The record the daemon wrote for a forwarded arm is adopted here only when
-		// the daemon is this process's parent and the record names this process as
-		// the child the daemon started (#1786, #1888); a shell-run arm cannot adopt.
-		// The daemon records its child right after the start, so a first read can
-		// still see the parent's record with no child: it is read again every
-		// supervisionPoll for at most adoptionChildWait. A record that names
-		// another child, or one that is not the parent's launch-origin record, is
-		// in flight at once and never waited on.
-		// A recovery claim (#1848) already wrote its requested record at the claimed
-		// generation, so it asks for nothing and adopts nothing.
-		verdict, rec := verdictFresh, supervisionRecord{Generation: start.claimed}
-		var err error
-		if start.claimed == 0 {
-			parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
-			verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
-			for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {
-				remaining := time.Until(deadline)
-				if remaining <= 0 {
-					break
-				}
-				time.Sleep(min(supervisionPoll, remaining))
-				verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
-			}
-		}
-		if err != nil {
-			return refusedArm(res, err.Error())
-		}
-		res.Generation = rec.Generation
-		switch verdict {
-		case verdictDuplicate:
-			res.Outcome, res.ownerPID = OutcomeDuplicate, rec.Owner.PID
-			return res, fmt.Errorf("supervisor already running for PR #%s (%d)", o.PR, rec.Owner.PID)
-		case verdictInFlight:
-			return unsettledArm(res, o.PR, OutcomePending, reasonArmInFlight)
-		}
-		if err := clearStaleLock(lockPath, o.PR); err != nil {
-			if errors.Is(err, ErrSupervisorUnverified) {
-				reason := fmt.Sprintf("supervisor already running for PR #%s with no confirmed supervision record; run `cenci babysit stop %s`, then arm again", o.PR, o.PR)
-				_ = endFailedArm(res, sup, repo, o.PR, reason)
-				return refusedArm(res, reason)
-			}
-			return armFailed(res, sup, repo, o.PR, err, reasonLockUncleared)
-		}
-		// Resolve the PR's closing issues and publish the close guard's
-		// join key *before* forking the child (#924 D3): `cenci babysit`
-		// returns as soon as it has detached its child, so the child's own
-		// eager save (below) gives Phase 9 no happens-before edge. A failed
-		// gh pr view here is non-fatal (AC 9) -- arming must still succeed
-		// even when gh/the network is unavailable; the child's own first
-		// tick will retry the same read.
-		var pr prView
-		ghErr := ghJSON(&pr, "pr", "view", o.PR, "--repo", repo, "--json", prViewFields)
-		_, statErr := os.Stat(path)
-		preexisting := statErr == nil
-		// #1472: strict. An unreadable or undecodable state is never mistaken for an
-		// empty one (the old fail-open load started from empty PendingKeys and
-		// overwrote the file): arming refuses, names the path, leaves the file
-		// byte-identical and starts no supervisor. `cenci babysit stop` removes the
-		// file, which is the documented recovery.
-		s, err := readStrictForRun(path)
-		if err != nil {
-			return armFailed(res, sup, repo, o.PR, err, reasonStateRefused)
-		}
-		// A stopped state (and one an earlier supervisor cleared) records no agent:
-		// any agent may adopt it, keeping its feedback bookkeeping.
-		if s.Repo != "" && (s.Repo != repo || (s.Agent != "" && s.Agent != o.Agent)) {
-			return armFailed(res, sup, repo, o.PR, errors.New("existing supervisor state belongs to different repository or agent"), reasonStateRefused)
-		}
-		// Before the "arming" overwrite below, which would hide the old
-		// needs-input status the derivation keys on.
-		deriveLegacyCIPause(&s)
-		s.PR = o.PR
-		s.SchemaVersion = stateSchemaVersion
-		s.Repo = repo
-		s.Agent = o.Agent
-		s.LocalModeSupport = false
-		s.WakeSupport = false
-		s.WaitReasonSupport = false
-		s.Status = "arming"
-		s.PID = 0
-		if ghErr == nil {
-			s.ClosingIssues = nil
-			for _, i := range pr.ClosingIssuesReferences {
-				s.ClosingIssues = append(s.ClosingIssues, i.Number)
-			}
-			// #870: pin the automerge grant inputs before the save below, so the
-			// state file carries the pin before the supervisor ever starts. An
-			// existing pin (a re-arm) is never replaced.
-			pinGrantIfAbsent(&s, pr)
-			// Never downgrade an already-recorded verdict on a re-arm
-			// (Decision, AC 12/13) -- only fill it in when nothing has
-			// published one yet.
-			if s.CIStatus == "" {
-				s.CIStatus = ciStatusUnknown
-			}
-			// The settle clock must be maintained whenever the verdict being
-			// published is ciStatusUnknown, whether freshly set above or
-			// inherited as-is from the loaded state (#924 Q&A 16) -- a re-arm
-			// over a state whose CIStatus was already "unknown" from a prior
-			// episode still needs its clock restarted against the fresh
-			// HeadRefOID just read, or a stale/already-elapsed clock would
-			// carry forward untouched and BlocksClose would fail open
-			// immediately after arming.
-			if s.CIStatus == ciStatusUnknown {
-				noteChecksUnknown(&s, pr.HeadRefOID)
-			}
-		} else {
-			// Best-effort only (AC 9): the arm must still proceed even when
-			// gh/the network is unavailable, but a silent failure here would
-			// leave ClosingIssues/CIStatus unpublished until the detached
-			// child's own first tick succeeds -- with zero operator-visible
-			// signal in the exact window #924 exists to close (mirrors
-			// resolveLaunchTarget's own best-effort stderr convention below).
-			fmt.Fprintf(os.Stderr, "cenci babysit: could not resolve closing issues yet (%v); the guard will pick them up on the first tick\n", ghErr)
-		}
-		s.UpdatedAt = time.Now().UTC()
-		if err := save(path, s); err != nil {
-			return armFailed(res, sup, repo, o.PR, err, reasonStateRefused)
-		}
-		session, socket, launchDir := resolveLaunchTarget(o)
-		lp := logPath(dir, repo, o.PR)
-		logFile, err := openSupervisorLog(lp)
-		if err != nil {
-			return armFailed(res, sup, repo, o.PR, fmt.Errorf("open supervisor log %s: %w", lp, err), reasonNotStarted)
-		}
-		argv := []string{"babysit", o.PR, "--agent", o.Agent, "--interval", o.Interval.String(), "--state-dir", dir, "--session", session, "--dir", launchDir}
-		// The supervisor re-resolves its launch target from this argv, so the
-		// socket the session was found on rides along when one is known (#1431);
-		// with none the argv is unchanged and the child records no socket.
-		if socket != "" {
-			argv = append(argv, "--tmux-socket", socket)
-		}
-		cmd := exec.Command(cmp.Or(start.exe, os.Args[0]), argv...)
-		// Every spawn is scrubbed (#1934): the inherited launch IDs and handoff values
-		// never reach the child, which gets only the handoff appended here.
-		cmd.Env = append(ScrubSupervisorEnv(os.Environ()), "CENCI_BABYSIT_SUPERVISOR=1", envGeneration+"="+strconv.FormatInt(res.Generation, 10), envRepo+"="+repo)
-		cmd.Stdin = nil
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err := startSupervisor(cmd); err != nil {
-			_ = logFile.Close()
-			if !preexisting {
-				// Only a state file the parent itself created fresh is
-				// removed on failure -- a pre-existing supervisor state
-				// must never be wiped out by a failed re-arm (#924). The
-				// `preexisting` stat, however, was taken before this
-				// parent's own save/Start ran, so a concurrent `cenci
-				// babysit` for the same PR can race in between: re-load the
-				// file now and only remove it if it still looks like this
-				// parent's own untouched arming write (Status "arming", PID
-				// 0, same repo/PR) -- if some other arm's child has already
-				// taken it over (e.g. a nonzero PID), leave it alone rather
-				// than clobbering a supervisor that now owns it.
-				if reloaded := load(path); reloaded.Status == "arming" && reloaded.PID == 0 && reloaded.Repo == repo && reloaded.PR == o.PR {
-					_ = os.Remove(path)
-				}
-			}
-			return armFailed(res, sup, repo, o.PR, fmt.Errorf("start supervisor: %w", err), reasonNotStarted)
-		}
-		// The parent's own fd is no longer needed once the child inherits it
-		// across Start(); the child keeps writing to the same underlying file
-		// via its own inherited descriptor.
-		_ = logFile.Close()
-		res.spawned = true
-		if cmd.Process != nil {
-			if err := sup.spawned(repo, o.PR, res.Generation, procOf(cmd.Process.Pid)); err != nil {
-				fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: could not record the supervisor process: %v\n", o.PR, err)
-			}
-		}
-		res.logPath = lp
 		return settleArm(res, sup, repo, o.PR, cmd)
 	}
+	return supervise(t, dir, path, lockPath)
+}
+
+// claimArm takes the supervision record for an arm: the request or adoption, its
+// verdict and the stale-lock check. It returns true with the final result when the
+// arm ends here, and otherwise the claimed result and the record store.
+func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *supervisionStore, bool, error) {
+	o, repo := t.o, t.repo
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return ArmResult{}, nil, true, err
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		return ArmResult{}, nil, true, err
+	}
+	// #1739: the supervision record decides who may start a supervisor. A live
+	// confirmed owner is a duplicate and an arm in flight is pending, both
+	// writing nothing; an unreadable record refuses the arm untouched. Only
+	// then is a lock looked at, and a lock alone is never an owner.
+	sup := openSupervision(dir)
+	res := ArmResult{PR: prNumber(o.PR), Repo: repo, Where: WhereHost, recovery: start.claimed > 0}
+	self := selfProc()
+	// The record the daemon wrote for a forwarded arm is adopted here only when
+	// the daemon is this process's parent and the record names this process as
+	// the child the daemon started (#1786, #1888); a shell-run arm cannot adopt.
+	// The daemon records its child right after the start, so a first read can
+	// still see the parent's record with no child: it is read again every
+	// supervisionPoll for at most adoptionChildWait. A record that names
+	// another child, or one that is not the parent's launch-origin record, is
+	// in flight at once and never waited on.
+	// A recovery claim (#1848) already wrote its requested record at the claimed
+	// generation, so it asks for nothing and adopts nothing.
+	verdict, rec := verdictFresh, supervisionRecord{Generation: start.claimed}
+	var err error
+	if start.claimed == 0 {
+		parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
+		verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
+		for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				break
+			}
+			time.Sleep(min(supervisionPoll, remaining))
+			verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
+		}
+	}
+	if err != nil {
+		res, err = refusedArm(res, err.Error())
+		return res, sup, true, err
+	}
+	res.Generation = rec.Generation
+	switch verdict {
+	case verdictDuplicate:
+		res.Outcome, res.ownerPID = OutcomeDuplicate, rec.Owner.PID
+		return res, sup, true, fmt.Errorf("supervisor already running for PR #%s (%d)", o.PR, rec.Owner.PID)
+	case verdictInFlight:
+		res, err = unsettledArm(res, o.PR, OutcomePending, reasonArmInFlight)
+		return res, sup, true, err
+	}
+	if err := clearStaleLock(lockPath, o.PR); err != nil {
+		if errors.Is(err, ErrSupervisorUnverified) {
+			reason := fmt.Sprintf("supervisor already running for PR #%s with no confirmed supervision record; run `cenci babysit stop %s`, then arm again", o.PR, o.PR)
+			_ = endFailedArm(res, sup, repo, o.PR, reason)
+			res, err = refusedArm(res, reason)
+			return res, sup, true, err
+		}
+		res, err = armFailed(res, sup, repo, o.PR, err, reasonLockUncleared)
+		return res, sup, true, err
+	}
+	return res, sup, false, nil
+}
+
+// writeArmingState publishes the "arming" state before the supervisor is forked: the
+// PR's closing issues and the grant pin, with a failed gh read non-fatal. It returns
+// whether a state file already existed, the state it wrote and the first refusal.
+func writeArmingState(o Options, repo, path string) (bool, State, error) {
+	// Resolve the PR's closing issues and publish the close guard's
+	// join key *before* forking the child (#924 D3): `cenci babysit`
+	// returns as soon as it has detached its child, so the child's own
+	// eager save (below) gives Phase 9 no happens-before edge. A failed
+	// gh pr view here is non-fatal (AC 9) -- arming must still succeed
+	// even when gh/the network is unavailable; the child's own first
+	// tick will retry the same read.
+	var pr prView
+	ghErr := ghJSON(&pr, "pr", "view", o.PR, "--repo", repo, "--json", prViewFields)
+	_, statErr := os.Stat(path)
+	preexisting := statErr == nil
+	// #1472: strict. An unreadable or undecodable state is never mistaken for an
+	// empty one (the old fail-open load started from empty PendingKeys and
+	// overwrote the file): arming refuses, names the path, leaves the file
+	// byte-identical and starts no supervisor. `cenci babysit stop` removes the
+	// file, which is the documented recovery.
+	s, err := readStrictForRun(path)
+	if err != nil {
+		return preexisting, s, err
+	}
+	// A stopped state (and one an earlier supervisor cleared) records no agent:
+	// any agent may adopt it, keeping its feedback bookkeeping.
+	if s.Repo != "" && (s.Repo != repo || (s.Agent != "" && s.Agent != o.Agent)) {
+		return preexisting, s, errors.New("existing supervisor state belongs to different repository or agent")
+	}
+	// Before the "arming" overwrite below, which would hide the old
+	// needs-input status the derivation keys on.
+	deriveLegacyCIPause(&s)
+	s.PR = o.PR
+	s.SchemaVersion = stateSchemaVersion
+	s.Repo = repo
+	s.Agent = o.Agent
+	s.LocalModeSupport = false
+	s.WakeSupport = false
+	s.WaitReasonSupport = false
+	s.Status = "arming"
+	s.PID = 0
+	if ghErr == nil {
+		s.ClosingIssues = nil
+		for _, i := range pr.ClosingIssuesReferences {
+			s.ClosingIssues = append(s.ClosingIssues, i.Number)
+		}
+		// #870: pin the automerge grant inputs before the save below, so the
+		// state file carries the pin before the supervisor ever starts. An
+		// existing pin (a re-arm) is never replaced.
+		pinGrantIfAbsent(&s, pr)
+		// Never downgrade an already-recorded verdict on a re-arm
+		// (Decision, AC 12/13) -- only fill it in when nothing has
+		// published one yet.
+		if s.CIStatus == "" {
+			s.CIStatus = ciStatusUnknown
+		}
+		// The settle clock must be maintained whenever the verdict being
+		// published is ciStatusUnknown, whether freshly set above or
+		// inherited as-is from the loaded state (#924 Q&A 16) -- a re-arm
+		// over a state whose CIStatus was already "unknown" from a prior
+		// episode still needs its clock restarted against the fresh
+		// HeadRefOID just read, or a stale/already-elapsed clock would
+		// carry forward untouched and BlocksClose would fail open
+		// immediately after arming.
+		if s.CIStatus == ciStatusUnknown {
+			noteChecksUnknown(&s, pr.HeadRefOID)
+		}
+	} else {
+		// Best-effort only (AC 9): the arm must still proceed even when
+		// gh/the network is unavailable, but a silent failure here would
+		// leave ClosingIssues/CIStatus unpublished until the detached
+		// child's own first tick succeeds -- with zero operator-visible
+		// signal in the exact window #924 exists to close (mirrors
+		// resolveLaunchTarget's own best-effort stderr convention below).
+		fmt.Fprintf(os.Stderr, "cenci babysit: could not resolve closing issues yet (%v); the guard will pick them up on the first tick\n", ghErr)
+	}
+	s.UpdatedAt = time.Now().UTC()
+	if err := save(path, s); err != nil {
+		return preexisting, s, err
+	}
+	return preexisting, s, nil
+}
+
+// spawnArm writes the arming state, opens the supervisor log and starts the detached
+// supervisor. It returns true with the final result when the arm ends here, and
+// otherwise the result and the started command for settleArm.
+func spawnArm(t runTarget, start armStart, dir, path string, res ArmResult, sup *supervisionStore) (ArmResult, *exec.Cmd, bool, error) {
+	o, repo := t.o, t.repo
+	preexisting, _, err := writeArmingState(o, repo, path)
+	if err != nil {
+		res, err = armFailed(res, sup, repo, o.PR, err, reasonStateRefused)
+		return res, nil, true, err
+	}
+	session, socket, launchDir := resolveLaunchTarget(o)
+	lp := logPath(dir, repo, o.PR)
+	logFile, err := openSupervisorLog(lp)
+	if err != nil {
+		res, err = armFailed(res, sup, repo, o.PR, fmt.Errorf("open supervisor log %s: %w", lp, err), reasonNotStarted)
+		return res, nil, true, err
+	}
+	argv := []string{"babysit", o.PR, "--agent", o.Agent, "--interval", o.Interval.String(), "--state-dir", dir, "--session", session, "--dir", launchDir}
+	// The supervisor re-resolves its launch target from this argv, so the
+	// socket the session was found on rides along when one is known (#1431);
+	// with none the argv is unchanged and the child records no socket.
+	if socket != "" {
+		argv = append(argv, "--tmux-socket", socket)
+	}
+	cmd := exec.Command(cmp.Or(start.exe, os.Args[0]), argv...)
+	// Every spawn is scrubbed (#1934): the inherited launch IDs and handoff values
+	// never reach the child, which gets only the handoff appended here.
+	cmd.Env = append(ScrubSupervisorEnv(os.Environ()), "CENCI_BABYSIT_SUPERVISOR=1", envGeneration+"="+strconv.FormatInt(res.Generation, 10), envRepo+"="+repo)
+	cmd.Stdin = nil
+	cmd.Stdout = logFile
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := startSupervisor(cmd); err != nil {
+		_ = logFile.Close()
+		if !preexisting {
+			// Only a state file the parent itself created fresh is
+			// removed on failure -- a pre-existing supervisor state
+			// must never be wiped out by a failed re-arm (#924). The
+			// `preexisting` stat, however, was taken before this
+			// parent's own save/Start ran, so a concurrent `cenci
+			// babysit` for the same PR can race in between: re-load the
+			// file now and only remove it if it still looks like this
+			// parent's own untouched arming write (Status "arming", PID
+			// 0, same repo/PR) -- if some other arm's child has already
+			// taken it over (e.g. a nonzero PID), leave it alone rather
+			// than clobbering a supervisor that now owns it.
+			if reloaded := load(path); reloaded.Status == "arming" && reloaded.PID == 0 && reloaded.Repo == repo && reloaded.PR == o.PR {
+				_ = os.Remove(path)
+			}
+		}
+		res, err = armFailed(res, sup, repo, o.PR, fmt.Errorf("start supervisor: %w", err), reasonNotStarted)
+		return res, nil, true, err
+	}
+	// The parent's own fd is no longer needed once the child inherits it
+	// across Start(); the child keeps writing to the same underlying file
+	// via its own inherited descriptor.
+	_ = logFile.Close()
+	res.spawned = true
+	if cmd.Process != nil {
+		if err := sup.spawned(repo, o.PR, res.Generation, procOf(cmd.Process.Pid)); err != nil {
+			fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: could not record the supervisor process: %v\n", o.PR, err)
+		}
+	}
+	res.logPath = lp
+	return res, cmd, false, nil
+}
+
+// supervise is the detached supervisor, or --once: it owns the PR's lock for the
+// whole step, confirms its supervision record, then polls until the PR is over.
+func supervise(t runTarget, dir, path, lockPath string) (ArmResult, error) {
+	o, repo, gen, handoff := t.o, t.repo, t.gen, t.handoff
 	lock, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		if os.IsExist(err) {
