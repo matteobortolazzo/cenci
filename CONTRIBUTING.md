@@ -11,7 +11,7 @@ architecture.
   then from `watch/`:
   ```bash
   make build
-  make test    # or: go test ./...
+  make test    # or: go test -tags cenci_testhooks ./...
   make lint    # requires golangci-lint
   ```
 - **sandbox** (shell): install [`shellcheck`](https://www.shellcheck.net/), then:
