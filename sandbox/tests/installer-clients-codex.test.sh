@@ -124,11 +124,12 @@ TEST_CODEX_HOME="${custom}" TEST_CODEX_PS=running run_case codex-hook-subset cod
 assert_not_contains "${CASE_CALLS}" 'codex plugin add cenci@cenci'
 assert_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
 
-# The installer's idle check and the launcher's refresh guard in the Go engine
-# each list the Codex process names that block a plugin replacement. Only those
-# names must agree; the ps flags legitimately differ (install.sh scans every
-# user's rows, the guard filters to $EUID). install.sh puts the alternatives on
-# the line after the marker below, engine.go on the marker's own line.
+# The installer's idle check (install/lib/client-detect.sh) and the launcher's
+# refresh guard in the Go engine each list the Codex process names that block a
+# plugin replacement. Only those names must agree; the ps flags legitimately
+# differ (the installer scans every user's rows, the guard filters to $EUID).
+# The module puts the alternatives on the line after the marker below, engine.go
+# on the marker's own line.
 # shellcheck disable=SC2016 # the marker is literal shell text in the sources, not an expansion here
 CODEX_IDLE_MARKER='case "${comm##*/}" in'
 
@@ -161,8 +162,8 @@ codex_idle_names_match() {
     fi
 }
 
-echo "case: the Codex idle check names the same processes in install.sh and in the launcher's refresh guard"
-CODEX_IDLE_INSTALL="$(codex_idle_names "${ROOT}/install.sh")" || exit 1
+echo "case: the Codex idle check names the same processes in install/lib/client-detect.sh and in the launcher's refresh guard"
+CODEX_IDLE_INSTALL="$(codex_idle_names "${ROOT}/install/lib/client-detect.sh")" || exit 1
 CODEX_IDLE_ENGINE="$(codex_idle_names "${ROOT}/watch/internal/sandbox/launcher/engine.go")" || exit 1
 codex_idle_names_match "${CODEX_IDLE_INSTALL}" "${CODEX_IDLE_ENGINE}" || exit 1
 # Positive control: both source layouts, with different spacing, extract to the

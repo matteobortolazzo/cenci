@@ -192,6 +192,10 @@ EOF
 #     0-byte file; CENCI_FAKE_CORRUPT_LIB appends a tamper marker so the cosign
 #     mock rejects it. CENCI_FAKE_NO_LIB_ASSETS (optional) fails every module
 #     asset and bundle at once — a latest release published before modules.
+#     CENCI_FAKE_ONLY_LIB=<name> (optional, #1978) narrows the MISSING, EMPTY and
+#     CORRUPT toggles above (and the two *_BUNDLE ones) to that one module, so a
+#     case can break a single module of the loader's list and leave the rest
+#     healthy; unset, every toggle applies to every module as before.
 #   */install-lib-<name>.sh.bundle — that module's bundle, whose body names the
 #     module (`fake-sigstore-bundle-body install/lib/<name>.sh`) so the cosign
 #     mock compares the right reference file. CENCI_FAKE_MISSING_LIB_BUNDLE and
@@ -257,12 +261,12 @@ case "${url}" in
     ;;
 */install-lib-*.sh.bundle)
     [ -n "${out}" ] || exit 1
-    if [ -n "${CENCI_FAKE_NO_LIB_ASSETS:-}" ] || [ -n "${CENCI_FAKE_MISSING_LIB_BUNDLE:-}" ]; then
-        exit 22
-    fi
     name=${url##*/install-lib-}
     name=${name%.sh.bundle}
-    if [ -n "${CENCI_FAKE_EMPTY_LIB_BUNDLE:-}" ]; then
+    if [ -n "${CENCI_FAKE_NO_LIB_ASSETS:-}" ] || { [ -n "${CENCI_FAKE_MISSING_LIB_BUNDLE:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; }; then
+        exit 22
+    fi
+    if [ -n "${CENCI_FAKE_EMPTY_LIB_BUNDLE:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; then
         : >"${out}"
     else
         printf 'fake-sigstore-bundle-body install/lib/%s.sh\n' "${name}" >"${out}"
@@ -271,16 +275,16 @@ case "${url}" in
     ;;
 */install-lib-*.sh)
     [ -n "${out}" ] || exit 1
-    if [ -n "${CENCI_FAKE_NO_LIB_ASSETS:-}" ] || [ -n "${CENCI_FAKE_MISSING_LIB:-}" ]; then
-        exit 22
-    fi
     name=${url##*/install-lib-}
     name=${name%.sh}
-    if [ -n "${CENCI_FAKE_EMPTY_LIB:-}" ]; then
+    if [ -n "${CENCI_FAKE_NO_LIB_ASSETS:-}" ] || { [ -n "${CENCI_FAKE_MISSING_LIB:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; }; then
+        exit 22
+    fi
+    if [ -n "${CENCI_FAKE_EMPTY_LIB:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; then
         : >"${out}"
     else
         cp "${ROOT}/install/lib/${name}.sh" "${out}"
-        if [ -n "${CENCI_FAKE_CORRUPT_LIB:-}" ]; then
+        if [ -n "${CENCI_FAKE_CORRUPT_LIB:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; then
             printf '\n# tampered-in-transit\n' >>"${out}"
         fi
     fi
@@ -288,16 +292,16 @@ case "${url}" in
     ;;
 */install/lib/*.sh)
     [ -n "${out}" ] || exit 1
-    if [ -n "${CENCI_FAKE_MISSING_LIB:-}" ]; then
-        exit 22
-    fi
     name=${url##*/}
     name=${name%.sh}
-    if [ -n "${CENCI_FAKE_EMPTY_LIB:-}" ]; then
+    if [ -n "${CENCI_FAKE_MISSING_LIB:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; then
+        exit 22
+    fi
+    if [ -n "${CENCI_FAKE_EMPTY_LIB:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; then
         : >"${out}"
     else
         cp "${ROOT}/install/lib/${name}.sh" "${out}"
-        if [ -n "${CENCI_FAKE_CORRUPT_LIB:-}" ]; then
+        if [ -n "${CENCI_FAKE_CORRUPT_LIB:-}" ] && [ -z "${CENCI_FAKE_ONLY_LIB:-}" -o "${name}" = "${CENCI_FAKE_ONLY_LIB:-}" ]; then
             printf '\n# tampered-in-transit\n' >>"${out}"
         fi
     fi

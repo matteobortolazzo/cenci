@@ -97,6 +97,16 @@ EOF
     chmod +x "${bin}/claude"
 }
 
+# install_lib_module_count prints how many modules install.sh's loader loads
+# (the length of INSTALL_LIB_MODULES), so a count that depends on it never
+# carries a literal.
+install_lib_module_count() {
+    local n
+    n="$(sed -n 's/^INSTALL_LIB_MODULES=(\(.*\))$/\1/p' "${ROOT}/install.sh" | wc -w)"
+    [[ "${n}" -ge 1 ]] || { echo "could not read INSTALL_LIB_MODULES from install.sh" >&2; return 1; }
+    printf '%s\n' "${n}"
+}
+
 prepare_checkout() {
     local home="$1" checkout
     checkout="${home}/.claude/plugins/marketplaces/cenci"
@@ -520,10 +530,12 @@ EOF
     printf '%b' "${keys}" | timeout 15 script -qec "${CASE_DIR}/start" /dev/null >"${CASE_OUTPUT}" 2>&1
     CASE_EXIT=$?
     set -e
-    # Two verifications: the pinned installer, then the pinned child's own
-    # install-lib-output.sh (#1947). The unpinned piped parent loads no module:
-    # it only resolves the newest release and re-execs it, so it verifies none.
-    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" 2
+    # One verification for the pinned installer, then one for each of the pinned
+    # child's library modules (#1947, #1978): the count is one plus the loader's
+    # own module count, never a literal. The unpinned piped parent loads no
+    # module: it only resolves the newest release and re-execs it, so it
+    # verifies none.
+    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" "$((1 + $(install_lib_module_count)))"
     assert_not_contains "${CASE_OUTPUT}" "sentinel-secret-1004"
     assert_not_contains "${CASE_CALLS}" "sentinel-secret-1004"
 }
@@ -678,5 +690,30 @@ assert_exit 0
 assert_not_contains "${CASE_OUTPUT}" 'Space'
 assert_not_contains "${CASE_OUTPUT}" $'\033'
 [[ ! -e "${CASE_HOME}/.claude/settings.json" && -s "${CASE_HOME}/.config/cenci/tmux.conf" ]]
+
+echo "case: --help and an exit-2 usage error finish before the loader runs: a lone script fetches no module (#1978)"
+# A bare install.sh with no install/ tree and a curl fake that logs and fails: the
+# loader would have to fetch (or re-exec) to get any module, so an empty log proves
+# --help and the usage error end before load_install_libs.
+bare="${WORK}/bare-before-loader"
+mkdir -p "${bare}/bin" "${bare}/home"
+cp "${ROOT}/install.sh" "${bare}/install.sh"
+cat >"${bare}/bin/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"${bare}/curl-log"
+exit 22
+EOF
+chmod +x "${bare}/bin/curl"
+: >"${bare}/curl-log"
+set +e
+env -i HOME="${bare}/home" PATH="${bare}/bin:/usr/bin:/bin" bash "${bare}/install.sh" --help >"${bare}/help.out" 2>"${bare}/help.err"
+help_rc=$?
+env -i HOME="${bare}/home" PATH="${bare}/bin:/usr/bin:/bin" bash "${bare}/install.sh" --only >"${bare}/usage.out" 2>"${bare}/usage.err"
+usage_rc=$?
+set -e
+[[ "${help_rc}" -eq 0 ]] || { echo "FAIL: --help exited ${help_rc}, expected 0" >&2; exit 1; }
+[[ "${usage_rc}" -eq 2 ]] || { echo "FAIL: a usage error exited ${usage_rc}, expected 2" >&2; exit 1; }
+[[ -s "${bare}/help.out" ]] || { echo "FAIL: --help printed nothing" >&2; exit 1; }
+[[ ! -s "${bare}/curl-log" ]] || { echo "FAIL: --help or a usage error fetched something:" >&2; cat "${bare}/curl-log" >&2; exit 1; }
 
 echo "installer-selection.test.sh: all cases passed"

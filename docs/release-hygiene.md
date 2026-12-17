@@ -238,15 +238,35 @@ release.
 ### Delivery model: library modules beside `install.sh` (#1947)
 
 **Decision.** Single-file delivery of `install.sh` is **not** a hard requirement.
-Pieces of the installer may live in `install/lib/<name>.sh` modules (the first is
-`install/lib/output.sh`, holding `say`, `ok`, `detail_ok`, `warn` and `fail`). Each
-module is signed per file by `watch-release.yml` and published as
-`install-lib-<name>.sh` plus `install-lib-<name>.sh.bundle`, and the installer loads
-it from the **same ref** it runs from, so a module can never come from a different
-ref than the installer that needs it. The output state, the colours, `terminal_size`,
-`clear_progress`, `step`, `die` and `usage_die` stay in `install.sh`: they run before
-the release pin and before any module can load, and sourcing a module must never
-reset them.
+Pieces of the installer may live in `install/lib/<name>.sh` modules. `load_install_libs`
+loads the ordered list `INSTALL_LIB_MODULES` in `install.sh` (#1978), in this order:
+
+| Module | Defines |
+|---|---|
+| `output` | the line printers `say`, `ok`, `detail_ok`, `warn` and `fail` |
+| `client-detect` | `detect_clients`, `have_supported_client`, `codex_may_replace_hooks`, `require_idle_codex` and `preflight_codex_hooks` |
+| `tmux-defaults` | the managed tmux defaults copy: `tmux_defaults_*`, `check_stale_tmux_vars`, `check_tmux_defaults` and `step_tmux_defaults_setup` |
+| `lazyboards` | the optional lazyboards layer: `detect_lazyboards`, `install_lazyboards_binary`, `refresh_lazyboards`, `step_lazyboards_setup` and their helpers |
+
+The loader holds each module's expected-function list (`install_lib_expected_fns`), and
+`sandbox/tests/installer-lib.test.sh` asserts the list equals the set of files under
+`install/lib` and that no function a module defines is called at the top level of
+`install.sh` above the loader call. Every module comes from **one source and one ref**:
+the sibling state of all of them is checked before any is sourced, a tree is used whole
+or not at all (one untrusted module makes the whole sibling untrusted), and a fetch or
+re-exec path never mixes a sibling module with a fetched one. Each
+module is signed per file by `watch-release.yml` (its `install/lib/*.sh` glob covers a
+new module with no workflow edit) and published as `install-lib-<name>.sh` plus
+`install-lib-<name>.sh.bundle`, and the installer loads it from the **same ref** it
+runs from, so a module can never come from a different ref than the installer that
+needs it. The output state, the colours, `terminal_size`, `clear_progress`, `step`,
+`die` and `usage_die` stay in `install.sh`: they run before the release pin and before
+any module can load, and sourcing a module must never reset them. The globals the
+moved functions use (`HAS_CLAUDE`, `HAS_CODEX`, `HAS_OPENCODE`, `BOARD_SOURCE`,
+`BOARD_BIN`, `TMUX_DEFAULTS`, `LAZYBOARDS_REPO`, `TMUX_DEFAULTS_ASSET_REL` and
+`TMUX_DEFAULTS_HEADER_PREFIX`) keep their initialisation in `install.sh`, and a module
+holds function definitions only, with no assignment or `declare` outside a function
+body.
 
 **Trust model.** A library gets the same trust as the script that loads it, never
 more. `load_install_libs` runs once, after argument parsing and after the immutable
@@ -269,16 +289,18 @@ release for that reason.
 |---|---|
 | Trusted sibling `install/lib` beside the script, when the script is the regular file named `install.sh` in that directory (a checkout, the installed `cenci-installer`, which execs `<checkout>/install.sh`) | Sources it offline, no network call |
 | A script that is not that file: the pin re-exec's `mktemp` staging file, a differently named copy, or any symlink (whatever its name, in any directory) | Not a sibling, whatever sits beside it, so no note. It takes the same path as a run with no sibling: with `CENCI_REF` unset it re-execs the latest release's verified installer, with an explicit release ref it re-execs that release's, and with a non-release ref it takes the raw module fetch below |
-| Untrusted, unreadable or empty sibling (foreign owner, world-writable, a symlink, a module that is not a regular file such as a directory or FIFO, a module file or `install/` that is world-writable or a symlink, no usable `find`, an `install/lib` you cannot both read and search, or no entries at all) | One-line stderr note (naming which, so an unreadable directory is never reported as empty; it ends "re-executing the latest release installer instead" with `CENCI_REF` unset, "re-executing the watch/vX.Y.Z release installer instead" with an explicit release ref, or "fetching install/lib/<name>.sh instead" with a non-release ref or in a pinned child), then the same path as with no sibling |
-| Trusted, non-empty sibling whose module is absent, or is a trusted regular file that is empty or unreadable | Exit 1 before any change |
+| Untrusted, unreadable or empty sibling (foreign owner, world-writable, a symlink, a module that is not a regular file such as a directory or FIFO, a module file or `install/` that is world-writable or a symlink, no usable `find`, an `install/lib` you cannot both read and search, or no entries at all) | One-line stderr note (naming which, so an unreadable directory is never reported as empty; it ends "re-executing the latest release installer instead" with `CENCI_REF` unset, "re-executing the watch/vX.Y.Z release installer instead" with an explicit release ref, or "fetching install/lib/{output,client-detect,...}.sh instead" with a non-release ref or in a pinned child; one note for the whole tree, however many modules it holds), then the same path as with no sibling |
+| Trusted, non-empty sibling in which any module is absent, or is a trusted regular file that is empty or unreadable | Exit 1 before any change and before any module is sourced. An untrusted tree (including one symlinked module) outranks a missing module: it is ignored as a whole instead |
 | Trusted sibling with an explicit release ref | Unchanged: the module beside the script is sourced offline, because module and script are one tree |
 | No trusted sibling, `CENCI_REF` unset (piped, or a lone downloaded file) | Loads nothing itself; resolves the latest release tag, verifies and re-execs that release's installer (any latest tag that is not exactly `watch/vX.Y.Z` exits 1 before any download), whose pinned child loads its own module |
 | No trusted sibling, `CENCI_REF` (or `--ref`) is exactly `watch/vX.Y.Z`, and this run is not the pinned child of that ref | Loads nothing itself; downloads that release's `install.sh` and bundle, verifies them and re-execs it with `CENCI_REF` and `CENCI_PINNED_CHILD` set to the tag, so the script and its module are always the one verified ref. A release that predates modules has no module asset and runs its own standalone installer, so it succeeds |
 | Pinned release child (`CENCI_REF` is exactly `watch/vX.Y.Z` and `CENCI_PINNED_CHILD` names the same tag) | Downloads `install-lib-<name>.sh` and its bundle, verifies them with `verify_installer_asset` (the same pinned identity, no second regexp), then sources it; any failure exits 1 before any change |
 | Explicit non-release ref (for example `--ref main`) | Unverified raw fetch of `install/lib/<name>.sh` after `validate_ref_format`, the same explicit opt-in to unverified code that `--ref main` already is; a one-line stderr note says the module is fetched unverified from that ref |
 
-After loading, the installer checks that every helper the module owns is defined and
-exits 1 if one is not.
+After loading, the installer checks, module by module in list order, that every helper
+each module owns is defined and exits 1 if one is not. A pinned child verifies its
+installer once and then each of its modules once, so the `verify-blob` count of such a
+run is one plus the module count.
 
 **Re-exec loop guards.** A new installer re-execs at most once per run, enforced three
 ways. One exception, bounded: an already-released (pre-marker) installer acting as the
@@ -340,8 +362,8 @@ is a trusted regular file that is empty or unreadable.
   can be group-writable), unlike the stricter `hook_health_dir_ok` rule.
 - The manual verify-then-run sequence runs a lone `install.sh`, so it must run in a
   directory with no `install/lib` you own. A lone `install.sh` beside such a directory
-  is a sibling: it sources that module without verifying it (or exits 1 if the tree
-  lacks `output.sh`), and the cosign check covered only `install.sh`. The five
+  is a sibling: it sources every module without verifying it (or exits 1 if the tree
+  lacks one of them), and the cosign check covered only `install.sh`. The five
   published blocks (`docs/getting-started.md`, `docs/migrating-to-cenci.md`,
   `flow/README.md`, `sandbox/README.md`, `watch/README.md`) therefore do not rely on
   the reader's working directory: each runs in a `( set -e; dir="$(mktemp -d)"; cd

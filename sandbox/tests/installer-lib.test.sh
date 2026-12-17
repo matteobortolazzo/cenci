@@ -55,6 +55,13 @@ WORK="$(mktemp -d)" || exit 1
 trap 'rm -rf "${WORK}"' EXIT
 
 MODULE="${ROOT}/install/lib/output.sh"
+# The loader's own ordered module list (INSTALL_LIB_MODULES in install.sh): the
+# suite loops over it, so a new module needs no edit to the per-module cases and
+# no verify-blob count carries a literal.
+MODULES=()
+while IFS= read -r m; do MODULES+=("${m}"); done < <(sed -n 's/^INSTALL_LIB_MODULES=(\(.*\))$/\1/p' "${ROOT}/install.sh" | tr ' ' '\n')
+NMOD="${#MODULES[@]}"
+[[ "${NMOD}" -ge 1 ]] || { echo "could not read INSTALL_LIB_MODULES from install.sh" >&2; exit 1; }
 TAG="watch/v9.9.9"
 HEADER="cenci installer"
 
@@ -168,11 +175,15 @@ run_piped() {
 }
 
 # stage_script <dir> [with-module] — a source-checkout-shaped directory: the
-# real install.sh and, with a second argument, install/lib/output.sh beside it.
+# real install.sh and, with a second argument, every module of the loader's list
+# under install/lib beside it.
 stage_script() {
+    local m
     mkdir -p "$1/install/lib"
     cp "${INSTALL_SRC:-${ROOT}/install.sh}" "$1/install.sh"
-    if [[ -n "${2:-}" ]]; then cp "${MODULE}" "$1/install/lib/output.sh"; fi
+    if [[ -n "${2:-}" ]]; then
+        for m in "${MODULES[@]}"; do cp "${ROOT}/install/lib/${m}.sh" "$1/install/lib/${m}.sh"; done
+    fi
 }
 
 # stage_bare <dir> — a lone downloaded install.sh: no install/ tree at all.
@@ -208,11 +219,17 @@ assert_note_and_verified_fetch() {
 echo "installer-lib.test.sh"
 
 # monolithic_installer <dest> — an installer from before the module split: the
-# current install.sh with load_install_libs replaced by the module's own text,
+# current install.sh with load_install_libs replaced by every module's own text,
 # so it needs no install/lib and no module fetch.
 monolithic_installer() {
-    awk -v mod="${MODULE}" '
-        $0 == "load_install_libs" { while ((getline l < mod) > 0) print l; close(mod); next }
+    local m files=()
+    for m in "${MODULES[@]}"; do files+=("${ROOT}/install/lib/${m}.sh"); done
+    awk -v mods="${files[*]}" '
+        $0 == "load_install_libs" {
+            n = split(mods, f, " ")
+            for (i = 1; i <= n; i++) { while ((getline l < f[i]) > 0) print l; close(f[i]) }
+            next
+        }
         { print }' "${ROOT}/install.sh" >"$1"
     if grep -qx load_install_libs "$1"; then fail "monolithic_installer left the loader call in place"; fi
 }
@@ -464,7 +481,7 @@ fi
 
 echo "case: (5d) trusted sibling whose module lacks a required helper: exit 1 before any change"
 new_case sibling-missing-helper
-stage_script "${C_DIR}/script"
+stage_script "${C_DIR}/script" with-modules
 grep -v '^fail()' "${MODULE}" >"${C_DIR}/script/install/lib/output.sh"
 if grep -q '^fail()' "${C_DIR}/script/install/lib/output.sh"; then fail "setup left fail() in the module"; fi
 before="$(snapshot "${C_HOME}")"
@@ -494,7 +511,7 @@ run_file "${C_DIR}/script/install.sh" --yes doctor
 chmod 755 "${C_DIR}/script/install/lib"
 assert_note_and_verified_fetch
 assert_rc 0
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh"
 [[ "$(snapshot "${C_HOME}")" == "${before}" ]] || fail "the fake HOME changed before the fetch decision"
 
@@ -530,7 +547,7 @@ RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 [[ "$(snapshot "${C_HOME}")" == "${before}" ]] || fail "the fake HOME changed before the fetch decision"
 
 echo "case: (8c) install/ itself a symlink to a real directory holding lib/output.sh: sibling ignored, verified fetch, canary never runs"
@@ -545,7 +562,7 @@ RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 [[ "$(snapshot "${C_HOME}")" == "${before}" ]] || fail "the fake HOME changed before the fetch decision"
 
 echo "case: (9a) EMPTY planted install/lib beside a script in a shared sticky dir: ignored, fetch, not an exit"
@@ -602,7 +619,7 @@ installer_line="$(first_line "${C_CURL}" "download/${TAG}/install.sh")"
 module_line="$(first_line "${C_CURL}" "download/${TAG}/install-lib-output.sh")"
 [[ -n "${installer_line}" && -n "${module_line}" && "${installer_line}" -lt "${module_line}" ]] ||
     fail "expected the installer download (line '${installer_line}') before the module download (line '${module_line}')"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 assert_in "${C_OUT}" "${HEADER}"
 [[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 1 ]] || fail "expected only the re-exec'd child to print the header"
 [[ ! -e "${C_CANARY}" ]] || fail "the cwd module ran"
@@ -631,7 +648,7 @@ installer_line="$(first_line "${C_CURL}" "download/${TAG}/install.sh")"
 module_line="$(first_line "${C_CURL}" "download/${TAG}/install-lib-output.sh")"
 [[ -n "${installer_line}" && -n "${module_line}" && "${installer_line}" -lt "${module_line}" ]] ||
     fail "expected the installer download (line '${installer_line}') before the module download (line '${module_line}')"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 [[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 1 ]] || fail "expected only the re-exec'd child to print the header"
 
 echo "case: (10e) an ignored sibling plus an explicit release ref: the note names the release re-exec, the canary never runs"
@@ -645,7 +662,7 @@ assert_rc 0
 assert_in "${C_ERR}" "ignoring"
 assert_in "${C_ERR}" "re-executing the ${TAG} release installer instead"
 assert_not_in "${C_ERR}" "fetching install/lib"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
 
 echo "case: (10f) a marker that names a different release than the ref still hits the loop guard"
@@ -732,7 +749,7 @@ assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle"
 # no trusted sibling it re-verifies and re-execs the same release once through
 # the new exec_pinned_installer, which does set the marker; the grandchild then
 # loads its module. Three verifications, bounded: the marker ends the chain.
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 3 ]] || fail "expected three verify-blob calls (the parent's installer, the child's re-exec of the same installer, the grandchild's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((2 + NMOD))" ]] || fail "expected the parent's installer, the child's re-exec of the same installer and one per grandchild module (2 + ${NMOD})"
 [[ "$(grep -Ec 'download/watch/v1\.0\.0/install\.sh$' "${C_CURL}")" -eq 2 ]] || fail "expected the installer asset downloaded twice (the parent's pin, then the new child's re-exec)"
 [[ "$(count_in "${C_CURL}" "download/watch/v1.0.0/install.sh.bundle")" -eq 2 ]] || fail "expected the installer bundle downloaded twice"
 [[ "$(count_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle")" -eq 1 ]] || fail "expected the module bundle downloaded once, by the grandchild"
@@ -745,7 +762,7 @@ RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/bare/install.sh" --yes doctor
 assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh"
 assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 assert_in "${C_OUT}" "${HEADER}"
 assert_not_in "${C_ERR}" "ignoring"
 
@@ -776,7 +793,7 @@ run_file "${C_DIR}/bare/install.sh" --yes doctor
 assert_rc 0
 assert_in "${C_CURL}" "download/watch/v1.0.0/install.sh.bundle"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 [[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 1 ]] || fail "expected only the re-exec'd child to print the header"
 
 echo "case: (15) a latest release that is not watch/* dies with the existing message"
@@ -850,7 +867,7 @@ RUN_ENV=("TMPDIR=${C_DIR}/tmpd")
 run_piped --yes doctor
 assert_rc 0
 assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 assert_in "${C_OUT}" "${HEADER}"
 assert_not_in "${C_ERR}" "ignoring"
 
@@ -871,7 +888,7 @@ assert_in "${C_OUT}" "Reconciling plugins"
 assert_not_in "${C_ERR}" "install/lib"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install.sh.bundle"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 [[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 2 ]] || fail "expected the parent and the staged child to each print the header"
 
 echo "case: (16c) a canary install/lib/output.sh in a user-owned, non-world-writable TMPDIR is never sourced by a pinned child"
@@ -884,7 +901,7 @@ run_piped --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "the module planted in TMPDIR ran"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 assert_in "${C_OUT}" "${HEADER}"
 
 echo "case: (17) a script not named install.sh beside a trusted install/lib is not a sibling: verified fetch, canary never sourced"
@@ -897,7 +914,7 @@ run_file "${C_DIR}/script/renamed.sh" --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
 assert_in "${C_CURL}" "install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 assert_in "${C_OUT}" "${HEADER}"
 
 echo "case: (17b) a symlink to a checkout's install.sh from another directory is not a sibling either: verified fetch"
@@ -911,7 +928,7 @@ run_file "${C_DIR}/linkdir/link-to-installer.sh" --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
 assert_in "${C_CURL}" "install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 assert_in "${C_OUT}" "${HEADER}"
 
 echo "case: (18) a bare file with no ref whose latest release has no module asset: re-execs the module-less installer, like a piped run"
@@ -947,7 +964,7 @@ run_file "${C_DIR}/linkdir/install.sh" --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
 assert_in "${C_CURL}" "install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected one verify-blob per module (${NMOD} modules)"
 assert_in "${C_OUT}" "${HEADER}"
 assert_not_in "${C_ERR}" "ignoring"
 
@@ -1043,5 +1060,141 @@ RUN_ENV=("CENCI_FAKE_INSTALL_SRC=${C_DIR}/fake-install.sh" "CENCI_PINNED_CHILD=1
 run_file "${C_DIR}/bare/install.sh" --yes doctor
 assert_rc 0
 assert_in "${C_DIR}/child-env" "REF=watch/v1.0.0 MARKER=watch/v1.0.0"
+
+# --- the several-module loader (#1978) --------------------------------------
+# Every module of INSTALL_LIB_MODULES gets the same four exit-before-change modes
+# as output.sh above, looped over the loader's own list so a module added later
+# is covered by adding its name to that list and nothing here.
+
+# module_fns <module> — the functions a module defines, one per line.
+module_fns() {
+    grep -oE '^[a-z_][a-z0-9_]*\(\)' "${ROOT}/install/lib/$1.sh" | tr -d '()'
+}
+
+echo "case: (21) the loader's module list equals the set of module files under install/lib"
+listed="$(printf '%s\n' "${MODULES[@]}" | sort)"
+present="$(cd "${ROOT}/install/lib" && for f in *.sh; do printf '%s\n' "${f%.sh}"; done | sort)"
+[[ "${listed}" == "${present}" ]] || fail "INSTALL_LIB_MODULES (${listed//$'\n'/ }) differs from the files under install/lib (${present//$'\n'/ })"
+[[ "${MODULES[0]}" == output ]] || fail "output must load first: it is the only module whose helpers other modules' callers rely on at once"
+
+# top_level_module_calls <install.sh> — every non-comment line outside a function
+# body, above the load_install_libs call, that names a function any module defines.
+top_level_module_calls() {
+    local script="$1" names m
+    names="$(for m in "${MODULES[@]}"; do module_fns "${m}"; done | sort -u | paste -sd'|' -)"
+    [[ -n "${names}" ]] || { echo "no module functions found" >&2; return 2; }
+    awk -v re="(^|[^A-Za-z0-9_])(${names})([^A-Za-z0-9_]|$)" '
+        /^load_install_libs$/ { seen = 1; exit }
+        infn { if ($0 == "}") infn = 0; next }
+        /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{$/ { infn = 1; next }
+        /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{.*\}$/ { next }
+        /^[[:space:]]*#/ { next }
+        $0 ~ re { print NR ": " $0 }
+        END { if (!seen) print "0: no load_install_libs call found" }
+    ' "${script}"
+}
+
+echo "case: (21b) no function defined in a module is called at the top level of install.sh above the loader call"
+offending="$(top_level_module_calls "${ROOT}/install.sh")" || fail "could not scan install.sh"
+[[ -z "${offending}" ]] || fail "a module function is called before the loader point: ${offending}"
+# Negative control: the same scan must catch a call planted above the loader.
+first_mod_fn="$(module_fns "${MODULES[$((NMOD - 1))]}" | sed -n 1p)"
+awk -v fn="${first_mod_fn}" '$0 == "load_install_libs" { print fn } { print }' "${ROOT}/install.sh" >"${WORK}/install-early-call.sh"
+planted="$(top_level_module_calls "${WORK}/install-early-call.sh")" || true
+[[ "${planted}" == *"${first_mod_fn}"* ]] || fail "the top-level call scan did not catch ${first_mod_fn} planted above the loader"
+
+for mod in "${MODULES[@]}"; do
+    [[ "${mod}" != output ]] || continue
+    first_fn="$(module_fns "${mod}" | sed -n 1p)"
+    [[ -n "${first_fn}" ]] || { fail "module ${mod} defines no function"; continue; }
+
+    echo "case: (22:${mod}) release asset missing: exit 1 before any change"
+    new_case "asset-missing-${mod}"
+    stage_bare "${C_DIR}/bare"
+    before="$(snapshot "${C_HOME}")"
+    RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_MISSING_LIB=1 "CENCI_FAKE_ONLY_LIB=${mod}")
+    run_file "${C_DIR}/bare/install.sh" --yes --no-build
+    assert_failed_clean "${before}"
+    assert_in "${C_ERR}" "could not download install-lib-${mod}.sh from release tag '${TAG}'"
+
+    echo "case: (22:${mod}) release asset tampered: cosign verification fails, exit 1 before any change"
+    new_case "asset-tampered-${mod}"
+    stage_bare "${C_DIR}/bare"
+    before="$(snapshot "${C_HOME}")"
+    RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_CORRUPT_LIB=1 "CENCI_FAKE_ONLY_LIB=${mod}")
+    run_file "${C_DIR}/bare/install.sh" --yes --no-build
+    assert_failed_clean "${before}"
+    assert_in "${C_ERR}" "installer verification failed for the downloaded install-lib-${mod}.sh"
+    assert_in "${C_COSIGN}" "verify-blob"
+
+    echo "case: (22:${mod}) trusted sibling install/lib without the module: exit 1 before any module is sourced"
+    new_case "sibling-missing-${mod}"
+    stage_script "${C_DIR}/script" with-modules
+    rm -f "${C_DIR}/script/install/lib/${mod}.sh"
+    # A canary where output.sh sits proves no module ran: output is checked first
+    # in list order, so a loader that sourced as it went would run it.
+    write_canary "${C_DIR}/script/install/lib/output.sh"
+    before="$(snapshot "${C_HOME}")"
+    run_file "${C_DIR}/script/install.sh" --yes --no-build
+    assert_failed_clean "${before}"
+    assert_in "${C_ERR}" "install/lib/${mod}.sh is missing, empty or unreadable"
+    assert_not_in "${C_CURL}" "install-lib-"
+
+    echo "case: (22:${mod}) sibling module lacking one expected function: exit 1 before any change"
+    new_case "sibling-missing-fn-${mod}"
+    stage_script "${C_DIR}/script" with-modules
+    awk -v fn="${first_fn}" '
+        $0 ~ ("^" fn "\\(\\) *\\{") { skip = 1 }
+        !skip { print }
+        skip && $0 == "}" { skip = 0 }' "${ROOT}/install/lib/${mod}.sh" >"${C_DIR}/script/install/lib/${mod}.sh"
+    if grep -Eq "^${first_fn}\(\)" "${C_DIR}/script/install/lib/${mod}.sh"; then fail "setup left ${first_fn}() in the module"; fi
+    before="$(snapshot "${C_HOME}")"
+    run_file "${C_DIR}/script/install.sh" --yes --no-build
+    assert_failed_clean "${before}"
+    assert_in "${C_ERR}" "install library ${mod}.sh did not define ${first_fn}()"
+done
+
+echo "case: (23) a trusted sibling that holds output but lacks lazyboards: exit 1 before any change, no module sourced"
+[[ " ${MODULES[*]} " == *" lazyboards "* ]] || fail "lazyboards is not in the loader's module list"
+new_case sibling-no-lazyboards
+stage_script "${C_DIR}/script" with-modules
+rm -f "${C_DIR}/script/install/lib/lazyboards.sh"
+write_canary "${C_DIR}/script/install/lib/output.sh"
+before="$(snapshot "${C_HOME}")"
+run_file "${C_DIR}/script/install.sh" --yes --no-build
+assert_failed_clean "${before}"
+assert_in "${C_ERR}" "install/lib/lazyboards.sh is missing, empty or unreadable"
+
+echo "case: (24) a sibling tree in which only one module is a symlink is ignored as a whole: one note, every module from the fetch"
+[[ " ${MODULES[*]} " == *" tmux-defaults "* ]] || fail "tmux-defaults is not in the loader's module list"
+new_case sibling-one-symlink
+stage_script "${C_DIR}/script" with-modules
+mv "${C_DIR}/script/install/lib/tmux-defaults.sh" "${C_DIR}/real-tmux-defaults.sh"
+ln -s "${C_DIR}/real-tmux-defaults.sh" "${C_DIR}/script/install/lib/tmux-defaults.sh"
+for m in "${MODULES[@]}"; do
+    [[ "${m}" == tmux-defaults ]] || write_canary "${C_DIR}/script/install/lib/${m}.sh"
+done
+RUN_ENV=("${PINNED_ENV[@]}")
+run_file "${C_DIR}/script/install.sh" --yes doctor
+assert_rc 0
+[[ "$(count_in "${C_ERR}" "ignoring the install/lib beside")" -eq 1 ]] || fail "expected exactly one ignore note for the whole tree"
+[[ ! -e "${C_CANARY}" ]] || fail "a sibling module ran although the tree was ignored"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "${NMOD}" ]] || fail "expected every module verified from the fetch (${NMOD} verify-blob calls)"
+for m in "${MODULES[@]}"; do assert_in "${C_CURL}" "download/${TAG}/install-lib-${m}.sh.bundle"; done
+
+echo "case: (24b) the same tree with no ref: ignored as a whole, one note, the latest release's installer loads every module"
+new_case sibling-one-symlink-latest
+stage_script "${C_DIR}/script" with-modules
+mv "${C_DIR}/script/install/lib/tmux-defaults.sh" "${C_DIR}/real-tmux-defaults.sh"
+ln -s "${C_DIR}/real-tmux-defaults.sh" "${C_DIR}/script/install/lib/tmux-defaults.sh"
+for m in "${MODULES[@]}"; do
+    [[ "${m}" == tmux-defaults ]] || write_canary "${C_DIR}/script/install/lib/${m}.sh"
+done
+run_file "${C_DIR}/script/install.sh" --yes doctor
+assert_rc 0
+[[ "$(count_in "${C_ERR}" "ignoring the install/lib beside")" -eq 1 ]] || fail "expected exactly one ignore note for the whole tree"
+assert_in "${C_ERR}" "re-executing the latest release installer instead"
+[[ ! -e "${C_CANARY}" ]] || fail "a sibling module ran although the tree was ignored"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
 
 finish_suite

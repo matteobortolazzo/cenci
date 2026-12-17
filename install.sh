@@ -71,6 +71,7 @@ ALL_PLUGINS="cenci cenci-watch cenci-sandbox"
 # resolves it (see resolve_install_ref / validate_ref_format / ref_available
 # near cenci_latest_ref).
 RESOLVED_REF=""
+# shellcheck disable=SC2034 # read only by install/lib/lazyboards.sh
 LAZYBOARDS_REPO="matteobortolazzo/lazyboards"
 CODEX_MARKETPLACE_READY=0
 CLAUDE_MARKETPLACE_READY=0
@@ -212,18 +213,6 @@ run_bounded() {
 	return "$rc"
 }
 
-detect_clients() {
-	have claude && HAS_CLAUDE=1
-	have codex && HAS_CODEX=1
-	# Paused integration. Only an explicit diagnosis inspects the old setup.
-	if [ "$MODE" = doctor ] && have opencode; then HAS_OPENCODE=1; fi
-}
-
-# Only Claude and Codex have a supported marketplace CLI.
-have_supported_client() {
-	[ "$HAS_CLAUDE" -eq 1 ] || [ "$HAS_CODEX" -eq 1 ]
-}
-
 container_runtime() {
 	if have podman; then
 		echo podman
@@ -358,65 +347,6 @@ codex_plugin_installed() {
 # "not installed" row never counts.
 codex_lists_plugin() {
 	grep -Eq "^$1@${MARKETPLACE_NAME}[[:space:]]+installed([[:space:],]|$)" <<<"$2"
-}
-
-# The client keeps each trusted hook's versioned PLUGIN_ROOT for the lifetime
-# of a session. Even a same-version "plugin add" can replace that directory.
-# A stale or unregistered cache can still be in use by an older session.
-codex_may_replace_hooks() {
-	local plugin="$1" list="$2" cache
-	case "$plugin" in
-	cenci | cenci-watch) ;;
-	*) return 1 ;;
-	esac
-	if codex_lists_plugin "$plugin" "$list"; then return 0; fi
-	cache="${CODEX_HOME:-$HOME/.codex}/plugins/cache/$MARKETPLACE_NAME/$plugin"
-	[ -e "$cache" ] || [ -L "$cache" ]
-}
-
-# Look only at process names, never arguments or environments. A shared
-# app-server can own hook paths even when no interactive CLI is visible.
-# Require our own row to distinguish an empty or filtered listing from idle.
-# The in-container twin of this check is codexRefreshGuard in
-# watch/internal/sandbox/launcher/engine.go. Its process-name list must stay
-# equal to the one below. The drift case "the Codex idle check names the same
-# processes in install.sh and in the launcher's refresh guard", in
-# sandbox/tests/installer-clients-codex.test.sh, compares the two lists.
-require_idle_codex() {
-	local processes pid uid state comm seen_self=0
-	local retry="cenci update"
-	if [ "$MODE" = install ]; then retry="the installer"; fi
-	local remedy="Close Codex and any shared app-server, then rerun $retry from a separate terminal. Keep Codex closed until it finishes."
-	local unknown="Codex: cannot verify whether hooks are in use. Check that ps works. $remedy"
-	processes="$(LC_ALL=C exec ps -A -ww -o pid= -o uid= -o state= -o comm= 2>/dev/null)" || die "$unknown"
-	while read -r pid uid state comm; do
-		if [[ ! "$pid" =~ ^[0-9]+$ || ! "$uid" =~ ^[0-9]+$ || -z "$state" || -z "$comm" ]]; then
-			die "$unknown"
-		fi
-		[ "$uid" = "$EUID" ] || continue
-		if [ "$pid" = "$$" ]; then seen_self=1; fi
-		case "$state" in Z*) continue ;; esac
-		# macOS can include the path. Linux can truncate comm to 15 bytes.
-		case "${comm##*/}" in
-		codex | Codex | codex-x86_64-* | codex-aarch64-* | codex-arm64-* | codex-x64-*)
-			die "Codex is running. Replacing its plugin files could break trusted hooks. $remedy"
-			;;
-		esac
-	done <<<"$processes"
-	[ "$seen_self" -eq 1 ] || die "$unknown"
-}
-
-preflight_codex_hooks() {
-	[ "$HAS_CODEX" -eq 1 ] || return 0
-	selected cenci || selected cenci-watch || return 0
-	local list p
-	list="$(codex plugin list 2>/dev/null)" || die "Codex: could not query installed plugins before checking hook use"
-	for p in $SELECTED; do
-		if codex_may_replace_hooks "$p" "$list"; then
-			require_idle_codex
-			return 0
-		fi
-	done
 }
 
 codex_marketplace_registered() {
@@ -583,125 +513,10 @@ find_plugin_path() {
 # user-edited or foreign file (never touched). The file is loaded only by the
 # dedicated `tmux -L cenci` server and is never written to a personal tmux
 # config path.
+# shellcheck disable=SC2034 # read only by install/lib/tmux-defaults.sh
 TMUX_DEFAULTS_ASSET_REL="watch/plugin/tmux/tmux.conf"
+# shellcheck disable=SC2034 # read only by install/lib/tmux-defaults.sh
 TMUX_DEFAULTS_HEADER_PREFIX='# cenci-managed tmux defaults — sha256='
-
-tmux_defaults_path() {
-	printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/cenci/tmux.conf"
-}
-
-# tmux_defaults_sumtool succeeds when a SHA-256 tool is available (sha256sum,
-# else shasum -a 256 — the same detection install_lazyboards_binary uses).
-tmux_defaults_sumtool() {
-	have sha256sum || have shasum
-}
-
-# tmux_defaults_sha256 prints the hex SHA-256 of stdin.
-tmux_defaults_sha256() {
-	local out
-	if have sha256sum; then
-		out="$(sha256sum)" || return 1
-	elif have shasum; then
-		out="$(shasum -a 256)" || return 1
-	else
-		return 1
-	fi
-	printf '%s\n' "${out%% *}"
-}
-
-# tmux_defaults_body_sha256 <path> prints the hex SHA-256 of every byte after
-# the file's first line. It consumes the header line with read and hashes the
-# rest of the same descriptor, so it needs no tail.
-tmux_defaults_body_sha256() {
-	{
-		IFS= read -r _ || true
-		tmux_defaults_sha256
-	} <"$1" 2>/dev/null
-}
-
-# tmux_defaults_state <path> prints one of: absent, managed, modified,
-# unmanaged, unverifiable.
-#   - a symlink (even a dangling one) or any non-regular file is unmanaged: it
-#     is never followed, replaced or deleted;
-#   - managed: the first line is the managed header and its hash equals the
-#     SHA-256 of everything after that line;
-#   - modified: a valid header whose hash does not match the body;
-#   - unmanaged: anything else;
-#   - unverifiable: a valid header but no SHA-256 tool to check it with.
-tmux_defaults_state() {
-	local path="$1" first="" hex="" body_hex
-	if [ -L "$path" ]; then
-		printf 'unmanaged\n'
-		return 0
-	fi
-	if [ ! -e "$path" ]; then
-		printf 'absent\n'
-		return 0
-	fi
-	if [ ! -f "$path" ]; then
-		printf 'unmanaged\n'
-		return 0
-	fi
-	IFS= read -r first <"$path" || true
-	case "$first" in
-	"$TMUX_DEFAULTS_HEADER_PREFIX"*) hex="${first#"$TMUX_DEFAULTS_HEADER_PREFIX"}" ;;
-	esac
-	if ! [[ "$hex" =~ ^[0-9a-f]{64}$ ]]; then
-		printf 'unmanaged\n'
-		return 0
-	fi
-	if ! tmux_defaults_sumtool; then
-		printf 'unverifiable\n'
-		return 0
-	fi
-	body_hex="$(tmux_defaults_body_sha256 "$path")" || body_hex=""
-	if [ "$body_hex" = "$hex" ]; then
-		printf 'managed\n'
-	else
-		printf 'modified\n'
-	fi
-}
-
-# tmux_defaults_write <asset> <dest> installs the managed copy atomically: a
-# checked mktemp in the destination directory, header + asset, then mv -f. The
-# temp file is removed on any failure.
-tmux_defaults_write() {
-	local asset="$1" dest="$2" dir tmp hash
-	dir="$(dirname "$dest")"
-	if ! mkdir -p "$dir"; then
-		fail "tmux defaults: could not create $dir"
-		return 1
-	fi
-	tmp="$(mktemp "$dir/.tmux.conf.XXXXXX")" || tmp=""
-	if [ -z "$tmp" ] || [ ! -f "$tmp" ]; then
-		fail "tmux defaults: could not create a staged file in $dir"
-		return 1
-	fi
-	hash="$(tmux_defaults_sha256 <"$asset")" || hash=""
-	if ! [[ "$hash" =~ ^[0-9a-f]{64}$ ]]; then
-		fail "tmux defaults: could not hash $asset"
-		rm -f "$tmp"
-		return 1
-	fi
-	if ! { printf '%s%s\n' "$TMUX_DEFAULTS_HEADER_PREFIX" "$hash"; cat "$asset"; } >"$tmp" ||
-		! chmod 644 "$tmp"; then
-		fail "tmux defaults: could not write $dest"
-		rm -f "$tmp"
-		return 1
-	fi
-	# The asset is read twice (hash, then body), so re-verify the staged file
-	# before it can land: a header/body mismatch never reaches $dest.
-	if [ "$(tmux_defaults_state "$tmp")" != managed ]; then
-		fail "tmux defaults: staged copy failed its integrity check (was $asset modified while installing?) — nothing written to $dest"
-		rm -f "$tmp"
-		return 1
-	fi
-	if ! mv -f "$tmp" "$dest"; then
-		fail "tmux defaults: could not write $dest"
-		rm -f "$tmp"
-		return 1
-	fi
-}
 
 # ------------------------------------------------------------------ doctor ----
 
@@ -1055,48 +870,6 @@ doctor_hook_health() {
 	if [ "$printed" -eq 0 ]; then
 		warn "hook health: no evidence yet — cenci binary not found and no recent missing-binary or bootstrap-failure record found (not proof hooks work)"
 	fi
-}
-
-# check_stale_tmux_vars greps the user's own tmux config(s) — never touched by
-# this installer — for the pre-rename @agentwatch-* tmux user variables. tmux
-# format lookups against a variable that no longer exists silently fall back
-# to the format's default (no error), so a stale window-status-format override
-# left over from a pre-rename Custom status-format setup just looks like
-# nothing happened rather than a visible break. This is read-only: doctor's
-# contract is to change nothing, so it warns instead of rewriting the dotfile.
-check_stale_tmux_vars() {
-	local conf found=0 cenci_found=0
-	for conf in "$HOME/.tmux.conf" "${XDG_CONFIG_HOME:-$HOME/.config}/tmux/tmux.conf"; do
-		[ -f "$conf" ] || continue
-		if grep -qE '@agentwatch-(symbol|style|headroom-)' "$conf" 2>/dev/null; then
-			found=1
-		fi
-		if grep -qE '@cenci-(symbol|style|headroom-)' "$conf" 2>/dev/null; then
-			cenci_found=1
-		fi
-	done
-	if [ "$found" -eq 1 ]; then
-		warn "tmux config references old @agentwatch-* variables — see docs/migrating-to-cenci.md#tmux-user-variables"
-	fi
-	# Informational only (say, not warn): the dedicated cenci tmux server ships
-	# these formats itself, so the lines are harmless dead lookups there and
-	# only still matter on a server the daemon targets today.
-	if [ "$cenci_found" -eq 1 ]; then
-		say "    ${DIM}your tmux config references @cenci-* variables — the dedicated cenci server (tmux -L cenci) ships those formats itself; the lines become removable once agent windows run on it (#646)${RESET}"
-	fi
-}
-
-# check_tmux_defaults <not-installed-hint> prints exactly one status line for
-# the managed tmux defaults copy. Read-only, and never sets DOCTOR_FAILED.
-check_tmux_defaults() {
-	local hint="$1"
-	case "$(tmux_defaults_state "$(tmux_defaults_path)")" in
-	managed) ok "tmux defaults installed" ;;
-	modified) warn "tmux defaults modified locally — not refreshed by updates" ;;
-	unmanaged) warn "tmux defaults present but not cenci-managed" ;;
-	unverifiable) warn "tmux defaults present — integrity not verifiable (neither sha256sum nor shasum found)" ;;
-	*) warn "tmux defaults not installed — $hint" ;;
-	esac
 }
 
 # check_stale_marketplace_pin <client> — the only signal a stranded pre-#678
@@ -2801,86 +2574,11 @@ teardown_cenci_linux_widgets() {
 	fi
 }
 
-# ------------------------------------------------------------- lazyboards ----
-
-# lazyboards is the optional board-orchestration layer
-# (https://github.com/matteobortolazzo/lazyboards) — a separate project
-# co-developed with cenci that dispatches the workflow from a kanban board via
-# `cenci run`, labels, and the watch daemon (see docs/orchestration.md).
-# New installs are opt-in. Keep externally installed copies (including
-# `go install`) separate from the release binary that cenci can refresh.
-check_legacy_board_config() {
-	local file="${XDG_CONFIG_HOME:-$HOME/.config}/lazyboards/config.yml"
-	if [ -f "$file" ] && grep -q 'git fetch origin {pr_branch}' "$file" 2>/dev/null; then
-		warn "legacy ~/.config/lazyboards/config.yml: Checkout PR action uses the vulnerable git fetch/git switch pattern — update to gh pr checkout {pr_number}"
-	fi
-}
-
-# GOBIN can itself be ~/.local/bin. A downloaded module has a checksum on
-# its own "mod" record in the embedded Go build info. Release builds from
-# a checkout can have checksums on "dep" lines. Read only the former,
-# without running an unknown executable or requiring Go to remain installed.
-lazyboards_go_install() {
-	LC_ALL=C grep -aEq $'^mod\tgithub[.]com/'"$LAZYBOARDS_REPO"$'\tv[^\t]+\th1:' "$1" 2>/dev/null
-}
-
-detect_lazyboards() {
-	BOARD_SOURCE=absent
-	BOARD_BIN="$HOME/.local/bin/lazyboards"
-	if [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ] && [ ! -L "$BOARD_BIN" ]; then
-		if lazyboards_go_install "$BOARD_BIN"; then
-			BOARD_SOURCE=external
-		elif [ "$?" -eq 1 ]; then
-			BOARD_SOURCE=cenci
-		else
-			BOARD_SOURCE=external # An unreadable binary is never safe to replace.
-		fi
-	elif [ -L "$BOARD_BIN" ] && [ -f "$BOARD_BIN" ] && [ -x "$BOARD_BIN" ]; then
-		BOARD_SOURCE=external
-	elif BOARD_BIN="$(external_lazyboards_path)"; then
-		BOARD_SOURCE=external
-	fi
-}
-
-# A second installation may share config even when cenci's copy comes
-# first on PATH. A non-login shell can also omit Go's bin directory.
-external_lazyboards_path() {
-	local path dir root="${GOPATH:-}" managed="$HOME/.local/bin/lazyboards"
-	while IFS= read -r path; do
-		if [ -f "$path" ] && [ -x "$path" ] && ! [ "$path" -ef "$managed" ]; then
-			printf '%s\n' "$path"
-			return 0
-		fi
-	done < <(type -aP lazyboards 2>/dev/null)
-	root="${root%%:*}"
-	for dir in "${GOBIN:-}" "${root:+$root/bin}" "$HOME/go/bin"; do
-		[[ "$dir" = /* ]] || continue
-		path="$dir/lazyboards"
-		if [ -f "$path" ] && [ -x "$path" ] && ! [ "$path" -ef "$managed" ]; then
-			printf '%s\n' "$path"
-			return 0
-		fi
-	done
-	return 1
-}
-
-# lazyboards_latest_version resolves the newest release by following the
-# GitHub releases/latest redirect (no API token, no jq) and prints the bare
-# semver. The value is validated strictly before use — it flows into a
-# download URL and an archive filename, so a malformed redirect must never be
-# trusted.
-lazyboards_latest_version() {
-	local url ver
-	url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${LAZYBOARDS_REPO}/releases/latest" 2>/dev/null)" || return 1
-	ver="${url##*/}"
-	ver="${ver#v}"
-	[[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
-	printf '%s\n' "$ver"
-}
+# ------------------------------------------------------------ release pin ----
 
 # cenci_latest_ref resolves the newest release tag across all three cenci
 # plugins by following the same GitHub releases/latest redirect (no API
-# token, no jq) as lazyboards_latest_version above. Cenci tags are
+# token, no jq) as lazyboards_latest_version (install/lib/lazyboards.sh). Cenci tags are
 # two-segment and per-plugin (`<layer>/vX.Y.Z`, e.g. `watch/v0.19.0`) rather
 # than lazyboards' single-segment semver, so the tail is stripped up to
 # `/releases/tag/` instead of lazyboards' `${url##*/}`. The result is
@@ -3126,6 +2824,29 @@ ref_available() {
 # directory.
 INSTALL_SELF="${BASH_SOURCE[0]:-}"
 
+# INSTALL_LIB_MODULES is the ordered list of install/lib/<name>.sh modules
+# (#1978). Every module comes from one source and one ref: load_install_libs
+# checks the sibling state of all of them before it sources any, and a fetch
+# or re-exec path never mixes a sibling module with a fetched one. The order is
+# load order. output.sh comes first because the others only call its helpers
+# after the loader point; sandbox/tests/installer-lib.test.sh asserts this list
+# equals the set of files under install/lib.
+INSTALL_LIB_MODULES=(output client-detect tmux-defaults lazyboards)
+
+# install_lib_expected_fns <name> prints the functions module <name> must define
+# once sourced; load_install_libs checks each with `declare -F` and exits 1 when
+# one is missing. A `case` rather than an associative array: this script runs
+# on bash 3.2.
+install_lib_expected_fns() {
+	case "$1" in
+	output) printf '%s\n' "say ok detail_ok warn fail" ;;
+	client-detect) printf '%s\n' "detect_clients have_supported_client codex_may_replace_hooks require_idle_codex preflight_codex_hooks" ;;
+	tmux-defaults) printf '%s\n' "tmux_defaults_path tmux_defaults_sumtool tmux_defaults_sha256 tmux_defaults_body_sha256 tmux_defaults_state tmux_defaults_write check_stale_tmux_vars check_tmux_defaults step_tmux_defaults_setup" ;;
+	lazyboards) printf '%s\n' "check_legacy_board_config lazyboards_go_install detect_lazyboards external_lazyboards_path lazyboards_latest_version lazyboards_installed_version install_lazyboards_binary managed_lazyboards_result verify_lazyboards_resolution refresh_lazyboards step_lazyboards_setup" ;;
+	*) return 1 ;;
+	esac
+}
+
 # install_lib_path_ok <path> — <path> is not a symlink, is owned by the current
 # user and is not world-writable. This is hook_health_dir_ok's idiom without
 # its group-write rule: a library gets the same trust as the script that loads
@@ -3253,8 +2974,9 @@ fetch_install_lib() {
 	rm -f "$tmp"
 }
 
-# load_install_libs — loads install/lib/output.sh exactly once (see the block
-# comment above for the ordering rule), in this order:
+# load_install_libs — loads every module of INSTALL_LIB_MODULES exactly once,
+# in list order (see the block comment above for the ordering rule), in this
+# order of preference:
 #   1. a sibling install/lib beside this script. Sibling mode needs the running
 #      script to BE the file named install.sh in its own resolved directory
 #      (same inode as "$script_dir/install.sh") and not be a symlink itself: a
@@ -3268,36 +2990,41 @@ fetch_install_lib() {
 #      trust that directory's install/lib, which is not where the target lives).
 #      Each takes the re-exec or fetch below. Such a script is simply not a
 #      sibling, so it gets no note: nothing was ignored. For a sibling script,
-#      the tree must pass install_lib_path_ok. A trusted tree whose module file
-#      is absent, empty or unreadable exits 1; an untrusted tree (a module that
-#      is not a regular file included), one that is not readable and
-#      searchable, or an empty one is ignored with a one-line stderr note whose
-#      last clause names what happens instead: a verified re-exec of a release
-#      installer (case 2) or the module fetch (case 3).
+#      the tree must pass install_lib_path_ok. The sibling state of EVERY module
+#      is checked before any module is sourced, so a tree is used whole or not
+#      at all: a trusted tree in which any module file is absent, empty or
+#      unreadable exits 1; an untrusted tree (a module that is not a regular file
+#      included, so one symlinked module is enough), one that is not readable and
+#      searchable, or an empty one is ignored as a whole with a one-line stderr
+#      note whose last clause names what happens instead: a verified re-exec of
+#      a release installer (case 2) or the module fetch (case 3). An ignored
+#      tree outranks a missing module: a tree that cannot be trusted never makes
+#      the run exit 1 on its own.
 #   2. no sibling, and either CENCI_REF unset (piped, or a lone downloaded file)
 #      or CENCI_REF an exact release ref (watch/vX.Y.Z) that this script is not
 #      already the pinned child of (CENCI_PINNED_CHILD differs from it): the
-#      same verified re-exec the pin block does, so a script and its module
+#      same verified re-exec the pin block does, so a script and its modules
 #      always share one verified ref. With no ref, resolve the newest release
 #      tag; with one, take it. exec_pinned_installer dies on any tag that is not
 #      exactly watch/vX.Y.Z and on a run whose marker names a release tag other
 #      than the ref (the loop guard, refuse_pinned_reexec). The child has
 #      CENCI_REF and the marker set to the tag, so it never loops, loads its
-#      own module at that tag, and a release that predates modules (an older
+#      own modules at that tag, and a release that predates modules (an older
 #      explicit tag, or a latest release from before the split) runs as its own
 #      monolithic installer. This script fetches no module itself on this path.
-#   3. fetch_install_lib at the ref CENCI_REF names: for the pinned child of a
-#      release tag the module is verified, for any other ref (main) it is the
-#      explicit unverified raw opt-in.
-# Afterwards every helper the module owns must exist, or the run exits 1.
-# Only the helpers the module defines are used after this point; the output
-# state they read (colours, TUI, PROGRESS) and die/step/clear_progress are
-# defined above and never reset here. A module is sourced INSIDE this function,
-# so load_install_libs's locals (name, ref, fn, state, ...) are visible to the
-# module while it loads, and a top-level `declare` in a module is function-local
-# here: a module must define functions, or use `declare -g` for state it keeps.
+#   3. fetch_install_lib at the ref CENCI_REF names, once per module: for the
+#      pinned child of a release tag each module is verified, for any other ref
+#      (main) it is the explicit unverified raw opt-in.
+# Afterwards every function each module is expected to own must exist, or the
+# run exits 1. Only the helpers the modules define are used after this point;
+# the output state they read (colours, TUI, PROGRESS) and die/step/
+# clear_progress are defined above and never reset here. A module is sourced
+# INSIDE this function, so load_install_libs's locals (name, ref, fn, state,
+# ...) are visible to a module while it loads, and a top-level `declare` in a
+# module is function-local here: a module must define functions, or use
+# `declare -g` for state it keeps.
 load_install_libs() {
-	local name=output ref="" fn state="" self_dir="" script_dir="" lib_dir="" lib="" loaded=0 reason="" how=fetch
+	local name fn state="" self_dir="" script_dir="" lib_dir="" lib="" loaded=0 reason="" missing="" ref="" list="" how=fetch
 	if [ -z "$CENCI_REF" ]; then
 		how=latest
 	elif install_lib_release_ref "$CENCI_REF" && [ "${CENCI_PINNED_CHILD-}" != "$CENCI_REF" ]; then
@@ -3308,28 +3035,39 @@ load_install_libs() {
 		script_dir="$(CDPATH='' cd -P -- "$self_dir" 2>/dev/null && pwd -P)" && [ -n "$script_dir" ] &&
 		[ "$INSTALL_SELF" -ef "$script_dir/install.sh" ]; then
 		lib_dir="$script_dir/install/lib"
-		lib="$lib_dir/${name}.sh"
 		if [ -e "$lib_dir" ] || [ -L "$lib_dir" ]; then
-			state="$(install_lib_sibling_state "$script_dir" "$lib_dir" "$lib")"
-			case "$state" in
-			ok)
-				# shellcheck source=install/lib/output.sh
-				source "$lib"
+			# Every module's state is known before any module is sourced.
+			for name in "${INSTALL_LIB_MODULES[@]}"; do
+				state="$(install_lib_sibling_state "$script_dir" "$lib_dir" "$lib_dir/${name}.sh")"
+				case "$state" in
+				ok) ;;
+				missing | unusable) if [ -z "$missing" ]; then missing="$name"; fi ;;
+				empty) if [ -z "$reason" ]; then reason="it is empty"; fi ;;
+				unreadable) if [ -z "$reason" ]; then reason="it is not readable and searchable by you"; fi ;;
+				*) if [ -z "$reason" ]; then reason="it is not owned by you, is writable by others, is a symlink or not a regular file, or find is missing"; fi ;;
+				esac
+			done
+			if [ -z "$reason" ]; then
+				if [ -n "$missing" ]; then
+					die "install library install/lib/${missing}.sh is missing, empty or unreadable beside ${script_dir}/ — reinstall or update cenci; nothing was changed"
+				fi
+				for name in "${INSTALL_LIB_MODULES[@]}"; do
+					lib="$lib_dir/${name}.sh"
+					# shellcheck source=/dev/null
+					source "$lib"
+				done
 				loaded=1
-				;;
-			missing | unusable)
-				die "install library install/lib/${name}.sh is missing, empty or unreadable beside ${script_dir}/ — reinstall or update cenci; nothing was changed"
-				;;
-			empty) reason="it is empty" ;;
-			unreadable) reason="it is not readable and searchable by you" ;;
-			*) reason="it is not owned by you, is writable by others, is a symlink or not a regular file, or find is missing" ;;
-			esac
-			if [ "$loaded" -eq 0 ]; then
+			else
 				clear_progress
 				case "$how" in
 				latest) printf 'Note: ignoring the install/lib beside %s (%s); re-executing the latest release installer instead\n' "$script_dir" "$reason" >&2 ;;
 				ref) printf 'Note: ignoring the install/lib beside %s (%s); re-executing the %s release installer instead\n' "$script_dir" "$reason" "$CENCI_REF" >&2 ;;
-				*) printf 'Note: ignoring the install/lib beside %s (%s); fetching install/lib/%s.sh instead\n' "$script_dir" "$reason" "$name" >&2 ;;
+				*)
+					# One note for the whole tree, naming every module it stands in for.
+					list=""
+					for name in "${INSTALL_LIB_MODULES[@]}"; do list="${list:+$list,}$name"; done
+					printf 'Note: ignoring the install/lib beside %s (%s); fetching install/lib/{%s}.sh instead\n' "$script_dir" "$reason" "$list" >&2
+					;;
 				esac
 			fi
 		fi
@@ -3347,262 +3085,15 @@ load_install_libs() {
 			exec_pinned_installer "$CENCI_REF"
 			;;
 		esac
-		fetch_install_lib "$name" "$CENCI_REF"
+		for name in "${INSTALL_LIB_MODULES[@]}"; do
+			fetch_install_lib "$name" "$CENCI_REF"
+		done
 	fi
-	for fn in say ok detail_ok warn fail; do
-		declare -F "$fn" >/dev/null || die "install library ${name}.sh did not define ${fn}() — retry, or use a published release tag"
+	for name in "${INSTALL_LIB_MODULES[@]}"; do
+		for fn in $(install_lib_expected_fns "$name"); do
+			declare -F "$fn" >/dev/null || die "install library ${name}.sh did not define ${fn}() — retry, or use a published release tag"
+		done
 	done
-}
-
-# lazyboards_installed_version prints the bare semver of the installed binary
-# (`lazyboards --version` prints "lazyboards <version>", where a go-install
-# build may carry a leading v).
-lazyboards_installed_version() {
-	[ "$BOARD_SOURCE" = cenci ] || return 1
-	run_bounded 5 "$BOARD_BIN" --version 2>/dev/null | sed -n '1s/^lazyboards v\{0,1\}//p'
-}
-
-# install_lazyboards_binary <version> — download the GoReleaser archive for
-# this platform, verify its sha256 against the release's checksums.txt, and
-# install the binary at ~/.local/bin/lazyboards.
-install_lazyboards_binary() {
-	local ver="$1" goos sumtool archive url_base tmp sum dest_dir dest staged staged_ver
-	local replace=-n
-	if [ "$BOARD_SOURCE" = cenci ]; then replace=-f; fi
-	case "$OS" in
-	macos) goos=darwin ;;
-	*) goos=linux ;;
-	esac
-	if have sha256sum; then
-		sumtool="sha256sum"
-	elif have shasum; then
-		sumtool="shasum -a 256"
-	else
-		fail "lazyboards: neither sha256sum nor shasum is available to verify the download"
-		return 1
-	fi
-	archive="lazyboards_${ver}_${goos}_${ARCH}.tar.gz"
-	url_base="https://github.com/${LAZYBOARDS_REPO}/releases/download/v${ver}"
-	# Verify temp-dir creation before use — an unchecked failure would let the
-	# paths below collapse to the current directory.
-	tmp="$(mktemp -d)" || tmp=""
-	if [ -z "$tmp" ] || [ ! -d "$tmp" ]; then
-		fail "lazyboards: could not create a temporary download directory"
-		return 1
-	fi
-	if ! curl -fsSL -o "$tmp/$archive" "$url_base/$archive" ||
-		! curl -fsSL -o "$tmp/checksums.txt" "$url_base/checksums.txt"; then
-		fail "lazyboards: download failed ($url_base/$archive)"
-		rm -rf "$tmp"
-		return 1
-	fi
-	sum="$($sumtool "$tmp/$archive" | cut -d' ' -f1)" || sum=""
-	if [ -z "$sum" ] || ! grep -q "^${sum}  ${archive}\$" "$tmp/checksums.txt"; then
-		fail "lazyboards: checksum verification failed for $archive"
-		rm -rf "$tmp"
-		return 1
-	fi
-	if ! tar -xzf "$tmp/$archive" -C "$tmp" lazyboards; then
-		fail "lazyboards: could not extract $archive"
-		rm -rf "$tmp"
-		return 1
-	fi
-	dest_dir="$HOME/.local/bin"
-	dest="$dest_dir/lazyboards"
-	if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
-		fail "lazyboards: $dest exists with an unsupported file type — left untouched"
-		rm -rf "$tmp"
-		return 1
-	fi
-	if ! mkdir -p "$dest_dir"; then
-		fail "lazyboards: could not create $dest_dir"
-		rm -rf "$tmp"
-		return 1
-	fi
-	staged="$(mktemp "$dest_dir/.lazyboards.XXXXXX")" || staged=""
-	if [ -z "$staged" ] || [ ! -f "$staged" ]; then
-		fail "lazyboards: could not create a staged binary in $dest_dir"
-		rm -rf "$tmp"
-		return 1
-	fi
-	if ! cp "$tmp/lazyboards" "$staged" || ! chmod 755 "$staged"; then
-		fail "lazyboards: could not stage the verified binary"
-		rm -f "$staged"
-		rm -rf "$tmp"
-		return 1
-	fi
-	staged_ver="$(run_bounded 5 "$staged" --version 2>/dev/null | sed -n '1s/^lazyboards v\{0,1\}//p')"
-	if [ "$staged_ver" != "$ver" ]; then
-		fail "lazyboards: staged binary reports '${staged_ver:-no version}', expected $ver"
-		rm -f "$staged"
-		rm -rf "$tmp"
-		return 1
-	fi
-	# A separate install may have finished while the release downloaded.
-	# Only a previously managed file is eligible for replacement. With
-	# mv -n, a skipped move can exit successfully and leave the stage behind.
-	detect_lazyboards
-	if [ "$BOARD_SOURCE" = external ]; then
-		rm -f "$staged"
-		rm -rf "$tmp"
-		return 0
-	fi
-	if ! mv "$replace" "$staged" "$dest" || [ -e "$staged" ]; then
-		fail "lazyboards: could not atomically install to $dest"
-		rm -f "$staged"
-		rm -rf "$tmp"
-		return 1
-	fi
-	rm -rf "$tmp"
-	BOARD_SOURCE=cenci
-	BOARD_BIN="$dest"
-	managed_lazyboards_result "$ver" installed
-}
-
-managed_lazyboards_result() {
-	local label="lazyboards · managed copy" result="v$1 · $2"
-	if [ "$TUI" -eq 1 ]; then
-		if [ "$((5 + ${#label} + ${#result}))" -gt "$TERM_COLUMNS" ]; then
-			ok "$label"
-			say "    $result"
-		else
-			ok "$label $result"
-		fi
-	elif [ "$2" = installed ]; then
-		ok "lazyboards v$1 installed → ~/.local/bin/lazyboards"
-	else
-		ok "Managed lazyboards v$1 is already up to date"
-	fi
-}
-
-verify_lazyboards_resolution() {
-	local managed="$HOME/.local/bin/lazyboards" resolved
-	resolved="$(type -P lazyboards || true)"
-	if [ ! -f "$resolved" ] || [ ! -x "$resolved" ]; then
-		fail "lazyboards installed at $managed, but ~/.local/bin is not on PATH"
-		return 1
-	fi
-	if ! [ "$resolved" -ef "$managed" ]; then
-		# A separate install can intentionally take precedence. Identify
-		# the active command without implying we updated that copy.
-		if [ "$TUI" -eq 1 ]; then
-			say "    PATH uses an external copy."
-		else
-			ok "PATH uses $resolved (managed externally)"
-			say "    cenci manages $managed"
-		fi
-		return 0
-	fi
-	detail_ok "lazyboards command resolves to the managed binary"
-}
-
-refresh_lazyboards() {
-	local installed_ver latest_ver
-	step "Setting up lazyboards"
-	installed_ver="$(lazyboards_installed_version || true)"
-	if ! latest_ver="$(lazyboards_latest_version)"; then
-		fail "could not resolve the latest lazyboards release — see https://github.com/${LAZYBOARDS_REPO}/releases"
-		return 1
-	fi
-	if [ -n "$installed_ver" ] && [ "$installed_ver" = "$latest_ver" ]; then
-		managed_lazyboards_result "$installed_ver" current
-	else
-		install_lazyboards_binary "$latest_ver"
-	fi
-}
-
-step_lazyboards_setup() {
-	[ "$LAZYBOARDS" != no ] || return 0
-	# The review, plugin installs and sandbox build may have taken minutes.
-	# Refresh ownership before probing a binary or requesting a release.
-	detect_lazyboards
-	if [ "$BOARD_SOURCE" = cenci ] || { [ "$BOARD_SOURCE" = absent ] && [ "$LAZYBOARDS" = yes ]; }; then
-		if ! refresh_lazyboards; then
-			INSTALL_FAILED=1
-			return 0
-		fi
-	fi
-	if [ "$BOARD_SOURCE" = cenci ]; then
-		verify_lazyboards_resolution || INSTALL_FAILED=1
-	elif [ "$BOARD_SOURCE" = external ]; then
-		if ! type -P lazyboards >/dev/null; then
-			if [ "$LAZYBOARDS" = yes ]; then
-				fail "lazyboards is outside PATH. Add ${BOARD_BIN%/*} to PATH to use it."
-				INSTALL_FAILED=1
-			fi
-		elif [ "$MODE" = update ]; then
-			if [ "$TERM_COLUMNS" -lt 35 ]; then ok "lazyboards · external"; else ok "lazyboards · managed externally"; fi
-		fi
-	fi
-}
-
-# step_tmux_defaults_setup installs or refreshes the managed tmux defaults
-# copy. It writes only an absent file or its own unmodified managed copy — a
-# modified, unmanaged or symlinked file is always kept, even with an explicit
-# --tmux-defaults. Without a review or flag, install creates a missing copy.
-step_tmux_defaults_setup() {
-	selected cenci-watch || return 0
-	local dest state asset current
-	[ "$TMUX_DEFAULTS" = no ] && return 0
-	dest="$(tmux_defaults_path)"
-	state="$(tmux_defaults_state "$dest")"
-	case "$state" in
-	unverifiable)
-		step "Setting up tmux defaults"
-		fail "tmux defaults: cannot verify $dest — neither sha256sum nor shasum found; install one and re-run"
-		INSTALL_FAILED=1
-		return 0
-		;;
-	absent)
-		# Update mode refreshes what exists; it creates a copy only on request.
-		if [ "$MODE" = update ] && [ "$TMUX_DEFAULTS" != yes ]; then
-			return 0
-		fi
-		;;
-	modified | unmanaged)
-		if [ "$state" = modified ]; then
-			warn "tmux defaults: $dest was modified locally — not refreshed"
-		else
-			warn "tmux defaults: $dest is not cenci-managed — left untouched"
-		fi
-		if [ "$TMUX_DEFAULTS" = yes ]; then
-			say "    ${DIM}to get the shipped defaults, remove $dest and re-run: cenci-installer tmux-defaults${RESET}"
-		fi
-		return 0
-		;;
-	esac
-
-	step "Setting up tmux defaults"
-	# A resolved path that is not a regular, non-empty file (a directory, a
-	# truncated or zero-byte asset) is as unusable as an unresolved one.
-	if ! asset="$(find_plugin_path "$TMUX_DEFAULTS_ASSET_REL")" || [ ! -f "$asset" ] || [ ! -s "$asset" ]; then
-		fail "tmux defaults: could not find the shipped $TMUX_DEFAULTS_ASSET_REL in the cenci marketplace checkout or the cenci-watch plugin cache"
-		INSTALL_FAILED=1
-		return 0
-	fi
-	if ! tmux_defaults_sumtool; then
-		fail "tmux defaults: neither sha256sum nor shasum found — install one and re-run"
-		INSTALL_FAILED=1
-		return 0
-	fi
-	if [ "$state" = managed ]; then
-		current="$(tmux_defaults_sha256 <"$asset")" || current=""
-		if [ -n "$current" ] && [ "$current" = "$(tmux_defaults_body_sha256 "$dest")" ]; then
-			detail_ok "tmux defaults already up to date → $dest"
-			return 0
-		fi
-	fi
-	if ! tmux_defaults_write "$asset" "$dest"; then
-		INSTALL_FAILED=1
-		return 0
-	fi
-	if [ "$TUI" -eq 1 ]; then
-		ok "tmux defaults ready for the next cenci server start"
-	elif [ "$state" = managed ]; then
-		ok "tmux defaults refreshed → $dest (applies the next time the cenci tmux server starts)"
-	else
-		ok "tmux defaults installed → $dest"
-	fi
 }
 
 step_cenci_notes() {
