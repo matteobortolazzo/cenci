@@ -6,6 +6,9 @@ PLATFORMS := linux/amd64 linux/arm64 darwin/amd64 darwin/arm64
 
 LDFLAGS := -s -w -X main.version=$(VERSION)
 
+# Build tag that compiles the cross-package *ForTest hooks (testhooks.go files); test and lint need it, production builds never pass it.
+TEST_TAGS := cenci_testhooks
+
 PLUGIN_JSON := plugin/.claude-plugin/plugin.json
 PLUGIN_VERSION := $(shell sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' $(PLUGIN_JSON) | head -n1)
 
@@ -22,7 +25,7 @@ plugin-bin:
 	printf '%s\n' "$(PLUGIN_VERSION)" > plugin/bin/.cenci-version
 
 test: test-plugins
-	go test ./...
+	go test -tags=$(TEST_TAGS) ./...
 
 # Dependency-free gate tests for the Claude Code / Codex bootstrap scripts
 # (self-skip via SKIP when prerequisites like jq are missing).
@@ -58,7 +61,7 @@ $(PLATFORMS):
 dist: $(PLATFORMS)
 
 lint:
-	golangci-lint run
+	golangci-lint run --build-tags=$(TEST_TAGS)
 
 clean:
 	rm -f $(BINARY)

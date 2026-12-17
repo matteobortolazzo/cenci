@@ -1,3 +1,5 @@
+//go:build cenci_testhooks
+
 package babysit
 
 import (

@@ -35,8 +35,9 @@ Project topic docs — read the one matching your work area:
 ## Build & Test
 
 - Build: `make build`
-- Test: `make test` or `go test ./...`
-- Lint: `make lint` (requires golangci-lint)
+- Test: `make test` or `go test -tags cenci_testhooks ./...`
+- Lint: `make lint` (requires golangci-lint; passes `--build-tags cenci_testhooks`)
+- Test hooks (#1935): cross-package `*ForTest` hooks live in `testhooks.go` files (`internal/babysit`, `internal/ipc`) behind `//go:build cenci_testhooks`. Every `go test`, golangci-lint and gopls run needs the tag (gopls: `buildFlags: ["-tags=cenci_testhooks"]`); without it the babysit, daemon, dispatch and root-package tests do not compile. Production and release builds never pass it, and `TestTestHooksStayOutOfTheProductionBuild` enforces this.
 - Reap contract suite: `make build && CENCI_BIN=$PWD/cenci bash tests/reap-orphans.test.sh` (mock docker/podman/tmux; pins the `cenci sandbox reap-orphans` scan/kill/escalation behavior)
 
 ## Project Structure
