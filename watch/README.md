@@ -6461,6 +6461,22 @@ consecutive probed passes), the dispatch loop block also prints one
 repo, and none after the session is found again (see
 [Loop toggle](#loop-toggle-cenci-dispatch-loop-onoffstatus)).
 
+Right before the last section, the host prints the `babysit recovery:` summary (#1850) of the daemon's
+scan for supervisors that died (it restarts them at daemon start and then every 60 seconds):
+
+```console
+babysit recovery: 1 pending, 2 recovered, 1 blocked
+  owner/repo#42 blocked: launch target missing; next: cenci babysit reset 42 --session <name> --tmux-socket <path>
+```
+
+The counts are the latest scan's, and each blocked PR gets one indented line with its reason and next
+action (a pending PR is only counted; read it in the snapshot's `babysitRecovery`). `(stale)` is
+appended to the counts line when the last scan failed, timed out or is overdue, so the counts are the
+ones before it. The line is `babysit recovery: unknown (daemon not running)` with no daemon,
+`unknown (snapshot unreadable)` when the snapshot cannot be read and `unknown (not reported)` while no
+scan has finished or for an older daemon. Inside a sandbox there is no recovery line, because the scan
+runs on the host only.
+
 The last section is `babysit:` (#1713), read from the babysit state files and nothing else, so it
 needs no daemon and makes no `gh` call. It prints one compact line per armed supervisor, the same
 rows [`cenci babysit list`](#automerge-cenci-babysit) shows:
@@ -6922,6 +6938,15 @@ for {
 The JSON schema is a stable, additive-only contract: fields are only ever added,
 never renamed, removed, or repurposed, and unknown fields must be ignored (Go's
 `encoding/json` does this by default).
+
+The optional `babysitRecovery` object (#1850) is the host daemon's latest scan for
+babysit supervisors that died. It is absent until the first scan finishes, from a
+daemon inside a sandbox and from an older daemon. It carries `pending`, `recovered` and
+`blocked` counts of that scan's PRs and an `entries` array that is never `null`. There is
+one entry for each pending or blocked PR (a recovered PR is only counted) with `repo`,
+`pr` (a string), `outcome` (`pending` or `blocked`), a fixed `reason` and a `nextAction`.
+`stale` is `true` only when the last scan failed, timed out or has run past its
+five-minute bound, and the rest of the object is then the scan before it.
 
 ## How it works
 

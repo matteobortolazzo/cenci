@@ -146,8 +146,10 @@ type armReservationKey struct{ repo, pr string }
 // toward the caps until the state shows that (repo, PR) live or
 // babysit.ArmingLivenessGrace passes -- the same bound after which an orphaned
 // "arming" state stops counting. Its zero value holds no reservation. Like
-// armTokenBucket it is mutex-guarded, reached only from the ipc.EventReceiver
-// connection goroutine (hostArmSpawn), and never touches a d.loop-owned field.
+// armTokenBucket it is mutex-guarded and never touches a d.loop-owned field. It is
+// reached from the ipc.EventReceiver connection goroutine (hostArmSpawn) and, since
+// #1850, from the recovery scan's goroutine, which admits each restart through admit
+// (babysit.NewRecovery); the mutex is what makes the two callers safe together.
 type armReservations struct {
 	mu      sync.Mutex
 	pending map[armReservationKey]*armReservation
@@ -169,7 +171,8 @@ type armReservation struct{ at time.Time }
 // It returns either a non-empty nack reason (with the count error for the
 // host log, when there is one) or a release func that drops this arm's own
 // reservation -- the caller runs it at once when the spawn fails, so a failed
-// arm never holds quota.
+// arm never holds quota. A recovery restart (#1850) that is refused is reported
+// pending with a fixed reason, whatever text a refusal carries.
 func (r *armReservations) admit(repo, pr string) (release func(), reason string, err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
