@@ -102,10 +102,24 @@ const (
 
 // supervisorCommandLine is a test seam: it reports whether pid's command line is readable
 // and names pr's supervisor. Unlike processOwned it has no #787 liveness fallback, so a
-// host without /proc never confirms a process by being alive (#1936).
-var supervisorCommandLine = func(pid int, pr string) bool {
+// host without procfs never confirms a process by being alive (#1936).
+var supervisorCommandLine = defaultSupervisorCommandLine
+
+// defaultSupervisorCommandLine reads /proc/<pid>/cmdline. Where procfs is readable at all
+// (Linux), a command line that cannot be read is "not confirmed" and `ps` is never run.
+// Where procfs is unavailable entirely (macOS), the command line comes from a bounded
+// `ps -o command= -p <pid>` (recover_ps.go); a failed, timed-out or empty read is "not
+// confirmed" too. Both paths test the text with cmdlineIsSupervisor.
+func defaultSupervisorCommandLine(pid int, pr string) bool {
 	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
-	return err == nil && cmdlineIsSupervisor(b, pr)
+	if err == nil {
+		return cmdlineIsSupervisor(b, pr)
+	}
+	if procfsAvailable() {
+		return false
+	}
+	out, err := psCommandLine(pid)
+	return err == nil && cmdlineIsSupervisor(out, pr)
 }
 
 // workHoldReasons are the fixed leading texts of a localmode WorkHold. localmode appends
@@ -218,8 +232,8 @@ const (
 // process whose liveness cannot be told is never taken for gone, and a requested record
 // whose recorded child is alive is never claimed (its requester may have exited after
 // spawning, and the child is about to confirm). A live owner whose start time cannot be
-// read at all (a host without /proc) is accepted as live only when its command line names
-// the PR's supervisor: the pid may have been reused (#1936).
+// read at all (a host without process start times, such as macOS) is accepted as live only
+// when its command line names the PR's supervisor: the pid may have been reused (#1936).
 func classify(rec supervisionRecord) recordKind {
 	switch {
 	case rec.State == supStopped:
@@ -261,8 +275,9 @@ func livenessUnknown(rec supervisionRecord) bool {
 
 // ownerUnverified reports whether a live confirmed owner cannot be told from a reused pid:
 // its start time cannot be read now (livenessUnknown already took the record that had one
-// recorded), and its command line does not confirm the PR's supervisor. A readable start
-// time, which is every Linux owner, is never unverified.
+// recorded), and its command line, read from /proc or, on a host with no procfs, through a
+// bounded `ps`, does not confirm the PR's supervisor. A readable start time, which is every
+// Linux owner, is never unverified and never reads a command line.
 func ownerUnverified(rec supervisionRecord) bool {
 	start, _ := supervisionProbe(rec.Owner.PID)
 	if start != "" {
