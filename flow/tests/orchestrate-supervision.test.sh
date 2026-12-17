@@ -60,6 +60,16 @@ class Delegation(unittest.TestCase):
         advance = between(guide, "## Advance and verify", "1. **Refine.**")
         self.assertIn("**Keep the run moving**", advance)
 
+    def test_early_tick_and_input_interrupt_a_long_supervisor_delay(self):
+        wait = between(guide, "## Keep the run moving", "## Open a worker")
+        self.assertRegex(wait, r"local supervisor status at least once a minute")
+        for rule in ("`nextCheckAt`", "`needs-input`", "`lastTickAt`",
+                     "immediately", "without a second GitHub poller"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, wait)
+        supervisor = between(guide, "4. **Supervise.**", "5. **Merge.**")
+        self.assertIn("`lastTickAt`", supervisor)
+
     def test_pending_then_ready_or_blocked(self):
         checks = between(guide, "3. **Check the PR.**", "4. **Supervise.**")
         self.assertIn("gh pr checks <pr> --repo <owner>/<repo> --json bucket,name,state", checks)
@@ -82,9 +92,10 @@ class Delegation(unittest.TestCase):
         self.assertEqual([state for state, _ in rows], [
             "Live state", "Human-only hold or unresolved evidence", "Queued or merging",
             "Pending checks, automated review or repair", "Failed CI, conflicts or actionable feedback",
-            "Ready for a delegated direct merge",
+            "Ready for a delegated direct merge", "Ready at the requested stopping point",
         ])
-        for (_, action), expected in zip(rows[1:], ("escalate immediately", "follow", "recheck", "repair", "merge now")):
+        for (_, action), expected in zip(rows[1:], ("escalate immediately", "follow", "recheck",
+                                                   "repair", "merge now", "report")):
             self.assertIn(expected, action.lower())
 
     def test_idle_automation_does_not_mask_a_manual_merge_or_a_real_hold(self):

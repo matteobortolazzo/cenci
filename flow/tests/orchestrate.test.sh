@@ -109,7 +109,8 @@ class DelegatedSizing(unittest.TestCase):
         steps = " ".join(self.section(self.guide, "Advance and verify").split())
         refine, _ = steps.split("2. **Plan and implement.**")
         for rule in ("refinement only", "coverage map", "dependency order",
-                     "one PR per child", "unrelated siblings", "recheck ownership"):
+                     "one PR per child", "unrelated siblings", "recheck ownership",
+                     "already split", "resume each child", "existing PR"):
             self.assertIn(rule, refine)
 
     def test_in_session_choice_precedes_any_repeat_question(self):

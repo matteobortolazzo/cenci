@@ -49,7 +49,7 @@ engineering conventions and native workflow foundations described in
 | Skill | Description |
 |-------|-------------|
 | `/cenci:configure` | Interactive project setup: tech stack, sandboxing, MCP/LSP servers |
-| `/cenci:orchestrate [issue\|pr] <number> [goal]` | [Coordinate one workflow](#temporary-workflow-coordinator) with sandboxed workers and delegated replies |
+| `/cenci:orchestrate [issue\|pr] <number> [goal]` | [Delegate one workflow](#temporary-workflow-coordinator), including sizing, splits and authorized merges |
 | `/cenci:refine <ticket-id>` | Iterative ticket refinement until it's ready for planning |
 | `/cenci:implement <ticket-id>` | Full pipeline: plan, test, implement, refactor, security review, code review, lessons, PR |
 | `/cenci:refactor [scope]` | Analyze a codebase with specialized subagents and propose refactoring tickets |
@@ -103,11 +103,14 @@ in-scope work in dependency order, one PR per child. It never creates
 grandchildren on your behalf. An M-to-L correction still needs verified human
 acceptance. L requires a full founder review and cannot automerge.
 
-When only you can act, the coordinator tells you immediately what is blocked
-and where to respond. Examples include a held plan, Codex plan approval and
-fresh apply, or required founder review. A stage that can start `babysit`
-needs a live, ungrouped host tmux session you can attach to. Keep it available
-for repair windows. Without a verified target the coordinator hands off that stage.
+During a run the coordinator checks worker prompts and local supervisor
+status at least once a minute. When only you can act, it tells you
+immediately what is blocked and where to respond. Examples include a held
+plan, Codex plan approval and fresh apply, or required founder review.
+
+A stage that can start `babysit` needs a live, ungrouped host tmux session you
+can attach to. Keep it available for repair windows. Without a verified
+target the coordinator hands off that stage.
 
 The [launch procedure](skills/orchestrate/references/coordinate.md#open-a-worker)
 checks the sandbox with `cenci audit`. The default omits `OPENAI_API_KEY` and
@@ -184,7 +187,7 @@ companion) for every skill, including the internal ones not listed above.
 | `implement` | Run the full cenci plan, test, implementation, review, and pull-request pipeline. | No | Yes | Yes | Yes |
 | `maintain` | Audit and repair structure, documentation, client-portability, and rule/lesson-hygiene drift through a deterministic check plus specialized agents, gated by human approval. | No | Yes | Yes | Yes |
 | `merge-repair` | Resolve an existing pull request's conflicts with its remote base, verify locally, and update that PR branch. | No | Yes | Yes | No |
-| `orchestrate` | Use when the user delegates a cenci issue or PR to Fable or Astra. Coordinate sandboxed work, answer routine questions from refinement through merge and pull, and report cenci improvements. | No | Yes | Yes | Yes |
+| `orchestrate` | Use when the user delegates a cenci issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized. | No | Yes | Yes | Yes |
 | `pr-comment-filter` | Decide which pull-request review comments are actionable. Use when addressing review feedback, monitoring a PR, or filtering already-handled comments. | Yes | No | Yes | Yes |
 | `project-core` | Resolve cenci's neutral project configuration and shared guidance consistently. | Yes | No | Yes | Yes |
 | `refactor` | Analyze a codebase with specialized agents and propose refactoring tickets. | No | Yes | Yes | Yes |
