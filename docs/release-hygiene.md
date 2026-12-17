@@ -280,7 +280,12 @@ release for that reason.
 After loading, the installer checks that every helper the module owns is defined and
 exits 1 if one is not.
 
-**Re-exec loop guards.** At most one re-exec happens per run, enforced three ways. The
+**Re-exec loop guards.** A new installer re-execs at most once per run, enforced three
+ways. One exception, bounded: an already-released (pre-marker) installer acting as the
+`update` parent sets `CENCI_REF` for its pinned child but not `CENCI_PINNED_CHILD`, so
+the new child re-verifies and re-execs the same release once more (two verified
+downloads of that release's `install.sh`); that re-exec sets the marker, so the
+grandchild loads its module and the run proceeds. The
 child gets `CENCI_REF=<tag>`, so it skips every re-exec site, and the module loader
 treats a child whose marker equals its ref as the pinned child that fetches the module
 rather than re-execing again. An empty `--ref` or

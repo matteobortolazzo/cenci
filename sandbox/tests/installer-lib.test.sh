@@ -217,6 +217,22 @@ monolithic_installer() {
     if grep -qx load_install_libs "$1"; then fail "monolithic_installer left the loader call in place"; fi
 }
 
+# pre_marker_installer <dest> — an already-released installer as the `update`
+# parent: monolithic_installer's output with the CENCI_PINNED_CHILD assignment
+# removed from exec_pinned_installer's re-exec line, because releases from before
+# the marker set CENCI_REF for their pinned child and nothing else. The loop
+# guard (refuse_pinned_reexec) stays: with no marker in the environment it never
+# fires, so keeping it changes nothing the case can observe.
+pre_marker_installer() {
+    monolithic_installer "$1"
+    # shellcheck disable=SC2016 # a sed program over install.sh's source text; nothing here should expand
+    sed -i 's# CENCI_PINNED_CHILD="\$tag" exec bash# exec bash#' "$1"
+    # shellcheck disable=SC2016 # literal install.sh source text; nothing here should expand
+    if grep -Fq 'CENCI_PINNED_CHILD="$tag"' "$1"; then fail "pre_marker_installer left the marker assignment in place"; fi
+    # shellcheck disable=SC2016 # literal install.sh source text; nothing here should expand
+    grep -Fq 'CENCI_REF="$tag" exec bash "$tmp"' "$1" || fail "pre_marker_installer did not leave the CENCI_REF-only re-exec"
+}
+
 # The pinned child of TAG, as exec_pinned_installer re-execs it: CENCI_REF and the
 # CENCI_PINNED_CHILD marker both name the tag. A from-file or piped run with only
 # CENCI_REF set is NOT a pinned child: it first re-execs that release's installer.
@@ -702,7 +718,7 @@ echo "case: (13) an old monolithic installer in a managed checkout updates into 
 new_case old-installer-update
 checkout="${C_HOME}/.claude/plugins/marketplaces/cenci"
 mkdir -p "${checkout}"
-monolithic_installer "${checkout}/install.sh"
+pre_marker_installer "${checkout}/install.sh"
 run_file "${checkout}/install.sh" --yes --no-build update
 # The logging-only claude fake cannot confirm any plugin, so an update always
 # ends at the plugin step with exit 1; the case proves both installers got there.
@@ -710,8 +726,17 @@ assert_rc 1
 assert_in "${C_OUT}" "Reconciling plugins"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install.sh.bundle"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle"
-[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
-[[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 2 ]] || fail "expected the old and the new installer to each print the header"
+# A released parent predates CENCI_PINNED_CHILD: it sets CENCI_REF for the new
+# installer it pins but not the marker, so that child is not yet a pinned child
+# (load_install_libs: CENCI_REF is a release ref and the marker is unset). With
+# no trusted sibling it re-verifies and re-execs the same release once through
+# the new exec_pinned_installer, which does set the marker; the grandchild then
+# loads its module. Three verifications, bounded: the marker ends the chain.
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 3 ]] || fail "expected three verify-blob calls (the parent's installer, the child's re-exec of the same installer, the grandchild's module)"
+[[ "$(grep -Ec 'download/watch/v1\.0\.0/install\.sh$' "${C_CURL}")" -eq 2 ]] || fail "expected the installer asset downloaded twice (the parent's pin, then the new child's re-exec)"
+[[ "$(count_in "${C_CURL}" "download/watch/v1.0.0/install.sh.bundle")" -eq 2 ]] || fail "expected the installer bundle downloaded twice"
+[[ "$(count_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle")" -eq 1 ]] || fail "expected the module bundle downloaded once, by the grandchild"
+[[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 2 ]] || fail "expected the old and the final installer to each print the header"
 
 echo "case: (14a) positive control: a pinned child downloads, verifies and proceeds"
 new_case pinned-child
