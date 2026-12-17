@@ -6470,7 +6470,13 @@ babysit recovery: 1 pending, 2 recovered, 1 blocked
 ```
 
 The counts are the latest scan's, and each blocked PR gets one indented line with its reason and next
-action (a pending PR is only counted; read it in the snapshot's `babysitRecovery`). `(stale)` is
+action (a pending PR is only counted). The blocked lines come from the owner-only host file
+`$XDG_STATE_HOME/cenci/babysit-recovery/summary.json` (falling back to
+`~/.local/state/cenci/babysit-recovery/summary.json`), not from the socket. `cenci status` prints
+them only when that file's counts and stale flag match the snapshot's and it lists as many blocked
+entries as the blocked count; otherwise it prints one
+`  host summary: unavailable (missing|unreadable|out of date)` note after the counts line and no PR
+lines, whatever the counts are. `(stale)` is
 appended to the counts line when the last scan failed, timed out or is overdue, so the counts are the
 ones before it. The line is `babysit recovery: unknown (daemon not running)` with no daemon,
 `unknown (snapshot unreadable)` when the snapshot cannot be read and `unknown (not reported)` while no
@@ -6942,7 +6948,13 @@ never renamed, removed, or repurposed, and unknown fields must be ignored (Go's
 The optional `babysitRecovery` object (#1850) is the host daemon's latest scan for
 babysit supervisors that died. It is absent until the first scan finishes, from a
 daemon inside a sandbox and from an older daemon. It carries `pending`, `recovered` and
-`blocked` counts of that scan's PRs and an `entries` array that is never `null`. There is
+`blocked` counts of that scan's PRs and an `entries` array that is never `null`. On the
+socket `entries` is always `[]` for every subscriber (#1937): the socket directory is mounted
+into every sandbox, so the broadcast carries the counts and the stale flag only. This
+narrows the earlier additive-only wording for this one field, which the owner approved. The
+full entries are host-only, in the owner-only file
+`$XDG_STATE_HOME/cenci/babysit-recovery/summary.json` (falling back to
+`~/.local/state/cenci/babysit-recovery/summary.json`), which `cenci status` reads. The file has
 one entry for each pending or blocked PR (a recovered PR is only counted) with `repo`,
 `pr` (a string), `outcome` (`pending` or `blocked`), a fixed `reason` and a `nextAction`.
 `stale` is `true` only when the last scan failed, timed out or has run past its

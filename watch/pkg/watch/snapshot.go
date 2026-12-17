@@ -29,8 +29,9 @@ type StateSnapshot struct {
 	// These observations never populate Windows, Summary or dispatch inputs.
 	// Older daemons and hosts without Herdr omit the field.
 	Herdr *HerdrView `json:"herdr,omitempty"`
-	// BabysitRecovery is the latest host recovery scan's summary (#1850). Omitted
-	// until the first scan finishes, in a sandbox daemon and by older daemons.
+	// BabysitRecovery is the latest host recovery scan's summary (#1850), counts only
+	// here: its entries are always [] on the socket (#1937). Omitted until the first
+	// scan finishes, in a sandbox daemon and by older daemons.
 	BabysitRecovery *BabysitRecovery `json:"babysitRecovery,omitempty"`
 }
 
@@ -38,6 +39,11 @@ type StateSnapshot struct {
 // scan's outcomes and one entry per pending or blocked PR (a recovered PR is only
 // counted). Entries is never nil. Stale says the last scan failed, timed out or is
 // overdue, so the summary is the one before it.
+//
+// On the broadcast socket Entries is always the empty array (#1937): the socket directory
+// is mounted into every sandbox, so the repos and PR numbers stay host-only. The full
+// summary, entries included, is in the host-private file under
+// $XDG_STATE_HOME/cenci/babysit-recovery, which host `cenci status` reads.
 type BabysitRecovery struct {
 	Pending   int                    `json:"pending"`
 	Recovered int                    `json:"recovered"`
@@ -60,7 +66,8 @@ func (r *BabysitRecovery) Equal(o *BabysitRecovery) bool {
 }
 
 // BabysitRecoveryEntry is one pending or blocked PR of a recovery scan (#1850). Reason
-// and NextAction are fixed texts.
+// and NextAction are fixed texts. It is carried in the host-private summary file only,
+// never on the broadcast socket (#1937).
 type BabysitRecoveryEntry struct {
 	Repo       string `json:"repo"`
 	PR         string `json:"pr"`

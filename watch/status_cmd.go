@@ -228,8 +228,14 @@ func babysitNeedsInput() *int {
 // already made: no daemon is `unknown (daemon not running)`, a read that failed any other
 // way `unknown (snapshot unreadable)` and a snapshot without the object (no scan has
 // finished, or an older daemon) `unknown (not reported)`. Inside a sandbox it prints
-// nothing: the scan runs on the host. The values came from a socket, so each is
-// sanitized and bounded again.
+// nothing: the scan runs on the host.
+//
+// The counts come from the snapshot; the socket carries no entries (#1937), so the blocked
+// lines come from the host-private summary file, and only when its counts and stale flag
+// equal the snapshot's and it lists as many blocked entries as those counts claim.
+// Otherwise one note line follows the counts and no PR line is printed:
+// `  host summary: unavailable (missing)`, `(unreadable)` or `(out of date)`. The file
+// values are sanitized and bounded again, as a stray writer could have changed it.
 func renderBabysitRecovery(snap *watch.StateSnapshot, err error) string {
 	switch {
 	case inSandbox():
@@ -248,7 +254,28 @@ func renderBabysitRecovery(snap *watch.StateSnapshot, err error) string {
 		b.WriteString(" (stale)")
 	}
 	b.WriteByte('\n')
-	for _, e := range r.Entries {
+	file, exists, ferr := daemon.ReadBabysitRecoveryFile(daemon.BabysitRecoveryDir())
+	blockedListed := 0
+	for _, e := range file.Entries {
+		if e.Outcome == "blocked" {
+			blockedListed++
+		}
+	}
+	var note string
+	switch {
+	case ferr != nil:
+		note = "unreadable"
+	case !exists:
+		note = "missing"
+	case file.Pending != r.Pending || file.Recovered != r.Recovered || file.Blocked != r.Blocked || file.Stale != r.Stale,
+		blockedListed != r.Blocked:
+		note = "out of date"
+	}
+	if note != "" {
+		fmt.Fprintf(&b, "  host summary: unavailable (%s)\n", note)
+		return b.String()
+	}
+	for _, e := range file.Entries {
 		if e.Outcome != "blocked" {
 			continue
 		}

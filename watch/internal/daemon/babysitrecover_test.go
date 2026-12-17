@@ -8,11 +8,13 @@ package daemon
 // (watch/docs/test-isolation.md).
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +31,7 @@ import (
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
 const (
@@ -772,11 +775,18 @@ func TestBabysitRecovery_SkipsTheScanInASandboxAndUnderASupervisor(t *testing.T)
 				t.Errorf("%q lines = %d, want %d\n%s", recoveryLogMarker+" disabled", disabled, wantDisabled, buf.String())
 			}
 
+			// The persist seam follows the scan's gate (#1937): wired on a plain host,
+			// nil in a sandbox and under a supervisor, which then write no file.
+			if wired := d.babysitRecoverPersist != nil; wired == tc.skip {
+				t.Errorf("persist seam installed = %v, want %v", wired, !tc.skip)
+			}
+
 			if tc.skip {
 				if host.starts.Load() != 0 || host.ghCalls.Load() != 0 {
 					t.Errorf("starts = %d, gh calls = %d, want the scan skipped", host.starts.Load(), host.ghCalls.Load())
 				}
 				requireNoClaimNoAttempt(t, home, before)
+				requireNoRecoveryFile(t, home)
 				if got := d.buildSnapshot().BabysitRecovery; got != nil {
 					t.Errorf("a skipped scan published %+v, want no summary", got)
 				}
@@ -786,12 +796,14 @@ func TestBabysitRecovery_SkipsTheScanInASandboxAndUnderASupervisor(t *testing.T)
 				t.Fatalf("starts = %d on a plain host, want the lost supervisor restarted", host.starts.Load())
 			}
 			requireSummary(t, d, 0, 1, 0, false)
+			requireRecoveryFile(t, 0, 1, 0, false)
 		})
 	}
 }
 
 // installHostSeams wires the real scan: the production daemon restarts a lost supervisor
 // and reports a refused record by its fixed class, without any test seam in the daemon.
+// It wires the persist seam the same way (#1937), so the host file carries that report.
 func TestInstallHostSeams_InstallsTheRealBabysitRecoveryScan(t *testing.T) {
 	isolateRecoveryEnv(t)
 	seedRefused(t, "o/r", 42)
@@ -801,6 +813,10 @@ func TestInstallHostSeams_InstallsTheRealBabysitRecoveryScan(t *testing.T) {
 	mustScan(t, d)
 
 	requireSummary(t, d, 0, 0, 1, false, wantEntry{"o/r", "42", "blocked", recoveryRefusedClass})
+	if d.babysitRecoverPersist == nil {
+		t.Error("installHostSeams did not install the persist seam")
+	}
+	requireRecoveryFile(t, 0, 0, 1, false, wantEntry{"o/r", "42", "blocked", recoveryRefusedClass})
 }
 
 // -- P14: admission through the arm caps -------------------------------------
@@ -942,5 +958,420 @@ func TestBabysitRecovery_AFIFOStateFileNeverHoldsTheReservationMutex(t *testing.
 	}
 	if host.starts.Load() != 1 {
 		t.Errorf("starts = %d, want the FIFO counted as one unreadable state and the restart admitted", host.starts.Load())
+	}
+}
+
+// -- #1937: subscribers get the counts only, the host file keeps the entries ------
+//
+// The broadcast socket directory is mounted into every sandbox and the server cannot
+// tell a sandbox subscriber from a host one, so every subscriber gets the same counts-only
+// summary. The full summary goes to a host-private file that host `cenci status` reads.
+
+const (
+	hiddenRepo = "hidden-owner/hidden-repo"
+	hiddenPR   = "90417"
+	hiddenNext = "cenci babysit reset 90417"
+	otherRepo  = "other-org/other-repo"
+	otherPR    = "90418"
+)
+
+// hiddenReport is a scan with one pending and one blocked PR, in repos no sandbox
+// subscriber may learn.
+func hiddenReport() babysit.RecoveryReport {
+	return babysit.RecoveryReport{Pending: 1, Blocked: 1, Entries: []babysit.RecoveryEntry{
+		{Repo: otherRepo, PR: otherPR, Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"},
+		{Repo: hiddenRepo, PR: hiddenPR, Outcome: babysit.RecoveryBlocked, Reason: "launch target missing", NextAction: hiddenNext},
+	}}
+}
+
+var hiddenEntries = []wantEntry{
+	{otherRepo, otherPR, "pending", "arm in progress"},
+	{hiddenRepo, hiddenPR, "blocked", "launch target missing"},
+}
+
+// newPersistingDaemon is a test daemon wired as production wires it (installHostSeams, so
+// the persist seam writes the real host file over an isolated XDG_STATE_HOME), with its
+// scan replaced by seam. It returns the state home.
+func newPersistingDaemon(t *testing.T, seam func(context.Context) (babysit.RecoveryReport, error)) (*Daemon, string) {
+	t.Helper()
+	home := isolateRecoveryEnv(t)
+	d := newTestDaemon(&tmuxtest.MockClient{})
+	d.installHostSeams(func(string, string) bool { return true })
+	d.babysitRecover = seam
+	return d, home
+}
+
+// serveRecovery puts a real broadcast server on a socket in a short temp directory and
+// installs it as d's, the socket every sandbox mounts. It returns the socket path.
+func serveRecovery(t *testing.T, d *Daemon) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "cenci")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "b.sock")
+	srv, err := ipc.NewServer(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go srv.Accept(ctx)
+	d.ipc = srv
+	return socket
+}
+
+// rawSubscriber reads the broadcast lines exactly as a sandbox's process sees them.
+type rawSubscriber struct {
+	conn net.Conn
+	r    *bufio.Reader
+}
+
+func subscribeRaw(t *testing.T, socket string) *rawSubscriber {
+	t.Helper()
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return &rawSubscriber{conn: conn, r: bufio.NewReader(conn)}
+}
+
+// next is the next broadcast line, raw.
+func (s *rawSubscriber) next(t *testing.T) string {
+	t.Helper()
+	if err := s.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	line, err := s.r.ReadString('\n')
+	if err != nil {
+		t.Fatalf("no broadcast line: %v", err)
+	}
+	return line
+}
+
+// requireCountsOnly checks one raw broadcast line: the counts and stale marker are there,
+// the entries are the empty array, and nothing a sandbox must not learn is anywhere in it.
+func requireCountsOnly(t *testing.T, line string, pending, recovered, blocked int, stale bool) {
+	t.Helper()
+	var snap ipc.StateSnapshot
+	if err := json.Unmarshal([]byte(line), &snap); err != nil {
+		t.Fatalf("decode %q: %v", line, err)
+	}
+	got := snap.BabysitRecovery
+	if got == nil {
+		t.Fatalf("the broadcast has no babysitRecovery object: %s", line)
+	}
+	if got.Pending != pending || got.Recovered != recovered || got.Blocked != blocked || got.Stale != stale {
+		t.Errorf("babysitRecovery = %+v, want %d pending, %d recovered, %d blocked, stale %v", got, pending, recovered, blocked, stale)
+	}
+	if got.Entries == nil || len(got.Entries) != 0 || !strings.Contains(line, `"entries":[]`) {
+		t.Errorf("entries = %#v, want the empty array on the socket\n%s", got.Entries, line)
+	}
+	for _, hidden := range []string{hiddenRepo, otherRepo, "hidden-owner", "other-org", hiddenPR, otherPR, hiddenNext} {
+		if strings.Contains(line, hidden) {
+			t.Errorf("the broadcast carries %q, which only the host may see:\n%s", hidden, line)
+		}
+	}
+}
+
+// readRecoveryFile is the host summary file as `cenci status` reads it.
+func readRecoveryFile(t *testing.T) watch.BabysitRecovery {
+	t.Helper()
+	got, exists, err := ReadBabysitRecoveryFile(BabysitRecoveryDir())
+	if err != nil || !exists {
+		t.Fatalf("host summary file: exists %v, err %v, want the summary", exists, err)
+	}
+	return got
+}
+
+// requireRecoveryFile is requireSummary for the host file: the counts, the stale marker,
+// a non-nil entries array in order and a next action on every entry.
+func requireRecoveryFile(t *testing.T, pending, recovered, blocked int, stale bool, entries ...wantEntry) {
+	t.Helper()
+	got := readRecoveryFile(t)
+	if got.Pending != pending || got.Recovered != recovered || got.Blocked != blocked || got.Stale != stale ||
+		got.Entries == nil || len(got.Entries) != len(entries) {
+		t.Fatalf("host summary file = %+v, want %d pending, %d recovered, %d blocked, stale %v and %d entries", got, pending, recovered, blocked, stale, len(entries))
+	}
+	for i, w := range entries {
+		if g := got.Entries[i]; g.Repo != w.repo || g.PR != w.pr || g.Outcome != w.outcome || g.Reason != w.reason || g.NextAction == "" {
+			t.Errorf("file entry %d = %+v, want %+v and a next action", i, g, w)
+		}
+	}
+}
+
+// requireNoRecoveryFile: nothing was written, not even the directory.
+func requireNoRecoveryFile(t *testing.T, home string) {
+	t.Helper()
+	if _, err := os.Lstat(filepath.Join(home, "cenci", "babysit-recovery")); err == nil {
+		t.Error("a host summary directory exists, want none written")
+	}
+}
+
+// The ticket's test: a subscriber (a sandbox's process, over the real socket) is sent the
+// counts and an empty entries array, never another repo's name or PR number, for a report
+// and for the stale marking that follows a failed scan. A subscriber that connected before
+// the report and one that connected after it both see only that. The daemon itself keeps
+// the entries (the host file is written from them).
+func TestBabysitRecovery_SubscribersGetTheCountsAndNeverTheEntries(t *testing.T) {
+	calls := 0
+	d, _ := newPersistingDaemon(t, func(context.Context) (babysit.RecoveryReport, error) {
+		calls++
+		if calls == 2 {
+			return babysit.RecoveryReport{}, context.DeadlineExceeded
+		}
+		return hiddenReport(), nil
+	})
+	socket := serveRecovery(t, d)
+	early := subscribeRaw(t, socket)
+
+	mustScan(t, d)
+	late := subscribeRaw(t, socket)
+
+	requireCountsOnly(t, early.next(t), 1, 0, 1, false)
+	requireCountsOnly(t, late.next(t), 1, 0, 1, false)
+
+	mustScan(t, d) // the scan fails: the summary is marked stale and broadcast again
+	requireCountsOnly(t, early.next(t), 1, 0, 1, true)
+	requireCountsOnly(t, late.next(t), 1, 0, 1, true)
+
+	requireSummary(t, d, 1, 0, 1, true, hiddenEntries...)
+	requireRecoveryFile(t, 1, 0, 1, true, hiddenEntries...)
+}
+
+// The full summary is written when it changes and when it is marked stale, and read back
+// whole: the file is what host `cenci status` prints its blocked lines from.
+func TestBabysitRecovery_PersistsTheFullSummaryOnChangeAndOnStale(t *testing.T) {
+	calls := 0
+	d, _ := newPersistingDaemon(t, func(context.Context) (babysit.RecoveryReport, error) {
+		calls++
+		switch calls {
+		case 1, 2:
+			return hiddenReport(), nil
+		case 3:
+			return babysit.RecoveryReport{}, context.DeadlineExceeded
+		}
+		return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
+	})
+
+	mustScan(t, d)
+	requireRecoveryFile(t, 1, 0, 1, false, hiddenEntries...)
+	if got := readRecoveryFile(t); !reflect.DeepEqual(got, *d.babysitRecovery) {
+		t.Errorf("host summary file = %+v, want the daemon's own summary %+v", got, *d.babysitRecovery)
+	}
+
+	mustScan(t, d) // the same report again: nothing changed
+	requireRecoveryFile(t, 1, 0, 1, false, hiddenEntries...)
+
+	mustScan(t, d) // a failed scan marks the summary stale, entries kept
+	requireRecoveryFile(t, 1, 0, 1, true, hiddenEntries...)
+
+	mustScan(t, d) // a good scan replaces it
+	requireRecoveryFile(t, 0, 0, 0, false)
+}
+
+// A write that fails (here the summary directory's place is taken by a file) is logged once
+// however many changes follow, without a path, and again only after a write succeeded; the
+// broadcast and the daemon's own summary are unaffected.
+func TestBabysitRecovery_APersistFailureIsLoggedOnceAndTheBroadcastStillGoes(t *testing.T) {
+	buf := captureLog(t)
+	scans := 0
+	d, home := newPersistingDaemon(t, func(context.Context) (babysit.RecoveryReport, error) {
+		scans++ // each report differs by its pending count, so each one is a change
+		return babysit.RecoveryReport{Pending: scans, Entries: []babysit.RecoveryEntry{
+			{Repo: hiddenRepo, PR: hiddenPR, Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}, nil
+	})
+	sub := subscribeRaw(t, serveRecovery(t, d))
+	dir := filepath.Join(home, "cenci", "babysit-recovery")
+	breakDir := func() {
+		if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	breakDir()
+	mustScan(t, d)
+	requireCountsOnly(t, sub.next(t), 1, 0, 0, false)
+	requireSummary(t, d, 1, 0, 0, false, wantEntry{hiddenRepo, hiddenPR, "pending", "arm in progress"})
+	mustScan(t, d)
+	mustScan(t, d)
+	if n := recoveryLogLines(buf); n != 1 {
+		t.Fatalf("log lines = %d after 3 failing writes, want exactly 1\n%s", n, buf.String())
+	}
+	if strings.Contains(buf.String(), home) {
+		t.Errorf("the log line carries a path: %s", buf.String())
+	}
+
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	mustScan(t, d)
+	if got := readRecoveryFile(t); got.Pending != 4 {
+		t.Errorf("host summary file pending = %d after the directory was mended, want 4", got.Pending)
+	}
+	if n := recoveryLogLines(buf); n != 1 {
+		t.Errorf("log lines = %d after a good write, want still 1", n)
+	}
+
+	breakDir()
+	mustScan(t, d)
+	mustScan(t, d)
+	if n := recoveryLogLines(buf); n != 2 {
+		t.Errorf("log lines = %d after the write broke again, want 2\n%s", n, buf.String())
+	}
+}
+
+// breakRecoveryDir takes the host summary directory's place with a file, so every write
+// fails, and returns the function that mends it: the file goes and the directory that stood
+// there (and the summary file in it) comes back.
+func breakRecoveryDir(t *testing.T, home string) (mend func()) {
+	t.Helper()
+	dir := filepath.Join(home, "cenci", "babysit-recovery")
+	moved := dir + ".moved"
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, statErr := os.Lstat(dir)
+	hadDir := statErr == nil
+	if hadDir {
+		if err := os.Rename(dir, moved); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if hadDir {
+			if err := os.Rename(moved, dir); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// A write that failed is retried by the next scan even though the report did not change:
+// the file stays missing otherwise, and `cenci status` would say so for as long as the
+// report stays the same. The retry is quiet while it keeps failing and forgets the error
+// once it succeeds.
+func TestBabysitRecovery_AFailedPersistIsRetriedWhileTheReportStaysTheSame(t *testing.T) {
+	buf := captureLog(t)
+	d, home := newPersistingDaemon(t, func(context.Context) (babysit.RecoveryReport, error) { return hiddenReport(), nil })
+	mend := breakRecoveryDir(t, home)
+
+	mustScan(t, d) // the first report: the write fails
+	mustScan(t, d) // the same report: nothing changed, the write is tried again and fails again
+	mustScan(t, d)
+	if n := recoveryLogLines(buf); n != 1 {
+		t.Fatalf("log lines = %d after 3 failing writes of one report, want exactly 1\n%s", n, buf.String())
+	}
+
+	mend()
+	mustScan(t, d) // still the same report
+	requireRecoveryFile(t, 1, 0, 1, false, hiddenEntries...)
+	if n := recoveryLogLines(buf); n != 1 {
+		t.Errorf("log lines = %d after the write succeeded, want still 1", n)
+	}
+}
+
+// The same holds once the summary is stale: scans that keep failing mark nothing new, and
+// the stale summary is still written when the write that marked it failed.
+func TestBabysitRecovery_AFailedStalePersistIsRetriedOnTheNextFailedScan(t *testing.T) {
+	buf := captureLog(t)
+	calls := 0
+	d, home := newPersistingDaemon(t, func(context.Context) (babysit.RecoveryReport, error) {
+		calls++
+		if calls == 1 {
+			return hiddenReport(), nil
+		}
+		return babysit.RecoveryReport{}, context.DeadlineExceeded
+	})
+	mustScan(t, d)
+	requireRecoveryFile(t, 1, 0, 1, false, hiddenEntries...)
+	mend := breakRecoveryDir(t, home)
+
+	mustScan(t, d) // marks the summary stale: the write fails
+	mustScan(t, d) // already stale: nothing to mark, the write is tried again and fails again
+	mustScan(t, d)
+	if n := recoveryLogLines(buf); n != 2 { // the failed scan's own line, then the write's
+		t.Fatalf("log lines = %d, want 2 (the scan failure and the write failure, each once)\n%s", n, buf.String())
+	}
+
+	mend()
+	mustScan(t, d)
+	requireRecoveryFile(t, 1, 0, 1, true, hiddenEntries...)
+}
+
+// A file written by an earlier summary with the same counts but other entries is replaced
+// once the directory is mended, even though the report no longer changes.
+func TestBabysitRecovery_ARetriedPersistReplacesAnEarlierFileWithTheSameCounts(t *testing.T) {
+	calls := 0
+	d, home := newPersistingDaemon(t, func(context.Context) (babysit.RecoveryReport, error) {
+		calls++
+		repo := hiddenRepo
+		if calls == 1 {
+			repo = otherRepo
+		}
+		return babysit.RecoveryReport{Blocked: 1, Entries: []babysit.RecoveryEntry{
+			{Repo: repo, PR: hiddenPR, Outcome: babysit.RecoveryBlocked, Reason: "launch target missing", NextAction: hiddenNext}}}, nil
+	})
+	mustScan(t, d)
+	requireRecoveryFile(t, 0, 0, 1, false, wantEntry{otherRepo, hiddenPR, "blocked", "launch target missing"})
+	mend := breakRecoveryDir(t, home)
+
+	mustScan(t, d) // other entries, the same counts: the write fails and the old file stays on disk
+	mustScan(t, d) // the same report again
+	mend()
+	if got := readRecoveryFile(t); got.Entries[0].Repo != otherRepo {
+		t.Fatalf("the earlier file = %+v, want it back as it was before the failed write", got)
+	}
+
+	mustScan(t, d)
+
+	requireRecoveryFile(t, 0, 0, 1, false, wantEntry{hiddenRepo, hiddenPR, "blocked", "launch target missing"})
+}
+
+// Only the host-wired daemon writes the file: a daemon built by newDaemon alone has no
+// persist seam and creates nothing, so no test or sandbox daemon touches the state home.
+// The control is the same report through a daemon wired by installHostSeams.
+func TestBabysitRecovery_OnlyAHostWiredDaemonWritesTheFile(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		wired bool
+	}{
+		{"newDaemon alone never writes", false},
+		{"installHostSeams writes the file", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateRecoveryEnv(t)
+			d := newTestDaemon(&tmuxtest.MockClient{})
+			if tc.wired {
+				d.installHostSeams(func(string, string) bool { return true })
+			}
+			d.babysitRecover = func(context.Context) (babysit.RecoveryReport, error) { return hiddenReport(), nil }
+
+			mustScan(t, d)
+
+			if (d.babysitRecoverPersist != nil) != tc.wired {
+				t.Errorf("persist seam installed = %v, want %v", d.babysitRecoverPersist != nil, tc.wired)
+			}
+			if !tc.wired {
+				requireNoRecoveryFile(t, home)
+				return
+			}
+			requireRecoveryFile(t, 1, 0, 1, false, hiddenEntries...)
+		})
 	}
 }
