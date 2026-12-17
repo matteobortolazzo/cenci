@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
@@ -153,41 +154,75 @@ func Read(path, repo string) Policy {
 // "duplicate local repo configuration") all give "". Unlike Load it never errors:
 // an entry it cannot decode is skipped, and the mode is Read's business.
 func ReadSession(path, repo string) string {
-	if path == "" {
+	raw, ok := enrolledEntry(path, repo)
+	if !ok {
 		return ""
+	}
+	var entry struct{ Session json.RawMessage }
+	if err := json.Unmarshal(raw, &entry); err != nil || len(entry.Session) == 0 {
+		return ""
+	}
+	value, err := stringValue(entry.Session)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(value)
+}
+
+// ReadDir returns the trimmed repos[].dir enrolled for repo, with the same leniency
+// as ReadSession: anything it cannot say for certain is "". A `dir` that is not an
+// absolute path is "" too, so the caller never resolves it against its own working
+// directory.
+func ReadDir(path, repo string) string {
+	raw, ok := enrolledEntry(path, repo)
+	if !ok {
+		return ""
+	}
+	var entry struct{ Dir json.RawMessage }
+	if err := json.Unmarshal(raw, &entry); err != nil || len(entry.Dir) == 0 {
+		return ""
+	}
+	value, err := stringValue(entry.Dir)
+	if err != nil {
+		return ""
+	}
+	if dir := strings.TrimSpace(value); filepath.IsAbs(dir) {
+		return dir
+	}
+	return ""
+}
+
+// enrolledEntry returns the dispatch.repos[] element enrolled for repo (matched
+// case-insensitively), and false when the caller cannot rely on one: an unresolved or
+// unreadable file, a missing or malformed dispatch block, no match, or several (which
+// Load also refuses). An element it cannot decode is skipped. The caller decodes the
+// field it wants from the element, so encoding/json's key matching stays the caller's.
+func enrolledEntry(path, repo string) (json.RawMessage, bool) {
+	if path == "" {
+		return nil, false
 	}
 	data, err := config.ReadFleet(path)
 	if err != nil {
-		return ""
+		return nil, false
 	}
 	var fleet struct {
 		Dispatch *struct{ Repos []json.RawMessage }
 	}
 	if err := json.Unmarshal(data, &fleet); err != nil || fleet.Dispatch == nil {
-		return ""
+		return nil, false
 	}
 	want := strings.TrimSpace(repo)
-	session, matches := "", 0
+	var found json.RawMessage
+	matches := 0
 	for _, raw := range fleet.Dispatch.Repos {
-		var entry struct {
-			Repo    string
-			Session json.RawMessage
-		}
+		var entry struct{ Repo string }
 		if err := json.Unmarshal(raw, &entry); err != nil || !strings.EqualFold(strings.TrimSpace(entry.Repo), want) {
 			continue
 		}
 		matches++
-		session = ""
-		if len(entry.Session) > 0 {
-			if value, err := stringValue(entry.Session); err == nil {
-				session = strings.TrimSpace(value)
-			}
-		}
+		found = raw
 	}
-	if matches != 1 {
-		return ""
-	}
-	return session
+	return found, matches == 1
 }
 
 // Load reads every enrollment once so a dispatch pass can apply the default

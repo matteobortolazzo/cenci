@@ -9396,17 +9396,32 @@ func forbidRepoLookup(t *testing.T) {
 	}
 }
 
+// startRecorded starts a supervisor over pr's recorded state file for the claim at
+// gen, the way the scan's launchOptions does for a recorded state: the file's agent,
+// interval and launch target, so every budget and hold it carries survives the
+// restart. It runs the supervisor as os.Args[0] (the empty exe).
+func startRecorded(t *testing.T, dir, repo, pr string, gen int64) (ArmResult, error) {
+	t.Helper()
+	s, err := readStateStrict(statePath(dir, repo, pr))
+	if err != nil {
+		t.Fatalf("readStateStrict: %v", err)
+	}
+	return startClaimed(recordedOptions(dir, pr, s), repo, gen, "")
+}
+
 // #1848 P5: a start refuses, with no spawn and no write to the supervision record
-// or the state file, when it is not a host start, when the state file cannot seed a
-// supervisor, or when the record is no longer the requested one at the claimed
-// generation.
+// or the state file, when it is not a host start, when the PR is not a plain number,
+// or when the record is no longer the requested one at the claimed generation. A
+// missing, unreadable or stopped state file is refused by the scan's launchOptions
+// before any start: TestRecoveryScanStoppedStateFileNeverRestarts and
+// TestRecoveryScanMissingStateFileOnlyRequested cover it.
 func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
 	cases := []struct {
 		name     string
 		env      map[string]string
 		once     bool
-		direct   bool   // startClaimed with the arm's options instead of startRecovery
-		pr       string // startRecovery's PR argument, "42" when empty
+		direct   bool   // startClaimed with the arm's options instead of the recorded state file's
+		pr       string // the PR argument of the recorded start, "42" when empty
 		reason   string // the fixed refusal reason, reasonClaimMovedOn when empty
 		genDelta int64
 		prep     func(t *testing.T, e *armEnv, gen int64)
@@ -9414,24 +9429,9 @@ func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
 		{name: "inside a sandbox", env: map[string]string{"CENCI_SANDBOX": "1"}, direct: true, reason: reasonRecoveryHostOnly},
 		{name: "inside a supervisor", env: map[string]string{"CENCI_BABYSIT_SUPERVISOR": "1"}, direct: true, reason: reasonRecoveryHostOnly},
 		{name: "with --once", once: true, direct: true, reason: reasonRecoveryHostOnly},
-		{name: "a PR that is not a plain number", pr: "1/../../x", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
+		{name: "a PR that is not a plain number", pr: "1/../../x", reason: reasonRecordUnknown, prep: func(t *testing.T, e *armEnv, _ int64) {
 			// The traversed path is a decodable state file outside dir: only the key guard refuses it.
 			if err := save(statePath(e.dir, "o/r", "1/../../x"), State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running"}); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "no state file", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
-			if err := os.Remove(statePath(e.dir, "o/r", "42")); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "unreadable state file", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
-			if err := os.WriteFile(statePath(e.dir, "o/r", "42"), []byte("{broken"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "stopped state file", reason: reasonStateRefused, prep: func(t *testing.T, e *armEnv, _ int64) {
-			if err := save(statePath(e.dir, "o/r", "42"), State{PR: "42", Repo: "o/r", Status: "stopped"}); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -9479,7 +9479,7 @@ func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
 				o.Once = tc.once
 				res, err = startClaimed(o, "o/r", gen, "")
 			} else {
-				res, err = startRecovery(e.dir, "o/r", cmp.Or(tc.pr, "42"), gen+tc.genDelta)
+				res, err = startRecorded(t, e.dir, "o/r", cmp.Or(tc.pr, "42"), gen+tc.genDelta)
 			}
 
 			if err == nil || res.Outcome != OutcomeRefused || res.Reason != cmp.Or(tc.reason, reasonClaimMovedOn) {
@@ -9595,7 +9595,7 @@ func newRecoveryFixture(t *testing.T, lockOwner *fixtureProc) *recoveryFixture {
 }
 
 func (f *recoveryFixture) start() (ArmResult, error) {
-	return startRecovery(f.e.dir, "o/r", "42", f.claimed)
+	return startRecorded(f.e.t, f.e.dir, "o/r", "42", f.claimed)
 }
 
 // argvOptions is the Options the supervisor child would parse from its argv.
@@ -9788,7 +9788,7 @@ func TestRecoveryFailedStartConsumesAttempt(t *testing.T) {
 					t.Fatalf("launch %d: record: %v", launch, err)
 				}
 
-				res, err := startRecovery(e.dir, "o/r", "42", gen)
+				res, err := startRecorded(t, e.dir, "o/r", "42", gen)
 
 				if err == nil || res.Outcome == OutcomeConfirmed {
 					t.Fatalf("launch %d: start = %+v, %v; want a failure", launch, res, err)
