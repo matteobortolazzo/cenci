@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
 
 // mustSeedFullState writes an arbitrary State (beyond mustSeedState's
@@ -493,7 +495,7 @@ func TestReset_UnusableStateFile_WarnsAndRemovesTheEntryWithoutFollowingIt(t *te
 			return func(*testing.T) {}
 		}},
 		{"FIFO", func(t *testing.T, path string) func(*testing.T) {
-			makeFifo(t, path)
+			exectest.MakeFIFO(t, path)
 			return func(*testing.T) {}
 		}},
 		{"symlink to a file inside the state directory", func(t *testing.T, path string) func(*testing.T) {

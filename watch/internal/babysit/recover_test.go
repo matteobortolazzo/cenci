@@ -24,6 +24,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
 
 // The fixed reasons and next actions the ticket names (P7, P8, P10, P12), spelled
@@ -934,8 +936,7 @@ func TestRecoveryScanRefusesAFIFOStateFileWithoutBlocking(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRecoverEnv(t)
 			r.seed("o/r", 42, tc.state)
-			unblock := makeFIFO(t, r.stateFile("o/r", 42))
-			defer unblock()
+			exectest.MakeFIFO(t, r.stateFile("o/r", 42))
 
 			rep, err := scanWithin(r.rec, 5*time.Second)
 			if err != nil {
@@ -953,8 +954,7 @@ func TestRecoveryScanRefusesAFIFOStateFileWithoutBlocking(t *testing.T) {
 // state counts toward the host total, as every other unreadable file does.
 func TestLiveSupervisorsRefusesAFIFOStateFileWithoutBlocking(t *testing.T) {
 	r := newRecoverEnv(t)
-	unblock := makeFIFO(t, filepath.Join(r.dir, "0123456789ab-7.json"))
-	defer unblock()
+	exectest.MakeFIFO(t, filepath.Join(r.dir, "0123456789ab-7.json"))
 
 	type result struct {
 		counts LiveCounts
@@ -972,21 +972,6 @@ func TestLiveSupervisorsRefusesAFIFOStateFileWithoutBlocking(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("LiveSupervisors blocked on a FIFO named like a state file")
-	}
-}
-
-// makeFIFO creates a FIFO at path and returns the function that releases a reader
-// stuck opening it (a read-write open counts as a writer), so a red run cannot leak a
-// goroutine that blocks the binary's exit.
-func makeFIFO(t *testing.T, path string) (unblock func()) {
-	t.Helper()
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatalf("mkfifo: %v", err)
-	}
-	return func() {
-		if f, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
-			_ = f.Close()
-		}
 	}
 }
 

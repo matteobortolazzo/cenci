@@ -19,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
 
 const (
@@ -154,21 +156,6 @@ func readStateFile(t *testing.T, path string) State {
 		t.Fatalf("decode %s: %v", path, err)
 	}
 	return s
-}
-
-// makeFifo creates a FIFO with no writer at path. Its cleanup opens (and
-// closes) a writer, so an entry point that wrongly blocked in open(2) on it is
-// released instead of leaking a stuck goroutine into later tests.
-func makeFifo(t *testing.T, path string) {
-	t.Helper()
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatalf("mkfifo %s: %v", path, err)
-	}
-	t.Cleanup(func() {
-		if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			_ = w.Close()
-		}
-	})
 }
 
 // completesWithin runs fn and fails the test when it has not returned within d.
@@ -551,7 +538,7 @@ func TestFifoStateFile_FailsFastWithNotARegularFile(t *testing.T) {
 			forEachEntry(t, readingEntries, func(t *testing.T, e entryPoint) {
 				loc, dir := l.setup(t)
 				path := filepath.Join(dir, "42.json")
-				makeFifo(t, path)
+				exectest.MakeFIFO(t, path)
 
 				err := completesWithin(t, fifoDeadline, func() error { return e.call(loc) })
 
@@ -582,7 +569,7 @@ func TestRun_LockNotAcquired_PeekAtAFifoStateFileReturnsNewPromptly(t *testing.T
 			stubGhOK(t)
 			failFlock(t)
 			loc, dir := l.setup(t)
-			makeFifo(t, filepath.Join(dir, "42.json"))
+			exectest.MakeFIFO(t, filepath.Join(dir, "42.json"))
 
 			type result struct {
 				out Output
@@ -608,7 +595,7 @@ func TestReset_LockNotAcquired_PeekAtAFifoStateFileReturnsNewPromptly(t *testing
 		t.Run(l.name, func(t *testing.T) {
 			failFlock(t)
 			loc, dir := l.setup(t)
-			makeFifo(t, filepath.Join(dir, "42.json"))
+			exectest.MakeFIFO(t, filepath.Join(dir, "42.json"))
 
 			type result struct {
 				out Output

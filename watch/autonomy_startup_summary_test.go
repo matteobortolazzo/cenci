@@ -58,6 +58,15 @@ func statusRepo(t *testing.T, config func(dir string) string) string {
 	return dir
 }
 
+// writeConfig writes data as the private user config the `cenci up` run reads,
+// beside the environment's tmux config.
+func (e *cenciUpEnv) writeConfig(t *testing.T, data string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(e.confPath), "config.json"), []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 const unverifiedMode = "not checked (pr-only configured; run cenci autonomy status)"
 
 func TestDispatchStatusModeLineRunsNoRemoteProbe(t *testing.T) {
@@ -83,11 +92,7 @@ func TestDispatchStatusModeLineRunsNoRemoteProbe(t *testing.T) {
 func TestCenciUpModeLinesRunNoRemoteProbe(t *testing.T) {
 	e := newCenciUpEnv(t, true, false)
 	log := writeProbeLog(t, e.fakeDir, "gh", "docker", "podman")
-	cfg := filepath.Join(filepath.Dir(e.confPath), "config.json")
-	data := `{"dispatch":{"repos":[{"repo":"a/one","dir":"` + t.TempDir() + `","mode":"pr-only","agent":"claude","session":"cenci"}]}}`
-	if err := os.WriteFile(cfg, []byte(data), 0600); err != nil {
-		t.Fatal(err)
-	}
+	e.writeConfig(t, `{"dispatch":{"repos":[{"repo":"a/one","dir":"`+t.TempDir()+`","mode":"pr-only","agent":"claude","session":"cenci"}]}}`)
 	stdout, stderr, code := e.run(t, "")
 	if code != 0 {
 		t.Fatalf("up exit %d: %s %s", code, stdout, stderr)
@@ -103,9 +108,7 @@ func TestStartupModeLinesBlameTheConfigNotAutomerge(t *testing.T) {
 
 	t.Run("up", func(t *testing.T) {
 		e := newCenciUpEnv(t, true, false)
-		if err := os.WriteFile(filepath.Join(filepath.Dir(e.confPath), "config.json"), []byte(bad), 0600); err != nil {
-			t.Fatal(err)
-		}
+		e.writeConfig(t, bad)
 		stdout, stderr, _ := e.run(t, "")
 		if !strings.Contains(stderr, "mode: not ready (config unreadable") || strings.Contains(stdout+stderr, "fleet automerge") {
 			t.Errorf("up: %s %s", stdout, stderr)

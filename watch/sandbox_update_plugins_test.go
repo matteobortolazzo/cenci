@@ -35,25 +35,7 @@ func TestSandboxUpdatePluginsCodex_RunsOneShotVolumeUpdate(t *testing.T) {
 }
 
 func TestSandboxUpdatePlugins_BadAgent_Exits2NoRuntimeCalls(t *testing.T) {
-	fakeDir := t.TempDir()
-	callLog := writeScriptedRuntimes(t, fakeDir)
-	assets := writeAssetFixture(t)
-
-	cmd := exec.Command(binaryPath, "sandbox", "update-plugins", "--agent", "bogus")
-	cmd.Env = batchEnv(t, fakeDir, assets)
-	cmd.Dir = t.TempDir()
-	output, err := cmd.CombinedOutput()
-
-	exitErr, ok := err.(*exec.ExitError)
-	if !ok {
-		t.Fatalf("expected *exec.ExitError, got %T: %v\n%s", err, err, output)
-	}
-	if exitErr.ExitCode() != 2 {
-		t.Errorf("exit code = %d, want 2\n%s", exitErr.ExitCode(), output)
-	}
-	if lines := callLogLines(t, callLog); len(lines) > 0 {
-		t.Errorf("expected no runtime calls on a bad --agent, got:\n%s", strings.Join(lines, "\n"))
-	}
+	requireUsageExit2NoRuntime(t, "sandbox", "update-plugins", "--agent", "bogus")
 }
 
 func TestSandboxUpdatePluginsAll_RefreshesEveryRunningContainer(t *testing.T) {
@@ -102,39 +84,9 @@ func TestSandboxUpdatePluginsCannotDisableHookGuard(t *testing.T) {
 }
 
 func TestSandboxUpdatePluginsAll_WithExplicitName_UsageError(t *testing.T) {
-	fakeDir := t.TempDir()
-	callLog := writeScriptedRuntimes(t, fakeDir)
-	assets := writeAssetFixture(t)
-
-	cmd := exec.Command(binaryPath, "sandbox", "update-plugins", "--all", "--name", "x")
-	cmd.Env = batchEnv(t, fakeDir, assets)
-	cmd.Dir = t.TempDir()
-	output, err := cmd.CombinedOutput()
-
-	exitErr, ok := err.(*exec.ExitError)
-	if !ok || exitErr.ExitCode() != 2 {
-		t.Fatalf("expected --all --name usage error exit 2, got %T %v\n%s", err, err, output)
-	}
-	if lines := callLogLines(t, callLog); len(lines) > 0 {
-		t.Errorf("expected no runtime calls for --all --name usage error, got:\n%s", strings.Join(lines, "\n"))
-	}
+	requireUsageExit2NoRuntime(t, "sandbox", "update-plugins", "--all", "--name", "x")
 }
 
 func TestSandboxUpdatePluginsAll_WithExplicitAgent_UsageError(t *testing.T) {
-	fakeDir := t.TempDir()
-	callLog := writeScriptedRuntimes(t, fakeDir)
-	assets := writeAssetFixture(t)
-
-	cmd := exec.Command(binaryPath, "sandbox", "update-plugins", "--all", "--agent", "codex")
-	cmd.Env = batchEnv(t, fakeDir, assets)
-	cmd.Dir = t.TempDir()
-	output, err := cmd.CombinedOutput()
-
-	exitErr, ok := err.(*exec.ExitError)
-	if !ok || exitErr.ExitCode() != 2 {
-		t.Fatalf("expected --all --agent usage error exit 2, got %T %v\n%s", err, err, output)
-	}
-	if lines := callLogLines(t, callLog); len(lines) > 0 {
-		t.Errorf("expected no runtime calls for --all --agent usage error, got:\n%s", strings.Join(lines, "\n"))
-	}
+	requireUsageExit2NoRuntime(t, "sandbox", "update-plugins", "--all", "--agent", "codex")
 }
