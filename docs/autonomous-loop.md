@@ -142,7 +142,11 @@ evidence, dependencies and Q&A; a split child's target is its parent. Reconcile 
 before creating children to avoid duplicate work, retaining normal ownership, confirmation and
 split-depth checks. If invocation is genuinely unavailable, immediately return one self-contained,
 copyable client-native prompt containing that target and sanitized packet. This choice authorizes
-refinement only and does not start implementation automatically.
+refinement only and does not start implementation automatically. In an
+interactive [orchestrated run](../flow/README.md#temporary-workflow-coordinator),
+the coordinator can make that choice for the verified target under
+[Delegated sizing choices](../flow/docs/ticket-sizing.md#delegated-sizing-choices).
+Unattended dispatch, including pane questions, keeps its existing rules.
 
 A sizing/split stop removes `Working` from the original ticket or child before either stopping
 or handing off to **Refine now**; assignees and unrelated labels remain unchanged. Unattended

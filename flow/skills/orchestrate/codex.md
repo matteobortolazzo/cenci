@@ -14,8 +14,12 @@ on any refusal stop, report the helper's text verbatim and any `LEFTOVER:` path.
 Proceed only on `CANARY_STATUS=active`. Each mutating Codex workflow in a
 different session or turn runs its own preflight.
 
-Follow `references/coordinate.md` beside this file. Keep user input in the
-root conversation through the client's available user-input mechanism.
+Follow `references/coordinate.md` beside this file. Resolve **Delegated decisions**
+first and **Keep the run moving** through every handoff. Answer routine worker
+prompts yourself, including eligible L and split choices. Execute an authorized
+merge as soon as its gates pass. Surface human-only actions immediately in
+the root conversation through the client's available user-input mechanism.
+
 For **Open a worker**, use the installed `scripts/open.sh` and approved access
 choice. Follow the shared instructions and use tmux for any stage that can
 arm `babysit`. Make sure the user can reach the session for approval.
@@ -27,11 +31,15 @@ bash "${PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" codex standard
 
 Give the worker the **L stories** rule with every refinement and planning
 request. Keep Plan mode read-only during sizing recovery too.
-At the verified Codex prompt enter `/plan $cenci:refine 42 Apply orchestrate L stories.`,
-`/plan $cenci:implement 42 Apply orchestrate L stories.` or
+For delegated sizing, substitute the verified repository and source issue in
+the examples and append any user constraints. Omit the second sentence when
+sizing decisions are reserved. At the verified Codex prompt enter
+`/plan $cenci:refine 42 Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.`,
+`/plan $cenci:implement 42 Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.` or
 `/plan $cenci:address-review 73` for the selected stage. For draft-only
-publication use the command in **Hand off a draft** instead. Follow the
-`codex-runtime` **Approved-plan handoff**. Return the plan to the human for
+publication use the command in **Hand off a draft** instead.
+
+Follow the `codex-runtime` **Approved-plan handoff**. Return the plan to the human for
 review and the same-session Default-mode `persist` turn. Only a human issues
 the fresh `apply` for that verified checkpoint. Give the exact next invocation
 and session at each handoff. Never synthesize a user turn, edit authorization

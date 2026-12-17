@@ -64,8 +64,9 @@ class DelegatedSizing(unittest.TestCase):
         policy = " ".join(self.section(self.guide).split())
         for rule in ("on the user's behalf", "one repeatable change", "Sizing Evidence",
                      "unresolved evidence stops", "cannot ship as stacked M PRs",
-                     "Choose the offered `Proceed` yourself only when the workflow permits a delegated answer",
-                     "Never accept an M-to-L correction for the user", "full founder review", "no automerge"):
+                     "Choose the offered `Proceed` yourself", "without waiting",
+                     "verified human acceptance", "Never select the human-only acceptance option",
+                     "full founder review", "no automerge"):
             with self.subTest(rule=rule):
                 self.assertIn(rule, policy)
 
@@ -73,12 +74,57 @@ class DelegatedSizing(unittest.TestCase):
         policy = " ".join(self.section(self.guide).split())
         for rule in ("revise the current partition before creation", "verify the parent-child link",
                      "Never choose `Split this child anyway`", "`Decline` makes no changes",
-                     "Once authorized, run `refine` on the verified target",
+                     "choose `Refine now`", "`Refine parent now`", "run `refine` on the verified target",
                      "Reconcile existing siblings, dependencies and coverage",
-                     "require the user's own choice", "unattended sizing stop",
+                     "unattended sizing stop", "Verify the saved partition",
                      "Never answer an `Input Needed` issue for them"):
             with self.subTest(rule=rule):
                 self.assertIn(rule, policy)
+        self.assertNotIn("require the user's own choice", policy)
+        self.assertNotIn("Recommend the offered", policy)
+
+    def test_operator_and_both_workers_agree_on_who_can_answer(self):
+        sizing = " ".join(self.section(self.guide).split())
+        self.assertIn("**Delegated sizing choices**", sizing)
+        binding = "`Coordinator answers sizing for <owner>/<repo>#<source>.`"
+        self.assertIn(binding, sizing)
+        rules = (skill.parents[1] / "docs/ticket-sizing.md").read_text()
+        [choices] = re.findall(r"^### Delegated sizing choices\n(.*?)(?=^#{2,3} )", rules, re.M | re.S)
+        for rule in (binding, "live", "interactive", "same session", "verified parent",
+                     "Refine now", "Refine parent now", "never from", "resplitAuthorized",
+                     "M-to-L", "configured confirmation", "unattended"):
+            self.assertIn(rule, " ".join(choices.split()))
+        for path, start, end in (
+                ("implement/phases/phase-1-plan.md", "#### Same-session sizing recovery", "#### Feedback to the parent"),
+                ("implement/codex.md", "**Same-session sizing recovery.**", "**Release the stopped implementation issue.**"),
+                ("refine/SKILL.md", "**Sizing recovery entry.**", "**Receiving a child-specific recovery.**"),
+                ("refine/codex.md", "**Sizing recovery entry.**", "**Receiving a child-specific recovery.**")):
+            with self.subTest(path=path):
+                text = (skill.parent / path).read_text()
+                section = " ".join(text[text.index(start):text.index(end, text.index(start))].split())
+                self.assertIn("**Delegated sizing choices**", section)
+                self.assertIn("coordinator", section)
+
+    def test_delivery_continues_only_for_the_verified_split(self):
+        steps = " ".join(self.section(self.guide, "Advance and verify").split())
+        refine, _ = steps.split("2. **Plan and implement.**")
+        for rule in ("refinement only", "coverage map", "dependency order",
+                     "one PR per child", "unrelated siblings", "recheck ownership"):
+            self.assertIn(rule, refine)
+
+    def test_in_session_choice_precedes_any_repeat_question(self):
+        claude = (skill.parent / "refine/SKILL.md").read_text()
+        preflight = self.section(claude, "Pre-flight Checks")
+        self.assertLess(preflight.index("**Delegated sizing choices**"),
+                        preflight.index('Has "Refined" label/tag'))
+        for path in ("refine/SKILL.md", "refine/codex.md"):
+            with self.subTest(path=path):
+                text = " ".join((skill.parent / path).read_text().split())
+                entry = text[text.index("**Sizing recovery entry.**"):text.index("**Orchestrated refinement.**")]
+                self.assertIn("fresh parent", entry)
+                self.assertIn("Refine parent now", entry)
+                self.assertIn("only the redundant re-refine confirmation", entry)
+                self.assertIn("configured final confirmation", entry)
 
     def test_example_or_unrelated_section_cannot_supply_a_missing_rule(self):
         example = "```md\n## L stories\nKeep one PR\n```"
