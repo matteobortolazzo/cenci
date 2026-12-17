@@ -1099,6 +1099,9 @@ mkdir -p "${checkout}"
 cp "${ROOT}/cenci" "${checkout}/cenci"
 chmod +x "${checkout}/cenci"
 cp "${ROOT}/install.sh" "${checkout}/install.sh"
+# install.sh loads install/lib from the sibling checkout (#1947).
+mkdir -p "${checkout}/install/lib"
+cp "${ROOT}/install/lib/"*.sh "${checkout}/install/lib/"
 ln -s "${real_claude_dir}" "${home}/.claude"
 prepare_bootstrap_cenci "${home}" claude
 

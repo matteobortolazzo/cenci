@@ -962,7 +962,7 @@ func pluginRefreshCommand(agent string) string {
 // The host-side twin of this check is require_idle_codex in install.sh. Its
 // process-name list must stay equal to the one below. The drift case "the Codex
 // idle check names the same processes in install.sh and in the launcher's
-// refresh guard", in sandbox/tests/installer-clients.test.sh, compares the two.
+// refresh guard", in sandbox/tests/installer-clients-codex.test.sh, compares the two.
 const codexRefreshGuard = `if [[ -n "${CENCI_SANDBOX_PLUGINS-default}" ]]; then ` +
 	`cenci_require_idle() { local rows seen pid state comm; ` +
 	`rows="$(LC_ALL=C exec ps -u "$EUID" -o pid= -o state= -o comm=)" || exit 75; ` +

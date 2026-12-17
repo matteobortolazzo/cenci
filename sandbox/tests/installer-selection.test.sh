@@ -106,6 +106,10 @@ prepare_checkout() {
         chmod +x "${checkout}/cenci"
     fi
     cp "${ROOT}/install.sh" "${checkout}/install.sh"
+    # install.sh sources its library modules from a trusted sibling install/lib
+    # (#1947); without it a checkout copy would fetch them from a release.
+    mkdir -p "${checkout}/install/lib"
+    cp "${ROOT}/install/lib/"*.sh "${checkout}/install/lib/"
     # The default-yes tmux-defaults step resolves its shipped asset through
     # find_plugin_path, so the fake checkout must carry it.
     mkdir -p "${checkout}/watch/plugin/tmux"
@@ -516,7 +520,10 @@ EOF
     printf '%b' "${keys}" | timeout 15 script -qec "${CASE_DIR}/start" /dev/null >"${CASE_OUTPUT}" 2>&1
     CASE_EXIT=$?
     set -e
-    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" 1
+    # Two verifications: the pinned installer, then the pinned child's own
+    # install-lib-output.sh (#1947). The unpinned piped parent loads no module:
+    # it only resolves the newest release and re-execs it, so it verifies none.
+    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" 2
     assert_not_contains "${CASE_OUTPUT}" "sentinel-secret-1004"
     assert_not_contains "${CASE_CALLS}" "sentinel-secret-1004"
 }

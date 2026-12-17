@@ -64,8 +64,10 @@ curl -fsSL https://raw.githubusercontent.com/matteobortolazzo/cenci/main/install
 ```
 
 The bootstrap downloads the latest release's installer and signature bundle,
-verifies them with cosign, then runs the verified installer. Verification failure
-stops installation. The initial bootstrap itself is fetched over HTTPS from main.
+verifies them with cosign, then runs the verified installer. That installer then
+downloads its library module from the same release and verifies it the same way
+before sourcing it. Verification failure stops installation. The initial bootstrap
+itself is fetched over HTTPS from main.
 
 ### Review your setup
 
@@ -90,7 +92,13 @@ installs all detected desktop widgets. No unattended run creates the system-wide
 
 ### Optional: verify before executing any downloaded script
 
-If you prefer to verify the installer before running even the bootstrap, use:
+If you prefer to verify the installer before running even the bootstrap, run the
+sequence below from a **new, empty directory**. The installer trusts a sibling
+`install/lib` only when it is owned by you, is not world-writable and is not a symlink
+(group-writable is accepted), and an empty directory guarantees there is none to
+trust; a lone downloaded `install.sh`
+first resolves the latest release, verifies that release's installer with cosign and
+re-runs it, and that installer then downloads and verifies its own library module.
 
 ```bash
 curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
@@ -193,9 +201,10 @@ chain, use the `tmux-defaults` mode:
 cenci-installer tmux-defaults
 ```
 
-Run from a file or as the installed `cenci-installer`, it makes no network call; a
-piped run (`curl ... | bash -s tmux-defaults`) still goes through the release-pin
-verification first. It needs neither Claude Code nor Codex, and it follows the
+Run from a checkout or as the installed `cenci-installer`, it makes no network call,
+because both sit beside a trusted `install/lib`. A lone downloaded `install.sh` and a
+piped run (`curl ... | bash -s tmux-defaults`) first verify and re-run the latest
+release's installer, which verifies its own library module. It needs neither Claude Code nor Codex, and it follows the
 same rules as above: only a missing copy, or an unmodified managed one, is written.
 `--only` and `--no-tmux-defaults` are usage errors with it; other flags have no effect. `cenci up` and
 `cenci autonomy setup` (for an active mode) point at this command when the file is

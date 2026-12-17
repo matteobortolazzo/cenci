@@ -71,6 +71,12 @@ cosign verify-blob --bundle install.sh.bundle \
 bash install.sh
 ```
 
+Run this sequence from a new, empty directory: the installer loads its library module
+from a sibling `install/lib` only when you own it, it is not world-writable and it is
+not a symlink (group-writable is accepted) and the script is the file named
+`install.sh` beside it; a lone downloaded file otherwise verifies and re-execs the
+latest release's installer, which verifies its own module.
+
 Requires [cosign](https://docs.sigstore.dev/system_config/installation/) — the installer
 verifies its own bytes against the release before running, and fails closed with no
 fallback to an unverified ref. The legacy one-liner still works and re-execs itself
