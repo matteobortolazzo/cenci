@@ -48,6 +48,14 @@ else
   block_contains "$ASSETS_BLOCK" $'\n            install.sh.bundle\n' "release assets array missing install.sh.bundle"
 fi
 
+# ── a module-only change must cut a release: the version-bump workflow's push
+# trigger lists install/** next to install.sh. It is a native `on.push.paths`
+# trigger, not a dorny/paths-filter step, so paths-filter-cases.yml cannot model
+# it; pin the exact line here. ──
+VERSION_BUMP="${ROOT}/.github/workflows/watch-version-bump.yml"
+contains "$VERSION_BUMP" "paths: ['watch/**', 'install.sh', 'install/**']" \
+  "watch-version-bump.yml's push paths must list watch/**, install.sh and install/** so a module-only change cuts a release"
+
 # ── every `run: bash .github/scripts/...` step must be preceded by an
 # actions/checkout, or the script isn't on disk yet and the step dies with
 # exit 127 (#690). #677 extracted the "Resolve version and tag" step's
