@@ -74,11 +74,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
         run: |
-          # install/lib/*.sh are linted as their own files; -x follows any
-          # `source=` directive once install.sh loads them (the loader lands in
-          # #1947 part 2). It is a separate call because -x on the suites below
-          # would make their existing `source=` directives start following
-          # their libs too.
+          # -x follows install.sh's `source` of install/lib/output.sh. It is a
+          # separate call because -x on the suites below would make their
+          # existing `source=` directives start following their libs too.
           shellcheck -x install.sh install/lib/*.sh
           shellcheck \
             sandbox/entrypoint.sh \
@@ -143,6 +141,14 @@ jobs:
             echo "FAILED suites:${failed}" >&2
             exit 1
           fi
+      - name: Run the installer ownership cases as root
+        # The runner is unprivileged, so the loop above runs installer-lib.test.sh
+        # without its root-only cases (a directory cannot be handed to another
+        # owner without root): they skip there. This step runs exactly those
+        # cases under passwordless sudo (GitHub-hosted runners have it); the
+        # suite fails, never skips, when this mode is not root. The loop is
+        # unchanged and excludes nothing new — this is a second, narrower run.
+        run: sudo -n env "PATH=${PATH}" INSTALLER_LIB_ROOT_CASES_ONLY=1 bash sandbox/tests/installer-lib.test.sh
 
   fragment-drift:
     name: sandbox-fragment-drift

@@ -8,7 +8,7 @@
 # suite keeps the exact fake it used before (sandbox/docs/test-harness.md: a mock
 # enforces the real command's contract unless a suite deliberately opts out).
 #
-#   link_tools <bin> <tools...>             symlink real tools into <bin>
+#   link_tools <bin> <tools...>             symlink real tools into <bin> (+ find)
 #   mock_ps_idle <bin>                      idle `ps` (TEST_CODEX_PS scripts it)
 #   mock_docker <bin> [full|no-info|ok]     docker fake
 #   mock_curl <bin> <generic|fail-closed|empty>
@@ -17,7 +17,11 @@
 # link_tools <bin> <tools...> — creates <bin> and symlinks each named tool from
 # the real PATH into it. Each suite passes the list it needs: the lists really
 # differ, and a suite that wants a tool missing (tmux-defaults' sha256sum) just
-# leaves it out.
+# leaves it out. `find` is the one exception: install.sh's install/lib trust
+# check (load_install_libs) reads permission bits with `find` and fails closed
+# without it, so every installer PATH links `find` implicitly and no per-suite
+# tool list needs it. A suite that models a host without `find` removes
+# <bin>/find after linking.
 link_tools() {
     local bin="$1" tool
     shift
@@ -25,6 +29,9 @@ link_tools() {
     for tool in "$@"; do
         ln -s "$(command -v "${tool}")" "${bin}/${tool}"
     done
+    if [ ! -e "${bin}/find" ] && [ ! -L "${bin}/find" ]; then
+        ln -s "$(command -v find)" "${bin}/find"
+    fi
 }
 
 # mock_ps_idle <bin> — installs a `ps` fake at <bin>/ps.
@@ -175,6 +182,24 @@ EOF
 #     placeholder bundle body (the cosign mock never parses real Sigstore
 #     bundle bytes — it only checks non-emptiness plus the invocation
 #     shape, see mock_cosign).
+#   CENCI_FAKE_INSTALL_SRC (optional) names the file the */install.sh route
+#     serves and the cosign mock treats as the signed reference, instead of
+#     $ROOT/install.sh — how a suite models a release whose install.sh predates
+#     the install/lib modules (a monolithic installer).
+#   */install-lib-<name>.sh — a release's signed library module (#1947); copies
+#     $ROOT/install/lib/<name>.sh. CENCI_FAKE_MISSING_LIB (optional) fails the
+#     download (curl exit 22, the 404 shape); CENCI_FAKE_EMPTY_LIB leaves a
+#     0-byte file; CENCI_FAKE_CORRUPT_LIB appends a tamper marker so the cosign
+#     mock rejects it. CENCI_FAKE_NO_LIB_ASSETS (optional) fails every module
+#     asset and bundle at once — a latest release published before modules.
+#   */install-lib-<name>.sh.bundle — that module's bundle, whose body names the
+#     module (`fake-sigstore-bundle-body install/lib/<name>.sh`) so the cosign
+#     mock compares the right reference file. CENCI_FAKE_MISSING_LIB_BUNDLE and
+#     CENCI_FAKE_EMPTY_LIB_BUNDLE are the bundle analogues of the install.sh
+#     bundle toggles.
+#   */install/lib/<name>.sh — the raw (unsigned) module an explicit non-release
+#     ref such as main fetches from raw.githubusercontent.com; honours
+#     CENCI_FAKE_MISSING_LIB, CENCI_FAKE_EMPTY_LIB and CENCI_FAKE_CORRUPT_LIB.
 #   anything else — depends on the mode:
 #     generic — legacy generic stub retained for the cenci-installer
 #       wrapper's self-update fetch path (writes a forwarding installer
@@ -223,10 +248,58 @@ case "${url}" in
     if [ -n "${CENCI_FAKE_EMPTY_INSTALL:-}" ]; then
         : >"${out}"
     elif [ -n "${CENCI_FAKE_CORRUPT_INSTALL:-}" ]; then
-        cp "${ROOT}/install.sh" "${out}"
+        cp "${CENCI_FAKE_INSTALL_SRC:-${ROOT}/install.sh}" "${out}"
         printf '\n# tampered-in-transit\n' >>"${out}"
     else
-        cp "${ROOT}/install.sh" "${out}"
+        cp "${CENCI_FAKE_INSTALL_SRC:-${ROOT}/install.sh}" "${out}"
+    fi
+    exit 0
+    ;;
+*/install-lib-*.sh.bundle)
+    [ -n "${out}" ] || exit 1
+    if [ -n "${CENCI_FAKE_NO_LIB_ASSETS:-}" ] || [ -n "${CENCI_FAKE_MISSING_LIB_BUNDLE:-}" ]; then
+        exit 22
+    fi
+    name=${url##*/install-lib-}
+    name=${name%.sh.bundle}
+    if [ -n "${CENCI_FAKE_EMPTY_LIB_BUNDLE:-}" ]; then
+        : >"${out}"
+    else
+        printf 'fake-sigstore-bundle-body install/lib/%s.sh\n' "${name}" >"${out}"
+    fi
+    exit 0
+    ;;
+*/install-lib-*.sh)
+    [ -n "${out}" ] || exit 1
+    if [ -n "${CENCI_FAKE_NO_LIB_ASSETS:-}" ] || [ -n "${CENCI_FAKE_MISSING_LIB:-}" ]; then
+        exit 22
+    fi
+    name=${url##*/install-lib-}
+    name=${name%.sh}
+    if [ -n "${CENCI_FAKE_EMPTY_LIB:-}" ]; then
+        : >"${out}"
+    else
+        cp "${ROOT}/install/lib/${name}.sh" "${out}"
+        if [ -n "${CENCI_FAKE_CORRUPT_LIB:-}" ]; then
+            printf '\n# tampered-in-transit\n' >>"${out}"
+        fi
+    fi
+    exit 0
+    ;;
+*/install/lib/*.sh)
+    [ -n "${out}" ] || exit 1
+    if [ -n "${CENCI_FAKE_MISSING_LIB:-}" ]; then
+        exit 22
+    fi
+    name=${url##*/}
+    name=${name%.sh}
+    if [ -n "${CENCI_FAKE_EMPTY_LIB:-}" ]; then
+        : >"${out}"
+    else
+        cp "${ROOT}/install/lib/${name}.sh" "${out}"
+        if [ -n "${CENCI_FAKE_CORRUPT_LIB:-}" ]; then
+            printf '\n# tampered-in-transit\n' >>"${out}"
+        fi
     fi
     exit 0
     ;;
@@ -284,11 +357,16 @@ EOF
 #     exits 0 if invoked with the verify-blob subcommand, a non-empty --bundle
 #     file, a --certificate-oidc-issuer of https://token.actions.githubusercontent.com,
 #     a target file that exists, AND that target file's bytes exactly match the
-#     known-good reference $ROOT/install.sh. That last check is what makes
+#     known-good reference. That last check is what makes
 #     CENCI_FAKE_CORRUPT_INSTALL (a genuinely tampered download) fail
 #     verification on its own, the same way a real signature mismatch would,
 #     without any separate opt-in from the caller — a real decoy, not a rubber
-#     stamp.
+#     stamp. The reference is chosen from the bundle body, so a swapped blob
+#     cannot pass: the module bundle body `fake-sigstore-bundle-body
+#     install/lib/<name>.sh` selects $ROOT/install/lib/<name>.sh, and any other
+#     body selects install.sh ($CENCI_FAKE_INSTALL_SRC when set, else
+#     $ROOT/install.sh). Verifying a module against its install.sh bundle (or
+#     the reverse) is therefore a signature mismatch.
 #
 #     --certificate-identity-regexp gets a *behavioral* contract (#736) instead
 #     of the old literal-string match against one fixed pattern: rather than
@@ -374,8 +452,13 @@ if [ -z "${target}" ] || [ ! -f "${target}" ]; then
     echo "cosign mock: target file missing" >&2
     exit 1
 fi
-if [ -z "${ROOT:-}" ] || ! cmp -s "${target}" "${ROOT}/install.sh"; then
-    echo "cosign mock: signature mismatch" >&2
+body=$(cat "${bundle}")
+case "${body}" in
+  "fake-sigstore-bundle-body install/lib/"*) reference="${ROOT:-}/${body#fake-sigstore-bundle-body }" ;;
+  *) reference="${CENCI_FAKE_INSTALL_SRC:-${ROOT:-}/install.sh}" ;;
+esac
+if [ -z "${ROOT:-}" ] || ! cmp -s "${target}" "${reference}"; then
+    echo "cosign mock: signature mismatch against ${reference}" >&2
     exit 1
 fi
 exit 0

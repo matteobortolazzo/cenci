@@ -173,6 +173,10 @@ prepare_checkout() {
     mkdir -p "${checkout}"
     cp "${ROOT}/cenci" "${ROOT}/install.sh" "${checkout}/"
     chmod +x "${checkout}/cenci" "${checkout}/install.sh"
+    # install.sh sources its library modules from a trusted sibling install/lib
+    # (#1947); without it a checkout copy would fetch them from a release.
+    mkdir -p "${checkout}/install/lib"
+    cp "${ROOT}/install/lib/"*.sh "${checkout}/install/lib/"
     # The default-yes tmux-defaults step (#645) resolves its shipped asset
     # through find_plugin_path, so the fake checkout must carry it.
     mkdir -p "${checkout}/watch/plugin/tmux"
@@ -764,7 +768,9 @@ run_restart_function() {
     local name="$1" bin="$2" script="${WORK}/$1-extract.sh"
     {
         printf 'GREEN= YELLOW= RED= RESET=\n'
-        sed -n -e '/^say()/p' -e '/^ok()/p' -e '/^warn()/p' -e '/^fail()/p' -e '/^have()/p' "${ROOT}/install.sh"
+        # The line printers live in the library module (#1947); have() stays in install.sh.
+        sed -n -e '/^say()/p' -e '/^ok()/p' -e '/^warn()/p' -e '/^fail()/p' "${ROOT}/install/lib/output.sh"
+        sed -n -e '/^have()/p' "${ROOT}/install.sh"
         sed -n '/^restart_cenci_daemon() {$/,/^}$/p' "${ROOT}/install.sh"
         sed -n '/^restart_cenci_daemon_fallback() {$/,/^}$/p' "${ROOT}/install.sh"
         # shellcheck disable=SC2016 # "$1" must stay literal: it expands in the generated script
@@ -944,7 +950,7 @@ run_prereq_function() {
     {
         printf 'GREEN= YELLOW= RED= RESET= PROGRESS= BUILD_IMAGE=yes\n'
         sed -n '/^clear_progress() {$/,/^}$/p' "${ROOT}/install.sh"
-        sed -n -e '/^say()/p' -e '/^warn()/p' "${ROOT}/install.sh"
+        sed -n -e '/^say()/p' -e '/^warn()/p' "${ROOT}/install/lib/output.sh"
         sed -n -e '/^sandbox_step_prereqs() {$/,/^}$/p' \
             -e '/^step_sandbox_refresh_plugins() {$/,/^}$/p' \
             -e '/^step_sandbox_update_agents() {$/,/^}$/p' "${ROOT}/install.sh"

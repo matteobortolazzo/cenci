@@ -125,6 +125,10 @@ prepare_checkout() {
     # checkout, so provision it like the real marketplace clone does.
     cp "${ROOT}/cenci" "${ROOT}/install.sh" "${checkout}/"
     chmod +x "${checkout}/cenci" "${checkout}/install.sh"
+    # install.sh sources its library modules from a trusted sibling install/lib
+    # (#1947); without it a checkout copy would fetch them from a release.
+    mkdir -p "${checkout}/install/lib"
+    cp "${ROOT}/install/lib/"*.sh "${checkout}/install/lib/"
     # The default-yes tmux-defaults step (#645) resolves its shipped asset
     # through find_plugin_path, so the fake checkout must carry it.
     mkdir -p "${checkout}/watch/plugin/tmux"
@@ -330,13 +334,18 @@ prepare_cache "${review}/home"
 for s in dms systemctl noctalia-shell qs sudo; do make_logging_stub "${review}/bin" "${s}"; done
 # Keep the GUI link option available even on hosts with a system cenci binary.
 # Only redirect its path, and keep sudo itself a recording stub.
-sed 's|/usr/local/bin/cenci|./system-bin/cenci|g' "${ROOT}/install.sh" >"${review}/installer.sh"
+sed 's|/usr/local/bin/cenci|./system-bin/cenci|g' "${ROOT}/install.sh" >"${review}/install.sh"
+# The edited copy loads its library modules from a trusted sibling install/lib
+# (#1947) rather than fetching them. It must keep the name install.sh: only the
+# file of that name beside install/lib is a sibling.
+mkdir -p "${review}/install/lib"
+cp "${ROOT}/install/lib/"*.sh "${review}/install/lib/"
 mkdir -p "${review}/system-bin"
 cat >"${review}/start" <<EOF
 #!/bin/sh
 cd "${review}" || exit 1
 exec env -i HOME="${review}/home" PATH="${review}/bin" WIDGET_CALLS="${review}/calls" TERM=xterm \
-    bash "${review}/installer.sh" "\$@" --only cenci-watch --no-build --no-tmux-defaults --no-lazyboards --no-login-service --no-host-ccline --no-host-permissions
+    bash "${review}/install.sh" "\$@" --only cenci-watch --no-build --no-tmux-defaults --no-lazyboards --no-login-service --no-host-ccline --no-host-permissions
 EOF
 chmod +x "${review}/start"
 printf ' \n' | timeout 15 script -qec "${review}/start" /dev/null >"${review}/out" 2>&1 ||

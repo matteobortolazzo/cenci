@@ -241,14 +241,127 @@ release.
 Pieces of the installer may live in `install/lib/<name>.sh` modules (the first is
 `install/lib/output.sh`, holding `say`, `ok`, `detail_ok`, `warn` and `fail`). Each
 module is signed per file by `watch-release.yml` and published as
-`install-lib-<name>.sh` plus `install-lib-<name>.sh.bundle`, with the same signing
-identity as `install.sh`, and is verified from the same release as `install.sh`.
+`install-lib-<name>.sh` plus `install-lib-<name>.sh.bundle`, and the installer loads
+it from the **same ref** it runs from, so a module can never come from a different
+ref than the installer that needs it. The output state, the colours, `terminal_size`,
+`clear_progress`, `step`, `die` and `usage_die` stay in `install.sh`: they run before
+the release pin and before any module can load, and sourcing a module must never
+reset them.
 
-**What ships in this release (#1976).** `install.sh` does **not** load modules yet. This
-release only adds the pipeline side: it signs, uploads, verifies and promotes every
-`install/lib/*.sh` module, and nothing consumes the assets. The loader lands in the
-second part of #1947, after a release carrying the module asset has been published, so
-an installer that needs a module can never be released ahead of the module it needs.
+**Trust model.** A library gets the same trust as the script that loads it, never
+more. `load_install_libs` runs once, after argument parsing and after the immutable
+release pin. A script and its module always share one verified ref, so a run with no
+trusted sibling that is not already the pinned child of its ref loads nothing itself:
+a piped run (`curl ... | bash`) or a lone downloaded `install.sh` takes the newest
+release (no ref) or the explicit release ref (`CENCI_REF` or `--ref` is exactly
+`watch/vX.Y.Z`), verifies that release's own `install.sh` and re-execs it, and that
+child loads its module at that tag. A release that predates modules (the latest, or an
+older explicit tag) simply runs as its own standalone installer, so it needs no module
+at all. A script loads modules only in three cases, and in each one the module comes
+from the ref that governs the rest of that run: a pinned child (`CENCI_REF` is its
+exact `watch/vX.Y.Z` tag and `CENCI_PINNED_CHILD` names the same tag), a trusted
+sibling checkout (module and script sit in one tree), and an explicit non-release ref
+such as `main`. Version skew between a script and its module exists only across an
+`update` re-exec between two releases, and module changes stay additive for one
+release for that reason.
+
+| Situation | What the installer does |
+|---|---|
+| Trusted sibling `install/lib` beside the script, when the script is the regular file named `install.sh` in that directory (a checkout, the installed `cenci-installer`, which execs `<checkout>/install.sh`) | Sources it offline, no network call |
+| A script that is not that file: the pin re-exec's `mktemp` staging file, a differently named copy, or any symlink (whatever its name, in any directory) | Not a sibling, whatever sits beside it, so no note. It takes the same path as a run with no sibling: with `CENCI_REF` unset it re-execs the latest release's verified installer, with an explicit release ref it re-execs that release's, and with a non-release ref it takes the raw module fetch below |
+| Untrusted, unreadable or empty sibling (foreign owner, world-writable, a symlink, a module that is not a regular file such as a directory or FIFO, a module file or `install/` that is world-writable or a symlink, no usable `find`, an `install/lib` you cannot both read and search, or no entries at all) | One-line stderr note (naming which, so an unreadable directory is never reported as empty; it ends "re-executing the latest release installer instead" with `CENCI_REF` unset, "re-executing the watch/vX.Y.Z release installer instead" with an explicit release ref, or "fetching install/lib/<name>.sh instead" with a non-release ref or in a pinned child), then the same path as with no sibling |
+| Trusted, non-empty sibling whose module is absent, or is a trusted regular file that is empty or unreadable | Exit 1 before any change |
+| Trusted sibling with an explicit release ref | Unchanged: the module beside the script is sourced offline, because module and script are one tree |
+| No trusted sibling, `CENCI_REF` unset (piped, or a lone downloaded file) | Loads nothing itself; resolves the latest release tag, verifies and re-execs that release's installer (any latest tag that is not exactly `watch/vX.Y.Z` exits 1 before any download), whose pinned child loads its own module |
+| No trusted sibling, `CENCI_REF` (or `--ref`) is exactly `watch/vX.Y.Z`, and this run is not the pinned child of that ref | Loads nothing itself; downloads that release's `install.sh` and bundle, verifies them and re-execs it with `CENCI_REF` and `CENCI_PINNED_CHILD` set to the tag, so the script and its module are always the one verified ref. A release that predates modules has no module asset and runs its own standalone installer, so it succeeds |
+| Pinned release child (`CENCI_REF` is exactly `watch/vX.Y.Z` and `CENCI_PINNED_CHILD` names the same tag) | Downloads `install-lib-<name>.sh` and its bundle, verifies them with `verify_installer_asset` (the same pinned identity, no second regexp), then sources it; any failure exits 1 before any change |
+| Explicit non-release ref (for example `--ref main`) | Unverified raw fetch of `install/lib/<name>.sh` after `validate_ref_format`, the same explicit opt-in to unverified code that `--ref main` already is; a one-line stderr note says the module is fetched unverified from that ref |
+
+After loading, the installer checks that every helper the module owns is defined and
+exits 1 if one is not.
+
+**Re-exec loop guards.** A new installer re-execs at most once per run, enforced three
+ways. One exception, bounded: an already-released (pre-marker) installer acting as the
+`update` parent sets `CENCI_REF` for its pinned child but not `CENCI_PINNED_CHILD`, so
+the new child re-verifies and re-execs the same release once more (two verified
+downloads of that release's `install.sh`); that re-exec sets the marker, so the
+grandchild loads its module and the run proceeds. The
+child gets `CENCI_REF=<tag>`, so it skips every re-exec site, and the module loader
+treats a child whose marker equals its ref as the pinned child that fetches the module
+rather than re-execing again. An empty `--ref` or
+`--ref=` is a usage error (exit 2, before any network call), because it would reset
+`CENCI_REF` to empty in the child, which re-parses the same arguments. And the re-exec
+also sets `CENCI_PINNED_CHILD=<tag>`: a run that is about to re-exec while that marker
+is exactly a `watch/vX.Y.Z` tag exits 1 with "refusing to re-exec the pinned installer
+twice", which includes a marker that names a different release than the run's ref (a
+`--ref other` handed to a child cannot start a second re-exec). Any other marker value (a stale `1` in your shell, say) is ignored, so it
+never locks a normal run out; if you really exported a release tag there, `unset
+CENCI_PINNED_CHILD` or pass an explicit `--ref`. The installer unsets the marker once it
+is past every re-exec site, so it does not reach the commands the install runs.
+
+**Sibling rule and its reason.** Sibling mode applies only to the regular file named
+`install.sh` in its own resolved directory (the same file as `<dir>/install.sh`, by
+inode, and not itself a symlink), never to a script staged by the pin re-exec: that is a bare `mktemp` file
+directly in `$TMPDIR`, and a `$TMPDIR` the user owns that is not world-writable (the
+macOS default, `pam_tmpdir`) would otherwise pass the trust check below and let an
+unrelated or planted `$TMPDIR/install/lib` either stop every piped install and
+`cenci update` or be sourced unverified. A script that is not that file is not a
+sibling and gets no note, since nothing beside it was ignored. That includes every
+symlink: the directory that counts is the one the script is found in, which you must
+own, and a symlink named `install.sh` in another directory would otherwise pass the
+same-file check against itself and trust that directory's `install/lib` instead of the
+target's, so a symlinked `install.sh` is never a sibling and takes the safe path (the
+verified re-exec of the latest release with `CENCI_REF` unset, of the named release
+with an explicit release ref, the raw fetch for a non-release ref). The installed `cenci-installer` is unaffected: it resolves its own links
+and execs the regular `<checkout>/install.sh`. For an `install.sh`, a sibling
+`install/lib` is sourced only when the
+script's resolved directory, `install/`, `install/lib/` and the module are each owned
+by the current user, not world-writable and not symlinks, and the module is a regular
+file; a module that is a directory, FIFO or other non-regular file fails the same trust
+check. The reason: a sibling is code run with the installer's privileges, so it must be
+no easier to plant than the script itself. A script staged in a shared sticky
+directory (`/tmp`) must not pick up a module another user planted beside it, and a
+world-writable `install/lib` under a trusted directory must not be believed. The
+permission bits are read with `find -prune ! -perm -002` (Bash has no builtin for
+them, and `stat` flags differ between GNU and BSD), so without a working `find` the
+check fails closed: the sibling is ignored with the note, and the module is fetched or
+the latest release's installer is re-exec'd, as the note says. An
+untrusted sibling is never a reason to stop, only a reason not to trust it; an empty
+`install/lib` is ignored the same way, and so is one that is not both readable and
+searchable (a directory that cannot be listed cannot be shown to be trusted and empty,
+so it gets its own "not readable" note instead of being called empty). Exit 1 is kept for a tree that passed every
+check yet has no usable module: the module is absent from a non-empty `install/lib`, or
+is a trusted regular file that is empty or unreadable.
+
+**Limits (accepted).**
+- Only the script's own directory, `install/`, `install/lib/` and the module are
+  checked. Ancestor directories are not, so a world-writable, non-sticky ancestor is a
+  residual risk. Group-writable directories are accepted (a client-created checkout
+  can be group-writable), unlike the stricter `hook_health_dir_ok` rule.
+- The manual verify-then-run sequence runs a lone `install.sh`, so it must run in a
+  directory with no `install/lib` you own. A lone `install.sh` beside such a directory
+  is a sibling: it sources that module without verifying it (or exits 1 if the tree
+  lacks `output.sh`), and the cosign check covered only `install.sh`. The five
+  published blocks (`docs/getting-started.md`, `docs/migrating-to-cenci.md`,
+  `flow/README.md`, `sandbox/README.md`, `watch/README.md`) therefore do not rely on
+  the reader's working directory: each runs in a `( set -e; dir="$(mktemp -d)"; cd
+  "$dir"; ... )` subshell, so they create and enter a fresh empty directory first
+  (a failed `mktemp` aborts the subshell instead of leaving the run in the current
+  directory, which `cd "$(mktemp -d)"` would not), and in that directory there is no
+  sibling, so the run first re-execs the latest release's verified installer, which
+  verifies its own module. Steps 2 to 5 above are the maintainer's own check of one
+  release: run them in a new, empty directory too.
+- An explicit `--ref` to a `watch/v*` tag that predates modules has no
+  `install-lib-<name>.sh` asset, and **succeeds**: with no trusted sibling the run
+  re-execs that tag's own verified `install.sh`, which is a standalone installer that
+  needs no module. An untrusted or absent sibling is therefore never combined with an
+  older tag's module. Tags predating modules are skipped by the module signing step,
+  and a tag whose installer has the loader but whose release lacks the module asset
+  fails the pinned child's fetch closed (exit 1) before any change.
+- The keyless signature binds neither the asset name nor the tag. An attacker able to
+  substitute a different validly signed blob from this same workflow (for example a
+  genuine, older module served under the new module's URL) is **not** detected by file
+  identity alone. This is an accepted limit, shared with `install.sh` itself.
 
 **Release atomicity.** A release is never "latest" while an asset or bundle is missing,
 because installs resolve the newest release through the `releases/latest` redirect and
@@ -262,13 +375,11 @@ byte-compared, its signature check against its bundle is the proof. Only then do
 separate `promote` job run
 `gh release edit --latest`. A failed or partial run therefore leaves either no release
 or a non-latest one, and installs keep resolving the previous latest, which is complete.
-
-The module steps skip only a tag that predates modules: no `install/lib/*.sh` in its
-checkout **and** an `install.sh` with no `load_install_libs` loader, so a re-dispatch of
-an old release still works. A tag whose `install.sh` has that loader but whose checkout
-has no `install/lib/*.sh`, or whose publish step staged no module asset, fails the sign,
-publish and verify steps with an `::error::` instead of publishing an installer whose
-modules cannot be downloaded.
+The module steps sign, publish and verify every `install/lib/*.sh` the tagged checkout
+has. They skip only a tag that predates modules: no `install/lib/*.sh` in its checkout
+**and** an `install.sh` with no `load_install_libs` loader, so a re-dispatch of an old
+release still works. A tag whose `install.sh` has the loader but whose checkout has no
+module fails the sign, publish and verify steps.
 
 The `release` job's last step uploads a `release-verified.txt` marker (the tag and run id)
 to the release once every asset has been signed, uploaded and verified. `promote` is
@@ -350,11 +461,15 @@ than the new `latest`: normally nothing (a green skip), or a later release if on
 published and verified meanwhile. A re-dispatch of the withdrawn tag re-adds its marker
 once its assets verify, which makes it promotable again.
 
-**Limits (accepted).**
-- The keyless signature binds neither the asset name nor the tag. An attacker able to
-  substitute a different validly signed blob from this same workflow (for example a
-  genuine, older module served under the new module's URL) is **not** detected by the
-  signature alone. This is an accepted limit, shared with `install.sh` itself.
+**Skew.** An unpinned run with no trusted sibling (piped, or a lone downloaded file)
+loads no module, so a `main` installer never needs a module the latest release lacks:
+the parent verifies only the latest release's installer, and the child it re-execs
+verifies and loads its own tag's module. A latest release that predates modules runs
+as its own standalone installer, so the run still succeeds between a merge and the
+first release that carries modules.
+Keep changes to `install/lib/*.sh` additive for one release (add helpers first; remove
+or rename one only in a later release), and keep every helper the loader checks
+defined, because the post-load check fails closed on a missing one.
 
 **Runbook for modules.** After the next release that touches `install/lib/`, repeat
 steps 2 and 3 above for each `install-lib-<name>.sh` and its `.bundle` (download the

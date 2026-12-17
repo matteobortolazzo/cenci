@@ -13,7 +13,10 @@
 #   cenci-installer update      refresh plugins and existing integrations
 #   cenci-installer doctor      check prerequisites, change nothing
 #   cenci-installer tmux-defaults  install only the managed tmux defaults
-#                                (no network call from a file; no other step runs)
+#                                (no network call from a checkout or the
+#                                installed cenci-installer; a lone downloaded
+#                                install.sh first verifies the latest release's
+#                                installer and its module; no other step runs)
 #   cenci-installer uninstall   remove plugins, PATH links, daemon, config,
 #                                and every cenci sandbox container/image/
 #                                volume on this machine
@@ -106,11 +109,11 @@ clear_progress() {
 	PROGRESS=""
 }
 
-say()  { clear_progress; printf '%s\n' "$*"; }
-ok()   { clear_progress; printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }
-detail_ok() { if [ "$TUI" -eq 0 ]; then ok "$@"; fi; }
-warn() { clear_progress; printf '  %s!%s %s\n' "$YELLOW" "$RESET" "$*"; }
-fail() { clear_progress; printf '  %s✗%s %s\n' "$RED" "$RESET" "$*"; }
+# say, ok, detail_ok, warn and fail live in install/lib/output.sh, loaded by
+# load_install_libs after the release pin below (#1947). Nothing before that
+# call may use them: argument parsing, the pin block and exec_pinned_installer
+# print only through step, die, usage_die and printf. What stays here is the
+# small inline printer those early paths need.
 step() {
 	if [ "$TUI" -eq 1 ] && [ "$ANSI" -eq 1 ]; then
 		clear_progress
@@ -378,7 +381,7 @@ codex_may_replace_hooks() {
 # watch/internal/sandbox/launcher/engine.go. Its process-name list must stay
 # equal to the one below. The drift case "the Codex idle check names the same
 # processes in install.sh and in the launcher's refresh guard", in
-# sandbox/tests/installer-clients.test.sh, compares the two lists.
+# sandbox/tests/installer-clients-codex.test.sh, compares the two lists.
 require_idle_codex() {
 	local processes pid uid state comm seen_self=0
 	local retry="cenci update"
@@ -2894,8 +2897,10 @@ cenci_latest_ref() {
 	printf '%s\n' "$tag"
 }
 
-# verify_installer_asset <file> <bundle> — verifies <file> (a downloaded
-# install.sh) against <bundle> (its cosign sign-blob bundle) using the
+# verify_installer_asset <file> <bundle> [label] — verifies <file> (a downloaded
+# install.sh, or a library module such as install-lib-output.sh, which names
+# itself in the error message through <label>, default install.sh) against
+# <bundle> (its cosign sign-blob bundle) using the
 # canonical release identity (#626, corrected #736). Requires cosign on
 # PATH — cosign is a new mandatory prerequisite for the default verified
 # install path — and dies with a distinct message for each failure class:
@@ -2922,7 +2927,7 @@ cenci_latest_ref() {
 # `\.` -escaped dots and the trailing `$` anchor keep the match from
 # widening past those two exact identities.
 verify_installer_asset() {
-	local file="$1" bundle="$2"
+	local file="$1" bundle="$2" label="${3:-install.sh}"
 	if ! command -v cosign >/dev/null 2>&1; then
 		rm -f "$file" "$bundle"
 		die "cosign not found — required to verify the installer before running it; install cosign (https://docs.sigstore.dev/system_config/installation/) and retry, or set CENCI_REF=main (or pass --ref main) to install from main instead (unverified)"
@@ -2933,8 +2938,24 @@ verify_installer_asset() {
 		--certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
 		"$file" >/dev/null 2>&1 || {
 		rm -f "$file" "$bundle"
-		die "installer verification failed for the downloaded install.sh — cosign could not verify it against the pinned release identity (tampered, truncated, or mismatched signature); retry, or set CENCI_REF=main (or pass --ref main) to install from main instead (unverified)"
+		die "installer verification failed for the downloaded ${label} — cosign could not verify it against the pinned release identity (tampered, truncated, or mismatched signature); retry, or set CENCI_REF=main (or pass --ref main) to install from main instead (unverified)"
 	}
+}
+
+# refuse_pinned_reexec — dies when this run is already a pinned child that is
+# about to re-exec again. exec_pinned_installer stamps its child with
+# CENCI_PINNED_CHILD=<release tag>; the marker is honoured only when it is
+# exactly a watch/vX.Y.Z release tag (install_lib_release_ref), so a stale or
+# hand-set value such as `1` never locks a user out of a normal run, and every
+# re-exec site calls this before it resolves or downloads anything. A user who
+# really exported a release tag here can recover with `unset
+# CENCI_PINNED_CHILD` or an explicit --ref. The marker is unset again once
+# the run is past every re-exec site (see the update bootstrap below), so it
+# never reaches the nested commands an install runs.
+refuse_pinned_reexec() {
+	if install_lib_release_ref "${CENCI_PINNED_CHILD-}"; then
+		die "refusing to re-exec the pinned installer twice — this run is already the pinned child of ${CENCI_PINNED_CHILD} but has no release ref of its own; pass an explicit --ref <tag>, or unset CENCI_PINNED_CHILD if it was set by hand"
+	fi
 }
 
 # exec_pinned_installer <tag> — downloads release <tag>'s install.sh and
@@ -2943,14 +2964,19 @@ verify_installer_asset() {
 # download→verify→re-exec sequence originally inlined in the piped-invocation
 # immutable release pin below; the update-mode bootstrap (#700) reuses it
 # verbatim so there is exactly one implementation instead of two independently
-# maintained copies. CENCI_REF="<tag>" on the re-exec is the loop guard both
+# maintained copies. CENCI_REF="<tag>" on the re-exec is the loop guard the
 # callers rely on: the child sees CENCI_REF already set and skips its own
-# gate outright, so at most one re-exec ever happens per trigger. Never
+# gate outright, so at most one re-exec ever happens per trigger. A second,
+# independent guard backs it: the child also gets CENCI_PINNED_CHILD="<tag>",
+# and refuse_pinned_reexec stops any run that is about to re-exec while that
+# marker names a release tag, so a child that somehow lost its ref (the empty
+# `--ref` that parsing now rejects was one way) dies instead of looping. Never
 # returns on success; on any failure this cleans up its staged temp files and
 # die()s with a message distinct per failure class — it never falls back to
 # running an unverified or stale local installer.
 exec_pinned_installer() {
 	local tag="$1" release_base tmp bundle_tmp
+	refuse_pinned_reexec
 	if [ "$TUI" -eq 1 ]; then step "Downloading and verifying the installer"; fi
 	release_base="https://github.com/${MARKETPLACE_REPO}/releases/download/${tag}"
 
@@ -2971,10 +2997,10 @@ exec_pinned_installer() {
 	# those as "latest" must fail fast here, before any network call,
 	# with a message naming the invariant — never a confusing install.sh
 	# download 404 further down.
-	case "$tag" in
-		watch/v*) : ;;
-		*) pin_die "only watch/* releases publish a signed install.sh — got tag: $tag" ;;
-	esac
+	# The gate is the same strict watch/vX.Y.Z check the child's module loader
+	# applies (install_lib_release_ref), so a pinned child can never carry a
+	# CENCI_REF that the loader would fetch unverified.
+	install_lib_release_ref "$tag" || pin_die "only watch/* releases publish a signed install.sh — got tag: $tag"
 
 	tmp="$(mktemp)" || tmp=""
 	if [ -z "$tmp" ] || [ ! -f "$tmp" ]; then
@@ -2999,7 +3025,7 @@ exec_pinned_installer() {
 	verify_installer_asset "$tmp" "$bundle_tmp"
 	rm -f "$bundle_tmp"
 	clear_progress
-	CENCI_REF="$tag" exec bash "$tmp" ${CENCI_ORIG_ARGS[@]+"${CENCI_ORIG_ARGS[@]}"}
+	CENCI_REF="$tag" CENCI_PINNED_CHILD="$tag" exec bash "$tmp" ${CENCI_ORIG_ARGS[@]+"${CENCI_ORIG_ARGS[@]}"}
 }
 
 # managed_checkout_dir <script-path> — mirrors the `cenci` wrapper's own
@@ -3074,6 +3100,258 @@ validate_ref_format() {
 # rather than silently registering a marketplace with nothing to install.
 ref_available() {
 	curl -fsSL -o /dev/null "https://raw.githubusercontent.com/${MARKETPLACE_REPO}/$1/.claude-plugin/marketplace.json" 2>/dev/null
+}
+
+# ------------------------------------------------------- library modules ----
+
+# install/lib/<name>.sh modules (#1947) are loaded from the same ref this
+# script runs from, so a module can never come from a different ref than the
+# installer that needs it. load_install_libs runs once, AFTER the immutable
+# release pin below: a run that has no trusted sibling (piped, or a lone
+# downloaded file) and is not already a pinned child loads no module itself. It
+# resolves the newest release (no ref) or takes the explicit release ref
+# (CENCI_REF is exactly watch/vX.Y.Z) and re-execs that release's own install.sh
+# — so main's installer never needs a module the chosen release lacks, and a
+# release that predates modules (the latest, or an older explicit tag) simply
+# runs its monolithic installer. A script loads modules in three cases, each
+# from the ref that governs the rest of the run: a pinned child (CENCI_REF is
+# its exact watch/vX.Y.Z tag and CENCI_PINNED_CHILD names the same tag), a
+# trusted sibling checkout, or an explicit non-release ref such as main.
+# docs/release-hygiene.md section 8 records the model, its limits and the
+# reason for the sibling trust rule below.
+#
+# INSTALL_SELF is this script's own path, captured at top level. A piped run
+# (`curl | bash`) has no BASH_SOURCE, so it stays empty and there is no sibling
+# mode at all: an empty path must never be resolved against the working
+# directory.
+INSTALL_SELF="${BASH_SOURCE[0]:-}"
+
+# install_lib_path_ok <path> — <path> is not a symlink, is owned by the current
+# user and is not world-writable. This is hook_health_dir_ok's idiom without
+# its group-write rule: a library gets the same trust as the script that loads
+# it, and a checkout the client created can be group-writable. The positive
+# `find` form fails closed — a missing or failing `find` prints nothing — and
+# so does a missing path.
+install_lib_path_ok() {
+	local p="$1"
+	[ ! -L "$p" ] && [ -O "$p" ] || return 1
+	[ -n "$(find "$p" -prune ! -perm -002 -print 2>/dev/null)" ]
+}
+
+# install_lib_release_ref <ref> — <ref> is exactly watch/vX.Y.Z, the only ref
+# shape that has signed library assets. The single definition both
+# load_install_libs (the unset-ref guard) and fetch_install_lib (which picks
+# the verified path) use, so the gate can never be looser than its consumer.
+install_lib_release_ref() {
+	[[ "$1" =~ ^watch/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+}
+
+# install_lib_sibling_state <script-dir> <lib-dir> <module-file> — prints how a
+# sibling install/lib that exists (or is a symlink) must be treated:
+#   untrusted  — the script dir, install/, install/lib/ or the module failed the
+#                trust check (foreign owner, world-writable, symlink, not a
+#                regular file, or no usable `find`); ignored with a note, never
+#                a reason to exit
+#   unreadable — the trusted install/lib cannot be both read and searched, so
+#                it cannot be shown to be empty or complete; ignored like an
+#                untrusted one, with its own note
+#   empty      — the trusted, readable install/lib has no entries at all;
+#                ignored too
+#   missing    — a trusted, non-empty install/lib without the module
+#   unusable   — a trusted regular module file that is empty or unreadable
+#   ok         — source it
+# The trust check runs before any absence check, so an attacker-planted
+# directory can neither pass as trusted nor turn into a way to stop the run.
+install_lib_sibling_state() {
+	local script_dir="$1" lib_dir="$2" lib="$3" entry found=0
+	if ! install_lib_path_ok "$script_dir" || ! install_lib_path_ok "$script_dir/install" || ! install_lib_path_ok "$lib_dir"; then
+		printf 'untrusted\n'
+		return 0
+	fi
+	if [ ! -r "$lib_dir" ] || [ ! -x "$lib_dir" ]; then
+		printf 'unreadable\n'
+		return 0
+	fi
+	for entry in "$lib_dir"/* "$lib_dir"/.[!.]* "$lib_dir"/..?*; do
+		if [ -e "$entry" ] || [ -L "$entry" ]; then found=1; break; fi
+	done
+	if [ "$found" -eq 0 ]; then
+		printf 'empty\n'
+	elif [ -L "$lib" ]; then
+		printf 'untrusted\n'
+	elif [ ! -e "$lib" ]; then
+		printf 'missing\n'
+	elif [ ! -f "$lib" ] || ! install_lib_path_ok "$lib"; then
+		printf 'untrusted\n'
+	elif [ ! -s "$lib" ] || [ ! -r "$lib" ]; then
+		printf 'unusable\n'
+	else
+		printf 'ok\n'
+	fi
+}
+
+# install_lib_die <message> [staged files...] — removes the staged temp files,
+# then die()s.
+install_lib_die() {
+	local msg="$1"
+	shift
+	if [ "$#" -gt 0 ]; then rm -f -- "$@"; fi
+	die "$msg"
+}
+
+# fetch_install_lib <name> <ref> — stages install/lib/<name>.sh from <ref>,
+# sources it, and removes the staged file. A release ref (exactly
+# watch/vX.Y.Z) downloads the signed asset install-lib-<name>.sh plus its
+# bundle and verifies them with verify_installer_asset — the single identity
+# regexp — before anything is sourced; any download, empty-file or verification
+# failure exits 1 before any change. Any other ref is the explicit opt-in to
+# unverified code that --ref main already is: validate_ref_format, then the raw
+# file. A staged file is never sourced before it is verified.
+fetch_install_lib() {
+	local name="$1" ref="$2" asset tmp="" bundle_tmp="" base
+	local retry_main="retry, or set CENCI_REF=main (or pass --ref main) to install from main instead"
+	asset="install-lib-${name}.sh"
+	tmp="$(mktemp)" || tmp=""
+	if [ -z "$tmp" ] || [ ! -f "$tmp" ]; then
+		die "could not create a temporary file to stage ${asset}"
+	fi
+	if install_lib_release_ref "$ref"; then
+		bundle_tmp="$(mktemp)" || bundle_tmp=""
+		if [ -z "$bundle_tmp" ] || [ ! -f "$bundle_tmp" ]; then
+			install_lib_die "could not create a temporary file to stage ${asset}.bundle" "$tmp"
+		fi
+		base="https://github.com/${MARKETPLACE_REPO}/releases/download/${ref}"
+		if ! curl -fsSL -o "$tmp" "${base}/${asset}"; then
+			install_lib_die "could not download ${asset} from release tag '${ref}' — ${retry_main}" "$tmp" "$bundle_tmp"
+		fi
+		if [ ! -s "$tmp" ]; then
+			install_lib_die "downloaded ${asset} from release tag '${ref}' was empty — ${retry_main}" "$tmp" "$bundle_tmp"
+		fi
+		if ! curl -fsSL -o "$bundle_tmp" "${base}/${asset}.bundle"; then
+			install_lib_die "could not download ${asset}.bundle from release tag '${ref}' — ${retry_main}" "$tmp" "$bundle_tmp"
+		fi
+		if [ ! -s "$bundle_tmp" ]; then
+			install_lib_die "downloaded ${asset}.bundle from release tag '${ref}' was empty — ${retry_main}" "$tmp" "$bundle_tmp"
+		fi
+		verify_installer_asset "$tmp" "$bundle_tmp" "$asset"
+		rm -f "$bundle_tmp"
+	else
+		if ! validate_ref_format "$ref"; then
+			install_lib_die "invalid ref '${ref}' — refs may only contain letters, digits, '.', '_', '/', and '-' — ${retry_main}" "$tmp"
+		fi
+		clear_progress
+		printf 'Note: fetching install/lib/%s.sh unverified from %s (not a signed release tag)\n' "$name" "$ref" >&2
+		if ! curl -fsSL -o "$tmp" "https://raw.githubusercontent.com/${MARKETPLACE_REPO}/${ref}/install/lib/${name}.sh"; then
+			install_lib_die "could not download install/lib/${name}.sh from ref '${ref}' — retry, or use a published release tag" "$tmp"
+		fi
+		if [ ! -s "$tmp" ]; then
+			install_lib_die "downloaded install/lib/${name}.sh from ref '${ref}' was empty — retry, or use a published release tag" "$tmp"
+		fi
+	fi
+	# shellcheck source=/dev/null
+	source "$tmp"
+	rm -f "$tmp"
+}
+
+# load_install_libs — loads install/lib/output.sh exactly once (see the block
+# comment above for the ordering rule), in this order:
+#   1. a sibling install/lib beside this script. Sibling mode needs the running
+#      script to BE the file named install.sh in its own resolved directory
+#      (same inode as "$script_dir/install.sh") and not be a symlink itself: a
+#      checkout's ./install.sh and the installed cenci-installer, which execs the
+#      regular file <checkout>/install.sh. Never a script staged by the pin
+#      re-exec — a bare `mktemp` file directly in $TMPDIR, whose directory a
+#      user-owned, non-world-writable $TMPDIR (the macOS default, pam_tmpdir)
+#      would otherwise make a "trusted" sibling host — and never a script merely
+#      named differently beside an install/lib, nor any symlink, whatever its
+#      name (a symlink named install.sh in another directory would otherwise
+#      trust that directory's install/lib, which is not where the target lives).
+#      Each takes the re-exec or fetch below. Such a script is simply not a
+#      sibling, so it gets no note: nothing was ignored. For a sibling script,
+#      the tree must pass install_lib_path_ok. A trusted tree whose module file
+#      is absent, empty or unreadable exits 1; an untrusted tree (a module that
+#      is not a regular file included), one that is not readable and
+#      searchable, or an empty one is ignored with a one-line stderr note whose
+#      last clause names what happens instead: a verified re-exec of a release
+#      installer (case 2) or the module fetch (case 3).
+#   2. no sibling, and either CENCI_REF unset (piped, or a lone downloaded file)
+#      or CENCI_REF an exact release ref (watch/vX.Y.Z) that this script is not
+#      already the pinned child of (CENCI_PINNED_CHILD differs from it): the
+#      same verified re-exec the pin block does, so a script and its module
+#      always share one verified ref. With no ref, resolve the newest release
+#      tag; with one, take it. exec_pinned_installer dies on any tag that is not
+#      exactly watch/vX.Y.Z and on a run whose marker names a release tag other
+#      than the ref (the loop guard, refuse_pinned_reexec). The child has
+#      CENCI_REF and the marker set to the tag, so it never loops, loads its
+#      own module at that tag, and a release that predates modules (an older
+#      explicit tag, or a latest release from before the split) runs as its own
+#      monolithic installer. This script fetches no module itself on this path.
+#   3. fetch_install_lib at the ref CENCI_REF names: for the pinned child of a
+#      release tag the module is verified, for any other ref (main) it is the
+#      explicit unverified raw opt-in.
+# Afterwards every helper the module owns must exist, or the run exits 1.
+# Only the helpers the module defines are used after this point; the output
+# state they read (colours, TUI, PROGRESS) and die/step/clear_progress are
+# defined above and never reset here. A module is sourced INSIDE this function,
+# so load_install_libs's locals (name, ref, fn, state, ...) are visible to the
+# module while it loads, and a top-level `declare` in a module is function-local
+# here: a module must define functions, or use `declare -g` for state it keeps.
+load_install_libs() {
+	local name=output ref="" fn state="" self_dir="" script_dir="" lib_dir="" lib="" loaded=0 reason="" how=fetch
+	if [ -z "$CENCI_REF" ]; then
+		how=latest
+	elif install_lib_release_ref "$CENCI_REF" && [ "${CENCI_PINNED_CHILD-}" != "$CENCI_REF" ]; then
+		how=ref
+	fi
+	if [ -n "${INSTALL_SELF-}" ] && [ -f "$INSTALL_SELF" ] && [ ! -L "$INSTALL_SELF" ] &&
+		self_dir="$(dirname -- "$INSTALL_SELF" 2>/dev/null)" && [ -n "$self_dir" ] &&
+		script_dir="$(CDPATH='' cd -P -- "$self_dir" 2>/dev/null && pwd -P)" && [ -n "$script_dir" ] &&
+		[ "$INSTALL_SELF" -ef "$script_dir/install.sh" ]; then
+		lib_dir="$script_dir/install/lib"
+		lib="$lib_dir/${name}.sh"
+		if [ -e "$lib_dir" ] || [ -L "$lib_dir" ]; then
+			state="$(install_lib_sibling_state "$script_dir" "$lib_dir" "$lib")"
+			case "$state" in
+			ok)
+				# shellcheck source=install/lib/output.sh
+				source "$lib"
+				loaded=1
+				;;
+			missing | unusable)
+				die "install library install/lib/${name}.sh is missing, empty or unreadable beside ${script_dir}/ — reinstall or update cenci; nothing was changed"
+				;;
+			empty) reason="it is empty" ;;
+			unreadable) reason="it is not readable and searchable by you" ;;
+			*) reason="it is not owned by you, is writable by others, is a symlink or not a regular file, or find is missing" ;;
+			esac
+			if [ "$loaded" -eq 0 ]; then
+				clear_progress
+				case "$how" in
+				latest) printf 'Note: ignoring the install/lib beside %s (%s); re-executing the latest release installer instead\n' "$script_dir" "$reason" >&2 ;;
+				ref) printf 'Note: ignoring the install/lib beside %s (%s); re-executing the %s release installer instead\n' "$script_dir" "$reason" "$CENCI_REF" >&2 ;;
+				*) printf 'Note: ignoring the install/lib beside %s (%s); fetching install/lib/%s.sh instead\n' "$script_dir" "$reason" "$name" >&2 ;;
+				esac
+			fi
+		fi
+	fi
+	if [ "$loaded" -eq 0 ]; then
+		case "$how" in
+		latest)
+			refuse_pinned_reexec
+			ref="$(cenci_latest_ref)" || die "could not resolve the latest cenci release tag to install from (offline, or no release has been published yet) — retry, or set CENCI_REF=main (or pass --ref main) to install from main instead"
+			exec_pinned_installer "$ref"
+			;;
+		ref)
+			# exec_pinned_installer's own refuse_pinned_reexec dies when the marker
+			# names a different release, so a child can never re-exec twice.
+			exec_pinned_installer "$CENCI_REF"
+			;;
+		esac
+		fetch_install_lib "$name" "$CENCI_REF"
+	fi
+	for fn in say ok detail_ok warn fail; do
+		declare -F "$fn" >/dev/null || die "install library ${name}.sh did not define ${fn}() — retry, or use a published release tag"
+	done
 }
 
 # lazyboards_installed_version prints the bare semver of the installed binary
@@ -4403,7 +4681,10 @@ Usage:
   cenci-installer update       refresh plugins and existing integrations without prompts
   cenci-installer doctor       check prerequisites, change nothing
   cenci-installer tmux-defaults  install only the managed tmux defaults
-                                (no network call from a file; no other step runs)
+                                (no network call from a checkout or the
+                                installed cenci-installer; a lone downloaded
+                                install.sh first verifies the latest release's
+                                installer and its module; no other step runs)
   cenci-installer uninstall    remove plugins, PATH links, daemon, config,
                                 and every cenci sandbox container/image/
                                 volume on this machine
@@ -4492,10 +4773,17 @@ while [ $# -gt 0 ]; do
 	--no-host-permissions) [ "$HOST_PERMISSIONS" != yes ] || usage_die "conflicting host permissions flags"; HOST_PERMISSIONS=no ;;
 	--ref)
 		[ $# -ge 2 ] || usage_die "--ref requires a value (see --help)"
+		[ -n "$2" ] || usage_die "--ref requires a non-empty value (see --help)"
 		CENCI_REF="$2"
 		shift
 		;;
-	--ref=*) CENCI_REF="${1#--ref=}" ;;
+	--ref=*)
+		# An empty ref would leave CENCI_REF unset and send the run to the
+		# latest-release re-exec, whose child re-parses the same arguments and
+		# resets CENCI_REF to empty again: reject it here, before any network call.
+		[ -n "${1#--ref=}" ] || usage_die "--ref requires a non-empty value (see --help)"
+		CENCI_REF="${1#--ref=}"
+		;;
 	--only)
 		[ $# -ge 2 ] || usage_die "--only requires a value — a comma-separated list of: cenci, cenci-watch, cenci-sandbox (see --help)"
 		[ "$ONLY_GIVEN" -eq 0 ] || usage_die "--only given more than once — pass one comma-separated list (see --help)"
@@ -4585,13 +4873,24 @@ case "$pin_self" in
 	*) pin_self="" ;;
 esac
 if [ -z "$CENCI_REF" ] && [ ! -t 0 ] && { [ -z "$pin_self" ] || [ ! -f "$pin_self" ] || [ ! -r "$pin_self" ]; }; then
+	refuse_pinned_reexec
 	pin_tag="$(cenci_latest_ref)" || die "could not resolve the latest cenci release tag to install from (offline, or no release has been published yet) — retry, or set CENCI_REF=main (or pass --ref main) to install from main instead"
 	# Re-exec from a temp *file*, never a re-pipe: the child then sees a
 	# real, readable BASH_SOURCE[0] and skips this block outright. Setting
 	# CENCI_REF="$pin_tag" for the child (inside exec_pinned_installer) is a
-	# second, independent guard against an infinite re-exec loop.
+	# second, independent guard against an infinite re-exec loop, and the
+	# CENCI_PINNED_CHILD marker it sets is a third (refuse_pinned_reexec).
 	exec_pinned_installer "$pin_tag"
 fi
+
+# Library modules load here and nowhere earlier (#1947): only now does this
+# script know its own ref. An unpinned piped parent never reaches this line —
+# the block above re-execs the newest release's installer. The loader does the
+# same, for the newest release or for an explicit release ref, when a script has
+# no trusted sibling and is not already the pinned child of its ref; that
+# installer loads its own module at its own tag. say/ok/detail_ok/warn/fail
+# exist from this line on.
+load_install_libs
 
 # Without a terminal, avoid long builds unless the caller asked for one.
 if [ "$BUILD_IMAGE" = ask ] && [ "$TUI" -eq 0 ]; then BUILD_IMAGE=no; fi
@@ -4617,9 +4916,10 @@ if [ "$MODE" = uninstall ]; then
 fi
 
 # tmux-defaults mode runs only the managed tmux defaults step: no client is
-# needed and nothing here resolves a release ref, so a run from a file makes no
-# network call (a piped run first goes through the release-pin lookup and the
-# verified re-exec above).
+# needed and nothing here resolves a release ref, so a run from a checkout or the
+# installed cenci-installer (a trusted sibling install/lib) makes no network call.
+# A lone downloaded install.sh, like a piped run, first resolves and verifies the
+# latest release's installer (the re-exec above) and then that release's module.
 # final_summary is skipped on purpose — its step heading and reconciled lines
 # belong to the full chain.
 if [ "$MODE" = tmux-defaults ]; then
@@ -4688,6 +4988,11 @@ if [ "$MODE" = update ] && [ -z "$CENCI_REF" ]; then
 		fi
 	fi
 fi
+
+# Past every re-exec site: the loop-guard marker has done its job, so it must
+# not leak into the nested commands this run starts (another installer run, a
+# client CLI that re-invokes one).
+unset CENCI_PINNED_CHILD
 
 if [ "$MODE" = install ]; then
 	if [ "$LAZYBOARDS" != no ]; then detect_lazyboards; fi
