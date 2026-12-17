@@ -1103,6 +1103,26 @@ awk -v fn="${first_mod_fn}" '$0 == "load_install_libs" { print fn } { print }' "
 planted="$(top_level_module_calls "${WORK}/install-early-call.sh")" || true
 [[ "${planted}" == *"${first_mod_fn}"* ]] || fail "the top-level call scan did not catch ${first_mod_fn} planted above the loader"
 
+# module_top_level_code <file> — every non-blank, non-comment line outside a
+# function body. A module sourced inside load_install_libs must hold function
+# definitions only: a top-level assignment or declare would be function-local.
+module_top_level_code() {
+    awk '
+        infn { if ($0 == "}") infn = 0; next }
+        /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{$/ { infn = 1; next }
+        /^[A-Za-z_][A-Za-z0-9_]*\(\) *\{.*\}$/ { next }
+        /^[[:space:]]*(#.*)?$/ { next }
+        { print NR ": " $0 }' "$1"
+}
+
+echo "case: (21c) every module defines functions only: no assignment, declare or call outside a function body"
+for mod in "${MODULES[@]}"; do
+    code="$(module_top_level_code "${ROOT}/install/lib/${mod}.sh")"
+    [[ -z "${code}" ]] || fail "install/lib/${mod}.sh has top-level code: ${code}"
+done
+printf 'X=1\nf() {\n\ttrue\n}\n' >"${WORK}/module-with-assignment.sh"
+[[ -n "$(module_top_level_code "${WORK}/module-with-assignment.sh")" ]] || fail "the functions-only scan did not catch a top-level assignment"
+
 for mod in "${MODULES[@]}"; do
     [[ "${mod}" != output ]] || continue
     first_fn="$(module_fns "${mod}" | sed -n 1p)"
