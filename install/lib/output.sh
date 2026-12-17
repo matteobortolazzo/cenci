@@ -1,12 +1,11 @@
 # shellcheck shell=bash
 # cenci installer library module: the line-printing helpers (#1947).
 #
-# Never run directly. install.sh loads this file once, after argument parsing
-# and the immutable-release pin, from the same ref the installer itself runs
-# from (load_install_libs in install.sh): a trusted sibling checkout, a
-# cosign-verified release asset (install-lib-output.sh), or, for an explicit
-# non-release ref, the raw file. docs/release-hygiene.md section 8 records the
-# delivery model and its trust limits.
+# Never run directly. This is the first installer library module: the watch
+# release signs it and delivers it as the release asset install-lib-output.sh
+# (with its cosign bundle). install.sh loads it once the loader ships in
+# #1947 part 2; until then this file is delivered and signed but not yet
+# sourced.
 #
 # The output state (ANSI, TUI, PROGRESS, TERM_COLUMNS, TERM_ROWS), the colour
 # variables, terminal_size, clear_progress, step, die and usage_die stay in
@@ -15,9 +14,6 @@
 # --yes blanks the colours before the pin block. These helpers only read that
 # state, and every name they read is defined by then, so they are safe under
 # install.sh's `set -u`.
-#
-# Keep changes to this file additive for one release: a piped `main` installer
-# loads the newest release's copy of it.
 
 say()  { clear_progress; printf '%s\n' "$*"; }
 ok()   { clear_progress; printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }

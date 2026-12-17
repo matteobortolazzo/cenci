@@ -740,6 +740,171 @@ else
   [[ "$(guard_rc '1.2.3; echo pwned')" -ne 0 ]] || fail "guard: a shell-injection payload must be rejected"
 fi
 
+# ── installer library modules, behaviourally (#1947 / #1976): run the REAL
+# sign, publish and verify step bodies against throwaway checkouts with a
+# stubbed gh and cosign on PATH (real jq/grep/cmp). The steps must skip modules
+# for a tag that predates install/lib, handle a module-bearing tag, and fail
+# when install.sh loads modules but the checkout has none. ──
+REL_BIN="$HARNESS_DIR/bin-release"
+mkdir -p "$REL_BIN"
+
+cat > "$REL_BIN/cosign" <<'STUB'
+#!/usr/bin/env bash
+# Records every call and, for sign-blob, writes the --bundle file the way real
+# cosign does so later steps find the staged module bundles.
+echo "cosign $*" >> "$CALLS"
+if [[ "$1" == "sign-blob" ]]; then
+  args=("$@")
+  for ((i = 0; i < ${#args[@]}; i++)); do
+    [[ "${args[i]}" == "--bundle" ]] && echo bundle > "${args[i + 1]}"
+  done
+fi
+exit 0
+STUB
+
+cat > "$REL_BIN/gh" <<'STUB'
+#!/usr/bin/env bash
+# Records every call. The release "exists" (so publish takes the upload path);
+# download copies the checkout's install.sh, and its install/lib modules only
+# when the install-lib-* pattern was requested, into the -D directory.
+echo "gh $*" >> "$CALLS"
+case "$1 $2" in
+  "release view" | "release delete-asset" | "release upload" | "release create") exit 0 ;;
+  "release download")
+    dir=""
+    patterns=""
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      case "${args[i]}" in
+        -D) dir="${args[i + 1]}" ;;
+        -p) patterns+=" ${args[i + 1]}" ;;
+      esac
+    done
+    cp install.sh "$dir/install.sh"
+    echo bundle > "$dir/install.sh.bundle"
+    if [[ "$patterns" == *"install-lib-*"* ]]; then
+      for m in install/lib/*.sh; do
+        cp "$m" "$dir/install-lib-$(basename "$m")"
+        echo bundle > "$dir/install-lib-$(basename "$m").bundle"
+      done
+    fi
+    ;;
+  *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+esac
+STUB
+chmod +x "$REL_BIN/cosign" "$REL_BIN/gh"
+
+SIGN_INSTALL_SCRIPT="$HARNESS_DIR/sign-install.sh"
+extract_run "$RELEASE" '- name: Sign install.sh with cosign' > "$SIGN_INSTALL_SCRIPT"
+SIGN_MODULES_SCRIPT="$HARNESS_DIR/sign-modules.sh"
+extract_run "$RELEASE" '- name: Sign installer library modules with cosign' > "$SIGN_MODULES_SCRIPT"
+PUBLISH_SCRIPT="$HARNESS_DIR/publish.sh"
+extract_run "$RELEASE" '- name: Publish release to the watch/v* tag' > "$PUBLISH_SCRIPT"
+VERIFY_SCRIPT="$HARNESS_DIR/verify.sh"
+extract_run "$RELEASE" '- name: Verify the published installer signature' > "$VERIFY_SCRIPT"
+
+# new_checkout <name> <loader yes|no> [module name...]: a throwaway tagged
+# checkout whose install.sh does or does not contain the loader marker and
+# whose install/lib holds the named modules (no install/lib when none).
+new_checkout() {
+  CK="$HARNESS_DIR/ck-$1"
+  rm -rf "$CK"
+  mkdir -p "$CK"
+  CALLS="$CK/calls.log"
+  : > "$CALLS"
+  {
+    echo '#!/usr/bin/env bash'
+    echo "cosign verify-blob --certificate-identity-regexp '^https://example.test/.*\$' x"
+    if [[ "$2" == yes ]]; then echo 'load_install_libs() { :; }'; fi
+  } > "$CK/install.sh"
+  local m
+  shift 2
+  if (( $# > 0 )); then
+    mkdir -p "$CK/install/lib"
+    for m in "$@"; do echo "# module ${m}" > "$CK/install/lib/${m}.sh"; done
+  fi
+}
+# run_rstep <script>: runs one extracted step body in the checkout; sets STEP_RC.
+run_rstep() {
+  (cd "$CK" && CALLS="$CALLS" PATH="$REL_BIN:$PATH" GH_TOKEN=x TAG=watch/v9.9.9 VERSION=9.9.9 bash "$1") > "$CK/stdout" 2>&1
+  STEP_RC=$?
+}
+step_ok() { [[ "$STEP_RC" -eq 0 ]] || fail "$1 (exit ${STEP_RC}; output: $(tr '\n' '|' < "$CK/stdout"))"; }
+step_loader_error() {
+  [[ "$STEP_RC" -ne 0 ]] || fail "$1: must exit non-zero"
+  grep -qF '::error::install.sh loads install/lib modules' "$CK/stdout" ||
+    fail "$1: must emit the '::error::install.sh loads install/lib modules' annotation (output: $(tr '\n' '|' < "$CK/stdout"))"
+}
+count_calls() { grep -c -- "$1" "$CALLS" || true; }
+# gh_upload_has <asset>: the publish step's `gh release upload` asset list names it.
+gh_upload_has() { local line; line="$(grep '^gh release upload ' "$CALLS")"; [[ " ${line} " == *" $1 "* ]]; }
+gh_upload_has_lib() { local line; line="$(grep '^gh release upload ' "$CALLS")"; [[ "$line" == *" install-lib-"* ]]; }
+
+for s in "$SIGN_INSTALL_SCRIPT" "$SIGN_MODULES_SCRIPT" "$PUBLISH_SCRIPT" "$VERIFY_SCRIPT"; do
+  [[ -s "$s" ]] || fail "could not extract $(basename "$s") from the workflow for the module behavioural tests"
+done
+
+if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCRIPT" && -s "$VERIFY_SCRIPT" ]]; then
+  # A re-dispatch for a tag that predates modules: install.sh without the
+  # loader, no install/lib. Every step succeeds and nothing module-related is
+  # signed, published or verified.
+  new_checkout pre-module no
+  run_rstep "$SIGN_INSTALL_SCRIPT"; step_ok "pre-module: the install.sh signing step must succeed"
+  run_rstep "$SIGN_MODULES_SCRIPT"; step_ok "pre-module: the module signing step must skip, not fail, a tag without install/lib"
+  [[ "$(count_calls '^cosign sign-blob ')" -eq 1 ]] ||
+    fail "pre-module: cosign must sign exactly one blob (install.sh), got $(count_calls '^cosign sign-blob ')"
+  grep -qE '^cosign sign-blob .* install\.sh$' "$CALLS" || fail "pre-module: the one signed blob must be install.sh"
+  [[ "$(count_calls 'install-lib-')" -eq 0 ]] || fail "pre-module: cosign must never be called for a module"
+  run_rstep "$PUBLISH_SCRIPT"; step_ok "pre-module: the publish step must succeed"
+  gh_upload_has install.sh || fail "pre-module: the publish asset list must contain install.sh"
+  gh_upload_has install.sh.bundle || fail "pre-module: the publish asset list must contain install.sh.bundle"
+  ! gh_upload_has_lib || fail "pre-module: the publish asset list must contain no install-lib-* names"
+  run_rstep "$VERIFY_SCRIPT"; step_ok "pre-module: the verify step must succeed with install.sh alone"
+  grep -q '^gh release download ' "$CALLS" || fail "pre-module: the verify step must download the published install.sh"
+  [[ "$(count_calls '^gh release download .*install-lib-')" -eq 0 ]] || fail "pre-module: the verify step must not download any module"
+  [[ "$(count_calls '^cosign verify-blob ')" -eq 1 ]] ||
+    fail "pre-module: cosign must verify exactly one blob (install.sh), got $(count_calls '^cosign verify-blob ')"
+  [[ "$(count_calls '^cosign verify-blob .*install-lib-')" -eq 0 ]] || fail "pre-module: cosign must not verify any module"
+
+  # install/lib present but no loader in install.sh (this PR's shape): the
+  # module is signed, published and verified like any other.
+  new_checkout modules-no-loader no output
+  run_rstep "$SIGN_INSTALL_SCRIPT"; step_ok "modules without loader: the install.sh signing step must succeed"
+  run_rstep "$SIGN_MODULES_SCRIPT"; step_ok "modules without loader: the module signing step must succeed"
+  grep -qE '^cosign sign-blob .*--bundle install-lib-output\.sh\.bundle install-lib-output\.sh$' "$CALLS" ||
+    fail "modules without loader: cosign must sign install-lib-output.sh into install-lib-output.sh.bundle"
+  [[ -f "$CK/install-lib-output.sh" && -f "$CK/install-lib-output.sh.bundle" ]] ||
+    fail "modules without loader: the signed module and its bundle must be staged in the checkout"
+  run_rstep "$PUBLISH_SCRIPT"; step_ok "modules without loader: the publish step must succeed"
+  gh_upload_has install-lib-output.sh || fail "modules without loader: the publish asset list must contain install-lib-output.sh"
+  gh_upload_has install-lib-output.sh.bundle || fail "modules without loader: the publish asset list must contain install-lib-output.sh.bundle"
+  run_rstep "$VERIFY_SCRIPT"; step_ok "modules without loader: the verify step must succeed"
+  [[ "$(count_calls "^gh release download .*-p install-lib-\\*")" -eq 1 ]] ||
+    fail "modules without loader: the verify step must download the published install-lib-* assets"
+  grep -qE '^cosign verify-blob .*install-lib-output\.sh\.bundle .*install-lib-output\.sh$' "$CALLS" ||
+    fail "modules without loader: the verify step must cosign-verify install-lib-output.sh against its bundle"
+
+  # A tag whose install.sh has the loader but whose checkout has no
+  # install/lib/*.sh is a real failure in every step, never a skip.
+  new_checkout loader-no-modules yes
+  run_rstep "$SIGN_MODULES_SCRIPT"; step_loader_error "loader without modules: the module signing step"
+  new_checkout loader-no-modules-publish yes
+  run_rstep "$PUBLISH_SCRIPT"; step_loader_error "loader without modules: the publish step"
+  [[ "$(count_calls '^gh release \(upload\|create\)')" -eq 0 ]] ||
+    fail "loader without modules: the publish step must not upload or create anything"
+  new_checkout loader-no-modules-verify yes
+  run_rstep "$VERIFY_SCRIPT"; step_loader_error "loader without modules: the verify step"
+  [[ "$(count_calls '^gh release download ')" -eq 0 ]] ||
+    fail "loader without modules: the verify step must fail before downloading anything"
+
+  # Counter-case: the loader AND a module present succeeds end to end.
+  new_checkout loader-and-module yes output
+  run_rstep "$SIGN_MODULES_SCRIPT"; step_ok "loader with a module: the module signing step must succeed"
+  run_rstep "$PUBLISH_SCRIPT"; step_ok "loader with a module: the publish step must succeed"
+  gh_upload_has install-lib-output.sh || fail "loader with a module: the publish asset list must contain install-lib-output.sh"
+  run_rstep "$VERIFY_SCRIPT"; step_ok "loader with a module: the verify step must succeed"
+fi
+
 # ── release runs must never cancel each other: GitHub keeps only the newest
 # PENDING run of a concurrency group, so a workflow-level static group would
 # silently drop a middle tag when several merges land in one release run. Any
