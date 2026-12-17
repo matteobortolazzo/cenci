@@ -6,31 +6,28 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
 GNOME_UUID="cenci@matteobortolazzo.github.io"
 PLASMA_ID="com.github.matteobortolazzo.cenci"
 
-# link_tools <bin> — real coreutils the installer + widget scripts need, plus
-# neutralized docker/curl/sudo and a no-op logging pkill (so widget reloads that
-# kill+respawn take the respawn path instead of failing on "nothing to kill").
-link_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
+# make_widget_tools <bin> — real coreutils the installer + widget scripts need
+# (the shared link_tools from lib/mock-bin.sh), plus neutralized docker/curl/sudo
+# and a no-op logging pkill (so widget reloads that kill+respawn take the
+# respawn path instead of failing on "nothing to kill").
+make_widget_tools() {
+    local bin="$1"
     # jq is linked for the same reason as the cosign mock below: doctor's jq
     # check is `required` (#784 — check-pending-plans.sh now builds its
     # SessionStart payload exclusively through jq), so without it on PATH
     # doctor hard-fails before widget wiring is ever reached.
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep pgrep nohup chmod sed head rm mktemp cp \
-        rmdir tail cut tr id basename mv jq sha256sum; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
-    cat >"${bin}/docker" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
-exit 0
-EOF
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname ln readlink sleep pgrep nohup chmod sed head rm mktemp cp \
+        rmdir tail cut tr id basename mv jq sha256sum
+    mock_docker "${bin}" no-info
     # curl mock: install.sh's resolved-ref resolution (#625) runs on every
     # dispatch path now, so it needs a curl that answers both ref-resolution
     # probes as available (this suite is about widget wiring, not ref
@@ -67,14 +64,10 @@ EOF
 printf 'pkill %s\n' "$*" >>"${WIDGET_CALLS}"
 exit 0
 EOF
-    chmod +x "${bin}/docker" "${bin}/curl" "${bin}/sudo" "${bin}/pkill"
+    chmod +x "${bin}/curl" "${bin}/sudo" "${bin}/pkill"
     # Preflight requires cosign. These fixtures run from files outside a
     # managed checkout. installer-clients.test.sh covers signature checks.
-    cat >"${bin}/cosign" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "${bin}/cosign"
+    mock_cosign "${bin}" ok
 }
 
 # make_claude reports the selected plugins installed and the marketplace registered,
@@ -185,7 +178,7 @@ echo "case: install detects every bar, installs each widget, and reloads it"
 CASE="${WORK}/all"; HOME_DIR="${CASE}/home"; BIN="${CASE}/bin"
 CALLS="${CASE}/calls"; OUT="${CASE}/out"
 mkdir -p "${HOME_DIR}" "${BIN}"; : >"${CALLS}"
-link_tools "${BIN}"
+make_widget_tools "${BIN}"
 make_claude "${BIN}"
 prepare_checkout "${HOME_DIR}"
 for s in gnome-shell gnome-extensions glib-compile-schemas plasmashell kquitapp6 \
@@ -276,7 +269,7 @@ for kind in symlink directory; do
     foreign="${WORK}/gnome-${kind}"
     dest="${foreign}/home/.local/share/gnome-shell/extensions/${GNOME_UUID}"
     mkdir -p "${dest%/*}" "${foreign}/bin"
-    link_tools "${foreign}/bin"
+    make_widget_tools "${foreign}/bin"
     make_claude "${foreign}/bin"
     prepare_checkout "${foreign}/home"
     make_logging_stub "${foreign}/bin" gnome-extensions
@@ -307,7 +300,7 @@ echo "case: only the detected bar is touched (no false-positive installs)"
 CASE2="${WORK}/gate"; H2="${CASE2}/home"; B2="${CASE2}/bin"
 C2="${CASE2}/calls"; O2="${CASE2}/out"
 mkdir -p "${H2}" "${B2}"; : >"${C2}"
-link_tools "${B2}"
+make_widget_tools "${B2}"
 make_claude "${B2}"
 prepare_checkout "${H2}"
 for s in plasmashell kquitapp6 kstart; do make_logging_stub "${B2}" "${s}"; done
@@ -330,7 +323,7 @@ echo "  ok: undetected bars neither installed nor reloaded"
 echo "case: only the widget selected in the review is installed, without sudo"
 review="${WORK}/review"
 mkdir -p "${review}/home" "${review}/bin"
-link_tools "${review}/bin"
+make_widget_tools "${review}/bin"
 make_claude "${review}/bin"
 prepare_checkout "${review}/home"
 prepare_cache "${review}/home"
@@ -417,7 +410,7 @@ echo "case: waybar prints guidance only (no widget files written)"
 CASE3="${WORK}/waybar"; H3="${CASE3}/home"; B3="${CASE3}/bin"
 C3="${CASE3}/calls"; O3="${CASE3}/out"
 mkdir -p "${H3}" "${B3}"; : >"${C3}"
-link_tools "${B3}"
+make_widget_tools "${B3}"
 make_claude "${B3}"
 prepare_checkout "${H3}"
 make_logging_stub "${B3}" waybar
@@ -441,7 +434,7 @@ echo "case: host secrets in the parent env never reach captured calls or output 
 CASE4="${WORK}/sentinel"; H4="${CASE4}/home"; B4="${CASE4}/bin"
 C4="${CASE4}/calls"; O4="${CASE4}/out"
 mkdir -p "${H4}" "${B4}"; : >"${C4}"
-link_tools "${B4}"
+make_widget_tools "${B4}"
 make_claude "${B4}"
 prepare_checkout "${H4}"
 export OPENAI_API_KEY="sk-test-sentinel-should-not-leak"
@@ -460,7 +453,7 @@ echo "case: uninstall with no bar detected and no widget installed is a no-op �
 CASE5="${WORK}/uninstall-noop"; H5="${CASE5}/home"; B5="${CASE5}/bin"
 C5="${CASE5}/calls"; O5="${CASE5}/out"
 mkdir -p "${H5}" "${B5}"; : >"${C5}"
-link_tools "${B5}"
+make_widget_tools "${B5}"
 make_claude "${B5}"
 prepare_checkout "${H5}"
 # Deliberately stub none of the bar-detection/reload tools and create none of
@@ -487,7 +480,7 @@ echo "case: uninstall leaves a non-symlink DEST untouched (mirrors each install'
 CASE6="${WORK}/uninstall-guard"; H6="${CASE6}/home"; B6="${CASE6}/bin"
 C6="${CASE6}/calls"; O6="${CASE6}/out"
 mkdir -p "${H6}" "${B6}"; : >"${C6}"
-link_tools "${B6}"
+make_widget_tools "${B6}"
 make_claude "${B6}"
 prepare_checkout "${H6}"
 make_logging_stub "${B6}" systemctl
@@ -512,7 +505,7 @@ echo "case: host secrets in the parent env never reach captured calls or output 
 CASE7="${WORK}/uninstall-sentinel"; H7="${CASE7}/home"; B7="${CASE7}/bin"
 C7="${CASE7}/calls"; O7="${CASE7}/out"
 mkdir -p "${H7}" "${B7}"; : >"${C7}"
-link_tools "${B7}"
+make_widget_tools "${B7}"
 make_claude "${B7}"
 prepare_checkout "${H7}"
 for s in dms systemctl; do make_logging_stub "${B7}" "${s}"; done
@@ -532,7 +525,7 @@ echo "case: install then uninstall removes each Linux widget and reloads its bar
 CASE8="${WORK}/roundtrip"; H8="${CASE8}/home"; B8="${CASE8}/bin"
 C8="${CASE8}/calls"; O8="${CASE8}/out"
 mkdir -p "${H8}" "${B8}"; : >"${C8}"
-link_tools "${B8}"
+make_widget_tools "${B8}"
 make_claude "${B8}"
 prepare_checkout "${H8}"
 for s in gnome-shell gnome-extensions glib-compile-schemas plasmashell kquitapp6 \
@@ -579,7 +572,7 @@ echo "case: dms install warns instead of failing when systemctl restart fails, a
 CASE9="${WORK}/dms-systemctl-fail"; H9="${CASE9}/home"; B9="${CASE9}/bin"
 C9="${CASE9}/calls"; O9="${CASE9}/out"; E9="${CASE9}/err"
 mkdir -p "${H9}/.config/DankMaterialShell" "${B9}"; : >"${C9}"
-link_tools "${B9}"
+make_widget_tools "${B9}"
 # systemctl detection ("status dms") succeeds so the clean systemd path is
 # taken, but the actual reload ("restart dms") fails — the branch under test.
 cat >"${B9}/systemctl" <<'EOF'
@@ -612,9 +605,9 @@ echo "case: dms install warns instead of failing when the pkill fallback fails, 
 CASE10="${WORK}/dms-pkill-fail"; H10="${CASE10}/home"; B10="${CASE10}/bin"
 C10="${CASE10}/calls"; O10="${CASE10}/out"; E10="${CASE10}/err"
 mkdir -p "${H10}/.config/DankMaterialShell" "${B10}"; : >"${C10}"
-link_tools "${B10}"
+make_widget_tools "${B10}"
 # No systemctl on PATH, so install.sh takes the pkill fallback branch; make
-# that pkill call itself fail (unlike link_tools' always-succeeding stub).
+# that pkill call itself fail (unlike make_widget_tools' always-succeeding stub).
 cat >"${B10}/pkill" <<'EOF'
 #!/bin/sh
 printf 'pkill %s\n' "$*" >>"${WIDGET_CALLS}"
@@ -632,7 +625,7 @@ echo "case: plasma install warns instead of failing when kstart fails to relaunc
 CASE11="${WORK}/plasma-kstart-fail"; H11="${CASE11}/home"; B11="${CASE11}/bin"
 C11="${CASE11}/calls"; O11="${CASE11}/out"; E11="${CASE11}/err"
 mkdir -p "${H11}" "${B11}"; : >"${C11}"
-link_tools "${B11}"
+make_widget_tools "${B11}"
 make_logging_stub "${B11}" plasmashell
 make_logging_stub "${B11}" kquitapp6
 # kquitapp6 stays best-effort (`|| true`, not under test); kstart is the
@@ -654,7 +647,7 @@ echo "case: gnome install warns instead of failing when gnome-extensions enable 
 CASE12="${WORK}/gnome-enable-fail"; H12="${CASE12}/home"; B12="${CASE12}/bin"
 C12="${CASE12}/calls"; O12="${CASE12}/out"; E12="${CASE12}/err"
 mkdir -p "${H12}" "${B12}"; : >"${C12}"
-link_tools "${B12}"
+make_widget_tools "${B12}"
 # gnome-extensions detection ("list") reports the UUID already installed
 # (non-fresh) and "disable" succeeds, but the actual reload ("enable") fails
 # — the branch under test.
@@ -680,7 +673,7 @@ echo "case: gnome install warns instead of unconditionally claiming reload succe
 CASE13="${WORK}/gnome-extensions-missing"; H13="${CASE13}/home"; B13="${CASE13}/bin"
 C13="${CASE13}/calls"; O13="${CASE13}/out"; E13="${CASE13}/err"
 mkdir -p "${H13}" "${B13}"; : >"${C13}"
-link_tools "${B13}"
+make_widget_tools "${B13}"
 # gnome-shell is on PATH (satisfies the top-level gate) but gnome-extensions
 # is deliberately not stubbed, so the disable/enable block never runs — the
 # gap under test (FRESH stays 0, so the script must not fall through to the

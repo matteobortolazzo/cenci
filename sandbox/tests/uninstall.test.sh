@@ -34,18 +34,18 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
 # ------------------------------------------------------------- mock tools ----
 
 make_common_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep \
-        pkill pgrep nohup chmod sed head tail cut tr rm mktemp rmdir basename id; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
+    local bin="$1"
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname ln readlink sleep \
+        pkill pgrep nohup chmod sed head tail cut tr rm mktemp rmdir basename id
 }
 
 # make_claude installs a claude stub that logs every invocation (space-joined
