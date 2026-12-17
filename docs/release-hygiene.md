@@ -239,7 +239,7 @@ release.
 
 **Decision.** Single-file delivery of `install.sh` is **not** a hard requirement.
 Pieces of the installer may live in `install/lib/<name>.sh` modules. `load_install_libs`
-loads the ordered list `INSTALL_LIB_MODULES` in `install.sh` (#1978), in this order:
+loads the ordered list `INSTALL_LIB_MODULES` in `install.sh` (#1978, #1979), in this order:
 
 | Module | Defines |
 |---|---|
@@ -247,6 +247,7 @@ loads the ordered list `INSTALL_LIB_MODULES` in `install.sh` (#1978), in this or
 | `client-detect` | `detect_clients`, `have_supported_client`, `codex_may_replace_hooks`, `require_idle_codex` and `preflight_codex_hooks` |
 | `tmux-defaults` | the managed tmux defaults copy: `tmux_defaults_*`, `check_stale_tmux_vars`, `check_tmux_defaults` and `step_tmux_defaults_setup` |
 | `lazyboards` | the optional lazyboards layer: `detect_lazyboards`, `install_lazyboards_binary`, `refresh_lazyboards`, `step_lazyboards_setup` and their helpers |
+| `uninstall` | the uninstall mode: `collect_uninstall_targets` through `run_uninstall` (24 functions, including the sandbox, widget and OpenCode cleanup) |
 
 The loader holds each module's expected-function list (`install_lib_expected_fns`), and
 `sandbox/tests/installer-lib.test.sh` asserts the list equals the set of files under

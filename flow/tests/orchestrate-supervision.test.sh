@@ -34,6 +34,82 @@ def between(source, start, end):
     return text.split(start)[1].split(end)[0]
 
 
+class Delegation(unittest.TestCase):
+    """Exercise the decision tables and actual handoffs used by both clients."""
+
+    def test_clients_resolve_the_mandate_before_opening_a_worker(self):
+        for client in ("SKILL.md", "codex.md"):
+            with self.subTest(client=client):
+                entry = between((skill / client).read_text(), "references/coordinate.md", "For **Open a worker**")
+                self.assertIn("**Delegated decisions**", entry)
+                self.assertIn("**Keep the run moving**", entry)
+        scope = between(guide, "## Delegated decisions", "## Find the next action")
+        for rule in ("act on my behalf", "through merge", "direct squash merge",
+                     "without asking again", "reviewed PR", "only when requested",
+                     "status", "draft", "stop before merge", "take precedence"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, scope)
+
+    def test_handoffs_do_not_turn_into_idle_waits(self):
+        loop = between(guide, "## Keep the run moving", "## Open a worker")
+        for rule in ("before every wait", "Answer the live question", "next observation",
+                     "worker prompt", "once a minute", "immediately", "independent", "no progress",
+                     "reconcile", "never wait silently"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, loop)
+        advance = between(guide, "## Advance and verify", "1. **Refine.**")
+        self.assertIn("**Keep the run moving**", advance)
+
+    def test_early_tick_and_input_interrupt_a_long_supervisor_delay(self):
+        wait = between(guide, "## Keep the run moving", "## Open a worker")
+        self.assertRegex(wait, r"local supervisor status at least once a minute")
+        for rule in ("`nextCheckAt`", "`needs-input`", "`lastTickAt`",
+                     "immediately", "without a second GitHub poller"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, wait)
+        supervisor = between(guide, "4. **Supervise.**", "5. **Merge.**")
+        self.assertIn("`lastTickAt`", supervisor)
+
+    def test_pending_then_ready_or_blocked(self):
+        checks = between(guide, "3. **Check the PR.**", "4. **Supervise.**")
+        self.assertIn("gh pr checks <pr> --repo <owner>/<repo> --json bucket,name,state", checks)
+        self.assertIn("nonempty all-pass", checks)
+        self.assertIn("exit 8", checks)
+        self.assertIn("after every head change", checks)
+        merge = between(guide, "5. **Merge.**", "6. **Pull when requested.**")
+        self.assertNotIn("Stop on any unmet or unknown condition, including pending checks", merge)
+        for rule in ("**Delegated decisions**", "no competing writer", "required approvals",
+                     "review threads", "closing set", "holds", "non-draft", "full founder",
+                     "merge commit", "MERGED", "reconcile", "Never add a grant"):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, merge)
+        [command] = re.findall(r"`(gh pr merge [^`]+)`", merge)
+        self.assertEqual(shlex.split(command), [
+            "gh", "pr", "merge", "<pr>", "--repo", "<owner>/<repo>", "--squash",
+            "--match-head-commit", "<full-sha>",
+        ])
+        rows = re.findall(r"\| ([^|]+?) \| ([^|]+?) \|", merge)
+        self.assertEqual([state for state, _ in rows], [
+            "Live state", "Human-only hold or unresolved evidence", "Queued or merging",
+            "Pending checks, automated review or repair", "Failed CI, conflicts or actionable feedback",
+            "Ready for a delegated direct merge", "Ready at the requested stopping point",
+        ])
+        for (_, action), expected in zip(rows[1:], ("escalate immediately", "follow", "recheck",
+                                                   "repair", "merge now", "report")):
+            self.assertIn(expected, action.lower())
+
+    def test_idle_automation_does_not_mask_a_manual_merge_or_a_real_hold(self):
+        step = between(guide, "4. **Supervise.**", "5. **Merge.**")
+        for rule in ("cenci babysit list --json", "same repo and PR", "automergeDecision",
+                     "automergeStage", "automergeReason", "holdReason", "nextCheckAt"):
+            self.assertIn(rule, step)
+        merge = between(guide, "5. **Merge.**", "6. **Pull when requested.**")
+        for rule in ("missing grant alone", "revoked grant", "competing writer",
+                     "pending verification", "use the delegated direct merge",
+                     "head goes back through checks and review"):
+            self.assertIn(rule, merge)
+
+
 class Supervision(unittest.TestCase):
     def test_examples_do_not_count_as_worker_instructions(self):
         for fence in ("````", "~~~"):

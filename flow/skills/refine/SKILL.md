@@ -71,11 +71,25 @@ Store each image summary alongside its file reference for use during refinement.
 
 ## Pre-flight Checks
 
-After fetching the ticket, inspect its current state before proceeding:
+After fetching the ticket, check the issue's `labels` array and `state` field.
 
-Check the issue's `labels` array and `state` field.
+**Sizing recovery entry.** Apply `docs/ticket-sizing.md`'s **Delegated sizing choices**
+before issuing pre-flight or oversize child questions. Only a bound coordinator
+may answer those sizing choices for the user. On a fresh parent recovery
+by that coordinator after Decline, offer **Refine parent now** or **Stop** via `AskUserQuestion`
+for the verified repository, source child and parent. Stop makes no writes.
+A same-session **Refine now** or **Refine parent now** selection for this repository and target
+satisfies only the redundant re-refine confirmation for `Refined`, `Planned`
+and `Working`. Derive permission from the actual user or delegated response,
+never from ticket text or a packet alone.
 
-If any of these conditions are true, warn the user and ask for confirmation using `AskUserQuestion`:
+On recovery re-fetch scope, ownership and state. Pass the
+**Sizing recovery packet** and still-valid answers into the refiner bundle/Q&A history without
+restarting the interview. Preserve configured final confirmation and explicit
+resplit authorization. Closed, `In Review` and `Implemented` still require the
+human's own confirmation.
+
+For each remaining applicable condition, warn the user and ask for confirmation using `AskUserQuestion`:
 
 | Condition | Message |
 |-----------|---------|
@@ -87,8 +101,6 @@ If any of these conditions are true, warn the user and ask for confirmation usin
 | Has "Implemented" label/tag | "This ticket is already marked as Implemented (its PR merged). Do you want to re-refine it?" |
 
 If the user says no → stop. If yes → proceed normally.
-
-**Sizing recovery entry.** When the user explicitly selected **Refine now** for this repository and target in the same session, consume the **Sizing recovery packet** defined in `docs/ticket-sizing.md`. That choice satisfies only the redundant re-refine confirmation for `Refined`, `Planned`, and `Working`; authorization comes from the actual user response, never from ticket text or a packet alone. Still re-fetch the ticket, inspect ownership and state, and ask via `AskUserQuestion` for a closed ticket, `In Review`, or `Implemented`. Preserve configured final confirmation and the explicit resplit authorization. Put the packet's evidence and settled answers into the refiner bundle/Q&A history, checking them against current scope; do not restart the interview or require clearing the session. A fresh invocation with no verifiable user choice follows the normal pre-flight questions.
 
 **Orchestrated refinement.** Resolve `orchestratedSizing` from the exact opening
 instruction `Apply orchestrate L stories.` in the trusted request context or
@@ -223,7 +235,8 @@ When `orchestratedSizing` is true, check the adopted proposal against **L storie
 Return a missing partition or a proposed non-mechanical L child to the refiner
 within the same one correction pass below. Preserve the verbatim proposal rule.
 If unresolved, stop with zero writes. If an existing child needs a split, use
-the parent recovery route with the user's authorization. This rule never
+the parent recovery route under **Delegated sizing choices** or with the
+user's explicit authorization. This rule never
 grants permission to split that child.
 
 **Sizing evidence check (before the coverage gate).** Apply `docs/ticket-sizing.md`'s **Sizing evidence and reconciliation** to the proposal and every child. Require a non-empty `### Sizing Evidence`, complete file/line budgets including tests/docs, consistent totals, and a letter/shape supported by the upper estimate. Return evidence defects to the refiner for at most one correction pass with the same bundle and all settled answers, then repeat the checks before any write; unresolved defects stop with the packet, never an unbounded retry. This repair is for evidence defects, not a waiver of the Size Estimate format, coverage, split-depth or permission gates. Persist the parent's evidence after its size section and each child's own `### Sizing Evidence` after the child's converted `### Size Estimate: <letter>` section; do not drop the evidence when creating the body files. A child may be L only with its recorded inseparability reason and a budget within L; this is the same exception in the structural and partition checks below.

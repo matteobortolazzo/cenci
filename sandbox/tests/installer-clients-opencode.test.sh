@@ -451,6 +451,13 @@ if references_container_seeder "${ROOT}/install.sh"; then
     echo "FAIL: ${ROOT}/install.sh references seed_opencode_config or sandbox/lib/opencode-config.sh on a code line" >&2
     exit 1
 fi
+# The library modules hold the code that moved out of install.sh (#1978, #1979).
+for lib_module in "${ROOT}"/install/lib/*.sh; do
+    if references_container_seeder "${lib_module}"; then
+        echo "FAIL: ${lib_module} references seed_opencode_config or sandbox/lib/opencode-config.sh on a code line" >&2
+        exit 1
+    fi
+done
 # Non-vacuity: the detector must flag injected copies, and only on code lines.
 contract_dir="${WORK}/seeder-contract"
 mkdir -p "${contract_dir}"
