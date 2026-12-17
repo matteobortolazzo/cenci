@@ -62,20 +62,26 @@ installs the plugin, puts the `cenci` binary (and its `cn` launch alias) on your
 and offers to build the image:
 
 ```bash
-curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
-curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
-cosign verify-blob --bundle install.sh.bundle \
-  --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  install.sh
-bash install.sh
+(
+  set -e
+  dir="$(mktemp -d)"
+  cd "$dir"
+  curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
+  curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
+  cosign verify-blob --bundle install.sh.bundle \
+    --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    install.sh
+  bash install.sh
+)
 ```
 
-Run this sequence from a new, empty directory: the installer loads its library module
-from a sibling `install/lib` only when you own it, it is not world-writable and it is
-not a symlink (group-writable is accepted) and the script is the file named
-`install.sh` beside it; a lone downloaded file otherwise verifies and re-execs the
-latest release's installer, which verifies its own module.
+The block works in a fresh temporary directory (a subshell, so a failed step leaves your
+shell where it was): the installer loads its library module from a sibling `install/lib`
+only when you own it, it is not world-writable and it is not a symlink (group-writable
+is accepted) and the script is the file named `install.sh` beside it; a lone downloaded
+file otherwise verifies and re-execs the latest release's installer, which verifies its
+own module.
 
 Requires [cosign](https://docs.sigstore.dev/system_config/installation/) — the installer
 verifies its own bytes against the release before running, and fails closed with no

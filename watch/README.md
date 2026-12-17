@@ -68,8 +68,9 @@ The installer keeps a managed copy of the shipped config at that path (the insta
 prints that start command when the copy is installed). It is installed by default; pass
 `--no-tmux-defaults` to `cenci-installer` to skip it. To install only that copy on an
 existing host, run `cenci-installer tmux-defaults`: it runs no other installer step,
-needs no client and, run from a file or as the installed `cenci-installer`, makes no
-network call (see
+needs no client and, run from a checkout or as the installed `cenci-installer` (both sit
+beside a trusted `install/lib`), makes no network call; a lone downloaded `install.sh` or
+a piped run first verifies and re-runs the latest release's installer (see
 [Installer integration](#installer-integration-cenci-doctor-cenci-update-cenci-uninstall)).
 Updates refresh the copy only while it is unmodified; a copy you edited, or a file that
 is not cenci-managed, is never overwritten or removed. Updated defaults apply the next
@@ -210,20 +211,26 @@ The [installer](../docs/getting-started.md#review-your-setup) lets you choose
 desktop widgets alongside the other setup options.
 
 ```bash
-curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
-curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
-cosign verify-blob --bundle install.sh.bundle \
-  --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  install.sh
-bash install.sh
+(
+  set -e
+  dir="$(mktemp -d)"
+  cd "$dir"
+  curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
+  curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
+  cosign verify-blob --bundle install.sh.bundle \
+    --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    install.sh
+  bash install.sh
+)
 ```
 
-Run this sequence from a new, empty directory: the installer loads its library module
-from a sibling `install/lib` only when you own it, it is not world-writable and it is
-not a symlink (group-writable is accepted) and the script is the file named
-`install.sh` beside it; a lone downloaded file otherwise verifies and re-execs the
-latest release's installer, which verifies its own module.
+The block works in a fresh temporary directory (a subshell, so a failed step leaves your
+shell where it was): the installer loads its library module from a sibling `install/lib`
+only when you own it, it is not world-writable and it is not a symlink (group-writable
+is accepted) and the script is the file named `install.sh` beside it; a lone downloaded
+file otherwise verifies and re-execs the latest release's installer, which verifies its
+own module.
 
 Requires [cosign](https://docs.sigstore.dev/system_config/installation/) — the installer
 verifies its own bytes against the release before running, and fails closed with no

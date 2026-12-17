@@ -93,21 +93,28 @@ installs all detected desktop widgets. No unattended run creates the system-wide
 ### Optional: verify before executing any downloaded script
 
 If you prefer to verify the installer before running even the bootstrap, run the
-sequence below from a **new, empty directory**. The installer trusts a sibling
-`install/lib` only when it is owned by you, is not world-writable and is not a symlink
-(group-writable is accepted), and an empty directory guarantees there is none to
-trust; a lone downloaded `install.sh`
+block below as written. It first creates and enters a fresh empty temporary directory
+(inside a subshell, so a failed `mktemp` or any failed step stops it and leaves your
+shell where it was), because a sibling `install/lib` that you own would be sourced
+without being verified. The installer trusts such a sibling only when it is owned by
+you, is not world-writable and is not a symlink (group-writable is accepted), and an
+empty directory guarantees there is none to trust; a lone downloaded `install.sh`
 first resolves the latest release, verifies that release's installer with cosign and
 re-runs it, and that installer then downloads and verifies its own library module.
 
 ```bash
-curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
-curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
-cosign verify-blob --bundle install.sh.bundle \
-  --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  install.sh
-bash install.sh
+(
+  set -e
+  dir="$(mktemp -d)"
+  cd "$dir"
+  curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
+  curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
+  cosign verify-blob --bundle install.sh.bundle \
+    --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    install.sh
+  bash install.sh
+)
 ```
 
 Requires [cosign](https://docs.sigstore.dev/system_config/installation/) — the last

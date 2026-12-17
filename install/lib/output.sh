@@ -16,8 +16,10 @@
 # state, and every name they read is defined by then, so they are safe under
 # install.sh's `set -u`.
 #
-# Keep changes to this file additive for one release: a piped `main` installer
-# loads the newest release's copy of it.
+# A script and its module share one verified ref (a pinned child fetches its own
+# tag's copy, a sibling checkout holds both). Version skew exists only across an
+# `update` re-exec between two releases, so keep changes to this file additive for
+# one release.
 
 say()  { clear_progress; printf '%s\n' "$*"; }
 ok()   { clear_progress; printf '  %s✓%s %s\n' "$GREEN" "$RESET" "$*"; }

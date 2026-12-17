@@ -3107,16 +3107,18 @@ ref_available() {
 # install/lib/<name>.sh modules (#1947) are loaded from the same ref this
 # script runs from, so a module can never come from a different ref than the
 # installer that needs it. load_install_libs runs once, AFTER the immutable
-# release pin below: an unpinned run that has no trusted sibling (piped, or a
-# lone downloaded file) only resolves the newest release and re-execs that
-# release's own install.sh, and loads no module itself — so main's installer
-# never needs a module the latest release lacks, and a latest release that
-# predates modules simply runs its monolithic installer. A script loads modules
-# in three cases, each from the ref that governs the rest of the run: a pinned
-# child (CENCI_REF is its exact watch/vX.Y.Z tag), a trusted sibling checkout,
-# or an explicit non-release ref such as main. docs/release-hygiene.md section
-# 8 records the model, its limits and the reason for the sibling trust rule
-# below.
+# release pin below: a run that has no trusted sibling (piped, or a lone
+# downloaded file) and is not already a pinned child loads no module itself. It
+# resolves the newest release (no ref) or takes the explicit release ref
+# (CENCI_REF is exactly watch/vX.Y.Z) and re-execs that release's own install.sh
+# — so main's installer never needs a module the chosen release lacks, and a
+# release that predates modules (the latest, or an older explicit tag) simply
+# runs its monolithic installer. A script loads modules in three cases, each
+# from the ref that governs the rest of the run: a pinned child (CENCI_REF is
+# its exact watch/vX.Y.Z tag and CENCI_PINNED_CHILD names the same tag), a
+# trusted sibling checkout, or an explicit non-release ref such as main.
+# docs/release-hygiene.md section 8 records the model, its limits and the
+# reason for the sibling trust rule below.
 #
 # INSTALL_SELF is this script's own path, captured at top level. A piped run
 # (`curl | bash`) has no BASH_SOURCE, so it stays empty and there is no sibling
@@ -3237,6 +3239,7 @@ fetch_install_lib() {
 		if ! validate_ref_format "$ref"; then
 			install_lib_die "invalid ref '${ref}' — refs may only contain letters, digits, '.', '_', '/', and '-' — ${retry_main}" "$tmp"
 		fi
+		clear_progress
 		printf 'Note: fetching install/lib/%s.sh unverified from %s (not a signed release tag)\n' "$name" "$ref" >&2
 		if ! curl -fsSL -o "$tmp" "https://raw.githubusercontent.com/${MARKETPLACE_REPO}/${ref}/install/lib/${name}.sh"; then
 			install_lib_die "could not download install/lib/${name}.sh from ref '${ref}' — retry, or use a published release tag" "$tmp"
@@ -3269,24 +3272,37 @@ fetch_install_lib() {
 #      is absent, empty or unreadable exits 1; an untrusted tree (a module that
 #      is not a regular file included), one that is not readable and
 #      searchable, or an empty one is ignored with a one-line stderr note whose
-#      last clause names what happens instead: the verified re-exec of the
-#      latest release's installer (CENCI_REF unset) or the module fetch.
-#   2. no sibling and CENCI_REF unset (piped, or a lone downloaded file): the
-#      same verified re-exec the pin block does. Resolve the newest release tag
-#      and exec_pinned_installer it, which dies on any tag that is not exactly
-#      watch/vX.Y.Z and on a run that is already a pinned child (the loop guard,
-#      refuse_pinned_reexec). The child has CENCI_REF set, so it never loops,
-#      loads its own module at that tag, and a latest release that predates
-#      modules runs as its own monolithic installer. This script fetches no
-#      module itself on this path.
-#   3. fetch_install_lib at the ref CENCI_REF names: a release tag is verified,
-#      anything else (main) is the explicit unverified raw opt-in.
+#      last clause names what happens instead: a verified re-exec of a release
+#      installer (case 2) or the module fetch (case 3).
+#   2. no sibling, and either CENCI_REF unset (piped, or a lone downloaded file)
+#      or CENCI_REF an exact release ref (watch/vX.Y.Z) that this script is not
+#      already the pinned child of (CENCI_PINNED_CHILD differs from it): the
+#      same verified re-exec the pin block does, so a script and its module
+#      always share one verified ref. With no ref, resolve the newest release
+#      tag; with one, take it. exec_pinned_installer dies on any tag that is not
+#      exactly watch/vX.Y.Z and on a run whose marker names a release tag other
+#      than the ref (the loop guard, refuse_pinned_reexec). The child has
+#      CENCI_REF and the marker set to the tag, so it never loops, loads its
+#      own module at that tag, and a release that predates modules (an older
+#      explicit tag, or a latest release from before the split) runs as its own
+#      monolithic installer. This script fetches no module itself on this path.
+#   3. fetch_install_lib at the ref CENCI_REF names: for the pinned child of a
+#      release tag the module is verified, for any other ref (main) it is the
+#      explicit unverified raw opt-in.
 # Afterwards every helper the module owns must exist, or the run exits 1.
 # Only the helpers the module defines are used after this point; the output
 # state they read (colours, TUI, PROGRESS) and die/step/clear_progress are
-# defined above and never reset here.
+# defined above and never reset here. A module is sourced INSIDE this function,
+# so load_install_libs's locals (name, ref, fn, state, ...) are visible to the
+# module while it loads, and a top-level `declare` in a module is function-local
+# here: a module must define functions, or use `declare -g` for state it keeps.
 load_install_libs() {
-	local name=output ref="" fn state="" self_dir="" script_dir="" lib_dir="" lib="" loaded=0 reason=""
+	local name=output ref="" fn state="" self_dir="" script_dir="" lib_dir="" lib="" loaded=0 reason="" how=fetch
+	if [ -z "$CENCI_REF" ]; then
+		how=latest
+	elif install_lib_release_ref "$CENCI_REF" && [ "${CENCI_PINNED_CHILD-}" != "$CENCI_REF" ]; then
+		how=ref
+	fi
 	if [ -n "${INSTALL_SELF-}" ] && [ -f "$INSTALL_SELF" ] && [ ! -L "$INSTALL_SELF" ] &&
 		self_dir="$(dirname -- "$INSTALL_SELF" 2>/dev/null)" && [ -n "$self_dir" ] &&
 		script_dir="$(CDPATH='' cd -P -- "$self_dir" 2>/dev/null && pwd -P)" && [ -n "$script_dir" ] &&
@@ -3309,20 +3325,28 @@ load_install_libs() {
 			*) reason="it is not owned by you, is writable by others, is a symlink or not a regular file, or find is missing" ;;
 			esac
 			if [ "$loaded" -eq 0 ]; then
-				if [ -z "$CENCI_REF" ]; then
-					printf 'Note: ignoring the install/lib beside %s (%s); re-executing the latest release installer instead\n' "$script_dir" "$reason" >&2
-				else
-					printf 'Note: ignoring the install/lib beside %s (%s); fetching install/lib/%s.sh instead\n' "$script_dir" "$reason" "$name" >&2
-				fi
+				clear_progress
+				case "$how" in
+				latest) printf 'Note: ignoring the install/lib beside %s (%s); re-executing the latest release installer instead\n' "$script_dir" "$reason" >&2 ;;
+				ref) printf 'Note: ignoring the install/lib beside %s (%s); re-executing the %s release installer instead\n' "$script_dir" "$reason" "$CENCI_REF" >&2 ;;
+				*) printf 'Note: ignoring the install/lib beside %s (%s); fetching install/lib/%s.sh instead\n' "$script_dir" "$reason" "$name" >&2 ;;
+				esac
 			fi
 		fi
 	fi
 	if [ "$loaded" -eq 0 ]; then
-		if [ -z "$CENCI_REF" ]; then
+		case "$how" in
+		latest)
 			refuse_pinned_reexec
 			ref="$(cenci_latest_ref)" || die "could not resolve the latest cenci release tag to install from (offline, or no release has been published yet) — retry, or set CENCI_REF=main (or pass --ref main) to install from main instead"
 			exec_pinned_installer "$ref"
-		fi
+			;;
+		ref)
+			# exec_pinned_installer's own refuse_pinned_reexec dies when the marker
+			# names a different release, so a child can never re-exec twice.
+			exec_pinned_installer "$CENCI_REF"
+			;;
+		esac
 		fetch_install_lib "$name" "$CENCI_REF"
 	fi
 	for fn in say ok detail_ok warn fail; do
@@ -4861,9 +4885,11 @@ fi
 
 # Library modules load here and nowhere earlier (#1947): only now does this
 # script know its own ref. An unpinned piped parent never reaches this line —
-# the block above re-execs the newest release's installer, and so does the loader
-# itself for a lone file with no trusted sibling; that installer loads its own
-# module at its own tag. say/ok/detail_ok/warn/fail exist from this line on.
+# the block above re-execs the newest release's installer. The loader does the
+# same, for the newest release or for an explicit release ref, when a script has
+# no trusted sibling and is not already the pinned child of its ref; that
+# installer loads its own module at its own tag. say/ok/detail_ok/warn/fail
+# exist from this line on.
 load_install_libs
 
 # Without a terminal, avoid long builds unless the caller asked for one.

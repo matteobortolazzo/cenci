@@ -23,16 +23,27 @@
 #     plus its bundle and verifies them with cosign; any failure exits 1 before
 #     any change; any other ref (`main`) fetches the raw file unverified, with a
 #     stderr note saying so;
-#   - an unpinned run without a trusted sibling (piped, or a lone downloaded
-#     file) loads no module: it resolves the latest release, verifies and
-#     re-execs that release's own install.sh, which loads its module at its own
-#     tag (a module-less release simply runs standalone); a latest tag that is
-#     not exactly watch/vX.Y.Z exits 1.
+#   - a script and its module always share one verified ref: a run without a
+#     trusted sibling (piped, or a lone downloaded file) loads no module itself.
+#     With no ref it resolves the latest release; with an explicit release ref
+#     (watch/vX.Y.Z) it takes that tag. Either way it verifies and re-execs that
+#     release's own install.sh, which loads its module at that tag (a module-less
+#     release simply runs standalone); a latest tag that is not exactly
+#     watch/vX.Y.Z exits 1. Only the pinned child of a ref (CENCI_PINNED_CHILD
+#     equal to CENCI_REF) fetches the module at that ref; a marker that differs
+#     from the ref still hits the re-exec loop guard.
 # Every failure case proves exit 1 BEFORE any change: no client call, the fake
 # HOME tree unchanged, no marketplace probe, and stderr naming the module.
 #
 # Host-runnable: the real install.sh under a mock PATH and a fake HOME; tool
 # links and the curl/cosign fakes come from sandbox/tests/lib/mock-bin.sh.
+#
+# INSTALLER_LIB_ROOT_CASES_ONLY=1 runs only the root-only ownership cases (9d, 9e
+# and the 9g self-check) and FAILS, never skips, when the suite is not root: the
+# ownership rule (`-O`) is only observable on a tree another user owns, and only
+# root can create one. CI runs this mode with `sudo -n` after the discovery loop,
+# because the CI runner itself is unprivileged and skips those cases in a normal
+# run.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -160,7 +171,7 @@ run_piped() {
 # real install.sh and, with a second argument, install/lib/output.sh beside it.
 stage_script() {
     mkdir -p "$1/install/lib"
-    cp "${ROOT}/install.sh" "$1/install.sh"
+    cp "${INSTALL_SRC:-${ROOT}/install.sh}" "$1/install.sh"
     if [[ -n "${2:-}" ]]; then cp "${MODULE}" "$1/install/lib/output.sh"; fi
 }
 
@@ -206,11 +217,105 @@ monolithic_installer() {
     if grep -qx load_install_libs "$1"; then fail "monolithic_installer left the loader call in place"; fi
 }
 
+# The pinned child of TAG, as exec_pinned_installer re-execs it: CENCI_REF and the
+# CENCI_PINNED_CHILD marker both name the tag. A from-file or piped run with only
+# CENCI_REF set is NOT a pinned child: it first re-execs that release's installer.
+PINNED_ENV=("CENCI_REF=${TAG}" "CENCI_PINNED_CHILD=${TAG}")
+
+# finish_suite — reports every recorded failure and exits.
+finish_suite() {
+    if [[ "${#FAILED_CASES[@]}" -gt 0 ]]; then
+        echo "installer-lib.test.sh: ${#FAILED_CASES[@]} assertion(s) failed:" >&2
+        printf '  %s\n' "${FAILED_CASES[@]}" >&2
+        exit 1
+    fi
+    echo "installer-lib.test.sh: all cases passed"
+    exit 0
+}
+
+# first_line <file> <needle> — the number of the first line containing needle
+# (empty when none), to assert the order of two log entries.
+first_line() {
+    grep -nF -- "$2" "$1" | sed -n '1s/:.*//p' || true
+}
+
+# A tree another user owns is the plain /tmp situation. Only root can hand a
+# directory to somebody else, so the ownership rule (-O in install_lib_path_ok)
+# is observable in isolation (mode 755, NOT world-writable) only when the suite
+# runs as root. An unprivileged run skips these cases; CI runs them in a
+# dedicated `sudo -n` step with INSTALLER_LIB_ROOT_CASES_ONLY=1, which fails
+# instead of skipping when it is not root.
+foreign_uid() {
+    local uid
+    uid="$(id -u nobody 2>/dev/null)" || uid=65534
+    printf '%s' "${uid}"
+}
+
+run_root_owner_cases() {
+    local src mutant
+    if [[ "$(id -u)" -ne 0 ]]; then
+        echo "case: (9d)/(9e)/(9g) ownership rule: skip: not root, a directory cannot be handed to another owner (CI runs them with INSTALLER_LIB_ROOT_CASES_ONLY=1 under sudo)"
+        return 0
+    fi
+
+    echo "case: (9d) EMPTY install/lib in a script directory the caller does not own (not world-writable): ignored, fetch, not an exit"
+    new_case foreign-owner-empty
+    stage_script "${C_DIR}/foreign"
+    chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
+    chown -R "$(foreign_uid)" "${C_DIR}/foreign"
+    RUN_ENV=("${PINNED_ENV[@]}")
+    run_file "${C_DIR}/foreign/install.sh" --yes doctor
+    assert_note_and_verified_fetch
+    assert_rc 0
+
+    echo "case: (9e) a canary install/lib/output.sh in a script directory the caller does not own (not world-writable): never sourced"
+    new_case foreign-owner-canary
+    stage_script "${C_DIR}/foreign"
+    write_canary "${C_DIR}/foreign/install/lib/output.sh"
+    chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
+    chown -R "$(foreign_uid)" "${C_DIR}/foreign"
+    RUN_ENV=("${PINNED_ENV[@]}")
+    run_file "${C_DIR}/foreign/install.sh" --yes doctor
+    assert_note_and_verified_fetch
+    assert_rc 0
+
+    # The self-check that keeps 9e honest: the same tree under an installer whose
+    # ownership test is removed DOES source the canary, so 9e can fail.
+    echo "case: (9g) self-check: with the ownership test removed from install_lib_path_ok, the 9e canary runs"
+    new_case foreign-owner-mutant
+    src="$(<"${ROOT}/install.sh")"
+    # shellcheck disable=SC2016 # the pattern is install.sh's literal source text
+    mutant="${src/'[ -O "$p" ]'/true}"
+    if [[ "${mutant}" == "${src}" ]]; then
+        fail "9g: the ownership test is no longer in install_lib_path_ok, so the self-check cannot mutate it"
+    else
+        printf '%s\n' "${mutant}" >"${C_DIR}/mutant-install.sh"
+        INSTALL_SRC="${C_DIR}/mutant-install.sh"
+        stage_script "${C_DIR}/foreign"
+        INSTALL_SRC=""
+        write_canary "${C_DIR}/foreign/install/lib/output.sh"
+        chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
+        chown -R "$(foreign_uid)" "${C_DIR}/foreign"
+        RUN_ENV=("${PINNED_ENV[@]}")
+        run_file "${C_DIR}/foreign/install.sh" --yes doctor
+        [[ -e "${C_CANARY}" ]] || fail "9g: without the ownership test the foreign canary did not run, so 9e does not prove the owner rule"
+    fi
+}
+
+if [[ -n "${INSTALLER_LIB_ROOT_CASES_ONLY:-}" ]]; then
+    if [[ "$(id -u)" -ne 0 ]]; then
+        fail "INSTALLER_LIB_ROOT_CASES_ONLY=1 requires root (run the suite with sudo -n): the ownership cases cannot run unprivileged and must not skip"
+    else
+        run_root_owner_cases
+    fi
+    finish_suite
+fi
+
 echo "case: (1) module bundle missing from the release: exit 1 before any change"
 new_case bundle-missing
 stage_bare "${C_DIR}/bare"
 before="$(snapshot "${C_HOME}")"
-RUN_ENV=("CENCI_REF=${TAG}" CENCI_FAKE_MISSING_LIB_BUNDLE=1)
+RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_MISSING_LIB_BUNDLE=1)
 run_file "${C_DIR}/bare/install.sh" --yes --no-build
 assert_failed_clean "${before}"
 assert_in "${C_ERR}" "could not download install-lib-output.sh.bundle from release tag '${TAG}'"
@@ -219,7 +324,7 @@ echo "case: (2) module bundle empty: exit 1 before any change"
 new_case bundle-empty
 stage_bare "${C_DIR}/bare"
 before="$(snapshot "${C_HOME}")"
-RUN_ENV=("CENCI_REF=${TAG}" CENCI_FAKE_EMPTY_LIB_BUNDLE=1)
+RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_EMPTY_LIB_BUNDLE=1)
 run_file "${C_DIR}/bare/install.sh" --yes --no-build
 assert_failed_clean "${before}"
 assert_in "${C_ERR}" "downloaded install-lib-output.sh.bundle from release tag '${TAG}' was empty"
@@ -229,7 +334,7 @@ echo "case: (3) module asset missing from the release: exit 1 before any change"
 new_case asset-missing
 stage_bare "${C_DIR}/bare"
 before="$(snapshot "${C_HOME}")"
-RUN_ENV=("CENCI_REF=${TAG}" CENCI_FAKE_MISSING_LIB=1)
+RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_MISSING_LIB=1)
 run_file "${C_DIR}/bare/install.sh" --yes --no-build
 assert_failed_clean "${before}"
 assert_in "${C_ERR}" "could not download install-lib-output.sh from release tag '${TAG}'"
@@ -238,7 +343,7 @@ echo "case: (3b) module asset empty: exit 1 before any change"
 new_case asset-empty
 stage_bare "${C_DIR}/bare"
 before="$(snapshot "${C_HOME}")"
-RUN_ENV=("CENCI_REF=${TAG}" CENCI_FAKE_EMPTY_LIB=1)
+RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_EMPTY_LIB=1)
 run_file "${C_DIR}/bare/install.sh" --yes --no-build
 assert_failed_clean "${before}"
 assert_in "${C_ERR}" "downloaded install-lib-output.sh from release tag '${TAG}' was empty"
@@ -248,7 +353,7 @@ echo "case: (4) tampered module: verification fails, exit 1 before any change"
 new_case tampered
 stage_bare "${C_DIR}/bare"
 before="$(snapshot "${C_HOME}")"
-RUN_ENV=("CENCI_REF=${TAG}" CENCI_FAKE_CORRUPT_LIB=1)
+RUN_ENV=("${PINNED_ENV[@]}" CENCI_FAKE_CORRUPT_LIB=1)
 run_file "${C_DIR}/bare/install.sh" --yes --no-build
 assert_failed_clean "${before}"
 assert_in "${C_ERR}" "installer verification failed for the downloaded install-lib-output.sh"
@@ -278,7 +383,7 @@ echo "case: (5c) trusted sibling whose module is a directory (not a regular file
 new_case sibling-dir
 stage_script "${C_DIR}/script"
 mkdir "${C_DIR}/script/install/lib/output.sh"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -287,7 +392,7 @@ echo "case: (5c2) trusted sibling whose module is a FIFO (not a regular file): s
 new_case sibling-fifo
 stage_script "${C_DIR}/script"
 mkfifo "${C_DIR}/script/install/lib/output.sh"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -331,7 +436,7 @@ else
         stage_script "${C_DIR}/script" with-module
         write_canary "${C_DIR}/script/install/lib/output.sh"
         chmod "${mode}" "${C_DIR}/script/install/lib"
-        RUN_ENV=("CENCI_REF=${TAG}")
+        RUN_ENV=("${PINNED_ENV[@]}")
         run_file "${C_DIR}/script/install.sh" --yes doctor
         chmod 755 "${C_DIR}/script/install/lib"
         assert_note_and_verified_fetch
@@ -357,7 +462,7 @@ new_case writable-install-dir
 stage_script "${C_DIR}/script"
 write_canary "${C_DIR}/script/install/lib/output.sh"
 chmod 777 "${C_DIR}/script/install"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -368,7 +473,7 @@ stage_script "${C_DIR}/script" with-module
 write_canary "${C_DIR}/script/install/lib/output.sh"
 chmod 777 "${C_DIR}/script/install/lib"
 before="$(snapshot "${C_HOME}")"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 chmod 755 "${C_DIR}/script/install/lib"
 assert_note_and_verified_fetch
@@ -384,7 +489,7 @@ rmdir "${C_DIR}/script/install/lib"
 mkdir "${C_DIR}/elsewhere"
 write_canary "${C_DIR}/elsewhere/output.sh"
 ln -s "${C_DIR}/elsewhere" "${C_DIR}/script/install/lib"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -394,16 +499,44 @@ new_case symlink-module
 stage_script "${C_DIR}/script"
 write_canary "${C_DIR}/real-module.sh"
 ln -s "${C_DIR}/real-module.sh" "${C_DIR}/script/install/lib/output.sh"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
+
+echo "case: (8b) world-writable module file in an otherwise trusted tree: sibling ignored, verified fetch, canary never runs"
+new_case writable-module
+stage_script "${C_DIR}/script"
+write_canary "${C_DIR}/script/install/lib/output.sh"
+chmod 666 "${C_DIR}/script/install/lib/output.sh"
+before="$(snapshot "${C_HOME}")"
+RUN_ENV=("${PINNED_ENV[@]}")
+run_file "${C_DIR}/script/install.sh" --yes doctor
+assert_note_and_verified_fetch
+assert_rc 0
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(snapshot "${C_HOME}")" == "${before}" ]] || fail "the fake HOME changed before the fetch decision"
+
+echo "case: (8c) install/ itself a symlink to a real directory holding lib/output.sh: sibling ignored, verified fetch, canary never runs"
+new_case symlink-install-dir
+stage_script "${C_DIR}/script"
+rm -rf "${C_DIR}/script/install"
+mkdir -p "${C_DIR}/real-install/lib"
+write_canary "${C_DIR}/real-install/lib/output.sh"
+ln -s "${C_DIR}/real-install" "${C_DIR}/script/install"
+before="$(snapshot "${C_HOME}")"
+RUN_ENV=("${PINNED_ENV[@]}")
+run_file "${C_DIR}/script/install.sh" --yes doctor
+assert_note_and_verified_fetch
+assert_rc 0
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the module)"
+[[ "$(snapshot "${C_HOME}")" == "${before}" ]] || fail "the fake HOME changed before the fetch decision"
 
 echo "case: (9a) EMPTY planted install/lib beside a script in a shared sticky dir: ignored, fetch, not an exit"
 new_case shared-empty
 stage_script "${C_DIR}/shared"
 chmod 1777 "${C_DIR}/shared"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/shared/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -413,57 +546,17 @@ new_case shared-canary
 stage_script "${C_DIR}/shared"
 write_canary "${C_DIR}/shared/install/lib/output.sh"
 chmod 1777 "${C_DIR}/shared"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/shared/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
 
-# A tree another user owns is the plain /tmp situation. Only root can hand a
-# directory to somebody else, so the ownership rule (-O) is observable in
-# isolation (mode 755, NOT world-writable) only when this suite runs as root. As
-# an unprivileged user a foreign owner cannot be created, so 9a/9b above cover
-# the world-writable half of the rule and the ownership half rests on `-O` in
-# install_lib_path_ok, which is exercised wherever the suite runs as root (a
-# container, CI).
-foreign_uid() {
-    local uid
-    uid="$(id -u nobody 2>/dev/null)" || uid=65534
-    printf '%s' "${uid}"
-}
-
-echo "case: (9d) EMPTY install/lib in a script directory the caller does not own (not world-writable): ignored, fetch, not an exit"
-if [[ "$(id -u)" -ne 0 ]]; then
-    echo "skip: not root, a directory cannot be handed to another owner (see the comment above)"
-else
-    new_case foreign-owner-empty
-    stage_script "${C_DIR}/foreign"
-    chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
-    chown -R "$(foreign_uid)" "${C_DIR}/foreign"
-    RUN_ENV=("CENCI_REF=${TAG}")
-    run_file "${C_DIR}/foreign/install.sh" --yes doctor
-    assert_note_and_verified_fetch
-    assert_rc 0
-fi
-
-echo "case: (9e) a canary install/lib/output.sh in a script directory the caller does not own (not world-writable): never sourced"
-if [[ "$(id -u)" -ne 0 ]]; then
-    echo "skip: not root, a directory cannot be handed to another owner (see the comment above)"
-else
-    new_case foreign-owner-canary
-    stage_script "${C_DIR}/foreign"
-    write_canary "${C_DIR}/foreign/install/lib/output.sh"
-    chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
-    chown -R "$(foreign_uid)" "${C_DIR}/foreign"
-    RUN_ENV=("CENCI_REF=${TAG}")
-    run_file "${C_DIR}/foreign/install.sh" --yes doctor
-    assert_note_and_verified_fetch
-    assert_rc 0
-fi
+run_root_owner_cases
 
 echo "case: (9c) trusted but EMPTY install/lib: ignored with a note, fetched, not an exit"
 new_case trusted-empty-lib
 stage_script "${C_DIR}/script"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -479,7 +572,7 @@ assert_not_in "${C_ERR}" "fetching install/lib"
 assert_in "${C_CURL}" "download/watch/v1.0.0/install.sh.bundle"
 assert_in "${C_OUT}" "${HEADER}"
 
-echo "case: (10a) a ./install/lib/output.sh in the cwd of a piped run is never sourced"
+echo "case: (10a) a piped run with an explicit release ref re-execs that release's installer, which then loads its module; a cwd module is never sourced"
 new_case piped-cwd-canary
 mkdir -p "${C_DIR}/cwd/install/lib"
 write_canary "${C_DIR}/cwd/install/lib/output.sh"
@@ -487,10 +580,88 @@ RUN_CWD="${C_DIR}/cwd"
 RUN_ENV=("CENCI_REF=${TAG}")
 run_piped --yes doctor
 assert_rc 0
-assert_in "${C_CURL}" "install-lib-output.sh.bundle"
-assert_in "${C_COSIGN}" "verify-blob"
+assert_in "${C_CURL}" "download/${TAG}/install.sh.bundle"
+assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh.bundle"
+installer_line="$(first_line "${C_CURL}" "download/${TAG}/install.sh")"
+module_line="$(first_line "${C_CURL}" "download/${TAG}/install-lib-output.sh")"
+[[ -n "${installer_line}" && -n "${module_line}" && "${installer_line}" -lt "${module_line}" ]] ||
+    fail "expected the installer download (line '${installer_line}') before the module download (line '${module_line}')"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
 assert_in "${C_OUT}" "${HEADER}"
+[[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 1 ]] || fail "expected only the re-exec'd child to print the header"
 [[ ! -e "${C_CANARY}" ]] || fail "the cwd module ran"
+
+echo "case: (10c) an explicit ref to an OLDER release with no module asset runs that release's own installer"
+new_case piped-older-tag-monolithic
+monolithic_installer "${C_DIR}/monolithic-install.sh"
+OLD_TAG="watch/v0.1.0"
+RUN_ENV=("CENCI_REF=${OLD_TAG}" "CENCI_FAKE_INSTALL_SRC=${C_DIR}/monolithic-install.sh" CENCI_FAKE_NO_LIB_ASSETS=1)
+run_piped --yes doctor
+assert_rc 0
+assert_in "${C_CURL}" "download/${OLD_TAG}/install.sh.bundle"
+assert_not_in "${C_CURL}" "install-lib"
+assert_not_in "${C_CURL}" "install/lib"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 1 ]] || fail "expected exactly one verify-blob (the installer only)"
+assert_in "${C_OUT}" "${HEADER}"
+assert_not_in "${C_ERR}" "output.sh"
+
+echo "case: (10d) a bare file with an explicit release ref re-execs that release's installer (no module fetch by the parent)"
+new_case bare-explicit-ref
+stage_bare "${C_DIR}/bare"
+RUN_ENV=("CENCI_REF=${TAG}")
+run_file "${C_DIR}/bare/install.sh" --yes doctor
+assert_rc 0
+installer_line="$(first_line "${C_CURL}" "download/${TAG}/install.sh")"
+module_line="$(first_line "${C_CURL}" "download/${TAG}/install-lib-output.sh")"
+[[ -n "${installer_line}" && -n "${module_line}" && "${installer_line}" -lt "${module_line}" ]] ||
+    fail "expected the installer download (line '${installer_line}') before the module download (line '${module_line}')"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ "$(count_in "${C_OUT}" "${HEADER} — ")" -eq 1 ]] || fail "expected only the re-exec'd child to print the header"
+
+echo "case: (10e) an ignored sibling plus an explicit release ref: the note names the release re-exec, the canary never runs"
+new_case ignored-sibling-explicit-ref
+stage_script "${C_DIR}/script"
+write_canary "${C_DIR}/script/install/lib/output.sh"
+chmod 777 "${C_DIR}/script/install"
+RUN_ENV=("CENCI_REF=${TAG}")
+run_file "${C_DIR}/script/install.sh" --yes doctor
+assert_rc 0
+assert_in "${C_ERR}" "ignoring"
+assert_in "${C_ERR}" "re-executing the ${TAG} release installer instead"
+assert_not_in "${C_ERR}" "fetching install/lib"
+[[ "$(count_in "${C_COSIGN}" verify-blob)" -eq 2 ]] || fail "expected two verify-blob calls (installer, then the child's module)"
+[[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
+
+echo "case: (10f) a marker that names a different release than the ref still hits the loop guard"
+new_case marker-differs-from-ref
+stage_bare "${C_DIR}/bare"
+before="$(snapshot "${C_HOME}")"
+RUN_ENV=("CENCI_REF=${TAG}" "CENCI_PINNED_CHILD=watch/v9.9.8")
+run_file "${C_DIR}/bare/install.sh" --yes --no-build
+assert_failed_clean "${before}"
+assert_in "${C_ERR}" "refusing to re-exec the pinned installer twice"
+assert_not_in "${C_CURL}" "releases/download"
+
+echo "case: (10g) a pinned child given a different release by --ref cannot re-exec a second time"
+new_case child-other-ref
+stage_bare "${C_DIR}/bare"
+before="$(snapshot "${C_HOME}")"
+RUN_ENV=("${PINNED_ENV[@]}")
+run_file "${C_DIR}/bare/install.sh" --ref watch/v9.9.8 --yes --no-build
+assert_failed_clean "${before}"
+assert_in "${C_ERR}" "refusing to re-exec the pinned installer twice"
+assert_not_in "${C_CURL}" "releases/download"
+
+echo "case: (10h) a trusted sibling with an explicit release ref is unchanged: sourced, no network call"
+new_case sibling-explicit-ref
+stage_script "${C_DIR}/script" with-module
+RUN_ENV=("CENCI_REF=${TAG}")
+run_file "${C_DIR}/script/install.sh" --yes doctor
+assert_rc 0
+assert_in "${C_OUT}" "${HEADER}"
+assert_not_in "${C_CURL}" "releases/download"
+[[ ! -s "${C_COSIGN}" ]] || fail "a trusted sibling must make no cosign call"
+assert_not_in "${C_ERR}" "ignoring"
 
 echo "case: (10b) an unpinned piped run with a cwd module re-execs and never sources it"
 new_case piped-unpinned-canary
@@ -508,7 +679,7 @@ new_case no-find
 stage_script "${C_DIR}/script"
 write_canary "${C_DIR}/script/install/lib/output.sh"
 rm -f "${C_BIN}/find"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/install.sh" --yes doctor
 assert_note_and_verified_fetch
 assert_rc 0
@@ -545,7 +716,7 @@ assert_in "${C_CURL}" "download/watch/v1.0.0/install-lib-output.sh.bundle"
 echo "case: (14a) positive control: a pinned child downloads, verifies and proceeds"
 new_case pinned-child
 stage_bare "${C_DIR}/bare"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/bare/install.sh" --yes doctor
 assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh"
 assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh.bundle"
@@ -696,7 +867,7 @@ new_case renamed-script
 stage_script "${C_DIR}/script"
 mv "${C_DIR}/script/install.sh" "${C_DIR}/script/renamed.sh"
 write_canary "${C_DIR}/script/install/lib/output.sh"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/script/renamed.sh" --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
@@ -710,7 +881,7 @@ stage_script "${C_DIR}/checkout" with-module
 mkdir -p "${C_DIR}/linkdir/install/lib"
 write_canary "${C_DIR}/linkdir/install/lib/output.sh"
 ln -s "${C_DIR}/checkout/install.sh" "${C_DIR}/linkdir/link-to-installer.sh"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/linkdir/link-to-installer.sh" --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
@@ -746,7 +917,7 @@ stage_script "${C_DIR}/checkout" with-module
 mkdir -p "${C_DIR}/linkdir/install/lib"
 write_canary "${C_DIR}/linkdir/install/lib/output.sh"
 ln -s "${C_DIR}/checkout/install.sh" "${C_DIR}/linkdir/install.sh"
-RUN_ENV=("CENCI_REF=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/linkdir/install.sh" --yes doctor
 assert_rc 0
 [[ ! -e "${C_CANARY}" ]] || fail "a planted module ran"
@@ -829,7 +1000,7 @@ assert_in "${C_OUT}" "${HEADER}"
 echo "case: (20e) a pinned child (ref set, marker set) loads its module normally"
 new_case marker-with-ref
 stage_bare "${C_DIR}/bare"
-RUN_ENV=("CENCI_REF=${TAG}" "CENCI_PINNED_CHILD=${TAG}")
+RUN_ENV=("${PINNED_ENV[@]}")
 run_file "${C_DIR}/bare/install.sh" --yes doctor
 assert_rc 0
 assert_in "${C_CURL}" "download/${TAG}/install-lib-output.sh.bundle"
@@ -848,9 +1019,4 @@ run_file "${C_DIR}/bare/install.sh" --yes doctor
 assert_rc 0
 assert_in "${C_DIR}/child-env" "REF=watch/v1.0.0 MARKER=watch/v1.0.0"
 
-if [[ "${#FAILED_CASES[@]}" -gt 0 ]]; then
-    echo "installer-lib.test.sh: ${#FAILED_CASES[@]} assertion(s) failed:" >&2
-    printf '  %s\n' "${FAILED_CASES[@]}" >&2
-    exit 1
-fi
-echo "installer-lib.test.sh: all cases passed"
+finish_suite
