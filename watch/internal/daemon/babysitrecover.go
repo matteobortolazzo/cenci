@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"log"
-	"slices"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
@@ -44,20 +43,19 @@ type babysitRecoverResult struct {
 // startBabysitRecovery begins one scan, unless the seam is not installed or the previous
 // scan has not been applied yet. It runs on the loop.
 func (d *Daemon) startBabysitRecovery() {
-	if d.babysitRecover == nil || d.babysitRecoverInFlight {
+	if d.babysitRecover == nil {
 		return
 	}
 	scan := d.babysitRecover
-	results := d.babysitRecoverResults
-	d.babysitRecoverInFlight = true
-	d.babysitRecoverStarted = d.now()
-	d.runOffLoop(babysitRecoverTimeout, func(ctx context.Context) {
-		var res babysitRecoverResult
-		// Sent in a defer so the loop's in-flight flag always clears; the channel's
-		// capacity of 1 means this never blocks, even after the loop has exited.
-		defer func() { results <- res }()
-		res.report, res.err = scan(ctx)
-	})
+	started := runPass(d, babysitRecoverTimeout, &d.babysitRecoverInFlight, d.babysitRecoverResults,
+		func(ctx context.Context) babysitRecoverResult {
+			report, err := scan(ctx)
+			return babysitRecoverResult{report: report, err: err}
+		},
+		func(err error) babysitRecoverResult { return babysitRecoverResult{err: err} })
+	if started {
+		d.babysitRecoverStarted = d.now()
+	}
 }
 
 // tickBabysitRecovery is the interval tick: it starts a scan, or, with one still in
@@ -118,19 +116,13 @@ func (d *Daemon) finishBabysitRecovery(res babysitRecoverResult) {
 func (d *Daemon) applyBabysitRecovery(res babysitRecoverResult) {
 	d.babysitRecoverInFlight = false
 	d.babysitRecoverOverrun = false
+	logOnce(&d.babysitRecoverErr, res.err, "babysit-recovery: scan failed, keeping the previous summary: %v")
 	if res.err != nil {
-		if msg := res.err.Error(); msg != d.babysitRecoverErr {
-			log.Printf("babysit-recovery: scan failed, keeping the previous summary: %v", res.err)
-			d.babysitRecoverErr = msg
-		}
 		d.markBabysitRecoveryStale()
 		return
 	}
-	d.babysitRecoverErr = ""
 	next := babysitRecoverySummary(res.report)
-	prev := d.babysitRecovery
-	if prev != nil && prev.Pending == next.Pending && prev.Recovered == next.Recovered && prev.Blocked == next.Blocked &&
-		prev.Stale == next.Stale && slices.Equal(prev.Entries, next.Entries) {
+	if d.babysitRecovery.Equal(next) {
 		return
 	}
 	d.babysitRecovery = next

@@ -128,15 +128,14 @@ func (d *Daemon) startWorktreeCleanup() {
 	snap := d.buildSnapshot()
 	deps := d.worktreeSeams(&snap)
 	deps.windowDirs = d.worktreeWindowDirs()
-	results := d.worktreeEvalResults
-	d.worktreeInFlight = true
-	d.runOffLoop(worktreeCleanupPassTimeout, func(ctx context.Context) {
-		var res worktreeEvalResult
-		// Sent in a defer so the loop's in-flight flag always clears; the channel's
-		// capacity of 1 means this never blocks, even after the loop has exited.
-		defer func() { results <- res }()
-		res = evaluateWorktreeCleanup(ctx, deps)
-	})
+	// A zero result has nothing to remove and still leads to finishWorktreeCleanup, so
+	// a panicking evaluation costs only this pass.
+	runPass(d, worktreeCleanupPassTimeout, &d.worktreeInFlight, d.worktreeEvalResults,
+		func(ctx context.Context) worktreeEvalResult { return evaluateWorktreeCleanup(ctx, deps) },
+		func(err error) worktreeEvalResult {
+			log.Printf("worktree-cleanup: evaluation failed: %s", logText(err.Error()))
+			return worktreeEvalResult{}
+		})
 }
 
 // worktreeWindowDirs lists the distinct repo dirs the tracked windows were launched

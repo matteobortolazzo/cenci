@@ -575,13 +575,11 @@ func (d *Daemon) startWindowCleanup() {
 		inventory: d.cleanupInventory,
 		verbose:   d.cfg.Verbose,
 	}
-	results := d.cleanupResults
-	d.cleanupInFlight = true
-	d.runOffLoop(windowCleanupPassTimeout, func(ctx context.Context) {
-		var res windowCleanupResult
-		// Sent in a defer so the loop's in-flight flag always clears; the channel's
-		// capacity of 1 means this never blocks, even after the loop has exited.
-		defer func() { results <- res }()
-		res = runCleanupPass(ctx, deps, snap)
-	})
+	// A zero result closes nothing, so a panicking pass costs only this pass.
+	runPass(d, windowCleanupPassTimeout, &d.cleanupInFlight, d.cleanupResults,
+		func(ctx context.Context) windowCleanupResult { return runCleanupPass(ctx, deps, snap) },
+		func(err error) windowCleanupResult {
+			log.Printf("window-cleanup: pass failed: %s", logText(err.Error()))
+			return windowCleanupResult{}
+		})
 }
