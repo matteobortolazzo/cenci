@@ -3090,7 +3090,9 @@ load_install_libs() {
 		done
 	fi
 	for name in "${INSTALL_LIB_MODULES[@]}"; do
-		for fn in $(install_lib_expected_fns "$name"); do
+		# A failed or empty list must never pass as "nothing to check".
+		list="$(install_lib_expected_fns "$name")" && [ -n "$list" ] || die "install library ${name}.sh has no expected-function list — nothing was changed"
+		for fn in $list; do
 			declare -F "$fn" >/dev/null || die "install library ${name}.sh did not define ${fn}() — retry, or use a published release tag"
 		done
 	done
