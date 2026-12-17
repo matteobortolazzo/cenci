@@ -371,6 +371,8 @@ else
     "the promote job must only promote a release carrying the release-verified.txt marker"
   block_contains "$PROMOTE_JOB" 'TARGET="$cand"' \
     "the promote job must promote the selected candidate (TARGET), not blindly its own tag"
+  block_contains "$PROMOTE_JOB" 'if [ "$own_unverified" -eq 1 ]; then' \
+    "the promote job must re-read the selection once when this run's own tag is a candidate whose marker is not visible yet"
   block_contains "$PROMOTE_JOB" 'gh release edit "$TARGET" --latest' \
     "the promote job must mark the selected release latest with gh release edit --latest"
   [[ "$PROMOTE_JOB" != *'gh release edit "$TAG"'* ]] ||
@@ -468,6 +470,16 @@ if [[ -n "$PUBLISH_LINE" ]]; then
     (( DELETE_LINE < UPLOAD_LINE )) ||
       fail "the stale marker must be deleted (line ${DELETE_LINE}) before the existing release's assets are replaced (line ${UPLOAD_LINE})"
   fi
+  # The publish step names the marker only to remove a stale one: it must never
+  # be an asset of this step (an unverified release would then look promotable).
+  # Outside comments, the only lines naming it are the stale-marker listing check
+  # and the delete itself.
+  MARKER_NAMERS="$(grep -vE '^[[:space:]]*#' <<<"$PUBLISH_BLOCK" | grep -F 'release-verified.txt' |
+    grep -vF "grep -qxF 'release-verified.txt' <<<\"\$existing\"" | grep -vF 'gh release delete-asset "$TAG" release-verified.txt --yes' || true)"
+  [[ -z "$MARKER_NAMERS" ]] ||
+    fail "the publish step must not upload or create with release-verified.txt — only the final step of the release job adds it (offending: ${MARKER_NAMERS//$'\n'/|})"
+  block_contains "$PUBLISH_BLOCK" "grep -qxF 'release-verified.txt' <<<\"\$existing\"" \
+    "the publish step must delete the stale marker only on an exact (-x) name match in the release's asset listing"
 fi
 
 # ── dispatch input shape: the concurrency group is computed from the raw
@@ -574,6 +586,10 @@ case "$1 $2" in
     ;;
   "release view")
     f="$FX/view-${3//\//_}.json"
+    # view-first-<tag>.json answers the FIRST read of that release only (a stale
+    # read right after the marker upload), then the regular view file takes over.
+    first="$FX/view-first-${3//\//_}.json"
+    if [[ -f "$first" ]]; then mv "$first" "$first.used"; f="$first.used"; fi
     [[ -f "$f" ]] || { echo "release not found" >&2; exit 1; }
     jq -r "$jqexpr" "$f"
     ;;
@@ -831,6 +847,33 @@ else
   expect_failed "own tag newer than latest but unverified"
   expect_no_edit "own tag newer than latest but unverified: an unverified release must not be promoted"
   expect_no_out "promoted=false" "own tag newer than latest but unverified: a failure must not be reported as a quiet skip"
+  # The own-tag marker read is retried exactly once (one sleep, two reads of the
+  # own release) before the tag is treated as unverified.
+  [[ "$(grep -c '^sleep ' "$FX/calls.log")" -eq 1 ]] ||
+    fail "own tag unverified: the marker must be re-read once after one sleep (got $(grep -c '^sleep ' "$FX/calls.log") sleeps)"
+  [[ "$(grep -c '^gh release view watch/v2.12.0 ' "$FX/calls.log")" -eq 2 ]] ||
+    fail "own tag unverified: the own release must be read exactly twice (got $(grep -c '^gh release view watch/v2.12.0 ' "$FX/calls.log"))"
+
+  # The own tag's marker is not visible on the first read (a stale read right
+  # after the release job uploaded it) but is on the second: promote, not fail.
+  new_fx own-marker-stale-read
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  echo '{"assets":[{"name":"install.sh"}]}' > "$FX/view-first-watch_v2.12.0.json"
+  run_promote watch/v2.12.0
+  expect_rc 0 "own marker stale: a marker visible on the re-read must promote, not turn the run red"
+  expect_edit watch/v2.12.0 "own marker stale: the release whose marker appeared on the re-read must be promoted"
+  expect_out "promoted=true" "own marker stale: promoted=true expected"
+  [[ "$(grep -c '^gh release view watch/v2.12.0 ' "$FX/calls.log")" -eq 2 ]] ||
+    fail "own marker stale: the own release must be read exactly twice"
+
+  # A tag that is verified on the first read pays no retry at all.
+  new_fx own-marker-visible
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "own marker visible: run must succeed"
+  [[ "$(grep -c '^sleep ' "$FX/calls.log")" -eq 0 ]] || fail "own marker visible: a marker seen on the first read must not sleep"
 
   # A latest release that is not a watch/v* tag is not comparable: it counts as
   # none (read before the edit and after it alike).
@@ -919,7 +962,19 @@ cat > "$REL_BIN/gh" <<'STUB'
 # when the install-lib-* pattern was requested, into the -D directory.
 echo "gh $*" >> "$CALLS"
 case "$1 $2" in
-  "release view" | "release delete-asset" | "release upload" | "release create") exit 0 ;;
+  "release delete-asset" | "release upload" | "release create") exit 0 ;;
+  "release view")
+    # GH_NO_RELEASE=1: the release does not exist (publish takes the create path).
+    # GH_EXISTING_ASSETS=<newline-separated names>: the release's asset listing,
+    # served through the real --jq expression the step passes.
+    [[ -z "${GH_NO_RELEASE:-}" ]] || { echo "release not found" >&2; exit 1; }
+    jqexpr="."
+    args=("$@")
+    for ((i = 0; i < ${#args[@]}; i++)); do
+      [[ "${args[i]}" == "--jq" ]] && jqexpr="${args[i + 1]}"
+    done
+    jq -Rn --arg names "${GH_EXISTING_ASSETS:-}" '{assets: [$names | split("\n")[] | select(. != "") | {name: .}]}' | jq -r "$jqexpr"
+    ;;
   "release download")
     dir=""
     patterns=""
@@ -945,7 +1000,16 @@ case "$1 $2" in
   *) echo "unexpected gh call: $*" >&2; exit 2 ;;
 esac
 STUB
-chmod +x "$REL_BIN/cosign" "$REL_BIN/gh"
+cat > "$REL_BIN/git" <<'STUB'
+#!/usr/bin/env bash
+# The publish step's only git call is the previous-tag lookup for the release
+# notes; GIT_TAGS is what `git tag -l 'watch/v*' --sort=-v:refname` prints.
+echo "git $*" >> "$CALLS"
+if [[ "$1 $2" == "tag -l" ]]; then printf '%s' "${GIT_TAGS:-}"; exit 0; fi
+echo "unexpected git call: $*" >&2
+exit 2
+STUB
+chmod +x "$REL_BIN/cosign" "$REL_BIN/gh" "$REL_BIN/git"
 
 SIGN_INSTALL_SCRIPT="$HARNESS_DIR/sign-install.sh"
 extract_run "$RELEASE" '- name: Sign install.sh with cosign' > "$SIGN_INSTALL_SCRIPT"
@@ -992,6 +1056,33 @@ count_calls() { grep -c -- "$1" "$CALLS" || true; }
 # gh_upload_has <asset>: the publish step's `gh release upload` asset list names it.
 gh_upload_has() { local line; line="$(grep '^gh release upload ' "$CALLS")"; [[ " ${line} " == *" $1 "* ]]; }
 gh_upload_has_lib() { local line; line="$(grep '^gh release upload ' "$CALLS")"; [[ "$line" == *" install-lib-"* ]]; }
+# call_line <exact call>: the 1-based line of that call in the call log, or empty.
+call_line() { grep -nxF -- "$1" "$CALLS" | sed -n 1p | cut -d: -f1; }
+# stage_dist: the GoReleaser output the publish step globs into the asset list.
+EXPECTED_DIST="watch/dist/cenci_darwin_arm64.tar.gz watch/dist/cenci_linux_amd64.tar.gz watch/dist/checksums.txt watch/dist/checksums.txt.bundle"
+stage_dist() {
+  mkdir -p "$CK/watch/dist"
+  local f
+  for f in cenci_linux_amd64.tar.gz cenci_darwin_arm64.tar.gz checksums.txt checksums.txt.bundle; do echo "$f" > "$CK/watch/dist/$f"; done
+}
+# expect_marker_not_published <label>: neither a create nor an upload names the
+# verified marker — only the final step of the release job may upload it.
+expect_marker_not_published() {
+  ! grep -E '^gh release (upload|create) ' "$CALLS" | grep -qF 'release-verified.txt' ||
+    fail "$1: the publish step must never upload or create with release-verified.txt — the marker is added only after verification"
+}
+# expect_installer_verified_from_download <label>: the install.sh verify-blob
+# targets the file `gh release download` fetched into -D <dir> (with its bundle
+# from the same dir), never the checked-out local install.sh.
+expect_installer_verified_from_download() {
+  local d
+  d="$(grep '^gh release download ' "$CALLS" | sed -n 's/.* -D \([^ ]*\) .*/\1/p' | sed -n 1p)"
+  [[ "$d" == /* ]] || { fail "$1: could not find the verify step's download directory in the call log"; return; }
+  grep -qxF -- "cosign verify-blob --bundle ${d}/install.sh.bundle --certificate-identity-regexp ^https://example.test/.*\$ --certificate-oidc-issuer https://token.actions.githubusercontent.com ${d}/install.sh" "$CALLS" ||
+    fail "$1: cosign must verify the DOWNLOADED ${d}/install.sh against ${d}/install.sh.bundle (calls: $(grep '^cosign verify-blob' "$CALLS" | tr '\n' '|'))"
+  ! grep -qE '^cosign verify-blob .* (\./)?install\.sh$' "$CALLS" ||
+    fail "$1: cosign must not verify the local checkout's install.sh — it verifies the published copy"
+}
 
 for s in "$SIGN_INSTALL_SCRIPT" "$SIGN_MODULES_SCRIPT" "$PUBLISH_SCRIPT" "$VERIFY_SCRIPT"; do
   [[ -s "$s" ]] || fail "could not extract $(basename "$s") from the workflow for the module behavioural tests"
@@ -1018,6 +1109,8 @@ if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCR
   [[ "$(count_calls '^cosign verify-blob ')" -eq 1 ]] ||
     fail "pre-module: cosign must verify exactly one blob (install.sh), got $(count_calls '^cosign verify-blob ')"
   [[ "$(count_calls '^cosign verify-blob .*install-lib-')" -eq 0 ]] || fail "pre-module: cosign must not verify any module"
+  expect_installer_verified_from_download "pre-module"
+  expect_marker_not_published "pre-module"
 
   # install/lib present but no loader in install.sh (this PR's shape): the
   # module is signed, published and verified like any other.
@@ -1041,6 +1134,7 @@ if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCR
   run_rstep "$VERIFY_SCRIPT"; step_ok "modules without loader: the verify step must succeed"
   [[ "$(count_calls "^gh release download .*-p install-lib-\\*")" -eq 1 ]] ||
     fail "modules without loader: the verify step must download the published install-lib-* assets"
+  expect_installer_verified_from_download "modules without loader"
   grep -qE '^cosign verify-blob .*install-lib-output\.sh\.bundle .*install-lib-output\.sh$' "$CALLS" ||
     fail "modules without loader: the verify step must cosign-verify install-lib-output.sh against its bundle"
   # Each module is verified against its OWN re-downloaded bundle, with the
@@ -1068,6 +1162,56 @@ if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCR
   run_rstep "$PUBLISH_SCRIPT"; step_ok "loader with a module: the publish step must succeed"
   gh_upload_has install-lib-output.sh || fail "loader with a module: the publish asset list must contain install-lib-output.sh"
   run_rstep "$VERIFY_SCRIPT"; step_ok "loader with a module: the verify step must succeed"
+  expect_installer_verified_from_download "loader with a module"
+
+  # The publish step's two paths, run for real with two modules and staged
+  # GoReleaser output. EXPECTED_ASSETS is the asset list in the workflow's own
+  # order: release tarballs, checksums and its bundle, install.sh and its bundle,
+  # then the modules, then their bundles. The verified marker is on none of them.
+  EXPECTED_ASSETS="${EXPECTED_DIST} install.sh install.sh.bundle install-lib-output.sh install-lib-retry.sh install-lib-output.sh.bundle install-lib-retry.sh.bundle"
+  stage_publish() { new_checkout "$1" yes output retry; stage_dist; run_rstep "$SIGN_MODULES_SCRIPT"; step_ok "$1: the module signing step must succeed"; }
+
+  # The release does NOT exist: it is created non-latest, with generated notes
+  # from the previous watch tag, and every asset on the one create call.
+  stage_publish publish-create-prev
+  GH_NO_RELEASE=1 GIT_TAGS=$'watch/v9.9.9\nwatch/v9.9.8\n' run_rstep "$PUBLISH_SCRIPT"; step_ok "create with a previous tag: the publish step must succeed"
+  [[ "$(count_calls '^gh release create ')" -eq 1 ]] || fail "create with a previous tag: exactly one gh release create expected"
+  grep -qxF -- "gh release create watch/v9.9.9 ${EXPECTED_ASSETS} --title cenci-watch v9.9.9 --latest=false --generate-notes --notes-start-tag watch/v9.9.8" "$CALLS" ||
+    fail "create with a previous tag: gh release create must pass the tag, every asset (tarballs, checksums, install.sh, every module and bundle), --title, --latest=false, --generate-notes and --notes-start-tag (calls: $(grep '^gh release create' "$CALLS"))"
+  [[ "$(count_calls '^gh release \(upload\|delete-asset\)')" -eq 0 ]] || fail "create with a previous tag: a new release has nothing to upload to or delete from"
+  expect_marker_not_published "create with a previous tag"
+
+  stage_publish publish-create-first
+  GH_NO_RELEASE=1 GIT_TAGS=$'watch/v9.9.9\n' run_rstep "$PUBLISH_SCRIPT"; step_ok "first release: the publish step must succeed"
+  grep -qxF -- "gh release create watch/v9.9.9 ${EXPECTED_ASSETS} --title cenci-watch v9.9.9 --latest=false --generate-notes" "$CALLS" ||
+    fail "first release: gh release create must pass every asset, --title, --latest=false and --generate-notes, without --notes-start-tag (calls: $(grep '^gh release create' "$CALLS"))"
+  expect_marker_not_published "first release"
+
+  # The release ALREADY EXISTS and still carries a previous run's marker: the
+  # marker is deleted BEFORE the assets are replaced in place, so it never
+  # vouches for assets that are mid-replacement.
+  stage_publish publish-existing-marked
+  GH_EXISTING_ASSETS=$'install.sh\nrelease-verified.txt\ninstall.sh.bundle' run_rstep "$PUBLISH_SCRIPT"; step_ok "existing release with a stale marker: the publish step must succeed"
+  DELETE_CALL_LINE="$(call_line 'gh release delete-asset watch/v9.9.9 release-verified.txt --yes')"
+  UPLOAD_CALL_LINE="$(call_line "gh release upload watch/v9.9.9 ${EXPECTED_ASSETS} --clobber")"
+  [[ -n "$DELETE_CALL_LINE" ]] || fail "existing release with a stale marker: gh release delete-asset <tag> release-verified.txt --yes must run (calls: $(tr '\n' '|' < "$CALLS"))"
+  [[ -n "$UPLOAD_CALL_LINE" ]] || fail "existing release with a stale marker: gh release upload must replace every asset with --clobber (calls: $(grep '^gh release upload' "$CALLS"))"
+  if [[ -n "$DELETE_CALL_LINE" && -n "$UPLOAD_CALL_LINE" ]]; then
+    (( DELETE_CALL_LINE < UPLOAD_CALL_LINE )) ||
+      fail "existing release with a stale marker: the delete (call ${DELETE_CALL_LINE}) must happen before the upload (call ${UPLOAD_CALL_LINE})"
+  fi
+  [[ "$(count_calls '^gh release delete-asset ')" -eq 1 ]] || fail "existing release with a stale marker: exactly one gh release delete-asset expected"
+  [[ "$(count_calls '^gh release create ')" -eq 0 ]] || fail "existing release with a stale marker: an existing release must be updated, never created again"
+  expect_marker_not_published "existing release with a stale marker"
+
+  # No marker on the existing release (a near-miss name is not the marker):
+  # nothing to delete, the assets are still replaced.
+  stage_publish publish-existing-unmarked
+  GH_EXISTING_ASSETS=$'install.sh\nrelease-verified.txt.bak' run_rstep "$PUBLISH_SCRIPT"; step_ok "existing release without a marker: the publish step must succeed"
+  [[ "$(count_calls '^gh release delete-asset ')" -eq 0 ]] || fail "existing release without a marker: there is no marker to delete"
+  [[ -n "$(call_line "gh release upload watch/v9.9.9 ${EXPECTED_ASSETS} --clobber")" ]] ||
+    fail "existing release without a marker: gh release upload must still replace every asset with --clobber"
+  expect_marker_not_published "existing release without a marker"
 
   # The verify step must FAIL — not warn, not continue — whenever the published
   # release cannot be proven good. Each case starts from a module-bearing checkout
@@ -1174,6 +1318,11 @@ MUTATIONS=(
   'dispatch guard accepts any ref|s/\[ "\$\{GITHUB_REF:-\}" != "refs\/heads\/main" \]/false/'
   'dispatch guard reports another ref but lets it through|/::error::a release dispatch must run from refs\/heads\/main/{n;s/exit 1/exit 0/}'
   'nested install/lib modules no longer detected|s/-mindepth 2/-mindepth 9/'
+  'publish uploads the verified marker before verification|s/^(            install\.sh\.bundle)$/\1\n            release-verified.txt/'
+  'stale marker delete never matches|s/grep -qxF '"'"'release-verified\.txt'"'"' <<<"\$existing"/grep -qxF '"'"'release-verified.txt.stale'"'"' <<<"$existing"/'
+  'verify step checks the local install.sh, not the download|s/^            "\$verify_dir\/install\.sh"$/            install.sh/'
+  'gh release create drops the module assets|s/(gh release create "\$TAG") "\$\{assets\[@\]\}"/\1 install.sh install.sh.bundle/'
+  'promote does not re-read an own tag whose marker is not visible|/^          if \[ "\$own_unverified" -eq 1 \]; then$/,/^          fi$/d'
 )
 if [[ -z "${WF:-}" ]]; then
   mutant_dir="$HARNESS_DIR/mutants"

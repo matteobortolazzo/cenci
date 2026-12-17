@@ -510,18 +510,36 @@ jobs:
           # candidates are no longer newer than the current latest, since
           # nothing below that point can be promoted.
           TARGET=''
-          while IFS= read -r cand; do
-            [ -n "$cand" ] || continue
-            if [ -n "$latest" ] && ! is_newer "$cand" "$latest"; then
-              break
-            fi
-            verified="$(gh release view "$cand" --json assets --jq 'any(.assets[]; .name == "release-verified.txt")')"
-            if [ "$verified" = "true" ]; then
-              TARGET="$cand"
-              break
-            fi
-            echo "::notice::${cand} is published but carries no release-verified.txt marker (its release job has not finished verifying) — not a promotion candidate"
-          done <<<"$candidates"
+          own_unverified=0
+          select_target() {
+            TARGET=''
+            own_unverified=0
+            while IFS= read -r cand; do
+              [ -n "$cand" ] || continue
+              if [ -n "$latest" ] && ! is_newer "$cand" "$latest"; then
+                break
+              fi
+              verified="$(gh release view "$cand" --json assets --jq 'any(.assets[]; .name == "release-verified.txt")')"
+              if [ "$verified" = "true" ]; then
+                TARGET="$cand"
+                break
+              fi
+              if [ "$cand" = "$TAG" ]; then
+                own_unverified=1
+              fi
+              echo "::notice::${cand} is published but carries no release-verified.txt marker (its release job has not finished verifying) — not a promotion candidate"
+            done <<<"$candidates"
+          }
+          select_target
+          # This run's own tag was uploaded its marker moments ago by the release
+          # job: a read that does not show it yet is more likely a stale read
+          # than an unverified release, so re-read once before treating it as
+          # unverified. A marker that never appears still fails or skips below.
+          if [ "$own_unverified" -eq 1 ]; then
+            echo "::notice::${TAG} is a promotion candidate but its marker is not visible yet — re-reading once"
+            sleep 2
+            select_target
+          fi
 
           if [ -z "$TARGET" ]; then
             if [ "$latest" = "$TAG" ]; then

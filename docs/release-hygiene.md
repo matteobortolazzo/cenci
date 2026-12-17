@@ -327,6 +327,13 @@ dispatch, and is unaffected. The workflow also has no step or job `if:` and no
 `.github/scripts/watch-release-workflow.test.sh` runs, so none of them can be weakened
 without a test failing.
 
+The guard protects only refs that **contain** it. A `workflow_dispatch` runs the workflow
+file of the ref it is dispatched on, so a branch cut before the guard landed, or one that
+edits the guard out, runs without it. The protection is therefore two things, not a barrier
+on what any ref can run: the workflow on `main` refuses to release from any other ref, and
+the installers' identity regexp refuses any bundle signed under another ref, so what such a
+run publishes fails closed at install time instead of being trusted.
+
 **Module layout.** The module globs (`install/lib/*.sh`) are not recursive, while the path
 filters (`install/**`) are. A `.sh` file in a nested directory under `install/lib` would
 be released without being signed, so the sign, publish and verify steps fail with an
