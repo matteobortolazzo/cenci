@@ -18,7 +18,7 @@
       "name": "cenci-watch",
       "source": "./watch/plugin",
       "description": "cenci attention layer for Claude Code and Codex: live status, dispatch, and optional display integrations",
-      "version": "2.115.13",
+      "version": "2.115.14",
       "author": {
         "name": "Matteo Bortolazzo"
       },
