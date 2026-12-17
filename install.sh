@@ -374,6 +374,11 @@ codex_may_replace_hooks() {
 # Look only at process names, never arguments or environments. A shared
 # app-server can own hook paths even when no interactive CLI is visible.
 # Require our own row to distinguish an empty or filtered listing from idle.
+# The in-container twin of this check is codexRefreshGuard in
+# watch/internal/sandbox/launcher/engine.go. Its process-name list must stay
+# equal to the one below. The drift case "the Codex idle check names the same
+# processes in install.sh and in the launcher's refresh guard", in
+# sandbox/tests/installer-clients.test.sh, compares the two lists.
 require_idle_codex() {
 	local processes pid uid state comm seen_self=0
 	local retry="cenci update"
@@ -2272,6 +2277,27 @@ run_refresh() {
 	return "${PIPESTATUS[0]}"
 }
 
+# sandbox_step_prereqs "<skip message>" is the shared opening of the two
+# post-update sandbox steps. It returns 1, telling the caller to `return 0`,
+# when cenci-sandbox is not selected or no container runtime exists (both
+# silent), and when no cenci binary is found (after warning with the caller's
+# message). On success it returns 0 and leaves the binary in
+# SANDBOX_STEP_CENCI_BIN; it never prints the binary, because a $(...) capture
+# would swallow the warning. Best-effort: it never sets INSTALL_FAILED.
+sandbox_step_prereqs() {
+	SANDBOX_STEP_CENCI_BIN=""
+	selected cenci-sandbox || return 1
+	local runtime
+	runtime="$(container_runtime || true)"
+	[ -n "$runtime" ] || return 1
+
+	SANDBOX_STEP_CENCI_BIN="$(current_cenci_binary || true)"
+	if [ -z "$SANDBOX_STEP_CENCI_BIN" ]; then
+		warn "$1"
+		return 1
+	fi
+}
+
 # step_sandbox_refresh_plugins refreshes plugins in every currently running
 # sandbox container after an update (#461), so `cenci update` doesn't leave
 # already-running sandboxes on a stale plugin cache until a manual
@@ -2283,17 +2309,8 @@ run_refresh() {
 # best-effort per-container. Older cached binaries without the Codex hook
 # guard cannot safely perform the --all sweep.
 step_sandbox_refresh_plugins() {
-	selected cenci-sandbox || return 0
-	local runtime
-	runtime="$(container_runtime || true)"
-	[ -n "$runtime" ] || return 0
-
-	local cenci_bin
-	cenci_bin="$(current_cenci_binary || true)"
-	if [ -z "$cenci_bin" ]; then
-		warn "cenci binary not available — skipping running-sandbox plugin refresh; run manually with: cenci sandbox update-plugins --all"
-		return 0
-	fi
+	sandbox_step_prereqs "cenci binary not available — skipping running-sandbox plugin refresh; run manually with: cenci sandbox update-plugins --all" || return 0
+	local cenci_bin="$SANDBOX_STEP_CENCI_BIN"
 
 	# A pinned older binary may support --all but replace live hooks. Check
 	# support before invoking it, then require the guard on the invocation as
@@ -2313,22 +2330,13 @@ step_sandbox_refresh_plugins() {
 # step_sandbox_update_agents refreshes the shared agent-CLI volume(s) after an
 # update (#709), so `cenci update` doesn't leave an already-provisioned agent
 # CLI on a stale version until a manual `cenci sandbox update-agent --all`.
-# Modeled line-for-line on step_sandbox_refresh_plugins above (same gates,
-# same best-effort warn-not-fail shape): a failure only warns (never sets
-# INSTALL_FAILED) — update-agent --all is itself best-effort per (agent,
+# Shares sandbox_step_prereqs with step_sandbox_refresh_plugins above (same
+# gates, same best-effort warn-not-fail shape): a failure only warns (never
+# sets INSTALL_FAILED) — update-agent --all is itself best-effort per (agent,
 # runtime) and skips pinned volumes rather than refusing.
 step_sandbox_update_agents() {
-	selected cenci-sandbox || return 0
-	local runtime
-	runtime="$(container_runtime || true)"
-	[ -n "$runtime" ] || return 0
-
-	local cenci_bin
-	cenci_bin="$(current_cenci_binary || true)"
-	if [ -z "$cenci_bin" ]; then
-		warn "cenci binary not available — skipping shared agent CLI volume refresh; run manually with: cenci sandbox update-agent --all"
-		return 0
-	fi
+	sandbox_step_prereqs "cenci binary not available — skipping shared agent CLI volume refresh; run manually with: cenci sandbox update-agent --all" || return 0
+	local cenci_bin="$SANDBOX_STEP_CENCI_BIN"
 
 	# The agent updater uses a shared image on each owning runtime, which
 	# can be stale even when the current repo's image passed build --check.

@@ -921,6 +921,130 @@ if grep -q '^sandbox update-agent ' "${LAYOUT_CALL_LOG}"; then
     exit 1
 fi
 
+# run_prereq_function <name> <function> <selected yes|no> <runtime> <binary> [args...]
+# runs one install.sh function (sandbox_step_prereqs or either post-update
+# sandbox step, extracted verbatim) in a bash subprocess whose gates are
+# stubbed: `selected cenci-sandbox`, `container_runtime`, `current_cenci_binary`
+# answer from the arguments (an empty runtime or binary means "none found"),
+# `run_bounded` reports a client that supports every flag the steps probe for,
+# and `run_refresh` only records the command it was asked to run. The
+# subprocess starts with SANDBOX_STEP_CENCI_BIN set to a stale value so a step
+# that reuses a previous binary instead of resolving its own shows up. Sets
+# PREREQ_EXIT and the PREREQ_OUT / PREREQ_ERR / PREREQ_LOG (the refresh
+# command line, if any) / PREREQ_BIN (SANDBOX_STEP_CENCI_BIN afterwards) files.
+run_prereq_function() {
+    local name="$1" fn="$2" selected="$3" runtime="$4" binary="$5" script="${WORK}/$1-extract.sh"
+    shift 5
+    PREREQ_OUT="${WORK}/${name}.out"
+    PREREQ_ERR="${WORK}/${name}.err"
+    PREREQ_LOG="${WORK}/${name}.refresh"
+    PREREQ_BIN="${WORK}/${name}.bin"
+    : >"${PREREQ_LOG}"
+    {
+        printf 'GREEN= YELLOW= RED= RESET= PROGRESS= BUILD_IMAGE=yes\n'
+        sed -n '/^clear_progress() {$/,/^}$/p' "${ROOT}/install.sh"
+        sed -n -e '/^say()/p' -e '/^warn()/p' "${ROOT}/install.sh"
+        sed -n -e '/^sandbox_step_prereqs() {$/,/^}$/p' \
+            -e '/^step_sandbox_refresh_plugins() {$/,/^}$/p' \
+            -e '/^step_sandbox_update_agents() {$/,/^}$/p' "${ROOT}/install.sh"
+        cat <<'EOF'
+selected() { [ "${1:-}" = cenci-sandbox ] && [ "${STUB_SELECTED:-}" = yes ]; }
+container_runtime() { [ -n "${STUB_RUNTIME:-}" ] || return 1; printf '%s\n' "${STUB_RUNTIME}"; }
+current_cenci_binary() { [ -n "${STUB_BINARY:-}" ] || return 1; printf '%s\n' "${STUB_BINARY}"; }
+run_bounded() { printf '  --require-idle-codex\n  --no-build\n'; }
+run_refresh() { shift; printf '%s\n' "$*" >>"${REFRESH_LOG}"; }
+set -u
+SANDBOX_STEP_CENCI_BIN=/stale/cenci
+"$@"
+rc=$?
+printf '%s' "${SANDBOX_STEP_CENCI_BIN-}" >"${BIN_OUT}"
+exit "${rc}"
+EOF
+    } >"${script}"
+    if ! grep -q "^${fn}() {\$" "${script}"; then
+        echo "FAIL: install.sh defines no ${fn}() function to extract" >&2
+        exit 1
+    fi
+    set +e
+    env -i PATH="${LAYOUT_BIN}" STUB_SELECTED="${selected}" STUB_RUNTIME="${runtime}" STUB_BINARY="${binary}" \
+        REFRESH_LOG="${PREREQ_LOG}" BIN_OUT="${PREREQ_BIN}" \
+        bash "${script}" "${fn}" "$@" >"${PREREQ_OUT}" 2>"${PREREQ_ERR}"
+    PREREQ_EXIT=$?
+    set -e
+}
+
+# prereq_fail <message> — reports a failed prereqs assertion with every
+# captured stream of the last run_prereq_function call.
+prereq_fail() {
+    echo "FAIL: $1 (exit ${PREREQ_EXIT})" >&2
+    echo "--- stdout" >&2
+    cat "${PREREQ_OUT}" >&2
+    echo "--- stderr" >&2
+    cat "${PREREQ_ERR}" >&2
+    echo "--- refresh command" >&2
+    cat "${PREREQ_LOG}" >&2
+    exit 1
+}
+
+echo "case: sandbox_step_prereqs skips silently when cenci-sandbox is unselected or no runtime exists, warns with the caller's message when no binary exists"
+new_layout prereq-steps claude
+PREREQ_BINARY="${WORK}/prereq-steps/bin dir/cenci"
+PREREQ_SKIP_MESSAGE="skip message supplied by the caller"
+for step in step_sandbox_refresh_plugins step_sandbox_update_agents; do
+    case "${step}" in
+        step_sandbox_refresh_plugins)
+            step_warning="cenci binary not available — skipping running-sandbox plugin refresh; run manually with: cenci sandbox update-plugins --all"
+            step_invocation="${PREREQ_BINARY} sandbox update-plugins --all --require-idle-codex"
+            ;;
+        *)
+            step_warning="cenci binary not available — skipping shared agent CLI volume refresh; run manually with: cenci sandbox update-agent --all"
+            step_invocation="${PREREQ_BINARY} sandbox update-agent --all"
+            ;;
+    esac
+
+    for gate in unselected no-runtime; do
+        if [[ "${gate}" = unselected ]]; then
+            run_prereq_function "prereq-${step}-${gate}" "${step}" no docker "${PREREQ_BINARY}"
+        else
+            run_prereq_function "prereq-${step}-${gate}" "${step}" yes "" "${PREREQ_BINARY}"
+        fi
+        [[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "${step} (${gate}) must return 0"
+        [[ ! -s "${PREREQ_OUT}" && ! -s "${PREREQ_ERR}" ]] || prereq_fail "${step} (${gate}) must print nothing"
+        [[ ! -s "${PREREQ_LOG}" ]] || prereq_fail "${step} (${gate}) must not refresh anything"
+    done
+
+    run_prereq_function "prereq-${step}-no-binary" "${step}" yes docker ""
+    [[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "${step} (no binary) must warn and still return 0"
+    grep -Fxq -- "  ! ${step_warning}" "${PREREQ_OUT}" || prereq_fail "${step} (no binary) must warn with its exact skip text"
+    [[ ! -s "${PREREQ_LOG}" ]] || prereq_fail "${step} (no binary) must not refresh with a stale or missing binary"
+
+    run_prereq_function "prereq-${step}-ready" "${step}" yes docker "${PREREQ_BINARY}"
+    [[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "${step} (ready) must return 0"
+    if grep -Fq 'cenci binary not available' "${PREREQ_OUT}"; then prereq_fail "${step} (ready) must not warn"; fi
+    grep -Fxq -- "${step_invocation}" "${PREREQ_LOG}" || prereq_fail "${step} (ready) must refresh with the resolved binary (${step_invocation})"
+done
+
+# Called directly, the helper reports skip through its status, warns only for a
+# missing binary, and hands the binary back through SANDBOX_STEP_CENCI_BIN
+# rather than stdout, where a $(...) caller would capture the warning with it.
+run_prereq_function prereq-direct-unselected sandbox_step_prereqs no docker "${PREREQ_BINARY}" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -ne 0 ]] || prereq_fail "sandbox_step_prereqs (unselected) must tell the caller to skip"
+[[ ! -s "${PREREQ_OUT}" && ! -s "${PREREQ_ERR}" ]] || prereq_fail "sandbox_step_prereqs (unselected) must print nothing"
+
+run_prereq_function prereq-direct-no-runtime sandbox_step_prereqs yes "" "${PREREQ_BINARY}" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -ne 0 ]] || prereq_fail "sandbox_step_prereqs (no runtime) must tell the caller to skip"
+[[ ! -s "${PREREQ_OUT}" && ! -s "${PREREQ_ERR}" ]] || prereq_fail "sandbox_step_prereqs (no runtime) must print nothing"
+
+run_prereq_function prereq-direct-no-binary sandbox_step_prereqs yes docker "" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -ne 0 ]] || prereq_fail "sandbox_step_prereqs (no binary) must tell the caller to skip"
+grep -Fxq -- "  ! ${PREREQ_SKIP_MESSAGE}" "${PREREQ_OUT}" || prereq_fail "sandbox_step_prereqs (no binary) must warn with the caller's message"
+[[ ! -s "${PREREQ_BIN}" ]] || prereq_fail "sandbox_step_prereqs (no binary) must not leave a stale binary behind"
+
+run_prereq_function prereq-direct-ready sandbox_step_prereqs yes docker "${PREREQ_BINARY}" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "sandbox_step_prereqs (ready) must return 0"
+[[ ! -s "${PREREQ_OUT}" ]] || prereq_fail "sandbox_step_prereqs (ready) must print nothing to stdout"
+[[ "$(cat "${PREREQ_BIN}")" = "${PREREQ_BINARY}" ]] || prereq_fail "sandbox_step_prereqs (ready) must expose the binary through SANDBOX_STEP_CENCI_BIN"
+
 echo "case: Claude real transition — authoritative state moves 1.0.0 -> 2.0.0 despite coexisting caches with a misleading mtime (#492 regression 1)"
 new_layout claude-coexist claude
 CACHE_DIR="$(watch_cache_dir "${LAYOUT_HOME}" claude)"
