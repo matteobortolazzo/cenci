@@ -30,13 +30,13 @@ Each project documents its own build/test/lint commands in its `AGENTS.md`:
 - watch: `watch/AGENTS.md`
 - sandbox: `sandbox/AGENTS.md`
 
-Root-level only, not covered by any project: `bash -n install.sh`
+Root-level only, not covered by any project: `for f in install.sh install/lib/*.sh; do bash -n "$f"; done` (`bash -n a b` checks only `a`)
 
 ## Versioning
 
 Each plugin versions independently:
 - flow: auto-bumped on push to main (paths: `flow/**`), tags: `flow/v*`
-- watch: auto-bumped on push to main (paths: `watch/**`, `install.sh` — the watch release ships the signed installer), tags: `watch/v*`
+- watch: auto-bumped on push to main (paths: `watch/**`, `install.sh`, `install/**` — the watch release ships the signed installer and its library modules), tags: `watch/v*`
 - sandbox: auto-bumped on push to main (paths: `sandbox/**`), tags: `sandbox/v*`
 
 ## Sandbox Image

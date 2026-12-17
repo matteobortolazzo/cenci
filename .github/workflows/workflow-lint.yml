@@ -35,6 +35,7 @@ jobs:
               - '.github/scripts/**'
               - '**/*.md'
               - 'install.sh'
+              - 'install/**'
 
   check-permissions:
     needs: changes

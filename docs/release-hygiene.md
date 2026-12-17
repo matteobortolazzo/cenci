@@ -182,7 +182,7 @@ After the next `watch` release lands:
 
 Only consider #593 complete once this verification step has passed on a real release.
 
-## 8. Mandatory post-merge verification: installer release trust (#626, #736)
+## 8. Mandatory post-merge verification: installer release trust (#626, #736, #1947)
 
 **Not optional, but no longer the only guard.** #626 hardened `install.sh`'s
 release-pin path to require `cosign verify-blob` against a `watch-release.yml`-signed
@@ -234,3 +234,84 @@ After the next `watch` release lands:
 
 Only consider #626's AC8 complete once this verification step has passed on a real
 release.
+
+### Delivery model: library modules beside `install.sh` (#1947)
+
+**Decision.** Single-file delivery of `install.sh` is **not** a hard requirement.
+Pieces of the installer may live in `install/lib/<name>.sh` modules (the first is
+`install/lib/output.sh`, holding `say`, `ok`, `detail_ok`, `warn` and `fail`). Each
+module is signed per file by `watch-release.yml` and published as
+`install-lib-<name>.sh` plus `install-lib-<name>.sh.bundle`, with the same signing
+identity as `install.sh`, and is verified from the same release as `install.sh`.
+
+**What ships in this release (#1976).** `install.sh` does **not** load modules yet. This
+release only adds the pipeline side: it signs, uploads, verifies and promotes every
+`install/lib/*.sh` module, and nothing consumes the assets. The loader lands in the
+second part of #1947, after a release carrying the module asset has been published, so
+an installer that needs a module can never be released ahead of the module it needs.
+
+**Release atomicity.** A release is never "latest" while an asset or bundle is missing,
+because installs resolve the newest release through the `releases/latest` redirect and
+take everything they download from that one release. The `release` job creates the
+release with `--latest=false`, uploads every asset (`install.sh`, each
+`install-lib-<name>.sh`, every bundle and the release bundles), and re-downloads and
+verifies `install.sh` and each module (cosign bundle plus a byte comparison against the
+tagged checkout). Only then does the separate `promote` job run
+`gh release edit --latest`. A failed or partial run therefore leaves either no release
+or a non-latest one, and installs keep resolving the previous latest, which is complete.
+
+The module steps skip only a tag that predates modules: no `install/lib/*.sh` in its
+checkout **and** an `install.sh` with no `load_install_libs` loader, so a re-dispatch of
+an old release still works. A tag whose `install.sh` has that loader but whose checkout
+has no `install/lib/*.sh`, or whose publish step staged no module asset, fails the sign,
+publish and verify steps with an `::error::` instead of publishing an installer whose
+modules cannot be downloaded.
+
+The `release` job's last step uploads a `release-verified.txt` marker (the tag and run id)
+to the release once every asset has been signed, uploaded and verified. `promote` is
+convergent: it does not promote the tag that triggered it, it promotes the **highest
+published, non-draft, non-prerelease `watch/vX.Y.Z` release that carries the marker**
+(`sort -V`, newest first, from the newest 300 releases), and only when that release is
+**newer than the current latest**, which it reads from `releases/latest` at promote time
+(a 404 means none yet). A re-dispatch removes the release's old marker before replacing
+its assets, so the marker only ever vouches for the assets currently on the release.
+Promotions are serialised by the job-level `watch-release-promote` group, so two
+overlapping releases never regress latest. After the edit it re-reads latest (up to three
+tries, a couple of seconds apart, so a briefly stale API read does not fail a good
+promotion) and fails the job unless the promoted tag, or a strictly newer one, is now
+latest. When no verified release is newer than latest, for example when re-dispatching an
+old tag to repair its assets, the tag is published but left non-latest. That does not
+fail the run; it is shown by a `::warning::`, a "`<tag>` published but NOT latest" section
+in the run summary and the job output `promoted=false`.
+
+Release runs are keyed by tag (`watch-release-<tag>`, never cancelled in progress), so a
+newer merge never cancels an older tag's release and several merges inside one release
+run each get their own. The tag key relies on a bare `X.Y.Z` dispatch input: the
+version-bump dispatcher always sends one, and the release job's first step rejects any
+other dispatch value (a leading `v` would land in a different concurrency group than the
+tag push for the same release). GitHub replaces a *waiting* `promote` job when another
+one arrives, by arrival order and not tag order, so a newer tag's waiting promote can be
+cancelled by an older tag's or a repair re-dispatch's arriving. The replaced promote shows
+as cancelled in the run, and nothing is lost, because the next promote run converges on
+the highest verified release, including the cancelled one's tag.
+
+The one case that is **not** atomic: re-dispatching the tag that is currently `latest`
+replaces its assets in place (`gh release upload --clobber`) before they are verified,
+so an interrupted re-run can leave the live `latest` briefly incomplete. Installs fail
+closed during that window (a missing asset or bundle stops them before any change), and
+recovery is to re-dispatch until the run completes. Prefer cutting a new patch release
+over re-dispatching the live `latest`.
+
+**Limits (accepted).**
+- The keyless signature binds neither the asset name nor the tag. An attacker able to
+  substitute a different validly signed blob from this same workflow (for example a
+  genuine, older module served under the new module's URL) is **not** detected by the
+  signature alone. This is an accepted limit, shared with `install.sh` itself.
+
+**Runbook for modules.** After the next release that touches `install/lib/`, repeat
+steps 2 and 3 above for each `install-lib-<name>.sh` and its `.bundle` (download the
+module and bundle from the same release, then run the same `cosign verify-blob`
+command from step 3 against the module). Do not copy the identity regexp into any new
+place: `install.sh` holds the single canonical literal, and
+`.github/scripts/installer-identity-drift.test.sh` pins the number of documented
+copies.

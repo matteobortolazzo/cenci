@@ -166,6 +166,12 @@ cases:
     step: extra
     paths: [install.sh]
     expect: {sandbox: 'true'}
+  - name: sandbox-extra-installer-lib
+    workflow: sandbox-ci.yml
+    job: changes
+    step: extra
+    paths: [install/lib/output.sh]
+    expect: {sandbox: 'true'}
   - name: sandbox-extra-launcher-engine
     workflow: sandbox-ci.yml
     job: changes
@@ -199,6 +205,12 @@ cases:
     job: changes
     step: filter
     paths: [install.sh]
+    expect: {workflows: 'true'}
+  - name: workflow-lint-installer-lib
+    workflow: workflow-lint.yml
+    job: changes
+    step: filter
+    paths: [install/lib/output.sh]
     expect: {workflows: 'true'}
   - name: workflow-lint-unrelated-file
     workflow: workflow-lint.yml

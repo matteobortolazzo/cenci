@@ -15,6 +15,8 @@ failures=0
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
 contains() { grep -qF -- "$2" "$1" || fail "$3"; }
 block_contains() { [[ "$1" == *"$2"* ]] || fail "$3"; }
+# line_of <block> <fixed string> — the 1-based line of the first match, or empty.
+line_of() { grep -nF -- "$2" <<<"$1" | sed -n 1p | cut -d: -f1; }
 
 echo "watch-release-workflow.test.sh"
 
@@ -190,6 +192,569 @@ else
     (( ALIAS_NAME_LINE < ALIAS_TAG_LINE && ALIAS_EMAIL_LINE < ALIAS_TAG_LINE )) ||
       fail "the alias-tag step must configure the committer identity before it runs 'git tag -f -a'"
   fi
+fi
+
+# ── installer library modules (#1947): install.sh loads install/lib/<name>.sh
+# from the same ref and verifies it as install-lib-<name>.sh plus
+# install-lib-<name>.sh.bundle, so the release must sign, upload and verify
+# every module — and must never be "latest" while one is missing. ──
+MODSIGN_LINE="$(grep -n 'name: Sign installer library modules with cosign' "$RELEASE" | sed -n 1p | cut -d: -f1)"
+if [[ -z "$MODSIGN_LINE" ]]; then
+  fail "watch-release.yml missing a 'Sign installer library modules with cosign' step (#1947)"
+else
+  MODSIGN_BLOCK="$(sed -n "${MODSIGN_LINE},/^      - name:/p" "$RELEASE")"
+  block_contains "$MODSIGN_BLOCK" 'modules=(install/lib/*.sh)' \
+    "the module signing step must sign every install/lib/*.sh from the tagged checkout"
+  block_contains "$MODSIGN_BLOCK" 'cosign sign-blob' "the module signing step must run cosign sign-blob"
+  block_contains "$MODSIGN_BLOCK" '--bundle "${asset}.bundle"' \
+    "the module signing step must write install-lib-<name>.sh.bundle via --bundle"
+  block_contains "$MODSIGN_BLOCK" 'asset="install-lib-$(basename "$module")"' \
+    "the signed module asset must be named install-lib-<name>.sh, the name install.sh downloads"
+  # A tag that predates install/lib (a re-dispatch of an old release) has no
+  # modules: the step must skip, not fail the whole release.
+  block_contains "$MODSIGN_BLOCK" 'if [ "${#modules[@]}" -eq 0 ]; then' \
+    "the module signing step must detect a tag without install/lib modules"
+  block_contains "$MODSIGN_BLOCK" 'skipping module signing' \
+    "the module signing step must skip, not fail, when the tag has no install/lib modules"
+  block_contains "$MODSIGN_BLOCK" 'exit 0' \
+    "the module signing step must exit 0 when the tag has no install/lib modules"
+  # ...but only a tag whose install.sh lacks the loader may skip: a tag that
+  # loads modules and finds none in the checkout is a real failure (a broken
+  # checkout or a deleted install/lib), and skipping it would publish an
+  # install.sh whose module download 404s for every user.
+  block_contains "$MODSIGN_BLOCK" "grep -q 'load_install_libs' install.sh" \
+    "the module signing step must check whether the tagged install.sh loads install/lib modules before skipping"
+  block_contains "$MODSIGN_BLOCK" '::error::install.sh loads install/lib modules' \
+    "the module signing step must fail with ::error:: when install.sh loads modules but install/lib has none"
+  block_contains "$MODSIGN_BLOCK" 'exit 1' \
+    "the module signing step must exit non-zero when install.sh loads modules but install/lib has none"
+  SIGN_ERR_LINE="$(line_of "$MODSIGN_BLOCK" '::error::install.sh loads install/lib modules')"
+  SIGN_SKIP_LINE="$(line_of "$MODSIGN_BLOCK" 'skipping module signing')"
+  if [[ -n "$SIGN_ERR_LINE" && -n "$SIGN_SKIP_LINE" ]]; then
+    (( SIGN_ERR_LINE < SIGN_SKIP_LINE )) ||
+      fail "the module signing step's loader-present error (line ${SIGN_ERR_LINE}) must come before the pre-module-tag skip (line ${SIGN_SKIP_LINE})"
+  fi
+  [[ -z "$PUBLISH_LINE" ]] || (( MODSIGN_LINE < PUBLISH_LINE )) ||
+    fail "the module signing step (line ${MODSIGN_LINE}) must run before the publish step (line ${PUBLISH_LINE})"
+fi
+
+if [[ -n "$PUBLISH_LINE" ]]; then
+  PUBLISH_BLOCK="$(sed -n "${PUBLISH_LINE},/^      - name:/p" "$RELEASE")"
+  block_contains "$PUBLISH_BLOCK" 'modules=(install-lib-*.sh install-lib-*.sh.bundle)' \
+    "the publish step must glob install-lib-*.sh and install-lib-*.sh.bundle into the release assets"
+  block_contains "$PUBLISH_BLOCK" 'assets+=("${modules[@]}")' \
+    "the publish step must add the module assets to the assets array"
+  block_contains "$PUBLISH_BLOCK" 'shopt -s nullglob' \
+    "the module globs must expand under nullglob so a tag without modules adds nothing instead of failing"
+  block_contains "$PUBLISH_BLOCK" "grep -q 'load_install_libs' install.sh" \
+    "the publish step must refuse to publish a loader-bearing install.sh without any module assets"
+  block_contains "$PUBLISH_BLOCK" '::error::install.sh loads install/lib modules' \
+    "the publish step must fail with ::error:: when install.sh loads modules but no module asset was staged"
+  # The atomicity comment must state the one non-atomic case honestly:
+  # re-dispatching the tag that is currently latest replaces its assets in
+  # place, before verification.
+  block_contains "$(sed -n '/A release must never be "latest"/,/name: Publish release/p' "$RELEASE")" 'fail closed' \
+    "the release atomicity comment must say installs fail closed while a re-dispatched latest release is being replaced in place"
+  # Release atomicity: a new release is created non-latest, so installs keep
+  # resolving the previous (complete) latest until it is verified and promoted.
+  CREATE_COUNT="$(grep -c 'gh release create' <<<"$PUBLISH_BLOCK")"
+  NOT_LATEST_COUNT="$(grep -c -- '--latest=false' <<<"$PUBLISH_BLOCK")"
+  [[ "$CREATE_COUNT" -ge 1 && "$CREATE_COUNT" -eq "$NOT_LATEST_COUNT" ]] ||
+    fail "every 'gh release create' in the publish step must pass --latest=false (${CREATE_COUNT} create calls, ${NOT_LATEST_COUNT} --latest=false) — a release must not be latest before it is verified"
+  PUBLISH_WITHOUT_NOT_LATEST="${PUBLISH_BLOCK//--latest=false/}"
+  [[ "$PUBLISH_WITHOUT_NOT_LATEST" != *"--latest"* ]] ||
+    fail "the publish step must never mark a release latest — only the final promote step does, after verification"
+fi
+
+if [[ -n "$VERIFY_LINE" ]]; then
+  VERIFY_BLOCK="$(sed -n "${VERIFY_LINE},/^      - name:/p" "$RELEASE")"
+  block_contains "$VERIFY_BLOCK" 'modules=(install/lib/*.sh)' \
+    "the verification step must derive the expected modules from install/lib in the tagged checkout"
+  block_contains "$VERIFY_BLOCK" "-p 'install-lib-*'" \
+    "the verification step must download the published install-lib-* assets"
+  block_contains "$VERIFY_BLOCK" 'for module in "${modules[@]}"; do' \
+    "the verification step must verify every module in a loop"
+  block_contains "$VERIFY_BLOCK" '--bundle "$verify_dir/${asset}.bundle"' \
+    "the verification step must verify each module against its own re-downloaded bundle"
+  block_contains "$VERIFY_BLOCK" 'cmp -s "$module" "$verify_dir/$asset"' \
+    "the verification step must prove the published module is byte-identical to the tagged one"
+  block_contains "$VERIFY_BLOCK" 'if [ "${#modules[@]}" -gt 0 ]; then' \
+    "the verification step must skip the module download when the tag has no install/lib modules"
+  block_contains "$VERIFY_BLOCK" "grep -q 'load_install_libs' install.sh" \
+    "the verification step must check whether the tagged install.sh loads install/lib modules"
+  block_contains "$VERIFY_BLOCK" '::error::install.sh loads install/lib modules' \
+    "the verification step must fail with ::error:: when install.sh loads modules but install/lib has none, instead of verifying install.sh alone"
+  # Both verify-blob calls (install.sh and the modules) must use the extracted
+  # regexp, never a second hardcoded literal.
+  [[ "$(grep -c 'certificate-identity-regexp "\$identity_regexp"' <<<"$VERIFY_BLOCK")" -ge 2 ]] ||
+    fail "the verification step must pass the extracted \$identity_regexp to both the install.sh and the module verify-blob calls"
+fi
+
+# ── promotion: the verified release becomes latest only at the very end, and
+# only when this tag is the highest watch/v* tag, so a re-dispatch of an old
+# tag can never steal "latest" from a newer release. ──
+PROMOTE_LINE="$(grep -n 'name: Mark the verified release as latest' "$RELEASE" | sed -n 1p | cut -d: -f1)"
+if [[ -z "$PROMOTE_LINE" ]]; then
+  fail "watch-release.yml missing a 'Mark the verified release as latest' step (#1947)"
+else
+  if [[ -n "$VERIFY_LINE" ]]; then
+    (( PROMOTE_LINE > VERIFY_LINE )) ||
+      fail "the promote step (line ${PROMOTE_LINE}) must run after the verification step (line ${VERIFY_LINE})"
+  fi
+  LAST_STEP_LINE="$(grep -n '^      - ' "$RELEASE" | tail -n 1 | cut -d: -f1)"
+  [[ "$PROMOTE_LINE" -eq "$LAST_STEP_LINE" ]] ||
+    fail "the promote step (line ${PROMOTE_LINE}) must be the last step of the job (last step starts at line ${LAST_STEP_LINE})"
+  # Promotion lives in its own `promote` job (below), so the release job must
+  # never touch the latest pointer, and the promote step is the only step of
+  # that job.
+  RELEASE_JOB_BLOCK="$(sed -n '/^  release:$/,/^  promote:$/p' "$RELEASE")"
+  [[ "$RELEASE_JOB_BLOCK" != *'gh release edit'* ]] ||
+    fail "the release job must not run gh release edit — promotion belongs to the separate promote job"
+  block_contains "$RELEASE_JOB_BLOCK" $'    outputs:\n      tag: ${{ steps.v.outputs.tag }}' \
+    "the release job must expose the resolved tag as a job output for the promote job"
+fi
+
+# ── the promote job: serialised compare-and-edit of the latest pointer. A
+# release becomes latest only when its tag is NEWER than the current latest
+# release (read at promote time), so overlapping releases and old-tag
+# re-dispatches can never regress latest. ──
+PROMOTE_JOB="$(sed -n '/^  promote:$/,$p' "$RELEASE")"
+if [[ -z "$PROMOTE_JOB" ]]; then
+  fail "watch-release.yml missing a 'promote' job (#1947)"
+else
+  block_contains "$PROMOTE_JOB" $'    needs: release\n' \
+    "the promote job must declare needs: release so it only runs after the release job verified the assets"
+  block_contains "$PROMOTE_JOB" $'    permissions:\n      contents: write\n' \
+    "the promote job must request exactly contents: write for gh release edit"
+  block_contains "$PROMOTE_JOB" $'    concurrency:\n      group: watch-release-promote\n      cancel-in-progress: false\n' \
+    "the promote job must serialise promotions with a job-level watch-release-promote group (cancel-in-progress: false) so compare-and-edit never interleaves"
+  block_contains "$PROMOTE_JOB" 'promoted: ${{ steps.promote.outputs.promoted }}' \
+    "the promote job must expose a promoted output"
+  block_contains "$PROMOTE_JOB" 'TAG: ${{ needs.release.outputs.tag }}' \
+    "the promote job must take the tag from the release job's output"
+  # Read the current latest at promote time, never a tag-list snapshot.
+  block_contains "$PROMOTE_JOB" 'gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name' \
+    "the promote job must read the current latest release tag via the releases/latest API"
+  block_contains "$PROMOTE_JOB" 'HTTP 404' \
+    "the promote job must treat a 404 from releases/latest as 'no latest release yet' and fail on any other error"
+  block_contains "$PROMOTE_JOB" 'sort -V' \
+    "the promote job must compare versions with sort -V"
+  [[ "$PROMOTE_JOB" != *"git tag -l"* ]] ||
+    fail "the promote job must select from published releases, not a tag list computed from a git snapshot"
+  # Convergent selection: whichever run promotes, it picks the highest published,
+  # verified release newer than the current latest — never just its own tag.
+  block_contains "$PROMOTE_JOB" 'gh release list --limit 300 --json tagName,isDraft,isPrerelease' \
+    "the promote job must list published releases (bounded by --limit 300) with their draft/prerelease flags"
+  block_contains "$PROMOTE_JOB" '.isDraft | not' \
+    "the promote job must exclude draft releases from the candidates"
+  block_contains "$PROMOTE_JOB" '.isPrerelease | not' \
+    "the promote job must exclude prereleases from the candidates"
+  block_contains "$PROMOTE_JOB" '^watch/v[0-9]+\.[0-9]+\.[0-9]+$' \
+    "the promote job must only consider watch/vX.Y.Z tags"
+  block_contains "$PROMOTE_JOB" 'sort -V -r' \
+    "the promote job must order the candidates newest first with sort -V -r"
+  block_contains "$PROMOTE_JOB" 'gh release view "$cand" --json assets' \
+    "the promote job must read each candidate's assets to find the verified marker"
+  block_contains "$PROMOTE_JOB" 'release-verified.txt' \
+    "the promote job must only promote a release carrying the release-verified.txt marker"
+  block_contains "$PROMOTE_JOB" 'TARGET="$cand"' \
+    "the promote job must promote the selected candidate (TARGET), not blindly its own tag"
+  block_contains "$PROMOTE_JOB" 'gh release edit "$TARGET" --latest' \
+    "the promote job must mark the selected release latest with gh release edit --latest"
+  [[ "$PROMOTE_JOB" != *'gh release edit "$TAG"'* ]] ||
+    fail "the promote job must never promote its own TAG directly — it promotes the selected verified TARGET"
+  # Read-back after the edit: the job must not go green on an edit that did not
+  # take effect.
+  EDIT_LINE="$(line_of "$PROMOTE_JOB" 'gh release edit "$TARGET" --latest')"
+  AFTER_LINE="$(line_of "$PROMOTE_JOB" 'after="$(latest_tag)"')"
+  if [[ -z "$AFTER_LINE" ]]; then
+    fail "the promote job must re-read the latest tag after gh release edit (after=\"\$(latest_tag)\")"
+  elif [[ -n "$EDIT_LINE" ]]; then
+    (( AFTER_LINE > EDIT_LINE )) ||
+      fail "the promote job's post-edit re-read (line ${AFTER_LINE}) must come after gh release edit (line ${EDIT_LINE})"
+  fi
+  block_contains "$PROMOTE_JOB" 'is_newer "$after" "$TARGET"' \
+    "after the edit the job may accept only a strictly newer latest tag in place of the promoted one"
+  block_contains "$PROMOTE_JOB" '::error::${TARGET} is newer than the previous latest release' \
+    "the promote job must fail with ::error:: when the target is newer than the previous latest yet is not latest after the edit"
+  # A briefly stale releases/latest read must not fail a successful promotion:
+  # the post-edit read is retried a few times, with a sleep between tries, before
+  # the job fails.
+  block_contains "$PROMOTE_JOB" 'for attempt in 1 2 3; do' \
+    "the post-edit latest re-read must be retried (3 attempts) so a briefly stale API read does not fail a successful promotion"
+  block_contains "$PROMOTE_JOB" 'sleep 2' \
+    "the post-edit re-read retry must sleep between attempts"
+  RETRY_LINE="$(line_of "$PROMOTE_JOB" 'for attempt in 1 2 3; do')"
+  if [[ -n "$RETRY_LINE" && -n "$AFTER_LINE" && -n "$EDIT_LINE" ]]; then
+    (( RETRY_LINE > EDIT_LINE && AFTER_LINE > RETRY_LINE )) ||
+      fail "the post-edit read (line ${AFTER_LINE}) must sit inside the retry loop (line ${RETRY_LINE}), after gh release edit (line ${EDIT_LINE})"
+  fi
+  # A skipped promotion (no verified release newer than the current latest) must
+  # stay loud on the run page, not just a warning annotation: a step-summary
+  # section, a warning and promoted=false.
+  block_contains "$PROMOTE_JOB" '::warning::no verified release is newer than the current latest release (${latest:-none})' \
+    "the promote job's skip must emit a ::warning:: saying no verified release is newer than the current latest"
+  block_contains "$PROMOTE_JOB" '## ${TAG} published but NOT latest' \
+    "the promote job's skip must write a '## <tag> published but NOT latest' section to the step summary"
+  block_contains "$PROMOTE_JOB" '>> "$GITHUB_STEP_SUMMARY"' \
+    "the promote job must append its skip explanation to \$GITHUB_STEP_SUMMARY"
+  block_contains "$PROMOTE_JOB" 'echo "promoted=false" >> "$GITHUB_OUTPUT"' \
+    "the promote job must set promoted=false when it skips promotion"
+  block_contains "$PROMOTE_JOB" 'echo "promoted=true" >> "$GITHUB_OUTPUT"' \
+    "the promote job must set promoted=true once the tag is verified to be latest"
+  ! grep -qE '::notice::.*is not newer than' <<<"$PROMOTE_JOB" ||
+    fail "the promote job's 'not newer than latest' skip must not be a quiet ::notice::"
+  # GitHub cancels a WAITING promote when another one arrives, by ARRIVAL order,
+  # not tag order, so a newer tag's promote can be dropped. The comment must
+  # state the convergent rule that makes that safe, and that the replaced run
+  # shows as cancelled, not green.
+  PROMOTE_COMMENT="$(sed -n '/Promote only a verified release/,/^  promote:$/p' "$RELEASE")"
+  block_contains "$PROMOTE_COMMENT" 'convergent' \
+    "the promote job's comment must state that every promote run is convergent (it promotes the highest verified release, not its own tag)"
+  block_contains "$PROMOTE_COMMENT" 'arrival' \
+    "the promote job's comment must say a waiting promote is replaced by arrival order, not tag order"
+  block_contains "$PROMOTE_COMMENT" 'cancelled' \
+    "the promote job's comment must explain that a replaced pending promote is cancelled (and visible as such)"
+  block_contains "$PROMOTE_COMMENT" 'next promote run' \
+    "the promote job's comment must say the next promote run converges on a cancelled one's tag"
+  [[ "$PROMOTE_COMMENT" != *"the newer tag's own promote covers it"* ]] ||
+    fail "the promote job's comment must not claim the newer tag's own promote covers a cancelled one — that promote can itself be the cancelled one"
+fi
+
+# ── verified marker: the release job's LAST step, after verification, uploads
+# release-verified.txt. The promote job promotes only releases carrying it, so a
+# release whose assets were never fully verified can never become latest, and a
+# later promote run can converge on a release whose own promote was cancelled. ──
+MARKER_LINE="$(grep -n 'name: Mark the release as verified' "$RELEASE" | sed -n 1p | cut -d: -f1)"
+PROMOTE_JOB_LINE="$(grep -n '^  promote:$' "$RELEASE" | sed -n 1p | cut -d: -f1)"
+if [[ -z "$MARKER_LINE" ]]; then
+  fail "watch-release.yml missing a 'Mark the release as verified' step in the release job"
+else
+  [[ -z "$VERIFY_LINE" ]] || (( MARKER_LINE > VERIFY_LINE )) ||
+    fail "the verified-marker step (line ${MARKER_LINE}) must run after the verification step (line ${VERIFY_LINE})"
+  RELEASE_LAST_STEP_LINE="$(grep -n '^      - ' "$RELEASE" | cut -d: -f1 | awk -v p="${PROMOTE_JOB_LINE:-999999}" '$1 < p' | tail -n 1)"
+  [[ "$MARKER_LINE" -eq "$RELEASE_LAST_STEP_LINE" ]] ||
+    fail "the verified-marker step (line ${MARKER_LINE}) must be the LAST step of the release job (last step starts at line ${RELEASE_LAST_STEP_LINE}) — nothing may follow verification"
+  MARKER_BLOCK="$(sed -n "${MARKER_LINE},/^  # Promote only a verified release/p" "$RELEASE")"
+  block_contains "$MARKER_BLOCK" 'release-verified.txt' "the verified-marker step must upload release-verified.txt"
+  block_contains "$MARKER_BLOCK" 'GITHUB_RUN_ID' "the verified-marker file must record the run id"
+  block_contains "$MARKER_BLOCK" 'gh release upload "$TAG"' "the verified-marker step must upload the marker to the tag's release"
+  block_contains "$MARKER_BLOCK" '--clobber' "the verified-marker upload must use --clobber so a re-dispatched release's marker is replaced"
+  [[ "$MARKER_BLOCK" != *'gh release edit'* ]] ||
+    fail "the verified-marker step must not touch the latest pointer — only the promote job does"
+fi
+# A re-dispatch replaces an existing release's assets in place before they are
+# re-verified, so the previous run's marker must be removed first: the marker
+# must only ever vouch for the assets currently on the release.
+if [[ -n "$PUBLISH_LINE" ]]; then
+  PUBLISH_BLOCK="$(sed -n "${PUBLISH_LINE},/^      - name:/p" "$RELEASE")"
+  block_contains "$PUBLISH_BLOCK" 'gh release delete-asset "$TAG" release-verified.txt --yes' \
+    "the publish step must delete a stale release-verified.txt before replacing an existing release's assets"
+  DELETE_LINE="$(line_of "$PUBLISH_BLOCK" 'gh release delete-asset "$TAG" release-verified.txt --yes')"
+  UPLOAD_LINE="$(line_of "$PUBLISH_BLOCK" 'gh release upload "$TAG" "${assets[@]}" --clobber')"
+  if [[ -n "$DELETE_LINE" && -n "$UPLOAD_LINE" ]]; then
+    (( DELETE_LINE < UPLOAD_LINE )) ||
+      fail "the stale marker must be deleted (line ${DELETE_LINE}) before the existing release's assets are replaced (line ${UPLOAD_LINE})"
+  fi
+fi
+
+# ── dispatch input shape: the concurrency group is computed from the raw
+# dispatch input before any step runs, so "v1.2.3" would land in
+# watch-release-watch/vv1.2.3 — a different group from the tag push for the same
+# release — and two runs for one tag could clobber each other. The version-bump
+# dispatcher always sends a bare X.Y.Z, so the very first step rejects anything
+# else. ──
+GUARD_LINE="$(grep -n 'name: Reject a dispatch version that is not a bare X.Y.Z' "$RELEASE" | sed -n 1p | cut -d: -f1)"
+FIRST_STEP_LINE="$(sed -n '/^    steps:$/,$p' "$RELEASE" | grep -n -m1 '^      - ' | cut -d: -f1)"
+STEPS_LINE="$(grep -n -m1 '^    steps:$' "$RELEASE" | cut -d: -f1)"
+[[ -z "$FIRST_STEP_LINE" || -z "$STEPS_LINE" ]] || FIRST_STEP_LINE=$(( FIRST_STEP_LINE + STEPS_LINE - 1 ))
+if [[ -z "$GUARD_LINE" ]]; then
+  fail "watch-release.yml missing the 'Reject a dispatch version that is not a bare X.Y.Z' step"
+else
+  [[ "$GUARD_LINE" -eq "$FIRST_STEP_LINE" ]] ||
+    fail "the dispatch-version guard (line ${GUARD_LINE}) must be the very first step of the release job (first step starts at line ${FIRST_STEP_LINE})"
+  GUARD_BLOCK="$(sed -n "${GUARD_LINE},/^      - /p" "$RELEASE")"
+  block_contains "$GUARD_BLOCK" "if: github.event_name == 'workflow_dispatch'" \
+    "the dispatch-version guard must run only for workflow_dispatch"
+  block_contains "$GUARD_BLOCK" 'VERSION_INPUT: ${{ github.event.inputs.version }}' \
+    "the dispatch-version guard must read the input through an env var, never interpolate it into the script"
+fi
+block_contains "$(sed -n '/^# Runs are keyed by the tag/,/^jobs:$/p' "$RELEASE")" 'leading' \
+  "the workflow-level concurrency comment must document why a leading v is rejected (it would land in a different group than the tag)"
+
+# ── behavioural tests: run the REAL step bodies extracted from the workflow
+# (no logic duplicated here) against a stubbed gh/sleep on PATH. ──
+HARNESS_DIR="$(mktemp -d)" || { echo "failed to create harness temp directory" >&2; exit 1; }
+trap 'rm -rf "$HARNESS_DIR"' EXIT
+mkdir -p "$HARNESS_DIR/bin"
+
+# extract_run <file> <step-name-line fragment>: the dedented run: body of that step.
+extract_run() {
+  awk -v start="$2" '
+    index($0, start) { on = 1; next }
+    on && /^        run: \|$/ { run = 1; next }
+    run {
+      if ($0 ~ /^          / || $0 == "") { sub(/^          /, ""); print } else { exit }
+    }
+  ' "$1"
+}
+
+cat > "$HARNESS_DIR/bin/sleep" <<'STUB'
+#!/usr/bin/env bash
+echo "sleep $*" >> "$FX/calls.log"
+STUB
+
+cat > "$HARNESS_DIR/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+# Stub gh driven by fixture files in $FX (see the harness in
+# watch-release-workflow.test.sh). Honors --jq by running real jq on a fixture.
+echo "gh $*" >> "$FX/calls.log"
+jqexpr=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+  [[ "${args[i]}" == "--jq" ]] && jqexpr="${args[i + 1]}"
+done
+if [[ "$1" == "api" ]]; then
+  if [[ -f "$FX/read-fail" ]]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+  value=""
+  if [[ -f "$FX/stale-left" && "$(<"$FX/stale-left")" -gt 0 ]]; then
+    echo $(( $(<"$FX/stale-left") - 1 )) > "$FX/stale-left"
+    value="$(<"$FX/stale-value")"
+  elif [[ -f "$FX/latest" ]]; then
+    value="$(<"$FX/latest")"
+  fi
+  if [[ -z "$value" ]]; then echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi
+  printf '%s' "$value"
+  exit 0
+fi
+case "$1 $2" in
+  "release list")
+    jq -r "$jqexpr" "$FX/list.json"
+    ;;
+  "release view")
+    f="$FX/view-${3//\//_}.json"
+    [[ -f "$f" ]] || { echo "release not found" >&2; exit 1; }
+    jq -r "$jqexpr" "$f"
+    ;;
+  "release edit")
+    if [[ -f "$FX/edit-fail" ]]; then echo "gh: edit failed" >&2; exit 1; fi
+    if [[ ! -f "$FX/edit-noop" ]]; then
+      if [[ -f "$FX/stale-reads" ]]; then
+        if [[ -f "$FX/latest" ]]; then cp "$FX/latest" "$FX/stale-value"; else : > "$FX/stale-value"; fi
+        cp "$FX/stale-reads" "$FX/stale-left"
+      fi
+      if [[ -f "$FX/after-edit-latest" ]]; then cp "$FX/after-edit-latest" "$FX/latest"; else printf '%s' "$3" > "$FX/latest"; fi
+    fi
+    ;;
+  *) echo "unexpected gh call: $*" >&2; exit 2 ;;
+esac
+STUB
+chmod +x "$HARNESS_DIR/bin/gh" "$HARNESS_DIR/bin/sleep"
+
+PROMOTE_SCRIPT="$HARNESS_DIR/promote.sh"
+extract_run "$RELEASE" '- name: Mark the verified release as latest' > "$PROMOTE_SCRIPT"
+GUARD_SCRIPT="$HARNESS_DIR/guard.sh"
+extract_run "$RELEASE" '- name: Reject a dispatch version that is not a bare X.Y.Z' > "$GUARD_SCRIPT"
+
+new_fx() { FX="$HARNESS_DIR/fx-$1"; rm -rf "$FX"; mkdir -p "$FX"; : > "$FX/calls.log"; : > "$FX/out"; : > "$FX/summary"; export FX; }
+# add_release <tag> <isDraft> <isPrerelease> <verified yes|no>
+add_release() {
+  [[ -f "$FX/list.json" ]] || echo '[]' > "$FX/list.json"
+  jq --arg t "$1" --argjson d "$2" --argjson p "$3" '. + [{tagName: $t, isDraft: $d, isPrerelease: $p}]' "$FX/list.json" > "$FX/list.new" && mv "$FX/list.new" "$FX/list.json"
+  if [[ "$4" == yes ]]; then
+    echo '{"assets":[{"name":"install.sh"},{"name":"release-verified.txt"}]}' > "$FX/view-${1//\//_}.json"
+  else
+    echo '{"assets":[{"name":"install.sh"}]}' > "$FX/view-${1//\//_}.json"
+  fi
+}
+set_latest() { printf '%s' "$1" > "$FX/latest"; }
+# run_promote <tag>: sets PROMOTE_RC; output lands in $FX/stdout.
+run_promote() {
+  FX="$FX" PATH="$HARNESS_DIR/bin:$PATH" GH_TOKEN=x GH_REPO=o/r GITHUB_REPOSITORY=o/r TAG="$1" \
+    GITHUB_OUTPUT="$FX/out" GITHUB_STEP_SUMMARY="$FX/summary" \
+    bash "$PROMOTE_SCRIPT" > "$FX/stdout" 2>&1
+  PROMOTE_RC=$?
+}
+edits() { grep -c '^gh release edit ' "$FX/calls.log"; }
+expect_edit() { grep -qxF "gh release edit $1 --latest" "$FX/calls.log" || fail "$2"; }
+expect_no_edit() { [[ "$(edits)" -eq 0 ]] || fail "$1"; }
+expect_out() { grep -qxF "$1" "$FX/out" || fail "$2"; }
+expect_rc() { [[ "$PROMOTE_RC" -eq "$1" ]] || fail "$2 (exit ${PROMOTE_RC}; output: $(tr '\n' '|' < "$FX/stdout"))"; }
+
+if [[ ! -s "$PROMOTE_SCRIPT" ]]; then
+  fail "could not extract the promote step's run body for the behavioural tests"
+else
+  # The reported scenario: v11 is latest, v13 and v12 are both published and
+  # verified, and v13's waiting promote was cancelled by v12's arrival. v12's run
+  # must converge on v13, not on its own tag. The list order is deliberately not
+  # version order.
+  new_fx cancelled-newer
+  add_release watch/v2.12.0 false false yes
+  add_release watch/v2.13.0 false false yes
+  add_release watch/v2.11.0 false false yes
+  set_latest watch/v2.11.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "converge: a promote run for v2.12.0 must succeed"
+  expect_edit watch/v2.13.0 "converge: the run for v2.12.0 must promote the highest verified release v2.13.0, covering v2.13.0's cancelled promote"
+  [[ "$(edits)" -eq 1 ]] || fail "converge: exactly one gh release edit expected"
+  expect_out "promoted=true" "converge: promoted=true expected"
+
+  # Highest by version, not lexically: 2.10.0 beats 2.9.0.
+  new_fx sort-v
+  add_release watch/v2.9.0 false false yes
+  add_release watch/v2.10.0 false false yes
+  add_release watch/v2.2.0 false false yes
+  set_latest watch/v2.2.0
+  run_promote watch/v2.9.0
+  expect_rc 0 "sort -V: run must succeed"
+  expect_edit watch/v2.10.0 "sort -V: v2.10.0 must beat v2.9.0 (version order, not lexical)"
+
+  # A newer release that never got the verified marker (failed or still
+  # verifying) is skipped in favour of the highest VERIFIED one.
+  new_fx unverified-newer
+  add_release watch/v2.13.0 false false no
+  add_release watch/v2.12.0 false false yes
+  add_release watch/v2.11.0 false false yes
+  set_latest watch/v2.11.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "unverified: run must succeed"
+  expect_edit watch/v2.12.0 "unverified: the unverified v2.13.0 must be skipped for the highest verified v2.12.0"
+
+  # Drafts, prereleases and non-watch tags are never candidates, even when
+  # they carry the marker.
+  new_fx ineligible
+  add_release watch/v2.20.0 true false yes
+  add_release watch/v2.19.0 false true yes
+  add_release flow/v9.0.0 false false yes
+  add_release watch/v2.12.0-rc.1 false false yes
+  add_release watch/v2.12.0 false false yes
+  add_release watch/v2.11.0 false false yes
+  set_latest watch/v2.11.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "ineligible: run must succeed"
+  expect_edit watch/v2.12.0 "ineligible: drafts, prereleases, rc tags and non-watch tags must not be promoted"
+  [[ "$(edits)" -eq 1 ]] || fail "ineligible: exactly one gh release edit expected"
+
+  # A repair re-dispatch of an old tag, with a newer release already latest:
+  # nothing to promote, and the skip stays loud.
+  new_fx repair-old-tag
+  add_release watch/v2.5.0 false false yes
+  add_release watch/v2.13.0 false false yes
+  set_latest watch/v2.13.0
+  run_promote watch/v2.5.0
+  expect_rc 0 "repair: a skipped promotion must not fail the job"
+  expect_no_edit "repair: latest must not move backwards to an old tag"
+  expect_out "promoted=false" "repair: promoted=false expected on a skip"
+  grep -qF '::warning::no verified release is newer than the current latest release (watch/v2.13.0)' "$FX/stdout" ||
+    fail "repair: the skip must emit a ::warning:: naming the current latest"
+  grep -qF '## watch/v2.5.0 published but NOT latest' "$FX/summary" ||
+    fail "repair: the skip must write the step-summary section"
+
+  # The run's own tag is already latest: nothing to do, not a skip.
+  new_fx already-latest
+  add_release watch/v2.13.0 false false yes
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.13.0
+  run_promote watch/v2.13.0
+  expect_rc 0 "already latest: run must succeed"
+  expect_no_edit "already latest: no edit expected"
+  expect_out "promoted=true" "already latest: promoted=true expected"
+
+  # A repair re-dispatch of a release below the latest one is a loud skip too.
+  new_fx repair-below-latest
+  add_release watch/v2.13.0 false false yes
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.13.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "repair below latest: a skipped promotion must not fail the job"
+  expect_no_edit "repair below latest: nothing newer than latest to promote"
+  expect_out "promoted=false" "repair below latest: promoted=false expected"
+
+  # No latest release yet (404): the highest verified release is promoted.
+  new_fx first-release
+  add_release watch/v1.0.0 false false yes
+  run_promote watch/v1.0.0
+  expect_rc 0 "first release: run must succeed"
+  expect_edit watch/v1.0.0 "first release: with no latest (404) the verified release must be promoted"
+
+  # A failed edit fails the job.
+  new_fx edit-fails
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  : > "$FX/edit-fail"
+  run_promote watch/v2.12.0
+  [[ "$PROMOTE_RC" -ne 0 ]] || fail "edit failure: a failed gh release edit must fail the job"
+
+  # An edit that does not take effect fails the job — after the bounded retries.
+  new_fx edit-noop
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  : > "$FX/edit-noop"
+  run_promote watch/v2.12.0
+  [[ "$PROMOTE_RC" -ne 0 ]] || fail "noop edit: an edit that left latest unchanged must fail the job"
+  [[ "$(grep -c '^sleep ' "$FX/calls.log")" -eq 2 ]] ||
+    fail "noop edit: the post-edit read must be tried 3 times with a sleep between tries (got $(grep -c '^sleep ' "$FX/calls.log") sleeps)"
+  grep -qF '::error::watch/v2.12.0 is newer than the previous latest release' "$FX/stdout" ||
+    fail "noop edit: the failure must be a ::error:: naming the unpromoted release"
+
+  # A briefly stale read after a successful edit must not fail the promotion.
+  new_fx stale-read
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  echo 2 > "$FX/stale-reads"
+  run_promote watch/v2.12.0
+  expect_rc 0 "stale read: a briefly stale releases/latest read must not fail a successful promotion"
+  expect_out "promoted=true" "stale read: promoted=true expected once the read catches up"
+
+  # Promoted, then superseded by a strictly newer release: still success.
+  new_fx superseded
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  # simulate a newer release's promote landing right after this edit
+  printf '%s' watch/v2.13.0 > "$FX/after-edit-latest"
+  run_promote watch/v2.12.0
+  expect_rc 0 "superseded: a promotion superseded by a strictly newer latest must still succeed"
+  expect_out "promoted=true" "superseded: promoted=true expected"
+
+  # An unreadable latest (not a 404) must fail, never be treated as "none".
+  new_fx latest-unreadable
+  add_release watch/v2.12.0 false false yes
+  : > "$FX/read-fail"
+  run_promote watch/v2.12.0
+  [[ "$PROMOTE_RC" -ne 0 ]] || fail "unreadable latest: a non-404 read failure must fail the job"
+  expect_no_edit "unreadable latest: nothing may be promoted when latest cannot be read"
+fi
+
+# The dispatch-version guard rejects anything but a bare X.Y.Z.
+if [[ ! -s "$GUARD_SCRIPT" ]]; then
+  fail "could not extract the dispatch-version guard's run body for the behavioural tests"
+else
+  guard_rc() { VERSION_INPUT="$1" bash "$GUARD_SCRIPT" >/dev/null 2>&1; echo $?; }
+  [[ "$(guard_rc '1.2.3')" -eq 0 ]] || fail "guard: a bare 1.2.3 must be accepted"
+  [[ "$(guard_rc '12.0.345')" -eq 0 ]] || fail "guard: a bare 12.0.345 must be accepted"
+  [[ "$(guard_rc 'v1.2.3')" -ne 0 ]] || fail "guard: a leading v (a different concurrency group than the tag) must be rejected"
+  [[ "$(guard_rc 'watch/v1.2.3')" -ne 0 ]] || fail "guard: the full tag must be rejected"
+  [[ "$(guard_rc '1.2')" -ne 0 ]] || fail "guard: a two-part version must be rejected"
+  [[ "$(guard_rc '')" -ne 0 ]] || fail "guard: an empty version must be rejected"
+  [[ "$(guard_rc $'1.2.3\nfoo')" -ne 0 ]] || fail "guard: a multi-line value must be rejected"
+  [[ "$(guard_rc '1.2.3; echo pwned')" -ne 0 ]] || fail "guard: a shell-injection payload must be rejected"
+fi
+
+# ── release runs must never cancel each other: GitHub keeps only the newest
+# PENDING run of a concurrency group, so a workflow-level static group would
+# silently drop a middle tag when several merges land in one release run. Any
+# workflow-level concurrency must be keyed by the tag being released, with
+# cancel-in-progress: false, so only repeat runs of the same tag queue. ──
+if grep -qx 'concurrency:' "$RELEASE"; then
+  CONCURRENCY_BLOCK="$(sed -n '/^concurrency:$/,/^[^[:space:]]/p' "$RELEASE")"
+  [[ "$CONCURRENCY_BLOCK" != *$'group: watch-release\n'* ]] ||
+    fail "the workflow-level concurrency group must not be the static watch-release group — a newer pending tag run would cancel an older pending one"
+  block_contains "$CONCURRENCY_BLOCK" 'github.event.inputs.version' \
+    "the workflow-level concurrency group must be keyed by the dispatched version"
+  block_contains "$CONCURRENCY_BLOCK" 'github.ref_name' \
+    "the workflow-level concurrency group must be keyed by the pushed tag (github.ref_name)"
+  block_contains "$CONCURRENCY_BLOCK" 'cancel-in-progress: false' \
+    "the workflow-level concurrency block must queue (cancel-in-progress: false), never cancel a release in flight"
 fi
 
 # Sanity-check the file is actually being read (a typo'd $RELEASE path
