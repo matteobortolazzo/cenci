@@ -44,6 +44,7 @@ jobs:
           filters: |
             sandbox:
               - 'install.sh'
+              - 'install/**'
               - 'watch/internal/sandbox/launcher/engine.go'
       - name: Report paths-filter decision
         env:
@@ -73,14 +74,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
         run: |
-          shellcheck install.sh \
+          # install/lib/*.sh are linted as their own files; -x follows any
+          # `source=` directive once install.sh loads them (the loader lands in
+          # #1947 part 2). It is a separate call because -x on the suites below
+          # would make their existing `source=` directives start following
+          # their libs too.
+          shellcheck -x install.sh install/lib/*.sh
+          shellcheck \
             sandbox/entrypoint.sh \
             sandbox/lib/*.sh \
             sandbox/tests/*.test.sh \
             sandbox/tests/lib/*.sh
       - name: bash -n (syntax check)
         run: |
-          for f in install.sh sandbox/entrypoint.sh sandbox/lib/*.sh sandbox/tests/*.test.sh sandbox/tests/lib/*.sh; do
+          for f in install.sh install/lib/*.sh sandbox/entrypoint.sh sandbox/lib/*.sh sandbox/tests/*.test.sh sandbox/tests/lib/*.sh; do
             bash -n "$f"
           done
 
