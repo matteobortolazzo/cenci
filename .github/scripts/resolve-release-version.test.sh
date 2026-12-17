@@ -63,8 +63,9 @@ trap 'rm -rf "${TEST_ROOT}"' EXIT
 # — invokes resolve-release-version.sh with EVENT_NAME/VERSION_INPUT/
 # GITHUB_REF_NAME/GITHUB_OUTPUT set for this call only, plus any additional
 # word-split NAME=value tokens in <extra_env> (e.g. "HOME=/some/canary/dir"
-# for the rm -rf canary case below) — mirrors installer-clients.test.sh's
-# run_piped_case env_extra convention. Sets RESOLVE_EXIT, RESOLVE_STDERR, and
+# for the rm -rf canary case below) — mirrors run_piped_case's
+# env_extra convention in sandbox/tests/lib/installer-clients-lib.sh. Sets
+# RESOLVE_EXIT, RESOLVE_STDERR, and
 # RESOLVE_OUTPUT_FILE (the path GITHUB_OUTPUT pointed at, pre-truncated to
 # empty before the call so "stayed empty" assertions are unambiguous).
 run_resolve() {

@@ -86,8 +86,8 @@ case "$*" in
   "plugin list") printf 'cenci@cenci\ncenci-watch@cenci\ncenci-sandbox@cenci\n' ;;
   # Minimal #625/#490 interface-contract guard: this suite isn't testing ref
   # pinning, but a regression back to a ref-less `marketplace add` must not
-  # pass silently just because this fake never checked. See
-  # installer-clients.test.sh's make_claude for the full reference pattern.
+  # pass silently just because this fake never checked. See make_claude in
+  # sandbox/tests/lib/installer-clients-lib.sh for the full reference pattern.
   "plugin marketplace add "*)
     case "$4" in
       *@*) : ;;
