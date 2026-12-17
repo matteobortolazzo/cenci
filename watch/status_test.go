@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -694,9 +695,10 @@ const (
 	// nativeDispatchState, so a golden output never reads the ambient config.
 	nativeDispatchText = "Dispatch loop: enabled\n  daemon:   running\n  interval: 5m\n  pass_running: false\n  last_dispatched: 0\n  last_skipped: 0\n"
 
-	// nativeBabysitText is the babysit section of a run with an empty state directory,
-	// which follows the Dispatch section (#1713).
-	nativeBabysitText = "babysit: none\n"
+	// nativeBabysitText is what follows the Dispatch section of a run with an empty
+	// state directory (#1713): the recovery line of a daemon whose snapshot reports no
+	// recovery scan (#1850), then the babysit section.
+	nativeBabysitText = "babysit recovery: unknown (not reported)\nbabysit: none\n"
 
 	nativeHeadroomLine = "budget headroom (configured estimate): claude 73%  codex 15%"
 )
@@ -1690,6 +1692,114 @@ func TestStatusBabysitSectionOneLineStates(t *testing.T) {
 			t.Errorf("a sandbox printed a babysit row:\n%s", got.stdout)
 		}
 	})
+}
+
+// statusAgainst runs `cenci status` in w's world, reading the daemon socket ("" reads none).
+func (w *babysitWorld) statusAgainst(sandbox, socket string) worldRun {
+	w.t.Helper()
+	if socket == "" {
+		return w.run(sandbox, w.statusArgs()...)
+	}
+	return w.run(sandbox, "status", "-socket", socket, "-event-socket", filepath.Join(w.root, "nope-events.sock"))
+}
+
+// serveCorrupt serves a snapshot that never decodes, and returns its socket path.
+func (w *babysitWorld) serveCorrupt() string {
+	w.t.Helper()
+	socket := filepath.Join(w.root, "c.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		w.t.Fatalf("listen: %v", err)
+	}
+	w.t.Cleanup(func() { _ = ln.Close() })
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				_, _ = conn.Write([]byte("{this is not valid json"))
+			}()
+		}
+	}()
+	return socket
+}
+
+// P16: the recovery summary is printed right before the `babysit:` section: the counts, and
+// one line per blocked PR. Every state that is not a summary says why in one `unknown`
+// line, and a sandbox prints no recovery line at all (the scan runs on the host).
+func TestStatusBabysitRecoveryLines(t *testing.T) {
+	summary := func(r *watch.BabysitRecovery) func(w *babysitWorld) string {
+		return func(w *babysitWorld) string { return w.broadcast(ipc.StateSnapshot{BabysitRecovery: r}) }
+	}
+	populated := &watch.BabysitRecovery{Pending: 1, Recovered: 2, Blocked: 2, Entries: []watch.BabysitRecoveryEntry{
+		{Repo: "o/r", PR: "41", Outcome: "pending", Reason: "arm in progress", NextAction: "wait; the next recovery scan retries on its own"},
+		{Repo: "o/r", PR: "42", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 42"},
+		{Repo: "a/z", PR: "7", Outcome: "blocked", Reason: "supervisor liveness unknown", NextAction: "wait; the next recovery scan retries on its own"},
+	}}
+	cases := []struct {
+		name    string
+		sandbox string
+		serve   func(w *babysitWorld) string
+		want    string // the exact end of the output
+	}{
+		{"the counts and one line per blocked PR", "", summary(populated),
+			"babysit recovery: 1 pending, 2 recovered, 2 blocked\n" +
+				"  o/r#42 blocked: launch target missing; next: cenci babysit reset 42\n" +
+				"  a/z#7 blocked: supervisor liveness unknown; next: wait; the next recovery scan retries on its own\n" +
+				"babysit: none\n"},
+		{"a stale summary says so", "", summary(&watch.BabysitRecovery{Stale: true, Entries: []watch.BabysitRecoveryEntry{}}),
+			"babysit recovery: 0 pending, 0 recovered, 0 blocked (stale)\nbabysit: none\n"},
+		{"a snapshot with no summary", "", summary(nil),
+			"babysit recovery: unknown (not reported)\nbabysit: none\n"},
+		{"no daemon", "", func(*babysitWorld) string { return "" },
+			"babysit recovery: unknown (daemon not running)\nbabysit: none\n"},
+		{"a snapshot that cannot be read", "", (*babysitWorld).serveCorrupt,
+			"babysit recovery: unknown (snapshot unreadable)\nbabysit: none\n"},
+		{"inside a sandbox there is no recovery line", "1", summary(populated), "babysit: host only\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newBabysitWorld(t)
+			got := w.statusAgainst(tc.sandbox, tc.serve(w))
+			if got.code != 0 || !strings.HasSuffix(got.stdout, tc.want) {
+				t.Errorf("code %d, output:\n%s\nwant exit 0 and the output to end with:\n%s", got.code, got.stdout, tc.want)
+			}
+			if tc.sandbox != "" && strings.Contains(got.stdout, "babysit recovery") {
+				t.Errorf("a sandbox printed a recovery line:\n%s", got.stdout)
+			}
+		})
+	}
+}
+
+// The snapshot comes from a socket, so every recovery value is sanitized again at render:
+// no escape or control character reaches the terminal, a newline in a value cannot start a
+// forged line, and a value of any length stays bounded.
+func TestStatusBabysitRecoveryResanitizesTheSnapshot(t *testing.T) {
+	w := newBabysitWorld(t)
+	long := strings.Repeat("x", 5000)
+	socket := w.broadcast(ipc.StateSnapshot{BabysitRecovery: &watch.BabysitRecovery{Blocked: 2, Entries: []watch.BabysitRecoveryEntry{
+		{Repo: "o/r\x1b[31m", PR: "42", Outcome: "blocked", Reason: "bad\x1b]0;title\x07reason\nbabysit: forged", NextAction: "run\r\nthis"},
+		{Repo: "o/r", PR: "43", Outcome: "blocked", Reason: long, NextAction: long},
+	}}})
+
+	got := w.statusAgainst("", socket)
+
+	if got.code != 0 || strings.ContainsAny(got.stdout, "\x1b\x07\r") {
+		t.Fatalf("code %d, raw snapshot bytes reached the terminal: %q", got.code, got.stdout)
+	}
+	lines := strings.Split(strings.TrimSuffix(got.stdout, "\n"), "\n")
+	start := slices.Index(lines, "babysit recovery: 0 pending, 0 recovered, 2 blocked")
+	if start < 0 || len(lines) != start+4 || lines[start+3] != "babysit: none" {
+		t.Fatalf("want the summary, exactly two entry lines and the babysit section at the end, got:\n%s", got.stdout)
+	}
+	for _, line := range lines[start+1 : start+3] {
+		if !strings.HasPrefix(line, "  o/r") || len(line) > 1000 {
+			t.Errorf("entry line %q (%d bytes), want one bounded line", line[:min(len(line), 80)], len(line))
+		}
+	}
 }
 
 // P6: widget-json carries babysit_needs_input, the count of needs-input rows.

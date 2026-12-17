@@ -64,8 +64,8 @@ type RecoveryReport struct {
 	Entries   []RecoveryEntry `json:"entries"`
 }
 
-// The closed set of entry reasons. The only reasons outside it are a refused record's
-// stored reason (sanitizeBounded) and, through workHoldReason, the known work-hold texts.
+// The closed set of entry reasons. The only reasons outside it, through workHoldReason,
+// are the known work-hold texts.
 const (
 	recReasonRestarted     = "supervisor restarted"
 	recReasonArmInProgress = "arm in progress"
@@ -83,6 +83,7 @@ const (
 	recReasonScheduled     = "recovery retry scheduled"
 	recReasonStartFailed   = "supervisor start failed"
 	recReasonPolicyHold    = "local policy hold"
+	recReasonRefused       = "supervisor arm refused"
 )
 
 // The next actions that are not a command built from the PR.
@@ -253,7 +254,9 @@ func (p *scanPass) scanFile(name string) *RecoveryEntry {
 		delete(p.r.memo, key)
 		return nil
 	case kindRefused:
-		e := p.entry(rec, RecoveryBlocked, sanitizeBounded(rec.Reason, detailMaxLen))
+		// The stored reason is printable and bounded but not path-free, and the entry
+		// reaches the sandbox-mounted broadcast socket: report a fixed class (#1850).
+		e := p.entry(rec, RecoveryBlocked, recReasonRefused)
 		e.NextAction = p.rearm(rec)
 		return e
 	case kindUnknown:
@@ -294,13 +297,22 @@ func readRecordFile(sup *supervisionStore, name string) (supervisionRecord, erro
 	return rec, err
 }
 
+// recoveryHealthyWindow is how long a confirmed owner must stay live past the persisted
+// next-retry time before its attempt count returns to 0 (#1850). The daemon's 60 second
+// timer is the scan's first production caller, so a supervisor that dies a minute or two
+// after a launch must keep spending attempts and end exhausted at 3. 30 minutes is far
+// past the longest retry delay (4 minutes before the third launch) and the scan cadence,
+// and well under the 2 hours after which a supervisor is plainly healthy again.
+const recoveryHealthyWindow = 30 * time.Minute
+
 // settle returns the PR's attempt count to 0 once a confirmed owner is live and now is
-// past the persisted next-retry time. Settling earlier would let a supervisor that
-// confirms and dies right after a launch reset its own budget and be restarted forever.
+// past the persisted next-retry time by recoveryHealthyWindow. Settling earlier would let
+// a supervisor that confirms and dies soon after a launch reset its own budget and be
+// restarted forever.
 func (p *scanPass) settle(rec supervisionRecord) {
 	repo, pr := rec.Repo, strconv.Itoa(rec.PR)
 	a, err := p.budget.read(repo, pr)
-	if err != nil || a.zero() || !supervisionNow().After(a.NextRetryAt) {
+	if err != nil || a.zero() || !supervisionNow().After(a.NextRetryAt.Add(recoveryHealthyWindow)) {
 		return
 	}
 	if err := p.budget.settle(repo, pr, rec); err != nil {

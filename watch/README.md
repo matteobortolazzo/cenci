@@ -4063,7 +4063,15 @@ unreadable`, below), while a forwarded stop refuses it and keeps the file.
 {"pr":42,"repo":"owner/repo","status":"needs-input","ciFixAttempts":3,"conflictFixAttempts":0,"fixCap":3,"supervisorLive":true,"activity":"needs-input"}
 ```
 
-When the host has a supervision record for the PR, the object also carries `"supervision":{"state":"confirmed","generation":1}`: `state` is `requested`, `pending`, `confirmed`, `refused`, `stopped`, `unreadable` (generation 0) or `stale`, and `reason` appears only for `refused`, `unreadable` and `stale`. `stale` (#1798) is reported only, never stored: a `confirmed` record whose owner is gone, a `requested` one whose requester is gone or past the arming grace, or a `pending` one whose child is gone, with the record's generation and a fixed `reason` (`owner no longer running`, `requester gone or arming grace expired` or `child no longer running`). The key is omitted with no record. A `requested`, `pending` or `refused` arm with no state file prints `status` `arming` instead of `no supervisor found`, or `stopped` for `refused` and for a `stale` arm; a `stale` `confirmed` record with no state file is still `no supervisor found`.
+When the host has a supervision record for the PR, the object also carries `"supervision":{"state":"confirmed","generation":1}`: `state` is `requested`, `pending`, `confirmed`, `refused`, `stopped`, `unreadable` (generation 0) or `stale`, and `reason` appears only for `refused`, `unreadable` and `stale`. `stale` (#1798) is reported only, never stored: a `confirmed` record whose owner is gone, a `requested` one whose requester is gone or past the arming grace, or a `pending` one whose child is gone, with the record's generation and a fixed `reason` (`owner no longer running`, `requester gone or arming grace expired` or `child no longer running`). The key is omitted with no record.
+
+Without a state file, a live `requested` or `pending` arm reports `status` `arming`.
+A refused or stale record, including a confirmed owner that went away, reports
+`status` `stopped` and preserves the refusal or staleness in `supervision.state`.
+A live confirmed owner or an unreadable record with missing state makes
+status exit 1 because ownership cannot be verified. A remaining supervisor
+lock also prevents reporting absence or accepting a stopped state file.
+Status leaves all records and locks untouched.
 
 `activity` is what the supervisor is doing now, derived from the persisted state with this
 precedence: `needs-input` (the status is `needs-input`), then `repairing` (the last tick saw
@@ -4114,8 +4122,9 @@ under its own PID, so it reports `true`, as in the example. A state file written
 the CI cap kept the supervisor running (`needs-input` with PID 0 and no process) reports
 `false` until it is armed again, and still blocks closing the window. The output contains no filesystem path. On the host it is read from
 the state file; in a sandbox it comes from the host daemon. A stopped PR prints
-`"status":"stopped"` with `"supervisorLive":false`. With no state for the PR
-it exits 1 with `no supervisor found for PR #<pr>`. A state file that cannot be read or
+`"status":"stopped"` with `"supervisorLive":false`. On the host, with no state
+file, no lock and an absent or explicitly stopped supervision record, it
+exits 1 with `no supervisor found for PR #<pr>`. A state file that cannot be read or
 decoded exits 1 with `babysit state unreadable: <path>: <cause>` on stderr (a daemon-relayed
 status keeps the reason path-free); recover with a host `cenci babysit stop <pr>`, then
 re-arm. In a sandbox a rejection or a
@@ -4123,6 +4132,23 @@ missing reply exits 1 and prints the host command `cenci babysit status <pr>`. A
 malformed invocation (no PR, a PR that is not a positive integer, extra arguments)
 exits 2. `--state-dir` is honored on the host and accepted but ignored in a sandbox,
 where the host uses its own state directory.
+
+`cenci babysit status <pr> --require-idle --json` checks the current repository
+and PR against the host's default state directory for a draft handoff. Exit 0
+prints exactly one object with these four fields.
+
+```json
+{"repo":"owner/repo","pr":42,"status":"absent","supervisorLive":false}
+```
+
+`absent` means both the state file and the supervision record are missing.
+`stopped` requires an explicit stopped supervision record. Any state file must
+also record a stop for this repository and PR with no PID or live repair worker.
+Both outcomes require the supervisor lock to be absent. A remaining lock, an
+active, stale or refused arm, unreadable or inconsistent records, or running
+inside a sandbox yields exit 1 and no stdout. Supplying `--state-dir` or omitting
+`--json` yields exit 2. This snapshot checks supervision only. Check for separate
+repair sessions before a handoff.
 
 `cenci babysit list [--json] [--state-dir <dir>]` (#1713) shows on one screen what every
 supervised PR is waiting for and when it is checked next. It prints one row per state file in the
@@ -5225,7 +5251,7 @@ cenci sandbox update-agent --all
 cenci sandbox update-plugins [--agent claude|codex] [--name <n>]
                                 # force-refresh the plugins inside the container/volume (ttl 0)
 cenci sandbox update-plugins --all
-                                # force-refresh plugins in every running sandbox container on the host;
+                                # refresh running sandboxes, deferring those with active Codex hooks
                                 # usage error if combined with an explicit --agent or --name
 cenci sandbox reseed-creds      # alias for: cenci open --reseed-creds
 cenci sandbox reap-orphans      # kill container-side agent processes whose tmux pane or Herdr terminal is gone
@@ -6001,11 +6027,22 @@ installed, the newer active version supplies the shared binary. If provisioning
 fails, the installer preserves an available older binary but exits nonzero with
 an incomplete-update message. See [update recovery](../docs/getting-started.md#troubleshooting-cenci-update-reports-success-but-the-version-never-changes).
 
+Before updating existing Codex plugins, close Codex and any shared app-server.
+The installer checks for running Codex processes before marketplace changes
+and again before replacing Flow or Watch. Keep Codex closed until the update
+finishes so that a session cannot lose its trusted hook paths. See the
+[update and trust instructions](../docs/getting-started.md#update).
+
 `cenci update` also best-effort refreshes plugins in every currently running
 sandbox container (`cenci sandbox update-plugins --all`, after the image
 build/daemon-restart steps), so an already-running sandbox doesn't stay on a
 stale plugin cache until you manually run `cenci sandbox update-plugins`. A
-per-container refresh failure only warns — it never fails the update.
+per-container refresh failure warns and leaves the rest of the update running.
+If a container cannot confirm that Codex is idle, the refresh skips it.
+Close Codex there and rerun `cenci sandbox update-plugins --all`.
+The installer passes `--require-idle-codex` to prevent older binaries
+from refreshing hooks without this check. Direct invocations always
+enforce the same check. It cannot be disabled.
 
 After refreshing plugins, `cenci update` runs
 `cenci sandbox update-agent --all --no-build` to refresh existing agent CLI
@@ -6423,6 +6460,22 @@ consecutive probed passes), the dispatch loop block also prints one
 `  stalled: <owner/repo> session "<s>" missing on <socket>; recover: <command>` line per
 repo, and none after the session is found again (see
 [Loop toggle](#loop-toggle-cenci-dispatch-loop-onoffstatus)).
+
+Right before the last section, the host prints the `babysit recovery:` summary (#1850) of the daemon's
+scan for supervisors that died (it restarts them at daemon start and then every 60 seconds):
+
+```console
+babysit recovery: 1 pending, 2 recovered, 1 blocked
+  owner/repo#42 blocked: launch target missing; next: cenci babysit reset 42 --session <name> --tmux-socket <path>
+```
+
+The counts are the latest scan's, and each blocked PR gets one indented line with its reason and next
+action (a pending PR is only counted; read it in the snapshot's `babysitRecovery`). `(stale)` is
+appended to the counts line when the last scan failed, timed out or is overdue, so the counts are the
+ones before it. The line is `babysit recovery: unknown (daemon not running)` with no daemon,
+`unknown (snapshot unreadable)` when the snapshot cannot be read and `unknown (not reported)` while no
+scan has finished or for an older daemon. Inside a sandbox there is no recovery line, because the scan
+runs on the host only.
 
 The last section is `babysit:` (#1713), read from the babysit state files and nothing else, so it
 needs no daemon and makes no `gh` call. It prints one compact line per armed supervisor, the same
@@ -6885,6 +6938,15 @@ for {
 The JSON schema is a stable, additive-only contract: fields are only ever added,
 never renamed, removed, or repurposed, and unknown fields must be ignored (Go's
 `encoding/json` does this by default).
+
+The optional `babysitRecovery` object (#1850) is the host daemon's latest scan for
+babysit supervisors that died. It is absent until the first scan finishes, from a
+daemon inside a sandbox and from an older daemon. It carries `pending`, `recovered` and
+`blocked` counts of that scan's PRs and an `entries` array that is never `null`. There is
+one entry for each pending or blocked PR (a recovered PR is only counted) with `repo`,
+`pr` (a string), `outcome` (`pending` or `blocked`), a fixed `reason` and a `nextAction`.
+`stale` is `true` only when the last scan failed, timed out or has run past its
+five-minute bound, and the rest of the object is then the scan before it.
 
 ## How it works
 

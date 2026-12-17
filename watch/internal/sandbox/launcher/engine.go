@@ -950,13 +950,44 @@ func pluginRefreshCommand(agent string) string {
 	return `source /usr/local/bin/lib/migrate-settings.sh && heal_plugin_installs /home/dev/.claude/plugins && provision_plugins /home/dev/.claude/plugins cenci matteobortolazzo/cenci ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch} && update_plugins /home/dev/.claude/plugins cenci 0 ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch}`
 }
 
+// The host cannot see every container's PID namespace. Check inside the
+// same exec that would rewrite the cache, before either plugin helper
+// and again at each plugin add, after any slow marketplace operations.
+// Older images call codex directly. Newer ones use CENCI_AGENT_CLI.
+// Both paths go through the local function, which invokes the original
+// executable with the original argv. An exit stops the entire Bash command
+// even if a helper would normally continue after a client error.
+// Exit 75 (temporary failure) if ps cannot prove our own process is visible
+// or a Codex process could still use the versioned hook paths.
+const codexRefreshGuard = `if [[ -n "${CENCI_SANDBOX_PLUGINS-default}" ]]; then ` +
+	`cenci_require_idle() { local rows seen pid state comm; ` +
+	`rows="$(LC_ALL=C exec ps -u "$EUID" -o pid= -o state= -o comm=)" || exit 75; ` +
+	`seen=; while read -r pid state comm; do ` +
+	`[[ "$pid" =~ ^[0-9]+$ && -n "$state" && -n "$comm" ]] || exit 75; ` +
+	`if [[ "$pid" == "$$" ]]; then seen=1; fi; ` +
+	`[[ "$state" == Z* ]] && continue; ` +
+	`case "${comm##*/}" in codex|Codex|codex-x86_64-*|codex-aarch64-*|codex-arm64-*|codex-x64-*) exit 75 ;; esac; ` +
+	`done <<<"$rows"; [[ -n "$seen" ]] || exit 75; }; ` +
+	`cenci_require_idle; cenci_cli="${CENCI_AGENT_CLI:-codex}"; ` +
+	`command -v "$cenci_cli" >/dev/null || exit 127; ` +
+	`codex() { if [[ "$1 $2" == "plugin add" ]]; then cenci_require_idle; fi; ` +
+	`CENCI_AGENT_CLI="$cenci_cli" command "$cenci_cli" "$@"; }; CENCI_AGENT_CLI=codex; fi; `
+
 // refreshRunningContainerPlugins execs agent's ttl-0 plugin refresh command
 // into the already-running containerName. Shared by UpdatePlugins' running
 // path and RefreshRunningPlugins.
 func (e *Engine) refreshRunningContainerPlugins(agent, containerName string) error {
 	_, _ = fmt.Fprintf(e.Stdout, "Updating plugins in running '%s'...\n", containerName)
-	cmd := e.command("exec", "-u", "dev", containerName, "/bin/bash", "-c", pluginRefreshCommand(agent))
+	refresh := pluginRefreshCommand(agent)
+	if agent == "codex" {
+		refresh = codexRefreshGuard + refresh
+	}
+	cmd := e.command("exec", "-u", "dev", containerName, "/bin/bash", "-c", refresh)
 	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if agent == "codex" && errors.As(err, &exit) && exit.ExitCode() == 75 {
+			return fmt.Errorf("%s: Codex hooks may still be in use. Close Codex in this sandbox, then rerun cenci sandbox update-plugins --all", containerName)
+		}
 		return fmt.Errorf("%s exec %s: %w", e.Runtime, containerName, err)
 	}
 	_, _ = fmt.Fprintln(e.Stdout, "Done. Agent sessions pick up the update on their next start.")

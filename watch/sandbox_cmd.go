@@ -358,8 +358,16 @@ func runSandboxUpdatePlugins(args []string) {
 	agent := fs.String("agent", "claude", "agent whose plugins to update (claude or codex; OpenCode is temporarily disabled)")
 	name := fs.String("name", "", "sandbox instance name")
 	all := fs.Bool("all", false, "refresh plugins in every running sandbox container on the host")
+	// The installer passes this requirement explicitly so an older binary
+	// rejects the command before touching any plugin cache. The guard is
+	// mandatory for direct calls too.
+	requireIdle := fs.Bool("require-idle-codex", true, "require Codex to be idle before replacing hooks (always enforced)")
 	_ = fs.Parse(args)
 	rejectExtraArgs("update-plugins", fs)
+	if !*requireIdle {
+		fmt.Fprintln(os.Stderr, "cenci sandbox update-plugins: cannot disable the Codex hook guard")
+		os.Exit(2)
+	}
 
 	var agentSet, nameSet bool
 	fs.Visit(func(f *flag.Flag) {

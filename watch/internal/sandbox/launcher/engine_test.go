@@ -1758,7 +1758,7 @@ func TestCheckSelected_BaseVersionDrift_ReturnsFalseNoBuild(t *testing.T) {
 // replaced).
 const wantClaudeRefreshCmd = `source /usr/local/bin/lib/migrate-settings.sh && heal_plugin_installs /home/dev/.claude/plugins && provision_plugins /home/dev/.claude/plugins cenci matteobortolazzo/cenci ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch} && update_plugins /home/dev/.claude/plugins cenci 0 ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch}`
 
-const wantCodexRefreshCmd = `source /usr/local/bin/lib/migrate-settings.sh && provision_codex_plugins /home/dev/.codex cenci matteobortolazzo/cenci ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch} && update_codex_plugins /home/dev/.codex cenci 0 ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch}`
+const wantCodexRefreshCmd = codexRefreshGuard + `source /usr/local/bin/lib/migrate-settings.sh && provision_codex_plugins /home/dev/.codex cenci matteobortolazzo/cenci ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch} && update_codex_plugins /home/dev/.codex cenci 0 ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch}`
 
 // refreshRuntimeEngine wires an Engine to a fake docker that answers `ps
 // --format {{.Names}}` with psOutput and fails `exec` calls whose target
@@ -1819,6 +1819,95 @@ func TestRefreshRunningPlugins_RefreshesEachRunningContainerByAgent(t *testing.T
 	wantCodex := "exec -u dev codex-cenci-otherrepo /bin/bash -c " + wantCodexRefreshCmd
 	if !containsLine(calls, wantCodex) {
 		t.Errorf("expected codex refresh exec %q; calls:\n%s", wantCodex, strings.Join(calls, "\n"))
+	}
+}
+
+// Execute the actual in-container Bash command with a process table and
+// plugin helpers local to the fixture. The fake runtime never contacts Docker.
+func TestRefreshRunningPluginsProtectsCodexHooks(t *testing.T) {
+	for _, tc := range []struct {
+		mode    string
+		blocked bool
+	}{
+		{"active", true}, {"native", true}, {"unreadable", true},
+		{"partial", true}, {"during-provision", true}, {"during-update", true},
+		{"legacy-active", true}, {"idle", false}, {"legacy-idle", false}, {"disabled", false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			exectest.WriteExecutable(t, filepath.Join(dir, "docker"), `#!/bin/bash
+if [[ $1 == ps ]]; then
+    printf 'codex-cenci-project\nclaude-cenci-other\n'
+    exit 0
+fi
+[[ $1 == exec && $2 == -u && $3 == dev ]] || exit 1
+if [[ $4 == claude-cenci-other ]]; then echo other-refreshed; exit 0; fi
+[[ $4 == codex-cenci-project ]] || exit 1
+shift 4
+unset CENCI_SANDBOX_PLUGINS
+if [[ $MODE == disabled ]]; then export CENCI_SANDBOX_PLUGINS=""; fi
+export CENCI_AGENT_CLI=fixture_codex
+source() { :; }
+provision_codex_plugins() {
+    if (( $# > 3 )) && [[ $MODE != during-update ]]; then
+        if [[ $MODE == legacy-* ]]; then
+            if [[ $MODE == legacy-active ]]; then export MODE=active; fi
+            codex plugin add cenci@cenci >/dev/null 2>&1 || :
+            return
+        fi
+        if [[ $MODE == during-provision ]]; then export MODE=active; fi
+        "$CENCI_AGENT_CLI" plugin add cenci@cenci >/dev/null 2>&1 || :
+    fi
+}
+update_codex_plugins() {
+    if (( $# > 3 )); then
+        "$CENCI_AGENT_CLI" plugin marketplace upgrade cenci >/dev/null 2>&1
+        if [[ $MODE == during-update ]]; then export MODE=active; fi
+        "$CENCI_AGENT_CLI" plugin add cenci-watch@cenci >/dev/null 2>&1 || :
+    fi
+}
+exec 3>&1
+export -f source provision_codex_plugins update_codex_plugins
+exec "$@"
+`)
+			exectest.WriteExecutable(t, filepath.Join(dir, "fixture_codex"), `#!/bin/bash
+[[ "$CENCI_AGENT_CLI" == fixture_codex ]] || exit 2
+if [[ "$1 $2" == "plugin add" ]]; then echo "replaced $3" >&3; fi
+`)
+			exectest.WriteExecutable(t, filepath.Join(dir, "ps"), `#!/bin/bash
+[[ "$*" == "-u $EUID -o pid= -o state= -o comm=" ]] || exit 2
+case "$MODE" in
+    unreadable) exit 1 ;;
+    partial) printf '42 S bash\n'; exit 0 ;;
+esac
+printf '%s S bash\n' "$PPID"
+case "$MODE" in
+    active|disabled) printf '19 S codex\n' ;;
+    native) printf '19 R codex-aarch64-u\n' ;;
+    idle) printf '19 Z codex\n20 S codex-helper\n' ;;
+esac
+`)
+			t.Setenv("PATH", dir)
+			t.Setenv("MODE", tc.mode)
+			var out bytes.Buffer
+			e := &Engine{Runtime: "docker", Stdout: &out, Stderr: &out}
+			err := e.RefreshRunningPlugins()
+			got := out.String()
+			if !strings.Contains(got, "other-refreshed") {
+				t.Fatalf("missed independent container: %v, %s", err, got)
+			}
+			if tc.blocked {
+				if err == nil || !strings.Contains(err.Error(), "codex-cenci-project") ||
+					!strings.Contains(err.Error(), "hooks") || strings.Contains(got, "replaced") {
+					t.Fatalf("expected refusal before any hook replacement: %v, %s", err, got)
+				}
+				return
+			}
+			want := tc.mode == "idle" || tc.mode == "legacy-idle"
+			if err != nil || strings.Contains(got, "replaced cenci@cenci") != want || strings.Contains(got, "replaced cenci-watch@cenci") != want {
+				t.Fatalf("unexpected plugin refresh: %v, %s", err, got)
+			}
+		})
 	}
 }
 

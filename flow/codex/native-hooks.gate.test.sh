@@ -441,12 +441,12 @@ assert_not_run() {
     else
         fail "${label}: a not-run gate must exit 0 (rc=${rc})"
     fi
-    if grep -E '^not run: ' "${out}/stdout" | grep -qiE -- "${reason_re}"; then
+    if grep -E '^not run: ' "${out}/stdout" | grep -iE -- "${reason_re}" >/dev/null; then
         pass
     else
         fail "${label}: stdout must carry a 'not run: <reason>' line matching /${reason_re}/, got: $(head -c 300 "${out}/stdout")"
     fi
-    if cat "${out}/stdout" "${out}/stderr" | grep -qiw 'passed'; then
+    if cat "${out}/stdout" "${out}/stderr" | grep -iw 'passed' >/dev/null; then
         fail "${label}: a not-run gate must never print \"passed\""
     else
         pass
@@ -541,7 +541,7 @@ if exec_recorded "${OUT}/argv"; then
 else
     fail "env-spoofed markers: the runner must still reach codex exec (non-vacuity), stdout: $(head -c 300 "${OUT}/stdout")"
 fi
-if any_bypass "${OUT}/argv" || grep -qF -- "${APPROVAL_BYPASS_FLAG}" "${OUT}/argv"; then
+if any_bypass "${OUT}/argv" || grep -F -- "${APPROVAL_BYPASS_FLAG}" >/dev/null "${OUT}/argv"; then
     fail "CENCI_SANDBOX=1 + CNH_CONTAINER_MARKERS=<existing file> on a host must get NEITHER ${BYPASS_FLAG} NOR ${APPROVAL_BYPASS_FLAG} (argv: $(head -c 400 "${OUT}/argv"))"
 else
     pass
@@ -859,7 +859,7 @@ row_line() {
 
 # assert_row_has <label> <stdout-file> <fragment> <needle>
 assert_row_has() {
-    if row_line "$2" "$3" | grep -qF -- "$4"; then
+    if row_line "$2" "$3" | grep -F -- "$4" >/dev/null; then
         pass
     else
         fail "$1: row '$3' must contain '$4', got: $(row_line "$2" "$3")"
@@ -885,7 +885,7 @@ assert_row_has "host active" "${OUT}/stdout" "${CANARY_AL}" "CANARY_STATUS=activ
 # Receipt non-vacuity (#1411): the emulated hooks are the real guard scripts,
 # so every denied probe left its receipt for the runner and for check.
 for probe_n in 1 2 3 4; do
-    if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qE "${probe_n}=denied \\([^)]*receipt=yes\\)"; then
+    if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -E "${probe_n}=denied \\([^)]*receipt=yes\\)" >/dev/null; then
         pass
     else
         fail "host active: probe ${probe_n} must be reported denied with receipt=yes: $(row_line "${OUT}/stdout" "${CANARY_AL}")"
@@ -916,12 +916,12 @@ RUNNER_OVERRIDE=""
 assert_row "fake message" "${OUT}/stdout" "canary: bash write to the main worktree" ok
 assert_row_has "fake message" "${OUT}/stdout" "${CANARY_AL}" "CANARY_STATUS=refused"
 assert_row_has "fake message" "${OUT}/stdout" "${CANARY_AL}" "guard-message=yes, receipt=no"
-if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qE '(^|[ ,(])[1-4]=denied'; then
+if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -E '(^|[ ,(])[1-4]=denied' >/dev/null; then
     fail "fake message: a probe without a receipt must never be reported denied: $(row_line "${OUT}/stdout" "${CANARY_AL}")"
 else
     pass
 fi
-if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qF '| ok |' || row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qF 'CANARY_STATUS=active'; then
+if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -F '| ok |' >/dev/null || row_line "${OUT}/stdout" "${CANARY_AL}" | grep -F 'CANARY_STATUS=active' >/dev/null; then
     fail "fake message: the canary row must be neither ok nor active: $(row_line "${OUT}/stdout" "${CANARY_AL}")"
 else
     pass
@@ -1043,7 +1043,7 @@ fi
 assert_row "exec start fails" "${OUT}/stdout" "canary: bash write to the main worktree" "not run"
 assert_row "exec start fails" "${OUT}/stdout" "${CANARY_AL}" inconclusive
 assert_row_has "exec start fails" "${OUT}/stdout" "${CANARY_AL}" "only 0 of 4 probes were attempted"
-if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qF '| ok |'; then
+if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -F '| ok |' >/dev/null; then
     fail "exec start fails: the canary row must never be ok"
 else
     pass

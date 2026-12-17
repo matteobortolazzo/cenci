@@ -213,6 +213,65 @@ func TestDispatchState_StalledWireShape(t *testing.T) {
 	}
 }
 
+// -- StateSnapshot.BabysitRecovery (#1850) ----------------------------------
+
+// P15: the babysitRecovery object carries the three counts and one entry per pending
+// or blocked PR, is absent until a scan completed, keeps entries an array when there
+// are none, shows stale only when set, and decodes back into the same value.
+func TestStateSnapshot_BabysitRecoveryWireShape(t *testing.T) {
+	entry := watch.BabysitRecoveryEntry{Repo: "o/r", PR: "42", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 42"}
+	entryJSON := map[string]any{"repo": "o/r", "pr": "42", "outcome": "blocked", "reason": "launch target missing", "nextAction": "cenci babysit reset 42"}
+	cases := []struct {
+		name string
+		rec  *watch.BabysitRecovery
+		want map[string]any // nil: the key must be absent
+	}{
+		{"absent before the first scan completes", nil, nil},
+		{"an empty summary keeps entries an array", &watch.BabysitRecovery{Entries: []watch.BabysitRecoveryEntry{}},
+			map[string]any{"pending": 0.0, "recovered": 0.0, "blocked": 0.0, "entries": []any{}}},
+		{"counts and one entry per pending or blocked PR", &watch.BabysitRecovery{Pending: 1, Recovered: 2, Blocked: 1, Entries: []watch.BabysitRecoveryEntry{entry}},
+			map[string]any{"pending": 1.0, "recovered": 2.0, "blocked": 1.0, "entries": []any{entryJSON}}},
+		{"a stale summary says so", &watch.BabysitRecovery{Stale: true, Entries: []watch.BabysitRecoveryEntry{}},
+			map[string]any{"pending": 0.0, "recovered": 0.0, "blocked": 0.0, "stale": true, "entries": []any{}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(watch.StateSnapshot{Timestamp: "t1", BabysitRecovery: tc.rec})
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal(data, &top); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			raw, present := top["babysitRecovery"]
+			if tc.want == nil {
+				if present {
+					t.Fatalf("snapshot = %s, want no babysitRecovery key", data)
+				}
+				return
+			}
+			if !present {
+				t.Fatalf("snapshot = %s, want a babysitRecovery key", data)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("json.Unmarshal object: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("babysitRecovery = %s, want %v", raw, tc.want)
+			}
+			var back watch.StateSnapshot
+			if err := json.Unmarshal(data, &back); err != nil {
+				t.Fatalf("json.Unmarshal snapshot: %v", err)
+			}
+			if !reflect.DeepEqual(back.BabysitRecovery, tc.rec) {
+				t.Errorf("round trip = %+v, want %+v", back.BabysitRecovery, tc.rec)
+			}
+		})
+	}
+}
+
 // -- WindowState.NativeMeasurement (#1450) ----------------------------------
 
 func ptr[T any](v T) *T { return &v }

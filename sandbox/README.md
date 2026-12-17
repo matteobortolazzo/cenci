@@ -1357,11 +1357,17 @@ cenci sandbox update-plugins --agent codex    # Codex home / writable Codex CLI
 cenci sandbox update-plugins --agent opencode # OpenCode home / cenci-src git clone
 ```
 
-It updates the running container in place (agent sessions pick the new version
-up on their next start), or spins up a one-shot container against the home
-volume if none is running. Codex and OpenCode updates do not require Claude Code to be
-installed on the host. After a Codex hook-file update, review pending trust via
-`/hooks` in the next Codex session.
+It updates the running container in place, or starts a one-shot container
+against the home volume if none is running. Codex and OpenCode updates do
+not require Claude Code on the host.
+
+Close Codex in the sandbox before refreshing its plugins. A running session
+uses versioned paths for trusted hooks. If the refresh detects Codex or cannot
+verify that it is idle, it leaves those files in place and reports the affected
+container. `cenci sandbox update-plugins --all` continues with other containers
+and returns a failure for the skipped refresh. The host installer reports this
+as a warning. Rerun the command after closing Codex, then review pending trust
+in `/hooks` in the next Codex session.
 
 ### Clean up superseded images and containers
 

@@ -360,6 +360,7 @@ func TestBabysitControl_SeamErrorsMapToFixedReasons(t *testing.T) {
 	}{
 		{"no supervisor", babysit.ErrNoSupervisor, "no supervisor found for PR #42"},
 		{"state recorded for another repo", leaky(babysit.ErrRepoNotOwned), "no supervisor found for PR #42"},
+		{"unverified ownership", leaky(babysit.ErrSupervisorUnverified), ReasonBabysitStatusFailed},
 		{"unreadable state", leaky(babysit.ErrStateUnreadable), "babysit state for PR #42 could not be read"},
 		{"unclassified", errors.New("open /home/dev/x: permission denied"), ReasonBabysitStatusFailed},
 	}
