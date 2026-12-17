@@ -701,7 +701,8 @@ func (e Entry) WorkerIn(inv Inventory) WorkerState {
 
 // defaultProbe reads a process's start time and liveness. On Linux the start
 // time is field 22 of /proc/<pid>/stat (clock ticks since boot, so a reused pid
-// has a different one) and a zombie is dead; elsewhere only liveness is known.
+// has a different one) and a zombie is dead; elsewhere only liveness is known, which
+// does not prove identity: a reused pid reads as the recorded process (see ProcessGone).
 func defaultProbe(pid int) (string, bool) {
 	if pid <= 0 {
 		return "", false
@@ -769,7 +770,10 @@ func (l *Ledger) Owns(e Entry, pid int) bool {
 // is gone according to probe (ProbeProcess in production): no such process, or
 // the pid now has a different start time (it was reused by an unrelated
 // process). A start time that is empty on either side (a platform that cannot
-// read it) is no disagreement, so liveness alone decides.
+// read it) is no disagreement, so liveness alone decides. Where the start time is
+// unreadable a live result therefore does not prove identity, and a caller that must not
+// take a reused pid for the recorded process needs its own owner check (babysit's
+// recovery scan does, #1936).
 func ProcessGone(probe func(pid int) (string, bool), pid int, start string) bool {
 	if pid <= 0 {
 		return true
