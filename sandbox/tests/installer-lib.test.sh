@@ -34,6 +34,8 @@
 #     from the ref still hits the re-exec loop guard.
 # Every failure case proves exit 1 BEFORE any change: no client call, the fake
 # HOME tree unchanged, no marketplace probe, and stderr naming the module.
+# The module list ends with uninstall (#1979), so `uninstall --yes` against a
+# trusted sibling without install/lib/uninstall.sh removes nothing (case 25).
 #
 # Host-runnable: the real install.sh under a mock PATH and a fake HOME; tool
 # links and the curl/cosign fakes come from sandbox/tests/lib/mock-bin.sh.
@@ -1072,10 +1074,19 @@ module_fns() {
 }
 
 echo "case: (21) the loader's module list equals the set of module files under install/lib"
+new_case loader-contract # its own label, so a failing contract assertion is not attributed to the previous case
 listed="$(printf '%s\n' "${MODULES[@]}" | sort)"
 present="$(cd "${ROOT}/install/lib" && for f in *.sh; do printf '%s\n' "${f%.sh}"; done | sort)"
 [[ "${listed}" == "${present}" ]] || fail "INSTALL_LIB_MODULES (${listed//$'\n'/ }) differs from the files under install/lib (${present//$'\n'/ })"
 [[ "${MODULES[0]}" == output ]] || fail "output must load first: it is the only module whose helpers other modules' callers rely on at once"
+# uninstall loads last: it calls tmux_defaults_* and detect_lazyboards, so both of
+# those modules must come earlier in the list.
+[[ "${MODULES[$((NMOD - 1))]}" == uninstall ]] || fail "uninstall must be the last module of the loader's list (got '${MODULES[$((NMOD - 1))]}')"
+for m in tmux-defaults lazyboards; do
+    pos=-1
+    for i in "${!MODULES[@]}"; do [[ "${MODULES[$i]}" != "${m}" ]] || pos="${i}"; done
+    if [[ "${pos}" -lt 0 || "${pos}" -ge $((NMOD - 1)) ]]; then fail "${m} must be listed before uninstall in the loader's module list"; fi
+done
 
 # top_level_module_calls <install.sh> — every non-comment line outside a function
 # body, above the load_install_libs call, that names a function any module defines.
@@ -1249,5 +1260,37 @@ assert_rc 0
 assert_in "${C_ERR}" "re-executing the latest release installer instead"
 [[ ! -e "${C_CANARY}" ]] || fail "a sibling module ran although the tree was ignored"
 [[ "$(count_in "${C_COSIGN}" verify-blob)" -eq "$((1 + NMOD))" ]] || fail "expected the installer's verify-blob plus one per module (1 + ${NMOD})"
+
+# uninstall is the destructive mode, so a missing uninstall module must stop the
+# run before it removes or even lists anything. The seeded HOME holds a file the
+# uninstall removes (config.json), so a removal would show in the snapshot.
+seed_uninstall_home() {
+    mkdir -p "${C_HOME}/.config/cenci"
+    printf '{}\n' >"${C_HOME}/.config/cenci/config.json"
+}
+
+echo "case: (25) uninstall --yes against a trusted sibling without uninstall.sh: exit 1 before any removal"
+new_case uninstall-module-missing
+[[ " ${MODULES[*]} " == *" uninstall "* ]] || fail "uninstall is not in the loader's module list"
+seed_uninstall_home
+stage_script "${C_DIR}/script" with-modules
+rm -f "${C_DIR}/script/install/lib/uninstall.sh"
+write_canary "${C_DIR}/script/install/lib/output.sh"
+before="$(snapshot "${C_HOME}")"
+run_file "${C_DIR}/script/install.sh" uninstall --yes
+assert_failed_clean "${before}"
+assert_in "${C_ERR}" "install/lib/uninstall.sh is missing, empty or unreadable"
+assert_not_in "${C_OUT}" "This will remove:"
+assert_not_in "${C_CURL}" "install-lib-"
+[[ -f "${C_HOME}/.config/cenci/config.json" ]] || fail "config.json was removed although the uninstall module is missing"
+
+echo "case: (25b) positive control: the same seeded HOME with the complete module set removes config.json"
+new_case uninstall-module-present
+seed_uninstall_home
+stage_script "${C_DIR}/script" with-modules
+[[ -s "${C_DIR}/script/install/lib/uninstall.sh" ]] || fail "setup: the staged tree has no install/lib/uninstall.sh"
+run_file "${C_DIR}/script/install.sh" uninstall --yes
+assert_in "${C_OUT}" "This will remove:"
+[[ ! -e "${C_HOME}/.config/cenci/config.json" ]] || fail "uninstall with every module present did not remove config.json"
 
 finish_suite

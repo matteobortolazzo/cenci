@@ -1450,7 +1450,7 @@ mkdir -p "${WORK}/${name}"
 printf 'watch/v0.27.7' >"${WORK}/${name}/claude-marketplace"
 run_update_bootstrap_case "${name}" claude "CENCI_FAKE_RELEASE_TAG=watch/v9.9.9" ""
 [[ "${CASE_EXIT}" -eq 0 ]]
-[[ "$(grep -c 'install\.sh$' "${CASE_CURL_LOG}")" -eq 1 ]]
+[[ "$(grep -c '/install\.sh$' "${CASE_CURL_LOG}")" -eq 1 ]] # the slash keeps install-lib-uninstall.sh (#1979) from counting as an installer fetch
 
 echo "case: AC3 - an explicit --ref suppresses the update-mode bootstrap entirely, even for a checkout whose currency can't be proven, and pins the marketplace + installed content to exactly that ref"
 name=update-bootstrap-suppressed-by-ref-flag

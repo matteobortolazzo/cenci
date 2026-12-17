@@ -895,8 +895,9 @@ assert_managed_current "${xdg}/cenci/tmux.conf"
 assert_contains "${CASE_OUTPUT}" "tmux defaults installed → ${xdg}/cenci/tmux.conf"
 
 echo "case: no installer hint names the full-chain flag as the tmux defaults remedy (#1619 hints)"
-if grep -n 'cenci-installer --tmux-defaults' "${ROOT}/install.sh" "${ROOT}/install/lib/tmux-defaults.sh"; then
-    echo "FAIL: install.sh or install/lib/tmux-defaults.sh still names 'cenci-installer --tmux-defaults'" >&2
+[[ -s "${ROOT}/install/lib/uninstall.sh" ]] || { echo "FAIL: install/lib/uninstall.sh is missing, so the source-text scans below would silently skip it" >&2; exit 1; }
+if grep -n 'cenci-installer --tmux-defaults' "${ROOT}/install.sh" "${ROOT}/install/lib/tmux-defaults.sh" "${ROOT}/install/lib/uninstall.sh"; then
+    echo "FAIL: install.sh, install/lib/tmux-defaults.sh or install/lib/uninstall.sh still names 'cenci-installer --tmux-defaults'" >&2
     exit 1
 fi
 
@@ -911,10 +912,10 @@ if grep -Ev '^[[:space:]]*#' "${ASSET}" | grep -E '^[[:space:]]*(run|run-shell|s
     exit 1
 fi
 
-echo "case: no line in install.sh, install/lib/tmux-defaults.sh, docs/**, watch/README.md or watch/internal/** has source-file together with cenci/tmux.conf (AC8b)"
+echo "case: no line in install.sh, install/lib/tmux-defaults.sh, install/lib/uninstall.sh, docs/**, watch/README.md or watch/internal/** has source-file together with cenci/tmux.conf (AC8b)"
 (
     cd "${ROOT}"
-    grep -rIn 'cenci/tmux.conf' install.sh install/lib/tmux-defaults.sh docs watch/README.md watch/internal >"${WORK}/conf-mentions" || true
+    grep -rIn 'cenci/tmux.conf' install.sh install/lib/tmux-defaults.sh install/lib/uninstall.sh docs watch/README.md watch/internal >"${WORK}/conf-mentions" || true
 )
 [[ -s "${WORK}/conf-mentions" ]] # the scan must see the doc/installer mentions, or it proves nothing
 if grep -F 'source-file' "${WORK}/conf-mentions"; then
@@ -923,7 +924,7 @@ if grep -F 'source-file' "${WORK}/conf-mentions"; then
 fi
 (
     cd "${ROOT}"
-    grep -rIn 'source-file' install.sh install/lib/tmux-defaults.sh docs watch/README.md watch/internal >"${WORK}/source-file-mentions" || true
+    grep -rIn 'source-file' install.sh install/lib/tmux-defaults.sh install/lib/uninstall.sh docs watch/README.md watch/internal >"${WORK}/source-file-mentions" || true
 )
 if grep -F 'cenci/tmux.conf' "${WORK}/source-file-mentions"; then
     echo "FAIL: a source-file line mentions cenci/tmux.conf" >&2
