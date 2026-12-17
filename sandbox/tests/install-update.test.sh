@@ -16,6 +16,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)"
 PIDS_FILE="${WORK}/daemon-pids"
 
@@ -28,60 +31,23 @@ cleanup() {
 trap cleanup EXIT
 
 make_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum stty tr; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
+    local bin="$1"
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum stty tr
     # The installer requires an idle client before replacing Codex hooks.
-    cat >"${bin}/ps" <<'EOF'
-#!/usr/bin/env bash
-printf '%s %s S bash\n' "$PPID" "$EUID"
-EOF
-    chmod +x "${bin}/ps"
-    cat >"${bin}/docker" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "${bin}/docker"
+    mock_ps_idle "${bin}"
+    mock_docker "${bin}" ok
     # curl mock: install.sh's resolved-ref resolution (#625) now runs on
     # every dispatch path, including plain `update`, so every layout in this
     # file needs a curl on PATH — this suite is about the daemon-restart and
-    # authoritative-state (#492) flows, not ref pinning, so the fake always
-    # answers both probes as available (default "watch/v1.0.0" release tag,
-    # always-published marketplace.json) rather than modeling #625's own
-    # scenarios, which installer-clients.test.sh already covers directly.
-    cat >"${bin}/curl" <<'EOF'
-#!/bin/sh
-out= url=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-      -o) out=$2; shift 2 ;;
-      -w) shift 2 ;;
-      -*) shift ;;
-      *) url=$1; shift ;;
-    esac
-done
-case "${url}" in
-*/releases/latest)
-    printf 'https://github.com/matteobortolazzo/cenci/releases/tag/watch/v1.0.0'
-    exit 0
-    ;;
-*/.claude-plugin/marketplace.json)
-    exit 0
-    ;;
-esac
-[ -n "${out}" ] && : >"${out}"
-exit 0
-EOF
-    chmod +x "${bin}/curl"
+    # authoritative-state (#492) flows, not ref pinning, so the fake answers
+    # both probes as available (default "watch/v1.0.0" release tag,
+    # always-published marketplace.json) and leaves any other download an
+    # empty file, rather than modeling #625's own scenarios, which
+    # installer-clients.test.sh already covers directly.
+    mock_curl "${bin}" empty
     # Preflight requires cosign. These cases run from the source checkout,
     # so the signed re-exec is covered separately in installer-clients.
-    cat >"${bin}/cosign" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "${bin}/cosign"
+    mock_cosign "${bin}" ok
 }
 
 # make_logging_pkill_pgrep installs pkill/pgrep stubs (instead of the real

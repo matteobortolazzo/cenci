@@ -11,6 +11,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
@@ -30,29 +33,17 @@ esac
 ARCHIVE="lazyboards_${FAKE_VER}_${HOST_GOOS}_${HOST_ARCH}.tar.gz"
 
 make_common_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
+    local bin="$1"
     # jq is linked for the same reason as the cosign mock below: doctor's jq
     # check is `required` (#784 — check-pending-plans.sh now builds its
     # SessionStart payload exclusively through jq), so without it on PATH
     # doctor hard-fails before the lazyboards step is ever reached.
-    for tool in bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
-        pkill pgrep nohup chmod sed head rm mktemp cp mv tar gzip cut sha256sum jq stty; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
-    cat >"${bin}/docker" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
-exit 0
-EOF
-    chmod +x "${bin}/docker"
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
+        pkill pgrep nohup chmod sed head rm mktemp cp mv tar gzip cut sha256sum jq stty
+    mock_docker "${bin}" no-info
     # Preflight requires cosign. These fixtures run from files outside a
     # managed checkout. installer-clients.test.sh covers signature checks.
-    cat >"${bin}/cosign" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "${bin}/cosign"
+    mock_cosign "${bin}" ok
 }
 
 # make_claude installs a claude stub that reports every cenci plugin as

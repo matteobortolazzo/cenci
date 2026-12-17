@@ -12,6 +12,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)" || { echo "FAIL: could not create a temp dir" >&2; exit 1; }
 [[ -n "${WORK}" && -d "${WORK}" ]] || { echo "FAIL: temp dir missing" >&2; exit 1; }
 trap 'rm -rf "${WORK}"' EXIT
@@ -41,12 +44,11 @@ sha256_of() {
 }
 
 make_common_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
-    for tool in bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
-        pkill pgrep nohup chmod sed head tail rm rmdir mktemp cp mv tar gzip cut jq; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
+    local bin="$1"
+    # sha256sum is deliberately not in this list: the CASE_* knobs below decide
+    # whether sha256sum or a shasum wrapper (or neither) is on the mock PATH.
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
+        pkill pgrep nohup chmod sed head tail rm rmdir mktemp cp mv tar gzip cut jq
     if [[ "${CASE_NO_SHA}" -eq 0 ]]; then
         if [[ "${CASE_SHASUM_ONLY}" -eq 1 ]]; then
             # A shasum that ignores its "-a 256" and delegates to the real
@@ -74,13 +76,8 @@ esac
 EOF
         chmod +x "${bin}/cat"
     fi
-    cat >"${bin}/docker" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
-exit 0
-EOF
-    printf '#!/bin/sh\nexit 0\n' >"${bin}/cosign"
-    chmod +x "${bin}/docker" "${bin}/cosign"
+    mock_docker "${bin}" no-info
+    mock_cosign "${bin}" ok
 }
 
 make_claude() {
@@ -885,7 +882,7 @@ if grep -En 'source-file|run-shell' "${ASSET}"; then
     exit 1
 fi
 # No plugin-manager style non-comment directive either (run, source, tpm).
-if grep -Ev '^[[:space:]]*#' "${ASSET}" | grep -Eq '^[[:space:]]*(run|run-shell|source|source-file)([[:space:]]|$)|tpm'; then
+if grep -Ev '^[[:space:]]*#' "${ASSET}" | grep -E '^[[:space:]]*(run|run-shell|source|source-file)([[:space:]]|$)|tpm' >/dev/null; then
     echo "FAIL: shipped asset has a run/source/plugin-manager directive" >&2
     exit 1
 fi

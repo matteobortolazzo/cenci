@@ -3,298 +3,28 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)"
 trap 'rm -rf "${WORK}"' EXIT
 
 make_common_tools() {
     local bin="$1"
-    mkdir -p "${bin}"
-    local tool
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep pkill pgrep nohup chmod sed head tail cut tr rm mktemp jq mv sort cp cmp sha256sum; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
-    # Keep the caller's real Codex sessions out of every installer fixture.
-    cat >"${bin}/ps" <<'EOF'
-#!/usr/bin/env bash
-case "$*" in *args*|*command*|*env*) exit 2 ;; esac
-case "${TEST_CODEX_PS:-idle}" in
-    failed) exit 1 ;;
-    empty) exit 0 ;;
-    malformed) printf '42 invalid S bash\n'; exit 0 ;;
-    partial) printf '42 %s S bash\n' "$EUID"; exit 0 ;;
-esac
-printf '%s %s S bash\n' "$PPID" "$EUID"
-case "${TEST_CODEX_PS:-idle}" in
-    running) printf '101 %s S codex\n' "$EUID" ;;
-    desktop) printf '102 %s R /Applications/Codex App.app/Contents/MacOS/Codex\n' "$EUID" ;;
-    truncated) printf '103 %s S codex-x86_64-un\n' "$EUID" ;;
-    late) if grep -q '^codex plugin marketplace add ' "$CALLS_FILE"; then printf '104 %s S codex\n' "$EUID"; fi ;;
-    later) if grep -q '^codex plugin add cenci@' "$CALLS_FILE"; then printf '105 %s S codex\n' "$EUID"; fi ;;
-    idle)
-        printf '106 %s S codex\n' "$((EUID + 1))"
-        printf '107 %s S codex-helper\n108 %s Z codex\n' "$EUID" "$EUID"
-        ;;
-esac
-EOF
-    chmod +x "${bin}/ps"
-    # docker mock: `image inspect` fails (no cenci-sandbox:latest yet, the
-    # existing convention). `info --format '{{json .Runtimes}}'` answers with
-    # DOCKER_INFO_RUNTIMES when set (tests use this to script sysbox-runc
-    # presence/absence for doctor_sysbox — #587, mirroring #585's
-    # SysboxRegistered detection), else defaults to a runtimes map with no
-    # sysbox-runc entry, so every existing case that never sets the env var
-    # exercises the "absent" branch. DOCKER_INFO_FAIL (optional), when set,
-    # instead makes `docker info --format ...` itself fail (exit 1, no
-    # stdout) — simulating a genuine `docker info` failure (daemon down,
-    # permission denied, misconfigured context) distinct from a Docker that's
-    # up but genuinely has no sysbox-runc runtime registered. DOCKER_INFO_MALFORMED
-    # (optional, #630), when set, instead prints unparsable non-JSON garbage
-    # (exit 0) — a third distinct failure mode doctor_sysbox's 4-state parsing
-    # must tell apart from both a query failure (DOCKER_INFO_FAIL) and a
-    # genuinely absent sysbox-runc registration.
-    cat > "${bin}/docker" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
-if [ "${1:-}" = info ] && [ "${2:-}" = --format ]; then
-    if [ -n "${DOCKER_INFO_FAIL:-}" ]; then exit 1; fi
-    if [ -n "${DOCKER_INFO_MALFORMED:-}" ]; then
-        printf '%s\n' 'not-json-at-all{{{unterminated'
-        exit 0
-    fi
-    runtimes=${DOCKER_INFO_RUNTIMES:-}
-    if [ -z "$runtimes" ]; then
-        runtimes='{"runc":{"path":"runc"}}'
-    fi
-    printf '%s\n' "$runtimes"
-    exit 0
-fi
-exit 0
-EOF
-    chmod +x "${bin}/docker"
-    # curl mock: every invocation is logged to CURL_LOG (defaulted to
-    # /dev/null so existing from-file cases that never set it stay silent),
-    # then branches on the requested URL:
-    #   */releases/latest — the redirect probe cenci_latest_ref() (#590) will
-    #     follow via `-fsSLI -o /dev/null -w '%{url_effective}'`; answers with
-    #     a fake .../releases/tag/<CENCI_FAKE_RELEASE_TAG> redirect (default
-    #     "watch/v1.0.0" when that env var is unset, so every from-file/
-    #     update case that never sets it still resolves a ref — #625's
-    #     default-pins-everywhere requirement), or prints nothing (simulating
-    #     an unresolvable release — offline / no releases yet) when
-    #     CENCI_FAKE_NO_RELEASE is set, which takes priority over the
-    #     default. Mirrors the existing lazyboards_latest_version mock
-    #     pattern in lazyboards-install.test.sh, but the tail after
-    #     CENCI_FAKE_RELEASE_TAG is caller-controlled so malformed/injected
-    #     values can be exercised directly (#590's two-segment tag trust
-    #     boundary).
-    #   */.claude-plugin/marketplace.json — the per-ref availability probe
-    #     ref_available() (#625) is expected to make before trusting a
-    #     resolved/explicit ref; succeeds by default (ref is "available"), or
-    #     fails (curl -f style nonzero exit, no output) when
-    #     CENCI_FAKE_REF_UNAVAILABLE is set — simulating a ref with no
-    #     published marketplace manifest (typo'd tag, deleted branch, etc.).
-    #   */install.sh — the tag's install.sh download; copies the real
-    #     checkout's install.sh (via $ROOT, threaded through explicitly since
-    #     piped cases run under a scrubbed env — see run_piped_case) so a
-    #     re-exec genuinely continues the installer from a file, not a stub.
-    #     CENCI_FAKE_EMPTY_INSTALL (optional), when set, instead leaves the
-    #     destination a 0-byte file — simulating a truncated/dropped download
-    #     that curl -fsSL still exits 0 for — to exercise install.sh's own
-    #     empty-download guard (#590). CENCI_FAKE_CORRUPT_INSTALL (optional),
-    #     when set, instead copies the real install.sh and appends a trailing
-    #     tamper marker — a non-empty but corrupted/truncated-in-transit body
-    #     (#626) — whose bytes no longer byte-match $ROOT/install.sh, so the
-    #     cosign mock's signature-mismatch check (see make_cosign) rejects it
-    #     exactly like a real signature mismatch would, without a zero-byte
-    #     body (AC3: "testing is not limited to a zero-byte body").
-    #   */install.sh.bundle — the tag's cosign verify-blob bundle download
-    #     (#626). CENCI_FAKE_MISSING_BUNDLE (optional), when set, fails the
-    #     download outright (curl exit 1, nothing written) — simulating a
-    #     404/network failure, mirroring how a real `curl -fsSL` fails closed
-    #     on a missing asset. CENCI_FAKE_EMPTY_BUNDLE (optional), when set,
-    #     leaves the destination a 0-byte file — the bundle analogue of
-    #     CENCI_FAKE_EMPTY_INSTALL. Otherwise writes a fixed non-empty
-    #     placeholder bundle body (the cosign mock never parses real Sigstore
-    #     bundle bytes — it only checks non-emptiness plus the invocation
-    #     shape, see make_cosign).
-    #   anything else — legacy generic stub retained for the cenci-installer
-    #     wrapper's self-update fetch path.
-    cat > "${bin}/curl" <<'EOF'
-#!/bin/sh
-printf 'curl %s\n' "$*" >>"${CURL_LOG:-/dev/null}"
-out= url=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-      -o) out=$2; shift 2 ;;
-      -w) shift 2 ;;
-      -*) shift ;;
-      *) url=$1; shift ;;
-    esac
-done
-case "${url}" in
-*/releases/latest)
-    if [ -n "${CENCI_FAKE_NO_RELEASE:-}" ]; then
-        exit 0
-    fi
-    printf 'https://github.com/matteobortolazzo/cenci/releases/tag/%s' "${CENCI_FAKE_RELEASE_TAG:-watch/v1.0.0}"
-    exit 0
-    ;;
-*/.claude-plugin/marketplace.json)
-    if [ -n "${CENCI_FAKE_REF_UNAVAILABLE:-}" ]; then
-        exit 22
-    fi
-    exit 0
-    ;;
-*/install.sh)
-    [ -n "${out}" ] || exit 1
-    if [ -n "${CENCI_FAKE_EMPTY_INSTALL:-}" ]; then
-        : >"${out}"
-    elif [ -n "${CENCI_FAKE_CORRUPT_INSTALL:-}" ]; then
-        cp "${ROOT}/install.sh" "${out}"
-        printf '\n# tampered-in-transit\n' >>"${out}"
-    else
-        cp "${ROOT}/install.sh" "${out}"
-    fi
-    exit 0
-    ;;
-*/install.sh.bundle)
-    [ -n "${out}" ] || exit 1
-    if [ -n "${CENCI_FAKE_MISSING_BUNDLE:-}" ]; then
-        exit 1
-    elif [ -n "${CENCI_FAKE_EMPTY_BUNDLE:-}" ]; then
-        : >"${out}"
-    else
-        printf 'fake-sigstore-bundle-body\n' >"${out}"
-    fi
-    exit 0
-    ;;
-esac
-[ -n "${out}" ] || exit 1
-cat >"${out}" <<'INSTALLER'
-printf 'forwarded installer args: %s\n' "$*"
-INSTALLER
-EOF
-    chmod +x "${bin}/curl"
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname ln readlink sleep pkill pgrep nohup chmod sed head tail cut tr rm mktemp jq mv sort cp cmp sha256sum
+    mock_ps_idle "${bin}"
+    mock_docker "${bin}" full
+    mock_curl "${bin}" generic
     # cosign mock: ambient like git/curl for every doctor-relevant and
     # update-mode setup path (#700), since promoting doctor's cosign check
     # from optional to required, plus the new update-mode bootstrap's own
     # hard cosign requirement, would otherwise fail nearly every existing
     # doctor/update case — none of which previously planted a cosign mock.
-    # Default "pass" mode (make_cosign, defined below — forward reference is
-    # fine since this only runs once every function in the file is defined).
+    # Default "pass" mode (mock_cosign verify, from lib/mock-bin.sh).
     # A case that needs cosign genuinely absent must `rm -f "${bin}/cosign"`
     # after calling make_common_tools, not merely skip a call that no longer
     # needs skipping.
-    make_cosign "${bin}"
-}
-
-# make_cosign <bin> — installs a scriptable cosign mock at <bin>/cosign for
-# the installer's cosign verify-blob call (#626). Every invocation is logged
-# to COSIGN_LOG (defaulted to /dev/null). COSIGN_MODE=fail (optional) makes
-# the mock exit non-zero unconditionally — simulating a black-box
-# verify-blob rejection unrelated to the downloaded content (the
-# "cosign-nonzero" test case). Otherwise ("pass", the default) the mock
-# still enforces the real cosign verify-blob interface contract rather than
-# permissively accepting anything (sandbox lesson #490 / this ticket's
-# Risks: "a permissive cosign mock could mask a real verify bug"): it only
-# exits 0 if invoked with the verify-blob subcommand, a non-empty --bundle
-# file, a --certificate-oidc-issuer of https://token.actions.githubusercontent.com,
-# a target file that exists, AND that target file's bytes exactly match the
-# known-good reference $ROOT/install.sh. That last check is what makes
-# CENCI_FAKE_CORRUPT_INSTALL (a genuinely tampered download) fail
-# verification on its own, the same way a real signature mismatch would,
-# without any separate opt-in from the caller — a real decoy, not a rubber
-# stamp.
-#
-# --certificate-identity-regexp gets a *behavioral* contract (#736) instead
-# of the old literal-string match against one fixed pattern: rather than
-# asserting what the regexp's source text looks like, the mock takes the
-# regexp actually passed by the caller and, via `grep -E` (bash `[[ =~ ]]`
-# and POSIX ERE agree on this pattern's syntax), proves it behaves the way
-# the real Sigstore certificate-identity matcher must against real-world
-# sample identity strings: it must match BOTH documented canonical trigger
-# identities — the tag-push identity
-# (".../watch-release.yml@refs/tags/watch/v1.2.3") and the
-# workflow_dispatch-from-main identity
-# (".../watch-release.yml@refs/heads/main", what watch-release.yml actually
-# signs with today per plugin-version-bump.yml's `--ref main` dispatch) — and
-# must reject six decoys: a different workflow file, a different ref off
-# the right workflow, the right workflow/ref off a different repo, a ref
-# that merely starts with an allowed ref (`refs/heads/main-attacker`, `refs
-# /tags/watch/v1.2.3-evil` — proving the regexp's trailing `$` anchor is
-# intact), and a variant with the escaped literal dots swapped for a
-# different character (proving they aren't accidentally acting as `.`
-# any-char wildcards). Any failure exits non-zero with a message naming
-# which check failed, so a regression to an overly narrow OR overly
-# permissive regexp fails loudly instead of being silently masked.
-make_cosign() {
-    local bin="$1"
-    mkdir -p "${bin}"
-    cat > "${bin}/cosign" <<'EOF'
-#!/bin/sh
-printf 'cosign %s\n' "$*" >>"${COSIGN_LOG:-/dev/null}"
-if [ "${COSIGN_MODE:-pass}" = "fail" ]; then
-    echo "cosign mock: verify-blob rejected (COSIGN_MODE=fail)" >&2
-    exit 1
-fi
-bundle= identity_regexp= oidc_issuer= subcommand= target=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-      verify-blob) subcommand=verify-blob; shift ;;
-      --bundle) bundle=$2; shift 2 ;;
-      --certificate-identity-regexp) identity_regexp=$2; shift 2 ;;
-      --certificate-oidc-issuer) oidc_issuer=$2; shift 2 ;;
-      -*) shift ;;
-      *) target=$1; shift ;;
-    esac
-done
-if [ "${subcommand}" != verify-blob ]; then
-    echo "cosign mock: expected verify-blob subcommand, got '${subcommand}'" >&2
-    exit 1
-fi
-if [ -z "${bundle}" ] || [ ! -s "${bundle}" ]; then
-    echo "cosign mock: --bundle missing or empty" >&2
-    exit 1
-fi
-if [ -z "${identity_regexp}" ]; then
-    echo "cosign mock: --certificate-identity-regexp missing" >&2
-    exit 1
-fi
-if ! printf '%s' "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/tags/watch/v1.2.3" | grep -Eq -- "${identity_regexp}"; then
-    echo "cosign mock: --certificate-identity-regexp '${identity_regexp}' does not match the tag-push identity (.../watch-release.yml@refs/tags/watch/v1.2.3)" >&2
-    exit 1
-fi
-if ! printf '%s' "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/heads/main" | grep -Eq -- "${identity_regexp}"; then
-    echo "cosign mock: --certificate-identity-regexp '${identity_regexp}' does not match the workflow_dispatch-from-main identity (.../watch-release.yml@refs/heads/main)" >&2
-    exit 1
-fi
-for decoy in \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/evil.yml@refs/heads/main" \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/heads/attacker" \
-    "https://github.com/someone-else/other-repo/.github/workflows/watch-release.yml@refs/heads/main" \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/heads/main-attacker" \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/tags/watch/v1.2.3-evil" \
-    "https://github.com/matteobortolazzo/cenci/Xgithub/workflows/watch-releaseXyml@refs/heads/main"; do
-    if printf '%s' "${decoy}" | grep -Eq -- "${identity_regexp}"; then
-        echo "cosign mock: --certificate-identity-regexp '${identity_regexp}' incorrectly matches decoy identity '${decoy}'" >&2
-        exit 1
-    fi
-done
-if [ "${oidc_issuer}" != "https://token.actions.githubusercontent.com" ]; then
-    echo "cosign mock: unexpected --certificate-oidc-issuer '${oidc_issuer}'" >&2
-    exit 1
-fi
-if [ -z "${target}" ] || [ ! -f "${target}" ]; then
-    echo "cosign mock: target file missing" >&2
-    exit 1
-fi
-if [ -z "${ROOT:-}" ] || ! cmp -s "${target}" "${ROOT}/install.sh"; then
-    echo "cosign mock: signature mismatch" >&2
-    exit 1
-fi
-exit 0
-EOF
-    chmod +x "${bin}/cosign"
+    mock_cosign "${bin}" verify
 }
 
 # make_claude <bin> — fake `claude` executable. Marketplace registration
@@ -549,8 +279,8 @@ prepare_opencode_checkout_assets() {
     mkdir -p "${checkout}/flow/opencode" "${checkout}/watch/plugin"
     cp "${ROOT}/flow/opencode/install-skills.sh" "${checkout}/flow/opencode/install-skills.sh"
     chmod +x "${checkout}/flow/opencode/install-skills.sh"
-    cp -r "${ROOT}/flow/skills" "${checkout}/flow/skills"
-    cp -r "${ROOT}/watch/plugin/opencode" "${checkout}/watch/plugin/opencode"
+    cp -R "${ROOT}/flow/skills" "${checkout}/flow/skills"
+    cp -R "${ROOT}/watch/plugin/opencode" "${checkout}/watch/plugin/opencode"
 }
 
 # prepare_opencode_cache_fallback_assets <home> <client> — like
@@ -568,14 +298,14 @@ prepare_opencode_cache_fallback_assets() {
     mkdir -p "${checkout}/flow/opencode"
     cp "${ROOT}/flow/opencode/install-skills.sh" "${checkout}/flow/opencode/install-skills.sh"
     chmod +x "${checkout}/flow/opencode/install-skills.sh"
-    cp -r "${ROOT}/flow/skills" "${checkout}/flow/skills"
+    cp -R "${ROOT}/flow/skills" "${checkout}/flow/skills"
     if [[ "${client}" == claude ]]; then
         cache_root="${home}/.claude/plugins/cache/cenci/cenci-watch/1.0.0"
     else
         cache_root="${home}/.codex/plugins/cache/cenci/cenci-watch/1.0.0"
     fi
     mkdir -p "${cache_root}"
-    cp -r "${ROOT}/watch/plugin/opencode" "${cache_root}/opencode"
+    cp -R "${ROOT}/watch/plugin/opencode" "${cache_root}/opencode"
 }
 
 # prepare_bootstrap_cenci provisions the installed plugin cache without a
@@ -803,7 +533,7 @@ run_case() {
 # /releases/latest probe, the tag's install.sh + install.sh.bundle download,
 # and the cosign verify-blob call happened.
 #
-# A cosign mock (make_cosign, "pass" mode) is placed on this case's PATH by
+# A cosign mock (mock_cosign, "pass" mode) is placed on this case's PATH by
 # default — cosign is a new mandatory prerequisite for the default piped
 # install path (#626), so every case that doesn't specifically test cosign's
 # absence needs it present to reach a genuine verified success. Passing the
@@ -841,7 +571,7 @@ run_piped_case() {
       # make_common_tools now plants cosign ambiently (#700); genuine
       # absence must remove it again after that setup ran.
       *COSIGN_MODE=absent*) rm -f "${bin}/cosign" ;;
-      *) make_cosign "${bin}" ;;
+      *) mock_cosign "${bin}" ;;
     esac
     case "${clients}" in
       claude) make_claude "${bin}"; prepare_checkout "${home}" claude; prepare_bootstrap_cenci "${home}" claude ;;
@@ -3506,7 +3236,7 @@ make_claude "${bin}"
 # call is kept for clarity even though it's now redundant, per the plan's
 # fix for this test (this run now hits the update-mode bootstrap gate,
 # which hard-requires cosign).
-make_cosign "${bin}"
+mock_cosign "${bin}"
 
 real_claude_dir="${home}/dot-claude"
 checkout="${real_claude_dir}/plugins/marketplaces/cenci"

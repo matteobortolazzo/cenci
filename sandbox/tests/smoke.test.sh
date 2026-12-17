@@ -74,7 +74,7 @@ fi
 # present—the probes are short-lived container commands, so only the hang guard
 # is skipped in that fallback.
 if command -v timeout &>/dev/null; then
-    TIMEOUT_BIN=timeout
+    TIMEOUT_BIN="timeout"
 elif command -v gtimeout &>/dev/null; then
     TIMEOUT_BIN=gtimeout
 else
