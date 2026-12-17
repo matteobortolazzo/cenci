@@ -1317,6 +1317,14 @@ func TestRecoveryScanLaunchTargetAndNoStateFile(t *testing.T) {
 		{name: "the recorded target is gone and the enrolled session is not live", enroll: enrolled, blocked: &missing},
 		{name: "the recorded target probe fails", live: []string{"/sock/a|work"}, tmuxErr: errors.New("tmux timed out"),
 			blocked: &RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantTargetUnknown}},
+		// An unknown target still wins over a missing directory: a failed probe reports the
+		// target unknown, never the empty or relative recorded directory as missing.
+		{name: "the recorded target probe fails and the recorded directory is empty", edit: func(s *State) { s.LaunchDir = "" },
+			live: []string{"/sock/a|work"}, tmuxErr: errors.New("tmux timed out"),
+			blocked: &RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantTargetUnknown}},
+		{name: "the recorded target probe fails and the recorded directory is relative", edit: func(s *State) { s.LaunchDir = "work/o-r" },
+			live: []string{"/sock/a|work"}, tmuxErr: errors.New("tmux timed out"),
+			blocked: &RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantTargetUnknown}},
 		{name: "the recorded session is empty", edit: func(s *State) { s.LaunchSession = "" }, blocked: &missing},
 		{name: "the recorded directory is empty", edit: func(s *State) { s.LaunchDir = "" }, live: []string{"/sock/a|work"}, blocked: &missing},
 		// #1934: a recorded directory that is not absolute is as gone as an empty one.
