@@ -1879,6 +1879,87 @@ TEST_CODEX_HOME="${custom}" TEST_CODEX_PS=running run_case codex-hook-subset cod
 assert_not_contains "${CASE_CALLS}" 'codex plugin add cenci@cenci'
 assert_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
 
+# The installer's idle check and the launcher's refresh guard in the Go engine
+# each list the Codex process names that block a plugin replacement. Only those
+# names must agree; the ps flags legitimately differ (install.sh scans every
+# user's rows, the guard filters to $EUID). install.sh puts the alternatives on
+# the line after the marker below, engine.go on the marker's own line.
+# shellcheck disable=SC2016 # the marker is literal shell text in the sources, not an expansion here
+CODEX_IDLE_MARKER='case "${comm##*/}" in'
+
+# codex_idle_names <file> prints the process-name alternatives that follow the
+# marker, whitespace removed, or fails naming the file when none are found, so
+# two empty extractions can never compare equal.
+codex_idle_names() {
+    local file="$1" names
+    names="$(awk -v marker="${CODEX_IDLE_MARKER}" '
+        pending { sub(/\).*/, ""); gsub(/[[:space:]]/, ""); print; exit }
+        {
+            at = index($0, marker)
+            if (!at) next
+            rest = substr($0, at + length(marker))
+            if (rest ~ /[^[:space:]]/) { sub(/\).*/, "", rest); gsub(/[[:space:]]/, "", rest); print rest; exit }
+            pending = 1
+        }' "${file}")" || return 1
+    if [[ -z "${names}" ]]; then
+        echo "FAIL: no Codex process-name alternatives found in ${file}" >&2
+        return 1
+    fi
+    printf '%s\n' "${names}"
+}
+
+# codex_idle_names_match <a> <b> fails with both lists in the message when they differ.
+codex_idle_names_match() {
+    if [[ "$1" != "$2" ]]; then
+        echo "FAIL: Codex idle-check process names drifted: $1 != $2" >&2
+        return 1
+    fi
+}
+
+echo "case: the Codex idle check names the same processes in install.sh and in the launcher's refresh guard"
+CODEX_IDLE_INSTALL="$(codex_idle_names "${ROOT}/install.sh")" || exit 1
+CODEX_IDLE_ENGINE="$(codex_idle_names "${ROOT}/watch/internal/sandbox/launcher/engine.go")" || exit 1
+codex_idle_names_match "${CODEX_IDLE_INSTALL}" "${CODEX_IDLE_ENGINE}" || exit 1
+# Positive control: both source layouts, with different spacing, extract to the
+# same list, so a pass above means equal lists and not an extractor that reads
+# only one layout.
+CODEX_IDLE_LIST='codex|Codex|codex-x86_64-*|codex-aarch64-*|codex-arm64-*|codex-x64-*'
+printf '\t%s\n\t%s)\n\t\tdie x\n' "${CODEX_IDLE_MARKER}" "codex | Codex | codex-x86_64-* | codex-aarch64-* | codex-arm64-* | codex-x64-*" >"${WORK}/codex-idle-next-line.sh"
+printf 'x; %s codex|Codex|codex-x86_64-*|codex-aarch64-*|codex-arm64-*|codex-x64-*) exit 75 ;; esac\n' "${CODEX_IDLE_MARKER}" >"${WORK}/codex-idle-same-line.go"
+for layout in codex-idle-next-line.sh codex-idle-same-line.go; do
+    names="$(codex_idle_names "${WORK}/${layout}")" || exit 1
+    if [[ "${names}" != "${CODEX_IDLE_LIST}" ]]; then
+        echo "FAIL: ${layout} extracted '${names}', want '${CODEX_IDLE_LIST}'" >&2
+        exit 1
+    fi
+done
+codex_idle_names_match "$(codex_idle_names "${WORK}/codex-idle-next-line.sh")" "$(codex_idle_names "${WORK}/codex-idle-same-line.go")" || exit 1
+# Negative control (empty extraction): a file with no marker, and a marker with
+# no alternatives, must fail the extraction and name the file.
+printf 'no process-name match here\n' >"${WORK}/codex-idle-no-marker.sh"
+printf '%s\n\t)\n' "${CODEX_IDLE_MARKER}" >"${WORK}/codex-idle-no-names.sh"
+for empty in codex-idle-no-marker.sh codex-idle-no-names.sh; do
+    if empty_out="$(codex_idle_names "${WORK}/${empty}" 2>&1)"; then
+        echo "FAIL: extracting from ${empty} must fail, got '${empty_out}'" >&2
+        exit 1
+    fi
+    printf '%s\n' "${empty_out}" >"${WORK}/${empty}.err"
+    assert_contains "${WORK}/${empty}.err" "FAIL: no Codex process-name alternatives found in ${WORK}/${empty}"
+done
+# Negative control (drift): dropping one alternative from the install.sh list
+# must be reported as a mismatch.
+CODEX_IDLE_DRIFTED="${CODEX_IDLE_INSTALL/|Codex|/|}"
+if [[ "${CODEX_IDLE_DRIFTED}" = "${CODEX_IDLE_INSTALL}" ]]; then
+    echo "FAIL: the drift control could not remove an alternative from '${CODEX_IDLE_INSTALL}'" >&2
+    exit 1
+fi
+if drift_out="$(codex_idle_names_match "${CODEX_IDLE_DRIFTED}" "${CODEX_IDLE_ENGINE}" 2>&1)"; then
+    echo "FAIL: a list missing an alternative must not match '${CODEX_IDLE_ENGINE}'" >&2
+    exit 1
+fi
+printf '%s\n' "${drift_out}" >"${WORK}/codex-idle-drift.err"
+assert_contains "${WORK}/codex-idle-drift.err" "FAIL: Codex idle-check process names drifted: ${CODEX_IDLE_DRIFTED} != ${CODEX_IDLE_ENGINE}"
+
 echo "case: updating an existing Codex install reports each plugin as updated and confirms it"
 mkdir -p "${WORK}/codex-update-listed"
 printf 'watch/v0.9.0' >"${WORK}/codex-update-listed/codex-marketplace"

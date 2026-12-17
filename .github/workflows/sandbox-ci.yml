@@ -44,6 +44,7 @@ jobs:
           filters: |
             sandbox:
               - 'install.sh'
+              - 'watch/internal/sandbox/launcher/engine.go'
       - name: Report paths-filter decision
         env:
           CODE_SANDBOX: ${{ steps.code.outputs.sandbox }}

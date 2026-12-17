@@ -166,6 +166,12 @@ cases:
     step: extra
     paths: [install.sh]
     expect: {sandbox: 'true'}
+  - name: sandbox-extra-launcher-engine
+    workflow: sandbox-ci.yml
+    job: changes
+    step: extra
+    paths: [watch/internal/sandbox/launcher/engine.go]
+    expect: {sandbox: 'true'}
   - name: sandbox-extra-sandbox-script
     workflow: sandbox-ci.yml
     job: changes
