@@ -9,7 +9,11 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-RELEASE="${ROOT}/.github/workflows/watch-release.yml"
+SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+# Every assertion below runs against $RELEASE, so the whole suite is
+# parametrised on the workflow path: WF=<file> re-runs it against another copy.
+# The mutation table at the end uses that to prove the assertions bite.
+RELEASE="${WF:-${ROOT}/.github/workflows/watch-release.yml}"
 failures=0
 
 fail() { echo "FAIL: $1" >&2; failures=$((failures + 1)); }
@@ -464,21 +468,48 @@ fi
 # release — and two runs for one tag could clobber each other. The version-bump
 # dispatcher always sends a bare X.Y.Z, so the very first step rejects anything
 # else. ──
-GUARD_LINE="$(grep -n 'name: Reject a dispatch version that is not a bare X.Y.Z' "$RELEASE" | sed -n 1p | cut -d: -f1)"
+GUARD_NAME='Reject a dispatch that is not from main with a bare X.Y.Z version'
+GUARD_LINE="$(grep -n "name: ${GUARD_NAME}" "$RELEASE" | sed -n 1p | cut -d: -f1)"
 FIRST_STEP_LINE="$(sed -n '/^    steps:$/,$p' "$RELEASE" | grep -n -m1 '^      - ' | cut -d: -f1)"
 STEPS_LINE="$(grep -n -m1 '^    steps:$' "$RELEASE" | cut -d: -f1)"
 [[ -z "$FIRST_STEP_LINE" || -z "$STEPS_LINE" ]] || FIRST_STEP_LINE=$(( FIRST_STEP_LINE + STEPS_LINE - 1 ))
 if [[ -z "$GUARD_LINE" ]]; then
-  fail "watch-release.yml missing the 'Reject a dispatch version that is not a bare X.Y.Z' step"
+  fail "watch-release.yml missing the '${GUARD_NAME}' step"
 else
   [[ "$GUARD_LINE" -eq "$FIRST_STEP_LINE" ]] ||
-    fail "the dispatch-version guard (line ${GUARD_LINE}) must be the very first step of the release job (first step starts at line ${FIRST_STEP_LINE})"
+    fail "the dispatch guard (line ${GUARD_LINE}) must be the very first step of the release job (first step starts at line ${FIRST_STEP_LINE})"
   GUARD_BLOCK="$(sed -n "${GUARD_LINE},/^      - /p" "$RELEASE")"
-  block_contains "$GUARD_BLOCK" "if: github.event_name == 'workflow_dispatch'" \
-    "the dispatch-version guard must run only for workflow_dispatch"
+  # The guard is a script check, never a step `if:` (the no-conditions rule
+  # below covers the `if:` itself): a step condition is exactly what a later
+  # edit could weaken without any test noticing.
+  block_contains "$GUARD_BLOCK" '"${GITHUB_EVENT_NAME:-}" = "workflow_dispatch"' \
+    "the dispatch guard must decide on GITHUB_EVENT_NAME in its script"
+  block_contains "$GUARD_BLOCK" '"${GITHUB_REF:-}" != "refs/heads/main"' \
+    "the dispatch guard must reject a dispatch whose GITHUB_REF is not refs/heads/main (the installers accept only that and refs/tags/watch/vX.Y.Z)"
   block_contains "$GUARD_BLOCK" 'VERSION_INPUT: ${{ github.event.inputs.version }}' \
-    "the dispatch-version guard must read the input through an env var, never interpolate it into the script"
+    "the dispatch guard must read the input through an env var, never interpolate it into the script"
 fi
+
+# ── the workflow has no conditional steps or jobs and nothing that lets a step
+# fail without failing the job. A step `if:` (always(), a branch test) or a
+# `continue-on-error` can make verification, the verified marker or the promote
+# job run or pass when it should not, and nothing else here would notice.
+# ALLOWED_IF_LINES is the explicit allow-list of whole `if:` lines (trimmed);
+# it is empty because every condition lives in a script. ──
+ALLOWED_IF_LINES=()
+WORKFLOW_KEYS="$(grep -vE '^[[:space:]]*#' "$RELEASE" || true)"
+if grep -qE '(^|[[:space:]])continue-on-error[[:space:]]*:' <<<"$WORKFLOW_KEYS"; then
+  fail "watch-release.yml must not use continue-on-error anywhere — a step allowed to fail lets the release go on unverified"
+fi
+while IFS= read -r if_line; do
+  [[ -n "$if_line" ]] || continue
+  if_allowed=0
+  for allowed in ${ALLOWED_IF_LINES[@]+"${ALLOWED_IF_LINES[@]}"}; do
+    [[ "$if_line" == "$allowed" ]] && if_allowed=1
+  done
+  (( if_allowed )) ||
+    fail "watch-release.yml has a step or job condition that is not on the allow-list: '${if_line}' — keep conditions in scripts, where the behavioural tests cover them"
+done < <(sed -E 's/^[[:space:]]+//; s/^-[[:space:]]+//' <<<"$WORKFLOW_KEYS" | grep -E '^if[[:space:]]*:' || true)
 block_contains "$(sed -n '/^# Runs are keyed by the tag/,/^jobs:$/p' "$RELEASE")" 'leading' \
   "the workflow-level concurrency comment must document why a leading v is rejected (it would land in a different group than the tag)"
 
@@ -516,6 +547,8 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 if [[ "$1" == "api" ]]; then
   if [[ -f "$FX/read-fail" ]]; then echo "gh: Server Error (HTTP 500)" >&2; exit 1; fi
+  # A successful read whose tag_name is empty (not a 404).
+  if [[ -f "$FX/latest-empty-200" ]]; then exit 0; fi
   value=""
   if [[ -f "$FX/stale-left" && "$(<"$FX/stale-left")" -gt 0 ]]; then
     echo $(( $(<"$FX/stale-left") - 1 )) > "$FX/stale-left"
@@ -554,7 +587,7 @@ chmod +x "$HARNESS_DIR/bin/gh" "$HARNESS_DIR/bin/sleep"
 PROMOTE_SCRIPT="$HARNESS_DIR/promote.sh"
 extract_run "$RELEASE" '- name: Mark the verified release as latest' > "$PROMOTE_SCRIPT"
 GUARD_SCRIPT="$HARNESS_DIR/guard.sh"
-extract_run "$RELEASE" '- name: Reject a dispatch version that is not a bare X.Y.Z' > "$GUARD_SCRIPT"
+extract_run "$RELEASE" "- name: ${GUARD_NAME}" > "$GUARD_SCRIPT"
 
 new_fx() { FX="$HARNESS_DIR/fx-$1"; rm -rf "$FX"; mkdir -p "$FX"; : > "$FX/calls.log"; : > "$FX/out"; : > "$FX/summary"; export FX; }
 # add_release <tag> <isDraft> <isPrerelease> <verified yes|no>
@@ -579,6 +612,14 @@ edits() { grep -c '^gh release edit ' "$FX/calls.log"; }
 expect_edit() { grep -qxF "gh release edit $1 --latest" "$FX/calls.log" || fail "$2"; }
 expect_no_edit() { [[ "$(edits)" -eq 0 ]] || fail "$1"; }
 expect_out() { grep -qxF "$1" "$FX/out" || fail "$2"; }
+expect_no_out() { ! grep -qxF "$1" "$FX/out" || fail "$2"; }
+# expect_stdout <fixed string> <message>: the run's combined output names it.
+expect_stdout() { grep -qF -- "$1" "$FX/stdout" || fail "$2 (output: $(tr '\n' '|' < "$FX/stdout"))"; }
+# expect_failed <message>: the job failed (non-zero) with an ::error:: annotation.
+expect_failed() {
+  [[ "$PROMOTE_RC" -ne 0 ]] || fail "$1: the job must fail, not go green"
+  grep -qF '::error::' "$FX/stdout" || fail "$1: the failure must carry an ::error:: annotation (output: $(tr '\n' '|' < "$FX/stdout"))"
+}
 expect_rc() { [[ "$PROMOTE_RC" -eq "$1" ]] || fail "$2 (exit ${PROMOTE_RC}; output: $(tr '\n' '|' < "$FX/stdout"))"; }
 
 if [[ ! -s "$PROMOTE_SCRIPT" ]]; then
@@ -669,6 +710,20 @@ else
   expect_rc 0 "repair below latest: a skipped promotion must not fail the job"
   expect_no_edit "repair below latest: nothing newer than latest to promote"
   expect_out "promoted=false" "repair below latest: promoted=false expected"
+  expect_no_out "promoted=true" "repair below latest: a skip must never also report promoted=true"
+  grep -qF '## watch/v2.12.0 published but NOT latest' "$FX/summary" ||
+    fail "repair below latest: the skip must write the step-summary section"
+
+  # A candidate that is not newer than latest and an unverified newer one: still
+  # a loud skip. Only a VERIFIED release newer than latest makes a skip a failure.
+  new_fx unverified-newer-not-promotable
+  add_release watch/v2.14.0 false false no
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.13.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "unverified newer: a run for a tag below latest must skip, not fail, while the newer release is still verifying"
+  expect_no_edit "unverified newer: an unverified release must not be promoted"
+  expect_out "promoted=false" "unverified newer: promoted=false expected"
 
   # No latest release yet (404): the highest verified release is promoted.
   new_fx first-release
@@ -685,6 +740,16 @@ else
   run_promote watch/v2.12.0
   [[ "$PROMOTE_RC" -ne 0 ]] || fail "edit failure: a failed gh release edit must fail the job"
 
+  # A verified release newer than latest that is NOT promoted (the edit is a
+  # no-op, so the promotion did not take effect) fails the job, never a green
+  # skip. Run it for a first release too: with no latest the same holds.
+  new_fx edit-noop-first-release
+  add_release watch/v1.0.0 false false yes
+  : > "$FX/edit-noop"
+  run_promote watch/v1.0.0
+  expect_failed "noop edit, no previous latest"
+  expect_no_out "promoted=true" "noop edit, no previous latest: promoted=true must not be reported for a promotion that did not take effect"
+
   # An edit that does not take effect fails the job — after the bounded retries.
   new_fx edit-noop
   add_release watch/v2.12.0 false false yes
@@ -692,6 +757,8 @@ else
   : > "$FX/edit-noop"
   run_promote watch/v2.12.0
   [[ "$PROMOTE_RC" -ne 0 ]] || fail "noop edit: an edit that left latest unchanged must fail the job"
+  expect_no_out "promoted=true" "noop edit: promoted=true must not be reported for a promotion that did not take effect"
+  expect_no_out "promoted=false" "noop edit: a failure must not also be reported as a quiet skip"
   [[ "$(grep -c '^sleep ' "$FX/calls.log")" -eq 2 ]] ||
     fail "noop edit: the post-edit read must be tried 3 times with a sleep between tries (got $(grep -c '^sleep ' "$FX/calls.log") sleeps)"
   grep -qF '::error::watch/v2.12.0 is newer than the previous latest release' "$FX/stdout" ||
@@ -723,14 +790,84 @@ else
   run_promote watch/v2.12.0
   [[ "$PROMOTE_RC" -ne 0 ]] || fail "unreadable latest: a non-404 read failure must fail the job"
   expect_no_edit "unreadable latest: nothing may be promoted when latest cannot be read"
+
+  # A successful read that answers with an EMPTY tag is not "no latest yet" (that
+  # is a 404): it is an unreadable latest and fails the job, even with a verified
+  # candidate on hand.
+  new_fx latest-empty-answer
+  add_release watch/v2.12.0 false false yes
+  : > "$FX/latest-empty-200"
+  run_promote watch/v2.12.0
+  expect_failed "empty latest answer"
+  expect_no_edit "empty latest answer: nothing may be promoted when latest reads empty"
+  expect_no_out "promoted=false" "empty latest answer: a failure must not be reported as a quiet skip"
+
+  # No latest yet (404) AND nothing verified to promote, not even this run's own
+  # tag: the first release did not become latest, so the job fails (the 404 is
+  # the one legitimate "none", but only a release that then gets promoted is green).
+  new_fx no-latest-no-candidate
+  add_release watch/v1.0.0 false false no
+  run_promote watch/v1.0.0
+  expect_failed "no latest and no verified candidate"
+  expect_no_edit "no latest and no verified candidate: nothing verified to promote"
+  expect_no_out "promoted=false" "no latest and no verified candidate: a failure must not be reported as a quiet skip"
+  expect_no_out "promoted=true" "no latest and no verified candidate: promoted=true must not be reported"
+
+  # This run's own tag is newer than latest but is not a verified candidate (its
+  # marker is not on the release): latest stays behind it, so the job fails.
+  new_fx own-tag-newer-unverified
+  add_release watch/v2.12.0 false false no
+  add_release watch/v2.11.0 false false yes
+  set_latest watch/v2.11.0
+  run_promote watch/v2.12.0
+  expect_failed "own tag newer than latest but unverified"
+  expect_no_edit "own tag newer than latest but unverified: an unverified release must not be promoted"
+  expect_no_out "promoted=false" "own tag newer than latest but unverified: a failure must not be reported as a quiet skip"
+
+  # A latest release that is not a watch/v* tag is not comparable: it counts as
+  # none (read before the edit and after it alike).
+  new_fx latest-not-watch
+  add_release watch/v2.12.0 false false yes
+  set_latest flow/v1.0.0
+  run_promote watch/v2.12.0
+  expect_rc 0 "non-watch latest: a non-comparable latest must be treated as none and the verified release promoted"
+  expect_edit watch/v2.12.0 "non-watch latest: the verified release must be promoted"
+  new_fx readback-not-watch
+  add_release watch/v2.12.0 false false yes
+  set_latest watch/v2.11.0
+  printf '%s' flow/v9.9.9 > "$FX/after-edit-latest"
+  run_promote watch/v2.12.0
+  expect_failed "non-watch read-back"
+  expect_no_out "promoted=true" "non-watch read-back: a non-watch latest must not count as the promoted release or as newer than it"
 fi
 
 # The dispatch-version guard rejects anything but a bare X.Y.Z.
 if [[ ! -s "$GUARD_SCRIPT" ]]; then
   fail "could not extract the dispatch-version guard's run body for the behavioural tests"
 else
-  guard_rc() { VERSION_INPUT="$1" bash "$GUARD_SCRIPT" >/dev/null 2>&1; echo $?; }
+  # guard_rc <version> [event] [ref]: the step's exit code for a stubbed
+  # runner environment (a dispatch from main by default).
+  guard_rc() {
+    VERSION_INPUT="$1" GITHUB_EVENT_NAME="${2-workflow_dispatch}" GITHUB_REF="${3-refs/heads/main}" \
+      bash "$GUARD_SCRIPT" >/dev/null 2>&1
+    echo $?
+  }
   [[ "$(guard_rc '1.2.3')" -eq 0 ]] || fail "guard: a bare 1.2.3 must be accepted"
+  # The signing identity is refs/heads/main or refs/tags/watch/vX.Y.Z only, so a
+  # dispatch from any other ref would replace a live release's bundles with ones
+  # every installer rejects: it must fail early, with a clear annotation.
+  [[ "$(guard_rc '1.2.3' workflow_dispatch refs/heads/main)" -eq 0 ]] || fail "guard: a dispatch from refs/heads/main must pass"
+  [[ "$(guard_rc '1.2.3' workflow_dispatch refs/heads/feature/x)" -ne 0 ]] ||
+    fail "guard: a dispatch from refs/heads/feature/x must be rejected (its Sigstore identity is not accepted by any installer)"
+  [[ "$(guard_rc '1.2.3' workflow_dispatch refs/tags/watch/v1.2.3)" -ne 0 ]] ||
+    fail "guard: a dispatch from a tag ref must be rejected (only refs/heads/main may dispatch)"
+  [[ "$(guard_rc '1.2.3' workflow_dispatch '')" -ne 0 ]] || fail "guard: a dispatch with no ref must be rejected"
+  [[ "$(guard_rc '1.2.3' workflow_dispatch refs/heads/main-evil)" -ne 0 ]] || fail "guard: refs/heads/main-evil must not pass for refs/heads/main"
+  guard_branch_out="$(VERSION_INPUT=1.2.3 GITHUB_EVENT_NAME=workflow_dispatch GITHUB_REF=refs/heads/feature/x bash "$GUARD_SCRIPT" 2>&1 || true)"
+  [[ "$guard_branch_out" == *'::error::a release dispatch must run from refs/heads/main'*'refs/heads/feature/x'* ]] ||
+    fail "guard: the rejection must be an ::error:: naming refs/heads/main and the offending ref (got: ${guard_branch_out})"
+  # A tag push is the push event on a refs/tags ref with no version input.
+  [[ "$(guard_rc '' push refs/tags/watch/v1.2.3)" -eq 0 ]] || fail "guard: a tag push (push event, refs/tags/watch/vX.Y.Z, no version input) must pass"
   [[ "$(guard_rc '12.0.345')" -eq 0 ]] || fail "guard: a bare 12.0.345 must be accepted"
   [[ "$(guard_rc 'v1.2.3')" -ne 0 ]] || fail "guard: a leading v (a different concurrency group than the tag) must be rejected"
   [[ "$(guard_rc 'watch/v1.2.3')" -ne 0 ]] || fail "guard: the full tag must be rejected"
@@ -753,6 +890,11 @@ cat > "$REL_BIN/cosign" <<'STUB'
 # Records every call and, for sign-blob, writes the --bundle file the way real
 # cosign does so later steps find the staged module bundles.
 echo "cosign $*" >> "$CALLS"
+# COSIGN_VERIFY_FAIL=<suffix>: verify-blob fails for a blob whose path ends so.
+if [[ "$1" == "verify-blob" && -n "${COSIGN_VERIFY_FAIL:-}" && "${*: -1}" == *"$COSIGN_VERIFY_FAIL" ]]; then
+  echo "cosign: verification failed" >&2
+  exit 1
+fi
 if [[ "$1" == "sign-blob" ]]; then
   args=("$@")
   for ((i = 0; i < ${#args[@]}; i++)); do
@@ -782,9 +924,12 @@ case "$1 $2" in
     done
     cp install.sh "$dir/install.sh"
     echo bundle > "$dir/install.sh.bundle"
-    if [[ "$patterns" == *"install-lib-*"* ]]; then
+    # GH_OMIT_MODULES=1: the release lacks its module assets. GH_TAMPER_MODULE=1:
+    # the published module's bytes differ from the tagged checkout's.
+    if [[ "$patterns" == *"install-lib-*"* && -z "${GH_OMIT_MODULES:-}" ]]; then
       for m in install/lib/*.sh; do
         cp "$m" "$dir/install-lib-$(basename "$m")"
+        if [[ -n "${GH_TAMPER_MODULE:-}" ]]; then echo "# tampered" >> "$dir/install-lib-$(basename "$m")"; fi
         echo bundle > "$dir/install-lib-$(basename "$m").bundle"
       done
     fi
@@ -875,6 +1020,13 @@ if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCR
     fail "modules without loader: cosign must sign install-lib-output.sh into install-lib-output.sh.bundle"
   [[ -f "$CK/install-lib-output.sh" && -f "$CK/install-lib-output.sh.bundle" ]] ||
     fail "modules without loader: the signed module and its bundle must be staged in the checkout"
+  # The signed bytes must be the module's, not install.sh's or anything else.
+  cmp -s "$CK/install/lib/output.sh" "$CK/install-lib-output.sh" ||
+    fail "modules without loader: the staged install-lib-output.sh must be byte-identical to install/lib/output.sh (the module bundle must be produced from the module)"
+  [[ "$(count_calls '^cosign sign-blob ')" -eq 2 ]] ||
+    fail "modules without loader: cosign must sign exactly two blobs (install.sh and the one module), got $(count_calls '^cosign sign-blob ')"
+  [[ "$(count_calls '^cosign sign-blob .* install\.sh$')" -eq 1 ]] ||
+    fail "modules without loader: install.sh must be signed exactly once — the module step must sign the module asset, never install.sh again"
   run_rstep "$PUBLISH_SCRIPT"; step_ok "modules without loader: the publish step must succeed"
   gh_upload_has install-lib-output.sh || fail "modules without loader: the publish asset list must contain install-lib-output.sh"
   gh_upload_has install-lib-output.sh.bundle || fail "modules without loader: the publish asset list must contain install-lib-output.sh.bundle"
@@ -883,6 +1035,11 @@ if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCR
     fail "modules without loader: the verify step must download the published install-lib-* assets"
   grep -qE '^cosign verify-blob .*install-lib-output\.sh\.bundle .*install-lib-output\.sh$' "$CALLS" ||
     fail "modules without loader: the verify step must cosign-verify install-lib-output.sh against its bundle"
+  # Each module is verified against its OWN re-downloaded bundle, with the
+  # identity regexp extracted from the tagged install.sh (the stub checkout's
+  # is ^https://example.test/.*$) and the Actions OIDC issuer, from one directory.
+  grep -qE '^cosign verify-blob --bundle (/[^ ]+)/install-lib-output\.sh\.bundle --certificate-identity-regexp \^https://example\.test/\.\*\$ --certificate-oidc-issuer https://token\.actions\.githubusercontent\.com \1/install-lib-output\.sh$' "$CALLS" ||
+    fail "modules without loader: the module must be verified against its own bundle with the extracted identity regexp and the Actions issuer (calls: $(grep '^cosign verify-blob' "$CALLS" | tr '\n' '|'))"
 
   # A tag whose install.sh has the loader but whose checkout has no
   # install/lib/*.sh is a real failure in every step, never a skip.
@@ -903,6 +1060,54 @@ if [[ -s "$SIGN_INSTALL_SCRIPT" && -s "$SIGN_MODULES_SCRIPT" && -s "$PUBLISH_SCR
   run_rstep "$PUBLISH_SCRIPT"; step_ok "loader with a module: the publish step must succeed"
   gh_upload_has install-lib-output.sh || fail "loader with a module: the publish asset list must contain install-lib-output.sh"
   run_rstep "$VERIFY_SCRIPT"; step_ok "loader with a module: the verify step must succeed"
+
+  # The verify step must FAIL — not warn, not continue — whenever the published
+  # release cannot be proven good. Each case starts from a module-bearing checkout
+  # whose full verify run succeeds (above) and breaks exactly one thing.
+  step_must_fail() {
+    [[ "$STEP_RC" -ne 0 ]] || fail "$1: must exit non-zero (output: $(tr '\n' '|' < "$CK/stdout"))"
+    grep -qF '::error::' "$CK/stdout" || [[ "$2" == quiet ]] ||
+      fail "$1: must carry an ::error:: annotation (output: $(tr '\n' '|' < "$CK/stdout"))"
+  }
+  new_checkout verify-module-signature-bad no output
+  COSIGN_VERIFY_FAIL=install-lib-output.sh run_rstep "$VERIFY_SCRIPT"
+  step_must_fail "verify: a module whose signature does not verify" quiet
+  [[ "$(count_calls '^cosign verify-blob .*install-lib-output\.sh$')" -eq 1 ]] ||
+    fail "verify: the failing module must actually have been handed to cosign verify-blob"
+
+  new_checkout verify-installer-signature-bad no output
+  COSIGN_VERIFY_FAIL=install.sh run_rstep "$VERIFY_SCRIPT"
+  step_must_fail "verify: an install.sh whose signature does not verify" quiet
+
+  new_checkout verify-module-bytes-differ no output
+  GH_TAMPER_MODULE=1 run_rstep "$VERIFY_SCRIPT"
+  step_must_fail "verify: a published module that differs from the tagged file" loud
+  grep -qF '::error::the published install-lib-output.sh differs from install/lib/output.sh' "$CK/stdout" ||
+    fail "verify: a byte mismatch must name the module in its ::error:: (output: $(tr '\n' '|' < "$CK/stdout"))"
+
+  new_checkout verify-module-missing no output
+  GH_OMIT_MODULES=1 run_rstep "$VERIFY_SCRIPT"
+  step_must_fail "verify: a module missing from the published release" loud
+
+  # A module in a NESTED directory is never matched by the non-recursive
+  # install/lib/*.sh globs but IS covered by the install/** path filters: it
+  # would be released unsigned, so every step fails instead.
+  for nested_step in sign-modules publish verify; do
+    case "$nested_step" in
+      sign-modules) nested_script="$SIGN_MODULES_SCRIPT" ;;
+      publish) nested_script="$PUBLISH_SCRIPT" ;;
+      verify) nested_script="$VERIFY_SCRIPT" ;;
+    esac
+    new_checkout "nested-${nested_step}" no output
+    mkdir -p "$CK/install/lib/vendor"
+    echo '# nested module' > "$CK/install/lib/vendor/extra.sh"
+    run_rstep "$nested_script"
+    step_must_fail "nested module: the ${nested_step} step" loud
+    grep -qF '::error::install/lib holds a .sh file in a nested directory' "$CK/stdout" ||
+      fail "nested module: the ${nested_step} step must say a nested install/lib file cannot be released"
+    [[ "$(count_calls '^gh release \(upload\|create\|download\)')" -eq 0 && "$(count_calls '^cosign ')" -eq 0 ]] ||
+      fail "nested module: the ${nested_step} step must fail before signing, uploading or downloading anything"
+  done
 fi
 
 # ── release runs must never cancel each other: GitHub keeps only the newest
@@ -910,6 +1115,14 @@ fi
 # silently drop a middle tag when several merges land in one release run. Any
 # workflow-level concurrency must be keyed by the tag being released, with
 # cancel-in-progress: false, so only repeat runs of the same tag queue. ──
+#
+# The expression is pinned verbatim: any edit of it (dropping the tag, the
+# dispatch arm, the rebuilt watch/v prefix) changes which runs share a group, and
+# the substring checks below would let several such edits through.
+EXPECTED_CONCURRENCY_GROUP="  group: watch-release-\${{ github.event_name == 'workflow_dispatch' && format('watch/v{0}', github.event.inputs.version) || github.ref_name }}"
+[[ "$(grep -c '^  group:' "$RELEASE")" -eq 1 ]] && grep -qxF -- "$EXPECTED_CONCURRENCY_GROUP" "$RELEASE" ||
+  fail "the workflow-level concurrency group must be exactly: ${EXPECTED_CONCURRENCY_GROUP# }"
+grep -qx 'concurrency:' "$RELEASE" || fail "watch-release.yml missing the workflow-level concurrency block"
 if grep -qx 'concurrency:' "$RELEASE"; then
   CONCURRENCY_BLOCK="$(sed -n '/^concurrency:$/,/^[^[:space:]]/p' "$RELEASE")"
   [[ "$CONCURRENCY_BLOCK" != *$'group: watch-release\n'* ]] ||
@@ -925,6 +1138,65 @@ fi
 # Sanity-check the file is actually being read (a typo'd $RELEASE path
 # would otherwise make every check above vacuously pass on an empty var).
 contains "$RELEASE" "name: watch — Release" "unexpected watch-release.yml content — wrong file resolved?"
+
+# ── mutation test: every row below is a plausible regression of the workflow,
+# as `name|sed -E script`. Each is applied to a TEMP COPY, the whole suite above
+# is re-run against that copy (WF=<copy>) and must FAIL: a mutation that still
+# passes means the suite would not notice that regression. A row whose script
+# changes nothing fails too, so a stale row cannot pass vacuously. Skipped when
+# WF is set (this is then the child run of a mutation, or a manual run against
+# another file). ──
+MUTATIONS=(
+  'verify step may fail without failing the job|s/^(      - name: Verify the published installer signature)$/\1\n        continue-on-error: true/'
+  'verify step is conditional|s/^(      - name: Verify the published installer signature)$/\1\n        if: success()/'
+  'mark-verified step runs always|s/^(      - name: Mark the release as verified)$/\1\n        if: always()/'
+  'module verify-blob result swallowed|s/^(              "\$verify_dir\/\$asset")$/\1 || true/'
+  'installer verify-blob result swallowed|s/^(            "\$verify_dir\/install\.sh")$/\1 || true/'
+  'promote job runs always|s/^(  promote:)$/\1\n    if: always()/'
+  'concurrency group without the tag|s/^  group: watch-release-\$\{\{.*$/  group: watch-release/'
+  'concurrency group without the dispatch arm|s/ \|\| github\.ref_name \}\}$/ }}/'
+  'concurrency group keyed by sha not ref name|s/\|\| github\.ref_name/|| github.sha/'
+  'module signing step signs install.sh|s/^(              )"\$asset"$/\1install.sh/'
+  'module asset staged from install.sh|s/cp "\$module" "\$asset"/cp install.sh "$asset"/'
+  'cmp mismatch no longer exits|/cmp -s "\$module" "\$verify_dir\/\$asset"/,/^            fi$/{/^              exit 1$/d}'
+  'cmp comparison skipped|s/if ! cmp -s "\$module" "\$verify_dir\/\$asset"; then/if false; then/'
+  'promote swallows a promotion that did not take effect|/::error::\$\{TARGET\} is newer than the previous latest/{n;s/exit 1/exit 0/}'
+  'promote goes green with no latest and no candidate|/::error::there is no latest release yet/{n;s/exit 1/exit 0/}'
+  'promote treats an empty latest answer as none|/answered without a tag_name/{n;s/return 1/return 0/}'
+  'dispatch guard accepts any ref|s/\[ "\$\{GITHUB_REF:-\}" != "refs\/heads\/main" \]/false/'
+  'dispatch guard reports another ref but lets it through|/::error::a release dispatch must run from refs\/heads\/main/{n;s/exit 1/exit 0/}'
+  'nested install/lib modules no longer detected|s/-mindepth 2/-mindepth 9/'
+)
+if [[ -z "${WF:-}" ]]; then
+  mutant_dir="$HARNESS_DIR/mutants"
+  mkdir -p "$mutant_dir"
+  mutant_index=0
+  killed=0
+  for row in "${MUTATIONS[@]}"; do
+    mutant_index=$((mutant_index + 1))
+    mutant_name="${row%%|*}"
+    mutant_script="${row#*|}"
+    mutant="$mutant_dir/mutant-${mutant_index}.yml"
+    if ! sed -E -e "$mutant_script" "$RELEASE" > "$mutant"; then
+      fail "mutation '${mutant_name}': its sed script is invalid"
+      continue
+    fi
+    if cmp -s "$RELEASE" "$mutant"; then
+      fail "mutation '${mutant_name}' did not change the workflow — the row is stale"
+      continue
+    fi
+    mutant_out="$(WF="$mutant" bash "$SELF" 2>&1)" && mutant_rc=0 || mutant_rc=$?
+    if [[ "$mutant_rc" -eq 0 ]]; then
+      fail "mutation '${mutant_name}' SURVIVED: the suite still passes against the mutated workflow"
+    elif ! grep -q '^FAIL: ' <<<"$mutant_out"; then
+      fail "mutation '${mutant_name}' crashed the suite (exit ${mutant_rc}) without a failed assertion: $(tail -n 3 <<<"$mutant_out" | tr '\n' '|')"
+    else
+      killed=$((killed + 1))
+      echo "  killed: ${mutant_name} — $(grep -m1 '^FAIL: ' <<<"$mutant_out" | cut -c7-150)"
+    fi
+  done
+  echo "mutations killed: ${killed}/${#MUTATIONS[@]}"
+fi
 
 echo "watch-release-workflow.test.sh: failures=${failures}"
 [[ "$failures" -eq 0 ]]

@@ -254,9 +254,12 @@ an installer that needs a module can never be released ahead of the module it ne
 because installs resolve the newest release through the `releases/latest` redirect and
 take everything they download from that one release. The `release` job creates the
 release with `--latest=false`, uploads every asset (`install.sh`, each
-`install-lib-<name>.sh`, every bundle and the release bundles), and re-downloads and
-verifies `install.sh` and each module (cosign bundle plus a byte comparison against the
-tagged checkout). Only then does the separate `promote` job run
+`install-lib-<name>.sh`, every bundle and the release bundles), then re-downloads the
+published copies and verifies them. `install.sh` and every module are each checked with
+`cosign verify-blob` against their own bundle. The byte comparison against the tagged
+checkout (`install/lib/<name>.sh`) covers the **modules** only: `install.sh` is not
+byte-compared, its signature check against its bundle is the proof. Only then does the
+separate `promote` job run
 `gh release edit --latest`. A failed or partial run therefore leaves either no release
 or a non-latest one, and installs keep resolving the previous latest, which is complete.
 
@@ -279,10 +282,17 @@ Promotions are serialised by the job-level `watch-release-promote` group, so two
 overlapping releases never regress latest. After the edit it re-reads latest (up to three
 tries, a couple of seconds apart, so a briefly stale API read does not fail a good
 promotion) and fails the job unless the promoted tag, or a strictly newer one, is now
-latest. When no verified release is newer than latest, for example when re-dispatching an
-old tag to repair its assets, the tag is published but left non-latest. That does not
-fail the run; it is shown by a `::warning::`, a "`<tag>` published but NOT latest" section
-in the run summary and the job output `promoted=false`.
+latest. When latest exists and no verified release is newer than it, for example when
+re-dispatching an old tag to repair its assets, the tag is published but left non-latest.
+That is the **only** green skip: it does not fail the run, and is shown by a
+`::warning::`, a "`<tag>` published but NOT latest" section in the run summary and the job
+output `promoted=false`. Every other outcome where a release newer than latest does not
+become latest fails the job with an `::error::`: an edit that did not take effect, this
+run's own tag being newer than latest without being a verified candidate, a first release
+with nothing verified to promote, and a latest that cannot be read. An unreadable latest
+includes a successful answer with an empty tag; a `404` from `releases/latest` is the one
+legitimate "no latest release yet" (a latest that is not a `watch/v*` tag is treated as
+none, before and after the edit alike).
 
 Release runs are keyed by tag (`watch-release-<tag>`, never cancelled in progress), so a
 newer merge never cancels an older tag's release and several merges inside one release
@@ -301,6 +311,37 @@ so an interrupted re-run can leave the live `latest` briefly incomplete. Install
 closed during that window (a missing asset or bundle stops them before any change), and
 recovery is to re-dispatch until the run completes. Prefer cutting a new patch release
 over re-dispatching the live `latest`.
+
+**Dispatch only from `main`.** The `release` job's first step fails any
+`workflow_dispatch` whose `github.ref` is not `refs/heads/main` (a script check on
+`GITHUB_EVENT_NAME`/`GITHUB_REF`, not a step condition), before anything is signed or
+uploaded. The signing identity is the workflow file at the ref that ran it, and the
+installers' `--certificate-identity-regexp` accepts only `refs/heads/main` and
+`refs/tags/watch/vX.Y.Z`. A run dispatched from any other branch would sign under
+`.../watch-release.yml@refs/heads/<that-branch>`, and since the publish step replaces an
+existing release's assets with `--clobber` before verifying them, dispatching it for the
+tag that is currently `latest` would overwrite that live release with bundles every
+installer rejects. A tag push is the `push` event on a `refs/tags/watch/vX.Y.Z` ref, not a
+dispatch, and is unaffected. The workflow also has no step or job `if:` and no
+`continue-on-error` at all: every condition lives in a script that
+`.github/scripts/watch-release-workflow.test.sh` runs, so none of them can be weakened
+without a test failing.
+
+**Module layout.** The module globs (`install/lib/*.sh`) are not recursive, while the path
+filters (`install/**`) are. A `.sh` file in a nested directory under `install/lib` would
+be released without being signed, so the sign, publish and verify steps fail with an
+`::error::` when they find one. Keep modules directly in `install/lib/`.
+
+**Rolling back `latest`.** Because `promote` is convergent, moving `latest` back by hand is
+not enough: the next promote run would promote the highest marked release newer than the
+rolled-back `latest`, which is the release you just withdrew. So first delete the
+`release-verified.txt` asset from the withdrawn release (`gh release delete-asset <tag>
+release-verified.txt --yes`), then make the earlier release latest (`gh release edit
+<earlier-tag> --latest`). A release without its marker is never a promotion candidate, so
+the next promote run converges on the highest release that still carries one and is newer
+than the new `latest`: normally nothing (a green skip), or a later release if one was
+published and verified meanwhile. A re-dispatch of the withdrawn tag re-adds its marker
+once its assets verify, which makes it promotable again.
 
 **Limits (accepted).**
 - The keyless signature binds neither the asset name nor the tag. An attacker able to

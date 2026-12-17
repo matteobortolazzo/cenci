@@ -33,7 +33,9 @@ on:
 # land in watch-release-watch/vv1.2.3, a different group from the tag push for
 # the same release, so two runs for one tag could clobber each other's assets.
 # The version-bump dispatcher always sends a bare X.Y.Z, so the very first step
-# rejects any other dispatch input before anything is built or published.
+# rejects any other dispatch input before anything is built or published. That
+# step also rejects a dispatch from any ref but main: the installers accept only
+# the signing identities refs/heads/main and refs/tags/watch/vX.Y.Z.
 concurrency:
   group: watch-release-${{ github.event_name == 'workflow_dispatch' && format('watch/v{0}', github.event.inputs.version) || github.ref_name }}
   cancel-in-progress: false
@@ -52,15 +54,32 @@ jobs:
       # dispatch input to be a bare X.Y.Z, and nothing may run before this
       # rejects a value (leading "v", full tag, junk) that would put two runs
       # for one tag in different groups.
-      - name: Reject a dispatch version that is not a bare X.Y.Z
-        if: github.event_name == 'workflow_dispatch'
+      #
+      # A dispatch must also come from main. The publish step below replaces an
+      # existing release's assets (--clobber) before anything is verified, and a
+      # run dispatched from another branch signs under the identity
+      # .../watch-release.yml@refs/heads/<that-branch>, which the installers'
+      # --certificate-identity-regexp (refs/heads/main or refs/tags/watch/vX.Y.Z
+      # only) rejects: dispatching it for the tag that is currently latest would
+      # overwrite a live release's bundles with ones nothing can verify. A tag
+      # push is the push event on a refs/tags ref and is not a dispatch, so it is
+      # not affected. This is a script check, not a step `if:`, so the workflow
+      # has no conditional steps at all (the contract test enforces that).
+      - name: Reject a dispatch that is not from main with a bare X.Y.Z version
         env:
           # Env var only, never interpolated into the script (#626).
           VERSION_INPUT: ${{ github.event.inputs.version }}
         run: |
-          if [[ ! "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "::error::the dispatch version must be a bare X.Y.Z (no leading v, no watch/v prefix): a leading v lands in a different concurrency group than the tag push" >&2
-            exit 1
+          # GITHUB_EVENT_NAME and GITHUB_REF are set by the runner itself.
+          if [ "${GITHUB_EVENT_NAME:-}" = "workflow_dispatch" ]; then
+            if [ "${GITHUB_REF:-}" != "refs/heads/main" ]; then
+              echo "::error::a release dispatch must run from refs/heads/main (this one runs from ${GITHUB_REF:-none}): a run from any other ref signs under an identity the installers reject, and would replace a live release's assets with unverifiable ones" >&2
+              exit 1
+            fi
+            if [[ ! "$VERSION_INPUT" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::the dispatch version must be a bare X.Y.Z (no leading v, no watch/v prefix): a leading v lands in a different concurrency group than the tag push" >&2
+              exit 1
+            fi
           fi
 
       # The resolve step below runs a script from .github/scripts, so the repo
@@ -199,6 +218,15 @@ jobs:
           # sign, and the publish and verify steps below skip the modules the
           # same way. A tag whose install.sh does load modules but whose
           # checkout has none is a real failure, not a skip.
+          #
+          # The glob below is not recursive, but the release path filters
+          # (install/**) are: a module in a nested directory would be released
+          # without ever being signed. Fail instead (the publish and verify
+          # steps repeat this check, so no step can pass without it).
+          if [ -n "$(find install/lib -mindepth 2 -name '*.sh' -print -quit 2>/dev/null)" ]; then
+            echo "::error::install/lib holds a .sh file in a nested directory, but only install/lib/*.sh is signed, published and verified — move it up to install/lib/" >&2
+            exit 1
+          fi
           shopt -s nullglob
           modules=(install/lib/*.sh)
           shopt -u nullglob
@@ -262,6 +290,10 @@ jobs:
           # Library modules and their bundles (#1947). A tag that predates
           # install/lib has none, so the globs are expanded with nullglob only
           # here and an empty match simply adds nothing.
+          if [ -n "$(find install/lib -mindepth 2 -name '*.sh' -print -quit 2>/dev/null)" ]; then
+            echo "::error::install/lib holds a .sh file in a nested directory, but only install/lib/*.sh is signed, published and verified — move it up to install/lib/" >&2
+            exit 1
+          fi
           shopt -s nullglob
           modules=(install-lib-*.sh install-lib-*.sh.bundle)
           shopt -u nullglob
@@ -327,6 +359,10 @@ jobs:
           # bundle, byte-identical to the tagged file and verifiable with the
           # same regexp. A tag that predates install/lib has no modules and
           # verifies install.sh alone.
+          if [ -n "$(find install/lib -mindepth 2 -name '*.sh' -print -quit 2>/dev/null)" ]; then
+            echo "::error::install/lib holds a .sh file in a nested directory, but only install/lib/*.sh is signed, published and verified — move it up to install/lib/" >&2
+            exit 1
+          fi
           shopt -s nullglob
           modules=(install/lib/*.sh)
           shopt -u nullglob
@@ -397,7 +433,11 @@ jobs:
   # the next promote run converges on it, because v13 is published, verified
   # and the highest.
   # A promote skipped because nothing verified is newer than latest is loud
-  # (warning, step summary, promoted=false).
+  # (warning, step summary, promoted=false) and is the ONLY green skip. A
+  # promotion that does not take effect fails the job: a verified release newer
+  # than latest that does not become latest, a first release with no verified
+  # candidate, and a latest that cannot be read (an empty answer included; a 404
+  # is the one legitimate "no latest yet").
   promote:
     needs: release
     runs-on: ubuntu-latest
@@ -418,15 +458,26 @@ jobs:
           TAG: ${{ needs.release.outputs.tag }}
         run: |
           set -euo pipefail
-          # Print the current latest release tag, or nothing when there is no
-          # latest release yet (a 404). Any other failure fails the step: an
-          # unreadable latest must never be treated as "none".
+          # Print the current latest release tag as a watch/v* tag, or nothing
+          # when there is no latest release yet (a 404) or the latest release is
+          # not a watch/v* tag (it is not comparable). Any other failure,
+          # including a successful read that returns an empty tag, fails the
+          # step: an unreadable latest must never be treated as "none". The
+          # same function reads latest before and after the edit, so both reads
+          # are normalised alike.
           latest_tag() {
             local out err
             err="$(mktemp)" || { echo "::error::failed to create a temp file to read the latest release" >&2; return 1; }
             if out="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name 2>"$err")"; then
               rm -f "$err"
-              printf '%s' "$out"
+              case "$out" in
+                watch/v*) printf '%s' "$out" ;;
+                '')
+                  echo "::error::releases/latest answered without a tag_name — refusing to treat an unreadable latest release as none" >&2
+                  return 1
+                  ;;
+                *) echo "::notice::the current latest release (${out}) is not a watch/v* tag, so it is not comparable — treating it as no latest release" >&2 ;;
+              esac
               return 0
             fi
             if grep -q 'HTTP 404' "$err"; then
@@ -444,13 +495,6 @@ jobs:
           }
 
           latest="$(latest_tag)"
-          case "$latest" in
-            ''|watch/v*) ;;
-            *)
-              echo "::notice::the current latest release (${latest}) is not a watch/v* tag, so it is not comparable — treating it as no latest release"
-              latest=''
-              ;;
-          esac
 
           # Select the promotion target: the highest published, non-draft,
           # non-prerelease watch/vX.Y.Z release that carries the verified
@@ -484,6 +528,24 @@ jobs:
               echo "::notice::${TAG} is already the latest release — nothing to promote"
               echo "promoted=true" >> "$GITHUB_OUTPUT"
               exit 0
+            fi
+            # Nothing is selected, so nothing will be promoted. That is only
+            # acceptable when there is a latest release to leave in place and
+            # neither this run's tag nor any verified release is newer than it.
+            # Every other way of reaching here is a promotion that did not take
+            # effect and fails the job, as a failed edit does:
+            #   * latest is none: a first release must promote something, and
+            #     not even this run's own tag is a verified candidate;
+            #   * this run's own tag is newer than latest yet is not a verified
+            #     candidate (its marker is not visible), so latest would be left
+            #     behind a release this run just verified.
+            if [ -z "$latest" ]; then
+              echo "::error::there is no latest release yet and no verified watch/vX.Y.Z release was found to promote (this run published ${TAG}) — nothing became latest" >&2
+              exit 1
+            fi
+            if is_newer "$TAG" "$latest"; then
+              echo "::error::${TAG} is newer than the current latest release (${latest}) but is not a verified promotion candidate (no release-verified.txt marker found) — it did not become latest" >&2
+              exit 1
             fi
             # No verified release is newer than the current latest. That is a
             # legitimate run — re-dispatching an old tag to repair its assets
