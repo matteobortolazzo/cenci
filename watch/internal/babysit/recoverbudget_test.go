@@ -189,6 +189,61 @@ func TestRecoveryBudgetSettle(t *testing.T) {
 	})
 }
 
+// #1934: refund gives back one attempt a start never used. It keeps the next-retry
+// time (the retry stays spaced), never goes below 0, touches only its own key and
+// creates nothing for a PR that has no file.
+func TestRecoveryBudgetRefund(t *testing.T) {
+	t.Run("gives one attempt back and keeps the retry time", func(t *testing.T) {
+		e := newArmEnv(t)
+		e.mkdir()
+		b := openRecoveryBudget(e.dir)
+		for range 2 {
+			if err := b.record("o/r", "42", budgetNext); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := b.record("x/y", "42", budgetNext); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := b.refund("o/r", "42"); err != nil {
+			t.Fatalf("refund: %v", err)
+		}
+
+		got := requireAttempts(t, b, "o/r", "42", 1)
+		if !got.NextRetryAt.Equal(budgetNext) {
+			t.Errorf("next retry = %v, want %v kept", got.NextRetryAt, budgetNext)
+		}
+		requireAttempts(t, b, "x/y", "42", 1)
+	})
+
+	t.Run("never goes below 0", func(t *testing.T) {
+		e := newArmEnv(t)
+		e.mkdir()
+		b := openRecoveryBudget(e.dir)
+		if err := b.record("o/r", "42", budgetNext); err != nil {
+			t.Fatal(err)
+		}
+		for range 3 {
+			if err := b.refund("o/r", "42"); err != nil {
+				t.Fatalf("refund: %v", err)
+			}
+		}
+		requireAttempts(t, b, "o/r", "42", 0)
+	})
+
+	t.Run("an absent file stays absent", func(t *testing.T) {
+		e := newArmEnv(t)
+		e.mkdir()
+		if err := openRecoveryBudget(e.dir).refund("o/r", "42"); err != nil {
+			t.Fatalf("refund: %v", err)
+		}
+		if _, err := os.Stat(budgetFile(e.dir, "o/r", "42")); !os.IsNotExist(err) {
+			t.Errorf("refund created the attempt file (stat err %v)", err)
+		}
+	})
+}
+
 // P22: an unreadable or untrusted attempt file blocks that PR with the fixed
 // `recovery budget unreadable` on every method, is never reset or rewritten (bytes
 // and mode unchanged), and does not affect another PR in the same directory.
@@ -262,6 +317,7 @@ func TestRecoveryBudgetRefusesAnUntrustedFileForThatPRAlone(t *testing.T) {
 				{"read", func() error { _, err := b.read("o/r", "42"); return err }},
 				{"record", func() error { return b.record("o/r", "42", budgetNext) }},
 				{"settle", func() error { return b.settle("o/r", "42", budgetRec(supConfirmed, selfProc(), "o/r", 42)) }},
+				{"refund", func() error { return b.refund("o/r", "42") }},
 			}
 			for _, c := range calls {
 				if err := c.call(); !errors.Is(err, errRecoveryBudgetUnreadable) || err.Error() != "recovery budget unreadable" {

@@ -1,6 +1,7 @@
 package babysit
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/selfexe"
 )
 
 const fixCap = 3
@@ -562,6 +564,62 @@ var command = func(name string, args ...string) ([]byte, error) { return exec.Co
 // t.Cleanup).
 var startSupervisor = defaultStartSupervisor
 
+// resolveSupervisorExe is the injectable seam over selfexe.Resolve (#1934): the binary
+// a recovery start runs as the supervisor. It is not os.Args[0], which names a deleted
+// path once a plugin refresh removes the daemon's own cache directory, so recoverStale
+// resolves it before it claims, admits or records anything and hands it to startClaimed.
+var resolveSupervisorExe = selfexe.Resolve
+
+// supervisorEnvStripKeys are the environment variables a supervisor child must never
+// inherit, shared by every spawn (the host arm, a re-arm and a recovery start in runWith,
+// and the daemon's forwarded-arm spawn through ScrubSupervisorEnv) so the lists cannot
+// drift (#1095 auto-adopted answer #8): CENCI_SANDBOX would make babysit.Run re-forward to
+// the daemon again (an arm->spawn->arm loop), and CENCI_BABYSIT_SUPERVISOR would make the
+// child run its tick loop in the foreground instead of detaching.
+//
+// #1786 adds the names the child could otherwise read. The launch ID names
+// (CENCI_LAUNCH_ID, CENCI_RUN_LAUNCH_ID) are bearer values that must never reach the
+// child, where they would pick its origin from the spawner's own launch rather than the
+// request's recorded fingerprint. The supervisor handoff names (CENCI_BABYSIT_GENERATION,
+// CENCI_BABYSIT_REPO) would let a spawner started from an environment that carries them
+// hand the child a record to confirm: each spawn appends its own handoff (or none)
+// after the scrub, so nothing inherited may skip either step. #1934 applies this to
+// every spawn: a daemon autostarted by a hook can carry another launch's ID.
+var supervisorEnvStripKeys = []string{
+	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
+	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
+	envGeneration, envRepo,
+}
+
+// ScrubSupervisorEnv returns env (an os.Environ()-shaped slice) with every key in
+// supervisorEnvStripKeys removed. It never changes env.
+func ScrubSupervisorEnv(env []string) []string {
+	scrubbed := make([]string, 0, len(env))
+	for _, kv := range env {
+		if !slices.ContainsFunc(supervisorEnvStripKeys, func(key string) bool { return strings.HasPrefix(kv, key+"=") }) {
+			scrubbed = append(scrubbed, kv)
+		}
+	}
+	return scrubbed
+}
+
+// maxStateBytes is the most readStateStrict reads of one state file (#1934): 4 MiB. The
+// state holds bookkeeping lists and maps keyed by PR comment; at the fetch-page ceiling
+// an organic state reaches about 0.93 MiB (unbounded attestations, unpruned addressed
+// keys), so 4 MiB leaves roughly four times that headroom. A supervisor that wrote
+// more has gone wrong, and every scan and every cap count re-reads the file.
+const maxStateBytes = 4 << 20
+
+// errStateRefused marks a state file readStateStrict refused to read: a symlink, a
+// file not owned by this user, one that group or other can write, or one over
+// maxStateBytes. It is not a decode failure and never ErrNotExist,
+// so a caller can tell a file it must not touch from a corrupt one it may discard.
+var errStateRefused = errors.New("refused")
+
+// errNotRegularState is the plain read error for a state path that is a directory,
+// FIFO or other non-regular file (#1850): unreadable, but not a refusal.
+var errNotRegularState = errors.New("not a regular file")
+
 func defaultStartSupervisor(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
@@ -598,6 +656,10 @@ type ArmResult struct {
 	ownerPID int
 	logPath  string
 	recovery bool
+	// spawned is set once the supervisor process was started (#1934): a recovery whose
+	// start failed before that point used none of its attempt, one that failed after
+	// it may have a child running or crash-looping and keeps it.
+	spawned bool
 }
 
 // Env names the arming parent hands the detached supervisor so it can confirm its
@@ -736,8 +798,11 @@ func Arm(o Options) (ArmResult, error) {
 // refused with no write and no spawn. A start that then fails (the process cannot
 // start, the child exits unconfirmed, the wait runs out) leaves the record pending,
 // never refused or stopped, so a later claim can start again. The caller records
-// the attempt in the recovery budget before calling.
-func startClaimed(o Options, repo string, gen int64) (ArmResult, error) {
+// the attempt in the recovery budget before calling, and gives it back when the
+// result's spawned is false: nothing ran. exe is the binary the supervisor runs as
+// (the caller resolved it with resolveSupervisorExe before claiming anything);
+// empty keeps os.Args[0].
+func startClaimed(o Options, repo string, gen int64, exe string) (ArmResult, error) {
 	res := ArmResult{PR: prNumber(o.PR), Repo: repo, Generation: gen, Where: WhereHost}
 	if o.Once || os.Getenv("CENCI_BABYSIT_SUPERVISOR") != "" || os.Getenv("CENCI_SANDBOX") == "1" {
 		return refusedArm(res, reasonRecoveryHostOnly)
@@ -753,7 +818,7 @@ func startClaimed(o Options, repo string, gen int64) (ArmResult, error) {
 	if !exists || rec.Generation != gen || rec.State != supRequested {
 		return refusedArm(res, reasonClaimMovedOn)
 	}
-	started, err := runWith(o, armStart{repo: repo, claimed: gen})
+	started, err := runWith(o, armStart{repo: repo, claimed: gen, exe: exe})
 	if err != nil && started.Outcome == "" {
 		started, _ = refusedArm(res, reasonNotStarted)
 	}
@@ -763,7 +828,8 @@ func startClaimed(o Options, repo string, gen int64) (ArmResult, error) {
 // startRecovery starts a supervisor over pr's recorded state file for the claim at
 // gen (#1848): its recorded agent, interval and launch target, so every budget and
 // hold the file carries survives the restart. A missing, unreadable or stopped state
-// refuses the start with nothing written.
+// refuses the start with nothing written. It runs the supervisor as os.Args[0]: the
+// scan resolves its own binary and calls startClaimed itself (#1934).
 func startRecovery(dir, repo, pr string, gen int64) (ArmResult, error) {
 	res := ArmResult{PR: prNumber(pr), Repo: repo, Generation: gen, Where: WhereHost}
 	if _, _, err := supervisionKey(repo, pr); err != nil {
@@ -773,7 +839,7 @@ func startRecovery(dir, repo, pr string, gen int64) (ArmResult, error) {
 	if err != nil || stoppedFeedbackOnly(s) {
 		return refusedArm(res, reasonStateRefused)
 	}
-	return startClaimed(recordedOptions(dir, pr, s), repo, gen)
+	return startClaimed(recordedOptions(dir, pr, s), repo, gen, "")
 }
 
 func prNumber(pr string) int {
@@ -936,9 +1002,12 @@ func procOf(pid int) procID {
 // child or a `--once` invocation that already carries --session/--dir never
 // re-resolves. Dir falls back from an explicit flag to `git rev-parse
 // --show-toplevel` to os.Getwd(), computed independently of (and stored
-// separately from) RepoRoot. When no session can be resolved at all (armed
-// outside tmux), arming must still succeed -- this only warns to stderr and
-// returns an empty session, which launch() later gates on (AC 6).
+// separately from) RepoRoot. An explicit relative Dir is made absolute here (#1934),
+// where the arming parent and the detached child both resolve it, so the recorded
+// LaunchDir is the directory the arm named and a recovery can use it. When no
+// session can be resolved at all (armed outside tmux), arming must still succeed --
+// this only warns to stderr and returns an empty session, which launch() later gates
+// on (AC 6).
 //
 // The socket (#1431) is the explicit --tmux-socket value when given. Otherwise,
 // for a session resolved from the arming pane, it is the first field of $TMUX:
@@ -959,6 +1028,15 @@ func resolveLaunchTarget(o Options) (session, socket, dir string) {
 		}
 	}
 	dir = strings.TrimSpace(o.Dir)
+	if dir != "" && !filepath.IsAbs(dir) {
+		// #1934: the recorded directory outlives the shell that gave it, and a recovery
+		// start treats one that is not absolute as gone, so a relative --dir is recorded
+		// as the directory it named when the arm ran. An Abs that fails (no working
+		// directory) keeps the relative text, which recovery then reads as gone.
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+	}
 	if dir == "" {
 		dir = gitToplevel()
 		if dir == "" {
@@ -1026,10 +1104,13 @@ func run(o Options) (ArmResult, error) { return runWith(o, armStart{}) }
 // armStart is what a caller that already knows more than `cenci babysit <pr>` does
 // hands the arming branch. A set repo is used instead of a `gh repo view`; a set
 // claimed is a recovery claim already written at that generation (#1848), so the
-// request step is skipped and the supervisor confirms exactly that generation.
+// request step is skipped and the supervisor confirms exactly that generation. A set
+// exe is the binary the supervisor is started as (#1934: the recovery start's
+// selfexe.Resolve result); empty is os.Args[0], as every other start has always run it.
 type armStart struct {
 	repo    string
 	claimed int64
+	exe     string
 }
 
 // runWith is run with an explicit repository and, for recovery, an already-claimed
@@ -1222,8 +1303,10 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 		if socket != "" {
 			argv = append(argv, "--tmux-socket", socket)
 		}
-		cmd := exec.Command(os.Args[0], argv...)
-		cmd.Env = append(os.Environ(), "CENCI_BABYSIT_SUPERVISOR=1", envGeneration+"="+strconv.FormatInt(res.Generation, 10), envRepo+"="+repo)
+		cmd := exec.Command(cmp.Or(start.exe, os.Args[0]), argv...)
+		// Every spawn is scrubbed (#1934): the inherited launch IDs and handoff values
+		// never reach the child, which gets only the handoff appended here.
+		cmd.Env = append(ScrubSupervisorEnv(os.Environ()), "CENCI_BABYSIT_SUPERVISOR=1", envGeneration+"="+strconv.FormatInt(res.Generation, 10), envRepo+"="+repo)
 		cmd.Stdin = nil
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
@@ -1252,6 +1335,7 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 		// across Start(); the child keeps writing to the same underlying file
 		// via its own inherited descriptor.
 		_ = logFile.Close()
+		res.spawned = true
 		if cmd.Process != nil {
 			if err := sup.spawned(repo, o.PR, res.Generation, procOf(cmd.Process.Pid)); err != nil {
 				fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: could not record the supervisor process: %v\n", o.PR, err)
@@ -2738,6 +2822,11 @@ func readStrictForRun(path string) (State, error) {
 		migrateState(&s)
 		return s, nil
 	}
+	if errors.Is(err, errStateRefused) {
+		// `stop` keeps a file the reader refused (it may belong to a live supervisor),
+		// so the recovery is by hand: look at it, then remove it.
+		return State{}, fmt.Errorf("%s: %w; check the file and remove it by hand if it is not a babysit state", reasonStateUnreadable, err)
+	}
 	if err != nil {
 		return State{}, fmt.Errorf("%s: %w; `cenci babysit stop` removes the file if it cannot be recovered", reasonStateUnreadable, err)
 	}
@@ -2750,27 +2839,63 @@ func readStrictForRun(path string) (State, error) {
 // decoding failed midway, exactly what load returns -- plus the read or decode
 // error, which names path.
 //
-// The file is opened non-blocking and must be a regular file (#1850): a FIFO named
-// like a state file would otherwise hang the reader, and the daemon's live-supervisor
+// The file is trusted as the supervision record and the recovery attempt file are
+// (#1934): trustedFile first (a regular file owned by the uid with no group or other
+// write bit; a symlink is neither), then an open with O_NOFOLLOW whose own fd is
+// checked again, which closes the gap between the Lstat and the open, and a read
+// capped at maxStateBytes. It is also opened non-blocking (#1850): a FIFO named like
+// a state file would otherwise hang the reader, and the daemon's live-supervisor
 // count reads every state file under its reservation mutex.
+//
+// A file refused for any of those reasons (a symlink, a regular file owned by another
+// uid or writable by group or other, one over the cap) returns an error that names
+// path and wraps errStateRefused, never fs.ErrNotExist (an absent path still does, so
+// "no state" and "a state I must not read" stay apart) and never a decode error. A
+// refusal is not "unreadable, so discard it": the file may belong to a live supervisor,
+// so no caller removes or rewrites it (stopRepoOwned keeps it and fails; every other
+// reader reports the PR as unreadable). A directory, FIFO or other non-regular file is
+// the older plain "not a regular file" error: nothing a supervisor wrote, so the host
+// stop's documented removal of an unreadable state still applies to it.
 func readStateStrict(path string) (State, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if !trustedFile(path) {
+		if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return State{}, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)
+		}
+		return State{}, refusedState(path, "a symlink, or not owned by this user, or writable by group or other")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return State{}, refusedState(path, "a symlink")
+	}
 	if err != nil {
 		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
-	if err == nil && !info.Mode().IsRegular() {
-		err = errors.New("not a regular file")
-	}
 	if err != nil {
 		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
 	}
-	b, err := io.ReadAll(f)
+	if !info.Mode().IsRegular() {
+		return State{}, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)
+	}
+	// The same owner and mode rule on the open file, so a swap between the Lstat and
+	// the open cannot slip a file past it.
+	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != supervisionUID() || info.Mode().Perm()&0o022 != 0 {
+		return State{}, refusedState(path, "not owned by this user, or writable by group or other")
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	if err != nil {
 		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
+	}
+	if len(b) > maxStateBytes {
+		return State{}, refusedState(path, "larger than 4 MiB")
 	}
 	return decodeStateStrict(path, b)
+}
+
+// refusedState is readStateStrict's refusal: path, why, and errStateRefused.
+func refusedState(path, why string) error {
+	return fmt.Errorf("read babysit state %s: %w", path, fmt.Errorf("%w: %s", errStateRefused, why))
 }
 
 // decodeStateStrict is readStateStrict's decode step over bytes the caller
@@ -2901,6 +3026,12 @@ func Stop(pr, explicit string) error {
 		return err
 	}
 	gonePID, err := stopRepo(repo, pr, dir, false)
+	if errors.Is(err, ErrStateUnreadable) {
+		// #1934: the host lenient read removes an undecodable state, so this is a file
+		// the reader refused and stop kept: name it, as host `status` does, so the
+		// operator can look at it.
+		return unreadableStateError(statePath(dir, repo, cleanPR), err)
+	}
 	if err != nil {
 		return err
 	}
@@ -2915,8 +3046,9 @@ func Stop(pr, explicit string) error {
 // directory (explicit, or the default), skipping the gh repository lookup
 // Stop does: the host daemon calls it with a repo it already validated. It
 // signals the recorded PID only after processOwned verifies it, then removes
-// the state file. Unlike the host CLI's Stop, which keeps treating an
-// unreadable state as empty, it reads the state strictly: a container-driven
+// the state file. Unlike the host CLI's Stop, which keeps treating a corrupt
+// or non-regular state as empty (a file the reader refuses, #1934, is kept in
+// both), it reads the state strictly: a container-driven
 // stop must never report success for a supervisor it could not identify.
 // A recorded PID has three outcomes (#1490): owned and live (SIGTERM, then the
 // state is removed), gone (processGone proved ESRCH: nothing is signalled, the
@@ -2942,8 +3074,9 @@ func StopForwarded(repo, pr, explicit string) error {
 }
 
 // stopRepo is StopRepo with the state read mode chosen by strict. The host
-// CLI passes false to keep its pre-#1390 handling of an unreadable state
-// byte for byte (#1390 P34). It returns the recorded PID when it was gone, so
+// CLI passes false to keep its pre-#1390 handling of a corrupt or non-regular
+// state byte for byte (#1390 P34); a file the reader refuses (#1934) is kept
+// in both modes. It returns the recorded PID when it was gone, so
 // the host Stop can note the cleared stale state and StopRepo stays silent;
 // otherwise 0.
 func stopRepo(repo, pr, explicit string, strict bool) (gonePID int, err error) {
@@ -2965,12 +3098,18 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 			recordStopped(dir, repo, cleanPR)
 		}
 	}()
-	// The host CLI reads leniently: an unreadable file is the documented recovery
+	// The host CLI reads leniently: an undecodable file is the documented recovery
 	// case for `stop`, so it is removed below instead of kept. The daemon's
-	// container-driven stop reads strictly and keeps it.
+	// container-driven stop reads strictly and keeps it. A file the reader refused
+	// (#1934: a symlink, not owned or group/other-writable, over 4 MiB) is neither: it
+	// may belong to a live supervisor, so stop fails on it in both modes before any
+	// signal, removal or rewrite, and leaves it where it is.
 	s, rerr := readStateStrict(path)
 	if errors.Is(rerr, os.ErrNotExist) {
 		return 0, &classifiedError{class: ErrNoSupervisor, msg: fmt.Sprintf("no supervisor found for PR #%s", pr)}
+	}
+	if errors.Is(rerr, errStateRefused) {
+		return 0, &classifiedError{class: ErrStateUnreadable, cause: rerr, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
 	}
 	unreadable := rerr != nil
 	if unreadable && strict {
@@ -2999,7 +3138,7 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 			switch {
 			case errors.Is(e, os.ErrNotExist):
 				return 0, nil // it finished (MERGED/CLOSED) and removed its own state
-			case e != nil && strict:
+			case e != nil && (strict || errors.Is(e, errStateRefused)):
 				return 0, &classifiedError{class: ErrStateUnreadable, cause: e, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
 			case e != nil:
 				unreadable = true

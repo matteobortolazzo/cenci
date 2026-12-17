@@ -95,7 +95,8 @@ func (b *recoveryBudgetStore) read(repo, pr string) (recoveryAttempts, error) {
 
 // record consumes one launch and stores next as the earliest time of the next one. Once
 // maxRecoveryLaunches are spent it returns errRecoveryBudgetExhausted and writes
-// nothing; read still reports the persisted count.
+// nothing; read still reports the persisted count. A start that then spawns nothing
+// gives the launch back with refund.
 func (b *recoveryBudgetStore) record(repo, pr string, next time.Time) error {
 	exhausted := false
 	err := b.update(repo, pr, func(a recoveryAttempts) (recoveryAttempts, bool) {
@@ -128,6 +129,23 @@ func (b *recoveryBudgetStore) settle(repo, pr string, rec supervisionRecord) err
 	}
 	return b.update(repo, pr, func(a recoveryAttempts) (recoveryAttempts, bool) {
 		return recoveryAttempts{}, !a.zero()
+	})
+}
+
+// refund gives back one attempt record consumed for a start that spawned nothing
+// (#1934), never going below 0. The next-retry time record stored stays, so the retry
+// is still spaced. A file that is absent or already at 0 is not touched (nothing is
+// created), and an unreadable one is never rewritten.
+func (b *recoveryBudgetStore) refund(repo, pr string) error {
+	// A lock-free look first, so refunding an absent file creates nothing.
+	if a, err := b.read(repo, pr); err != nil || a.Attempts == 0 {
+		return err
+	}
+	return b.update(repo, pr, func(a recoveryAttempts) (recoveryAttempts, bool) {
+		if a.Attempts == 0 {
+			return a, false
+		}
+		return recoveryAttempts{Attempts: a.Attempts - 1, NextRetryAt: a.NextRetryAt}, true
 	})
 }
 
