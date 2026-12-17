@@ -23,11 +23,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
@@ -214,6 +214,40 @@ func requireNoClaimNoAttempt(t *testing.T, home string, recordBefore []byte) {
 	}
 }
 
+// pendingReport is the report of one PR whose arm is still in progress.
+func pendingReport() babysit.RecoveryReport {
+	return babysit.RecoveryReport{Pending: 1, Entries: []babysit.RecoveryEntry{
+		{Repo: "o/r", PR: "41", Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}
+}
+
+// emptyReport is the report of a scan that found no supervisor: an empty, non-nil
+// entries list.
+func emptyReport() babysit.RecoveryReport {
+	return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}
+}
+
+// firstGoodThenHang is a scan seam whose first call returns pendingReport and whose
+// every later call hangs until release is closed, ignoring its context as a hung gh
+// call does, then returns emptyReport. calls counts the scans started; hung receives
+// one value (never blocking the scan) once a scan after the first has started, just
+// before it waits on release.
+func firstGoodThenHang(release <-chan struct{}) (scan func(context.Context) (babysit.RecoveryReport, error), calls *atomic.Int32, hung <-chan struct{}) {
+	calls = new(atomic.Int32)
+	hungCh := make(chan struct{}, 1)
+	scan = func(context.Context) (babysit.RecoveryReport, error) {
+		if calls.Add(1) == 1 {
+			return pendingReport(), nil
+		}
+		select {
+		case hungCh <- struct{}{}:
+		default:
+		}
+		<-release
+		return emptyReport(), nil
+	}
+	return scan, calls, hungCh
+}
+
 // -- P15: the report becomes the snapshot's summary --------------------------
 
 func TestBabysitRecovery_ReportBecomesTheSnapshotSummary(t *testing.T) {
@@ -229,7 +263,7 @@ func TestBabysitRecovery_ReportBecomesTheSnapshotSummary(t *testing.T) {
 		reports []babysit.RecoveryReport
 		want    string
 	}{
-		{"no supervisors is an empty array", []babysit.RecoveryReport{{Entries: []babysit.RecoveryEntry{}}}, empty},
+		{"no supervisors is an empty array", []babysit.RecoveryReport{emptyReport()}, empty},
 		{"a report with nil entries is still an empty array", []babysit.RecoveryReport{{}}, empty},
 		{"recovered entries are counted but not listed", []babysit.RecoveryReport{{Pending: 1, Recovered: 1, Blocked: 1,
 			Entries: []babysit.RecoveryEntry{pending, recovered, blocked}}},
@@ -237,7 +271,7 @@ func TestBabysitRecovery_ReportBecomesTheSnapshotSummary(t *testing.T) {
 				`{"repo":"o/r","pr":"41","outcome":"pending","reason":"arm in progress","nextAction":"wait"},` +
 				`{"repo":"o/r","pr":"43","outcome":"blocked","reason":"launch target missing","nextAction":"cenci babysit reset 43"}]}`},
 		{"the latest scan replaces the one before", []babysit.RecoveryReport{
-			{Recovered: 1, Entries: []babysit.RecoveryEntry{recovered}}, {Entries: []babysit.RecoveryEntry{}}}, empty},
+			{Recovered: 1, Entries: []babysit.RecoveryEntry{recovered}}, emptyReport()}, empty},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,7 +367,7 @@ func TestBabysitRecovery_ScansAtLoopStartThenEveryInterval(t *testing.T) {
 	counting := func(scans *atomic.Int32) func(context.Context) (babysit.RecoveryReport, error) {
 		return func(context.Context) (babysit.RecoveryReport, error) {
 			scans.Add(1)
-			return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
+			return emptyReport(), nil
 		}
 	}
 	t.Run("the startup scan comes before the first tick", func(t *testing.T) {
@@ -378,7 +412,7 @@ func (b *blockingScan) scan(context.Context) (babysit.RecoveryReport, error) {
 	if b.calls.Add(1) == 1 {
 		<-b.gate
 	}
-	return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
+	return emptyReport(), nil
 }
 
 // At most one scan is in flight: ticks that arrive while one runs start nothing.
@@ -452,18 +486,9 @@ func TestBabysitRecovery_AnOverrunningScanIsLoggedOnceAndMarksTheSummaryStale(t 
 	buf := captureLog(t)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	hung := make(chan struct{}, 1)
-	var calls atomic.Int32
+	scan, calls, hung := firstGoodThenHang(release)
 	d := newLoopDaemon(t)
-	d.babysitRecover = func(context.Context) (babysit.RecoveryReport, error) {
-		if calls.Add(1) == 1 {
-			return babysit.RecoveryReport{Pending: 1, Entries: []babysit.RecoveryEntry{
-				{Repo: "o/r", PR: "41", Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}, nil
-		}
-		hung <- struct{}{}
-		<-release
-		return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
-	}
+	d.babysitRecover = scan
 	// The loop's steps are driven by hand over an injected clock, so no wall-clock
 	// timing decides whether a scan counts as an overrun.
 	d.runOffLoop = func(_ time.Duration, fn func(context.Context)) { go fn(context.Background()) }
@@ -530,16 +555,9 @@ func TestBabysitRecovery_TheLoopTickReachesTheOverrunCheck(t *testing.T) {
 	log.SetOutput(sink)
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
-	var calls atomic.Int32
+	scan, calls, _ := firstGoodThenHang(release)
 	d := newLoopDaemon(t)
-	d.babysitRecover = func(context.Context) (babysit.RecoveryReport, error) {
-		if calls.Add(1) == 1 {
-			return babysit.RecoveryReport{Pending: 1, Entries: []babysit.RecoveryEntry{
-				{Repo: "o/r", PR: "41", Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}, nil
-		}
-		<-release
-		return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
-	}
+	d.babysitRecover = scan
 
 	var seen time.Time // when the overrun line first appeared, then a grace for any extra ticks
 	runLoop(t, d, func() bool {
@@ -570,12 +588,11 @@ func TestBabysitRecovery_TimedOutScanKeepsTheSummaryAndMarksItStale(t *testing.T
 		calls++
 		switch calls {
 		case 1:
-			return babysit.RecoveryReport{Pending: 1, Entries: []babysit.RecoveryEntry{
-				{Repo: "o/r", PR: "41", Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}, nil
+			return pendingReport(), nil
 		case 2:
 			return babysit.RecoveryReport{}, context.DeadlineExceeded
 		}
-		return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
+		return emptyReport(), nil
 	})
 	pending := wantEntry{"o/r", "41", "pending", "arm in progress"}
 
@@ -645,8 +662,7 @@ func TestBabysitRecovery_APanickingScanKeepsThePreviousSummaryMarkedStale(t *tes
 		if calls == 2 {
 			panic(recoveryPanicValue)
 		}
-		return babysit.RecoveryReport{Pending: 1, Entries: []babysit.RecoveryEntry{
-			{Repo: "o/r", PR: "41", Outcome: babysit.RecoveryPending, Reason: "arm in progress", NextAction: "wait"}}}, nil
+		return pendingReport(), nil
 	})
 
 	mustScan(t, d)
@@ -925,14 +941,7 @@ func TestBabysitRecovery_AFIFOStateFileNeverHoldsTheReservationMutex(t *testing.
 	host := installRecoveryHost(t)
 	seedLost(t, home, "o/r", 42)
 	fifo := filepath.Join(home, "cenci", "babysit", "0123456789ab-7.json")
-	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { // releases a reader stuck opening it, so a red run cannot leak it
-		if f, err := os.OpenFile(fifo, os.O_RDWR, 0); err == nil {
-			_ = f.Close()
-		}
-	})
+	exectest.MakeFIFO(t, fifo)
 	d := realRecoveryDaemon(t)
 
 	ran := make(chan bool, 1)
@@ -1154,7 +1163,7 @@ func TestBabysitRecovery_PersistsTheFullSummaryOnChangeAndOnStale(t *testing.T) 
 		case 3:
 			return babysit.RecoveryReport{}, context.DeadlineExceeded
 		}
-		return babysit.RecoveryReport{Entries: []babysit.RecoveryEntry{}}, nil
+		return emptyReport(), nil
 	})
 
 	mustScan(t, d)

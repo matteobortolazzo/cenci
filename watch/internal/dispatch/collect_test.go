@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/planfile"
 )
@@ -1116,14 +1116,7 @@ func plantStateFifo(t *testing.T, dir string, number int) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(pipelineDir, strconv.Itoa(number)+".json")
-	if err := syscall.Mkfifo(path, 0o600); err != nil {
-		t.Fatalf("mkfifo %s: %v", path, err)
-	}
-	t.Cleanup(func() {
-		if w, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NONBLOCK, 0); err == nil {
-			_ = w.Close()
-		}
-	})
+	exectest.MakeFIFO(t, path)
 }
 
 // returnsWithin runs fn and fails the test when it has not returned within d.

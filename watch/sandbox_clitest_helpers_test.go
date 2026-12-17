@@ -769,6 +769,33 @@ func batchEnv(t *testing.T, fakeDir, assets string) []string {
 	)
 }
 
+// requireUsageExit2NoRuntime runs `cenci <args...>` against the scripted fake
+// runtimes from a non-git cwd and fails the test unless the command is a usage
+// error: it must exit with code 2 and must not have invoked the container
+// runtime at all. Every failure message names the argv.
+func requireUsageExit2NoRuntime(t *testing.T, args ...string) {
+	t.Helper()
+	fakeDir := t.TempDir()
+	callLog := writeScriptedRuntimes(t, fakeDir)
+	assets := writeAssetFixture(t)
+
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = batchEnv(t, fakeDir, assets)
+	cmd.Dir = t.TempDir()
+	output, err := cmd.CombinedOutput()
+
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("%v: expected *exec.ExitError, got %T: %v\n%s", args, err, err, output)
+	}
+	if exitErr.ExitCode() != 2 {
+		t.Errorf("%v: exit code = %d, want 2\n%s", args, exitErr.ExitCode(), output)
+	}
+	if lines := callLogLines(t, callLog); len(lines) > 0 {
+		t.Errorf("%v: expected no runtime calls on a usage error, got:\n%s", args, strings.Join(lines, "\n"))
+	}
+}
+
 // callLogLines reads the shared runtime call log (missing file = no calls).
 func callLogLines(t *testing.T, path string) []string {
 	t.Helper()
