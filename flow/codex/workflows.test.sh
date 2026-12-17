@@ -1468,7 +1468,7 @@ test "$count" -ge 5 || fail "Codex agent templates"
 # Codex skips pending or untrusted plugin hooks, so every MUTATING Codex surface
 # runs codex/guard-canary.sh after project-core's configured-repo check and
 # before its first mutation. Extend this list when adding a mutating companion.
-MUTATING_CODEX=(implement address-review refactor ci-repair babysit-attention refine configure maintain sync orchestrate)
+MUTATING_CODEX=(implement address-review refactor ci-repair babysit-attention refine configure maintain sync orchestrate close)
 CANARY_REF='codex/guard-canary.sh'
 REPO_ROOT="$(cd "${ROOT}/.." && pwd)"
 
@@ -1592,6 +1592,10 @@ sync_md="${ROOT}/skills/sync/codex.md"
 assert_before "$sync_md" "sync canary after project-core" 'Read `project-core`' "$CANARY_REF"
 assert_before "$sync_md" "sync canary before the inventory checkpoint" "$CANARY_REF" 'Checkpoint the worktree inventory'
 assert_before "$sync_md" "sync canary before the fetch" "$CANARY_REF" 'fetch in the root agent'
+# close: after the Confirm gate and before close-parent.sh, its only GitHub-mutating step
+close_md="${ROOT}/skills/close/codex.md"
+assert_before "$close_md" "close canary after the confirm gate" 'confirm via the client' "$CANARY_REF"
+assert_before "$close_md" "close canary before close-parent.sh" "$CANARY_REF" 'skills/close/scripts/close-parent.sh'
 orchestrate_md="${ROOT}/skills/orchestrate/codex.md"
 order_in "orchestrate guards the shared procedure and its sandbox launch" "$(normalize "$orchestrate_md")" \
   'codex/require-runtime.sh' 'Read `project-core`' "$CANARY_REF" 'CANARY_STATUS=active' \

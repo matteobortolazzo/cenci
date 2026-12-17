@@ -11,9 +11,7 @@ GitHub Issues for tracking. GitHub for code and PRs.
 - Multi-phase pipeline safety: a mandatory-restart rule must document recovery/idempotency for every downstream step, and any safety rule reused on a new automated path must be re-evaluated for its new risk profile. See `docs/pipeline-safety.md`.
 - Read `docs/shell-scripting-gotchas.md` before writing verification-critical shell commands, jq fallback chains, or grep-based contract tests. A fail-closed bugfix's own newly-introduced code is itself security-critical and needs the same review rigor as the bug it fixes (#812).
 - Every flow-posted comment opens with a blockquoted cenci attribution banner; every flow-posted **issue** comment also carries a distinct `<!-- cenci-<kind> -->` marker on its own non-blockquoted line. See `docs/comment-attribution.md`.
-- When adding a new instruction touching an existing security/restrictive rule, state precedence for any conflict (e.g., "post verbatim" vs. "never quote sensitive material") and audit every field on that posting path for the same scope — do not restrict only the field the ticket names. (#979)
-- When a procedural doc restates a rule at multiple sites (established pattern, e.g., four restatement points) and you refine the rule, update all sites — not just the one you're currently editing. (#979)
-- When adding a safety-critical rule that competes with capacity limits (e.g., a "confirm/overrule" question within a 6-question cap), explicitly define anti-starvation logic or priority — never allow such a feature to be silently squeezed out when the cap is exhausted. (#979)
+- Changing a safety/restrictive rule in a procedural doc: state conflict precedence, update every restatement site, and define priority under capacity limits — see `docs/skill-authoring.md` (#979).
 
 ## Build & Test
 
@@ -25,7 +23,7 @@ CLI grammar, alias, env-var, and naming conventions: `<repo-root>/docs/cli-conve
 Git workflow (branching, commits, PRs, versioning, PR size): `<repo-root>/docs/git-workflow.md`.
 On-demand topic docs live at `docs/`:
 - `docs/board-labels.md` — the board lifecycle labels (color, description, applier) in one table, and the ensure-then-add procedure every skill that creates a label follows; read before adding or changing a label or a `gh label create` literal
-- `docs/skill-authoring.md` — the three client surfaces (Claude Code `SKILL.md`, Codex `codex.md`, OpenCode `PORTABLE_SKILLS`) every skill change must reconcile before it is finished; and writing skills that generate/regenerate files, especially with external-sourced values
+- `docs/skill-authoring.md` — the three client surfaces (Claude Code `SKILL.md`, Codex `codex.md`, OpenCode `PORTABLE_SKILLS`) every skill change must reconcile before it is finished; writing skills that generate/regenerate files, especially with external-sourced values; and changing a safety/restrictive rule in a procedural doc (conflict precedence, every restatement site, priority under capacity limits, #979)
 - `docs/model-escalation.md` — bounded Fable/Astra specialist triggers, dispatch, evidence validation, and failure handling; read before changing model escalation or its workflow call sites
 - `docs/ticket-sizing.md` — the S/M/L ticket-size table (file/line bounds, lane size, the half-window context budget) mirrored from the Velka workflow docs, the four points where it is enforced (refine, planner Size Check, implementation lanes, PR size line), and when to split; read before touching any of those
 - `docs/pipeline-safety.md` — restart/recovery, risk-profile re-evaluation, and shared-temp-file scoping rules for multi-phase pipelines

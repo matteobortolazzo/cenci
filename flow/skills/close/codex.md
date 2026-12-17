@@ -22,7 +22,11 @@ child→PR map, the table, the verdict and the planned writes, then confirm via 
 available user-input mechanism (Confirm/Decline; Decline performs zero writes; there is no
 "close anyway").
 
-On Confirm run `"${PLUGIN_ROOT}/skills/close/scripts/close-parent.sh" --repo <owner>/<repo>
+On Confirm, before any GitHub write, run the guard canary preflight, `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`,
+as `codex-runtime` describes; on any refusal stop with nothing changed, reporting the helper's text and any
+`LEFTOVER:` path. Only after `CANARY_STATUS=active` continue:
+
+Run `"${PLUGIN_ROOT}/skills/close/scripts/close-parent.sh" --repo <owner>/<repo>
 --parent <parent> --review <table>`: it re-checks every child is closed, posts the review on the
 parent (banner, table verbatim, `<!-- cenci-parent-close-review -->` marker; verified by the
 created comment's id), then either creates one new child under the same parent per
