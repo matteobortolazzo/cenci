@@ -825,23 +825,6 @@ func startClaimed(o Options, repo string, gen int64, exe string) (ArmResult, err
 	return started, err
 }
 
-// startRecovery starts a supervisor over pr's recorded state file for the claim at
-// gen (#1848): its recorded agent, interval and launch target, so every budget and
-// hold the file carries survives the restart. A missing, unreadable or stopped state
-// refuses the start with nothing written. It runs the supervisor as os.Args[0]: the
-// scan resolves its own binary and calls startClaimed itself (#1934).
-func startRecovery(dir, repo, pr string, gen int64) (ArmResult, error) {
-	res := ArmResult{PR: prNumber(pr), Repo: repo, Generation: gen, Where: WhereHost}
-	if _, _, err := supervisionKey(repo, pr); err != nil {
-		return refusedArm(res, reasonStateRefused)
-	}
-	s, err := readStateStrict(statePath(dir, repo, pr))
-	if err != nil || stoppedFeedbackOnly(s) {
-		return refusedArm(res, reasonStateRefused)
-	}
-	return startClaimed(recordedOptions(dir, pr, s), repo, gen, "")
-}
-
 func prNumber(pr string) int {
 	n, _ := strconv.Atoi(pr)
 	return n

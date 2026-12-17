@@ -664,3 +664,13 @@ func TestHandleArmRequest_CapabilityRefusalLogsUnderVerbose(t *testing.T) {
 		})
 	}
 }
+
+// TestArmSupervisorCountReasonText pins the wire text of the forwarded-arm nack
+// (#1938). The daemon takes it from babysit's recovery reason so the two share one
+// definition; without this pin a babysit edit would silently change what a caller
+// reads.
+func TestArmSupervisorCountReasonText(t *testing.T) {
+	if got, want := ReasonArmSupervisorCountUnavailable, "supervisor count unavailable"; got != want {
+		t.Fatalf("ReasonArmSupervisorCountUnavailable = %q, want %q", got, want)
+	}
+}

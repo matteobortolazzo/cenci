@@ -172,6 +172,57 @@ func TestReadSessionUnreadableFileIsEmpty(t *testing.T) {
 	}
 }
 
+// ReadDir (#1938) is the lenient read of repos[].dir the babysit recovery scan uses
+// to find the enrolled checkout. It shares ReadSession's one-entry rule: anything it
+// cannot say for certain is "", and only an absolute path counts.
+func TestReadDir(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body string
+		repo string
+		want string
+	}{
+		"present absolute":           {`{"dispatch":{"repos":[{"repo":"o/r","dir":"/work/o-r"}]}}`, "o/r", "/work/o-r"},
+		"trimmed":                    {`{"dispatch":{"repos":[{"repo":"o/r","dir":"  /work/o-r \t"}]}}`, "o/r", "/work/o-r"},
+		"repo matched ignoring case": {`{"dispatch":{"repos":[{"repo":"O/R","dir":"/work/o-r"}]}}`, "o/r", "/work/o-r"},
+		"beside other repos":         {`{"dispatch":{"repos":[{"repo":"o/other","dir":"/work/x"},{"repo":"o/r","dir":"/work/o-r"},{"repo":"","dir":"/work/y"},null]}}`, "o/r", "/work/o-r"},
+		"relative dir":               {`{"dispatch":{"repos":[{"repo":"o/r","dir":"work/o-r"}]}}`, "o/r", ""},
+		"absent field":               {`{"dispatch":{"repos":[{"repo":"o/r","mode":"pr-only"}]}}`, "o/r", ""},
+		"blank dir":                  {`{"dispatch":{"repos":[{"repo":"o/r","dir":"   "}]}}`, "o/r", ""},
+		"repo not listed":            {`{"dispatch":{"repos":[{"repo":"o/other","dir":"/work/x"}]}}`, "o/r", ""},
+		"duplicate entry":            {`{"dispatch":{"repos":[{"repo":"o/r","dir":"/work/a"},{"repo":"O/R","dir":"/work/b"}]}}`, "o/r", ""},
+		"duplicate with one blank":   {`{"dispatch":{"repos":[{"repo":"o/r","dir":"/work/a"},{"repo":"o/r"}]}}`, "o/r", ""},
+		"dir null":                   {`{"dispatch":{"repos":[{"repo":"o/r","dir":null}]}}`, "o/r", ""},
+		"dir number":                 {`{"dispatch":{"repos":[{"repo":"o/r","dir":5}]}}`, "o/r", ""},
+		"dir object":                 {`{"dispatch":{"repos":[{"repo":"o/r","dir":{"a":1}}]}}`, "o/r", ""},
+		"no dispatch block":          {`{"automerge":{"enabled":true}}`, "o/r", ""},
+		"repos null":                 {`{"dispatch":{"repos":null}}`, "o/r", ""},
+		"repos not an array":         {`{"dispatch":{"repos":"x"}}`, "o/r", ""},
+		"invalid JSON":               {`{`, "o/r", ""},
+		"top-level null":             {`null`, "o/r", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := ReadDir(writeFleet(t, tc.body), tc.repo); got != tc.want {
+				t.Fatalf("ReadDir = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// An unresolved, missing or unreadable file names no enrolled directory either.
+func TestReadDirUnreadableFileIsEmpty(t *testing.T) {
+	for name, path := range map[string]string{
+		"unresolved path": "",
+		"missing file":    filepath.Join(t.TempDir(), "absent.json"),
+		"directory":       t.TempDir(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := ReadDir(path, "o/r"); got != "" {
+				t.Fatalf("ReadDir = %q, want empty", got)
+			}
+		})
+	}
+}
+
 // The decisions the shared defaults give localmode (#1809): an omitted value, an
 // explicit denial, a legacy alias and a value setup would accept but localmode
 // holds.
