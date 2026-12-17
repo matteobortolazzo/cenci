@@ -472,8 +472,8 @@ func (p *scanPass) launchOptions(rec supervisionRecord) (Options, string) {
 	return o, resolveRecoveryTarget(repo, &o)
 }
 
-// resolveRecoveryTarget settles o's launch target as ResetTo does: the recorded session
-// when it is live, else the repository's enrolled session. An empty recorded session
+// resolveRecoveryTarget settles o's launch target as ResetTo does (liveOrEnrolledTarget):
+// the recorded session when it is live, else the repository's enrolled session. An empty recorded session
 // or directory is a gone target (never the ambient tmux session), and a probe that
 // errors is not a guess that the target is live. A recorded directory that is not
 // absolute is as gone as an empty one (#1934: an arm records the absolute path, so a
@@ -483,18 +483,12 @@ func resolveRecoveryTarget(repo string, o *Options) string {
 	if o.Dir == "" || !filepath.IsAbs(o.Dir) {
 		o.Dir = localmode.ReadDir(localPolicyPath(), repo)
 	}
-	session, socket, live := o.Session, o.TmuxSocket, false
-	if session != "" {
-		var err error
-		if live, err = tmuxHasSession(socket, session); err != nil {
-			return recReasonTargetUnknown
-		}
-	}
-	if !live {
-		var ok bool
-		if session, socket, ok = enrolledTarget(repo, session, socket); !ok {
-			return recReasonTargetMissing
-		}
+	session, socket, _, err := liveOrEnrolledTarget(repo, o.Session, o.TmuxSocket)
+	switch {
+	case errors.Is(err, errNoLiveTarget):
+		return recReasonTargetMissing
+	case err != nil:
+		return recReasonTargetUnknown
 	}
 	if o.Dir == "" {
 		return recReasonTargetMissing

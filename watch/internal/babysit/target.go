@@ -32,6 +32,12 @@ import (
 // stays an ordinary launch failure (watch/AGENTS.md's narrow-exclusion rule).
 var errLaunchTargetGone = errors.New("launch target gone")
 
+// errNoLiveTarget is what liveOrEnrolledTarget returns when the recorded target is
+// definitely not live and no enrolled session can be taken instead. Only that
+// definite answer produces it, never a probe error (watch/AGENTS.md's
+// narrow-exclusion rule), so callers tell "gone" from "cannot tell" with errors.Is.
+var errNoLiveTarget = errors.New("no live launch target")
+
 // targetGoneCap is how many consecutive target-gone launch failures start the
 // hold. It mirrors fixCap.
 const targetGoneCap = 3
@@ -151,6 +157,28 @@ func ensureLaunchTarget(s *State) {
 	s.LaunchSession, s.LaunchSocket = session, socket
 	s.probe = nil
 	clearTargetHold(s)
+}
+
+// liveOrEnrolledTarget is the decision ResetTo and the recovery scan share: keep
+// the recorded (session, socket) when it is live, else move to the repo's enrolled
+// session (enrolledTarget). source says which: "recorded" or "from enrollment". An
+// empty session is not live and skips the probe. A probe error is returned as is,
+// so a caller can wrap it, and is never read as "gone"; errNoLiveTarget means the
+// target is definitely gone and no enrolled session can be taken.
+func liveOrEnrolledTarget(repo, session, socket string) (s, sock, source string, err error) {
+	if session != "" {
+		live, probeErr := tmuxHasSession(socket, session)
+		if probeErr != nil {
+			return "", "", "", probeErr
+		}
+		if live {
+			return session, socket, "recorded", nil
+		}
+	}
+	if enrolledSession, enrolledSocket, ok := enrolledTarget(repo, session, socket); ok {
+		return enrolledSession, enrolledSocket, "from enrollment", nil
+	}
+	return "", "", "", errNoLiveTarget
 }
 
 // enrolledTarget finds the session repo is enrolled on (repos[].session) when the
