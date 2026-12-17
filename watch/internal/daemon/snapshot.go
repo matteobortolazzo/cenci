@@ -17,6 +17,16 @@ func (d *Daemon) broadcast() {
 		// operational callers of buildSnapshot see only the local registry.
 		snap := d.buildSnapshot()
 		snap.Herdr = d.herdrView
+		// The socket directory is mounted into every sandbox and the server cannot tell
+		// a sandbox subscriber from a host one, so the recovery summary goes out as
+		// counts only (#1937): the entries name host repos and PRs. Host `cenci status`
+		// reads them from the host-private file. A copy, so the daemon's own summary and
+		// the in-process callers of buildSnapshot keep the entries.
+		if r := snap.BabysitRecovery; r != nil {
+			counts := *r
+			counts.Entries = []watch.BabysitRecoveryEntry{}
+			snap.BabysitRecovery = &counts
+		}
 		d.ipc.Broadcast(snap)
 	}
 }
