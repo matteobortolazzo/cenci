@@ -54,6 +54,10 @@ const (
 
 	ghStderrMarker = "RAW-GH-STDERR-MARKER"
 	storedRefusal  = "no free slot in /home/dev/secret/state"
+
+	// fakeSupervisorExe is the cenci binary the scan's resolution answers (#1934): the
+	// recovery start must run exactly this path, never os.Args[0].
+	fakeSupervisorExe = "/opt/cenci/bin/cenci"
 )
 
 var (
@@ -76,6 +80,8 @@ type recoverEnv struct {
 	ghErr    error
 	tmuxErr  error
 	startErr error
+	exe      string // what the binary resolution answers, fakeSupervisorExe until a test changes it
+	exeErr   error
 	onGh     func()
 	onTmux   func()
 	onAdmit  func()
@@ -102,10 +108,11 @@ func newRecoverEnv(t *testing.T) *recoverEnv {
 	r := &recoverEnv{
 		armEnv: e, probe: stubSupervisionProbe(t), now: pinSupervisionNow(t, scanBase),
 		prStates: map[string]string{}, live: map[string]bool{"/sock/a|work": true}, nextPID: 4_100_000,
+		exe: fakeSupervisorExe,
 	}
 	r.rec = NewRecovery(r.admit)
 	execGh = r.gh
-	originalSessions, originalStart := tmuxHasSession, startSupervisor
+	originalSessions, originalStart, originalExe := tmuxHasSession, startSupervisor, resolveSupervisorExe
 	tmuxHasSession = func(socket, session string) (bool, error) {
 		if r.onTmux != nil {
 			r.onTmux()
@@ -117,7 +124,10 @@ func newRecoverEnv(t *testing.T) *recoverEnv {
 		r.cmds = append(r.cmds, cmd)
 		return r.startErr
 	}
-	t.Cleanup(func() { tmuxHasSession, startSupervisor = originalSessions, originalStart })
+	resolveSupervisorExe = func() (string, error) { return r.exe, r.exeErr }
+	t.Cleanup(func() {
+		tmuxHasSession, startSupervisor, resolveSupervisorExe = originalSessions, originalStart, originalExe
+	})
 	return r
 }
 
@@ -994,9 +1004,11 @@ func scanWithin(rec *Recovery, d time.Duration) (RecoveryReport, error) {
 	}
 }
 
-// A start that fails after its attempt was recorded spends the attempt, leaves the
-// record claimable (pending, never refused or stopped) and keeps the cause out of the entry.
-func TestRecoveryScanFailedStartConsumesAnAttempt(t *testing.T) {
+// A start that fails to spawn anything gives its attempt back (#1934): the record stays
+// claimable (pending, never refused or stopped), the entry stays visible with the cause
+// kept out of it, and no run of failed starts can exhaust the budget. The persisted
+// retry time and the memo still space the retries, so the failure is never a tight loop.
+func TestRecoveryScanFailedStartGivesTheAttemptBack(t *testing.T) {
 	r := newRecoverEnv(t)
 	r.lost("o/r", 42, supConfirmed)
 	r.startErr = errors.New("exec failed: /usr/bin/secret")
@@ -1004,9 +1016,214 @@ func TestRecoveryScanFailedStartConsumesAnAttempt(t *testing.T) {
 	r.requireEntries(r.scan(), entry42(RecoveryPending, wantStartFailed))
 
 	r.requireRecord(supPending, 2)
-	requireAttempts(t, r.budget(), "o/r", "42", 1)
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
 	if r.released != 1 {
 		t.Errorf("released = %d, want the failed start to give its reservation back", r.released)
+	}
+
+	// A second scan before the delay repeats the entry and starts nothing.
+	r.advance(time.Second)
+	r.requireEntries(r.scan(), entry42(RecoveryPending, wantStartFailed))
+	if n := r.started.Load(); n != 1 {
+		t.Errorf("supervisors started = %d, want 1: a failed start is retried only after its delay", n)
+	}
+
+	// Start failing again and again never exhausts the budget, and every scan says so.
+	for range 2 * maxRecoveryLaunches {
+		r.advance(defaultMaxInterval + time.Minute)
+		r.requireEntries(r.scan(), entry42(RecoveryPending, wantStartFailed))
+		requireAttempts(t, r.budget(), "o/r", "42", 0)
+	}
+	if n := r.started.Load(); n != int32(1+2*maxRecoveryLaunches) {
+		t.Errorf("supervisors started = %d, want one per elapsed delay", n)
+	}
+
+	// Once the binary starts the PR is recovered and that launch is the one spent.
+	r.startErr = nil
+	r.advance(defaultMaxInterval + time.Minute)
+	r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+}
+
+// A refund that cannot be written keeps the attempt spent and says so on stderr (the
+// entry is the same visible start failure); the unreadable file is never rewritten.
+func TestRecoveryScanFailedStartKeepsTheAttemptWhenTheRefundFails(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	broken := []byte("{broken")
+	realStart := startSupervisor
+	startSupervisor = func(cmd *exec.Cmd) error {
+		if err := os.WriteFile(budgetFile(r.dir, "o/r", "42"), broken, 0o600); err != nil {
+			r.t.Fatal(err)
+		}
+		_ = realStart(cmd)
+		return errors.New("exec failed")
+	}
+	stderr := captureStderr(t)
+
+	rep := r.scan()
+	logged := stderr()
+
+	r.requireEntries(rep, entry42(RecoveryPending, wantStartFailed))
+	if got, err := os.ReadFile(budgetFile(r.dir, "o/r", "42")); err != nil || !slices.Equal(got, broken) {
+		t.Errorf("attempt file = %q, %v, want the unreadable file left as it was", got, err)
+	}
+	if !strings.Contains(logged, "refund") {
+		t.Errorf("stderr = %q, want the failed refund named", logged)
+	}
+}
+
+// Only a start that spawned nothing gives its attempt back: a child that was started and
+// is not confirmed (or died unconfirmed) may be running or may be a crash loop, so the
+// attempt it spent stays spent and the budget still bounds it.
+func TestRecoveryScanStartedChildKeepsItsAttempt(t *testing.T) {
+	cases := []struct {
+		name string
+		wait waitResult
+		want string
+	}{
+		{"the confirmation wait runs out", waitTimeout, wantUnconfirmed},
+		{"the confirmation record cannot be read", waitUnknown, wantUnconfirmed},
+		{"the child exits unconfirmed", waitChildExited, wantStartFailed},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.lost("o/r", 42, supConfirmed)
+			r.await(tc.wait)
+
+			r.requireEntries(r.scan(), entry42(RecoveryPending, tc.want))
+
+			requireAttempts(t, r.budget(), "o/r", "42", 1)
+			if n := r.started.Load(); n != 1 {
+				t.Errorf("supervisors started = %d, want 1", n)
+			}
+		})
+	}
+}
+
+// #1934 P1: the binary is resolved before anything is claimed, admitted or recorded, so
+// a plugin refresh that removed it costs no attempt, leaves the record, the state file
+// and the stores alone and is reported every scan as the visible start failure, with the
+// cause on stderr only. Once it resolves again the PR starts, through that exact path.
+func TestRecoveryScanMissingBinarySpendsNoAttempt(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	r.exeErr = errors.New("resolve /home/dev/.cache/secret/cenci: no such file or directory")
+	stderr := captureStderr(t)
+
+	rep := r.scanTree(true)
+	logged := stderr()
+
+	r.requireEntries(rep, entry42(RecoveryPending, wantStartFailed))
+	r.requireNoStart()
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
+	r.requireRecord(supConfirmed, 1)
+	if r.released != 0 {
+		t.Errorf("released = %d, want no reservation taken", r.released)
+	}
+	if !strings.Contains(logged, "no such file or directory") {
+		t.Errorf("stderr = %q, want the resolution cause on the host", logged)
+	}
+
+	// Scanned again before the delay it is the same entry, still nothing started.
+	r.advance(time.Second)
+	r.requireEntries(r.scanTree(true), entry42(RecoveryPending, wantStartFailed))
+	r.requireNoStart()
+
+	// The binary is back: the PR starts, spending its first attempt, through that path.
+	r.exeErr = nil
+	r.advance(defaultMaxInterval + time.Minute)
+	r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+	if len(r.cmds) != 1 || r.cmds[0].Path != fakeSupervisorExe || r.cmds[0].Args[0] != fakeSupervisorExe {
+		t.Fatalf("supervisor command = %+v, want it run as %s", r.cmds, fakeSupervisorExe)
+	}
+}
+
+// #1934 P2: the recovered child carries none of the launch IDs or handoff values the
+// daemon inherited, and exactly the handoff recovery itself appends.
+func TestRecoveryScanChildEnvCarriesNoLaunchIDs(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.lost("o/r", 42, supConfirmed)
+	t.Setenv("CENCI_LAUNCH_ID", "daemon-inherited-launch-id")
+	t.Setenv("CENCI_RUN_LAUNCH_ID", "daemon-inherited-run-launch-id")
+	t.Setenv("CENCI_BABYSIT_GENERATION", "99")
+	t.Setenv("CENCI_BABYSIT_REPO", "x/y")
+
+	r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+
+	if len(r.cmds) != 1 {
+		t.Fatalf("supervisors started = %d, want 1", len(r.cmds))
+	}
+	counts := map[string]int{}
+	for _, kv := range r.cmds[0].Env {
+		counts[kv]++
+		key, _, _ := strings.Cut(kv, "=")
+		switch key {
+		case "CENCI_LAUNCH_ID", "CENCI_RUN_LAUNCH_ID":
+			t.Errorf("child environment carries %q", kv)
+		case "CENCI_BABYSIT_GENERATION", "CENCI_BABYSIT_REPO":
+			if kv != "CENCI_BABYSIT_GENERATION=2" && kv != "CENCI_BABYSIT_REPO=o/r" {
+				t.Errorf("child environment carries the inherited %q", kv)
+			}
+		}
+	}
+	for _, want := range []string{"CENCI_BABYSIT_SUPERVISOR=1", "CENCI_BABYSIT_GENERATION=2", "CENCI_BABYSIT_REPO=o/r"} {
+		if counts[want] != 1 {
+			t.Errorf("child environment has %q %d times, want exactly once", want, counts[want])
+		}
+	}
+}
+
+// #1934 P3: a state file that is oversized, a symlink or group- or other-writable is
+// refused by the scan like any unreadable state: the PR is reported blocked, nothing is
+// started or spent, and no file is changed (a refusal never rewrites or removes).
+func TestRecoveryScanRefusesUntrustedStateFile(t *testing.T) {
+	cases := []struct {
+		name  string
+		plant func(t *testing.T, r *recoverEnv)
+	}{
+		{"oversized", func(t *testing.T, r *recoverEnv) {
+			big := make([]byte, maxStateBytes+1)
+			for i := range big {
+				big[i] = ' '
+			}
+			if err := os.WriteFile(r.stateFile("o/r", 42), append([]byte(`{"pr":"42"}`), big...), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"a symlink to a valid state", func(t *testing.T, r *recoverEnv) {
+			target := filepath.Join(t.TempDir(), "real.json")
+			writeStateFile(t, target, State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running", LaunchSession: "work", LaunchSocket: "/sock/a", LaunchDir: "/work/o-r"})
+			if err := os.Symlink(target, r.stateFile("o/r", 42)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"group-writable", func(t *testing.T, r *recoverEnv) { chmodState(t, r, 0o620) }},
+		{"other-writable", func(t *testing.T, r *recoverEnv) { chmodState(t, r, 0o602) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.seed("o/r", 42, supConfirmed)
+			tc.plant(t, r)
+
+			rep := r.scanTree(true)
+
+			r.requireEntries(rep, entry42(RecoveryBlocked, wantRecordUnreadable))
+			r.requireNoStart()
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+		})
+	}
+}
+
+// chmodState writes the default state file of o/r PR 42 with mode.
+func chmodState(t *testing.T, r *recoverEnv, mode os.FileMode) {
+	t.Helper()
+	r.writeState("o/r", 42)
+	if err := os.Chmod(r.stateFile("o/r", 42), mode); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -1102,6 +1319,11 @@ func TestRecoveryScanLaunchTargetAndNoStateFile(t *testing.T) {
 			blocked: &RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantTargetUnknown}},
 		{name: "the recorded session is empty", edit: func(s *State) { s.LaunchSession = "" }, blocked: &missing},
 		{name: "the recorded directory is empty", edit: func(s *State) { s.LaunchDir = "" }, live: []string{"/sock/a|work"}, blocked: &missing},
+		// #1934: a recorded directory that is not absolute is as gone as an empty one.
+		{name: "the recorded directory is relative", edit: func(s *State) { s.LaunchDir = "work/o-r" }, live: []string{"/sock/a|work"}, blocked: &missing},
+		{name: "the recorded directory is relative and a directory is enrolled", enroll: enrolled,
+			edit: func(s *State) { s.LaunchDir = "work/o-r" }, live: []string{"/sock/a|work"},
+			want: Options{Agent: "claude", Interval: 5 * time.Minute, Session: "work", TmuxSocket: "/sock/a", Dir: "/work/enrolled"}},
 		{name: "no state file and an enrolled repository", enroll: enrolled, noState: true, live: mainLive,
 			want: Options{Agent: "claude", Interval: defaultResetInterval, Session: "main", TmuxSocket: cenciSock, Dir: "/work/enrolled"}},
 		{name: "no state file and a policy with no agent", enroll: legacy, noState: true, live: mainLive,

@@ -173,6 +173,10 @@ func TestArmWritesRequestedRecordBeforeStartingSupervisor(t *testing.T) {
 			t.Errorf("child env lacks %q", want)
 		}
 	}
+	// #1934: the shared scrub applies to every spawn, the arm included.
+	if slices.Contains(env, "CENCI_LAUNCH_ID="+launchID) {
+		t.Error("child env carries the arming process's launch ID")
+	}
 	raw, err := os.ReadFile(e.recordPath())
 	if err != nil {
 		t.Fatal(err)

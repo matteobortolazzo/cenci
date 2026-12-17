@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -4908,20 +4909,21 @@ func TestBlocksCloseStrict_ABlockingMatchOutranksReadErrors(t *testing.T) {
 	}
 }
 
-// Files that are not state, or that vanished mid-pass, are not read errors.
+// Files that are not state are not read errors; a symlink named like a state file is
+// (#1934): the state reader refuses it rather than follow it, so a dangling one is no
+// longer read as a file a Stop just removed, and the worktree is kept.
 func TestBlocksCloseStrict_IgnoresEntriesThatAreNotState(t *testing.T) {
 	tests := []struct {
-		name  string
-		plant func(t *testing.T, dir string)
+		name    string
+		plant   func(t *testing.T, dir string)
+		wantErr string // "" is no error alone
 	}{
 		{name: "supervisor log and temp siblings", plant: func(t *testing.T, dir string) {
 			writeStrictFile(t, dir, "aabbcc-790.log", "supervisor output\n", 0600)
 			writeStrictFile(t, dir, "state-790.json.tmp", "{half written", 0600)
 			writeStrictFile(t, dir, "state-790.json.lock", "4242\n", 0600)
 		}},
-		// A supervisor Stop removes its state file between the listing and the
-		// read; a dangling symlink is that moment held still.
-		{name: "a state file deleted between listing and read", plant: func(t *testing.T, dir string) {
+		{name: "a dangling symlink named like a state file", wantErr: "gone.json", plant: func(t *testing.T, dir string) {
 			if err := os.Symlink(filepath.Join(dir, "removed-by-stop"), filepath.Join(dir, "gone.json")); err != nil {
 				t.Fatal(err)
 			}
@@ -4934,14 +4936,79 @@ func TestBlocksCloseStrict_IgnoresEntriesThatAreNotState(t *testing.T) {
 			tt.plant(t, dir)
 
 			blocked, reason, err := BlocksCloseStrict("782", "/repo/root", dir)
-			if blocked || reason != "" || err != nil {
-				t.Errorf("alone: BlocksCloseStrict = %v, %q, %v; want (false, \"\", nil)", blocked, reason, err)
+			if blocked || reason != "" || (err != nil) != (tt.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("alone: BlocksCloseStrict = %v, %q, %v; want (false, \"\", an error naming %q)", blocked, reason, err, tt.wantErr)
 			}
 
 			writeGuardState(t, dir, blockingGuardState())
 			blocked, reason, err = BlocksCloseStrict("782", "/repo/root", dir)
 			if err != nil || !blocked || !strings.Contains(reason, "#790") {
 				t.Errorf("beside a blocking state: BlocksCloseStrict = %v, %q, %v; want (true, a reason naming #790, nil)", blocked, reason, err)
+			}
+		})
+	}
+}
+
+// untrustedStatePlants are the ways #1934 makes a babysit state file untrusted. Each
+// writes a valid state of o/r PR 42 recording pid, which a reader that trusted it would
+// act on, in the state directory dir as the file or link the readers find and returns
+// that path.
+func untrustedStatePlants() map[string]func(t *testing.T, dir string, pid int) string {
+	state := func(pid int) State {
+		s := blockingGuardState()
+		s.Repo, s.PID = "o/r", pid
+		return s
+	}
+	chmodTo := func(mode os.FileMode) func(t *testing.T, dir string, pid int) string {
+		return func(t *testing.T, dir string, pid int) string {
+			path := statePath(dir, "o/r", "42")
+			writeStateFile(t, path, state(pid))
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+	}
+	return map[string]func(t *testing.T, dir string, pid int) string{
+		"oversized": func(t *testing.T, dir string, pid int) string {
+			path := statePath(dir, "o/r", "42")
+			b, err := json.Marshal(state(pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b = append(b, bytes.Repeat([]byte(" "), maxStateBytes)...)
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		},
+		"a symlink to a valid state": func(t *testing.T, dir string, pid int) string {
+			target := filepath.Join(t.TempDir(), "real.json")
+			writeStateFile(t, target, state(pid))
+			path := statePath(dir, "o/r", "42")
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		},
+		"group-writable": chmodTo(0o620),
+		"other-writable": chmodTo(0o602),
+	}
+}
+
+// #1934: a state file that is oversized, a symlink or group- or other-writable is
+// refused by the strict worktree guard, which keeps the worktree on every one.
+func TestBlocksCloseStrict_RefusesUntrustedStateFiles(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubProcessOwned(t, true)
+			dir := t.TempDir()
+			path := plant(t, dir, 4242)
+
+			blocked, reason, err := BlocksCloseStrict("782", "/repo/root", dir)
+
+			if blocked || reason != "" || err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("BlocksCloseStrict = %v, %q, %v; want (false, \"\", an error naming %s)", blocked, reason, err, path)
 			}
 		})
 	}
@@ -5561,6 +5628,294 @@ func TestStopRepo_ClassifiesFailuresBySentinel(t *testing.T) {
 			t.Error("state file or lock changed")
 		}
 	})
+}
+
+// #1934: readStateStrict is the one reader every verb, the arm and the scan share. The
+// refusals are pinned directly because the scan's fixed reasons hide the path and the
+// size boundary: a state that is a symlink, group- or other-writable, owned by another
+// uid or over maxStateBytes (4 MiB) is refused with an error naming the path, wrapping
+// errStateRefused and never fs.ErrNotExist; exactly maxStateBytes still reads; a missing
+// path and a corrupt file keep their own classes.
+func TestReadStateStrictRefusesUntrustedFiles(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			path := plant(t, t.TempDir(), 4242)
+
+			s, err := readStateStrict(path)
+
+			if !errors.Is(err, errStateRefused) || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), path) {
+				t.Errorf("readStateStrict = %v, want a refusal that names %s and is not ErrNotExist", err, path)
+			}
+			if s.PID != 0 || s.Repo != "" {
+				t.Errorf("state = %+v, want nothing from a refused file", s)
+			}
+		})
+	}
+
+	t.Run("owned by another user", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		writeStateFile(t, path, blockingGuardState())
+		original := supervisionUID
+		supervisionUID = func() int { return os.Getuid() + 1 }
+		t.Cleanup(func() { supervisionUID = original })
+
+		if _, err := readStateStrict(path); !errors.Is(err, errStateRefused) {
+			t.Errorf("readStateStrict = %v, want a refusal", err)
+		}
+	})
+
+	t.Run("a file of exactly the cap reads and one byte more is refused naming the cap", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		pad := func(n int) []byte {
+			return append([]byte(`{"pr":"42","repo":"o/r"}`), bytes.Repeat([]byte(" "), n-len(`{"pr":"42","repo":"o/r"}`))...)
+		}
+
+		if err := os.WriteFile(path, pad(maxStateBytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := readStateStrict(path); err != nil || s.Repo != "o/r" {
+			t.Errorf("readStateStrict at the cap = %+v, %v, want it read", s, err)
+		}
+
+		if err := os.WriteFile(path, pad(maxStateBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readStateStrict(path)
+		capText := fmt.Sprintf("%d MiB", maxStateBytes>>20)
+		if !errors.Is(err, errStateRefused) || !strings.Contains(err.Error(), capText) || !strings.Contains(err.Error(), path) {
+			t.Errorf("readStateStrict over the cap = %v, want a refusal naming the path and %s", err, capText)
+		}
+	})
+
+	t.Run("a missing path is fs.ErrNotExist, not a refusal", func(t *testing.T) {
+		_, err := readStateStrict(statePath(t.TempDir(), "o/r", "42"))
+		if !errors.Is(err, fs.ErrNotExist) || errors.Is(err, errStateRefused) {
+			t.Errorf("readStateStrict = %v, want fs.ErrNotExist alone", err)
+		}
+	})
+
+	t.Run("a directory is unreadable, not a refusal: the host stop still discards it", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readStateStrict(path)
+		if err == nil || errors.Is(err, errStateRefused) || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), path) {
+			t.Errorf("readStateStrict = %v, want a plain error naming the path", err)
+		}
+	})
+
+	t.Run("a corrupt file is a decode error, not a refusal", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readStateStrict(path)
+		if err == nil || errors.Is(err, errStateRefused) || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("readStateStrict = %v, want a decode error that is neither a refusal nor ErrNotExist", err)
+		}
+	})
+}
+
+// stateShape sizes saturatedState: how many comment:/review: keys are addressed and
+// pending, how many discussion comments are receipted, and how many pending keys a
+// human attested.
+type stateShape struct{ addressed, pending, receipted, attested int }
+
+// saturatedState builds a State of the given shape with every field filled at full
+// width: 10-digit GitHub ids, 64-hex revisions and nonces, 40-hex head SHAs,
+// 39-character logins and the whole automerge condition chain. Each pending key is
+// also launched, held as untrusted, carried (trusted) by the outstanding review launch
+// and actor-held; each receipted discussion comment is addressed and has a revision, a
+// receipt, an untrusted launch count and a consumed nonce.
+func saturatedState(shape stateShape) State {
+	const idBase = 2_000_000_000
+	reviewKeys := func(offset, n int) []string {
+		out := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, fmt.Sprintf("%s%d", []string{"comment:", "review:"}[i%2], idBase+offset+i))
+		}
+		return out
+	}
+	hex := func(n, width int) string { return fmt.Sprintf("%0*x", width, n) }
+	login := strings.Repeat("a", 39)
+	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	s := State{
+		SchemaVersion: stateSchemaVersion, PR: "99999", Repo: "an-organisation-name/a-long-repository-name",
+		Agent: "claude", Status: "running", UpdatedAt: at, PID: 4194304,
+		AddressedKeys: reviewKeys(0, shape.addressed), PendingKeys: reviewKeys(1_000_000, shape.pending),
+		HeldUntrustedKeys: reviewKeys(1_000_000, shape.pending), ActorHeldKeys: map[string]string{}, ActorAttestations: map[string]actorAttestation{},
+		DiscussionRevisions: map[string]string{}, DiscussionReceipts: map[string]discussionReceipt{},
+		UntrustedLaunchCounts: map[string]int{}, ConsumedReviewNonces: map[string]int64{},
+	}
+	s.LaunchedKeys = slices.Clone(s.PendingKeys)
+	s.ReviewLaunch = &reviewLaunchRecord{
+		Nonce: hex(1, 64), LaunchedAt: at, HeadSHA: hex(2, 40), HeadChecked: true,
+		Keys: slices.Clone(s.PendingKeys), TrustedKeys: slices.Clone(s.PendingKeys),
+	}
+	for i, k := range s.PendingKeys {
+		s.ActorHeldKeys[k] = login
+		if i < shape.attested {
+			s.ActorAttestations[k] = actorAttestation{Actor: login, AttestedAt: at, Source: "cli"}
+		}
+	}
+	for i := 0; i < shape.receipted; i++ {
+		key := fmt.Sprintf("%s%d", discussionKeyPrefix, idBase+2_000_000+i)
+		s.AddressedKeys = append(s.AddressedKeys, key)
+		s.DiscussionRevisions[key] = hex(i, 64)
+		s.DiscussionReceipts[key] = discussionReceipt{
+			CommentID: int64(idBase + 2_000_000 + i), Revision: hex(i, 64), HeadSHA: hex(i, 40),
+			Outcome: receiptOutcomeAddressed, ReceiptCommentID: int64(idBase + 3_000_000 + i), Source: receiptSourceHumanCLI,
+		}
+		s.UntrustedLaunchCounts[key] = 99
+		s.ConsumedReviewNonces[hex(i, 64)] = int64(idBase + 3_000_000 + i)
+	}
+	for _, k := range automergeStageKeys {
+		s.AutomergeConditions = append(s.AutomergeConditions, conditionResult{Key: k, Reached: true, Pass: true})
+	}
+	return s
+}
+
+// #1934 Amendment 2: the 4 MiB read cap (maxStateBytes) must never refuse a file the supervisor itself
+// wrote, or that PR becomes unmanageable (stop refuses an oversize state and leaves it
+// in place). save has no size bound of its own, so the cap holds only because the
+// state's inputs are bounded; this pins that with the real `save` and `readStateStrict`.
+//
+// What bounds the lists today (nothing prunes a key once recorded, so these are the
+// only bounds):
+//   - every comment, review and discussion key is born from a fetchPaged read, which
+//     stops at maxFeedbackPages (10) pages of feedbackPageSize (100): at most 1,000
+//     objects per endpoint (pulls/<pr>/comments, pulls/<pr>/reviews,
+//     issues/<pr>/comments), so at most 3,000 distinct live keys across AddressedKeys
+//     and PendingKeys; LaunchedKeys, HeldUntrustedKeys, ActorHeldKeys and the
+//     outstanding ReviewLaunch only ever hold keys from PendingKeys;
+//   - DiscussionRevisions, DiscussionReceipts, UntrustedLaunchCounts and
+//     ConsumedReviewNonces are keyed by discussion comment, so at most 1,000 entries
+//     (the nonces are pruned to the current receipt comments each complete tick, #1539);
+//   - AutomergeConditions holds at most one entry per stage in automergeStageKeys.
+//
+// Not bounded: a key for a comment deleted on GitHub stays recorded, so churn on one PR
+// can add keys beyond the live ceiling, and ActorAttestations grows by one entry per
+// attended `cenci babysit resolve`. Neither is organic, and neither is capped here.
+//
+// Measured with every field full width (see saturatedState): the live ceiling comes to
+// 0.93 MiB (about 0.23 of the 4 MiB cap) with 100 attestations, so the cap has roughly
+// four times that headroom. A new State field or a higher maxFeedbackPages must keep
+// this test green or move the cap.
+func TestSaveNeverWritesAStateReadStateStrictRefuses(t *testing.T) {
+	live := maxFeedbackPages * feedbackPageSize
+	for _, tc := range []struct {
+		name     string
+		shape    stateShape
+		maxBytes int
+	}{
+		// Far past an organic PR: 1,000 addressed and 500 pending comment/review keys,
+		// 100 of them attested, and 500 receipted discussion comments, every field at
+		// once (about 0.10 of the cap when measured). Must stay under a quarter of the cap.
+		{"generous organic worst case", stateShape{addressed: 1000, pending: 500, receipted: 500, attested: 100}, maxStateBytes / 4},
+		// The structural ceiling of live reads: every comment and review the page caps
+		// admit (2,000) pending, every discussion comment (1,000) receipted and
+		// addressed (about 0.23 of the cap when measured). Must stay under a third of the
+		// cap, the headroom the cap was sized for.
+		{"ceiling of the fetch page caps", stateShape{pending: 2 * live, receipted: live, attested: 100}, maxStateBytes / 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := saturatedState(tc.shape)
+			path := statePath(t.TempDir(), want.Repo, want.PR)
+
+			if err := save(path, want); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() > int64(tc.maxBytes) {
+				t.Errorf("state is %d bytes, want at most %d (the read cap is %d)", info.Size(), tc.maxBytes, maxStateBytes)
+			}
+
+			got, err := readStateStrict(path)
+			if err != nil {
+				t.Fatalf("readStateStrict refused a state save wrote (%d bytes): %v", info.Size(), err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("state did not round-trip through save and readStateStrict (%d bytes)", info.Size())
+			}
+			t.Logf("%s: %d bytes of %d", tc.name, info.Size(), maxStateBytes)
+		})
+	}
+}
+
+// #1934: stop and status read the same state, so a file the hardened reader refuses
+// must make them fail visibly and leave everything as it was: never the host stop's
+// "unreadable, so remove it" path (that would delete a file that may belong to a live
+// supervisor), never a signal, never a stopped-state rewrite. Only a plain corrupt file
+// keeps the host stop's documented removal (TestStop_HostOutputAndErrorsUnchanged).
+func TestStopAndStatusRefuseAnUntrustedStateFileAndLeaveItInPlace(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			supervisor := startOwnedFixture(t, false)
+			dir, _ := hostStopFixture(t, "o/r", "42")
+			path := plant(t, dir, supervisor.pid)
+			before := snapshotTree(t, dir)
+
+			stops := []struct {
+				name     string
+				call     func() error
+				pathFree bool // the daemon-relayed classes never name a path (#1390 P33)
+			}{
+				{"host Stop", func() error { return Stop("42", dir) }, false},
+				{"StopRepo", func() error { return StopRepo("o/r", "42", dir) }, true},
+				{"StopForwarded", func() error { return StopForwarded("o/r", "42", dir) }, true},
+			}
+			for _, tc := range stops {
+				err := tc.call()
+				if !errors.Is(err, ErrStateUnreadable) {
+					t.Errorf("%s = %v, want ErrStateUnreadable", tc.name, err)
+					continue
+				}
+				if named := strings.Contains(err.Error(), path); named == tc.pathFree {
+					t.Errorf("%s error %q: names the state path = %v, want %v", tc.name, err, named, !tc.pathFree)
+				}
+			}
+			for _, status := range []func(string, string, string) (ipc.BabysitStatus, error){StatusRepo, StatusForwarded} {
+				if st, err := status("o/r", "42", dir); !errors.Is(err, ErrStateUnreadable) || strings.Contains(err.Error(), dir) {
+					t.Errorf("status = %+v, %v, want a path-free ErrStateUnreadable", st, err)
+				}
+			}
+
+			requireStillRunning(t, supervisor)
+			if after := snapshotTree(t, dir); !maps.Equal(before, after) {
+				t.Errorf("the state directory changed: before %v, after %v", before, after)
+			}
+		})
+	}
+}
+
+// #1934: an arm given a relative --dir keeps working and records the absolute path,
+// so the recovery start (which treats a relative recorded directory as gone) can use it.
+func TestArmRecordsAnAbsoluteLaunchDir(t *testing.T) {
+	e := newArmEnv(t)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var argv []string
+	startSupervisor = func(cmd *exec.Cmd) error { e.started.Add(1); argv = cmd.Args; return nil }
+	o := e.opts()
+	o.Dir = filepath.Join("work", "o-r")
+
+	if res, err := Arm(o); err != nil || res.Outcome != OutcomeConfirmed {
+		t.Fatalf("Arm = %+v, %v; want confirmed", res, err)
+	}
+
+	if got, want := argvOptions(t, argv).Dir, filepath.Join(cwd, "work", "o-r"); got != want {
+		t.Errorf("supervisor --dir = %q, want the absolute %q", got, want)
+	}
+	if _, _, dir := resolveLaunchTarget(Options{Session: "work", Dir: "work/o-r"}); !filepath.IsAbs(dir) {
+		t.Errorf("resolveLaunchTarget dir = %q, want an absolute path", dir)
+	}
 }
 
 // TestStatusRepo_ReportsPersistedStateAndLiveness covers P24: liveness is
@@ -7285,9 +7640,10 @@ func TestLiveSupervisors_ACorruptFileCountsTowardTheTotalOnly(t *testing.T) {
 }
 
 // Only *.json entries are state; a lock, a log or a stray temp file that holds a
-// live-looking state is ignored, and an entry that vanishes between the listing
-// and the read (a dangling link stands in for the race) is skipped, not counted.
-func TestLiveSupervisors_IgnoresNonStateEntriesAndSkipsVanishedOnes(t *testing.T) {
+// live-looking state is ignored. A symlink named like a state file is refused, not
+// followed (#1934), so it counts as one unreadable file toward the host total and
+// never as a vanished entry.
+func TestLiveSupervisors_IgnoresNonStateEntriesAndCountsALinkAsUnreadable(t *testing.T) {
 	stubLivePID(t)
 	dir := t.TempDir()
 	liveState := State{Repo: "acme/widgets", PR: "1", PID: liveTestPID, Status: "running"}
@@ -7309,8 +7665,26 @@ func TestLiveSupervisors_IgnoresNonStateEntriesAndSkipsVanishedOnes(t *testing.T
 	if err != nil {
 		t.Fatalf("LiveSupervisors: %v", err)
 	}
-	if got.Total != 1 || !maps.Equal(got.ByRepo, map[string]int{"acme/widgets": 1}) {
-		t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, want only the one real live state", got.ByRepo, got.Total)
+	if got.Total != 2 || !maps.Equal(got.ByRepo, map[string]int{"acme/widgets": 1}) {
+		t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, want the one real live state plus the link counted as unreadable", got.ByRepo, got.Total)
+	}
+}
+
+// #1934: every untrusted state file counts toward the host total as one unreadable
+// state and never toward a repo, so the arm cap stays fail-closed.
+func TestLiveSupervisors_CountsAnUntrustedStateFileAsUnreadable(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubLivePID(t)
+			dir := t.TempDir()
+			plant(t, dir, liveTestPID)
+
+			got, err := LiveSupervisors(dir)
+
+			if err != nil || got.Total != 1 || len(got.ByRepo) != 0 || got.Live("o/r", "790") {
+				t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, %v; want one unreadable file counted to the total alone", got.ByRepo, got.Total, err)
+			}
+		})
 	}
 }
 
@@ -9103,7 +9477,7 @@ func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
 			if tc.direct {
 				o := e.opts()
 				o.Once = tc.once
-				res, err = startClaimed(o, "o/r", gen)
+				res, err = startClaimed(o, "o/r", gen, "")
 			} else {
 				res, err = startRecovery(e.dir, "o/r", cmp.Or(tc.pr, "42"), gen+tc.genDelta)
 			}
