@@ -16,7 +16,7 @@
 #                                (no network call from a checkout or the
 #                                installed cenci-installer; a lone downloaded
 #                                install.sh first verifies the latest release's
-#                                installer and its module; no other step runs)
+#                                installer and its modules; no other step runs)
 #   cenci-installer uninstall   remove plugins, PATH links, daemon, config,
 #                                and every cenci sandbox container/image/
 #                                volume on this machine
@@ -4177,7 +4177,7 @@ Usage:
                                 (no network call from a checkout or the
                                 installed cenci-installer; a lone downloaded
                                 install.sh first verifies the latest release's
-                                installer and its module; no other step runs)
+                                installer and its modules; no other step runs)
   cenci-installer uninstall    remove plugins, PATH links, daemon, config,
                                 and every cenci sandbox container/image/
                                 volume on this machine

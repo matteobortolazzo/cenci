@@ -303,7 +303,7 @@ run_root_owner_cases() {
 
     echo "case: (9e) a canary install/lib/output.sh in a script directory the caller does not own (not world-writable): never sourced"
     new_case foreign-owner-canary
-    stage_script "${C_DIR}/foreign"
+    stage_script "${C_DIR}/foreign" with-modules
     write_canary "${C_DIR}/foreign/install/lib/output.sh"
     chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
     chown -R "$(foreign_uid)" "${C_DIR}/foreign"
@@ -324,7 +324,7 @@ run_root_owner_cases() {
     else
         printf '%s\n' "${mutant}" >"${C_DIR}/mutant-install.sh"
         INSTALL_SRC="${C_DIR}/mutant-install.sh"
-        stage_script "${C_DIR}/foreign"
+        stage_script "${C_DIR}/foreign" with-modules
         INSTALL_SRC=""
         write_canary "${C_DIR}/foreign/install/lib/output.sh"
         chmod 755 "${C_DIR}/foreign" "${C_DIR}/foreign/install" "${C_DIR}/foreign/install/lib"
@@ -1122,6 +1122,39 @@ for mod in "${MODULES[@]}"; do
 done
 printf 'X=1\nf() {\n\ttrue\n}\n' >"${WORK}/module-with-assignment.sh"
 [[ -n "$(module_top_level_code "${WORK}/module-with-assignment.sh")" ]] || fail "the functions-only scan did not catch a top-level assignment"
+
+# expected_fns_of <install.sh> <module> — what that installer's loader expects the
+# module to define, by running its own install_lib_expected_fns.
+expected_fns_of() {
+    local fn_text
+    fn_text="$(awk '/^install_lib_expected_fns\(\) \{$/ { on = 1 } on { print } on && $0 == "}" { exit }' "$1")"
+    [[ -n "${fn_text}" ]] || return 2
+    bash -c "${fn_text}"$'\n''install_lib_expected_fns "$1"' _ "$2" | tr ' ' '\n' | sort
+}
+
+echo "case: (21d) the loader's expected-function list for each module equals the functions the module file defines"
+for mod in "${MODULES[@]}"; do
+    want="$(expected_fns_of "${ROOT}/install.sh" "${mod}")" || { fail "could not read the expected-function list for ${mod}"; continue; }
+    have="$(module_fns "${mod}" | sort)"
+    [[ -n "${want}" ]] || fail "empty expected-function list for ${mod}"
+    [[ "${want}" == "${have}" ]] || fail "expected-function list for ${mod} differs from its definitions: $(diff <(printf '%s\n' "${want}") <(printf '%s\n' "${have}") | tr '\n' ' ')"
+done
+# Negative control: a list missing one function must be reported as a difference.
+sed 's/ refresh_lazyboards / /' "${ROOT}/install.sh" >"${WORK}/install-short-list.sh"
+[[ "$(expected_fns_of "${WORK}/install-short-list.sh" lazyboards)" != "$(module_fns lazyboards | sort)" ]] || fail "the list comparison did not catch a dropped refresh_lazyboards"
+
+echo "case: (21e) a module in the loader's list with no expected-function list exits 1 before any change"
+new_case module-without-list
+sed 's/^INSTALL_LIB_MODULES=(\(.*\))$/INSTALL_LIB_MODULES=(\1 extra)/' "${ROOT}/install.sh" >"${C_DIR}/install-extra.sh"
+grep -q '^INSTALL_LIB_MODULES=(.* extra)$' "${C_DIR}/install-extra.sh" || fail "setup did not add a module to the staged copy's list"
+INSTALL_SRC="${C_DIR}/install-extra.sh"
+stage_script "${C_DIR}/script" with-modules
+INSTALL_SRC=""
+printf 'extra_fn() { :; }\n' >"${C_DIR}/script/install/lib/extra.sh"
+before="$(snapshot "${C_HOME}")"
+run_file "${C_DIR}/script/install.sh" --yes --no-build
+assert_failed_clean "${before}"
+assert_in "${C_ERR}" "install library extra.sh has no expected-function list"
 
 for mod in "${MODULES[@]}"; do
     [[ "${mod}" != output ]] || continue

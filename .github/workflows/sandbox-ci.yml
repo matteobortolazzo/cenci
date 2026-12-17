@@ -74,7 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: shellcheck
         run: |
-          # -x follows install.sh's `source` of install/lib/output.sh. It is a
+          # install/lib/*.sh are passed explicitly: the loader sources its modules through a loop, so -x cannot follow them from install.sh. It is a
           # separate call because -x on the suites below would make their
           # existing `source=` directives start following their libs too.
           shellcheck -x install.sh install/lib/*.sh
