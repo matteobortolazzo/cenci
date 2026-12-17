@@ -83,6 +83,7 @@ const (
 	recReasonStartFailed   = "supervisor start failed"
 	recReasonPolicyHold    = "local policy hold"
 	recReasonRefused       = "supervisor arm refused"
+	recReasonUnverified    = "supervisor liveness unverified"
 )
 
 // SupervisorCountUnavailableReason is recReasonCount, exported because the daemon's
@@ -95,7 +96,31 @@ const (
 	nextWait       = "wait; the next recovery scan retries on its own"
 	nextPolicy     = "clear the local policy hold; the next recovery scan retries on its own"
 	nextUnreadable = "inspect and fix the host babysit files for this PR, then re-arm with cenci babysit <pr> --agent <agent>"
+
+	nextUnverified = "check that the PR's supervisor is still running; the next recovery scan checks again"
 )
+
+// supervisorCommandLine is a test seam: it reports whether pid's command line is readable
+// and names pr's supervisor. Unlike processOwned it has no #787 liveness fallback, so a
+// host without procfs never confirms a process by being alive (#1936).
+var supervisorCommandLine = defaultSupervisorCommandLine
+
+// defaultSupervisorCommandLine reads /proc/<pid>/cmdline. Where procfs is readable at all
+// (Linux), a command line that cannot be read is "not confirmed" and `ps` is never run.
+// Where procfs is unavailable entirely (macOS), the command line comes from a bounded
+// `ps -o command= -p <pid>` (recover_ps.go); a failed, timed-out or empty read is "not
+// confirmed" too. Both paths test the text with cmdlineIsSupervisor.
+func defaultSupervisorCommandLine(pid int, pr string) bool {
+	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	if err == nil {
+		return cmdlineIsSupervisor(b, pr)
+	}
+	if procfsAvailable() {
+		return false
+	}
+	out, err := psCommandLine(pid)
+	return err == nil && cmdlineIsSupervisor(out, pr)
+}
 
 // workHoldReasons are the fixed leading texts of a localmode WorkHold. localmode appends
 // a cause or a quoted value to some of them, which can carry config content or a path,
@@ -194,18 +219,21 @@ func (r *Recovery) Scan(ctx context.Context) (RecoveryReport, error) {
 type recordKind int
 
 const (
-	kindStopped recordKind = iota // ended: left alone and uncounted
-	kindRefused                   // the arm will not start a supervisor: blocked, never retried
-	kindUnknown                   // a process is alive but its start time cannot be read
-	kindLive                      // a confirmed, live owner
-	kindBusy                      // an arm in flight, or a recorded child still alive
-	kindStale                     // the supervisor is gone: recoverable
+	kindStopped    recordKind = iota // ended: left alone and uncounted
+	kindRefused                      // the arm will not start a supervisor: blocked, never retried
+	kindUnknown                      // a process is alive but its start time cannot be read
+	kindLive                         // a confirmed, live owner
+	kindUnverified                   // a live owner whose start time cannot be read and whose command line is not the supervisor's
+	kindBusy                         // an arm in flight, or a recorded child still alive
+	kindStale                        // the supervisor is gone: recoverable
 )
 
 // classify applies Arm's liveness rules (liveOwner, inFlight) and two stricter ones: a
 // process whose liveness cannot be told is never taken for gone, and a requested record
 // whose recorded child is alive is never claimed (its requester may have exited after
-// spawning, and the child is about to confirm).
+// spawning, and the child is about to confirm). A live owner whose start time cannot be
+// read at all (a host without process start times, such as macOS) is accepted as live only
+// when its command line names the PR's supervisor: the pid may have been reused (#1936).
 func classify(rec supervisionRecord) recordKind {
 	switch {
 	case rec.State == supStopped:
@@ -215,6 +243,9 @@ func classify(rec supervisionRecord) recordKind {
 	case livenessUnknown(rec):
 		return kindUnknown
 	case liveOwner(rec):
+		if ownerUnverified(rec) {
+			return kindUnverified
+		}
 		return kindLive
 	case inFlight(rec), rec.State == supRequested && !capacity.ProcessGone(supervisionProbe, rec.Child.PID, rec.Child.Start):
 		return kindBusy
@@ -240,6 +271,19 @@ func livenessUnknown(rec supervisionRecord) bool {
 		start, alive := supervisionProbe(p.PID)
 		return alive && start == ""
 	})
+}
+
+// ownerUnverified reports whether a live confirmed owner cannot be told from a reused pid:
+// its start time cannot be read now (livenessUnknown already took the record that had one
+// recorded), and its command line, read from /proc or, on a host with no procfs, through a
+// bounded `ps`, does not confirm the PR's supervisor. A readable start time, which is every
+// Linux owner, is never unverified and never reads a command line.
+func ownerUnverified(rec supervisionRecord) bool {
+	start, _ := supervisionProbe(rec.Owner.PID)
+	if start != "" {
+		return false
+	}
+	return !supervisorCommandLine(rec.Owner.PID, strconv.Itoa(rec.PR))
 }
 
 // scanFile classifies the record filed under name and recovers it when it is stale.
@@ -273,6 +317,11 @@ func (p *scanPass) scanFile(name string) *RecoveryEntry {
 		delete(p.r.memo, key)
 		p.settle(rec)
 		return nil
+	case kindUnverified:
+		// A fresh entry on every scan: no settle, so the budget is never reset on an owner
+		// that may be a reused pid, and no memo delay, so a real death is recovered on the
+		// scan that sees it instead of after a backoff the healthy scans built up (#1936).
+		return p.entry(rec, RecoveryBlocked, recReasonUnverified)
 	case kindBusy:
 		return p.entry(rec, RecoveryPending, recReasonArmInProgress)
 	}
@@ -567,6 +616,8 @@ func (p *scanPass) entry(rec supervisionRecord, outcome RecoveryOutcome, reason 
 		next = nextPolicy
 	case reason == recReasonExhausted, reason == recReasonNoAgent:
 		next = p.rearm(rec)
+	case reason == recReasonUnverified:
+		next = nextUnverified
 	}
 	return &RecoveryEntry{Repo: rec.Repo, PR: pr, Outcome: outcome, Reason: reason, NextAction: next}
 }

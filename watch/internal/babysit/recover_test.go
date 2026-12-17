@@ -48,6 +48,12 @@ const (
 	// amendment 6): its stored text is printable and bounded but not path-free, so it
 	// never reaches an entry, the snapshot or `cenci status`.
 	wantRefused = "supervisor arm refused"
+	// wantLivenessUnverified is the reason of a live confirmed owner whose start time
+	// the platform cannot read and whose command line does not name the supervisor
+	// (#1936), and wantUnverifiedNext its next action: neither `stop` nor a re-arm is
+	// safe to suggest there, so the text only asks for a check.
+	wantLivenessUnverified = "supervisor liveness unverified"
+	wantUnverifiedNext     = "check that the PR's supervisor is still running; the next recovery scan checks again"
 
 	wantReArm = "cenci babysit 42 --agent claude"
 	wantReset = "cenci babysit reset 42 --session <name> --tmux-socket <path>"
@@ -1740,4 +1746,323 @@ func TestRecoveryScanUnlistableDirectoryIsAnError(t *testing.T) {
 	if _, statErr := os.Stat(filepath.Join(r.dir, supervisionDirName)); statErr != nil {
 		t.Errorf("the supervision path = %v, want it left alone", statErr)
 	}
+}
+
+// stubSupervisorCommandLine replaces the owner command-line seam for the test (#1936).
+func stubSupervisorCommandLine(t *testing.T, f func(pid int, pr string) bool) {
+	t.Helper()
+	original := supervisorCommandLine
+	supervisorCommandLine = f
+	t.Cleanup(func() { supervisorCommandLine = original })
+}
+
+// stubProcfsAvailable replaces the "is procfs readable at all" check for the test, so one
+// Linux host models both a host with procfs and one without (#1936).
+func stubProcfsAvailable(t *testing.T, available bool) {
+	t.Helper()
+	original := procfsAvailable
+	procfsAvailable = func() bool { return available }
+	t.Cleanup(func() { procfsAvailable = original })
+}
+
+// stubPSCommandLine replaces the bounded `ps` command-line reader for the test (#1936).
+func stubPSCommandLine(t *testing.T, f func(pid int) ([]byte, error)) {
+	t.Helper()
+	original := psCommandLine
+	psCommandLine = f
+	t.Cleanup(func() { psCommandLine = original })
+}
+
+// forbidPSCommandLine makes any `ps` read fail the test: Linux never runs `ps`.
+func forbidPSCommandLine(t *testing.T) {
+	t.Helper()
+	stubPSCommandLine(t, func(pid int) ([]byte, error) {
+		t.Fatalf("ps was run for pid %d on a host where the command line is read another way", pid)
+		return nil, nil
+	})
+}
+
+// confirmedOwner seeds generation 1 of repo#pr as confirmed with an owner recorded with
+// start and probed as answer, plus the state file a recovery would read.
+func (r *recoverEnv) confirmedOwner(repo string, pr int, start string, answer probeAnswer) procID {
+	r.t.Helper()
+	n := strconv.Itoa(pr)
+	requester := r.proc(false)
+	sup := r.sup()
+	if _, _, err := sup.request(repo, n, originOf("", requester), requester); err != nil {
+		r.t.Fatalf("seed request: %v", err)
+	}
+	owner := procID{PID: r.nextPID, Start: start}
+	r.nextPID++
+	r.probe.set(owner.PID, answer)
+	if err := sup.confirm(repo, n, 1, owner); err != nil {
+		r.t.Fatalf("seed confirm: %v", err)
+	}
+	r.writeState(repo, pr)
+	return owner
+}
+
+// unverifiedOwner is o/r PR 42 on a host that cannot read process start times: the owner
+// was recorded with none and the probe answers live with none.
+func (r *recoverEnv) unverifiedOwner() procID {
+	r.t.Helper()
+	return r.confirmedOwner("o/r", 42, "", probeAnswer{alive: true})
+}
+
+func wantUnverifiedEntry() RecoveryEntry {
+	return RecoveryEntry{Repo: "o/r", PR: "42", Outcome: RecoveryBlocked, Reason: wantLivenessUnverified, NextAction: wantUnverifiedNext}
+}
+
+// #1936 (ticket AC): a live owner whose start time cannot be read and whose command line
+// is not the PR's supervisor may be a reused pid. The scan reports it blocked with the
+// fixed reason and next action, on every scan, and starts, spends and changes nothing.
+func TestRecoveryScanUnverifiedLivenessIsAVisibleBlockedEntry(t *testing.T) {
+	r := newRecoverEnv(t)
+	owner := r.unverifiedOwner()
+	stubSupervisorCommandLine(t, func(pid int, pr string) bool {
+		if pid != owner.PID || pr != "42" {
+			t.Errorf("command line checked for pid %d, PR %q, want the owner %d and PR 42", pid, pr, owner.PID)
+		}
+		return false
+	})
+
+	for range 3 {
+		rep := r.scanTree(true)
+
+		r.requireEntries(rep, wantUnverifiedEntry())
+		r.requireNoStart()
+		requireAttempts(t, r.budget(), "o/r", "42", 0)
+		r.requireRecord(supConfirmed, 1)
+		r.advance(time.Minute)
+	}
+}
+
+// #1936: the same with the real command-line check. It cannot read the pid's command line
+// (procfs is readable here, the fake pid has no entry), which is "not confirmed", so the
+// entry is still reported.
+func TestRecoveryScanUnverifiedLivenessUnreadableCommandLineIsReported(t *testing.T) {
+	r := newRecoverEnv(t)
+	stubProcfsAvailable(t, true)
+	forbidPSCommandLine(t)
+	r.unverifiedOwner() // the real supervisorCommandLine: the fake pid has no /proc entry
+
+	rep := r.scanTree(true)
+
+	r.requireEntries(rep, wantUnverifiedEntry())
+	r.requireNoStart()
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
+}
+
+// #1936: an owner whose command line names the PR's supervisor is accepted as live and
+// reports nothing, and its attempt count settles after the healthy window as before.
+func TestRecoveryScanUnverifiedLivenessVerifiedSupervisorSettlesTheBudget(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.unverifiedOwner()
+	stubSupervisorCommandLine(t, func(_ int, pr string) bool { return pr == "42" })
+	if err := r.budget().record("o/r", "42", scanBase.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	r.requireEntries(r.scan())
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+
+	r.advance(2 * defaultMaxInterval)
+	r.requireEntries(r.scan())
+
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
+	r.requireNoStart()
+}
+
+// #1936: an unverified owner never settles the budget, however long it has been live,
+// so a lost supervisor behind a reused pid keeps its spent attempts.
+func TestRecoveryScanUnverifiedLivenessDoesNotSettleTheBudget(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.unverifiedOwner()
+	stubSupervisorCommandLine(t, func(int, string) bool { return false })
+	if err := r.budget().record("o/r", "42", scanBase.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	r.advance(2 * defaultMaxInterval)
+
+	rep := r.scan()
+
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+	r.requireEntries(rep, wantUnverifiedEntry())
+	r.requireNoStart()
+}
+
+// #1936: Linux does not change. An owner whose start time the probe can read is judged
+// by the start time alone, and its command line is never consulted: a recorded and a
+// probed start time that agree, and a degenerate record with no recorded start time but
+// a readable probed one, are both live, report nothing and settle the budget.
+func TestRecoveryScanUnverifiedLivenessLeavesReadableStartTimesAlone(t *testing.T) {
+	cases := []struct {
+		name     string
+		recorded string
+		probed   probeAnswer
+	}{
+		{"a recorded start time that matches the probed one", "5", probeAnswer{start: "5", alive: true}},
+		{"no recorded start time and a readable probed one", "", probeAnswer{start: "7", alive: true}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.confirmedOwner("o/r", 42, tc.recorded, tc.probed)
+			stubSupervisorCommandLine(t, func(pid int, pr string) bool {
+				t.Fatalf("the command line of pid %d (PR %s) was read although its start time is readable", pid, pr)
+				return false
+			})
+			if err := r.budget().record("o/r", "42", scanBase.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+
+			r.requireEntries(r.scan())
+
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+			r.requireNoStart()
+		})
+	}
+}
+
+// #1936: the unverified scans leave no backoff behind. When the owner then dies the
+// record is stale and the very next scan recovers it, with no retry delay carried over.
+func TestRecoveryScanUnverifiedLivenessCarriesNoBackoffIntoRecovery(t *testing.T) {
+	r := newRecoverEnv(t)
+	owner := r.unverifiedOwner()
+	stubSupervisorCommandLine(t, func(int, string) bool { return false })
+	r.confirmAsNewProcess()
+	for range 4 {
+		r.requireEntries(r.scan(), wantUnverifiedEntry())
+		r.advance(time.Minute)
+	}
+	r.probe.set(owner.PID, probeAnswer{}) // the supervisor dies
+
+	r.requireEntries(r.scan(), entry42(RecoveryRecovered, wantRestarted))
+
+	if r.started.Load() != 1 {
+		t.Errorf("supervisors started = %d, want 1 on the scan after the owner died", r.started.Load())
+	}
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+}
+
+// #1936: on a host without procfs the command line is read with a bounded `ps`. A healthy
+// supervisor is confirmed by it: no entry, and the attempt count settles after the
+// healthy window as it does on Linux.
+func TestRecoveryScanUnverifiedLivenessWithoutProcfsPSConfirmsTheSupervisor(t *testing.T) {
+	r := newRecoverEnv(t)
+	owner := r.unverifiedOwner() // the real supervisorCommandLine: the fake pid has no /proc entry
+	stubProcfsAvailable(t, false)
+	stubPSCommandLine(t, func(pid int) ([]byte, error) {
+		if pid != owner.PID {
+			t.Errorf("ps read pid %d, want the owner %d", pid, owner.PID)
+		}
+		return []byte("/home/dev/.local/bin/cenci babysit 42 --agent claude\n"), nil
+	})
+	if err := r.budget().record("o/r", "42", scanBase.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+
+	r.requireEntries(r.scan())
+	requireAttempts(t, r.budget(), "o/r", "42", 1)
+
+	r.advance(2 * defaultMaxInterval)
+	r.requireEntries(r.scan())
+
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
+	r.requireNoStart()
+}
+
+// #1936: on a host without procfs every other `ps` outcome is "not confirmed": another
+// process holding the pid, a PR number that is not this one's, a `ps` that fails or times
+// out, and one that prints nothing. Each reports the visible entry and keeps the budget.
+func TestRecoveryScanUnverifiedLivenessWithoutProcfsPSDoesNotConfirm(t *testing.T) {
+	cases := []struct {
+		name string
+		out  []byte
+		err  error
+	}{
+		{name: "another process holds the pid", out: []byte("/usr/sbin/sshd -D\n")},
+		{name: "a supervisor of another PR", out: []byte("/usr/bin/cenci babysit 7 --agent claude\n")},
+		{name: "ps fails", err: errors.New("ps exited 1")},
+		{name: "ps times out", err: context.DeadlineExceeded},
+		{name: "ps prints nothing"},
+		{name: "ps prints only white space", out: []byte("  \n")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.unverifiedOwner()
+			stubProcfsAvailable(t, false)
+			stubPSCommandLine(t, func(int) ([]byte, error) { return tc.out, tc.err })
+			if err := r.budget().record("o/r", "42", scanBase.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			r.advance(2 * defaultMaxInterval)
+
+			rep := r.scan()
+
+			r.requireEntries(rep, wantUnverifiedEntry())
+			requireAttempts(t, r.budget(), "o/r", "42", 1)
+			r.requireNoStart()
+		})
+	}
+}
+
+// #1936: Linux never runs `ps`. Where procfs is readable, a command line that cannot be
+// read (a hidden or reused pid) is "not confirmed" on its own.
+func TestRecoveryScanUnverifiedLivenessWithProcfsNeverRunsPS(t *testing.T) {
+	r := newRecoverEnv(t)
+	r.unverifiedOwner() // no /proc entry for the fake pid
+	stubProcfsAvailable(t, true)
+	forbidPSCommandLine(t)
+
+	rep := r.scan()
+
+	r.requireEntries(rep, wantUnverifiedEntry())
+	r.requireNoStart()
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
+}
+
+// #1936: an owner whose start time is readable is judged by it alone: neither the command
+// line nor `ps` is consulted, on a host with procfs or without.
+func TestRecoveryScanReadableStartTimeNeverConsultsTheCommandLineOrPS(t *testing.T) {
+	for _, procfs := range []bool{true, false} {
+		t.Run(fmt.Sprintf("procfs available %v", procfs), func(t *testing.T) {
+			r := newRecoverEnv(t)
+			r.confirmedOwner("o/r", 42, "5", probeAnswer{start: "5", alive: true})
+			stubProcfsAvailable(t, procfs)
+			forbidPSCommandLine(t)
+			stubSupervisorCommandLine(t, func(pid int, pr string) bool {
+				t.Fatalf("the command line of pid %d (PR %s) was read although its start time is readable", pid, pr)
+				return false
+			})
+			if err := r.budget().record("o/r", "42", scanBase.Add(-time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+
+			r.requireEntries(r.scan())
+
+			requireAttempts(t, r.budget(), "o/r", "42", 0)
+			r.requireNoStart()
+		})
+	}
+}
+
+// #1936: a record that was stale when the scan classified it but is an unverified live
+// owner by the lock-free re-read is not claimed over.
+func TestRecoveryScanUnverifiedLivenessIsNotClaimedAtTheReread(t *testing.T) {
+	r := newRecoverEnv(t)
+	owner := r.confirmedOwner("o/r", 42, "", probeAnswer{}) // gone when classified
+	stubSupervisorCommandLine(t, func(int, string) bool { return false })
+	r.onGh = oneShot(func() { r.probe.set(owner.PID, probeAnswer{alive: true}) })
+
+	rep := r.scan()
+
+	if r.ghCalls == 0 {
+		t.Fatal("the scan never read the PR, so it never reached the re-read")
+	}
+	r.requireEntries(rep)
+	r.requireNoStart()
+	requireAttempts(t, r.budget(), "o/r", "42", 0)
+	r.requireRecord(supConfirmed, 1)
 }
