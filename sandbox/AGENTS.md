@@ -26,7 +26,11 @@ bash sandbox/tests/smoke.test.sh   # runtime smoke test; self-skips without dock
 Host-runnable installer suites (mock PATH + fake HOME, no container needed):
 ```bash
 bash sandbox/tests/install-update.test.sh        # daemon restart on update
-bash sandbox/tests/installer-clients.test.sh     # client detection + launchers
+bash sandbox/tests/installer-clients.test.sh     # cross-client cases (none or more than one client): detection, daemon/service/hook health, shadow, release pinning, cosign, supply chain, dual-client
+bash sandbox/tests/installer-clients-claude.test.sh   # Claude-only installer cases: declarations, settings repair, plugin queries
+bash sandbox/tests/installer-clients-codex.test.sh    # Codex-only installer cases, incl. the Codex idle-process drift case
+bash sandbox/tests/installer-clients-opencode.test.sh # OpenCode-only installer cases, incl. the contract case that keeps install.sh off the container-only seeding helper
+bash sandbox/tests/installer-clients-sysbox.test.sh   # sysbox-runc doctor cases
 bash sandbox/tests/installer-selection.test.sh   # install.sh --only <list> parsing/validation, exit-2 usage-error contract, piped re-exec forwarding
 bash sandbox/tests/cenci-widgets.test.sh         # GUI bar-widget detect/install/reload
 bash sandbox/tests/settings-merge.test.sh        # lib/migrate-settings.sh deep-merge behavior
