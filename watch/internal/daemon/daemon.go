@@ -139,6 +139,12 @@ type Daemon struct {
 	babysitRecoverFollowUp bool
 	babysitRecoverOverrun  bool
 	babysitRecoverErr      string
+	// babysitRecoverPersist writes the full summary to the host-private file (#1937),
+	// because the broadcast carries the counts only. It is nil in newDaemon, so a
+	// newDaemon-based test never writes the state directory, and installHostSeams installs
+	// it beside the scan, under the same gate.
+	babysitRecoverPersist  func(*watch.BabysitRecovery) error
+	babysitRecoverWriteErr string
 
 	// armSpawn is the injectable seam a validated babysit-arm request (#1094)
 	// delegates to, mirroring closeGuard/killer/reaper. It executes on the
@@ -323,10 +329,11 @@ func (d *Daemon) attachReceiver(recv *ipc.EventReceiver) {
 // tmux pane lister, sandbox gate and registry and user-config paths (#1267),
 // and the babysit attention scan's hold reader (#1711), and the babysit recovery
 // scan (#1850), admitted through the arm caps and left unwired in a sandbox or a
-// supervisor's environment.
+// supervisor's environment, with its host-private summary writer (#1937), wired and
+// gated the same way.
 // newDaemon leaves them inert -- the arm and stop/status seams nack, the launch
 // lookup never matches, procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
-// babysitHolds, babysitRecover and worktreeReader are nil -- so newDaemon-based
+// babysitHolds, babysitRecover, babysitRecoverPersist and worktreeReader are nil -- so newDaemon-based
 // tests never shell out, read the babysit state directory or signal real
 // processes. Run is the only production caller,
 // and TestInstallHostSeams_InstallsTheRealProcessKiller,
@@ -359,6 +366,9 @@ func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) 
 		log.Printf("babysit-recovery: disabled (CENCI_BABYSIT_SUPERVISOR is set)")
 	default:
 		d.babysitRecover = babysit.NewRecovery(d.armReservations.admit).Scan
+		d.babysitRecoverPersist = func(s *watch.BabysitRecovery) error {
+			return writeBabysitRecoveryFile(BabysitRecoveryDir(), s)
+		}
 	}
 	d.worktreeReader = &ticketstate.Reader{}
 	d.newWorktreeResolver = func() repoResolver { return &ticketstate.Resolver{} }

@@ -32,7 +32,10 @@ var babysitRecoverTimeout = 5 * time.Minute
 //
 // The summary is the latest completed scan's: a failed, timed-out or overdue scan keeps
 // the previous one and marks it stale (Stale), so `cenci status` never presents it as
-// current. Every log line carries the "babysit-recovery:" prefix.
+// current. The broadcast carries its counts only (#1937: the socket directory is mounted
+// into every sandbox, so the entries would name host repos and PRs to them); the full
+// summary is written to a host-private file, babysitRecoverPersist, which host `cenci
+// status` reads. Every log line carries the "babysit-recovery:" prefix.
 
 // babysitRecoverResult is what the off-loop scan hands back to the loop.
 type babysitRecoverResult struct {
@@ -112,7 +115,8 @@ func (d *Daemon) finishBabysitRecovery(res babysitRecoverResult) {
 //
 // A failed scan (a directory that cannot be listed, a timeout) keeps the previous
 // summary and marks it stale: nothing was learned, so nothing is cleared. The failure is
-// logged when it differs from the last one logged; a good scan forgets it.
+// logged when it differs from the last one logged; a good scan forgets it. A scan that
+// leaves the summary as it was retries a failed write of it.
 func (d *Daemon) applyBabysitRecovery(res babysitRecoverResult) {
 	d.babysitRecoverInFlight = false
 	d.babysitRecoverOverrun = false
@@ -123,23 +127,51 @@ func (d *Daemon) applyBabysitRecovery(res babysitRecoverResult) {
 	}
 	next := babysitRecoverySummary(res.report)
 	if d.babysitRecovery.Equal(next) {
+		d.retryBabysitRecoveryPersist()
 		return
 	}
-	d.babysitRecovery = next
-	d.broadcast()
+	d.setBabysitRecovery(next)
 }
 
-// markBabysitRecoveryStale flags the current summary as out of date and broadcasts it.
+// markBabysitRecoveryStale flags the current summary as out of date and publishes it.
 // There is nothing to flag before the first good scan. The summary is replaced by a
 // copy, as a snapshot built earlier may still hold the old one.
 func (d *Daemon) markBabysitRecoveryStale() {
-	if d.babysitRecovery == nil || d.babysitRecovery.Stale {
+	if d.babysitRecovery == nil {
+		return
+	}
+	if d.babysitRecovery.Stale {
+		d.retryBabysitRecoveryPersist()
 		return
 	}
 	stale := *d.babysitRecovery
 	stale.Stale = true
-	d.babysitRecovery = &stale
+	d.setBabysitRecovery(&stale)
+}
+
+// setBabysitRecovery makes s the daemon's summary, writes it to the host-private file and
+// broadcasts the counts. A failed write is logged when it differs from the last one
+// logged (a good write forgets it) and never holds back the broadcast. It runs on the loop.
+func (d *Daemon) setBabysitRecovery(s *watch.BabysitRecovery) {
+	d.babysitRecovery = s
+	d.persistBabysitRecovery()
 	d.broadcast()
+}
+
+// persistBabysitRecovery writes the daemon's summary to the host-private file.
+func (d *Daemon) persistBabysitRecovery() {
+	if d.babysitRecoverPersist != nil {
+		logOnce(&d.babysitRecoverWriteErr, d.babysitRecoverPersist(d.babysitRecovery), "babysit-recovery: the host summary file was not written, `cenci status` cannot list the blocked PRs: %v")
+	}
+}
+
+// retryBabysitRecoveryPersist runs when a scan leaves the summary as it was: if the last
+// write failed, the file is missing or holds an older summary, so the write is tried again
+// (nothing changed, so there is no broadcast). It runs on the loop.
+func (d *Daemon) retryBabysitRecoveryPersist() {
+	if d.babysitRecoverWriteErr != "" && d.babysitRecovery != nil {
+		d.persistBabysitRecovery()
+	}
 }
 
 // babysitRecoverySummary is the snapshot object of one report: the counts of every

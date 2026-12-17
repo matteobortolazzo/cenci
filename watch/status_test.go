@@ -1489,6 +1489,9 @@ type babysitWorld struct {
 	stateHome string
 	stateDir  string
 	ghLog     string
+	// extraEnv is appended to the child environment, so a later entry wins over an earlier
+	// one of the same name.
+	extraEnv []string
 }
 
 func newBabysitWorld(t *testing.T) *babysitWorld {
@@ -1515,7 +1518,7 @@ func newBabysitWorld(t *testing.T) *babysitWorld {
 // env is the child environment: ambient gh credentials are neutralized as well,
 // so a gh that escaped the shim could not authenticate (test-isolation.md).
 func (w *babysitWorld) env(sandbox string) []string {
-	return []string{
+	return append([]string{
 		"PATH=" + filepath.Join(w.root, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"HOME=" + filepath.Join(w.root, "home"),
 		"XDG_CONFIG_HOME=" + filepath.Join(w.root, "config"),
@@ -1524,7 +1527,7 @@ func (w *babysitWorld) env(sandbox string) []string {
 		"CENCI_SANDBOX=" + sandbox,
 		"GH_TOKEN=", "GITHUB_TOKEN=", "GH_ENTERPRISE_TOKEN=", "GITHUB_ENTERPRISE_TOKEN=", "GH_HOST=",
 		"GH_CONFIG_DIR=" + filepath.Join(w.root, "ghconfig"),
-	}
+	}, w.extraEnv...)
 }
 
 type worldRun struct {
@@ -1727,8 +1730,49 @@ func (w *babysitWorld) serveCorrupt() string {
 	return socket
 }
 
-// P16: the recovery summary is printed right before the `babysit:` section: the counts, and
-// one line per blocked PR. Every state that is not a summary says why in one `unknown`
+// recoveryHostFile is the name of the host-private summary file the daemon writes in
+// <state>/cenci/babysit-recovery (#1937), holding {"schema":1,"summary":<the object>}. It
+// is the same shape internal/daemon's babysitrecoverfile_test.go pins.
+const recoveryHostFile = "summary.json"
+
+func (w *babysitWorld) recoveryDir() string {
+	return filepath.Join(w.stateHome, "cenci", "babysit-recovery")
+}
+
+// writeRecoveryFile writes raw as the host summary file, as the daemon would (0600 in a 0700
+// directory).
+func (w *babysitWorld) writeRecoveryFile(raw string) {
+	w.t.Helper()
+	if err := os.MkdirAll(w.recoveryDir(), 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.recoveryDir(), recoveryHostFile), []byte(raw), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// recoveryFile is a valid host summary file body for r.
+func recoveryFile(t *testing.T, r *watch.BabysitRecovery) string {
+	t.Helper()
+	body, err := json.Marshal(struct {
+		Schema  int                    `json:"schema"`
+		Summary *watch.BabysitRecovery `json:"summary"`
+	}{1, r})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// socketCounts is what the broadcast carries of r: the counts and the stale marker, and
+// entries always the empty array.
+func socketCounts(r *watch.BabysitRecovery) *watch.BabysitRecovery {
+	return &watch.BabysitRecovery{Pending: r.Pending, Recovered: r.Recovered, Blocked: r.Blocked, Stale: r.Stale, Entries: []watch.BabysitRecoveryEntry{}}
+}
+
+// P16 (#1937): the recovery summary is printed right before the `babysit:` section: the
+// counts from the snapshot, and one line per blocked PR from the host summary file, since the
+// socket carries no entries. Every state that is not a summary says why in one `unknown`
 // line, and a sandbox prints no recovery line at all (the scan runs on the host).
 func TestStatusBabysitRecoveryLines(t *testing.T) {
 	summary := func(r *watch.BabysitRecovery) func(w *babysitWorld) string {
@@ -1739,30 +1783,35 @@ func TestStatusBabysitRecoveryLines(t *testing.T) {
 		{Repo: "o/r", PR: "42", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 42"},
 		{Repo: "a/z", PR: "7", Outcome: "blocked", Reason: "supervisor liveness unknown", NextAction: "wait; the next recovery scan retries on its own"},
 	}}
+	stale := &watch.BabysitRecovery{Stale: true, Entries: []watch.BabysitRecoveryEntry{}}
 	cases := []struct {
 		name    string
 		sandbox string
+		file    *watch.BabysitRecovery // the host file, nil for none
 		serve   func(w *babysitWorld) string
 		want    string // the exact end of the output
 	}{
-		{"the counts and one line per blocked PR", "", summary(populated),
+		{"the counts and one line per blocked PR from the file", "", populated, summary(socketCounts(populated)),
 			"babysit recovery: 1 pending, 2 recovered, 2 blocked\n" +
 				"  o/r#42 blocked: launch target missing; next: cenci babysit reset 42\n" +
 				"  a/z#7 blocked: supervisor liveness unknown; next: wait; the next recovery scan retries on its own\n" +
 				"babysit: none\n"},
-		{"a stale summary says so", "", summary(&watch.BabysitRecovery{Stale: true, Entries: []watch.BabysitRecoveryEntry{}}),
+		{"a stale summary says so", "", stale, summary(socketCounts(stale)),
 			"babysit recovery: 0 pending, 0 recovered, 0 blocked (stale)\nbabysit: none\n"},
-		{"a snapshot with no summary", "", summary(nil),
+		{"a snapshot with no summary", "", populated, summary(nil),
 			"babysit recovery: unknown (not reported)\nbabysit: none\n"},
-		{"no daemon", "", func(*babysitWorld) string { return "" },
+		{"no daemon", "", populated, func(*babysitWorld) string { return "" },
 			"babysit recovery: unknown (daemon not running)\nbabysit: none\n"},
-		{"a snapshot that cannot be read", "", (*babysitWorld).serveCorrupt,
+		{"a snapshot that cannot be read", "", populated, (*babysitWorld).serveCorrupt,
 			"babysit recovery: unknown (snapshot unreadable)\nbabysit: none\n"},
-		{"inside a sandbox there is no recovery line", "1", summary(populated), "babysit: host only\n"},
+		{"inside a sandbox there is no recovery line", "1", populated, summary(socketCounts(populated)), "babysit: host only\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newBabysitWorld(t)
+			if tc.file != nil {
+				w.writeRecoveryFile(recoveryFile(t, tc.file))
+			}
 			got := w.statusAgainst(tc.sandbox, tc.serve(w))
 			if got.code != 0 || !strings.HasSuffix(got.stdout, tc.want) {
 				t.Errorf("code %d, output:\n%s\nwant exit 0 and the output to end with:\n%s", got.code, got.stdout, tc.want)
@@ -1770,25 +1819,151 @@ func TestStatusBabysitRecoveryLines(t *testing.T) {
 			if tc.sandbox != "" && strings.Contains(got.stdout, "babysit recovery") {
 				t.Errorf("a sandbox printed a recovery line:\n%s", got.stdout)
 			}
+			if strings.Contains(got.stdout, "host summary") {
+				t.Errorf("a note was printed where the file vouches for the counts, or there is no summary to vouch for:\n%s", got.stdout)
+			}
 		})
 	}
 }
 
-// The snapshot comes from a socket, so every recovery value is sanitized again at render:
-// no escape or control character reaches the terminal, a newline in a value cannot start a
-// forged line, and a value of any length stays bounded.
-func TestStatusBabysitRecoveryResanitizesTheSnapshot(t *testing.T) {
+// The blocked lines come from the host file alone: entries a snapshot still carries (an
+// older daemon, or anything else on the socket) are ignored, and the file's entries are
+// printed even when the snapshot's differ.
+func TestStatusBabysitRecoveryPrintsTheFileNotTheSnapshotEntries(t *testing.T) {
+	w := newBabysitWorld(t)
+	onFile := &watch.BabysitRecovery{Blocked: 1, Entries: []watch.BabysitRecoveryEntry{
+		{Repo: "file/repo", PR: "11", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 11"}}}
+	w.writeRecoveryFile(recoveryFile(t, onFile))
+	onSocket := &watch.BabysitRecovery{Blocked: 1, Entries: []watch.BabysitRecoveryEntry{
+		{Repo: "socket/repo", PR: "99", Outcome: "blocked", Reason: "from the socket", NextAction: "from the socket"}}}
+
+	got := w.statusAgainst("", w.broadcast(ipc.StateSnapshot{BabysitRecovery: onSocket}))
+
+	want := "babysit recovery: 0 pending, 0 recovered, 1 blocked\n" +
+		"  file/repo#11 blocked: launch target missing; next: cenci babysit reset 11\n" +
+		"babysit: none\n"
+	if got.code != 0 || !strings.HasSuffix(got.stdout, want) || strings.Contains(got.stdout, "socket/repo") {
+		t.Errorf("code %d, output:\n%s\nwant exit 0, the file's line and none of the snapshot's, ending with:\n%s", got.code, got.stdout, want)
+	}
+}
+
+// When the host file cannot vouch for the counts, the section is never empty or absent: the
+// counts line prints first, then exactly one closed-set note line, then the babysit section,
+// and no PR line comes from a file that did not match. Whatever the counts are, all zeros
+// included.
+func TestStatusBabysitRecoveryNoteMatrix(t *testing.T) {
+	blockedFile := &watch.BabysitRecovery{Blocked: 2, Entries: []watch.BabysitRecoveryEntry{
+		{Repo: "o/r", PR: "42", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 42"},
+		{Repo: "a/z", PR: "7", Outcome: "blocked", Reason: "supervisor liveness unknown", NextAction: "wait"}}}
+	zeros := &watch.BabysitRecovery{Entries: []watch.BabysitRecoveryEntry{}}
+	staleBlocked := &watch.BabysitRecovery{Blocked: 2, Stale: true, Entries: blockedFile.Entries}
+	blockedBody := recoveryFile(t, blockedFile)
+	staleBody := recoveryFile(t, staleBlocked)
+	otherCountsBody := recoveryFile(t, &watch.BabysitRecovery{Pending: 1, Blocked: 2, Entries: blockedFile.Entries})
+	// The counts and the stale flag match the snapshot, but the entries do not list every
+	// blocked PR the counts claim: a file that cannot vouch for them.
+	shortBody := recoveryFile(t, &watch.BabysitRecovery{Blocked: 2, Entries: blockedFile.Entries[:1]})
+	pendingOnlyBody := recoveryFile(t, &watch.BabysitRecovery{Blocked: 2, Entries: []watch.BabysitRecoveryEntry{
+		{Repo: "o/r", PR: "41", Outcome: "pending", Reason: "arm in progress", NextAction: "wait"}}})
+	cases := []struct {
+		name   string
+		snap   *watch.BabysitRecovery // what the socket carries
+		setup  func(w *babysitWorld)  // what is (not) on disk
+		counts string
+		note   string
+	}{
+		{"a missing file with all-zero counts", zeros, func(*babysitWorld) {},
+			"babysit recovery: 0 pending, 0 recovered, 0 blocked", "missing"},
+		{"a missing file with blocked PRs", blockedFile, func(*babysitWorld) {},
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked", "missing"},
+		{"an empty directory", blockedFile, func(w *babysitWorld) {
+			if err := os.MkdirAll(w.recoveryDir(), 0o700); err != nil {
+				w.t.Fatal(err)
+			}
+		}, "babysit recovery: 0 pending, 0 recovered, 2 blocked", "missing"},
+		{"a corrupt file", blockedFile, func(w *babysitWorld) { w.writeRecoveryFile("{not json") },
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked", "unreadable"},
+		{"an unknown schema", blockedFile, func(w *babysitWorld) {
+			w.writeRecoveryFile(strings.Replace(blockedBody, `"schema":1`, `"schema":2`, 1))
+		}, "babysit recovery: 0 pending, 0 recovered, 2 blocked", "unreadable"},
+		{"a symlinked file", blockedFile, func(w *babysitWorld) {
+			target := filepath.Join(w.root, "elsewhere.json")
+			if err := os.WriteFile(target, []byte(blockedBody), 0o600); err != nil {
+				w.t.Fatal(err)
+			}
+			if err := os.MkdirAll(w.recoveryDir(), 0o700); err != nil {
+				w.t.Fatal(err)
+			}
+			if err := os.Symlink(target, filepath.Join(w.recoveryDir(), recoveryHostFile)); err != nil {
+				w.t.Fatal(err)
+			}
+		}, "babysit recovery: 0 pending, 0 recovered, 2 blocked", "unreadable"},
+		{"an unresolved state directory", blockedFile, func(w *babysitWorld) {
+			w.extraEnv = []string{"XDG_STATE_HOME=", "HOME="}
+		}, "babysit recovery: 0 pending, 0 recovered, 2 blocked", "unreadable"},
+		{"a file with other counts", blockedFile, func(w *babysitWorld) { w.writeRecoveryFile(otherCountsBody) },
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked", "out of date"},
+		{"a stale snapshot over a file that is not stale", staleBlocked, func(w *babysitWorld) { w.writeRecoveryFile(blockedBody) },
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked (stale)", "out of date"},
+		{"a stale file under a fresh snapshot", blockedFile, func(w *babysitWorld) { w.writeRecoveryFile(staleBody) },
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked", "out of date"},
+		{"matching counts but fewer blocked entries than blocked", blockedFile, func(w *babysitWorld) { w.writeRecoveryFile(shortBody) },
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked", "out of date"},
+		{"matching counts but no blocked entry at all", blockedFile, func(w *babysitWorld) { w.writeRecoveryFile(pendingOnlyBody) },
+			"babysit recovery: 0 pending, 0 recovered, 2 blocked", "out of date"},
+		{"an older file under all-zero counts", zeros, func(w *babysitWorld) { w.writeRecoveryFile(blockedBody) },
+			"babysit recovery: 0 pending, 0 recovered, 0 blocked", "out of date"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newBabysitWorld(t)
+			tc.setup(w)
+
+			got := w.statusAgainst("", w.broadcast(ipc.StateSnapshot{BabysitRecovery: socketCounts(tc.snap)}))
+
+			if got.code != 0 {
+				t.Fatalf("code %d, stderr %q, want exit 0", got.code, got.stderr)
+			}
+			lines := strings.Split(got.stdout, "\n")
+			at := slices.Index(lines, tc.counts)
+			if at < 0 || at+2 >= len(lines) {
+				t.Fatalf("no %q line with lines after it in:\n%s", tc.counts, got.stdout)
+			}
+			note := "  host summary: unavailable (" + tc.note + ")"
+			if lines[at+1] != note {
+				t.Errorf("the line after the counts = %q, want %q\n%s", lines[at+1], note, got.stdout)
+			}
+			if !strings.HasPrefix(lines[at+2], "babysit: ") {
+				t.Errorf("the line after the note = %q, want the babysit section\n%s", lines[at+2], got.stdout)
+			}
+			if n := strings.Count(got.stdout, "host summary"); n != 1 {
+				t.Errorf("%d host summary lines, want exactly 1\n%s", n, got.stdout)
+			}
+			if strings.Contains(got.stdout, "#42") || strings.Contains(got.stdout, "#7 ") {
+				t.Errorf("a PR line came from a file that did not match:\n%s", got.stdout)
+			}
+		})
+	}
+}
+
+// The host file is a file a stray writer could have changed, so every recovery value read
+// from it is sanitized again at render: no escape or control character reaches the
+// terminal, a newline in a value cannot start a forged line, and a value of any length
+// stays bounded.
+func TestStatusBabysitRecoveryResanitizesTheHostFile(t *testing.T) {
 	w := newBabysitWorld(t)
 	long := strings.Repeat("x", 5000)
-	socket := w.broadcast(ipc.StateSnapshot{BabysitRecovery: &watch.BabysitRecovery{Blocked: 2, Entries: []watch.BabysitRecoveryEntry{
+	onFile := &watch.BabysitRecovery{Blocked: 2, Entries: []watch.BabysitRecoveryEntry{
 		{Repo: "o/r\x1b[31m", PR: "42", Outcome: "blocked", Reason: "bad\x1b]0;title\x07reason\nbabysit: forged", NextAction: "run\r\nthis"},
 		{Repo: "o/r", PR: "43", Outcome: "blocked", Reason: long, NextAction: long},
-	}}})
+	}}
+	w.writeRecoveryFile(recoveryFile(t, onFile))
+	socket := w.broadcast(ipc.StateSnapshot{BabysitRecovery: socketCounts(onFile)})
 
 	got := w.statusAgainst("", socket)
 
 	if got.code != 0 || strings.ContainsAny(got.stdout, "\x1b\x07\r") {
-		t.Fatalf("code %d, raw snapshot bytes reached the terminal: %q", got.code, got.stdout)
+		t.Fatalf("code %d, raw file bytes reached the terminal: %q", got.code, got.stdout)
 	}
 	lines := strings.Split(strings.TrimSuffix(got.stdout, "\n"), "\n")
 	start := slices.Index(lines, "babysit recovery: 0 pending, 0 recovered, 2 blocked")
