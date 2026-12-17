@@ -321,8 +321,10 @@ func (p *scanPass) settle(rec supervisionRecord) {
 }
 
 // recoverStale restarts the supervisor of a stale record: retry time, work hold, PR,
-// attempt budget, launch target, lock-free re-read, admission, claim, attempt and start.
-// An outcome after the PR read that starts nothing delays the next retry, spending no attempt.
+// attempt budget, launch target, binary, lock-free re-read, admission, claim, attempt and
+// start. An outcome after the PR read that starts nothing delays the next retry, spending
+// no attempt; so does a start that fails before it spawns anything, which gives back the
+// attempt it recorded (#1934). A child that was spawned keeps its attempt whatever follows.
 func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntry {
 	repo, pr := rec.Repo, strconv.Itoa(rec.PR)
 	a, err := p.budget.read(repo, pr)
@@ -365,6 +367,15 @@ func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntr
 	if reason != "" {
 		return delayed(RecoveryBlocked, reason)
 	}
+	// The binary comes before the first thing that is claimed, admitted or spent
+	// (#1934): after a plugin refresh the daemon's own path is gone, and a start that
+	// can only fail with ENOENT must cost no attempt. The cause stays on the host; the
+	// entry is the visible, fixed start failure, delayed like any start that ran nothing.
+	exe, err := resolveSupervisorExe()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the supervisor binary could not be resolved: %v\n", repo, pr, err)
+		return delayed(RecoveryPending, recReasonStartFailed)
+	}
 
 	// Nothing was locked above: re-read the record so a stop, confirmation or newer arm is not claimed over.
 	cur, exists, err := p.sup.read(repo, pr)
@@ -398,16 +409,29 @@ func (p *scanPass) recoverStale(rec supervisionRecord, key string) *RecoveryEntr
 		return delayed(RecoveryBlocked, recReasonBudget)
 	}
 
-	res, err := startClaimed(o, repo, claimed.Generation)
-	*m = recoveryMemo{}
+	res, err := startClaimed(o, repo, claimed.Generation, exe)
 	switch res.Outcome {
 	case OutcomeConfirmed:
+		*m = recoveryMemo{}
 		return p.entry(rec, RecoveryRecovered, recReasonRestarted) // the reservation stays held
 	case OutcomePending, OutcomeUnknown:
+		*m = recoveryMemo{}
 		reason = recReasonUnconfirmed
 	default:
 		reason = recReasonStartFailed
 		fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the start failed: %v\n", repo, pr, err)
+		if !res.spawned {
+			// Nothing ran, so the attempt recorded above bought nothing (#1934). A child
+			// that was started and failed to confirm keeps its attempt: it may be running
+			// or crash-looping, and the budget is what bounds that. A refund that fails
+			// leaves the attempt spent, on stderr rather than silent.
+			if rerr := p.budget.refund(repo, pr); rerr != nil {
+				fmt.Fprintf(os.Stderr, "cenci babysit: recovery of %s PR #%s: the attempt of the failed start was not refunded: %v\n", repo, pr, rerr)
+			}
+			release()
+			return delayed(RecoveryPending, reason)
+		}
+		*m = recoveryMemo{}
 	}
 	release()
 	m.last = p.entry(rec, RecoveryPending, reason)
@@ -442,10 +466,12 @@ func (p *scanPass) launchOptions(rec supervisionRecord) (Options, string) {
 // resolveRecoveryTarget settles o's launch target as ResetTo does: the recorded session
 // when it is live, else the repository's enrolled session. An empty recorded session
 // or directory is a gone target (never the ambient tmux session), and a probe that
-// errors is not a guess that the target is live. It returns the reason when there is
-// no usable target.
+// errors is not a guess that the target is live. A recorded directory that is not
+// absolute is as gone as an empty one (#1934: an arm records the absolute path, so a
+// relative one is hand-edited or old, and the scan's own working directory is not the
+// arm's). It returns the reason when there is no usable target.
 func resolveRecoveryTarget(repo string, o *Options) string {
-	if o.Dir == "" {
+	if o.Dir == "" || !filepath.IsAbs(o.Dir) {
 		o.Dir = enrolledDir(repo)
 	}
 	session, socket, live := o.Session, o.TmuxSocket, false

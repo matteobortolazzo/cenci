@@ -397,45 +397,6 @@ func defaultArmStartBabysit(cmd *exec.Cmd) error {
 	return cmd.Start()
 }
 
-// armSpawnEnvStripKeys are the environment variables hostArmSpawn's spawned
-// child must never inherit (#1095 auto-adopted answer #8): CENCI_SANDBOX
-// would make babysit.Run re-forward to the daemon again (an arm->spawn->arm
-// loop), and CENCI_BABYSIT_SUPERVISOR would make the child run its tick loop
-// in the foreground instead of detaching.
-//
-// #1786 adds the names the child could otherwise read. The launch ID names
-// (CENCI_LAUNCH_ID, CENCI_RUN_LAUNCH_ID) are bearer values that must never reach
-// the child, where they would pick its origin from the daemon's own launch rather
-// than the request's recorded fingerprint. The supervisor handoff names
-// (CENCI_BABYSIT_GENERATION, CENCI_BABYSIT_REPO) would let a daemon started from an
-// environment that carries them hand the arming child a record to confirm: the
-// child always requests (and adopts only the record that names it as the child,
-// #1888) and looks its repo up itself, so nothing inherited may skip either step.
-var armSpawnEnvStripKeys = []string{
-	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
-	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
-	"CENCI_BABYSIT_GENERATION", "CENCI_BABYSIT_REPO",
-}
-
-// scrubArmSpawnEnv returns env (an os.Environ()-shaped slice) with every key
-// in armSpawnEnvStripKeys removed.
-func scrubArmSpawnEnv(env []string) []string {
-	scrubbed := make([]string, 0, len(env))
-	for _, kv := range env {
-		strip := false
-		for _, key := range armSpawnEnvStripKeys {
-			if strings.HasPrefix(kv, key+"=") {
-				strip = true
-				break
-			}
-		}
-		if !strip {
-			scrubbed = append(scrubbed, kv)
-		}
-	}
-	return scrubbed
-}
-
 // armLaunchMatches reports whether the pane's recorded launch ID is well formed
 // and equal to the request's, compared in constant time (#1135).
 func armLaunchMatches(pane armPaneInfo, requestID string) bool {
@@ -613,7 +574,9 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	}
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = dir
-	cmd.Env = scrubArmSpawnEnv(os.Environ())
+	// The strip list (#1095, #1786) is internal/babysit's, shared with the supervisor
+	// starts that package makes itself (#1934), so the two cannot drift.
+	cmd.Env = babysit.ScrubSupervisorEnv(os.Environ())
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
