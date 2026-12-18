@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
@@ -48,11 +49,14 @@ type runRow struct {
 }
 
 // runsFixture is a per-test host: its own state directory, a PATH of stub
-// herdr-core/tmux/docker/podman, and a helper process standing in for the Herdr
-// terminal process.
+// herdr-core/tmux/docker/podman, a temp HC_SOCKET (so nothing can reach a real
+// Core) and a helper process standing in for the Herdr terminal process. Every
+// herdr-core, docker and podman call is logged, the herdr-core one with the
+// HC_SOCKET it ran under.
 type runsFixture struct {
-	t                    *testing.T
-	state, dir, bin, log string
+	t                          *testing.T
+	state, dir, bin, log, sock string
+	helperPid                  int
 }
 
 type cliResult struct {
@@ -66,16 +70,18 @@ func newRunsFixture(t *testing.T, seed bool) *runsFixture {
 		t.Skip("the seeded terminal process is read through /proc, which only Linux has")
 	}
 	root := t.TempDir()
-	f := &runsFixture{t: t, state: filepath.Join(root, "state"), bin: filepath.Join(root, "bin"), log: filepath.Join(root, "core.log")}
+	f := &runsFixture{t: t, state: filepath.Join(root, "state"), bin: filepath.Join(root, "bin"), log: filepath.Join(root, "core.log"), sock: filepath.Join(root, "core.sock")}
 	f.dir = filepath.Join(f.state, "cenci", "refine-runs")
 	for _, d := range []string{f.state, f.bin} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for _, name := range []string{"tmux", "docker", "podman"} {
-		f.script(name, "exit 1")
+	f.script("tmux", "exit 1")
+	for _, name := range []string{"docker", "podman"} {
+		f.script(name, `echo "`+name+` $*" >> `+exectest.ShellQuote(f.log)+"\nexit 1")
 	}
+	f.core("exit 1")
 	if seed {
 		f.seed()
 	}
@@ -89,12 +95,82 @@ func (f *runsFixture) script(name, body string) {
 	}
 }
 
-// core installs a herdr-core stub that logs every call, then runs body.
-func (f *runsFixture) core(body string) { f.script("herdr-core", `echo "$*" >> '`+f.log+"'\n"+body) }
+// core installs a herdr-core stub that logs every call with its HC_SOCKET, then
+// runs body.
+func (f *runsFixture) core(body string) {
+	f.script("herdr-core", `echo "HC_SOCKET=$HC_SOCKET $*" >> `+exectest.ShellQuote(f.log)+"\n"+body)
+}
 
 func (f *runsFixture) probed() string {
 	data, _ := os.ReadFile(f.log)
 	return string(data)
+}
+
+// logLines are the logged calls that contain substr.
+func (f *runsFixture) logLines(substr string) []string {
+	var out []string
+	for _, l := range logLines(f.probed()) {
+		if strings.Contains(l, substr) {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// records are the store's record files by name.
+func (f *runsFixture) records() map[string]string {
+	f.t.Helper()
+	files, err := filepath.Glob(filepath.Join(f.dir, "*.json"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, p := range files {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			f.t.Fatal(err)
+		}
+		out[filepath.Base(p)] = string(data)
+	}
+	return out
+}
+
+// assertUntouched fails unless the records are those of before, no container
+// runtime was called, no capacity ledger exists and the terminal process the
+// stub never signals is still alive.
+func (f *runsFixture) assertUntouched(before map[string]string) {
+	f.t.Helper()
+	if got := f.records(); !reflect.DeepEqual(got, before) {
+		f.t.Errorf("the records changed:\n%v\nwant\n%v", got, before)
+	}
+	if got := append(f.logLines("docker "), f.logLines("podman ")...); len(got) != 0 {
+		f.t.Errorf("a container runtime was called: %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(f.state, "cenci", "capacity", "ledger.json")); !os.IsNotExist(err) {
+		f.t.Errorf("a capacity ledger exists (%v)", err)
+	}
+	if err := syscall.Kill(f.helperPid, 0); err != nil {
+		f.t.Errorf("the terminal process is gone: %v", err)
+	}
+}
+
+// rewriteGeneration gives the Herdr run a new generation, so its old handle no
+// longer names a run.
+func (f *runsFixture) rewriteGeneration() {
+	f.t.Helper()
+	re := regexp.MustCompile(`("generation"\s*:\s*")` + runsGen + `"`)
+	n := 0
+	for name, body := range f.records() {
+		if re.MatchString(body) {
+			n++
+			if err := os.WriteFile(filepath.Join(f.dir, name), []byte(re.ReplaceAllString(body, "${1}"+strings.Repeat("ab", 16)+`"`)), 0o600); err != nil {
+				f.t.Fatal(err)
+			}
+		}
+	}
+	if n != 1 {
+		f.t.Fatalf("rewrote %d records, want 1", n)
+	}
 }
 
 // seed stores one confirmed Herdr host run (key refine #42) whose terminal
@@ -109,8 +185,12 @@ func (f *runsFixture) seed() {
 	}
 	t.Cleanup(func() { _ = helper.Process.Kill(); _ = helper.Wait() })
 	pid := helper.Process.Pid
-	f.core(fmt.Sprintf(`printf '%%s' '{"address":%q,"name":"42-refine","pid":%d,"created_ms":%d,"state":"live","title":%q,"status":%q,"labels":{"cenci":%q}}'`,
-		runsAddress, pid, runsCreatedMs, runsSecret, runsSecret, runsSecret))
+	f.helperPid = pid
+	f.core(fmt.Sprintf(`case "$1" in
+get) printf '%%s' '{"address":%q,"name":"42-refine","pid":%d,"created_ms":%d,"state":"live","title":%q,"status":%q,"labels":{"cenci":%q}}';;
+kill) exit 0;;
+*) exit 1;;
+esac`, runsAddress, pid, runsCreatedMs, runsSecret, runsSecret, runsSecret))
 	gens := []string{runsGen, runsTmuxGen}
 	s := refinerun.New(f.dir, refinerun.Options{Seams: refinerun.Seams{
 		NewGeneration: func() (string, error) { g := gens[0]; gens = gens[1:]; return g, nil },
@@ -136,13 +216,19 @@ func (f *runsFixture) seed() {
 		refinerun.Placement{WindowID: "@1", PaneID: "%1", Container: runsContainer, Runtime: "docker"})
 }
 
+// command is the built binary under the fixture's environment; env entries win.
+func (f *runsFixture) command(env []string, args ...string) *exec.Cmd {
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = append(os.Environ(), "XDG_STATE_HOME="+f.state, "PATH="+f.bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+		"GH_TOKEN="+runsSecret, "CENCI_CUSTOM_VALUE="+runsSecret, "CENCI_SANDBOX=", "HC_SOCKET="+f.sock)
+	cmd.Env = append(cmd.Env, env...)
+	return cmd
+}
+
 // cenci runs the built binary under the fixture's environment; env entries win.
 func (f *runsFixture) cenci(env []string, args ...string) cliResult {
 	f.t.Helper()
-	cmd := exec.Command(binaryPath, args...)
-	cmd.Env = append(os.Environ(), "XDG_STATE_HOME="+f.state, "PATH="+f.bin+string(os.PathListSeparator)+os.Getenv("PATH"),
-		"GH_TOKEN="+runsSecret, "CENCI_CUSTOM_VALUE="+runsSecret, "CENCI_SANDBOX=")
-	cmd.Env = append(cmd.Env, env...)
+	cmd := f.command(env, args...)
 	var out, errb bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errb
 	err := cmd.Run()
@@ -163,15 +249,17 @@ func (f *runsFixture) runs(args ...string) cliResult {
 
 // handle is the Herdr run's handle as `ls --json` prints it; the log is cleared
 // afterwards so a test can assert what its own command probed.
-func (f *runsFixture) handle() string {
+func (f *runsFixture) handle() string { return f.handleOf("refine") }
+
+func (f *runsFixture) handleOf(workflow string) string {
 	f.t.Helper()
 	for _, r := range decodeRows(f.t, f.runs("ls", "--json").stdout) {
-		if r.Workflow == "refine" && r.Handle != nil {
+		if r.Workflow == workflow && r.Handle != nil {
 			_ = os.Remove(f.log)
 			return *r.Handle
 		}
 	}
-	f.t.Fatal("no refine row with a handle")
+	f.t.Fatalf("no %s row with a handle", workflow)
 	return ""
 }
 
@@ -456,10 +544,154 @@ func TestRuns_StoreFailuresFailClosedBeforeProbing(t *testing.T) {
 
 func TestRuns_HelpPrintsToStdoutAndExitsZero(t *testing.T) {
 	f := newRunsFixture(t, false)
-	for _, args := range [][]string{{"-h"}, {"--help"}, {"ls", "-h"}, {"ls", "--help"}, {"inspect", "--help"}, {"probe", "-h"}} {
+	for _, args := range [][]string{{"-h"}, {"--help"}, {"ls", "-h"}, {"ls", "--help"}, {"inspect", "--help"}, {"probe", "-h"}, {"stop", "-h"}} {
 		res := f.runs(args...)
 		if res.code != 0 || !strings.Contains(res.stdout, "usage") || res.stderr != "" {
 			t.Errorf("runs %v = %+v, want usage on stdout, exit 0", args, res)
 		}
 	}
+}
+
+// Inside a sandbox `stop` refuses a handle that would otherwise be verified and
+// stopped: only the host gate can explain exit 1, so the run is the seeded live
+// Herdr run and its handle comes from `ls`. Nothing is probed or killed.
+func TestRuns_StopIsHostOnlyEvenForAVerifiedRun(t *testing.T) {
+	f := newRunsFixture(t, true)
+	h := f.handle()
+	before := f.records()
+	for _, args := range [][]string{{"stop", h}, {"stop", h, "--json"}} {
+		res := f.cenci([]string{"CENCI_SANDBOX=1"}, append([]string{"runs"}, args...)...)
+		assertFail(t, res, 1)
+		if !strings.Contains(res.stderr, "cenci runs is host-only") {
+			t.Errorf("runs %v stderr = %q, want the host-only reason", args, res.stderr)
+		}
+	}
+	if f.probed() != "" {
+		t.Errorf("a sandbox refusal probed or killed: %q", f.probed())
+	}
+	f.assertUntouched(before)
+	if res := f.runs("stop", h); res.code != 0 || len(f.logLines(" kill ")) != 1 {
+		t.Errorf("the same handle on the host = %+v, kill calls %q; want a verified stop, so the refusal above was the gate", res, f.logLines(" kill "))
+	}
+}
+
+// A handle that no longer names a run (its generation was rewritten after the
+// listing) is refused with one stderr line before anything is probed, and
+// nothing is killed or closed.
+func TestRuns_StopRefusesAHandleWhoseGenerationChangedAfterListing(t *testing.T) {
+	f := newRunsFixture(t, true)
+	h := f.handle()
+	f.rewriteGeneration()
+	before := f.records()
+	assertFail(t, f.runs("stop", h), 1)
+	assertFail(t, f.runs("stop", h, "--json"), 1)
+	if f.probed() != "" {
+		t.Errorf("a stale handle probed or killed: %q", f.probed())
+	}
+	f.assertUntouched(before)
+}
+
+func TestRuns_StopUsageErrorsExitTwoWithOneLineAndProbeNothing(t *testing.T) {
+	f := newRunsFixture(t, true)
+	h := runsUnknownHandle
+	for name, args := range map[string][]string{
+		"unknown flag": {"stop", "--bogus", h}, "no handle": {"stop"}, "json only": {"stop", "--json"}, "extra argument": {"stop", h, h},
+		"malformed handle": {"stop", "XYZ"}, "uppercase handle": {"stop", "0123456789ABCDEF"}, "short handle": {"stop", "0123"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			assertFail(t, f.runs(args...), 2)
+			if f.probed() != "" {
+				t.Errorf("probed %q", f.probed())
+			}
+		})
+	}
+}
+
+// A verified run gets exactly one kill, on the Core every read used, and its
+// record, the ledger and the container runtimes are left alone.
+func TestRuns_StopKillsAVerifiedRunOnceOnTheVerifiedSocket(t *testing.T) {
+	f := newRunsFixture(t, true)
+	h := f.handle()
+	before := f.records()
+	res := f.runs("stop", h)
+	if res.code != 0 || res.stderr != "" || !strings.HasPrefix(res.stdout, "stopped: ") || strings.Count(res.stdout, "\n") != 1 {
+		t.Errorf("stop = %+v, want one stopped line and exit 0", res)
+	}
+	if got, want := f.logLines(" kill "), []string{"HC_SOCKET=" + f.sock + " kill " + runsAddress}; !slices.Equal(got, want) {
+		t.Errorf("kill calls = %q, want %q", got, want)
+	}
+	gets := f.logLines(" get ")
+	if len(gets) == 0 {
+		t.Error("Core was never asked about the terminal before the kill")
+	}
+	for _, g := range gets {
+		if !strings.HasPrefix(g, "HC_SOCKET="+f.sock+" get "+runsAddress+" ") {
+			t.Errorf("read %q was not pinned to the socket the kill used", g)
+		}
+	}
+	f.assertUntouched(before)
+}
+
+// The built binary's stdout is /dev/full, so every write fails. The exit stays 1
+// (the caller got no output), and the one stderr line says whether the run was
+// stopped anyway, because a caller must not retry or assume a stop that happened.
+func TestRuns_StopOutputWriteFailureSaysWhetherTheRunWasStopped(t *testing.T) {
+	full, err := os.OpenFile("/dev/full", os.O_WRONLY, 0)
+	if err != nil {
+		t.Skipf("no /dev/full to write to: %v", err)
+	}
+	defer func() { _ = full.Close() }()
+	f := newRunsFixture(t, true)
+	hHerdr, hTmux := f.handle(), f.handleOf("implement")
+	for _, tc := range []struct{ name, handle, want string }{
+		{"stopped", hHerdr, "cenci runs stop: the run was stopped but the output could not be written\n"},
+		{"refused", hTmux, "cenci runs stop: the output could not be written\n"},
+	} {
+		for _, mode := range []string{"text", "--json"} {
+			t.Run(tc.name+" "+mode, func(t *testing.T) {
+				args := []string{"runs", "stop", tc.handle}
+				if mode == "--json" {
+					args = append(args, mode)
+				}
+				cmd := f.command(nil, args...)
+				var errb bytes.Buffer
+				cmd.Stdout, cmd.Stderr = full, &errb
+				var exit *exec.ExitError
+				if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 || errb.String() != tc.want {
+					t.Errorf("stop with a failing stdout = %v, stderr %q; want exit 1 and stderr %q", err, errb.String(), tc.want)
+				}
+			})
+		}
+	}
+}
+
+// Every outcome renders the same three keys and no secret, store internal or
+// socket; only a verified run is stopped, and only it exits 0.
+func TestRuns_StopOutcomesAndJSONKeys(t *testing.T) {
+	f := newRunsFixture(t, true)
+	hHerdr, hTmux := f.handle(), f.handleOf("implement")
+	before := f.records()
+	forbidden := []string{runsSecret, runsLaunchID, runsGen, runsTmuxLaunch, runsTmuxGen, runsContainer, f.dir, f.state, f.sock}
+	check := func(h, outcome string, code int) {
+		t.Helper()
+		res := f.runs("stop", h, "--json")
+		var out map[string]string
+		if err := json.Unmarshal([]byte(res.stdout), &out); err != nil || res.code != code || res.stderr != "" ||
+			!slices.Equal(keysOf(t, res.stdout), []string{"handle", "outcome", "reason"}) || out["handle"] != h || out["outcome"] != outcome || out["reason"] == "" {
+			t.Errorf("stop --json = %+v, want exit %d, outcome %q and keys handle, outcome, reason", res, code, outcome)
+		}
+		for _, v := range forbidden {
+			if strings.Contains(res.stdout, v) || strings.Contains(res.stderr, v) {
+				t.Errorf("stop rendered %q:\nstdout %q\nstderr %q", v, res.stdout, res.stderr)
+			}
+		}
+	}
+	check(hHerdr, "stopped", 0)
+	check(hTmux, "refused", 1)
+	f.core("exit 1")
+	check(hHerdr, "unknown", 1)
+	if got := f.logLines(" kill "); len(got) != 1 {
+		t.Errorf("kill calls = %q, want exactly the verified run's", got)
+	}
+	f.assertUntouched(before)
 }

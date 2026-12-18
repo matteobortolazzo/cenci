@@ -563,9 +563,10 @@ label) from a local-git-only origin read, without reserving anything or calling
 
 `cenci runs` reads the host's refine-run store, the one source of which runs this
 host owns. A Core terminal whose name, labels, title or status merely look like a
-cenci run is never listed. It is host-only (exit `1` inside a sandbox) and read-only:
-no record is ever modified, deleted or rewritten, and an `exited` record is left in
-place (deleting or stopping a run is #1906). Each verb takes `--json`.
+cenci run is never listed. It is host-only (exit `1` inside a sandbox). `ls`,
+`inspect` and `probe` are read-only, and `stop` ends a run: no verb ever modifies,
+deletes or rewrites a record, and an `exited` record is left in place. Each verb
+takes `--json`.
 
 - `cenci runs ls` lists every record file in the store: one row per run, in
   directory order. An absent or empty store is an empty list (`[]` with `--json`,
@@ -574,6 +575,8 @@ place (deleting or stopping a run is #1906). Each verb takes `--json`.
   for a null).
 - `cenci runs probe <handle>` re-classifies one run and prints
   `<state>: <reason>`.
+- `cenci runs stop <handle>` stops one run and prints `<outcome>: <reason>`, as
+  described below.
 
 A run is addressed by its handle, 16 lowercase hex characters (no prefix, no upper
 case). It is derived from the record's host-private generation without revealing it,
@@ -587,7 +590,8 @@ unreadable record), `repository`, `subject` (`issue` or `pr`), `number`, `workfl
 `state`, `reason`, `terminal` (the recorded terminal name), `address` (null unless
 recorded) and `attach` (null unless the run is a Herdr run with an address:
 `herdr-core attach <address>`, the same command `reopen` prints). `probe --json` has
-the keys `handle`, `state` and `reason`.
+the keys `handle`, `state` and `reason`; `stop --json` has the keys `handle`,
+`outcome` and `reason`.
 
 `state` is one of `starting`, `active`, `exited` or `unknown`. `active` means the
 run was verified: one Core read matched the recorded terminal, its process and the
@@ -597,14 +601,47 @@ releases (schemas 1 and 2) are listed `unknown` with a fixed legacy reason and a
 never probed; a record file that cannot be read is still one `unknown` row with empty
 fields and no handle.
 
+`cenci runs stop <handle>` ends one run, and only a verified one. It resolves the
+handle, resolves the Core endpoint once and re-verifies the run before the
+kill, in this order: the classifier's Core read pinned to that endpoint must match
+the recorded terminal, the terminal process must still have its recorded start and a
+process must carry the launch; then a final Core read, pinned to the same endpoint,
+must match again (two Core reads in all); then a last check under the store lock
+must find the same record and generation. Only then does it run one bounded
+`herdr-core kill <address>` against that same endpoint, and for a sandbox run one
+launch-ID kill inside the container. The `outcome` is `stopped` (the Core kill and,
+for a sandbox run, the launch kill returned success; this does not prove the process
+exited), `refused` (the handle or the run is not one `stop` acts on: a tmux run, a
+run written by an older release, a run with no confirmed terminal, or an `exited` or
+`starting` run, which includes the case where Core shows another terminal at the
+address and the launch processes are proven gone; nothing was signaled) or
+`unknown` (the run could not be verified, for example because the Core endpoint
+cannot be resolved, Core is unreachable, or Core shows another terminal at the
+address while the launch processes are not proven gone; or the store was busy for
+more than 500ms after the final Core read, so the observation was too old; or the
+kill failed or timed out, or the launch kill failed after the terminal kill; the run
+may still be running). Nothing is signaled before every check passes. `stop` never
+deletes the record and never touches the capacity ledger: the next `cenci run` or
+lookup deletes the record once a later check proves the exit. If the launch kill
+fails or Core ended the terminal anyway, the launch watchdog and
+`cenci sandbox reap-orphans` remain the backstop. If the output cannot be written
+after a `stopped` outcome, the exit is still `1` and the one stderr line says the
+run was stopped. One race stays open. The window runs from the final Core read to
+the kill, and is capped by that 500ms bound plus the time to issue the kill. Within
+it, a Core restart or a terminal exit that lets the address be reused is not
+detected, and `stop` cannot close it.
+
 Exit codes: `0` on success, including a `ls` where Core is down (the rows are
-`unknown`: an unknown row is a successful listing) and an `inspect` of an `unknown`
-run; `1` for an unknown handle, a handle two records share, an unreadable or
-untrusted store, a failed listing, a held lock, a `ls` with any unreadable record
-file (its rows still print first) and a `probe` whose state is `unknown`, including
-`herdr-core` being unreachable; `2` for every usage error: a missing or unknown verb,
-an unknown flag, a missing or extra argument or a malformed handle, with one stderr
-line and nothing probed. Every stderr line is a fixed reason.
+`unknown`: an unknown row is a successful listing), an `inspect` of an `unknown`
+run and a `stop` whose outcome is `stopped`; `1` for an unknown handle, a handle two
+records share, an unreadable or untrusted store, a failed listing, a held lock, a
+`ls` with any unreadable record file (its rows still print first), a `probe` whose
+state is `unknown`, including `herdr-core` being unreachable, and a `stop` whose
+outcome is `refused` or `unknown` (an unknown, ambiguous or unreadable handle is one
+stderr line instead, with nothing on stdout); `2` for every usage error: a missing
+or unknown verb, an unknown flag, a missing or extra argument or a malformed
+handle, with one stderr line and nothing probed or signaled. Every stderr line is a
+fixed reason.
 
 Each verb takes the store's lock, which recreates a deleted `.lock` (empty, 0600) and
 makes a concurrent `cenci run` reservation or confirmation wait briefly. A listing

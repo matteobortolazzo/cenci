@@ -170,6 +170,7 @@ Commands:
   runs ls [--json]                   list the refine runs this host tracks with state, reason and handle, changing nothing
   runs inspect <handle> [--json]     show one tracked run's record fields and attach hint
   runs probe <handle> [--json]       re-check one tracked run: active, starting, exited or unknown (exit 1 when unknown)
+  runs stop <handle> [--json]        stop one verified Herdr run: stopped, refused or unknown (exit 1 unless stopped)
   open [shortcut]                    launch or attach an interactive sandbox session (aliased by the "cn" binary name)
   remote claude|codex                native host remote control (also: cn remote); Codex start|pair|stop
   diagnose [flags]                   read-only report on a sandbox session's container/daemon/version health
