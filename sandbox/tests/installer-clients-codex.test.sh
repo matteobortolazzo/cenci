@@ -82,6 +82,7 @@ seed_codex_hook "${name}" cenci-watch
 TEST_CODEX_PS=running run_case "${name}" codex --no-build update
 [[ "${CASE_EXIT}" -eq 1 ]]
 assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 101 codex)'
+# shellcheck disable=SC2016  # literal backticks in the expected message
 assert_contains "${CASE_OUTPUT}" 'run `kill 101`'
 assert_not_contains "${CASE_OUTPUT}" 'app-server daemon stop'
 assert_not_contains "${CASE_OUTPUT}" 'app-server daemon start'
@@ -97,6 +98,7 @@ assert_not_contains "${CASE_OUTPUT}" 'PID 204'
 assert_not_contains "${CASE_OUTPUT}" 'PID 205'
 assert_not_contains "${CASE_OUTPUT}" '/opt/'
 assert_not_contains "${CASE_OUTPUT}" 'MacOS'
+# shellcheck disable=SC2016  # literal backticks in the expected message
 assert_contains "${CASE_OUTPUT}" 'run `kill 201 202 203`'
 assert_not_contains "${CASE_OUTPUT}" 'app-server daemon stop'
 assert_not_contains "${CASE_CALLS}" 'plugin add '
@@ -121,8 +123,10 @@ trap 'kill -KILL ${LIVE_PIDS} 2>/dev/null || true; rm -rf "${WORK}"' EXIT
 start_live() {
     local file="$1" label="$2" uid="${3:-${EUID}}" ignore_term="${4:-}" pidfile="${WORK}/live-pid"
     if [[ -n "${ignore_term}" ]]; then
+        # shellcheck disable=SC2217  # stdin from /dev/null keeps the sleep off the test pty
         (trap '' TERM; sleep 120 </dev/null >/dev/null 2>&1 & echo $! >"${pidfile}")
     else
+        # shellcheck disable=SC2217  # stdin from /dev/null keeps the sleep off the test pty
         (sleep 120 </dev/null >/dev/null 2>&1 & echo $! >"${pidfile}")
     fi
     STARTED_PID="$(<"${pidfile}")"
