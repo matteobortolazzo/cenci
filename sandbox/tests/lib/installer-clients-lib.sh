@@ -482,17 +482,39 @@ run_case() {
       dual) make_claude "${bin}"; make_codex "${bin}" "${TEST_CODEX_LIST_FORMAT:-current}"; prepare_checkout "${home}" claude; prepare_bootstrap_cenci "${home}" claude ;;
     esac
 
+    # TEST_TTY_KEYS (set, possibly empty) runs without --yes behind a pseudo
+    # terminal that types those keys (printf %b), so a prompt reads them from
+    # /dev/tty; CASE_TTY holds what the terminal showed. TEST_NO_TTY=1 runs
+    # without --yes in a new session that has no controlling terminal.
+    local yes_flag=(--yes)
+    if [[ -n "${TEST_TTY_KEYS+x}" || -n "${TEST_NO_TTY:-}" ]]; then yes_flag=(); fi
+    local install_cmd=(env -i HOME="${home}" PATH="${bin}" CALLS_FILE="${calls}"
+        CLAUDE_MARKETPLACE_FILE="${case_dir}/claude-marketplace"
+        CLAUDE_REFRESH_FAIL_FILE="${case_dir}/claude-refresh-fail"
+        CLAUDE_LIST_FAIL_FILE="${case_dir}/claude-list-fail"
+        CLAUDE_INSTALLED_FILE="${case_dir}/claude-installed"
+        CODEX_MARKETPLACE_FILE="${case_dir}/codex-marketplace"
+        CODEX_INSTALLED_FILE="${case_dir}/codex-installed"
+        CODEX_HOME="${TEST_CODEX_HOME:-${home}/.codex}" TEST_CODEX_PS="${TEST_CODEX_PS:-idle}"
+        TEST_CODEX_LIVE_FILE="${TEST_CODEX_LIVE_FILE:-}" TEST_CODEX_PS_STATE="${TEST_CODEX_PS_STATE:-}"
+        CENCI_CODEX_STOP_POLLS="${TEST_CODEX_STOP_POLLS:-}"
+        CLAUDE_SKIP_INSTALL_PLUGIN="${TEST_SKIP_CLAUDE_PLUGIN:-}"
+        bash "${ROOT}/install.sh" ${yes_flag[@]+"${yes_flag[@]}"} "${build_flag}" ${extra[@]+"${extra[@]}"})
+    CASE_TTY="${case_dir}/tty"
+    : >"${CASE_TTY}"
+
     set +e
-    env -i HOME="${home}" PATH="${bin}" CALLS_FILE="${calls}" \
-        CLAUDE_MARKETPLACE_FILE="${case_dir}/claude-marketplace" \
-        CLAUDE_REFRESH_FAIL_FILE="${case_dir}/claude-refresh-fail" \
-        CLAUDE_LIST_FAIL_FILE="${case_dir}/claude-list-fail" \
-        CLAUDE_INSTALLED_FILE="${case_dir}/claude-installed" \
-        CODEX_MARKETPLACE_FILE="${case_dir}/codex-marketplace" \
-        CODEX_INSTALLED_FILE="${case_dir}/codex-installed" \
-        CODEX_HOME="${TEST_CODEX_HOME:-${home}/.codex}" TEST_CODEX_PS="${TEST_CODEX_PS:-idle}" \
-        CLAUDE_SKIP_INSTALL_PLUGIN="${TEST_SKIP_CLAUDE_PLUGIN:-}" \
-        bash "${ROOT}/install.sh" --yes "${build_flag}" ${extra[@]+"${extra[@]}"} >"${output}" 2>&1
+    if [[ -n "${TEST_TTY_KEYS+x}" ]]; then
+        local start="${case_dir}/start" quoted
+        printf -v quoted '%q ' "${install_cmd[@]}"
+        printf '#!/bin/sh\nexec %s >%q 2>&1\n' "${quoted}" "${output}" >"${start}"
+        chmod +x "${start}"
+        printf '%b' "${TEST_TTY_KEYS}" | timeout 20 script -qec "${start}" /dev/null >"${CASE_TTY}" 2>&1
+    elif [[ -n "${TEST_NO_TTY:-}" ]]; then
+        setsid --wait "${install_cmd[@]}" </dev/null >"${output}" 2>&1
+    else
+        "${install_cmd[@]}" >"${output}" 2>&1
+    fi
     CASE_EXIT=$?
     set -e
     CASE_OUTPUT="${output}"

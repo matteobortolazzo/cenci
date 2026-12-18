@@ -54,18 +54,20 @@ codex_may_replace_hooks() {
 # equal to the one below. The drift case "the Codex idle check names the same
 # processes in install.sh and in the launcher's refresh guard", in
 # sandbox/tests/installer-clients-codex.test.sh, compares the two lists.
-require_idle_codex() {
-	local processes pid uid state comm seen_self=0 running="" name
-	local retry="cenci update"
-	if [ "$MODE" = install ]; then retry="the installer"; fi
-	local remedy="Close Codex and any shared app-server, then rerun $retry from a separate terminal. Keep Codex closed until it finishes."
-	local unknown="Codex: cannot verify whether hooks are in use. Check that ps works. $remedy"
-	processes="$(LC_ALL=C exec ps -A -ww -o pid= -o uid= -o state= -o comm= 2>/dev/null)" || die "$unknown"
+#
+# Scans the process table into the caller's locals `running` ("PID n name, ..."),
+# `pids` ("n n ...", the same processes) and `seen_self`. Fails when ps cannot
+# be trusted. Offering to stop what it finds (#2007) reuses the same scan to
+# re-check each pid and again to see what is left.
+codex_scan_processes() {
+	local processes pid uid state comm name
+	running="" pids="" seen_self=0
+	processes="$(LC_ALL=C exec ps -A -ww -o pid= -o uid= -o state= -o comm= 2>/dev/null)" || return 1
 	while read -r pid uid state comm; do
 		if [[ ! "$pid" =~ ^[0-9]+$ || ! "$uid" =~ ^[0-9]+$ || -z "$state" || -z "$comm" ]]; then
 			# A match found earlier still refuses, as when the first match died at once.
 			[ -z "$running" ] || break
-			die "$unknown"
+			return 1
 		fi
 		[ "$uid" = "$EUID" ] || continue
 		if [ "$pid" = "$$" ]; then seen_self=1; fi
@@ -76,11 +78,48 @@ require_idle_codex() {
 			# Name only the pid and the process name, never arguments or environment.
 			name="${comm##*/}"
 			running="${running:+$running, }PID $pid $name"
+			pids="${pids:+$pids }$pid"
 			;;
 		esac
 	done <<<"$processes"
+	return 0
+}
+
+# SIGTERM only the pids in $1 that a fresh scan still shows with our uid and a
+# Codex name, so a pid reused since the first scan is never signalled. Never
+# SIGKILL: a process that ignores SIGTERM is for the user to deal with.
+codex_term_listed() {
+	local listed="$1" running pids seen_self pid
+	codex_scan_processes || return 1
+	for pid in $pids; do
+		case " $listed " in
+		*" $pid "*) kill -TERM "$pid" 2>/dev/null || true ;;
+		esac
+	done
+}
+
+require_idle_codex() {
+	local running pids seen_self polls
+	local retry="cenci update"
+	if [ "$MODE" = install ]; then retry="the installer"; fi
+	local remedy="Close Codex and any shared app-server, then rerun $retry from a separate terminal. Keep Codex closed until it finishes."
+	local unknown="Codex: cannot verify whether hooks are in use. Check that ps works. $remedy"
+	codex_scan_processes || die "$unknown"
+	# The default answer is No, so --yes and a run without a terminal never stop anything.
+	if [ -n "$running" ] && ask_yn "Codex is running ($running)."$'\n'"Stop these Codex processes now?" n; then
+		codex_term_listed "$pids" || die "$unknown"
+		# Wait up to about 5 seconds (25 polls) for them to exit.
+		polls="${CENCI_CODEX_STOP_POLLS:-25}"
+		[[ "$polls" =~ ^[0-9]+$ ]] || polls=25
+		codex_scan_processes || die "$unknown"
+		while [ -n "$running" ] && [ "$polls" -gt 0 ]; do
+			sleep 0.2
+			polls=$((polls - 1))
+			codex_scan_processes || die "$unknown"
+		done
+	fi
 	if [ -n "$running" ]; then
-		die "Codex is running ($running). Replacing its plugin files could break trusted hooks. If no Codex window is open, a background app-server daemon may be running: stop it with \`codex app-server daemon stop\` and start it again with \`codex app-server daemon start\` after the update. $remedy"
+		die "Codex is running ($running). Replacing its plugin files could break trusted hooks. If no Codex window is open, a background app-server daemon may be running: run \`kill $pids\` to stop the listed processes. $remedy"
 	fi
 	[ "$seen_self" -eq 1 ] || die "$unknown"
 }
