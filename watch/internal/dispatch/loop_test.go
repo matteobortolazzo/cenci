@@ -352,7 +352,7 @@ func TestResolveDispatchState_SurfacesCorruptSnapshotError(t *testing.T) {
 // permission bits (0000), which reliably yields EACCES on connect for a
 // non-root caller; skipped when running as root since root bypasses Unix
 // file permission checks entirely, making the simulation unreliable in that
-// environment (same simulation watch/status_test.go's
+// environment (same simulation watch/status_render_test.go's
 // TestStatusSubcommand_HumanReadable_PermissionDeniedSocketShowsRealError
 // uses for #412).
 func TestResolveDispatchState_SurfacesPermissionDeniedError(t *testing.T) {
