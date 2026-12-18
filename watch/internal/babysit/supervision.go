@@ -109,8 +109,14 @@ const (
 
 var (
 	// supervisionProbe is the process probe behind every liveness decision
-	// (capacity.ProbeProcess in production): start time and aliveness.
-	supervisionProbe = capacity.ProbeProcess
+	// (probeSupervision in production): start time and aliveness. It is
+	// capacity.ProbeProcess, plus a bounded `ps` start read on a host with no procfs
+	// (macOS), where the base probe reads no start (#1987).
+	supervisionProbe = probeSupervision
+	// supervisionBaseProbe is the probe probeSupervision wraps (#1987). The wrapper lives in
+	// this package, not in capacity: the launch watchdog polls capacity.ProbeProcess twice a
+	// second and must never run `ps`.
+	supervisionBaseProbe = capacity.ProbeProcess
 	// supervisionUID is the uid a record file must be owned by; tests replace it
 	// to make a record foreign-owned without a chown.
 	supervisionUID = os.Getuid
@@ -127,6 +133,19 @@ var (
 	}
 	procKeys = []string{"pid", "start"}
 )
+
+// probeSupervision is the Darwin start-identity wrapper over supervisionBaseProbe (#1987).
+// Its answer is the base probe's unchanged unless the pid is alive, the base read no start
+// and procfs is unavailable; only then is the start read from one bounded `ps` as Unix
+// seconds. A failed read leaves the start empty and the pid alive, so liveness falls back to
+// the pid alone. A gone pid and a host where procfs is readable never run `ps`.
+func probeSupervision(pid int) (string, bool) {
+	start, alive := supervisionBaseProbe(pid)
+	if !alive || start != "" || procfsAvailable() {
+		return start, alive
+	}
+	return psStartTime(pid), alive
+}
 
 // procID names a process by pid and /proc start time, so a reused pid is not the
 // process that was recorded. The zero value is "no process".
@@ -221,10 +240,11 @@ func reportedSupervision(rec supervisionRecord) (state, reason string, stale boo
 // arm and parent is the daemon that wrote it (#1786): requested, requested by that
 // very process (pid and start time, so a reused pid is not it), from a launch origin
 // (a host arm's process origin is never the daemon's) and still inside the arming
-// grace. A zero parent (no pid) matches nothing. Where a start time cannot be read
-// (anything but Linux) both sides carry an empty start and the pid alone identifies
-// the parent, as capacity.ProcessGone judges liveness; a start time on one side only
-// never matches, so a Linux daemon's record is never taken by a child that read none.
+// grace. A zero parent (no pid) matches nothing. Where procfs is unavailable (macOS) the
+// start is the bounded `ps` start time (probeSupervision), so both sides carry the same
+// start; where that read fails both carry an empty start and the pid alone identifies the
+// parent, as capacity.ProcessGone judges liveness. A start time on one side only never
+// matches, so a daemon's record is never taken by a child that read none.
 // The caller holds the store lock.
 func daemonRecord(rec supervisionRecord, parent procID) bool {
 	return parent.PID > 0 &&
