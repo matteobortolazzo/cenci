@@ -59,6 +59,9 @@ type world struct {
 	sleepPath string
 	// bootedDir stands in for /run/systemd/system: absent unless booted() is called.
 	bootedDir string
+	// launchdTemplate, when non-empty, replaces the real plist template, so a
+	// test can install a plist an older release would have written.
+	launchdTemplate string
 }
 
 func newWorld(t *testing.T) *world {
@@ -172,6 +175,10 @@ func readTemplate(t *testing.T, name string) string {
 
 func (w *world) backend(goos string) Backend {
 	w.t.Helper()
+	plist := w.launchdTemplate
+	if plist == "" {
+		plist = readTemplate(w.t, "cenci-watch.plist")
+	}
 	return New(Options{
 		GOOS: goos,
 		Home: w.home,
@@ -182,7 +189,7 @@ func (w *world) backend(goos string) Backend {
 		UID: testUID,
 		Templates: Templates{
 			Systemd: readTemplate(w.t, "cenci-watch.service"),
-			Launchd: readTemplate(w.t, "cenci-watch.plist"),
+			Launchd: plist,
 		},
 		Daemon: Daemon{
 			Alive: func() bool { return w.alive || (!w.neverReady && w.started()) },
@@ -315,10 +322,15 @@ func TestTemplates_CarryTheContractedDirectives(t *testing.T) {
 		"<key>SuccessfulExit</key>\n\t\t<false/>",
 		"<key>AbandonProcessGroup</key>\n\t<true/>",
 		"<string>@CENCI_HOME@/.local/bin/cenci</string>\n\t\t<string>daemon</string>\n\t\t<string>start</string>",
+		"<key>StandardErrorPath</key>\n\t<string>@CENCI_HOME@/Library/Logs/cenci-watch.log</string>",
 	} {
 		if !strings.Contains(plist, want) {
 			t.Errorf("plist lacks %q", want)
 		}
+	}
+	// stderr only (#1988): the daemon logs to stderr, and no stdout sink is wanted.
+	if strings.Contains(plist, "StandardOutPath") {
+		t.Errorf("plist must not set StandardOutPath")
 	}
 }
 
@@ -816,9 +828,11 @@ func TestLaunchdInstall_WritesMarkedPlistThenBootstraps(t *testing.T) {
 	if lines[1] != "<!-- Managed by cenci daemon install-service -->" {
 		t.Errorf("second line = %q, want the marker comment", lines[1])
 	}
+	escapedHome := filepath.Join(filepath.Dir(w.home), "h&amp;&lt;m&gt;")
 	for _, want := range []string{
 		"<string>" + testLabel + "</string>",
-		"<string>" + filepath.Join(filepath.Dir(w.home), "h&amp;&lt;m&gt;") + "/.local/bin/cenci</string>",
+		"<string>" + escapedHome + "/.local/bin/cenci</string>",
+		"<key>StandardErrorPath</key>\n\t<string>" + escapedHome + "/Library/Logs/cenci-watch.log</string>",
 		"<key>PATH</key>\n\t\t<string>/a&amp;b:/usr/bin</string>",
 		"<key>XDG_STATE_HOME</key>\n\t\t<string>/state/dir</string>",
 	} {
@@ -884,6 +898,54 @@ func TestLaunchdInstall_LoadedWithChangedPlistBootsOutThenBootstraps(t *testing.
 
 	if _, err := b.Install(context.Background(), false); err != nil {
 		t.Fatalf("Install: %v", err)
+	}
+	equalLines(t, w.calls(), []string{
+		"launchctl print gui/501",
+		"launchctl print gui/501/" + testLabel,
+		"launchctl bootout gui/501/" + testLabel,
+		"launchctl bootstrap gui/501 " + w.plistPath(),
+	})
+}
+
+// A marked plist written before #1988 has no StandardErrorPath. Re-running
+// Install must rewrite it with the key and reload the loaded agent so existing
+// installs pick the log file up.
+func TestLaunchdInstall_PreLogPlistIsRewrittenAndReloaded(t *testing.T) {
+	const logBlock = "\t<key>StandardErrorPath</key>\n\t<string>@CENCI_HOME@/Library/Logs/cenci-watch.log</string>\n"
+	current := readTemplate(t, "cenci-watch.plist")
+	older := strings.Replace(current, logBlock, "", 1)
+	if older == current {
+		t.Fatalf("positive control: the plist template has no StandardErrorPath block to strip:\n%s", current)
+	}
+
+	w := newWorld(t)
+	w.watch = w.plistPath()
+	w.fake("launchctl", rule{match: "print gui/501/*", code: 113})
+	w.launchdTemplate = older
+	if _, err := w.backend("darwin").Install(context.Background(), false); err != nil {
+		t.Fatalf("first Install: %v", err)
+	}
+	if before := mustRead(t, w.plistPath()); strings.Contains(before, "StandardErrorPath") {
+		t.Fatalf("positive control: the older plist on disk must have no StandardErrorPath:\n%s", before)
+	}
+
+	// From here on the agent is loaded (print exits 0) and the real template is in use.
+	w.launchdTemplate = ""
+	w.fake("launchctl")
+	if err := os.Remove(w.log); err != nil {
+		t.Fatal(err)
+	}
+
+	outcome, err := w.backend("darwin").Install(context.Background(), false)
+	if err != nil {
+		t.Fatalf("second Install: %v", err)
+	}
+	if outcome != OutcomeInstalled {
+		t.Errorf("outcome = %v, want installed (the older plist differs)", outcome)
+	}
+	want := "<key>StandardErrorPath</key>\n\t<string>" + w.home + "/Library/Logs/cenci-watch.log</string>"
+	if plist := mustRead(t, w.plistPath()); !strings.Contains(plist, want) {
+		t.Errorf("the rewritten plist lacks %q:\n%s", want, plist)
 	}
 	equalLines(t, w.calls(), []string{
 		"launchctl print gui/501",

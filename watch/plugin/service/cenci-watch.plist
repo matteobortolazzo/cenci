@@ -20,6 +20,8 @@
 	</dict>
 	<key>AbandonProcessGroup</key>
 	<true/>
+	<key>StandardErrorPath</key>
+	<string>@CENCI_HOME@/Library/Logs/cenci-watch.log</string>
 	<key>EnvironmentVariables</key>
 	<dict>
 @CENCI_ENVIRONMENT@
