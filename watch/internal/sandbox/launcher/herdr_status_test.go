@@ -13,7 +13,8 @@ import (
 )
 
 // Run the actual container-side attach command in a controlling PTY. The
-// stand-in client reports its own state and handles a real terminal Ctrl-C.
+// stand-in client reports its own state, blocks SIGINT/SIGTERM and collects a
+// real terminal Ctrl-C or a directed TERM with sigwait, so none is lost.
 func TestHerdrAgentStatusAtAttach(t *testing.T) {
 	t.Setenv("HC_TERMINAL_ID", "t9")
 	t.Setenv("TMUX", "")
@@ -29,10 +30,12 @@ import os, signal, sys
 if not os.isatty(0) or os.tcgetpgrp(0) != os.getpgrp():
     sys.exit(90)
 print("argv-last[" + sys.argv[-1] + "]")
-signal.signal(signal.SIGINT, lambda *_: sys.exit(47))
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(48))
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 print("\x1b]7501;state=blocked:kind=question\x07ready-for-interrupt", flush=True)
-signal.pause()
+sig = signal.sigwait({signal.SIGINT, signal.SIGTERM})
+sys.exit(47 if sig == signal.SIGINT else 48)
 `), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +88,7 @@ sys.exit(status if status >= 0 else 128 - status)
 				t.Fatalf("exit %v, want %d, output %q", err, tt.exit, out)
 			}
 			// Compare only status frames, preserving their order. The client owns
-			// the blocked state until it handles the interrupt and finishes.
+			// the blocked state until it collects the signal with sigwait and exits.
 			var frames []string
 			for _, part := range strings.Split(string(out), "\x1b]7501;")[1:] {
 				frame, _, _ := strings.Cut(part, "\a")
