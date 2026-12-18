@@ -7,7 +7,9 @@ package babysit
 // succeeds), so a script that cannot execute at all never passes for a guard.
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -571,6 +573,10 @@ func TestCmdlineIsSupervisorRequiresThePRRightAfterBabysit(t *testing.T) {
 		{"the PR right after babysit, last token", "/home/dev/.local/bin/cenci babysit 42", "42", true},
 		{"a longer PR that contains the number", "cenci babysit 142 --agent claude", "42", false},
 		{"a longer PR as the last token", "cenci babysit 420", "42", false},
+		{"the PR with its leading hash, as a foreground --once run keeps it", "cenci babysit #42 --once", "42", true},
+		{"a longer PR with a leading hash", "cenci babysit #142 --once", "42", false},
+		{"the NUL separated hash form", "cenci\x00babysit\x00#42\x00--once\x00", "42", true},
+		{"a bare hash with an empty PR", "cenci babysit # --once", "", false},
 		{"babysit glued to the number", "cenci babysit-42", "42", false},
 		{"another babysit verb before the PR", "cenci babysit stop 42", "42", false},
 		{"the PR later in the line", "cenci babysit 7 --agent claude --note 42", "42", false},
@@ -586,5 +592,44 @@ func TestCmdlineIsSupervisorRequiresThePRRightAfterBabysit(t *testing.T) {
 				t.Errorf("cmdlineIsSupervisor(%q, %q) = %v, want %v", tc.raw, tc.pr, got, tc.want)
 			}
 		})
+	}
+}
+
+// #1987: a foreground `cenci babysit #42 --once` run keeps its hash in argv (the command
+// strips it only in memory) while it holds the lock, so a concurrent arm for PR 42 must
+// still find a live supervisor in clearStaleLock and keep the lock. The control is the same
+// process asked about PR 142, which it is not: its lock is stale and removed.
+func TestClearStaleLockKeepsTheLockOfAForegroundOnceRunWithAHash(t *testing.T) {
+	if !procfsReadable() {
+		t.Skip("real ownership check needs a readable procfs")
+	}
+	ready := filepath.Join(t.TempDir(), "ready")
+	p := spawnFixture(t, exec.Command("sh", "-c", `: > "$2"; sleep 30; :`, "babysit", "#42", ready, "--once"))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fixture process never became ready")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	lock := filepath.Join(t.TempDir(), "o_r_42.lock")
+	writeLock(t, lock, p.pid)
+	err := clearStaleLock(lock, "42")
+	if !errors.Is(err, ErrSupervisorUnverified) {
+		t.Fatalf("clearStaleLock(lock, 42) = %v, want ErrSupervisorUnverified (supervisor already running)", err)
+	}
+	if _, statErr := os.Stat(lock); statErr != nil {
+		t.Errorf("the live supervisor's lock was removed: %v", statErr)
+	}
+
+	if err := clearStaleLock(lock, "142"); err != nil {
+		t.Fatalf("clearStaleLock(lock, 142) = %v, want the lock cleared as another PR's", err)
+	}
+	if _, statErr := os.Stat(lock); !os.IsNotExist(statErr) {
+		t.Errorf("a lock whose process is not PR 142's supervisor survived: %v", statErr)
 	}
 }
