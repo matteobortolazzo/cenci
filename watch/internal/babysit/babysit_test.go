@@ -5988,6 +5988,21 @@ func TestStop_AnUnsearchableStateDirectoryKeepsTheFileAndFailsAsUnreadable(t *te
 	}
 }
 
+// The arm's error for a state it could not inspect must not promise `stop` removes it.
+func TestReadStrictForRun_AnUnsearchableStateDirectoryDoesNotPromiseStopRemovesTheFile(t *testing.T) {
+	skipAsRoot(t)
+	dir, path := hostStopFixture(t, "o/r", "42")
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, err := readStrictForRun(path)
+	if err == nil || !strings.Contains(err.Error(), "keeps a file it cannot inspect") || strings.Contains(err.Error(), "removes the file") {
+		t.Errorf("readStrictForRun error = %v, want it to say stop keeps the file", err)
+	}
+}
+
 // #1934: an arm given a relative --dir keeps working and records the absolute path,
 // so the recovery start (which treats a relative recorded directory as gone) can use it.
 func TestArmRecordsAnAbsoluteLaunchDir(t *testing.T) {

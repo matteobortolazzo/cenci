@@ -400,6 +400,26 @@ func TestWindowCleanup_BabysitGuardBlocksTheCloseUntilItClears(t *testing.T) {
 	fx.requireClosed(guarded, control)
 }
 
+// A refused babysit state file holds the tracked window and is logged once across
+// passes, whatever -verbose says (#1985).
+func TestWindowCleanup_RefusedBabysitStateHoldIsLoggedOnce(t *testing.T) {
+	fx := newWCFixture(t)
+	dir, repo := fx.addRepo("alpha", "")
+	fx.addWindow(782, dir)
+	fx.reader.script(repo, 782, ticketstate.Finished)
+	reason := refusedHoldReason(t)
+	fx.d.closeGuard = func(string) (bool, string) { return true, reason }
+	logs := captureLog(t)
+
+	fx.runPass()
+	fx.runPass()
+
+	fx.requireClosed()
+	if n := strings.Count(logs.String(), "refused babysit state"); n != 1 {
+		t.Errorf("refused-state hold logged %d times, want once; log = %q", n, logs.String())
+	}
+}
+
 // Case 6a / AC6: a read error for one number closes nothing for that number,
 // while a finished number in the same repo is closed; the failure is logged.
 func TestWindowCleanup_ReadErrorForOneNumberSparesOnlyThatNumber(t *testing.T) {

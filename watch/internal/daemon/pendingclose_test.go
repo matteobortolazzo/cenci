@@ -371,6 +371,17 @@ func TestDaemon_RefusedBabysitStateHoldIsLoggedOnceWhateverVerbose(t *testing.T)
 	}
 }
 
+// refusedHoldReason is BlocksClose's real refused-state reason, from a symlinked state file.
+func refusedHoldReason(t *testing.T) string {
+	t.Helper()
+	stateDir := t.TempDir()
+	if err := os.Symlink("elsewhere.json", filepath.Join(stateDir, "abc123-790.json")); err != nil {
+		t.Fatal(err)
+	}
+	_, reason := babysit.BlocksClose("782", "/repo/root", stateDir)
+	return reason
+}
+
 // TestDaemon_SubagentSessionEndDoesNotKillPendingClose asserts that a
 // subagent's own SessionEnd (non-empty AgentID) never triggers a
 // pending-close kill — only the main agent's own SessionEnd does (mirrors

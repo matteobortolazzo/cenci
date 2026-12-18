@@ -602,6 +602,25 @@ func TestRetainedWindowCleanup_CloseGuardBlocksUntilItClears(t *testing.T) {
 	rig.fx.requireClosed(guarded, rig.control)
 }
 
+// A refused babysit state file holds a retained window and is logged once across
+// passes, whatever -verbose says (#1985).
+func TestRetainedWindowCleanup_RefusedBabysitStateHoldIsLoggedOnce(t *testing.T) {
+	rig := newKeepRig(t)
+	rig.victim()
+	rig.fx.reader.script(rig.repo, 783, ticketstate.Finished)
+	reason := refusedHoldReason(t)
+	rig.fx.d.closeGuard = func(string) (bool, string) { return true, reason }
+	logs := captureLog(t)
+
+	rig.fx.runPass()
+	rig.fx.runPass()
+
+	rig.fx.requireClosed()
+	if n := strings.Count(logs.String(), "refused babysit state"); n != 1 {
+		t.Errorf("refused-state hold logged %d times, want once; log = %q", n, logs.String())
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Kill: revalidated twice, through the window's own tmux-owned identity
 // ---------------------------------------------------------------------------
