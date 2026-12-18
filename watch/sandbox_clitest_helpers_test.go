@@ -246,7 +246,8 @@ func joinArgv(argv []string) string {
 //	                        invocation time, not fixture-write time) so
 //	                        pre-existing open tests that don't care about TTL
 //	                        staleness never trigger the launch-time refresh.
-//	                        Must stay byte-parallel with engine_test.go's
+//	                        Must stay byte-parallel with
+//	                        internal/sandbox/launcher/engine_launch_test.go's
 //	                        volumeCheckEngine/volumeCheckEngineStatus and
 //	                        dual_runtime_test.go's writeAgentRuntimeStub
 //	                        (watch/docs/test-strategy.md #493).
@@ -321,7 +322,7 @@ func joinArgv(argv []string) string {
 //	                        container absent from the list defaults to
 //	                        "cenci-sandbox:latest|<FAKE_IMAGE_ID default>".
 //	                        Must stay byte-parallel with
-//	                        internal/sandbox/launcher/engine_test.go's
+//	                        internal/sandbox/launcher/engine_fixture_test.go's
 //	                        buildEngine and faketest_test.go's
 //	                        writeFakeRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_IMAGE_EXIT — the per-container combined probe's exit code

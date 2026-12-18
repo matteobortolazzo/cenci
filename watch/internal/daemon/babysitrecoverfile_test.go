@@ -7,8 +7,8 @@ package daemon
 // isolated XDG_STATE_HOME (watch/docs/test-isolation.md).
 //
 // The on-disk shape is pinned here once: the file summary.json in BabysitRecoveryDir()
-// holding {"schema":1,"summary":<the babysitRecovery object>}. status_test.go writes the
-// same shape for the binary it runs.
+// holding {"schema":1,"summary":<the babysitRecovery object>}. status_babysit_test.go's
+// writeRecoveryFile writes the same shape for the binary it runs.
 
 import (
 	"os"

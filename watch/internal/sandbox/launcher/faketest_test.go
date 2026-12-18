@@ -214,7 +214,7 @@ import (
 //	                     verbatim as the probe's stdout; a container absent
 //	                     from the list defaults to
 //	                     "cenci-sandbox:latest|<FAKE_IMAGE_ID default>".
-//	                     Must stay byte-parallel with engine_test.go's
+//	                     Must stay byte-parallel with engine_fixture_test.go's
 //	                     buildEngine and sandbox_clitest_helpers_test.go's
 //	                     writeScriptedRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_IMAGE_EXIT — the per-container combined probe's exit code
