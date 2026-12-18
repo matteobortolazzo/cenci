@@ -339,8 +339,8 @@ func TestResolve_AC35_RechecksTheHeldKeyAfterTheSupervisorDied(t *testing.T) {
 	}
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
 			break
@@ -702,8 +702,8 @@ func TestResolve_UsesTheStateSavedWhileTheSupervisorDied(t *testing.T) {
 	}
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
 			break
@@ -1150,8 +1150,8 @@ func TestResolve_HeadRechecksTheHoldAfterTheSupervisorDied(t *testing.T) {
 	}
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
 			break

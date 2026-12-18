@@ -334,11 +334,14 @@ func newCtlHarness(t *testing.T) *ctlHarness {
 // three.
 func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 	t.Helper()
-	identity := "babysit-" + pr + "-fixture"
+	// The identity is the supervisor's own argv head, `babysit <pr>`: the PR must be
+	// the token right after `babysit` (#1987). sleep adds the trailing 30 to the
+	// PR as seconds, which the cleanup below cuts short.
+	identity := "babysit\x00" + pr + "\x00"
 	// A shell can exec its last command and lose the babysit identity
 	// between status and stop. Give the long-lived process its own name.
 	cmd := exec.Command("sleep", "30")
-	cmd.Args[0] = identity
+	cmd.Args = []string{"babysit", pr, "30"}
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start supervisor stand-in: %v", err)
 	}
@@ -364,8 +367,8 @@ func (h *ctlHarness) supervise(t *testing.T, repo, pr string) *ctlSupervisor {
 			t.Fatalf("read supervisor stand-in identity: %v", err)
 		}
 		if len(raw) != 0 {
-			if name, _, _ := strings.Cut(string(raw), "\x00"); name != identity {
-				t.Fatalf("supervisor stand-in argv[0] = %q, want %q", name, identity)
+			if !strings.HasPrefix(string(raw), identity) {
+				t.Fatalf("supervisor stand-in argv = %q, want it to start with %q", raw, identity)
 			}
 			break
 		}

@@ -1120,9 +1120,18 @@ func defaultProcessOwned(pid int, pr string) bool {
 	return cmdlineIsSupervisor(b, pr)
 }
 
+// cmdlineIsSupervisor reports whether raw, a command line with NUL or white space between
+// its arguments, is pr's supervisor: a `babysit` token immediately followed by a token equal
+// to pr, the supervisor's own argv `babysit <pr> --agent ...` (#1987). So `babysit 142` is
+// not PR 42's, nor is `babysit-42` or `babysit stop 42`. An empty pr never matches.
 func cmdlineIsSupervisor(raw []byte, pr string) bool {
-	cmdline := strings.ReplaceAll(string(raw), "\x00", " ")
-	return strings.Contains(cmdline, "babysit") && strings.Contains(cmdline, pr)
+	tokens := strings.Fields(strings.ReplaceAll(string(raw), "\x00", " "))
+	for i := 0; i+1 < len(tokens); i++ {
+		if tokens[i] == "babysit" && tokens[i+1] == pr && pr != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // processForeign is a test seam over defaultProcessForeign: it reports whether
