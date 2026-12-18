@@ -837,6 +837,46 @@ func TestHostArmSpawn_RepoCap_RefusesNinthSupervisor(t *testing.T) {
 	}
 }
 
+// A refused (group-writable) state file named for the repo may be a live
+// supervisor, so it counts toward that repo's cap (#1985): 7 live supervisors
+// plus one refused file refuse the o/r arm, while the same file hashed from
+// another repo leaves it admitted.
+func TestHostArmSpawn_RepoCap_CountsARefusedStateFileOfTheRepo(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		fileRepo  string
+		wantAdmit bool
+	}{
+		{"refused file of the repo", "o/r", false},
+		{"refused file of another repo", "o/other", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newArmSpawnTestDaemon()
+			calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
+			writeLiveStates(t, calls.stateDir, "o/r", prRange(100, armRepoSupervisorCap-1)...)
+
+			sum := sha256.Sum256([]byte(tc.fileRepo))
+			refused := filepath.Join(calls.stateDir, hex.EncodeToString(sum[:6])+"-99.json")
+			if err := os.WriteFile(refused, []byte("{}"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(refused, 0o620); err != nil {
+				t.Fatal(err)
+			}
+
+			resp := d.hostArmSpawn(armReqFor("o/r", 42))
+
+			if tc.wantAdmit {
+				if !resp.OK {
+					t.Errorf("nack %q, want an ack: the refused file is another repo's", resp.Reason)
+				}
+				return
+			}
+			assertCapNack(t, resp, calls, 0)
+		})
+	}
+}
+
 // 24 live supervisors across the host refuse a new (repo, PR) even for a repo
 // below its own cap; 23 admit it (the boundary).
 func TestHostArmSpawn_HostCap_RefusesAtTwentyFour(t *testing.T) {

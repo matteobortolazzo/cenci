@@ -793,14 +793,19 @@ separate reason: they stay pending under `review feedback pending` with status `
   the file. A file the read refuses outright (#1934: a symlink, a file another user owns, one
   group or others can write, or one over 4 MiB, each read with `O_NOFOLLOW` and bounded) is
   unreadable for every reader that goes through the strict read (arming, `status`, `stop`,
-  `reset`, `wake`, `resolve`, the recovery scan and the close and cap guards; `cenci babysit
-  list` still reads state files itself, without these checks, #1934 follow-up), and `stop` does
+  `reset`, `wake`, `resolve`, `list`, the recovery scan and the close and cap guards), and `stop` does
   not remove it, on the host or forwarded: it signals nothing, fails with
   `babysit state unreadable: <path>: <cause>` on the host (the forwarded stop's text stays
   path-free: `babysit state for PR #<pr> could not be read`) and leaves the file exactly as
   found, because the file may belong to a live supervisor. Remove or repair such a file by
   hand, then re-arm. A corrupt, undecodable, directory or FIFO state is still removed by a host
-  `stop`.
+  `stop`. A refused file also holds `cenci close` (and the daemon's pending-close and window
+  cleanup) for every ticket, when no readable state blocks first, with the path-free
+  `babysit state refused: ... remove it by hand` reason until it is removed (`cenci close
+  --force` bypasses it, and `cenci babysit list` names the file on stderr; every other read
+  error leaves the close guard fail-open, #1985). It also counts toward its repo's arm cap
+  (`arm supervisor limit reached`) when its name is `<12 hex>-<pr>.json`, and toward the host
+  cap, though never as a live supervisor.
 
 **`cenci babysit resolve <pr> discussion:<id>|comment:<id>|review:<id>|head:<sha> [--state-dir <dir>]`**
 is how a human settles those holds. It is host-only and attended-only: it refuses, changing nothing and exiting
@@ -1092,8 +1097,9 @@ waiting for and when it is checked next, without opening a per-PR log. The code 
 `internal/babysit/list.go` (the read-only scan and the renderers) and `internal/babysit/waitreason.go`
 (the write side). `cenci status`, the widget count and `cenci babysit status` read the same fields.
 
-**Read-only.** `List` makes no `gh` call and writes nothing: it opens each `*.json` file in the state
-directory read-only, asks `processOwned` whether the recorded supervisor still runs, and derives the
+**Read-only.** `List` makes no `gh` call and writes nothing: it reads each `*.json` file in the state
+directory read-only through the strict read (#1985; a refused, over-size or FIFO file is a `state
+unreadable` row), asks `processOwned` whether the recorded supervisor still runs, and derives the
 rest from the recorded fields. Nothing in the list, the status section or the widget changes a merge
 gate, a repair budget or a delay (P41): the hold reason lives in display-only fields, apart from
 `State.HoldReason`, which stays the launch-target hold that forces `needs-input` and drives polling.

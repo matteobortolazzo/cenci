@@ -1331,10 +1331,25 @@ func ciStatus(checks []check) string {
 // It makes no network calls for the same reason. It is a thin wrapper over
 // BlocksCloseStrict that drops the error; the worktree-reclaim path, where a
 // wrong "not armed" deletes work, calls BlocksCloseStrict and fails closed.
+//
+// The one exception is a refused state file (errStateRefused: a symlink, another
+// user's, group- or other-writable or over 4 MiB, #1985). Such a file may belong to a
+// live supervisor and cannot be tied to a ticket, so when no readable state blocks
+// first the close is held with refusedStateCloseReason, for any ticket; `cenci close
+// --force` bypasses the guard. Every other read error stays fail-open.
 func BlocksClose(ticket, repoRoot, stateDirOverride string) (bool, string) {
-	blocked, reason, _ := BlocksCloseStrict(ticket, repoRoot, stateDirOverride)
+	blocked, reason, err := BlocksCloseStrict(ticket, repoRoot, stateDirOverride)
+	if !blocked && errors.Is(err, errStateRefused) {
+		return true, refusedStateCloseReason
+	}
 	return blocked, reason
 }
+
+// refusedStateCloseReason is BlocksClose's reason for a refused state file. It names
+// no path (the reason reaches the daemon and the sandbox); `cenci babysit list` prints
+// the file on stderr.
+const refusedStateCloseReason = "babysit state refused: a state file is a symlink, another user's, group- or other-writable or over 4 MiB; " +
+	"find it with cenci babysit list, check it and remove it by hand if it is not a babysit state"
 
 // BlocksCloseStrict is the fail-closed variant of BlocksClose for the worktree
 // reclaim path (#1300), where a wrong "not armed" deletes a worktree a
@@ -1351,7 +1366,7 @@ func BlocksClose(ticket, repoRoot, stateDirOverride string) (bool, string) {
 // unreadable, because both outcomes keep the worktree and the specific reason
 // is the more useful one. With no match the read errors come back joined, each
 // naming its path. A state that decoded only partly is still evaluated, as
-// load does, so BlocksClose answers exactly as it always has.
+// load does, so the blocking decision matches BlocksClose's.
 func BlocksCloseStrict(ticket, repoRoot, stateDirOverride string) (bool, string, error) {
 	number, err := strconv.Atoi(strings.TrimPrefix(ticket, "#"))
 	if err != nil {
@@ -1469,10 +1484,52 @@ type LiveCounts struct {
 	ByRepo map[string]int
 	// Total counts every live supervisor on the host, plus every state file that
 	// could not be read: an unreadable file may be a live supervisor, but it
-	// cannot be attributed to a repo or PR, so it counts here and nowhere else.
+	// cannot be attributed to a PR, so it counts here and, when its name is
+	// `<12 hex>-<pr>.json`, in RepoCount for the repo that name hashes to (#1985).
 	Total int
 
 	live map[liveKey]struct{}
+	// unreadable counts the unreadable state files with a well-formed name per
+	// 12-hex repo prefix (stateFileRepoHash).
+	unreadable map[string]int
+}
+
+// RepoCount is the supervisors a repo is charged for under the per-repo cap: its live
+// supervisors (ByRepo) plus the unreadable state files whose name prefix is the hash
+// of repo's exact or lower-cased spelling, since an unreadable file may be a live
+// supervisor of that repo (#1985). Such a file is never Live; it counts once even when
+// both spellings hash alike.
+func (c LiveCounts) RepoCount(repo string) int {
+	lower := strings.ToLower(repo)
+	exact, folded := stateRepoHash(repo), stateRepoHash(lower)
+	n := c.ByRepo[lower] + c.unreadable[exact]
+	if folded != exact {
+		n += c.unreadable[folded]
+	}
+	return n
+}
+
+// stateFileRepoHash is the repo prefix of a state file named like statePath writes
+// it: 12 lowercase hex characters, `-`, a canonical positive PR number, `.json`. Any
+// other name is not attributable to a repo.
+func stateFileRepoHash(name string) (string, bool) {
+	base, ok := strings.CutSuffix(name, ".json")
+	if !ok {
+		return "", false
+	}
+	hash, pr, ok := strings.Cut(base, "-")
+	if !ok || len(hash) != 12 {
+		return "", false
+	}
+	for _, c := range hash {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	if n, err := strconv.Atoi(pr); err != nil || n <= 0 || strconv.Itoa(n) != pr {
+		return "", false
+	}
+	return hash, true
 }
 
 // liveKey identifies one supervisor: the lower-cased repo and its PR number.
@@ -1495,10 +1552,12 @@ func (c LiveCounts) Live(repo, pr string) bool {
 // nothing is armed (zero counts, nil error), a directory that cannot be listed
 // is an error (the caller must refuse rather than read "none"), only *.json
 // entries are state, and an entry that vanished between the listing and the read
-// is skipped. A state file that cannot be read or decoded adds to Total only
-// (see LiveCounts.Total): refusing to under-count keeps the cap fail-closed.
+// is skipped. A state file that cannot be read or decoded adds to Total and, when its
+// name is `<12 hex>-<pr>.json`, to RepoCount for the repo that name hashes to, never to
+// ByRepo or Live (see LiveCounts.Total): refusing to under-count keeps the cap
+// fail-closed.
 func LiveSupervisors(stateDirOverride string) (LiveCounts, error) {
-	counts := LiveCounts{ByRepo: map[string]int{}, live: map[liveKey]struct{}{}}
+	counts := LiveCounts{ByRepo: map[string]int{}, live: map[liveKey]struct{}{}, unreadable: map[string]int{}}
 	dir, err := stateDir(stateDirOverride)
 	if err != nil {
 		return LiveCounts{}, fmt.Errorf("resolve babysit state directory: %w", err)
@@ -1520,6 +1579,9 @@ func LiveSupervisors(stateDirOverride string) (LiveCounts, error) {
 		}
 		if err != nil {
 			counts.Total++
+			if hash, ok := stateFileRepoHash(e.Name()); ok {
+				counts.unreadable[hash]++
+			}
 			continue
 		}
 		if !supervisorLive(s) {

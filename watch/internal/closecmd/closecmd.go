@@ -80,8 +80,9 @@ type Opts struct {
 	// ReadSnapshot/Killer/Register so this package's tests stay
 	// filesystem-free. It is consulted only for windows whose name carries a
 	// ticket number and never under --force; it must fail open (report
-	// false) on any error, and must make no network calls — lazyboards runs
-	// `cenci close` on every board refresh.
+	// false) on any error except a refused babysit state file (#1985), which
+	// babysit.BlocksClose holds with a path-free reason, and must make no
+	// network calls — lazyboards runs `cenci close` on every board refresh.
 	Guard func(ticket string) (bool, string)
 	// KillProcesses, if non-nil, kills the process tree behind a resolved
 	// window target (the stable pane ID) on the tmux server at socket (the

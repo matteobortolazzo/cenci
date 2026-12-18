@@ -64,8 +64,9 @@ func killProcessesFunc(k windowProcKiller) func(socket, target string) error {
 // answer to this checkout; it is empty when the command runs outside a git
 // repository, which degrades the guard to a ticket-only match rather than
 // disabling it. babysit.BlocksClose itself makes no network calls and fails
-// open on every read error, so a machine that never runs babysit is
-// unaffected.
+// open on every read error except a refused state file (#1985), which holds
+// the close with a path-free `babysit state refused` reason that --force
+// bypasses, so a machine that never runs babysit is unaffected.
 func babysitCloseGuard() func(string) (bool, string) {
 	root := gitRepoRoot()
 	return func(ticket string) (bool, string) {

@@ -143,7 +143,8 @@ type armReservationKey struct{ repo, pr string }
 // yet visible in the babysit state directory (#1135): the direct child
 // detaches the real supervisor and exits, so between the spawn and the child's
 // first "arming" write nothing on disk counts it. Each reservation counts
-// toward the caps until the state shows that (repo, PR) live or
+// toward the caps (the repo cap also counts an unreadable state file named for
+// the repo, #1985) until the state shows that (repo, PR) live or
 // babysit.ArmingLivenessGrace passes -- the same bound after which an orphaned
 // "arming" state stops counting. Its zero value holds no reservation. Like
 // armTokenBucket it is mutex-guarded and never touches a d.loop-owned field. It is
@@ -164,9 +165,13 @@ type armReservation struct{ at time.Time }
 // whose supervisor became live (counted once, on disk). A (repo, PR) that is
 // already live or reserved is never refused: its supervisor's .lock refuses the
 // duplicate with the clearer "supervisor already running". Otherwise the arm
-// is refused when the repo's live count plus its reservations reaches
+// is refused when the repo's count plus its reservations reaches
 // armRepoSupervisorCap, or the host total plus every reservation reaches
-// armHostSupervisorCap; an admitted arm is reserved.
+// armHostSupervisorCap; an admitted arm is reserved. The repo's count is
+// babysit.LiveCounts.RepoCount (#1985): its live supervisors plus every
+// unreadable (for example refused) state file named for the repo, since such a
+// file may be a live supervisor. The repo is passed as the request spelled it so
+// RepoCount can match both that spelling and its lower-cased form.
 //
 // It returns either a non-empty nack reason (with the count error for the
 // host log, when there is one) or a release func that drops this arm's own
@@ -200,7 +205,7 @@ func (r *armReservations) admit(repo, pr string) (release func(), reason string,
 			pendingForRepo++
 		}
 	}
-	if live.ByRepo[key.repo]+pendingForRepo >= armRepoSupervisorCap || live.Total+len(r.pending) >= armHostSupervisorCap {
+	if live.RepoCount(repo)+pendingForRepo >= armRepoSupervisorCap || live.Total+len(r.pending) >= armHostSupervisorCap {
 		return nil, ReasonArmSupervisorCapReached, nil
 	}
 
