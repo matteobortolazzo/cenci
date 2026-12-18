@@ -1464,7 +1464,8 @@ lk_clock_reading() {
 # lk_relhome_wait_control -- the negative control of lk_unusable_asserts's
 # no-wait check: a bootstrap whose no-absolute-state-root branch in
 # _cenci_link_lock sleeps (the copied lib/bootstrap-common.sh is edited, the
-# repository's file never is) must be reported as waiting by lk_waited. The edit
+# repository's file never is) must be reported as waiting by lk_waited and must
+# fail lk_no_wait itself, the check the real cases use. The edit
 # is asserted to have applied once, so a refactor of that branch fails the case
 # instead of silently disabling the control. Six self-checks pin the edge cases
 # of lk_no_wait and of the clock: a missing spy log fails closed, a spy that
@@ -1491,6 +1492,8 @@ lk_relhome_wait_control() {
   lk_popd AC11 "negative control" || return 0
   hh_assert "$tag [AC11] negative control: a bootstrap that sleeps on the no-absolute-state-root branch fails the no-wait check (reported as waiting; ${LK_TIMING:-})" \
     lk_waited
+  hh_assert "$tag [AC11] negative control: the same boot fails the no-wait check itself (lk_no_wait returns 1; ${LK_TIMING:-})" \
+    test "$( (lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 1
 
   hh_assert "$tag [AC11] negative control self-check: a missing spy log fails the no-wait check (fails closed)" \
     test "$( (LK_BOOTED="$LK_CAND"; LK_SLEEPS="$HH_TMPD/no-such-log"; lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 1
