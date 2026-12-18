@@ -509,9 +509,15 @@ no `gh api graphql` call in a tick.
 An edit to a pending key leaves `launchedFeedbackKeys` (a new episode, so a new launch for
 the new revision). An edit to an addressed key drops its receipt and moves it back to
 pending under `review feedback reopened`. A pending comment GitHub no longer reports holds
-under `review feedback state unknown` until `cenci babysit resolve` clears it (below); a
-deleted already-addressed comment is a no-op, because `resolve` only accepts pending keys and
-a hold on it would have no recovery. A state written before this feature has no discussion
+under `review feedback state unknown` until `cenci babysit resolve` clears it (below); an
+already-addressed discussion comment that a complete read no longer reports is pruned with no
+hold, together with its `discussionRevisions` and `discussionReceipts` entries. That covers a
+deleted comment and also one edited so it no longer qualifies (for example a first line that makes
+it a cenci banner). It is not new work, and `untrustedLaunchCounts` is kept, so a re-reported key
+stays capped. If the comment is restored or reported again it is a new pending key and launches
+one more review. A hold on it would have no recovery, because `resolve` only accepts pending keys.
+An incomplete read prunes nothing, and an addressed
+`comment:`/`review:` key GitHub stops reporting is never pruned and still holds (#885). A state written before this feature has no discussion
 fields: its seen-set is empty, so on its first tick every non-excluded human discussion comment
 is pending and launches (one burst on upgrade).
 
@@ -818,7 +824,9 @@ points at resolving it on GitHub. It never marks the key addressed: it records a
 addressed while GitHub still reports it resolved by that same actor. An attestation vouches only
 for that actor: a different resolver is re-evaluated under the actor rule, and one whose thread
 GitHub later reports unresolved is dropped, so a later re-resolution by the automation login holds
-the key again. A `head:<sha>` target (#1539) is the only way to clear
+the key again. `actorAttestations` only ever holds pending or addressed keys: each successful
+feedback pass drops an entry whose key is in neither list, with no numeric cap, and a failed read
+drops nothing. A `head:<sha>` target (#1539) is the only way to clear
 the `head moved during untrusted review launch` hold: `<sha>` must be 40 or 64 lowercase hex
 characters (anything else is a usage error, exit 2), and it must name the head the hold
 currently records. With no hold recorded, or a different SHA (including an older one after a
@@ -833,9 +841,9 @@ feedback state unknown` hold of a deleted pending comment.
 to exit, removes the lock and rewrites the state with status `stopped` and PID 0, keeping only
 the feedback bookkeeping: pending, addressed and launched keys, the comment watermarks, discussion
 revisions and receipts, the outstanding review launch and consumed nonces, plus the untrusted
-bookkeeping (`heldUntrustedKeys`, `untrustedLaunchCounts` and `headMoveHold`, so a stop and
+bookkeeping (`heldUntrustedKeys`, `untrustedLaunchCounts`, kept even for a pruned discussion key (#1539), and `headMoveHold`, so a stop and
 re-arm never drops a security hold), the resolution-actor bookkeeping (`actorHeldKeys` and
-`actorAttestations`, #862; `reset` never clears either) and `automergePin` (#870: the
+`actorAttestations`, #862, limited to pending and addressed keys; `reset` never clears either) and `automergePin` (#870: the
 closing-issue set and base ref pinned at arm or on the first successful tick; it survives stop,
 re-arm and `reset`, is never overwritten, and is gone only with the state file) and `branchUpdate`
 (#1475, the per-pair update record: a stop and re-arm never repeats an update already issued at

@@ -666,8 +666,10 @@ func fetchAndClassifyFeedback(s *State, reviews []review, reviewsComplete bool, 
 // ActorRevoked) and records it, with the actor seen, in State.ActorHeldKeys; a key
 // that resolves or reports unresolved again leaves that set, and one the pass
 // could not decide keeps its membership. An attestation is dropped whenever its
-// key reports unresolved; it is otherwise kept, since an addressed key is
-// re-checked every tick.
+// key reports unresolved, and (#1986) whenever its key is in neither PendingKeys
+// nor AddressedKeys once this pass has updated them, so the map never outgrows
+// the two lists; it is otherwise kept, since an addressed key is re-checked every
+// tick. A fetch failure returns before this, so it drops nothing.
 func reconcileFeedback(s *State, reviews []review, reviewsComplete bool, actors *actorContext) feedbackVerdict {
 	c, fetchHold, fetchDetail, ok := fetchAndClassifyFeedback(s, reviews, reviewsComplete, actors)
 	if !ok {
@@ -691,6 +693,9 @@ func reconcileFeedback(s *State, reviews []review, reviewsComplete bool, actors 
 	for _, key := range c.AttestationDrops {
 		delete(s.ActorAttestations, key)
 	}
+	maps.DeleteFunc(s.ActorAttestations, func(key string, _ actorAttestation) bool {
+		return !slices.Contains(s.PendingKeys, key) && !slices.Contains(s.AddressedKeys, key)
+	})
 
 	if len(c.Pending) == 0 && len(c.Resolved) > 0 && s.PendingCommentAt != "" {
 		s.LastCommentAt = s.PendingCommentAt
@@ -802,7 +807,7 @@ func addressedRevision(s *State, key string) string {
 // from current is deleted or excluded). It is pure and read-only. A deleted
 // pending key is unknown, never resolved; a deleted addressed key is a no-op
 // (resolve only accepts pending keys, so a hold on it would have no recovery,
-// Q&A 7).
+// Q&A 7), and reconcileDiscussion prunes it (#1986).
 func classifyDiscussion(s *State, current map[string]string) discussionClassification {
 	var out discussionClassification
 	known := map[string]bool{}
@@ -843,9 +848,12 @@ func classifyDiscussion(s *State, current map[string]string) discussionClassific
 // reconcileDiscussion applies classifyDiscussion onto s: new comments become
 // pending keys, an edited pending key leaves LaunchedKeys (a new episode), a
 // reopened key moves back to pending (its receipt no longer describes the
-// current body), and every recorded revision follows the comment. comments must
-// be a complete read: a partial one would turn a missing comment into a
-// deletion. changed reports whether anything moved.
+// current body), and every recorded revision follows the comment. An addressed
+// key GitHub no longer reports is pruned, with its revision and receipt (#1986):
+// a deleted pending key stays pending and holds, and an addressed comment:/review:
+// key is never pruned (#885). comments must be a complete read: a partial one
+// would turn a missing comment into a deletion, which is why a prune only runs on
+// one. changed reports whether new work appeared; a prune is not new work.
 func reconcileDiscussion(s *State, comments []discussionComment) (verdict feedbackVerdict, changed bool) {
 	current := discussionRevisionMap(comments)
 	c := classifyDiscussion(s, current)
@@ -872,6 +880,18 @@ func reconcileDiscussion(s *State, comments []discussionComment) (verdict feedba
 	for _, key := range c.New {
 		s.PendingKeys = append(s.PendingKeys, key)
 		s.DiscussionRevisions[key] = current[key]
+	}
+	// A deleted addressed key (#1986) is pruned with its recorded revision and
+	// receipt. UntrustedLaunchCounts is kept (#1539), so the key stays capped if
+	// GitHub reports it again; the prune is bookkeeping, so it is not `changed`.
+	_, addressed := splitDiscussionKeys(s.AddressedKeys)
+	for _, key := range addressed {
+		if _, reported := current[key]; reported {
+			continue
+		}
+		s.AddressedKeys = removeKeys(s.AddressedKeys, []string{key})
+		delete(s.DiscussionRevisions, key)
+		delete(s.DiscussionReceipts, key)
 	}
 	return feedbackVerdict{Hold: c.Hold, Detail: c.Detail, Reopened: c.Reopened}, len(c.New)+len(c.Edited)+len(c.Reopened) > 0
 }
