@@ -76,6 +76,38 @@ assert_contains "${CASE_OUTPUT}" 'Codex is running'
 assert_not_contains "${CASE_CALLS}" 'plugin marketplace add'
 assert_not_contains "${CASE_CALLS}" 'plugin add '
 
+echo "case: the Codex refusal names each blocking process and the daemon stop hint (#2005)"
+name=codex-refusal-names-one
+seed_codex_hook "${name}" cenci-watch
+TEST_CODEX_PS=running run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 101 codex)'
+assert_contains "${CASE_OUTPUT}" 'codex app-server daemon stop'
+assert_contains "${CASE_OUTPUT}" 'codex app-server daemon start'
+assert_contains "${CASE_OUTPUT}" 'Close Codex and any shared app-server, then rerun cenci update from a separate terminal'
+
+echo "case: the Codex refusal lists every matching process by name only, skipping zombies and non-Codex names (#2005)"
+name=codex-refusal-names-many
+seed_codex_hook "${name}" cenci-watch
+TEST_CODEX_PS=multi run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 201 codex, PID 202 Codex, PID 203 codex-x86_64-un)'
+assert_not_contains "${CASE_OUTPUT}" 'PID 204'
+assert_not_contains "${CASE_OUTPUT}" 'PID 205'
+assert_not_contains "${CASE_OUTPUT}" '/opt/'
+assert_not_contains "${CASE_OUTPUT}" 'MacOS'
+assert_contains "${CASE_OUTPUT}" 'codex app-server daemon stop'
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: a malformed ps row after a Codex match still refuses as running, naming the match (#2005)"
+name=codex-refusal-match-then-malformed
+seed_codex_hook "${name}" cenci-watch
+TEST_CODEX_PS=match-then-malformed run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 206 codex)'
+assert_not_contains "${CASE_OUTPUT}" 'cannot verify whether hooks are in use'
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
 echo "case: a cached hook in a custom CODEX_HOME is protected even without the marketplace listing or hook manifest"
 name=codex-hook-orphan
 custom="${WORK}/${name}/Codex Home"

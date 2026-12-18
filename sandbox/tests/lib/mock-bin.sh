@@ -51,6 +51,13 @@ esac
 printf '%s %s S bash\n' "$PPID" "$EUID"
 case "${TEST_CODEX_PS:-idle}" in
     running) printf '101 %s S codex\n' "$EUID" ;;
+    multi)
+        printf '201 %s S codex\n' "$EUID"
+        printf '202 %s S /opt/Codex App.app/Contents/MacOS/Codex\n' "$EUID"
+        printf '203 %s S codex-x86_64-un\n' "$EUID"
+        printf '204 %s Z codex\n205 %s S codex-helper\n' "$EUID" "$EUID"
+        ;;
+    match-then-malformed) printf '206 %s S codex\n207 invalid S bash\n' "$EUID" ;;
     desktop) printf '102 %s R /Applications/Codex App.app/Contents/MacOS/Codex\n' "$EUID" ;;
     truncated) printf '103 %s S codex-x86_64-un\n' "$EUID" ;;
     late) if grep -q '^codex plugin marketplace add ' "$CALLS_FILE"; then printf '104 %s S codex\n' "$EUID"; fi ;;
