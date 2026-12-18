@@ -43,6 +43,20 @@ mock_ps_idle() {
     cat >"${bin}/ps" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in *args*|*command*|*env*) exit 2 ;; esac
+case "$*" in
+    *ppid=*)
+        # The installer's parent-chain walk (`ps -o ppid= -p <pid>`). No parent
+        # chain by default (init); TEST_CODEX_ANCESTOR makes that pid the
+        # installer's parent, and TEST_CODEX_PPID_FAIL makes the query fail.
+        [ -z "${TEST_CODEX_PPID_FAIL:-}" ] || exit 1
+        if [ -n "${TEST_CODEX_ANCESTOR:-}" ] && [ "${*: -1}" = "$PPID" ]; then
+            printf '%s\n' "${TEST_CODEX_ANCESTOR}"
+        else
+            printf '1\n'
+        fi
+        exit 0
+        ;;
+esac
 case "${TEST_CODEX_PS:-idle}" in
     failed) exit 1 ;;
     empty) exit 0 ;;

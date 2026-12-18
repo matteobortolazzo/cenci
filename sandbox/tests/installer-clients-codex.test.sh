@@ -212,6 +212,35 @@ assert_gone "${obedient}"
 assert_alive "${stubborn}"
 assert_not_contains "${CASE_CALLS}" 'plugin add '
 
+echo "case: an update running inside a listed Codex process is never offered a stop, even with y typed (#2007)"
+name=codex-stop-ancestor
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; parent="${STARTED_PID}"
+start_live "${live}" codex; sibling="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_CODEX_ANCESTOR="${parent}" TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_not_contains "${CASE_TTY}" 'Stop these Codex processes'
+assert_contains "${CASE_OUTPUT}" "Codex is running (PID ${parent} codex, PID ${sibling} codex)"
+assert_contains "${CASE_OUTPUT}" 'running inside Codex'
+assert_contains "${CASE_OUTPUT}" 'rerun cenci update from a separate terminal'
+assert_alive "${parent}"
+assert_alive "${sibling}"
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: an unreadable parent chain fails safe: no prompt, nothing killed, refusal (#2007)"
+name=codex-stop-ppid-unknown
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; first="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_CODEX_PPID_FAIL=1 TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_not_contains "${CASE_TTY}" 'Stop these Codex processes'
+assert_contains "${CASE_OUTPUT}" "Codex is running (PID ${first} codex)"
+assert_contains "${CASE_OUTPUT}" 'could not check whether it is running inside Codex'
+assert_alive "${first}"
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
 echo "case: a pid whose name changed before the kill is not signalled (#2007)"
 name=codex-stop-renamed
 seed_codex_hook "${name}" cenci-watch

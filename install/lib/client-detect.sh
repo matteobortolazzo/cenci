@@ -98,18 +98,51 @@ codex_term_listed() {
 	done
 }
 
+# Succeeds (0) when one of the pids in $1 is an ancestor of this shell, fails
+# with 1 when none is, and with 2 when the parent chain cannot be read. Reads
+# only the ppid field, never arguments or environment. The walk is capped so a
+# looping answer cannot hang it.
+codex_listed_ancestor() {
+	local listed="$1" pid="$$" ppid depth=0
+	while [ "$depth" -lt 64 ]; do
+		ppid="$(LC_ALL=C exec ps -o ppid= -p "$pid" 2>/dev/null)" || return 2
+		ppid="${ppid//[[:space:]]/}"
+		[[ "$ppid" =~ ^[0-9]+$ ]] || return 2
+		[ "$ppid" -gt 1 ] || return 1
+		case " $listed " in
+		*" $ppid "*) return 0 ;;
+		esac
+		pid="$ppid"
+		depth=$((depth + 1))
+	done
+	return 2
+}
+
 require_idle_codex() {
-	local running pids seen_self polls
+	local running pids seen_self polls ancestor=1
 	local retry="cenci update"
 	if [ "$MODE" = install ]; then retry="the installer"; fi
 	local remedy="Close Codex and any shared app-server, then rerun $retry from a separate terminal. Keep Codex closed until it finishes."
 	local unknown="Codex: cannot verify whether hooks are in use. Check that ps works. $remedy"
 	codex_scan_processes || die "$unknown"
+	local stop_hint="If no Codex window is open, a background app-server daemon may be running: run \`kill $pids\` to stop the listed processes."
+	if [ -n "$running" ]; then
+		# Never offer to stop a Codex session this update is running inside of.
+		codex_listed_ancestor "$pids" && ancestor=0 || ancestor=$?
+		case "$ancestor" in
+		0) stop_hint="This update is running inside Codex, so it cannot stop Codex itself." ;;
+		2) stop_hint="$stop_hint The update could not check whether it is running inside Codex, so it does not offer to stop it." ;;
+		esac
+	fi
+	if [ -n "$running" ] && [ "$ancestor" -eq 1 ]; then
+		# A mid-install call would otherwise print the prompt on the progress line.
+		if declare -F clear_progress >/dev/null; then clear_progress; fi
+	fi
 	# The default answer is No, so --yes and a run without a terminal never stop anything.
-	if [ -n "$running" ] && ask_yn "Codex is running ($running)."$'\n'"Stop these Codex processes now?" n; then
+	if [ -n "$running" ] && [ "$ancestor" -eq 1 ] && ask_yn "Codex is running ($running)."$'\n'"Stop these Codex processes now?" n; then
 		codex_term_listed "$pids" || die "$unknown"
 		# Wait up to about 5 seconds (25 polls) for them to exit.
-		polls="${CENCI_CODEX_STOP_POLLS:-25}"
+		polls="${CENCI_TEST_CODEX_STOP_POLLS:-25}"
 		[[ "$polls" =~ ^[0-9]+$ ]] || polls=25
 		codex_scan_processes || die "$unknown"
 		while [ -n "$running" ] && [ "$polls" -gt 0 ]; do
@@ -117,9 +150,10 @@ require_idle_codex() {
 			polls=$((polls - 1))
 			codex_scan_processes || die "$unknown"
 		done
+		stop_hint="If no Codex window is open, a background app-server daemon may be running: run \`kill $pids\` to stop the listed processes."
 	fi
 	if [ -n "$running" ]; then
-		die "Codex is running ($running). Replacing its plugin files could break trusted hooks. If no Codex window is open, a background app-server daemon may be running: run \`kill $pids\` to stop the listed processes. $remedy"
+		die "Codex is running ($running). Replacing its plugin files could break trusted hooks. $stop_hint $remedy"
 	fi
 	[ "$seen_self" -eq 1 ] || die "$unknown"
 }

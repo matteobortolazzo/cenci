@@ -497,7 +497,8 @@ run_case() {
         CODEX_INSTALLED_FILE="${case_dir}/codex-installed"
         CODEX_HOME="${TEST_CODEX_HOME:-${home}/.codex}" TEST_CODEX_PS="${TEST_CODEX_PS:-idle}"
         TEST_CODEX_LIVE_FILE="${TEST_CODEX_LIVE_FILE:-}" TEST_CODEX_PS_STATE="${TEST_CODEX_PS_STATE:-}"
-        CENCI_CODEX_STOP_POLLS="${TEST_CODEX_STOP_POLLS:-}"
+        TEST_CODEX_ANCESTOR="${TEST_CODEX_ANCESTOR:-}" TEST_CODEX_PPID_FAIL="${TEST_CODEX_PPID_FAIL:-}"
+        CENCI_TEST_CODEX_STOP_POLLS="${TEST_CODEX_STOP_POLLS:-}"
         CLAUDE_SKIP_INSTALL_PLUGIN="${TEST_SKIP_CLAUDE_PLUGIN:-}"
         bash "${ROOT}/install.sh" ${yes_flag[@]+"${yes_flag[@]}"} "${build_flag}" ${extra[@]+"${extra[@]}"})
     CASE_TTY="${case_dir}/tty"

@@ -2844,7 +2844,7 @@ INSTALL_LIB_MODULES=(output client-detect tmux-defaults lazyboards uninstall)
 install_lib_expected_fns() {
 	case "$1" in
 	output) printf '%s\n' "say ok detail_ok warn fail" ;;
-	client-detect) printf '%s\n' "detect_clients have_supported_client codex_may_replace_hooks codex_scan_processes codex_term_listed require_idle_codex preflight_codex_hooks" ;;
+	client-detect) printf '%s\n' "detect_clients have_supported_client codex_may_replace_hooks codex_scan_processes codex_term_listed codex_listed_ancestor require_idle_codex preflight_codex_hooks" ;;
 	tmux-defaults) printf '%s\n' "tmux_defaults_path tmux_defaults_sumtool tmux_defaults_sha256 tmux_defaults_body_sha256 tmux_defaults_state tmux_defaults_write check_stale_tmux_vars check_tmux_defaults step_tmux_defaults_setup" ;;
 	lazyboards) printf '%s\n' "check_legacy_board_config lazyboards_go_install detect_lazyboards external_lazyboards_path lazyboards_latest_version lazyboards_installed_version install_lazyboards_binary managed_lazyboards_result verify_lazyboards_resolution refresh_lazyboards step_lazyboards_setup" ;;
 	uninstall) printf '%s\n' "collect_uninstall_targets sandbox_cleanup_summary_line collect_sandbox_cleanup_targets resolve_uninstall_cenci_binary uninstall_stop_daemon_fallback uninstall_default_socket_dir uninstall_normalize_path uninstall_socket_dir_is_safe uninstall_login_service uninstall_stop_daemon unlink_launcher uninstall_links uninstall_plugin_cmd uninstall_plugins uninstall_fallback_rm uninstall_marketplace uninstall_config uninstall_tmux_defaults uninstall_lazyboards print_manual_path_note uninstall_sandbox_cleanup uninstall_widget_cleanup uninstall_opencode_cleanup run_uninstall" ;;
