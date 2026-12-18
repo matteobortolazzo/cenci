@@ -194,7 +194,9 @@ write_fixture fake-authority <<'FIXTURE'
 # The valid token is always fake-refresh-<seq>. Redeeming it writes the next
 # credential to <out-file> and bumps seq. Presenting any other token is reuse:
 # it is refused and the whole family is revoked. Once revoked, everything
-# fails. Redeem is atomic under a mkdir lock. Prints outcome labels only.
+# fails. Redeem is atomic under a noclobber (exclusive-create) lock file, not
+# mkdir: uutils mkdir can report success to two concurrent callers (#1878).
+# Prints outcome labels only.
 set -u
 here="$(dirname "$0")"
 # shellcheck disable=SC1091
@@ -222,7 +224,8 @@ redeem)
     out="${4:?out-file}"
     lock="${dir}/lock"
     tries=0
-    until mkdir "${lock}" 2>/dev/null; do
+    # The subshell keeps noclobber from leaking into the redirects below.
+    until ( set -o noclobber; : > "${lock}" ) 2>/dev/null; do
         tries=$((tries + 1))
         if [ "${tries}" -ge 200 ]; then
             echo lock-timeout
@@ -230,7 +233,7 @@ redeem)
         fi
         sleep 0.05
     done
-    trap 'rmdir "${lock}"' EXIT
+    trap 'rm -f "${lock}"' EXIT
 
     if ! token="$(parse_token "${cred}")"; then
         echo unreadable
@@ -477,6 +480,12 @@ assert_eq "exit codes are one success and one failure" "0 1" \
     "$(printf '%s\n%s\n' "${RC_A}" "${RC_B}" | sort | tr '\n' ' ' | sed 's/ $//')"
 authority_state "${C1}"
 assert_eq "the loser's reuse revokes the family (modeled)" "seq=2 revoked=yes" "${AUTH_STATE}"
+if [[ -e "${C1}/authority/lock" ]]; then
+    C1_LOCK_STATE="present"
+else
+    C1_LOCK_STATE="absent"
+fi
+assert_eq "no redeem lock remains once both holders have exited" "absent" "${C1_LOCK_STATE}"
 for holder in a b; do
     label="${LABEL_A}"
     [[ "${holder}" == "b" ]] && label="${LABEL_B}"
