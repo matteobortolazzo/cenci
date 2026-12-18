@@ -99,6 +99,15 @@ assert_not_contains "${CASE_OUTPUT}" 'MacOS'
 assert_contains "${CASE_OUTPUT}" 'codex app-server daemon stop'
 assert_not_contains "${CASE_CALLS}" 'plugin add '
 
+echo "case: a malformed ps row after a Codex match still refuses as running, naming the match (#2005)"
+name=codex-refusal-match-then-malformed
+seed_codex_hook "${name}" cenci-watch
+TEST_CODEX_PS=match-then-malformed run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 206 codex)'
+assert_not_contains "${CASE_OUTPUT}" 'cannot verify whether hooks are in use'
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
 echo "case: a cached hook in a custom CODEX_HOME is protected even without the marketplace listing or hook manifest"
 name=codex-hook-orphan
 custom="${WORK}/${name}/Codex Home"
