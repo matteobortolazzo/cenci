@@ -244,7 +244,7 @@ loads the ordered list `INSTALL_LIB_MODULES` in `install.sh` (#1978, #1979), in 
 | Module | Defines |
 |---|---|
 | `output` | the line printers `say`, `ok`, `detail_ok`, `warn` and `fail` |
-| `client-detect` | `detect_clients`, `have_supported_client`, `codex_may_replace_hooks`, `require_idle_codex` and `preflight_codex_hooks` |
+| `client-detect` | `detect_clients`, `have_supported_client`, `codex_may_replace_hooks`, `codex_scan_processes`, `codex_term_listed`, `codex_listed_ancestor`, `require_idle_codex` and `preflight_codex_hooks` |
 | `tmux-defaults` | the managed tmux defaults copy: `tmux_defaults_*`, `check_stale_tmux_vars`, `check_tmux_defaults` and `step_tmux_defaults_setup` |
 | `lazyboards` | the optional lazyboards layer: `detect_lazyboards`, `install_lazyboards_binary`, `refresh_lazyboards`, `step_lazyboards_setup` and their helpers |
 | `uninstall` | the uninstall mode: `collect_uninstall_targets` through `run_uninstall` (24 functions, including the sandbox, widget and OpenCode cleanup) |

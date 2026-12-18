@@ -9,7 +9,8 @@
 # enforces the real command's contract unless a suite deliberately opts out).
 #
 #   link_tools <bin> <tools...>             symlink real tools into <bin> (+ find)
-#   mock_ps_idle <bin>                      idle `ps` (TEST_CODEX_PS scripts it)
+#   mock_ps_idle <bin>                      idle `ps` (TEST_CODEX_PS scripts it; live and
+#                                           live-renamed list real test processes)
 #   mock_docker <bin> [full|no-info|ok]     docker fake
 #   mock_curl <bin> <generic|fail-closed|empty>
 #   mock_cosign <bin> [verify|ok]           cosign fake
@@ -42,6 +43,20 @@ mock_ps_idle() {
     cat >"${bin}/ps" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in *args*|*command*|*env*) exit 2 ;; esac
+case "$*" in
+    *ppid=*)
+        # The installer's parent-chain walk (`ps -o ppid= -p <pid>`). No parent
+        # chain by default (init); TEST_CODEX_ANCESTOR makes that pid the
+        # installer's parent, and TEST_CODEX_PPID_FAIL makes the query fail.
+        [ -z "${TEST_CODEX_PPID_FAIL:-}" ] || exit 1
+        if [ -n "${TEST_CODEX_ANCESTOR:-}" ] && [ "${*: -1}" = "$PPID" ]; then
+            printf '%s\n' "${TEST_CODEX_ANCESTOR}"
+        else
+            printf '1\n'
+        fi
+        exit 0
+        ;;
+esac
 case "${TEST_CODEX_PS:-idle}" in
     failed) exit 1 ;;
     empty) exit 0 ;;
@@ -60,6 +75,21 @@ case "${TEST_CODEX_PS:-idle}" in
     match-then-malformed) printf '206 %s S codex\n207 invalid S bash\n' "$EUID" ;;
     desktop) printf '102 %s R /Applications/Codex App.app/Contents/MacOS/Codex\n' "$EUID" ;;
     truncated) printf '103 %s S codex-x86_64-un\n' "$EUID" ;;
+    live|live-renamed)
+        # Real processes the test started, one "<pid> <name> [<uid>]" per line in
+        # TEST_CODEX_LIVE_FILE. A row shows only while its pid is alive, so a
+        # real SIGTERM empties the listing. live-renamed reports every name as
+        # bash from the second listing on (a pid reused by another program).
+        renamed=0
+        if [ "${TEST_CODEX_PS}" = live-renamed ]; then
+            if [ -e "${TEST_CODEX_PS_STATE}" ]; then renamed=1; else : >"${TEST_CODEX_PS_STATE}"; fi
+        fi
+        while read -r live_pid live_name live_uid; do
+            kill -0 "${live_pid}" 2>/dev/null || continue
+            if [ "${renamed}" -eq 1 ]; then live_name=bash; fi
+            printf '%s %s S %s\n' "${live_pid}" "${live_uid:-$EUID}" "${live_name}"
+        done <"${TEST_CODEX_LIVE_FILE}"
+        ;;
     late) if grep -q '^codex plugin marketplace add ' "$CALLS_FILE"; then printf '104 %s S codex\n' "$EUID"; fi ;;
     later) if grep -q '^codex plugin add cenci@' "$CALLS_FILE"; then printf '105 %s S codex\n' "$EUID"; fi ;;
     idle)

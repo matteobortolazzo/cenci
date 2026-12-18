@@ -76,14 +76,16 @@ assert_contains "${CASE_OUTPUT}" 'Codex is running'
 assert_not_contains "${CASE_CALLS}" 'plugin marketplace add'
 assert_not_contains "${CASE_CALLS}" 'plugin add '
 
-echo "case: the Codex refusal names each blocking process and the daemon stop hint (#2005)"
+echo "case: the Codex refusal names each blocking process and the exact kill command (#2005, #2007)"
 name=codex-refusal-names-one
 seed_codex_hook "${name}" cenci-watch
 TEST_CODEX_PS=running run_case "${name}" codex --no-build update
 [[ "${CASE_EXIT}" -eq 1 ]]
 assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 101 codex)'
-assert_contains "${CASE_OUTPUT}" 'codex app-server daemon stop'
-assert_contains "${CASE_OUTPUT}" 'codex app-server daemon start'
+# shellcheck disable=SC2016  # literal backticks in the expected message
+assert_contains "${CASE_OUTPUT}" 'run `kill 101`'
+assert_not_contains "${CASE_OUTPUT}" 'app-server daemon stop'
+assert_not_contains "${CASE_OUTPUT}" 'app-server daemon start'
 assert_contains "${CASE_OUTPUT}" 'Close Codex and any shared app-server, then rerun cenci update from a separate terminal'
 
 echo "case: the Codex refusal lists every matching process by name only, skipping zombies and non-Codex names (#2005)"
@@ -96,7 +98,9 @@ assert_not_contains "${CASE_OUTPUT}" 'PID 204'
 assert_not_contains "${CASE_OUTPUT}" 'PID 205'
 assert_not_contains "${CASE_OUTPUT}" '/opt/'
 assert_not_contains "${CASE_OUTPUT}" 'MacOS'
-assert_contains "${CASE_OUTPUT}" 'codex app-server daemon stop'
+# shellcheck disable=SC2016  # literal backticks in the expected message
+assert_contains "${CASE_OUTPUT}" 'run `kill 201 202 203`'
+assert_not_contains "${CASE_OUTPUT}" 'app-server daemon stop'
 assert_not_contains "${CASE_CALLS}" 'plugin add '
 
 echo "case: a malformed ps row after a Codex match still refuses as running, naming the match (#2005)"
@@ -107,6 +111,149 @@ TEST_CODEX_PS=match-then-malformed run_case "${name}" codex --no-build update
 assert_contains "${CASE_OUTPUT}" 'Codex is running (PID 206 codex)'
 assert_not_contains "${CASE_OUTPUT}" 'cannot verify whether hooks are in use'
 assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+# Offer to stop the blocking Codex processes (#2007). The ps fake lists real
+# sleep processes the test started, so the installer's real SIGTERM is what
+# empties the listing. Each is double-forked so it is reparented and reaped when
+# it dies, and a pid the fake lists can never be one this suite did not start.
+LIVE_PIDS=""
+trap 'kill -KILL ${LIVE_PIDS} 2>/dev/null || true; rm -rf "${WORK}"' EXIT
+
+# start_live <file> <name> [<uid>] [ignore-term] appends a live row and sets STARTED_PID.
+start_live() {
+    local file="$1" label="$2" uid="${3:-${EUID}}" ignore_term="${4:-}" pidfile="${WORK}/live-pid"
+    if [[ -n "${ignore_term}" ]]; then
+        # shellcheck disable=SC2217  # stdin from /dev/null keeps the sleep off the test pty
+        (trap '' TERM; sleep 120 </dev/null >/dev/null 2>&1 & echo $! >"${pidfile}")
+    else
+        # shellcheck disable=SC2217  # stdin from /dev/null keeps the sleep off the test pty
+        (sleep 120 </dev/null >/dev/null 2>&1 & echo $! >"${pidfile}")
+    fi
+    STARTED_PID="$(<"${pidfile}")"
+    LIVE_PIDS+=" ${STARTED_PID}"
+    printf '%s %s %s\n' "${STARTED_PID}" "${label}" "${uid}" >>"${file}"
+}
+
+assert_alive() { kill -0 "$1" 2>/dev/null || { echo "FAIL: pid $1 should still be running" >&2; exit 1; }; }
+assert_gone() { if kill -0 "$1" 2>/dev/null; then echo "FAIL: pid $1 should have stopped" >&2; exit 1; fi; }
+
+echo "case: answering y stops exactly the listed same-user Codex processes with SIGTERM, then the update continues (#2007)"
+name=codex-stop-yes
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; first="${STARTED_PID}"
+start_live "${live}" Codex; second="${STARTED_PID}"
+start_live "${live}" codex-helper; helper="${STARTED_PID}"
+start_live "${live}" codex "$((EUID + 1))"; other_user="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 0 ]]
+assert_contains "${CASE_TTY}" "Codex is running (PID ${first} codex, PID ${second} Codex)."
+assert_contains "${CASE_TTY}" 'Stop these Codex processes now? [y/N]'
+assert_gone "${first}"
+assert_gone "${second}"
+assert_alive "${helper}"
+assert_alive "${other_user}"
+assert_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
+
+for answer in 'n\n' '\n'; do
+    echo "case: answering '${answer}' kills nothing and refuses with the kill command (#2007)"
+    name="codex-stop-decline-${#answer}"
+    seed_codex_hook "${name}" cenci-watch
+    live="${WORK}/${name}/live"
+    start_live "${live}" codex; first="${STARTED_PID}"
+    start_live "${live}" codex; second="${STARTED_PID}"
+    TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_TTY_KEYS="${answer}" run_case "${name}" codex --no-build update
+    [[ "${CASE_EXIT}" -eq 1 ]]
+    assert_contains "${CASE_TTY}" 'Stop these Codex processes now? [y/N]'
+    assert_contains "${CASE_OUTPUT}" "Codex is running (PID ${first} codex, PID ${second} codex)"
+    assert_contains "${CASE_OUTPUT}" "run \`kill ${first} ${second}\`"
+    assert_contains "${CASE_OUTPUT}" 'Close Codex and any shared app-server, then rerun cenci update from a separate terminal'
+    assert_not_contains "${CASE_OUTPUT}" 'app-server daemon stop'
+    assert_alive "${first}"
+    assert_alive "${second}"
+    assert_not_contains "${CASE_CALLS}" 'plugin add '
+done
+
+echo "case: --yes never kills and never prompts, even though the default answer is a refusal (#2007)"
+name=codex-stop-assume-yes
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; first="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" "run \`kill ${first}\`"
+assert_not_contains "${CASE_OUTPUT}" 'Stop these Codex processes'
+assert_alive "${first}"
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: a run with no terminal and no --yes never kills and refuses (#2007)"
+if command -v setsid >/dev/null 2>&1; then
+    name=codex-stop-no-tty
+    seed_codex_hook "${name}" cenci-watch
+    live="${WORK}/${name}/live"
+    start_live "${live}" codex; first="${STARTED_PID}"
+    TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_NO_TTY=1 run_case "${name}" codex --no-build update
+    [[ "${CASE_EXIT}" -eq 1 ]]
+    assert_contains "${CASE_OUTPUT}" "run \`kill ${first}\`"
+    assert_alive "${first}"
+    assert_not_contains "${CASE_CALLS}" 'plugin add '
+else
+    echo "skipped: setsid is not installed"
+fi
+
+echo "case: a process that survives SIGTERM leads to the refusal and is never sent SIGKILL (#2007)"
+name=codex-stop-survivor
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; obedient="${STARTED_PID}"
+start_live "${live}" codex "${EUID}" ignore-term; stubborn="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_CODEX_STOP_POLLS=3 TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_contains "${CASE_OUTPUT}" "Codex is running (PID ${stubborn} codex)"
+assert_contains "${CASE_OUTPUT}" "run \`kill ${stubborn}\`"
+assert_not_contains "${CASE_OUTPUT}" "PID ${obedient}"
+assert_gone "${obedient}"
+assert_alive "${stubborn}"
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: an update running inside a listed Codex process is never offered a stop, even with y typed (#2007)"
+name=codex-stop-ancestor
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; parent="${STARTED_PID}"
+start_live "${live}" codex; sibling="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_CODEX_ANCESTOR="${parent}" TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_not_contains "${CASE_TTY}" 'Stop these Codex processes'
+assert_contains "${CASE_OUTPUT}" "Codex is running (PID ${parent} codex, PID ${sibling} codex)"
+assert_contains "${CASE_OUTPUT}" 'running inside Codex'
+assert_contains "${CASE_OUTPUT}" 'rerun cenci update from a separate terminal'
+assert_alive "${parent}"
+assert_alive "${sibling}"
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: an unreadable parent chain fails safe: no prompt, nothing killed, refusal (#2007)"
+name=codex-stop-ppid-unknown
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; first="${STARTED_PID}"
+TEST_CODEX_PS=live TEST_CODEX_LIVE_FILE="${live}" TEST_CODEX_PPID_FAIL=1 TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+[[ "${CASE_EXIT}" -eq 1 ]]
+assert_not_contains "${CASE_TTY}" 'Stop these Codex processes'
+assert_contains "${CASE_OUTPUT}" "Codex is running (PID ${first} codex)"
+assert_contains "${CASE_OUTPUT}" 'could not check whether it is running inside Codex'
+assert_alive "${first}"
+assert_not_contains "${CASE_CALLS}" 'plugin add '
+
+echo "case: a pid whose name changed before the kill is not signalled (#2007)"
+name=codex-stop-renamed
+seed_codex_hook "${name}" cenci-watch
+live="${WORK}/${name}/live"
+start_live "${live}" codex; reused="${STARTED_PID}"
+TEST_CODEX_PS=live-renamed TEST_CODEX_LIVE_FILE="${live}" TEST_CODEX_PS_STATE="${WORK}/${name}/ps-state" TEST_TTY_KEYS='y\n' run_case "${name}" codex --no-build update
+assert_alive "${reused}"
+[[ "${CASE_EXIT}" -eq 0 ]]
+assert_contains "${CASE_CALLS}" 'codex plugin add cenci-watch@cenci'
 
 echo "case: a cached hook in a custom CODEX_HOME is protected even without the marketplace listing or hook manifest"
 name=codex-hook-orphan
