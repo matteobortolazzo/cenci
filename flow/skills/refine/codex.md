@@ -2,6 +2,19 @@
 
 Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`).
 
+**Worker boundary.** After the shared entry checks for planning, persist or
+apply, and again before each write batch, run
+`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> refine codex`.
+Require exit 0. For coordinated work reject `standalone` and require this
+repo, issue, run and assigned refiner. Follow **Context budgets** in
+`orchestrate/references/coordinate.md` and run
+`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window>`
+before each coordinated batch. On uncertainty, mismatch or `handoff`, stop
+before further work and give the coordinator the scoped handoff.
+Never start source implementation, create a worktree or run a baseline
+from refinement. After verified refinement apply, report the saved issue
+and return control to the coordinator for the assigned next stage.
+
 **Sizing recovery entry.** Apply `docs/ticket-sizing.md`'s **Delegated sizing choices**
 before issuing pre-flight or oversize child questions. Only a bound coordinator
 may answer those sizing choices for the user during preparation. On a fresh parent
@@ -57,7 +70,7 @@ Remove this policy scratch file on both helper success and failure before contin
 ```bash
 rm -f ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-policy-config.json
 ```
-If scratch cleanup fails, report it and STOP before any GitHub writes. A helper failure STOPs before writes; show every stderr notice to the user. Consume its JSON fields as `refinementConfirmBeforeApply` and `refinementAutomerge` throughout this run; never re-read config mid-run. `refinement.confirmBeforeApply` defaults to false; only a JSON boolean is valid, and a malformed present value means true with `refinement.confirmBeforeApply invalid; using true`. `refinement.automerge` accepts exactly `off` or `eligible`, defaults to off, and a malformed present value means off with `refinement.automerge invalid; using off`. A missing refinement block uses both defaults. A present non-object block resolves to confirmation true and automerge off, with `refinement invalid; using confirmBeforeApply=true, automerge=off`. Also consume `automergeMaxSize` (`S` or `M`), the largest ticket size refinement may grant `automerge:ok` to: `automergeMaxSize` is the most restrictive valid `automerge.maxSize` across the top-level block and every `projects[].automerge` block and defaults to `S` (no block, a non-object block or a block without `maxSize` means `S`; it is `M` only when at least one block exists and every block's `maxSize` is `M`). A present `maxSize` that is not exactly `S` or `M` (`null` included) means `S` with the stderr notice `automerge.maxSize invalid; using S`, shown once. Refinement checks every block because no diff exists yet; babysit still checks only the blocks for the files a PR touches. These controls are independent of question autonomy, `planning.autonomy`, `planning.attended`, `dispatch.planRefined`, and `automerge.enabled`: none grants refinement automerge eligibility. The approved plan authorizes `apply` to write its settled proposal; the optional final gate, asked in `apply`, is controlled solely by `refinementConfirmBeforeApply`.
+If scratch cleanup fails, report it and STOP before any GitHub writes. A helper failure STOPs before writes; show every stderr notice to the user. Consume its JSON fields as `refinementConfirmBeforeApply` and `refinementAutomerge` throughout this run; never re-read config mid-run. `refinement.confirmBeforeApply` defaults to false; only a JSON boolean is valid, and a malformed present value means true with `refinement.confirmBeforeApply invalid; using true`. `refinement.automerge` accepts exactly `off` or `eligible`, defaults to off, and a malformed present value means off with `refinement.automerge invalid; using off`. A missing refinement block uses both defaults. A present non-object block resolves to confirmation true and automerge off, with `refinement invalid; using confirmBeforeApply=true, automerge=off`. Also consume `automergeMaxSize` (`S` or `M`), the largest ticket size refinement may grant `automerge:ok` to: `automergeMaxSize` is the most restrictive valid `automerge.maxSize` across the top-level block and every `projects[].automerge` block and defaults to `S` (no block, a non-object block or a block without `maxSize` means `S`; it is `M` only when at least one block exists and every block's `maxSize` is `M`). A present `maxSize` that is not exactly `S` or `M` (`null` included) means `S` with the stderr notice `automerge.maxSize invalid; using S`, shown once. Refinement checks every block because no diff exists yet; babysit still checks only the blocks for the files a PR touches. These controls are independent of question autonomy, `planning.autonomy`, `planning.attended`, `dispatch.planRefined`, and `automerge.enabled`: none grants refinement automerge eligibility. A separate human-issued `apply` authorizes writing the verified settled proposal. The optional final gate, asked in `apply`, is controlled solely by `refinementConfirmBeforeApply`.
 
 every question with options marks one recommended option first with a one-line rationale, and every open-ended question leads with the refiner's proposed answer.
 

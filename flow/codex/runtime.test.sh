@@ -738,7 +738,9 @@ PLAN_BODY=$'# Plan\n\n## Target\nimplement 42\n\n## Approved Plan\n1. do the thi
 persist() {
   local wf="$1" target="$2" rel="$3" body="${4:-$PLAN_BODY}" digest
   mkdir -p "$REPO/$(dirname "$rel")" || { fail "persist: mkdir failed"; return 1; }
-  printf '%s' "$body" > "$REPO/$rel" || { fail "persist: artifact write failed"; return 1; }
+  (cd "$REPO" && node "$FLOW/skills/orchestrate/scripts/route.mjs" header "$wf" "$target") > "$REPO/$rel" ||
+    { fail "persist: header failed"; return 1; }
+  printf '%s' "$body" >> "$REPO/$rel" || { fail "persist: artifact write failed"; return 1; }
   run_shim "$REPO" digest "$rel"; expect_rc "persist digest ($wf $target)" 0
   digest="$(tr -d '\n' < "$T/stdout")"
   run_shim "$REPO" init ".cenci/checkpoints/$wf-$target.json" "$wf" "$target" planned --plan-path "$rel" --plan-digest "$digest"
@@ -819,7 +821,7 @@ expect_jq "C3: checkpoint records the plan path and digest at phase planned" '.p
 # --- C4: a fresh process sees the exact approved plan and choices -----------
 new_repo
 persist implement 42 "$PLAN_REL"
-printf '%s' "$PLAN_BODY" > "$T/c4.expected" || fail "C4: fixture write failed"
+printf '%s\n%s' 'CENCI-HANDOFF workflow=implement target=42 phase=persist agent=codex writes=artifact,checkpoint apply=human-only refiner=none implementer=codex nextAgent=none run=standalone Persist only. Never implement from this attachment. Follow codex-runtime or stop.' "$PLAN_BODY" > "$T/c4.expected" || fail "C4: fixture write failed"
 run_shim "$REPO" digest "$PLAN_REL"; expect_rc "C4 digest in a later process" 0
 C4_DIGEST="$(tr -d '\n' < "$T/stdout")"
 zero_write_ok "C4 verify in a fresh process" "$REPO" verify "$REL" implement 42

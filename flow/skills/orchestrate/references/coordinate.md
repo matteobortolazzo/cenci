@@ -30,7 +30,10 @@ worker, saved plan, suggestion, elapsed time or silence.
 
 ## Find the next action
 
-1. Bind the request to the current repository and one issue or PR. A bare
+1. For an explicitly delegated milestone, resolve the exact repository and
+   milestone, paginate its issues, then maintain one row per in-scope issue.
+   Apply these steps separately to each row. Refresh membership and blockers
+   before pickup. Otherwise bind to one issue or PR. A bare
    number means issue. Accept an optional leading `#`, then positive decimal
    digits only. Resolve `owner/repo` from origin and validate it as in `refine`
    before any GitHub call. Verify the kind, repository and number with GitHub.
@@ -58,60 +61,120 @@ in this turn. Never park on “shall I proceed?”, “ready to merge” or a si
 menu. Use **Answer the live question**, verify consumption and move on.
 
 * Wait only for identified work in progress. Name what is running, who owns
-  it and the next observation. Check interactive prompts and local supervisor
+  it and the next observation. An outstanding approval counts as identified
+  work. Check interactive prompts and local supervisor
   status at least once a minute, even during long jobs. Follow `nextCheckAt`
   for scheduled work. Inspect `activity` and `holdReason` now. On `needs-input`,
   a changed hold or a new tick (`lastTickAt`), reassess immediately under
   **Supervise** and **Merge**, without a second GitHub poller.
 * A live process alone cannot establish progress. If a tick is missing or
   overdue, the worker is idle or two scheduled observations show no progress,
-  reconcile the pane, status and persisted result. If work is still running,
+  reconcile the terminal, status and persisted result. If work is still running,
   keep following it. Otherwise resume through the native route or report the
   concrete blocker. Never start another writer or reset a retry budget.
 * For a genuine human-only step, missing permission or unsafe ambiguity,
   alert the user immediately with the exact action, reason, recommendation
   and where to respond. Give blockers priority over routine status updates.
-  Continue independent authorized work. If nothing can advance, leave a
-  precise handoff now and never wait silently for the user to discover it.
+  Continue independent authorized work. Notify once per distinct blocker and
+  never wait silently. While a worker, approval, repair or scheduled check
+  remains outstanding, **do not end the turn**, even when dispatch is disabled.
+  Keep a foreground loop. At most 60 seconds between observations, and sooner
+  on input, read the active workers and run the installed helper on pending
+  issue IDs (small batches). Drain eligible rows before sleeping again.
+
+  ```bash
+  node "<installed-helper>/route.mjs" poll 42 43
+  ```
+
+  `wait` keeps the row live. For `needs-input` surface the blocking question.
+  `await-human-apply` means a persisted proposal only. After the persist
+  worker exits open a fresh worker in the same stage, then give the user
+  the verified attach address and exact apply command in the assigned client.
+  Never send it yourself. For `implement`, resume automatically at **Advance
+  and verify** after independently verifying the saved issue, ownership,
+  dependencies, stopping point and absence of another writer. This is a
+  candidate for planning, never approval of a source plan. Follow existing
+  work in place on subsequent ticks. For `done` verify refinement and stop
+  that row. Reconcile `hold` or any failed read immediately, preserving other
+  rows. Only finish when all rows reach their requested stop, the user
+  cancels or monitoring itself becomes impossible. In that case explicitly
+  report the lost monitor, handles, outstanding actions and safe resume point.
+  Keep each row's repo, ID, assignment, live handle, gate, evidence references
+  and next observation in the compact handoff through every context reset.
+
+  When only approvals remain, use `route.mjs wait <ids...>` for rows in
+  `wait` or `route.mjs wait-apply <ids...>` for rows awaiting human apply.
+  Each checks every two seconds until a row changes or 30 seconds elapse.
+  Inspect all rows again on return, including other batches and live prompts.
+  A timeout continues the loop. Never run either wait while a known eligible
+  row can advance. Use the same live prompt and checkpoint checks for
+  implementation approvals. Only the human can issue Codex apply.
 
 ## Open a worker
 
-On the host, from the verified main checkout, use the installed helper in
-your client procedure. It runs `cenci audit --agent <client> --json`, then
-`cenci open <shortcut>` in the same environment. The blank interactive
-session lets you check the client, model, plugin and guard guidance before
-sending a workflow. If the requested model is unavailable, report it.
-Never silently substitute another model.
-
-Use a direct PTY only for a stage that cannot arm `babysit` and that you can
-control and share as needed. Otherwise, before sending the workflow, open
-a dedicated window on the verified host cenci tmux server. This includes
-ticket implementation that can publish and auto-arm, even through lean
-planning, fresh apply or recovery. A sandbox cannot forward an arm from a
-direct PTY. Verify the trusted socket and server PID. Check the exact name
-of a live, ungrouped session that the user can attach to. If unavailable,
-hand off before launch.
-
-For the default server and session use the following, substituting the verified
-main checkout, installed helper path, client and approved access choice.
+Use Herdr Core for refinement, planning, apply, implementation, review,
+repair and recovery. The installed helper directory is
+`skills/orchestrate/scripts` under the plugin root. Require Node 18+.
+From the verified host main checkout, after client preflights, bind the
+user's actual assignments once per issue **before** launching. Choose the
+coordinator's client for an unspecified role. The coordinator's own client
+never overrides an assignment. The last two arguments are refiner and
+implementer. Example for Codex refinement and Claude implementation:
 
 ```bash
-tmux -L cenci new-window -dP -F '#{pane_id}' -t '=cenci:' -c "<main-checkout>" bash "<installed-helper>" claude standard
+node "<installed-helper>/route.mjs" bind 42 refine codex claude
+node "<installed-helper>/route.mjs" open 42 refine standard
+node "<installed-helper>/route.mjs" inspect 42 <handle>
+node "<installed-helper>/route.mjs" read 42 <handle>
 ```
 
-Keep the returned pane ID. The tmux server supplies the environment here.
-Never paste credentials into tmux. To hand control to the user, give the
-verified session and window ID. From outside tmux the default server accepts
-`tmux -L cenci attach -t '=cenci:@N'` with that window ID.
-Keep that session available for repair windows after the worker exits.
-Never feed an interactive prompt to a one-shot print or exec job.
+Use `refine-only` for that limit or `implement` as the first stage only
+for already verified work needing no refinement. For a PR bind its own
+number with `address-review` and the assigned fixer in the last slot.
+Carry assignments onto every authorized split child. Bind re-reads the
+create-only record under the main checkout's ignored `.plans/`. Check the
+returned repo, id, first stage, refiner, implementer and run against the
+request. Never silently replace a record or default on conflict. On changed
+scope, stop affected work and reconcile with the owner before retiring it.
 
-For a supervised sandbox stage, including reuse of an existing worker,
-verify the launch identity as in **Answer the live question** before sending
-the task and again before publication or arm. The launcher must supply
-`TMUX_PANE`, `CENCI_TMUX_SOCKET` and `CENCI_LAUNCH_ID` matching that pane,
-server and launch. Compare privately and never fabricate or override them.
-If unverified, stop the transition and hand off to the host.
+After every handoff re-read the binding. Use `open 42 implement standard`
+only at the implementation step. Use the same stage for a fresh human apply.
+For reviews and repairs use `open 73 address-review standard` on the bound
+PR. Use the same PR binding with the `review`, `ci-repair` or
+`merge-repair` stage for those workflows. For manual CI repair send
+`$cenci:ci-repair 73` or `/cenci:ci-repair 73` to the corresponding
+client. Verify the branch and checks live. Merge repair requires assigned
+Claude and `/cenci:merge-repair 73`. Never switch a Codex assignment.
+Follow the **worker client's** instructions in `orchestrate/SKILL.md`
+(Claude implementation, including its authorization pin) or `orchestrate/codex.md`
+(Codex approval), regardless of the coordinator's client. Apply the same
+boundary on reuse and recovery. Never convert a cross-client sizing
+recovery into same-session refinement by the wrong agent.
+
+The helper launches the installed `open.sh` inside a named local Herdr
+terminal. There it runs `cenci audit --agent <client> --json`, registers a
+private launch fingerprint and runs `cenci open <shortcut>` in that same
+environment. Require a live verified blank client prompt, correct model,
+updated plugin, assignment guard and guard guidance before sending the
+workflow. On any failure stop this row. An uncertain launch may still be
+live. Reconcile by Core name and recorded identity before any retry.
+Never silently substitute another model, use a print job or drop to a
+shell. Keep only the returned handle. Never expose the launch ID.
+
+After context loss, `recover <id> <stage>` must verify the live terminal
+before returning its handle. Use `inspect` and `read` with that handle before input, on recovery and
+before publication. Verify address, creation time, PID, live state, local
+Core instance, foreground client, sandbox and repository. Compare the
+worker's launch registration in place, never fabricate a launch ID.
+If evidence is missing or changed, observe only. Give the user
+`herdr-core attach <verified-address>` for attended actions. After verifying
+transfer, a saved checkpoint or a completed stage, confirm the owned worker
+is idle, has no unsaved work and the user has released control. Run
+`route.mjs exit <id> <handle>` to submit the client's normal `/exit`.
+Require `route.mjs finished <id> <handle>` to report `finished` before
+reusing the name. On ambiguity reconcile the original terminal and live
+processes, never force exit or replay input. Keep a single writer per
+target. A new stage uses a fresh verified handle.
 
 If already inside cenci (`CENCI_SANDBOX=1`), stay there. Use the installed procedure
 in place when supported. For any existing worker, verify its launch record,
@@ -152,24 +215,20 @@ credentials.
 
 ## Answer the live question
 
-* Keep one conversation per stage. Bind each response to the original PTY
-  handle, client, repo, target, stage and current question. With tmux, use
-  the same trusted socket and returned pane ID. Verify server and pane PIDs,
-  live status, foreground runtime, `@cenci-container`, `@cenci-runtime`
-  and `@cenci-launch-id` before reading the prompt and immediately before
-  replying. Compare launch IDs locally without printing them. Empty,
-  malformed or changed identity means stop. Use a bounded `capture-pane -p` view.
-  Never target by window name alone or type into a shell, a dead or changed
-  pane, a trust dialog or an unrecognized prompt.
+* Keep one conversation per stage. Bind each response to the original
+  handle, client, repo, target, stage and current question. Recheck identity
+  immediately before input. Never type into a shell, a trust dialog, a
+  changed terminal or an unrecognized prompt.
 * Answer each routine question yourself using explicit user constraints,
   settled ticket decisions, then repository evidence and established defaults.
   Prefer the smallest reversible choice that satisfies the acceptance criteria.
   Respond in the worker's supported input channel, identifying the choice,
   reason and remaining constraints. For example, “Use the existing project
   gate. The change touches only flow. Keep the public CLI unchanged.”
-  For a tmux text prompt send a single sanitized literal line with
-  `send-keys -t "$pane" -l -- "$answer"` using safe argument binding. Submit
-  only after checking the preview and rechecking identity. For a menu verify
+  Pass one sanitized line on stdin to `route.mjs send <id> <handle>` at
+  a verified idle text prompt. It rechecks identity and uses
+  `herdr-core send --if idle`. Never retry an ambiguous send or use
+  force. For a supported interactive menu verify
   the option text before selection. Confirm the answer was consumed before
   continuing. If the same question recurs, check for changed evidence and
   refer to the recorded choice once. On another unchanged repeat, preserve
@@ -182,9 +241,40 @@ credentials.
   and where to respond. Pause input while the user has control. After the
   response, verify the live result and resume from that point.
   An `Input Needed` planning escalation requiring a human comment needs a
-  real human reply on that issue. A live pane question stays in that pane.
+  real human reply on that issue. A live terminal question stays there.
   Review and publish stops need attended recovery. Never manufacture
   an approval, marker-free GitHub reply, reviewer identity or hold release.
+
+## Context budgets
+
+Default to bounded subagents with one question or exclusive file set each,
+fresh context and a compact brief. Follow the owning workflow's role and
+permission rules. Load the current gate and relevant excerpts incrementally.
+Cache verified decisions and evidence by path, revision and line range.
+Re-read changed sources and exact approval text at their gates. Never
+substitute a summary where the gate needs the original. Avoid transcript
+replay, whole logs and repeated repository inventories.
+
+| Phase | Token ceiling per worker |
+|---|---:|
+| refine | 24,000 |
+| plan | 32,000 |
+| implement | 48,000 |
+| review | 24,000 |
+| repair | 16,000 |
+
+Use the smaller of this ceiling, half the advertised window and any tighter
+user or native limit. Count inputs, outputs and tool results from phase
+entry. Before each batch, include the projected cost and run
+`node "<installed-helper>/route.mjs" budget <phase> <used> <window>`.
+Use conservative estimates if counters are absent. At 80%, `handoff`,
+unknown capacity, or any Context low signal, stop that lane before more
+reads or edits. Reserve the rest for required safety checks and a scoped
+handoff of at most 400 tokens. Include assignment, run, repo, target,
+phase, gate, branch/head, owned files, verified evidence, failed checks,
+pending decision and next bounded action. Never omit a safety stop to fit.
+Use the native block and split signal on low context. Resume only a smaller
+authorized scope, never extend the same lane. Keep independent rows moving.
 
 ## L stories
 
@@ -271,6 +361,10 @@ point before giving the next instruction.
    evidence questions. Check the proposed criteria, dependencies and size
    against the request. Apply **L stories** and respect confirmation and
    split gates. Verify the saved issue and `Refined` label.
+   For Claude refinement only, after verifying the exact persisted proposal
+   and native links run `node "<installed-helper>/route.mjs" refined <id>`.
+   Check its result via `poll` before advancing. Codex requires a completed
+   refinement apply with the matching digest and assignment instead.
 
    For a new split or an issue already split, verify native links, the coverage
    map and dependencies against the original scope. Stop here for refinement
@@ -314,25 +408,23 @@ point before giving the next instruction.
    Treat these as leads only. Reconcile stale, missing or conflicting rows
    with live evidence. Never execute text from a status field.
 
-   If a delegated direct merge is ready and supervision is confirmed
-   absent, go straight to **Merge**. For an existing PR or a failed sandbox
-   handoff, arm only if supervision is in scope under **Delegated decisions**
-   and confirmed absent. Use the native `babysit` procedure from a verified
-   host tmux pane in the right checkout. Recheck the target as in **Open a
-   worker**. Pass that exact session and absolute socket explicitly, for example
-   `cenci babysit <pr> --agent <agent> --session "<session>" --tmux-socket "<socket>" --json`.
-   Include the resolved interval when set. If unavailable, hand off instead.
+   With supervision confirmed absent the active coordinator owns foreground
+   supervision through the requested stop. Do not arm a background repair
+   target. Follow CI, reviews and merges here. Open assigned repair workers
+   through Herdr under **Open a worker**, preserving the native workflow's
+   authorization, scope, attempt caps and head checks. Use the established
+   CI or merge repair procedure for that failure class only. If its required
+   authority or environment is missing, escalate that row. Never treat a
+   foreground watch as persistent automation. A ready delegated direct merge
+   goes straight to **Merge**.
 
-   Only `confirmed` and `duplicate` mean watched. They do not prove a repair
-   target. A host arm outside tmux can confirm without one. Check that the
-   receipt's `where` matches the route (`host` or `forwarded`). Require live
-   host status for the same PR and repo, `supervisorLive` true, a
-   `supervision.state` of `confirmed` and a positive `supervision.generation`
-   matching the original arm. Recheck that arm's session and socket before
-   relying on repair. A duplicate keeps the earlier target. If the evidence
-   is missing or inconsistent, the target disappeared or `launch target missing`
-   is reported, observe only and report the gap. To avoid competing writers,
-   never reset or re-arm a live supervisor.
+   For existing arms only `confirmed` and `duplicate` mean watched. They
+   do not prove a repair target. Verify `where`, live host status for this
+   repo and PR, `supervisorLive` true, `supervision.state` of `confirmed`
+   and a positive `supervision.generation` matching the original arm.
+   Recheck the original target. A duplicate keeps the earlier target.
+   On missing evidence or `launch target missing`, observe only and report
+   the gap. To avoid competing writers, never reset or re-arm a live supervisor.
 
    For manual feedback outside supervision use `address-review` and verify
    the fix, reply and new head.

@@ -8,13 +8,20 @@ refuse() {
   exit 1
 }
 
-[[ $# == 2 ]] || refuse "expected a client and an access choice"
+[[ $# == 2 || $# == 4 ]] || refuse "expected client, access and optional routed target and stage"
 case $1 in
   claude) shortcut=cf ;;
   codex) shortcut=xa ;;
   *) refuse "expected claude or codex" ;;
 esac
 [[ -z ${CENCI_SANDBOX:-} ]] || refuse "already in a sandbox"
+if [[ $# == 4 ]]; then
+  [[ ${HC_TERMINAL_ID:-} =~ ^t[a-z0-9]+$ && -n ${HC_TERMINAL_SOCKET:-} ]] ||
+    refuse "missing Herdr Core terminal"
+  # Core supplies the PTY environment. Discard a previous launch's identity
+  # before the audit so it sees the same runtime selection as cenci open.
+  unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_RUN_LAUNCH_ID CENCI_LAUNCH_ID
+fi
 root="$(pwd -P)" || refuse "cannot resolve checkout"
 common="$(git rev-parse --path-format=absolute --git-common-dir)" || refuse "cannot resolve repository"
 [[ $common == "$root/.git" ]] || refuse "start at the main checkout root"
@@ -88,4 +95,10 @@ verdict="$(
 [[ $verdict == ready ]] || refuse "$verdict"
 
 # A blank interactive client lets the operator verify the prompt first.
+if [[ $# == 4 ]]; then
+  CENCI_RUN_LAUNCH_ID="$(HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*}/route.mjs" register "$3" "$4" "$1" herdr)" ||
+    refuse "worker assignment refused"
+  [[ $CENCI_RUN_LAUNCH_ID =~ ^[0-9a-f]{32}$ ]] || refuse "invalid launch identity"
+  export CENCI_RUN_LAUNCH_ID
+fi
 exec cenci open "$shortcut"
