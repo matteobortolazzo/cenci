@@ -3204,6 +3204,70 @@ func TestTickAutomergeMergeNonzeroExitThenRefetchUnreadableNeverSucceeds(t *test
 	}
 }
 
+// logGatedContext is a parent context whose deadline fires only once the gh
+// shim has logged its `pr merge` invocation: Done closes, and Err reports
+// context.DeadlineExceeded (never Canceled, which would classify as
+// failureClassCancelled), after that. Only Done and Err are overridden, so
+// Deadline reports none and Value returns nil.
+type logGatedContext struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *logGatedContext) Done() <-chan struct{} { return c.done }
+
+func (c *logGatedContext) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// logHoldsMergeLine reports whether data holds a newline-terminated line that
+// starts with "pr merge ". A partial last line never matches.
+func logHoldsMergeLine(data string) bool {
+	for _, segment := range strings.SplitAfter(data, "\n") {
+		if strings.HasSuffix(segment, "\n") && strings.HasPrefix(segment, "pr merge ") {
+			return true
+		}
+	}
+	return false
+}
+
+// newLogGatedContext starts a poller that closes the returned context's Done
+// channel once logPath holds a `pr merge ` line (a read error means "not
+// yet"). The poller exits after closing Done or when t's cleanup stops it, and
+// the cleanup waits for it, so no goroutine outlives the test.
+func newLogGatedContext(t *testing.T, logPath string) *logGatedContext {
+	t.Helper()
+	c := &logGatedContext{Context: context.Background(), done: make(chan struct{})}
+	stop := make(chan struct{})
+	exited := make(chan struct{})
+	t.Cleanup(func() {
+		close(stop)
+		<-exited
+	})
+	go func() {
+		defer close(exited)
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if data, err := os.ReadFile(logPath); err == nil && logHoldsMergeLine(string(data)) {
+					close(c.done)
+					return
+				}
+			}
+		}
+	}()
+	return c
+}
+
 // TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout is the
 // package-babysit half of #915's variant (4) split (parent #915's Decisions,
 // AC2; the other half is
@@ -3222,15 +3286,41 @@ func TestTickAutomergeMergeNonzeroExitThenRefetchUnreadableNeverSucceeds(t *test
 // A single shared expired context here would make the refetch fail too,
 // misattributing failureClassTimeout to reasonMergeVerifyUnreadable (the
 // refetch's own failure reason) instead of reasonMergeFailed (the merge
-// call's), contradicting #915's "on the merge call" wording. The fake `gh`
-// shim uses "exec sleep 5" (never a bare "sleep 5" followed by another line)
-// for the merge call only -- TestExecGh_ParentContextDeadlineClassifiesAsTimeout's
-// own comment explains why: a bare "sleep 5\nexit 0\n" forks sleep as a
-// child the shell's own SIGKILL never reaches, leaving an orphan holding the
-// output pipe open for the full 5s regardless of ghParentContext's short
-// deadline. Detail is deliberately never asserted non-empty here (plan Step
-// 8): the killed shim writes nothing to either stream before it dies.
+// call's), contradicting #915's "on the merge call" wording.
+//
+// The merge call's deadline is log-gated, not a timer (#1989): the first
+// ghParentContext call returns a logGatedContext that reports
+// context.DeadlineExceeded only once the shim's invocation log holds a
+// newline-terminated "pr merge " line. The shim writes that line before its
+// "exec sleep 5", so the kill always comes after the write, however slow the
+// runner is. A fixed short timer instead started before executeMerge ran and
+// could expire before a stalled shim logged anything. The "delayed shim"
+// subtest puts "sleep 0.2" before the shim's log write to pin that case. If
+// the line never reaches the log the gate never fires, the shim runs its full
+// 5s and the elapsed assertions below fail within about 5s, never hanging.
+//
+// The fake `gh` shim uses "exec sleep 5" (never a bare "sleep 5" followed by
+// another line) for the merge call only --
+// TestExecGh_ParentContextDeadlineClassifiesAsTimeout's own comment explains
+// why: a bare "sleep 5\nexit 0\n" forks sleep as a child the shell's own
+// SIGKILL never reaches, leaving an orphan holding the output pipe open for
+// the full 5s regardless of when the parent context expires. Detail is
+// deliberately never asserted non-empty here (plan Step 8): the killed shim
+// writes nothing to either stream before it dies.
 func TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout(t *testing.T) {
+	t.Run("immediate shim", func(t *testing.T) {
+		runRealTimeoutOnMergeCall(t, "")
+	})
+	t.Run("delayed shim", func(t *testing.T) {
+		runRealTimeoutOnMergeCall(t, "sleep 0.2\n")
+	})
+}
+
+// runRealTimeoutOnMergeCall is the body of
+// TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout.
+// shimPrelude is placed right after the shim's shebang line, so a non-empty
+// value delays the shim before it logs its invocation.
+func runRealTimeoutOnMergeCall(t *testing.T, shimPrelude string) {
 	// Defense-in-depth (never expected to matter given the PATH-prepended
 	// shim below, but cheap insurance against a future reordering of the
 	// t.Setenv("PATH", ...) call or the shim install ever letting the real
@@ -3248,6 +3338,7 @@ func TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout(t *tes
 	logPath := filepath.Join(shimDir, "invocations.log")
 	quotedLog := "'" + strings.ReplaceAll(logPath, "'", `'\''`) + "'"
 	script := "#!/bin/sh\n" +
+		shimPrelude +
 		"echo \"$*\" >> " + quotedLog + "\n" +
 		"if [ \"$1\" = pr ] && [ \"$2\" = merge ]; then\n" +
 		"  exec sleep 5\n" +
@@ -3266,14 +3357,13 @@ func TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout(t *tes
 	// `sleep`/`[`/`echo` unresolvable inside the shim's own /bin/sh).
 	t.Setenv("PATH", shimDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	t.Cleanup(cancel)
+	gated := newLogGatedContext(t, logPath)
 	firstCall := true
 	original := ghParentContext
 	ghParentContext = func() context.Context {
 		if firstCall {
 			firstCall = false
-			return shortCtx
+			return gated
 		}
 		return context.Background()
 	}
@@ -3284,6 +3374,14 @@ func TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout(t *tes
 	merged, decision := executeMerge(s, "abc123", automergeDecision{Merge: true})
 	elapsed := time.Since(start)
 
+	// Checked first so a log gate that never fires fails here, within about 5s,
+	// rather than at a later assertion.
+	if elapsed >= 5*time.Second {
+		t.Fatalf("executeMerge took %v, want the merge call killed once the shim logged its `pr merge` line, not after the shim's full 5s sleep", elapsed)
+	}
+	if elapsed >= ghTimeout {
+		t.Fatalf("executeMerge took %v, want it well within ghTimeout (%v)", elapsed, ghTimeout)
+	}
 	if merged {
 		t.Fatal("executeMerge: merged = true, want false on a genuine merge-call timeout")
 	}
@@ -3292,12 +3390,6 @@ func TestExecuteMerge_RealTimeoutOnMergeCallClassifiesFailureClassTimeout(t *tes
 	}
 	if decision.FailureClass != failureClassTimeout {
 		t.Fatalf("decision.FailureClass = %q, want %q (a genuine errGhTimeout classification through the real execGh)", decision.FailureClass, failureClassTimeout)
-	}
-	if elapsed >= 5*time.Second {
-		t.Fatalf("executeMerge took %v, want it bounded by ghParentContext's short deadline on the merge call, not the shim's full 5s sleep", elapsed)
-	}
-	if elapsed >= ghTimeout {
-		t.Fatalf("executeMerge took %v, want it well within ghTimeout (%v)", elapsed, ghTimeout)
 	}
 
 	data, err := os.ReadFile(logPath)
