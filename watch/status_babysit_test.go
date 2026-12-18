@@ -122,13 +122,14 @@ func (w *babysitWorld) writeRaw(name, body string) {
 	}
 }
 
-// startSupervisor starts a throwaway process whose command line names babysit and
-// pr, which is what the supervisor ownership check reads, and returns it. The test
-// owns the process and reaps it; its pid is never the test runner's own.
+// startSupervisor starts a throwaway process whose command line is `babysit <pr>`, the PR
+// as the token right after babysit, which is what the supervisor ownership check reads
+// (#1987), and returns it. The test owns the process and reaps it; its pid is never the
+// test runner's own. sleep adds the trailing 300 to the PR as seconds.
 func (w *babysitWorld) startSupervisor(pr string) *exec.Cmd {
 	w.t.Helper()
 	cmd := exec.Command("sleep", "300")
-	cmd.Args[0] = "babysit-supervisor-" + pr
+	cmd.Args = []string{"babysit", pr, "300"}
 	if err := cmd.Start(); err != nil {
 		w.t.Fatalf("start fake supervisor: %v", err)
 	}

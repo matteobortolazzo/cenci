@@ -631,6 +631,48 @@ func TestClassifyFeedbackAddressedKeyAbsentHoldsAsUnknownNotReopened(t *testing.
 	}
 }
 
+// An addressed comment: or review: key GitHub no longer reports is never pruned
+// (#885's default-deny, unlike a deleted addressed discussion: key): it stays
+// addressed, keeps its attestation and keeps holding under
+// reasonReviewStateUnknown, because `resolve` only accepts pending keys and a
+// pruned key would silently release the hold.
+func TestReconcileFeedbackKeepsAnAddressedCommentOrReviewKeyGitHubNoLongerReports(t *testing.T) {
+	const bot = defaultAutomationLogin
+	for _, tc := range []struct {
+		name     string
+		key      string
+		response []string
+		reviews  []review
+	}{
+		{"comment:5 absent from the threads", "comment:5",
+			[]string{threadsResponse(actorThreadNode(true, "alice", threadComment(999, "alice")))}, nil},
+		{"review:10 absent from a complete reviews list", "review:10", nil,
+			[]review{{ID: 11, State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T00:00:00Z", User: login("alice")}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			scriptedGraphQLCommand(t, tc.response, &calls)
+			attestations := map[string]actorAttestation{tc.key: {Actor: bot, Source: attestationSourceHumanCLI}}
+			s := &State{Repo: "o/r", PR: "42", AddressedKeys: []string{tc.key}, ActorAttestations: attestations}
+
+			verdict := reconcileFeedback(s, tc.reviews, true, okActors(nil))
+
+			if verdict.Hold != reasonReviewStateUnknown {
+				t.Errorf("Hold = %q, want %q", verdict.Hold, reasonReviewStateUnknown)
+			}
+			if !strings.Contains(verdict.Detail, tc.key) {
+				t.Errorf("Detail = %q, want it to name %s", verdict.Detail, tc.key)
+			}
+			if !reflect.DeepEqual(s.AddressedKeys, []string{tc.key}) || len(s.PendingKeys) != 0 {
+				t.Errorf("addressed/pending = %v/%v, want %s still addressed and not reopened", s.AddressedKeys, s.PendingKeys, tc.key)
+			}
+			if !reflect.DeepEqual(s.ActorAttestations, attestations) {
+				t.Errorf("ActorAttestations = %v, want the addressed key's attestation kept", s.ActorAttestations)
+			}
+		})
+	}
+}
+
 // TestClassifyFeedbackReopensAddressedReviewKey pins the review: half of
 // AC 1/AC 2: an addressed "review:"-prefixed key whose reviewer has since
 // submitted a fresh CHANGES_REQUESTED (the new latest effective review,
@@ -1316,6 +1358,39 @@ func TestReconcileFeedbackAppliesTheActorVerdict(t *testing.T) {
 			t.Errorf("pending/addressed = %v/%v, want comment:5 reopened and comment:6 still addressed (the attestation vouches)", s.PendingKeys, s.AddressedKeys)
 		}
 	})
+	t.Run("an attestation for a key in neither list is dropped, an addressed key's is kept", func(t *testing.T) {
+		attest := func(keys ...string) map[string]actorAttestation {
+			m := map[string]actorAttestation{}
+			for _, k := range keys {
+				m[k] = actorAttestation{Actor: bot, Source: attestationSourceHumanCLI}
+			}
+			return m
+		}
+		s := &State{Repo: "o/r", PR: "42", AddressedKeys: []string{"comment:6"}, ActorAttestations: attest("comment:6", "comment:99", "review:77")}
+		run(t, s, threadsResponse(actorThreadNode(true, bot, threadComment(6, "alice"))), okActors(nil))
+
+		if !reflect.DeepEqual(s.ActorAttestations, attest("comment:6")) {
+			t.Errorf("ActorAttestations = %v, want only the addressed comment:6 kept, no key outside the two lists", s.ActorAttestations)
+		}
+		if !reflect.DeepEqual(s.AddressedKeys, []string{"comment:6"}) || len(s.PendingKeys) != 0 {
+			t.Errorf("pending/addressed = %v/%v, want comment:6 still addressed", s.PendingKeys, s.AddressedKeys)
+		}
+	})
+	t.Run("a discussion-only state drops its orphan attestations without a GraphQL call", func(t *testing.T) {
+		var calls [][]string
+		scriptedGraphQLCommand(t, nil, &calls) // any call fails the test
+		s := &State{Repo: "o/r", PR: "42", PendingKeys: []string{"discussion:11"}, AddressedKeys: []string{"discussion:9"},
+			ActorAttestations: map[string]actorAttestation{"comment:99": {Actor: bot, Source: attestationSourceHumanCLI}}}
+
+		reconcileFeedback(s, nil, true, okActors(nil))
+
+		if len(s.ActorAttestations) != 0 {
+			t.Errorf("ActorAttestations = %v, want the orphan dropped: no pending or addressed key vouches for it", s.ActorAttestations)
+		}
+		if len(calls) != 0 {
+			t.Errorf("gh calls = %v, want none", calls)
+		}
+	})
 }
 
 // A pass-level failure -- the automation identity, an unreadable timeline, a truncated
@@ -1467,4 +1542,106 @@ func TestClassifyDiscussion(t *testing.T) {
 			}
 		})
 	}
+}
+
+// On a complete read, reconcileDiscussion prunes exactly the addressed discussion:
+// keys GitHub no longer reports, with their revision and receipt, and nothing
+// else: a deleted pending key keeps its hold and entries, an addressed comment:
+// key is untouched, and the untrusted launch count survives a prune (#1539).
+func TestReconcileDiscussionPrunesDeletedAddressedKeysOnly(t *testing.T) {
+	receiptFor := func(id int64, body string) discussionReceipt {
+		return discussionReceipt{CommentID: id, Revision: bodyRevision(body), Outcome: "addressed", Source: receiptSourceReceipt}
+	}
+
+	t.Run("a deleted addressed key leaves AddressedKeys, DiscussionRevisions and DiscussionReceipts", func(t *testing.T) {
+		s := &State{
+			AddressedKeys:       []string{"discussion:9", "comment:5", "discussion:10"},
+			DiscussionRevisions: map[string]string{"discussion:9": bodyRevision("gone"), "discussion:10": bodyRevision("kept")},
+			DiscussionReceipts:  map[string]discussionReceipt{"discussion:9": receiptFor(9, "gone"), "discussion:10": receiptFor(10, "kept")},
+		}
+		comments := []discussionComment{{ID: 10, Login: humanLogin, Body: "kept"}}
+
+		verdict, changed := reconcileDiscussion(s, comments)
+
+		if verdict.Hold != "" || len(verdict.Reopened) != 0 {
+			t.Errorf("verdict = %+v, want no hold: a deleted addressed key has no recovery to offer", verdict)
+		}
+		if changed {
+			t.Error("changed = true, want false: a prune is bookkeeping, not new work")
+		}
+		if !reflect.DeepEqual(s.AddressedKeys, []string{"comment:5", "discussion:10"}) {
+			t.Errorf("AddressedKeys = %v, want discussion:9 pruned and comment:5 and discussion:10 untouched", s.AddressedKeys)
+		}
+		if _, ok := s.DiscussionRevisions["discussion:9"]; ok {
+			t.Errorf("DiscussionRevisions = %v, want discussion:9 pruned", s.DiscussionRevisions)
+		}
+		if _, ok := s.DiscussionReceipts["discussion:9"]; ok {
+			t.Errorf("DiscussionReceipts = %v, want discussion:9 pruned", s.DiscussionReceipts)
+		}
+		if got := s.DiscussionRevisions["discussion:10"]; got != bodyRevision("kept") {
+			t.Errorf("DiscussionRevisions[discussion:10] = %q, want the reported key's revision kept", got)
+		}
+		if got := s.DiscussionReceipts["discussion:10"]; got != receiptFor(10, "kept") {
+			t.Errorf("DiscussionReceipts[discussion:10] = %+v, want the reported key's receipt kept", got)
+		}
+	})
+
+	t.Run("a deleted pending key keeps its membership, entries and unknown hold", func(t *testing.T) {
+		s := &State{
+			PendingKeys:         []string{"discussion:1"},
+			DiscussionRevisions: map[string]string{"discussion:1": bodyRevision("pending")},
+			DiscussionReceipts:  map[string]discussionReceipt{"discussion:1": receiptFor(1, "pending")},
+		}
+
+		verdict, changed := reconcileDiscussion(s, nil)
+
+		if verdict.Hold != reasonReviewStateUnknown || !strings.Contains(verdict.Detail, "discussion:1") {
+			t.Errorf("verdict = %+v, want %q naming discussion:1", verdict, reasonReviewStateUnknown)
+		}
+		if changed {
+			t.Error("changed = true, want false")
+		}
+		if !reflect.DeepEqual(s.PendingKeys, []string{"discussion:1"}) {
+			t.Errorf("PendingKeys = %v, want discussion:1 still pending", s.PendingKeys)
+		}
+		if got := s.DiscussionRevisions["discussion:1"]; got != bodyRevision("pending") {
+			t.Errorf("DiscussionRevisions[discussion:1] = %q, want the revision kept", got)
+		}
+		if got := s.DiscussionReceipts["discussion:1"]; got != receiptFor(1, "pending") {
+			t.Errorf("DiscussionReceipts[discussion:1] = %+v, want the receipt kept", got)
+		}
+	})
+
+	t.Run("a pruned key keeps its untrusted launch count and is new again when reported", func(t *testing.T) {
+		s := &State{
+			AddressedKeys:         []string{"discussion:9"},
+			DiscussionRevisions:   map[string]string{"discussion:9": bodyRevision("first")},
+			DiscussionReceipts:    map[string]discussionReceipt{"discussion:9": receiptFor(9, "first")},
+			UntrustedLaunchCounts: map[string]int{"discussion:9": 2},
+		}
+
+		reconcileDiscussion(s, nil)
+
+		if len(s.AddressedKeys) != 0 {
+			t.Fatalf("AddressedKeys = %v, want discussion:9 pruned", s.AddressedKeys)
+		}
+		if got := s.UntrustedLaunchCounts["discussion:9"]; got != 2 {
+			t.Errorf("UntrustedLaunchCounts[discussion:9] = %d after the prune, want 2 kept: the #1539 cap must not reset", got)
+		}
+
+		verdict, changed := reconcileDiscussion(s, []discussionComment{{ID: 9, Login: humanLogin, Body: "second"}})
+
+		if !changed || verdict.Hold != "" {
+			t.Errorf("changed/hold = %v/%q, want a new pending key with no hold", changed, verdict.Hold)
+		}
+		if !reflect.DeepEqual(s.PendingKeys, []string{"discussion:9"}) || len(s.AddressedKeys) != 0 {
+			t.Errorf("pending/addressed = %v/%v, want discussion:9 new and pending", s.PendingKeys, s.AddressedKeys)
+		}
+		if got := s.DiscussionRevisions["discussion:9"]; got != bodyRevision("second") {
+			t.Errorf("DiscussionRevisions[discussion:9] = %q, want the re-reported revision recorded", got)
+		}
+		if got := s.UntrustedLaunchCounts["discussion:9"]; got != 2 {
+			t.Errorf("UntrustedLaunchCounts[discussion:9] = %d after the re-report, want 2 unchanged", got)
+		}
+	})
 }

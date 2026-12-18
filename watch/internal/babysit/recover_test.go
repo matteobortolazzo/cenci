@@ -1758,6 +1758,24 @@ func stubPSCommandLine(t *testing.T, f func(pid int) ([]byte, error)) {
 	t.Cleanup(func() { psCommandLine = original })
 }
 
+// stubPSStartTime replaces the bounded `ps` start-time reader for the test (#1987).
+func stubPSStartTime(t *testing.T, f func(pid int) string) {
+	t.Helper()
+	original := psStartTime
+	psStartTime = f
+	t.Cleanup(func() { psStartTime = original })
+}
+
+// useRealSupervisionProbe installs the production probeSupervision wrapper over base for the
+// test, instead of the whole-probe fake: the Darwin start read is then the real code, driven
+// by the stubbed procfsAvailable and psStartTime seams (#1987).
+func useRealSupervisionProbe(t *testing.T, base func(pid int) (string, bool)) {
+	t.Helper()
+	originalProbe, originalBase := supervisionProbe, supervisionBaseProbe
+	supervisionBaseProbe, supervisionProbe = base, probeSupervision
+	t.Cleanup(func() { supervisionProbe, supervisionBaseProbe = originalProbe, originalBase })
+}
+
 // forbidPSCommandLine makes any `ps` read fail the test: Linux never runs `ps`.
 func forbidPSCommandLine(t *testing.T) {
 	t.Helper()
@@ -1878,8 +1896,8 @@ func TestRecoveryScanUnverifiedLivenessDoesNotSettleTheBudget(t *testing.T) {
 
 // #1936: Linux does not change. An owner whose start time the probe can read is judged
 // by the start time alone, and its command line is never consulted: a recorded and a
-// probed start time that agree, and a degenerate record with no recorded start time but
-// a readable probed one, are both live, report nothing and settle the budget.
+// probed start time that agree are live, report nothing and settle the budget. A record
+// with no recorded start time is not this case: it still reads its command line (#1987).
 func TestRecoveryScanUnverifiedLivenessLeavesReadableStartTimesAlone(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -1887,7 +1905,6 @@ func TestRecoveryScanUnverifiedLivenessLeavesReadableStartTimesAlone(t *testing.
 		probed   probeAnswer
 	}{
 		{"a recorded start time that matches the probed one", "5", probeAnswer{start: "5", alive: true}},
-		{"no recorded start time and a readable probed one", "", probeAnswer{start: "7", alive: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1904,6 +1921,43 @@ func TestRecoveryScanUnverifiedLivenessLeavesReadableStartTimesAlone(t *testing.
 			r.requireEntries(r.scan())
 
 			requireAttempts(t, r.budget(), "o/r", "42", 0)
+			r.requireNoStart()
+		})
+	}
+}
+
+// #1987 P24: a record written before the upgrade has an empty owner start. Its owner now
+// probes with a start, but the command line is still read (the #1936 check): a command line
+// that is not the PR's supervisor is the visible `supervisor liveness unverified` entry, and
+// the PR's own supervisor reports nothing.
+func TestRecoveryScanUnverifiedLivenessEmptyRecordedStartStillReadsTheCommandLine(t *testing.T) {
+	cases := []struct {
+		name       string
+		supervisor bool
+		want       []RecoveryEntry
+	}{
+		{"a command line that is not the supervisor's", false, []RecoveryEntry{wantUnverifiedEntry()}},
+		{"the PR's own supervisor command line", true, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			owner := r.confirmedOwner("o/r", 42, "", probeAnswer{start: "7", alive: true})
+			read := false
+			stubSupervisorCommandLine(t, func(pid int, pr string) bool {
+				read = true
+				if pid != owner.PID || pr != "42" {
+					t.Errorf("command line checked for pid %d, PR %q, want the owner %d and PR 42", pid, pr, owner.PID)
+				}
+				return tc.supervisor
+			})
+
+			rep := r.scan()
+
+			if !read {
+				t.Error("the command line was never read although the record has no owner start time")
+			}
+			r.requireEntries(rep, tc.want...)
 			r.requireNoStart()
 		})
 	}
@@ -1955,6 +2009,62 @@ func TestRecoveryScanUnverifiedLivenessWithoutProcfsPSConfirmsTheSupervisor(t *t
 
 	requireAttempts(t, r.budget(), "o/r", "42", 0)
 	r.requireNoStart()
+}
+
+// #1987 P8: on a host without procfs the supervision probe gives the owner a start identity
+// read through `ps`. A confirmed record whose owner start was recorded that way and whose pid
+// now probes a different start is a reused pid: the record is stale and recovered. With the
+// same start it is the live owner and nothing happens. The real probeSupervision runs over
+// the stubbed procfs and `ps` start-time seams.
+func TestRecoveryScanDarwinStartMismatchIsStaleAndRecovered(t *testing.T) {
+	const recordedStart = "1781000000"
+	cases := []struct {
+		name      string
+		probed    string
+		want      []RecoveryEntry
+		wantStart int32
+	}{
+		{"the pid now probes the same start", recordedStart, nil, 0},
+		{"the pid now probes a different start", "1781000999", []RecoveryEntry{entry42(RecoveryRecovered, wantRestarted)}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRecoverEnv(t)
+			stubProcfsAvailable(t, false)
+			useRealSupervisionProbe(t, r.probe.probe)
+			stubSupervisorCommandLine(t, func(pid int, pr string) bool {
+				t.Fatalf("the command line of pid %d (PR %s) was read although both start times are readable", pid, pr)
+				return false
+			})
+			pidStart := recordedStart
+			stubPSStartTime(t, func(int) string { return pidStart })
+			requester := r.proc(false)
+			sup := r.sup()
+			if _, _, err := sup.request("o/r", "42", originOf("", requester), requester); err != nil {
+				t.Fatalf("seed request: %v", err)
+			}
+			pid := r.nextPID
+			r.nextPID++
+			r.probe.set(pid, probeAnswer{alive: true}) // the base probe: alive, no readable start
+
+			owner := procOf(pid)
+
+			if owner.Start == "" {
+				t.Fatal("the owner was recorded with no start time, want one read through ps")
+			}
+			if err := sup.confirm("o/r", "42", 1, owner); err != nil {
+				t.Fatalf("seed confirm: %v", err)
+			}
+			r.writeState("o/r", 42)
+			pidStart = tc.probed
+
+			r.requireEntries(r.scan(), tc.want...)
+
+			if n := r.started.Load(); n != tc.wantStart {
+				t.Errorf("supervisors started = %d, want %d", n, tc.wantStart)
+			}
+		})
+	}
 }
 
 // #1936: on a host without procfs every other `ps` outcome is "not confirmed": another

@@ -4287,7 +4287,7 @@ revision the supervisor last saw, so a later edit of the comment still reopens i
 `comment:`/`review:` key (#862), success records an attestation in `actorAttestations` for the
 key and the actor the supervisor saw, removes it from `actorHeldKeys` and `heldUntrustedKeys`,
 prints `Resolved <key> for PR #<pr>.`, and leaves GitHub authoritative: the next tick moves the
-key to `addressedCommentKeys` while GitHub still reports it resolved by that actor. The
+key to `addressedCommentKeys` while GitHub still reports it resolved by that actor. `actorAttestations` only ever holds pending or addressed keys: each successful feedback pass drops an entry whose key is in neither list, with no numeric cap, and a failed read drops nothing. The
 `head:<sha>` target (#1539) names the
 head the hold records: `<sha>` is 40 or 64 lowercase hex characters, and the command exits 1
 with the state file byte-identical when no head-move hold is recorded or `<sha>` is not the
@@ -4505,7 +4505,11 @@ refused with a fixed reason and the file is kept.
   purged thread — holds indefinitely, whether it was still pending or already
   addressed; merge it manually. The discussion exceptions: a deleted pending PR comment
   holds under `review feedback state unknown` until `cenci babysit resolve` clears it,
-  and a deleted already-addressed one stays addressed with no hold.
+  and an already-addressed discussion comment that a complete read no longer reports is pruned
+  from state with no hold. That covers a deleted comment and one edited so it no longer
+  qualifies; if it is restored or reported again it is a new pending key and launches one more
+  review. An addressed
+  `comment:`/`review:` key GitHub stops reporting is never pruned and still holds (#885).
 - A `comment:`/`review:` resolution on GitHub (a resolved thread, a dismissed review, a newer
   approval) counts only when its actor passes the actor rule (#862): not the automation login
   (the login the supervisor's `gh api user` reports), and either the thread's or review's own
@@ -6252,6 +6256,7 @@ cenci daemon service-status               # read-only; always exits 0
 | Restart | `systemctl --user restart cenci-watch.service` | `launchctl kickstart -k gui/<uid>/io.github.matteobortolazzo.cenci-watch` |
 | Crash restart | `Restart=on-failure` (a `daemon stop` exits 0 and is not restarted) | `KeepAlive` → `SuccessfulExit` false |
 | Child processes | `KillMode=process`: a service restart leaves host babysit supervisors and a daemon-started tmux server running | `AbandonProcessGroup` |
+| Log | journald: `journalctl --user -u cenci-watch.service` | the daemon's stderr only, when the launchd agent started the daemon, to `~/Library/Logs/cenci-watch.log` (the directory must exist, cenci does not create it; not rotated, no stdout); re-run `cenci daemon install-service` to add it to an existing agent |
 
 `install-service` prints `service installed and started`, or `service already
 installed` when an identical file was already there (it still runs `enable --now`

@@ -109,7 +109,8 @@ var supervisorCommandLine = defaultSupervisorCommandLine
 // (Linux), a command line that cannot be read is "not confirmed" and `ps` is never run.
 // Where procfs is unavailable entirely (macOS), the command line comes from a bounded
 // `ps -o command= -p <pid>` (recover_ps.go); a failed, timed-out or empty read is "not
-// confirmed" too. Both paths test the text with cmdlineIsSupervisor.
+// confirmed" too. Both paths test the text with cmdlineIsSupervisor, which needs the PR as
+// the token right after `babysit` (#1987), so another PR's supervisor is not this one's.
 func defaultSupervisorCommandLine(pid int, pr string) bool {
 	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err == nil {
@@ -223,7 +224,7 @@ const (
 	kindRefused                      // the arm will not start a supervisor: blocked, never retried
 	kindUnknown                      // a process is alive but its start time cannot be read
 	kindLive                         // a confirmed, live owner
-	kindUnverified                   // a live owner whose start time cannot be read and whose command line is not the supervisor's
+	kindUnverified                   // a live owner with no recorded or no probed start time and whose command line is not the supervisor's
 	kindBusy                         // an arm in flight, or a recorded child still alive
 	kindStale                        // the supervisor is gone: recoverable
 )
@@ -231,9 +232,11 @@ const (
 // classify applies Arm's liveness rules (liveOwner, inFlight) and two stricter ones: a
 // process whose liveness cannot be told is never taken for gone, and a requested record
 // whose recorded child is alive is never claimed (its requester may have exited after
-// spawning, and the child is about to confirm). A live owner whose start time cannot be
-// read at all (a host without process start times, such as macOS) is accepted as live only
-// when its command line names the PR's supervisor: the pid may have been reused (#1936).
+// spawning, and the child is about to confirm). A live owner with no start time to compare
+// (the record has none, or the probe reads none, as on macOS when the `ps` start read
+// fails) is accepted as live only when its command line names the PR's supervisor: the pid
+// may have been reused (#1936). A macOS owner whose recorded start differs from the probed
+// one is not a live owner at all (liveOwner), so it is stale and recovered (#1987).
 func classify(rec supervisionRecord) recordKind {
 	switch {
 	case rec.State == supStopped:
@@ -274,13 +277,17 @@ func livenessUnknown(rec supervisionRecord) bool {
 }
 
 // ownerUnverified reports whether a live confirmed owner cannot be told from a reused pid:
-// its start time cannot be read now (livenessUnknown already took the record that had one
-// recorded), and its command line, read from /proc or, on a host with no procfs, through a
-// bounded `ps`, does not confirm the PR's supervisor. A readable start time, which is every
-// Linux owner, is never unverified and never reads a command line.
+// the record or the probe has no start time for it (livenessUnknown already took the record
+// that had one while the probe now reads none), and its command line, read from /proc or, on
+// a host with no procfs, through a bounded `ps`, does not confirm the PR's supervisor. The
+// command line is skipped only when the recorded and the probed start are both non-empty,
+// which is every Linux owner and a macOS owner recorded through the `ps` start read (#1987).
+// A record written with an empty start (before that read existed) keeps the command-line
+// check even when the probe now returns a start, because that start was never compared with
+// anything (#1936).
 func ownerUnverified(rec supervisionRecord) bool {
 	start, _ := supervisionProbe(rec.Owner.PID)
-	if start != "" {
+	if rec.Owner.Start != "" && start != "" {
 		return false
 	}
 	return !supervisorCommandLine(rec.Owner.PID, strconv.Itoa(rec.PR))

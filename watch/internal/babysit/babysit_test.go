@@ -5851,22 +5851,32 @@ func saturatedState(shape stateShape) State {
 // in place). save has no size bound of its own, so the cap holds only because the
 // state's inputs are bounded; this pins that with the real `save` and `readStateStrict`.
 //
-// What bounds the lists today (nothing prunes a key once recorded, so these are the
-// only bounds):
+// What bounds the lists today (an addressed comment: or review: key is never pruned,
+// #885, so the page caps are its only bound; the rest is pruned or derived, #1986):
 //   - every comment, review and discussion key is born from a fetchPaged read, which
 //     stops at maxFeedbackPages (10) pages of feedbackPageSize (100): at most 1,000
 //     objects per endpoint (pulls/<pr>/comments, pulls/<pr>/reviews,
 //     issues/<pr>/comments), so at most 3,000 distinct live keys across AddressedKeys
 //     and PendingKeys; LaunchedKeys, HeldUntrustedKeys, ActorHeldKeys and the
 //     outstanding ReviewLaunch only ever hold keys from PendingKeys;
-//   - DiscussionRevisions, DiscussionReceipts, UntrustedLaunchCounts and
-//     ConsumedReviewNonces are keyed by discussion comment, so at most 1,000 entries
+//   - DiscussionRevisions, DiscussionReceipts and ConsumedReviewNonces are keyed by
+//     discussion comment, so at most 1,000 entries
 //     (the nonces are pruned to the current receipt comments each complete tick, #1539);
-//   - AutomergeConditions holds at most one entry per stage in automergeStageKeys.
+//   - AutomergeConditions holds at most one entry per stage in automergeStageKeys;
+//   - a complete discussion read prunes every addressed `discussion:` key GitHub no
+//     longer reports, with its DiscussionRevisions and DiscussionReceipts entries
+//     (a comment edited so it no longer qualifies counts as no longer reported);
+//     UntrustedLaunchCounts keeps the pruned key's count, so a key GitHub reports
+//     again stays capped (#1539);
+//   - ActorAttestations is derived: reconcileFeedback drops every entry whose key is
+//     in neither PendingKeys nor AddressedKeys, so it never outgrows those lists.
 //
-// Not bounded: a key for a comment deleted on GitHub stays recorded, so churn on one PR
-// can add keys beyond the live ceiling, and ActorAttestations grows by one entry per
-// attended `cenci babysit resolve`. Neither is organic, and neither is capped here.
+// Not bounded: an addressed comment: or review: key for a comment GitHub no longer
+// reports stays recorded (#885 holds it under review feedback state unknown), so churn
+// on one PR can add those keys beyond the live ceiling. UntrustedLaunchCounts is never
+// pruned (state.go, #1539, #1986): one entry per discussion key a launch ever carried as
+// untrusted, so it can outgrow the live ceiling too; saturatedState fills it at the
+// live ceiling only. Neither growth is organic, and neither is capped here.
 //
 // Measured with every field full width (see saturatedState): the live ceiling comes to
 // 0.93 MiB (about 0.23 of the 4 MiB cap) with 100 attestations, so the cap has roughly
@@ -6844,6 +6854,42 @@ func TestTickDiscussionTruncatedReadHoldsWithoutDiscussionMutation(t *testing.T)
 	}
 }
 
+// An incomplete read could turn a comment it never reached into a deletion, so an
+// addressed discussion key the page leaves out keeps its AddressedKeys,
+// DiscussionRevisions and DiscussionReceipts entries: only a complete read prunes.
+func TestTickDiscussionTruncatedReadKeepsADeletedAddressedKey(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	var calls [][]string
+	withCommands(t, automergeOnResponses(), &calls)
+	withReviewSeams(t, testLaunchAt, testWrongNonce)
+	page := []string{}
+	for id := int64(100); len(page) < feedbackPageSize; id++ {
+		page = append(page, humanComment(id, "filler"))
+	}
+	serveDiscussionBody(t, jsonArray(page...), nil)
+	s := reviewState()
+	rev := bodyRevision(humanBody)
+	receipt := discussionReceipt{CommentID: 9, Revision: rev, Outcome: "addressed", Source: receiptSourceReceipt}
+	s.AddressedKeys = []string{"discussion:9"}
+	s.DiscussionRevisions = map[string]string{"discussion:9": rev}
+	s.DiscussionReceipts = map[string]discussionReceipt{"discussion:9": receipt}
+
+	tickOK(t, &s)
+
+	if s.AutomergeReason != reasonDiscussionReadTruncated {
+		t.Errorf("AutomergeReason = %q, want %q", s.AutomergeReason, reasonDiscussionReadTruncated)
+	}
+	if !reflect.DeepEqual(s.AddressedKeys, []string{"discussion:9"}) || len(s.PendingKeys) != 0 {
+		t.Errorf("addressed/pending = %v/%v, want discussion:9 still addressed", s.AddressedKeys, s.PendingKeys)
+	}
+	if !reflect.DeepEqual(s.DiscussionRevisions, map[string]string{"discussion:9": rev}) {
+		t.Errorf("DiscussionRevisions = %v, want discussion:9 kept at %s", s.DiscussionRevisions, rev)
+	}
+	if !reflect.DeepEqual(s.DiscussionReceipts, map[string]discussionReceipt{"discussion:9": receipt}) {
+		t.Errorf("DiscussionReceipts = %v, want discussion:9's receipt kept", s.DiscussionReceipts)
+	}
+}
+
 // AC: a valid receipt addresses exactly the keys it lists with addressed or
 // no-action; the state records the evidence and the nonce is consumed.
 func TestTickDiscussionValidReceiptAddressesTheListedKey(t *testing.T) {
@@ -7074,8 +7120,8 @@ func TestTickDiscussionEqualTimestampsOnDifferentTicksAreBothDetected(t *testing
 }
 
 // Edge cases: a deleted pending key holds as unknown; a deleted addressed key is
-// a no-op; bot comments and cenci-banner comments never become keys; a PR with no
-// discussion is quiet and skips the pane probe.
+// pruned with no hold; bot comments and cenci-banner comments never become keys; a
+// PR with no discussion is quiet and skips the pane probe.
 func TestTickDiscussionDeletedExcludedAndQuietCases(t *testing.T) {
 	t.Run("a deleted pending key holds as unknown", func(t *testing.T) {
 		withFleetAutomergeEnabled(t, true)
@@ -7088,7 +7134,7 @@ func TestTickDiscussionDeletedExcludedAndQuietCases(t *testing.T) {
 			t.Errorf("reason %q pending %v, want %q with the key still pending", s.AutomergeReason, s.PendingKeys, reasonReviewStateUnknown)
 		}
 	})
-	t.Run("a deleted addressed key is a no-op", func(t *testing.T) {
+	t.Run("a deleted addressed key is pruned with no hold", func(t *testing.T) {
 		withFleetAutomergeEnabled(t, true)
 		var calls [][]string
 		withCommands(t, automergeOnResponses(), &calls)
@@ -7097,8 +7143,11 @@ func TestTickDiscussionDeletedExcludedAndQuietCases(t *testing.T) {
 		s.AddressedKeys = []string{"discussion:11"}
 		s.DiscussionRevisions = map[string]string{"discussion:11": bodyRevision(humanBody)}
 		tickOK(t, &s)
-		if !reflect.DeepEqual(s.AddressedKeys, []string{"discussion:11"}) || len(s.PendingKeys) != 0 || !hasCondition(s.AutomergeConditions, "review", true) {
-			t.Errorf("addressed %v pending %v review-stage conditions %v, want no hold", s.AddressedKeys, s.PendingKeys, s.AutomergeConditions)
+		if len(s.AddressedKeys) != 0 || len(s.PendingKeys) != 0 || !hasCondition(s.AutomergeConditions, "review", true) {
+			t.Errorf("addressed %v pending %v review-stage conditions %v, want the key pruned and no hold", s.AddressedKeys, s.PendingKeys, s.AutomergeConditions)
+		}
+		if _, ok := s.DiscussionRevisions["discussion:11"]; ok {
+			t.Errorf("DiscussionRevisions = %v, want discussion:11 pruned with its addressed key", s.DiscussionRevisions)
 		}
 	})
 	t.Run("bot and banner comments never become keys", func(t *testing.T) {
