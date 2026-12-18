@@ -30,8 +30,8 @@ import (
 // dualRuntimeAgentEngine wires an Engine (Runtime initially "docker") plus
 // BOTH a docker and a podman fake on PATH simultaneously, each answering the
 // monolith image as current and the given agent's shared volume as already
-// existing/populated (mirroring engine_test.go's volumeCheckEngine, but for
-// two runtimes at once) — with independent call logs, so a
+// existing/populated (mirroring engine_launch_test.go's volumeCheckEngine,
+// but for two runtimes at once) — with independent call logs, so a
 // WithRuntime-targeting test can assert which single runtime's binary
 // actually ran.
 func dualRuntimeAgentEngine(t *testing.T) (e *Engine, dockerLog, podmanLog string) {
@@ -58,8 +58,9 @@ func dualRuntimeAgentEngine(t *testing.T) (e *Engine, dockerLog, podmanLog strin
 // monolith image as present/current, the claude agent-CLI volume as already
 // existing and populated — the `agent-cli.sh status claude` probe
 // (ticket #710's agent-cli.sh swap; must stay byte-parallel with
-// engine_test.go's volumeCheckEngine and sandbox_clitest_helpers_test.go's
-// writeScriptedRuntime per watch/docs/test-strategy.md #493) reports a
+// engine_launch_test.go's volumeCheckEngine and
+// sandbox_clitest_helpers_test.go's writeScriptedRuntime per
+// watch/docs/test-strategy.md #493) reports a
 // fresh last_success (computed at fixture-write time, "now") so
 // TestEnsureAgentVolume_ViaWithRuntime_BootstrapsUnderSpecifiedRuntimeOnly's
 // sibling bootstrap-only tests below keep exercising only the
