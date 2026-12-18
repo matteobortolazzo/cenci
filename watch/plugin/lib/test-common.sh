@@ -1059,14 +1059,113 @@ lk_boot() {
   return "$HH_RC"
 }
 
-# lk_timed_boot <root> -- lk_boot that also sets LK_SECS to the whole seconds
-# the bootstrap took.
+# lk_clock [unit] -- prints "<unit> <reading>" from the best clock there is: us
+# from EPOCHREALTIME (non-digits stripped, so a locale's decimal separator is
+# fine), else ns from `date +%s%N` when it prints only digits (BSD date prints a
+# literal N), else s from `date +%s`. With a <unit> argument (the unit of an
+# earlier reading) it reads that clock only and fails when it has gone, so two
+# readings of one span can never come from different clocks. `date` is called
+# unqualified on purpose so a test can shadow it.
+lk_clock() {
+  local t
+  if [ "${1:-us}" = us ]; then
+    t="${EPOCHREALTIME:-}"
+    t="${t//[!0-9]/}"
+    if [ -n "$t" ]; then
+      printf 'us %s\n' "$t"
+      return 0
+    fi
+    [ -z "${1:-}" ] || return 1
+  fi
+  if [ "${1:-ns}" = ns ]; then
+    t="$(date +%s%N 2>/dev/null)"
+    case "$t" in
+    '' | *[!0-9]*) [ -z "${1:-}" ] || return 1 ;;
+    *)
+      printf 'ns %s\n' "$t"
+      return 0
+      ;;
+    esac
+  fi
+  [ "${1:-s}" = s ] || return 1
+  printf 's %s\n' "$(date +%s)"
+}
+
+# lk_timed_boot <root> -- lk_boot that first installs a fresh sleep spy (an
+# emptied call log, see lk_sleep_spy) and records <root> in LK_BOOTED, so
+# lk_no_wait / lk_waited can tell whether this boot polled the lock. It sets
+# LK_SECS to the whole seconds the bootstrap took (the floor of the measured
+# time, an integer whatever the clock) and LK_TIMING to the label text: the
+# duration in ms (or in whole seconds, marked as such, when no sub-second clock
+# exists) and the spied lock-poll sleep count. The clock only feeds the labels
+# and the held case's wait bound; the no-wait checks read the spy, not the clock.
 lk_timed_boot() {
-  local t0
-  t0="$(date +%s)"
+  local unit t0 t1 d timing spied
+  LK_BOOTED="$1"
+  # No spy, no evidence: an empty LK_BOOTED makes lk_no_wait and lk_waited fail
+  # instead of passing on a log nothing could have written.
+  lk_sleep_spy || LK_BOOTED=""
+  read -r unit t0 <<<"$(lk_clock)"
   lk_boot "$@"
-  LK_SECS=$(($(date +%s) - t0))
+  # The end reading comes from the start reading's own clock; when that clock
+  # has gone, LK_SECS is 0 and the label says so, so the held case's lower
+  # bound fails instead of passing on a bogus duration.
+  if t1="$(lk_clock "$unit")"; then
+    t1="${t1#* }"
+    d=$((t1 - t0))
+  else
+    unit=none
+    d=0
+  fi
+  case "$unit" in
+  us)
+    LK_SECS=$((d / 1000000))
+    timing="took $((d / 1000))ms"
+    ;;
+  ns)
+    LK_SECS=$((d / 1000000000))
+    timing="took $((d / 1000000))ms"
+    ;;
+  s)
+    LK_SECS=$d
+    timing="took ${d}s (whole-second clock)"
+    ;;
+  *)
+    LK_SECS=0
+    timing="took unknown (clock unavailable)"
+    ;;
+  esac
+  spied="$(lk_sleep_count)" || spied="no spy log"
+  LK_TIMING="$timing; spied lock-poll sleeps: $spied"
   return "$HH_RC"
+}
+
+# lk_sleep_count -- prints how many lines of the sleep spy log (LK_SLEEPS) are
+# exactly the root of the last lk_timed_boot (LK_BOOTED): each is one lock poll
+# by that bootstrap; blank lines and other roots' lines do not count. Fails when
+# there is nothing trustworthy to count: no booted root, no spy log file, or a
+# grep error.
+lk_sleep_count() {
+  local n
+  [ -n "${LK_BOOTED:-}" ] && [ -f "${LK_SLEEPS:-}" ] || return 1
+  n="$(grep -cxF -e "$LK_BOOTED" "$LK_SLEEPS" 2>/dev/null)"
+  case $? in
+  0 | 1) printf '%s\n' "$n" ;;
+  *) return 1 ;;
+  esac
+}
+
+# lk_no_wait / lk_waited -- the last lk_timed_boot polled the lock zero times /
+# at least once. Both fail closed: when the count cannot be read neither passes.
+lk_no_wait() {
+  local n
+  n="$(lk_sleep_count)" || return 1
+  [ "$n" -eq 0 ]
+}
+lk_waited() {
+  local n
+  n="$(lk_sleep_count)" || return 1
+  [ "$n" -gt 0 ]
 }
 
 # lk_init -- per-case paths: the link, the bootstrap log and the link lock;
@@ -1288,20 +1387,21 @@ lk_unparse() {
 
 # lk_unusable_asserts <what> [dest as logged] -- after an lk_timed_boot with a
 # state root the lock cannot use: the link is untouched, the one lock line is
-# logged, and the bootstrap gave up at once instead of waiting out the 5 s.
+# logged, and the bootstrap gave up at once instead of waiting out the 5 s: the
+# spied sleep log shows no lock-poll sleep from the booted root (lk_no_wait).
 lk_unusable_asserts() {
   hh_assert "$tag [AC11] $1: the link is left unchanged, exit 0" \
     test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
   hh_assert "$tag [AC11] $1: exactly one 'could not acquire link lock; left <dest> unchanged' line is logged" \
     test "$(lk_count "could not acquire link lock; left ${2:-$LK_DEST} unchanged")" -eq 1
-  hh_assert "$tag [AC11] $1: the lock is given up on at once (under 3s, not the 5s wait)" \
-    test "$LK_SECS" -lt 3
+  hh_assert "$tag [AC11] $1: the lock is given up on at once (no lock-poll sleep from this root; ${LK_TIMING:-})" \
+    lk_no_wait
 }
 
-# lk_relhome_case <label> <XDG_STATE_HOME value> -- a bootstrap with a relative
-# HOME ("rh", under its own cwd) and the given XDG_STATE_HOME: no absolute state
-# root exists, so the lock is unavailable.
-lk_relhome_case() {
+# lk_relhome_setup <label> <XDG_STATE_HOME value> -- the case a bootstrap with a
+# relative HOME ("rh", under its own cwd) and the given XDG_STATE_HOME runs in:
+# no absolute state root exists, so the lock is unavailable.
+lk_relhome_setup() {
   hh_setup "$LK_SHELL" "$1"
   lk_init
   LK_CWD="$HH_TMPD/cwd"
@@ -1310,12 +1410,105 @@ lk_relhome_case() {
   lk_link cur 2.30.4 "cenci 2.30.4"
   lk_cand 2.65.0
   LK_ENV=(HOME=rh "XDG_STATE_HOME=$2")
+}
+
+# lk_relhome_case <label> <XDG_STATE_HOME value> -- boots lk_relhome_setup's case
+# and asserts the lock is given up on at once.
+lk_relhome_case() {
+  lk_relhome_setup "$1" "$2"
   lk_pushd "$LK_CWD" AC11 "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" || return 0
   lk_timed_boot "$LK_CAND"
   lk_popd AC11 "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" || return 0
   lk_unusable_asserts "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" "rh/.local/bin/cenci"
   hh_assert "$tag [AC11] no absolute state root (XDG_STATE_HOME='$2', relative HOME): nothing is created relative to the cwd" \
     test ! -e "$LK_CWD/rh/.local/state" -a ! -e "$LK_CWD/relative" -a ! -e "$LK_CWD/cenci"
+}
+
+# lk_noclock_timing <root> -- prints LK_TIMING of a timed boot of <root> in a shell
+# with no sub-second clock: EPOCHREALTIME unset and `date +%s%N` printing a
+# non-digit (a literal N, as BSD date does). Run it in a command substitution
+# so the unset and the date function never leak into the suite.
+lk_noclock_timing() {
+  cd "$LK_CWD" || return 1
+  unset EPOCHREALTIME
+  date() {
+    case "${1:-}" in
+    +%s%N) echo 123N ;;
+    *) command date "$@" ;;
+    esac
+  }
+  lk_timed_boot "$1"
+  printf '%s' "${LK_TIMING:-}"
+}
+
+# lk_clock_reading [<EPOCHREALTIME value>] -- prints lk_clock's "<unit> <reading>"
+# for a shell whose clocks are fixed: `date +%s%N` prints 1700000000123456789,
+# `date +%s` prints 1700000000, and EPOCHREALTIME is the given value or unset.
+# Unsetting EPOCHREALTIME first makes it an ordinary variable, so a value can be
+# given even in a bash that keeps it read-only. Run it in a command substitution
+# so the variable and the date function never leak into the suite.
+lk_clock_reading() {
+  unset EPOCHREALTIME
+  if [ -n "${1:-}" ]; then
+    EPOCHREALTIME="$1"
+  fi
+  date() {
+    case "${1:-}" in
+    +%s%N) echo 1700000000123456789 ;;
+    +%s) echo 1700000000 ;;
+    esac
+  }
+  lk_clock
+}
+
+# lk_relhome_wait_control -- the negative control of lk_unusable_asserts's
+# no-wait check: a bootstrap whose no-absolute-state-root branch in
+# _cenci_link_lock sleeps (the copied lib/bootstrap-common.sh is edited, the
+# repository's file never is) must be reported as waiting by lk_waited and must
+# fail lk_no_wait itself, the check the real cases use. The edit
+# is asserted to have applied once, so a refactor of that branch fails the case
+# instead of silently disabling the control. Six self-checks pin the edge cases
+# of lk_no_wait and of the clock: a missing spy log fails closed, a spy that
+# cannot be installed fails closed (lk_sleep_spy reports it), a blank or
+# foreign line is not a wait, no sub-second clock is labelled as such, and the
+# clock order is EPOCHREALTIME, then an all-digit date +%s%N (then date +%s,
+# which the no-clock check above reaches).
+lk_relhome_wait_control() {
+  local common
+  lk_relhome_setup lk-relhome-wait-control ""
+  common="$LK_CAND/lib/bootstrap-common.sh"
+  cp "$common" "$common.orig"
+  # Portable sed (no \t, no -i): the line after the HOME fallback inside
+  # _cenci_link_lock is the no-absolute-state-root `*) return 1 ;;`.
+  # shellcheck disable=SC2016 # the sed pattern is a literal, $HOME must not expand
+  sed -e '/_lk_s="\$HOME\/\.local\/state"/{' \
+    -e 'n' \
+    -e 's/\*) return 1 ;;/*) sleep 0.1; return 1 ;;/' \
+    -e '}' "$common.orig" >"$common"
+  hh_assert "$tag [AC11] negative control: the sleep edit applied exactly once, on the no-absolute-state-root branch" \
+    test "$(grep -c -e '\*) sleep 0\.1; return 1 ;;' "$common")" -eq 1
+  lk_pushd "$LK_CWD" AC11 "negative control" || return 0
+  lk_timed_boot "$LK_CAND"
+  lk_popd AC11 "negative control" || return 0
+  hh_assert "$tag [AC11] negative control: a bootstrap that sleeps on the no-absolute-state-root branch fails the no-wait check (reported as waiting; ${LK_TIMING:-})" \
+    lk_waited
+  hh_assert "$tag [AC11] negative control: the same boot fails the no-wait check itself (lk_no_wait returns 1; ${LK_TIMING:-})" \
+    test "$( (lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 1
+
+  hh_assert "$tag [AC11] negative control self-check: a missing spy log fails the no-wait check (fails closed)" \
+    test "$( (LK_BOOTED="$LK_CAND"; LK_SLEEPS="$HH_TMPD/no-such-log"; lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 1
+  printf '\n/some/other/plugin/root\n' >"$HH_TMPD/foreign-sleep-calls"
+  hh_assert "$tag [AC11] negative control self-check: a blank line and another root's line are not a lock-poll sleep of this root" \
+    test "$( (LK_BOOTED="$LK_CAND"; LK_SLEEPS="$HH_TMPD/foreign-sleep-calls"; lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 0
+  hh_assert "$tag [AC11] negative control self-check: a spy that cannot be installed (no stubs directory, or a directory where the stub goes) fails closed" \
+    test "$( (HH_STUBS="$HH_TMPD/no-such-stubs" lk_sleep_spy) >/dev/null 2>&1; echo $?)" -eq 1 \
+    -a "$( (mkdir -p "$HH_TMPD/dir-stubs/sleep"; HH_STUBS="$HH_TMPD/dir-stubs" lk_sleep_spy) >/dev/null 2>&1; echo $?)" -eq 1
+  hh_assert "$tag [AC11] negative control self-check: with no sub-second clock the label is marked as a whole-second clock" \
+    test "$(lk_noclock_timing "$LK_CAND" 2>/dev/null | grep -c 'whole-second clock')" -eq 1
+  hh_assert "$tag [AC11] negative control self-check: EPOCHREALTIME is the first clock (microseconds, date is not read)" \
+    test "$(lk_clock_reading 1700000000.123456 2>/dev/null)" = "us 1700000000123456"
+  hh_assert "$tag [AC11] negative control self-check: an all-digit date +%s%N is the second clock, read before date +%s (nanoseconds)" \
+    test "$(lk_clock_reading 2>/dev/null)" = "ns 1700000000123456789"
 }
 
 # lk_homestate_case <label> <unset|empty|relative> <held|mode770> -- a bootstrap
@@ -1372,7 +1565,7 @@ lk_homestate_case() {
     lk_reap "$LK_HOLDER"
     hh_assert "$tag [AC11] XDG_STATE_HOME $2: a live lock held at \$HOME/.local/state/cenci/link.lock is respected (owner record still names the holder)" \
       test "${owner%% *}" = "$LK_HOLDER"
-    hh_assert "$tag [AC11] XDG_STATE_HOME $2: the bootstrap waits on that lock, then gives up within 10s" \
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: the bootstrap waits on that lock, then gives up within 10s (${LK_TIMING:-})" \
       test "$LK_SECS" -ge 3 -a "$LK_SECS" -lt 10
     hh_assert "$tag [AC11] XDG_STATE_HOME $2: the link is left unchanged, exit 0" \
       test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
@@ -1517,11 +1710,12 @@ lk_case_timeout() {
 lk_sleep_spy() {
   local real
   LK_SLEEPS="$HH_TMPD/sleep-calls"
-  : >"$LK_SLEEPS"
+  : >"$LK_SLEEPS" || return 1
   real="$(PATH=/usr/bin:/bin command -v sleep)"
+  [ -n "$real" ] || return 1
   # shellcheck disable=SC2016 # single-quoted on purpose: the text is written into the stub
-  printf '#!/bin/sh\necho "$%s" >>"%s"\nexec "%s" "$@"\n' "$ROOT_VAR_NAME" "$LK_SLEEPS" "$real" >"$HH_STUBS/sleep"
-  chmod +x "$HH_STUBS/sleep"
+  printf '#!/bin/sh\necho "$%s" >>"%s"\nexec "%s" "$@"\n' "$ROOT_VAR_NAME" "$LK_SLEEPS" "$real" >"$HH_STUBS/sleep" || return 1
+  chmod +x "$HH_STUBS/sleep" || return 1
 }
 
 # lk_await_polling <root>... -- succeeds once every root is in LK_SLEEPS (see
@@ -2106,8 +2300,8 @@ for LK_SHELL in bash dash; do
   lk_reap "$LK_HOLDER"
   hh_assert "$tag [AC10] a lock whose owner record is 600s in the future is reclaimed even for a live pid: linked, exit 0" \
     test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
-  hh_assert "$tag [AC10] the future-dated lock is reclaimed promptly (under 3s, not the 5s wait)" \
-    test "$LK_SECS" -lt 3
+  hh_assert "$tag [AC10] the future-dated lock is reclaimed promptly (no lock-poll sleep from this root; ${LK_TIMING:-})" \
+    lk_no_wait
   hh_assert "$tag [AC10] the reclaimed future-dated lock directory is gone afterwards" \
     test ! -e "$LK_LOCK"
   hh_assert "$tag [AC10] the future-dated reclaim logs exactly one 'reclaimed a stale link lock' line" \
@@ -2248,6 +2442,7 @@ for LK_SHELL in bash dash; do
 
   lk_relhome_case lk-relhome-empty-xdg ""
   lk_relhome_case lk-relhome-relative-xdg "relative/state"
+  lk_relhome_wait_control
 
   # --- AC11: with no absolute XDG_STATE_HOME the root is $HOME/.local/state ---
   # (lk-homestate-unset, which holds a live lock and waits out the 5 s bound,
