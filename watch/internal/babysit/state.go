@@ -136,11 +136,13 @@ type State struct {
 	// DiscussionRevisions is the seen-set: each `discussion:<id>` key the
 	// supervisor has detected, with the body revision (SHA-256) it last saw. It
 	// is what detects edits and what makes equal created_at values on different
-	// ticks both count (an id seen-set, not a `>=` watermark).
+	// ticks both count (an id seen-set, not a `>=` watermark). A deleted addressed
+	// key's entry is pruned with the key (#1986); a deleted pending key keeps it.
 	DiscussionRevisions map[string]string `json:"discussionRevisions,omitempty"`
 	// DiscussionReceipts is the evidence per addressed (or blocked/failed)
 	// discussion key: comment id, revision, processed head SHA, outcome, the
-	// receipt comment and its source (receipt or human-cli).
+	// receipt comment and its source (receipt or human-cli). Pruned with a deleted
+	// addressed key (#1986).
 	DiscussionReceipts map[string]discussionReceipt `json:"discussionReceipts,omitempty"`
 	// ReviewLaunch is the outstanding babysit-review launch a receipt is
 	// verified against: its nonce, launch time and key set. It is cleared once
@@ -169,6 +171,8 @@ type State struct {
 	HeldUntrustedKeys []string `json:"heldUntrustedKeys,omitempty"`
 	// UntrustedLaunchCounts counts, per discussion key, the dispatched launches
 	// that carried it as untrusted, across every edit. At fixCap the key is held.
+	// It is never pruned, not even with a deleted addressed key (#1986): the key
+	// stays capped if GitHub reports it again.
 	UntrustedLaunchCounts map[string]int `json:"untrustedLaunchCounts,omitempty"`
 	// HeadMoveHold is the PR-level reasonHeadMovedUntrustedReview hold, raised
 	// when a launch that carried untrusted input ended with the PR head changed.
@@ -189,6 +193,8 @@ type State struct {
 	ActorHeldKeys map[string]string `json:"actorHeldKeys,omitempty"`
 	// ActorAttestations records that attestation per key. It vouches only for the
 	// recorded actor: GitHub stays authoritative for whether the key is resolved.
+	// An entry survives only while its key is in PendingKeys or AddressedKeys
+	// (#1986); reconcileFeedback drops the rest.
 	ActorAttestations map[string]actorAttestation `json:"actorAttestations,omitempty"`
 
 	// ChecksAbsentSince records when ciStatusUnknown was first observed for
@@ -375,9 +381,12 @@ type headMoveHold struct {
 
 // maxStateBytes is the most readStateStrict reads of one state file (#1934): 4 MiB. The
 // state holds bookkeeping lists and maps keyed by PR comment; at the fetch-page ceiling
-// an organic state reaches about 0.93 MiB (unbounded attestations, unpruned addressed
-// keys), so 4 MiB leaves roughly four times that headroom. A supervisor that wrote
-// more has gone wrong, and every scan and every cap count re-reads the file.
+// an organic state reaches about 0.93 MiB, so 4 MiB leaves roughly four times that
+// headroom. Deleted addressed discussion keys are pruned with their revision and
+// receipt, and attestations are limited to pending and addressed keys (#1986); an
+// addressed comment:/review: key stays (#885), so GitHub's page caps are the bound
+// there. A supervisor that wrote more has gone wrong, and every scan and every cap
+// count re-reads the file.
 const maxStateBytes = 4 << 20
 
 // errStateRefused marks a state file readStateStrict refused to read: a symlink, a

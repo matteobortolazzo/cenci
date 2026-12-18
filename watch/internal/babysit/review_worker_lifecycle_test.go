@@ -931,17 +931,19 @@ func TestReviewWorker_DeletedPendingCommentHoldsUntilResolveClearsItAcrossAStop(
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
+	resolved := load(e.path)
+	if got := resolved.DiscussionReceipts["discussion:11"]; got.Source != receiptSourceHumanCLI || got.Outcome != receiptOutcomeAddressed || !slices.Equal(resolved.AddressedKeys, []string{"discussion:11"}) {
+		t.Errorf("resolved state: addressed %v receipt %+v, want the key addressed with a human-cli addressed record", resolved.AddressedKeys, got)
+	}
 	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "1")
 	if err := e.run(); err != nil {
 		t.Fatalf("re-armed Run: %v", err)
 	}
 
+	// The comment is still deleted, so the re-armed tick prunes the now-addressed key (#1986).
 	cleared := e.after(3)
-	if cleared.AutomergeReason == reasonReviewStateUnknown || len(cleared.PendingKeys) != 0 || !slices.Equal(cleared.AddressedKeys, []string{"discussion:11"}) {
-		t.Errorf("after the resolve: reason %q pending %v addressed %v, want the hold cleared and the key addressed", cleared.AutomergeReason, cleared.PendingKeys, cleared.AddressedKeys)
-	}
-	if got := cleared.DiscussionReceipts["discussion:11"]; got.Source != receiptSourceHumanCLI || got.Outcome != receiptOutcomeAddressed {
-		t.Errorf("receipt record = %+v, want a human-cli addressed record", got)
+	if cleared.AutomergeReason == reasonReviewStateUnknown || len(cleared.PendingKeys) != 0 || len(cleared.AddressedKeys) != 0 {
+		t.Errorf("after the resolve: reason %q pending %v addressed %v, want the hold cleared and the deleted key pruned", cleared.AutomergeReason, cleared.PendingKeys, cleared.AddressedKeys)
 	}
 	if !hasCondition(cleared.AutomergeConditions, "review", true) || cleared.ReviewLaunch != nil {
 		t.Errorf("conditions %v launch %+v, want the review stage passed and the settled launch cleared", cleared.AutomergeConditions, cleared.ReviewLaunch)
