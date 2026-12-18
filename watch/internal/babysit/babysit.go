@@ -793,7 +793,7 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	if errors.Is(rerr, os.ErrNotExist) {
 		return 0, &classifiedError{class: ErrNoSupervisor, msg: fmt.Sprintf("no supervisor found for PR #%s", pr)}
 	}
-	if errors.Is(rerr, errStateRefused) {
+	if errors.Is(rerr, errStateRefused) || errors.Is(rerr, errStateStat) {
 		return 0, &classifiedError{class: ErrStateUnreadable, cause: rerr, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
 	}
 	unreadable := rerr != nil
@@ -823,7 +823,7 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 			switch {
 			case errors.Is(e, os.ErrNotExist):
 				return 0, nil // it finished (MERGED/CLOSED) and removed its own state
-			case e != nil && (strict || errors.Is(e, errStateRefused)):
+			case e != nil && (strict || errors.Is(e, errStateRefused) || errors.Is(e, errStateStat)):
 				return 0, &classifiedError{class: ErrStateUnreadable, cause: e, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
 			case e != nil:
 				unreadable = true
@@ -1350,6 +1350,9 @@ func BlocksClose(ticket, repoRoot, stateDirOverride string) (bool, string) {
 // the file on stderr.
 const refusedStateCloseReason = "babysit state refused: a state file is a symlink, another user's, group- or other-writable or over 4 MiB; " +
 	"find it with cenci babysit list, check it and remove it by hand if it is not a babysit state"
+
+// IsRefusedStateReason reports whether reason is BlocksClose's refused-state hold.
+func IsRefusedStateReason(reason string) bool { return reason == refusedStateCloseReason }
 
 // BlocksCloseStrict is the fail-closed variant of BlocksClose for the worktree
 // reclaim path (#1300), where a wrong "not armed" deletes a worktree a

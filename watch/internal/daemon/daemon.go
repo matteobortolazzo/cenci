@@ -86,6 +86,9 @@ type Daemon struct {
 	// close --force` bypasses it. Nil disables the guard entirely (tests).
 	closeGuard func(ticket string) (bool, string)
 
+	// refusedHoldLogged is checkCloseGuard's logged-once memory; loop-owned.
+	refusedHoldLogged bool
+
 	// pending is the in-memory pending-close registry (#522), keyed by
 	// (tmux socket, stable pane ID): the pane identity closecmd kills by, on the
 	// server it lives on, since pane ids repeat across servers (#1430). Dropped on

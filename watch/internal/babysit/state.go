@@ -390,6 +390,10 @@ var errStateRefused = errors.New("refused")
 // FIFO or other non-regular file (#1850): unreadable, but not a refusal.
 var errNotRegularState = errors.New("not a regular file")
 
+// errStateStat marks a failed Lstat of a state file (not ENOENT): BlocksClose stays
+// fail-open, but stop keeps the file (it may be live) instead of removing it.
+var errStateStat = errors.New("cannot stat")
+
 func stateDir(explicit string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
@@ -486,7 +490,7 @@ func readStateBytesStrict(path string) ([]byte, error) {
 		if err != nil {
 			// An Lstat that fails (EACCES on an unsearchable state directory, EIO,
 			// ENAMETOOLONG) proves nothing about the file: a plain read error, not a refusal.
-			return nil, fmt.Errorf("read babysit state %s: %w", path, err)
+			return nil, fmt.Errorf("read babysit state %s: %w: %w", path, errStateStat, err)
 		}
 		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
 			return nil, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)

@@ -6,6 +6,7 @@ import (
 	"log"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
@@ -145,7 +146,24 @@ func (d *Daemon) babysitBlocks(entry *pendingCloseEntry) (bool, string) {
 	if ticket == "" {
 		return false, ""
 	}
-	return d.closeGuard(ticket)
+	return d.checkCloseGuard(ticket)
+}
+
+// checkCloseGuard is every automatic close path's guard call. It logs a refused-state
+// hold (#1985) whatever -verbose says, once: a not-blocked answer proves no refused
+// file exists (a refusal holds every ticket) and re-arms it, while another block reason
+// says nothing about the file. Loop-only, like its callers.
+func (d *Daemon) checkCloseGuard(ticket string) (bool, string) {
+	blocked, reason := d.closeGuard(ticket)
+	switch {
+	case !blocked:
+		d.refusedHoldLogged = false
+	case babysit.IsRefusedStateReason(reason) && !d.refusedHoldLogged:
+		d.refusedHoldLogged = true
+		log.Printf("close-guard: a refused babysit state file is holding the automatic close of ticket windows; " +
+			"find it with cenci babysit list, check it and remove it by hand; cenci close --force bypasses the hold")
+	}
+	return blocked, reason
 }
 
 // killWindowTarget kills processes and then the window off the event loop, both

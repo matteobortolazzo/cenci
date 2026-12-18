@@ -5962,6 +5962,32 @@ func TestStopAndStatusRefuseAnUntrustedStateFileAndLeaveItInPlace(t *testing.T) 
 	}
 }
 
+// A failed Lstat (an unsearchable state directory) keeps BlocksClose fail-open, but
+// stop must keep the possibly live file and fail, not remove it as unreadable.
+func TestStop_AnUnsearchableStateDirectoryKeepsTheFileAndFailsAsUnreadable(t *testing.T) {
+	skipAsRoot(t)
+	dir, path := hostStopFixture(t, "o/r", "42")
+	writeStateFile(t, path, State{Repo: "o/r", PR: "42"})
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err = Stop("42", dir); !errors.Is(err, ErrStateUnreadable) {
+		t.Errorf("Stop = %v, want ErrStateUnreadable", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("state file after Stop = %q, %v; want it kept and unchanged", got, err)
+	}
+}
+
 // #1934: an arm given a relative --dir keeps working and records the absolute path,
 // so the recovery start (which treats a relative recorded directory as gone) can use it.
 func TestArmRecordsAnAbsoluteLaunchDir(t *testing.T) {

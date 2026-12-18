@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
@@ -325,6 +326,48 @@ func TestDaemon_NonBlockingGuardKeepsSessionEndKill(t *testing.T) {
 	}
 	if len(d.pending) != 0 {
 		t.Errorf("pending registry size = %d, want 0 after the kill", len(d.pending))
+	}
+}
+
+// A refused babysit state file holds every automatic close, so the daemon says so
+// whatever -verbose says: once, and again only after the guard cleared (#1985).
+func TestDaemon_RefusedBabysitStateHoldIsLoggedOnceWhateverVerbose(t *testing.T) {
+	stateDir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("elsewhere.json", filepath.Join(stateDir, "abc123-790.json")); err != nil {
+		t.Fatal(err)
+	}
+	_, refused := babysit.BlocksClose("782", "/repo/root", stateDir)
+	if !babysit.IsRefusedStateReason(refused) {
+		t.Fatalf("setup: BlocksClose reason = %q, want the refused-state reason", refused)
+	}
+	d := newTestDaemon(babysitTrackedMock()) // Verbose is off
+	logs := captureLog(t)
+	blocked, reason := true, refused
+	d.closeGuard = func(string) (bool, string) { return blocked, reason }
+	held := func() int { return strings.Count(logs.String(), "refused babysit state") }
+	startTrackedSession(d)
+	d.handleEvent(ipc.HookEvent{EventType: "SessionEnd", SessionID: "sess1", TmuxPane: "%0"})
+	if held() != 1 || !strings.Contains(logs.String(), "cenci babysit list") || !strings.Contains(logs.String(), "--force") {
+		t.Fatalf("pending-close hold: log = %q, want one refused-state line naming cenci babysit list and --force", logs.String())
+	}
+	d.checkCloseGuard("782")
+	reason = "babysit supervising PR #790, CI not green"
+	d.checkCloseGuard("782")
+	reason = refused
+	d.checkCloseGuard("782")
+	if held() != 1 || strings.Contains(logs.String(), "supervising") {
+		t.Errorf("log = %q, want the hold logged once and no line for another reason", logs.String())
+	}
+
+	blocked = false
+	d.checkCloseGuard("782")
+	blocked = true
+	d.checkCloseGuard("782")
+	if held() != 2 {
+		t.Errorf("log = %q, want the hold logged again after the guard cleared", logs.String())
 	}
 }
 

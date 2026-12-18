@@ -118,8 +118,8 @@ const (
 	// armHostSupervisorCap on the host, counting the babysit state directory
 	// plus this daemon's own arms that are spawning but not yet visible. A
 	// re-arm of a (repo, PR) that is already live or spawning is never refused
-	// with it. Carries no counts.
-	ReasonArmSupervisorCapReached = "arm supervisor limit reached"
+	// with it. Carries no counts; the hint covers an unreadable state file that counts.
+	ReasonArmSupervisorCapReached = "arm supervisor limit reached; an unreadable babysit state file for the repo also counts, see cenci babysit list on the host"
 	// ReasonArmSupervisorCountUnavailable is returned when the host babysit
 	// state directory cannot be listed (for example permission denied): the cap
 	// cannot be checked, so the arm is refused rather than guessed

@@ -153,6 +153,11 @@ func printCloseDecisions(w io.Writer, target string, decisions []closecmd.Decisi
 		case closecmd.ActionSkippedBusy:
 			_, _ = fmt.Fprintf(w, "skip %s (%s:%s): status=%s, will retry automatically once the session ends (or use --force now)\n", d.Window.WindowName, d.Window.Session, d.Window.WindowIndex, d.Window.Status)
 		case closecmd.ActionSkippedBabysit:
+			if babysit.IsRefusedStateReason(d.Reason) {
+				// A refused state file never clears by itself, so promise no later close.
+				_, _ = fmt.Fprintf(w, "skip %s (%s:%s): %s — use --force to close it now\n", d.Window.WindowName, d.Window.Session, d.Window.WindowIndex, d.Reason)
+				continue
+			}
 			_, _ = fmt.Fprintf(w, "skip %s (%s:%s): %s — will close once CI passes (or use --force now)\n", d.Window.WindowName, d.Window.Session, d.Window.WindowIndex, d.Reason)
 		}
 	}

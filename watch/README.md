@@ -3669,7 +3669,8 @@ Caveats on the babysit guard:
   file (a symlink, another user's, group- or other-writable or over 4 MiB, #1985):
   it may belong to a live supervisor, so it holds every ticket's close with
   `babysit state refused: ... remove it by hand` (no path; `cenci babysit list`
-  names the file on stderr) until you remove it, and `--force` bypasses it. A
+  names the file on stderr) until you remove it; its skip line ends `use --force to close it now`
+  (no promise of a later close), and `--force` bypasses it. A
   readable state that blocks the ticket is still the reason shown. A machine that never runs
   `cenci babysit` behaves exactly as it did before. This is distinct from a
   *live* supervisor recording CI status `unknown` in the state file — because

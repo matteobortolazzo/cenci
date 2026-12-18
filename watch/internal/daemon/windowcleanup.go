@@ -449,7 +449,7 @@ func (d *Daemon) applyWindowCleanup(res windowCleanupResult) {
 			continue
 		}
 		if d.closeGuard != nil {
-			if blocked, reason := d.closeGuard(c.ticket); blocked {
+			if blocked, reason := d.checkCloseGuard(c.ticket); blocked {
 				if d.cfg.Verbose {
 					log.Printf("window-cleanup: holding %s:%s (%s): %s", c.session, c.windowIndex, c.windowName, reason)
 				}
@@ -489,7 +489,7 @@ func (d *Daemon) applyRetainedClose(c cleanupCandidate) {
 		}
 	}
 	if d.closeGuard != nil {
-		if blocked, reason := d.closeGuard(c.ticket); blocked {
+		if blocked, reason := d.checkCloseGuard(c.ticket); blocked {
 			if d.cfg.Verbose {
 				log.Printf("window-cleanup: holding %s (%q): %s", desc, c.windowName, reason)
 			}
