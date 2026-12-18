@@ -5790,12 +5790,13 @@ func saturatedState(shape stateShape) State {
 //     issues/<pr>/comments), so at most 3,000 distinct live keys across AddressedKeys
 //     and PendingKeys; LaunchedKeys, HeldUntrustedKeys, ActorHeldKeys and the
 //     outstanding ReviewLaunch only ever hold keys from PendingKeys;
-//   - DiscussionRevisions, DiscussionReceipts, UntrustedLaunchCounts and
-//     ConsumedReviewNonces are keyed by discussion comment, so at most 1,000 entries
+//   - DiscussionRevisions, DiscussionReceipts and ConsumedReviewNonces are keyed by
+//     discussion comment, so at most 1,000 entries
 //     (the nonces are pruned to the current receipt comments each complete tick, #1539);
 //   - AutomergeConditions holds at most one entry per stage in automergeStageKeys;
 //   - a complete discussion read prunes every addressed `discussion:` key GitHub no
-//     longer reports, with its DiscussionRevisions and DiscussionReceipts entries;
+//     longer reports, with its DiscussionRevisions and DiscussionReceipts entries
+//     (a comment edited so it no longer qualifies counts as no longer reported);
 //     UntrustedLaunchCounts keeps the pruned key's count, so a key GitHub reports
 //     again stays capped (#1539);
 //   - ActorAttestations is derived: reconcileFeedback drops every entry whose key is
@@ -5803,8 +5804,10 @@ func saturatedState(shape stateShape) State {
 //
 // Not bounded: an addressed comment: or review: key for a comment GitHub no longer
 // reports stays recorded (#885 holds it under review feedback state unknown), so churn
-// on one PR can add those keys beyond the live ceiling. That is not organic, and it is
-// not capped here.
+// on one PR can add those keys beyond the live ceiling. UntrustedLaunchCounts is never
+// pruned (state.go, #1539, #1986): one entry per discussion key a launch ever carried as
+// untrusted, so it can outgrow the live ceiling too; saturatedState fills it at the
+// live ceiling only. Neither growth is organic, and neither is capped here.
 //
 // Measured with every field full width (see saturatedState): the live ceiling comes to
 // 0.93 MiB (about 0.23 of the 4 MiB cap) with 100 attestations, so the cap has roughly

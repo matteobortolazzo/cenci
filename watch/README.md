@@ -4497,7 +4497,10 @@ refused with a fixed reason and the file is kept.
   purged thread — holds indefinitely, whether it was still pending or already
   addressed; merge it manually. The discussion exceptions: a deleted pending PR comment
   holds under `review feedback state unknown` until `cenci babysit resolve` clears it,
-  and a deleted already-addressed one is pruned from state with no hold. An addressed
+  and an already-addressed discussion comment that a complete read no longer reports is pruned
+  from state with no hold. That covers a deleted comment and one edited so it no longer
+  qualifies; if it is restored or reported again it is a new pending key and launches one more
+  review. An addressed
   `comment:`/`review:` key GitHub stops reporting is never pruned and still holds (#885).
 - A `comment:`/`review:` resolution on GitHub (a resolved thread, a dismissed review, a newer
   approval) counts only when its actor passes the actor rule (#862): not the automation login

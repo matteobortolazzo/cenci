@@ -509,11 +509,14 @@ no `gh api graphql` call in a tick.
 An edit to a pending key leaves `launchedFeedbackKeys` (a new episode, so a new launch for
 the new revision). An edit to an addressed key drops its receipt and moves it back to
 pending under `review feedback reopened`. A pending comment GitHub no longer reports holds
-under `review feedback state unknown` until `cenci babysit resolve` clears it (below); a
-deleted already-addressed comment is pruned with no hold on a complete read, together with its
-`discussionRevisions` and `discussionReceipts` entries (not new work; `untrustedLaunchCounts` is
-kept, so a re-reported key stays capped), because `resolve` only accepts pending keys and a hold
-on it would have no recovery. An incomplete read prunes nothing, and an addressed
+under `review feedback state unknown` until `cenci babysit resolve` clears it (below); an
+already-addressed discussion comment that a complete read no longer reports is pruned with no
+hold, together with its `discussionRevisions` and `discussionReceipts` entries. That covers a
+deleted comment and also one edited so it no longer qualifies (for example a first line that makes
+it a cenci banner). It is not new work, and `untrustedLaunchCounts` is kept, so a re-reported key
+stays capped. If the comment is restored or reported again it is a new pending key and launches
+one more review. A hold on it would have no recovery, because `resolve` only accepts pending keys.
+An incomplete read prunes nothing, and an addressed
 `comment:`/`review:` key GitHub stops reporting is never pruned and still holds (#885). A state written before this feature has no discussion
 fields: its seen-set is empty, so on its first tick every non-excluded human discussion comment
 is pending and launches (one burst on upgrade).

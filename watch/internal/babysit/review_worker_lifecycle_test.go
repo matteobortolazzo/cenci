@@ -945,6 +945,12 @@ func TestReviewWorker_DeletedPendingCommentHoldsUntilResolveClearsItAcrossAStop(
 	if cleared.AutomergeReason == reasonReviewStateUnknown || len(cleared.PendingKeys) != 0 || len(cleared.AddressedKeys) != 0 {
 		t.Errorf("after the resolve: reason %q pending %v addressed %v, want the hold cleared and the deleted key pruned", cleared.AutomergeReason, cleared.PendingKeys, cleared.AddressedKeys)
 	}
+	if _, ok := cleared.DiscussionReceipts["discussion:11"]; ok {
+		t.Errorf("receipts %v, want the pruned key's receipt gone", cleared.DiscussionReceipts)
+	}
+	if _, ok := cleared.DiscussionRevisions["discussion:11"]; ok {
+		t.Errorf("revisions %v, want the pruned key's revision gone", cleared.DiscussionRevisions)
+	}
 	if !hasCondition(cleared.AutomergeConditions, "review", true) || cleared.ReviewLaunch != nil {
 		t.Errorf("conditions %v launch %+v, want the review stage passed and the settled launch cleared", cleared.AutomergeConditions, cleared.ReviewLaunch)
 	}
