@@ -446,9 +446,38 @@ fi
 # 0; the Bash arm's per-target loop continues to the next target). A quoted
 # "$SCOPE_ROOT" is matched literally by POSIX sh case patterns, defending
 # against glob metacharacters in the resolved path.
+# The coordinator registers a fingerprint before cenci open. The sandbox
+# propagates the same launch identity to fresh turns and subagents. Keep
+# the bearer value out of argv, diagnostics and the shared checkout.
+REFINE_ONLY=0
+if [ -n "${CENCI_LAUNCH_ID:-}" ] && [ -d "$SCOPE_ROOT/.plans" ]; then
+  if command -v sha256sum >/dev/null; then
+    fp=$(printf %s "$CENCI_LAUNCH_ID" | sha256sum) || guard_block unverifiable/parser
+  else
+    fp=$(printf %s "$CENCI_LAUNCH_ID" | shasum -a 256) || guard_block unverifiable/parser
+  fi
+  fp=${fp%% *}
+  case "$fp" in *[!0-9a-f]*) guard_block unverifiable/parser ;; esac
+  [ "${#fp}" = 64 ] || guard_block unverifiable/parser
+  marker="$SCOPE_ROOT/.plans/.worker-$fp"
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] || guard_block policy/assignment
+    stage=$(jq -ser 'if length == 1 then .[0].stage else error("invalid") end' "$marker") ||
+      guard_block policy/assignment
+    case "$stage" in
+      refine) REFINE_ONLY=1 ;;
+      implement|address-review|review|ci-repair|merge-repair) ;;
+      *) guard_block policy/assignment ;;
+    esac
+  fi
+fi
+
 scope_precheck() {
   if [ "$SCOPE_ROOT_OK" -eq 0 ]; then
     guard_block unverifiable/scope
+  fi
+  if [ "$REFINE_ONLY" = 1 ]; then
+    case "$1" in "$SCOPE_ROOT"/.worktrees/*) guard_block policy/assignment ;; esac
   fi
   case "$1" in
     "$SCOPE_ROOT" | "$SCOPE_ROOT"/*) return 0 ;;
@@ -1010,6 +1039,13 @@ if [ -n "$FILE_PATH" ]; then
   fi
   guard_block policy/main
 elif [ -n "$TOOL_COMMAND" ]; then
+  if [ "$REFINE_ONLY" = 1 ]; then
+    if printf '%s\n' "$TOOL_COMMAND" | grep -E 'worktree[[:space:]]+add|pipeline[[:space:]]+(prepare|plan|execute|finalize)([[:space:]]|$)|run-gate[.]sh|bootstrap-worktree[.]sh|cenci run implement' >/dev/null; then
+      guard_block policy/assignment
+    else
+      [ "$?" = 1 ] || guard_block unverifiable/parser
+    fi
+  fi
   # Bash arm (#795): see the header comment's "Symmetric out-of-repo-root
   # policy" (#1072) note for the SCOPE_ROOT scoping rationale, shared with the
   # Write|Edit arm above.

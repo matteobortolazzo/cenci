@@ -1,8 +1,8 @@
 ---
 name: orchestrate
 description: "Use when the user delegates a cenci issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized."
-compatibility: Requires cenci and an interactive Claude Code or Codex session.
-argument-hint: "[issue|pr] <number> [goal and constraints]"
+compatibility: Requires cenci, Node 18+, Herdr Core and an interactive Claude Code or Codex session.
+argument-hint: "[issue|pr|milestone] <number> [goal and constraints]"
 user-invocable: true
 model: fable
 allowed-tools: Read, Grep, Glob, AskUserQuestion, Bash(git worktree list:*), Bash(git status:*), Bash(git remote get-url:*), Bash(gh issue view:*), Bash(gh pr view:*), Bash(gh pr list:*), Bash(gh pr checks:*), Bash(cenci status:*), Bash(cenci pipeline plan-check:*), Bash(cenci babysit status:*), Bash(cenci babysit list --json)
@@ -25,13 +25,12 @@ merge as soon as its gates pass. Use `AskUserQuestion` immediately for
 questions or confirmations only the user can resolve, including recovery.
 If unavailable, return the proposed answer and blocker.
 
-For **Open a worker**, use the installed helper and approved access choice.
-Follow the shared instructions and use tmux for any stage that can arm
-`babysit`. This direct PTY example is for refinement only.
-
-```bash
-bash "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" claude standard
-```
+For **Open a worker**, follow the shared Herdr Core procedure. Use the
+installed `scripts/route.mjs` with `scripts/herdr.mjs` to bind each assignment before launch and
+open the audited worker through `scripts/open.sh`. Keep **Context budgets**
+and the foreground loop active through approvals. Load the assigned
+worker client's instructions even when the coordinator uses another client.
+The following examples apply only to Claude workers.
 
 Give the worker the **L stories** rule with every refinement and planning
 request, including lean runs that can continue without a prompt.

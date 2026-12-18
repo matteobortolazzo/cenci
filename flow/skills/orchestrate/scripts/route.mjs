@@ -1,0 +1,194 @@
+// Host coordinator and worker gates. Dispatchers never infer consent from
+// process state. All decisions are re-derived from the shared checkout.
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { refinementStatus } from '../../../codex/checkpoint.mjs';
+import { core, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
+  saveTerminal, send, terminalName } from './herdr.mjs';
+import { agent, assignment, bind, checkLaunch, command, createRecord, fingerprint, header, nonce, plans,
+  readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const workerAgent = (r, stage) => stage === 'refine' ? r.refiner : r.implementer;
+const kind = stage => prStages.includes(stage) ? 'pr' : 'issue';
+let main;
+
+function checkRefinement(r) {
+  if (r.refiner === 'codex') {
+    const status = refinementStatus(main, r.id);
+    if (status === 'planned') return 'await-human-apply';
+    if (status === 'needs-input') return 'needs-input';
+    if (status !== 'complete') return 'wait';
+  } else {
+    // Claude has no Codex checkpoint. The coordinator records read-back
+    // only after checking the exact saved proposal and its native links.
+    const receipt = readRecord(path.join(plans(main), '.refined-' + r.run));
+    if (!receipt) return 'wait';
+    requireValid(receipt.run === r.run);
+  }
+  const issue = JSON.parse(command('gh', ['issue', 'view', r.id, '--repo', r.repo, '--json', 'number,state,labels'], main));
+  requireValid(issue.number === Number(r.id) && issue.state === 'OPEN'
+    && issue.labels.some(label => label.name === 'Refined'));
+  return r.first === 'refine-only' ? 'done' : 'implement';
+}
+
+function poll(id) {
+  try {
+    const r = assignment(main, id);
+    const action = r.first === 'implement' ? 'implement' : checkRefinement(r);
+    return { id, action, agent: workerAgent(r, action === 'implement' ? 'implement' : 'refine') };
+  } catch {
+    return { id, action: 'hold' };
+  }
+}
+
+// A bounded wait returns control for prompt checks even on a quiet milestone.
+// Both pending states remain live. A blocked or ready sibling wakes the batch.
+async function wait(ids, pending) {
+  const deadline = Date.now() + 30000;
+  while (true) {
+    const rows = ids.map(poll);
+    if (Date.now() >= deadline || rows.some(row => row.action !== pending)) return rows;
+    await sleep(2000);
+  }
+}
+
+function worker(id, stage, client, required = true) {
+  requireValid(['refine', 'implement', ...prStages].includes(stage) && agent(client));
+  if (stage === 'merge-repair') requireValid(client === 'claude');
+  const r = assignment(main, id, kind(stage), required);
+  checkLaunch(main, r, stage, client);
+  if (!r) return 'standalone';
+  requireValid(client === workerAgent(r, stage));
+  if (stage === 'refine') requireValid(r.first !== 'implement');
+  if (stage === 'implement') requireValid(r.first === 'implement' || checkRefinement(r) === 'implement');
+  return r;
+}
+
+function open(id, stage, access) {
+  requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
+  requireValid(['standard', 'openai', 'azure', 'both'].includes(access));
+  const client = workerAgent(assignment(main, id, kind(stage)), stage);
+  const r = worker(id, stage, client);
+  // One live terminal per assignment. A lost response must be reconciled
+  // by name, never retried with a fresh name.
+  const name = terminalName(r);
+  const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
+    '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage));
+  requireValid(/^t[a-z0-9]+$/.test(result.address));
+  return saveTerminal(main, inspect(r, stage, result.address));
+}
+
+function terminal(id, handle) {
+  const rec = loadTerminal(main, id, handle);
+  const r = assignment(main, id, kind(rec.stage));
+  const current = inspect(r, rec.stage, rec.address);
+  requireValid(JSON.stringify(current) === JSON.stringify(rec));
+  return current.address;
+}
+
+function checkProposal(workflow, target, attachment) {
+  const proposal = fs.readFileSync(0);
+  requireValid(proposal.length <= (1 << 20));
+  validatePlan(main, workflow, target, proposal.toString());
+  if (attachment !== undefined) {
+    requireValid(path.isAbsolute(attachment) && fs.realpathSync(attachment) === attachment);
+    const fd = fs.openSync(attachment, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = fs.fstatSync(fd);
+      requireValid(stat.isFile() && stat.size === proposal.length && fs.readFileSync(fd).equals(proposal));
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return 'persist-only';
+}
+
+function cli([op, ...args]) {
+  const [a, b, c, d] = args;
+  const count = n => requireValid(args.length === n);
+  if (op === 'budget') {
+    count(3);
+    const limits = { refine: 24000, plan: 32000, implement: 48000, review: 24000, repair: 16000 };
+    requireValid(Object.hasOwn(limits, a) && /^\d{1,9}$/.test(b) && /^[1-9]\d{0,8}$/.test(c));
+    return Number(b) >= Math.min(limits[a], Number(c) / 2) * 0.8 ? 'handoff' : 'continue';
+  }
+  const git = fs.realpathSync(command('git', ['rev-parse', '--path-format=absolute', '--git-common-dir']));
+  requireValid(path.basename(git) === '.git');
+  main = path.dirname(git);
+  switch (op) {
+    case 'bind':
+      count(4);
+      requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
+      return bind(main, a, b, c, d);
+    case 'header':
+      count(2);
+      return header(main, a, b);
+    case 'check':
+      requireValid(args.length === 2 || args.length === 3);
+      return checkProposal(a, b, c);
+    case 'poll':
+      requireValid(args.length > 0 && args.every(ticket));
+      return args.map(poll);
+    case 'wait':
+    case 'wait-apply':
+      requireValid(args.length > 0 && args.every(ticket));
+      return wait(args, op === 'wait' ? 'wait' : 'await-human-apply');
+    case 'refined': {
+      count(1);
+      const r = worker(a, 'refine', 'claude');
+      requireValid(!process.env.CENCI_SANDBOX);
+      createRecord(path.join(plans(main), '.refined-' + r.run), { run: r.run });
+      return poll(a);
+    }
+    case 'worker':
+      count(3);
+      return worker(a, b, c, false);
+    case 'register': {
+      requireValid(args.length === 3 || (args.length === 4 && d === 'herdr'));
+      requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
+      const r = worker(a, b, c);
+      const launch = nonce();
+      createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)), { stage: b, run: r.run, id: a, agent: c });
+      if (d === 'herdr') registerTerminal(main, r, b, fingerprint(launch));
+      return launch; // captured only by open.sh, never included in the terminal receipt
+    }
+    case 'open':
+      count(3);
+      return open(a, b, c);
+    case 'inspect':
+      count(2);
+      return terminal(a, b);
+    case 'recover':
+      count(2);
+      requireValid(!process.env.CENCI_SANDBOX);
+      return recover(main, assignment(main, a, kind(b)), b);
+    case 'finished':
+    case 'exit':
+    case 'send': {
+      count(2);
+      const { stage } = loadTerminal(main, a, b);
+      const r = assignment(main, a, kind(stage));
+      if (op === 'finished') return finished(main, r, b);
+      return send(main, r, stage, workerAgent(r, stage), b, op === 'exit');
+    }
+    case 'read': {
+      count(2);
+      const address = terminal(a, b);
+      const screen = core('read', address, '--lines', '20');
+      requireValid(terminal(a, b) === address);
+      return screen;
+    }
+    default: throw new Error('unknown action');
+  }
+}
+
+try {
+  const result = await cli(process.argv.slice(2));
+  console.log(typeof result === 'string' ? result : JSON.stringify(result));
+} catch {
+  console.error('orchestrate: cannot verify assignment, approval or worker. Reconcile before retrying.');
+  process.exitCode = 2;
+}

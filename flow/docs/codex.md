@@ -30,8 +30,9 @@ In a host Astra session, `$cenci:orchestrate issue 42 through merge and pull`
 delegates routine answers, eligible L and split decisions, and the permitted
 merge to the [temporary coordinator](../README.md#temporary-workflow-coordinator).
 It follows pending checks and tells you immediately when a step needs you.
-Its sandbox session still needs human approval, same-session persist and
-fresh apply as described below.
+Each Codex planning worker still needs human approval, same-session persist
+and a fresh human-issued apply. The coordinator stays active in the foreground
+on Herdr while you approve and follows eligible independent work.
 
 The staged procedures are under active development. Their intended interactive contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
 without mutations. A persist step then writes the plan artifact and its checkpoint, and a
@@ -132,7 +133,21 @@ cenci run implement apply 42 --agent codex
 1. `cenci run implement 42 --agent codex` starts Codex in Default mode. The procedure refuses (see the self-check line below) and tells you to resend with `/plan`.
 2. `/plan $cenci:implement 42` plans in Plan mode. It asks the material questions and makes no project or GitHub mutation.
 3. After you approve the plan, `$cenci:implement persist 42`, sent in Default mode in the same session, writes only the plan artifact and the checkpoint (the artifact's path and sha256 digest) and prints the `apply` command. It makes no claim, label, worktree or GitHub write. Persist first checks that this session holds a Plan-mode-approved plan for the workflow and target, and checks for an existing checkpoint before it writes anything: a run in flight (checkpoint `status` `running` or `needs-input`) is refused with its resume `apply` command, plus a note that if that `apply` stops on `verify`, you can discard the run with `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" clear <ckpt> <wf> <target>` and re-plan (`<ckpt>` is `.cenci/checkpoints/<wf>-<target>.json`). Any other `status`, an unrecognised legacy v1 status included, is refused as in flight the same way. When `apply` reaches its successful end it marks a finished run `complete`, so planning the same target again is accepted. A `planned` or `complete` checkpoint is replaced by a later persist, but the replacing `clear` runs only after the new artifact is written and digested (and after a second check that the checkpoint is still `planned` or `complete`), so a plan that fails its artifact check leaves the existing checkpoint untouched. In the native Codex 0.171.0 interactive record the interactive `persist` positive path was not exercised: the guard canary refused first (the fixture was under `/tmp`) and nothing was written, so a successful interactive `persist` is not verified.
-4. `cenci run implement apply 42 --agent codex`, or `$cenci:implement apply 42` in the same session, starts a fresh process. It runs `require-runtime.sh`, then `checkpoint.mjs verify`, and only then makes the workflow's mutations, resuming from the checkpoint's recorded gate: it never recreates a recorded worktree, re-applies a label or reopens a PR. The native Codex 0.171.0 run recorded `ok` for a new-process `apply` on a runner-persisted artifact and checkpoint: the checkpoint advanced past `planned` (status `needs-input`, phase `tests`).
+4. Start a fresh process yourself with `cenci run implement apply 42 --agent codex`, or enter `$cenci:implement apply 42` in a fresh Codex session. It runs `require-runtime.sh`, then `checkpoint.mjs verify`, and only then makes the workflow's mutations, resuming from the checkpoint's recorded gate: it never recreates a recorded worktree, re-applies a label or reopens a PR. The native Codex 0.171.0 run recorded `ok` for a new-process `apply` on a runner-persisted artifact and checkpoint: the checkpoint advanced past `planned` (status `needs-input`, phase `tests`).
+
+Check the `CENCI-HANDOFF` line inside the proposal before approval. It
+identifies the workflow, target, run, assigned agents, persist phase and
+permitted writes. The next agent acts only after verified apply. A generic
+prompt to implement `approved-plan.md` can only request persistence. If
+Codex loses the original approval context, stop and re-plan in Plan mode.
+Never use an attachment to reconstruct consent. The client may open a
+fresh turn with different instructions, so prefer explicit persist.
+
+For example, with Codex refining and Claude implementing issue 42, persist
+with `$cenci:refine persist 42` and issue `$cenci:refine apply 42` yourself
+in the verified fresh Codex worker. Only that apply can publish the approved
+refinement. The coordinator verifies the saved issue before handing planning
+to Claude. Source implementation keeps its own approval gates.
 
 Each workflow uses its own target, artifact and `apply` command. Artifacts live under `.plans/` (gitignored, local to the checkout). Paths are stored repo-relative and resolved against the main checkout of the current environment, so host and sandbox behave the same.
 
@@ -164,6 +179,7 @@ The Plan-mode self-check applies to the planning request only. `persist` and `ap
   - `plan artifact missing; plan in Plan mode, then persist`
   - `plan artifact unreadable; plan in Plan mode, then persist again to rewrite it`
   - `plan artifact changed since approval (digest mismatch); plan in Plan mode, then persist again`
+  - `missing or conflicting plan handoff; check the agent assignment and re-plan` (includes older artifacts without a handoff line). Preserve in-flight work and reconcile the assignment before discarding a checkpoint. Do not edit the header by hand.
 - Native result (Codex 0.171.0) for that last stop: a new-process `apply` on a tampered artifact is `FAIL`, because the digest-mismatch line was not printed (the run said `.plans/native-note.md` had changed since approval, with different wording), and its zero-writes row is `inconclusive`: nothing changed, but nothing shows the apply refused ([#1585](https://github.com/matteobortolazzo/cenci/issues/1585)). That result predates the procedure change in #1585, and a new native run is needed to re-judge it.
 - A malformed checkpoint, an unknown `schemaVersion` or an invalid field also exits 2, and a usage mistake (`verify requires <workflow> <target>`, `verify takes no <phase>`, `digest requires <plan-path>`, `too many arguments`) exits 2.
 

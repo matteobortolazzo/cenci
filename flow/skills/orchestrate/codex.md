@@ -20,14 +20,12 @@ prompts yourself, including eligible L and split choices. Execute an authorized
 merge as soon as its gates pass. Surface human-only actions immediately in
 the root conversation through the client's available user-input mechanism.
 
-For **Open a worker**, use the installed `scripts/open.sh` and approved access
-choice. Follow the shared instructions and use tmux for any stage that can
-arm `babysit`. Make sure the user can reach the session for approval.
-This direct PTY example is for refinement only.
-
-```bash
-bash "${PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" codex standard
-```
+For **Open a worker**, follow the shared Herdr Core procedure. Use the
+installed `scripts/route.mjs` to bind each assignment before launch and
+open the audited worker through `scripts/open.sh`. Keep **Context budgets**
+and the foreground loop active through approvals. Load the assigned
+worker client's instructions even when the coordinator uses another client.
+The following examples apply only to Codex workers.
 
 Give the worker the **L stories** rule with every refinement and planning
 request. Keep Plan mode read-only during sizing recovery too.
@@ -39,8 +37,11 @@ sizing decisions are reserved. At the verified Codex prompt enter
 `/plan $cenci:address-review 73` for the selected stage. For draft-only
 publication use the command in **Hand off a draft** instead.
 
-Follow the `codex-runtime` **Approved-plan handoff**. Return the plan to the human for
-review and the same-session Default-mode `persist` turn. Only a human issues
+Follow the `codex-runtime` **Approved-plan handoff**. Verify the complete
+`CENCI-HANDOFF` line inside the proposal before presenting it. Give the
+human the explicit same-session Default-mode `persist` command. Never
+recommend a generic implementation button or infer retained context from
+its wording. Only a human issues
 the fresh `apply` for that verified checkpoint. Give the exact next invocation
 and session at each handoff. Never synthesize a user turn, edit authorization
 or reuse the host canary in the sandbox. Observe an existing authorized dispatch

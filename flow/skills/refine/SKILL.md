@@ -47,6 +47,31 @@ Split `$ARGUMENTS` into:
 
 **Shell rules**: Read the `shell-rules` skill before running any `gh` commands (covers heredoc temp-file pattern).
 
+**Worker assignment.** Before any delegation or mutation resolve the physical
+main checkout from the parent of the absolute Git common directory. Inspect
+`.plans/.orchestrate-issue-<id>.json` there without following a symlink.
+Only verified absence on a standalone request skips the helper. Stop on
+any probe failure, linked path or ambiguous result. For a record or a
+coordinated request run the installed helper:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> refine claude
+```
+
+Require exit 0 and a binding for this repo, ticket, run and Claude refiner.
+Reject `standalone` or any mismatch. Recheck before writing and after any
+context reset or target change, including sizing recovery. This overrides
+same-session recovery. Return work assigned elsewhere to the coordinator.
+Refinement ends with verification of the saved issue. Never start a worktree
+or implementation from a refinement approval.
+
+For bound work apply **Context budgets** in
+`orchestrate/references/coordinate.md` before gathering or resuming. Use a
+bounded refiner, incremental reads and compact evidence references. On a
+budget handoff stop with the verified decisions, remaining scope and next
+gate. Preserve every required check and never treat a partial proposal as
+approved.
+
 **Fetch the ticket:**
 Extract owner/repo from `git remote get-url origin` (e.g. `git@github.com:owner/repo.git` → `owner/repo`).
 

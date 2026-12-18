@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# Drive the complete launcher in a disposable checkout, with stub Core and cenci.
+set -euo pipefail
+here="$(dirname "${BASH_SOURCE[0]}")" || exit 2
+python3 - "$here/../skills/orchestrate/scripts/route.mjs" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+route = Path(sys.argv.pop()).resolve()
+
+
+class Herdr(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.env = dict(PATH=f"{self.root}:" + os.environ["PATH"], HOME=str(self.root))
+        self.invoke("git", "init", "-q")
+        self.invoke("git", "remote", "add", "origin", "https://github.com/org/demo.git")
+        run = json.loads(self.cli("bind", "42", "refine", "codex", "claude"))["run"]
+        self.live = dict(address="t1", pid=os.getpid(), name="cenci-" + run[:20],
+                         created_ms=1234567, state="live")
+        self.save()
+        self.stub("tmux", "touch forbidden; exit 1")
+        self.stub("herdr-core", """
+case "$1" in
+  run)
+    shift
+    while [ "$1" != '--' ]; do
+      if [ "$1" = --name ]; then [ "$2" = "$NAME" ]; fi
+      shift
+    done
+    shift
+    if [ ! -f skip-audit ]; then
+      HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/tmp/fake TMUX=stale TMUX_PANE=stale "$@"
+    fi
+    echo '{"address":"t1"}' ;;
+  get) [ "$2" = t1 ] || [ "$2" = "$NAME" ]; cat terminal ;;
+  read) echo 'verified prompt'; if [ -f change ]; then echo '{}' > terminal; fi ;;
+  send)
+    [ "$2" = --if ] && [ "$3" = idle ] && [ "$4" = -- ] && [ "$5" = t1 ] &&
+      [ "$#" = 6 ] || exit 2
+    [ ! -f busy ] || exit 1
+    printf '%s' "$6" > sent ;;
+  *) exit 2 ;;
+esac
+""")
+        self.env["NAME"] = self.live["name"]
+        self.env["AUDIT"] = json.dumps({
+            "basis": "planned", "agent": "codex", "scope": "repo", "repoRoot": str(self.root),
+            "workspace": {"hostPath": str(self.root), "containerPath": "/workspace", "readOnly": False},
+            "mounts": [{"kind": "workspace", "source": str(self.root),
+                        "destination": "/workspace", "readOnly": False}],
+            "env": [], "forwardedEnv": [], "boundaryWeakenings": [],
+            "azureCredentials": {"staged": False, "reason": "not-requested"},
+            "credentialSources": [{"type": "azure", "staged": False}],
+        })
+        self.stub("cenci", """
+case "$1" in
+  audit) [ -z "${TMUX:-}${TMUX_PANE:-}${CENCI_LAUNCH_ID:-}" ] || exit 1; echo "$AUDIT" ;;
+  open)
+    [ "$2" = "${EXPECT:-xa}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
+    if [ -n "${ROUTE:-}" ]; then
+      CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker 42 "$STAGE" "$CLIENT" > verified
+    fi
+    touch opened ;;
+  *) exit 2 ;;
+esac
+""")
+
+    def stub(self, name, body):
+        file = self.root / name
+        file.write_text("#!/bin/sh\nset -eu\n" + body)
+        file.chmod(0o700)
+
+    def save(self, **kw):
+        (self.root / "terminal").write_text(json.dumps({**self.live, **kw}))
+
+    def invoke(self, *args, data="", ok=True):
+        p = subprocess.run(args, cwd=self.root, env=self.env, input=data, text=True, capture_output=True)
+        self.assertEqual(p.returncode == 0, ok, (args, p.stderr))
+        self.assertFalse((self.root / "forbidden").exists())
+        if not ok:
+            self.assertEqual(p.stdout, "")
+        return p.stdout.strip()
+
+    def cli(self, *args, **kw):
+        return self.invoke("node", route, *args, **kw)
+
+    def open(self, **kw):
+        return self.cli("open", "42", "refine", "standard", **kw)
+
+    def test_actual_launcher_recovery_input_and_new_generation(self):
+        h = self.open()
+        self.assertTrue((self.root / "opened").exists())
+        self.assertEqual(self.cli("recover", "42", "refine"), h)
+        self.assertEqual(self.cli("inspect", "42", h), "t1")
+        self.assertEqual(self.cli("read", "42", h), "verified prompt")
+        self.cli("recover", "42", "implement", ok=False)
+        text = "/plan $cenci:refine 42 Apply orchestrate L stories. $(touch forbidden)"
+        self.cli("send", "42", h, data=text)
+        self.assertEqual((self.root / "sent").read_text(), text)
+        self.cli("exit", "42", h)
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+        self.cli("finished", "42", h, ok=False)
+        self.save(state="finished")
+        self.assertEqual(self.cli("finished", "42", h), "finished")
+        self.cli("recover", "42", "refine", ok=False)
+        self.save(created_ms=1234568)
+        self.cli("finished", "42", h, ok=False)
+        second = self.open()
+        self.assertNotEqual(second, h)
+        self.assertEqual(self.cli("recover", "42", "refine"), second)
+        self.cli("send", "42", h, data="stale", ok=False)
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_approval_then_fresh_apply_then_claude_without_tmux(self):
+        self.env.update(ROUTE=str(route), STAGE="refine", CLIENT="codex")
+        checkpoint = route.parents[3] / "codex/checkpoint.mjs"
+        def ck(action, *args):
+            return self.invoke("node", checkpoint, action, ".cenci/checkpoints/refine-42.json",
+                               "refine", "42", *args)
+        def close(h):
+            self.cli("exit", "42", h)
+            self.save(state="finished", created_ms=self.live["created_ms"])
+            self.cli("finished", "42", h)
+            self.live["created_ms"] += 1
+            self.save()
+
+        h = self.open()
+        self.cli("send", "42", h, data="/plan $cenci:refine 42 Apply orchestrate L stories.")
+        approved = self.cli("header", "refine", "42") + "\nScope and acceptance criteria\n"
+        attachment = self.root / "approved-plan.md"
+        attachment.write_text(approved)
+        self.assertEqual(self.cli("check", "refine", "42", attachment, data=approved), "persist-only")
+        rel = ".plans/codex/refine-42.md"
+        (self.root / rel).parent.mkdir()
+        (self.root / rel).write_text(approved)
+        digest = self.invoke("node", checkpoint, "digest", rel)
+        ck("init", "planned", "--plan-path", rel, "--plan-digest", digest)
+        self.assertEqual(json.loads(self.cli("poll", "42"))[0]["action"], "await-human-apply")
+        self.cli("open", "42", "implement", "standard", ok=False)
+        close(h)
+
+        fresh = self.open()
+        self.assertNotEqual(h, fresh)
+        self.cli("send", "42", fresh, data="$cenci:refine apply 42", ok=False)
+        # Simulate the human apply worker's checkpoint and the GitHub read-back.
+        ck("verify")
+        ck("advance", "apply")
+        self.stub("gh", """echo '{"number":42,"state":"OPEN","labels":[{"name":"Refined"}]}'""")
+        ck("complete", "apply")
+        close(fresh)
+        self.assertEqual(json.loads(self.cli("poll", "42"))[0],
+                         dict(id="42", action="implement", agent="claude"))
+        self.assertFalse((self.root / ".worktrees").exists())
+        self.env.update(CLIENT="claude", STAGE="implement", EXPECT="cf",
+                        AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        impl = self.cli("open", "42", "implement", "standard")
+        self.assertEqual(json.loads((self.root / "verified").read_text())["implementer"], "claude")
+        self.cli("send", "42", impl, data="/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.")
+        self.assertTrue((self.root / "sent").read_text().startswith("/cenci:implement 42 --orchestrated=new"))
+
+    def test_reject_unsafe_input_or_changed_identity(self):
+        h = self.open()
+        for text in ("", "one\ntwo", "one\rtwo", "\x1b[A", "/plan $cenci:implement 42",
+                     "$cenci:refine apply 42", "/plan $cenci:refine 43"):
+            self.cli("send", "42", h, data=text, ok=False)
+        for changes in (dict(name="changed"), dict(created_ms=1234568), dict(state="lost"),
+                        dict(address="remote/t1"), dict(pid=os.getppid())):
+            self.save(**changes)
+            self.cli("send", "42", h, data="no", ok=False)
+            self.cli("inspect", "42", h, ok=False)
+        self.save()
+        (self.root / "busy").touch()
+        self.cli("send", "42", h, data="no", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        (self.root / "change").touch()
+        self.cli("read", "42", h, ok=False)
+
+    def test_no_input_before_audited_registration(self):
+        (self.root / "skip-audit").touch()
+        h = self.open()
+        self.cli("send", "42", h, data="no", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+
+    def test_claude_implementation_requires_coordinated_control(self):
+        run = json.loads(self.cli("bind", "43", "implement", "codex", "claude"))["run"]
+        self.env.update(EXPECT="cf", NAME="cenci-" + run[:20],
+                        AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        self.save(name=self.env["NAME"])
+        h = self.cli("open", "43", "implement", "standard")
+        for text in ("/cenci:implement 43", "/cenci:implement 43 --orchestrated=short",
+                     "/plan $cenci:implement 43", "/cenci:refine 43", "/cenci:implement 42 --orchestrated=new"):
+            self.cli("send", "43", h, data=text, ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        text = "/cenci:implement 43 --orchestrated=new Apply orchestrate L stories."
+        self.cli("send", "43", h, data=text)
+        self.assertEqual((self.root / "sent").read_text(), text)
+
+    def test_review_and_ci_repair_use_bound_herdr_client_and_keep_stage(self):
+        run = json.loads(self.cli("bind", "44", "address-review", "claude", "codex"))["run"]
+        self.env.update(NAME="cenci-" + run[:20])
+        for generation, stage in enumerate(("review", "ci-repair", "address-review"), 1):
+            self.save(name=self.env["NAME"], created_ms=1000 + generation)
+            h = self.cli("open", "44", stage, "standard")
+            self.cli("send", "44", h, data="/cenci:merge-repair 44", ok=False)
+            prefix = "/plan " if stage == "address-review" else ""
+            text = prefix + "$cenci:" + stage + " 44"
+            self.cli("send", "44", h, data=text)
+            self.assertEqual((self.root / "sent").read_text(), text)
+        self.cli("open", "44", "merge-repair", "standard", ok=False)
+        self.assertFalse((self.root / "forbidden").exists())
+
+    def test_reject_failed_audit_without_opening_client(self):
+        self.env["AUDIT"] = "{}"
+        self.open(ok=False)
+        self.assertFalse((self.root / "opened").exists())
+
+
+unittest.main()
+PY

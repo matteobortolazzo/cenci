@@ -2,6 +2,32 @@
 
 Planning-request Plan-mode self-check first for interactive requests: before any other interactive planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/<ticket>-<slug>.md`, target `<ticket>`, or the task slug as target in ticketless mode, where the artifact keeps the ticketless plan file name). A validated `--plan-only` dispatch takes the finite branch immediately below instead and never returns to the interactive procedure.
 
+**Worker assignment.** After the applicable dispatcher refusals and runtime
+preflight (including checkpoint verification on apply), before delegation,
+canary or writes, check every numeric ticket in planning, persist, apply
+and dispatched plan-only. Use the actual client even if an attachment names
+another implementer.
+
+```bash
+node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> implement codex
+```
+
+Require exit 0. Only an independent request with no binding may return
+`standalone`. For coordination require the same repo, ticket, run and
+Codex implementer. Make no changes on a mismatch, missing evidence,
+or dispatch for a bound ticket. Recheck after context changes, before
+worktree or baseline operations and at publication. Assignment overrides
+inline sizing recovery. If another agent or target is needed, follow
+**Release the stopped implementation issue** and return the packet to the
+coordinator without starting refinement.
+
+For bound runs apply **Context budgets** in
+`orchestrate/references/coordinate.md` before loading context, starting a
+phase or resuming a lane. Default to bounded subagents with narrow path
+lists, incremental reads and compact evidence. Treat a budget handoff as
+`Context: low` immediately. Preserve gate evidence and remaining scope.
+Follow the split stop on apply and make no writes during planning.
+
 ## Dispatched plan-only
 
 The implement dispatcher admits this branch only in verified Default mode.
@@ -294,6 +320,7 @@ Guard canary preflight (ticket and ticketless apply alike; ticketless mode skips
 - Attach routes apply only when `pipeline.worktreeRegistered` is true; when it is false no resume route is taken and the worktree step follows its gone/leftover handling.
 - PR stop: for `finalized` with a `prUrl`, print `#<id> already has PR <prUrl> — nothing to resume` and end the run, noting that the plan-file archive and the `cenci babysit` arm may not have run for that PR.
   A draft handoff has no automatic or suggested manual arm. Leave any missing steps for host verification.
+  For a bound run, return the existing PR to its foreground coordinator without an arm.
 - Unknown-stage stop: for any other value, print `Unknown pipeline stage <stage> for #<id> — not resuming`, then every `warnings[]` entry, and end the run; a missing or unreadable stage renders as `(missing)`.
 - Both stops run before the plan registration step and touch nothing: no transition, no checkpoint advance, no worktree call and no label write.
 - The crashed run's uncommitted changes are kept: the root agent and every worker never stash, reset, check out over or discard them.
@@ -572,7 +599,8 @@ A nested `docs/**/*.md` path that `discover` printed as an `owner:` line or `men
 In default mode, including an unresolved policy, a docs status second line starting with `docs: error` adds `Documentation status: <the entire second line>` to the PR body's notes, so every `; `-joined reason survives; an unresolved policy also adds its explicit policy-unresolved note.
 When the docs status file is lost, absent, unreadable or malformed (first line not exactly one of `policy: minimal`, `policy: default` or `policy: unresolved`, or `policy: minimal` with no second line starting `docs: `), re-run the resolver and read stdout only: exactly `default` keeps `Documentation updated`; `minimal` or any unresolved result renders an unchecked `docs: unknown (<why>)` line, `docs: unknown (status file malformed …)` for a malformed file, and a docs status line is never written from memory.
 
-Before any ticket publication, including retries, apply **Draft safeguards**
+Before any ticket publication, including retries, recheck **Worker assignment**
+and apply **Draft safeguards**
 in `phases/phase-9-pr.md` using this client's helper root. On draft recovery
 require `draft-handoff.sh worker` with the source ticket and expected URL
 before any recovery writes, including rebase and grant changes. Any failure
@@ -737,6 +765,16 @@ any errors. In normal mode require a fresh read of the same PR with
 `isDraft` explicitly false before arming. On any failed check or transition
 block the `pr` checkpoint and stop. A verified draft ends here with the
 normal checkpoint completion and no supervisor.
+
+**Herdr coordinator return.** For a bound non-draft ticket, including recovery,
+repeat the assignment check and require the same run. Keep both size and
+pending-row hold rechecks above. Verify the open PR, actual head and source
+link. Report the URL, head, holds and existing supervision to the active
+foreground coordinator. Never assume a persistent supervisor. On this path
+never arm or recommend arming. After verified transfer use Phase 9's **Labels**
+transition last, verify the result and complete the checkpoint. If transfer,
+verification or labeling fails, report the PR and block at `pr`. End here.
+Only standalone runs use the arm instructions below.
 
 As the final step once the complete step has run (babysit is outside the goal objective), hand the open PR to the persistent supervisor so it carries the PR to merge and does
 the final `In Review` → `Implemented` relabel: resolve the watch interval from
