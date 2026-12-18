@@ -35,10 +35,14 @@ Real-Git fixtures that compare complete filesystem snapshots must disable both
 `maintenance.auto` and `gc.auto` before the first Git operation, including setup
 of bare origins, and carry those settings into child commands. Automatic
 maintenance can outlive a fixture's commit or push and remove
-`.git/objects/maintenance.lock` during a no-write assertion. Use the shared
-`wtGitConfigEnv` pattern in `worktrees_cmd_test.go`; keep the complete snapshot
-assertions, and use real maintenance/GC pressure plus enabled positive controls
-to verify the fixture stays stable.
+`.git/objects/maintenance.lock` during a no-write assertion. The rule also
+covers fixtures that backdate or break worktree records (for example a
+`gitdir` pointing at a missing path): a detached `git worktree prune` started
+by maintenance removes such a record before the test reads it (#1990). Use the
+shared `wtGitConfigEnv` pattern in `worktrees_cmd_test.go`; a second user is
+`isolateGit` in `internal/worktreeclean/fixtures_test.go`. Keep the complete
+snapshot assertions, and use real maintenance/GC pressure plus enabled positive
+controls to verify the fixture stays stable.
 
 ## Ambient config-dir isolation via XDG_CONFIG_HOME
 

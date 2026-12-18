@@ -3,6 +3,7 @@ package worktreeclean
 import (
 	"bytes"
 	"context"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
@@ -35,7 +36,13 @@ var repoLocationVars = []string{
 }
 
 // isolateGit keeps real-git fixtures independent of the developer's gitconfig
-// and ambient repo-location variables.
+// and ambient repo-location variables. It also turns off automatic maintenance
+// (maintenance.auto) and automatic garbage collection (gc.auto) for every
+// fixture git call, through command-scope config that child git processes
+// inherit. Without it, a detached `git maintenance run --auto` started by a
+// fixture commit can `git worktree prune` the backdated records that point at
+// a missing path before the test enumerates them. Production git calls strip
+// these variables (exec.go), so Inspect and Enumerate never see them.
 func isolateGit(t *testing.T) {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
@@ -44,6 +51,11 @@ func isolateGit(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "2")
+	t.Setenv("GIT_CONFIG_KEY_0", "maintenance.auto")
+	t.Setenv("GIT_CONFIG_VALUE_0", "false")
+	t.Setenv("GIT_CONFIG_KEY_1", "gc.auto")
+	t.Setenv("GIT_CONFIG_VALUE_1", "0")
 	t.Setenv("GIT_AUTHOR_NAME", "Fixture")
 	t.Setenv("GIT_AUTHOR_EMAIL", "fixture@example.invalid")
 	t.Setenv("GIT_COMMITTER_NAME", "Fixture")
@@ -51,6 +63,60 @@ func isolateGit(t *testing.T) {
 	for _, k := range append([]string{"GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE", "GIT_OPTIONAL_LOCKS"}, repoLocationVars...) {
 		unsetenv(t, k)
 	}
+}
+
+func TestIsolateGit_AutomaticHousekeepingLeavesFixtureUntouched(t *testing.T) {
+	t.Run("maintenance after commit", func(t *testing.T) {
+		r := newRepo(t, "hostrepo")
+		commitGraphs := filepath.Join(r.CommonDir, "objects", "info", "commit-graphs")
+		// Make the next commit eligible for a visible maintenance task, and
+		// keep it synchronous so the positive control cannot race the check.
+		r.git(t, "config", "gc.autoDetach", "false")
+		r.git(t, "config", "maintenance.gc.enabled", "false")
+		r.git(t, "config", "maintenance.commit-graph.enabled", "true")
+		r.git(t, "config", "maintenance.commit-graph.auto", "1")
+		r.git(t, "commit", "-q", "--allow-empty", "-m", "maintenance pressure")
+		if _, err := os.Lstat(commitGraphs); !os.IsNotExist(err) {
+			t.Errorf("fixture commit ran automatic maintenance (Lstat %s err = %v)", commitGraphs, err)
+		}
+
+		// Prove the same fixture really triggers maintenance when enabled.
+		r.git(t, "-c", "maintenance.auto=true", "commit", "-q", "--allow-empty", "-m", "positive control")
+		if _, err := os.Lstat(commitGraphs); err != nil {
+			t.Fatalf("positive control did not write a commit graph: %v", err)
+		}
+	})
+
+	t.Run("automatic garbage collection", func(t *testing.T) {
+		r := newRepo(t, "hostrepo")
+		// Git estimates loose-object pressure by sampling the 17 directory.
+		// Two objects there exceed gc.auto=1, without thousands of git calls.
+		blob := filepath.Join(r.Tmp, "loose-blob")
+		for n, written := 0, 0; written < 2; n++ {
+			content := fmt.Sprintf("housekeeping fixture %d\n", n)
+			hash := sha1.Sum(fmt.Appendf(nil, "blob %d\x00%s", len(content), content))
+			if hash[0] != 0x17 {
+				continue
+			}
+			writeFile(t, blob, content)
+			r.git(t, "hash-object", "-w", blob)
+			written++
+		}
+		r.git(t, "config", "gc.auto", "1")
+		r.git(t, "config", "gc.autoDetach", "false")
+		before := snapshotTree(t, r.Tmp)
+		r.git(t, "gc", "--auto")
+		for _, d := range diffSnapshots(before, snapshotTree(t, r.Tmp)) {
+			t.Errorf("automatic garbage collection touched the fixture: %s", d)
+		}
+
+		// Explicit command options can still enable GC for the positive control.
+		r.git(t, "-c", "gc.auto=1", "gc", "--auto")
+		packs, err := filepath.Glob(filepath.Join(r.CommonDir, "objects", "pack", "*.pack"))
+		if err != nil || len(packs) == 0 {
+			t.Fatalf("positive control did not pack objects: %v, %v", packs, err)
+		}
+	})
 }
 
 func realPath(t *testing.T, p string) string {
