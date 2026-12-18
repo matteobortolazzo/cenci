@@ -6244,6 +6244,7 @@ cenci daemon service-status               # read-only; always exits 0
 | Restart | `systemctl --user restart cenci-watch.service` | `launchctl kickstart -k gui/<uid>/io.github.matteobortolazzo.cenci-watch` |
 | Crash restart | `Restart=on-failure` (a `daemon stop` exits 0 and is not restarted) | `KeepAlive` → `SuccessfulExit` false |
 | Child processes | `KillMode=process`: a service restart leaves host babysit supervisors and a daemon-started tmux server running | `AbandonProcessGroup` |
+| Log | journald: `journalctl --user -u cenci-watch.service` | the daemon's stderr only, when the launchd agent started the daemon, to `~/Library/Logs/cenci-watch.log` (the directory must exist, cenci does not create it; not rotated, no stdout); re-run `cenci daemon install-service` to add it to an existing agent |
 
 `install-service` prints `service installed and started`, or `service already
 installed` when an identical file was already there (it still runs `enable --now`
