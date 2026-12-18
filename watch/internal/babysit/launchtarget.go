@@ -1,8 +1,6 @@
 package babysit
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -81,8 +79,7 @@ func gitToplevel() string {
 // keeping the repo name off disk, and staying outside BlocksClose's *.json
 // glob (auto-adopted answer #6).
 func logPath(dir, repo, pr string) string {
-	sum := sha256.Sum256([]byte(repo))
-	return filepath.Join(dir, hex.EncodeToString(sum[:6])+"-"+pr+".log")
+	return filepath.Join(dir, stateRepoHash(repo)+"-"+pr+".log")
 }
 
 // openSupervisorLog opens (creating if needed) the detached supervisor's

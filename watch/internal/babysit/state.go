@@ -399,6 +399,11 @@ var errStateRefused = errors.New("refused")
 // FIFO or other non-regular file (#1850): unreadable, but not a refusal.
 var errNotRegularState = errors.New("not a regular file")
 
+// errStateStat marks a failed Lstat of a state file: BlocksClose stays fail-open, but
+// stop keeps the file (it may be live) instead of removing it. trustedFile trusts ENOENT,
+// so only a file that vanishes between the two Lstats wraps this and ErrNotExist.
+var errStateStat = errors.New("cannot stat")
+
 func stateDir(explicit string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
@@ -414,8 +419,14 @@ func stateDir(explicit string) (string, error) {
 	return filepath.Join(base, "cenci", "babysit"), nil
 }
 func statePath(dir, repo, pr string) string {
+	return filepath.Join(dir, stateRepoHash(repo)+"-"+pr+".json")
+}
+
+// stateRepoHash is the 12-hex repo prefix of a state file name, so the naming in
+// statePath and the attribution of an unreadable file in LiveSupervisors cannot drift.
+func stateRepoHash(repo string) string {
 	sum := sha256.Sum256([]byte(repo))
-	return filepath.Join(dir, hex.EncodeToString(sum[:6])+"-"+pr+".json")
+	return hex.EncodeToString(sum[:6])
 }
 func load(path string) State {
 	var s State
@@ -441,6 +452,10 @@ func readStrictForRun(path string) (State, error) {
 		// `stop` keeps a file the reader refused (it may belong to a live supervisor),
 		// so the recovery is by hand: look at it, then remove it.
 		return State{}, fmt.Errorf("%s: %w; check the file and remove it by hand if it is not a babysit state", reasonStateUnreadable, err)
+	}
+	if errors.Is(err, errStateStat) {
+		// `stop` keeps a file it could not inspect too: check the directory, then retry.
+		return State{}, fmt.Errorf("%s: %w; check the state directory's permissions and retry (`cenci babysit stop` keeps a file it cannot inspect)", reasonStateUnreadable, err)
 	}
 	if err != nil {
 		return State{}, fmt.Errorf("%s: %w; `cenci babysit stop` removes the file if it cannot be recovered", reasonStateUnreadable, err)
@@ -472,40 +487,59 @@ func readStrictForRun(path string) (State, error) {
 // the older plain "not a regular file" error: nothing a supervisor wrote, so the host
 // stop's documented removal of an unreadable state still applies to it.
 func readStateStrict(path string) (State, error) {
+	b, err := readStateBytesStrict(path)
+	if err != nil {
+		return State{}, err
+	}
+	return decodeStateStrict(path, b)
+}
+
+// readStateBytesStrict is readStateStrict's read step, split out so List (#1985) can
+// inspect the bytes before decoding them: the trust checks, the O_NOFOLLOW|O_NONBLOCK
+// open, the fd re-check and the maxStateBytes cap, with the same errors (a refusal
+// wraps errStateRefused, a directory or FIFO is errNotRegularState).
+func readStateBytesStrict(path string) ([]byte, error) {
 	if !trustedFile(path) {
-		if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
-			return State{}, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)
+		info, err := os.Lstat(path)
+		if err != nil {
+			// An Lstat that fails (EACCES on an unsearchable state directory, EIO,
+			// ENAMETOOLONG, or ENOENT when the file vanished since trustedFile's own
+			// Lstat) proves nothing about the file: errStateStat, not a refusal.
+			return nil, fmt.Errorf("read babysit state %s: %w: %w", path, errStateStat, err)
 		}
-		return State{}, refusedState(path, "a symlink, or not owned by this user, or writable by group or other")
+		if !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+			return nil, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)
+		}
+		return nil, refusedState(path, "a symlink, or not owned by this user, or writable by group or other")
 	}
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if errors.Is(err, syscall.ELOOP) {
-		return State{}, refusedState(path, "a symlink")
+		return nil, refusedState(path, "a symlink")
 	}
 	if err != nil {
-		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
+		return nil, fmt.Errorf("read babysit state %s: %w", path, err)
 	}
 	defer func() { _ = f.Close() }()
 	info, err := f.Stat()
 	if err != nil {
-		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
+		return nil, fmt.Errorf("read babysit state %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
-		return State{}, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)
+		return nil, fmt.Errorf("read babysit state %s: %w", path, errNotRegularState)
 	}
 	// The same owner and mode rule on the open file, so a swap between the Lstat and
 	// the open cannot slip a file past it.
 	if st, ok := info.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != supervisionUID() || info.Mode().Perm()&0o022 != 0 {
-		return State{}, refusedState(path, "not owned by this user, or writable by group or other")
+		return nil, refusedState(path, "not owned by this user, or writable by group or other")
 	}
 	b, err := io.ReadAll(io.LimitReader(f, maxStateBytes+1))
 	if err != nil {
-		return State{}, fmt.Errorf("read babysit state %s: %w", path, err)
+		return nil, fmt.Errorf("read babysit state %s: %w", path, err)
 	}
 	if len(b) > maxStateBytes {
-		return State{}, refusedState(path, "larger than 4 MiB")
+		return nil, refusedState(path, "larger than 4 MiB")
 	}
-	return decodeStateStrict(path, b)
+	return b, nil
 }
 
 // refusedState is readStateStrict's refusal: path, why, and errStateRefused.
@@ -516,7 +550,8 @@ func refusedState(path, why string) error {
 // decodeStateStrict is readStateStrict's decode step over bytes the caller
 // already read from path: the migrated State it managed to decode, possibly
 // partly filled when decoding failed midway, plus the decode error, which names
-// path. List reads each file itself so it can inspect the bytes first.
+// path. List reads each file through readStateBytesStrict so it can inspect the
+// bytes first.
 func decodeStateStrict(path string, b []byte) (State, error) {
 	var s State
 	err := json.Unmarshal(b, &s)

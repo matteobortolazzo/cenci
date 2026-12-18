@@ -78,9 +78,16 @@ type Daemon struct {
 	// repo-agnostic (ipc.PendingClose carries no repo), so its match is by
 	// ticket number alone — a benign cross-match across two repos
 	// babysitting the same issue number only keeps a window open longer, and
-	// `cenci close --force` overrides. Nil disables the guard entirely
-	// (tests).
+	// `cenci close --force` overrides. The guard fails open on every state
+	// read failure except a refused state file (errStateRefused: a symlink,
+	// another user's, group- or other-writable or over-size file), which may
+	// belong to a live supervisor and holds the close with the path-free
+	// `babysit state refused ... remove it by hand` reason (#1985); `cenci
+	// close --force` bypasses it. Nil disables the guard entirely (tests).
 	closeGuard func(ticket string) (bool, string)
+
+	// refusedHoldLogged is checkCloseGuard's logged-once memory; loop-owned.
+	refusedHoldLogged bool
 
 	// pending is the in-memory pending-close registry (#522), keyed by
 	// (tmux socket, stable pane ID): the pane identity closecmd kills by, on the

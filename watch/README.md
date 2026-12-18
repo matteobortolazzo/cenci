@@ -3665,7 +3665,13 @@ Caveats on the babysit guard:
   That state is refreshed once per supervision interval (default `15m`), so a
   window can stay closable-but-open for up to one interval after CI turns green.
 - Every *state-file* read failure (no state directory, unreadable or corrupt
-  file) fails *open*: the window closes. A machine that never runs
+  file) fails *open*: the window closes. The one exception is a *refused* state
+  file (a symlink, another user's, group- or other-writable or over 4 MiB, #1985):
+  it may belong to a live supervisor, so it holds every ticket's close with
+  `babysit state refused: ... remove it by hand` (no path; `cenci babysit list`
+  names the file on stderr) until you remove it; its skip line ends `use --force to close it now`
+  (no promise of a later close), and `--force` bypasses it. A
+  readable state that blocks the ticket is still the reason shown. A machine that never runs
   `cenci babysit` behaves exactly as it did before. This is distinct from a
   *live* supervisor recording CI status `unknown` in the state file — because
   the PR has zero checks configured yet, because the supervisor's own
@@ -4183,7 +4189,8 @@ line with the fixed keys `repo`, `pr` (a string), `status`, `holdReason`, `holdD
 `nextCheckAt` and `probeIntervalSeconds`, all always present, and `[]` when nothing is armed. It
 makes no `gh` call and writes nothing. It is **host-only**, like `reset`: inside a sandbox it exits 1
 with one line saying so, and there is no daemon relay. A missing or empty directory prints
-`No armed babysit supervisors.` and exits 0. An unreadable, malformed or empty (`{}` or `null`) state
+`No armed babysit supervisors.` and exits 0. An unreadable, malformed, refused (a symlink, another user's,
+group- or other-writable or over 4 MiB), FIFO or empty (`{}` or `null`) state
 file is listed with status `state unreadable` (the PR from the file name, else `?`), the other rows
 still print, and the command exits 1; a usage error (an unknown flag or an extra argument) exits 2. See [Listing
 supervisors and hold
@@ -4333,7 +4340,8 @@ shared host-wide limit. The caps bound resource use; they do not isolate repos o
 containers from one another. A re-arm of a PR that already
 has a live supervisor is never refused by the cap (the running supervisor's lock
 refuses it instead), and a state file that cannot be read counts toward the host
-total only. A state directory that cannot be listed nacks **supervisor count
+total and, when its name is `<12 hex>-<pr>.json`, toward the per-repo count of the
+repo that name hashes to (it is never a live supervisor, #1985). A state directory that cannot be listed nacks **supervisor count
 unavailable**, and the daemon logs that failure (with the state-directory error)
 whether or not `-verbose` is set. A supervisor that is no longer wanted, including one armed for a PR
 that does not exist, keeps its slot until `cenci babysit stop <pr>`. All of these,

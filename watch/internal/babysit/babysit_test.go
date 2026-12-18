@@ -4828,6 +4828,38 @@ func TestBlocksClose_StaysFailOpenOnEveryStateReadFailure(t *testing.T) {
 	}
 }
 
+// A state directory that lists but cannot be searched (mode 0600) makes every Lstat
+// of its files fail with EACCES. That proves nothing about a file, so it is a plain
+// read error, never a refusal: BlocksClose stays fail-open (no host-wide close hold
+// with a wrong "symlink or foreign owner" reason) and the strict variant's error is
+// not errStateRefused.
+func TestBlocksClose_AnUnsearchableStateDirectoryIsAReadErrorNotARefusal(t *testing.T) {
+	skipAsRoot(t)
+	stubProcessOwned(t, true)
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeGuardState(t, dir, blockingGuardState())
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	blocked, reason := BlocksClose("782", "/repo/root", dir)
+	if blocked || reason != "" {
+		t.Errorf("BlocksClose = %v, %q; want (false, \"\") when the state directory cannot be searched", blocked, reason)
+	}
+
+	blocked, reason, err := BlocksCloseStrict("782", "/repo/root", dir)
+	if err == nil {
+		t.Fatalf("BlocksCloseStrict = %v, %q, nil; want a read error", blocked, reason)
+	}
+	if errors.Is(err, errStateRefused) {
+		t.Errorf("BlocksCloseStrict error %q wraps errStateRefused; an Lstat failure is not a refusal", err)
+	}
+}
+
 func TestBlocksCloseStrict_MissingStateDirectoryMeansNothingIsArmed(t *testing.T) {
 	stubProcessOwned(t, true)
 
@@ -5009,6 +5041,43 @@ func TestBlocksCloseStrict_RefusesUntrustedStateFiles(t *testing.T) {
 
 			if blocked || reason != "" || err == nil || !strings.Contains(err.Error(), path) {
 				t.Errorf("BlocksCloseStrict = %v, %q, %v; want (false, \"\", an error naming %s)", blocked, reason, err, path)
+			}
+		})
+	}
+}
+
+// #1985: the fail-open guard holds the close for a refused state file (it may belong to
+// a live supervisor, and a refused file cannot be tied to a ticket) with a path-free
+// reason that says what to do; a readable blocking state is still the reason shown.
+func TestBlocksClose_HoldsTheCloseForARefusedStateFileUnlessAReadableStateBlocksFirst(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubProcessOwned(t, true)
+			dir := t.TempDir()
+			path := plant(t, dir, 4242)
+
+			blocked, reason := BlocksClose("782", "/repo/root", dir)
+
+			if !blocked {
+				t.Fatalf("BlocksClose = false, %q; want true for a refused state file", reason)
+			}
+			for _, want := range []string{"babysit state refused", "remove it by hand"} {
+				if !strings.Contains(reason, want) {
+					t.Errorf("reason %q does not contain %q", reason, want)
+				}
+			}
+			for _, leaked := range []string{dir, path} {
+				if strings.Contains(reason, leaked) {
+					t.Errorf("reason %q names the path %s; it must be path-free", reason, leaked)
+				}
+			}
+
+			readable := blockingGuardState()
+			readable.PR = "791"
+			writeGuardState(t, dir, readable)
+			blocked, reason = BlocksClose("782", "/repo/root", dir)
+			if want := "babysit supervising PR #791, CI not green"; !blocked || reason != want {
+				t.Errorf("beside a blocking state: BlocksClose = %v, %q; want (true, %q)", blocked, reason, want)
 			}
 		})
 	}
@@ -5900,6 +5969,47 @@ func TestStopAndStatusRefuseAnUntrustedStateFileAndLeaveItInPlace(t *testing.T) 
 				t.Errorf("the state directory changed: before %v, after %v", before, after)
 			}
 		})
+	}
+}
+
+// A failed Lstat (an unsearchable state directory) keeps BlocksClose fail-open, but
+// stop must keep the possibly live file and fail, not remove it as unreadable.
+func TestStop_AnUnsearchableStateDirectoryKeepsTheFileAndFailsAsUnreadable(t *testing.T) {
+	skipAsRoot(t)
+	dir, path := hostStopFixture(t, "o/r", "42")
+	writeStateFile(t, path, State{Repo: "o/r", PR: "42"})
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err = Stop("42", dir); !errors.Is(err, ErrStateUnreadable) {
+		t.Errorf("Stop = %v, want ErrStateUnreadable", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("state file after Stop = %q, %v; want it kept and unchanged", got, err)
+	}
+}
+
+// The arm's error for a state it could not inspect must not promise `stop` removes it.
+func TestReadStrictForRun_AnUnsearchableStateDirectoryDoesNotPromiseStopRemovesTheFile(t *testing.T) {
+	skipAsRoot(t)
+	dir, path := hostStopFixture(t, "o/r", "42")
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, err := readStrictForRun(path)
+	if err == nil || !strings.Contains(err.Error(), "keeps a file it cannot inspect") || strings.Contains(err.Error(), "removes the file") {
+		t.Errorf("readStrictForRun error = %v, want it to say stop keeps the file", err)
 	}
 }
 
@@ -7688,6 +7798,88 @@ func TestLiveSupervisors_ACorruptFileCountsTowardTheTotalOnly(t *testing.T) {
 	}
 }
 
+// #1985: an unreadable file whose name is `<12 hex>-<pr>.json` is attributed to the
+// repo that hashes to its prefix through RepoCount, on top of the live ByRepo count and
+// never as ByRepo or Live; any other name stays in the host total alone.
+func TestLiveSupervisors_AnUnreadableWellFormedNameCountsInRepoCountAndOtherNamesDoNot(t *testing.T) {
+	stubLivePID(t)
+	dir := t.TempDir()
+	writeLiveState(t, dir, State{Repo: "acme/widgets", PR: "1", PID: liveTestPID, Status: "running"})
+	wellFormed := statePath(dir, "acme/widgets", "5")
+	hash := strings.TrimSuffix(filepath.Base(wellFormed), "-5.json")
+	names := []string{
+		filepath.Base(wellFormed),
+		"corrupt.json",
+		hash + "-05.json",
+		hash + "-0.json",
+		hash + "-x.json",
+		hash + ".json",
+		strings.ToUpper(hash) + "-5.json",
+		hash[:11] + "-5.json",
+		hash + "0-5.json",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := LiveSupervisors(dir)
+	if err != nil {
+		t.Fatalf("LiveSupervisors: %v", err)
+	}
+	if want := 1 + len(names); got.Total != want {
+		t.Errorf("Total = %d, want %d (the live state plus every unreadable file)", got.Total, want)
+	}
+	if want := map[string]int{"acme/widgets": 1}; !maps.Equal(got.ByRepo, want) {
+		t.Errorf("ByRepo = %v, want %v -- unreadable files are never live supervisors", got.ByRepo, want)
+	}
+	if n := got.RepoCount("acme/widgets"); n != 2 {
+		t.Errorf("RepoCount(acme/widgets) = %d, want 2 (one live plus the one well-formed unreadable name)", n)
+	}
+	if n := got.RepoCount("other/repo"); n != 0 {
+		t.Errorf("RepoCount(other/repo) = %d, want 0", n)
+	}
+	if got.Live("acme/widgets", "5") {
+		t.Error("Live(acme/widgets, 5) = true for an unreadable file")
+	}
+}
+
+// #1985: RepoCount matches an unreadable file when the exact or the lower-cased
+// spelling of the repo hashes to its name prefix; one hashed from another spelling is
+// in the host total alone.
+func TestLiveSupervisors_RepoCountMatchesTheExactOrLowerCasedSpellingOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, hashedFrom, asked string
+		want                    int
+	}{
+		{"the same lower-case spelling counts once", "acme/widgets", "acme/widgets", 1},
+		{"a lower-cased file matches a mixed-case ask", "acme/widgets", "Acme/Widgets", 1},
+		{"an exact mixed-case spelling matches itself", "Acme/Widgets", "Acme/Widgets", 1},
+		{"another spelling is not matched", "ACME/WIDGETS", "Acme/Widgets", 0},
+		{"a mixed-case file does not match the lower-cased ask", "Acme/Widgets", "acme/widgets", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLivePID(t)
+			dir := t.TempDir()
+			if err := os.WriteFile(statePath(dir, tc.hashedFrom, "5"), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := LiveSupervisors(dir)
+			if err != nil {
+				t.Fatalf("LiveSupervisors: %v", err)
+			}
+			if got.Total != 1 {
+				t.Errorf("Total = %d, want 1 whatever the spelling", got.Total)
+			}
+			if n := got.RepoCount(tc.asked); n != tc.want {
+				t.Errorf("RepoCount(%q) = %d, want %d for a file hashed from %q", tc.asked, n, tc.want, tc.hashedFrom)
+			}
+		})
+	}
+}
+
 // Only *.json entries are state; a lock, a log or a stray temp file that holds a
 // live-looking state is ignored. A symlink named like a state file is refused, not
 // followed (#1934), so it counts as one unreadable file toward the host total and
@@ -7730,8 +7922,14 @@ func TestLiveSupervisors_CountsAnUntrustedStateFileAsUnreadable(t *testing.T) {
 
 			got, err := LiveSupervisors(dir)
 
-			if err != nil || got.Total != 1 || len(got.ByRepo) != 0 || got.Live("o/r", "790") {
-				t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, %v; want one unreadable file counted to the total alone", got.ByRepo, got.Total, err)
+			if err != nil || got.Total != 1 || len(got.ByRepo) != 0 || got.Live("o/r", "42") {
+				t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, %v; want one unreadable file counted to the total alone, never as live", got.ByRepo, got.Total, err)
+			}
+			if n := got.RepoCount("o/r"); n != 1 {
+				t.Errorf("RepoCount(o/r) = %d, want 1 (the file name hashes to o/r)", n)
+			}
+			if n := got.RepoCount("o/other"); n != 0 {
+				t.Errorf("RepoCount(o/other) = %d, want 0", n)
 			}
 		})
 	}

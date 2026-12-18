@@ -64,8 +64,9 @@ func killProcessesFunc(k windowProcKiller) func(socket, target string) error {
 // answer to this checkout; it is empty when the command runs outside a git
 // repository, which degrades the guard to a ticket-only match rather than
 // disabling it. babysit.BlocksClose itself makes no network calls and fails
-// open on every read error, so a machine that never runs babysit is
-// unaffected.
+// open on every read error except a refused state file (#1985), which holds
+// the close with a path-free `babysit state refused` reason that --force
+// bypasses, so a machine that never runs babysit is unaffected.
 func babysitCloseGuard() func(string) (bool, string) {
 	root := gitRepoRoot()
 	return func(ticket string) (bool, string) {
@@ -152,6 +153,11 @@ func printCloseDecisions(w io.Writer, target string, decisions []closecmd.Decisi
 		case closecmd.ActionSkippedBusy:
 			_, _ = fmt.Fprintf(w, "skip %s (%s:%s): status=%s, will retry automatically once the session ends (or use --force now)\n", d.Window.WindowName, d.Window.Session, d.Window.WindowIndex, d.Window.Status)
 		case closecmd.ActionSkippedBabysit:
+			if babysit.IsRefusedStateReason(d.Reason) {
+				// A refused state file never clears by itself, so promise no later close.
+				_, _ = fmt.Fprintf(w, "skip %s (%s:%s): %s — use --force to close it now\n", d.Window.WindowName, d.Window.Session, d.Window.WindowIndex, d.Reason)
+				continue
+			}
 			_, _ = fmt.Fprintf(w, "skip %s (%s:%s): %s — will close once CI passes (or use --force now)\n", d.Window.WindowName, d.Window.Session, d.Window.WindowIndex, d.Reason)
 		}
 	}

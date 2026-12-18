@@ -17,7 +17,10 @@ import (
 
 // `cenci babysit list` (#1713): what every supervised PR is waiting for and when it
 // is checked next, read from the state files alone. List makes no gh call and
-// writes nothing: it reads each state file once, read-only, decodes it through
+// writes nothing: it reads each state file once, read-only, through the strict read
+// every other reader uses (readStateBytesStrict: a symlink, another user's or a
+// group- or other-writable file, an over-size file and a FIFO are unreadable, #1985),
+// decodes it through
 // decodeStateStrict (a file that is empty, `{}` or `null` is unreadable, not a
 // zero state), asks processOwned whether the recorded supervisor still runs, and
 // derives everything else from the recorded fields. The renderers below are what
@@ -85,7 +88,9 @@ type ListRow struct {
 // number. It follows TargetHolds' and LiveSupervisors' listing rules: a directory
 // that does not exist is empty (nil, nil, nil), one that cannot be listed is an
 // error, only *.json entries are state, and an entry that vanished between the
-// listing and the read is skipped. A state file that cannot be read or decoded, or
+// listing and the read is skipped. Each file is read through readStateBytesStrict,
+// the byte-returning half of readStateStrict, so List and the guards agree on what
+// is readable. A state file that cannot be read or decoded, or
 // whose top-level JSON value is an object with no keys or `null`, is a
 // `state unreadable` row (its PR taken from the file name, else "?") and its path is
 // also returned in unreadable, so the caller can fail without losing the other rows.
@@ -107,7 +112,7 @@ func List(stateDirOverride string) (rows []ListRow, unreadable []string, err err
 			continue
 		}
 		path := filepath.Join(dir, e.Name())
-		b, err := os.ReadFile(path)
+		b, err := readStateBytesStrict(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
