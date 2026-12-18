@@ -55,7 +55,7 @@ codex_may_replace_hooks() {
 # processes in install.sh and in the launcher's refresh guard", in
 # sandbox/tests/installer-clients-codex.test.sh, compares the two lists.
 require_idle_codex() {
-	local processes pid uid state comm seen_self=0
+	local processes pid uid state comm seen_self=0 running="" name
 	local retry="cenci update"
 	if [ "$MODE" = install ]; then retry="the installer"; fi
 	local remedy="Close Codex and any shared app-server, then rerun $retry from a separate terminal. Keep Codex closed until it finishes."
@@ -63,6 +63,8 @@ require_idle_codex() {
 	processes="$(LC_ALL=C exec ps -A -ww -o pid= -o uid= -o state= -o comm= 2>/dev/null)" || die "$unknown"
 	while read -r pid uid state comm; do
 		if [[ ! "$pid" =~ ^[0-9]+$ || ! "$uid" =~ ^[0-9]+$ || -z "$state" || -z "$comm" ]]; then
+			# A match found earlier still refuses, as when the first match died at once.
+			[ -z "$running" ] || break
 			die "$unknown"
 		fi
 		[ "$uid" = "$EUID" ] || continue
@@ -71,10 +73,15 @@ require_idle_codex() {
 		# macOS can include the path. Linux can truncate comm to 15 bytes.
 		case "${comm##*/}" in
 		codex | Codex | codex-x86_64-* | codex-aarch64-* | codex-arm64-* | codex-x64-*)
-			die "Codex is running. Replacing its plugin files could break trusted hooks. $remedy"
+			# Name only the pid and the process name, never arguments or environment.
+			name="${comm##*/}"
+			running="${running:+$running, }PID $pid $name"
 			;;
 		esac
 	done <<<"$processes"
+	if [ -n "$running" ]; then
+		die "Codex is running ($running). Replacing its plugin files could break trusted hooks. If no Codex window is open, a background app-server daemon may be running: stop it with \`codex app-server daemon stop\` and start it again with \`codex app-server daemon start\` after the update. $remedy"
+	fi
 	[ "$seen_self" -eq 1 ] || die "$unknown"
 }
 
