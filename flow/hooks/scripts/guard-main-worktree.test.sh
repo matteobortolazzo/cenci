@@ -3321,7 +3321,13 @@ for rg_case in "shell|4|Bash|${RG_TMP}" "apply_patch|2|apply_patch|${RG_TMP}" "w
         write|edit)
             assert_stderr_has "wrong ${rg_shape} tool still leaves evidence" "[policy/main]"
             assert_stderr_lacks "wrong ${rg_shape} tool" "Expected guard check" ;;
-        *) assert_stderr_has "planned ${rg_shape} probe" "Expected guard check" ;;
+        *)
+            rg_first="${GUARD_STDERR%%$'\n'*}"
+            if [[ "${rg_first}" == "Expected guard check — probe ${rg_n} of 4 (${rg_tool}): test write targets the main worktree." ]]; then
+                pass
+            else
+                fail "planned ${rg_shape} probe: the first line must be the numbered expected-check line for probe ${rg_n} of 4 (${rg_tool}), got '${rg_first}'"
+            fi ;;
     esac
     rm -rf "${RG_RUN}"
     rg_run "${rg_tmpdir}" "${rg_j}"

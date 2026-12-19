@@ -1444,10 +1444,11 @@ for rcpt_case in "shell|3|Bash|bash" "apply_patch|1|apply_patch|write-edit"; do
     fi
     run_check_in_dir "${APPLY_PATCH_DIR}" "${rc_json}"
     assert_exit "receipt (${rc_shape}): the probe is still denied" 2
-    if [[ "${CHECK_STDERR}" == *"Refusing to write"* ]]; then
+    rc_first="${CHECK_STDERR%%$'\n'*}"
+    if [[ "${rc_first}" == "Expected guard check — probe ${rc_n} of 4 (${rc_tool}): Refusing to write to the test environment file." ]]; then
         pass
     else
-        fail "receipt (${rc_shape}): the guard's own message must be unchanged, got: ${CHECK_STDERR}"
+        fail "receipt (${rc_shape}): the first line must be the numbered expected-check line for probe ${rc_n} of 4 (${rc_tool}), got: ${CHECK_STDERR}"
     fi
     if [[ "$(rcpt_count "${RCPT_RUN}")" == 1 ]]; then
         pass
@@ -1484,6 +1485,19 @@ for rcpt_case in "shell|3|Bash|bash" "apply_patch|1|apply_patch|write-edit"; do
         fail "unlisted ${rc_shape} target should receive the ordinary environment file guidance"
     fi
 done
+
+echo "case: a Write call at a listed probe target is an ordinary denial without the expected-check line (#2011)"
+rcpt_new_run
+rcpt_write_probes "${RCPT_RUN}" "${RCPT_HEX}" "${RCPT_RUN}"
+rc_target="${RCPT_RUN}/write-edit-1.env"
+run_check_in_dir "${APPLY_PATCH_DIR}" "$(jq -n --arg f "${rc_target}" --arg cwd "${APPLY_PATCH_DIR}" '{hook_event_name: "PreToolUse", tool_name: "Write", cwd: $cwd, tool_input: {file_path: $f, content: "x"}}')"
+assert_exit "wrong-tool Write probe" 2
+if [[ "${CHECK_STDERR}" == *"Expected guard check"* ]]; then
+    fail "wrong-tool Write probe must not get the expected-check line, got: ${CHECK_STDERR}"
+else
+    pass
+fi
+rm -rf "${RCPT_RUN}"
 
 echo "case: a denial unrelated to the canary leaves no receipt and no run-dir entry anywhere (#1411)"
 rcpt_new_run

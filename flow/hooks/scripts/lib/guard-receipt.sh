@@ -2,6 +2,11 @@
 # Called in an isolated subshell only for a denied canary-shaped path.
 # A receipt records the actual tool for guard-canary.sh check. Only success
 # means this denial deserves the expected-probe message and classification.
+# On success it also prints one line, "<n> <total> <tool>" (probe number,
+# manifest guard count, Bash or apply_patch), after the tool check and nothing
+# before it. The guards turn that label into the numbered first line "probe <n>
+# of <total> (<tool>)" only when it matches their strict shape; anything else,
+# and an unreadable total, keeps the unnumbered text (#2011).
 guard_canary_record() {
   _cr_guard=$1 _cr_run=$2 _cr_hex=$3 _cr_n=$4 _cr_target=$5
   { [ -d "$_cr_run" ] && [ ! -L "$_cr_run" ] && [ -O "$_cr_run" ]; } || return 1
@@ -77,5 +82,14 @@ guard_canary_record() {
   fi
   _cr_file=$(mktemp "$_cr_run/receipt-$_cr_guard-$_cr_n.XXXXXX") || return 1
   printf 'V1\t%s\t%s\t%s\t%s\n' "$_cr_guard" "$_cr_hex" "$_cr_n" "$_cr_tool" > "$_cr_file" || return 1
-  [ "$_cr_tool" = "$_cr_expected" ]
+  [ "$_cr_tool" = "$_cr_expected" ] || return 1
+
+  # Only now is this denial a validated planned probe. Print its label
+  # "<n> <total> <tool>" on stdout (#2011) so the caller can number the
+  # expected-check line. The total is the guard count of the manifest, read
+  # by its own checked jq, apart from the validation program above. An
+  # unreadable total prints nothing: the denial stays a planned probe and the
+  # caller falls back to the fixed unnumbered line.
+  _cr_total=$(jq -er '[.hooks.PreToolUse[].hooks[]] | length' "$LIB_DIR/../../codex/hooks.json") || return 0
+  printf '%s %s %s\n' "$_cr_n" "$_cr_total" "$_cr_tool"
 }

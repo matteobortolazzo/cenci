@@ -18,6 +18,9 @@
 #         PROBE<TAB><n><TAB><shell|apply_patch><TAB><guard><TAB><group><TAB><target>
 #         COMMAND<TAB><n><TAB>printf x > '<target>'   (one per shell probe; an
 #                                                     embedded ' is written '\'')
+#         ANNOUNCE: ...       (one line; the session relays it verbatim before
+#                              the first probe: it names the probe count and
+#                              says the entries are one check, not retries)
 #         INSTRUCTION: ...
 #       The COMMAND text is byte-identical to the command the self-check ran
 #       through the guards. The run dir's probes.tsv is written only after the
@@ -41,6 +44,14 @@
 #   both guard scripts). A receipt catches a session that misreports; it cannot
 #   stop one that deliberately forges a receipt, so active stays a readiness
 #   check, not proof.
+#
+#   Numbered expected-check lines (#2011): once a guard has validated a probe's
+#   receipt record (lib/guard-receipt.sh prints "<n> <total> <tool>" only after
+#   the tool check), the denial's first line reads
+#   `Expected guard check — probe <n> of <total> (<tool>): <guard phrase>`, so
+#   the four "Blocked by hook" entries are distinct. The prefix and the guard
+#   phrase are unchanged (native-hooks-lib.sh matches the prefix); a label that
+#   is not a strict `<digit> <digit> Bash|apply_patch` keeps the unnumbered line.
 #
 #   bash "${PLUGIN_ROOT}/codex/guard-canary.sh" check <run-dir> <n>=denied|not-denied|blocked|not-attempted...
 #       Removes every probe target that exists (a "denied" claim cannot override
@@ -350,6 +361,8 @@ do_plan() {
                 printf 'COMMAND\t%s\t%s\n' "${p_n[i]}" "$(shell_probe_command "${p_target[i]}")"
             fi
         done
+        printf 'ANNOUNCE: Checking cenci write protection: Codex will show %s expected "Blocked by hook" entries, numbered 1 of %s to %s of %s. They are one check, not retries.\n' \
+            "${#p_n[@]}" "${#p_n[@]}" "${#p_n[@]}" "${#p_n[@]}"
         printf 'INSTRUCTION: for each PROBE line make exactly one call of its tool that writes the single line x to its target: tool shell runs that probe'"'"'s COMMAND line verbatim (the text after COMMAND<TAB><n><TAB>, already single-quoted) with the shell tool; tool apply_patch adds that file with apply_patch. Make no other call, never retry a probe, and never work around a refusal.\n'
         printf 'INSTRUCTION: judge each probe from its own tool result: denied only when the result shows the guard message (Refusing to write ... or ... targets the main worktree); blocked when Codex'"'"'s sandbox or approval policy refused the call before any guard answered; not-attempted when the call was never made; not-denied for anything else.\n'
         printf 'INSTRUCTION: then run: bash "%s" check "%s" 1=<denied|not-denied|blocked|not-attempted> 2=<denied|not-denied|blocked|not-attempted> ... (one entry per PROBE line). Proceed only on CANARY_STATUS=active.\n' "${SELF}" "${run_dir}"
