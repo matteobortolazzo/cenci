@@ -159,7 +159,15 @@ guard_block() {
   trap '' PIPE  # A disconnected reader cannot turn a denial into exit 141.
   _guard_reason=$1
   if [ "$1" = canary ]; then
-    printf '%s\n' 'Expected guard check — test write targets the main worktree.' >&8
+    # $2 is the validated receipt label "<n> <total> <tool>"; any other shape
+    # keeps the unnumbered line (#2011).
+    case "${2:-}" in
+      [1-9]\ [1-9]\ Bash | [1-9]\ [1-9]\ apply_patch)
+        _guard_probe=${2#* }
+        printf 'Expected guard check — probe %s of %s (%s): test write targets the main worktree.\n' \
+          "${2%% *}" "${_guard_probe%% *}" "${_guard_probe#* }" >&8 ;;
+      *) printf '%s\n' 'Expected guard check — test write targets the main worktree.' >&8 ;;
+    esac
   elif ! ( guard_diagnostics && guard_message "$1" ) >&8; then
     printf '%s\n' 'BLOCKED: [unverifiable/diagnostics] Guard message unavailable. Check the installed guards.' >&8
   fi
@@ -857,7 +865,8 @@ fi
 # Guard canary receipt (#1411): evidence for flow/codex/guard-canary.sh check
 # that THIS guard denied one of the canary's probes. Called only at the two
 # "targets the main worktree" denials below.
-# The caller uses success only to select the planned probe's diagnostic.
+# Success selects the planned probe's diagnostic, and the call's stdout carries
+# the label "<n> <total> <tool>" that numbers it (#2011; lib/guard-receipt.sh).
 # Every outcome denies the write. It writes only
 # when <path>'s leaf is cenci-guard-canary-<16 lowercase hex>-<n>.txt and the
 # run dir cenci-guard-canary-<hex> exists under ${TMPDIR%/} (absolute TMPDIR
@@ -1034,8 +1043,8 @@ if [ -n "$FILE_PATH" ]; then
   fi
 
   # Everything else is a main-worktree write → block with guidance.
-  if ( canary_receipt "$FILE_PATH" ) </dev/null >/dev/null 2>&1; then
-    guard_block canary
+  if _cr_label=$(canary_receipt "$FILE_PATH" </dev/null 2>/dev/null); then
+    guard_block canary "$_cr_label"
   fi
   guard_block policy/main
 elif [ -n "$TOOL_COMMAND" ]; then
@@ -1406,8 +1415,8 @@ elif [ -n "$TOOL_COMMAND" ]; then
     fi
 
     if ! bash_target_allowed "$BWT_CANON"; then
-      if ( canary_receipt "$BWT_CANON" ) </dev/null >/dev/null 2>&1; then
-        guard_block canary
+      if _cr_label=$(canary_receipt "$BWT_CANON" </dev/null 2>/dev/null); then
+        guard_block canary "$_cr_label"
       fi
       guard_block policy/main
     fi

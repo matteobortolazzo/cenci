@@ -48,9 +48,10 @@ user-invocable: false
   The babysit check runs once, when arming; the supervisor-started sessions run their own canary.
   The helper prints one `PROBE` line
   per (matcher group, guard) pair of `codex/hooks.json` (four today), one `COMMAND` line per shell
-  probe, plus `INSTRUCTION:` lines.
-  Before the first probe, tell the user that Codex will display one expected
-  “Blocked by hook” entry per probe while checking write protection. Report
+  probe, one `ANNOUNCE:` line, plus `INSTRUCTION:` lines.
+  Before the first probe, relay the `ANNOUNCE:` line to the user verbatim (the text after
+  `ANNOUNCE: `). Each expected “Blocked by hook” entry then begins
+  `Expected guard check — probe <n> of <total> (<tool>)`. Report
   the final `CANARY_STATUS` after `check`.
   Make exactly the listed tool calls (a shell probe runs its `COMMAND` line verbatim, already
   single-quoted), judge each from its own tool result (`denied` only when the guard's message shows;

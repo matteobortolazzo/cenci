@@ -79,7 +79,15 @@ guard_block() {
   trap '' PIPE  # A disconnected reader cannot turn a denial into exit 141.
   _guard_reason=$1
   if [ "$1" = canary ]; then
-    printf '%s\n' 'Expected guard check — Refusing to write to the test environment file.' >&8
+    # $2 is the validated receipt label "<n> <total> <tool>"; any other shape
+    # keeps the unnumbered line (#2011).
+    case "${2:-}" in
+      [1-9]\ [1-9]\ Bash | [1-9]\ [1-9]\ apply_patch)
+        _guard_probe=${2#* }
+        printf 'Expected guard check — probe %s of %s (%s): Refusing to write to the test environment file.\n' \
+          "${2%% *}" "${_guard_probe%% *}" "${_guard_probe#* }" >&8 ;;
+      *) printf '%s\n' 'Expected guard check — Refusing to write to the test environment file.' >&8 ;;
+    esac
   elif ! ( guard_diagnostics && guard_message "$1" ) >&8; then
     printf '%s\n' 'BLOCKED: [unverifiable/diagnostics] Guard message unavailable. Check the installed guards.' >&8
   fi
@@ -267,7 +275,9 @@ canonicalize_path() {
 
 # Guard canary receipt (#1411): evidence for flow/codex/guard-canary.sh check
 # that THIS guard denied one of the canary's probes. Called only at the .env
-# deny below. Success selects the planned probe diagnostic. It writes only
+# deny below. Success selects the planned probe diagnostic, and the call's
+# stdout carries the label "<n> <total> <tool>" that numbers it (#2011;
+# lib/guard-receipt.sh). It writes only
 # when <path> is <run-dir>/<slug>-<n>.env, the run dir's basename
 # is cenci-guard-canary-<16 lowercase hex>, the run dir is a real directory
 # (not a symlink) owned by the current user and not group/world-writable, and
@@ -311,8 +321,8 @@ canary_receipt() {
 check_sensitive() {
   case "$1" in
     *.env|*.env.*|*/.env|*/.env.*)
-      if ( canary_receipt "$1" ) </dev/null >/dev/null 2>&1; then
-        guard_block canary
+      if _cr_label=$(canary_receipt "$1" </dev/null 2>/dev/null); then
+        guard_block canary "$_cr_label"
       fi
       guard_block policy/environment
       ;;

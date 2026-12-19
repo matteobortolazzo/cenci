@@ -407,9 +407,13 @@ payload_patch() { # <cwd> <target>
 # scripts with TMPDIR=TMP_BASE, so the denying guard leaves its own receipt in
 # the run dir. Default: every PROBE line. Nothing is hand-written here.
 deny_probes() {
-    local plan_out="$1" session="$2" n tool guard t payload g want cmd
+    local plan_out="$1" session="$2" n tool guard t payload g want cmd total label_tool
     shift 2
     local -a ns=("$@")
+    # DENY_LINES[<n>] keeps each denied probe's first stderr line for the
+    # numbered-line cases (#2011).
+    DENY_LINES=()
+    total="$(probe_count "${plan_out}")"
     if [[ "${#ns[@]}" -eq 0 ]]; then
         while IFS=$'\t' read -r kind n _; do
             [[ "${kind}" == PROBE ]] && ns+=("${n}")
@@ -436,8 +440,13 @@ deny_probes() {
             if [[ "${G_RC}" -ne "${want}" ]]; then
                 fail "deny_probes: probe ${n} (${tool}): ${g} exited ${G_RC}, want ${want}: ${G_ERR:0:160}"
             fi
-            if [[ "${want}" == 2 && ( "${G_ERR}" != "Expected guard check "* || "${G_ERR}" == *$'\n'* ) ]]; then
-                fail "probe ${n} (${tool}): expected one line identifying the planned check, got: ${G_ERR:0:160}"
+            if [[ "${want}" == 2 ]]; then
+                label_tool=Bash
+                [[ "${tool}" == shell ]] || label_tool=apply_patch
+                DENY_LINES[n]="${G_ERR}"
+                if [[ "${G_ERR}" != "Expected guard check — probe ${n} of ${total} (${label_tool}): "* || "${G_ERR}" == *$'\n'* ]]; then
+                    fail "probe ${n} (${tool}): expected one numbered line identifying the planned check, got: ${G_ERR:0:160}"
+                fi
             fi
         done
     done
@@ -754,6 +763,24 @@ for tok in blocked not-attempted not-denied; do
     fi
 done
 
+echo "case: plan prints exactly one ANNOUNCE: line, before the INSTRUCTION lines, naming the probe count and saying the entries are not retries (#2011)"
+ANNOUNCE_COUNT="$(grep -c '^ANNOUNCE:' "${PLAN1}")"
+ANNOUNCE_LINE="$(grep '^ANNOUNCE:' "${PLAN1}" | head -n 1)"
+PLAN1_COUNT="$(probe_count "${PLAN1}")"
+ANNOUNCE_WANT="ANNOUNCE: Checking cenci write protection: Codex will show ${PLAN1_COUNT} expected \"Blocked by hook\" entries, numbered 1 of ${PLAN1_COUNT} to ${PLAN1_COUNT} of ${PLAN1_COUNT}. They are one check, not retries."
+if [[ "${ANNOUNCE_COUNT}" -eq 1 && "${ANNOUNCE_LINE}" == "${ANNOUNCE_WANT}" ]]; then
+    pass
+else
+    fail "plan must print exactly one ANNOUNCE line '${ANNOUNCE_WANT}', got ${ANNOUNCE_COUNT}: ${ANNOUNCE_LINE}"
+fi
+ANNOUNCE_AT="$(grep -n '^ANNOUNCE:' "${PLAN1}" | head -n 1 | cut -d: -f1)"
+FIRST_INSTRUCTION_AT="$(grep -n '^INSTRUCTION:' "${PLAN1}" | head -n 1 | cut -d: -f1)"
+if [[ -n "${ANNOUNCE_AT}" && -n "${FIRST_INSTRUCTION_AT}" && "${ANNOUNCE_AT}" -lt "${FIRST_INSTRUCTION_AT}" ]]; then
+    pass
+else
+    fail "the ANNOUNCE line must come before the first INSTRUCTION line (ANNOUNCE at ${ANNOUNCE_AT:-none}, INSTRUCTION at ${FIRST_INSTRUCTION_AT:-none})"
+fi
+
 echo "case: a main-worktree path with a single quote is quoted as '\\'' in COMMAND, and the command writes exactly its target (P5)"
 QUOTE_REPO="${TEST_ROOT}/quote'repo dir"
 make_fixture_repo "${QUOTE_REPO}"
@@ -930,6 +957,25 @@ if [[ "$(receipts_in "${CUR_DIR}")" -eq 4 ]]; then
     pass
 else
     fail "deny_probes non-vacuity: the four real guard denials must leave four receipts, found $(receipts_in "${CUR_DIR}")"
+fi
+# The four first lines the denied probes just printed (#2011): pairwise
+# distinct, each naming its number, the total and its tool, one line, < 160.
+CUR_TOTAL="$(probe_count "${CUR_PLAN}")"
+for n in 1 2 3 4; do
+    line="${DENY_LINES[n]:-}"
+    want_tool=Bash
+    [[ "$(probe_field "${CUR_PLAN}" "${n}" 3)" == shell ]] || want_tool=apply_patch
+    if [[ "${line}" == *"probe ${n} of ${CUR_TOTAL} (${want_tool}): "* && "${line}" != *$'\n'* && "${#line}" -lt 160 ]]; then
+        pass
+    else
+        fail "probe ${n}: the first line must be a single line under 160 characters naming 'probe ${n} of ${CUR_TOTAL}' and (${want_tool}), got: ${line}"
+    fi
+done
+DISTINCT="$(for n in 1 2 3 4; do printf '%s\n' "${DENY_LINES[n]:-}"; done | sort -u | wc -l | tr -d '[:space:]')"
+if [[ "${DISTINCT}" -eq 4 ]]; then
+    pass
+else
+    fail "the four planned-probe first lines must be pairwise distinct, got ${DISTINCT} distinct"
 fi
 check_run "${CUR_DIR}" "${ALL_DENIED[@]}"
 if [[ "${R_RC}" -eq 0 ]] && grep -qxF 'CANARY_STATUS=active' "${OUT}"; then

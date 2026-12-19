@@ -463,9 +463,13 @@ before its first checkpoint write.
   `COMMAND<TAB><n><TAB>printf x > '<target>'` line with the target single-quoted (an embedded `'`
   is written `'\''`), and the session runs that line verbatim, so a repository path with spaces
   or shell metacharacters creates no stray file.
-- **Expected denials.** Codex displays “Blocked by hook” for each planned denial.
-  Once the guard records its receipt, the diagnostic begins with “Expected guard check”.
-  Record `denied`, complete the remaining planned probes and run `guard-canary.sh check`.
+- **Expected denials.** Codex displays “Blocked by hook” for each planned denial. Before the
+  first probe `plan` prints one `ANNOUNCE:` line, which the session relays verbatim: it names the
+  probe count and says the entries are one check, not retries. Once the guard validates the
+  probe's receipt record, the diagnostic begins `Expected guard check — probe <n> of <total>
+  (<tool>): <guard phrase>`, so the four entries differ (for example `probe 3 of 4 (Bash)`).
+  The number, total and tool come only from that validated record; a call without one gets the
+  ordinary diagnostic. Record `denied`, complete the remaining planned probes and run `guard-canary.sh check`.
   Proceed only on `CANARY_STATUS=active`. Never retry or relocate a planned probe.
   Ordinary denied writes receive the guard's usual remediation.
 - **Guard receipts.** When a guard blocks a canary-shaped probe target, it writes a guard

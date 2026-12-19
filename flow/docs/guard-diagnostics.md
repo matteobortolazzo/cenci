@@ -10,7 +10,7 @@ establish the caller's intent.
 | `policy` | A parsed target matched a protected scope or filename. | Leave protected files alone. For an authorized source edit, use Edit or the native patch tool at the verified absolute feature-worktree path. |
 | `unsupported` | Shell or patch syntax prevents a safe decision. | For a literal search, use Grep or plain `rg` with a short pattern and no shell operators. For an inline source edit, switch to the native editing tool. |
 | `unverifiable` | A path, working directory, payload or prerequisite could not be verified. | Resolve the named uncertainty first. |
-| `Expected guard check` | The denied call matched a registered probe and wrote a receipt. | Complete the [canary check](adapter-contract.md#codex-hook-activation-precondition). One denial cannot establish readiness. |
+| `Expected guard check — probe <n> of <total> (<tool>)` | The denied call matched a registered probe and wrote a receipt. | Complete the [canary check](adapter-contract.md#codex-hook-activation-precondition). One denial cannot establish readiness. |
 
 Never repeat an identical denied request, invent a write for a read, move a
 script into a file to avoid inspection or switch to an in-place shell editor.
@@ -20,6 +20,11 @@ The expected-probe message requires the ordered Codex manifest, recorded
 probe group, tool, guard, single target and command shape to agree. A wrong
 known tool leaves its actual name in the receipt for the checker to reject.
 It counts as an ordinary denial. No payload flag can assert a canary result.
+The probe number, the total and the tool in the first line come only from the
+validated record: the receipt helper prints them after its tool check, the
+total from a separate read of the manifest, and a guard accepts the label only
+as a single digit, a single digit and `Bash` or `apply_patch`. Anything else
+keeps the unnumbered `Expected guard check — <guard phrase>` line.
 The existing receipt protocol assumes a trusted local user who controls the
 private run directory. Only the live verification procedure can establish
 hook activation.
