@@ -20,6 +20,8 @@ The expected-probe message requires the ordered Codex manifest, recorded
 probe group, tool, guard, single target and command shape to agree. A wrong
 known tool leaves its actual name in the receipt for the checker to reject.
 It counts as an ordinary denial. No payload flag can assert a canary result.
+A `plan` answered from the per-thread session cache prints no probes, so it
+produces no expected-check denial; every refusal clears that cache.
 The probe number, the total and the tool in the first line come only from the
 validated record: the receipt helper prints them after its tool check, the
 total from a separate read of the manifest, and a guard accepts the label only

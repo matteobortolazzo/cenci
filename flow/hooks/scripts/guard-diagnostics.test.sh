@@ -81,7 +81,8 @@ edit_advice() {
 }
 # Let the native planner choose tool/group/target combinations and run id.
 canary="$scripts/../../codex/guard-canary.sh"
-bash "$canary" plan > "$root/plan"
+# A Codex session exports CODEX_THREAD_ID; unset it so the session cache (#2012) cannot answer this plan.
+env -u CODEX_THREAD_ID bash "$canary" plan > "$root/plan"
 runs=("$TMPDIR"/cenci-guard-canary-*)
 [[ ${#runs[@]} == 1 && -d "${runs[0]}" && ! -L "${runs[0]}" ]] || exit 1
 run="${runs[0]}"

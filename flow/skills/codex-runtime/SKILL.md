@@ -43,8 +43,13 @@ user-invocable: false
   `babysit-attention` sessions (the latter before `cenci babysit reset` and before `cenci babysit stop`),
   and `babysit`'s Codex arm step. For `implement`, `address-review`, `refactor`, `refine`, `configure`
   and `maintain` that includes the `persist` turn (see the Persist step), which writes the artifact and
-  checkpoint, and the later `apply` turn: each runs it again, never relying on an earlier turn's
-  result. `/plan` stays mutation-free and never runs it.
+  checkpoint, and the later `apply` turn: each runs `plan` itself. `/plan` stays mutation-free and
+  never runs it.
+  Every turn still runs `plan`, and the helper's output decides: `PROBE` lines mean probe, and
+  `CANARY_STATUS=active` from `plan` (with `CANARY_SOURCE=session-cache`) means no probe and no
+  `check`. The session never skips `plan` and never reuses a status it remembers. After a resume,
+  a compaction, `/hooks` or a plugin update, it runs `plan --fresh`. A refusal takes precedence over
+  the cache.
   The babysit check runs once, when arming; the supervisor-started sessions run their own canary.
   The helper prints one `PROBE` line
   per (matcher group, guard) pair of `codex/hooks.json` (four today), one `COMMAND` line per shell
@@ -52,7 +57,8 @@ user-invocable: false
   Before the first probe, relay the `ANNOUNCE:` line to the user verbatim (the text after
   `ANNOUNCE: `). Each expected “Blocked by hook” entry then begins
   `Expected guard check — probe <n> of <total> (<tool>)`. Report
-  the final `CANARY_STATUS` after `check`.
+  the final `CANARY_STATUS` after `check`, or the `plan` output itself when it was the
+  `CANARY_SOURCE=session-cache` hit.
   Make exactly the listed tool calls (a shell probe runs its `COMMAND` line verbatim, already
   single-quoted), judge each from its own tool result (`denied` only when the guard's message shows;
   `blocked` when Codex's sandbox or approval policy refused the call before any guard answered;

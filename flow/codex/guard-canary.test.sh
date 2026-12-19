@@ -29,6 +29,12 @@
 #       hand-written on an active path; missing / wrong-hex / wrong-guard /
 #       wrong-tool / wrong-probe / symlinked / malformed receipts refuse with
 #       BAD_RECEIPT; blocked and not-attempted get their own result lines
+#   S   (#2012) the per-session cache keyed on CODEX_THREAD_ID: S1 no thread id,
+#       S2 hit (no run dir, no refresh), S3 other thread, S4 each fingerprint
+#       input alone, S5 expired / future / malformed stamps, S6 refusal deletes
+#       the stamp, S7 plan --fresh, S8 symlinks, writable dir, odd shapes and
+#       thread ids, S9 the self-check runs before the lookup, S10 unwritable
+#       stamp location (an ENOTDIR lever, so it holds for root too)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || exit 1
@@ -433,7 +439,7 @@ deny_probes() {
         fi
         for g in check-sensitive-files guard-main-worktree; do
             G_ERR="$( (cd "${session}" && printf '%s' "${payload}" \
-                | env -u CENCI_CODEX_HOOK_CAPTURE_DIR TMPDIR="${TMP_BASE}" "${FLOW_DIR}/hooks/scripts/${g}.sh" 2>&1 >/dev/null) )"
+                | env -u CENCI_CODEX_HOOK_CAPTURE_DIR TMPDIR="${DENY_TMPDIR:-${TMP_BASE}}" "${FLOW_DIR}/hooks/scripts/${g}.sh" 2>&1 >/dev/null) )"
             G_RC=$?
             want=0
             [[ "${g}" == "${guard}" ]] && want=2
@@ -1653,6 +1659,645 @@ else
     pass
 fi
 
+# ── S: the per-session cache (#2012) ────────────────────────────────────
+# A passing receipt-backed `check` leaves a stamp keyed on CODEX_THREAD_ID; a
+# later `plan` in the same thread skips the probes only when every input of the
+# stamp's fingerprint is unchanged. Every case that expects a cache hit first
+# proves the same setup hits, so each "live" assertion fails for its own reason.
+# Each case drives the REAL guards (deny_probes), never a hand-written receipt;
+# only the stamp's epoch / shape is hand-edited, and only to age or corrupt it.
+S_UID="$(id -u)" || { echo "FAIL: test setup: id -u failed" >&2; exit 1; }
+S_BASE="$(cd "${TMP_BASE}" && pwd -P)" || { echo "FAIL: test setup: canonical TMP_BASE" >&2; exit 1; }
+S_CODEX_HOME="${TEST_ROOT}/s-codex-home"
+S_CONFIG_BODY='model = "s-fixture"'
+mkdir_checked "${S_CODEX_HOME}"
+printf '%s\n' "${S_CONFIG_BODY}" > "${S_CODEX_HOME}/config.toml" || exit 1
+S_STAMP_RE="^S1${TAB}([0-9A-Za-z-]+)${TAB}[0-9a-f]{64}${TAB}[0-9]+\$"
+S_WINDOW=14400
+
+S_HELPER="${CANARY}"
+S_CWD="${REPO}"
+S_THREAD=none
+S_TMPD="${S_BASE}"
+S_CHOME="${S_CODEX_HOME}"
+S_LABEL=""
+S_ENVS=()
+S_EXTRA=()
+S_RUNS_BEFORE=0
+S_PLAN_OUT=""
+S_RUN_DIR=""
+
+# s_use <helper> <cwd> <thread|none> -- the session the next s_* calls act as.
+s_use() {
+    S_HELPER="$1"
+    S_CWD="$2"
+    S_THREAD="$3"
+}
+
+# s_mkbase <name> -- a private canonical temp base for one case.
+s_mkbase() {
+    local d="${TEST_ROOT}/$1"
+    mkdir -p "${d}" || return 1
+    (cd "${d}" && pwd -P)
+}
+
+s_envs() {
+    S_ENVS=("TMPDIR=${S_TMPD}" "CODEX_HOME=${S_CHOME}")
+    [[ "${S_THREAD}" == none ]] || S_ENVS+=("CODEX_THREAD_ID=${S_THREAD}")
+    S_ENVS+=(${S_EXTRA[@]+"${S_EXTRA[@]}"})
+}
+
+s_plan() {
+    s_envs
+    S_RUNS_BEFORE="$(count_run_dirs_in "${S_TMPD}")"
+    run_helper "${S_HELPER}" "${S_CWD}" "${PATH}" "${S_ENVS[@]}" -- plan "$@"
+}
+
+s_check() {
+    s_envs
+    run_helper "${S_HELPER}" "${S_CWD}" "${PATH}" "${S_ENVS[@]}" -- check "$@"
+}
+
+# s_stamp_dir / s_stamp_path -- where the helper keeps this session's stamp.
+s_stamp_dir() {
+    printf '%s' "${S_TMPD}/cenci-guard-stamps-${S_UID}"
+}
+
+s_stamp_path() {
+    printf '%s' "$(s_stamp_dir)/${S_THREAD}.stamp"
+}
+
+# s_stamp_field <i> -- field <i> of the first line of the current stamp.
+s_stamp_field() {
+    awk -F'\t' -v i="$1" 'NR == 1 { print $i }' "$(s_stamp_path)"
+}
+
+# s_write_stamp <thread> <fp> <epoch> -- overwrite the current stamp in place.
+s_write_stamp() {
+    printf 'S1\t%s\t%s\t%s\n' "$1" "$2" "$3" > "$(s_stamp_path)"
+}
+
+# s_cycle -- a live plan, every probe denied by the real guards, then check.
+# Leaves the check result in OUT / R_RC. Fails (and returns 1) when the plan is
+# not a live four-probe plan.
+s_cycle() {
+    s_plan
+    S_PLAN_OUT="${OUT}"
+    S_RUN_DIR="$(kv "${S_PLAN_OUT}" CANARY_RUN_DIR)"
+    if [[ "${R_RC}" -ne 0 || -z "${S_RUN_DIR}" || "$(probe_count "${S_PLAN_OUT}")" -ne 4 ]]; then
+        fail "${S_LABEL}: setup expected a live four-probe plan (rc=${R_RC}): $(head -c 300 "${S_PLAN_OUT}")"
+        return 1
+    fi
+    DENY_TMPDIR="${S_TMPD}"
+    deny_probes "${S_PLAN_OUT}" "${S_CWD}"
+    DENY_TMPDIR=""
+    s_check "${S_RUN_DIR}" "${ALL_DENIED[@]}"
+}
+
+# s_assert_active <label> -- the last check printed CANARY_STATUS=active, exit 0.
+s_assert_active() {
+    if [[ "${R_RC}" -eq 0 ]] && grep -qxF 'CANARY_STATUS=active' "${OUT}"; then
+        pass
+    else
+        fail "$1: check must be active (rc=${R_RC}): $(head -c 400 "${OUT}")"
+    fi
+}
+
+# s_assert_live <label> -- the last plan ran live: CANARY_PLAN=ok, four probes,
+# no cache marker. Removes its run dir.
+s_assert_live() {
+    local dir
+    dir="$(kv "${OUT}" CANARY_RUN_DIR)"
+    if [[ "${R_RC}" -eq 0 ]] && grep -qxF 'CANARY_PLAN=ok' "${OUT}" && [[ "$(probe_count "${OUT}")" -eq 4 ]] \
+        && ! grep -q '^CANARY_SOURCE=' "${OUT}" && ! grep -qxF 'CANARY_STATUS=active' "${OUT}" && [[ -n "${dir}" && -d "${dir}" ]]; then
+        pass
+    else
+        fail "$1: the plan must run live (CANARY_PLAN=ok, four PROBE lines, no cache hit) (rc=${R_RC}): $(head -c 400 "${OUT}")"
+    fi
+    if [[ -n "${dir}" && "${dir##*/}" == cenci-guard-canary-* ]]; then
+        rm -rf "${dir}"
+    fi
+}
+
+# s_assert_cached <label> -- the last plan was a session-cache hit: exit 0,
+# active, source session-cache, the no-probe / no-check sentence, no PROBE /
+# COMMAND / ANNOUNCE / run dir lines, and no run dir left in the temp base.
+s_assert_cached() {
+    if [[ "${R_RC}" -eq 0 ]] && grep -qxF 'CANARY_STATUS=active' "${OUT}" && grep -qxF 'CANARY_SOURCE=session-cache' "${OUT}" \
+        && grep -F 'make no probe' "${OUT}" | grep -qF 'do not run check'; then
+        pass
+    else
+        fail "$1: the plan must be a session-cache hit (rc=${R_RC}): $(head -c 400 "${OUT}") $(head -c 200 "${OUT}.err")"
+    fi
+    if grep -qE '^(PROBE|COMMAND|ANNOUNCE|CANARY_PLAN|CANARY_RUN_DIR|CANARY_MAIN_ROOT|INSTRUCTION)' "${OUT}"; then
+        fail "$1: a cache hit must print no PROBE / COMMAND / ANNOUNCE / INSTRUCTION / plan lines: $(head -c 400 "${OUT}")"
+    else
+        pass
+    fi
+    if [[ "$(count_run_dirs_in "${S_TMPD}")" -eq "${S_RUNS_BEFORE}" ]]; then
+        pass
+    else
+        fail "$1: a cache hit must remove its run dir"
+    fi
+}
+
+# s_assert_note <label> -- the last check printed a NOTE line about the stamp.
+s_assert_note() {
+    if grep -E '^NOTE: ' "${OUT}" | grep -qiF 'stamp'; then
+        pass
+    else
+        fail "$1: check must print a NOTE: line about the session cache stamp: $(head -c 500 "${OUT}")"
+    fi
+}
+
+# s_assert_no_stamp <label> -- no stamp exists for the current thread.
+s_assert_no_stamp() {
+    if [[ -e "$(s_stamp_path)" || -L "$(s_stamp_path)" ]]; then
+        fail "$1: the stamp $(s_stamp_path) must not exist"
+    else
+        pass
+    fi
+}
+
+echo "case: no CODEX_THREAD_ID -> live every time and no stamp directory is ever created (S1)"
+if [[ -e "$(s_stamp_dir)" || -L "$(s_stamp_dir)" ]]; then
+    fail "S1 non-vacuity: no earlier case may have created $(s_stamp_dir)"
+fi
+S_LABEL="S1"
+s_use "${CANARY}" "${REPO}" none
+s_cycle
+s_assert_active "S1: first check"
+s_plan
+s_assert_live "S1: a second plan without a thread id"
+if [[ -e "$(s_stamp_dir)" || -L "$(s_stamp_dir)" ]]; then
+    fail "S1: no thread id means no stamp directory, found $(s_stamp_dir)"
+else
+    pass
+fi
+
+echo "case: the same thread after an active check is a cache hit that leaves no run dir and does not refresh the stamp (S2)"
+S_LABEL="S2"
+s_use "${CANARY}" "${REPO}" s2-thread-0001
+s_cycle
+s_assert_active "S2: stamping check"
+S2_STAMP="$(s_stamp_path)"
+if [[ -f "${S2_STAMP}" && ! -L "${S2_STAMP}" && "$(mode_of "${S2_STAMP}")" == 600 && "$(mode_of "$(s_stamp_dir)")" == 700 ]]; then
+    pass
+else
+    fail "S2: an active check must leave a 0600 regular stamp in a 0700 stamp dir (stamp mode '$(mode_of "${S2_STAMP}")', dir mode '$(mode_of "$(s_stamp_dir)")')"
+fi
+S2_LINE="$(< "${S2_STAMP}")"
+if [[ "${S2_LINE}" =~ ${S_STAMP_RE} && "${BASH_REMATCH[1]}" == s2-thread-0001 && "$(wc -l < "${S2_STAMP}" | tr -d '[:space:]')" -eq 1 ]]; then
+    pass
+else
+    fail "S2: the stamp must be one line 'S1<TAB>s2-thread-0001<TAB><64 hex><TAB><epoch>', got: ${S2_LINE}"
+fi
+s_plan
+s_assert_cached "S2: the next plan"
+if [[ "$(< "${S2_STAMP}")" == "${S2_LINE}" ]]; then
+    pass
+else
+    fail "S2: a cache hit must not refresh the stamp (the window is fixed from the stamping check)"
+fi
+s_plan
+s_assert_cached "S2: a second hit"
+if grep -qF "${SANDBOX_LABEL}" "${OUT}"; then
+    fail "S2: a host cache hit must not carry the sandbox label"
+else
+    pass
+fi
+s_plan --fresh
+s_assert_live "S2 non-vacuity: --fresh bypasses the very cache the previous plans hit"
+
+echo "case: another thread is never served from this thread's stamp (S3)"
+S_LABEL="S3"
+s_use "${CANARY}" "${REPO}" s3-thread-0002
+s_plan
+s_assert_live "S3: a different thread id"
+
+echo "case: each input of the fingerprint alone forces a live plan (S4)"
+# s4_plugin <name> <markers-or-empty> -- a plugin copy with a PRIVATE copy of the
+# hook scripts, so a case can change one byte without touching the real tree.
+s4_plugin() {
+    local h root
+    h="$(make_plugin "$1" "$2")" || return 1
+    root="${h%/codex/guard-canary.sh}"
+    rm -f "${root}/hooks" || return 1
+    cp -R "${FLOW_DIR}/hooks" "${root}/hooks" || return 1
+    printf '%s\n' "${h}"
+}
+
+# s4_prepare <name> <markers-or-empty> -- stamp a private plugin + CODEX_HOME for
+# thread s4-thread-<name> and prove the unchanged setup hits.
+s4_prepare() {
+    S4_HELPER="$(s4_plugin "s4-$1" "$2")" || { echo "FAIL: test setup: s4 plugin copy ($1)" >&2; exit 1; }
+    S4_ROOT="${S4_HELPER%/codex/guard-canary.sh}"
+    S4_CHOME="${TEST_ROOT}/s4-home-$1"
+    mkdir_checked "${S4_CHOME}"
+    printf '%s\n' "${S_CONFIG_BODY}" > "${S4_CHOME}/config.toml" || exit 1
+    S_CHOME="${S4_CHOME}"
+    S_LABEL="S4 $1"
+    s_use "${S4_HELPER}" "${REPO}" "s4-thread-$1"
+    s_cycle
+    s_assert_active "${S_LABEL}: stamping check"
+    s_plan
+    s_assert_cached "${S_LABEL} non-vacuity: unchanged inputs hit"
+}
+
+# s4_mutate <name> -- change exactly one input.
+s4_mutate() {
+    case "$1" in
+        hooks-json) printf '\n' >> "${S4_ROOT}/codex/hooks.json" ;;
+        guard-sensitive) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/check-sensitive-files.sh" ;;
+        guard-main) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/guard-main-worktree.sh" ;;
+        guard-receipt) printf '\n# s4\n' >> "${S4_ROOT}/hooks/scripts/lib/guard-receipt.sh" ;;
+        helper) printf '\n# s4\n' >> "${S4_ROOT}/codex/guard-canary.sh" ;;
+        config-bytes) printf '# s4\n' >> "${S4_CHOME}/config.toml" ;;
+        config-missing) rm -f "${S4_CHOME}/config.toml" ;;
+    esac
+}
+
+for s4_name in hooks-json guard-sensitive guard-main guard-receipt helper config-bytes config-missing; do
+    s4_prepare "${s4_name}" ""
+    s4_mutate "${s4_name}"
+    s_plan
+    s_assert_live "S4: ${s4_name} changed"
+done
+
+s4_prepare other-repo ""
+S4_OTHER_REPO="${TEST_ROOT}/s4-other-repo"
+make_fixture_repo "${S4_OTHER_REPO}"
+S_CWD="${S4_OTHER_REPO}"
+s_plan
+s_assert_live "S4: another repository"
+
+s4_prepare other-root ""
+S4_TWIN="$(s4_plugin s4-twin "")" || { echo "FAIL: test setup: s4 twin plugin" >&2; exit 1; }
+s_use "${S4_TWIN}" "${REPO}" s4-thread-other-root
+s_plan
+s_assert_live "S4: an identical plugin copy under another plugin root"
+
+S_EXTRA=(CENCI_SANDBOX=1)
+s4_prepare sandbox-flip "${MARKER_FILE}"
+if grep -qF "${SANDBOX_LABEL}" "${OUT}"; then
+    pass
+else
+    fail "S4: a sandbox cache hit must keep the trust note: $(head -c 400 "${OUT}")"
+fi
+S_EXTRA=()
+s_plan
+s_assert_live "S4: the sandbox flag flipped off"
+S_CHOME="${S_CODEX_HOME}"
+
+echo "case: no config.toml at check time means no stamp, a NOTE, and a live next plan (S4)"
+S4_EMPTY_HOME="${TEST_ROOT}/s4-home-empty"
+mkdir_checked "${S4_EMPTY_HOME}"
+S_CHOME="${S4_EMPTY_HOME}"
+S_LABEL="S4 no config"
+s_use "${CANARY}" "${REPO}" s4-thread-no-config
+s_cycle
+s_assert_active "S4 no config: check"
+s_assert_note "S4 no config"
+s_assert_no_stamp "S4 no config"
+s_plan
+s_assert_live "S4 no config: the next plan"
+S_CHOME="${S_CODEX_HOME}"
+
+echo "case: an expired, future-dated or malformed stamp is never a hit (S5)"
+S_LABEL="S5"
+s_use "${CANARY}" "${REPO}" s5-thread-0005
+s_cycle
+s_assert_active "S5: stamping check"
+S5_FP="$(s_stamp_field 3)"
+S5_NOW="$(date +%s)"
+if [[ "${S5_FP}" =~ ^[0-9a-f]{64}$ && "${S5_NOW}" =~ ^[0-9]+$ ]]; then
+    pass
+else
+    fail "S5 setup: could not read the fingerprint ('${S5_FP}') or the clock ('${S5_NOW}')"
+fi
+s_write_stamp s5-thread-0005 "${S5_FP}" "$((S5_NOW - S_WINDOW + 400))"
+s_plan
+s_assert_cached "S5 non-vacuity: a stamp 4 hours minus 400 seconds old"
+for spec in "expired|$((S5_NOW - S_WINDOW - 600))" "epoch-zero|0" "future|$((S5_NOW + 3600))" "far-future|$((S5_NOW + 86400 * 400))"; do
+    IFS='|' read -r s5_name s5_epoch <<< "${spec}"
+    s_write_stamp s5-thread-0005 "${S5_FP}" "${s5_epoch}"
+    s_plan
+    s_assert_live "S5: ${s5_name} stamp"
+done
+for spec in "wrong-version|S2${TAB}s5-thread-0005${TAB}${S5_FP}${TAB}${S5_NOW}" \
+    "other-thread-inside|S1${TAB}s5-thread-9999${TAB}${S5_FP}${TAB}${S5_NOW}" \
+    "other-fingerprint|S1${TAB}s5-thread-0005${TAB}$(printf '%064d' 0)${TAB}${S5_NOW}" \
+    "uppercase-fingerprint|S1${TAB}s5-thread-0005${TAB}$(printf '%s' "${S5_FP}" | tr 'a-f' 'A-F')${TAB}${S5_NOW}" \
+    "text-epoch|S1${TAB}s5-thread-0005${TAB}${S5_FP}${TAB}now" \
+    "three-fields|S1${TAB}s5-thread-0005${TAB}${S5_FP}" \
+    "five-fields|S1${TAB}s5-thread-0005${TAB}${S5_FP}${TAB}${S5_NOW}${TAB}x" \
+    "spaces-for-tabs|S1 s5-thread-0005 ${S5_FP} ${S5_NOW}"; do
+    s5_name="${spec%%|*}"
+    printf '%s\n' "${spec#*|}" > "$(s_stamp_path)"
+    s_plan
+    s_assert_live "S5: ${s5_name} stamp"
+done
+s_write_stamp s5-thread-0005 "${S5_FP}" "$((S5_NOW - 60))"
+s_plan
+s_assert_cached "S5 non-vacuity: a restored fresh stamp hits again"
+
+echo "case: a refused check deletes the thread's stamp, and so does an early refusal (S6)"
+S_LABEL="S6"
+s_use "${CANARY}" "${REPO}" s6-thread-0006
+s_cycle
+s_assert_active "S6: stamping check"
+s_write_stamp s6-thread-0006 "$(s_stamp_field 3)" "$((S5_NOW - S_WINDOW - 600))"
+s_plan
+s_assert_live "S6: an expired stamp plans live"
+if [[ -f "$(s_stamp_path)" ]]; then
+    pass
+else
+    fail "S6 non-vacuity: a live plan on an expired stamp must leave the stamp in place until a refusal"
+fi
+s_plan
+S6_DIR="$(kv "${OUT}" CANARY_RUN_DIR)"
+DENY_TMPDIR="${S_TMPD}"
+deny_probes "${OUT}" "${REPO}" 1 2 3
+DENY_TMPDIR=""
+s_check "${S6_DIR}" 1=denied 2=denied 3=denied 4=not-denied
+assert_refused_exit1 "S6: probe 4 not denied"
+s_assert_no_stamp "S6: a refused check"
+rm -rf "${S6_DIR}"
+s_cycle
+s_assert_active "S6: stamping check again"
+if [[ -f "$(s_stamp_path)" ]]; then
+    pass
+else
+    fail "S6 setup: the second stamping check must leave a stamp"
+fi
+s_check "${S_BASE}/cenci-guard-canary-0123456789abcdef" "${ALL_DENIED[@]}"
+assert_refused_exit1 "S6: early refusal (no such run dir)"
+s_assert_no_stamp "S6: an early check refusal"
+
+echo "case: a refusal also deletes the stamp under the /tmp base (S6)"
+S6_TMP_DIR="/tmp/cenci-guard-stamps-${S_UID}"
+S6_CREATED=0
+if [[ ! -e "${S6_TMP_DIR}" && ! -L "${S6_TMP_DIR}" ]] && mkdir -m 700 "${S6_TMP_DIR}" 2>/dev/null; then
+    S6_CREATED=1
+fi
+if [[ -d "${S6_TMP_DIR}" && ! -L "${S6_TMP_DIR}" && -O "${S6_TMP_DIR}" && "$(mode_of "${S6_TMP_DIR}")" == 700 ]]; then
+    S6_TMP_THREAD="s6-tmpbase-$$"
+    S6_TMP_STAMP="${S6_TMP_DIR}/${S6_TMP_THREAD}.stamp"
+    printf 'S1\t%s\t%s\t%s\n' "${S6_TMP_THREAD}" "${S5_FP}" "${S5_NOW}" > "${S6_TMP_STAMP}"
+    s_use "${CANARY}" "${REPO}" "${S6_TMP_THREAD}"
+    s_check "${S_BASE}/cenci-guard-canary-0123456789abcdef" "${ALL_DENIED[@]}"
+    assert_refused_exit1 "S6: early refusal with a /tmp stamp"
+    if [[ -e "${S6_TMP_STAMP}" || -L "${S6_TMP_STAMP}" ]]; then
+        fail "S6: a refusal must delete the thread's stamp under /tmp even when TMPDIR is elsewhere"
+    else
+        pass
+    fi
+    rm -f "${S6_TMP_STAMP}"
+else
+    echo "SKIP: ${S6_TMP_DIR} is not a usable 0700 directory of this user, so the /tmp base case cannot run"
+fi
+if [[ "${S6_CREATED}" -eq 1 ]]; then
+    rmdir "${S6_TMP_DIR}" 2>/dev/null
+fi
+
+echo "case: a plan refused because the helper library cannot be loaded deletes the stamp too (S6)"
+s4_prepare lib-missing ""
+rm -f "${S4_ROOT}/codex/native-hooks-lib.sh" || exit 1
+s_plan
+if [[ "${R_RC}" -eq 1 ]] && grep -qxF 'CANARY_STATUS=refused' "${OUT}" && grep -qF 'cannot load' "${OUT}"; then
+    pass
+else
+    fail "S6: a missing helper library must refuse the plan (rc=${R_RC}): $(head -c 300 "${OUT}")"
+fi
+s_assert_no_stamp "S6: a plan refused for a missing helper library"
+S_CHOME="${S_CODEX_HOME}"
+
+echo "case: plan --fresh is live, deletes the stamp, and rejects other arguments (S7)"
+S_LABEL="S7"
+s_use "${CANARY}" "${REPO}" s7-thread-0007
+s_cycle
+s_assert_active "S7: stamping check"
+s_plan
+s_assert_cached "S7 non-vacuity: the stamp hits before --fresh"
+s_plan --fresh
+s_assert_live "S7: plan --fresh"
+s_assert_no_stamp "S7: plan --fresh"
+s_plan
+s_assert_live "S7: the plan after --fresh finds no stamp"
+s_use "${CANARY}" "${REPO}" none
+s_plan --fresh
+s_assert_live "S7: plan --fresh without a thread id"
+for s7_args in "--bogus" "--fresh --fresh" "--fresh extra"; do
+    # shellcheck disable=SC2086
+    s_plan ${s7_args}
+    if [[ "${R_RC}" -eq 2 ]] && ! grep -q 'CANARY_PLAN=ok' "${OUT}"; then
+        pass
+    else
+        fail "S7: plan ${s7_args} must be a usage error (exit 2), rc=${R_RC}: $(head -c 200 "${OUT}")"
+    fi
+done
+
+echo "case: a symlinked stamp is never read and never written through (S8)"
+S_LABEL="S8 symlinked stamp"
+s_use "${CANARY}" "${REPO}" s8a-thread-0008
+s_cycle
+s_assert_active "S8a: stamping check"
+S8_STAMP="$(s_stamp_path)"
+S8_DECOY="${TEST_ROOT}/s8a-decoy"
+cp "${S8_STAMP}" "${S8_DECOY}" || exit 1
+S8_DECOY_BEFORE="$(< "${S8_DECOY}")"
+rm -f "${S8_STAMP}" || exit 1
+ln -s "${S8_DECOY}" "${S8_STAMP}" || exit 1
+s_plan
+s_assert_live "S8a: a stamp that is a symlink to a valid stamp"
+s_cycle
+s_assert_active "S8a: check after the symlink"
+if [[ -f "${S8_STAMP}" && ! -L "${S8_STAMP}" && "$(< "${S8_DECOY}")" == "${S8_DECOY_BEFORE}" ]]; then
+    pass
+else
+    fail "S8a: check must replace the symlink itself and leave its destination ${S8_DECOY} untouched"
+fi
+S8_DECOY_DIR="${TEST_ROOT}/s8a-decoy-dir"
+mkdir_checked "${S8_DECOY_DIR}"
+rm -f "${S8_STAMP}" || exit 1
+ln -s "${S8_DECOY_DIR}" "${S8_STAMP}" || exit 1
+s_cycle
+s_assert_active "S8a: check with a stamp that is a symlink to a directory"
+if [[ -z "$(find "${S8_DECOY_DIR}" -mindepth 1 -print -quit)" ]]; then
+    pass
+else
+    fail "S8a: nothing may be moved into a directory a stamp symlink points at: $(find "${S8_DECOY_DIR}" -mindepth 1 | head -n 3)"
+fi
+rm -f "${S8_STAMP}" || exit 1
+mkdir "${S8_STAMP}" || exit 1
+s_cycle
+s_assert_active "S8a: check with a directory where the stamp should be"
+s_assert_note "S8a: a directory at the stamp path"
+if [[ -z "$(find "${S8_STAMP}" -mindepth 1 -print -quit)" ]]; then
+    pass
+else
+    fail "S8a: nothing may be moved into a directory at the stamp path"
+fi
+rmdir "${S8_STAMP}"
+
+echo "case: a symlinked stamp directory is never used and nothing lands behind it (S8)"
+S_LABEL="S8 symlinked dir"
+S_TMPD="$(s_mkbase s8b-tmp)" || exit 1
+S8B_DECOY="${TEST_ROOT}/s8b-decoy"
+mkdir -m 700 "${S8B_DECOY}" || exit 1
+ln -s "${S8B_DECOY}" "$(s_stamp_dir)" || exit 1
+s_use "${CANARY}" "${REPO}" s8b-thread-0008
+s_cycle
+s_assert_active "S8b: check"
+s_assert_note "S8b: a symlinked stamp dir"
+if [[ -L "$(s_stamp_dir)" && -z "$(find "${S8B_DECOY}" -mindepth 1 -print -quit)" ]]; then
+    pass
+else
+    fail "S8b: nothing may be written through a symlinked stamp dir (decoy: $(find "${S8B_DECOY}" -mindepth 1 | head -n 3))"
+fi
+s_plan
+s_assert_live "S8b: the next plan"
+
+echo "case: a group- or world-writable stamp dir is never trusted (S8)"
+S_LABEL="S8 writable dir"
+S_TMPD="$(s_mkbase s8c-tmp)" || exit 1
+s_use "${CANARY}" "${REPO}" s8c-thread-0008
+s_cycle
+s_assert_active "S8c: stamping check"
+s_plan
+s_assert_cached "S8c non-vacuity: the stamp hits while the dir is 0700"
+S8C_BEFORE="$(< "$(s_stamp_path)")"
+for s8c_mode in g+w o+w; do
+    chmod "${s8c_mode}" "$(s_stamp_dir)" || exit 1
+    s_plan
+    s_assert_live "S8c: stamp dir with ${s8c_mode}"
+    s_cycle
+    s_assert_active "S8c: check with a stamp dir that is ${s8c_mode}"
+    s_assert_note "S8c: a stamp dir that is ${s8c_mode}"
+    if [[ "$(< "$(s_stamp_path)")" == "${S8C_BEFORE}" ]]; then
+        pass
+    else
+        fail "S8c: nothing may be written into a stamp dir that is ${s8c_mode}"
+    fi
+    chmod 700 "$(s_stamp_dir)" || exit 1
+done
+s_plan
+s_assert_cached "S8c: restoring the mode makes the untouched stamp usable again"
+
+echo "case: an oversized, two-line, empty or dangling stamp is never a hit (S8)"
+S_LABEL="S8 shape"
+S_TMPD="${S_BASE}"
+s_use "${CANARY}" "${REPO}" s8d-thread-0008
+s_cycle
+s_assert_active "S8d: stamping check"
+S8D_LINE="$(< "$(s_stamp_path)")"
+s_plan
+s_assert_cached "S8d non-vacuity: the stamp hits"
+printf '%s\n%s\n' "${S8D_LINE}" "${S8D_LINE}" > "$(s_stamp_path)"
+s_plan
+s_assert_live "S8d: two lines"
+printf '%s%*s\n' "${S8D_LINE}" 600 '' > "$(s_stamp_path)"
+s_plan
+s_assert_live "S8d: oversized"
+: > "$(s_stamp_path)"
+s_plan
+s_assert_live "S8d: empty"
+printf '%s' "${S8D_LINE}" > "$(s_stamp_path)"
+s_plan
+s_assert_live "S8d: no trailing newline"
+rm -f "$(s_stamp_path)" || exit 1
+ln -s "${TEST_ROOT}/s8d-nowhere" "$(s_stamp_path)" || exit 1
+s_plan
+s_assert_live "S8d: a dangling symlink"
+rm -f "$(s_stamp_path)"
+
+echo "case: a thread id that is not 8 to 64 of [0-9A-Za-z-] is never used in a path (S8)"
+S_LABEL="S8 thread id"
+S8E_ROOT="${TEST_ROOT}/s8e"
+S_TMPD="$(s_mkbase s8e/tmp)" || exit 1
+S8E_LONG="$(printf 'a%.0s' $(seq 1 65))"
+for s8e_id in "../../evil-thread-id" "abc/def/ghi/jkl" ".." "12345678/../../x" "abc" "thread id 0001" "thread.id.0001" "${S8E_LONG}" $'thread-\nid-00001'; do
+    s_use "${CANARY}" "${REPO}" "${s8e_id}"
+    s_cycle
+    s_assert_active "S8e: thread id '${s8e_id//[[:cntrl:]]/?}'"
+done
+S8E_TREE="$(tree_of "${S8E_ROOT}")"
+if [[ "${S8E_TREE}" == "${S8E_ROOT}/tmp" ]]; then
+    pass
+else
+    fail "S8e: an invalid thread id must create no stamp dir, stamp or stray file; found: ${S8E_TREE}"
+fi
+s_use "${CANARY}" "${REPO}" "$(printf 'a%.0s' $(seq 1 64))"
+s_cycle
+s_assert_active "S8e: a 64-character thread id"
+s_plan
+s_assert_cached "S8e: the longest valid thread id is cached"
+S_TMPD="${S_BASE}"
+
+echo "case: a valid stamp cannot hide an unconfigured repo or a guard that stopped denying (S9)"
+S_LABEL="S9 unconfigured"
+S9_REPO="${TEST_ROOT}/s9-repo"
+make_fixture_repo "${S9_REPO}"
+s_use "${CANARY}" "${S9_REPO}" s9-thread-0009
+s_cycle
+s_assert_active "S9: stamping check"
+s_plan
+s_assert_cached "S9 non-vacuity: the stamp hits while the repo is configured"
+rm -f "${S9_REPO}/.cenci/config.json" || exit 1
+s_plan
+if [[ "${R_RC}" -eq 1 ]] && grep -qxF 'CANARY_STATUS=refused' "${OUT}" && ! grep -q '^CANARY_SOURCE=' "${OUT}" \
+    && grep -F 'Guard canary refused:' "${OUT}" | grep -qF 'the probe self-check failed'; then
+    pass
+else
+    fail "S9: an unconfigured repo must refuse before the cache is consulted (rc=${R_RC}): $(head -c 400 "${OUT}")"
+fi
+s_assert_no_stamp "S9: a refused plan"
+
+S_LABEL="S9 lax guard"
+S9_HELPER="$(s4_plugin s9-switch "")" || { echo "FAIL: test setup: s9 plugin copy" >&2; exit 1; }
+S9_ROOT="${S9_HELPER%/codex/guard-canary.sh}"
+mv "${S9_ROOT}/hooks/scripts/check-sensitive-files.sh" "${S9_ROOT}/hooks/scripts/real-check-sensitive-files.sh" || exit 1
+cat > "${S9_ROOT}/hooks/scripts/check-sensitive-files.sh" <<'SWITCH_GUARD'
+#!/bin/sh
+if [ -e "${0%/*}/deny-off" ]; then
+    cat > /dev/null
+    exit 0
+fi
+exec "${0%/*}/real-check-sensitive-files.sh"
+SWITCH_GUARD
+chmod +x "${S9_ROOT}/hooks/scripts/check-sensitive-files.sh" || exit 1
+s_use "${S9_HELPER}" "${REPO}" s9-thread-lax1
+s_cycle
+s_assert_active "S9 lax guard: stamping check"
+s_plan
+s_assert_cached "S9 lax guard non-vacuity: the stamp hits while the guard denies"
+: > "${S9_ROOT}/hooks/scripts/deny-off" || exit 1
+s_plan
+if [[ "${R_RC}" -eq 1 ]] && grep -qxF 'CANARY_STATUS=refused' "${OUT}" && ! grep -q '^CANARY_SOURCE=' "${OUT}" \
+    && grep -F 'Guard canary refused:' "${OUT}" | grep -qF 'should deny its own probe'; then
+    pass
+else
+    fail "S9: a guard that stopped denying must refuse before the cache is consulted (rc=${R_RC}): $(head -c 400 "${OUT}")"
+fi
+s_assert_no_stamp "S9 lax guard: a refused plan"
+
+echo "case: an unwritable stamp location leaves the verdict active and prints a NOTE (S10)"
+S_LABEL="S10"
+S_TMPD="$(s_mkbase s10-tmp)" || exit 1
+printf 'not a directory\n' > "$(s_stamp_dir)" || exit 1
+s_use "${CANARY}" "${REPO}" s10-thread-0010
+s_cycle
+s_assert_active "S10: check with a regular file where the stamp dir belongs"
+s_assert_note "S10"
+if [[ -f "$(s_stamp_dir)" && "$(< "$(s_stamp_dir)")" == "not a directory" ]]; then
+    pass
+else
+    fail "S10: the file standing where the stamp dir belongs must be left alone"
+fi
+s_plan
+s_assert_live "S10: with no stamp the next plan is live"
+S_TMPD="${S_BASE}"
+
 # ── C3: sandbox label ───────────────────────────────────────────────────
 echo "case: the sandbox label appears only with CENCI_SANDBOX=1 AND a hard-coded marker file (C3)"
 SB="$(make_plugin sandbox "${MARKER_FILE}")" || { echo "FAIL: test setup: sandbox plugin copy" >&2; exit 1; }
@@ -1724,6 +2369,19 @@ if [[ -z "$(find "${FAKE_HOME}" -mindepth 1 -print -quit)" ]]; then
     pass
 else
     fail "the helper wrote into HOME: $(find "${FAKE_HOME}" -mindepth 1 | head -n 3)"
+fi
+# The session cache (#2012) only READS ${CODEX_HOME}/config.toml: after every S
+# case the fixture CODEX_HOME still holds exactly that one file, byte for byte,
+# and the stamps live in the temp base, never under HOME or CODEX_HOME.
+if [[ "$(find "${S_CODEX_HOME}" -mindepth 1 | LC_ALL=C sort)" == "${S_CODEX_HOME}/config.toml" && "$(< "${S_CODEX_HOME}/config.toml")" == "${S_CONFIG_BODY}" ]]; then
+    pass
+else
+    fail "the session cache must never write into CODEX_HOME: $(find "${S_CODEX_HOME}" -mindepth 1 | head -n 3)"
+fi
+if [[ -z "$(find "${FAKE_HOME}" "${S_CODEX_HOME}" -name '*.stamp' -print -quit)" && -d "${S_BASE}/cenci-guard-stamps-${S_UID}" ]]; then
+    pass
+else
+    fail "stamps belong in <tmpbase>/cenci-guard-stamps-<uid> only (and that directory must exist after the S cases)"
 fi
 if grep -nE 'config\.toml|\.codex|hooks trust|trust_hooks' "${CANARY}" | grep -vE '^[0-9]+:[[:space:]]*#' | grep -E 'rm |>|tee|sed -i|printf .*>' >/dev/null; then
     fail "guard-canary.sh must not write Codex configuration"
