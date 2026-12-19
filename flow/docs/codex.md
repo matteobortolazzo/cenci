@@ -441,10 +441,11 @@ artifact and the checkpoint) and the normal-mode `apply` of `implement`, `addres
 launch or input, `close` after its confirmation and before `close-parent.sh`, the supervisor-started
 `ci-repair` session, `babysit-attention` (before `cenci babysit reset` and before
 `cenci babysit stop`, never for its summary, its question or a headless `codex exec` run), and
-`babysit`'s Codex arm step. `/plan` stays mutation-free and does not run it, and the
-check is unconditional, so it runs in every session, sandbox included, and again in each turn.
-`skills/codex-runtime/SKILL.md` owns the procedure; Claude Code sessions are excluded because
-Claude Code has no pending-trust state for plugin hooks.
+`babysit`'s Codex arm step. `/plan` stays mutation-free and does not run it. Every session,
+sandbox included, runs `plan` in every turn, and the helper's output decides: `PROBE` lines mean
+probe, and `CANARY_STATUS=active` from `plan` means no probe (see the Session cache bullet), never a
+status the session remembers. `skills/codex-runtime/SKILL.md` owns the procedure; Claude Code
+sessions are excluded because Claude Code has no pending-trust state for plugin hooks.
 
 The babysit check runs once, when arming. It does not carry over to the `ci-repair` and
 `babysit-attention` sessions the supervisor starts later, which run their own canary. A
@@ -493,6 +494,27 @@ before its first checkpoint write.
   not match the run is named on a `BAD_RECEIPT:` line, and a valid receipt next to a `blocked`,
   `not-attempted` or `not-denied` report prints the same line prefixed
   `GUARD RECEIPT PRESENT BUT REPORTED <verdict>`, naming both.
+- **Session cache.** A passing `check` leaves a stamp for the Codex thread, keyed on
+  `CODEX_THREAD_ID` (8 to 64 of `[0-9A-Za-z-]`, anything else means no cache), at
+  `<tmpbase>/cenci-guard-stamps-<uid>/<thread>.stamp`: one line, `S1<TAB><thread><TAB><fingerprint><TAB><epoch>`.
+  The directory is created 0700 and used only as a real directory, not a symlink, owned by you and
+  not group- or world-writable; the stamp is read only as a small regular non-symlink file of exactly
+  that shape and is written with `mktemp` then `mv -f`. The fingerprint is the sha256 over `S1`, the
+  plugin root, the main root, the sandbox flag and the sha256 of `codex/hooks.json`, both guard
+  scripts, `lib/guard-receipt.sh`, `guard-canary.sh` and `${CODEX_HOME:-$HOME/.codex}/config.toml`;
+  every hash must be 64 hex characters, and any failure, a missing `config.toml` included, means no
+  cache. `plan` still parses the manifest, makes its run directory and runs the probe self-check
+  first, so an unconfigured repository or a guard that stopped denying refuses before the cache is
+  looked up. Then, when the stamp is valid, the fingerprint matches and `0 <= now - epoch <= 14400`
+  seconds (a fixed window that cache hits do not refresh), `plan` removes its run directory and
+  prints `CANARY_STATUS=active`, `CANARY_SOURCE=session-cache`, one sentence telling the session
+  to make no probe and not run `check`, and the trust note, then exits 0; it prints no `PROBE`,
+  `COMMAND` or `ANNOUNCE:` line. `plan --fresh` skips the lookup and deletes the thread's stamp: the
+  session runs it after a resume, a compaction, `/hooks` or a plugin update, and the native runner
+  `codex/native-hooks.test.sh` always does. A failed stamp write prints `NOTE:` and leaves the
+  `active` verdict unchanged. Every `refused` from `plan` or `check` deletes the thread's stamp under
+  both `$TMPDIR` and `/tmp`, and a refusal takes precedence over the cache. Cross-session caching is
+  out of scope: a new session can start with its hooks off and leave no trace on disk.
 - **What `active` proves.** `CANARY_STATUS=active` rests on the guards' own receipts, the
   session's report of each probe and the filesystem check. A receipt catches a session that
   misreports, such as a sandbox refusal reported as a denial; it cannot stop a session that
@@ -502,6 +524,13 @@ before its first checkpoint write.
   guard or `check` has tested it, which hangs that one guard or `check` call until it is killed or
   times out; both read only a bounded prefix of a regular file, so an oversized file cannot stall them.
   This is a readiness check, not proof; the opt-in native run is the real evidence.
+  A cached `active` result means this thread passed a receipt-backed live check within 4 hours, and
+  the plugin files, repository, sandbox flag and `config.toml` bytes have not changed since. It does
+  not catch:
+  - a thread resumed in a new Codex process whose hooks are off only through a launch override, or
+    after a Codex upgrade that re-pends hooks without changing `config.toml`;
+  - a nested Codex that inherits its parent's `CODEX_THREAD_ID`;
+  - same-user forgery of the stamp, which is the risk already accepted for receipts.
 - **Refusal.** Any probe that is not a receipt-backed denial refuses before any mutation. The
   refusal names pending or untrusted hooks as the likely cause and points to `/hooks`; rerun the
   workflow after reviewing them.
@@ -523,8 +552,11 @@ before its first checkpoint write.
   `/tmp`, the same order `plan` uses to pick it. A `guard-main-worktree` probe whose run directory the hook process cannot find under `$TMPDIR` or `/tmp` gets no receipt, so the canary refuses (fail closed). That happens when Codex gives hook processes a different `$TMPDIR` than the session's tool calls, or keeps them away from the run directory.
 
 Verified so far: `codex/guard-canary.test.sh` exercises the helper against the real guard
-scripts, `codex/native-hooks.gate.test.sh` covers the native runner's canary scenario with a
-Codex stub, and `codex/workflows.test.sh` asserts where each surface runs the step. Native
+scripts (section S covers the session cache), `codex/native-hooks.gate.test.sh` covers the native
+runner's canary scenario with a Codex stub, including its `plan --fresh` call, and
+`codex/workflows.test.sh` asserts where each surface runs the step. That `CODEX_THREAD_ID` is
+present in shell calls, stable across turns and distinct per thread in a real Codex is a pending
+native run ([`codex-native-evidence.md`](codex-native-evidence.md)). Native
 Codex 0.166.0 runs on 2026-11-04 confirmed all four probes on the host with persisted hook
 approval and in a Codex sandbox with launcher trust bypass. The sandbox trust-withheld
 variant refused and removed all four written probes, with no leftovers. `apply_patch`

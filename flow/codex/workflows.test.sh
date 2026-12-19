@@ -1717,6 +1717,40 @@ for phrase in 'guard receipt' 'COMMAND' '`denied`' '`not-denied`' '`blocked`' '`
   'cannot find under `$TMPDIR` or `/tmp` gets no receipt, so the canary refuses'; do
   require_in "docs/codex.md Guard canary preflight" "$docs_canary" "$phrase"
 done
+# #2012 / #979: the per-thread session cache. codex-runtime owns the precedence sentence (every turn still
+# runs `plan`; its output decides; a remembered status is never reused; --fresh after a resume, a compaction,
+# /hooks or a plugin update; a refusal wins over the cache) and every restatement site agrees with it.
+for phrase in 'Every turn still runs `plan`, and the helper'"'"'s output decides: `PROBE` lines mean probe, and `CANARY_STATUS=active` from `plan`' \
+  'means no probe and no `check`. The session never skips `plan` and never reuses a status it remembers.' \
+  'After a resume, a compaction, `/hooks` or a plugin update, it runs `plan --fresh`.' \
+  'A refusal takes precedence over the cache.'; do
+  require_in "codex-runtime session cache precedence" "$runtime_all" "$phrase"
+done
+forbid_in "codex-runtime old per-turn wording" "$runtime_all" "each runs it again, never relying on an earlier turn's result"
+for phrase in '**Session cache.**' 'CANARY_SOURCE=session-cache' '`plan --fresh`' '`CODEX_THREAD_ID`' \
+  'a fixed window that cache hits do not refresh' 'Every `refused` from `plan` or `check` deletes the thread'"'"'s stamp' \
+  'A cached `active` result means this thread passed a receipt-backed live check within 4 hours, and the plugin files, repository, sandbox flag and `config.toml` bytes have not changed since. It does not catch:' \
+  'a thread resumed in a new Codex process whose hooks are off only through a launch override, or after a Codex upgrade that re-pends hooks without changing `config.toml`;' \
+  'a nested Codex that inherits its parent'"'"'s `CODEX_THREAD_ID`;' \
+  'same-user forgery of the stamp, which is the risk already accepted for receipts.'; do
+  require_in "docs/codex.md Guard canary preflight session cache" "$docs_canary" "$phrase"
+done
+forbid_in "docs/codex.md old unconditional canary wording" "$docs_canary" 'and again in each turn'
+forbid_in "docs/codex.md old unconditional canary wording" "$docs_canary" 'the check is unconditional'
+require_in "docs/codex.md says plan output decides" "$docs_canary" '`CANARY_STATUS=active` from `plan` means no probe'
+require_in "adapter-contract session cache" "$adapter_all" 'Every turn still runs `plan`, and the helper'"'"'s output decides'
+require_in "adapter-contract session cache" "$adapter_all" '`CANARY_SOURCE=session-cache`'
+require_in "guard-guidance session cache" "$(normalize "${ROOT}/docs/guard-guidance.md")" '`CANARY_SOURCE=session-cache`'
+require_in "guard-diagnostics session cache" "$(normalize "${ROOT}/docs/guard-diagnostics.md")" 'answered from the per-thread session cache prints no probes'
+for phrase in '`CANARY_SOURCE=session-cache`' 'never reuse a status remembered from an earlier turn' 'run `plan --fresh` after a resume, a compaction, `/hooks` or a plugin update'; do
+  require_in "babysit/SKILL.md canary paragraph session cache" "$(sed -n '/^\*\*Codex-only guard canary/,/^$/p' "$babysit" | tr '\n' ' ' | tr -s ' ')" "$phrase"
+done
+require_in "orchestrate/codex.md session cache" "$(normalize "${ROOT}/skills/orchestrate/codex.md")" '`CANARY_STATUS=active` from `plan` (`CANARY_SOURCE=session-cache`) means no probe'
+native_cache="$(section "${ROOT}/docs/codex-native-evidence.md" '### Session cache: `CODEX_THREAD_ID` (#2012)')"
+for phrase in 'present in the environment of shell tool calls' 'stable across turns' 'distinct per thread' 'pending native run'; do
+  require_in "codex-native-evidence session cache rows" "$native_cache" "$phrase"
+done
+grep -qF -- 'plan --fresh' "${ROOT}/codex/native-hooks.test.sh" || fail "the native runner must run the canary with plan --fresh"
 grep -qF -- 'Codex hook-activation precondition' "${ROOT}/docs/adapter-contract.md" || fail "adapter-contract hook-activation precondition"
 grep -qF -- 'Guard canary preflight' "${ROOT}/docs/codex-native-evidence.md" || fail "codex-native-evidence guard canary section"
 grep -qF -- 'hook trust bypassed by launcher (explicit flag)' "${REPO_ROOT}/docs/getting-started.md" || fail "getting-started sandbox label"

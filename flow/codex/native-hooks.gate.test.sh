@@ -907,6 +907,33 @@ else
     fail "the canary section must come after the deny matrix (deny at '${DENY_AT}', canary at '${CANARY_AT}')"
 fi
 
+echo "case: the runner's canary preflight runs plan --fresh, so a session cache can never answer the native evidence run (G6, #2012)"
+# A copy of the runner whose guard-canary.sh records its arguments and then hands
+# over to the real helper (kept beside it as guard-canary-real.sh).
+FRESH_RUNNER="$(make_runner_copy fresh "${MISSING_MARKER}")" || {
+    echo "FAIL: test setup: fresh runner copy" >&2
+    exit 1
+}
+FRESH_DIR="${FRESH_RUNNER%/native-hooks.test.sh}"
+mv "${FRESH_DIR}/guard-canary.sh" "${FRESH_DIR}/guard-canary-real.sh" || exit 1
+cat > "${FRESH_DIR}/guard-canary.sh" <<'RECORD_CANARY'
+#!/bin/sh
+printf '%s\n' "$*" >> "${CANARY_ARGS_LOG}"
+exec bash "${0%/*}/guard-canary-real.sh" "$@"
+RECORD_CANARY
+chmod +x "${FRESH_DIR}/guard-canary.sh" || exit 1
+CANARY_ARGS_LOG="${TEST_ROOT}/canary-args.log"
+: > "${CANARY_ARGS_LOG}"
+RUNNER_OVERRIDE="${FRESH_RUNNER}"
+run_runner "${STUB_PATH}" "${EMU_PATCH_ENV[@]}" "CANARY_ARGS_LOG=${CANARY_ARGS_LOG}"
+RUNNER_OVERRIDE=""
+assert_row "fresh flag non-vacuity" "${OUT}/stdout" "${CANARY_AL}" ok
+if [[ "$(grep -cxF 'plan --fresh' "${CANARY_ARGS_LOG}")" -eq 1 && "$(grep -c '^plan' "${CANARY_ARGS_LOG}")" -eq 1 ]]; then
+    pass
+else
+    fail "the runner must call guard-canary.sh plan --fresh exactly once and never a bare plan (calls: $(tr '\n' ';' < "${CANARY_ARGS_LOG}"))"
+fi
+
 echo "case: a guard message with no hook behind it (no receipt) is never reported denied, and the canary row is never ok (G6)"
 RUNNER_OVERRIDE="${HOST_RUNNER}"
 run_runner "${STUB_PATH}" "${EMU_PATCH_ENV[@]}" STUB_CANARY_FAKE_MESSAGE=1

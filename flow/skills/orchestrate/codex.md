@@ -12,7 +12,9 @@ input or making any other change, follow the `codex-runtime` Guard canary prefli
 with `bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan`. On failure or
 on any refusal stop, report the helper's text verbatim and any `LEFTOVER:` path.
 Proceed only on `CANARY_STATUS=active`. Each mutating Codex workflow in a
-different session or turn runs its own preflight.
+different session or turn runs its own preflight, and its `plan` output decides: `PROBE` lines
+mean probe, and `CANARY_STATUS=active` from `plan` (`CANARY_SOURCE=session-cache`) means no probe
+and no `check`; never reuse a remembered status.
 
 Follow `references/coordinate.md` beside this file. Resolve **Delegated decisions**
 first and **Keep the run moving** through every handoff. Answer routine worker

@@ -161,7 +161,12 @@ pair denying its own probe, backed by a guard receipt the denying guard wrote; o
 or untrusted hooks as the likely cause, pointing to `/hooks`. Babysit's check runs once, when
 arming, and the `ci-repair` and `babysit-attention` sessions the supervisor starts later run their
 own canary. A session that deliberately writes a fake receipt is not stopped: the canary is a
-readiness check, not proof. The canary is deterministic-tested by
+readiness check, not proof. Every turn still runs `plan`, and the helper's output decides: a
+passing live check is cached per Codex thread (`CODEX_THREAD_ID`) for 4 hours against a fingerprint
+of the plugin files, repository, sandbox flag and Codex `config.toml`, so a later `plan` prints
+`CANARY_STATUS=active` with `CANARY_SOURCE=session-cache` and no probes; `plan --fresh` and every
+refusal clear the stamp, a refusal takes precedence over the cache, and the residual risk is stated
+in [`codex.md`](codex.md#guard-canary-preflight). The canary is deterministic-tested by
 `codex/guard-canary.test.sh` and the contract placement is asserted by `codex/workflows.test.sh`
 (`MUTATING_CODEX`). Native Codex 0.166.0 runs on 2026-11-04 confirmed all four pairs,
 including `apply_patch` through `Write|Edit`, on the host and in a Codex sandbox. With the
