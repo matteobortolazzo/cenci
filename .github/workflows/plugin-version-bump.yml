@@ -49,8 +49,8 @@ on:
 # lossless and is not the right mechanism here.
 #
 # Keying the group on tag-prefix means different plugins never contend at
-# all, while two runs for the SAME plugin still serialize — the only case
-# where ordering genuinely matters, since they bump the same version file.
+# all, while direct bumps for the same plugin still serialize. Bundle
+# refreshes recheck the current Watch tag on each push attempt.
 # The cross-plugin push race the shared queue was meant to prevent is now
 # handled where it belongs, inside bump-plugin-version.sh: every attempt
 # re-derives the whole bump from the live tip of origin/main, so a rejected
@@ -63,7 +63,9 @@ on:
 # concurrency group itself (see the caller workflows) — GitHub cancels the
 # caller run when a reusable workflow it invoked enters a group it also holds.
 concurrency:
-  group: version-bump-main-${{ inputs.tag-prefix }}
+  # A pending bundle refresh can supersede another refresh, since it reads
+  # the entire live marketplace. It must never displace a Watch source bump.
+  group: version-bump-main-${{ inputs.tag-prefix }}${{ github.event_name == 'workflow_run' && '-bundle' || '' }}
   cancel-in-progress: false
 
 jobs:
@@ -102,6 +104,7 @@ jobs:
           MARKETPLACE_NAME: ${{ inputs.marketplace-name }}
           TAG_PREFIX: ${{ inputs.tag-prefix }}
           DISPATCH_WORKFLOW: ${{ inputs.dispatch-workflow }}
+          BUNDLE_ONLY: ${{ github.event_name == 'workflow_run' }}
           # The commit that triggered this run — NOT necessarily main's tip
           # by the time this step executes (see the checkout step's ref:
           # main comment above). Used only for the skip guard and bump-type

@@ -56,6 +56,21 @@ VERSION_BUMP="${ROOT}/.github/workflows/watch-version-bump.yml"
 contains "$VERSION_BUMP" "paths: ['watch/**', 'install.sh', 'install/**']" \
   "watch-version-bump.yml's push paths must list watch/**, install.sh and install/** so a module-only change cuts a release"
 
+# Only Watch ships a signed installer. Listen for both actual caller names,
+# after their manifest commits land, even for a plugin-only push.
+for layer in flow sandbox; do
+  caller="$(yq -er '.name' "${ROOT}/.github/workflows/${layer}-version-bump.yml")" || exit 1
+  CALLER="$caller" yq -e '.on.workflow_run.workflows[] | select(. == strenv(CALLER))' "$VERSION_BUMP" >/dev/null ||
+    fail "Watch must follow successful $layer version bumps"
+done
+yq -e '(.on.workflow_run.types | join(",")) == "completed" and (.on.workflow_run.branches | join(",")) == "main"' "$VERSION_BUMP" >/dev/null ||
+  fail "Watch must wait for completed main bumps"
+for gate in "conclusion == 'success'" "head_repository.full_name == github.repository"; do
+  block_contains "$(yq '.jobs.bump.if' "$VERSION_BUMP")" "$gate" "Watch requires $gate"
+done
+contains "${ROOT}/.github/workflows/plugin-version-bump.yml" \
+  "BUNDLE_ONLY: \${{ github.event_name == 'workflow_run' }}" "Only downstream runs may skip an unchanged bundle"
+
 # ── every `run: bash .github/scripts/...` step must be preceded by an
 # actions/checkout, or the script isn't on disk yet and the step dies with
 # exit 127 (#690). #677 extracted the "Resolve version and tag" step's

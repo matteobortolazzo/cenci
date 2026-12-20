@@ -387,6 +387,13 @@ shows the result for each plugin and client. The updater refreshes launchers,
 restarts the daemon and refreshes existing cenci desktop widgets. It skips new
 widgets, login-service setup and the system-wide link.
 
+The host receives Flow and Sandbox updates through the latest verified Watch
+release. After either plugin version changes, a Watch patch ships the updated
+marketplace if needed. A sandbox can see a change on `main` while that release
+is building. If a worker reports an incompatible version, wait for the
+[Watch release](https://github.com/matteobortolazzo/cenci/releases/latest)
+to include the new plugin, then update and reopen the host client.
+
 Codex sessions remember the exact versioned paths to trusted hooks. Replacing
 an installed plugin can remove those paths even when the version is unchanged.
 Before refreshing an existing Flow or Watch plugin, the installer checks for
