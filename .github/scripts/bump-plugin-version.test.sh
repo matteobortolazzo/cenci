@@ -55,7 +55,7 @@ for tool in git jq; do
     }
 done
 
-TEST_ROOT="$(mktemp -d /var/tmp/bump-plugin-version-test.XXXXXX)"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/var/tmp}/bump-plugin-version-test.XXXXXX")" || exit 1
 trap 'rm -rf "${TEST_ROOT}"' EXIT
 
 # A `gh` shim shared by every case: records each invocation (one line per
@@ -124,7 +124,7 @@ set_trigger_commit() {
     git -C "${work_dir}" rev-parse HEAD
 }
 
-# install_competing_push_hook <work_dir> <origin_dir> <case_dir> <times> —
+# install_competing_push_hook <work_dir> <origin_dir> <case_dir> <times> [watch] —
 # installs a pre-push hook that, for its first <times> invocations, lands an
 # unrelated commit on origin/main before letting the push proceed. The push
 # then loses the fast-forward check server-side, which is exactly the race the
@@ -156,6 +156,14 @@ RIVAL="${case_dir}/rival-\${COUNT}"
 git clone --quiet "${origin_dir}" "\${RIVAL}"
 git -C "\${RIVAL}" config user.email "rival@example.com"
 git -C "\${RIVAL}" config user.name "rival"
+if [[ "${5:-}" == watch ]]; then
+    jq '.version = "1.2.6"' "\${RIVAL}/plugin/.claude-plugin/plugin.json" > "\${RIVAL}/tmp.json"
+    mv "\${RIVAL}/tmp.json" "\${RIVAL}/plugin/.claude-plugin/plugin.json"
+    git -C "\${RIVAL}" commit -qam 'chore(release): cenci-fixture/v1.2.6'
+    git -C "\${RIVAL}" tag watch/v1.2.6
+    git -C "\${RIVAL}" push --quiet origin main watch/v1.2.6
+    exit 0
+fi
 jq --arg v "\${RIVAL_VERSION}" \\
   '(.plugins[] | select(.name == "other-plugin")).version = \$v' \\
   "\${RIVAL}/.claude-plugin/marketplace.json" > "\${RIVAL}/tmp.json"
@@ -398,6 +406,58 @@ C10B_SHA="$(set_trigger_commit "${WORK_DIR}" "fix(fixture): correct a thing")"
 run_bump "${WORK_DIR}" "${C10B_SHA}"
 assert_eq "case10b exit status" "${BUMP_EXIT}" 0
 assert_not_contains "case10b dispatches nothing" "$(cat "${GH_LOG_FILE}")" "workflow run"
+
+# A workflow_run observes main after a plugin bump. The head can already
+# be another Watch release or an unrelated feature. Only the marketplace
+# at the current Watch tag tells us whether this patch is needed.
+echo "case: ship plugin changes once, even when the triggering SHA is a Watch bump"
+make_fixture "bundle"
+BASE="$(git -C "$WORK_DIR" rev-parse HEAD)" || exit 1
+git -C "$WORK_DIR" tag watch/v1.2.3 "$BASE" || exit 1
+git -C "$WORK_DIR" push --quiet origin watch/v1.2.3 || exit 1
+bundle_args=(TAG_PREFIX=watch DISPATCH_WORKFLOW=watch-release.yml BUNDLE_ONLY=true)
+BEFORE="$(set_trigger_commit "$WORK_DIR" "feat(unrelated): later change")"
+run_bump "$WORK_DIR" "$BEFORE" "${bundle_args[@]}"
+assert_eq "no changed plugins" "$BUMP_EXIT" 0
+assert_eq "unchanged bundle skips tagging and publishing" "$(cat "$GH_LOG_FILE")" ""
+assert_eq "unchanged bundle leaves main untouched" "$(git -C "$ORIGIN_DIR" rev-parse main)" "$BEFORE"
+
+for plugin in cenci cenci-sandbox; do
+    jq --arg name "$plugin" '.plugins += [{name:$name,version:"2.0.0"}]' \
+        "$WORK_DIR/.claude-plugin/marketplace.json" > "$WORK_DIR/new.json" || exit 1
+    mv "$WORK_DIR/new.json" "$WORK_DIR/.claude-plugin/marketplace.json" || exit 1
+    git -C "$WORK_DIR" add .claude-plugin/marketplace.json || exit 1
+    TRIGGER="$(set_trigger_commit "$WORK_DIR" "chore(release): cenci-fixture/v1.2.3")"
+    if [[ "$plugin" == cenci ]]; then
+        TRIGGER="$(set_trigger_commit "$WORK_DIR" "feat!: unrelated breaking change")"
+        next=1.2.4
+    else
+        next=1.2.5
+    fi
+    run_bump "$WORK_DIR" "$TRIGGER" "${bundle_args[@]}"
+    assert_eq "$plugin update succeeds" "$BUMP_EXIT" 0
+    assert_contains "$plugin stamps the next Watch patch" "$(cat "$GH_LOG_FILE")" "refs/tags/watch/v$next"
+    assert_contains "$plugin publishes through Watch" "$(cat "$GH_LOG_FILE")" "workflow run watch-release.yml --ref main -f version=$next"
+    assert_eq "$plugin available in pushed marketplace" \
+        "$(origin_file "$ORIGIN_DIR" .claude-plugin/marketplace.json | jq -r --arg name "$plugin" '.plugins[] | select(.name==$name).version')" "2.0.0"
+    # The gh shim records tag creation. Materialize the tag on origin only,
+    # as happens when another runner wins the race after checkout.
+    git -C "$ORIGIN_DIR" tag "watch/v$next" main || exit 1
+    run_bump "$WORK_DIR" "$TRIGGER" "${bundle_args[@]}"
+    assert_eq "$plugin repeated event succeeds" "$BUMP_EXIT" 0
+    assert_eq "$plugin already included in Watch" "$(cat "$GH_LOG_FILE")" ""
+done
+
+echo "case: a Watch source release wins the push race and already includes both plugins"
+jq '.plugins[-1].version = "2.0.1"' "$WORK_DIR/.claude-plugin/marketplace.json" > "$WORK_DIR/new.json" || exit 1
+mv "$WORK_DIR/new.json" "$WORK_DIR/.claude-plugin/marketplace.json" || exit 1
+git -C "$WORK_DIR" add .claude-plugin/marketplace.json || exit 1
+TRIGGER="$(set_trigger_commit "$WORK_DIR" "chore(release): cenci-sandbox/v2.0.1")"
+install_competing_push_hook "$WORK_DIR" "$ORIGIN_DIR" "$CASE_DIR" 1 watch
+run_bump "$WORK_DIR" "$TRIGGER" "${bundle_args[@]}"
+assert_eq "retry observes competing Watch release" "$BUMP_EXIT" 0
+assert_contains "retry compares the new tag" "$BUMP_OUTPUT" "Marketplace already included in refs/tags/watch/v1.2.6"
+assert_eq "no duplicate tag or release on retry" "$(cat "$GH_LOG_FILE")" ""
 
 # ── Summary ──────────────────────────────────────────────────────────
 echo
