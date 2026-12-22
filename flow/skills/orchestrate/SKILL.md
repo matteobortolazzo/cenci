@@ -19,15 +19,17 @@ normal models, reviewers and permissions of the workflows it coordinates.
 
 Read `project-core`, `shell-rules` and `subagent-safety`. Resolve the project and
 apply `references/coordinate.md` to `$ARGUMENTS`. Resolve **Delegated decisions**
-first and **Keep the run moving** through every handoff. Answer the worker
-yourself, including eligible L and split choices. Execute an authorized
+first and **Keep the run moving** through every handoff. Decide routine
+questions, eligible L stories and splits yourself. Default to Codex for refinement
+and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Use `AskUserQuestion` immediately for
 questions or confirmations only the user can resolve, including recovery.
 If unavailable, return the proposed answer and blocker.
 
 For **Open a worker**, follow the shared Herdr Core procedure. Use the
 installed `scripts/route.mjs` with `scripts/herdr.mjs` to bind each assignment before launch and
-open the audited worker through `scripts/open.sh`. Keep **Context budgets**
+open the audited worker through `scripts/open.sh` in the caller's Herdr tab space.
+Keep **Context budgets**
 and the foreground loop active through approvals. Load the assigned
 worker client's instructions even when the coordinator uses another client.
 The following examples apply only to Claude workers.

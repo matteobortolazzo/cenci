@@ -23,6 +23,8 @@ class Routing(unittest.TestCase):
         self.env = dict(os.environ, PATH=str(self.root) + ':' + os.environ['PATH'])
         self.env.pop('CENCI_LAUNCH_ID', None)
         self.env.pop('CENCI_SANDBOX', None)
+        self.env.pop('HC_TERMINAL_ID', None)
+        self.env.pop('HC_TERMINAL_SOCKET', None)
         self.call('git', 'init', '-q')
         self.call('git', 'remote', 'add', 'origin', 'git@github.com:org/demo.git')
         self.stub('tmux', 'touch forbidden; exit 1')
@@ -187,11 +189,31 @@ esac""")
         self.ck('complete', 'apply')
 
     def test_budget_reserves_handoff_and_rejects_bad_inputs(self):
+        self.assertEqual(self.run_route('budget', 'refine', '95999', '258400'), 'continue')
+        self.assertEqual(self.run_route('budget', 'refine', '96000', '258400'), 'handoff')
+        self.assertEqual(self.run_route('budget', 'refine', '40000', '100000'), 'handoff')
+        self.assertEqual(self.run_route('budget', 'review', '19200', '258400'), 'handoff')
         for phase in ('refine', 'plan', 'implement', 'review', 'repair'):
             self.assertEqual(self.run_route('budget', phase, '1', '200000'), 'continue')
             self.assertEqual(self.run_route('budget', phase, '8100', '20000'), 'handoff')
             self.assertEqual(self.run_route('budget', phase, '100000', '1000000'), 'handoff')
             self.run_route('budget', phase, 'unknown', '200000', ok=False)
+
+    def test_defaults_assign_only_refinement_to_codex(self):
+        self.run_route('bind', '71', 'refine')
+        header = self.run_route('header', 'refine', '71')
+        self.assertIn('refiner=codex implementer=claude nextAgent=claude', header)
+        self.run_route('bind', '72', 'implement')
+        self.run_route('worker', '72', 'implement', 'claude')
+        self.run_route('worker', '72', 'implement', 'codex', ok=False)
+        self.run_route('bind', '73', 'address-review')
+        for stage in ('review', 'address-review', 'ci-repair', 'merge-repair'):
+            self.run_route('worker', '73', stage, 'claude')
+            self.run_route('worker', '73', stage, 'codex', ok=False)
+        self.bind('74', 'implement', 'codex', 'codex')
+        self.run_route('bind', '74', 'implement', ok=False)
+        self.run_route('worker', '74', 'implement', 'codex')
+        self.run_route('bind', '75', 'refine', 'claude', ok=False)
 
     def test_ambiguous_route_and_changed_origin_refuse(self):
         self.call('git', 'remote', 'set-url', 'origin', 'https://github.com/org/other.git')

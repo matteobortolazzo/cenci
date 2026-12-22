@@ -5,7 +5,31 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { command, createRecord, plans, readRecord, requireValid } from '../../../codex/handoff.mjs';
 
-export const core = (...args) => command('herdr-core', args);
+export function core(...args) {
+  const env = { ...process.env };
+  if (env.HC_TERMINAL_ID) {
+    const socket = env.HC_TERMINAL_SOCKET;
+    requireValid(/^t[a-z0-9]+$/.test(env.HC_TERMINAL_ID) && socket && path.isAbsolute(socket)
+      && (!env.HC_SOCKET || env.HC_SOCKET === socket));
+    env.HC_SOCKET = socket;
+    // Core prefixes messages from other terminals with <hc from=...>.
+    // Only slash commands need to start at column one. Keep attribution on answers.
+    if (args[0] === 'send' && args.at(-1).startsWith('/')) delete env.HC_TERMINAL_ID;
+  }
+  return command('herdr-core', args, undefined, env);
+}
+
+export function tabArgs() {
+  const caller = process.env.HC_TERMINAL_ID;
+  if (!caller) return [];
+  const terminal = JSON.parse(core('get', caller, '--json'));
+  requireValid(terminal.address === caller && terminal.state === 'live');
+  // Match watch/internal/herdr.ValidSpace. Placement never proves ownership.
+  const space = terminal.labels?.['herdr.space'];
+  if (typeof space !== 'string' || !space.trim() || Buffer.byteLength(space) > 256
+      || /[\p{Cc}\p{Cs}]/u.test(space)) return [];
+  return ['--label', 'herdr.space=' + space];
+}
 export const prStages = ['address-review', 'review', 'ci-repair', 'merge-repair'];
 export const terminalName = r => 'cenci-' + r.run.slice(0, 20);
 const recordPath = (main, handle) => path.join(plans(main), '.terminal-' + handle);

@@ -9,9 +9,9 @@ export function requireValid(condition) {
   if (!condition) throw new Error('invalid handoff');
 }
 
-export function command(bin, args, cwd) {
+export function command(bin, args, cwd, env = process.env) {
   return execFileSync(bin, args, {
-    cwd, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
+    cwd, env, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
     timeout: 10000, maxBuffer: 1024 * 1024,
   }).trim();
 }

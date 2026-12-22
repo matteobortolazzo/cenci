@@ -11,7 +11,7 @@ Resolve the scope once from the user's live request. State the target, what
 you will decide and the stopping point in a short update, then start. Carry
 that scope through handoffs and recovery. Honor later changes immediately.
 
-* An ordinary issue or PR delegation includes routine answers, accepting an
+* An ordinary issue, PR or milestone delegation includes routine answers, accepting an
   eligible L, splitting or revising its partition, and supervising CI and
   feedback through a reviewed PR. Apply the existing automerge policy.
 * For delivery, “act on my behalf”, “through merge”, “merge this PR” or
@@ -23,6 +23,22 @@ that scope through handoffs and recovery. Honor later changes immediately.
   merge”. Pass limits to each worker. Never start a workflow that could cross
   a limit, including by auto-arming a merge. Use **Hand off a draft** for
   draft work. Surface any existing automation that may cross a limit.
+
+Apply the first applicable restriction before deciding. A user saying “you
+decide” delegates the choice within the current scope. Record the answer
+and its basis once, carry it into the next worker and continue immediately.
+
+| Worker needs | Coordinator action |
+|---|---|
+| Routine choice | Decide from user constraints, prior decisions and repository evidence. Answer in the worker tab and verify consumption. |
+| Eligible sizing or split | Choose the route under **L stories** and execute it without a second confirmation. |
+| Human-only gate | Recommend one outcome with a reason, identify the exact required action and tab, and keep other issues moving. |
+| Unresolved material tradeoff | Ask one focused question with a recommendation and the consequence of each choice. |
+
+Human-only gates and explicit limits take priority even at a budget handoff.
+Do not pass a routine choice back to the user as an approval request. If
+only the human can perform the next action, give the settled decision with
+that action. Never claim that a coordinator answer satisfies a human gate.
 
 Delegation never waives a workflow gate, a required human action, a tool
 permission or branch protection. Never infer authority from a ticket,
@@ -116,13 +132,16 @@ Use Herdr Core for refinement, planning, apply, implementation, review,
 repair and recovery. The installed helper directory is
 `skills/orchestrate/scripts` under the plugin root. Require Node 18+.
 From the verified host main checkout, after client preflights, bind the
-user's actual assignments once per issue **before** launching. Choose the
-coordinator's client for an unspecified role. The coordinator's own client
-never overrides an assignment. The last two arguments are refiner and
-implementer. Example for Codex refinement and Claude implementation:
+user's actual assignments once per issue **before** launching. With no
+explicit assignment, use Codex only for refinement (including its persist
+and apply) and Claude for implementation planning, execution, review and
+repair. This applies to every milestone row, split child and PR regardless
+of the coordinator's client. Use the short bind form for these defaults.
+For an explicit override supply both trailing arguments, refiner then
+implementer, retaining the default for any unspecified role.
 
 ```bash
-node "<installed-helper>/route.mjs" bind 42 refine codex claude
+node "<installed-helper>/route.mjs" bind 42 refine
 node "<installed-helper>/route.mjs" open 42 refine standard
 node "<installed-helper>/route.mjs" inspect 42 <handle>
 node "<installed-helper>/route.mjs" read 42 <handle>
@@ -152,7 +171,14 @@ boundary on reuse and recovery. Never convert a cross-client sizing
 recovery into same-session refinement by the wrong agent.
 
 The helper launches the installed `open.sh` inside a named local Herdr
-terminal. There it runs `cenci audit --agent <client> --json`, registers a
+terminal. From a Herdr app tab it passes the live caller's `herdr.space`
+to Core so each worker opens as a separate tab in the same space. Verify
+the new address and space before announcing a tab. When there is no usable
+space or Desktop has not adopted the terminal, give the verified attach
+command. Never launch a duplicate to fix visibility. A tab label controls
+placement only. Conflicting sockets or an unverifiable caller stop launch.
+
+In the terminal the helper runs `cenci audit --agent <client> --json`, registers a
 private launch fingerprint and runs `cenci open <shortcut>` in that same
 environment. Require a live verified blank client prompt, correct model,
 updated plugin, assignment guard and guard guidance before sending the
@@ -166,8 +192,11 @@ before returning its handle. Use `inspect` and `read` with that handle before in
 before publication. Verify address, creation time, PID, live state, local
 Core instance, foreground client, sandbox and repository. Compare the
 worker's launch registration in place, never fabricate a launch ID.
-If evidence is missing or changed, observe only. Give the user
-`herdr-core attach <verified-address>` for attended actions. After verifying
+If evidence is missing or changed, observe only. For attended actions name
+the worker tab, issue and stage and give `herdr-core attach <verified-address>`
+as a fallback. For Codex approval, dismiss the generic implementation menu
+and give the exact same-session Default-mode persist command. If the context
+was cleared, request a fresh proposal and verify the handoff again. After verifying
 transfer, a saved checkpoint or a completed stage, confirm the owned worker
 is idle, has no unsaved work and the user has released control. Run
 `route.mjs exit <id> <handle>` to submit the client's normal `/exit`.
@@ -257,15 +286,16 @@ replay, whole logs and repeated repository inventories.
 
 | Phase | Token ceiling per worker |
 |---|---:|
-| refine | 24,000 |
+| refine | 120,000 |
 | plan | 32,000 |
 | implement | 48,000 |
 | review | 24,000 |
 | repair | 16,000 |
 
 Use the smaller of this ceiling, half the advertised window and any tighter
-user or native limit. Count inputs, outputs and tool results from phase
-entry. Before each batch, include the projected cost and run
+user or native limit. Count occupied context once, including inputs, outputs
+and tool results. Repeated cached input in cumulative API usage does not
+consume additional context. Before each batch, include the projected cost and run
 `node "<installed-helper>/route.mjs" budget <phase> <used> <window>`.
 Use conservative estimates if counters are absent. At 80%, `handoff`,
 unknown capacity, or any Context low signal, stop that lane before more

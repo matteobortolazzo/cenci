@@ -50,6 +50,20 @@ class Delegation(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertIn(rule, scope)
 
+    def test_default_decisions_are_distinct_from_human_authority(self):
+        scope = between(guide, "## Delegated decisions", "## Find the next action")
+        decisions = dict(re.findall(r"\| ([^|]+?) \| ([^|]+?) \|", scope))
+        for case, action in (("Routine choice", "Decide"),
+                             ("Eligible sizing or split", "Choose"),
+                             ("Human-only gate", "Recommend"),
+                             ("Unresolved material tradeoff", "Ask")):
+            self.assertTrue(decisions[case].startswith(action))
+        for client in ("SKILL.md", "codex.md"):
+            entry = between((skill / client).read_text(), "references/coordinate.md", "For **Open a worker**")
+            self.assertIn("Decide", entry)
+            self.assertIn("Codex for refinement", entry)
+            self.assertIn("Claude for all other", entry)
+
     def test_handoffs_do_not_turn_into_idle_waits(self):
         loop = between(guide, "## Keep the run moving", "## Open a worker")
         for rule in ("before every wait", "Answer the live question", "next observation",

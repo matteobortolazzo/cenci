@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
 import { core, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
-  saveTerminal, send, terminalName } from './herdr.mjs';
+  saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
 
@@ -76,7 +76,7 @@ function open(id, stage, access) {
   // by name, never retried with a fresh name.
   const name = terminalName(r);
   const result = JSON.parse(core('run', '--json', '--bg', '--no-parent', '--cwd', main, '--name', name,
-    '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage));
+    ...tabArgs(), '--', 'bash', path.join(here, 'open.sh'), client, access, id, stage));
   requireValid(/^t[a-z0-9]+$/.test(result.address));
   return saveTerminal(main, inspect(r, stage, result.address));
 }
@@ -111,7 +111,7 @@ function cli([op, ...args]) {
   const count = n => requireValid(args.length === n);
   if (op === 'budget') {
     count(3);
-    const limits = { refine: 24000, plan: 32000, implement: 48000, review: 24000, repair: 16000 };
+    const limits = { refine: 120000, plan: 32000, implement: 48000, review: 24000, repair: 16000 };
     requireValid(Object.hasOwn(limits, a) && /^\d{1,9}$/.test(b) && /^[1-9]\d{0,8}$/.test(c));
     return Number(b) >= Math.min(limits[a], Number(c) / 2) * 0.8 ? 'handoff' : 'continue';
   }
@@ -120,9 +120,9 @@ function cli([op, ...args]) {
   main = path.dirname(git);
   switch (op) {
     case 'bind':
-      count(4);
+      requireValid(args.length === 2 || args.length === 4);
       requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
-      return bind(main, a, b, c, d);
+      return bind(main, a, b, c ?? 'codex', d ?? 'claude');
     case 'header':
       count(2);
       return header(main, a, b);
