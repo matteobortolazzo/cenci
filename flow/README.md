@@ -88,7 +88,9 @@ Use `pr 73` to pick up a PR. For example, you can say
 
 The [coordinator](skills/orchestrate/SKILL.md) checks existing work, opens
 interactive workers through `cenci open` as needed and answers routine questions
-itself. A plain issue request goes through a reviewed PR under the existing
+itself. It records the decision, answers the worker and continues. At a
+human-only gate it gives a recommendation and the exact action you must take.
+A plain issue, PR or milestone request goes through a reviewed PR under the existing
 automerge policy. For delivery, “act on my behalf” or “through merge” also
 authorizes a direct squash merge when the repo permits it and the reviewed
 head passes all gates. The coordinator follows pending CI, repairs and queued
@@ -110,8 +112,11 @@ immediately what is blocked and where to respond. Examples include a held
 plan, Codex plan approval and fresh apply, or required founder review.
 
 Run the coordinator on a host with Herdr Core and Node 18+. It records each
-assignment under the main checkout's ignored `.plans/` and opens a separate
-Herdr terminal for each stage. You can use `herdr-core attach <address>`
+assignment under the main checkout's ignored `.plans/`. By default Codex
+refines the issue and Claude handles implementation planning, execution,
+review and repair. Explicit worker choices take precedence. From a Herdr app
+tab, each worker opens in a separate tab in the same space. Outside the app,
+or while a tab is still appearing, use `herdr-core attach <address>`
 for human actions. The coordinator stays in the foreground through pending
 approvals, reviews and repairs even with dispatch disabled. It respects an
 existing supervisor. Keep the coordinator running until the requested stop.
@@ -127,7 +132,8 @@ No refinement approval authorizes source changes. Missing handoff metadata
 or lost approval context requires a fresh proposal.
 
 The [phase budgets](skills/orchestrate/references/coordinate.md#context-budgets)
-reserve 20% for a scoped handoff. Workers use conservative estimates when
+reserve 20% for a scoped handoff. Refinement has a 120,000-token ceiling,
+also capped at half the context window. Workers use conservative estimates when
 the client doesn't report token consumption.
 
 The [launch procedure](skills/orchestrate/references/coordinate.md#open-a-worker)

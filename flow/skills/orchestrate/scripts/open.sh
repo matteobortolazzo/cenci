@@ -21,6 +21,10 @@ if [[ $# == 4 ]]; then
   # Core supplies the PTY environment. Discard a previous launch's identity
   # before the audit so it sees the same runtime selection as cenci open.
   unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_RUN_LAUNCH_ID CENCI_LAUNCH_ID
+  # A desktop Core server can start with only the system PATH.
+  if ! command -v herdr-core >/dev/null && [[ ${HOME:-} == /* && -x $HOME/.local/bin/herdr-core ]]; then
+    export PATH="$PATH:$HOME/.local/bin"
+  fi
 fi
 root="$(pwd -P)" || refuse "cannot resolve checkout"
 common="$(git rev-parse --path-format=absolute --git-common-dir)" || refuse "cannot resolve repository"

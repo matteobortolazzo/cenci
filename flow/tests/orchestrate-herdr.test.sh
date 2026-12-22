@@ -6,6 +6,7 @@ python3 - "$here/../skills/orchestrate/scripts/route.mjs" <<'PY'
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,21 +32,31 @@ class Herdr(unittest.TestCase):
 case "$1" in
   run)
     shift
+    : > placement
     while [ "$1" != '--' ]; do
       if [ "$1" = --name ]; then [ "$2" = "$NAME" ]; fi
+      if [ "$1" = --label ]; then printf '%s\\n' "$2" >> placement; shift; fi
       shift
     done
     shift
     if [ ! -f skip-audit ]; then
+      if [ -f stripped-path ]; then PATH="$HOME/bin:/usr/bin:/bin"; fi
       HC_TERMINAL_ID=t1 HC_TERMINAL_SOCKET=/tmp/fake TMUX=stale TMUX_PANE=stale "$@"
     fi
     echo '{"address":"t1"}' ;;
-  get) [ "$2" = t1 ] || [ "$2" = "$NAME" ]; cat terminal ;;
+  get)
+    if [ "$2" = t9 ]; then
+      [ "$HC_SOCKET" = /tmp/fake ] || exit 1
+      cat caller
+    else
+      [ "$2" = t1 ] || [ "$2" = "$NAME" ]; cat terminal
+    fi ;;
   read) echo 'verified prompt'; if [ -f change ]; then echo '{}' > terminal; fi ;;
   send)
     [ "$2" = --if ] && [ "$3" = idle ] && [ "$4" = -- ] && [ "$5" = t1 ] &&
       [ "$#" = 6 ] || exit 2
     [ ! -f busy ] || exit 1
+    if [ -n "${HC_TERMINAL_ID:-}" ]; then printf '<hc from="%s">' "$HC_TERMINAL_ID" > sent; exit; fi
     printf '%s' "$6" > sent ;;
   *) exit 2 ;;
 esac
@@ -94,6 +105,56 @@ esac
 
     def open(self, **kw):
         return self.cli("open", "42", "refine", "standard", **kw)
+
+    def test_registration_finds_user_core_with_minimal_server_path(self):
+        (self.root / "stripped-path").touch()
+        for directory in ("bin", ".local/bin"):
+            (self.root / directory).mkdir(parents=True)
+        (self.root / ".local/bin/herdr-core").symlink_to(self.root / "herdr-core")
+        for tool in ("node", "jq", "cenci"):
+            target = shutil.which(tool, path=self.env["PATH"])
+            (self.root / "bin" / tool).symlink_to(target)
+        h = self.open()
+        self.assertEqual(self.cli("inspect", "42", h), "t1")
+        self.assertTrue((self.root / "opened").exists())
+
+    def test_tab_in_callers_space_and_literal_plan_and_exit(self):
+        self.env.update(HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET="/tmp/fake")
+        space = "sp-1 $(touch forbidden) — work"
+        (self.root / "caller").write_text(json.dumps(
+            dict(address="t9", state="live", labels={"herdr.space": space, "herdr.tab": "old"})))
+        h = self.open()
+        self.assertEqual((self.root / "placement").read_text(), "herdr.space=" + space + "\n")
+        text = "/plan $cenci:refine 42 Apply orchestrate L stories."
+        self.cli("send", "42", h, data=text)
+        self.assertEqual((self.root / "sent").read_text(), text)
+        self.cli("send", "42", h, data="$cenci:refine apply 42", ok=False)
+        self.cli("exit", "42", h)
+        self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_no_guessed_space_outside_the_app(self):
+        self.open()
+        self.assertEqual((self.root / "placement").read_text(), "")
+        self.env.update(HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET="/tmp/fake")
+        for i, labels in enumerate(({}, {"herdr.space": 7}, {"herdr.space": " "},
+                                    {"herdr.space": "a\nb"}, {"herdr.space": "é" * 129})):
+            self.save(created_ms=2000 + i)
+            (self.root / "caller").write_text(json.dumps(
+                dict(address="t9", state="live", labels=labels)))
+            self.open()
+            self.assertEqual((self.root / "placement").read_text(), "")
+
+    def test_wrong_caller_or_conflicting_socket_never_launches(self):
+        self.env.update(HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET="/tmp/fake")
+        for addr, state in (("t8", "live"), ("t9", "finished")):
+            (self.root / "caller").write_text(json.dumps(
+                dict(address=addr, state=state, labels={"herdr.space": "s1"})))
+            self.open(ok=False)
+        self.env["HC_SOCKET"] = "/tmp/other"
+        (self.root / "caller").write_text(json.dumps(
+            dict(address="t9", state="live", labels={"herdr.space": "s1"})))
+        self.open(ok=False)
+        self.assertFalse((self.root / "placement").exists())
 
     def test_actual_launcher_recovery_input_and_new_generation(self):
         h = self.open()

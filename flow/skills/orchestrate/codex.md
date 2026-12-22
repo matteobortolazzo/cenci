@@ -17,14 +17,16 @@ mean probe, and `CANARY_STATUS=active` from `plan` (`CANARY_SOURCE=session-cache
 and no `check`; never reuse a remembered status.
 
 Follow `references/coordinate.md` beside this file. Resolve **Delegated decisions**
-first and **Keep the run moving** through every handoff. Answer routine worker
-prompts yourself, including eligible L and split choices. Execute an authorized
+first and **Keep the run moving** through every handoff. Decide routine worker
+questions, eligible L stories and splits yourself. Default to Codex for refinement
+and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Surface human-only actions immediately in
 the root conversation through the client's available user-input mechanism.
 
 For **Open a worker**, follow the shared Herdr Core procedure. Use the
 installed `scripts/route.mjs` to bind each assignment before launch and
-open the audited worker through `scripts/open.sh`. Keep **Context budgets**
+open the audited worker through `scripts/open.sh` in the caller's Herdr tab space.
+Keep **Context budgets**
 and the foreground loop active through approvals. Load the assigned
 worker client's instructions even when the coordinator uses another client.
 The following examples apply only to Codex workers.

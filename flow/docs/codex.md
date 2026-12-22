@@ -29,7 +29,10 @@ Explicitly mention `$cenci:configure`, `$cenci:refine`, `$cenci:implement`,
 In a host Astra session, `$cenci:orchestrate issue 42 through merge and pull`
 delegates routine answers, eligible L and split decisions, and the permitted
 merge to the [temporary coordinator](../README.md#temporary-workflow-coordinator).
-It follows pending checks and tells you immediately when a step needs you.
+It answers routine questions in the worker tab and follows pending checks.
+By default Codex handles refinement and Claude takes the remaining stages.
+Workers inherit the caller's Herdr app space when available. For a required
+human action, the coordinator gives its recommendation and identifies the tab.
 Each Codex planning worker still needs human approval, same-session persist
 and a fresh human-issued apply. The coordinator stays active in the foreground
 on Herdr while you approve and follows eligible independent work.
