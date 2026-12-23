@@ -483,7 +483,8 @@ type e2eWorld struct {
 	shims  string
 	ticks  bool // a scripted gh answers a supervisor's ticks; the fake tmux may then be asked
 
-	ciAttempts, conflictAttempts int // repair budgets already spent, seeded into the state file
+	ciAttempts, conflictAttempts int  // repair budgets already spent, seeded into the state file
+	ciPaused                     bool // a CI-repair pause already notified, seeded into the state file
 
 	mu       sync.Mutex
 	calls    []string // what the in-process gh hook saw
@@ -742,7 +743,8 @@ func (w *e2eWorld) writeState() {
 	}
 	body, err := json.Marshal(babysit.State{PR: e2ePR, Repo: e2eRepo, Agent: "claude", Status: "running", IntervalSeconds: 300,
 		LaunchSession: "work", LaunchSocket: socket, LaunchDir: "/work/o-r",
-		FixAttempts: w.ciAttempts, ConflictFixAttempts: w.conflictAttempts})
+		FixAttempts: w.ciAttempts, ConflictFixAttempts: w.conflictAttempts,
+		CIRepairPaused: w.ciPaused, CICapNotified: w.ciPaused})
 	if err != nil {
 		w.t.Fatal(err)
 	}
@@ -1547,8 +1549,8 @@ func (w *e2eWorld) armUninterrupted() {
 // returns the state fields that must not depend on how the supervisor came to run.
 func (w *e2eWorld) decision() map[string]any {
 	w.t.Helper()
-	var state map[string]any
 	for deadline := time.Now().Add(e2eExitWait); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+		var state map[string]any // fresh per read: decoding into a used map keeps keys the file dropped
 		raw, err := os.ReadFile(w.statePath())
 		if err == nil && json.Unmarshal(raw, &state) == nil && state["automergeReason"] != nil {
 			out := map[string]any{}
@@ -1568,7 +1570,7 @@ func (w *e2eWorld) decision() map[string]any {
 // calls are not a stub that failed early: the tick is proven to have reached the label
 // read of the closing issue and decided `ticket lacks automerge:ok`. GitHub has not yet
 // cleared an earlier conflict episode, so the green CI read does not reset the spent repair
-// budgets: both runs must carry them through the tick unchanged.
+// budgets or lift the CI-repair pause: both runs must carry them through the tick unchanged.
 func TestBabysitRecoveryE2E_ARecoveredSupervisorNeverMergesWithoutTheLabel(t *testing.T) {
 	pr := strings.Replace(e2ePRJSON, `"mergeable":"MERGEABLE","mergeStateStatus":"CLEAN"`, `"mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN"`, 1)
 	answers := map[string]string{
@@ -1581,7 +1583,7 @@ func TestBabysitRecoveryE2E_ARecoveredSupervisorNeverMergesWithoutTheLabel(t *te
 	run := func(t *testing.T, recovered bool) map[string]any {
 		w := newE2EWorld(t)
 		w.scriptGh(answers)
-		w.ciAttempts, w.conflictAttempts = 2, 1
+		w.ciAttempts, w.conflictAttempts, w.ciPaused = 2, 1, true
 		if err := os.MkdirAll(filepath.Join(w.config, "cenci"), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -1606,6 +1608,9 @@ func TestBabysitRecoveryE2E_ARecoveredSupervisorNeverMergesWithoutTheLabel(t *te
 		}
 		if got["ciFixAttempts"] != 2.0 || got["conflictFixAttempts"] != 1.0 {
 			t.Errorf("repair budgets = %v/%v, want the seeded 2/1", got["ciFixAttempts"], got["conflictFixAttempts"])
+		}
+		if got["ciRepairPaused"] != true || got["status"] != "needs-input" {
+			t.Errorf("CI-repair hold = %v with status %v, want the seeded pause still in force", got["ciRepairPaused"], got["status"])
 		}
 		if !slices.ContainsFunc(w.scriptedGhCalls(), func(c string) bool { return strings.HasPrefix(c, "issue view 7 ") }) {
 			t.Errorf("the tick never read the closing issue's labels: %v", w.scriptedGhCalls())
