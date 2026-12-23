@@ -30,18 +30,19 @@ type scanRow struct {
 
 // spawnChildWithEnv starts a long-lived child process (blocked reading
 // stdin) whose /proc/<pid>/environ carries exactly the base process env plus
-// envExtra, with any pre-existing TMUX_PANE/CENCI_TMUX_SOCKET/CENCI_LAUNCH_ID
-// entries stripped first so a value set on the test runner itself (e.g.
-// running inside a cenci sandbox, where CENCI_TMUX_SOCKET is now ambient per
-// #1007 and CENCI_LAUNCH_ID per #1252) can never leak into — or race — the
-// crafted entry under test. Returns the child's pid; the process is killed
-// via t.Cleanup.
+// envExtra, with any pre-existing TMUX_PANE/CENCI_TMUX_SOCKET/CENCI_LAUNCH_ID/
+// CENCI_SANDBOX_HERDR_SCOPE entries stripped first so a value set on the test
+// runner itself (e.g. running inside a cenci sandbox, where CENCI_TMUX_SOCKET
+// is now ambient per #1007 and CENCI_LAUNCH_ID per #1252, or in a Herdr Core
+// terminal, where CENCI_SANDBOX_HERDR_SCOPE is per #1884) can never leak into
+// — or race — the crafted entry under test. Returns the child's pid; the
+// process is killed via t.Cleanup.
 func spawnChildWithEnv(t *testing.T, envExtra []string) int {
 	t.Helper()
 
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TMUX_PANE=") || strings.HasPrefix(kv, "CENCI_TMUX_SOCKET=") || strings.HasPrefix(kv, "CENCI_LAUNCH_ID=") {
+		if strings.HasPrefix(kv, "TMUX_PANE=") || strings.HasPrefix(kv, "CENCI_TMUX_SOCKET=") || strings.HasPrefix(kv, LaunchIDEnvName+"=") || strings.HasPrefix(kv, HerdrScopeEnvName+"=") {
 			continue
 		}
 		env = append(env, kv)
@@ -231,6 +232,31 @@ func TestReapScanScript_PaneWithoutSocketLeavesSocketEmpty(t *testing.T) {
 	if row.socket != "" {
 		t.Errorf("socket = %q, want empty (legacy no-socket case)", row.socket)
 	}
+}
+
+// A Herdr scope exported on the test runner itself (a Herdr Core worker
+// terminal) must not reach a crafted child, or its row carries a scope the test
+// never asked for.
+func TestReapScanScript_AmbientHerdrScopeDoesNotReachChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reapScanScript reads /proc; Linux-only")
+	}
+	t.Setenv(HerdrScopeEnvName, herdrTestScope)
+
+	pid := spawnChildWithEnv(t, []string{"TMUX_PANE=", LaunchIDEnvName + "=" + herdrLiveID})
+
+	lines := runScanScriptRaw(t)
+	for _, line := range lines {
+		fields := strings.Split(line, "\t")
+		if fields[0] != strconv.Itoa(pid) {
+			continue
+		}
+		if len(fields) != scanFieldCount || fields[5] != "" {
+			t.Fatalf("row = %q, want %d fields with an empty Herdr scope", fields, scanFieldCount)
+		}
+		return
+	}
+	t.Fatalf("no scan row for pid %d in %q", pid, lines)
 }
 
 // -- ticket #1252: the 5th scan field (CENCI_LAUNCH_ID) and the sanitization of
