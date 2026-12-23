@@ -183,29 +183,50 @@ fi
         route = skills / "orchestrate/scripts/route.mjs"
         checkpoint = skills.parent / "codex/checkpoint.mjs"
         ckpt = ".cenci/checkpoints/refine-42.json"
-        env = dict(os.environ, HOME=str(self.root))
-        env.pop("CENCI_LAUNCH_ID", None)
-        env.pop("CENCI_SANDBOX", None)
-        def call(*args, ok=True, data=""):
+        host = dict(PATH=f"{self.root}:" + os.environ["PATH"], HOME=str(self.root))
+        def call(*args, ok=True, data="", env=host, reason=None):
             result = subprocess.run(args, cwd=self.root, env=env, input=data, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0 if ok else 2, (args, result.stderr))
+            if reason:
+                self.assertIn(reason, result.stderr)
             return result.stdout.strip()
         call("git", "remote", "add", "origin", "https://github.com/org/demo.git")
+        call("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "commit", "-qm", "seed", "--allow-empty")
+        gh = self.root / "gh"
+        gh.write_text("""#!/bin/sh
+echo '{"number":42,"title":"Test","body":"","state":"OPEN","updatedAt":"2026-01-02T00:00:00Z"}'
+""")
+        gh.chmod(0o700)
         call("node", route, "bind", "42", "refine")
-        proposal = call("node", route, "header", "refine", "42") + "\nThe original candidate"
-        draft = json.dumps({"status": "draft", "notes": {"proposal": proposal}})
+        launch = call("node", route, "register", "42", "refine", "codex")
+        sandbox = dict(host, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=launch)
+        call("node", route, "header", "refine", "42", ok=False)
+        proposal = call("node", route, "header", "refine", "42", env=sandbox) + "\nThe original candidate"
+        basis = json.loads(call("node", route, "resume-refine", "42", "codex", env=sandbox))["basis"]
+        notes = dict(proposal=proposal, answers=[], decisions=[], assumptions=[], investigation=[],
+                     sizing=[], specialist=[], sources=["issue 42"], remaining=["Approval"])
+        draft = call("node", route, "pack-refine", "42", "codex", basis, "new",
+                     data=json.dumps(notes), env=sandbox)
+        self.assertEqual(json.loads(draft)["notes"]["proposal"], proposal)
         attachment = self.root / "approved-plan.md"
+        attachment.write_text(proposal)
+        check = ("node", route, "check", "refine", "42", attachment)
+        call(*check, data=proposal, ok=False)
+        self.assertEqual(call(*check, data=proposal, env=sandbox), "persist-only")
         attachment.write_text(draft)
-        call("node", route, "check", "refine", "42", attachment, data=proposal, ok=False)
+        call(*check, data=proposal, env=sandbox, ok=False)
         rel = ".plans/codex/refine-42.md"
         (self.plans / "codex").mkdir()
         (self.root / rel).write_text(draft)
-        digest = call("node", checkpoint, "digest", rel)
+        digest = call("node", checkpoint, "digest", rel, env=sandbox)
+        self.assertEqual(digest, hashlib.sha256(draft.encode()).hexdigest())
         call("node", checkpoint, "init", ckpt, "refine", "42", "planned",
-             "--plan-path", rel, "--plan-digest", digest)
+             "--plan-path", rel, "--plan-digest", digest, env=sandbox)
         before = (self.root / ckpt).read_bytes()
-        call("node", checkpoint, "verify", ckpt, "refine", "42", ok=False)
-        call("node", route, "resume-refine", "42", "codex", ok=False)
+        call("node", checkpoint, "verify", ckpt, "refine", "42", env=sandbox, ok=False,
+             reason="missing or conflicting plan handoff")
+        call("node", route, "resume-refine", "42", "codex", env=sandbox, ok=False)
         self.assertEqual(json.loads(call("node", route, "poll", "42"))[0]["action"], "hold")
         self.assertEqual((self.root / ckpt).read_bytes(), before)
 

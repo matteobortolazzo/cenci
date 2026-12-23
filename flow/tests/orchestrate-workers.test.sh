@@ -29,8 +29,8 @@ class Workers(unittest.TestCase):
         self.call('git', 'init', '-q')
         self.call('git', 'remote', 'add', 'origin', 'https://github.com/acme/demo.git')
 
-    def call(self, *argv, accepted=True, data=''):
-        p = subprocess.run(argv, input=data, capture_output=True, text=True, cwd=self.repo, env=self.env)
+    def call(self, *argv, accepted=True, env=None, data=''):
+        p = subprocess.run(argv, input=data, capture_output=True, text=True, cwd=self.repo, env=env or self.env)
         self.assertEqual(p.returncode, 0 if accepted else 2, (argv, p.stderr))
         return p.stdout.strip()
 
@@ -59,11 +59,28 @@ class Workers(unittest.TestCase):
                     self.assertEqual(self.call(*argv), 'standalone')
                     self.call('node', route, 'bind', issue, phase, refiner, implementer)
                     ok = phase == skill and client == (refiner if phase == 'refine' else implementer)
-                    result = self.call(*argv, accepted=ok)
+                    self.call(*argv, accepted=False)  # A bound host is never the worker.
+                    assigned = refiner if phase == 'refine' else implementer
+                    launch = self.call('node', route, 'register', issue, phase, assigned)
+                    sandbox = dict(self.env, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=launch)
+                    result = self.call(*argv, accepted=ok, env=sandbox)
                     if ok:
                         self.assertEqual(json.loads(result)['id'], issue)
                     else:
                         self.assertFalse(result)
+
+    def test_bound_worker_requires_both_sandbox_and_matching_registration(self):
+        self.call('node', route, 'bind', '42', 'implement')
+        worker = ('node', route, 'worker', '42', 'implement', 'claude')
+        self.call(*worker, accepted=False)
+        launch = self.call('node', route, 'register', '42', 'implement', 'claude')
+        env = dict(self.env, CENCI_LAUNCH_ID=launch)
+        self.call(*worker, env=env, accepted=False)
+        self.call(*worker, env=dict(env, CENCI_SANDBOX='0'), accepted=False)
+        self.call(*worker, env=dict(env, CENCI_SANDBOX='1'))
+        self.call('node', route, 'worker', '43', 'implement', 'claude',
+                  env=dict(env, CENCI_SANDBOX='1'), accepted=False)
+        self.assertEqual(self.call('node', route, 'worker', '43', 'implement', 'claude'), 'standalone')
 
     def test_fresh_sandbox_cannot_reuse_another_worker_launch(self):
         for issue in ('1601', '1851'):
@@ -93,22 +110,22 @@ class Workers(unittest.TestCase):
 echo '{"number":42,"title":"Test","body":"","state":"OPEN","updatedAt":"2026-01-02T00:00:00Z"}'
 ''')
         run = json.loads(cli('bind', '42', 'refine'))['run']
-        terminal = dict(address='t1', pid=os.getpid(), name='cenci-' + run[:20], created_ms=1, state='live')
+        terminal = dict(address='t1', pid=os.getpid(), name='cenci-' + run[:20], created_ms=1, state='live',
+                        status=dict(app='codex', state='working'))
         stub('herdr-core', "echo '" + json.dumps(terminal) + "'")
         handle = cli('open', '42', 'refine', 'standard')
-        self.env = dict(host, HC_TERMINAL_ID='t1', HC_TERMINAL_SOCKET=str(self.repo / 'socket'))
-        launch = cli('register', '42', 'refine', 'codex', 'herdr')
+        terminal_env = dict(host, HC_TERMINAL_ID='t1', HC_TERMINAL_SOCKET=str(self.repo / 'socket'))
+        launch = cli('register', '42', 'refine', 'codex', 'herdr', env=terminal_env)
         plans = self.repo / '.plans'
         before = {p: p.read_bytes() for p in plans.iterdir()}
-        self.env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=launch)
-        basis = json.loads(cli('resume-refine', '42', 'codex'))['basis']
+        sandbox = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=launch)
+        basis = json.loads(cli('resume-refine', '42', 'codex', env=sandbox))['basis']
         notes = dict(answers=['Local only'], decisions=[], assumptions=[], investigation=[], sizing=[],
                      specialist=[], sources=['issue 42'], remaining=['Review'], proposal=None)
-        packet = cli('pack-refine', '42', 'codex', basis, 'new', data=json.dumps(notes))
-        cli('save-refine', '42', handle, data=packet, accepted=False)
+        packet = cli('pack-refine', '42', 'codex', basis, 'new', data=json.dumps(notes), env=sandbox)
+        cli('save-refine', '42', handle, data=packet, env=sandbox, accepted=False)
         self.assertEqual({p: p.read_bytes() for p in plans.iterdir()}, before)
 
-        self.env = host
         pin = cli('save-refine', '42', handle, data=packet)
         cli('bind', '43', 'refine')
         other = cli('register', '43', 'refine', 'codex')
@@ -117,17 +134,20 @@ echo '{"number":42,"title":"Test","body":"","state":"OPEN","updatedAt":"2026-01-
         records = set(plans.iterdir())
         fresh = cli('register', '42', 'refine', 'codex')
         [marker] = set(plans.iterdir()) - records
-        self.env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=fresh)
-        self.assertEqual(json.loads(cli('resume-refine', '42', 'codex', pin))['notes'], notes)
+        sandbox = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=fresh)
+        self.assertEqual(json.loads(cli('resume-refine', '42', 'codex', pin, env=sandbox))['notes'], notes)
         for op, args in [('resume-refine', [pin]), ('pack-refine', [basis, pin])]:
+            self.assertFalse(cli(op, '42', 'codex', *args, data=json.dumps(notes), accepted=False))
+            self.assertFalse(cli(op, '42', 'codex', *args, env=dict(host, CENCI_LAUNCH_ID=fresh),
+                                 data=json.dumps(notes), accepted=False))
             for label, token, client in [('missing', '', 'codex'), ('other issue', other, 'codex'),
                                          ('other stage', review, 'codex'), ('other agent', fresh, 'claude'),
                                          ('revoked during read', fresh, 'codex')]:
                 with self.subTest(op=op, case=label):
-                    self.env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=token)
+                    env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=token)
                     if label == 'revoked during read':
-                        self.env['REVOKE'] = str(marker)
-                    self.assertFalse(cli(op, '42', client, *args, data=json.dumps(notes), accepted=False))
+                        env['REVOKE'] = str(marker)
+                    self.assertFalse(cli(op, '42', client, *args, data=json.dumps(notes), env=env, accepted=False))
             (self.repo / 'revoked').rename(marker)
 
     def test_coordinator_return_cannot_skip_holds_or_arm(self):

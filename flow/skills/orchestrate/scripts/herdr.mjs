@@ -13,8 +13,8 @@ export function core(...args) {
       && (!env.HC_SOCKET || env.HC_SOCKET === socket));
     env.HC_SOCKET = socket;
     // Core prefixes messages from other terminals with <hc from=...>.
-    // Only slash commands need to start at column one. Keep attribution on answers.
-    if (args[0] === 'send' && args.at(-1).startsWith('/')) delete env.HC_TERMINAL_ID;
+    // Keep commands literal for both clients and preserve attribution on answers.
+    if (args[0] === 'send' && /^(?:\/|\$cenci:)/.test(args.at(-1))) delete env.HC_TERMINAL_ID;
   }
   return command('herdr-core', args, undefined, env);
 }
@@ -54,16 +54,22 @@ function hostProcess(pid) {
   return { parent: Number(match[1]), start: match[3] };
 }
 
-export function inspect(r, stage, target) {
+function snapshot(r, stage, target) {
   const name = terminalName(r);
   requireValid(['refine', 'implement', ...prStages].includes(stage));
   requireValid(target === name || /^t[a-z0-9]+$/.test(target));
-  const { address, state, pid, created_ms: created, name: actual } = JSON.parse(core('get', target, '--json'));
+  const { address, state, pid, created_ms: created, name: actual, status, turn = 0 } =
+    JSON.parse(core('get', target, '--json'));
   requireValid(/^t[a-z0-9]+$/.test(address) && (target === name || address === target) && name === actual);
   requireValid(state === 'live' && Number.isSafeInteger(created) && created > 0);
   const { parent, start } = hostProcess(pid);
   const instance = parent + ':' + hostProcess(parent).start;
-  return { id: r.id, stage, run: r.run, name, address, pid, created, start, instance };
+  const record = { id: r.id, stage, run: r.run, name, address, pid, created, start, instance };
+  return { record, status, turn };
+}
+
+export function inspect(r, stage, target) {
+  return snapshot(r, stage, target).record;
 }
 
 export function saveTerminal(main, rec) {
@@ -89,7 +95,7 @@ export function recover(main, r, stage) {
 // Only its post-audit registration makes that incarnation eligible for input.
 export function registerTerminal(main, r, stage, fingerprint) {
   const rec = inspect(r, stage, process.env.HC_TERMINAL_ID);
-  createRecord(recordPath(main, handleFor(rec)) + '.ready', { fingerprint });
+  createRecord(recordPath(main, handleFor(rec)) + '.ready', { fingerprint, delivery: 1 });
 }
 
 export function finished(main, r, handle) {
@@ -101,24 +107,46 @@ export function finished(main, r, handle) {
   return 'finished';
 }
 
-export function registered(main, r, stage, client, handle) {
+// A Core terminal can be live before the audit or client has started. Keep
+// changing activity out of its identity and never infer delivery from idle.
+export function channel(main, r, stage, client, handle) {
   const rec = loadTerminal(main, r.id, handle);
-  requireValid(rec.run === r.run && rec.stage === stage);
-  const { fingerprint } = readRecord(recordPath(main, handle) + '.ready');
+  const file = recordPath(main, handle);
+  const ready = readRecord(file + '.ready');
+  const { record, status, turn } = snapshot(r, stage, rec.address);
+  requireValid(handleFor(record) === handle && Number.isSafeInteger(turn) && turn >= 0);
+  if (!ready) return null;
+  const { fingerprint } = ready;
   requireValid(/^[a-f0-9]{64}$/.test(fingerprint));
   const registration = readRecord(path.join(plans(main), '.worker-' + fingerprint));
   requireValid(registration.id === r.id && registration.run === r.run
     && registration.agent === client && registration.stage === stage);
-  return rec;
+  if (status?.app) requireValid(status.app === client || (client === 'claude' && status.app === 'claude-code'));
+  return { address: rec.address, ready, status, turn, attempt: file + '.dispatch' };
+}
+
+export function delivery(main, r, stage, client, handle) {
+  const live = channel(main, r, stage, client, handle);
+  if (!live) return 'waiting';
+  const { ready, status, turn, attempt } = live;
+  // Older helpers did not record sends. A missing receipt on those workers
+  // says nothing about whether the original workflow was delivered.
+  if (ready.delivery !== 1) return 'unconfirmed';
+  const sent = readRecord(attempt);
+  if (!sent) return status?.app && status.state === 'idle' ? 'unsent' : 'waiting';
+  requireValid(sent.fingerprint === ready.fingerprint && Number.isSafeInteger(sent.turn)
+    && sent.turn >= 0 && turn >= sent.turn);
+  if (turn > sent.turn) return 'turn-advanced';
+  return status?.state === 'working' ? 'working' : 'unconfirmed';
 }
 
 export function send(main, r, stage, client, handle, exit = false) {
-  const rec = registered(main, r, stage, client, handle);
   // One literal line. No terminal escapes, pasted line breaks, forced sends,
   // human-only persist/apply commands or plain attended Claude implementation.
   const text = exit ? '/exit' : fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');
   requireValid(text.trim() && text.length <= 2048 && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(text));
-  if (!exit && /^\s*[/!$]|cenci:/i.test(text)) {
+  const workflow = !exit && /^\s*[/!$]|cenci:/i.test(text);
+  if (workflow) {
     const planning = ['refine', 'implement', 'address-review'].includes(stage);
     const prefix = client === 'codex' ? (planning ? '/plan $cenci:' : '$cenci:') : '/cenci:';
     const command = prefix + stage + ' ' + r.id;
@@ -129,7 +157,17 @@ export function send(main, r, stage, client, handle, exit = false) {
       requireValid(/^ --orchestrated=(new|[a-f0-9]{64})( |$)/.test(args));
     }
   }
-  requireValid(handleFor(inspect(r, stage, rec.address)) === handle);
-  core('send', '--if', 'idle', '--', rec.address, text);
+  const live = channel(main, r, stage, client, handle);
+  requireValid(live?.status?.state === 'idle' && live.status.app);
+  if (workflow) {
+    requireValid(live.ready.delivery === 1);
+    // Reserve once *before* calling Core. A crash or lost response can
+    // never turn into a second workflow submission on the same terminal.
+    createRecord(live.attempt, { fingerprint: live.ready.fingerprint, turn: live.turn });
+    const current = channel(main, r, stage, client, handle);
+    requireValid(current?.status?.state === 'idle' && current.status.app === live.status.app
+      && current.turn === live.turn && current.ready.fingerprint === live.ready.fingerprint);
+  }
+  core('send', '--if', 'idle', '--', live.address, text);
   return 'submitted';
 }

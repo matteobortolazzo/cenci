@@ -37,14 +37,15 @@ case "$1" in
   *) exit 1 ;;
 esac""")
         self.bind()
+        self.refiner = self.sandbox('1601', 'refine', 'codex')
 
     def stub(self, name, script):
         p = self.root / name
         p.write_text('#!/bin/sh\nset -eu\n' + script + '\n')
         p.chmod(0o700)
 
-    def call(self, *args, ok=True, data=''):
-        p = subprocess.run(args, cwd=self.root, env=self.env, input=data, capture_output=True, text=True)
+    def call(self, *args, ok=True, data='', env=None):
+        p = subprocess.run(args, cwd=self.root, env=env or self.env, input=data, capture_output=True, text=True)
         self.assertEqual(p.returncode == 0, ok, (args, p.stderr, p.stdout))
         if not ok:
             self.assertEqual(p.stdout, '')
@@ -53,10 +54,18 @@ esac""")
     def run_route(self, *args, **kwargs):
         return self.call('node', route, *args, **kwargs)
 
+    def sandbox(self, issue, stage, client):
+        launch = self.run_route('register', issue, stage, client)
+        return dict(self.env, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=launch)
+
+    def refine(self, *args, **kwargs):
+        return self.run_route(*args, env=self.refiner, **kwargs)
+
     def bind(self, issue='1601', first='refine', refiner='codex', implementer='claude', **kwargs):
         return self.run_route('bind', issue, first, refiner, implementer, **kwargs)
 
     def ck(self, action, *args, **kwargs):
+        kwargs.setdefault('env', self.refiner)
         return self.call('node', checkpoint, action, '.cenci/checkpoints/refine-1601.json',
                          'refine', '1601', *args, **kwargs)
 
@@ -70,21 +79,24 @@ esac""")
         return plan
 
     def test_attachment_is_persist_only_and_session_reset_keeps_assignment(self):
-        header = self.run_route('header', 'refine', '1601')
+        self.run_route('header', 'refine', '1601', ok=False)
+        header = self.refine('header', 'refine', '1601')
         self.assertIn('phase=persist', header)
         self.assertIn('writes=artifact,checkpoint', header)
         self.assertIn('implementer=claude', header)
         self.assertIn('nextAgent=claude', header)
-        self.run_route('check', 'refine', '1601', data=header + '\nPlan')
+        self.run_route('check', 'refine', '1601', data=header + '\nPlan', ok=False)
+        self.refine('check', 'refine', '1601', data=header + '\nPlan')
         self.bind(implementer='codex', ok=False)
-        self.run_route('header', 'implement', '1601', ok=False)
-        self.run_route('check', 'implement', '1601', data=header, ok=False)
+        self.refine('header', 'implement', '1601', ok=False)
+        self.refine('check', 'implement', '1601', data=header, ok=False)
         for bad in ['', 'implement it', header, header + '\n' + header, header.replace('persist', 'apply'),
                     header.replace('artifact,checkpoint', 'source'), header.replace('claude', 'codex'),
                     header.replace('1601', '1851')]:
-            self.run_route('check', 'refine', '1601', data=bad if bad == header else bad + '\nProposal', ok=False)
+            self.refine('check', 'refine', '1601', data=bad if bad == header else bad + '\nProposal', ok=False)
         self.persist(header)
-        self.ck('verify')
+        self.ck('verify', env=self.env, ok=False)
+        self.ck('verify', env=self.sandbox('1601', 'refine', 'codex'))
         self.assertFalse((self.root / '.worktrees').exists())
 
     def test_digest_alone_never_approves_a_missing_or_false_header(self):
@@ -92,23 +104,23 @@ esac""")
         self.ck('verify', ok=False)
 
     def test_attachment_must_match_the_original_even_with_a_valid_header(self):
-        body = self.run_route('header', 'refine', '1601') + '\nRefinement proposal\n'
+        body = self.refine('header', 'refine', '1601') + '\nRefinement proposal\n'
         attachment = self.root / 'approved-plan.md'
         attachment.write_text(body)
         args = ('check', 'refine', '1601', attachment)
-        self.assertEqual(self.run_route(*args, data=body), 'persist-only')
+        self.assertEqual(self.refine(*args, data=body), 'persist-only')
         attachment.write_text(body + 'Implement it now\n')
-        self.run_route(*args, data=body, ok=False)
+        self.refine(*args, data=body, ok=False)
         link = self.root / 'redirect'
         link.symlink_to(attachment)
-        self.run_route('check', 'refine', '1601', link, data=attachment.read_text(), ok=False)
+        self.refine('check', 'refine', '1601', link, data=attachment.read_text(), ok=False)
 
     def test_pending_independent_resume_and_herdr_only_delivery(self):
         self.bind('1851', 'implement')
         def poll():
             return json.loads(self.run_route('poll', '1601', '1851'))
         self.assertEqual([x['action'] for x in poll()], ['wait', 'implement'])
-        header = self.run_route('header', 'refine', '1601')
+        header = self.refine('header', 'refine', '1601')
         plan = self.persist(header)
         self.assertEqual(poll()[0]['action'], 'await-human-apply')
         self.run_route('open', '1601', 'implement', 'standard', ok=False)
@@ -122,8 +134,9 @@ esac""")
         issue.write_text('{"number":1601,"state":"OPEN","labels":[{"name":"Refined"}]}')
         self.assertEqual(poll()[0]['agent'], 'claude')
         self.assertEqual(poll()[0]['action'], 'implement')
-        self.run_route('worker', '1601', 'implement', 'codex', ok=False)
-        self.run_route('worker', '1601', 'implement', 'claude')
+        impl = self.sandbox('1601', 'implement', 'claude')
+        self.run_route('worker', '1601', 'implement', 'codex', env=impl, ok=False)
+        self.run_route('worker', '1601', 'implement', 'claude', env=impl)
         terminal = self.root / 'terminal'
         live = dict(address='t8', pid=os.getpid(), created_ms=1234, state='live',
                     name='cenci-' + json.loads(self.bind())['run'][:20])
@@ -143,6 +156,7 @@ esac""")
         launch = self.run_route('register', '1601', 'refine', 'codex')
         self.assertRegex(launch, '^[a-f0-9]{32}$')
         self.env['CENCI_LAUNCH_ID'] = launch
+        self.env['CENCI_SANDBOX'] = '1'
         self.run_route('worker', '1601', 'refine', 'codex')
         self.run_route('worker', '1601', 'implement', 'claude', ok=False)
         self.run_route('header', 'implement', '1851', ok=False)
@@ -157,7 +171,7 @@ esac""")
             self.call('sh', guard, data=json.dumps(dict(tool_name=tool, tool_input={field: content})), ok=ok)
 
     def test_wait_wakes_on_verified_persist_without_dispatch(self):
-        header = self.run_route('header', 'refine', '1601')
+        header = self.refine('header', 'refine', '1601')
         with subprocess.Popen(['node', route, 'wait', '1601'], cwd=self.root, env=self.env,
                               stdout=subprocess.PIPE, text=True) as watcher:
             try:
@@ -179,7 +193,7 @@ esac""")
         self.assertFalse((self.root / 'calls').exists())
 
     def test_registered_refinement_requires_advance_before_completion(self):
-        self.persist(self.run_route('header', 'refine', '1601'))
+        self.persist(self.refine('header', 'refine', '1601'))
         self.ck('complete', 'apply', ok=False)
         self.assertEqual(json.loads(self.ck('get'))['status'], 'planned')
         self.ck('block', 'apply')
@@ -268,23 +282,25 @@ esac""")
 
     def test_defaults_assign_only_refinement_to_codex(self):
         self.run_route('bind', '71', 'refine')
-        header = self.run_route('header', 'refine', '71')
+        header = self.run_route('header', 'refine', '71', env=self.sandbox('71', 'refine', 'codex'))
         self.assertIn('refiner=codex implementer=claude nextAgent=claude', header)
         self.run_route('bind', '72', 'implement')
-        self.run_route('worker', '72', 'implement', 'claude')
-        self.run_route('worker', '72', 'implement', 'codex', ok=False)
+        impl = self.sandbox('72', 'implement', 'claude')
+        self.run_route('worker', '72', 'implement', 'claude', env=impl)
+        self.run_route('worker', '72', 'implement', 'codex', env=impl, ok=False)
         self.run_route('bind', '73', 'address-review')
         for stage in ('review', 'address-review', 'ci-repair', 'merge-repair'):
-            self.run_route('worker', '73', stage, 'claude')
-            self.run_route('worker', '73', stage, 'codex', ok=False)
+            repair = self.sandbox('73', stage, 'claude')
+            self.run_route('worker', '73', stage, 'claude', env=repair)
+            self.run_route('worker', '73', stage, 'codex', env=repair, ok=False)
         self.bind('74', 'implement', 'codex', 'codex')
         self.run_route('bind', '74', 'implement', ok=False)
-        self.run_route('worker', '74', 'implement', 'codex')
+        self.run_route('worker', '74', 'implement', 'codex', env=self.sandbox('74', 'implement', 'codex'))
         self.run_route('bind', '75', 'refine', 'claude', ok=False)
 
     def test_ambiguous_route_and_changed_origin_refuse(self):
         self.call('git', 'remote', 'set-url', 'origin', 'https://github.com/org/other.git')
-        self.run_route('header', 'refine', '1601', ok=False)
+        self.refine('header', 'refine', '1601', ok=False)
         self.bind('../outside', ok=False)
         self.bind('1', implementer='astra', ok=False)
 

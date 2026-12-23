@@ -7,11 +7,13 @@ import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 route = Path(sys.argv.pop()).resolve()
 
@@ -29,6 +31,8 @@ class Herdr(unittest.TestCase):
                          created_ms=1234567, state="live")
         self.save()
         self.stub("tmux", "touch forbidden; exit 1")
+        for binary in ("claude", "codex"):
+            self.stub(binary, "touch forbidden; exit 1")
         self.stub("herdr-core", """
 case "$1" in
   run)
@@ -51,6 +55,7 @@ case "$1" in
       cat caller
     else
       [ "$2" = t1 ] || [ "$2" = "$NAME" ]; cat terminal
+      if [ -f next-terminal ]; then mv next-terminal terminal; fi
     fi ;;
   read)
     if [ -f screen ] && [ "$3" = --lines ] && [ "$4" -gt 20 ]; then cat screen; fi
@@ -60,7 +65,8 @@ case "$1" in
       [ "$#" = 6 ] || exit 2
     [ ! -f busy ] || exit 1
     if [ -n "${HC_TERMINAL_ID:-}" ]; then printf '<hc from="%s">' "$HC_TERMINAL_ID" > sent; exit; fi
-    printf '%s' "$6" > sent ;;
+    printf '%s' "$6" > sent
+    [ ! -f lost-response ] ;;
   *) exit 2 ;;
 esac
 """)
@@ -78,9 +84,11 @@ esac
 case "$1" in
   audit) [ -z "${TMUX:-}${TMUX_PANE:-}${CENCI_LAUNCH_ID:-}" ] || exit 1; echo "$AUDIT" ;;
   open)
-    [ "$2" = "${EXPECT:-xa}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
+    [ "$#" = 2 ] && [ "$2" = "${EXPECT:-xa}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
     if [ -n "${ROUTE:-}" ]; then
-      CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker 42 "$STAGE" "$CLIENT" > verified
+      CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker "$ISSUE" "$STAGE" "$CLIENT" > verified
+      # Bridge this mock container's private environment to its next CLI call.
+      (umask 077; printf '%s' "$CENCI_RUN_LAUNCH_ID" > mock-launch)
     fi
     touch opened ;;
   *) exit 2 ;;
@@ -93,7 +101,12 @@ esac
         file.chmod(0o700)
 
     def save(self, **kw):
+        app = "claude-code" if self.env.get("EXPECT") == "cf" else "codex"
+        kw.setdefault("status", dict(state="idle", app=app))
         (self.root / "terminal").write_text(json.dumps({**self.live, **kw}))
+
+    def sandbox(self):
+        return patch.dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=(self.root / "mock-launch").read_text())
 
     def invoke(self, *args, data="", ok=True):
         p = subprocess.run(args, cwd=self.root, env=self.env, input=data, text=True, capture_output=True)
@@ -106,6 +119,10 @@ esac
     def cli(self, *args, **kw):
         return self.invoke("node", route, *args, **kw)
 
+    def worker_cli(self, *args, **kw):
+        with self.sandbox():
+            return self.cli(*args, **kw)
+
     def open(self, **kw):
         return self.cli("open", "42", "refine", "standard", **kw)
 
@@ -117,12 +134,12 @@ esac
         if client == "claude":
             run = json.loads(self.cli("bind", self.issue, "refine-only", client, "codex"))["run"]
             self.live["name"] = "cenci-" + run[:20]
-            self.save()
             self.env.update(EXPECT="cf", NAME=self.live["name"],
                             AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent=client)))
+            self.save()
         self.stub("gh", """[ "$1 $2" = "issue view" ] && [ "$3" = "$ISSUE" ] || exit 1
 cat issue""")
-        self.env["ISSUE"] = self.issue
+        self.env.update(ISSUE=self.issue, ROUTE=str(route), STAGE="refine", CLIENT=client)
         self.source = dict(number=int(self.issue), title="Demo", body="Keep this scope",
                            updatedAt="2026-03-19T10:00:00Z", state="OPEN", labels=[])
         (self.root / "issue").write_text(json.dumps(self.source))
@@ -134,12 +151,14 @@ cat issue""")
                           sources=["src/service.go:44-59", "tests/test.go:22", "issue comment 739"],
                           remaining=["Check coverage", "Render proposal"], proposal=None)
 
-    def resume(self, *args):
-        return json.loads(self.cli("resume-refine", self.issue, self.client, *args))
+    def resume(self, *args, ok=True):
+        result = self.worker_cli("resume-refine", self.issue, self.client, *args, ok=ok)
+        if ok:
+            return json.loads(result)
 
     def pack(self, state, **kw):
-        return self.cli("pack-refine", self.issue, self.client, state["basis"], state.get("digest", "new"),
-                        data=json.dumps(self.notes), **kw)
+        return self.worker_cli("pack-refine", self.issue, self.client, state["basis"], state.get("digest", "new"),
+                               data=json.dumps(self.notes), **kw)
 
     def publish(self, packet, **kw):
         return self.cli("save-refine", self.issue, self.handle, data=packet, **kw)
@@ -157,7 +176,7 @@ cat issue""")
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
         self.assertEqual(self.publish(packet), digest, "retry after a lost response")
         self.assertEqual(len(set(plans.iterdir()) - before), 1)
-        self.cli("check", "refine", self.issue, data=packet, ok=False)
+        self.worker_cli("check", "refine", self.issue, data=packet, ok=False)
         self.assertEqual(json.loads(self.cli("poll", self.issue))[0]["action"], "wait")
         self.cli("open", self.issue, "implement", "standard", ok=False)
         self.save(state="finished")
@@ -179,10 +198,10 @@ cat issue""")
         new_digest = self.publish(revision)
         self.assertNotEqual(new_digest, digest)
         self.publish(packet, ok=False)
-        self.cli("resume-refine", self.issue, self.client, digest, ok=False)
+        self.resume(digest, ok=False)
         self.assertGreater(self.resume()["bytes"], len(self.notes["proposal"].encode()))
         self.assertEqual(self.resume(new_digest, "sizing")["notes"], {"sizing": self.notes["sizing"]})
-        self.cli("resume-refine", self.issue, self.client, new_digest, "__proto__", ok=False)
+        self.resume(new_digest, "__proto__", ok=False)
         self.assertEqual(self.resume(new_digest)["notes"], self.notes)
         self.assertFalse((self.root / ".cenci").exists())
         self.assertFalse((plans / "codex").exists())
@@ -191,13 +210,11 @@ cat issue""")
         self.start_refinement()
         initial = self.resume()
         packet = self.pack(initial)
-        self.cli("resume-refine", "42", "claude", ok=False)
-        self.cli("resume-refine", "43", "codex", ok=False)
-        self.env.update(CENCI_SANDBOX="1", CENCI_LAUNCH_ID="wrong")
-        self.cli("resume-refine", "42", "codex", ok=False)
-        self.publish(packet, ok=False)
-        self.env.pop("CENCI_SANDBOX")
-        self.env.pop("CENCI_LAUNCH_ID")
+        self.worker_cli("resume-refine", "42", "claude", ok=False)
+        self.worker_cli("resume-refine", "43", "codex", ok=False)
+        with patch.dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID="wrong"):
+            self.cli("resume-refine", "42", "codex", ok=False)
+            self.publish(packet, ok=False)
         self.save(created_ms=self.live["created_ms"] + 1)
         self.publish(packet, ok=False)
         self.save()
@@ -218,7 +235,7 @@ cat issue""")
                     "commit", "-qm", "new revision", "--allow-empty")
         self.assertEqual(self.resume()["status"], "stale")
         self.invoke("git", "remote", "set-url", "origin", "https://github.com/org/other.git")
-        self.cli("resume-refine", "42", "codex", ok=False)
+        self.resume(ok=False)
 
     def test_no_draft_recovery_from_corrupt_or_linked_state(self):
         self.start_refinement()
@@ -231,13 +248,13 @@ cat issue""")
         original = file.read_text()
         for broken in ("{", original.replace("No polling", "Approved"), original + " ", "\ufeff" + original):
             file.write_text(broken)
-            self.cli("resume-refine", "42", "codex", ok=False)
+            self.resume(ok=False)
             self.publish(packet, ok=False)
             self.assertEqual(file.read_text(), broken)
         file.rename(self.root / "private")
         (self.root / "private").write_text(original)
         file.symlink_to(self.root / "private")
-        self.cli("resume-refine", "42", "codex", ok=False)
+        self.resume(ok=False)
         self.publish(packet, ok=False)
 
     def test_missing_earlier_revision_is_not_an_empty_history(self):
@@ -249,8 +266,8 @@ cat issue""")
         self.notes["remaining"] = ["Present the candidate"]
         second = self.publish(self.pack(self.resume(first)))
         file.rename(self.root / "missing")
-        self.cli("resume-refine", "42", "codex", ok=False)
-        self.cli("resume-refine", "42", "codex", second, ok=False)
+        self.resume(ok=False)
+        self.resume(second, ok=False)
 
     def test_followup_packet_preserves_settled_sections_and_replaying_it_is_a_no_op(self):
         self.start_refinement()
@@ -296,7 +313,7 @@ cat issue""")
         self.assertNotIn("notes", old)
         self.assertEqual(old["reviewOnly"], {"proposal": self.notes["proposal"]})
         self.assertEqual(json.loads(self.cli("poll", self.issue))[0]["action"], "wait")
-        self.cli("resume-refine", self.issue, self.client, "0" * 64, "proposal", ok=False)
+        self.resume("0" * 64, "proposal", ok=False)
 
     def test_reassignment_during_the_live_read_stops_before_publishing(self):
         self.start_refinement()
@@ -310,6 +327,22 @@ cat issue""")
         self.publish(packet, ok=False)
         self.assertEqual(set(plans.iterdir()), before)
 
+    def test_swapping_two_valid_same_run_launches_during_the_live_read_stops_publication(self):
+        self.start_refinement()
+        previous = self.handle
+        self.save(state="finished")
+        self.cli("finished", self.issue, previous)
+        self.save(created_ms=self.live["created_ms"] + 1)
+        self.handle = self.open()
+        packet = self.pack(self.resume())
+        self.env.update(PREVIOUS_READY=f".plans/.terminal-{previous}.ready",
+                        CURRENT_READY=f".plans/.terminal-{self.handle}.ready")
+        self.stub("gh", 'cp "$PREVIOUS_READY" "$CURRENT_READY"\ncat issue')
+        self.publish(packet, ok=False)
+        # Both registrations are valid for this run, but the launch changed mid-save.
+        self.assertEqual(self.cli("delivery", self.issue, self.handle), "unsent")
+        self.assertEqual(self.resume()["status"], "empty")
+
     def test_persist_finishing_during_a_live_read_takes_priority_over_draft_data(self):
         self.start_refinement()
         pin = self.publish(self.pack(self.resume()))
@@ -318,10 +351,11 @@ cat issue""")
         ckpt = ".cenci/checkpoints/refine-42.json"
         rel = ".plans/codex/refine-42.md"
         (self.root / rel).parent.mkdir()
-        (self.root / rel).write_text(self.cli("header", "refine", "42") + "\nSettled scope\n")
-        digest = self.invoke("node", checkpoint, "digest", rel)
-        self.invoke("node", checkpoint, "init", ckpt, "refine", "42", "planned",
-                    "--plan-path", rel, "--plan-digest", digest)
+        with self.sandbox():
+            (self.root / rel).write_text(self.cli("header", "refine", "42") + "\nSettled scope\n")
+            digest = self.invoke("node", checkpoint, "digest", rel)
+            self.invoke("node", checkpoint, "init", ckpt, "refine", "42", "planned",
+                        "--plan-path", rel, "--plan-digest", digest)
         self.stub("gh", "mv pending .cenci/checkpoints/refine-42.json\ncat issue")
         for op in ("resume", "pack"):
             with self.subTest(op=op):
@@ -390,19 +424,47 @@ cat issue""")
         [winner] = [p.stdout.strip() for p in results if p.returncode == 0]
         self.assertEqual(self.resume()["digest"], winner)
 
+    def test_only_the_launched_worker_can_prepare_a_draft_and_only_the_host_can_save_it(self):
+        self.start_refinement()
+        initial = self.resume()
+        packet = self.pack(initial)
+        self.cli("resume-refine", self.issue, self.client, ok=False)
+        self.cli("pack-refine", self.issue, self.client, initial["basis"], "new",
+                 data=json.dumps(self.notes), ok=False)
+        with self.sandbox():
+            self.publish(packet, ok=False)
+        self.assertEqual(self.resume(), initial)
+
+    def test_host_can_save_only_from_the_live_registered_refiner(self):
+        self.start_refinement()
+        initial = self.resume()
+        packet = self.pack(initial)
+        (self.root / "terminal").write_text(json.dumps(self.live))
+        self.publish(packet, ok=False)
+        for status in (None, dict(state="idle"), dict(state="working", app="claude-code"),
+                       dict(state="blocked", app="codex")):
+            with self.subTest(status=status):
+                self.save(status=status)
+                self.publish(packet, ok=False)
+        self.assertEqual(self.resume(), initial)
+        self.save(status=dict(state="working", app="codex"))
+        self.assertEqual(self.publish(packet), json.loads(packet)["digest"])
+
     def test_draft_requires_the_audited_refiner_and_a_live_source_read(self):
-        (self.root / "skip-audit").touch()
         self.start_refinement()
         packet = self.pack(self.resume())
+        ready = self.root / ".plans" / (".terminal-" + self.handle + ".ready")
+        ready.rename(self.root / "missing-ready")
         self.publish(packet, ok=False)
+        (self.root / "missing-ready").rename(ready)
         (self.root / "issue").write_text(json.dumps(dict(self.source, number=43)))
-        self.cli("resume-refine", self.issue, self.client, ok=False)
+        self.resume(ok=False)
         (self.root / "issue").write_text(json.dumps(dict(self.source, updatedAt="1")))
-        self.cli("resume-refine", self.issue, self.client, ok=False)
+        self.resume(ok=False)
         (self.root / "issue").write_text("{}")
-        self.cli("resume-refine", self.issue, self.client, ok=False)
+        self.resume(ok=False)
         self.stub("gh", "exit 1")
-        self.cli("resume-refine", self.issue, self.client, ok=False)
+        self.resume(ok=False)
 
     def test_registration_finds_user_core_with_minimal_server_path(self):
         (self.root / "stripped-path").touch()
@@ -429,6 +491,31 @@ cat issue""")
         self.cli("send", "42", h, data="$cenci:refine apply 42", ok=False)
         self.cli("exit", "42", h)
         self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_following_the_documented_example_starts_the_assigned_workflow(self):
+        guide = (route.parents[1] / "references/coordinate.md").read_text()
+        example = guide.split("## Start and verify the worker\n")[1].split("### Recovery and release\n")[0]
+        steps = []
+        handle = None
+        for line in example.splitlines():
+            if not line.startswith(('node "', "printf ")):
+                continue
+            argv = shlex.split(line)
+            data = ""
+            if argv[0] == "printf":
+                self.assertEqual(argv[:2], ["printf", "%s\\n"])
+                self.assertEqual(argv[3], "|")
+                data, argv = argv[2], argv[4:]
+            self.assertEqual(argv[:2], ["node", "<installed-helper>/route.mjs"])
+            args = [handle if arg == "<handle>" else arg for arg in argv[2:]]
+            result = self.cli(*args, data=data)
+            steps.append(args[0])
+            if args[0] == "open":
+                handle = result
+            if args[0] == "send":
+                self.assertTrue((self.root / "sent").read_text().startswith(
+                    "/plan $cenci:refine 42 Apply orchestrate L stories."))
+        self.assertEqual(steps, ["bind", "open", "inspect", "read", "delivery", "send", "delivery", "read"])
 
     def test_no_guessed_space_outside_the_app(self):
         self.open()
@@ -479,7 +566,6 @@ cat issue""")
         self.assertEqual((self.root / "sent").read_text(), "/exit")
 
     def test_approval_then_fresh_apply_then_claude_without_tmux(self):
-        self.env.update(ROUTE=str(route), STAGE="refine", CLIENT="codex")
         checkpoint = route.parents[3] / "codex/checkpoint.mjs"
         def ck(action, *args):
             return self.invoke("node", checkpoint, action, ".cenci/checkpoints/refine-42.json",
@@ -494,29 +580,31 @@ cat issue""")
         self.start_refinement()
         h = self.handle
         self.cli("send", "42", h, data="/plan $cenci:refine 42 Apply orchestrate L stories.")
-        approved = self.cli("header", "refine", "42") + "\nScope and acceptance criteria\n"
+        approved = self.worker_cli("header", "refine", "42") + "\nScope and acceptance criteria\n"
         self.notes.update(proposal=approved, remaining=["Same-session approval and persist"])
         pending = self.pack(self.resume())
         pin = self.publish(pending)
         self.assertEqual(self.resume(pin)["notes"]["proposal"], approved)
-        self.cli("check", "refine", "42", data=pending, ok=False)
-        self.invoke("node", checkpoint, "verify", ".cenci/checkpoints/refine-42.json", "refine", "42", ok=False)
-        self.assertEqual(self.cli("budget", "refine", "252000", "315000"), "handoff")
-        self.assertEqual(self.cli("budget", "refine", "252000", "315000", "finish", "12000"), "finish-only")
-        attachment = self.root / "approved-plan.md"
-        attachment.write_text(approved)
-        self.assertEqual(self.cli("check", "refine", "42", attachment, data=approved), "persist-only")
-        rel = ".plans/codex/refine-42.md"
-        (self.root / rel).parent.mkdir()
-        (self.root / rel).write_text(approved)
+        with self.sandbox():
+            self.cli("check", "refine", "42", data=pending, ok=False)
+            self.invoke("node", checkpoint, "verify", ".cenci/checkpoints/refine-42.json", "refine", "42", ok=False)
+            self.assertEqual(self.cli("budget", "refine", "252000", "315000"), "handoff")
+            self.assertEqual(self.cli("budget", "refine", "252000", "315000", "finish", "12000"), "finish-only")
+            attachment = self.root / "approved-plan.md"
+            attachment.write_text(approved)
+            self.assertEqual(self.cli("check", "refine", "42", attachment, data=approved), "persist-only")
+            rel = ".plans/codex/refine-42.md"
+            (self.root / rel).parent.mkdir()
+            (self.root / rel).write_text(approved)
         self.assertTrue(self.resume()["uncheckpointed"])
         self.assertEqual(json.loads(self.cli("poll", "42"))[0]["action"], "wait")
-        digest = self.invoke("node", checkpoint, "digest", rel)
-        ck("init", "planned", "--plan-path", rel, "--plan-digest", digest)
+        with self.sandbox():
+            digest = self.invoke("node", checkpoint, "digest", rel)
+            ck("init", "planned", "--plan-path", rel, "--plan-digest", digest)
         self.assertEqual(self.resume(), {"status": "planned"})
         self.publish(pending, ok=False)
         (self.root / rel).write_text(approved + "tampering")
-        self.cli("resume-refine", "42", "codex", ok=False)
+        self.resume(ok=False)
         self.assertEqual(json.loads(self.cli("poll", "42"))[0]["action"], "hold")
         (self.root / rel).write_text(approved)
         self.assertEqual(json.loads(self.cli("poll", "42"))[0]["action"], "await-human-apply")
@@ -527,14 +615,15 @@ cat issue""")
         self.assertNotEqual(h, fresh)
         self.cli("send", "42", fresh, data="$cenci:refine apply 42", ok=False)
         # Simulate the human apply worker's checkpoint and the GitHub read-back.
-        ck("verify")
-        ck("advance", "apply")
-        self.assertEqual(self.resume(), {"status": "running"})
-        ck("block", "apply")
-        self.assertEqual(self.resume(), {"status": "needs-input"})
-        ck("advance", "apply")
-        self.stub("gh", """echo '{"number":42,"state":"OPEN","labels":[{"name":"Refined"}]}'""")
-        ck("complete", "apply")
+        with self.sandbox():
+            ck("verify")
+            ck("advance", "apply")
+            self.assertEqual(self.resume(), {"status": "running"})
+            ck("block", "apply")
+            self.assertEqual(self.resume(), {"status": "needs-input"})
+            ck("advance", "apply")
+            self.stub("gh", """echo '{"number":42,"state":"OPEN","labels":[{"name":"Refined"}]}'""")
+            ck("complete", "apply")
         self.assertEqual(self.resume(), {"status": "complete"})
         close(fresh)
         self.assertEqual(json.loads(self.cli("poll", "42"))[0],
@@ -542,10 +631,82 @@ cat issue""")
         self.assertFalse((self.root / ".worktrees").exists())
         self.env.update(CLIENT="claude", STAGE="implement", EXPECT="cf",
                         AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        self.save()
         impl = self.cli("open", "42", "implement", "standard")
         self.assertEqual(json.loads((self.root / "verified").read_text())["implementer"], "claude")
         self.cli("send", "42", impl, data="/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.")
         self.assertTrue((self.root / "sent").read_text().startswith("/cenci:implement 42 --orchestrated=new"))
+
+    def test_idle_claude_is_not_work_and_recovery_cannot_replay_the_workflow(self):
+        run = json.loads(self.cli("bind", "43", "implement"))["run"]
+        self.env.update(EXPECT="cf", NAME="cenci-" + run[:20],
+                        AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        self.live.update(name=self.env["NAME"], turn=5)
+        self.save()
+        h = self.cli("open", "43", "implement", "standard")
+        self.assertTrue((self.root / "opened").exists())
+        self.assertFalse((self.root / "sent").exists())
+        self.assertEqual(self.cli("recover", "43", "implement"), h)
+        self.assertEqual(self.cli("delivery", "43", h), "unsent")
+        text = "/cenci:implement 43 --orchestrated=new Apply orchestrate L stories."
+        self.assertEqual(self.cli("send", "43", h, data=text), "submitted")
+        self.assertEqual((self.root / "sent").read_text(), text)
+        self.assertEqual(self.cli("delivery", "43", h), "unconfirmed")
+        self.save(status=dict(state="working", app="claude-code"))
+        self.assertEqual(self.cli("delivery", "43", h), "working")
+        self.save(turn=6)
+        self.assertEqual(self.cli("delivery", "43", h), "turn-advanced")
+        self.cli("send", "43", h, data="Use the project gate.")
+        self.cli("send", "43", h, data=text, ok=False)
+        self.assertEqual((self.root / "sent").read_text(), "Use the project gate.")
+        self.save(created_ms=1234568)
+        self.cli("delivery", "43", h, ok=False)
+        fresh = self.cli("open", "43", "implement", "standard")
+        self.assertEqual(self.cli("delivery", "43", fresh), "unsent")
+
+    def test_lost_send_result_is_ambiguous_even_after_recovery(self):
+        h = self.open()
+        text = "/plan $cenci:refine 42 Apply orchestrate L stories."
+        (self.root / "lost-response").touch()
+        self.cli("send", "42", h, data=text, ok=False)
+        self.assertEqual((self.root / "sent").read_text(), text)
+        (self.root / "lost-response").unlink()
+        h = self.cli("recover", "42", "refine")
+        self.assertEqual(self.cli("delivery", "42", h), "unconfirmed")
+        self.cli("send", "42", h, data=text + " changed", ok=False)
+        self.assertEqual((self.root / "sent").read_text(), text)
+
+    def test_old_registration_without_delivery_tracking_never_invites_a_resend(self):
+        h = self.open()
+        # Previous releases recorded only a fingerprint, even after a send.
+        ready = self.root / ".plans" / (".terminal-" + h + ".ready")
+        ready.write_text(json.dumps({"fingerprint": json.loads(ready.read_text())["fingerprint"]},
+                                    separators=(",", ":")))
+        self.assertEqual(self.cli("delivery", "42", h), "unconfirmed")
+        self.cli("send", "42", h, data="/plan $cenci:refine 42", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+
+    def test_start_requires_the_assigned_client_at_an_idle_prompt(self):
+        h = self.open()
+        text = "/plan $cenci:refine 42 Apply orchestrate L stories."
+        for status in (None, dict(app="claude-code", state="idle"), dict(app="codex", state="blocked")):
+            self.save(status=status)
+            self.cli("send", "42", h, data=text, ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        self.save()
+        self.assertEqual(self.cli("delivery", "42", h), "unsent")
+        self.cli("send", "42", h, data=text)
+        self.save(turn=1)
+        self.assertEqual(self.cli("delivery", "42", h), "turn-advanced")
+
+    def test_change_between_reservation_and_input_stops_the_send(self):
+        h = self.open()
+        (self.root / "next-terminal").write_text(json.dumps({
+            **self.live, "status": dict(app="claude-code", state="idle")}))
+        self.cli("send", "42", h, data="/plan $cenci:refine 42", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        self.save()
+        self.assertEqual(self.cli("delivery", "42", h), "unconfirmed")
 
     def test_reject_unsafe_input_or_changed_identity(self):
         h = self.open()
@@ -567,6 +728,7 @@ cat issue""")
     def test_no_input_before_audited_registration(self):
         (self.root / "skip-audit").touch()
         h = self.open()
+        self.assertEqual(self.cli("delivery", "42", h), "waiting")
         self.cli("send", "42", h, data="no", ok=False)
         self.assertFalse((self.root / "sent").exists())
 
@@ -586,7 +748,8 @@ cat issue""")
 
     def test_review_and_ci_repair_use_bound_herdr_client_and_keep_stage(self):
         run = json.loads(self.cli("bind", "44", "address-review", "claude", "codex"))["run"]
-        self.env.update(NAME="cenci-" + run[:20])
+        self.env.update(NAME="cenci-" + run[:20], HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET="/tmp/fake")
+        (self.root / "caller").write_text(json.dumps(dict(address="t9", state="live", labels={"herdr.space": "s1"})))
         for generation, stage in enumerate(("review", "ci-repair", "address-review"), 1):
             self.save(name=self.env["NAME"], created_ms=1000 + generation)
             h = self.cli("open", "44", stage, "standard")
@@ -595,6 +758,8 @@ cat issue""")
             text = prefix + "$cenci:" + stage + " 44"
             self.cli("send", "44", h, data=text)
             self.assertEqual((self.root / "sent").read_text(), text)
+            self.cli("send", "44", h, data="Use the existing project gate.")
+            self.assertTrue((self.root / "sent").read_text().startswith('<hc from="t9">'))
         self.cli("open", "44", "merge-repair", "standard", ok=False)
         self.assertFalse((self.root / "forbidden").exists())
 

@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
 import { packRefinement, refinementBudget, resumeRefinement, saveRefinement } from './refinement.mjs';
-import { core, finished, inspect, loadTerminal, prStages, recover, registered, registerTerminal,
+import { channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
   saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
@@ -58,11 +58,9 @@ async function wait(ids, pending) {
   }
 }
 
-function worker(id, stage, client, required = true) {
+function checkStage(r, stage, client) {
   requireValid(['refine', 'implement', ...prStages].includes(stage) && agent(client));
   if (stage === 'merge-repair') requireValid(client === 'claude');
-  const r = assignment(main, id, kind(stage), required);
-  checkLaunch(main, r, stage, client);
   if (!r) return 'standalone';
   requireValid(client === workerAgent(r, stage));
   if (stage === 'refine') requireValid(r.first !== 'implement');
@@ -70,11 +68,25 @@ function worker(id, stage, client, required = true) {
   return r;
 }
 
+// The coordinator checks eligibility before a worker even exists. Only the
+// worker can establish its sandbox identity with checkLaunch.
+function coordinatorAssignment(id, stage, client) {
+  requireValid(!process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID);
+  const r = assignment(main, id, kind(stage));
+  return checkStage(r, stage, client ?? workerAgent(r, stage));
+}
+
+function worker(id, stage, client, required = true) {
+  const r = assignment(main, id, kind(stage), required);
+  checkLaunch(main, r, stage, client);
+  return checkStage(r, stage, client);
+}
+
 function open(id, stage, access) {
-  requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
+  requireValid(process.cwd() === main);
   requireValid(['standard', 'openai', 'azure', 'both'].includes(access));
-  const client = workerAgent(assignment(main, id, kind(stage)), stage);
-  const r = worker(id, stage, client);
+  const r = coordinatorAssignment(id, stage);
+  const client = workerAgent(r, stage);
   // One live terminal per assignment. A lost response must be reconciled
   // by name, never retried with a fresh name.
   const name = terminalName(r);
@@ -146,19 +158,19 @@ function cli([op, ...args]) {
     }
     case 'save-refine': {
       requireValid(args.length === 2 || args.length === 3);
-      requireValid(!process.env.CENCI_SANDBOX && !process.env.CENCI_LAUNCH_ID && process.cwd() === main);
-      const r = assignment(main, a);
-      requireValid(r.first !== 'implement');
+      requireValid(process.cwd() === main);
+      const r = coordinatorAssignment(a, 'refine');
       const verifyWorker = () => {
-        registered(main, r, 'refine', r.refiner, b);
-        const address = terminal(a, b);
+        const live = channel(main, r, 'refine', r.refiner, b);
+        requireValid(live?.status?.app && ['idle', 'working'].includes(live.status.state));
         requireValid(JSON.stringify(assignment(main, a)) === JSON.stringify(r));
         requireValid(savedRefinement(r) === 'missing');
-        return address;
+        return live;
       };
-      const address = verifyWorker();
-      const screen = c === undefined ? undefined : core('read', address, '--lines', '2000');
-      return saveRefinement(main, r, verifyWorker, screen, c);
+      const first = verifyWorker();
+      const screen = c === undefined ? undefined : core('read', first.address, '--lines', '2000');
+      const recheck = () => requireValid(verifyWorker().ready.fingerprint === first.ready.fingerprint);
+      return saveRefinement(main, r, recheck, screen, c);
     }
     case 'bind':
       requireValid(args.length === 2 || args.length === 4);
@@ -179,18 +191,18 @@ function cli([op, ...args]) {
       return wait(args, op === 'wait' ? 'wait' : 'await-human-apply');
     case 'refined': {
       count(1);
-      const r = worker(a, 'refine', 'claude');
-      requireValid(!process.env.CENCI_SANDBOX);
+      const r = coordinatorAssignment(a, 'refine', 'claude');
       createRecord(path.join(plans(main), '.refined-' + r.run), { run: r.run });
       return poll(a);
     }
-    case 'worker':
+    case 'worker': {
       count(3);
       return worker(a, b, c, false);
+    }
     case 'register': {
       requireValid(args.length === 3 || (args.length === 4 && d === 'herdr'));
-      requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
-      const r = worker(a, b, c);
+      requireValid(process.cwd() === main);
+      const r = coordinatorAssignment(a, b, c);
       const launch = nonce();
       createRecord(path.join(plans(main), '.worker-' + fingerprint(launch)), { stage: b, run: r.run, id: a, agent: c });
       if (d === 'herdr') registerTerminal(main, r, b, fingerprint(launch));
@@ -207,12 +219,14 @@ function cli([op, ...args]) {
       requireValid(!process.env.CENCI_SANDBOX);
       return recover(main, assignment(main, a, kind(b)), b);
     case 'finished':
+    case 'delivery':
     case 'exit':
     case 'send': {
       count(2);
       const { stage } = loadTerminal(main, a, b);
       const r = assignment(main, a, kind(stage));
       if (op === 'finished') return finished(main, r, b);
+      if (op === 'delivery') return delivery(main, r, stage, workerAgent(r, stage), b);
       return send(main, r, stage, workerAgent(r, stage), b, op === 'exit');
     }
     case 'read': {
