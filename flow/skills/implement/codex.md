@@ -795,10 +795,13 @@ being watched. `pending` (the supervisor had not confirmed within the CLI's boun
 `unknown` (no usable receipt) and `refused` (the arm was rejected, or the supervisor died
 before it confirmed) never fail the run — the open PR is the real deliverable — but never
 report the PR as being watched either: report "PR open, not being watched," the `outcome`, the CLI's
-`reason` verbatim (never re-derived or re-worded), the follow-up check
-`cenci babysit status <pr>`, and, when that does not show a live `confirmed` supervision, the
-host arm command `cenci babysit <pr> --agent codex`, run from a host tmux pane. Output that
-does not decode as one object with a known `outcome` (an older `cenci` that rejects `--json`,
+`reason` verbatim (never re-derived or re-worded) and the follow-up checks
+`cenci babysit status <pr>` and the `babysit recovery:` line of `cenci status` on the host. For a JSON `outcome`
+of `pending` or `unknown`, follow daemon recovery with no manual arm; it applies only when an eligible
+supervision record exists. For `refused`, output that could not be classified or an unverified PR, give
+the host arm command `cenci babysit <pr> --agent codex`, run from a host tmux pane, only when both
+checks show no live or recovering supervision, and never for a supervisor stopped on purpose. Output
+that does not decode as one object with a known `outcome` (an older `cenci` that rejects `--json`,
 a missing binary, auth or network trouble) is classified `unknown` and reported the same
 not-watched way, without failing the run; its reason is the exit code and first stderr
 line. The not-watched report is session output only: no PR or issue comment is posted for any

@@ -98,10 +98,15 @@ supervisor already watches the PR. `pending` (the arm was recorded, but the supe
 not confirmed within the bounded wait), `unknown` (no usable receipt, for example the host
 daemon did not respond before the deadline) and `refused` (the request was rejected, or the
 supervisor died before it confirmed — the `reason` is relayed verbatim, never re-derived or
-re-worded) mean the PR is not being watched, and the CLI exits 1. After `pending`, check
-`cenci babysit status <pr>` for a live `confirmed` supervision; after `unknown` or `refused`,
-or when that status shows none, arm from a host tmux pane:
-`cenci babysit <pr> --agent <agent>`.
+re-worded) mean the PR is not being watched, and the CLI exits 1. After `pending` or `unknown`,
+follow daemon recovery with no manual arm: check `cenci babysit status <pr>` and the
+`babysit recovery:` line of `cenci status` on the host. Recovery applies only when an eligible
+supervision record exists. After `refused`, output that could not be classified or an unverified PR, check both first and,
+only when they show no live or recovering supervision, arm from a host tmux pane
+(`cenci babysit <pr> --agent <agent>`). Never re-arm a supervisor stopped on purpose.
+A supervisor lost to a crash, restart or reboot is restarted by the host daemon's recovery scan when an
+eligible supervision record exists in the standard state directory, which is the only directory it scans,
+so a custom `--state-dir` supervisor is re-armed by hand.
 
 `cenci babysit stop <pr>` is forwarded the same way from inside a sandbox and reports one of three outcomes: **stopped**
 (`Stopped babysitting PR #<pr> on the host.`, exit 0), **not stopped** (`not stopped: <reason>`,

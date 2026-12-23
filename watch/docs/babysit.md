@@ -63,8 +63,12 @@ windows or retained dead panes permit another attempt even at the same SHA.
 Unreadable, empty, truncated or malformed pane inventories fail visibly without
 authorizing a duplicate worker. If the recorded session no longer exists, `list-panes`
 fails and every tick that needs liveness fails with `workflow launch failed` and
-launches nothing; re-arm the supervisor from a host tmux pane so it records the live
-session. Failed launches leave the marker and attempt count
+launches nothing. The daemon's recovery scan (Supervision recovery below) restarts a
+supervisor lost to a crash, restart or reboot into the live recorded or enrolled session,
+only when an eligible supervision record exists in the standard state directory: a refused,
+budget-exhausted or policy-held record is not restarted, and a custom `--state-dir`
+supervisor is re-armed by hand. It never restarts a live one whose session is gone: that one holds `launch target missing`
+with its reset command (Launch target below). Failed launches leave the marker and attempt count
 unchanged so the next tick retries. A manually started live repair also suppresses
 an initial duplicate and retains the conflict episode across unknown mergeability.
 
@@ -1334,6 +1338,15 @@ Anything else is classified as before, and a host arm, whose parent is a shell, 
 **Attempt budget and backoff.** A PR gets 3 launches, persisted in `supervision-recovery/<sha256(repo)[:6]>-<pr>.json` beside `supervision/` (the count and the next-retry time, the #1848 store). A launch records its attempt after a successful claim and before the start, and sets the next-retry time to now plus 60 seconds doubled once per attempt already spent (60s, 120s, 240s). A scan before that time starts nothing and makes no `gh` call: it repeats the last entry, or reports `pending` `recovery retry scheduled` when it has none (a restarted daemon keeps the persisted time). Any outcome after the PR read that starts nothing (`GitHub unavailable`, a refused admission, a state file or launch-target reason, an unresolvable cenci binary, exhausted), a start that spawned no child (its attempt is given back) and an unknown liveness, spends no attempt; it delays the next retry in memory by `min(60s << step, defaultMaxInterval)`, where the step is the persisted attempts plus the consecutive such outcomes of that PR (up to the 60-minute ceiling), so a stuck PR costs a bounded number of `gh` calls. A failure that spawns no child (#1934: an unresolvable binary, a refused state file read inside the start, a stale lock that cannot be cleared) is never exhausted, because it spends no attempt: it stays `pending` `supervisor start failed` and retries at that backed-off pace until the cause is fixed or the PR merges or closes (the in-memory step restarts at 60 seconds after a daemon restart). The cause is on the host log only (on macOS, when the launchd agent started the daemon, `~/Library/Logs/cenci-watch.log`; the directory must exist), so check it when the entry repeats. An exhausted PR still stops once it merges. The count returns to 0 only through `settle`, which the scan calls only once `now` is past the persisted next-retry time by the healthy window (`recoveryHealthyWindow`, 30 minutes: far past the longest retry delay of 4 minutes and the 60 second scan cadence, well under the 2 hours after which a supervisor is plainly healthy): a supervisor that confirms and dies within that window, including one that survives two minutes, keeps spending attempts and ends `blocked` `recovery attempts exhausted (3/3)`, while one that stays confirmed past it starts fresh. The count never settles for an owner reported `supervisor liveness unverified`, which also leaves the in-memory delay untouched.
 
 **What the scan writes (P43).** Its own writes are the generation-checked record transitions (a claim, the stop of a merged or closed PR) and the attempt store; it never deletes a supervision record, a state file or a lock, and its blocked, skipped, stopped, merged and closed paths delete nothing. Only #1848's start path clears a stale lock, and only one whose pid is provably gone (`clearStaleLock`); the record, the state file and the `supervision/` and `supervision-recovery/` store locks remain after a start. An unreadable file is never rewritten.
+
+**Measured cost of one scan (#1851).** One PR, from `watch/babysit_recovery_test.go` (only host effects replaced; counts asserted exactly, time only bounded at 20s). "Owner checks" are the state reads: one per record or attempt file read, two per state file read. The confirmation wait's own polling is excluded.
+
+| Scenario (test, `TestBabysitRecoveryE2E_` prefix) | Time to recover | Owner checks (state files / records) | Process probes | Launches | `gh` calls |
+|---|---|---|---|---|---|
+| Steady state, live owner (`RestartInAFreshProcess`, `RepeatedScansAfterConfirmationStartNothing`) | nothing to recover, under 1 ms | 2 (0 / 2) | 3 | 0 | 0 |
+| Outage, GitHub down (`AGitHubOutageSpendsNothingAndTheFirstEligibleRetryRecovers`) | not recovered | 1 (0 / 1) | 2 | 0 | 1 |
+| Outage, first eligible retry (same test) | about 45 ms after the 60s delay | 10 (2 / 6) | 9 | 1 | 2 |
+| Reboot, stale record (`RestartInAFreshProcess`) | about 45-100 ms | 10 (2 / 6) | 9 | 1 | 2 |
 
 ## Rules
 

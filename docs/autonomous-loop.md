@@ -29,7 +29,7 @@ An active mode starts the repo's session on the dedicated cenci tmux server, whi
 
 Setup records `dispatch.repos[].mode`, `agent` and `concurrencyCap` in the host config. An enrollment with no mode keeps its legacy behavior. An invalid mode blocks automatic work until corrected. An unreadable or unparseable host config blocks it too, with the reason `local mode config unreadable: <cause>`, and lifts on the next tick once the config reads again; a blank or null entry, or an entry for another repo, does not hold a repo that has no valid entry of its own. Lowering the cap lets current workers finish and holds new admissions. Setup lists other enrollments that could gain planning, merging or dispatch from a fleet switch and leaves that switch for an explicit fleet-wide decision. This includes the dispatch loop: when the loop is off (for example after `cenci dispatch loop off`) and turning it on would resume pickup for another enrolled repo, setup, with or without `--yes`, leaves `dispatch.loopEnabled` off, names those repos and prints `cenci dispatch loop on` to run deliberately. When the loop is already on, or no other repo would resume, setup turns it on as before.
 
-After upgrading an existing runner, check its daemon and already-armed PR supervisors before relying on a new local mode. If status reports an older daemon, run `cenci daemon restart`. Stop and re-arm any named older PR supervisor with the updated binary, then rerun status. Setup inspects the standard machine babysit state directory. A supervisor state whose recorded PID now belongs to a different process (left behind by a reboot) is not an active supervisor; a PID whose owner cannot be determined is still treated as one, without verified support. If you have started a supervisor with a custom `--state-dir`, check and re-arm that supervisor separately.
+After upgrading an existing runner, check its daemon and already-armed PR supervisors before relying on a new local mode. If status reports an older daemon, run `cenci daemon restart`. Stop and re-arm any named older PR supervisor with the updated binary, then rerun status. Setup inspects the standard machine babysit state directory. A supervisor state whose recorded PID now belongs to a different process (left behind by a reboot) is not an active supervisor; a PID whose owner cannot be determined is still treated as one, without verified support. A supervisor left behind by a reboot in that standard state directory is restarted by the host daemon's recovery scan when an eligible supervision record exists, with no manual re-arm. The daemon scans no other directory: if you have started a supervisor with a custom `--state-dir`, check and re-arm that supervisor by hand.
 
 A `Working` ticket assigned to the caller without a local pipeline claim appears as `another runner appears active`. Check the other runner before enabling this one. This check is a diagnostic heuristic.
 
@@ -1041,8 +1041,12 @@ honestly on that PR — an unarmed PR never reaches an automerge tick — rather
 pretending it is supervised. Two more results claim nothing either: `pending` (the supervisor
 had not confirmed in time, or an older daemon acknowledged without saying so) and `unknown` (no
 usable reply before the deadline). Both print `arm status unknown` and the same not-watched
-report, so the PR is not called watched on either. The wire contract and the timing
-are in [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
+report, so the PR is not called watched on either. For `pending` or `unknown`, follow daemon
+recovery with no manual arm: check `cenci babysit status <pr>` and the `babysit recovery:` line of
+`cenci status` on the host. It applies only when an eligible supervision record exists. A `refused` arm, output
+that could not be classified and an unverified PR keep the host arm command, run from a host tmux pane
+only when both show no live or recovering supervision, and never for a supervisor stopped on purpose.
+The wire contract and the timing are in [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
 
 ## Reading a decision
 
@@ -1190,7 +1194,7 @@ stage>) | last tick | next check`, and a `needs-input` row adds `clear: <command
 | `running` | A live supervisor; the next check is its scheduled tick |
 | `retrying` | The last tick failed and the supervisor is backing off |
 | `needs-input` | It waits for a human; `clear:` names the command (`cenci babysit reset <pr>`, `cenci babysit resolve <pr> <key>`) or `merge by hand` |
-| `not running` | The recorded process is gone, not this PR's supervisor, or the PR was stopped; re-arm with `cenci babysit <pr> --agent <agent>` |
+| `not running` | The recorded process is gone, not this PR's supervisor, or the PR was stopped; the host daemon's recovery scan restarts a lost supervisor only when an eligible supervision record exists (read the `babysit recovery:` line of `cenci status` on the host), a stopped PR stays stopped, and a custom `--state-dir` supervisor is re-armed by hand |
 | `state unreadable` | The state file cannot be read; the other rows still print and the command exits 1 |
 
 A PR with merge conflicts and no running merge-repair shows exactly one of eight hold reasons, in the
