@@ -1195,6 +1195,7 @@ doctor_watch_registrations() {
 	claude)
 		label=Claude
 		base="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+		base="${base%/}"
 		dir=hooks
 		settings="$base/settings.json"
 		# A project installation can have a different scope and path. Only
@@ -1226,7 +1227,7 @@ doctor_watch_registrations() {
 	# settings, attributing an arbitrary notify.sh to Watch, or printing it.
 	user_state=none
 	if [ -e "$settings" ] || [ -L "$settings" ]; then
-		if [ -f "$settings" ] && [ ! -L "$settings" ]; then
+		if [ -f "$settings" ]; then
 			user_state="$(jq -ers --arg client "$client" --arg key "cenci-watch@$MARKETPLACE_NAME" '
 				select(length==1) | .[0] | select(type=="object") |
 				if $client=="claude" and (.enabledPlugins[$key]==false or .disableAllHooks==true) then "disabled"

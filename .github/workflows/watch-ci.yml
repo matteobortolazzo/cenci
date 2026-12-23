@@ -50,6 +50,13 @@ jobs:
               - '.github/workflows/watch-ci.yml'
               - 'watch/README.md' # Run TestIncidentDocs* (incident_docs_test.go), which reads the README's incident CLI reference.
               - 'sandbox/README.md' # Run TestIncidentDocsSeparateHostedIdentityFromTheLocalTutorial, which reads the Azure CLI section.
+              # TestSandboxMarketplaceSetup installs these real plugin manifests, guards and setup helpers.
+              - 'sandbox/lib/migrate-settings.sh'
+              - 'sandbox/lib/codex-config.sh'
+              - '.claude-plugin/marketplace.json'
+              - 'flow/hooks/hooks.json'
+              - 'flow/hooks/scripts/**'
+              - 'flow/codex/hooks.json'
       - name: Report paths-filter decision
         env:
           CODE_WATCH: ${{ steps.code.outputs.watch }}

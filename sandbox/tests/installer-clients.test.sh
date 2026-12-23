@@ -421,6 +421,13 @@ check_regs 'CODEX_FIXTURE_INVENTORY={"installed":[{"pluginId":"cenci-watch@cenci
 assert_contains "$DOCTOR_OUTPUT" 'Claude Watch plugin is disabled'
 assert_contains "$DOCTOR_OUTPUT" 'Codex Watch plugin is disabled'
 assert_not_contains "$DOCTOR_OUTPUT" 'match the hook publisher'
+# Dotfile managers link this file. A read-only check must follow the link.
+mv "$CASE_HOME/.claude/settings.json" "$WORK/linked-settings.json"
+ln -s "$WORK/linked-settings.json" "$CASE_HOME/.claude/settings.json"
+check_regs
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch plugin is disabled'
+assert_not_contains "$DOCTOR_OUTPUT" 'Claude user hook settings could not be verified'
+rm "$CASE_HOME/.claude/settings.json"
 printf '{}\n' > "$CASE_HOME/.claude/settings.json"
 mv "$CASE_HOME/.claude/plugins/cache/cenci/cenci-watch/1.0.0/hooks/hooks.json" "$WORK/held-manifest"
 check_regs
