@@ -583,6 +583,122 @@ rm -f "${IN_SCOPE_PARENT_META}"
 rm -rf "${ROOT}"
 
 # =====================================================================
+# #2033: a split child inherits the parent's UI classification labels only
+# when its manifest entry says "isFrontend": true. Every other parent label
+# and the milestone are inherited either way.
+# =====================================================================
+UI_META="${IN_SCOPE_TMP_ROOT}/ensure-issue-test-ui-meta-$$.json"
+
+# ui_env <parent-label-names-json> -- fresh env plus an in-scope --parent-meta
+# file carrying those labels and milestone 5.
+ui_env() {
+  make_env
+  write_text "${ROOT}/inputs/title.txt" "Add API validation"
+  write_text "${ROOT}/inputs/body.md" "Related to #100"
+  jq -nc --argjson names "$1" '{labels: [$names[] | {name: .}], milestone: {number: 5}}' > "${UI_META}" \
+    || fail "ui_env: could not write the parent-meta file"
+}
+
+# ui_entry <slot> [<isFrontend-json>] -- one manifest entry; the field is left
+# out entirely when the second argument is not given.
+ui_entry() {
+  local slot="$1" flag="${2:-}"
+  printf '{"slot":"%s","titleFile":"%s/inputs/title.txt","bodyFile":"%s/inputs/body.md","labels":["Refined"],"milestone":null%s}' \
+    "${slot}" "${ROOT}" "${ROOT}" "${flag:+,\"isFrontend\":${flag}}"
+}
+
+# run_ui_init <comma-separated-entries>
+run_ui_init() {
+  write_manifest "${ROOT}/manifest.json" "[$1]"
+  run_ensure_issue init --repo acme/widgets --parent 100 --checkpoint "${CHECKPOINT}" --manifest "${ROOT}/manifest.json" --parent-meta "${UI_META}"
+}
+
+ui_cleanup() {
+  rm -f -- "${UI_META}"
+  rm -rf "${ROOT}"
+}
+
+# assert_ui_rejected <label> <slot> -- exit 2 from the isFrontend check, with
+# no checkpoint written and the parent-meta file left for a retry.
+assert_ui_rejected() {
+  assert_eq "${CODE}" "2" "$1: init exits 2 (output: ${OUT})"
+  [[ "${OUT}" == *"$2"* ]] || fail "$1: the error must name slot $2 (got: ${OUT})"
+  [[ "${OUT}" == *"isFrontend"* ]] || fail "$1: the error must name the isFrontend field (got: ${OUT})"
+  [[ ! -f "${CHECKPOINT}" ]] || fail "$1: no checkpoint may be written"
+  [[ -f "${UI_META}" ]] || fail "$1: the --parent-meta file must be kept"
+}
+
+# --- one init, a non-frontend and a frontend sibling ---
+ui_env '["ui","priority:high","team:core"]'
+run_ui_init "$(ui_entry child-1-of-2 false),$(ui_entry child-2-of-2 true)"
+assert_eq "${CODE}" "0" "ui-inherit: init exits 0 (got: ${OUT})"
+assert_eq "$(checkpoint_field '.entries[0].labels')" '["Refined","priority:high","team:core"]' "ui-inherit: a non-frontend child does not inherit the parent's ui label"
+assert_eq "$(checkpoint_field '.entries[0].milestone')" "5" "ui-inherit: a non-frontend child inherits the milestone"
+assert_eq "$(checkpoint_field '.entries[1].labels')" '["Refined","ui","priority:high","team:core"]' "ui-inherit: a frontend sibling inherits the ui label"
+assert_eq "$(checkpoint_field '.entries[1].milestone')" "5" "ui-inherit: a frontend sibling inherits the milestone"
+run_ensure_issue ensure --checkpoint "${CHECKPOINT}" --repo acme/widgets --slot child-1-of-2 --title "${ROOT}/inputs/title.txt" --body "${ROOT}/inputs/body.md"
+assert_eq "${CODE}" "0" "ui-inherit: ensure creates the non-frontend child (got: ${OUT})"
+assert_eq "$(store_issue_field 500 '.labels')" '["Refined","priority:high","team:core"]' "ui-inherit: the created non-frontend issue has no ui label"
+ui_cleanup
+
+# --- every spelling of a UI classification label is left out ---
+ui_env '["area:ui","Frontend","type/front-end","area: UX","priority:high"]'
+run_ui_init "$(ui_entry child-1-of-1 false)"
+assert_eq "${CODE}" "0" "ui-names-dropped: init exits 0 (got: ${OUT})"
+assert_eq "$(checkpoint_field '.entries[0].labels')" '["Refined","priority:high"]' "ui-names-dropped: prefix, case and space variants are left out"
+ui_cleanup
+
+# --- labels that only contain or resemble a UI name are kept ---
+ui_env '["build","guide","area:api"]'
+run_ui_init "$(ui_entry child-1-of-1 false)"
+assert_eq "${CODE}" "0" "ui-names-kept: init exits 0 (got: ${OUT})"
+assert_eq "$(checkpoint_field '.entries[0].labels')" '["Refined","build","guide","area:api"]' "ui-names-kept: look-alike labels are inherited"
+ui_cleanup
+
+# --- a present non-boolean isFrontend is always rejected ---
+for UI_BAD_FLAG in '"false"' 'null' '"raw-value-sentinel"'; do
+  for UI_PARENT_LABELS in '["ui"]' '["priority:high"]'; do
+    ui_env "${UI_PARENT_LABELS}"
+    run_ui_init "$(ui_entry child-1-of-1 "${UI_BAD_FLAG}")"
+    assert_ui_rejected "ui-bad-flag ${UI_BAD_FLAG} with parent ${UI_PARENT_LABELS}" child-1-of-1
+    [[ "${OUT}" != *"raw-value-sentinel"* ]] || fail "ui-bad-flag: the error must not echo the raw value (got: ${OUT})"
+    ui_cleanup
+  done
+done
+
+# --- also without --parent-meta ---
+ui_env '[]'
+write_manifest "${ROOT}/manifest.json" "[$(ui_entry child-1-of-1 '"false"')]"
+run_ensure_issue init --repo acme/widgets --parent 100 --checkpoint "${CHECKPOINT}" --manifest "${ROOT}/manifest.json"
+assert_eq "${CODE}" "2" "ui-bad-flag-no-meta: init exits 2 (output: ${OUT})"
+[[ "${OUT}" == *"child-1-of-1"* ]] || fail "ui-bad-flag-no-meta: the error must name slot child-1-of-1 (got: ${OUT})"
+[[ "${OUT}" == *"isFrontend"* ]] || fail "ui-bad-flag-no-meta: the error must name the isFrontend field (got: ${OUT})"
+[[ ! -f "${CHECKPOINT}" ]] || fail "ui-bad-flag-no-meta: no checkpoint may be written"
+ui_cleanup
+
+# --- field missing while the parent has a UI label; the valid first entry
+# must not leave a partial checkpoint ---
+ui_env '["ui","priority:high"]'
+run_ui_init "$(ui_entry child-1-of-2 false),$(ui_entry child-2-of-2)"
+assert_ui_rejected "ui-missing-flag" child-2-of-2
+ui_cleanup
+
+# --- field missing and the parent has no UI label (ui:visual-check is not
+# one): init still works and inherits the other labels ---
+ui_env '["priority:high","ui:visual-check","area:api"]'
+run_ui_init "$(ui_entry child-1-of-1)"
+assert_eq "${CODE}" "0" "ui-missing-flag-no-ui-parent: init exits 0 (got: ${OUT})"
+assert_eq "$(checkpoint_field '.entries[0].labels')" '["Refined","priority:high","area:api"]' "ui-missing-flag-no-ui-parent: other labels are inherited"
+ui_cleanup
+
+# --- a frontend child gets no UI label the parent lacks ---
+ui_env '["priority:high"]'
+run_ui_init "$(ui_entry child-1-of-1 true)"
+assert_eq "${CODE}" "0" "ui-none-added: init exits 0 (got: ${OUT})"
+assert_eq "$(checkpoint_field '.entries[0].labels')" '["Refined","priority:high"]' "ui-none-added: only the seed and inherited labels are recorded"
+ui_cleanup
+
+# =====================================================================
 # Shared single-entry fixture for `ensure`/`link`/`clear` cases below.
 # =====================================================================
 setup_single_entry_env() {

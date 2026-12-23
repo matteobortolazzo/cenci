@@ -24,12 +24,23 @@
 #                           --slot <slot> --parent <n>
 #   ensure-issue.sh clear  --checkpoint <path>
 #
+# Manifest entry (read by `init`):
+#   { "slot": "<string>", "titleFile": "<path>", "bodyFile": "<path>",
+#     "labels": [<seed label names>], "milestone": <n|null>,
+#     "isFrontend": <true|false> }
+# `isFrontend` is optional only when the parent has no UI classification
+# label. When it is false, `init` does not inherit the parent's UI
+# classification labels (rule owned by the frontend-classification skill);
+# the entry's own seed `labels` are never filtered.
+#
 # Exit codes:
 #   0  success
 #   1  a create/POST attempt could not be verified this run (retry recovers
 #      it via marker scan on the next `ensure` call -- never a duplicate)
 #   2  usage / preflight failure (bad args, missing jq/openssl, unreadable
-#      or malformed manifest, invalid --checkpoint path shape, unknown slot)
+#      or malformed manifest, a non-boolean `isFrontend`, or a missing one
+#      when the parent has a UI classification label, invalid --checkpoint
+#      path shape, unknown slot)
 #   10 multiple marker matches for one nonce -- fail closed, no write, a
 #      partial-state report naming every candidate issue number
 #   11 checkpoint missing or corrupt (bad JSON / wrong schemaVersion), or a
@@ -103,6 +114,9 @@
 #   --parent-meta and this script notes that milestone/label inheritance
 #   was skipped rather than aborting -- a child created without the
 #   parent's milestone is still a correct, complete ticket.
+#
+# UI filter: on top of the form above, an entry with "isFrontend": false
+# also drops every inherited UI classification label.
 set -uo pipefail
 
 SELF="ensure-issue.sh"
@@ -154,6 +168,12 @@ MARKER_SUFFIX=" -->"
 # parent currently has is inherited EXCEPT these 10 lifecycle/transient and
 # per-ticket-grant markers, which are per-ticket state, never classification.
 LIFECYCLE_EXCLUSION_JSON='["Refined","Working","Planned","In Review","Implemented","Design","Designed","automerge:ok","Browser","ui:visual-check"]'
+
+# UI classification labels -- a child inherits one only when its manifest
+# entry is frontend. The rule is owned by
+# flow/skills/frontend-classification/SKILL.md; these names mirror it.
+UI_LABEL_NAMES_JSON='["ui","ux","frontend","front-end"]'
+UI_LABEL_JQ_DEF='def is_ui_label: type == "string" and ((sub("^.*[:/]"; "") | gsub("^\\s+|\\s+$"; "") | ascii_downcase) as $n | ($ui_names | index($n)) != null);'
 
 # --- path safety --------------------------------------------------------
 # lexical_collapse <path> -- collapses "." and ".." segments in an absolute
@@ -461,6 +481,15 @@ cmd_init() {
     log_err "init: parent-meta fetch was absent or invalid -- milestone/label inheritance was skipped for this init (graceful degrade, not a stop)"
   fi
 
+  local parent_has_ui="false"
+  if [[ "${have_meta}" -eq 1 ]]; then
+    parent_has_ui="$(jq --argjson ui_names "${UI_LABEL_NAMES_JSON}" --slurpfile meta "${parent_meta}" \
+      "${UI_LABEL_JQ_DEF}"' any($meta[0].labels[]?.name; is_ui_label)' <<<'null')" \
+      || die 2 "init: failed to check the parent's labels for a UI classification label"
+    [[ "${parent_has_ui}" == "true" || "${parent_has_ui}" == "false" ]] \
+      || die 2 "init: the parent UI classification label check did not return true or false"
+  fi
+
   local entries_ndjson
   entries_ndjson="$(mktemp)" || die 2 "init: failed to create a scratch entries file"
   trap 'rm -f -- "${entries_ndjson}"' RETURN
@@ -471,6 +500,7 @@ cmd_init() {
 
   local entry slot title_file body_file seed_labels_json milestone_json
   local nonce title_hash body_hash final_labels_json final_milestone_json
+  local is_frontend drop_ui
   while IFS= read -r entry; do
     [[ -n "${entry}" ]] || continue
     slot="$(jq -r '.slot' <<<"${entry}")"
@@ -479,6 +509,20 @@ cmd_init() {
     seed_labels_json="$(jq -c '.labels' <<<"${entry}")"
     milestone_json="$(jq -c '.milestone' <<<"${entry}")"
     [[ -n "${slot}" && "${slot}" != "null" ]] || die 2 "init: manifest entry missing slot"
+
+    # has() plus a type check, never `//`: a fallback would turn false into
+    # the default.
+    is_frontend="$(jq -r 'if has("isFrontend") | not then "absent" elif (.isFrontend | type) == "boolean" then (.isFrontend | tostring) else "invalid" end' <<<"${entry}")" \
+      || die 2 "init: manifest entry ${slot}: could not read isFrontend"
+    case "${is_frontend}" in
+      true | false) ;;
+      absent)
+        [[ "${parent_has_ui}" == "false" ]] \
+          || die 2 "init: manifest entry ${slot}: isFrontend is required (true or false) because the parent has a UI classification label"
+        ;;
+      *) die 2 "init: manifest entry ${slot}: isFrontend must be a JSON boolean" ;;
+    esac
+
     [[ -f "${title_file}" ]] || die 2 "init: manifest entry ${slot}: titleFile not readable: ${title_file}"
     [[ -f "${body_file}" ]] || die 2 "init: manifest entry ${slot}: bodyFile not readable: ${body_file}"
 
@@ -489,9 +533,12 @@ cmd_init() {
     body_hash="$(sha256_file "${body_file}")" || die 2 "init: failed to hash bodyFile for ${slot}"
 
     if [[ "${have_meta}" -eq 1 ]]; then
+      drop_ui=false
+      if [[ "${is_frontend}" == "false" ]]; then drop_ui=true; fi
       final_labels_json="$(jq -c --argjson seed "${seed_labels_json}" --argjson excl "${LIFECYCLE_EXCLUSION_JSON}" \
+        --argjson ui_names "${UI_LABEL_NAMES_JSON}" --argjson drop_ui "${drop_ui}" \
         --slurpfile meta "${parent_meta}" \
-        '$seed + [$meta[0].labels[]?.name | select(. as $n | ($excl | index($n)) | not) | select(. as $n | ($seed | index($n)) | not)]' \
+        "${UI_LABEL_JQ_DEF}"' $seed + [$meta[0].labels[]?.name | select(. as $n | ($excl | index($n)) | not) | select(. as $n | ($seed | index($n)) | not) | select(($drop_ui and is_ui_label) | not)]' \
         <<<'null')" || die 2 "init: failed to merge inherited labels for ${slot}"
       final_milestone_json="$(jq -c --argjson m "${milestone_json}" --slurpfile meta "${parent_meta}" \
         'if $m != null then $m elif ($meta[0].milestone.number // null) != null then $meta[0].milestone.number else null end' \

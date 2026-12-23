@@ -45,6 +45,8 @@ FLOW_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)" || { echo "refine-child-ticket-inheri
 REFINE_SKILL="${FLOW_DIR}/skills/refine/SKILL.md"
 REFINE_CODEX="${FLOW_DIR}/skills/refine/codex.md"
 REFINE_ENSURE_ISSUE_SCRIPT="${FLOW_DIR}/skills/refine/scripts/ensure-issue.sh"
+CLASSIFICATION_SKILL="${FLOW_DIR}/skills/frontend-classification/SKILL.md"
+FLOW_README="${FLOW_DIR}/README.md"
 failures=0
 
 fail() { echo "FAIL: $1" >&2; failures=$((failures+1)); }
@@ -138,6 +140,85 @@ assert_file_contains "${REFINE_CODEX}" "milestone" \
   "must name the milestone inheritance rule so the native Codex procedure matches"
 assert_file_contains "${REFINE_CODEX}" "--slurpfile" \
   "must name --slurpfile in its least-privilege command-surface inventory (now delegated to scripts/ensure-issue.sh, #876)"
+
+# =====================================================================
+# #2033: UI classification labels reach only frontend children. The name
+# rule lives in frontend-classification; ensure-issue.sh mirrors the names.
+# =====================================================================
+
+# line_containing / line_starting -- pure extractors (no fail() inside, since
+# they run in $(...)); print the first matching line, or nothing.
+line_containing() { awk -v p="$2" 'index($0, p) > 0 { print; exit }' "$1"; }
+line_starting() { awk -v p="$2" 'index($0, p) == 1 { print; exit }' "$1"; }
+
+# assert_line_contains <file> <line-prefix> <needle> <description>
+assert_line_contains() {
+  local line
+  [[ -n "$2" && -n "$3" ]] || { fail "$4: empty needle"; return; }
+  [[ -f "$1" ]] || { fail "$4: file not found: $1"; return; }
+  line="$(line_starting "$1" "$2")"
+  [[ -n "${line}" ]] || { fail "$(basename "$1") $4 (no line starting: $2)"; return; }
+  [[ "${line}" == *"$3"* ]] || fail "$(basename "$1") $4 (expected the line starting [$2] to contain: $3)"
+}
+
+assert_file_contains "${CLASSIFICATION_SKILL}" '## UI classification labels' \
+  "must add the UI classification label rule section"
+assert_file_contains "${CLASSIFICATION_SKILL}" 'after the last `:` or `/`' \
+  "must match on the part after the last : or /"
+assert_file_contains "${CLASSIFICATION_SKILL}" '`ui:visual-check` does not match' \
+  "must state that ui:visual-check is not a UI classification label"
+assert_file_contains "${CLASSIFICATION_SKILL}" 'recognises label names only and does not classify a ticket' \
+  "must state the rule does not change how a ticket is classified"
+
+# Name sync: the skill's rule line and the script's constant line must each
+# carry exactly these four names -- a missing or an extra name both fail.
+UI_EXPECTED_JSON='["front-end","frontend","ui","ux"]'
+UI_EXPECTED_LINES=$'front-end\nfrontend\nui\nux'
+UI_RULE_PHRASE='is a UI classification label when the result is exactly'
+
+# backticked_names <text> / sorted_json_array <json> -- pure extractors (no
+# fail() inside); non-zero exit when nothing can be extracted.
+backticked_names() { printf '%s\n' "$1" | grep -o '`[^`]*`' | tr -d '`' | LC_ALL=C sort; }
+sorted_json_array() { printf '%s\n' "$1" | jq -c 'sort'; }
+
+UI_RULE_LINE="$(line_containing "${CLASSIFICATION_SKILL}" "${UI_RULE_PHRASE}")"
+UI_CONSTANT_LINE="$(line_starting "${REFINE_ENSURE_ISSUE_SCRIPT}" 'UI_LABEL_NAMES_JSON=')"
+if [[ -z "${UI_RULE_LINE}" ]]; then
+  fail "frontend-classification/SKILL.md must state the UI classification label rule on one line"
+elif ! UI_RULE_NAMES="$(backticked_names "${UI_RULE_LINE#*"${UI_RULE_PHRASE}"}")"; then
+  fail "frontend-classification/SKILL.md's rule line: could not extract the names listed after 'exactly'"
+else
+  [[ "${UI_RULE_NAMES}" == "${UI_EXPECTED_LINES}" ]] \
+    || fail "frontend-classification/SKILL.md's rule line must name exactly ${UI_EXPECTED_JSON} (got: ${UI_RULE_NAMES//$'\n'/ })"
+fi
+UI_CONSTANT_JSON="${UI_CONSTANT_LINE#UI_LABEL_NAMES_JSON=\'}"
+UI_CONSTANT_JSON="${UI_CONSTANT_JSON%\'}"
+if [[ -z "${UI_CONSTANT_LINE}" ]]; then
+  fail "ensure-issue.sh must define UI_LABEL_NAMES_JSON on one line"
+elif ! UI_CONSTANT_NAMES="$(sorted_json_array "${UI_CONSTANT_JSON}")"; then
+  fail "ensure-issue.sh's UI_LABEL_NAMES_JSON must be a single-quoted JSON array"
+else
+  [[ "${UI_CONSTANT_NAMES}" == "${UI_EXPECTED_JSON}" ]] \
+    || fail "ensure-issue.sh's UI_LABEL_NAMES_JSON must be exactly ${UI_EXPECTED_JSON} (got: ${UI_CONSTANT_NAMES})"
+fi
+
+UI_REACH_MARKER='UI classification labels reach only frontend children'
+UI_ALWAYS_MARKER='priority, team and other labels and the milestone are always inherited'
+assert_line_contains "${REFINE_SKILL}" '   Every ticket this skill creates' "${UI_REACH_MARKER}" \
+  "parent-metadata intro must limit UI classification labels to frontend children"
+assert_line_contains "${REFINE_SKILL}" '   **What is inherited.**' "${UI_REACH_MARKER}" \
+  "What is inherited must limit UI classification labels to frontend children"
+assert_line_contains "${REFINE_SKILL}" '   **What is inherited.**' "${UI_ALWAYS_MARKER}" \
+  "What is inherited must state which labels are always inherited"
+assert_line_contains "${FLOW_README}" "When a ticket's scope exceeds L during" "${UI_REACH_MARKER}" \
+  "split paragraph must limit UI classification labels to frontend children"
+assert_line_contains "${FLOW_README}" "When a ticket's scope exceeds L during" "${UI_ALWAYS_MARKER}" \
+  "split paragraph must state which labels are always inherited"
+
+assert_line_contains "${REFINE_SKILL}" '- **Cosmetic drift**' 'UI classification label added to the parent between the gate and the write' \
+  "drift classification must name a late UI classification label as cosmetic drift"
+assert_line_contains "${REFINE_SKILL}" '- **Cosmetic drift**' '`init` still leaves it out for a child whose `isFrontend` is `false`' \
+  "drift classification must say init still leaves it out for a non-frontend child"
 
 echo "refine-child-ticket-inheritance.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]
