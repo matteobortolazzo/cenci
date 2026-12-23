@@ -91,9 +91,11 @@ Use `pr 73` to pick up a PR. For example, you can say
 - `$cenci:orchestrate pr 73 verify CI and answer review questions, stop before merge`
 - `/cenci:orchestrate issue 42 draft only, leave Azure verification for the host`
 
-The [coordinator](skills/orchestrate/SKILL.md) checks existing work, opens
-interactive workers through `cenci open` as needed and answers routine questions
-itself. It records the decision, answers the worker and continues. At a
+The [coordinator](skills/orchestrate/SKILL.md) checks existing work and starts
+each worker in an audited cenci sandbox. A blank tab is a startup step.
+The coordinator sends the authorized workflow and verifies pickup in that
+tab. It recovers interrupted starts without replaying an uncertain command.
+It answers routine questions itself, records the decision and continues. At a
 human-only gate it gives a recommendation and the exact action you must take.
 A plain issue, PR or milestone request goes through a reviewed PR under the existing
 automerge policy. For delivery, “act on my behalf” or “through merge” also

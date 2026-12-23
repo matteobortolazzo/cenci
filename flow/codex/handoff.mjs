@@ -77,9 +77,11 @@ export function bind(main, id, first, refiner, implementer) {
 
 export function checkLaunch(main, r, stage, client) {
   const launch = process.env.CENCI_LAUNCH_ID;
-  if (!launch && !process.env.CENCI_SANDBOX) return;
   const marker = launch && readRecord(path.join(plans(main), '.worker-' + fingerprint(launch)));
   if (marker || r) {
+    // A matching assignment on the host is not a worker launch. Standalone
+    // sessions (no binding and no registered launch) still work on either side.
+    requireValid(process.env.CENCI_SANDBOX === '1' && /^[a-f0-9]{32}$/.test(launch));
     requireValid(r && marker && marker.stage === stage && marker.agent === client
       && marker.id === r.id && marker.run === r.run);
   }
