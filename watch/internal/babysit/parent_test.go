@@ -25,9 +25,11 @@ type ghResp struct {
 // entry name exactly which `gh` invocation it answers. Every call, scripted
 // or not, is still appended to calls in call order (mirroring withCommands'
 // own "gh"-prefixed recorded-call shape), so ordering and call-count
-// assertions keep working unchanged. A call with no matching script entry
-// returns an error naming the unscripted call, which most tests below never
-// expect to see hit a real assertion.
+// assertions keep working unchanged. A comment post's body is free text, so
+// a call carrying `--body` may also be scripted by its args up to and
+// including that flag. A call with no matching script entry returns an error
+// naming the unscripted call, which most tests below never expect to see hit
+// a real assertion.
 func ghStub(t *testing.T, calls *[][]string, script map[string]ghResp) {
 	t.Helper()
 	original := execGh
@@ -35,6 +37,11 @@ func ghStub(t *testing.T, calls *[][]string, script map[string]ghResp) {
 		*calls = append(*calls, append([]string{"gh"}, args...))
 		key := strings.Join(args, " ")
 		resp, ok := script[key]
+		if !ok {
+			if prefix, _, hasBody := strings.Cut(key, " --body "); hasBody {
+				resp, ok = script[prefix+" --body"]
+			}
+		}
 		if !ok {
 			return "", "", fmt.Errorf("unscripted gh call: %s", key)
 		}
@@ -44,16 +51,17 @@ func ghStub(t *testing.T, calls *[][]string, script map[string]ghResp) {
 }
 
 // writeCalls filters calls down to every mutating `gh` invocation
-// reconcileParents can issue (label create, issue edit, issue close) --
-// every "zero writes" assertion below checks this list is empty, never a
-// bare len(calls) count, so an unrelated extra read never masquerades as a
-// write and vice versa.
+// reconcileParents can issue (label create, issue edit, issue close, issue
+// comment) -- every "zero writes" assertion below checks this list is empty,
+// never a bare len(calls) count, so an unrelated extra read never masquerades
+// as a write and vice versa.
 func writeCalls(calls [][]string) [][]string {
 	var out [][]string
 	for _, c := range calls {
 		joined := strings.Join(c, " ")
 		if strings.HasPrefix(joined, "gh issue edit ") ||
 			strings.HasPrefix(joined, "gh issue close ") ||
+			strings.HasPrefix(joined, "gh issue comment ") ||
 			strings.HasPrefix(joined, "gh label create ") {
 			out = append(out, c)
 		}
@@ -150,19 +158,48 @@ const (
 	editKey20   = "issue edit 20 --repo o/r --remove-label In Review --add-label Implemented"
 	closeKey20  = "issue close 20 --repo o/r --reason completed"
 	verifyKey20 = "issue view 20 --repo o/r --json state"
-	// graphKey20 is parent 20's `--json state,subIssues` read call key.
-	graphKey20 = "issue view 20 --repo o/r --json state,subIssues"
+	// graphKey20 is parent 20's `--json state,subIssues,id` read call key.
+	graphKey20 = "issue view 20 --repo o/r --json state,subIssues,id"
+	// commentKey20 scripts parent 20's comment post, whatever its body.
+	commentKey20 = "issue comment 20 --repo o/r --body"
 	// commentsPage1Key20 is parent 20's first (and, in every single-page
 	// test below, only) comments page.
 	commentsPage1Key20 = "api repos/o/r/issues/20/comments?per_page=100&page=1"
 
 	// allClosedGraph20 is parent 20's graph with two CLOSED sub-issues (5
 	// and 9), both coherent with a lookup originating from either child.
-	allClosedGraph20 = `{"state":"OPEN","subIssues":{"totalCount":2,"nodes":[{"number":5,"state":"CLOSED"},{"number":9,"state":"CLOSED"}]}}`
+	allClosedGraph20 = `{"id":"I_20","state":"OPEN","subIssues":{"totalCount":2,"nodes":[{"number":5,"state":"CLOSED"},{"number":9,"state":"CLOSED"}]}}`
 	// singleClosedGraph20 is parent 20's graph with exactly one CLOSED
 	// sub-issue (9) -- used by single-child scenarios.
-	singleClosedGraph20 = `{"state":"OPEN","subIssues":{"totalCount":1,"nodes":[{"number":9,"state":"CLOSED"}]}}`
+	singleClosedGraph20 = `{"id":"I_20","state":"OPEN","subIssues":{"totalCount":1,"nodes":[{"number":9,"state":"CLOSED"}]}}`
 )
+
+// closesParent20 is the merged PR's closing issues when they include parent
+// 20 itself, which is babysit's evidence that the Parent Close Gate passed.
+var closesParent20 = []closingIssue{{ID: "I_9", Number: 9}, {ID: "I_20", Number: 20}}
+
+// commentBodies returns the body of every comment posted on parent 20.
+func commentBodies(calls [][]string) []string {
+	var out []string
+	for _, c := range calls {
+		if len(c) == 8 && strings.Join(c[:7], " ") == "gh "+commentKey20 {
+			out = append(out, c[7])
+		}
+	}
+	return out
+}
+
+// stampedComment is one comment of a scripted parent thread.
+type stampedComment struct{ body, createdAt string }
+
+// commentThread builds a one-page `repos/.../comments` body.
+func commentThread(thread ...stampedComment) string {
+	items := make([]string, len(thread))
+	for i, c := range thread {
+		items[i] = discussionJSON(int64(i+1), "reviewer", c.body, c.createdAt, c.createdAt)
+	}
+	return jsonArray(items...)
+}
 
 // closeSequenceScript returns every scripted call reconcileParents needs to
 // close parent 20 for a single closing child (9), given comments as the
@@ -177,6 +214,7 @@ func closeSequenceScript(comments string) map[string]ghResp {
 		editKey20:                               {stdout: `{}`},
 		closeKey20:                              {stdout: `{}`},
 		verifyKey20:                             {stdout: `{"state":"CLOSED"}`},
+		commentKey20:                            {stdout: `{}`},
 	}
 }
 
@@ -252,7 +290,7 @@ func TestReconcileParentsGraphGateChain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var calls [][]string
 			ghStub(t, &calls, tc.script)
-			outcomes, err := reconcileParents(repo, []int{9})
+			outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 			if err == nil {
 				t.Fatalf("reconcileParents: err = nil, want an error containing %q", tc.wantErrSubstr)
 			}
@@ -277,7 +315,7 @@ func TestReconcileParentsGraphGateChain(t *testing.T) {
 func TestReconcileParentsGapReportHoldsWithZeroWrites(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, closeSequenceScript(commentsJSON("hello\n"+parentGapMarker+"\nmore")))
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: err = %v, want nil (a gap report is a hold, not an error)", err)
 	}
@@ -294,7 +332,7 @@ func TestReconcileParentsGapReportHoldsWithZeroWrites(t *testing.T) {
 func TestReconcileParentsNoMarkerClosesParent(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, closeSequenceScript(commentsJSON("just an ordinary comment")))
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: %v", err)
 	}
@@ -324,7 +362,7 @@ func TestReconcileParentsNoMarkerSelfHealsInReviewLabelBeforeEdit(t *testing.T) 
 	script := closeSequenceScript(commentsJSON("just an ordinary comment"))
 	script[inReviewSelfHealKey] = ghResp{err: errors.New("exit status 1: label already exists")}
 	ghStub(t, &calls, script)
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: err = %v, want nil: the In Review self-heal's own error must be ignored", err)
 	}
@@ -362,7 +400,7 @@ func TestReconcileParentsLabelEditFailureSkipsCloseAndIsNonTerminal(t *testing.T
 	script := closeSequenceScript(commentsJSON("just an ordinary comment"))
 	script[editKey20] = ghResp{err: errors.New("exit status 1: label edit failed")}
 	ghStub(t, &calls, script)
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err == nil {
 		t.Fatal("reconcileParents: err = nil, want a non-terminal error when the parent's label edit fails")
 	}
@@ -376,6 +414,7 @@ func TestReconcileParentsLabelEditFailureSkipsCloseAndIsNonTerminal(t *testing.T
 		reasonParentReadFailed, reasonParentGraphReadFailed, reasonParentGraphUnavailable,
 		reasonParentGraphEmpty, reasonParentGraphTruncated, reasonParentGraphMalformed,
 		reasonParentGraphIncoherent, reasonParentCommentsUnreadable, reasonParentCommentsTruncated,
+		reasonParentUnauditedCommentFailed,
 	} {
 		if strings.Contains(err.Error(), reason) {
 			t.Fatalf("reconcileParents err = %q, must not also read as the distinct reason %q", err.Error(), reason)
@@ -400,7 +439,7 @@ func TestReconcileParentsCommentsReadFailureIsDistinctError(t *testing.T) {
 		graphKey20:                              {stdout: singleClosedGraph20},
 		commentsPage1Key20:                      {err: errors.New("exit status 1: rate limited")},
 	})
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err == nil {
 		t.Fatal("reconcileParents: err = nil, want an error when the parent's comments read itself fails")
 	}
@@ -435,7 +474,7 @@ func TestReconcileParentsCommentsPaginationCapExhaustedIsDistinctTruncationError
 		script[key] = ghResp{stdout: fullCommentPage(page)}
 	}
 	ghStub(t, &calls, script)
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err == nil {
 		t.Fatal("reconcileParents: err = nil, want an error when the comments read hits the pagination cap without proving completeness")
 	}
@@ -462,7 +501,7 @@ func TestReconcileParentsCommentsPaginationCapExhaustedIsDistinctTruncationError
 func TestReconcileParentsBlockquotedMarkerDoesNotHold(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, closeSequenceScript(commentsJSON("> "+parentGapMarker+"\nsome unrelated reply text")))
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: %v", err)
 	}
@@ -482,7 +521,7 @@ func TestReconcileParentsBlockquotedMarkerDoesNotHold(t *testing.T) {
 func TestReconcileParentsBareMarkerHoldsDespiteUnrelatedBlockquotedProse(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, closeSequenceScript(commentsJSON("> some quoted prose about something else\n"+parentGapMarker+"\nmore text")))
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: err = %v, want nil (a hold is not an error)", err)
 	}
@@ -501,7 +540,7 @@ func TestReconcileParentsBareMarkerHoldsDespiteUnrelatedBlockquotedProse(t *test
 func TestReconcileParentsLeadingWhitespaceThenBlockquoteIsStrippedToo(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, closeSequenceScript(commentsJSON("   > "+parentGapMarker+"\nsome text")))
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: %v", err)
 	}
@@ -532,7 +571,7 @@ func TestReconcileParentsDedupesSharedParentAcrossTwoChildren(t *testing.T) {
 		closeKey20:                              {stdout: `{}`},
 		verifyKey20:                             {stdout: `{"state":"CLOSED"}`},
 	})
-	outcomes, err := reconcileParents(repo, []int{5, 9})
+	outcomes, err := reconcileParents(repo, []int{5, 9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: %v", err)
 	}
@@ -566,7 +605,8 @@ func TestReconcileParentsAlreadyClosedParentSkipsCommentsAndWrites(t *testing.T)
 		// already-closed.
 		graphKey20: {stdout: `{"state":"CLOSED","subIssues":null}`},
 	})
-	outcomes, err := reconcileParents(repo, []int{9})
+	// No evidence: an open parent would get the unaudited comment here.
+	outcomes, err := reconcileParents(repo, []int{9}, nil)
 	if err != nil {
 		t.Fatalf("reconcileParents: err = %v, want nil for an already-CLOSED parent", err)
 	}
@@ -589,9 +629,9 @@ func TestReconcileParentsOpenSiblingSkipsCommentsRead(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, map[string]ghResp{
 		"issue view 9 --repo o/r --json parent": {stdout: parentReadFor9},
-		graphKey20:                              {stdout: `{"state":"OPEN","subIssues":{"totalCount":2,"nodes":[{"number":5,"state":"OPEN"},{"number":9,"state":"CLOSED"}]}}`},
+		graphKey20:                              {stdout: `{"id":"I_20","state":"OPEN","subIssues":{"totalCount":2,"nodes":[{"number":5,"state":"OPEN"},{"number":9,"state":"CLOSED"}]}}`},
 	})
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, nil)
 	if err != nil {
 		t.Fatalf("reconcileParents: err = %v, want nil: an open sibling is a hold, not an error", err)
 	}
@@ -624,7 +664,7 @@ func TestReconcileParentsCloseFailureConfirmedByVerificationReadIsIdempotent(t *
 	script := closeSequenceScript(commentsJSON("no marker here"))
 	script[closeKey20] = ghResp{err: errors.New("exit status 1: transient network blip")}
 	ghStub(t, &calls, script)
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: err = %v, want nil: the post-close verification read reporting CLOSED must win over the close command's own failure", err)
 	}
@@ -642,7 +682,7 @@ func TestReconcileParentsNoParentStopsAfterLabelTransition(t *testing.T) {
 	ghStub(t, &calls, map[string]ghResp{
 		"issue view 9 --repo o/r --json parent": {stdout: `{"parent":null}`},
 	})
-	outcomes, err := reconcileParents(repo, []int{9})
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
 	if err != nil {
 		t.Fatalf("reconcileParents: %v", err)
 	}
@@ -663,7 +703,7 @@ func TestReconcileParentsNoParentStopsAfterLabelTransition(t *testing.T) {
 func TestReconcileParentsAcrossTwoTicksNeverReopensOrRemovesImplementedLabel(t *testing.T) {
 	var calls1 [][]string
 	ghStub(t, &calls1, closeSequenceScript(commentsJSON("no marker here")))
-	outcomes1, err1 := reconcileParents(repo, []int{9})
+	outcomes1, err1 := reconcileParents(repo, []int{9}, closesParent20)
 	if err1 != nil {
 		t.Fatalf("first tick reconcileParents: %v", err1)
 	}
@@ -676,7 +716,7 @@ func TestReconcileParentsAcrossTwoTicksNeverReopensOrRemovesImplementedLabel(t *
 		"issue view 5 --repo o/r --json parent": {stdout: `{"parent":{"number":20}}`},
 		graphKey20:                              {stdout: `{"state":"CLOSED"}`},
 	})
-	outcomes2, err2 := reconcileParents(repo, []int{5})
+	outcomes2, err2 := reconcileParents(repo, []int{5}, closesParent20)
 	if err2 != nil {
 		t.Fatalf("second tick reconcileParents: %v", err2)
 	}
@@ -712,11 +752,11 @@ func TestReconcileParentsAcrossTwoTicksNeverReopensOrRemovesImplementedLabel(t *
 func TestReconcileParentsJoinsIndependentChildAndParentFailures(t *testing.T) {
 	var calls [][]string
 	ghStub(t, &calls, map[string]ghResp{
-		"issue view 9 --repo o/r --json parent":           {err: errors.New("exit status 1: boom-9")},
-		"issue view 15 --repo o/r --json parent":          {stdout: `{"parent":{"number":30}}`},
-		"issue view 30 --repo o/r --json state,subIssues": {err: errors.New("exit status 1: boom-30")},
+		"issue view 9 --repo o/r --json parent":              {err: errors.New("exit status 1: boom-9")},
+		"issue view 15 --repo o/r --json parent":             {stdout: `{"parent":{"number":30}}`},
+		"issue view 30 --repo o/r --json state,subIssues,id": {err: errors.New("exit status 1: boom-30")},
 	})
-	outcomes, err := reconcileParents(repo, []int{9, 15})
+	outcomes, err := reconcileParents(repo, []int{9, 15}, closesParent20)
 	if err == nil {
 		t.Fatal("reconcileParents: err = nil, want a joined error naming both independent failures")
 	}
@@ -732,5 +772,186 @@ func TestReconcileParentsJoinsIndependentChildAndParentFailures(t *testing.T) {
 	}
 	if len(outcomes) != 0 {
 		t.Fatalf("outcomes = %#v, want none when both parents' resolution failed", outcomes)
+	}
+}
+
+// -- audit evidence: the merged PR closes the parent (#2029) ------------------
+
+// TestReconcileParentsClosingReferenceClosesDespiteEarlierUnauditedComment
+// pins that an earlier unaudited hold never blocks a later audited close.
+func TestReconcileParentsClosingReferenceClosesDespiteEarlierUnauditedComment(t *testing.T) {
+	var calls [][]string
+	ghStub(t, &calls, closeSequenceScript(commentsJSON("<!-- cenci-parent-unaudited -->")))
+	outcomes, err := reconcileParents(repo, []int{9}, closesParent20)
+	if err != nil {
+		t.Fatalf("reconcileParents: %v", err)
+	}
+	if len(outcomes) != 1 || outcomes[0].Parent != 20 || outcomes[0].Kind != parentOutcomeClosed {
+		t.Fatalf("outcomes = %#v, want exactly one closed(20) outcome", outcomes)
+	}
+	if got := commentBodies(calls); len(got) != 0 {
+		t.Fatalf("posted comments on an audited close: %q", got)
+	}
+}
+
+// TestReconcileParentsHoldsWithoutMatchingNodeID pins that only the parent's
+// own non-empty node ID among the closing issues counts as evidence.
+func TestReconcileParentsHoldsWithoutMatchingNodeID(t *testing.T) {
+	const noIDGraph20 = `{"state":"OPEN","subIssues":{"totalCount":1,"nodes":[{"number":9,"state":"CLOSED"}]}}`
+	for _, tc := range []struct {
+		name   string
+		graph  string
+		closed []closingIssue
+	}{
+		{name: "no closing issues", graph: singleClosedGraph20},
+		{name: "parent not among the closing issues", graph: singleClosedGraph20, closed: []closingIssue{{ID: "I_9", Number: 9}}},
+		{name: "same number, another node ID", graph: singleClosedGraph20, closed: []closingIssue{{ID: "I_other_repo_20", Number: 20}}},
+		{name: "empty parent ID", graph: noIDGraph20, closed: []closingIssue{{ID: "I_20", Number: 20}}},
+		{name: "empty closing ID", graph: singleClosedGraph20, closed: []closingIssue{{Number: 20}}},
+		{name: "both IDs empty", graph: noIDGraph20, closed: []closingIssue{{Number: 20}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			script := closeSequenceScript(commentsJSON("just an ordinary comment"))
+			script[graphKey20] = ghResp{stdout: tc.graph}
+			ghStub(t, &calls, script)
+			outcomes, err := reconcileParents(repo, []int{9}, tc.closed)
+			if err != nil {
+				t.Fatalf("reconcileParents: err = %v, want nil: an unaudited parent is a hold, not an error", err)
+			}
+			if len(outcomes) != 1 || outcomes[0].Parent != 20 || outcomes[0].Kind != parentOutcomeUnaudited {
+				t.Fatalf("outcomes = %#v, want exactly one unaudited(20) outcome", outcomes)
+			}
+			if got := writeCalls(calls); len(got) != 1 || len(commentBodies(calls)) != 1 {
+				t.Fatalf("writes = %#v, want only the one comment on parent 20", got)
+			}
+		})
+	}
+}
+
+// TestReconcileParentsUnauditedCommentContent pins the hold comment: the
+// blockquoted banner first, the reason, the command, and the marker on its
+// own unquoted line.
+func TestReconcileParentsUnauditedCommentContent(t *testing.T) {
+	var calls [][]string
+	ghStub(t, &calls, closeSequenceScript(commentsJSON("just an ordinary comment")))
+	if _, err := reconcileParents(repo, []int{9}, nil); err != nil {
+		t.Fatalf("reconcileParents: %v", err)
+	}
+	bodies := commentBodies(calls)
+	if len(bodies) != 1 {
+		t.Fatalf("comments posted = %q, want exactly one", bodies)
+	}
+	body := bodies[0]
+	if !isCommentBannerFirstLine(body) {
+		t.Errorf("body = %q, want the blockquoted cenci banner on its first line", body)
+	}
+	for _, want := range []string{"no coverage audit ran", "`/cenci:close 20`"} {
+		if !strings.Contains(stripBlockquoteLines(body), want) {
+			t.Errorf("body = %q, want it to contain %q outside a blockquote", body, want)
+		}
+	}
+	marked := 0
+	for _, line := range strings.Split(body, "\n") {
+		if line == "<!-- cenci-parent-unaudited -->" {
+			marked++
+		}
+	}
+	if marked != 1 {
+		t.Errorf("body = %q, want the unaudited marker on exactly one line of its own", body)
+	}
+}
+
+// TestReconcileParentsUnauditedCommentOncePerReviewRound pins when a held
+// parent gets another comment: once, and again only after a newer close
+// review. The parent is held in every case.
+func TestReconcileParentsUnauditedCommentOncePerReviewRound(t *testing.T) {
+	const (
+		unaudited = "<!-- cenci-parent-unaudited -->"
+		review    = "<!-- cenci-parent-close-review -->"
+		early     = "2026-01-01T00:00:00Z"
+		middle    = "2026-01-02T00:00:00Z"
+		late      = "2026-01-03T00:00:00Z"
+	)
+	for _, tc := range []struct {
+		name   string
+		thread []stampedComment
+		posts  int
+	}{
+		{name: "no comments", posts: 1},
+		{name: "review only", thread: []stampedComment{{review, early}}, posts: 1},
+		{name: "already reported", thread: []stampedComment{{unaudited, early}}, posts: 0},
+		{name: "already reported, unreadable time and no review", thread: []stampedComment{{unaudited, ""}}, posts: 0},
+		{name: "review newer than the report", thread: []stampedComment{{unaudited, early}, {review, middle}}, posts: 1},
+		{name: "review older than the report", thread: []stampedComment{{review, early}, {unaudited, middle}}, posts: 0},
+		{name: "review at the same time as the report", thread: []stampedComment{{unaudited, early}, {review, early}}, posts: 0},
+		{name: "report newer than the review", thread: []stampedComment{{unaudited, early}, {review, middle}, {unaudited, late}}, posts: 0},
+		{name: "newest times decide, not thread order", thread: []stampedComment{{unaudited, late}, {review, middle}, {unaudited, early}}, posts: 0},
+		{name: "newest of two reviews decides", thread: []stampedComment{{review, early}, {unaudited, middle}, {review, late}}, posts: 1},
+		{name: "unreadable report time", thread: []stampedComment{{unaudited, "not a time"}, {review, early}}, posts: 1},
+		{name: "unreadable review time", thread: []stampedComment{{unaudited, late}, {review, ""}}, posts: 1},
+		{name: "quoted report marker does not count", thread: []stampedComment{{"> " + unaudited + "\nreply", early}}, posts: 1},
+		{name: "quoted review marker starts no round", thread: []stampedComment{{unaudited, early}, {"  > " + review + "\nreply", late}}, posts: 0},
+		{name: "review mentioning the report marker inline is no report", thread: []stampedComment{{"The `" + unaudited + "` comment is stale.\n" + review, early}}, posts: 1},
+		{name: "inline mention of the review marker starts no round", thread: []stampedComment{{unaudited, early}, {"Run close, which posts `" + review + "`.", late}}, posts: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			ghStub(t, &calls, closeSequenceScript(commentThread(tc.thread...)))
+			outcomes, err := reconcileParents(repo, []int{9}, nil)
+			if err != nil {
+				t.Fatalf("reconcileParents: %v", err)
+			}
+			if len(outcomes) != 1 || outcomes[0].Parent != 20 || outcomes[0].Kind != parentOutcomeUnaudited {
+				t.Fatalf("outcomes = %#v, want exactly one unaudited(20) outcome", outcomes)
+			}
+			if got := commentBodies(calls); len(got) != tc.posts {
+				t.Fatalf("comments posted = %q, want %d", got, tc.posts)
+			}
+			if got := writeCalls(calls); len(got) != tc.posts {
+				t.Fatalf("writes = %#v, want nothing beyond the comment", got)
+			}
+		})
+	}
+}
+
+// TestReconcileParentsGapReportWithoutClosingReferencePostsNothing pins the
+// gate order: a gap report is reported as such, with no unaudited comment.
+func TestReconcileParentsGapReportWithoutClosingReferencePostsNothing(t *testing.T) {
+	var calls [][]string
+	ghStub(t, &calls, closeSequenceScript(commentsJSON(parentGapMarker)))
+	outcomes, err := reconcileParents(repo, []int{9}, nil)
+	if err != nil {
+		t.Fatalf("reconcileParents: %v", err)
+	}
+	if len(outcomes) != 1 || outcomes[0].Kind != parentOutcomeHeld {
+		t.Fatalf("outcomes = %#v, want a held(20) outcome", outcomes)
+	}
+	if got := writeCalls(calls); len(got) != 0 {
+		t.Fatalf("reconcileParents issued writes despite a live gap-report marker: %#v", got)
+	}
+}
+
+// TestReconcileParentsUnauditedCommentFailureIsRetryableError pins that a
+// failed comment post is its own non-terminal error and closes nothing.
+func TestReconcileParentsUnauditedCommentFailureIsRetryableError(t *testing.T) {
+	var calls [][]string
+	script := closeSequenceScript(commentsJSON("just an ordinary comment"))
+	script[commentKey20] = ghResp{err: errors.New("exit status 1: rate limited")}
+	ghStub(t, &calls, script)
+	outcomes, err := reconcileParents(repo, []int{9}, nil)
+	if err == nil {
+		t.Fatal("reconcileParents: err = nil, want an error when the comment post fails")
+	}
+	for _, want := range []string{"parent #20", reasonParentUnauditedCommentFailed} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("reconcileParents err = %q, want it to contain %q", err.Error(), want)
+		}
+	}
+	if len(outcomes) != 0 {
+		t.Fatalf("outcomes = %#v, want none when the comment post fails", outcomes)
+	}
+	if got := writeCalls(calls); len(got) != 1 || len(commentBodies(calls)) != 1 {
+		t.Fatalf("writes = %#v, want only the failed comment post", got)
 	}
 }

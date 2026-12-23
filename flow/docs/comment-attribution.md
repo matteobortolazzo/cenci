@@ -81,7 +81,7 @@ produced a given comment. flow's thirteen kinds:
 | `oversize-child` | `skills/implement/phases/phase-1-plan.md` — the Split Gate's split-child Stop branch and its lean-ticket-mode escalation branch (two call sites) | `<!-- cenci-oversize-child -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |
 | `decision` | `skills/implement/phases/phase-1-plan.md` — `## Decision Comment` and its three call sites (Lean Approval Path step 4, `## Persist the Plan`'s Mark-Planned prose, `## Resume From Draft` step 7) | `<!-- cenci-decision -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |
 | `pane-answer` | `skills/implement/phases/phase-1-plan.md` — `## Pane Stop Question`'s audit comment, posted once per round after a dispatched lean session collected the answer to its stop question in the pane (`dispatch.repos[].stopQuestions: "pane"`) and passed the read-only re-verification, plus its not-applied variant for a sizing answer that cannot be applied (two call sites: step 8 and step 6) | `<!-- cenci-pane-answer -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) — so the audit comment is never read as the human's reply; human triage of the ticket |
-| `parent-close-review` | `skills/close/scripts/close-parent.sh` (invoked by `skills/close/SKILL.md` step 5 and `skills/close/codex.md`) — the split-parent coverage review posted on the parent before it is closed or gains gap children | `<!-- cenci-parent-close-review -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the parent |
+| `parent-close-review` | `skills/close/scripts/close-parent.sh` (invoked by `skills/close/SKILL.md` step 5 and `skills/close/codex.md`) — the split-parent coverage review posted on the parent before it is closed or gains gap children | `<!-- cenci-parent-close-review -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the parent; `watch/internal/babysit` (a newer review starts a new unaudited-hold comment round) |
 | `review-receipt` | `skills/address-review/SKILL.md` and `skills/address-review/codex.md` — the `## Finite Receipt Branch (babysit-review)`'s one receipt comment, posted on the **PR** conversation thread | `<!-- cenci-review-receipt:<32-hex> -->` | `watch/internal/babysit` receipt verification (`watch/internal/babysit/discussion.go`) — see the machine-read below; not `isCenciAuthored`, which never scans a PR thread |
 | `automerge-revoked` | `skills/implement/scripts/accepted-size-hold.sh` — the revocation note posted on the source ticket when the script itself removes `automerge:ok` (invoked by the Phase 9 holds in `skills/implement/phases/phase-9-pr.md` and by `skills/implement/codex.md`'s mirror; never posted when the label was already absent) | `<!-- cenci-automerge-revoked -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket; the refine Confirmation Gate (`skills/refine/SKILL.md` step 4 and `skills/refine/codex.md`, through `automation-section.sh revoked`), which withholds `automerge:ok` while the marker is on the ticket |
 
@@ -101,12 +101,23 @@ string, after `stripBlockquoteLines` strips every blockquoted line, to decide wh
 hold the parent open at merge time — not merely checking `isCenciAuthored` the way every
 other consumer does. That makes this marker's literal a cross-project contract, not an
 internal flow implementation detail: renaming it in `phase-9-pr.md` without updating the
-matching Go constant silently disables babysit's hold detection, and the parent auto-closes
-on the next merge tick instead.
+matching Go constant silently disables babysit's hold detection, so a later merged PR that
+closes the parent would close it over the recorded gap report.
+The marker only stops babysit's own close: it cannot undo GitHub's close of the parent from a
+closing reference in a merged PR.
 
-`watch`'s four pre-existing kinds, recorded here for reference only — they
+### `parent-close-review` is read by babysit
+
+`watch/internal/babysit` posts its `parent-unaudited` comment once per review round: after it
+has posted one, only a `parent-close-review` comment newer than it lets it post again. It matches
+both kinds' literals only as a whole line, after `stripBlockquoteLines`, without an author check.
+A forged `parent-close-review` marker can only add or suppress that comment, never close a parent.
+Renaming the literal in `close-parent.sh` without updating the matching Go constant stops a new
+round from being reported.
+
+`watch`'s kinds, recorded here for reference only — they
 are `watch`'s own convention (`cenciMarkerPrefix`,
-`watch/internal/dispatch/reconcile.go`), unaffected by this ticket, and never
+`watch/internal/dispatch/reconcile.go`), and never
 appear under `flow/skills/`:
 
 | Kind | Marker |
@@ -115,6 +126,10 @@ appear under `flow/skills/`:
 | `dispatch-failed` | `<!-- cenci-dispatch-failed -->` |
 | `plan-invalid` | `<!-- cenci-plan-invalid -->` |
 | `reconcile-stuck` | `<!-- cenci-reconcile-stuck -->` |
+| `parent-unaudited` | `<!-- cenci-parent-unaudited -->` |
+
+`parent-unaudited` is posted by `watch/internal/babysit` on a split parent it holds because
+the merged PR did not close it, so no coverage audit is known to have run.
 
 ### `plan-comment` is the one kind with three banner forms
 

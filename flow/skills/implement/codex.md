@@ -682,6 +682,9 @@ ticket comment naming the trigger, only when this run removed the label and the 
 a repeated run or a ticket already without the grant posts nothing, and a failed post prints one stderr
 warning with `hold=verified` unchanged.
 
+**No Parent Close Gate.** A Codex run performs no Parent Close Gate, so it never writes a reference that closes a split parent: the commit and PR body say `Related to #<parentId>`.
+`cenci babysit` takes a closing reference as proof that the gate passed, so babysit holds a parent whose last child was delivered by Codex until `/cenci:close <parent>` runs (`$cenci:close <parent>` here).
+
 In draft mode use `gh pr create --draft` only. After creation and on
 **every recovery** repeat the worker check from **Draft safeguards**
 before artifact recording, cleanup or goal completion. This takes precedence

@@ -164,18 +164,26 @@ func handleTerminalPR(t *tickRun) (done, terminal bool, err error) {
 			}
 			// #811: reconcile every native split-parent this tick's closed
 			// children reach, before the terminal report below -- a held
-			// parent (an unresolved gap report) still prints its own
-			// distinguishable line first, and any graph/comment-read failure
-			// joins alongside childErrs as a non-terminal error rather than
-			// silently discarding the child relabel work that already
-			// succeeded above.
-			outcomes, parentErr := reconcileParents(s.Repo, closedChildren)
+			// parent (an unresolved gap report, or #2029's no coverage audit)
+			// still prints its own distinguishable line first, and any
+			// graph/comment-read or comment-post failure joins alongside
+			// childErrs as a non-terminal error rather than silently
+			// discarding the child relabel work that already succeeded above.
+			// The audit evidence is the PR's full closing list, not
+			// closedChildren: a failed parent relabel is no missing audit.
+			outcomes, parentErr := reconcileParents(s.Repo, closedChildren, pr.ClosingIssuesReferences)
 			for _, o := range outcomes {
-				if o.Kind == parentOutcomeHeld {
+				switch o.Kind {
+				case parentOutcomeHeld:
 					fmt.Printf("Parent #%d held: unresolved acceptance-criteria gap report on its comment thread; not auto-closing\n", o.Parent)
+				case parentOutcomeUnaudited:
+					fmt.Printf("Parent #%d held: no coverage audit ran; run /cenci:close %d\n", o.Parent, o.Parent)
 				}
 			}
 			if err := errors.Join(append(childErrs, parentErr)...); err != nil {
+				// The daemon loop retries without printing the error, so this
+				// line is its only trace.
+				fmt.Printf("PR #%s merged: reconciliation failed, will retry: %s\n", s.PR, sanitizeBounded(err.Error(), workerNoteMaxLen))
 				return true, false, err
 			}
 		}

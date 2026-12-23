@@ -513,8 +513,8 @@ assert_marker_in_exactly_one_file "cenci-followup-tracked" \
 # --- 11c. flow/docs/comment-attribution.md must exist and carry the
 #     registry table, plus a bidirectional sync between the `cenci-<kind>`
 #     markers actually found under flow/skills/ and the kinds registered in
-#     that table. watch's four pre-existing kinds (dispatch-attempt,
-#     dispatch-failed, plan-invalid, reconcile-stuck) are recorded in the doc
+#     that table. watch's five own kinds (dispatch-attempt, dispatch-failed,
+#     plan-invalid, reconcile-stuck, parent-unaudited) are recorded in the doc
 #     for reference but never appear under flow/skills/, so they are
 #     excluded from both sides of this comparison — the pinned-literals
 #     doc's own split (a separate "watch's existing kinds" list, not a row
@@ -534,8 +534,8 @@ else
     # match unrelated temp-file-name literals like cenci-review-<n>-comment.md).
     FOUND_KINDS_951="$(grep -rohE '<!-- cenci-[a-z-]+' "${FLOW_DIR}/skills" 2>/dev/null | sed 's/^<!-- //' | sort -u)"
     # Kinds mentioned anywhere in the registry doc, same anchored extraction,
-    # minus watch's four pre-existing kinds (never present under flow/skills/).
-    REGISTRY_KINDS_951="$(grep -rohE '<!-- cenci-[a-z-]+' "${COMMENT_ATTRIBUTION_PATH}" 2>/dev/null | sed 's/^<!-- //' | sort -u | grep -vxF -e 'cenci-dispatch-attempt' -e 'cenci-dispatch-failed' -e 'cenci-plan-invalid' -e 'cenci-reconcile-stuck' || true)"
+    # minus watch's own kinds (never present under flow/skills/).
+    REGISTRY_KINDS_951="$(grep -rohE '<!-- cenci-[a-z-]+' "${COMMENT_ATTRIBUTION_PATH}" 2>/dev/null | sed 's/^<!-- //' | sort -u | grep -vxF -e 'cenci-dispatch-attempt' -e 'cenci-dispatch-failed' -e 'cenci-plan-invalid' -e 'cenci-reconcile-stuck' -e 'cenci-parent-unaudited' || true)"
 
     SYNC_DIFF_951="$(diff <(echo "${FOUND_KINDS_951}") <(echo "${REGISTRY_KINDS_951}") || true)"
     if [[ -n "${SYNC_DIFF_951}" ]]; then
