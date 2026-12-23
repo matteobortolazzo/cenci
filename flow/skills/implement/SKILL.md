@@ -91,6 +91,34 @@ Extract the first whitespace-delimited token from `$ARGUMENTS` and determine the
 
 The determined mode (ticket or ticketless) governs conditional behavior throughout the rest of this skill.
 
+**Worker assignment.** For every ticket, including a plan path, dispatch,
+resume or recovery, check the assignment before any mutation or delegation.
+Resolve the physical main checkout from the parent of the absolute Git
+common directory. Inspect `.plans/.orchestrate-issue-<id>.json` there
+without following a symlink. Only verified absence on a standalone request
+skips the helper. Any probe failure, linked path or ambiguous result stops.
+For a record or a coordinated launch, run the installed helper:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> implement claude
+```
+
+Require exit 0 and a binding for this repo, ticket, run and Claude
+implementer. Reject `standalone`, a missing coordinated launch token,
+plan-only dispatch, or any mismatch before writes. Keep the run ID for
+rechecks after context changes, before worktree or baseline operations
+and at publication. This gate takes precedence over same-session sizing
+recovery. If refinement needs another client or target, release the
+stopped issue under the normal rules and return the packet to the
+coordinator. Never run another agent's stage inline.
+
+On bound runs follow **Context budgets** in
+`orchestrate/references/coordinate.md` before gathering context, starting a
+phase or resuming a lane. Give each subagent a bounded brief with exclusive
+scope, paths and required evidence. Read incrementally and return compact
+results. A budget handoff takes the `Context: low` split stop before another
+launch. Preserve required gate evidence and the exact unfinished scope.
+
 **Orchestrated sizing.** In ticket mode, before Plan Verification, set
 `orchestratedSizing` if the live context after the ID and any control tokens
 starts with `Apply orchestrate L stories.`. Keep that restriction when switching
@@ -177,6 +205,7 @@ Applies to `resume` and `stale`, and to the `multiple` branch once a specific pl
 - **The resume line.** On every attach route print exactly one line, after Phase 2 has attached: `Resuming #<id> from stage <stage> in <worktreePath> (branch <branch>, <n> commits ahead of main, <m> uncommitted files)`. `<n>` comes from `git -C <worktreePath> rev-list --count main..HEAD`, `<m>` from the line count of `git -C <worktreePath> status --short`.
 - **PR stop.** For `finalized` with a `prUrl`, print `#<id> already has PR <prUrl> — nothing to resume` and end the run right here, before the `prepare` call and before Ticket Ownership, so no label, assignee or pipeline state is touched. Say that Phase 9's post-PR steps (the In Review label and the babysit arm) may not have run for that PR, so the user can check them by hand.
   A draft handoff has no automatic or suggested manual arm. Leave any missing steps for host verification.
+  For a bound run, return this PR to its foreground coordinator without an arm.
 - **Unknown-stage stop.** For any other value, print `Unknown pipeline stage <stage> for #<id> — not resuming`, print any `plan-check` `warnings[]` entries, and end the run at the same point, touching nothing. A missing or unreadable stage counts as any other value and renders as `(missing)`.
 - **Clean worktree.** An attach route whose worktree has 0 commits ahead of main and 0 uncommitted files has no progress to resume or review: print `Resumed worktree is clean — running Phase 3 with the standard brief` and run Phase 3 with the standard brief. On the `reviewed` and `finalized`-without-`prUrl` routes this replaces the Phase 6 route.
 - **Stale gate ordering.** `stale` still reaches Phase 1's `## Existing Plan` premise gate before any attach route: the two stops above fire first (they touch nothing), then Phase 1's gate, and only once that gate continues (premises hold, or the human chose to continue) does Phase 2 attach the recorded worktree.
@@ -450,6 +479,9 @@ The reasoning behind the single `--transition working` call is the same regardle
 - **New-plan ticket mode** (`hasPlanFile` false): the call above adds `Working`. This also covers a session entered via a **re-plan over an existing plan** (the user context requested `replan`, or "Re-plan from scratch" was chosen in the multiple-match question) — the ticket still carries `Planned` from the discarded plan, and that's fine: it stays. In a new-plan session `Working` is short-lived: Phase 1 swaps it back out (`cenci pipeline label <id> --transition planned`) when it persists the fresh plan and stops. **Exception — Trivial Fast Path**: when Trivial-Ticket Triage set `trivial = true`, Phase 1 retains `Working` instead of swapping it out (`cenci pipeline label <id> --transition planned --trivial`) — it adds `Planned` alongside the already-present `Working`, because the session continues into Phase 2 rather than stopping.
 
 ## Pipeline
+
+The **Worker assignment** and context-budget stops apply at every phase,
+including lean continuation, and override the continuation rules below.
 
 This pipeline has 9 phases, grouped into 5 coarse stages tracked by `cenci pipeline <stage> <id>`: **prepare** (pre-flight/context, before Phase 1), **plan** (Phase 1), **execute** (Phases 2–5), **review** (Phases 6–7 — the acceptance review first, then the code reviewers), **finalize** (Phases 8–9). Three size rules run through it (`docs/ticket-sizing.md`): Phase 1 compares the plan against the ticket's `### Size Estimate: <letter>` bound and stops on growth; every implementer lane in Phases 3–4 is at most one M and is briefed with a working budget of about half its model's context window, a low-context report being a split signal rather than a retry; and Phase 9 measures the final diff and writes `Size: <letter> (<files> files, <lines> lines) vs ticket <letter>` into the PR body, flagging a PR one size above its ticket to the founder. Execute the phases in order without stopping for confirmation — the user pre-approved all phases, including commit, push, and PR creation, by invoking this skill. The one thing invoking it does not pre-approve is an unreviewed plan: a reviewed plan is `held` until released by `cenci dispatch approve` or an attended plan-file launch, and Phase 2's `cenci pipeline plan <id> --approve` refuses a `held`, changed or unrecorded plan in an unattended session (`phases/phase-2-worktree.md`'s `## Gate Check`). At each coarse-stage boundary, invoke `cenci pipeline <stage> <id>` and render the returned `state`/`next_actions`/`warnings`/`errors` as the one-line status update between major phases, instead of prose-deriving "what's next" — then immediately continue per those `next_actions`; do not wait for acknowledgment. **Read each phase file only when you reach that phase** — do not read all files upfront.
 

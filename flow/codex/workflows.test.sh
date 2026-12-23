@@ -665,6 +665,18 @@ require_in "R2 persist approval check" "$handoff_persist" 'no Plan-mode-approved
 order_in "R2 approval check precedes persist writes" "$handoff_persist" "$no_approved_plan" 'require-runtime.sh' 'Write the artifact'
 require_in "R2 docs approval refusal" "$docs_handoff" "$no_approved_plan"
 
+# A generic approved-plan attachment cannot direct the worker into a different
+# workflow. The live assignment and the original approval are independent gates.
+order_in "Plan-mode proposal carries its scope" "$handoff_boundaries" \
+  'route.mjs" header <wf> <target>' 'first nonblank line' 'CENCI-HANDOFF'
+order_in "attachment check before any artifact replacement" "$handoff_persist" \
+  "$no_approved_plan" 'require-runtime.sh' 'route.mjs" check <wf> <target>' 'persist-only' 'Write the artifact'
+require_in "fresh apply remains human only" "$handoff_apply" 'Only a human may issue a fresh `apply`'
+require_in "Herdr supervision" "$handoff_apply" 'foreground Herdr supervision'
+require_in "refinement stays in refinement" "$refine_all" 'Never start source implementation'
+require_in "docs cover generic approval prompt" "$docs_handoff" 'approved-plan.md'
+require_in "docs cover assignment mismatch" "$docs_handoff" 'missing or conflicting plan handoff; check the agent assignment and re-plan'
+
 # --- Dispatcher Plan-mode gate (#1584) ---
 # The refusals must run from text already in context, so each planning SKILL.md carries a Codex-only gate
 # blockquote before its Client dispatch line (reading `codex-runtime` is itself a tool call). The concrete
@@ -1134,13 +1146,31 @@ trap 'rm -rf "$goal_root"; if [[ -n "${native_tmp:-}" && -d "$native_tmp" ]]; th
 GOAL_CKPT_JS="${ROOT}/codex/checkpoint.mjs"
 GOAL_REL=".cenci/checkpoints/implement-42-demo.json"
 GOAL_REPO=""
+route="${ROOT}/skills/orchestrate/scripts/route.mjs"
+git init -q "${goal_root}/proposals" || exit 2
+proposal(){ (cd "${goal_root}/proposals" && node "$route" "$@"); }
+for wf in $handoff_workflows; do
+  case "$wf" in
+    configure|refactor) target=repo ;;
+    maintain) target=backlog ;;
+    *) target=42 ;;
+  esac
+  line="$(proposal header "$wf" "$target")" || { fail "missing $wf header"; continue; }
+  verdict="$(printf '%s\n' "$line" 'Approved proposal' | proposal check "$wf" "$target")" || fail "rejected $wf proposal"
+  [[ "$verdict" == persist-only ]] || fail "$wf attachment did not restrict approval to persist"
+  if printf '%s\n' "${line/phase=persist/phase=apply}" 'Approved proposal' | proposal check "$wf" "$target" 2>/dev/null; then
+    fail "$wf accepted an attachment that requested apply"
+  fi
+done
 goal_ckpt(){ ( cd "$GOAL_REPO" && node "$GOAL_CKPT_JS" "$@" ) 2>"${goal_root}/stderr"; }
 # goal_repo <case>: a scratch repo whose checkpoint is an approved, planned implement run; sets GOAL_REPO
 goal_repo(){
   local digest
   GOAL_REPO="${goal_root}/$1"
   mkdir -p "${GOAL_REPO}/.plans" && git init -q "$GOAL_REPO" || { fail "D6 fixture '$1': repo setup failed"; return 1; }
-  printf '%s\n' '## Ticket Details' 'goal fixture' > "${GOAL_REPO}/.plans/42-demo.md"
+  (cd "$GOAL_REPO" && node "$route" header implement 42-demo) > "${GOAL_REPO}/.plans/42-demo.md" ||
+    { fail "D6 fixture '$1': header failed"; return 1; }
+  printf '%s\n' '## Ticket Details' 'goal fixture' >> "${GOAL_REPO}/.plans/42-demo.md"
   digest="$(goal_ckpt digest .plans/42-demo.md)" || { fail "D6 fixture '$1': digest failed: $(cat "${goal_root}/stderr")"; return 1; }
   goal_ckpt init "$GOAL_REL" implement 42-demo planned --plan-path .plans/42-demo.md --plan-digest "$digest" >/dev/null \
     || { fail "D6 fixture '$1': init failed: $(cat "${goal_root}/stderr")"; return 1; }
@@ -1505,8 +1535,10 @@ assert_before "$impl" "implement canary before the pipeline lifecycle" "$CANARY_
 assert_before "$impl" "implement canary before checkpoint advance" "$CANARY_REF" 'Then advance the checkpoint before any worktree call'
 # Persist is its own normal-mode turn that writes the plan artifact and the checkpoint, so
 # codex-runtime's Persist step runs the canary after require-runtime.sh and before its first write.
-require_in "persist canary covers every planning workflow" "$runtime_all" \
-  'require-runtime.sh"`, then, for every planning workflow (`implement`, `address-review`, `refactor`, `refine`, `configure` and `maintain`), run the Guard canary preflight before the first write'
+order_in "persist canary covers every planning workflow" "$handoff_persist" \
+  'require-runtime.sh"`' 'route.mjs" check <wf> <target>' \
+  'for every planning workflow (`implement`, `address-review`, `refactor`, `refine`, `configure` and `maintain`), run the Guard canary preflight before the first write' \
+  'Write the artifact'
 forbid_in "persist canary old scope (runtime)" "$runtime_all" "The other workflows' persist turns run no canary."
 forbid_in "persist canary old scope (runtime)" "$runtime_all" 'for `implement`, `address-review` and `refactor` only'
 assert_before "$runtime" "persist canary before the artifact write" 'run the Guard canary preflight before the first write' '2. Run the workflow-specific artifact check before the artifact write'
@@ -1685,6 +1717,40 @@ for phrase in 'guard receipt' 'COMMAND' '`denied`' '`not-denied`' '`blocked`' '`
   'cannot find under `$TMPDIR` or `/tmp` gets no receipt, so the canary refuses'; do
   require_in "docs/codex.md Guard canary preflight" "$docs_canary" "$phrase"
 done
+# #2012 / #979: the per-thread session cache. codex-runtime owns the precedence sentence (every turn still
+# runs `plan`; its output decides; a remembered status is never reused; --fresh after a resume, a compaction,
+# /hooks or a plugin update; a refusal wins over the cache) and every restatement site agrees with it.
+for phrase in 'Every turn still runs `plan`, and the helper'"'"'s output decides: `PROBE` lines mean probe, and `CANARY_STATUS=active` from `plan`' \
+  'means no probe and no `check`. The session never skips `plan` and never reuses a status it remembers.' \
+  'After a resume, a compaction, `/hooks` or a plugin update, it runs `plan --fresh`.' \
+  'A refusal takes precedence over the cache.'; do
+  require_in "codex-runtime session cache precedence" "$runtime_all" "$phrase"
+done
+forbid_in "codex-runtime old per-turn wording" "$runtime_all" "each runs it again, never relying on an earlier turn's result"
+for phrase in '**Session cache.**' 'CANARY_SOURCE=session-cache' '`plan --fresh`' '`CODEX_THREAD_ID`' \
+  'a fixed window that cache hits do not refresh' 'Every `refused` from `plan` or `check` deletes the thread'"'"'s stamp' \
+  'A cached `active` result means this thread passed a receipt-backed live check within 4 hours, and the plugin files, repository, sandbox flag and `config.toml` bytes have not changed since. It does not catch:' \
+  'a thread resumed in a new Codex process whose hooks are off only through a launch override, or after a Codex upgrade that re-pends hooks without changing `config.toml`;' \
+  'a nested Codex that inherits its parent'"'"'s `CODEX_THREAD_ID`;' \
+  'same-user forgery of the stamp, which is the risk already accepted for receipts.'; do
+  require_in "docs/codex.md Guard canary preflight session cache" "$docs_canary" "$phrase"
+done
+forbid_in "docs/codex.md old unconditional canary wording" "$docs_canary" 'and again in each turn'
+forbid_in "docs/codex.md old unconditional canary wording" "$docs_canary" 'the check is unconditional'
+require_in "docs/codex.md says plan output decides" "$docs_canary" '`CANARY_STATUS=active` from `plan` means no probe'
+require_in "adapter-contract session cache" "$adapter_all" 'Every turn still runs `plan`, and the helper'"'"'s output decides'
+require_in "adapter-contract session cache" "$adapter_all" '`CANARY_SOURCE=session-cache`'
+require_in "guard-guidance session cache" "$(normalize "${ROOT}/docs/guard-guidance.md")" '`CANARY_SOURCE=session-cache`'
+require_in "guard-diagnostics session cache" "$(normalize "${ROOT}/docs/guard-diagnostics.md")" 'answered from the per-thread session cache prints no probes'
+for phrase in '`CANARY_SOURCE=session-cache`' 'never reuse a status remembered from an earlier turn' 'run `plan --fresh` after a resume, a compaction, `/hooks` or a plugin update'; do
+  require_in "babysit/SKILL.md canary paragraph session cache" "$(sed -n '/^\*\*Codex-only guard canary/,/^$/p' "$babysit" | tr '\n' ' ' | tr -s ' ')" "$phrase"
+done
+require_in "orchestrate/codex.md session cache" "$(normalize "${ROOT}/skills/orchestrate/codex.md")" '`CANARY_STATUS=active` from `plan` (`CANARY_SOURCE=session-cache`) means no probe'
+native_cache="$(section "${ROOT}/docs/codex-native-evidence.md" '### Session cache: `CODEX_THREAD_ID` (#2012)')"
+for phrase in 'present in the environment of shell tool calls' 'stable across turns' 'distinct per thread' 'pending native run'; do
+  require_in "codex-native-evidence session cache rows" "$native_cache" "$phrase"
+done
+grep -qF -- 'plan --fresh' "${ROOT}/codex/native-hooks.test.sh" || fail "the native runner must run the canary with plan --fresh"
 grep -qF -- 'Codex hook-activation precondition' "${ROOT}/docs/adapter-contract.md" || fail "adapter-contract hook-activation precondition"
 grep -qF -- 'Guard canary preflight' "${ROOT}/docs/codex-native-evidence.md" || fail "codex-native-evidence guard canary section"
 grep -qF -- 'hook trust bypassed by launcher (explicit flag)' "${REPO_ROOT}/docs/getting-started.md" || fail "getting-started sandbox label"

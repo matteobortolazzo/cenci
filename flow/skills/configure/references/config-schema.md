@@ -211,7 +211,7 @@ hand-added or previously-written autonomy untouched across reconfiguration unles
 Unlike `planning.autonomy`, it is read from the local `.cenci/config.json` through `project-core`, never from `origin/main`, and no fleet switch exists for it, so there is no dispatch-side consumer. Refinement autonomy controls question selection only; confirmation and automerge grants use questions 16 and 17 independently. Because the config write in `phases/write-config.md` uses merge semantics, a hand-added `refinement` block is
 **preserved with carried siblings untouched** across re-configuration; questions 16 and 17 update only their answered leaves. Do **not** add `refinement` to the migration-removal list below — it is a supported optional field, not a legacy one.
 
-Two independent optional leaves share that local `refinement` object:
+Three independent optional leaves share that local `refinement` object.
 
 - `refinement.confirmBeforeApply` — boolean, default `false`. False applies once the
   questionnaire is resolved; true retains the final confirmation. Invalid values
@@ -220,6 +220,30 @@ Two independent optional leaves share that local `refinement` object:
   resolve to off with a notice. Question 17 controls grants for eligible tickets,
   independently of both planning and refinement question modes. This is separate
   from the top-level `automerge` risk policy and the host's `automerge.enabled` flag.
+- `refinement.contextBudget` sets the token ceiling for each orchestrated
+  refinement worker. Use a positive JSON integer up to `9007199254740991`.
+  The default is `400000`. The installed `orchestrate/scripts/route.mjs` reads
+  the main checkout's `.cenci/config.json` even from a linked worktree. A
+  missing file, block or key, a non-object block, an unreadable, linked,
+  oversized (over 1 MiB) or malformed file, or an invalid value uses the
+  default for this calculation only. Strings, booleans, null, fractions,
+  zero and negatives are invalid. This fallback never satisfies a workflow's
+  configured-repository check. Configure preserves the field on delta and
+  `--all` runs, including when switching autonomy or either other leaf. It
+  never prompts for or inserts a budget. Remove the key to restore the default.
+
+For example, add this setting alongside the existing refinement controls.
+
+```json
+{
+  "refinement": { "contextBudget": 200000 }
+}
+```
+
+The [handoff threshold](../../orchestrate/references/coordinate.md#context-budgets)
+is `Math.min(configuredBudget, contextWindow) * 0.8`. This example gives
+160,000 tokens on a 315,000-token window. Other phases keep their half-window
+limits. The setting does not affect sizing, questions or approval.
 
 **Monorepo config** — when `isMonorepo` is true, add `isMonorepo` and `projects` fields:
 

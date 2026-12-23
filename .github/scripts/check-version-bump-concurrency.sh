@@ -6,7 +6,7 @@
 # Rules enforced:
 #   1. The reusable workflow (plugin-version-bump.yml) must declare a
 #      top-level concurrency: block whose .group is keyed PER PLUGIN —
-#      exactly "version-bump-main-${{ inputs.tag-prefix }}" — with
+#      with a separate suffix for downstream bundle refreshes and
 #      .cancel-in-progress == false.
 #
 #      #743: this replaced a single shared "version-bump-main" queue. GitHub
@@ -14,8 +14,8 @@
 #      previously pending run, so the shared queue silently dropped a third
 #      simultaneous bump — which is how the #742 installer fix missed its
 #      release, reported as `cancelled` rather than `failure`. Keying on
-#      tag-prefix means different plugins never contend, while two runs for
-#      the same plugin still serialize. Reverting to a constant group
+#      tag-prefix means different plugins never contend. The bundle suffix
+#      keeps downstream checks out of the source queue. A constant group
 #      reintroduces the dropped-release bug, so this rule pins the exact
 #      templated string.
 #   2. The reusable workflow's "Checkout main" step must declare
@@ -56,11 +56,8 @@ WORKFLOWS_DIR=".github/workflows"
 REUSABLE_WORKFLOW="${WORKFLOWS_DIR}/plugin-version-bump.yml"
 REUSABLE_SUFFIX="plugin-version-bump.yml"
 BUMP_SCRIPT=".github/scripts/bump-plugin-version.sh"
-# The exact per-plugin concurrency group required by rule 1. Single-quoted
-# throughout: this is the literal GitHub Actions expression as written in the
-# YAML, not something the shell should expand.
-# shellcheck disable=SC2016
-EXPECTED_GROUP='version-bump-main-${{ inputs.tag-prefix }}'
+# Match the literal Actions expressions, including the isolated refresh queue.
+EXPECTED_GROUP="version-bump-main-\${{ inputs.tag-prefix }}\${{ github.event_name == 'workflow_run' && '-bundle' || '' }}"
 # The prefix no caller may collide with (rule 4).
 CALLER_FORBIDDEN_GROUP_PREFIX="version-bump-main"
 

@@ -1,8 +1,8 @@
 ---
 name: orchestrate
 description: "Use when the user delegates a cenci issue or PR to Fable or Astra. Answer worker questions, decide whether to accept L or split, follow CI and reviews, and merge when authorized."
-compatibility: Requires cenci and an interactive Claude Code or Codex session.
-argument-hint: "[issue|pr] <number> [goal and constraints]"
+compatibility: Requires cenci, Node 18+, Herdr Core and an interactive Claude Code or Codex session.
+argument-hint: "[issue|pr|milestone] <number> [goal and constraints]"
 user-invocable: true
 model: fable
 allowed-tools: Read, Grep, Glob, AskUserQuestion, Bash(git worktree list:*), Bash(git status:*), Bash(git remote get-url:*), Bash(gh issue view:*), Bash(gh pr view:*), Bash(gh pr list:*), Bash(gh pr checks:*), Bash(cenci status:*), Bash(cenci pipeline plan-check:*), Bash(cenci babysit status:*), Bash(cenci babysit list --json)
@@ -19,19 +19,25 @@ normal models, reviewers and permissions of the workflows it coordinates.
 
 Read `project-core`, `shell-rules` and `subagent-safety`. Resolve the project and
 apply `references/coordinate.md` to `$ARGUMENTS`. Resolve **Delegated decisions**
-first and **Keep the run moving** through every handoff. Answer the worker
-yourself, including eligible L and split choices. Execute an authorized
+first and **Keep the run moving** through every handoff. Decide routine
+questions, eligible L stories and splits yourself. Default to Codex for refinement
+and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Use `AskUserQuestion` immediately for
 questions or confirmations only the user can resolve, including recovery.
 If unavailable, return the proposed answer and blocker.
 
-For **Open a worker**, use the installed helper and approved access choice.
-Follow the shared instructions and use tmux for any stage that can arm
-`babysit`. This direct PTY example is for refinement only.
-
-```bash
-bash "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/open.sh" claude standard
-```
+For **Open a worker**, own each handoff independently. Run the coordinator
+on the host. Never start a bare Claude or Codex worker there. Use only the
+installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
+tab in the caller's space through `scripts/open.sh` and the audited cenci
+sandbox. Immediately follow **Start and verify the worker**. At the verified
+prompt, use `send` for the authorized workflow and check `delivery` and
+`read` for evidence it started. Leave Codex persist and apply to the human.
+Keep **Context budgets** and the foreground loop active through approvals.
+Use **Refinement recovery** on entry and at each milestone, including before
+releasing a refiner. Only the host coordinator saves a draft.
+Load the assigned worker client's instructions even across clients.
+The following examples apply only to Claude workers.
 
 Give the worker the **L stories** rule with every refinement and planning
 request, including lean runs that can continue without a prompt.

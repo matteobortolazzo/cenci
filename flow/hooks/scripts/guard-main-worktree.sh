@@ -159,7 +159,15 @@ guard_block() {
   trap '' PIPE  # A disconnected reader cannot turn a denial into exit 141.
   _guard_reason=$1
   if [ "$1" = canary ]; then
-    printf '%s\n' 'Expected guard check — test write targets the main worktree.' >&8
+    # $2 is the validated receipt label "<n> <total> <tool>"; any other shape
+    # keeps the unnumbered line (#2011).
+    case "${2:-}" in
+      [1-9]\ [1-9]\ Bash | [1-9]\ [1-9]\ apply_patch)
+        _guard_probe=${2#* }
+        printf 'Expected guard check — probe %s of %s (%s): test write targets the main worktree.\n' \
+          "${2%% *}" "${_guard_probe%% *}" "${_guard_probe#* }" >&8 ;;
+      *) printf '%s\n' 'Expected guard check — test write targets the main worktree.' >&8 ;;
+    esac
   elif ! ( guard_diagnostics && guard_message "$1" ) >&8; then
     printf '%s\n' 'BLOCKED: [unverifiable/diagnostics] Guard message unavailable. Check the installed guards.' >&8
   fi
@@ -446,9 +454,38 @@ fi
 # 0; the Bash arm's per-target loop continues to the next target). A quoted
 # "$SCOPE_ROOT" is matched literally by POSIX sh case patterns, defending
 # against glob metacharacters in the resolved path.
+# The coordinator registers a fingerprint before cenci open. The sandbox
+# propagates the same launch identity to fresh turns and subagents. Keep
+# the bearer value out of argv, diagnostics and the shared checkout.
+REFINE_ONLY=0
+if [ -n "${CENCI_LAUNCH_ID:-}" ] && [ -d "$SCOPE_ROOT/.plans" ]; then
+  if command -v sha256sum >/dev/null; then
+    fp=$(printf %s "$CENCI_LAUNCH_ID" | sha256sum) || guard_block unverifiable/parser
+  else
+    fp=$(printf %s "$CENCI_LAUNCH_ID" | shasum -a 256) || guard_block unverifiable/parser
+  fi
+  fp=${fp%% *}
+  case "$fp" in *[!0-9a-f]*) guard_block unverifiable/parser ;; esac
+  [ "${#fp}" = 64 ] || guard_block unverifiable/parser
+  marker="$SCOPE_ROOT/.plans/.worker-$fp"
+  if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] || guard_block policy/assignment
+    stage=$(jq -ser 'if length == 1 then .[0].stage else error("invalid") end' "$marker") ||
+      guard_block policy/assignment
+    case "$stage" in
+      refine) REFINE_ONLY=1 ;;
+      implement|address-review|review|ci-repair|merge-repair) ;;
+      *) guard_block policy/assignment ;;
+    esac
+  fi
+fi
+
 scope_precheck() {
   if [ "$SCOPE_ROOT_OK" -eq 0 ]; then
     guard_block unverifiable/scope
+  fi
+  if [ "$REFINE_ONLY" = 1 ]; then
+    case "$1" in "$SCOPE_ROOT"/.worktrees/*) guard_block policy/assignment ;; esac
   fi
   case "$1" in
     "$SCOPE_ROOT" | "$SCOPE_ROOT"/*) return 0 ;;
@@ -828,7 +865,8 @@ fi
 # Guard canary receipt (#1411): evidence for flow/codex/guard-canary.sh check
 # that THIS guard denied one of the canary's probes. Called only at the two
 # "targets the main worktree" denials below.
-# The caller uses success only to select the planned probe's diagnostic.
+# Success selects the planned probe's diagnostic, and the call's stdout carries
+# the label "<n> <total> <tool>" that numbers it (#2011; lib/guard-receipt.sh).
 # Every outcome denies the write. It writes only
 # when <path>'s leaf is cenci-guard-canary-<16 lowercase hex>-<n>.txt and the
 # run dir cenci-guard-canary-<hex> exists under ${TMPDIR%/} (absolute TMPDIR
@@ -1005,11 +1043,18 @@ if [ -n "$FILE_PATH" ]; then
   fi
 
   # Everything else is a main-worktree write → block with guidance.
-  if ( canary_receipt "$FILE_PATH" ) </dev/null >/dev/null 2>&1; then
-    guard_block canary
+  if _cr_label=$(canary_receipt "$FILE_PATH" </dev/null 2>/dev/null); then
+    guard_block canary "$_cr_label"
   fi
   guard_block policy/main
 elif [ -n "$TOOL_COMMAND" ]; then
+  if [ "$REFINE_ONLY" = 1 ]; then
+    if printf '%s\n' "$TOOL_COMMAND" | grep -E 'worktree[[:space:]]+add|pipeline[[:space:]]+(prepare|plan|execute|finalize)([[:space:]]|$)|run-gate[.]sh|bootstrap-worktree[.]sh|cenci run implement' >/dev/null; then
+      guard_block policy/assignment
+    else
+      [ "$?" = 1 ] || guard_block unverifiable/parser
+    fi
+  fi
   # Bash arm (#795): see the header comment's "Symmetric out-of-repo-root
   # policy" (#1072) note for the SCOPE_ROOT scoping rationale, shared with the
   # Write|Edit arm above.
@@ -1370,8 +1415,8 @@ elif [ -n "$TOOL_COMMAND" ]; then
     fi
 
     if ! bash_target_allowed "$BWT_CANON"; then
-      if ( canary_receipt "$BWT_CANON" ) </dev/null >/dev/null 2>&1; then
-        guard_block canary
+      if _cr_label=$(canary_receipt "$BWT_CANON" </dev/null 2>/dev/null); then
+        guard_block canary "$_cr_label"
       fi
       guard_block policy/main
     fi

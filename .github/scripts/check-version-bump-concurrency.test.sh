@@ -23,7 +23,7 @@ pass() {
     PASSES=$((PASSES + 1))
 }
 
-TEST_ROOT="$(mktemp -d /var/tmp/check-version-bump-concurrency-test.XXXXXX)"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/var/tmp}/check-version-bump-concurrency-test.XXXXXX")" || exit 1
 trap 'rm -rf "${TEST_ROOT}"' EXIT
 
 # write_reusable <workflows_dir> <concurrency_block> <checkout_with_block>
@@ -114,7 +114,7 @@ EOF
 # The concurrency/checkout/env blocks that should make every rule pass.
 # Individual cases override exactly one of these to force one rule to fail.
 GOOD_CONCURRENCY="concurrency:
-  group: version-bump-main-\${{ inputs.tag-prefix }}
+  group: version-bump-main-\${{ inputs.tag-prefix }}\${{ github.event_name == 'workflow_run' && '-bundle' || '' }}
   cancel-in-progress: false
 "
 GOOD_CHECKOUT_WITH="          fetch-depth: 0
@@ -201,7 +201,7 @@ echo "case: cancel-in-progress true must fail"
 CASE4="${TEST_ROOT}/case4-cancel-in-progress-true"
 mkdir -p "${CASE4}/.github/workflows"
 CANCEL_TRUE_CONCURRENCY="concurrency:
-  group: version-bump-main-\${{ inputs.tag-prefix }}
+  group: version-bump-main-\${{ inputs.tag-prefix }}\${{ github.event_name == 'workflow_run' && '-bundle' || '' }}
   cancel-in-progress: true
 "
 write_reusable "${CASE4}/.github/workflows" "${CANCEL_TRUE_CONCURRENCY}" "${GOOD_CHECKOUT_WITH}" "${GOOD_BUMP_ENV}"
@@ -235,6 +235,16 @@ run_check "${CASE6}"
 assert_exit "case6 missing ORIGINAL_SHA env" 1
 assert_stderr_contains "case6 failure message identifies rule 3" "rule 3"
 assert_stderr_contains "case6 failure message names ORIGINAL_SHA" "ORIGINAL_SHA"
+
+echo "case: a bundle refresh must not replace a queued Watch source bump"
+SHARED="${TEST_ROOT}/shared-watch-queue"
+mkdir -p "${SHARED}/.github/workflows"
+write_reusable "${SHARED}/.github/workflows" 'concurrency:
+  group: version-bump-main-${{ inputs.tag-prefix }}
+  cancel-in-progress: false' "${GOOD_CHECKOUT_WITH}" "${GOOD_BUMP_ENV}"
+write_caller "${SHARED}/.github/workflows" "shared.yml" ""
+run_check "${SHARED}"
+assert_exit "shared Watch queue" 1
 
 # ── Case 7: a caller redeclares the reusable's concurrency group → exit 1 ──
 # This is the documented caller-self-cancel gotcha: declaring the same

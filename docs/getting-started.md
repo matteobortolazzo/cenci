@@ -255,7 +255,8 @@ version floor, that suppression trap and the fallback.
 If Codex reports updated plugin hooks as pending, review them with `/hooks`: pending hooks are
 inactive protection, and every mutating Codex workflow (implement, address-review, refactor,
 ci-repair, babysit-attention, refine, configure, maintain, orchestrate, sync, and babysit's Codex step) runs a
-guard canary first and refuses to start until it passes. `cn xt`
+guard canary first and refuses to start until it passes (a passing check is reused for the same Codex
+thread for up to 4 hours and cleared by any refusal). `cn xt`
 sessions pass the trust-bypass flag, so they are labelled
 "hook trust bypassed by launcher (explicit flag)"; cenci never changes hook trust, and
 `cenci doctor` does not verify it.
@@ -385,6 +386,13 @@ missing components and updates existing ones for each detected client. A termina
 shows the result for each plugin and client. The updater refreshes launchers,
 restarts the daemon and refreshes existing cenci desktop widgets. It skips new
 widgets, login-service setup and the system-wide link.
+
+The host receives Flow and Sandbox updates through the latest verified Watch
+release. After either plugin version changes, a Watch patch ships the updated
+marketplace if needed. A sandbox can see a change on `main` while that release
+is building. If a worker reports an incompatible version, wait for the
+[Watch release](https://github.com/matteobortolazzo/cenci/releases/latest)
+to include the new plugin, then update and reopen the host client.
 
 Codex sessions remember the exact versioned paths to trusted hooks. Replacing
 an installed plugin can remove those paths even when the version is unchanged.

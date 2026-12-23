@@ -40,6 +40,11 @@ from the target repository and run:
 /cenci:implement 42
 ```
 
+In Claude Code, paste `/cenci:refine 42` or say “Refine #42 and focus on
+error handling.” If Claude receives the command as chat, it may ask for
+permission to use the skill. Approve it to continue with the same ticket,
+extra context and configured confirmation steps. No retyping is needed.
+
 The complete interactive workflow is Claude Code-only today. Codex has the portable
 engineering conventions and native workflow foundations described in
 [the Codex guide](docs/codex.md).
@@ -49,7 +54,7 @@ engineering conventions and native workflow foundations described in
 | Skill | Description |
 |-------|-------------|
 | `/cenci:configure` | Interactive project setup: tech stack, sandboxing, MCP/LSP servers |
-| `/cenci:orchestrate [issue\|pr] <number> [goal]` | [Delegate one workflow](#temporary-workflow-coordinator), including sizing, splits and authorized merges |
+| `/cenci:orchestrate [issue\|pr\|milestone] <number> [goal]` | [Coordinate delivery](#temporary-workflow-coordinator), including sizing, splits and authorized merges |
 | `/cenci:refine <ticket-id>` | Iterative ticket refinement until it's ready for planning |
 | `/cenci:implement <ticket-id>` | Full pipeline: plan, test, implement, refactor, security review, code review, lessons, PR |
 | `/cenci:refactor [scope]` | Analyze a codebase with specialized subagents and propose refactoring tickets |
@@ -81,13 +86,18 @@ Start in the host checkout with the flow plugin installed. Use
 Use `pr 73` to pick up a PR. For example, you can say
 
 - `$cenci:orchestrate issue 42 act on my behalf, including splits and merges`
+- `$cenci:orchestrate milestone 22 refine with Codex, implement with Claude, stop before merge`
 - `/cenci:orchestrate pr 73 merge when ready`
 - `$cenci:orchestrate pr 73 verify CI and answer review questions, stop before merge`
 - `/cenci:orchestrate issue 42 draft only, leave Azure verification for the host`
 
-The [coordinator](skills/orchestrate/SKILL.md) checks existing work, opens
-interactive workers through `cenci open` as needed and answers routine questions
-itself. A plain issue request goes through a reviewed PR under the existing
+The [coordinator](skills/orchestrate/SKILL.md) checks existing work and starts
+each worker in an audited cenci sandbox. A blank tab is a startup step.
+The coordinator sends the authorized workflow and verifies pickup in that
+tab. It recovers interrupted starts without replaying an uncertain command.
+It answers routine questions itself, records the decision and continues. At a
+human-only gate it gives a recommendation and the exact action you must take.
+A plain issue, PR or milestone request goes through a reviewed PR under the existing
 automerge policy. For delivery, “act on my behalf” or “through merge” also
 authorizes a direct squash merge when the repo permits it and the reviewed
 head passes all gates. The coordinator follows pending CI, repairs and queued
@@ -108,9 +118,57 @@ status at least once a minute. When only you can act, it tells you
 immediately what is blocked and where to respond. Examples include a held
 plan, Codex plan approval and fresh apply, or required founder review.
 
-A stage that can start `babysit` needs a live, ungrouped host tmux session you
-can attach to. Keep it available for repair windows. Without a verified
-target the coordinator hands off that stage.
+Run the coordinator on a host with Herdr Core and Node 18+. It records each
+assignment under the main checkout's ignored `.plans/`. By default Codex
+refines the issue and Claude handles implementation planning, execution,
+review and repair. Explicit worker choices take precedence. From a Herdr app
+tab, each worker opens in a separate tab in the same space. Outside the app,
+or while a tab is still appearing, use `herdr-core attach <address>`
+for human actions. The coordinator stays in the foreground through pending
+approvals, reviews and repairs even with dispatch disabled. It respects an
+existing supervisor. Keep the coordinator running until the requested stop.
+After interruption, repeat the same request to reconcile live workers and
+saved results. A conflicting assignment stops that issue for review.
+
+For Codex, check the `CENCI-HANDOFF` line and use explicit
+`$cenci:refine persist 42` in the same session. Approval only saves the plan
+and checkpoint. In a fresh assigned Codex worker issue
+`$cenci:refine apply 42` yourself to update GitHub. Once the coordinator
+verifies the saved refinement, it can open Claude for implementation planning.
+No refinement approval authorizes source changes. Missing handoff metadata
+or lost approval context requires a fresh proposal.
+
+Orchestrated refinement defaults to a **400,000-token ceiling** per worker.
+To change it, set `refinement.contextBudget` in `.cenci/config.json`, keeping
+any other refinement settings. For example, to cap a worker at 200,000 tokens use
+
+```json
+{ "refinement": { "contextBudget": 200000 } }
+```
+
+Configure preserves this hand-edited [setting](skills/configure/references/config-schema.md).
+An absent or invalid value uses the default. Use a positive safe integer.
+The [phase budgets](skills/orchestrate/references/coordinate.md#context-budgets)
+reserve 20% of the smaller of the ceiling and the actual model window.
+Other phases still use at most half the window before reserving 20%.
+
+| Model window | Refinement ceiling | Stop starting new work at |
+|---:|---:|---:|
+| 315,000 | default | 252,000 |
+| 1,000,000 | default | 320,000 |
+| 315,000 | 200,000 | 160,000 |
+| 100,000 | default | 80,000 |
+
+Workers estimate the next operation and the cost of finishing before they
+start. A ready proposal can use the reserve for final checks and persistence
+if it fits. The [coordinator saves drafts](skills/orchestrate/references/coordinate.md#refinement-recovery)
+locally under `.plans/` as work progresses. Repeat the same orchestration
+request after an interruption. A fresh worker verifies the last saved draft,
+reuses current answers and evidence, and picks up unfinished work. Changes
+to the issue or repository require reconciliation. A draft grants no approval.
+After losing session context, review the proposal again in Codex Plan mode
+before same-session persistence. A verified checkpoint still requires a
+fresh human-issued apply.
 
 The [launch procedure](skills/orchestrate/references/coordinate.md#open-a-worker)
 checks the sandbox with `cenci audit`. The default omits `OPENAI_API_KEY` and
@@ -247,7 +305,7 @@ companion) for every skill, including the internal ones not listed above.
 | `implement` | codex.md, phases/phase-1-plan.md, phases/phase-2-worktree.md, phases/phase-3-test-red.md, phases/phase-4-implement-green.md, phases/phase-5-refactor.md, phases/phase-6-7-review.md, phases/phase-8-docs.md, phases/phase-9-pr.md, timing.md | attachments, babysit, ci-repair, close, codex-runtime, frontend-classification, project-core, review, shell-rules, subagent-safety, testing, ticket-ownership, verify-ui | accepted-size-hold.sh, doc-conventions.sh, docs-policy.sh, draft-handoff.sh, pr-size.sh, publish-new-plan.sh, run-artifact-dir.sh | acceptance-reviewer, code-reviewer, context-gatherer, domain-specialist, implementer, lessons-collector, planner, security-reviewer, silent-failure-hunter |
 | `maintain` | base-freshness.md, codex.md, finding-schema.md, modes/backlog.md, modes/clients.md, modes/docs.md, modes/rules.md, modes/structure.md | codex-runtime, project-core, shell-rules, subagent-safety, worktrees | check.sh | backlog-maintainer, docs-maintainer, domain-specialist, portability-maintainer, rules-maintainer, structure-maintainer |
 | `merge-repair` | — | project-core, shell-rules, worktrees | — | — |
-| `orchestrate` | codex.md, references/coordinate.md | address-review, babysit, codex-runtime, implement, project-core, refine, shell-rules, subagent-safety | open.sh | — |
+| `orchestrate` | codex.md, references/coordinate.md | address-review, ci-repair, codex-runtime, implement, merge-repair, project-core, refine, review, shell-rules, subagent-safety | open.sh | — |
 | `pr-comment-filter` | — | address-review, babysit | — | — |
 | `project-core` | — | — | — | — |
 | `refactor` | codex.md | codex-runtime, project-core, shell-rules, subagent-safety | — | domain-specialist |

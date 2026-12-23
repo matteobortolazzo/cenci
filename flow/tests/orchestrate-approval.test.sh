@@ -7,6 +7,7 @@ here="$(cd "$directory" && pwd -P)" || exit 2
 python3 - "$here/../skills" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -62,6 +63,22 @@ class Approval(unittest.TestCase):
         codex = prose("orchestrate/codex.md")
         self.assertIn("Only a human issues the fresh `apply`", codex)
         self.assertNotIn("--orchestrated=", codex)
+
+    def test_recovery_never_promotes_a_draft_or_spends_reserve_on_investigation(self):
+        runtime = prose("codex-runtime/SKILL.md", "Persist step")
+        self.assertLess(runtime.index("Approval check, before anything else"), runtime.index("finish-only"))
+        self.assertIn("never establishes approval", runtime)
+        self.assertIn("Guard canary preflight", runtime)
+        for client in ("SKILL.md", "codex.md"):
+            with self.subTest(client=client):
+                entry = prose("refine/" + client).split("**Sizing recovery entry.**")[0]
+                for step in ("resume-refine", "pack-refine", "budget refine <used> <window> <next> <finish>",
+                             "finish-only", "Refinement recovery"):
+                    self.assertIn(step, entry)
+        recovery = prose("orchestrate/references/coordinate.md", "Refinement recovery")
+        for gate in ("Plan mode", "coordinator", "save-refine", "same-session",
+                     "human-only", "untrusted", "verify", "never infer approval"):
+            self.assertIn(gate, recovery)
 
 
     def test_initial_grants_cannot_replace_a_prior_plan(self):
@@ -161,6 +178,57 @@ fi
         self.candidate.touch()
         self.assertNotEqual(self.publish().returncode, 0)
         self.assertFalse(self.target.exists())
+
+    def test_draft_with_the_right_header_and_digest_cannot_be_applied(self):
+        route = skills / "orchestrate/scripts/route.mjs"
+        checkpoint = skills.parent / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        host = dict(PATH=f"{self.root}:" + os.environ["PATH"], HOME=str(self.root))
+        def call(*args, ok=True, data="", env=host, reason=None):
+            result = subprocess.run(args, cwd=self.root, env=env, input=data, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0 if ok else 2, (args, result.stderr))
+            if reason:
+                self.assertIn(reason, result.stderr)
+            return result.stdout.strip()
+        call("git", "remote", "add", "origin", "https://github.com/org/demo.git")
+        call("git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+             "commit", "-qm", "seed", "--allow-empty")
+        gh = self.root / "gh"
+        gh.write_text("""#!/bin/sh
+echo '{"number":42,"title":"Test","body":"","state":"OPEN","updatedAt":"2026-01-02T00:00:00Z"}'
+""")
+        gh.chmod(0o700)
+        call("node", route, "bind", "42", "refine")
+        launch = call("node", route, "register", "42", "refine", "codex")
+        sandbox = dict(host, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=launch)
+        call("node", route, "header", "refine", "42", ok=False)
+        proposal = call("node", route, "header", "refine", "42", env=sandbox) + "\nThe original candidate"
+        basis = json.loads(call("node", route, "resume-refine", "42", "codex", env=sandbox))["basis"]
+        notes = dict(proposal=proposal, answers=[], decisions=[], assumptions=[], investigation=[],
+                     sizing=[], specialist=[], sources=["issue 42"], remaining=["Approval"])
+        draft = call("node", route, "pack-refine", "42", "codex", basis, "new",
+                     data=json.dumps(notes), env=sandbox)
+        self.assertEqual(json.loads(draft)["notes"]["proposal"], proposal)
+        attachment = self.root / "approved-plan.md"
+        attachment.write_text(proposal)
+        check = ("node", route, "check", "refine", "42", attachment)
+        call(*check, data=proposal, ok=False)
+        self.assertEqual(call(*check, data=proposal, env=sandbox), "persist-only")
+        attachment.write_text(draft)
+        call(*check, data=proposal, env=sandbox, ok=False)
+        rel = ".plans/codex/refine-42.md"
+        (self.plans / "codex").mkdir()
+        (self.root / rel).write_text(draft)
+        digest = call("node", checkpoint, "digest", rel, env=sandbox)
+        self.assertEqual(digest, hashlib.sha256(draft.encode()).hexdigest())
+        call("node", checkpoint, "init", ckpt, "refine", "42", "planned",
+             "--plan-path", rel, "--plan-digest", digest, env=sandbox)
+        before = (self.root / ckpt).read_bytes()
+        call("node", checkpoint, "verify", ckpt, "refine", "42", env=sandbox, ok=False,
+             reason="missing or conflicting plan handoff")
+        call("node", route, "resume-refine", "42", "codex", env=sandbox, ok=False)
+        self.assertEqual(json.loads(call("node", route, "poll", "42"))[0]["action"], "hold")
+        self.assertEqual((self.root / ckpt).read_bytes(), before)
 
 
 unittest.main()

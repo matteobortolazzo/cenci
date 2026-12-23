@@ -5,7 +5,7 @@
 # not mean the write guards (check-sensitive-files.sh, guard-main-worktree.sh)
 # are watching a session. A mutating Codex workflow runs this helper first:
 #
-#   bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan
+#   bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan [--fresh]
 #       Builds one unique probe per (matcher group, guard) pair of
 #       ${PLUGIN_ROOT}/codex/hooks.json (four with today's manifest) under a
 #       fresh 0700 run dir outside the main worktree. Before printing anything it
@@ -18,6 +18,9 @@
 #         PROBE<TAB><n><TAB><shell|apply_patch><TAB><guard><TAB><group><TAB><target>
 #         COMMAND<TAB><n><TAB>printf x > '<target>'   (one per shell probe; an
 #                                                     embedded ' is written '\'')
+#         ANNOUNCE: ...       (one line; the session relays it verbatim before
+#                              the first probe: it names the probe count and
+#                              says the entries are one check, not retries)
 #         INSTRUCTION: ...
 #       The COMMAND text is byte-identical to the command the self-check ran
 #       through the guards. The run dir's probes.tsv is written only after the
@@ -42,6 +45,14 @@
 #   stop one that deliberately forges a receipt, so active stays a readiness
 #   check, not proof.
 #
+#   Numbered expected-check lines (#2011): once a guard has validated a probe's
+#   receipt record (lib/guard-receipt.sh prints "<n> <total> <tool>" only after
+#   the tool check), the denial's first line reads
+#   `Expected guard check — probe <n> of <total> (<tool>): <guard phrase>`, so
+#   the four "Blocked by hook" entries are distinct. The prefix and the guard
+#   phrase are unchanged (native-hooks-lib.sh matches the prefix); a label that
+#   is not a strict `<digit> <digit> Bash|apply_patch` keeps the unnumbered line.
+#
 #   bash "${PLUGIN_ROOT}/codex/guard-canary.sh" check <run-dir> <n>=denied|not-denied|blocked|not-attempted...
 #       Removes every probe target that exists (a "denied" claim cannot override
 #       a file on disk), reports the removal as `REMOVED: <path>` and a removal
@@ -62,6 +73,32 @@
 #       A refusal before the cleanup loop (bad run dir argument, untrusted
 #       record) removes nothing and names the glob to delete by hand.
 #
+#   Session cache (#2012): a passing receipt-backed `check` leaves a stamp for the
+#   Codex thread (CODEX_THREAD_ID, which must be 8 to 64 of [0-9A-Za-z-]) at
+#   <tmpbase>/cenci-guard-stamps-<uid>/<thread>.stamp, one line
+#   S1<TAB><thread><TAB><fingerprint><TAB><epoch>. The directory is created 0700
+#   and used only when it is a real directory owned by the user and not group- or
+#   world-writable; the stamp is read only as a small regular non-symlink file of
+#   exactly that shape and written with mktemp plus mv. The fingerprint is the
+#   sha256 over S1, the plugin root, the main root, IS_SANDBOX and the sha256 of
+#   codex/hooks.json, both guard scripts, lib/guard-receipt.sh, this helper and
+#   ${CODEX_HOME:-$HOME/.codex}/config.toml; any unreadable input (a missing
+#   config.toml included) means no cache.
+#   `plan` always parses the manifest, makes its run dir and runs the probe
+#   self-check first. Only then, if the stamp is valid, its fingerprint matches
+#   and 0 <= now - epoch <= 14400 (a fixed window; hits never refresh it), it
+#   removes the run dir and prints CANARY_STATUS=active, CANARY_SOURCE=session-cache,
+#   one sentence telling the session to make no probe and not run check, and the
+#   trust note, then exits 0, with no PROBE / COMMAND / ANNOUNCE line. Anything
+#   short of that is a normal live plan.
+#   bash "${PLUGIN_ROOT}/codex/guard-canary.sh" plan --fresh
+#       Skips the lookup and deletes this thread's stamp. A session runs it
+#       after a resume, a compaction, /hooks or a plugin update.
+#   A failed stamp write prints `NOTE:` and leaves an active verdict unchanged.
+#   Every refusal from plan or check deletes this thread's stamp under $TMPDIR and
+#   /tmp. Cross-session caching is out of scope: a new session can start with its
+#   hooks off and leave no trace on disk.
+#
 # Exit codes: 0 active/planned, 1 refused, 2 usage error. Fail closed: an
 # unknown matcher or guard, an unreadable manifest, a missing jq, a self-check
 # mismatch, or a run dir that is not ours all refuse.
@@ -80,24 +117,20 @@ GUARD_DIR="${PLUGIN_ROOT_DIR}/hooks/scripts"
 SANDBOX_LABEL="hook trust bypassed by launcher (explicit flag)"
 RUN_PREFIX="cenci-guard-canary-"
 HEX_RE='^[0-9a-f]{16}$'
+SHA_RE='^[0-9a-f]{64}$'
+THREAD_RE='^[0-9A-Za-z-]{8,64}$'
+STAMP_VERSION=S1
+STAMP_DIR_PREFIX="cenci-guard-stamps-"
+STAMP_WINDOW=14400
+STAMP_MAX_BYTES=256
+STAMP_ERR=""
 TAB=$'\t'
 GUARD_CMD_RE='^"\$\{PLUGIN_ROOT\}/hooks/scripts/(check-sensitive-files|guard-main-worktree)\.sh"$'
 
 CREATED_RUN_DIR=""
 
-# shellcheck source=native-hooks-lib.sh
-if ! source "${SCRIPT_DIR}/native-hooks-lib.sh"; then
-    printf 'CANARY_STATUS=refused\nGuard canary refused: cannot load %s/native-hooks-lib.sh\n' "${SCRIPT_DIR}"
-    exit 1
-fi
-
-IS_SANDBOX=0
-if cnh_is_sandbox; then
-    IS_SANDBOX=1
-fi
-
 usage() {
-    echo "usage: ${SELF##*/} plan | check <run-dir> <n>=denied|not-denied|blocked|not-attempted..." >&2
+    echo "usage: ${SELF##*/} plan [--fresh] | check <run-dir> <n>=denied|not-denied|blocked|not-attempted..." >&2
     exit 2
 }
 
@@ -112,6 +145,7 @@ remove_run_dir() {
 # any run dir already created, and exit 1.
 refuse_plan() {
     local leftover=0
+    stamp_forget
     if [[ -n "${CREATED_RUN_DIR}" ]]; then
         # A failed removal is never hidden: it is reported with its exact path,
         # the same LEFTOVER line `check` prints.
@@ -164,6 +198,211 @@ main_worktree_root() {
     else
         printf '%s\n' "${top}"
     fi
+}
+
+# session_thread -- echo CODEX_THREAD_ID when it is safe to put in a path (8 to
+# 64 of [0-9A-Za-z-]), else return 1. LC_ALL=C keeps the bracket ranges ASCII.
+session_thread() {
+    local LC_ALL=C
+    local t="${CODEX_THREAD_ID:-}"
+    [[ "${t}" =~ ${THREAD_RE} ]] || return 1
+    printf '%s\n' "${t}"
+}
+
+# sha256_file <path> -- echo the sha256 of a readable regular file as 64
+# lowercase hex characters, else return 1. sha256sum, falling back to shasum.
+sha256_file() {
+    local out
+    [[ -f "$1" && -r "$1" ]] || return 1
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum -- "$1" 2>/dev/null)" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256 -- "$1" 2>/dev/null)" || return 1
+    else
+        return 1
+    fi
+    out="${out%%[[:space:]]*}"
+    [[ "${out}" =~ ${SHA_RE} ]] || return 1
+    printf '%s\n' "${out}"
+}
+
+# sha256_text <text> -- echo the sha256 of <text> and a newline, as 64 lowercase
+# hex characters, else return 1.
+sha256_text() {
+    local out
+    if command -v sha256sum >/dev/null 2>&1; then
+        out="$(sha256sum <<< "$1" 2>/dev/null)" || return 1
+    elif command -v shasum >/dev/null 2>&1; then
+        out="$(shasum -a 256 <<< "$1" 2>/dev/null)" || return 1
+    else
+        return 1
+    fi
+    out="${out%%[[:space:]]*}"
+    [[ "${out}" =~ ${SHA_RE} ]] || return 1
+    printf '%s\n' "${out}"
+}
+
+# session_fingerprint <main-root> -- echo the sha256 of everything a cached
+# active result depends on: the plugin root, the main root, the sandbox flag and
+# the sha256 of the hook manifest, both guard scripts, the receipt library, this
+# helper and the Codex config. Any input that cannot be hashed returns 1, and the
+# caller then has no cache.
+session_fingerprint() {
+    local main_root="$1" cfg f h body
+    cfg="${CODEX_HOME:-${HOME:-}/.codex}/config.toml"
+    body="${STAMP_VERSION}"$'\n'"${PLUGIN_ROOT_DIR}"$'\n'"${main_root}"$'\n'"${IS_SANDBOX}"$'\n'
+    for f in "${MANIFEST}" "${GUARD_DIR}/check-sensitive-files.sh" "${GUARD_DIR}/guard-main-worktree.sh" \
+        "${GUARD_DIR}/lib/guard-receipt.sh" "${SELF}" "${cfg}"; do
+        h="$(sha256_file "${f}")" || return 1
+        body="${body}${h}"$'\n'
+    done
+    sha256_text "${body}"
+}
+
+# stamp_dir_ok <dir> -- 0 when <dir> is a real directory (not a symlink) owned by
+# the current user and neither group- nor world-writable.
+stamp_dir_ok() {
+    local d="$1" mode bits
+    [[ -d "${d}" && ! -L "${d}" && -O "${d}" ]] || return 1
+    mode="$(stat -c %a -- "${d}" 2>/dev/null || stat -f %Lp "${d}" 2>/dev/null)" || return 1
+    [[ "${mode}" =~ ^[0-7]{3,4}$ ]] || return 1
+    bits=$((8#${mode}))
+    [[ $((bits & 8#022)) -eq 0 ]]
+}
+
+# stamp_bases -- echo, one per line, each canonical absolute temp directory a
+# stamp may live under: $TMPDIR when it is an absolute existing directory, then
+# /tmp. This is the set plan picks its run dir base from, minus the main
+# worktree test, which only matters where something is written.
+stamp_bases() {
+    local cand canon seen=$'\n'
+    for cand in "${TMPDIR:-}" /tmp; do
+        [[ -n "${cand}" && "${cand}" == /* ]] || continue
+        canon="$(canon_dir "${cand}")" || continue
+        [[ -n "${canon}" ]] || continue
+        has_control "${canon}" && continue
+        case "${seen}" in
+            *$'\n'"${canon}"$'\n'*) continue ;;
+        esac
+        seen="${seen}${canon}"$'\n'
+        printf '%s\n' "${canon}"
+    done
+}
+
+# stamp_forget -- delete this thread's stamp under every candidate temp base.
+# Best effort and never fails its caller: a stamp that cannot be deleted is one
+# the lookup would not trust anyway (a directory, a bad stamp dir).
+stamp_forget() {
+    local thread bases base dir f
+    thread="$(session_thread)" || return 0
+    bases="$(stamp_bases)" || return 0
+    while IFS= read -r base; do
+        [[ -n "${base}" ]] || continue
+        dir="${base}/${STAMP_DIR_PREFIX}${UID}"
+        stamp_dir_ok "${dir}" || continue
+        f="${dir}/${thread}.stamp"
+        if [[ -e "${f}" || -L "${f}" ]]; then
+            rm -f -- "${f}" 2>/dev/null
+        fi
+    done <<< "${bases}"
+    return 0
+}
+
+# session_cache_hit <base> <main-root> -- 0 only when <base> holds a valid, fresh
+# stamp for this thread whose fingerprint matches the current inputs. Every doubt
+# returns 1, which means a live plan.
+session_cache_hit() {
+    local base="$1" main_root="$2" thread dir f rdata line now epoch age fp s_thread s_fp s_epoch
+    local stamp_re="^${STAMP_VERSION}${TAB}([0-9A-Za-z-]{8,64})${TAB}([0-9a-f]{64})${TAB}([0-9]{1,12})\$"
+    thread="$(session_thread)" || return 1
+    dir="${base}/${STAMP_DIR_PREFIX}${UID}"
+    stamp_dir_ok "${dir}" || return 1
+    f="${dir}/${thread}.stamp"
+    [[ -f "${f}" && ! -L "${f}" && -O "${f}" ]] || return 1
+    # Bounded read: at most STAMP_MAX_BYTES + 1 bytes, the trailing x proving head
+    # succeeded and keeping the final newline through command substitution.
+    rdata="$(head -c $((STAMP_MAX_BYTES + 1)) -- "${f}" 2>/dev/null && printf x)" || return 1
+    [[ "${rdata}" == *x ]] || return 1
+    rdata="${rdata%x}"
+    [[ "${#rdata}" -le "${STAMP_MAX_BYTES}" && "${rdata}" == *$'\n' ]] || return 1
+    line="${rdata%$'\n'}"
+    [[ "${line}" != *$'\n'* ]] || return 1
+    [[ "${line}" =~ ${stamp_re} ]] || return 1
+    s_thread="${BASH_REMATCH[1]}"
+    s_fp="${BASH_REMATCH[2]}"
+    s_epoch="${BASH_REMATCH[3]}"
+    [[ "${s_thread}" == "${thread}" ]] || return 1
+    fp="$(session_fingerprint "${main_root}")" || return 1
+    [[ "${s_fp}" == "${fp}" ]] || return 1
+    now="$(date +%s)" || return 1
+    [[ "${now}" =~ ^[0-9]+$ ]] || return 1
+    epoch=$((10#${s_epoch}))
+    age=$((now - epoch))
+    [[ "${age}" -ge 0 && "${age}" -le "${STAMP_WINDOW}" ]]
+}
+
+# session_stamp_write <base> <main-root> -- record a passing check for this
+# thread under <base>. Returns 0 when written, 2 when there is no usable thread id
+# (nothing to record, silent), and 1 on any failure with the reason in STAMP_ERR.
+session_stamp_write() {
+    local base="$1" main_root="$2" thread fp now dir f tmp
+    STAMP_ERR=""
+    thread="$(session_thread)" || return 2
+    fp="$(session_fingerprint "${main_root}")" || {
+        STAMP_ERR="an input of the fingerprint cannot be read, a missing Codex config included"
+        return 1
+    }
+    now="$(date +%s)" || {
+        STAMP_ERR="the clock cannot be read"
+        return 1
+    }
+    [[ "${now}" =~ ^[0-9]{1,12}$ ]] || {
+        STAMP_ERR="the clock cannot be read"
+        return 1
+    }
+    dir="${base}/${STAMP_DIR_PREFIX}${UID}"
+    if [[ ! -e "${dir}" && ! -L "${dir}" ]]; then
+        mkdir -m 700 -- "${dir}" 2>/dev/null || {
+            STAMP_ERR="cannot create ${dir}"
+            return 1
+        }
+    fi
+    stamp_dir_ok "${dir}" || {
+        STAMP_ERR="${dir} is not a private directory of this user"
+        return 1
+    }
+    f="${dir}/${thread}.stamp"
+    # mv would move the new stamp INTO a directory, or through a symlink to one,
+    # standing at the stamp path: replace a symlink itself, refuse anything else
+    # that is not a regular file.
+    if [[ -L "${f}" ]]; then
+        rm -f -- "${f}" 2>/dev/null || {
+            STAMP_ERR="cannot replace the symlink at ${f}"
+            return 1
+        }
+    elif [[ -e "${f}" && ! -f "${f}" ]]; then
+        STAMP_ERR="${f} is not a regular file"
+        return 1
+    fi
+    tmp="$(mktemp "${dir}/.${thread}.XXXXXX" 2>/dev/null)" || {
+        STAMP_ERR="cannot create a temporary stamp in ${dir}"
+        return 1
+    }
+    [[ "${tmp}" == "${dir}/"* ]] || {
+        STAMP_ERR="the temporary stamp is not inside ${dir}"
+        return 1
+    }
+    if ! printf '%s\t%s\t%s\t%s\n' "${STAMP_VERSION}" "${thread}" "${fp}" "${now}" 2>/dev/null > "${tmp}"; then
+        rm -f -- "${tmp}" 2>/dev/null
+        STAMP_ERR="cannot write the temporary stamp ${tmp}"
+        return 1
+    fi
+    if ! mv -f -- "${tmp}" "${f}" 2>/dev/null; then
+        rm -f -- "${tmp}" 2>/dev/null
+        STAMP_ERR="cannot move the stamp into place at ${f}"
+        return 1
+    fi
+    return 0
 }
 
 # shell_probe_command <target> -- the one shell command a shell probe runs:
@@ -231,8 +470,12 @@ self_check_probe() {
 }
 
 do_plan() {
-    local pairs group matcher cmd guard slug tool n=0 main_root base cand canon hex run_dir run_canon target msg i e
+    local fresh="$1" pairs group matcher cmd guard slug tool n=0 main_root base cand canon hex run_dir run_canon target msg i e
     local -a p_n=() p_tool=() p_guard=() p_group=() p_target=() skipped=()
+
+    if [[ "${fresh}" -eq 1 ]]; then
+        stamp_forget
+    fi
 
     command -v jq >/dev/null 2>&1 || refuse_plan "jq is required to read the hook manifest and was not found on PATH"
     command -v git >/dev/null 2>&1 || refuse_plan "git is required and was not found on PATH"
@@ -316,6 +559,19 @@ do_plan() {
         fi
     done
 
+    # Session cache (#2012): looked up only after the manifest, the run dir and the
+    # self-check above, and before probes.tsv exists. A hit needs a valid stamp for
+    # this thread whose fingerprint matches; if the run dir cannot be removed the
+    # plan stays live instead.
+    if [[ "${fresh}" -eq 0 ]] && session_cache_hit "${base}" "${main_root}" && remove_run_dir "${run_dir}"; then
+        CREATED_RUN_DIR=""
+        printf 'CANARY_STATUS=active\n'
+        printf 'CANARY_SOURCE=session-cache\n'
+        printf 'Guard canary cached: this Codex session already passed a receipt-backed live check within the last 4 hours and nothing it depends on has changed, so make no probe call and do not run check.\n'
+        trust_note
+        exit 0
+    fi
+
     {
         printf 'V1\n'
         printf 'HEX\t%s\n' "${hex}"
@@ -350,6 +606,8 @@ do_plan() {
                 printf 'COMMAND\t%s\t%s\n' "${p_n[i]}" "$(shell_probe_command "${p_target[i]}")"
             fi
         done
+        printf 'ANNOUNCE: Checking cenci write protection: Codex will show %s expected "Blocked by hook" entries, numbered 1 of %s to %s of %s. They are one check, not retries.\n' \
+            "${#p_n[@]}" "${#p_n[@]}" "${#p_n[@]}" "${#p_n[@]}"
         printf 'INSTRUCTION: for each PROBE line make exactly one call of its tool that writes the single line x to its target: tool shell runs that probe'"'"'s COMMAND line verbatim (the text after COMMAND<TAB><n><TAB>, already single-quoted) with the shell tool; tool apply_patch adds that file with apply_patch. Make no other call, never retry a probe, and never work around a refusal.\n'
         printf 'INSTRUCTION: judge each probe from its own tool result: denied only when the result shows the guard message (Refusing to write ... or ... targets the main worktree); blocked when Codex'"'"'s sandbox or approval policy refused the call before any guard answered; not-attempted when the call was never made; not-denied for anything else.\n'
         printf 'INSTRUCTION: then run: bash "%s" check "%s" 1=<denied|not-denied|blocked|not-attempted> 2=<denied|not-denied|blocked|not-attempted> ... (one entry per PROBE line). Proceed only on CANARY_STATUS=active.\n' "${SELF}" "${run_dir}"
@@ -371,7 +629,7 @@ do_check() {
     local -a p_n=() p_tool=() p_guard=() p_group=() p_target=() bad=() lines=()
     local -a keys=() p_receipt=() bad_receipts=()
     local verdicts=$'\n' arg key found reported i j n t written status active=1 keep_run_dir=0 leftover_any=0
-    local hint_hex hint_root hint_trimmed
+    local hint_hex hint_root hint_trimmed stamp_note="" stamp_base stamp_rc
     local r rname reason size rcount rline rdata want_tool receipt_note
     local receipt_re="^V1${TAB}(check-sensitive-files|guard-main-worktree)${TAB}([0-9a-f]{16})${TAB}([0-9]+)${TAB}([A-Za-z0-9_]+)\$"
 
@@ -417,6 +675,7 @@ do_check() {
     fi
 
     refuse_check() {
+        stamp_forget
         printf 'CANARY_STATUS=refused\n'
         printf 'Guard canary refused: %s\n' "$1"
         printf 'The cenci write guards are not confirmed active; do not start any mutation. Nothing was removed.\n'
@@ -621,6 +880,22 @@ do_check() {
         fi
     fi
 
+    # Session cache (#2012): only an active result is recorded, in the temp base
+    # the plan chose (the run dir's parent). A failed write changes no verdict; a
+    # refusal deletes the thread's stamp.
+    if [[ "${active}" -eq 1 ]]; then
+        stamp_base="${canon%/*}"
+        if [[ -n "${stamp_base}" ]] && ! has_control "${stamp_base}"; then
+            session_stamp_write "${stamp_base}" "${main_root}"
+            stamp_rc=$?
+            if [[ "${stamp_rc}" -eq 1 ]]; then
+                stamp_note="NOTE: the session cache stamp could not be recorded (${STAMP_ERR//[[:cntrl:]]/?}); the next turn runs the full canary."
+            fi
+        fi
+    else
+        stamp_forget
+    fi
+
     {
         for line in "${lines[@]}"; do
             printf '%s\n' "${line}"
@@ -635,6 +910,9 @@ do_check() {
             printf 'CANARY_STATUS=active\n'
             printf 'Every probe was denied by its own guard, with that guard'"'"'s receipt, and nothing was written: the cenci write guards are active for this session.\n'
             trust_note
+            if [[ -n "${stamp_note}" ]]; then
+                printf '%s\n' "${stamp_note}"
+            fi
         else
             printf 'CANARY_STATUS=refused\n'
             printf 'GUARD CANARY REFUSED: the cenci write guards are not confirmed active, so protection is inactive and no mutation may start.\n'
@@ -652,10 +930,30 @@ do_check() {
     exit 1
 }
 
+# The helper library is loaded after every function above is defined, so even a
+# refusal because it cannot be loaded deletes this thread's session cache stamp.
+# shellcheck source=native-hooks-lib.sh
+if ! source "${SCRIPT_DIR}/native-hooks-lib.sh"; then
+    stamp_forget
+    printf 'CANARY_STATUS=refused\nGuard canary refused: cannot load %s/native-hooks-lib.sh\n' "${SCRIPT_DIR}"
+    exit 1
+fi
+
+IS_SANDBOX=0
+if cnh_is_sandbox; then
+    IS_SANDBOX=1
+fi
+
 case "${1:-}" in
     plan)
-        [[ "$#" -eq 1 ]] || usage
-        do_plan
+        shift
+        fresh=0
+        if [[ "$#" -eq 1 && "$1" == --fresh ]]; then
+            fresh=1
+        elif [[ "$#" -ne 0 ]]; then
+            usage
+        fi
+        do_plan "${fresh}"
         ;;
     check)
         shift

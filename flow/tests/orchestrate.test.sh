@@ -139,11 +139,22 @@ class Sandbox(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.env = {"PATH": f"{self.root}:/usr/bin:/bin", "HOME": str(self.root),
+                    "HC_TERMINAL_ID": "t7", "HC_TERMINAL_SOCKET": str(self.root / "core.sock"),
                     "OPENAI_API_KEY": "fixture-value-never-in-argv",
                     "CONTEXT7_API_KEY": "unrelated-fixture-value"}
         # Homebrew and other installations can keep jq outside /usr/bin.
         (self.root / "jq").symlink_to(shutil.which("jq"))
         subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        # Isolate the access matrix here. orchestrate-herdr.test.sh exercises
+        # real registration with the Core terminal and both sandbox clients.
+        registry = self.root / "node"
+        registry.write_text("""#!/bin/sh
+set -eu
+[ "$2" = register ] && [ "$3" = 42 ] && [ "$4" = refine ] &&
+  [ "$6" = herdr ] && [ "$HC_SOCKET" = "$HC_TERMINAL_SOCKET" ] || exit 1
+printf '%032d' 1
+""")
+        registry.chmod(0o700)
         fake = self.root / "cenci"
         fake.write_text("""#!/bin/bash
 set -eu
@@ -167,9 +178,11 @@ esac
             "credentialSources": [{"type": "azure", "staged": False, "probe": "missing"}],
         }
 
-    def launch(self, *args, success=True, cwd=None, **extra):
+    def launch(self, *args, success=True, cwd=None, routed=True, **extra):
         calls = self.root / "calls"
         calls.write_text("")
+        if routed:
+            args += ("42", "refine")
         result = subprocess.run(["bash", launcher, *args], cwd=cwd or self.root,
                                 env={**self.env, "AUDIT": json.dumps(self.audit), **extra},
                                 text=True, capture_output=True)
@@ -334,6 +347,13 @@ esac
         for args in (("unknown", "standard"), ("codex", "--shell"), ("claude", "standard", "extra")):
             self.assertFalse(self.launch(*args, success=False))
 
+    def test_refuse_unbound_and_non_herdr_launch_before_open(self):
+        for client in ("claude", "codex"):
+            self.audit["agent"] = client
+            self.assertFalse(self.launch(client, "standard", routed=False, success=False))
+            self.assertFalse(self.launch(client, "standard", HC_TERMINAL_ID="", success=False))
+            self.assertFalse(self.launch(client, "standard", HC_TERMINAL_SOCKET="relative", success=False))
+
     def test_require_the_main_checkout_even_when_audit_would_match(self):
         def git(*args):
             subprocess.run(["git", *args], cwd=self.root, env=self.env, check=True, capture_output=True)
@@ -347,7 +367,7 @@ esac
             self.assertFalse(self.launch("codex", "standard", success=False, cwd=directory))
 
     def test_launch_error_returns_to_the_operator_without_a_second_attempt(self):
-        result = subprocess.run(["bash", launcher, "codex", "standard"], cwd=self.root,
+        result = subprocess.run(["bash", launcher, "codex", "standard", "42", "refine"], cwd=self.root,
                                 env={**self.env, "AUDIT": json.dumps(self.audit), "OPEN_EXIT": "17"})
         self.assertEqual(result.returncode, 17)
         self.assertEqual((self.root / "calls").read_text().splitlines(),

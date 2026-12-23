@@ -151,6 +151,19 @@ GUARD CANARY REFUSED: the cenci write guards are not confirmed active, so protec
 Likely cause: the cenci hooks are pending or untrusted in Codex, and Codex skips pending hooks. Review and enable them with /hooks, then rerun this workflow.
 ```
 
+### Session cache: `CODEX_THREAD_ID` (#2012)
+
+`codex/guard-canary.sh` keys its per-thread cache on `CODEX_THREAD_ID`. The deterministic suite
+fixes the variable itself; what a real Codex exports is not recorded yet, so the cache's
+assumptions about it are a pending native run, and the native runner always calls `plan --fresh`
+so it never depends on them.
+
+| Observation | Expected | Result |
+|---|---|---|
+| `CODEX_THREAD_ID` is present in the environment of shell tool calls | present | pending native run |
+| It is stable across turns of the same thread (including `persist` then `apply` in one session) | same value | pending native run |
+| It is distinct per thread (two sessions, a resumed thread, a nested Codex) | distinct values; a nested Codex inherits its parent's | pending native run |
+
 ## Payload cwd, hook pwd and effective cwd
 
 | Way | Payload cwd | Hook pwd | Effective cwd | `workdir` in `tool_input` |

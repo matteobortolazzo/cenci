@@ -8,13 +8,22 @@ refuse() {
   exit 1
 }
 
-[[ $# == 2 ]] || refuse "expected a client and an access choice"
+[[ $# == 4 ]] || refuse "use route.mjs open with a bound target and stage"
 case $1 in
   claude) shortcut=cf ;;
   codex) shortcut=xa ;;
   *) refuse "expected claude or codex" ;;
 esac
 [[ -z ${CENCI_SANDBOX:-} ]] || refuse "already in a sandbox"
+[[ ${HC_TERMINAL_ID:-} =~ ^t[a-z0-9]+$ && ${HC_TERMINAL_SOCKET:-} == /* ]] ||
+  refuse "missing Herdr Core terminal"
+# Core supplies the PTY environment. Discard a previous launch's identity
+# before the audit so it sees the same runtime selection as cenci open.
+unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_RUN_LAUNCH_ID CENCI_LAUNCH_ID
+# A desktop Core server can start with only the system PATH.
+if ! command -v herdr-core >/dev/null && [[ ${HOME:-} == /* && -x $HOME/.local/bin/herdr-core ]]; then
+  export PATH="$PATH:$HOME/.local/bin"
+fi
 root="$(pwd -P)" || refuse "cannot resolve checkout"
 common="$(git rev-parse --path-format=absolute --git-common-dir)" || refuse "cannot resolve repository"
 [[ $common == "$root/.git" ]] || refuse "start at the main checkout root"
@@ -87,5 +96,9 @@ verdict="$(
 )" || refuse "sandbox audit failed"
 [[ $verdict == ready ]] || refuse "$verdict"
 
-# A blank interactive client lets the operator verify the prompt first.
+# The coordinator verifies this interactive client before sending the workflow.
+CENCI_RUN_LAUNCH_ID="$(HC_SOCKET="$HC_TERMINAL_SOCKET" node "${BASH_SOURCE[0]%/*}/route.mjs" register "$3" "$4" "$1" herdr)" ||
+  refuse "worker assignment refused"
+[[ $CENCI_RUN_LAUNCH_ID =~ ^[0-9a-f]{32}$ ]] || refuse "invalid launch identity"
+export CENCI_RUN_LAUNCH_ID
 exec cenci open "$shortcut"

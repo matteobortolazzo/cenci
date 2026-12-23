@@ -49,7 +49,9 @@ list (a shell probe runs its `COMMAND` line verbatim), judge each from its own t
 when the guard's message shows; blocked when Codex's sandbox or approval policy refused the call
 before any guard answered; not-attempted when the call was never made; otherwise not-denied), then run the
 `check` command it prints (`bash "${PLUGIN_ROOT}/codex/guard-canary.sh" check <run-dir> <n>=denied|not-denied|blocked|not-attempted…`).
-A probe counts as denied only with the guard's own receipt. Arm only on `CANARY_STATUS=active`. On `CANARY_STATUS=refused` (or when `plan` cannot run), do not arm:
+A probe counts as denied only with the guard's own receipt. The `plan` output decides: `PROBE` lines mean probe, and a `plan` that prints
+`CANARY_STATUS=active` with `CANARY_SOURCE=session-cache` means make no probe and run no `check`; never reuse a status remembered from an
+earlier turn, and run `plan --fresh` after a resume, a compaction, `/hooks` or a plugin update. Arm only on `CANARY_STATUS=active`. On `CANARY_STATUS=refused` (or when `plan` cannot run), do not arm:
 report the helper's text, which names pending or untrusted hooks as the likely cause and points to
 `/hooks`, plus any `LEFTOVER:` path to remove by hand. In a sandbox session the output labels trust
 "hook trust bypassed by launcher (explicit flag)"; cenci never changes hook trust. This check covers

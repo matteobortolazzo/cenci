@@ -2,6 +2,10 @@
 
 Read this file only when Phase 9 starts.
 
+Recheck **Worker assignment** from `implement/SKILL.md` for every ticket,
+including retries, before the first publication write. Return to the
+coordinator without mutation if the binding changed or cannot be verified.
+
 On any draft recovery, perform the read-only identity and ownership checks
 in **Draft safeguards** below before the first write, including before
 rebase, grant changes or parent reconciliation. Every publication gate still
@@ -759,6 +763,15 @@ the required full read. Runs without acceptance skip this recheck, unless the pa
 
 **Pending-row hold before arming.** When the `## PR` section's pending-row hold applied (`pending-pr=<k>` above zero, or the verdict file absent or unreadable), run `accepted-size-hold.sh "<owner>/<repo>" "<ticketId>" --reason pending-rows --pr "<pr>"` before arming, with the same `hold=verified` requirement and the same rule that nothing restores `automerge:ok`. A non-zero exit stops before arming and before the Labels transition, and is reported as `automerge hold not verified`. `$RUN_DIR` is gone after Cleanup, so use the decision made at the `## PR` step of this same entry, which stays in hand because every entry restarts at Rebase; if it is somehow not in hand, hold.
 
+**Herdr coordinator return.** For a bound non-draft ticket, including recovery,
+repeat the assignment check and require the same run. After both hold
+rechecks above, verify the open PR, actual head and source link. Report the
+URL, head, holds and existing supervision to the active foreground coordinator.
+On this path never arm or recommend arming. Preserve any existing supervisor.
+If transfer or verification fails, report the PR and stop before labeling.
+On verified transfer go directly to **Labels**, verify the transition and
+report any failure. Only standalone runs use the arm instructions below.
+
 **Resume check — before arming.** This entry did not create the PR when it reached this step through the `## PR` step's "already exists" recovery or its "Created, continue" recovery: an earlier attempt opened the PR and may already have armed it. A fresh `gh pr create` from this entry cannot have a supervisor yet, so it skips this check and goes to step 1. On a recovery path, first verify the PR: run `gh pr view <branch> --json url,number,state` and continue only when it succeeds with a non-empty url and number and `state` `OPEN`. A PR that cannot be verified is never armed; report the not-watched form below with the reason "PR could not be verified". The number to arm always comes from this entry's own `gh pr create` or `gh pr view` result, never from a recorded URL alone, and no second PR is created — the single-PR rule (`## PR`'s **Single-deliverable invariant**) holds on every re-entry. Then read the supervision status as its own call: `cenci babysit status <pr-number> --json`. When the command exits 0, its output decodes as one JSON object, `supervision.state` is `confirmed` and `supervisorLive` is `true`, a live `confirmed` supervision already watches this PR: skip steps 1 to 3 and report the watched form below. Any other result — a non-zero exit, undecodable output, any other state, or a `supervisorLive` that is not `true` — goes on to step 1; the arm's own `duplicate` and `pending` outcomes still keep a second supervisor from starting.
 
 1. **Resolve the interval.** The watch cadence is the optional `babysitInterval` field in `.cenci/config.json`, resolved with the shared resolver — top-level for a single-repo, or the affected project's value in a monorepo. Pass the single affected project slug when one was resolved at Phase 2's Baseline Gate Check (the same `projects[].slug` used for the baseline gate); otherwise resolve top-level with no slug argument:
@@ -809,7 +822,9 @@ Relay the `reason` exactly as the CLI printed it — never re-derive or re-word 
 For a verified draft handoff, this remains the last action after cleanup,
 hold rechecks and the deliberate skip of supervision. Report the handoff
 before the transition because no supervisor protects the window. Verify
-the actual labels on the host before transfer. The ordering explanation
+the actual labels on the host before transfer. For **Herdr coordinator return**
+confirm foreground oversight first, then have the coordinator verify these
+labels even if the worker exits during board cleanup. The ordering explanation
 below otherwise applies to ordinary supervised publication.
 
 This is the **final** Phase-9 action — moved here, after `## Cleanup` and `## Babysit` above, instead of its old position right after `## PR` (#924). Ordering matters: `cenci babysit`'s close guard only blocks a `cenci close` once a supervisor state file names this ticket's closing PR, and moving this label swap ahead of arming left a window — sometimes minutes wide — where `Working` had already flipped to `In Review` with no supervisor yet live to stop lazyboards' `cleanup: "cenci close {number}"` from reaping the ticket's agent window mid-flight. Doing the label swap last closes that window: by the time this step runs, `## Babysit` above has already armed the supervisor (or reported why it could not), so the guard is live before this transition can ever fire a board-cleanup pass against this ticket. This proceeds regardless of `## Babysit`'s own arm outcome — a `pending` arm may already have written an `arming` state file that the close guard counts, while a `refused` or `unknown` arm may have written none, in which case the guard fails open exactly as it did before this ticket, same as any other not-yet-armed PR; this step never blocks on, or retries against, `## Babysit`'s result.

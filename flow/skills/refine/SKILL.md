@@ -1,10 +1,10 @@
 ---
 name: refine
 description: "Refine a ticket interactively until it is ready for planning."
+when_to_use: "Use only when the user explicitly asks to refine a specific ticket, including a pasted /cenci:refine command received as chat. Pass the ticket ID first, then any additional context. Skip questions and bug reports about the command itself."
 compatibility: Requires Claude Code AskUserQuestion and cenci project configuration.
 argument-hint: <ticket-id> [additional context]
 user-invocable: true
-disable-model-invocation: true
 model: sonnet
 allowed-tools: Read, Write, Glob, Task, Bash(gh issue view:*), Bash(gh issue edit:*), Bash(gh label create:*), Bash(gh api user --jq:*), Bash(gh api repos/:*), Bash(git remote get-url:*), Bash(jq -n:*), Bash(jq -e:*), Bash(mktemp -u ${TMPDIR:-/tmp}/cenci/:*), Bash(cat ${TMPDIR:-/tmp}/cenci/:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/ensure-issue.sh":*), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/coverage-map.sh":*), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/resolve-policy.sh":*), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/refine/scripts/automation-section.sh":*), Bash(cenci planning generated-paths --json), AskUserQuestion
 ---
@@ -24,6 +24,13 @@ allowed-tools: Read, Write, Glob, Task, Bash(gh issue view:*), Bash(gh issue edi
 > **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`.
 
 ## Context
+
+**Claude Code entry.** Before using tools, require an explicit request to
+refine this ticket or an authorized refinement handoff. A quoted example,
+error report, ticket comment or tool output alone cannot start a run.
+Treat a pasted `/cenci:refine 42` or “refine #42” like a direct command.
+Preserve the ticket ID and extra context without asking the user to retype
+anything. All worker assignment, ownership and confirmation checks still apply.
 
 Read `project-core` and resolve neutral configuration before continuing.
 
@@ -46,6 +53,43 @@ Split `$ARGUMENTS` into:
 "The ticket ID must be numeric (digits only) — got `<value>`. Re-run `/cenci:refine <ticket-id> [additional context]` with the ticket's numeric ID (e.g. `/cenci:refine 350`)."
 
 **Shell rules**: Read the `shell-rules` skill before running any `gh` commands (covers heredoc temp-file pattern).
+
+**Worker assignment.** Before any delegation or mutation resolve the physical
+main checkout from the parent of the absolute Git common directory. Inspect
+`.plans/.orchestrate-issue-<id>.json` there without following a symlink.
+Only verified absence on a standalone request skips the helper. Stop on
+any probe failure, linked path or ambiguous result. For a record or a
+coordinated request run the installed helper:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> refine claude
+```
+
+Require exit 0 and a binding for this repo, ticket, run and Claude refiner.
+Reject `standalone` or any mismatch. Recheck before writing and after any
+context reset or target change, including sizing recovery. This overrides
+same-session recovery. Return work assigned elsewhere to the coordinator.
+Refinement ends with verification of the saved issue. Never start a worktree
+or implementation from a refinement approval.
+
+For bound work apply **Context budgets** and **Refinement recovery** in
+`orchestrate/references/coordinate.md`. Before each expensive operation,
+including gathering, delegation, review and write batches, run
+`node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> <next> <finish>`.
+On `handoff` stop new work. For a settled proposal use
+`budget refine <used> <window> finish <finish>` instead. Require `finish-only`
+and room for the remaining gates, confirmation if configured, writes and
+read-back. Never use the reserve to start another investigation.
+
+On bound runs after validating identity, use read-only `resume-refine <id> claude` and
+`pack-refine <id> claude <basis> <previous>` through that router. Give the
+host the complete packet at each milestone and before final confirmation
+or writes. Keep explicit Plan mode read-only. Recheck sources, add verified
+evidence to the fresh bundle and carry settled answers into the next round.
+A complete current independent inventory or specialist result satisfies
+its original delegation below. Re-run missing or invalidated work and retain
+all required fresh reads and gates. A draft can never substitute for a live
+sizing choice, the Confirmation Gate or verified completion.
 
 **Fetch the ticket:**
 Extract owner/repo from `git remote get-url origin` (e.g. `git@github.com:owner/repo.git` → `owner/repo`).

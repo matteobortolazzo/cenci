@@ -62,7 +62,7 @@ if same_location; then
     elif common=$(git rev-parse --git-common-dir 2>/dev/null) &&
          [ -n "$common" ] && common=$(CDPATH='' cd -P -- "$common" 2>/dev/null && pwd -P); then
         if [ "$1" = codex ]; then
-            preflight=' Mutating cenci workflows must pass their own live canary where required.'
+            preflight=' Mutating cenci workflows must pass their own live canary where required. For cenci approved-plan.md follow codex-runtime. Persist only with verified context. Never implement from the attachment.'
         fi
         case "$common" in
             "$root/.git") scope='Configured main checkout. Edit only in a linked feature worktree under .worktrees/.' ;;

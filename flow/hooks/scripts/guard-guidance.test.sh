@@ -44,6 +44,7 @@ deliver() {
         [[ "$context" == *"sensitive"* && "$context" == *"absolute"* && "$context" == *"$edit"* && "$context" == *"$read"* ]] || fail "$event omits policy or alternative"
         if [[ "$client" == codex && "$context" == *"Configured"* ]]; then
             [[ "$context" == *"cenci workflows"* && "$context" == *"live canary"* ]] || fail "$event omits workflow preflight"
+            [[ "$context" == *"approved-plan.md"* && "$context" == *"Never implement from the attachment."* ]] || fail "$event omits approval boundary"
         fi
         printf '%s\n' "$context"
     done < <(jq -r --arg e "$event" --arg s "$source" '

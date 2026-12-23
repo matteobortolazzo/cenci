@@ -50,6 +50,20 @@ class Delegation(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertIn(rule, scope)
 
+    def test_default_decisions_are_distinct_from_human_authority(self):
+        scope = between(guide, "## Delegated decisions", "## Find the next action")
+        decisions = dict(re.findall(r"\| ([^|]+?) \| ([^|]+?) \|", scope))
+        for case, action in (("Routine choice", "Decide"),
+                             ("Eligible sizing or split", "Choose"),
+                             ("Human-only gate", "Recommend"),
+                             ("Unresolved material tradeoff", "Ask")):
+            self.assertTrue(decisions[case].startswith(action))
+        for client in ("SKILL.md", "codex.md"):
+            entry = between((skill / client).read_text(), "references/coordinate.md", "For **Open a worker**")
+            self.assertIn("Decide", entry)
+            self.assertIn("Codex for refinement", entry)
+            self.assertIn("Claude for all other", entry)
+
     def test_handoffs_do_not_turn_into_idle_waits(self):
         loop = between(guide, "## Keep the run moving", "## Open a worker")
         for rule in ("before every wait", "Answer the live question", "next observation",
@@ -118,40 +132,44 @@ class Supervision(unittest.TestCase):
             with self.assertRaises(ValueError):
                 between(source + "\nstart", "start", "end")
 
-    def test_client_launch_examples_limit_direct_pty(self):
+    def test_both_clients_use_bound_herdr_launch(self):
         for client in ("SKILL.md", "codex.md"):
-            with self.subTest(client=client):
-                launch = between((skill / client).read_text(), "For **Open a worker**", "Give the worker the **L stories**")
-                self.assertIn("tmux for any stage that can arm `babysit`", launch)
-                self.assertIn("direct PTY example is for refinement only", launch)
+            launch = between((skill / client).read_text(), "For **Open a worker**", "Give the worker the **L stories**")
+            self.assertIn("Herdr Core", launch)
+            self.assertIn("route.mjs", launch)
+            self.assertIn("**Start and verify the worker**", launch)
+            self.assertIn("sandbox", launch)
+            self.assertIn("on the host", launch)
+            self.assertNotIn("tmux", launch)
 
-    def test_choose_the_terminal_before_work_can_auto_arm(self):
-        opening = between(guide, "## Open a worker", "## Answer the live question")
-        for rule in ("direct PTY only for a stage that cannot arm `babysit`",
-                     "before sending the workflow", "ticket implementation",
-                     "lean planning", "fresh apply", "recovery",
-                     "dedicated window", "live, ungrouped session",
-                     "trusted socket", "user can attach", "hand off before launch"):
-            with self.subTest(rule=rule):
-                self.assertIn(rule, opening)
+    def test_coordinator_owns_the_first_turn_and_recovers_without_replay(self):
+        start = between(guide, "## Start and verify the worker", "## Answer the live question")
+        for rule in ("cenci open", "blank prompt", "unsent", "send", "unconfirmed",
+                     "same handle", "before opening another", "never replay", "human-only",
+                     "working", "turn-advanced", "workflow-specific", "independent"):
+            self.assertIn(rule, start.lower())
+        self.assertIn("**Start and verify the worker**",
+                      between(guide, "## Keep the run moving", "## Open a worker"))
 
-    def test_sandbox_arm_requires_the_matching_launch_even_on_reuse(self):
-        opening = between(guide, "## Open a worker", "## Answer the live question")
-        for rule in ("reuse of an existing worker", "`TMUX_PANE`", "`CENCI_TMUX_SOCKET`", "`CENCI_LAUNCH_ID`",
-                     "before publication or arm", "never fabricate", "stop the transition and hand off to the host"):
-            with self.subTest(rule=rule):
-                self.assertIn(rule, opening)
+    def test_live_identity_and_recovery_before_input(self):
+        opening = between(guide, "## Open a worker", "## L stories")
+        for rule in ("before publication", "reuse", "verified", "foreground", "identity",
+                     "herdr-core attach", "herdr-core send", "never fabricate", "changed"):
+            self.assertIn(rule, opening)
+        self.assertNotIn("tmux", opening)
 
-    def test_verified_target_is_bound_to_the_host_arm(self):
+    def test_pending_approvals_keep_loop_alive(self):
+        loop = between(guide, "## Keep the run moving", "## Open a worker")
+        for rule in ("do not end the turn", "dispatch is disabled", "poll", "independent",
+                     "await-human-apply", "resume automatically"):
+            self.assertIn(rule, loop)
+
+    def test_no_new_tmux_supervisor_needed(self):
         step = between(guide, "4. **Supervise.**", "5. **Merge.**")
         self.assertIn("explicit no-supervisor response", step)
-        self.assertIn("from a verified host tmux pane", step)
-        commands = re.findall(r"`(cenci babysit <pr> --agent [^`]+)`", step)
-        self.assertEqual(len(commands), 1)
-        self.assertEqual(shlex.split(commands[0]), [
-            "cenci", "babysit", "<pr>", "--agent", "<agent>", "--session", "<session>",
-            "--tmux-socket", "<socket>", "--json",
-        ])
+        self.assertIn("foreground", step)
+        self.assertIn("Herdr", step)
+        self.assertNotIn("--tmux-socket", step)
 
     def test_watching_and_repair_are_separate(self):
         step = between(guide, "4. **Supervise.**", "5. **Merge.**")
@@ -159,7 +177,7 @@ class Supervision(unittest.TestCase):
                      "`pending`", "`unknown`", "`refused`", "live host status",
                      "`confirmed` and `duplicate`", "do not prove a repair target",
                      "`where`", "`supervisorLive` true", "`supervision.state` of `confirmed`",
-                     "`supervision.generation` matching the original arm", "session and socket",
+                     "`supervision.generation` matching the original arm", "original target",
                      "A duplicate keeps the earlier target", "Never race an in-flight arm",
                      "`launch target missing`", "observe only", "never reset or re-arm"):
             with self.subTest(rule=rule):
