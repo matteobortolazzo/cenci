@@ -1225,6 +1225,8 @@ if require_content PHASE1_CONTENT "${PHASE1_PLAN}" "phase-1-plan.md"; then
       "phase-1-plan.md (## Lean Approval Path) must drop the open-ended ambiguous-result case (#2030)"
     assert_pin_with_self_check "${LEAN_DRAFT_BLOCK}" 'An empty `compgen -G` result with exit status 1 and no error output is likewise a pass, not a failed call.' \
       "phase-1-plan.md (## Lean Approval Path) must pass an empty compgen result only on exit 1 with no error output (#2030)"
+    assert_pin_with_self_check "${LEAN_1131}" 'Empty output with exit status 1 and no error output (`compgen -G` found no match) means no plan file exists yet for this ticket at all' \
+      "phase-1-plan.md (## Lean Approval Path) must require exit 1 with no error output before reading an empty probe as no plan file (#2030)"
     assert_pin_with_self_check "${LEAN_DRAFT_BLOCK}" 'Any other exit status with no file names (127 when the shell has no `compgen`), or an error message, is a call that cannot be run.' \
       "phase-1-plan.md (## Lean Approval Path) must treat any other empty compgen result as a call that cannot be run (#2030)"
     assert_pin_with_self_check "${LEAN_DRAFT_BLOCK}" 'Never treat an inconclusive check as "absent": treat the draft as **present** and fall through to `## New Plan`' \
