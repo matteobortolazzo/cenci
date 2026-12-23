@@ -6,6 +6,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -130,6 +134,16 @@ const lostSupervisorPID = 4_100_000
 // whose owner is gone, as a supervisor that died leaves it (#1850), in the state
 // directory the forwarded API uses.
 func SeedLostSupervisionForTest(repo, pr string) error {
+	return SeedConfirmedSupervisionForTest(repo, pr, lostSupervisorPID, "5")
+}
+
+// SeedConfirmedSupervisionForTest writes a confirmed supervision record of (repo, pr)
+// whose owner is pid with start as its recorded start time (#1851): a pid and start
+// that no process holds seeds a supervisor that died, a live process's pid with
+// another start time seeds a reused pid, and its own start time a live owner. The
+// requester is the owner itself, never this process. It writes in the state
+// directory the forwarded API uses.
+func SeedConfirmedSupervisionForTest(repo, pr string, pid int, start string) error {
 	dir, err := stateDir("")
 	if err != nil {
 		return err
@@ -140,11 +154,82 @@ func SeedLostSupervisionForTest(repo, pr string) error {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		return err
 	}
-	gone := procID{PID: lostSupervisorPID, Start: "5"}
+	owner := procID{PID: pid, Start: start}
 	sup := openSupervision(dir)
-	_, rec, err := sup.request(repo, pr, originOf("", gone), gone)
+	_, rec, err := sup.request(repo, pr, originOf("", owner), owner)
 	if err != nil {
 		return err
 	}
-	return sup.confirm(repo, pr, rec.Generation, gone)
+	return sup.confirm(repo, pr, rec.Generation, owner)
+}
+
+// SetSupervisionClockForTest replaces the clock behind every record write, the arming
+// grace and the recovery's retry delays (#1851) and returns a function that restores
+// the previous one, so a test steps through a retry delay without waiting for it.
+func SetSupervisionClockForTest(now func() time.Time) (restore func()) {
+	original := supervisionNow
+	supervisionNow = now
+	return func() { supervisionNow = original }
+}
+
+// OwnerChecks is what CountOwnerChecksForTest counted since it was installed.
+type OwnerChecks struct {
+	// Total is every comparison of a file's owner with the uid. A read of a babysit
+	// state file makes two (the path, then the opened file), a read of a supervision
+	// record or a recovery attempt file one (the path).
+	Total int
+	// StateFiles is the babysit state files actually opened and read: each is counted
+	// once, at the check of its opened file.
+	StateFiles int
+	// Records is the supervision record and attempt files read, each counted at the
+	// check of its path. A file that does not exist is checked by nothing.
+	Records int
+	// Polling is the owner checks made inside the confirmation wait, whose poll loop
+	// runs as often as the child's start time allows. They are counted here and in none
+	// of the three fields above, which stay deterministic.
+	Polling int
+}
+
+// CountOwnerChecksForTest counts the owner checks behind every read of the babysit
+// state directory (#1851) without changing any answer, and returns the counts so far
+// and a function that restores the previous check. The refinements classify each
+// check by the function that made it (trustedFile for a path check, readStateBytesStrict
+// for the opened-file check of a state file, defaultAwaitConfirmation anywhere up the
+// stack for the poll), so a rename makes the refined counts read zero and an exact-count
+// test fail rather than pass.
+func CountOwnerChecksForTest() (read func() OwnerChecks, restore func()) {
+	original := supervisionUID
+	var total, states, records, polling atomic.Int64
+	supervisionUID = func() int {
+		pcs := make([]uintptr, 24)
+		n := runtime.Callers(2, pcs)
+		var stack []string
+		frames := runtime.CallersFrames(pcs[:n])
+		for {
+			f, more := frames.Next()
+			stack = append(stack, f.Function)
+			if !more {
+				break
+			}
+		}
+		switch {
+		case slices.ContainsFunc(stack, func(fn string) bool { return strings.HasSuffix(fn, ".defaultAwaitConfirmation") }):
+			polling.Add(1)
+		case strings.HasSuffix(stack[0], ".readStateBytesStrict"):
+			total.Add(1)
+			states.Add(1)
+		case strings.HasSuffix(stack[0], ".trustedFile"):
+			total.Add(1)
+			if len(stack) < 2 || !strings.HasSuffix(stack[1], ".readStateBytesStrict") {
+				records.Add(1)
+			}
+		default:
+			total.Add(1)
+		}
+		return original()
+	}
+	read = func() OwnerChecks {
+		return OwnerChecks{Total: int(total.Load()), StateFiles: int(states.Load()), Records: int(records.Load()), Polling: int(polling.Load())}
+	}
+	return read, func() { supervisionUID = original }
 }

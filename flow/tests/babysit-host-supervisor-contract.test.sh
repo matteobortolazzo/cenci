@@ -782,5 +782,190 @@ if [[ -n "${P9_CONTENT}" ]]; then
     "phase-9-pr.md (P15: no 're-arm it by hand' advice)"
 fi
 
+# =====================================================================
+# 8. (P39, P40, P46 of #1851) Daemon recovery replaces the manual re-arm,
+# promising no more than the code keeps (it acts only on an eligible record;
+# watch/internal/daemon/armspawn.go `armWaitReply`). Every assertion is bound
+# to the bullet, sentence, row or paragraph carrying the instruction, so text
+# elsewhere cannot satisfy it; an empty extraction fails the positive asserts.
+# All restatement sites move together (flow/docs/skill-authoring.md, #979).
+# =====================================================================
+
+# assert_no_promise <text> <label> — no unconditional "the daemon recovers
+# it" and no "arm by hand now" claim for an outcome that guarantees neither.
+assert_no_promise() {
+  local text="$1" label="$2" phrase
+  for phrase in "recovery scan restarts" "will recover" "will restart" "recovers it" \
+    "is recovered" "restarts a lost supervisor" "restarts a recorded supervisor" \
+    "arm by hand now" "always re-arm" "always arm"; do
+    assert_not_contains "${text}" "${phrase}" "${label} (makes no unconditional recovery promise)"
+  done
+}
+
+# assert_status_views <text> <label> — both status views are named.
+assert_status_views() {
+  local text="$1" label="$2"
+  assert_contains "${text}" "cenci babysit status <pr" "${label} (names cenci babysit status)"
+  assert_contains "${text}" '`babysit recovery:` line of `cenci status`' "${label} (names the recovery line of cenci status)"
+}
+
+# assert_recovery_pointer <sentence> <label> — the sentence points to daemon
+# recovery with no manual arm or arm command, states that recovery needs an
+# eligible supervision record and makes no recovery promise.
+assert_recovery_pointer() {
+  local text="$1" label="$2"
+  assert_contains "${text}" "daemon recovery" "${label} (points to daemon recovery)"
+  assert_contains "${text}" "no manual arm" "${label} (gives no manual arm)"
+  assert_contains "${text}" "eligible supervision record" "${label} (recovery needs an eligible supervision record)"
+  assert_not_contains "${text}" "host tmux pane" "${label} (carries no host tmux pane arm)"
+  assert_not_contains "${text}" "--agent" "${label} (carries no arm command)"
+  assert_no_promise "${text}" "${label}"
+}
+
+# assert_host_arm <text> <arm-command> <label> — `refused`, unclassifiable
+# output and an unverified PR all keep the host tmux pane arm, after both
+# status views and never for a supervisor stopped on purpose.
+assert_host_arm() {
+  local text="$1" command="$2" label="$3" phrase
+  for phrase in '`refused`' "could not be classified" "unverified PR" "host tmux pane" \
+    "${command}" "no live or recovering supervision" "stopped on purpose"; do
+    assert_contains "${text}" "${phrase}" "${label} (keeps the host arm: ${phrase})"
+  done
+  assert_not_contains "${text}" "verified launch failure" "${label} (the arm is not narrowed to a verified launch failure)"
+}
+
+# 8a. phase-9-pr.md `## Babysit`: the three outcome bullets, the
+# unclassifiable-output paragraph and the not-watched report's last lines.
+FILE="${FLOW_DIR}/skills/implement/phases/phase-9-pr.md"
+if require_file P9_RECOVERY_CONTENT "${FILE}"; then
+  P9R_SECTION="$(extract_section "${P9_RECOVERY_CONTENT}" '## Babysit')"
+  P9R_STEP3="$(text_before "$(text_after "${P9R_SECTION}" '3. **Classify by the `outcome` key')" 'Then, report the terminal state')"
+  if [[ -z "${P9R_STEP3}" ]]; then
+    fail "phase-9-pr.md (#1851: ## Babysit has no step 3 classification text)"
+  else
+    P9R_PENDING="$(extract_line "${P9R_STEP3}" '- **`pending`**')"
+    assert_recovery_pointer "${P9R_PENDING}" "phase-9-pr.md (#1851 P40: the pending bullet)"
+    assert_status_views "${P9R_PENDING}" "phase-9-pr.md (#1851 P40: the pending bullet)"
+    P9R_UNKNOWN="$(extract_line "${P9R_STEP3}" '- **`unknown`**')"
+    assert_recovery_pointer "${P9R_UNKNOWN}" "phase-9-pr.md (#1851 P40: the unknown bullet)"
+    assert_status_views "${P9R_UNKNOWN}" "phase-9-pr.md (#1851 P40: the unknown bullet)"
+    P9R_REFUSED="$(extract_line "${P9R_STEP3}" '- **`refused`**')"
+    for phrase in "keeps the host arm" "no live or recovering supervision" "stopped on purpose"; do
+      assert_contains "${P9R_REFUSED}" "${phrase}" "phase-9-pr.md (#1851 P40: the refused bullet: ${phrase})"
+    done
+    assert_contains "$(extract_line "${P9R_STEP3}" 'Output that cannot be classified')" \
+      'on the Outcome line but keeps the host arm, as does an unverified PR' \
+      "phase-9-pr.md (#1851 P40: unclassifiable output and an unverified PR keep the host arm)"
+  fi
+  P9R_TAIL="$(extract_from "${P9R_SECTION}" '**Not-watched form**')"
+  P9R_CHECK="$(extract_line "${P9R_TAIL}" '> Check with')"
+  assert_status_views "${P9R_CHECK}" "phase-9-pr.md (#1851 P40: the not-watched report's check line)"
+  assert_contains "${P9R_CHECK}" 'on the host' "phase-9-pr.md (#1851: the recovery line is read on the host, a sandbox never prints it)"
+  assert_recovery_pointer "$(extract_line "${P9R_TAIL}" '> For a JSON `outcome` of `pending` or `unknown`')" \
+    "phase-9-pr.md (#1851 P40: the not-watched report's pending/unknown line)"
+  assert_host_arm "$(extract_line "${P9R_TAIL}" '> For `refused`')" 'cenci babysit <pr-number> --agent claude' \
+    "phase-9-pr.md (#1851 P40: the not-watched report's arm line)"
+fi
+
+# 8b. codex.md hand-off (hard-wrapped, so whitespace-normalized): the same
+# split, with the draft-handoff text untouched.
+FILE="${FLOW_DIR}/skills/implement/codex.md"
+if require_file CODEX_RECOVERY_RAW "${FILE}"; then
+  CODEX_RECOVERY_HANDOFF="$(text_after "$(normalize_ws "${CODEX_RECOVERY_RAW}")" "hand the open PR to the persistent supervisor")"
+  CODEX_RECOVERY_CHECK="$(text_before "$(text_after "${CODEX_RECOVERY_HANDOFF}" 'report "PR open, not being watched,"')" 'For a JSON `outcome`')"
+  assert_status_views "${CODEX_RECOVERY_CHECK}" "codex.md (#1851 P40: the follow-up checks)"
+  CODEX_RECOVERY_POINTER="$(text_before "$(text_after "${CODEX_RECOVERY_HANDOFF}" 'For a JSON `outcome` of `pending` or `unknown`')" 'For `refused`')"
+  assert_recovery_pointer "${CODEX_RECOVERY_POINTER}" \
+    "codex.md (#1851 P40: the pending/unknown hand-off sentence)"
+  CODEX_RECOVERY_ARM="$(text_before "$(text_after "${CODEX_RECOVERY_HANDOFF}" 'For `refused`')" 'Output that does not decode')"
+  assert_host_arm "\`refused\`${CODEX_RECOVERY_ARM}" 'cenci babysit <pr> --agent codex' \
+    "codex.md (#1851 P40: the refused hand-off sentence)"
+  assert_contains "$(text_after "${CODEX_RECOVERY_HANDOFF}" 'Output that does not decode')" 'is classified `unknown`' \
+    "codex.md (#1851 P40: unclassifiable output still reads unknown)"
+fi
+
+# 8c. babysit/SKILL.md `## Where the supervisor runs`: the same split, the
+# lost-supervisor sentence and the custom --state-dir hand re-arm (P46).
+FILE="${FLOW_DIR}/skills/babysit/SKILL.md"
+if require_file BABYSIT_RECOVERY_CONTENT "${FILE}"; then
+  BR_FLAT="$(normalize_ws "$(extract_section "${BABYSIT_RECOVERY_CONTENT}" '## Where the supervisor runs')")"
+  BR_POINTER="$(text_before "$(text_after "${BR_FLAT}" 'After `pending` or `unknown`')" 'After `refused`')"
+  assert_recovery_pointer "${BR_POINTER}" "babysit/SKILL.md (#1851 P40: the pending/unknown sentence)"
+  assert_status_views "${BR_POINTER}" "babysit/SKILL.md (#1851 P40: the pending/unknown sentence)"
+  BR_ARM="$(text_before "$(text_after "${BR_FLAT}" 'After `refused`')" 'A supervisor lost to a crash')"
+  assert_host_arm "\`refused\`${BR_ARM}" 'cenci babysit <pr> --agent <agent>' \
+    "babysit/SKILL.md (#1851 P40: the refused sentence)"
+  BR_LOST="$(text_before "$(text_after "${BR_FLAT}" 'A supervisor lost to a crash, restart or reboot')" '`cenci babysit stop <pr>` is forwarded')"
+  if [[ -z "${BR_LOST}" ]]; then
+    fail "babysit/SKILL.md (#1851 P40: the lost-supervisor sentence not found)"
+  else
+    assert_contains "${BR_LOST}" 'is restarted by the host daemon' \
+      "babysit/SKILL.md (#1851 P40: a lost supervisor is restarted by the host daemon)"
+    assert_contains "${BR_LOST}" 'when an eligible supervision record exists' \
+      "babysit/SKILL.md (#1851 P40: the restart needs an eligible supervision record)"
+    assert_contains "${BR_LOST}" 'custom `--state-dir` supervisor is re-armed by hand' \
+      "babysit/SKILL.md (#1851 P46: a custom --state-dir supervisor is still re-armed by hand)"
+  fi
+fi
+
+# 8d. implement/SKILL.md's hand-off sentence (a restatement site, #979).
+FILE="${FLOW_DIR}/skills/implement/SKILL.md"
+if require_file IMPLEMENT_RECOVERY_CONTENT "${FILE}"; then
+  IR_LINE="$(extract_line "${IMPLEMENT_RECOVERY_CONTENT}" '**Single-deliverable invariant**')"
+  assert_status_views "${IR_LINE}" "implement/SKILL.md (#1851 P40: the hand-off sentence)"
+  assert_contains "${IR_LINE}" 'A JSON `pending` or `unknown` goes to daemon recovery with no manual arm, which applies only when an eligible supervision record exists' \
+    "implement/SKILL.md (#1851 P40: pending and unknown take no manual arm and promise no recovery)"
+  assert_host_arm "$(text_after "${IR_LINE}" 'eligible supervision record exists')" 'the host arm command' \
+    "implement/SKILL.md (#1851 P40: the hand-off sentence)"
+  assert_not_contains "${IR_LINE}" 'as the check and the host arm command' \
+    "implement/SKILL.md (#1851 P40: the unconditional host arm command is gone)"
+  assert_no_promise "${IR_LINE}" "implement/SKILL.md (#1851 P40: the hand-off sentence)"
+fi
+
+# 8e. docs/autonomous-loop.md: the `not running` row (P39), the upgrade
+# paragraph (P39, P46) and the forwarded-arm paragraph.
+FILE="${REPO_ROOT}/docs/autonomous-loop.md"
+if require_file LOOP_RECOVERY_CONTENT "${FILE}"; then
+  LOOP_ROW="$(extract_line "${LOOP_RECOVERY_CONTENT}" '| `not running` |')"
+  if [[ -z "${LOOP_ROW}" ]]; then
+    fail "docs/autonomous-loop.md (#1851 P39: the \`not running\` status row not found)"
+  else
+    assert_contains "${LOOP_ROW}" "recovery scan restarts a lost supervisor only when an eligible supervision record exists" \
+      "docs/autonomous-loop.md (#1851 P39: the not running row names daemon recovery, conditional on an eligible record)"
+    assert_contains "${LOOP_ROW}" 'a stopped PR stays stopped' \
+      "docs/autonomous-loop.md (#1851 P39: the not running row never re-arms an explicit stop)"
+    assert_contains "${LOOP_ROW}" '`babysit recovery:` line of `cenci status`' \
+      "docs/autonomous-loop.md (#1851 P39: the not running row names the recovery line of cenci status)"
+    assert_not_contains "${LOOP_ROW}" 'cenci babysit <pr> --agent' \
+      "docs/autonomous-loop.md (#1851 P39: the not running row no longer re-arms by hand)"
+    assert_contains "${LOOP_ROW}" 'custom `--state-dir` supervisor is re-armed by hand' \
+      "docs/autonomous-loop.md (#1851 P46: the not running row keeps the custom --state-dir hand re-arm)"
+  fi
+  LOOP_UPGRADE="$(extract_line "${LOOP_RECOVERY_CONTENT}" 'After upgrading an existing runner')"
+  if [[ -z "${LOOP_UPGRADE}" ]]; then
+    fail "docs/autonomous-loop.md (#1851 P39: the upgrade paragraph not found)"
+  else
+    assert_contains "${LOOP_UPGRADE}" 'Stop and re-arm any named older PR supervisor with the updated binary' \
+      "docs/autonomous-loop.md (#1851 P46: the upgrade re-arm of an older-binary supervisor stays)"
+    assert_contains "${LOOP_UPGRADE}" 'left behind by a reboot in that standard state directory is restarted by the host daemon'"'"'s recovery scan when an eligible supervision record exists' \
+      "docs/autonomous-loop.md (#1851 P39: a reboot-orphaned supervisor in the standard directory is recovered by the daemon, given an eligible record)"
+    assert_contains "${LOOP_UPGRADE}" 'custom `--state-dir`' \
+      "docs/autonomous-loop.md (#1851 P46: the custom --state-dir guidance stays)"
+    assert_contains "${LOOP_UPGRADE}" 're-arm that supervisor by hand' \
+      "docs/autonomous-loop.md (#1851 P46: a custom --state-dir supervisor is still re-armed by hand)"
+  fi
+  LOOP_FORWARDED="$(extract_paragraph "${LOOP_RECOVERY_CONTENT}" '**Arming from a sandbox is forwarded, not local.**')"
+  if [[ -z "${LOOP_FORWARDED}" ]]; then
+    fail "docs/autonomous-loop.md (#1851 P40: the forwarded-arm paragraph not found)"
+  else
+    LOOP_FORWARDED_FLAT="$(normalize_ws "${LOOP_FORWARDED}")"
+    LOOP_POINTER="$(text_before "$(text_after "${LOOP_FORWARDED_FLAT}" 'For `pending` or `unknown`')" 'A `refused` arm')"
+    assert_recovery_pointer "${LOOP_POINTER}" "docs/autonomous-loop.md (#1851 P40: the pending/unknown sentence)"
+    assert_status_views "${LOOP_POINTER}" "docs/autonomous-loop.md (#1851 P40: the pending/unknown sentence)"
+    assert_host_arm "$(text_after "${LOOP_FORWARDED_FLAT}" 'A `refused` arm')"$' `refused`' 'the host arm command' \
+      "docs/autonomous-loop.md (#1851 P40: the forwarded-arm paragraph)"
+  fi
+fi
+
 echo "babysit-host-supervisor-contract.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

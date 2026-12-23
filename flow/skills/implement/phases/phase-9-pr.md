@@ -794,11 +794,11 @@ report any failure. Only standalone runs use the arm instructions below.
 
    - **`confirmed`** — the supervisor took its lock and is running. When `where` is `forwarded`, the arm request was forwarded from inside `cenci sandbox` to the host daemon (see the babysit skill's `## Where the supervisor runs` section): the supervisor runs on the host, never inside this sandbox.
    - **`duplicate`** — a live supervisor already watches this PR. Expected success: an earlier attempt already armed the watcher, and `cenci babysit` never starts a second supervisor for the same PR. Treat it like the "PR already exists" / "label already exists" cases earlier in this phase.
-   - **`pending`** — the arm was recorded, but the supervisor had not confirmed within the CLI's bounded wait. It may still come up, so do not claim it is watching; the follow-up is `cenci babysit status <pr-number>`.
-   - **`unknown`** — no usable receipt arrived, for example the host daemon did not respond before its deadline.
-   - **`refused`** — the arm was rejected, or the supervisor died before it confirmed.
+   - **`pending`** — the arm was recorded, but the supervisor had not confirmed within the CLI's bounded wait. It may still come up, so do not claim it is watching; the follow-up is `cenci babysit status <pr-number>` and the `babysit recovery:` line of `cenci status` on the host: daemon recovery, with no manual arm. Recovery applies only when an eligible supervision record exists.
+   - **`unknown`** — no usable receipt arrived, for example the host daemon did not respond before its deadline. Follow up through daemon recovery, with no manual arm: `cenci babysit status <pr-number>` and the `babysit recovery:` line of `cenci status` on the host. Recovery applies only when an eligible supervision record exists.
+   - **`refused`** — the arm was rejected, or the supervisor died before it confirmed. It keeps the host arm in the report below: only when both views show no live or recovering supervision, and never for a supervisor stopped on purpose.
 
-   Output that cannot be classified — stdout that does not decode as one JSON object, an object without an `outcome` key, an unrecognised value, or no output at all (an older `cenci` that rejects `--json` with exit 2, a missing binary, auth or network trouble) — is classified as `unknown`. None of these outcomes fails the phase: the PR already exists and is the pipeline's real deliverable, so a PR that is not being watched is reported, never retried here. No PR comment is posted for any outcome — this is terminal-output-only reporting.
+   Output that cannot be classified — stdout that does not decode as one JSON object, an object without an `outcome` key, an unrecognised value, or no output at all (an older `cenci` that rejects `--json` with exit 2, a missing binary, auth or network trouble) — is classified as `unknown` on the Outcome line but keeps the host arm, as does an unverified PR. None of these outcomes fails the phase: the PR already exists and is the pipeline's real deliverable, so a PR that is not being watched is reported, never retried here. No PR comment is posted for any outcome — this is terminal-output-only reporting.
 
 Then, report the terminal state using whichever of these two forms matches the classification above — never a single unconditional claim that the PR is being watched:
 
@@ -813,7 +813,9 @@ When `where` is `forwarded`, add one line stating the supervisor runs on the hos
 > PR #<pr-number> open, not being watched by babysit → <pr-url>
 > Outcome: <the `outcome` value; `unknown` for unclassifiable output; none for an unverified PR>
 > Reason: <the CLI's `reason` verbatim; for unclassifiable output the exit code and first stderr line; for an unverified PR "PR could not be verified">
-> Check with `cenci babysit status <pr-number>`; if it does not show a live `confirmed` supervision, arm from a host tmux pane: `cenci babysit <pr-number> --agent claude`
+> Check with `cenci babysit status <pr-number>` and the `babysit recovery:` line of `cenci status` on the host.
+> For a JSON `outcome` of `pending` or `unknown`: daemon recovery, with no manual arm; it applies only when an eligible supervision record exists.
+> For `refused`, output that could not be classified or an unverified PR: if both show no live or recovering supervision, arm from a host tmux pane: `cenci babysit <pr-number> --agent claude`. Never re-arm a supervisor stopped on purpose.
 
 Relay the `reason` exactly as the CLI printed it — never re-derive or re-word it.
 
