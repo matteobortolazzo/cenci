@@ -154,7 +154,30 @@ type WindowState struct {
 	// entries omit it: the broadcast socket is mounted into sandboxes, and host
 	// session ids stay off it wherever the hint does not need them.
 	SessionID string `json:"session_id,omitempty"`
+	// Owned is the provenance of an entry for a run cenci launched and keeps a
+	// record of (#1683): OwnedHerdr for a Herdr run, empty for every other
+	// entry. An owned entry is counted in Summary by its status like any window,
+	// but never takes a worker slot (IsOwnedRun). Owned entries never carry a
+	// launch ID, handle or host path: the broadcast socket is mounted into
+	// sandboxes. Owned and the three fields below are omitted from the JSON when
+	// empty.
+	Owned string `json:"owned,omitempty"`
+	// OwnedStatus is the owned run's record status: "starting", "active",
+	// "exited" or "unknown".
+	OwnedStatus string `json:"owned_status,omitempty"`
+	// Workflow is the workflow the owned run was launched for.
+	Workflow string `json:"workflow,omitempty"`
+	// Model is the model the owned run was launched with, if known.
+	Model string `json:"model,omitempty"`
 }
+
+// OwnedHerdr is the WindowState.Owned provenance of a Herdr run.
+const OwnedHerdr = "herdr"
+
+// IsOwnedRun reports whether the entry is an owned run, which capacity
+// admission ignores. It matches the exact provenance only, so an entry with any
+// other Owned value still counts.
+func (w WindowState) IsOwnedRun() bool { return w.Owned == OwnedHerdr }
 
 // Association values of WindowState.Association (#1529).
 const (

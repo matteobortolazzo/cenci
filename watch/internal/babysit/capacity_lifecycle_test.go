@@ -22,6 +22,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
 const (
@@ -2260,6 +2261,31 @@ func TestRepairAdmission_ARacedLedgerReadFailsClosedWithTheLedgerUnreadableReaso
 	want := "capacity ledger unreadable: " + h.ledger.Path() + ": " + capacity.ErrRaced.Error()
 	if s.CapacityWait == nil || s.CapacityWait.Reason != want {
 		t.Errorf("CapacityWait = %+v, want the reason %q", s.CapacityWait, want)
+	}
+}
+
+// #1683: an owned Herdr run takes no worker slot. Babysit admission reads the
+// daemon snapshot only through daemonSnapshotFn, which tests replace, so this
+// counts sessionsOf's result by the rule admission uses. An ordinary running
+// window, and one whose Owned value is not the exact Herdr provenance, count.
+func TestSessionsOf_OwnedRunsTakeNoSlot(t *testing.T) {
+	machine := func(windows ...watch.WindowState) int {
+		sessions := sessionsOf(&watch.StateSnapshot{Windows: windows})
+		return capacity.CountUsage(nil, capacity.Observation{Sessions: sessions}).Machine
+	}
+	ordinary := watch.WindowState{WindowName: "5-manual", Status: "running"}
+	owned := watch.WindowState{WindowName: "6-refine", Status: "running", Owned: watch.OwnedHerdr}
+	unrecognized := owned
+	unrecognized.Owned = "tmux"
+
+	if got := machine(ordinary); got != 1 {
+		t.Errorf("machine count of an ordinary running window = %d, want 1", got)
+	}
+	if got := machine(ordinary, owned); got != 1 {
+		t.Errorf("machine count with an owned running window added = %d, want 1, as without it", got)
+	}
+	if got := machine(ordinary, unrecognized); got != 2 {
+		t.Errorf("machine count with an unrecognized Owned value = %d, want 2: it still counts", got)
 	}
 }
 

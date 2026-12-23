@@ -273,6 +273,9 @@ const (
 	reasonUnverified         = "the run's Herdr terminal does not match the evidence recorded for it"
 	reasonProcessChanged     = "the run's terminal process is no longer the recorded one"
 	reasonProcsUnreadable    = "the run's launch processes cannot be read"
+	// reasonKeptShell is a kept shell or a sandboxed run that is still starting;
+	// the probes cannot tell them apart.
+	reasonKeptShell = "the run's Herdr terminal matches but no process carries its launch ID"
 )
 
 // classifyVerified judges a schema 3 confirmed Herdr run with ONE Core get (the
@@ -343,7 +346,7 @@ func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string
 	case yes:
 		return Active, "the run's Herdr terminal, its host process and a process carrying the launch ID match the recorded evidence"
 	case no:
-		return Unknown, "the run's Herdr terminal matches but no process carries its launch ID"
+		return Unknown, reasonKeptShell
 	}
 	return Unknown, reasonProcsUnreadable
 }
