@@ -6,11 +6,13 @@ python3 - "$here/../skills/orchestrate/scripts/route.mjs" <<'PY'
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 route = Path(sys.argv.pop()).resolve()
 
@@ -28,6 +30,8 @@ class Herdr(unittest.TestCase):
                          created_ms=1234567, state="live")
         self.save()
         self.stub("tmux", "touch forbidden; exit 1")
+        for binary in ("claude", "codex"):
+            self.stub(binary, "touch forbidden; exit 1")
         self.stub("herdr-core", """
 case "$1" in
   run)
@@ -50,6 +54,7 @@ case "$1" in
       cat caller
     else
       [ "$2" = t1 ] || [ "$2" = "$NAME" ]; cat terminal
+      if [ -f next-terminal ]; then mv next-terminal terminal; fi
     fi ;;
   read) echo 'verified prompt'; if [ -f change ]; then echo '{}' > terminal; fi ;;
   send)
@@ -57,7 +62,8 @@ case "$1" in
       [ "$#" = 6 ] || exit 2
     [ ! -f busy ] || exit 1
     if [ -n "${HC_TERMINAL_ID:-}" ]; then printf '<hc from="%s">' "$HC_TERMINAL_ID" > sent; exit; fi
-    printf '%s' "$6" > sent ;;
+    printf '%s' "$6" > sent
+    [ ! -f lost-response ] ;;
   *) exit 2 ;;
 esac
 """)
@@ -75,9 +81,11 @@ esac
 case "$1" in
   audit) [ -z "${TMUX:-}${TMUX_PANE:-}${CENCI_LAUNCH_ID:-}" ] || exit 1; echo "$AUDIT" ;;
   open)
-    [ "$2" = "${EXPECT:-xa}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
+    [ "$#" = 2 ] && [ "$2" = "${EXPECT:-xa}" ] && [ -z "${TMUX:-}${TMUX_PANE:-}" ] && [ "${#CENCI_RUN_LAUNCH_ID}" = 32 ] || exit 1
     if [ -n "${ROUTE:-}" ]; then
       CENCI_SANDBOX=1 CENCI_LAUNCH_ID="$CENCI_RUN_LAUNCH_ID" node "$ROUTE" worker 42 "$STAGE" "$CLIENT" > verified
+      # Bridge this mock container's private environment to its next CLI call.
+      (umask 077; printf '%s' "$CENCI_RUN_LAUNCH_ID" > mock-launch)
     fi
     touch opened ;;
   *) exit 2 ;;
@@ -90,7 +98,12 @@ esac
         file.chmod(0o700)
 
     def save(self, **kw):
+        app = "claude-code" if self.env.get("EXPECT") == "cf" else "codex"
+        kw.setdefault("status", dict(state="idle", app=app))
         (self.root / "terminal").write_text(json.dumps({**self.live, **kw}))
+
+    def sandbox(self):
+        return patch.dict(self.env, CENCI_SANDBOX="1", CENCI_LAUNCH_ID=(self.root / "mock-launch").read_text())
 
     def invoke(self, *args, data="", ok=True):
         p = subprocess.run(args, cwd=self.root, env=self.env, input=data, text=True, capture_output=True)
@@ -131,6 +144,31 @@ esac
         self.cli("send", "42", h, data="$cenci:refine apply 42", ok=False)
         self.cli("exit", "42", h)
         self.assertEqual((self.root / "sent").read_text(), "/exit")
+
+    def test_following_the_documented_example_starts_the_assigned_workflow(self):
+        guide = (route.parents[1] / "references/coordinate.md").read_text()
+        example = guide.split("## Start and verify the worker\n")[1].split("### Recovery and release\n")[0]
+        steps = []
+        handle = None
+        for line in example.splitlines():
+            if not line.startswith(('node "', "printf ")):
+                continue
+            argv = shlex.split(line)
+            data = ""
+            if argv[0] == "printf":
+                self.assertEqual(argv[:2], ["printf", "%s\\n"])
+                self.assertEqual(argv[3], "|")
+                data, argv = argv[2], argv[4:]
+            self.assertEqual(argv[:2], ["node", "<installed-helper>/route.mjs"])
+            args = [handle if arg == "<handle>" else arg for arg in argv[2:]]
+            result = self.cli(*args, data=data)
+            steps.append(args[0])
+            if args[0] == "open":
+                handle = result
+            if args[0] == "send":
+                self.assertTrue((self.root / "sent").read_text().startswith(
+                    "/plan $cenci:refine 42 Apply orchestrate L stories."))
+        self.assertEqual(steps, ["bind", "open", "inspect", "read", "delivery", "send", "delivery", "read"])
 
     def test_no_guessed_space_outside_the_app(self):
         self.open()
@@ -195,15 +233,16 @@ esac
 
         h = self.open()
         self.cli("send", "42", h, data="/plan $cenci:refine 42 Apply orchestrate L stories.")
-        approved = self.cli("header", "refine", "42") + "\nScope and acceptance criteria\n"
-        attachment = self.root / "approved-plan.md"
-        attachment.write_text(approved)
-        self.assertEqual(self.cli("check", "refine", "42", attachment, data=approved), "persist-only")
-        rel = ".plans/codex/refine-42.md"
-        (self.root / rel).parent.mkdir()
-        (self.root / rel).write_text(approved)
-        digest = self.invoke("node", checkpoint, "digest", rel)
-        ck("init", "planned", "--plan-path", rel, "--plan-digest", digest)
+        with self.sandbox():
+            approved = self.cli("header", "refine", "42") + "\nScope and acceptance criteria\n"
+            attachment = self.root / "approved-plan.md"
+            attachment.write_text(approved)
+            self.assertEqual(self.cli("check", "refine", "42", attachment, data=approved), "persist-only")
+            rel = ".plans/codex/refine-42.md"
+            (self.root / rel).parent.mkdir()
+            (self.root / rel).write_text(approved)
+            digest = self.invoke("node", checkpoint, "digest", rel)
+            ck("init", "planned", "--plan-path", rel, "--plan-digest", digest)
         self.assertEqual(json.loads(self.cli("poll", "42"))[0]["action"], "await-human-apply")
         self.cli("open", "42", "implement", "standard", ok=False)
         close(h)
@@ -212,20 +251,93 @@ esac
         self.assertNotEqual(h, fresh)
         self.cli("send", "42", fresh, data="$cenci:refine apply 42", ok=False)
         # Simulate the human apply worker's checkpoint and the GitHub read-back.
-        ck("verify")
-        ck("advance", "apply")
-        self.stub("gh", """echo '{"number":42,"state":"OPEN","labels":[{"name":"Refined"}]}'""")
-        ck("complete", "apply")
+        with self.sandbox():
+            ck("verify")
+            ck("advance", "apply")
+            self.stub("gh", """echo '{"number":42,"state":"OPEN","labels":[{"name":"Refined"}]}'""")
+            ck("complete", "apply")
         close(fresh)
         self.assertEqual(json.loads(self.cli("poll", "42"))[0],
                          dict(id="42", action="implement", agent="claude"))
         self.assertFalse((self.root / ".worktrees").exists())
         self.env.update(CLIENT="claude", STAGE="implement", EXPECT="cf",
                         AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        self.save()
         impl = self.cli("open", "42", "implement", "standard")
         self.assertEqual(json.loads((self.root / "verified").read_text())["implementer"], "claude")
         self.cli("send", "42", impl, data="/cenci:implement 42 --orchestrated=new Apply orchestrate L stories.")
         self.assertTrue((self.root / "sent").read_text().startswith("/cenci:implement 42 --orchestrated=new"))
+
+    def test_idle_claude_is_not_work_and_recovery_cannot_replay_the_workflow(self):
+        run = json.loads(self.cli("bind", "43", "implement"))["run"]
+        self.env.update(EXPECT="cf", NAME="cenci-" + run[:20],
+                        AUDIT=json.dumps(dict(json.loads(self.env["AUDIT"]), agent="claude")))
+        self.live.update(name=self.env["NAME"], turn=5)
+        self.save()
+        h = self.cli("open", "43", "implement", "standard")
+        self.assertTrue((self.root / "opened").exists())
+        self.assertFalse((self.root / "sent").exists())
+        self.assertEqual(self.cli("recover", "43", "implement"), h)
+        self.assertEqual(self.cli("delivery", "43", h), "unsent")
+        text = "/cenci:implement 43 --orchestrated=new Apply orchestrate L stories."
+        self.assertEqual(self.cli("send", "43", h, data=text), "submitted")
+        self.assertEqual((self.root / "sent").read_text(), text)
+        self.assertEqual(self.cli("delivery", "43", h), "unconfirmed")
+        self.save(status=dict(state="working", app="claude-code"))
+        self.assertEqual(self.cli("delivery", "43", h), "working")
+        self.save(turn=6)
+        self.assertEqual(self.cli("delivery", "43", h), "turn-advanced")
+        self.cli("send", "43", h, data="Use the project gate.")
+        self.cli("send", "43", h, data=text, ok=False)
+        self.assertEqual((self.root / "sent").read_text(), "Use the project gate.")
+        self.save(created_ms=1234568)
+        self.cli("delivery", "43", h, ok=False)
+        fresh = self.cli("open", "43", "implement", "standard")
+        self.assertEqual(self.cli("delivery", "43", fresh), "unsent")
+
+    def test_lost_send_result_is_ambiguous_even_after_recovery(self):
+        h = self.open()
+        text = "/plan $cenci:refine 42 Apply orchestrate L stories."
+        (self.root / "lost-response").touch()
+        self.cli("send", "42", h, data=text, ok=False)
+        self.assertEqual((self.root / "sent").read_text(), text)
+        (self.root / "lost-response").unlink()
+        h = self.cli("recover", "42", "refine")
+        self.assertEqual(self.cli("delivery", "42", h), "unconfirmed")
+        self.cli("send", "42", h, data=text + " changed", ok=False)
+        self.assertEqual((self.root / "sent").read_text(), text)
+
+    def test_old_registration_without_delivery_tracking_never_invites_a_resend(self):
+        h = self.open()
+        # Previous releases recorded only a fingerprint, even after a send.
+        ready = self.root / ".plans" / (".terminal-" + h + ".ready")
+        ready.write_text(json.dumps({"fingerprint": json.loads(ready.read_text())["fingerprint"]},
+                                    separators=(",", ":")))
+        self.assertEqual(self.cli("delivery", "42", h), "unconfirmed")
+        self.cli("send", "42", h, data="/plan $cenci:refine 42", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+
+    def test_start_requires_the_assigned_client_at_an_idle_prompt(self):
+        h = self.open()
+        text = "/plan $cenci:refine 42 Apply orchestrate L stories."
+        for status in (None, dict(app="claude-code", state="idle"), dict(app="codex", state="blocked")):
+            self.save(status=status)
+            self.cli("send", "42", h, data=text, ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        self.save()
+        self.assertEqual(self.cli("delivery", "42", h), "unsent")
+        self.cli("send", "42", h, data=text)
+        self.save(turn=1)
+        self.assertEqual(self.cli("delivery", "42", h), "turn-advanced")
+
+    def test_change_between_reservation_and_input_stops_the_send(self):
+        h = self.open()
+        (self.root / "next-terminal").write_text(json.dumps({
+            **self.live, "status": dict(app="claude-code", state="idle")}))
+        self.cli("send", "42", h, data="/plan $cenci:refine 42", ok=False)
+        self.assertFalse((self.root / "sent").exists())
+        self.save()
+        self.assertEqual(self.cli("delivery", "42", h), "unconfirmed")
 
     def test_reject_unsafe_input_or_changed_identity(self):
         h = self.open()
@@ -247,6 +359,7 @@ esac
     def test_no_input_before_audited_registration(self):
         (self.root / "skip-audit").touch()
         h = self.open()
+        self.assertEqual(self.cli("delivery", "42", h), "waiting")
         self.cli("send", "42", h, data="no", ok=False)
         self.assertFalse((self.root / "sent").exists())
 
@@ -266,7 +379,8 @@ esac
 
     def test_review_and_ci_repair_use_bound_herdr_client_and_keep_stage(self):
         run = json.loads(self.cli("bind", "44", "address-review", "claude", "codex"))["run"]
-        self.env.update(NAME="cenci-" + run[:20])
+        self.env.update(NAME="cenci-" + run[:20], HC_TERMINAL_ID="t9", HC_TERMINAL_SOCKET="/tmp/fake")
+        (self.root / "caller").write_text(json.dumps(dict(address="t9", state="live", labels={"herdr.space": "s1"})))
         for generation, stage in enumerate(("review", "ci-repair", "address-review"), 1):
             self.save(name=self.env["NAME"], created_ms=1000 + generation)
             h = self.cli("open", "44", stage, "standard")
@@ -275,6 +389,8 @@ esac
             text = prefix + "$cenci:" + stage + " 44"
             self.cli("send", "44", h, data=text)
             self.assertEqual((self.root / "sent").read_text(), text)
+            self.cli("send", "44", h, data="Use the existing project gate.")
+            self.assertTrue((self.root / "sent").read_text().startswith('<hc from="t9">'))
         self.cli("open", "44", "merge-repair", "standard", ok=False)
         self.assertFalse((self.root / "forbidden").exists())
 

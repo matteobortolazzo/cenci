@@ -23,12 +23,15 @@ and Claude for all other worker stages. Execute an authorized
 merge as soon as its gates pass. Surface human-only actions immediately in
 the root conversation through the client's available user-input mechanism.
 
-For **Open a worker**, follow the shared Herdr Core procedure. Use the
-installed `scripts/route.mjs` to bind each assignment before launch and
-open the audited worker through `scripts/open.sh` in the caller's Herdr tab space.
-Keep **Context budgets**
-and the foreground loop active through approvals. Load the assigned
-worker client's instructions even when the coordinator uses another client.
+For **Open a worker**, own each handoff independently. Keep the coordinator
+on the host. Never start a bare Claude or Codex worker there. Use only the
+installed `scripts/route.mjs` to bind the assignment and open a Herdr Core
+tab in the caller's space through `scripts/open.sh` and the audited cenci
+sandbox. Immediately follow **Start and verify the worker**. At the verified
+prompt, use `send` for the authorized workflow and check `delivery` and
+`read` for evidence it started. Leave Codex persist and apply to the human.
+Keep **Context budgets** and the foreground loop active through approvals.
+Load the assigned worker client's instructions even across clients.
 The following examples apply only to Codex workers.
 
 Give the worker the **L stories** rule with every refinement and planning

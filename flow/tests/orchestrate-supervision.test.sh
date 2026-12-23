@@ -137,7 +137,19 @@ class Supervision(unittest.TestCase):
             launch = between((skill / client).read_text(), "For **Open a worker**", "Give the worker the **L stories**")
             self.assertIn("Herdr Core", launch)
             self.assertIn("route.mjs", launch)
+            self.assertIn("**Start and verify the worker**", launch)
+            self.assertIn("sandbox", launch)
+            self.assertIn("on the host", launch)
             self.assertNotIn("tmux", launch)
+
+    def test_coordinator_owns_the_first_turn_and_recovers_without_replay(self):
+        start = between(guide, "## Start and verify the worker", "## Answer the live question")
+        for rule in ("cenci open", "blank prompt", "unsent", "send", "unconfirmed",
+                     "same handle", "before opening another", "never replay", "human-only",
+                     "working", "turn-advanced", "workflow-specific", "independent"):
+            self.assertIn(rule, start.lower())
+        self.assertIn("**Start and verify the worker**",
+                      between(guide, "## Keep the run moving", "## Open a worker"))
 
     def test_live_identity_and_recovery_before_input(self):
         opening = between(guide, "## Open a worker", "## L stories")

@@ -29,8 +29,8 @@ class Workers(unittest.TestCase):
         self.call('git', 'init', '-q')
         self.call('git', 'remote', 'add', 'origin', 'https://github.com/acme/demo.git')
 
-    def call(self, *argv, accepted=True):
-        p = subprocess.run(argv, capture_output=True, text=True, cwd=self.repo, env=self.env)
+    def call(self, *argv, accepted=True, env=None):
+        p = subprocess.run(argv, capture_output=True, text=True, cwd=self.repo, env=env or self.env)
         self.assertEqual(p.returncode, 0 if accepted else 2, (argv, p.stderr))
         return p.stdout.strip()
 
@@ -59,11 +59,28 @@ class Workers(unittest.TestCase):
                     self.assertEqual(self.call(*argv), 'standalone')
                     self.call('node', route, 'bind', issue, phase, refiner, implementer)
                     ok = phase == skill and client == (refiner if phase == 'refine' else implementer)
-                    result = self.call(*argv, accepted=ok)
+                    self.call(*argv, accepted=False)  # A bound host is never the worker.
+                    assigned = refiner if phase == 'refine' else implementer
+                    launch = self.call('node', route, 'register', issue, phase, assigned)
+                    sandbox = dict(self.env, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=launch)
+                    result = self.call(*argv, accepted=ok, env=sandbox)
                     if ok:
                         self.assertEqual(json.loads(result)['id'], issue)
                     else:
                         self.assertFalse(result)
+
+    def test_bound_worker_requires_both_sandbox_and_matching_registration(self):
+        self.call('node', route, 'bind', '42', 'implement')
+        worker = ('node', route, 'worker', '42', 'implement', 'claude')
+        self.call(*worker, accepted=False)
+        launch = self.call('node', route, 'register', '42', 'implement', 'claude')
+        env = dict(self.env, CENCI_LAUNCH_ID=launch)
+        self.call(*worker, env=env, accepted=False)
+        self.call(*worker, env=dict(env, CENCI_SANDBOX='0'), accepted=False)
+        self.call(*worker, env=dict(env, CENCI_SANDBOX='1'))
+        self.call('node', route, 'worker', '43', 'implement', 'claude',
+                  env=dict(env, CENCI_SANDBOX='1'), accepted=False)
+        self.assertEqual(self.call('node', route, 'worker', '43', 'implement', 'claude'), 'standalone')
 
     def test_fresh_sandbox_cannot_reuse_another_worker_launch(self):
         for issue in ('1601', '1851'):
