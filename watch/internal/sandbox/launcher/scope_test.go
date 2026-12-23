@@ -179,6 +179,54 @@ func TestComputeScope_RepoMode(t *testing.T) {
 	}
 }
 
+// TestComputeScope_SameDirectoryNameSharesTheHomeVolume pins the exposure #1894
+// documents: the home volume is named after the repository's directory, so two
+// repositories with that name share it, and only an instance name the other one
+// does not use separates them.
+func TestComputeScope_SameDirectoryNameSharesTheHomeVolume(t *testing.T) {
+	first, second := newSameNameRepo(t), newSameNameRepo(t)
+	if first == second {
+		t.Fatalf("fixture repositories are the same directory: %q", first)
+	}
+	home := t.TempDir()
+
+	a := ComputeScope("claude", "", first, home)
+	b := ComputeScope("claude", "", second, home)
+	if a.RepoRoot == b.RepoRoot {
+		t.Fatalf("RepoRoot = %q for both, want two repositories", a.RepoRoot)
+	}
+	if a.VolumeName != b.VolumeName {
+		t.Errorf("VolumeName = %q and %q, want one shared home volume", a.VolumeName, b.VolumeName)
+	}
+
+	named := ComputeScope("claude", "other", second, home)
+	if named.VolumeName == a.VolumeName {
+		t.Errorf("named VolumeName = %q, want it to differ from the unnamed %q", named.VolumeName, a.VolumeName)
+	}
+	if same := ComputeScope("claude", "other", first, home); same.VolumeName != named.VolumeName {
+		t.Errorf("VolumeName = %q and %q for the same instance name, want one shared home volume", same.VolumeName, named.VolumeName)
+	}
+}
+
+// newSameNameRepo git-inits a repository called "api" under its own parent
+// directory and returns its resolved path.
+func newSameNameRepo(t *testing.T) string {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not on PATH")
+	}
+	repo := filepath.Join(t.TempDir(), "api")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	gitIn(t, repo, "init", "-q")
+	resolved, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatalf("eval symlinks: %v", err)
+	}
+	return resolved
+}
+
 // TestComputeScope_ImageDependsOnlyOnDockerfilePresence pins the #1808 setting:
 // `sandbox.enabled` controls only whether setup generates .cenci/Dockerfile.
 // The launcher chooses the image by whether that file exists, whatever the flag

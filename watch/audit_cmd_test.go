@@ -1087,6 +1087,50 @@ func TestAudit_AzureRequestOnTheSharedImage_StagesNothingAndSaysWhy(t *testing.T
 	}
 }
 
+// TestAudit_AzureWithdrawnGrantOnARunningContainer_ReportsItStillStaged is the
+// #1894 reproduction through the binary: the host grants nothing, yet the
+// running container was created with the Azure staging mounts. The report says
+// both, on separate fields.
+func TestAudit_AzureWithdrawnGrantOnARunningContainer_ReportsItStillStaged(t *testing.T) {
+	repo := azureRequestingRepoDir(t)
+	home := t.TempDir()
+	scope := launcher.ComputeScope("claude", "", repo, home)
+
+	observed := "cenci-sandbox:latest|bridge|runc||\n" + repo + "::/workspace::true\n"
+	for _, name := range []string{"azureProfile.json", "msal_token_cache.json", "service_principal_entries.json"} {
+		observed += filepath.Join(home, ".azure", name) + "::/tmp/host-azure-creds/" + name + "::false\n"
+	}
+	t.Setenv("FAKE_PS", scope.ContainerName+"\n")
+	t.Setenv("FAKE_OBSERVED_POSTURE", observed+"\n")
+
+	cmd, _ := auditFakeRuntimeCmd(t, repo, home, "audit", "--agent", "claude", "--json")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("cenci audit --json: %v\n%s", err, output)
+	}
+
+	var parsed struct {
+		Basis                 string `json:"basis"`
+		AzureContainerStaging string `json:"azureContainerStaging"`
+		AzureCredentials      struct {
+			Staged bool   `json:"staged"`
+			Reason string `json:"reason"`
+		} `json:"azureCredentials"`
+	}
+	if err := json.Unmarshal(output, &parsed); err != nil {
+		t.Fatalf("cenci audit --json produced invalid JSON: %v\noutput:\n%s", err, output)
+	}
+	if parsed.Basis != launcher.PostureBasisRunning {
+		t.Fatalf("basis = %q, want %q:\n%s", parsed.Basis, launcher.PostureBasisRunning, output)
+	}
+	if parsed.AzureContainerStaging != "staged" {
+		t.Errorf("azureContainerStaging = %q, want %q:\n%s", parsed.AzureContainerStaging, "staged", output)
+	}
+	if parsed.AzureCredentials.Staged || parsed.AzureCredentials.Reason != "no-grant" {
+		t.Errorf("azureCredentials = %+v, want staged false with reason no-grant", parsed.AzureCredentials)
+	}
+}
+
 // TestAudit_MalformedAzureGrant_Exits1NamingTheHostConfig is the audit half of P21
 // at the command level: a malformed sandboxAzure block in the host config fails
 // the audit of a repository that requests Azure, naming the file, rather than

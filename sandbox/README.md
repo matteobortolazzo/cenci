@@ -196,8 +196,15 @@ volume once you've confirmed you don't need it — see
 
 **Caveat:** two different repos that share the same directory basename (e.g.
 `~/Repos/foo/api` and `~/work/foo/api`, both named `api`) slugify to the same name and
-would collide on the same container/volume. Use `--name` to disambiguate if you work
-with same-named repos side by side.
+would collide on the same container/volume. So do directory names that differ only in
+case or in replaced characters (anything outside `a-z`, `0-9`, `_`, `.` and `-` becomes
+`-`), such as `My App` and `my-app`. Use `--name` to disambiguate if you work with such
+repos side by side. The shared home volume also shares what is stored in it: a repository
+without a grant can read an Azure login seeded for the other one (see
+[Withdraw the grant](#withdraw-the-grant)). `--name` separates the two only when the
+other repository does not use the same name, and only when the resulting volume name is
+otherwise unused (`--name web` in `api` uses the same volume as a directory named
+`api-web`).
 
 Running `cenci open` **outside** any git repo falls back to the legacy scheme: the whole
 `~/Repos` directory is mounted at `/workspace`, and the container/volume are named
@@ -1014,16 +1021,27 @@ Removing a repository from `sandboxAzure.repositories`, or adding it to
   such launch, including repositories that never requested Azure):
 
   ```
-  Warning: host Azure copies seeded under an earlier grant were kept in the home volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`.
+  Warning: host Azure copies seeded under a host grant were kept in the home volume; the grant may have been for another repository with the same directory name, because both use this volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`. To use a separate volume instead, run `cenci open --name <name>`.
   ```
 
   If the marker cannot be read, a different warning says so and the launch still attaches.
   A launch that stages the login never prints it.
-- **Recovery.** Either run `az logout` inside the sandbox and then remove
-  `~/.azure/.cenci-host-seeded` by hand, or remove the home volume with
-  `cenci sandbox prune --volumes`. The entrypoint also drops the marker itself once none
-  of the three auth files remain. (That `az logout` empties or removes the auth files is
-  azure-cli behaviour, not verified in this repository.)
+- **Recovery.** Use one of these routes:
+  - Run `az logout` inside the sandbox and then remove `~/.azure/.cenci-host-seeded` by
+    hand. This can leave tokens behind: an image without the Azure CLI (for example one
+    built without `sandbox.azure`) has no `az`, and `az logout` may not remove every
+    account or service principal. (What `az logout` removes is azure-cli behaviour, not
+    verified in this repository.)
+  - Without the CLI, delete `azureProfile.json`, `msal_token_cache.json` and
+    `service_principal_entries.json` from `~/.azure` inside the sandbox and leave the
+    marker alone. The entrypoint drops it at the next container start that stages nothing,
+    once none of the three files remains.
+  - Remove the home volume with `cenci sandbox prune --volumes`.
+
+  Removing only the marker removes no credentials and silences the warning. Removing the
+  copies also removes them for the other repository sharing the volume (see
+  [Per-repo containers](#per-repo-containers)). A later launch of a still-granted
+  repository seeds the volume again, so a distinct `--name` is the lasting separation.
 
 The marker is writable from inside the container, so treat the warning as informational:
 code in the sandbox could delete it, though it could equally delete the credentials.
@@ -1043,8 +1061,9 @@ upgrading, such a repository keeps the `az` tool but loses credential staging, a
 `sandboxAzure.repositories` in the host config, run `cenci sandbox build`, then relaunch
 (`cenci sandbox stop <container>` first if the container is running). Copies already
 seeded into home volumes are kept. Volumes seeded before this release carry no marker,
-so withdrawing after upgrading gives no kept-copies warning for them; remove those copies
-with `az logout` inside the sandbox or `cenci sandbox prune --volumes`.
+so withdrawing after upgrading gives no kept-copies warning for them, not to a same-named
+repository sharing the volume either; remove those copies with `az logout` inside the
+sandbox or `cenci sandbox prune --volumes`.
 
 ### Nested Docker (sysbox)
 

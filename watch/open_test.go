@@ -5544,41 +5544,57 @@ var keptCopiesLaunchPaths = []struct {
 const keptCopiesLaunchMarkerContent = "MARKER-CONTENT-SENTINEL-1804"
 
 // TestOpen_AzureKeptCopiesMarker_PrintsOneWarningBeforeAttach is the black-box
-// P15 on both call sites: the grant is withdrawn (none was ever given here) and
-// the home volume holds the marker, so `cenci open` prints exactly one
-// kept-copies line naming both recoveries before the attach, then attaches.
+// P15 on both call sites: no grant is in place here and the home volume holds the
+// marker, so `cenci open` prints exactly one kept-copies line naming both
+// recoveries and `--name` before the attach, then attaches. The repository that
+// never requested Azure is the same-directory-name case (#1894): it shares a home
+// volume with a granted repository and must be warned too.
 func TestOpen_AzureKeptCopiesMarker_PrintsOneWarningBeforeAttach(t *testing.T) {
-	for _, path := range keptCopiesLaunchPaths {
-		t.Run(path.name, func(t *testing.T) {
-			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
-			fx.env = append(fx.env, "FAKE_AZURE_SEEDED_MARKER="+keptCopiesLaunchMarkerContent)
+	for _, repo := range []struct{ name, config string }{
+		{"requesting repository", `{"sandbox":{"azure":true}}`},
+		{"repository that never requested Azure", `{}`},
+	} {
+		for _, path := range keptCopiesLaunchPaths {
+			t.Run(repo.name+", "+path.name, func(t *testing.T) {
+				fx := newAzureOpenFixture(t, repo.config, path.running)
+				fx.env = append(fx.env, "FAKE_AZURE_SEEDED_MARKER="+keptCopiesLaunchMarkerContent)
 
-			out, code := fx.open(t)
-			if code != 0 {
-				t.Fatalf("open: exit %d\n%s", code, out)
-			}
-
-			warnings := linesContaining(out, "earlier grant")
-			if len(warnings) != 1 {
-				t.Fatalf("%d output lines name the kept copies, want exactly one:\n%s", len(warnings), out)
-			}
-			for _, want := range []string{"Warning:", "`az logout`", "~/.azure/.cenci-host-seeded", "`cenci sandbox prune --volumes`"} {
-				if !strings.Contains(warnings[0], want) {
-					t.Errorf("the warning %q does not name %q", warnings[0], want)
+				out, code := fx.open(t)
+				if code != 0 {
+					t.Fatalf("open: exit %d\n%s", code, out)
 				}
-			}
-			warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)
-			if attach < 0 {
-				t.Fatalf("the attach was never reached:\n%s", out)
-			}
-			if warning > attach {
-				t.Errorf("the warning was printed after the attach:\n%s", out)
-			}
-			if strings.Contains(out, keptCopiesLaunchMarkerContent) {
-				t.Errorf("the output carries the container-written marker content:\n%s", out)
-			}
-			requireKeptCopiesStatusOnlyProbe(t, fx)
-		})
+
+				warnings := linesContaining(out, "were kept in the home volume")
+				if len(warnings) != 1 {
+					t.Fatalf("%d output lines name the kept copies, want exactly one:\n%s", len(warnings), out)
+				}
+				if !strings.HasPrefix(warnings[0], "Warning:") {
+					t.Errorf("the kept-copies line %q is not a Warning:", warnings[0])
+				}
+				for _, want := range []string{
+					"the grant may have been for another repository with the same directory name",
+					"`az logout`",
+					"~/.azure/.cenci-host-seeded",
+					"`cenci sandbox prune --volumes`",
+					"`cenci open --name <name>`",
+				} {
+					if !strings.Contains(warnings[0], want) {
+						t.Errorf("the warning %q does not name %q", warnings[0], want)
+					}
+				}
+				warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)
+				if attach < 0 {
+					t.Fatalf("the attach was never reached:\n%s", out)
+				}
+				if warning > attach {
+					t.Errorf("the warning was printed after the attach:\n%s", out)
+				}
+				if strings.Contains(out, keptCopiesLaunchMarkerContent) {
+					t.Errorf("the output carries the container-written marker content:\n%s", out)
+				}
+				requireKeptCopiesStatusOnlyProbe(t, fx)
+			})
+		}
 	}
 }
 
@@ -5619,7 +5635,7 @@ func TestOpen_AzureKeptCopiesMarkerAbsent_PrintsNoWarning(t *testing.T) {
 			if !strings.Contains(out, azureAttachMarker) {
 				t.Fatalf("the attach was never reached, so the silence proves nothing:\n%s", out)
 			}
-			if lines := linesContaining(out, "earlier grant"); len(lines) != 0 {
+			if lines := linesContaining(out, "were kept in the home volume"); len(lines) != 0 {
 				t.Errorf("the output names kept copies although there is no marker:\n%s", out)
 			}
 			if lines := linesContaining(out, ".cenci-host-seeded"); len(lines) != 0 {
@@ -5656,7 +5672,7 @@ func TestOpen_AzureKeptCopiesMarkerReadFailed_WarnsDistinctlyAndStillAttaches(t 
 				if !strings.HasPrefix(warnings[0], "Warning:") {
 					t.Errorf("the read-failure line %q is not a Warning:", warnings[0])
 				}
-				if lines := linesContaining(out, "earlier grant"); len(lines) != 0 {
+				if lines := linesContaining(out, "were kept in the home volume"); len(lines) != 0 {
 					t.Errorf("a failed read was reported as kept copies:\n%s", out)
 				}
 				warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)

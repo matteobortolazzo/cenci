@@ -1266,12 +1266,14 @@ func (e *Engine) warnAzureNotStaged(ctx launchCtx) {
 }
 
 // warnAzureKeptCopies tells the user, before the first agent attach, that host
-// Azure copies seeded into the home volume under an earlier grant were kept
-// (#1804). Withdrawing the grant never deletes seeded copies; this one line is
-// how that stays visible. It reads the seed marker on every launch whose
-// decision is not staged (not-requested included) and never on a staged one,
-// where the entrypoint is seeding right now. Called after readiness on both the
-// attach and the create path, so the entrypoint's own marker cleanup has run.
+// Azure copies seeded into the home volume under a host grant were kept
+// (#1804). The grant may have been for another repository with the same
+// directory name, because both use that volume (#1894). Withdrawing the grant
+// never deletes seeded copies; this one line is how that stays visible. It
+// reads the seed marker on every launch whose decision is not staged
+// (not-requested included) and never on a staged one, where the entrypoint is
+// seeding right now. Called after readiness on both the attach and the create
+// path, so the entrypoint's own marker cleanup has run.
 //
 // The probe follows the three-state homeVolumeReadStatus contract (#1163): a
 // present marker prints the recovery, an absent one prints nothing, and a
@@ -1288,7 +1290,7 @@ func (e *Engine) warnAzureKeptCopies(ctx launchCtx) {
 	}
 	switch e.probeHomeVolumeFile(ctx.Scope, azureSeededMarkerPath) {
 	case homeVolumeReadOK:
-		_, _ = fmt.Fprintln(e.Stderr, "Warning: host Azure copies seeded under an earlier grant were kept in the home volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`.")
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: host Azure copies seeded under a host grant were kept in the home volume; the grant may have been for another repository with the same directory name, because both use this volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`. To use a separate volume instead, run `cenci open --name <name>`.")
 	case homeVolumeReadFailed:
 		_, _ = fmt.Fprintln(e.Stderr, "Warning: could not read the Azure seeded-copies marker; the read failed, so whether host Azure copies were kept in this sandbox's home volume is unknown.")
 	}

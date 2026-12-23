@@ -5888,7 +5888,8 @@ entries come from the same classified mounts, so they agree.
 `cenci audit --json` emits the same data with stable field names
 (`basis`, `agent`, `scope`, `image`, `workspace`, `network`, `dind`,
 `mounts`, `volumes`, `env`, `forwardedEnv`, `credentialSources`,
-`boundaryWeakenings`, `azureCredentials`, `reseedCreds`, `inspectWarning`) suitable for
+`boundaryWeakenings`, `azureCredentials`, `azureContainerStaging`, `reseedCreds`,
+`inspectWarning`) suitable for
 scripting or CI checks. An `--add-dir` entry in `boundaryWeakenings` carries
 `"option":"--add-dir"`, `active`, `effect`, and the structured `hostPath` and
 `containerPath` of the mount it describes; those two fields are omitted from
@@ -5914,9 +5915,18 @@ check that fails, in order `not-requested`, `denied`, `no-grant`,
 `capability-unsupported`, `capability-unverifiable` or `capability-stale`. It is the
 decision the **next** launch will take, also on a `running` basis; it says nothing
 about what a home volume already holds, so `staged:false` does not mean no Azure
-login is present there (copies seeded under an earlier grant are kept, and `cenci
-open` warns about them before attach; see
-[sandbox/README.md](../sandbox/README.md#withdraw-the-grant)). Each `env`
+login is present there (copies seeded under a host grant are kept in the home
+volume, which repositories with the same directory name share, and `cenci open`
+warns about them before attach; see
+[sandbox/README.md](../sandbox/README.md#withdraw-the-grant)).
+`azureContainerStaging` is what the running container was created with, taken
+from its inspected mounts (#1894): `staged` when an Azure staging file is mounted,
+`none` when none is. It is present only on a `running` basis and omitted on a
+`planned` one. `none` does not mean the home volume holds no Azure copies. On a
+`running` basis the text report prints it as
+`azure staging (running container): <value>`, directly above the decision, which
+it labels `azure staging (next launch):`; on a `planned` basis the decision is
+labelled `azure staging:`. Each `env`
 entry carries `name` and `secret` (whether the name is classified
 secret-bearing; no built-in secret is a create-time name today, so this is a
 guard that still flags one if it ever appears there), matching how

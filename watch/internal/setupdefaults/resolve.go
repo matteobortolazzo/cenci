@@ -111,11 +111,11 @@ type Sandbox struct {
 	DindRequested Setting[bool] `json:"dindRequested"`
 	DindEffective Setting[bool] `json:"dindEffective"`
 	// Azure is the project's tool request only (`sandbox.azure`). It is neither
-	// host consent nor resolved access, and the launcher still stages credentials
-	// on this request alone until #1803.
+	// host consent nor resolved access: the launcher decides on its own whether to
+	// stage credentials, and needs the host grant for that.
 	Azure Setting[bool] `json:"azure"`
 	// AzureConsent is the host's consent, recorded apart from the request. It is
-	// always off until #1803 defines the host key.
+	// always off, because setup does not read the host grant yet.
 	AzureConsent Setting[bool] `json:"azureConsent"`
 	// AzureEffective is the resolved access: off whatever the request says, with
 	// the limitation reported. Off here is not launch behaviour.
