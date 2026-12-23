@@ -40,6 +40,11 @@ from the target repository and run:
 /cenci:implement 42
 ```
 
+In Claude Code, paste `/cenci:refine 42` or say “Refine #42 and focus on
+error handling.” If Claude receives the command as chat, it may ask for
+permission to use the skill. Approve it to continue with the same ticket,
+extra context and configured confirmation steps. No retyping is needed.
+
 The complete interactive workflow is Claude Code-only today. Codex has the portable
 engineering conventions and native workflow foundations described in
 [the Codex guide](docs/codex.md).
