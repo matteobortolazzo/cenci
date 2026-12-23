@@ -668,6 +668,112 @@ func TestStateSnapshot_PreChangeJSONDecodesWithNilMeasurement(t *testing.T) {
 	}
 }
 
+// -- WindowState owned fields (#1683) ---------------------------------------
+
+// A window with no owned fields marshals byte-identically to the JSON of a
+// daemon that predates them. The goldens are JSON-shape pins: an integration
+// test decoding into the same struct cannot catch a tag or omitempty typo.
+func TestWindowState_NoOwnedFieldsMarshalsAsBefore(t *testing.T) {
+	cases := []struct {
+		name   string
+		window watch.WindowState
+		want   string
+	}{
+		{
+			name: "zero value",
+			want: `{"session":"","window_index":"","window_name":"","task_name":"","status":"","manually_named":false}`,
+		},
+		{
+			name: "every pre-existing field set",
+			window: watch.WindowState{
+				Session: "main", WindowIndex: "2", PaneID: "%7", HerdrTerminal: "t1", Socket: "/run/s",
+				WindowName: "42-implement", TaskName: "t", Status: "running", Agent: "codex", ManuallyNamed: true,
+				ModelSwitches:     []watch.ModelSwitch{{FromModel: "a", ToModel: "b", Source: "auto", Fallback: true}},
+				ModelSwitchesMore: 1,
+				NativeMeasurement: &watch.NativeMeasurement{MeasuredAt: "2026-11-08T11:59:00Z", Missing: []string{}, Invalid: []string{}},
+				Association:       watch.AssociationUnproven,
+				SessionID:         "s1",
+			},
+			want: `{"session":"main","window_index":"2","pane_id":"%7","herdr_terminal":"t1","socket":"/run/s","window_name":"42-implement","task_name":"t","status":"running","agent":"codex","manually_named":true,` +
+				`"model_switches":[{"from_model":"a","to_model":"b","source":"auto","subagent":false,"fallback":true}],"model_switches_more":1,` +
+				`"native_measurement":{"measured_at":"2026-11-08T11:59:00Z","quota":null,"missing":[],"invalid":[]},"association":"unproven","session_id":"s1"}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(tc.window)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			if string(data) != tc.want {
+				t.Errorf("marshaled window =\n%s\nwant\n%s", data, tc.want)
+			}
+		})
+	}
+}
+
+// A fully set owned window round-trips, and owned adds exactly four wire keys.
+// The broadcast socket is mounted into sandboxes, so the private launch evidence
+// (launch ID, handle, generation) must never gain a key here.
+func TestWindowState_OwnedFieldsRoundTrip(t *testing.T) {
+	plain := watch.WindowState{Session: "main", WindowIndex: "0", WindowName: "42-refine", Status: "running", Agent: "claude"}
+	owned := plain
+	owned.Owned = watch.OwnedHerdr
+	owned.OwnedStatus = "active"
+	owned.Workflow = "refine"
+	owned.Model = "opus"
+
+	data, err := json.Marshal(owned)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var back watch.WindowState
+	if err := json.Unmarshal(data, &back); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if !reflect.DeepEqual(back, owned) {
+		t.Errorf("round trip = %+v, want %+v", back, owned)
+	}
+
+	plainData, err := json.Marshal(plain)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	wantKeys(t, "owned WindowState", data, append(jsonKeys(t, plainData), "owned", "owned_status", "workflow", "model")...)
+	for _, want := range []string{`"owned":"herdr"`, `"owned_status":"active"`, `"workflow":"refine"`, `"model":"opus"`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("marshaled window = %s, want %s", data, want)
+		}
+	}
+	for _, k := range jsonKeys(t, data) {
+		for _, banned := range []string{"launch", "handle", "generation"} {
+			if strings.Contains(k, banned) {
+				t.Errorf("owned window key %q names private launch evidence %q", k, banned)
+			}
+		}
+	}
+}
+
+// Only the exact Herdr provenance marks an entry as an owned run: any other
+// value keeps counting as an ordinary window.
+func TestWindowState_IsOwnedRun(t *testing.T) {
+	cases := []struct {
+		owned string
+		want  bool
+	}{
+		{"herdr", true},
+		{"", false},
+		{"tmux", false},
+		{"Herdr", false},
+		{"herdr ", false},
+	}
+	for _, tc := range cases {
+		if got := (watch.WindowState{Owned: tc.owned}).IsOwnedRun(); got != tc.want {
+			t.Errorf("WindowState{Owned: %q}.IsOwnedRun() = %v, want %v", tc.owned, got, tc.want)
+		}
+	}
+}
+
 // TestStateSnapshot_NativeMeasurementRoundTrips proves the decode side of the
 // public wire contract: what the daemon encodes, a client reads back whole.
 func TestStateSnapshot_NativeMeasurementRoundTrips(t *testing.T) {

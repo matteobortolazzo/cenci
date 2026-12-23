@@ -103,10 +103,14 @@ func defaultDaemonSnapshot() ([]capacity.Session, error) {
 }
 
 // sessionsOf lists the snapshot's windows as capacity sessions. Only a window in
-// the running status counts against the cap, the rule Summary.Running uses.
+// the running status counts against the cap, the rule Summary.Running uses. An
+// owned run (#1683) is left out: it takes no slot.
 func sessionsOf(snap *watch.StateSnapshot) []capacity.Session {
 	sessions := make([]capacity.Session, 0, len(snap.Windows))
 	for _, w := range snap.Windows {
+		if w.IsOwnedRun() {
+			continue
+		}
 		sessions = append(sessions, capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running"})
 	}
 	return sessions

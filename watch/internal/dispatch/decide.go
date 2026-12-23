@@ -896,7 +896,9 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	if repoCapGated(in.Config, t.Repo, dispatchedThisRepo) {
 		return skip(reasonRepoConcurrencyCap)
 	}
-	running := in.Snapshot.Summary.Running + in.OrphanedContainerSessions + dispatchedThisPass
+	// Owned runs (#1683) take no slot. The clamp keeps a Summary that does not
+	// count them from lowering the number below the other two terms.
+	running := max(in.Snapshot.Summary.Running-ownedRunning(in.Snapshot), 0) + in.OrphanedContainerSessions + dispatchedThisPass
 	if running >= in.Config.ConcurrencyCap {
 		if in.OrphanedContainerSessions > 0 {
 			return skip(fmt.Sprintf(reasonConcurrencyCapOrphansFmt, in.OrphanedContainerSessions))

@@ -123,13 +123,30 @@ func samePath(a, b string) bool {
 
 // sessionsOf lists the snapshot's windows as capacity sessions. Only a window in
 // the running status counts against the cap, the rule Summary.Running uses; a
-// window in the done status is the one the finished-worker release reads.
+// window in the done status is the one the finished-worker release reads. An
+// owned run (#1683) is left out entirely: it takes no slot, and a done one named
+// like a ledger entry's window must not release that entry.
 func sessionsOf(snap *watch.StateSnapshot) []capacity.Session {
 	sessions := make([]capacity.Session, 0, len(snap.Windows))
 	for _, w := range snap.Windows {
+		if w.IsOwnedRun() {
+			continue
+		}
 		sessions = append(sessions, capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running", Done: w.Status == "done"})
 	}
 	return sessions
+}
+
+// ownedRunning counts the owned runs in the running status. Summary.Running
+// includes them like any window, so Decide's cap pre-filter takes them off.
+func ownedRunning(snap *watch.StateSnapshot) int {
+	n := 0
+	for _, w := range snap.Windows {
+		if w.IsOwnedRun() && w.Status == "running" {
+			n++
+		}
+	}
+	return n
 }
 
 // readCapacityInventory reads the tmux inventory of each socket, every one

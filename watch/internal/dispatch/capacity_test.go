@@ -2634,3 +2634,99 @@ esac
 	}
 	assertLaunched(t, spawned, "8")
 }
+
+// -- #1683: owned Herdr runs take no worker slot ----------------------------------
+
+// ownedWindow is a snapshot entry marked as an owned Herdr run.
+func ownedWindow(name, status string) watch.WindowState {
+	w := windowAt(name, status)
+	w.Owned = watch.OwnedHerdr
+	return w
+}
+
+// An owned running row is counted in Summary.Running like any window, but takes
+// no slot at either place that counts it: Decide's cap and repair-reserve
+// pre-filter, and the ledger's Admit over the pass's sessions. A case launches
+// only when both leave the row out. Ordinary running rows still count, and so
+// does a row whose Owned value is not the exact Herdr provenance.
+func TestAdmitOwnedRunsTakeNoSlot(t *testing.T) {
+	ordinary := windowAt("5-manual", "running")
+	owned := ownedWindow("6-refine", "running")
+	unrecognized := owned
+	unrecognized.Owned = "tmux"
+	orphanSkip := fmt.Sprintf(reasonConcurrencyCapOrphansFmt, 1)
+	tests := []struct {
+		name    string
+		machine int
+		reserve int
+		windows []watch.WindowState
+		running int // Summary.Running, as the daemon would count it
+		orphans int
+		skip    string // "" means the ticket launches
+	}{
+		{"an owned running row leaves the only slot free", 1, 0, []watch.WindowState{owned}, 1, 0, ""},
+		{"an owned running row leaves the non-reserved slot free", 2, 1, []watch.WindowState{owned}, 1, 0, ""},
+		{"only the ordinary row beside an owned one counts", 2, 0, []watch.WindowState{ordinary, owned}, 2, 0, ""},
+		{"control: an ordinary running row takes the only slot", 1, 0, []watch.WindowState{ordinary}, 1, 0, "concurrency cap reached"},
+		{"control: an ordinary running row leaves only the reserved slot", 2, 1, []watch.WindowState{ordinary}, 1, 0, wantRepairReserveSkip},
+		{"an ordinary row beside an owned one still takes the only slot", 1, 0, []watch.WindowState{ordinary, owned}, 2, 0, "concurrency cap reached"},
+		{"a row with an unrecognized Owned value still counts", 1, 0, []watch.WindowState{unrecognized}, 1, 0, "concurrency cap reached"},
+		// The orphan reason is the pre-filter's own, so these two see its count.
+		{"an owned row that is not running is not subtracted", 2, 0, []watch.WindowState{ordinary, ownedWindow("6-refine", "idle")}, 1, 1, orphanSkip},
+		{"owned rows missing from Summary never drop the count below zero", 1, 0, []watch.WindowState{owned}, 0, 1, orphanSkip},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			useLedger(t)
+			cfg := loadedConfig(t, reserveFleetFile(t, tt.machine, tt.reserve, capRepo{name: "o/r"}))
+			spawned := recordSpawns(t)
+			deps := capacityDeps(ticketRef{repo: "o/r", number: 1})
+			deps.Snapshot = snapshot(tt.running, 0, tt.windows...)
+			deps.OrphanedContainerSessions = tt.orphans
+
+			log := mustRunPass(t, cfg, deps)
+
+			if tt.skip == "" {
+				assertLaunched(t, spawned, "1")
+				return
+			}
+			assertLaunched(t, spawned)
+			assertSkipped(t, log, "o/r", 1, tt.skip)
+		})
+	}
+}
+
+// Adding an owned entry to a snapshot leaves the used-slot count unchanged.
+func TestOwnedRunLeavesTheUsedSlotCountUnchanged(t *testing.T) {
+	l, _ := useLedger(t)
+	seedHeld(t, l, capacity.KindImplement, "o/r", 99, "")
+	ordinary := windowAt("5-manual", "running")
+	before := machineCount(t, l, &watch.StateSnapshot{Windows: []watch.WindowState{ordinary}})
+	if before != 2 {
+		t.Fatalf("machine count = %d, want 2 (the held entry and the ordinary session)", before)
+	}
+
+	after := machineCount(t, l, &watch.StateSnapshot{Windows: []watch.WindowState{ordinary, ownedWindow("6-refine", "running")}})
+
+	if after != before {
+		t.Errorf("machine count = %d with an owned running row, want %d as without it", after, before)
+	}
+}
+
+// An owned done row named like a ledger entry's window is not that entry's
+// worker: the finished-worker release must not free the entry on it.
+func TestFinishedWorkerReleaseIgnoresAnOwnedDoneRow(t *testing.T) {
+	l, dir := useLedger(t)
+	seedFinishable(t, dir, capacity.KindImplement, 7)
+	useLiveWindows(t, "7-implement")
+	deps := finishedDeps([]string{"In Review"}, ownedWindow("7-implement", "done"))
+
+	log := mustRunPass(t, capacityConfig(t, 1, capRepo{name: "o/r"}), deps)
+
+	if hasLine(log, releasedInReviewLine) {
+		t.Errorf("an owned done row released the entry:\n%s", log)
+	}
+	if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 7 {
+		t.Errorf("ledger entries = %+v, want #7 kept", entries)
+	}
+}

@@ -1,0 +1,252 @@
+package refinerun
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+)
+
+// ---- the owned-run adapter over the inventory (#1683) ----
+
+func onlyOwned(t *testing.T, runs []OwnedRun) OwnedRun {
+	t.Helper()
+	if len(runs) != 1 {
+		t.Fatalf("got %d owned runs; want 1", len(runs))
+	}
+	return runs[0]
+}
+
+// assertNoHostPath fails when anything a row holds names the store directory or
+// the private generation.
+func assertNoHostPath(t *testing.T, run OwnedRun, dir, gen string) {
+	t.Helper()
+	text := fmt.Sprintf("%+v", run)
+	if strings.Contains(text, dir) {
+		t.Error("the owned run names the store directory")
+	}
+	if gen != "" && strings.Contains(text, gen) {
+		t.Error("the owned run carries the generation")
+	}
+}
+
+func TestOwned_ReturnsOnlyCurrentSchemaHerdrRunsAndLeavesTheStoreByteIdentical(t *testing.T) {
+	s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+	at := func(n int) Key { return Key{Repo: "Owner/Repo", Issue: n, Workflow: WorkflowRefine} }
+	setupRecord(t, s, at(43), BackendTmux, true)
+	writeRecordFile(t, dir, at(44), legacyRecordJSONSchema(t, 2, at(44), BackendHerdr, true))
+	writeRecordFile(t, dir, at(45), legacyRecordJSONSchema(t, 1, at(45), BackendHerdr, true))
+	ageAll(t, dir)
+	img := imageOf(t, dir)
+
+	runs, err := s.Owned(context.Background())
+
+	if err != nil {
+		t.Fatalf("Owned: %v", err)
+	}
+	if run := onlyOwned(t, runs); run.Issue != 42 || run.Repository != "owner/repo" {
+		t.Errorf("owned run = %s#%d; want only the schema 3 Herdr run owner/repo#42", run.Repository, run.Issue)
+	}
+	img.assertSame(t, dir)
+}
+
+func TestOwned_AStoreWithNoRunsIsAnEmptyList(t *testing.T) {
+	s, _ := newTestStore(t, healthyWorld().seams())
+
+	runs, err := s.Owned(context.Background())
+
+	if err != nil || runs == nil || len(runs) != 0 {
+		t.Errorf("Owned = %d runs (nil: %v), %v; want an empty, non-nil list", len(runs), runs == nil, err)
+	}
+}
+
+// The type is the whole contract with later slices: an added field (a socket, a
+// session, a launcher, a generation, a path) has to be decided here.
+func TestOwnedRun_CarriesTheRecordedEvidenceAndNoHostPath(t *testing.T) {
+	var fields []string
+	for _, f := range reflect.VisibleFields(reflect.TypeOf(OwnedRun{})) {
+		if f.IsExported() {
+			fields = append(fields, f.Name)
+		}
+	}
+	want := []string{"Handle", "LaunchID", "Repository", "Issue", "Workflow", "TerminalName", "Address",
+		"CreatedMs", "Pid", "StartIdentity", "Receipt", "Lifecycle", "Verdict", "Reason"}
+	if !slices.Equal(fields, want) {
+		t.Errorf("exported fields = %v; want %v", fields, want)
+	}
+
+	s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+	gen := generationOf(t, recordPath(t, dir, testKey()))
+
+	runs, err := s.Owned(context.Background())
+	if err != nil {
+		t.Fatalf("Owned: %v", err)
+	}
+	run := onlyOwned(t, runs)
+
+	got := run
+	got.Reason, got.instance = "", ""
+	wantRun := OwnedRun{
+		Handle: wantHandle(gen), LaunchID: testLaunchID, Repository: "owner/repo", Issue: 42,
+		Workflow: WorkflowRefine, TerminalName: "42-refine", Address: testAddress,
+		CreatedMs: testCreatedMs, Pid: testTermPid, StartIdentity: testTermStart,
+		Receipt: containerPlacement, Lifecycle: herdr.LifecycleLive, Verdict: VerdictVerified,
+	}
+	if got != wantRun {
+		t.Errorf("owned run differs from the record:\n got %+v\nwant %+v", got, wantRun)
+	}
+	wantIdentity := herdr.Identity{Address: testAddress, Name: "42-refine", CreatedMs: testCreatedMs, Pid: testTermPid, Instance: testInstance}
+	if id := run.Identity(); id != wantIdentity {
+		t.Errorf("Identity() = %+v; want %+v", id, wantIdentity)
+	}
+	assertFixedReason(t, run.Reason)
+	assertNoHostPath(t, run, dir, gen)
+}
+
+// The lifecycle is only what the store has proved: a verified run is live and
+// everything else is unknown. That includes the kept shell: a sandboxed run that
+// is still starting reads the same way, because its agent gets the launch ID only
+// at exec and its container may not be running yet.
+func TestOwned_MapsEachVerdictToTheProvenLifecycle(t *testing.T) {
+	ran := func(check world) func(t *testing.T) (*Store, string) {
+		return func(t *testing.T) (*Store, string) {
+			return herdrRun(t, healthyWorld(), check, containerPlacement)
+		}
+	}
+	cases := []struct {
+		name      string
+		build     func(t *testing.T) (*Store, string)
+		verdict   Verdict
+		lifecycle herdr.Lifecycle
+	}{
+		{"verified", ran(healthyWorld()), VerdictVerified, herdr.LifecycleLive},
+		{"kept shell, indistinguishable from a launching sandbox run", ran(modified(healthyWorld(), func(w *world) { w.procs = 0 })), VerdictUnknown, herdr.LifecycleUnknown},
+		{"reserved, launcher alive", func(t *testing.T) (*Store, string) {
+			s, dir := newTestStore(t, world{reserverStart: testStart}.seams())
+			setupRecord(t, s, testKey(), BackendHerdr, false)
+			return s, dir
+		}, VerdictPending, herdr.LifecycleUnknown},
+		{"exited", ran(modified(healthyWorld(), func(w *world) { w.core = herdr.Absent; w.procs = 0 })), VerdictExited, herdr.LifecycleUnknown},
+		{"Core unreachable", ran(world{procs: 1}), VerdictUnknown, herdr.LifecycleUnknown},
+		{"launch processes unreadable", ran(modified(healthyWorld(), func(w *world) {
+			w.procsErr, w.running = errUnreadable, []string{testContainer}
+		})), VerdictUnknown, herdr.LifecycleUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := tc.build(t)
+			img := imageOf(t, dir)
+
+			runs, err := s.Owned(context.Background())
+
+			if err != nil {
+				t.Fatalf("Owned: %v", err)
+			}
+			run := onlyOwned(t, runs)
+			if run.Verdict != tc.verdict || run.Lifecycle != tc.lifecycle {
+				t.Errorf("verdict %v, lifecycle %v (%q); want %v, %v", run.Verdict, run.Lifecycle, run.Reason, tc.verdict, tc.lifecycle)
+			}
+			assertFixedReason(t, run.Reason)
+			img.assertSame(t, dir)
+		})
+	}
+}
+
+// A confirmed run whose Confirm read no evidence is still the store's run, but it
+// can never be verified.
+func TestOwned_AConfirmedRunWithNoEvidenceIsUnknown(t *testing.T) {
+	s, dir := herdrRun(t, world{}, healthyWorld(), containerPlacement)
+
+	runs, err := s.Owned(context.Background())
+
+	if err != nil {
+		t.Fatalf("Owned: %v", err)
+	}
+	run := onlyOwned(t, runs)
+	if run.Verdict != VerdictUnknown || run.Lifecycle != herdr.LifecycleUnknown {
+		t.Errorf("verdict %v, lifecycle %v; want unknown, unknown", run.Verdict, run.Lifecycle)
+	}
+	if run.Issue != 42 || run.CreatedMs != 0 || run.Pid != 0 || run.StartIdentity != "" {
+		t.Errorf("the row for #%d carries evidence the record does not hold", run.Issue)
+	}
+	assertFixedReason(t, run.Reason)
+	assertNoHostPath(t, run, dir, generationOf(t, recordPath(t, dir, testKey())))
+}
+
+// A record that cannot be read cannot be proven to be a tmux or legacy run, so
+// it is one unknown row, never dropped.
+func TestOwned_ARecordThatCannotBeReadIsOneUnknownRow(t *testing.T) {
+	// partial is the healthy record with one piece of its evidence blanked.
+	partial := func(t *testing.T) (*Store, string) {
+		s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+		rewriteRecord(t, recordPath(t, dir, testKey()), map[string]any{"terminalStart": ""})
+		return s, dir
+	}
+	raw := func(data string) func(t *testing.T) (*Store, string) {
+		return func(t *testing.T) (*Store, string) {
+			return rawStore(t, healthyWorld().seams(), testKey(), []byte(data))
+		}
+	}
+	// changed removes the record while it is being probed.
+	changed := func(t *testing.T) (*Store, string) {
+		s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+		path := recordPath(t, dir, testKey())
+		get := s.seams.Terminal
+		s.seams.Terminal = func(ctx context.Context, target string) (herdr.Terminal, herdr.Result) {
+			if err := os.Remove(path); err != nil {
+				t.Error(err)
+			}
+			return get(ctx, target)
+		}
+		return s, dir
+	}
+	cases := []struct {
+		name  string
+		build func(t *testing.T) (*Store, string)
+		err   error
+	}{
+		{"partial evidence", partial, ErrCorrupt},
+		{"not JSON", raw("not json"), ErrCorrupt},
+		{"truncated JSON", raw(`{"schema":3,`), ErrCorrupt},
+		{"changed while checked", changed, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := tc.build(t)
+
+			runs, err := s.Owned(context.Background())
+
+			if !errors.Is(err, tc.err) {
+				t.Errorf("Owned error = %v; want %v", err, tc.err)
+			}
+			run := onlyOwned(t, runs)
+			want := OwnedRun{Lifecycle: herdr.LifecycleUnknown, Verdict: VerdictUnknown, Reason: reasonOwnedUnproven}
+			if run != want {
+				t.Errorf("owned run = %+v; want an unknown row with no record fields", run)
+			}
+			assertFixedReason(t, run.Reason)
+			assertNoHostPath(t, run, dir, "")
+		})
+	}
+}
+
+// The classifier never says verified without evidence; the adapter does not rely
+// on that.
+func TestOwnedRunOf_AVerifiedEntryWithoutCompleteEvidenceIsUnknown(t *testing.T) {
+	rec := Record{Schema: schemaVersion, Backend: BackendHerdr, Repo: "owner/repo", Issue: 42, TerminalPid: testTermPid}
+
+	run, ok := ownedRunOf(Entry{Result: result(Active, "claimed", rec)})
+
+	if !ok {
+		t.Fatal("a schema 3 Herdr entry is an owned run")
+	}
+	if run.Verdict != VerdictUnknown || run.Lifecycle != herdr.LifecycleUnknown || run.Reason != reasonUnverifiedActive {
+		t.Errorf("verdict %v, lifecycle %v, reason %q; want unknown, unknown, %q", run.Verdict, run.Lifecycle, run.Reason, reasonUnverifiedActive)
+	}
+}

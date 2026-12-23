@@ -1,0 +1,107 @@
+package refinerun
+
+import (
+	"context"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+)
+
+// The owned-run adapter (#1683): the store's Herdr runs as evidence a later
+// slice can act on. It is a view over List, so it is read-only and probes
+// nothing of its own.
+
+// reasonOwnedUnproven is the reason of a row that has no record to show.
+const reasonOwnedUnproven = "the run's record could not be read or changed while it was checked, so it cannot be told from a Herdr run"
+
+// OwnedRun is one Herdr run the store owns. It is in-process data that carries
+// the private launch ID, so it is never printed, logged or sent over a socket.
+// It holds no host path and no generation. A row for a record that could not be
+// read, or changed while it was checked, has only its verdict, lifecycle and
+// reason.
+type OwnedRun struct {
+	// Handle is the run's inventory handle.
+	Handle     string
+	LaunchID   string
+	Repository string
+	// Issue is the number of the issue or pull request the workflow runs on.
+	Issue        int
+	Workflow     string
+	TerminalName string
+	Address      string
+	// CreatedMs, Pid and StartIdentity are the evidence recorded at Confirm, all
+	// zero when the run recorded none.
+	CreatedMs     int64
+	Pid           int
+	StartIdentity string
+	// Receipt is what the launch recorded about where it was placed.
+	Receipt Placement
+	// Lifecycle is only what the store has proved: live for a verified run,
+	// unknown otherwise.
+	Lifecycle herdr.Lifecycle
+	Verdict   Verdict
+	Reason    string
+	// instance is the recorded Core instance, which only Identity hands out.
+	instance string
+}
+
+// Identity is the run's recorded terminal identity, for herdr.Match and
+// herdr.Bind. It is incomplete, and so never matches, when the run recorded no
+// evidence.
+func (r OwnedRun) Identity() herdr.Identity {
+	return herdr.Identity{Address: r.Address, Name: r.TerminalName, CreatedMs: r.CreatedMs, Pid: r.Pid, Instance: r.instance}
+}
+
+// Owned lists the Herdr runs the store owns: every schema 3 Herdr record, and
+// one unknown row for each record that cannot be proven to be anything else.
+// tmux and legacy records are left out. The list is never nil; its error is
+// List's, returned beside the rows that could still be built.
+func (s *Store) Owned(ctx context.Context) ([]OwnedRun, error) {
+	entries, err := s.List(ctx)
+	runs := []OwnedRun{}
+	for _, e := range entries {
+		if run, ok := ownedRunOf(e); ok {
+			runs = append(runs, run)
+		}
+	}
+	return runs, err
+}
+
+// ownedRunOf is the row for an inventory entry, and false for a record known to
+// belong to tmux or to an older release.
+func ownedRunOf(e Entry) (OwnedRun, bool) {
+	rec := e.Result.Record
+	if rec == (Record{}) {
+		return OwnedRun{Lifecycle: herdr.LifecycleUnknown, Verdict: VerdictUnknown, Reason: reasonOwnedUnproven}, true
+	}
+	if rec.Schema != schemaVersion || rec.Backend != BackendHerdr {
+		return OwnedRun{}, false
+	}
+	verdict, reason := e.Result.Verdict, e.Result.Reason
+	if verdict == VerdictVerified && !rec.evidence().complete() {
+		verdict, reason = VerdictUnknown, reasonUnverifiedActive
+	}
+	lifecycle := herdr.LifecycleUnknown
+	if verdict == VerdictVerified {
+		lifecycle = herdr.LifecycleLive
+	}
+	return OwnedRun{
+		Handle:        e.Handle,
+		LaunchID:      rec.LaunchID,
+		Repository:    rec.Repo,
+		Issue:         rec.Issue,
+		Workflow:      rec.Workflow,
+		TerminalName:  rec.Name,
+		Address:       rec.Address,
+		CreatedMs:     rec.TerminalCreatedMs,
+		Pid:           rec.TerminalPid,
+		StartIdentity: rec.TerminalStart,
+		Receipt: Placement{
+			WindowID: rec.WindowID, PaneID: rec.PaneID, Address: rec.Address,
+			Container: rec.Container, Runtime: rec.Runtime,
+		},
+		Lifecycle: lifecycle,
+		Verdict:   verdict,
+		Reason:    reason,
+		instance:  rec.CoreInstance,
+	}, true
+}
