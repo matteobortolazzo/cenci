@@ -234,7 +234,7 @@ function cli([op, ...args]) {
       const address = terminal(a, b);
       const screen = core('read', address, '--lines', '20');
       requireValid(terminal(a, b) === address);
-      return screen;
+      return screen.trim();
     }
     default: throw new Error('unknown action');
   }

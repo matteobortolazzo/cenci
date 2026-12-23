@@ -377,8 +377,11 @@ cat issue""")
         self.cli(*save, "0" * 64, ok=False)
         self.assertEqual(self.cli(*save, digest), digest)
         self.assertEqual(self.resume(digest)["notes"], self.notes)
-        screen.write_text("status\n  " + "\r\n  ".join(packet[i:i+80] for i in range(0, len(packet), 80)) + "\n")
-        self.assertEqual(self.cli(*save, digest), digest)
+        indented = "  " + "\r\n  ".join(packet[i:i+80] for i in range(0, len(packet), 80)) + "\n"
+        for preceding in ("status\n", ""):
+            with self.subTest(preceding=preceding):
+                screen.write_text(preceding + indented)
+                self.assertEqual(self.cli(*save, digest), digest)
         screen.write_text(packet[20:] + "\n")
         self.cli(*save, digest, ok=False)
         screen.write_text(packet + "\n")
