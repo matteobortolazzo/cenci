@@ -130,8 +130,9 @@ function cli([op, ...args]) {
       const status = savedRefinement(r);
       if (status !== 'missing') return { status };
       const result = resumeRefinement(main, r, c, d);
-      // Persist may have finished while the draft's live sources were read.
+      // Persist or launch revocation can race the live source read.
       const current = savedRefinement(r);
+      checkLaunch(main, r, 'refine', b);
       return current === 'missing' ? result : { status: current };
     }
     case 'pack-refine': {
@@ -140,6 +141,7 @@ function cli([op, ...args]) {
       requireValid(savedRefinement(r) === 'missing');
       const packet = packRefinement(main, r, c, d);
       requireValid(savedRefinement(r) === 'missing');
+      checkLaunch(main, r, 'refine', b);
       return packet;
     }
     case 'save-refine': {

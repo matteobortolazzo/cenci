@@ -351,6 +351,30 @@ cat issue""")
         (self.root / "change").touch()
         self.cli(*save, digest, ok=False)
 
+    def test_wrapped_revisions_keep_their_own_indentation_and_proposal_spaces(self):
+        self.start_refinement()
+        first = self.pack(self.resume())
+        original = self.publish(first)
+        self.notes["proposal"] = "Keep" + " " * 120 + "these spaces\n"
+        second = self.pack(self.resume())
+        pin = json.loads(second)["digest"]
+        screen = self.root / "screen"
+        save = ("save-refine", self.issue, self.handle, pin)
+
+        def display(packet, indent):
+            return "".join(indent + packet[i:i+60] + "\r\n" for i in range(0, len(packet), 60))
+
+        history = "worker\n" + display(first, "  ") + "next revision\n"
+        for damaged in (second[20:], second.replace("these spaces", "those spaces")):
+            screen.write_text(history + display(damaged, "    "))
+            self.cli(*save, ok=False)
+            self.assertEqual(self.resume()["digest"], original)
+        for indent in ("    ", ""):
+            with self.subTest(indent=indent):
+                screen.write_text(history + display(second, indent))
+                self.assertEqual(self.cli(*save), pin)
+                self.assertEqual(self.resume(pin)["notes"], self.notes)
+
     def test_competing_revisions_cannot_overwrite_another_worker_result(self):
         self.start_refinement()
         state = self.resume()

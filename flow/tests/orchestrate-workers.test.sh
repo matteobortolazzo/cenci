@@ -29,8 +29,8 @@ class Workers(unittest.TestCase):
         self.call('git', 'init', '-q')
         self.call('git', 'remote', 'add', 'origin', 'https://github.com/acme/demo.git')
 
-    def call(self, *argv, accepted=True):
-        p = subprocess.run(argv, capture_output=True, text=True, cwd=self.repo, env=self.env)
+    def call(self, *argv, accepted=True, data=''):
+        p = subprocess.run(argv, input=data, capture_output=True, text=True, cwd=self.repo, env=self.env)
         self.assertEqual(p.returncode, 0 if accepted else 2, (argv, p.stderr))
         return p.stdout.strip()
 
@@ -76,6 +76,59 @@ class Workers(unittest.TestCase):
         self.call('node', route, 'worker', '1851', 'implement', 'claude', accepted=False)
         self.call('node', route, 'worker', '1601', 'implement', 'codex', accepted=False)
         self.call('node', route, 'worker', '1601', 'refine', 'codex', accepted=False)
+
+    def test_recovery_requires_a_live_refiner_launch_and_only_the_host_can_save(self):
+        def cli(*args, **kw):
+            return self.call('node', route, *args, **kw)
+
+        def stub(name, script):
+            path = self.repo / name
+            path.write_text('#!/bin/sh\nset -eu\n' + script)
+            path.chmod(0o700)
+
+        host = self.env = dict(PATH=f"{self.repo}:{os.environ['PATH']}", HOME=str(self.repo))
+        self.call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                  'commit', '-qm', 'seed', '--allow-empty')
+        stub('gh', '''[ -z "${REVOKE:-}" ] || mv "$REVOKE" revoked
+echo '{"number":42,"title":"Test","body":"","state":"OPEN","updatedAt":"2026-01-02T00:00:00Z"}'
+''')
+        run = json.loads(cli('bind', '42', 'refine'))['run']
+        terminal = dict(address='t1', pid=os.getpid(), name='cenci-' + run[:20], created_ms=1, state='live')
+        stub('herdr-core', "echo '" + json.dumps(terminal) + "'")
+        handle = cli('open', '42', 'refine', 'standard')
+        self.env = dict(host, HC_TERMINAL_ID='t1', HC_TERMINAL_SOCKET=str(self.repo / 'socket'))
+        launch = cli('register', '42', 'refine', 'codex', 'herdr')
+        plans = self.repo / '.plans'
+        before = {p: p.read_bytes() for p in plans.iterdir()}
+        self.env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=launch)
+        basis = json.loads(cli('resume-refine', '42', 'codex'))['basis']
+        notes = dict(answers=['Local only'], decisions=[], assumptions=[], investigation=[], sizing=[],
+                     specialist=[], sources=['issue 42'], remaining=['Review'], proposal=None)
+        packet = cli('pack-refine', '42', 'codex', basis, 'new', data=json.dumps(notes))
+        cli('save-refine', '42', handle, data=packet, accepted=False)
+        self.assertEqual({p: p.read_bytes() for p in plans.iterdir()}, before)
+
+        self.env = host
+        pin = cli('save-refine', '42', handle, data=packet)
+        cli('bind', '43', 'refine')
+        other = cli('register', '43', 'refine', 'codex')
+        cli('bind', '42', 'address-review', 'codex', 'codex')
+        review = cli('register', '42', 'review', 'codex')
+        records = set(plans.iterdir())
+        fresh = cli('register', '42', 'refine', 'codex')
+        [marker] = set(plans.iterdir()) - records
+        self.env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=fresh)
+        self.assertEqual(json.loads(cli('resume-refine', '42', 'codex', pin))['notes'], notes)
+        for op, args in [('resume-refine', [pin]), ('pack-refine', [basis, pin])]:
+            for label, token, client in [('missing', '', 'codex'), ('other issue', other, 'codex'),
+                                         ('other stage', review, 'codex'), ('other agent', fresh, 'claude'),
+                                         ('revoked during read', fresh, 'codex')]:
+                with self.subTest(op=op, case=label):
+                    self.env = dict(host, CENCI_SANDBOX='1', CENCI_LAUNCH_ID=token)
+                    if label == 'revoked during read':
+                        self.env['REVOKE'] = str(marker)
+                    self.assertFalse(cli(op, '42', client, *args, data=json.dumps(notes), accepted=False))
+            (self.repo / 'revoked').rename(marker)
 
     def test_coordinator_return_cannot_skip_holds_or_arm(self):
         for file, hold, arm in [

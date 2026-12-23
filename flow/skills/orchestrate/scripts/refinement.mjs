@@ -159,12 +159,16 @@ export function packRefinement(main, r, basis, previous) {
 // and the code block's indentation. The exact packet must still verify.
 function capturedPacket(screen, expected) {
   requireValid(digest(expected));
-  const indent = /^([ \t]+)\{"version":1,"status":"draft",/m.exec(screen)?.[1];
-  const line = screen.split(/\r?\n/).map(row =>
-    indent && row.startsWith(indent) ? row.slice(indent.length) : row).join('');
+  const prefix = '{"version":1,"status":"draft",';
+  let indent = '';
+  const line = screen.split(/\r?\n/).map(row => {
+    // Each snapshot can have different padding. Spaces inside notes are data.
+    if (row.trimStart().startsWith(prefix)) indent = row.slice(0, row.indexOf(prefix));
+    return row.startsWith(indent) ? row.slice(indent.length) : row;
+  }).join('');
   const suffix = ',"digest":"' + expected + '"}';
   const end = line.lastIndexOf(suffix);
-  const start = line.lastIndexOf('{"version":1,"status":"draft",', end);
+  const start = line.lastIndexOf(prefix, end);
   requireValid(start >= 0 && end > start);
   return line.slice(start, end + suffix.length);
 }
