@@ -55,6 +55,18 @@ type Seams struct {
 	// NewGeneration mints a reservation's private generation
 	// (sandbox.NewLaunchID: 32 hex characters from crypto/rand).
 	NewGeneration func() (string, error)
+	// Endpoint resolves the Herdr Core socket Stop reads and kills through,
+	// once per stop (herdr.Endpoint).
+	Endpoint func() string
+	// TerminalAt is Terminal pinned to the Core listening at socket
+	// (herdr.InspectAt): Stop's only Core read.
+	TerminalAt func(ctx context.Context, socket, address string) (herdr.Terminal, herdr.Result)
+	// Kill ends the Core terminal at address on the Core listening at socket
+	// (herdr.Kill).
+	Kill func(ctx context.Context, socket, address string) error
+	// KillLaunch signals every process of a sandbox launch (killLaunch: a bounded
+	// sandbox.KillLaunch with its output discarded).
+	KillLaunch func(ctx context.Context, runtime, container, launchID string) error
 }
 
 func (s Seams) withDefaults() Seams {
@@ -90,6 +102,18 @@ func (s Seams) withDefaults() Seams {
 	}
 	if s.NewGeneration == nil {
 		s.NewGeneration = sandbox.NewLaunchID
+	}
+	if s.Endpoint == nil {
+		s.Endpoint = herdr.Endpoint
+	}
+	if s.TerminalAt == nil {
+		s.TerminalAt = herdr.InspectAt
+	}
+	if s.Kill == nil {
+		s.Kill = herdr.Kill
+	}
+	if s.KillLaunch == nil {
+		s.KillLaunch = killLaunch
 	}
 	return s
 }

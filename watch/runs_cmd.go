@@ -18,7 +18,7 @@ import (
 )
 
 // runsUsage is the group's usage line.
-const runsUsage = "usage: cenci runs ls [--json] | inspect <handle> [--json] | probe <handle> [--json]"
+const runsUsage = "usage: cenci runs ls [--json] | inspect <handle> [--json] | probe <handle> [--json] | stop <handle> [--json]"
 
 // runsVerbs is the closed verb set: how many positional arguments each takes and
 // its usage line.
@@ -29,6 +29,7 @@ var runsVerbs = map[string]struct {
 	"ls":      {0, "usage: cenci runs ls [--json]"},
 	"inspect": {1, "usage: cenci runs inspect <handle> [--json]"},
 	"probe":   {1, "usage: cenci runs probe <handle> [--json]"},
+	"stop":    {1, "usage: cenci runs stop <handle> [--json]"},
 }
 
 // runFields are the keys of one run, in the order every rendering uses; lsColumns
@@ -111,12 +112,16 @@ func runsFail(w io.Writer, code int, msg string) int {
 	return code
 }
 
-// runsMain implements `cenci runs ls|inspect <handle>|probe <handle> [--json]`
-// (#1801), read-only over the host's refine-run store. Exit 0 on success; 1 for an
-// unknown or ambiguous handle, an unreadable or untrusted store, a held lock, any
-// unreadable record (`ls` still prints its rows first), a sandbox, and a `probe`
-// whose state is unknown; 2 for any usage error, a malformed handle included (it
-// is refused before anything is read). Every stderr line is one fixed reason.
+// runsMain implements `cenci runs ls|inspect <handle>|probe <handle>|stop <handle>
+// [--json]` (#1801, #1906) over the host's refine-run store. `ls`, `inspect` and
+// `probe` are read-only; `stop` kills one verified Herdr run and never deletes its
+// record or touches the capacity ledger. Exit 0 on success (a `stop` that stopped
+// the run); 1 for an unknown or ambiguous handle, an unreadable or untrusted
+// store, a held lock, any unreadable record (`ls` still prints its rows first), a
+// sandbox, a `probe` whose state is unknown and a `stop` that refused or could not
+// prove the run stopped; 2 for any usage error, a malformed handle included (it
+// is refused before anything is read or signaled). Every stderr line is one fixed
+// reason.
 func runsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		_, _ = fmt.Fprintln(stdout, runsUsage)
@@ -151,8 +156,11 @@ func runsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return runsFail(stderr, 1, "cenci runs is host-only, because the refine-run store lives on the host; run it from a host shell")
 	}
 	store := refinerun.New(refinerun.Dir(), refinerun.Options{})
-	if verb == "ls" {
+	switch verb {
+	case "ls":
 		return runsList(ctx, store, *jsonOut, stdout, stderr)
+	case "stop":
+		return runsStop(ctx, store, pos[0], *jsonOut, stdout, stderr)
 	}
 	inspect := store.Inspect
 	if verb == "probe" {
@@ -187,6 +195,38 @@ func runsMain(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return runsFail(stderr, 1, "cenci runs "+verb+": the output could not be written")
 	}
 	return code
+}
+
+// runsStop stops the run handle names (#1906) and prints its outcome, `stopped`,
+// `refused` or `unknown`, with a fixed reason: only `stopped` exits 0. A handle
+// that names no single readable run is one stderr line and prints nothing on
+// stdout, like `inspect`; a handle `Stop` itself finds malformed is a usage error.
+func runsStop(ctx context.Context, store *refinerun.Store, handle string, jsonOut bool, stdout, stderr io.Writer) int {
+	res, err := store.Stop(ctx, handle)
+	switch {
+	case errors.Is(err, refinerun.ErrInvalid):
+		return runsFail(stderr, 2, "cenci runs stop: "+runsVerbs["stop"].usage)
+	case err != nil:
+		return runsFail(stderr, 1, "cenci runs stop: "+err.Error())
+	}
+	var werr error
+	if jsonOut {
+		werr = json.NewEncoder(stdout).Encode(map[string]string{"handle": handle, "outcome": res.Outcome.String(), "reason": res.Reason})
+	} else {
+		_, werr = fmt.Fprintf(stdout, "%s: %s\n", res.Outcome, res.Reason)
+	}
+	if werr != nil {
+		// Exit 1 either way (the caller got no output), but a run that was stopped
+		// must not be reported as if nothing happened.
+		if res.Outcome == refinerun.OutcomeStopped {
+			return runsFail(stderr, 1, "cenci runs stop: the run was stopped but the output could not be written")
+		}
+		return runsFail(stderr, 1, "cenci runs stop: the output could not be written")
+	}
+	if res.Outcome != refinerun.OutcomeStopped {
+		return 1
+	}
+	return 0
 }
 
 // runsList prints every record the store holds, then fails when any record or the

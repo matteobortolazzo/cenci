@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"os/exec"
 	"regexp"
 	"strings"
@@ -91,7 +92,7 @@ func Probe(ctx context.Context, target string) Result {
 }
 
 func probe(ctx context.Context, target string, timeout time.Duration) Result {
-	_, res := get(ctx, target, timeout)
+	_, res := get(ctx, "", target, timeout)
 	return res
 }
 
@@ -216,11 +217,13 @@ func Match(recorded Identity, observed Terminal, instance string) Verification {
 // is Unreachable with a zero Terminal, never a partial one. Only a live reply
 // can be verified later: Inspect reports the state as Core printed it.
 func Inspect(ctx context.Context, target string) (Terminal, Result) {
-	return inspect(ctx, target, ProbeTimeout)
+	return inspect(ctx, "", target, ProbeTimeout)
 }
 
-func inspect(ctx context.Context, target string, timeout time.Duration) (Terminal, Result) {
-	reply, res := get(ctx, target, timeout)
+// inspect is Inspect against the Core at socket; an empty socket keeps the
+// environment as it is (get).
+func inspect(ctx context.Context, socket, target string, timeout time.Duration) (Terminal, Result) {
+	reply, res := get(ctx, socket, target, timeout)
 	if res != Present {
 		return Terminal{}, res
 	}
@@ -235,8 +238,10 @@ func inspect(ctx context.Context, target string, timeout time.Duration) (Termina
 }
 
 // get runs `herdr-core get <target> --json` under timeout and classifies the
-// outcome as Probe documents. The reply is meaningful only with Present.
-func get(ctx context.Context, target string, timeout time.Duration) (getReply, Result) {
+// outcome as Probe documents. The reply is meaningful only with Present. A
+// non-empty socket pins HC_SOCKET to it, so the read can only reach that Core;
+// an empty one leaves the environment as it is.
+func get(ctx context.Context, socket, target string, timeout time.Duration) (getReply, Result) {
 	if !ValidTarget(target) {
 		return getReply{}, Unreachable
 	}
@@ -248,6 +253,9 @@ func get(ctx context.Context, target string, timeout time.Duration) (getReply, R
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, "get", target, "--json")
 	cmd.WaitDelay = probeWaitDelay
+	if socket != "" {
+		cmd.Env = append(os.Environ(), "HC_SOCKET="+socket)
+	}
 	var out cappedBuffer
 	cmd.Stdout = &out
 	// Stderr stays nil (the null device): a reply is judged by exit status and
@@ -318,7 +326,7 @@ func spaceOf(ctx context.Context, address string, timeout time.Duration) (string
 	if !ValidAddress(address) {
 		return "", false
 	}
-	reply, res := get(ctx, address, timeout)
+	reply, res := get(ctx, "", address, timeout)
 	if res != Present {
 		return "", false
 	}
