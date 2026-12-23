@@ -309,6 +309,25 @@ func TestEligibilityFenceRule(t *testing.T) {
 	}
 }
 
+// #2030: ticket and comment text is untrusted data and never a hold condition.
+// Comments copied into Ticket Details that mention plan review leave the plan
+// eligible under the full lean rule set, fenced or not.
+func TestEligibilityCommentTextNeverHolds(t *testing.T) {
+	const comments = "Comment: please do a plan review before this ships.\n" +
+		"Comment: hold for review, the last check was inconclusive.\n" +
+		"status: awaiting-input\n"
+	for _, c := range []struct{ name, text string }{
+		{"closed code fence", "```text\n" + comments + "```\n"},
+		{"plain text", comments},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			plan := base()
+			plan.ticket = "## Ticket Details\nTicket body.\n" + c.text
+			expect(t, lean(plan))
+		})
+	}
+}
+
 func TestEligibilityDocumentStructure(t *testing.T) {
 	good := base()
 	for _, c := range []struct {

@@ -1777,7 +1777,7 @@ cenci dispatch approve <id> [--repo PATH]
   earlier `human` approval for other bytes, or an unreadable one). When the record it
   replaced was a readable `held` one, a `hold reason: <full reason>` line comes first: every
   stored condition and match plus the omitted count, or `hold reason: reason unrecorded`
-  for a legacy hold. Any other replaced record prints no `hold reason:` line. It records
+  for a hold recorded without one. Any other replaced record prints no `hold reason:` line. It records
   `authorization.kind: human` (source `cli`) bound to the plan file's SHA-256, and the
   next pass launches the ticket with its `.plans/<file>` argument.
 - A plan that is not held (`lean`, `trivial`, `lean-resumed`, `lean-decided` or an
@@ -2638,7 +2638,8 @@ two pattern codes (at most 20 stored, with `omitted` counting the rest, set only
 exactly 20), and a stored pattern is a built-in sensitive-path literal, the literal
 `security.sensitivePaths` (never a configured glob) or a destructive-signal pattern, each
 at its scanned heading. `reason` is valid on `held` only and optional there: a `held`
-record without it is a hold written before #1695 and reads `reason unrecorded`. A `reason`
+record without it reads `reason unrecorded` (a hold written before #1695, or one saved
+with no reason flags). A `reason`
 on any other kind, an empty or `null` one, or one that fails the write-time rules
 (unknown or repeated code, a pattern outside `A-Za-z0-9 _.*/-` up to 64 characters, a
 location that is empty, over 256 bytes or holds a control character) makes the whole
@@ -2655,7 +2656,7 @@ What dispatch does with it:
 
 | Record | Decision |
 |--------|----------|
-| `held` | skip `awaiting human plan review (<reason>)`: the codes in stored order, at most three matches as `<location> [<pattern>]`, then `+<n> more`; `(reason unrecorded)` for a legacy hold. The `plan stale, re-plan blocked: ` line carries the same suffix |
+| `held` | skip `awaiting human plan review (<reason>)`: the codes in stored order, at most three matches as `<location> [<pattern>]`, then `+<n> more`; `(reason unrecorded)` for a hold recorded without one. The `plan stale, re-plan blocked: ` line carries the same suffix |
 | `held` with a reason that fails validation | skip `plan authorization unreadable`, the reason text never printed |
 | none, below `plan_approved` | skip `plan authorization unrecorded (legacy plan; run cenci dispatch approve)` |
 | none, at or past `plan_approved` | dispatch, noted `legacy approval (unrecorded provenance)` (an in-flight execution) |
