@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
@@ -232,6 +234,45 @@ func TestOwned_ARecordThatCannotBeReadIsOneUnknownRow(t *testing.T) {
 			}
 			assertFixedReason(t, run.Reason)
 			assertNoHostPath(t, run, dir, "")
+		})
+	}
+}
+
+// A store-wide failure is List's error beside an empty list, so a caller that
+// reads only the length would take it for no runs.
+func TestOwned_AStoreWideFailureIsAnErrorWithAnEmptyList(t *testing.T) {
+	cases := []struct {
+		name  string
+		spoil func(t *testing.T, dir string)
+		err   error
+	}{
+		{"untrusted store", func(t *testing.T, dir string) {
+			chmodUntilCleanup(t, dir, 0o770)
+		}, ErrUntrustedStore},
+		{"lock held elsewhere", func(t *testing.T, dir string) {
+			f, err := os.OpenFile(filepath.Join(dir, ".lock"), os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = f.Close() })
+			if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+				t.Fatal(err)
+			}
+		}, ErrLockUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+			tc.spoil(t, dir)
+
+			runs, err := s.Owned(context.Background())
+
+			if !errors.Is(err, tc.err) {
+				t.Errorf("Owned error = %v; want %v", err, tc.err)
+			}
+			if runs == nil || len(runs) != 0 {
+				t.Errorf("Owned = %d runs (nil: %v); want an empty, non-nil list", len(runs), runs == nil)
+			}
 		})
 	}
 }
