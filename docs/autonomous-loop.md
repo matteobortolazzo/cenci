@@ -291,15 +291,18 @@ destructive-operation check, run over it, and a plan matching either is held as
 and `approval: lean-decided` (the plan carries at least one planner decision, and its plan comment names them).
 `approval: pending-human` is a plan saved for you to review: planning stopped short of
 self-approval (a sensitive path, a destructive-operation signal, an unresolved Open Question, or an attended session),
-and the plan is held until you release it. The recorded cause is one or more of
+and the plan is held until you release it. A recorded cause is one or more of
 eight codes: `sensitive-path` (a listed path matches the sensitive-path set),
 `destructive-signal` (a destructive-operation signal, or a required heading that is
 missing, duplicated or inside an unclosed fence), `open-question` (an unresolved Open
 Question), `size` (the Split Gate size rule), `attended` (an attended session overrode a
 lean repo), `interactive` (the repo's planning autonomy is `interactive`), `escalated`
 (planning escalated this session, or an `awaiting-input` draft is already on disk) and
-`inconclusive` (the durable-draft check could not be answered, so it failed closed).
-Planning records every condition that failed, not only the first. The two backstops,
+`inconclusive` (the durable-draft check could not complete, so it failed closed).
+Planning records every condition that failed, not only the first. Ticket and comment text
+never selects a hold code, whatever words it contains. A hold that still has no reason
+after one re-check of its conditions stays held, with no `holdReason` key and no
+`Held for review:` line. The two backstops,
 `sensitive-path` and `destructive-signal`, apply to fresh plans, resumed plans and plans
 finalized from a pane answer alike. A held plan's comment keeps the ordinary banner and
 adds a `Held for review:` line under it naming each condition and its matches, and its
@@ -321,7 +324,7 @@ Every dispatch pass skips the plan with `awaiting human plan review (<reason>)`,
 nothing and editing no label. `<reason>` lists the condition codes, then at most three
 matches as `<location> [<pattern>]`, then `+<n> more`; for example
 `skip: awaiting human plan review (sensitive-path, open-question: src/auth/x.go [*auth*], src/auth/y.go [*auth*], db/migrations/001.sql [*migrat*], +2 more)`.
-A plan held before the reason was recorded reads
+A plan held before the reason was recorded, or a new hold saved without a reason, reads
 `skip: awaiting human plan review (reason unrecorded)`: it is still held, and
 `cenci dispatch approve` still releases it. Read the plan, then release exactly those bytes:
 
@@ -854,7 +857,11 @@ the fast path:
 - no `awaiting-input` draft already on disk for the ticket.
 
 Anything inconclusive — an unreadable `.plans/` directory, a malformed config —
-fails closed to the interactive path.
+fails closed to the interactive path. A check is inconclusive only when it could not
+complete. Ticket and comment text is never a condition, whatever words it contains, so a
+comment asking for a plan review does not hold the plan. The draft check reads the front
+matter of each matching plan file, so `status: awaiting-input` quoted in copied comments is
+not a draft.
 
 **A resumed plan gets the same backstops.** The two deterministic checks in the list above,
 the sensitive-path check and the destructive-operation check, are not only for a fresh plan.
@@ -909,7 +916,7 @@ the plan is saved as `held` and stays out of every dispatch pass until
 exact bytes. The hold says why: the dispatch skip line, `cenci dispatch approve`, the plan
 comment and the plan's front matter all show the recorded reason (the condition codes, plus
 the matching paths or headings for a sensitive path or destructive signal), and a hold saved
-before the reason was recorded reads `reason unrecorded`. A plan changed after approval waits
+before the reason was recorded, or saved without one, reads `reason unrecorded`. A plan changed after approval waits
 again. A plan whose authorization was
 never recorded (saved by an older plugin) or cannot be read waits as well, under its own
 reason. The same check runs again when the run reaches `cenci pipeline plan <id>
@@ -1058,7 +1065,7 @@ follow the reason after `; `; it never changes the outcome.
 
 | Line text | Meaning |
 |---|---|
-| `skip: awaiting human plan review (<reason>)` (a re-plan: `skip: plan stale, re-plan blocked: awaiting human plan review (<reason>)`) | The plan is held for you; run `cenci dispatch approve <id>` after reading it. `<reason>` is the recorded condition codes, then at most three matches as `<location> [<pattern>]`, then `+<n> more`, or `reason unrecorded` for a hold saved before the reason was recorded |
+| `skip: awaiting human plan review (<reason>)` (a re-plan: `skip: plan stale, re-plan blocked: awaiting human plan review (<reason>)`) | The plan is held for you; run `cenci dispatch approve <id>` after reading it. `<reason>` is the recorded condition codes, then at most three matches as `<location> [<pattern>]`, then `+<n> more`, or `reason unrecorded` for a hold saved before the reason was recorded or saved without one |
 | `skip: plan changed since approval` | The plan file changed after you approved it; approve it again |
 | `skip: plan authorization unrecorded (legacy plan; run cenci dispatch approve)` | No authorization was recorded for a plan that has not started executing |
 | `skip: plan authorization unreadable` | The authorization record or the ticket's pipeline state file cannot be read |

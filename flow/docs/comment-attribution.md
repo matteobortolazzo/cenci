@@ -179,7 +179,8 @@ its reason (the CLI refused a reason flag, and the record then reads
 `reason unrecorded`) still names its reason in the comment. It holds only condition
 codes, built-in pattern literals, the literal `security.sensitivePaths`, heading
 literals and repo-relative paths, never a configured glob, file contents or
-raw command output, and it is never on a plan that is not held. Like the
+raw command output, and it is never on a plan that is not held. A plan held
+with no recorded reason (#2030) carries no `Held for review:` line. Like the
 banner it is blockquoted, so `stripBlockquoteLines` removes it before any
 consumer scans the comment: it is human-facing text, never read by a consumer
 and never a trust signal, and the marker stays on its own non-blockquoted line:

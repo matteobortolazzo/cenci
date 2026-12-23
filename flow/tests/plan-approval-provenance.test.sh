@@ -247,6 +247,38 @@ if require_content PHASE1_CONTENT "${PHASE1_PLAN}" "phase-1-plan.md" \
   QA_DECIDED_TEMPLATE_MARKER='planner decisions as `decided: <answer> — <rationale> (alternative: <option label>)`'
   assert_contains_ws "${PERSIST_SECTION}" "${QA_DECIDED_TEMPLATE_MARKER}" \
     "phase-1-plan.md (## Persist the Plan) ## Q&A from Planning template must document the decided: form"
+
+  # #2030: an empty holdReasons is re-evaluated, never recorded as inconclusive.
+  # The pins are scoped to the one paragraph that carries the rule; a missing
+  # paragraph leaves it empty, so every pin still fails under its own label.
+  EMPTY_HOLD_LEAD='**Empty `holdReasons` on a held plan (#2030).**'
+  EMPTY_HOLD_PARA="$(awk -v want="${EMPTY_HOLD_LEAD}" '
+    !on && index($0, want) == 1 { on=1; print; next }
+    on && /^[[:space:]]*$/ { exit }
+    on { print }
+  ' <<<"${PERSIST_SECTION}")"
+  EMPTY_HOLD_STILL_HELD='If the value is still empty, keep the plan held'
+  assert_contains_ws "${EMPTY_HOLD_PARA}" 'This applies only to a plan being saved held.' \
+    "phase-1-plan.md (## Persist the Plan) must scope the empty-reason rule to a plan being saved held (#2030)"
+  assert_contains_ws "${EMPTY_HOLD_PARA}" 're-evaluate the conditions of the route that reached this section once, before the front matter is written' \
+    "phase-1-plan.md (## Persist the Plan) must re-evaluate an empty holdReasons once before the front matter (#2030)"
+  assert_contains_ws "${EMPTY_HOLD_PARA}" 'record every condition that fails' \
+    "phase-1-plan.md (## Persist the Plan) must record every condition the re-evaluation finds failed (#2030)"
+  assert_contains_ws "${EMPTY_HOLD_PARA}" "${EMPTY_HOLD_STILL_HELD}" \
+    "phase-1-plan.md (## Persist the Plan) must keep a plan with no recorded reason held (#2030)"
+  assert_contains_ws "${EMPTY_HOLD_PARA}" 'omit the `holdReason` key, the `Held for review:` line and every reason flag' \
+    "phase-1-plan.md (## Persist the Plan) must omit the holdReason key, comment line and reason flags (#2030)"
+  assert_contains_ws "${EMPTY_HOLD_PARA}" 'the final message say the plan was held with no recorded reason' \
+    "phase-1-plan.md (## Persist the Plan) must have the final message say no reason was recorded (#2030)"
+  assert_contains_ws "${EMPTY_HOLD_PARA}" 'never turns a held plan into a self-approved one' \
+    "phase-1-plan.md (## Persist the Plan) must never self-approve a held plan with an empty holdReasons (#2030)"
+  assert_absent_paired_ws "${PERSIST_SECTION}" "${EMPTY_HOLD_STILL_HELD}" 'records `inconclusive` rather than a hold with no reason' \
+    "phase-1-plan.md (## Persist the Plan) must drop the inconclusive fallback for an empty holdReasons (#2030)"
+  # "Before the front matter is written": the rule precedes the assembly steps.
+  EMPTY_HOLD_LINE="$(awk -v want="${EMPTY_HOLD_LEAD}" 'index($0, want) == 1 { print NR; exit }' <<<"${PERSIST_SECTION}")"
+  ASSEMBLE_LINE="$(awk -v want="**Assemble, don't re-emit.**" 'index($0, want) == 1 { print NR; exit }' <<<"${PERSIST_SECTION}")"
+  [[ -n "${EMPTY_HOLD_LINE}" && -n "${ASSEMBLE_LINE}" && "${EMPTY_HOLD_LINE}" -lt "${ASSEMBLE_LINE}" ]] || \
+    fail "phase-1-plan.md (## Persist the Plan) must place the empty-reason rule before the plan assembly steps (#2030)"
 fi
 
 # An awaiting-input draft is not an approved plan, so it must carry no key at
