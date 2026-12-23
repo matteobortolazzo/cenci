@@ -617,13 +617,17 @@ run written by an older release, a run with no confirmed terminal, or an `exited
 address and the launch processes are proven gone; nothing was signaled) or
 `unknown` (the run could not be verified, for example because the Core endpoint
 cannot be resolved, Core is unreachable, or Core shows another terminal at the
-address while the launch processes are not proven gone; or the store was busy for
-more than 500ms after the final Core read, so the observation was too old; or the
+address while the launch processes are not proven gone; or more than
+500ms passed from the start of the final Core read to the end of the last check, so
+the observation was too old; or the
 kill failed or timed out, or the launch kill failed after the terminal kill; the run
 may still be running). Nothing is signaled before every check passes. `stop` never
 deletes the record and never touches the capacity ledger: the next `cenci run` or
-lookup deletes the record once a later check proves the exit. If the launch kill
-fails or Core ended the terminal anyway, the launch watchdog and
+lookup deletes the record once a later check proves the exit. Core keeps a killed
+terminal as `finished`, and until it is removed the run usually reads `unknown` and
+the same `cenci run` launches nothing (#2028): remove it with
+`herdr-core rm <address>`, using the address from `cenci runs inspect <handle>`. If
+the launch kill fails or Core ended the terminal anyway, the launch watchdog and
 `cenci sandbox reap-orphans` remain the backstop. If the output cannot be written
 after a `stopped` outcome, the exit is still `1` and the one stderr line says the
 run was stopped. One race stays open. The window runs from the final Core read to

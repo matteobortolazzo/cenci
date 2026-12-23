@@ -69,7 +69,7 @@ type stopFixture struct {
 	onLaunchScan func()
 	// lockWait is how far the injected clock has moved by its second reading, which
 	// is the one Stop takes after the locked re-check returns; its first reading
-	// (right after the final Core read) is always stopClock.
+	// (right before the final Core read) is always stopClock.
 	lockWait   time.Duration
 	clockReads int
 }
@@ -632,6 +632,28 @@ func TestStop_AFinalObservationOlderThanTheBoundAfterTheLockedRecheckIsNeverKill
 			f.assertNoLeak(res, err)
 		})
 	}
+}
+
+// The bound covers the final Core read itself: a read that answers and then takes
+// longer than the bound to return is as old as a long lock wait, so nothing is
+// signaled.
+func TestStop_AFinalCoreReadSlowerThanTheBoundIsNeverKilled(t *testing.T) {
+	f := newStopFixture(t, healthyWorld(), containerPlacement)
+	now, reads := stopClock, 0
+	f.s.seams.Now = func() time.Time { return now }
+	f.onTerminalAt = func() {
+		if reads++; reads == 2 {
+			now = now.Add(maxObservationAge + 1)
+		}
+	}
+	before := imageOf(t, f.dir)
+
+	res, err := f.stop()
+
+	assertStop(t, res, err, OutcomeUnknown, reasonStopStale)
+	f.assertPinnedReads(2)
+	f.assertNothingDone(before)
+	f.assertNoLeak(res, err)
 }
 
 func TestStop_ARecordRemovedDuringTheProbeIsNeverKilled(t *testing.T) {

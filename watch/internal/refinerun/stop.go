@@ -59,7 +59,7 @@ const (
 	reasonStopLaunchKillFailed = "the Herdr terminal was killed but its launch processes could not be confirmed stopped; the launch watchdog and cenci sandbox reap-orphans will clean them up, and the record is kept"
 	reasonStopKilled           = "the run's Herdr terminal was killed; its record is kept until a later lookup proves the exit"
 	reasonStopRunChanged       = "the run's Herdr terminal or its process no longer matches what was verified, so nothing was stopped"
-	reasonStopStale            = "the store was busy for too long after the run was last verified, so nothing was stopped; try again"
+	reasonStopStale            = "the last check of the run took too long, so nothing was stopped; try again"
 )
 
 // maxObservationAge caps how old Stop's final Core observation may be when the
@@ -99,9 +99,10 @@ const maxObservationAge = 500 * time.Millisecond
 // live confirmed run: Reserve and Lookup replace a record only after a proven
 // exit, and Confirm and Release accept only a reservation.
 //
-// The staleness check reads the injected clock right after the final Core
+// The staleness check reads the injected clock right before the final Core
 // observation and again after the locked re-check returned: more than
 // maxObservationAge (500ms) apart is OutcomeUnknown (reasonStopStale), because
+// the read can return long after Core answered it (up to herdr.ProbeTimeout) and
 // the wait for the store lock can last up to the store's lock timeout.
 //
 // The residual window is address reuse. It runs from the final Core observation to
@@ -159,10 +160,11 @@ func (s *Store) Stop(ctx context.Context, handle string) (StopResult, error) {
 	// The classifier reads Core first and the launch processes last (a container
 	// probe that can take long), so its Core answer may be stale by now: read the
 	// terminal and its process again on the same endpoint, with the lock released.
+	// The clock is read first, so a slow read counts toward the observation's age.
+	observed := s.seams.Now()
 	if reason := s.stillVerified(ctx, socket, rec); reason != "" {
 		return StopResult{Outcome: OutcomeUnknown, Reason: reason}, nil
 	}
-	observed := s.seams.Now()
 
 	k := Key{Repo: rec.Repo, Issue: rec.Issue, Workflow: rec.Workflow}
 	var still bool
