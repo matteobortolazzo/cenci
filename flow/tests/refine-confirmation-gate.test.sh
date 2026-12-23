@@ -390,5 +390,71 @@ assert_file_contains "${REFINE_CODEX}" 'During the overrule pass, a re-analysis 
 assert_file_contains "${REFINE_SKILL}" 'cap-exempt questions the refiner raises during it are relayed through step 6' \
   "SKILL.md overrule pass must relay cap-exempt questions through the lean relay sub-procedure before the single final proposal"
 
+# =====================================================================
+# Block 9 (#2033): a child inherits a UI classification label only when the
+# gate classifies it as frontend. The gate steps, the manifest display and
+# the manifest's isFrontend field are asserted for SKILL.md and codex.md.
+# =====================================================================
+
+UI_GATE_RULE_MARKER='a child inherits a UI classification label only when `childIsFrontend(K)` is true'
+UI_PRECEDENCE_MARKER='`area:ui` follows the UI rule'
+UI_SEPARATE_MARKER='lists its inherited labels separately from the labels it earned at the gate'
+UI_LEFT_OUT_MARKER='names every UI classification label left out'
+UI_NONE_MARKER='`none` when there is none'
+UI_FIELD_RULE_MARKER='Always write `isFrontend` for every entry, as a JSON boolean copied from `childIsFrontend(K)`'
+UI_EXIT_MARKER='exits 2 before the checkpoint'
+
+# line_starting -- pure extractor (no fail() inside, since it runs in $(...)).
+line_starting() { awk -v p="$2" 'index($0, p) == 1 { print; exit }' "$1"; }
+
+# assert_line_contains <file> <line-prefix> <needle> <description> -- scoped to
+# one line so an occurrence elsewhere in the file cannot satisfy it.
+assert_line_contains() {
+  local line
+  [[ -n "$2" && -n "$3" ]] || { fail "$4: empty needle"; return; }
+  [[ -f "$1" ]] || { fail "$4: file not found: $1"; return; }
+  line="$(line_starting "$1" "$2")"
+  [[ -n "${line}" ]] || { fail "$(basename "$1") $4 (no line starting: $2)"; return; }
+  [[ "${line}" == *"$3"* ]] || fail "$(basename "$1") $4 (expected the line starting [$2] to contain: $3)"
+}
+
+assert_line_contains "${REFINE_SKILL}" '1. **Per-child classification**' "${UI_GATE_RULE_MARKER}" \
+  "gate step 1 must tie UI label inheritance to childIsFrontend(K)"
+assert_line_contains "${REFINE_SKILL}" '5. **Compute the label set per ticket**' "${UI_GATE_RULE_MARKER}" \
+  "gate step 5 must tie UI label inheritance to childIsFrontend(K)"
+assert_line_contains "${REFINE_SKILL}" '5. **Compute the label set per ticket**' "${UI_PRECEDENCE_MARKER}" \
+  "gate step 5 must state the UI rule wins over general area:* inheritance"
+assert_line_contains "${REFINE_SKILL}" '6. **Render**' "${UI_SEPARATE_MARKER}" \
+  "manifest render must list inherited labels apart from earned ones"
+assert_line_contains "${REFINE_SKILL}" '6. **Render**' "${UI_LEFT_OUT_MARKER}" \
+  "manifest render must name each UI classification label left out"
+assert_line_contains "${REFINE_SKILL}" '6. **Render**' "${UI_NONE_MARKER}" \
+  "manifest render must show none when nothing is left out"
+assert_line_contains "${REFINE_SKILL}" '   [{"slot": "child-K-of-N"' '"isFrontend": false' \
+  "the manifest example must include the isFrontend field"
+assert_file_contains "${REFINE_SKILL}" "${UI_FIELD_RULE_MARKER}" \
+  "must require a boolean isFrontend on every manifest entry"
+assert_file_contains "${REFINE_SKILL}" "${UI_EXIT_MARKER}" \
+  "must state a bad or missing isFrontend exits 2 before the checkpoint"
+
+assert_file_contains "${REFINE_CODEX}" "${UI_GATE_RULE_MARKER}" \
+  "codex.md must state the same UI label inheritance rule"
+assert_file_contains "${REFINE_CODEX}" "${UI_PRECEDENCE_MARKER}" \
+  "codex.md must state the UI rule wins over general area:* inheritance"
+assert_file_contains "${REFINE_CODEX}" "${UI_SEPARATE_MARKER}" \
+  "codex.md manifest must list inherited labels apart from earned ones"
+assert_file_contains "${REFINE_CODEX}" "${UI_LEFT_OUT_MARKER}" \
+  "codex.md manifest must name each UI classification label left out"
+assert_file_contains "${REFINE_CODEX}" "${UI_NONE_MARKER}" \
+  "codex.md manifest must show none when nothing is left out"
+assert_file_contains "${REFINE_CODEX}" "${UI_FIELD_RULE_MARKER}" \
+  "codex.md must require a boolean isFrontend on every manifest entry"
+assert_file_contains "${REFINE_CODEX}" "${UI_EXIT_MARKER}" \
+  "codex.md must state a bad or missing isFrontend exits 2 before the checkpoint"
+assert_file_contains "${REFINE_CODEX}" 'UI classification label added to the parent between the gate and the write' \
+  "codex.md drift text must cover a late UI classification label"
+assert_file_contains "${REFINE_CODEX}" 'UI classification labels reach only frontend children' \
+  "codex.md inheritance paragraph must limit UI classification labels to frontend children"
+
 echo "refine-confirmation-gate.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

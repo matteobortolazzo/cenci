@@ -179,9 +179,17 @@ signal match AND `size(T) <= automergeMaxSize` AND NOT `revoked` (the ticket's P
 ticket's own size letter (S < M < L) and a split parent is judged by its largest child letter;
 fail-closed to `withhold` on an absent/other value) and each ticket's final label set (parent per the label edit below; each child = inherited
 non-excluded parent labels + `Refined` [+ `Browser`] [+ `ui:visual-check`] [+
-`automerge:ok` when granted]). Render the complete proposal plus a per-ticket manifest (title,
+`automerge:ok` when granted]).
+Record that `frontend-classification` result for child K's own block text as `childIsFrontend(K)`.
+Among the inherited labels, a child inherits a UI classification label only when `childIsFrontend(K)` is true
+(which labels count is that skill's UI classification label rule);
+this wins over the general `area:*` inheritance, so `area:ui` follows the UI rule.
+Render the complete proposal plus a per-ticket manifest (title,
 label set, milestone, intended hierarchy/dependencies, grant/withhold + rationale, plus the
-parent's own pending ownership-claim and `Working` transition). When `refinementConfirmBeforeApply` is false, take the **policy-ready branch** only after completing all validation, the complete render, and A-list reconciliation below, then continue directly to the write phase without a final confirmation. When it is true, ask, via the client's
+parent's own pending ownership-claim and `Working` transition).
+Each new child's row lists its inherited labels separately from the labels it earned at the gate,
+and names every UI classification label left out (`none` when there is none).
+When `refinementConfirmBeforeApply` is false, take the **policy-ready branch** only after completing all validation, the complete render, and A-list reconciliation below, then continue directly to the write phase without a final confirmation. When it is true, ask, via the client's
 available user-input mechanism, "Apply this refinement as shown?" with Confirm/Decline options. With confirmation enabled, interactive mode uses this gate — no adjust loop. In lean mode the render also numbers every `### Assumptions (auto-adopted)` item and every `decided:` entry continuously as `A1…An`. The numbering is display-only; the persisted `### Assumptions (auto-adopted)` keeps plain `-` bullets. The list opens with a group headed `Decided over the cap — review before confirming`, which lists the entries decided over the cap first, under that heading, with security and destructive entries first; an entry is over-cap when it ends in the `(over the cap: <class>)` suffix, and its `<class>` orders it. This procedure orders and reconciles that group from its own record of the questions it withheld and the class tags it saw (an untagged question's class is `product`), not only from the suffix on the re-emitted entries: it matches each withheld question to its over-cap entry, takes the class from its own record when the suffix is missing or disagrees, and reconciles after every analysis pass, including the overrule re-analysis. Whenever a withheld question has no matching over-cap entry, list it under the same heading, marked "no recorded decision", so nothing withheld is invisible at Confirm. Only with confirmation enabled, in lean mode a freeform "Other" answer to the confirmation question is an overrule, not a decline. A freeform answer is always an overrule, even when its text reads like "no" or "decline". Empty or whitespace-only "Other" text is treated as Decline. The overrule is available once per run: it is recorded as `Q: Confirmation Gate overrule` / `A: <text>`, and the procedure re-runs the analysis inline exactly once, read-only, in the same `apply` invocation, asking only cap-exempt questions before one final proposal, then re-renders the gate from the top with a fresh snapshot. This is one overrule pass, never a second overrule: cap-exempt questions raised during it are asked via the client's available user-input mechanism and answered before the single final proposal, and the resumed analysis steps that carry those answers are part of the same pass. During the overrule pass, a re-analysis with neither a proposal nor questions, a malformed proposal, or any non-exempt question is a lean-contract violation: STOP with zero GitHub writes and report a lean-contract violation. That inline re-analysis preserves the same normal-mode preparation boundary (see `codex-runtime`); the overrule itself performs no GitHub write, and with confirmation enabled, nothing is written before a Confirm. The re-rendered gate offers only Confirm and Decline. Any answer other than Confirm counts as Decline, including freeform "Other" text. A **Decline** performs zero GitHub writes and requires no cleanup mutation: title,
 body, labels, assignees, milestone, and native sub-issues are state-for-state unchanged, and
 re-running refine is how to adjust. Remove the pre-confirmation parent-blocker scratch
@@ -208,7 +216,9 @@ the re-verify stops with zero writes, same as the pre-confirm check. Diff the re
 against the gate-time snapshot: **authorization-sensitive drift** (`automerge:ok`, `Browser`, or
 `ui:visual-check` changed on the parent) stops the run with zero writes and requires a fresh refinement run from scratch — no in-session re-gate; **cosmetic drift** (milestone,
 `area:*`, priority, team, or any other label) proceeds using the freshly fetched
-snapshot and discloses the drift in the final message. For a split, also repeat
+snapshot and discloses the drift in the final message.
+A UI classification label added to the parent between the gate and the write is cosmetic drift too,
+and `init` still leaves it out for a child whose `isFrontend` is `false`. For a split, also repeat
 `parent-blockers.md`'s open-blocker fetch and comparison here before claiming ownership;
 a read/validation failure or changed open set stops with zero writes.
 
@@ -286,7 +296,12 @@ recovers the same issue by re-scanning for that exact marker instead of re-creat
 Before the first create, run `"${PLUGIN_ROOT}/skills/refine/scripts/ensure-issue.sh" init --repo <owner>/<repo> --parent <parent> --checkpoint .plans/.refine-<parent>.checkpoint.json --manifest <manifest-file>`
 (add `--parent-meta <parent-meta-file>` — the parent-metadata fetch below is unconditional and fail-closed before any write, so it always succeeds by the time this runs; the flag is always passed, never omitted). The
 checkpoint lives at `.plans/.refine-<parent>.checkpoint.json` — keyed by the repo and parent issue
-it recovers, not this run, so it survives a crash across separate invocations. For each split
+it recovers, not this run, so it survives a crash across separate invocations.
+Each manifest entry carries a boolean `isFrontend` beside its slot, title and body files, seed labels and milestone.
+Always write `isFrontend` for every entry, as a JSON boolean copied from `childIsFrontend(K)`.
+`init` leaves the parent's UI classification labels off an entry whose value is `false`.
+It exits 2 before the checkpoint is written when the value is not a boolean, or when it is missing
+and the parent has a UI classification label; that is a hard stop, so create no children. For each split
 child, run `ensure-issue.sh ensure --checkpoint <path> --repo <owner>/<repo> --slot child-K-of-N
 --title <title-file> --body <body-file>` to resolve it to exactly one issue, then
 `ensure-issue.sh link --checkpoint <path> --repo <owner>/<repo> --slot child-K-of-N --parent
@@ -324,7 +339,10 @@ kept purely for legacy compat, so a parent's leftover label from before the desi
 removal is never inherited onto a new child), on top of its own seed
 labels — `automerge:ok`, `Browser`, `ui:visual-check` are never inherited from the parent's
 current labels; each child's own copy of those three, if any, comes only from the Confirmation
-Gate above; the parent-metadata fetch is unconditional and runs before any write — if it fails
+Gate above.
+Of the remaining labels, UI classification labels reach only frontend children (`area:ui` included),
+while priority, team and other labels and the milestone are always inherited.
+The parent-metadata fetch is unconditional and runs before any write — if it fails
 after one retry, the parent cannot be read after one retry, so **stop with zero writes** (D1):
 create no tickets, update no ticket body, claim no ownership, add no `Working` label, and report
 that re-running `$cenci:refine <ticket>` is how to retry. This inheritance
