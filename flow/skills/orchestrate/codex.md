@@ -31,6 +31,8 @@ sandbox. Immediately follow **Start and verify the worker**. At the verified
 prompt, use `send` for the authorized workflow and check `delivery` and
 `read` for evidence it started. Leave Codex persist and apply to the human.
 Keep **Context budgets** and the foreground loop active through approvals.
+Use **Refinement recovery** on entry and at each milestone, including before
+releasing a refiner. Only the guarded Default-mode host can save drafts.
 Load the assigned worker client's instructions even across clients.
 The following examples apply only to Codex workers.
 

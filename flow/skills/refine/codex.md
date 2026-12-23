@@ -6,14 +6,30 @@ Planning-request Plan-mode self-check first: before any other planning step, fol
 apply, and again before each write batch, run
 `node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> refine codex`.
 Require exit 0. For coordinated work reject `standalone` and require this
-repo, issue, run and assigned refiner. Follow **Context budgets** in
-`orchestrate/references/coordinate.md` and run
-`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window>`
-before each coordinated batch. On uncertainty, mismatch or `handoff`, stop
-before further work and give the coordinator the scoped handoff.
+repo, issue, run and assigned refiner. Stop on mismatch or uncertainty.
 Never start source implementation, create a worktree or run a baseline
 from refinement. After verified refinement apply, report the saved issue
 and return control to the coordinator for the assigned next stage.
+
+**Coordinated budget and recovery.** Follow **Context budgets** and
+**Refinement recovery** in `orchestrate/references/coordinate.md`. Before
+each expensive operation, including delegation, review and write batches, run
+`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> <next> <finish>`.
+On `handoff` stop new work. For a settled final proposal and its same-session
+persist use `budget refine <used> <window> finish <finish>` instead. Require
+`finish-only` and room for all remaining gates. Follow the runtime's approval
+check before any persist tool call. A fresh human-issued apply still starts
+with runtime and checkpoint verification and never reads a draft as its plan.
+
+During coordinated Plan-mode preparation, after validating identity, use read-only
+`resume-refine <id> codex` and `pack-refine <id> codex <basis> <previous>`
+through that router. Give the host the complete packet at each milestone
+and before approval. Never save a draft from Plan mode. Reuse verified
+answers, investigation, independent inventory and specialist findings only
+after checking the evidence. A complete current result satisfies its original
+delegation below. Re-run missing or invalidated work, retain every required
+fresh read and gate, and present a new proposal after context loss. Never
+infer approval or a live sizing choice from recovery.
 
 **Sizing recovery entry.** Apply `docs/ticket-sizing.md`'s **Delegated sizing choices**
 before issuing pre-flight or oversize child questions. Only a bound coordinator

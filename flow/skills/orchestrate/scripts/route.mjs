@@ -5,7 +5,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { refinementStatus } from '../../../codex/checkpoint.mjs';
-import { core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
+import { packRefinement, refinementBudget, resumeRefinement, saveRefinement } from './refinement.mjs';
+import { channel, core, delivery, finished, inspect, loadTerminal, prStages, recover, registerTerminal,
   saveTerminal, send, tabArgs, terminalName } from './herdr.mjs';
 import { agent, assignment, bind, checkLaunch, command, createRecord, fingerprint, header, nonce, plans,
   readRecord, requireValid, ticket, validatePlan } from '../../../codex/handoff.mjs';
@@ -15,19 +16,21 @@ const workerAgent = (r, stage) => stage === 'refine' ? r.refiner : r.implementer
 const kind = stage => prStages.includes(stage) ? 'pr' : 'issue';
 let main;
 
+function savedRefinement(r) {
+  if (r.refiner === 'codex') return refinementStatus(main, r.id);
+  // Claude has no Codex checkpoint. The coordinator records read-back
+  // only after checking the exact saved proposal and its native links.
+  const receipt = readRecord(path.join(plans(main), '.refined-' + r.run));
+  if (!receipt) return 'missing';
+  requireValid(receipt.run === r.run);
+  return 'complete';
+}
+
 function checkRefinement(r) {
-  if (r.refiner === 'codex') {
-    const status = refinementStatus(main, r.id);
-    if (status === 'planned') return 'await-human-apply';
-    if (status === 'needs-input') return 'needs-input';
-    if (status !== 'complete') return 'wait';
-  } else {
-    // Claude has no Codex checkpoint. The coordinator records read-back
-    // only after checking the exact saved proposal and its native links.
-    const receipt = readRecord(path.join(plans(main), '.refined-' + r.run));
-    if (!receipt) return 'wait';
-    requireValid(receipt.run === r.run);
-  }
+  const status = savedRefinement(r);
+  if (status === 'planned') return 'await-human-apply';
+  if (status === 'needs-input') return 'needs-input';
+  if (status !== 'complete') return 'wait';
   const issue = JSON.parse(command('gh', ['issue', 'view', r.id, '--repo', r.repo, '--json', 'number,state,labels'], main));
   requireValid(issue.number === Number(r.id) && issue.state === 'OPEN'
     && issue.labels.some(label => label.name === 'Refined'));
@@ -73,6 +76,12 @@ function coordinatorAssignment(id, stage, client) {
   return checkStage(r, stage, client ?? workerAgent(r, stage));
 }
 
+function worker(id, stage, client, required = true) {
+  const r = assignment(main, id, kind(stage), required);
+  checkLaunch(main, r, stage, client);
+  return checkStage(r, stage, client);
+}
+
 function open(id, stage, access) {
   requireValid(process.cwd() === main);
   requireValid(['standard', 'openai', 'azure', 'both'].includes(access));
@@ -115,9 +124,9 @@ function checkProposal(workflow, target, attachment) {
 function cli([op, ...args]) {
   const [a, b, c, d] = args;
   const count = n => requireValid(args.length === n);
-  if (op === 'budget') {
+  if (op === 'budget' && a !== 'refine') {
     count(3);
-    const limits = { refine: 120000, plan: 32000, implement: 48000, review: 24000, repair: 16000 };
+    const limits = { plan: 32000, implement: 48000, review: 24000, repair: 16000 };
     requireValid(Object.hasOwn(limits, a) && /^\d{1,9}$/.test(b) && /^[1-9]\d{0,8}$/.test(c));
     return Number(b) >= Math.min(limits[a], Number(c) / 2) * 0.8 ? 'handoff' : 'continue';
   }
@@ -125,6 +134,44 @@ function cli([op, ...args]) {
   requireValid(path.basename(git) === '.git');
   main = path.dirname(git);
   switch (op) {
+    case 'budget':
+      return refinementBudget(main, args.slice(1));
+    case 'resume-refine': {
+      requireValid(args.length >= 2 && args.length <= 4);
+      const r = worker(a, 'refine', b);
+      const status = savedRefinement(r);
+      if (status !== 'missing') return { status };
+      const result = resumeRefinement(main, r, c, d);
+      // Persist or launch revocation can race the live source read.
+      const current = savedRefinement(r);
+      checkLaunch(main, r, 'refine', b);
+      return current === 'missing' ? result : { status: current };
+    }
+    case 'pack-refine': {
+      count(4);
+      const r = worker(a, 'refine', b);
+      requireValid(savedRefinement(r) === 'missing');
+      const packet = packRefinement(main, r, c, d);
+      requireValid(savedRefinement(r) === 'missing');
+      checkLaunch(main, r, 'refine', b);
+      return packet;
+    }
+    case 'save-refine': {
+      requireValid(args.length === 2 || args.length === 3);
+      requireValid(process.cwd() === main);
+      const r = coordinatorAssignment(a, 'refine');
+      const verifyWorker = () => {
+        const live = channel(main, r, 'refine', r.refiner, b);
+        requireValid(live?.status?.app && ['idle', 'working'].includes(live.status.state));
+        requireValid(JSON.stringify(assignment(main, a)) === JSON.stringify(r));
+        requireValid(savedRefinement(r) === 'missing');
+        return live;
+      };
+      const first = verifyWorker();
+      const screen = c === undefined ? undefined : core('read', first.address, '--lines', '2000');
+      const recheck = () => requireValid(verifyWorker().ready.fingerprint === first.ready.fingerprint);
+      return saveRefinement(main, r, recheck, screen, c);
+    }
     case 'bind':
       requireValid(args.length === 2 || args.length === 4);
       requireValid(!process.env.CENCI_SANDBOX && process.cwd() === main);
@@ -150,9 +197,7 @@ function cli([op, ...args]) {
     }
     case 'worker': {
       count(3);
-      const r = assignment(main, a, kind(b), false);
-      checkLaunch(main, r, b, c);
-      return checkStage(r, b, c);
+      return worker(a, b, c, false);
     }
     case 'register': {
       requireValid(args.length === 3 || (args.length === 4 && d === 'herdr'));
@@ -189,7 +234,7 @@ function cli([op, ...args]) {
       const address = terminal(a, b);
       const screen = core('read', address, '--lines', '20');
       requireValid(terminal(a, b) === address);
-      return screen;
+      return screen.trim();
     }
     default: throw new Error('unknown action');
   }

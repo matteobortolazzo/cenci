@@ -9,11 +9,12 @@ export function requireValid(condition) {
   if (!condition) throw new Error('invalid handoff');
 }
 
-export function command(bin, args, cwd, env = process.env) {
-  return execFileSync(bin, args, {
+export function command(bin, args, cwd, env = process.env, { trim = true } = {}) {
+  const output = execFileSync(bin, args, {
     cwd, env, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8',
     timeout: 10000, maxBuffer: 1024 * 1024,
-  }).trim();
+  });
+  return trim ? output.trim() : output;
 }
 
 function origin(main) {

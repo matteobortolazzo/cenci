@@ -250,7 +250,9 @@ scaffold; the actual `.cenci/config.json` write happens in
 `cenci run configure apply repo --agent codex`, same as every other field.
 
 Independent controls mirror questions 16–17 in `phases/autonomy-settings.md` and 18–20 in `phases/fleet-enrollment.md` using the client's
-available Plan-mode question mechanism. `refinement.confirmBeforeApply` defaults to
+available Plan-mode question mechanism. Preserve any hand-edited `refinement.contextBudget`
+through every overlay, including `--all`. Never prompt for or insert it.
+`refinement.confirmBeforeApply` defaults to
 false: offer apply immediately (Recommended) or require confirmation. Record the
 boolean in `confirmBeforeApplyAnswer`, preserving an explicit false. Invalid values
 resolve to true with a notice. `refinement.automerge` defaults to off: offer off

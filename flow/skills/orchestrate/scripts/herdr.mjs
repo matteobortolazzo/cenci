@@ -16,7 +16,8 @@ export function core(...args) {
     // Keep commands literal for both clients and preserve attribution on answers.
     if (args[0] === 'send' && /^(?:\/|\$cenci:)/.test(args.at(-1))) delete env.HC_TERMINAL_ID;
   }
-  return command('herdr-core', args, undefined, env);
+  // The first row's padding identifies the indentation of a wrapped draft.
+  return command('herdr-core', args, undefined, env, { trim: args[0] !== 'read' });
 }
 
 export function tabArgs() {
@@ -109,7 +110,7 @@ export function finished(main, r, handle) {
 
 // A Core terminal can be live before the audit or client has started. Keep
 // changing activity out of its identity and never infer delivery from idle.
-function channel(main, r, stage, client, handle) {
+export function channel(main, r, stage, client, handle) {
   const rec = loadTerminal(main, r.id, handle);
   const file = recordPath(main, handle);
   const ready = readRecord(file + '.ready');
