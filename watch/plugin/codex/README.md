@@ -48,25 +48,23 @@ sockets remain under the caller's control.
 `make build`) and start the daemon once (`cenci`). See the main
 [README](../../README.md#advanced--development).
 
-## Manual hook install
-
-If you do not already have Codex hooks configured:
-
-```bash
-mkdir -p ~/.codex
-cp /path/to/cenci/watch/plugin/codex/hooks.json ~/.codex/hooks.json
-```
-
-If `~/.codex/hooks.json` already exists, merge the `hooks` entries from this directory's `hooks.json` instead of replacing the file.
-
-Codex will ask you to review/trust new hooks. Use `/hooks` in Codex if the hooks are listed as pending review.
-
 ## Plugin install
 
 The marketplace plugin root includes the Codex manifest at
 `../.codex-plugin/plugin.json`; it points back to this directory's hooks. Plugins and
 their bundled hooks are stable and enabled by default in current Codex releases — no
 feature flag is required.
+
+Install [the marketplace plugin](../../README.md#installation) once. A second
+copy of these entries in `~/.codex/hooks.json` can add another invocation or
+review prompt, and a settings-file command lacks the plugin's
+`${PLUGIN_ROOT}` substitution. If you previously copied them, use `/hooks`
+to check each source. Keep custom commands and the separate Flow guards.
+The installer leaves personal copies and saved approval decisions alone.
+
+The [Watch publisher inventory](../../docs/status-hook-cutover.md) explains
+why these hooks still run in Core terminals. Session bootstrap provisions the
+shared executable independently of routine event forwarding.
 
 ## Shared app-server and stale tmux panes
 

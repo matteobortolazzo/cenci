@@ -648,9 +648,38 @@ func dirSnapshot(t *testing.T, root string) string {
 	return b.String()
 }
 
+// Exercise the installed binary's separate registration report. Delivery
+// evidence, even a healthy record, cannot upgrade missing registrations.
+func TestHookHealthRegistrations(t *testing.T) {
+	state := t.TempDir()
+	seedHookHealth(t, state, hookhealth.Category("last-ok"), "codex", time.Minute)
+	for client, dir := range map[string]string{"claude": "hooks", "codex": "codex"} {
+		raw, err := os.ReadFile(filepath.Join("plugin", dir, "hooks.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct{ name, input, want string }{
+			{"installed", string(raw), "watch"},
+			{"missing stop", strings.Replace(string(raw), `"Stop"`, `"PRIVATE"`, 1), "drift"},
+			{"unreadable", "{PRIVATE", "unknown"},
+		} {
+			t.Run(client+"/"+tc.name, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, binaryPath, "daemon", "hook-health", "--registrations", client)
+				cmd.Env = append(os.Environ(), "HOME="+t.TempDir(), "XDG_STATE_HOME="+state)
+				cmd.Stdin = strings.NewReader(tc.input)
+				if got, err := cmd.CombinedOutput(); err != nil || string(got) != "registrations: "+tc.want+"\n" {
+					t.Errorf("wrong or unsanitized report for %s (%v)", tc.name, err)
+				}
+			})
+		}
+	}
+}
+
 // TestHookHealthReporterRejectsExtraArguments pins the usage-error contract.
 func TestHookHealthReporterRejectsExtraArguments(t *testing.T) {
-	for _, args := range [][]string{{"extra"}, {"-x"}} {
+	for _, args := range [][]string{{"extra"}, {"-x"}, {"--registrations", "other"}, {"--registrations="}, {"--registrations", "codex", "extra"}} {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
 			_, stderr, exit := hookHealthCLI(t, t.TempDir(), args...)
 			if exit != 2 {

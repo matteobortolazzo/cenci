@@ -363,6 +363,77 @@ assert_not_contains "${CASE_CALLS}" "service-status"
 assert_not_contains "${CASE_CALLS}" "install-service"
 assert_not_contains "${CASE_OUTPUT}" "login service"
 
+echo "case: standalone doctor checks each installed Watch bundle separately from delivery (#1757)"
+run_doctor_case_with_hook_health doctor-registrations dual healthy
+bundle="${ROOT}/watch/plugin"
+inventory='{"installed":[{"pluginId":"cenci-watch@other","version":"9.9.9","enabled":true},{"pluginId":"cenci-watch@cenci","version":"1.0.0","enabled":true,"installed":true}]}'
+claude_record="$CASE_HOME/.claude/plugins/installed_plugins.json"
+claude_cache="$CASE_HOME/.claude/plugins/cache/cenci/cenci-watch/1.0.0"
+codex_manifest="$CASE_HOME/.codex/plugins/cache/cenci/cenci-watch/1.0.0/.codex-plugin/plugin.json"
+write_watch_record() {
+    jq -n --arg p "$1" '{"plugins":{"cenci-watch@cenci":[{"scope":"project","version":"9.9.9"},
+        {"scope":"user","version":"1.0.0","installPath":$p}]}}' > "$claude_record"
+}
+write_watch_record "$claude_cache"
+for client in claude codex; do
+    dir=hooks
+    if [[ "$client" == codex ]]; then dir=codex; fi
+    root="${CASE_HOME}/.$client/plugins/cache/cenci/cenci-watch"
+    mkdir -p "$root/1.0.0/$dir" "$root/1.0.0/.$client-plugin" "$root/9.9.9/$dir"
+    cp "$bundle/$dir/hooks.json" "$root/1.0.0/$dir/hooks.json"
+    jq '.version="1.0.0"' "$bundle/.$client-plugin/plugin.json" > "$root/1.0.0/.$client-plugin/plugin.json"
+    printf 'PRIVATE_STALE\n' > "$root/9.9.9/$dir/hooks.json"
+done
+check_regs() {
+    invoke_doctor doctor-registrations "BUNDLE=$bundle" "CODEX_FIXTURE_INVENTORY=$inventory" "$@"
+    [[ "$DOCTOR_EXIT" == 0 ]]
+    assert_contains "$DOCTOR_OUTPUT" 'hook health: healthy'
+    assert_not_contains "$DOCTOR_OUTPUT" 'PRIVATE'
+}
+check_regs
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations match the hook publisher'
+assert_contains "$DOCTOR_OUTPUT" 'Codex Watch registrations match the hook publisher'
+write_watch_record "$WORK/PRIVATE-missing"
+jq '.version="1.0.0" | .hooks="./elsewhere.json"' "$bundle/.codex-plugin/plugin.json" > "$codex_manifest"
+check_regs
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations unknown'
+assert_contains "$DOCTOR_OUTPUT" 'Codex Watch registrations unknown'
+assert_not_contains "$DOCTOR_OUTPUT" 'match the hook publisher'
+write_watch_record "$claude_cache"
+jq '.version="1.0.0"' "$bundle/.codex-plugin/plugin.json" > "$codex_manifest"
+check_regs REGISTRATION_REPLY=core
+assert_contains "$DOCTOR_OUTPUT" 'Codex Watch registrations select Herdr Core'
+check_regs REGISTRATION_REPLY=drift
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations differ'
+check_regs REGISTRATION_REPLY=watch REGISTRATION_EXIT=1
+assert_contains "$DOCTOR_OUTPUT" 'Codex Watch registrations unknown'
+assert_not_contains "$DOCTOR_OUTPUT" 'match the hook publisher'
+check_regs REGISTRATION_REPLY=PRIVATE
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations unknown'
+cp "$bundle/codex/hooks.json" "$CASE_HOME/.codex/hooks.json"
+printf '%s\n' '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/ordinary/notify.sh PRIVATE"}]}]}}' > "$CASE_HOME/.claude/settings.json"
+check_regs
+assert_contains "$DOCTOR_OUTPUT" 'Codex has a separate Watch hook in user settings'
+assert_not_contains "$DOCTOR_OUTPUT" 'Claude has a separate Watch hook'
+cmp "$bundle/codex/hooks.json" "$CASE_HOME/.codex/hooks.json"
+printf '%s\n' '{"enabledPlugins":{"cenci-watch@cenci":false}}' > "$CASE_HOME/.claude/settings.json"
+check_regs 'CODEX_FIXTURE_INVENTORY={"installed":[{"pluginId":"cenci-watch@cenci","version":"1.0.0","enabled":false}]}'
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch plugin is disabled'
+assert_contains "$DOCTOR_OUTPUT" 'Codex Watch plugin is disabled'
+assert_not_contains "$DOCTOR_OUTPUT" 'match the hook publisher'
+# Dotfile managers link this file. A read-only check must follow the link.
+mv "$CASE_HOME/.claude/settings.json" "$WORK/linked-settings.json"
+ln -s "$WORK/linked-settings.json" "$CASE_HOME/.claude/settings.json"
+check_regs
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch plugin is disabled'
+assert_not_contains "$DOCTOR_OUTPUT" 'Claude user hook settings could not be verified'
+rm "$CASE_HOME/.claude/settings.json"
+printf '{}\n' > "$CASE_HOME/.claude/settings.json"
+mv "$CASE_HOME/.claude/plugins/cache/cenci/cenci-watch/1.0.0/hooks/hooks.json" "$WORK/held-manifest"
+check_regs
+assert_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations unknown'
+assert_not_contains "$DOCTOR_OUTPUT" 'Claude Watch registrations match'
+
 echo "case: doctor maps hook-health 'healthy' to ok without failing doctor (#1239)"
 run_doctor_case_with_hook_health doctor-hook-health-healthy claude healthy
 [[ "${DOCTOR_EXIT}" -eq 0 ]]

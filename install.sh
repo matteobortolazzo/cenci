@@ -1186,6 +1186,90 @@ check_install() {
 	[ "$DOCTOR_FAILED" -eq 0 ] || die "Fix the required tools above and run the installer again."
 }
 
+# The marketplace manifest selects the publisher before any hook can run.
+# Check the client-reported version only. The newest cache, another client's
+# successful delivery, or the presence of Herdr is not evidence for this one.
+doctor_watch_registrations() {
+	local client="$1" label base dir settings version inventory user_state root bin report
+	case "$client" in
+	claude)
+		label=Claude
+		base="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+		base="${base%/}"
+		dir=hooks
+		settings="$base/settings.json"
+		# A project installation can have a different scope and path. Only
+		# inspect a unique active user-level bundle here.
+		version=""
+		if [ -f "$base/plugins/installed_plugins.json" ] && [ ! -L "$base/plugins/installed_plugins.json" ]; then
+			version="$(jq -ers --arg key "cenci-watch@$MARKETPLACE_NAME" \
+				--arg cache "$base/plugins/cache/$MARKETPLACE_NAME/cenci-watch/" '
+				select(length==1) | [.[0].plugins[$key][] | select(.scope=="user")] |
+				select(length==1) | .[0] | select(.installPath==($cache+.version)) | .version
+			' "$base/plugins/installed_plugins.json" 2>/dev/null)" || version=""
+		fi
+		;;
+	codex)
+		label=Codex
+		base="${CODEX_HOME:-$HOME/.codex}"
+		dir=codex
+		settings="$base/hooks.json"
+		inventory="$(run_bounded 5 codex plugin list --json 2>/dev/null)" || inventory=""
+		version="$(jq -ers --arg key "cenci-watch@$MARKETPLACE_NAME" '
+			select(length==1) | [.[0].installed[] | select(.pluginId==$key)] | select(length==1) | .[0] |
+			if .enabled==false then "disabled" elif .enabled==true and .installed==true then .version else empty end
+		' <<<"$inventory" 2>/dev/null)" || version=""
+		;;
+	*) return 1 ;;
+	esac
+
+	# Detect the old manual copy instructions without editing personal
+	# settings, attributing an arbitrary notify.sh to Watch, or printing it.
+	user_state=none
+	if [ -e "$settings" ] || [ -L "$settings" ]; then
+		if [ -f "$settings" ]; then
+			user_state="$(jq -ers --arg client "$client" --arg key "cenci-watch@$MARKETPLACE_NAME" '
+				select(length==1) | .[0] | select(type=="object") |
+				if $client=="claude" and (.enabledPlugins[$key]==false or .disableAllHooks==true) then "disabled"
+				elif any(.hooks[]?[]?.hooks[]?.command? | strings;
+					if $client=="codex" then contains("${PLUGIN_ROOT}/codex/notify.sh")
+					else contains("${CLAUDE_PLUGIN_ROOT}/hooks/notify.sh") end)
+				then "copy" else "none" end
+			' "$settings" 2>/dev/null)" || user_state=unknown
+		else
+			user_state=unknown
+		fi
+	fi
+	if [ "$version" = disabled ] || [ "$user_state" = disabled ]; then
+		warn "$label Watch plugin is disabled in this client. Check its plugin and hook settings."
+		return 0
+	fi
+	case "$user_state" in
+	copy) warn "$label has a separate Watch hook in user settings. Review it for duplicate notifications." ;;
+	unknown) warn "$label user hook settings could not be verified." ;;
+	esac
+
+	report=""
+	if [[ "$base" = /* && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+		root="$base/plugins/cache/$MARKETPLACE_NAME/cenci-watch/$version"
+		if [ ! -L "$root" ] && [ -f "$root/.$client-plugin/plugin.json" ] && [ ! -L "$root/.$client-plugin/plugin.json" ] &&
+			jq -es --arg v "$version" --arg client "$client" '
+				length==1 and (.[0] | .name=="cenci-watch" and .version==$v and
+					(if $client=="codex" then .hooks=="./codex/hooks.json" else (has("hooks")|not) end))
+			' "$root/.$client-plugin/plugin.json" >/dev/null 2>&1 &&
+			[ -f "$root/$dir/hooks.json" ] && [ ! -L "$root/$dir/hooks.json" ] &&
+			bin="$(cenci_binary_for_doctor)" && [ -n "$bin" ]; then
+			report="$("$bin" daemon hook-health --registrations "$client" 2>/dev/null <"$root/$dir/hooks.json")" || report=""
+		fi
+	fi
+	case "$report" in
+	"registrations: watch") say "    $label Watch registrations match the hook publisher. See hook health for delivery." ;;
+	"registrations: core") say "    $label Watch registrations select Herdr Core. Live status is unverified." ;;
+	"registrations: drift") warn "$label Watch registrations differ from the installed reporter. Run cenci update and check again." ;;
+	*) warn "$label Watch registrations unknown. Check the installed plugin and cenci version." ;;
+	esac
+}
+
 run_doctor() {
 	DOCTOR_FAILED=0
 	# Hints must match how doctor was reached: standalone `cenci doctor` can
@@ -1279,6 +1363,7 @@ run_doctor() {
 		for p in $ALL_PLUGINS; do
 			if plugin_installed "$p"; then
 				ok "Claude: $p"
+				if [ "$MODE" = doctor ] && [ "$p" = cenci-watch ]; then doctor_watch_registrations claude; fi
 			elif [ "$?" -eq 2 ]; then
 				fail "Claude: could not query installed plugins"
 				DOCTOR_FAILED=1
@@ -1292,6 +1377,7 @@ run_doctor() {
 		for p in $ALL_PLUGINS; do
 			if codex_plugin_installed "$p"; then
 				ok "Codex: $p"
+				if [ "$MODE" = doctor ] && [ "$p" = cenci-watch ]; then doctor_watch_registrations codex; fi
 			elif [ "$?" -eq 2 ]; then
 				fail "Codex: could not query installed plugins"
 				DOCTOR_FAILED=1

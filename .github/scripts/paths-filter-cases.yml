@@ -114,6 +114,12 @@ cases:
     step: extra
     paths: [sandbox/tests/lib/example.sh]
     expect: {watch: 'true'}
+  - name: watch-extra-flow-guard
+    workflow: watch-ci.yml
+    job: changes
+    step: extra
+    paths: [flow/hooks/scripts/guard-main-worktree.sh]
+    expect: {watch: 'true'}
   - name: watch-extra-watch-source
     workflow: watch-ci.yml
     job: changes

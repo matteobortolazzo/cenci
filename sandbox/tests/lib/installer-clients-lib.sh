@@ -146,6 +146,10 @@ case "$*" in
     fi
     ;;
   "plugin marketplace remove "*) rm -f "${CODEX_MARKETPLACE_FILE}"; exit 0 ;;
+  "plugin list --json")
+    [ -n "${CODEX_FIXTURE_INVENTORY:-}" ] && printf '%s\n' "$CODEX_FIXTURE_INVENTORY"
+    exit 0
+    ;;
   "plugin list")
     list_format=$(cat "$(dirname "$0")/codex-list-format")
     if [ "${list_format}" = legacy ]; then
@@ -861,6 +865,17 @@ if [ "\${1:-}" = version ]; then
     esac
 fi
 if [ "\${1:-}" = daemon ] && [ "\${2:-}" = hook-health ]; then
+    if [ "\${3:-}" = --registrations ]; then
+        case "\${4:-}" in
+            claude) dir=hooks ;;
+            codex) dir=codex ;;
+            *) exit 2 ;;
+        esac
+        # Demand the actual active manifest on stdin, not a stale cache.
+        cmp -s - "\${BUNDLE:?}/\$dir/hooks.json" || exit 1
+        printf 'registrations: %s\n' "\${REGISTRATION_REPLY:-watch}"
+        exit "\${REGISTRATION_EXIT:-0}"
+    fi
     case '${mode}' in
         unknown-subcommand)
             echo "cenci: unknown subcommand 'hook-health'" >&2

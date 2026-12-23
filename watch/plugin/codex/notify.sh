@@ -16,12 +16,17 @@
 
 set -u
 
-# Codex sets PLUGIN_ROOT for native plugins. Keep the legacy variable as a
-# compatibility fallback, then resolve one level above codex/ for manual runs.
-ROOT="${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-$(dirname "$0")/..}}"
+# Keep helper lookup relative to the script, independent of PLUGIN_ROOT.
+# This runs on every tool call, so avoid spawning dirname. A manual
+# "sh notify.sh" from codex/ supplies a name without a slash.
+case "$0" in
+*/*) _codex_dir=${0%/*}; _codex_dir=${_codex_dir:-/} ;;
+*) _codex_dir=. ;;
+esac
+ROOT="${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT:-$_codex_dir/..}}"
 # shellcheck source-path=SCRIPTDIR
 # shellcheck source=../lib/codex-bin-dir.sh
-. "$(dirname "$0")/../lib/codex-bin-dir.sh"
+. "$_codex_dir/../lib/codex-bin-dir.sh"
 BIN=""
 if BIN_DIR=$(cenci_codex_bin_dir "$ROOT" 2>/dev/null); then
 	BIN="$BIN_DIR/cenci"
@@ -34,12 +39,12 @@ fi
 if [ ! -x "$BIN" ]; then
 	# shellcheck source-path=SCRIPTDIR
 	# shellcheck source=../lib/resolve-bin.sh
-	. "$(dirname "$0")/../lib/resolve-bin.sh"
+	. "$_codex_dir/../lib/resolve-bin.sh"
 	BIN="$(resolve_cenci_bin 2>/dev/null)" || BIN=""
 	if [ -z "$BIN" ]; then
 		# Fail open: a missing hook-health.sh (partial plugin update) must not
 		# make the wrapper exit non-zero or print (dash exits on a failed `.`).
-		_hh_lib="$(dirname "$0")/../lib/hook-health.sh"
+		_hh_lib="$_codex_dir/../lib/hook-health.sh"
 		if [ -r "$_hh_lib" ]; then
 			# shellcheck source-path=SCRIPTDIR
 			# shellcheck source=../lib/hook-health.sh

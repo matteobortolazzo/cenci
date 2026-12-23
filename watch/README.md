@@ -176,6 +176,13 @@ session: start the legacy session on its server, or re-point it with
 Normal state changes are push-driven—there is no polling loop watching agent processes.
 Only stale-session cleanup runs periodically.
 
+**Herdr Core launches still use Watch for agent status.** The marketplace
+hooks stay enabled for both clients until the Core feed and its native
+observations cover the affected sessions. There is no status-source setting
+to choose. Install the marketplace plugin once and leave personal hooks
+separate. See the [publisher inventory](docs/status-hook-cutover.md) and
+[native verification record](docs/status-hook-evidence.md).
+
 ### Architecture details
 
 The core daemon keys state by agent session id, maps hook events to statuses, and owns
@@ -6378,6 +6385,30 @@ binary that predates `service-status`).
 
 #### Hook health (`cenci daemon hook-health`)
 
+Standalone `cenci doctor` checks the installed Watch registrations separately
+from delivery. It checks the active user-level bundle for each installed
+client and warns about a possible second copy in personal hook settings.
+It never edits those settings. A matching bundle cannot prove hook trust,
+live delivery or the status of an individual terminal.
+
+To inspect an individual marketplace manifest offline, run the matching
+command from `watch/`.
+
+```sh
+cenci daemon hook-health --registrations claude < plugin/hooks/hooks.json
+cenci daemon hook-health --registrations codex < plugin/codex/hooks.json
+```
+
+This mode prints `registrations: watch` for the current publisher or
+`registrations: core` for a release with verified Core coverage. A bundle
+that needs reconciliation gives `registrations: drift`. Missing, malformed,
+ambiguous or oversized input gives `registrations: unknown`. Each rendered
+state exits 0. Check the state itself. An invalid client is a usage error
+(exit 2). The [cutover inventory](docs/status-hook-cutover.md) lists the
+remaining integrations and required evidence.
+
+With no flags, the command reports delivery.
+
 Hooks always exit 0 and print nothing, so a wrapper that cannot find the binary, a
 bootstrap that cannot install it, an unparseable hook payload or an unreachable
 event socket would otherwise leave no trace. Each such failure leaves one tiny
@@ -7037,10 +7068,15 @@ five-minute bound, and the rest of the object is then the scan before it.
 |------------|--------|-------|
 | `SessionStart` | Idle | Fresh session, no task yet |
 | `UserPromptSubmit` | Running | User just submitted a prompt |
-| `Notification` (permission_prompt) | NeedInput | Permission dialog shown |
-| `PreToolUse` (when NeedInput) | Running | Permission was granted |
+| `Notification` | NeedInput or Done | `permission_prompt`, `agent_needs_input` and `elicitation_dialog` request attention. A main-agent `agent_completed` finishes the turn. Other types leave status alone. |
+| `PreToolUse` | NeedInput or Running | `AskUserQuestion`, `request_user_input`, `EnterPlanMode` and `ExitPlanMode` wait for input. Other tools indicate work. |
+| `PermissionRequest` | NeedInput | Approval prompt shown |
+| `PermissionDenied` | Running | The classifier denied the call and the agent can continue |
+| `PostToolUse` | Running | Work continues. Late completions from other tools cannot clear an input question. |
+| `PostToolUseFailure` | Stopped or Running | An explicit interruption stops the turn. A tool failure alone allows another attempt. |
 | `Stop` | Done | Claude finished responding |
 | `Stop` (background work in flight) | Running | Turn ended, but a backgrounded task or a pending wakeup can still resume it |
+| `StopFailure` | Stopped | The turn ended on an API error |
 | `PostModelSwitch` | (unchanged) | The model changed, possibly by Claude Code's own fallback; recorded for display and in the hook-side store, never a status change (see [Model switches](#model-switches-cenci-daemon-model-switches)) |
 | `SessionEnd` | Remove | Restore window, clean up |
 
@@ -7066,7 +7102,7 @@ missing-pane cleanup, and the paneless session TTL still apply to every hold.
 | `SessionStart` | Idle | Fresh session, no task yet |
 | `UserPromptSubmit` | Running | User just submitted a prompt |
 | `PermissionRequest` | NeedInput | Approval prompt shown |
-| `PreToolUse` | Running | Codex is about to run a tool |
+| `PreToolUse` | Running or NeedInput | A normal tool indicates activity. An explicit input tool, when reported, requests attention. |
 | `PostToolUse` | Running | Codex completed a tool call and is still working |
 | `Stop` | Done | Codex finished responding |
 | `Interrupt` | Stopped | The turn was interrupted (for example with ESC) |

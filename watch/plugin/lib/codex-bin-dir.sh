@@ -5,7 +5,15 @@
 # It prints the binary directory, or fails without printing an unsafe path.
 cenci_codex_bin_dir() (
 	_root=$(CDPATH='' cd -P -- "$1" 2>/dev/null && pwd -P) || return 1
-	_version=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$_root/.codex-plugin/plugin.json" 2>/dev/null | head -n1)
+	# Stop at the first matching line. A separate head would mask a failed
+	# read and cost an extra process on every notification.
+	_version=$(sed -n '
+		s/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p
+		t found
+		d
+		:found
+		q
+	' "$_root/.codex-plugin/plugin.json" 2>/dev/null) || return 1
 	case "$_version" in
 	'' | *[!A-Za-z0-9._+-]* | . | .. | *..*) return 1 ;;
 	esac
