@@ -2005,8 +2005,9 @@ func shortenAzureMarkerProbeTimeout(t *testing.T, d time.Duration) {
 // at the helper: whatever the reason the decision is not staged (a withdrawn
 // grant, a denial, a repository that no longer requests Azure, an image without
 // the CLI), a present marker prints exactly one Warning line that says host
-// Azure copies seeded under an earlier grant were kept in the home volume and
-// names both recoveries, and never prints the container-written marker content.
+// Azure copies were kept in the home volume, that the grant may have been for
+// another repository with the same directory name, and names both recoveries and
+// `--name`, and never prints the container-written marker content.
 func TestWarnAzureKeptCopies_NotStagedWithMarker_WarnsOnceNamingTheRecovery(t *testing.T) {
 	for _, reason := range []string{"not-requested", "denied", "no-grant", "capability-unsupported", "capability-unverifiable", "capability-stale"} {
 		t.Run(reason, func(t *testing.T) {
@@ -2020,10 +2021,13 @@ func TestWarnAzureKeptCopies_NotStagedWithMarker_WarnsOnceNamingTheRecovery(t *t
 				t.Fatalf("the warning is not exactly one Warning: line: %q", out)
 			}
 			for _, want := range []string{
-				"host Azure copies seeded under an earlier grant were kept in the home volume",
+				"host Azure copies",
+				"were kept in the home volume",
+				"the grant may have been for another repository with the same directory name",
 				"`az logout`",
 				"~/.azure/.cenci-host-seeded",
 				"`cenci sandbox prune --volumes`",
+				"`cenci open --name <name>`",
 			} {
 				if !strings.Contains(out, want) {
 					t.Errorf("the warning %q does not name %q", out, want)
@@ -2099,7 +2103,7 @@ func requireDistinctFailedReadWarning(t *testing.T, out string) {
 	if !strings.Contains(out, "could not read the Azure seeded-copies marker") || !strings.Contains(out, "unknown") {
 		t.Errorf("the warning %q does not say the read failed and the state is unknown", out)
 	}
-	for _, notWant := range []string{"earlier grant", "`az logout`", "prune --volumes", keptCopiesMarkerContent} {
+	for _, notWant := range []string{"were kept in the home volume", "`az logout`", "prune --volumes", keptCopiesMarkerContent} {
 		if strings.Contains(out, notWant) {
 			t.Errorf("the read-failure warning %q carries %q from the kept-copies wording", out, notWant)
 		}

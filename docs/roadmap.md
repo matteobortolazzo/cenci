@@ -120,8 +120,8 @@ only live defect. A ticket with no milestone is untriaged.
 
 - **Azure credentials.** [#1771] labels and classifies the image, [#1803]
   requires a host grant before any credential is staged, and [#1804] warns
-  about copies kept after a grant is withdrawn. Until [#1803] lands, a
-  repository’s `sandbox.azure` setting alone stages host credentials.
+  about copies kept after a grant is withdrawn. A repository’s `sandbox.azure`
+  setting alone stages no host credentials.
 - **Confirmed supervision.** [#1739] distinguishes a published PR from a
   confirmed watcher. [#1786] bounds the forwarded arm acknowledgement and
   [#1787] classifies its result.

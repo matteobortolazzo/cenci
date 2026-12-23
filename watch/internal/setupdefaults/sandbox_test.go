@@ -323,13 +323,18 @@ func TestSandboxAzure_ToolRequestIsRecordedApartFromHostConsent(t *testing.T) {
 		if r.Sandbox.AzureEffective.Value || r.Sandbox.AzureEffective.Verified {
 			t.Fatalf("azure access = %+v, want off and unverified", r.Sandbox.AzureEffective)
 		}
-		for _, want := range []string{"#1803", "sandbox.azure", "launch"} {
+		for _, want := range []string{"sandbox.azure", "sandboxAzure.repositories", "launcher", "Azure CLI", "not launch behaviour"} {
 			if !strings.Contains(r.Sandbox.AzureEffective.Note, want) {
 				t.Errorf("azure access note = %q, want it to mention %q", r.Sandbox.AzureEffective.Note, want)
 			}
 		}
-		if r.Sandbox.AzureConsent.Note == "" {
-			t.Error("host consent must say why it is unavailable")
+		if want := "setup does not read the host grant yet"; !strings.Contains(r.Sandbox.AzureConsent.Note, want) {
+			t.Errorf("host consent note = %q, want it to say %q", r.Sandbox.AzureConsent.Note, want)
+		}
+		for name, note := range map[string]string{"access": r.Sandbox.AzureEffective.Note, "consent": r.Sandbox.AzureConsent.Note} {
+			if strings.Contains(note, "#1803") {
+				t.Errorf("azure %s note = %q, still waits on #1803", name, note)
+			}
 		}
 		requireNotBlocked(t, r)
 	})

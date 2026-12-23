@@ -139,8 +139,9 @@ decision, `decideAzure` in `watch/internal/sandbox/launcher/azure.go` (#1803). W
 `~/.azure` auth files are bind-mounted read-only under `/tmp/host-azure-creds` and seeded once into
 `/home/dev/.azure` by `entrypoint.sh` (`seed_azure_creds`, `lib/seed-auth.sh`) — atomically, since a per-file
 copy could splice the host's profile onto a container-side token cache — followed by a `.cenci-host-seeded`
-marker (#1804) that the launcher reads to warn, before attach, that copies seeded under an earlier grant were
-kept after a withdrawal. Cenci never deletes seeded copies on withdrawal; only an explicit `--reseed-creds` under
+marker (#1804) that the launcher reads to warn, before attach, that copies seeded under a host grant were
+kept in the home volume, after a withdrawal or for another repository with the same directory name, which shares
+that volume (#1894). Cenci never deletes seeded copies on withdrawal; only an explicit `--reseed-creds` under
 a grant replaces the set and removes container-side auth files the host did not stage. Cloud credentials are
 staged only where `az` exists to use them; every other credential is staged for every sandbox. Per-repo images include the shared
 Node runtime, never the agent packages. **Invariant:** each fragment and its corresponding block in `Dockerfile` must stay

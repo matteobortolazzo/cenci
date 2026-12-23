@@ -2790,3 +2790,209 @@ func TestAudit_AzureCredentials_RunningBasisCarriesTheCurrentDecision(t *testing
 	}
 	requireDecision(t, "running posture", posture.AzureCredentials, false, "no-grant")
 }
+
+// -- ticket #1894: the running container's Azure staging in the audit --------
+
+// observedWithAzureMounts scripts the observed-inspect probe of a running
+// container whose mounts are the workspace plus the read-only Azure staging
+// binds for files.
+func observedWithAzureMounts(h azureHost, files ...string) string {
+	out := "cenci-sandbox:latest|bridge|runc||0\n" + h.repo + "::/workspace::true\n"
+	for _, name := range files {
+		out += filepath.Join(h.home, ".azure", name) + "::" + azureCredsStageDir + "/" + name + "::false\n"
+	}
+	return out + "\n"
+}
+
+// auditRunningAzure audits h with its scoped container running with the Azure
+// staging binds for files. With grant false the container was created under a
+// grant that has since been withdrawn (or never had one); with grant true the
+// host grants the repository now.
+func auditRunningAzure(t *testing.T, h azureHost, grant bool, files ...string) Posture {
+	t.Helper()
+	h.apply(t, azureStageable)
+	if !grant {
+		h.writeGrant(t, nil, nil)
+	}
+	scope := ComputeScope("claude", "", h.repo, h.home)
+	eng, _ := azureAuditEngine(t)
+	t.Setenv("FAKE_PS", scope.ContainerName+"\n")
+	t.Setenv("FAKE_OBSERVED_POSTURE", observedWithAzureMounts(h, files...))
+
+	posture, err := eng.Audit(Options{Agent: "claude"})
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	if posture.Basis != PostureBasisRunning {
+		t.Fatalf("Basis = %q, want %q for a running scoped container", posture.Basis, PostureBasisRunning)
+	}
+	return posture
+}
+
+// azureContainerStagingJSON returns the posture's `azureContainerStaging` JSON
+// value and whether the key is present at all.
+func azureContainerStagingJSON(t *testing.T, p Posture) (value any, present bool) {
+	t.Helper()
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	value, present = parsed["azureContainerStaging"]
+	return value, present
+}
+
+// TestAudit_AzureContainerStaging_ReportsTheRunningContainersMounts pins that on
+// a running basis `azureContainerStaging` says what the container was created
+// with, taken from its inspected mounts, while `azureCredentials` keeps saying
+// what the next launch decides.
+func TestAudit_AzureContainerStaging_ReportsTheRunningContainersMounts(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		grant       bool
+		files       []string
+		wantStaging string
+		wantStaged  bool
+		wantReason  string
+	}{
+		{"withdrawn grant, all the staging files mounted", false, azureCredFiles, "staged", false, "no-grant"},
+		{"withdrawn grant, only one staging file mounted", false, []string{"service_principal_entries.json"}, "staged", false, "no-grant"},
+		{"withdrawn grant, no staging mount", false, nil, "none", false, "no-grant"},
+		{"grant added after the container was created", true, nil, "none", true, "staged"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posture := auditRunningAzure(t, newAzureHost(t), tc.grant, tc.files...)
+
+			requireDecision(t, "running posture", posture.AzureCredentials, tc.wantStaged, tc.wantReason)
+			got, present := azureContainerStagingJSON(t, posture)
+			if !present || got != tc.wantStaging {
+				t.Errorf("azureContainerStaging = %v (present %v), want %q", got, present, tc.wantStaging)
+			}
+		})
+	}
+}
+
+// TestAudit_AzureContainerStaging_AbsentOnAPlannedBasis pins that a planned
+// report has no running container to describe, so the key is left out, also when
+// a running container's inspect output is malformed and the audit falls back.
+func TestAudit_AzureContainerStaging_AbsentOnAPlannedBasis(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		observed    string // the malformed inspect of a running container; "" = not running
+		wantWarning bool
+	}{
+		{"no running container", "", false},
+		{"malformed inspect of a running container", "not-the-expected-shape\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAzureHost(t)
+			h.apply(t, azureStageable)
+			eng, _ := azureAuditEngine(t)
+			if tc.observed != "" {
+				t.Setenv("FAKE_PS", ComputeScope("claude", "", h.repo, h.home).ContainerName+"\n")
+				t.Setenv("FAKE_OBSERVED_POSTURE", tc.observed)
+			}
+
+			posture, err := eng.Audit(Options{Agent: "claude"})
+			if err != nil {
+				t.Fatalf("Audit: %v", err)
+			}
+			if posture.Basis != PostureBasisPlanned {
+				t.Fatalf("Basis = %q, want %q", posture.Basis, PostureBasisPlanned)
+			}
+			if got := posture.InspectWarning != ""; got != tc.wantWarning {
+				t.Errorf("InspectWarning = %q, want set %v", posture.InspectWarning, tc.wantWarning)
+			}
+			if got, present := azureContainerStagingJSON(t, posture); present {
+				t.Errorf("a planned posture carries azureContainerStaging = %v", got)
+			}
+		})
+	}
+}
+
+// TestAudit_AzureContainerStaging_TextReportLabelsBothDecisions pins the human
+// report: a running basis prints what the running container has directly above
+// the decision, labelled as the next launch's; a planned basis keeps the plain
+// label and prints no running-container line.
+func TestAudit_AzureContainerStaging_TextReportLabelsBothDecisions(t *testing.T) {
+	const (
+		runningPrefix = "azure staging (running container):"
+		nextPrefix    = "azure staging (next launch):"
+		plainPrefix   = "azure staging:"
+	)
+	report := func(t *testing.T, p Posture) []string {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := p.WriteText(&buf); err != nil {
+			t.Fatalf("WriteText: %v", err)
+		}
+		lines := strings.Split(buf.String(), "\n")
+		for i := range lines {
+			lines[i] = strings.TrimSpace(lines[i])
+		}
+		return lines
+	}
+	indexesWithPrefix := func(lines []string, prefix string) []int {
+		var out []int
+		for i, line := range lines {
+			if strings.HasPrefix(line, prefix) {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+
+	for _, tc := range []struct {
+		name         string
+		grant        bool
+		files        []string
+		wantRunning  string
+		wantDecision string
+	}{
+		{"staged container, grant withdrawn", false, azureCredFiles, runningPrefix + " staged", nextPrefix + " not staged (no-grant): "},
+		{"container without Azure, grant added", true, nil, runningPrefix + " none", nextPrefix + " staged"},
+	} {
+		t.Run("running: "+tc.name, func(t *testing.T) {
+			lines := report(t, auditRunningAzure(t, newAzureHost(t), tc.grant, tc.files...))
+
+			running := indexesWithPrefix(lines, runningPrefix)
+			next := indexesWithPrefix(lines, nextPrefix)
+			if len(running) != 1 || len(next) != 1 {
+				t.Fatalf("%d running-container and %d next-launch lines, want one of each:\n%s", len(running), len(next), strings.Join(lines, "\n"))
+			}
+			if lines[running[0]] != tc.wantRunning {
+				t.Errorf("running-container line = %q, want %q", lines[running[0]], tc.wantRunning)
+			}
+			if !strings.HasPrefix(lines[next[0]], tc.wantDecision) {
+				t.Errorf("decision line = %q, want prefix %q", lines[next[0]], tc.wantDecision)
+			}
+			if running[0] != next[0]-1 {
+				t.Errorf("the running-container line is not directly above the decision line:\n%s", strings.Join(lines, "\n"))
+			}
+			if plain := indexesWithPrefix(lines, plainPrefix); len(plain) != 0 {
+				t.Errorf("a running report still prints the unlabelled %q line", plainPrefix)
+			}
+		})
+	}
+
+	t.Run("planned", func(t *testing.T) {
+		h := newAzureHost(t)
+		h.apply(t, azureStageable)
+		eng, _ := azureAuditEngine(t)
+		posture, err := eng.Audit(Options{Agent: "claude"})
+		if err != nil {
+			t.Fatalf("Audit: %v", err)
+		}
+		lines := report(t, posture)
+
+		if plain := indexesWithPrefix(lines, plainPrefix); len(plain) != 1 || lines[plain[0]] != plainPrefix+" staged" {
+			t.Errorf("want exactly one %q line:\n%s", plainPrefix+" staged", strings.Join(lines, "\n"))
+		}
+		if got := len(indexesWithPrefix(lines, runningPrefix)) + len(indexesWithPrefix(lines, nextPrefix)); got != 0 {
+			t.Errorf("a planned report prints %d running-basis Azure lines, want none:\n%s", got, strings.Join(lines, "\n"))
+		}
+	})
+}

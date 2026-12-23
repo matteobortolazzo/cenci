@@ -232,9 +232,17 @@ image whose Azure CLI capability is `supported`; `sandbox.azure` alone only inst
 Withdrawing the grant deletes nothing: copies already in a home volume are kept, and
 `cenci open` warns before attach while the `~/.azure/.cenci-host-seeded` marker exists.
 Remove them with `az logout` inside the sandbox plus removing the marker, or with
-`cenci sandbox prune --volumes`. Withdrawing the grant or deleting the copies does not
-revoke tokens that container code may already have read: real exposure needs revocation
-on the host or in Entra ID, or rotating the service-principal secret. See
+`cenci sandbox prune --volumes`. `az logout` can leave tokens behind; sandbox/README.md
+also gives a route that deletes the auth files. The home volume name comes from the repository's
+directory name, so repositories with the same directory name share a home volume, and one
+without a grant can read the Azure copies seeded for a granted one. Directory names that
+differ only in case or in replaced characters share it too. Removing the copies, or using
+a distinct `--name` that the other repository does not use and that gives an otherwise
+unused volume name, ends that access; a later launch of the still-granted repository
+seeds the shared volume again, so the distinct `--name` is the lasting separation.
+Withdrawing the grant or deleting the copies does not revoke tokens that container code
+may already have read: real exposure needs revocation on the host or in Entra ID, or
+rotating the service-principal secret. See
 [sandbox/README.md#azure-cli](./sandbox/README.md#azure-cli).
 
 The native Claude Code and Codex CLIs need a readable credential inside the container, so

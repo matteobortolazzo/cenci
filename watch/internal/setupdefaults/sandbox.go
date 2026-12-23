@@ -43,10 +43,10 @@ const (
 	noteDisagreement      = "sandbox.enabled is false but .cenci/Dockerfile exists: the launcher uses the file and setup keeps it"
 	noteGeneratedPending  = "the shared image is used until the generated file merges"
 
-	noteAzureConsent = "host consent for Azure credentials is unavailable until #1803 defines and ships the host key"
-	noteAzureAccess  = "the sandbox.azure request is not granted: host consent is unavailable until #1803 ships the host key " +
-		"and an unverifiable capability is never granted; the launcher still stages credentials on sandbox.azure alone " +
-		"until #1803 lands, so this off is not launch behaviour"
+	noteAzureConsent = "host consent for Azure credentials is not recorded: setup does not read the host grant yet"
+	noteAzureAccess  = "the sandbox.azure request is not granted here: setup does not read the host grant yet. " +
+		"The launcher decides on its own and stages credentials only with the sandboxAzure.repositories host grant " +
+		"and an image that provides the Azure CLI, so this off is not launch behaviour"
 )
 
 // decideDockerfile maps sandbox.enabled and the Dockerfile fact to the proposed
@@ -82,10 +82,10 @@ func decideDockerfile(enabled Setting[Tri], state DockerfileState) (Setting[Dock
 }
 
 // azureAccess records host consent apart from the project's tool request and
-// resolves the access the request would get. Both are off: the host key that
-// would carry consent is not defined yet, no fact or repository key can grant it,
-// and an unverifiable capability is never granted. The request only decides
-// whether the limitation is worth reporting.
+// resolves the access the request would get. Both are off: setup does not read
+// the host grant yet, no fact or repository key can grant access, and an
+// unverifiable capability is never granted. The launcher decides on its own. The
+// request only decides whether the limitation is worth reporting.
 func azureAccess(request Setting[bool]) (consent, effective Setting[bool]) {
 	consent = Setting[bool]{Source: SourceDefault, Note: noteAzureConsent}
 	effective = Setting[bool]{Source: request.Source}

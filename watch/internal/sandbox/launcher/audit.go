@@ -312,9 +312,15 @@ type Posture struct {
 	// AzureCredentials is the launcher's Azure staging decision (#1803): the one
 	// decision the audit's Azure mounts, the create argv and a reuse check are all
 	// gated on. Always present, on both bases; the running basis copies it from
-	// the planned posture (it reports what the next launch decides, and the
-	// inspect data has no source for it).
+	// the planned posture, because it reports what the next launch decides, not
+	// what the running container has (that is AzureContainerStaging).
 	AzureCredentials AzureCredentialsPosture `json:"azureCredentials"`
+
+	// AzureContainerStaging is what the running container was created with,
+	// "staged" or "none", taken from its inspected mounts (#1894). Set only on a
+	// running basis, so it is omitted from JSON on a planned one. "none" does not
+	// mean the home volume holds no Azure copies.
+	AzureContainerStaging string `json:"azureContainerStaging,omitempty"`
 
 	ReseedCreds bool `json:"reseedCreds"`
 
@@ -340,17 +346,17 @@ type AzureCredentialsPosture struct {
 }
 
 // writeText renders the decision as one line of the human report, under the
-// credential sources: "staged", or the closed-set reason with its remedy. A
-// posture with no recorded decision (an empty Reason, never one Audit builds)
-// prints nothing rather than a line that claims either outcome.
-func (a AzureCredentialsPosture) writeText(w io.Writer) {
+// credential sources and after label: "staged", or the closed-set reason with
+// its remedy. A posture with no recorded decision (an empty Reason, never one
+// Audit builds) prints nothing rather than a line that claims either outcome.
+func (a AzureCredentialsPosture) writeText(w io.Writer, label string) {
 	switch {
 	case a.Reason == "":
 		return
 	case a.Staged:
-		_, _ = fmt.Fprintf(w, "  azure staging: %s\n", a.Reason)
+		_, _ = fmt.Fprintf(w, "  %s: %s\n", label, a.Reason)
 	default:
-		_, _ = fmt.Fprintf(w, "  azure staging: not staged (%s): %s\n", a.Reason, a.Remedy)
+		_, _ = fmt.Fprintf(w, "  %s: not staged (%s): %s\n", label, a.Reason, a.Remedy)
 	}
 }
 
@@ -1151,7 +1157,14 @@ func (p Posture) WriteText(w io.Writer) error {
 	for _, c := range p.CredentialSources {
 		_, _ = fmt.Fprintf(bw, "  %s: %s (%s)\n", c.Type, c.HostPath, credentialStatusText(c, p.Agent))
 	}
-	p.AzureCredentials.writeText(bw)
+	if p.AzureContainerStaging != "" {
+		_, _ = fmt.Fprintf(bw, "  azure staging (running container): %s\n", p.AzureContainerStaging)
+	}
+	decisionLabel := "azure staging"
+	if p.Basis == PostureBasisRunning {
+		decisionLabel = "azure staging (next launch)"
+	}
+	p.AzureCredentials.writeText(bw, decisionLabel)
 
 	_, _ = fmt.Fprintln(bw, "\nNested Docker (sysbox-isolated):")
 	_, _ = fmt.Fprintf(bw, "  enabled: %t\n", p.Dind.Enabled)

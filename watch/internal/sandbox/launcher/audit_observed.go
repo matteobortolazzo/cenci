@@ -222,6 +222,8 @@ func deriveObservedDind(obs observedInspect) DindPosture {
 // the combined inspect probe deliberately does not read back .Config.Env
 // (mirroring inspectReusePosture's "one combined inspect call" minimalism),
 // so it is not an observed fact of the running container either.
+// AzureCredentials is carried over too, while AzureContainerStaging is derived
+// from the observed mounts with containerAzureStaging (#1894).
 func (e *Engine) deriveObservedPosture(scope Scope, agent, home string, opts Options, planned Posture, profile hostProfile) (Posture, error) {
 	obs, err := e.inspectObservedPosture(scope.ContainerName)
 	if err != nil {
@@ -278,6 +280,10 @@ func (e *Engine) deriveObservedPosture(scope Scope, agent, home string, opts Opt
 		imageType = ImageTypeRepo
 	}
 
+	// The probe does not read the staging label, so the mounts decide; an empty
+	// label is always recognized, hence the ignored ok.
+	azureContainerStaging, _ := containerAzureStaging("", observedReuseMounts(obs.Mounts))
+
 	return Posture{
 		Basis:    PostureBasisRunning,
 		Agent:    agent,
@@ -298,8 +304,10 @@ func (e *Engine) deriveObservedPosture(scope Scope, agent, home string, opts Opt
 		BoundaryWeakenings: weakenings,
 
 		// The decision a next launch takes has no inspect source either: copied
-		// from planned like Preferences (#1803).
-		AzureCredentials: planned.AzureCredentials,
+		// from planned like Preferences (#1803). What this container was created
+		// with is observed, and reported apart from it (#1894).
+		AzureCredentials:      planned.AzureCredentials,
+		AzureContainerStaging: azureContainerStaging,
 
 		ReseedCreds: opts.ReseedCreds,
 	}, nil
