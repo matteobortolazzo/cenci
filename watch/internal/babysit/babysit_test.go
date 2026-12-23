@@ -909,19 +909,30 @@ func TestTickMergedGapReportHoldIsTerminalWithDistinguishableStdoutLine(t *testi
 	}
 }
 
-// TestTickAcrossTwoSeparateMergesClosesParentOnlyAfterSecondChild is the
-// #811 Fix 2 regression: the ticket's core motivating scenario (#791/#793),
-// exercised through the real tick() entry point across two independent
-// merge events -- not reconcileOneParent/reconcileParents directly, and not
-// a single reconcileParents call already holding both children. The first
-// tick merges the PR closing sibling child #5 alone: parent #20 still has
-// an open sibling (#9), so it stays open with zero parent writes. A wholly
-// separate, second tick call then merges the PR closing sibling child #9:
-// now every one of parent #20's sub-issues is CLOSED and no gap report is
-// present, so this second tick closes the parent. Each tick's own full
-// expected call sequence is asserted.
-func TestTickAcrossTwoSeparateMergesClosesParentOnlyAfterSecondChild(t *testing.T) {
-	mergedFirst := `{"number":42,"title":"Child A","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"number":5}]}`
+// callLines renders each call as one line, cutting a comment post's free-text
+// body after its `--body` flag, so a tick's exact call list can be compared.
+func callLines(calls [][]string) []string {
+	lines := make([]string, 0, len(calls))
+	for _, c := range calls {
+		line := strings.Join(c, " ")
+		if prefix, _, hasBody := strings.Cut(line, " --body "); hasBody {
+			line = prefix + " --body"
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}
+
+// TestTickAcrossTwoSeparateMergesHoldsUnauditedParent exercises two
+// independent merge events through the real tick() entry point. The first
+// closes child #5 while sibling #9 is open: parent #20 gets no write. The
+// second closes child #9, so every sub-issue is CLOSED, but neither merged PR
+// closes the parent: it is held with one comment, never edited or closed
+// (#2029). Before #2029 this test was
+// TestTickAcrossTwoSeparateMergesClosesParentOnlyAfterSecondChild and expected
+// the second tick to close the parent.
+func TestTickAcrossTwoSeparateMergesHoldsUnauditedParent(t *testing.T) {
+	mergedFirst := `{"number":42,"title":"Child A","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"id":"I_5","number":5}]}`
 	var calls1 [][]string
 	ghStub(t, &calls1, map[string]ghResp{
 		prViewCallKey("42"): {stdout: mergedFirst},
@@ -935,40 +946,18 @@ func TestTickAcrossTwoSeparateMergesClosesParentOnlyAfterSecondChild(t *testing.
 	if err1 != nil || !terminal1 {
 		t.Fatalf("first tick = terminal %v, err %v, want terminal success", terminal1, err1)
 	}
-	wantEdit5 := []string{"gh", "issue", "edit", "5", "--repo", "o/r", "--add-label", "Implemented", "--remove-label", "In Review"}
-	wantParentRead5 := []string{"gh", "issue", "view", "5", "--repo", "o/r", "--json", "parent"}
-	wantGraphRead20 := []string{"gh", "issue", "view", "20", "--repo", "o/r", "--json", "state,subIssues"}
-	wantSelfHeal := []string{"gh", "label", "create", "Implemented", "--repo", "o/r", "--color", "6F42C1", "--description", "PR merged — done"}
-	wantPrView42 := []string{"gh", "pr", "view", "42", "--repo", "o/r", "--json", prViewFields}
-	wantCalls1 := [][]string{wantPrView42, wantSelfHeal, wantEdit5, wantParentRead5, wantGraphRead20}
-	if len(calls1) != len(wantCalls1) {
-		t.Fatalf("first tick calls = %#v, want exactly %#v", calls1, wantCalls1)
+	wantCalls1 := []string{
+		"gh " + prViewCallKey("42"),
+		"gh " + selfHealKey,
+		"gh issue edit 5 --repo o/r --add-label Implemented --remove-label In Review",
+		"gh issue view 5 --repo o/r --json parent",
+		"gh " + graphKey20,
 	}
-	for _, w := range wantCalls1 {
-		found := false
-		for _, c := range calls1 {
-			if reflect.DeepEqual(c, w) {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("first tick calls = %#v, missing expected call %#v", calls1, w)
-		}
-	}
-	if got := writeCalls(calls1); len(got) != 2 {
-		// The pre-existing self-heal and child #5 relabel are the only two
-		// writes; parent #20 itself must receive zero writes while sibling #9
-		// is still open.
-		t.Fatalf("first tick writes = %#v, want exactly the self-heal and child relabel (no parent-20 write)", got)
-	}
-	for _, c := range calls1 {
-		joined := strings.Join(c, " ")
-		if strings.Contains(joined, "issue edit 20") || strings.Contains(joined, "issue close 20") {
-			t.Fatalf("first tick issued a parent-20 write while sibling #9 is still open: %#v", calls1)
-		}
+	if got := callLines(calls1); !reflect.DeepEqual(got, wantCalls1) {
+		t.Fatalf("first tick calls = %#v, want exactly %#v", got, wantCalls1)
 	}
 
-	mergedSecond := `{"number":43,"title":"Child B","state":"MERGED","url":"https://example/pr/43","closingIssuesReferences":[{"number":9}]}`
+	mergedSecond := `{"number":43,"title":"Child B","state":"MERGED","url":"https://example/pr/43","closingIssuesReferences":[{"id":"I_9","number":9}]}`
 	var calls2 [][]string
 	ghStub(t, &calls2, map[string]ghResp{
 		prViewCallKey("43"): {stdout: mergedSecond},
@@ -977,34 +966,123 @@ func TestTickAcrossTwoSeparateMergesClosesParentOnlyAfterSecondChild(t *testing.
 		"issue view 9 --repo o/r --json parent":                                    {stdout: parentReadFor9},
 		graphKey20:                                                                 {stdout: allClosedGraph20},
 		commentsPage1Key20:                                                         {stdout: commentsJSON("no marker here")},
-		inReviewSelfHealKey:                                                        {stdout: `{}`},
-		editKey20:                                                                  {stdout: `{}`},
-		closeKey20:                                                                 {stdout: `{}`},
-		verifyKey20:                                                                {stdout: `{"state":"CLOSED"}`},
+		commentKey20:                                                               {stdout: `{}`},
 	})
 	s2 := State{PR: "43", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+	output := captureStdout(t)
 	terminal2, _, err2 := tick(&s2)
+	out := output()
 	if err2 != nil || !terminal2 {
 		t.Fatalf("second tick = terminal %v, err %v, want terminal success", terminal2, err2)
 	}
-	wantEdit9 := []string{"gh", "issue", "edit", "9", "--repo", "o/r", "--add-label", "Implemented", "--remove-label", "In Review"}
-	wantParentEdit20 := []string{"gh", "issue", "edit", "20", "--repo", "o/r", "--remove-label", "In Review", "--add-label", "Implemented"}
-	wantParentClose20 := []string{"gh", "issue", "close", "20", "--repo", "o/r", "--reason", "completed"}
-	for _, w := range [][]string{wantEdit9, wantParentEdit20, wantParentClose20} {
-		found := false
-		for _, c := range calls2 {
-			if reflect.DeepEqual(c, w) {
-				found = true
-			}
-		}
-		if !found {
-			t.Fatalf("second tick calls = %#v, missing expected call %#v", calls2, w)
+	wantCalls2 := []string{
+		"gh " + prViewCallKey("43"),
+		"gh " + selfHealKey,
+		"gh issue edit 9 --repo o/r --add-label Implemented --remove-label In Review",
+		"gh issue view 9 --repo o/r --json parent",
+		"gh " + graphKey20,
+		"gh " + commentsPage1Key20,
+		"gh " + commentKey20,
+	}
+	if got := callLines(calls2); !reflect.DeepEqual(got, wantCalls2) {
+		t.Fatalf("second tick calls = %#v, want exactly %#v", got, wantCalls2)
+	}
+	const wantLine = "Parent #20 held: no coverage audit ran; run /cenci:close 20\n"
+	if !strings.Contains(out, wantLine) {
+		t.Fatalf("second tick stdout = %q, want the line %q", out, wantLine)
+	}
+}
+
+// mergedClosingParent is a merged PR that closes both child #9 and parent #20.
+const mergedClosingParent = `{"number":42,"title":"Last child","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"id":"I_9","number":9},{"id":"I_20","number":20}]}`
+
+// mergedClosingParentScript answers a tick over mergedClosingParent that
+// closes parent #20.
+func mergedClosingParentScript() map[string]ghResp {
+	script := closeSequenceScript(commentsJSON("no marker here"))
+	script[prViewCallKey("42")] = ghResp{stdout: mergedClosingParent}
+	script[graphKey20] = ghResp{stdout: allClosedGraph20}
+	script["issue edit 9 --repo o/r --add-label Implemented --remove-label In Review"] = ghResp{stdout: `{}`}
+	script["issue edit 20 --repo o/r --add-label Implemented --remove-label In Review"] = ghResp{stdout: `{}`}
+	script["issue view 20 --repo o/r --json parent"] = ghResp{stdout: `{"parent":null}`}
+	return script
+}
+
+// TestTickMergedParentClosingReferenceClosesParent pins the audited close
+// through tick: the node-ID comparison costs no `gh` call of its own (#2029).
+func TestTickMergedParentClosingReferenceClosesParent(t *testing.T) {
+	var calls [][]string
+	ghStub(t, &calls, mergedClosingParentScript())
+	s := State{PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+	terminal, _, err := tick(&s)
+	if err != nil || !terminal {
+		t.Fatalf("tick = terminal %v, err %v, want terminal success", terminal, err)
+	}
+	want := []string{
+		"gh " + prViewCallKey("42"),
+		"gh " + selfHealKey,
+		"gh issue edit 9 --repo o/r --add-label Implemented --remove-label In Review",
+		"gh issue edit 20 --repo o/r --add-label Implemented --remove-label In Review",
+		"gh issue view 9 --repo o/r --json parent",
+		"gh issue view 20 --repo o/r --json parent",
+		"gh " + graphKey20,
+		"gh " + commentsPage1Key20,
+		"gh " + selfHealKey,
+		"gh " + inReviewSelfHealKey,
+		"gh " + editKey20,
+		"gh " + closeKey20,
+		"gh " + verifyKey20,
+	}
+	if got := callLines(calls); !reflect.DeepEqual(got, want) {
+		t.Fatalf("calls = %#v, want exactly %#v", got, want)
+	}
+}
+
+// TestTickMergedParentCommentFailureIsPrinted pins that a failed reconciliation
+// reaches stdout: the daemon loop retries the returned error without printing it.
+func TestTickMergedParentCommentFailureIsPrinted(t *testing.T) {
+	var calls [][]string
+	script := closeSequenceScript(commentsJSON("no marker here"))
+	script[prViewCallKey("42")] = ghResp{stdout: `{"number":42,"title":"Last child","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"id":"I_9","number":9}]}`}
+	script[graphKey20] = ghResp{stdout: allClosedGraph20}
+	script["issue edit 9 --repo o/r --add-label Implemented --remove-label In Review"] = ghResp{stdout: `{}`}
+	script[commentKey20] = ghResp{err: errors.New("exit status 1: rate limited")}
+	ghStub(t, &calls, script)
+	s := State{PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+	output := captureStdout(t)
+	terminal, _, err := tick(&s)
+	out := output()
+	if err == nil || terminal {
+		t.Fatalf("tick = terminal %v, err %v, want a non-terminal comment error", terminal, err)
+	}
+	for _, want := range []string{"PR #42 merged: reconciliation failed, will retry: ", "parent #20", reasonParentUnauditedCommentFailed} {
+		if !strings.Contains(out, want) {
+			t.Errorf("tick stdout = %q, want it to contain %q", out, want)
 		}
 	}
-	editIdx := indexOfCall(calls2, "gh issue edit 20")
-	closeIdx := indexOfCall(calls2, "gh issue close 20")
-	if editIdx < 0 || closeIdx < 0 || closeIdx < editIdx {
-		t.Fatalf("second tick: want parent #20's label edit strictly before its close, got edit=%d close=%d: %#v", editIdx, closeIdx, calls2)
+}
+
+// TestTickMergedParentRelabelFailureIsNotAMissingAudit pins that the audit
+// evidence is the PR's full closing list, not the issues whose relabel
+// succeeded: a failed parent relabel is returned, with no unaudited comment.
+func TestTickMergedParentRelabelFailureIsNotAMissingAudit(t *testing.T) {
+	var calls [][]string
+	script := mergedClosingParentScript()
+	script["issue edit 20 --repo o/r --add-label Implemented --remove-label In Review"] = ghResp{err: errors.New("exit status 1: relabel failed")}
+	ghStub(t, &calls, script)
+	s := State{PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+	terminal, _, err := tick(&s)
+	if err == nil || terminal {
+		t.Fatalf("tick = terminal %v, err %v, want a non-terminal relabel error", terminal, err)
+	}
+	if !strings.Contains(err.Error(), "label issue #20") {
+		t.Fatalf("tick err = %q, want the relabel failure of #20", err.Error())
+	}
+	if n := countCalls(calls, "gh issue comment "); n != 0 {
+		t.Fatalf("comments posted = %d, want 0: %#v", n, calls)
+	}
+	if n := countExactCalls(calls, "gh "+closeKey20); n != 1 {
+		t.Fatalf("parent close calls = %d, want 1: the evidence still holds: %#v", n, calls)
 	}
 }
 

@@ -24,12 +24,12 @@ has compared the parent's items, one by one, against the merged PRs; it posts th
 parent; it turns every partial or missing item into a new child under the same parent; and it
 closes the parent only when zero items are partial or missing.
 
-`cenci babysit`'s merge-time reconciliation (see the `babysit` skill's Safety guarantees) still
-closes a parent automatically when the last child's Parent Close Gate found full coverage and no
-gap report holds it. This skill is the explicit path for every other case — a parent held by a
-`parent-gap-report`, a parent whose children were closed by hand, or a founder who wants the
-coverage review on record before the close — and it never trusts the gate's earlier verdict: it
-re-reviews against the merged PRs as they are now.
+`cenci babysit`'s merge-time reconciliation (see the `babysit` skill's Safety guarantees)
+closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
+This skill is the explicit path for every other case — a parent held by a `parent-gap-report`, a
+parent held because no audit ran (`parent-unaudited`), a parent whose children were closed by
+hand, or a founder who wants the coverage review on record before the close — and it never trusts
+the gate's earlier verdict: it re-reviews against the merged PRs as they are now.
 
 ## Context
 

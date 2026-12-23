@@ -436,6 +436,93 @@ assert_file_contains "${PHASE9}" "${NO_AMEND_M_MARKER}" \
   "the Commit step must explicitly forbid the unsafe -m form, never just show the safe -F form in isolation (security review item 4)"
 
 # =====================================================================
+# Section 3b -- #2029: live last-child resolution and stale-reference
+# reconciliation. Two siblings planned together both record
+# `isLastChild: false`, so Phase 9 re-reads the live graph on every entry.
+# =====================================================================
+
+require_extract_fenced_line LIVE_PARENT_CMD "${PHASE9}" \
+  'gh issue view <parentId> --repo <owner>/<repo> --json state,subIssues' \
+  "the live parent state and sub-issue read that resolves isLastChild"
+
+require_extract_fenced_line STALE_PR_CMD "${PHASE9}" \
+  'gh pr view "<branch>" --repo <owner>/<repo> --json body,closingIssuesReferences' \
+  "the existing-PR read of the stale parent-reference check"
+
+assert_file_contains "${PHASE9}" 'On every Phase 9 entry of a child run, including an atomicity-rule restart' \
+  "must re-read the parent's live sub-issues on every Phase 9 entry"
+assert_file_contains "${PHASE9}" 'Rebind `isLastChild` once, here, and use that one resolved value in every later step' \
+  "must rebind isLastChild exactly once, at the sourcing step"
+assert_file_contains "${PHASE9}" 'the Parent Close Gate, the Merged-PR Guard, both parent-reference reconciliations, the post-push tip check, the ticket reference and the Labels `--parent` cascade' \
+  "must list every consumer of the resolved value"
+assert_file_contains "${PHASE9}" 'Upgrade `false` to `true` only when' \
+  "must state the conditions of the upgrade"
+assert_file_contains "${PHASE9}" '`nodes` is non-empty and its length equals `totalCount`, and this run'"'"'s `<childId>` is listed' \
+  "must require a complete sub-issue list that names this child"
+assert_file_contains "${PHASE9}" 'every other sub-issue is `CLOSED`, even when plan front matter says `isLastChild: false`' \
+  "must treat the run as last child when every other sub-issue is closed, despite a stale false"
+assert_file_contains "${PHASE9}" 'The live read never turns `true` into `false`' \
+  "must be a one-way upgrade, so a stale true still runs the gate and its recheck forces hold"
+assert_file_contains "${PHASE9}" 'Never write the resolved value back to the plan file' \
+  "must not persist the resolved value"
+assert_file_contains "${PHASE9}" 'A read that still fails after one retry, or a sub-issue list that is absent, empty or truncated, keeps the front-matter value' \
+  "must keep the front-matter value on a failed, absent, empty or truncated read"
+assert_file_contains "${PHASE9}" 'name the failed read in the final session summary' \
+  "must name the failed read in the session summary"
+assert_file_contains "${PHASE9}" 'A live parent `state` of `CLOSED` leaves a `false` value as not last child' \
+  "must leave a closed parent's run as not last child"
+
+# The resolution precedes ## Rebase, and the stale-reference section sits
+# between the gate and the Merged-PR Guard.
+assert_line_order() {
+  # $1=earlier substring $2=later WHOLE line (a heading, so an inline mention
+  # of the same heading never counts) $3=description
+  local earlier later
+  earlier="$(grep -nF -- "$1" "${PHASE9}" | head -n 1 | cut -d: -f1)"
+  later="$(grep -nxF -- "$2" "${PHASE9}" | head -n 1 | cut -d: -f1)"
+  [[ -n "${earlier}" && -n "${later}" && "${earlier}" -lt "${later}" ]] || \
+    fail "phase-9-pr.md $3 (expected [$1] before [$2], got lines [${earlier}] and [${later}])"
+}
+assert_line_order 'Rebind `isLastChild` once, here' '## Rebase' \
+  "must resolve isLastChild before the Rebase step"
+assert_line_order '## Parent Close Gate (last child only)' '## Stale Parent Reference (not last child only)' \
+  "must place the stale-reference check after the gate"
+assert_line_order '## Stale Parent Reference (not last child only)' '## Merged-PR Guard (last child only)' \
+  "must place the stale-reference check before the Merged-PR Guard"
+
+assert_file_contains "${PHASE9}" 'Run this section only when `isChild` is true and the resolved `isLastChild` is false' \
+  "must run the stale-reference check only for a not-last child"
+assert_file_contains "${PHASE9}" 'a sibling reopened, a sub-issue was added or the live read failed' \
+  "must name how an earlier upgraded entry can resolve to not last"
+assert_file_contains "${PHASE9}" 'followed by the whole number `#<parentId>`' \
+  "must match a closing keyword plus the whole parent number"
+assert_file_contains "${PHASE9}" 'Output containing "no pull requests found" (case-insensitive) passes this part' \
+  "must let a branch with no PR yet pass the existing-PR part of the check"
+assert_file_contains "${PHASE9}" 'Any other unreadable result, from either part, stops the run before any commit, push or edit' \
+  "must stop before any write when the branch or PR cannot be read"
+assert_file_contains "${PHASE9}" 'set the parent verdict to `hold`, reconcile the reference to `Related to #<parentId>`' \
+  "must reconcile a found reference as hold"
+assert_file_contains "${PHASE9}" 'Do not run the Parent Close Gate and do not post a gap report' \
+  "must neither run the gate nor post a gap report on a stale-reference run"
+
+assert_file_contains "${PHASE9}" 'Skip this section entirely unless `isLastChild` is true or a stale parent reference was found' \
+  "Merged-PR Guard must also run for a stale-reference run"
+assert_file_contains "${PHASE9}" 'Skip this sub-step entirely unless `isLastChild` is true or a stale parent reference was found' \
+  "commit reconciliation must also run for a stale-reference run"
+assert_file_contains "${PHASE9}" 'last child or stale-reference run only' \
+  "post-push tip check must also run for a stale-reference run"
+assert_file_contains "${PHASE9}" 'Skip unless `isLastChild` is true or a stale parent reference was found' \
+  "PR reconciliation must also run for a stale-reference run"
+assert_file_contains "${PHASE9}" 'On a stale-reference run, always run the branch-range scan below, even after a fresh commit' \
+  "a fresh commit must not hide a stale reference on an older commit"
+assert_file_contains "${PHASE9}" 'A reference on a non-HEAD commit then reaches the existing stop with manual remediation' \
+  "a non-HEAD stale reference must reach the existing stop"
+assert_file_contains "${PHASE9}" 'A stale-reference run omits `--parent`' \
+  "a stale-reference run must not cascade the parent label"
+assert_file_contains "${PHASE9}" 'On a stale-reference run, replace only a line inside `## Ticket` that is wholly the closing reference (ignoring surrounding whitespace); any other match of the stale-reference check anywhere in the body stops the run with manual remediation, the same as the commit path, even when the required line is already present.' \
+  "the PR-body path must stop on a stale reference it cannot replace as a whole line"
+
+# =====================================================================
 # Section 4 -- fixture-driven replay proofs: real committed JSON fixtures
 # driven through the recording gh/git stubs (never pattern-matched doc
 # text), proving the fixtures themselves are non-vacuous and that the

@@ -70,14 +70,15 @@ stays open with a gap comment). PR-open never applies `Implemented`.
 
 Parent completion is never inferred from a plan-time `isLastChild` value alone:
 on every merged PR, babysit separately reconciles split-parent completion at merge
-time from the live native GitHub parent/sub-issue graph, so two concurrent sibling
-PRs that both started with `isLastChild: false` still correctly close the parent
-once the second one merges. For each closed issue's native `parent`, once every
-native sub-issue on that parent reads closed, babysit closes and relabels the
-parent to `Implemented` too — unless the parent's comment thread carries a live
-`parent-gap-report` marker (the same one the Parent Close Gate posts above), in
-which case the parent is left open and reported as held for human triage; a stale
-gap report holds the parent indefinitely until a human resolves it.
+time from the live native GitHub parent/sub-issue graph. For each closed issue's
+native `parent`, once every native sub-issue on that parent reads closed, babysit
+closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
+The merged PR's closing issues are matched by node ID. When two sibling PRs are open
+at the same time, neither run can know it is last, so no audit runs automatically:
+the parent is held, babysit prints the reason and posts a `parent-unaudited` comment
+on it, once per review round. A live `parent-gap-report` marker (the same one the
+Parent Close Gate posts above) takes precedence: the parent is left open and reported
+as held for human triage, and a stale gap report holds it until a human resolves it.
 
 The explicit way to resolve a held parent — or to close any split parent with the
 coverage review on record — is `/cenci:close <parent>`: it refuses while any child is

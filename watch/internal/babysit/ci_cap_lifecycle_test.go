@@ -232,7 +232,7 @@ func (e *ciCapEnv) gh(args ...string) (string, string, error) {
 			return sizedLabelsOK, "", nil
 		case "parent":
 			return `{"parent":{"number":900}}`, "", nil
-		case "state,subIssues":
+		case "state,subIssues,id":
 			return `{"state":"CLOSED"}`, "", nil
 		}
 	case args[0] == "label" || (len(args) > 1 && args[0] == "issue" && args[1] == "edit"):
@@ -653,7 +653,7 @@ func TestCICap_AC7_MergedAfterTheCapRunsTerminalCleanup(t *testing.T) {
 	if !e.ghCalled("issue", "edit", "782", "--repo", "o/r", "--add-label", "Implemented") {
 		t.Error("closing issue #782 was not relabelled Implemented")
 	}
-	if !e.ghCalled("issue", "view", "782", "--repo", "o/r", "--json", "parent") || !e.ghCalled("issue", "view", "900", "--repo", "o/r", "--json", "state,subIssues") {
+	if !e.ghCalled("issue", "view", "782", "--repo", "o/r", "--json", "parent") || !e.ghCalled("issue", "view", "900", "--repo", "o/r", "--json", "state,subIssues,id") {
 		t.Error("reconcileParents did not run for the closed child")
 	}
 	e.requireStateRemoved()

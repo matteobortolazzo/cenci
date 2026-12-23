@@ -169,16 +169,25 @@ On a merged PR, each closing issue's `In Review` label swaps to `Implemented` fi
 exactly as before. The supervisor then reconciles split-parent completion at merge
 time from the live native GitHub parent/sub-issue graph — never from a plan-time
 `isLastChild` value. For each closed issue's native `parent`, once every native
-`subIssues` node on that parent reads `CLOSED`, the parent is eligible to close, but
-only if its comment thread carries no live (non-blockquoted) `parent-gap-report`
-marker (`docs/comment-attribution.md`): no marker closes and relabels the parent
-`Implemented`; a live marker leaves the parent untouched and reports a
+`subIssues` node on that parent reads `CLOSED`, the parent is eligible to close.
+Babysit then closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
+The checks run in this order. A live (non-blockquoted) `parent-gap-report` marker
+(`docs/comment-attribution.md`) leaves the parent untouched and reports a
 distinguishable "held by a recorded acceptance-criteria gap report" outcome for
-human triage instead. An unreadable, empty, or truncated sub-issue graph, or an
-unreadable or truncated comment read, fails closed with no parent mutation. An
-already-closed parent is an idempotent no-op. A stale gap report holds the parent
-indefinitely until a human resolves it — by editing or deleting the comment, or by
-closing the parent manually, or — the supported path — running `/cenci:close <parent>`,
-whose item-by-item coverage review of the merged child PRs closes the parent on zero
-gaps and otherwise turns each gap into a new child; babysit only detects a recorded
-gap report, it never supersedes or re-audits one. A PR closed without merging leaves labels unchanged.
+human triage. Otherwise the merged PR's closing issues must include the parent's
+node ID — Phase 9 writes that reference only on a `close` verdict, and a matching
+issue number alone is no evidence. With it, babysit closes and relabels the parent
+`Implemented`. Without it, the parent stays open: babysit prints that no coverage
+audit ran, naming `/cenci:close <parent>`, and posts a `parent-unaudited` comment on
+the parent saying the same, once per review round (a newer `parent-close-review`
+comment starts the next round). A failed post is a retryable error and the parent
+stays open. Parents finished by Codex, by hand-written PRs or by two PRs open at
+the same time are held this way. An unreadable, empty, or truncated sub-issue
+graph, or an unreadable or truncated comment read, fails closed with no parent
+mutation. An already-closed parent is an idempotent no-op.
+A stale gap report holds the parent indefinitely until a human resolves it — by
+editing or deleting the comment, or by closing the parent manually, or — the supported path — running
+`/cenci:close <parent>`, whose item-by-item coverage review of the merged child PRs
+closes the parent on zero gaps and otherwise turns each gap into a new child;
+babysit only detects a recorded gap report, it never supersedes or re-audits one.
+A PR closed without merging leaves labels unchanged.

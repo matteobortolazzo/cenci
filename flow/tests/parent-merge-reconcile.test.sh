@@ -17,18 +17,22 @@
 # flow/tests/read-helper-purity-contract.test.sh's repo-wide scan.
 #
 # Markers are exact replacement-site substrings actually written into the
-# six prose files, not generic keywords (docs/shell-scripting-gotchas.md's
+# prose files, not generic keywords (docs/shell-scripting-gotchas.md's
 # precision-on-both-ends rule) — each positive marker is a sentence
-# fragment that exists only once this ticket's prose is written, and the
-# one negative marker is the exact retired sentence phase-9-pr.md's
-# comment-failure branch used to carry.
+# fragment that exists only once the prose is written, and each negative
+# marker is an exact retired sentence.
+#
+# Ticket #2029 reversed #811's topology-only close: babysit now also needs the
+# merged PR to close the parent, and otherwise holds it for `/cenci:close`.
 #
 # Covered files:
 #   - flow/skills/babysit/SKILL.md (Safety guarantees)
+#   - flow/skills/close/SKILL.md (when babysit closes)
 #   - flow/skills/implement/phases/phase-9-pr.md (Parent Close Gate step 4,
 #     the comment-failure sentence, and the Labels closing paragraph)
-#   - flow/docs/comment-attribution.md (Consumers column + cross-project
-#     contract paragraph)
+#   - flow/skills/implement/codex.md (no gate on Codex)
+#   - flow/docs/comment-attribution.md (registry, Consumers column +
+#     cross-project contract paragraph)
 #   - flow/README.md (Babysitting-a-PR tick list + closing line, Board
 #     lifecycle Implemented row, ticket-splitting paragraph)
 #   - flow/skills/implement/SKILL.md (Last child ≠ parent complete note)
@@ -44,6 +48,8 @@ PHASE9="${FLOW_DIR}/skills/implement/phases/phase-9-pr.md"
 COMMENT_ATTRIBUTION="${FLOW_DIR}/docs/comment-attribution.md"
 FLOW_README="${FLOW_DIR}/README.md"
 IMPLEMENT_SKILL="${FLOW_DIR}/skills/implement/SKILL.md"
+IMPLEMENT_CODEX="${FLOW_DIR}/skills/implement/codex.md"
+CLOSE_SKILL="${FLOW_DIR}/skills/close/SKILL.md"
 ORCHESTRATION_DOC="${REPO_DIR}/docs/orchestration.md"
 
 failures=0
@@ -71,14 +77,16 @@ BABYSIT_SKILL_MARKER='reconciles split-parent completion at merge'
 BABYSIT_SKILL_REMEDIATION_MARKER='A stale gap report holds the parent'
 
 PHASE9_LOAD_BEARING_MARKER='This gap-report comment is load-bearing beyond visibility'
-PHASE9_AUTOCLOSE_MARKER='babysit` will close the parent on the next merge tick'
+PHASE9_RETIRED_AUTOCLOSE_MARKER='babysit` will close the parent on the next merge tick'
+PHASE9_UNAUDITED_HOLD_MARKER='`cenci babysit` holds the parent as unaudited rather than closing it'
+PHASE9_MANUAL_POST_MARKER='tell the user to post the gap report manually'
 PHASE9_RETIRED_VISIBILITY_MARKER='the comment is only its visibility)'
 PHASE9_LABELS_MARKER="The parent's real completion is reconciled by \`cenci babysit\` at merge time, not decided here"
 
 COMMENT_ATTRIBUTION_CONSUMER_MARKER='`watch/internal/babysit` (merge-time parent-close gate)'
 COMMENT_ATTRIBUTION_CONTRACT_MARKER='the first kind read *by identity* by a non-flow consumer'
 
-README_STEP1_MARKER='reads closed, the parent closes and relabels to `Implemented` too — unless its comment thread'
+README_STEP1_MARKER='the parent closes and relabels to `Implemented` only when the merged PR'"'"'s closing issues include that same parent'
 README_CLOSING_MARKER='deferring to any recorded `parent-gap-report` marker rather than auto-closing over it'
 README_LIFECYCLE_ROW_MARKER='including split-parent reconciliation from the live sub-issue graph'
 README_SPLIT_PARA_MARKER="parent completion itself is reconciled by \`cenci babysit\` at merge time from the live native sub-issue graph"
@@ -87,6 +95,31 @@ IMPLEMENT_SKILL_MARKER="\`cenci babysit\` reconciles split-parent completion at 
 
 ORCH_ROW_MARKER='including merge-time split-parent reconciliation'
 ORCH_PARA_MARKER='babysit separately reconciles split-parent completion at merge'
+ORCH_RETIRED_TOPOLOGY_MARKER='still correctly close the parent'
+
+SHARED_HOLD_MARKER='closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`'
+
+CODEX_NO_GATE_MARKER='A Codex run performs no Parent Close Gate'
+CODEX_HOLD_MARKER='babysit holds a parent whose last child was delivered by Codex until `/cenci:close <parent>` runs'
+
+REGISTRY_UNAUDITED_ROW_MARKER='| `parent-unaudited` | `<!-- cenci-parent-unaudited -->` |'
+REGISTRY_REVIEW_CONSUMER_MARKER='`watch/internal/babysit` (a newer review starts a new unaudited-hold comment round)'
+REGISTRY_FORGED_MARKER='can only add or suppress that comment, never close a parent'
+REGISTRY_RETIRED_AUTOCLOSE_MARKER='on the next merge tick'
+
+# --- the shared sentence, in all five files ---------------------------------
+
+for shared_doc in "${ORCHESTRATION_DOC}" "${FLOW_README}" "${BABYSIT_SKILL}" "${CLOSE_SKILL}" "${IMPLEMENT_SKILL}"; do
+  assert_file_contains "${shared_doc}" "${SHARED_HOLD_MARKER}" \
+    "must state that babysit closes a parent only on a merged closing reference and otherwise holds it"
+done
+
+# --- flow/skills/implement/codex.md -----------------------------------------
+
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_NO_GATE_MARKER}" \
+  "must state that a Codex run performs no Parent Close Gate"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_HOLD_MARKER}" \
+  "must state that babysit holds a Codex-delivered parent until /cenci:close runs"
 
 # --- flow/skills/babysit/SKILL.md — Safety guarantees ----------------------
 
@@ -99,8 +132,12 @@ assert_file_contains "${BABYSIT_SKILL}" "${BABYSIT_SKILL_REMEDIATION_MARKER}" \
 
 assert_file_contains "${PHASE9}" "${PHASE9_LOAD_BEARING_MARKER}" \
   "must state the gap-report comment is load-bearing beyond visibility (step 4)"
-assert_file_contains "${PHASE9}" "${PHASE9_AUTOCLOSE_MARKER}" \
-  "must say a failed gap-report comment means babysit auto-closes on the next merge tick"
+assert_file_lacks "${PHASE9}" "${PHASE9_RETIRED_AUTOCLOSE_MARKER}" \
+  "must retire the claim that babysit closes the parent after a failed gap-report comment"
+assert_file_contains "${PHASE9}" "${PHASE9_UNAUDITED_HOLD_MARKER}" \
+  "must say a failed gap-report comment leaves the parent held as unaudited"
+assert_file_contains "${PHASE9}" "${PHASE9_MANUAL_POST_MARKER}" \
+  "must still tell the user to post the gap list by hand"
 assert_file_lacks "${PHASE9}" "${PHASE9_RETIRED_VISIBILITY_MARKER}" \
   "must retire the now-inaccurate 'the comment is only its visibility' sentence"
 assert_file_contains "${PHASE9}" "${PHASE9_LABELS_MARKER}" \
@@ -112,6 +149,14 @@ assert_file_contains "${COMMENT_ATTRIBUTION}" "${COMMENT_ATTRIBUTION_CONSUMER_MA
   "must name watch/internal/babysit as a parent-gap-report consumer"
 assert_file_contains "${COMMENT_ATTRIBUTION}" "${COMMENT_ATTRIBUTION_CONTRACT_MARKER}" \
   "must state parent-gap-report is the first kind read by identity by a non-flow consumer"
+assert_file_contains "${COMMENT_ATTRIBUTION}" "${REGISTRY_UNAUDITED_ROW_MARKER}" \
+  "must list parent-unaudited among watch's kinds"
+assert_file_contains "${COMMENT_ATTRIBUTION}" "${REGISTRY_REVIEW_CONSUMER_MARKER}" \
+  "must record babysit as a reader of parent-close-review"
+assert_file_contains "${COMMENT_ATTRIBUTION}" "${REGISTRY_FORGED_MARKER}" \
+  "must note that a forged parent-close-review marker never closes a parent"
+assert_file_lacks "${COMMENT_ATTRIBUTION}" "${REGISTRY_RETIRED_AUTOCLOSE_MARKER}" \
+  "must retire the topology-only auto-close wording"
 
 # --- flow/README.md — four sites --------------------------------------------
 
@@ -135,6 +180,8 @@ assert_file_contains "${ORCHESTRATION_DOC}" "${ORCH_ROW_MARKER}" \
   "must describe merge-time split-parent reconciliation in the lifecycle table row"
 assert_file_contains "${ORCHESTRATION_DOC}" "${ORCH_PARA_MARKER}" \
   "must describe merge-time split-parent reconciliation in the Implemented paragraph"
+assert_file_lacks "${ORCHESTRATION_DOC}" "${ORCH_RETIRED_TOPOLOGY_MARKER}" \
+  "must retire the claim that two concurrent sibling PRs still close the parent on topology alone"
 
 echo "parent-merge-reconcile.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

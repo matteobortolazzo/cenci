@@ -48,23 +48,30 @@ type Options struct {
 type prFile struct {
 	Path string `json:"path"`
 }
+
+// closingIssue is one issue a PR closes on merge. ID is its immutable node ID,
+// which tells it apart from a same-numbered issue of another repository.
+type closingIssue struct {
+	ID     string `json:"id"`
+	Number int    `json:"number"`
+}
 type prView struct {
-	Number                  int                    `json:"number"`
-	Title                   string                 `json:"title"`
-	State                   string                 `json:"state"`
-	HeadRefName             string                 `json:"headRefName"`
-	HeadRefOID              string                 `json:"headRefOid"`
-	BaseRefName             string                 `json:"baseRefName"`
-	URL                     string                 `json:"url"`
-	MergedAt                *time.Time             `json:"mergedAt"`
-	ClosingIssuesReferences []struct{ Number int } `json:"closingIssuesReferences"`
-	Mergeable               string                 `json:"mergeable"`
-	MergeStateStatus        string                 `json:"mergeStateStatus"`
-	IsDraft                 bool                   `json:"isDraft"`
-	ChangedFiles            int                    `json:"changedFiles"`
-	Additions               int                    `json:"additions"`
-	Deletions               int                    `json:"deletions"`
-	Files                   []prFile               `json:"files"`
+	Number                  int            `json:"number"`
+	Title                   string         `json:"title"`
+	State                   string         `json:"state"`
+	HeadRefName             string         `json:"headRefName"`
+	HeadRefOID              string         `json:"headRefOid"`
+	BaseRefName             string         `json:"baseRefName"`
+	URL                     string         `json:"url"`
+	MergedAt                *time.Time     `json:"mergedAt"`
+	ClosingIssuesReferences []closingIssue `json:"closingIssuesReferences"`
+	Mergeable               string         `json:"mergeable"`
+	MergeStateStatus        string         `json:"mergeStateStatus"`
+	IsDraft                 bool           `json:"isDraft"`
+	ChangedFiles            int            `json:"changedFiles"`
+	Additions               int            `json:"additions"`
+	Deletions               int            `json:"deletions"`
+	Files                   []prFile       `json:"files"`
 	// IsCrossRepository (#870) is a pointer so an absent field is told apart
 	// from an explicit false.
 	IsCrossRepository *bool `json:"isCrossRepository"`

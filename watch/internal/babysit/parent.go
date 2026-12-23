@@ -3,8 +3,10 @@ package babysit
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // parentGapMarker is the hidden HTML-comment marker
@@ -20,6 +22,16 @@ import (
 // it even though every sub-issue is CLOSED.
 const parentGapMarker = "<!-- cenci-parent-gap-report -->"
 
+// parentUnauditedMarker marks babysit's own comment on a parent it holds
+// because no coverage audit ran (flow/docs/comment-attribution.md's
+// `parent-unaudited` kind).
+const parentUnauditedMarker = "<!-- cenci-parent-unaudited -->"
+
+// parentCloseReviewMarker marks the coverage review `/cenci:close` posts on a
+// parent (the `parent-close-review` kind). One newer than the last unaudited
+// comment starts a new review round, which gets its own report.
+const parentCloseReviewMarker = "<!-- cenci-parent-close-review -->"
+
 // Reason-prefix constants for reconcileParents' distinguishable error/outcome
 // strings (#811). Each names one, and only one, distinct fail-closed gate or
 // terminal outcome, so a caller's strings.Contains assertion never conflates
@@ -31,7 +43,7 @@ const (
 	reasonParentReadFailed = "read parent relationship"
 
 	// reasonParentGraphReadFailed is used when a parent issue's own
-	// `gh issue view <parent> --json state,subIssues` call fails outright --
+	// `gh issue view <parent> --json state,subIssues,id` call fails outright --
 	// a `gh` command failure, distinct from every content-validity reason
 	// below, which all require the read to have succeeded first.
 	reasonParentGraphReadFailed = "read sub-issue graph"
@@ -60,8 +72,8 @@ const (
 	reasonParentGraphIncoherent = "sub-issue graph incoherent"
 
 	// reasonParentCommentsUnreadable is used when the parent's own issue
-	// comments (the gap-report scan) cannot be read at all -- a `gh`/fetchPaged
-	// failure, distinct from every graph-read reason above (this read only
+	// comments (read for the gap-report scan and the unaudited-comment check)
+	// cannot be read at all -- a `gh`/fetchPaged failure, distinct from every graph-read reason above (this read only
 	// ever runs once the graph gate chain has already passed) and from
 	// reasonParentCommentsTruncated below.
 	reasonParentCommentsUnreadable = "parent gap-report comments unreadable"
@@ -85,6 +97,10 @@ const (
 	// tick's already-CLOSED branch (graph.State == "CLOSED") short-circuits
 	// before ever touching labels again, so that mistake is unrecoverable.
 	reasonParentLabelEditFailed = "parent label edit failed"
+
+	// reasonParentUnauditedCommentFailed is used when posting the unaudited
+	// hold comment fails. The parent stays open and the next tick retries.
+	reasonParentUnauditedCommentFailed = "parent unaudited comment failed"
 )
 
 // parentOutcome's Kind values -- the closed set of distinguishable terminal
@@ -97,6 +113,7 @@ const (
 	parentOutcomeClosed        = "closed"
 	parentOutcomeHeld          = "held"
 	parentOutcomeAlreadyClosed = "already-closed"
+	parentOutcomeUnaudited     = "unaudited"
 )
 
 // parentOutcome describes what reconcileParents did for one distinct open
@@ -124,11 +141,12 @@ type subIssueNode struct {
 	State  string `json:"state"`
 }
 
-// parentGraph is the `gh issue view <n> --json state,subIssues` response
+// parentGraph is the `gh issue view <n> --json state,subIssues,id` response
 // shape. SubIssues is a pointer so a JSON-null/absent graph is
 // distinguishable from a present-but-empty one (reasonParentGraphUnavailable
-// vs reasonParentGraphEmpty).
+// vs reasonParentGraphEmpty). ID is the parent's immutable node ID.
 type parentGraph struct {
+	ID        string `json:"id"`
 	State     string `json:"state"`
 	SubIssues *struct {
 		TotalCount int            `json:"totalCount"`
@@ -145,8 +163,11 @@ type parentGraph struct {
 // early return, so an unrelated success alongside a failure both stay
 // discoverable), and never mutates a parent unless its full sub-issue graph
 // is verified all-CLOSED and its comment thread carries no unresolved
-// parentGapMarker.
-func reconcileParents(repo string, closing []int) ([]parentOutcome, error) {
+// parentGapMarker. It closes a parent only when closed, the merged PR's full
+// closing list, holds that parent's node ID (#2029); otherwise the only write
+// is the unaudited hold comment. closed is kept apart from closing so that a
+// failed relabel of the parent is never read as a missing audit.
+func reconcileParents(repo string, closing []int, closed []closingIssue) ([]parentOutcome, error) {
 	var errs []error
 	var order []int
 	originatingChild := map[int]int{}
@@ -172,7 +193,7 @@ func reconcileParents(repo string, closing []int) ([]parentOutcome, error) {
 
 	var outcomes []parentOutcome
 	for _, p := range order {
-		outcome, err := reconcileOneParent(repo, p, originatingChild[p])
+		outcome, err := reconcileOneParent(repo, p, originatingChild[p], closed)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -189,12 +210,12 @@ func reconcileParents(repo string, closing []int) ([]parentOutcome, error) {
 // given the child issue number whose closure discovered it (used solely for
 // the graph's coherence check). Returns (nil, nil) on a hold that is not an
 // error (an open sibling), a non-nil outcome on every terminal success
-// (already-closed, held, closed), or a non-nil error naming parent (and, for
-// the parent-read failure this never sees -- that lives in reconcileParents
-// -- naming child) on every fail-closed gate.
-func reconcileOneParent(repo string, parent, originatingChild int) (*parentOutcome, error) {
+// (already-closed, held, unaudited, closed), or a non-nil error naming parent
+// (and, for the parent-read failure this never sees -- that lives in
+// reconcileParents -- naming child) on every fail-closed gate.
+func reconcileOneParent(repo string, parent, originatingChild int, closed []closingIssue) (*parentOutcome, error) {
 	var graph parentGraph
-	if err := ghJSON(&graph, "issue", "view", strconv.Itoa(parent), "--repo", repo, "--json", "state,subIssues"); err != nil {
+	if err := ghJSON(&graph, "issue", "view", strconv.Itoa(parent), "--repo", repo, "--json", "state,subIssues,id"); err != nil {
 		return nil, fmt.Errorf("parent #%d: %s: %w", parent, reasonParentGraphReadFailed, err)
 	}
 	if graph.State == "CLOSED" {
@@ -245,6 +266,19 @@ func reconcileOneParent(repo string, parent, originatingChild int) (*parentOutco
 		}
 	}
 
+	// #2029: closed sub-issues alone prove no acceptance audit. The merged PR
+	// closing this very issue does: Phase 9 writes that reference only when the
+	// Parent Close Gate passed. This check runs last, so every gate above keeps
+	// its own reason.
+	if !closesNodeID(closed, graph.ID) {
+		if unauditedReportDue(comments) {
+			if _, stderr, err := execGh("issue", "comment", strconv.Itoa(parent), "--repo", repo, "--body", parentUnauditedBody(parent)); err != nil {
+				return nil, fmt.Errorf("parent #%d: %s: %s: %w", parent, reasonParentUnauditedCommentFailed, strings.TrimSpace(stderr), err)
+			}
+		}
+		return &parentOutcome{Parent: parent, Kind: parentOutcomeUnaudited}, nil
+	}
+
 	_, _, _ = execGh("label", "create", "Implemented", "--repo", repo, "--color", "6F42C1", "--description", "PR merged — done")
 	// Self-heal "In Review" the same way (ignored error, mirroring the
 	// "Implemented" self-heal above): a repo that never had this label at
@@ -275,10 +309,72 @@ func reconcileOneParent(repo string, parent, originatingChild int) (*parentOutco
 	return &parentOutcome{Parent: parent, Kind: parentOutcomeClosed}, nil
 }
 
+// closesNodeID reports whether closed holds the issue with node ID id. An
+// empty ID never matches.
+func closesNodeID(closed []closingIssue, id string) bool {
+	return id != "" && slices.ContainsFunc(closed, func(c closingIssue) bool { return c.ID == id })
+}
+
+// unauditedReportDue reports whether a held parent needs a new unaudited
+// comment: it has none, or a close review is newer than the newest one. When
+// both kinds exist and a time cannot be read, it posts, because a duplicate is
+// safer than silence. A marker counts only as a whole line, so a blockquoted
+// copy or an inline mention counts for neither kind.
+func unauditedReportDue(comments []comment) bool {
+	var reports, reviews []string
+	for _, c := range comments {
+		body := stripBlockquoteLines(c.Body)
+		if hasMarkerLine(body, parentUnauditedMarker) {
+			reports = append(reports, c.CreatedAt)
+		}
+		if hasMarkerLine(body, parentCloseReviewMarker) {
+			reviews = append(reviews, c.CreatedAt)
+		}
+	}
+	if len(reports) == 0 {
+		return true
+	}
+	if len(reviews) == 0 {
+		return false
+	}
+	lastReport, reportsRead := newestTime(reports)
+	lastReview, reviewsRead := newestTime(reviews)
+	return !reportsRead || !reviewsRead || lastReview.After(lastReport)
+}
+
+// hasMarkerLine reports whether a line of body is marker alone, ignoring
+// surrounding whitespace.
+func hasMarkerLine(body, marker string) bool {
+	return slices.ContainsFunc(strings.Split(body, "\n"), func(line string) bool { return strings.TrimSpace(line) == marker })
+}
+
+// newestTime returns the latest of the RFC 3339 stamps, or ok false when any
+// of them cannot be read.
+func newestTime(stamps []string) (newest time.Time, ok bool) {
+	for _, stamp := range stamps {
+		at, err := time.Parse(time.RFC3339, stamp)
+		if err != nil {
+			return time.Time{}, false
+		}
+		if at.After(newest) {
+			newest = at
+		}
+	}
+	return newest, true
+}
+
+// parentUnauditedBody renders the hold comment: the attribution banner, fixed
+// text with the parent number only, and the marker on its own line.
+func parentUnauditedBody(parent int) string {
+	return commentBannerPrefix + " parent hold posted by `cenci babysit` (merge-time parent reconciliation).\n\n" +
+		fmt.Sprintf("Every sub-issue is closed, but no coverage audit ran: the merged pull request does not close this issue, so it stays open. Run `/cenci:close %d` to audit and close it.\n\n", parent) +
+		parentUnauditedMarker + "\n"
+}
+
 // stripBlockquoteLines removes every line whose first non-space character is
 // `>` (a Markdown blockquote line -- GitHub's "Quote reply" feature prefixes
-// every quoted line this way), so a gap-report marker copied verbatim into a
-// human's quote reply is never mistaken for a live, unresolved report.
+// every quoted line this way), so a marker copied verbatim into a human's
+// quote reply is never mistaken for a live one.
 // Package-local copy of watch/internal/dispatch/resume.go's
 // stripBlockquoteLines (that package's own isCenciAuthored uses it for the
 // identical quote-reply-forgery defense).
