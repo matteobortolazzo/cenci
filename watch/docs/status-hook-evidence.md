@@ -47,10 +47,11 @@ Docker was unavailable for native sandbox runs of either client in either
 mode. No physical phone was available for [#1524](https://github.com/matteobortolazzo/cenci/issues/1524).
 That acceptance run must show normal status without routine Watch forwarding.
 
-[#1756](https://github.com/matteobortolazzo/cenci/issues/1756) still needs
-the native matrix, including choice and resume, interruptions, background
-and child activity, failure, CI repair and a completed turn in a live
-terminal. [#1683](https://github.com/matteobortolazzo/cenci/issues/1683)
+[#1756](https://github.com/matteobortolazzo/cenci/issues/1756) shipped the
+[launch binding](herdr-observation.md), which the daemon does not consume
+yet. The native matrix is still unverified, including choice and resume,
+interruptions, background and child activity, failure, CI repair and a
+completed turn in a live terminal. [#1683](https://github.com/matteobortolazzo/cenci/issues/1683)
 must demonstrate the status feed and a visible unknown or degraded state
 when a report goes missing. Keep Watch coverage for unverified versions
 and sessions outside Core. Require trusted launch identity and live

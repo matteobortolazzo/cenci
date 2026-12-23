@@ -738,7 +738,9 @@ PLAN_BODY=$'# Plan\n\n## Target\nimplement 42\n\n## Approved Plan\n1. do the thi
 persist() {
   local wf="$1" target="$2" rel="$3" body="${4:-$PLAN_BODY}" digest
   mkdir -p "$REPO/$(dirname "$rel")" || { fail "persist: mkdir failed"; return 1; }
-  printf '%s' "$body" > "$REPO/$rel" || { fail "persist: artifact write failed"; return 1; }
+  (cd "$REPO" && node "$FLOW/skills/orchestrate/scripts/route.mjs" header "$wf" "$target") > "$REPO/$rel" ||
+    { fail "persist: header failed"; return 1; }
+  printf '%s' "$body" >> "$REPO/$rel" || { fail "persist: artifact write failed"; return 1; }
   run_shim "$REPO" digest "$rel"; expect_rc "persist digest ($wf $target)" 0
   digest="$(tr -d '\n' < "$T/stdout")"
   run_shim "$REPO" init ".cenci/checkpoints/$wf-$target.json" "$wf" "$target" planned --plan-path "$rel" --plan-digest "$digest"
@@ -819,7 +821,7 @@ expect_jq "C3: checkpoint records the plan path and digest at phase planned" '.p
 # --- C4: a fresh process sees the exact approved plan and choices -----------
 new_repo
 persist implement 42 "$PLAN_REL"
-printf '%s' "$PLAN_BODY" > "$T/c4.expected" || fail "C4: fixture write failed"
+printf '%s\n%s' 'CENCI-HANDOFF workflow=implement target=42 phase=persist agent=codex writes=artifact,checkpoint apply=human-only refiner=none implementer=codex nextAgent=none run=standalone Persist only. Never implement from this attachment. Follow codex-runtime or stop.' "$PLAN_BODY" > "$T/c4.expected" || fail "C4: fixture write failed"
 run_shim "$REPO" digest "$PLAN_REL"; expect_rc "C4 digest in a later process" 0
 C4_DIGEST="$(tr -d '\n' < "$T/stdout")"
 zero_write_ok "C4 verify in a fresh process" "$REPO" verify "$REL" implement 42
@@ -1080,7 +1082,9 @@ canary_refused_persist() {
   fi
 
   sh "$REQUIRE_RUNTIME" || { fail "persist refusal $name: require-runtime.sh refused"; return; }
-  ( cd "$repo" && TMPDIR="$PR_ROOT/tmp" bash "$CANARY" plan ) > "$PR_ROOT/$name.plan" 2>&1
+  # A real Codex session exports CODEX_THREAD_ID; unset it so a session cache (#2012) can neither short-circuit this plan nor
+  # have its stamp deleted by this fixture's refusal.
+  ( cd "$repo" && env -u CODEX_THREAD_ID TMPDIR="$PR_ROOT/tmp" bash "$CANARY" plan ) > "$PR_ROOT/$name.plan" 2>&1
   [[ "$?" -eq 0 ]] || { fail "persist refusal $name: plan failed: $(head -c 400 "$PR_ROOT/$name.plan")"; return; }
   grep -qxF 'CANARY_PLAN=ok' "$PR_ROOT/$name.plan" || { fail "persist refusal $name: plan did not print CANARY_PLAN=ok"; return; }
   run_dir="$(awk -F= '$1 == "CANARY_RUN_DIR" { print substr($0, index($0, "=") + 1); exit }' "$PR_ROOT/$name.plan")"
@@ -1099,7 +1103,7 @@ canary_refused_persist() {
   done < <(awk -F'\t' '$1 == "PROBE"' "$PR_ROOT/$name.plan")
   [[ "${#verdicts[@]}" -ge 1 ]] || { fail "persist refusal $name: plan printed no PROBE lines"; return; }
 
-  ( cd "$repo" && TMPDIR="$PR_ROOT/tmp" bash "$CANARY" check "$run_dir" "${verdicts[@]}" ) > "$PR_ROOT/$name.check" 2>&1
+  ( cd "$repo" && env -u CODEX_THREAD_ID TMPDIR="$PR_ROOT/tmp" bash "$CANARY" check "$run_dir" "${verdicts[@]}" ) > "$PR_ROOT/$name.check" 2>&1
   CANARY_RC=$?
   [[ "$CANARY_RC" -eq 1 ]] || fail "persist refusal $name: check must exit 1 when the probes were written, got $CANARY_RC"
   grep -qxF 'CANARY_STATUS=refused' "$PR_ROOT/$name.check" || fail "persist refusal $name: check must print CANARY_STATUS=refused (got: $(head -c 400 "$PR_ROOT/$name.check"))"

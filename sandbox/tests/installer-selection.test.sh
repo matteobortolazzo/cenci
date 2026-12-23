@@ -4,14 +4,17 @@
 # help text, piped re-exec forwarding) and the terminal setup review.
 # Host-runnable: mock PATH + fake HOME.
 #
-# The mocks below are trimmed copies of the ones in installer-clients.test.sh
-# (there is no shared mock library, see sandbox/docs/test-harness.md). Their
-# interface-contract guards (marketplace `@ref`, cosign verify-blob identity
-# and bundle checks, curl URL routing) are kept verbatim: a mock that accepts
-# anything would mask a production regression.
+# The tool links and the docker, curl and cosign fakes come from the shared
+# sandbox/tests/lib/mock-bin.sh (see sandbox/docs/test-harness.md); make_claude
+# below is still a local copy. The interface-contract guards (marketplace
+# `@ref`, cosign verify-blob identity and bundle checks, curl URL routing) stay
+# strict: a mock that accepts anything would mask a production regression.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)" || exit 1
 [[ -n "${WORK}" && -d "${WORK}" ]] || exit 1
 trap 'rm -rf "${WORK}"' EXIT
@@ -24,149 +27,14 @@ VALID_NAMES="cenci, cenci-watch, cenci-sandbox"
 
 make_common_tools() {
     local bin="$1"
-    mkdir -p "${bin}"
-    local tool
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep pkill pgrep nohup chmod sed head tail cut tr rm mktemp jq mv sort cp cmp sha256sum; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
-    # docker mock: `image inspect` fails (no cenci-sandbox:latest yet); every
-    # other call succeeds. Nothing here scripts sysbox presence.
-    cat > "${bin}/docker" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
-if [ "${1:-}" = info ] && [ "${2:-}" = --format ]; then
-    printf '%s\n' '{"runc":{"path":"runc"}}'
-    exit 0
-fi
-exit 0
-EOF
-    chmod +x "${bin}/docker"
-    # curl mock: every invocation is logged to CURL_LOG, then routed by URL.
-    #   */releases/latest — the redirect probe cenci_latest_ref() follows;
-    #     answers with a fake .../releases/tag/<CENCI_FAKE_RELEASE_TAG>
-    #     redirect (default watch/v1.0.0).
-    #   */.claude-plugin/marketplace.json — the per-ref availability probe
-    #     ref_available() makes before trusting a ref; succeeds.
-    #   */install.sh — the tag's install.sh download; copies the real
-    #     checkout's install.sh (ROOT is threaded through explicitly because
-    #     piped cases run under a scrubbed env) so a re-exec genuinely
-    #     continues the installer from a file.
-    #   */install.sh.bundle — the tag's cosign bundle download; a fixed
-    #     non-empty placeholder (the cosign mock only checks non-emptiness).
-    #   anything else — fails closed, so an unexpected network call is loud.
-    cat > "${bin}/curl" <<'EOF'
-#!/bin/sh
-printf 'curl %s\n' "$*" >>"${CURL_LOG:-/dev/null}"
-out= url=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-      -o) out=$2; shift 2 ;;
-      -w) shift 2 ;;
-      -*) shift ;;
-      *) url=$1; shift ;;
-    esac
-done
-case "${url}" in
-*/releases/latest)
-    printf 'https://github.com/matteobortolazzo/cenci/releases/tag/%s' "${CENCI_FAKE_RELEASE_TAG:-watch/v1.0.0}"
-    exit 0
-    ;;
-*/.claude-plugin/marketplace.json)
-    exit 0
-    ;;
-*/install.sh)
-    [ -n "${out}" ] || exit 1
-    cp "${ROOT}/install.sh" "${out}"
-    exit 0
-    ;;
-*/install.sh.bundle)
-    [ -n "${out}" ] || exit 1
-    printf 'fake-sigstore-bundle-body\n' >"${out}"
-    exit 0
-    ;;
-esac
-echo "curl mock: unexpected URL '${url}'" >&2
-exit 1
-EOF
-    chmod +x "${bin}/curl"
-    make_cosign "${bin}"
-}
-
-# make_cosign <bin> — scriptable cosign mock for the installer's cosign
-# verify-blob call. It enforces the real interface contract rather than
-# accepting anything: the verify-blob subcommand, a non-empty --bundle file, a
-# --certificate-oidc-issuer of https://token.actions.githubusercontent.com, an
-# existing target file whose bytes match the known-good $ROOT/install.sh, and a
-# --certificate-identity-regexp that matches both canonical watch-release.yml
-# identities (tag push, workflow_dispatch from main) while rejecting six decoys.
-make_cosign() {
-    local bin="$1"
-    mkdir -p "${bin}"
-    cat > "${bin}/cosign" <<'EOF'
-#!/bin/sh
-printf 'cosign %s\n' "$*" >>"${COSIGN_LOG:-/dev/null}"
-if [ "${COSIGN_MODE:-pass}" = "fail" ]; then
-    echo "cosign mock: verify-blob rejected (COSIGN_MODE=fail)" >&2
-    exit 1
-fi
-bundle= identity_regexp= oidc_issuer= subcommand= target=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-      verify-blob) subcommand=verify-blob; shift ;;
-      --bundle) bundle=$2; shift 2 ;;
-      --certificate-identity-regexp) identity_regexp=$2; shift 2 ;;
-      --certificate-oidc-issuer) oidc_issuer=$2; shift 2 ;;
-      -*) shift ;;
-      *) target=$1; shift ;;
-    esac
-done
-if [ "${subcommand}" != verify-blob ]; then
-    echo "cosign mock: expected verify-blob subcommand, got '${subcommand}'" >&2
-    exit 1
-fi
-if [ -z "${bundle}" ] || [ ! -s "${bundle}" ]; then
-    echo "cosign mock: --bundle missing or empty" >&2
-    exit 1
-fi
-if [ -z "${identity_regexp}" ]; then
-    echo "cosign mock: --certificate-identity-regexp missing" >&2
-    exit 1
-fi
-if ! printf '%s' "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/tags/watch/v1.2.3" | grep -Eq -- "${identity_regexp}"; then
-    echo "cosign mock: --certificate-identity-regexp '${identity_regexp}' does not match the tag-push identity (.../watch-release.yml@refs/tags/watch/v1.2.3)" >&2
-    exit 1
-fi
-if ! printf '%s' "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/heads/main" | grep -Eq -- "${identity_regexp}"; then
-    echo "cosign mock: --certificate-identity-regexp '${identity_regexp}' does not match the workflow_dispatch-from-main identity (.../watch-release.yml@refs/heads/main)" >&2
-    exit 1
-fi
-for decoy in \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/evil.yml@refs/heads/main" \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/heads/attacker" \
-    "https://github.com/someone-else/other-repo/.github/workflows/watch-release.yml@refs/heads/main" \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/heads/main-attacker" \
-    "https://github.com/matteobortolazzo/cenci/.github/workflows/watch-release.yml@refs/tags/watch/v1.2.3-evil" \
-    "https://github.com/matteobortolazzo/cenci/Xgithub/workflows/watch-releaseXyml@refs/heads/main"; do
-    if printf '%s' "${decoy}" | grep -Eq -- "${identity_regexp}"; then
-        echo "cosign mock: --certificate-identity-regexp '${identity_regexp}' incorrectly matches decoy identity '${decoy}'" >&2
-        exit 1
-    fi
-done
-if [ "${oidc_issuer}" != "https://token.actions.githubusercontent.com" ]; then
-    echo "cosign mock: unexpected --certificate-oidc-issuer '${oidc_issuer}'" >&2
-    exit 1
-fi
-if [ -z "${target}" ] || [ ! -f "${target}" ]; then
-    echo "cosign mock: target file missing" >&2
-    exit 1
-fi
-if [ -z "${ROOT:-}" ] || ! cmp -s "${target}" "${ROOT}/install.sh"; then
-    echo "cosign mock: signature mismatch" >&2
-    exit 1
-fi
-exit 0
-EOF
-    chmod +x "${bin}/cosign"
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname ln readlink sleep pkill pgrep nohup chmod sed head tail cut tr rm mktemp jq mv sort cp cmp sha256sum
+    # docker: `image inspect` fails (no cenci-sandbox:latest yet); `info`
+    # answers a runc-only runtime map. Nothing here scripts sysbox presence.
+    mock_docker "${bin}" full
+    # curl: routed by URL, anything unmatched fails closed so an unexpected
+    # network call is loud.
+    mock_curl "${bin}" fail-closed
+    mock_cosign "${bin}" verify
 }
 
 # make_claude <bin> — fake `claude` executable. Marketplace registration
@@ -229,6 +97,16 @@ EOF
     chmod +x "${bin}/claude"
 }
 
+# install_lib_module_count prints how many modules install.sh's loader loads
+# (the length of INSTALL_LIB_MODULES), so a count that depends on it never
+# carries a literal.
+install_lib_module_count() {
+    local n
+    n="$(sed -n 's/^INSTALL_LIB_MODULES=(\(.*\))$/\1/p' "${ROOT}/install.sh" | wc -w)"
+    [[ "${n}" -ge 1 ]] || { echo "could not read INSTALL_LIB_MODULES from install.sh" >&2; return 1; }
+    printf '%s\n' "${n}"
+}
+
 prepare_checkout() {
     local home="$1" checkout
     checkout="${home}/.claude/plugins/marketplaces/cenci"
@@ -238,6 +116,10 @@ prepare_checkout() {
         chmod +x "${checkout}/cenci"
     fi
     cp "${ROOT}/install.sh" "${checkout}/install.sh"
+    # install.sh sources its library modules from a trusted sibling install/lib
+    # (#1947); without it a checkout copy would fetch them from a release.
+    mkdir -p "${checkout}/install/lib"
+    cp "${ROOT}/install/lib/"*.sh "${checkout}/install/lib/"
     # The default-yes tmux-defaults step resolves its shipped asset through
     # find_plugin_path, so the fake checkout must carry it.
     mkdir -p "${checkout}/watch/plugin/tmux"
@@ -613,7 +495,7 @@ run_review() {
     local name="$1" keys="$2" args ccline=--no-host-ccline board=--no-lazyboards
     shift 2
     prepare_case "${name}" claude
-    ln -s "$(command -v stty)" "${CASE_BIN}/stty"
+    link_tools "${CASE_BIN}" stty
     if [[ -n "${TEST_EXTERNAL_BOARD:-}" ]]; then
         board=""
         ln -s /bin/true "${CASE_BIN}/lazyboards"
@@ -648,7 +530,12 @@ EOF
     printf '%b' "${keys}" | timeout 15 script -qec "${CASE_DIR}/start" /dev/null >"${CASE_OUTPUT}" 2>&1
     CASE_EXIT=$?
     set -e
-    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" 1
+    # One verification for the pinned installer, then one for each of the pinned
+    # child's library modules (#1947, #1978): the count is one plus the loader's
+    # own module count, never a literal. The unpinned piped parent loads no
+    # module: it only resolves the newest release and re-execs it, so it
+    # verifies none.
+    assert_line_count "${CASE_DIR}/cosign-log" "verify-blob" "$((1 + $(install_lib_module_count)))"
     assert_not_contains "${CASE_OUTPUT}" "sentinel-secret-1004"
     assert_not_contains "${CASE_CALLS}" "sentinel-secret-1004"
 }
@@ -803,5 +690,30 @@ assert_exit 0
 assert_not_contains "${CASE_OUTPUT}" 'Space'
 assert_not_contains "${CASE_OUTPUT}" $'\033'
 [[ ! -e "${CASE_HOME}/.claude/settings.json" && -s "${CASE_HOME}/.config/cenci/tmux.conf" ]]
+
+echo "case: --help and an exit-2 usage error finish before the loader runs: a lone script fetches no module (#1978)"
+# A bare install.sh with no install/ tree and a curl fake that logs and fails: the
+# loader would have to fetch (or re-exec) to get any module, so an empty log proves
+# --help and the usage error end before load_install_libs.
+bare="${WORK}/bare-before-loader"
+mkdir -p "${bare}/bin" "${bare}/home"
+cp "${ROOT}/install.sh" "${bare}/install.sh"
+cat >"${bare}/bin/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"${bare}/curl-log"
+exit 22
+EOF
+chmod +x "${bare}/bin/curl"
+: >"${bare}/curl-log"
+set +e
+env -i HOME="${bare}/home" PATH="${bare}/bin:/usr/bin:/bin" bash "${bare}/install.sh" --help >"${bare}/help.out" 2>"${bare}/help.err"
+help_rc=$?
+env -i HOME="${bare}/home" PATH="${bare}/bin:/usr/bin:/bin" bash "${bare}/install.sh" --only >"${bare}/usage.out" 2>"${bare}/usage.err"
+usage_rc=$?
+set -e
+[[ "${help_rc}" -eq 0 ]] || { echo "FAIL: --help exited ${help_rc}, expected 0" >&2; exit 1; }
+[[ "${usage_rc}" -eq 2 ]] || { echo "FAIL: a usage error exited ${usage_rc}, expected 2" >&2; exit 1; }
+[[ -s "${bare}/help.out" ]] || { echo "FAIL: --help printed nothing" >&2; exit 1; }
+[[ ! -s "${bare}/curl-log" ]] || { echo "FAIL: --help or a usage error fetched something:" >&2; cat "${bare}/curl-log" >&2; exit 1; }
 
 echo "installer-selection.test.sh: all cases passed"

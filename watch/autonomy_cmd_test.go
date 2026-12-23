@@ -10,12 +10,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/readiness"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/up"
 )
 
@@ -939,6 +941,129 @@ func TestSetupRefusesNonGitHubCheckoutsAndLeavesTheUserConfigAbsent(t *testing.T
 			}
 			if strings.Contains(stdout.String(), "Preview") {
 				t.Errorf("a refused checkout reached the Preview:\n%s", &stdout)
+			}
+		})
+	}
+}
+
+// The decisions the shared defaults give `autonomy setup` (#1809): the prompt
+// defaults of a fresh repo, a legacy alias (an entry with no mode) and an
+// explicit denial applied with --yes.
+func TestSetupDefaultDecisions(t *testing.T) {
+	const (
+		prOnly = `{"dispatch":{"repos":[{"repo":"o/r","dir":"/work","session":"work","mode":"pr-only","agent":"claude","concurrencyCap":2}]}}`
+		legacy = `{"dispatch":{"repos":[{"repo":"o/r","dir":"/work","session":"work"}]}}`
+	)
+	for name, tc := range map[string]struct {
+		before, input string
+		args          []string
+		wantMode      string // empty: the config stays as it was
+		wantSession   string
+		wantCap       int
+		wantOut       []string
+	}{
+		"fresh repo accepts every default": {
+			before: `{}`, input: "\n\n\n\n\ny\n",
+			wantMode: setupdefaults.DefaultPromptMode, wantSession: setupdefaults.DefaultSession, wantCap: setupdefaults.DefaultHostCapacity,
+			wantOut: []string{
+				"Mode (off / pr-only / eligible-automerge) [off]: ",
+				"Client (claude / codex) [claude]: ",
+				"Planning client (claude / codex / inherit) [inherit]: ",
+				"Implementation client (claude / codex / inherit) [inherit]: ",
+			},
+		},
+		"legacy entry offers off and the default client": {
+			before: legacy, input: "\n\n\n\n\nn\n",
+			wantOut: []string{"local mode: legacy", "agent: claude", "Mode (off / pr-only / eligible-automerge) [off]: "},
+		},
+		"explicit off is applied without starting a session": {
+			before: prOnly, args: []string{"--yes", "--mode", "off", "--agent", "claude", "--capacity", "2"},
+			wantMode: setupdefaults.ModeOff, wantSession: "work", wantCap: 2,
+			wantOut: []string{"local mode: pr-only"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			path := writeSetupConfig(t, tc.before)
+			h := setupFixture(path, &out)
+			h.input = strings.NewReader(tc.input)
+			starts := 0
+			h.start = func(string) error { starts++; return nil }
+
+			if code := h.setup(tc.args); code != 0 {
+				t.Fatalf("exit %d:\n%s", code, &out)
+			}
+			for _, want := range tc.wantOut {
+				if !strings.Contains(out.String(), want) {
+					t.Errorf("output lacks %q:\n%s", want, &out)
+				}
+			}
+			if starts != 0 {
+				t.Errorf("session start ran %d times for mode %q", starts, tc.wantMode)
+			}
+			if tc.wantMode == "" {
+				if got, _ := os.ReadFile(path); string(got) != tc.before {
+					t.Fatalf("config changed: %s", got)
+				}
+				return
+			}
+			cfg, err := dispatch.LoadConfig(path)
+			if err != nil || len(cfg.Repos) != 1 {
+				t.Fatalf("config: %+v %v", cfg, err)
+			}
+			entry := cfg.Repos[0]
+			if string(entry.Mode) != strconv.Quote(tc.wantMode) || string(entry.Agent) != strconv.Quote(setupdefaults.DefaultAgent) ||
+				entry.PlanAgent != nil || entry.ImplementAgent != nil ||
+				entry.Session != tc.wantSession || entry.ConcurrencyCap == nil || *entry.ConcurrencyCap != tc.wantCap {
+				t.Fatalf("recorded entry %+v, want mode %q agent %q no stage keys session %q cap %d",
+					entry, tc.wantMode, setupdefaults.DefaultAgent, tc.wantSession, tc.wantCap)
+			}
+		})
+	}
+}
+
+// `--yes` still needs `--mode` when the repo records no valid mode, whatever
+// other flags come with it, including the stage flags that otherwise let it
+// through. A valid recorded mode keeps the stage-flags-only argv working.
+func TestSetupYesWithoutModeExitsTwoWhenNoValidModeRecorded(t *testing.T) {
+	entry := func(mode string) string {
+		return `{"dispatch":{"repos":[{"repo":"o/r","dir":"/work","session":"work"` + mode + `}]}}`
+	}
+	for name, tc := range map[string]struct {
+		before string
+		args   []string
+		want   int
+	}{
+		"unenrolled":                            {`{}`, []string{"--yes"}, 2},
+		"unenrolled with stage flags":           {`{}`, []string{"--yes", "--plan-agent", "codex"}, 2},
+		"legacy entry with no mode":             {entry(``), []string{"--yes"}, 2},
+		"legacy entry with stage flags":         {entry(``), []string{"--yes", "--plan-agent", "codex"}, 2},
+		"invalid recorded mode":                 {entry(`,"mode":"bogus"`), []string{"--yes"}, 2},
+		"invalid recorded mode with stage flag": {entry(`,"mode":"bogus"`), []string{"--yes", "--plan-agent", "codex"}, 2},
+		"valid recorded mode with stage flags":  {entry(`,"mode":"pr-only"`), []string{"--yes", "--plan-agent", "codex"}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out bytes.Buffer
+			path := writeSetupConfig(t, tc.before)
+			h := setupFixture(path, &out)
+
+			code := h.setup(tc.args)
+
+			if code != tc.want {
+				t.Fatalf("exit %d, want %d:\n%s", code, tc.want, &out)
+			}
+			got, _ := os.ReadFile(path)
+			if tc.want == 0 {
+				if string(got) == tc.before {
+					t.Error("the allowed argv changed nothing")
+				}
+				return
+			}
+			if !strings.Contains(out.String(), "--mode") {
+				t.Errorf("the refusal does not name --mode:\n%s", &out)
+			}
+			if string(got) != tc.before {
+				t.Errorf("config bytes changed: %s", got)
 			}
 		})
 	}

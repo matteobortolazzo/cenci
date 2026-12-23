@@ -12,6 +12,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)" || { echo "FAIL: could not create a temp dir" >&2; exit 1; }
 [[ -n "${WORK}" && -d "${WORK}" ]] || { echo "FAIL: temp dir missing" >&2; exit 1; }
 trap 'rm -rf "${WORK}"' EXIT
@@ -41,12 +44,11 @@ sha256_of() {
 }
 
 make_common_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
-    for tool in bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
-        pkill pgrep nohup chmod sed head tail rm rmdir mktemp cp mv tar gzip cut jq; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
+    local bin="$1"
+    # sha256sum is deliberately not in this list: the CASE_* knobs below decide
+    # whether sha256sum or a shasum wrapper (or neither) is on the mock PATH.
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname basename ln readlink sleep \
+        pkill pgrep nohup chmod sed head tail rm rmdir mktemp cp mv tar gzip cut jq
     if [[ "${CASE_NO_SHA}" -eq 0 ]]; then
         if [[ "${CASE_SHASUM_ONLY}" -eq 1 ]]; then
             # A shasum that ignores its "-a 256" and delegates to the real
@@ -74,13 +76,8 @@ esac
 EOF
         chmod +x "${bin}/cat"
     fi
-    cat >"${bin}/docker" <<'EOF'
-#!/bin/sh
-if [ "${1:-}" = image ] && [ "${2:-}" = inspect ]; then exit 1; fi
-exit 0
-EOF
-    printf '#!/bin/sh\nexit 0\n' >"${bin}/cosign"
-    chmod +x "${bin}/docker" "${bin}/cosign"
+    mock_docker "${bin}" no-info
+    mock_cosign "${bin}" ok
 }
 
 make_claude() {
@@ -734,6 +731,30 @@ grep -Eq 'cenci-installer tmux-defaults +install only the managed tmux defaults'
     exit 1
 }
 
+echo "case: --help and a tmux-defaults usage error (exit 2) finish before the loader runs: a lone script fetches no module (#1978)"
+# A bare install.sh with no install/ tree and a curl fake that logs and fails: the
+# loader would have to fetch (or re-exec) to get any module, so an empty log proves
+# both end before load_install_libs.
+bare="${WORK}/bare-before-loader"
+mkdir -p "${bare}/bin" "${bare}/home"
+cp "${ROOT}/install.sh" "${bare}/install.sh"
+cat >"${bare}/bin/curl" <<EOF
+#!/bin/sh
+printf '%s\n' "\$*" >>"${bare}/curl-log"
+exit 22
+EOF
+chmod +x "${bare}/bin/curl"
+: >"${bare}/curl-log"
+set +e
+env -i HOME="${bare}/home" PATH="${bare}/bin:/usr/bin:/bin" bash "${bare}/install.sh" --help >"${bare}/help.out" 2>"${bare}/help.err"
+bare_help_rc=$?
+env -i HOME="${bare}/home" PATH="${bare}/bin:/usr/bin:/bin" bash "${bare}/install.sh" tmux-defaults --no-such-flag >"${bare}/usage.out" 2>"${bare}/usage.err"
+bare_usage_rc=$?
+set -e
+[[ "${bare_help_rc}" -eq 0 ]] || { echo "FAIL: a lone script's --help exited ${bare_help_rc}, expected 0" >&2; exit 1; }
+[[ "${bare_usage_rc}" -eq 2 ]] || { echo "FAIL: a lone script's tmux-defaults usage error exited ${bare_usage_rc}, expected 2" >&2; exit 1; }
+[[ ! -s "${bare}/curl-log" ]] || { echo "FAIL: --help or a usage error fetched something:" >&2; cat "${bare}/curl-log" >&2; exit 1; }
+
 # narrow_conf_dir_absent — the mode wrote nothing under the fake HOME's cenci config dir.
 narrow_conf_dir_absent() {
     [[ ! -e "${CASE_CONF}" && ! -e "${CASE_HOME}/.config/cenci" ]]
@@ -874,8 +895,9 @@ assert_managed_current "${xdg}/cenci/tmux.conf"
 assert_contains "${CASE_OUTPUT}" "tmux defaults installed → ${xdg}/cenci/tmux.conf"
 
 echo "case: no installer hint names the full-chain flag as the tmux defaults remedy (#1619 hints)"
-if grep -n 'cenci-installer --tmux-defaults' "${ROOT}/install.sh"; then
-    echo "FAIL: install.sh still names 'cenci-installer --tmux-defaults'" >&2
+[[ -s "${ROOT}/install/lib/uninstall.sh" ]] || { echo "FAIL: install/lib/uninstall.sh is missing, so the source-text scans below would silently skip it" >&2; exit 1; }
+if grep -n 'cenci-installer --tmux-defaults' "${ROOT}/install.sh" "${ROOT}/install/lib/tmux-defaults.sh" "${ROOT}/install/lib/uninstall.sh"; then
+    echo "FAIL: install.sh, install/lib/tmux-defaults.sh or install/lib/uninstall.sh still names 'cenci-installer --tmux-defaults'" >&2
     exit 1
 fi
 
@@ -885,15 +907,15 @@ if grep -En 'source-file|run-shell' "${ASSET}"; then
     exit 1
 fi
 # No plugin-manager style non-comment directive either (run, source, tpm).
-if grep -Ev '^[[:space:]]*#' "${ASSET}" | grep -Eq '^[[:space:]]*(run|run-shell|source|source-file)([[:space:]]|$)|tpm'; then
+if grep -Ev '^[[:space:]]*#' "${ASSET}" | grep -E '^[[:space:]]*(run|run-shell|source|source-file)([[:space:]]|$)|tpm' >/dev/null; then
     echo "FAIL: shipped asset has a run/source/plugin-manager directive" >&2
     exit 1
 fi
 
-echo "case: no line in install.sh, docs/**, watch/README.md or watch/internal/** has source-file together with cenci/tmux.conf (AC8b)"
+echo "case: no line in install.sh, install/lib/tmux-defaults.sh, install/lib/uninstall.sh, docs/**, watch/README.md or watch/internal/** has source-file together with cenci/tmux.conf (AC8b)"
 (
     cd "${ROOT}"
-    grep -rIn 'cenci/tmux.conf' install.sh docs watch/README.md watch/internal >"${WORK}/conf-mentions" || true
+    grep -rIn 'cenci/tmux.conf' install.sh install/lib/tmux-defaults.sh install/lib/uninstall.sh docs watch/README.md watch/internal >"${WORK}/conf-mentions" || true
 )
 [[ -s "${WORK}/conf-mentions" ]] # the scan must see the doc/installer mentions, or it proves nothing
 if grep -F 'source-file' "${WORK}/conf-mentions"; then
@@ -902,7 +924,7 @@ if grep -F 'source-file' "${WORK}/conf-mentions"; then
 fi
 (
     cd "${ROOT}"
-    grep -rIn 'source-file' install.sh docs watch/README.md watch/internal >"${WORK}/source-file-mentions" || true
+    grep -rIn 'source-file' install.sh install/lib/tmux-defaults.sh install/lib/uninstall.sh docs watch/README.md watch/internal >"${WORK}/source-file-mentions" || true
 )
 if grep -F 'cenci/tmux.conf' "${WORK}/source-file-mentions"; then
     echo "FAIL: a source-file line mentions cenci/tmux.conf" >&2

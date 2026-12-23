@@ -339,8 +339,8 @@ func TestResolve_AC35_RechecksTheHeldKeyAfterTheSupervisorDied(t *testing.T) {
 	}
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
 			break
@@ -702,8 +702,8 @@ func TestResolve_UsesTheStateSavedWhileTheSupervisorDied(t *testing.T) {
 	}
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
 			break
@@ -832,13 +832,17 @@ func TestResolve_ClearsTheDeletedPendingCommentHold(t *testing.T) {
 		t.Fatalf("Resolve: %v", err)
 	}
 
+	after := mustReadState(t, e.path)
+	if len(after.PendingKeys) != 0 || !reflect.DeepEqual(after.AddressedKeys, []string{"discussion:11"}) {
+		t.Fatalf("resolved state: pending %v addressed %v, want the key addressed", after.PendingKeys, after.AddressedKeys)
+	}
 	var next [][]string
 	withCommands(t, automergeOnResponses(), &next)
 	serveDiscussion(t)
-	after := mustReadState(t, e.path)
 	tickOK(t, &after)
-	if after.AutomergeReason == reasonReviewStateUnknown || len(after.PendingKeys) != 0 || !reflect.DeepEqual(after.AddressedKeys, []string{"discussion:11"}) {
-		t.Errorf("after resolve: reason %q pending %v addressed %v, want the unknown hold cleared and the key addressed", after.AutomergeReason, after.PendingKeys, after.AddressedKeys)
+	// The comment is still deleted, so the tick prunes the now-addressed key (#1986).
+	if after.AutomergeReason == reasonReviewStateUnknown || len(after.PendingKeys) != 0 || len(after.AddressedKeys) != 0 {
+		t.Errorf("after resolve: reason %q pending %v addressed %v, want the unknown hold cleared and the deleted key pruned", after.AutomergeReason, after.PendingKeys, after.AddressedKeys)
 	}
 	if !hasCondition(after.AutomergeConditions, "review", true) {
 		t.Errorf("review-stage conditions = %v, want the review stage to pass", after.AutomergeConditions)
@@ -1150,8 +1154,8 @@ func TestResolve_HeadRechecksTheHoldAfterTheSupervisorDied(t *testing.T) {
 	}
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		if _, err := os.Stat(ready); err == nil {
 			break

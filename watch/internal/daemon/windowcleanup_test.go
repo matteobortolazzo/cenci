@@ -400,6 +400,26 @@ func TestWindowCleanup_BabysitGuardBlocksTheCloseUntilItClears(t *testing.T) {
 	fx.requireClosed(guarded, control)
 }
 
+// A refused babysit state file holds the tracked window and is logged once across
+// passes, whatever -verbose says (#1985).
+func TestWindowCleanup_RefusedBabysitStateHoldIsLoggedOnce(t *testing.T) {
+	fx := newWCFixture(t)
+	dir, repo := fx.addRepo("alpha", "")
+	fx.addWindow(782, dir)
+	fx.reader.script(repo, 782, ticketstate.Finished)
+	reason := refusedHoldReason(t)
+	fx.d.closeGuard = func(string) (bool, string) { return true, reason }
+	logs := captureLog(t)
+
+	fx.runPass()
+	fx.runPass()
+
+	fx.requireClosed()
+	if n := strings.Count(logs.String(), "refused babysit state"); n != 1 {
+		t.Errorf("refused-state hold logged %d times, want once; log = %q", n, logs.String())
+	}
+}
+
 // Case 6a / AC6: a read error for one number closes nothing for that number,
 // while a finished number in the same repo is closed; the failure is logged.
 func TestWindowCleanup_ReadErrorForOneNumberSparesOnlyThatNumber(t *testing.T) {
@@ -901,6 +921,37 @@ func TestWindowCleanup_ResolverFailureLogQuotesTheRecordedDirectory(t *testing.T
 	if want := strconv.Quote(forged); !strings.Contains(logs.String(), want) {
 		t.Errorf("log = %q, want the directory quoted as %s", logs.String(), want)
 	}
+}
+
+// A panic in the worker (here, in the ticket reader) is recovered into a failed
+// pass: it logs under the window-cleanup prefix with the panic text sanitized by
+// logText (no forged second line, no URL), closes nothing although the verdict
+// said finished, and clears the in-flight flag so the next pass runs and closes.
+func TestWindowCleanup_PanickingPassIsLoggedClosesNothingAndLetsTheNextPassRun(t *testing.T) {
+	fx := newWCFixture(t)
+	dir, repo := fx.addRepo("alpha", "")
+	w := fx.addWindow(782, dir)
+	fx.reader.script(repo, 782, ticketstate.Finished)
+	fx.reader.beforeRead = func(context.Context) { panic("boom\nforged: line https://user:secret@example.com/x") }
+	logs := captureLog(t)
+
+	fx.startAndApply()
+
+	fx.requireClosed()
+	const want = "window-cleanup: pass failed: panic: boom forged: line <url>"
+	if !hasLine(logs.String(), want) {
+		t.Errorf("log has no sanitized %q line; log:\n%s", want, logs)
+	}
+	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "\nforged") {
+		t.Errorf("the panic text reached the log unsanitized:\n%s", logs)
+	}
+	if fx.d.cleanupInFlight {
+		t.Fatal("the in-flight flag is still set after the failed pass was applied")
+	}
+
+	fx.reader.beforeRead = nil
+	fx.startAndApply()
+	fx.requireClosed(w)
 }
 
 // A ticket number with a leading zero in a window name is not the ticket with

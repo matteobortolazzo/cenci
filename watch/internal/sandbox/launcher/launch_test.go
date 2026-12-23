@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
 )
@@ -1097,10 +1098,13 @@ func inTmux(t *testing.T) {
 }
 
 // inHerdrTerminal makes the process a direct Herdr Core terminal: a terminal id
-// and no tmux pane identity at all.
+// and no tmux pane identity at all. The terminal label write and the watchdog
+// start are recorded and succeed (#1884), so no test reaches a real Core.
 func inHerdrTerminal(t *testing.T) {
 	t.Helper()
+	installHerdrRecorder(t)
 	t.Setenv("HC_TERMINAL_ID", "t1")
+	t.Setenv("HC_TERMINAL_SOCKET", testCoreSocket)
 	t.Setenv("TMUX", "")
 	t.Setenv("TMUX_PANE", "")
 	t.Setenv(runLaunchIDEnvName, "")
@@ -1681,4 +1685,500 @@ func TestTagLaunchPane_UnsupportedRuntimeTagsNothing(t *testing.T) {
 			requireNoLaunchTriple(t, attachArgvWithTag(agent, container, tag), "unsupported runtime")
 		})
 	}
+}
+
+// -- ticket #1803: the Azure staging decision in create, reuse, reseed and the note --
+
+// TestAssembleRunArgs_StampsTheAzureStagingLabel is the create half of P9: every
+// container carries `cenci-sand.azure-staging=staged|none`, once, matching the
+// staging decision the create argv was built from (assembleRunArgs' bool is the
+// decision's Staged). The Azure binds are the other half of the same flag, each
+// read-only.
+func TestAssembleRunArgs_StampsTheAzureStagingLabel(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		staged    bool
+		wantLabel string
+	}{
+		{"staged", true, "staged"},
+		{"not staged", false, "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := &Engine{Runtime: "docker", Stderr: &bytes.Buffer{}}
+			home := t.TempDir()
+			writeAzureCreds(t, home)
+
+			args, err := e.assembleRunArgs("claude", "/usr/local/bin/cenci", "/run/user/1000/cenci", true, limitsTestScope(t), Options{Agent: "claude"}, home, false, tc.staged, DefaultSandboxPlugins(), nil, nil)
+			if err != nil {
+				t.Fatalf("assembleRunArgs: %v", err)
+			}
+
+			requireStagingLabel(t, args, tc.wantLabel)
+			labels := 0
+			for _, a := range args {
+				if strings.HasPrefix(a, "cenci-sand.azure-staging=") {
+					labels++
+				}
+			}
+			if labels != 1 {
+				t.Errorf("the create argv carries %d cenci-sand.azure-staging labels, want exactly one:\n%s", labels, strings.Join(args, " "))
+			}
+			if tc.staged {
+				requireAzureMounts(t, args, home)
+				return
+			}
+			requireNoAzureMounts(t, args)
+		})
+	}
+}
+
+// runningAzureContainer scripts the fake runtime so the repository's scoped
+// container is running and otherwise compatible (shared read-only agent mount, no
+// host socket, dind off), created with the given cenci-sand.azure-staging label
+// value and with mounts (one "<source>::<destination>" line each) on top of the
+// workspace. It returns the container name.
+func runningAzureContainer(t *testing.T, h azureHost, label string, mounts ...string) string {
+	t.Helper()
+	scope := ComputeScope("claude", "", h.repo, h.home)
+	t.Setenv("FAKE_PS", scope.ContainerName+"\n")
+	t.Setenv("FAKE_INSPECT_MOUNTS", AgentCLIVolumeName("claude")+"|/opt/cenci-agent|false\n")
+	posture := "off|runc|0\nworkspace-vol::/workspace\n"
+	for _, m := range mounts {
+		posture += m + "\n"
+	}
+	t.Setenv("FAKE_REUSE_POSTURE", posture+"\n")
+	t.Setenv("FAKE_AZURE_STAGING", label)
+	return scope.ContainerName
+}
+
+// TestDryRun_Reuse_AzureStagingMustMatchTheCurrentDecision is the reuse half of
+// P9 and the legacy rule of Q1, through the attach path shared by Launch and
+// `cenci open --dry-run`. A running container is reused only when the staging it
+// was created with equals the current decision; a mismatch is refused with a
+// `cenci sandbox stop <container>` remedy, because mounts are fixed for a
+// container's lifetime. A container created before the label existed counts as
+// staged when any of its mounts sits under the Azure staging directory and as
+// none otherwise; a label that is neither staged nor none is refused.
+func TestDryRun_Reuse_AzureStagingMustMatchTheCurrentDecision(t *testing.T) {
+	supported := azureLabels("present", azureTestBaseTag)
+	noGrant := azureScenario{request: true, repoImage: true, labels: supported}
+	notRequested := azureScenario{}
+	azureMount := "/home/dev-host/.azure/azureProfile.json::" + azureCredsStageDir + "/azureProfile.json"
+
+	for _, tc := range []struct {
+		name        string
+		scenario    azureScenario // the current decision: azureStageable stages, the others do not
+		label       string
+		mounts      []string
+		wantRefused bool
+	}{
+		{"none container, decision none", noGrant, "none", nil, false},
+		{"none container, decision not requested", notRequested, "none", nil, false},
+		{"staged container, decision none", noGrant, "staged", []string{azureMount}, true},
+		{"staged container, decision not requested", notRequested, "staged", []string{azureMount}, true},
+		{"staged container, decision staged", azureStageable, "staged", []string{azureMount}, false},
+		{"none container, decision staged", azureStageable, "none", nil, true},
+		{"unknown label, decision none", noGrant, "maybe", nil, true},
+		{"unknown label, decision staged", azureStageable, "maybe", nil, true},
+		{"capitalized label", noGrant, "None", nil, true},
+		{"no label with an Azure mount counts as staged, decision none", noGrant, "", []string{azureMount}, true},
+		{"no label with an Azure mount counts as staged, decision staged", azureStageable, "", []string{azureMount}, false},
+		{"no label and no Azure mount counts as none, decision none", noGrant, "", nil, false},
+		{"no label and no Azure mount counts as none, decision staged", azureStageable, "", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAzureHost(t)
+			h.apply(t, tc.scenario)
+			container := runningAzureContainer(t, h, tc.label, tc.mounts...)
+
+			plan, err := azureDryRunEngine().DryRun(Options{Agent: "claude"})
+			if !tc.wantRefused {
+				if err != nil {
+					t.Fatalf("reuse was refused: %v", err)
+				}
+				if plan.Mode != "attach" || plan.CreateArgv != nil {
+					t.Errorf("plan = mode %q with create argv %q, want a plain attach", plan.Mode, plan.CreateArgv)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("reuse of the running container was accepted (mode %q), want a refusal", plan.Mode)
+			}
+			if want := "cenci sandbox stop " + container; !strings.Contains(err.Error(), want) {
+				t.Errorf("refusal %q does not name the remedy %q", err, want)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "azure") {
+				t.Errorf("refusal %q does not say it is about Azure staging", err)
+			}
+		})
+	}
+}
+
+// TestDryRun_Reuse_AzureStagingLabelReadFailure_IsRefused pins fail-closed reuse:
+// when the label cannot be read, the container is not reused on a guess.
+func TestDryRun_Reuse_AzureStagingLabelReadFailure_IsRefused(t *testing.T) {
+	h := newAzureHost(t)
+	h.apply(t, azureScenario{})
+	runningAzureContainer(t, h, "none")
+	t.Setenv("FAKE_AZURE_STAGING_EXIT", "1")
+
+	if plan, err := azureDryRunEngine().DryRun(Options{Agent: "claude"}); err == nil {
+		t.Fatalf("an unreadable staging label was accepted (mode %q), want an error", plan.Mode)
+	}
+}
+
+// TestDryRun_ReseedCreds_AzureStagingFollowsTheCurrentDecision is P10. An
+// explicit reseed adds CENCI_SANDBOX_RESEED_CREDS=1, and the Azure staging mounts
+// only while the decision is staged: after the grant is withdrawn, or the
+// repository is denied, the reseed create argv carries none.
+func TestDryRun_ReseedCreds_AzureStagingFollowsTheCurrentDecision(t *testing.T) {
+	h := newAzureHost(t)
+	h.apply(t, azureStageable)
+	opts := Options{Agent: "claude", ReseedCreds: true}
+
+	plan, err := azureDryRunEngine().DryRun(opts)
+	if err != nil {
+		t.Fatalf("DryRun (granted): %v", err)
+	}
+	if !containsSubsequence(plan.CreateArgv, []string{"-e", "CENCI_SANDBOX_RESEED_CREDS=1"}) {
+		t.Fatalf("the reseed env is missing from the create argv:\n%s", strings.Join(plan.CreateArgv, " "))
+	}
+	requireAzureMounts(t, plan.CreateArgv, h.home)
+	requireStagingLabel(t, plan.CreateArgv, "staged")
+
+	h.writeGrant(t, nil, nil)
+	plan, err = azureDryRunEngine().DryRun(opts)
+	if err != nil {
+		t.Fatalf("DryRun (grant withdrawn): %v", err)
+	}
+	if !containsSubsequence(plan.CreateArgv, []string{"-e", "CENCI_SANDBOX_RESEED_CREDS=1"}) {
+		t.Errorf("the reseed env is missing after the grant was withdrawn:\n%s", strings.Join(plan.CreateArgv, " "))
+	}
+	requireNoAzureMounts(t, plan.CreateArgv)
+	requireStagingLabel(t, plan.CreateArgv, "none")
+	requireDecision(t, "reseed after withdrawal", plan.Posture.AzureCredentials, false, "no-grant")
+
+	h.writeGrant(t, []string{h.repo}, []string{h.repo})
+	plan, err = azureDryRunEngine().DryRun(opts)
+	if err != nil {
+		t.Fatalf("DryRun (denied): %v", err)
+	}
+	requireNoAzureMounts(t, plan.CreateArgv)
+	requireDecision(t, "reseed while denied", plan.Posture.AzureCredentials, false, "denied")
+}
+
+// TestWarnAzureNotStaged_PrintsOneLineNamingTheReasonAndItsRemedy is P11: when the
+// repository requested Azure and the decision is not staged for any reason other
+// than denied, `cenci open` prints exactly one stderr line that names the reason
+// and the remedy, never a multi-line block.
+func TestWarnAzureNotStaged_PrintsOneLineNamingTheReasonAndItsRemedy(t *testing.T) {
+	for _, reason := range []string{"no-grant", "capability-unsupported", "capability-unverifiable", "capability-stale"} {
+		t.Run(reason, func(t *testing.T) {
+			var stderr bytes.Buffer
+			e := &Engine{Stderr: &stderr}
+			remedy := "REMEDY-" + reason + " run this"
+
+			e.warnAzureNotStaged(launchCtx{Azure: AzureDecision{Reason: reason, Remedy: remedy}})
+
+			out := stderr.String()
+			if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") {
+				t.Fatalf("the note is not exactly one line: %q", out)
+			}
+			for _, want := range []string{reason, remedy} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the note %q does not name %q", out, want)
+				}
+			}
+		})
+	}
+}
+
+// TestWarnAzureNotStaged_IsSilentWhenThereIsNothingToSay is the other half of
+// P11: a denied repository prints nothing, so a tool-only repository can opt out
+// of the note; not-requested and staged have nothing to report either.
+func TestWarnAzureNotStaged_IsSilentWhenThereIsNothingToSay(t *testing.T) {
+	// Control: the same call does print for a reason that has something to say,
+	// so the silence below is a decision and not a helper that never writes.
+	var control bytes.Buffer
+	(&Engine{Stderr: &control}).warnAzureNotStaged(launchCtx{Azure: AzureDecision{Reason: "no-grant", Remedy: "add it to sandboxAzure.repositories"}})
+	if control.Len() == 0 {
+		t.Fatal("the note printed nothing for no-grant, so the silence assertions below would be vacuous")
+	}
+
+	for _, tc := range []struct {
+		name     string
+		decision AzureDecision
+	}{
+		{"denied", AzureDecision{Reason: "denied", Remedy: "remove it from sandboxAzure.deniedRepositories"}},
+		{"not requested", AzureDecision{Reason: "not-requested", Remedy: "set sandbox.azure"}},
+		{"staged", AzureDecision{Staged: true, Reason: "staged"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var stderr bytes.Buffer
+			e := &Engine{Stderr: &stderr}
+
+			e.warnAzureNotStaged(launchCtx{Azure: tc.decision})
+
+			if out := stderr.String(); out != "" {
+				t.Errorf("the note printed %q for %s, want nothing", out, tc.name)
+			}
+		})
+	}
+}
+
+// keptCopiesMarkerContent is the marker content the fake runtime is told to
+// hold. The marker is container-writable, so the launcher probes its presence
+// only (`test -f`): it never reads the content, and the fake never emits it.
+const keptCopiesMarkerContent = "MARKER-CONTENT-SENTINEL-1804"
+
+// keptCopiesEngine returns an Engine over a fake docker whose argv log is
+// returned, with stderr captured. The marker answer is scripted through
+// FAKE_AZURE_SEEDED_MARKER[_EXIT|_SLEEP|_SIGNAL].
+func keptCopiesEngine(t *testing.T) (e *Engine, stderr *bytes.Buffer, callLog string) {
+	t.Helper()
+	fakeDir := t.TempDir()
+	callLog = filepath.Join(fakeDir, "calls.txt")
+	writeFakeRuntime(t, fakeDir, "docker", callLog)
+	stderr = &bytes.Buffer{}
+	return &Engine{Runtime: filepath.Join(fakeDir, "docker"), Stderr: stderr}, stderr, callLog
+}
+
+var keptCopiesScope = Scope{VolumeName: "claude-cenci-home-test", Image: "cenci-sandbox:test"}
+
+// markerReads counts the home-volume probes of the seeded marker in the call
+// log: one `run ... --entrypoint /usr/bin/test ... -f <marker>` per probe.
+func markerReads(t *testing.T, callLog string) int {
+	t.Helper()
+	return len(markerCallLines(t, callLog, azureSeededMarkerPath))
+}
+
+// markerCallLines returns every runtime call in the log that names the marker
+// path, whatever its shape, so a test can see how the marker was touched.
+func markerCallLines(t *testing.T, callLog, marker string) []string {
+	t.Helper()
+	raw, err := os.ReadFile(callLog)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.Contains(line, marker) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// requireStatusOnlyProbe asserts the observable contract that the launcher
+// never reads the marker's content: every call that names the marker runs
+// `test -f` as the entrypoint (false for a device, FIFO or directory, and it
+// never opens the file), and none runs `cat`.
+func requireStatusOnlyProbe(t *testing.T, callLog string, wantCalls int) {
+	t.Helper()
+	lines := markerCallLines(t, callLog, azureSeededMarkerPath)
+	if len(lines) != wantCalls {
+		t.Fatalf("%d runtime calls name the marker, want %d:\n%s", len(lines), wantCalls, strings.Join(lines, "\n"))
+	}
+	for _, line := range lines {
+		if !strings.Contains(line, "--entrypoint /usr/bin/test ") || !strings.HasSuffix(line, " -f "+azureSeededMarkerPath) {
+			t.Errorf("the marker call %q is not a `test -f` probe", line)
+		}
+		if strings.Contains(line, "/bin/cat") {
+			t.Errorf("the marker call %q reads content through cat", line)
+		}
+	}
+}
+
+// shortenAzureMarkerProbeTimeout lets a test see the probe's bound without
+// waiting out the production value.
+func shortenAzureMarkerProbeTimeout(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := azureMarkerProbeTimeout
+	azureMarkerProbeTimeout = d
+	t.Cleanup(func() { azureMarkerProbeTimeout = old })
+}
+
+// TestWarnAzureKeptCopies_NotStagedWithMarker_WarnsOnceNamingTheRecovery is P15
+// at the helper: whatever the reason the decision is not staged (a withdrawn
+// grant, a denial, a repository that no longer requests Azure, an image without
+// the CLI), a present marker prints exactly one Warning line that says host
+// Azure copies seeded under an earlier grant were kept in the home volume and
+// names both recoveries, and never prints the container-written marker content.
+func TestWarnAzureKeptCopies_NotStagedWithMarker_WarnsOnceNamingTheRecovery(t *testing.T) {
+	for _, reason := range []string{"not-requested", "denied", "no-grant", "capability-unsupported", "capability-unverifiable", "capability-stale"} {
+		t.Run(reason, func(t *testing.T) {
+			e, stderr, callLog := keptCopiesEngine(t)
+			t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+
+			e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: reason}})
+
+			out := stderr.String()
+			if strings.Count(out, "\n") != 1 || !strings.HasSuffix(out, "\n") || !strings.HasPrefix(out, "Warning:") {
+				t.Fatalf("the warning is not exactly one Warning: line: %q", out)
+			}
+			for _, want := range []string{
+				"host Azure copies seeded under an earlier grant were kept in the home volume",
+				"`az logout`",
+				"~/.azure/.cenci-host-seeded",
+				"`cenci sandbox prune --volumes`",
+			} {
+				if !strings.Contains(out, want) {
+					t.Errorf("the warning %q does not name %q", out, want)
+				}
+			}
+			// The marker is removed AFTER az logout empties the auth files.
+			if logout, remove := strings.Index(out, "az logout"), strings.Index(out, "~/.azure/.cenci-host-seeded"); logout < 0 || remove < logout {
+				t.Errorf("the warning does not put the marker removal after az logout: %q", out)
+			}
+			if strings.Contains(out, keptCopiesMarkerContent) {
+				t.Errorf("the warning prints the container-written marker content: %q", out)
+			}
+			requireStatusOnlyProbe(t, callLog, 1)
+		})
+	}
+}
+
+// TestWarnAzureKeptCopies_StagedLaunch_NeverReadsTheMarker is the other half of
+// P15: a staged launch prints no such warning and does not even read the marker.
+func TestWarnAzureKeptCopies_StagedLaunch_NeverReadsTheMarker(t *testing.T) {
+	// Control: the same engine and marker warn for a non-staged decision, so the
+	// silence below is a decision and not a fake that never answers.
+	ce, cstderr, ccallLog := keptCopiesEngine(t)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+	ce.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+	if cstderr.Len() == 0 || markerReads(t, ccallLog) != 1 {
+		t.Fatalf("the control printed %q after %d reads, so the staged assertions would be vacuous", cstderr.String(), markerReads(t, ccallLog))
+	}
+
+	e, stderr, callLog := keptCopiesEngine(t)
+	e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Staged: true, Reason: "staged"}})
+
+	if out := stderr.String(); out != "" {
+		t.Errorf("a staged launch printed %q, want nothing", out)
+	}
+	if n := markerReads(t, callLog); n != 0 {
+		t.Errorf("a staged launch read the marker %d times, want 0", n)
+	}
+}
+
+// TestWarnAzureKeptCopies_AbsentMarker_PrintsNothing pins that a legitimately
+// absent marker (`test -f` exits 1, or the fake holds no marker at all) is
+// silent, after a real probe happened.
+func TestWarnAzureKeptCopies_AbsentMarker_PrintsNothing(t *testing.T) {
+	for _, tc := range []struct{ name, exit string }{
+		{"test -f exits 1", "1"},
+		{"no marker held", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, stderr, callLog := keptCopiesEngine(t)
+			if tc.exit != "" {
+				t.Setenv("FAKE_AZURE_SEEDED_MARKER_EXIT", tc.exit)
+			}
+
+			e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "not-requested"}})
+
+			if out := stderr.String(); out != "" {
+				t.Errorf("an absent marker printed %q, want nothing", out)
+			}
+			requireStatusOnlyProbe(t, callLog, 1)
+		})
+	}
+}
+
+// requireDistinctFailedReadWarning asserts out is exactly the one failed-read
+// Warning line, in wording distinct from the kept-copies warning, with nothing
+// else beside it (a probe that failed prints no line of its own).
+func requireDistinctFailedReadWarning(t *testing.T, out string) {
+	t.Helper()
+	if strings.Count(out, "\n") != 1 || !strings.HasPrefix(out, "Warning:") {
+		t.Fatalf("the read-failure warning is not exactly one Warning: line: %q", out)
+	}
+	if !strings.Contains(out, "could not read the Azure seeded-copies marker") || !strings.Contains(out, "unknown") {
+		t.Errorf("the warning %q does not say the read failed and the state is unknown", out)
+	}
+	for _, notWant := range []string{"earlier grant", "`az logout`", "prune --volumes", keptCopiesMarkerContent} {
+		if strings.Contains(out, notWant) {
+			t.Errorf("the read-failure warning %q carries %q from the kept-copies wording", out, notWant)
+		}
+	}
+}
+
+// TestWarnAzureKeptCopies_FailedRead_PrintsADistinctWarning is P23: any outcome
+// that is not a clean `test -f` answer (the runtime rejected or could not run
+// the request, exit 125/126/127; a kill-style exit 137; any other unexpected exit
+// code) says the launcher could not look, in wording distinct from the
+// kept-copies warning, and never collapses that into "absent" (#1163). It
+// returns normally, which is what lets the launch go on to attach (the
+// black-box open test asserts the attach).
+func TestWarnAzureKeptCopies_FailedRead_PrintsADistinctWarning(t *testing.T) {
+	for _, exit := range []string{"2", "125", "126", "127", "137"} {
+		t.Run("exit "+exit, func(t *testing.T) {
+			e, stderr, callLog := keptCopiesEngine(t)
+			t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+			t.Setenv("FAKE_AZURE_SEEDED_MARKER_EXIT", exit)
+
+			e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+
+			requireDistinctFailedReadWarning(t, stderr.String())
+			requireStatusOnlyProbe(t, callLog, 1)
+		})
+	}
+}
+
+// TestWarnAzureKeptCopies_ProbeKilledBySignal_PrintsADistinctWarning: a probe
+// whose runtime died of a signal has no exit code at all; it is "could not
+// look", never "absent".
+func TestWarnAzureKeptCopies_ProbeKilledBySignal_PrintsADistinctWarning(t *testing.T) {
+	e, stderr, _ := keptCopiesEngine(t)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER_SIGNAL", "KILL")
+
+	e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+
+	requireDistinctFailedReadWarning(t, stderr.String())
+}
+
+// TestWarnAzureKeptCopies_RuntimeCannotBeRun_PrintsOnlyTheDistinctWarning: when
+// the runtime binary itself cannot be started the launcher prints the one
+// failed-read line and nothing else, so the "exactly one line" contract holds
+// for every way the probe can fail.
+func TestWarnAzureKeptCopies_RuntimeCannotBeRun_PrintsOnlyTheDistinctWarning(t *testing.T) {
+	var stderr bytes.Buffer
+	e := &Engine{Runtime: filepath.Join(t.TempDir(), "no-such-runtime"), Stderr: &stderr}
+
+	e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+
+	requireDistinctFailedReadWarning(t, stderr.String())
+}
+
+// TestWarnAzureKeptCopies_HungProbe_TimesOutWarnsAndReturns pins the bound: the
+// marker path is container-controlled (a FIFO or a symlink to a device would
+// block or stream forever under a read), so a probe that never answers is cut
+// off at azureMarkerProbeTimeout, reported as "could not look", and the launch
+// goes on rather than hanging every later `cenci open` for the scope.
+func TestWarnAzureKeptCopies_HungProbe_TimesOutWarnsAndReturns(t *testing.T) {
+	shortenAzureMarkerProbeTimeout(t, 200*time.Millisecond)
+	e, stderr, callLog := keptCopiesEngine(t)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER", keptCopiesMarkerContent)
+	t.Setenv("FAKE_AZURE_SEEDED_MARKER_SLEEP", "30")
+
+	done := make(chan struct{})
+	start := time.Now()
+	go func() {
+		defer close(done)
+		e.warnAzureKeptCopies(launchCtx{Scope: keptCopiesScope, Azure: AzureDecision{Reason: "no-grant"}})
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("warnAzureKeptCopies did not return for a hung probe")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Errorf("the hung probe held the launch for %s, want about the shortened timeout", elapsed)
+	}
+
+	requireDistinctFailedReadWarning(t, stderr.String())
+	requireStatusOnlyProbe(t, callLog, 1)
 }

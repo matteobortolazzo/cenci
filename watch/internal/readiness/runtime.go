@@ -12,12 +12,17 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
+
+// launchesInSandbox reports whether the run config's host `sandbox` key (nil
+// when unset) selects the sandbox, as run.Run decides it.
+func launchesInSandbox(host *bool) bool { return setupdefaults.LaunchInSandbox(host) }
 
 // Probe the environment run.Run would select. A missing sandbox is never
 // started for a status query, and a host installation cannot vouch for it.
 func (r *Report) stageRuntimeStatus(configPath string, id dispatch.RepoIdentity, stage, agent string) {
-	if stage == "implementation" && agent == "codex" {
+	if stage == "implementation" && agent == setupdefaults.AgentCodex {
 		r.check(stage+" client", "unsupported", "dispatch agent", "codex automated saved-plan implementation unsupported", true, false)
 		return
 	}
@@ -58,11 +63,11 @@ func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, spli
 	where := "host"
 	dir := id.Dir
 	agentCfg, known := cfg.Agents[r.Agent]
-	if !known || (r.Agent != "claude" && r.Agent != "codex") {
+	if !known || !setupdefaults.ValidAgent(r.Agent) {
 		r.check("client", "unsupported", "dispatch agent", "client unavailable", true, false)
 		return
 	}
-	if cfg.Sandbox == nil || *cfg.Sandbox {
+	if launchesInSandbox(cfg.Sandbox) {
 		where = "sandbox"
 		dir = "/workspace"
 		if strings.TrimSpace(agentCfg.SandboxCommand) != "cenci open" {
@@ -110,7 +115,7 @@ func (r *Report) runtimeStatus(configPath string, id dispatch.RepoIdentity, spli
 	} else {
 		r.check("approval holds", "configured", where+" worker cenci", "plan authorization supported", false, false)
 	}
-	if r.Agent == "codex" {
+	if r.Agent == setupdefaults.AgentCodex {
 		if splitPlanning {
 			r.check("adapters", "unverified", "Codex session", "plan-only adapter loading is verified at launch", false, false)
 			r.check("hooks", "unverified", "Codex session", "Codex must pass the guard canary before writing a plan", false, false)
@@ -127,7 +132,7 @@ func requiredAdapters() []string {
 	workflows := append([]string{"implement", "merge-repair"}, babysit.ArmWorkflows...)
 	adapters := make([]string, 0, len(workflows))
 	for _, wf := range workflows {
-		adapter, _ := run.BuiltinAdapter("claude", wf)
+		adapter, _ := run.BuiltinAdapter(setupdefaults.AgentClaude, wf)
 		adapters = append(adapters, adapter)
 	}
 	return adapters

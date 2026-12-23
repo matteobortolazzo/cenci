@@ -3,8 +3,12 @@ package daemon
 // Ticket #1390: the daemon half of the forwarded `cenci babysit stop` and
 // `cenci babysit status`. A container can ask the host daemon to SIGTERM a
 // host process through these handlers, so the tests pin the validation order,
-// the fail-closed nacks (with the seam provably not called), the accepted
-// ambiguity, the reply text (no host paths or PIDs) and the end-to-end flow.
+// the fail-closed nacks (with the seam provably not called), the reply text (no
+// host paths or PIDs) and the end-to-end flow. Since #1835 every request is
+// bound to its verified sandbox launch (the pane binding here; the full
+// two-sandbox matrix and the refine-run record path are in
+// babysitctl_identity_test.go) and its repo is resolved from that launch's own
+// container.
 
 import (
 	"context"
@@ -17,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,16 +30,20 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/hostrepo"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
 )
 
-// ctlSeams records the stop/status seam calls and scripts their results.
+// ctlSeams records the stop/status seam and launch lookup calls and scripts
+// their results.
 type ctlSeams struct {
 	stopCalls   atomic.Int32
 	statusCalls atomic.Int32
-	resolves    atomic.Int32
+	lookups     atomic.Int32
 
 	lastRepo string
 	lastPR   int
@@ -44,17 +53,42 @@ type ctlSeams struct {
 	status    ipc.BabysitStatus
 }
 
-// newCtlDaemon builds a test daemon whose stop/status seams record into the
-// returned ctlSeams and whose host-repo resolver is the given fake.
-func newCtlDaemon(t *testing.T, resolve func(ctx context.Context, repo string) (string, error)) (*Daemon, *ctlSeams) {
+// ctlTestPane is the pane every pane-bound control request in this file names;
+// boundPane() (armspawn_test.go) is what the fake pane read answers for it.
+const ctlTestPane = "%5"
+
+// ctlRequest is the shared shape of a stop or status request: the two ipc
+// structs have identical fields and tags, so one converts to the other.
+type ctlRequest = ipc.BabysitStopRequest
+
+// paneRequest is a request from the launch boundPane() records: its pane, no
+// socket (the ambient server) and its launch ID.
+func paneRequest(pr, repo string) ctlRequest {
+	return ctlRequest{PR: pr, Repo: repo, TmuxPane: ctlTestPane, LaunchID: armTestLaunchID}
+}
+
+// isolateCtlEnv sets the client identity triple and the state home explicitly
+// (watch/docs/test-isolation.md): a cenci-launched session carries its own
+// TMUX_PANE, CENCI_TMUX_SOCKET and CENCI_LAUNCH_ID, which must never reach a
+// request or a seam here. isolateArmEnv sets the state home and clears the launch
+// ID; the state home it created is returned.
+func isolateCtlEnv(t *testing.T) string {
 	t.Helper()
+	isolateArmEnv(t)
+	t.Setenv("TMUX_PANE", "")
+	t.Setenv("CENCI_TMUX_SOCKET", "")
+	return os.Getenv("XDG_STATE_HOME")
+}
+
+// newCtlDaemon builds a test daemon whose stop/status seams record into the
+// returned ctlSeams, whose pane read and bound-container resolution are the
+// given fakes (installArmSeams records their calls), and whose launch lookup
+// counts its calls and never matches.
+func newCtlDaemon(t *testing.T, pane armPaneFn, resolve armResolveFn) (*Daemon, *ctlSeams, *armSeamCalls) {
+	t.Helper()
+	calls := installArmSeams(t, pane, resolve, okStart())
+	isolateCtlEnv(t)
 	seams := &ctlSeams{}
-	orig := armResolveHostRepo
-	armResolveHostRepo = func(ctx context.Context, repo string) (string, error) {
-		seams.resolves.Add(1)
-		return resolve(ctx, repo)
-	}
-	t.Cleanup(func() { armResolveHostRepo = orig })
 
 	d := newTestDaemon(&tmuxtest.MockClient{})
 	d.babysitStop = func(repo string, pr int) error {
@@ -67,76 +101,72 @@ func newCtlDaemon(t *testing.T, resolve func(ctx context.Context, repo string) (
 		seams.lastRepo, seams.lastPR = repo, pr
 		return seams.status, seams.statusErr
 	}
-	return d, seams
-}
-
-func resolvesTo(dir string) func(context.Context, string) (string, error) {
-	return func(context.Context, string) (string, error) { return dir, nil }
-}
-
-func resolveFails(err error) func(context.Context, string) (string, error) {
-	return func(context.Context, string) (string, error) { return "", err }
+	d.babysitLaunchLookup = func(ctx context.Context, id string) (refinerun.LaunchMatch, error) {
+		seams.lookups.Add(1)
+		return defaultBabysitLaunchLookup(ctx, id)
+	}
+	return d, seams, calls
 }
 
 // ctlKind runs one control kind against a daemon and reports ack/reason plus
 // the number of seam calls it made.
 type ctlKind struct {
 	name  string
-	call  func(d *Daemon, pr, repo string) (bool, string)
+	call  func(d *Daemon, req ctlRequest) (bool, string)
 	calls func(*ctlSeams) int32
 }
 
 var ctlKinds = []ctlKind{
 	{
 		name: "stop",
-		call: func(d *Daemon, pr, repo string) (bool, string) {
-			resp := d.handleBabysitStop(ipc.BabysitStopRequest{PR: pr, Repo: repo})
+		call: func(d *Daemon, req ctlRequest) (bool, string) {
+			resp := d.handleBabysitStop(req)
 			return resp.OK, resp.Reason
 		},
 		calls: func(s *ctlSeams) int32 { return s.stopCalls.Load() },
 	},
 	{
 		name: "status",
-		call: func(d *Daemon, pr, repo string) (bool, string) {
-			resp := d.handleBabysitStatus(ipc.BabysitStatusRequest{PR: pr, Repo: repo})
+		call: func(d *Daemon, req ctlRequest) (bool, string) {
+			resp := d.handleBabysitStatus(ipc.BabysitStatusRequest(req))
 			return resp.OK, resp.Reason
 		},
 		calls: func(s *ctlSeams) int32 { return s.statusCalls.Load() },
 	},
 }
 
-// TestBabysitControl_NacksNeverReachTheSeam is P3: every reject class nacks
-// with its own stable reason, and neither the stop/status seam nor (for the
-// classes that precede it) the host-repo resolver is touched.
+// TestBabysitControl_NacksNeverReachTheSeam: every reject class nacks with its
+// own stable reason, the stop/status seam is never touched, and the bound
+// container is inspected only by the classes that reach it (P5, P8).
 func TestBabysitControl_NacksNeverReachTheSeam(t *testing.T) {
 	for _, kind := range ctlKinds {
 		for _, tc := range []struct {
 			name         string
 			pr, repo     string
-			resolve      func(context.Context, string) (string, error)
+			resolve      armResolveFn
 			wantReason   string
 			wantResolves int32
 		}{
-			{"PR zero", "0", "o/r", resolvesTo("/h"), ReasonInvalidPR, 0},
-			{"PR negative", "-1", "o/r", resolvesTo("/h"), ReasonInvalidPR, 0},
-			{"PR not numeric", "abc", "o/r", resolvesTo("/h"), ReasonInvalidPR, 0},
-			{"PR empty", "", "o/r", resolvesTo("/h"), ReasonInvalidPR, 0},
-			{"repo traversal", "42", "../..", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo dot owner", "42", "./x", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo dot name", "42", "o/..", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo single dot name", "42", "o/.", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo empty", "42", "", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo three segments", "42", "a/b/c", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo leading dash", "42", "-o/r", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"repo with space", "42", "o/r r", resolvesTo("/h"), ReasonInvalidRepo, 0},
-			{"no running sandbox matches", "42", "o/r", resolveFails(hostrepo.ErrNoMatch), ReasonArmHostRepoNotFound, 1},
-			{"probe failed", "42", "o/r", resolveFails(errors.New("docker inspect exploded at /secret/path")), ReasonArmHostRepoProbeFailed, 1},
-			{"probe timed out", "42", "o/r", resolveFails(fmt.Errorf("probe: %w", context.DeadlineExceeded)), ReasonArmResolutionTimedOut, 1},
+			{"PR zero", "0", "o/r", fixedRepoDir("/h"), ReasonInvalidPR, 0},
+			{"PR negative", "-1", "o/r", fixedRepoDir("/h"), ReasonInvalidPR, 0},
+			{"PR not numeric", "abc", "o/r", fixedRepoDir("/h"), ReasonInvalidPR, 0},
+			{"PR empty", "", "o/r", fixedRepoDir("/h"), ReasonInvalidPR, 0},
+			{"repo traversal", "42", "../..", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo dot owner", "42", "./x", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo dot name", "42", "o/..", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo single dot name", "42", "o/.", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo empty", "42", "", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo three segments", "42", "a/b/c", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo leading dash", "42", "-o/r", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"repo with space", "42", "o/r r", fixedRepoDir("/h"), ReasonInvalidRepo, 0},
+			{"bound container's origin is another repo", "42", "o/r", failingResolve(hostrepo.ErrNoMatch), ReasonArmHostRepoNotFound, 1},
+			{"probe failed", "42", "o/r", failingResolve(errors.New("docker inspect exploded at /secret/path")), ReasonArmHostRepoProbeFailed, 1},
+			{"probe timed out", "42", "o/r", failingResolve(fmt.Errorf("probe: %w", context.DeadlineExceeded)), ReasonArmResolutionTimedOut, 1},
 		} {
 			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
-				d, seams := newCtlDaemon(t, tc.resolve)
+				d, seams, calls := newCtlDaemon(t, fixedPane(boundPane()), tc.resolve)
 
-				ok, reason := kind.call(d, tc.pr, tc.repo)
+				ok, reason := kind.call(d, paneRequest(tc.pr, tc.repo))
 
 				if ok {
 					t.Fatal("ok = true, want a nack")
@@ -144,81 +174,152 @@ func TestBabysitControl_NacksNeverReachTheSeam(t *testing.T) {
 				if reason != tc.wantReason {
 					t.Errorf("reason = %q, want %q", reason, tc.wantReason)
 				}
+				assertReasonIsHostFree(t, reason)
 				if got := kind.calls(seams); got != 0 {
 					t.Errorf("seam called %d times, want 0", got)
 				}
-				if got := seams.resolves.Load(); got != tc.wantResolves {
-					t.Errorf("resolver calls = %d, want %d", got, tc.wantResolves)
+				if got := calls.resolve.Load(); got != tc.wantResolves {
+					t.Errorf("container inspects = %d, want %d", got, tc.wantResolves)
 				}
 			})
 		}
 	}
 }
 
-// TestBabysitControl_RateLimitedBeforeResolveAndShared is P3's bucket row:
-// stop and status draw from one bucket, an empty bucket nacks before any
-// container inspect, and the arm bucket is a different bucket.
-func TestBabysitControl_RateLimitedBeforeResolveAndShared(t *testing.T) {
-	fixed := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	origNow := armNow
-	armNow = func() time.Time { return fixed }
-	t.Cleanup(func() { armNow = origNow })
+// TestBabysitControl_AdmissionOrder is P5: a forwarded stop or status passes a
+// positive-integer PR, an owner/repo-shaped repo, a control-bucket token, a
+// host-verified launch and the repo resolved from that launch's own container,
+// in that order, and only then reaches the seam. Each row makes every later
+// check fail too, so the reason names the first failing step, and nothing after
+// it runs.
+func TestBabysitControl_AdmissionOrder(t *testing.T) {
+	mismatch := boundPane()
+	mismatch.launchID = armOtherLaunchID
+	for _, kind := range ctlKinds {
+		for _, tc := range []struct {
+			name              string
+			req               ctlRequest
+			pane              armPaneFn
+			resolve           armResolveFn
+			wantReason        string
+			wantPaneReads     int32
+			wantInspects      int32
+			wantTokenConsumed bool
+		}{
+			{"PR before repo, token and launch", ctlRequest{PR: "0", Repo: "../..", TmuxPane: "%x"}, fixedPane(mismatch), failingResolve(hostrepo.ErrNoMatch), ReasonInvalidPR, 0, 0, false},
+			{"repo before token and launch", ctlRequest{PR: "42", Repo: "../..", TmuxPane: "%x"}, fixedPane(mismatch), failingResolve(hostrepo.ErrNoMatch), ReasonInvalidRepo, 0, 0, false},
+			{"launch before the container", paneRequest("42", "o/r"), fixedPane(mismatch), failingResolve(hostrepo.ErrNoMatch), ReasonBabysitControlLaunchUnverified, 1, 0, true},
+			{"container before the seam", paneRequest("42", "o/r"), fixedPane(boundPane()), failingResolve(hostrepo.ErrNoMatch), ReasonArmHostRepoNotFound, 1, 1, true},
+			{"every check passes", paneRequest("0042", "o/r"), fixedPane(boundPane()), fixedRepoDir("/h"), "", 1, 1, true},
+		} {
+			t.Run(kind.name+"/"+tc.name, func(t *testing.T) {
+				freezeArmClock(t)
+				d, seams, calls := newCtlDaemon(t, tc.pane, tc.resolve)
 
-	d, seams := newCtlDaemon(t, resolvesTo("/h"))
+				ok, reason := kind.call(d, tc.req)
+
+				if want := tc.wantReason == ""; ok != want || reason != tc.wantReason {
+					t.Fatalf("ok=%v reason=%q, want ok=%v reason=%q", ok, reason, want, tc.wantReason)
+				}
+				if got := calls.pane.Load(); got != tc.wantPaneReads {
+					t.Errorf("pane reads = %d, want %d", got, tc.wantPaneReads)
+				}
+				if got := calls.resolve.Load(); got != tc.wantInspects {
+					t.Errorf("container inspects = %d, want %d", got, tc.wantInspects)
+				}
+				if got := seams.lookups.Load(); got != 0 {
+					t.Errorf("record lookups = %d, want 0: a request with a pane is judged by the pane alone", got)
+				}
+				wantSeam := int32(0)
+				if ok {
+					wantSeam = 1
+				}
+				if got := kind.calls(seams); got != wantSeam {
+					t.Errorf("seam calls = %d, want %d", got, wantSeam)
+				}
+				if ok {
+					if seams.lastRepo != "o/r" || seams.lastPR != 42 {
+						t.Errorf("seam saw repo=%q pr=%d, want o/r and the canonical 42", seams.lastRepo, seams.lastPR)
+					}
+					want := []armResolveCall{{armTestRuntime, armTestContainer, "o/r"}}
+					if got := calls.recordedResolves(); !reflect.DeepEqual(got, want) {
+						t.Errorf("container resolutions = %+v, want only the pane's own container %+v", got, want)
+					}
+				}
+
+				// The token is taken after the PR and repo checks: a request refused by
+				// either leaves the whole burst, a later one does not.
+				admitted := 0
+				for d.ctlLimiter.take() {
+					admitted++
+				}
+				wantLeft := armBucketBurst
+				if tc.wantTokenConsumed {
+					wantLeft--
+				}
+				if admitted != wantLeft {
+					t.Errorf("control tokens left = %d, want %d", admitted, wantLeft)
+				}
+			})
+		}
+	}
+}
+
+// TestBabysitControl_RateLimitedBeforeAnyIdentityWork is P6: stop and status
+// draw from one control bucket, an over-rate request nacks with the rate-limit
+// reason before any pane read, record lookup or container inspect, and the arm
+// bucket is a different bucket.
+func TestBabysitControl_RateLimitedBeforeAnyIdentityWork(t *testing.T) {
+	advance := freezeArmClock(t)
+	d, seams, calls := newCtlDaemon(t, fixedPane(boundPane()), fixedRepoDir("/h"))
 	for i := 0; i < armBucketBurst; i++ {
 		kind := ctlKinds[i%2] // alternate stop/status: one shared bucket
-		if ok, reason := kind.call(d, "42", "o/r"); !ok {
+		if ok, reason := kind.call(d, paneRequest("42", "o/r")); !ok {
 			t.Fatalf("request %d (%s) nacked inside the burst: %q", i+1, kind.name, reason)
 		}
 	}
-	resolvesBefore := seams.resolves.Load()
+	panesBefore, inspectsBefore := calls.pane.Load(), calls.resolve.Load()
 	callsBefore := make([]int32, len(ctlKinds))
 	for i, kind := range ctlKinds {
 		callsBefore[i] = kind.calls(seams)
 	}
 
 	for i, kind := range ctlKinds {
-		ok, reason := kind.call(d, "42", "o/r")
-		if ok || reason != ReasonArmRateLimited {
-			t.Errorf("%s over the burst: ok=%v reason=%q, want a %q nack", kind.name, ok, reason, ReasonArmRateLimited)
+		for _, req := range []ctlRequest{paneRequest("42", "o/r"), {PR: "42", Repo: "o/r", LaunchID: armTestLaunchID}} {
+			ok, reason := kind.call(d, req)
+			if ok || reason != ReasonArmRateLimited {
+				t.Errorf("%s over the burst (pane %q): ok=%v reason=%q, want a %q nack", kind.name, req.TmuxPane, ok, reason, ReasonArmRateLimited)
+			}
 		}
 		if got := kind.calls(seams); got != callsBefore[i] {
 			t.Errorf("%s seam calls grew from %d to %d: a rate-limited request must not reach the seam", kind.name, callsBefore[i], got)
 		}
 	}
-	if got := seams.resolves.Load(); got != resolvesBefore {
-		t.Errorf("resolver calls grew from %d to %d: an over-rate request must not pay for a container inspect", resolvesBefore, got)
+	if got := calls.pane.Load(); got != panesBefore {
+		t.Errorf("pane reads grew from %d to %d: an over-rate request must not read a pane", panesBefore, got)
+	}
+	if got := seams.lookups.Load(); got != 0 {
+		t.Errorf("record lookups = %d: an over-rate paneless request must not look up a record", got)
+	}
+	if got := calls.resolve.Load(); got != inspectsBefore {
+		t.Errorf("container inspects grew from %d to %d: an over-rate request must not pay for an inspect", inspectsBefore, got)
 	}
 	if !d.armLimiter.take() {
 		t.Error("the arm bucket was drained by stop/status requests; the control bucket must be separate")
 	}
 
 	// One token per armBucketRefill: advancing the clock admits a request again.
-	armNow = func() time.Time { return fixed.Add(armBucketRefill + time.Second) }
-	if ok, reason := ctlKinds[0].call(d, "42", "o/r"); !ok {
+	advance(armBucketRefill + time.Second)
+	if ok, reason := ctlKinds[0].call(d, paneRequest("42", "o/r")); !ok {
 		t.Errorf("after the refill interval: nacked %q, want admitted", reason)
 	}
-}
 
-// TestBabysitControl_AmbiguousMatchIsAccepted is P21: the state path depends
-// only on repo and PR, so two matching sandboxes do not block a stop/status.
-func TestBabysitControl_AmbiguousMatchIsAccepted(t *testing.T) {
-	for _, kind := range ctlKinds {
-		t.Run(kind.name, func(t *testing.T) {
-			d, seams := newCtlDaemon(t, resolveFails(fmt.Errorf("two checkouts: %w", hostrepo.ErrAmbiguous)))
-
-			ok, reason := kind.call(d, "0042", "o/r")
-
-			if !ok {
-				t.Fatalf("nacked %q, want the ambiguous match accepted", reason)
-			}
-			if got := kind.calls(seams); got != 1 {
-				t.Fatalf("seam calls = %d, want 1", got)
-			}
-			if seams.lastRepo != "o/r" || seams.lastPR != 42 {
-				t.Errorf("seam saw repo=%q pr=%d, want o/r and the canonical 42", seams.lastRepo, seams.lastPR)
-			}
-		})
+	// The other direction: a drained arm bucket leaves the control bucket alone.
+	d2, _, _ := newCtlDaemon(t, fixedPane(boundPane()), fixedRepoDir("/h"))
+	for d2.armLimiter.take() {
+	}
+	if ok, reason := ctlKinds[1].call(d2, paneRequest("42", "o/r")); !ok {
+		t.Errorf("with the arm bucket drained: nacked %q, want the control request admitted", reason)
 	}
 }
 
@@ -235,6 +336,7 @@ func TestBabysitControl_SeamErrorsMapToFixedReasons(t *testing.T) {
 		want string
 	}{
 		{"no supervisor", babysit.ErrNoSupervisor, "no supervisor found for PR #42"},
+		{"state recorded for another repo", leaky(babysit.ErrRepoNotOwned), "no supervisor found for PR #42"},
 		{"unverified process", leaky(babysit.ErrSupervisorUnverified), ReasonBabysitStopUnverified},
 		{"unreadable state", leaky(babysit.ErrStateUnreadable), "babysit state for PR #42 could not be read"},
 		{"signal failed", leaky(babysit.ErrStopFailed), ReasonBabysitStopFailed},
@@ -242,9 +344,9 @@ func TestBabysitControl_SeamErrorsMapToFixedReasons(t *testing.T) {
 	}
 	for _, tc := range stopCases {
 		t.Run("stop/"+tc.name, func(t *testing.T) {
-			d, seams := newCtlDaemon(t, resolvesTo("/h"))
+			d, seams, _ := newCtlDaemon(t, fixedPane(boundPane()), fixedRepoDir("/h"))
 			seams.stopErr = tc.err
-			ok, reason := ctlKinds[0].call(d, "42", "o/r")
+			ok, reason := ctlKinds[0].call(d, paneRequest("42", "o/r"))
 			if ok || reason != tc.want {
 				t.Errorf("ok=%v reason=%q, want a nack %q", ok, reason, tc.want)
 			}
@@ -257,14 +359,16 @@ func TestBabysitControl_SeamErrorsMapToFixedReasons(t *testing.T) {
 		want string
 	}{
 		{"no supervisor", babysit.ErrNoSupervisor, "no supervisor found for PR #42"},
+		{"state recorded for another repo", leaky(babysit.ErrRepoNotOwned), "no supervisor found for PR #42"},
+		{"unverified ownership", leaky(babysit.ErrSupervisorUnverified), ReasonBabysitStatusFailed},
 		{"unreadable state", leaky(babysit.ErrStateUnreadable), "babysit state for PR #42 could not be read"},
 		{"unclassified", errors.New("open /home/dev/x: permission denied"), ReasonBabysitStatusFailed},
 	}
 	for _, tc := range statusCases {
 		t.Run("status/"+tc.name, func(t *testing.T) {
-			d, seams := newCtlDaemon(t, resolvesTo("/h"))
+			d, seams, _ := newCtlDaemon(t, fixedPane(boundPane()), fixedRepoDir("/h"))
 			seams.statusErr = tc.err
-			ok, reason := ctlKinds[1].call(d, "42", "o/r")
+			ok, reason := ctlKinds[1].call(d, paneRequest("42", "o/r"))
 			if ok || reason != tc.want {
 				t.Errorf("ok=%v reason=%q, want a nack %q", ok, reason, tc.want)
 			}
@@ -283,10 +387,10 @@ func assertReasonIsHostFree(t *testing.T, reason string) {
 }
 
 func TestBabysitControl_StatusAckCarriesTheSeamStatus(t *testing.T) {
-	d, seams := newCtlDaemon(t, resolvesTo("/h"))
+	d, seams, _ := newCtlDaemon(t, fixedPane(boundPane()), fixedRepoDir("/h"))
 	seams.status = ipc.BabysitStatus{PR: 42, Repo: "o/r", Status: "needs-input", CIFixAttempts: 3, FixCap: 3, Activity: "needs-input"}
 
-	resp := d.handleBabysitStatus(ipc.BabysitStatusRequest{PR: "42", Repo: "o/r"})
+	resp := d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("42", "o/r")))
 
 	if !resp.OK || resp.Status == nil || *resp.Status != seams.status {
 		t.Fatalf("resp = %+v, want an ack carrying %+v", resp, seams.status)
@@ -294,39 +398,64 @@ func TestBabysitControl_StatusAckCarriesTheSeamStatus(t *testing.T) {
 }
 
 // TestBabysitControl_InertSeamsNackUntilInstalled pins item 12: newDaemon's
-// default seams never touch real state.
+// default seams never touch real state. A pane-bound request reaches the inert
+// stop/status seam; a paneless one is refused by the inert launch lookup, which
+// never matches.
 func TestBabysitControl_InertSeamsNackUntilInstalled(t *testing.T) {
-	orig := armResolveHostRepo
-	armResolveHostRepo = resolvesTo("/h")
-	t.Cleanup(func() { armResolveHostRepo = orig })
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/h"), okStart())
+	isolateCtlEnv(t)
 
 	d := newDaemon(testConfig(), nil, make(chan ipc.HookEvent), &mockReaper{})
 	for _, kind := range ctlKinds {
-		ok, reason := kind.call(d, "42", "o/r")
+		ok, reason := kind.call(d, paneRequest("42", "o/r"))
 		if ok || reason != ReasonBabysitControlUnavailable {
 			t.Errorf("%s: ok=%v reason=%q, want the inert nack %q", kind.name, ok, reason, ReasonBabysitControlUnavailable)
+		}
+		ok, reason = kind.call(d, ctlRequest{PR: "42", Repo: "o/r", LaunchID: armTestLaunchID})
+		if ok || reason != ReasonBabysitControlLaunchUnverified {
+			t.Errorf("%s paneless: ok=%v reason=%q, want the inert lookup's %q", kind.name, ok, reason, ReasonBabysitControlLaunchUnverified)
 		}
 	}
 }
 
 // TestInstallHostSeams_InstallsTheRealBabysitControlSeams pins that
-// installHostSeams (Run's only caller) wires babysit.StopRepo/StatusRepo, so
-// dropping the wiring cannot go unnoticed: against an empty state directory
-// the real seams report "no supervisor", the inert ones report "unavailable".
+// installHostSeams (Run's only caller) wires the forwarded babysit seams and the
+// refine-run launch lookup, so dropping either wiring cannot go unnoticed.
+// Against an empty state directory the real stop/status seams report "no
+// supervisor" where the inert ones report "unavailable". The lookup is pinned
+// by a real Active tmux record in the store under XDG_STATE_HOME: a paneless
+// request carrying its launch ID resolves that record's own container, which
+// the inert lookup never reaches.
 func TestInstallHostSeams_InstallsTheRealBabysitControlSeams(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", t.TempDir())
-	orig := armResolveHostRepo
-	armResolveHostRepo = resolvesTo("/h")
-	t.Cleanup(func() { armResolveHostRepo = orig })
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/h"), okStart())
+	isolateCtlEnv(t)
 
 	d := newTestDaemon(&tmuxtest.MockClient{})
 	d.installHostSeams(func(string, string) bool { return true })
 
 	for _, kind := range ctlKinds {
-		ok, reason := kind.call(d, "42", "o/r")
+		ok, reason := kind.call(d, paneRequest("42", "o/r"))
 		if ok || reason != "no supervisor found for PR #42" {
 			t.Errorf("%s: ok=%v reason=%q, want the real seam's %q", kind.name, ok, reason, "no supervisor found for PR #42")
 		}
+	}
+
+	// The installed lookup opens the store at refinerun.Dir() on each call: a
+	// record written there after installHostSeams is found. The probes are the
+	// record world's fakes (babysitLaunchSeams; its zero value is the real ones).
+	w := newCtlRecordWorld(t, refinerun.Dir())
+	w.place(t, ctlActiveRun)
+	orig := babysitLaunchSeams
+	babysitLaunchSeams = w.seams
+	t.Cleanup(func() { babysitLaunchSeams = orig })
+	before := len(calls.recordedResolves())
+	ok, reason := ctlKinds[1].call(d, ctlRequest{PR: "42", Repo: "o/a", LaunchID: ctlActiveRun.launchID})
+	if ok || reason != "no supervisor found for PR #42" {
+		t.Errorf("paneless status: ok=%v reason=%q, want the record verified and the real seam's %q", ok, reason, "no supervisor found for PR #42")
+	}
+	want := []armResolveCall{{ctlActiveRun.runtime, ctlActiveRun.container, "o/a"}}
+	if got := calls.recordedResolves()[before:]; !reflect.DeepEqual(got, want) {
+		t.Errorf("container resolutions = %+v, want the record's own container %+v", got, want)
 	}
 }
 
@@ -400,17 +529,22 @@ func captureStdout(t *testing.T) func() string {
 	}
 }
 
+// newE2EDaemon serves the real stop/status handlers over the default event
+// socket with the real babysit seams over a temp state home. The sandbox client
+// side runs in this process with an explicit identity triple: the pane
+// boundPane() answers for, no socket, and that pane's launch ID, so the daemon
+// verifies the launch and resolves its own container (faked to a host dir).
 func newE2EDaemon(t *testing.T) (d *Daemon, stateHome string) {
 	t.Helper()
+	installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/host/checkout"), okStart())
 	shortSocketDir(t)
 	stateHome = t.TempDir()
 	t.Setenv("XDG_STATE_HOME", stateHome)
 	t.Setenv("CENCI_SANDBOX", "1")
+	t.Setenv("TMUX_PANE", ctlTestPane)
+	t.Setenv("CENCI_TMUX_SOCKET", "")
+	t.Setenv(sandbox.LaunchIDEnvName, armTestLaunchID)
 	writeGhShim(t, "o/r")
-
-	orig := armResolveHostRepo
-	armResolveHostRepo = resolvesTo("/host/checkout")
-	t.Cleanup(func() { armResolveHostRepo = orig })
 
 	d = newTestDaemon(&tmuxtest.MockClient{})
 	d.installHostSeams(func(string, string) bool { return true })
@@ -420,7 +554,8 @@ func newE2EDaemon(t *testing.T) (d *Daemon, stateHome string) {
 
 // TestBabysitControl_EndToEnd_ForwardedStopRemovesTheHostState is P1: the
 // sandbox client's stop reaches the daemon over the real socket, the real
-// StopRepo removes the host state file, and the client prints the host line.
+// forwarded stop (babysit.StopForwarded) stops it, and the client prints the
+// host line.
 func TestBabysitControl_EndToEnd_ForwardedStopRemovesTheHostState(t *testing.T) {
 	_, stateHome := newE2EDaemon(t)
 	path := hostStateFile(stateHome, "o/r", "42")
@@ -526,7 +661,7 @@ func TestBabysitControl_EndToEnd_StopNacksCarryNoHostDetail(t *testing.T) {
 		// carries neither "babysit" nor this PR number, so processOwned is
 		// false and nothing is signalled. A child, never this test binary:
 		// where /proc is unreadable processOwned falls back to a liveness
-		// probe, which would let StopRepo SIGTERM the test runner.
+		// probe, which would let the stop SIGTERM the test runner.
 		const pr = "987654"
 		child := exec.Command("sleep", "300")
 		if err := child.Start(); err != nil {
@@ -591,7 +726,7 @@ func TestBabysitControl_EndToEnd_StopNacksCarryNoHostDetail(t *testing.T) {
 	})
 
 	t.Run("raw reply strings", func(t *testing.T) {
-		resp, err := ipc.SendBabysitStop(ipc.DefaultEventSocketPath(), ipc.BabysitStopRequest{PR: "7", Repo: "o/r"})
+		resp, err := ipc.SendBabysitStop(ipc.DefaultEventSocketPath(), paneRequest("7", "o/r"))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -739,5 +874,192 @@ func TestBabysitControl_EndToEnd_ForwardedStatusStripsTheHoldDetail(t *testing.T
 		if strings.Contains(out, leak) {
 			t.Errorf("stdout %q contains %q, want the relay path-free", out, leak)
 		}
+	}
+}
+
+// -- #1786 (P11): forwarded replies carry no host path and no launch ID -------------
+
+// replyJSON is a reply as it goes on the wire.
+func replyJSON(t *testing.T, reply any) string {
+	t.Helper()
+	raw, err := json.Marshal(reply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+// assertHostFree fails when a wire reply names any of the host's paths, the launch
+// ID, its fingerprint or a process: what a sandbox must never learn.
+func assertHostFree(t *testing.T, what, wire string, hostPaths ...string) {
+	t.Helper()
+	forbidden := append([]string{
+		armTestLaunchID, armOtherLaunchID, fingerprintOf(armTestLaunchID), "launch:",
+		".json", ".lock", "/proc", `"pid"`, `"origin"`, `"requester"`, `"owner"`, `"child"`, `"updatedAt"`,
+	}, hostPaths...)
+	for _, leak := range forbidden {
+		if strings.Contains(wire, leak) {
+			t.Errorf("%s reply %s contains %q", what, wire, leak)
+		}
+	}
+}
+
+// P11: no arm, stop or status reply, whatever its outcome, contains a host
+// filesystem path or the launch ID. The arm replies cover every outcome the daemon
+// can answer (confirmed, duplicate, pending in flight, pending after the wait,
+// refused by a failed start, refused by an unreadable record) next to the stop and
+// status replies for the same PRs.
+func TestForwardedReplies_CarryNoHostPathOrLaunchID(t *testing.T) {
+	const hostCheckout = "/resolved/host/checkout"
+	d := newArmSpawnTestDaemon()
+	d.babysitStop = hostBabysitStop
+	d.babysitStatus = hostBabysitStatus
+	start := func(cmd *exec.Cmd) error {
+		switch cmd.Args[2] {
+		case "2":
+			return nil // never confirms: pending
+		case "3":
+			return errors.New("fork/exec " + hostCheckout + ": start refused")
+		}
+		return confirmAnd(nil)(cmd)
+	}
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir(hostCheckout), start)
+	stateHome := filepath.Dir(filepath.Dir(calls.stateDir))
+	hostPaths := []string{stateHome, hostCheckout, calls.stateDir}
+	advance := freezeArmClock(t) // six arms: one more than the bucket's burst
+	captureLog(t)
+
+	unreadable := babysit.SupervisionRecordPathForTest("o/r", "5")
+	if err := os.MkdirAll(filepath.Dir(unreadable), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unreadable, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for i, tc := range []struct {
+		name    string
+		pr      int
+		outcome string
+		reason  string
+	}{
+		{"confirmed", 1, ipc.ArmOutcomeConfirmed, ""},
+		{"duplicate", 1, ipc.ArmOutcomeDuplicate, ""},
+		{"pending after the wait", 2, ipc.ArmOutcomePending, ReasonArmUnconfirmed},
+		{"pending in flight", 2, ipc.ArmOutcomePending, ReasonArmInFlight},
+		{"refused by a failed start", 3, ipc.ArmOutcomeRefused, ReasonArmSpawnFailed},
+		{"refused by an unreadable record", 5, ipc.ArmOutcomeRefused, ReasonArmRecordUnreadable},
+	} {
+		if i == armBucketBurst {
+			advance(armBucketRefill)
+		}
+		resp := d.hostArmSpawn(armReqFor("o/r", tc.pr))
+		if resp.Outcome != tc.outcome || resp.Reason != tc.reason {
+			t.Fatalf("arm %s = %+v, want outcome %q reason %q (or the check below is vacuous)", tc.name, resp, tc.outcome, tc.reason)
+		}
+		assertHostFree(t, "arm "+tc.name, replyJSON(t, resp), hostPaths...)
+	}
+
+	writeBabysitState(t, stateHome, "o/r", "1", runningBody("o/r", "1"))
+	status := d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("1", "o/r")))
+	if !status.OK || status.Status == nil || status.Status.Supervision == nil {
+		t.Fatalf("status of PR 1 = %+v, want an ack carrying the supervision key", status)
+	}
+	assertHostFree(t, "status", replyJSON(t, status), hostPaths...)
+	assertHostFree(t, "status nack", replyJSON(t, d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("99", "o/r")))), hostPaths...)
+
+	stop := d.handleBabysitStop(paneRequest("1", "o/r"))
+	if !stop.OK {
+		t.Fatalf("stop of PR 1 = %+v, want an ack", stop)
+	}
+	assertHostFree(t, "stop", replyJSON(t, stop), hostPaths...)
+	assertHostFree(t, "stop nack", replyJSON(t, d.handleBabysitStop(paneRequest("99", "o/r"))), hostPaths...)
+}
+
+// P11: the `supervision` object relayed into a sandbox holds only state,
+// generation and reason, for every state the record can report: requested,
+// confirmed, refused, stopped, the reported-only unreadable (a record that fails to
+// decode) and the reported-only stale (a confirmed owner that is gone).
+func TestForwardedStatus_SupervisionCarriesOnlyStateGenerationReason(t *testing.T) {
+	cases := []struct {
+		name  string
+		start func(*exec.Cmd) error
+		// after changes the world once the arm was answered.
+		after func(t *testing.T)
+		want  ipc.BabysitSupervision
+		// wantAnyReason is set for the unreadable record, whose reason is the
+		// package's own path-free error text.
+		wantAnyReason bool
+	}{
+		{"requested", silentStart(), nil,
+			ipc.BabysitSupervision{State: "requested", Generation: 1}, false},
+		{"confirmed", okStart(), nil,
+			ipc.BabysitSupervision{State: "confirmed", Generation: 1}, false},
+		{"refused", func(*exec.Cmd) error { return errors.New("fork/exec: start refused") }, nil,
+			ipc.BabysitSupervision{State: "refused", Generation: 1, Reason: ReasonArmSpawnFailed}, false},
+		{"stopped", okStart(), func(t *testing.T) {
+			if err := babysit.StopSupervisionForTest("o/r", "42", 1); err != nil {
+				t.Fatal(err)
+			}
+		}, ipc.BabysitSupervision{State: "stopped", Generation: 1}, false},
+		{"unreadable", silentStart(), func(t *testing.T) {
+			if err := os.WriteFile(babysit.SupervisionRecordPathForTest("o/r", "42"), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, ipc.BabysitSupervision{State: "unreadable"}, true},
+		{"stale", okStart(), func(t *testing.T) {
+			t.Cleanup(babysit.SetSupervisionProbeForTest(func(pid int) (string, bool) {
+				if pid == os.Getpid() {
+					return "", false
+				}
+				return capacity.ProbeProcess(pid)
+			}))
+		}, ipc.BabysitSupervision{State: "stale", Generation: 1, Reason: "owner no longer running"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			const hostCheckout = "/resolved/host/checkout"
+			d := newArmSpawnTestDaemon()
+			d.babysitStatus = hostBabysitStatus
+			calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir(hostCheckout), tc.start)
+			stateHome := filepath.Dir(filepath.Dir(calls.stateDir))
+			captureLog(t)
+
+			d.hostArmSpawn(validArmRequest())
+			writeBabysitState(t, stateHome, "o/r", "42", runningBody("o/r", "42"))
+			if tc.after != nil {
+				tc.after(t)
+			}
+			resp := d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("42", "o/r")))
+
+			if !resp.OK || resp.Status == nil || resp.Status.Supervision == nil {
+				t.Fatalf("status = %+v, want an ack carrying the supervision key", resp)
+			}
+			got := *resp.Status.Supervision
+			if tc.wantAnyReason {
+				if got.Reason == "" {
+					t.Errorf("supervision = %+v, want a reason for an unreadable record", got)
+				}
+				got.Reason = ""
+			}
+			if got != tc.want {
+				t.Errorf("supervision = %+v, want %+v", *resp.Status.Supervision, tc.want)
+			}
+			wire := replyJSON(t, resp)
+			var decoded struct {
+				Status struct {
+					Supervision map[string]json.RawMessage `json:"supervision"`
+				} `json:"status"`
+			}
+			if err := json.Unmarshal([]byte(wire), &decoded); err != nil {
+				t.Fatal(err)
+			}
+			for key := range decoded.Status.Supervision {
+				if key != "state" && key != "generation" && key != "reason" {
+					t.Errorf("the supervision object carries the key %q, want only state, generation and reason: %s", key, wire)
+				}
+			}
+			assertHostFree(t, "status", wire, stateHome, hostCheckout, calls.stateDir)
+		})
 	}
 }

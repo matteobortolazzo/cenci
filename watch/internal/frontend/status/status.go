@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -91,6 +92,19 @@ func FormatSessionLine(w ipc.WindowState, escape func(string) string) string {
 	return fmt.Sprintf("%s:%s - %s (%s) (%s)", escape(w.Session), w.WindowIndex, name, agent, w.Status)
 }
 
+// FormatAlertLine turns the reconciler's ticket join key into a ticket
+// reference. Stall and babysit messages already describe their source.
+// Keep the final status token for desktop plugins that parse it.
+func FormatAlertLine(w ipc.WindowState, escape func(string) string) string {
+	name := w.WindowName
+	if number, ok := strings.CutSuffix(name, "-implement"); ok {
+		if n, err := strconv.ParseUint(number, 10, 64); err == nil && n > 0 {
+			name = "Ticket #" + number
+		}
+	}
+	return fmt.Sprintf("%s (%s)", escape(name), w.Status)
+}
+
 // Config holds the symbol settings for waybar output.
 type Config struct {
 	SocketPath      string
@@ -127,6 +141,14 @@ type output struct {
 	// human, 0 included. Omitted when Config.BabysitNeedsInput is unset or
 	// answers nil; the text, tooltip and class are unchanged.
 	BabysitNeedsInput *int `json:"babysit_needs_input,omitempty"`
+	// Structured clients group Core terminals themselves. Empty local strings
+	// are significant when Herdr is the only source of activity.
+	Herdr        *watch.HerdrView `json:"herdr,omitempty"`
+	LocalText    *string          `json:"local_text,omitempty"`
+	LocalTooltip *string          `json:"local_tooltip,omitempty"`
+	// Alerts, helpers and stale Core rows are visible without contributing
+	// to the session count. Supply the count even when it is zero.
+	SessionCount *int `json:"session_count,omitempty"`
 }
 
 // SessionModelSwitches is the widget JSON entry for one session's model
@@ -180,7 +202,7 @@ func Run(cfg Config) error {
 
 	out := Format(snap, cfg)
 	if out.Alt == "none" {
-		// No sessions at all and no dispatch loop — tell caller to hide the module.
+		// No sessions, Herdr view or dispatch loop — hide the module.
 		return ErrNoOutput
 	}
 	return printJSON(out)
@@ -200,7 +222,7 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	dispatchGlyph, dispatchLine := formatDispatch(cfg, snap.Dispatch)
 	dispatchEnabled := snap.Dispatch != nil && snap.Dispatch.Enabled
 
-	if len(snap.Windows) == 0 {
+	if len(snap.Windows) == 0 && snap.Herdr == nil {
 		out := output{
 			Text:    "",
 			Tooltip: "no agent sessions",
@@ -218,39 +240,44 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	// Build text: counts for non-zero statuses. Failed leads — it is the
 	// loudest and highest-priority state; Escalated (#826) is next, ahead of
 	// need-input/running.
+	display := ForDisplay(snap)
+	sum := display.summary
 	var parts []string
-	if snap.Summary.Failed > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolFailed, snap.Summary.Failed))
+	if sum.Failed > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolFailed, sum.Failed))
 	}
-	if snap.Summary.Escalated > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolEscalated, snap.Summary.Escalated))
+	if sum.Escalated > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolEscalated, sum.Escalated))
 	}
-	if snap.Summary.Running > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolRunning, snap.Summary.Running))
+	if sum.Running > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolRunning, sum.Running))
 	}
-	if snap.Summary.NeedInput > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolNeedInput, snap.Summary.NeedInput))
+	if sum.NeedInput > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolNeedInput, sum.NeedInput))
 	}
-	if snap.Summary.Done > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolDone, snap.Summary.Done))
+	if sum.Done > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolDone, sum.Done))
 	}
-	if snap.Summary.Stopped > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolStopped, snap.Summary.Stopped))
+	if sum.Stopped > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolStopped, sum.Stopped))
 	}
-	if snap.Summary.Idle > 0 {
-		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolIdle, snap.Summary.Idle))
+	if sum.Idle > 0 {
+		parts = append(parts, fmt.Sprintf("%s %d", cfg.SymbolIdle, sum.Idle))
 	}
 	text := strings.Join(parts, "  ")
 
-	// Build tooltip: one line per session.
+	// List real sessions first, then identify each non-session alert.
 	var lines []string
-	for _, w := range snap.Windows {
+	for _, w := range display.Windows {
 		lines = append(lines, FormatSessionLine(w, escapePango))
+	}
+	for _, w := range display.Alerts {
+		lines = append(lines, "Alert · "+FormatAlertLine(w, escapePango))
 	}
 	tooltip := strings.Join(lines, "\n")
 
 	// Class: highest-priority status.
-	class := highestClass(snap)
+	class := highestClass(sum)
 
 	out := output{
 		Text:    text,
@@ -279,6 +306,12 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	appendDispatch(&out, dispatchGlyph, dispatchLine)
 	if dispatchEnabled {
 		out.Dispatch = snap.Dispatch
+	}
+	if display.Herdr != nil {
+		display.appendHerdr(&out, cfg)
+	} else if len(display.Alerts) > 0 {
+		count := len(display.Windows)
+		out.SessionCount = &count
 	}
 
 	return out
@@ -393,26 +426,26 @@ func headroomClass(pct int) string {
 // highestClass returns the CSS class for the highest-priority status:
 // failed > escalated > need-input > running > done > stopped > idle (#826
 // inserted escalated between failed and need-input).
-func highestClass(snap *ipc.StateSnapshot) string {
-	if snap.Summary.Failed > 0 {
+func highestClass(sum ipc.StatusSummary) string {
+	if sum.Failed > 0 {
 		return "failed"
 	}
-	if snap.Summary.Escalated > 0 {
+	if sum.Escalated > 0 {
 		return "escalated"
 	}
-	if snap.Summary.NeedInput > 0 {
+	if sum.NeedInput > 0 {
 		return "need-input"
 	}
-	if snap.Summary.Running > 0 {
+	if sum.Running > 0 {
 		return "running"
 	}
-	if snap.Summary.Done > 0 {
+	if sum.Done > 0 {
 		return "done"
 	}
-	if snap.Summary.Stopped > 0 {
+	if sum.Stopped > 0 {
 		return "stopped"
 	}
-	if snap.Summary.Idle > 0 {
+	if sum.Idle > 0 {
 		return "idle"
 	}
 	return "none"

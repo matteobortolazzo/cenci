@@ -2,20 +2,48 @@
 #
 # Dependency-free smoke test for the SwiftBar plugin. Points CENCI_BIN at a
 # stub that prints canned `cenci widget-json` JSON and asserts the SwiftBar output.
-# macOS-only: the plugin formats via JXA (/usr/bin/osascript).
+# macOS runs /usr/bin/osascript. Elsewhere Node can exercise the embedded JS.
 
 set -uo pipefail
 
-DIR="$(cd "$(dirname "$0")" && pwd)"
+DIR="$(cd "$(dirname "$0")" && pwd)" || exit 1
 PLUGIN="$DIR/cenci.5s.sh"
 
-if ! command -v osascript >/dev/null 2>&1; then
-  echo "SKIP - osascript not found (macOS-only test)"
-  exit 0
-fi
-
-TMP="$(mktemp -d)"
+TMP="$(mktemp -d)" || exit 1
+[ -n "$TMP" ] && [ -d "$TMP" ] || exit 1
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home" TZ=UTC
+export CENCI_SOCKET_DIR="$TMP/socket" XDG_STATE_HOME="$HOME/state" XDG_CONFIG_HOME="$HOME/config"
+mkdir -p "$HOME/.local/bin" "$TMP/bin" || exit 1
+mkdir -m 700 "$CENCI_SOCKET_DIR" || exit 1
+
+if [ ! -x /usr/bin/osascript ]; then
+  if ! command -v node >/dev/null 2>&1; then
+    echo "SKIP - neither osascript nor Node found"
+    exit 0
+  fi
+  echo "Using Node for the embedded JavaScript (native JXA requires macOS)"
+  # Substitute only the interpreter in a private copy. Keep the real shell
+  # wrapper, stdin and JavaScript. Never search PATH for osascript at runtime.
+  export TEST_JXA="$TMP/jxa.js"
+  cat > "$TEST_JXA" <<'NODE'
+const vm = require('node:vm')
+const input = require('node:fs').readFileSync(0, 'utf8')
+const flag = process.argv.indexOf('-e')
+if (flag < 0) throw new Error('Expected an inline JXA program')
+const source = process.argv[flag + 1]
+const $ = {
+  NSProcessInfo: {processInfo: {environment: {objectForKey: key => process.env[key]}}},
+  NSFileHandle: {fileHandleWithStandardInput: {readDataToEndOfFile: input}},
+  NSString: {alloc: {initWithDataEncoding: text => text}}
+}
+const ObjC = {import() {}, unwrap: value => value}
+console.log(vm.runInNewContext(source + '\nrun()', {$, ObjC}))
+NODE
+  sed 's@/usr/bin/osascript@node "$TEST_JXA"@g' "$PLUGIN" > "$TMP/cenci.5s.sh" || exit 1
+  PLUGIN="$TMP/cenci.5s.sh"
+  chmod +x "$PLUGIN" || exit 1
+fi
 
 pass=0
 fail=0
@@ -103,18 +131,20 @@ check_count() {
   fi
 }
 
-# run_plugin <fixture-file-or-empty> <exit-code>
+# run_plugin <fixture-file-or-empty> <exit-code> [action...]
 # Builds a stub that prints the fixture (if any) and exits with the given code,
 # then runs the plugin with CENCI_BIN pointed at it.
 run_plugin() {
-  local fixture="$1" code="${2:-0}"
-  cat > "$TMP/stub" <<STUB
+  local fixture="$1" code="$2"
+  cat > "$TMP/stub" <<'STUB'
 #!/usr/bin/env bash
-[ -f "$fixture" ] && cat "$fixture"
-exit $code
+[ "$#" -eq 1 ] && [ "$1" = widget-json ] || exit 2
+[ -f "$TEST_FIXTURE" ] && cat "$TEST_FIXTURE"
+exit "$TEST_CODE"
 STUB
   chmod +x "$TMP/stub"
-  CENCI_BIN="$TMP/stub" "$PLUGIN"
+  shift 2
+  TEST_FIXTURE="$fixture" TEST_CODE="$code" CENCI_BIN="$TMP/stub" "$PLUGIN" "$@"
 }
 
 # --- Case 0: runs under macOS system bash (SwiftBar's real interpreter) ----
@@ -131,10 +161,10 @@ STUB
 # Assert the real interpreter both parses AND runs the plugin end to end.
 if [ -x /bin/bash ]; then
   if /bin/bash -n "$PLUGIN" 2>"$TMP/system-bash.err"; then
-    echo "ok   - plugin parses under macOS system bash (/bin/bash)"
+    echo "ok   - plugin parses under system bash (/bin/bash)"
     pass=$((pass + 1))
   else
-    echo "FAIL - plugin parses under macOS system bash (/bin/bash)"
+    echo "FAIL - plugin parses under system bash (/bin/bash)"
     sed 's/^/           /' "$TMP/system-bash.err"
     fail=$((fail + 1))
   fi
@@ -148,7 +178,7 @@ cat "$TMP/system-bash.json"
 STUB
   chmod +x "$TMP/system-bash-stub"
   out="$(CENCI_BIN="$TMP/system-bash-stub" /bin/bash "$PLUGIN" 2>/dev/null)"
-  check "plugin renders rows when run by macOS system bash (/bin/bash)" \
+  check "plugin renders rows when run by system bash (/bin/bash)" \
     "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
 else
   echo "skip - /bin/bash not present (system-bash compatibility case)"
@@ -200,8 +230,9 @@ check_order "headroom rows sorted by agent name (claude before codex)" "$out" "c
 check_order "headroom rows sorted by agent name (codex before gpt)"    "$out" "codex 15% | sfcolor=orange" "gpt 5% | sfcolor=red"
 check "session status row still colored by its own status, unaffected by headroom" \
   "$out" "work:1 - build | sfimage=brain.head.profile.fill sfcolor=blue"
+# The title intentionally includes these counts. Check the dropdown only.
 check_not "headroom summary tooltip line not rendered as a garbled session row" \
-  "$out" "claude 73%  codex 15%  gpt 5% |"
+  "$(printf '%s\n' "$out" | sed '1d')" "claude 73%  codex 15%  gpt 5% |"
 
 # --- Case 5: budget headroom absent -> no headroom rows, parity with waybar --
 #
@@ -295,6 +326,283 @@ JSON
 out="$(run_plugin "$TMP/dispatch-empty-interval.json" 0)"
 check "empty interval renders without empty parens" "$out" "dispatch: on"
 check_not "empty interval never renders empty parens" "$out" "dispatch: on ()"
+
+# --- Case 12: Herdr machine groups and local Watch data -------------------
+# The first two records share t3 across machines. A blocked helper gives
+# its terminal one attention count without increasing the agent total.
+cat > "$TMP/fleet.json" <<'JSON'
+{
+  "alt":"active","class":"running","text":"combined text","tooltip":"combined tooltip",
+  "local_text":"▶ 1","local_tooltip":"work:1 - local-task (running)\nclaude 73%",
+  "headroom":{"claude":0.73},
+  "herdr":{"refreshed_at":"2026-12-14T08:11:12Z","stale":false,"total":4,"attention":2,"machines":[
+    {"name":"local","local":true,"state":"connected","stale":false,"total":1,"attention":0,"agents":[
+      {"id":"11111111111111111111111111111111","terminal":"t3","agent":"claude","status":"done","name":"42-refine","helper":false,"stale":false}
+    ]},
+    {"name":"box","local":false,"state":"connected","stale":false,"total":3,"attention":2,"agents":[
+      {"id":"22222222222222222222222222222222","terminal":"box/t3","agent":"codex","status":"working","name":"開発","helper":false,"stale":false},
+      {"id":"33333333333333333333333333333333","terminal":"box/t4","agent":"codex","status":"idle","helper":false,"stale":false},
+      {"id":"44444444444444444444444444444444","terminal":"box/t5","agent":"claude","status":"failed","helper":false,"stale":false},
+      {"id":"55555555555555555555555555555555","terminal":"box/t3","agent":"codex","status":"blocked","helper":true,"stale":false}
+    ]}
+  ]}
+}
+JSON
+out="$(run_plugin "$TMP/fleet.json" 0)"
+check "attention count takes priority, preserving local counts" "$out" "H 2/4 · ▶ 1 | sfimage=exclamationmark.triangle.fill sfcolor=red"
+check "Herdr last refresh" "$out" "Updated 2026-12-14 08:11:12 UTC"
+check_order "machines needing attention come first" "$out" "box · 2/3 need attention" "This Mac · 0/1 need attention"
+check_order "failed before working" "$out" "--Failed · box/t5" "--Working · box/t3 · codex · 開発"
+check_order "blocked helpers before idle" "$out" "--Blocked · box/t3 · codex (helper)" "--Idle · box/t4"
+check_order "local header before its row" "$out" "This Mac" "--Done · t3 · claude · 42-refine"
+check_order "local Watch details separate" "$out" "Local Watch" "work:1 - local-task | sfimage=brain.head.profile.fill sfcolor=blue"
+check_count "local budget once" "$out" "claude 73% | sfcolor=green" 1
+check_not "no repeated aggregate text or tooltip" "$out" "combined"
+check_not "locator only without Desktop executable" "$out" "bash="
+
+# --- Case 13: normal refresh is read only, focus rereads the snapshot ------
+cat > "$HOME/.local/bin/herdr-app" <<'STUB'
+#!/bin/sh
+printf '%s <%s> <%s> <%s> <%s>\n' "$#" "$1" "$2" "$3" "$4" >> "$HOME/focus.log"
+STUB
+chmod +x "$HOME/.local/bin/herdr-app" || exit 1
+out="$(run_plugin "$TMP/fleet.json" 0)"
+check "menu targets the plugin with only an opaque id" "$out" \
+  "bash=\"$PLUGIN\" param1=focus param2=22222222222222222222222222222222 terminal=false"
+check_not "refresh never invokes Herdr" "$(cat "$HOME/focus.log" 2>/dev/null)" "agent.focus"
+run_plugin "$TMP/fleet.json" 0 focus 22222222222222222222222222222222 >/dev/null
+run_plugin "$TMP/fleet.json" 0 focus 11111111111111111111111111111111 >/dev/null
+check "remote click passes a single qualified address" "$(cat "$HOME/focus.log")" "4 <do> <agent.focus> <--terminal> <box/t3>"
+check "local click uses bare address" "$(cat "$HOME/focus.log")" "4 <do> <agent.focus> <--terminal> <t3>"
+sed 's/22222222222222222222222222222222/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/' "$TMP/fleet.json" > "$TMP/reused.json"
+sed 's/33333333333333333333333333333333/22222222222222222222222222222222/' "$TMP/fleet.json" > "$TMP/ambiguous.json"
+sed '/22222222222222222222222222222222/s/"stale":false/"stale":true/' "$TMP/fleet.json" > "$TMP/stale-agent.json"
+sed 's/box/t7/g' "$TMP/fleet.json" > "$TMP/bad-alias.json"
+sed 's/box\/t3/box\/t6kf3jk6/g' "$TMP/fleet.json" > "$TMP/overflow.json"
+sed 's/box\/t3/box\/t3\/t4/g' "$TMP/fleet.json" > "$TMP/extra-component.json"
+sed 's/box\/t3/t3/g' "$TMP/fleet.json" > "$TMP/unqualified.json"
+sed 's/box\/t3/lab\/t3/g' "$TMP/fleet.json" > "$TMP/different-machine.json"
+sed 's/box/--option/g' "$TMP/fleet.json" > "$TMP/option-alias.json"
+for fixture in reused ambiguous stale-agent bad-alias overflow extra-component unqualified different-machine option-alias; do
+  run_plugin "$TMP/$fixture.json" 0 focus 22222222222222222222222222222222 >/dev/null
+  out="$(run_plugin "$TMP/$fixture.json" 0)"
+  check_not "no focus action after $fixture" "$out" "param2=22222222222222222222222222222222"
+done
+run_plugin "$TMP/fleet.json" 0 focus ffffffffffffffffffffffffffffffff >/dev/null
+run_plugin "$TMP/fleet.json" 0 focus 22222222222222222222222222222222 extra >/dev/null
+run_plugin "$TMP/fleet.json" 0 focus >/dev/null
+run_plugin "$TMP/fleet.json" 0 focus '--terminal=t3' >/dev/null
+run_plugin "$TMP/none.json" 0 focus 22222222222222222222222222222222 >/dev/null
+check_count "reused addresses, bad ids, older snapshots cannot redirect a click" "$(cat "$HOME/focus.log")" "agent.focus" 2
+
+# --- Case 14: remote only, partial and whole outages, then recovery --------
+cat > "$TMP/remote.json" <<'JSON'
+{"alt":"active","local_text":"","local_tooltip":"","herdr":{"total":1,"attention":0,"stale":false,"truncated":true,"refreshed_at":"invalid","machines":[
+  {"name":"box","state":"unreachable","local":false,"total":0,"attention":0,"stale":true,"agents":[
+    {"terminal":"box/t3","id":"22222222222222222222222222222222","agent":"codex","status":"unknown","stale":true},
+    {"terminal":"box/t3","id":"55555555555555555555555555555555","agent":"codex","status":"unknown","helper":true,"stale":true}
+  ]},
+  {"name":"cloud","state":"needs_login","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
+  {"name":"lab","state":"connecting","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
+  {"name":"server","state":"needs_update","local":false,"total":0,"attention":0,"stale":true,"agents":[]},
+  {"name":"east","state":"connected","local":false,"total":1,"attention":0,"stale":false,"agents":[{"terminal":"east/t5","agent":"codex","status":"unknown","stale":false}]}
+]}}
+JSON
+out="$(run_plugin "$TMP/remote.json" 0)"
+check "degraded menu counts fresh terminals only" "$out" "H 0/1 ?"
+check "remote offline" "$out" "box · Offline"
+check_not "a stale machine's zero live count cannot describe retained records" "$out" "last seen"
+check "machine login" "$out" "cloud · Login required"
+check "machine reconnect" "$out" "lab · Connecting"
+check "machine update" "$out" "server · Update required"
+check "partial results explicit" "$out" "Partial list"
+check_count "offline retains both stale root and helper" "$out" "--Unknown (stale) · box/t3" 2
+check_not "no misleading completion" "$out" "Done"
+check "unknown status on connected machine" "$out" "--Unknown · east/t5"
+check_not "no local Watch placeholder for remote-only" "$out" "Local Watch"
+check_not "malformed refresh never produces NaN" "$out" "NaN"
+run_plugin "$TMP/remote.json" 0 focus 22222222222222222222222222222222 >/dev/null
+sed 's/"stale":false,"total":[0-9],"attention":[0-9]/"stale":true,"total":0,"attention":0/g' "$TMP/fleet.json" > "$TMP/offline.json"
+out="$(run_plugin "$TMP/offline.json" 0)"
+check "Core outage overrides a cached connected state" "$out" "Herdr · Core offline"
+check "no misleading zero denominator during Core outage" "$out" "H ? · ▶ 1"
+check "cached done status is stale when Core goes offline" "$out" "--Unknown (stale) · t3"
+check_not "no focus while Core is offline" "$out" "bash="
+run_plugin "$TMP/offline.json" 0 focus 22222222222222222222222222222222 >/dev/null
+check_count "outages block stale clicks" "$(cat "$HOME/focus.log")" "agent.focus" 2
+out="$(run_plugin "$TMP/fleet.json" 0)"
+check_count "refresh recovers without duplicates" "$out" "--Working · box/t3" 1
+cat > "$TMP/empty-fleet.json" <<'JSON'
+{"alt":"active","local_text":"","local_tooltip":"","herdr":{"total":0,"attention":0,"stale":false,"refreshed_at":"2026-12-14T08:11:12Z","machines":[]}}
+JSON
+out="$(run_plugin "$TMP/empty-fleet.json" 0)"
+check "empty view is distinct from an outage" "$out" "No Herdr agents"
+check_not "connected empty view is not marked stale" "$out" "offline"
+cat > "$TMP/broken-fleet.json" <<'JSON'
+{"alt":"active","text":"mixed","tooltip":"private/path","local_text":"▶ 1","local_tooltip":"task (running)","herdr":{"machines":null}}
+JSON
+out="$(run_plugin "$TMP/broken-fleet.json" 0)"
+check "malformed fleet is visible, keeping local data" "$out" "H ? · ▶ 1"
+check_not "no raw fallback on malformed fleet" "$out" "private/path"
+
+# --- Case 15: untrusted display data and large snapshots ------------------
+cat > "$TMP/hostile.json" <<'JSON'
+{"alt":"active","text":"injected","tooltip":"/private/path","local_text":"A | bash=bad\nX","local_tooltip":"local | href=bad (running)",
+ "herdr":{"total":1,"attention":0,"stale":false,"refreshed_at":"not a date | shell=bad","machines":[
+   {"name":"bad|\n---\r\u001b\u009b\u2028\u2029\u202e","local":false,"state":"connected","stale":false,"total":1,"attention":0,"agents":[
+     {"id":"22222222222222222222222222222222","terminal":"box/t3","agent":"codex | bash=bad","name":"/private/path","status":"done\n---\n|shell=bad","stale":false},
+     {"id":"33333333333333333333333333333333","terminal":"--help","agent":"codex","name":"token=abc","status":"idle","stale":false},
+     {"id":"|shell=bad","terminal":"box/t3\n|href=bad","agent":"claude","name":"secret\n---\n| href=bad","status":"working","msg":"secret transcript","argv":["badcmd"],"stale":false}
+   ]}
+ ]}}
+JSON
+out="$(run_plugin "$TMP/hostile.json" 0)"
+check "hostile status degrades visibly" "$out" "--Unknown"
+check_not "invalid address or identity has no action" "$out" "bash=\"$PLUGIN\""
+check_empty "no injected SwiftBar actions, control characters, secrets or output" \
+  "$(printf '%s\n' "$out" | LC_ALL=C grep -E '[[:cntrl:]]|[|].*(shell|bash|href)=|private/path|token=abc|secret|badcmd|--help')"
+check_count "no injected sections or lines" "$out" "---" 3
+run_plugin "$TMP/hostile.json" 0 focus 22222222222222222222222222222222 >/dev/null
+run_plugin "$TMP/hostile.json" 0 focus 33333333333333333333333333333333 >/dev/null
+check_count "address mismatch and option injection are inert" "$(cat "$HOME/focus.log")" "agent.focus" 2
+sed 's/box\/t3/box\/t6kf3jk5/g' "$TMP/fleet.json" > "$TMP/max-id.json"
+run_plugin "$TMP/max-id.json" 0 focus 22222222222222222222222222222222 >/dev/null
+check "highest valid Core terminal ID is focusable" "$(cat "$HOME/focus.log")" "4 <do> <agent.focus> <--terminal> <box/t6kf3jk5>"
+cp "$PLUGIN" "$TMP/a b.5s.sh" || exit 1
+cp "$PLUGIN" "$TMP/unsafe|path.5s.sh" || exit 1
+out="$(TEST_FIXTURE="$TMP/fleet.json" TEST_CODE=0 CENCI_BIN="$TMP/stub" "$TMP/a b.5s.sh")"
+check "plugin paths with spaces stay quoted" "$out" "bash=\"$TMP/a b.5s.sh\""
+out="$(TEST_FIXTURE="$TMP/fleet.json" TEST_CODE=0 CENCI_BIN="$TMP/stub" "$TMP/unsafe|path.5s.sh")"
+check_not "unsafe plugin path never becomes an action" "$out" "bash="
+check "safe locator remains on unsafe path" "$out" "--Working · box/t3"
+awk 'BEGIN {
+  printf "{\"alt\":\"active\",\"herdr\":{\"stale\":false,\"refreshed_at\":\"2026-12-14T08:11:12Z\",\"total\":100,\"attention\":0,\"machines\":["
+  for (i=1; i<=100; i++) {
+    if (i>1) printf ","
+    printf "{\"name\":\"vm%d\",\"local\":false,\"state\":\"connected\",\"stale\":false,\"total\":1,\"attention\":0,\"agents\":[{\"terminal\":\"vm%d/t3\",\"agent\":\"codex\",\"name\":\"%01500d\",\"status\":\"idle\",\"stale\":false}]}", i,i,0
+  }
+  print "]}}"
+}' > "$TMP/large.json"
+out="$(run_plugin "$TMP/large.json" 0)"
+check_count "many machines in one snapshot above the environment size limit" "$out" "--Idle · vm" 100
+check_not "extreme labels are bounded" "$out" "00000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
+# --- Case 16: local hook enrichment without duplicate terminal counts -----
+cat > "$TMP/enriched.json" <<'JSON'
+{"alt":"active","herdr":{"total":3,"attention":1,"stale":false,"refreshed_at":"2026-12-14T08:11:12Z","machines":[
+  {"name":"local","local":true,"state":"connected","stale":false,"total":3,"attention":1,"agents":[
+    {"terminal":"t3","agent":"claude","status":"unknown","local_status":"need-input","stale":false},
+    {"terminal":"t4","agent":"codex","status":"idle","local_status":"running","stale":false},
+    {"terminal":"t5","agent":"codex","status":"working","local_status":"need-input","stale":false},
+    {"terminal":"t5","agent":"codex","status":"blocked","helper":true,"stale":false}
+  ]}
+]}}
+JSON
+out="$(run_plugin "$TMP/enriched.json" 0)"
+check "local attention counts each terminal once" "$out" "H 2/3 | sfimage=exclamationmark.triangle.fill"
+check "local machine count includes local signal" "$out" "This Mac · 2/3 need attention"
+check "stronger local signal distinguished from Core's view" "$out" "--Unknown · Local input needed · t3"
+check "local running message keeps Core status" "$out" "--Idle · Locally running · t4"
+cat > "$TMP/local-status.json" <<'JSON'
+{"alt":"active","herdr":{"total":6,"attention":2,"stale":false,"refreshed_at":"2026-12-14T08:11:12Z","machines":[
+  {"name":"local","local":true,"state":"connected","stale":false,"total":6,"attention":2,"agents":[
+    {"terminal":"t1","agent":"codex","status":"idle","local_status":"done","stale":false},
+    {"terminal":"t2","agent":"claude","status":"unknown","local_status":"stopped","stale":false},
+    {"terminal":"t3","agent":"claude","status":"blocked","local_status":"done","stale":false},
+    {"terminal":"t4","agent":"codex","status":"failed","local_status":"stopped","stale":false},
+    {"terminal":"t5","agent":"codex","status":"working","local_status":"done","stale":false},
+    {"terminal":"t6","agent":"codex","status":"done","local_status":"stopped","stale":false},
+    {"terminal":"t6","agent":"codex","status":"unknown","local_status":"stopped","helper":true,"stale":false}
+  ]}
+]}}
+JSON
+out="$(run_plugin "$TMP/local-status.json" 0)"
+check "local completion supplements idle Core" "$out" "--Idle · Locally done · t1 · codex | sfimage=checkmark.circle.fill sfcolor=green"
+check "local stop supplements unknown Core" "$out" "--Unknown · Locally stopped · t2 · claude | sfimage=pause.circle.fill sfcolor=orange"
+check "blocked status retains priority over local completion" "$out" "--Blocked · t3 · claude | sfimage=exclamationmark.triangle.fill sfcolor=red"
+check "failed status retains priority over local stop" "$out" "--Failed · t4 · codex | sfimage=exclamationmark.triangle.fill sfcolor=red"
+check_count "local completion never overrides working" "$out" "Locally done" 1
+check_count "local stop never overrides done or enriches a helper" "$out" "Locally stopped" 1
+
+# An older, partial widget response may omit the helper responsible for
+# attention on a terminal whose local hook is also waiting for input.
+cat > "$TMP/partial-helper.json" <<'JSON'
+{"alt":"active","herdr":{"total":1,"attention":1,"truncated":true,"stale":false,"machines":[
+  {"name":"local","local":true,"state":"connected","stale":false,"total":1,"attention":1,"agents":[
+    {"terminal":"t3","agent":"claude","status":"working","local_status":"need-input","stale":false}
+  ]}
+]}}
+JSON
+out="$(run_plugin "$TMP/partial-helper.json" 0)"
+check "partial helper alert and hook count once" "$out" "H 1/1 ?"
+check "partial machine attention stays within total" "$out" "This Mac · 1/1 need attention"
+check "local alert remains visible" "$out" "--Working · Local input needed · t3"
+sed 's/"working","local_status":"need-input"/"failed"/' "$TMP/partial-helper.json" > "$TMP/folded-helper.json"
+out="$(run_plugin "$TMP/folded-helper.json" 0)"
+check "retained root shows the omitted helper alert" "$out" "--Failed · t3 · claude"
+check "retained alert and full counts agree" "$out" "H 1/1 ?"
+
+# --- Case 17: GUI PATH, install, upgrade, ownership and uninstall -----------
+cp "$TMP/stub" "$HOME/.local/bin/cenci" || exit 1
+# The fallback is a failing shim, never the tester's installed binary.
+printf '#!/bin/sh\nexit 1\n' > "$TMP/bin/cenci"
+chmod +x "$TMP/bin/cenci" || exit 1
+sed -e 's@/opt/homebrew/bin/cenci@/nonexistent/cenci@' \
+    -e 's@/usr/local/bin/cenci@/nonexistent/cenci@' "$PLUGIN" > "$TMP/gui.sh" || exit 1
+out="$(PATH="$TMP/bin:$PATH" CENCI_BIN='' TEST_FIXTURE="$TMP/empty-fleet.json" TEST_CODE=0 /bin/bash "$TMP/gui.sh")"
+check "find the installed user binary on a GUI PATH" "$out" "No Herdr agents"
+# Make a pair of disposable releases. Redirect only the hard-coded app
+# existence probe and supply fake Darwin commands so no real app is touched.
+check_install() (
+  set -e
+  export PATH="$TMP/bin:$PATH" SWIFTBAR_PLUGIN_DIR="$HOME/SwiftBar Plugins"
+  mkdir -p "$HOME/SwiftBar.app"
+  cat > "$TMP/bin/uname" <<'STUB'
+#!/bin/sh
+echo Darwin
+STUB
+  cat > "$TMP/bin/defaults" <<'STUB'
+#!/bin/sh
+case "$1" in
+  read) cat "$HOME/folder" ;;
+  write) printf '%s\n' "$5" > "$HOME/folder" ;;
+  *) exit 2 ;;
+esac
+STUB
+  cat > "$TMP/bin/open" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/opens"
+STUB
+  printf '#!/bin/sh\nexit 1\n' > "$TMP/bin/pgrep"
+  printf '#!/bin/sh\nexit 1\n' > "$TMP/bin/killall"
+  chmod +x "$TMP/bin/"*
+  for cmd in uname defaults open pgrep killall; do
+    [ "$(command -v "$cmd")" = "$TMP/bin/$cmd" ] || exit 1
+  done
+  for version in one two; do
+    mkdir -p "$TMP/$version"
+    for action in install uninstall; do
+      sed 's@/Applications/SwiftBar.app@"$HOME/SwiftBar.app"@' "$DIR/$action.sh" > "$TMP/$version/$action.sh"
+    done
+    cp "$PLUGIN" "$TMP/$version/cenci.5s.sh"
+    bash "$TMP/$version/install.sh"
+    dest="$SWIFTBAR_PLUGIN_DIR/cenci.5s.sh"
+    [ -x "$dest" ] && [ -L "$dest" ] || exit 1
+    [ "$(readlink "$dest")" = "$TMP/$version/cenci.5s.sh" ]
+    [ "$(cat "$HOME/folder")" = "$SWIFTBAR_PLUGIN_DIR" ]
+  done
+  bash "$TMP/one/uninstall.sh" && exit 1
+  [ "$?" -eq 2 ]
+  [ "$(readlink "$dest")" = "$TMP/two/cenci.5s.sh" ]
+  bash "$TMP/two/uninstall.sh"
+  [ ! -L "$dest" ]
+  [ "$(cat "$HOME/folder")" = "$SWIFTBAR_PLUGIN_DIR" ]
+  [ "$(grep -cF -- '-a SwiftBar' "$HOME/opens")" -eq 4 ]
+)
+check_install > "$TMP/install.log" 2>&1
+rc=$?
+if [ "$rc" -ne 0 ]; then cat "$TMP/install.log"; fi
+check "install, update, preserve another release's link, uninstall" "exit=$rc" "exit=0"
 
 echo
 echo "passed: $pass  failed: $fail"

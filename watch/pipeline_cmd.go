@@ -12,14 +12,28 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 )
 
+// A duplicate or empty pin must never turn the invocation into an ordinary
+// attended approval or an unguarded persist.
+type planDigestFlag string
+
+func (d *planDigestFlag) String() string { return string(*d) }
+
+func (d *planDigestFlag) Set(value string) error {
+	if *d != "" || !pipeline.IsPlanFingerprint(value) {
+		return pipeline.ErrAuthorizationUsage
+	}
+	*d = planDigestFlag(value)
+	return nil
+}
+
 // pipelineUsage is the one-line hint printed for every malformed-CLI
 // invocation of `cenci pipeline` (unknown/missing stage, missing/non-numeric
 // id, unrecognized flag, trailing positional, --approve on a non-plan
-// stage, --authorization off the plan stage, beside --approve or with a value
+// stage, invalid --use-authorization, --authorization off the plan stage, beside --approve or with a value
 // outside the closed set, --hold-reason/--hold-match off `--authorization held`
 // or with an invalid value) — exit 2, per docs/cli-conventions.md. The hint
 // never echoes the rejected value.
-const pipelineUsage = "cenci pipeline: usage: cenci pipeline prepare|plan|await-input|execute|review|finalize|reset <id> [--approve | --authorization held|lean|trivial|lean-resumed|lean-decided] [--hold-reason CODE ...] [--hold-match CODE:PATTERN=LOCATION ...] [--state-dir DIR] [--repo PATH]"
+const pipelineUsage = "cenci pipeline: usage: cenci pipeline prepare|plan|await-input|execute|review|finalize|reset <id> [--approve | --use-authorization SHA256 | --authorization held|lean|trivial|lean-resumed|lean-decided [--new-plan-sha256 SHA256]] [--hold-reason CODE ...] [--hold-match CODE:PATTERN=LOCATION ...] [--state-dir DIR] [--repo PATH]"
 
 // pipelineStages are the six valid `cenci pipeline` subcommands: the five
 // stages from the plan's State Machine Design order, plus "await-input"
@@ -95,6 +109,9 @@ func runPipeline(args []string) {
 	fs := flag.NewFlagSet("pipeline "+stage, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	approve := fs.Bool("approve", false, "mark the plan as approved (plan stage only)")
+	var useAuthorization, newPlanSHA planDigestFlag
+	fs.Var(&useAuthorization, "use-authorization", "advance plan or execute using an existing authorization for this SHA-256")
+	fs.Var(&newPlanSHA, "new-plan-sha256", "record the first authorization for these exact plan bytes only")
 	authorization := fs.String("authorization", "", "record the plan's authorization kind: held|lean|trivial|lean-resumed|lean-decided (bare plan stage only; not with --approve)")
 	// Repeatable; every value is validated together by pipeline.CheckAuthorizationOpts.
 	var holdReasons, holdMatches stringSliceFlag
@@ -111,12 +128,18 @@ func runPipeline(args []string) {
 	if *approve && stage != "plan" {
 		pipelineUsageExit()
 	}
-	authorizationSet := false
+	var authorizationSet, approveSet bool
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "authorization" {
 			authorizationSet = true
 		}
+		if f.Name == "approve" {
+			approveSet = true
+		}
 	})
+	if useAuthorization != "" && (approveSet || authorizationSet) {
+		pipelineUsageExit()
+	}
 	// An explicit --authorization must name a persistable kind, on the bare
 	// plan stage only. human is deliberately outside the set: it is written
 	// only by `cenci dispatch approve` or an attended `plan --approve`.
@@ -125,14 +148,16 @@ func runPipeline(args []string) {
 	}
 
 	opts := pipeline.Opts{
-		Stage:         stage,
-		ID:            id,
-		Approve:       *approve,
-		Authorization: *authorization,
-		HoldReasons:   holdReasons,
-		HoldMatches:   holdMatches,
-		RepoRoot:      *repo,
-		StateDir:      *stateDir,
+		Stage:            stage,
+		ID:               id,
+		Approve:          *approve || (stage == "plan" && useAuthorization != ""),
+		UseAuthorization: string(useAuthorization),
+		NewPlanSHA256:    string(newPlanSHA),
+		Authorization:    *authorization,
+		HoldReasons:      holdReasons,
+		HoldMatches:      holdMatches,
+		RepoRoot:         *repo,
+		StateDir:         *stateDir,
 	}
 	// The hold flags are refused here through the engine's own check, so a bad
 	// reason exits 2 before any state is read or written. A refused hold flag's

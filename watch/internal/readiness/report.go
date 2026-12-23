@@ -9,6 +9,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -54,8 +55,8 @@ func (r *Report) finish(merge, fleet bool) {
 	switch {
 	case r.hold != "":
 		r.Mode = "not ready (" + r.hold + ")"
-	case (r.LocalMode == "eligible-automerge" || r.LocalMode == "legacy") && merge && fleet:
-		r.Mode = "eligible-automerge"
+	case (r.LocalMode == setupdefaults.ModeEligibleAutomerge || r.LocalMode == setupdefaults.UnsetEnrollmentMode) && merge && fleet:
+		r.Mode = setupdefaults.ModeEligibleAutomerge
 	default:
 		r.Mode = "PR-only"
 	}
@@ -118,7 +119,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.ImplementAgent = mode.ImplementAgent
 	}
 	r.ModeSource = "dispatch.repos[].mode"
-	if mode.Mode == "legacy" {
+	if mode.Mode == setupdefaults.UnsetEnrollmentMode {
 		r.ModeSource = "legacy (no local mode)"
 	}
 	switch {
@@ -126,7 +127,7 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.check("enrollment", "failed", "dispatch.repos", "repo not enrolled", true, false)
 	case mode.Invalid != "":
 		r.check("local mode", "failed", r.ModeSource, mode.Invalid, true, false)
-	case mode.Mode == "off":
+	case mode.Mode == setupdefaults.ModeOff:
 		r.check("local mode", "configured", r.ModeSource, "local mode off", true, false)
 	default:
 		r.check("local mode", "configured", r.ModeSource, mode.Mode, false, false)

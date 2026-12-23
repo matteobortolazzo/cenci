@@ -2,8 +2,14 @@ package refinerun
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
+	"syscall"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
@@ -26,12 +32,29 @@ type Seams struct {
 	// RunningContainers lists a runtime's running containers
 	// (sandbox.RunningContainerNames).
 	RunningContainers func(ctx context.Context, runtime string) ([]string, error)
-	// Herdr probes a Herdr Core address or terminal name (herdr.Probe).
+	// Herdr probes a Herdr Core address or terminal name (herdr.Probe). Only
+	// legacy (schema 1 and 2) records and the name probe of a dead reserver use
+	// it; a schema 3 run is read through Terminal.
 	Herdr func(ctx context.Context, target string) herdr.Result
+	// Terminal makes one Core get of a terminal address and returns its Core-owned
+	// identity (herdr.Inspect). It is the only Core read of a schema 3 Herdr
+	// classification, and of Confirm's evidence.
+	Terminal func(ctx context.Context, target string) (herdr.Terminal, herdr.Result)
+	// HostProcess reads one host process: its start identity and the Core instance
+	// derived from its parent. The defaults are the Linux and Darwin readers.
+	HostProcess func(pid int) HostState
+	// LaunchEnv reports whether the host process pid, with start identity start,
+	// carries the launch ID in its environment (carries), or is gone (gone). Both
+	// false means unproven: an unreadable, capped or Darwin environment, or no
+	// evidence. Only gone may prove an exit.
+	LaunchEnv func(pid int, start, launchID string) (carries, gone bool)
 	// Process returns a pid's start time and liveness (capacity.ProbeProcess).
 	Process func(pid int) (start string, alive bool)
 	// Now is the clock for the recorded times.
 	Now func() time.Time
+	// NewGeneration mints a reservation's private generation
+	// (sandbox.NewLaunchID: 32 hex characters from crypto/rand).
+	NewGeneration func() (string, error)
 }
 
 func (s Seams) withDefaults() Seams {
@@ -50,13 +73,164 @@ func (s Seams) withDefaults() Seams {
 	if s.Herdr == nil {
 		s.Herdr = herdr.Probe
 	}
+	if s.Terminal == nil {
+		s.Terminal = herdr.Inspect
+	}
+	if s.HostProcess == nil {
+		s.HostProcess = readHostState
+	}
+	if s.LaunchEnv == nil {
+		s.LaunchEnv = readLaunchEnv
+	}
 	if s.Process == nil {
 		s.Process = capacity.ProbeProcess
 	}
 	if s.Now == nil {
 		s.Now = time.Now
 	}
+	if s.NewGeneration == nil {
+		s.NewGeneration = sandbox.NewLaunchID
+	}
 	return s
+}
+
+// HostState is one reading of a host process.
+type HostState struct {
+	// Start is the process's start identity (`<ticks>@<boot id>` on Linux, a UTC
+	// RFC 3339 time on Darwin); empty when it could not be read.
+	Start string
+	// Instance is the Core instance derived from the process's parent
+	// (`<ppid>:<ppid start>`); empty when there is no evidence.
+	Instance string
+	// Gone is true only when the process is positively missing, a zombie or dead.
+	// An unreadable process is neither Gone nor has a Start.
+	Gone bool
+}
+
+// readHostState is the real HostProcess: it reads the process once, and the
+// parent for the instance. A read failure is the zero HostState, never Gone.
+func readHostState(pid int) HostState {
+	info, err := readProc(pid)
+	switch {
+	case errors.Is(err, errNoProcess), err == nil && deadState(info.state):
+		return HostState{Gone: true}
+	case err != nil:
+		return HostState{}
+	}
+	return HostState{Start: info.start, Instance: coreInstance(pid)}
+}
+
+// readLaunchEnv is the real LaunchEnv over launchEnvMatches.
+func readLaunchEnv(pid int, start, launchID string) (carries, gone bool) {
+	switch launchEnvMatches(pid, start, launchID) {
+	case proofYes:
+		return true, false
+	case proofNo:
+		return false, true
+	}
+	return false, false
+}
+
+// reasonChanged is the Unknown reason when the record changed between the
+// snapshot a verdict was reached on and the apply step.
+const reasonChanged = "the run's record changed while it was being checked"
+
+// snapshot reads the key's record under the store lock and releases it, so the
+// probes that classify the record run unlocked. When there is no record and
+// onEmpty is set, onEmpty runs under that same lock (a Reserve writes there).
+func (s *Store) snapshot(name string, k Key, onEmpty func() error) (Record, bool, error) {
+	var rec Record
+	var ok bool
+	err := s.store.WithLock(func() error {
+		var err error
+		if rec, ok, err = s.read(name, k); err != nil || ok || onEmpty == nil {
+			return err
+		}
+		return onEmpty()
+	})
+	return rec, ok, err
+}
+
+// apply acts on the verdict reached about snap. Under the lock it re-reads the
+// key's record and acts only when it is still snap (same launch ID, generation,
+// schema and status). A reservation its own launch confirmed during the probe
+// (confirmedByOwnLaunch) keeps its Starting verdict, built from snap, and
+// nothing is written. Any other record that is gone or differs is kept and the
+// result is Unknown. On a proven exit it deletes the record and, when replace is
+// set (Reserve), writes replace and returns Fresh. A returned Record other than
+// a Fresh one has its generation zeroed.
+func (s *Store) apply(name string, k Key, snap Record, state State, reason string, replace *Record) (Result, error) {
+	public := snap
+	public.Generation = ""
+	res := result(state, reason, public)
+	err := s.store.WithLock(func() error {
+		still, ownConfirmed, err := s.recheck(name, k, snap, state)
+		if err != nil {
+			return err
+		}
+		if ownConfirmed {
+			return nil
+		}
+		if !still {
+			res = result(Unknown, reasonChanged, Record{})
+			return nil
+		}
+		if state != Exited {
+			return nil
+		}
+		if err := s.remove(name); err != nil {
+			res = result(Unknown, "the run exited but its record could not be removed", public)
+			return nil
+		}
+		if replace == nil {
+			return nil
+		}
+		if err := s.write(name, *replace); err != nil {
+			return err
+		}
+		res = result(Fresh, "", *replace)
+		return nil
+	})
+	if err != nil {
+		return unknown(err)
+	}
+	return res, nil
+}
+
+// recheck is the read-only half of apply: it re-reads the key's record and
+// reports whether it is still snap (still), or is snap's own reservation
+// confirmed by its launch while a Starting verdict was being reached on it
+// (ownConfirmed, with still false). A record that is gone or differs is neither.
+// It writes nothing and must be called under the store lock, so apply still
+// checks and deletes under one lock.
+func (s *Store) recheck(name string, k Key, snap Record, state State) (still, ownConfirmed bool, err error) {
+	cur, ok, err := s.read(name, k)
+	if err != nil {
+		return false, false, err
+	}
+	if ok && confirmedByOwnLaunch(cur, snap, state) {
+		return false, true, nil
+	}
+	return ok && sameRun(cur, snap), false, nil
+}
+
+// sameRun reports whether cur is still snap, the record a verdict was reached
+// on.
+func sameRun(cur, snap Record) bool {
+	return cur.LaunchID == snap.LaunchID && cur.Generation == snap.Generation &&
+		cur.Schema == snap.Schema && cur.Status == snap.Status
+}
+
+// confirmedByOwnLaunch reports whether cur is snap's own reservation, confirmed
+// by its launch while a Starting verdict was being reached on it: a current
+// schema reserved snap and a confirmed cur with the same launch ID, generation
+// and schema. That is the winning launch making progress, not a replacement. A
+// legacy schema record (no generation) never qualifies, and neither does any
+// other verdict, so every other change stays Unknown.
+func confirmedByOwnLaunch(cur, snap Record, state State) bool {
+	return state == Starting && snap.Status == StatusReserved && cur.Status == StatusConfirmed &&
+		snap.Schema == schemaVersion && cur.Schema == snap.Schema &&
+		cur.LaunchID == snap.LaunchID && cur.Generation == snap.Generation
 }
 
 // verdict is a three-value answer from one probe: was it proven, disproven or
@@ -81,6 +255,9 @@ func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
 	if rec.Status == StatusReserved {
 		return s.classifyReserved(ctx, rec)
 	}
+	if rec.Backend == BackendHerdr && rec.Schema == schemaVersion {
+		return s.classifyVerified(ctx, rec)
+	}
 	procs := s.launchAlive(ctx, rec)
 	if rec.Backend == BackendHerdr {
 		return classifyHerdr(s.seams.Herdr(ctx, rec.Address), procs)
@@ -88,14 +265,123 @@ func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
 	return s.classifyTmux(rec, procs)
 }
 
+// Reasons of the verified Herdr classifier. Each is fixed: no probed or recorded
+// value reaches one.
+const (
+	reasonTerminalUnreadable = "the run's Herdr terminal cannot be read"
+	reasonNoEvidence         = "the run recorded no terminal evidence to verify, so it cannot be told from a kept shell"
+	reasonUnverified         = "the run's Herdr terminal does not match the evidence recorded for it"
+	reasonProcessChanged     = "the run's terminal process is no longer the recorded one"
+	reasonProcsUnreadable    = "the run's launch processes cannot be read"
+)
+
+// classifyVerified judges a schema 3 confirmed Herdr run with ONE Core get (the
+// Terminal seam) and the host and launch-process evidence recorded at Confirm.
+// A run is Active only when every piece matches (herdr.Match: address, name,
+// created_ms, pid, a live state and the same Core instance), the recorded
+// terminal process still has its recorded start, and a process carries the
+// launch ID. Exited needs the terminal proven gone or replaced (Absent, or an
+// address now naming another name or created_ms, judged from Core's fields
+// alone, so it holds even when the recorded terminal process is gone or
+// reparented and reads with no Core instance) and every process of the launch
+// proven gone: a container probe finding none, or for a host launch the recorded
+// terminal process gone. Every other outcome, and a run that recorded no
+// evidence unless its container proves it dead, is Unknown. The same name and
+// created_ms with an unreadable instance or a gone process is Unknown, never
+// Exited. A reused pid alone never revokes anything, and an unreadable process
+// never proves an exit. For fleet runs Core can retain a finished terminal
+// after its program exits. That case needs a matching identity, a proven dead
+// host process and an empty launch probe in the sandbox.
+func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string) {
+	term, res := s.seams.Terminal(ctx, rec.Address)
+	if res == herdr.Unreachable {
+		return Unknown, reasonTerminalUnreadable
+	}
+	ev := rec.evidence()
+	var (
+		seen  herdr.Verification
+		host  HostState
+		other bool
+	)
+	if res == herdr.Present && !ev.empty() {
+		// Another incarnation of the address is decided from Core's own name and
+		// created_ms alone (the meaning of herdr.VerifyOther), never from the host
+		// read: a gone or reparented terminal process reads with no Core instance,
+		// and the address must still prove to be someone else's.
+		other = term.Name != rec.Name || term.CreatedMs != ev.createdMs
+		if !other {
+			host = s.seams.HostProcess(ev.pid)
+			ident := herdr.Identity{Address: rec.Address, Name: rec.Name, CreatedMs: ev.createdMs, Pid: ev.pid, Instance: ev.instance}
+			seen = herdr.Match(ident, term, host.Instance)
+		}
+	}
+	switch {
+	case res == herdr.Absent || other:
+		switch s.launchProcs(ctx, rec) {
+		case no:
+			return Exited, "the run's Herdr terminal is gone or replaced and no process carries its launch ID"
+		case yes:
+			return Unknown, "a process carries the run's launch ID but its Herdr terminal is gone or replaced"
+		}
+		return Unknown, "the run's Herdr terminal is gone or replaced but its launch processes cannot be proven gone"
+	case res == herdr.Present && ev.empty():
+		return Unknown, reasonNoEvidence
+	case s.fleet && res == herdr.Present && term.State == "finished" && term.Address == rec.Address &&
+		term.Pid == ev.pid && host.Gone && rec.Container != "":
+		// Different names or creation times already took the replacement
+		// branch above. A retained terminal is not an exit on its own.
+		if s.launchProcs(ctx, rec) == no {
+			return Exited, "the terminal program finished and all launch processes are gone"
+		}
+		return Unknown, "the terminal finished but launch processes may remain"
+	case seen != herdr.VerifyVerified:
+		return Unknown, reasonUnverified
+	case host.Gone || host.Start != ev.start:
+		return Unknown, reasonProcessChanged
+	}
+	switch s.launchProcs(ctx, rec) {
+	case yes:
+		return Active, "the run's Herdr terminal, its host process and a process carrying the launch ID match the recorded evidence"
+	case no:
+		return Unknown, "the run's Herdr terminal matches but no process carries its launch ID"
+	}
+	return Unknown, reasonProcsUnreadable
+}
+
+// launchProcs is the three-valued answer to "does a process of this launch
+// remain": the container probe for a sandboxed launch, or for a host launch the
+// environment of the recorded terminal process. Only no proves an exit. A host
+// launch with no recorded evidence has nothing to read, so it is unproven: it can
+// never prove an exit.
+func (s *Store) launchProcs(ctx context.Context, rec Record) verdict {
+	if rec.Container != "" {
+		return s.launchAlive(ctx, rec)
+	}
+	if rec.TerminalPid <= 0 {
+		return unproven
+	}
+	carries, gone := s.seams.LaunchEnv(rec.TerminalPid, rec.TerminalStart, rec.LaunchID)
+	switch {
+	case gone && !carries:
+		return no
+	case carries && !gone:
+		return yes
+	}
+	return unproven
+}
+
 // classifyReserved judges a run that recorded no pane or address yet (P18). A
 // live reserver is still launching. A dead one (pid gone, or its /proc start
 // time changed) may have spawned the window or terminal before it died, so it
-// is released only when nothing named <n>-<workflow> exists (the record's own
-// Name: <n>-refine or <n>-implement).
+// is released only when nothing named by the record's own Name exists: the bare
+// <n>-<workflow> (<n>-refine, <n>-implement) or, for a Herdr PR workflow, the
+// repo-scoped <n>-<workflow>-<8 hex>.
 func (s *Store) classifyReserved(ctx context.Context, rec Record) (State, string) {
 	if !capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
 		return Starting, "the reserving launcher is still running"
+	}
+	if s.fleet {
+		return Unknown, "the launcher exited before confirming this reservation"
 	}
 	if rec.Backend == BackendHerdr {
 		// The name probe can prove a terminal absent only if the launch names
@@ -214,4 +500,202 @@ func (s *Store) launchAlive(ctx context.Context, rec Record) verdict {
 		return unproven
 	}
 	return no
+}
+
+// LaunchMatch is LookupLaunch's answer. Repo, Container and Runtime are set only
+// when Matched, and are all non-empty then. Reason is a fixed, path-free
+// explanation for a no-match and empty for a match; it never echoes a stored or
+// probed value, the launch ID looked up included.
+type LaunchMatch struct {
+	Matched                  bool
+	Reason                   string
+	Repo, Container, Runtime string
+}
+
+// Fixed reasons of a no-match that no classifier or store error words. The
+// classifier's own fixed reasons are returned as they are for a record that is
+// not Active.
+const (
+	reasonNoLaunch         = "no record carries the launch ID"
+	reasonLaunchAmbiguous  = "more than one record carries the launch ID"
+	reasonStoreUnreadable  = "a record in the store could not be read"
+	reasonNotCurrentSchema = "the record is not of the current schema"
+	reasonNoLaunchTarget   = "the record names no repository, container and runtime"
+)
+
+// recordFileName is the name of a record file: Key.fileName's SHA-256 hex and
+// ".json". The store's `.lock` and a writer's temp file never match it.
+var recordFileName = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
+
+// namedRecord is a record with the file name it was read under.
+type namedRecord struct {
+	name string
+	rec  Record
+}
+
+// scan lists the store and reads every record file through the trusted
+// readByName: the readable records in directory order, and one error per record
+// file that cannot be read with certainty. A failed listing can return only some
+// of the names, so it is ErrIO, never a partial scan. It must be called under the
+// store lock, on a store that exists.
+func (s *Store) scan() (recs []namedRecord, unreadable []error, err error) {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil, nil, ErrIO
+	}
+	for _, e := range entries {
+		if !recordFileName.MatchString(e.Name()) {
+			continue
+		}
+		rec, err := s.readByName(e.Name())
+		if err != nil {
+			unreadable = append(unreadable, err)
+			continue
+		}
+		recs = append(recs, namedRecord{name: e.Name(), rec: rec})
+	}
+	return recs, unreadable, nil
+}
+
+// LookupLaunch finds the one record carrying launchID and matches it only when
+// the classifier calls it Active, returning its repository, container and
+// runtime. It is read-only: it never calls apply, so even a record it finds
+// Exited is left in place, and it creates nothing, an absent store included.
+//
+// Every other state is a no-match with a fixed reason: no record, more than one
+// record with the ID (an ambiguity hold, whatever else they are), a record file
+// anywhere in the store that cannot be read with certainty (it could be a broken
+// second claim on the ID), a record of a schema other than the current one, and
+// a record that is not Active. A malformed launchID is ErrInvalid and nothing is
+// scanned. A store error is returned, path-free, with the no-match, for the
+// caller's log; a classifier no-match has no error.
+//
+// IDs are compared in constant time and the scan never stops early. Only the
+// single matching record is probed, with the lock released, and it is re-read
+// under the lock before it matches: a record that vanished, changed or stopped
+// being trustworthy meanwhile is a no-match. The fields returned are the probed
+// snapshot's.
+func (s *Store) LookupLaunch(ctx context.Context, launchID string) (LaunchMatch, error) {
+	if !sandbox.ValidLaunchID(launchID) {
+		return noLaunchMatch(ErrInvalid)
+	}
+	if s.dir == "" {
+		return noLaunchMatch(ErrUnresolved)
+	}
+	// WithLock creates the store; a lookup must not. An absent directory is no
+	// record. Any other failure to stat it (a parent that cannot be searched, a
+	// parent that is not a directory) cannot prove the store empty and must not
+	// reach the lock, so it is an untrusted store. A directory that exists (a
+	// symlink, a wrong owner) is left to the store's own checks.
+	if _, err := os.Lstat(s.dir); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return LaunchMatch{Reason: reasonNoLaunch}, nil
+		}
+		return noLaunchMatch(ErrUntrustedStore)
+	}
+
+	var (
+		recs       []namedRecord
+		unreadable []error
+	)
+	err := s.store.WithLock(func() error {
+		var err error
+		recs, unreadable, err = s.scan()
+		return err
+	})
+	if err != nil {
+		return noLaunchMatch(err)
+	}
+	var found []namedRecord
+	for _, nr := range recs {
+		if subtle.ConstantTimeCompare([]byte(nr.rec.LaunchID), []byte(launchID)) == 1 {
+			found = append(found, nr)
+		}
+	}
+	switch {
+	case len(unreadable) > 0:
+		return LaunchMatch{Reason: reasonStoreUnreadable}, mapErr(unreadable[0])
+	case len(found) == 0:
+		return LaunchMatch{Reason: reasonNoLaunch}, nil
+	case len(found) > 1:
+		return LaunchMatch{Reason: reasonLaunchAmbiguous}, nil
+	}
+
+	snap := found[0]
+	// Refused before any probe: a schema other than the current one is never a
+	// match, however the classifier would judge it.
+	if snap.rec.Schema != schemaVersion {
+		return LaunchMatch{Reason: reasonNotCurrentSchema}, nil
+	}
+	state, reason := s.classify(ctx, snap.rec)
+	if state != Active {
+		return LaunchMatch{Reason: reason}, nil
+	}
+
+	// Read-only re-check through the same trusted read every other path uses, so
+	// any drift in readByName's copy of that gate can only refuse.
+	k := Key{Repo: snap.rec.Repo, Issue: snap.rec.Issue, Workflow: snap.rec.Workflow}
+	changed := false
+	err = s.store.WithLock(func() error {
+		still, _, err := s.recheck(snap.name, k, snap.rec, state)
+		changed = !still
+		return err
+	})
+	if err != nil {
+		return noLaunchMatch(err)
+	}
+	if changed {
+		return LaunchMatch{Reason: reasonChanged}, nil
+	}
+	return activeMatch(snap.rec), nil
+}
+
+// activeMatch is the match for a record the classifier called Active. It never
+// answers with a half-empty target.
+func activeMatch(rec Record) LaunchMatch {
+	if rec.Repo == "" || rec.Container == "" || rec.Runtime == "" {
+		return LaunchMatch{Reason: reasonNoLaunchTarget}
+	}
+	return LaunchMatch{Matched: true, Repo: rec.Repo, Container: rec.Container, Runtime: rec.Runtime}
+}
+
+// noLaunchMatch is a no-match for a store error, with the path-free typed error.
+func noLaunchMatch(err error) (LaunchMatch, error) {
+	err = mapErr(err)
+	return LaunchMatch{Reason: err.Error()}, err
+}
+
+// readByName is read for a file found by listing the store, not by key: the
+// same trusted read, with the file name taken as given and the key its record
+// names required to hash to it. It is the twin of read in record.go (which this
+// file's change may not touch): the Lstat, owner and permission gate and the
+// uid it uses must stay in sync with read's. A file that has gone since the
+// listing is an error, not an absence.
+func (s *Store) readByName(name string) (Record, error) {
+	info, err := os.Lstat(filepath.Join(s.dir, name))
+	if errors.Is(err, fs.ErrNotExist) {
+		return Record{}, ErrIO
+	}
+	if err != nil {
+		return Record{}, ErrUntrustedRecord
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.Mode().IsRegular() || !ok || int(st.Uid) != s.uid() || info.Mode().Perm()&0o022 != 0 {
+		return Record{}, ErrUntrustedRecord
+	}
+	data, exists, err := s.store.ReadFile(name)
+	if err != nil {
+		return Record{}, err
+	}
+	if !exists {
+		return Record{}, ErrIO
+	}
+	rec, err := decodeRecord(data)
+	if err != nil {
+		return Record{}, err
+	}
+	if want, err := (Key{Repo: rec.Repo, Issue: rec.Issue, Workflow: rec.Workflow}).fileName(); err != nil || want != name {
+		return Record{}, ErrKeyMismatch
+	}
+	return rec, nil
 }

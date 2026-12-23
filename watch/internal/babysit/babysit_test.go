@@ -2,10 +2,13 @@ package babysit
 
 import (
 	"bytes"
+	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"os/exec"
@@ -15,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -4824,6 +4828,38 @@ func TestBlocksClose_StaysFailOpenOnEveryStateReadFailure(t *testing.T) {
 	}
 }
 
+// A state directory that lists but cannot be searched (mode 0600) makes every Lstat
+// of its files fail with EACCES. That proves nothing about a file, so it is a plain
+// read error, never a refusal: BlocksClose stays fail-open (no host-wide close hold
+// with a wrong "symlink or foreign owner" reason) and the strict variant's error is
+// not errStateRefused.
+func TestBlocksClose_AnUnsearchableStateDirectoryIsAReadErrorNotARefusal(t *testing.T) {
+	skipAsRoot(t)
+	stubProcessOwned(t, true)
+	dir := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeGuardState(t, dir, blockingGuardState())
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	blocked, reason := BlocksClose("782", "/repo/root", dir)
+	if blocked || reason != "" {
+		t.Errorf("BlocksClose = %v, %q; want (false, \"\") when the state directory cannot be searched", blocked, reason)
+	}
+
+	blocked, reason, err := BlocksCloseStrict("782", "/repo/root", dir)
+	if err == nil {
+		t.Fatalf("BlocksCloseStrict = %v, %q, nil; want a read error", blocked, reason)
+	}
+	if errors.Is(err, errStateRefused) {
+		t.Errorf("BlocksCloseStrict error %q wraps errStateRefused; an Lstat failure is not a refusal", err)
+	}
+}
+
 func TestBlocksCloseStrict_MissingStateDirectoryMeansNothingIsArmed(t *testing.T) {
 	stubProcessOwned(t, true)
 
@@ -4905,20 +4941,21 @@ func TestBlocksCloseStrict_ABlockingMatchOutranksReadErrors(t *testing.T) {
 	}
 }
 
-// Files that are not state, or that vanished mid-pass, are not read errors.
+// Files that are not state are not read errors; a symlink named like a state file is
+// (#1934): the state reader refuses it rather than follow it, so a dangling one is no
+// longer read as a file a Stop just removed, and the worktree is kept.
 func TestBlocksCloseStrict_IgnoresEntriesThatAreNotState(t *testing.T) {
 	tests := []struct {
-		name  string
-		plant func(t *testing.T, dir string)
+		name    string
+		plant   func(t *testing.T, dir string)
+		wantErr string // "" is no error alone
 	}{
 		{name: "supervisor log and temp siblings", plant: func(t *testing.T, dir string) {
 			writeStrictFile(t, dir, "aabbcc-790.log", "supervisor output\n", 0600)
 			writeStrictFile(t, dir, "state-790.json.tmp", "{half written", 0600)
 			writeStrictFile(t, dir, "state-790.json.lock", "4242\n", 0600)
 		}},
-		// A supervisor Stop removes its state file between the listing and the
-		// read; a dangling symlink is that moment held still.
-		{name: "a state file deleted between listing and read", plant: func(t *testing.T, dir string) {
+		{name: "a dangling symlink named like a state file", wantErr: "gone.json", plant: func(t *testing.T, dir string) {
 			if err := os.Symlink(filepath.Join(dir, "removed-by-stop"), filepath.Join(dir, "gone.json")); err != nil {
 				t.Fatal(err)
 			}
@@ -4931,14 +4968,116 @@ func TestBlocksCloseStrict_IgnoresEntriesThatAreNotState(t *testing.T) {
 			tt.plant(t, dir)
 
 			blocked, reason, err := BlocksCloseStrict("782", "/repo/root", dir)
-			if blocked || reason != "" || err != nil {
-				t.Errorf("alone: BlocksCloseStrict = %v, %q, %v; want (false, \"\", nil)", blocked, reason, err)
+			if blocked || reason != "" || (err != nil) != (tt.wantErr != "") || (err != nil && !strings.Contains(err.Error(), tt.wantErr)) {
+				t.Errorf("alone: BlocksCloseStrict = %v, %q, %v; want (false, \"\", an error naming %q)", blocked, reason, err, tt.wantErr)
 			}
 
 			writeGuardState(t, dir, blockingGuardState())
 			blocked, reason, err = BlocksCloseStrict("782", "/repo/root", dir)
 			if err != nil || !blocked || !strings.Contains(reason, "#790") {
 				t.Errorf("beside a blocking state: BlocksCloseStrict = %v, %q, %v; want (true, a reason naming #790, nil)", blocked, reason, err)
+			}
+		})
+	}
+}
+
+// untrustedStatePlants are the ways #1934 makes a babysit state file untrusted. Each
+// writes a valid state of o/r PR 42 recording pid, which a reader that trusted it would
+// act on, in the state directory dir as the file or link the readers find and returns
+// that path.
+func untrustedStatePlants() map[string]func(t *testing.T, dir string, pid int) string {
+	state := func(pid int) State {
+		s := blockingGuardState()
+		s.Repo, s.PID = "o/r", pid
+		return s
+	}
+	chmodTo := func(mode os.FileMode) func(t *testing.T, dir string, pid int) string {
+		return func(t *testing.T, dir string, pid int) string {
+			path := statePath(dir, "o/r", "42")
+			writeStateFile(t, path, state(pid))
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		}
+	}
+	return map[string]func(t *testing.T, dir string, pid int) string{
+		"oversized": func(t *testing.T, dir string, pid int) string {
+			path := statePath(dir, "o/r", "42")
+			b, err := json.Marshal(state(pid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			b = append(b, bytes.Repeat([]byte(" "), maxStateBytes)...)
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		},
+		"a symlink to a valid state": func(t *testing.T, dir string, pid int) string {
+			target := filepath.Join(t.TempDir(), "real.json")
+			writeStateFile(t, target, state(pid))
+			path := statePath(dir, "o/r", "42")
+			if err := os.Symlink(target, path); err != nil {
+				t.Fatal(err)
+			}
+			return path
+		},
+		"group-writable": chmodTo(0o620),
+		"other-writable": chmodTo(0o602),
+	}
+}
+
+// #1934: a state file that is oversized, a symlink or group- or other-writable is
+// refused by the strict worktree guard, which keeps the worktree on every one.
+func TestBlocksCloseStrict_RefusesUntrustedStateFiles(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubProcessOwned(t, true)
+			dir := t.TempDir()
+			path := plant(t, dir, 4242)
+
+			blocked, reason, err := BlocksCloseStrict("782", "/repo/root", dir)
+
+			if blocked || reason != "" || err == nil || !strings.Contains(err.Error(), path) {
+				t.Errorf("BlocksCloseStrict = %v, %q, %v; want (false, \"\", an error naming %s)", blocked, reason, err, path)
+			}
+		})
+	}
+}
+
+// #1985: the fail-open guard holds the close for a refused state file (it may belong to
+// a live supervisor, and a refused file cannot be tied to a ticket) with a path-free
+// reason that says what to do; a readable blocking state is still the reason shown.
+func TestBlocksClose_HoldsTheCloseForARefusedStateFileUnlessAReadableStateBlocksFirst(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubProcessOwned(t, true)
+			dir := t.TempDir()
+			path := plant(t, dir, 4242)
+
+			blocked, reason := BlocksClose("782", "/repo/root", dir)
+
+			if !blocked {
+				t.Fatalf("BlocksClose = false, %q; want true for a refused state file", reason)
+			}
+			for _, want := range []string{"babysit state refused", "remove it by hand"} {
+				if !strings.Contains(reason, want) {
+					t.Errorf("reason %q does not contain %q", reason, want)
+				}
+			}
+			for _, leaked := range []string{dir, path} {
+				if strings.Contains(reason, leaked) {
+					t.Errorf("reason %q names the path %s; it must be path-free", reason, leaked)
+				}
+			}
+
+			readable := blockingGuardState()
+			readable.PR = "791"
+			writeGuardState(t, dir, readable)
+			blocked, reason = BlocksClose("782", "/repo/root", dir)
+			if want := "babysit supervising PR #791, CI not green"; !blocked || reason != want {
+				t.Errorf("beside a blocking state: BlocksClose = %v, %q; want (true, %q)", blocked, reason, want)
 			}
 		})
 	}
@@ -5560,6 +5699,345 @@ func TestStopRepo_ClassifiesFailuresBySentinel(t *testing.T) {
 	})
 }
 
+// #1934: readStateStrict is the one reader every verb, the arm and the scan share. The
+// refusals are pinned directly because the scan's fixed reasons hide the path and the
+// size boundary: a state that is a symlink, group- or other-writable, owned by another
+// uid or over maxStateBytes (4 MiB) is refused with an error naming the path, wrapping
+// errStateRefused and never fs.ErrNotExist; exactly maxStateBytes still reads; a missing
+// path and a corrupt file keep their own classes.
+func TestReadStateStrictRefusesUntrustedFiles(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			path := plant(t, t.TempDir(), 4242)
+
+			s, err := readStateStrict(path)
+
+			if !errors.Is(err, errStateRefused) || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), path) {
+				t.Errorf("readStateStrict = %v, want a refusal that names %s and is not ErrNotExist", err, path)
+			}
+			if s.PID != 0 || s.Repo != "" {
+				t.Errorf("state = %+v, want nothing from a refused file", s)
+			}
+		})
+	}
+
+	t.Run("owned by another user", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		writeStateFile(t, path, blockingGuardState())
+		original := supervisionUID
+		supervisionUID = func() int { return os.Getuid() + 1 }
+		t.Cleanup(func() { supervisionUID = original })
+
+		if _, err := readStateStrict(path); !errors.Is(err, errStateRefused) {
+			t.Errorf("readStateStrict = %v, want a refusal", err)
+		}
+	})
+
+	t.Run("a file of exactly the cap reads and one byte more is refused naming the cap", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		pad := func(n int) []byte {
+			return append([]byte(`{"pr":"42","repo":"o/r"}`), bytes.Repeat([]byte(" "), n-len(`{"pr":"42","repo":"o/r"}`))...)
+		}
+
+		if err := os.WriteFile(path, pad(maxStateBytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if s, err := readStateStrict(path); err != nil || s.Repo != "o/r" {
+			t.Errorf("readStateStrict at the cap = %+v, %v, want it read", s, err)
+		}
+
+		if err := os.WriteFile(path, pad(maxStateBytes+1), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readStateStrict(path)
+		capText := fmt.Sprintf("%d MiB", maxStateBytes>>20)
+		if !errors.Is(err, errStateRefused) || !strings.Contains(err.Error(), capText) || !strings.Contains(err.Error(), path) {
+			t.Errorf("readStateStrict over the cap = %v, want a refusal naming the path and %s", err, capText)
+		}
+	})
+
+	t.Run("a missing path is fs.ErrNotExist, not a refusal", func(t *testing.T) {
+		_, err := readStateStrict(statePath(t.TempDir(), "o/r", "42"))
+		if !errors.Is(err, fs.ErrNotExist) || errors.Is(err, errStateRefused) {
+			t.Errorf("readStateStrict = %v, want fs.ErrNotExist alone", err)
+		}
+	})
+
+	t.Run("a directory is unreadable, not a refusal: the host stop still discards it", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readStateStrict(path)
+		if err == nil || errors.Is(err, errStateRefused) || errors.Is(err, fs.ErrNotExist) || !strings.Contains(err.Error(), path) {
+			t.Errorf("readStateStrict = %v, want a plain error naming the path", err)
+		}
+	})
+
+	t.Run("a corrupt file is a decode error, not a refusal", func(t *testing.T) {
+		path := statePath(t.TempDir(), "o/r", "42")
+		if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := readStateStrict(path)
+		if err == nil || errors.Is(err, errStateRefused) || errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("readStateStrict = %v, want a decode error that is neither a refusal nor ErrNotExist", err)
+		}
+	})
+}
+
+// stateShape sizes saturatedState: how many comment:/review: keys are addressed and
+// pending, how many discussion comments are receipted, and how many pending keys a
+// human attested.
+type stateShape struct{ addressed, pending, receipted, attested int }
+
+// saturatedState builds a State of the given shape with every field filled at full
+// width: 10-digit GitHub ids, 64-hex revisions and nonces, 40-hex head SHAs,
+// 39-character logins and the whole automerge condition chain. Each pending key is
+// also launched, held as untrusted, carried (trusted) by the outstanding review launch
+// and actor-held; each receipted discussion comment is addressed and has a revision, a
+// receipt, an untrusted launch count and a consumed nonce.
+func saturatedState(shape stateShape) State {
+	const idBase = 2_000_000_000
+	reviewKeys := func(offset, n int) []string {
+		out := make([]string, 0, n)
+		for i := 0; i < n; i++ {
+			out = append(out, fmt.Sprintf("%s%d", []string{"comment:", "review:"}[i%2], idBase+offset+i))
+		}
+		return out
+	}
+	hex := func(n, width int) string { return fmt.Sprintf("%0*x", width, n) }
+	login := strings.Repeat("a", 39)
+	at := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+
+	s := State{
+		SchemaVersion: stateSchemaVersion, PR: "99999", Repo: "an-organisation-name/a-long-repository-name",
+		Agent: "claude", Status: "running", UpdatedAt: at, PID: 4194304,
+		AddressedKeys: reviewKeys(0, shape.addressed), PendingKeys: reviewKeys(1_000_000, shape.pending),
+		HeldUntrustedKeys: reviewKeys(1_000_000, shape.pending), ActorHeldKeys: map[string]string{}, ActorAttestations: map[string]actorAttestation{},
+		DiscussionRevisions: map[string]string{}, DiscussionReceipts: map[string]discussionReceipt{},
+		UntrustedLaunchCounts: map[string]int{}, ConsumedReviewNonces: map[string]int64{},
+	}
+	s.LaunchedKeys = slices.Clone(s.PendingKeys)
+	s.ReviewLaunch = &reviewLaunchRecord{
+		Nonce: hex(1, 64), LaunchedAt: at, HeadSHA: hex(2, 40), HeadChecked: true,
+		Keys: slices.Clone(s.PendingKeys), TrustedKeys: slices.Clone(s.PendingKeys),
+	}
+	for i, k := range s.PendingKeys {
+		s.ActorHeldKeys[k] = login
+		if i < shape.attested {
+			s.ActorAttestations[k] = actorAttestation{Actor: login, AttestedAt: at, Source: "cli"}
+		}
+	}
+	for i := 0; i < shape.receipted; i++ {
+		key := fmt.Sprintf("%s%d", discussionKeyPrefix, idBase+2_000_000+i)
+		s.AddressedKeys = append(s.AddressedKeys, key)
+		s.DiscussionRevisions[key] = hex(i, 64)
+		s.DiscussionReceipts[key] = discussionReceipt{
+			CommentID: int64(idBase + 2_000_000 + i), Revision: hex(i, 64), HeadSHA: hex(i, 40),
+			Outcome: receiptOutcomeAddressed, ReceiptCommentID: int64(idBase + 3_000_000 + i), Source: receiptSourceHumanCLI,
+		}
+		s.UntrustedLaunchCounts[key] = 99
+		s.ConsumedReviewNonces[hex(i, 64)] = int64(idBase + 3_000_000 + i)
+	}
+	for _, k := range automergeStageKeys {
+		s.AutomergeConditions = append(s.AutomergeConditions, conditionResult{Key: k, Reached: true, Pass: true})
+	}
+	return s
+}
+
+// #1934 Amendment 2: the 4 MiB read cap (maxStateBytes) must never refuse a file the supervisor itself
+// wrote, or that PR becomes unmanageable (stop refuses an oversize state and leaves it
+// in place). save has no size bound of its own, so the cap holds only because the
+// state's inputs are bounded; this pins that with the real `save` and `readStateStrict`.
+//
+// What bounds the lists today (an addressed comment: or review: key is never pruned,
+// #885, so the page caps are its only bound; the rest is pruned or derived, #1986):
+//   - every comment, review and discussion key is born from a fetchPaged read, which
+//     stops at maxFeedbackPages (10) pages of feedbackPageSize (100): at most 1,000
+//     objects per endpoint (pulls/<pr>/comments, pulls/<pr>/reviews,
+//     issues/<pr>/comments), so at most 3,000 distinct live keys across AddressedKeys
+//     and PendingKeys; LaunchedKeys, HeldUntrustedKeys, ActorHeldKeys and the
+//     outstanding ReviewLaunch only ever hold keys from PendingKeys;
+//   - DiscussionRevisions, DiscussionReceipts and ConsumedReviewNonces are keyed by
+//     discussion comment, so at most 1,000 entries
+//     (the nonces are pruned to the current receipt comments each complete tick, #1539);
+//   - AutomergeConditions holds at most one entry per stage in automergeStageKeys;
+//   - a complete discussion read prunes every addressed `discussion:` key GitHub no
+//     longer reports, with its DiscussionRevisions and DiscussionReceipts entries
+//     (a comment edited so it no longer qualifies counts as no longer reported);
+//     UntrustedLaunchCounts keeps the pruned key's count, so a key GitHub reports
+//     again stays capped (#1539);
+//   - ActorAttestations is derived: reconcileFeedback drops every entry whose key is
+//     in neither PendingKeys nor AddressedKeys, so it never outgrows those lists.
+//
+// Not bounded: an addressed comment: or review: key for a comment GitHub no longer
+// reports stays recorded (#885 holds it under review feedback state unknown), so churn
+// on one PR can add those keys beyond the live ceiling. UntrustedLaunchCounts is never
+// pruned (state.go, #1539, #1986): one entry per discussion key a launch ever carried as
+// untrusted, so it can outgrow the live ceiling too; saturatedState fills it at the
+// live ceiling only. Neither growth is organic, and neither is capped here.
+//
+// Measured with every field full width (see saturatedState): the live ceiling comes to
+// 0.93 MiB (about 0.23 of the 4 MiB cap) with 100 attestations, so the cap has roughly
+// four times that headroom. A new State field or a higher maxFeedbackPages must keep
+// this test green or move the cap.
+func TestSaveNeverWritesAStateReadStateStrictRefuses(t *testing.T) {
+	live := maxFeedbackPages * feedbackPageSize
+	for _, tc := range []struct {
+		name     string
+		shape    stateShape
+		maxBytes int
+	}{
+		// Far past an organic PR: 1,000 addressed and 500 pending comment/review keys,
+		// 100 of them attested, and 500 receipted discussion comments, every field at
+		// once (about 0.10 of the cap when measured). Must stay under a quarter of the cap.
+		{"generous organic worst case", stateShape{addressed: 1000, pending: 500, receipted: 500, attested: 100}, maxStateBytes / 4},
+		// The structural ceiling of live reads: every comment and review the page caps
+		// admit (2,000) pending, every discussion comment (1,000) receipted and
+		// addressed (about 0.23 of the cap when measured). Must stay under a third of the
+		// cap, the headroom the cap was sized for.
+		{"ceiling of the fetch page caps", stateShape{pending: 2 * live, receipted: live, attested: 100}, maxStateBytes / 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := saturatedState(tc.shape)
+			path := statePath(t.TempDir(), want.Repo, want.PR)
+
+			if err := save(path, want); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if info.Size() > int64(tc.maxBytes) {
+				t.Errorf("state is %d bytes, want at most %d (the read cap is %d)", info.Size(), tc.maxBytes, maxStateBytes)
+			}
+
+			got, err := readStateStrict(path)
+			if err != nil {
+				t.Fatalf("readStateStrict refused a state save wrote (%d bytes): %v", info.Size(), err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("state did not round-trip through save and readStateStrict (%d bytes)", info.Size())
+			}
+			t.Logf("%s: %d bytes of %d", tc.name, info.Size(), maxStateBytes)
+		})
+	}
+}
+
+// #1934: stop and status read the same state, so a file the hardened reader refuses
+// must make them fail visibly and leave everything as it was: never the host stop's
+// "unreadable, so remove it" path (that would delete a file that may belong to a live
+// supervisor), never a signal, never a stopped-state rewrite. Only a plain corrupt file
+// keeps the host stop's documented removal (TestStop_HostOutputAndErrorsUnchanged).
+func TestStopAndStatusRefuseAnUntrustedStateFileAndLeaveItInPlace(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			supervisor := startOwnedFixture(t, false)
+			dir, _ := hostStopFixture(t, "o/r", "42")
+			path := plant(t, dir, supervisor.pid)
+			before := snapshotTree(t, dir)
+
+			stops := []struct {
+				name     string
+				call     func() error
+				pathFree bool // the daemon-relayed classes never name a path (#1390 P33)
+			}{
+				{"host Stop", func() error { return Stop("42", dir) }, false},
+				{"StopRepo", func() error { return StopRepo("o/r", "42", dir) }, true},
+				{"StopForwarded", func() error { return StopForwarded("o/r", "42", dir) }, true},
+			}
+			for _, tc := range stops {
+				err := tc.call()
+				if !errors.Is(err, ErrStateUnreadable) {
+					t.Errorf("%s = %v, want ErrStateUnreadable", tc.name, err)
+					continue
+				}
+				if named := strings.Contains(err.Error(), path); named == tc.pathFree {
+					t.Errorf("%s error %q: names the state path = %v, want %v", tc.name, err, named, !tc.pathFree)
+				}
+			}
+			for _, status := range []func(string, string, string) (ipc.BabysitStatus, error){StatusRepo, StatusForwarded} {
+				if st, err := status("o/r", "42", dir); !errors.Is(err, ErrStateUnreadable) || strings.Contains(err.Error(), dir) {
+					t.Errorf("status = %+v, %v, want a path-free ErrStateUnreadable", st, err)
+				}
+			}
+
+			requireStillRunning(t, supervisor)
+			if after := snapshotTree(t, dir); !maps.Equal(before, after) {
+				t.Errorf("the state directory changed: before %v, after %v", before, after)
+			}
+		})
+	}
+}
+
+// A failed Lstat (an unsearchable state directory) keeps BlocksClose fail-open, but
+// stop must keep the possibly live file and fail, not remove it as unreadable.
+func TestStop_AnUnsearchableStateDirectoryKeepsTheFileAndFailsAsUnreadable(t *testing.T) {
+	skipAsRoot(t)
+	dir, path := hostStopFixture(t, "o/r", "42")
+	writeStateFile(t, path, State{Repo: "o/r", PR: "42"})
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	if err = Stop("42", dir); !errors.Is(err, ErrStateUnreadable) {
+		t.Errorf("Stop = %v, want ErrStateUnreadable", err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+		t.Errorf("state file after Stop = %q, %v; want it kept and unchanged", got, err)
+	}
+}
+
+// The arm's error for a state it could not inspect must not promise `stop` removes it.
+func TestReadStrictForRun_AnUnsearchableStateDirectoryDoesNotPromiseStopRemovesTheFile(t *testing.T) {
+	skipAsRoot(t)
+	dir, path := hostStopFixture(t, "o/r", "42")
+	if err := os.Chmod(dir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+
+	_, err := readStrictForRun(path)
+	if err == nil || !strings.Contains(err.Error(), "keeps a file it cannot inspect") || strings.Contains(err.Error(), "removes the file") {
+		t.Errorf("readStrictForRun error = %v, want it to say stop keeps the file", err)
+	}
+}
+
+// #1934: an arm given a relative --dir keeps working and records the absolute path,
+// so the recovery start (which treats a relative recorded directory as gone) can use it.
+func TestArmRecordsAnAbsoluteLaunchDir(t *testing.T) {
+	e := newArmEnv(t)
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var argv []string
+	startSupervisor = func(cmd *exec.Cmd) error { e.started.Add(1); argv = cmd.Args; return nil }
+	o := e.opts()
+	o.Dir = filepath.Join("work", "o-r")
+
+	if res, err := Arm(o); err != nil || res.Outcome != OutcomeConfirmed {
+		t.Fatalf("Arm = %+v, %v; want confirmed", res, err)
+	}
+
+	if got, want := argvOptions(t, argv).Dir, filepath.Join(cwd, "work", "o-r"); got != want {
+		t.Errorf("supervisor --dir = %q, want the absolute %q", got, want)
+	}
+	if _, _, dir := resolveLaunchTarget(Options{Session: "work", Dir: "work/o-r"}); !filepath.IsAbs(dir) {
+		t.Errorf("resolveLaunchTarget dir = %q, want an absolute path", dir)
+	}
+}
+
 // TestStatusRepo_ReportsPersistedStateAndLiveness covers P24: liveness is
 // "has a verified pid", not supervisorLive's broader needs-input/arming rule.
 func TestStatusRepo_ReportsPersistedStateAndLiveness(t *testing.T) {
@@ -5624,6 +6102,249 @@ func TestStatusRepo_CorruptStateIsPathFree(t *testing.T) {
 	if strings.Contains(err.Error(), dir) {
 		t.Errorf("err text %q leaks the state directory", err.Error())
 	}
+}
+
+// -- #1835: forwarded stop/status repository ownership -----------------------
+
+// stateTreeSnapshot reads every regular file under dir (state file, lock and the
+// supervision record) into path -> bytes, so a test can prove a refused request
+// left all of them byte-identical and created nothing.
+func stateTreeSnapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() {
+			out[path] = string(readFileBytes(t, path))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// foreignRepoFixture is a state directory holding PR 42 of "o/r" whose recorded
+// Repo is recordedRepo, supervised by a real owned process, with a lock naming it
+// and a supervision record, so a request that wrongly proceeded would signal the
+// process and rewrite the state, the lock and the record.
+func foreignRepoFixture(t *testing.T, recordedRepo string) (dir string, owner *fixtureProc) {
+	t.Helper()
+	dir = t.TempDir()
+	owner = startOwnedFixture(t, false)
+	path := statePath(dir, "o/r", "42")
+	writeStateFile(t, path, State{PR: "42", Repo: recordedRepo, PID: owner.pid, Status: "running"})
+	writeLock(t, path+".lock", owner.pid)
+	if _, _, err := openSupervision(dir).request("o/r", "42", "process:1:1", selfProc()); err != nil {
+		t.Fatalf("seed supervision record: %v", err)
+	}
+	return dir, owner
+}
+
+// foreignRepoCases are the recorded Repo values that are not the verified
+// repository "o/r": another repository, and a state that records none.
+var foreignRepoCases = []struct{ name, recorded string }{
+	{"another repository", "o/other"},
+	{"no recorded repository", ""},
+}
+
+// requireRepoNotOwned pins the refusal's class and that its text is path-free and
+// names neither the other repository nor the directory.
+func requireRepoNotOwned(t *testing.T, err error, dir, recorded string) {
+	t.Helper()
+	if !errors.Is(err, ErrRepoNotOwned) {
+		t.Fatalf("err = %v, want errors.Is(err, ErrRepoNotOwned)", err)
+	}
+	for _, other := range []error{ErrNoSupervisor, ErrStopFailed, ErrStateUnreadable, ErrSupervisorUnverified} {
+		if errors.Is(err, other) {
+			t.Errorf("a repository refusal must not also classify as %v", other)
+		}
+	}
+	if strings.Contains(err.Error(), dir) || strings.Contains(err.Error(), ".json") {
+		t.Errorf("err text %q names the state path", err.Error())
+	}
+	if recorded != "" && strings.Contains(err.Error(), recorded) {
+		t.Errorf("err text %q leaks the recorded repository", err.Error())
+	}
+}
+
+// TestStopForwarded_RefusesAStateRecordedForAnotherRepo covers P11 for stop: the
+// owner check runs after the state read and before any signal, lock removal,
+// state write or supervision update.
+func TestStopForwarded_RefusesAStateRecordedForAnotherRepo(t *testing.T) {
+	for _, tc := range foreignRepoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, owner := foreignRepoFixture(t, tc.recorded)
+			before := stateTreeSnapshot(t, dir)
+
+			err := StopForwarded("o/r", "42", dir)
+
+			requireRepoNotOwned(t, err, dir, tc.recorded)
+			requireStillRunning(t, owner)
+			if after := stateTreeSnapshot(t, dir); !maps.Equal(before, after) {
+				t.Errorf("state directory changed by a refused stop:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
+// TestStopForwarded_StopsAStateRecordedForTheVerifiedRepo pins the success side:
+// the same fixture with a matching Repo, compared case-insensitively, is stopped.
+func TestStopForwarded_StopsAStateRecordedForTheVerifiedRepo(t *testing.T) {
+	for _, recorded := range []string{"o/r", "O/R"} {
+		t.Run(recorded, func(t *testing.T) {
+			dir, owner := foreignRepoFixture(t, recorded)
+
+			if err := StopForwarded("o/r", "42", dir); err != nil {
+				t.Fatalf("StopForwarded: %v", err)
+			}
+
+			select {
+			case <-owner.done:
+			case <-time.After(5 * time.Second):
+				t.Error("the supervisor was not signalled")
+			}
+			got := mustReadState(t, statePath(dir, "o/r", "42"))
+			if got.Status != "stopped" || got.PID != 0 {
+				t.Errorf("state = status %q pid %d, want stopped with no pid", got.Status, got.PID)
+			}
+		})
+	}
+}
+
+// TestStatusForwarded_RefusesAStateRecordedForAnotherRepo covers P11 for status:
+// no status object comes back for a state the verified repository does not own.
+func TestStatusForwarded_RefusesAStateRecordedForAnotherRepo(t *testing.T) {
+	for _, tc := range foreignRepoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir, owner := foreignRepoFixture(t, tc.recorded)
+			before := stateTreeSnapshot(t, dir)
+
+			got, err := StatusForwarded("o/r", "42", dir)
+
+			requireRepoNotOwned(t, err, dir, tc.recorded)
+			if !reflect.DeepEqual(got, ipc.BabysitStatus{}) {
+				t.Errorf("status = %+v, want no status object", got)
+			}
+			requireStillRunning(t, owner)
+			if after := stateTreeSnapshot(t, dir); !maps.Equal(before, after) {
+				t.Errorf("state directory changed by a refused status:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
+func TestStatusForwarded_ReportsAStateRecordedForTheVerifiedRepo(t *testing.T) {
+	for _, recorded := range []string{"o/r", "O/R"} {
+		t.Run(recorded, func(t *testing.T) {
+			dir, _ := foreignRepoFixture(t, recorded)
+
+			got, err := StatusForwarded("o/r", "42", dir)
+			if err != nil {
+				t.Fatalf("StatusForwarded: %v", err)
+			}
+			if got.PR != 42 || got.Repo != "o/r" || got.Status != "running" || !got.SupervisorLive {
+				t.Errorf("status = %+v, want PR 42 of o/r, running and live", got)
+			}
+		})
+	}
+}
+
+// TestForwardedRepoCheck_KeepsTheOtherFailureClasses pins that the owner check
+// sits after the state read: a missing or corrupt state keeps its own class.
+func TestForwardedRepoCheck_KeepsTheOtherFailureClasses(t *testing.T) {
+	t.Run("missing state is ErrNoSupervisor", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := StopForwarded("o/r", "42", dir); !errors.Is(err, ErrNoSupervisor) {
+			t.Errorf("StopForwarded err = %v, want errors.Is(err, ErrNoSupervisor)", err)
+		}
+		if _, err := StatusForwarded("o/r", "42", dir); !errors.Is(err, ErrNoSupervisor) {
+			t.Errorf("StatusForwarded err = %v, want errors.Is(err, ErrNoSupervisor)", err)
+		}
+	})
+	t.Run("corrupt state is ErrStateUnreadable and kept", func(t *testing.T) {
+		dir := t.TempDir()
+		path := statePath(dir, "o/r", "42")
+		if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := StopForwarded("o/r", "42", dir); !errors.Is(err, ErrStateUnreadable) {
+			t.Errorf("StopForwarded err = %v, want errors.Is(err, ErrStateUnreadable)", err)
+		}
+		if _, err := StatusForwarded("o/r", "42", dir); !errors.Is(err, ErrStateUnreadable) {
+			t.Errorf("StatusForwarded err = %v, want errors.Is(err, ErrStateUnreadable)", err)
+		}
+		if got := string(readFileBytes(t, path)); got != "{not json" {
+			t.Errorf("corrupt state changed to %q", got)
+		}
+	})
+}
+
+// TestHostStopAndStatus_DoNotApplyTheForwardedRepoCheck covers P12: with
+// CENCI_SANDBOX unset the host CLI (Stop, StatusWith) and the daemon-facing
+// StopRepo/StatusRepo keep acting on a state whose recorded Repo differs.
+func TestHostStopAndStatus_DoNotApplyTheForwardedRepoCheck(t *testing.T) {
+	t.Run("host Stop stops it", func(t *testing.T) {
+		dir, path := hostStopFixture(t, "o/r", "42")
+		writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+
+		done := captureStdout(t)
+		err := Stop("42", dir)
+		out := done()
+
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if out != "Stopped babysitting PR #42.\n" {
+			t.Errorf("stdout = %q", out)
+		}
+		if got := mustReadState(t, path); got.Status != "stopped" {
+			t.Errorf("state Status = %q, want stopped", got.Status)
+		}
+	})
+
+	t.Run("host StatusWith reports it", func(t *testing.T) {
+		dir, path := hostStopFixture(t, "o/r", "42")
+		writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+
+		done := captureStdout(t)
+		err := StatusWith("42", dir, true)
+		out := done()
+
+		if err != nil {
+			t.Fatalf("StatusWith: %v", err)
+		}
+		if !strings.Contains(out, `"status":"running"`) {
+			t.Errorf("stdout = %q, want a status object reporting running", out)
+		}
+	})
+
+	t.Run("StopRepo stops it", func(t *testing.T) {
+		dir := t.TempDir()
+		path := statePath(dir, "o/r", "42")
+		writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+		if err := StopRepo("o/r", "42", dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+		if got := mustReadState(t, path); got.Status != "stopped" {
+			t.Errorf("state Status = %q, want stopped", got.Status)
+		}
+	})
+
+	t.Run("StatusRepo reports it", func(t *testing.T) {
+		dir := t.TempDir()
+		writeStateFile(t, statePath(dir, "o/r", "42"), State{PR: "42", Repo: "o/other", Status: "running"})
+		got, err := StatusRepo("o/r", "42", dir)
+		if err != nil {
+			t.Fatalf("StatusRepo: %v", err)
+		}
+		if got.Status != "running" {
+			t.Errorf("status = %+v, want running", got)
+		}
+	})
 }
 
 // -- #1390 P9: attention launch reasons are plain labels ---------------------
@@ -6133,6 +6854,42 @@ func TestTickDiscussionTruncatedReadHoldsWithoutDiscussionMutation(t *testing.T)
 	}
 }
 
+// An incomplete read could turn a comment it never reached into a deletion, so an
+// addressed discussion key the page leaves out keeps its AddressedKeys,
+// DiscussionRevisions and DiscussionReceipts entries: only a complete read prunes.
+func TestTickDiscussionTruncatedReadKeepsADeletedAddressedKey(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	var calls [][]string
+	withCommands(t, automergeOnResponses(), &calls)
+	withReviewSeams(t, testLaunchAt, testWrongNonce)
+	page := []string{}
+	for id := int64(100); len(page) < feedbackPageSize; id++ {
+		page = append(page, humanComment(id, "filler"))
+	}
+	serveDiscussionBody(t, jsonArray(page...), nil)
+	s := reviewState()
+	rev := bodyRevision(humanBody)
+	receipt := discussionReceipt{CommentID: 9, Revision: rev, Outcome: "addressed", Source: receiptSourceReceipt}
+	s.AddressedKeys = []string{"discussion:9"}
+	s.DiscussionRevisions = map[string]string{"discussion:9": rev}
+	s.DiscussionReceipts = map[string]discussionReceipt{"discussion:9": receipt}
+
+	tickOK(t, &s)
+
+	if s.AutomergeReason != reasonDiscussionReadTruncated {
+		t.Errorf("AutomergeReason = %q, want %q", s.AutomergeReason, reasonDiscussionReadTruncated)
+	}
+	if !reflect.DeepEqual(s.AddressedKeys, []string{"discussion:9"}) || len(s.PendingKeys) != 0 {
+		t.Errorf("addressed/pending = %v/%v, want discussion:9 still addressed", s.AddressedKeys, s.PendingKeys)
+	}
+	if !reflect.DeepEqual(s.DiscussionRevisions, map[string]string{"discussion:9": rev}) {
+		t.Errorf("DiscussionRevisions = %v, want discussion:9 kept at %s", s.DiscussionRevisions, rev)
+	}
+	if !reflect.DeepEqual(s.DiscussionReceipts, map[string]discussionReceipt{"discussion:9": receipt}) {
+		t.Errorf("DiscussionReceipts = %v, want discussion:9's receipt kept", s.DiscussionReceipts)
+	}
+}
+
 // AC: a valid receipt addresses exactly the keys it lists with addressed or
 // no-action; the state records the evidence and the nonce is consumed.
 func TestTickDiscussionValidReceiptAddressesTheListedKey(t *testing.T) {
@@ -6363,8 +7120,8 @@ func TestTickDiscussionEqualTimestampsOnDifferentTicksAreBothDetected(t *testing
 }
 
 // Edge cases: a deleted pending key holds as unknown; a deleted addressed key is
-// a no-op; bot comments and cenci-banner comments never become keys; a PR with no
-// discussion is quiet and skips the pane probe.
+// pruned with no hold; bot comments and cenci-banner comments never become keys; a
+// PR with no discussion is quiet and skips the pane probe.
 func TestTickDiscussionDeletedExcludedAndQuietCases(t *testing.T) {
 	t.Run("a deleted pending key holds as unknown", func(t *testing.T) {
 		withFleetAutomergeEnabled(t, true)
@@ -6377,7 +7134,7 @@ func TestTickDiscussionDeletedExcludedAndQuietCases(t *testing.T) {
 			t.Errorf("reason %q pending %v, want %q with the key still pending", s.AutomergeReason, s.PendingKeys, reasonReviewStateUnknown)
 		}
 	})
-	t.Run("a deleted addressed key is a no-op", func(t *testing.T) {
+	t.Run("a deleted addressed key is pruned with no hold", func(t *testing.T) {
 		withFleetAutomergeEnabled(t, true)
 		var calls [][]string
 		withCommands(t, automergeOnResponses(), &calls)
@@ -6386,8 +7143,11 @@ func TestTickDiscussionDeletedExcludedAndQuietCases(t *testing.T) {
 		s.AddressedKeys = []string{"discussion:11"}
 		s.DiscussionRevisions = map[string]string{"discussion:11": bodyRevision(humanBody)}
 		tickOK(t, &s)
-		if !reflect.DeepEqual(s.AddressedKeys, []string{"discussion:11"}) || len(s.PendingKeys) != 0 || !hasCondition(s.AutomergeConditions, "review", true) {
-			t.Errorf("addressed %v pending %v review-stage conditions %v, want no hold", s.AddressedKeys, s.PendingKeys, s.AutomergeConditions)
+		if len(s.AddressedKeys) != 0 || len(s.PendingKeys) != 0 || !hasCondition(s.AutomergeConditions, "review", true) {
+			t.Errorf("addressed %v pending %v review-stage conditions %v, want the key pruned and no hold", s.AddressedKeys, s.PendingKeys, s.AutomergeConditions)
+		}
+		if _, ok := s.DiscussionRevisions["discussion:11"]; ok {
+			t.Errorf("DiscussionRevisions = %v, want discussion:11 pruned with its addressed key", s.DiscussionRevisions)
 		}
 	})
 	t.Run("bot and banner comments never become keys", func(t *testing.T) {
@@ -7038,10 +7798,93 @@ func TestLiveSupervisors_ACorruptFileCountsTowardTheTotalOnly(t *testing.T) {
 	}
 }
 
+// #1985: an unreadable file whose name is `<12 hex>-<pr>.json` is attributed to the
+// repo that hashes to its prefix through RepoCount, on top of the live ByRepo count and
+// never as ByRepo or Live; any other name stays in the host total alone.
+func TestLiveSupervisors_AnUnreadableWellFormedNameCountsInRepoCountAndOtherNamesDoNot(t *testing.T) {
+	stubLivePID(t)
+	dir := t.TempDir()
+	writeLiveState(t, dir, State{Repo: "acme/widgets", PR: "1", PID: liveTestPID, Status: "running"})
+	wellFormed := statePath(dir, "acme/widgets", "5")
+	hash := strings.TrimSuffix(filepath.Base(wellFormed), "-5.json")
+	names := []string{
+		filepath.Base(wellFormed),
+		"corrupt.json",
+		hash + "-05.json",
+		hash + "-0.json",
+		hash + "-x.json",
+		hash + ".json",
+		strings.ToUpper(hash) + "-5.json",
+		hash[:11] + "-5.json",
+		hash + "0-5.json",
+	}
+	for _, name := range names {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("{not json"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got, err := LiveSupervisors(dir)
+	if err != nil {
+		t.Fatalf("LiveSupervisors: %v", err)
+	}
+	if want := 1 + len(names); got.Total != want {
+		t.Errorf("Total = %d, want %d (the live state plus every unreadable file)", got.Total, want)
+	}
+	if want := map[string]int{"acme/widgets": 1}; !maps.Equal(got.ByRepo, want) {
+		t.Errorf("ByRepo = %v, want %v -- unreadable files are never live supervisors", got.ByRepo, want)
+	}
+	if n := got.RepoCount("acme/widgets"); n != 2 {
+		t.Errorf("RepoCount(acme/widgets) = %d, want 2 (one live plus the one well-formed unreadable name)", n)
+	}
+	if n := got.RepoCount("other/repo"); n != 0 {
+		t.Errorf("RepoCount(other/repo) = %d, want 0", n)
+	}
+	if got.Live("acme/widgets", "5") {
+		t.Error("Live(acme/widgets, 5) = true for an unreadable file")
+	}
+}
+
+// #1985: RepoCount matches an unreadable file when the exact or the lower-cased
+// spelling of the repo hashes to its name prefix; one hashed from another spelling is
+// in the host total alone.
+func TestLiveSupervisors_RepoCountMatchesTheExactOrLowerCasedSpellingOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name, hashedFrom, asked string
+		want                    int
+	}{
+		{"the same lower-case spelling counts once", "acme/widgets", "acme/widgets", 1},
+		{"a lower-cased file matches a mixed-case ask", "acme/widgets", "Acme/Widgets", 1},
+		{"an exact mixed-case spelling matches itself", "Acme/Widgets", "Acme/Widgets", 1},
+		{"another spelling is not matched", "ACME/WIDGETS", "Acme/Widgets", 0},
+		{"a mixed-case file does not match the lower-cased ask", "Acme/Widgets", "acme/widgets", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubLivePID(t)
+			dir := t.TempDir()
+			if err := os.WriteFile(statePath(dir, tc.hashedFrom, "5"), []byte("{not json"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := LiveSupervisors(dir)
+			if err != nil {
+				t.Fatalf("LiveSupervisors: %v", err)
+			}
+			if got.Total != 1 {
+				t.Errorf("Total = %d, want 1 whatever the spelling", got.Total)
+			}
+			if n := got.RepoCount(tc.asked); n != tc.want {
+				t.Errorf("RepoCount(%q) = %d, want %d for a file hashed from %q", tc.asked, n, tc.want, tc.hashedFrom)
+			}
+		})
+	}
+}
+
 // Only *.json entries are state; a lock, a log or a stray temp file that holds a
-// live-looking state is ignored, and an entry that vanishes between the listing
-// and the read (a dangling link stands in for the race) is skipped, not counted.
-func TestLiveSupervisors_IgnoresNonStateEntriesAndSkipsVanishedOnes(t *testing.T) {
+// live-looking state is ignored. A symlink named like a state file is refused, not
+// followed (#1934), so it counts as one unreadable file toward the host total and
+// never as a vanished entry.
+func TestLiveSupervisors_IgnoresNonStateEntriesAndCountsALinkAsUnreadable(t *testing.T) {
 	stubLivePID(t)
 	dir := t.TempDir()
 	liveState := State{Repo: "acme/widgets", PR: "1", PID: liveTestPID, Status: "running"}
@@ -7063,8 +7906,32 @@ func TestLiveSupervisors_IgnoresNonStateEntriesAndSkipsVanishedOnes(t *testing.T
 	if err != nil {
 		t.Fatalf("LiveSupervisors: %v", err)
 	}
-	if got.Total != 1 || !maps.Equal(got.ByRepo, map[string]int{"acme/widgets": 1}) {
-		t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, want only the one real live state", got.ByRepo, got.Total)
+	if got.Total != 2 || !maps.Equal(got.ByRepo, map[string]int{"acme/widgets": 1}) {
+		t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, want the one real live state plus the link counted as unreadable", got.ByRepo, got.Total)
+	}
+}
+
+// #1934: every untrusted state file counts toward the host total as one unreadable
+// state and never toward a repo, so the arm cap stays fail-closed.
+func TestLiveSupervisors_CountsAnUntrustedStateFileAsUnreadable(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubLivePID(t)
+			dir := t.TempDir()
+			plant(t, dir, liveTestPID)
+
+			got, err := LiveSupervisors(dir)
+
+			if err != nil || got.Total != 1 || len(got.ByRepo) != 0 || got.Live("o/r", "42") {
+				t.Errorf("LiveSupervisors = {ByRepo:%v Total:%d}, %v; want one unreadable file counted to the total alone, never as live", got.ByRepo, got.Total, err)
+			}
+			if n := got.RepoCount("o/r"); n != 1 {
+				t.Errorf("RepoCount(o/r) = %d, want 1 (the file name hashes to o/r)", n)
+			}
+			if n := got.RepoCount("o/other"); n != 0 {
+				t.Errorf("RepoCount(o/other) = %d, want 0", n)
+			}
+		})
 	}
 }
 
@@ -7258,6 +8125,15 @@ func TestArmRefusedWhenStoppedBeforeTheChildConfirms(t *testing.T) {
 func TestArmPendingThenLateConfirmationIsConfirmedForTheSameGeneration(t *testing.T) {
 	e := newArmEnv(t)
 	e.realWait()
+	// The fake startSupervisor leaves the child at pid 0, which status reads as gone
+	// (#1798). Record a live child (this process) before the real wait, the way the
+	// parent records the supervisor it spawned.
+	awaitConfirmation = func(sup *supervisionStore, repo, pr string, gen int64, cmd *exec.Cmd) waitResult {
+		if err := sup.spawned(repo, pr, gen, selfProc()); err != nil {
+			t.Errorf("record the live child: %v", err)
+		}
+		return defaultAwaitConfirmation(sup, repo, pr, gen, cmd)
+	}
 
 	res, err := e.arm()
 	if res.Outcome != OutcomePending || res.Generation != 1 || err == nil {
@@ -7268,8 +8144,8 @@ func TestArmPendingThenLateConfirmationIsConfirmedForTheSameGeneration(t *testin
 			t.Errorf("error = %q, want it to contain %q", err, want)
 		}
 	}
-	if st, serr := StatusRepo("o/r", "42", e.dir); serr != nil || st.Supervision == nil || st.Supervision.State != supPending {
-		t.Fatalf("status before the confirmation = %+v, %v; want supervision pending", st.Supervision, serr)
+	if st, serr := StatusRepo("o/r", "42", e.dir); serr != nil || st.Status != "arming" || st.Supervision == nil || st.Supervision.State != supPending {
+		t.Fatalf("status before the confirmation = %+v (supervision %+v), %v; want an arming status with supervision pending", st, st.Supervision, serr)
 	}
 
 	if cerr := e.sup().confirm("o/r", "42", 1, selfProc()); cerr != nil {
@@ -7381,11 +8257,16 @@ func TestStatusSupervisionKeyOmittedWithoutARecordAndReportedWithOne(t *testing.
 	}
 }
 
-// P6: a pending or refused arm is reported even though no state file exists; a
-// confirmed or stopped record without one stays "no supervisor found".
+// P6: a pending or refused arm is reported even though no state file exists.
+// Only an explicitly stopped record with no lock can establish absence.
 func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 	e := newArmEnv(t)
 	e.seed(false)
+	// A pending record reads pending only while its child is live (#1798): pid 0 is
+	// gone, so record this process as the child.
+	if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
+		t.Fatal(err)
+	}
 	if err := e.sup().markPending("o/r", "42", 1); err != nil {
 		t.Fatal(err)
 	}
@@ -7404,14 +8285,64 @@ func TestStatusReportsPendingAndRefusedArmsWithoutAStateFile(t *testing.T) {
 
 	other := newArmEnv(t)
 	other.seed(true)
-	if _, err := StatusRepo("o/r", "42", other.dir); !errors.Is(err, ErrNoSupervisor) {
-		t.Errorf("confirmed record, no state file: err = %v, want ErrNoSupervisor", err)
+	for _, status := range []func(string, string, string) (ipc.BabysitStatus, error){StatusRepo, StatusForwarded} {
+		if _, err := status("o/r", "42", other.dir); !errors.Is(err, ErrSupervisorUnverified) || strings.Contains(err.Error(), other.dir) {
+			t.Errorf("confirmed record, no state file: err = %v, want path-free ErrSupervisorUnverified", err)
+		}
 	}
 	if err := other.sup().stop("o/r", "42", 1, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := StatusRepo("o/r", "42", other.dir); !errors.Is(err, ErrNoSupervisor) {
 		t.Errorf("stopped record, no state file: err = %v, want ErrNoSupervisor", err)
+	}
+
+	// #1798 Edge 2: a stale record without state is still relevant to
+	// recovery. Do not lose that information by reporting absence.
+	gone := newArmEnv(t)
+	gone.seed(true)
+	fake := stubSupervisionProbe(t)
+	fake.set(os.Getpid(), probeAnswer{})
+	if st, err := StatusRepo("o/r", "42", gone.dir); err != nil || st.Status != "stopped" || st.SupervisorLive || st.Supervision == nil || st.Supervision.State != supStale {
+		t.Errorf("confirmed record with a gone owner, no state file: status = %+v, %v, want stale", st, err)
+	}
+}
+
+func TestStatusMissingStateWithUnverifiableOwnership(t *testing.T) {
+	for _, tc := range []string{"unreadable record", "malformed lock", "dangling state link"} {
+		t.Run(tc, func(t *testing.T) {
+			e := newArmEnv(t)
+			if err := os.MkdirAll(e.dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			path := statePath(e.dir, "o/r", "42")
+			want := ErrSupervisorUnverified
+			switch tc {
+			case "unreadable record":
+				e.seed(true)
+				path = e.recordPath()
+			case "malformed lock":
+				path += ".lock"
+			case "dangling state link":
+				want = ErrStateUnreadable
+				if err := os.Symlink("missing", path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc != "dangling state link" {
+				if err := os.WriteFile(path, []byte("malformed"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, status := range []func(string, string, string) (ipc.BabysitStatus, error){StatusRepo, StatusForwarded} {
+				if _, err := status("o/r", "42", e.dir); !errors.Is(err, want) || strings.Contains(err.Error(), e.dir) {
+					t.Errorf("got %v, want path-free %v", err, want)
+				}
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Fatalf("status changed ownership evidence: %v", err)
+			}
+		})
 	}
 }
 
@@ -7576,6 +8507,1579 @@ func TestSupervisorConfirmsBeforeAnyGhCallOnlyWithTheHandoffEnv(t *testing.T) {
 			}
 			if _, err := os.Stat(filepath.Join(e.dir, supervisionDirName)); !os.IsNotExist(err) {
 				t.Errorf("a supervisor without the handoff env created a supervision store (stat err %v)", err)
+			}
+		})
+	}
+}
+
+// -- #1786: the daemon-written record, parent-bound adoption -------------------
+
+const forwardedLaunchID = "0123456789abcdef0123456789abcdef"
+
+// forwardedParent is the process an arming child started by the daemon sees as its
+// parent. The test process's own parent is live and is not this process.
+func forwardedParent() procID { return procOf(os.Getppid()) }
+
+// adoptionEnv is newArmEnv with the parent seam pinned to parent, gh calls
+// recorded, and a requested record seeded the way the daemon writes it.
+type adoptionEnv struct {
+	*armEnv
+	ghCalls []string
+	seeded  supervisionRecord
+}
+
+// newAdoptionEnv seeds the record the way the daemon leaves it once it recorded the
+// child it started (#1888): this process is that child, so the arm under test is the
+// one the record names.
+func newAdoptionEnv(t *testing.T, requester, parent procID, origin string) *adoptionEnv {
+	t.Helper()
+	return newAdoptionEnvChild(t, requester, parent, origin, selfProc())
+}
+
+// newAdoptionEnvChild is newAdoptionEnv with the record's child set to child; the
+// zero child leaves the record as the daemon writes it before it records the child.
+func newAdoptionEnvChild(t *testing.T, requester, parent procID, origin string, child procID) *adoptionEnv {
+	t.Helper()
+	e := &adoptionEnv{armEnv: newArmEnv(t)}
+	e.mkdir()
+	_, seeded, err := e.sup().request("o/r", "42", origin, requester)
+	if err != nil {
+		t.Fatalf("seed the daemon's record: %v", err)
+	}
+	if child != (procID{}) {
+		if err := e.sup().spawned("o/r", "42", seeded.Generation, child); err != nil {
+			t.Fatalf("seed the daemon's record of its child: %v", err)
+		}
+	}
+	e.seeded = seeded
+	inner := execGh
+	execGh = func(args ...string) (string, string, error) {
+		e.ghCalls = append(e.ghCalls, strings.Join(args[:min(2, len(args))], " "))
+		return inner(args...)
+	}
+	originalParent := supervisionParent
+	supervisionParent = func() procID { return parent }
+	t.Cleanup(func() { supervisionParent = originalParent })
+	return e
+}
+
+// Q&A 1: the arming child started by the daemon takes over the daemon's requested
+// record (same generation, same origin) when the daemon is its live parent. It
+// still resolves the repo and the PR with gh and goes through requestAdopting().
+func TestRun_DaemonChildAdoptsItsParentsRequestedRecord(t *testing.T) {
+	parent := forwardedParent()
+	origin := originOf(forwardedLaunchID, procID{})
+	e := newAdoptionEnv(t, parent, parent, origin)
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want confirmed at the daemon's generation %d", res, err, e.seeded.Generation)
+	}
+	rec := e.requireRecord(supConfirmed, e.seeded.Generation)
+	if rec.Origin != origin {
+		t.Errorf("origin = %q, want the daemon's %q kept", rec.Origin, origin)
+	}
+	if rec.Requester != selfProc() {
+		t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, selfProc())
+	}
+	if !slices.Equal(e.ghCalls, []string{"repo view", "pr view"}) {
+		t.Errorf("gh calls = %v, want the repo lookup and the PR view, as before", e.ghCalls)
+	}
+	if e.started.Load() != 1 {
+		t.Errorf("supervisors started = %d, want 1", e.started.Load())
+	}
+}
+
+// P33: what adopting the daemon's record costs the arming child, measured at the
+// seams (docs/babysit.md cites it). It adds no gh call over a host arm (the repo
+// lookup and the PR view, as before) and no extra process start, and the probes
+// are the adoption's own: the parent's identity, this process and the confirmed
+// owner's liveness reads.
+func TestRun_DaemonChildAdoptionCosts(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnv(t, parent, parent, originOf(forwardedLaunchID, procID{}))
+	var probes int
+	restore := SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		probes++
+		return capacity.ProbeProcess(pid)
+	})
+	t.Cleanup(restore)
+
+	if res, err := e.arm(); err != nil || res.Outcome != OutcomeConfirmed {
+		t.Fatalf("Arm = %+v, %v", res, err)
+	}
+
+	// Four probes: this process's identity for the request, the parent's identity for
+	// the adoption, the confirming fake's own identity (it plays the supervisor) and
+	// the one owner-liveness read that sees the confirmation. Binding the adoption to
+	// the recorded child (#1888) adds none: adoptable compares the record's child with
+	// the identity this process already read for the request, and a record that names
+	// the child never enters the bounded re-read.
+	const wantProbes = 4
+	if len(e.ghCalls) != 2 || e.started.Load() != 1 || probes != wantProbes {
+		t.Errorf("gh calls %v, starts %d, probes %d; want 2 gh calls, 1 start and %d probes", e.ghCalls, e.started.Load(), probes, wantProbes)
+	}
+}
+
+// Q&A 1, #1888: every other record is classified as before. A record is adopted only
+// when it is requested, requested by this process's live parent, from a launch
+// origin, names this process as its child and is inside the arming grace; a zero
+// parent never adopts. Every in-flight answer is immediate: a record that cannot be
+// the daemon's, or that already names another process, is never waited on. The rows
+// whose record names no child prove it is the parent and origin rules, not the
+// child, that keep the arm from the bounded re-read.
+func TestRun_RecordRequestedByANonParentIsInFlight(t *testing.T) {
+	parent := forwardedParent()
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	// Another process: the next pid, with this process's own start time, so only the
+	// pid tells it from this process.
+	otherChild := procID{PID: os.Getpid() + 1, Start: selfProc().Start}
+	for _, tc := range []struct {
+		name       string
+		origin     string
+		seedParent procID // the parent seam
+		noChild    bool   // the record names no child, as before the daemon records it
+		setup      func(t *testing.T, e *adoptionEnv)
+		wantOut    string
+		wantGen    int64
+		// wantChild, when set, is the child the row seeded: an in-flight arm must leave
+		// the record naming it. The zero value is a row that seeds no such child.
+		wantChild procID
+	}{
+		{name: "requested by someone else", origin: launchOrigin, seedParent: procID{PID: parent.PID, Start: parent.Start + "9"}, noChild: true, wantOut: OutcomePending, wantGen: 1},
+		{name: "a zero parent", origin: launchOrigin, seedParent: procID{}, noChild: true, wantOut: OutcomePending, wantGen: 1},
+		{name: "a host arm's process origin", origin: originOf("", parent), seedParent: parent, noChild: true, wantOut: OutcomePending, wantGen: 1},
+		{name: "child names another process", origin: launchOrigin, seedParent: parent, wantOut: OutcomePending, wantGen: 1, wantChild: otherChild,
+			setup: func(t *testing.T, e *adoptionEnv) {
+				if err := e.sup().spawned("o/r", "42", 1, otherChild); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "child names this process", origin: launchOrigin, seedParent: parent, wantOut: OutcomeConfirmed, wantGen: 1,
+			setup: func(t *testing.T, e *adoptionEnv) {
+				if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "a pending record", origin: launchOrigin, seedParent: parent, wantOut: OutcomePending, wantGen: 1,
+			setup: func(t *testing.T, e *adoptionEnv) {
+				if err := e.sup().spawned("o/r", "42", 1, selfProc()); err != nil {
+					t.Fatal(err)
+				}
+				if err := e.sup().markPending("o/r", "42", 1); err != nil {
+					t.Fatal(err)
+				}
+			}},
+		{name: "outside the arming grace", origin: launchOrigin, seedParent: parent, wantOut: OutcomeConfirmed, wantGen: 2,
+			setup: func(t *testing.T, _ *adoptionEnv) {
+				original := supervisionNow
+				later := original().Add(armingLivenessGrace + time.Second)
+				supervisionNow = func() time.Time { return later }
+				t.Cleanup(func() { supervisionNow = original })
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			child := selfProc()
+			if tc.noChild {
+				child = procID{}
+			}
+			e := newAdoptionEnvChild(t, parent, tc.seedParent, tc.origin, child)
+			if tc.setup != nil {
+				tc.setup(t, e)
+			}
+
+			began := time.Now()
+			res, err := e.arm()
+			elapsed := time.Since(began)
+
+			if res.Outcome != tc.wantOut || res.Generation != tc.wantGen {
+				t.Fatalf("Arm = %+v, %v; want %s at generation %d", res, err, tc.wantOut, tc.wantGen)
+			}
+			if tc.wantOut == OutcomePending {
+				if res.Reason != reasonArmInFlight || e.started.Load() != 0 {
+					t.Errorf("reason %q, supervisors started %d; want an in-flight pending and no start", res.Reason, e.started.Load())
+				}
+				rec, exists, readErr := e.sup().read("o/r", "42")
+				if readErr != nil || !exists || rec.Generation != 1 || rec.Requester != parent {
+					t.Errorf("record = %+v (exists %v, err %v), want generation 1 with its original requester untouched", rec, exists, readErr)
+				}
+				if tc.wantChild != (procID{}) && (rec.Child.PID != tc.wantChild.PID || rec.Child.Start != tc.wantChild.Start) {
+					t.Errorf("record child = %+v, want the seeded child %+v left unchanged", rec.Child, tc.wantChild)
+				}
+				// The answer is immediate: nothing here is the daemon's child still to
+				// be recorded, so the bounded re-read never starts.
+				if elapsed >= adoptionChildWait {
+					t.Errorf("the in-flight answer took %v, want it without the %v re-read", elapsed, adoptionChildWait)
+				}
+			}
+			if tc.wantOut == OutcomeConfirmed && tc.wantGen == 1 {
+				if rec := e.requireRecord(supConfirmed, 1); rec.Requester != selfProc() {
+					t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, selfProc())
+				}
+			}
+		})
+	}
+}
+
+// noStartProbe is the supervision probe of a host that cannot read a process start
+// time (capacity.ProbeProcess off Linux): aliveness only, the start always empty.
+func noStartProbe(t *testing.T) {
+	t.Helper()
+	fixedStartProbe(t, "")
+}
+
+// fixedStartProbe is the supervision probe of a host that reads start for every
+// process (aliveness as the real probe judges it); an empty start is a host that
+// reads none.
+func fixedStartProbe(t *testing.T, start string) {
+	t.Helper()
+	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		_, alive := capacity.ProbeProcess(pid)
+		return start, alive
+	}))
+}
+
+// F1 (#1786): off Linux a start time can never be read, so the daemon's record and
+// its arming child's parent both carry an empty start. The pid alone then identifies
+// the parent, as capacity.ProcessGone judges it, and the child adopts the record.
+func TestRun_DaemonChildAdoptsWhenNoStartTimeIsReadable(t *testing.T) {
+	noStartProbe(t)
+	parent := procID{PID: os.Getppid()}
+	origin := originOf(forwardedLaunchID, procID{})
+	e := newAdoptionEnv(t, parent, parent, origin)
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want confirmed at the daemon's generation %d", res, err, e.seeded.Generation)
+	}
+	rec := e.requireRecord(supConfirmed, e.seeded.Generation)
+	if rec.Origin != origin || rec.Requester != selfProc() {
+		t.Errorf("origin %q requester %+v, want the daemon's origin kept and the adopting child %+v", rec.Origin, rec.Requester, selfProc())
+	}
+}
+
+// F1 (#1786): an empty start on one side only is still no adoption. A record the
+// daemon wrote with a start time never matches a child whose probe read none, and a
+// pid-only record never matches a parent that now reads a start time, so the arm is
+// the in-flight pending as for any other requester.
+func TestRun_OneSidedStartTimeIsNotAdopted(t *testing.T) {
+	ppid := os.Getppid()
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	for _, tc := range []struct {
+		name      string
+		requester procID
+		parent    procID
+		// child is the record's child; the zero value is this process as the probe
+		// reads it. selfStart, when set, is the start time the probe reads for every
+		// process (this one included); empty is a host that reads none.
+		child     procID
+		selfStart string
+	}{
+		{name: "record has a start, parent has none", requester: procID{PID: ppid, Start: "123"}, parent: procID{PID: ppid}},
+		{name: "record has none, parent has a start", requester: procID{PID: ppid}, parent: procID{PID: ppid, Start: "123"}},
+		{name: "starts differ", requester: procID{PID: ppid, Start: "123"}, parent: procID{PID: ppid, Start: "124"}},
+		// #1888: the same two one-sided rules hold for the recorded child.
+		{name: "child has a start, this process reads none", requester: procID{PID: ppid}, parent: procID{PID: ppid},
+			child: procID{PID: os.Getpid(), Start: "123"}},
+		{name: "child has none, this process reads a start", requester: procID{PID: ppid}, parent: procID{PID: ppid},
+			child: procID{PID: os.Getpid()}, selfStart: "777"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.selfStart != "" {
+				fixedStartProbe(t, tc.selfStart)
+			} else {
+				noStartProbe(t)
+			}
+			child := tc.child
+			if child == (procID{}) {
+				child = selfProc()
+			}
+			e := newAdoptionEnvChild(t, tc.requester, tc.parent, launchOrigin, child)
+
+			res, err := e.arm()
+
+			if res.Outcome != OutcomePending || res.Reason != reasonArmInFlight || e.started.Load() != 0 {
+				t.Fatalf("Arm = %+v, %v, starts %d; want the in-flight pending and no start", res, err, e.started.Load())
+			}
+			rec, exists, readErr := e.sup().read("o/r", "42")
+			if readErr != nil || !exists || rec.Generation != 1 || rec.Requester != tc.requester {
+				t.Errorf("record = %+v (exists %v, err %v), want generation 1 with its original requester untouched", rec, exists, readErr)
+			}
+		})
+	}
+}
+
+// #1888: the record is taken over only by the process it names as its child. The
+// table drives requestAdopting directly: a record whose child is this process
+// (pid and start time) is adopted, keeping its generation and origin; every other
+// child (none, another pid, the same pid with another start time, a start time on one
+// side only) leaves the record exactly as it was, and the parent, origin and grace
+// rules keep their own verdicts.
+func TestRequestAdopting_AdoptsOnlyTheRecordedChild(t *testing.T) {
+	daemon := forwardedParent()
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	self := procID{PID: os.Getpid(), Start: "4242"}
+	selfNoStart := procID{PID: self.PID}
+	for _, tc := range []struct {
+		name        string
+		origin      string
+		child       procID // the record's child; the zero value names none
+		self        procID // the adopting process
+		parent      procID // the adopting process's parent
+		later       time.Duration
+		wantVerdict armVerdict
+		wantGen     int64
+	}{
+		{name: "child is this process", origin: launchOrigin, child: self, self: self, parent: daemon, wantVerdict: verdictFresh, wantGen: 1},
+		{name: "child is this process, no start time on either side", origin: launchOrigin, child: selfNoStart, self: selfNoStart, parent: daemon, wantVerdict: verdictFresh, wantGen: 1},
+		{name: "no child recorded", origin: launchOrigin, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child is another pid", origin: launchOrigin, child: procID{PID: self.PID + 1, Start: self.Start}, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child is the same pid with another start", origin: launchOrigin, child: procID{PID: self.PID, Start: "4243"}, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child has a start, this process none", origin: launchOrigin, child: self, self: selfNoStart, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "child has none, this process has a start", origin: launchOrigin, child: selfNoStart, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "a process origin, as a host arm writes", origin: originOf("", daemon), child: self, self: self, parent: daemon, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "requested by someone other than the parent", origin: launchOrigin, child: self, self: self, parent: procID{PID: daemon.PID, Start: daemon.Start + "9"}, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "a zero parent", origin: launchOrigin, child: self, self: self, parent: procID{}, wantVerdict: verdictInFlight, wantGen: 1},
+		{name: "outside the arming grace", origin: launchOrigin, child: self, self: self, parent: daemon, later: armingLivenessGrace + time.Second, wantVerdict: verdictFresh, wantGen: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			e.mkdir()
+			if _, _, err := e.sup().request("o/r", "42", tc.origin, daemon); err != nil {
+				t.Fatalf("seed the daemon's record: %v", err)
+			}
+			if tc.child != (procID{}) {
+				if err := e.sup().spawned("o/r", "42", 1, tc.child); err != nil {
+					t.Fatalf("seed the recorded child: %v", err)
+				}
+			}
+			before, err := os.ReadFile(e.recordPath())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.later > 0 {
+				pinSupervisionNow(t, supervisionNow().Add(tc.later))
+			}
+			childOrigin := originOf("", tc.self)
+
+			verdict, rec, err := e.sup().requestAdopting("o/r", "42", childOrigin, tc.self, tc.parent)
+
+			if err != nil || verdict != tc.wantVerdict || rec.Generation != tc.wantGen {
+				t.Fatalf("requestAdopting = verdict %d, generation %d, %v; want verdict %d at generation %d", verdict, rec.Generation, err, tc.wantVerdict, tc.wantGen)
+			}
+			after, readErr := os.ReadFile(e.recordPath())
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			switch {
+			case tc.wantVerdict == verdictInFlight:
+				if !bytes.Equal(before, after) {
+					t.Errorf("the record was rewritten: before %s, after %s; want it untouched", before, after)
+				}
+				if rec.Requester != daemon {
+					t.Errorf("requester = %+v, want the daemon %+v kept", rec.Requester, daemon)
+				}
+			case tc.wantGen == 1:
+				if rec.State != supRequested || rec.Requester != tc.self || rec.Origin != tc.origin || rec.Child != tc.child {
+					t.Errorf("adopted record = %+v, want requested by %+v with the daemon's origin and its recorded child kept", rec, tc.self)
+				}
+			default:
+				if rec.Requester != tc.self || rec.Origin != childOrigin || rec.Child != (procID{}) {
+					t.Errorf("new record = %+v, want a fresh one for %+v with no child and its own origin", rec, tc.self)
+				}
+			}
+		})
+	}
+}
+
+// #1888 (two sandboxes, one daemon): a second arming child of the daemon that
+// resolves the same (repo, PR) but is not the recorded child never takes the record.
+// It answers in flight at once, and the first arm's record keeps the daemon as its
+// requester and its recorded child, byte for byte.
+func TestRun_SecondDaemonChildIsNotTheRecordedChild(t *testing.T) {
+	sleepPath, err := exec.LookPath("sleep")
+	if err != nil {
+		t.Skip("needs a `sleep` binary to stand in for the first sandbox's arming child")
+	}
+	first := exec.Command(sleepPath, "60")
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = first.Process.Kill()
+		_ = first.Wait()
+	})
+	firstChild := procOf(first.Process.Pid)
+	parent := forwardedParent()
+	e := newAdoptionEnvChild(t, parent, parent, originOf(forwardedLaunchID, procID{}), firstChild)
+	before, err := os.ReadFile(e.recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	began := time.Now()
+	res, armErr := e.arm()
+	elapsed := time.Since(began)
+
+	if res.Outcome != OutcomePending || res.Reason != reasonArmInFlight || res.Generation != 1 || e.started.Load() != 0 {
+		t.Fatalf("Arm = %+v, %v, starts %d; want the in-flight pending at generation 1 and no start", res, armErr, e.started.Load())
+	}
+	if elapsed >= adoptionChildWait {
+		t.Errorf("the in-flight answer took %v, want it without the %v re-read: the record already names a child", elapsed, adoptionChildWait)
+	}
+	rec, exists, readErr := e.sup().read("o/r", "42")
+	if readErr != nil || !exists || rec.Requester != parent || rec.Child != firstChild {
+		t.Errorf("record = %+v (exists %v, err %v), want the daemon as requester and %+v as child", rec, exists, readErr, firstChild)
+	}
+	if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(before, after) {
+		t.Errorf("the second child rewrote the first arm's record: before %s, after %s", before, after)
+	}
+}
+
+// #1888: the arming child can read the record before the daemon's child write
+// lands. It re-reads at supervisionPoll and adopts as soon as the record names it. The
+// write is made by a goroutine the child's first read releases, after that read has
+// left the store lock: a probe runs under the lock, so writing from it would block.
+func TestRun_DaemonChildWaitsForItsChildRecordThenAdopts(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnvChild(t, parent, parent, originOf(forwardedLaunchID, procID{}), procID{})
+	self := selfProc()
+
+	released := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(released) }) }
+	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		if pid == parent.PID { // the first read judging the record's requester
+			release()
+		}
+		return capacity.ProbeProcess(pid)
+	}))
+	var wg sync.WaitGroup
+	var recordErr error
+	var requesterBeforeChild procID // who requested the record when the child was recorded
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-released
+		if rec, _, err := e.sup().read("o/r", "42"); err == nil {
+			requesterBeforeChild = rec.Requester
+		}
+		for range 100 {
+			if recordErr = e.sup().spawned("o/r", "42", e.seeded.Generation, self); !errors.Is(recordErr, errSupervisionBusy) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+
+	began := time.Now()
+	res, err := e.arm()
+	elapsed := time.Since(began)
+	release() // never leave the writer waiting if the arm never read the record
+	wg.Wait()
+
+	if recordErr != nil {
+		t.Fatalf("recording the child: %v", recordErr)
+	}
+	if requesterBeforeChild != parent {
+		t.Errorf("requester when the child was recorded = %+v, want the daemon %+v still: the arm took the record before the daemon named its child", requesterBeforeChild, parent)
+	}
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != e.seeded.Generation {
+		t.Fatalf("Arm = %+v, %v; want confirmed at the daemon's generation %d once the child was recorded", res, err, e.seeded.Generation)
+	}
+	if elapsed >= adoptionChildWait {
+		t.Errorf("the arm took %v, want it to adopt as soon as the child was recorded, well inside the %v wait", elapsed, adoptionChildWait)
+	}
+	if rec := e.requireRecord(supConfirmed, e.seeded.Generation); rec.Requester != self {
+		t.Errorf("requester = %+v, want the adopting child %+v", rec.Requester, self)
+	}
+	if !slices.Equal(e.ghCalls, []string{"repo view", "pr view"}) || e.started.Load() != 1 {
+		t.Errorf("gh calls %v, supervisors started %d; want the repo lookup and the PR view, and 1 start", e.ghCalls, e.started.Load())
+	}
+}
+
+// #1888 (never recorded, and an old daemon's child-less record): the arming child
+// re-reads for at most adoptionChildWait and then ends pending exactly as an
+// in-flight arm does. The record stays requested by the daemon with no child and no
+// supervisor is started. The bound is asserted three ways: the number of re-reads is
+// capped by the poll period, the wait is not cut short, and the whole arm stays near
+// the bound (generous, for a loaded or -race run).
+func TestRun_DaemonChildWithNoRecordedChildEndsPendingWithinTheWait(t *testing.T) {
+	parent := forwardedParent()
+	e := newAdoptionEnvChild(t, parent, parent, originOf(forwardedLaunchID, procID{}), procID{})
+	var reads atomic.Int32
+	t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		if pid == parent.PID { // one per read: each judges the record's requester
+			reads.Add(1)
+		}
+		return capacity.ProbeProcess(pid)
+	}))
+
+	began := time.Now()
+	res, err := e.arm()
+	elapsed := time.Since(began)
+	gotReads := int(reads.Load())
+
+	if res.Outcome != OutcomePending || res.Reason != reasonArmInFlight || res.Generation != 1 || e.started.Load() != 0 {
+		t.Fatalf("Arm = %+v, %v, starts %d; want the in-flight pending at generation 1 and no start", res, err, e.started.Load())
+	}
+	rec, exists, readErr := e.sup().read("o/r", "42")
+	if readErr != nil || !exists || rec.State != supRequested || rec.Requester != parent || rec.Child != (procID{}) {
+		t.Errorf("record = %+v (exists %v, err %v), want it requested by the daemon with no child", rec, exists, readErr)
+	}
+	if elapsed < adoptionChildWait {
+		t.Errorf("the arm took %v, want the whole %v wait for the daemon to record its child", elapsed, adoptionChildWait)
+	}
+	if elapsed >= adoptionChildWait+2*time.Second {
+		t.Errorf("the arm took %v, want it to end within about %v", elapsed, adoptionChildWait)
+	}
+	if maxReads := int(adoptionChildWait/supervisionPoll) + 1; gotReads < 2 || gotReads > maxReads {
+		t.Errorf("record reads = %d, want a re-read every %v and no more than %d inside %v", gotReads, supervisionPoll, maxReads, adoptionChildWait)
+	}
+}
+
+// #1888: the re-read must fit inside the daemon's own wait for the confirmation, or a
+// late adoption could never be answered confirmed.
+func TestAdoptionChildWait_FitsInsideTheConfirmWait(t *testing.T) {
+	if adoptionChildWait <= 0 || adoptionChildWait >= supervisionConfirmWait {
+		t.Errorf("adoptionChildWait = %v, supervisionConfirmWait = %v; want 0 < adoptionChildWait < supervisionConfirmWait", adoptionChildWait, supervisionConfirmWait)
+	}
+}
+
+// Constraint 2: a handoff in the environment does not let a `cenci babysit` that is
+// not the detached supervisor skip the request step or the host's repo lookup, and
+// the repo it arms is the one gh resolved, never the one the environment named.
+func TestRun_HandoffEnvWithoutSupervisorFlagStillRequestsAndLooksUpRepo(t *testing.T) {
+	e := newArmEnv(t)
+	t.Setenv(envGeneration, "7")
+	t.Setenv(envRepo, "evil/repo")
+	var repoLookups int
+	inner := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if args[0] == "repo" {
+			repoLookups++
+		}
+		return inner(args...)
+	}
+
+	res, err := e.arm()
+
+	if err != nil || res.Outcome != OutcomeConfirmed || res.Repo != "o/r" || res.Generation != 1 {
+		t.Fatalf("Arm = %+v, %v; want a confirmed arm of o/r at generation 1", res, err)
+	}
+	if repoLookups != 1 {
+		t.Errorf("repo lookups = %d, want the host's gh repo view exactly once", repoLookups)
+	}
+	e.requireRecord(supConfirmed, 1)
+	if _, exists, err := e.sup().read("evil/repo", "42"); err != nil || exists {
+		t.Errorf("a record for the environment's repo exists (exists %v, err %v), want none", exists, err)
+	}
+}
+
+// -- #1786: the exported forwarded-arm API the daemon uses --------------------
+
+// forwardedStore is the store RequestForwarded writes to, under the isolated
+// XDG_STATE_HOME newArmEnv sets.
+func forwardedStore(t *testing.T) *supervisionStore {
+	t.Helper()
+	dir, err := stateDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return openSupervision(dir)
+}
+
+// deadProc is a process that ran and exited.
+func deadProc(t *testing.T) procID {
+	t.Helper()
+	cmd := exec.Command("true")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return procID{PID: cmd.Process.Pid, Start: "1"}
+}
+
+func TestRequestForwarded_WritesTheRecordHardenedWithOnlyTheLaunchFingerprint(t *testing.T) {
+	newArmEnv(t)
+
+	arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+
+	if err != nil || arm.Verdict != ForwardedFresh || arm.Generation != 1 || arm.Repo != "o/r" || arm.PR != "42" {
+		t.Fatalf("RequestForwarded = %+v, %v; want a fresh generation 1 for o/r#42", arm, err)
+	}
+	rec, exists, err := forwardedStore(t).read("o/r", "42")
+	if err != nil || !exists || rec.State != supRequested || rec.Requester != selfProc() || rec.Origin != originOf(forwardedLaunchID, procID{}) {
+		t.Fatalf("record = %+v (exists %v, err %v), want requested by this process with the launch fingerprint", rec, exists, err)
+	}
+	raw, err := os.ReadFile(SupervisionRecordPathForTest("o/r", "42"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw, []byte(forwardedLaunchID)) {
+		t.Error("the record stores the launch ID; only its SHA-256 fingerprint may be kept")
+	}
+	if info, err := os.Stat(filepath.Dir(filepath.Dir(SupervisionRecordPathForTest("o/r", "42")))); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("state directory = %v (err %v), want mode 0700", info, err)
+	}
+}
+
+func TestRequestForwarded_ClassifiesAnExistingRecordAndWritesNothing(t *testing.T) {
+	newArmEnv(t)
+	first, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := os.ReadFile(SupervisionRecordPathForTest("o/r", "42"))
+
+	again, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil || again.Verdict != ForwardedInFlight || again.Generation != first.Generation {
+		t.Errorf("a second request = %+v, %v; want in flight at generation %d", again, err, first.Generation)
+	}
+	if after, _ := os.ReadFile(SupervisionRecordPathForTest("o/r", "42")); !bytes.Equal(before, after) {
+		t.Error("an in-flight request rewrote the record")
+	}
+
+	if err := ConfirmSupervisionForTest("o/r", "42", first.Generation); err != nil {
+		t.Fatal(err)
+	}
+	dup, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil || dup.Verdict != ForwardedDuplicate || dup.Generation != first.Generation {
+		t.Errorf("a request over a live owner = %+v, %v; want a duplicate at generation %d", dup, err, first.Generation)
+	}
+}
+
+// Constraint 3 and 5: an unreadable record is reported as such and left byte for
+// byte as it was; nothing is written and no generation is made up.
+func TestRequestForwarded_UnreadableRecordIsReportedAndNeverRewritten(t *testing.T) {
+	newArmEnv(t)
+	if _, err := RequestForwarded("o/r", "42", forwardedLaunchID); err != nil {
+		t.Fatal(err)
+	}
+	path := SupervisionRecordPathForTest("o/r", "42")
+	const garbage = `{"schema":1,"repo":`
+	if err := os.WriteFile(path, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+
+	if !errors.Is(err, ErrSupervisionUnreadable) || arm.Verdict != 0 {
+		t.Fatalf("RequestForwarded = %+v, %v; want ErrSupervisionUnreadable and no verdict", arm, err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != garbage {
+		t.Errorf("record = %q, want it byte-identical", got)
+	}
+	if strings.Contains(err.Error(), path) {
+		t.Errorf("error %q names the record path", err)
+	}
+}
+
+// F2 (#1786): the reaper's refusal write that could not be made is reported to its
+// caller, path-free and with the record untouched, so the daemon can log that the arm
+// will sit requested until its grace ends; a bad reason writes nothing either.
+func TestRefuseForwardedOnExit_ReportsAWriteThatCouldNotBeMade(t *testing.T) {
+	newArmEnv(t)
+	arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := SupervisionRecordPathForTest("o/r", "42")
+
+	if refused, err := RefuseForwardedOnExit(arm, "", "child exited"); refused || err == nil {
+		t.Errorf("an empty reason = %v, %v; want nothing refused and an error", refused, err)
+	}
+
+	const garbage = `{"schema":1,"repo":`
+	if err := os.WriteFile(path, []byte(garbage), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refused, err := RefuseForwardedOnExit(arm, "not adopted", "child exited")
+
+	if refused || !errors.Is(err, ErrSupervisionUnreadable) {
+		t.Fatalf("RefuseForwardedOnExit = %v, %v; want nothing refused and ErrSupervisionUnreadable", refused, err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != garbage {
+		t.Errorf("record = %q, want it byte-identical", got)
+	}
+	if strings.Contains(err.Error(), path) {
+		t.Errorf("error %q names the record path", err)
+	}
+}
+
+func TestRequestForwarded_InvalidKeyWritesNothing(t *testing.T) {
+	newArmEnv(t)
+	for _, tc := range []struct{ repo, pr, launch string }{
+		{"not a repo", "42", forwardedLaunchID},
+		{"o/r", "042", forwardedLaunchID},
+		{"o/r", "42", ""},
+	} {
+		if arm, err := RequestForwarded(tc.repo, tc.pr, tc.launch); err == nil {
+			t.Errorf("RequestForwarded(%q, %q, %q) = %+v, want an error", tc.repo, tc.pr, tc.launch, arm)
+		}
+	}
+	if _, err := os.Stat(SupervisionRecordPathForTest("o/r", "42")); !os.IsNotExist(err) {
+		t.Errorf("a record exists after invalid requests (stat err %v)", err)
+	}
+}
+
+// awaitWith runs AwaitForwarded for arm under a context that ends after budget.
+func awaitWith(arm ForwardedArm, budget time.Duration, exited <-chan struct{}) (ForwardedWait, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	return AwaitForwarded(ctx, arm, exited)
+}
+
+// Constraint 3: during the wait, what the record shows decides the answer, and
+// only a live confirmed owner is confirmed. Everything else that is not a plain
+// wait is a refusal-class result, never confirmed, and the wait never writes.
+func TestAwaitForwarded_AnswersFromTheRecordAndNeverConfirmsAnAnomaly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutate     func(t *testing.T, arm ForwardedArm)
+		want       ForwardedWait
+		wantReason string
+	}{
+		{name: "still requested at the end of the budget", mutate: func(*testing.T, ForwardedArm) {}, want: ForwardedPending},
+		{name: "confirmed by a live owner", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedConfirmed},
+		{name: "pending with the child marked", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := forwardedStore(t).markPending(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedPending},
+		{name: "refused by the child", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := forwardedStore(t).refuse(a.Repo, a.PR, a.Generation, "the supervisor state could not be used"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedRefused, wantReason: "the supervisor state could not be used"},
+		{name: "stopped before confirming", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedStopped},
+		{name: "stopped after confirming", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedStopped},
+		{name: "a corrupted record", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := os.WriteFile(SupervisionRecordPathForTest(a.Repo, a.PR), []byte(`{"schema":1,`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedUnreadable},
+		{name: "a newer generation", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+			if next, err := RequestForwarded(a.Repo, a.PR, forwardedLaunchID); err != nil || next.Generation != a.Generation+1 {
+				t.Fatalf("second request = %+v, %v", next, err)
+			}
+		}, want: ForwardedMoved},
+		{name: "a removed record", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := os.Remove(SupervisionRecordPathForTest(a.Repo, a.PR)); err != nil {
+				t.Fatal(err)
+			}
+		}, want: ForwardedMoved},
+		{name: "confirmed, then the owner is gone", mutate: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+			restore := SetSupervisionProbeForTest(func(int) (string, bool) { return "", false })
+			t.Cleanup(restore)
+		}, want: ForwardedOwnerNotLive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newArmEnv(t)
+			arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.mutate(t, arm)
+			before, readErr := os.ReadFile(SupervisionRecordPathForTest("o/r", "42"))
+
+			got, reason := awaitWith(arm, 150*time.Millisecond, nil)
+
+			if got != tc.want || reason != tc.wantReason {
+				t.Errorf("AwaitForwarded = %v, %q; want %v, %q", got, reason, tc.want, tc.wantReason)
+			}
+			if after, err := os.ReadFile(SupervisionRecordPathForTest("o/r", "42")); (err == nil) != (readErr == nil) || !bytes.Equal(before, after) {
+				t.Error("the wait wrote to the record")
+			}
+		})
+	}
+}
+
+// A confirmation that lands after the wait began is seen on the next poll, well
+// before the budget ends, and a child that exited (the reaper refused the record
+// before closing the channel) ends the wait with its stored reason.
+func TestAwaitForwarded_ReturnsAsSoonAsTheRecordSettles(t *testing.T) {
+	t.Run("a late confirmation", func(t *testing.T) {
+		newArmEnv(t)
+		arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			_ = ConfirmSupervisionForTest(arm.Repo, arm.PR, arm.Generation)
+		}()
+
+		start := time.Now()
+		got, _ := awaitWith(arm, 3*time.Second, nil)
+
+		if got != ForwardedConfirmed || time.Since(start) > time.Second {
+			t.Errorf("AwaitForwarded = %v after %v, want confirmed shortly after the confirmation", got, time.Since(start))
+		}
+	})
+
+	t.Run("a child that exited", func(t *testing.T) {
+		newArmEnv(t)
+		arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exited := make(chan struct{})
+		go func() {
+			time.Sleep(100 * time.Millisecond)
+			if _, err := RefuseForwardedOnExit(arm, "not adopted", "child exited"); err != nil {
+				t.Errorf("RefuseForwardedOnExit: %v", err)
+			}
+			close(exited)
+		}()
+
+		start := time.Now()
+		got, reason := awaitWith(arm, 3*time.Second, exited)
+
+		if got != ForwardedRefused || reason != "not adopted" || time.Since(start) > time.Second {
+			t.Errorf("AwaitForwarded = %v, %q after %v, want the reaper's refusal shortly after the exit", got, reason, time.Since(start))
+		}
+	})
+}
+
+// #1888: the daemon records the child it started, and only on the record it asked
+// for. On a requested record of the arm's own generation ForwardedSpawned writes
+// the child's pid and the start time the probe reads for it and nothing else; in any
+// other state (a confirmed record whose owner is that very pid included, which the
+// store's own spawned() would take as a no-op), another generation or an invalid
+// pid it returns an error and leaves the record file byte for byte as it was.
+func TestForwardedSpawned_RecordsTheChildOnlyOnItsOwnRequestedRecord(t *testing.T) {
+	const childPID = 4242 // never signalled: only the injected probe reads it
+	for _, tc := range []struct {
+		name       string
+		pid        int
+		probeStart string
+		// setup moves the record to the state under test and returns the arm the
+		// call is made with.
+		setup     func(t *testing.T, arm ForwardedArm) ForwardedArm
+		wantErr   error
+		wantChild procID
+	}{
+		{name: "requested, own generation", pid: childPID, probeStart: "987654", wantChild: procID{PID: childPID, Start: "987654"}},
+		{name: "requested, no start time readable", pid: childPID, probeStart: "", wantChild: procID{PID: childPID}},
+		{name: "pending", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := forwardedStore(t).markPending(arm.Repo, arm.PR, arm.Generation); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "confirmed, owned by that very pid", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := forwardedStore(t).confirm(arm.Repo, arm.PR, arm.Generation, procID{PID: childPID, Start: "987654"}); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "refused", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := forwardedStore(t).refuse(arm.Repo, arm.PR, arm.Generation, "child said no"); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "stopped", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, arm ForwardedArm) ForwardedArm {
+				if err := StopSupervisionForTest(arm.Repo, arm.PR, arm.Generation); err != nil {
+					t.Fatal(err)
+				}
+				return arm
+			}},
+		{name: "an older arm's generation", pid: childPID, probeStart: "987654", wantErr: errSupervisionStale,
+			setup: func(t *testing.T, old ForwardedArm) ForwardedArm {
+				if err := StopSupervisionForTest(old.Repo, old.PR, old.Generation); err != nil {
+					t.Fatal(err)
+				}
+				if next, err := RequestForwarded(old.Repo, old.PR, forwardedLaunchID); err != nil || next.Generation != old.Generation+1 {
+					t.Fatalf("second request = %+v, %v", next, err)
+				}
+				return old
+			}},
+		{name: "pid 0", pid: 0, probeStart: "987654", wantErr: errSupervisionInvalid},
+		{name: "a negative pid", pid: -1, probeStart: "987654", wantErr: errSupervisionInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newArmEnv(t)
+			arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.setup != nil {
+				arm = tc.setup(t, arm)
+			}
+			t.Cleanup(SetSupervisionProbeForTest(func(pid int) (string, bool) {
+				if pid == childPID {
+					return tc.probeStart, true
+				}
+				return capacity.ProbeProcess(pid)
+			}))
+			path := SupervisionRecordPathForTest("o/r", "42")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			err = ForwardedSpawned(arm, tc.pid)
+
+			after, readErr := os.ReadFile(path)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Errorf("ForwardedSpawned = %v, want %v", err, tc.wantErr)
+				}
+				if !bytes.Equal(before, after) {
+					t.Errorf("the record was rewritten: before %s, after %s; want it byte for byte as it was", before, after)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ForwardedSpawned: %v", err)
+			}
+			rec, exists, err := forwardedStore(t).read("o/r", "42")
+			if err != nil || !exists {
+				t.Fatalf("record read = (exists %v, err %v)", exists, err)
+			}
+			if rec.Child != tc.wantChild {
+				t.Errorf("child = %+v, want %+v", rec.Child, tc.wantChild)
+			}
+			if rec.State != supRequested || rec.Generation != arm.Generation || rec.Requester != arm.requester ||
+				rec.Origin != originOf(forwardedLaunchID, procID{}) || rec.Owner != (procID{}) || rec.Reason != "" {
+				t.Errorf("record = %+v, want it still requested by the daemon at generation %d with only the child added", rec, arm.Generation)
+			}
+		})
+	}
+}
+
+// Q&A 4: the reaper refuses only what it owns. It writes the not-adopted reason for
+// a record still requested by the daemon, the exited reason for a record whose
+// adopted requester is gone with no live child or whose pending child is gone, and
+// leaves every other state alone.
+func TestRefuseForwardedOnExit_RefusesOnlyWhatTheReaperOwns(t *testing.T) {
+	dead := deadProc(t)
+	adopt := func(t *testing.T, arm ForwardedArm, requester procID) {
+		t.Helper()
+		// The daemon records the child it started, which is the adopting process
+		// (#1888), and then that child adopts the record: its parent is the daemon.
+		if err := forwardedStore(t).spawned(arm.Repo, arm.PR, arm.Generation, requester); err != nil {
+			t.Fatalf("recording the daemon's child: %v", err)
+		}
+		if _, rec, err := forwardedStore(t).requestAdopting("o/r", "42", originOf(forwardedLaunchID, procID{}), requester, arm.requester); err != nil || rec.Generation != arm.Generation || rec.Requester != requester {
+			t.Fatalf("adoption = %+v, %v; want generation %d adopted by %+v", rec, err, arm.Generation, requester)
+		}
+	}
+	for _, tc := range []struct {
+		name      string
+		setup     func(t *testing.T, arm ForwardedArm)
+		want      bool
+		wantState string
+		wantWhy   string
+	}{
+		{name: "still requested by the daemon", setup: func(*testing.T, ForwardedArm) {}, want: true, wantState: supRefused, wantWhy: "not adopted"},
+		// #1888: the daemon recorded the child it started, but nothing took the record
+		// over, so the daemon is still its requester and the child's exit is "not adopted".
+		{name: "still requested by the daemon, daemon-recorded child", setup: func(t *testing.T, a ForwardedArm) {
+			if err := ForwardedSpawned(a, dead.PID); err != nil {
+				t.Fatalf("ForwardedSpawned: %v", err)
+			}
+			if rec, _, err := forwardedStore(t).read(a.Repo, a.PR); err != nil || rec.Child.PID != dead.PID || rec.Requester != a.requester || rec.State != supRequested {
+				t.Fatalf("record = %+v (err %v), want it requested by the daemon and naming the child %d", rec, err, dead.PID)
+			}
+		}, want: true, wantState: supRefused, wantWhy: "not adopted"},
+		{name: "adopted, requester gone, only itself recorded as the child", setup: func(t *testing.T, a ForwardedArm) { adopt(t, a, dead) }, want: true, wantState: supRefused, wantWhy: "child exited"},
+		{name: "adopted, requester gone, child gone", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, dead); err != nil {
+				t.Fatal(err)
+			}
+		}, want: true, wantState: supRefused, wantWhy: "child exited"},
+		{name: "adopted, requester gone, child live", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, forwardedParent()); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supRequested},
+		{name: "adopted, requester live", setup: func(t *testing.T, a ForwardedArm) { adopt(t, a, forwardedParent()) }, want: false, wantState: supRequested},
+		{name: "pending, child gone", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, dead); err != nil {
+				t.Fatal(err)
+			}
+			if err := forwardedStore(t).markPending(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: true, wantState: supRefused, wantWhy: "child exited"},
+		{name: "pending, child live", setup: func(t *testing.T, a ForwardedArm) {
+			adopt(t, a, dead)
+			if err := forwardedStore(t).spawned(a.Repo, a.PR, a.Generation, forwardedParent()); err != nil {
+				t.Fatal(err)
+			}
+			if err := forwardedStore(t).markPending(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supPending},
+		{name: "confirmed", setup: func(t *testing.T, a ForwardedArm) {
+			if err := ConfirmSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supConfirmed},
+		{name: "already refused by the child", setup: func(t *testing.T, a ForwardedArm) {
+			if err := forwardedStore(t).refuse(a.Repo, a.PR, a.Generation, "child said no"); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supRefused, wantWhy: "child said no"},
+		{name: "stopped", setup: func(t *testing.T, a ForwardedArm) {
+			if err := StopSupervisionForTest(a.Repo, a.PR, a.Generation); err != nil {
+				t.Fatal(err)
+			}
+		}, want: false, wantState: supStopped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newArmEnv(t)
+			arm, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.setup(t, arm)
+
+			got, gotErr := RefuseForwardedOnExit(arm, "not adopted", "child exited")
+
+			if got != tc.want || gotErr != nil {
+				t.Errorf("RefuseForwardedOnExit = %v, %v; want %v and no error", got, gotErr, tc.want)
+			}
+			rec, exists, err := forwardedStore(t).read("o/r", "42")
+			if err != nil || !exists || rec.State != tc.wantState || rec.Generation != arm.Generation || rec.Reason != tc.wantWhy {
+				t.Errorf("record = %+v (exists %v, err %v), want %s at generation %d with reason %q", rec, exists, err, tc.wantState, arm.Generation, tc.wantWhy)
+			}
+		})
+	}
+}
+
+// A refusal of an older generation never touches a newer record.
+func TestRefuseForwarded_OnlyTheArmsOwnGeneration(t *testing.T) {
+	newArmEnv(t)
+	old, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := StopSupervisionForTest(old.Repo, old.PR, old.Generation); err != nil {
+		t.Fatal(err)
+	}
+	newer, err := RequestForwarded("o/r", "42", forwardedLaunchID)
+	if err != nil || newer.Generation != old.Generation+1 {
+		t.Fatalf("newer = %+v, %v", newer, err)
+	}
+
+	if err := RefuseForwarded(old, "the supervisor process could not be started"); err == nil {
+		t.Error("RefuseForwarded of a superseded generation succeeded, want an error")
+	}
+	if refused, err := RefuseForwardedOnExit(old, "not adopted", "child exited"); refused || err != nil {
+		t.Errorf("RefuseForwardedOnExit of another generation = %v, %v; want nothing refused and no error", refused, err)
+	}
+	if rec, _, _ := forwardedStore(t).read("o/r", "42"); rec.State != supRequested || rec.Generation != newer.Generation {
+		t.Errorf("record = %+v, want the newer requested record untouched", rec)
+	}
+	if err := RefuseForwarded(newer, "the supervisor process could not be started"); err != nil {
+		t.Errorf("RefuseForwarded of its own generation: %v", err)
+	}
+}
+
+// -- #1848: the recovery start --------------------------------------------------
+
+// crashedAndClaimed seeds o/r PR 42 as a supervisor that died after confirming
+// (a confirmed record whose owner is gone, and a readable state file), claims it as
+// this process and returns the claimed generation.
+func (e *armEnv) crashedAndClaimed(t *testing.T) int64 {
+	t.Helper()
+	owner := procID{PID: probeFakePID, Start: "5"}
+	stubSupervisionProbe(t).set(owner.PID, probeAnswer{})
+	seedRecordFor(t, e, supConfirmed, owner)
+	writeRunningState(t, e)
+	rec, err := e.sup().claimRecovery("o/r", "42", 1, selfProc())
+	if err != nil {
+		t.Fatalf("claimRecovery: %v", err)
+	}
+	return rec.Generation
+}
+
+// forbidRepoLookup fails the test on any `gh repo` call: a recovery start is handed
+// its repository.
+func forbidRepoLookup(t *testing.T) {
+	t.Helper()
+	base := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if len(args) > 0 && args[0] == "repo" {
+			t.Errorf("a recovery start ran gh %v", args)
+		}
+		return base(args...)
+	}
+}
+
+// startRecorded starts a supervisor over pr's recorded state file for the claim at
+// gen, the way the scan's launchOptions does for a recorded state: the file's agent,
+// interval and launch target, so every budget and hold it carries survives the
+// restart. It runs the supervisor as os.Args[0] (the empty exe).
+func startRecorded(t *testing.T, dir, repo, pr string, gen int64) (ArmResult, error) {
+	t.Helper()
+	s, err := readStateStrict(statePath(dir, repo, pr))
+	if err != nil {
+		t.Fatalf("readStateStrict: %v", err)
+	}
+	return startClaimed(recordedOptions(dir, pr, s), repo, gen, "")
+}
+
+// #1848 P5: a start refuses, with no spawn and no write to the supervision record
+// or the state file, when it is not a host start, when the PR is not a plain number,
+// or when the record is no longer the requested one at the claimed generation. A
+// missing, unreadable or stopped state file is refused by the scan's launchOptions
+// before any start: TestRecoveryScanStoppedStateFileNeverRestarts and
+// TestRecoveryScanMissingStateFileOnlyRequested cover it.
+func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
+	cases := []struct {
+		name     string
+		env      map[string]string
+		once     bool
+		direct   bool   // startClaimed with the arm's options instead of the recorded state file's
+		pr       string // the PR argument of the recorded start, "42" when empty
+		reason   string // the fixed refusal reason, reasonClaimMovedOn when empty
+		genDelta int64
+		prep     func(t *testing.T, e *armEnv, gen int64)
+	}{
+		{name: "inside a sandbox", env: map[string]string{"CENCI_SANDBOX": "1"}, direct: true, reason: reasonRecoveryHostOnly},
+		{name: "inside a supervisor", env: map[string]string{"CENCI_BABYSIT_SUPERVISOR": "1"}, direct: true, reason: reasonRecoveryHostOnly},
+		{name: "with --once", once: true, direct: true, reason: reasonRecoveryHostOnly},
+		{name: "a PR that is not a plain number", pr: "1/../../x", reason: reasonRecordUnknown, prep: func(t *testing.T, e *armEnv, _ int64) {
+			// The traversed path is a decodable state file outside dir: only the key guard refuses it.
+			if err := save(statePath(e.dir, "o/r", "1/../../x"), State{PR: "42", Repo: "o/r", Agent: "claude", Status: "running"}); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record stopped after the claim", prep: func(t *testing.T, e *armEnv, _ int64) { recordStopped(e.dir, "o/r", "42") }},
+		{name: "record confirmed by a live owner", prep: func(t *testing.T, e *armEnv, gen int64) {
+			if err := e.sup().confirm("o/r", "42", gen, selfProc()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record refused", prep: func(t *testing.T, e *armEnv, gen int64) {
+			if err := e.sup().refuse("o/r", "42", gen, "no free slot"); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "record superseded by a newer arm", prep: func(t *testing.T, e *armEnv, gen int64) {
+			if err := e.sup().stop("o/r", "42", gen, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := e.sup().request("o/r", "42", originOf("", selfProc()), selfProc()); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "claimed generation behind the record", genDelta: -1},
+		{name: "claimed generation ahead of the record", genDelta: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			gen := e.crashedAndClaimed(t)
+			e.await(waitConfirmed)
+			forbidRepoLookup(t)
+			if tc.prep != nil {
+				tc.prep(t, e, gen)
+			}
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+			recordBefore, _ := os.ReadFile(e.recordPath())
+			stateBefore, _ := os.ReadFile(statePath(e.dir, "o/r", "42"))
+
+			var res ArmResult
+			var err error
+			if tc.direct {
+				o := e.opts()
+				o.Once = tc.once
+				res, err = startClaimed(o, "o/r", gen, "")
+			} else {
+				res, err = startRecorded(t, e.dir, "o/r", cmp.Or(tc.pr, "42"), gen+tc.genDelta)
+			}
+
+			if err == nil || res.Outcome != OutcomeRefused || res.Reason != cmp.Or(tc.reason, reasonClaimMovedOn) {
+				t.Errorf("start = %+v, %v; want a refusal with reason %q", res, err, cmp.Or(tc.reason, reasonClaimMovedOn))
+			}
+			if e.started.Load() != 0 {
+				t.Errorf("supervisors started = %d, want 0", e.started.Load())
+			}
+			if after, _ := os.ReadFile(e.recordPath()); !bytes.Equal(after, recordBefore) {
+				t.Errorf("supervision record = %q, want it byte-identical to %q", after, recordBefore)
+			}
+			if after, _ := os.ReadFile(statePath(e.dir, "o/r", "42")); !bytes.Equal(after, stateBefore) {
+				t.Errorf("state file = %q, want it byte-identical to %q", after, stateBefore)
+			}
+		})
+	}
+}
+
+// recoveryFixture is o/r PR 42 after its supervisor crashed (#1848 P4, P5): a state
+// file full of budgets and holds, the dead supervisor's lock, a confirmed record
+// whose owner is gone, and a recovery claim of the next generation. The supervisor
+// child is never spawned; the test runs it in this process from the captured argv
+// and environment.
+type recoveryFixture struct {
+	e       *ciCapEnv
+	pre     State
+	claimed int64
+	started int
+	cmd     *exec.Cmd
+}
+
+// preservedFields are the eight state-file fields P4 names.
+type preservedFields struct {
+	FixAttempts, ConflictFixAttempts int
+	CIRepairPaused                   bool
+	HoldReason                       string
+	HeadMoveHold                     *headMoveHold
+	PendingKeys                      []string
+	ActorHeldKeys                    map[string]string
+	BranchUpdate                     *branchUpdate
+}
+
+func preservedOf(s State) preservedFields {
+	return preservedFields{s.FixAttempts, s.ConflictFixAttempts, s.CIRepairPaused, s.HoldReason, s.HeadMoveHold, s.PendingKeys, s.ActorHeldKeys, s.BranchUpdate}
+}
+
+// newRecoveryFixture leaves the lock naming lockOwner. The PR is unchanged and
+// conflicting at head-a, so the child's first tick launches nothing and only
+// observes: its ticks never lift a cap, a hold or a pending key.
+func newRecoveryFixture(t *testing.T, lockOwner *fixtureProc) *recoveryFixture {
+	t.Helper()
+	e := newCICapEnv(t,
+		ciCapStep{view: ciCapOpen("head-a", rwIssue)}, // the start's own pr view
+		ciCapStep{view: ciCapDirty("head-a", rwIssue), checks: ciCapFailing, comments: hdInlineComment, discussion: "[]"}, // the child's first tick
+	)
+	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "")
+	// The recorded launch target stays missing, so the first tick keeps the hold.
+	e.sessionUp = func(int) bool { return false }
+	base := execGh
+	execGh = func(args ...string) (string, string, error) {
+		if len(args) > 1 && args[0] == "api" && (args[1] == "user" || args[1] == "graphql") {
+			if out, err, ok := ghPathAnswer(args); ok {
+				return out, "", err
+			}
+			// Comment 7's thread is resolved by the automation login: an actor hold.
+			return resolvedThreadBy(7, defaultAutomationLogin, "reviewer"), "", nil
+		}
+		return base(args...)
+	}
+
+	pre := State{
+		SchemaVersion: stateSchemaVersion, PR: "42", Repo: "o/r", Agent: "claude",
+		IntervalSeconds: 300, CurrentDelaySeconds: 300, Status: "needs-input", PID: lockOwner.pid,
+		LaunchSession: "work", LaunchDir: ownedRepoDir,
+		LastHeadSHA: "head-a", LastRepairedSHA: "head-a", CIStatus: ciStatusFailing,
+		FixAttempts: fixCap, RepairPending: true, CIRepairPaused: true, CICapNotified: true,
+		ConflictFixAttempts: fixCap, ConflictNotifiedSHA: "head-a", ConflictRepairSHA: "head-a",
+		TargetGoneTicks: targetGoneCap, HoldReason: reasonLaunchTargetMissing, HoldDetail: "session \"work\" is gone",
+		HeadMoveHold:  &headMoveHold{HeadSHA: "head-a", Nonce: "n-1", RaisedAt: time.Date(2026, 12, 16, 9, 0, 0, 0, time.UTC)},
+		PendingKeys:   []string{"comment:7"},
+		LaunchedKeys:  []string{"comment:7"},
+		ActorHeldKeys: map[string]string{"comment:7": defaultAutomationLogin},
+		BranchUpdate:  &branchUpdate{HeadSHA: "head-a", BaseSHA: "base-a", Outcome: branchUpdateFailed, FailedAttempts: branchUpdateCap, AttemptedAt: time.Date(2026, 12, 16, 8, 0, 0, 0, time.UTC)},
+	}
+	if err := save(e.path, pre); err != nil {
+		t.Fatal(err)
+	}
+	pre = mustReadState(t, e.path)
+	writeLock(t, e.path+".lock", lockOwner.pid)
+
+	crashed := procID{PID: probeFakePID, Start: "5"}
+	stubSupervisionProbe(t).set(crashed.PID, probeAnswer{})
+	requester := procID{PID: probeFakeRequesterID, Start: "1"}
+	sup := openSupervision(e.dir)
+	if _, _, err := sup.request("o/r", "42", originOf("", requester), requester); err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.confirm("o/r", "42", 1, crashed); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := sup.claimRecovery("o/r", "42", 1, selfProc())
+	if err != nil {
+		t.Fatalf("claimRecovery: %v", err)
+	}
+
+	f := &recoveryFixture{e: e, pre: pre, claimed: claim.Generation}
+	originalStart, originalAwait := startSupervisor, awaitConfirmation
+	t.Cleanup(func() { startSupervisor, awaitConfirmation = originalStart, originalAwait })
+	startSupervisor = func(cmd *exec.Cmd) error { f.started++; f.cmd = cmd; return nil }
+	// The wait runs out: the record is left pending and the child confirms it.
+	awaitConfirmation = func(*supervisionStore, string, string, int64, *exec.Cmd) waitResult { return waitTimeout }
+	return f
+}
+
+func (f *recoveryFixture) start() (ArmResult, error) {
+	return startRecorded(f.e.t, f.e.dir, "o/r", "42", f.claimed)
+}
+
+// argvOptions is the Options the supervisor child would parse from its argv.
+func argvOptions(t *testing.T, args []string) Options {
+	t.Helper()
+	if len(args) < 3 || args[1] != "babysit" {
+		t.Fatalf("supervisor argv %q is not `babysit <pr> ...`", args)
+	}
+	o := Options{PR: args[2]}
+	for i := 3; i+1 < len(args); i += 2 {
+		v := args[i+1]
+		switch args[i] {
+		case "--agent":
+			o.Agent = v
+		case "--interval":
+			d, err := time.ParseDuration(v)
+			if err != nil {
+				t.Fatalf("--interval %q: %v", v, err)
+			}
+			o.Interval = d
+		case "--state-dir":
+			o.StateDir = v
+		case "--session":
+			o.Session = v
+		case "--dir":
+			o.Dir = v
+		case "--tmux-socket":
+			o.TmuxSocket = v
+		default:
+			t.Fatalf("unexpected supervisor flag %q in %q", args[i], args)
+		}
+	}
+	return o
+}
+
+// runChild runs the captured supervisor child in this process, with its environment
+// and argv, until its first wait, and returns the state it saved.
+func (f *recoveryFixture) runChild(t *testing.T) State {
+	t.Helper()
+	if f.cmd == nil {
+		t.Fatal("no supervisor was started")
+	}
+	for _, kv := range f.cmd.Env {
+		if k, v, _ := strings.Cut(kv, "="); strings.HasPrefix(k, "CENCI_BABYSIT_") {
+			t.Setenv(k, v)
+		}
+	}
+	o := argvOptions(t, f.cmd.Args)
+	f.e.killAtSleep = 1
+	killed := false
+	var runErr error
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				if _, ok := r.(ciCapKill); !ok {
+					panic(r)
+				}
+				killed = true
+			}
+		}()
+		runErr = Run(o)
+	}()
+	f.e.killAtSleep = 0
+	if !killed {
+		t.Fatalf("the supervisor returned before its first wait (Run returned: %v)", runErr)
+	}
+	return mustReadState(t, f.e.path)
+}
+
+// #1848 P4: a recovery start runs the supervisor over the PR's existing state file
+// with its recorded agent, interval and launch target, and after the first tick on
+// an unchanged PR the eight budget and hold fields equal their pre-crash values.
+func TestRecoveryStartKeepsEveryBudgetAndHold(t *testing.T) {
+	f := newRecoveryFixture(t, startUnrelatedFixture(t))
+	want := preservedOf(f.pre)
+	if want.FixAttempts == 0 || want.ConflictFixAttempts == 0 || !want.CIRepairPaused || want.HoldReason == "" ||
+		want.HeadMoveHold == nil || len(want.PendingKeys) == 0 || len(want.ActorHeldKeys) == 0 || want.BranchUpdate == nil {
+		t.Fatalf("fixture = %+v, want every one of the eight fields non-zero", want)
+	}
+
+	if _, err := f.start(); err == nil || f.started != 1 {
+		t.Fatalf("start = %v with %d supervisors started, want one start whose wait ran out", err, f.started)
+	}
+	for flag, value := range map[string]string{"--agent": "claude", "--interval": "5m0s", "--session": "work", "--dir": ownedRepoDir, "--state-dir": f.e.dir} {
+		assertFlagValue(t, f.cmd.Args, flag, value)
+	}
+	post := f.runChild(t)
+
+	if got := preservedOf(post); !reflect.DeepEqual(got, want) {
+		t.Errorf("after the first tick = %+v, want the pre-crash %+v", got, want)
+	}
+}
+
+// #1848 P5: a recovery start is given its repository and the claimed generation (no
+// gh repo view), clears the dead supervisor's lock without signalling anything or
+// stopping the record, and its child confirms exactly the claimed generation.
+func TestRecoveryStartTakesRepoAndGenerationAndNeverStops(t *testing.T) {
+	bystander := startUnrelatedFixture(t) // the pid the dead supervisor's lock now names
+	f := newRecoveryFixture(t, bystander)
+
+	res, _ := f.start()
+
+	if f.started != 1 || res.Generation != f.claimed || res.Repo != "o/r" {
+		t.Fatalf("start = %+v with %d supervisors started, want one for o/r at generation %d", res, f.started, f.claimed)
+	}
+	if f.e.ghCalled("repo") {
+		t.Errorf("a recovery start ran gh repo view: %v", f.e.calls)
+	}
+	for _, want := range []string{
+		fmt.Sprintf("%s=%d", envGeneration, f.claimed), envRepo + "=o/r", "CENCI_BABYSIT_SUPERVISOR=1",
+	} {
+		if !slices.Contains(f.cmd.Env, want) {
+			t.Errorf("supervisor env lacks %q", want)
+		}
+	}
+	if _, err := os.Stat(f.e.path + ".lock"); !os.IsNotExist(err) {
+		t.Errorf("the dead supervisor's lock still exists (stat err %v)", err)
+	}
+	requireStillRunning(t, bystander)
+
+	f.runChild(t)
+
+	rec, _, err := openSupervision(f.e.dir).read("o/r", "42")
+	if err != nil || rec.State != supConfirmed || rec.Generation != f.claimed || rec.Owner != selfProc() {
+		t.Errorf("record = %+v, %v; want confirmed at the claimed generation %d by the child", rec, err, f.claimed)
+	}
+	requireStillRunning(t, bystander)
+}
+
+// #1848 P5: a lock naming a live supervisor of the PR refuses the start and spawns
+// nothing; the live supervisor is not signalled.
+func TestRecoveryStartRefusesAndSignalsNothingForALiveLock(t *testing.T) {
+	owner := startOwnedFixture(t, false)
+	f := newRecoveryFixture(t, owner)
+
+	res, err := f.start()
+
+	if err == nil || res.Outcome != OutcomeRefused {
+		t.Errorf("start = %+v, %v; want a refusal", res, err)
+	}
+	if f.started != 0 {
+		t.Errorf("supervisors started = %d, want 0", f.started)
+	}
+	requireStillRunning(t, owner)
+	// A failed recovery start is never terminal: the record stays claimable.
+	rec, _, rerr := openSupervision(f.e.dir).read("o/r", "42")
+	if rerr != nil || rec.State != supPending || rec.Generation != f.claimed {
+		t.Errorf("record = %+v, %v; want pending at the claimed generation %d, never refused", rec, rerr, f.claimed)
+	}
+}
+
+// #1848 Q5: a recovery start that fails (the process cannot start, the child exits
+// before confirming, the wait runs out) consumes one attempt and leaves the record
+// claimable, never refused or stopped, so a later claim starts again until the
+// persisted budget of three launches is spent. The caller claims, records the
+// attempt, then starts; a failed start never refunds it.
+func TestRecoveryFailedStartConsumesAttempt(t *testing.T) {
+	const launches = 3
+	base := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	modes := []struct {
+		name string
+		fail func(e *armEnv)
+	}{
+		{"the process cannot be started", func(e *armEnv) {
+			startSupervisor = func(*exec.Cmd) error { e.started.Add(1); return errors.New("exec failed") }
+		}},
+		{"the child exits before it confirms", func(e *armEnv) { e.await(waitChildExited) }},
+		{"the confirmation wait runs out", func(e *armEnv) { e.await(waitTimeout) }},
+	}
+	for _, m := range modes {
+		t.Run(m.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			now := pinSupervisionNow(t, base)
+			gen := e.crashedAndClaimed(t)
+			m.fail(e)
+			budget := openRecoveryBudget(e.dir)
+
+			for launch := 1; launch <= launches; launch++ {
+				if launch > 1 {
+					// The previous claim's arming grace ran out, so its requester no
+					// longer holds the arm in flight.
+					*now = now.Add(armingLivenessGrace + time.Second)
+					claim, err := e.sup().claimRecovery("o/r", "42", gen, selfProc())
+					if err != nil {
+						t.Fatalf("launch %d: claimRecovery of the failed start's record: %v", launch, err)
+					}
+					gen = claim.Generation
+				}
+				if err := budget.record("o/r", "42", budgetNext); err != nil {
+					t.Fatalf("launch %d: record: %v", launch, err)
+				}
+
+				res, err := startRecorded(t, e.dir, "o/r", "42", gen)
+
+				if err == nil || res.Outcome == OutcomeConfirmed {
+					t.Fatalf("launch %d: start = %+v, %v; want a failure", launch, res, err)
+				}
+				got, exists, rerr := e.sup().read("o/r", "42")
+				if rerr != nil || !exists || got.Generation != gen || got.State != supPending {
+					t.Fatalf("launch %d: record = %+v (%v); want pending at generation %d, claimable again", launch, got, rerr, gen)
+				}
+				if _, serr := os.Stat(statePath(e.dir, "o/r", "42")); serr != nil {
+					t.Errorf("launch %d: the state file is gone: %v", launch, serr)
+				}
+				requireAttempts(t, budget, "o/r", "42", launch)
+			}
+			if e.started.Load() != launches {
+				t.Errorf("supervisors started = %d, want %d", e.started.Load(), launches)
+			}
+			requireAttempts(t, budget, "o/r", "42", launches)
+
+			// The budget fails closed: a fourth launch is refused by record with the
+			// fixed sentinel, leaves the file as it was, and so is never started.
+			*now = now.Add(armingLivenessGrace + time.Second)
+			if _, err := e.sup().claimRecovery("o/r", "42", gen, selfProc()); err != nil {
+				t.Fatalf("fourth claim: %v", err)
+			}
+			before := readFileBytes(t, budgetFile(e.dir, "o/r", "42"))
+			err := budget.record("o/r", "42", budgetNext)
+			if !errors.Is(err, errRecoveryBudgetExhausted) || err.Error() != "recovery attempts exhausted" {
+				t.Fatalf("fourth record = %v, want exactly `recovery attempts exhausted`", err)
+			}
+			if after := readFileBytes(t, budgetFile(e.dir, "o/r", "42")); !bytes.Equal(after, before) {
+				t.Errorf("attempt file = %q, want it unchanged from %q", after, before)
+			}
+			if e.started.Load() != launches {
+				t.Errorf("supervisors started = %d after the refused record, want still %d", e.started.Load(), launches)
+			}
+			requireAttempts(t, budget, "o/r", "42", launches)
+
+			// A confirmed live owner returns the count to 0, so launches are possible again.
+			if err := budget.settle("o/r", "42", budgetRec(supConfirmed, selfProc(), "o/r", 42)); err != nil {
+				t.Fatalf("settle: %v", err)
+			}
+			requireAttempts(t, budget, "o/r", "42", 0)
+			if err := budget.record("o/r", "42", budgetNext); err != nil {
+				t.Errorf("record after the reset = %v, want a launch to be possible again", err)
 			}
 		})
 	}

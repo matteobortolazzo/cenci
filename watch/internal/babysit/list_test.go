@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
 
 // listFixture is the base for List's states: a supervisor for PR pr of repo whose
@@ -606,6 +608,78 @@ func TestList_AnUnreadableOrMalformedFileIsARowAndTheOthersStillList(t *testing.
 	}
 	if prs["?"] == "" {
 		t.Errorf("no `state unreadable` row with PR `?` for a file name carrying no number: %v", prs)
+	}
+}
+
+// #1985: List reads through the same checks as readStateStrict, so every untrusted
+// state file (oversized, a symlink, group- or other-writable) is a `state unreadable`
+// row for its PR with its path in unreadable, and the state beside it still lists.
+func TestList_AnUntrustedStateFileIsAnUnreadableRowAndTheOthersStillList(t *testing.T) {
+	for name, plant := range untrustedStatePlants() {
+		t.Run(name, func(t *testing.T) {
+			stubLivePID(t)
+			stubProcessGone(t, false)
+			dir := t.TempDir()
+			writeLiveState(t, dir, listFixture("acme/widgets", "7", nil))
+			path := plant(t, dir, liveTestPID)
+
+			rows, unreadable, err := List(dir)
+			if err != nil {
+				t.Fatalf("List: %v", err)
+			}
+			if !slices.Equal(unreadable, []string{path}) {
+				t.Errorf("unreadable = %v, want only %s", unreadable, path)
+			}
+			var live, refused []ListRow
+			for _, r := range rows {
+				if r.Status == ListStatusUnreadable {
+					refused = append(refused, r)
+				} else {
+					live = append(live, r)
+				}
+			}
+			if len(refused) != 1 || refused[0].PR != "42" {
+				t.Errorf("`state unreadable` rows = %+v, want exactly one for PR 42 (from the file name)", refused)
+			}
+			if len(live) != 1 || live[0].PR != "7" || live[0].Status != "running" {
+				t.Errorf("other rows = %+v, want only the live PR 7 running", live)
+			}
+		})
+	}
+}
+
+// #1985: a FIFO named like a state file must not hang `cenci babysit list`; it is a
+// `state unreadable` row for its PR, like any file the strict read does not accept.
+func TestList_AFIFOStateFileIsUnreadableWithoutBlocking(t *testing.T) {
+	stubLivePID(t)
+	stubProcessGone(t, false)
+	dir := t.TempDir()
+	fifo := statePath(dir, "o/r", "42")
+	exectest.MakeFIFO(t, fifo)
+
+	type result struct {
+		rows       []ListRow
+		unreadable []string
+		err        error
+	}
+	done := make(chan result, 1)
+	go func() {
+		rows, unreadable, err := List(dir)
+		done <- result{rows, unreadable, err}
+	}()
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("List: %v", got.err)
+		}
+		if !slices.Equal(got.unreadable, []string{fifo}) {
+			t.Errorf("unreadable = %v, want only %s", got.unreadable, fifo)
+		}
+		if len(got.rows) != 1 || got.rows[0].Status != ListStatusUnreadable || got.rows[0].PR != "42" {
+			t.Errorf("rows = %+v, want one `state unreadable` row for PR 42", got.rows)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("List blocked on a FIFO named like a state file")
 	}
 }
 

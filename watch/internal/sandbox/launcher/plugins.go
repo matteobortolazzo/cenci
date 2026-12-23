@@ -3,6 +3,7 @@ package launcher
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -16,6 +17,70 @@ var defaultSandboxPluginsOrder = []string{"cenci", "cenci-watch"}
 var allowedSandboxPlugins = map[string]bool{
 	"cenci":       true,
 	"cenci-watch": true,
+}
+
+// cenciMarketplaceNames is the closed set of first-party marketplace names,
+// lowercased: "cenci", the name the sandbox registers itself (engine.go
+// pluginRefreshCommand), and "agent-stack", the name before the rename
+// (docs/migrating-to-cenci.md). A host marketplace under either name would
+// collide with or impersonate it, whatever its source.
+var cenciMarketplaceNames = []string{"cenci", "agent-stack"}
+
+// cenciMarketplaceRepos is the closed set of first-party marketplace
+// repositories, lowercased: the current one and the pre-rename one, which GitHub
+// redirects to the current one.
+var cenciMarketplaceRepos = []string{"matteobortolazzo/cenci", "matteobortolazzo/agent-stack"}
+
+// isCenciMarketplaceName reports whether name is a first-party marketplace name,
+// compared without case.
+func isCenciMarketplaceName(name string) bool {
+	return slices.Contains(cenciMarketplaceNames, strings.ToLower(name))
+}
+
+// isCenciMarketplaceSource reports whether source names the cenci marketplace
+// repository in any shorthand, URL or scp-style spelling. The match is
+// deliberately lenient (case, scheme, www, port, userinfo, trailing slash and
+// .git are all ignored): a spelling the resolver would refuse for another reason
+// must still be recognised as first-party.
+func isCenciMarketplaceSource(source string) bool {
+	s := strings.ToLower(strings.TrimSpace(source))
+	if _, rest, isURL := strings.Cut(s, "://"); isURL {
+		// scheme://[userinfo@]host[:port]/path: only the authority is split, so an
+		// "@" or ":" later in the path is never taken for userinfo or a port.
+		authority, path, _ := strings.Cut(rest, "/")
+		authority = authority[strings.LastIndex(authority, "@")+1:]
+		host, _, _ := strings.Cut(authority, ":")
+		s = host + "/" + path
+	} else if user, rest, isSCP := strings.Cut(s, "@"); isSCP && !strings.Contains(user, "/") {
+		// scp-style user@host:path
+		host, path, _ := strings.Cut(rest, ":")
+		s = host + "/" + path
+	}
+	s = strings.TrimRight(s, "/")
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimPrefix(s, "www.")
+	return slices.ContainsFunc(cenciMarketplaceRepos, func(repo string) bool {
+		return s == repo || s == "github.com/"+repo
+	})
+}
+
+// rejectFirstPartyHostPlugins splits entries into those that may enter a host
+// selection and a rejected result per first-party identity: any plugin of a
+// marketplace named cenci or agent-stack (cenci@cenci, cenci-watch@cenci,
+// tool@cenci) and any plugin whose marketplace source is the cenci repository
+// under either of its names. The first-party list
+// itself (allowedSandboxPlugins) is never extended, so a sandbox.plugins
+// exclusion or empty array cannot be repopulated by host inheritance (#1841).
+func rejectFirstPartyHostPlugins(entries []hostPluginEntry) (kept []hostPluginEntry, rejected []hostPluginResult) {
+	for _, e := range entries {
+		_, idMarketplace, _ := strings.Cut(e.ID, "@")
+		if isCenciMarketplaceName(e.Marketplace) || isCenciMarketplaceName(idMarketplace) || isCenciMarketplaceSource(e.Source) {
+			rejected = append(rejected, hostPluginResult{ID: e.ID, State: hostPluginStateRejected, Reason: hostPluginReasonFirstParty})
+			continue
+		}
+		kept = append(kept, e)
+	}
+	return kept, rejected
 }
 
 // DefaultSandboxPlugins returns the default sandbox plugin pair

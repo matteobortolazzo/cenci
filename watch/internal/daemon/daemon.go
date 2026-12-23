@@ -12,8 +12,10 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/reap"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc"
@@ -40,6 +42,12 @@ type windowProcKiller interface {
 // Daemon manages the event-driven loop and per-session core state. All tmux
 // interaction lives behind the injected frontend.
 type Daemon struct {
+	// Fingerprint of the currently observed Core endpoint. Only matching
+	// local hook hints can be shown alongside its terminal addresses.
+	herdrScope  string
+	herdrEvents <-chan herdr.Observation
+	herdrView   *watch.HerdrView
+
 	cfg                config.Config
 	frontend           frontend.Frontend
 	sessions           map[string]*frontend.SessionState // key: session ID (fallback "pane:<id>")
@@ -70,9 +78,16 @@ type Daemon struct {
 	// repo-agnostic (ipc.PendingClose carries no repo), so its match is by
 	// ticket number alone — a benign cross-match across two repos
 	// babysitting the same issue number only keeps a window open longer, and
-	// `cenci close --force` overrides. Nil disables the guard entirely
-	// (tests).
+	// `cenci close --force` overrides. The guard fails open on every state
+	// read failure except a refused state file (errStateRefused: a symlink,
+	// another user's, group- or other-writable or over-size file), which may
+	// belong to a live supervisor and holds the close with the path-free
+	// `babysit state refused ... remove it by hand` reason (#1985); `cenci
+	// close --force` bypasses it. Nil disables the guard entirely (tests).
 	closeGuard func(ticket string) (bool, string)
+
+	// refusedHoldLogged is checkCloseGuard's logged-once memory; loop-owned.
+	refusedHoldLogged bool
 
 	// pending is the in-memory pending-close registry (#522), keyed by
 	// (tmux socket, stable pane ID): the pane identity closecmd kills by, on the
@@ -106,13 +121,37 @@ type Daemon struct {
 	// babysitAttention is the scan's synthetic "failed" entries, kept apart from
 	// attention so the dispatch loop's updates never replace them. All the other
 	// babysit* scan fields are loop-owned; the worker reports through
-	// babysitResults, whose capacity of 1 lets it finish without the loop receiving.
+	// babysitResults (see runPass).
 	babysitHolds      func(stateDirOverride string) ([]babysit.TargetHold, []string, error)
 	babysitAttention  []ipc.WindowState
 	babysitInFlight   bool
 	babysitResults    chan babysitScan
 	babysitUnreadable map[string]bool
 	babysitScanErr    string
+
+	// Babysit recovery scan seam and state (#1850); see babysitrecover.go.
+	// babysitRecover restarts the lost supervisors and reports them. It is nil
+	// (newDaemon's default) so newDaemon-based tests never scan; installHostSeams
+	// installs babysit.NewRecovery(d.armReservations.admit).Scan, except in a sandbox or
+	// a supervisor's environment. babysitRecovery is the latest summary. The
+	// in-flight, started, follow-up, overrun and error fields are loop-owned; the worker reports
+	// through babysitRecoverResults (see runPass), and any goroutine may wake the loop
+	// through babysitRecoverWake (capacity 1, so wakes coalesce).
+	babysitRecover         func(ctx context.Context) (babysit.RecoveryReport, error)
+	babysitRecovery        *watch.BabysitRecovery
+	babysitRecoverResults  chan babysitRecoverResult
+	babysitRecoverWake     chan struct{}
+	babysitRecoverInFlight bool
+	babysitRecoverStarted  time.Time
+	babysitRecoverFollowUp bool
+	babysitRecoverOverrun  bool
+	babysitRecoverErr      string
+	// babysitRecoverPersist writes the full summary to the host-private file (#1937),
+	// because the broadcast carries the counts only. It is nil in newDaemon, so a
+	// newDaemon-based test never writes the state directory, and installHostSeams installs
+	// it beside the scan, under the same gate.
+	babysitRecoverPersist  func(*watch.BabysitRecovery) error
+	babysitRecoverWriteErr string
 
 	// armSpawn is the injectable seam a validated babysit-arm request (#1094)
 	// delegates to, mirroring closeGuard/killer/reaper. It executes on the
@@ -140,8 +179,7 @@ type Daemon struct {
 	// cleanupReader is nil (newDaemon's default) so the pass does nothing and
 	// newDaemon-based tests never shell out to gh; installHostSeams installs the
 	// real reader and resolver factory. cleanupInFlight is loop-owned; the worker
-	// reports through cleanupResults, whose capacity of 1 lets it finish without
-	// the loop receiving.
+	// reports through cleanupResults (see runPass).
 	//
 	// cleanupInventory and cleanupRevalidate (#1458) are the retained-window
 	// readers: the per-socket inventory the worker turns into untracked candidates,
@@ -160,8 +198,9 @@ type Daemon struct {
 	// worktreeReader is nil (newDaemon's default) so the pass does nothing and
 	// newDaemon-based tests never shell out to gh, git or tmux; installHostSeams
 	// installs the real reader, resolver factory, tmux pane lister, sandbox gate
-	// and default paths. worktreeInFlight is loop-owned; the two workers report
-	// through channels of capacity 1.
+	// and default paths. worktreeInFlight is loop-owned; the evaluate worker reports
+	// through worktreeEvalResults (see runPass) and the remove worker through
+	// worktreeRemoveDone, a channel of capacity 1.
 	worktreeReader         outcomeReader
 	worktreeBabysit        func(ticket string) (blocked bool, reason string, err error)
 	newWorktreeResolver    func() repoResolver
@@ -185,9 +224,9 @@ type Daemon struct {
 	// not yet visible in the babysit state directory, counted toward the
 	// per-repo and per-host live-supervisor caps (armspawn.go, #1135). Its
 	// zero value holds none. Same rules as armLimiter: mutex-guarded, reached
-	// only from the ipc.EventReceiver connection goroutine (hostArmSpawn), and
-	// it must never touch d.sessions/d.pending/d.attention or any
-	// d.loop-owned field.
+	// from the ipc.EventReceiver connection goroutine (hostArmSpawn) and from the
+	// babysit recovery scan's goroutine (#1850), and it must never touch
+	// d.sessions/d.pending/d.attention or any d.loop-owned field.
 	armReservations armReservations
 
 	// ctlLimiter is the babysit-stop / babysit-status token bucket (#1390),
@@ -209,13 +248,20 @@ type Daemon struct {
 	binds chan bindCall
 
 	// babysitStop and babysitStatus are the injectable seams a validated,
-	// host-matched stop/status request delegates to (#1390). They run on the
-	// connection goroutine. newDaemon leaves them inert (they report
+	// launch-verified stop/status request delegates to (#1390, #1835). They run
+	// on the connection goroutine. newDaemon leaves them inert (they report
 	// "babysit control unavailable"); installHostSeams wires the real
-	// babysit.StopRepo/StatusRepo, which read and remove host state and signal
-	// host processes.
+	// babysit.StopForwarded/StatusForwarded, which read and remove host state
+	// and signal host processes, refusing a state recorded for another repo.
 	babysitStop   func(repo string, pr int) error
 	babysitStatus func(repo string, pr int) (ipc.BabysitStatus, error)
+
+	// babysitLaunchLookup finds the Active refine-run record carrying a paneless
+	// stop/status request's launch ID (#1835, refinerun.Store.LookupLaunch). It
+	// runs on the connection goroutine. newDaemon leaves it inert (never a match,
+	// so a paneless request is refused with the launch-unverified reason);
+	// installHostSeams wires the real store, resolved on each call.
+	babysitLaunchLookup func(ctx context.Context, launchID string) (refinerun.LaunchMatch, error)
 
 	// tmuxSocketDir resolves the directory a hook event's tmux_socket must live
 	// directly under to be trusted (#1429). Production is tmux.TrustedSocketDir;
@@ -244,17 +290,21 @@ func newDaemon(cfg config.Config, fe frontend.Frontend, events <-chan ipc.HookEv
 		closeGuard: func(ticket string) (bool, string) {
 			return babysit.BlocksClose(ticket, "", "")
 		},
-		armSpawn:       defaultArmSpawn,
-		babysitStop:    defaultBabysitStop,
-		babysitStatus:  defaultBabysitStatus,
-		tmuxSocketDir:  tmux.TrustedSocketDir,
-		tmuxSocketFile: tmux.CheckSocketFile,
+		armSpawn:            defaultArmSpawn,
+		babysitStop:         defaultBabysitStop,
+		babysitStatus:       defaultBabysitStatus,
+		babysitLaunchLookup: defaultBabysitLaunchLookup,
+		tmuxSocketDir:       tmux.TrustedSocketDir,
+		tmuxSocketFile:      tmux.CheckSocketFile,
 		// cleanupReader, cleanupInventory and cleanupRevalidate stay nil here:
 		// installHostSeams installs the real ones.
 		cleanupEnabled: ticketstate.CleanupEnabled,
 		cleanupResults: make(chan windowCleanupResult, 1),
 		// babysitHolds stays nil here: installHostSeams installs the real scanner.
 		babysitResults: make(chan babysitScan, 1),
+		// babysitRecover stays nil here too: installHostSeams installs the real scan.
+		babysitRecoverResults: make(chan babysitRecoverResult, 1),
+		babysitRecoverWake:    make(chan struct{}, 1),
 		// worktreeReader stays nil here: installHostSeams installs the real one.
 		// The pass reads babysit state fail-closed, unlike closeGuard (#1300).
 		worktreeBabysit:     strictBabysit,
@@ -277,21 +327,26 @@ func (d *Daemon) attachReceiver(recv *ipc.EventReceiver) {
 // installHostSeams installs the daemon's real host-side seams, the ones that
 // shell out or signal processes: the babysit-arm resolver/spawn (#1095), its
 // capability predicate (#1215), the babysit-stop / babysit-status seams
-// (#1390, TestInstallHostSeams_InstallsTheRealBabysitControlSeams pins them),
+// (#1390) and their refine-run launch lookup (#1835;
+// TestInstallHostSeams_InstallsTheRealBabysitControlSeams pins all three),
 // and the window-process killer (#1253, its diagnostics going to the daemon
 // log), and the window-cleanup pass's ticket reader and resolver factory
 // (#1251) with its retained-window inventory and revalidation readers (#1458),
 // and the worktree-cleanup pass's outcome reader, resolver factory,
 // tmux pane lister, sandbox gate and registry and user-config paths (#1267),
-// and the babysit attention scan's hold reader (#1711).
-// newDaemon leaves them inert -- the arm and stop/status seams nack,
-// procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
-// babysitHolds and worktreeReader are nil -- so newDaemon-based
+// and the babysit attention scan's hold reader (#1711), and the babysit recovery
+// scan (#1850), admitted through the arm caps and left unwired in a sandbox or a
+// supervisor's environment, with its host-private summary writer (#1937), wired and
+// gated the same way.
+// newDaemon leaves them inert -- the arm and stop/status seams nack, the launch
+// lookup never matches, procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
+// babysitHolds, babysitRecover, babysitRecoverPersist and worktreeReader are nil -- so newDaemon-based
 // tests never shell out, read the babysit state directory or signal real
 // processes. Run is the only production caller,
 // and TestInstallHostSeams_InstallsTheRealProcessKiller,
 // TestInstallHostSeams_InstallsTheRealTicketReader,
-// TestInstallHostSeams_InstallsTheRealBabysitHoldScanner and
+// TestInstallHostSeams_InstallsTheRealBabysitHoldScanner,
+// TestInstallHostSeams_InstallsTheRealBabysitRecoveryScan and
 // TestInstallHostSeams_InstallsTheRealWorktreeCleanupSeams pin that it wires the
 // real ones, so dropping any cannot go unnoticed.
 func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) {
@@ -299,12 +354,29 @@ func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) 
 	d.armCapable = armCapable
 	d.babysitStop = hostBabysitStop
 	d.babysitStatus = hostBabysitStatus
+	d.babysitLaunchLookup = hostBabysitLaunchLookup
 	d.procKiller = windowproc.New(log.Writer())
 	d.cleanupReader = &ticketstate.Reader{}
 	d.newCleanupResolver = func() repoResolver { return &ticketstate.Resolver{} }
 	d.cleanupInventory = tmux.ListCleanupInventory
 	d.cleanupRevalidate = tmux.ReadCleanupWindow
 	d.babysitHolds = babysit.TargetHolds
+	// A start refuses in a sandbox and under a supervisor's environment (a daemon a
+	// supervisor's `cenci run` autostarted inherits it), but only after its claim and
+	// attempt were written: gate the whole scan, not the start (#1850).
+	// A gated daemon recovers nothing for its whole life and publishes no summary, so
+	// it logs the reason once, here, where `cenci status` cannot say it.
+	switch {
+	case os.Getenv("CENCI_SANDBOX") == "1":
+		log.Printf("babysit-recovery: disabled (sandbox)")
+	case os.Getenv("CENCI_BABYSIT_SUPERVISOR") != "":
+		log.Printf("babysit-recovery: disabled (CENCI_BABYSIT_SUPERVISOR is set)")
+	default:
+		d.babysitRecover = babysit.NewRecovery(d.armReservations.admit).Scan
+		d.babysitRecoverPersist = func(s *watch.BabysitRecovery) error {
+			return writeBabysitRecoveryFile(BabysitRecoveryDir(), s)
+		}
+	}
 	d.worktreeReader = &ticketstate.Reader{}
 	d.newWorktreeResolver = func() repoResolver { return &ticketstate.Resolver{} }
 	d.worktreeListPanes = tmux.ListLivePanes
@@ -327,6 +399,62 @@ func (d *Daemon) runInGoroutine(timeout time.Duration, fn func(ctx context.Conte
 		defer cancel()
 		fn(ctx)
 	}()
+}
+
+// runPass starts one off-loop pass: run on a worker under timeout, its result handed
+// to the loop through results. It runs on the loop, the only writer of *inFlight, and
+// returns false, starting nothing, while the previous pass has not been applied yet.
+//
+// The result is sent in a defer so the loop's in-flight flag always clears; results
+// has a capacity of 1, so the send never blocks, even after the loop has exited. A
+// panic in run is recovered before that send and becomes failed(panic: <value>), so
+// the loop applies it like any other failed pass (and a babysit pass keeps its previous
+// state) instead of the daemon crashing, or the loop reading a zero result as a success.
+// The panic text carries no stack, so logOnce still collapses a repeated one. failed
+// may run on the worker: it must touch no loop-owned state.
+func runPass[R any](d *Daemon, timeout time.Duration, inFlight *bool, results chan<- R, run func(context.Context) R, failed func(error) R) bool {
+	if *inFlight {
+		return false
+	}
+	*inFlight = true
+	d.runOffLoop(timeout, func(ctx context.Context) {
+		var res R
+		defer func() { results <- res }()
+		defer func() {
+			if p := recover(); p != nil {
+				res = failed(fmt.Errorf("panic: %v", p))
+			}
+		}()
+		res = run(ctx)
+	})
+	return true
+}
+
+// optionalTicker is a ticker that is off for a non-positive interval: it returns a nil
+// channel, which a select never receives from, and a no-op stop.
+func optionalTicker(interval time.Duration) (<-chan time.Time, func()) {
+	if interval <= 0 {
+		return nil, func() {}
+	}
+	t := time.NewTicker(interval)
+	return t.C, t.Stop
+}
+
+// logOnce logs err through format (one %v verb) unless it has the same text as the
+// last one logged, which *last remembers (raw, so a repeat still collapses). The
+// logged text goes through logText, so a recovered panic or an error carrying a
+// control character or a URL cannot forge a log line or leak a credential. A nil
+// err forgets it, so the same failure logs again after a success. It runs on the
+// loop.
+func logOnce(last *string, err error, format string) {
+	if err == nil {
+		*last = ""
+		return
+	}
+	if msg := err.Error(); msg != *last {
+		log.Printf(format, logText(msg))
+		*last = msg
+	}
 }
 
 // Run starts the event-driven daemon with the given interactive frontend.
@@ -387,6 +515,7 @@ func Run(ctx context.Context, cfg config.Config, fe frontend.Frontend, attention
 			return err
 		}
 		d.ipc = srv
+		d.herdrEvents = herdr.Observe(ctx)
 		go srv.Accept(ctx)
 		defer func() { _ = srv.Close() }()
 		if cfg.Verbose {
@@ -427,45 +556,36 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 	defer sweep.Stop()
 
 	// Periodic orphan-reap backstop (#1171). A non-positive interval leaves
-	// reapC nil, so the select case is never selectable -- a real off switch
-	// rather than a very fast tick.
-	var reapC <-chan time.Time
-	if d.cfg.ReapInterval > 0 {
-		reapTick := time.NewTicker(d.cfg.ReapInterval)
-		defer reapTick.Stop()
-		reapC = reapTick.C
-	}
+	// reapC nil (see optionalTicker), so the select case is never selectable -- a
+	// real off switch rather than a very fast tick.
+	reapC, stopReap := optionalTicker(d.cfg.ReapInterval)
+	defer stopReap()
 
 	// Finished-ticket window-cleanup pass (#1251), on its own interval and never
 	// on the sweep tick. A non-positive interval leaves cleanupC nil, as for reapC.
-	var cleanupC <-chan time.Time
-	if d.cfg.WindowCleanupInterval > 0 {
-		cleanupTick := time.NewTicker(d.cfg.WindowCleanupInterval)
-		defer cleanupTick.Stop()
-		cleanupC = cleanupTick.C
-	}
+	cleanupC, stopCleanup := optionalTicker(d.cfg.WindowCleanupInterval)
+	defer stopCleanup()
 
 	// Finished/stale worktree-cleanup pass (#1267), on its own interval and never
 	// on the sweep tick, and with no startup pass: the first one runs at the first
 	// tick. A non-positive interval leaves worktreeC nil, as for reapC.
-	var worktreeC <-chan time.Time
-	if d.cfg.WorktreeCleanupInterval > 0 {
-		worktreeTick := time.NewTicker(d.cfg.WorktreeCleanupInterval)
-		defer worktreeTick.Stop()
-		worktreeC = worktreeTick.C
-	}
+	worktreeC, stopWorktree := optionalTicker(d.cfg.WorktreeCleanupInterval)
+	defer stopWorktree()
 
 	// Babysit attention scan (#1711): one scan at loop start, so a hold that predates
 	// the daemon shows at once, then one per interval. A non-positive interval keeps
 	// only the startup scan. The seam is nil until installHostSeams, which makes
 	// both a no-op.
-	var babysitC <-chan time.Time
-	if babysitAttentionInterval > 0 {
-		babysitTick := time.NewTicker(babysitAttentionInterval)
-		defer babysitTick.Stop()
-		babysitC = babysitTick.C
-	}
+	babysitC, stopBabysit := optionalTicker(babysitAttentionInterval)
+	defer stopBabysit()
 	d.startBabysitAttention()
+
+	// Babysit recovery scan (#1850): one scan at loop start, then one per interval and
+	// one per coalesced wake. A non-positive interval keeps the startup scan and the
+	// wakes. The seam is nil until installHostSeams, which makes all of it a no-op.
+	recoverC, stopRecover := optionalTicker(babysitRecoverInterval)
+	defer stopRecover()
+	d.startBabysitRecovery()
 
 	for {
 		select {
@@ -474,6 +594,15 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 			return nil
 		case event := <-d.events:
 			d.handleEvent(event)
+		case observation, open := <-d.herdrEvents:
+			if !open {
+				d.herdrEvents = nil
+				continue
+			}
+			scope, view := herdr.TerminalScope(observation.Endpoint), projectHerdr(observation)
+			d.retireHerdrHints(scope, view)
+			d.herdrScope, d.herdrView = scope, view
+			d.broadcast()
 		case pc := <-d.pendingCloses:
 			d.registerPendingClose(pc)
 		case m := <-d.nativeMeasurements:
@@ -492,6 +621,12 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 			d.startBabysitAttention()
 		case res := <-d.babysitResults:
 			d.applyBabysitAttention(res)
+		case <-recoverC:
+			d.tickBabysitRecovery()
+		case <-d.babysitRecoverWake:
+			d.serveBabysitRecoveryWake()
+		case res := <-d.babysitRecoverResults:
+			d.finishBabysitRecovery(res)
 		case <-worktreeC:
 			d.startWorktreeCleanup()
 		case res := <-d.worktreeEvalResults:

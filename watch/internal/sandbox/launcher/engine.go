@@ -1,6 +1,7 @@
 package launcher
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,11 +21,66 @@ const (
 	imageAgentLifecycleValue = "shared-v2"
 	imageBaseVersionLabel    = "cenci.base-version"
 
+	// imageAzureCLILabel records, at build time, whether a derived image
+	// provides the Azure CLI. Its values are the azureCLI* constants below.
+	imageAzureCLILabel = "cenci.tool.azure-cli"
+
+	azureCLIPresent    = "present"
+	azureCLIAbsent     = "absent"
+	azureCLIUnverified = "unverified"
+
 	// imageFreshnessLabelsFormat is the combined agent-cli|base-version
 	// `image inspect --format` template shared by imageCurrent and
 	// imageBaseVersion, so one format string serves both call sites.
 	imageFreshnessLabelsFormat = `{{ index .Config.Labels "` + imageAgentLifecycleLabel + `" }}|{{ index .Config.Labels "` + imageBaseVersionLabel + `" }}`
+
+	// imageLabelsJSONFormat prints every label as one JSON object. A joined
+	// template would let a foreign image's label value move a field boundary.
+	imageLabelsJSONFormat = "{{json .Config.Labels}}"
 )
+
+// imageCapability is the closed set of verdicts about whether an image provides
+// a tool, derived from build-time labels. The zero value is not a verdict.
+type imageCapability string
+
+const (
+	imageCapabilitySupported    imageCapability = "supported"
+	imageCapabilityUnsupported  imageCapability = "unsupported"
+	imageCapabilityUnverifiable imageCapability = "unverifiable"
+	imageCapabilityStale        imageCapability = "stale"
+)
+
+// azureCLICapability classifies image's Azure CLI capability from its
+// cenci.tool.azure-cli and cenci.base-version labels. Default-deny: a failed
+// inspect, an undecodable or non-string label set, a missing label and any
+// value outside present|absent|unverified (matched exactly) are unverifiable.
+// A present label with no recorded base-version, or an engine with no BaseTag,
+// is also unverifiable: imageCurrent treats an absent base-version as not
+// provable drift, so only a recorded, different base-version is stale.
+func (e *Engine) azureCLICapability(image string) imageCapability {
+	out, err := e.imageInspectFormat(image, imageLabelsJSONFormat, "")
+	if err != nil {
+		return imageCapabilityUnverifiable
+	}
+	var labels map[string]string
+	if err := json.Unmarshal(out, &labels); err != nil {
+		return imageCapabilityUnverifiable
+	}
+	switch labels[imageAzureCLILabel] {
+	case azureCLIPresent:
+		baseVersion := labels[imageBaseVersionLabel]
+		if baseVersion == "" || e.BaseTag == "" {
+			return imageCapabilityUnverifiable
+		}
+		if baseVersion != e.BaseTag {
+			return imageCapabilityStale
+		}
+		return imageCapabilitySupported
+	case azureCLIAbsent:
+		return imageCapabilityUnsupported
+	}
+	return imageCapabilityUnverifiable
+}
 
 // Engine bundles what every launcher operation needs: the resolved container
 // runtime, the sandbox asset directory, the content-hash base tag derived
@@ -73,6 +129,12 @@ func NewForLaunch(stdin io.Reader, stdout, stderr io.Writer) (*Engine, error) {
 // tokens into a report. Unlike New/NewForLaunch, it performs no asset-dir/
 // base-tag/container-runtime resolution — Audit is entirely read-only and
 // never shells out to the container runtime or needs the sandbox asset dir.
+// The one exception is the Azure staging decision (#1803): Audit needs the base
+// tag to tell a current image from a stale one, so for a requested, granted
+// repository with its own image it resolves the tag lazily and best-effort
+// (azureImageCapability: ResolveAssetDir then BaseTag), and only when a runtime
+// is set. This engine has none, so it classifies that image
+// capability-unverifiable without running anything.
 func NewForAudit(stdin io.Reader, stdout io.Writer) *Engine {
 	return &Engine{Stdin: stdin, Stdout: stdout, Stderr: io.Discard}
 }
@@ -84,7 +146,11 @@ func NewForAudit(stdin io.Reader, stdout io.Writer) *Engine {
 // container's actual running state. A resolution failure (no runtime
 // installed) degrades to a runtime-less Engine rather than returning an
 // error — Audit must still produce a planned-only report when no container
-// runtime is available at all, exactly as it always has.
+// runtime is available at all, exactly as it always has. With a runtime, the
+// Azure staging decision inspects the selected image's labels and resolves the
+// base tag this engine lacks lazily and best-effort (see NewForAudit), so audit
+// reports what a launch would stage; a failed resolution reads as
+// capability-unverifiable, never as supported.
 func NewForAuditWithRuntime(stdin io.Reader, stdout io.Writer) *Engine {
 	e := NewForAudit(stdin, stdout)
 	if runtime, err := sandbox.ContainerRuntime(); err == nil {
@@ -884,13 +950,48 @@ func pluginRefreshCommand(agent string) string {
 	return `source /usr/local/bin/lib/migrate-settings.sh && heal_plugin_installs /home/dev/.claude/plugins && provision_plugins /home/dev/.claude/plugins cenci matteobortolazzo/cenci ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch} && update_plugins /home/dev/.claude/plugins cenci 0 ${CENCI_SANDBOX_PLUGINS-cenci cenci-watch}`
 }
 
+// The host cannot see every container's PID namespace. Check inside the
+// same exec that would rewrite the cache, before either plugin helper
+// and again at each plugin add, after any slow marketplace operations.
+// Older images call codex directly. Newer ones use CENCI_AGENT_CLI.
+// Both paths go through the local function, which invokes the original
+// executable with the original argv. An exit stops the entire Bash command
+// even if a helper would normally continue after a client error.
+// Exit 75 (temporary failure) if ps cannot prove our own process is visible
+// or a Codex process could still use the versioned hook paths.
+// The host-side twin of this check is require_idle_codex in install/lib/client-detect.sh. Its
+// process-name list must stay equal to the one below. The drift case "the Codex
+// idle check names the same processes in install/lib/client-detect.sh and in the launcher's
+// refresh guard", in sandbox/tests/installer-clients-codex.test.sh, compares the two.
+const codexRefreshGuard = `if [[ -n "${CENCI_SANDBOX_PLUGINS-default}" ]]; then ` +
+	`cenci_require_idle() { local rows seen pid state comm; ` +
+	`rows="$(LC_ALL=C exec ps -u "$EUID" -o pid= -o state= -o comm=)" || exit 75; ` +
+	`seen=; while read -r pid state comm; do ` +
+	`[[ "$pid" =~ ^[0-9]+$ && -n "$state" && -n "$comm" ]] || exit 75; ` +
+	`if [[ "$pid" == "$$" ]]; then seen=1; fi; ` +
+	`[[ "$state" == Z* ]] && continue; ` +
+	`case "${comm##*/}" in codex|Codex|codex-x86_64-*|codex-aarch64-*|codex-arm64-*|codex-x64-*) exit 75 ;; esac; ` +
+	`done <<<"$rows"; [[ -n "$seen" ]] || exit 75; }; ` +
+	`cenci_require_idle; cenci_cli="${CENCI_AGENT_CLI:-codex}"; ` +
+	`command -v "$cenci_cli" >/dev/null || exit 127; ` +
+	`codex() { if [[ "$1 $2" == "plugin add" ]]; then cenci_require_idle; fi; ` +
+	`CENCI_AGENT_CLI="$cenci_cli" command "$cenci_cli" "$@"; }; CENCI_AGENT_CLI=codex; fi; `
+
 // refreshRunningContainerPlugins execs agent's ttl-0 plugin refresh command
 // into the already-running containerName. Shared by UpdatePlugins' running
 // path and RefreshRunningPlugins.
 func (e *Engine) refreshRunningContainerPlugins(agent, containerName string) error {
 	_, _ = fmt.Fprintf(e.Stdout, "Updating plugins in running '%s'...\n", containerName)
-	cmd := e.command("exec", "-u", "dev", containerName, "/bin/bash", "-c", pluginRefreshCommand(agent))
+	refresh := pluginRefreshCommand(agent)
+	if agent == "codex" {
+		refresh = codexRefreshGuard + refresh
+	}
+	cmd := e.command("exec", "-u", "dev", containerName, "/bin/bash", "-c", refresh)
 	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if agent == "codex" && errors.As(err, &exit) && exit.ExitCode() == 75 {
+			return fmt.Errorf("%s: Codex hooks may still be in use. Close Codex in this sandbox, then rerun cenci sandbox update-plugins --all", containerName)
+		}
 		return fmt.Errorf("%s exec %s: %w", e.Runtime, containerName, err)
 	}
 	_, _ = fmt.Fprintln(e.Stdout, "Done. Agent sessions pick up the update on their next start.")

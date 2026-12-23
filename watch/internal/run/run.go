@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
@@ -69,14 +71,21 @@ type Controller interface {
 // Opts holds the resolved launcher inputs, mirroring the `run` flags.
 type Opts struct {
 	Workflow string
-	Backend  string // Empty or tmux uses the tmux controller; herdr uses Herdr Core.
+	// Backend: empty or tmux uses the tmux controller; herdr uses Herdr Core. The empty
+	// value stays tmux for dispatch and babysit; only the `cenci run` flag defaults to
+	// herdr (#1800).
+	Backend string
+	// RequireTrackedRepo binds a worker request to a tracked Herdr launch
+	// with the built-in sandbox argv in this GitHub owner/repository.
+	// Empty preserves ordinary launch behavior.
+	RequireTrackedRepo string
 	// Ticket is the full skill argument: a ticket id or task description plus
 	// any additional context (e.g. "42 focus on the API layer"). It is
 	// substituted whole into {ticket}; only its first token drives the
 	// numeric window-name prefix (babysit's ci-repair argument leads with the
 	// PR number for that reason, #1455).
 	Ticket  string
-	Agent   string // --agent; empty falls back to config defaultAgent then "claude"
+	Agent   string // --agent; empty falls back to config defaultAgent then setupdefaults.DefaultAgent
 	Sandbox bool   // resolved --sandbox value; only honored when SandboxSet
 	// SandboxSet is whether --sandbox/--no-sandbox was passed (flag > config).
 	SandboxSet bool
@@ -140,15 +149,19 @@ type Opts struct {
 	// Control whatever the config says. Setting it together with RemoteControl is
 	// refused.
 	NoRemoteControl bool
-	// RequireRemoteControl (#1703) is `--json`, which reports a Remote Control run
-	// and so has none to report when nothing requested one or the config's request
-	// is ineligible: Run then returns ErrRemoteControlRequired before anything is
-	// spawned or reserved, instead of the soft off line.
+	// RequireRemoteControl (#1703) is `--json`, which reports a tracked run's
+	// result. On Herdr Core (#1743) every tracked refine or implement launch has one,
+	// Remote Control or not; an untracked launch or another workflow has none. On
+	// tmux only a Remote Control run is tracked, so a launch that requested none or
+	// whose config request is ineligible has none. Run then returns
+	// ErrRemoteControlRequired before anything is spawned or reserved (on tmux
+	// instead of the soft off line). The name predates #1743.
 	RequireRemoteControl bool
 
-	// Refine holds the collaborators of a Remote Control launch's reservation
-	// flow (#1659); see RefineSeams. Never read by a run that requests no Remote
-	// Control.
+	// Refine holds the collaborators of a tracked launch's reservation flow (#1659);
+	// see RefineSeams. Read by a Remote Control launch and, on Herdr Core, by every
+	// launch of a trackable workflow (#1800); never by a tmux launch that requests no
+	// Remote Control.
 	Refine RefineSeams
 
 	// StopQuestionsPane (#1630) adds CENCI_STOP_QUESTIONS=pane next to the
@@ -217,20 +230,29 @@ type Opts struct {
 // --remote-control combination (ErrRemoteControlUnsupported). A request taken from
 // the config (Opts.UseConfigRemoteControl) is never refused: a launch that cannot
 // honor it prints one `remote-control: off:` line to Opts.Warn and runs without
-// Remote Control, unless Opts.RequireRemoteControl turns that into
-// ErrRemoteControlRequired.
+// Remote Control, unless Opts.RequireRemoteControl on tmux turns that into
+// ErrRemoteControlRequired. With Opts.RequireRemoteControl a Herdr Core launch that
+// is untracked, or tracked but not refine or implement, is ErrRemoteControlRequired.
 func Run(opts Opts, ctrl Controller) error {
 	var result RemoteResult
 	return run(opts, ctrl, &result)
 }
 
-// RunResult is Run that also returns what a Remote Control launch found or
-// did (#1659). Only a real (not dry-run) Remote Control run reserves, looks up or
-// reuses a run, and only it fills the result; every other call returns the zero
+// RunResult is Run that also returns what a tracked launch found or did (#1659).
+// Only a real (not dry-run) Remote Control run on either backend, or a real Herdr
+// Core launch of a trackable workflow (#1800: one of the five refinerun workflows, a
+// positive-integer first word of the ticket, a GitHub origin, and a host launch or a
+// sandbox launch with the built-in sandboxCommand), reserves, looks up or reuses a
+// run, and only it fills the result; every other call returns the zero
 // RemoteResult, whose state is StateUnknown. err is a launch failure: a result
-// with state unknown is a successful read of an unprovable state, not an error.
+// with state unknown is a successful read of an unprovable state, not an error,
+// and it does not mean nothing is running: a launch whose confirm the store refused
+// (the reservation was no longer held) reports unknown although its terminal
+// exists, with no address, no window id and a recovery line naming that terminal.
+// `cenci run --json` prints this result (#1743: for every tracked Herdr refine or
+// implement launch, and for a Remote Control run on tmux).
 //
-// A Remote Control run first reads the dispatch ledger and the refine-run record
+// A tracked run first reads the dispatch ledger and the refine-run record
 // of (repository, issue). When a worker or a run already holds the issue, or its
 // state cannot be proven, nothing is spawned and the state is returned with a nil
 // error. Otherwise it reserves the run, spawns, and confirms where it lives: a
@@ -254,13 +276,13 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		return err
 	}
 
-	// 1. Resolve agent: flag > config defaultAgent > "claude".
+	// 1. Resolve agent: flag > config defaultAgent > setupdefaults.DefaultAgent.
 	agent := strings.TrimSpace(opts.Agent)
 	if agent == "" {
 		agent = cfg.DefaultAgent
 	}
 	if agent == "" {
-		agent = "claude"
+		agent = setupdefaults.DefaultAgent
 	}
 	// A disabled agent is refused before sandbox resolution or session lookup.
 	// BuildCommand repeats the check so it protects its other callers too.
@@ -278,7 +300,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	case cfg.Sandbox != nil:
 		sandbox, sandboxSource = *cfg.Sandbox, `by "sandbox": true in `+cfg.configRef()
 	default:
-		sandbox, sandboxSource = true, "by the sandbox-on default (#98)"
+		sandbox, sandboxSource = setupdefaults.LaunchInSandbox(nil), "by the sandbox-on default (#98)"
 	}
 
 	// The Remote Control request (#1645, #1703) is resolved, refused or declined,
@@ -303,6 +325,19 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	if remoteName != "" {
 		if argv, err = insertRemoteControl(argv, remoteName); err != nil {
 			return err
+		}
+	}
+	if opts.RequireTrackedRepo != "" {
+		// A terminal and launch ID cannot prove which prompt or container
+		// an override selected. Check the effective command before LookPath
+		// replaces its first word, keeping the worker's model selection.
+		model := opts.Model
+		if model == "" {
+			model = cfg.Agents[agent].Model
+		}
+		want, err := builtinConfig().BuildCommand(agent, opts.Workflow, opts.Ticket, model, true)
+		if !sandbox || err != nil || !slices.Equal(argv, want) {
+			return errors.New("a tracked fleet launch requires the built-in sandbox workflow")
 		}
 	}
 	if !opts.DryRun && (opts.RequireExecutable || opts.Backend == "herdr") {
@@ -335,7 +370,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	// ErrWindowSpawned. Dry-run never probes, sandbox launches rely on boot-time
 	// provisioning, and user-defined workflows declare no adapter.
 	var hostProfile string
-	if !sandbox && agent == "codex" && (!opts.DryRun || opts.Backend == "herdr") {
+	if !sandbox && agent == setupdefaults.AgentCodex && (!opts.DryRun || opts.Backend == "herdr") {
 		if adapter, ok := BuiltinAdapter(agent, opts.Workflow); ok {
 			hostProfile, err = opts.hostCodexProfile(argv[0], adapter)
 			if err != nil {
@@ -354,31 +389,52 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	if name == "" {
 		name = slugify(opts.Workflow)
 	}
-	// A real Remote Control launch names its window or terminal the way the
-	// record store looks it up (<issue>-<workflow>), whatever spelling of the
-	// number the ticket argument used (042). The dry run keeps the #1645 spelling.
+	// A real Remote Control launch on tmux names its window the way the record
+	// store looks it up (<issue>-<workflow>), whatever spelling of the number the
+	// ticket argument used (042). The dry run keeps the #1645 spelling. A tracked
+	// Herdr launch, Remote Control or not, is named by its run's repo-scoped
+	// terminal name in the dry run too, so the dry run names the effective target
+	// (#1800).
 	var reserving *remoteIdentity
-	if remoteName != "" && !opts.DryRun {
+	if opts.Backend == "herdr" {
+		tracked, ok, err := request.herdrTracked(opts, cfg, agent, sandbox, nameArg)
+		if err != nil {
+			return err
+		}
+		if ok {
+			request.tracked = tracked
+			name = tracked.key().TerminalName()
+		}
+		// --json on Herdr Core follows this tracking decision (#1743): it reports any
+		// tracked refine or implement launch, and is refused here, before the off line
+		// and before anything is reserved or spawned, for every other launch.
+		if opts.RequireRemoteControl && (!ok || !remoteControlWorkflow(opts.Workflow)) {
+			return herdrRequiredError(opts.Workflow)
+		}
+	} else if remoteName != "" && !opts.DryRun {
 		reserving = &remote
 		name = runName(remote.Issue, remote.Workflow)
+	}
+	if opts.RequireTrackedRepo != "" && (request.tracked.Issue == 0 || !strings.EqualFold(request.tracked.key().Repo, opts.RequireTrackedRepo)) {
+		return errors.New("a tracked Herdr launch in the requested GitHub repository is required")
 	}
 	// A config request this launch cannot honor says so once, here, before either
 	// backend branch, and the run goes on without Remote Control (#1703).
 	if request.offReason != "" {
 		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlOffLine(request.offReason))
 	}
-	source := request.dryRunSource(opts)
 	ensure := opts.EnsureDaemon
 	if ensure == nil {
 		ensure = daemon.EnsureRunning
 	}
 	switch opts.Backend {
 	case "herdr":
-		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), remoteName, source, out, ensure, reserving, result)
+		return launchHerdr(opts, name, argv, hostProfile, cfg.TemplateProvenance(agent, opts.Workflow), request, nameArg, agent, out, ensure, result)
 	case "", "tmux":
 	default:
 		return fmt.Errorf("unknown terminal backend %q", opts.Backend)
 	}
+	source := request.dryRunSource(opts)
 	shellCommand := shellJoin(argv)
 
 	// Pin the attended flag off for an unattended (dispatch or babysit) spawn, as a
@@ -482,7 +538,7 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	// the cd prefix, like CENCI_ATTENDED, so it reaches the agent command.
 	var rr *remoteRun
 	if reserving != nil {
-		if rr, err = newRemoteRun(opts, remote, refinerun.BackendTmux, socket, session); err != nil {
+		if rr, err = newRemoteRun(opts, remote, refinerun.BackendTmux, socket, session, name); err != nil {
 			return err
 		}
 		res, launch, err := rr.admit()
@@ -513,9 +569,13 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlLine(remoteName))
 	}
 	// Record where the run lives before any other post-spawn step, so a failure of
-	// one of them still leaves a record the next call can classify.
+	// one of them still leaves a record the next call can classify. A confirm the
+	// store refused as stale (the reservation was no longer held) does not stop
+	// the steps below: the window exists, so they still run, but the result becomes
+	// unknown instead of launched.
+	confirmRefused := false
 	if rr != nil {
-		if err := rr.confirm(placement); err != nil {
+		if confirmRefused, err = rr.confirm(placement); err != nil {
 			return fmt.Errorf("window %q was created but %w: %w", name, err, ErrWindowSpawned)
 		}
 	}
@@ -524,7 +584,11 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	target := exactSession + ":=" + name
 	if err := ctrl.SetWindowOption(socket, target, "automatic-rename", "off"); err != nil {
 		displayTarget := session + ":" + name
-		return fmt.Errorf("setting automatic-rename off on %q: %w: %w", displayTarget, err, ErrWindowSpawned)
+		note := ""
+		if confirmRefused {
+			note = "; " + rr.untrackedNote()
+		}
+		return fmt.Errorf("setting automatic-rename off on %q: %w: %w%s", displayTarget, err, ErrWindowSpawned, note)
 	}
 
 	// Record the launch directory so the window-cleanup pass can resolve this
@@ -536,7 +600,10 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 		_, _ = fmt.Fprintf(opts.warnWriter(), "warning: could not record the launch directory on window %s: %v; window will not be auto-closed\n",
 			session+":"+name, err)
 	}
-	if rr != nil {
+	switch {
+	case confirmRefused:
+		*result = rr.notOwned()
+	case rr != nil:
 		*result = rr.launched(placement)
 	}
 	return nil
@@ -596,7 +663,19 @@ func (r remoteRefusal) reason() string {
 type remoteRequest struct {
 	identity  remoteIdentity
 	offReason string
+
+	// tracked is the run a Herdr launch reserves (#1800): the Remote Control identity,
+	// or an ordinary launch's own with no session name. The zero value reserves nothing.
+	tracked remoteIdentity
+
+	// A Herdr launch can reuse the same local git read for board labels,
+	// including a failed read that declined a soft request.
+	originRead bool
+	github     bool
 }
+
+// tracking reports whether the launch reserves a run.
+func (r remoteRequest) tracking() bool { return r.tracked.Issue > 0 }
 
 // remoteSourceOff is the dry-run source of a refine or implement run that requests
 // no Remote Control; the other two sources are RequestedByFlag and
@@ -625,15 +704,16 @@ func remoteControlKey(wf string) string {
 // error, before anything is spawned), then --no-remote-control (off), then, for a
 // `cenci run` refine or implement launch, that workflow's key in the host config
 // (remoteControl.refine or remoteControl.implement; soft: a refusal is offReason,
-// not an error). With RequireRemoteControl a launch that ends with no Remote
-// Control run is ErrRemoteControlRequired instead.
+// not an error). With RequireRemoteControl a tmux launch that ends with no Remote
+// Control run is ErrRemoteControlRequired instead; a Herdr Core launch is judged
+// after its tracking decision (#1743), in run.
 func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteRequest, error) {
 	var req remoteRequest
 	switch {
 	case opts.RemoteControl && opts.NoRemoteControl:
 		return req, errors.New("--remote-control conflicts with --no-remote-control")
 	case opts.RemoteControl:
-		id, refusal := checkRemoteControl(opts, cfg, agent, sandbox)
+		id, refusal := req.checkRemoteControl(opts, cfg, agent, sandbox)
 		if refusal.refused() {
 			return req, refusal.err()
 		}
@@ -641,7 +721,7 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 		req.identity = id
 	case opts.NoRemoteControl:
 	case opts.UseConfigRemoteControl && cfg.RemoteControl.requested(opts.Workflow):
-		id, refusal := checkRemoteControl(opts, cfg, agent, sandbox)
+		id, refusal := req.checkRemoteControl(opts, cfg, agent, sandbox)
 		if refusal.refused() {
 			req.offReason = refusal.reason()
 			break
@@ -649,13 +729,25 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 		id.RequestedBy = RequestedByConfig
 		req.identity = id
 	}
-	if opts.RequireRemoteControl && req.identity.Name == "" {
+	if opts.RequireRemoteControl && req.identity.Name == "" && opts.Backend != "herdr" {
 		return req, req.requiredError(opts, cfg)
 	}
 	return req, nil
 }
 
-// requiredError is ErrRemoteControlRequired with what the caller can do about it.
+// herdrRequiredError is ErrRemoteControlRequired for a Herdr Core launch `--json`
+// cannot report (#1743): a workflow other than refine and implement, or an untracked
+// launch. The text is fixed and echoes no argument.
+func herdrRequiredError(workflow string) error {
+	if !remoteControlWorkflow(workflow) {
+		return fmt.Errorf("%w: --json reports refine and implement runs only", ErrRemoteControlRequired)
+	}
+	return fmt.Errorf("%w: this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, "+
+		"a GitHub origin remote, and the host or the built-in sandboxCommand)", ErrRemoteControlRequired)
+}
+
+// requiredError is ErrRemoteControlRequired on tmux, with what the caller can do
+// about it.
 func (r remoteRequest) requiredError(opts Opts, cfg FileConfig) error {
 	key := remoteControlKey(opts.Workflow)
 	switch {
@@ -687,7 +779,7 @@ func (r remoteRequest) dryRunSource(opts Opts) string {
 // the resolved GitHub repository, the issue number, the launch directory and the
 // workflow (#1659). An unsupported combination or a repository whose GitHub origin
 // cannot be read is a refusal. Nothing has been spawned either way.
-func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, remoteRefusal) {
+func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (remoteIdentity, remoteRefusal) {
 	unsupported := func(detail string) (remoteIdentity, remoteRefusal) {
 		return remoteIdentity{}, remoteRefusal{detail: detail}
 	}
@@ -699,7 +791,7 @@ func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (
 		return unsupported("without the sandbox (--no-sandbox)")
 	case !sandbox:
 		return unsupported(`without the sandbox ("sandbox": false in ` + cfg.configRef() + ")")
-	case agent != "claude":
+	case agent != setupdefaults.AgentClaude:
 		return unsupported(fmt.Sprintf("with agent %q (Claude only)", agent))
 	case !remoteControlWorkflow(opts.Workflow):
 		return unsupported(fmt.Sprintf("with workflow %q (refine and implement only)", opts.Workflow))
@@ -720,7 +812,13 @@ func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
 	defer cancel()
-	id, err := (&ticketstate.Resolver{}).Resolve(ctx, dir)
+	var id ticketstate.Identity
+	if opts.Backend == "herdr" {
+		id, r.github, err = ticketstate.ResolveLaunch(ctx, dir)
+		r.originRead = true
+	} else {
+		id, err = (&ticketstate.Resolver{}).Resolve(ctx, dir)
+	}
 	if err != nil {
 		return remoteIdentity{}, noOrigin
 	}
@@ -741,7 +839,60 @@ func checkRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool) (
 		Issue:    issue,
 		Dir:      dir,
 		Workflow: opts.Workflow,
+		Agent:    agent,
 	}, remoteRefusal{}
+}
+
+// errTrackingOrigin is the fixed message of a launch that would be tracked by its
+// repository but whose origin remote git could not be read. It wraps nothing: git's
+// own errors can name a path or a remote URL.
+var errTrackingOrigin = errors.New("the repository's origin remote could not be read, so this run cannot be tracked; try again")
+
+// trackedWorkflow reports whether wf is one of the workflows the run store keys.
+func trackedWorkflow(wf string) bool {
+	switch wf {
+	case refinerun.WorkflowRefine, refinerun.WorkflowImplement, refinerun.WorkflowCIRepair,
+		refinerun.WorkflowMergeRepair, refinerun.WorkflowBabysitReview:
+		return true
+	}
+	return false
+}
+
+// herdrTracked resolves the run a Herdr Core launch reserves before it spawns
+// (#1800). A Remote Control launch reserves its own identity. Any other launch is
+// tracked when its workflow is one the run store keys, the first word of ticket is a
+// positive integer, its origin is GitHub, and it runs on the host or in a sandbox
+// whose command is the built-in one (the container of a custom command is not the
+// one the placement resolver names). Everything else keeps today's unreserved
+// launch, and so does a repository whose lack of a GitHub origin git confirmed. An
+// origin whose absence is not confirmed (git did not answer, a git location override
+// is set, several origin URLs) fails the launch, a dry run included, because
+// guessing "untracked" there could launch a duplicate of a run that is live.
+// The origin read is recorded for the board labels, so it happens once.
+func (r *remoteRequest) herdrTracked(opts Opts, cfg FileConfig, agent string, sandbox bool, ticket string) (remoteIdentity, bool, error) {
+	if r.identity.Name != "" {
+		return r.identity, true, nil
+	}
+	number, numbered := leadingTicketNumber(ticket)
+	issue, convErr := strconv.Atoi(number)
+	if !numbered || convErr != nil || !trackedWorkflow(opts.Workflow) || (sandbox && !cfg.builtinSandboxCommand(agent)) {
+		return remoteIdentity{}, false, nil
+	}
+	dir, err := launchRepoDir(opts.Dir)
+	if err != nil {
+		return remoteIdentity{}, false, fmt.Errorf("resolving Herdr working directory: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remoteControlOriginTimeout)
+	defer cancel()
+	id, github, err := ticketstate.ResolveLaunch(ctx, dir)
+	r.originRead, r.github = true, err == nil && github
+	switch {
+	case errors.Is(err, ticketstate.ErrOriginUnreadable):
+		return remoteIdentity{}, false, errTrackingOrigin
+	case err != nil || !github:
+		return remoteIdentity{}, false, nil
+	}
+	return remoteIdentity{Repo: id.Repo, Issue: issue, Dir: dir, Workflow: opts.Workflow, Agent: agent, Host: !sandbox}, true, nil
 }
 
 // leadingTicketNumber returns the first word of ticket, as written, when it is a

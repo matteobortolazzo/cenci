@@ -2,16 +2,21 @@
 
 > A [cenci-watch](../../README.md) status surface for SwiftBar.
 
-Live counts of Claude Code and Codex sessions in your macOS menu bar. Polls
-`cenci widget-json` and renders the snapshot as a [SwiftBar](https://swiftbar.app)
-plugin — the same Waybar JSON contract the noctalia and dms widgets consume, so
-there are no daemon or Go changes.
+See which agents need attention on this Mac and on the machines connected
+to Herdr Desktop. The [SwiftBar](https://swiftbar.app) plugin reads
+`cenci widget-json` every five seconds. Local Watch sessions, budget and
+dispatch details stay in their own section.
 
 ## Requirements
 
 - [SwiftBar](https://swiftbar.app) — `brew install swiftbar`
 - [cenci](https://github.com/matteobortolazzo/cenci/tree/main/watch) daemon running
 - The `cenci` binary reachable from SwiftBar (see the PATH note below)
+- For machine groups, use the same macOS account and Herdr Core session as
+  Desktop. Add machines in Desktop. Watch uses those connections, including
+  for agents started outside cenci and agents without a visible pane. The
+  viewer can run without tmux, a local checkout, runner enrollment, Docker
+  or a cenci installation on remote machines.
 
 ### The GUI-PATH gotcha
 
@@ -20,9 +25,11 @@ include `/opt/homebrew/bin`, `/usr/local/bin`, or the plugin `bin/` dir. The plu
 resolves the binary in this order:
 
 1. `$CENCI_BIN` (env var, or a SwiftBar variable — set this if the item never appears)
-2. `/opt/homebrew/bin/cenci`, `/usr/local/bin/cenci`
-3. `~/.claude/plugins/cache/*/cenci-watch/*/bin/cenci` (bootstrap install)
-4. bare `cenci` on `PATH`
+2. `~/.local/bin/cenci` (the installer's stable link)
+3. `/opt/homebrew/bin/cenci`, `/usr/local/bin/cenci`
+4. `~/.claude/plugins/cache/*/cenci-watch/*/bin/cenci` or
+   `~/.claude/plugins/marketplaces/*/watch/plugin/bin/cenci`
+5. bare `cenci` on `PATH`
 
 If none resolve, the plugin emits nothing (the menu bar item stays hidden).
 
@@ -40,11 +47,19 @@ claude plugin marketplace add matteobortolazzo/cenci
 claude plugin install cenci-watch   # or: claude plugin update cenci-watch
 ```
 
-Confirm it works (prints Waybar JSON when a session is live, nothing when idle):
+For a viewer that starts at login, install the
+[launchd service](../../README.md#login-service-cenci-daemon-install-serviceuninstall-serviceservice-status).
+Use the account that runs Desktop.
 
 ```sh
+cenci daemon install-service
+cenci daemon service-status
 cenci widget-json
 ```
+
+With Core connected, look for a `herdr` object in the JSON even when
+all agents run elsewhere. If you already use a login service, restart the
+daemon after updating the binary with `cenci daemon restart`.
 
 Codex-only or hacking on the source? Install the binary by hand and start the daemon
 per the [main README](../../README.md#advanced--development).
@@ -130,13 +145,48 @@ It removes the `cenci.5s.sh` symlink from the resolved Plugin Folder (if it's
 still the one this plugin created) and restarts SwiftBar so the change takes
 effect immediately. The `PluginDirectory` default itself is left untouched.
 
-## Behavior
+## Read the Herdr menu
+
+`H 2/4 · ▶ 1` means two of four Herdr terminals need attention. The
+remaining count is the local Watch summary. A terminal with a blocked or
+failed helper counts once, even when another agent on that terminal also
+needs help. A local Watch input request on a matching terminal also counts
+once. Avoid adding the Herdr and local figures together.
+
+- Open the menu to see the last refresh in UTC. Machines needing attention
+  come first. Open a machine to see blocked and failed agents first,
+  followed by its other agents. Helpers carry a `(helper)` tag.
+- **This Mac** shows bare addresses such as `t3`. Each remote row includes
+  its full locator, such as `box/t3`. `Done` is a program status for the
+  current turn. It says nothing about a ticket's completion or merge.
+  `Unknown` means Core has no usable status. A matching local input request
+  appears as `Local input needed`. When Core is idle or unknown, Watch can
+  add `Locally running`, `Locally done` or `Locally stopped` beside it.
+- A trailing `?` flags an incomplete view. Look for an offline, connecting,
+  login or update message on each machine, or **Partial list** for a
+  truncated snapshot. Counts cover only fresh terminals. Offline machine
+  headings omit counts, and the menu shows `H ?` while Core is offline.
+  Retained agents show **Unknown (stale)** until Watch receives fresh data.
+  Fix login or connection problems in Desktop. The menu recovers on refresh.
+- With [Herdr Desktop's focus command](https://github.com/herdrdev/herdr-app/blob/master/docs/commands.md#agentfocus)
+  installed at `~/.local/bin/herdr-app`, click a live row to show that
+  agent's terminal. The click reads Watch again and checks the record ID
+  and machine before requesting focus. If a row is stale, the terminal
+  changed, the app cannot focus it or the plugin path contains unsupported
+  characters, use the displayed address in Desktop. Both root and helper
+  rows point to their terminal.
+
+A regular refresh only reads the local snapshot. The plugin never opens
+an SSH connection, sends terminal input or launches work. It displays the
+limited Herdr metadata supplied by Watch and ignores terminal content,
+command lines and paths.
+
+## Local Watch and older versions
 
 - Polls on SwiftBar's filename interval (`cenci widget-json` is a cheap socket read).
-- **Hides completely** when `alt=none` (no live sessions and the fleet dispatch loop
-  is disabled/absent) or the daemon is down — matching the noctalia/dms widgets. When
-  there are zero live sessions but the fleet dispatch loop is enabled, `class` stays
-  `none` but `alt` becomes `dispatch-only`, so the item stays visible.
+- With older widget JSON or no Herdr view, the item **hides** when `alt=none`
+  (no live sessions and no dispatch loop) or the daemon is down. With a
+  dispatch loop and zero sessions, `alt=dispatch-only` keeps the item visible.
 - Menu bar line shows the counts (`text`), tinted by the highest-priority status.
 - The dropdown lists one row per session (`session:index - name`, or `name` for
   paneless sessions), each colored by *its own* status — so a `need-input` row is
@@ -148,14 +198,13 @@ effect immediately. The `PluginDirectory` default itself is left untouched.
 
   | class | SF Symbol | color |
   |---|---|---|
-  | `need-input` | `exclamationmark.triangle.fill` | red |
+  | `need-input`, `failed` | `exclamationmark.triangle.fill` | red |
   | `escalated` | `questionmark.circle.fill` | yellow |
   | `running` | `brain.head.profile.fill` | blue |
   | `done` | `checkmark.circle.fill` | green |
   | `stopped` | `pause.circle.fill` | orange |
   | `idle` | (no icon) | — |
 
-  `need-input` is the loudest treatment — that's the whole point of the surface.
 - When per-agent-type budget headroom is available, the dropdown also gets one row
   per agent (e.g. `claude 73%`), read from the numeric `headroom` field (not by
   re-parsing `text`/`tooltip`) and sorted by agent name for a stable order. Each row
@@ -186,15 +235,81 @@ effect immediately. The `PluginDirectory` default itself is left untouched.
 
 ## Troubleshooting
 
-- **Item never appears**: confirm `cenci widget-json` prints JSON in a shell. If it
-  prints nothing (`"alt":"none"`), there are no live sessions and the fleet dispatch
-  loop is off — start a Claude Code or Codex session and try again. If it works in a
-  shell but not in SwiftBar, it's the GUI-PATH gotcha: set `CENCI_BIN` to the
-  absolute path (`command -v cenci`).
-- **Daemon not running**: check `pgrep -af cenci`. The daemon is started by the
-  plugin bootstrap / your tmux config.
-- **Verify the plugin directly**:
+- **If the item never appears**, confirm `cenci widget-json` prints JSON in a shell. If it
+  prints nothing, check the daemon and the Core connection. An older daemon
+  can also hide the item when there are no sessions or dispatch loop. If it works in a
+  shell but not in SwiftBar, set `CENCI_BIN` to the absolute path shown by
+  `command -v cenci`.
+- **If the daemon is down**, check `cenci daemon status` and
+  `cenci daemon service-status`. Install the login service above or run
+  `cenci daemon start` in a dedicated terminal.
+- **Verify the plugin directly** from the `watch/` directory.
   ```sh
-  CENCI_BIN="$(command -v cenci)" ./plugin/macos/cenci.5s.sh
+  ./plugin/macos/cenci.5s.sh
   ```
-- **Run the smoke test**: `./plugin/macos/test.sh` (or `make test-macos`).
+- **Run the smoke test** with `./plugin/macos/test.sh` or `make test-macos`.
+  macOS exercises the native JavaScript for Automation interpreter. On
+  other platforms, Node can run the embedded JavaScript with a simulated
+  Foundation bridge. Both paths use fixture agents and fake application
+  commands for the install, upgrade, removal and focus checks.
+  [Installed Mac verification](#installed-mac-verification) records the
+  live menu, machine connections, sleep and login checks.
+
+## Installed Mac verification
+
+The owner ran this installed check for
+[#1749](https://github.com/matteobortolazzo/cenci/issues/1749) on 2026-12-15,
+attended, on their own Mac with Herdr Desktop connected to other machines.
+An agent session on the same Mac read `cenci status`, `cenci widget-json`,
+`cenci dispatch status`, the plugin output and launchd. The owner compared
+the live menu with Desktop. They reported the transition and login checks
+as one summary, without per-step notes. A row says which source it relies
+on, and a step nobody recorded is `not observed`.
+
+- macOS: 27.2.1 (arm64)
+- Herdr Core: 0.1.23
+- Herdr Desktop: 0.1.21
+- SwiftBar: 2.1.1
+- cenci: cenci-watch 2.101.2, a release (`cenci-watch/v2.101.2`)
+- Install: an upgrade from cenci-watch 0.57.0. The daemon previously ran
+  unsupervised. This run installed the launchd service.
+
+Fixture legend:
+
+- **This Mac**: the Mac that runs Desktop, Watch and SwiftBar.
+- `box-a`: a connected machine running Claude Code and Codex agents.
+- `box-b`: a second connected machine.
+
+Hostnames, account names, repository names, terminal content, screenshots
+of work, credentials and transcripts are excluded from this record.
+
+| Scenario | Outcome |
+|---|---|
+| Startup after install or upgrade | pass — after the upgrade, `cenci version` printed `cenci 2.101.2`, `cenci daemon service-status` printed `service: enabled`, and SwiftBar showed the item after `install.sh` |
+| Watch reads the same Core instance as Desktop | pass — `cenci widget-json` contained a `herdr` object with no `HC_SESSION` or `HC_SOCKET` set, and the owner confirmed the machines matched Desktop |
+| Persistence across a login or restart through the launchd service | pass — the owner reported the menu returned after a login; the service is loaded under launchd as `io.github.matteobortolazzo.cenci-watch` |
+| A local agent | pass — **This Mac** listed `Working · t4 · claude-code`, matching `cenci status` |
+| Agents on two connected machines, with totals and attention per machine | pass — the menu read `H 0/7`, with **This Mac** at `0/1` and `box-a` at `0/6 need attention`; the owner reported `box-b` connected and listed too, but its totals were not recorded |
+| A non-cenci agent started directly by Herdr | pass — a Codex agent appeared on `box-a` as `codex` (idle), and the owner confirmed it |
+| A remote-only view | not observed (This Mac always had a local agent during the run) |
+| Colliding short terminal addresses on different machines | not observed (no two machines used the same short address during the run) |
+| `(helper)` tags and unrelated shells | pass — helper rows on `box-a` carried `(helper)` next to their root agent on the same terminal, and no plain shell appeared as an agent row (no shell was compared with Desktop) |
+| Blocked, working and `Done` states compared with Desktop | pass — `Working` and `Done` rows appeared on This Mac and `box-a`; the owner reported a blocked agent matched Desktop during the blocked-to-running check |
+| A remote agent going from blocked to running | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Disconnecting one machine while another is still used | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Reconnecting | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Sleep and wake | pass — the owner reported the menu followed Desktop (summary report, no per-step notes) |
+| Core restart | pass — the owner reported the menu recovered; whether it showed `H ?` while Core was offline was not recorded |
+| Machine removal | pass — the owner reported the menu followed Desktop; whether the removed machine was added back afterward was not recorded |
+| Stale markers (`Unknown (stale)`, trailing `?`, `H ?`) | not observed (the owner's summary did not name the markers seen) |
+| Recovery without duplicate rows | not observed (the owner's summary did not itemize a duplicate check) |
+| Focus or locator on a local row and on a remote row | not observed (`~/.local/bin/herdr-app` is installed, but no click was recorded) |
+| No cenci on a remote host | not observed (whether `box-a` or `box-b` runs cenci was not recorded) |
+| No local delivery runner | pass — `cenci dispatch status` printed `Not enrolled` for the repository, and no `cenci run`, `dispatch` or `babysit` process ran on This Mac |
+| No tmux or Docker-in-Docker on the Mac | not observed (Docker is not installed, but tmux is installed on This Mac) |
+| No remote work signaled or controlled | pass — `cenci status` showed `Dispatch loop: disabled` and `babysit: none`, with nothing dispatched |
+| Observed remote agents add no slots to `cenci dispatch status`'s capacity line | pass — with 9 Herdr agents observed, the line read `capacity: 0/3 slots` |
+
+### Differences
+
+None observed.

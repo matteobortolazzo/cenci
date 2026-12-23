@@ -579,6 +579,160 @@ func TestControlResponseDeadline_ProductionValueIsFiveSeconds(t *testing.T) {
 	}
 }
 
+// -- #1835: launch identity on the stop/status requests ----------------------
+//
+// The two control kinds carry the same identity triple as ArmRequest, with the
+// same JSON tags: tmux_pane always (an empty pane is "" on the wire, which the
+// daemon reads as paneless), tmux_socket and launch_id only when set.
+
+const (
+	identityTestPane     = "%3"
+	identityTestSocket   = "/tmp/tmux-1000/cenci"
+	identityTestLaunchID = "0123456789abcdef0123456789abcdef"
+)
+
+// identityCase adapts a control kind so one table drives stop and status: serve
+// registers a recording handler on a receiver and returns a reader of the
+// identity triple that handler decoded; send sends the triple to a socket path.
+type identityCase struct {
+	name  string
+	serve func(recv *EventReceiver) (seen func() (pane, socket, launchID string))
+	send  func(path, pane, socket, launchID string) error
+}
+
+func identityCases() []identityCase {
+	return []identityCase{
+		{
+			name: "stop",
+			serve: func(recv *EventReceiver) func() (string, string, string) {
+				var got BabysitStopRequest
+				recv.SetBabysitStopHandler(func(req BabysitStopRequest) BabysitStopResponse {
+					got = req
+					return BabysitStopResponse{OK: true}
+				})
+				return func() (string, string, string) { return got.TmuxPane, got.TmuxSocket, got.LaunchID }
+			},
+			send: func(path, pane, socket, launchID string) error {
+				_, err := SendBabysitStop(path, BabysitStopRequest{PR: "42", Repo: "o/r", TmuxPane: pane, TmuxSocket: socket, LaunchID: launchID})
+				return err
+			},
+		},
+		{
+			name: "status",
+			serve: func(recv *EventReceiver) func() (string, string, string) {
+				var got BabysitStatusRequest
+				recv.SetBabysitStatusHandler(func(req BabysitStatusRequest) BabysitStatusResponse {
+					got = req
+					return BabysitStatusResponse{OK: true, Status: &BabysitStatus{PR: 42, Repo: "o/r"}}
+				})
+				return func() (string, string, string) { return got.TmuxPane, got.TmuxSocket, got.LaunchID }
+			},
+			send: func(path, pane, socket, launchID string) error {
+				_, err := SendBabysitStatus(path, BabysitStatusRequest{PR: "42", Repo: "o/r", TmuxPane: pane, TmuxSocket: socket, LaunchID: launchID})
+				return err
+			},
+		},
+	}
+}
+
+// captureWireLine serves one connection on a raw listener, returns the request
+// line it read, and acks so the client call completes.
+func captureWireLine(t *testing.T) (path string, line func() string) {
+	t.Helper()
+	path = tempSocket(t)
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	lines := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		l, _ := bufio.NewReader(conn).ReadString('\n')
+		lines <- l
+		_, _ = conn.Write([]byte(`{"ok":true}` + "\n"))
+	}()
+	return path, func() string {
+		select {
+		case l := <-lines:
+			return l
+		case <-time.After(5 * time.Second):
+			t.Fatal("the raw listener never received the request line")
+			return ""
+		}
+	}
+}
+
+func TestControlRequests_RoundTripTheLaunchIdentity(t *testing.T) {
+	for _, tc := range identityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			path, recv := startControlReceiver(t)
+			seen := tc.serve(recv)
+			acceptControl(t, recv)
+			if err := tc.send(path, identityTestPane, identityTestSocket, identityTestLaunchID); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			pane, socket, launchID := seen()
+			if pane != identityTestPane || socket != identityTestSocket || launchID != identityTestLaunchID {
+				t.Errorf("handler saw (pane %q, socket %q, launch %q), want (%q, %q, %q)",
+					pane, socket, launchID, identityTestPane, identityTestSocket, identityTestLaunchID)
+			}
+		})
+	}
+}
+
+func TestControlRequests_WireLineCarriesTheIdentityKeys(t *testing.T) {
+	for _, tc := range identityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			path, line := captureWireLine(t)
+			if err := tc.send(path, identityTestPane, identityTestSocket, identityTestLaunchID); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			var wire map[string]any
+			if err := json.Unmarshal([]byte(line()), &wire); err != nil {
+				t.Fatalf("wire line is not one JSON object: %v", err)
+			}
+			for key, want := range map[string]string{"tmux_pane": identityTestPane, "tmux_socket": identityTestSocket, "launch_id": identityTestLaunchID} {
+				if wire[key] != want {
+					t.Errorf("wire %s = %#v, want %q", key, wire[key], want)
+				}
+			}
+		})
+	}
+}
+
+// An empty launch_id and tmux_socket are absent from the wire line, while an
+// empty tmux_pane is still sent (as "", the same tag ArmRequest uses): the daemon
+// reads it as a paneless launch.
+func TestControlRequests_EmptyIdentityKeepsTheWireShapeOfArm(t *testing.T) {
+	for _, tc := range identityCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			path, line := captureWireLine(t)
+			if err := tc.send(path, "", "", ""); err != nil {
+				t.Fatalf("send: %v", err)
+			}
+			raw := line()
+			var wire map[string]any
+			if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+				t.Fatalf("wire line %q is not one JSON object: %v", raw, err)
+			}
+			if _, ok := wire["launch_id"]; ok {
+				t.Errorf("wire line %q carries a launch_id key, want it absent when empty", raw)
+			}
+			if _, ok := wire["tmux_socket"]; ok {
+				t.Errorf("wire line %q carries a tmux_socket key, want it absent when empty", raw)
+			}
+			if pane, ok := wire["tmux_pane"]; !ok || pane != "" {
+				t.Errorf("wire line %q: tmux_pane = %#v (present=%v), want an empty string on the wire", raw, pane, ok)
+			}
+		})
+	}
+}
+
 func TestSendControl_EOFWithoutReplyClassifiesAsNoResponse(t *testing.T) {
 	for _, tc := range controlCases() {
 		t.Run(tc.name, func(t *testing.T) {
@@ -600,5 +754,174 @@ func TestSendControl_EOFWithoutReplyClassifiesAsNoResponse(t *testing.T) {
 				t.Fatalf("err = %v, want errors.Is(err, ErrArmNoResponse)", err)
 			}
 		})
+	}
+}
+
+// -- #1786: the structured arm outcome on the wire ---------------------------
+
+// rawArmReply writes line to a running receiver and returns the one reply line
+// as a generic JSON object, or nil when the receiver closed with no reply.
+func rawArmReply(t *testing.T, path, line string) map[string]any {
+	t.Helper()
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte(line + "\n")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	reply, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return nil
+	}
+	var got map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(reply)), &got); err != nil {
+		t.Fatalf("reply %q is not one JSON object: %v", reply, err)
+	}
+	return got
+}
+
+// The receiver's own nacks, sent before any handler runs, carry the structured
+// outcome "refused" so a new client never has to guess. The paths that fail
+// before the "babysit-arm" kind is decoded (an oversize line, an undecodable
+// envelope) still write no reply: replying there would change the hook-event
+// path, and the client maps the silence to unknown.
+func TestEventReceiver_PreHandlerNacksCarryRefusedOutcome(t *testing.T) {
+	t.Run("a body that fails to unmarshal", func(t *testing.T) {
+		path := tempSocket(t)
+		recv, err := NewEventReceiver(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recv.Close() }()
+		recv.SetArmHandler(func(ArmRequest) ArmResponse {
+			t.Error("the handler must not run for a body that fails to unmarshal")
+			return ArmResponse{OK: true}
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go recv.Accept(ctx)
+		time.Sleep(10 * time.Millisecond)
+
+		got := rawArmReply(t, path, `{"kind":"babysit-arm","pr":12345,"repo":"o/r","agent":"claude"}`)
+		if got["ok"] != false || got["outcome"] != ArmOutcomeRefused || got["reason"] == "" {
+			t.Errorf("reply = %v, want ok false, outcome %q and a reason", got, ArmOutcomeRefused)
+		}
+	})
+
+	t.Run("no handler installed", func(t *testing.T) {
+		path := tempSocket(t)
+		recv, err := NewEventReceiver(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recv.Close() }()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go recv.Accept(ctx)
+		time.Sleep(10 * time.Millisecond)
+
+		resp, err := SendArmRequest(path, validArmRequest())
+		if err != nil {
+			t.Fatalf("SendArmRequest: %v", err)
+		}
+		if resp.OK || resp.Outcome != ArmOutcomeRefused || resp.Reason == "" {
+			t.Errorf("resp = %+v, want a nack with outcome %q and a reason", resp, ArmOutcomeRefused)
+		}
+	})
+
+	t.Run("an oversize line and an undecodable envelope get no reply", func(t *testing.T) {
+		path := tempSocket(t)
+		recv, err := NewEventReceiver(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = recv.Close() }()
+		recv.SetArmHandler(func(ArmRequest) ArmResponse { return ArmResponse{OK: true} })
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go recv.Accept(ctx)
+		time.Sleep(10 * time.Millisecond)
+
+		for name, line := range map[string]string{
+			"oversize":    `{"kind":"babysit-arm","repo":"` + strings.Repeat("X", 5000) + `"}`,
+			"undecodable": `not json at all`,
+		} {
+			if got := rawArmReply(t, path, line); got != nil {
+				t.Errorf("%s: reply = %v, want none before the kind is known", name, got)
+			}
+		}
+	})
+}
+
+// A handler's reply crosses the wire whole: outcome, generation and reason come
+// back exactly, through the real receiver and SendArmRequest.
+func TestArmResponse_StructuredOutcomeRoundTrips(t *testing.T) {
+	for _, want := range []ArmResponse{
+		{OK: true, Outcome: ArmOutcomeConfirmed, Generation: 4},
+		{OK: true, Outcome: ArmOutcomeDuplicate, Generation: 2},
+		{OK: false, Outcome: ArmOutcomePending, Generation: 7, Reason: "the supervisor has not confirmed ownership yet"},
+		{OK: false, Outcome: ArmOutcomeRefused, Generation: 9, Reason: "a daemon reason"},
+		{OK: false, Outcome: ArmOutcomeRefused, Reason: "no generation when no record was written"},
+	} {
+		t.Run(want.Outcome+want.Reason, func(t *testing.T) {
+			path := tempSocket(t)
+			recv, err := NewEventReceiver(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = recv.Close() }()
+			recv.SetArmHandler(func(ArmRequest) ArmResponse { return want })
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go recv.Accept(ctx)
+			time.Sleep(10 * time.Millisecond)
+
+			got, err := SendArmRequest(path, validArmRequest())
+			if err != nil {
+				t.Fatalf("SendArmRequest: %v", err)
+			}
+			if got != want {
+				t.Errorf("reply = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+// Old daemons and old clients keep working: the two new keys are omitted when
+// empty, so a bare ack and a plain nack are byte-identical to what they were, and
+// a reply carrying the new keys still decodes for a client that knows only ok and
+// reason.
+func TestArmResponse_OldDaemonShapeIsUnchangedAndNewKeysAreAdditive(t *testing.T) {
+	for _, tc := range []struct {
+		resp ArmResponse
+		want string
+	}{
+		{ArmResponse{OK: true}, `{"ok":true}`},
+		{ArmResponse{OK: false, Reason: "x"}, `{"ok":false,"reason":"x"}`},
+		{ArmResponse{OK: true, Outcome: ArmOutcomeConfirmed, Generation: 3}, `{"ok":true,"outcome":"confirmed","generation":3}`},
+	} {
+		data, err := json.Marshal(tc.resp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != tc.want {
+			t.Errorf("marshal(%+v) = %s, want %s", tc.resp, data, tc.want)
+		}
+	}
+
+	var bare ArmResponse
+	if err := json.Unmarshal([]byte(`{"ok":true}`), &bare); err != nil || bare.OK != true || bare.Outcome != "" || bare.Generation != 0 {
+		t.Errorf("a bare old-daemon ack decoded to %+v (err %v), want ok with no outcome and no generation", bare, err)
+	}
+
+	var old struct {
+		OK     bool   `json:"ok"`
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(`{"ok":false,"outcome":"pending","generation":5,"reason":"r"}`), &old); err != nil || old.OK || old.Reason != "r" {
+		t.Errorf("an old client decoded a new reply to %+v (err %v), want ok false and the reason", old, err)
 	}
 }

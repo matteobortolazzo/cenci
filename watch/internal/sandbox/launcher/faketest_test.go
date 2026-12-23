@@ -105,6 +105,26 @@ import (
 //	                     classification for this marker; any other non-zero
 //	                     exit (e.g. 1) scripts the legitimately-absent
 //	                     classification instead.
+//	FAKE_AZURE_SEEDED_MARKER → whether the short-lived
+//	                     `run --entrypoint /usr/bin/test ... -f ...cenci-host-
+//	                     seeded` home-volume probe finds the marker (#1804's
+//	                     kept-Azure-copies marker, written by
+//	                     sandbox/lib/seed-auth.sh and probed by
+//	                     warnAzureKeptCopies, which never reads its content, so
+//	                     the fake never prints any): a non-empty value is a
+//	                     present marker (exit 0), unset/empty an absent one
+//	                     (exit 1). FAKE_AZURE_SEEDED_MARKER_EXIT, when set to a
+//	                     non-zero code, wins over that answer and is that
+//	                     probe's exit code: 1 is absent, anything else (125,
+//	                     126, 127, 137, ...) is a failed probe (#1163), unlike
+//	                     the cat-based reads above where only 125/126/127 fail.
+//	                     FAKE_AZURE_SEEDED_MARKER_SLEEP (seconds) delays the
+//	                     answer, to script a hung probe, and
+//	                     FAKE_AZURE_SEEDED_MARKER_SIGNAL (a kill(1) signal name)
+//	                     makes the probe die of that signal. Without this case
+//	                     the generic fallthrough would answer
+//	                     `fake-container-id` with exit 0 (a present marker) and
+//	                     every launch would print the warning.
 //	FAKE_EVENTS_MARKER  → content returned by the short-lived
 //	                     `run --entrypoint /bin/cat ... .cenci-events-
 //	                     undelivered` home-volume read (#1122's dropped-
@@ -160,6 +180,27 @@ import (
 //	                     to "sha256:fresh".
 //	FAKE_IMAGE_ID_EXIT  — that probe's exit code (default 0); nonzero
 //	                     simulates the image-ID probe itself failing.
+//	FAKE_IMAGE_LABELS   — (#1803) `image inspect --format '{{json
+//	                     .Config.Labels}}' <image>` stdout, the label object
+//	                     azureCLICapability classifies (cenci.tool.azure-cli
+//	                     and cenci.base-version). Told apart by the
+//	                     `{{json .Config.Labels}}` format-string token.
+//	                     Defaults to "" (no output), which the classifier reads
+//	                     as unverifiable, so an unscripted image is never
+//	                     taken for one that provides the Azure CLI.
+//	                     FAKE_IMAGE_LABELS_EXIT (default 0) is that probe's
+//	                     exit code.
+//	FAKE_AZURE_STAGING  — (#1803) `inspect --format '{{index .Config.Labels
+//	                     "cenci-sand.azure-staging"}}' <container>` stdout, the
+//	                     reuse label a running container was created with,
+//	                     told apart by the `cenci-sand.azure-staging` token.
+//	                     Defaults to "none", mirroring a container created
+//	                     without Azure staging; set it to the empty string to
+//	                     script a container created before the label existed.
+//	                     FAKE_AZURE_STAGING_EXIT (default 0) is that read's
+//	                     exit code. Must stay byte-parallel with
+//	                     sandbox_clitest_helpers_test.go's writeScriptedRuntime
+//	                     (#493 keep-in-sync note).
 //	FAKE_CONTAINER_IMAGES — space-separated `name=<ref>|<id>` pairs
 //	                     answering the combined per-container probe
 //	                     `inspect --format '{{.Config.Image}}|{{.Image}}'
@@ -173,7 +214,7 @@ import (
 //	                     verbatim as the probe's stdout; a container absent
 //	                     from the list defaults to
 //	                     "cenci-sandbox:latest|<FAKE_IMAGE_ID default>".
-//	                     Must stay byte-parallel with engine_test.go's
+//	                     Must stay byte-parallel with engine_fixture_test.go's
 //	                     buildEngine and sandbox_clitest_helpers_test.go's
 //	                     writeScriptedRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_IMAGE_EXIT — the per-container combined probe's exit code
@@ -316,6 +357,7 @@ image)
   if [ "$2" = inspect ]; then
     case "$*" in
     *'{{.Id}}'*) fv IMAGE_ID "sha256:fresh"; exit "$(fe IMAGE_ID)" ;;
+    *'{{json .Config.Labels}}'*) fv IMAGE_LABELS ""; printf '\n'; exit "$(fe IMAGE_LABELS)" ;;
     esac
   fi
   ;;
@@ -338,6 +380,13 @@ run)
     *'.cenci-dockerd-startup-error'*) fv DOCKERD_MARKER ""; exit "$(fe DOCKERD_MARKER)" ;;
     *'.cenci-events-undelivered'*) fv EVENTS_MARKER ""; exit "$(fe EVENTS_MARKER)" ;;
     esac
+    ;;
+  *'/usr/bin/test'*'.cenci-host-seeded'*)
+    sl="$(fv AZURE_SEEDED_MARKER_SLEEP "")"; [ -z "$sl" ] || sleep "$sl"
+    sg="$(fv AZURE_SEEDED_MARKER_SIGNAL "")"; [ -z "$sg" ] || kill -s "$sg" $$
+    ex="$(fe AZURE_SEEDED_MARKER)"; [ "$ex" = 0 ] || exit "$ex"
+    [ -n "$(fv AZURE_SEEDED_MARKER "")" ] || exit 1
+    exit 0
     ;;
   esac
   ;;
@@ -369,6 +418,7 @@ inspect)
     printf '%s\n' "$result"
     exit "$(fe INSPECT_IMAGE)"
     ;;
+  *'cenci-sand.azure-staging'*) fv AZURE_STAGING "none"; printf '\n'; exit "$(fe AZURE_STAGING)" ;;
   *'cenci-sand.dind'*)
     rs="$(fv REUSE_POSTURE_STDERR "")"; [ -z "$rs" ] || printf '%s\n' "$rs" >&2
     fvb REUSE_POSTURE "|runc|0\nworkspace-vol::/workspace\n\n" ;;

@@ -205,6 +205,36 @@ func TestClose_BabysitSupervisedWindow_SkippedAndForceable(t *testing.T) {
 	}
 }
 
+// A refused state file never clears by itself: its skip line names --force and
+// promises no later close (#1985).
+func TestClose_RefusedBabysitState_SkipNamesForceAndPromisesNothing(t *testing.T) {
+	socket := startCloseIPCServer(t, ipc.StateSnapshot{Windows: []ipc.WindowState{
+		{Session: "sess-a", WindowIndex: "0", WindowName: "77-implement", Status: "done", PaneID: "%77"},
+	}})
+	stateHome := t.TempDir()
+	stateDir := filepath.Join(stateHome, "cenci", "babysit")
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(stateHome, filepath.Join(stateDir, "abc123-790.json")); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(binaryPath, "close", "77", "--dry-run", "--socket", socket)
+	cmd.Env = append(os.Environ(), "XDG_STATE_HOME="+stateHome)
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("close: %v\n%s", err, output)
+	}
+	got := string(output)
+	if !strings.Contains(got, "skip 77-implement (sess-a:0): babysit state refused") || !strings.Contains(got, " — use --force to close it now") {
+		t.Errorf("output missing the refused-state skip line naming --force, got:\n%s", got)
+	}
+	if strings.Contains(got, "will close once CI passes") {
+		t.Errorf("a refused state file must not promise a later close, got:\n%s", got)
+	}
+}
+
 // P28 against the real binary (#1430): a window the snapshot records on
 // tmux-<uid>/cenci is closed with `-S` to that socket on its pane listing and
 // its kill-window, and a window recorded with no socket is closed with no `-S`.

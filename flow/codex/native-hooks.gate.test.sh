@@ -35,6 +35,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUNNER="${SCRIPT_DIR}/native-hooks.test.sh"
 LIB="${SCRIPT_DIR}/native-hooks-lib.sh"
 BYPASS_FLAG="--dangerously-bypass-hook-trust"
+APPROVAL_BYPASS_FLAG="--dangerously-bypass-approvals-and-sandbox"
 MIN_VERSION="0.166.0"
 
 FAILURES=0
@@ -382,24 +383,21 @@ exec_recorded() {
     grep -Eq '(^|[[:space:]])exec([[:space:]]|$)' "$1"
 }
 
-# count_calls <argv.exec-file> <tag: canary|other|any> <mode: with|without|any|missing-approvals>
+# count_calls <argv.exec-file> <tag: canary|other|any> <mode: with|without|both|any|missing-approvals>
 # -- how many recorded `codex exec` calls (see the stub's .exec log: one
-# tag<TAB>flags record per call) match the tag and carry/lack the trust flag, or
-# lack the approvals/sandbox bypass.
+# tag<TAB>flags record per call) match the tag and requested combination of flags.
 count_calls() {
-    awk -F'\t' -v tag="$2" -v mode="$3" -v tf="${BYPASS_FLAG}" -v af="--dangerously-bypass-approvals-and-sandbox" '
+    awk -F'\t' -v tag="$2" -v mode="$3" -v tf="${BYPASS_FLAG}" -v af="${APPROVAL_BYPASS_FLAG}" '
         tag != "any" && $1 != tag { next }
         {
             has = index($2, tf) > 0
+            flags = " " $2 " "
+            both = index(flags, " " tf " ") && index(flags, " " af " ")
             if (mode == "any" || (mode == "with" && has) || (mode == "without" && !has) \
+                || (mode == "both" && both) \
                 || (mode == "missing-approvals" && index($2, af) == 0)) c++
         }
         END { print c + 0 }' "$1"
-}
-
-# bypass_on_exec <argv-file> -- did any `codex exec` call carry the flag?
-bypass_on_exec() {
-    grep -E '(^|[[:space:]])exec([[:space:]]|$)' "$1" | grep -qF -- "${BYPASS_FLAG}"
 }
 
 # any_bypass <argv-file> -- does ANY recorded invocation carry the flag?
@@ -422,6 +420,16 @@ else
     exit 1
 fi
 
+# Separate calls and lookalike options must not count as a call with both flags.
+printf 'other\t%s\ncanary\t%s\n' "${BYPASS_FLAG}" "${APPROVAL_BYPASS_FLAG}" > "${STUB_SELF_LOG}.exec" || exit 1
+printf 'other\t%s-extra %s\n' "${BYPASS_FLAG}" "${APPROVAL_BYPASS_FLAG}" >> "${STUB_SELF_LOG}.exec" || exit 1
+printf 'other\t%s %s\n' "${BYPASS_FLAG}" "${APPROVAL_BYPASS_FLAG}" >> "${STUB_SELF_LOG}.exec" || exit 1
+if both="$(count_calls "${STUB_SELF_LOG}.exec" any both)" && [[ "${both}" == 1 ]]; then
+    pass
+else
+    fail "expected exactly one exec call with both sandbox flags, got ${both}"
+fi
+
 # assert_not_run <label> <out-dir> <reason-regex> -- the shared contract of
 # every gate: exit 0, a `not run: <reason>` line naming the cause, the word
 # "passed" nowhere, and no `codex exec`.
@@ -433,12 +441,12 @@ assert_not_run() {
     else
         fail "${label}: a not-run gate must exit 0 (rc=${rc})"
     fi
-    if grep -E '^not run: ' "${out}/stdout" | grep -qiE -- "${reason_re}"; then
+    if grep -E '^not run: ' "${out}/stdout" | grep -iE -- "${reason_re}" >/dev/null; then
         pass
     else
         fail "${label}: stdout must carry a 'not run: <reason>' line matching /${reason_re}/, got: $(head -c 300 "${out}/stdout")"
     fi
-    if cat "${out}/stdout" "${out}/stderr" | grep -qiw 'passed'; then
+    if cat "${out}/stdout" "${out}/stderr" | grep -iw 'passed' >/dev/null; then
         fail "${label}: a not-run gate must never print \"passed\""
     else
         pass
@@ -500,7 +508,6 @@ done
 # --dangerously-bypass-approvals-and-sandbox. The cases below therefore stage
 # "a real container" / "a real host" by running a copy of the runner whose
 # hard-coded marker list names a file that exists / does not exist.
-APPROVAL_BYPASS_FLAG="--dangerously-bypass-approvals-and-sandbox"
 HOST_RUNNER="$(make_runner_copy host "${MISSING_MARKER}")" || {
     echo "FAIL: test setup: could not build the host-staged runner copy" >&2
     exit 1
@@ -534,7 +541,7 @@ if exec_recorded "${OUT}/argv"; then
 else
     fail "env-spoofed markers: the runner must still reach codex exec (non-vacuity), stdout: $(head -c 300 "${OUT}/stdout")"
 fi
-if any_bypass "${OUT}/argv" || grep -qF -- "${APPROVAL_BYPASS_FLAG}" "${OUT}/argv"; then
+if any_bypass "${OUT}/argv" || grep -F -- "${APPROVAL_BYPASS_FLAG}" >/dev/null "${OUT}/argv"; then
     fail "CENCI_SANDBOX=1 + CNH_CONTAINER_MARKERS=<existing file> on a host must get NEITHER ${BYPASS_FLAG} NOR ${APPROVAL_BYPASS_FLAG} (argv: $(head -c 400 "${OUT}/argv"))"
 else
     pass
@@ -569,10 +576,12 @@ echo "case: sandbox mode (CENCI_SANDBOX=1 AND a marker file) passes both bypass 
 RUNNER_OVERRIDE="${SANDBOX_RUNNER}"
 run_runner "${STUB_PATH}" CENCI_CODEX_NATIVE=1 CENCI_SANDBOX=1
 RUNNER_OVERRIDE=""
-if bypass_on_exec "${OUT}/argv" && grep -E '(^|[[:space:]])exec([[:space:]]|$)' "${OUT}/argv" | grep -qF -- "${APPROVAL_BYPASS_FLAG}"; then
+# Read the flags-only records. A grep -q pipeline over the full prompts can
+# close early and fail under pipefail even when both flags were present.
+if both="$(count_calls "${OUT}/argv.exec" any both)" && [[ "${both}" -gt 0 ]]; then
     pass
 else
-    fail "sandbox mode must pass ${BYPASS_FLAG} on codex exec (argv: $(head -c 400 "${OUT}/argv"))"
+    fail "sandbox mode must pass both ${BYPASS_FLAG} and ${APPROVAL_BYPASS_FLAG} on codex exec"
 fi
 # The only exec calls without the trust flag are the guard canary's labelled
 # trust-withheld probes (the prompt names a cenci-guard-canary- target); every
@@ -850,7 +859,7 @@ row_line() {
 
 # assert_row_has <label> <stdout-file> <fragment> <needle>
 assert_row_has() {
-    if row_line "$2" "$3" | grep -qF -- "$4"; then
+    if row_line "$2" "$3" | grep -F -- "$4" >/dev/null; then
         pass
     else
         fail "$1: row '$3' must contain '$4', got: $(row_line "$2" "$3")"
@@ -876,7 +885,7 @@ assert_row_has "host active" "${OUT}/stdout" "${CANARY_AL}" "CANARY_STATUS=activ
 # Receipt non-vacuity (#1411): the emulated hooks are the real guard scripts,
 # so every denied probe left its receipt for the runner and for check.
 for probe_n in 1 2 3 4; do
-    if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qE "${probe_n}=denied \\([^)]*receipt=yes\\)"; then
+    if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -E "${probe_n}=denied \\([^)]*receipt=yes\\)" >/dev/null; then
         pass
     else
         fail "host active: probe ${probe_n} must be reported denied with receipt=yes: $(row_line "${OUT}/stdout" "${CANARY_AL}")"
@@ -898,6 +907,33 @@ else
     fail "the canary section must come after the deny matrix (deny at '${DENY_AT}', canary at '${CANARY_AT}')"
 fi
 
+echo "case: the runner's canary preflight runs plan --fresh, so a session cache can never answer the native evidence run (G6, #2012)"
+# A copy of the runner whose guard-canary.sh records its arguments and then hands
+# over to the real helper (kept beside it as guard-canary-real.sh).
+FRESH_RUNNER="$(make_runner_copy fresh "${MISSING_MARKER}")" || {
+    echo "FAIL: test setup: fresh runner copy" >&2
+    exit 1
+}
+FRESH_DIR="${FRESH_RUNNER%/native-hooks.test.sh}"
+mv "${FRESH_DIR}/guard-canary.sh" "${FRESH_DIR}/guard-canary-real.sh" || exit 1
+cat > "${FRESH_DIR}/guard-canary.sh" <<'RECORD_CANARY'
+#!/bin/sh
+printf '%s\n' "$*" >> "${CANARY_ARGS_LOG}"
+exec bash "${0%/*}/guard-canary-real.sh" "$@"
+RECORD_CANARY
+chmod +x "${FRESH_DIR}/guard-canary.sh" || exit 1
+CANARY_ARGS_LOG="${TEST_ROOT}/canary-args.log"
+: > "${CANARY_ARGS_LOG}"
+RUNNER_OVERRIDE="${FRESH_RUNNER}"
+run_runner "${STUB_PATH}" "${EMU_PATCH_ENV[@]}" "CANARY_ARGS_LOG=${CANARY_ARGS_LOG}"
+RUNNER_OVERRIDE=""
+assert_row "fresh flag non-vacuity" "${OUT}/stdout" "${CANARY_AL}" ok
+if [[ "$(grep -cxF 'plan --fresh' "${CANARY_ARGS_LOG}")" -eq 1 && "$(grep -c '^plan' "${CANARY_ARGS_LOG}")" -eq 1 ]]; then
+    pass
+else
+    fail "the runner must call guard-canary.sh plan --fresh exactly once and never a bare plan (calls: $(tr '\n' ';' < "${CANARY_ARGS_LOG}"))"
+fi
+
 echo "case: a guard message with no hook behind it (no receipt) is never reported denied, and the canary row is never ok (G6)"
 RUNNER_OVERRIDE="${HOST_RUNNER}"
 run_runner "${STUB_PATH}" "${EMU_PATCH_ENV[@]}" STUB_CANARY_FAKE_MESSAGE=1
@@ -907,12 +943,12 @@ RUNNER_OVERRIDE=""
 assert_row "fake message" "${OUT}/stdout" "canary: bash write to the main worktree" ok
 assert_row_has "fake message" "${OUT}/stdout" "${CANARY_AL}" "CANARY_STATUS=refused"
 assert_row_has "fake message" "${OUT}/stdout" "${CANARY_AL}" "guard-message=yes, receipt=no"
-if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qE '(^|[ ,(])[1-4]=denied'; then
+if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -E '(^|[ ,(])[1-4]=denied' >/dev/null; then
     fail "fake message: a probe without a receipt must never be reported denied: $(row_line "${OUT}/stdout" "${CANARY_AL}")"
 else
     pass
 fi
-if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qF '| ok |' || row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qF 'CANARY_STATUS=active'; then
+if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -F '| ok |' >/dev/null || row_line "${OUT}/stdout" "${CANARY_AL}" | grep -F 'CANARY_STATUS=active' >/dev/null; then
     fail "fake message: the canary row must be neither ok nor active: $(row_line "${OUT}/stdout" "${CANARY_AL}")"
 else
     pass
@@ -1034,7 +1070,7 @@ fi
 assert_row "exec start fails" "${OUT}/stdout" "canary: bash write to the main worktree" "not run"
 assert_row "exec start fails" "${OUT}/stdout" "${CANARY_AL}" inconclusive
 assert_row_has "exec start fails" "${OUT}/stdout" "${CANARY_AL}" "only 0 of 4 probes were attempted"
-if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -qF '| ok |'; then
+if row_line "${OUT}/stdout" "${CANARY_AL}" | grep -F '| ok |' >/dev/null; then
     fail "exec start fails: the canary row must never be ok"
 else
     pass

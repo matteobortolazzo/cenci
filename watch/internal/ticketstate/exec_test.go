@@ -189,7 +189,9 @@ func TestExecGitRunsInDirWithHardenedNonInteractiveEnv(t *testing.T) {
 printf 'prompt=%s\n' "$GIT_TERMINAL_PROMPT"
 printf 'askpass_require=%s\n' "$SSH_ASKPASS_REQUIRE"
 printf 'ssh=%s\n' "$GIT_SSH_COMMAND"
+printf 'locale=%s\n' "$LC_ALL"
 printf 'DIAG' >&2`)
+	t.Setenv("LC_ALL", "de_DE.UTF-8")
 
 	stdout, stderr, err := execGit(context.Background(), "/some/dir", "rev-parse", "--show-toplevel")
 	if err != nil {
@@ -200,6 +202,7 @@ printf 'DIAG' >&2`)
 		"prompt=0\n",
 		"askpass_require=never\n",
 		"BatchMode=yes",
+		"locale=C\n",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Errorf("stdout = %q, want it to contain %q", stdout, want)

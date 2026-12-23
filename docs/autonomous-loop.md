@@ -44,6 +44,8 @@ cenci autonomy setup --plan-agent codex --implement-agent claude --yes
 cenci autonomy status
 ```
 
+With `--yes` this needs an enrolled repo that already records a valid mode; with none recorded (a legacy entry or an invalid mode) setup exits 2, so pass `--mode` (and `--capacity` or `--agent` as needed).
+
 Update both cenci-watch and the cenci workflow plugin in the environments where
 the clients run before enabling split routing. Restart an older host daemon when
 setup reports that it does not support stage overrides.
@@ -140,7 +142,11 @@ evidence, dependencies and Q&A; a split child's target is its parent. Reconcile 
 before creating children to avoid duplicate work, retaining normal ownership, confirmation and
 split-depth checks. If invocation is genuinely unavailable, immediately return one self-contained,
 copyable client-native prompt containing that target and sanitized packet. This choice authorizes
-refinement only and does not start implementation automatically.
+refinement only and does not start implementation automatically. In an
+interactive [orchestrated run](../flow/README.md#temporary-workflow-coordinator),
+the coordinator can make that choice for the verified target under
+[Delegated sizing choices](../flow/docs/ticket-sizing.md#delegated-sizing-choices).
+Unattended dispatch, including pane questions, keeps its existing rules.
 
 A sizing/split stop removes `Working` from the original ticket or child before either stopping
 or handing off to **Refine now**; assignees and unrelated labels remain unchanged. Unattended
@@ -334,6 +340,13 @@ skips it with `plan changed since approval` until you approve it again. Launchin
 the same approval. `cenci dispatch approve` refuses to run in an unattended session,
 and nothing posted on GitHub (a comment, a label, an answered question) can release a
 held plan.
+
+When you delegate to `orchestrate`, the coordinator cannot approve a plan
+by typing an attended Claude command. Review the current file yourself and
+run `cenci dispatch approve <id>` to release a hold. The coordinator checks
+the recorded approval against the plan's SHA-256 at handoff and again before
+execution. An edited plan needs a fresh review. For Codex, keep using the
+human checkpoint and apply steps.
 
 **Planner decisions.** In lean mode the planner no longer stops to ask the contradiction
 and product-ambiguity questions it can justify from the repo (one option, with a rationale
@@ -1017,10 +1030,19 @@ indeterminate, not successful.
 
 **Arming from a sandbox is forwarded, not local.** Inside a `cenci sandbox` container,
 sandboxed arming is forwarded to the host daemon, which spawns the supervisor host-side —
-`cenci babysit` never starts a supervisor inside the container itself. A rejected forward is
-**not armed**: implement's Phase 9 prints the reason and the host re-arm command instead of
-claiming the PR is being watched, and the loop stalls honestly on that PR — an unarmed PR
-never reaches an automerge tick — rather than silently pretending it is supervised.
+`cenci babysit` never starts a supervisor inside the container itself. Only `confirmed` waits for
+the supervisor to record itself as the PR's owner; the daemon waits at most about 4 seconds for
+that and answers `pending` at the end of the wait. `duplicate`, a `pending` for an arm already in
+flight and a refusal can come earlier (a refusal as soon as the spawned process is seen to have
+exited). `cenci babysit status <pr>` shows the record. A rejected forward, or a spawned supervisor that
+exits before confirming, is **not armed** (`refused`): implement's Phase 9 prints the reason and
+the host re-arm command instead of claiming the PR is being watched, and the loop stalls
+honestly on that PR — an unarmed PR never reaches an automerge tick — rather than silently
+pretending it is supervised. Two more results claim nothing either: `pending` (the supervisor
+had not confirmed in time, or an older daemon acknowledged without saying so) and `unknown` (no
+usable reply before the deadline). Both print `arm status unknown` and the same not-watched
+report, so the PR is not called watched on either. The wire contract and the timing
+are in [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
 
 ## Reading a decision
 
@@ -1330,6 +1352,7 @@ Automerge and babysit gating are unchanged by a fallback. To put a session back 
 | Giving one machine its own milestone or label queue | [cenci-watch README — Machine-local filters](../watch/README.md#machine-local-filters) |
 | Every automerge condition, in full | [cenci-watch README — Automerge](../watch/README.md#automerge-cenci-babysit) |
 | The `automerge` config schema, field by field | [configure skill](../flow/skills/configure/references/config-schema.md) |
+| Every setup control's default, owner and disposition, and the rollback of a deprecated choice | [Configuration defaults](configuration-defaults.md) |
 | Lean refinement as the refine skill executes it | [Refine skill](../flow/skills/refine/SKILL.md) |
 | Lean planning as the planner actually executes it | [Phase 1 — Plan](../flow/skills/implement/phases/phase-1-plan.md) |
 | How a session resolves attended vs. the repo's autonomy | [Phase 1 — Plan, `## Resolve Planning Autonomy`](../flow/skills/implement/phases/phase-1-plan.md) |

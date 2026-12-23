@@ -213,6 +213,141 @@ func TestDispatchState_StalledWireShape(t *testing.T) {
 	}
 }
 
+// -- StateSnapshot.BabysitRecovery (#1850) ----------------------------------
+
+// P15: the babysitRecovery object carries the three counts and one entry per pending
+// or blocked PR, is absent until a scan completed, keeps entries an array when there
+// are none, shows stale only when set, and decodes back into the same value.
+func TestStateSnapshot_BabysitRecoveryWireShape(t *testing.T) {
+	entry := watch.BabysitRecoveryEntry{Repo: "o/r", PR: "42", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 42"}
+	entryJSON := map[string]any{"repo": "o/r", "pr": "42", "outcome": "blocked", "reason": "launch target missing", "nextAction": "cenci babysit reset 42"}
+	cases := []struct {
+		name string
+		rec  *watch.BabysitRecovery
+		want map[string]any // nil: the key must be absent
+	}{
+		{"absent before the first scan completes", nil, nil},
+		{"an empty summary keeps entries an array", &watch.BabysitRecovery{Entries: []watch.BabysitRecoveryEntry{}},
+			map[string]any{"pending": 0.0, "recovered": 0.0, "blocked": 0.0, "entries": []any{}}},
+		{"counts and one entry per pending or blocked PR", &watch.BabysitRecovery{Pending: 1, Recovered: 2, Blocked: 1, Entries: []watch.BabysitRecoveryEntry{entry}},
+			map[string]any{"pending": 1.0, "recovered": 2.0, "blocked": 1.0, "entries": []any{entryJSON}}},
+		{"a stale summary says so", &watch.BabysitRecovery{Stale: true, Entries: []watch.BabysitRecoveryEntry{}},
+			map[string]any{"pending": 0.0, "recovered": 0.0, "blocked": 0.0, "stale": true, "entries": []any{}}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(watch.StateSnapshot{Timestamp: "t1", BabysitRecovery: tc.rec})
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal(data, &top); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			raw, present := top["babysitRecovery"]
+			if tc.want == nil {
+				if present {
+					t.Fatalf("snapshot = %s, want no babysitRecovery key", data)
+				}
+				return
+			}
+			if !present {
+				t.Fatalf("snapshot = %s, want a babysitRecovery key", data)
+			}
+			var got map[string]any
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("json.Unmarshal object: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("babysitRecovery = %s, want %v", raw, tc.want)
+			}
+			var back watch.StateSnapshot
+			if err := json.Unmarshal(data, &back); err != nil {
+				t.Fatalf("json.Unmarshal snapshot: %v", err)
+			}
+			if !reflect.DeepEqual(back.BabysitRecovery, tc.rec) {
+				t.Errorf("round trip = %+v, want %+v", back.BabysitRecovery, tc.rec)
+			}
+		})
+	}
+}
+
+// Equal is what the daemon compares a new summary with the broadcast one by, so a
+// difference it misses is a change that is never sent. Nil-safe, and an empty Entries
+// equals a nil one (a summary never carries nil, but the wire cannot tell them apart).
+func TestBabysitRecovery_Equal(t *testing.T) {
+	entry := watch.BabysitRecoveryEntry{Repo: "o/r", PR: "42", Outcome: "blocked", Reason: "launch target missing", NextAction: "cenci babysit reset 42"}
+	base := func() *watch.BabysitRecovery {
+		return &watch.BabysitRecovery{Pending: 1, Recovered: 2, Blocked: 3, Stale: true, Entries: []watch.BabysitRecoveryEntry{entry}}
+	}
+	with := func(change func(*watch.BabysitRecovery)) *watch.BabysitRecovery {
+		r := base()
+		change(r)
+		return r
+	}
+	cases := []struct {
+		name string
+		a, b *watch.BabysitRecovery
+		want bool
+	}{
+		{"nil and nil", nil, nil, true},
+		{"nil and a summary", nil, base(), false},
+		{"a summary and nil", base(), nil, false},
+		{"the same summary", base(), base(), true},
+		{"a different pending count", base(), with(func(r *watch.BabysitRecovery) { r.Pending++ }), false},
+		{"a different recovered count", base(), with(func(r *watch.BabysitRecovery) { r.Recovered++ }), false},
+		{"a different blocked count", base(), with(func(r *watch.BabysitRecovery) { r.Blocked++ }), false},
+		{"a different stale marker", base(), with(func(r *watch.BabysitRecovery) { r.Stale = false }), false},
+		{"an entry fewer", base(), with(func(r *watch.BabysitRecovery) { r.Entries = nil }), false},
+		{"an entry more", base(), with(func(r *watch.BabysitRecovery) { r.Entries = append(r.Entries, entry) }), false},
+		{"a different entry repo", base(), with(func(r *watch.BabysitRecovery) { r.Entries[0].Repo = "o/other" }), false},
+		{"a different entry pr", base(), with(func(r *watch.BabysitRecovery) { r.Entries[0].PR = "43" }), false},
+		{"a different entry outcome", base(), with(func(r *watch.BabysitRecovery) { r.Entries[0].Outcome = "pending" }), false},
+		{"a different entry reason", base(), with(func(r *watch.BabysitRecovery) { r.Entries[0].Reason = "other" }), false},
+		{"a different entry next action", base(), with(func(r *watch.BabysitRecovery) { r.Entries[0].NextAction = "other" }), false},
+		{"nil and empty entries", &watch.BabysitRecovery{}, &watch.BabysitRecovery{Entries: []watch.BabysitRecoveryEntry{}}, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.a.Equal(tc.b); got != tc.want {
+				t.Errorf("a.Equal(b) = %v, want %v\na = %+v\nb = %+v", got, tc.want, tc.a, tc.b)
+			}
+		})
+	}
+}
+
+// A field added to BabysitRecovery that Equal ignores would silently stop broadcasts
+// for changes in it. This changes each field in turn by reflection, so the new field
+// fails here until Equal covers it (and a field of a kind this test cannot change fails
+// the test too, rather than passing without being checked).
+func TestBabysitRecovery_EqualComparesEveryField(t *testing.T) {
+	typ := reflect.TypeFor[watch.BabysitRecovery]()
+	for i := range typ.NumField() {
+		field := typ.Field(i)
+		t.Run(field.Name, func(t *testing.T) {
+			a := &watch.BabysitRecovery{Entries: []watch.BabysitRecoveryEntry{{Repo: "o/r"}}}
+			b := &watch.BabysitRecovery{Entries: []watch.BabysitRecoveryEntry{{Repo: "o/r"}}}
+			if !a.Equal(b) {
+				t.Fatalf("two identical summaries differ: %+v and %+v", a, b)
+			}
+			v := reflect.ValueOf(b).Elem().Field(i)
+			switch v.Kind() {
+			case reflect.Int:
+				v.SetInt(v.Int() + 1)
+			case reflect.Bool:
+				v.SetBool(!v.Bool())
+			case reflect.Slice:
+				v.Set(reflect.Append(v, reflect.Zero(v.Type().Elem())))
+			default:
+				t.Fatalf("field %s is a %s, which this test cannot change: extend it", field.Name, v.Kind())
+			}
+			if a.Equal(b) {
+				t.Errorf("Equal ignores %s: %+v equals %+v", field.Name, a, b)
+			}
+		})
+	}
+}
+
 // -- WindowState.NativeMeasurement (#1450) ----------------------------------
 
 func ptr[T any](v T) *T { return &v }

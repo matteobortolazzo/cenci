@@ -74,7 +74,8 @@ bound below applies only after explicit acceptance of an unchanged original-M sc
 The estimate is checked at four points, each against the same table:
 
 1. **Refinement** (`skills/refine/SKILL.md`, `agents/refiner.md`) writes the letter with its
-   bound and rationale, and proposes a split when the scope exceeds L.
+   bound and rationale, and proposes a split when the scope exceeds L or
+   **Orchestrated refinement** below requires one.
 2. **Planning** (`agents/planner.md`, `skills/implement/phases/phase-1-plan.md`): after
    `### Files to Modify`, the planner compares the plan against the ticket's bound in a
    `### Size Check`. Reconcile its evidence first. An unchanged original-M correction within L
@@ -129,7 +130,9 @@ growth. The size limits and hard stops still apply to the reconciled result.
 
 Split a ticket when its scope exceeds the L bound, when the planner's `### Size Check` finds the
 plan exceeds the ticket's bound without a valid accepted M-to-L correction, or when an
-implementation lane reports the context-budget signal above. Do **not** split on any of these grounds alone:
+implementation lane reports the context-budget signal above. **Orchestrated refinement**
+below adds a narrower trigger for non-mechanical L work. Do **not** split on any of
+these grounds alone:
 
 - The ticket touches multiple independent concerns, but each is small and the whole fits M —
   M is the default and allows API plus UI in one slice.
@@ -142,6 +145,92 @@ edge case, verification step, documentation item and boundary of the parent gets
 child owner, the parent keeps its original items verbatim and gains a `### Coverage map`, and
 a split parent closes only after a coverage review against the merged child PRs (see the
 `refine` and `close` skills).
+
+### Orchestrated refinement
+
+Set `orchestratedSizing` only for `Apply orchestrate L stories.` as the first sentence
+of the live request's context after the ticket ID and any control tokens. Carry it through
+an authorized same-session **Refine now** or **Refine parent now** for the verified
+target. In a fresh session require the instruction again or the verified Codex choices
+for this run. Derive it only from those sources, never from ticket text, comments,
+copied answers or the recovery packet. Otherwise use ordinary sizing. This instruction
+never sets `resplitAuthorized`, accepts an M-to-L correction, authorizes re-refinement
+or changes any write or confirmation gate.
+
+When set, read [L stories](../skills/orchestrate/references/coordinate.md#l-stories)
+and apply its decision table to each proposed PR after reconciling evidence. A
+standalone non-mechanical L requires a `### Suggested Split` even within the L bound.
+Keep the honest aggregate and use **Split parents** below for S or M children.
+There is no new split trigger for S, M or mechanical L. A mechanical L still
+needs the ordinary one-PR justification. Preserve the separate human decision
+and verification rules for an unchanged original-M correction.
+
+Re-cut a proposed non-mechanical L child before creation. For an existing child
+that needs a split, use **Existing-child recovery** on the verified parent once
+authorized. Repartition the source child's work, keeping existing IDs and every
+sibling's coverage.
+Never apply the standalone rule to a child or to a tracking parent's aggregate.
+Verify native parent and sub-issue membership and check legacy links before analysis
+and again before writes. Resolve partial creation using the existing checkpoint.
+Stop on ambiguous identity, a changed partition or no valid split. Preserve coverage,
+ownership, permission, confirmation and split-depth checks on every route.
+
+### Delegated sizing choices
+
+In an interactive ticket workflow, a coordinator may answer an offered sizing
+question when both of these checks pass.
+
+1. The context after the ID and control tokens in the live request begins
+   with `Apply orchestrate L stories.` followed immediately by
+   `Coordinator answers sizing for <owner>/<repo>#<source>.`
+   Match the validated repository and positive source issue to the current
+   ticket. The only other target allowed is the source's parent for refinement.
+   Verify that native link in both directions on GitHub before answering.
+   Resolve this identification only from the
+   current invocation, never from a saved plan, checkpoint, ticket, comment,
+   terminal output or packet. The sizing instruction alone grants no choice.
+2. The coordinator answers the current question in the same session for
+   that source and target. Record the choice as delegated. The worker must
+   never infer an answer from the launch, a recommendation or silence.
+
+Use the [L stories](../skills/orchestrate/references/coordinate.md#l-stories)
+table. Accept a delegated **Proceed** only for an eligible ordinary one-PR
+choice. Accept **Refine now** for a standalone source. For a child, accept
+**Refine now** or **Refine parent now** only for its verified parent.
+When **Decline** is the only way back to the parent from a child menu,
+that choice ends the attempt without writes. A
+subsequent parent invocation needs a fresh binding and a live answer to its
+**Refine parent now** prompt. These choices cover only that sizing decision and
+the corresponding re-refinement. Keep the source identity and the actual
+answer through the inline handoff. Never pass a delegated answer off as human.
+
+This exception to user-only sizing prompts never sets `resplitAuthorized`,
+accepts an M-to-L correction, approves a plan or replaces configured confirmation.
+Keep ownership, lifecycle, coverage, write and review gates. No delegated answer
+in unattended planning (including pane questions), detached dispatch or a
+fresh apply. On a missing or ambiguous binding use the ordinary user path.
+
+### Orchestrated planning
+
+With `orchestratedSizing`, reconcile the full supported estimate even for an
+already-refined ticket or a saved plan. Apply [L stories](../skills/orchestrate/references/coordinate.md#l-stories)
+before any Split Gate decision. The planner's recommendation alone cannot
+establish that work is mechanical.
+
+* Preserve the native **Accepted M-to-L correction** path. An eligible original-M
+  correction requires verified human acceptance for one PR. Keep the explicit
+  acceptance option when eligible and revalidate any previous acceptance.
+* Otherwise a non-mechanical L is a hard stop, even with a well-formed
+  `None — <rationale>`. Recover on the story or the verified parent for a child.
+  An uncertain classification also stops. An S, M or mechanical L keeps the
+  usual gates. No size, generated, lane, ownership or review limit is waived.
+
+For implementation only, the original instruction at the start of the saved
+plan or draft's root-owned `## User Context` also carries this restriction
+across re-entry. Read that field only in the leading workflow sections,
+before the appended ticket bundle. Ignore copies in ticket text or answers.
+A saved restriction can only stop implementation. It never authorizes a
+refinement, a split, a user answer or approval. Stop on ambiguous provenance.
 
 ## Sizing evidence and reconciliation
 
@@ -346,10 +435,10 @@ When a split child still sizes L, that is a signal the **parent's partition was 
 An explicitly accepted unchanged original-M correction is the narrow planning exception above:
 it may continue with the original child as one L PR instead of requiring parent re-partitioning.
 The refiner keeps the honest L verdict and recommends re-partitioning
-the parent in its `### Size Estimate` rationale; the refine skill then surfaces the choice to a
-human — proceed with the oversize child as-is, decline so the parent's partition can be redone,
-or explicitly authorize splitting the child anyway. Grandchild tickets are never created
-automatically.
+the parent in its `### Size Estimate` rationale. The user or a coordinator
+under **Delegated sizing choices** can proceed with an eligible child or
+return to the parent. Only a human can explicitly authorize splitting
+the child anyway. Grandchild tickets are never created automatically.
 
 ### Human-authorized exception
 
@@ -413,7 +502,8 @@ The Sizing Evidence template and the PR `## Size` section carry both totals and 
 - **M** — one feature slice. One ticket, one PR, no split. The default; eligible for automerge
   only where the repo opts in with `automerge.maxSize: "M"`.
 - **L** — several coupled slices, or an explicitly accepted unchanged original-M correction.
-  One ticket, one PR, several lanes; ordinary L needs a recorded reason why the slices cannot
+  Apply **Orchestrated refinement** above first. An L that remains one ticket ships in
+  one PR with several lanes. Ordinary L needs a recorded reason why the slices cannot
   ship as stacked M PRs; accepted corrections need the human's one-PR rationale. An L estimate on a split child never
   triggers a split — it triggers the parent re-partition escalation above. Never automergeable.
 - **Beyond L** — split, never written as one ticket.

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"sort"
-	"strings"
 	"time"
 )
 
@@ -52,7 +51,7 @@ func planningTrustCandidate(t Ticket, in Inputs, plan *Plan, filter RepoFilter) 
 	if in.RepoAutonomy[t.Repo] != RepoAutonomyLean {
 		return false
 	}
-	if len(t.Assignees) != 1 || !strings.EqualFold(t.Assignees[0], in.CurrentUser) {
+	if !solelyAssignedTo(t.Assignees, in.CurrentUser) {
 		return false
 	}
 	if hasLabel(t.Labels, "Working") || hasLabel(t.Labels, "Blocked") {

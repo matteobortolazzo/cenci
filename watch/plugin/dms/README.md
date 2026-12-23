@@ -2,7 +2,9 @@
 
 > A [cenci-watch](../../README.md) status surface for DankMaterialShell.
 
-Live counts of Claude Code and Codex tmux sessions in your DankMaterialShell (DMS) bar. Polls `cenci waybar` and renders the snapshot.
+The DankMaterialShell (DMS) bar shows local Claude Code and Codex sessions
+alongside Herdr terminals on this computer and connected machines. The widget
+polls `cenci waybar`.
 
 ![The Cenci DMS widget showing aggregate status counts and a popout with five agent sessions](../../../docs/assets/cenci-dms-widget.png)
 
@@ -12,7 +14,7 @@ running, done, or waiting for input.*
 ## Requirements
 
 - [DankMaterialShell](https://danklinux.com/docs/dankmaterialshell/) (recent build with the plugin system)
-- [cenci](https://github.com/matteobortolazzo/cenci/tree/main/watch) daemon running on your tmux server
+- A running [cenci](https://github.com/matteobortolazzo/cenci/tree/main/watch) daemon
 - `cenci` binary on `$PATH`. The plugin bootstrap auto-links it onto your
   writable PATH (`~/.local/bin`) on every session, and `install.sh` sets up
   visibility for GUI bars by offering a one-time `/usr/local/bin` link (see
@@ -71,11 +73,16 @@ effect immediately.
 ## Behavior
 
 - Polls every `pollIntervalMs` (default 2000 ms).
-- Hides when cenci reports no sessions (or the daemon is down).
-- Icon + color reflect the highest-priority status:
-  `need-input` (error) > `escalated` (secondary) > `running` (primary) > `done` (tertiary) > `stopped` (secondary) > `idle` (muted).
-- Click the pill to open a popout listing each window: `session:index - name` with the per-session status badge.
-- When the daemon's fleet dispatch loop is enabled, a compact `⟳` glyph and a `dispatch: on (...)` tooltip line appear. The pill no longer hides when there are zero live sessions but the loop is enabled (`alt: "dispatch-only"`) — only a true `alt: "none"` (no sessions and dispatch disabled/absent) hides it.
+- The pill hides when cenci reports `alt: "none"` or the daemon is down.
+- The icon and color reflect the highest-priority status, from `failed`,
+  `escalated` and `need-input` through `running`, `done`, `stopped` and `idle`.
+- Click the pill for window names and individual status badges. With Herdr
+  enabled, look for a local terminal like `t3` or a remote one like `box/t3`.
+  The header counts each fresh terminal once, alongside local sessions that
+  Watch could not match to a Herdr terminal. Helpers and stale rows remain
+  visible without increasing the count. A `?` flags stale or truncated data.
+- When fleet dispatch is enabled, the pill stays visible even with zero
+  sessions and shows `⟳`. The popout includes a `dispatch: on (...)` line.
 - Right-click is unused (open plugin settings via Settings → Plugins → Cenci).
 
 ## Settings
@@ -96,8 +103,15 @@ effect immediately.
   this reproduction resolves the SAME socket dir as your actual daemon.
   If that says "command not found", set `cenciPath` to the full binary path
   or re-run `install.sh` and select **Desktop PATH link (sudo)** if available.
-  If it prints `"alt": "none"` there are no live sessions and the fleet dispatch loop is off — start a Claude Code or Codex tmux pane and try again (`"alt": "dispatch-only"` means the pill stays visible even with no sessions, because the dispatch loop is enabled).
+  If it prints `"alt": "none"`, start a local agent or check the Herdr
+  connection. The pill stays visible for `"alt": "dispatch-only"`.
 - **Pill is stuck**: check the cenci daemon (`pgrep -a cenci`). If it is
   absent after a login or restart, the next installed Claude or Codex lifecycle hook
   starts it on demand and retries that event; no tmux startup entry is required.
 - **Logs**: `journalctl --user -u dms -f` or wherever your DMS unit writes.
+
+## Test
+
+Run `./test.sh` to check status mappings and visibility. When Node.js is
+available, it also exercises the QML JavaScript for Herdr counts, status
+badges and older snapshots without launching DMS.

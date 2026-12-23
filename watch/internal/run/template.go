@@ -19,6 +19,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 // WorkflowTemplate is the command-line template for one (agent, workflow) pair.
@@ -162,12 +163,14 @@ var (
 	// raised by Run before anything is resolved or spawned, `cenci run` exits 2 on
 	// it, and it never wraps ErrWindowSpawned.
 	ErrRemoteControlUnsupported = errors.New("--remote-control is not supported")
-	// ErrRemoteControlRequired marks a launch that must report a Remote Control run
-	// (Opts.RequireRemoteControl, `cenci run --json`) but cannot: nothing requested
-	// Remote Control, or the config's request is ineligible (#1703). It is raised by
-	// Run before anything is spawned or reserved, `cenci run` exits 2 on it, and it
-	// never wraps ErrWindowSpawned.
-	ErrRemoteControlRequired = errors.New("--json needs a Remote Control run")
+	// ErrRemoteControlRequired marks a launch that must report a tracked run
+	// (Opts.RequireRemoteControl, `cenci run --json`) but has none: on Herdr Core an
+	// untracked launch or a workflow other than refine and implement (#1743); on tmux
+	// a launch that requested no Remote Control or whose config request is
+	// ineligible (#1703). It is raised by Run before anything is spawned or
+	// reserved, `cenci run` exits 2 on it, and it never wraps ErrWindowSpawned. The
+	// name predates #1743.
+	ErrRemoteControlRequired = errors.New("--json needs a tracked run")
 )
 
 // DisabledAgent reports whether launches of agent are refused and why. It
@@ -280,7 +283,17 @@ func (fc FileConfig) builtinClaudeWorkflow(wf string) bool {
 	got := fc.Agents["claude"]
 	return slices.Equal(got.Workflows[wf].Args, builtin.Workflows[wf].Args) &&
 		slices.Equal(got.Workflows[wf].SandboxArgs, builtin.Workflows[wf].SandboxArgs) &&
-		strings.TrimSpace(got.SandboxCommand) == strings.TrimSpace(builtin.SandboxCommand)
+		fc.builtinSandboxCommand("claude")
+}
+
+// builtinSandboxCommand reports whether the config still launches agent's sandbox
+// with the built-in sandboxCommand (compared trimmed, after the file was merged), the
+// command whose container `launcher.ComputeScope` names. A custom command may start
+// anything, so a run through it cannot be tracked by that container (#1800). An agent
+// with no built-in sandbox command, such as a user-defined one, never matches.
+func (fc FileConfig) builtinSandboxCommand(agent string) bool {
+	builtin := strings.TrimSpace(builtinConfig().Agents[agent].SandboxCommand)
+	return builtin != "" && strings.TrimSpace(fc.Agents[agent].SandboxCommand) == builtin
 }
 
 // insertRemoteControl returns argv with Claude's native `--remote-control=<name>`
@@ -378,7 +391,7 @@ func builtinConfig() FileConfig {
 		}
 	}
 	return FileConfig{
-		DefaultAgent: "claude",
+		DefaultAgent: setupdefaults.DefaultAgent,
 		Agents: map[string]AgentConfig{
 			"claude": {
 				Command:        "claude",

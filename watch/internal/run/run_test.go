@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -260,6 +261,55 @@ func TestRunNoSandboxForcesHost(t *testing.T) {
 	}
 	if !strings.Contains(cmd, "claude") {
 		t.Errorf("command = %q, want host claude launcher", cmd)
+	}
+}
+
+// TestRunSetupDefaultDecisions pins run's actual agent and sandbox decisions for
+// an omitted value (the shared setupdefaults defaults), an explicit denial (the
+// flag or the host `sandbox:false`, never widened back to the sandbox) and the
+// host `sandbox` boolean, which duplicates the run flag.
+func TestRunSetupDefaultDecisions(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name, config string
+		flag         *bool // --sandbox / --no-sandbox; nil when neither is passed
+		wantSandbox  bool
+		wantAgent    string
+	}{
+		{"omitted: no flag and no config launches claude in the sandbox", ``, nil, setupdefaults.LaunchInSandbox(nil), setupdefaults.DefaultAgent},
+		{"denial: --no-sandbox launches on the host", ``, &no, false, setupdefaults.DefaultAgent},
+		{"denial: config sandbox false launches on the host", `{"sandbox":false}`, nil, false, setupdefaults.DefaultAgent},
+		{"alias: config sandbox true launches in the sandbox", `{"sandbox":true}`, nil, true, setupdefaults.DefaultAgent},
+		{"alias: --sandbox overrides config sandbox false", `{"sandbox":false}`, &yes, true, setupdefaults.DefaultAgent},
+		{"alias: --no-sandbox overrides config sandbox true", `{"sandbox":true}`, &no, false, setupdefaults.DefaultAgent},
+		{"config defaultAgent beats the built-in default", `{"defaultAgent":"` + setupdefaults.AgentCodex + `"}`, nil, true, setupdefaults.AgentCodex},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &mockCtrl{session: "work"}
+			opts := noConfigOpts(t)
+			if tc.config != "" {
+				opts.ConfigPath = filepath.Join(t.TempDir(), "config.json")
+				if err := os.WriteFile(opts.ConfigPath, []byte(tc.config), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			opts.Workflow, opts.Ticket, opts.DryRun = "implement", "40", true
+			var out bytes.Buffer
+			opts.Out = &out
+			if tc.flag != nil {
+				opts.SandboxSet, opts.Sandbox = true, *tc.flag
+			}
+			if err := Run(opts, m); err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			got := out.String()
+			if sandboxed := strings.Contains(got, "cenci open"); sandboxed != tc.wantSandbox {
+				t.Errorf("sandbox launch = %v, want %v in %q", sandboxed, tc.wantSandbox, got)
+			}
+			if codex := strings.Contains(got, "codex"); codex != (tc.wantAgent == setupdefaults.AgentCodex) {
+				t.Errorf("agent = codex? %v, want %q in %q", codex, tc.wantAgent, got)
+			}
+		})
 	}
 }
 
@@ -1650,10 +1700,9 @@ func TestRunExplicitSocketWinsOverTMUX(t *testing.T) {
 
 // --- #1645: the opt-in off leaves every launch byte-identical ---
 
-// TestRunOptInOffOutputsAreGolden pins, as literals captured from the code as it
-// stood before --remote-control existed, the dry-run output of the launches the
+// TestRunOptInOffOutputsAreGolden pins the dry-run output of the launches the
 // opt-in must never change, plus the recorded argv of a real tmux launch and the
-// absence of any stderr note.
+// absence of any stderr note. Herdr includes the display label for the agent.
 func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 	override := `{"agents":{"claude":{"workflows":{"refine":{"args":["--","/custom {ticket}"],"sandboxArgs":["--","/custom {ticket}"]}}}}}`
 	for _, tc := range []struct {
@@ -1665,7 +1714,7 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 			"session: work\nwindow:  42-refine\ncommand: cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"refine herdr", "", func(o *Opts) {
 			o.Workflow, o.Ticket, o.Backend, o.Dir = "refine", "42", "herdr", "/work/repo"
-		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
+		}, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core --json run --bg --no-parent --cwd /work/repo --label cenci=42-refine --label cenci.agent=claude -- /bin/sh -c 'unset TMUX TMUX_PANE CENCI_TMUX_SOCKET CENCI_ATTENDED CENCI_ATTENDED_ORIGIN; if [ -n \"$1\" ]; then export CENCI_ATTENDED=\"$1\" CENCI_ATTENDED_ORIGIN=pinned; fi; if [ -n \"$2\" ]; then export CODEX_HOME=\"$2\"; fi; shift 2; exec \"$@\"' cenci-run '' '' cenci open -- '/cenci:refine 42'\ntemplate: built-in\n"},
 		{"implement tmux", "", func(o *Opts) { o.Workflow, o.Ticket = "implement", "42" },
 			"session: work\nwindow:  42-implement\ncommand: cenci open -- '/cenci:implement 42'\ntemplate: built-in\n"},
 		{"refine codex", "", func(o *Opts) { o.Workflow, o.Ticket, o.Agent = "refine", "42", "codex" },
@@ -1677,17 +1726,27 @@ func TestRunOptInOffOutputsAreGolden(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("CENCI_ATTENDED", "")
+			want, dir := tc.want, ""
+			if tc.name == "refine herdr" {
+				// A launch directory git cannot answer for is refused, so the
+				// directory is a real repository whose origin is confirmed absent.
+				dir = rcRepo(t, "repo", "")
+				want = strings.ReplaceAll(want, "/work/repo", dir)
+			}
 			var warn bytes.Buffer
 			o := runCase(t, tc.config, true, func(opts *Opts) {
 				opts.Session = "work"
 				opts.Warn = &warn
 				tc.set(opts)
+				if dir != "" {
+					opts.Dir = dir
+				}
 			})
 			if o.err != nil {
 				t.Fatalf("Run: %v", o.err)
 			}
-			if o.out != tc.want {
-				t.Errorf("dry-run output = %q, want %q", o.out, tc.want)
+			if o.out != want {
+				t.Errorf("dry-run output = %q, want %q", o.out, want)
 			}
 			if warn.Len() != 0 {
 				t.Errorf("stderr = %q, want nothing", warn.String())
@@ -1867,12 +1926,40 @@ func TestRunRemoteControlHerdrDryRun(t *testing.T) {
 		t.Fatalf("Run: %v", o.err)
 	}
 	wantTail := "cenci open -- " + rcWidgetsPrompt + "\ntemplate: built-in\n" + rcWidgetsNote + "\n" + rcSourceFlag + "\n"
-	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-refine\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
-		t.Errorf("dry-run output = %q, want a herdr-core command ending %q", o.out, wantTail)
+	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: "+rcHerdrRefineTerminal+"\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
+		t.Errorf("dry-run output = %q, want a herdr-core command for %s ending %q", o.out, rcHerdrRefineTerminal, wantTail)
 	}
 	requireNoURL(t, "stdout", o.out)
 	if warn.Len() != 0 {
 		t.Errorf("dry-run stderr = %q, want nothing", warn.String())
+	}
+}
+
+// #1800: a Herdr dry run of an ordinary launch names the terminal it would create,
+// the repo-scoped name, in the terminal: line and the cenci label, from a local-git
+// read alone. The printed command still carries no --name and no launch ID: nothing
+// is reserved, spawned or written.
+func TestRunHerdrDryRunNamesTheRepoScopedTerminalAndReservesNothing(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	h.ordinary = true
+
+	if _, err := h.run(func(o *Opts) { o.DryRun = true }); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+
+	out := h.out.String()
+	if !strings.HasPrefix(out, "backend: herdr\nterminal: "+rcHerdrRefineTerminal+"\ncommand: herdr-core ") || !strings.Contains(out, " --label cenci="+rcHerdrRefineTerminal+" ") {
+		t.Errorf("dry-run output = %q, want the scoped terminal %s in the terminal line and the cenci label", out, rcHerdrRefineTerminal)
+	}
+	if strings.Contains(out, "--name") || !strings.Contains(out, "cenci-run '' '' cenci open") {
+		t.Errorf("dry-run output = %q, want no --name and no launch-ID script argument", out)
+	}
+	if calls := h.calls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %v, want none from a dry run", calls)
+	}
+	h.requireNoRecordFile()
+	if h.placementCalls != 0 || h.ledger.peeks != 0 || len(h.issued) != 0 {
+		t.Errorf("placement calls = %d, ledger peeks = %d, launch IDs = %d, want nothing reserved", h.placementCalls, h.ledger.peeks, len(h.issued))
 	}
 }
 
@@ -1942,8 +2029,8 @@ func TestRunRemoteControlImplementHerdrDryRun(t *testing.T) {
 		t.Fatalf("Run: %v", o.err)
 	}
 	wantTail := "cenci-run 1 '' cenci open -- " + rcImplementPrompt + "\ntemplate: built-in\n" + rcImplementNote + "\n" + rcSourceFlag + "\n"
-	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: 42-implement\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
-		t.Errorf("dry-run output = %q, want a herdr-core command for 42-implement ending %q", o.out, wantTail)
+	if !strings.HasPrefix(o.out, "backend: herdr\nterminal: "+rcHerdrImplementTerminal+"\ncommand: herdr-core ") || !strings.HasSuffix(o.out, wantTail) {
+		t.Errorf("dry-run output = %q, want a herdr-core command for %s ending %q", o.out, rcHerdrImplementTerminal, wantTail)
 	}
 	requireNoURL(t, "stdout", o.out)
 	if warn.Len() != 0 {
@@ -2479,6 +2566,65 @@ func TestRunRequireRemoteControlRefusesALaunchThatRequestsNone(t *testing.T) {
 			requireState(t, res, StateLaunched)
 			if res.RequestedBy != tc.requestedBy {
 				t.Errorf("requestedBy = %q, want %q", res.RequestedBy, tc.requestedBy)
+			}
+		})
+	}
+}
+
+// #1743: on Herdr Core, RequireRemoteControl (`--json`) follows the tracking
+// decision instead of the Remote Control request: every tracked refine or implement
+// launch is accepted with requestedBy none when nothing requested Remote Control,
+// including a config request the launch declined (agent codex, --unattended), which
+// launches and prints the off line where tmux refuses it. An untracked launch and a
+// tracked workflow other than refine and implement are refused before anything is
+// reserved or spawned.
+func TestRunRequireRemoteControlOnHerdrFollowsTheTrackingDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, config string
+		set          func(t *testing.T, o *Opts)
+		refusal      string // empty: accepted
+		offLine      bool
+	}{
+		{"accepted: ordinary refine", `{}`, nil, "", false},
+		{"accepted: ordinary implement", `{}`, func(_ *testing.T, o *Opts) { o.Workflow = "implement" }, "", false},
+		{"accepted: --no-remote-control with the key on", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.NoRemoteControl = true }, "", false},
+		{"accepted: config request declined for agent codex", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Agent = "codex" }, "", true},
+		{"accepted: config request declined for --unattended", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Unattended = true }, "", true},
+		{"refused: free-text ticket", `{}`, func(_ *testing.T, o *Opts) { o.Ticket = "tidy the readme" }, "untracked", false},
+		{"refused: no GitHub origin", `{}`, func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") }, "untracked", false},
+		{"refused: tracked ci-repair", `{}`, func(_ *testing.T, o *Opts) { o.Workflow = "ci-repair" }, "refine and implement", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+
+			res, err := h.run(h.cenciRun(tc.config, func(o *Opts) {
+				o.RequireRemoteControl = true
+				if tc.set != nil {
+					tc.set(t, o)
+				}
+			}))
+
+			if tc.refusal != "" {
+				if !errors.Is(err, ErrRemoteControlRequired) || errors.Is(err, ErrWindowSpawned) ||
+					!strings.Contains(err.Error(), "--json needs a tracked run") || !strings.Contains(err.Error(), tc.refusal) {
+					t.Fatalf("Run err = %v, want ErrRemoteControlRequired naming %q", err, tc.refusal)
+				}
+				if calls := h.calls(); len(calls) != 0 || h.ledger.peeks != 0 || len(h.issued) != 0 {
+					t.Errorf("herdr-core calls = %v, ledger peeks = %d, launch IDs = %d, want nothing reserved or spawned", calls, h.ledger.peeks, len(h.issued))
+				}
+				h.requireNoRecordFile()
+				return
+			}
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			requireState(t, res, StateLaunched)
+			if res.RequestedBy != RequestedByNone || res.SessionName != "" {
+				t.Errorf("requestedBy = %q, session = %q, want none and no session", res.RequestedBy, res.SessionName)
+			}
+			if got := strings.Contains(h.warn.String(), "remote-control: off: "); got != tc.offLine {
+				t.Errorf("stderr = %q, want the off line: %v", h.warn.String(), tc.offLine)
 			}
 		})
 	}

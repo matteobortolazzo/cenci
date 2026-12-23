@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
@@ -138,6 +139,20 @@ func joinArgv(argv []string) string {
 //	                        with internal/sandbox/launcher/faketest_test.go's
 //	                        writeFakeRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_LABEL   — container `inspect` stdout for label lookups
+//	FAKE_AZURE_STAGING   — (#1803) container `inspect` stdout for the
+//	                        `cenci-sand.azure-staging` reuse-label read, told
+//	                        apart by that token and answered BEFORE the
+//	                        FAKE_INSPECT_LABEL catch-all (its format also
+//	                        contains `Labels`), so the lifecycle label values
+//	                        like `detached` can never be read as a staging
+//	                        value. Defaults to "none", mirroring a container
+//	                        created without Azure staging, so every existing
+//	                        attach test keeps reusing; set it to the empty
+//	                        string to script a container created before the
+//	                        label existed. FAKE_AZURE_STAGING_EXIT (default 0)
+//	                        is that read's exit code. Must stay byte-parallel
+//	                        with internal/sandbox/launcher/faketest_test.go's
+//	                        writeFakeRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_MOUNTS  — container `inspect` stdout for warnIfUnwired's
 //	                        mount probe. One "<source>::<destination>" line
 //	                        per mount — the same shape as FAKE_REUSE_POSTURE's
@@ -231,7 +246,8 @@ func joinArgv(argv []string) string {
 //	                        invocation time, not fixture-write time) so
 //	                        pre-existing open tests that don't care about TTL
 //	                        staleness never trigger the launch-time refresh.
-//	                        Must stay byte-parallel with engine_test.go's
+//	                        Must stay byte-parallel with
+//	                        internal/sandbox/launcher/engine_launch_test.go's
 //	                        volumeCheckEngine/volumeCheckEngineStatus and
 //	                        dual_runtime_test.go's writeAgentRuntimeStub
 //	                        (watch/docs/test-strategy.md #493).
@@ -264,6 +280,20 @@ func joinArgv(argv []string) string {
 //	                        readHomeVolumeFile's read-failed classification;
 //	                        any other non-zero exit (e.g. 1) scripts the
 //	                        legitimately-absent classification instead.
+//	FAKE_AZURE_SEEDED_MARKER — whether the short-lived `run --entrypoint
+//	                        /usr/bin/test ... -f ...cenci-host-seeded`
+//	                        home-volume probe finds the marker (#1804's
+//	                        kept-Azure-copies marker, probed by
+//	                        warnAzureKeptCopies, which never reads its content,
+//	                        so the fake never prints any): a non-empty value is
+//	                        a present marker (exit 0); unset/empty is an absent
+//	                        one (exit 1), so launches that never set it print no
+//	                        warning. FAKE_AZURE_SEEDED_MARKER_EXIT, when set to
+//	                        a non-zero code, wins over that answer and is the
+//	                        probe's exit code: 1 is absent, anything else (125,
+//	                        126, 127, 137, ...) is a failed probe (#1163). Must
+//	                        stay parallel with faketest_test.go's case in the
+//	                        launcher package.
 //	FAKE_EVENTS_MARKER   — content returned by the short-lived
 //	                        `run --entrypoint /bin/cat ... .cenci-events-
 //	                        undelivered` home-volume read (#1122's
@@ -292,7 +322,7 @@ func joinArgv(argv []string) string {
 //	                        container absent from the list defaults to
 //	                        "cenci-sandbox:latest|<FAKE_IMAGE_ID default>".
 //	                        Must stay byte-parallel with
-//	                        internal/sandbox/launcher/engine_test.go's
+//	                        internal/sandbox/launcher/engine_fixture_test.go's
 //	                        buildEngine and faketest_test.go's
 //	                        writeFakeRuntime (#493 keep-in-sync note).
 //	FAKE_INSPECT_IMAGE_EXIT — the per-container combined probe's exit code
@@ -525,6 +555,11 @@ run) case "$*" in
     *'marketplace.json'*) fv PLUGIN_MANIFEST ""; exit "$(fe PLUGIN_MANIFEST)" ;;
     esac
     ;;
+  *'/usr/bin/test'*'.cenci-host-seeded'*)
+    ex="$(fe AZURE_SEEDED_MARKER)"; [ "$ex" = 0 ] || exit "$ex"
+    [ -n "$(fv AZURE_SEEDED_MARKER "")" ] || exit 1
+    exit 0
+    ;;
   *'agent-cli.sh unpin'*) exit "$(fe AGENT_UNPIN)" ;;
   *'agent-cli.sh update'*) rs="$(fv RUN_STDERR "")"; [ -z "$rs" ] || printf '%s\n' "$rs" >&2; exit "$(fe RUN)" ;;
   *'agent-cli.sh status'*)
@@ -567,13 +602,14 @@ inspect)
     fvb REUSE_POSTURE "|runc|0\nworkspace-vol::/workspace\n\n"; exit "$(fe CONTAINER_INSPECT)" ;;
   *'.Config.Env'*) fvb CONTAINER_ENV ""; exit "$(fe CONTAINER_ENV)" ;;
   *State.Status*) printf '%s\n' "$(fv INSPECT_STATE "running 0")"; exit "$(fe CONTAINER_INSPECT)" ;;
+  *'cenci-sand.azure-staging'*) printf '%s\n' "$(fv AZURE_STAGING "none")"; exit "$(fe AZURE_STAGING)" ;;
   *Labels*) printf '%s\n' "$(fv INSPECT_LABEL "")" ;;
   *'.RW'*) fvb AGENT_MOUNTS "cenci-agent-cli-claude|/opt/cenci-agent|false\n"; exit "$(fe CONTAINER_INSPECT)" ;;
   *Mounts*) fvb INSPECT_MOUNTS ""; exit "$(fe CONTAINER_INSPECT)" ;;
   esac
   ;;
 logs) fv LOGS "" ;;
-exec) if [ "$2" = "-it" ]; then exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
+exec) if [ "$2" = "-it" ]; then [ -n "${FAKE_ATTACH_BLOCK:-}" ] && exec sleep 300; exit "$(fe ATTACH)"; fi; if [ "$2" = "-i" ]; then case "$*" in *' -e DISABLE_UPDATES=1 '*) exit "$(fe ATTACH)" ;; esac; fi; case "$*" in *'/tmp/cenci-ready'*) exit "$(fe READY)" ;; *'memory.events'*) fvb MEMORY_EVENTS "oom 0\noom_kill 0\n"; exit "$(fe MEMORY_EVENTS)" ;; esac; exit 0 ;;
 esac
 exit 0
 `
@@ -614,6 +650,37 @@ fi
 exit 0
 `
 	exectest.WriteExecutable(t, filepath.Join(dir, "tmux"), body)
+}
+
+// fakeHerdrCoreLogPath is the call log writeFakeHerdrCore's fake appends to.
+func fakeHerdrCoreLogPath(dir string) string {
+	return filepath.Join(dir, "herdr-core-calls.txt")
+}
+
+// writeFakeHerdrCore writes a fake herdr-core into dir that logs its argv and
+// succeeds, so no launch test can reach (or start) a real Core.
+func writeFakeHerdrCore(t *testing.T, dir string) {
+	t.Helper()
+	exectest.WriteExecutable(t, filepath.Join(dir, "herdr-core"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> "+exectest.ShellQuote(fakeHerdrCoreLogPath(dir))+"\nexit 0\n")
+}
+
+// awaitLaunchWatchdogs waits until no detached `sandbox watch-launch` started
+// by this test binary's cenci is running (#1884), so a watchdog never writes to
+// a fixture that is being removed. It fails the test after 20s.
+func awaitLaunchWatchdogs(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		out, err := exec.Command("ps", "-eo", "args=").Output()
+		if err != nil || !strings.Contains(string(out), binaryPath+" sandbox watch-launch ") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Errorf("a launch watchdog was still running 20s after the test")
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // writeScriptedRuntimes writes the same scripted fake as both docker and
@@ -703,6 +770,33 @@ func batchEnv(t *testing.T, fakeDir, assets string) []string {
 	)
 }
 
+// requireUsageExit2NoRuntime runs `cenci <args...>` against the scripted fake
+// runtimes from a non-git cwd and fails the test unless the command is a usage
+// error: it must exit with code 2 and must not have invoked the container
+// runtime at all. Every failure message names the argv.
+func requireUsageExit2NoRuntime(t *testing.T, args ...string) {
+	t.Helper()
+	fakeDir := t.TempDir()
+	callLog := writeScriptedRuntimes(t, fakeDir)
+	assets := writeAssetFixture(t)
+
+	cmd := exec.Command(binaryPath, args...)
+	cmd.Env = batchEnv(t, fakeDir, assets)
+	cmd.Dir = t.TempDir()
+	output, err := cmd.CombinedOutput()
+
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("%v: expected *exec.ExitError, got %T: %v\n%s", args, err, err, output)
+	}
+	if exitErr.ExitCode() != 2 {
+		t.Errorf("%v: exit code = %d, want 2\n%s", args, exitErr.ExitCode(), output)
+	}
+	if lines := callLogLines(t, callLog); len(lines) > 0 {
+		t.Errorf("%v: expected no runtime calls on a usage error, got:\n%s", args, strings.Join(lines, "\n"))
+	}
+}
+
 // callLogLines reads the shared runtime call log (missing file = no calls).
 func callLogLines(t *testing.T, path string) []string {
 	t.Helper()
@@ -769,6 +863,15 @@ func openTestEnv(t *testing.T, fakeDir, assets string) (env []string, home, sock
 	if _, statErr := os.Stat(filepath.Join(fakeDir, "tmux")); errors.Is(statErr, fs.ErrNotExist) {
 		writeFakeTmux(t, fakeDir)
 	}
+	// The same safeguard for Herdr Core (#1884): a launch from a Herdr
+	// terminal labels that terminal through `herdr-core` on PATH.
+	if _, statErr := os.Stat(filepath.Join(fakeDir, "herdr-core")); errors.Is(statErr, fs.ErrNotExist) {
+		writeFakeHerdrCore(t, fakeDir)
+	}
+	// A Herdr launch also starts a detached `cenci sandbox watch-launch` that
+	// outlives the command and drives the fake runtime once it exits. Wait for
+	// it before the fixture directories are removed (this cleanup runs first).
+	t.Cleanup(func() { awaitLaunchWatchdogs(t) })
 	home = t.TempDir()
 	socketDir = t.TempDir()
 	if err := os.Chmod(socketDir, 0700); err != nil {

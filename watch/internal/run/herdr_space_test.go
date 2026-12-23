@@ -77,6 +77,11 @@ func (h *herdrWorld) getCalls() int {
 	return n
 }
 
+// plainLaunch makes the launch an untracked one (#1800): address-review is not a
+// workflow the run store keys, so repeating it launches again every time and the
+// baseline and the launch under test stay comparable.
+func plainLaunch(o *Opts) { o.RemoteControl, o.Workflow = false, "address-review" }
+
 // spaceLaunch makes one plain Herdr launch, as started from the terminal at
 // caller ("" for a shell outside Herdr), and returns the `run` argv it issued.
 func spaceLaunch(t *testing.T, h *herdrWorld, caller string) []string {
@@ -85,7 +90,7 @@ func spaceLaunch(t *testing.T, h *herdrWorld, caller string) []string {
 	before := len(h.runArgvs())
 	h.out.Reset()
 	h.warn.Reset()
-	if _, err := h.run(func(o *Opts) { o.RemoteControl = false }); err != nil {
+	if _, err := h.run(plainLaunch); err != nil {
 		t.Fatalf("launch from terminal %q: %v", caller, err)
 	}
 	runs := h.runArgvs()
@@ -105,9 +110,9 @@ func spaceLaunch(t *testing.T, h *herdrWorld, caller string) []string {
 // the cenci label.
 func withSpace(t *testing.T, argv []string, label string) []string {
 	t.Helper()
-	i := slices.Index(argv, "cenci=42-refine")
+	i := slices.IndexFunc(argv, func(a string) bool { return strings.HasPrefix(a, "cenci=") })
 	if i < 1 || argv[i-1] != "--label" {
-		t.Fatalf("argv = %q, want a --label cenci=42-refine", argv)
+		t.Fatalf("argv = %q, want a --label cenci=<terminal name>", argv)
 	}
 	return slices.Insert(slices.Clone(argv), i+1, "--label", label)
 }
@@ -164,7 +169,8 @@ func TestHerdrRemoteControlLaunchFromAnAppTerminalCarriesTheSpaceLabelAndConfirm
 		t.Fatalf("herdr-core run calls = %v, want one", runs)
 	}
 	argv := runs[0]
-	wantRun := []string{"--label", "cenci=42-refine", "--label", spaceLabel, "--name", "42-refine", "--", "/bin/sh", "-c"}
+	wantRun := []string{"--label", "cenci=" + rcHerdrRefineTerminal, "--label", spaceLabel,
+		"--label", "cenci.repo=d782c874402305a00adcd10a58001c70", "--label", "cenci.agent=claude", "--name", rcHerdrRefineTerminal, "--", "/bin/sh", "-c"}
 	if at := slices.Index(argv, "--label"); at < 0 || len(argv) < at+len(wantRun) || !slices.Equal(argv[at:at+len(wantRun)], wantRun) {
 		t.Fatalf("argv = %q, want the labels and name %q", argv, wantRun)
 	}
@@ -271,7 +277,7 @@ func TestHerdrDryRunPrintsTheSpaceLabelAndSpawnsNothing(t *testing.T) {
 
 			got := dry(spaceCaller)
 
-			const cenciLabel = "--label cenci=42-refine"
+			cenciLabel := "--label cenci=" + rcHerdrRefineTerminal
 			if want := strings.Replace(baseline, cenciLabel, cenciLabel+" --label "+spaceLabel, 1); got != want || !strings.Contains(got, cenciLabel+" --label "+spaceLabel+" ") {
 				t.Errorf("dry run = %q, want the baseline %q plus --label %s", got, baseline, spaceLabel)
 			}
@@ -312,7 +318,7 @@ func TestHerdrSpaceSeamReplacesTheRealLookup(t *testing.T) {
 	h.out.Reset()
 
 	_, err := h.run(func(o *Opts) {
-		o.RemoteControl = false
+		plainLaunch(o)
 		o.HerdrSpace = func(address string) (string, bool) {
 			asked = append(asked, address)
 			return "s3", true

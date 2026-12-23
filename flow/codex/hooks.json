@@ -13,9 +13,15 @@
         {"type":"command","command":"\"${PLUGIN_ROOT}/hooks/scripts/guard-main-worktree.sh\"","timeout":10}
       ]
     }],
+    "SubagentStart": [{
+      "hooks": [
+        {"type":"command","command":"\"${PLUGIN_ROOT}/hooks/scripts/guard-guidance.sh\" codex SubagentStart","timeout":5}
+      ]
+    }],
     "SessionStart": [{
       "hooks": [
         {"type":"command","command":"\"${PLUGIN_ROOT}/codex/hook-output.sh\" session","timeout":10},
+        {"type":"command","command":"\"${PLUGIN_ROOT}/hooks/scripts/guard-guidance.sh\" codex SessionStart","timeout":5},
         {"type":"command","command":"\"${PLUGIN_ROOT}/hooks/scripts/check-pending-plans.sh\"","timeout":5},
         {"type":"command","command":"\"${PLUGIN_ROOT}/hooks/scripts/maintenance-reminder.sh\"","timeout":5}
       ]

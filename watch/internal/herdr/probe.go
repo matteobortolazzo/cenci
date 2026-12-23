@@ -55,20 +55,28 @@ var (
 	// localAddress is the address shape `herdr-core run` prints, the same check
 	// internal/run applies to a launch receipt.
 	localAddress = regexp.MustCompile(`^t[0-9a-z]+$`)
-	// runName is the terminal name `cenci run` gives a Remote Control run:
-	// <issue>-<workflow>, for the two workflows in internal/refinerun's closed
-	// set (refine and implement).
+	// runName is the legacy terminal name `cenci run` gives a Remote Control run:
+	// <issue>-<workflow>, for the two workflows schema 1 and 2 records carry
+	// (refine and implement). It is the only bare form accepted.
 	runName = regexp.MustCompile(`^[0-9]+-(refine|implement)$`)
+	// scopedRunName is the repo-scoped terminal name: <number>-<workflow>- and the
+	// first 8 lowercase hex digits of the SHA-256 of the lowercased repository,
+	// for the five workflows of internal/refinerun's schema 3.
+	scopedRunName = regexp.MustCompile(`^[0-9]+-(refine|implement|ci-repair|merge-repair|babysit-review)-[0-9a-f]{8}$`)
 )
 
 // ValidAddress reports whether s is a Herdr Core terminal address.
 func ValidAddress(s string) bool { return localAddress.MatchString(s) }
 
-// ValidTarget reports whether target is a Herdr address or a <digits>-refine or
-// <digits>-implement terminal name. Both shapes start with a letter or digit, so
-// a validated target can never be read as a flag.
+// ValidTarget reports whether target is a Herdr address, a legacy
+// <digits>-refine or <digits>-implement terminal name, or a repo-scoped
+// <digits>-<workflow>-<8 lowercase hex> name of one of the five workflows
+// (refine, implement, ci-repair, merge-repair, babysit-review). Any other bare
+// form, such as <digits>-ci-repair or <digits>-bogus, is rejected. Every shape
+// starts with a letter or digit, so a validated target can never be read as a
+// flag.
 func ValidTarget(target string) bool {
-	return ValidAddress(target) || runName.MatchString(target)
+	return ValidAddress(target) || runName.MatchString(target) || scopedRunName.MatchString(target)
 }
 
 // Probe runs `herdr-core get <target> --json` under ProbeTimeout.
@@ -87,11 +95,143 @@ func probe(ctx context.Context, target string, timeout time.Duration) Result {
 	return res
 }
 
-// getReply is the part of a `get --json` reply the package reads. Labels stays raw
-// so a caller that does not need it never fails on its shape.
+// getReply is the part of a `get --json` reply the package reads. Every field
+// but Address stays raw so a caller that does not need it never fails on its
+// shape: Labels is read only by SpaceOf, and Name, Pid, CreatedMs and State only
+// by Inspect, so a wrongly typed evidence field can never turn Probe or SpaceOf
+// into Unreachable.
 type getReply struct {
-	Address *string         `json:"address"`
-	Labels  json.RawMessage `json:"labels"`
+	Address   *string         `json:"address"`
+	Labels    json.RawMessage `json:"labels"`
+	Name      json.RawMessage `json:"name"`
+	Pid       json.RawMessage `json:"pid"`
+	CreatedMs json.RawMessage `json:"created_ms"`
+	State     json.RawMessage `json:"state"`
+}
+
+// stateLive is the Core-owned `state` of a running terminal.
+const stateLive = "live"
+
+// Terminal is the Core-owned identity Inspect observed for a terminal. Only the
+// fields herdr-core 0.1.23's `get --json` reply owns are read: address, name,
+// pid, created_ms and state. Labels, title, status, identity, cwd and argv are
+// writable by the terminal's own process, so they are never evidence. The zero
+// value is "nothing observed".
+type Terminal struct {
+	// Address is the Core terminal address.
+	Address string
+	// Name is the terminal's Core name.
+	Name string
+	// CreatedMs is Core's creation time of the terminal, in milliseconds.
+	CreatedMs int64
+	// Pid is the terminal process id Core reports.
+	Pid int
+	// State is Core's terminal state; only "live" can verify.
+	State string
+}
+
+// Identity is the terminal identity a run recorded when it was launched, to be
+// compared with a later observation by Match. The zero value is "nothing
+// recorded" and never verifies.
+type Identity struct {
+	// Address is the recorded Core terminal address.
+	Address string
+	// Name is the recorded Core terminal name.
+	Name string
+	// CreatedMs is the recorded Core creation time, in milliseconds.
+	CreatedMs int64
+	// Pid is the recorded terminal process id.
+	Pid int
+	// Instance is the recorded Core instance, derived by the caller from host
+	// process evidence because Core's reply carries no instance id.
+	Instance string
+}
+
+// Verification is what Match established. The zero value is VerifyUnknown, so a
+// caller that forgets to set it fails closed.
+type Verification int
+
+const (
+	// VerifyUnknown: nothing could be compared, because a recorded, observed or
+	// instance value is missing (zero).
+	VerifyUnknown Verification = iota
+	// VerifyVerified: address, name, created_ms, pid and a non-empty instance all
+	// match and Core reports the terminal live.
+	VerifyVerified
+	// VerifyOther: the address now names another incarnation, because the name or
+	// created_ms differs from the recorded one.
+	VerifyOther
+	// VerifyMismatch: any other difference: the address, the pid, the instance or
+	// a terminal that is not live.
+	VerifyMismatch
+)
+
+// String returns a fixed, path-free name; any value outside the set reads as
+// "unknown".
+func (v Verification) String() string {
+	switch v {
+	case VerifyVerified:
+		return "verified"
+	case VerifyOther:
+		return "other"
+	case VerifyMismatch:
+		return "mismatch"
+	}
+	return "unknown"
+}
+
+// Match compares a recorded identity with an observed terminal and the observed
+// Core instance. It is pure: no I/O, no clock.
+//
+// A zero value never compares equal to another zero value. If any recorded
+// field (address, name, created_ms, pid, instance), any observed field
+// (address, name, created_ms, pid, state) or the observed instance is zero or
+// empty, the result is VerifyUnknown. Otherwise, in this order: a different
+// address is VerifyMismatch; a different name or created_ms is VerifyOther;
+// a different pid, a different instance or a state other than "live" is
+// VerifyMismatch; everything matching is VerifyVerified.
+func Match(recorded Identity, observed Terminal, instance string) Verification {
+	if recorded.Address == "" || recorded.Name == "" || recorded.CreatedMs <= 0 || recorded.Pid <= 0 || recorded.Instance == "" ||
+		observed.Address == "" || observed.Name == "" || observed.CreatedMs <= 0 || observed.Pid <= 0 || observed.State == "" ||
+		instance == "" {
+		return VerifyUnknown
+	}
+	if recorded.Address != observed.Address {
+		return VerifyMismatch
+	}
+	if recorded.Name != observed.Name || recorded.CreatedMs != observed.CreatedMs {
+		return VerifyOther
+	}
+	if recorded.Pid != observed.Pid || recorded.Instance != instance || observed.State != stateLive {
+		return VerifyMismatch
+	}
+	return VerifyVerified
+}
+
+// Inspect runs one `herdr-core get <target> --json` under ProbeTimeout and
+// returns the Core-owned identity of the terminal with Probe's classification:
+// Present with a complete Terminal, Absent (exit 3), or Unreachable. A Present
+// reply must carry a string name, a positive integer pid, a positive integer
+// created_ms and a string state; any other shape, or a missing or empty field,
+// is Unreachable with a zero Terminal, never a partial one. Only a live reply
+// can be verified later: Inspect reports the state as Core printed it.
+func Inspect(ctx context.Context, target string) (Terminal, Result) {
+	return inspect(ctx, target, ProbeTimeout)
+}
+
+func inspect(ctx context.Context, target string, timeout time.Duration) (Terminal, Result) {
+	reply, res := get(ctx, target, timeout)
+	if res != Present {
+		return Terminal{}, res
+	}
+	term := Terminal{Address: *reply.Address}
+	if json.Unmarshal(reply.Name, &term.Name) != nil || term.Name == "" ||
+		json.Unmarshal(reply.State, &term.State) != nil || term.State == "" ||
+		json.Unmarshal(reply.Pid, &term.Pid) != nil || term.Pid <= 0 ||
+		json.Unmarshal(reply.CreatedMs, &term.CreatedMs) != nil || term.CreatedMs <= 0 {
+		return Terminal{}, Unreachable
+	}
+	return term, Present
 }
 
 // get runs `herdr-core get <target> --json` under timeout and classifies the

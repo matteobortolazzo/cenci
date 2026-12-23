@@ -9,7 +9,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -20,12 +19,12 @@ import (
 // container `cenci open` names for that checkout and the runtime a flag-free
 // `cenci open` would use there. It is injected into internal/run, which cannot
 // import the launcher (an import cycle), and runs before anything is reserved.
-func refinePlacement(dir string) (container, runtime string, err error) {
+func refinePlacement(agent, dir string) (container, runtime string, err error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", "", fmt.Errorf("resolving the home directory: %w", err)
 	}
-	scope := launcher.ComputeScope("claude", "", dir, home)
+	scope := launcher.ComputeScope(agent, "", dir, home)
 	if scope.RepoRoot == "" {
 		return "", "", errors.New("the launch directory is not inside a git repository")
 	}
@@ -38,12 +37,12 @@ func refinePlacement(dir string) (container, runtime string, err error) {
 
 func runRun(args []string) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	backend := fs.String("backend", "tmux", "terminal backend (manual runs in direct Herdr Core terminals use herdr; otherwise tmux)")
+	backend := fs.String("backend", "herdr", "terminal backend: herdr (the default, a direct Herdr Core terminal) or tmux (the legacy option, retired by #1748; --session or --tmux-socket without --backend selects it)")
 	agent := fs.String("agent", "", "agent to launch (claude, codex, ...); default from config or claude")
 	sandbox := fs.Bool("sandbox", false, "launch inside the sandbox container (the default)")
 	noSandbox := fs.Bool("no-sandbox", false, "force a host launch (overrides the sandbox default)")
 	model := fs.String("model", "", "model override passed to the agent")
-	session := fs.String("session", "", "target tmux session (default: current session)")
+	session := fs.String("session", "", "target tmux session (default: current session); without --backend it selects the tmux backend")
 	dir := fs.String("dir", "", "working directory for the workflow (default: current)")
 	slug := fs.String("slug", "", "tmux window name or Herdr label for free-text runs (numeric tickets use <number>-<skill>)")
 	configPath := fs.String("config", "", "path to config.json (default: $XDG_CONFIG_HOME/cenci/config.json)")
@@ -51,8 +50,8 @@ func runRun(args []string) {
 	unattended := fs.Bool("unattended", false, "pin CENCI_ATTENDED=0 on the launched agent command (cenci babysit sets it)")
 	remoteControl := fs.Bool("remote-control", false, "refine and implement only: name the sandboxed Claude session <owner>/<repo> #<number> (<owner>/<repo> #<number> implement for implement, which also pins CENCI_ATTENDED=1) so the Claude app can list it (Claude, sandbox, attended, built-in template); refused when the launch cannot honor it")
 	noRemoteControl := fs.Bool("no-remote-control", false, `refine and implement only: do not request Remote Control, even when "remoteControl": {"refine": true} (for refine) or "remoteControl": {"implement": true} (for implement) is set in the run config`)
-	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket)")
-	jsonOut := fs.Bool("json", false, `refine and implement only, with Remote Control requested by --remote-control or by "remoteControl": {"refine": true} / "remoteControl": {"implement": true}: print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, ...) on stdout; exit 1 when the state is unknown`)
+	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket); without --backend it selects the tmux backend")
+	jsonOut := fs.Bool("json", false, `refine and implement only, for a tracked run (every numbered Herdr Core launch in a GitHub repository on the host or the built-in sandbox, Remote Control or not; on tmux only with Remote Control requested by --remote-control or by "remoteControl": {"refine": true} / "remoteControl": {"implement": true}): print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, verdict, ...) on stdout; exit 1 when the state is unknown`)
 
 	// The stdlib flag parser stops at the first positional, but the documented
 	// form is `run <workflow> [ticket] [flags]`. Peel leading positionals, parse
@@ -75,9 +74,10 @@ func runRun(args []string) {
 		fmt.Fprintln(os.Stderr, "cenci run: --remote-control conflicts with --no-remote-control")
 		os.Exit(2)
 	}
-	// --json reports a reservation's state, which only a real Remote Control run
-	// has, so a dry run has none (#1659). Whether a request exists is for run.Run to
-	// settle (Opts.RequireRemoteControl below): the config may be the one asking.
+	// --json reports a reservation's state, which only a real tracked run has, so a
+	// dry run has none (#1659). Whether the launch is tracked is for run.Run to settle
+	// (Opts.RequireRemoteControl below): on Herdr Core its tracking decision (#1743),
+	// on tmux a Remote Control request, which the config may be the one making.
 	if *jsonOut && *dryRun {
 		fmt.Fprintln(os.Stderr, "cenci run: --json cannot be combined with --dry-run: a dry run has no run state to report")
 		os.Exit(2)
@@ -92,8 +92,12 @@ func runRun(args []string) {
 			tmuxFlag = f.Name
 		}
 	})
-	if !backendSet && tmuxFlag == "" && !*unattended && herdr.InTerminal() {
-		*backend = "herdr"
+	// Herdr Core is the default whatever the caller's terminal is. An explicit
+	// tmux-only flag still selects tmux, because babysit re-runs `cenci run
+	// --session` without --backend until #1682 moves it; --backend herdr with one
+	// of them is refused below.
+	if !backendSet && tmuxFlag != "" {
+		*backend = "tmux"
 	}
 	switch *backend {
 	case "tmux":
@@ -153,11 +157,10 @@ func runRun(args []string) {
 		opts.SandboxSet = true
 		opts.Sandbox = *sandbox && !*noSandbox
 	}
-	// The config may request Remote Control without the flag, so the placement
-	// resolver is there unless --no-remote-control rules the request out.
-	if !*noRemoteControl {
-		opts.Refine.Placement = refinePlacement
-	}
+	// The placement resolver is always there: a Remote Control request, from the flag
+	// or the config, and every trackable Herdr launch (#1800) resolve the sandbox
+	// container the agent will live in before anything is reserved.
+	opts.Refine.Placement = refinePlacement
 	if *jsonOut {
 		// The JSON object is the only thing on stdout: the Herdr address line the
 		// launched output prints would be a second value.
@@ -167,15 +170,16 @@ func runRun(args []string) {
 	res, err := run.RunResult(opts, &tmux.ExecClient{})
 	// A result is reported for a run that requested Remote Control: the flag always
 	// (a zero result then fails closed as unknown), the config only when it did
-	// (RequestedBy is empty for a run that went on without it, #1703).
-	if err == nil && !opts.DryRun && (opts.RemoteControl || res.RequestedBy != "") {
+	// (RequestedBy is empty for a run that went on without it, #1703); and for any
+	// other launch that was tracked (#1800), which an untracked one never is.
+	if err == nil && !opts.DryRun && (opts.RemoteControl || res.Tracked) {
 		reportRemote(res, *jsonOut)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cenci run: %v\n", err)
 		// Exit 2: a --remote-control combination that is not supported is a usage
 		// conflict, refused before anything was spawned (#1645). So is --json with
-		// no Remote Control run to report (#1703).
+		// no tracked refine or implement run to report (#1703, #1743).
 		if errors.Is(err, run.ErrRemoteControlUnsupported) || errors.Is(err, run.ErrRemoteControlRequired) {
 			os.Exit(2)
 		}
@@ -189,13 +193,13 @@ func runRun(args []string) {
 	}
 }
 
-// reportRemote prints a real Remote Control run's result and exits 1 when its
-// state is unknown (#1659). With --json the one object goes to stdout and nothing
-// else does. Without it a launched run prints exactly what it always did (the
-// stderr note and the Herdr address, both from run.Run), an active or starting
-// one prints `<state>: <session name>` and its reopen line on stdout, and an
-// unknown one prints its reason and its recovery line on stderr. Every state but
-// unknown exits 0.
+// reportRemote prints a real tracked run's result (Remote Control, or since #1800 any
+// reserved Herdr launch) and exits 1 when its state is unknown (#1659). With --json
+// the one object goes to stdout and nothing else does. Without it a launched run
+// prints exactly what it always did (the stderr note and the Herdr address, both from
+// run.Run), an active or starting one prints `<state>: <session name>` (the terminal
+// name for a run with no session) and its reopen line on stdout, and an unknown one
+// prints its reason and its recovery line on stderr. Every state but unknown exits 0.
 func reportRemote(res run.RemoteResult, asJSON bool) {
 	if asJSON {
 		enc := json.NewEncoder(os.Stdout)
@@ -210,7 +214,12 @@ func reportRemote(res run.RemoteResult, asJSON bool) {
 			// One checked write: a failed write (a full disk) is exit 1 with a
 			// fixed stderr line, never a silent exit 0. The error is not echoed,
 			// because a write error names the stdout path.
-			text := fmt.Sprintf("%s: %s\n", res.State, res.SessionName)
+			// An ordinary tracked run has no session name; its terminal's is the handle.
+			name := res.SessionName
+			if name == "" {
+				name = res.Terminal.Name
+			}
+			text := fmt.Sprintf("%s: %s\n", res.State, name)
 			if res.Reopen != nil {
 				text += fmt.Sprintf("reopen: %s\n", *res.Reopen)
 			}

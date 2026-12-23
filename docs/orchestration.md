@@ -274,6 +274,16 @@ name. The prefix boundary (`23-`) keeps card `#23` from matching `230-refine`. T
 backward-compatible with the older `<number>-<slug>` names, so it never needs to know
 which skill is running.
 
+**Herdr observations are display-only.** The Watch socket lists Core agents
+under `herdr.machines` with local or machine-qualified terminal addresses.
+Numbered Herdr launches also carry a display label for the agent and, when a
+single GitHub origin is known, `cenci.repo`. That key is the first 16 bytes of
+SHA-256 of lowercase `owner/repo`, encoded as 32 lowercase hex characters.
+It lets board clients match `repo_key` and the numbered workflow together,
+so `42-implement` in a different repository stays off the card. The key is
+omitted from widget JSON. Neither labels nor observed status establish local
+ownership. Only the local registry supplies workflow and cleanup targets.
+
 ## The board config
 
 `/cenci:configure` generates the whole per-repo `.lazyboards.yml`, including its
@@ -416,12 +426,14 @@ by itself once CI passes or the supervisor stops. Caveats:
   genuine `gh pr view`/`gh pr checks` read failure), so a lost network connection or
   bad `gh` auth cannot wedge a window open forever with no self-heal; past the
   grace the guard stops blocking even if the supervisor's own polls keep failing.
-- **Arming from inside a sandboxed `/cenci:implement` run has a residual race.**
-  Arming forwards to the host daemon, which acknowledges the request as soon as the
-  host-side parent process has started — before that parent's `gh pr view` call and
-  state-file write actually complete — leaving a brief window where arming reports
-  success but the guard is not yet live. A host-run `/cenci:implement` has no such
-  gap.
+- **Arming from inside a sandboxed `/cenci:implement` run answers `confirmed` only
+  once the host supervisor owns the PR.** Arming forwards to the host daemon, which
+  (since #1786) waits for the spawned supervisor to record itself as the PR's owner,
+  and the arming child has already written the state file the guard reads before it
+  starts that supervisor. Any other answer (`pending`, `refused`, `unknown`) claims
+  nothing, and Phase 9 reports the PR as not watched. The one residual gap, when the
+  arming child's own `gh pr view` fails, and the full contract are in
+  [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).
 
 When no window matches at all, `cenci close` produces no output and exits
 `0` — safe on cards that never had an agent, and quiet enough that lazyboards never

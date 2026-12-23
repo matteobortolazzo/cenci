@@ -26,14 +26,16 @@ import "time"
 // `--authorization held` record carries. They are refused with any other
 // authorization, on any other stage and together with Approve.
 type Opts struct {
-	Stage         string
-	ID            string
-	Approve       bool
-	Authorization string
-	HoldReasons   []string
-	HoldMatches   []string
-	RepoRoot      string
-	StateDir      string
+	Stage            string
+	ID               string
+	Approve          bool
+	UseAuthorization string // Require this authorized digest, even for an attended no-op.
+	NewPlanSHA256    string // Bind the first persist to the worker's own candidate.
+	Authorization    string
+	HoldReasons      []string
+	HoldMatches      []string
+	RepoRoot         string
+	StateDir         string
 }
 
 // Output is the structured {state, next_actions, artifacts, warnings,

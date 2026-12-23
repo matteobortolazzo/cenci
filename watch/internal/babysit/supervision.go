@@ -17,6 +17,7 @@ package babysit
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -27,6 +28,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 	"unicode"
@@ -66,6 +68,7 @@ const (
 )
 
 // The five record states. The set is closed: decoding refuses anything else.
+// supStale (below) is not one of them.
 const (
 	// supRequested: the arming parent wrote its intent; no child owns the PR yet.
 	supRequested = "requested"
@@ -78,6 +81,18 @@ const (
 	supRefused = "refused"
 	// supStopped: the supervision ended (stop or a terminal PR); terminal.
 	supStopped = "stopped"
+)
+
+// supStale is the state status reports for a requested, pending or confirmed record
+// whose process is gone or whose arming grace has expired. It is reported only:
+// never stored and never decoded, so validSupervision still refuses it.
+const supStale = "stale"
+
+// The fixed, path-free reasons status gives a stale record, one per stored state.
+const (
+	staleConfirmedReason = "owner no longer running"
+	staleRequestedReason = "requester gone or arming grace expired"
+	stalePendingReason   = "child no longer running"
 )
 
 // armVerdict is request's classification of the existing record.
@@ -94,8 +109,14 @@ const (
 
 var (
 	// supervisionProbe is the process probe behind every liveness decision
-	// (capacity.ProbeProcess in production): start time and aliveness.
-	supervisionProbe = capacity.ProbeProcess
+	// (probeSupervision in production): start time and aliveness. It is
+	// capacity.ProbeProcess, plus a bounded `ps` start read on a host with no procfs
+	// (macOS), where the base probe reads no start (#1987).
+	supervisionProbe = probeSupervision
+	// supervisionBaseProbe is the probe probeSupervision wraps (#1987). The wrapper lives in
+	// this package, not in capacity: the launch watchdog polls capacity.ProbeProcess twice a
+	// second and must never run `ps`.
+	supervisionBaseProbe = capacity.ProbeProcess
 	// supervisionUID is the uid a record file must be owned by; tests replace it
 	// to make a record foreign-owned without a chown.
 	supervisionUID = os.Getuid
@@ -112,6 +133,19 @@ var (
 	}
 	procKeys = []string{"pid", "start"}
 )
+
+// probeSupervision is the Darwin start-identity wrapper over supervisionBaseProbe (#1987).
+// Its answer is the base probe's unchanged unless the pid is alive, the base read no start
+// and procfs is unavailable; only then is the start read from one bounded `ps` as Unix
+// seconds. A failed read leaves the start empty and the pid alive, so liveness falls back to
+// the pid alone. A gone pid and a host where procfs is readable never run `ps`.
+func probeSupervision(pid int) (string, bool) {
+	start, alive := supervisionBaseProbe(pid)
+	if !alive || start != "" || procfsAvailable() {
+		return start, alive
+	}
+	return psStartTime(pid), alive
+}
 
 // procID names a process by pid and /proc start time, so a reused pid is not the
 // process that was recorded. The zero value is "no process".
@@ -185,14 +219,82 @@ func inFlight(rec supervisionRecord) bool {
 	return false
 }
 
-// request classifies the key's record under the store lock. With no record, or a
-// record that is neither a live owner nor an arm in flight, it writes a new
-// requested record (generation 1, or the old generation plus one) naming
+// reportedSupervision is the state and reason status reports for rec, applying the
+// liveness rules Arm uses: a confirmed record that is not a live owner, and a
+// requested or pending one that is not in flight, read supStale with a fixed
+// reason and stale true. Every other record, refused, stopped included, is
+// reported as stored and is never probed. It reads the record and writes nothing.
+func reportedSupervision(rec supervisionRecord) (state, reason string, stale bool) {
+	switch {
+	case rec.State == supConfirmed && !liveOwner(rec):
+		return supStale, staleConfirmedReason, true
+	case rec.State == supRequested && !inFlight(rec):
+		return supStale, staleRequestedReason, true
+	case rec.State == supPending && !inFlight(rec):
+		return supStale, stalePendingReason, true
+	}
+	return rec.State, rec.Reason, false
+}
+
+// daemonRecord reports whether rec is the record the daemon wrote for a forwarded
+// arm and parent is the daemon that wrote it (#1786): requested, requested by that
+// very process (pid and start time, so a reused pid is not it), from a launch origin
+// (a host arm's process origin is never the daemon's) and still inside the arming
+// grace. A zero parent (no pid) matches nothing. Where procfs is unavailable (macOS) the
+// start is the bounded `ps` start time (probeSupervision), so both sides carry the same
+// start; where that read fails both carry an empty start and the pid alone identifies the
+// parent, as capacity.ProcessGone judges liveness. A start time on one side only never
+// matches, so a daemon's record is never taken by a child that read none.
+// The caller holds the store lock.
+func daemonRecord(rec supervisionRecord, parent procID) bool {
+	return parent.PID > 0 &&
+		rec.State == supRequested && rec.Requester == parent &&
+		strings.HasPrefix(rec.Origin, "launch:") &&
+		supervisionNow().Sub(rec.UpdatedAt) < armingLivenessGrace
+}
+
+// awaitingDaemonChild reports whether rec is the parent's daemon record and the
+// daemon has not recorded the child it started yet (#1888): the one state in which
+// the arming child re-reads for adoptionChildWait. A record that names any child,
+// this process or another, is never waited on.
+func awaitingDaemonChild(rec supervisionRecord, parent procID) bool {
+	return daemonRecord(rec, parent) && rec.Child == procID{}
+}
+
+// adoptable reports whether rec is the daemon's forwarded-arm record and self, the
+// adopting process, is the child the daemon started (#1888): the daemon's record
+// (daemonRecord) whose child is self, pid and start time. A record that names no
+// child, another process, or this pid with a start time on one side only is never
+// adopted, so the daemon never answers confirmed for a supervisor it did not start
+// for that request. The caller holds the store lock.
+func adoptable(rec supervisionRecord, parent, self procID) bool {
+	return self.PID > 0 && daemonRecord(rec, parent) && rec.Child == self
+}
+
+// request is requestAdopting for a caller whose parent is never the daemon: the
+// host arm and every classification that must not adopt.
+func (s *supervisionStore) request(repo, pr, origin string, requester procID) (armVerdict, supervisionRecord, error) {
+	return s.requestAdopting(repo, pr, origin, requester, procID{})
+}
+
+// requestAdopting classifies the key's record under the store lock. With no
+// record, or a record that is neither a live owner nor an arm in flight, it writes
+// a new requested record (generation 1, or the old generation plus one) naming
 // requester and returns verdictFresh; only then may the caller spawn. A live
 // confirmed owner is verdictDuplicate and an arm in flight is verdictInFlight;
 // both write nothing and return the record read. An unreadable record is
 // errSupervisionUnreadable and is left untouched.
-func (s *supervisionStore) request(repo, pr, origin string, requester procID) (armVerdict, supervisionRecord, error) {
+//
+// A record the daemon wrote for a forwarded arm is taken over by the child it
+// started instead of being written again (#1786, #1888): when adoptable holds, it
+// keeps its generation and origin and names requester, the arming child, as its
+// requester, and the verdict is verdictFresh. The record must name requester as its
+// child, which the daemon wrote right after it started the process, so only the
+// child the daemon started can take it over; a record that names no child yet or
+// another process is verdictInFlight, like any other arm in flight. parent is the
+// child's own parent process, never a value read from the environment, and the
+// adoption happens only once: after it the requester is the child, not parent.
+func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, parent procID) (armVerdict, supervisionRecord, error) {
 	name, n, err := supervisionKey(repo, pr)
 	if err != nil || !originPattern.MatchString(origin) || !validProc(requester) || requester.PID <= 0 {
 		return 0, supervisionRecord{}, errSupervisionInvalid
@@ -211,6 +313,13 @@ func (s *supervisionStore) request(repo, pr, origin string, requester procID) (a
 			switch {
 			case liveOwner(rec):
 				verdict, out = verdictDuplicate, rec
+				return nil
+			case adoptable(rec, parent, requester):
+				rec.Requester, rec.UpdatedAt = requester, supervisionNow().UTC()
+				if err := s.write(name, rec); err != nil {
+					return err
+				}
+				verdict, out = verdictFresh, rec
 				return nil
 			case inFlight(rec):
 				verdict, out = verdictInFlight, rec
@@ -329,6 +438,34 @@ func (s *supervisionStore) stop(repo, pr string, gen int64, owner *procID) error
 	})
 }
 
+// claimRecovery is the recovery claim (#1848): when the key's record still carries
+// generation gen, it writes a requested record at gen+1 with a process origin naming
+// requester, the claiming process, and returns it; only then may the caller start a
+// supervisor. A stopped or refused record, a live owner, an arm in flight, a moved-on
+// generation or no record is errSupervisionStale and writes nothing, so an explicit
+// stop always beats a claim.
+func (s *supervisionStore) claimRecovery(repo, pr string, gen int64, requester procID) (supervisionRecord, error) {
+	if !validProc(requester) || requester.PID <= 0 {
+		return supervisionRecord{}, errSupervisionInvalid
+	}
+	var claimed supervisionRecord
+	err := s.transition(repo, pr, gen, func(rec *supervisionRecord) (bool, error) {
+		if rec.State == supStopped || rec.State == supRefused || liveOwner(*rec) || inFlight(*rec) {
+			return false, errSupervisionStale
+		}
+		rec.Generation++
+		rec.State, rec.Origin, rec.Requester = supRequested, originOf("", requester), requester
+		rec.Child, rec.Owner, rec.Reason = procID{}, procID{}, ""
+		rec.UpdatedAt = supervisionNow().UTC()
+		claimed = *rec
+		return true, nil
+	})
+	if err != nil {
+		return supervisionRecord{}, err
+	}
+	return claimed, nil
+}
+
 // read returns the key's record without taking the lock or creating anything:
 // (zero, false, nil) when there is none.
 func (s *supervisionStore) read(repo, pr string) (supervisionRecord, bool, error) {
@@ -374,15 +511,16 @@ func (s *supervisionStore) transition(repo, pr string, gen int64, fn func(rec *s
 // strictly and must carry the repo and PR it is filed under; anything else is
 // errSupervisionUnreadable. An absent store or file is (zero, false, nil).
 func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRecord, bool, error) {
+	return s.readRecordWith(name, repo, pr, decodeSupervision)
+}
+
+// readRecordWith keeps the file trust and identity checks common to normal
+// reads and the stricter decoder used for an idle handoff.
+func (s *supervisionStore) readRecordWith(name, repo string, pr int, decode func([]byte) (supervisionRecord, error)) (supervisionRecord, bool, error) {
 	if s.dir == "" {
 		return supervisionRecord{}, false, errSupervisionIO
 	}
-	if info, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
-		st, ok := info.Sys().(*syscall.Stat_t)
-		if !info.Mode().IsRegular() || !ok || int(st.Uid) != supervisionUID() || info.Mode().Perm()&0o022 != 0 {
-			return supervisionRecord{}, false, errSupervisionUnreadable
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if !trustedFile(filepath.Join(s.dir, name)) {
 		return supervisionRecord{}, false, errSupervisionUnreadable
 	}
 	data, exists, err := s.store.ReadFile(name)
@@ -392,7 +530,7 @@ func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRec
 	if !exists {
 		return supervisionRecord{}, false, nil
 	}
-	rec, err := decodeSupervision(data)
+	rec, err := decode(data)
 	if err != nil {
 		return supervisionRecord{}, false, err
 	}
@@ -400,6 +538,21 @@ func (s *supervisionStore) readRecord(name, repo string, pr int) (supervisionRec
 		return supervisionRecord{}, false, errSupervisionUnreadable
 	}
 	return rec, true, nil
+}
+
+// trustedFile reports whether path is absent or a regular file owned by the uid with
+// no group or other write bit: the check made before a supervision record or a
+// recovery attempt file is opened.
+func trustedFile(path string) bool {
+	info, err := os.Lstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return true
+	}
+	if err != nil {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return info.Mode().IsRegular() && ok && int(st.Uid) == supervisionUID() && info.Mode().Perm()&0o022 == 0
 }
 
 // write validates rec and replaces the key's file with it.
@@ -509,6 +662,233 @@ func supervisionKey(repo, pr string) (name string, n int, err error) {
 		return "", 0, errSupervisionInvalid
 	}
 	return statePath("", repo, pr), n, nil
+}
+
+// ErrSupervisionUnreadable is what RequestForwarded returns for a record that is
+// not trusted or does not decode: the daemon refuses the arm, starts no process and
+// never rewrites the file. Detect it with errors.Is.
+var ErrSupervisionUnreadable = errSupervisionUnreadable
+
+// ForwardedVerdict is what RequestForwarded found for a forwarded arm.
+type ForwardedVerdict int
+
+const (
+	// ForwardedFresh: a new requested record was written; the daemon may spawn.
+	ForwardedFresh ForwardedVerdict = iota + 1
+	// ForwardedDuplicate: a live confirmed owner already supervises the PR.
+	ForwardedDuplicate
+	// ForwardedInFlight: another arm of the PR is under way; nothing was written.
+	ForwardedInFlight
+)
+
+// ForwardedArm names the supervision record generation a forwarded arm owns
+// (#1786). The daemon makes it with RequestForwarded and hands it to the other
+// forwarded calls; it carries no path and no launch ID.
+type ForwardedArm struct {
+	Repo       string
+	PR         string
+	Generation int64
+	Verdict    ForwardedVerdict
+
+	dir       string
+	requester procID
+}
+
+// RequestForwarded writes the requested record of a forwarded arm before any
+// process is started, as the daemon: requester is this process and there is no
+// parent to adopt through. launchID is the request's bearer launch ID; only its
+// SHA-256 fingerprint is stored. The state directory is created and hardened as
+// the host arm does. A duplicate or an arm in flight writes nothing and is reported
+// through the verdict; an unreadable record is ErrSupervisionUnreadable, any other
+// failure a path-free error, and none of them starts or implies a process.
+func RequestForwarded(repo, pr, launchID string) (ForwardedArm, error) {
+	if _, _, err := supervisionKey(repo, pr); err != nil || launchID == "" {
+		return ForwardedArm{}, errSupervisionInvalid
+	}
+	dir, err := stateDir("")
+	if err != nil {
+		return ForwardedArm{}, errSupervisionIO
+	}
+	if os.MkdirAll(dir, 0o700) != nil || os.Chmod(dir, 0o700) != nil {
+		return ForwardedArm{}, errSupervisionIO
+	}
+	self := selfProc()
+	verdict, rec, err := openSupervision(dir).request(repo, pr, originOf(launchID, self), self)
+	if err != nil {
+		return ForwardedArm{}, err
+	}
+	arm := ForwardedArm{Repo: repo, PR: pr, Generation: rec.Generation, dir: dir, requester: self}
+	switch verdict {
+	case verdictFresh:
+		arm.Verdict = ForwardedFresh
+	case verdictDuplicate:
+		arm.Verdict = ForwardedDuplicate
+	case verdictInFlight:
+		arm.Verdict = ForwardedInFlight
+	default:
+		return ForwardedArm{}, errSupervisionInvalid
+	}
+	return arm, nil
+}
+
+// ForwardedWait is AwaitForwarded's verdict. The set is closed, and only
+// ForwardedConfirmed is a success: every record anomaly is its own refusal-class
+// value, never confirmed.
+type ForwardedWait int
+
+const (
+	// ForwardedConfirmed: the record shows a live owner at this generation.
+	ForwardedConfirmed ForwardedWait = iota + 1
+	// ForwardedPending: the budget (or the child's life) ended with the record
+	// still requested or pending; the child may yet confirm the same generation.
+	ForwardedPending
+	// ForwardedRefused: the record is refused; the stored reason is returned.
+	ForwardedRefused
+	// ForwardedUnreadable: the record is not trusted or does not decode.
+	ForwardedUnreadable
+	// ForwardedUnavailable: the record could not be read for any other reason.
+	ForwardedUnavailable
+	// ForwardedMoved: the record is gone or is another generation.
+	ForwardedMoved
+	// ForwardedStopped: the record is stopped, with or without an owner.
+	ForwardedStopped
+	// ForwardedOwnerNotLive: the record is confirmed but its owner is gone.
+	ForwardedOwnerNotLive
+)
+
+// AwaitForwarded polls the arm's record lock-free, every supervisionPoll, until it
+// settles, ctx ends or exited closes (the daemon closes it after the reaper's
+// RefuseForwardedOnExit, so the poll after it sees any refusal). A busy store keeps
+// the poll going. Only a confirmed record with a live owner is ForwardedConfirmed;
+// a stopped record is never confirmed, even one that was. The second result is the
+// stored reason, set for ForwardedRefused only. It never writes the record, and
+// when ctx or exited ends the wait the last poll still decides the answer.
+func AwaitForwarded(ctx context.Context, arm ForwardedArm, exited <-chan struct{}) (ForwardedWait, string) {
+	sup := openSupervision(arm.dir)
+	poll := func() (ForwardedWait, string, bool) {
+		rec, exists, err := sup.read(arm.Repo, arm.PR)
+		switch {
+		case errors.Is(err, errSupervisionBusy):
+			return 0, "", false
+		case errors.Is(err, errSupervisionUnreadable):
+			return ForwardedUnreadable, "", true
+		case err != nil:
+			return ForwardedUnavailable, "", true
+		case !exists || rec.Generation != arm.Generation:
+			return ForwardedMoved, "", true
+		}
+		switch rec.State {
+		case supStopped:
+			return ForwardedStopped, "", true
+		case supRefused:
+			return ForwardedRefused, rec.Reason, true
+		case supConfirmed:
+			if liveOwner(rec) {
+				return ForwardedConfirmed, "", true
+			}
+			return ForwardedOwnerNotLive, "", true
+		}
+		return 0, "", false
+	}
+	ticker := time.NewTicker(supervisionPoll)
+	defer ticker.Stop()
+	for {
+		if w, reason, done := poll(); done {
+			return w, reason
+		}
+		select {
+		case <-exited:
+		case <-ctx.Done():
+		case <-ticker.C:
+			continue
+		}
+		if w, reason, done := poll(); done {
+			return w, reason
+		}
+		return ForwardedPending, ""
+	}
+}
+
+// ForwardedSpawned records the child the daemon started for the arm (#1888): pid and
+// the start time the supervision probe reads for it, written into the record's child
+// once, right after the start and before the daemon waits. Only a requested record
+// of the arm's own generation takes it, and adoptable then accepts that child alone.
+// Any other state (a confirmed record included, unlike spawned) or another generation
+// is errSupervisionStale and writes nothing, a pid that is not positive is
+// errSupervisionInvalid, and every error is this package's own path-free sentinel.
+// A child that already exited is recorded as the probe reads it (an empty start when
+// the pid is gone) and the record stays requested by the daemon, so the reaper still
+// refuses it as not adopted.
+func ForwardedSpawned(arm ForwardedArm, pid int) error {
+	if pid <= 0 {
+		return errSupervisionInvalid
+	}
+	child := procOf(pid)
+	return openSupervision(arm.dir).transition(arm.Repo, arm.PR, arm.Generation, func(rec *supervisionRecord) (bool, error) {
+		if rec.State != supRequested {
+			return false, errSupervisionStale
+		}
+		rec.Child = child
+		return true, nil
+	})
+}
+
+// RefuseForwarded refuses the arm's record with reason (a fixed, path-free text)
+// after the daemon failed to start the child, so the record never reads as an arm in
+// flight. Only a requested or pending record of the arm's own generation is
+// refused; anything else is an error and leaves the record as it was.
+func RefuseForwarded(arm ForwardedArm, reason string) error {
+	return openSupervision(arm.dir).refuse(arm.Repo, arm.PR, arm.Generation, reason)
+}
+
+// RefuseForwardedOnExit is the reaper's one write after the spawned child exited
+// (#1786), and reports whether it refused. Under the store lock, for the arm's own
+// generation only, it refuses:
+//   - a requested record still requested by the daemon (the child never adopted it),
+//     with notAdopted: this includes one that names the child the daemon started
+//     (ForwardedSpawned) when that child exited without taking it over;
+//   - a requested record whose adopted requester and recorded child are both gone,
+//     with exited (an adopted record always names the adopting child, so its gone
+//     requester is normally that child itself);
+//   - a pending record whose child is gone (or never recorded), with exited.
+//
+// Every other record (confirmed, refused, stopped, a live requester or child) is
+// left exactly as it was, and a record that is gone or is another generation has
+// nothing to refuse: both are (false, nil). A refusal that could not be written (the
+// record is unreadable, the store is busy or an I/O error) is (false, err) with the
+// record untouched, err being this package's own path-free error, so the caller can
+// say the arm will sit requested until its grace ends. Both reasons must be fixed,
+// non-empty, path-free texts; otherwise nothing is written and err is
+// errSupervisionInvalid.
+func RefuseForwardedOnExit(arm ForwardedArm, notAdopted, exited string) (bool, error) {
+	if notAdopted == "" || exited == "" || !validReason(notAdopted) || !validReason(exited) {
+		return false, errSupervisionInvalid
+	}
+	gone := func(p procID) bool { return capacity.ProcessGone(supervisionProbe, p.PID, p.Start) }
+	refused := false
+	err := openSupervision(arm.dir).transition(arm.Repo, arm.PR, arm.Generation, func(rec *supervisionRecord) (bool, error) {
+		reason := ""
+		switch {
+		case rec.State == supRequested && rec.Requester == arm.requester:
+			reason = notAdopted
+		case rec.State == supRequested && gone(rec.Requester) && gone(rec.Child):
+			reason = exited
+		case rec.State == supPending && gone(rec.Child):
+			reason = exited
+		default:
+			return false, nil
+		}
+		rec.State, rec.Reason = supRefused, reason
+		refused = true
+		return true, nil
+	})
+	switch {
+	case errors.Is(err, errSupervisionStale):
+		return false, nil
+	case err != nil:
+		return false, err
+	}
+	return refused, nil
 }
 
 // mapSupervisionErr turns a capacity store error into this package's path-free

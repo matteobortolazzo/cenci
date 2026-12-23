@@ -16,6 +16,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR
+# shellcheck source=lib/mock-bin.sh
+source "${ROOT}/sandbox/tests/lib/mock-bin.sh"
 WORK="$(mktemp -d)"
 PIDS_FILE="${WORK}/daemon-pids"
 
@@ -28,54 +31,23 @@ cleanup() {
 trap cleanup EXIT
 
 make_tools() {
-    local bin="$1" tool
-    mkdir -p "${bin}"
-    for tool in bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum stty tr; do
-        ln -s "$(command -v "${tool}")" "${bin}/${tool}"
-    done
-    cat >"${bin}/docker" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "${bin}/docker"
+    local bin="$1"
+    link_tools "${bin}" bash cat touch uname grep git mkdir dirname ln readlink sleep nohup chmod sed head tail sort rm mv mktemp jq sha256sum stty tr
+    # The installer requires an idle client before replacing Codex hooks.
+    mock_ps_idle "${bin}"
+    mock_docker "${bin}" ok
     # curl mock: install.sh's resolved-ref resolution (#625) now runs on
     # every dispatch path, including plain `update`, so every layout in this
     # file needs a curl on PATH — this suite is about the daemon-restart and
-    # authoritative-state (#492) flows, not ref pinning, so the fake always
-    # answers both probes as available (default "watch/v1.0.0" release tag,
-    # always-published marketplace.json) rather than modeling #625's own
-    # scenarios, which installer-clients.test.sh already covers directly.
-    cat >"${bin}/curl" <<'EOF'
-#!/bin/sh
-out= url=
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-      -o) out=$2; shift 2 ;;
-      -w) shift 2 ;;
-      -*) shift ;;
-      *) url=$1; shift ;;
-    esac
-done
-case "${url}" in
-*/releases/latest)
-    printf 'https://github.com/matteobortolazzo/cenci/releases/tag/watch/v1.0.0'
-    exit 0
-    ;;
-*/.claude-plugin/marketplace.json)
-    exit 0
-    ;;
-esac
-[ -n "${out}" ] && : >"${out}"
-exit 0
-EOF
-    chmod +x "${bin}/curl"
+    # authoritative-state (#492) flows, not ref pinning, so the fake answers
+    # both probes as available (default "watch/v1.0.0" release tag,
+    # always-published marketplace.json) and leaves any other download an
+    # empty file, rather than modeling #625's own scenarios, which
+    # installer-clients.test.sh already covers directly.
+    mock_curl "${bin}" empty
     # Preflight requires cosign. These cases run from the source checkout,
     # so the signed re-exec is covered separately in installer-clients.
-    cat >"${bin}/cosign" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-    chmod +x "${bin}/cosign"
+    mock_cosign "${bin}" ok
 }
 
 # make_logging_pkill_pgrep installs pkill/pgrep stubs (instead of the real
@@ -158,6 +130,11 @@ if [ "\${1:-}" = daemon ] && [ -z "\${2:-}" ]; then
     trap 'exit 0' TERM INT
     while :; do sleep 1; done
 fi
+if [ "\$*" = 'sandbox update-plugins --help' ]; then
+    printf 'Usage of sandbox update-plugins:\n  -all\n' >&2
+    if [ "\${TEST_OLD_PLUGIN_CLI:-}" != 1 ]; then printf '  -require-idle-codex\n' >&2; fi
+    exit 0
+fi
 if [ "\${1:-}" = sandbox ] && [ "\${2:-}" = update-plugins ] && [ "\${3:-}" = --all ]; then
     printf 'No running sandbox containers to refresh.\n'
     exit ${refresh_exit}
@@ -196,6 +173,10 @@ prepare_checkout() {
     mkdir -p "${checkout}"
     cp "${ROOT}/cenci" "${ROOT}/install.sh" "${checkout}/"
     chmod +x "${checkout}/cenci" "${checkout}/install.sh"
+    # install.sh sources its library modules from a trusted sibling install/lib
+    # (#1947); without it a checkout copy would fetch them from a release.
+    mkdir -p "${checkout}/install/lib"
+    cp "${ROOT}/install/lib/"*.sh "${checkout}/install/lib/"
     # The default-yes tmux-defaults step (#645) resolves its shipped asset
     # through find_plugin_path, so the fake checkout must carry it.
     mkdir -p "${checkout}/watch/plugin/tmux"
@@ -275,7 +256,8 @@ EOF
 # reported installed (make_client), but a version-pinned cenci-watch cache
 # manifest with no bootstrap script and no binary — current_cenci_binary can
 # never provision a binary from this cache (mirrors
-# prepare_broken_cenci_cache in installer-clients.test.sh). Regression for
+# prepare_broken_cenci_cache in sandbox/tests/lib/installer-clients-lib.sh).
+# Regression for
 # step_sandbox_refresh_plugins's silent-failure guard (#461 follow-up): an
 # update run with cenci-sandbox selected must warn instead of silently
 # skipping the running-sandbox plugin refresh when current_cenci_binary
@@ -470,8 +452,8 @@ fi
 # Minimal #625/#490 interface-contract guard: this suite is about the
 # daemon-restart and authoritative-state (#492) flows, not ref pinning, but a
 # regression back to a ref-less \`marketplace add\` must not pass silently
-# just because this fake never checked. See installer-clients.test.sh's
-# make_claude for the full reference pattern.
+# just because this fake never checked. See make_claude in
+# sandbox/tests/lib/installer-clients-lib.sh for the full reference pattern.
 if [ "\${1:-}" = plugin ] && [ "\${2:-}" = marketplace ] && [ "\${3:-}" = add ]; then
     case "\${4:-}" in
       *@*) : ;;
@@ -786,7 +768,9 @@ run_restart_function() {
     local name="$1" bin="$2" script="${WORK}/$1-extract.sh"
     {
         printf 'GREEN= YELLOW= RED= RESET=\n'
-        sed -n -e '/^say()/p' -e '/^ok()/p' -e '/^warn()/p' -e '/^fail()/p' -e '/^have()/p' "${ROOT}/install.sh"
+        # The line printers live in the library module (#1947); have() stays in install.sh.
+        sed -n -e '/^say()/p' -e '/^ok()/p' -e '/^warn()/p' -e '/^fail()/p' "${ROOT}/install/lib/output.sh"
+        sed -n -e '/^have()/p' "${ROOT}/install.sh"
         sed -n '/^restart_cenci_daemon() {$/,/^}$/p' "${ROOT}/install.sh"
         sed -n '/^restart_cenci_daemon_fallback() {$/,/^}$/p' "${ROOT}/install.sh"
         # shellcheck disable=SC2016 # "$1" must stay literal: it expands in the generated script
@@ -847,13 +831,22 @@ assert_not_leaked "sk-test-sentinel-should-not-leak" "${WORK}/last-output"
 assert_not_leaked "ctx7-test-sentinel-should-not-leak" "${LAYOUT_CALL_LOG}"
 assert_not_leaked "ctx7-test-sentinel-should-not-leak" "${WORK}/last-output"
 
+echo "case: an older binary supporting --all without the Codex hook guard never refreshes running sandboxes"
+setup_layout sandbox-old-plugin-refresh claude 0
+run_update TEST_OLD_PLUGIN_CLI=1
+[[ "${UPDATE_EXIT}" -eq 0 ]]
+grep -Fq 'Codex hooks' "${WORK}/last-output"
+! grep -q '^sandbox update-plugins --all' "${LAYOUT_CALL_LOG}" || exit 1
+! grep -Fq 'Usage of sandbox update-plugins' "${WORK}/last-output" || exit 1
+grep -qx 'sandbox update-agent --all --no-build' "${LAYOUT_CALL_LOG}"
+
 echo "case: update refreshes plugins in running sandbox containers via 'sandbox update-plugins --all' (#461)"
 setup_layout sandbox-refresh claude 0
 run_update
 [[ "${UPDATE_EXIT}" -eq 0 ]]
 grep -Fq 'No running sandbox containers to refresh.' "${WORK}/last-output"
 ! grep -Fq 'refreshed plugins in running sandbox containers' "${WORK}/last-output" || exit 1
-if ! grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
+if ! grep -qx "sandbox update-plugins --all --require-idle-codex" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected 'sandbox update-plugins --all' invocation in ${LAYOUT_CALL_LOG}" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -862,7 +855,7 @@ fi
 echo "case: a sandbox plugin refresh failure warns but does not fail the update (#461)"
 setup_layout sandbox-refresh-fails claude 0 1
 run_update
-if ! grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
+if ! grep -qx "sandbox update-plugins --all --require-idle-codex" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected 'sandbox update-plugins --all' to still be attempted" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -886,7 +879,7 @@ if ! grep -q "cenci binary not available — skipping running-sandbox plugin ref
     cat "${WORK}/last-output" >&2
     exit 1
 fi
-if grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
+if grep -q "^sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"; then
     echo "FAIL: expected the refresh to never invoke 'sandbox update-plugins --all' without a resolvable binary" >&2
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
@@ -934,6 +927,130 @@ if grep -q '^sandbox update-agent ' "${LAYOUT_CALL_LOG}"; then
     cat "${LAYOUT_CALL_LOG}" >&2
     exit 1
 fi
+
+# run_prereq_function <name> <function> <selected yes|no> <runtime> <binary> [args...]
+# runs one install.sh function (sandbox_step_prereqs or either post-update
+# sandbox step, extracted verbatim) in a bash subprocess whose gates are
+# stubbed: `selected cenci-sandbox`, `container_runtime`, `current_cenci_binary`
+# answer from the arguments (an empty runtime or binary means "none found"),
+# `run_bounded` reports a client that supports every flag the steps probe for,
+# and `run_refresh` only records the command it was asked to run. The
+# subprocess starts with SANDBOX_STEP_CENCI_BIN set to a stale value so a step
+# that reuses a previous binary instead of resolving its own shows up. Sets
+# PREREQ_EXIT and the PREREQ_OUT / PREREQ_ERR / PREREQ_LOG (the refresh
+# command line, if any) / PREREQ_BIN (SANDBOX_STEP_CENCI_BIN afterwards) files.
+run_prereq_function() {
+    local name="$1" fn="$2" selected="$3" runtime="$4" binary="$5" script="${WORK}/$1-extract.sh"
+    shift 5
+    PREREQ_OUT="${WORK}/${name}.out"
+    PREREQ_ERR="${WORK}/${name}.err"
+    PREREQ_LOG="${WORK}/${name}.refresh"
+    PREREQ_BIN="${WORK}/${name}.bin"
+    : >"${PREREQ_LOG}"
+    {
+        printf 'GREEN= YELLOW= RED= RESET= PROGRESS= BUILD_IMAGE=yes\n'
+        sed -n '/^clear_progress() {$/,/^}$/p' "${ROOT}/install.sh"
+        sed -n -e '/^say()/p' -e '/^warn()/p' "${ROOT}/install/lib/output.sh"
+        sed -n -e '/^sandbox_step_prereqs() {$/,/^}$/p' \
+            -e '/^step_sandbox_refresh_plugins() {$/,/^}$/p' \
+            -e '/^step_sandbox_update_agents() {$/,/^}$/p' "${ROOT}/install.sh"
+        cat <<'EOF'
+selected() { [ "${1:-}" = cenci-sandbox ] && [ "${STUB_SELECTED:-}" = yes ]; }
+container_runtime() { [ -n "${STUB_RUNTIME:-}" ] || return 1; printf '%s\n' "${STUB_RUNTIME}"; }
+current_cenci_binary() { [ -n "${STUB_BINARY:-}" ] || return 1; printf '%s\n' "${STUB_BINARY}"; }
+run_bounded() { printf '  --require-idle-codex\n  --no-build\n'; }
+run_refresh() { shift; printf '%s\n' "$*" >>"${REFRESH_LOG}"; }
+set -u
+SANDBOX_STEP_CENCI_BIN=/stale/cenci
+"$@"
+rc=$?
+printf '%s' "${SANDBOX_STEP_CENCI_BIN-}" >"${BIN_OUT}"
+exit "${rc}"
+EOF
+    } >"${script}"
+    if ! grep -q "^${fn}() {\$" "${script}"; then
+        echo "FAIL: install.sh defines no ${fn}() function to extract" >&2
+        exit 1
+    fi
+    set +e
+    env -i PATH="${LAYOUT_BIN}" STUB_SELECTED="${selected}" STUB_RUNTIME="${runtime}" STUB_BINARY="${binary}" \
+        REFRESH_LOG="${PREREQ_LOG}" BIN_OUT="${PREREQ_BIN}" \
+        bash "${script}" "${fn}" "$@" >"${PREREQ_OUT}" 2>"${PREREQ_ERR}"
+    PREREQ_EXIT=$?
+    set -e
+}
+
+# prereq_fail <message> — reports a failed prereqs assertion with every
+# captured stream of the last run_prereq_function call.
+prereq_fail() {
+    echo "FAIL: $1 (exit ${PREREQ_EXIT})" >&2
+    echo "--- stdout" >&2
+    cat "${PREREQ_OUT}" >&2
+    echo "--- stderr" >&2
+    cat "${PREREQ_ERR}" >&2
+    echo "--- refresh command" >&2
+    cat "${PREREQ_LOG}" >&2
+    exit 1
+}
+
+echo "case: sandbox_step_prereqs skips silently when cenci-sandbox is unselected or no runtime exists, warns with the caller's message when no binary exists"
+new_layout prereq-steps claude
+PREREQ_BINARY="${WORK}/prereq-steps/bin dir/cenci"
+PREREQ_SKIP_MESSAGE="skip message supplied by the caller"
+for step in step_sandbox_refresh_plugins step_sandbox_update_agents; do
+    case "${step}" in
+        step_sandbox_refresh_plugins)
+            step_warning="cenci binary not available — skipping running-sandbox plugin refresh; run manually with: cenci sandbox update-plugins --all"
+            step_invocation="${PREREQ_BINARY} sandbox update-plugins --all --require-idle-codex"
+            ;;
+        *)
+            step_warning="cenci binary not available — skipping shared agent CLI volume refresh; run manually with: cenci sandbox update-agent --all"
+            step_invocation="${PREREQ_BINARY} sandbox update-agent --all"
+            ;;
+    esac
+
+    for gate in unselected no-runtime; do
+        if [[ "${gate}" = unselected ]]; then
+            run_prereq_function "prereq-${step}-${gate}" "${step}" no docker "${PREREQ_BINARY}"
+        else
+            run_prereq_function "prereq-${step}-${gate}" "${step}" yes "" "${PREREQ_BINARY}"
+        fi
+        [[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "${step} (${gate}) must return 0"
+        [[ ! -s "${PREREQ_OUT}" && ! -s "${PREREQ_ERR}" ]] || prereq_fail "${step} (${gate}) must print nothing"
+        [[ ! -s "${PREREQ_LOG}" ]] || prereq_fail "${step} (${gate}) must not refresh anything"
+    done
+
+    run_prereq_function "prereq-${step}-no-binary" "${step}" yes docker ""
+    [[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "${step} (no binary) must warn and still return 0"
+    grep -Fxq -- "  ! ${step_warning}" "${PREREQ_OUT}" || prereq_fail "${step} (no binary) must warn with its exact skip text"
+    [[ ! -s "${PREREQ_LOG}" ]] || prereq_fail "${step} (no binary) must not refresh with a stale or missing binary"
+
+    run_prereq_function "prereq-${step}-ready" "${step}" yes docker "${PREREQ_BINARY}"
+    [[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "${step} (ready) must return 0"
+    if grep -Fq 'cenci binary not available' "${PREREQ_OUT}"; then prereq_fail "${step} (ready) must not warn"; fi
+    grep -Fxq -- "${step_invocation}" "${PREREQ_LOG}" || prereq_fail "${step} (ready) must refresh with the resolved binary (${step_invocation})"
+done
+
+# Called directly, the helper reports skip through its status, warns only for a
+# missing binary, and hands the binary back through SANDBOX_STEP_CENCI_BIN
+# rather than stdout, where a $(...) caller would capture the warning with it.
+run_prereq_function prereq-direct-unselected sandbox_step_prereqs no docker "${PREREQ_BINARY}" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -ne 0 ]] || prereq_fail "sandbox_step_prereqs (unselected) must tell the caller to skip"
+[[ ! -s "${PREREQ_OUT}" && ! -s "${PREREQ_ERR}" ]] || prereq_fail "sandbox_step_prereqs (unselected) must print nothing"
+
+run_prereq_function prereq-direct-no-runtime sandbox_step_prereqs yes "" "${PREREQ_BINARY}" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -ne 0 ]] || prereq_fail "sandbox_step_prereqs (no runtime) must tell the caller to skip"
+[[ ! -s "${PREREQ_OUT}" && ! -s "${PREREQ_ERR}" ]] || prereq_fail "sandbox_step_prereqs (no runtime) must print nothing"
+
+run_prereq_function prereq-direct-no-binary sandbox_step_prereqs yes docker "" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -ne 0 ]] || prereq_fail "sandbox_step_prereqs (no binary) must tell the caller to skip"
+grep -Fxq -- "  ! ${PREREQ_SKIP_MESSAGE}" "${PREREQ_OUT}" || prereq_fail "sandbox_step_prereqs (no binary) must warn with the caller's message"
+[[ ! -s "${PREREQ_BIN}" ]] || prereq_fail "sandbox_step_prereqs (no binary) must not leave a stale binary behind"
+
+run_prereq_function prereq-direct-ready sandbox_step_prereqs yes docker "${PREREQ_BINARY}" "${PREREQ_SKIP_MESSAGE}"
+[[ "${PREREQ_EXIT}" -eq 0 ]] || prereq_fail "sandbox_step_prereqs (ready) must return 0"
+[[ ! -s "${PREREQ_OUT}" ]] || prereq_fail "sandbox_step_prereqs (ready) must print nothing to stdout"
+[[ "$(cat "${PREREQ_BIN}")" = "${PREREQ_BINARY}" ]] || prereq_fail "sandbox_step_prereqs (ready) must expose the binary through SANDBOX_STEP_CENCI_BIN"
 
 echo "case: Claude real transition — authoritative state moves 1.0.0 -> 2.0.0 despite coexisting caches with a misleading mtime (#492 regression 1)"
 new_layout claude-coexist claude
@@ -1352,7 +1469,7 @@ for freshness in 0 1; do
     grep -qx "sandbox build --check" "${LAYOUT_CALL_LOG}"
     ! grep -qx "sandbox build" "${LAYOUT_CALL_LOG}" || exit 1
     grep -qx "daemon restart" "${LAYOUT_CALL_LOG}"
-    grep -qx "sandbox update-plugins --all" "${LAYOUT_CALL_LOG}"
+    grep -qx "sandbox update-plugins --all --require-idle-codex" "${LAYOUT_CALL_LOG}"
     grep -qx "sandbox update-agent --all --no-build" "${LAYOUT_CALL_LOG}"
     grep -q "Update complete" "${WORK}/last-output"
     if grep -Eq 'Build the sandbox container|\[Y/n\]|\[y/N\]|Try it out|sudo ln' "${WORK}/last-output"; then

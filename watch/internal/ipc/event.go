@@ -23,6 +23,10 @@ type HookEvent struct {
 	// BackgroundTasksActive means Stop reported active tasks, not just
 	// scheduled wakeups. Silence cannot prove that these tasks completed.
 	BackgroundTasksActive bool `json:"background_tasks_active,omitempty"`
+	// Optional display hint for paneless main-agent hooks. The daemon checks
+	// the pair at ingest and never broadcasts the endpoint fingerprint.
+	HerdrTerminal string `json:"herdr_terminal,omitempty"`
+	HerdrScope    string `json:"herdr_scope,omitempty"`
 	// PostModelSwitch fields (#1179). Models, source and agent type are
 	// validated by `cenci notify` and again by the daemon (the event socket also
 	// receives events from containers); an invalid value is replaced by a
@@ -39,6 +43,17 @@ type HookEvent struct {
 	AncestryPIDs         []string `json:"ancestry_pids,omitempty"`
 	AncestrySingleClient bool     `json:"ancestry_single_client,omitempty"`
 	Timestamp            string   `json:"timestamp"`
+}
+
+// SetHerdrHint adds a display hint to a fully assembled hook only when the
+// event and its trailing newline still fit in the receiver's one-line frame.
+func (e *HookEvent) SetHerdrHint(terminal, scope string) {
+	e.HerdrTerminal, e.HerdrScope = terminal, scope
+	if terminal != "" {
+		if data, err := json.Marshal(e); err != nil || len(data) >= eventMaxBytes {
+			e.HerdrTerminal, e.HerdrScope = "", ""
+		}
+	}
 }
 
 // pendingCloseKind is the "kind" discriminator value for a PendingClose
@@ -109,13 +124,32 @@ type ArmRequest struct {
 	LaunchID   string        `json:"launch_id,omitempty"`
 }
 
-// ArmResponse is the daemon's single ack-or-nack reply to an ArmRequest,
-// written on the same connection before it closes (#1094). Reason is only
-// meaningful when OK is false; the client relays it verbatim and never
-// re-derives or re-words it.
+// The structured outcomes of a forwarded arm (#1786), carried in
+// ArmResponse.Outcome. "unknown" is deliberately not one of them: it is what the
+// client concludes when no usable reply arrived, never something the daemon says.
+const (
+	ArmOutcomeConfirmed = "confirmed"
+	ArmOutcomeDuplicate = "duplicate"
+	ArmOutcomePending   = "pending"
+	ArmOutcomeRefused   = "refused"
+)
+
+// ArmResponse is the daemon's single reply to an ArmRequest, written on the same
+// connection before it closes (#1094). Reason is only meaningful when OK is
+// false; the client relays it verbatim and never re-derives or re-words it.
+//
+// Outcome and Generation (#1786) say what became of the arm and which supervision
+// record generation the daemon wrote for it. OK is true only for ArmOutcomeConfirmed
+// and ArmOutcomeDuplicate, so a client that predates the outcome never reads a
+// pending or refused arm as success. Both keys are omitted when empty: an old
+// daemon sends neither, and a reply with OK true and no Outcome is read by a new
+// client as pending, never as success. Generation is omitted when the daemon wrote
+// no record.
 type ArmResponse struct {
-	OK     bool   `json:"ok"`
-	Reason string `json:"reason,omitempty"`
+	OK         bool   `json:"ok"`
+	Reason     string `json:"reason,omitempty"`
+	Outcome    string `json:"outcome,omitempty"`
+	Generation int64  `json:"generation,omitempty"`
 }
 
 // bindKind is the "kind" discriminator value for the `cenci bind` request to the
@@ -163,9 +197,20 @@ const (
 // Repo (#1390). PR and Repo cross the container->host trust boundary and are
 // validated daemon-side before any host state is read or any process is
 // signalled.
+//
+// TmuxPane, TmuxSocket and LaunchID are the launch identity the request is bound
+// to (#1835), with ArmRequest's exact JSON tags and meaning: the sandbox launch's
+// own CENCI_LAUNCH_ID, the pane it runs in and the tmux server socket that pane
+// lives on. TmuxPane is always sent (an empty pane is "" on the wire, which the
+// daemon reads as a paneless launch); TmuxSocket and LaunchID are omitted when
+// empty. They are bearer values inside the launch: the daemon never echoes the
+// launch ID in a reply or a log line.
 type BabysitStopRequest struct {
-	PR   string `json:"pr"`
-	Repo string `json:"repo"`
+	PR         string `json:"pr"`
+	Repo       string `json:"repo"`
+	TmuxPane   string `json:"tmux_pane"`
+	TmuxSocket string `json:"tmux_socket,omitempty"`
+	LaunchID   string `json:"launch_id,omitempty"`
 }
 
 // BabysitStopResponse is the daemon's single ack-or-nack reply to a
@@ -178,10 +223,14 @@ type BabysitStopResponse struct {
 }
 
 // BabysitStatusRequest asks the host daemon for the supervisor state of PR in
-// Repo (#1390); the same trust-boundary rules as BabysitStopRequest apply.
+// Repo (#1390); the same trust-boundary rules and the same launch identity
+// fields (#1835) as BabysitStopRequest apply.
 type BabysitStatusRequest struct {
-	PR   string `json:"pr"`
-	Repo string `json:"repo"`
+	PR         string `json:"pr"`
+	Repo       string `json:"repo"`
+	TmuxPane   string `json:"tmux_pane"`
+	TmuxSocket string `json:"tmux_socket,omitempty"`
+	LaunchID   string `json:"launch_id,omitempty"`
 }
 
 // BabysitStatus is the machine-readable supervisor summary `cenci babysit
@@ -210,7 +259,8 @@ type BabysitStatusRequest struct {
 //
 // Supervision (#1739) is the host supervision record's state for the PR: the
 // arm's outcome so far, kept apart from the supervisor's own state file so a
-// requested, pending or refused arm is reported before any state file exists. It
+// requested, pending or refused arm is reported before any state file exists; a
+// requested, pending or confirmed record that is no longer live reads "stale". It
 // is omitted when there is no record, so the JSON of a status with no record is
 // byte-identical to what it was. Like every other key it carries no path.
 type BabysitStatus struct {
@@ -231,8 +281,11 @@ type BabysitStatus struct {
 
 // BabysitSupervision is the `supervision` key of BabysitStatus (#1739). State is
 // one of the record's five states (requested, pending, confirmed, refused,
-// stopped) or "unreadable" for a record that could not be read (generation 0);
-// Reason is a fixed, path-free explanation, set only for refused and unreadable.
+// stopped) or one of two reported-only values: "unreadable" for a record that
+// could not be read (generation 0), and "stale" (#1798) for a requested, pending
+// or confirmed record whose process is gone or whose arming grace expired (the
+// generation is kept). Reason is a fixed, path-free explanation, set only for
+// refused, unreadable and stale.
 type BabysitSupervision struct {
 	State      string `json:"state"`
 	Generation int64  `json:"generation"`

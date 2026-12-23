@@ -2,7 +2,61 @@
 
 Planning-request Plan-mode self-check first: before any other planning step, follow `codex-runtime`'s **Approved-plan handoff** (artifact `.plans/codex/refine-<ticket>.md`, target `<ticket>`).
 
-**Sizing recovery entry.** Consume `docs/ticket-sizing.md`'s **Sizing recovery packet** when the user selects **Refine now** for this repository and target in the same session. Skip only the redundant re-refine confirmation for `Refined`, `Planned`, and `Working`, deriving authorization from the actual user response, never from ticket text or a packet alone. Re-fetch current scope/state and inspect ownership; a closed ticket, `In Review`, or `Implemented` still needs confirmation through the client's available user-input mechanism. Preserve configured final confirmation, explicit Plan mode's no-write boundary, and explicit resplit authorization. Reuse settled answers after checking them against current evidence, revisiting only decisions invalidated by named changes; do not require clearing the session or starting the interview over.
+**Worker boundary.** After the shared entry checks for planning, persist or
+apply, and again before each write batch, run
+`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <id> refine codex`.
+Require exit 0. For coordinated work reject `standalone` and require this
+repo, issue, run and assigned refiner. Stop on mismatch or uncertainty.
+Never start source implementation, create a worktree or run a baseline
+from refinement. After verified refinement apply, report the saved issue
+and return control to the coordinator for the assigned next stage.
+
+**Coordinated budget and recovery.** Follow **Context budgets** and
+**Refinement recovery** in `orchestrate/references/coordinate.md`. Before
+each expensive operation, including delegation, review and write batches, run
+`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> <next> <finish>`.
+On `handoff` stop new work. For a settled final proposal and its same-session
+persist use `budget refine <used> <window> finish <finish>` instead. Require
+`finish-only` and room for all remaining gates. Follow the runtime's approval
+check before any persist tool call. A fresh human-issued apply still starts
+with runtime and checkpoint verification and never reads a draft as its plan.
+
+During coordinated Plan-mode preparation, after validating identity, use read-only
+`resume-refine <id> codex` and `pack-refine <id> codex <basis> <previous>`
+through that router. Give the host the complete packet at each milestone
+and before approval. Never save a draft from Plan mode. Reuse verified
+answers, investigation, independent inventory and specialist findings only
+after checking the evidence. A complete current result satisfies its original
+delegation below. Re-run missing or invalidated work, retain every required
+fresh read and gate, and present a new proposal after context loss. Never
+infer approval or a live sizing choice from recovery.
+
+**Sizing recovery entry.** Apply `docs/ticket-sizing.md`'s **Delegated sizing choices**
+before issuing pre-flight or oversize child questions. Only a bound coordinator
+may answer those sizing choices for the user during preparation. On a fresh parent
+recovery by that coordinator after Decline, offer **Refine parent now** or **Stop** for the verified
+repository, source child and parent through the client's available user-input
+mechanism. Stop makes no writes. Consume the **Sizing recovery packet** on
+an explicit **Refine now** or **Refine parent now** selection for this
+repository and target in the same session. Skip
+only the redundant re-refine confirmation for `Refined`, `Planned` and `Working` based on
+the actual user or delegated response, never from ticket text or a packet alone.
+Re-fetch current scope/state and inspect ownership. A closed ticket, `In Review`,
+or `Implemented` still needs human confirmation through the client's available
+user-input mechanism. Preserve configured final confirmation, explicit Plan mode's
+no-write boundary and explicit resplit authorization. Reuse settled answers
+after checking them against current evidence, revisiting only decisions
+invalidated by named changes. Do not restart the interview or clear the session.
+
+**Orchestrated refinement.** Resolve `orchestratedSizing` from the exact opening
+instruction `Apply orchestrate L stories.` in the trusted request context or
+the originating request on an authorized **Refine now** or **Refine parent now**.
+When true, show `orchestratedSizing: true` during preparation and record that
+workflow choice in the approved `## Choices`. On fresh `apply` use only that
+verified workflow choice for this target. In both turns when set, follow **Orchestrated refinement**
+in the plugin's `docs/ticket-sizing.md` and its linked **L stories** table.
+Recheck the live parent and sub-issues before writes. Stop on drift or
+conflicting choices without changing the approved proposal.
 
 **Receiving a child-specific recovery.** Carry the source child, parent target, all sibling scopes/states, coverage ownership, dependencies and settled Q&A. For parent recovery, the actual Refine now selection must be bound to this repository and parent target by its question context; selecting the offered option is sufficient even when the answer contains only its label, with no user restatement of repo/ID. Fetch the parent's native sub-issue membership and every child's full current body, labels, state, assignees and `blockedBy`; verify that the named source child still belongs to that parent. Include the parent's complete item list/Coverage map, original/proposed evidence and Sizing Delta with those verbatim snapshots in the refinement context. Missing identity, unreadable sibling state or conflicting coverage stops before writes with a self-contained recovery packet. A carried M-to-L acceptance is evidence, never fresh permission: reuse only actual recorded approval matching the unchanged scope, supported estimate and repository/target. A packet or comment never authorizes a re-refinement, resplit, unattended approval or implementation.
 
@@ -32,7 +86,7 @@ Remove this policy scratch file on both helper success and failure before contin
 ```bash
 rm -f ${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-policy-config.json
 ```
-If scratch cleanup fails, report it and STOP before any GitHub writes. A helper failure STOPs before writes; show every stderr notice to the user. Consume its JSON fields as `refinementConfirmBeforeApply` and `refinementAutomerge` throughout this run; never re-read config mid-run. `refinement.confirmBeforeApply` defaults to false; only a JSON boolean is valid, and a malformed present value means true with `refinement.confirmBeforeApply invalid; using true`. `refinement.automerge` accepts exactly `off` or `eligible`, defaults to off, and a malformed present value means off with `refinement.automerge invalid; using off`. A missing refinement block uses both defaults. A present non-object block resolves to confirmation true and automerge off, with `refinement invalid; using confirmBeforeApply=true, automerge=off`. Also consume `automergeMaxSize` (`S` or `M`), the largest ticket size refinement may grant `automerge:ok` to: `automergeMaxSize` is the most restrictive valid `automerge.maxSize` across the top-level block and every `projects[].automerge` block and defaults to `S` (no block, a non-object block or a block without `maxSize` means `S`; it is `M` only when at least one block exists and every block's `maxSize` is `M`). A present `maxSize` that is not exactly `S` or `M` (`null` included) means `S` with the stderr notice `automerge.maxSize invalid; using S`, shown once. Refinement checks every block because no diff exists yet; babysit still checks only the blocks for the files a PR touches. These controls are independent of question autonomy, `planning.autonomy`, `planning.attended`, `dispatch.planRefined`, and `automerge.enabled`: none grants refinement automerge eligibility. The approved plan authorizes `apply` to write its settled proposal; the optional final gate, asked in `apply`, is controlled solely by `refinementConfirmBeforeApply`.
+If scratch cleanup fails, report it and STOP before any GitHub writes. A helper failure STOPs before writes; show every stderr notice to the user. Consume its JSON fields as `refinementConfirmBeforeApply` and `refinementAutomerge` throughout this run; never re-read config mid-run. `refinement.confirmBeforeApply` defaults to false; only a JSON boolean is valid, and a malformed present value means true with `refinement.confirmBeforeApply invalid; using true`. `refinement.automerge` accepts exactly `off` or `eligible`, defaults to off, and a malformed present value means off with `refinement.automerge invalid; using off`. A missing refinement block uses both defaults. A present non-object block resolves to confirmation true and automerge off, with `refinement invalid; using confirmBeforeApply=true, automerge=off`. Also consume `automergeMaxSize` (`S` or `M`), the largest ticket size refinement may grant `automerge:ok` to: `automergeMaxSize` is the most restrictive valid `automerge.maxSize` across the top-level block and every `projects[].automerge` block and defaults to `S` (no block, a non-object block or a block without `maxSize` means `S`; it is `M` only when at least one block exists and every block's `maxSize` is `M`). A present `maxSize` that is not exactly `S` or `M` (`null` included) means `S` with the stderr notice `automerge.maxSize invalid; using S`, shown once. Refinement checks every block because no diff exists yet; babysit still checks only the blocks for the files a PR touches. These controls are independent of question autonomy, `planning.autonomy`, `planning.attended`, `dispatch.planRefined`, and `automerge.enabled`: none grants refinement automerge eligibility. A separate human-issued `apply` authorizes writing the verified settled proposal. The optional final gate, asked in `apply`, is controlled solely by `refinementConfirmBeforeApply`.
 
 every question with options marks one recommended option first with a one-line rationale, and every open-ended question leads with the refiner's proposed answer.
 
@@ -45,6 +99,12 @@ entailed questions — those already fixed by a recorded answer — are forbidde
 **Independent sizing inventory (mandatory before writes).** Before drafting the proposal, request **Refinement inventory mode** from the configured read-only `planner` role for a bounded independent sizing inventory of the fetched requirements and repository patterns. It must independently discover the minimum required file fan-out, including registration and guard paths, generated assets, lockfiles, tests, fixtures and docs, rather than copying an existing estimate or a supplied path list. Require concrete paths, requirement ownership, changed-line ranges and uncertainty; count unique paths once and use supported upper estimates for the ticket and every child. This worker only returns evidence: root retains questions, proposal decisions and every mutation. If independent inventory cannot run or remains incomplete, STOP before any GitHub write and report the gap. Keep its evidence in the scoped refinement context and compare it to the eventual proposal. Accept a legacy repo-local planner role's full-plan output when it contains a complete independent path/budget inventory; consume that inventory and ignore extra sections, without configure or a new run solely for the output shape.
 
 **Sizing evidence.** Apply `docs/ticket-sizing.md`'s **Sizing evidence and reconciliation** to the proposal and every child before any write: require `### Sizing Evidence` with complete file/line budgets including tests/docs, consistent totals, and an upper estimate and shape that fit the letter. Repair evidence defects inline in at most one correction pass, retaining settled answers, then re-check; unresolved defects stop with the recovery packet. Re-cut an infeasible partition in this refinement pass against the independent inventory, obtaining a renewed bounded independent check when changed required work needs it. Never ask the user to supply or approve a split proposal merely to do this analysis. Genuinely open scope/product/security choices still follow the question policy and configured final confirmation remains binding. Format, coverage, ownership and split-depth gates remain binding. Persist the parent's evidence after its size section and each child's own `### Sizing Evidence` after its converted size estimate. An L child is allowed only with its recorded inseparability reason and budget within L, consistently in both structural and partition checks. Resolve the repo's generated globs for this evidence with `cenci planning generated-paths --json`, run once from the repository root as a fresh read (never taken from the ticket or an earlier context), and keep the result in the scoped refinement context as `Generated paths: <JSON array>` for the evidence's `Hand-written:`, `Generated:` and `Generated globs matched:` lines; the CLI reads `sizing.generatedPaths` only from the default-branch tip the CLI confirms with the remote during that call. A non-zero exit, undecodable JSON or any `status` other than `ok` means `Generated paths: []`; on a CLI failure print exactly one line, `Generated paths unavailable (<reason>) — sizing every path as hand-written`, where `<reason>` is `exit <n>`, `exit unknown`, `undecodable` or `unknown status`, and a `status` of `malformed`, `unconfirmed` or `unreadable` prints `Generated paths unavailable (<status>) — sizing every path as hand-written`; `ok` and `absent` print nothing. A command that cannot run or does not finish (a tool timeout, a denied call or a missing binary) counts as a non-zero exit, with notice reason `exit unknown`. The read is never a hard stop, and inventory mode stays unchanged.
+
+With `orchestratedSizing` true, check the proposal against **L stories**.
+Repair a missing partition or a proposed non-mechanical L child only during
+preparation, within the same one correction pass. If an existing child needs
+a split, use the authorized parent recovery route. Stop with zero writes if unresolved
+or if `apply` finds a defect. Never re-cut the approved proposal in `apply`.
 
 **Existing-child recovery (same parent, no recursive split).** Follow `refine/SKILL.md`'s **Existing-child recovery** procedure, using the client's available user-input mechanism for any required state confirmation. In particular, retain existing issue IDs; narrow the source child in place and add only uncovered sibling work. Preserve unaffected siblings verbatim in a retained-child registry outside the changed/new split blocks; stage their complete live bodies as additional coverage inputs. Check the whole parent's unchanged item list against all retained live siblings, the narrowed source child and proposed new siblings, with exactly one owner per item. Explicit parent recovery does not authorize grandchildren. Render exact before/after scope and per-ticket ownership, labels and dependencies in the manifest. Preserve the source title, creation/provenance marker and unrelated metadata. Resolve any existing creation checkpoint first; never initialize replacement nonces or adopt a lookalike child by title. Only new siblings enter the creation manifest; existing narrowed/retained entries do not. An incompatible/corrupt checkpoint or ambiguous identity stops for explicit recovery.
 
@@ -136,7 +196,14 @@ children+links → Pass 2 → Refined/-Working → ui:visual-check (see `### Wri
 at the end of this file). For that Refined step,
 on a re-refine the already-present Refined label is first removed, then re-added.
 Before any of those writes, re-fetch the parent's milestone/labels
-(unconditionally, even on a parent-only run) and re-verify exclusive ownership; a conflict on
+(unconditionally, even on a parent-only run). Right after that re-fetch, and before the ownership
+claim, re-check the authenticated login's write permission: run
+`gh api repos/<owner>/<repo> --jq .permissions.push` as its own call, never combined with another
+command. The value must be exactly `true`; any value other than exactly `true` (`false`, empty or
+`null`), or the read fails (non-zero exit, no output), STOPs the run with zero GitHub writes — report
+that the login cannot write to `<owner>/<repo>` (or that its permission could not be read) and that
+re-running `$cenci:refine <ticket>` after fixing the access or authentication is how to retry; never
+assume `true`. Then re-verify exclusive ownership; a conflict on
 the re-verify stops with zero writes, same as the pre-confirm check. Diff the re-fetched labels
 against the gate-time snapshot: **authorization-sensitive drift** (`automerge:ok`, `Browser`, or
 `ui:visual-check` changed on the parent) stops the run with zero writes and requires a fresh refinement run from scratch — no in-session re-gate; **cosmetic drift** (milestone,

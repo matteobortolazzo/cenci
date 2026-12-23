@@ -22,6 +22,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/readiness"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/up"
 )
 
@@ -139,14 +140,14 @@ func (h setupHost) setup(args []string) (code int) {
 	}
 	provided := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { provided[f.Name] = true })
-	if provided["mode"] && !validSetupMode(opts.Mode) {
+	if provided["mode"] && !setupdefaults.ValidMode(opts.Mode) {
 		return h.fail(2, errors.New("invalid --mode"))
 	}
-	if provided["agent"] && !validSetupAgent(opts.Agent) {
+	if provided["agent"] && !setupdefaults.ValidAgent(opts.Agent) {
 		return h.fail(2, errors.New("invalid --agent"))
 	}
 	for _, key := range []string{"plan-agent", "implement-agent"} {
-		if value := fs.Lookup(key).Value.String(); provided[key] && !validStageAgent(value) {
+		if value := fs.Lookup(key).Value.String(); provided[key] && !setupdefaults.ValidStageAgent(value) {
 			return h.fail(2, fmt.Errorf("invalid --%s", key))
 		}
 	}
@@ -227,13 +228,13 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 	}
 	opts.Session = strings.TrimSpace(existing.Session)
 	if opts.Session == "" {
-		opts.Session = up.SessionName
+		opts.Session = setupdefaults.DefaultSession
 	}
 	current := localmode.Parse(existing.Mode, existing.Agent)
 	stageChoices := localmode.Parse(existing.Mode, existing.Agent, existing.PlanAgent, existing.ImplementAgent)
 	agent := current.Agent
 	if agent == "" {
-		agent = "claude"
+		agent = setupdefaults.DefaultAgent
 	}
 	cap := cfg.ConcurrencyCap
 	if existing.ConcurrencyCap != nil {
@@ -260,14 +261,19 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 		if existing.Repo == "" {
 			return h.fail(2, errors.New("repo not enrolled; provide --mode and --capacity to enroll"))
 		}
+		// --yes confirms what is on screen, and nothing on screen says which mode
+		// the stage change applies under when none is recorded.
+		if recorded := localmode.Parse(existing.Mode, nil); yes && (recorded.Invalid != "" || !setupdefaults.ValidMode(recorded.Mode)) {
+			return h.fail(2, errors.New("--yes requires --mode: no valid mode is recorded for this repo"))
+		}
 		return h.reviewSetup(opts, yes, true, reader, output)
 	}
 	if !yes {
 		askStages := opts.Agent == ""
 		if opts.Mode == "" {
 			def := current.Mode
-			if !validSetupMode(def) {
-				def = localmode.Off
+			if !setupdefaults.ValidMode(def) {
+				def = setupdefaults.DefaultPromptMode
 			}
 			opts.Mode, err = h.ask(reader, "Mode (off / pr-only / eligible-automerge)", def)
 			if err != nil {
@@ -293,13 +299,13 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 				}
 				def := field.current
 				if def == "" {
-					def = "inherit"
+					def = setupdefaults.DefaultStageAgent
 				}
 				*field.dst, err = h.ask(reader, field.label+" (claude / codex / inherit)", def)
 				if err != nil {
 					return h.fail(1, err)
 				}
-				if !validStageAgent(*field.dst) {
+				if !setupdefaults.ValidStageAgent(*field.dst) {
 					return h.fail(2, fmt.Errorf("invalid %s", field.label))
 				}
 			}
@@ -315,7 +321,7 @@ func (h setupHost) configure(opts dispatch.SetupChoices, yes bool, output *bufio
 			}
 		}
 	}
-	if !validSetupMode(opts.Mode) || (opts.Agent != "" && !validSetupAgent(opts.Agent)) || opts.Capacity < 0 {
+	if !setupdefaults.ValidMode(opts.Mode) || (opts.Agent != "" && !setupdefaults.ValidAgent(opts.Agent)) || opts.Capacity < 0 {
 		return h.fail(2, errors.New("invalid mode, client or capacity"))
 	}
 	return h.reviewSetup(opts, yes, existing.Repo != "", reader, output)
@@ -380,8 +386,8 @@ func (h setupHost) applySetup(opts dispatch.SetupChoices, enrolled bool, plan *d
 	if plan.FleetChange {
 		scope = ""
 	}
-	if h.stageSupport != nil && (opts.PlanAgent != "" && opts.PlanAgent != "inherit" ||
-		opts.ImplementAgent != "" && opts.ImplementAgent != "inherit") {
+	if h.stageSupport != nil && (opts.PlanAgent != "" && opts.PlanAgent != setupdefaults.AgentInherit ||
+		opts.ImplementAgent != "" && opts.ImplementAgent != setupdefaults.AgentInherit) {
 		if err := h.stageSupport(); err != nil {
 			return h.fail(1, err)
 		}
@@ -448,12 +454,6 @@ func (h setupHost) applySetup(opts dispatch.SetupChoices, enrolled bool, plan *d
 	_, _ = fmt.Fprintf(h.stdout, "mode: %s\n", report.Mode)
 	return 0
 }
-
-func validSetupMode(mode string) bool {
-	return mode == localmode.Off || mode == localmode.PROnly || mode == localmode.EligibleAutomerge
-}
-func validSetupAgent(agent string) bool { return agent == "claude" || agent == "codex" }
-func validStageAgent(agent string) bool { return validSetupAgent(agent) || agent == "inherit" }
 
 func (h setupHost) ask(r *bufio.Reader, prompt, def string) (string, error) {
 	_, _ = fmt.Fprintf(h.stdout, "%s [%s]: ", prompt, def)

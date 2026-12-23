@@ -3,10 +3,10 @@
 # Cenci — SwiftBar menu bar plugin for macOS.
 #
 # <swiftbar.title>Cenci</swiftbar.title>
-# <swiftbar.version>1.0</swiftbar.version>
+# <swiftbar.version>1.1</swiftbar.version>
 # <swiftbar.author>Matteo Bortolazzo</swiftbar.author>
 # <swiftbar.author.github>matteobortolazzo</swiftbar.author.github>
-# <swiftbar.desc>Live Claude Code / Codex session status in the macOS menu bar, via the cenci daemon.</swiftbar.desc>
+# <swiftbar.desc>Herdr agents across machines and local Watch sessions in the macOS menu bar.</swiftbar.desc>
 # <swiftbar.dependencies>cenci</swiftbar.dependencies>
 # <swiftbar.abouturl>https://github.com/matteobortolazzo/cenci/tree/main/watch</swiftbar.abouturl>
 # <swiftbar.hideAbout>false</swiftbar.hideAbout>
@@ -18,8 +18,8 @@
 # is a cheap one-shot socket read, so a short interval is fine. Rename the segment
 # (e.g. `.2s.`, `.10s.`) to change the polling cadence.
 #
-# This is a read-only frontend over the same Waybar JSON contract consumed by the
-# noctalia and dms widgets — it makes no daemon or Go changes.
+# Reading the menu never contacts remote machines. A click can ask the local
+# Herdr Desktop app to show the selected terminal.
 
 # No arrays, no `set -o pipefail`, no other bashisms below: SwiftBar may run a
 # plugin under whatever /bin/sh resolves to (or without honoring the shebang),
@@ -39,7 +39,8 @@ resolve_bin() {
     return 0
   fi
 
-  # Fixed install prefixes first, then the two plugin-bootstrap locations.
+  # The installer maintains ~/.local/bin/cenci across updates. GUI apps
+  # often lack that directory on PATH.
   # Plugin bootstrap installs the binary at <plugin-root>/bin/cenci. An
   # installed plugin lives at ~/.claude/plugins/cache/<marketplace>/cenci-watch/<version>/,
   # and the marketplace checkout keeps the repo's watch/plugin/ layout — cover both.
@@ -48,6 +49,7 @@ resolve_bin() {
   # glob segments expand to their matches here; a glob that matches nothing
   # stays literal and simply fails the -x guard, so it is skipped.
   for c in \
+    "$HOME"/.local/bin/cenci \
     /opt/homebrew/bin/cenci \
     /usr/local/bin/cenci \
     "$HOME"/.claude/plugins/cache/*/cenci-watch/*/bin/cenci \
@@ -66,23 +68,31 @@ resolve_bin() {
   return 1
 }
 
-BIN="$(resolve_bin || true)"
-[ -z "$BIN" ] && exit 0   # binary not found — hide the menu bar item
+BIN="$(resolve_bin)" || exit 0
+APP="$HOME/.local/bin/herdr-app"
+PLUGIN=''
+if [ -f "$APP" ] && [ -x "$APP" ]; then PLUGIN="$0"; fi
+FOCUS=''
+if [ "${1:-}" = focus ]; then
+  [ "$#" -eq 2 ] && [ -n "$PLUGIN" ] || exit 1
+  FOCUS="$2"
+  [ "${#FOCUS}" -eq 32 ] || exit 1
+  case "$FOCUS" in *[!0-9a-f]*) exit 1 ;; esac
+fi
 
 # --- 2. Poll the daemon ---------------------------------------------------
 #
 # Empty stdout / non-zero exit covers both "daemon down" and "no sessions with
 # dispatch off" (alt=none, which status.go already renders as exit 1 / no
 # output).
-JSON="$("$BIN" widget-json 2>/dev/null || true)"
+JSON="$("$BIN" widget-json 2>/dev/null)" || exit 0
 [ -z "$JSON" ] && exit 0   # nothing live — hide the item
 
 # --- 3. Format as SwiftBar output via JXA ---------------------------------
 #
 # JavaScript for Automation ships with every macOS (native JSON.parse, no
-# jq/python/brew). The JSON is passed via env var to dodge quoting issues and the
-# multi-arg-shebang pitfall (macOS collapses `#!/usr/bin/osascript -l JavaScript`
-# args), so osascript is invoked from bash via a heredoc rather than a shebang.
+# jq/python/brew). Send JSON on stdin so a large fleet cannot exhaust the
+# macOS argument/environment space. Only the fixed program goes in -e.
 #
 # The heredoc MUST stay at the top level of a function body — never inline inside
 # a `$( ... )` command substitution. SwiftBar's minimal PATH makes the
@@ -94,23 +104,39 @@ JSON="$("$BIN" widget-json 2>/dev/null || true)"
 # parse time — "unexpected EOF while looking for matching `"'" on the last line —
 # before producing any output. Calling the function from a small `$( ... )` keeps
 # the JXA body out of that scanner. test.sh pins it with a /bin/bash -n check.
-render_output() {
-  CENCI_JSON="$JSON" /usr/bin/osascript -l JavaScript <<'JXA'
+render_program() {
+  cat <<'JXA'
 function run() {
   ObjC.import('Foundation')
-  var raw = $.NSProcessInfo.processInfo.environment.objectForKey('CENCI_JSON')
-  var json = raw ? ObjC.unwrap(raw) : ''
+  var input = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile
+  var json = ObjC.unwrap($.NSString.alloc.initWithDataEncoding(input, $.NSUTF8StringEncoding))
   if (!json) return ''
 
   var data
   try { data = JSON.parse(json) } catch (e) { return '' }
+  if (!data) return ''
 
+  var env = $.NSProcessInfo.processInfo.environment
+  var plugin = ObjC.unwrap(env.objectForKey('CENCI_SWIFTBAR_PLUGIN'))
+  var focus = ObjC.unwrap(env.objectForKey('CENCI_SWIFTBAR_FOCUS'))
+  var herdr = data.herdr
+  if (herdr && !Array.isArray(herdr.machines)) herdr = {stale: true, machines: []}
+  var coreOffline = !herdr || herdr.stale !== false
   var cls = data['class'] || 'none'
   var alt = data['alt'] || 'none'
-  if (alt === 'none') return ''
+  if (!herdr && alt === 'none') return ''
 
-  var text = data.text || ''
-  var tooltip = data.tooltip || ''
+  // SwiftBar splits lines at the first pipe. Never let a display value
+  // supply a parameter, a second line or a submenu prefix.
+  function plain(s) {
+    if (typeof s !== 'string') return ''
+    return s.replace(/[|]/g, '¦')
+      .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/g, ' ')
+      .replace(/^\s*--/, '—')
+  }
+  var text = plain(herdr ? data.local_text : data.text)
+  var tooltip = herdr ? data.local_tooltip : data.tooltip
+  if (typeof tooltip !== 'string') tooltip = ''
   var headroom = data.headroom || {}
 
   // class -> [SF Symbol, color]. Colors mirror colorForClass in the QML widgets;
@@ -124,6 +150,7 @@ function run() {
   function styleFor(c) {
     switch (c) {
       case 'need-input': return ['exclamationmark.triangle.fill', 'red']
+      case 'failed':     return ['exclamationmark.triangle.fill', 'red']
       case 'escalated':  return ['questionmark.circle.fill', 'yellow']
       case 'running':    return ['brain.head.profile.fill', 'blue']
       case 'done':       return ['checkmark.circle.fill', 'green']
@@ -148,11 +175,155 @@ function run() {
     return 'red'
   }
 
-  var lines = []
+  // The Core address, never the friendly label, selects the terminal.
+  function address(machine, agent) {
+    var t = agent.terminal
+    if (typeof t !== 'string') return ''
+    var match = t.match(/^(?:([a-z0-9][a-z0-9._-]{0,31})\/)?(t[1-9][0-9bcdfghjkmnpqrstvwxyz]{0,6})$/)
+    if (!match) return ''
+    // Core v0.1.23 terminals.rs::parse_id uses a u32 counter. Its
+    // base-30 symbols sort in ASCII order within a fixed ID length.
+    if (match[2].length === 8 && match[2] > 't6kf3jk5') return ''
+    if (machine.local === true) return !match[1] && machine.name === 'local' ? t : ''
+    // Core forbids id-shaped machine names, even overlong ones.
+    if (/^t[1-9][0-9bcdfghjkmnpqrstvwxyz]*$/.test(match[1])) return ''
+    return machine.local === false && match[1] && match[1] === machine.name ? t : ''
+  }
 
-  // Menu bar line: the counts (text, as-is) tinted by the highest-priority class.
-  lines.push((text || 'agents') + ' |' + paramsFor(cls))
-  lines.push('---')
+  function live(machine) {
+    return !coreOffline && machine.stale === false && machine.state === 'connected'
+  }
+
+  // Click handling comes before menu rendering. Re-resolve the opaque ID
+  // in this invocation's new snapshot. A reused address, stale observation,
+  // missing record or ambiguous match cannot select a different terminal.
+  var targets = Object.create(null)
+  if (herdr && /^\/[a-zA-Z0-9_./ -]+$/.test(plugin)) {
+    herdr.machines.forEach(function (machine) {
+      if (!machine || !Array.isArray(machine.agents)) return
+      machine.agents.forEach(function (a) {
+        if (!a || typeof a.id !== 'string' || !/^[0-9a-f]{32}$/.test(a.id)) return
+        targets[a.id] = a.id in targets || !live(machine) || a.stale !== false ? '' : address(machine, a)
+      })
+    })
+  }
+  if (focus) return targets[focus] || ''
+
+  // Display only short labels, without paths, command arguments, escapes
+  // or markup. Keep Unicode names from the widget's display projection.
+  function label(s) {
+    if (!s || typeof s !== 'string' || s.length > 128 || plain(s) !== s ||
+        !/^[a-zA-Z0-9._\u00a0-\uffff-]+$/.test(s)) return ''
+    var chars = Array.from(s)
+    return chars.length > 48 ? chars.slice(0, 47).join('') + '…' : s
+  }
+  function count(n) {
+    return Number.isSafeInteger(n) && n >= 0 ? n : 0
+  }
+
+  function machineGroup(m) {
+    var alerts = [], other = []
+    var coreInput = {}, localInput = {}
+    var degraded = !live(m)
+    var agents = Array.isArray(m.agents) ? m.agents : []
+    agents.forEach(function (a) {
+      if (!a) return
+      var locator = address(m, a)
+      var stale = !live(m) || a.stale !== false
+      var status = stale ? 'unknown' : a.status
+      var desc = 'Unknown', style = 'none'
+      switch (status) {
+        case 'blocked': desc = 'Blocked'; style = 'need-input'; break
+        case 'failed':  desc = 'Failed';  style = 'failed'; break
+        case 'working': desc = 'Working'; style = 'running'; break
+        case 'idle':    desc = 'Idle'; break
+        case 'done':    desc = 'Done'; style = 'done'; break
+      }
+      var urgent = status === 'blocked' || status === 'failed'
+      if (urgent && locator) coreInput[locator] = true
+      if (stale) {
+        degraded = true
+        desc += ' (stale)'
+      } else if (m.local === true && !a.helper && locator && !urgent) {
+        if (a.local_status === 'need-input') {
+          desc += ' · Local input needed'
+          style = 'need-input'
+          urgent = true
+          localInput[locator] = true
+        } else if ((status === 'idle' || status === 'unknown') &&
+                   (a.local_status === 'running' || a.local_status === 'done' || a.local_status === 'stopped')) {
+          desc += ' · Locally ' + a.local_status
+          style = a.local_status
+        }
+      }
+      var app = label(a.agent) || 'agent'
+      var name = label(a.name)
+      var row = '--' + desc + ' · ' + (locator || 'unknown terminal') + ' · ' + app
+      if (a.helper === true) row += ' (helper)'
+      if (name && name !== app) row += ' · ' + name
+      row += ' |' + paramsFor(style) + ' emojize=false'
+      // Only a validated local script path and a fixed-size opaque token
+      // enter SwiftBar's action syntax. The locator is display text here.
+      if (typeof a.id === 'string' && targets[a.id]) {
+        row += ' bash="' + plugin + '" param1=focus param2=' + a.id + ' terminal=false'
+      }
+      if (urgent) alerts.push(row)
+      else other.push(row)
+    })
+    var extra = Object.keys(localInput).filter(function (t) { return !coreInput[t] }).length
+    // Older partial responses can hide an alerting helper on the same
+    // terminal as a local hook. Attention counts distinct terminals.
+    if (herdr.truncated) extra = Math.min(extra, Math.max(0, count(m.total) - count(m.attention)))
+    var attention = live(m) ? count(m.attention) + extra : 0
+    var summary = attention + '/' + count(m.total) + ' need attention'
+    if (!live(m)) {
+      // Stale machines have zero *live* terminals. The retained records
+      // can include helpers and can be truncated, so show no last-seen count.
+      summary = 'Offline'
+      switch (m.state) {
+        case 'needs_login':  summary = 'Login required'; break
+        case 'needs_update': summary = 'Update required'; break
+        case 'connecting':   summary = 'Connecting'; break
+        case 'unknown':      summary = 'Unknown'; break
+      }
+    }
+    var machineName = m.local === true ? 'This Mac' : label(m.name) || 'Unknown machine'
+    return {
+      rows: [machineName + ' · ' + summary].concat(alerts, other),
+      urgent: attention > 0, extra: extra, degraded: degraded
+    }
+  }
+
+  var lines = []
+  if (herdr) {
+    var groups = herdr.machines.filter(Boolean).map(machineGroup)
+    var attention = count(herdr.attention)
+    var total = count(herdr.total)
+    var degraded = coreOffline || herdr.truncated
+    groups.forEach(function (g) {
+      attention += g.extra
+      if (g.degraded) degraded = true
+    })
+    var compact = coreOffline ? 'H ?' : 'H ' + attention + '/' + total
+    if (degraded && !coreOffline) compact += ' ?'
+    if (text) compact += ' · ' + text
+    if (!coreOffline && attention) cls = 'need-input'
+    else if (coreOffline && !text) cls = 'stopped'
+    lines.push(compact + ' |' + paramsFor(cls), '---')
+    lines.push(coreOffline ? 'Herdr · Core offline' : 'Herdr')
+    var updated = new Date(typeof herdr.refreshed_at === 'string' ? herdr.refreshed_at : '')
+    lines.push(isNaN(updated.getTime()) ? 'Last refresh unknown' :
+      'Updated ' + updated.toISOString().slice(0, 19).replace('T', ' ') + ' UTC')
+    if (herdr.truncated) lines.push('Partial list')
+    if (!total && !degraded) lines.push('No Herdr agents')
+    groups.sort(function (a, b) { return Number(b.urgent) - Number(a.urgent) })
+    groups.forEach(function (g) { g.rows.forEach(function (row) { lines.push(row) }) })
+    if (text || tooltip || Object.keys(headroom).length || (data.dispatch && data.dispatch.enabled)) {
+      lines.push('---', 'Local Watch')
+    }
+  } else {
+    lines.push((text || 'agents') + ' |' + paramsFor(cls), '---')
+  }
 
   // Agent keys with budget headroom data, sorted for deterministic order
   // (object key order is otherwise unreliable). Also used below to compute
@@ -218,7 +389,7 @@ function run() {
     var m = line.match(/\(([a-z-]+)\)\s*$/)
     var status = m ? m[1] : 'none'
     var body = m ? line.replace(/\s*\([a-z-]+\)\s*$/, '') : line
-    lines.push(body + ' |' + paramsFor(status))
+    lines.push(plain(body) + ' |' + paramsFor(status))
   })
 
   // One dropdown row per agent with budget headroom data. Omitted entirely
@@ -229,14 +400,14 @@ function run() {
   // string or Pango markup.
   hKeys.forEach(function (agent) {
     var pct = Math.floor(headroom[agent] * 100 + 0.5)
-    lines.push(agent + ' ' + pct + '% | sfcolor=' + colorForHeadroom(pct))
+    lines.push(plain(agent) + ' ' + pct + '% | sfcolor=' + colorForHeadroom(pct))
   })
 
   // Dedicated dispatch summary row, rendered from the structured `dispatch`
   // field rather than the generic tooltip-line loop above. Omitted entirely
   // when the loop is disabled/absent — no dispatch noise leaked into the menu.
   if (dispatchLine !== '') {
-    lines.push(dispatchLine)
+    lines.push(plain(dispatchLine))
   }
 
   lines.push('---')
@@ -247,7 +418,14 @@ function run() {
 JXA
 }
 
-OUTPUT="$(render_output || true)"
-
+PROGRAM="$(render_program)" || exit 1
+OUTPUT="$(printf '%s' "$JSON" | CENCI_SWIFTBAR_PLUGIN="$PLUGIN" CENCI_SWIFTBAR_FOCUS="$FOCUS" \
+  /usr/bin/osascript -l JavaScript -e "$PROGRAM")" || exit 1
+if [ -n "$FOCUS" ]; then
+  # The renderer returns only an exact, freshly resolved terminal for a
+  # click. Use one literal argument, never a shell or keyboard automation.
+  case "$OUTPUT" in ''|-*|*[!a-z0-9._/-]*) exit 1 ;; esac
+  exec "$APP" do agent.focus --terminal "$OUTPUT"
+fi
 [ -z "$OUTPUT" ] && exit 0
 printf '%s\n' "$OUTPUT"

@@ -52,6 +52,28 @@ test_bin_dir() {
 pass=0
 fail=0
 
+# CENCI_TEST_LINK_LOCK_REPEAT=<N> (a positive integer) runs only the AC9 link
+# lock case, N times per shell, and CENCI_TEST_LINK_LOCK_LOAD=<K> (default 0)
+# runs K busy loops meanwhile. A bad value fails the run before any case.
+LK_REPEAT=""
+LK_LOAD=0
+if [ -n "${CENCI_TEST_LINK_LOCK_REPEAT+set}" ]; then
+  LK_REPEAT="$CENCI_TEST_LINK_LOCK_REPEAT"
+  LK_LOAD="${CENCI_TEST_LINK_LOCK_LOAD:-0}"
+  case "$LK_REPEAT" in
+  '' | *[!0-9]* | 0*)
+    echo "FAIL - CENCI_TEST_LINK_LOCK_REPEAT must be a positive integer without a leading zero (got '$LK_REPEAT')"
+    exit 1
+    ;;
+  esac
+  case "$LK_LOAD" in
+  *[!0-9]* | 0?*)
+    echo "FAIL - CENCI_TEST_LINK_LOCK_LOAD must be a non-negative integer without a leading zero (got '$LK_LOAD')"
+    exit 1
+    ;;
+  esac
+fi
+
 # wait_for_file polls for $1 to become non-empty, up to ~$2 seconds.
 wait_for_file() {
   local file="$1" timeout_ds="${2:-20}" waited=0
@@ -110,56 +132,58 @@ STUB
 }
 
 # --- Case 1: CENCI_SANDBOX=1 -> no daemon spawn, log line present ---------
-root_sand="$TMP/root-sand"
-calls_sand="$TMP/calls-sand"
-log_sand="$TMP/log-sand"
-mkdir -p "$log_sand"
-: >"$calls_sand"
+if [ -z "$LK_REPEAT" ]; then
+  root_sand="$TMP/root-sand"
+  calls_sand="$TMP/calls-sand"
+  log_sand="$TMP/log-sand"
+  mkdir -p "$log_sand"
+  : >"$calls_sand"
 
-run_bootstrap "$root_sand" "$calls_sand" "$log_sand" "1"
+  run_bootstrap "$root_sand" "$calls_sand" "$log_sand" "1"
 
-# Bounded settle: start_daemon backgrounds via nohup, so give a spurious
-# spawn a moment to land before asserting its absence.
-sleep 0.3
+  # Bounded settle: start_daemon backgrounds via nohup, so give a spurious
+  # spawn a moment to land before asserting its absence.
+  sleep 0.3
 
-if [ -s "$calls_sand" ]; then
-  echo "FAIL - daemon subcommand invoked when CENCI_SANDBOX=1"
-  echo "         calls:"
-  sed 's/^/           /' "$calls_sand"
-  fail=$((fail + 1))
-else
-  echo "ok   - daemon subcommand NOT invoked when CENCI_SANDBOX=1"
-  pass=$((pass + 1))
-fi
+  if [ -s "$calls_sand" ]; then
+    echo "FAIL - daemon subcommand invoked when CENCI_SANDBOX=1"
+    echo "         calls:"
+    sed 's/^/           /' "$calls_sand"
+    fail=$((fail + 1))
+  else
+    echo "ok   - daemon subcommand NOT invoked when CENCI_SANDBOX=1"
+    pass=$((pass + 1))
+  fi
 
-LOGFILE_SAND="$log_sand/cenci-bootstrap.log"
-if grep -q "not starting a local daemon" "$LOGFILE_SAND" 2>/dev/null; then
-  echo "ok   - bootstrap logs the CENCI_SANDBOX skip reason"
-  pass=$((pass + 1))
-else
-  echo "FAIL - bootstrap did not log a CENCI_SANDBOX skip reason"
-  echo "         log contents:"
-  sed 's/^/           /' "$LOGFILE_SAND" 2>/dev/null || echo "           (no log file)"
-  fail=$((fail + 1))
-fi
+  LOGFILE_SAND="$log_sand/cenci-bootstrap.log"
+  if grep -q "not starting a local daemon" "$LOGFILE_SAND" 2>/dev/null; then
+    echo "ok   - bootstrap logs the CENCI_SANDBOX skip reason"
+    pass=$((pass + 1))
+  else
+    echo "FAIL - bootstrap did not log a CENCI_SANDBOX skip reason"
+    echo "         log contents:"
+    sed 's/^/           /' "$LOGFILE_SAND" 2>/dev/null || echo "           (no log file)"
+    fail=$((fail + 1))
+  fi
 
-# --- Case 2: CENCI_SANDBOX unset -> daemon IS invoked (unchanged) ---------
-root_normal="$TMP/root-normal"
-calls_normal="$TMP/calls-normal"
-log_normal="$TMP/log-normal"
-mkdir -p "$log_normal"
-: >"$calls_normal"
+  # --- Case 2: CENCI_SANDBOX unset -> daemon IS invoked (unchanged) ---------
+  root_normal="$TMP/root-normal"
+  calls_normal="$TMP/calls-normal"
+  log_normal="$TMP/log-normal"
+  mkdir -p "$log_normal"
+  : >"$calls_normal"
 
-run_bootstrap "$root_normal" "$calls_normal" "$log_normal" ""
+  run_bootstrap "$root_normal" "$calls_normal" "$log_normal" ""
 
-wait_for_file "$calls_normal" 20
+  wait_for_file "$calls_normal" 20
 
-if [ -s "$calls_normal" ] && grep -q "daemon" "$calls_normal"; then
-  echo "ok   - daemon subcommand invoked when CENCI_SANDBOX is unset (unchanged)"
-  pass=$((pass + 1))
-else
-  echo "FAIL - daemon subcommand not invoked when CENCI_SANDBOX is unset"
-  fail=$((fail + 1))
+  if [ -s "$calls_normal" ] && grep -q "daemon" "$calls_normal"; then
+    echo "ok   - daemon subcommand invoked when CENCI_SANDBOX is unset (unchanged)"
+    pass=$((pass + 1))
+  else
+    echo "FAIL - daemon subcommand not invoked when CENCI_SANDBOX is unset"
+    fail=$((fail + 1))
+  fi
 fi
 
 # --- Binary fallback resolution (#1152) -------------------------------------
@@ -243,6 +267,7 @@ run_resolve() {
 }
 
 for HOOK_SHELL in bash dash; do
+  [ -z "$LK_REPEAT" ] || break
   if ! command -v "$HOOK_SHELL" >/dev/null 2>&1; then
     echo "SKIP - $HOOK_SHELL not found; skipping its fallback-resolution cases"
     continue
@@ -699,6 +724,7 @@ printf '{"hook_event_name":"UserPromptSubmit","session_id":"s1","prompt":"%s","t
   "$HH_SENT_PROMPT" "$HH_SENT_TOOL" "$HH_SENT_TRANSCRIPT" >"$HH_PAYLOAD"
 
 for HOOK_SHELL in bash dash; do
+  [ -z "$LK_REPEAT" ] || break
   if ! command -v "$HOOK_SHELL" >/dev/null 2>&1; then
     echo "SKIP - $HOOK_SHELL not found; skipping its hook-health cases"
     continue
@@ -1033,14 +1059,113 @@ lk_boot() {
   return "$HH_RC"
 }
 
-# lk_timed_boot <root> -- lk_boot that also sets LK_SECS to the whole seconds
-# the bootstrap took.
+# lk_clock [unit] -- prints "<unit> <reading>" from the best clock there is: us
+# from EPOCHREALTIME (non-digits stripped, so a locale's decimal separator is
+# fine), else ns from `date +%s%N` when it prints only digits (BSD date prints a
+# literal N), else s from `date +%s`. With a <unit> argument (the unit of an
+# earlier reading) it reads that clock only and fails when it has gone, so two
+# readings of one span can never come from different clocks. `date` is called
+# unqualified on purpose so a test can shadow it.
+lk_clock() {
+  local t
+  if [ "${1:-us}" = us ]; then
+    t="${EPOCHREALTIME:-}"
+    t="${t//[!0-9]/}"
+    if [ -n "$t" ]; then
+      printf 'us %s\n' "$t"
+      return 0
+    fi
+    [ -z "${1:-}" ] || return 1
+  fi
+  if [ "${1:-ns}" = ns ]; then
+    t="$(date +%s%N 2>/dev/null)"
+    case "$t" in
+    '' | *[!0-9]*) [ -z "${1:-}" ] || return 1 ;;
+    *)
+      printf 'ns %s\n' "$t"
+      return 0
+      ;;
+    esac
+  fi
+  [ "${1:-s}" = s ] || return 1
+  printf 's %s\n' "$(date +%s)"
+}
+
+# lk_timed_boot <root> -- lk_boot that first installs a fresh sleep spy (an
+# emptied call log, see lk_sleep_spy) and records <root> in LK_BOOTED, so
+# lk_no_wait / lk_waited can tell whether this boot polled the lock. It sets
+# LK_SECS to the whole seconds the bootstrap took (the floor of the measured
+# time, an integer whatever the clock) and LK_TIMING to the label text: the
+# duration in ms (or in whole seconds, marked as such, when no sub-second clock
+# exists) and the spied lock-poll sleep count. The clock only feeds the labels
+# and the held case's wait bound; the no-wait checks read the spy, not the clock.
 lk_timed_boot() {
-  local t0
-  t0="$(date +%s)"
+  local unit t0 t1 d timing spied
+  LK_BOOTED="$1"
+  # No spy, no evidence: an empty LK_BOOTED makes lk_no_wait and lk_waited fail
+  # instead of passing on a log nothing could have written.
+  lk_sleep_spy || LK_BOOTED=""
+  read -r unit t0 <<<"$(lk_clock)"
   lk_boot "$@"
-  LK_SECS=$(($(date +%s) - t0))
+  # The end reading comes from the start reading's own clock; when that clock
+  # has gone, LK_SECS is 0 and the label says so, so the held case's lower
+  # bound fails instead of passing on a bogus duration.
+  if t1="$(lk_clock "$unit")"; then
+    t1="${t1#* }"
+    d=$((t1 - t0))
+  else
+    unit=none
+    d=0
+  fi
+  case "$unit" in
+  us)
+    LK_SECS=$((d / 1000000))
+    timing="took $((d / 1000))ms"
+    ;;
+  ns)
+    LK_SECS=$((d / 1000000000))
+    timing="took $((d / 1000000))ms"
+    ;;
+  s)
+    LK_SECS=$d
+    timing="took ${d}s (whole-second clock)"
+    ;;
+  *)
+    LK_SECS=0
+    timing="took unknown (clock unavailable)"
+    ;;
+  esac
+  spied="$(lk_sleep_count)" || spied="no spy log"
+  LK_TIMING="$timing; spied lock-poll sleeps: $spied"
   return "$HH_RC"
+}
+
+# lk_sleep_count -- prints how many lines of the sleep spy log (LK_SLEEPS) are
+# exactly the root of the last lk_timed_boot (LK_BOOTED): each is one lock poll
+# by that bootstrap; blank lines and other roots' lines do not count. Fails when
+# there is nothing trustworthy to count: no booted root, no spy log file, or a
+# grep error.
+lk_sleep_count() {
+  local n
+  [ -n "${LK_BOOTED:-}" ] && [ -f "${LK_SLEEPS:-}" ] || return 1
+  n="$(grep -cxF -e "$LK_BOOTED" "$LK_SLEEPS" 2>/dev/null)"
+  case $? in
+  0 | 1) printf '%s\n' "$n" ;;
+  *) return 1 ;;
+  esac
+}
+
+# lk_no_wait / lk_waited -- the last lk_timed_boot polled the lock zero times /
+# at least once. Both fail closed: when the count cannot be read neither passes.
+lk_no_wait() {
+  local n
+  n="$(lk_sleep_count)" || return 1
+  [ "$n" -eq 0 ]
+}
+lk_waited() {
+  local n
+  n="$(lk_sleep_count)" || return 1
+  [ "$n" -gt 0 ]
 }
 
 # lk_init -- per-case paths: the link, the bootstrap log and the link lock;
@@ -1262,20 +1387,21 @@ lk_unparse() {
 
 # lk_unusable_asserts <what> [dest as logged] -- after an lk_timed_boot with a
 # state root the lock cannot use: the link is untouched, the one lock line is
-# logged, and the bootstrap gave up at once instead of waiting out the 5 s.
+# logged, and the bootstrap gave up at once instead of waiting out the 5 s: the
+# spied sleep log shows no lock-poll sleep from the booted root (lk_no_wait).
 lk_unusable_asserts() {
   hh_assert "$tag [AC11] $1: the link is left unchanged, exit 0" \
     test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
   hh_assert "$tag [AC11] $1: exactly one 'could not acquire link lock; left <dest> unchanged' line is logged" \
     test "$(lk_count "could not acquire link lock; left ${2:-$LK_DEST} unchanged")" -eq 1
-  hh_assert "$tag [AC11] $1: the lock is given up on at once (under 3s, not the 5s wait)" \
-    test "$LK_SECS" -lt 3
+  hh_assert "$tag [AC11] $1: the lock is given up on at once (no lock-poll sleep from this root; ${LK_TIMING:-})" \
+    lk_no_wait
 }
 
-# lk_relhome_case <label> <XDG_STATE_HOME value> -- a bootstrap with a relative
-# HOME ("rh", under its own cwd) and the given XDG_STATE_HOME: no absolute state
-# root exists, so the lock is unavailable.
-lk_relhome_case() {
+# lk_relhome_setup <label> <XDG_STATE_HOME value> -- the case a bootstrap with a
+# relative HOME ("rh", under its own cwd) and the given XDG_STATE_HOME runs in:
+# no absolute state root exists, so the lock is unavailable.
+lk_relhome_setup() {
   hh_setup "$LK_SHELL" "$1"
   lk_init
   LK_CWD="$HH_TMPD/cwd"
@@ -1284,12 +1410,105 @@ lk_relhome_case() {
   lk_link cur 2.30.4 "cenci 2.30.4"
   lk_cand 2.65.0
   LK_ENV=(HOME=rh "XDG_STATE_HOME=$2")
+}
+
+# lk_relhome_case <label> <XDG_STATE_HOME value> -- boots lk_relhome_setup's case
+# and asserts the lock is given up on at once.
+lk_relhome_case() {
+  lk_relhome_setup "$1" "$2"
   lk_pushd "$LK_CWD" AC11 "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" || return 0
   lk_timed_boot "$LK_CAND"
   lk_popd AC11 "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" || return 0
   lk_unusable_asserts "no absolute state root (XDG_STATE_HOME='$2', relative HOME)" "rh/.local/bin/cenci"
   hh_assert "$tag [AC11] no absolute state root (XDG_STATE_HOME='$2', relative HOME): nothing is created relative to the cwd" \
     test ! -e "$LK_CWD/rh/.local/state" -a ! -e "$LK_CWD/relative" -a ! -e "$LK_CWD/cenci"
+}
+
+# lk_noclock_timing <root> -- prints LK_TIMING of a timed boot of <root> in a shell
+# with no sub-second clock: EPOCHREALTIME unset and `date +%s%N` printing a
+# non-digit (a literal N, as BSD date does). Run it in a command substitution
+# so the unset and the date function never leak into the suite.
+lk_noclock_timing() {
+  cd "$LK_CWD" || return 1
+  unset EPOCHREALTIME
+  date() {
+    case "${1:-}" in
+    +%s%N) echo 123N ;;
+    *) command date "$@" ;;
+    esac
+  }
+  lk_timed_boot "$1"
+  printf '%s' "${LK_TIMING:-}"
+}
+
+# lk_clock_reading [<EPOCHREALTIME value>] -- prints lk_clock's "<unit> <reading>"
+# for a shell whose clocks are fixed: `date +%s%N` prints 1700000000123456789,
+# `date +%s` prints 1700000000, and EPOCHREALTIME is the given value or unset.
+# Unsetting EPOCHREALTIME first makes it an ordinary variable, so a value can be
+# given even in a bash that keeps it read-only. Run it in a command substitution
+# so the variable and the date function never leak into the suite.
+lk_clock_reading() {
+  unset EPOCHREALTIME
+  if [ -n "${1:-}" ]; then
+    EPOCHREALTIME="$1"
+  fi
+  date() {
+    case "${1:-}" in
+    +%s%N) echo 1700000000123456789 ;;
+    +%s) echo 1700000000 ;;
+    esac
+  }
+  lk_clock
+}
+
+# lk_relhome_wait_control -- the negative control of lk_unusable_asserts's
+# no-wait check: a bootstrap whose no-absolute-state-root branch in
+# _cenci_link_lock sleeps (the copied lib/bootstrap-common.sh is edited, the
+# repository's file never is) must be reported as waiting by lk_waited and must
+# fail lk_no_wait itself, the check the real cases use. The edit
+# is asserted to have applied once, so a refactor of that branch fails the case
+# instead of silently disabling the control. Six self-checks pin the edge cases
+# of lk_no_wait and of the clock: a missing spy log fails closed, a spy that
+# cannot be installed fails closed (lk_sleep_spy reports it), a blank or
+# foreign line is not a wait, no sub-second clock is labelled as such, and the
+# clock order is EPOCHREALTIME, then an all-digit date +%s%N (then date +%s,
+# which the no-clock check above reaches).
+lk_relhome_wait_control() {
+  local common
+  lk_relhome_setup lk-relhome-wait-control ""
+  common="$LK_CAND/lib/bootstrap-common.sh"
+  cp "$common" "$common.orig"
+  # Portable sed (no \t, no -i): the line after the HOME fallback inside
+  # _cenci_link_lock is the no-absolute-state-root `*) return 1 ;;`.
+  # shellcheck disable=SC2016 # the sed pattern is a literal, $HOME must not expand
+  sed -e '/_lk_s="\$HOME\/\.local\/state"/{' \
+    -e 'n' \
+    -e 's/\*) return 1 ;;/*) sleep 0.1; return 1 ;;/' \
+    -e '}' "$common.orig" >"$common"
+  hh_assert "$tag [AC11] negative control: the sleep edit applied exactly once, on the no-absolute-state-root branch" \
+    test "$(grep -c -e '\*) sleep 0\.1; return 1 ;;' "$common")" -eq 1
+  lk_pushd "$LK_CWD" AC11 "negative control" || return 0
+  lk_timed_boot "$LK_CAND"
+  lk_popd AC11 "negative control" || return 0
+  hh_assert "$tag [AC11] negative control: a bootstrap that sleeps on the no-absolute-state-root branch fails the no-wait check (reported as waiting; ${LK_TIMING:-})" \
+    lk_waited
+  hh_assert "$tag [AC11] negative control: the same boot fails the no-wait check itself (lk_no_wait returns 1; ${LK_TIMING:-})" \
+    test "$( (lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 1
+
+  hh_assert "$tag [AC11] negative control self-check: a missing spy log fails the no-wait check (fails closed)" \
+    test "$( (LK_BOOTED="$LK_CAND"; LK_SLEEPS="$HH_TMPD/no-such-log"; lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 1
+  printf '\n/some/other/plugin/root\n' >"$HH_TMPD/foreign-sleep-calls"
+  hh_assert "$tag [AC11] negative control self-check: a blank line and another root's line are not a lock-poll sleep of this root" \
+    test "$( (LK_BOOTED="$LK_CAND"; LK_SLEEPS="$HH_TMPD/foreign-sleep-calls"; lk_no_wait) >/dev/null 2>&1; echo $?)" -eq 0
+  hh_assert "$tag [AC11] negative control self-check: a spy that cannot be installed (no stubs directory, or a directory where the stub goes) fails closed" \
+    test "$( (HH_STUBS="$HH_TMPD/no-such-stubs" lk_sleep_spy) >/dev/null 2>&1; echo $?)" -eq 1 \
+    -a "$( (mkdir -p "$HH_TMPD/dir-stubs/sleep"; HH_STUBS="$HH_TMPD/dir-stubs" lk_sleep_spy) >/dev/null 2>&1; echo $?)" -eq 1
+  hh_assert "$tag [AC11] negative control self-check: with no sub-second clock the label is marked as a whole-second clock" \
+    test "$(lk_noclock_timing "$LK_CAND" 2>/dev/null | grep -c 'whole-second clock')" -eq 1
+  hh_assert "$tag [AC11] negative control self-check: EPOCHREALTIME is the first clock (microseconds, date is not read)" \
+    test "$(lk_clock_reading 1700000000.123456 2>/dev/null)" = "us 1700000000123456"
+  hh_assert "$tag [AC11] negative control self-check: an all-digit date +%s%N is the second clock, read before date +%s (nanoseconds)" \
+    test "$(lk_clock_reading 2>/dev/null)" = "ns 1700000000123456789"
 }
 
 # lk_homestate_case <label> <unset|empty|relative> <held|mode770> -- a bootstrap
@@ -1346,7 +1565,7 @@ lk_homestate_case() {
     lk_reap "$LK_HOLDER"
     hh_assert "$tag [AC11] XDG_STATE_HOME $2: a live lock held at \$HOME/.local/state/cenci/link.lock is respected (owner record still names the holder)" \
       test "${owner%% *}" = "$LK_HOLDER"
-    hh_assert "$tag [AC11] XDG_STATE_HOME $2: the bootstrap waits on that lock, then gives up within 10s" \
+    hh_assert "$tag [AC11] XDG_STATE_HOME $2: the bootstrap waits on that lock, then gives up within 10s (${LK_TIMING:-})" \
       test "$LK_SECS" -ge 3 -a "$LK_SECS" -lt 10
     hh_assert "$tag [AC11] XDG_STATE_HOME $2: the link is left unchanged, exit 0" \
       test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
@@ -1387,6 +1606,8 @@ lk_case_no_owner() {
   # the wait) fails for a first-attempt reclaim without being flaky.
   hh_assert "$tag [AC10] an owner-less lock directory is not reclaimed at once: the bootstrap waited at least 3s" \
     test "$((t1 - t0))" -ge 3
+  hh_assert "$tag [AC10] the owner-less reclaim logs exactly one 'reclaimed a stale link lock' line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 1
 }
 
 # A malformed owner record (not "<pid> <epoch>") is treated like a missing one.
@@ -1408,14 +1629,17 @@ lk_case_garbage_owner() {
     test "$((t1 - t0))" -ge 3
   hh_assert "$tag [AC10] the lock directory with the malformed owner record is gone afterwards" \
     test ! -e "$LK_LOCK"
+  hh_assert "$tag [AC10] the malformed-record reclaim logs exactly one 'reclaimed a stale link lock' line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 1
 }
 
 # An owner-less lock that gets a live, fresh owner record while the bootstrap
 # waits is a held lock: it must not be taken over, even though it looked
 # stale-by-absence a moment earlier. An owner-less lock is only reclaimed on the
-# final wait attempt (about 5 s), so the live owner stays in place until the
-# bootstrap has exited: a takeover on that last attempt would link, log nothing
-# and fail the assertions below.
+# final wait attempt (about 5 s), and only when no valid owner record was seen
+# during the wait, so the live owner stays in place until the bootstrap has
+# exited: a takeover on that last attempt would link, log nothing and fail the
+# assertions below.
 lk_case_no_owner_then_live() {
   local t0 t1 bgpid epoch alive=0 bad=0 target owner
   hh_setup "$LK_SHELL" lk-no-owner-then-live
@@ -1450,6 +1674,8 @@ lk_case_no_owner_then_live() {
     test "$((t1 - t0))" -ge 3 -a "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
   hh_assert "$tag [AC10] the live owner's record is still in place after the bootstrap exited (names the holder)" \
     test "$owner" = "$LK_HOLDER $epoch"
+  hh_assert "$tag [AC10] a lock that is never taken over logs no reclaim line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 0
 }
 
 # A live, fresh lock that stays held leaves the link alone.
@@ -1473,6 +1699,244 @@ lk_case_timeout() {
     test "${owner%% *}" = "$LK_HOLDER"
   hh_assert "$tag [AC11] the log-only lock timeout writes no hook-health record" \
     test ! -e "$HH_STORE"
+  hh_assert "$tag [AC11] a lock that is never taken over logs no reclaim line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 0
+}
+
+# lk_sleep_spy -- a `sleep` first in PATH that appends the calling bootstrap's
+# plugin root ($ROOT_VAR_NAME) to LK_SLEEPS, then runs the real sleep. The
+# bootstrap's 0.1 s lock poll is its only external sleep, so a root listed in
+# LK_SLEEPS is a bootstrap that has seen the lock held and is waiting on it.
+lk_sleep_spy() {
+  local real
+  LK_SLEEPS="$HH_TMPD/sleep-calls"
+  : >"$LK_SLEEPS" || return 1
+  real="$(PATH=/usr/bin:/bin command -v sleep)"
+  [ -n "$real" ] || return 1
+  # shellcheck disable=SC2016 # single-quoted on purpose: the text is written into the stub
+  printf '#!/bin/sh\necho "$%s" >>"%s"\nexec "%s" "$@"\n' "$ROOT_VAR_NAME" "$LK_SLEEPS" "$real" >"$HH_STUBS/sleep" || return 1
+  chmod +x "$HH_STUBS/sleep" || return 1
+}
+
+# lk_await_polling <root>... -- succeeds once every root is in LK_SLEEPS (see
+# lk_sleep_spy); fails after 3 s (30 polls of 0.1 s with the harness's own sleep).
+lk_await_polling() {
+  local n r all
+  for ((n = 0; n < 30; n++)); do
+    all=1
+    for r in "$@"; do
+      grep -qxF -e "$r" "$LK_SLEEPS" 2>/dev/null || all=0
+    done
+    [ "$all" -eq 0 ] || return 0
+    sleep 0.1
+  done
+  return 1
+}
+
+# lk_dump_logs -- prints the bootstrap log and every background bootstrap's
+# output, each line prefixed so that no dumped line can begin with FAIL.
+lk_dump_logs() {
+  local f
+  for f in "$LK_LOG" "$HH_TMPD"/bg-*.out; do
+    [ -e "$f" ] || continue
+    echo "    --- $tag: $f"
+    sed 's/^/    | /' "$f"
+  done
+}
+
+# A waiter that read a valid owner record during its wait never takes over an
+# owner-less lock on its final attempt: the lock may be a peer's live lock
+# between its mkdir and its owner write (#1873). Here the holder's record is
+# removed once the bootstrap is seen polling; it must give up, leave the link
+# and the lock alone, and log no reclaim.
+lk_case_owner_lost() {
+  local t0 t1 bgpid unpolled=0 alive=0 bad=0
+  hh_setup "$LK_SHELL" lk-owner-lost
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  lk_sleep_spy
+  lk_hold AC10 "live lock whose owner record is removed while a bootstrap waits"
+  t0="$(date +%s)"
+  lk_boot "$LK_CAND" "$HH_TMPD/bg-owner-lost.out" &
+  bgpid=$!
+  lk_await_polling "$LK_CAND" || unpolled=1
+  rm -f "$LK_LOCK/owner"
+  kill -0 "$bgpid" 2>/dev/null && alive=1
+  wait "$bgpid" || bad=1
+  t1="$(date +%s)"
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC10] precondition (owner record lost): the bootstrap was polling and still alive when the record was removed" \
+    test "$unpolled" -eq 0 -a "$alive" -eq 1
+  hh_assert "$tag [AC10] a lock whose record was seen and then lost is not taken over: the link is unchanged, exit 0" \
+    test "$bad" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC10] the owner-less lock directory is left in place" \
+    test -d "$LK_LOCK"
+  hh_assert "$tag [AC10] the bootstrap runs out the bound (at least 3s) and logs exactly one 'could not acquire link lock; left <dest> unchanged' line" \
+    test "$((t1 - t0))" -ge 3 -a "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
+  hh_assert "$tag [AC10] no reclaim is logged" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 0
+}
+
+# When the owner write after a successful mkdir fails, the bootstrap removes the
+# lock directory with rmdir, never rm -rf: a directory that is not empty (here
+# another process's record, simulated by a mkdir stub that fills "owner") must
+# survive. The stub makes the owner path a non-empty directory, so the write fails.
+lk_case_owner_write_fails() {
+  local real_mkdir
+  hh_setup "$LK_SHELL" lk-owner-write-fails
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  real_mkdir="$(PATH=/usr/bin:/bin command -v mkdir)"
+  # shellcheck disable=SC2016 # single-quoted on purpose: "$@" and $l expand in the stub
+  printf '#!/bin/sh\n"%s" "$@" || exit\nfor a; do l=$a; done\ncase "$l" in */link.lock) "%s" -p "$l/owner/peer" && echo filled >"%s" ;; esac\n' \
+    "$real_mkdir" "$real_mkdir" "$HH_TMPD/owner-filled" >"$HH_STUBS/mkdir"
+  chmod +x "$HH_STUBS/mkdir"
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC10] precondition (failed owner write): the stub made the owner path a non-empty directory" \
+    test -s "$HH_TMPD/owner-filled"
+  hh_assert "$tag [AC10] a failed owner write leaves the link unchanged, exit 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC10] a lock directory that is not empty is not removed after a failed owner write" \
+    test -d "$LK_LOCK"
+  hh_assert "$tag [AC10] exactly one 'could not acquire link lock; left <dest> unchanged' line is logged" \
+    test "$(lk_count "could not acquire link lock; left $LK_DEST unchanged")" -eq 1
+}
+
+# Opening the record can succeed but writing it can fail. Limit only the
+# bootstrap child and let printf see the error instead of killing the child.
+# The limit also prevents writing a sleep log, so mark a poll with a directory.
+lk_case_owner_write_error() {
+  hh_setup "$LK_SHELL" lk-owner-write-error
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  # shellcheck disable=SC2016 # the variables expand in the stub
+  printf '%s\n' '#!/bin/sh' 'mkdir -p "$TMPDIR/polled"' 'PATH=/usr/bin:/bin exec sleep "$@"' >"$HH_STUBS/sleep"
+  chmod +x "$HH_STUBS/sleep"
+  # shellcheck disable=SC2016 # the wrapper runs in a child shell
+  LK_WRAP=("$HH_SHELL_PATH" -c 'trap "" XFSZ && ulimit -f 0 || exit 1; exec "$@"' sh)
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC10] the record was created but the write left it empty" \
+    test -f "$LK_LOCK/owner" -a ! -s "$LK_LOCK/owner"
+  hh_assert "$tag [AC10] a failed write leaves the link alone and exits 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_kept && echo yes)" = yes
+  hh_assert "$tag [AC10] a bootstrap never waits for its own failed write" test ! -d "$HH_TMPD/polled"
+}
+
+# uutils 0.10.0 can report success to two simultaneous mkdir callers (#1878).
+# Have the first lock mkdir report success without creating anything. Record
+# exactly what the caller encountered, then delegate every retry to real mkdir.
+lk_duplicate_mkdir_setup() {
+  hh_setup "$LK_SHELL" "$1"
+  lk_init
+  lk_link cur 2.30.4 "cenci 2.30.4"
+  lk_cand 2.65.0
+  # shellcheck disable=SC2016 # the variables expand in the stub
+  printf '%s\n' '#!/bin/sh' \
+    'if [ "$1" = "$XDG_STATE_HOME/cenci/link.lock" ] && [ ! -e "$TMPDIR/duplicate" ]; then' \
+    '  if [ -f "$1/owner" ]; then cat "$1/owner"; elif [ ! -e "$1" ]; then echo released; fi >"$TMPDIR/duplicate"' \
+    '  exit 0' \
+    'fi' \
+    'PATH=/usr/bin:/bin exec mkdir "$@"' >"$HH_STUBS/mkdir"
+  chmod +x "$HH_STUBS/mkdir"
+}
+
+# The winner has written its record and is still in the critical section.
+lk_case_duplicate_mkdir() {
+  local bgpid bad=0 fail0="$fail"
+  lk_duplicate_mkdir_setup lk-duplicate-mkdir
+  lk_sleep_spy
+  lk_hold AC9 "a live peer whose mkdir also succeeded"
+  lk_boot "$LK_CAND" "$HH_TMPD/bg-duplicate.out" &
+  bgpid=$!
+  hh_assert "$tag [AC9] after duplicate mkdir success the contender waits for the holder" \
+    lk_await_polling "$LK_CAND"
+  hh_assert "$tag [AC9] precondition: mkdir reported success for an occupied lock" \
+    test "$(cat "$HH_TMPD/duplicate" 2>/dev/null)" = "$LK_HOLDER $LK_EPOCH"
+  hh_assert "$tag [AC9] duplicate mkdir success leaves the live owner's record intact" \
+    test "$(cat "$LK_LOCK/owner" 2>/dev/null)" = "$LK_HOLDER $LK_EPOCH"
+  hh_assert "$tag [AC9] the contender leaves the link alone while the peer holds the lock" lk_kept
+  rm -rf "$LK_LOCK"
+  wait "$bgpid" || bad=1
+  lk_reap "$LK_HOLDER"
+  hh_assert "$tag [AC9] the newer contender links after release and exits 0" \
+    test "$bad" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC9] the contender releases its own lock" test ! -e "$LK_LOCK"
+  [ "$fail" -eq "$fail0" ] || lk_dump_logs
+}
+
+# The winning peer may even finish and remove the directory before the
+# second successful mkdir returns. The late caller still needs to compete.
+lk_case_mkdir_after_release() {
+  lk_duplicate_mkdir_setup lk-mkdir-after-release
+  lk_boot "$LK_CAND"
+  hh_assert "$tag [AC9] precondition: mkdir reported success for a lock already gone" \
+    test "$(cat "$HH_TMPD/duplicate" 2>/dev/null)" = released
+  hh_assert "$tag [AC9] the late contender retries, links and exits 0" \
+    test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
+  hh_assert "$tag [AC9] losing the directory during acquisition is silent" hh_silent
+  hh_assert "$tag [AC9] the late contender leaves no lock" test ! -e "$LK_LOCK"
+}
+
+# AC9: a live lock holder blocks three concurrent bootstraps (2.30.4, 2.65.0,
+# 2.40.0), then the newest wins. The wait bound is set in whole seconds
+# (date +%s plus 5), so a waiter really waits 4.0 to 5.0 s from its first poll.
+# The case used to hold the lock for a fixed 1 s after starting the bootstraps
+# and used up part of that budget before the release, leaving about 3 to 4 s for
+# three critical sections in a row, which a stalled CI runner could not always
+# meet. It now releases as soon as the sleep spy has seen all three polling, and
+# dumps the logs when an assertion fails (a give-up and a take-over differ in
+# the log).
+lk_case_lock_held() {
+  local ra rb rc pids="" p r unpolled=0 exited=0 bad=0 owner held_target fail0="$fail"
+  hh_setup "$LK_SHELL" lk-lock-held
+  lk_init
+  lk_link cur 2.0.0 "cenci 2.0.0"
+  lk_sleep_spy
+  ra="$(lk_root a 2.30.4)"
+  rb="$(lk_root b 2.65.0)"
+  rc="$(lk_root c 2.40.0)"
+  lk_hold AC9 "the lock the three bootstraps contend for"
+  for r in "$ra" "$rb" "$rc"; do
+    lk_boot "$r" "$HH_TMPD/bg-${r##*/}.out" &
+    pids="$pids $!"
+  done
+  lk_await_polling "$ra" "$rb" "$rc" || unpolled=1
+  hh_assert "$tag [AC9] precondition: all three bootstraps (2.30.4, 2.65.0, 2.40.0) were seen polling the lock within 3s" \
+    test "$unpolled" -eq 0
+  if [ "$unpolled" -eq 0 ]; then
+    held_target="$(readlink "$LK_DEST")"
+    # Still waiting on the lock, not finished or never started: every bootstrap
+    # is alive and the holder's record is intact right before the release.
+    for p in $pids; do
+      kill -0 "$p" 2>/dev/null || exited=1
+    done
+    owner="$(cat "$LK_LOCK/owner" 2>/dev/null)"
+    rm -rf "$LK_LOCK"
+  fi
+  # Without the release each bootstrap gives up on its own after about 5 s, so
+  # a failed precondition still ends here instead of hanging.
+  for p in $pids; do
+    wait "$p" || bad=1
+  done
+  lk_reap "$LK_HOLDER"
+  if [ "$unpolled" -eq 0 ]; then
+    hh_assert "$tag [AC9] the three bootstraps are all still running (waiting on the lock) when it is released" \
+      test "$exited" -eq 0
+    hh_assert "$tag [AC9] the holder's owner record is intact right before the release" \
+      test "$owner" = "$LK_HOLDER $LK_EPOCH"
+    hh_assert "$tag [AC9] while a live process holds the link lock, no bootstrap changes the link" \
+      test "$held_target" = "$LK_CUR"
+    hh_assert "$tag [AC9] the three concurrent bootstraps (2.30.4, 2.65.0, 2.40.0) all exit 0 once the lock is released" \
+      test "$bad" -eq 0
+    hh_assert "$tag [AC9] after the release the link points at the highest version's binary (2.65.0)" \
+      test "$(readlink "$LK_DEST")" = "$(lk_bin "$rb" 2.65.0)"
+    hh_assert "$tag [AC9] no link lock is left behind after the bootstraps finish" \
+      test ! -e "$LK_LOCK"
+  fi
+  [ "$fail" -eq "$fail0" ] || lk_dump_logs
 }
 
 # A --version first line with characters outside [A-Za-z0-9._+:/ -] that is
@@ -1488,6 +1952,52 @@ LK_MULTI='cenci 2.x-dev-extra
 second line LEAKTWO
 third line LEAKTHREE'
 LK_MULTI_LOGGED='2.x-dev-extra'
+
+# lk_load_stop -- kills and reaps the busy loops repeat mode started.
+LK_LOAD_PIDS=""
+lk_load_stop() {
+  local p
+  for p in $LK_LOAD_PIDS; do
+    kill "$p" 2>/dev/null
+    wait "$p" 2>/dev/null
+  done
+  LK_LOAD_PIDS=""
+}
+
+# Repeat mode (CENCI_TEST_LINK_LOCK_REPEAT, see the top of this file): only the
+# AC9 case runs, REPEAT times per shell, beside LOAD busy loops that are killed
+# before the suite exits. A missing shell fails the run (a repeat run that
+# skipped dash would pass for a proof it is not). A passing iteration removes its
+# case directory at once (each copies the plugin root four times); a failing one
+# is removed with the rest of $TMP when the suite exits, so its logs are in the output.
+if [ -n "$LK_REPEAT" ]; then
+  echo "repeat mode: only the AC9 case runs, $LK_REPEAT time(s) per shell, $LK_LOAD busy loop(s) (CENCI_TEST_LINK_LOCK_REPEAT/_LOAD set)"
+  trap 'lk_load_stop; rm -rf "$TMP"' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  for ((lk_i = 0; lk_i < LK_LOAD; lk_i++)); do
+    (while :; do :; done) &
+    LK_LOAD_PIDS="$LK_LOAD_PIDS $!"
+  done
+  for LK_SHELL in bash dash; do
+    if ! command -v "$LK_SHELL" >/dev/null 2>&1; then
+      echo "FAIL - $LK_SHELL not found; repeat mode runs the AC9 case under both bash and dash"
+      fail=$((fail + 1))
+      continue
+    fi
+    for ((lk_i = 1; lk_i <= LK_REPEAT; lk_i++)); do
+      tag="[$LK_SHELL][$CLIENT][repeat $lk_i/$LK_REPEAT]"
+      lk_fail0="$fail"
+      lk_case_lock_held
+      [ "$fail" -ne "$lk_fail0" ] || rm -rf "${HH_ROOT%/root}"
+    done
+  done
+  lk_load_stop
+  echo
+  echo "passed: $pass  failed: $fail"
+  [ "$fail" -eq 0 ]
+  exit $?
+fi
 
 for LK_SHELL in bash dash; do
   if ! command -v "$LK_SHELL" >/dev/null 2>&1; then
@@ -1739,45 +2249,9 @@ for LK_SHELL in bash dash; do
     test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
 
   # --- AC9: a live lock holder blocks every bootstrap, then the newest wins -
-  hh_setup "$LK_SHELL" lk-lock-held
-  lk_init
-  lk_link cur 2.0.0 "cenci 2.0.0"
-  LK_ROOT_A="$(lk_root a 2.30.4)"
-  LK_ROOT_B="$(lk_root b 2.65.0)"
-  LK_ROOT_C="$(lk_root c 2.40.0)"
-  lk_hold AC9 "the lock the three bootstraps contend for"
-  lk_pids=""
-  for lk_r in "$LK_ROOT_A" "$LK_ROOT_B" "$LK_ROOT_C"; do
-    lk_boot "$lk_r" "$HH_TMPD/bg-${lk_r##*/}.out" &
-    lk_pids="$lk_pids $!"
-  done
-  sleep 1
-  lk_held_target="$(readlink "$LK_DEST")"
-  # Still waiting on the lock, not finished or never started: every bootstrap is
-  # alive and the holder's record is intact right before the release.
-  lk_waiting=0
-  for lk_p in $lk_pids; do
-    kill -0 "$lk_p" 2>/dev/null || lk_waiting=1
-  done
-  lk_owner="$(cat "$LK_LOCK/owner" 2>/dev/null)"
-  rm -rf "$LK_LOCK"
-  lk_bad=0
-  for lk_p in $lk_pids; do
-    wait "$lk_p" || lk_bad=1
-  done
-  lk_reap "$LK_HOLDER"
-  hh_assert "$tag [AC9] the three bootstraps are all still running (waiting on the lock) when it is released" \
-    test "$lk_waiting" -eq 0
-  hh_assert "$tag [AC9] the holder's owner record is intact right before the release" \
-    test "$lk_owner" = "$LK_HOLDER $LK_EPOCH"
-  hh_assert "$tag [AC9] while a live process holds the link lock, no bootstrap changes the link" \
-    test "$lk_held_target" = "$LK_CUR"
-  hh_assert "$tag [AC9] the three concurrent bootstraps (2.30.4, 2.65.0, 2.40.0) all exit 0 once the lock is released" \
-    test "$lk_bad" -eq 0
-  hh_assert "$tag [AC9] after the release the link points at the highest version's binary (2.65.0)" \
-    test "$(readlink "$LK_DEST")" = "$(lk_bin "$LK_ROOT_B" 2.65.0)"
-  hh_assert "$tag [AC9] no link lock is left behind after the bootstraps finish" \
-    test ! -e "$LK_LOCK"
+  lk_case_lock_held
+  lk_case_duplicate_mkdir
+  lk_case_mkdir_after_release
 
   # --- AC10: a stale lock is reclaimed, then the bootstrap links normally ---
   hh_setup "$LK_SHELL" lk-stale-dead-pid
@@ -1797,6 +2271,8 @@ for LK_SHELL in bash dash; do
     test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
   hh_assert "$tag [AC10] the reclaimed lock directory is gone afterwards" \
     test ! -e "$LK_LOCK"
+  hh_assert "$tag [AC10] the dead-pid reclaim logs exactly one 'reclaimed a stale link lock' line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 1
 
   hh_setup "$LK_SHELL" lk-stale-old
   lk_init
@@ -1809,6 +2285,8 @@ for LK_SHELL in bash dash; do
     test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
   hh_assert "$tag [AC10] the reclaimed 60s-old lock directory is gone afterwards" \
     test ! -e "$LK_LOCK"
+  hh_assert "$tag [AC10] the 60s-old reclaim logs exactly one 'reclaimed a stale link lock' line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 1
 
   # An owner record dated far in the future (a clock set back, or a corrupt
   # record) is stale even though its pid is alive: the bootstrap reclaims it at
@@ -1822,10 +2300,12 @@ for LK_SHELL in bash dash; do
   lk_reap "$LK_HOLDER"
   hh_assert "$tag [AC10] a lock whose owner record is 600s in the future is reclaimed even for a live pid: linked, exit 0" \
     test "$HH_RC" -eq 0 -a "$(lk_linked && echo yes)" = yes
-  hh_assert "$tag [AC10] the future-dated lock is reclaimed promptly (under 3s, not the 5s wait)" \
-    test "$LK_SECS" -lt 3
+  hh_assert "$tag [AC10] the future-dated lock is reclaimed promptly (no lock-poll sleep from this root; ${LK_TIMING:-})" \
+    lk_no_wait
   hh_assert "$tag [AC10] the reclaimed future-dated lock directory is gone afterwards" \
     test ! -e "$LK_LOCK"
+  hh_assert "$tag [AC10] the future-dated reclaim logs exactly one 'reclaimed a stale link lock' line" \
+    test "$(lk_count "reclaimed a stale link lock")" -eq 1
 
   # --- AC10/AC11: the cases that wait out the 5 s lock bound ----------------
   # Each has its own hh_setup directory and none depends on another, so they run
@@ -1835,10 +2315,14 @@ for LK_SHELL in bash dash; do
   lk_bg lk_case_garbage_owner
   lk_bg lk_case_no_owner_then_live
   lk_bg lk_case_timeout
+  lk_bg lk_case_owner_lost
   # (the unset case holds a live lock, so it waits out the 5 s bound; the other
   # two homestate cases prove the same location through an at-once refusal)
   lk_bg lk_homestate_case lk-homestate-unset unset held
   lk_bg_wait
+
+  lk_case_owner_write_fails
+  lk_case_owner_write_error
 
   # The state root directory is created owner-only when it does not exist yet.
   hh_setup "$LK_SHELL" lk-root-created
@@ -1958,6 +2442,7 @@ for LK_SHELL in bash dash; do
 
   lk_relhome_case lk-relhome-empty-xdg ""
   lk_relhome_case lk-relhome-relative-xdg "relative/state"
+  lk_relhome_wait_control
 
   # --- AC11: with no absolute XDG_STATE_HOME the root is $HOME/.local/state ---
   # (lk-homestate-unset, which holds a live lock and waits out the 5 s bound,

@@ -12,7 +12,8 @@ as `codex-runtime` describes; on any refusal stop with nothing changed, reportin
 `LEFTOVER:` path. The persist turn runs the same guard canary before it writes either the artifact or the checkpoint.
 Only after `CANARY_STATUS=active`, in apply,
 write `.cenci/config.json`, the `AGENTS.md` guidance files, `.claude/settings.json`,
-and `.codex/agents/*.toml`; preserve unknown keys and diff-gate substantive guidance.
+`.codex/agents/*.toml`, and the legacy `.codex/config.toml` cleanup (its `[agents.<role>]` tables
+removed, or the file deleted); preserve unknown keys and diff-gate substantive guidance.
 Guidance is AGENTS.md-only by default: configure generates no `CLAUDE.md`, and a fallback adapter
 exists only when the user opted in. Apply step 1 of `phases/guidance-settings.md`: an inert
 `CLAUDE.md` or `.claude/CLAUDE.md` is removed without a prompt, a fallback-marked file and
@@ -66,8 +67,11 @@ reconfiguration. When Yes, the generated `.cenci/Dockerfile` must include
 `sandbox/fragments/azure.dockerfile`, and unlike dind there is no monolith
 fallback: a Yes here with a No to the Dockerfile question leaves the repo with
 no `az` at all, which the user should be told. When Yes, also tell the user
-that `cenci open` stages their host `~/.azure` login read-only and seeds it
-once into the sandbox's home volume.
+that `sandbox.azure` only installs `az` and does not stage their host
+`~/.azure` login: staging needs the host grant `sandboxAzure.repositories`
+(a host-only key that configure never writes) and an image that provides the
+Azure CLI, and then `cenci open` stages the login read-only and seeds it once
+into the sandbox's home volume.
 
 Produce the `sandbox` field the same way step 6 in `phases/write-config.md` does — by invoking
 the shared, deterministic merge script rather than hand-merging the object,
@@ -132,6 +136,22 @@ an existing agent file; the script skips it.
   with `tomllib` is missing or unusable (the validator printed `found: unusable`): report that
   prerequisite, not an invalid role. Exit 1 means at least one failing finding: report those findings
   (they are drift in the role files) and do not claim success.
+- **Legacy `.codex/config.toml` tables.** The script alone decides what is removable and what needs
+  review; never classify or edit the file yourself. In Plan mode, run
+  `sh "${PLUGIN_ROOT}/codex/clean-legacy-config.sh" . --preview` (read-only) and show its output in
+  the plan. When the preview has at least one `remove: [agents.<role>]` line, ask one Plan-mode
+  question, "Remove the legacy tables (Recommended)" or "Keep unchanged", and carry the listed role
+  names and the answer in the approved-plan artifact. With no `remove:` line, ask nothing. In apply,
+  only after `CANARY_STATUS=active` and only after "Remove", check that each role name read from the
+  artifact exactly equals one of `planner`, `implementer`, `critical-reviewer`,
+  `acceptance-reviewer`, `context-gatherer`, `structure-analyzer` or `domain-specialist`; any other
+  value stops the run with nothing executed. Then run
+  `sh "${PLUGIN_ROOT}/codex/clean-legacy-config.sh" . --apply <role>...` once with exactly those
+  roles. "Keep unchanged" skips `--apply`. On exit 2 (refused, nothing written), stop and report the
+  script's message. On
+  any non-zero exit other than 2: stop with no commit. Report each removed table, a deleted
+  `.codex/config.toml` and every `review:` line in the final report (`phases/commit-pr.md`); a
+  `review:` line never stops the run.
 - **Truthful diagnostics.** An override stays unverified until a native Codex spawn confirms it,
   and the validator never checks model names. Nothing is substituted. If a spawn later fails because
   the configured model or effort is unavailable, the run stops and reports the role, the configured
@@ -230,7 +250,9 @@ scaffold; the actual `.cenci/config.json` write happens in
 `cenci run configure apply repo --agent codex`, same as every other field.
 
 Independent controls mirror questions 16–17 in `phases/autonomy-settings.md` and 18–20 in `phases/fleet-enrollment.md` using the client's
-available Plan-mode question mechanism. `refinement.confirmBeforeApply` defaults to
+available Plan-mode question mechanism. Preserve any hand-edited `refinement.contextBudget`
+through every overlay, including `--all`. Never prompt for or insert it.
+`refinement.confirmBeforeApply` defaults to
 false: offer apply immediately (Recommended) or require confirmation. Record the
 boolean in `confirmBeforeApplyAnswer`, preserving an explicit false. Invalid values
 resolve to true with a notice. `refinement.automerge` defaults to off: offer off

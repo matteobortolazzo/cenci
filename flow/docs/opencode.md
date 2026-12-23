@@ -95,12 +95,14 @@ Codex runs it portable, but OpenCode cannot arm a babysit supervisor, so
 cleans up a leftover cenci-owned link (see "Remove" above).
 
 Pipeline and interactive skills — `implement`, `configure`, `refine`,
-`maintain`, `address-review`, `review`, `refactor`, `sync`, `codex-runtime`,
-`ci-repair`, `ticket-ownership`, `babysit-attention` — are **not**
-linked. They assume
+`close`, `maintain`, `address-review`, `review`, `refactor`, `sync`,
+`orchestrate`, `codex-runtime`, `ci-repair`, `ticket-ownership`,
+`babysit-attention` — are **not** linked. They assume
 Claude Code's interactive approval flow (`AskUserQuestion`, checkpoints, native
 subagents) that OpenCode does not provide, so shipping them would let OpenCode
-mistake a Claude-only pipeline command for a supported workflow.
+mistake a Claude-only pipeline command for a supported workflow. `merge-repair` is
+not linked either: it is Claude-only, because babysit always dispatches conflict
+resolution to Claude Opus whichever client supervises.
 
 `project-core` is the exception to that grouping: it is a non-user-invocable reference
 skill, but Codex's portable `babysit` is directed to consult it, and the `adapter-drift`

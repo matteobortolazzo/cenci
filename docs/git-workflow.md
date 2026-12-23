@@ -26,18 +26,27 @@ Types: feat, fix, refactor, test, docs, chore
 Ticket ref: `#123` (GitHub) — per config.json
 
 ## Versioning (Automatic)
-Each plugin versions independently. A push to `main` that touches a plugin's path bumps only that
-plugin, through `.github/workflows/plugin-version-bump.yml` (the shared logic in
+Each plugin versions independently. A push to `main` that touches a plugin's path bumps that
+plugin through `.github/workflows/plugin-version-bump.yml` (the shared logic in
 `.github/scripts/bump-plugin-version.sh`) called by one workflow per plugin:
 
 | Plugin id | Path filter | Tag | Caller workflow |
 |---|---|---|---|
 | `cenci` (flow) | `flow/**` | `flow/v<new>` | `flow-version-bump.yml` |
-| `cenci-watch` | `watch/**`, `install.sh` | `watch/v<new>` | `watch-version-bump.yml` (also runnable manually; then dispatches `watch-release.yml`) |
+| `cenci-watch` | `watch/**`, `install.sh`, `install/**` | `watch/v<new>` | `watch-version-bump.yml` (also runnable manually; then dispatches `watch-release.yml`) |
 | `cenci-sandbox` | `sandbox/**` | `sandbox/v<new>` | `sandbox-version-bump.yml` (also runnable manually) |
 
-`install.sh` rides on the watch release because `watch-release.yml` is the only workflow that
-publishes it as a signed asset, and the piped installer re-execs that asset rather than main's copy.
+`install.sh` and its `install/lib` modules ride on the watch release because `watch-release.yml` is the
+only workflow that publishes them as signed assets, and the piped installer re-execs that asset rather
+than main's copy.
+
+The host updater takes all three plugins from the latest verified Watch release.
+After a successful Flow or Sandbox bump on `main`, Watch compares the marketplace
+on the current branch tip with the current Watch tag. If they differ, it publishes
+a Watch patch through the same signed release workflow. An unchanged marketplace
+needs no second release. These checks use a separate queue so a refresh cannot
+replace a waiting Watch source bump. A failed release still needs recovery through
+`watch-release.yml` for the affected tag.
 
 The bump type is classified from the triggering commit only (its subject and body, which is the PR
 title and body under squash-merge), so choose the type carefully. Matching is case-insensitive:

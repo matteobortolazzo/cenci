@@ -10,34 +10,26 @@ import (
 )
 
 func TestAutonomyCommandsReportDisabledRepoAndPreserveDispatchJSON(t *testing.T) {
-	dir := t.TempDir()
-	for _, args := range [][]string{{"init", "-q", dir}, {"-C", dir, "remote", "add", "origin", "https://github.com/test/repo.git"}} {
-		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
-			t.Fatalf("%s: %v", out, err)
+	useTempSocketDir(t)
+	var data []byte
+	dir := statusRepo(t, func(dir string) string {
+		cfg := map[string]any{"dispatch": map[string]any{"repos": []map[string]any{{"repo": "test/repo", "dir": dir, "mode": "off", "agent": "claude", "session": "example"}}}, "onboarding": map[string]string{"test/repo": "declined"}}
+		var err error
+		data, err = json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	xdg := t.TempDir()
-	t.Setenv("CENCI_SANDBOX", "")
-	if err := os.MkdirAll(filepath.Join(xdg, "cenci"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	cfg := map[string]any{"dispatch": map[string]any{"repos": []map[string]any{{"repo": "test/repo", "dir": dir, "mode": "off", "agent": "claude", "session": "example"}}}, "onboarding": map[string]string{"test/repo": "declined"}}
-	data, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(xdg, "cenci", "config.json")
-	if err := os.WriteFile(path, data, 0600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("XDG_CONFIG_HOME", xdg)
-	// All probes use stand-ins or a private home; this case requires no credentials or runtime.
-	t.Setenv("HOME", t.TempDir())
+		return string(data)
+	})
+	path := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "cenci", "config.json")
+	// All probes use stand-ins or a private home (statusRepo pins HOME and the XDG
+	// directories); this case requires no credentials or runtime.
 	bin := t.TempDir()
 	if err := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	// Full readiness still lists containers when the local mode is off.
+	t.Setenv("PATH", bin+":"+noContainerRuntimesPath(t))
 	run := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command(binaryPath, args...)
@@ -69,11 +61,7 @@ func TestAutonomyCommandsReportDisabledRepoAndPreserveDispatchJSON(t *testing.T)
 
 func TestCenciUpPrintsEveryEnrolledModeBeforeAttach(t *testing.T) {
 	e := newCenciUpEnv(t, true, false)
-	cfg := filepath.Join(filepath.Dir(e.confPath), "config.json")
-	data := []byte(`{"dispatch":{"repos":[{"repo":"a/one","mode":"off"},{"repo":"a/two","mode":"broken"}]}}`)
-	if err := os.WriteFile(cfg, data, 0600); err != nil {
-		t.Fatal(err)
-	}
+	e.writeConfig(t, `{"dispatch":{"repos":[{"repo":"a/one","mode":"off"},{"repo":"a/two","mode":"broken"}]}}`)
 	stdout, stderr, code := e.run(t, "")
 	if code != 0 || !strings.Contains(stdout, "a/one mode: not ready (local mode off)") || !strings.Contains(stdout, `a/two mode: not ready (invalid local mode "broken")`) {
 		t.Fatalf("up exit %d: %s %s", code, stdout, stderr)

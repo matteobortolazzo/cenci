@@ -72,6 +72,23 @@ skills' behavioral parity has its own narrower contract in
 `tests/parity/parity.test.sh`; that contract covers the implement pipeline's eight
 safety properties, not skill authoring generally.
 
+## Procedural-doc rule changes
+
+When a change adds or refines a safety-critical or restrictive rule in a procedural doc
+(a skill, phase file, agent definition or reference), apply all three of these (#979):
+
+- **State precedence.** When adding a new instruction touching an existing
+  security/restrictive rule, state precedence for any conflict (e.g., "post verbatim"
+  vs. "never quote sensitive material") and audit every field on that posting path for
+  the same scope — do not restrict only the field the ticket names. (#979)
+- **Update every restatement site.** When a procedural doc restates a rule at multiple
+  sites (established pattern, e.g., four restatement points) and you refine the rule,
+  update all sites — not just the one you're currently editing. (#979)
+- **Define priority under capacity limits.** When adding a safety-critical rule that
+  competes with capacity limits (e.g., a "confirm/overrule" question within a 6-question
+  cap), explicitly define anti-starvation logic or priority — never allow such a feature
+  to be silently squeezed out when the cap is exhausted. (#979)
+
 ## Rules
 
 - Validate any externally- or semi-trusted-sourced value (e.g. from

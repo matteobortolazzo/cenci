@@ -30,18 +30,19 @@ type scanRow struct {
 
 // spawnChildWithEnv starts a long-lived child process (blocked reading
 // stdin) whose /proc/<pid>/environ carries exactly the base process env plus
-// envExtra, with any pre-existing TMUX_PANE/CENCI_TMUX_SOCKET/CENCI_LAUNCH_ID
-// entries stripped first so a value set on the test runner itself (e.g.
-// running inside a cenci sandbox, where CENCI_TMUX_SOCKET is now ambient per
-// #1007 and CENCI_LAUNCH_ID per #1252) can never leak into — or race — the
-// crafted entry under test. Returns the child's pid; the process is killed
-// via t.Cleanup.
+// envExtra, with any pre-existing TMUX_PANE/CENCI_TMUX_SOCKET/CENCI_LAUNCH_ID/
+// CENCI_SANDBOX_HERDR_SCOPE entries stripped first so a value set on the test
+// runner itself (e.g. running inside a cenci sandbox, where CENCI_TMUX_SOCKET
+// is now ambient per #1007 and CENCI_LAUNCH_ID per #1252, or in a Herdr Core
+// terminal, where CENCI_SANDBOX_HERDR_SCOPE is per #1884) can never leak into
+// — or race — the crafted entry under test. Returns the child's pid; the
+// process is killed via t.Cleanup.
 func spawnChildWithEnv(t *testing.T, envExtra []string) int {
 	t.Helper()
 
 	var env []string
 	for _, kv := range os.Environ() {
-		if strings.HasPrefix(kv, "TMUX_PANE=") || strings.HasPrefix(kv, "CENCI_TMUX_SOCKET=") || strings.HasPrefix(kv, "CENCI_LAUNCH_ID=") {
+		if strings.HasPrefix(kv, "TMUX_PANE=") || strings.HasPrefix(kv, "CENCI_TMUX_SOCKET=") || strings.HasPrefix(kv, LaunchIDEnvName+"=") || strings.HasPrefix(kv, HerdrScopeEnvName+"=") {
 			continue
 		}
 		env = append(env, kv)
@@ -233,6 +234,31 @@ func TestReapScanScript_PaneWithoutSocketLeavesSocketEmpty(t *testing.T) {
 	}
 }
 
+// A Herdr scope exported on the test runner itself (a Herdr Core worker
+// terminal) must not reach a crafted child, or its row carries a scope the test
+// never asked for.
+func TestReapScanScript_AmbientHerdrScopeDoesNotReachChild(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("reapScanScript reads /proc; Linux-only")
+	}
+	t.Setenv(HerdrScopeEnvName, herdrTestScope)
+
+	pid := spawnChildWithEnv(t, []string{"TMUX_PANE=", LaunchIDEnvName + "=" + herdrLiveID})
+
+	lines := runScanScriptRaw(t)
+	for _, line := range lines {
+		fields := strings.Split(line, "\t")
+		if fields[0] != strconv.Itoa(pid) {
+			continue
+		}
+		if len(fields) != scanFieldCount || fields[5] != "" {
+			t.Fatalf("row = %q, want %d fields with an empty Herdr scope", fields, scanFieldCount)
+		}
+		return
+	}
+	t.Fatalf("no scan row for pid %d in %q", pid, lines)
+}
+
 // -- ticket #1252: the 5th scan field (CENCI_LAUNCH_ID) and the sanitization of
 // every environ-derived field. A process fully controls its own environ, so
 // each value is replaced in-script with malformedFieldMarker before printing
@@ -244,6 +270,9 @@ const (
 	// forgedPID is a first field no genuine row can carry, so a line starting
 	// with it can only have been forged through an environ value.
 	forgedPID = "forgedpid"
+	// scanFieldCount is the number of fields every success row carries: pid,
+	// pane, start, socket, launch ID and (#1884) the Herdr scope.
+	scanFieldCount = 6
 )
 
 // requireNoForgedRow fails the test when any raw scan line starts with the
@@ -281,8 +310,8 @@ func TestReapScanScript_GenuineLaunchIDIsExtractedExactly(t *testing.T) {
 	if row.launchID != launchIDOne {
 		t.Errorf("launchID = %q, want %q exactly (no stray NUL, newline or suffix)", row.launchID, launchIDOne)
 	}
-	if row.fields != 5 {
-		t.Errorf("row has %d tab-separated fields, want 5", row.fields)
+	if row.fields != scanFieldCount {
+		t.Errorf("row has %d tab-separated fields, want 6", row.fields)
 	}
 	if row.pane != "%7" || row.socket != scanTestSocket {
 		t.Errorf("pane/socket = %q/%q, want %%7/%s (a 5th field must not shift the earlier ones)", row.pane, row.socket, scanTestSocket)
@@ -303,8 +332,8 @@ func TestReapScanScript_NoLaunchIDVariableLeavesFieldEmpty(t *testing.T) {
 	if row.launchID != "" {
 		t.Errorf("launchID = %q, want empty for a process without CENCI_LAUNCH_ID", row.launchID)
 	}
-	if row.fields != 5 {
-		t.Errorf("row has %d tab-separated fields, want 5 (a trailing empty launch-ID field)", row.fields)
+	if row.fields != scanFieldCount {
+		t.Errorf("row has %d tab-separated fields, want 6 (trailing empty launch-ID and Herdr scope fields)", row.fields)
 	}
 }
 
@@ -337,8 +366,8 @@ func TestReapScanScript_MalformedLaunchIDBecomesMarker(t *testing.T) {
 			if row.launchID != malformedFieldMarker {
 				t.Errorf("launchID = %q, want the malformed marker %q", row.launchID, malformedFieldMarker)
 			}
-			if row.fields != 5 {
-				t.Errorf("row has %d tab-separated fields, want 5 (the value must not add or drop a column)", row.fields)
+			if row.fields != scanFieldCount {
+				t.Errorf("row has %d tab-separated fields, want 6 (the value must not add or drop a column)", row.fields)
 			}
 			if row.pane != "%7" || row.socket != scanTestSocket {
 				t.Errorf("pane/socket = %q/%q, want %%7/%s", row.pane, row.socket, scanTestSocket)
@@ -368,8 +397,8 @@ func TestReapScanScript_PaneWithEmbeddedNewlineBecomesMarker(t *testing.T) {
 	if row.pane != malformedFieldMarker {
 		t.Errorf("pane = %q, want the malformed marker %q", row.pane, malformedFieldMarker)
 	}
-	if row.fields != 5 || row.socket != scanTestSocket || row.launchID != launchIDOne {
-		t.Errorf("fields/socket/launchID = %d/%q/%q, want 5/%s/%s (the pane value must not shift later fields)", row.fields, row.socket, row.launchID, scanTestSocket, launchIDOne)
+	if row.fields != scanFieldCount || row.socket != scanTestSocket || row.launchID != launchIDOne {
+		t.Errorf("fields/socket/launchID = %d/%q/%q, want 6/%s/%s (the pane value must not shift later fields)", row.fields, row.socket, row.launchID, scanTestSocket, launchIDOne)
 	}
 }
 
@@ -400,8 +429,8 @@ func TestReapScanScript_SocketWithControlCharacterBecomesMarker(t *testing.T) {
 			if row.socket != malformedFieldMarker {
 				t.Errorf("socket = %q, want the malformed marker %q", row.socket, malformedFieldMarker)
 			}
-			if row.fields != 5 || row.pane != "%7" || row.launchID != launchIDOne {
-				t.Errorf("fields/pane/launchID = %d/%q/%q, want 5/%%7/%s (the socket value must not shift later fields)", row.fields, row.pane, row.launchID, launchIDOne)
+			if row.fields != scanFieldCount || row.pane != "%7" || row.launchID != launchIDOne {
+				t.Errorf("fields/pane/launchID = %d/%q/%q, want 6/%%7/%s (the socket value must not shift later fields)", row.fields, row.pane, row.launchID, launchIDOne)
 			}
 		})
 	}

@@ -1,9 +1,11 @@
 package launcher
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -434,5 +436,248 @@ func TestSandboxPluginsDiffer(t *testing.T) {
 				t.Errorf("sandboxPluginsDiffer(%#v, %q, %t) = %t, want %t", tc.resolved, tc.running, tc.runningFound, got, tc.want)
 			}
 		})
+	}
+}
+
+// -- First-party host plugin rejection (#1841, P5, P35) -----------------------
+
+// TestFirstPartyHostPlugins_SourceMatrix pins which marketplace sources name the
+// cenci repository. The matcher is deliberately lenient (case, scheme, www, port,
+// userinfo, trailing slash, .git): a spelling the resolver would refuse for another
+// reason must still be recognized as first-party.
+func TestFirstPartyHostPlugins_SourceMatrix(t *testing.T) {
+	first := []string{
+		"matteobortolazzo/cenci",
+		"MatteoBortolazzo/Cenci",
+		"matteobortolazzo/cenci.git",
+		"matteobortolazzo/cenci/",
+		"https://github.com/matteobortolazzo/cenci",
+		"https://github.com/matteobortolazzo/cenci.git",
+		"https://github.com/matteobortolazzo/cenci/",
+		"https://github.com/matteobortolazzo/Cenci.git",
+		"https://github.com/MatteoBortolazzo/cenci",
+		"HTTPS://GITHUB.COM/MATTEOBORTOLAZZO/CENCI",
+		"http://github.com/matteobortolazzo/cenci",
+		"https://www.github.com/matteobortolazzo/cenci",
+		"https://www.github.com/matteobortolazzo/cenci.git",
+		"https://github.com:443/matteobortolazzo/cenci",
+		"https://github.com:443/matteobortolazzo/cenci.git",
+		"https://user:token@github.com/matteobortolazzo/cenci.git",
+		"github.com/matteobortolazzo/cenci",
+		"git@github.com:matteobortolazzo/cenci.git",
+		"ssh://git@github.com/matteobortolazzo/cenci.git",
+		// The pre-rename repository (docs/migrating-to-cenci.md): GitHub redirects it
+		// to cenci, so it is first-party in every spelling the current name has.
+		"matteobortolazzo/agent-stack",
+		"MatteoBortolazzo/Agent-Stack",
+		"matteobortolazzo/agent-stack.git",
+		"matteobortolazzo/agent-stack/",
+		"https://github.com/matteobortolazzo/agent-stack",
+		"https://github.com/matteobortolazzo/agent-stack.git",
+		"https://github.com/matteobortolazzo/agent-stack/",
+		"HTTPS://GITHUB.COM/MATTEOBORTOLAZZO/AGENT-STACK",
+		"http://github.com/matteobortolazzo/agent-stack",
+		"https://www.github.com/matteobortolazzo/agent-stack.git",
+		"https://github.com:443/matteobortolazzo/agent-stack.git",
+		"https://user:token@github.com/matteobortolazzo/agent-stack.git",
+		"github.com/matteobortolazzo/agent-stack",
+		"git@github.com:matteobortolazzo/agent-stack.git",
+		"ssh://git@github.com/matteobortolazzo/agent-stack.git",
+	}
+	other := []string{
+		"matteobortolazzo/agent-stack-extras",
+		"matteobortolazzo/agent-stackx",
+		"matteobortolazzo/xagent-stack",
+		"someone/agent-stack",
+		"https://github.com/someone/agent-stack",
+		"https://github.com/matteobortolazzo/agent-stack-extras.git",
+		"https://gitlab.com/matteobortolazzo/agent-stack",
+		"",
+		"matteobortolazzo",
+		"matteobortolazzo/cenci-extras",
+		"matteobortolazzo/cenci-watch",
+		"matteobortolazzo/cencix",
+		"matteobortolazzo/xcenci",
+		"someone/cenci",
+		"someone/matteobortolazzo",
+		"https://github.com/someone/cenci",
+		"https://github.com/someone/matteobortolazzo/cenci",
+		"https://github.com/matteobortolazzo/cenci-extras.git",
+		"https://gitlab.com/matteobortolazzo/cenci",
+		"https://example.com/matteobortolazzo/cenci.git",
+	}
+	for _, src := range first {
+		if !isCenciMarketplaceSource(src) {
+			t.Errorf("isCenciMarketplaceSource(%q) = false, want true", src)
+		}
+	}
+	for _, src := range other {
+		if isCenciMarketplaceSource(src) {
+			t.Errorf("isCenciMarketplaceSource(%q) = true, want false", src)
+		}
+	}
+}
+
+func TestFirstPartyHostPlugins_RejectsByNameAndBySource(t *testing.T) {
+	entry := func(id, marketplace, source string) hostPluginEntry {
+		return hostPluginEntry{ID: id, Marketplace: marketplace, Source: source, hostPluginPin: hostPluginPin{Version: "1.0.0"}}
+	}
+	rejected := []hostPluginEntry{
+		entry("cenci@cenci", "cenci", ""),
+		entry("cenci-watch@cenci", "cenci", ""),
+		entry("tool@cenci", "cenci", "someone/else"), // any plugin of a marketplace named cenci
+		entry("tool@CENCI", "CENCI", ""),             // the name is compared without case
+		entry("cenci-sandbox@cenci", "cenci", ""),
+		entry("tool@mine", "mine", "matteobortolazzo/cenci"), // third-party plugin, cenci source: shorthand
+		entry("tool@mine2", "mine2", "https://github.com/matteobortolazzo/cenci"),
+		entry("tool@mine3", "mine3", "https://github.com/matteobortolazzo/cenci.git"),
+		entry("tool@mine4", "mine4", "https://github.com/MatteoBortolazzo/Cenci.git"),
+		entry("tool@mine5", "mine5", "https://www.github.com/matteobortolazzo/cenci"),
+		entry("tool@mine6", "mine6", "https://github.com:443/matteobortolazzo/cenci"),
+		// The pre-rename marketplace name and repository are first-party too.
+		entry("tool@agent-stack", "agent-stack", ""),
+		entry("tool@Agent-Stack", "Agent-Stack", "someone/else"),
+		entry("cenci@agent-stack", "agent-stack", ""),
+		entry("tool@old", "old", "matteobortolazzo/agent-stack"),
+		entry("tool@old2", "old2", "https://github.com/matteobortolazzo/agent-stack.git"),
+		entry("tool@old3", "old3", "https://www.github.com/MatteoBortolazzo/Agent-Stack"),
+		entry("tool@old4", "old4", "git@github.com:matteobortolazzo/agent-stack.git"),
+	}
+	kept := []hostPluginEntry{
+		// A plugin that merely shares a first-party plugin name, from another marketplace and source.
+		entry("cenci@other", "other", "someone/else"),
+		entry("cenci-watch@other", "other", "https://github.com/someone/else.git"),
+		entry("tool@mycenci", "mycenci", "someone/else"),
+		entry("tool@cenci-extras", "cenci-extras", "matteobortolazzo/cenci-extras"),
+		entry("tool@plain", "plain", "someone/cenci"),
+		entry("tool@nosource", "nosource", ""),
+		// Near misses of the pre-rename name and repository stay third-party.
+		entry("tool@agent-stack-extras", "agent-stack-extras", "matteobortolazzo/agent-stack-extras"),
+		entry("tool@myagent-stack", "myagent-stack", "someone/else"),
+		entry("tool@plain2", "plain2", "someone/agent-stack"),
+	}
+	// Interleave so order and the narrow match are both checked.
+	var in []hostPluginEntry
+	for i := 0; i < len(rejected) || i < len(kept); i++ {
+		if i < len(rejected) {
+			in = append(in, rejected[i])
+		}
+		if i < len(kept) {
+			in = append(in, kept[i])
+		}
+	}
+	gotKept, gotRejected := rejectFirstPartyHostPlugins(in)
+
+	if !reflect.DeepEqual(gotKept, kept) {
+		t.Errorf("kept = %+v\nwant   %+v", gotKept, kept)
+	}
+	var want []hostPluginResult
+	for _, e := range rejected {
+		want = append(want, hostPluginResult{ID: e.ID, State: "rejected", Installed: false, Reason: "first-party"})
+	}
+	if !reflect.DeepEqual(gotRejected, want) {
+		t.Errorf("rejected = %+v\nwant     %+v", gotRejected, want)
+	}
+}
+
+func TestFirstPartyHostPlugins_NothingRejectedWhenNothingIsFirstParty(t *testing.T) {
+	in := []hostPluginEntry{{ID: "tool@plain", Marketplace: "plain", Source: "someone/else", hostPluginPin: hostPluginPin{Version: "1.0.0"}}}
+	kept, rejected := rejectFirstPartyHostPlugins(in)
+	if !reflect.DeepEqual(kept, in) || len(rejected) != 0 {
+		t.Errorf("kept = %+v, rejected = %+v", kept, rejected)
+	}
+}
+
+// TestFirstPartyHostPlugins_ResolverRefusesEveryFirstPartySpelling drives the whole
+// resolver over real registries (P5): no identity of a marketplace named cenci or
+// agent-stack, and no identity whose marketplace source is the cenci repository
+// under either name and any spelling, enters the payload, so a host selection
+// cannot add back a first-party plugin a sandbox.plugins exclusion removed. The
+// resolver never reads sandbox.plugins; allowedSandboxPlugins staying closed is
+// pinned by TestSandboxPlugins_ClosedSetIsNotExtendedByHostPlugins.
+func TestFirstPartyHostPlugins_ResolverRefusesEveryFirstPartySpelling(t *testing.T) {
+	eachHostPluginClient(t, func(t *testing.T, f *hostPluginFixture) {
+		// Each first-party marketplace spelling, with the allowedSources entry that equals it.
+		const (
+			gitURL    = "https://github.com/matteobortolazzo/cenci"
+			oldGitURL = "https://github.com/matteobortolazzo/agent-stack"
+		)
+		firstPartySources := []struct {
+			registry map[string]any
+			allow    string
+		}{
+			{f.repoSource("matteobortolazzo/cenci"), f.canon("matteobortolazzo/cenci")},
+			{f.repoSource("MatteoBortolazzo/Cenci"), f.canon("MatteoBortolazzo/Cenci")},
+			{f.gitSource(gitURL + ".git"), gitURL + ".git"},
+			{f.gitSource(gitURL), gitURL},
+			{f.repoSource("matteobortolazzo/agent-stack"), f.canon("matteobortolazzo/agent-stack")},
+			{f.repoSource("MatteoBortolazzo/Agent-Stack"), f.canon("MatteoBortolazzo/Agent-Stack")},
+			{f.gitSource(oldGitURL + ".git"), oldGitURL + ".git"},
+			{f.gitSource(oldGitURL), oldGitURL},
+		}
+		// Plugins of marketplaces named cenci and agent-stack, whatever source they carry.
+		f.install(
+			hpInstall{plugin: "cenci", market: "cenci", source: f.repoSource("matteobortolazzo/cenci"), sha: hpSHA, version: "1.0.0"},
+			hpInstall{plugin: "cenci-watch", market: "cenci", source: f.repoSource("matteobortolazzo/cenci"), sha: hpSHA, version: "1.0.0"},
+			hpInstall{plugin: "extra", market: "cenci", source: f.repoSource("matteobortolazzo/cenci"), sha: hpSHA, version: "1.0.0"},
+			hpInstall{plugin: "cenci", market: "agent-stack", source: f.repoSource("someone/else"), sha: hpSHA, version: "1.0.0"},
+			hpInstall{plugin: "tool", market: "agent-stack", source: f.repoSource("matteobortolazzo/agent-stack"), sha: hpSHA, version: "1.0.0"},
+		)
+		selected := []string{"cenci@cenci", "cenci-watch@cenci", "extra@cenci", "ghost@cenci", "cenci@agent-stack", "tool@agent-stack", "ghost@agent-stack"}
+		var allowed []string
+		for i, src := range firstPartySources {
+			market := fmt.Sprintf("mine%d", i)
+			f.install(hpInstall{plugin: "tool", market: market, source: src.registry, sha: hpSHA, version: "1.0.0"})
+			selected = append(selected, "tool@"+market)
+			allowed = append(allowed, src.allow)
+		}
+		// Allowed or not, a first-party identity is refused as first-party, not as a source miss.
+		for _, allow := range [][]string{allowed, nil} {
+			res := f.resolve(selected, allow)
+			wantPayloadIDs(t, res)
+			for _, id := range selected {
+				wantHPResult(t, res, id, "rejected", "first-party")
+			}
+		}
+		// Unrelated plugins in the same registry still resolve, near misses of the old
+		// name included: the rejection is narrow.
+		f.install(
+			hpInstall{plugin: "fine", market: "plain", source: f.repoSource("someone/else"), sha: hpSHA, version: "1.0.0"},
+			hpInstall{plugin: "fine", market: "agent-stack-extras", source: f.repoSource("matteobortolazzo/agent-stack-extras"), sha: hpSHA, version: "1.0.0"},
+			hpInstall{plugin: "fine", market: "elsewhere", source: f.repoSource("someone/agent-stack"), sha: hpSHA, version: "1.0.0"},
+		)
+		more := []string{"fine@plain", "fine@agent-stack-extras", "fine@elsewhere"}
+		extraAllowed := []string{f.canon("someone/else"), f.canon("matteobortolazzo/agent-stack-extras"), f.canon("someone/agent-stack")}
+		res := f.resolve(append(slices.Clone(selected), more...), append(slices.Clone(allowed), extraAllowed...))
+		wantPayloadIDs(t, res, more...)
+	})
+}
+
+// TestSandboxPlugins_ClosedSetIsNotExtendedByHostPlugins pins P35: the first-party
+// list keeps exactly cenci and cenci-watch, and a general plugin identity can
+// neither enter it nor be named by sandbox.plugins.
+func TestSandboxPlugins_ClosedSetIsNotExtendedByHostPlugins(t *testing.T) {
+	f := newHostPluginFixture(t, "claude")
+	f.install(hpInstall{plugin: "tool", market: "mk", source: f.repoSource("o/r"), sha: hpSHA, version: "1.0.0"})
+	res := f.resolve([]string{"tool@mk", "cenci@cenci"}, []string{"o/r"})
+	wantPayloadIDs(t, res, "tool@mk")
+
+	if len(allowedSandboxPlugins) != 2 || !allowedSandboxPlugins["cenci"] || !allowedSandboxPlugins["cenci-watch"] {
+		t.Errorf("allowedSandboxPlugins = %v, want exactly cenci and cenci-watch", allowedSandboxPlugins)
+	}
+	for _, id := range []string{"tool", "tool@mk", "cenci@cenci", "cenci-watch@cenci"} {
+		if allowedSandboxPlugins[id] {
+			t.Errorf("allowedSandboxPlugins admits %q", id)
+		}
+	}
+	if got := DefaultSandboxPlugins(); !slices.Equal(got, []string{"cenci", "cenci-watch"}) {
+		t.Errorf("DefaultSandboxPlugins = %v", got)
+	}
+	for _, name := range []string{"tool", "tool@mk", "cenci@cenci"} {
+		repo := t.TempDir()
+		writeFile(t, filepath.Join(repo, ".cenci", "config.json"), `{"sandbox":{"plugins":["`+name+`"]}}`)
+		if _, err := RepoSandboxPlugins(repo); err == nil {
+			t.Errorf("sandbox.plugins [%q] accepted", name)
+		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -92,7 +93,7 @@ func startSilentArmListener(t *testing.T) string {
 func TestRun_ForwardsArmRequestWhenSandboxed(t *testing.T) {
 	t.Setenv("CENCI_SANDBOX", "1")
 	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "")
-	t.Setenv("TMUX_PANE", "%7")
+	setFixtureIdentity(t)
 	dir := t.TempDir()
 
 	path := tempArmSocket(t)
@@ -110,7 +111,7 @@ func TestRun_ForwardsArmRequestWhenSandboxed(t *testing.T) {
 		mu.Lock()
 		received = append(received, req)
 		mu.Unlock()
-		return ipc.ArmResponse{OK: true}
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
 	})
 	go recv.Accept(ctx)
 	time.Sleep(10 * time.Millisecond)
@@ -146,8 +147,9 @@ func TestRun_ForwardsArmRequestWhenSandboxed(t *testing.T) {
 		t.Fatalf("arm requests received = %d, want exactly 1", len(gotReceived))
 	}
 	got := gotReceived[0]
-	if got.PR != "42" || got.Repo != "o/r" || got.Agent != "claude" || got.Interval != 15*time.Minute || got.TmuxPane != "%7" {
-		t.Errorf("arm request = %+v, want PR=42 Repo=o/r Agent=claude Interval=15m0s TmuxPane=%%7", got)
+	want := ipc.ArmRequest{PR: "42", Repo: "o/r", Agent: "claude", Interval: 15 * time.Minute, TmuxPane: fixturePane, TmuxSocket: fixtureSocket, LaunchID: fixtureLaunchID}
+	if got != want {
+		t.Errorf("arm request = %+v, want %+v", got, want)
 	}
 
 	entries, err := os.ReadDir(dir)
@@ -204,7 +206,7 @@ func forwardedArmLine(t *testing.T, socket string) (raw string, decoded ipc.ArmR
 		defer func() { _ = conn.Close() }()
 		line, _ := bufio.NewReader(conn).ReadString('\n')
 		lines <- line
-		_, _ = conn.Write([]byte(`{"ok":true}` + "\n"))
+		_, _ = conn.Write([]byte(`{"ok":true,"outcome":"confirmed","generation":1}` + "\n"))
 	}()
 	armSocketPath = func() string { return rawPath }
 	done := captureStdout(t)
@@ -231,7 +233,7 @@ func forwardedArmLine(t *testing.T, socket string) (raw string, decoded ipc.ArmR
 	received := make(chan ipc.ArmRequest, 1)
 	recv.SetArmHandler(func(req ipc.ArmRequest) ipc.ArmResponse {
 		received <- req
-		return ipc.ArmResponse{OK: true}
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
 	})
 	go recv.Accept(ctx)
 	time.Sleep(10 * time.Millisecond)
@@ -319,7 +321,9 @@ func TestArmOnHost_AckPrintsHostSupervisionMessage(t *testing.T) {
 	defer func() { _ = recv.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	recv.SetArmHandler(func(ipc.ArmRequest) ipc.ArmResponse { return ipc.ArmResponse{OK: true} })
+	recv.SetArmHandler(func(ipc.ArmRequest) ipc.ArmResponse {
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
+	})
 	go recv.Accept(ctx)
 	time.Sleep(10 * time.Millisecond)
 
@@ -392,13 +396,14 @@ func TestArmOnHost_DialFailureReportsNotArmedDistinctFromUnknown(t *testing.T) {
 	}
 }
 
-// TestArmOnHost_NoResponseReportsArmStatusUnknownWithReArmCommand covers
+// TestArmOnHost_NoResponseReportsArmStatusUnknownWithStatusCommand covers
 // AC4: a daemon that reads the request and closes without responding
 // (wire-compatible with a pre-#1094 daemon dropping the line to Events())
-// must report the third outcome, "arm status unknown", and print the host
-// verification/re-arm command (auto-adopted answer #9: the re-arm command
-// itself doubles as verification, since Run's lock refuses a duplicate).
-func TestArmOnHost_NoResponseReportsArmStatusUnknownWithReArmCommand(t *testing.T) {
+// must report the third outcome, "arm status unknown", and name the status
+// command that reads the record (#1786: the old "verify or re-arm" retry
+// instruction is gone, because re-arming an arm of unknown status is not the
+// way to find out).
+func TestArmOnHost_NoResponseReportsArmStatusUnknownWithStatusCommand(t *testing.T) {
 	path := startSilentArmListener(t)
 
 	originalArmSocketPath := armSocketPath
@@ -419,18 +424,202 @@ func TestArmOnHost_NoResponseReportsArmStatusUnknownWithReArmCommand(t *testing.
 	if !strings.Contains(combined, "arm status unknown") {
 		t.Errorf("armOnHost output = %q, want the \"arm status unknown\" outcome", combined)
 	}
-	if !strings.Contains(combined, "cenci babysit 42 --agent claude") {
-		t.Errorf("armOnHost output = %q, want the host verification/re-arm command", combined)
+	if !strings.Contains(combined, "cenci babysit status 42") {
+		t.Errorf("armOnHost output = %q, want the status command", combined)
+	}
+	if strings.Contains(combined, "verify or re-arm") || strings.Contains(combined, "cenci babysit 42 --agent") {
+		t.Errorf("armOnHost output = %q, want no retry instruction", combined)
+	}
+}
+
+// forwardCase is one transport result and the outcome forwardArm must map it to.
+type forwardCase struct {
+	name       string
+	resp       ipc.ArmResponse
+	err        error
+	outcome    string
+	generation int64
+	reason     string // "" means any non-empty reason
+	errHas     string // a literal the returned error must contain, "" when nil
+}
+
+func forwardCases() []forwardCase {
+	const daemonReason = "a reason the daemon defines"
+	return []forwardCase{
+		{name: "dial failure", err: fmt.Errorf("%w: dial", ipc.ErrArmUndelivered), outcome: OutcomeRefused, errHas: "not armed: "},
+		{name: "silence", err: fmt.Errorf("%w: read response: EOF", ipc.ErrArmNoResponse), outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "write failure", err: fmt.Errorf("%w: write request: broken pipe", ipc.ErrArmNoResponse), outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "garbage", err: fmt.Errorf("%w: unmarshal response: invalid character", ipc.ErrArmNoResponse), outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "an error with no known class", err: errors.New("something else"), outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "nack with a reason and no outcome", resp: ipc.ArmResponse{Reason: daemonReason}, outcome: OutcomeRefused, reason: daemonReason, errHas: "not armed: " + daemonReason},
+		{name: "nack with outcome refused", resp: ipc.ArmResponse{Outcome: ipc.ArmOutcomeRefused, Generation: 6, Reason: daemonReason}, outcome: OutcomeRefused, generation: 6, reason: daemonReason, errHas: "not armed: " + daemonReason},
+		{name: "pending", resp: ipc.ArmResponse{Outcome: ipc.ArmOutcomePending, Generation: 3, Reason: daemonReason}, outcome: OutcomePending, generation: 3, reason: daemonReason, errHas: "arm status unknown: " + daemonReason},
+		{name: "bare ack from an old daemon", resp: ipc.ArmResponse{OK: true}, outcome: OutcomePending, errHas: "arm status unknown: "},
+		{name: "confirmed", resp: ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 4}, outcome: OutcomeConfirmed, generation: 4},
+		{name: "duplicate", resp: ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeDuplicate, Generation: 2}, outcome: OutcomeDuplicate, generation: 2, errHas: "supervisor already running for PR #42"},
+		{name: "ok with outcome refused", resp: ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeRefused, Reason: daemonReason}, outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "ok with outcome pending", resp: ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomePending, Generation: 3}, outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "nack with outcome confirmed", resp: ipc.ArmResponse{Outcome: ipc.ArmOutcomeConfirmed, Generation: 4}, outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "nack with outcome duplicate", resp: ipc.ArmResponse{Outcome: ipc.ArmOutcomeDuplicate, Generation: 2}, outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+		{name: "an outcome nobody defined", resp: ipc.ArmResponse{OK: true, Outcome: "armed", Generation: 1}, outcome: OutcomeUnknown, errHas: "arm status unknown: "},
+	}
+}
+
+// P10: every transport result maps to one structured outcome with where=forwarded,
+// and only a confirmed one prints the watched line. No retry instruction is left.
+func TestForwardArm_MapsEveryTransportResultToOutcome(t *testing.T) {
+	for _, tc := range forwardCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			original := sendArmRequest
+			sendArmRequest = func(string, ipc.ArmRequest) (ipc.ArmResponse, error) { return tc.resp, tc.err }
+			t.Cleanup(func() { sendArmRequest = original })
+
+			o := Options{PR: "42", Agent: "claude", Interval: 15 * time.Minute}
+			stop := captureStdout(t)
+			res, err := forwardArm(o, "o/r")
+			if tc.outcome == OutcomeConfirmed || tc.outcome == OutcomeDuplicate {
+				// announce is what Run does after a nil error.
+				if err == nil {
+					announce(res)
+				}
+			}
+			out := stop()
+
+			if res.Outcome != tc.outcome || res.Where != WhereForwarded || res.Generation != tc.generation || res.PR != 42 || res.Repo != "o/r" {
+				t.Errorf("result = %+v, want a forwarded %s of o/r#42 with generation %d", res, tc.outcome, tc.generation)
+			}
+			if tc.reason != "" && res.Reason != tc.reason {
+				t.Errorf("reason = %q, want %q verbatim", res.Reason, tc.reason)
+			}
+			if tc.outcome != OutcomeConfirmed && tc.outcome != OutcomeDuplicate && res.Reason == "" {
+				t.Error("reason is empty, want an explanation for an outcome that is not a success")
+			}
+			if tc.outcome == OutcomeConfirmed && res.Reason != "" {
+				t.Errorf("reason = %q, want none for confirmed", res.Reason)
+			}
+			switch {
+			case tc.errHas == "" && err != nil:
+				t.Errorf("err = %v, want nil", err)
+			case tc.errHas != "" && (err == nil || !strings.Contains(err.Error(), tc.errHas)):
+				t.Errorf("err = %v, want it to contain %q", err, tc.errHas)
+			}
+			wantLine := tc.outcome == OutcomeConfirmed
+			if got := strings.Contains(out, "the supervisor now runs on the host"); got != wantLine {
+				t.Errorf("stdout %q: watched line printed = %v, want %v", out, got, wantLine)
+			}
+			if err != nil && strings.Contains(err.Error(), "verify or re-arm") {
+				t.Errorf("err = %q, want no retry instruction", err)
+			}
+		})
+	}
+}
+
+// The human error of a forwarded duplicate keeps the `supervisor already running
+// for PR #` literal, and a pending or unknown one tells the reader how to find
+// out: the status command.
+func TestForwardArm_HumanTextKeepsTheContractLiterals(t *testing.T) {
+	for _, tc := range forwardCases() {
+		if tc.outcome == OutcomeConfirmed {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			original := sendArmRequest
+			sendArmRequest = func(string, ipc.ArmRequest) (ipc.ArmResponse, error) { return tc.resp, tc.err }
+			t.Cleanup(func() { sendArmRequest = original })
+
+			_, err := forwardArm(Options{PR: "42", Agent: "claude", Interval: 15 * time.Minute}, "o/r")
+			if err == nil {
+				t.Fatal("err = nil, want the human error")
+			}
+			if (tc.outcome == OutcomePending || tc.outcome == OutcomeUnknown) && !strings.Contains(err.Error(), "cenci babysit status 42") {
+				t.Errorf("err = %q, want it to name `cenci babysit status 42`", err)
+			}
+			if tc.outcome == OutcomeRefused && !strings.HasPrefix(err.Error(), "not armed: ") {
+				t.Errorf("err = %q, want the `not armed: ` prefix", err)
+			}
+		})
+	}
+}
+
+// P26: a daemon that reads the request and closes before replying is unknown, not
+// refused and not pending, with no generation to report.
+func TestForwardArm_DaemonClosesAfterReadingIsUnknown(t *testing.T) {
+	path := startSilentArmListener(t)
+	original := armSocketPath
+	armSocketPath = func() string { return path }
+	t.Cleanup(func() { armSocketPath = original })
+
+	res, err := forwardArm(Options{PR: "42", Agent: "claude", Interval: 15 * time.Minute}, "o/r")
+
+	if err == nil || !strings.Contains(err.Error(), "arm status unknown") {
+		t.Fatalf("err = %v, want arm status unknown", err)
+	}
+	if res.Outcome != OutcomeUnknown || res.Where != WhereForwarded || res.Generation != 0 || res.Reason == "" {
+		t.Errorf("result = %+v, want a forwarded unknown with generation 0 and a reason", res)
+	}
+}
+
+// An old daemon's bare ack is never read as success: it is pending, so a sandbox
+// that talks to a daemon that predates the outcome never prints the watched line.
+func TestRun_BareAckFromAnOldDaemonIsPendingNotWatched(t *testing.T) {
+	t.Setenv("CENCI_SANDBOX", "1")
+	t.Setenv("CENCI_BABYSIT_SUPERVISOR", "")
+	path := tempArmSocket(t)
+	recv, err := ipc.NewEventReceiver(path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = recv.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recv.SetArmHandler(func(ipc.ArmRequest) ipc.ArmResponse { return ipc.ArmResponse{OK: true} })
+	go recv.Accept(ctx)
+	time.Sleep(10 * time.Millisecond)
+
+	originalSocket, originalGh := armSocketPath, execGh
+	armSocketPath = func() string { return path }
+	execGh = func(args ...string) (string, string, error) { return "o/r\n", "", nil }
+	t.Cleanup(func() { armSocketPath, execGh = originalSocket, originalGh })
+
+	stop := captureStdout(t)
+	runErr := Run(Options{PR: "42", Agent: "claude", StateDir: t.TempDir(), Interval: 15 * time.Minute})
+	out := stop()
+
+	if runErr == nil || !strings.Contains(runErr.Error(), "arm status unknown") {
+		t.Fatalf("Run err = %v, want arm status unknown", runErr)
+	}
+	if strings.Contains(out, "runs on the host") {
+		t.Errorf("stdout = %q, want no watched line for a bare ack", out)
 	}
 }
 
 // -- #1390: Stop and Status forwarded from the sandbox -----------------------
 
+// The launch identity the control fixtures export (#1835). Every test that
+// forwards sets the three variables explicitly, so a cenci-launched agent
+// session's ambient TMUX_PANE, CENCI_TMUX_SOCKET and CENCI_LAUNCH_ID never reach
+// a request.
+const (
+	fixturePane     = "%7"
+	fixtureSocket   = "/tmp/tmux-1000/cenci"
+	fixtureLaunchID = "0123456789abcdef0123456789abcdef"
+)
+
+// setFixtureIdentity exports the fixture's identity triple.
+func setFixtureIdentity(t *testing.T) {
+	t.Helper()
+	t.Setenv("TMUX_PANE", fixturePane)
+	t.Setenv("CENCI_TMUX_SOCKET", fixtureSocket)
+	t.Setenv(sandbox.LaunchIDEnvName, fixtureLaunchID)
+}
+
 // sandboxControlFixture puts the process in forwarding mode: CENCI_SANDBOX=1,
-// the gh repo lookup answered with "o/r", and armSocketPath pointed at path.
+// the identity triple exported, the gh repo lookup answered with "o/r", and
+// armSocketPath pointed at path.
 func sandboxControlFixture(t *testing.T, path string) {
 	t.Helper()
 	t.Setenv("CENCI_SANDBOX", "1")
+	setFixtureIdentity(t)
 	originalSocket := armSocketPath
 	armSocketPath = func() string { return path }
 	t.Cleanup(func() { armSocketPath = originalSocket })
@@ -499,8 +688,9 @@ func TestStop_SandboxAckPrintsHostMessageAndWritesNoLocalState(t *testing.T) {
 	if out != "Stopped babysitting PR #42 on the host.\n" {
 		t.Errorf("stdout = %q, want %q", out, "Stopped babysitting PR #42 on the host.\n")
 	}
-	if got.PR != "42" || got.Repo != "o/r" {
-		t.Errorf("stop request = %+v, want PR=42 Repo=o/r", got)
+	want := ipc.BabysitStopRequest{PR: "42", Repo: "o/r", TmuxPane: fixturePane, TmuxSocket: fixtureSocket, LaunchID: fixtureLaunchID}
+	if got != want {
+		t.Errorf("stop request = %+v, want PR, Repo and the identity triple: %+v", got, want)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("state dir has %d entries, want 0", len(entries))
@@ -704,14 +894,78 @@ func TestStatus_SandboxStateDirIsAcceptedAndIgnored(t *testing.T) {
 	if decoded != want {
 		t.Errorf("status = %+v, want %+v", decoded, want)
 	}
-	if got != (ipc.BabysitStatusRequest{PR: "42", Repo: "o/r"}) {
-		t.Errorf("status request = %+v, want only PR=42 Repo=o/r", got)
+	if want := (ipc.BabysitStatusRequest{PR: "42", Repo: "o/r", TmuxPane: fixturePane, TmuxSocket: fixtureSocket, LaunchID: fixtureLaunchID}); got != want {
+		t.Errorf("status request = %+v, want only PR, Repo and the identity triple: %+v", got, want)
 	}
 	if strings.Contains(fmt.Sprintf("%+v", got), dir) {
 		t.Errorf("status request %+v leaked the local state dir %q", got, dir)
 	}
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Errorf("state dir has %d entries, want 0", len(entries))
+	}
+}
+
+// TestStop_StopStatusAndArmSendTheSameLaunchIdentity pins that a forwarded stop
+// and status carry exactly the identity triple forwardArm sends for the same
+// environment (#1835): one reader of TMUX_PANE, CENCI_TMUX_SOCKET and
+// CENCI_LAUNCH_ID, so the three kinds can never bind to different launches. The
+// values differ from the fixture's so a client that hard-coded them would fail.
+func TestStop_StopStatusAndArmSendTheSameLaunchIdentity(t *testing.T) {
+	const (
+		pane     = "%12"
+		socket   = "/tmp/tmux-1000/other"
+		launchID = "fedcba9876543210fedcba9876543210"
+	)
+	t.Setenv("TMUX_PANE", pane)
+	t.Setenv("CENCI_TMUX_SOCKET", socket)
+	t.Setenv(sandbox.LaunchIDEnvName, launchID)
+
+	path := tempArmSocket(t)
+	recv, err := ipc.NewEventReceiver(path)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = recv.Close() })
+	var arm ipc.ArmRequest
+	var stop ipc.BabysitStopRequest
+	var status ipc.BabysitStatusRequest
+	recv.SetArmHandler(func(req ipc.ArmRequest) ipc.ArmResponse {
+		arm = req
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
+	})
+	recv.SetBabysitStopHandler(stopWith(ipc.BabysitStopResponse{OK: true}, &stop))
+	recv.SetBabysitStatusHandler(func(req ipc.BabysitStatusRequest) ipc.BabysitStatusResponse {
+		status = req
+		return ipc.BabysitStatusResponse{OK: true, Status: &ipc.BabysitStatus{PR: 42, Repo: "o/r"}}
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	go recv.Accept(ctx)
+	time.Sleep(10 * time.Millisecond)
+	originalSocket := armSocketPath
+	armSocketPath = func() string { return path }
+	t.Cleanup(func() { armSocketPath = originalSocket })
+
+	done := captureStdout(t)
+	_, armErr := forwardArm(Options{PR: "42", Agent: "claude", Interval: 15 * time.Minute}, "o/r")
+	stopErr := stopOnHost("o/r", "42")
+	statusErr := statusOnHost("o/r", "42", true)
+	_ = done()
+	for name, err := range map[string]error{"forwardArm": armErr, "stopOnHost": stopErr, "statusOnHost": statusErr} {
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+	}
+
+	wantArm := [3]string{arm.TmuxPane, arm.TmuxSocket, arm.LaunchID}
+	if wantArm != [3]string{pane, socket, launchID} {
+		t.Fatalf("forwardArm identity = %v, want the exported triple (%q, %q, %q)", wantArm, pane, socket, launchID)
+	}
+	if got := [3]string{stop.TmuxPane, stop.TmuxSocket, stop.LaunchID}; got != wantArm {
+		t.Errorf("stop identity = %v, want forwardArm's %v", got, wantArm)
+	}
+	if got := [3]string{status.TmuxPane, status.TmuxSocket, status.LaunchID}; got != wantArm {
+		t.Errorf("status identity = %v, want forwardArm's %v", got, wantArm)
 	}
 }
 

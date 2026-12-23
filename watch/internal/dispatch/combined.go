@@ -155,8 +155,8 @@ func combinedTick(ctx context.Context, configPath string, ctrl run.Controller, m
 
 // runCombinedPass runs one dispatch pass and one reconcile pass and publishes the
 // result. stall (#1710) is the loop-owned absence tracker, nil for the test-only
-// combinedTick: only a pass given one asks dispatch for its session report, feeds
-// the tracker with it and publishes the stalled repos. The stall entries and the
+// combinedTick. Every pass uses the session report for recovery, even when
+// there is no tracker to publish stalled repos. The stall entries and the
 // reconcile badges (*windows) are separate lists merged only at publish, so the
 // badge retention below can never keep, duplicate or drop a stall entry, and the
 // start-of-pass publish carries the stalls the previous pass raised instead of
@@ -209,19 +209,15 @@ type passHalves struct {
 // runPassHalves runs the dispatch half and then the reconcile half of one combined
 // pass (#1784) and returns both halves' outcomes unpublished, so the parity tests
 // can compare a shared pass with an unshared one without reading log lines.
-// stall is the loop's absence tracker, nil when the caller keeps none; only a pass
-// given one asks dispatch for its session report. The pass-scoped observation
-// store is built here, once per call, through newPassObsFn: a pass never inherits
-// one from the pass before it.
+// The session report is always present, independent of the optional stall
+// tracker and observation cache. If dispatch stops before probing, the empty
+// report authorizes no automatic recovery on this pass.
 func runPassHalves(cfg Config, ctrl run.Controller, mut TicketMutator, out io.Writer, store ReconcileStore, stall *stallTracker) passHalves {
 	obs := newPassObsFn()
-	var report *sessionReport
-	if stall != nil {
-		report = &sessionReport{}
-	}
+	report := &sessionReport{}
 	decisions, dispatchErr := runOnce(cfg, ctrl, withPassObs(mut, obs), false, out, report, obs)
 	stall.observe(cfg, report, out)
-	result, reconcileErr := runReconcileOnce(cfg, mut, false, out, store, obs)
+	result, reconcileErr := runReconcileOnce(cfg, mut, false, out, store, obs, report)
 	return passHalves{Decisions: decisions, DispatchErr: dispatchErr, Result: result, ReconcileErr: reconcileErr}
 }
 

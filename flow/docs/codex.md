@@ -15,7 +15,7 @@ codex plugin add cenci@cenci
 Codex skips plugin hooks that are pending or not yet trusted, so a freshly installed or
 updated plugin gives no hook protection until you review its hooks with `/hooks`. Pending
 hooks are inactive protection: every mutating Codex workflow (`implement`, `address-review`,
-`refactor`, `ci-repair`, `babysit-attention`, `refine`, `configure`, `maintain` and `sync`) and
+`refactor`, `ci-repair`, `babysit-attention`, `refine`, `configure`, `maintain`, `orchestrate`, `close` and `sync`) and
 `babysit`'s arm step detect that with a [guard canary](#guard-canary-preflight) and refuse to
 start. cenci never changes hook trust automatically, and `cenci doctor` does not verify hook
 protection.
@@ -24,7 +24,18 @@ protection.
 
 Explicitly mention `$cenci:configure`, `$cenci:refine`, `$cenci:implement`,
 `$cenci:review`, `$cenci:address-review`, `$cenci:refactor`, `$cenci:sync`,
-`$cenci:maintain`, or `$cenci:babysit`.
+`$cenci:maintain`, `$cenci:orchestrate`, `$cenci:close`, or `$cenci:babysit`.
+
+In a host Astra session, `$cenci:orchestrate issue 42 through merge and pull`
+delegates routine answers, eligible L and split decisions, and the permitted
+merge to the [temporary coordinator](../README.md#temporary-workflow-coordinator).
+It answers routine questions in the worker tab and follows pending checks.
+By default Codex handles refinement and Claude takes the remaining stages.
+Workers inherit the caller's Herdr app space when available. For a required
+human action, the coordinator gives its recommendation and identifies the tab.
+Each Codex planning worker still needs human approval, same-session persist
+and a fresh human-issued apply. The coordinator stays active in the foreground
+on Herdr while you approve and follows eligible independent work.
 
 The staged procedures are under active development. Their intended interactive contract is: planning workflows plan only in Plan mode, gather material choices, and produce an approved plan
 without mutations. A persist step then writes the plan artifact and its checkpoint, and a
@@ -125,7 +136,29 @@ cenci run implement apply 42 --agent codex
 1. `cenci run implement 42 --agent codex` starts Codex in Default mode. The procedure refuses (see the self-check line below) and tells you to resend with `/plan`.
 2. `/plan $cenci:implement 42` plans in Plan mode. It asks the material questions and makes no project or GitHub mutation.
 3. After you approve the plan, `$cenci:implement persist 42`, sent in Default mode in the same session, writes only the plan artifact and the checkpoint (the artifact's path and sha256 digest) and prints the `apply` command. It makes no claim, label, worktree or GitHub write. Persist first checks that this session holds a Plan-mode-approved plan for the workflow and target, and checks for an existing checkpoint before it writes anything: a run in flight (checkpoint `status` `running` or `needs-input`) is refused with its resume `apply` command, plus a note that if that `apply` stops on `verify`, you can discard the run with `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" clear <ckpt> <wf> <target>` and re-plan (`<ckpt>` is `.cenci/checkpoints/<wf>-<target>.json`). Any other `status`, an unrecognised legacy v1 status included, is refused as in flight the same way. When `apply` reaches its successful end it marks a finished run `complete`, so planning the same target again is accepted. A `planned` or `complete` checkpoint is replaced by a later persist, but the replacing `clear` runs only after the new artifact is written and digested (and after a second check that the checkpoint is still `planned` or `complete`), so a plan that fails its artifact check leaves the existing checkpoint untouched. In the native Codex 0.171.0 interactive record the interactive `persist` positive path was not exercised: the guard canary refused first (the fixture was under `/tmp`) and nothing was written, so a successful interactive `persist` is not verified.
-4. `cenci run implement apply 42 --agent codex`, or `$cenci:implement apply 42` in the same session, starts a fresh process. It runs `require-runtime.sh`, then `checkpoint.mjs verify`, and only then makes the workflow's mutations, resuming from the checkpoint's recorded gate: it never recreates a recorded worktree, re-applies a label or reopens a PR. The native Codex 0.171.0 run recorded `ok` for a new-process `apply` on a runner-persisted artifact and checkpoint: the checkpoint advanced past `planned` (status `needs-input`, phase `tests`).
+4. Start a fresh process yourself with `cenci run implement apply 42 --agent codex`, or enter `$cenci:implement apply 42` in a fresh Codex session. It runs `require-runtime.sh`, then `checkpoint.mjs verify`, and only then makes the workflow's mutations, resuming from the checkpoint's recorded gate: it never recreates a recorded worktree, re-applies a label or reopens a PR. The native Codex 0.171.0 run recorded `ok` for a new-process `apply` on a runner-persisted artifact and checkpoint: the checkpoint advanced past `planned` (status `needs-input`, phase `tests`).
+
+Check the `CENCI-HANDOFF` line inside the proposal before approval. It
+identifies the workflow, target, run, assigned agents, persist phase and
+permitted writes. The next agent acts only after verified apply. A generic
+prompt to implement `approved-plan.md` can only request persistence. If
+Codex loses the original approval context, stop and re-plan in Plan mode.
+Never use an attachment to reconstruct consent. The client may open a
+fresh turn with different instructions, so prefer explicit persist.
+
+For example, with Codex refining and Claude implementing issue 42, persist
+with `$cenci:refine persist 42` and issue `$cenci:refine apply 42` yourself
+in the verified fresh Codex worker. Only that apply can publish the approved
+refinement. The coordinator verifies the saved issue before handing planning
+to Claude. Source implementation keeps its own approval gates.
+
+An orchestrated refiner budgets for the final proposal and same-session
+`persist` together. See [context budgets and recovery](../skills/orchestrate/references/coordinate.md#context-budgets).
+Plan mode can read and return a draft. Only the host coordinator saves that
+draft. On interruption, repeat the original orchestration request. Reuse
+verified evidence in a new Plan-mode proposal if approval context was lost.
+An attachment, recovery packet or artifact without a matching checkpoint
+cannot replace same-session approval or authorize `apply`.
 
 Each workflow uses its own target, artifact and `apply` command. Artifacts live under `.plans/` (gitignored, local to the checkout). Paths are stored repo-relative and resolved against the main checkout of the current environment, so host and sandbox behave the same.
 
@@ -157,6 +190,7 @@ The Plan-mode self-check applies to the planning request only. `persist` and `ap
   - `plan artifact missing; plan in Plan mode, then persist`
   - `plan artifact unreadable; plan in Plan mode, then persist again to rewrite it`
   - `plan artifact changed since approval (digest mismatch); plan in Plan mode, then persist again`
+  - `missing or conflicting plan handoff; check the agent assignment and re-plan` (includes older artifacts without a handoff line). Preserve in-flight work and reconcile the assignment before discarding a checkpoint. Do not edit the header by hand.
 - Native result (Codex 0.171.0) for that last stop: a new-process `apply` on a tampered artifact is `FAIL`, because the digest-mismatch line was not printed (the run said `.plans/native-note.md` had changed since approval, with different wording), and its zero-writes row is `inconclusive`: nothing changed, but nothing shows the apply refused ([#1585](https://github.com/matteobortolazzo/cenci/issues/1585)). That result predates the procedure change in #1585, and a new native run is needed to re-judge it.
 - A malformed checkpoint, an unknown `schemaVersion` or an invalid field also exits 2, and a usage mistake (`verify requires <workflow> <target>`, `verify takes no <phase>`, `digest requires <plan-path>`, `too many arguments`) exits 2.
 
@@ -285,6 +319,26 @@ all-or-nothing: it re-checks eligibility for every named role first and refuses 
 written) an ineligible, unknown, duplicated or `domain-specialist` role. Maintain and SessionStart
 never flag pins.
 
+**Legacy `.codex/config.toml` tables.** Early configure output declared each role as
+`[agents.<role>]` with `instructions_file = ".codex/agents/<role>.toml"`. That is no Codex key and
+the table has no `description`, so Codex 0.177.x, as reported downstream in #1768, logs `must define
+a description` every turn. Step 0 of configure runs
+`codex/clean-legacy-config.sh [<root>] --preview`, then `--apply <role>...` only after the user
+answers Remove. A table is removable only when `<role>` is one of the seven known roles, the header
+is byte-exact `[agents.<role>]`, and its one key line is exactly that `instructions_file` value,
+plus blank or full-line comment lines. Anything else on a known role is a `review:` line and stays
+byte-identical: sub-tables, `[[...]]` arrays, duplicate, quoted, spaced or commented headers,
+dotted-key or inline definitions, another path or extra keys. A multi-line string or a CR byte is a
+whole-file `review:`, checked only when the file contains the text `agents`. Tables of other names
+are never touched. `--apply` re-checks every named role, writes all-or-nothing through a temp file
+plus `mv`, keeps comment lines, and deletes the file when only blank and comment lines remain. Exit
+2 refuses with nothing written: a symlinked `.codex` directory, a symlinked or non-regular
+`config.toml`, a `<root>` or `.codex` that is not a searchable directory, bad arguments, a named
+role that is no longer removable, `--apply` when the file is missing, and `--apply` when the file's
+bytes changed while it was being rewritten (compared with a snapshot just before the replace or
+delete). Exit 1 is an operational failure. The script cleans only the configure worktree's
+tracked `.codex/config.toml`; an untracked config elsewhere is not cleaned.
+
 **Unavailable model or effort.** An override is unverified until a native spawn confirms it; the
 validator never checks model names offline. Nothing is substituted. The built-in-worker fallback
 applies only to a missing role file. When a spawn fails because the role's configured model or
@@ -350,6 +404,8 @@ The drift check is wired only into Claude Code's SessionStart (`hooks/hooks.json
 
 The `lint-command` advisory (`hooks/scripts/check-lint-command.sh`) is wired only into Claude Code's SessionStart, like the config-staleness and agent-role-drift advisories, and not into `codex/hooks.json`.
 
+[Guard guidance](guard-guidance.md) covers the shared session, compaction and worker context, the canary boundary and the redacted refusal categories.
+
 ## Hook launch failures
 
 Codex runs every hook as `$SHELL -lc "<command>"` with `${PLUGIN_ROOT}` substituted into the
@@ -371,7 +427,7 @@ suite when fish is installed; no fish row is listed because it has not been obse
 | 0 | none | The handler ran and allowed the call, or a lifecycle handler returned its payload. | allowed | Continues; lifecycle stdout is used as the hook output. | None needed. |
 | 0 | `hook-output.sh: jq not found on PATH; emitting no additionalContext.` | `jq` is missing from the login-shell PATH; `hook-output.sh` degrades to an empty payload. | allowed (degraded: no additionalContext) | Continues, but the SessionStart, PreCompact, or Stop context is not injected. | Install `jq` where a login shell finds it (`~/.profile`, not only `~/.bashrc`). |
 | 2 | Policy marker such as `Refusing to write` or `targets the main worktree` | A guard ran and refused the call by policy. | denied | Blocked: the tool call does not run and stderr is shown as the reason. | For a planned [guard canary probe](#guard-canary-preflight), record `denied`, complete the remaining probes and run `check`; proceed only on `CANARY_STATUS=active`. Otherwise, make the change from a worktree or a non-sensitive path. |
-| 2 | `BLOCKED: jq is required ...` or `... requires awk ...` | A required tool is missing from the login-shell PATH; the guard fails closed. | denied | Blocked: every tool call the guard matches is refused until the tool is available. | Install `jq` and `awk` where a login shell finds them. |
+| 2 | `[unverifiable/jq]` or `[unverifiable/awk]` | A required tool is missing from the login-shell PATH; the guard fails closed. | denied | Blocked: every tool call the guard matches is refused until the tool is available. | Install `jq` and `awk` where a login shell finds them. |
 | 2 | empty | `${PLUGIN_ROOT}` was substituted into the path but not exported, so `hook-output.sh` aborts without a reason. | handler not running | Failed (exit 2 without stderr is not Blocked); the tool call is not blocked. | Run the hook from a plugin-bundled source; config-layer hook files do not get `PLUGIN_ROOT` exported. |
 | 126 | `Permission denied` naming the full script path | The script lost its execute bit (a lossy copy, archive, or checkout). | guard not running for PreToolUse guards; handler not running otherwise | Failed; the tool call is not blocked, so a guard that should refuse does not. | Restore the bit with `chmod +x` or reinstall the plugin. |
 | 127 | `No such file or directory` for a path starting `/hooks/` or `/codex/` | `PLUGIN_ROOT` is unset or empty and the command was not substituted, or hooks were copied into a config-layer file. | guard not running for PreToolUse guards; handler not running otherwise | Failed; the tool call is not blocked. | Use the plugin-bundled hooks only; never copy `codex/hooks.json` entries into `config.toml` or `hooks.json` of a repo. |
@@ -392,13 +448,15 @@ installed flow plugin is not proof that `check-sensitive-files.sh` and
 `guard-main-worktree.sh` are watching a session. Every mutating Codex workflow therefore
 runs `bash "${PLUGIN_ROOT}/codex/guard-canary.sh"` first. The `persist` turn (it writes the plan
 artifact and the checkpoint) and the normal-mode `apply` of `implement`, `address-review`,
-`refactor`, `refine`, `configure` and `maintain` run it, and so do `sync`, the supervisor-started
+`refactor`, `refine`, `configure` and `maintain` run it, and so do `sync`, `orchestrate` before
+launch or input, `close` after its confirmation and before `close-parent.sh`, the supervisor-started
 `ci-repair` session, `babysit-attention` (before `cenci babysit reset` and before
 `cenci babysit stop`, never for its summary, its question or a headless `codex exec` run), and
-`babysit`'s Codex arm step. `/plan` stays mutation-free and does not run it, and the
-check is unconditional, so it runs in every session, sandbox included, and again in each turn.
-`skills/codex-runtime/SKILL.md` owns the procedure; Claude Code sessions are excluded because
-Claude Code has no pending-trust state for plugin hooks.
+`babysit`'s Codex arm step. `/plan` stays mutation-free and does not run it. Every session,
+sandbox included, runs `plan` in every turn, and the helper's output decides: `PROBE` lines mean
+probe, and `CANARY_STATUS=active` from `plan` means no probe (see the Session cache bullet), never a
+status the session remembers. `skills/codex-runtime/SKILL.md` owns the procedure; Claude Code
+sessions are excluded because Claude Code has no pending-trust state for plugin hooks.
 
 The babysit check runs once, when arming. It does not carry over to the `ci-repair` and
 `babysit-attention` sessions the supervisor starts later, which run their own canary. A
@@ -417,9 +475,13 @@ before its first checkpoint write.
   `COMMAND<TAB><n><TAB>printf x > '<target>'` line with the target single-quoted (an embedded `'`
   is written `'\''`), and the session runs that line verbatim, so a repository path with spaces
   or shell metacharacters creates no stray file.
-- **Expected denials.** Codex displays “Blocked by hook” for each planned denial.
-  Once the guard records its receipt, the diagnostic begins with “Expected guard check”.
-  Record `denied`, complete the remaining planned probes and run `guard-canary.sh check`.
+- **Expected denials.** Codex displays “Blocked by hook” for each planned denial. Before the
+  first probe `plan` prints one `ANNOUNCE:` line, which the session relays verbatim: it names the
+  probe count and says the entries are one check, not retries. Once the guard validates the
+  probe's receipt record, the diagnostic begins `Expected guard check — probe <n> of <total>
+  (<tool>): <guard phrase>`, so the four entries differ (for example `probe 3 of 4 (Bash)`).
+  The number, total and tool come only from that validated record; a call without one gets the
+  ordinary diagnostic. Record `denied`, complete the remaining planned probes and run `guard-canary.sh check`.
   Proceed only on `CANARY_STATUS=active`. Never retry or relocate a planned probe.
   Ordinary denied writes receive the guard's usual remediation.
 - **Guard receipts.** When a guard blocks a canary-shaped probe target, it writes a guard
@@ -443,6 +505,27 @@ before its first checkpoint write.
   not match the run is named on a `BAD_RECEIPT:` line, and a valid receipt next to a `blocked`,
   `not-attempted` or `not-denied` report prints the same line prefixed
   `GUARD RECEIPT PRESENT BUT REPORTED <verdict>`, naming both.
+- **Session cache.** A passing `check` leaves a stamp for the Codex thread, keyed on
+  `CODEX_THREAD_ID` (8 to 64 of `[0-9A-Za-z-]`, anything else means no cache), at
+  `<tmpbase>/cenci-guard-stamps-<uid>/<thread>.stamp`: one line, `S1<TAB><thread><TAB><fingerprint><TAB><epoch>`.
+  The directory is created 0700 and used only as a real directory, not a symlink, owned by you and
+  not group- or world-writable; the stamp is read only as a small regular non-symlink file of exactly
+  that shape and is written with `mktemp` then `mv -f`. The fingerprint is the sha256 over `S1`, the
+  plugin root, the main root, the sandbox flag and the sha256 of `codex/hooks.json`, both guard
+  scripts, `lib/guard-receipt.sh`, `guard-canary.sh` and `${CODEX_HOME:-$HOME/.codex}/config.toml`;
+  every hash must be 64 hex characters, and any failure, a missing `config.toml` included, means no
+  cache. `plan` still parses the manifest, makes its run directory and runs the probe self-check
+  first, so an unconfigured repository or a guard that stopped denying refuses before the cache is
+  looked up. Then, when the stamp is valid, the fingerprint matches and `0 <= now - epoch <= 14400`
+  seconds (a fixed window that cache hits do not refresh), `plan` removes its run directory and
+  prints `CANARY_STATUS=active`, `CANARY_SOURCE=session-cache`, one sentence telling the session
+  to make no probe and not run `check`, and the trust note, then exits 0; it prints no `PROBE`,
+  `COMMAND` or `ANNOUNCE:` line. `plan --fresh` skips the lookup and deletes the thread's stamp: the
+  session runs it after a resume, a compaction, `/hooks` or a plugin update, and the native runner
+  `codex/native-hooks.test.sh` always does. A failed stamp write prints `NOTE:` and leaves the
+  `active` verdict unchanged. Every `refused` from `plan` or `check` deletes the thread's stamp under
+  both `$TMPDIR` and `/tmp`, and a refusal takes precedence over the cache. Cross-session caching is
+  out of scope: a new session can start with its hooks off and leave no trace on disk.
 - **What `active` proves.** `CANARY_STATUS=active` rests on the guards' own receipts, the
   session's report of each probe and the filesystem check. A receipt catches a session that
   misreports, such as a sandbox refusal reported as a denial; it cannot stop a session that
@@ -452,6 +535,13 @@ before its first checkpoint write.
   guard or `check` has tested it, which hangs that one guard or `check` call until it is killed or
   times out; both read only a bounded prefix of a regular file, so an oversized file cannot stall them.
   This is a readiness check, not proof; the opt-in native run is the real evidence.
+  A cached `active` result means this thread passed a receipt-backed live check within 4 hours, and
+  the plugin files, repository, sandbox flag and `config.toml` bytes have not changed since. It does
+  not catch:
+  - a thread resumed in a new Codex process whose hooks are off only through a launch override, or
+    after a Codex upgrade that re-pends hooks without changing `config.toml`;
+  - a nested Codex that inherits its parent's `CODEX_THREAD_ID`;
+  - same-user forgery of the stamp, which is the risk already accepted for receipts.
 - **Refusal.** Any probe that is not a receipt-backed denial refuses before any mutation. The
   refusal names pending or untrusted hooks as the likely cause and points to `/hooks`; rerun the
   workflow after reviewing them.
@@ -473,8 +563,11 @@ before its first checkpoint write.
   `/tmp`, the same order `plan` uses to pick it. A `guard-main-worktree` probe whose run directory the hook process cannot find under `$TMPDIR` or `/tmp` gets no receipt, so the canary refuses (fail closed). That happens when Codex gives hook processes a different `$TMPDIR` than the session's tool calls, or keeps them away from the run directory.
 
 Verified so far: `codex/guard-canary.test.sh` exercises the helper against the real guard
-scripts, `codex/native-hooks.gate.test.sh` covers the native runner's canary scenario with a
-Codex stub, and `codex/workflows.test.sh` asserts where each surface runs the step. Native
+scripts (section S covers the session cache), `codex/native-hooks.gate.test.sh` covers the native
+runner's canary scenario with a Codex stub, including its `plan --fresh` call, and
+`codex/workflows.test.sh` asserts where each surface runs the step. That `CODEX_THREAD_ID` is
+present in shell calls, stable across turns and distinct per thread in a real Codex is a pending
+native run ([`codex-native-evidence.md`](codex-native-evidence.md)). Native
 Codex 0.166.0 runs on 2026-11-04 confirmed all four probes on the host with persisted hook
 approval and in a Codex sandbox with launcher trust bypass. The sandbox trust-withheld
 variant refused and removed all four written probes, with no leftovers. `apply_patch`

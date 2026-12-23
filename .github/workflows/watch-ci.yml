@@ -9,6 +9,12 @@ on:
 permissions:
   contents: read
 
+# A new push to a PR cancels that PR's superseded run. Pushes to main get a
+# per-commit group and are never cancelled (check-pr-concurrency.sh).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   changes:
     name: watch-changes
@@ -76,10 +82,70 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
+          # go.mod and go.sum live in watch/, not the repository root, so the
+          # action's default lookup finds no dependency file and restores no
+          # module or build cache.
+          cache-dependency-path: watch/go.sum
       - run: sudo apt-get update && sudo apt-get install -y python3-tomlkit
-      - run: go test ./...
+      # Tests need the cenci_testhooks tag (cross-package *ForTest hooks); the
+      # go build steps stay untagged to prove production code compiles without them.
+      - run: go test -tags cenci_testhooks ./...
+      - run: go build ./...
+      - run: go build -o cenci .
+      - run: ./plugin/hooks/test.sh
+      - run: ./plugin/codex/test.sh
+      - run: ./plugin/opencode/test.sh
+      - run: bash tests/reap-orphans.test.sh
+        env:
+          CENCI_BIN: ${{ github.workspace }}/watch/cenci
+
+  # The steps that need Docker, the Herdr Core download or tmux run in their own
+  # job: an infrastructure flake here (a Docker Hub 429, a failed download) is
+  # then retried with "Re-run failed jobs" for about a minute, not by repeating
+  # the long `go test ./...` in watch-test.
+  integration:
+    name: watch-integration
+    needs: changes
+    if: ${{ needs.changes.outputs.watch == 'true' }}
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: watch
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache-dependency-path: watch/go.sum
+      # Anonymous Docker Hub pulls are rate limited (429 on the token endpoint),
+      # which failed this job's Docker steps before. Pull the two base images
+      # from Google's Docker Hub mirror first and fall back to Docker Hub itself,
+      # each with a bounded retry. TestHerdrContainer then starts ubuntu:24.04
+      # with --pull=never from the local tag, and TestBuildCacheContainer builds
+      # FROM the alpine reference this step exports, so neither depends on Docker
+      # Hub being reachable when it runs.
+      - name: Pull container base images with retry
+        run: |
+          pull_base() {
+            local image="$1" source attempt
+            for source in mirror.gcr.io/library docker.io/library; do
+              for attempt in 1 2 3; do
+                if docker pull "${source}/${image}"; then
+                  PULLED_REF="${source}/${image}"
+                  return 0
+                fi
+                echo "::warning::docker pull ${source}/${image} failed (attempt ${attempt} of 3)"
+                sleep $((attempt * 5))
+              done
+            done
+            return 1
+          }
+          pull_base ubuntu:24.04 || { echo "::error::could not pull ubuntu:24.04 from any source"; exit 1; }
+          docker tag "${PULLED_REF}" ubuntu:24.04
+          pull_base alpine:latest || { echo "::error::could not pull alpine:latest from any source"; exit 1; }
+          echo "CENCI_TEST_BUILD_CACHE_BASE_IMAGE=${PULLED_REF}" >> "${GITHUB_ENV}"
       - name: Verify dependency cache survives startup-script updates
-        run: go test ./internal/sandbox/launcher -run '^TestBuildCacheContainer$' -v -count=1
+        run: go test -tags cenci_testhooks ./internal/sandbox/launcher -run '^TestBuildCacheContainer$' -v -count=1
         env:
           CENCI_TEST_BUILD_CACHE_RUNTIME: docker
       - name: Verify agent status and input through Docker and Herdr Core
@@ -89,21 +155,15 @@ jobs:
             https://releases.herdr.dev/core/0.1.23/herdr-core-linux-x86_64.tar.gz -o "${core_dir}/core.tar.gz"
           echo "c2779a183d8dae5183e08a3492b7fcb24e95d5da26386428365a884a9c02066d  ${core_dir}/core.tar.gz" | sha256sum --check
           tar -xzf "${core_dir}/core.tar.gz" -C "${core_dir}" herdr-core
-          docker pull ubuntu:24.04
-          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
-          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel)$' -v -count=1
-      - run: go build ./...
-      - run: go build -o cenci .
-      - run: ./plugin/hooks/test.sh
-      - run: ./plugin/codex/test.sh
-      - run: ./plugin/opencode/test.sh
-      - run: bash tests/reap-orphans.test.sh
-        env:
-          CENCI_BIN: ${{ github.workspace }}/watch/cenci
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel|TestHerdrCoreObservations|TestHerdrCoreReopenOrdinaryRefine)$' -v -count=1
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^TestHerdrCoreWatchCLI$' -v -count=1
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^TestHerdrCoreFleetCLI$' -v -count=1
       - name: Verify the refine reopen line on real tmux
         run: |
+          sudo apt-get update
           sudo apt-get install -y tmux
-          CENCI_TEST_REQUIRE_TMUX=1 go test ./internal/run -run '^TestReopenLineAttachesOnRealTmux$' -v -count=1
+          CENCI_TEST_REQUIRE_TMUX=1 go test -tags cenci_testhooks ./internal/run -run '^TestReopenLineAttachesOnRealTmux$' -v -count=1
 
   lint:
     name: watch-lint
@@ -118,10 +178,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.26.x'
+          cache-dependency-path: watch/go.sum
       - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: v2.10.1
           working-directory: watch
+          args: --build-tags=cenci_testhooks
 
   frontend-test:
     name: watch-frontend-test

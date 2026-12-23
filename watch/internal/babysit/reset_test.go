@@ -181,8 +181,8 @@ func spawnFixture(t *testing.T, cmd *exec.Cmd) *fixtureProc {
 	return p
 }
 
-// startOwnedFixture starts a process whose cmdline contains "babysit" and the
-// PR "42", so the real defaultProcessOwned accepts it. With ignoreTerm it
+// startOwnedFixture starts a process whose cmdline carries "babysit" and the PR
+// "42" as consecutive tokens, so the real defaultProcessOwned accepts it. With ignoreTerm it
 // ignores SIGTERM, and the helper waits until the trap is installed so a
 // signal can never beat it.
 func startOwnedFixture(t *testing.T, ignoreTerm bool) *fixtureProc {
@@ -191,11 +191,11 @@ func startOwnedFixture(t *testing.T, ignoreTerm bool) *fixtureProc {
 		t.Skip("real ownership check needs a readable procfs")
 	}
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `: > "$1"; sleep 30; :`
+	script := `: > "$2"; sleep 30; :`
 	if ignoreTerm {
 		script = `trap "" TERM; ` + script
 	}
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready))
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(ready); err == nil {
@@ -411,8 +411,8 @@ func TestReset_SaveMadeWhileSupervisorDiesSurvivesTheReset(t *testing.T) {
 
 	staged := filepath.Join(t.TempDir(), "dying-save.json")
 	ready := filepath.Join(t.TempDir(), "ready")
-	script := `trap 'cp "$2" "$3"; exit 0' TERM; : > "$1"; sleep 30 & wait`
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit-42-fixture", ready, staged, e.path))
+	script := `trap 'cp "$3" "$4"; exit 0' TERM; : > "$2"; sleep 30 & wait`
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready, staged, e.path))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(ready); err == nil {
@@ -1794,18 +1794,27 @@ func TestResetTo_RefusesWithNothingSignalledOrWrittenWhenNoTargetIsLive(t *testi
 	enrolledLive := func(cenciSock string) func(string, string) (bool, error) {
 		return func(socket, session string) (bool, error) { return socket == cenciSock && session == "main", nil }
 	}
+	// The refusal sentences are user-visible and pinned whole: the recorded
+	// target (heldPausedState) is named, never the enrolled one.
+	const (
+		choose = "pass --session <name> --tmux-socket <path> to choose the target"
+		gone   = `the recorded launch target (session "work" on /s/a) is gone and no enrolled session is live on the dedicated tmux socket; ` + choose
+		unsure = `cannot tell whether the recorded launch target (session "work" on /s/a) is live: tmux timed out; ` + choose
+	)
 	for _, tc := range []struct {
 		name       string
 		enrollment string
 		probe      func(cenciSock string) func(socket, session string) (bool, error)
+		want       string
+		wantIs     error
 	}{
-		{"no enrollment", ``, none},
-		{"legacy-mode enrollment", `{"repo":"o/r","session":"main"}`, enrolledLive},
-		{"mode-off enrollment", `{"repo":"o/r","mode":"off","session":"main"}`, enrolledLive},
-		{"enrolled session not live", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, none},
+		{"no enrollment", ``, none, gone, nil},
+		{"legacy-mode enrollment", `{"repo":"o/r","session":"main"}`, enrolledLive, gone, nil},
+		{"mode-off enrollment", `{"repo":"o/r","mode":"off","session":"main"}`, enrolledLive, gone, nil},
+		{"enrolled session not live", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, none, gone, nil},
 		{"recorded probe errors", `{"repo":"o/r","mode":"eligible-automerge","agent":"claude","session":"main"}`, func(string) func(string, string) (bool, error) {
 			return func(string, string) (bool, error) { return false, probeErr }
-		}},
+		}, unsure, probeErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sock := trustedTmuxSocket(t)
@@ -1830,6 +1839,12 @@ func TestResetTo_RefusesWithNothingSignalledOrWrittenWhenNoTargetIsLive(t *testi
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("refusal %q does not name %s", err, want)
 				}
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("refusal = %q, want it to contain %q", err, tc.want)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Errorf("refusal %q does not wrap %v", err, tc.wantIs)
 			}
 			requireStillRunning(t, p)
 			if !bytes.Equal(readFileBytes(t, e.path), stateBefore) || !bytes.Equal(readFileBytes(t, e.lock), lockBefore) {
@@ -1932,5 +1947,34 @@ func TestResetTo_ANewTargetResumesTheSupervisorsLaunches(t *testing.T) {
 	assertFlagValue(t, argv, "--tmux-socket", "/s/n")
 	if s.HoldReason != "" || s.TargetGoneTicks != 0 {
 		t.Errorf("after the resumed tick: holdReason=%q ticks=%d, want none", s.HoldReason, s.TargetGoneTicks)
+	}
+}
+
+// #1848: the re-arm takes the repository the reset already resolved, so a reset
+// makes exactly one `gh repo view`, and still starts the supervisor it always did.
+func TestReset_ReArmMakesExactlyOneRepoLookup(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateFile(t, e.path, pausedState())
+	base := execGh
+	repoLookups := 0
+	execGh = func(args ...string) (string, string, error) {
+		if len(args) > 0 && args[0] == "repo" {
+			repoLookups++
+		}
+		return base(args...)
+	}
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_ = done()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+
+	if repoLookups != 1 {
+		t.Errorf("gh repo lookups = %d, want 1", repoLookups)
+	}
+	if len(e.started) != 1 {
+		t.Errorf("supervisor starts = %d, want 1", len(e.started))
 	}
 }

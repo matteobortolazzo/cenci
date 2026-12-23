@@ -39,3 +39,18 @@ Record each run with these fields:
 - manual steps or failure
 
 Session links, QR codes and private content are never recorded here. Keep credentials and machine paths out too.
+
+## First launch vs reopen
+
+A reopen of a live run (`cenci run refine <n>` again while its run is `active`) starts no worker, so it opens no second interview. The tests assert the spawn-count and GitHub-call rows below in `watch/internal/run/remote_test.go` (`TestRemoteReopenOfAnActiveRunSpawnsNothingAndReadsNoOutcome`, for tmux and Herdr Core, with and without Remote Control); the model-turn and context-load rows follow from zero spawns. Wall time and tokens can only be measured in an installed run, so they stay open until the physical-phone proof, [#1524](https://github.com/matteobortolazzo/cenci/issues/1524).
+
+| Field | First launch | Reopen of an `active` run | Evidence |
+|---|---|---|---|
+| Spawn count | 1 | 0 | test |
+| GitHub calls (ticket-outcome reads) | 0 | 0 | test |
+| Model turns | one interview | 0 (no worker starts) | follows from 0 spawns |
+| Repeated context loads | the first load | 0 (no worker starts) | follows from 0 spawns |
+| Wall time | measured by #1524 | measured by #1524 | not measured here |
+| Tokens | measured by #1524 | measured by #1524 | not measured here |
+
+The ticket outcome is read only for a relaunch after a proven exit (one read, `previous` `finished`), never for a first launch of a new run or a reopen. Checking the origin remote is a local git read, not a GitHub call.

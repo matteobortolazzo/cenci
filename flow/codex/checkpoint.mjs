@@ -11,9 +11,11 @@
 // Every error is one `checkpoint: <file>: <problem>; <remedy>` line on stderr: no stack traces,
 // no echoed file content. Nothing is written to stdout unless the command succeeded.
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
+import { assignment, ticket, validatePlan } from "./handoff.mjs";
 
 const WORKFLOW_PHASES = {
   implement: ["planned", "worktree", "baseline", "tests", "implement", "refactor", "review", "docs", "pr"],
@@ -360,7 +362,7 @@ function readExisting(loc) {
 
 // Reads at most one byte past the cap, so a file that grows after fstat is still bounded.
 // -> the content, or null when it exceeds MAX_FILE_BYTES.
-function readCapped(fd) {
+export function readCapped(fd) {
   const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
   let total = 0;
   while (total < buffer.length) {
@@ -371,10 +373,9 @@ function readCapped(fd) {
   return total > MAX_FILE_BYTES ? null : buffer.subarray(0, total);
 }
 
-// The approved-plan artifact reader shared by `verify` and `digest`: a repo-relative regular file
-// under .plans/ of the main checkout, no symlinked component, read within the size cap.
-// -> { digest: <64 hex>, absolute }
-function readArtifact(main, rel, label) {
+// Shared by verify, digest and refinement recovery. A safe read under .plans/
+// proves neither approval nor freshness. Only verifiedPlan checks approval state.
+export function readArtifact(main, rel, label) {
   if (!validRelativePath(rel) || !rel.startsWith(".plans/")) {
     throw fail(2, label, "plan artifact path is not under .plans/", "use a repo-relative path such as .plans/<name>.md");
   }
@@ -400,7 +401,7 @@ function readArtifact(main, rel, label) {
     if (!fs.fstatSync(fd).isFile()) throw unreadable();
     const content = readCapped(fd);
     if (content === null) throw unreadable();
-    return { digest: createHash("sha256").update(content).digest("hex"), absolute };
+    return { digest: createHash("sha256").update(content).digest("hex"), absolute, content };
   } catch (err) {
     throw err instanceof Failure ? err : unreadable();
   } finally {
@@ -645,6 +646,45 @@ const out = (value) => process.stdout.write(`${JSON.stringify(value)}\n`);
 const missingState = (loc) => fail(3, loc.label, "no checkpoint found", "run init first");
 const NEEDS_FORCE = "re-run with --force to remove it";
 
+function verifiedPlan(loc, identity, monitor = false) {
+  const info = load(loc, identity);
+  if (monitor && info === null) return null;
+  if (info === null) throw fail(3, loc.label, "no checkpoint found", "no approved plan was persisted — plan in Plan mode, then persist");
+  if (info.kind === "v1") throw fail(2, loc.label, "legacy v1 checkpoint records no approved plan", "plan in Plan mode, then persist");
+  const { state } = info;
+  if (!monitor && state.status === "complete") throw fail(2, loc.label, "checkpoint is complete (terminal)", "plan in Plan mode, then persist a new plan");
+  if (state.planPath === null || state.planDigest === null) {
+    throw fail(2, loc.label, "checkpoint records no approved plan", "plan in Plan mode, then persist");
+  }
+  const artifact = readArtifact(loc.main, state.planPath, loc.label);
+  if (artifact.digest !== state.planDigest) {
+    throw fail(2, loc.label, "plan artifact changed since approval (digest mismatch)", "plan in Plan mode, then persist again");
+  }
+  try {
+    validatePlan(loc.main, state.workflow, state.target, artifact.content.toString(), monitor);
+  } catch {
+    throw fail(2, loc.label, "missing or conflicting plan handoff", "check the agent assignment and re-plan");
+  }
+  return { state, artifact };
+}
+
+// Read-only monitor: a complete refinement can release the next assignment
+// only after checking the same artifact bytes as a human apply.
+export function refinementStatus(main, id) {
+  const identity = identityFrom(["refine", id], "verify");
+  const file = `.cenci/checkpoints/refine-${id}.json`;
+  const loc = locate(file, file, identity);
+  if (main !== loc.main) throw usageError("checkout changed");
+  const result = verifiedPlan(loc, identity, true);
+  if (!result) return "missing";
+  const { state } = result;
+  if (state.planPath !== `.plans/codex/refine-${id}.md` ||
+      (state.status === "complete" && state.phase !== "apply")) {
+    throw usageError("unexpected refinement plan or phase");
+  }
+  return state.status;
+}
+
 function run(argv) {
   const { positionals, flags } = parseArgs(argv);
   const [command, rawPath, ...rest] = positionals;
@@ -664,18 +704,7 @@ function run(argv) {
   const loc = locate(rawPath, rawPath, identity);
 
   if (command === "verify") {
-    const info = load(loc, identity);
-    if (info === null) throw fail(3, loc.label, "no checkpoint found", "no approved plan was persisted — plan in Plan mode, then persist");
-    if (info.kind === "v1") throw fail(2, loc.label, "legacy v1 checkpoint records no approved plan", "plan in Plan mode, then persist");
-    const { state } = info;
-    if (state.status === "complete") throw fail(2, loc.label, "checkpoint is complete (terminal)", "plan in Plan mode, then persist a new plan");
-    if (state.planPath === null || state.planDigest === null) {
-      throw fail(2, loc.label, "checkpoint records no approved plan", "plan in Plan mode, then persist");
-    }
-    const artifact = readArtifact(loc.main, state.planPath, loc.label);
-    if (artifact.digest !== state.planDigest) {
-      throw fail(2, loc.label, "plan artifact changed since approval (digest mismatch)", "plan in Plan mode, then persist again");
-    }
+    const { state, artifact } = verifiedPlan(loc, identity);
     // A null gate means only the persist step (phase planned) is done, so work starts after it.
     const nextPhase = WORKFLOW_PHASES[state.workflow][Math.max(phaseIndex(state.workflow, state.lastCompletedGate), 0) + 1] ?? null;
     out({
@@ -748,34 +777,46 @@ function run(argv) {
     throw fail(2, loc.label, "legacy v1 checkpoint; run init to upgrade it", "checkpoint.mjs init <path> <workflow> <target> upgrades it in place");
   }
   const next = transition(info.state, command, identity.phase, meta, loc);
+  if (command === "complete" && identity.workflow === "refine" && ticket(identity.target)
+      && assignment(loc.main, identity.target, "issue", false)) {
+    const { state } = verifiedPlan(loc, identity);
+    if (state.status !== "running" || state.phase !== "apply" ||
+        next.planDigest !== state.planDigest || next.planPath !== state.planPath) {
+      throw fail(2, loc.label, "refinement apply is not running on this plan", "resume the assigned apply");
+    }
+  }
   writeAtomic(loc, next);
   out(next);
 }
 
-// A stdout failure (EPIPE) after the commit is one checkpoint: line, never a stack trace.
-let stdoutReported = false;
-process.stdout.on("error", (err) => {
-  if (stdoutReported) return;
-  stdoutReported = true;
-  const code = typeof err?.code === "string" ? printable(err.code) : "unknown";
-  process.stderr.write(`checkpoint: stdout: write failed (${code}); any checkpoint change was already committed before it\n`);
-  process.exitCode = 1;
-});
-
-const ERRNO_RE = /^E[A-Z0-9]+$/;
-
-try {
-  run(process.argv.slice(2));
-} catch (err) {
-  if (err instanceof Failure) {
-    process.stderr.write(`${err.message}\n`);
-    process.exitCode = err.exitCode;
-  } else if (typeof err?.code === "string" && ERRNO_RE.test(err.code)) {
-    const syscall = typeof err.syscall === "string" ? ` ${printable(err.syscall)}` : "";
-    process.stderr.write(`checkpoint: unexpected I/O failure (${err.code}${syscall}); no checkpoint state was reported\n`);
+function main() {
+  // A stdout failure (EPIPE) after the commit is one checkpoint: line, never a stack trace.
+  let stdoutReported = false;
+  process.stdout.on("error", (err) => {
+    if (stdoutReported) return;
+    stdoutReported = true;
+    const code = typeof err?.code === "string" ? printable(err.code) : "unknown";
+    process.stderr.write(`checkpoint: stdout: write failed (${code}); any checkpoint change was already committed before it\n`);
     process.exitCode = 1;
-  } else {
-    process.stderr.write("checkpoint: internal error; no checkpoint state was reported\n");
-    process.exitCode = 1;
+  });
+
+  const ERRNO_RE = /^E[A-Z0-9]+$/;
+
+  try {
+    run(process.argv.slice(2));
+  } catch (err) {
+    if (err instanceof Failure) {
+      process.stderr.write(`${err.message}\n`);
+      process.exitCode = err.exitCode;
+    } else if (typeof err?.code === "string" && ERRNO_RE.test(err.code)) {
+      const syscall = typeof err.syscall === "string" ? ` ${printable(err.syscall)}` : "";
+      process.stderr.write(`checkpoint: unexpected I/O failure (${err.code}${syscall}); no checkpoint state was reported\n`);
+      process.exitCode = 1;
+    } else {
+      process.stderr.write("checkpoint: internal error; no checkpoint state was reported\n");
+      process.exitCode = 1;
+    }
   }
 }
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) main();

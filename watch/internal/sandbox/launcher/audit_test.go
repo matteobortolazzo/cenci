@@ -2053,6 +2053,7 @@ func TestAudit_JSON_HasStableFieldNamesAndNeverSerializesEnvValue(t *testing.T) 
 		`"env"`, `"forwardedEnv"`, `"secret"`,
 		`"credentialSources"`, `"present"`, `"probe"`, `"applicable"`, `"staged"`,
 		`"boundaryWeakenings"`, `"option"`, `"active"`, `"effect"`,
+		`"azureCredentials"`, `"reason"`, `"remedy"`,
 		`"reseedCreds"`,
 	} {
 		if !strings.Contains(out, key) {
@@ -2655,4 +2656,137 @@ func TestAudit_LinuxDindConfig_StaysEnabled(t *testing.T) {
 	if posture.Dind.Source != DindSourceConfig {
 		t.Errorf("Dind.Source = %q, want %q", posture.Dind.Source, DindSourceConfig)
 	}
+}
+
+// -- ticket #1803: the azureCredentials decision in the audit ---------------
+
+// TestAudit_AzureCredentials_JSONCarriesTheDecisionAndNeverTheProfile is P7. The
+// audit JSON always carries an `azureCredentials` object with exactly `staged`,
+// `reason` and a one-line `remedy` that names the host config key or the build
+// command to run, and no audit output — JSON, report or explanation — contains
+// a value from the dummy Azure profile (subscription IDs, tokens, secrets).
+func TestAudit_AzureCredentials_JSONCarriesTheDecisionAndNeverTheProfile(t *testing.T) {
+	supported := azureLabels("present", azureTestBaseTag)
+	for _, tc := range []struct {
+		name       string
+		scenario   azureScenario
+		wantReason string
+		wantRemedy string
+	}{
+		{"not requested", azureScenario{grant: true, repoImage: true, labels: supported}, "not-requested", ""},
+		{"denied", azureScenario{request: true, grant: true, deny: true, repoImage: true, labels: supported}, "denied", "sandboxAzure.deniedRepositories"},
+		{"no grant", azureScenario{request: true, repoImage: true, labels: supported}, "no-grant", "sandboxAzure.repositories"},
+		{"unsupported", azureScenario{request: true, grant: true}, "capability-unsupported", "cenci sandbox build"},
+		{"unverifiable", azureScenario{request: true, grant: true, repoImage: true, labels: azureLabels("unverified", azureTestBaseTag)}, "capability-unverifiable", "cenci sandbox build"},
+		{"stale", azureScenario{request: true, grant: true, repoImage: true, labels: azureLabels("present", "000000000000")}, "capability-stale", "cenci sandbox build"},
+		{"staged", azureStageable, "staged", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newAzureHost(t)
+			h.apply(t, tc.scenario)
+			eng, _ := azureAuditEngine(t)
+
+			posture, err := eng.Audit(Options{Agent: "claude"})
+			if err != nil {
+				t.Fatalf("Audit: %v", err)
+			}
+			data, err := json.Marshal(posture)
+			if err != nil {
+				t.Fatalf("Marshal: %v", err)
+			}
+			var parsed map[string]json.RawMessage
+			if err := json.Unmarshal(data, &parsed); err != nil {
+				t.Fatalf("invalid JSON: %v", err)
+			}
+			raw, ok := parsed["azureCredentials"]
+			if !ok {
+				t.Fatalf("the audit JSON has no azureCredentials object:\n%s", data)
+			}
+			var object map[string]any
+			if err := json.Unmarshal(raw, &object); err != nil {
+				t.Fatalf("azureCredentials is not an object: %v\n%s", err, raw)
+			}
+			var keys []string
+			for k := range object {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			if want := []string{"reason", "remedy", "staged"}; !slices.Equal(keys, want) {
+				t.Errorf("azureCredentials keys = %v, want %v", keys, want)
+			}
+			staged := tc.wantReason == "staged"
+			if object["staged"] != staged || object["reason"] != tc.wantReason {
+				t.Errorf("azureCredentials = %v, want staged %v with reason %q", object, staged, tc.wantReason)
+			}
+			remedy, _ := object["remedy"].(string)
+			requireDecision(t, "audit JSON", AzureCredentialsPosture{Staged: object["staged"] == true, Reason: tc.wantReason, Remedy: remedy}, staged, tc.wantReason)
+			if tc.wantRemedy != "" && !strings.Contains(remedy, tc.wantRemedy) {
+				t.Errorf("remedy %q does not name %q", remedy, tc.wantRemedy)
+			}
+
+			requireNoAzureSentinels(t, "the audit JSON", string(data))
+			var report, explanation bytes.Buffer
+			if err := posture.WriteText(&report); err != nil {
+				t.Fatalf("WriteText: %v", err)
+			}
+			if err := posture.WriteExplanation(&explanation); err != nil {
+				t.Fatalf("WriteExplanation: %v", err)
+			}
+			requireNoAzureSentinels(t, "the audit report", report.String())
+			requireNoAzureSentinels(t, "the audit explanation", explanation.String())
+		})
+	}
+}
+
+// TestAudit_AzureCredentials_TextReportHasOneLineWithTheReasonAndRemedy covers the
+// human report: exactly one line states the blocked reason, and it carries the
+// remedy.
+func TestAudit_AzureCredentials_TextReportHasOneLineWithTheReasonAndRemedy(t *testing.T) {
+	h := newAzureHost(t)
+	h.apply(t, azureScenario{request: true, repoImage: true, labels: azureLabels("present", azureTestBaseTag)})
+	eng, _ := azureAuditEngine(t)
+
+	posture, err := eng.Audit(Options{Agent: "claude"})
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	requireDecision(t, "Audit", posture.AzureCredentials, false, "no-grant")
+	var report bytes.Buffer
+	if err := posture.WriteText(&report); err != nil {
+		t.Fatalf("WriteText: %v", err)
+	}
+
+	var lines []string
+	for _, line := range strings.Split(report.String(), "\n") {
+		if strings.Contains(line, "no-grant") {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 {
+		t.Fatalf("%d report lines name the reason no-grant, want exactly one:\n%s", len(lines), report.String())
+	}
+	if !strings.Contains(lines[0], posture.AzureCredentials.Remedy) {
+		t.Errorf("the report line %q does not carry the remedy %q", lines[0], posture.AzureCredentials.Remedy)
+	}
+}
+
+// TestAudit_AzureCredentials_RunningBasisCarriesTheCurrentDecision pins that the
+// running basis reports the decision a next launch would take, copied from the
+// planned posture the way Preferences is: the inspect data has no source for it.
+func TestAudit_AzureCredentials_RunningBasisCarriesTheCurrentDecision(t *testing.T) {
+	h := newAzureHost(t)
+	h.apply(t, azureScenario{request: true, repoImage: true, labels: azureLabels("present", azureTestBaseTag)})
+	scope := ComputeScope("claude", "", h.repo, h.home)
+	eng, _ := azureAuditEngine(t)
+	t.Setenv("FAKE_PS", scope.ContainerName+"\n")
+	t.Setenv("FAKE_OBSERVED_POSTURE", "cenci-sandbox:latest|bridge|runc||0\n"+h.repo+"::/workspace::true\n\n")
+
+	posture, err := eng.Audit(Options{Agent: "claude"})
+	if err != nil {
+		t.Fatalf("Audit: %v", err)
+	}
+	if posture.Basis != PostureBasisRunning {
+		t.Fatalf("Basis = %q, want %q for a running scoped container", posture.Basis, PostureBasisRunning)
+	}
+	requireDecision(t, "running posture", posture.AzureCredentials, false, "no-grant")
 }

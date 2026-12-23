@@ -1,5 +1,7 @@
 package watch
 
+import "slices"
+
 // StateSnapshot is the top-level message broadcast to subscribers. The daemon
 // emits one StateSnapshot per NDJSON line whenever tracked state changes.
 type StateSnapshot struct {
@@ -23,6 +25,55 @@ type StateSnapshot struct {
 	// Nil until a daemon populates it (#220), in which case the "dispatch" key
 	// is omitted entirely so pre-#219 NDJSON consumers are unaffected.
 	Dispatch *DispatchState `json:"dispatch,omitempty"`
+	// Herdr is a read-only view of the local Core and its connected machines.
+	// These observations never populate Windows, Summary or dispatch inputs.
+	// Older daemons and hosts without Herdr omit the field.
+	Herdr *HerdrView `json:"herdr,omitempty"`
+	// BabysitRecovery is the latest host recovery scan's summary (#1850), counts only
+	// here: its entries are always [] on the socket (#1937). Omitted until the first
+	// scan finishes, in a sandbox daemon and by older daemons.
+	BabysitRecovery *BabysitRecovery `json:"babysitRecovery,omitempty"`
+}
+
+// BabysitRecovery is the babysit recovery summary (#1850): the counts of the latest
+// scan's outcomes and one entry per pending or blocked PR (a recovered PR is only
+// counted). Entries is never nil. Stale says the last scan failed, timed out or is
+// overdue, so the summary is the one before it.
+//
+// On the broadcast socket Entries is always the empty array (#1937): the socket directory
+// is mounted into every sandbox, so the repos and PR numbers stay host-only. The full
+// summary, entries included, is in the host-private file under
+// $XDG_STATE_HOME/cenci/babysit-recovery, which host `cenci status` reads.
+type BabysitRecovery struct {
+	Pending   int                    `json:"pending"`
+	Recovered int                    `json:"recovered"`
+	Blocked   int                    `json:"blocked"`
+	Stale     bool                   `json:"stale,omitempty"`
+	Entries   []BabysitRecoveryEntry `json:"entries"`
+}
+
+// Equal reports whether r and o are the same summary, which is what decides that
+// nothing changed and no snapshot is broadcast. Two nil summaries are equal and a nil
+// one never equals a non-nil one. Whoever adds a field to BabysitRecovery must compare
+// it here too, or a change in it is never broadcast; TestBabysitRecovery_EqualComparesEveryField
+// fails until then.
+func (r *BabysitRecovery) Equal(o *BabysitRecovery) bool {
+	if r == nil || o == nil {
+		return r == o
+	}
+	return r.Pending == o.Pending && r.Recovered == o.Recovered && r.Blocked == o.Blocked &&
+		r.Stale == o.Stale && slices.Equal(r.Entries, o.Entries)
+}
+
+// BabysitRecoveryEntry is one pending or blocked PR of a recovery scan (#1850). Reason
+// and NextAction are fixed texts. It is carried in the host-private summary file only,
+// never on the broadcast socket (#1937).
+type BabysitRecoveryEntry struct {
+	Repo       string `json:"repo"`
+	PR         string `json:"pr"`
+	Outcome    string `json:"outcome"`
+	Reason     string `json:"reason"`
+	NextAction string `json:"nextAction"`
 }
 
 // AttentionUpdate is the reconciler's per-tick push onto the daemon's
@@ -52,6 +103,9 @@ type WindowState struct {
 	// operations use it throughout shutdown; session indexes can be reused.
 	// Empty for paneless sessions and synthetic attention entries.
 	PaneID string `json:"pane_id,omitempty"`
+	// HerdrTerminal is a local, paneless hook's optional display hint. It
+	// cannot establish ownership, select a machine or authorize an action.
+	HerdrTerminal string `json:"herdr_terminal,omitempty"`
 	// Socket is the tmux server socket the window lives on. Empty means the
 	// default server, which is also what a snapshot from an older daemon (one
 	// that predates this field) means.

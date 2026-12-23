@@ -10,7 +10,8 @@ import (
 
 // Release evidence belongs in reviewed source, never in the caller's
 // environment, the hook manifest, or an agent-provided payload. No target is
-// approved while #1683 and its #1756 observations are outstanding.
+// approved while the #1683 status feed and the native observations listed in
+// watch/docs/status-hook-evidence.md are outstanding.
 var reviewed = release{}
 
 type release struct {

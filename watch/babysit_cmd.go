@@ -143,7 +143,7 @@ func babysitAgentRefusal(agent string, has func(agent, workflow string) bool) st
 
 // babysitStatusUsage is the usage line for `cenci babysit status <pr>`,
 // printed to stderr on a malformed invocation (exit 2).
-const babysitStatusUsage = "cenci babysit status: usage: cenci babysit status <pr> [--state-dir <dir>] [--json]"
+const babysitStatusUsage = "cenci babysit status: usage: cenci babysit status <pr> [--state-dir <dir>] [--json] | cenci babysit status <pr> --require-idle --json"
 
 // runBabysitStatus implements `cenci babysit status <pr>` (#1390): one JSON
 // object describing the supervisor for the PR, read from the host state file
@@ -157,6 +157,7 @@ func runBabysitStatus(args []string) {
 	fs := flag.NewFlagSet("babysit status", flag.ExitOnError)
 	stateDir := fs.String("state-dir", "", "state directory (default: $XDG_STATE_HOME/cenci/babysit)")
 	jsonOnly := fs.Bool("json", false, "print only the JSON object on stdout, with no stderr hold line")
+	requireIdle := fs.Bool("require-idle", false, "verify absent or explicitly stopped supervision (host only, requires --json and the default state directory)")
 	if len(args) == 0 {
 		fmt.Fprintln(os.Stderr, babysitStatusUsage)
 		os.Exit(2)
@@ -168,7 +169,25 @@ func runBabysitStatus(args []string) {
 		fmt.Fprintf(os.Stderr, "cenci babysit status: PR must be a positive integer, got %q\n%s\n", pr, babysitStatusUsage)
 		os.Exit(2)
 	}
-	if err := babysit.StatusWith(pr, *stateDir, *jsonOnly); err != nil {
+	var err error
+	if *requireIdle {
+		// Reject even an explicit empty --state-dir. This check is only
+		// authoritative against the host's default supervision store.
+		overridden := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "state-dir" {
+				overridden = true
+			}
+		})
+		if !*jsonOnly || overridden {
+			fmt.Fprintln(os.Stderr, babysitStatusUsage)
+			os.Exit(2)
+		}
+		err = babysit.RequireIdle(pr)
+	} else {
+		err = babysit.StatusWith(pr, *stateDir, *jsonOnly)
+	}
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "cenci babysit status: %v\n", err)
 		os.Exit(1)
 	}

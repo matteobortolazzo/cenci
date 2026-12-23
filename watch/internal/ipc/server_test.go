@@ -185,12 +185,19 @@ func TestServer_ClientDisconnect(t *testing.T) {
 	snap := StateSnapshot{Timestamp: "now"}
 	srv.Broadcast(snap)
 
-	srv.mu.Lock()
-	count := len(srv.clients)
-	srv.mu.Unlock()
-
-	if count != 0 {
-		t.Errorf("expected 0 clients after disconnect, got %d", count)
+	// Socket I/O is asynchronous. Let the disconnect monitor run.
+	deadline := time.Now().Add(time.Second)
+	for {
+		srv.mu.Lock()
+		count := len(srv.clients)
+		srv.mu.Unlock()
+		if count == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected 0 clients after disconnect, got %d", count)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

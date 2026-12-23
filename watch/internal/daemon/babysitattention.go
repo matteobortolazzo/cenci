@@ -41,19 +41,19 @@ type babysitScan struct {
 // newDaemon leaves it, so a newDaemon-based daemon never reads the state
 // directory) or the previous scan has not been applied yet. It runs on the loop.
 func (d *Daemon) startBabysitAttention() {
-	if d.babysitHolds == nil || d.babysitInFlight {
+	if d.babysitHolds == nil {
 		return
 	}
 	holds := d.babysitHolds
-	results := d.babysitResults
-	d.babysitInFlight = true
-	d.runOffLoop(babysitScanTimeout, func(context.Context) {
-		var res babysitScan
-		// Sent in a defer so the loop's in-flight flag always clears; the channel's
-		// capacity of 1 means this never blocks, even after the loop has exited.
-		defer func() { results <- res }()
-		res.holds, res.unreadable, res.err = holds("")
-	})
+	// A failed scan carries only its error, which applyBabysitAttention reads as "keep
+	// the previous entries"; a zero babysitScan would read as "no holds" and wipe them.
+	runPass(d, babysitScanTimeout, &d.babysitInFlight, d.babysitResults,
+		func(context.Context) babysitScan {
+			var res babysitScan
+			res.holds, res.unreadable, res.err = holds("")
+			return res
+		},
+		func(err error) babysitScan { return babysitScan{err: err} })
 }
 
 // applyBabysitAttention folds one scan into the daemon's state and broadcasts when
@@ -66,14 +66,10 @@ func (d *Daemon) startBabysitAttention() {
 // remembered is replaced by each good scan's.
 func (d *Daemon) applyBabysitAttention(res babysitScan) {
 	d.babysitInFlight = false
+	logOnce(&d.babysitScanErr, res.err, "babysit-attention: scan failed, keeping the previous entries: %v")
 	if res.err != nil {
-		if msg := res.err.Error(); msg != d.babysitScanErr {
-			log.Printf("babysit-attention: scan failed, keeping the previous entries: %v", res.err)
-			d.babysitScanErr = msg
-		}
 		return
 	}
-	d.babysitScanErr = ""
 
 	seen := make(map[string]bool, len(res.unreadable))
 	for _, path := range res.unreadable {

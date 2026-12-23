@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Dependency-free drift test for the Plasma plasmoid.
+# Static checks for the Plasma widget plus optional QML JavaScript tests in Node.
 #
 # The plasmoid can't run headlessly (it needs a Plasma shell), so this asserts
 # the one thing that silently rots: every `class` the Go formatter can emit must
@@ -83,6 +83,12 @@ if grep -qE 'hasOutput\s*=\s*root\.cssClass\s*!==\s*"none"' "$WIDGET"; then
     fail=1
 else
     echo "ok   - main.qml does not gate hasOutput on cssClass"
+fi
+
+if command -v node >/dev/null 2>&1; then
+    node "$DIR/../../internal/frontend/status/testdata/session-count.mjs" "$WIDGET" || fail=1
+else
+    echo "SKIP - Node unavailable for QML session count tests"
 fi
 
 echo

@@ -1618,6 +1618,42 @@ func TestWorktreeCleanup_DoesNothingWithoutAReader(t *testing.T) {
 	fx.requireRemoved(w)
 }
 
+// A panic in the evaluate step is recovered into a zero result that removes
+// nothing, is logged through logText (no forged second line, no URL), and still
+// reaches finishWorktreeCleanup, so the next pass runs and removes the worktree.
+func TestWorktreeCleanup_PanickingEvaluationIsLoggedRemovesNothingAndLetsTheNextPassRun(t *testing.T) {
+	fx := newWTFixture(t)
+	r := fx.addRepo("alpha", "")
+	w := fx.mergedWorktree(r, 782)
+	fx.registerViaDispatch(r)
+	fx.d.worktreeListPanes = func() ([]tmux.LivePane, error) {
+		panic("boom\nforged: line https://user:secret@example.com/x")
+	}
+	logs := captureLog(t)
+
+	res := fx.evaluate()
+
+	if len(res.removable) != 0 {
+		t.Errorf("a panicking evaluation returned %d removable worktrees, want a zero result", len(res.removable))
+	}
+	if !fx.d.worktreeInFlight {
+		t.Fatal("the pass is not in flight before the loop applies its result")
+	}
+	fx.finish(res) // reaches finishWorktreeCleanup: fails if the flag stays set
+	fx.requireKept(w)
+	const want = "worktree-cleanup: evaluation failed: panic: boom forged: line <url>"
+	if !hasLine(logs.String(), want) {
+		t.Errorf("log has no sanitized %q line; log:\n%s", want, logs)
+	}
+	if strings.Contains(logs.String(), "secret") || strings.Contains(logs.String(), "\nforged") {
+		t.Errorf("the panic text reached the log unsanitized:\n%s", logs)
+	}
+
+	fx.d.worktreeListPanes = fx.panes.list
+	fx.runPass()
+	fx.requireRemoved(w)
+}
+
 // ---------------------------------------------------------------------------
 // The loop
 // ---------------------------------------------------------------------------

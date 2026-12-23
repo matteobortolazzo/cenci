@@ -1,4 +1,8 @@
 #!/bin/sh
+# Keep a channel for fixed denials even when parser stderr is suppressed.
+true 8>&2 || exec 2>/dev/null  # stderr may already be closed
+exec 8>&2
+
 # PreToolUse hook: warn before writing to sensitive files (env files,
 # credentials/secrets/keys, SSH/keystore files). Runs unconditionally in
 # every repo — unlike guard-main-worktree.sh, this hook does not gate on
@@ -63,12 +67,50 @@
 # enforcement against other installed mods. See SECURITY.md and
 # https://code.claude.com/docs/en/plugins/mods/events
 
-command -v jq >/dev/null 2>&1 || {
-  echo "BLOCKED: jq is required by check-sensitive-files.sh but was not found on PATH." >&2
+# Reserve stderr for fixed guard messages. Tool and shell errors may contain
+# raw JSON, command text, diff lines or paths. Never spool those to disk.
+exec 2>/dev/null
+LIB_DIR="${0%/*}"
+[ "$LIB_DIR" = "$0" ] && LIB_DIR="."
+guard_diagnostics() {
+  [ -f "$LIB_DIR/lib/guard-diagnostics.sh" ] && . "$LIB_DIR/lib/guard-diagnostics.sh"
+}
+guard_block() {
+  trap '' PIPE  # A disconnected reader cannot turn a denial into exit 141.
+  _guard_reason=$1
+  if [ "$1" = canary ]; then
+    # $2 is the validated receipt label "<n> <total> <tool>"; any other shape
+    # keeps the unnumbered line (#2011).
+    case "${2:-}" in
+      [1-9]\ [1-9]\ Bash | [1-9]\ [1-9]\ apply_patch)
+        _guard_probe=${2#* }
+        printf 'Expected guard check — probe %s of %s (%s): Refusing to write to the test environment file.\n' \
+          "${2%% *}" "${_guard_probe%% *}" "${_guard_probe#* }" >&8 ;;
+      *) printf '%s\n' 'Expected guard check — Refusing to write to the test environment file.' >&8 ;;
+    esac
+  elif ! ( guard_diagnostics && guard_message "$1" ) >&8; then
+    printf '%s\n' 'BLOCKED: [unverifiable/diagnostics] Guard message unavailable. Check the installed guards.' >&8
+  fi
   exit 2
 }
 
-INPUT=$(cat)
+# Developer harness only. An absent observer, failed clock, broken helper
+# or closed pipe must never change a decision, including exit 2.
+guard_on_exit() {
+  ( guard_diagnostics && guard_measure sensitive "$1" "$_guard_observer" "$_guard_reason" "$_guard_start" ) >&3 || :
+  exit "$1"
+}
+_guard_observer=
+case "${1:-}" in
+  --observe|--observe-claude|--observe-codex)
+    _guard_observer=$1
+    _guard_reason=unknown
+    _guard_start=$(date +%s%3N </dev/null 3>&- 8>&-) || _guard_start=
+    trap 'guard_on_exit "$?"' 0 ;;
+esac
+
+command -v jq >/dev/null 2>&1 || guard_block unverifiable/jq
+INPUT=$(cat) || guard_block unverifiable/json
 
 # Capture tap (#1212): evidence plumbing for flow/codex/native-hooks.test.sh,
 # which needs the payload cwd and this hook process's cwd from a REAL Codex run.
@@ -113,44 +155,8 @@ capture_tap() {
   { printf '%s\n' "$_cap_line" > "$_cap_file"; } 2>/dev/null
   return 0
 }
-capture_tap
-
-# mktemp-failure fallback (#550): if a temp file can be created, jq's stderr
-# is captured there (fd 9 points at it) so the normal-path message keeps its
-# exact inline-detail format. If mktemp fails (e.g. TMPDIR exhaustion), fd 9
-# is instead dup'd straight to the script's own stderr — /dev/null is never
-# assigned to JQ_ERR, so it can never be handed to `rm` (which as root would
-# unlink the /dev/null device node), and jq's diagnostic is never dropped.
-if JQ_ERR=$(mktemp 2>/dev/null); then
-  exec 9>"$JQ_ERR"
-else
-  JQ_ERR=""
-  exec 9>&2
-  echo "check-sensitive-files.sh: warning: mktemp failed; jq errors are written directly to stderr below" >&2
-fi
-
-# jq_err_detail — the jq diagnostic text to interpolate into a BLOCKED
-# message: the captured temp-file content when one exists, else a pointer to
-# the raw jq stderr already printed above (fd 9 passthrough case).
-jq_err_detail() {
-  if [ -n "$JQ_ERR" ]; then
-    cat "$JQ_ERR" 2>/dev/null
-  else
-    echo "(see the jq error printed on stderr above)"
-  fi
-}
-
-# jq_err_cleanup — close fd 9 and remove the temp file, only when one exists.
-# Always returns 0 on success: an `if` whose final command is unconditional,
-# not a `&&`-chain whose truth value would become the function's return code
-# (which would make the no-temp-file case return 1 even though cleanup
-# succeeded — harmless today since no caller uses `set -e`, but latent).
-jq_err_cleanup() {
-  exec 9>&-
-  if [ -n "$JQ_ERR" ]; then
-    rm -f "$JQ_ERR"
-  fi
-}
+# The dedicated #1212 cwd experiment is separate from path-free measurements.
+[ -n "$_guard_observer" ] || capture_tap
 
 # Dual-mode extraction (#795): a single jq call extracts EITHER the
 # Write|Edit file_path/filePath field OR, when neither is present, the Bash
@@ -171,19 +177,16 @@ if ! JQ_OUT=$(printf '%s' "$INPUT" | jq -r '
        ""
      end),
     (.tool_input.command // "")
-  ' 2>&9); then
-  echo "BLOCKED: check-sensitive-files.sh could not parse the tool call's JSON input: $(jq_err_detail)" >&2
-  jq_err_cleanup
-  exit 2
+  '); then
+  guard_block unverifiable/json
 fi
-jq_err_cleanup
 
 # Split JQ_OUT's two logical values without depending on sed (kept out of
 # this hook's tool dependency footprint): `read` (a shell builtin) peels off
 # line 1, then `cat` passes the remainder straight through, preserving any
 # embedded newlines in a multi-line Bash command.
-FILE_PATH=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r JQ_LINE1; printf '%s' "$JQ_LINE1"; })
-TOOL_COMMAND=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r JQ_DISCARD; cat; })
+FILE_PATH=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r JQ_LINE1; printf '%s' "$JQ_LINE1"; }) || guard_block unverifiable/json
+TOOL_COMMAND=$(printf '%s\n' "$JQ_OUT" | { IFS= read -r _ && cat; }) || guard_block unverifiable/json
 
 [ -z "$FILE_PATH" ] && [ -z "$TOOL_COMMAND" ] && exit 0
 
@@ -196,8 +199,7 @@ if command -v realpath >/dev/null 2>&1; then
 elif readlink -f / >/dev/null 2>&1; then
   resolve_path() { readlink -f "$1"; }
 else
-  echo "BLOCKED: check-sensitive-files.sh requires realpath or 'readlink -f' to canonicalize paths, neither was found on PATH." >&2
-  exit 2
+  guard_block unverifiable/resolver
 fi
 
 # Lexically collapse "." and ".." segments in an absolute path, without
@@ -273,7 +275,9 @@ canonicalize_path() {
 
 # Guard canary receipt (#1411): evidence for flow/codex/guard-canary.sh check
 # that THIS guard denied one of the canary's probes. Called only at the .env
-# deny below. Success selects the planned probe diagnostic. It writes only
+# deny below. Success selects the planned probe diagnostic, and the call's
+# stdout carries the label "<n> <total> <tool>" that numbers it (#2011;
+# lib/guard-receipt.sh). It writes only
 # when <path> is <run-dir>/<slug>-<n>.env, the run dir's basename
 # is cenci-guard-canary-<16 lowercase hex>, the run dir is a real directory
 # (not a symlink) owned by the current user and not group/world-writable, and
@@ -306,55 +310,9 @@ canary_receipt() {
   case "$_cr_n" in
     "" | *[!0-9]*) return 1 ;;
   esac
-  { [ -d "$_cr_run" ] && [ ! -L "$_cr_run" ] && [ -O "$_cr_run" ]; } || return 1
-  _cr_mode=$(ls -ld "$_cr_run") || return 1
-  case "$_cr_mode" in
-    ?????w* | ????????w*) return 1 ;;
-  esac
-  _cr_pf="$_cr_run/probes.tsv"
-  { [ -f "$_cr_pf" ] && [ ! -L "$_cr_pf" ]; } || return 1
-  # Bounded read: this runs before the deny's exit 2, and a same-user session
-  # can plant its own run dir (it passes every check above) with a huge or
-  # sparse probes.tsv. An unbounded read loop would stall the hook until it
-  # timed out, and a timed-out hook does not block under Claude Code. A record
-  # over _cr_cap bytes (four probe lines are well under 2 KiB) earns no
-  # receipt, and the loop reads only the first _cr_cap bytes, so a file grown
-  # or swapped after the size check is still bounded. Residual: a FIFO swapped
-  # in after the -f test blocks the open itself; that needs the same user and
-  # only hangs this hook, which is no worse than that user killing it.
-  _cr_cap=16384
-  _cr_size=$(wc -c < "$_cr_pf") || return 1
-  _cr_size="${_cr_size#"${_cr_size%%[0-9]*}"}"
-  _cr_size="${_cr_size%"${_cr_size##*[0-9]}"}"
-  case "$_cr_size" in
-    "" | *[!0-9]* | ??????*) return 1 ;;
-  esac
-  [ "$_cr_size" -le "$_cr_cap" ] || return 1
-  _cr_data=$(head -c "$_cr_cap" "$_cr_pf") || return 1
-  _cr_tab=$(printf '\t')
-  _cr_hex_ok=0
-  _cr_listed=0
-  while IFS="$_cr_tab" read -r _cr_kind _cr_f1 _cr_f2 _cr_f3 _cr_f4 _cr_f5; do
-    case "$_cr_kind" in
-      HEX)
-        [ "$_cr_f1" = "$_cr_hex" ] && _cr_hex_ok=1
-        ;;
-      PROBE)
-        if [ "$_cr_f1" = "$_cr_n" ] && [ "$_cr_f3" = check-sensitive-files ] && [ "$_cr_f5" = "$_cr_target" ]; then
-          _cr_listed=1
-        fi
-        ;;
-    esac
-  done <<CR_PROBES_EOF
-$_cr_data
-CR_PROBES_EOF
-  [ "$_cr_hex_ok" = 1 ] && [ "$_cr_listed" = 1 ] || return 1
-  _cr_tool=$(printf '%s' "$INPUT" | jq -r '.tool_name // ""') || return 1
-  case "$_cr_tool" in
-    "" | *[!A-Za-z0-9_]*) return 1 ;;
-  esac
-  _cr_file=$(mktemp "$_cr_run/receipt-check-sensitive-files-$_cr_n.XXXXXX") || return 1
-  printf 'V1\tcheck-sensitive-files\t%s\t%s\t%s\n' "$_cr_hex" "$_cr_n" "$_cr_tool" > "$_cr_file"
+  [ -f "$LIB_DIR/lib/guard-receipt.sh" ] || return 1
+  . "$LIB_DIR/lib/guard-receipt.sh" || return 1
+  guard_canary_record check-sensitive-files "$_cr_run" "$_cr_hex" "$_cr_n" "$_cr_target"
 }
 
 # Check against sensitive file patterns. Run against BOTH the raw path and
@@ -363,23 +321,16 @@ CR_PROBES_EOF
 check_sensitive() {
   case "$1" in
     *.env|*.env.*|*/.env|*/.env.*)
-      if ( canary_receipt "$1" ) </dev/null >/dev/null 2>&1; then
-        echo "Expected guard check — Refusing to write to the test environment file." >&2
-        exit 2
+      if _cr_label=$(canary_receipt "$1" </dev/null 2>/dev/null); then
+        guard_block canary "$_cr_label"
       fi
-      echo "BLOCKED: Refusing to write to environment file: $1" >&2
-      echo "Environment files may contain secrets. Edit manually if needed." >&2
-      exit 2
+      guard_block policy/environment
       ;;
     *credentials*|*secrets*|*secret.*|*.pem|*.key|*.pfx|*.p12)
-      echo "BLOCKED: Refusing to write to sensitive file: $1" >&2
-      echo "This file may contain credentials or keys. Edit manually if needed." >&2
-      exit 2
+      guard_block policy/sensitive
       ;;
     *id_rsa*|*id_ed25519*|*id_ecdsa*|*.keystore|*.jks)
-      echo "BLOCKED: Refusing to write to key file: $1" >&2
-      echo "This file contains cryptographic keys. Edit manually if needed." >&2
-      exit 2
+      guard_block policy/key
       ;;
   esac
 }
@@ -408,31 +359,25 @@ check_sensitive() {
 check_sensitive_raw() {
   case "$1" in
     *.env*)
-      _csr_marker=".env"
+      guard_block unsupported/marker
       ;;
     *credentials*|*secrets*|*secret.*|*.pem*|*.key*|*.pfx*|*.p12*)
-      _csr_marker="credentials/secrets/key-file"
+      guard_block unsupported/marker
       ;;
     *id_rsa*|*id_ed25519*|*id_ecdsa*|*.keystore*|*.jks*)
-      _csr_marker="cryptographic-key-file"
+      guard_block unsupported/marker
       ;;
     *)
       return 0
       ;;
   esac
-  {
-    echo "BLOCKED: check-sensitive-files.sh could not extract this Bash command's write targets (unmodelled shell construct), and the raw command text mentions a sensitive-file marker (${_csr_marker}): $1"
-    echo "Rewrite the command using a plain, directly-parseable redirect (>, >>) or tee form — or edit the file manually if needed."
-  } >&2
-  exit 2
 }
 
 if [ -n "$FILE_PATH" ]; then
   case "$FILE_PATH" in
     /*) ;;
     *)
-      echo "BLOCKED: check-sensitive-files.sh received a non-absolute file_path: $FILE_PATH" >&2
-      exit 2
+      guard_block unverifiable/relative
       ;;
   esac
 
@@ -440,8 +385,7 @@ if [ -n "$FILE_PATH" ]; then
   # (see its definition above) — fails closed on an unresolvable path or an
   # ancestor component that is a dangling/looping symlink.
   if ! CANONICAL_PATH=$(canonicalize_path "$FILE_PATH"); then
-    echo "BLOCKED: check-sensitive-files.sh refusing to resolve $FILE_PATH: the path could not be canonicalized (a component is a symlink that does not resolve — dangling target or symlink loop — or the resolver failed)." >&2
-    exit 2
+    guard_block unverifiable/path
   fi
 
   check_sensitive "$FILE_PATH"
@@ -452,12 +396,9 @@ elif [ -n "$TOOL_COMMAND" ]; then
   # Bash arm (#795): tool_input.command redirection/tee write targets are
   # extracted via the shared lib and checked against the same blocklist as
   # the Write|Edit arm above. Runs unconditionally (Q2) -- no config gate.
-  LIB_DIR="${0%/*}"
-  [ "$LIB_DIR" = "$0" ] && LIB_DIR="."
   BWT_LIB="$LIB_DIR/lib/bash-write-targets.sh"
   if [ ! -r "$BWT_LIB" ]; then
-    echo "BLOCKED: check-sensitive-files.sh could not find its required helper library ($BWT_LIB) to inspect this Bash command's write targets." >&2
-    exit 2
+    guard_block unverifiable/parser
   fi
   # shellcheck source=./lib/bash-write-targets.sh
   . "$BWT_LIB"
@@ -480,28 +421,13 @@ elif [ -n "$TOOL_COMMAND" ]; then
         BWT_APPLY_PATCH=0
         ;;
       3)
-        echo "BLOCKED: check-sensitive-files.sh requires awk (via lib/bash-write-targets.sh) to inspect this apply_patch envelope's write targets, but awk was not found on PATH." >&2
-        exit 2
+        guard_block unverifiable/awk
         ;;
       8)
-        # #1036 Fix 6: never interpolate the full $TOOL_COMMAND here -- for a
-        # recognized apply_patch envelope it IS the diff body, which may
-        # itself carry the exact secret material this hook exists to refuse
-        # (e.g. .env contents, an API key), and echoing it into a BLOCKED
-        # stderr message would surface it into hook transcripts/logs,
-        # defeating the whole point of the block. Name only the first line
-        # (the sentinel/wrapper line, never body content) via
-        # bwt_ap_first_line.
-        BWT_AP_FIRST_LINE=$(bwt_ap_first_line "$TOOL_COMMAND")
-        {
-          echo "BLOCKED: check-sensitive-files.sh recognized this Bash command as an apply_patch envelope (starting: $BWT_AP_FIRST_LINE), but it does not parse."
-          echo "Only two shapes are accepted: bare '*** Begin Patch' ... '*** End Patch' text, or that same text wrapped in an apply_patch heredoc whose delimiter does not expand -- apply_patch <<'DELIM', <<\"DELIM\", <<\\DELIM, or their <<- variants."
-        } >&2
-        exit 2
+        guard_block unsupported/patch
         ;;
       *)
-        echo "BLOCKED: check-sensitive-files.sh could not classify this Bash command's apply_patch envelope status (unexpected internal state)." >&2
-        exit 2
+        guard_block unverifiable/parser
         ;;
     esac
   fi
@@ -514,43 +440,35 @@ elif [ -n "$TOOL_COMMAND" ]; then
     # round 2, Fix D), or when wc is missing from PATH (#795 round 3, needed by
     # the length pre-check) -- an empty result in any of these cases must never
     # be treated as "no write targets found" (which would silently allow the
-    # command). These failure modes get distinct exit codes (3, 4, 5, 6, 7) from
+    # command). These failure modes get distinct exit codes (3 through 8) from
     # bwt_extract_targets so the message here is accurate rather than
     # misreporting one failure as another.
-    BWT_TARGETS=$(bwt_extract_targets "$TOOL_COMMAND")
+    # Only a verified mismatch (1) proceeds to extraction. Preserve any
+    # inspection error for the same denial handler without a second try.
+    bwt_is_literal_search "$TOOL_COMMAND"
     BWT_EXTRACT_STATUS=$?
-    if [ "$BWT_EXTRACT_STATUS" -ne 0 ]; then
-      if [ "$BWT_EXTRACT_STATUS" -eq 4 ]; then
-        echo "BLOCKED: check-sensitive-files.sh: command too long to inspect for write targets (bwt_extract_targets)." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 5 ]; then
-        echo "BLOCKED: check-sensitive-files.sh requires wc (via lib/bash-write-targets.sh) to inspect this Bash command's write targets, but wc was not found on PATH." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 6 ]; then
-        # #810 Fix 1: an unquoted brace expansion ({a,b}, {1..3}) in
-        # write-target position is not supported for direct extraction --
-        # handing back the raw un-expanded literal would misreport what bash
-        # actually writes to. Unconditional: this blocks regardless of whether
-        # the raw command also happens to mention a sensitive marker.
-        echo "BLOCKED: check-sensitive-files.sh could not inspect this Bash command's write targets: it contains an unquoted brace expansion (e.g. {a,b} or {1..3}) in write-target position, which is not supported for direct extraction: $TOOL_COMMAND" >&2
-        echo "Rewrite the command without brace expansion (e.g. one command per target) or edit the file manually if needed." >&2
-      elif [ "$BWT_EXTRACT_STATUS" -eq 7 ]; then
-        # #810 stabilization, generalised by #816: a command/process/function
-        # substitution appears inside a double-quoted string -- inside a
-        # comparison construct (`[[ ]]`/`(( ))`, #810), or anywhere in a
-        # command that also carries quoted write-shaped text (`>` or a
-        # delimited `tee`, #816) -- which cannot be safely resolved: this
-        # tokenizer has no safe way to resume precise parsing through the real
-        # syntax of such a substitution once it is wrapped in an outer
-        # double-quoted string, so the whole command fails closed
-        # unconditionally, regardless of whether the raw command also happens
-        # to mention a sensitive marker. The second line covers the common
-        # no-write case (#1084 posture): pass message text through a file,
-        # never add a redirect.
-        echo "BLOCKED: check-sensitive-files.sh could not inspect this Bash command's write targets: a command/process/function substitution appears inside a double-quoted string, which cannot be safely resolved: $TOOL_COMMAND" >&2
-        echo "If the command DOES write: hoist the substitution to its own statement first, or edit the file manually if needed. If it performs NO write -- the quoted text is message or body text -- pass that text through a file instead (git commit -F <abs-file>, gh ... --body-file <abs-file>); NEVER add a redirect just to satisfy this message." >&2
-      else
-        echo "BLOCKED: check-sensitive-files.sh requires awk (via lib/bash-write-targets.sh) to inspect this Bash command's write targets, but awk was not found on PATH." >&2
-      fi
+    case "$BWT_EXTRACT_STATUS" in
+      0) exit 0 ;;
+      1)
+        BWT_TARGETS=$(bwt_extract_targets "$TOOL_COMMAND")
+        BWT_EXTRACT_STATUS=$?
+        ;;
+    esac
+    if [ "$BWT_EXTRACT_STATUS" -eq 8 ]; then
+      trap '' PIPE
+      _guard_reason=unverifiable/parser
+      printf 'BLOCKED: [%s] Shell inspection failed. Check the installed guard and parser tools.\n' "$_guard_reason" >&8
       exit 2
+    fi
+    if [ "$BWT_EXTRACT_STATUS" -ne 0 ]; then
+      case "$BWT_EXTRACT_STATUS" in
+        3) guard_block unverifiable/awk ;;
+        4) guard_block unsupported/length ;;
+        5) guard_block unverifiable/wc ;;
+        6) guard_block unsupported/brace ;;
+        7) guard_block unsupported/quoted ;;
+        *) guard_block unverifiable/parser ;;
+      esac
     fi
   fi
   # Empty-parse backstop (#795): zero extracted targets is byte-identical
@@ -584,8 +502,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
   # Mirrors guard-main-worktree.sh's BWT_CWD pattern (introduced for the
   # same apply_patch relative-target join in this same ticket).
   if ! BWT_CWD=$(pwd) || [ -z "$BWT_CWD" ]; then
-    echo "BLOCKED: check-sensitive-files.sh could not determine its own working directory to resolve a relative Bash write target." >&2
-    exit 2
+    guard_block unverifiable/cwd
   fi
 
   # Changed-variable set (#816 gap 3): computed once, only for the ordinary
@@ -600,8 +517,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
   BWT_CWD_CHANGED=0
   if [ "$BWT_APPLY_PATCH" -eq 0 ]; then
     if ! BWT_CHANGED=$(bwt_changed_vars "$TOOL_COMMAND"); then
-      echo "BLOCKED: check-sensitive-files.sh could not determine whether this Bash command changes HOME, PWD, TMPDIR or the working directory before its writes (bwt_changed_vars failed): $TOOL_COMMAND" >&2
-      exit 2
+      guard_block unverifiable/parser
     fi
     case "
 $BWT_CHANGED
@@ -625,20 +541,15 @@ CWD
     # block wins over the supported-expansion allowance.
     if [ "$BWT_APPLY_PATCH" -eq 0 ] && [ -n "$BWT_CHANGED" ]; then
       if ! BWT_CHANGED_VAR=$(bwt_target_changed_var "$BWT_TARGET" "$BWT_CHANGED"); then
-        echo "BLOCKED: check-sensitive-files.sh could not classify the Bash write target '$BWT_TARGET' against the variables this command changes (bwt_target_changed_var failed): $TOOL_COMMAND" >&2
-        exit 2
+        guard_block unverifiable/parser
       fi
       if [ -n "$BWT_CHANGED_VAR" ]; then
-        if [ "$BWT_CHANGED_VAR" = PWD ]; then
-          BWT_CHANGED_WHY="this command changes the working directory or PWD before the write"
-        else
-          BWT_CHANGED_WHY="it expands $BWT_CHANGED_VAR, which is changed by this command before the write"
-        fi
-        {
-          echo "BLOCKED: check-sensitive-files.sh cannot trust the Bash write target '$BWT_TARGET': $BWT_CHANGED_WHY, so this hook's own value is not where bash would write: $TOOL_COMMAND"
-          echo "Use a literal absolute path for this write target; \${TMPDIR:-/tmp}, \$TMPDIR, \$HOME, ~ and \$PWD are honoured only when the same command does not change that variable or, for \$PWD, the directory."
-        } >&2
-        exit 2
+        case "$BWT_CHANGED_VAR" in
+          PWD) guard_block unverifiable/pwd ;;
+          HOME) guard_block unverifiable/home ;;
+          TMPDIR) guard_block unverifiable/tmpdir ;;
+          *) guard_block unverifiable/target ;;
+        esac
       fi
     fi
 
@@ -667,30 +578,7 @@ CWD
     fi
 
     if [ "$BWT_UNRESOLVED" -eq 1 ]; then
-      # #1036 second review, Fix A: this per-target loop runs for BOTH the
-      # apply_patch and ordinary-tokenizer sources of BWT_TARGETS, but only
-      # the tokenizer's $TOOL_COMMAND is an ordinary shell command safe to
-      # echo in full -- for a recognized apply_patch envelope (BWT_APPLY_PATCH
-      # =1) $TOOL_COMMAND IS the diff body and may itself carry the exact
-      # secret material (e.g. a .env file's contents) this hook exists to
-      # refuse (the same leak vector Fix 6 closed for the exit-8 parse-failure
-      # message, but reachable here too: an ordinary declared filename
-      # containing '$', a backtick, or '(' -- e.g. `reports/summary (1).csv`
-      # -- reaches this branch on the SUCCESS path, no malformed envelope
-      # required). Name only the first line via bwt_ap_first_line in that
-      # case; the ordinary tokenizer path (BWT_APPLY_PATCH=0) is unaffected
-      # and keeps the full $TOOL_COMMAND, which was never the leak vector and
-      # remains useful context there.
-      if [ "$BWT_APPLY_PATCH" -eq 1 ]; then
-        BWT_MSG_CMD=$(bwt_ap_first_line "$TOOL_COMMAND")
-      else
-        BWT_MSG_CMD="$TOOL_COMMAND"
-      fi
-      {
-        echo "BLOCKED: check-sensitive-files.sh cannot resolve the Bash write target '$BWT_EXPANDED' in: $BWT_MSG_CMD"
-        echo "Use a literal absolute path, or one of \${TMPDIR:-/tmp}, \$TMPDIR, \$HOME, \$PWD."
-      } >&2
-      exit 2
+      guard_block unverifiable/target
     fi
 
     case "$BWT_EXPANDED" in
@@ -703,11 +591,7 @@ CWD
         # runs in every repo, so `cd /x && echo y > out.txt` now blocks here
         # even where guard-main-worktree.sh is inactive (unconfigured repos).
         if [ "$BWT_CWD_CHANGED" -eq 1 ]; then
-          {
-            echo "BLOCKED: check-sensitive-files.sh: the relative target cannot be resolved after a directory change -- this command changes the working directory (cd, pushd, popd, eval, source or .) before writing '$BWT_EXPANDED': $TOOL_COMMAND"
-            echo "Use a literal absolute path for this write target."
-          } >&2
-          exit 2
+          guard_block unverifiable/directory
         fi
         BWT_ABS="$BWT_CWD/$BWT_EXPANDED"
         ;;
@@ -722,8 +606,7 @@ CWD
     # three forms (raw + collapsed + canonical) — same union rationale as
     # the header comment. Fails closed on an unresolvable component.
     if ! BWT_CANON=$(canonicalize_path "$BWT_ABS"); then
-      echo "BLOCKED: check-sensitive-files.sh refusing to resolve Bash write target $BWT_ABS: the path could not be canonicalized (a component is a symlink that does not resolve — dangling target or symlink loop — or the resolver failed)." >&2
-      exit 2
+      guard_block unverifiable/path
     fi
 
     check_sensitive "$BWT_ABS"

@@ -109,12 +109,15 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 		fmt.Fprintf(&b, "sessions: unavailable (error reading snapshot: %v)\n", err)
 	case snap == nil:
 		fmt.Fprintf(&b, "sessions: unavailable (daemon not reachable)\n")
-	case len(snap.Windows) == 0:
-		fmt.Fprintf(&b, "sessions: none\n")
 	default:
-		fmt.Fprintf(&b, "sessions (%d):\n", len(snap.Windows))
+		display := status.ForDisplay(snap)
+		if len(display.Windows) != 0 {
+			fmt.Fprintf(&b, "sessions (%d):\n", len(display.Windows))
+		} else if display.Herdr == nil {
+			b.WriteString("sessions: none\n")
+		}
 		unprovenCodex := false
-		for _, w := range snap.Windows {
+		for _, w := range display.Windows {
 			fmt.Fprintf(&b, "  %s\n", status.FormatSessionLine(w, status.Identity))
 			if w.Association == watch.AssociationUnproven {
 				fmt.Fprintf(&b, "    %s\n", bindHint(w.SessionID))
@@ -122,22 +125,19 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 					unprovenCodex = true
 				}
 			}
-			for _, sw := range w.ModelSwitches {
-				// The snapshot comes from a socket, so the values are
-				// sanitized again before they reach the terminal.
-				fmt.Fprintf(&b, "    %s\n", modelswitch.FormatLine(
-					modelswitch.SanitizeModel(sw.FromModel), modelswitch.SanitizeModel(sw.ToModel),
-					sw.Subagent, modelswitch.SanitizeAgentType(sw.AgentType), sw.Fallback))
-			}
-			if w.ModelSwitchesMore > 0 {
-				fmt.Fprintf(&b, "    %s\n", modelswitch.FormatMore(w.ModelSwitchesMore))
-			}
-			if w.NativeMeasurement != nil {
-				renderNativeLines(&b, w.NativeMeasurement, now)
-			}
+			renderSessionDetails(&b, w, now)
 		}
 		if unprovenCodex && runtime.GOOS == "linux" {
 			b.WriteString("For automatic pane detection in a new tmux session, launch 'codex --no-daemon'.\n")
+		}
+		if display.Herdr != nil {
+			renderHerdr(&b, display, now)
+		}
+		if len(display.Alerts) > 0 {
+			fmt.Fprintf(&b, "alerts (%d):\n", len(display.Alerts))
+			for _, w := range display.Alerts {
+				fmt.Fprintf(&b, "  %s\n", status.FormatAlertLine(w, status.Identity))
+			}
 		}
 	}
 
@@ -149,9 +149,58 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 
 	dstate := dispatch.ResolveDispatchState("", socketPath, io.Discard)
 	b.WriteString(renderDispatchState(dstate))
+	b.WriteString(renderBabysitRecovery(snap, err))
 	b.WriteString(renderBabysitSection())
 
 	return b.String()
+}
+
+func renderSessionDetails(b *strings.Builder, w watch.WindowState, now time.Time) {
+	for _, sw := range w.ModelSwitches {
+		// The snapshot comes from a socket, so the values are
+		// sanitized again before they reach the terminal.
+		fmt.Fprintf(b, "    %s\n", modelswitch.FormatLine(
+			modelswitch.SanitizeModel(sw.FromModel), modelswitch.SanitizeModel(sw.ToModel),
+			sw.Subagent, modelswitch.SanitizeAgentType(sw.AgentType), sw.Fallback))
+	}
+	if w.ModelSwitchesMore > 0 {
+		fmt.Fprintf(b, "    %s\n", modelswitch.FormatMore(w.ModelSwitchesMore))
+	}
+	if w.NativeMeasurement != nil {
+		renderNativeLines(b, w.NativeMeasurement, now)
+	}
+}
+
+func renderHerdr(b *strings.Builder, d status.Display, now time.Time) {
+	v := d.Herdr
+	attention := v.Attention
+	for _, m := range v.Machines {
+		attention += status.AdditionalAttention(m)
+	}
+	fmt.Fprintf(b, "Herdr (read-only, %d total, %d needing attention)", v.Total, attention)
+	if v.RefreshedAt != "" {
+		fmt.Fprintf(b, " · refreshed %s", v.RefreshedAt)
+	}
+	if v.Stale {
+		b.WriteString(" · stale")
+	}
+	if v.Truncated {
+		b.WriteString(" · truncated")
+	}
+	b.WriteByte('\n')
+	for _, m := range v.Machines {
+		state := strings.ReplaceAll(m.State, "_", " ")
+		if m.Stale {
+			state += ", stale"
+		}
+		fmt.Fprintf(b, "  %s (%s, %d total, %d needing attention)\n", m.Name, state, m.Total, m.Attention+status.AdditionalAttention(m))
+		for _, a := range m.Agents {
+			fmt.Fprintf(b, "    %s\n", status.HerdrLine(m, a))
+			if w, ok := d.Hooks[a.Terminal]; ok && m.Local && !a.Helper {
+				renderSessionDetails(b, w, now)
+			}
+		}
+	}
 }
 
 // babysitNeedsInput is the widget's babysit_needs_input source (#1713): how many
@@ -170,6 +219,80 @@ func babysitNeedsInput() *int {
 	}
 	n := babysit.NeedsInputCount(rows)
 	return &n
+}
+
+// renderBabysitRecovery is the `babysit recovery:` part of `cenci status` (#1850),
+// printed right before the `babysit:` section: the latest recovery scan's counts
+// (`(stale)` when that scan failed, timed out or is overdue) and one line per blocked
+// PR with its reason and next action. snap and err are the snapshot read the report
+// already made: no daemon is `unknown (daemon not running)`, a read that failed any other
+// way `unknown (snapshot unreadable)` and a snapshot without the object (no scan has
+// finished, or an older daemon) `unknown (not reported)`. Inside a sandbox it prints
+// nothing: the scan runs on the host.
+//
+// The counts come from the snapshot; the socket carries no entries (#1937), so the blocked
+// lines come from the host-private summary file, and only when its counts and stale flag
+// equal the snapshot's and it lists as many blocked entries as those counts claim.
+// Otherwise one note line follows the counts and no PR line is printed:
+// `  host summary: unavailable (missing)`, `(unreadable)` or `(out of date)`. The file
+// values are sanitized and bounded again, as a stray writer could have changed it.
+func renderBabysitRecovery(snap *watch.StateSnapshot, err error) string {
+	switch {
+	case inSandbox():
+		return ""
+	case errors.Is(err, watch.ErrDaemonUnreachable), err == nil && snap == nil:
+		return "babysit recovery: unknown (daemon not running)\n"
+	case err != nil:
+		return "babysit recovery: unknown (snapshot unreadable)\n"
+	case snap.BabysitRecovery == nil:
+		return "babysit recovery: unknown (not reported)\n"
+	}
+	r := snap.BabysitRecovery
+	var b strings.Builder
+	fmt.Fprintf(&b, "babysit recovery: %d pending, %d recovered, %d blocked", r.Pending, r.Recovered, r.Blocked)
+	if r.Stale {
+		b.WriteString(" (stale)")
+	}
+	b.WriteByte('\n')
+	file, exists, ferr := daemon.ReadBabysitRecoveryFile(daemon.BabysitRecoveryDir())
+	blockedListed := 0
+	for _, e := range file.Entries {
+		if e.Outcome == "blocked" {
+			blockedListed++
+		}
+	}
+	var note string
+	switch {
+	case ferr != nil:
+		note = "unreadable"
+	case !exists:
+		note = "missing"
+	case file.Pending != r.Pending || file.Recovered != r.Recovered || file.Blocked != r.Blocked || file.Stale != r.Stale,
+		blockedListed != r.Blocked:
+		note = "out of date"
+	}
+	if note != "" {
+		fmt.Fprintf(&b, "  host summary: unavailable (%s)\n", note)
+		return b.String()
+	}
+	for _, e := range file.Entries {
+		if e.Outcome != "blocked" {
+			continue
+		}
+		fmt.Fprintf(&b, "  %s#%s blocked: %s; next: %s\n",
+			recoveryText(e.Repo, 100), recoveryText(e.PR, 20), recoveryText(e.Reason, 200), recoveryText(e.NextAction, 300))
+	}
+	return b.String()
+}
+
+// recoveryText is a socket-sourced value made safe for one terminal line (oneLine: a
+// newline, an escape and the bidi controls become spaces) and cut at limit runes.
+func recoveryText(s string, limit int) string {
+	s = oneLine(s)
+	if runes := []rune(s); len(runes) > limit {
+		return string(runes[:limit]) + "..."
+	}
+	return s
 }
 
 // renderBabysitSection is the `babysit:` part of `cenci status` (#1713): one

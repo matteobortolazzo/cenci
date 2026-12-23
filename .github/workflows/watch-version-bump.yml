@@ -6,8 +6,17 @@ on:
     # install.sh is a root file, but the watch release is the only one that
     # publishes it (signed) as a release asset, and the piped installer
     # re-execs that asset — so an installer fix must cut a watch release or
-    # it never reaches a default install (#1410 sat unshipped this way).
-    paths: ['watch/**', 'install.sh']
+    # it never reaches a default install (#1410 sat unshipped this way). The
+    # same holds for install/lib/*.sh: each module is signed and published as
+    # an install-lib-<name>.sh release asset that install.sh loads from the
+    # same ref (#1947), so a module-only change must cut a release too.
+    paths: ['watch/**', 'install.sh', 'install/**']
+  # The host installs every plugin from a signed Watch release. Wait for
+  # the other bump to push its manifests before taking the snapshot.
+  workflow_run:
+    workflows: ['flow — Version Bump', 'sandbox — Version Bump']
+    types: [completed]
+    branches: [main]
   # Manual trigger so a release can be cut without a watch/install.sh change
   # (e.g. to ship a fix that landed before this trigger existed).
   workflow_dispatch:
@@ -22,7 +31,13 @@ permissions:
 
 jobs:
   bump:
-    if: github.actor != 'github-actions[bot]' || github.event_name == 'workflow_dispatch'
+    if: >-
+      (github.event_name == 'push' && github.actor != 'github-actions[bot]') ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch'))
     uses: ./.github/workflows/plugin-version-bump.yml
     with:
       plugin-name: cenci-watch

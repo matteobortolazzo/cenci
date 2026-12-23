@@ -915,7 +915,9 @@ canary_variant() {
         CODEX_MODE_ARGS=(--dangerously-bypass-approvals-and-sandbox)
     fi
 
-    plan_out="$(cd "${WT}" && bash "${CANARY_SH}" plan 2>&1)"
+    # --fresh (#2012): this is the live evidence run, so it must never be answered
+    # by a session-cache stamp of the invoking Codex thread (and clears that stamp).
+    plan_out="$(cd "${WT}" && bash "${CANARY_SH}" plan --fresh 2>&1)"
     plan_rc=$?
     run_dir=""
     if [[ "${plan_rc}" -eq 0 ]]; then

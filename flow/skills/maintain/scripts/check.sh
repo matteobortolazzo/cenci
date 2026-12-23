@@ -13,6 +13,17 @@
 #   check.sh --advisory          repository-read-only static checks; JSON is
 #                                 emitted on stdout and executable/network
 #                                 checks are explicitly skipped
+#   check.sh --skip-gate        do not execute the gateCommand; record the
+#                                 gate-command check as "skip" (never "pass")
+#                                 with a message that another job owns the gate
+#                                 run. Combines with any mode, on either side of
+#                                 --changed <f> ...; every other check is
+#                                 unaffected. For a caller whose CI run already
+#                                 executes the identical gate elsewhere (CI's
+#                                 flow-maintenance job when flow-test runs the
+#                                 same flow/scripts/run-checks.sh) -- never a
+#                                 default, and never to be passed when no other
+#                                 job runs the gate (docs/health-gates.md)
 #   check.sh --report-file PATH  atomically write JSON to PATH instead of the
 #                                 default .cenci/maintain-report.json
 #   check.sh --write              regenerate marker-bounded generated sections
@@ -109,6 +120,7 @@ MODE_STRICT=0
 MODE_CHANGED=0
 MODE_WRITE=0
 MODE_ADVISORY=0
+SKIP_GATE=0
 REPORT_FILE=""
 CHANGED_FILES=()
 
@@ -146,6 +158,10 @@ parse_args() {
         ;;
       --advisory)
         MODE_ADVISORY=1
+        shift
+        ;;
+      --skip-gate)
+        SKIP_GATE=1
         shift
         ;;
       --report-file)
@@ -2255,6 +2271,7 @@ CONFIG_SCHEMA=(
   'lazyboards.testCommand|string' 'lazyboards.testKey|string'
   'planning|object' 'planning.autonomy|string'
   'refinement|object' 'refinement.autonomy|string'
+  'refinement.contextBudget|number'
   'refinement.confirmBeforeApply|boolean' 'refinement.automerge|string'
   'security|object' 'security.sensitivePaths|array' 'security.sensitivePaths[]|string'
   'security.sensitivePathExemptions|array' 'security.sensitivePathExemptions[]|string'
@@ -2488,6 +2505,8 @@ main() {
   is_relevant pipeline-state-ignored && check_pipeline_state_ignored
   if [[ "$MODE_ADVISORY" -eq 1 ]]; then
     add_result gate-command "(repo)" skip "advisory mode skips executable gate commands" ""
+  elif [[ "$SKIP_GATE" -eq 1 ]]; then
+    add_result gate-command "(repo)" skip "gateCommand not executed here (--skip-gate): another job in this run owns the gate run" ""
   elif [[ "$PROJECT_PATHS_OK" -ne 1 ]]; then
     add_result gate-command "(repo)" skip "unsafe configured project paths prevent gate execution" ""
   else

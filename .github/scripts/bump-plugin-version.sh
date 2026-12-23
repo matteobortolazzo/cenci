@@ -5,7 +5,7 @@
 # workflow (ticket #743).
 #
 # Reads PLUGIN_NAME, PLUGIN_JSON_PATHS, MARKETPLACE_NAME, TAG_PREFIX,
-# DISPATCH_WORKFLOW, ORIGINAL_SHA, GITHUB_REPOSITORY and the optional
+# DISPATCH_WORKFLOW, BUNDLE_ONLY, ORIGINAL_SHA, GITHUB_REPOSITORY and the optional
 # PUSH_RETRIES from the environment only. Nothing is `${{ }}`-interpolated
 # into this script's body — the same rule resolve-release-version.sh (#626)
 # established — so no workflow input can inject shell source here.
@@ -43,6 +43,7 @@ set -uo pipefail
 : "${ORIGINAL_SHA:?bump-plugin-version.sh: ORIGINAL_SHA is required}"
 : "${GITHUB_REPOSITORY:?bump-plugin-version.sh: GITHUB_REPOSITORY is required}"
 DISPATCH_WORKFLOW="${DISPATCH_WORKFLOW:-}"
+BUNDLE_ONLY="${BUNDLE_ONLY:-false}"
 PUSH_RETRIES="${PUSH_RETRIES:-5}"
 
 MARKETPLACE_JSON=".claude-plugin/marketplace.json"
@@ -52,26 +53,24 @@ die() {
   exit 1
 }
 
-# --- Skip guard: is the triggering commit already this plugin's release? ---
-# Matched as a literal prefix, so another plugin's release commit landing in
-# the same push never suppresses this plugin's bump.
-LAST_MSG="$(git log -1 --pretty=format:"%s" "$ORIGINAL_SHA")" \
-  || die "could not read the triggering commit ${ORIGINAL_SHA}"
-case "$LAST_MSG" in
-  "chore(release): ${PLUGIN_NAME}/v"*)
+# workflow_run's SHA is the default branch tip, which can be unrelated to
+# the plugin that triggered it. Bundle refreshes always use a Watch patch.
+BUMP="patch"
+if [[ "$BUNDLE_ONLY" == true ]]; then
+  [[ "$TAG_PREFIX" == watch && "$DISPATCH_WORKFLOW" == watch-release.yml ]] ||
+    die "bundle refresh requires the Watch release workflow"
+else
+  COMMITS="$(git log -1 --pretty=format:"%s%n%b" "$ORIGINAL_SHA")" \
+    || die "could not read the triggering commit ${ORIGINAL_SHA}"
+  if [[ "$COMMITS" == "chore(release): ${PLUGIN_NAME}/v"* ]]; then
     echo "Triggering commit is already a ${PLUGIN_NAME} release commit, skipping"
     exit 0
-    ;;
-esac
-
-# --- Bump type, classified from the triggering commit only -----------------
-COMMITS="$(git log -1 --pretty=format:"%s%n%b" "$ORIGINAL_SHA")" \
-  || die "could not read the triggering commit ${ORIGINAL_SHA}"
-BUMP="patch"
-if echo "$COMMITS" | grep -qiE '^feat!:|^[a-z]+\(.*\)!:|^BREAKING[ -]CHANGE:'; then
-  BUMP="major"
-elif echo "$COMMITS" | grep -qiE '^feat(\(|:)'; then
-  BUMP="minor"
+  fi
+  if echo "$COMMITS" | grep -qiE '^feat!:|^[a-z]+\(.*\)!:|^BREAKING[ -]CHANGE:'; then
+    BUMP="major"
+  elif echo "$COMMITS" | grep -qiE '^feat(\(|:)'; then
+    BUMP="minor"
+  fi
 fi
 
 # --- Attempt loop: each pass re-derives the bump from the live tip ---------
@@ -100,6 +99,22 @@ while [ "$attempt" -le "$PUSH_RETRIES" ]; do
   # arithmetic below silently produce a nonsense version and tag.
   if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     die "${SOURCE_JSON} has a non-semver .version: '${VERSION}'"
+  fi
+  if [[ "$BUNDLE_ONLY" == true ]]; then
+    # A Watch push can win after checkout. Its tag follows the push in
+    # a separate API call, so allow a short delay for visibility.
+    tag="refs/tags/watch/v${VERSION}"
+    for delay in 1 2 4 8 0; do
+      git fetch --quiet origin "$tag:$tag" && break
+      [[ "$delay" != 0 ]] || die "cannot fetch the current Watch tag $tag"
+      sleep "$delay"
+    done
+    if git diff --quiet "$tag" HEAD -- "$MARKETPLACE_JSON"; then
+      echo "Marketplace already included in $tag"
+      exit 0
+    elif [[ $? != 1 ]]; then
+      die "cannot compare the marketplace with $tag"
+    fi
   fi
   MAJOR="${VERSION%%.*}"
   REST="${VERSION#*.}"

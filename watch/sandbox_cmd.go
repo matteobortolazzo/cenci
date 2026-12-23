@@ -2,11 +2,14 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
@@ -47,6 +50,9 @@ func runSandboxGroup(args []string) {
 		runSandboxLs(rest)
 	case "stop":
 		runSandboxStop(rest)
+	case "watch-launch":
+		// Hidden (#1884): the detached watchdog a Herdr launch starts for itself.
+		runSandboxWatchLaunch(rest)
 	default:
 		fmt.Fprintf(os.Stderr, "cenci sandbox: unknown subcommand %q\n", verb)
 		os.Exit(2)
@@ -352,8 +358,16 @@ func runSandboxUpdatePlugins(args []string) {
 	agent := fs.String("agent", "claude", "agent whose plugins to update (claude or codex; OpenCode is temporarily disabled)")
 	name := fs.String("name", "", "sandbox instance name")
 	all := fs.Bool("all", false, "refresh plugins in every running sandbox container on the host")
+	// The installer passes this requirement explicitly so an older binary
+	// rejects the command before touching any plugin cache. The guard is
+	// mandatory for direct calls too.
+	requireIdle := fs.Bool("require-idle-codex", true, "require Codex to be idle before replacing hooks (always enforced)")
 	_ = fs.Parse(args)
 	rejectExtraArgs("update-plugins", fs)
+	if !*requireIdle {
+		fmt.Fprintln(os.Stderr, "cenci sandbox update-plugins: cannot disable the Codex hook guard")
+		os.Exit(2)
+	}
 
 	var agentSet, nameSet bool
 	fs.Visit(func(f *flag.Flag) {
@@ -459,6 +473,40 @@ func runSandboxReapOrphans(args []string) {
 	rejectExtraArgs("reap-orphans", fs)
 
 	if err := launcher.ReapOrphans(os.Stdout, os.Stderr); err != nil {
+		os.Exit(1)
+	}
+}
+
+// runSandboxWatchLaunch implements the hidden `cenci sandbox watch-launch
+// --runtime R --container C --launch-id ID --pid N [--start S]` (#1884). The
+// launcher starts it detached (setsid, no terminal) right before a Herdr
+// attach; it waits until pid N (the launcher, by then the runtime client) is
+// gone and then kills that launch in the container (launcher.WatchLaunch).
+// It is not listed in the usage text: nothing but the launcher calls it.
+// Invalid arguments exit 2 before any runtime call; a failed kill exits 1.
+func runSandboxWatchLaunch(args []string) {
+	fs := flag.NewFlagSet("sandbox watch-launch", flag.ContinueOnError)
+	var w launcher.LaunchWatch
+	fs.StringVar(&w.Runtime, "runtime", "", "container runtime of the launch (docker or podman)")
+	fs.StringVar(&w.Container, "container", "", "sandbox container of the launch")
+	fs.StringVar(&w.LaunchID, "launch-id", "", "the launch's CENCI_LAUNCH_ID")
+	fs.IntVar(&w.PID, "pid", 0, "the process whose exit ends the launch")
+	fs.StringVar(&w.Start, "start", "", "that process's start time")
+	if err := fs.Parse(args); err != nil {
+		os.Exit(2)
+	}
+	rejectExtraArgs("watch-launch", fs)
+	// The terminal it was started from hangs up when it closes: that is the
+	// event being watched, never a reason to stop. SIGTERM stops a watch that
+	// is still waiting; a kill attempt already in progress finishes first.
+	signal.Ignore(syscall.SIGHUP)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+	defer stop()
+	if err := launcher.RunWatchLaunch(ctx, w, launcher.WatchOptions{}); err != nil {
+		fmt.Fprintf(os.Stderr, "cenci sandbox watch-launch: %v\n", err)
+		if launcher.IsWatchUsageError(err) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }

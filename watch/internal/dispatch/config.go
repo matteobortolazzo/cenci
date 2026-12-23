@@ -12,6 +12,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/config"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 )
 
 // QuietHours is a local-clock window in which no dispatch happens. StartHour ==
@@ -247,14 +248,14 @@ const (
 // "dispatch" block) is present.
 func DefaultConfig() Config {
 	return Config{
-		ConcurrencyCap:         capacity.DefaultMachineCap,
+		ConcurrencyCap:         setupdefaults.DefaultHostCapacity,
 		MemoryHeadroom:         defaultMemoryHeadroom,
 		OOMRetryBudget:         defaultOOMRetryBudget,
 		OOMBackoff:             defaultOOMBackoff,
 		SessionMissingPasses:   defaultSessionMissingPasses,
 		NeedInputThreshold:     1,
 		PlanStalenessTolerance: 5,
-		DefaultAgent:           "claude",
+		DefaultAgent:           setupdefaults.DefaultAgent,
 		GracePeriod:            5 * time.Minute,
 		RetryBudget:            2,
 		ApplyRetryBudget:       3,

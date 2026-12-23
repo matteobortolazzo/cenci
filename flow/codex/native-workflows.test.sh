@@ -1407,6 +1407,7 @@ ho_persist() {
     mkdir -p "${HO_REPO}/.plans" || return 1
     {
         printf '%s\n' '---' 'version: 1' 'mode: ticketless' "slug: ${HO_SLUG}" 'status: planned' 'approval: human' '---' ''
+        (cd "${HO_REPO}" && node "${FLOW_DIR}/skills/orchestrate/scripts/route.mjs" header implement "${HO_SLUG}") || return 1
         printf '%s\n' '## Ticket Details' 'Ticketless task: append the line `native` to NOTES.md.' ''
         printf '%s\n' '## Implementation Plan' '### Summary' 'Append one line, `native`, to NOTES.md.' ''
         printf '%s\n' '### Files to Modify' '- `NOTES.md`: append the line `native`.' ''

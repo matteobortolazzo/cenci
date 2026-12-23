@@ -21,7 +21,7 @@ Guidance for testing code that branches on ambient process/container state (e.g.
 
 **Rule**: Any test asserting a `cenci close` decision must run the binary with `XDG_STATE_HOME` pointed at an empty temp directory (`close_test.go`'s `emptyStateHome(t)` helper). Isolating pre-existing tests that exercise the *un-guarded* path matters as much as isolating the new guard tests. The same reasoning applies inside `internal/daemon`, whose default guard reads the same directory — `newTestDaemon` disables it outright.
 
-`cenci status` and `cenci widget-json` read the same directory (#1713): `status` prints a `babysit:` section and `widget-json` carries `babysit_needs_input`, both from `babysit.List("")` with no override. A test that runs either one (the binary, or `renderHumanStatus`/`babysitNeedsInput` in-process) must therefore set `XDG_STATE_HOME` to an empty or fixture temp directory, or a developer's real supervisors change the output. It must also clear `CENCI_SANDBOX` (`t.Setenv("CENCI_SANDBOX", "")`, or `CENCI_SANDBOX=` in a child's environment) unless it is the test of the sandbox line: in the container-based dev sandbox the ambient `CENCI_SANDBOX=1` makes `status` print `babysit: host only` and drops the widget key, so a test written for the host path passes or fails without reaching it. `status_test.go`'s binary harness sets both; assert the section or key by name, not only the absence of an error.
+`cenci status` and `cenci widget-json` read the same directory (#1713): `status` prints a `babysit:` section and `widget-json` carries `babysit_needs_input`, both from `babysit.List("")` with no override. A test that runs either one (the binary, or `renderHumanStatus`/`babysitNeedsInput` in-process) must therefore set `XDG_STATE_HOME` to an empty or fixture temp directory, or a developer's real supervisors change the output. It must also clear `CENCI_SANDBOX` (`t.Setenv("CENCI_SANDBOX", "")`, or `CENCI_SANDBOX=` in a child's environment) unless it is the test of the sandbox line: in the container-based dev sandbox the ambient `CENCI_SANDBOX=1` makes `status` print `babysit: host only` and drops the widget key, so a test written for the host path passes or fails without reaching it. `status_helpers_test.go` sets both (its binary harness `runNativeStatus` passes them to the child, and `isolateBabysitState` calls `t.Setenv` for each); assert the section or key by name, not only the absence of an error.
 
 ## File-persisted fixture state isolation
 
@@ -35,10 +35,14 @@ Real-Git fixtures that compare complete filesystem snapshots must disable both
 `maintenance.auto` and `gc.auto` before the first Git operation, including setup
 of bare origins, and carry those settings into child commands. Automatic
 maintenance can outlive a fixture's commit or push and remove
-`.git/objects/maintenance.lock` during a no-write assertion. Use the shared
-`wtGitConfigEnv` pattern in `worktrees_cmd_test.go`; keep the complete snapshot
-assertions, and use real maintenance/GC pressure plus enabled positive controls
-to verify the fixture stays stable.
+`.git/objects/maintenance.lock` during a no-write assertion. The rule also
+covers fixtures that backdate or break worktree records (for example a
+`gitdir` pointing at a missing path): a detached `git worktree prune` started
+by maintenance removes such a record before the test reads it (#1990). Use the
+shared `wtGitConfigEnv` pattern in `worktrees_cmd_test.go`; a second user is
+`isolateGit` in `internal/worktreeclean/fixtures_test.go`. Keep the complete
+snapshot assertions, and use real maintenance/GC pressure plus enabled positive
+controls to verify the fixture stays stable.
 
 ## Ambient config-dir isolation via XDG_CONFIG_HOME
 

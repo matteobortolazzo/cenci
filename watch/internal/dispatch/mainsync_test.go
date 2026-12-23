@@ -488,6 +488,7 @@ exec "%s" "$@"
 // credential-helper / git-remote-https grandchild could stall a dispatch
 // pass indefinitely even though git itself finished.
 func TestExecGit_HungGrandchildHoldingStdout_ReturnsWithinWaitDelay(t *testing.T) {
+	setGitCallWaitDelay(t, shortGhWaitDelay)
 	shimDir := t.TempDir()
 	script := "#!/bin/sh\n(sleep 30 &) \nexit 0\n"
 	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o755); err != nil {
@@ -506,11 +507,11 @@ func TestExecGit_HungGrandchildHoldingStdout_ReturnsWithinWaitDelay(t *testing.T
 	if err == nil {
 		t.Fatalf("execGit returned nil error; expected the documented WaitDelay-forced-close error")
 	}
-	if elapsed > 20*time.Second {
-		t.Fatalf("execGit took %v, want it to return well within gitTimeout thanks to WaitDelay (~%v)", elapsed, gitWaitDelay)
+	if elapsed > 10*time.Second {
+		t.Fatalf("execGit took %v, want it to return well within gitTimeout thanks to WaitDelay (~%v)", elapsed, gitCallWaitDelay)
 	}
-	if elapsed < gitWaitDelay {
-		t.Fatalf("execGit returned in %v, faster than gitWaitDelay (%v) -- test may not be exercising the intended lingering-grandchild path", elapsed, gitWaitDelay)
+	if elapsed < gitCallWaitDelay {
+		t.Fatalf("execGit returned in %v, faster than the WaitDelay (%v) -- test may not be exercising the intended lingering-grandchild path", elapsed, gitCallWaitDelay)
 	}
 }
 
@@ -990,6 +991,7 @@ done`)
 		// shim) so the earlier symbolic-ref/rev-parse probes still resolve
 		// for real -- exercising the same forced-close path syncMain would
 		// hit on a genuinely hung `git fetch origin`.
+		setGitCallWaitDelay(t, shortGhWaitDelay)
 		mainSyncGitEnv(t)
 		local, _ := initOriginAndLocal(t)
 
@@ -1024,8 +1026,8 @@ exec "%s" "$@"
 		if result.AutonomyRef != "" {
 			t.Errorf("AutonomyRef = %q, want \"\" (fetch never actually completed)", result.AutonomyRef)
 		}
-		if elapsed > 20*time.Second {
-			t.Fatalf("syncMain took %v, want it to return well within gitTimeout thanks to WaitDelay (~%v)", elapsed, gitWaitDelay)
+		if elapsed > 10*time.Second {
+			t.Fatalf("syncMain took %v, want it to return well within gitTimeout thanks to WaitDelay (~%v)", elapsed, gitCallWaitDelay)
 		}
 	})
 }
@@ -1312,6 +1314,7 @@ func TestExecGitSeparate_HungGrandchildHoldingStdout_ReturnsWithinWaitDelay(t *t
 		outText = "answer on stdout"
 		errText = "noise on stderr"
 	)
+	setGitCallWaitDelay(t, shortGhWaitDelay)
 	shimDir := t.TempDir()
 	script := fmt.Sprintf("#!/bin/sh\necho %q\necho %q >&2\n(sleep 30 &) \nexit 0\n", outText, errText)
 	if err := os.WriteFile(filepath.Join(shimDir, "git"), []byte(script), 0o755); err != nil {
@@ -1329,11 +1332,11 @@ func TestExecGitSeparate_HungGrandchildHoldingStdout_ReturnsWithinWaitDelay(t *t
 	if err == nil {
 		t.Fatalf("execGitSeparate returned nil error; expected the documented WaitDelay-forced-close error")
 	}
-	if elapsed > 20*time.Second {
-		t.Fatalf("execGitSeparate took %v, want it to return well within gitTimeout thanks to WaitDelay (~%v)", elapsed, gitWaitDelay)
+	if elapsed > 10*time.Second {
+		t.Fatalf("execGitSeparate took %v, want it to return well within gitTimeout thanks to WaitDelay (~%v)", elapsed, gitCallWaitDelay)
 	}
-	if elapsed < gitWaitDelay {
-		t.Fatalf("execGitSeparate returned in %v, faster than gitWaitDelay (%v) -- test may not be exercising the intended lingering-grandchild path", elapsed, gitWaitDelay)
+	if elapsed < gitCallWaitDelay {
+		t.Fatalf("execGitSeparate returned in %v, faster than the WaitDelay (%v) -- test may not be exercising the intended lingering-grandchild path", elapsed, gitCallWaitDelay)
 	}
 	if stdout != outText {
 		t.Errorf("stdout = %q, want %q", stdout, outText)

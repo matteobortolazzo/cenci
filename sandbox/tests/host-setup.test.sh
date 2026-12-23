@@ -11,6 +11,10 @@ trap 'rm -rf "$WORK"' EXIT
 sed '/^# ------------------------------------------------------------------- main ----/,$d' "$ROOT/install.sh" >"$WORK/functions.sh"
 # shellcheck source=/dev/null
 source "$WORK/functions.sh"
+# say/ok/warn/fail live in the library module (#1947), which install.sh's loader
+# would normally source; the output state and clear_progress come from functions.sh.
+# shellcheck source=/dev/null
+source "$ROOT/install/lib/output.sh"
 export HOME="$WORK/home"
 export CODEX_HOME="$WORK/custom-codex"
 export CLAUDE_CONFIG_DIR="$HOME/custom-claude"

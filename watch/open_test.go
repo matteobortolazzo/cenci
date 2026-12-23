@@ -2,6 +2,7 @@ package main_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -5312,4 +5313,434 @@ func TestOpenAttach_LimitsProbeTimesOut_NoWarningAndAttachContinues(t *testing.T
 		t.Errorf("a timed-out probe must print no warning; got:\n%s", strings.Join(remedy, "\n"))
 	}
 	attachLine(t, callLogLines(t, callLog))
+}
+
+// -- ticket #1803: Azure staging needs a host grant and a compatible image ------
+
+// azureAttachMarker is what the fixture's runtime prints when it receives the
+// final interactive attach (`exec -it ...`). The attach replaces the cenci
+// process with the runtime, so the marker lands in the same combined stream as
+// the launcher's own stderr, in order: anything the launcher printed before the
+// attach precedes it.
+const azureAttachMarker = "ATTACH-REACHED"
+
+// azureOpenFixture is the black-box host for the Azure staging tests: a
+// repository with the given .cenci/config.json, the scripted docker wrapped so
+// an attach prints azureAttachMarker, and a fixture home that holds a full dummy
+// ~/.azure profile and the fleet config path.
+type azureOpenFixture struct {
+	repo, home, callLog string
+	env                 []string
+}
+
+// newAzureOpenFixture builds the fixture. With running set, the repository's
+// container is scripted as already running and compatible, so `cenci open`
+// takes the attach path; otherwise it creates the container.
+func newAzureOpenFixture(t *testing.T, repoConfig string, running bool) azureOpenFixture {
+	t.Helper()
+	repo := configuredRepoEnv(t, repoConfig)
+	fakeDir := t.TempDir()
+	callLog := filepath.Join(fakeDir, "calls.txt")
+	wrapper := "#!/bin/sh\n" +
+		"case \"$*\" in\n" +
+		"'exec -it '*) printf '%s\\n' " + azureAttachMarker + " ;;\n" +
+		"esac\n" +
+		"exec \"$0.real\" \"$@\"\n"
+	// Both runtimes are written so podman-first detection can never escape to a
+	// real one on a host that has it.
+	for _, rt := range []string{"docker", "podman"} {
+		writeScriptedRuntime(t, fakeDir, rt+".real", callLog)
+		exectest.WriteExecutable(t, filepath.Join(fakeDir, rt), wrapper)
+	}
+	writeFakeTmux(t, fakeDir)
+	env, home, socketDir := openTestEnv(t, fakeDir, writeAssetFixture(t))
+	if running {
+		env = append(env,
+			"FAKE_PS="+containerNameFor(repo)+"\n",
+			"FAKE_INSPECT_LABEL=detached",
+			"FAKE_INSPECT_MOUNTS=/workspace::/workspace\n/home/dev::/home/dev\n"+socketDir+"::/run/user/1000/cenci\n",
+			"FAKE_CONTAINER_ENV="+defaultPluginsContainerEnv,
+		)
+	}
+	for name, body := range map[string]string{
+		"azureProfile.json":              `{"subscriptions":[{"id":"00000000-subscription-sentinel-1803"}]}`,
+		"msal_token_cache.json":          `{"RefreshToken":{"secret":"msal-refresh-token-sentinel-1803"}}`,
+		"service_principal_entries.json": `[{"client_secret":"service-principal-secret-sentinel-1803"}]`,
+	} {
+		if err := os.MkdirAll(filepath.Join(home, ".azure"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, ".azure", name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return azureOpenFixture{repo: repo, home: home, callLog: callLog, env: env}
+}
+
+// grant writes the host-only sandboxAzure block the launcher reads.
+func (fx azureOpenFixture) grant(t *testing.T, repositories, denied []string) {
+	t.Helper()
+	body := `{"sandboxAzure":{"repositories":` + jsonStringList(t, repositories) + `,"deniedRepositories":` + jsonStringList(t, denied) + `}}`
+	writeFleetConfigFixture(t, fx.home, body)
+}
+
+// jsonStringList renders items as a JSON array, an empty one for nil.
+func jsonStringList(t *testing.T, items []string) string {
+	t.Helper()
+	if items == nil {
+		items = []string{}
+	}
+	body, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body)
+}
+
+// open runs `cenci open` in the repository and returns its combined output, in
+// stream order, with the exit code.
+func (fx azureOpenFixture) open(t *testing.T) (output string, exitCode int) {
+	t.Helper()
+	cmd := exec.Command(binaryPath, "open")
+	cmd.Env = fx.env
+	cmd.Dir = fx.repo
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		exitErr, ok := err.(*exec.ExitError)
+		if !ok {
+			t.Fatalf("run cenci open: %v", err)
+		}
+		exitCode = exitErr.ExitCode()
+	}
+	return string(out), exitCode
+}
+
+func linesContaining(output, sub string) []string {
+	var out []string
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, sub) {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+// requireNoAzureStaging asserts the create argv of the run carries no Azure
+// staging mount and the `none` reuse label.
+func requireNoAzureStaging(t *testing.T, fx azureOpenFixture) {
+	t.Helper()
+	createLine, ok := findLineWithPrefix(callLogLines(t, fx.callLog), "run --name ")
+	if !ok {
+		t.Fatalf("expected a container create, got calls:\n%s", strings.Join(callLogLines(t, fx.callLog), "\n"))
+	}
+	if strings.Contains(createLine, "host-azure-creds") || strings.Contains(createLine, ".azure/") {
+		t.Errorf("the create argv stages Azure credentials although the decision is not staged:\n%s", createLine)
+	}
+	if !strings.Contains(createLine, "--label cenci-sand.azure-staging=none") {
+		t.Errorf("the create argv does not carry --label cenci-sand.azure-staging=none:\n%s", createLine)
+	}
+}
+
+// TestOpen_AzureRequestedButNotStaged_PrintsOneNoteBeforeAttach is the black-box
+// P11 (and the user-visible half of the P8 reproduction): a repository that sets
+// `sandbox.azure: true` while staging is blocked prints exactly one stderr line
+// naming the reason and its remedy, and prints it before the agent is attached.
+func TestOpen_AzureRequestedButNotStaged_PrintsOneNoteBeforeAttach(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		grant      bool
+		wantReason string
+		wantRemedy string
+	}{
+		{"no host grant", false, "no-grant", "sandboxAzure.repositories"},
+		{"granted, but the shared image has no Azure CLI", true, "capability-unsupported", "cenci sandbox build"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, false)
+			if tc.grant {
+				fx.grant(t, []string{fx.repo}, nil)
+			}
+
+			out, code := fx.open(t)
+			if code != 0 {
+				t.Fatalf("open: exit %d\n%s", code, out)
+			}
+
+			notes := linesContaining(out, tc.wantReason)
+			if len(notes) != 1 {
+				t.Fatalf("%d output lines name the reason %q, want exactly one:\n%s", len(notes), tc.wantReason, out)
+			}
+			if !strings.Contains(notes[0], tc.wantRemedy) {
+				t.Errorf("the note %q does not carry the remedy %q", notes[0], tc.wantRemedy)
+			}
+			note, attach := strings.Index(out, notes[0]), strings.Index(out, azureAttachMarker)
+			if attach < 0 {
+				t.Fatalf("the attach was never reached:\n%s", out)
+			}
+			if note > attach {
+				t.Errorf("the note was printed after the attach:\n%s", out)
+			}
+			for _, s := range []string{"00000000-subscription-sentinel-1803", "msal-refresh-token-sentinel-1803", "service-principal-secret-sentinel-1803"} {
+				if strings.Contains(out, s) {
+					t.Errorf("the output carries the Azure profile value %q", s)
+				}
+			}
+			requireNoAzureStaging(t, fx)
+		})
+	}
+}
+
+// TestOpen_AzureNoteIsSilentWhenDeniedOrNotRequested is the other half of P11: a
+// denied repository prints nothing, so a tool-only repository can opt out of the
+// note, and a repository that never requested Azure has nothing to report.
+func TestOpen_AzureNoteIsSilentWhenDeniedOrNotRequested(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		repoConfig string
+		deny       bool
+	}{
+		{"denied", `{"sandbox":{"azure":true}}`, true},
+		{"not requested", `{}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, tc.repoConfig, false)
+			var denied []string
+			if tc.deny {
+				denied = []string{fx.repo}
+			}
+			fx.grant(t, []string{fx.repo}, denied)
+
+			out, code := fx.open(t)
+			if code != 0 {
+				t.Fatalf("open: exit %d\n%s", code, out)
+			}
+
+			if !strings.Contains(out, azureAttachMarker) {
+				t.Fatalf("the attach was never reached, so the silence proves nothing:\n%s", out)
+			}
+			for _, word := range []string{"no-grant", "denied", "capability-", "sandboxAzure"} {
+				if strings.Contains(out, word) {
+					t.Errorf("the output mentions %q although there is nothing to report:\n%s", word, out)
+				}
+			}
+			requireNoAzureStaging(t, fx)
+		})
+	}
+}
+
+// keptCopiesLaunchPaths are the two pre-attach call sites of the kept-copies
+// warning: the attach path (the repository's container is already running) and
+// the create path (the container is created, then the readiness wait runs).
+var keptCopiesLaunchPaths = []struct {
+	name    string
+	running bool
+}{
+	{"attach to a running container", true},
+	{"create a new container", false},
+}
+
+// keptCopiesLaunchMarkerContent is what the fixture's runtime answers for the
+// seeded-marker read. The launcher must never print it.
+const keptCopiesLaunchMarkerContent = "MARKER-CONTENT-SENTINEL-1804"
+
+// TestOpen_AzureKeptCopiesMarker_PrintsOneWarningBeforeAttach is the black-box
+// P15 on both call sites: the grant is withdrawn (none was ever given here) and
+// the home volume holds the marker, so `cenci open` prints exactly one
+// kept-copies line naming both recoveries before the attach, then attaches.
+func TestOpen_AzureKeptCopiesMarker_PrintsOneWarningBeforeAttach(t *testing.T) {
+	for _, path := range keptCopiesLaunchPaths {
+		t.Run(path.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
+			fx.env = append(fx.env, "FAKE_AZURE_SEEDED_MARKER="+keptCopiesLaunchMarkerContent)
+
+			out, code := fx.open(t)
+			if code != 0 {
+				t.Fatalf("open: exit %d\n%s", code, out)
+			}
+
+			warnings := linesContaining(out, "earlier grant")
+			if len(warnings) != 1 {
+				t.Fatalf("%d output lines name the kept copies, want exactly one:\n%s", len(warnings), out)
+			}
+			for _, want := range []string{"Warning:", "`az logout`", "~/.azure/.cenci-host-seeded", "`cenci sandbox prune --volumes`"} {
+				if !strings.Contains(warnings[0], want) {
+					t.Errorf("the warning %q does not name %q", warnings[0], want)
+				}
+			}
+			warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)
+			if attach < 0 {
+				t.Fatalf("the attach was never reached:\n%s", out)
+			}
+			if warning > attach {
+				t.Errorf("the warning was printed after the attach:\n%s", out)
+			}
+			if strings.Contains(out, keptCopiesLaunchMarkerContent) {
+				t.Errorf("the output carries the container-written marker content:\n%s", out)
+			}
+			requireKeptCopiesStatusOnlyProbe(t, fx)
+		})
+	}
+}
+
+// requireKeptCopiesStatusOnlyProbe asserts, from the fake runtime's call log,
+// that the launch looked at the seeded marker exactly once and only through
+// `test -f` as the entrypoint (false for a device, FIFO or directory, and it
+// never opens the file), never through `cat`: the marker path is
+// container-controlled, so its content must never be read.
+func requireKeptCopiesStatusOnlyProbe(t *testing.T, fx azureOpenFixture) {
+	t.Helper()
+	var probes []string
+	for _, line := range callLogLines(t, fx.callLog) {
+		if strings.Contains(line, ".cenci-host-seeded") {
+			probes = append(probes, line)
+		}
+	}
+	if len(probes) != 1 {
+		t.Fatalf("%d runtime calls name the seeded marker, want exactly 1:\n%s", len(probes), strings.Join(probes, "\n"))
+	}
+	if !strings.Contains(probes[0], " --entrypoint /usr/bin/test ") || !strings.HasSuffix(probes[0], " -f /home/dev/.azure/.cenci-host-seeded") || strings.Contains(probes[0], "/bin/cat") {
+		t.Errorf("the marker call %q is not a `test -f` probe", probes[0])
+	}
+}
+
+// TestOpen_AzureKeptCopiesMarkerAbsent_PrintsNoWarning is the other half of P15
+// on both call sites: with no marker in the home volume, a launch prints no
+// kept-copies line and attaches.
+func TestOpen_AzureKeptCopiesMarkerAbsent_PrintsNoWarning(t *testing.T) {
+	for _, path := range keptCopiesLaunchPaths {
+		t.Run(path.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
+
+			out, code := fx.open(t)
+			if code != 0 {
+				t.Fatalf("open: exit %d\n%s", code, out)
+			}
+
+			if !strings.Contains(out, azureAttachMarker) {
+				t.Fatalf("the attach was never reached, so the silence proves nothing:\n%s", out)
+			}
+			if lines := linesContaining(out, "earlier grant"); len(lines) != 0 {
+				t.Errorf("the output names kept copies although there is no marker:\n%s", out)
+			}
+			if lines := linesContaining(out, ".cenci-host-seeded"); len(lines) != 0 {
+				t.Errorf("the output names the marker although there is none:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestOpen_AzureKeptCopiesMarkerReadFailed_WarnsDistinctlyAndStillAttaches is
+// the black-box P23 on both call sites: a marker probe the runtime could not even
+// attempt (exit 125) or that died like a killed process (exit 137) prints a
+// warning distinct from the kept-copies one, and the launch still attaches.
+// "Could not look" is never shown as "nothing to report".
+func TestOpen_AzureKeptCopiesMarkerReadFailed_WarnsDistinctlyAndStillAttaches(t *testing.T) {
+	for _, exit := range []string{"125", "137"} {
+		for _, path := range keptCopiesLaunchPaths {
+			t.Run("exit "+exit+", "+path.name, func(t *testing.T) {
+				fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, path.running)
+				fx.env = append(fx.env,
+					"FAKE_AZURE_SEEDED_MARKER="+keptCopiesLaunchMarkerContent,
+					"FAKE_AZURE_SEEDED_MARKER_EXIT="+exit,
+				)
+
+				out, code := fx.open(t)
+				if code != 0 {
+					t.Fatalf("open: exit %d, want the launch to go on\n%s", code, out)
+				}
+
+				warnings := linesContaining(out, "could not read the Azure seeded-copies marker")
+				if len(warnings) != 1 {
+					t.Fatalf("%d output lines report the failed marker read, want exactly one:\n%s", len(warnings), out)
+				}
+				if !strings.HasPrefix(warnings[0], "Warning:") {
+					t.Errorf("the read-failure line %q is not a Warning:", warnings[0])
+				}
+				if lines := linesContaining(out, "earlier grant"); len(lines) != 0 {
+					t.Errorf("a failed read was reported as kept copies:\n%s", out)
+				}
+				warning, attach := strings.Index(out, warnings[0]), strings.Index(out, azureAttachMarker)
+				if attach < 0 {
+					t.Fatalf("the launch did not attach after the failed read:\n%s", out)
+				}
+				if warning > attach {
+					t.Errorf("the read-failure warning was printed after the attach:\n%s", out)
+				}
+				if strings.Contains(out, keptCopiesLaunchMarkerContent) {
+					t.Errorf("the output carries the container-written marker content:\n%s", out)
+				}
+				requireKeptCopiesStatusOnlyProbe(t, fx)
+			})
+		}
+	}
+}
+
+// TestOpen_ReuseRefusedWhenTheAzureStagingLabelDiffers is the black-box P9: a
+// running container whose cenci-sand.azure-staging label differs from the
+// current decision (here: none, because the host has not granted the repository)
+// is refused with the `cenci sandbox stop <container>` remedy and never attached
+// to; a matching container is reused, which keeps the refusal from being a
+// fixture that always fails.
+func TestOpen_ReuseRefusedWhenTheAzureStagingLabelDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		label       string
+		wantRefused bool
+	}{
+		{"created staged, now none", "staged", true},
+		{"unrecognized label", "maybe", true},
+		{"created none, still none", "none", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, true)
+			fx.env = append(fx.env, "FAKE_AZURE_STAGING="+tc.label)
+			container := containerNameFor(fx.repo)
+
+			out, code := fx.open(t)
+			lines := callLogLines(t, fx.callLog)
+
+			if !tc.wantRefused {
+				if code != 0 {
+					t.Fatalf("a matching container was refused: exit %d\n%s", code, out)
+				}
+				if !strings.Contains(out, azureAttachMarker) {
+					t.Errorf("the matching container was not attached to:\n%s", out)
+				}
+				return
+			}
+			if code != 1 {
+				t.Fatalf("exit %d, want 1 for a mismatched container\n%s", code, out)
+			}
+			if !strings.Contains(out, "cenci sandbox stop "+container) {
+				t.Errorf("the refusal does not name the remedy 'cenci sandbox stop %s':\n%s", container, out)
+			}
+			if anyLineContains(lines, "exec -it") || strings.Contains(out, azureAttachMarker) {
+				t.Errorf("a refused container still received an agent session; calls:\n%s", strings.Join(lines, "\n"))
+			}
+			if _, created := findLineWithPrefix(lines, "run --name "); created {
+				t.Errorf("a refused reuse must not create a replacement container; calls:\n%s", strings.Join(lines, "\n"))
+			}
+		})
+	}
+}
+
+// TestOpen_MalformedAzureGrant_Exits1NamingTheHostConfigBeforeAnyRuntimeCall is
+// the launch half of P21: a malformed host sandboxAzure block hard-fails a
+// repository that requests Azure with the file named, before the runtime is
+// touched (#632).
+func TestOpen_MalformedAzureGrant_Exits1NamingTheHostConfigBeforeAnyRuntimeCall(t *testing.T) {
+	fx := newAzureOpenFixture(t, `{"sandbox":{"azure":true}}`, false)
+	writeFleetConfigFixture(t, fx.home, `{"sandboxAzure":{"repositories":"not-an-array"}}`)
+
+	out, code := fx.open(t)
+
+	if code != 1 {
+		t.Fatalf("exit %d, want 1 for a malformed sandboxAzure block\n%s", code, out)
+	}
+	if want := filepath.Join(fx.home, ".config", "cenci", "config.json"); !strings.Contains(out, want) {
+		t.Errorf("the error does not name the host config file %q:\n%s", want, out)
+	}
+	if lines := callLogLines(t, fx.callLog); len(lines) != 0 {
+		t.Errorf("expected no runtime calls once the grant read hard-fails, got:\n%s", strings.Join(lines, "\n"))
+	}
 }

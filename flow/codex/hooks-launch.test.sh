@@ -82,7 +82,7 @@ fi
 # TMPDIR would widen the guards' allowlist and GIT_* would redirect git; the
 # suite must run with neither. GITHUB_REPOSITORY is cleared for parity with the
 # other hook suites.
-unset TMPDIR GITHUB_REPOSITORY GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+unset TMPDIR GITHUB_REPOSITORY "${!GIT_@}" GREP_OPTIONS RIPGREP_CONFIG_PATH
 unset BASH_ENV ENV ZDOTDIR CLAUDE_PLUGIN_ROOT
 
 # Not under /tmp: the guards allowlist /tmp/* paths, which would make every
@@ -532,11 +532,15 @@ add_payload patch-sensitive sensitive apply_patch "${PATCH_NAMES}" "${CMD_PATCH_
 add_payload patch-main main apply_patch "${PATCH_NAMES}" "${CMD_PATCH_MAIN}"
 add_payload patch-allow allow apply_patch "${PATCH_NAMES}" "${CMD_PATCH_ALLOW}"
 add_payload patch-chars allow apply_patch "${PATCH_NAMES}" "${CMD_PATCH_CHARS}"
+add_payload bash-quoted-search allow Bash "${BASH_NAMES}" "grep -n 'tee' ${CONF}/.env.example"
+add_payload bash-search-descriptor allow Bash "${BASH_NAMES}" "rg 'find' ${CONF}/README.md 2>&1"
+add_payload bash-search-sensitive sensitive Bash "${BASH_NAMES}" "rg '.env' README.md 2>&1 > ${WT}/.env"
+add_payload bash-search-main main Bash "${BASH_NAMES}" "rg 'awk' README.md 2>&1 > ${CONF}/AGENTS.md"
 
-if [[ "${PL_N}" -eq 8 ]]; then
+if [[ "${PL_N}" -eq 12 ]]; then
     pass
 else
-    fail "expected 8 guard payloads, built ${PL_N}"
+    fail "expected 12 guard payloads, built ${PL_N}"
 fi
 
 # Index of the plain Bash allow payload: reused by the launch-failure fixtures
@@ -691,7 +695,7 @@ h_base_rc() {
 
 # Restricted PATHs: genuinely missing tools, not exit-127 shims (a shim leaves
 # `command -v jq` succeeding, so the guard would take its JSON-parse-failure
-# path instead of its real "jq is required" path).
+# path instead of its real "unverifiable/jq" path).
 FARM_BASH="${FARMS_DIR}/no-bash"
 FARM_JQ="${FARMS_DIR}/no-jq"
 FARM_AWK="${FARMS_DIR}/no-awk"
@@ -833,12 +837,10 @@ for i in "${!H_CMD[@]}"; do
         farm="${rest#*:}"
         exec_handler "${i}" "restricted:${farm}" codex "${cwd}" "${stdin}" export "${FLOW_DIR}"
         observe "(${tag}) ${tool} missing from PATH: ${label}"
-        case "${tag}" in
-            f) tool_sig='jq is required' ;;
-            *) tool_sig='requires awk' ;;
-        esac
+        tool_sig="[unverifiable/${tool}]"
         if [[ "${H_EVENT[i]}" == PreToolUse ]]; then
-            if [[ "${R_RC}" == 2 && "${R_CLASS}" == denied-fail-closed ]] && grep -qF -- "${tool_sig}" "${OUT}/stderr"; then
+            if [[ "${R_RC}" == 2 && "${R_CLASS}" == denied-fail-closed &&
+                  "${R_ERR1}" == "BLOCKED: ${tool_sig} "*"Restore ${tool} "* ]]; then
                 pass
             else
                 fail "(${tag}) ${label}: guard without ${tool} must fail closed (exit 2, reason '${tool_sig}') (rc=${R_RC}, ${R_CLASS}, stderr='${R_ERR1}')"

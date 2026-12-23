@@ -64,8 +64,10 @@ curl -fsSL https://raw.githubusercontent.com/matteobortolazzo/cenci/main/install
 ```
 
 The bootstrap downloads the latest release's installer and signature bundle,
-verifies them with cosign, then runs the verified installer. Verification failure
-stops installation. The initial bootstrap itself is fetched over HTTPS from main.
+verifies them with cosign, then runs the verified installer. That installer then
+downloads its library module from the same release and verifies it the same way
+before sourcing it. Verification failure stops installation. The initial bootstrap
+itself is fetched over HTTPS from main.
 
 ### Review your setup
 
@@ -90,16 +92,29 @@ installs all detected desktop widgets. No unattended run creates the system-wide
 
 ### Optional: verify before executing any downloaded script
 
-If you prefer to verify the installer before running even the bootstrap, use:
+If you prefer to verify the installer before running even the bootstrap, run the
+block below as written. It first creates and enters a fresh empty temporary directory
+(inside a subshell, so a failed `mktemp` or any failed step stops it and leaves your
+shell where it was), because a sibling `install/lib` that you own would be sourced
+without being verified. The installer trusts such a sibling only when it is owned by
+you, is not world-writable and is not a symlink (group-writable is accepted), and an
+empty directory guarantees there is none to trust; a lone downloaded `install.sh`
+first resolves the latest release, verifies that release's installer with cosign and
+re-runs it, and that installer then downloads and verifies its own library module.
 
 ```bash
-curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
-curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
-cosign verify-blob --bundle install.sh.bundle \
-  --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
-  --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
-  install.sh
-bash install.sh
+(
+  set -e
+  dir="$(mktemp -d)"
+  cd "$dir"
+  curl -fsSL -o install.sh https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh
+  curl -fsSL -o install.sh.bundle https://github.com/matteobortolazzo/cenci/releases/latest/download/install.sh.bundle
+  cosign verify-blob --bundle install.sh.bundle \
+    --certificate-identity-regexp '^https://github\.com/matteobortolazzo/cenci/\.github/workflows/watch-release\.yml@refs/(heads/main|tags/watch/v[0-9]+\.[0-9]+\.[0-9]+)$' \
+    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
+    install.sh
+  bash install.sh
+)
 ```
 
 Requires [cosign](https://docs.sigstore.dev/system_config/installation/) — the last
@@ -193,9 +208,10 @@ chain, use the `tmux-defaults` mode:
 cenci-installer tmux-defaults
 ```
 
-Run from a file or as the installed `cenci-installer`, it makes no network call; a
-piped run (`curl ... | bash -s tmux-defaults`) still goes through the release-pin
-verification first. It needs neither Claude Code nor Codex, and it follows the
+Run from a checkout or as the installed `cenci-installer`, it makes no network call,
+because both sit beside a trusted `install/lib`. A lone downloaded `install.sh` and a
+piped run (`curl ... | bash -s tmux-defaults`) first verify and re-run the latest
+release's installer, which verifies its own library module. It needs neither Claude Code nor Codex, and it follows the
 same rules as above: only a missing copy, or an unmodified managed one, is written.
 `--only` and `--no-tmux-defaults` are usage errors with it; other flags have no effect. `cenci up` and
 `cenci autonomy setup` (for an active mode) point at this command when the file is
@@ -238,8 +254,9 @@ version floor, that suppression trap and the fallback.
 
 If Codex reports updated plugin hooks as pending, review them with `/hooks`: pending hooks are
 inactive protection, and every mutating Codex workflow (implement, address-review, refactor,
-ci-repair, babysit-attention, refine, configure, maintain, sync, and babysit's Codex step) runs a
-guard canary first and refuses to start until it passes. `cn xt`
+ci-repair, babysit-attention, refine, configure, maintain, orchestrate, sync, and babysit's Codex step) runs a
+guard canary first and refuses to start until it passes (a passing check is reused for the same Codex
+thread for up to 4 hours and cleared by any refusal). `cn xt`
 sessions pass the trust-bypass flag, so they are labelled
 "hook trust bypassed by launcher (explicit flag)"; cenci never changes hook trust, and
 `cenci doctor` does not verify it.
@@ -258,6 +275,8 @@ the [portable project and implementation guidance](../flow/docs/codex.md); the
 interactive configure skill is Claude Code-only. See
 [flow/README.md's "What `/cenci:configure` creates"](../flow/README.md#what-cenciconfigure-creates)
 for the generated file layout, including the monorepo progressive-disclosure structure.
+[Configuration defaults](configuration-defaults.md) lists every setup control with its
+default, and the rollback path for each deprecated choice.
 
 ## 6. Keep the project healthy
 
@@ -354,6 +373,10 @@ an explicit owner decision. Shared Claude/Codex work follows the
 
 ## Update
 
+If you use Codex, finish your sessions and close Codex, including any shared
+app-server, before updating. Run the command from a separate terminal. Keep
+Codex closed until it finishes.
+
 ```bash
 cenci update
 ```
@@ -363,6 +386,32 @@ missing components and updates existing ones for each detected client. A termina
 shows the result for each plugin and client. The updater refreshes launchers,
 restarts the daemon and refreshes existing cenci desktop widgets. It skips new
 widgets, login-service setup and the system-wide link.
+
+The host receives Flow and Sandbox updates through the latest verified Watch
+release. After either plugin version changes, a Watch patch ships the updated
+marketplace if needed. A sandbox can see a change on `main` while that release
+is building. If a worker reports an incompatible version, wait for the
+[Watch release](https://github.com/matteobortolazzo/cenci/releases/latest)
+to include the new plugin, then update and reopen the host client.
+
+Codex sessions remember the exact versioned paths to trusted hooks. Replacing
+an installed plugin can remove those paths even when the version is unchanged.
+Before refreshing an existing Flow or Watch plugin, the installer checks for
+Codex processes owned by your user. If it sees one or cannot check, it stops.
+The first check precedes marketplace changes. A second check before each
+replacement can stop an update partway through if you reopened Codex.
+Close Codex, check that `ps` works, then rerun the update. The installer
+never redirects an old hook path or accepts new hook trust for you.
+Review pending changes in `/hooks` after reopening Codex.
+
+On Linux, a Codex process in a container can appear in the host process list
+under your user ID and stop the host update too. Close those sessions first.
+For containers with separate process lists, the installer also checks inside
+each running sandbox. If a sandbox cannot confirm that Codex is idle, its
+refresh warns and the rest of the update continues. Close Codex there and
+rerun `cenci sandbox update-plugins --all`. If the selected Watch binary
+predates this check, the installer defers the sandbox refresh until you
+update Watch.
 
 By default a terminal update checks image freshness after refreshing the plugins.
 If the image may be stale, run `cenci sandbox build` when convenient. Use

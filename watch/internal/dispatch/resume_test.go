@@ -718,8 +718,10 @@ func TestProbeEscalationAnswer_ExactlyCapStdout_Decoded(t *testing.T) {
 // timeout classification (#944): a gh that exits 0 but leaves a backgrounded
 // child holding stdout open is released by ghWaitDelay, classifies as
 // errGhTimeout, and logs one `timed out` record (never the multi-line
-// errors.Join text of the generic failure line). Takes about ghWaitDelay.
+// errors.Join text of the generic failure line). Takes about ghCallWaitDelay,
+// shortened here so the test does not wait out the production 5s.
 func TestProbeEscalationAnswer_LingeringGrandchild_TimedOutSingleLine(t *testing.T) {
+	setGhCallBounds(t, ghTimeout, shortGhWaitDelay)
 	installFakeGHOnPath(t, "(sleep 10 &)\nexit 0\n")
 
 	var buf bytes.Buffer
@@ -729,8 +731,8 @@ func TestProbeEscalationAnswer_LingeringGrandchild_TimedOutSingleLine(t *testing
 	if got != AnswerProbeUnresolved {
 		t.Fatalf("probe = %q, want AnswerProbeUnresolved", got)
 	}
-	if elapsed < ghWaitDelay {
-		t.Fatalf("probe returned after %v, want >= ghWaitDelay (%v): the lingering grandchild should hold the pipe until WaitDelay", elapsed, ghWaitDelay)
+	if elapsed < ghCallWaitDelay {
+		t.Fatalf("probe returned after %v, want >= the WaitDelay (%v): the lingering grandchild should hold the pipe until WaitDelay", elapsed, ghCallWaitDelay)
 	}
 	log := buf.String()
 	if strings.Count(log, "\n") != 1 {

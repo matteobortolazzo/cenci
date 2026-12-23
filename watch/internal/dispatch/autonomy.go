@@ -103,33 +103,41 @@ func probeRepoAutonomyDetailed(dir, ref string) repoAutonomyProbe {
 		}
 	}
 
+	return repoAutonomyProbe{Autonomy: parseRepoAutonomyContent(content)}
+}
+
+// parseRepoAutonomyContent resolves the committed config's `planning.autonomy`
+// value from content already read at a confirmed ref. It is shared by
+// probeRepoAutonomyDetailed and ResolvePlanningPolicy, so both read the key by
+// one rule. The key-matching rationale on probeRepoAutonomyDetailed applies.
+func parseRepoAutonomyContent(content string) RepoAutonomy {
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(content), &top); err != nil {
-		return repoAutonomyProbe{Autonomy: RepoAutonomyMalformed}
+		return RepoAutonomyMalformed
 	}
 	planningRaw, ok := top["planning"]
 	if !ok {
-		return repoAutonomyProbe{Autonomy: RepoAutonomyInteractive}
+		return RepoAutonomyInteractive
 	}
 	var planning map[string]json.RawMessage
 	if err := json.Unmarshal(planningRaw, &planning); err != nil {
-		return repoAutonomyProbe{Autonomy: RepoAutonomyMalformed}
+		return RepoAutonomyMalformed
 	}
 	autonomyRaw, ok := planning["autonomy"]
 	if !ok {
-		return repoAutonomyProbe{Autonomy: RepoAutonomyInteractive}
+		return RepoAutonomyInteractive
 	}
 	var autonomy string
 	if err := json.Unmarshal(autonomyRaw, &autonomy); err != nil {
 		// Non-string "autonomy" value: default-deny to Interactive rather than
 		// a crash or a Malformed classification -- only the top-level/planning
 		// structure decode failures are treated as Malformed.
-		return repoAutonomyProbe{Autonomy: RepoAutonomyInteractive}
+		return RepoAutonomyInteractive
 	}
 	if autonomy == "lean" {
-		return repoAutonomyProbe{Autonomy: RepoAutonomyLean}
+		return RepoAutonomyLean
 	}
-	return repoAutonomyProbe{Autonomy: RepoAutonomyInteractive}
+	return RepoAutonomyInteractive
 }
 
 // gitFailureDetail formats a git subprocess failure for logging: the Go exec

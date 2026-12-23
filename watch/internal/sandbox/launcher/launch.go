@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/errcode"
@@ -160,7 +161,8 @@ func withLaunchEnv(execEnvArgs []string, id, container, runtime string) []string
 // tagLaunchPane gives each tracked attach its own launch ID, container and
 // runtime for the pipeline's process probe. The ID is the caller's
 // CENCI_RUN_LAUNCH_ID when one was supplied (#1658), otherwise a freshly
-// generated one. A Herdr launch has no tmux pane for the orphan reaper to track.
+// generated one. A Herdr launch has no tmux pane: trackHerdrLaunch labels its
+// terminal and starts its watchdog instead (#1884).
 // On tmux all three pane options must be set before the exec gets its identity.
 // Writing the ID last preserves the previous launch's ID if either of the other
 // writes fails (#1252, #1292).
@@ -179,7 +181,7 @@ func (e *Engine) tagLaunchPane(container string) []string {
 		return nil
 	}
 	if pane == "" {
-		return withLaunchEnv(nil, id, container, e.Runtime)
+		return e.trackHerdrLaunch(withLaunchEnv(nil, id, container, e.Runtime), id, container)
 	}
 	for _, opt := range []struct{ key, value string }{
 		{sandbox.PaneOptionContainer, container},
@@ -192,6 +194,67 @@ func (e *Engine) tagLaunchPane(container string) []string {
 		}
 	}
 	return withLaunchEnv(nil, id, container, e.Runtime)
+}
+
+// labelHerdrLaunch is the seam through which a Herdr launch records its launch
+// ID as a cenci.launch.<id>=1 label on its own terminal (#1884). A package var so
+// launcher tests never reach a real Core.
+var labelHerdrLaunch = func(socket, address, id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), herdr.ProbeTimeout+2*time.Second)
+	defer cancel()
+	return herdr.LabelLaunch(ctx, socket, address, id)
+}
+
+// probeSelf reads the launcher's own start time for its watchdog; a seam so a
+// test can simulate a platform without /proc.
+var probeSelf = capacity.ProbeProcess
+
+// trackHerdrLaunch makes a launch from a direct Herdr Core terminal (#1884)
+// cleanable when that terminal ends, and returns the exec env to attach with.
+// Core hangs the terminal's program up and SIGKILLs it within about a second,
+// and Docker does not forward the hangup into the container, so the agent
+// would otherwise keep running. Two independent steps:
+//
+//   - The launch ID is recorded as a per-launch cenci.launch.<id>=1 label, and only
+//     when that succeeded does the exec env also carry CENCI_SANDBOX_HERDR_SCOPE
+//     (the Core endpoint's scope). The orphan reaper then reaps the launch once
+//     no live terminal of that Core carries the label; an unmarked launch is
+//     never judged by Core, so a failed label write can never get a live
+//     launch reaped.
+//   - A detached watchdog (`cenci sandbox watch-launch`, see startLaunchWatch)
+//     waits for this process, which becomes the runtime client at the attach,
+//     to be gone and then kills this launch in the container.
+//
+// A failure of either step is one warning and never blocks the launch.
+func (e *Engine) trackHerdrLaunch(env []string, id, container string) []string {
+	address, socket := os.Getenv("HC_TERMINAL_ID"), os.Getenv("HC_TERMINAL_SOCKET")
+	scope := herdr.TerminalScope(socket)
+	err := errors.New("the terminal's Core socket ($HC_TERMINAL_SOCKET) is not an absolute path")
+	if scope != "" {
+		err = labelHerdrLaunch(socket, address, id)
+	}
+	if err == nil {
+		env = append(env, "-e", sandbox.HerdrScopeEnvName+"="+scope)
+	} else {
+		_, _ = fmt.Fprintf(e.Stderr, "Warning: could not label Herdr terminal %s with this launch (%q); orphan cleanup cannot check it against Herdr Core.\n", logSafeValue(address), err.Error())
+	}
+	start, _ := probeSelf(os.Getpid())
+	if start == "" {
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: this process's start time is unreadable here, so pid-reuse detection is off: the launch watchdog only sees whether the pid is alive.")
+	}
+	if err := startLaunchWatch(LaunchWatch{Runtime: e.Runtime, Container: container, LaunchID: id, PID: os.Getpid(), Start: start}); err != nil {
+		_, _ = fmt.Fprintf(e.Stderr, "Warning: could not start the launch watchdog (%q); closing this Herdr terminal will not stop the agent in the container until the next orphan sweep.\n", err.Error())
+	}
+	return env
+}
+
+// logSafeValue quotes an environment value for a one-line warning.
+func logSafeValue(s string) string {
+	if len(s) > 64 {
+		s = s[:64] + "..."
+	}
+	q := fmt.Sprintf("%q", s)
+	return q[1 : len(q)-1]
 }
 
 // ValidateAgent checks the agent value the way cenci-sand does, as a usage
@@ -249,8 +312,18 @@ type launchCtx struct {
 	Home    string
 	Scope   Scope
 	DindOn  bool
-	AzureOn bool
-	Plugins []string
+	// A tracked Core run must attach to the same checkout it reserved,
+	// even without a host profile. Container names encode only a basename.
+	requireRepoMount bool
+	// azurePolicy is the config-only half of the Azure staging decision (the
+	// repository's request and the host's grant and denial, #1803), read here so a
+	// malformed config fails before any runtime call. Azure is the decision itself:
+	// the policy plus the selected image's capability, which needs the runtime and
+	// possibly a built image, so Launch and DryRun set it with decideAzure after
+	// resolveLaunchContext. Its zero value is not staged.
+	azurePolicy azurePolicy
+	Azure       AzureDecision
+	Plugins     []string
 	// Limits is the parsed sandbox.memoryLimit/pidsLimit configuration (#1216).
 	// Only the config is resolved here; the runtime's total memory is queried
 	// later, in planArgvs' create branch, so an attach never depends on it.
@@ -272,7 +345,8 @@ type launchCtx struct {
 // UsageError on conflicting/misplaced --dind flags), container-runtime
 // resolution (mutates e.Runtime only when unset — docker-first under dind,
 // else podman-first), and dindPreflight when dind is on. The sandbox.plugins,
-// sandbox.azure and sandbox.memoryLimit/pidsLimit config reads, the --add-dir
+// Azure staging policy (readAzurePolicy: sandbox.azure plus the host grant and
+// denial) and sandbox.memoryLimit/pidsLimit config reads, the --add-dir
 // resolution (resolveAddDirs, #737), and the user fleet config's
 // sandboxEnv.forward read (loadSecretEnvSet, #1016), happen before runtime
 // resolution, so a malformed value or a rejected path makes no runtime call. A
@@ -328,10 +402,12 @@ func (e *Engine) resolveLaunchContext(opts Options) (launchCtx, error) {
 	}
 
 	// Resolved alongside dind/plugins and subject to the same fail-closed rule
-	// (#632): a malformed "sandbox.azure" hard-fails the launch rather than
-	// silently resolving to "no Azure credentials staged", which inside the
-	// sandbox would look like a broken `az login` rather than a config error.
-	azureOn, err := ResolveAzure(scope)
+	// (#632): a malformed "sandbox.azure", or a malformed host grant or denial for
+	// a repository that requests it, hard-fails the launch rather than silently
+	// resolving to "no Azure credentials staged", which inside the sandbox would
+	// look like a broken `az login` rather than a config error. Only the config is
+	// read here; the image capability half of the decision comes later (decideAzure).
+	azureConfig, err := readAzurePolicy(scope, home)
 	if err != nil {
 		return launchCtx{}, err
 	}
@@ -387,7 +463,7 @@ func (e *Engine) resolveLaunchContext(opts Options) (launchCtx, error) {
 		}
 	}
 
-	ctx := launchCtx{Agent: agent, Model: model, Home: home, Scope: scope, DindOn: dindOn, AzureOn: azureOn, Plugins: plugins, Limits: limits, Secrets: secrets, AddDirs: addDirs}
+	ctx := launchCtx{Agent: agent, Model: model, Home: home, Scope: scope, DindOn: dindOn, azurePolicy: azureConfig, Plugins: plugins, Limits: limits, Secrets: secrets, AddDirs: addDirs}
 	ctx.Profile = profile
 	e.warnUnsetForwardNames(ctx)
 	e.warnAttendedConfigUnreadable()
@@ -436,7 +512,10 @@ func (e *Engine) warnUnsetForwardNames(ctx launchCtx) {
 //     `cenci-sand.dind` label, or a DinD-mode mismatch against the
 //     requested launch all reject with a plain error (ticket #628), and so
 //     does an added-dir set (the container's /repos/ mounts, #737) that
-//     differs from the requested --add-dir set in either direction.
+//     differs from the requested --add-dir set in either direction, and a
+//     container whose cenci-sand.azure-staging label (or, for one created before
+//     the label, its Azure mounts) differs from ctx.Azure, the Azure staging
+//     decision Launch and DryRun set before calling this (#1803).
 //     Otherwise a best-effort limits drift warning is printed
 //     (warnLimitsDrift, #1216) and attaching=true, createArgv=nil — a real
 //     launch only attaches, never creates.
@@ -518,6 +597,13 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 		if err := e.checkHostContentReuse(ctx, posture.Mounts); err != nil {
 			return nil, nil, false, err
 		}
+		// Azure staging is fixed at create time like every other mount, so the
+		// container must have been created under the decision this launch takes
+		// now (#1803): after a withdrawn grant, or a newly granted repository, a
+		// reused container would stage the wrong set.
+		if err := e.checkAzureStagingReuse(ctx, posture.Mounts); err != nil {
+			return nil, nil, false, err
+		}
 
 		e.warnLimitsDrift(ctx)
 		return nil, attachArgv, true, nil
@@ -531,7 +617,7 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 		return nil, nil, false, err
 	}
 	limitArgs = append(limitArgs, ctx.Profile.createArgs(e.Runtime)...)
-	createArgv, err = e.buildRunArgv(ctx.Agent, cenciBin, socketDir, cenciAvailable, ctx.Scope, opts, ctx.Home, ctx.DindOn, ctx.AzureOn, ctx.Plugins, ctx.AddDirs, limitArgs)
+	createArgv, err = e.buildRunArgv(ctx.Agent, cenciBin, socketDir, cenciAvailable, ctx.Scope, opts, ctx.Home, ctx.DindOn, ctx.Azure.Staged, ctx.Plugins, ctx.AddDirs, limitArgs)
 	if err != nil {
 		return nil, nil, false, err
 	}
@@ -552,7 +638,8 @@ func (e *Engine) planArgvs(ctx launchCtx, opts Options, cenciBin, socketDir stri
 func (e *Engine) Launch(opts Options) error {
 	// First, before any config read, image build or runtime call: a malformed
 	// CENCI_RUN_LAUNCH_ID refuses the launch without touching anything (#1658).
-	if _, err := runLaunchIDFromEnv(); err != nil {
+	runID, err := runLaunchIDFromEnv()
+	if err != nil {
 		return err
 	}
 
@@ -560,10 +647,21 @@ func (e *Engine) Launch(opts Options) error {
 	if err != nil {
 		return err
 	}
+	// A tracked Core launch was admitted for a specific Git checkout. Never
+	// fall back to the shared ~/Repos workspace if Git fails in the terminal.
+	ctx.requireRepoMount = runID != "" && herdr.InTerminal()
+	if ctx.requireRepoMount && ctx.Scope.RepoRoot == "" {
+		return errors.New("tracked Herdr launch requires a Git repository")
+	}
 
 	if err := e.EnsureImage(ctx.Scope); err != nil {
 		return err
 	}
+
+	// After EnsureImage: whether the selected image provides the Azure CLI is read
+	// from the image's labels, so a missing or stale image is built first and a
+	// launch stages exactly what its fresh image can use (#1803).
+	ctx.Azure = e.decideAzure(ctx.azurePolicy, ctx.Scope)
 
 	// Hoisted ahead of EnsureAgentVolume (ticket #710): a running scoped
 	// container keeps its started-with agent version regardless, so the
@@ -612,6 +710,10 @@ func (e *Engine) Launch(opts Options) error {
 		return err
 	}
 
+	// One line, before the create or the attach, once the launch is known to go
+	// ahead (a reuse refusal above never reaches it).
+	e.warnAzureNotStaged(ctx)
+
 	if attaching {
 		// Attach to an already-running container: its mounts are fixed for
 		// its whole lifetime, so only warn about missing cenci wiring (#195)
@@ -631,6 +733,7 @@ func (e *Engine) Launch(opts Options) error {
 			}
 		}
 		e.warnDockerdStartupFailure(ctx)
+		e.warnAzureKeptCopies(ctx)
 		if err := e.activateHostProfile(ctx); err != nil {
 			return err
 		}
@@ -706,6 +809,7 @@ func (e *Engine) Launch(opts Options) error {
 		return err
 	}
 	e.warnDockerdStartupFailure(ctx)
+	e.warnAzureKeptCopies(ctx)
 	if err := e.activateHostProfile(ctx); err != nil {
 		return err
 	}
@@ -896,7 +1000,8 @@ func resolveAttendedFlag() (value, origin string, err error) {
 // list every agent exec session receives: the attach user, pane identity
 // (TMUX_PANE and, alongside it, the owning tmux socket CENCI_TMUX_SOCKET —
 // #1007, consumed by the reaper's (socket, pane) fallback matching, and the
-// socket the launch ID is looked up on), the
+// socket the launch ID is looked up on), a scoped display hint for a
+// direct Herdr terminal (never its socket path), the
 // CENCI_SANDBOX marker/agent name, the resolved CENCI_ATTENDED planning
 // posture (#1087 — see resolveAttendedFlag; forwarded at exec time, not
 // container-create time, so a mid-session host toggle takes effect on the
@@ -931,6 +1036,9 @@ func assembleExecEnv(agent string, secrets secretEnvSet) []string {
 		"-e", "CENCI_SANDBOX_AGENT=" + agent,
 		"-e", attendedEnvName + "=" + attended,
 		"-e", attendedOriginEnvName + "=" + attendedOrigin}
+	if terminal, scope := herdr.TerminalHint(); terminal != "" {
+		execEnvArgs = append(execEnvArgs, "-e", herdr.TerminalEnv+"="+terminal, "-e", herdr.ScopeEnv+"="+scope)
+	}
 	if stopQuestionsForward(attended) {
 		execEnvArgs = append(execEnvArgs, "-e", run.StopQuestionsEnv+"="+run.StopQuestionsPaneValue)
 	}
@@ -1026,9 +1134,13 @@ func isSocket(path string) bool {
 // behaviorally identical since docker/podman treat flag order between
 // distinct -v/-e flags as independent — only the trailing image + command
 // (appended by the caller, buildRunArgv, after this returns) must stay last.
-func (e *Engine) assembleRunArgs(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureOn bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
+func (e *Engine) assembleRunArgs(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureStaged bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
 	args := e.baseRunArgs(scope, dindOn)
-	args = append(args, e.assembleVolumeMounts(agent, cenciBin, socketDir, cenciAvailable, scope, home, dindOn, azureOn, addDirs)...)
+	// azureStaged is the Azure decision's Staged. The label records it for the
+	// reuse check (#1803): mounts are fixed for a container's lifetime, and the
+	// label is what a later launch compares its own decision against.
+	args = append(args, "--label", azureStagingLabel+"="+azureStagingValue(azureStaged))
+	args = append(args, e.assembleVolumeMounts(agent, cenciBin, socketDir, cenciAvailable, scope, home, dindOn, azureStaged, addDirs)...)
 	args = append(args, e.assembleEnv(agent, scope, opts, dindOn, plugins)...)
 
 	credArgs, err := e.validateCredentials(agent, home)
@@ -1062,8 +1174,8 @@ func (e *Engine) assembleRunArgs(agent, cenciBin, socketDir string, cenciAvailab
 // container. Shared by Launch and DryRun so the create argv can never drift
 // between a real launch and its dry-run preview. The validateCredentials hard
 // error (inside assembleRunArgs) propagates through unchanged.
-func (e *Engine) buildRunArgv(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureOn bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
-	runArgs, err := e.assembleRunArgs(agent, cenciBin, socketDir, cenciAvailable, scope, opts, home, dindOn, azureOn, plugins, addDirs, limitArgs)
+func (e *Engine) buildRunArgv(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, opts Options, home string, dindOn, azureStaged bool, plugins []string, addDirs []addDirMount, limitArgs []string) ([]string, error) {
+	runArgs, err := e.assembleRunArgs(agent, cenciBin, socketDir, cenciAvailable, scope, opts, home, dindOn, azureStaged, plugins, addDirs, limitArgs)
 	if err != nil {
 		return nil, err
 	}
@@ -1139,6 +1251,94 @@ func (e *Engine) warnDockerdStartupFailure(ctx launchCtx) {
 	}
 }
 
+// warnAzureNotStaged prints the one-line note `cenci open` shows before attach
+// when the repository requested Azure and the decision is not staged (#1803): the
+// reason and its remedy, so a repository that used to get credentials from its
+// `sandbox.azure` alone learns why it no longer does. It is silent when there is
+// nothing to say: staged, not-requested (nothing was requested) and denied (the
+// host said no on purpose, which lets a tool-only repository opt out of the
+// note). It never blocks the launch, and prints no credential data.
+func (e *Engine) warnAzureNotStaged(ctx launchCtx) {
+	switch ctx.Azure.Reason {
+	case azureReasonNoGrant, azureReasonUnsupported, azureReasonUnverifiable, azureReasonStale:
+		_, _ = fmt.Fprintf(e.Stderr, "Note: sandbox.azure is set but the host's Azure credentials are not staged in this sandbox (%s): %s\n", ctx.Azure.Reason, ctx.Azure.Remedy)
+	}
+}
+
+// warnAzureKeptCopies tells the user, before the first agent attach, that host
+// Azure copies seeded into the home volume under an earlier grant were kept
+// (#1804). Withdrawing the grant never deletes seeded copies; this one line is
+// how that stays visible. It reads the seed marker on every launch whose
+// decision is not staged (not-requested included) and never on a staged one,
+// where the entrypoint is seeding right now. Called after readiness on both the
+// attach and the create path, so the entrypoint's own marker cleanup has run.
+//
+// The probe follows the three-state homeVolumeReadStatus contract (#1163): a
+// present marker prints the recovery, an absent one prints nothing, and a
+// failed probe prints a distinct line, so "could not look" is never shown as
+// "nothing to report". The marker path is container-controlled (the `dev` user
+// can point it at /dev/zero or a FIFO) and only its presence matters, so it is
+// never read: probeHomeVolumeFile is a bounded status-only `test -f`, not
+// readHomeVolumeFile's unbounded `cat` as root, and no marker content is ever
+// printed. Cenci deletes nothing itself, and the warning never blocks the
+// attach.
+func (e *Engine) warnAzureKeptCopies(ctx launchCtx) {
+	if ctx.Azure.Staged {
+		return
+	}
+	switch e.probeHomeVolumeFile(ctx.Scope, azureSeededMarkerPath) {
+	case homeVolumeReadOK:
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: host Azure copies seeded under an earlier grant were kept in the home volume. To remove them, run `az logout` inside the sandbox, then remove ~/.azure/.cenci-host-seeded; or run `cenci sandbox prune --volumes`.")
+	case homeVolumeReadFailed:
+		_, _ = fmt.Fprintln(e.Stderr, "Warning: could not read the Azure seeded-copies marker; the read failed, so whether host Azure copies were kept in this sandbox's home volume is unknown.")
+	}
+}
+
+// azureMarkerProbeTimeout bounds probeHomeVolumeFile, so a wedged runtime cannot
+// hang a launch. A variable only so a test can shorten it.
+var azureMarkerProbeTimeout = 30 * time.Second
+
+// probeHomeVolumeFile reports whether path is a regular file in scope's home
+// volume, through a short-lived container (`run --rm --user root --entrypoint
+// /usr/bin/test ... -f <path>`), without ever reading content. The path is
+// container-controlled: the `dev` user can make it a symlink to /dev/zero or a
+// FIFO, so a `cat` as root would stream or block forever. `test -f` is false
+// for devices, FIFOs and directories and never opens the file.
+//
+// The classification is strict for this caller (#1163): exit 0 is
+// homeVolumeReadOK (present) and exit 1 is homeVolumeReadAbsent; every other
+// outcome (125/126/127, an exit of 128 or more such as 137, a signal, the
+// azureMarkerProbeTimeout deadline, or a runtime that cannot be run) is
+// homeVolumeReadFailed, so "could not look" is never shown as "nothing to
+// report". It prints nothing itself: the caller owns the one warning line. The
+// call follows runtimeOutput's bounds: a context deadline plus WaitDelay so a
+// grandchild holding the pipes cannot defeat it, with stdout and stderr
+// discarded.
+func (e *Engine) probeHomeVolumeFile(scope Scope, path string) homeVolumeReadStatus {
+	ctx, cancel := context.WithTimeout(context.Background(), azureMarkerProbeTimeout)
+	defer cancel()
+	// --pull=never and --network none: the probe only needs the already-built
+	// image and the volume, so a missing tag must fail the probe, never pull an
+	// image that would then run as root with the home volume mounted.
+	// Stdout and stderr stay nil so Go wires them to /dev/null, with no pipe for
+	// a grandchild to hold open.
+	cmd := exec.CommandContext(ctx, e.Runtime, "run", "--rm", "--pull=never", "--network", "none", "--user", "root", "--entrypoint", "/usr/bin/test",
+		"-v", scope.VolumeName+":/home/dev", scope.Image, "-f", path)
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if ctx.Err() != nil {
+		return homeVolumeReadFailed
+	}
+	if err == nil {
+		return homeVolumeReadOK
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return homeVolumeReadAbsent
+	}
+	return homeVolumeReadFailed
+}
+
 // baseRunArgs builds the container identity/lifecycle flags shared by every
 // launch: name, hostname, the detached lifecycle label, the authoritative
 // cenci-sand.dind=<on|off> posture label (ticket #628 — stamped on every
@@ -1170,12 +1370,13 @@ func (e *Engine) baseRunArgs(scope Scope, dindOn bool) []string {
 // CENCI_SOCKET_DIR envs under the same cenciAvailable guard as the mount
 // itself),
 // claude credentials staging, GitHub CLI credentials staging, and — only
-// under azureOn, the repo's `sandbox.azure` opt-in — Azure CLI auth
+// under azureStaged, the Azure staging decision's Staged (#1803: requested,
+// granted by the host, and an image that provides the CLI) — Azure CLI auth
 // staging. Agent CLIs
 // live in the persistent home, so no agent binary is mounted here. Codex
 // credentials are handled separately by validateCredentials, since a missing
 // codex auth source is a hard launch error rather than an optional mount.
-func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, home string, dindOn, azureOn bool, addDirs []addDirMount) []string {
+func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAvailable bool, scope Scope, home string, dindOn, azureStaged bool, addDirs []addDirMount) []string {
 	args := []string{
 		"-v", scope.WorkspaceBindHost + ":" + workspaceContainer,
 		"-v", scope.VolumeName + ":/home/dev",
@@ -1247,12 +1448,13 @@ func (e *Engine) assembleVolumeMounts(agent, cenciBin, socketDir string, cenciAv
 
 	// Azure CLI auth (read-only staging — entrypoint seeds into /home/dev only
 	// when the volume has none, since MSAL refresh tokens rotate exactly like
-	// the OAuth chains of #259). Gated on the repo's `sandbox.azure` opt-in,
+	// the OAuth chains of #259). Gated on the Azure staging decision (#1803),
 	// unlike the credentials above: these reach a cloud subscription, so they
-	// are staged only where an `az` was baked in to use them. Each auth file is
-	// mounted individually rather than binding the whole ~/.azure, so the
-	// container never sees the telemetry, caches and logs that share it.
-	if azureOn {
+	// are staged only where the repo asked for the CLI, the host granted the
+	// repo and the image has an `az` to use them. Each auth file is mounted
+	// individually rather than binding the whole ~/.azure, so the container
+	// never sees the telemetry, caches and logs that share it.
+	if azureStaged {
 		for _, name := range azureCredFiles {
 			src := filepath.Join(home, ".azure", name)
 			if isRegularFile(src) {

@@ -225,6 +225,18 @@ That volume persists across container restarts (by design, so you don't re-auth 
 session) but also means copied credentials live on disk in the volume until you remove
 it.
 
+Azure CLI credentials (`~/.azure`'s `azureProfile.json`, `msal_token_cache.json`,
+`service_principal_entries.json`) are staged only with a host grant for that repository
+(`sandboxAzure.repositories`, never settable from the repository's own config) and an
+image whose Azure CLI capability is `supported`; `sandbox.azure` alone only installs `az`.
+Withdrawing the grant deletes nothing: copies already in a home volume are kept, and
+`cenci open` warns before attach while the `~/.azure/.cenci-host-seeded` marker exists.
+Remove them with `az logout` inside the sandbox plus removing the marker, or with
+`cenci sandbox prune --volumes`. Withdrawing the grant or deleting the copies does not
+revoke tokens that container code may already have read: real exposure needs revocation
+on the host or in Entra ID, or rotating the service-principal secret. See
+[sandbox/README.md#azure-cli](./sandbox/README.md#azure-cli).
+
 The native Claude Code and Codex CLIs need a readable credential inside the container, so
 any process running as the sandbox user, repository code included, can read the login in
 the home volume, the staged host files (`/tmp/host-claude-creds/.credentials.json`,

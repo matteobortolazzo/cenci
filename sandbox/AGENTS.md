@@ -18,7 +18,7 @@ the installed cenci-sandbox plugin.
 cenci sandbox build-base            # cenci-sandbox-base:<content-hash of Dockerfile.base + entrypoint.sh + lib/> + :latest alias, rebuild if those inputs change
 cenci sandbox build                 # cenci-sandbox:latest, builds the base first if missing
 cenci sandbox prune [--images] [--volumes]     # remove superseded base tags, dangling images, stopped *-cenci-* containers (--images also prompts for per-repo images; --volumes also prompts for stale home volumes; independent flags)
-shellcheck sandbox/entrypoint.sh sandbox/lib/*.sh sandbox/tests/*.test.sh
+shellcheck sandbox/entrypoint.sh sandbox/lib/*.sh sandbox/tests/*.test.sh sandbox/tests/lib/*.sh
 bash -n sandbox/entrypoint.sh
 bash sandbox/tests/smoke.test.sh   # runtime smoke test; self-skips without docker/podman
 ```
@@ -26,8 +26,13 @@ bash sandbox/tests/smoke.test.sh   # runtime smoke test; self-skips without dock
 Host-runnable installer suites (mock PATH + fake HOME, no container needed):
 ```bash
 bash sandbox/tests/install-update.test.sh        # daemon restart on update
-bash sandbox/tests/installer-clients.test.sh     # client detection + launchers
+bash sandbox/tests/installer-clients.test.sh     # cross-client cases (none or more than one client): detection, daemon/service/hook health, shadow, release pinning, cosign, supply chain, dual-client
+bash sandbox/tests/installer-clients-claude.test.sh   # Claude-only installer cases: declarations, settings repair, plugin queries
+bash sandbox/tests/installer-clients-codex.test.sh    # Codex-only installer cases, incl. the Codex idle-process drift case
+bash sandbox/tests/installer-clients-opencode.test.sh # OpenCode-only installer cases, incl. the contract case that keeps install.sh off the container-only seeding helper
+bash sandbox/tests/installer-clients-sysbox.test.sh   # sysbox-runc doctor cases
 bash sandbox/tests/installer-selection.test.sh   # install.sh --only <list> parsing/validation, exit-2 usage-error contract, piped re-exec forwarding
+bash sandbox/tests/installer-lib.test.sh         # install/lib module delivery (#1947): trusted/untrusted sibling, verified release fetch, raw non-release fetch; a missing or tampered module exits 1 before any change
 bash sandbox/tests/cenci-widgets.test.sh         # GUI bar-widget detect/install/reload
 bash sandbox/tests/settings-merge.test.sh        # lib/migrate-settings.sh deep-merge behavior
 bash sandbox/tests/seed-auth.test.sh             # lib/seed-auth.sh credential seeding
@@ -127,12 +132,17 @@ the inner daemon needs, and lived in `Dockerfile.base` until #831 — so a `dind
 reports by name in `~/.cenci-dockerd-startup-error` (non-fatal; the container stays usable). `azure` is
 config-selected the same way (`sandbox.azure: true`, #1080): it installs the Azure CLI from Microsoft's apt
 repo so an agent can verify `az` syntax with `--help` instead of guessing it, and — unlike `docker` — has **no**
-monolith fallback, so `sandbox.azure` without a per-repo `.cenci/Dockerfile` yields no `az` at all. The same key
-also gates the launcher's Azure credential staging (`ResolveAzure`, `watch/internal/sandbox/launcher/azure.go`):
-the host's `~/.azure` auth files are bind-mounted read-only under `/tmp/host-azure-creds` and seeded once into
+monolith fallback, so `sandbox.azure` without a per-repo `.cenci/Dockerfile` yields no `az` at all. The key is a
+tool request only: credential staging needs the host grant `sandboxAzure.repositories` (and no entry in
+`sandboxAzure.deniedRepositories`) **and** an image whose `cenci.tool.azure-cli` capability is `supported` — one
+decision, `decideAzure` in `watch/internal/sandbox/launcher/azure.go` (#1803). When it is `staged`, the host's
+`~/.azure` auth files are bind-mounted read-only under `/tmp/host-azure-creds` and seeded once into
 `/home/dev/.azure` by `entrypoint.sh` (`seed_azure_creds`, `lib/seed-auth.sh`) — atomically, since a per-file
-copy could splice the host's profile onto a container-side token cache. Cloud credentials are staged only where
-`az` exists to use them; every other credential is staged for every sandbox. Per-repo images include the shared
+copy could splice the host's profile onto a container-side token cache — followed by a `.cenci-host-seeded`
+marker (#1804) that the launcher reads to warn, before attach, that copies seeded under an earlier grant were
+kept after a withdrawal. Cenci never deletes seeded copies on withdrawal; only an explicit `--reseed-creds` under
+a grant replaces the set and removes container-side auth files the host did not stage. Cloud credentials are
+staged only where `az` exists to use them; every other credential is staged for every sandbox. Per-repo images include the shared
 Node runtime, never the agent packages. **Invariant:** each fragment and its corresponding block in `Dockerfile` must stay
 byte-identical — hand-duplicated on every change (e.g. bumping `DOTNET_SDK_VERSION` or adding a
 package to a stack block means editing both `Dockerfile` and `fragments/<stack>.dockerfile`

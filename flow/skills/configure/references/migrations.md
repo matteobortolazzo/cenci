@@ -1,6 +1,6 @@
 # Migrations
 
-This file holds two sections, each read under its own condition (see `SKILL.md` `### Step Map`).
+This file holds two sections, each read under its own condition (see `SKILL.md` `### Step Map`). The rollback of each deprecated setup choice is in [`docs/configuration-defaults.md`](../../../../docs/configuration-defaults.md).
 
 ## Legacy config migration
 

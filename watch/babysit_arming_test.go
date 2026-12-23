@@ -33,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
@@ -57,8 +58,10 @@ func writeArmTestGhShim(t *testing.T) string {
 // armChildEnv builds the child `cenci babysit` process's environment: the gh
 // shim prepended to PATH, the six gh-credential env vars neutralized
 // (watch/docs/test-isolation.md), CENCI_SANDBOX=1 (the forward-branch gate),
-// and a fixed TMUX_PANE so the arm request's TmuxPane field is
-// deterministic.
+// and a fixed TMUX_PANE, CENCI_TMUX_SOCKET and CENCI_LAUNCH_ID so the identity
+// triple every forwarded request carries is deterministic. They come after
+// os.Environ() so an ambient launch (a cenci-launched agent session exports all
+// three) never leaks into a request.
 func armChildEnv(t *testing.T, ghShimDir string) []string {
 	t.Helper()
 	return append(os.Environ(),
@@ -72,8 +75,17 @@ func armChildEnv(t *testing.T, ghShimDir string) []string {
 		"CENCI_SANDBOX=1",
 		"CENCI_BABYSIT_SUPERVISOR=",
 		"TMUX_PANE=%3",
+		"CENCI_TMUX_SOCKET="+armTestTmuxSocket,
+		sandbox.LaunchIDEnvName+"="+armTestLaunchID,
 	)
 }
+
+// The identity triple armChildEnv exports to the child. TMUX_PANE keeps its
+// historical literal %3, which the arm assertions below spell out.
+const (
+	armTestTmuxSocket = "/tmp/tmux-1000/cenci-arming-test"
+	armTestLaunchID   = "0123456789abcdef0123456789abcdef"
+)
 
 // armTestSocketPath isolates CENCI_SOCKET_DIR to a temp dir (so both this
 // test process's ipc.NewEventReceiver and the child's own
@@ -110,7 +122,7 @@ func TestBabysitArmWireFormat_Ack(t *testing.T) {
 		got = req
 		calls++
 		mu.Unlock()
-		return ipc.ArmResponse{OK: true}
+		return ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}
 	})
 	go recv.Accept(ctx)
 	time.Sleep(20 * time.Millisecond)
@@ -136,6 +148,39 @@ func TestBabysitArmWireFormat_Ack(t *testing.T) {
 	}
 	if got.Interval != 15*time.Minute {
 		t.Errorf("parsed arm request Interval = %v, want the default 15m0s", got.Interval)
+	}
+	if got.TmuxSocket != armTestTmuxSocket || got.LaunchID != armTestLaunchID {
+		t.Errorf("parsed arm request identity = (socket %q, launch %q), want (%q, %q)", got.TmuxSocket, got.LaunchID, armTestTmuxSocket, armTestLaunchID)
+	}
+}
+
+// TestBabysitArmWireFormat_BareAckFromAnOldDaemonIsNotWatched covers the
+// old-daemon shape (#1786): a daemon that acks with no outcome never gets the
+// watched line. The client reports it as pending: exit 1, the status command,
+// no claim that the supervisor runs on the host.
+func TestBabysitArmWireFormat_BareAckFromAnOldDaemonIsNotWatched(t *testing.T) {
+	socket := armTestSocketPath(t)
+	recv, err := ipc.NewEventReceiver(socket)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = recv.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	recv.SetArmHandler(func(ipc.ArmRequest) ipc.ArmResponse { return ipc.ArmResponse{OK: true} })
+	go recv.Accept(ctx)
+	time.Sleep(20 * time.Millisecond)
+
+	stdout, stderr, code := runBabysitCLI(t, armChildEnv(t, writeArmTestGhShim(t)), "babysit", "42", "--agent", "claude")
+
+	if code != 1 {
+		t.Errorf("exit code = %d, want 1 (stdout %q stderr %q)", code, stdout, stderr)
+	}
+	if strings.Contains(stdout+stderr, "runs on the host") {
+		t.Errorf("output %q / %q claims the supervisor runs on the host", stdout, stderr)
+	}
+	if !strings.Contains(stderr, "arm status unknown") || !strings.Contains(stderr, "cenci babysit status 42") {
+		t.Errorf("stderr = %q, want arm status unknown and the status command", stderr)
 	}
 }
 
@@ -292,6 +337,10 @@ func TestBabysitStopWireFormat(t *testing.T) {
 		if calls != 1 || got.PR != "42" || got.Repo != "owner/repo" {
 			t.Errorf("handler calls=%d request=%+v, want one request for PR 42 owner/repo", calls, got)
 		}
+		wantIdentity := ipc.BabysitStopRequest{PR: "42", Repo: "owner/repo", TmuxPane: "%3", TmuxSocket: armTestTmuxSocket, LaunchID: armTestLaunchID}
+		if got != wantIdentity {
+			t.Errorf("stop request = %+v, want the exported identity triple too: %+v", got, wantIdentity)
+		}
 	})
 
 	t.Run("nack relays the reason with the host command", func(t *testing.T) {
@@ -357,6 +406,10 @@ func TestBabysitStatusWireFormat(t *testing.T) {
 		defer mu.Unlock()
 		if got.PR != "42" || got.Repo != "owner/repo" {
 			t.Errorf("handler saw %+v, want PR 42 owner/repo", got)
+		}
+		wantIdentity := ipc.BabysitStatusRequest{PR: "42", Repo: "owner/repo", TmuxPane: "%3", TmuxSocket: armTestTmuxSocket, LaunchID: armTestLaunchID}
+		if got != wantIdentity {
+			t.Errorf("status request = %+v, want the exported identity triple too: %+v", got, wantIdentity)
 		}
 	})
 
@@ -488,6 +541,189 @@ func TestBabysitStatusHostMode(t *testing.T) {
 	})
 }
 
+// Ordinary status must reserve its no-supervisor diagnostic for confirmed
+// absence, including when an arm lost its state file.
+func TestBabysitStatusHostRequiresEvidenceOfAbsence(t *testing.T) {
+	const repo, pr = "owner/repo", "42"
+	for _, tc := range []struct {
+		name, want string
+	}{
+		{"confirmed", "confirmed"},
+		{"unreadable", "supervision record"},
+		{"lock only", "lock"},
+		{"stopped with lock", "lock"},
+		{"stopped state with lock", "lock"},
+		{"stopped", "no supervisor found for PR #42"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			armTestSocketPath(t)
+			dir := filepath.Join(os.Getenv("XDG_STATE_HOME"), "cenci", "babysit")
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			record := babysit.SupervisionRecordPathForTest(repo, pr)
+			path := filepath.Join(dir, filepath.Base(record))
+			if tc.name != "lock only" {
+				arm, err := babysit.RequestForwarded(repo, pr, armTestLaunchID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := babysit.ConfirmSupervisionForTest(repo, pr, arm.Generation); err != nil {
+					t.Fatal(err)
+				}
+				if strings.HasPrefix(tc.name, "stopped") {
+					if err := babysit.StopSupervisionForTest(repo, pr, arm.Generation); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if tc.name == "unreadable" {
+				if err := os.WriteFile(record, []byte("{broken"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.name == "stopped state with lock" {
+				if err := os.WriteFile(path, []byte(`{"schemaVersion":2,"pr":"42","repo":"owner/repo","status":"stopped"}`), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if strings.Contains(tc.name, "lock") {
+				if err := os.WriteFile(path+".lock", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stdout, stderr, code := runBabysitCLI(t, hostChildEnv(t), "babysit", "status", pr, "--json")
+			if code != 1 || stdout != "" || !strings.Contains(stderr, tc.want) ||
+				strings.Contains(stderr, "no supervisor found") != (tc.name == "stopped") {
+				t.Errorf("status exit %d, stdout %q, stderr %q, want exit 1 and %q", code, stdout, stderr, tc.want)
+			}
+		})
+	}
+}
+
+func TestBabysitStatusRequireIdle(t *testing.T) {
+	const stopped = `{"schemaVersion":2,"pr":"42","repo":"owner/repo","status":"stopped"}`
+	for _, tc := range []struct {
+		name, supervision, state, want string
+	}{
+		{"empty store", "", "", "absent"},
+		{"explicit stop without state", "stopped", "", "stopped"},
+		{"explicit stop with state", "stopped", stopped, "stopped"},
+		{"host stop command", "requested", strings.Replace(stopped, "stopped", "running", 1), "stopped"},
+		{"requested", "requested", "", ""},
+		{"pending", "pending", "", ""},
+		{"refused", "refused", "", ""},
+		{"stale", "stale", "", ""},
+		{"confirmed without state", "confirmed", "", ""},
+		{"confirmed with stopped state", "confirmed", stopped, ""},
+		{"lock without records", "lock", "", ""},
+		{"lock after stop", "locked stop", stopped, ""},
+		{"bad supervision", "broken", stopped, ""},
+		{"ambiguous supervision", "duplicate", stopped, ""},
+		{"stopped state alone", "", stopped, ""},
+		{"running", "stopped", strings.Replace(stopped, "stopped", "running", 1), ""},
+		{"wrong owner", "stopped", strings.Replace(stopped, "owner/", "other/", 1), ""},
+		{"wrong PR", "stopped", strings.Replace(stopped, "42", "41", 1), ""},
+		{"wrong schema", "stopped", strings.Replace(stopped, ":2", ":9", 1), ""},
+		{"pid after stop", "stopped", `{"pid":123,` + stopped[1:], ""},
+		{"repair after stop", "stopped", `{"repairWorkerLive":true,` + stopped[1:], ""},
+		{"repair pending", "stopped", `{"ciRepairPending":true,` + stopped[1:], ""},
+		{"unknown state field", "stopped", `{"supervisorLive":true,` + stopped[1:], ""},
+		{"null pid", "stopped", `{"pid":null,` + stopped[1:], ""},
+		{"ambiguous state", "stopped", `{"status":"running",` + stopped[1:], ""},
+		{"trailing state", "stopped", stopped + "{}", ""},
+		{"bad state", "stopped", "{broken", ""},
+		{"dangling state", "", "link", ""},
+		{"sandbox", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			armTestSocketPath(t)
+			if tc.supervision != "" && tc.supervision != "lock" {
+				writeIdleTestRecord(t, tc.supervision)
+			}
+			if tc.supervision == "lock" || tc.supervision == "locked stop" {
+				if err := os.WriteFile(hostResetStatePath(t, "42")+".lock", []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.state == "link" {
+				if err := os.Symlink("missing", hostResetStatePath(t, "42")); err != nil {
+					t.Fatal(err)
+				}
+			} else if tc.state != "" {
+				if err := os.WriteFile(hostResetStatePath(t, "42"), []byte(tc.state), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			env := hostChildEnv(t)
+			if tc.name == "sandbox" {
+				env = armChildEnv(t, writeArmTestGhShim(t))
+			}
+			if tc.name == "host stop command" {
+				if _, stderr, code := runBabysitCLI(t, env, "babysit", "stop", "42"); code != 0 {
+					t.Fatalf("stop exited %d: %s", code, stderr)
+				}
+			}
+			stdout, stderr, code := runBabysitCLI(t, env, "babysit", "status", "42", "--require-idle", "--json")
+			if tc.want == "" {
+				if code != 1 || stdout != "" || stderr == "" || strings.Contains(stderr, "no supervisor found") {
+					t.Fatalf("want refusal without idle evidence, got exit %d, stdout %q, stderr %q", code, stdout, stderr)
+				}
+				if tc.name == "sandbox" && !strings.Contains(stderr, "host only") {
+					t.Fatalf("expected host-only refusal, got %q", stderr)
+				}
+				return
+			}
+			want := map[string]any{"pr": 42.0, "repo": "owner/repo", "status": tc.want, "supervisorLive": false}
+			var got map[string]any
+			if code != 0 || stderr != "" || json.Unmarshal([]byte(stdout), &got) != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("want %v, got exit %d, stdout %q, stderr %q", want, code, stdout, stderr)
+			}
+		})
+	}
+}
+
+func writeIdleTestRecord(t *testing.T, state string) {
+	t.Helper()
+	const repo, pr = "owner/repo", "42"
+	arm, err := babysit.RequestForwarded(repo, pr, armTestLaunchID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	switch state {
+	case "requested":
+	case "confirmed":
+		err = babysit.ConfirmSupervisionForTest(repo, pr, arm.Generation)
+	case "stopped", "locked stop":
+		err = babysit.StopSupervisionForTest(repo, pr, arm.Generation)
+	case "refused":
+		err = babysit.RefuseForwarded(arm, "capacity unavailable")
+	case "broken":
+		err = os.WriteFile(hostRecordPath(t, pr), []byte("{broken"), 0o600)
+	case "pending", "stale", "duplicate":
+		if state == "pending" {
+			if err := babysit.ForwardedSpawned(arm, os.Getpid()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		path := hostRecordPath(t, pr)
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		record := strings.Replace(string(data), `"requested"`, `"pending"`, 1)
+		if state == "duplicate" {
+			record = strings.Replace(record, `"state":"pending"`, `"state":"pending","state":"stopped"`, 1)
+		}
+		err = os.WriteFile(path, []byte(record), 0o600)
+	default:
+		t.Fatalf("unknown supervision fixture %q", state)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestBabysitStatusUsageErrorsExitTwo(t *testing.T) {
 	armTestSocketPath(t)
 	for _, tc := range []struct {
@@ -497,6 +733,9 @@ func TestBabysitStatusUsageErrorsExitTwo(t *testing.T) {
 		{"no pr", []string{"babysit", "status"}},
 		{"extra argument", []string{"babysit", "status", "42", "extra"}},
 		{"non-numeric pr", []string{"babysit", "status", "abc"}},
+		{"idle without json", []string{"babysit", "status", "42", "--require-idle"}},
+		{"idle with state override", []string{"babysit", "status", "42", "--require-idle", "--json", "--state-dir", t.TempDir()}},
+		{"idle with empty override", []string{"babysit", "status", "42", "--state-dir=", "--require-idle", "--json"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, stderr, code := runBabysitCLI(t, hostChildEnv(t), tc.args...)
@@ -1314,7 +1553,8 @@ func TestBabysitArmJSONUsageErrorsExitTwo(t *testing.T) {
 // P5 forwarded: a daemon ack with no outcome is pending (exit 1), a nack is
 // refused with the daemon's reason verbatim (exit 1), silence is unknown and a
 // request nothing was listening for is refused (exit 1); every object says where:
-// forwarded, generation 0.
+// forwarded. The generation is the one the daemon reported, 0 when it reported
+// none (#1786); confirmed and duplicate exit 0.
 func TestBabysitArmJSONForwarded(t *testing.T) {
 	const reason = "a reason the daemon defines"
 	for _, tc := range []struct {
@@ -1322,12 +1562,19 @@ func TestBabysitArmJSONForwarded(t *testing.T) {
 		resp        *ipc.ArmResponse
 		undelivered bool
 		outcome     string
+		generation  int64
 		reason      string
+		exit        int
 	}{
-		{"ack", &ipc.ArmResponse{OK: true}, false, "pending", ""},
-		{"nack", &ipc.ArmResponse{OK: false, Reason: reason}, false, "refused", reason},
-		{"silence", nil, false, "unknown", ""},
-		{"undelivered", nil, true, "refused", ""},
+		{"bare ack from an old daemon", &ipc.ArmResponse{OK: true}, false, "pending", 0, "", 1},
+		{"nack", &ipc.ArmResponse{OK: false, Reason: reason}, false, "refused", 0, reason, 1},
+		{"refused with a generation", &ipc.ArmResponse{Outcome: ipc.ArmOutcomeRefused, Generation: 6, Reason: reason}, false, "refused", 6, reason, 1},
+		{"pending", &ipc.ArmResponse{Outcome: ipc.ArmOutcomePending, Generation: 3, Reason: reason}, false, "pending", 3, reason, 1},
+		{"confirmed", &ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 4}, false, "confirmed", 4, "", 0},
+		{"duplicate", &ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeDuplicate, Generation: 2}, false, "duplicate", 2, "", 0},
+		{"an inconsistent reply", &ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeRefused, Generation: 2, Reason: reason}, false, "unknown", 0, "", 1},
+		{"silence", nil, false, "unknown", 0, "", 1},
+		{"undelivered", nil, true, "refused", 0, "", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			socket := armTestSocketPath(t)
@@ -1350,17 +1597,17 @@ func TestBabysitArmJSONForwarded(t *testing.T) {
 
 			stdout, stderr, code := runBabysitCLI(t, armChildEnv(t, writeArmTestGhShim(t)), "babysit", "42", "--agent", "claude", "--json")
 
-			if code != 1 {
-				t.Fatalf("exit code = %d, want 1 (stdout %q stderr %q)", code, stdout, stderr)
+			if code != tc.exit {
+				t.Fatalf("exit code = %d, want %d (stdout %q stderr %q)", code, tc.exit, stdout, stderr)
 			}
 			got := decodeArmJSON(t, stdout)
-			if got.Outcome != tc.outcome || got.Where != "forwarded" || got.Generation != 0 || got.PR != 42 || got.Repo != "owner/repo" {
-				t.Errorf("object = %+v, want a forwarded %s with generation 0", got, tc.outcome)
+			if got.Outcome != tc.outcome || got.Where != "forwarded" || got.Generation != tc.generation || got.PR != 42 || got.Repo != "owner/repo" {
+				t.Errorf("object = %+v, want a forwarded %s with generation %d", got, tc.outcome, tc.generation)
 			}
 			if tc.reason != "" && got.Reason != tc.reason {
 				t.Errorf("reason = %q, want the daemon's %q verbatim", got.Reason, tc.reason)
 			}
-			if tc.reason == "" && got.Reason == "" {
+			if tc.reason == "" && tc.exit != 0 && got.Reason == "" {
 				t.Error("reason is empty, want an explanation")
 			}
 		})

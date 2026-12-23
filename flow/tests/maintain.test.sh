@@ -16,7 +16,12 @@
 #                                        context-budget breaches downgrade to
 #                                        "warn"
 #     check.sh --strict                 full check; any "warn" also fails CI
-#     check.sh --write                  regenerate marker-bounded generated
+#     check.sh --skip-gate              never executes the gateCommand; records
+#                                        gate-command as "skip" (never "pass")
+#                                        for a caller whose CI already runs the
+#                                        identical gate in another job; combines
+#                                        with any mode (case 15d)
+#     check.sh --write                 regenerate marker-bounded generated
 #                                        sections in place from canonical
 #                                        sources (never touches content
 #                                        outside a marker pair); fails closed
@@ -842,6 +847,53 @@ run_check "${ROOT}"
 assert_has_result "gate-command" "skip" "case15c unrunnable gateCommand must skip, never silently pass"
 n_gc_pass="$(count_results "gate-command" "pass")"
 is_eq0 "${n_gc_pass}" || fail "case15c: unrunnable gateCommand must not report pass (got ${n_gc_pass} pass results)"
+rm -rf "${ROOT}"
+
+# =====================================================================
+# Case 15d: --skip-gate — the narrowest explicit opt-out for a caller whose
+# CI run already executes the identical gate in another job (flow-ci.yml's
+# flow-maintenance job when its flow-test job runs flow/scripts/run-checks.sh).
+#  15d-1. gate is not executed, gate-command is a skip (never pass, never
+#         fail -- even for a gate that would be red), with a message that
+#         names the opt-out; every other check is unaffected; the summary
+#         counts the skip.
+#  15d-2. works on either side of --changed <files>, and is still narrowed
+#         by --changed for the other checks.
+#  15d-3. without the flag the same gate does run (control: the opt-out is
+#         explicit, never a default).
+# =====================================================================
+ROOT="$(mktemp -d)"
+setup_base "${ROOT}"
+bootstrap_markers "${ROOT}"
+jq '(.projects[] | select(.slug=="flow") | .gateCommand) = "touch skip-gate-ran; false"' \
+  "${ROOT}/.cenci/config.json" > "${ROOT}/.cenci/config.json.tmp"
+mv "${ROOT}/.cenci/config.json.tmp" "${ROOT}/.cenci/config.json"
+run_check "${ROOT}" --skip-gate
+assert_exit_zero "case15d-1 --skip-gate with an otherwise-red gate exits zero"
+assert_has_result "gate-command" "skip" "case15d-1 --skip-gate records gate-command as skip"
+assert_eq "$(count_results "gate-command" "pass")" "0" "case15d-1 --skip-gate must never report a gate-command pass"
+assert_eq "$(count_results "gate-command" "fail")" "0" "case15d-1 --skip-gate must not run (and so cannot fail) the gate"
+assert_contains "${REPORT_TEXT}" "SKIP gate-command" "case15d-1 text output names the skipped gate-command"
+assert_contains "${REPORT_TEXT}" "--skip-gate" "case15d-1 skip message names the --skip-gate opt-out"
+assert_has_result "front-matter" "pass" "case15d-1 other checks still run"
+assert_has_result "structural-tests" "pass" "case15d-1 structural-tests still run"
+assert_eq "$(printf '%s' "${REPORT_JSON}" | jq '.summary.skip == ([.results[] | select(.status=="skip")] | length)')" "true" "case15d-1 summary.skip counts the skipped gate"
+assert_eq "$(printf '%s' "${REPORT_JSON}" | jq '.summary.skip >= 1')" "true" "case15d-1 summary.skip includes the gate skip"
+assert_contains "${REPORT_TEXT}" "summary: pass=" "case15d-1 summary line is still printed"
+[[ ! -e "${ROOT}/flow/skip-gate-ran" ]] || fail "case15d-1 --skip-gate executed the gateCommand"
+
+run_check "${ROOT}" --changed flow/README.md --skip-gate
+assert_has_result "gate-command" "skip" "case15d-2 --skip-gate after --changed <files>"
+assert_eq "$(count_results "gate-command" "pass")" "0" "case15d-2 no gate-command pass"
+assert_exit_zero "case15d-2 --changed ... --skip-gate exits zero"
+run_check "${ROOT}" --skip-gate --changed flow/README.md
+assert_has_result "gate-command" "skip" "case15d-2 --skip-gate before --changed <files>"
+assert_eq "$(count_results "gate-command" "pass")" "0" "case15d-2 no gate-command pass (flag first)"
+[[ ! -e "${ROOT}/flow/skip-gate-ran" ]] || fail "case15d-2 --skip-gate with --changed executed the gateCommand"
+
+run_check "${ROOT}"
+assert_has_result "gate-command" "fail" "case15d-3 without --skip-gate the red gate still fails"
+[[ -e "${ROOT}/flow/skip-gate-ran" ]] || fail "case15d-3 without --skip-gate the gateCommand did not run"
 rm -rf "${ROOT}"
 
 # =====================================================================
