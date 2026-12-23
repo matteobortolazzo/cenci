@@ -134,13 +134,13 @@ Reproduce the counts from this file, run from the repository root:
 awk -F'|' '/^## /{s=""} /^### /{s=$0} s ~ /^### (Repository keys|Host keys|Environment overrides|Installer choices|Run and setup flags|Client templates)/ && /^\| `/ {d=$5; gsub(/ /,"",d); if (d!="deprecated" && d!="internal") b++; if (d=="keep" || d=="advanced") a++} s ~ /^### Prompts/ && /^\| `/ && $2 ~ /\(required\)/ {pb++} s ~ /^### Target required prompts/ && /^\| `/ {pa++} END{if (b=="" || a=="" || pb=="" || pa=="") {print "error: a counter is empty" > "/dev/stderr"; exit 1} print "public-before=" b, "public-after=" a, "prompts-before=" pb, "prompts-after=" pa}' docs/configuration-defaults.md
 ```
 
-The command prints `public-before=194 public-after=148 prompts-before=24 prompts-after=2`,
+The command prints `public-before=195 public-after=149 prompts-before=24 prompts-after=2`,
 which are the numbers in this table. Change a disposition or add a row and update both.
 
 | Measure | Before | After |
 |---|---|---|
 | Required prompts | 24 | 2 |
-| Public options | 194 | 148 |
+| Public options | 195 | 149 |
 
 The after values are the design target that #1807 to #1816 implement against. They are not
 measured values.
@@ -217,6 +217,7 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `lazyboards.testKey` | `flow/skills/configure/phases/lazyboards.md` | derived | derived | Board actions rendering (#1813) |
 | `planning.autonomy` | `watch/internal/dispatch/autonomy.go` | `interactive` | keep | Delivery choice (#1810) |
 | `refinement.autonomy` | `flow/skills/refine/SKILL.md` | `interactive` | keep | Delivery choice (#1810) |
+| `refinement.contextBudget` | `flow/skills/orchestrate/scripts/refinement.mjs` | `400000` tokens | advanced | Hand-edited positive safe integer. Missing or invalid values use the default. Refinement reserves 20% of the smaller of this ceiling and the model window. |
 | `refinement.confirmBeforeApply` | `flow/skills/refine/SKILL.md` | `false` | advanced | Prompt removed by #1823 |
 | `refinement.automerge` | `flow/skills/refine/SKILL.md` | `off` | advanced | Prompt removed by #1823 |
 | `security.sensitivePaths` | `flow/skills/configure/references/config-schema.md` | none, added to the built-in set | advanced | None: hand-edited |

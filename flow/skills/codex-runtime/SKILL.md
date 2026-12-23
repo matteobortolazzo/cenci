@@ -130,8 +130,19 @@ consent from a filename, a coordinator's report or a stored assignment.
 
 Approval check, before anything else: a Plan-mode-approved plan is a plan produced in Plan mode in this session for `<wf> <target>`, followed by the user's `persist` or implement-the-plan turn. If this session holds no Plan-mode-approved plan for `<wf> <target>` (for example a fresh Default-mode session launched with `cenci run <wf> persist <target>`), make no tool call, write nothing and print exactly `cenci: no approved plan in this session — type /plan and resend: /plan $cenci:<wf> <target>`, then end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request. A `persist` sent while Plan mode is still active is refused first, with `leave Plan mode and resend`, before this check. The planning skill's dispatcher gate runs this approval check before `codex-runtime` is read.
 
-Otherwise start with `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"`. Check
-the complete approved proposal against the original session, including
+Otherwise start with `sh "${PLUGIN_ROOT}/codex/require-runtime.sh"`.
+For a coordinated `refine` persist only, recheck the assigned worker and
+use **Context budgets** in `orchestrate/references/coordinate.md`. Run
+`node "${PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> finish <finish>`
+with a conservative estimate for this entire persist turn, including
+comparison, guard canary, write, digest, checkpoint and read-back.
+`finish-only` allows just these steps even at the ordinary handoff threshold.
+On `handoff`, unknown capacity or a native low-context stop, preserve the
+session and use **Refinement recovery** without writing. A recovery packet
+never establishes approval. Keep the no-tools refusal above on a lost
+proposal or approval. No draft save belongs in this turn.
+
+Check the complete approved proposal against the original session, including
 choices and the exact handoff line. Supply the original Plan-mode proposal
 as literal stdin data, independently of any attachment. When the client
 supplies an attachment, pass its verified absolute path as the third
@@ -159,7 +170,10 @@ Then, for every planning workflow (`implement`, `address-review`, `refactor`, `r
    clearing or initializing any checkpoint. Run `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" digest <artifact>`.
 4. Only when step 1 saw `planned` or `complete`, persist runs `get` again just before the replacing `clear`: `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" get <ckpt> <wf> <target>`. If it still shows `status` `planned` or `complete`, run `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" clear <ckpt> <wf> <target>`. Otherwise (another `status`, or any non-zero exit, exit 3 included) persist stops without `clear` or `init` and reports it: the artifact was already rewritten but the checkpoint was not changed, so that run's next `verify` stops on the digest mismatch, and the user can discard it with the user-run `clear` named in step 1.
 5. Run `node "${PLUGIN_ROOT}/codex/checkpoint.mjs" init <ckpt> <wf> <target> planned --plan-path <artifact> --plan-digest <digest>`.
-6. For a coordinated run return the saved checkpoint to the coordinator.
+6. For coordinated refinement, verify the saved result through
+   `route.mjs resume-refine <target> codex` and require `planned`. A failed
+   read-back stops for reconciliation. Never clear or infer success on error.
+   For a coordinated run return the saved checkpoint to the coordinator.
    Only the human enters `$cenci:<wf> apply <target>` in the fresh assigned
    Herdr worker for that same stage. Never suggest a separate launcher.
    For standalone work print `cenci run <wf> apply <target> --agent codex`

@@ -362,7 +362,7 @@ function readExisting(loc) {
 
 // Reads at most one byte past the cap, so a file that grows after fstat is still bounded.
 // -> the content, or null when it exceeds MAX_FILE_BYTES.
-function readCapped(fd) {
+export function readCapped(fd) {
   const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
   let total = 0;
   while (total < buffer.length) {
@@ -373,10 +373,9 @@ function readCapped(fd) {
   return total > MAX_FILE_BYTES ? null : buffer.subarray(0, total);
 }
 
-// The approved-plan artifact reader shared by `verify` and `digest`: a repo-relative regular file
-// under .plans/ of the main checkout, no symlinked component, read within the size cap.
-// -> { digest: <64 hex>, absolute }
-function readArtifact(main, rel, label) {
+// Shared by verify, digest and refinement recovery. A safe read under .plans/
+// proves neither approval nor freshness. Only verifiedPlan checks approval state.
+export function readArtifact(main, rel, label) {
   if (!validRelativePath(rel) || !rel.startsWith(".plans/")) {
     throw fail(2, label, "plan artifact path is not under .plans/", "use a repo-relative path such as .plans/<name>.md");
   }

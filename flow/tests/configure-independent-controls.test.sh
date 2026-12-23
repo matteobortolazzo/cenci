@@ -43,7 +43,7 @@ STEP6="${SCRATCH}/step6.md"
 step6_region "$WRITE_CONFIG_PHASE" > "$STEP6" || fail 'write-config.md step 6 "Independent refinement leaves wiring" paragraph is missing'
 [[ -s "$STEP6" ]] || fail 'write-config.md step 6 "Independent refinement leaves wiring" paragraph is empty'
 assert_json() { jq -e "$2" <<<"$1" >/dev/null || fail "$3"; }
-legacy='{"refinement":{"autonomy":"lean","note":"keep"},"planning":{"autonomy":"interactive"},"automerge":{"maxChangedFiles":10,"maxDiffLines":400},"projects":[{"path":"api","automerge":{"maxChangedFiles":5,"maxDiffLines":200}}],"configureOffered":["refinement","planning","automerge"]}'
+legacy='{"refinement":{"autonomy":"lean","note":"keep","contextBudget":200000},"planning":{"autonomy":"interactive"},"automerge":{"maxChangedFiles":10,"maxDiffLines":400},"projects":[{"path":"api","automerge":{"maxChangedFiles":5,"maxDiffLines":200}}],"configureOffered":["refinement","planning","automerge"]}'
 printf '%s\n' "$legacy" > "${SCRATCH}/config.json"
 delta="$(bash "$RESOLVER" "${SCRATCH}/config.json")"
 assert_json "$delta" '.ask | index("refinement.confirmBeforeApply") != null and index("refinement.automerge") != null' 'legacy parent keys/ledger must not suppress new leaf questions'
@@ -54,9 +54,10 @@ out="$(jq -c --arg autonomy interactive "$autonomy" <<<"$legacy")"
 out="$(jq -c --argjson confirmBeforeApply false "$confirm" <<<"$out")"
 out="$(jq -c --arg automerge eligible "$grant" <<<"$out")"
 assert_json "$out" '.refinement.autonomy == "interactive" and .refinement.confirmBeforeApply == false and .refinement.automerge == "eligible"' 'all three refinement answers compose independently'
+assert_json "$out" '.refinement.contextBudget == 200000' 'switching all three options preserves the custom context budget'
 out="$(jq -c --argjson confirmBeforeApply false "$confirm" <<<"$legacy")"
 out="$(jq -c --arg automerge eligible "$grant" <<<"$out")"
-assert_json "$out" '.refinement == {autonomy:"lean",note:"keep",confirmBeforeApply:false,automerge:"eligible"}' 'independent leaves preserve siblings and explicit false'
+assert_json "$out" '.refinement == {autonomy:"lean",note:"keep",contextBudget:200000,confirmBeforeApply:false,automerge:"eligible"}' 'independent leaves preserve siblings and explicit false'
 assert_json "$out" '.planning.autonomy == "interactive" and .automerge.maxChangedFiles == 10' 'merge grant never changes planning or risk policy'
 printf '%s\n' "$out" > "${SCRATCH}/config.json"
 delta="$(bash "$RESOLVER" "${SCRATCH}/config.json")"
@@ -71,6 +72,7 @@ printf '%s\n' "$out" > "${SCRATCH}/config.json"
 delta="$(bash "$RESOLVER" "${SCRATCH}/config.json")"
 assert_json "$delta" '.ask | all(. != "dispatch.planRefined" and . != "automerge.enabled" and . != "planning.attended")' 'successful fleet choices are tracked separately'
 delta="$(bash "$RESOLVER" "${SCRATCH}/config.json" --all)"
+assert_json "$delta" '.ask | index("refinement.contextBudget") == null' 'the hand-edited budget has no configure prompt'
 assert_json "$delta" '.ask | index("refinement.confirmBeforeApply") != null and index("refinement.automerge") != null and index("dispatch.planRefined") != null and index("automerge.enabled") != null and index("planning.attended") != null' '--all reopens every independent control'
 for required in 'confirmBeforeApplyAnswer' 'refinementAutomergeAnswer' 'cenci:configure-confirm-before-apply' 'cenci:configure-refinement-automerge' '--argjson confirmBeforeApply' '--arg automerge' 'dispatch.planRefined' 'automerge.enabled' 'planning.attended'; do
   grep -Fq -- "$required" "$STEP6" || fail "write-config.md step 6 'Independent refinement leaves wiring' must wire $required"

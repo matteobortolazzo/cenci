@@ -101,13 +101,19 @@ export function finished(main, r, handle) {
   return 'finished';
 }
 
-export function send(main, r, stage, client, handle, exit = false) {
+export function registered(main, r, stage, client, handle) {
   const rec = loadTerminal(main, r.id, handle);
+  requireValid(rec.run === r.run && rec.stage === stage);
   const { fingerprint } = readRecord(recordPath(main, handle) + '.ready');
   requireValid(/^[a-f0-9]{64}$/.test(fingerprint));
   const registration = readRecord(path.join(plans(main), '.worker-' + fingerprint));
   requireValid(registration.id === r.id && registration.run === r.run
     && registration.agent === client && registration.stage === stage);
+  return rec;
+}
+
+export function send(main, r, stage, client, handle, exit = false) {
+  const rec = registered(main, r, stage, client, handle);
   // One literal line. No terminal escapes, pasted line breaks, forced sends,
   // human-only persist/apply commands or plain attended Claude implementation.
   const text = exit ? '/exit' : fs.readFileSync(0, 'utf8').replace(/\r?\n$/, '');

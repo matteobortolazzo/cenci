@@ -29,8 +29,9 @@ If unavailable, return the proposed answer and blocker.
 For **Open a worker**, follow the shared Herdr Core procedure. Use the
 installed `scripts/route.mjs` with `scripts/herdr.mjs` to bind each assignment before launch and
 open the audited worker through `scripts/open.sh` in the caller's Herdr tab space.
-Keep **Context budgets**
-and the foreground loop active through approvals. Load the assigned
+Keep **Context budgets** and the foreground loop active through approvals.
+Use **Refinement recovery** (`scripts/refinement.mjs` via the router) on
+entry and at each milestone, including before releasing a worker. Load the assigned
 worker client's instructions even when the coordinator uses another client.
 The following examples apply only to Claude workers.
 

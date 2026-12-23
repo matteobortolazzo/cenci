@@ -7,6 +7,7 @@ here="$(cd "$directory" && pwd -P)" || exit 2
 python3 - "$here/../skills" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -62,6 +63,22 @@ class Approval(unittest.TestCase):
         codex = prose("orchestrate/codex.md")
         self.assertIn("Only a human issues the fresh `apply`", codex)
         self.assertNotIn("--orchestrated=", codex)
+
+    def test_recovery_never_promotes_a_draft_or_spends_reserve_on_investigation(self):
+        runtime = prose("codex-runtime/SKILL.md", "Persist step")
+        self.assertLess(runtime.index("Approval check, before anything else"), runtime.index("finish-only"))
+        self.assertIn("never establishes approval", runtime)
+        self.assertIn("Guard canary preflight", runtime)
+        for client in ("SKILL.md", "codex.md"):
+            with self.subTest(client=client):
+                entry = prose("refine/" + client).split("**Sizing recovery entry.**")[0]
+                for step in ("resume-refine", "pack-refine", "budget refine <used> <window> <next> <finish>",
+                             "finish-only", "Refinement recovery"):
+                    self.assertIn(step, entry)
+        recovery = prose("orchestrate/references/coordinate.md", "Refinement recovery")
+        for gate in ("Plan mode", "coordinator", "save-refine", "same-session",
+                     "human-only", "untrusted", "verify", "never infer approval"):
+            self.assertIn(gate, recovery)
 
 
     def test_initial_grants_cannot_replace_a_prior_plan(self):
@@ -161,6 +178,36 @@ fi
         self.candidate.touch()
         self.assertNotEqual(self.publish().returncode, 0)
         self.assertFalse(self.target.exists())
+
+    def test_draft_with_the_right_header_and_digest_cannot_be_applied(self):
+        route = skills / "orchestrate/scripts/route.mjs"
+        checkpoint = skills.parent / "codex/checkpoint.mjs"
+        ckpt = ".cenci/checkpoints/refine-42.json"
+        env = dict(os.environ, HOME=str(self.root))
+        env.pop("CENCI_LAUNCH_ID", None)
+        env.pop("CENCI_SANDBOX", None)
+        def call(*args, ok=True, data=""):
+            result = subprocess.run(args, cwd=self.root, env=env, input=data, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0 if ok else 2, (args, result.stderr))
+            return result.stdout.strip()
+        call("git", "remote", "add", "origin", "https://github.com/org/demo.git")
+        call("node", route, "bind", "42", "refine")
+        proposal = call("node", route, "header", "refine", "42") + "\nThe original candidate"
+        draft = json.dumps({"status": "draft", "notes": {"proposal": proposal}})
+        attachment = self.root / "approved-plan.md"
+        attachment.write_text(draft)
+        call("node", route, "check", "refine", "42", attachment, data=proposal, ok=False)
+        rel = ".plans/codex/refine-42.md"
+        (self.plans / "codex").mkdir()
+        (self.root / rel).write_text(draft)
+        digest = call("node", checkpoint, "digest", rel)
+        call("node", checkpoint, "init", ckpt, "refine", "42", "planned",
+             "--plan-path", rel, "--plan-digest", digest)
+        before = (self.root / ckpt).read_bytes()
+        call("node", checkpoint, "verify", ckpt, "refine", "42", ok=False)
+        call("node", route, "resume-refine", "42", "codex", ok=False)
+        self.assertEqual(json.loads(call("node", route, "poll", "42"))[0]["action"], "hold")
+        self.assertEqual((self.root / ckpt).read_bytes(), before)
 
 
 unittest.main()

@@ -131,10 +131,37 @@ verifies the saved refinement, it can open Claude for implementation planning.
 No refinement approval authorizes source changes. Missing handoff metadata
 or lost approval context requires a fresh proposal.
 
+Orchestrated refinement defaults to a **400,000-token ceiling** per worker.
+To change it, set `refinement.contextBudget` in `.cenci/config.json`, keeping
+any other refinement settings. For example, to cap a worker at 200,000 tokens use
+
+```json
+{ "refinement": { "contextBudget": 200000 } }
+```
+
+Configure preserves this hand-edited [setting](skills/configure/references/config-schema.md).
+An absent or invalid value uses the default. Use a positive safe integer.
 The [phase budgets](skills/orchestrate/references/coordinate.md#context-budgets)
-reserve 20% for a scoped handoff. Refinement has a 120,000-token ceiling,
-also capped at half the context window. Workers use conservative estimates when
-the client doesn't report token consumption.
+reserve 20% of the smaller of the ceiling and the actual model window.
+Other phases still use at most half the window before reserving 20%.
+
+| Model window | Refinement ceiling | Stop starting new work at |
+|---:|---:|---:|
+| 315,000 | default | 252,000 |
+| 1,000,000 | default | 320,000 |
+| 315,000 | 200,000 | 160,000 |
+| 100,000 | default | 80,000 |
+
+Workers estimate the next operation and the cost of finishing before they
+start. A ready proposal can use the reserve for final checks and persistence
+if it fits. The [coordinator saves drafts](skills/orchestrate/references/coordinate.md#refinement-recovery)
+locally under `.plans/` as work progresses. Repeat the same orchestration
+request after an interruption. A fresh worker verifies the last saved draft,
+reuses current answers and evidence, and picks up unfinished work. Changes
+to the issue or repository require reconciliation. A draft grants no approval.
+After losing session context, review the proposal again in Codex Plan mode
+before same-session persistence. A verified checkpoint still requires a
+fresh human-issued apply.
 
 The [launch procedure](skills/orchestrate/references/coordinate.md#open-a-worker)
 checks the sandbox with `cenci audit`. The default omits `OPENAI_API_KEY` and

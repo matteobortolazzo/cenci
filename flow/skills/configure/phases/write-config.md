@@ -6,6 +6,8 @@ Read this file on every run, after `phases/ci-dockerfile.md` (see `SKILL.md` `##
 
    - If `existingConfig` is not null: start from the existing object, overwrite each field with the user's answers. This preserves fields the skill doesn't manage.
    - If `existingConfig` is null: create the file fresh.
+   - Preserve a hand-edited `refinement.contextBudget` on every rerun, including
+     `--all`. Only overlay answered leaves. Never prompt for or stamp the default.
 
    **Autonomy Settings wiring.** `planningAnswer`/`automergeAnswer`/`refinementAnswer` are overlaid onto
    `merge-sandbox-config.sh`'s stdout before the write: `planningAnswer` contributes a

@@ -26,8 +26,9 @@ the root conversation through the client's available user-input mechanism.
 For **Open a worker**, follow the shared Herdr Core procedure. Use the
 installed `scripts/route.mjs` to bind each assignment before launch and
 open the audited worker through `scripts/open.sh` in the caller's Herdr tab space.
-Keep **Context budgets**
-and the foreground loop active through approvals. Load the assigned
+Keep **Context budgets** and the foreground loop active through approvals.
+Use **Refinement recovery** on entry and at each milestone, including before
+releasing a worker. Only the guarded Default-mode host can save drafts. Load the assigned
 worker client's instructions even when the coordinator uses another client.
 The following examples apply only to Codex workers.
 

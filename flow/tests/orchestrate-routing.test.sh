@@ -188,16 +188,83 @@ esac""")
         self.ck('advance', 'apply')
         self.ck('complete', 'apply')
 
-    def test_budget_reserves_handoff_and_rejects_bad_inputs(self):
-        self.assertEqual(self.run_route('budget', 'refine', '95999', '258400'), 'continue')
-        self.assertEqual(self.run_route('budget', 'refine', '96000', '258400'), 'handoff')
-        self.assertEqual(self.run_route('budget', 'refine', '40000', '100000'), 'handoff')
-        self.assertEqual(self.run_route('budget', 'review', '19200', '258400'), 'handoff')
-        for phase in ('refine', 'plan', 'implement', 'review', 'repair'):
-            self.assertEqual(self.run_route('budget', phase, '1', '200000'), 'continue')
-            self.assertEqual(self.run_route('budget', phase, '8100', '20000'), 'handoff')
-            self.assertEqual(self.run_route('budget', phase, '100000', '1000000'), 'handoff')
+    def boundary(self, phase, window, threshold):
+        with self.subTest(phase=phase, window=window, threshold=threshold):
+            self.assertEqual(self.run_route('budget', phase, str(threshold - 1), str(window)), 'continue')
+            self.assertEqual(self.run_route('budget', phase, str(threshold), str(window)), 'handoff')
+
+    def test_refine_uses_the_whole_window_and_reserves_twenty_percent(self):
+        self.boundary('refine', 315000, 252000)
+        self.boundary('refine', 1000000, 320000)
+        self.boundary('refine', 100000, 80000)
+        self.boundary('refine', 20001, 16001)
+        self.boundary('refine', 1, 1)
+        self.assertFalse((self.root / '.cenci').exists())
+
+    def test_configured_budget_is_read_from_main_even_in_a_linked_worktree(self):
+        config = self.root / '.cenci/config.json'
+        config.parent.mkdir()
+        config.write_text('{"refinement":{"contextBudget":200000}}')
+        self.boundary('refine', 315000, 160000)
+        self.boundary('refine', 100000, 80000)
+        self.call('git', '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+                  'commit', '-qm', 'seed', '--allow-empty')
+        self.call('git', 'worktree', 'add', '-q', '--detach', 'nested')
+        self.root = self.root / 'nested'
+        (self.root / '.cenci').mkdir()
+        (self.root / '.cenci/config.json').write_text('{"refinement":{"contextBudget":999999}}')
+        self.boundary('refine', 315000, 160000)
+        config.write_text('{"refinement":{"contextBudget":700000}}')
+        self.boundary('refine', 1000000, 560000)
+
+    def test_absent_invalid_and_linked_config_use_the_default_without_rewriting(self):
+        config = self.root / '.cenci/config.json'
+        config.parent.mkdir()
+        invalid = [None, False, True, 0, -1, 100000.5, '200000', [], {}, 2**53]
+        for raw in ['{}', '{', 'null', '[]', '{"refinement":false}', '{"refinement":{}}',
+                    *(json.dumps({'refinement': {'contextBudget': v}}) for v in invalid)]:
+            with self.subTest(config=raw):
+                config.write_text(raw)
+                self.boundary('refine', 1000000, 320000)
+                self.assertEqual(config.read_text(), raw)
+        config.rename(self.root / 'elsewhere')
+        (self.root / 'elsewhere').write_text('{"refinement":{"contextBudget":8000}}')
+        config.symlink_to(self.root / 'elsewhere')
+        self.boundary('refine', 1000000, 320000)
+        config.unlink()
+        config.write_text(json.dumps({'refinement': {'contextBudget': 8000}, 'pad': 'x' * (1 << 20)}))
+        self.boundary('refine', 1000000, 320000)
+        config.write_text('{"refinement":{"contextBudget":8000}}')
+        config.parent.rename(self.root / 'redirected')
+        config.parent.symlink_to(self.root / 'redirected', target_is_directory=True)
+        self.boundary('refine', 1000000, 320000)
+
+    def test_non_refinement_keeps_phase_and_half_window_limits(self):
+        (self.root / '.cenci').mkdir()
+        (self.root / '.cenci/config.json').write_text('{"refinement":{"contextBudget":5}}')
+        for phase, threshold in [('plan', 25600), ('implement', 38400), ('review', 19200), ('repair', 12800)]:
+            self.boundary(phase, 1000000, threshold)
+            self.boundary(phase, 20000, 8000)
+            self.run_route('budget', phase, '1', '20000', 'finish', '10', ok=False)
             self.run_route('budget', phase, 'unknown', '200000', ok=False)
+
+    def test_project_before_investigation_and_protect_expensive_finalization(self):
+        def budget(used, *cost):
+            return self.run_route('budget', 'refine', str(used), '100000', *map(str, cost))
+        self.assertEqual(budget(70000, 9999, 10000), 'continue')
+        self.assertEqual(budget(70000, 10000, 10000), 'handoff')
+        self.assertEqual(budget(70000, 5000, 25000), 'handoff')
+        self.assertEqual(budget(80000), 'handoff')
+        self.assertEqual(budget(80000, 'finish', 19999), 'finish-only')
+        self.assertEqual(budget(80000, 'finish', 20000), 'handoff')
+        self.assertEqual(budget(100001, 'finish', 1), 'handoff')
+        (self.root / '.cenci').mkdir()
+        (self.root / '.cenci/config.json').write_text('{"refinement":{"contextBudget":20000}}')
+        self.assertEqual(budget(16000, 'finish', 3999), 'finish-only')
+        self.assertEqual(budget(16000, 'finish', 4000), 'handoff')
+        for args in [('unknown', '100000'), ('0', '0'), ('0', '-1'), ('1', '2', 'finish', '0'),
+                     ('1', '2', 'finish'), ('1', '2', '-1', '1'), ('1', '2', '3', 'unknown')]:
+            self.run_route('budget', 'refine', *args, ok=False)
 
     def test_defaults_assign_only_refinement_to_codex(self):
         self.run_route('bind', '71', 'refine')

@@ -2271,6 +2271,7 @@ CONFIG_SCHEMA=(
   'lazyboards.testCommand|string' 'lazyboards.testKey|string'
   'planning|object' 'planning.autonomy|string'
   'refinement|object' 'refinement.autonomy|string'
+  'refinement.contextBudget|number'
   'refinement.confirmBeforeApply|boolean' 'refinement.automerge|string'
   'security|object' 'security.sensitivePaths|array' 'security.sensitivePaths[]|string'
   'security.sensitivePathExemptions|array' 'security.sensitivePathExemptions[]|string'

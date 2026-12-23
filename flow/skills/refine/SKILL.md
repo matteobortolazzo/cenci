@@ -65,12 +65,24 @@ same-session recovery. Return work assigned elsewhere to the coordinator.
 Refinement ends with verification of the saved issue. Never start a worktree
 or implementation from a refinement approval.
 
-For bound work apply **Context budgets** in
-`orchestrate/references/coordinate.md` before gathering or resuming. Use a
-bounded refiner, incremental reads and compact evidence references. On a
-budget handoff stop with the verified decisions, remaining scope and next
-gate. Preserve every required check and never treat a partial proposal as
-approved.
+For bound work apply **Context budgets** and **Refinement recovery** in
+`orchestrate/references/coordinate.md`. Before each expensive operation,
+including gathering, delegation, review and write batches, run
+`node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" budget refine <used> <window> <next> <finish>`.
+On `handoff` stop new work. For a settled proposal use
+`budget refine <used> <window> finish <finish>` instead. Require `finish-only`
+and room for the remaining gates, confirmation if configured, writes and
+read-back. Never use the reserve to start another investigation.
+
+On bound runs after validating identity, use read-only `resume-refine <id> claude` and
+`pack-refine <id> claude <basis> <previous>` through that router. Give the
+host the complete packet at each milestone and before final confirmation
+or writes. Keep explicit Plan mode read-only. Recheck sources, add verified
+evidence to the fresh bundle and carry settled answers into the next round.
+A complete current independent inventory or specialist result satisfies
+its original delegation below. Re-run missing or invalidated work and retain
+all required fresh reads and gates. A draft can never substitute for a live
+sizing choice, the Confirmation Gate or verified completion.
 
 **Fetch the ticket:**
 Extract owner/repo from `git remote get-url origin` (e.g. `git@github.com:owner/repo.git` → `owner/repo`).
