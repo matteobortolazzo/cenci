@@ -16,6 +16,10 @@ grown to about a hundred tickets, because split children and follow-ups inherit
 their parent’s milestone. It now holds live defects only. See
 [Where a new ticket goes](#where-a-new-ticket-goes) before filing or moving one.
 
+The **2026-12-23** decision puts the orchestrator ahead of the setup UI. Its
+defects get their own `03 NOW` milestone. The setup UI moves from `03 NOW` to
+`04 NEXT`, and every later milestone moves down one number.
+
 ## What works today
 
 [Manual Herdr Mobile launches](../watch/README.md#refine-and-implement-from-herdr-mobile)
@@ -35,13 +39,15 @@ are planned until their acceptance evidence is available.
 |---|---|---|
 | 01 START HERE | [Protect credentials and fix PR automation](https://github.com/matteobortolazzo/cenci/milestone/23) | Live defects that expose credentials, cross a trust boundary, or make PR automation report or do the wrong thing, and the direct prerequisite of each fix. |
 | 02 NOW | [Go from issue to merge with Herdr Mobile](https://github.com/matteobortolazzo/cenci/milestone/22) | What [#1677] and the phone pilot [#1524] cannot finish without, including supervision recovery in [#1740]. |
-| 03 NOW | [Replace the configure skill with a terminal UI](https://github.com/matteobortolazzo/cenci/milestone/24) | What [#1750] needs to replace the setup interview, including the installer handoff in [#1006]. |
-| 04 NEXT | [Fix sandbox builds and installer updates](https://github.com/matteobortolazzo/cenci/milestone/21) | Sandbox image, build and plugin isolation work that no NOW outcome needs. |
-| 05 NEXT | [Show Herdr agents across machines in the Mac menu bar](https://github.com/matteobortolazzo/cenci/milestone/26) | The installed Mac check in [#1749]. |
-| 06 LATER | [Test Claude and Codex on real installations](https://github.com/matteobortolazzo/cenci/milestone/20) | Installed evidence, and real work that no NOW or NEXT outcome needs yet. |
-| 07 OWNER-LED | [Set up CI runners and verify Azure staging](https://github.com/matteobortolazzo/cenci/milestone/25) | Work that needs the owner’s accounts, credentials, devices or infrastructure approvals. |
+| 03 NOW | [Run delegated work through the orchestrator](https://github.com/matteobortolazzo/cenci/milestone/28) | What a run delegated to a coordinator through the [orchestrate skill](../flow/skills/orchestrate/SKILL.md) cannot finish without. |
+| 04 NEXT | [Replace the configure skill with a terminal UI](https://github.com/matteobortolazzo/cenci/milestone/24) | What [#1750] needs to replace the setup interview, including the installer handoff in [#1006]. |
+| 05 NEXT | [Fix sandbox builds and installer updates](https://github.com/matteobortolazzo/cenci/milestone/21) | Sandbox image, build and plugin isolation work that no NOW outcome needs. |
+| 06 NEXT | [Show Herdr agents across machines in the Mac menu bar](https://github.com/matteobortolazzo/cenci/milestone/26) | The installed Mac check in [#1749]. |
+| 07 LATER | [Test Claude and Codex on real installations](https://github.com/matteobortolazzo/cenci/milestone/20) | Installed evidence, and real work that no NOW or NEXT outcome needs yet. |
+| 08 OWNER-LED | [Set up CI runners and verify Azure staging](https://github.com/matteobortolazzo/cenci/milestone/25) | Work that needs the owner’s accounts, credentials, devices or infrastructure approvals. |
+| 09 REFACTOR | [Clean up babysit recovery, daemon and installer code](https://github.com/matteobortolazzo/cenci/milestone/27) | Cleanup with no behavior change that no other milestone needs. |
 
-The title prefix is the priority. GitHub’s milestone numbers (20 to 26) are
+The title prefix is the priority. GitHub’s milestone numbers (20 to 28) are
 identifiers and impose no order. Start `01` and `02` together. The setup and
 Mac Watch work can proceed against their shared dependencies as those land.
 Follow each ticket’s native blockers.
@@ -56,17 +62,19 @@ child. Apply the first rule that matches.
    `01 START HERE`. So does the direct prerequisite of such a fix. An
    enhancement, a port of working instructions into Go, or hardening with no
    observed failure never goes there.
-2. Work that [#1677] or [#1524] cannot finish without goes to `02 NOW`. Work
-   that [#1750] cannot finish without goes to `03 NOW`. Work already in flight
+2. Work that [#1677] or [#1524] cannot finish without goes to `02 NOW`. A
+   defect or gap in the orchestrate skill or its helpers goes to `03 NOW`,
+   unless rule 1 already claims it. Work that [#1750] cannot finish without
+   goes to `04 NEXT`. Work already in flight
    (a merged sibling, an open PR or a saved plan) stays with its family until
    it lands.
 3. Sandbox image, build and plugin isolation work that no NOW outcome needs
-   goes to `04 NEXT`. Mac Watch across machines goes to `05 NEXT`.
-4. Installed-client evidence captures go to `06 LATER`. So does real work on
+   goes to `05 NEXT`. Mac Watch across machines goes to `06 NEXT`.
+4. Installed-client evidence captures go to `07 LATER`. So does real work on
    any theme that no NOW or NEXT outcome needs yet. Say so in the ticket and
    name the milestone it returns to when an outcome starts to depend on it.
-5. Work that only the owner can do goes to `07 OWNER-LED`. An evidence capture
-   that the owner runs stays in `06 LATER`.
+5. Work that only the owner can do goes to `08 OWNER-LED`. An evidence capture
+   that the owner runs stays in `07 LATER`.
 
 Split children and `Followup` tickets inherit their parent’s milestone when they
 are created (see [followup triage](../flow/docs/followup-triage.md)). Treat
@@ -90,7 +98,7 @@ only live defect. A ticket with no milestone is untriaged.
    [#1682] arms babysit and launches CI repair, merge repair, review and
    attention workers. [#1746] returns a blocked step to the phone.
    [#1741] would let the owner hand off verified split children in one
-   decision. It waits in `06 LATER` until the pilot needs it.
+   decision. It waits in `07 LATER` until the pilot needs it.
 4. **Recover and clean up.** [#1744] verifies ownership before stopping orphan
    processes and confirms exit before releasing their slots or reclaiming a
    worktree. An unreachable Core preserves claims and worktrees. Cleanup
@@ -125,6 +133,15 @@ only live defect. A ticket with no milestone is untriaged.
 [#1601] explains incompatible arm clients. It blocks [#1682], so it sits with
 the Herdr work in `02 NOW`.
 
+## Orchestrator
+
+`03 NOW` holds the first field reports from a delegated run. [#2025] settles
+whether the helper may send a slash command without the coordinator's Herdr
+identity. [#2026] explains why a bound ticket refuses `cenci run` workers and
+decides whether coordinated workers become tracked runs. [#2027] makes a
+failed helper read say which step failed. Defects that the same run exposed
+in PR automation sit in `01 START HERE`.
+
 ## What belongs in the CLI
 
 The [pipeline migration in #479](https://github.com/matteobortolazzo/cenci/issues/479)
@@ -139,11 +156,11 @@ same PR. These changes support mobile delivery without adding a rollout gate.
 | Validate automatic eligibility against the actual plan and policy | [#1762] | `02 NOW`, in flight |
 | Choose a safe resume point and verify the answer or approval | [#1746] | `02 NOW` |
 | Confirm supervision and recover it | [#1739], [#1740] | `01 START HERE`, `02 NOW` |
-| Verify split coverage, reconcile children and hand off only with consent | [#1741] | `06 LATER` |
-| Save plans, reconcile questions and transition issue labels once | [#1763] | `06 LATER` |
-| Publish the reviewed head once and recover a lost push or PR response | [#1764] | `06 LATER` |
+| Verify split coverage, reconcile children and hand off only with consent | [#1741] | `07 LATER` |
+| Save plans, reconcile questions and transition issue labels once | [#1763] | `07 LATER` |
+| Publish the reviewed head once and recover a lost push or PR response | [#1764] | `07 LATER` |
 
-The three ports in `06 LATER` replace instructions that work today, and no
+The three ports in `07 LATER` replace instructions that work today, and no
 failure has been reported against them. Move one to `02 NOW` when the pilot or
 [#1746] starts to depend on it.
 
@@ -195,9 +212,9 @@ project and [#1753] publishes the exact reviewed repository diff through a PR.
 the renderers and cannot be refined until its parent [#1770] is re-cut.
 
 [#1005] preserves installed subsets on upgrade. [#1006] connects the installer
-to setup without a second wizard. Both sit in `03 NOW`, because [#1748] cannot
+to setup without a second wizard. Both sit in `04 NEXT`, because [#1748] cannot
 retire tmux without them. The four deletion batches [#1823] to [#1826] remove
-files that the redirect has already made unreachable. They wait in `06 LATER`
+files that the redirect has already made unreachable. They wait in `07 LATER`
 with [#1755], the installed check that closes the retirement.
 
 Offer one delivery choice among off, PR-only and eligible automerge. Recommend
@@ -224,6 +241,9 @@ permissions or running sessions. [#1674] records the installed Claude rollout,
 [#1648] the optional Codex planning handoff and [#1647] the Claude app phone
 test. A closed implementation issue does not substitute for installed evidence.
 
+[#2025]: https://github.com/matteobortolazzo/cenci/issues/2025
+[#2026]: https://github.com/matteobortolazzo/cenci/issues/2026
+[#2027]: https://github.com/matteobortolazzo/cenci/issues/2027
 [#1005]: https://github.com/matteobortolazzo/cenci/issues/1005
 [#1006]: https://github.com/matteobortolazzo/cenci/issues/1006
 [#1524]: https://github.com/matteobortolazzo/cenci/issues/1524
