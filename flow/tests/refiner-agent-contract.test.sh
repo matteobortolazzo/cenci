@@ -153,6 +153,15 @@ if [[ -n "${skill}" ]]; then
   skill_frontmatter="$(printf '%s' "${skill}" | awk 'NR==1 && $0=="---" {inFM=1; next} inFM && $0=="---" {exit} inFM {print}')"
   assert_contains "${skill_frontmatter}" "model: sonnet" "skills/refine/SKILL.md frontmatter"
   assert_not_contains "${skill_frontmatter}" "model: opus" "skills/refine/SKILL.md frontmatter"
+  # Claude may receive a pasted command as chat. Both the slash command
+  # and Claude's Skill tool must be able to start the same workflow.
+  assert_contains "${skill_frontmatter}" "user-invocable: true" "direct /cenci:refine"
+  if [[ "${skill_frontmatter}" =~ (^|$'\n')disable-model-invocation:[[:blank:]]*([^[:space:]]+) &&
+        "${BASH_REMATCH[2]}" != false ]]; then
+    fail "Claude must be able to invoke cenci:refine for a pasted request"
+  fi
+  assert_contains "${skill_frontmatter}" 'when_to_use: "Use only when the user explicitly asks to refine a specific ticket, including a pasted /cenci:refine command' "Claude refine trigger"
+  assert_contains "${skill_frontmatter}" "Skip questions and bug reports about the command itself." "discussing refine does not start it"
   # Delegation to the refiner agent must be explicit, via the Task tool.
   assert_contains "${skill}" "Task" "skills/refine/SKILL.md"
   assert_contains "${skill}" "refiner" "skills/refine/SKILL.md"
