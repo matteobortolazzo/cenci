@@ -4031,13 +4031,21 @@ A [tracked run on Herdr Core](#tracked-launches-on-herdr-core) keeps its ticket'
 worktree until the run is proven exited. A finished turn, `workflow complete`, an idle
 shell, a closed viewer or an unreachable Core frees nothing. The run records are read
 directly, so this also holds for `cenci worktrees prune` with the daemon down. The
-worktree is reported as `in use`; `cenci runs ls` shows which run holds it.
+worktree is reported as `in use`, with the run behind it, for example
+`in use (implement run on #42; see cenci runs ls)`. `cenci worktrees prune` prints that
+on the worktree's line, and the daemon logs it without `-verbose`, once while it lasts.
 
 - A `refine` or `implement` run holds the worktrees of its issue number, also when
   another repository has the same number.
 - A `ci-repair`, `merge-repair` or `babysit-review` run holds the worktrees of the issues
   its pull request may close, according to babysit state. When no state says what it
   closes, it holds every ticketed worktree, in every repository.
+- A run recorded by an older release (record schema 1 or 2) holds the worktrees of its
+  issue number until no process in its recorded container carries its launch ID, or the
+  container is not running. A container or process listing that cannot be read keeps the
+  hold. `cenci runs ls` lists it as `unknown` with the older-release reason. Such a
+  record that was never confirmed names no container, so it holds until a later
+  `cenci run` of the same ticket and workflow proves it exited and replaces it.
 
 To opt a repo out, or to change the stale threshold, set this in its `.cenci/config.json`:
 
@@ -4096,9 +4104,6 @@ keeping every worktree this pass`, when:
 
 - A Herdr run is matched to a worktree by ticket number, never by directory. A run
   started from inside a worktree with no ticket number is not tied to it.
-- A run recorded by an older release (record schema 1 or 2) does not hold a worktree.
-  `cenci runs ls` shows it.
-
 - An agent running in a window that is not named for a ticket is covered only by the
   1-hour grace and the pane-directory check. A long-idle agent working in a worktree of
   an already finished ticket, from a window with no recognizable name or a different
@@ -4132,7 +4137,7 @@ cenci worktrees prune --dry-run   # print what prune would remove, change nothin
 - Unlike the daemon pass, the manual commands run even when `worktreeCleanup.enabled` is
   `false` (they print a note), but a malformed `worktreeCleanup` block is an error.
 - A [Herdr run](#herdr-runs) not proven exited keeps its ticket's worktree, with or
-  without the daemon. `cenci runs ls` shows the run.
+  without the daemon. The `kept` and `keep` lines name the run; `cenci runs ls` shows it.
 - When tmux cannot be read (including inside the sandbox) or a Herdr run record cannot be
   read, `prune` keeps every worktree as `in-use status unknown`; `ls` and `--dry-run`
   still show the real verdict, marked

@@ -116,6 +116,7 @@ func newOwnedWorld(t *testing.T) *ownedWorld {
 		}
 		return runs, errors.Join(err, w.storeErr)
 	}
+	w.d.owned.legacy = w.store.LegacyHolds
 	w.d.owned.sameProcess = func(pid int, start string) bool {
 		w.mu.Lock()
 		defer w.mu.Unlock()
@@ -601,11 +602,11 @@ func TestInstallHostSeams_WiresOwnedRunsOutsideASandboxOnly(t *testing.T) {
 		t.Setenv("XDG_STATE_HOME", t.TempDir())
 		t.Setenv("CENCI_SANDBOX", inSandbox)
 		d := newTestDaemon(&tmuxtest.MockClient{})
-		if d.owned.list != nil || d.owned.sameProcess != nil {
+		if d.owned.list != nil || d.owned.sameProcess != nil || d.owned.legacy != nil {
 			t.Fatal("newDaemon wired the host's launch records")
 		}
 		d.installHostSeams(nil)
-		if wired := d.owned.list != nil && d.owned.sameProcess != nil; wired != (inSandbox == "") {
+		if wired := d.owned.list != nil && d.owned.sameProcess != nil && d.owned.legacy != nil; wired != (inSandbox == "") {
 			t.Fatalf("CENCI_SANDBOX=%q: wired = %v", inSandbox, wired)
 		}
 		if d.owned.list != nil {

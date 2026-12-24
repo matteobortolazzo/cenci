@@ -152,9 +152,12 @@ func ownedEnded(l herdr.Lifecycle) bool {
 // loop-owned; a pass gets copies and reports through results (see runPass).
 type ownedState struct {
 	// list verifies the records probe accepts and sameProcess re-checks a start
-	// time. Both are nil in newDaemon, which turns all of this off;
-	// installHostSeams wires them outside a sandbox.
+	// time. legacy lists the older releases' runs that may still be live; only
+	// the worktree pass reads it, so they are never published. All are nil in
+	// newDaemon, which turns all of this off; installHostSeams wires them
+	// outside a sandbox.
 	list        func(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error)
+	legacy      func(ctx context.Context) ([]refinerun.OwnedRun, error)
 	sameProcess func(pid int, start string) bool
 
 	view herdr.Observation
@@ -239,6 +242,11 @@ func newOwnedState() ownedState {
 // each call.
 func hostOwnedRuns(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error) {
 	return refinerun.New(refinerun.Dir(), refinerun.Options{}).OwnedAt(ctx, probe)
+}
+
+// hostLegacyHolds is the real legacy seam, over the same records.
+func hostLegacyHolds(ctx context.Context) ([]refinerun.OwnedRun, error) {
+	return refinerun.New(refinerun.Dir(), refinerun.Options{}).LegacyHolds(ctx)
 }
 
 // reconcileOwned binds every known run against the latest observation and starts

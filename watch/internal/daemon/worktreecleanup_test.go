@@ -3,6 +3,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -330,6 +332,9 @@ func (fx *wtFixture) wire(d *Daemon, mc *tmuxtest.MockClient) {
 		d.owned.list = func(context.Context, func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error) {
 			return []refinerun.OwnedRun{}, nil
 		}
+	}
+	if d.owned.legacy == nil {
+		d.owned.legacy = func(context.Context) ([]refinerun.OwnedRun, error) { return nil, nil }
 	}
 	d.worktreeInSandbox = func() bool { return false }
 	d.worktreeRegistryPath = filepath.Join(fx.stateDir, "cenci", "worktree-repos.json")
@@ -2112,6 +2117,11 @@ func TestWorktreeCleanup_UnknownOwnedRunsRemoveNothing(t *testing.T) {
 			fx.d.owned.list = nil
 			return func() { fx.d.owned.list = list }
 		}},
+		{"no legacy source", func(_ *testing.T, fx ownedWT) func() {
+			legacy := fx.d.owned.legacy
+			fx.d.owned.legacy = nil
+			return func() { fx.d.owned.legacy = legacy }
+		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fx := newOwnedWT(t)
@@ -2129,6 +2139,59 @@ func TestWorktreeCleanup_UnknownOwnedRunsRemoveNothing(t *testing.T) {
 			fx.runPass()
 			fx.requireRemoved(first, second)
 		})
+	}
+}
+
+// writeLegacyRecord writes a confirmed schema 2 Herdr refine record of ticket n,
+// as an older release left it, and returns its launch ID.
+func writeLegacyRecord(t *testing.T, dir string, n int) string {
+	t.Helper()
+	launchID := fmt.Sprintf("%032x", 0xabc000+n)
+	repo := strings.ToLower(ownedRepo)
+	sum := sha256.Sum256([]byte(repo + "\x00" + strconv.Itoa(n) + "\x00refine"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wtWriteFile(t, filepath.Join(dir, hex.EncodeToString(sum[:])+".json"), fmt.Sprintf(
+		`{"schema":2,"repo":%q,"issue":%d,"workflow":"refine","launcherPid":1,"launcherStart":"1","backend":"herdr","socket":"","session":"","windowId":"","paneId":"","address":"t%d","launchId":%q,"container":"claude-cenci-r-1","runtime":"docker","name":"%d-refine","status":"confirmed","reservedAt":"2026-12-01T10:00:00Z","confirmedAt":"2026-12-01T10:05:00Z","generation":"%032x"}`,
+		repo, n, n, launchID, n, 0xfee000+n))
+	return launchID
+}
+
+// A record of an older release holds its worktree until its launch processes are
+// proven gone, and is never published as an owned run.
+func TestWorktreeCleanup_LegacyHerdrRunHoldsItsWorktreeAndIsNeverPublished(t *testing.T) {
+	fx := newOwnedWT(t)
+	held, control := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+	writeLegacyRecord(t, fx.w.dir, 42)
+	fx.w.dead[writeLegacyRecord(t, fx.w.dir, 43)] = true
+	fx.w.observe()
+	fx.w.wantNoOwnedRow()
+	logs := captureLog(t)
+
+	fx.runPass()
+
+	fx.requireKept(held)
+	fx.requireRemoved(control)
+	if !hasLine(logs.String(), "worktree-cleanup:", "in use (refine run on #42; see cenci runs ls)") {
+		t.Errorf("log does not name the run holding the worktree:\n%s", logs)
+	}
+}
+
+// The run behind a keep is logged without -verbose, once while it holds.
+func TestWorktreeCleanup_RunHoldIsLoggedOnceWithoutVerbose(t *testing.T) {
+	fx := newOwnedWT(t)
+	held := fx.mergedWorktree(fx.repo, 42)
+	fx.w.launch(90, refinerun.WorkflowCIRepair)
+	logs := captureLog(t)
+
+	fx.runPass()
+	fx.runPass()
+
+	fx.requireKept(held)
+	const why = "in use (ci-repair run on PR #90; see cenci runs ls)"
+	if got := strings.Count(logs.String(), why); got != 1 {
+		t.Errorf("%q logged %d times, want once:\n%s", why, got, logs)
 	}
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -121,13 +122,27 @@ func loadWorktreesPass(ctx context.Context, out io.Writer) (worktreesPass, error
 
 // worktreeLiveSources are the production live sources plus the run store, which
 // is read here and not through the daemon so an owned run is seen with the daemon
-// down.
+// down, older releases' records included.
 func worktreeLiveSources() worktreeclean.LiveSources {
 	return worktreeclean.LiveSources{
 		OwnedRuns: func(ctx context.Context) ([]worktreeclean.OwnedRun, error) {
-			return daemon.OwnedInUse(refinerun.New(refinerun.Dir(), refinerun.Options{}).Owned(ctx))
+			store := refinerun.New(refinerun.Dir(), refinerun.Options{})
+			runs, err := store.Owned(ctx)
+			older, olderErr := store.LegacyHolds(ctx)
+			return daemon.OwnedInUse(append(runs, older...), cmp.Or(err, olderErr))
 		},
 	}
+}
+
+// runHoldSuffix names the owned run behind an in-use keep.
+func runHoldSuffix(c worktreeclean.Classification, live worktreeclean.LiveState) string {
+	if c.Reason != worktreeclean.KeepInUse {
+		return ""
+	}
+	if hold := live.RunHold(worktreeclean.TargetOf(c.Entry).Ticket); hold != "" {
+		return " (" + hold + ")"
+	}
+	return ""
 }
 
 // readWorktreeOutcomes reads the GitHub outcome of every ticket the worktrees are
@@ -226,7 +241,7 @@ func worktreesPrune(out, errOut io.Writer, dryRun bool) int {
 			if removable(c) {
 				say(out, "would remove %s: %s, %s%s\n", worktreeName(c.Entry), c.Verdict, sizeText(c), p.unknownSuffix(c))
 			} else {
-				say(out, "keep %s: %s\n", worktreeName(c.Entry), keepLabel(c.Reason))
+				say(out, "keep %s: %s%s\n", worktreeName(c.Entry), keepLabel(c.Reason), runHoldSuffix(c, p.live))
 			}
 			printWorktreeCause(out, c)
 		}
@@ -235,18 +250,20 @@ func worktreesPrune(out, errOut io.Writer, dryRun bool) int {
 
 	failed := false
 	for _, c := range worktreeclean.ClassifyAll(ctx, p.repo, p.entries, p.options(p.live, true)) {
+		live := p.live
 		if removable(c) {
 			// The classification above is a minute old by the time a long pass
 			// reaches this worktree: read what is live again and judge it again
 			// with the strict guards right before the removal.
-			o := p.options(worktreeclean.ReadLiveState(ctx, worktreeLiveSources()), true)
+			live = worktreeclean.ReadLiveState(ctx, worktreeLiveSources())
+			o := p.options(live, true)
 			c = worktreeclean.Classify(ctx, p.repo, c.Entry, o)
 			if removable(c) {
 				failed = pruneOne(ctx, out, errOut, p.repo, c, o) || failed
 				continue
 			}
 		}
-		say(out, "kept %s: %s\n", worktreeName(c.Entry), keepLabel(c.Reason))
+		say(out, "kept %s: %s%s\n", worktreeName(c.Entry), keepLabel(c.Reason), runHoldSuffix(c, live))
 		printWorktreeCause(out, c)
 	}
 	if interrupted(ctx, errOut, "prune") || failed {

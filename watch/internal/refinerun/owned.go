@@ -78,6 +78,32 @@ func (s *Store) OwnedAt(ctx context.Context, probe func(OwnedRun) bool) ([]Owned
 	}))
 }
 
+// LegacyHolds lists the Herdr runs an older release recorded (schemas 1 and 2)
+// that may still be live, for worktree reclaim only: Owned leaves them out, so
+// they are never published or counted. A run is left out only when launchAlive
+// proves its launch processes gone, so an unreadable container or process
+// listing holds. A reservation recorded no container, so nothing proves that for
+// it. A record that cannot be read is the error. The list is never nil, and
+// nothing is deleted or rewritten.
+func (s *Store) LegacyHolds(ctx context.Context) ([]OwnedRun, error) {
+	entries, err := s.list(ctx, func(rec Record) bool {
+		return rec.Schema != schemaVersion && rec.Backend == BackendHerdr
+	})
+	runs := []OwnedRun{}
+	for _, e := range entries {
+		rec := e.Result.Record
+		// An empty record is an unreadable one, which err already reports.
+		if rec == (Record{}) || (rec.Container != "" && s.launchAlive(ctx, rec) == no) {
+			continue
+		}
+		runs = append(runs, OwnedRun{
+			Handle: e.Handle, Repository: rec.Repo, Issue: rec.Issue, Workflow: rec.Workflow,
+			Lifecycle: herdr.LifecycleUnknown, Verdict: VerdictUnknown, Reason: e.Result.Reason,
+		})
+	}
+	return runs, err
+}
+
 // SameProcess reports whether pid is still the process with the start identity
 // start. Anything that cannot be read, and an empty start, is false.
 func SameProcess(pid int, start string) bool {

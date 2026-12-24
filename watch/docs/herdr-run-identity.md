@@ -185,8 +185,13 @@ checked), keeps every worktree as `in-use status unknown`.
   pull request may close, and every ticketed worktree when no state says.
 - A worktree without a ticket number is not tied to any run, so a run started from
   inside one does not hold it.
-- `Owned` does not return schema 1 and 2 records, so a run an older release
-  recorded holds nothing here; `cenci runs ls` still shows it.
+- `Owned` does not return schema 1 and 2 records, so they are never published or
+  counted toward capacity. Reclaim reads the Herdr ones through `LegacyHolds`: one
+  holds its number until the launch-process probe answers a definite no. An unreadable
+  listing is not a no, and neither is a reservation, which records no container.
+  `cenci runs ls` shows them.
+- A keep caused by a run names its workflow and number (`LiveState.RunHold`), on the
+  `prune` line and in the daemon log without `-verbose`.
 - A guard that reads live sources before a destructive removal reads the slow sources
   first and the fast ones last. `ReadLiveState` reads the owned runs before the tmux
   pane listing, so the fast snapshot is as fresh as possible when the worktree is

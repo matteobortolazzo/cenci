@@ -57,6 +57,7 @@ type LiveState struct {
 // number, or the pull request number when PullRequest is set.
 type OwnedRun struct {
 	Repo        string
+	Workflow    string
 	Number      int
 	PullRequest bool
 }
@@ -234,19 +235,39 @@ func InUseGuard(ls LiveState, strict bool) Guard {
 			}
 		}
 		if t.Ticket > 0 {
-			return ls.ownedHolds(t.Ticket)
+			_, held, err := ls.ownedHolder(t.Ticket)
+			return held, err
 		}
 		return false, nil
 	}
 }
 
-// ownedHolds reports whether an owned run may be working on ticket. An issue run
-// holds its own number, whatever its repository. A pull request run records no
-// ticket, so it holds every ticket its pull request may close, which is all of
+// RunHold names the owned run that holds ticket's worktree, to explain an in-use
+// keep, and "" when none does. An answer that cannot be told is "" too:
+// InUseGuard reports that one as an error. It carries no path or launch ID.
+func (ls LiveState) RunHold(ticket int) string {
+	if ticket <= 0 {
+		return ""
+	}
+	run, held, err := ls.ownedHolder(ticket)
+	if err != nil || !held {
+		return ""
+	}
+	subject := "#"
+	if run.PullRequest {
+		subject = "PR #"
+	}
+	return fmt.Sprintf("%s run on %s%d; see cenci runs ls", run.Workflow, subject, run.Number)
+}
+
+// ownedHolder is the owned run that may be working on ticket, if any. An issue
+// run holds its own number, whatever its repository. A pull request run records
+// no ticket, so it holds every ticket its pull request may close, which is all of
 // them while no babysit state says otherwise; an unreadable state is an error.
-func (ls LiveState) ownedHolds(ticket int) (bool, error) {
-	if slices.ContainsFunc(ls.OwnedRuns, func(r OwnedRun) bool { return !r.PullRequest && r.Number == ticket }) {
-		return true, nil
+func (ls LiveState) ownedHolder(ticket int) (OwnedRun, bool, error) {
+	i := slices.IndexFunc(ls.OwnedRuns, func(r OwnedRun) bool { return !r.PullRequest && r.Number == ticket })
+	if i >= 0 {
+		return ls.OwnedRuns[i], true, nil
 	}
 	for _, r := range ls.OwnedRuns {
 		if !r.PullRequest {
@@ -254,13 +275,13 @@ func (ls LiveState) ownedHolds(ticket int) (bool, error) {
 		}
 		claim, err := babysit.ArmedTmuxSupervisor("", r.Repo, ticket, false, r.Number)
 		if err != nil {
-			return false, fmt.Errorf("check which tickets pull request #%d may close: %w", r.Number, err)
+			return OwnedRun{}, false, fmt.Errorf("check which tickets pull request #%d may close (see cenci runs ls): %w", r.Number, err)
 		}
 		if claim.Worker {
-			return true, nil
+			return r, true, nil
 		}
 	}
-	return false, nil
+	return OwnedRun{}, false, nil
 }
 
 // BabysitGuard blocks a worktree whose ticket has an armed babysit supervisor,

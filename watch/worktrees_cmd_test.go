@@ -3,6 +3,8 @@ package main_test
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net"
@@ -1275,8 +1277,9 @@ func TestWorktreesPrune_KeepsTheWorktreeOfAnUnresolvedRunWithTheDaemonDown(t *te
 
 			wantLine(t, ls, `42-work\s+keep\s+in use\b.*`)
 			wantLine(t, ls, `43-work\s+stale\s+.*`)
-			wantLine(t, dry, `keep 42-work: in use\b.*`)
-			wantLine(t, out, `kept 42-work: in use\b.*`)
+			const why = `in use \(refine run on #42; see cenci runs ls\)`
+			wantLine(t, dry, `keep 42-work: `+why)
+			wantLine(t, out, `kept 42-work: `+why)
 			wantLine(t, out, `removed 43-work: stale, .*`)
 			if !w.exists(".worktrees", "42-work") {
 				t.Error("42-work has an unresolved run and must survive")
@@ -1285,6 +1288,69 @@ func TestWorktreesPrune_KeepsTheWorktreeOfAnUnresolvedRunWithTheDaemonDown(t *te
 				t.Errorf("the run records changed:\n%v\nwant\n%v", got, records)
 			}
 		})
+	}
+}
+
+// A record of an older release holds its worktree unless its launch processes
+// are proven gone; a container that cannot be read proves nothing.
+func TestWorktreesPrune_LegacyHerdrRunHoldsUnlessProvenGone(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		docker string
+		held   bool
+	}{
+		{"alive", `[ "$1" = exec ] && printf '123\t456\n'` + "\nexit 0\n", true},
+		{"not alive", "exit 0\n", false},
+		{"unreadable", "exit 1\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newRunWorld(t)
+			w.script("docker", tt.docker)
+			sum := sha256.Sum256([]byte("acme/widgets\x0042\x00refine"))
+			if err := os.MkdirAll(w.runStoreDir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			record := fmt.Sprintf(`{"schema":1,"repo":"acme/widgets","issue":42,"workflow":"refine","launcherPid":1,"launcherStart":"1","backend":"herdr","socket":"","session":"","windowId":"","paneId":"","address":%q,"launchId":%q,"container":"claude-cenci-r-1","runtime":"docker","name":"42-refine","status":"confirmed","reservedAt":"2026-12-01T10:00:00Z","confirmedAt":"2026-12-01T10:05:00Z"}`,
+				wtAddress, wtLaunchID)
+			if err := os.WriteFile(filepath.Join(w.runStoreDir(), hex.EncodeToString(sum[:])+".json"), []byte(record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			records := w.runRecords()
+
+			out, code := w.run("worktrees", "prune")
+
+			wantExit(t, code, 0, out)
+			wantLine(t, out, `removed 43-work: stale, .*`)
+			if tt.held {
+				wantLine(t, out, `kept 42-work: in use \(refine run on #42; see cenci runs ls\)`)
+			} else {
+				wantLine(t, out, `removed 42-work: stale, .*`)
+			}
+			if got := w.runRecords(); !reflect.DeepEqual(got, records) {
+				t.Errorf("the run records changed:\n%v\nwant\n%v", got, records)
+			}
+		})
+	}
+}
+
+// A pull request run names no ticket, so prune says which pull request holds the
+// worktrees.
+func TestWorktreesPrune_NamesThePullRequestRunThatHoldsAWorktree(t *testing.T) {
+	w := newRunWorld(t)
+	s := refinerun.New(w.runStoreDir(), refinerun.Options{})
+	start, _ := capacity.ProbeProcess(os.Getpid())
+	res, err := s.Reserve(context.Background(), refinerun.Key{Repo: "acme/widgets", Issue: 90, Workflow: "ci-repair"}, refinerun.Launch{
+		LauncherPID: os.Getpid(), LauncherStart: start, Backend: refinerun.BackendHerdr, LaunchID: wtLaunchID,
+	})
+	if err != nil || res.State != refinerun.Fresh {
+		t.Fatalf("Reserve: %+v, %v", res, err)
+	}
+
+	out, code := w.run("worktrees", "prune")
+
+	wantExit(t, code, 0, out)
+	for _, name := range []string{"42-work", "43-work"} {
+		wantLine(t, out, `kept `+name+`: in use \(ci-repair run on PR #90; see cenci runs ls\)`)
 	}
 }
 
