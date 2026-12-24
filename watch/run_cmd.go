@@ -38,9 +38,10 @@ func refinePlacement(agent, dir string) (container, runtime string, err error) {
 }
 
 // legacySupervisor is the legacy check's reader of babysit state (#1802).
-// internal/run takes it as a seam and reads no supervisor state itself.
+// internal/run takes it as a seam and reads no supervisor state itself. For a
+// repair PR with no babysit state it asks GitHub what the PR closes (#2060).
 func legacySupervisor(repo string, number int, byPR bool, repairPRs ...int) (run.LegacySupervisor, error) {
-	claim, err := babysit.ArmedTmuxSupervisor("", repo, number, byPR, repairPRs...)
+	claim, err := babysit.ArmedTmuxSupervisorWithGitHub("", repo, number, byPR, repairPRs...)
 	return run.LegacySupervisor(claim), err
 }
 

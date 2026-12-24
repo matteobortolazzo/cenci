@@ -2203,6 +2203,160 @@ func TestArmedTmuxSupervisorRepairWorker(t *testing.T) {
 	}
 }
 
+// closingIssuesCall is the one read made for a repair PR of owner/repo that no
+// state file describes (#2060).
+func closingIssuesCall(pr string) []string {
+	return []string{"pr", "view", pr, "--repo", "owner/repo", "--json", "closingIssuesReferences"}
+}
+
+// With the opt-in, a repair PR with no state holds the issue unless a complete
+// GitHub reply proves that the PR does not close it.
+func TestArmedTmuxSupervisorWithGitHubNoState(t *testing.T) {
+	const closes43 = `{"closingIssuesReferences":[{"number":43}]}`
+	held := TmuxClaim{PR: "7", Worker: true}
+	for _, tc := range []struct {
+		name  string
+		reply string
+		ghErr error
+		want  TmuxClaim
+	}{
+		{"closes the issue", `{"closingIssuesReferences":[{"number":42}]}`, nil, held},
+		{"closes only another issue", closes43, nil, TmuxClaim{}},
+		{"closes nothing", `{"closingIssuesReferences":[]}`, nil, TmuxClaim{}},
+		{"gh fails after a non-matching reply", closes43, errors.New("exit status 1"), held},
+		{"no list", `{}`, nil, held},
+		{"null list", `{"closingIssuesReferences":null}`, nil, held},
+		{"invalid JSON", `{"closingIssuesReferences":[`, nil, held},
+		{"reference without a number", `{"closingIssuesReferences":[{}]}`, nil, held},
+		{"null reference", `{"closingIssuesReferences":[null]}`, nil, held},
+		{"unnumbered reference beside another issue", `{"closingIssuesReferences":[{"number":43},{}]}`, nil, held},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := stubGh(t, tc.reply, tc.ghErr)
+
+			got, err := ArmedTmuxSupervisorWithGitHub(t.TempDir(), "owner/repo", 42, false, 7)
+
+			if err != nil || got != tc.want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
+			}
+			if want := [][]string{closingIssuesCall("7")}; !reflect.DeepEqual(*calls, want) {
+				t.Errorf("gh calls = %v, want %v", *calls, want)
+			}
+		})
+	}
+}
+
+// A state file of the PR, readable or not, decides alone: the opt-in asks GitHub
+// nothing.
+func TestArmedTmuxSupervisorWithGitHubKnownState(t *testing.T) {
+	stubProcessOwned(t, false)
+	stopped := func(closing []int, pin *automergePin) State {
+		return State{Repo: "owner/repo", PR: "7", Status: "stopped", ClosingIssues: closing, AutomergePin: pin}
+	}
+	held := TmuxClaim{PR: "7", Worker: true}
+	for _, tc := range []struct {
+		name  string
+		state any // a State or raw file content
+		want  TmuxClaim
+	}{
+		{"unreadable state", "{", held},
+		{"PR never read", stopped(nil, nil), held},
+		{"closes the issue", stopped([]int{42}, &automergePin{}), held},
+		{"closes another issue", stopped(nil, &automergePin{ClosingIssues: []int{43}}), TmuxClaim{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := stubGh(t, `{"closingIssuesReferences":[]}`, nil)
+			dir := t.TempDir()
+			path := statePath(dir, "owner/repo", "7")
+			switch s := tc.state.(type) {
+			case State:
+				writeStateFile(t, path, s)
+			case string:
+				writeStrictFile(t, dir, filepath.Base(path), s, 0o600)
+			}
+
+			got, err := ArmedTmuxSupervisorWithGitHub(dir, "owner/repo", 42, false, 7)
+
+			if err != nil || got != tc.want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
+			}
+			if len(*calls) != 0 {
+				t.Errorf("gh calls = %v, want none", *calls)
+			}
+		})
+	}
+}
+
+// Worktree reclaim calls without the opt-in and must never reach GitHub.
+func TestArmedTmuxSupervisorWithoutOptInNeverAsksGitHub(t *testing.T) {
+	calls := stubGh(t, `{"closingIssuesReferences":[]}`, nil)
+
+	got, err := ArmedTmuxSupervisor(t.TempDir(), "owner/repo", 42, false, 7)
+
+	if want := (TmuxClaim{PR: "7", Worker: true}); err != nil || got != want {
+		t.Errorf("claim = %+v, %v; want %+v", got, err, want)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("gh calls = %v, want none", *calls)
+	}
+}
+
+// Leftover PRs are read in ledger order until one holds the issue.
+func TestArmedTmuxSupervisorWithGitHubSeveralRepairPRs(t *testing.T) {
+	replies := map[string]string{
+		"7": `{"closingIssuesReferences":[{"number":43}]}`,
+		"9": `{"closingIssuesReferences":[{"number":42}]}`,
+	}
+	for _, tc := range []struct {
+		name      string
+		repairPRs []int
+		calls     [][]string
+	}{
+		{"the second PR closes the issue", []int{7, 9}, [][]string{closingIssuesCall("7"), closingIssuesCall("9")}},
+		{"the first hold ends the reads", []int{9, 7}, [][]string{closingIssuesCall("9")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls [][]string
+			original := execGh
+			execGh = func(args ...string) (string, string, error) {
+				calls = append(calls, args)
+				return replies[args[2]], "", nil
+			}
+			t.Cleanup(func() { execGh = original })
+
+			got, err := ArmedTmuxSupervisorWithGitHub(t.TempDir(), "owner/repo", 42, false, tc.repairPRs...)
+
+			if want := (TmuxClaim{PR: "9", Worker: true}); err != nil || got != want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, want)
+			}
+			if !reflect.DeepEqual(calls, tc.calls) {
+				t.Errorf("gh calls = %v, want %v", calls, tc.calls)
+			}
+		})
+	}
+}
+
+// A leftover entry that does not match does not hide an armed supervisor whose
+// PR closes the issue.
+func TestArmedTmuxSupervisorWithGitHubKeepsSupervisorClaim(t *testing.T) {
+	stubProcessOwned(t, false)
+	calls := stubGh(t, `{"closingIssuesReferences":[{"number":43}]}`, nil)
+	dir := t.TempDir()
+	writeStateFile(t, statePath(dir, "owner/repo", "8"), State{
+		Repo: "owner/repo", PR: "8", Status: "arming", UpdatedAt: time.Now(),
+		LaunchSession: "cenci", LaunchSocket: "/s/cenci", ClosingIssues: []int{42},
+	})
+
+	got, err := ArmedTmuxSupervisorWithGitHub(dir, "owner/repo", 42, false, 7)
+
+	if want := (TmuxClaim{PR: "8"}); err != nil || got != want {
+		t.Errorf("claim = %+v, %v; want %+v", got, err, want)
+	}
+	if want := [][]string{closingIssuesCall("7")}; !reflect.DeepEqual(*calls, want) {
+		t.Errorf("gh calls = %v, want %v", *calls, want)
+	}
+}
+
 // An arm with a --state-dir of its own is recorded under the default directory,
 // so the reader that only knows the default one finds it.
 func TestArmedTmuxSupervisorRecordedStateDir(t *testing.T) {

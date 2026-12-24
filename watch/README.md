@@ -616,15 +616,33 @@ and the first one found is reported:
 | A dispatch capacity ledger that cannot be read | `the dispatch capacity ledger cannot be read` | Run `cenci dispatch status` for the cause, follow the manual recovery under [Shared worker limit and the admission ledger](#shared-worker-limit-and-the-admission-ledger), then retry |
 | A tmux dispatch capacity ledger entry for the repository and number (a Herdr Core entry is left to the launch's own [ledger check](#reopening-an-existing-run)) | `a legacy tmux worker still holds this ticket in the dispatch capacity ledger` | Let the worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
 | A tmux run record of the requested workflow not proven over: a confirmed one until its launch processes are proven gone, a reservation until its launching process is gone | `a legacy tmux run record may still hold this ticket` | Let the run finish or close its tmux window, then retry; if tmux is gone, follow this section |
-| For `refine` and `implement`: a `cenci babysit` repair worker in the capacity ledger, running or not yet reconciled, whose PR closes the issue, even after its supervisor stopped. It holds every issue while no babysit state can say what the PR closes (no state, unreadable or never read) | `a legacy tmux repair worker that may be working on this issue is still in the dispatch capacity ledger` | Let the repair worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
+| For `refine` and `implement`: a `cenci babysit` repair worker in the capacity ledger, running or not yet reconciled, whose PR closes the issue, even after its supervisor stopped. With no babysit state for the PR, `cenci run` checks the PR on GitHub with `gh`, and the entry holds the issue only when the PR closes it or the read fails. A state that is unreadable or was never read still holds every issue | `a legacy tmux repair worker that may be working on this issue is still in the dispatch capacity ledger` | Let the repair worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
 | An armed `cenci babysit` supervisor with a tmux target. `ci-repair`, `merge-repair` and `babysit-review` match the supervised PR number; `refine` and `implement` match the issues the PR closes (the latest read plus the first one babysit pinned), and every issue while the PR has not been read yet. A supervisor that is still arming counts before it records its target | `an armed babysit supervisor with a tmux target may launch work for this ticket` | Let the PR finish, or run `cenci babysit stop <pr>`, then retry. A repair worker it already started keeps holding the ticket (row above) |
 | A babysit state file of this repository (of this PR, for the PR workflows) that cannot be read, or whose PR is not a number | `a babysit state file of this repository cannot be read` | Run `cenci babysit list`, confirm no supervisor is running for that PR, then fix or remove its state and retry |
 | A babysit state directory, or a record of a `--state-dir`, that cannot be read | `the babysit state cannot be read` | Run `cenci babysit list`, fix what it reports, check that those directories and records can be read, then retry |
 
 The check reads the default babysit state directory and every `--state-dir` a
 supervisor has been run with. Each is recorded in `state-dirs/` under the default
-directory; one that no longer exists is skipped. For a supervisor in such a
-directory, add `--state-dir <dir>` to the `cenci babysit` commands above.
+directory. A recorded directory that no longer exists is skipped and does not
+refuse the launch. For a supervisor in a recorded directory, add
+`--state-dir <dir>` to the `cenci babysit` commands above.
+
+To list each record file with the directory it names:
+
+```bash
+grep -H "" "${XDG_STATE_HOME:-$HOME/.local/state}"/cenci/babysit/state-dirs/*
+```
+
+Each line is the record file's full path, a `:`, then the directory it names. To
+delete one stale record file, give only its file name, the last part of that path:
+
+```bash
+rm "${XDG_STATE_HOME:-$HOME/.local/state}/cenci/babysit/state-dirs/<record file>"
+```
+
+Delete a record only when its directory is gone for good and no supervisor uses
+it. When the directory is only temporarily missing (an unmounted disk, for
+example), mount or restore it instead.
 
 A refusal is an ordinary `unknown` result: exit `1`, the reason and `recovery:` line
 on stderr, or with `--json` the same 16 keys as any other result (`runner` is
@@ -654,6 +672,20 @@ Known gaps:
   is not seen until it is armed again.
 - A stopped supervisor keeps only the closing issues of its first PR read, so an
   issue linked to the PR later is not held by a repair worker it left behind.
+- A supervisor whose recorded state directory no longer exists is not seen, so a
+  launch can start beside its work.
+- A recorded state directory that is itself the root of an unmounted disk still
+  exists as an empty directory, so it reads as holding nothing.
+- A supervisor run under a different `XDG_STATE_HOME` is not seen.
+- A live repair worker does not refuse the launch when its PR has no babysit state
+  and GitHub does not list the ticket among the issues the PR closes. The state can
+  be gone while the worker still runs: babysit removes it when the PR is merged or
+  closed, a stop removes a state it cannot read, and a custom state directory can
+  vanish.
+- The ledger and the babysit state are read before GitHub is asked, which can take
+  about a minute per PR. A supervisor armed in that time is not seen. The launch's
+  second ledger read matches only the ticket's own number, so it does not see a
+  repair entry, which is held under its PR's number.
 
 **Changed for scripts:** a Herdr `cenci run` that meets a dispatch worker used to
 report `active` and exit `0`; it now reports `unknown` and exits `1`. One narrow gap

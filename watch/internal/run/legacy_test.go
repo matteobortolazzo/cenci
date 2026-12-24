@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
@@ -95,6 +96,26 @@ func (h *legacyHost) fake(name string, code int) {
 	if err := os.WriteFile(filepath.Join(h.bin, name), []byte(script), 0o700); err != nil {
 		h.t.Fatal(err)
 	}
+}
+
+// fakeGh writes a gh that answers only the closing-issues read of owner/repo PR 7
+// (#2060). It stays out of the call log, which a refusal keeps empty.
+func (h *legacyHost) fakeGh(reply string) {
+	h.t.Helper()
+	h.writeGh(`[ "$*" = 'pr view 7 --repo owner/repo --json closingIssuesReferences' ] || exit 1` +
+		"\nprintf '%s\\n' " + exectest.ShellQuote(reply) + "\n")
+}
+
+// failingGh writes a gh that fails and names its own path on stderr, so a refusal
+// that echoed gh's error text would name a path.
+func (h *legacyHost) failingGh() {
+	h.t.Helper()
+	h.writeGh("printf '%s: failed\\n' \"$0\" >&2\nexit 1\n")
+}
+
+func (h *legacyHost) writeGh(body string) {
+	h.t.Helper()
+	exectest.WriteExecutable(h.t, filepath.Join(h.bin, "gh"), "#!/bin/sh\n"+body)
 }
 
 func (h *legacyHost) run(args ...string) (code int, stdout, stderr string) {
@@ -350,6 +371,16 @@ func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 			[]string{`repair worker of PR #7`, `"7-merge-repair"`, "cenci dispatch --reconcile", `"Draining legacy tmux runs"`}},
 		{"repair worker with no babysit state", func(h *legacyHost) { h.seedEntry("ci-repair", 7) },
 			[]string{"refine", "42"}, "worker", []string{`repair worker of PR #7`, `"7-ci-repair"`}},
+		{"repair worker with no babysit state, GitHub says the PR closes the issue", func(h *legacyHost) {
+			h.seedEntry("ci-repair", 7)
+			h.fakeGh(`{"closingIssuesReferences":[{"number":42}]}`)
+		}, []string{"implement", "42"}, "worker",
+			[]string{`repair worker of PR #7`, `"7-ci-repair"`, "cenci dispatch --reconcile"}},
+		{"repair worker with no babysit state, gh fails", func(h *legacyHost) {
+			h.seedEntry("ci-repair", 7)
+			h.failingGh()
+		}, []string{"refine", "42"}, "worker",
+			[]string{`repair worker of PR #7`, `"7-ci-repair"`, "cenci dispatch --reconcile"}},
 		{"armed supervisor, supervised PR", (*legacyHost).seedSupervisor,
 			[]string{"ci-repair", "7"}, "ci-repair", []string{"cenci babysit stop 7"}},
 		{"Core repair worker of a PR", func(h *legacyHost) { h.seedEntryOn(capacity.CoreSocket, "ci-repair", 7) },
@@ -432,6 +463,40 @@ func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 		h := newLegacyHost(t, cenci, "owner/repo")
 		h.seedRepair(43)
 		_, _, stderr := h.run("implement", "42", "--no-sandbox")
+		if strings.Contains(stderr, "recovery:") || !strings.Contains(h.calls(), legacySpawn) {
+			t.Errorf("stderr = %q, calls = %q; want the launch attempted", stderr, h.calls())
+		}
+	})
+
+	// #2060: with no babysit state for the PR, GitHub says which issues it closes.
+	t.Run("a repair worker with no babysit state of a PR closing another issue launches", func(t *testing.T) {
+		h := newLegacyHost(t, cenci, "owner/repo")
+		h.seedEntry("ci-repair", 7)
+		h.fakeGh(`{"closingIssuesReferences":[{"number":43}]}`)
+		_, _, stderr := h.run("implement", "42", "--no-sandbox")
+		if strings.Contains(stderr, "recovery:") || !strings.Contains(h.calls(), legacySpawn) {
+			t.Errorf("stderr = %q, calls = %q; want the launch attempted", stderr, h.calls())
+		}
+	})
+
+	t.Run("a missing recorded state directory does not refuse the launch", func(t *testing.T) {
+		h := newLegacyHost(t, cenci, "owner/repo")
+		recorded := filepath.Join(h.root, "custom-state")
+		sum := sha256.Sum256([]byte(recorded))
+		h.write(filepath.Join(h.stateDir(filepath.Join("babysit", "state-dirs")), hex.EncodeToString(sum[:])), recorded)
+
+		// Positive control: the record is read, so a path that cannot be listed
+		// refuses the launch.
+		h.write(recorded, "")
+		code, _, stderr := h.run("implement", "42", "--no-sandbox")
+		if code != 1 || !strings.Contains(stderr, "state-dirs records") || h.calls() != "" {
+			t.Fatalf("exit = %d, stderr = %q, calls = %q; want the unreadable state refusal", code, stderr, h.calls())
+		}
+
+		if err := os.Remove(recorded); err != nil {
+			t.Fatal(err)
+		}
+		_, _, stderr = h.run("implement", "42", "--no-sandbox")
 		if strings.Contains(stderr, "recovery:") || !strings.Contains(h.calls(), legacySpawn) {
 			t.Errorf("stderr = %q, calls = %q; want the launch attempted", stderr, h.calls())
 		}
