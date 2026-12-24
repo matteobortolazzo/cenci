@@ -230,8 +230,21 @@ type TmuxClaim struct {
 // every recorded one (stateDirs), following TargetHolds' listing rules, except
 // that it fails closed on a state file that cannot be read, or whose PR is not a
 // number: that is a claim when the file's name belongs to repo and, when byPR, to
-// that PR. A readable claim is reported before an unreadable one. It is read-only.
+// that PR. A readable claim is reported before an unreadable one. It is read-only
+// and reads local files only; ArmedTmuxSupervisorWithGitHub may also ask GitHub.
 func ArmedTmuxSupervisor(stateDirOverride, repo string, number int, byPR bool, repairPRs ...int) (TmuxClaim, error) {
+	return armedTmuxSupervisor(stateDirOverride, repo, number, byPR, false, repairPRs)
+}
+
+// ArmedTmuxSupervisorWithGitHub is ArmedTmuxSupervisor for a caller that may
+// reach GitHub (#2060): a repair PR that no state file describes counts only when
+// GitHub says it closes the issue or the read fails.
+func ArmedTmuxSupervisorWithGitHub(stateDirOverride, repo string, number int, byPR bool, repairPRs ...int) (TmuxClaim, error) {
+	return armedTmuxSupervisor(stateDirOverride, repo, number, byPR, true, repairPRs)
+}
+
+// armedTmuxSupervisor is the scan behind both exported readers.
+func armedTmuxSupervisor(stateDirOverride, repo string, number int, byPR, askGitHub bool, repairPRs []int) (TmuxClaim, error) {
 	dir, err := stateDir(stateDirOverride)
 	if err != nil {
 		return TmuxClaim{}, fmt.Errorf("resolve babysit state directory: %w", err)
@@ -297,7 +310,9 @@ func ArmedTmuxSupervisor(stateDirOverride, repo string, number int, byPR bool, r
 		}
 	}
 	for _, n := range repairPRs {
-		if pr := strconv.Itoa(n); mayClose[pr] || !closesOther[pr] {
+		pr := strconv.Itoa(n)
+		noState := !mayClose[pr] && !closesOther[pr]
+		if mayClose[pr] || noState && (!askGitHub || prMayClose(repo, pr, number)) {
 			return TmuxClaim{PR: pr, Worker: true}, nil
 		}
 	}
@@ -305,6 +320,23 @@ func ArmedTmuxSupervisor(stateDirOverride, repo string, number int, byPR bool, r
 		return armed, nil
 	}
 	return unreadable, nil
+}
+
+// prMayClose reads from GitHub what pr closes. Only a complete reply that does
+// not name number proves that pr leaves it open: a failed or undecodable read, a
+// missing list and a reference without a number all count as closing it. The
+// error text is dropped, because the refusal that follows prints no gh output.
+func prMayClose(repo, pr string, number int) bool {
+	var reply struct {
+		ClosingIssuesReferences []closingIssue `json:"closingIssuesReferences"`
+	}
+	err := ghJSON(&reply, "pr", "view", pr, "--repo", repo, "--json", "closingIssuesReferences")
+	if err != nil || reply.ClosingIssuesReferences == nil {
+		return true
+	}
+	return slices.ContainsFunc(reply.ClosingIssuesReferences, func(c closingIssue) bool {
+		return c.Number == number || c.Number < 1
+	})
 }
 
 // allDigits reports a non-empty string of ASCII digits.

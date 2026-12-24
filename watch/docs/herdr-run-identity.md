@@ -229,8 +229,14 @@ number itself, it declines:
 
 A pull request's closing issues are the latest read plus the first one babysit
 pinned, which holds only the issues of the pull request's own repository (#2039).
-While no state can say what it closes (never read, unreadable or, for a
-repair worker, no state at all), every issue of the repository is declined.
+While a state cannot say what it closes (never read or unreadable), every issue
+of the repository is declined.
+
+A repair worker of a pull request that no state file describes is the one case
+where `cenci run` asks GitHub: it reads that pull request's closing issues with
+`gh` and declines the issue only when the pull request closes it or the read
+fails. Worktree reclaim shares the scan but never asks GitHub: there, a pull
+request run whose pull request no state file describes still holds every issue.
 
 It is not a complete view of tmux work. See the limits under
 [Draining legacy tmux runs](../README.md#draining-legacy-tmux-runs).
