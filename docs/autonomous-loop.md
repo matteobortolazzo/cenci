@@ -1129,7 +1129,7 @@ it was evaluated.
 | Key | Stage | Fails when |
 |---|---|---|
 | `enabled` | Fleet kill switch | `automerge.enabled` is not `true` in `~/.config/cenci/config.json` |
-| `label` | Per-ticket grant | The PR's closing issues or base branch differ from the pin taken at arm (`closing issues changed since arm`, `base branch changed since arm`), the PR head is in another repository or its fork state is unknown (`PR head is in a different repository`, `PR cross-repository state unknown`), the pin is missing (`automerge grant pin missing`), the PR closes no issue, an issue's labels are unreadable, or any closed issue lacks `automerge:ok` |
+| `label` | Per-ticket grant | The PR's closing issues or base branch differ from the pin taken at arm (`closing issues changed since arm`, `base branch changed since arm`), the PR head is in another repository or its fork state is unknown (`PR head is in a different repository`, `PR cross-repository state unknown`), the pin is missing (`automerge grant pin missing`), the PR closes an issue in another repository (`PR closes an issue in another repository`) or one whose repository cannot be read (`closing issue repository unknown`), both of which a human merges, the PR closes no issue, an issue's labels are unreadable, or any closed issue lacks `automerge:ok` |
 | `ci` | CI green (≥1 `pass`, rest `pass`/`skipping`) | No checks reported, zero `pass` with the rest `skipping`, any check's bucket is `fail`, `pending`, `cancel`, empty, or unrecognized, or the set of check names changed between the pre-merge settle reads (`CI check set changed while settling`; 3 reads, 20s apart) |
 | `review` | Feedback | A CI, merge or review worker still running (`branch repair worker still running`), CI repair in flight, pending feedback (an unreceipted PR comment included), a reopened resolution, a resolution or dismissal by an unauthorized actor (`review resolution actor not authorized`), a review worker that ended without a receipt, or a detection read that couldn't be proven complete |
 | `mergeable` | PR state | Draft, `MERGEABLE` unknown, or not mergeable (`PR has merge conflicts` when `mergeStateStatus` is `DIRTY`, `PR branch is behind base` when `BEHIND`, even if `mergeable` is `MERGEABLE`). A clean `BEHIND` PR gets one head-pinned, non-force update from babysit, and this stage holds `PR branch is behind base` only while `mergeStateStatus` is `BEHIND`, and once the head moves the `ci` and `review` stages and the pre-merge recheck gate the new head; conflicts go to `merge-repair`; an unsupported or exhausted update needs input, and `cenci babysit reset <pr>` re-arms it |
@@ -1173,6 +1173,12 @@ comment:<id>` (or `review:<id>`) from an attended host session, and the next tic
 key as addressed; otherwise have an authorized person resolve it on GitHub. A failed actor
 lookup is not this hold: it holds under `review feedback state unreadable` and retries on its
 own.
+
+Two more holds need a human to merge: `PR closes an issue in another repository` and
+`closing issue repository unknown`. Their detail starts with `merge by hand` and lists
+the issue numbers. No command clears them; each ends if the reference is removed from
+the PR. After a merge by hand, babysit still moves only the issues of the PR's own
+repository to `Implemented`, and prints one line for each reference it skips.
 
 `PR has merge conflicts` automatically launches Claude Opus to resolve the conflicts
 against the fetched remote base, run local verification, and update the same PR with

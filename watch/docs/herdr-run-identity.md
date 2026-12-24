@@ -213,7 +213,8 @@ records of the number itself, it declines:
   closes it is in the capacity ledger, whether or not its supervisor still runs.
 
 A pull request's closing issues are the latest read plus the first one babysit
-pinned. While no state can say what it closes (never read, unreadable or, for a
+pinned, which holds only the issues of the pull request's own repository (#2039).
+While no state can say what it closes (never read, unreadable or, for a
 repair worker, no state at all), every issue of the repository is declined.
 
 It is not a complete view of tmux work. See the limits under

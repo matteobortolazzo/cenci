@@ -180,6 +180,8 @@ Skip this section entirely unless `isLastChild` is true. It produces a single ve
 
 Run this section only when `isChild` is true and the resolved `isLastChild` is false. An earlier entry may have resolved to last child, passed the gate and written `Fixes #<parentId>`, and this entry then resolves to not last: a sibling reopened, a sub-issue was added or the live read failed. Merging that reference would close the parent with no current audit.
 
+A Codex run applies this section, and the Merged-PR Guard after it, to every split child whatever its `isLastChild` value, because it runs no Parent Close Gate; this takes precedence over both sections' skip conditions (`codex.md`'s **Stale parent reference check**).
+
 Before any commit, push or edit, check both parts below for a reference that closes the parent: a closing keyword (`close`, `closes`, `closed`, `fix`, `fixes`, `fixed`, `resolve`, `resolves`, `resolved`, any case, optionally followed by `:`), followed by the whole number `#<parentId>` (`#7` must never match `#70`). The `<owner>/<repo>#<parentId>` and issue-URL forms count too. Retry a failed read once.
 
 1. **Branch commits.** Scan every commit in the range with `git -C <worktree-path> log origin/main..HEAD --format=%H%x00%B`.
@@ -885,7 +887,7 @@ If an earlier attempt already cascaded `--parent` under a prior `close` verdict 
 
 The parent's real completion is reconciled by `cenci babysit` at merge time, not decided here: babysit re-reads the live native sub-issue graph and the parent's comment thread on every merged PR, and closes/relabels the parent to `Implemented` only when every sub-issue reads `CLOSED`, no `parent-gap-report` marker is present and the merged PR's closing issues include the parent (see the babysit skill's Safety guarantees section). A `close` verdict here makes the last-child commit carry `Fixes #<parentId>` (see Commit above), which puts the parent in the PR's `closingIssuesReferences` — babysit's evidence that the gate passed. Without it babysit holds the parent for `/cenci:close <parentId>`; a plan-time `isLastChild` value is never itself what closes the parent.
 
-The `Working` → `In Review` → `Implemented` progression finishes on merge: the `cenci babysit` supervisor swaps `In Review` for `Implemented` on any issue closed by the merged PR (see the babysit skill's Safety guarantees section). PR-open never applies `Implemented`.
+The `Working` → `In Review` → `Implemented` progression finishes on merge: the `cenci babysit` supervisor swaps `In Review` for `Implemented` on only the closed issues in the PR's own repository (see the babysit skill's Safety guarantees section). PR-open never applies `Implemented`.
 
 ## Unattended Publish Stop
 

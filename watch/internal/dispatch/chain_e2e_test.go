@@ -429,6 +429,28 @@ func runPositiveChain(t *testing.T, split bool) {
 	h.seedReview(103, "reviewer", "CHANGES_REQUESTED", "2026-01-01T00:00:00Z")
 	h.seedReview(103, "reviewer", "APPROVED", "2026-01-02T00:00:00Z")
 
+	// #2039: babysit judges a closing issue local only by comparing its url with
+	// the PR's own, so the fake must serve both.
+	viewOut, viewErr, viewCode := chainPRView(h.world(), []string{"pr", "view", "103"})
+	if viewCode != 0 {
+		t.Fatalf("phase F: pr view = %d: %s", viewCode, viewErr)
+	}
+	var view struct {
+		URL  string `json:"url"`
+		Refs []struct {
+			Number int    `json:"number"`
+			URL    string `json:"url"`
+		} `json:"closingIssuesReferences"`
+	}
+	if err := json.Unmarshal([]byte(viewOut), &view); err != nil {
+		t.Fatalf("phase F: decoding pr view: %v", err)
+	}
+	wantPRURL := "https://github.com/" + h.repo + "/pull/103"
+	wantIssueURL := "https://github.com/" + h.repo + "/issues/101"
+	if view.URL != wantPRURL || len(view.Refs) != 1 || view.Refs[0].URL != wantIssueURL {
+		t.Fatalf("phase F: pr view url = %q, closing refs = %+v, want %q closing %q", view.URL, view.Refs, wantPRURL, wantIssueURL)
+	}
+
 	restoreWD := chainChdir(t, h.local)
 	defer restoreWD()
 	if err := babysit.Run(babysit.Options{PR: "103", Agent: "claude", StateDir: stateDir, Once: true}); err != nil {

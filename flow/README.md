@@ -577,7 +577,7 @@ The skills drive a ticket through a label-based state machine (`gh issue edit`).
 
 `automerge:ok` is likewise a non-column marker: a per-ticket grant that tells `/cenci:babysit` it may merge that ticket's PR without human review, subject to its merge policy and checks. Refinement grants it only with `refinement.automerge: "eligible"`, a positive eligibility verdict for that ticket, and a ticket size within the repo's `automerge.maxSize` (`S` unless the repo sets `M`; a split parent is judged by its largest child); the default `"off"` withholds it. Planning autonomy and final refinement review do not control the grant. Parent and split children are evaluated independently, and a split child or followup never inherits it. Split children likewise earn `Browser`/`ui:visual-check` on their own merit.
 
-Full lifecycle: `New → Refined → Planned → Working → In Review → Implemented`. A planning session ends on **`Planned`** — a saved plan sits in `.plans/`, waiting; picking it up with `/cenci:implement .plans/<file>` swaps `Planned → Working` — except the Trivial Fast Path and the Lean Approval Path, both of which continue into Phase 2 without a separate plan-file relaunch. Opening the PR (Phase 9) only advances the ticket to **`In Review`**; the transition to **`Implemented`** happens when the PR merges — [babysit](#babysitting-a-pr) performs that swap using the merged PR's `closingIssuesReferences`. (`configure` documents these labels but does not create them; add the matching columns to your board.)
+Full lifecycle: `New → Refined → Planned → Working → In Review → Implemented`. A planning session ends on **`Planned`** — a saved plan sits in `.plans/`, waiting; picking it up with `/cenci:implement .plans/<file>` swaps `Planned → Working` — except the Trivial Fast Path and the Lean Approval Path, both of which continue into Phase 2 without a separate plan-file relaunch. Opening the PR (Phase 9) only advances the ticket to **`In Review`**; the transition to **`Implemented`** happens when the PR merges — [babysit](#babysitting-a-pr) performs that swap on only the closed issues in the PR's own repository, read from the merged PR's `closingIssuesReferences`. (`configure` documents these labels but does not create them; add the matching columns to your board.)
 
 ### Babysitting a PR
 
@@ -588,7 +588,8 @@ pass a second argument to change it (for example `42 10m`). Each tick:
 
 1. **Fetches PR state** — if the PR has **merged or closed**, it reports a final summary,
    stops the supervisor, and cleans up. On **merge**, it also performs the `In Review → Implemented`
-   board transition, relabeling every issue the PR closed (from `closingIssuesReferences`), and
+   board transition, relabeling only the closed issues in the PR's own repository (from
+   `closingIssuesReferences`; one in another or an unknown repository is skipped and reported), and
    reconciles split-parent completion at merge time from the live native GitHub parent/sub-issue
    graph: for each closed issue's native `parent`, once every native sub-issue on that parent
    reads closed, the parent closes and relabels to `Implemented` only when the merged PR's closing issues include that same parent
@@ -624,7 +625,7 @@ pacing back to the base interval.
   the never-force-push rule all hold — babysit automates the checking and the safe fixes,
   not the decisions.
 
-On merge, babysit performs the `In Review → Implemented` board transition (see the terminal-tick behavior above and the [Board lifecycle](#board-lifecycle) table) — relabeling each issue closed by the merged PR — and reconciles split-parent completion at merge time from the live native GitHub parent/sub-issue graph, deferring to any recorded `parent-gap-report` marker rather than auto-closing over it; a stale gap report holds the parent indefinitely until a human resolves it. Babysit closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
+On merge, babysit performs the `In Review → Implemented` board transition (see the terminal-tick behavior above and the [Board lifecycle](#board-lifecycle) table) — relabeling only the closed issues in the PR's own repository — and reconciles split-parent completion at merge time from the live native GitHub parent/sub-issue graph, deferring to any recorded `parent-gap-report` marker rather than auto-closing over it; a stale gap report holds the parent indefinitely until a human resolves it. Babysit closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
 
 ### Maintaining the project
 

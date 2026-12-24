@@ -282,6 +282,14 @@ const (
 	reasonDefaultBranchUnreadable = "default branch unreadable"
 )
 
+// The two #2039 grant-input holds, both in the "label" stage: a PR that closes
+// an issue outside its own repository, or one whose repository cannot be told,
+// is merged by a human.
+const (
+	reasonClosingIssueOtherRepo   = "PR closes an issue in another repository"
+	reasonClosingIssueRepoUnknown = "closing issue repository unknown"
+)
+
 // The five kill-switch recheck reasons (#886): recheckAutomergeInputs' final
 // pre-merge re-read of the fleet automerge.enabled switch (loadFleetSwitch)
 // distinguishes each way that re-read can come back disabled -- distinct
@@ -477,8 +485,13 @@ func conditionSymbol(conds []conditionResult, key string) string {
 type automergeInputs struct {
 	Enabled bool
 
-	ClosingIssues []int
-	IssueLabels   map[int][]string
+	// ClosingIssues are the numbers of the closing issues in the PR's own
+	// repository (#2039). OtherRepoIssues and UnknownRepoIssues are the other
+	// closing references: any entry holds, and no label or body is read for it.
+	ClosingIssues     []int
+	OtherRepoIssues   []int
+	UnknownRepoIssues []int
+	IssueLabels       map[int][]string
 	// IssueBodies (#1706) are the closing issues' bodies from the same `gh issue
 	// view` call as IssueLabels (so LabelsErr covers both). The size stage reads
 	// only the "### Size Estimate:" heading and the Bound line under it. A body is
@@ -705,19 +718,26 @@ func formatIssues(issues []int) string {
 // automergeGrantHold is the #870 label-stage grant check, pure so runAutomerge
 // and recheckAutomergeInputs can ask it before spending a label fetch. It
 // returns the hold reason and its sanitized Detail, or "" when the grant inputs
-// are intact. Order: fork state unknown, fork, no pin, closing issues drifted,
-// base drifted. The fork checks need no pin; the drift checks run ahead of
-// reasonNoClosingIssue so a pin taken with no closing issue followed by a PR
-// that later adds one reads as drift. Both sets are compared normalized (sorted,
-// de-duplicated) without reordering the caller's slices. A drift Detail leads
-// with the recovery, so sanitizeDetail's length cut can only drop trailing
-// values, never the instruction.
+// are intact. Order: fork state unknown, fork, closing issue in another
+// repository, closing issue of unknown repository (#2039), no pin, closing
+// issues drifted, base drifted. The fork and repository checks need no pin, and
+// the repository checks come first so the PR reports the real cause instead of a
+// pin difference. The drift checks run ahead of reasonNoClosingIssue so a pin
+// taken with no closing issue followed by a PR that later adds one reads as
+// drift. Both sets are compared normalized (sorted, de-duplicated) without
+// reordering the caller's slices. A repository or drift Detail leads with the
+// recovery, so sanitizeDetail's length cut can only drop trailing values, never
+// the instruction.
 func automergeGrantHold(in automergeInputs) (reason, detail string) {
 	switch {
 	case in.IsCrossRepository == nil:
 		return reasonCrossRepositoryUnknown, ""
 	case *in.IsCrossRepository:
 		return reasonForkPR, ""
+	case len(in.OtherRepoIssues) > 0:
+		return reasonClosingIssueOtherRepo, sanitizeDetail(fmt.Sprintf("merge by hand: closes %s in another repository", formatIssues(in.OtherRepoIssues)))
+	case len(in.UnknownRepoIssues) > 0:
+		return reasonClosingIssueRepoUnknown, sanitizeDetail("merge by hand: repository unknown for " + formatIssues(in.UnknownRepoIssues))
 	case in.Pin == nil:
 		return reasonGrantPinMissing, ""
 	}
@@ -1745,9 +1765,10 @@ func recordUpstreamReadFailure(s *State, reason string, err error) {
 // a push landing between evaluation and merge can never get content merged
 // that was never checked. It fetches lazily: labels and bodies (one `gh issue
 // view --json labels,body` per closing issue, #1706) are fetched only when
-// automerge is enabled, the PR closes an issue and no #870 grant hold applies
-// (a fork, a missing pin, or closing-issue/base drift costs no `gh` call at
-// all); the repo's default branch (#870), the base-ref policy, the repo's
+// automerge is enabled, the PR closes an issue and no grant hold applies (a
+// fork, a closing issue that is not in the PR's own repository (#2039), a
+// missing pin, or closing-issue/base drift costs no `gh` call at all); the
+// repo's default branch (#870), the base-ref policy, the repo's
 // allowed-merge-methods, and the merge-queue/head-SHA probe are each fetched
 // only once evaluateAutomerge's trial verdict (with that stage's inputs still
 // zero-valued) shows every earlier stage already passed -- the default branch
@@ -1801,9 +1822,7 @@ func runAutomerge(s *State, pr prView, checks []check, verdict feedbackVerdict, 
 		BaseRef:            pr.BaseRefName,
 		IsCrossRepository:  pr.IsCrossRepository,
 	}
-	for _, i := range pr.ClosingIssuesReferences {
-		in.ClosingIssues = append(in.ClosingIssues, i.Number)
-	}
+	in.ClosingIssues, in.OtherRepoIssues, in.UnknownRepoIssues = splitClosingIssues(pr)
 	for _, f := range pr.Files {
 		in.Files = append(in.Files, f.Path)
 	}

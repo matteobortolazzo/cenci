@@ -61,7 +61,7 @@ final labels. Configure offers these controls independently.
 `In Review` is applied when the PR **opens**, not when it merges — so a PR still
 looping through review is visibly distinct from a merged one. `/cenci:babysit` owns
 the final swap: it watches the open PR and, on merge, replaces `In Review` with
-`Implemented` on every issue the PR closed (including a parent ticket reached via
+`Implemented` on only the closed issues in the PR's own repository (including a parent ticket reached via
 `Fixes #<parent>` — written only after phase 9's Parent Close Gate verified the
 parent's acceptance criteria against delivered evidence, and reconciled to the
 current verdict on every re-entry rather than trusting an earlier attempt's write;

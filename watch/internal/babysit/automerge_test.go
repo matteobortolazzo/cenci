@@ -266,13 +266,35 @@ func withFleetAutomergeSequence(t *testing.T, bodies ...string) {
 	t.Cleanup(func() { fleetConfigPath = original })
 }
 
+// testPRURL is the fixture PR's own url. A closing reference counts as local
+// only when its url and this one name the same repository (#2039).
+const testPRURL = "https://github.com/o/r/pull/42"
+
+// closingRefJSON renders one closing reference to issue n of the fixture PR's
+// own repository.
+func closingRefJSON(n int) string {
+	return fmt.Sprintf(`{"number":%d,"url":"https://github.com/o/r/issues/%d"}`, n, n)
+}
+
+// foreignRefJSON renders one closing reference to issue n of another repository.
+func foreignRefJSON(n int) string {
+	return fmt.Sprintf(`{"number":%d,"url":"https://github.com/other/repo/issues/%d"}`, n, n)
+}
+
+// prBodyWithRefs is grantPRBody's view with the PR url and the raw closing
+// references chosen by the caller.
+func prBodyWithRefs(prURL string, refs ...string) string {
+	body := strings.Replace(grantPRBody("main", grantNotFork), testPRURL, prURL, 1)
+	return strings.Replace(body, `"closingIssuesReferences":[]`, `"closingIssuesReferences":[`+strings.Join(refs, ",")+`]`, 1)
+}
+
 // automergeEligiblePR is a `pr view` fixture with every field the automerge
 // gate chain needs already at its green value: not a draft, MERGEABLE, one
 // changed file matching changedFiles (no truncation), and a base ref distinct
 // from the head ref -- so a test asserting the policy fetch used baseRefName
 // (never headRefName) has something to actually distinguish.
 func automergeEligiblePR() string {
-	return `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	return `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 }
 
 // queueProbeResponse renders the merge-queue GraphQL probe's response body
@@ -695,7 +717,7 @@ func TestTickAfterABranchUpdateTheMergeGateRechecksEveryInput(t *testing.T) {
 		script := append(first, automergeRecheckScript(greenPR, green, `[]`, `[]`, labels, policy, queue)...)
 		script = append(script,
 			scriptedCall{out: "Merged pull request #42 (o/r)"},
-			scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`},
+			scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`},
 			scriptedCall{out: "https://example/pr/42#issuecomment-1"},
 		)
 		withScriptedCommands(t, script, &calls)
@@ -1436,7 +1458,7 @@ func TestTickIssuesAutomergeWhenGreenLabeledAndWithinPolicy(t *testing.T) {
 	script = append(script, automergeGreenRecheckScript()...) // #854 Decision 9: the pre-merge re-evaluation's own full re-fetch, still all-green
 	script = append(script,
 		scriptedCall{out: "Merged pull request #42 (o/r)"}, // gh pr merge, zero exit
-		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`}, // post-merge verification refetch
+		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`}, // post-merge verification refetch
 		scriptedCall{out: "https://example/pr/42#issuecomment-1"}, // #1049: the post-merge attribution comment
 	)
 	withScriptedCommands(t, script, &calls)
@@ -1776,7 +1798,7 @@ func TestTickAutomergeHeldWhenMergeRejected(t *testing.T) {
 // instead of failing closed.
 func TestTickAutomergeHoldsWhenHeadSHAUnknown(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
-	pr := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	pr := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	var calls [][]string
 	withScriptedCommands(t, []scriptedCall{
 		{out: pr},
@@ -1932,7 +1954,7 @@ func TestTickFeedbackHoldsAutomerge(t *testing.T) {
 func TestTickAutomergePostMergeVerificationConfirmsMerged(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
 	var calls [][]string
-	mergedPR := `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	mergedPR := `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	script := automergeFirstPassScript()
 	script = append(script, automergeGreenRecheckScript()...)
 	script = append(script,
@@ -2051,7 +2073,7 @@ func commentCallCount(calls [][]string) int {
 // to automergeEligiblePR() except for headRefOid, so a test can isolate the
 // post-merge refetch's reported head commit as the single mutated field.
 func mergedPRWithHeadRefOID(headRefOID string) string {
-	return fmt.Sprintf(`{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":%q,"baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`, headRefOID)
+	return fmt.Sprintf(`{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":%q,"baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`, headRefOID)
 }
 
 // TestTickAutomergePostMergeHeadMismatchZeroExitHoldsUnderDistinctReason is
@@ -2191,7 +2213,7 @@ func TestTickAutomergePostMergeEmptyHeadRefOidHoldsFailClosed(t *testing.T) {
 func TestTickAutomergePreMergeRecheckCatchesHeadSHAChange(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
 	var calls [][]string
-	movedPR := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"moved","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	movedPR := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"moved","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	script := automergeFirstPassScript() // the first, genuine full-evaluation pass (headRefOid "abc" throughout)
 	script = append(script, automergeRecheckScript(
 		movedPR, // the re-check's own pr view re-fetch reports a moved head
@@ -2298,7 +2320,7 @@ func TestTickAutomergePreMergeRecheckHoldsOnChangedEvidence(t *testing.T) {
 	// wiring (MergeStateStatus: pr.MergeStateStatus onto automergeInputs): a
 	// pure evaluateAutomerge test cannot catch an unwired struct field, only
 	// this tick-level recheck path can (root AGENTS.md #824).
-	conflictingPR := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	conflictingPR := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"CONFLICTING","mergeStateStatus":"DIRTY","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 
 	for _, tc := range []struct {
 		name                                                 string
@@ -3001,7 +3023,7 @@ func TestTickPreMergeRecheckAllGreenWithAddressedKeysReconfirmedResolvedStillMer
 	)...)
 	script = append(script,
 		scriptedCall{out: "Merged pull request #42 (o/r)"}, // gh pr merge, zero exit
-		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`}, // post-merge verification refetch
+		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`}, // post-merge verification refetch
 		scriptedCall{out: "https://example/pr/42#issuecomment-1"}, // #1049: the post-merge attribution comment
 	)
 	withScriptedCommands(t, script, &calls)
@@ -3137,7 +3159,7 @@ func hasCondition(conds []conditionResult, key string, pass bool) bool {
 func TestTickAutomergeMergeNonzeroExitButRefetchConfirmsMerged(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
 	var calls [][]string
-	mergedPR := `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	mergedPR := `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	script := automergeFirstPassScript()
 	script = append(script, automergeGreenRecheckScript()...)
 	script = append(script,
@@ -3499,7 +3521,7 @@ func TestTickAutomergeFailureClassClearsOnCleanTickAfterFailure(t *testing.T) {
 	}
 
 	calls = nil
-	mergedPR := `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	mergedPR := `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	script := automergeFirstPassScript()
 	script = append(script, automergeGreenRecheckScript()...)
 	script = append(script,
@@ -3648,10 +3670,10 @@ const (
 func grantPRBody(base, cross string, closing ...int) string {
 	refs := make([]string, 0, len(closing))
 	for _, n := range closing {
-		refs = append(refs, fmt.Sprintf(`{"number":%d}`, n))
+		refs = append(refs, closingRefJSON(n))
 	}
-	return fmt.Sprintf(`{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":%q,"mergeable":"MERGEABLE","isDraft":false,%s"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[%s]}`,
-		base, cross, strings.Join(refs, ","))
+	return fmt.Sprintf(`{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":%q,"mergeable":"MERGEABLE","isDraft":false,%s"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":%q,"closingIssuesReferences":[%s]}`,
+		base, cross, testPRURL, strings.Join(refs, ","))
 }
 
 // grantPinOf is a pin as babysit would have stored it: the issues as given,
@@ -3839,9 +3861,9 @@ func detailHas(parts ...string) func(*testing.T, string) {
 	}
 }
 
-// AC "each of the seven new reasons is its own constant, asserted by its exact
-// string" (watch/docs/error-handling.md #446): a regression collapsing two of
-// them into one string must fail here, not pass a bare true/false check.
+// AC "each grant reason is its own constant, asserted by its exact string"
+// (watch/docs/error-handling.md #446): a regression collapsing two of them into
+// one string must fail here, not pass a bare true/false check.
 func TestAutomergeGrantReasonConstantsHaveTheirExactStrings(t *testing.T) {
 	cases := []struct{ name, got, want string }{
 		{"reasonClosingIssuesChanged", reasonClosingIssuesChanged, "closing issues changed since arm"},
@@ -3851,6 +3873,8 @@ func TestAutomergeGrantReasonConstantsHaveTheirExactStrings(t *testing.T) {
 		{"reasonGrantPinMissing", reasonGrantPinMissing, "automerge grant pin missing"},
 		{"reasonBaseNotDefault", reasonBaseNotDefault, "PR base is not the default branch"},
 		{"reasonDefaultBranchUnreadable", reasonDefaultBranchUnreadable, "default branch unreadable"},
+		{"reasonClosingIssueOtherRepo", reasonClosingIssueOtherRepo, "PR closes an issue in another repository"},
+		{"reasonClosingIssueRepoUnknown", reasonClosingIssueRepoUnknown, "closing issue repository unknown"},
 	}
 	seen := map[string]string{}
 	for _, tc := range cases {
@@ -3974,6 +3998,28 @@ func TestEvaluateAutomergeGrantInputsMatrix(t *testing.T) {
 		{"fleet switch off outranks drift", func(in *automergeInputs) {
 			in.Enabled, in.ClosingIssues, in.BaseRef = false, []int{12}, "release"
 		}, reasonAutomergeDisabled, "enabled", "", nil},
+		{"closes an issue in another repository", func(in *automergeInputs) { in.OtherRepoIssues = []int{12, 13} },
+			reasonClosingIssueOtherRepo, "label", "", detailIs("merge by hand: closes #12, #13 in another repository")},
+		{"closing issue of an unknown repository", func(in *automergeInputs) { in.UnknownRepoIssues = []int{12} },
+			reasonClosingIssueRepoUnknown, "label", "", detailIs("merge by hand: repository unknown for #12")},
+		{"another repository outranks an unknown one", func(in *automergeInputs) {
+			in.OtherRepoIssues, in.UnknownRepoIssues = []int{12}, []int{13}
+		}, reasonClosingIssueOtherRepo, "label", "", detailIs("merge by hand: closes #12 in another repository")},
+		{"another repository outranks closing drift", func(in *automergeInputs) {
+			in.OtherRepoIssues, in.ClosingIssues = []int{12}, []int{10}
+		}, reasonClosingIssueOtherRepo, "label", "", detailHas("#12")},
+		{"another repository outranks the missing pin", func(in *automergeInputs) {
+			in.OtherRepoIssues, in.Pin = []int{12}, nil
+		}, reasonClosingIssueOtherRepo, "label", "", detailHas("#12")},
+		{"an unknown repository outranks closing drift", func(in *automergeInputs) {
+			in.UnknownRepoIssues, in.ClosingIssues = []int{12}, nil
+		}, reasonClosingIssueRepoUnknown, "label", "", detailHas("#12")},
+		{"fork outranks another repository", func(in *automergeInputs) {
+			in.IsCrossRepository, in.OtherRepoIssues = boolp(true), []int{12}
+		}, reasonForkPR, "label", "", nil},
+		{"unknown fork state outranks another repository", func(in *automergeInputs) {
+			in.IsCrossRepository, in.OtherRepoIssues = nil, []int{12}
+		}, reasonCrossRepositoryUnknown, "label", "", nil},
 
 		// -- policy stage ----------------------------------------------------
 		{"default branch not read yet", func(in *automergeInputs) { in.DefaultBranch = "" },
@@ -4120,6 +4166,18 @@ func TestRunAutomergeLabelStageHoldsMakeNoGhCalls(t *testing.T) {
 		{"fork PR", grantPinOf("main", 9), grantPRBody("main", grantFork, 9), reasonForkPR, ""},
 		{"fork state unknown", grantPinOf("main", 9), grantPRBody("main", grantForkAbsent, 9), reasonCrossRepositoryUnknown, ""},
 		{"no pin", nil, grantPRBody("main", grantNotFork, 9), reasonGrantPinMissing, ""},
+		{"an issue in another repository", grantPinOf("main", 9), prBodyWithRefs(testPRURL, closingRefJSON(9), foreignRefJSON(12)),
+			reasonClosingIssueOtherRepo, "merge by hand: closes #12 in another repository"},
+		{"a reference with no url", grantPinOf("main", 9), prBodyWithRefs(testPRURL, closingRefJSON(9), `{"number":12}`),
+			reasonClosingIssueRepoUnknown, "merge by hand: repository unknown for #12"},
+		{"the PR has no url", grantPinOf("main", 9, 10), prBodyWithRefs("", closingRefJSON(9), closingRefJSON(10)),
+			reasonClosingIssueRepoUnknown, "merge by hand: repository unknown for #9, #10"},
+		{"the PR url is not a pull request", grantPinOf("main", 9, 10), prBodyWithRefs("https://github.com/o/r/issues/42", closingRefJSON(9), closingRefJSON(10)),
+			reasonClosingIssueRepoUnknown, "merge by hand: repository unknown for #9, #10"},
+		{"another repository and an unknown one", grantPinOf("main", 9), prBodyWithRefs(testPRURL, `{"number":13}`, foreignRefJSON(12)),
+			reasonClosingIssueOtherRepo, "merge by hand: closes #12 in another repository"},
+		{"another repository and pin drift", grantPinOf("main", 9), prBodyWithRefs(testPRURL, foreignRefJSON(12)),
+			reasonClosingIssueOtherRepo, "merge by hand: closes #12 in another repository"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := grantAutomergeState(tc.pin)
@@ -4280,6 +4338,70 @@ func TestTickRecheckOnlyClosingIssueDriftHoldsWithoutMerging(t *testing.T) {
 		t.Errorf("AutomergeFailureClass = %q, want empty for a condition-chain hold", s.AutomergeFailureClass)
 	}
 	requirePin(t, "after the recheck", s.AutomergePin, "main", 9)
+}
+
+// #2039: the first view is clean and the recheck's closes an issue outside the
+// PR's repository (or one that cannot be told): no merge, and the only issue
+// read is the first pass's.
+func TestTickRecheckOnlyNonLocalClosingReferenceHoldsWithoutMerging(t *testing.T) {
+	for _, tc := range []struct {
+		name, ref, wantReason, wantDetail string
+	}{
+		{"another repository", foreignRefJSON(12), reasonClosingIssueOtherRepo, "recheck: merge by hand: closes #12 in another repository"},
+		{"unknown repository", `{"number":12}`, reasonClosingIssueRepoUnknown, "recheck: merge by hand: repository unknown for #12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withFleetAutomergeEnabled(t, true)
+			g := newGrantGh(t, grantPRBody("main", grantNotFork, 9), prBodyWithRefs(testPRURL, closingRefJSON(9), tc.ref))
+			g.policy = grantSquashPolicy
+
+			s := grantTick(t, nil)
+
+			if n := mergeCallCount(g.calls); n != 0 {
+				t.Fatalf("gh pr merge calls = %d, want 0: %#v", n, g.calls)
+			}
+			if g.viewN != 2 {
+				t.Fatalf("pr views = %d, want the first pass and the recheck (2)", g.viewN)
+			}
+			if s.AutomergeDecision != "held" || s.AutomergeReason != tc.wantReason || s.AutomergeDetail != tc.wantDetail {
+				t.Fatalf("automerge = %q (%q: %q), want held for %q (%q)", s.AutomergeDecision, s.AutomergeReason, s.AutomergeDetail, tc.wantReason, tc.wantDetail)
+			}
+			if !hasCondition(s.AutomergeConditions, "label", false) {
+				t.Errorf("AutomergeConditions = %v, want the recheck's own label stage reached and failed", s.AutomergeConditions)
+			}
+			if n := g.count(isIssueViewCall); n != 1 {
+				t.Errorf("gh issue view calls = %d, want 1 (the first pass only)", n)
+			}
+		})
+	}
+}
+
+// #2039: the pin records only the PR's own repository's issues, so a PR pinned
+// while closing another repository's #9 and edited to close the local #9 reads
+// as drift.
+func TestTickPinDropsAnotherRepositoryIssueSoALaterLocalOneIsDrift(t *testing.T) {
+	withFleetAutomergeEnabled(t, true)
+	g := newGrantGh(t, prBodyWithRefs(testPRURL, foreignRefJSON(9)), grantPRBody("main", grantNotFork, 9))
+
+	s := grantTick(t, nil)
+
+	if s.AutomergePin == nil || s.AutomergePin.ClosingIssues == nil || len(s.AutomergePin.ClosingIssues) != 0 {
+		t.Fatalf("AutomergePin = %+v, want an empty, non-nil closing-issue set", s.AutomergePin)
+	}
+	if s.AutomergeReason != reasonClosingIssueOtherRepo {
+		t.Fatalf("first tick reason = %q, want %q", s.AutomergeReason, reasonClosingIssueOtherRepo)
+	}
+	if n := g.count(isIssueViewCall); n != 0 {
+		t.Errorf("gh issue view calls = %d, want 0 for another repository's issue", n)
+	}
+
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("second tick: %v", err)
+	}
+
+	if s.AutomergeDecision != "held" || s.AutomergeReason != reasonClosingIssuesChanged || s.AutomergeDetail != "merge by hand: pinned none, observed #9" {
+		t.Fatalf("automerge = %q (%q: %q), want held for %q with pinned none, observed #9", s.AutomergeDecision, s.AutomergeReason, s.AutomergeDetail, reasonClosingIssuesChanged)
+	}
 }
 
 // AC: the recheck reads the default branch before fetchPolicy, in the same order
@@ -5192,9 +5314,9 @@ func TestTickMonorepoPRTouchingAnMBlockAndAnAbsentBlockIsJudgedAtS(t *testing.T)
 		for _, f := range files {
 			entries = append(entries, fmt.Sprintf(`{"path":%q}`, f))
 		}
-		refs = append(refs, `{"number":9}`)
-		return fmt.Sprintf(`{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"isCrossRepository":false,"changedFiles":%d,"additions":5,"deletions":2,"files":[%s],"url":"https://example/pr/42","closingIssuesReferences":[%s]}`,
-			len(files), strings.Join(entries, ","), strings.Join(refs, ","))
+		refs = append(refs, closingRefJSON(9))
+		return fmt.Sprintf(`{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"isCrossRepository":false,"changedFiles":%d,"additions":5,"deletions":2,"files":[%s],"url":%q,"closingIssuesReferences":[%s]}`,
+			len(files), strings.Join(entries, ","), testPRURL, strings.Join(refs, ","))
 	}
 	for _, tc := range []struct {
 		name       string

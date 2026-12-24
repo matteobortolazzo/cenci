@@ -1744,9 +1744,16 @@ func chainPRView(world *ghWorld, args []string) (string, string, int) {
 	for i, f := range p.Files {
 		files[i] = map[string]string{"path": f}
 	}
-	refs := make([]map[string]int, len(p.ClosingIssues))
+	// #2039: babysit compares each closing issue's url with the PR's own, so both
+	// are served from the fake's repository.
+	repoURL := "https://github.com/" + os.Getenv(chainGhRepoEnv)
+	prURL := p.URL
+	if prURL == "" {
+		prURL = fmt.Sprintf("%s/pull/%d", repoURL, p.Number)
+	}
+	refs := make([]map[string]any, len(p.ClosingIssues))
 	for i, ci := range p.ClosingIssues {
-		refs[i] = map[string]int{"number": ci}
+		refs[i] = map[string]any{"number": ci, "url": fmt.Sprintf("%s/issues/%d", repoURL, ci)}
 	}
 	obj := map[string]any{
 		"number":                  p.Number,
@@ -1755,7 +1762,7 @@ func chainPRView(world *ghWorld, args []string) (string, string, int) {
 		"headRefName":             p.HeadRefName,
 		"headRefOid":              p.HeadRefOID,
 		"baseRefName":             p.BaseRefName,
-		"url":                     p.URL,
+		"url":                     prURL,
 		"mergedAt":                nil,
 		"closingIssuesReferences": refs,
 		"mergeable":               p.Mergeable,
