@@ -2150,12 +2150,13 @@ func TestReconcilePlanHeal_InputNeeded_GuardsDeferAndStayEscalated(t *testing.T)
 	}
 }
 
-// -- heal B is stage-aware (#1639) ---------------------------------------------
+// -- heal B is stage-aware (#1639, #2044) --------------------------------------
 //
-// An unattended review- or finalize-stage stop leaves exactly heal B's shape:
-// Input Needed, a plan still reading status: planned, a stopped window and no
-// PR. Its recorded pipeline stage is past planning, so the heal must not strip
-// the escalation (and re-queue the ticket into the same stop).
+// An unattended review- or finalize-stage stop, and an unattended gate stop,
+// leave exactly heal B's shape: Input Needed, a plan still reading status:
+// planned, a stopped window and no PR. A recorded pipeline stage of
+// waiting_for_plan_approval or later is past planning, so the heal must not
+// strip the escalation (and re-queue the ticket into the same stop).
 
 // planHealStageInputs is heal B's happy path with the ticket's pipeline-stage
 // probe set and a stopped (dead) window, the shape an unattended stop leaves.
@@ -2182,24 +2183,29 @@ func requireInputNeededKept(t *testing.T, res ReconcileResult) {
 	}
 }
 
-// TestReconcilePlanHeal_InputNeededPastExecuted_NoHeal covers the #1639 AC: an
-// Input Needed ticket whose plan reads planned, with a dead window, no PR and
-// grace elapsed, is NOT healed when its recorded stage is executed or later
-// (the unattended review/finalize stop), and keeps Input Needed.
-func TestReconcilePlanHeal_InputNeededPastExecuted_NoHeal(t *testing.T) {
-	for _, stage := range []pipeline.Stage{pipeline.StageExecuted, pipeline.StageReviewed, pipeline.StageFinalized} {
+// TestReconcilePlanHeal_InputNeededAtOrPastPlanApproval_NoHeal covers the
+// #1639 and #2044 ACs: an Input Needed ticket whose plan reads planned, with a
+// dead window, no PR and grace elapsed, is NOT healed when its recorded stage
+// is waiting_for_plan_approval or later (the unattended gate, review or
+// finalize stop), and keeps Input Needed.
+func TestReconcilePlanHeal_InputNeededAtOrPastPlanApproval_NoHeal(t *testing.T) {
+	for _, stage := range []pipeline.Stage{
+		pipeline.StageWaitingForPlanApproval, pipeline.StagePlanApproved,
+		pipeline.StageExecuted, pipeline.StageReviewed, pipeline.StageFinalized,
+	} {
 		t.Run(string(stage), func(t *testing.T) {
 			res := Reconcile(planHealStageInputs(StageProbePresent, stage, "Refined", "Input Needed"))
 
 			requireInputNeededKept(t, res)
+			requireNoObservation(t, res)
 		})
 	}
 }
 
-// TestReconcilePlanHeal_InputNeededBeforeExecutedOrNoStage_StillHeals is the
-// #926 regression guard: a planning-stage stage, or no pipeline run recorded at
-// all, heals exactly as before.
-func TestReconcilePlanHeal_InputNeededBeforeExecutedOrNoStage_StillHeals(t *testing.T) {
+// TestReconcilePlanHeal_InputNeededBeforePlanApprovalOrNoStage_StillHeals is
+// the #926 regression guard: a stage earlier than waiting_for_plan_approval, or
+// no pipeline run recorded at all, heals exactly as before.
+func TestReconcilePlanHeal_InputNeededBeforePlanApprovalOrNoStage_StillHeals(t *testing.T) {
 	cases := []struct {
 		name  string
 		probe StageProbe
@@ -2208,8 +2214,6 @@ func TestReconcilePlanHeal_InputNeededBeforeExecutedOrNoStage_StillHeals(t *test
 		{"probe absent", StageProbeAbsent, ""},
 		{"prepared", StageProbePresent, pipeline.StagePrepared},
 		{"waiting_for_input", StageProbePresent, pipeline.StageWaitingForInput},
-		{"waiting_for_plan_approval", StageProbePresent, pipeline.StageWaitingForPlanApproval},
-		{"plan_approved", StageProbePresent, pipeline.StagePlanApproved},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -2252,47 +2256,95 @@ func TestReconcilePlanHeal_InputNeededStageProbeUnverified_DefersAndStaysEscalat
 	}
 }
 
-// TestReconcilePlanHeal_InputNeededWorkingPastExecuted_StrayWorkingCleanedOnly
+// strayWorkingStages are the past-planning stages the stray-Working cases run
+// at: plan_approved (past planning only since #2044) and reviewed (past
+// execution).
+var strayWorkingStages = []pipeline.Stage{pipeline.StagePlanApproved, pipeline.StageReviewed}
+
+// TestReconcilePlanHeal_InputNeededWorkingAtOrPastPlanApproval_StrayWorkingCleanedOnly
 // pins the chosen fall-through: with the heal skipped for a past-planning
 // ticket, a stray Working (both labels after a partial swap) is still cleaned
 // by the existing stray-Working cleanup under its own guards -- remove Working
 // only, never Input Needed.
-func TestReconcilePlanHeal_InputNeededWorkingPastExecuted_StrayWorkingCleanedOnly(t *testing.T) {
-	res := Reconcile(planHealStageInputs(StageProbePresent, pipeline.StageReviewed, "Refined", "Input Needed", "Working"))
+func TestReconcilePlanHeal_InputNeededWorkingAtOrPastPlanApproval_StrayWorkingCleanedOnly(t *testing.T) {
+	for _, stage := range strayWorkingStages {
+		t.Run(string(stage), func(t *testing.T) {
+			res := Reconcile(planHealStageInputs(StageProbePresent, stage, "Refined", "Input Needed", "Working"))
 
-	rec := onlyRecovery(t, res)
-	if rec.Kind != RecoveryResumeInterrupted {
-		t.Errorf("kind = %q, want %q (the stray-Working cleanup)", rec.Kind, RecoveryResumeInterrupted)
-	}
-	if want := []string{labelWorking}; !slices.Equal(rec.RemoveLabels, want) {
-		t.Errorf("RemoveLabels = %v, want exactly %v (Input Needed must never be removed)", rec.RemoveLabels, want)
-	}
-	if len(rec.AddLabels) != 0 {
-		t.Errorf("AddLabels = %v, want none (a past-planning ticket must not be re-queued as Planned)", rec.AddLabels)
-	}
-	if strings.Contains(rec.Comment, planHealMarker) {
-		t.Errorf("the cleanup must not carry the plan-heal marker, got %q", rec.Comment)
-	}
-	if !hasEscalated(res, "o/r", 42) || hasFailed(res, "o/r", 42) {
-		t.Error("the ticket must stay Escalated and out of Failed")
+			rec := onlyRecovery(t, res)
+			if rec.Kind != RecoveryResumeInterrupted {
+				t.Errorf("kind = %q, want %q (the stray-Working cleanup)", rec.Kind, RecoveryResumeInterrupted)
+			}
+			if want := []string{labelWorking}; !slices.Equal(rec.RemoveLabels, want) {
+				t.Errorf("RemoveLabels = %v, want exactly %v (Input Needed must never be removed)", rec.RemoveLabels, want)
+			}
+			if len(rec.AddLabels) != 0 {
+				t.Errorf("AddLabels = %v, want none (a past-planning ticket must not be re-queued as Planned)", rec.AddLabels)
+			}
+			if strings.Contains(rec.Comment, planHealMarker) {
+				t.Errorf("the cleanup must not carry the plan-heal marker, got %q", rec.Comment)
+			}
+			if !hasEscalated(res, "o/r", 42) || hasFailed(res, "o/r", 42) {
+				t.Error("the ticket must stay Escalated and out of Failed")
+			}
+		})
 	}
 }
 
-// TestReconcilePlanHeal_InputNeededWorkingPastExecuted_CleanupKeepsItsGuards
+// TestReconcilePlanHeal_InputNeededWorkingAtOrPastPlanApproval_CleanupKeepsItsGuards
 // shows the fall-through inherits the stray-Working cleanup's own guards: a live
 // window, an open PR and an unelapsed grace each leave the ticket untouched.
-func TestReconcilePlanHeal_InputNeededWorkingPastExecuted_CleanupKeepsItsGuards(t *testing.T) {
-	for _, c := range planHealGuardCases() {
-		if c.name == "inventory unreadable" || c.name == "inventory partial" {
-			continue // the stray-Working cleanup reads no plan inventory
-		}
-		t.Run(c.name, func(t *testing.T) {
-			in := planHealStageInputs(StageProbePresent, pipeline.StageReviewed, "Refined", "Input Needed", "Working")
-			c.mutate(&in)
-			in.Observations = map[string]time.Time{planHealKey: c.seed}
+func TestReconcilePlanHeal_InputNeededWorkingAtOrPastPlanApproval_CleanupKeepsItsGuards(t *testing.T) {
+	for _, stage := range strayWorkingStages {
+		for _, c := range planHealGuardCases() {
+			if c.name == "inventory unreadable" || c.name == "inventory partial" {
+				continue // the stray-Working cleanup reads no plan inventory
+			}
+			t.Run(string(stage)+"/"+c.name, func(t *testing.T) {
+				in := planHealStageInputs(StageProbePresent, stage, "Refined", "Input Needed", "Working")
+				c.mutate(&in)
+				in.Observations = map[string]time.Time{planHealKey: c.seed}
 
-			requireInputNeededKept(t, Reconcile(in))
-		})
+				requireInputNeededKept(t, Reconcile(in))
+			})
+		}
+	}
+}
+
+// TestReconcilePlanHeal_InputNeededFailedReplanRestore_NoHeal covers the #2044
+// edge case: a re-plan whose restore failed leaves a ticket at
+// waiting_for_plan_approval whose authorization record was made for the earlier
+// plan's hash. It keeps Input Needed for a human.
+func TestReconcilePlanHeal_InputNeededFailedReplanRestore_NoHeal(t *testing.T) {
+	in := planHealStageInputs(StageProbePresent, pipeline.StageWaitingForPlanApproval, "Refined", "Input Needed")
+	in.Plans[0].Sha256 = testPlanSha
+	in.Tickets[0] = authorized(in.Tickets[0])
+	in.Tickets[0].Authorization.PlanSHA256 = otherPlanSha
+
+	requireInputNeededKept(t, Reconcile(in))
+}
+
+// TestReconcilePlanHeal_InputNeededHealedAtWaitingForInput_DecideHoldsForAuthorization
+// covers the #2044 edge case that a stop recorded at waiting_for_input can lose
+// Input Needed only once: the healed ticket, carrying exactly the labels the
+// recovery leaves, has no authorization record, so dispatch holds it instead of
+// relaunching it into the same stop.
+func TestReconcilePlanHeal_InputNeededHealedAtWaitingForInput_DecideHoldsForAuthorization(t *testing.T) {
+	healed := planHealStageInputs(StageProbePresent, pipeline.StageWaitingForInput, "Refined", "Input Needed")
+	rec := requirePlanHealRecovery(t, Reconcile(healed), []string{labelWorking, labelInputNeeded}, "plan heal (Input Needed):")
+
+	labels := slices.DeleteFunc(slices.Clone(rec.Ticket.Labels), func(l string) bool {
+		return slices.Contains(rec.RemoveLabels, l)
+	})
+	labels = append(labels, rec.AddLabels...)
+
+	in := baseInputs()
+	in.Tickets = []Ticket{{Repo: "o/r", Number: 42, Labels: labels, Assignees: []string{"octocat"}, AuthorizationProbe: AuthorizationProbeAbsent}}
+	withStage(&in, 0, pipeline.StageWaitingForInput)
+
+	d := decideSingle(t, in)
+	if d.Action != ActionSkip || !strings.HasPrefix(d.Reason, "plan authorization unrecorded") {
+		t.Errorf("decision = %q %q, want a skip for an unrecorded plan authorization", d.Action, d.Reason)
 	}
 }
 
