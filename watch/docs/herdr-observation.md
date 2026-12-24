@@ -156,8 +156,9 @@ which stays in the daemon log.
 - Not covered, so an absent key does not prove the list is complete: before the
   first check, a daemon inside a sandbox, an older daemon, a stale view (which
   starts no new check and does not by itself change the key), a record that was
-  read but not verified, records of an older schema, and owned entries dropped
-  from an over-long snapshot line.
+  read but not verified, a failed or timed-out start check (the record was read;
+  the entry is left out until a later start check confirms its process), records
+  of an older schema, and owned entries dropped from an over-long snapshot line.
 
 The status is the first row that applies:
 
