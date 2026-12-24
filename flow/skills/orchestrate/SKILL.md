@@ -47,6 +47,8 @@ sizing decisions are reserved. At the verified Claude prompt use
 `/cenci:refine 42 Apply orchestrate L stories. Coordinator answers sizing for owner/repo#42.`
 or `/cenci:address-review 73` as appropriate. Finish refinement before
 starting a separate planning session.
+A bound Claude worker asks in text under **Ask the coordinator** in the guide;
+reply with `send`, and alert the user for a human-only menu.
 
 **Claude implementation.** A plain attended launch can grant human approval.
 Verify that the worker's installed `implement` supports coordinated launches

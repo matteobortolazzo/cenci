@@ -7,6 +7,7 @@ GitHub Issues for tracking. GitHub for code and PRs.
 - ALWAYS read relevant `docs/` files when working in their topic area (e.g., `<repo-root>/docs/git-workflow.md` before commits/PRs).
 - No secrets, credentials, API keys, PII, or stack traces in code or user-facing error responses.
 - Interactive (Claude-only) skills must route every user question/confirmation through `AskUserQuestion` and never say a bare "ask the user"; cross-tool-portable skills use abstract wording instead (e.g., "the client's available user-input mechanism").
+- One exception to the `AskUserQuestion` rule above, and it takes precedence: a Claude worker with a verified coordinator binding asks in plain text under `## Ask the coordinator` in `flow/skills/orchestrate/references/coordinate.md`; human-only choices stay menus.
 - Shared temp files written by phases or agents must be uniquely scoped by worktree path, run ID, or session UUID — never a fixed path. See `docs/pipeline-safety.md`.
 - Multi-phase pipeline safety: a mandatory-restart rule must document recovery/idempotency for every downstream step, and any safety rule reused on a new automated path must be re-evaluated for its new risk profile. See `docs/pipeline-safety.md`.
 - Read `docs/shell-scripting-gotchas.md` before writing verification-critical shell commands, jq fallback chains, or grep-based contract tests. A fail-closed bugfix's own newly-introduced code is itself security-critical and needs the same review rigor as the bug it fixes (#812).

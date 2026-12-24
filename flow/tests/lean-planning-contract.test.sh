@@ -1543,9 +1543,9 @@ fi
 ATTRIBUTION_DOC_PATH="${FLOW_DIR}/docs/comment-attribution.md"
 ATTR_DECISION_ROW_MARKER='| `decision` | `skills/implement/phases/phase-1-plan.md` — `## Decision Comment`'
 ATTR_DECISION_MARKER_MARKER='`<!-- cenci-decision -->`'
-ATTR_CURRENT_KINDS_MARKER="flow's thirteen kinds:"
-ATTR_PREVIOUS_KINDS_MARKER="flow's twelve kinds:"
-ATTR_RETIRED_KINDS_MARKER="flow's eleven kinds:"
+ATTR_CURRENT_KINDS_MARKER="flow's fourteen kinds:"
+ATTR_PREVIOUS_KINDS_MARKER="flow's thirteen kinds:"
+ATTR_RETIRED_KINDS_MARKER="flow's twelve kinds:"
 
 if require_content ATTR_CONTENT "${ATTRIBUTION_DOC_PATH}" "comment-attribution.md"; then
   assert_contains_ws "${ATTR_CONTENT}" "${ATTR_DECISION_ROW_MARKER}" \
@@ -1553,11 +1553,11 @@ if require_content ATTR_CONTENT "${ATTRIBUTION_DOC_PATH}" "comment-attribution.m
   assert_contains_ws "${ATTR_CONTENT}" "${ATTR_DECISION_MARKER_MARKER}" \
     "comment-attribution.md registry must record the <!-- cenci-decision --> marker (AC3)"
   assert_contains_ws "${ATTR_CONTENT}" "${ATTR_CURRENT_KINDS_MARKER}" \
-    "comment-attribution.md must count thirteen flow kinds once the automerge-revoked kind is registered"
+    "comment-attribution.md must count fourteen flow kinds once the gate-stop kind is registered"
   assert_absent_paired_ws "${ATTR_CONTENT}" "${ATTR_CURRENT_KINDS_MARKER}" "${ATTR_PREVIOUS_KINDS_MARKER}" \
-    "comment-attribution.md must drop the stale twelve-kinds count"
+    "comment-attribution.md must drop the stale thirteen-kinds count"
   assert_absent_paired_ws "${ATTR_CONTENT}" "${ATTR_CURRENT_KINDS_MARKER}" "${ATTR_RETIRED_KINDS_MARKER}" \
-    "comment-attribution.md must drop the stale eleven-kinds count"
+    "comment-attribution.md must drop the stale twelve-kinds count"
 fi
 
 # =====================================================================

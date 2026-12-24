@@ -5,12 +5,12 @@ compatibility: Requires Claude Code subagents and interactive gates.
 argument-hint: [<pr-number> | <file-paths>]
 user-invocable: true
 disable-model-invocation: true
-allowed-tools: Read, Write, Glob, Grep, Task, AskUserQuestion, Bash(git diff:*), Bash(git remote get-url:*), Bash(gh pr diff:*), Bash(gh pr view:*), Bash(gh pr comment:*), Bash(gh issue view:*), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh":*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)
+allowed-tools: Read, Write, Glob, Grep, Task, AskUserQuestion, Bash(git diff:*), Bash(git remote get-url:*), Bash(gh pr diff:*), Bash(gh pr view:*), Bash(gh pr comment:*), Bash(gh issue view:*), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh":*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(git worktree list:*), Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
 ---
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `review/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
 
-> **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`.
+> **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. The one exception: a Claude worker with a verified coordinator binding (**PR binding check** below) asks in plain text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. That exception takes precedence over "Never ask in plain text" (#979), and a human-only choice listed there stays an `AskUserQuestion` menu.
 
 ## Context
 
@@ -29,6 +29,22 @@ Determine the review mode from `$ARGUMENTS`:
 - **If empty** → **diff mode**: Review the current uncommitted diff (`git diff` + `git diff --cached`)
 - **If first token is a number** (matches `^\d+$` or `^#\d+$`) → **PR mode**: Review a specific PR
 - **Otherwise** → **file mode**: Review the specified file paths or glob patterns
+
+## Coordinator Binding (PR mode only)
+
+**PR binding check.** Run it before the first question, and again after a context reset. Skip it in diff mode and file mode. The PR number here is `<number>` with any `#` stripped, and it runs only when that matches `^[0-9]+$`. The main checkout is the first `worktree <path>` entry of this listing:
+
+```bash
+git worktree list --porcelain
+```
+
+Look there with `Glob` for `.plans/.orchestrate-pr-<n>.json`. Only when that record exists, run the read-only worker check as its own Bash call:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <number> review claude
+```
+
+The binding is verified only when the check exits 0 and prints the record for this repository and PR. A missing record, `standalone`, a non-zero exit or a mismatch keeps the `AskUserQuestion` menus. When a record exists and the check fails (a non-zero exit or a mismatch), print one line with the exit status before keeping the menus.
 
 ## Phase 1: Gather Context
 

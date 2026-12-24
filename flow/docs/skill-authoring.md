@@ -88,6 +88,7 @@ When a change adds or refines a safety-critical or restrictive rule in a procedu
   competes with capacity limits (e.g., a "confirm/overrule" question within a 6-question
   cap), explicitly define anti-starvation logic or priority — never allow such a feature
   to be silently squeezed out when the cap is exhausted. (#979)
+- **Precedence scope (#2031).** A precedence sentence must copy the cited rule's exact scope (its trigger, fields and exceptions), never a wider paraphrase. A sentence that says a rule wins in general, when the cited rule covers only one case, makes that rule over-apply to every case. Before writing precedence text, re-read the cited rule and check that the sentence is no wider than it.
 
 ## Rules
 
