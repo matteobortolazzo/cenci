@@ -134,13 +134,13 @@ Reproduce the counts from this file, run from the repository root:
 awk -F'|' '/^## /{s=""} /^### /{s=$0} s ~ /^### (Repository keys|Host keys|Environment overrides|Installer choices|Run and setup flags|Client templates)/ && /^\| `/ {d=$5; gsub(/ /,"",d); if (d!="deprecated" && d!="internal") b++; if (d=="keep" || d=="advanced") a++} s ~ /^### Prompts/ && /^\| `/ && $2 ~ /\(required\)/ {pb++} s ~ /^### Target required prompts/ && /^\| `/ {pa++} END{if (b=="" || a=="" || pb=="" || pa=="") {print "error: a counter is empty" > "/dev/stderr"; exit 1} print "public-before=" b, "public-after=" a, "prompts-before=" pb, "prompts-after=" pa}' docs/configuration-defaults.md
 ```
 
-The command prints `public-before=195 public-after=149 prompts-before=24 prompts-after=2`,
+The command prints `public-before=197 public-after=151 prompts-before=24 prompts-after=2`,
 which are the numbers in this table. Change a disposition or add a row and update both.
 
 | Measure | Before | After |
 |---|---|---|
 | Required prompts | 24 | 2 |
-| Public options | 195 | 149 |
+| Public options | 197 | 151 |
 
 The after values are the design target that #1807 to #1816 implement against. They are not
 measured values.
@@ -223,6 +223,8 @@ the keys that script does not list yet (`sandbox.azure`, `sandbox.plugins`,
 | `security.sensitivePaths` | `flow/skills/configure/references/config-schema.md` | none, added to the built-in set | advanced | None: hand-edited |
 | `security.sensitivePathExemptions` | `flow/skills/configure/references/config-schema.md` | none | advanced | None: hand-edited |
 | `sizing.generatedPaths` | `flow/skills/configure/references/config-schema.md` | none | advanced | None: hand-edited |
+| `uiEvidence.sources` | `flow/skills/review/scripts/acceptance-verdict.sh` | `["gist"]` | advanced | None: hand-edited |
+| `uiEvidence.locales` | `flow/skills/review/scripts/acceptance-verdict.sh` | none | advanced | None: hand-edited |
 | `maintenance.enabled` | `flow/skills/configure/references/config-schema.md` | `true` | advanced | None: hand-edited |
 | `maintenance.checkDuringImplement` | `flow/skills/configure/references/config-schema.md` | `true` | advanced | None: hand-edited |
 | `maintenance.remindAfterDays` | `flow/skills/configure/references/config-schema.md` | `30` | advanced | None: hand-edited |
@@ -248,7 +250,8 @@ Container and element paths that the rows above cover: `stack`, `stack.testing[]
 `projects[]`, `projects[].stack`, `projects[].stack.testing[]`, `mcpServers.*`,
 `lspServers.*`, `cenci`, `cicd`, `sandbox`, `lazyboards`, `planning`, `refinement`,
 `security`, `security.sensitivePaths[]`, `security.sensitivePathExemptions[]`, `sizing`,
-`sizing.generatedPaths[]`, `maintenance`, `automerge`, `automerge.protectedPaths[]`,
+`sizing.generatedPaths[]`, `uiEvidence`, `uiEvidence.sources[]`, `uiEvidence.locales[]`,
+`maintenance`, `automerge`, `automerge.protectedPaths[]`,
 `projects[].automerge`, `projects[].automerge.protectedPaths[]` and `worktreeBootstrap`.
 
 ### Host keys

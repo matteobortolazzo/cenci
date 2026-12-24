@@ -180,8 +180,14 @@ assert_file_contains "${ACCEPTANCE}" '**Refuse to proceed on fewer**' "acceptanc
 assert_file_contains "${ACCEPTANCE}" '**Read the ticket before the code.**' "acceptance-reviewer reads the ticket before the code"
 assert_file_contains "${ACCEPTANCE}" 'Never emit a code-quality comment' "acceptance-reviewer makes no code-quality comments"
 assert_file_contains "${ACCEPTANCE}" '`unrequested` — built, but no item asked for it' "acceptance-reviewer reports unrequested work"
-assert_file_contains "${ACCEPTANCE}" '**`en-US` and `it-IT`**' "acceptance-reviewer requires both locales for UI tickets"
-assert_file_contains "${ACCEPTANCE}" 'A UI ticket reviewed from the diff alone, or with a locale or source missing, is a' "acceptance-reviewer: diff-only UI review is a failure"
+assert_file_contains "${ACCEPTANCE}" 'The required sources and locales come from `uiEvidence`' "acceptance-reviewer takes sources and locales from the configuration"
+assert_file_lacks "${ACCEPTANCE}" '**`en-US` and `it-IT`**' "acceptance-reviewer no longer fixes the locales"
+assert_file_contains "${ACCEPTANCE}" 'A UI ticket reviewed from the diff alone' "acceptance-reviewer: diff-only UI review is a failure"
+assert_file_contains "${ACCEPTANCE}" '`Evidence: no gallery page: <reason>`' "acceptance-reviewer defines the no-page line"
+assert_file_contains "${ACCEPTANCE}" 'only after you have searched the gallery itself' "acceptance-reviewer searches the gallery before the no-page line"
+assert_file_contains "${ACCEPTANCE}" 'Its reason names the changed component and where you searched' "acceptance-reviewer: the no-page reason names component and search"
+assert_file_contains "${ACCEPTANCE}" 'The no-page line never covers an item that itself asks for a gallery page' "acceptance-reviewer: no-page never covers a gallery-page item"
+assert_file_contains "${ACCEPTANCE}" 'that item stays its own row, graded `partial` or `missing`' "acceptance-reviewer grades a gallery-page item on its own row"
 assert_file_contains "${PHASE67}" '## Acceptance Review' "phase 6+7 runs the acceptance review"
 assert_file_contains "${PHASE67}" 'Runs after Shared Context and **before** Review Path Classification, on every path' "phase 6+7 acceptance review runs before code review on every path"
 assert_file_contains "${PHASE67}" 'bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" "$RUN_DIR/acceptance.md"' "phase 6+7 scores the table mechanically"
@@ -262,6 +268,81 @@ if command -v jq >/dev/null 2>&1 && [[ -f "${CONFIG}" ]]; then
     [[ "${files}" =~ ^[0-9]+$ && "${lines}" =~ ^[0-9]+$ && "${files}" -le 10 && "${lines}" -le 400 ]] || fail ".cenci/config.json project '${slug}' automerge gate must stay within the S bound (<= 10 files / <= 400 lines), got ${files}/${lines}"
   done < <(jq -r '.projects[] | select(.automerge != null) | [.slug, (.automerge.maxChangedFiles|tostring), (.automerge.maxDiffLines|tostring)] | @tsv' "${CONFIG}")
 fi
+
+# --- 11. configured UI evidence (#2032) ---------------------------------------------
+# Section-scoped assertions: an empty extraction fails, never passes vacuously.
+assert_block_contains() { # <extracted text> <needle> <label>
+  [[ -n "$2" ]] || { fail "$3: empty needle"; return; }
+  [[ -n "$1" ]] || { fail "$3: section not found"; return; }
+  [[ "$1" == *"$2"* ]] || fail "$3 (expected to contain: $2)"
+}
+assert_block_lacks() { # <extracted text> <needle> <label>
+  [[ -n "$2" ]] || { fail "$3: empty needle"; return; }
+  [[ -n "$1" ]] || { fail "$3: section not found"; return; }
+  [[ "$1" != *"$2"* ]] || fail "$3 (expected to NOT contain: $2)"
+}
+
+assert_file_contains "${PHASE4}" '`uiEvidence`' "names the configuration key"
+assert_file_contains "${PHASE4}" 'only when `gallery` is configured and the changed component has a gallery page' "phase 4 captures the gallery only when configured and a page exists"
+assert_file_contains "${PHASE4}" 'one capture per configured locale' "phase 4 captures each configured locale"
+assert_file_lacks "${PHASE4}" 'both `en-US` and `it-IT` for every capture' "phase 4 no longer fixes the locales"
+
+assert_file_contains "${PHASE67}" 'the resolved `uiEvidence` sources and locales' "phase 6+7 tells the reviewer the resolved rule"
+assert_file_lacks "${PHASE67}" 'requires `Evidence: gallery en-US`' "phase 6+7 no longer describes a fixed --ui-local rule"
+
+SCREENSHOT_STEP6="$(awk '/^## Screenshots \(UI Work\)$/ { s = 1; next } s && /^## / { exit } s && /^6\. / { p = 1 } p { print }' "${PHASE9}")" || fail "phase 9 step 6 extraction failed"
+assert_block_contains "${SCREENSHOT_STEP6}" '`uiEvidence`' "phase 9 step 6 reads the configured value"
+assert_block_contains "${SCREENSHOT_STEP6}" 'one gist line per configured locale' "phase 9 step 6 adds gist lines per locale"
+assert_block_contains "${SCREENSHOT_STEP6}" 'gallery lines only when `gallery` is configured' "phase 9 step 6 adds gallery lines only when configured"
+assert_block_contains "${SCREENSHOT_STEP6}" 'keep an existing `Evidence: no gallery page:` line' "phase 9 step 6 keeps the no-page line"
+assert_block_contains "${SCREENSHOT_STEP6}" 'add no gallery line beside it' "phase 9 step 6 adds no gallery line beside a no-page line"
+assert_block_lacks "${SCREENSHOT_STEP6}" 'one `Evidence: gist en-US: <url>` and one' "phase 9 step 6 no longer fixes the lines"
+
+# Exit 2 (a malformed table or an unusable configuration) is never a pass.
+assert_block_contains "${SCREENSHOT_STEP6}" 'On exit 2 of that re-run, do not overwrite `$RUN_DIR/acceptance-verdict.txt` (stdout is empty)' "phase 9 step 6 keeps the recorded verdict on exit 2"
+assert_block_contains "${SCREENSHOT_STEP6}" 'do not publish: stop and report the script'"'"'s stderr' "phase 9 step 6 stops on exit 2"
+assert_file_contains "${IMPLEMENT_CODEX}" 'on exit 2 of that re-run, do not overwrite `$RUN_DIR/acceptance-verdict.txt` (stdout is empty)' "codex phase 9 keeps the recorded verdict on exit 2"
+assert_file_contains "${IMPLEMENT_CODEX}" 'do not publish: stop and report the script'"'"'s stderr' "codex phase 9 stops on exit 2"
+assert_file_contains "${FLOW_DIR}/skills/close/codex.md" 'Exit 2 is never a pass: re-delegate once with the' "codex close: exit 2 is never a pass"
+assert_file_contains "${FLOW_DIR}/skills/close/codex.md" 'a second exit 2 is an error gate: stop and ask, and never run `close-parent.sh`' "codex close stops before closing on exit 2"
+for f in "${REVIEW}" "${REVIEW_CODEX}"; do
+  label="${f#"${FLOW_DIR}/"}"
+  assert_file_contains "$f" 'Exit 2 is never a pass' "(${label}) exit 2 is never a pass"
+  assert_file_contains "$f" 'report the script'"'"'s stderr and do not launch the code reviewers' "(${label}) stops before code review on exit 2"
+  assert_file_contains "$f" 'Only a malformed table warrants re-delegating the `acceptance-reviewer` once' "(${label}) re-delegates only for a malformed table"
+  assert_file_contains "$f" 'a config error does not' "(${label}) never re-delegates for a config error"
+done
+
+for f in "${REVIEW}" "${CLOSE}" "${IMPLEMENT_CODEX}" "${REVIEW_CODEX}" "${CLOSE_CODEX}"; do
+  label="${f#"${FLOW_DIR}/"}"
+  assert_file_contains "$f" 'uiEvidence' "(${label}) names the configuration key"
+  assert_file_lacks "$f" 'en-US' "(${label}) no longer fixes en-US"
+  assert_file_lacks "$f" 'it-IT' "(${label}) no longer fixes it-IT"
+done
+
+SCHEMA_DOC="${FLOW_DIR}/skills/configure/references/config-schema.md"
+SCHEMA_UI="$(awk '/^The `uiEvidence` field/ { s = 1; print; next } s && /^The `/ { exit } s { print }' "${SCHEMA_DOC}")" || fail "config-schema uiEvidence extraction failed"
+assert_block_contains "${SCHEMA_UI}" 'The `uiEvidence` field is optional' "config-schema documents uiEvidence as optional"
+assert_block_contains "${SCHEMA_UI}" '`uiEvidence.sources`' "config-schema documents sources"
+assert_block_contains "${SCHEMA_UI}" '`uiEvidence.locales`' "config-schema documents locales"
+assert_block_contains "${SCHEMA_UI}" 'Default: `["gist"]`' "config-schema states the sources default"
+assert_block_contains "${SCHEMA_UI}" 'Default: none' "config-schema states the locales default"
+assert_block_contains "${SCHEMA_UI}" 'main checkout'"'"'s `.cenci/config.json`' "config-schema states the main-checkout read"
+assert_block_contains "${SCHEMA_UI}" 'never written by a configure prompt' "config-schema says no prompt writes the key"
+assert_block_contains "${SCHEMA_UI}" '"uiEvidence": { "sources": ["gallery", "gist"], "locales": ["en-US", "it-IT"] }' "config-schema shows Velka's value"
+
+README_UI="$(awk '/^### UI tickets$/ { s = 1; next } s && /^##/ { exit } s { print }' "${README}")" || fail "README UI tickets extraction failed"
+assert_block_contains "${README_UI}" '`uiEvidence`' "README UI tickets describes the configured rule"
+assert_block_contains "${README_UI}" '`Evidence: no gallery page:' "README UI tickets describes the no-page line"
+assert_block_contains "${README_UI}" 'set `uiEvidence` before upgrading' "README tells gallery users to configure before upgrading"
+assert_file_lacks "${README}" 'in `en-US` and `it-IT` (screens and gallery)' "README pipeline item 4 no longer fixes the locales"
+assert_file_lacks "${README}" 'gallery and secret-gist screenshots in `en-US` and `it-IT` as evidence' "README pipeline item 6 no longer fixes the rule"
+
+DEFAULTS_DOC="${REPO_DIR}/docs/configuration-defaults.md"
+assert_file_contains "${DEFAULTS_DOC}" '| `uiEvidence.sources` | `flow/skills/review/scripts/acceptance-verdict.sh` | `["gist"]` | advanced | None: hand-edited |' "lists the sources control"
+assert_file_contains "${DEFAULTS_DOC}" '| `uiEvidence.locales` | `flow/skills/review/scripts/acceptance-verdict.sh` | none | advanced | None: hand-edited |' "lists the locales control"
+assert_file_contains "${DEFAULTS_DOC}" '`uiEvidence.sources[]`' "lists the sources container path"
+assert_file_contains "${DEFAULTS_DOC}" '`uiEvidence.locales[]`' "lists the locales container path"
 
 echo "ticket-size-contract.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

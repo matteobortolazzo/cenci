@@ -22,8 +22,15 @@ body and locate its design record (`.plans/<n>-*.md` or `.plans/done/<n>-*.md`),
 the `acceptance-reviewer` role with the ticket body, the design record and the PR — never the
 diff alone — and persist its `## Acceptance Review` table. Score it with
 `"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]` (`--ui` for a UI
-ticket: gallery and secret-gist screenshots in en-US and it-IT are required evidence, and a
-diff-only review of a UI ticket fails). A fail (any partial or missing item, or missing UI
+ticket: the required evidence is what `uiEvidence` in the main checkout's `.cenci/config.json`
+configures, so pass the reviewer the resolved sources (default `["gist"]`) and locales (default
+none); with `gallery` configured, gallery screenshots or an `Evidence: no gallery page: <reason>`
+line are required too, and a diff-only review of a UI ticket fails). A fail (any partial or missing item, or missing UI
 evidence) returns the PR to implementation before code review starts: report
 `NEEDS_WORK (acceptance)` with the blocking rows and do not run the code reviewers. Only a pass
 continues into the code review above; the report embeds the table under `### Acceptance`.
+Exit 2 is never a pass. The script prints no verdict:
+report the script's stderr and do not launch the code reviewers.
+Only a malformed table warrants re-delegating the `acceptance-reviewer` once, with the script's
+message (a second exit 2 stops the same way);
+a config error does not, because re-delegating cannot fix it.

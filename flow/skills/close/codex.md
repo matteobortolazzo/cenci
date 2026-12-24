@@ -15,9 +15,14 @@ Delegate the `acceptance-reviewer` role, read-only, with the parent's original a
 criteria, edge cases, documentation items, boundaries and `### Coverage map` numbering, its
 design record (`.plans/done/<parent>-*.md` when present), and the merged child PRs — the merged
 PRs' code, tests and docs are the only admissible evidence, never a child issue body or a
-comment; a UI parent needs the gallery and secret-gist screenshots in en-US and it-IT per visual
-item. Persist its `## Acceptance Review` table and score it with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]`. Render the
+comment; a UI parent needs screenshot evidence per visual item, as `uiEvidence` in the main
+checkout's `.cenci/config.json` configures it, so pass the reviewer the resolved sources (default
+`["gist"]`) and locales (default none): secret-gist screenshots per configured locale, and with
+`gallery` configured also gallery screenshots, or an `Evidence: no gallery page: <reason>` line when
+the gallery has no page for the component. Persist its `## Acceptance Review` table and score it with
+`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]`.
+Exit 2 is never a pass: re-delegate once with the script's message;
+a second exit 2 is an error gate: stop and ask, and never run `close-parent.sh`. Render the
 child→PR map, the table, the verdict and the planned writes, then confirm via the client's
 available user-input mechanism (Confirm/Decline; Decline performs zero writes; there is no
 "close anyway").
