@@ -59,7 +59,7 @@ new label state, just collapsed into one session instead of a stop-and-relaunch 
   "auto-resume": dispatch does not resume it, and a human re-runs `/cenci:implement <id>` from
   an attended session.
   A Phase 9 publish-stop, like a review-stop, is not resumed by dispatch.
-  An unattended gate stop is not resumed by dispatch either. Watch keeps `Input Needed` on a gate stop taken at stage `waiting_for_plan_approval` or later. An earlier stop can lose the label once, and dispatch then holds the ticket for a missing plan authorization; if the plan is also stale, dispatch may re-plan it first instead.
+  An unattended gate stop is not resumed by dispatch either. Watch keeps `Input Needed` on a gate stop taken at stage `waiting_for_plan_approval` or later. An earlier stop can lose the label, and dispatch then holds the ticket for a missing plan authorization; if the plan is also stale, dispatch may re-plan it first instead, and that can repeat every grace period (#2081).
 - `dispatch-failed`, `plan-invalid` and `reconcile-stuck` are applied by the dispatch reconciler,
   not by refine or implement.
 - When a new unattended stop sets `Input Needed` (#2031), check it against every dispatch resume and heal path before it ships: the `Input Needed` resume, heals A, B and C in `watch/docs/dispatch-reconcile.md`, and the resumed-draft exemption. Heal B can lift a stop only while the recorded stage is earlier than `waiting_for_plan_approval` (or none is recorded): if the plan still reads `status: planned`, it then removes `Input Needed` and restores `Planned`. Check what dispatch does next with every gate that can stop that early, and check that a gate a resumed draft re-enters cannot loop.

@@ -261,9 +261,17 @@ since that would race the reconciler.
 may still read `waiting_for_input`. `stageGateSkip` does not gate that stage, but
 dispatch holds a healed ticket below `plan_approved` that has no authorization record,
 with the reason `plan authorization unrecorded` (see *Plan authorization hold (#1464)*
-below). A human releases it with `cenci dispatch approve <id>` or an attended re-run, so
-a gate stop that lost `Input Needed` here does not relaunch into a loop. A stale plan may
-take the autonomous re-plan path first, which that hold does not gate.
+below), so a gate stop that lost `Input Needed` here is not relaunched on its own. A human
+releases it with an attended re-run or `cenci dispatch approve <id>`.
+
+Two paths can still loop (#2081):
+
+- `cenci dispatch approve` writes a `human` record without advancing the pipeline stage.
+  Dispatch accepts the matching plan hash and launches. If that run stops before
+  `cenci pipeline plan` records a later stage, such as at the `plan-premise` gate, heal B
+  lifts `Input Needed` again, and this can repeat each round. An attended re-run avoids it.
+- A stale plan may take the autonomous re-plan path first, which the authorization hold does
+  not gate. A re-plan that stops below the threshold can repeat every grace period.
 
 ## Launch-ID liveness (#1292)
 
