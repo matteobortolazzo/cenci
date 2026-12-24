@@ -2005,6 +2005,182 @@ func TestTargetHoldsStateDirectoryEdges(t *testing.T) {
 	}
 }
 
+// #1802: an armed supervisor with a tmux target may still launch work for a
+// pull request or for an issue it closes, so `cenci run` reads it read-only.
+func TestArmedTmuxSupervisor(t *testing.T) {
+	stubProcessOwned(t, false)
+	armed := State{
+		Repo: "Owner/Repo", PR: "7", Status: "arming", UpdatedAt: time.Now(),
+		LaunchSession: "cenci", LaunchSocket: "/s/cenci", ClosingIssues: []int{42},
+	}
+	with := func(change func(*State)) State {
+		s := armed
+		change(&s)
+		return s
+	}
+	for _, tc := range []struct {
+		name   string
+		state  State
+		repo   string
+		number int
+		byPR   bool
+		want   TmuxClaim
+	}{
+		{"supervised PR", armed, "owner/repo", 7, true, TmuxClaim{PR: "7"}},
+		{"closing issue", armed, "owner/repo", 42, false, TmuxClaim{PR: "7"}},
+		{"paused supervisor", with(func(s *State) { s.Status = "needs-input" }), "owner/repo", 7, true, TmuxClaim{PR: "7"}},
+		{"another PR", armed, "owner/repo", 8, true, TmuxClaim{}},
+		{"closing issue is not the PR", armed, "owner/repo", 42, true, TmuxClaim{}},
+		{"PR number is not a closing issue", armed, "owner/repo", 7, false, TmuxClaim{}},
+		{"another repository", armed, "owner/other", 7, true, TmuxClaim{}},
+		{"orphaned arm", with(func(s *State) { s.UpdatedAt = time.Now().Add(-time.Hour) }), "owner/repo", 7, true, TmuxClaim{}},
+		{"dead supervisor", with(func(s *State) { s.Status, s.PID = "running", 2147483000 }), "owner/repo", 7, true, TmuxClaim{}},
+		{"no tmux target", with(func(s *State) { s.Status, s.LaunchSession = "needs-input", "" }), "owner/repo", 7, true, TmuxClaim{}},
+		{"PR never read", with(func(s *State) { s.Status, s.ClosingIssues = "needs-input", nil }), "owner/repo", 42, false, TmuxClaim{PR: "7"}},
+		{"PR read, closes nothing", with(func(s *State) { s.ClosingIssues, s.AutomergePin = nil, &automergePin{} }), "owner/repo", 42, false, TmuxClaim{}},
+		{"PR never read, orphaned arm", with(func(s *State) { s.ClosingIssues, s.UpdatedAt = nil, time.Now().Add(-time.Hour) }), "owner/repo", 42, false, TmuxClaim{}},
+		{"PR never read, another repository", with(func(s *State) { s.ClosingIssues = nil }), "owner/other", 42, false, TmuxClaim{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := statePath(dir, tc.state.Repo, tc.state.PR)
+			writeStateFile(t, path, tc.state)
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			got, err := ArmedTmuxSupervisor(dir, tc.repo, tc.number, tc.byPR)
+
+			if err != nil || got != tc.want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil || string(after) != string(before) {
+				t.Errorf("state file = %q, %v; want it unchanged", after, err)
+			}
+		})
+	}
+}
+
+// A fresh arm records no launch session: the detached supervisor does that later.
+// The state writeArmingState publishes is a claim all the same, and after a failed
+// gh read what the PR closes is unknown, so it is a claim for every issue.
+func TestArmedTmuxSupervisorFreshArm(t *testing.T) {
+	const (
+		closes42      = `{"state":"OPEN","headRefOid":"abc","baseRefName":"main","closingIssuesReferences":[{"number":42}]}`
+		closesNothing = `{"state":"OPEN","headRefOid":"abc","baseRefName":"main","closingIssuesReferences":[]}`
+	)
+	failed := errors.New("exit status 1")
+	claim := TmuxClaim{PR: "7"}
+	for _, tc := range []struct {
+		name   string
+		view   string
+		ghErr  error
+		number int
+		byPR   bool
+		want   TmuxClaim
+	}{
+		{"supervised PR", closes42, nil, 7, true, claim},
+		{"closing issue", closes42, nil, 42, false, claim},
+		{"another issue", closes42, nil, 43, false, TmuxClaim{}},
+		{"closes nothing", closesNothing, nil, 42, false, TmuxClaim{}},
+		{"failed read, supervised PR", "", failed, 7, true, claim},
+		{"failed read, any issue", "", failed, 42, false, claim},
+		{"failed read, another PR", "", failed, 8, true, TmuxClaim{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stubGh(t, tc.view, tc.ghErr)
+			dir := t.TempDir()
+			_, s, err := writeArmingState(Options{PR: "7", Agent: "claude"}, "owner/repo", statePath(dir, "owner/repo", "7"))
+			if err != nil || s.Status != "arming" || s.LaunchSession != "" {
+				t.Fatalf("arming state = %q, session %q, %v; want arming with no session", s.Status, s.LaunchSession, err)
+			}
+
+			got, err := ArmedTmuxSupervisor(dir, "owner/repo", tc.number, tc.byPR)
+
+			if err != nil || got != tc.want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// The claim's PR goes into a `cenci babysit stop` command, so a state whose PR is
+// not a number counts as unreadable, named by its file.
+func TestArmedTmuxSupervisorNonNumericPR(t *testing.T) {
+	stubProcessOwned(t, false)
+	dir := t.TempDir()
+	writeStateFile(t, statePath(dir, "owner/repo", "7"), State{
+		Repo: "owner/repo", PR: "7; true", Status: "needs-input",
+		LaunchSession: "cenci", ClosingIssues: []int{42},
+	})
+	claim := TmuxClaim{PR: "7", Unreadable: true}
+	for _, tc := range []struct {
+		number int
+		byPR   bool
+		want   TmuxClaim
+	}{
+		{7, true, claim},
+		{42, false, claim},
+		{8, true, TmuxClaim{}},
+	} {
+		got, err := ArmedTmuxSupervisor(dir, "owner/repo", tc.number, tc.byPR)
+		if err != nil || got != tc.want {
+			t.Errorf("number %d, byPR %v: claim = %+v, %v; want %+v", tc.number, tc.byPR, got, err, tc.want)
+		}
+	}
+}
+
+// A state file that cannot be read may be an armed supervisor. It counts when its
+// name belongs to this repository and, for a PR workflow, to this PR.
+func TestArmedTmuxSupervisorUnreadableState(t *testing.T) {
+	name := func(repo, pr string) string { return filepath.Base(statePath("", repo, pr)) }
+	claim := TmuxClaim{PR: "7", Unreadable: true}
+	for _, tc := range []struct {
+		name   string
+		file   string
+		repo   string
+		number int
+		byPR   bool
+		want   TmuxClaim
+	}{
+		{"this PR", name("owner/repo", "7"), "owner/repo", 7, true, claim},
+		{"name hashed from the lower-cased repository", name("owner/repo", "7"), "Owner/Repo", 7, true, claim},
+		{"any PR of the repository for an issue", name("owner/repo", "7"), "owner/repo", 42, false, claim},
+		{"another PR", name("owner/repo", "7"), "owner/repo", 8, true, TmuxClaim{}},
+		{"another repository", name("owner/other", "7"), "owner/repo", 7, true, TmuxClaim{}},
+		{"not a state file name", "notes.json", "owner/repo", 42, false, TmuxClaim{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, tc.file), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ArmedTmuxSupervisor(dir, tc.repo, tc.number, tc.byPR)
+			if err != nil || got != tc.want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// A state directory that does not exist holds nothing; one that cannot be listed
+// is an error, never "none".
+func TestArmedTmuxSupervisorStateDirectoryEdges(t *testing.T) {
+	got, err := ArmedTmuxSupervisor(filepath.Join(t.TempDir(), "absent"), "owner/repo", 7, true)
+	if err != nil || got != (TmuxClaim{}) {
+		t.Errorf("missing dir: claim = %+v, %v; want none", got, err)
+	}
+	file := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ArmedTmuxSupervisor(file, "owner/repo", 7, true); err == nil {
+		t.Error("a state path that is not a directory: err = nil, want the listing failure")
+	}
+}
+
 // The pre-step is for ticks that are counting target-gone failures or held: a
 // healthy tick (no count, no hold) makes no has-session probe and never switches,
 // even with the recorded target gone and the enrolled session live. The twin

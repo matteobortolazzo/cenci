@@ -341,7 +341,9 @@ how `cenci babysit` still launches until #1682 moves it). Automated dispatch kee
 its tmux windows until #1681. A numbered `refine`, `implement`, `ci-repair`,
 `merge-repair` or `babysit-review` launch on Core is tracked: it reserves its run
 under a repo-scoped terminal name, so a repeat finds the run instead of
-duplicating it (see [Tracked launches](#tracked-launches-on-herdr-core)).
+duplicating it (see [Tracked launches](#tracked-launches-on-herdr-core)). A tracked
+launch is declined while legacy tmux work may still hold the ticket (see
+[Draining legacy tmux runs](#draining-legacy-tmux-runs)).
 
 ```bash
 # Refine/implement ticket 40 with Claude in a new Herdr Core terminal
@@ -565,6 +567,73 @@ anything spawns, and a dry run does too. A `--dry-run` prints `backend: herdr` a
 the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
 label) from a local-git-only origin read, without reserving anything or calling
 `herdr-core`.
+
+The identity rules behind a tracked run (record schema, verdicts, what consumers
+must do) are in [Herdr run identity](docs/herdr-run-identity.md).
+
+### Draining legacy tmux runs
+
+`cenci run` needs no tmux. So that it never starts a second session beside work tmux
+still holds, a tracked Herdr Core launch is declined, before any `herdr-core` or
+`tmux` call, while one of these may hold the ticket. They are checked in this order,
+and the first one found is reported:
+
+| What may hold the ticket | Reason | What the `recovery:` line says |
+|---|---|---|
+| A dispatch capacity ledger that cannot be read | `the dispatch capacity ledger cannot be read` | Run `cenci dispatch status` for the cause, follow the manual recovery under [Shared worker limit and the admission ledger](#shared-worker-limit-and-the-admission-ledger), then retry |
+| A dispatch capacity ledger entry for the repository and number | `a legacy tmux worker still holds this ticket in the dispatch capacity ledger` | Let the worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
+| A tmux run record of the requested workflow not proven over: a confirmed one until its launch processes are proven gone, a reservation until its launching process is gone | `a legacy tmux run record may still hold this ticket` | Let the run finish or close its tmux window, then retry; if tmux is gone, follow this section |
+| An armed `cenci babysit` supervisor with a tmux target. `ci-repair`, `merge-repair` and `babysit-review` match the supervised PR number; `refine` and `implement` match the issues the PR closes, and every issue while the PR has not been read yet. A supervisor that is still arming counts before it records its target | `an armed babysit supervisor with a tmux target may launch work for this ticket` | Let the PR finish, or run `cenci babysit stop <pr>`, then retry |
+| A babysit state file of this repository (of this PR, for the PR workflows) that cannot be read, or whose PR is not a number | `a babysit state file of this repository cannot be read` | Run `cenci babysit list`, confirm no supervisor is running for that PR, then fix or remove its state and retry |
+| A babysit state directory that cannot be read | `the babysit state cannot be read` | Run `cenci babysit list`, fix what it reports, then retry |
+
+A refusal is an ordinary `unknown` result: exit `1`, the reason and `recovery:` line
+on stderr, or with `--json` the same 16 keys as any other result (`runner` is
+`worker` for a ledger entry). It changes nothing: no record, ledger entry, supervisor
+or config is modified, migrated, retargeted or deleted. Babysit still launches in
+tmux until #1682, so every armed supervisor counts.
+
+Two limits of the check. A supervisor whose process has crashed, and that the daemon
+has not yet restarted, does not count as armed (one left in `needs-input` still
+does). Run records are read for the requested workflow only, so a live tmux
+`implement` record does not by itself refuse a `refine` of the same number.
+
+Not checked: `--dry-run`, untracked launches (see above), `--backend tmux`, and the
+launches dispatch, babysit and fleet make themselves. Schema 1 and 2 Herdr records
+are not refused. A tmux record proven over goes on to the ordinary lookup, which may
+delete it.
+
+**Changed for scripts:** a Herdr `cenci run` that meets a dispatch worker used to
+report `active` and exit `0`; it now reports `unknown` and exits `1`. One narrow gap
+remains: a worker admitted between this check and the launch's own ledger read is
+still reported `active` (exit `0`), and nothing launches.
+
+**Explicit tmux launches.** `--backend tmux`, `--session` and `--tmux-socket` keep
+working until #1748. On a host with no `tmux` on `PATH`, a real launch with any of
+them exits `1` with `cenci run: the tmux backend was selected but tmux is not on
+PATH; drop --backend tmux, --session and --tmux-socket to launch on Herdr Core`, and
+prints no JSON.
+
+**How to drain.**
+
+1. **Find the work.** The `recovery:` line names the window or PR when it can.
+   `cenci runs ls` lists the run records with their repository, number, workflow and
+   terminal name; a tmux run never reads `active` there.
+2. **Let it finish in tmux** when tmux is still installed, or can be reinstalled for
+   the drain: finish or close the `<number>-<workflow>` window, then run your command
+   again. cenci removes the record itself once it can prove the run exited.
+3. **Remove a record by hand** when tmux is gone, or cenci still cannot prove the
+   exit (without tmux it cannot check a window). First confirm that no agent process
+   of the run is left on the host or in its sandbox container. Then delete that one
+   file with the commands under **Recovering an unreadable record file** in
+   [Reopening an existing run](#reopening-an-existing-run), and run your command
+   again. Deleting the record of a live run lets a second session start.
+4. **A ledger entry** is released only after a complete tmux window listing, so
+   without tmux `cenci dispatch --reconcile` cannot free it. Use the manual recovery
+   under [Shared worker limit and the admission
+   ledger](#shared-worker-limit-and-the-admission-ledger), only after confirming no
+   worker is live.
+5. **A supervisor** is disarmed with `cenci babysit stop <pr>`.
 
 ### Inspecting tracked runs (`cenci runs`)
 
@@ -1033,7 +1102,7 @@ repositories, never shares a record file. It reports one of four states:
 | `launched` | This call started a new run | yes | `0` |
 | `active` | A run is already working on the issue. On tmux: a process carries the recorded launch ID and the recorded tmux pane is the one that carries it. On Herdr: the run is verified, so Herdr Core's own record of the terminal (its address, name, creation time and process id, and a live state) still matches what was recorded when the launch was confirmed, that terminal process still has its recorded start time and still runs under the same Core instance (the instance is derived from the terminal process's parent), and a process carries the launch ID. Terminal labels, titles and status are never read as evidence | no | `0` |
 | `starting` | A run was reserved or launched but is not provably working yet (for example the launching command is still running, or the agent has not registered) | no | `0` |
-| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, the record file is unreadable, the record changed while it was being checked, a launch generation could not be created, or the reservation was no longer held when the launch was confirmed, for example because another launch replaced it). On Herdr it is also `unknown` whenever the evidence behind `active` is missing or does not all match (see **Herdr evidence** below) | not proven: a terminal may or may not exist, and the record is kept | `1` |
+| `unknown` | cenci cannot prove either way (tmux or Herdr Core cannot be read, the container probe failed, the dispatch capacity ledger cannot be read, the evidence disagrees, the record file is unreadable, the record changed while it was being checked, a launch generation could not be created, or the reservation was no longer held when the launch was confirmed, for example because another launch replaced it). On Herdr it is also `unknown` whenever the evidence behind `active` is missing or does not all match (see **Herdr evidence** below), and when legacy tmux work may still hold the ticket (see [Draining legacy tmux runs](#draining-legacy-tmux-runs)) | not proven: a terminal may or may not exist, and the record is kept | `1` |
 
 **Herdr evidence.** When a Herdr launch is confirmed, cenci makes one `herdr-core get`
 of the new terminal and reads the terminal process (the Core-owned `pid` of the
@@ -1067,8 +1136,10 @@ launches verify through their container.
 that had provably ended (see **Retry after a run ended** below) and `none`
 otherwise. `runner` is the run's workflow, `refine` or `implement`, for a run this
 command started or recorded, and `worker` when a dispatch session for the same repository and issue holds a slot
-in the dispatch capacity ledger: that result is `active`, launches nothing and
-has no terminal handle to attach to.
+in the dispatch capacity ledger. That result launches nothing and has no terminal
+handle to attach to. On Herdr Core it is `unknown` (exit `1`) with a recovery line
+(see [Draining legacy tmux runs](#draining-legacy-tmux-runs)); with
+`--backend tmux` it is `active` (exit `0`).
 
 Without `--json`, a `launched` run prints what it always printed. An `active` or
 `starting` run prints `<state>: <session name>` and a `reopen:` line on stdout (an
@@ -1195,7 +1266,9 @@ interview this command exists to prevent. The `recovery` line says what to do:
 close the terminal named `<number>-refine` or `<number>-implement` (the tmux
 window), or `<number>-refine-<8 hex>` or `<number>-implement-<8 hex>` (the Herdr
 terminal), or wait for the backend that could not be read to answer, then run
-the command again. There is deliberately no release flag.
+the command again. There is deliberately no release flag. A refusal for legacy tmux
+work has its own recovery line: see
+[Draining legacy tmux runs](#draining-legacy-tmux-runs).
 
 When this run's reservation was no longer held before this call could confirm it
 (for example another launch replaced it; the store refuses a confirm that does not

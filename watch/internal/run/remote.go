@@ -137,6 +137,11 @@ type RunStore interface {
 	Release(k refinerun.Key, launchID, generation string) error
 }
 
+// LedgerPeeker is the part of *capacity.Ledger a tracked launch reads.
+type LedgerPeeker interface {
+	Peek() (capacity.Snapshot, error)
+}
+
 // RefineSeams are the collaborators of a tracked launch (Remote Control or not). A
 // nil field uses the real one, except Placement, which only the caller can supply
 // (package internal/run cannot import the sandbox launcher): a real sandbox launch
@@ -145,9 +150,7 @@ type RefineSeams struct {
 	// Store is the refine-run record store (refinerun.New over refinerun.Dir()).
 	Store RunStore
 	// Ledger is the dispatch capacity ledger, read without a lock through Peek.
-	Ledger interface {
-		Peek() (capacity.Snapshot, error)
-	}
+	Ledger LedgerPeeker
 	// Outcomes re-reads one issue's open/closed state after a confirmed exit.
 	Outcomes func(ctx context.Context, repo ticketstate.Repo, issue int) ticketstate.OutcomeResult
 	// Placement resolves the sandbox container and container runtime the run's
@@ -264,18 +267,12 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), remoteAdmitTimeout)
 	defer cancel()
 
-	ledger := r.opts.Refine.Ledger
-	if ledger == nil {
-		ledger = capacity.NewLedger(capacity.Dir(), capacity.Options{})
-	}
-	snap, perr := ledger.Peek()
+	snap, perr := r.ledger().Peek()
 	if perr != nil {
-		return r.unknown("the dispatch capacity ledger cannot be read", refinerun.Record{}), false, nil
+		return r.unknown(ledgerUnreadableReason, refinerun.Record{}), false, nil
 	}
-	for _, e := range snap.Entries {
-		if strings.EqualFold(e.Repo, r.key.Repo) && e.Ticket == r.key.Issue {
-			return r.worker(), false, nil
-		}
+	if _, held := heldBy(snap, r.key); held {
+		return r.worker(), false, nil
 	}
 
 	look, lerr := r.store.Lookup(ctx, r.key)
@@ -283,6 +280,14 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 		// Fail closed whatever State came back with the error.
 		look.State = refinerun.Unknown
 		look.Reason = storeFailureReason(look.Reason)
+	}
+	// With the legacy check on, a Herdr launch meeting a tmux run the lookup did
+	// not prove over says how to drain it (#1802).
+	if r.opts.DeclineLegacy != nil && r.backend == refinerun.BackendHerdr && look.Record.Backend == refinerun.BackendTmux {
+		switch look.State {
+		case refinerun.Starting, refinerun.Active, refinerun.Unknown:
+			return r.legacyRecord(look.Record), false, nil
+		}
 	}
 	switch look.State {
 	case refinerun.Fresh:
@@ -336,6 +341,27 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 		return r.fromRecord(StateActive, reserved), false, nil
 	}
 	return r.unknown(reserved.Reason, reserved.Record), false, nil
+}
+
+// ledgerUnreadableReason is the fixed reason of an unreadable capacity ledger.
+const ledgerUnreadableReason = "the dispatch capacity ledger cannot be read"
+
+// ledger is the dispatch capacity ledger the run reads.
+func (r *remoteRun) ledger() LedgerPeeker {
+	if r.opts.Refine.Ledger != nil {
+		return r.opts.Refine.Ledger
+	}
+	return capacity.NewLedger(capacity.Dir(), capacity.Options{})
+}
+
+// heldBy is the ledger entry of a worker holding the key's number.
+func heldBy(snap capacity.Snapshot, k refinerun.Key) (capacity.Entry, bool) {
+	for _, e := range snap.Entries {
+		if strings.EqualFold(e.Repo, k.Repo) && e.Ticket == k.Issue {
+			return e, true
+		}
+	}
+	return capacity.Entry{}, false
 }
 
 // storeFailureReason keeps the store's own fixed, path-free reason and falls back

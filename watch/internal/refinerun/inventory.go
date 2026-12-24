@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 )
 
 // The read-only inventory of the store (#1801): List, Inspect and Probe classify
@@ -197,6 +199,41 @@ func (s *Store) resolveHandle(handle string) (namedRecord, error) {
 		return found[0], nil
 	}
 	return namedRecord{}, ErrAmbiguousHandle
+}
+
+// LegacyClaim reports the key's tmux record when its run may still be live
+// (#1802), for any schema: a confirmed run until its launch processes are proven
+// gone, a reservation until its launcher is. The returned record carries no
+// generation. It calls no tmux seam and, like List, never deletes or rewrites a
+// record. A Herdr record, a missing record and an absent store are no claim; a
+// record that cannot be read is the error, with no claim.
+func (s *Store) LegacyClaim(ctx context.Context, key Key) (Record, bool, error) {
+	k, name, err := s.prepare(key)
+	if err != nil {
+		return Record{}, false, err
+	}
+	var rec Record
+	err = s.store.WithReadLock(func() error {
+		r, _, err := s.read(name, k)
+		rec = r
+		return err
+	})
+	if err != nil {
+		return Record{}, false, mapErr(err)
+	}
+	// The zero Record of a missing one has no backend.
+	if rec.Backend != BackendTmux {
+		return Record{}, false, nil
+	}
+	if rec.Status == StatusReserved {
+		if capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
+			return Record{}, false, nil
+		}
+	} else if s.launchAlive(ctx, rec) == no {
+		return Record{}, false, nil
+	}
+	rec.Generation = ""
+	return rec, true, nil
 }
 
 // List classifies every record file in the store, read-only: schema 3 Herdr and

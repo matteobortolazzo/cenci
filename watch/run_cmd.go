@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -33,6 +34,13 @@ func refinePlacement(agent, dir string) (container, runtime string, err error) {
 		return "", "", err
 	}
 	return scope.ContainerName, runtime, nil
+}
+
+// legacySupervisor is the legacy check's reader of babysit state (#1802).
+// internal/run takes it as a seam and reads no supervisor state itself.
+func legacySupervisor(repo string, number int, byPR bool) (run.LegacySupervisor, error) {
+	claim, err := babysit.ArmedTmuxSupervisor("", repo, number, byPR)
+	return run.LegacySupervisor{PR: claim.PR, Unreadable: claim.Unreadable}, err
 }
 
 func runRun(args []string) {
@@ -161,6 +169,9 @@ func runRun(args []string) {
 	// or the config, and every trackable Herdr launch (#1800) resolve the sandbox
 	// container the agent will live in before anything is reserved.
 	opts.Refine.Placement = refinePlacement
+	// `cenci run` alone declines legacy tmux work (#1802); dispatch, babysit and
+	// fleet keep their own launch paths.
+	opts.DeclineLegacy = legacySupervisor
 	if *jsonOut {
 		// The JSON object is the only thing on stdout: the Herdr address line the
 		// launched output prints would be a second value.

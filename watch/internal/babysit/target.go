@@ -210,6 +210,78 @@ func enrolledTarget(repo, recordedSession, recordedSocket string) (session, sock
 	return session, socket, true
 }
 
+// TmuxClaim is what ArmedTmuxSupervisor found; the zero value is nothing. PR is
+// the supervised pull request. Unreadable marks a claim that comes only from a
+// state file that could not be read.
+type TmuxClaim struct {
+	PR         string
+	Unreadable bool
+}
+
+// ArmedTmuxSupervisor reports the armed supervisor with a tmux launch target that
+// may launch work for number in repo (#1802): the supervised PR itself when byPR,
+// else a PR closing that issue. A state with no closing issues and no pin never
+// had its PR read, so it may close any issue. Armed is supervisorLive; an arming
+// state counts before it records its target. Repositories compare
+// case-insensitively. It is read-only and follows TargetHolds' listing rules,
+// except that it fails closed on a state file that cannot be read, or whose PR is
+// not a number: that is a claim when the file's name belongs to repo and, when
+// byPR, to that PR. A readable claim is reported before an unreadable one.
+func ArmedTmuxSupervisor(stateDirOverride, repo string, number int, byPR bool) (TmuxClaim, error) {
+	dir, err := stateDir(stateDirOverride)
+	if err != nil {
+		return TmuxClaim{}, fmt.Errorf("resolve babysit state directory: %w", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return TmuxClaim{}, nil
+	}
+	if err != nil {
+		return TmuxClaim{}, fmt.Errorf("list babysit state directory %s: %w", dir, err)
+	}
+	want := strconv.Itoa(number)
+	var unreadable TmuxClaim
+	for _, e := range entries {
+		if !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		s, err := readStateStrict(filepath.Join(dir, e.Name()))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		// The claim's PR goes into a command the user is told to run.
+		if err != nil || !allDigits(s.PR) {
+			hash, ok := stateFileRepoHash(e.Name())
+			if !ok || hash != stateRepoHash(repo) && hash != stateRepoHash(strings.ToLower(repo)) {
+				continue
+			}
+			// stateFileRepoHash accepted the name, so it is `<hash>-<pr>.json`.
+			pr := strings.TrimSuffix(e.Name()[len(hash)+1:], ".json")
+			if !byPR || pr == want {
+				unreadable = TmuxClaim{PR: pr, Unreadable: true}
+			}
+			continue
+		}
+		matches := s.PR == want
+		if !byPR {
+			// The first successful PR read pins the grant (pinGrantIfAbsent).
+			neverRead := s.AutomergePin == nil && len(s.ClosingIssues) == 0
+			matches = neverRead || closesIssue(s, number)
+		}
+		// A fresh arm has no launch session yet: the child records it.
+		targeted := s.LaunchSession != "" || s.Status == "arming"
+		if matches && targeted && strings.EqualFold(s.Repo, repo) && supervisorLive(s) {
+			return TmuxClaim{PR: s.PR}, nil
+		}
+	}
+	return unreadable, nil
+}
+
+// allDigits reports a non-empty string of ASCII digits.
+func allDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
 // TargetHold is one supervisor in the launch-target hold, as TargetHolds reports
 // it for the daemon's attention scan. The recorded session and socket stay out: a
 // host path has no place in an entry the snapshot broadcasts.

@@ -2,6 +2,8 @@
 
 Pick a story in the `New` column of the Lazyboards board, start its attended refinement, and answer the questions from the Claude app on your phone. The board action runs `cenci run refine {number} --agent claude --remote-control` in a terminal. The CLI contract, the four result states and the JSON form are in [Refine from the Claude app](../watch/README.md#refine-from-the-claude-app) and [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The board recipe is in [Orchestration](orchestration.md). An attended implement run can use the same handoff: see [Implementing from the Claude app](#implementing-from-the-claude-app).
 
+`cenci run` launches on Herdr Core and needs no tmux installation on the host. If tmux work from an earlier setup may still hold the story, the launch is refused: see [Refused for legacy tmux work](#refused-for-legacy-tmux-work).
+
 The action is named `Refine in Claude` and bound to `M`. The existing `R` (Refine) action keeps its command, `cenci run refine {number}`, and works for either agent; it requests Remote Control only on a host that opts in (see [Making `R` request Remote Control](#making-r-request-remote-control)). The configured `defaultAgent` (in `$XDG_CONFIG_HOME/cenci/config.json`) may be Codex: `M` still starts Claude, because the command passes `--agent claude` and `--remote-control` is Claude-only.
 
 Never paste a Remote Control session link, a QR code or any login material into a ticket, a pull request, a chat or a log. This guide needs none of them and never shows one.
@@ -34,6 +36,16 @@ The terminal shows one of these before the Enter prompt:
 - **`unknown: <reason>`** (printed after the prefix "cenci run:"). cenci cannot prove the state of the run and kept its record, so a terminal may or may not exist. A `recovery:` line says what to do: close the terminal named `<n>-refine`, or wait for the backend that could not be read, then press `M` again. When a launch was refused after its terminal opened (the reservation was no longer held when the launch was confirmed), the terminal is still running but no record tracks it, and the `recovery:` line says to close it before pressing `M` again. Exit status 1.
 
 A run config (`$XDG_CONFIG_HOME/cenci/config.json`) that sets `"sandbox": false` is refused with a line that starts with "cenci run:" and says `not supported without the sandbox`, and exit status 2. A checkout with no GitHub `origin` shows the refusal line, exits 1 and creates no window.
+
+### Refused for legacy tmux work
+
+This is an `unknown:` result (exit status 1) that starts nothing and changes nothing. Its `recovery:` line says which of these applies:
+
+- **A dispatch worker holds the story.** Let it finish or close its window, run `cenci dispatch --reconcile`, then press `M` again. If tmux is gone, follow [Draining legacy tmux runs](../watch/README.md#draining-legacy-tmux-runs).
+- **An earlier tmux run may still be live.** Let it finish or close its tmux window, then press `M` again. If tmux is gone, follow [Draining legacy tmux runs](../watch/README.md#draining-legacy-tmux-runs).
+- **A babysit supervisor with a tmux target watches a PR that closes the story.** Let the PR finish, or run `cenci babysit stop <pr>`, then press `M` again.
+- **Babysit state cannot be read.** Run `cenci babysit list`. When the line names a PR, confirm no supervisor is running for it before you fix or remove its state. Otherwise fix what the list reports. Then press `M` again.
+- **The dispatch capacity ledger cannot be read.** Run `cenci dispatch status` for the cause, follow the manual recovery under [Shared worker limit and the admission ledger](../watch/README.md#shared-worker-limit-and-the-admission-ledger), then press `M` again.
 
 ## Finding the session in the Claude app
 

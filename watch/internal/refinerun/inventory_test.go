@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
 // ---- the read-only inventory (#1801): List, Inspect and Probe ----
@@ -741,6 +742,102 @@ func TestInventory_ReservationConfirmedByItsOwnLaunchDuringTheProbeStaysStarting
 			}
 			assertUnchanged(t, path, confirmed)
 		})
+	}
+}
+
+// ---- the legacy tmux claim (#1802) ----
+
+// A tmux record is claimed until its launch processes are proven gone, or, for a
+// reservation, its launcher is gone. No tmux seam runs and no file changes.
+func TestLegacyClaim(t *testing.T) {
+	exited := world{}
+	unlisted := world{procsErr: errUnreadable, runningErr: errUnreadable}
+	for _, tc := range []struct {
+		name      string
+		backend   string
+		schema    int // 0 is the current schema
+		confirmed bool
+		world     world
+		claimed   bool
+	}{
+		{"confirmed, process alive", BackendTmux, 0, true, world{procs: 1}, true},
+		{"confirmed, processes unreadable", BackendTmux, 0, true, unlisted, true},
+		{"confirmed, processes proven gone", BackendTmux, 0, true, exited, false},
+		{"reserved, launcher alive", BackendTmux, 0, false, world{reserverStart: testStart}, true},
+		{"reserved, launcher gone", BackendTmux, 0, false, exited, false},
+		{"schema 1, processes unreadable", BackendTmux, 1, true, unlisted, true},
+		{"schema 2, process alive", BackendTmux, 2, true, world{procs: 1}, true},
+		{"Herdr run", BackendHerdr, 0, true, world{procs: 1}, false},
+		{"schema 1 Herdr run", BackendHerdr, 1, true, unlisted, false},
+		{"no record", "", 0, false, world{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seams := tc.world.seams()
+			seams.Panes = func(string) ([]tmux.PaneInfo, error) {
+				t.Error("LegacyClaim listed tmux panes")
+				return nil, errUnreadable
+			}
+			seams.WindowPanes = func(string, string) ([]tmux.PaneProc, error) {
+				t.Error("LegacyClaim listed a tmux window")
+				return nil, errUnreadable
+			}
+			s, dir := newTestStore(t, seams)
+			switch {
+			case tc.backend == "":
+			case tc.schema != 0:
+				if err := s.store.WithLock(func() error { return nil }); err != nil {
+					t.Fatal(err)
+				}
+				writeRecordFile(t, dir, testKey(), legacyRecordJSONSchema(t, tc.schema, testKey(), tc.backend, tc.confirmed))
+			default:
+				setupRecord(t, s, testKey(), tc.backend, tc.confirmed)
+			}
+			var img storeImage
+			if tc.backend != "" {
+				ageAll(t, dir)
+				img = imageOf(t, dir)
+			}
+
+			rec, claimed, err := s.LegacyClaim(context.Background(), testKey())
+
+			if err != nil || claimed != tc.claimed {
+				t.Fatalf("claimed = %v, err = %v; want %v", claimed, err, tc.claimed)
+			}
+			if claimed && (rec.Backend != BackendTmux || rec.Name != "42-refine" || rec.LaunchID != testLaunchID || rec.Generation != "") {
+				t.Errorf("record = %+v; want the tmux record without its generation", rec)
+			}
+			if !claimed && rec != (Record{}) {
+				t.Errorf("record = %+v; want none", rec)
+			}
+			if tc.backend == "" {
+				if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("Lstat(%s) = %v; want no store created", dir, err)
+				}
+				return
+			}
+			for name, before := range img.files {
+				assertUnchanged(t, filepath.Join(dir, name), before)
+			}
+			if got := dirEntryNames(t, dir); len(got) != len(img.names) {
+				t.Errorf("entries = %v; want %v", got, img.names)
+			}
+		})
+	}
+}
+
+// A record that cannot be read is an error, never a claim and never removed.
+func TestLegacyClaim_UnreadableRecordIsAnError(t *testing.T) {
+	s, dir := rawStore(t, world{}.seams(), testKey(), []byte(`{"schema":3,`))
+	ageAll(t, dir)
+	img := imageOf(t, dir)
+
+	_, claimed, err := s.LegacyClaim(context.Background(), testKey())
+
+	if claimed || !errors.Is(err, ErrCorrupt) {
+		t.Errorf("claimed = %v, err = %v; want false and ErrCorrupt", claimed, err)
+	}
+	for name, before := range img.files {
+		assertUnchanged(t, filepath.Join(dir, name), before)
 	}
 }
 

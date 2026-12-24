@@ -1,0 +1,179 @@
+# Herdr run identity
+
+The contract for anything that reads or acts on a run `cenci run` started on Herdr
+Core: status, dispatch (#1681), supervision (#1682) and cleanup (#1744). The code is
+authoritative: `internal/refinerun` (store and classifier), `internal/herdr` (Core
+reads and kill) and `internal/run` (`remote.go`, the launch flow). User-facing
+behavior is in [the watch README](../README.md#tracked-launches-on-herdr-core).
+
+## Identity
+
+A run is keyed by repository (lowercased `owner/name`), number and workflow. The
+workflow set is closed: `refine` and `implement` run on an issue; `ci-repair`,
+`merge-repair` and `babysit-review` run on a pull request. There is one record per
+key, in `$XDG_STATE_HOME/cenci/refine-runs/`, named
+`<SHA-256 of "owner/name\x00number\x00workflow">.json`.
+
+| Identifier | What it is | Who may see it |
+|---|---|---|
+| Terminal name | `<number>-<workflow>-<first 8 hex of SHA-256(lowercased owner/name)>`, what `cenci run` passes as `--name`. A Herdr `refine` or `implement` record may also carry the bare `<number>-<workflow>` | Anyone |
+| Address | Core's handle for the terminal, such as `t3`. It belongs to one Core, and the record stores no Core socket | Anyone on the host |
+| Launch ID | 32 hex, exported into the agent environment, so the agent and its container can read it. It never authorizes confirm, release or stop | `cenci run --json` returns it to its caller; `cenci runs` never prints it |
+| Generation | 32 hex, private to the host store and the reserving caller, always different from the launch ID. It authorizes confirm and release | Nobody: never printed, logged or exported |
+| Handle | First 16 hex of `SHA-256("cenci refine-run handle v1\x00" + generation)`. Changes with every new reservation | Anyone: this is what `cenci runs` takes |
+
+## Record schema
+
+Schema 3 is the only schema written. Every key is present, none is `null`, there is
+no other key and the file is at most 4096 bytes.
+
+| Keys | Content |
+|---|---|
+| `schema`, `repo`, `issue`, `workflow`, `subject` | `3`, the key, and `issue` or `pr` derived from the workflow. `issue` holds the pull request number for a `pr` subject |
+| `launcherPid`, `launcherStart` | The reserving process and its start time |
+| `backend`, `socket`, `session` | `herdr` or `tmux`. `socket` and `session` (the bare name) are for tmux |
+| `windowId`, `paneId`, `address` | Placement: the window and pane for tmux, the address for Herdr |
+| `launchId`, `generation` | See above |
+| `container`, `runtime` | The sandbox. Both empty for a Herdr host launch, otherwise both set |
+| `name`, `status` | The terminal name, and `reserved` or `confirmed` |
+| `reservedAt`, `confirmedAt` | Times. `confirmedAt` is zero while reserved |
+| `terminalPid`, `terminalStart`, `terminalCreatedMs`, `coreInstance` | Herdr evidence: Core's process id, that process's start identity, Core's creation time of the terminal and `<parent pid>:<parent start>`. All set or all empty |
+
+A `reserved` record has no placement and no evidence. Only a confirmed Herdr record
+may carry evidence.
+
+The store reads a record only when it is a regular file owned by this user with no
+group or other write, and decodes it strictly. Anything else is `unknown` and is
+never rewritten or deleted.
+
+Schemas 1 and 2 are read-only legacy records: `refine` or `implement` only, the bare
+name, no subject and no evidence; schema 2 has a generation and schema 1 has none.
+They are classified, deleted only on a proven exit, and never confirmed, released or
+rewritten. An older binary reads schema 3 as unknown.
+
+## Generation and conditional updates
+
+- **Reserve** mints the generation before it reads or writes anything. It writes a
+  `reserved` record only when the key has none, or the old run proves exited, so
+  exactly one of concurrent callers gets `fresh`. Only `fresh` lets a caller launch,
+  and only that result carries the generation.
+- **Confirm** and **Release** act only on a schema 3 `reserved` record carrying both
+  the caller's launch ID and generation. Anything else is `ErrNotOwned` and the record
+  is left alone. A refused confirm means the terminal exists but nothing tracks it.
+- **Confirm reads the evidence itself**: one Core `get` and one host process read,
+  with the lock released, then a second ownership check before the write. If either
+  read fails or does not match, the placement is confirmed with empty evidence, and
+  that run is never verified. A caller cannot supply evidence.
+- **Probes run unlocked.** The store snapshots the record under the lock, probes,
+  locks again and acts only when launch ID, generation, schema and status are
+  unchanged. Otherwise the result is `unknown`. The one exception: a `starting`
+  reservation its own launch confirmed during the probe stays `starting`.
+- **Delete** happens only on a proven exit (during `Lookup` or `Reserve`) or a
+  `Release` before anything spawned. `List`, `Inspect`, `Probe`, `Owned`,
+  `LookupLaunch`, `LegacyClaim` and `Stop` never delete or rewrite a record.
+
+## Verdict set
+
+The store classifies a record into a state (`unknown`, `fresh`, `starting`,
+`active`, `exited`) and derives one verdict from it. `unknown` is the zero value of
+both, so a result nothing filled in claims nothing.
+
+| Verdict | When |
+|---|---|
+| `pending` | `starting`, or the `fresh` of the caller's own reservation |
+| `verified` | `active` on a schema 3 Herdr record |
+| `exited` | `exited` |
+| `unknown` | Everything else, including a tmux or legacy `active` and a lookup that found no record |
+
+`verified` needs all of these from the same check:
+
+- one Core `get` whose address, name, `created_ms` and `pid` equal the record's,
+  whose state is `live` and whose terminal process has the recorded Core instance;
+- that process still has its recorded start identity;
+- a process carries the launch ID: found in the container, or, for a host launch, in
+  the recorded terminal process's environment (unreadable on macOS, so a host launch
+  there is never verified).
+
+`exited` needs both the terminal proven gone (Core reports no such terminal, or the
+address now has another name or `created_ms`) and every process of the launch proven
+gone. A host launch with empty evidence can never prove that. An unreadable probe
+never proves anything. The fleet store (`NewForFleet`) also accepts a `finished`
+terminal as `exited` when it has the same identity, its host process is gone and the
+sandbox holds no process of the launch.
+
+A `reserved` record is `starting` while its launcher is alive. After the launcher
+died it is `exited` only when no terminal of that name exists, and `unknown`
+otherwise (the fleet store always says `unknown`).
+
+`cenci run` reports `launched`, `active`, `starting` or `unknown` with the verdict
+beside it, and never prints `exited`: it relaunches and reports `previous:
+finished`. `cenci runs` shows `starting`, `active`, `exited` or `unknown`, and shows
+`active` only for a verified run.
+
+## Herdr Core behavior
+
+Observed on the pinned Core 0.1.23 with a host launch. The
+`TestHerdrCoreOnly...` and `TestHerdrCoreDuplicateRefineName` tests in
+`internal/run/herdr_core_integration_test.go` run it; re-check there before relying
+on a newer Core.
+
+| Event | What Core does | What cenci says |
+|---|---|---|
+| The program exits | The terminal stays listed as `finished` | `unknown`, record unchanged. After `herdr-core rm <address>` the next call is `launched` with `previous: finished`. The generic recovery line does not name that command |
+| `get` cannot reach Core (`HC_SOCKET` names a missing socket) | `get` exits 5, kind `unavailable` | `unknown`, record kept. `active` again once Core answers |
+| `server stop` | A later `get` restarts Core by itself, so it does not make Core unreachable. A terminal without `keep` reads `finished` | As for an exited program |
+| `server stop` and `server start` with `keep` set | Same address, name and `created_ms`, a new pid running `/bin/sh` | `unknown`, no second launch |
+| An attached operator hangs up | Same pid, still `live` | `active`, `verified` |
+| A second `run` with a live terminal's `--name` | Refused | The launch is refused |
+
+Right after `server start`, a kept terminal briefly reads `state: live`, `pid: null`,
+`reason: server_stop` with the old argv. **`live` alone is not proof** of anything.
+
+Issue #2028 is open and will change the rule for a `finished` terminal. The table
+describes current behavior.
+
+## What each consumer must do
+
+All consumers:
+
+- Read through `internal/refinerun`; never decode record files or re-implement the
+  classifier.
+- Never treat a terminal's name, labels, title or status as evidence. The terminal's
+  own process can write them.
+- Treat `unknown` as "may be running": do not launch over it, delete it, or count its
+  ticket as free.
+- Keep output path-free, and never log or publish the launch ID or generation.
+
+**Status** is read-only: use `List`, or `Owned` for schema 3 Herdr runs. Show
+`active` only for `verified`. Keep unreadable records as `unknown` rows. A store
+error means the answer is unknown, even with an empty list, never "no runs". `Owned`
+rows carry the launch ID, so they stay in process: never log them or send that ID
+over the daemon socket.
+
+**Dispatch (#1681)** launches only through Reserve, spawn, then Confirm or Release,
+and only on `fresh`. `starting`, `active` and `unknown` all hold the ticket. Release
+only when nothing was provably created; after a timeout, a signal or an unreadable
+receipt, keep the reservation. A refine-run record takes no
+`dispatch.concurrencyCap` slot today, and changing that, like the storage for shared
+admission, is #1681's decision. The identity rules above do not depend on it.
+
+**Supervision (#1682)** keys a repair by the pull request number and the `pr`
+workflows, under the repo-scoped terminal name (there is no bare Herdr form for
+them), and launches only on `fresh`. Until it moves repairs to Core, an armed
+supervisor with a tmux target makes `cenci run` refuse the pull request and the
+issues it closes.
+
+**Cleanup (#1744)** acts only on a verified identity, the way `Store.Stop` does: one
+Core endpoint resolved once, the evidence re-read on it immediately before the
+action, and the record's owner re-checked last. It never deletes a record; the store
+does that on a proven exit. `unknown` permits neither closing a terminal nor removing
+a worktree. A kept shell at a run's address is not the run, and is not `active`.
+
+## Legacy tmux work
+
+`cenci run` declines a Herdr launch while tmux work may still hold the ticket. The
+check only reads and migrates nothing. It is not a complete view of tmux work: a
+crashed supervisor the daemon has not yet restarted does not count as armed (one
+left in `needs-input` still does), and tmux run records are read for the requested
+workflow only. See
+[Draining legacy tmux runs](../README.md#draining-legacy-tmux-runs).

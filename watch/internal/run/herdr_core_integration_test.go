@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -93,16 +94,33 @@ func (c *isolatedCore) run(args ...string) coreRun {
 	var stdout, stderr bytes.Buffer
 	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = c.dir, &stdout, &stderr, time.Second
 	var res coreRun
-	var exitErr *exec.ExitError
-	switch err := cmd.Run(); {
-	case err == nil:
-	case errors.As(err, &exitErr):
-		res.code = exitErr.ExitCode()
-	default:
-		c.t.Fatalf("herdr-core %s: %v", args[0], err)
-	}
+	res.code = exitCodeOf(c.t, "herdr-core "+args[0], cmd.Run())
 	res.stdout, res.stderr = strings.TrimSpace(stdout.String()), strings.TrimSpace(stderr.String())
 	return res
+}
+
+// exitCodeOf is the exit code of the command what whose Run returned err. Any
+// other failure ends the test.
+func exitCodeOf(t *testing.T, what string, err error) int {
+	t.Helper()
+	var exitErr *exec.ExitError
+	switch {
+	case errors.As(err, &exitErr):
+		return exitErr.ExitCode()
+	case err != nil:
+		t.Fatalf("%s: %v", what, err)
+	}
+	return 0
+}
+
+// buildCenci builds the cenci binary into a temporary directory.
+func buildCenci(t *testing.T) string {
+	t.Helper()
+	cenci := filepath.Join(t.TempDir(), "cenci")
+	if out, err := exec.Command("go", "build", "-o", cenci, "github.com/matteobortolazzo/cenci/watch/v2").CombinedOutput(); err != nil {
+		t.Fatalf("building cenci: %v\n%s", err, out)
+	}
+	return cenci
 }
 
 func (c *isolatedCore) mustRun(args ...string) string {
@@ -328,9 +346,18 @@ func (c *isolatedCore) desktopDoc(method string, params map[string]any) string {
 
 // coreTerminal is the part of a `get --json` reply these tests read.
 type coreTerminal struct {
-	Name  string `json:"name"`
-	Pid   int    `json:"pid"`
-	State string `json:"state"`
+	Name      string `json:"name"`
+	Pid       int    `json:"pid"`
+	State     string `json:"state"`
+	CreatedMs int64  `json:"created_ms"`
+}
+
+// terminal is Core's view of address; ok is false for any reply that is not one.
+func (c *isolatedCore) terminal(address string) (got coreTerminal, ok bool) {
+	c.t.Helper()
+	res := c.run("get", address, "--json")
+	ok = res.code == 0 && json.Unmarshal([]byte(res.stdout), &got) == nil
+	return got, ok
 }
 
 // liveTerminalsNamed counts the live terminals Core lists under name: `ls --json`,
@@ -347,8 +374,7 @@ func (c *isolatedCore) liveTerminalsNamed(name string) int {
 	}
 	n := 0
 	for _, term := range list.Terminals {
-		var got coreTerminal
-		if res := c.run("get", term.Address, "--json"); res.code == 0 && json.Unmarshal([]byte(res.stdout), &got) == nil && got.Name == name && got.State == "live" {
+		if got, ok := c.terminal(term.Address); ok && got.Name == name && got.State == "live" {
 			n++
 		}
 	}
@@ -435,5 +461,351 @@ func TestHerdrCoreReopenOrdinaryRefine(t *testing.T) {
 	}
 	if stillAlive() {
 		_ = syscall.Kill(term.Pid, syscall.SIGKILL)
+	}
+}
+
+// --- #1802: `cenci run` on Core with no tmux ----------------------------------
+//
+// These tests run the built binary with no --backend, so the default, the legacy
+// check and the real controller all take part, as they do for a user.
+
+// agentReady is what the fake agent prints once it runs.
+const agentReady = "cenci-agent-ready"
+
+// coreOnly is an isolated pinned Core and a checkout whose issue 42 a host
+// `cenci run refine` launches on it. The agent is a fake `claude` that runs until
+// the file exit appears.
+type coreOnly struct {
+	*isolatedCore
+	cenci, repo, exit string
+}
+
+// coreOnlyResult is what these tests read of the `--json` object.
+type coreOnlyResult struct {
+	State    string  `json:"state"`
+	Previous string  `json:"previous"`
+	LaunchID string  `json:"launchId"`
+	Verdict  string  `json:"verdict"`
+	Recovery *string `json:"recovery"`
+	Terminal struct {
+		Backend string `json:"backend"`
+		Name    string `json:"name"`
+		Address string `json:"address"`
+	} `json:"terminal"`
+}
+
+// newCoreOnly skips without CENCI_TEST_HERDR_CORE. CENCI_TEST_REQUIRE_NO_TMUX=1,
+// which CI sets, turns that skip and a tmux on PATH into failures.
+func newCoreOnly(t *testing.T) *coreOnly {
+	t.Helper()
+	core := os.Getenv("CENCI_TEST_HERDR_CORE")
+	if os.Getenv("CENCI_TEST_REQUIRE_NO_TMUX") == "1" {
+		if core == "" {
+			t.Fatal("CENCI_TEST_REQUIRE_NO_TMUX=1 needs CENCI_TEST_HERDR_CORE")
+		}
+		if path, err := exec.LookPath("tmux"); err == nil {
+			t.Fatalf("CENCI_TEST_REQUIRE_NO_TMUX=1 but tmux is on PATH at %s", path)
+		}
+	}
+	if core == "" {
+		t.Skip("set CENCI_TEST_HERDR_CORE to run the Herdr Core integration")
+	}
+	// Built before the Core moves HOME, so the Go build cache is still found.
+	cenci := buildCenci(t)
+	// The Core server, and so every program it starts, inherits these.
+	for _, name := range []string{
+		"CENCI_ATTENDED", "CENCI_ATTENDED_ORIGIN", "CENCI_LAUNCH_ID", "CENCI_RUN_LAUNCH_ID", "CENCI_TMUX_SOCKET",
+		"GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_HOST",
+	} {
+		t.Setenv(name, "")
+	}
+	// No daemon is started for the launch.
+	t.Setenv("CENCI_SANDBOX", "1")
+	c := &coreOnly{isolatedCore: startIsolatedCore(t), cenci: cenci}
+	t.Setenv("GH_CONFIG_DIR", filepath.Join(c.dir, "gh"))
+	sockets := filepath.Join(c.dir, "sock")
+	if err := os.Mkdir(sockets, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CENCI_SOCKET_DIR", sockets)
+	c.exit = filepath.Join(c.dir, "agent-exit")
+	exectest.WriteExecutable(t, filepath.Join(c.bin, "claude"),
+		"#!/bin/sh\necho "+agentReady+"\nwhile [ ! -e '"+c.exit+"' ]; do sleep 0.1; done\n")
+	// The one gh call: issue 42 is still open after its run finished.
+	exectest.WriteExecutable(t, filepath.Join(c.bin, "gh"), "#!/bin/sh\n"+
+		`echo '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__typename":"Issue","state":"OPEN",`+
+		`"timelineItems":{"nodes":[]},"closedByPullRequestsReferences":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}'`+"\n")
+	c.repo = rcRepo(t, "checkout", "git@github.com:Acme/Widgets.git")
+	return c
+}
+
+// call is one `cenci run refine 42` on the host. It exits 1 exactly when the state
+// is unknown.
+func (c *coreOnly) call() coreOnlyResult {
+	c.t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, c.cenci, "run", "refine", "42", "--no-sandbox", "--json")
+	var stdout, stderr bytes.Buffer
+	cmd.Dir, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = c.repo, &stdout, &stderr, time.Second
+	code := exitCodeOf(c.t, "cenci run", cmd.Run())
+	var res coreOnlyResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		c.t.Fatalf("cenci run = exit %d, stdout %q (%v), stderr %q; want one JSON result", code, stdout.String(), err, stderr.String())
+	}
+	want := 0
+	if res.State == "unknown" {
+		want = 1
+	}
+	if code != want {
+		c.t.Fatalf("cenci run = exit %d with state %q, stderr %q; want exit %d", code, res.State, stderr.String(), want)
+	}
+	return res
+}
+
+// waitFor polls done for up to 30s.
+func (c *coreOnly) waitFor(what string, done func() bool) {
+	c.t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !done() {
+		if time.Now().After(deadline) {
+			c.t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+// launch starts the run and waits until a repeat call reports it active. It
+// returns the first result, Core's view of its terminal and a probe for whether
+// the launched process is gone.
+func (c *coreOnly) launch() (first coreOnlyResult, term coreTerminal, gone func() bool) {
+	c.t.Helper()
+	first = c.call()
+	if first.State != "launched" || first.Previous != PreviousNone || first.Terminal.Backend != "herdr" ||
+		first.Terminal.Name != rcHerdrRefineTerminal || !herdrLocalAddress.MatchString(first.Terminal.Address) {
+		c.t.Fatalf("first call = %+v, want a launched Herdr terminal named %s", first, rcHerdrRefineTerminal)
+	}
+	term, ok := c.terminal(first.Terminal.Address)
+	if !ok || term.Pid <= 0 || term.State != "live" {
+		c.t.Fatalf("get %s = %+v (ok %v), want the live launch process", first.Terminal.Address, term, ok)
+	}
+	start, alive := capacity.ProbeProcess(term.Pid)
+	if !alive {
+		c.t.Fatalf("the launch process %d is not alive", term.Pid)
+	}
+	gone = func() bool { return capacity.ProcessGone(capacity.ProbeProcess, term.Pid, start) }
+	// A repeat right after the launch can read unknown until the launcher shell
+	// has exec'd the agent with the launch ID in its environment.
+	var again coreOnlyResult
+	c.waitFor("the run to read active", func() bool {
+		again = c.call()
+		if again.State == "launched" {
+			c.t.Fatalf("a repeat call launched %+v beside the live run", again)
+		}
+		return again.State == "active"
+	})
+	c.requireRun(again, first, "active")
+	if again.Verdict != "verified" {
+		c.t.Fatalf("repeat = %+v, want it verified", again)
+	}
+	return first, term, gone
+}
+
+// requireRun asserts that res reports first's run in state.
+func (c *coreOnly) requireRun(res, first coreOnlyResult, state string) {
+	c.t.Helper()
+	if res.State != state || res.Terminal.Address != first.Terminal.Address || res.LaunchID != first.LaunchID {
+		c.t.Fatalf("result = %+v, want state %s of the run at %s with launch ID %s", res, state, first.Terminal.Address, first.LaunchID)
+	}
+}
+
+// record is the content of the one run record.
+func (c *coreOnly) record() string {
+	c.t.Helper()
+	paths, err := filepath.Glob(filepath.Join(refinerun.Dir(), "*.json"))
+	if err != nil || len(paths) != 1 {
+		c.t.Fatalf("run records = %v (err %v), want one", paths, err)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	return string(data)
+}
+
+// A run whose program exited is never active. While Core still lists its finished
+// terminal the pinned behavior is unknown, and `herdr-core rm` lets the next call
+// launch again. #2028 will allow that relaunch directly, so it is accepted too.
+func TestHerdrCoreOnlyProcessExit(t *testing.T) {
+	c := newCoreOnly(t)
+	first, _, gone := c.launch()
+	address := first.Terminal.Address
+
+	if err := os.WriteFile(c.exit, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.waitFor("the program to exit and Core to see it", func() bool {
+		term, ok := c.terminal(address)
+		return gone() && (!ok || term.State != "live")
+	})
+	if err := os.Remove(c.exit); err != nil {
+		t.Fatal(err)
+	}
+	term, ok := c.terminal(address)
+	t.Logf("after the exit: get %s = %+v (ok %v)", address, term, ok)
+
+	before := c.record()
+	res := c.call()
+	t.Logf("after the exit: state %s, previous %s, verdict %s", res.State, res.Previous, res.Verdict)
+	switch res.State {
+	case "unknown":
+		c.requireRun(res, first, "unknown")
+		if c.record() != before {
+			t.Error("an unknown result changed the run record")
+		}
+		c.mustRun("rm", address)
+		res = c.call()
+	case "launched":
+	default:
+		t.Fatalf("result after the exit = %+v, want unknown or a relaunch", res)
+	}
+	if res.State != "launched" || res.Previous != PreviousFinished || res.LaunchID == first.LaunchID {
+		t.Fatalf("result = %+v, want a new run launched after a finished one", res)
+	}
+	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 {
+		t.Errorf("live terminals named %s = %d, want the one relaunch", rcHerdrRefineTerminal, n)
+	}
+}
+
+// A Core that does not answer proves nothing: the run is unknown and its record
+// stays, and it is active again once Core answers. `server stop` cannot simulate
+// this, because `herdr-core get` restarts a stopped Core.
+func TestHerdrCoreOnlyUnreachableCore(t *testing.T) {
+	c := newCoreOnly(t)
+	first, _, _ := c.launch()
+	before := c.record()
+
+	t.Setenv("HC_SOCKET", filepath.Join(c.dir, "missing.sock"))
+	// 3 is Core's not_found: that would be an answer, not an unreachable Core.
+	if got := c.run("get", first.Terminal.Address, "--json"); got.code == 0 || got.code == 3 {
+		t.Fatalf("get with a missing socket = exit %d, stdout %q; want Core unreachable", got.code, got.stdout)
+	} else {
+		t.Logf("get with a missing socket: exit %d, stderr %q", got.code, got.stderr)
+	}
+	res := c.call()
+	c.requireRun(res, first, "unknown")
+	if res.Recovery == nil || !strings.Contains(*res.Recovery, rcHerdrRefineTerminal) {
+		t.Errorf("recovery = %v, want a line naming the terminal", res.Recovery)
+	}
+	if c.record() != before {
+		t.Error("the run record changed while Core was unreachable")
+	}
+
+	t.Setenv("HC_SOCKET", "")
+	c.requireRun(c.call(), first, "active")
+	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 {
+		t.Errorf("live terminals named %s = %d, want one", rcHerdrRefineTerminal, n)
+	}
+}
+
+// A kept terminal comes back from a Core restart with the same address, name and
+// creation time but another program. That is not the run, and it is not proof the
+// run's terminal is gone: unknown, and nothing else is launched.
+func TestHerdrCoreOnlyKeptTerminalRestart(t *testing.T) {
+	c := newCoreOnly(t)
+	first, before, gone := c.launch()
+	address := first.Terminal.Address
+	record := c.record()
+
+	c.mustRun("keep", address)
+	c.mustRun("server", "stop")
+	c.mustRun("server", "start")
+	// Right after the start Core lists the terminal as live with a null pid, until
+	// the replacement program runs.
+	var after coreTerminal
+	c.waitFor("the kept terminal to come back", func() bool {
+		var ok bool
+		after, ok = c.terminal(address)
+		return ok && after.State == "live" && after.Pid > 0 && after.Pid != before.Pid && gone()
+	})
+	cmdline, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(after.Pid), "cmdline"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	program := strings.TrimSpace(strings.ReplaceAll(string(cmdline), "\x00", " "))
+	t.Logf("kept terminal after the restart: %+v running %q (was %+v)", after, program, before)
+	if after.Name != before.Name || after.CreatedMs != before.CreatedMs || program != "/bin/sh" {
+		t.Errorf("kept terminal = %+v running %q, want the name and creation time of %+v running /bin/sh", after, program, before)
+	}
+
+	c.requireRun(c.call(), first, "unknown")
+	c.requireRun(c.call(), first, "unknown")
+	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 {
+		t.Errorf("live terminals named %s = %d, want only the kept one", rcHerdrRefineTerminal, n)
+	}
+	if c.record() != record {
+		t.Error("the run record changed after the restart")
+	}
+}
+
+// hangupScript attaches to a terminal on its own pty, waits for the terminal's
+// output, then closes the pty the way a lost operator connection does.
+const hangupScript = `
+import fcntl, os, pty, select, signal, struct, sys, termios, time
+core, address, marker = sys.argv[1], sys.argv[2], sys.argv[3].encode()
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    os.execv(core, [core, "attach", address])
+seen, deadline = b"", time.monotonic() + 20
+while marker not in seen and time.monotonic() < deadline:
+    if select.select([fd], [], [], 0.2)[0]:
+        try:
+            chunk = os.read(fd, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        seen += chunk
+attached = marker in seen and os.waitpid(pid, os.WNOHANG)[0] == 0
+os.close(fd)
+deadline = time.monotonic() + 10
+while attached:
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        print("client ended with status", status)
+        sys.exit(0)
+    if time.monotonic() > deadline:
+        break
+    time.sleep(0.05)
+os.kill(pid, signal.SIGKILL)
+sys.exit("attached=%s, output %r" % (attached, seen[-500:]))
+`
+
+// An operator who attaches and then loses the connection leaves the run working.
+func TestHerdrCoreOnlyOperatorDisconnect(t *testing.T) {
+	c := newCoreOnly(t)
+	first, before, gone := c.launch()
+	address := first.Terminal.Address
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "python3", "-I", "-c", hangupScript,
+		filepath.Join(c.bin, "herdr-core"), address, agentReady).CombinedOutput()
+	if err != nil {
+		t.Fatalf("attach and hang up: %v\n%s", err, out)
+	}
+	t.Logf("attach and hang up: %s", strings.TrimSpace(string(out)))
+	// Whatever a hang-up did to the program would happen after the client ended.
+	time.Sleep(500 * time.Millisecond)
+
+	after, ok := c.terminal(address)
+	if !ok || after.State != "live" || after.Pid != before.Pid || gone() {
+		t.Fatalf("after the hang-up get %s = %+v (ok %v), want the same live process %d", address, after, ok, before.Pid)
+	}
+	res := c.call()
+	c.requireRun(res, first, "active")
+	if res.Verdict != "verified" {
+		t.Errorf("after the hang-up = %+v, want it verified", res)
 	}
 }
