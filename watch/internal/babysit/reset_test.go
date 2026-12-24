@@ -198,11 +198,17 @@ func startOwnedFixture(t *testing.T, ignoreTerm bool) *fixtureProc {
 // returns once the script has created its ready file "$2".
 func startScriptFixture(t *testing.T, script string) *fixtureProc {
 	t.Helper()
+	return startScriptFixtureFor(t, "42", script)
+}
+
+// startScriptFixtureFor is startScriptFixture with the cmdline naming pr.
+func startScriptFixtureFor(t *testing.T, pr, script string) *fixtureProc {
+	t.Helper()
 	if !procfsReadable() {
 		t.Skip("real ownership check needs a readable procfs")
 	}
 	ready := filepath.Join(t.TempDir(), "ready")
-	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready))
+	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", pr, ready))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		if _, err := os.Stat(ready); err == nil {
@@ -641,6 +647,76 @@ func TestReset_UnownedPIDRefusesWithStateAndLockUnchanged(t *testing.T) {
 		t.Error("state file or lock changed")
 	}
 	e.requireNoStart(t)
+}
+
+// #2061: without procfs a live pid is not enough for reset or resolve to
+// signal it; its command line must name this PR's supervisor.
+func TestResetAndResolve_AStatePIDWithoutProcfsThatIsNotTheSupervisorIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		newEnv func(t *testing.T) *resetEnv
+		state  func(pid int) State
+		run    func(dir string) error
+	}{
+		{
+			"reset", newResetEnv,
+			func(pid int) State { s := pausedState(); s.PID = pid; return s },
+			func(dir string) error { return Reset("42", dir, nil) },
+		},
+		{
+			"resolve", newResolveEnv,
+			resolveState,
+			func(dir string) error { return Resolve("42", "discussion:11", dir, nil) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := tc.newEnv(t)
+			p := startUnrelatedFixture(t)
+			writeStateFile(t, e.path, tc.state(p.pid))
+			writeLock(t, e.lock, p.pid)
+			stubNoProcfsOwnership(t)
+			stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+			done := captureStdout(t)
+			err := tc.run(e.dir)
+			_ = done()
+
+			if want := refusalText(p.pid); err == nil || err.Error() != want {
+				t.Errorf("err = %v, want exactly %q", err, want)
+			}
+			if !errors.Is(err, ErrSupervisorUnverified) {
+				t.Errorf("err = %v, want errors.Is ErrSupervisorUnverified", err)
+			}
+			requireStillRunning(t, p)
+			if !bytes.Equal(readFileBytes(t, e.path), stateBefore) || !bytes.Equal(readFileBytes(t, e.lock), lockBefore) {
+				t.Error("state file or lock changed")
+			}
+			e.requireNoStart(t)
+		})
+	}
+}
+
+func TestReset_AConfirmedStatePIDWithoutProcfsIsEndedAndReArmedOnce(t *testing.T) {
+	e := newResetEnv(t)
+	p := startOwnedFixture(t, false)
+	s := pausedState()
+	s.PID = p.pid
+	s.Status = "running"
+	writeStateFile(t, e.path, s)
+	writeLock(t, e.lock, p.pid)
+	stubNoProcfsOwnership(t)
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_ = done()
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+
+	requireExited(t, p)
+	if len(e.started) != 1 {
+		t.Errorf("supervisor starts = %d, want 1", len(e.started))
+	}
 }
 
 func TestReset_SupervisorThatIgnoresTermTimesOutWithNothingChanged(t *testing.T) {

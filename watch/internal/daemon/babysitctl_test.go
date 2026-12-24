@@ -22,7 +22,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -658,10 +657,9 @@ func TestBabysitControl_EndToEnd_StopNacksCarryNoHostDetail(t *testing.T) {
 
 	t.Run("recorded process cannot be verified", func(t *testing.T) {
 		// A throwaway child's pid is real and alive, but its command line
-		// carries neither "babysit" nor this PR number, so processOwned is
-		// false and nothing is signalled. A child, never this test binary:
-		// where /proc is unreadable processOwned falls back to a liveness
-		// probe, which would let the stop SIGTERM the test runner.
+		// carries neither "babysit" nor this PR number, so it is not verified
+		// and nothing is signalled, with or without procfs. A child, never this
+		// test binary: a broken check must not SIGTERM the test runner.
 		const pr = "987654"
 		child := exec.Command("sleep", "300")
 		if err := child.Start(); err != nil {
@@ -671,9 +669,6 @@ func TestBabysitControl_EndToEnd_StopNacksCarryNoHostDetail(t *testing.T) {
 			_ = child.Process.Kill()
 			_ = child.Wait()
 		})
-		if _, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(child.Process.Pid), "cmdline")); err != nil {
-			t.Skipf("process command lines are unreadable here (%v): ownership falls back to liveness, so a refused stop cannot be exercised safely", err)
-		}
 		path := hostStateFile(stateHome, "o/r", pr)
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)

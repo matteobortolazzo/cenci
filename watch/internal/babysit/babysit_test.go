@@ -5643,6 +5643,7 @@ func TestStopRepo_ClassifiesFailuresBySentinel(t *testing.T) {
 	t.Run("a failed signal is ErrStopFailed and keeps the state", func(t *testing.T) {
 		dir := t.TempDir()
 		stubProcessOwned(t, true)
+		stubProcfsAvailable(t, true)
 		originalWait := resetExitWait
 		resetExitWait = 50 * time.Millisecond
 		t.Cleanup(func() { resetExitWait = originalWait })
@@ -9401,6 +9402,15 @@ func TestStop_ErrorsNameTheNextStep(t *testing.T) {
 			return fmt.Sprintf("supervisor for PR #42 did not exit within %s of SIGTERM; its state was not changed; "+
 				"it is safe to re-run `cenci babysit stop 42`, and if pid %d still does not exit, end it first", resetExitWait, owner.pid)
 		}},
+		{"an unreadable lock", func(t *testing.T, _ *armEnv, path string) string {
+			// A directory fails the read whatever the uid.
+			if err := os.Mkdir(path+".lock", 0o700); err != nil {
+				t.Fatal(err)
+			}
+			_, readErr := os.ReadFile(path + ".lock")
+			return fmt.Sprintf("the lock for PR #42 could not be read (%v), so a supervisor cannot be ruled out; nothing was stopped; ", readErr) +
+				"make sure no `cenci babysit 42` process for o/r is running, fix the owner and mode of the PR's .lock file or remove it, then run `cenci babysit stop 42` again"
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newArmEnv(t)
@@ -9408,6 +9418,258 @@ func TestStop_ErrorsNameTheNextStep(t *testing.T) {
 			if err := StopRepo("o/r", "42", e.dir); err == nil || err.Error() != want {
 				t.Errorf("StopRepo = %v\nwant %s", err, want)
 			}
+		})
+	}
+}
+
+// -- #2061: a state pid on a host without procfs, and the unreadable lock -----
+
+// stubNoProcfsOwnership models a host without procfs on Linux: processOwned is
+// only a liveness probe there, so the command line is the one thing that can
+// confirm a state pid.
+func stubNoProcfsOwnership(t *testing.T) {
+	t.Helper()
+	stubProcfsAvailable(t, false)
+	original := processOwned
+	processOwned = func(pid int, _ string) bool { return syscall.Kill(pid, 0) == nil }
+	t.Cleanup(func() { processOwned = original })
+}
+
+// seedStatePID records p as o/r PR 42's supervisor in the state file, the lock
+// and a confirmed supervision record.
+func seedStatePID(t *testing.T, e *armEnv, p *fixtureProc) string {
+	t.Helper()
+	path := seedStopState(t, e)
+	writeStateFile(t, path, State{PR: "42", Repo: "o/r", Agent: "claude", PID: p.pid, Status: "running"})
+	writeLock(t, path+".lock", p.pid)
+	seedRecordFor(t, e, supConfirmed, procOf(p.pid))
+	return path
+}
+
+// requireUnverifiedStop pins a refused stop of p: the class, the exact text, the
+// process left running and nothing on disk changed.
+func requireUnverifiedStop(t *testing.T, e *armEnv, err error, p *fixtureProc, before map[string]string) {
+	t.Helper()
+	if !errors.Is(err, ErrSupervisorUnverified) {
+		t.Errorf("StopRepo = %v, want errors.Is ErrSupervisorUnverified", err)
+	}
+	if want := stopText(refusalText(p.pid)); err == nil || err.Error() != want {
+		t.Errorf("StopRepo = %v\nwant %s", err, want)
+	}
+	requireStillRunning(t, p)
+	requireUnchanged(t, e, before)
+}
+
+func TestStop_AStatePIDWithoutProcfsThatIsNotTheSupervisorIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start func(t *testing.T) *fixtureProc
+	}{
+		{"an unrelated process", startUnrelatedFixture},
+		{"another PR's supervisor", func(t *testing.T) *fixtureProc {
+			return startScriptFixtureFor(t, "142", `: > "$2"; sleep 30; :`)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			p := tc.start(t)
+			seedStatePID(t, e, p)
+			stubNoProcfsOwnership(t)
+			before := stateTreeSnapshot(t, e.dir)
+
+			err := StopRepo("o/r", "42", e.dir)
+
+			requireUnverifiedStop(t, e, err, p, before)
+		})
+	}
+}
+
+func TestStop_AConfirmedStatePIDWithoutProcfsIsStopped(t *testing.T) {
+	e := newArmEnv(t)
+	owner := startOwnedFixture(t, false)
+	path := seedStatePID(t, e, owner)
+	stubNoProcfsOwnership(t)
+
+	if err := StopRepo("o/r", "42", e.dir); err != nil {
+		t.Fatalf("StopRepo: %v", err)
+	}
+
+	requireExited(t, owner)
+	requireStopped(t, e, path, 1)
+}
+
+// A `ps` that fails or times out refuses a healthy supervisor, and re-running
+// the stop once it answers ends it.
+func TestStop_AStatePIDWithoutProcfsIsStoppedOnceItsCommandLineCanBeRead(t *testing.T) {
+	e := newArmEnv(t)
+	owner := startOwnedFixture(t, false)
+	path := seedStatePID(t, e, owner)
+	stubNoProcfsOwnership(t)
+	answers := false
+	stubSupervisorCommandLine(t, func(int, string) bool { return answers })
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	requireUnverifiedStop(t, e, err, owner, before)
+
+	answers = true
+	if err := StopRepo("o/r", "42", e.dir); err != nil {
+		t.Fatalf("second StopRepo: %v", err)
+	}
+	requireExited(t, owner)
+	requireStopped(t, e, path, 1)
+}
+
+func TestStop_AGoneStatePIDWithoutProcfsIsClearedWithoutReadingItsCommandLine(t *testing.T) {
+	dir, path := hostStopFixture(t, "o/r", "42")
+	dead := deadPID(t)
+	writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: dead, Status: "running"})
+	writeLock(t, path+".lock", dead)
+	stubNoProcfsOwnership(t)
+	var asked []int
+	stubSupervisorCommandLine(t, func(pid int, _ string) bool {
+		asked = append(asked, pid)
+		return false
+	})
+
+	if err := StopRepo("o/r", "42", dir); err != nil {
+		t.Fatalf("StopRepo: %v", err)
+	}
+
+	requireStoppedState(t, path)
+	requireMissing(t, path+".lock", "lock file")
+	if slices.Contains(asked, dead) {
+		t.Errorf("command line asked for %v, want it never asked for the gone pid %d", asked, dead)
+	}
+}
+
+func TestStop_AVerifiedStatePIDWithProcfsNeverReadsTheCommandLine(t *testing.T) {
+	dir, path := hostStopFixture(t, "o/r", "42")
+	owner := startOwnedFixture(t, false)
+	writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: owner.pid, Status: "running"})
+	writeLock(t, path+".lock", owner.pid)
+	stubProcfsAvailable(t, true)
+	calls := 0
+	stubSupervisorCommandLine(t, func(int, string) bool {
+		calls++
+		return false
+	})
+
+	if err := StopRepo("o/r", "42", dir); err != nil {
+		t.Fatalf("StopRepo: %v", err)
+	}
+
+	requireExited(t, owner)
+	requireStoppedState(t, path)
+	if calls != 0 {
+		t.Errorf("supervisorCommandLine calls = %d, want 0 on a host with procfs", calls)
+	}
+}
+
+// requireLockFailure pins an unreadable or unremovable lock: ErrStopFailed with
+// the OS cause kept and the exact text.
+func requireLockFailure(t *testing.T, err, cause error, want string) {
+	t.Helper()
+	if !errors.Is(err, ErrStopFailed) {
+		t.Errorf("err = %v, want errors.Is ErrStopFailed", err)
+	}
+	if !errors.Is(err, cause) {
+		t.Errorf("err = %v, want the OS cause %v kept", err, cause)
+	}
+	if err == nil || err.Error() != want {
+		t.Errorf("err = %v\nwant %s", err, want)
+	}
+}
+
+// lockStopFailureText is the failure once a stop has passed its checks, so it
+// does not claim that nothing was stopped.
+func lockStopFailureText(cause error) string {
+	return fmt.Sprintf("the lock for PR #42 could not be read or removed (%v); ", cause) +
+		"make sure no `cenci babysit 42` process for o/r is running, fix the owner and mode of the PR's .lock file or remove it, then run `cenci babysit stop 42` again"
+}
+
+func TestStop_ALockPathThatIsADirectoryKeepsTheCauseAndTheRecord(t *testing.T) {
+	e := newArmEnv(t)
+	path := seedStopState(t, e)
+	seedRecordFor(t, e, supConfirmed, procID{PID: deadPID(t), Start: "1"})
+	if err := os.Mkdir(path+".lock", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	if !errors.Is(err, ErrStopFailed) || !errors.Is(err, syscall.EISDIR) {
+		t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed and syscall.EISDIR", err)
+	}
+	if !strings.Contains(err.Error(), "then run `cenci babysit stop 42` again") {
+		t.Errorf("err text = %q, want the next step", err.Error())
+	}
+	requireUnchanged(t, e, before)
+}
+
+// A stale lock that cannot be removed. It calls clearStoppedLock directly:
+// through StopRepo a read-only directory would also fail the state write.
+func TestClearStaleLock_AStoppedLockThatCannotBeRemovedNamesTheNextStep(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("a read-only directory does not stop root from removing the lock")
+	}
+	dir := t.TempDir()
+	lockPath := statePath(dir, "o/r", "42") + ".lock"
+	writeLock(t, lockPath, deadPID(t))
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	removeErr := os.Remove(lockPath)
+	if removeErr == nil {
+		t.Fatal("the fixture lock could be removed")
+	}
+
+	err := clearStoppedLock(lockPath, "o/r", "42")
+
+	requireLockFailure(t, err, fs.ErrPermission, lockStopFailureText(removeErr))
+}
+
+// The lock turns unreadable after the lock rule has passed, with an owner to
+// terminate and without one.
+func TestStop_ALockThatFailsAfterTheChecksNamesTheNextStep(t *testing.T) {
+	for _, state := range []string{supConfirmed, supRequested} {
+		t.Run(state, func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			var owner *fixtureProc
+			if state == supConfirmed {
+				owner = startOwnedFixture(t, false)
+				seedRecordFor(t, e, state, procOf(owner.pid))
+				writeLock(t, path+".lock", owner.pid)
+			} else {
+				seedRecordFor(t, e, state, selfProc())
+			}
+			// The mark reads the clock after the lock rule has passed.
+			original := supervisionNow
+			fired := false
+			supervisionNow = func() time.Time {
+				fired = true
+				_ = os.Remove(path + ".lock")
+				if err := os.Mkdir(path+".lock", 0o700); err != nil {
+					t.Errorf("swap the lock for a directory: %v", err)
+				}
+				return original()
+			}
+			t.Cleanup(func() { supervisionNow = original })
+
+			err := StopRepo("o/r", "42", e.dir)
+
+			if !fired {
+				t.Fatal("the mark hook never ran")
+			}
+			if owner != nil {
+				requireExited(t, owner)
+			}
+			_, readErr := os.ReadFile(path + ".lock")
+			requireLockFailure(t, err, syscall.EISDIR, lockStopFailureText(readErr))
 		})
 	}
 }

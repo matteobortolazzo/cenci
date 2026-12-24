@@ -71,7 +71,8 @@ func requireOutput(t *testing.T, want string) {
 func TestPSCommandLineArgvIsFixed(t *testing.T) {
 	got := psCommandLineArgv(4242)
 
-	want := []string{"-o", "command=", "-p", "4242"}
+	// -ww: the command line decides whether a pid is signalled, so it is never cut to a width.
+	want := []string{"-ww", "-o", "command=", "-p", "4242"}
 	if !slices.Equal(got, want) {
 		t.Errorf("argv = %q, want %q", got, want)
 	}
@@ -85,7 +86,7 @@ func TestPSCommandLineRunsTheFixedArgvAndReturnsStdoutOnly(t *testing.T) {
 	if err != nil {
 		t.Fatalf("defaultPSCommandLine = %v, want nil", err)
 	}
-	want := "-o\ncommand=\n-p\n4242\nLC_ALL=C\n"
+	want := "-ww\n-o\ncommand=\n-p\n4242\nLC_ALL=C\n"
 	if string(out) != want {
 		t.Errorf("output = %q, want %q (the argv, the locale, and no stderr)", out, want)
 	}
