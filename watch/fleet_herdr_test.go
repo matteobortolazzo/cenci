@@ -106,9 +106,25 @@ if [ -d "/proc/$pid" ]; then printf '%s\t1\n' "$pid"; fi
 		}
 		return out
 	}
-	t.Logf("herdr-core --version: %s", bytes.TrimSpace(run(0, "test", core, "--version")))
+	// #1745 P20: the pinned real Core is the version cenci says it is tested on.
+	reported := run(0, "test", core, "--version")
+	if version, ok := herdr.ParseCoreVersion(reported); !ok || version != herdr.TestedCoreVersion {
+		t.Fatalf("herdr-core --version = %q (parsed %q, %v), want %s", reported, version, ok, herdr.TestedCoreVersion)
+	}
 	run(0, "test", core, "server", "start")
 	t.Cleanup(func() { run(0, "test", core, "server", "stop") })
+	// The readiness probe accepts that Core's real hello.
+	t.Run("readiness", func(t *testing.T) {
+		for key, value := range map[string]string{
+			"PATH": path, "HOME": dir, "HC_SESSION": "test", "HC_SOCKET": "",
+			"XDG_STATE_HOME": dir + "/state", "XDG_RUNTIME_DIR": dir,
+		} {
+			t.Setenv(key, value)
+		}
+		if got := herdr.CheckCore(context.Background()); got.State != herdr.CoreReady || !got.Allows {
+			t.Errorf("CheckCore = %v, allows %v: %s", got.State, got.Allows, got.Reason)
+		}
+	})
 	repos := map[string]string{}
 	for _, name := range []string{"box", "spare"} {
 		repos[name] = filepath.Join(dir, name, "worker checkout")

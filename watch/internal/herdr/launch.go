@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // LaunchLabelPrefix starts the Core terminal label a sandboxed launch records
@@ -106,28 +107,33 @@ func LiveLaunches(ctx context.Context, socket string) (map[string]bool, Result) 
 }
 
 // runCore runs one bounded herdr-core command against the Core at socket and
-// returns its stdout: ProbeTimeout plus probeWaitDelay, stdout capped at
-// maxProbeStdout, stderr discarded. HC_SOCKET is pinned so the call can never
-// reach another Core session than the one named. A non-zero exit is returned
-// as the *exec.ExitError.
+// returns its stdout (runBounded under ProbeTimeout). HC_SOCKET is pinned so the
+// call can never reach another Core session than the one named.
 func runCore(ctx context.Context, socket string, args ...string) ([]byte, error) {
 	path, err := exec.LookPath("herdr-core")
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	return runBounded(ctx, ProbeTimeout, append(os.Environ(), "HC_SOCKET="+socket), path, args...)
+}
+
+// runBounded runs path and returns its stdout: timeout plus probeWaitDelay,
+// stdout capped at maxProbeStdout, stderr discarded. A nil env inherits this
+// process's. A non-zero exit is returned as the *exec.ExitError.
+func runBounded(ctx context.Context, timeout time.Duration, env []string, path string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path, args...)
-	cmd.Env = append(os.Environ(), "HC_SOCKET="+socket)
+	cmd.Env = env
 	cmd.WaitDelay = probeWaitDelay
 	var out cappedBuffer
 	cmd.Stdout = &out
-	err = cmd.Run()
+	err := cmd.Run()
 	switch {
 	case out.overflow:
 		return nil, errors.New("reply over the size cap")
 	case ctx.Err() != nil:
-		return nil, fmt.Errorf("timed out after %s", ProbeTimeout)
+		return nil, fmt.Errorf("timed out after %s", timeout)
 	case err != nil:
 		return nil, err
 	}

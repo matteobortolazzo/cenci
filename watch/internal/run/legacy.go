@@ -52,6 +52,27 @@ func checkTmuxInstalled() error {
 // retry repairs.
 const ledgerRecovery = `run cenci dispatch status for the cause, follow the manual recovery under "Shared worker limit and the admission ledger" in the cenci-watch README, then run this command again`
 
+// LegacyRuns counts the unfinished legacy tmux work of repo (#1745): its tmux run
+// records that may still be live plus its entries in the capacity ledger, where
+// every dispatched worker is until #1681. It only reads and runs no tmux command.
+// Either source being unreadable is an error, never a lower count.
+func LegacyRuns(ctx context.Context, repo string) (int, error) {
+	count, err := refinerun.New(refinerun.Dir(), refinerun.Options{}).LegacyRuns(ctx, repo)
+	if err != nil {
+		return 0, fmt.Errorf("read the tmux run records: %w", err)
+	}
+	snap, err := capacity.NewLedger(capacity.Dir(), capacity.Options{}).Peek()
+	if err != nil {
+		return 0, fmt.Errorf("read the capacity ledger: %w", err)
+	}
+	for _, e := range snap.Entries {
+		if strings.EqualFold(e.Repo, repo) {
+			count++
+		}
+	}
+	return count, nil
+}
+
 // declineLegacy checks the tracked run id of a Herdr launch against the dispatch
 // ledger, then its run record, then babysit's supervisors. refused is true when
 // res is the launch's whole outcome: state unknown with a fixed reason and a

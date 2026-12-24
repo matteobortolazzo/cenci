@@ -1,7 +1,9 @@
 package herdr
 
 import (
+	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -57,9 +59,45 @@ func absoluteSocket(path string) string {
 	return path
 }
 
-func owned(st os.FileInfo) bool {
+func owned(st os.FileInfo) bool { return ownedBy(st, uint32(os.Getuid())) }
+
+func ownedBy(st os.FileInfo, uid uint32) bool {
 	stat, ok := st.Sys().(*syscall.Stat_t)
-	return ok && stat.Uid == uint32(os.Getuid())
+	return ok && stat.Uid == uid
+}
+
+// socketClass is what a socket path is to one account. The zero value is
+// socketUnusable, so an unset class is never dialed.
+type socketClass int
+
+const (
+	// socketUnusable: an empty path, a symlink or another non-socket, or a path
+	// that cannot be read.
+	socketUnusable socketClass = iota
+	// socketOurs: a socket owned by the account.
+	socketOurs
+	// socketForeign: a socket owned by another account.
+	socketForeign
+	// socketMissing: nothing is at the path.
+	socketMissing
+)
+
+// classifySocket classifies path for uid with an Lstat alone: it follows no final
+// symlink and connects to nothing.
+func classifySocket(path string, uid uint32) socketClass {
+	if path == "" {
+		return socketUnusable
+	}
+	st, err := os.Lstat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return socketMissing
+	case err != nil || st.Mode()&os.ModeSocket == 0:
+		return socketUnusable
+	case !ownedBy(st, uid):
+		return socketForeign
+	}
+	return socketOurs
 }
 
 func publishedSocket(dir string) string {
