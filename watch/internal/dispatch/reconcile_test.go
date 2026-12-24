@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
@@ -177,6 +178,41 @@ func TestReconcileStoppedWindowIsDead(t *testing.T) {
 	rec := onlyRecovery(t, res)
 	if rec.Kind != RecoveryRetry {
 		t.Errorf("kind = %q, want retry", rec.Kind)
+	}
+}
+
+// An owned Herdr run's row (#2062) counts for liveness like any window: a
+// running or waiting run holds the ticket, a stopped one is recovered.
+func TestReconcileOwnedRowLiveness(t *testing.T) {
+	for _, tt := range []struct {
+		status, owned string
+		live          bool
+	}{
+		{"running", "working", true},
+		{"need-input", "waiting for input", true},
+		{"stopped", "interrupted", false},
+	} {
+		t.Run(tt.status, func(t *testing.T) {
+			in := workingInputs()
+			in.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{{
+				WindowName: "42-implement-0123abcd", Status: tt.status, Owned: watch.OwnedHerdr,
+				OwnedStatus: tt.owned, Workflow: "implement", RepoKey: herdr.RepoKey("o/r"),
+			}}}
+			res := Reconcile(in)
+
+			if !tt.live {
+				if rec := onlyRecovery(t, res); rec.Kind != RecoveryRetry {
+					t.Errorf("kind = %q, want %q", rec.Kind, RecoveryRetry)
+				}
+				return
+			}
+			if len(res.Recoveries) != 0 {
+				t.Fatalf("a live owned run must produce no recovery, got %+v", res.Recoveries)
+			}
+			if _, ok := res.NextObservations["o/r#42"]; ok {
+				t.Error("a live owned run must clear the grace observation")
+			}
+		})
 	}
 }
 

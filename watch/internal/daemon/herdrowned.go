@@ -171,12 +171,18 @@ type ownedState struct {
 	// that need no other look within it.
 	epoch   uint64
 	settled map[ownedTerminal]bool
-	// incomplete says runs may be missing some: a record could not be read.
+	// incomplete says owned runs may be missing: a verification applied for the
+	// current epoch could not read every record, or the latest one failed. It is
+	// published as StateSnapshot.OwnedIncomplete, and reconcileOwned also clears
+	// it once a current view has no local terminal.
 	incomplete bool
 	inFlight   bool
 	results    chan ownedPass
 	retryAt    time.Time
 	lastErr    string
+	// partialErr is lastErr for a pass that was partial without an error, which
+	// applyOwned sees as a success.
+	partialErr string
 }
 
 // ownedEntry is one record and what became of it.
@@ -258,6 +264,10 @@ func (d *Daemon) reconcileOwned() {
 	if o.list == nil {
 		return
 	}
+	// An owned run needs a local terminal, and without one no pass would clear this.
+	if o.incomplete && o.view.Epoch != 0 && !o.view.Stale && !hasLocalTerminal(o.view) {
+		o.incomplete = false
+	}
 	maps.DeleteFunc(o.links, func(key, handle string) bool {
 		sess := d.sessions[key]
 		return sess == nil || sess.TmuxPane != "" || o.runs[handle] == nil
@@ -323,7 +333,7 @@ func (d *Daemon) ownedWanted() map[ownedTerminal]bool {
 	}
 	wanted := make(map[ownedTerminal]bool)
 	for addr, t := range o.view.Terminals {
-		if strings.Contains(addr, "/") {
+		if !isLocalTerminal(addr) {
 			continue // A remote terminal is never owned.
 		}
 		id := ownedTerminal{addr, t.Name, t.CreatedMS}
@@ -332,6 +342,19 @@ func (d *Daemon) ownedWanted() map[ownedTerminal]bool {
 		}
 	}
 	return wanted
+}
+
+// isLocalTerminal reports whether address is on this machine: a remote one names
+// its machine before a "/".
+func isLocalTerminal(address string) bool { return !strings.Contains(address, "/") }
+
+func hasLocalTerminal(view herdr.Observation) bool {
+	for address := range view.Terminals {
+		if isLocalTerminal(address) {
+			return true
+		}
+	}
+	return false
 }
 
 // hintedAt reports whether the session's hook hint names the local terminal at
@@ -483,10 +506,14 @@ func (d *Daemon) applyOwnedRuns(res ownedPass) {
 	o := &d.owned
 	failed := res.err != nil && len(res.runs) == 0
 	incomplete := res.err != nil
+	var partial error
 	seen, answered := make(map[string]bool), make(map[ownedTerminal]bool)
 	for _, run := range res.runs {
 		if run.Handle == "" { // Unreadable, or it changed during the check.
 			incomplete = true
+			if res.err == nil {
+				partial = errors.New(run.Reason) // A fixed, path-free text.
+			}
 			continue
 		}
 		seen[run.Handle] = true
@@ -498,7 +525,10 @@ func (d *Daemon) applyOwnedRuns(res ownedPass) {
 	if res.epoch != o.view.Epoch {
 		return
 	}
-	o.incomplete = incomplete
+	logOnce(&o.partialErr, partial, "herdr-owned: some owned runs could not be checked: %v")
+	// A later pass of the same epoch looks only at other terminals, so it cannot
+	// clear what an earlier one missed. o.epoch still names the last applied one.
+	o.incomplete = incomplete || o.incomplete && o.epoch == res.epoch
 	if failed {
 		// Nothing was learned, so a row held over a resync has no proof left.
 		for _, e := range o.runs {

@@ -55,6 +55,9 @@ type ownedWorld struct {
 	// storeErr fails the listing after it ran, dropRows also empties it.
 	storeErr error
 	dropRows bool
+	// changedRow adds the row of a record that changed while it was checked: it
+	// has no handle, and the listing no error.
+	changedRow bool
 	// unreachable is the address whose Core get fails to reach Core.
 	unreachable string
 }
@@ -113,6 +116,9 @@ func newOwnedWorld(t *testing.T) *ownedWorld {
 		runs, err := w.store.OwnedAt(ctx, probe)
 		if w.dropRows {
 			runs = nil
+		}
+		if w.changedRow {
+			runs = append(runs, refinerun.OwnedRun{Reason: "the record changed while it was checked"})
 		}
 		return runs, errors.Join(err, w.storeErr)
 	}
@@ -236,6 +242,14 @@ func (w *ownedWorld) want(step, owned, window string, sum watch.StatusSummary) w
 		w.t.Fatalf("%s: windows %+v, summary %+v; want one %q (%s) row and %+v", step, snap.Windows, snap.Summary, owned, window, sum)
 	}
 	return snap.Windows[0]
+}
+
+// wantIncomplete asserts what the snapshot says about missing owned runs.
+func (w *ownedWorld) wantIncomplete(step string, want bool) {
+	w.t.Helper()
+	if got := w.d.buildSnapshot().OwnedIncomplete; got != want {
+		w.t.Errorf("%s: snapshot ownedIncomplete = %v, want %v", step, got, want)
+	}
 }
 
 // wantNone asserts the snapshot has no window and an empty summary.
@@ -515,11 +529,13 @@ func TestOwnedRun_TimedOutPassIsAFailureAndIsRepeatedInTheSameEpoch(t *testing.T
 	}
 	w.observe()
 	w.wantNone("timed out")
+	w.wantIncomplete("timed out", true)
 	w.d.runOffLoop = inline
 	w.clock = w.clock.Add(ownedRetry)
 	w.d.runSweep()
 	w.drain()
 	w.want("repeated", "working", "running", oneRunning)
+	w.wantIncomplete("repeated", false)
 }
 
 func TestOwnedRun_StaleOrGoneTerminalRemovesTheRowAtOnce(t *testing.T) {
@@ -583,18 +599,115 @@ func TestOwnedRun_StoreFailuresAreLoggedOnceAndRetriedLater(t *testing.T) {
 		t.Fatalf("log lines = %d, passes = %d; want one line for two failed passes", n, w.coreGets(l.address))
 	}
 	w.wantNone("store down")
+	w.wantIncomplete("store down", true)
+	if wire := snapshotJSON(t, w.d); strings.Contains(wire, "lock unavailable") {
+		t.Errorf("the store's error text reached the socket: %s", wire)
+	}
 
 	// One unreadable record hides neither the verified run nor the gap.
 	w.storeErr, w.dropRows = nil, false
-	if err := os.WriteFile(filepath.Join(w.dir, strings.Repeat("a", 64)+".json"), []byte("not json"), 0o600); err != nil {
+	bad := filepath.Join(w.dir, strings.Repeat("a", 64)+".json")
+	if err := os.WriteFile(bad, []byte("not json"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	w.clock = w.clock.Add(ownedRetry)
 	w.observe()
 	w.want("partial listing", "working", "running", oneRunning)
-	if !w.d.owned.incomplete {
-		t.Error("an unreadable record left the owned set marked complete")
+	w.wantIncomplete("partial listing", true)
+
+	// The verified terminal is settled, so only a new epoch looks again.
+	if err := os.Remove(bad); err != nil {
+		t.Fatal(err)
 	}
+	w.clock = w.clock.Add(ownedRetry)
+	w.view.Epoch++
+	w.observe()
+	w.want("complete again", "working", "running", oneRunning)
+	w.wantIncomplete("complete again", false)
+}
+
+// A later check of the same epoch looks only at other terminals, so it says
+// nothing about the record an earlier one missed.
+func TestOwnedRun_LaterCheckOfTheSameEpochKeepsIncomplete(t *testing.T) {
+	w := newOwnedWorld(t)
+	logs := captureLog(t)
+	first := w.launch(42, refinerun.WorkflowRefine)
+	w.changedRow = true
+	w.observe()
+	w.wantIncomplete("partial check", true)
+
+	w.clock = w.clock.Add(ownedRetry)
+	w.view.Epoch++
+	w.observe()
+	want := "herdr-owned: some owned runs could not be checked: the record changed while it was checked"
+	if n := len(linesContaining(logs.String(), want)); n != 1 {
+		t.Errorf("logs = %q, want the reason once over two partial checks", logs.String())
+	}
+
+	w.changedRow = false
+	second := w.launch(43, refinerun.WorkflowImplement)
+	w.clock = w.clock.Add(ownedRetry)
+	w.observe()
+	if a, b := w.coreGets(first.address), w.coreGets(second.address); a != 0 || b != 1 {
+		t.Fatalf("Core gets = %d and %d, want a check of the new terminal only", a, b)
+	}
+	w.wantIncomplete("a narrow check of the same epoch", true)
+
+	w.view.Epoch++
+	w.observe()
+	w.wantIncomplete("a complete check of a new epoch", false)
+}
+
+// An owned run needs a local terminal, so without one there is nothing to miss
+// and no further pass that would clear the flag.
+func TestOwnedRun_IncompleteClearsOnACurrentViewWithoutALocalTerminal(t *testing.T) {
+	failing := func(t *testing.T) (*ownedWorld, ownedLaunch) {
+		t.Helper()
+		w := newOwnedWorld(t)
+		l := w.launch(42, refinerun.WorkflowRefine)
+		w.storeErr, w.dropRows = errors.New("lock unavailable"), true
+		return w, l
+	}
+	t.Run("the terminal goes after the failed check", func(t *testing.T) {
+		w, l := failing(t)
+		w.observe()
+		w.wantIncomplete("failed check", true)
+
+		// A remote terminal is never owned, so it cannot keep the flag set.
+		term := w.view.Terminals[l.address]
+		delete(w.view.Terminals, l.address)
+		term.Address = "box/" + l.address
+		w.view.Terminals[term.Address] = term
+		w.view.Stale = true
+		w.observe()
+		w.wantIncomplete("a stale view proves nothing", true)
+
+		w.view.Stale = false
+		w.view.Epoch++
+		w.observe()
+		w.wantIncomplete("a current view with no local terminal", false)
+	})
+	t.Run("the terminal goes before the failed check is applied", func(t *testing.T) {
+		w, l := failing(t)
+		w.d.applyHerdr(w.snapshotOf()) // Failed, not applied yet.
+		delete(w.view.Terminals, l.address)
+		w.d.applyHerdr(w.snapshotOf())
+		w.drain()
+		w.wantIncomplete("applied without a local terminal", false)
+	})
+}
+
+func TestOwnedRun_FailedCheckFromAnEarlierEpochDoesNotSetIncomplete(t *testing.T) {
+	w := newOwnedWorld(t)
+	w.launch(42, refinerun.WorkflowRefine)
+	w.storeErr, w.dropRows = errors.New("lock unavailable"), true
+	w.d.applyHerdr(w.snapshotOf()) // Failed under epoch 1, not applied yet.
+	w.storeErr, w.dropRows = nil, false
+	w.view.Epoch++
+	w.d.applyHerdr(w.snapshotOf())
+
+	w.d.applyOwned(<-w.d.owned.results)
+	w.wantIncomplete("a failed check from the previous epoch", false)
 }
 
 func TestInstallHostSeams_WiresOwnedRunsOutsideASandboxOnly(t *testing.T) {

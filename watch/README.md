@@ -6767,6 +6767,18 @@ Ticket failures, planning escalations, missing dispatch sessions and missing
 babysit targets appear under `alerts`. Those rows have no agent process to
 stop. Watch can reconstruct them from GitHub and local checks after a reboot.
 
+When the daemon could not read every launch record of its Herdr runs (the
+snapshot's [`ownedIncomplete`](#consuming-status-from-your-own-tool)), this line
+follows the session rows and their hints:
+
+```text
+owned Herdr runs: some may be missing (launch records could not be read)
+```
+
+With no session to list, the report then has no `sessions: none` line, because
+there may be runs it cannot see. The exit code stays 0. The daemon log has the
+reason.
+
 ```console
 $ cenci status
 daemon: running (pid 12345)
@@ -7287,6 +7299,16 @@ one entry for each pending or blocked PR (a recovered PR is only counted) with `
 `pr` (a string), `outcome` (`pending` or `blocked`), a fixed `reason` and a `nextAction`.
 `stale` is `true` only when the last scan failed, timed out or has run past its
 five-minute bound, and the rest of the object is then the scan before it.
+
+The optional top-level boolean `ownedIncomplete` is `true` when a check of the daemon's
+Herdr launch records could not read all of them: the store failed, the check timed out, or
+a record was unreadable or changed while it was checked. It normally stays until a complete
+check of a new Core epoch. Owned runs may be missing from `windows` meanwhile, so do not
+read the list as "no other runs". An absent key does not prove the list is complete: it is
+also absent before the first check, from an older daemon and from a daemon inside a
+sandbox.
+[Observing Herdr Core](docs/herdr-observation.md#owned-runs-in-the-daemon) lists when it
+clears and what else it does not cover.
 
 ## How it works
 

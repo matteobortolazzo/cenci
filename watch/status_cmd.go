@@ -113,7 +113,7 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 		display := status.ForDisplay(snap)
 		if len(display.Windows) != 0 {
 			fmt.Fprintf(&b, "sessions (%d):\n", len(display.Windows))
-		} else if display.Herdr == nil {
+		} else if display.Herdr == nil && !snap.OwnedIncomplete {
 			b.WriteString("sessions: none\n")
 		}
 		unprovenCodex := false
@@ -129,6 +129,9 @@ func renderHumanStatus(info daemon.StatusInfo, socketPath string) string {
 		}
 		if unprovenCodex && runtime.GOOS == "linux" {
 			b.WriteString("For automatic pane detection in a new tmux session, launch 'codex --no-daemon'.\n")
+		}
+		if snap.OwnedIncomplete {
+			b.WriteString("owned Herdr runs: some may be missing (launch records could not be read)\n")
 		}
 		if display.Herdr != nil {
 			renderHerdr(&b, display, now)

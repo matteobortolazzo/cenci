@@ -150,9 +150,11 @@ All consumers:
 
 **Status** is read-only: use `List`, or `Owned` for schema 3 Herdr runs. Show
 `active` only for `verified`. Keep unreadable records as `unknown` rows. A store
-error means the answer is unknown, even with an empty list, never "no runs". `Owned`
-rows carry the launch ID, so they stay in process: never log them or send that ID
-over the daemon socket.
+error means the answer is unknown, even with an empty list, never "no runs". A
+reader of the daemon's snapshot sees a store error as `ownedIncomplete`
+([when it is set](herdr-observation.md#owned-runs-in-the-daemon)). Dispatch does
+not read that field yet (#2053). `Owned` rows carry the launch ID, so they stay in
+process: never log them or send that ID over the daemon socket.
 
 **Dispatch (#1681)** launches only through Reserve, spawn, then Confirm or Release,
 and only on `fresh`. `starting`, `active` and `unknown` all hold the ticket. Release

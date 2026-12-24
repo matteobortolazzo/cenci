@@ -213,6 +213,54 @@ func TestDispatchState_StalledWireShape(t *testing.T) {
 	}
 }
 
+// -- StateSnapshot.OwnedIncomplete (#2062) ----------------------------------
+
+// The ownedIncomplete key is absent when false and exactly true when set, and a
+// line without it, as an older daemon sends, decodes to false. A unit test
+// because decoding into the same struct elsewhere cannot catch a tag or
+// omitempty typo.
+func TestStateSnapshot_OwnedIncompleteWireShape(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value bool
+		want  string // "" means the key must be absent
+	}{
+		{"a complete owned set omits the key", false, ""},
+		{"a possibly incomplete owned set says true", true, "true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data, err := json.Marshal(watch.StateSnapshot{Timestamp: "t1", OwnedIncomplete: tc.value})
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			var top map[string]json.RawMessage
+			if err := json.Unmarshal(data, &top); err != nil {
+				t.Fatalf("json.Unmarshal: %v", err)
+			}
+			if raw, present := top["ownedIncomplete"]; present != (tc.want != "") || string(raw) != tc.want {
+				t.Fatalf("snapshot = %s, want ownedIncomplete %q (empty: no key)", data, tc.want)
+			}
+			var back watch.StateSnapshot
+			if err := json.Unmarshal(data, &back); err != nil {
+				t.Fatalf("json.Unmarshal snapshot: %v", err)
+			}
+			if back.OwnedIncomplete != tc.value {
+				t.Errorf("round-tripped OwnedIncomplete = %v, want %v", back.OwnedIncomplete, tc.value)
+			}
+		})
+	}
+	t.Run("a line without the key decodes to false", func(t *testing.T) {
+		const older = `{"timestamp":"t1","windows":[],"summary":{"total":0}}`
+		var snap watch.StateSnapshot
+		if err := json.Unmarshal([]byte(older), &snap); err != nil {
+			t.Fatalf("json.Unmarshal: %v", err)
+		}
+		if snap.OwnedIncomplete || snap.Timestamp != "t1" {
+			t.Errorf("decoded = %+v, want OwnedIncomplete false and the other fields kept", snap)
+		}
+	})
+}
+
 // -- StateSnapshot.BabysitRecovery (#1850) ----------------------------------
 
 // P15: the babysitRecovery object carries the three counts and one entry per pending
