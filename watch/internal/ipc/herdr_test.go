@@ -244,6 +244,54 @@ func TestServerPreservesFullLocalLine(t *testing.T) {
 	}
 }
 
+// An oversize local line gives way in stages (#1907): the display hints, then an
+// owned entry's descriptive fields, and only then the entry. The marker never
+// leaves without its entry, because an unmarked row would take a worker slot.
+func TestServerOversizeLocalLineStripsOwnedFieldsBeforeTheEntry(t *testing.T) {
+	ordinary := WindowState{WindowName: "1-local", Status: "running", HerdrTerminal: "t1"}
+	owned := WindowState{
+		WindowName: "42-refine", Status: "need-input", Agent: "claude", HerdrTerminal: "t2",
+		Owned: watch.OwnedHerdr, OwnedStatus: "waiting for input", Workflow: "refine",
+		Model: "opus", RepoKey: strings.Repeat("a", 32),
+	}
+	hinted, bare := ordinary, owned
+	hinted.HerdrTerminal, bare.HerdrTerminal = "", ""
+	marked := bare
+	marked.OwnedStatus, marked.Workflow, marked.Model, marked.RepoKey = "", "", "", ""
+	summary := StatusSummary{Total: 2, Running: 1, NeedInput: 1}
+	for _, tt := range []struct {
+		name string
+		want []WindowState
+	}{
+		{"display hints first", []WindowState{hinted, bare}},
+		{"then the owned fields", []WindowState{hinted, marked}},
+		{"then the owned entry", []WindowState{hinted}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Pad so that this stage's line fits exactly, and so no earlier one does.
+			want := StateSnapshot{Windows: slices.Clone(tt.want), Summary: summary}
+			base, err := json.Marshal(want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want.Windows[0].TaskName = strings.Repeat("x", 65535-len(base))
+			source := []WindowState{ordinary, owned}
+			source[0].TaskName = want.Windows[0].TaskName
+			before := slices.Clone(source)
+
+			_, connect := liveBroadcast(t, StateSnapshot{Windows: source, Summary: summary})
+			got, err := connect().ReadSnapshot()
+
+			if err != nil || !reflect.DeepEqual(got, &want) {
+				t.Fatalf("wrong stage (%v): got %d windows, summary %+v, last %+v", err, len(got.Windows), got.Summary, got.Windows[len(got.Windows)-1])
+			}
+			if !reflect.DeepEqual(source, before) {
+				t.Error("broadcast mutated the source snapshot")
+			}
+		})
+	}
+}
+
 func TestServerStalledReaderDoesNotBlockOthers(t *testing.T) {
 	srv, connect := liveBroadcast(t, StateSnapshot{Timestamp: "start"})
 	slow, fast := connect(), connect()

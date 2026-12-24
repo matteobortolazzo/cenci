@@ -100,6 +100,19 @@ func helperPriority(status string) int {
 	}
 }
 
+// terminalApp is the client of a terminal: the one the report names, else the one
+// in its foreground, else the one it was started as; "" when nothing says.
+func terminalApp(t herdr.ObservedTerminal, r *herdr.Report) string {
+	var reported, foreground string
+	if r != nil {
+		reported = r.App
+	}
+	if t.Foreground != nil {
+		foreground = t.Foreground.Name
+	}
+	return cmp.Or(reported, foreground, t.Template, t.Labels.Agent)
+}
+
 func appendProgram(rows []watch.HerdrAgent, machine string, t herdr.ObservedTerminal, offline bool) []watch.HerdrAgent {
 	var foreground string
 	var pid uint32
@@ -114,7 +127,7 @@ func appendProgram(rows []watch.HerdrAgent, machine string, t herdr.ObservedTerm
 	}
 	stale := offline || t.State != "live"
 	add := func(r herdr.Report, record string) {
-		agent := cmp.Or(r.App, foreground, t.Template, t.Labels.Agent, "agent")
+		agent := cmp.Or(terminalApp(t, &r), "agent")
 		name := cmp.Or(t.Labels.Cenci, t.Name, agent)
 		if record != "" {
 			name = agent

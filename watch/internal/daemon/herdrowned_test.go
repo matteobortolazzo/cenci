@@ -1,0 +1,831 @@
+package daemon
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
+)
+
+// -- the owned world: a real record store over fake Core and process probes ------
+
+const (
+	ownedRepo = "Acme/Widget"
+	// ownedRepoKey is the first 16 bytes of SHA-256("acme/widget"), the digest
+	// `cenci run` puts in a terminal's cenci.repo label.
+	ownedRepoKey = "b9d71e86eeaf925dc66a0442191b4200"
+	ownedCore    = "/private/secret.sock"
+)
+
+// ownedWorld is one Core with its terminals, the store of launch records and the
+// daemon that joins them. Off-loop passes run inline; drain applies their results.
+type ownedWorld struct {
+	t     *testing.T
+	d     *Daemon
+	dir   string
+	store *refinerun.Store
+	view  herdr.Observation
+	clock time.Time
+
+	mu sync.Mutex
+	// core is what a Core get answers, gets how often it was asked per address.
+	core map[string]herdr.Terminal
+	gets map[string]int
+	// dead launches have no process left; restarted pids have another start time.
+	dead      map[string]bool
+	restarted map[int]bool
+	// storeErr fails the listing after it ran, dropRows also empties it.
+	storeErr error
+	dropRows bool
+}
+
+// ownedLaunch is one placed run.
+type ownedLaunch struct {
+	key      refinerun.Key
+	address  string
+	launchID string
+	pid      int
+}
+
+func newOwnedWorld(t *testing.T) *ownedWorld {
+	t.Helper()
+	isolateModelSwitchEnv(t)
+	w := &ownedWorld{
+		t: t, d: newTestDaemon(&tmuxtest.MockClient{}), dir: filepath.Join(t.TempDir(), "refine-runs"),
+		clock: time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC),
+		core:  map[string]herdr.Terminal{}, gets: map[string]int{}, dead: map[string]bool{}, restarted: map[int]bool{},
+		view: herdr.Observation{
+			Endpoint: ownedCore, Epoch: 1, Updated: time.Now().UTC(),
+			Machines:  map[string]herdr.Machine{"": {ID: "secret-host", State: "connected"}, "box": {Name: "box", ID: "secret-peer", State: "connected"}},
+			Terminals: map[string]herdr.ObservedTerminal{},
+		},
+	}
+	w.store = refinerun.New(w.dir, refinerun.Options{Seams: refinerun.Seams{
+		Process: func(int) (string, bool) { return "1000", true },
+		Terminal: func(_ context.Context, target string) (herdr.Terminal, herdr.Result) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			w.gets[target]++
+			term, ok := w.core[target]
+			if !ok {
+				return herdr.Terminal{}, herdr.Absent
+			}
+			return term, herdr.Present
+		},
+		HostProcess: func(pid int) refinerun.HostState {
+			return refinerun.HostState{Start: ownedStart(pid), Instance: ctlInstance}
+		},
+		LaunchProcesses: func(_ context.Context, _, _, id string) ([]sandbox.ProcTarget, error) {
+			w.mu.Lock()
+			defer w.mu.Unlock()
+			if w.dead[id] {
+				return nil, nil
+			}
+			return make([]sandbox.ProcTarget, 1), nil
+		},
+		Now: func() time.Time { return w.clock },
+	}})
+	w.d.now = func() time.Time { return w.clock }
+	w.d.owned.list = func(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error) {
+		runs, err := w.store.OwnedAt(ctx, probe)
+		if w.dropRows {
+			runs = nil
+		}
+		return runs, errors.Join(err, w.storeErr)
+	}
+	w.d.owned.sameProcess = func(pid int, start string) bool {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return !w.restarted[pid] && start == ownedStart(pid)
+	}
+	return w
+}
+
+func ownedStart(pid int) string { return fmt.Sprintf("%d@%s", pid, ctlBootID) }
+
+// reserve starts a launch: its terminal exists, its record has no address yet.
+// The returned func confirms the placement, as `cenci run` does after the spawn.
+func (w *ownedWorld) reserve(n int, workflow string) (ownedLaunch, func()) {
+	w.t.Helper()
+	l := ownedLaunch{
+		key: refinerun.Key{Repo: ownedRepo, Issue: n, Workflow: workflow}, address: fmt.Sprintf("t%d", n),
+		launchID: fmt.Sprintf("%032x", 0xd1d1d1d1d1d1+n), pid: 5000 + n,
+	}
+	name := l.key.TerminalName()
+	res, err := w.store.Reserve(w.t.Context(), l.key, refinerun.Launch{
+		LauncherPID: 4242, LauncherStart: "1000", Backend: refinerun.BackendHerdr, LaunchID: l.launchID, Name: name,
+	})
+	if err != nil || res.State != refinerun.Fresh {
+		w.t.Fatalf("Reserve: %+v, %v", res, err)
+	}
+	w.mu.Lock()
+	w.core[l.address] = herdr.Terminal{Address: l.address, Name: name, CreatedMs: ctlCreatedMs, Pid: l.pid, State: "live"}
+	w.mu.Unlock()
+	w.view.Terminals[l.address] = herdr.ObservedTerminal{
+		Address: l.address, Name: name, CreatedMS: ctlCreatedMs, PID: uint32(l.pid), State: "live", Reported: true,
+		Labels: herdr.Labels{Agent: "claude", Repo: ownedRepoKey}, Status: &herdr.Report{App: "claude-code", State: "working"},
+	}
+	return l, func() {
+		w.t.Helper()
+		p := refinerun.Placement{Address: l.address, Container: "claude-cenci-r-1", Runtime: "docker"}
+		if err := w.store.Confirm(l.key, l.launchID, res.Record.Generation, p); err != nil {
+			w.t.Fatalf("Confirm: %v", err)
+		}
+		w.mu.Lock()
+		clear(w.gets)
+		w.mu.Unlock()
+	}
+}
+
+func (w *ownedWorld) launch(n int, workflow string) ownedLaunch {
+	w.t.Helper()
+	l, confirm := w.reserve(n, workflow)
+	confirm()
+	return l
+}
+
+// snapshotOf is the view as Core publishes it: a value the daemon may keep.
+func (w *ownedWorld) snapshotOf() herdr.Observation {
+	v := w.view
+	v.Terminals = maps.Clone(v.Terminals)
+	return v
+}
+
+// observe publishes the view and applies every pass it led to.
+func (w *ownedWorld) observe() {
+	w.t.Helper()
+	w.d.applyHerdr(w.snapshotOf())
+	w.drain()
+}
+
+func (w *ownedWorld) drain() {
+	w.t.Helper()
+	for range 20 {
+		select {
+		case res := <-w.d.owned.results:
+			w.d.applyOwned(res)
+		default:
+			return
+		}
+	}
+	w.t.Fatal("the owned passes never settle")
+}
+
+// report publishes one terminal after change edited it.
+func (w *ownedWorld) report(address string, change func(*herdr.ObservedTerminal)) {
+	w.t.Helper()
+	term := w.view.Terminals[address]
+	change(&term)
+	w.view.Terminals[address] = term
+	w.observe()
+}
+
+func program(state string) func(*herdr.ObservedTerminal) {
+	return func(t *herdr.ObservedTerminal) { t.Status = &herdr.Report{App: "claude-code", State: state} }
+}
+
+// hook sends one raw hook event of a session in the run's terminal.
+func (w *ownedWorld) hook(l ownedLaunch, session, event, extra string) {
+	w.t.Helper()
+	newRawFeeder(w.t, w.d)(fmt.Sprintf(`{"event_type":%q,"session_id":%q,"agent":"claude","task_name":"hook-%s","herdr_terminal":%q,"herdr_scope":%q%s}`,
+		event, session, session, l.address, herdr.TerminalScope(ownedCore), extra))
+	w.drain()
+}
+
+func (w *ownedWorld) coreGets(address string) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.gets[address]
+}
+
+// ownedRows is every owned window of the daemon's snapshot.
+func (w *ownedWorld) ownedRows() []watch.WindowState {
+	return slices.DeleteFunc(w.d.buildSnapshot().Windows, func(r watch.WindowState) bool { return !r.IsOwnedRun() })
+}
+
+// want asserts the snapshot is exactly the one owned run, counted once.
+func (w *ownedWorld) want(step, owned, window string, sum watch.StatusSummary) watch.WindowState {
+	w.t.Helper()
+	snap := w.d.buildSnapshot()
+	sum.Total = 1
+	if len(snap.Windows) != 1 || snap.Windows[0].OwnedStatus != owned || snap.Windows[0].Status != window || snap.Summary != sum {
+		w.t.Fatalf("%s: windows %+v, summary %+v; want one %q (%s) row and %+v", step, snap.Windows, snap.Summary, owned, window, sum)
+	}
+	return snap.Windows[0]
+}
+
+// wantNone asserts the snapshot has no window and an empty summary.
+func (w *ownedWorld) wantNone(step string) {
+	w.t.Helper()
+	if snap := w.d.buildSnapshot(); len(snap.Windows) != 0 || snap.Summary != (watch.StatusSummary{}) {
+		w.t.Fatalf("%s: windows %+v, summary %+v; want neither", step, snap.Windows, snap.Summary)
+	}
+}
+
+var (
+	oneRunning = watch.StatusSummary{Running: 1}
+	oneWaiting = watch.StatusSummary{NeedInput: 1}
+	oneDone    = watch.StatusSummary{Done: 1}
+	oneStopped = watch.StatusSummary{Stopped: 1}
+)
+
+// -- the status table ---------------------------------------------------------
+
+// A unit test: a loop test cannot reach every evidence combination reliably.
+func TestDeriveOwned_FirstMatchingRuleWins(t *testing.T) {
+	bound := func(change func(*ownedEvidence)) ownedEvidence {
+		e := ownedEvidence{verdict: herdr.Bound, lifecycle: herdr.LifecycleLive}
+		change(&e)
+		return e
+	}
+	live := func(p herdr.Program, hook detect.Status) ownedEvidence {
+		return bound(func(e *ownedEvidence) { e.program, e.hook = p, hook })
+	}
+	ended := func(l herdr.Lifecycle, prior ownedStatus) ownedEvidence {
+		return bound(func(e *ownedEvidence) { e.lifecycle, e.prior = l, prior })
+	}
+	const none = detect.StatusUnknown
+	for _, tt := range []struct {
+		name   string
+		e      ownedEvidence
+		status string
+		window string // "" means not published
+	}{
+		{"unknown verdict", ownedEvidence{lifecycle: herdr.LifecycleLive, program: herdr.ProgramWorking}, "unknown", ""},
+		{"reverify", ownedEvidence{verdict: herdr.Reverify, lifecycle: herdr.LifecycleLive, program: herdr.ProgramWorking}, "unknown", ""},
+		{"degraded", ownedEvidence{verdict: herdr.Degraded, lifecycle: herdr.LifecycleLive, program: herdr.ProgramBlocked}, "unknown", ""},
+		{"refused", ownedEvidence{verdict: herdr.Refused, hook: detect.StatusNeedInput}, "unknown", ""},
+		{"finished after a turn", ended(herdr.LifecycleFinished, ownedTurnComplete), "turn complete", "done"},
+		{"lost after a failure", ended(herdr.LifecycleLost, ownedFailed), "failed", "failed"},
+		{"lost while working", ended(herdr.LifecycleLost, ownedWorking), "interrupted", "stopped"},
+		{"finished while waiting", ended(herdr.LifecycleFinished, ownedWaiting), "interrupted", "stopped"},
+		{"finished with nothing known", ended(herdr.LifecycleFinished, ownedUnknown), "unknown", "unknown"},
+		{"failed over a hook question", live(herdr.ProgramFailed, detect.StatusNeedInput), "failed", "failed"},
+		{"blocked over a working hook", live(herdr.ProgramBlocked, detect.StatusRunning), "waiting for input", "need-input"},
+		{"blocked helper", bound(func(e *ownedEvidence) { e.program, e.helperBlocked = herdr.ProgramWorking, true }), "waiting for input", "need-input"},
+		{"hook question over working", live(herdr.ProgramWorking, detect.StatusNeedInput), "waiting for input", "need-input"},
+		{"working over a finished hook", live(herdr.ProgramWorking, detect.StatusDone), "working", "running"},
+		{"working helper holds a finished turn", bound(func(e *ownedEvidence) { e.program, e.helperWorking = herdr.ProgramDone, true }), "working", "running"},
+		{"background tasks hold a finished turn", bound(func(e *ownedEvidence) {
+			e.program, e.hook, e.backgroundTasks = herdr.ProgramDone, detect.StatusRunning, true
+		}), "working", "running"},
+		{"hook interrupt", live(herdr.ProgramIdle, detect.StatusStopped), "interrupted", "stopped"},
+		{"hook running, program idle", live(herdr.ProgramIdle, detect.StatusRunning), "working", "running"},
+		{"hook running, nothing reported", live(herdr.ProgramNone, detect.StatusRunning), "working", "running"},
+		{"hook running, report unreadable", live(herdr.ProgramUnknown, detect.StatusRunning), "working", "running"},
+		{"program done", live(herdr.ProgramDone, none), "turn complete", "done"},
+		{"idle after a turn", bound(func(e *ownedEvidence) { e.program, e.turn = herdr.ProgramIdle, 1 }), "turn complete", "done"},
+		{"hook done", live(herdr.ProgramNone, detect.StatusDone), "turn complete", "done"},
+		{"idle before any turn", live(herdr.ProgramIdle, none), "unknown", "unknown"},
+		{"cleared", live(herdr.ProgramCleared, detect.StatusRunning), "unknown", "unknown"},
+		{"nothing reported", live(herdr.ProgramNone, none), "unknown", "unknown"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, publish := deriveOwned(tt.e)
+			if got.String() != tt.status || publish != (tt.window != "") {
+				t.Fatalf("deriveOwned = %q, publish %v; want %q, window %q", got, publish, tt.status, tt.window)
+			}
+			if publish && got.window() != tt.window {
+				t.Errorf("window status = %q, want %q", got.window(), tt.window)
+			}
+		})
+	}
+	if ownedStatus(99).String() != "unknown" || ownedWorkflowComplete.window() != "done" || ownedEscalated.window() != "escalated" {
+		t.Error("the closed set does not fail to unknown, or an overlay status has the wrong window status")
+	}
+}
+
+// -- publishing ---------------------------------------------------------------
+
+func TestOwnedRun_BoundRunAppearsOnceWithItsProvenance(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+
+	got := w.want("bound", "working", "running", oneRunning)
+	want := watch.WindowState{
+		WindowName: l.key.TerminalName(), Status: "running", Agent: "claude", HerdrTerminal: l.address,
+		Owned: watch.OwnedHerdr, OwnedStatus: "working", Workflow: "refine", RepoKey: ownedRepoKey,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("row = %+v\nwant  %+v", got, want)
+	}
+
+	// The broadcast socket is mounted into sandboxes.
+	handle := slices.Collect(maps.Keys(w.d.owned.runs))[0]
+	wire := strings.ToLower(snapshotJSON(t, w.d))
+	for name, private := range map[string]string{
+		"launch ID": l.launchID, "handle": handle, "store path": w.dir, "Core socket": ownedCore, "repository": ownedRepo, "start identity": ownedStart(l.pid),
+	} {
+		if private == "" || strings.Contains(wire, strings.ToLower(private)) {
+			t.Errorf("the %s (%q) reached the socket: %s", name, private, wire)
+		}
+	}
+}
+
+func TestOwnedRun_UnprovenTerminalsAreAbsent(t *testing.T) {
+	t.Run("unrecorded terminal", func(t *testing.T) {
+		w := newOwnedWorld(t)
+		l := w.launch(42, refinerun.WorkflowRefine)
+		// Another terminal claims the same run by name and labels.
+		term := w.view.Terminals[l.address]
+		delete(w.view.Terminals, l.address)
+		term.Address, term.CreatedMS = "t7", term.CreatedMS+1
+		w.view.Terminals["t7"] = term
+		w.observe()
+		w.wantNone("unrecorded")
+	})
+	t.Run("failed verification", func(t *testing.T) {
+		w := newOwnedWorld(t)
+		l := w.launch(42, refinerun.WorkflowRefine)
+		w.dead[l.launchID] = true
+		logs := captureLog(t)
+		w.observe()
+		w.wantNone("unverified")
+		if w.coreGets(l.address) != 1 {
+			t.Errorf("Core gets = %d, want the one failed verification", w.coreGets(l.address))
+		}
+		w.view.Epoch++
+		w.observe()
+		if n := len(linesContaining(logs.String(), "herdr-owned: a run is not verified")); n != 1 || strings.Contains(logs.String(), l.launchID) {
+			t.Errorf("logs = %q, want the reason once", logs.String())
+		}
+	})
+	t.Run("remote address", func(t *testing.T) {
+		w := newOwnedWorld(t)
+		l := w.launch(42, refinerun.WorkflowRefine)
+		term := w.view.Terminals[l.address]
+		delete(w.view.Terminals, l.address)
+		term.Address = "box/" + l.address
+		w.view.Terminals[term.Address] = term
+		w.observe()
+		w.wantNone("remote")
+		if w.coreGets(l.address) != 0 {
+			t.Error("a remote terminal led to a verification")
+		}
+	})
+}
+
+// The daemon loop and its socket: reads are free, and the production runner
+// publishes without a second observation.
+func TestOwnedRun_SnapshotReadsNeverInspectCore(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	path := shortSocketPath(t)
+	srv, err := ipc.NewServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go srv.Accept(t.Context())
+	updates := make(chan herdr.Observation, 1)
+	w.d.cfg.SweepInterval = time.Millisecond
+	w.d.runOffLoop = w.d.runInGoroutine
+	w.d.ipc, w.d.herdrEvents = srv, updates
+	startLoop(t, w.d)
+	updates <- w.snapshotOf()
+	awaitSnapshot(t, path, "the owned run", func(s *watch.StateSnapshot) bool { return len(s.Windows) == 1 && s.Windows[0].IsOwnedRun() })
+	before := w.coreGets(l.address)
+
+	for range 100 {
+		if snap := readLatestSnapshot(path); snap == nil || len(snap.Windows) != 1 || snap.Summary.Running != 1 {
+			t.Fatalf("snapshot = %+v, want the owned run", snap)
+		}
+	}
+
+	if after := w.coreGets(l.address); before != 1 || after != before {
+		t.Errorf("Core gets = %d before and %d after 100 reads, want 1 and 1", before, after)
+	}
+}
+
+// -- verification -------------------------------------------------------------
+
+func TestOwnedRun_VerifiedOncePerEpochIncludingALaterRun(t *testing.T) {
+	w := newOwnedWorld(t)
+	first := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(first.address, program("blocked"))
+	w.report(first.address, program("working"))
+	if n := w.coreGets(first.address); n != 1 {
+		t.Fatalf("Core gets in one epoch = %d, want 1", n)
+	}
+
+	// The second run's agent reports before its launcher confirmed the record.
+	second, confirm := w.reserve(43, refinerun.WorkflowImplement)
+	w.observe()
+	if rows := w.ownedRows(); len(rows) != 1 {
+		t.Fatalf("a reserved run was published: %+v", rows)
+	}
+	confirm()
+	w.clock = w.clock.Add(ownedPendingRetry)
+	w.d.runSweep()
+	w.drain()
+	if rows := w.ownedRows(); len(rows) != 2 {
+		t.Fatalf("owned rows = %+v, want both runs", rows)
+	}
+	w.clock = w.clock.Add(time.Hour)
+	w.observe()
+	if a, b := w.coreGets(first.address), w.coreGets(second.address); a != 0 || b != 1 {
+		t.Errorf("Core gets after the second launch = %d and %d, want 0 and 1", a, b)
+	}
+
+	w.view.Epoch++
+	w.observe()
+	if a, b := w.coreGets(first.address), w.coreGets(second.address); a != 1 || b != 2 {
+		t.Errorf("Core gets after a new epoch = %d and %d, want one more each", a, b)
+	}
+}
+
+func TestOwnedRun_ReconnectDuringVerificationDoesNotPublish(t *testing.T) {
+	w := newOwnedWorld(t)
+	w.launch(42, refinerun.WorkflowRefine)
+	w.d.applyHerdr(w.snapshotOf()) // Verified under epoch 1, not applied yet.
+	w.view.Epoch++
+	w.d.applyHerdr(w.snapshotOf())
+
+	w.d.applyOwned(<-w.d.owned.results)
+	w.wantNone("a verification from the previous epoch")
+
+	w.drain()
+	w.want("verified again", "working", "running", oneRunning)
+}
+
+func TestOwnedRun_ResyncKeepsTheRowUntilItsPassIsApplied(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		since func(*ownedWorld, ownedLaunch)
+		stays bool
+	}{
+		{"verified again", func(*ownedWorld, ownedLaunch) {}, true},
+		{"no longer verified", func(w *ownedWorld, l ownedLaunch) { w.dead[l.launchID] = true }, false},
+		{"pass failed", func(w *ownedWorld, _ ownedLaunch) { w.storeErr, w.dropRows = errors.New("lock unavailable"), true }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newOwnedWorld(t)
+			l := w.launch(42, refinerun.WorkflowRefine)
+			w.report(l.address, program("blocked"))
+			tt.since(w, l)
+			w.view.Epoch++
+			w.d.applyHerdr(w.snapshotOf())
+			w.want("while the resync is verified", "waiting for input", "need-input", oneWaiting)
+			w.drain()
+			if tt.stays {
+				w.want("after the pass", "waiting for input", "need-input", oneWaiting)
+			} else {
+				w.wantNone("after the pass")
+			}
+		})
+	}
+}
+
+// A pass that ran out of time judged nothing: the store answers it with unproven
+// runs, which must not settle them for the whole epoch.
+func TestOwnedRun_TimedOutPassIsAFailureAndIsRepeatedInTheSameEpoch(t *testing.T) {
+	w := newOwnedWorld(t)
+	w.launch(42, refinerun.WorkflowRefine)
+	inline := w.d.runOffLoop
+	w.d.runOffLoop = func(_ time.Duration, fn func(context.Context)) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		fn(ctx)
+	}
+	w.observe()
+	w.wantNone("timed out")
+	w.d.runOffLoop = inline
+	w.clock = w.clock.Add(ownedRetry)
+	w.d.runSweep()
+	w.drain()
+	w.want("repeated", "working", "running", oneRunning)
+}
+
+func TestOwnedRun_StaleOrGoneTerminalRemovesTheRowAtOnce(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.view.Stale = true
+	w.d.applyHerdr(w.snapshotOf())
+	w.wantNone("stale view")
+
+	// Coming back from an outage holds nothing: the row needs a new pass.
+	w.view.Stale = false
+	w.view.Epoch++
+	w.d.applyHerdr(w.snapshotOf())
+	w.wantNone("reconnected, not verified")
+	w.drain()
+	w.want("verified", "working", "running", oneRunning)
+
+	delete(w.view.Terminals, l.address)
+	w.d.applyHerdr(w.snapshotOf())
+	w.wantNone("removed terminal")
+}
+
+func TestOwnedRun_SamePidWithAnotherStartIsNeverPublished(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.restarted[l.pid] = true
+	logs := captureLog(t)
+	w.observe()
+	w.wantNone("never published")
+	w.clock = w.clock.Add(ownedRetry)
+	w.report(l.address, program("blocked"))
+	w.wantNone("another report")
+	if n := len(linesContaining(logs.String(), "herdr-owned: a run's start check failed")); n != 1 {
+		t.Errorf("logs = %q, want the failed check once", logs.String())
+	}
+
+	// The same holds for a run that was published before.
+	w.restarted[l.pid] = false
+	w.clock = w.clock.Add(ownedRetry)
+	w.observe()
+	w.want("control", "waiting for input", "need-input", oneWaiting)
+	w.restarted[l.pid] = true
+	w.report(l.address, program("working"))
+	w.wantNone("restarted later")
+}
+
+func TestOwnedRun_StoreFailuresAreLoggedOnceAndRetriedLater(t *testing.T) {
+	w := newOwnedWorld(t)
+	logs := captureLog(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.storeErr, w.dropRows = errors.New("lock unavailable"), true
+	w.observe()
+	w.observe()
+	if n := w.coreGets(l.address); n != 1 {
+		t.Fatalf("passes right after a failure = %d, want no retry yet", n)
+	}
+	w.clock = w.clock.Add(ownedRetry)
+	w.observe()
+	if n := len(linesContaining(logs.String(), "herdr-owned:")); n != 1 || w.coreGets(l.address) != 2 {
+		t.Fatalf("log lines = %d, passes = %d; want one line for two failed passes", n, w.coreGets(l.address))
+	}
+	w.wantNone("store down")
+
+	// One unreadable record hides neither the verified run nor the gap.
+	w.storeErr, w.dropRows = nil, false
+	if err := os.WriteFile(filepath.Join(w.dir, strings.Repeat("a", 64)+".json"), []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	w.clock = w.clock.Add(ownedRetry)
+	w.observe()
+	w.want("partial listing", "working", "running", oneRunning)
+	if !w.d.owned.incomplete {
+		t.Error("an unreadable record left the owned set marked complete")
+	}
+}
+
+func TestInstallHostSeams_WiresOwnedRunsOutsideASandboxOnly(t *testing.T) {
+	for _, inSandbox := range []string{"", "1"} {
+		t.Setenv("XDG_STATE_HOME", t.TempDir())
+		t.Setenv("CENCI_SANDBOX", inSandbox)
+		d := newTestDaemon(&tmuxtest.MockClient{})
+		if d.owned.list != nil || d.owned.sameProcess != nil {
+			t.Fatal("newDaemon wired the host's launch records")
+		}
+		d.installHostSeams(nil)
+		if wired := d.owned.list != nil && d.owned.sameProcess != nil; wired != (inSandbox == "") {
+			t.Fatalf("CENCI_SANDBOX=%q: wired = %v", inSandbox, wired)
+		}
+		if d.owned.list != nil {
+			if runs, err := d.owned.list(t.Context(), func(refinerun.OwnedRun) bool { return true }); err != nil || len(runs) != 0 {
+				t.Errorf("an absent store = %v, %v; want no runs", runs, err)
+			}
+		}
+	}
+}
+
+// -- attention ----------------------------------------------------------------
+
+func TestOwnedRun_AttentionFollowsQuestionAnswerResumeRestartAndChildren(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	// An older client: Core sees only the wrapper's idle, hooks say the rest.
+	w.report(l.address, program("idle"))
+	w.hook(l, "s1", "UserPromptSubmit", "")
+	w.want("prompt", "working", "running", oneRunning)
+	w.hook(l, "s1", "PreToolUse", `,"tool_name":"AskUserQuestion"`)
+	w.want("question", "waiting for input", "need-input", oneWaiting)
+	w.hook(l, "s1", "Stop", `,"agent_id":"child"`)
+	w.want("a child finished", "waiting for input", "need-input", oneWaiting)
+	w.hook(l, "s1", "PostToolUse", `,"tool_name":"AskUserQuestion"`)
+	w.want("answer", "working", "running", oneRunning)
+	w.hook(l, "s1", "Interrupt", "")
+	w.want("interrupt", "interrupted", "stopped", oneStopped)
+	w.hook(l, "s1", "UserPromptSubmit", "")
+	w.want("resume", "working", "running", oneRunning)
+	w.hook(l, "s1", "Stop", `,"background_tasks_active":true`)
+	w.want("background tasks", "working", "running", oneRunning)
+	w.hook(l, "s1", "Stop", "")
+	w.want("turn over", "turn complete", "done", oneDone)
+
+	// Core alone: a finished helper never ends its parent's turn.
+	w.report(l.address, func(t *herdr.ObservedTerminal) {
+		program("working")(t)
+		t.Records = herdr.Records{"child": {App: "claude-code", State: "done"}}
+	})
+	w.want("helper done, parent working", "working", "running", oneRunning)
+
+	// The client restarts with a question open. Its session never ended.
+	w.report(l.address, program("idle"))
+	w.hook(l, "s1", "PreToolUse", `,"tool_name":"AskUserQuestion"`)
+	w.want("open question", "waiting for input", "need-input", oneWaiting)
+	w.report(l.address, func(t *herdr.ObservedTerminal) { t.Foreground = &herdr.Process{Name: "claude", PID: 99} })
+	w.want("restarted client", "unknown", "unknown", watch.StatusSummary{})
+	w.clock = w.clock.Add(time.Second)
+	w.hook(l, "s2", "UserPromptSubmit", "")
+	if row := w.want("its new session", "working", "running", oneRunning); row.TaskName != "hook-s2" {
+		t.Errorf("task name = %q, want the new session's", row.TaskName)
+	}
+	w.hook(l, "s2", "SessionEnd", "")
+	w.want("session over", "unknown", "unknown", watch.StatusSummary{})
+}
+
+func TestOwnedRun_EndedTerminalKeepsItsOutcome(t *testing.T) {
+	for state, want := range map[string]struct {
+		owned, window string
+		sum           watch.StatusSummary
+	}{
+		"working": {"interrupted", "stopped", oneStopped},
+		"done":    {"turn complete", "done", oneDone},
+		"failed":  {"failed", "failed", watch.StatusSummary{Failed: 1}},
+	} {
+		for _, ended := range []string{"finished", "lost"} {
+			t.Run(state+" then "+ended, func(t *testing.T) {
+				w := newOwnedWorld(t)
+				l := w.launch(42, refinerun.WorkflowRefine)
+				w.observe()
+				w.report(l.address, program(state))
+				term := w.core[l.address]
+				term.State = ended
+				w.core[l.address] = term
+				w.report(l.address, func(t *herdr.ObservedTerminal) { t.State = ended })
+				w.want("ended", want.owned, want.window, want.sum)
+				w.view.Epoch++
+				w.observe()
+				w.want("after a resync", want.owned, want.window, want.sum)
+				w.view.Stale = true
+				w.observe()
+				w.wantNone("stale view")
+				w.view.Stale = false
+				w.view.Epoch++
+				w.observe()
+				w.want("after the outage", want.owned, want.window, want.sum)
+			})
+		}
+	}
+}
+
+// A second client, or a forged hint, never clears another session's wait.
+func TestOwnedRun_AnyLinkedSessionKeepsItsAttention(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(l.address, program("idle"))
+	w.hook(l, "s1", "PreToolUse", `,"tool_name":"AskUserQuestion"`)
+	w.clock = w.clock.Add(time.Second)
+	w.hook(l, "s2", "UserPromptSubmit", "")
+	w.want("older session waiting", "waiting for input", "need-input", oneWaiting)
+	w.hook(l, "s1", "Stop", `,"background_tasks_active":true`)
+	w.hook(l, "s2", "Stop", "")
+	w.want("older session's tasks", "working", "running", oneRunning)
+}
+
+// P16(1): after the run's process ended, Core keeps the tab open with a shell.
+func TestOwnedRun_KeptShellIsFinishedWorkAndNeverALiveAgent(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.hook(l, "s1", "UserPromptSubmit", "")
+	w.want("control", "working", "running", oneRunning)
+	before := storeFiles(t, w.dir)
+	kept := func() bool {
+		runs := slices.Collect(maps.Values(w.d.owned.runs))
+		return len(runs) == 1 && runs[0].keptShell && !runs[0].published
+	}
+
+	w.report(l.address, func(t *herdr.ObservedTerminal) { t.PID++ })
+	w.wantNone("kept shell")
+	if !kept() {
+		t.Fatalf("no kept shell evidence: %+v", w.d.owned.runs)
+	}
+	// The reopened shell ends too: the dead run stays over, before and after a resync.
+	shellEnds := func(step string) {
+		t.Helper()
+		shell, core := w.view.Terminals[l.address], w.core[l.address]
+		w.core[l.address] = herdr.Terminal{Address: l.address, Name: core.Name, CreatedMs: ctlCreatedMs, State: "finished"}
+		w.report(l.address, func(t *herdr.ObservedTerminal) { t.State, t.PID, t.Status = "finished", 0, nil })
+		w.wantNone(step)
+		w.view.Epoch++
+		w.observe()
+		w.wantNone(step + ", new epoch")
+		w.core[l.address] = core
+		w.report(l.address, func(t *herdr.ObservedTerminal) { *t = shell })
+	}
+	shellEnds("shell ended")
+	w.mu.Lock()
+	w.core[l.address] = herdr.Terminal{Address: l.address, Name: l.key.TerminalName(), CreatedMs: ctlCreatedMs, Pid: l.pid + 1, State: "live"}
+	w.mu.Unlock()
+	w.view.Epoch++
+	w.observe()
+	w.wantNone("kept shell in a new epoch")
+	if !kept() || !maps.EqualFunc(before, storeFiles(t, w.dir), bytes.Equal) {
+		t.Fatal("a new epoch lost the kept shell evidence or changed the launch record")
+	}
+	shellEnds("shell ended after a resync")
+	// A later launch of the same run replaces the record.
+	for path := range before {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.view.Epoch++
+	w.observe()
+	w.wantNone("record replaced")
+
+	// A late event of the dead session stays hidden; an agent someone starts in
+	// that shell is an ordinary session, not the run.
+	w.hook(l, "s1", "Stop", "")
+	w.wantNone("late event")
+	w.hook(l, "s1", "UserPromptSubmit", "")
+	if snap := w.d.buildSnapshot(); len(snap.Windows) != 1 || snap.Windows[0].IsOwnedRun() || snap.Windows[0].TaskName != "hook-s1" {
+		t.Errorf("a resumed session in the shell = %+v, want its own row", snap.Windows)
+	}
+}
+
+func storeFiles(t *testing.T, dir string) map[string][]byte {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("no launch records in the store: %v", err)
+	}
+	files := map[string][]byte{}
+	for _, path := range paths {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[path] = data
+	}
+	return files
+}
+
+func TestOwnedRun_EscalationNeedsTheRepositoryAndThePullRequest(t *testing.T) {
+	escalated, turnDone := watch.StatusSummary{Escalated: 1}, oneDone
+	for _, tt := range []struct {
+		name, workflow, program string
+		hold                    babysit.TargetHold
+		owned, window           string
+		sum                     watch.StatusSummary
+	}{
+		{"match", refinerun.WorkflowCIRepair, "done", babysit.TargetHold{Repo: "acme/widget", PR: "42"}, "escalated", "escalated", escalated},
+		{"match over unknown", refinerun.WorkflowMergeRepair, "idle", babysit.TargetHold{Repo: ownedRepo, PR: "42"}, "escalated", "escalated", escalated},
+		{"still working", refinerun.WorkflowCIRepair, "working", babysit.TargetHold{Repo: ownedRepo, PR: "42"}, "working", "running", oneRunning},
+		{"another repository", refinerun.WorkflowCIRepair, "done", babysit.TargetHold{Repo: "acme/other", PR: "42"}, "turn complete", "done", turnDone},
+		{"another pull request", refinerun.WorkflowCIRepair, "done", babysit.TargetHold{Repo: ownedRepo, PR: "4"}, "turn complete", "done", turnDone},
+		{"an issue with that number", refinerun.WorkflowImplement, "done", babysit.TargetHold{Repo: ownedRepo, PR: "42"}, "turn complete", "done", turnDone},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newOwnedWorld(t)
+			l := w.launch(42, tt.workflow)
+			w.observe()
+			w.report(l.address, program(tt.program))
+			w.d.applyBabysitAttention(babysitScan{holds: []babysit.TargetHold{tt.hold}})
+
+			snap := w.d.buildSnapshot()
+			tt.sum.Total, tt.sum.Failed = 2, 1 // The hold keeps its own alert.
+			if row := snap.Windows[0]; row.OwnedStatus != tt.owned || row.Status != tt.window || snap.Summary != tt.sum {
+				t.Fatalf("row %+v, summary %+v; want %q and %+v", row, snap.Summary, tt.owned, tt.sum)
+			}
+		})
+	}
+}
+
+func TestOwnedRun_WorkflowCompleteComesOnlyFromItsSeam(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(l.address, program("done"))
+	w.want("seam not wired", "turn complete", "done", oneDone)
+	w.d.owned.workflowFinished = func(run refinerun.OwnedRun) bool { return run.Issue == 42 }
+	w.want("finished", "workflow complete", "done", oneDone)
+	w.report(l.address, program("working"))
+	w.want("working again", "working", "running", oneRunning)
+}

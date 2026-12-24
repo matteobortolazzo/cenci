@@ -38,7 +38,9 @@ func twoCores() herdr.Observation {
 }
 
 // Exercise the daemon loop, cached Unix socket broadcast and operational close
-// consumer together. No hook or tmux session exists for any of the observers.
+// consumer together. No hook, tmux session or launch record exists for any of the
+// observers: these pins cover unowned terminals, which stay display-only. A
+// terminal a verified record owns gets a window (herdrowned_test.go).
 func TestHerdrBroadcast(t *testing.T) {
 	dir, err := os.MkdirTemp("", "obs-")
 	if err != nil {
@@ -95,7 +97,7 @@ func TestHerdrBroadcast(t *testing.T) {
 		t.Fatalf("private Core evidence crossed IPC: %s (%v)", data, err)
 	}
 	if len(snap.Windows) != 0 || snap.Summary != (watch.StatusSummary{}) || !reflect.DeepEqual(snap.Dispatch, d.dispatch) {
-		t.Fatalf("Core changed operational state: %+v", snap)
+		t.Fatalf("unowned Core terminals changed operational state: %+v", snap)
 	}
 	killer := &fakeKiller{}
 	if state := worktreeclean.SnapshotLiveState(snap); len(state.BusyTickets) != 0 || len(state.WindowTickets) != 0 || state.SnapshotErr != nil {

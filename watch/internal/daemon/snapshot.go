@@ -48,6 +48,9 @@ func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 	}
 	entries := make([]entry, 0, len(d.sessions))
 	for key, sess := range d.sessions {
+		if d.foldedIntoOwned(key, sess) {
+			continue
+		}
 		w := ipc.WindowState{
 			TaskName: sess.TaskName,
 			Status:   sess.Status.String(),
@@ -92,9 +95,27 @@ func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 		snap.Summary.Total++
 		countStatus(&snap.Summary, sess.Status)
 	}
+	// The verified Herdr runs (#1907), each once: a linked hook session was skipped
+	// above. A failed or escalated run counts like the overlays below, and an
+	// unknown one only in the total.
+	for _, e := range d.owned.runs {
+		if !e.published {
+			continue
+		}
+		status := d.ownedOutcome(e)
+		w := d.ownedWindow(e, status)
+		entries = append(entries, entry{w: w, paneless: true, sortKey: w.WindowName + " " + w.HerdrTerminal})
+		snap.Summary.Total++
+		if status == ownedFailed || status == ownedEscalated {
+			countAttentionStatus(&snap.Summary, w.Status)
+		} else {
+			countStatus(&snap.Summary, status.session())
+		}
+	}
 
 	// tmux entries first, ordered by session:index; paneless entries after,
-	// ordered by session key for stable output. Windows sharing session:index on
+	// ordered by session key (an owned run by its terminal name) for stable
+	// output. Windows sharing session:index on
 	// different tmux servers fall back to their socket, so the order is
 	// deterministic.
 	sort.Slice(entries, func(i, j int) bool {

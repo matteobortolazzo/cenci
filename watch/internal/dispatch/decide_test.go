@@ -1216,6 +1216,18 @@ func TestDecidePaneSessionWaitingForInput_PausesEveryPickupAtTheDefaultThreshold
 	})
 }
 
+// An owned Herdr run waiting for input takes no worker slot but does count
+// toward the attention threshold (#1907).
+func TestDecideOwnedRunWaitingForInput_TripsTheAttentionThreshold(t *testing.T) {
+	in := baseInputs()
+	in.Config.NeedInputThreshold = 1
+	in.Snapshot = snapshot(0, 1, watch.WindowState{
+		WindowName: "43-refine-0123abcd", Status: "need-input",
+		Owned: watch.OwnedHerdr, OwnedStatus: "waiting for input", Workflow: "refine",
+	})
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, "need-input pause", ""}})
+}
+
 // -- #827: dispatch auto-resume of Input Needed tickets ----------------------
 
 // resumeInputs is the resume happy path (#827): one Input Needed ticket #42

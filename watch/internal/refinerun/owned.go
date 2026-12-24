@@ -6,12 +6,16 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 )
 
-// The owned-run adapter (#1683): the store's Herdr runs as evidence a later
-// slice can act on. It is a view over List, so it is read-only and probes
-// nothing of its own.
+// The owned-run adapter (#1683): the store's Herdr runs as evidence the daemon
+// can act on. It is a view over List, so it is read-only and classifies nothing
+// of its own.
 
-// reasonOwnedUnproven is the reason of a row that has no record to show.
-const reasonOwnedUnproven = "the run's record could not be read or changed while it was checked, so it cannot be told from a Herdr run"
+const (
+	// reasonOwnedUnproven is the reason of a row that has no record to show.
+	reasonOwnedUnproven = "the run's record could not be read or changed while it was checked, so it cannot be told from a Herdr run"
+	// reasonOwnedUnchecked is the reason of the row OwnedAt's filter sees.
+	reasonOwnedUnchecked = "the run has not been checked yet"
+)
 
 // OwnedRun is one Herdr run the store owns. It is in-process data that carries
 // the private launch ID, so it is never printed, logged or sent over a socket.
@@ -56,7 +60,29 @@ func (r OwnedRun) Identity() herdr.Identity {
 // tmux and legacy records are left out. The list is never nil; its error is
 // List's, returned beside the rows that could still be built.
 func (s *Store) Owned(ctx context.Context) ([]OwnedRun, error) {
-	entries, err := s.List(ctx)
+	return ownedRuns(s.List(ctx))
+}
+
+// OwnedAt is Owned over the runs probe accepts. probe sees each schema 3 Herdr
+// record as an unverified row (unknown verdict and lifecycle), on the caller's
+// goroutine with the store unlocked; a record it refuses is neither probed nor
+// returned. A record that cannot be read is not offered to probe and is always
+// returned, so an incomplete set still shows.
+func (s *Store) OwnedAt(ctx context.Context, probe func(OwnedRun) bool) ([]OwnedRun, error) {
+	return ownedRuns(s.list(ctx, func(rec Record) bool {
+		run, ok := ownedRunOf(Entry{Handle: handleOf(rec.Generation), Result: result(Unknown, reasonOwnedUnchecked, rec)})
+		return ok && probe(run)
+	}))
+}
+
+// SameProcess reports whether pid is still the process with the start identity
+// start. Anything that cannot be read, and an empty start, is false.
+func SameProcess(pid int, start string) bool {
+	return start != "" && readHostState(pid).Start == start
+}
+
+// ownedRuns is the owned rows of an inventory listing, with its error.
+func ownedRuns(entries []Entry, err error) ([]OwnedRun, error) {
 	runs := []OwnedRun{}
 	for _, e := range entries {
 		if run, ok := ownedRunOf(e); ok {

@@ -186,7 +186,10 @@ func fitMachines(view *watch.HerdrView, machines []watch.HerdrMachine, budget in
 	}
 }
 
-// A full legacy line can leave no room even for hook correlation hints.
+// A full legacy line can leave no room even for hook correlation hints. It gives
+// way in stages: the hints, then what describes an owned run, then the owned
+// entries. Summary still counts a dropped entry, and the owned marker never
+// leaves without its entry, which would then take a worker slot.
 func marshalLocal(snap StateSnapshot) ([]byte, error) {
 	data, err := json.Marshal(snap)
 	if err != nil || len(data) <= snapshotJSONLimit {
@@ -196,5 +199,16 @@ func marshalLocal(snap StateSnapshot) ([]byte, error) {
 	for i := range snap.Windows {
 		snap.Windows[i].HerdrTerminal = ""
 	}
+	if data, err = json.Marshal(snap); err != nil || len(data) <= snapshotJSONLimit {
+		return data, err
+	}
+	for i := range snap.Windows {
+		w := &snap.Windows[i]
+		w.OwnedStatus, w.Workflow, w.Model, w.RepoKey = "", "", "", ""
+	}
+	if data, err = json.Marshal(snap); err != nil || len(data) <= snapshotJSONLimit {
+		return data, err
+	}
+	snap.Windows = slices.DeleteFunc(snap.Windows, watch.WindowState.IsOwnedRun)
 	return json.Marshal(snap)
 }

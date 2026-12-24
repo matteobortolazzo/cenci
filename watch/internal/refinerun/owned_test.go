@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -274,6 +276,93 @@ func TestOwned_AStoreWideFailureIsAnErrorWithAnEmptyList(t *testing.T) {
 				t.Errorf("Owned = %d runs (nil: %v); want an empty, non-nil list", len(runs), runs == nil)
 			}
 		})
+	}
+}
+
+// The filter is offered only schema 3 Herdr records, unverified, and a record it
+// refuses is neither probed nor returned.
+func TestOwnedAt_ProbesAndReturnsOnlyTheRunsTheFilterAccepts(t *testing.T) {
+	for name, accept := range map[string]bool{"accepted": true, "refused": false} {
+		t.Run(name, func(t *testing.T) {
+			s, dir := herdrRun(t, healthyWorld(), healthyWorld(), containerPlacement)
+			at := func(n int) Key { return Key{Repo: "Owner/Repo", Issue: n, Workflow: WorkflowRefine} }
+			setupRecord(t, s, at(43), BackendTmux, true)
+			writeRecordFile(t, dir, at(44), legacyRecordJSONSchema(t, 2, at(44), BackendHerdr, true))
+			calls := countCoreGets(s)
+			ageAll(t, dir)
+			img := imageOf(t, dir)
+
+			var offered []OwnedRun
+			runs, err := s.OwnedAt(context.Background(), func(r OwnedRun) bool {
+				offered = append(offered, r)
+				return accept
+			})
+
+			if err != nil {
+				t.Fatalf("OwnedAt: %v", err)
+			}
+			row := onlyOwned(t, offered)
+			wantIdentity := herdr.Identity{Address: testAddress, Name: "42-refine", CreatedMs: testCreatedMs, Pid: testTermPid, Instance: testInstance}
+			if row.Issue != 42 || row.Handle == "" || row.Identity() != wantIdentity {
+				t.Errorf("offered #%d with identity %+v; want #42 with %+v", row.Issue, row.Identity(), wantIdentity)
+			}
+			if row.Verdict != VerdictUnknown || row.Lifecycle != herdr.LifecycleUnknown {
+				t.Errorf("offered verdict %v, lifecycle %v; want an unverified row", row.Verdict, row.Lifecycle)
+			}
+			assertNoHostPath(t, row, dir, generationOf(t, recordPath(t, dir, testKey())))
+			if !accept {
+				if len(runs) != 0 || *calls != 0 {
+					t.Errorf("refused record: %d rows, %d Core gets; want none of either", len(runs), *calls)
+				}
+			} else if run := onlyOwned(t, runs); run.Verdict != VerdictVerified || *calls != 1 {
+				t.Errorf("accepted record: verdict %v, %d Core gets; want verified after one", run.Verdict, *calls)
+			}
+			img.assertSame(t, dir)
+		})
+	}
+}
+
+// A record that cannot be read is never offered to the filter, so refusing
+// everything cannot hide that the set is incomplete.
+func TestOwnedAt_AnUnreadableRecordIsStillReportedWhenTheFilterRefusesEverything(t *testing.T) {
+	s, _ := rawStore(t, healthyWorld().seams(), testKey(), []byte("not json"))
+
+	runs, err := s.OwnedAt(context.Background(), func(OwnedRun) bool { return false })
+
+	if !errors.Is(err, ErrCorrupt) {
+		t.Errorf("OwnedAt error = %v; want %v", err, ErrCorrupt)
+	}
+	if run := onlyOwned(t, runs); run.Verdict != VerdictUnknown || run.Handle != "" {
+		t.Errorf("owned run = %+v; want an unknown row", run)
+	}
+}
+
+func TestSameProcess_HoldsOnlyWhileThePidStillHasTheRecordedStart(t *testing.T) {
+	child := exec.Command("sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	stop := func() { once.Do(func() { _ = child.Process.Kill(); _ = child.Wait() }) }
+	t.Cleanup(stop)
+	pid := child.Process.Pid
+	start := readHostState(pid).Start
+	if start == "" {
+		t.Fatal("fixture premise broken: the child's start identity cannot be read")
+	}
+
+	if !SameProcess(pid, start) {
+		t.Error("SameProcess = false for the live child and its own start")
+	}
+	if SameProcess(pid, testTermStart) {
+		t.Error("SameProcess = true for another start identity")
+	}
+	if SameProcess(pid, "") {
+		t.Error("SameProcess = true with no recorded start")
+	}
+	stop()
+	if SameProcess(pid, start) {
+		t.Error("SameProcess = true for a process that is gone")
 	}
 }
 

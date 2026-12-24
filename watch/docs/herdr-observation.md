@@ -103,9 +103,8 @@ and turn of a restarted, replaced or removed row, and of a `refused` or
 launch's. Labels, title, template and program status never decide a verdict.
 Restart detection compares the pid, and the pid is compared as a full-width
 integer, never narrowed to 32 bits. A restarted process that gets the same pid
-back is therefore invisible to `Bind`, so the caller (#1683) must also re-check
-the process start time (the #1678 `HostProcess` evidence) before acting on
-`bound`. `Identity.Instance` is not compared: the caller's own #1678
+back is therefore invisible to `Bind`, so the caller must also re-check the
+process start time (`refinerun.SameProcess`) before acting on `bound`. `Identity.Instance` is not compared: the caller's own #1678
 verification owns it.
 
 `Observation.Epoch` counts from 1 per observer and advances on every
@@ -116,8 +115,64 @@ stamp the observation's current `Epoch` first, then run the verification read
 (`herdr.Inspect`), then call `Bind` with that stamp. A reconnect in between
 then leaves the stamp older than the read, which `Bind` answers with
 `reverify`. Stamping after the read could bind across a reconnect. After a
-`reverify`, verify again with a new stamp. `bind.go` ships with no caller until
-#1683.
+`reverify`, verify again with a new stamp.
+
+## Owned runs in the daemon
+
+`internal/daemon/herdrowned.go` is the one caller of `Bind` (#1907). It joins the
+launch records of `cenci run` to the observation and publishes one `windows` entry
+per bound run (`owned`, `owned_status`, `workflow`, `model`, `repo_key`), counted in
+`summary`. A terminal without a verified record stays display-only.
+
+The order is fixed: stamp the epoch, verify the records off the event loop
+(`refinerun.Store.OwnedAt`), bind on the loop, re-check the start time off the
+loop, publish. One pass is in flight at a time, bounded at 60 seconds.
+
+- A new epoch verifies every record whose local terminal is present with the
+  recorded name and `created_ms`, once. Within an epoch only a new terminal that has
+  reported, or that a hook hint names, is looked up. Snapshot reads verify nothing.
+- A pass that failed, timed out or met an unreadable record is repeated after 10
+  seconds at the earliest, a run its launcher has not confirmed yet after one. The
+  next observation, hook event or sweep tick starts it.
+- The start time is checked only before a new or changed live status is published.
+- **Resync hold.** A published row stays unchanged while a new epoch is verified,
+  or waiting runs would leave `need_input` every five minutes. A stale view, a
+  failed pass or a terminal that is gone or replaced removes it.
+
+The status is the first row that applies:
+
+| Evidence | `owned_status` | `status` |
+|---|---|---|
+| not `bound`, or the start check failed | `unknown` | not published |
+| `lost` or `finished` after `turn complete` or `failed` | unchanged | `done` or `failed` |
+| `lost` or `finished` while working or waiting | `interrupted` | `stopped` |
+| `lost` or `finished` otherwise | `unknown` | `unknown` |
+| program `failed` | `failed` | `failed` |
+| program or helper `blocked`, or the hook needs input | `waiting for input` | `need-input` |
+| program or helper `working`, or active background tasks | `working` | `running` |
+| hook stopped | `interrupted` | `stopped` |
+| hook running, program `idle`, `none` or `unknown` | `working` | `running` |
+| program `done`, `idle` after a turn, or hook done | `turn complete` | `done` |
+| anything else, `cleared` included | `unknown` | `unknown` |
+
+A helper's `done` is never evidence about its parent. A babysit launch-target hold
+on the run's own repository and pull request turns `turn complete` or `unknown`
+into `escalated`. `workflow complete` needs the `workflowFinished` seam, which
+reports false until #1909.
+
+A hook session is linked to a run when its hint names the bound terminal on this
+Core and its agent matches the reported one. It then shares the run's row instead
+of adding a second one. The link survives the end of the display hint, but a
+session without a current hint no longer affects the status. A hint never creates
+or binds a run. With several linked sessions, a hint can add attention to a bound
+run but not clear another session's wait. An ended run keeps its row across
+resyncs, although it cannot be verified again.
+
+**Kept shell.** When the run's process has ended and Core reopened its tab,
+`Bind` reports `restarted`. The daemon marks the run `keptShell`, publishes no row
+and hides the dead hook session, even after that shell ends or the record is
+replaced, while the tab is there. It means finished work, never permission to
+reclaim: a process of the launch may survive in its container. #1744 owns closing it.
 
 ## Counters
 

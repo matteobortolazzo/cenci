@@ -47,6 +47,9 @@ type Daemon struct {
 	herdrScope  string
 	herdrEvents <-chan herdr.Observation
 	herdrView   *watch.HerdrView
+	// owned joins the launch records `cenci run` wrote to that observation
+	// (#1907); see herdrowned.go.
+	owned ownedState
 
 	cfg                config.Config
 	frontend           frontend.Frontend
@@ -286,6 +289,7 @@ func newDaemon(cfg config.Config, fe frontend.Frontend, events <-chan ipc.HookEv
 		killer:   &tmux.ExecClient{},
 		pending:  make(map[pendingKey]*pendingCloseEntry),
 		binds:    make(chan bindCall),
+		owned:    newOwnedState(),
 		// procKiller stays nil here: Run installs the real one.
 		closeGuard: func(ticket string) (bool, string) {
 			return babysit.BlocksClose(ticket, "", "")
@@ -337,10 +341,13 @@ func (d *Daemon) attachReceiver(recv *ipc.EventReceiver) {
 // and the babysit attention scan's hold reader (#1711), and the babysit recovery
 // scan (#1850), admitted through the arm caps and left unwired in a sandbox or a
 // supervisor's environment, with its host-private summary writer (#1937), wired and
-// gated the same way.
+// gated the same way, and the owned Herdr runs' record listing and start check
+// (#1907; TestInstallHostSeams_WiresOwnedRunsOutsideASandboxOnly pins both and
+// their sandbox gate).
 // newDaemon leaves them inert -- the arm and stop/status seams nack, the launch
 // lookup never matches, procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
-// babysitHolds, babysitRecover, babysitRecoverPersist and worktreeReader are nil -- so newDaemon-based
+// babysitHolds, babysitRecover, babysitRecoverPersist, owned.list, owned.sameProcess
+// and worktreeReader are nil -- so newDaemon-based
 // tests never shell out, read the babysit state directory or signal real
 // processes. Run is the only production caller,
 // and TestInstallHostSeams_InstallsTheRealProcessKiller,
@@ -376,6 +383,10 @@ func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) 
 		d.babysitRecoverPersist = func(s *watch.BabysitRecovery) error {
 			return writeBabysitRecoveryFile(BabysitRecoveryDir(), s)
 		}
+	}
+	// A sandbox has neither the host's launch records nor its processes.
+	if os.Getenv("CENCI_SANDBOX") != "1" {
+		d.owned.list, d.owned.sameProcess = hostOwnedRuns, refinerun.SameProcess
 	}
 	d.worktreeReader = &ticketstate.Reader{}
 	d.newWorktreeResolver = func() repoResolver { return &ticketstate.Resolver{} }
@@ -599,10 +610,9 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 				d.herdrEvents = nil
 				continue
 			}
-			scope, view := herdr.TerminalScope(observation.Endpoint), projectHerdr(observation)
-			d.retireHerdrHints(scope, view)
-			d.herdrScope, d.herdrView = scope, view
-			d.broadcast()
+			d.applyHerdr(observation)
+		case res := <-d.owned.results:
+			d.applyOwned(res)
 		case pc := <-d.pendingCloses:
 			d.registerPendingClose(pc)
 		case m := <-d.nativeMeasurements:
@@ -641,6 +651,16 @@ func (d *Daemon) loop(ctx context.Context, attention <-chan ipc.AttentionUpdate)
 			d.broadcast()
 		}
 	}
+}
+
+// applyHerdr folds one Core observation into the display view and the owned runs.
+func (d *Daemon) applyHerdr(observation herdr.Observation) {
+	scope, view := herdr.TerminalScope(observation.Endpoint), projectHerdr(observation)
+	d.retireHerdrHints(scope, view)
+	d.herdrScope, d.herdrView = scope, view
+	d.owned.view = observation
+	d.reconcileOwned()
+	d.broadcast()
 }
 
 // runSweep runs the frontend sweep and the paneless TTL sweep, applying the
@@ -705,6 +725,9 @@ func (d *Daemon) runSweep() {
 	// prune above, so an entry whose window has already disappeared is
 	// reclaimed rather than retried against a dead target (#787).
 	d.retryBlockedPendingCloses()
+	// The sweep can change a linked hook session, and it is what starts an owned
+	// pass whose retry came due while Core was quiet.
+	d.reconcileOwned()
 	if changed {
 		d.broadcast()
 	}

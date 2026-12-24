@@ -91,6 +91,13 @@ type Labels struct {
 	Agent string `json:"cenci.agent"`
 }
 
+// RepoKey is the cenci.repo label value of an "owner/name" repository: a digest,
+// so that no plain name is published.
+func RepoKey(repo string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(repo)))
+	return hex.EncodeToString(sum[:16])
+}
+
 // Process retains the foreground PID to distinguish successive reporters in
 // one shell. Only known client names survive, never command lines.
 type Process struct {

@@ -30,6 +30,9 @@ const babysitScanTimeout = 30 * time.Second
 // d.attention, which the dispatch loop replaces wholesale on every update. The
 // attention status stays "failed"; no new status value exists for this.
 
+// babysitHoldName is the entry name of a hold on repo's pull request pr.
+func babysitHoldName(repo, pr string) string { return repo + "#" + pr + " babysit target missing" }
+
 // babysitScan is what the off-loop scan hands back to the loop.
 type babysitScan struct {
 	holds      []babysit.TargetHold
@@ -83,7 +86,7 @@ func (d *Daemon) applyBabysitAttention(res babysitScan) {
 	// TargetHolds orders by repo and then numeric PR, which is the order kept.
 	entries := make([]ipc.WindowState, 0, len(res.holds))
 	for _, h := range res.holds {
-		entries = append(entries, ipc.WindowState{WindowName: h.Repo + "#" + h.PR + " babysit target missing", Status: "failed"})
+		entries = append(entries, ipc.WindowState{WindowName: babysitHoldName(h.Repo, h.PR), Status: "failed"})
 	}
 	if slices.EqualFunc(entries, d.babysitAttention, func(a, b ipc.WindowState) bool {
 		return a.WindowName == b.WindowName && a.Status == b.Status
