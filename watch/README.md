@@ -4285,19 +4285,24 @@ three outcomes:
   command to run, `cenci babysit stop <pr>`. The reason is relayed verbatim for
   rejections such as `no supervisor found for PR #<pr>`. Stop refuses, signalling and
   changing nothing, when it cannot prove which supervisor to end: the state PID is live
-  but is not this PR's babysit process, or, on a host with no procfs (macOS), is one whose
-  command line cannot be read to confirm it; or there is no live state PID and the record
-  names a live PID that is not this PR's babysit process, the lock names a supervisor
+  but is not this PR's babysit process (its command line does not name this PR's supervisor
+  or cannot be read, on every host), its start time differs from the recorded `pidStart`, or
+  the recorded start time cannot be read now (a state with no `pidStart`, as an older
+  supervisor writes, is judged by the command line); or there is no live state PID and the
+  record names a live PID that is not this PR's babysit process, the lock names a supervisor
   other than the record's owner or is empty or unparseable, or the record is unreadable.
+  Stop checks again just before the signal.
   From a sandbox each of these arrives as the same fixed reason, that the recorded
   supervisor process could not be verified. When the state PID was verified and the
   record names a different live PID that cannot be verified, the state's supervisor has
   already been terminated and stop reports a failed stop. `failed
   to stop the host supervisor` means a supervisor may still run or start, for example
-  because the record store was busy or an owner did not exit after SIGTERM; re-running
+  because the record store was busy, an owner did not exit after SIGTERM, or an owner found
+  through the record failed the check repeated just before the signal; re-running
   the stop is safe. The literal `refusing to signal pid <n>` and `supervisor already
   running for PR #<pr>` texts appear only when running `cenci babysit stop <pr>` or
-  `cenci babysit reset <pr>` on the host. On the host, stop follows them, and the
+  `cenci babysit reset <pr>` on the host (an empty lock reads `supervisor already running
+  for PR #<pr> (the lock file is empty)`). On the host, stop follows them, and the
   unreadable-record, unreadable-lock (`the lock for PR #<pr> could not be read`, or `could
   not be read or removed` once the stop has passed its checks) and SIGTERM-timeout texts,
   with what to do next. The exception: when removing the lock fails right after stop has
@@ -4471,8 +4476,8 @@ record `branchUpdate` (#1475), which re-arms an exhausted or unsupported update,
 three launch-target hold fields `targetGoneTicks`, `holdReason` and `holdDetail` (#1711;
 twelve fields in all). It keeps the feedback bookkeeping
 (`addressedCommentKeys`, `pendingCommentKeys`, `launchedFeedbackKeys`,
-`lastCommentTimestamp`) and `conflictRepairHeadSha`. A live supervisor is sent SIGTERM,
-awaited for up to 10s and its lock removed first. A recorded PID that is no longer
+`lastCommentTimestamp`) and `conflictRepairHeadSha`. A live supervisor is verified, verified
+again just before the signal, sent SIGTERM, awaited for up to 10s and its lock removed first. A recorded PID that is no longer
 running (for example after a reboot) is treated as gone: nothing is signalled, its
 stale lock is cleared before the reset re-arms and a note goes to stderr. The reset then
 re-arms through the normal arming path with the recorded agent, interval (15m when none
@@ -4497,10 +4502,13 @@ It refuses, changing nothing and exiting 1, when no supervisor exists
 (`no supervisor found for PR #<pr>`), the state cannot be read or decoded, the state is
 `stopped` (no agent or budget to reset; the message gives the `cenci babysit <pr> --agent
 <agent>` re-arm command), the recorded
-PID is a live process that is not this PR's babysit process, or, on a host with no
-procfs (macOS), one whose command line cannot be read to confirm it (`refusing to signal
-pid <n>`), the supervisor did not exit in time (`supervisor for PR #<pr> did not exit`), a
-lock exists with no recorded PID (`supervisor already running for PR #<pr>`), or the
+PID is a live process that is not this PR's babysit process (its command line does not name
+this PR's supervisor or cannot be read, on every host), its start time differs from the
+recorded `pidStart`, or the recorded start time cannot be read now (each `refusing to signal
+pid <n>`; a state with no `pidStart` is judged by the command line), the supervisor did not
+exit in time (`supervisor for PR #<pr> did not exit`), a lock exists with no recorded PID
+(`supervisor already running for PR #<pr> (…)`, where the parentheses hold the lock's
+content, `the lock file is empty`, or `the lock file could not be read: <OS error>`), or the
 command runs inside a supervisor (`CENCI_BABYSIT_SUPERVISOR` set). With a gone
 recorded PID it also refuses, with the same `supervisor already running for PR #<pr>`
 text, when the lock names a live supervisor for the PR or is empty or unparseable.
@@ -4641,10 +4649,11 @@ reason. Finally the host acts only on a state file whose recorded repository is 
 verified one (compared case-insensitively): a state file recorded for another
 repository is answered as **no supervisor found** and is left untouched, with
 nothing signalled and no status returned. The host CLI `cenci babysit stop` and
-`status` do not apply this check. Before signalling, the host re-checks the recorded
-PID by inspecting the process command line for this PR's babysit process (from `/proc`,
-or through one bounded `ps` read where there is no procfs), and every reply carries only
-a fixed reason:
+`status` do not apply this check. Before signalling, the host checks the state's recorded
+PID: the process command line must be this PR's babysit process (from `/proc`, or through
+a bounded `ps` read where there is no procfs) and, when the state records `pidStart`, the
+start time must match it. The check is repeated after the process handle is opened, just
+before the signal. Every reply carries only a fixed reason:
 never a host path, a PID, the launch ID or command output, and the host's verbose
 log names only the PR, the repo, the reason and the step that refused it. A state
 file that cannot be read or decoded is never treated as an empty state: the stop is

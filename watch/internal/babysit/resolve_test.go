@@ -11,6 +11,7 @@ package babysit
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1180,6 +1181,138 @@ func TestResolve_HeadRechecksTheHoldAfterTheSupervisorDied(t *testing.T) {
 		t.Errorf("HeadMoveHold = %+v, want the hold the supervisor saved kept", s.HeadMoveHold)
 	}
 	e.requireNoStart(t)
+}
+
+// -- #2070: the recorded start, the real `ps` and the lock text ----------------
+
+func TestResolve_AStatePIDIsSignalledOnlyWhenItsRecordedStartMatches(t *testing.T) {
+	t.Run("a matching start is terminated", func(t *testing.T) {
+		e := newResolveEnv(t)
+		p := startOwnedFixture(t, false)
+		e.seedPID(t, resolveState(p.pid), p, procOf(p.pid).Start)
+
+		done := captureStdout(t)
+		err := Resolve("42", "discussion:11", e.dir, nil)
+		_ = done()
+
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		requireExited(t, p)
+		if len(e.started) != 1 {
+			t.Errorf("supervisor starts = %d, want 1", len(e.started))
+		}
+	})
+
+	t.Run("a differing start is refused", func(t *testing.T) {
+		e := newResolveEnv(t)
+		p := startOwnedFixture(t, false)
+		e.seedPID(t, resolveState(p.pid), p, otherStart(p))
+		stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+		done := captureStdout(t)
+		err := Resolve("42", "discussion:11", e.dir, nil)
+		_ = done()
+
+		e.requireUnverified(t, err, p, stateBefore, lockBefore)
+	})
+}
+
+// Each key kind's own write records neither pid nor start. The re-arm is refused before
+// it writes anything (an unreadable record), so the file is the one the resolve saved.
+func TestResolve_LeavesNoRecordedStartBehind(t *testing.T) {
+	for _, tc := range []struct {
+		key   string
+		state func(pid int) State
+	}{
+		{"discussion:11", resolveState},
+		{"comment:2", actorHeldResolveState},
+		{"head:" + headHoldSHA, headMoveState},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			e := newResolveEnv(t)
+			writeStateWithStart(t, e.path, tc.state(deadPID(t)), "123")
+			writeUnreadableRecord(t, &armEnv{t: t, dir: e.dir})
+
+			doneErr := captureStderr(t)
+			done := captureStdout(t)
+			err := Resolve("42", tc.key, e.dir, nil)
+			_, _ = done(), doneErr()
+
+			if err == nil || !strings.Contains(err.Error(), "not re-armed") {
+				t.Fatalf("Resolve err = %v, want the re-arm refused", err)
+			}
+			requireNoRecordedPID(t, e.path)
+		})
+	}
+}
+
+func TestResolve_WithoutProcfsTheInstalledPSDecidesWhichStatePIDIsSignalled(t *testing.T) {
+	t.Run("a supervisor is terminated", func(t *testing.T) {
+		e := newResolveEnv(t)
+		p := startOwnedFixture(t, false)
+		useRealPS(t)
+		e.seedPID(t, resolveState(p.pid), p, procOf(p.pid).Start)
+
+		done := captureStdout(t)
+		err := Resolve("42", "discussion:11", e.dir, nil)
+		_ = done()
+
+		if err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+		requireExited(t, p)
+		if len(e.started) != 1 {
+			t.Errorf("supervisor starts = %d, want 1", len(e.started))
+		}
+	})
+
+	t.Run("an unrelated process is refused", func(t *testing.T) {
+		e := newResolveEnv(t)
+		p := startUnrelatedFixture(t)
+		useRealPS(t)
+		e.seedPID(t, resolveState(p.pid), p, procOf(p.pid).Start)
+		stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+		done := captureStdout(t)
+		err := Resolve("42", "discussion:11", e.dir, nil)
+		_ = done()
+
+		e.requireUnverified(t, err, p, stateBefore, lockBefore)
+	})
+}
+
+func TestResolve_WithNoStatePIDTheLockRefusalSaysWhy(t *testing.T) {
+	t.Run("an empty lock", func(t *testing.T) {
+		e := newResolveEnv(t)
+		writeStateFile(t, e.path, resolveState(0))
+		if err := os.WriteFile(e.lock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		before := readFileBytes(t, e.path)
+
+		err := Resolve("42", "discussion:11", e.dir, nil)
+
+		e.requireRefused(t, err, "supervisor already running for PR #42 (the lock file is empty)", before)
+	})
+
+	t.Run("an unreadable lock keeps the read error", func(t *testing.T) {
+		e := newResolveEnv(t)
+		writeStateFile(t, e.path, resolveState(0))
+		// A directory fails the read whatever the uid.
+		if err := os.Mkdir(e.lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := os.ReadFile(e.lock)
+		before := readFileBytes(t, e.path)
+
+		err := Resolve("42", "discussion:11", e.dir, nil)
+
+		e.requireRefused(t, err, fmt.Sprintf("supervisor already running for PR #42 (the lock file could not be read: %v)", readErr), before)
+		if !errors.Is(err, syscall.EISDIR) {
+			t.Errorf("Resolve err = %v, want errors.Is the OS error", err)
+		}
+	})
 }
 
 // -- Reset on a stopped state --------------------------------------------------

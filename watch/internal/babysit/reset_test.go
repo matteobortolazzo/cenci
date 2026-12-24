@@ -761,6 +761,237 @@ func TestReset_LockWithoutPIDRefusesAndChangesNothing(t *testing.T) {
 	e.requireNoStart(t)
 }
 
+// -- #2070: the recorded start, the second check and the lock text -------------
+
+// seedPID records p as the supervisor in s, the state file and the lock; a non-empty
+// start is recorded beside the pid.
+func (e *resetEnv) seedPID(t *testing.T, s State, p *fixtureProc, start string) {
+	t.Helper()
+	writeStateWithStart(t, e.path, s, start)
+	writeLock(t, e.lock, p.pid)
+}
+
+// requireUnverified pins a refused reset or resolve of p: the class, the exact text, the
+// process left running, the state and lock bytes unchanged and nothing started.
+func (e *resetEnv) requireUnverified(t *testing.T, err error, p *fixtureProc, stateBefore, lockBefore []byte) {
+	t.Helper()
+	if want := refusalText(p.pid); err == nil || err.Error() != want {
+		t.Errorf("err = %v, want exactly %q", err, want)
+	}
+	if !errors.Is(err, ErrSupervisorUnverified) {
+		t.Errorf("err = %v, want errors.Is ErrSupervisorUnverified", err)
+	}
+	requireStillRunning(t, p)
+	if !bytes.Equal(readFileBytes(t, e.path), stateBefore) || !bytes.Equal(readFileBytes(t, e.lock), lockBefore) {
+		t.Error("state file or lock changed")
+	}
+	e.requireNoStart(t)
+}
+
+// runningPaused is pausedState as a live supervisor's state records it.
+func runningPaused(pid int) State {
+	s := pausedState()
+	s.PID, s.Status = pid, "running"
+	return s
+}
+
+func TestReset_AStatePIDIsSignalledOnlyWhenItsRecordedStartMatches(t *testing.T) {
+	t.Run("a matching start is terminated", func(t *testing.T) {
+		e := newResetEnv(t)
+		p := startOwnedFixture(t, false)
+		e.seedPID(t, runningPaused(p.pid), p, procOf(p.pid).Start)
+
+		done := captureStdout(t)
+		err := Reset("42", e.dir, nil)
+		_ = done()
+
+		if err != nil {
+			t.Fatalf("Reset: %v", err)
+		}
+		requireExited(t, p)
+		if len(e.started) != 1 {
+			t.Errorf("supervisor starts = %d, want 1", len(e.started))
+		}
+	})
+
+	t.Run("a differing start is refused", func(t *testing.T) {
+		e := newResetEnv(t)
+		p := startOwnedFixture(t, false)
+		e.seedPID(t, runningPaused(p.pid), p, otherStart(p))
+		stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+		done := captureStdout(t)
+		err := Reset("42", e.dir, nil)
+		_ = done()
+
+		e.requireUnverified(t, err, p, stateBefore, lockBefore)
+	})
+}
+
+// The reset's own write records neither pid nor start. The re-arm is refused before it
+// writes anything (an unreadable record), so the file is the one the reset saved.
+func TestReset_LeavesNoRecordedStartBehind(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateWithStart(t, e.path, runningPaused(deadPID(t)), "123")
+	writeUnreadableRecord(t, &armEnv{t: t, dir: e.dir})
+
+	doneErr := captureStderr(t)
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_, _ = done(), doneErr()
+
+	if err == nil || !strings.Contains(err.Error(), "not re-armed") {
+		t.Fatalf("Reset err = %v, want the re-arm refused", err)
+	}
+	requireNoRecordedPID(t, e.path)
+}
+
+// The pid is verified again just before the signal: a check that passes and then fails on
+// a live process signals nothing.
+func TestReset_ASecondCheckThatFailsOnALiveSupervisorSignalsNothing(t *testing.T) {
+	e := newResetEnv(t)
+	p := startOwnedFixture(t, false)
+	e.seedPID(t, runningPaused(p.pid), p, procOf(p.pid).Start)
+	checks := 0
+	stubSupervisorCommandLine(t, func(int, string) bool {
+		checks++
+		return checks == 1
+	})
+	stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_ = done()
+
+	e.requireUnverified(t, err, p, stateBefore, lockBefore)
+	if checks != 2 {
+		t.Errorf("command line checks = %d, want one before and one just before the signal", checks)
+	}
+}
+
+func TestReset_AStatePIDConfirmedOnlyByLivenessIsRefused(t *testing.T) {
+	e := newResetEnv(t)
+	p := startUnrelatedFixture(t)
+	writeStateFile(t, e.path, runningPaused(p.pid))
+	writeLock(t, e.lock, p.pid)
+	stubNoProcfsOwnership(t)
+	stubProcfsAvailable(t, true)
+	stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_ = done()
+
+	e.requireUnverified(t, err, p, stateBefore, lockBefore)
+}
+
+func TestReset_WithoutProcfsTheInstalledPSDecidesWhichStatePIDIsSignalled(t *testing.T) {
+	t.Run("a supervisor is terminated", func(t *testing.T) {
+		e := newResetEnv(t)
+		p := startOwnedFixture(t, false)
+		useRealPS(t)
+		e.seedPID(t, runningPaused(p.pid), p, procOf(p.pid).Start)
+
+		done := captureStdout(t)
+		err := Reset("42", e.dir, nil)
+		_ = done()
+
+		if err != nil {
+			t.Fatalf("Reset: %v", err)
+		}
+		requireExited(t, p)
+		if len(e.started) != 1 {
+			t.Errorf("supervisor starts = %d, want 1", len(e.started))
+		}
+	})
+
+	t.Run("an unrelated process is refused", func(t *testing.T) {
+		e := newResetEnv(t)
+		p := startUnrelatedFixture(t)
+		useRealPS(t)
+		e.seedPID(t, runningPaused(p.pid), p, procOf(p.pid).Start)
+		stateBefore, lockBefore := readFileBytes(t, e.path), readFileBytes(t, e.lock)
+
+		done := captureStdout(t)
+		err := Reset("42", e.dir, nil)
+		_ = done()
+
+		e.requireUnverified(t, err, p, stateBefore, lockBefore)
+	})
+}
+
+// With no state pid a lock still refuses, and the refusal says who holds it or why that
+// cannot be said.
+func TestReset_WithNoStatePIDTheLockRefusalSaysWhy(t *testing.T) {
+	for _, tc := range []struct{ name, contents, want string }{
+		{"an empty lock", "", "the lock file is empty"},
+		{"a lock of white space", " \n\t\n", "the lock file is empty"},
+		{"an unparseable lock", "garbage\n", "garbage"},
+		{"a lock naming a pid", "99999\n", "99999"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newResetEnv(t)
+			writeStateFile(t, e.path, pausedState())
+			if err := os.WriteFile(e.lock, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			stateBefore := readFileBytes(t, e.path)
+
+			err := Reset("42", e.dir, nil)
+
+			if want := "supervisor already running for PR #42 (" + tc.want + ")"; err == nil || err.Error() != want {
+				t.Fatalf("Reset err = %v, want exactly %q", err, want)
+			}
+			if !bytes.Equal(readFileBytes(t, e.path), stateBefore) || string(readFileBytes(t, e.lock)) != tc.contents {
+				t.Error("state file or lock changed")
+			}
+			e.requireNoStart(t)
+		})
+	}
+
+	t.Run("an unreadable lock keeps the read error", func(t *testing.T) {
+		e := newResetEnv(t)
+		writeStateFile(t, e.path, pausedState())
+		// A directory fails the read whatever the uid.
+		if err := os.Mkdir(e.lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, readErr := os.ReadFile(e.lock)
+		stateBefore := readFileBytes(t, e.path)
+
+		err := Reset("42", e.dir, nil)
+
+		want := fmt.Sprintf("supervisor already running for PR #42 (the lock file could not be read: %v)", readErr)
+		if err == nil || err.Error() != want {
+			t.Fatalf("Reset err = %v, want exactly %q", err, want)
+		}
+		if !errors.Is(err, syscall.EISDIR) {
+			t.Errorf("Reset err = %v, want errors.Is the OS error", err)
+		}
+		if !bytes.Equal(readFileBytes(t, e.path), stateBefore) {
+			t.Error("state file changed")
+		}
+		e.requireNoStart(t)
+	})
+}
+
+func TestReset_WithNoStatePIDAndNoLockReArms(t *testing.T) {
+	e := newResetEnv(t)
+	writeStateFile(t, e.path, pausedState())
+	requireMissing(t, e.lock, "lock file")
+
+	done := captureStdout(t)
+	err := Reset("42", e.dir, nil)
+	_ = done()
+
+	if err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if len(e.started) != 1 {
+		t.Errorf("supervisor starts = %d, want 1", len(e.started))
+	}
+}
+
 func TestReset_ZeroIntervalReArmsWithFifteenMinuteDefault(t *testing.T) {
 	e := newResetEnv(t)
 	s := pausedState()
@@ -1439,7 +1670,7 @@ func TestResetAndStop_DeadPIDLockVariants(t *testing.T) {
 		})
 
 		for _, tc := range []struct{ name, contents, wantText string }{
-			{"empty", "", "supervisor already running for PR #42 ()"},
+			{"empty", "", "supervisor already running for PR #42 (the lock file is empty)"},
 			{"unparseable", "garbage\n", "supervisor already running for PR #42 (garbage)"},
 		} {
 			t.Run(command+"/"+tc.name+" lock is refused", func(t *testing.T) {

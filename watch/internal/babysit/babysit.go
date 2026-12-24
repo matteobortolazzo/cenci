@@ -720,7 +720,9 @@ var (
 	// ErrSupervisorUnverified: nothing was signalled or changed because stop could
 	// not prove which supervisor to end (#2023): the state or, with no live state
 	// pid, the supervision record names a live PID that is not the recorded cenci
-	// babysit process ("refusing to signal pid"), there is no live state pid and
+	// babysit process ("refusing to signal pid"; a state pid needs a matching
+	// command line and, where one is recorded, start time, both before and just
+	// before the signal, #2070), there is no live state pid and
 	// the lock may belong to another live supervisor or cannot be parsed
 	// ("supervisor already running", #1490), or the supervision record is
 	// unreadable. Status also uses it when a lock or supervision record prevents
@@ -729,8 +731,9 @@ var (
 	// ErrStopFailed: signalling a verified supervisor, reading or removing a lock,
 	// or removing or rewriting the state failed, or a supervisor may still run or
 	// start and the stop is safe to re-run (#2023): the record could not be marked
-	// stopped, a record owner did not exit, or, after the state's own supervisor
-	// was terminated, the record names another live PID that could not be verified.
+	// stopped, a record owner did not exit or failed the check repeated just before
+	// the signal, or, after the state's own supervisor was terminated, the record
+	// names another live PID that could not be verified.
 	ErrStopFailed = errors.New("failed to stop the supervisor")
 	// ErrStateUnreadable: the state file exists but could not be read or
 	// decoded.
@@ -817,7 +820,8 @@ func Stop(pr, explicit string) error {
 // directory (explicit, or the default), skipping the gh repository lookup
 // Stop does: the host daemon calls it with a repo it already validated. It
 // signals a PID only after it is verified (statePIDVerified for the state's,
-// recordOwnerVerified for the record's), marks the current
+// recordOwnerVerified for the record's), and verified again just before the
+// signal (terminateAndWait), marks the current
 // supervision record stopped and keeps a stopped state holding the feedback
 // bookkeeping. Unlike the host CLI's Stop, which keeps treating a corrupt
 // or non-regular state as empty (a file the reader refuses, #1934, is kept in
@@ -892,12 +896,13 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	// terminated is set once a supervisor was signalled: it may have saved while it
 	// was dying, so the state is read again before it is rewritten.
 	terminated := false
-	if s.PID > 0 && statePIDVerified(s.PID, cleanPR) {
+	verified := func() bool { return statePIDVerified(s.PID, s.PIDStart, cleanPR) }
+	if s.PID > 0 && verified() {
 		// SIGTERM the verified supervisor, wait for it to exit and remove its
 		// lock (it has no SIGTERM handler, so its deferred lock removal never
 		// runs): Reset's sequence. The state is only rewritten after the
 		// supervisor can no longer save over it (#1472).
-		if e := stopSupervisor(s.PID, cleanPR); e != nil {
+		if e := stopSupervisor(s.PID, repo, cleanPR, verified, ErrSupervisorUnverified); e != nil {
 			return 0, e
 		}
 		if e := os.Remove(lockPath); e != nil && !os.IsNotExist(e) {
@@ -961,11 +966,12 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 // terminated reports that an owner was signalled.
 func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (terminated bool, err error) {
 	var (
+		record  supervisionRecord
 		owner   procID
 		refusal error
 	)
 	_, exists, err := sup.stopCurrent(repo, pr, func(rec supervisionRecord) error {
-		owner = liveRecordedOwner(rec)
+		record, owner = rec, liveRecordedOwner(rec)
 		if owner.PID > 0 && !recordOwnerVerified(rec, pr) {
 			refusal = unverifiedPID(ErrSupervisorUnverified, owner.PID, repo, pr)
 		} else {
@@ -992,7 +998,7 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 	if owner.PID <= 0 {
 		return false, clearStoppedLock(lockPath, repo, pr)
 	}
-	return true, endRecordedOwner(owner.PID, repo, pr, lockPath)
+	return true, endRecordedOwner(record, repo, pr, lockPath)
 }
 
 // stopRecordAfterSignal marks the record stopped once the state's own supervisor
@@ -1002,7 +1008,7 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 // about: the state is rewritten as stopped, which the recovery scan never restarts.
 func stopRecordAfterSignal(sup *supervisionStore, repo, pr, lockPath string, signalled int) error {
 	var (
-		other   procID
+		other   supervisionRecord
 		checked bool
 		refusal error
 	)
@@ -1023,32 +1029,41 @@ func stopRecordAfterSignal(sup *supervisionStore, repo, pr, lockPath string, sig
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: the supervision record was not marked stopped: %v\n", pr, err)
 	}
-	if other.PID <= 0 {
+	if other.Owner.PID <= 0 {
 		return nil
 	}
-	return endRecordedOwner(other.PID, repo, pr, lockPath)
+	return endRecordedOwner(other, repo, pr, lockPath)
 }
 
-// otherRecordedOwner is the live owner rec names besides signalled, zero for none,
-// with the failure of the stop when it cannot be verified.
-func otherRecordedOwner(rec supervisionRecord, pr string, signalled int) (procID, error) {
+// otherRecordedOwner is rec when it names a live owner besides signalled, zero when
+// it does not, with the failure of the stop when that owner cannot be verified.
+func otherRecordedOwner(rec supervisionRecord, pr string, signalled int) (supervisionRecord, error) {
 	owner := liveRecordedOwner(rec)
 	if owner.PID <= 0 || owner.PID == signalled {
-		return procID{}, nil
+		return supervisionRecord{}, nil
 	}
 	if !recordOwnerVerified(rec, pr) {
-		return owner, unverifiedPID(ErrStopFailed, owner.PID, rec.Repo, pr)
+		return rec, unverifiedPID(ErrStopFailed, owner.PID, rec.Repo, pr)
 	}
-	return owner, nil
+	return rec, nil
 }
 
-// statePIDVerified reports whether the state file's pid may be signalled for pr:
-// processOwned, and, where procfs is unavailable, the supervisor's command line
-// too, since processOwned is only a liveness probe there and the pid may have
-// been reused. processOwned goes first, so `ps` is never run for a gone pid or
-// where procfs is readable.
-func statePIDVerified(pid int, pr string) bool {
-	return processOwned(pid, pr) && (procfsAvailable() || supervisorCommandLine(pid, pr))
+// statePIDVerified reports whether the state file's pid may be signalled for pr
+// (#2070): processOwned; when start, the state's recorded start time, is not empty,
+// the same start read now (an unreadable one refuses); and always the supervisor's
+// command line, since processOwned may answer from liveness alone and the pid may
+// have been reused. processOwned goes first, so a gone pid's command line is never
+// read; `ps` is never run where procfs is readable.
+func statePIDVerified(pid int, start, pr string) bool {
+	if !processOwned(pid, pr) {
+		return false
+	}
+	if start != "" {
+		if now, _ := supervisionProbe(pid); now != start {
+			return false
+		}
+	}
+	return supervisorCommandLine(pid, pr)
 }
 
 // recordOwnerVerified reports whether rec's live owner may be signalled for pr:
@@ -1096,18 +1111,26 @@ func liveRecordedOwner(rec supervisionRecord) procID {
 	return rec.Owner
 }
 
-// endRecordedOwner terminates the verified supervisor the record names, whose
-// record is already stopped, and removes its lock.
-func endRecordedOwner(pid int, repo, pr, lockPath string) error {
-	if err := stopSupervisor(pid, pr); err != nil {
+// endRecordedOwner terminates the verified supervisor rec names, whose record is
+// already stopped, and removes its lock. rec is the record as it was checked, so
+// the check before the signal compares its start again.
+func endRecordedOwner(rec supervisionRecord, repo, pr, lockPath string) error {
+	verified := func() bool { return liveRecordedOwner(rec).PID > 0 && recordOwnerVerified(rec, pr) }
+	if err := stopSupervisor(rec.Owner.PID, repo, pr, verified, ErrStopFailed); err != nil {
 		return err
 	}
 	return clearStoppedLock(lockPath, repo, pr)
 }
 
 // stopSupervisor is terminateAndWait as a stop's failure, with what to do next.
-func stopSupervisor(pid int, pr string) error {
-	if err := terminateAndWait(pid, pr); err != nil {
+// verified is the check the caller passed for pid, and class is what a failure of
+// that check just before the signal is reported as.
+func stopSupervisor(pid int, repo, pr string, verified func() bool, class error) error {
+	err := terminateAndWait(pid, pr, verified)
+	switch {
+	case errors.Is(err, errUnverifiedAtSignal):
+		return unverifiedPID(class, pid, repo, pr)
+	case err != nil:
 		return stopFailed(fmt.Errorf("%w; it is safe to re-run `cenci babysit stop %s`, and if pid %d still does not exit, end it first", err, pr, pid))
 	}
 	return nil
@@ -1395,9 +1418,9 @@ func defaultProcessOwned(pid int, pr string) bool {
 		// unavailable *entirely* (no /proc mount, non-Linux), ownership
 		// cannot be established here and an unconditional false would make
 		// BlocksClose a silent no-op, so fall back to a liveness-only probe
-		// there (#787). That answer alone signals nothing: stop, reset and
-		// resolve also need the command line (statePIDVerified,
-		// recordOwnerVerified).
+		// there (#787). That answer alone signals nothing: a state pid also
+		// needs a matching command line (statePIDVerified), and so does a
+		// record owner with no comparable start (recordOwnerVerified).
 		if procfsReadable() {
 			return false
 		}
@@ -1491,9 +1514,18 @@ func classifyLock(lockPath, pr string, allowed int) (exists bool, err error) {
 		return true, nil
 	}
 	if perr != nil || lockPID <= 0 || processOwned(lockPID, pr) {
-		return true, &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("supervisor already running for PR #%s (%s)", pr, content)}
+		return true, &classifiedError{class: ErrSupervisorUnverified, msg: lockHeldText(pr, content)}
 	}
 	return true, nil
+}
+
+// lockHeldText is the refusal for pr's lock holding content, with white space
+// already trimmed: it names the holder, or says there is none to name.
+func lockHeldText(pr, content string) string {
+	if content == "" {
+		content = "the lock file is empty"
+	}
+	return fmt.Sprintf("supervisor already running for PR #%s (%s)", pr, content)
 }
 
 // blockingLock is classifyLock as a stop's refusal, with what to do next: a lock

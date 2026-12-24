@@ -1,10 +1,12 @@
 package babysit
 
-// #1936: the bounded `ps` command-line reader. No test runs the host's real `ps`: each one
-// points psBinaries at a small POSIX shell script that stands in for it, so the argv, the
-// environment, the caps and the timeout are checked the same way on every host. Every
-// test that expects an error pairs it with a positive control (the same script shape that
-// succeeds), so a script that cannot execute at all never passes for a guard.
+// #1936: the bounded `ps` command-line reader. These reader tests point psBinaries at a
+// small POSIX shell script that stands in for `ps`, so the argv, the environment, the caps
+// and the timeout are checked the same way on every host. Every test that expects an error
+// pairs it with a positive control (the same script shape that succeeds), so a script that
+// cannot execute at all never passes for a guard. The exception (#2070) is the tests that run
+// the installed `ps` and skip where there is none: the one here that calls requireInstalledPS,
+// and those beside stop, reset and resolve that call useRealPS.
 
 import (
 	"errors"
@@ -53,6 +55,59 @@ func shortenPSTimeouts(t *testing.T, d time.Duration) {
 	origTimeout, origDelay := psTimeout, psWaitDelay
 	psTimeout, psWaitDelay = d, d
 	t.Cleanup(func() { psTimeout, psWaitDelay = origTimeout, origDelay })
+}
+
+// requireInstalledPS skips the test on a host with no `ps` at the fixed places.
+func requireInstalledPS(t *testing.T) {
+	t.Helper()
+	if _, ok := psBinary(); !ok {
+		t.Skipf("no ps binary at %v: the installed-ps behaviour cannot be exercised on this host", psBinaries)
+	}
+}
+
+// useRealPS models a host with no procfs whose command lines and start times come from the
+// installed `ps` (#2070): processOwned is liveness only, the procfs command-line read
+// fails, the base probe reads no start, and neither `ps` reader is stubbed. Call it before
+// seeding a state or a record, so both starts come from `ps`.
+func useRealPS(t *testing.T) {
+	t.Helper()
+	requireInstalledPS(t)
+	stubNoProcfsOwnership(t)
+	original := procCommandLine
+	procCommandLine = func(int) ([]byte, error) { return nil, os.ErrNotExist }
+	t.Cleanup(func() { procCommandLine = original })
+	useRealSupervisionProbe(t, func(pid int) (string, bool) { return "", syscall.Kill(pid, 0) == nil })
+	// The production 1s bound would turn a loaded runner into a failure.
+	shortenPSTimeouts(t, 10*time.Second)
+}
+
+// The installed `ps` returns the whole command line of a live process whose `babysit 42`
+// tokens start past column 200 (#2070: -ww, never cut to a display width), and a numeric
+// start time for the same pid.
+func TestInstalledPSReadsTheWholeCommandLineAndAStartTime(t *testing.T) {
+	requireInstalledPS(t)
+	shortenPSTimeouts(t, 10*time.Second)
+	p := startScriptFixture(t, `: > "$2"; : `+strings.Repeat("x", 250)+`; sleep 30; :`)
+
+	out, err := defaultPSCommandLine(p.pid)
+
+	if err != nil {
+		t.Fatalf("defaultPSCommandLine(%d) = %v, want the command line", p.pid, err)
+	}
+	if at := strings.Index(string(out), "babysit 42"); at <= 200 {
+		t.Errorf("`babysit 42` starts at column %d of %q, want past column 200", at, out)
+	}
+	proc, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(p.pid), "cmdline"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := strings.ReplaceAll(strings.TrimRight(string(proc), "\x00"), "\x00", " "); strings.TrimRight(string(out), " \n") != want {
+		t.Errorf("command line = %q, want the whole of %q", out, want)
+	}
+	start := defaultPSStartTime(p.pid)
+	if n, err := strconv.ParseInt(start, 10, 64); err != nil || n <= 0 {
+		t.Errorf("defaultPSStartTime(%d) = %q, want positive Unix seconds", p.pid, start)
+	}
 }
 
 // requireOutput is the positive control: the installed script runs and its stdout is

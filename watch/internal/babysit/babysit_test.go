@@ -16,6 +16,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -5773,6 +5774,7 @@ func TestStopRepo_ClassifiesFailuresBySentinel(t *testing.T) {
 		dir := t.TempDir()
 		stubProcessOwned(t, true)
 		stubProcfsAvailable(t, true)
+		stubSupervisorCommandLine(t, func(int, string) bool { return true })
 		originalWait := resetExitWait
 		resetExitWait = 50 * time.Millisecond
 		t.Cleanup(func() { resetExitWait = originalWait })
@@ -9169,7 +9171,8 @@ func TestStop_ARecordOwnerWithNoComparableStartNeedsTheSupervisorCommandLine(t *
 						return (pid == owner.pid && syscall.Kill(pid, 0) == nil) || original(pid, pr)
 					}
 					t.Cleanup(func() { processOwned = original })
-					stubSupervisorCommandLine(t, func(int, string) bool { return named })
+					// The state pid is always the supervisor; named is about the record owner.
+					stubSupervisorCommandLine(t, func(pid int, _ string) bool { return pid != owner.pid || named })
 					before := stateTreeSnapshot(t, e.dir)
 
 					err := StopRepo("o/r", "42", e.dir)
@@ -9516,7 +9519,15 @@ func TestStop_ErrorsNameTheNextStep(t *testing.T) {
 			if err := os.WriteFile(path+".lock", nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
-			return "supervisor already running for PR #42 (); " +
+			return "supervisor already running for PR #42 (the lock file is empty); " +
+				"end any `cenci babysit 42` process for o/r still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
+		}},
+		{"a blocking lock beside a gone state pid", func(t *testing.T, _ *armEnv, path string) string {
+			writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: deadPID(t), Status: "running"})
+			if err := os.WriteFile(path+".lock", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "supervisor already running for PR #42 (the lock file is empty); " +
 				"end any `cenci babysit 42` process for o/r still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
 		}},
 		{"an unverified pid", func(t *testing.T, e *armEnv, _ string) string {
@@ -9673,16 +9684,18 @@ func TestStop_AGoneStatePIDWithoutProcfsIsClearedWithoutReadingItsCommandLine(t 
 	}
 }
 
-func TestStop_AVerifiedStatePIDWithProcfsNeverReadsTheCommandLine(t *testing.T) {
+// Where procfs is readable, neither the command line nor the recorded start of a state
+// pid is read with `ps`.
+func TestStop_AVerifiedStatePIDWithProcfsNeverRunsPS(t *testing.T) {
 	dir, path := hostStopFixture(t, "o/r", "42")
 	owner := startOwnedFixture(t, false)
-	writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: owner.pid, Status: "running"})
+	writeStateWithStart(t, path, State{PR: "42", Repo: "o/r", PID: owner.pid, Status: "running"}, procOf(owner.pid).Start)
 	writeLock(t, path+".lock", owner.pid)
 	stubProcfsAvailable(t, true)
-	calls := 0
-	stubSupervisorCommandLine(t, func(int, string) bool {
-		calls++
-		return false
+	forbidPSCommandLine(t)
+	stubPSStartTime(t, func(pid int) string {
+		t.Errorf("ps read the start of pid %d on a host with procfs", pid)
+		return ""
 	})
 
 	if err := StopRepo("o/r", "42", dir); err != nil {
@@ -9691,9 +9704,397 @@ func TestStop_AVerifiedStatePIDWithProcfsNeverReadsTheCommandLine(t *testing.T) 
 
 	requireExited(t, owner)
 	requireStoppedState(t, path)
-	if calls != 0 {
-		t.Errorf("supervisorCommandLine calls = %d, want 0 on a host with procfs", calls)
+}
+
+// -- #2070: the recorded start, the second check and the real `ps` -------------
+
+// rawState decodes the state file at path as the raw JSON it holds, so a test reads keys
+// by their on-disk names.
+func rawState(t *testing.T, path string) map[string]any {
+	t.Helper()
+	dec := json.NewDecoder(bytes.NewReader(readFileBytes(t, path)))
+	dec.UseNumber()
+	var raw map[string]any
+	if err := dec.Decode(&raw); err != nil {
+		t.Fatalf("decode state %s: %v", path, err)
 	}
+	return raw
+}
+
+// writeStateWithStart writes s with start recorded beside its pid. An empty start would
+// silently test the no-recorded-start rule instead, so it fails the fixture.
+func writeStateWithStart(t *testing.T, path string, s State, start string) {
+	t.Helper()
+	if start == "" {
+		t.Fatal("fixture: no start time to record")
+	}
+	s.PIDStart = start
+	writeStateFile(t, path, s)
+}
+
+// requireNoRecordedPID fails when the state file still records a pid or its start.
+func requireNoRecordedPID(t *testing.T, path string) {
+	t.Helper()
+	raw := rawState(t, path)
+	if raw["repo"] != "o/r" {
+		t.Fatalf("state %v has no identity, want a real saved state", raw)
+	}
+	for _, key := range []string{"pid", "pidStart"} {
+		if v, ok := raw[key]; ok {
+			t.Errorf("state file still records %s = %v, want the key absent", key, v)
+		}
+	}
+}
+
+// otherStart is a start time that is not p's.
+func otherStart(p *fixtureProc) string { return procOf(p.pid).Start + "9" }
+
+// A supervisor that takes its lock records its own start beside its pid. The start comes
+// from the supervision probe, and the schema version does not move.
+func TestRun_ASupervisorRecordsItsStartTimeBesideItsPID(t *testing.T) {
+	const start = "987654"
+	for _, tc := range []struct {
+		name  string
+		child bool
+	}{
+		{"--once", false},
+		{"the detached supervisor", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			e.mkdir() // neither path arms, so nothing else creates the state directory
+			if tc.child {
+				t.Setenv("CENCI_BABYSIT_SUPERVISOR", "1")
+			}
+			stubSupervisionProbe(t).set(os.Getpid(), probeAnswer{start: start, alive: true})
+			originalSleep := sleep
+			sleep = func(time.Duration) { t.Fatal("the supervisor waited for a second tick") }
+			t.Cleanup(func() { sleep = originalSleep })
+			path := statePath(e.dir, "o/r", "42")
+			var atFirstTick map[string]any
+			execGh = func(args ...string) (string, string, error) {
+				switch {
+				case len(args) > 0 && args[0] == "repo":
+					return "o/r\n", "", nil
+				case len(args) > 1 && args[0] == "pr" && args[1] == "view":
+					if atFirstTick == nil {
+						atFirstTick = rawState(t, path)
+					}
+					if tc.child {
+						return `{"number":42,"title":"Done","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[]}`, "", nil
+					}
+				}
+				return "", "", errors.New("exit status 1")
+			}
+
+			opts := e.opts()
+			opts.Once = !tc.child
+			err := Run(opts)
+
+			if atFirstTick == nil {
+				t.Fatalf("the first tick never ran (Run = %v)", err)
+			}
+			if got := fmt.Sprint(atFirstTick["pid"]); got != strconv.Itoa(os.Getpid()) {
+				t.Errorf("pid = %s, want this process %d", got, os.Getpid())
+			}
+			if got := atFirstTick["pidStart"]; got != start {
+				t.Errorf("pidStart = %v, want %q", got, start)
+			}
+			if got := fmt.Sprint(atFirstTick["schemaVersion"]); got != "2" {
+				t.Errorf("schemaVersion = %s, want 2", got)
+			}
+		})
+	}
+}
+
+// A supervisor that cannot read its own start time says so in its log, since it records no
+// pidStart and stop, reset and resolve then have the command line alone.
+func TestRun_ASupervisorLogsAnUnreadableOwnStartTime(t *testing.T) {
+	const line = "babysit: PR #42: own start time could not be read; pidStart not recorded\n"
+	for _, tc := range []struct {
+		name  string
+		start string
+		want  int
+	}{
+		{"unreadable start", "", 1},
+		{"readable start", "987654", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			e.mkdir()
+			stubSupervisionProbe(t).set(os.Getpid(), probeAnswer{start: tc.start, alive: true})
+			execGh = func(args ...string) (string, string, error) {
+				if len(args) > 0 && args[0] == "repo" {
+					return "o/r\n", "", nil
+				}
+				return "", "", errors.New("exit status 1")
+			}
+			opts := e.opts()
+			opts.Once = true
+
+			stderr := captureStderr(t)
+			err := Run(opts)
+			out := stderr()
+
+			if raw := rawState(t, statePath(e.dir, "o/r", "42")); raw["repo"] != "o/r" {
+				t.Fatalf("state %v has no identity, want a supervisor that took its lock (Run = %v)", raw, err)
+			}
+			if got := strings.Count(out, line); got != tc.want {
+				t.Errorf("stderr carries the line %d times, want %d:\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+// An arm over a state that records a dead supervisor leaves neither its pid nor its start.
+func TestArm_TheArmingWriteDropsTheRecordedPIDAndStart(t *testing.T) {
+	e := newArmEnv(t)
+	path := seedStopState(t, e)
+	writeStateWithStart(t, path, State{PR: "42", Repo: "o/r", Agent: "claude", PID: deadPID(t), Status: "running"}, "123")
+
+	if _, err := e.arm(); err != nil {
+		t.Fatalf("Arm: %v", err)
+	}
+
+	requireNoRecordedPID(t, path)
+}
+
+// seedStatePIDStart is seedStatePID with start recorded beside the state pid.
+func seedStatePIDStart(t *testing.T, e *armEnv, p *fixtureProc, start string) string {
+	t.Helper()
+	path := seedStatePID(t, e, p)
+	writeStateWithStart(t, path, State{PR: "42", Repo: "o/r", Agent: "claude", PID: p.pid, Status: "running"}, start)
+	return path
+}
+
+// A matching start and command line end the supervisor, and the stopped state records
+// neither pid nor start.
+func TestStop_AStatePIDWithAMatchingStartAndCommandLineIsStopped(t *testing.T) {
+	e := newArmEnv(t)
+	owner := startOwnedFixture(t, false)
+	path := seedStatePIDStart(t, e, owner, procOf(owner.pid).Start)
+
+	if err := StopRepo("o/r", "42", e.dir); err != nil {
+		t.Fatalf("StopRepo: %v", err)
+	}
+
+	requireExited(t, owner)
+	requireStopped(t, e, path, 1)
+	requireNoRecordedPID(t, path)
+}
+
+// The command line matches the PR, but the pid started at another time than the recorded
+// supervisor: it is another process, such as another repository's supervisor of PR 42.
+func TestStop_AStatePIDWhoseStartDiffersFromTheRecordedOneIsRefused(t *testing.T) {
+	e := newArmEnv(t)
+	p := startOwnedFixture(t, false)
+	seedStatePIDStart(t, e, p, otherStart(p))
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	requireUnverifiedStop(t, e, err, p, before)
+}
+
+// A state with a pid and no start (an older binary, or a failed start read) is decided by
+// the command line alone.
+func TestStop_AStatePIDWithNoRecordedStartNeedsOnlyTheCommandLine(t *testing.T) {
+	t.Run("a matching command line is stopped", func(t *testing.T) {
+		e := newArmEnv(t)
+		owner := startOwnedFixture(t, false)
+		path := seedStatePID(t, e, owner)
+
+		if err := StopRepo("o/r", "42", e.dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+
+		requireExited(t, owner)
+		requireStopped(t, e, path, 1)
+	})
+
+	t.Run("another command line is refused", func(t *testing.T) {
+		e := newArmEnv(t)
+		p := startUnrelatedFixture(t)
+		seedStatePID(t, e, p)
+		before := stateTreeSnapshot(t, e.dir)
+
+		err := StopRepo("o/r", "42", e.dir)
+
+		requireUnverifiedStop(t, e, err, p, before)
+	})
+}
+
+// A recorded start that cannot be compared now refuses, and the same stop succeeds once
+// the start can be read.
+func TestStop_ARecordedStartThatCannotBeReadRefusesUntilItCan(t *testing.T) {
+	e := newArmEnv(t)
+	owner := startOwnedFixture(t, false)
+	start := procOf(owner.pid).Start
+	path := seedStatePIDStart(t, e, owner, start)
+	probe := stubSupervisionProbe(t)
+	probe.set(owner.pid, probeAnswer{alive: true})
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	requireUnverifiedStop(t, e, err, owner, before)
+
+	probe.set(owner.pid, probeAnswer{start: start, alive: true})
+	if err := StopRepo("o/r", "42", e.dir); err != nil {
+		t.Fatalf("second StopRepo: %v", err)
+	}
+	requireExited(t, owner)
+	requireStopped(t, e, path, 1)
+}
+
+// The pid is verified again just before the signal: a check that passes and then fails on
+// a live process signals nothing.
+func TestStop_ASecondCheckThatFailsOnALiveStatePIDSignalsNothing(t *testing.T) {
+	e := newArmEnv(t)
+	owner := startOwnedFixture(t, false)
+	seedStatePIDStart(t, e, owner, procOf(owner.pid).Start)
+	checks := 0
+	stubSupervisorCommandLine(t, func(int, string) bool {
+		checks++
+		return checks == 1
+	})
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	requireUnverifiedStop(t, e, err, owner, before)
+	if checks != 2 {
+		t.Errorf("command line checks = %d, want one before and one just before the signal", checks)
+	}
+}
+
+// A supervisor that exits between the first check and the signal counts as exited.
+func TestStop_ASupervisorThatExitsBeforeTheSignalCountsAsExited(t *testing.T) {
+	e := newArmEnv(t)
+	owner := startOwnedFixture(t, false)
+	path := seedStatePIDStart(t, e, owner, procOf(owner.pid).Start)
+	checks := 0
+	stubSupervisorCommandLine(t, func(pid int, pr string) bool {
+		checks++
+		if checks == 1 {
+			return true
+		}
+		if err := owner.cmd.Process.Kill(); err != nil {
+			t.Errorf("kill the fixture: %v", err)
+		}
+		<-owner.done // reaped before the check answers
+		return false
+	})
+
+	if err := StopRepo("o/r", "42", e.dir); err != nil {
+		t.Fatalf("StopRepo: %v", err)
+	}
+
+	if checks != 2 {
+		t.Errorf("command line checks = %d, want the second check to have run", checks)
+	}
+	requireStopped(t, e, path, 1)
+}
+
+// A record owner is verified again just before the signal too, start comparison included.
+// Both record-owner paths fail with ErrStopFailed, since the record is already stopped.
+func TestStop_ASecondCheckThatFailsOnALiveRecordOwnerIsErrStopFailed(t *testing.T) {
+	for _, afterSignal := range []bool{false, true} {
+		for _, cause := range []string{"the command line stops matching", "the start time changes"} {
+			t.Run(fmt.Sprintf("after the state pid %v, %s", afterSignal, cause), func(t *testing.T) {
+				e := newArmEnv(t)
+				file := seedStopState(t, e)
+				owner := startOwnedFixture(t, false)
+				proc := procOf(owner.pid)
+				byStart := cause == "the start time changes"
+				if !byStart {
+					proc.Start = "" // no comparable start, so the command line is asked
+				}
+				seedRecordFor(t, e, supConfirmed, proc)
+				var statePID *fixtureProc
+				if afterSignal {
+					statePID = startOwnedFixture(t, false)
+					writeStateFile(t, file, State{PR: "42", Repo: "o/r", PID: statePID.pid, Status: "running"})
+				}
+				if byStart {
+					// The record is marked after the first check: the pid is reused then.
+					probe := stubSupervisionProbe(t)
+					original := supervisionNow
+					supervisionNow = func() time.Time {
+						probe.set(owner.pid, probeAnswer{start: proc.Start + "9", alive: true})
+						return original()
+					}
+					t.Cleanup(func() { supervisionNow = original })
+				} else {
+					checks := 0
+					stubSupervisorCommandLine(t, func(pid int, _ string) bool {
+						if pid != owner.pid {
+							return true
+						}
+						checks++
+						return checks == 1
+					})
+				}
+
+				err := StopRepo("o/r", "42", e.dir)
+
+				if !errors.Is(err, ErrStopFailed) {
+					t.Errorf("StopRepo = %v, want errors.Is ErrStopFailed", err)
+				}
+				if want := stopText(refusalText(owner.pid)); err == nil || err.Error() != want {
+					t.Errorf("StopRepo = %v\nwant %s", err, want)
+				}
+				requireStillRunning(t, owner)
+				if statePID != nil {
+					requireExited(t, statePID)
+				}
+			})
+		}
+	}
+}
+
+// processOwned may fall back to liveness even while procfs reads as available: a command
+// line must still match before a state pid is signalled.
+func TestStop_AStatePIDConfirmedOnlyByLivenessIsRefused(t *testing.T) {
+	e := newArmEnv(t)
+	p := startUnrelatedFixture(t)
+	seedStatePID(t, e, p)
+	stubNoProcfsOwnership(t)
+	stubProcfsAvailable(t, true)
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	requireUnverifiedStop(t, e, err, p, before)
+}
+
+// With no procfs, the installed `ps` alone confirms a supervisor and refuses anything else.
+func TestStop_WithoutProcfsTheInstalledPSDecidesWhichStatePIDIsSignalled(t *testing.T) {
+	t.Run("a supervisor is stopped", func(t *testing.T) {
+		e := newArmEnv(t)
+		owner := startOwnedFixture(t, false)
+		useRealPS(t)
+		path := seedStatePIDStart(t, e, owner, procOf(owner.pid).Start)
+
+		if err := StopRepo("o/r", "42", e.dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+
+		requireExited(t, owner)
+		requireStopped(t, e, path, 1)
+	})
+
+	t.Run("an unrelated process is refused", func(t *testing.T) {
+		e := newArmEnv(t)
+		p := startUnrelatedFixture(t)
+		useRealPS(t)
+		seedStatePIDStart(t, e, p, procOf(p.pid).Start)
+		before := stateTreeSnapshot(t, e.dir)
+
+		err := StopRepo("o/r", "42", e.dir)
+
+		requireUnverifiedStop(t, e, err, p, before)
+	})
 }
 
 // requireLockFailure pins an unreadable or unremovable lock: ErrStopFailed with

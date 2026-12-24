@@ -82,10 +82,17 @@ type State struct {
 	// review thread, or a dismissed/superseded CHANGES_REQUESTED review)
 	// clears a PendingKeys entry. Still written at detection time (see the
 	// new-key append below), just no longer read to decide resolution.
-	PendingHeadSHA string    `json:"pendingCommentHeadSha,omitempty"`
-	PID            int       `json:"pid,omitempty"`
-	Status         string    `json:"status"`
-	UpdatedAt      time.Time `json:"updatedAt"`
+	PendingHeadSHA string `json:"pendingCommentHeadSha,omitempty"`
+	PID            int    `json:"pid,omitempty"`
+	// PIDStart (#2070) is PID's start time as supervisionProbe read it when the
+	// supervisor took its lock: statePIDVerified compares it before PID is signalled,
+	// so a reused pid is refused. Additive `omitempty`, no stateSchemaVersion bump.
+	// Empty (an older supervisor, or a failed read) leaves the command line to decide.
+	// It is cleared wherever PID is: a stopped state must not carry it, since idle.go
+	// rejects unknown fields and an older binary does not know this one.
+	PIDStart  string    `json:"pidStart,omitempty"`
+	Status    string    `json:"status"`
+	UpdatedAt time.Time `json:"updatedAt"`
 
 	// RepoRoot is the supervised repository's local checkout root, resolved
 	// once at startup. It is the repo half of BlocksClose's join key; a
