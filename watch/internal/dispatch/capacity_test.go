@@ -24,6 +24,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -2738,7 +2739,7 @@ const coreLaunch = "0123456789abcdef0123456789abcdef"
 // seedCoreWorker puts a confirmed Core worker of o/r#7 in the ledger.
 func seedCoreWorker(t *testing.T, l *capacity.Ledger, kind capacity.Kind) {
 	t.Helper()
-	const window = "7-ci-repair-0011aabb"
+	window := refinerun.Key{Repo: "o/r", Issue: 7, Workflow: string(kind)}.TerminalName()
 	d, err := l.Admit(capacity.Request{
 		Kind: kind, Repo: "o/r", Ticket: 7, Socket: capacity.CoreSocket, Window: window,
 		LaunchID: coreLaunch, Limits: capacity.Limits{Machine: 99},

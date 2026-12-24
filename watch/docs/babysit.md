@@ -257,8 +257,8 @@ the daemon snapshot, the orphan count and the inventory are read just before the
 lock is taken, never inside it.
 
 **Herdr Core entries.** A repair on Herdr Core is an entry with `socket` `herdr-core` and the
-launch ID minted at admission; `cenci run --reservation <holder-id>` launches under it (no
-supervisor launches on Core until #2046). Its slot is judged from run evidence, never a tmux
+launch ID and repository-scoped window set at admission; `cenci run --reservation <holder-id>`
+launches under it (no supervisor launches on Core until #2046). Its slot is judged from run evidence, never a tmux
 inventory: kept while the run is active, starting or unknown, freed once after a proven exit,
 and released when there is no record and Core says no terminal has its name. An unreadable run
 store or a silent Core keeps it. When `cenci run` returns, the slot is released only if it

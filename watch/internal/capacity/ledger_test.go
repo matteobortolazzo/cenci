@@ -2714,6 +2714,7 @@ func TestEntryJoinedByMatchesTheSessionTheCountingRuleJoins(t *testing.T) {
 func coreRequest(e *testEnv, ticket int, launchID string) Request {
 	r := e.req(KindCIRepair, "o/a", ticket)
 	r.Socket, r.LaunchID = CoreSocket, launchID
+	r.Window = coreWindow(r)
 	return r
 }
 
@@ -2721,9 +2722,11 @@ func coreRequest(e *testEnv, ticket int, launchID string) Request {
 // Core entry never turns into a tmux one.
 func TestCoreEntryNeedsALaunchIDAndStaysCore(t *testing.T) {
 	e := newEnv(t)
-	for _, id := range []string{"", "abc", strings.Repeat("G", 32)} {
-		if _, err := e.ledger.Admit(coreRequest(e, 1, id)); !errors.Is(err, ErrInvalidRequest) {
-			t.Errorf("Admit with launch ID %q = %v, want ErrInvalidRequest", id, err)
+	bare := coreRequest(e, 1, coreLaunch)
+	bare.Window = "1-ci-repair" // no probe can resolve it, so its slot would leak
+	for _, r := range []Request{coreRequest(e, 1, ""), coreRequest(e, 1, "abc"), coreRequest(e, 1, strings.Repeat("G", 32)), bare} {
+		if _, err := e.ledger.Admit(r); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("Admit with launch ID %q, window %q = %v, want ErrInvalidRequest", r.LaunchID, r.Window, err)
 		}
 	}
 	d, err := e.ledger.Admit(coreRequest(e, 1, coreLaunch))
@@ -2797,6 +2800,7 @@ func TestReleaseFinishedKeepsACoreEntry(t *testing.T) {
 	e := newEnv(t)
 	req := coreRequest(e, 1, coreLaunch)
 	req.Kind = KindImplement
+	req.Window = coreWindow(req)
 	d, err := e.ledger.Admit(req)
 	if err != nil || !d.Admitted {
 		t.Fatalf("Admit = %+v, %v", d, err)

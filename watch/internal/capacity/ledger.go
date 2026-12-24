@@ -3,6 +3,7 @@ package capacity
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -299,8 +300,17 @@ func (r Request) validate() error {
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badFieldReason)
 	case r.Socket == CoreSocket && !coreLaunchPattern.MatchString(r.LaunchID):
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badCoreLaunchReason)
+	case r.Socket == CoreSocket && r.Window != coreWindow(r):
+		return fmt.Errorf("%w: a Core worker needs its repository-scoped window", ErrInvalidRequest)
 	}
 	return nil
+}
+
+// coreWindow mirrors refinerun.Key.TerminalName, the only name of a PR run that a
+// probe can resolve.
+func coreWindow(r Request) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(r.Repo)))
+	return fmt.Sprintf("%d-%s-%x", r.Ticket, r.Kind, sum[:4])
 }
 
 // badFieldReason is why a request or confirmation field is refused. The identity
