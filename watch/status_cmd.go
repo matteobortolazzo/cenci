@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -73,16 +74,95 @@ func runWidgetJSON(args []string) {
 // (reusing renderDispatchState, the same renderer `dispatch loop status`
 // uses). It degrades gracefully when the daemon is down — it still prints a
 // report and always exits 0 (unlike `daemon status`, which exits 1 when not
-// running; see the exit-code note in README.md).
+// running; see the exit-code note in README.md). `--json` prints the daemon,
+// session and Herdr parts as one object, under the same exit rule.
 func runStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	socketPath := fs.String("socket", ipc.DefaultSocketPath(), "IPC broadcast socket path")
 	eventSocketPath := fs.String("event-socket", ipc.DefaultEventSocketPath(), "event socket path")
+	asJSON := fs.Bool("json", false, "print daemon, session and Herdr state as one JSON object")
 	_ = fs.Parse(args)
 	rejectExtra("cenci status", fs.Args())
 
 	info := daemon.Status(*eventSocketPath, ipc.DefaultPIDPath())
-	fmt.Print(renderHumanStatus(info, *socketPath))
+	if !*asJSON {
+		fmt.Print(renderHumanStatus(info, *socketPath))
+		return
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(buildStatusReport(info, *socketPath)); err != nil {
+		fmt.Fprintf(os.Stderr, "cenci status: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+// statusReport is the `cenci status --json` object.
+type statusReport struct {
+	Daemon statusDaemon `json:"daemon"`
+	// SessionsError is fixed text: a raw error can name the socket path.
+	SessionsError   string            `json:"sessions_error,omitempty"`
+	SessionCount    int               `json:"session_count"`
+	Sessions        []statusSession   `json:"sessions"`
+	Alerts          []statusSession   `json:"alerts"`
+	OwnedRuns       []status.OwnedRun `json:"owned_runs"`
+	Herdr           *watch.HerdrView  `json:"herdr,omitempty"`
+	OwnedIncomplete bool              `json:"owned_incomplete,omitempty"`
+}
+
+type statusDaemon struct {
+	Running bool `json:"running"`
+	PID     int  `json:"pid,omitempty"`
+}
+
+// statusSession is the part of a window that is printed. A whole WindowState
+// would add host paths and session ids.
+type statusSession struct {
+	Session     string `json:"session"`
+	WindowIndex string `json:"window_index"`
+	Name        string `json:"name"`
+	Agent       string `json:"agent"`
+	Status      string `json:"status"`
+}
+
+// statusSessions lists the rows that are not owned runs, which have their own
+// list. It is never nil. The values come from a socket and JSON encoding keeps
+// DEL, C1 and bidi characters, so each goes through oneLine.
+func statusSessions(windows []watch.WindowState) []statusSession {
+	sessions := make([]statusSession, 0, len(windows))
+	for _, w := range windows {
+		if w.IsOwnedRun() {
+			continue
+		}
+		sessions = append(sessions, statusSession{
+			Session: oneLine(w.Session), WindowIndex: w.WindowIndex,
+			Name: oneLine(status.SessionName(w)), Agent: oneLine(w.Agent), Status: oneLine(w.Status),
+		})
+	}
+	return sessions
+}
+
+func buildStatusReport(info daemon.StatusInfo, socketPath string) statusReport {
+	report := statusReport{
+		Daemon:    statusDaemon{Running: info.Running, PID: info.PID},
+		Sessions:  []statusSession{},
+		Alerts:    []statusSession{},
+		OwnedRuns: []status.OwnedRun{},
+	}
+	snap, err := dispatch.ReadSnapshot(socketPath)
+	switch {
+	case errors.Is(err, watch.ErrDaemonUnreachable), err == nil && snap == nil:
+		report.SessionsError = "daemon not reachable"
+	case err != nil:
+		report.SessionsError = "error reading snapshot"
+	default:
+		display := status.ForDisplay(snap)
+		report.SessionCount = display.SessionCount()
+		report.Sessions = statusSessions(display.Windows)
+		report.Alerts = statusSessions(display.Alerts)
+		report.OwnedRuns = display.OwnedRuns()
+		report.Herdr = display.Herdr
+		report.OwnedIncomplete = snap.OwnedIncomplete
+	}
+	return report
 }
 
 // renderHumanStatus renders the report body for runStatus. Split out for
@@ -198,7 +278,10 @@ func renderHerdr(b *strings.Builder, d status.Display, now time.Time) {
 		}
 		fmt.Fprintf(b, "  %s (%s, %d total, %d needing attention)\n", m.Name, state, m.Total, m.Attention+status.AdditionalAttention(m))
 		for _, a := range m.Agents {
-			fmt.Fprintf(b, "    %s\n", status.HerdrLine(m, a))
+			if !d.Shows(m, a) {
+				continue
+			}
+			fmt.Fprintf(b, "    %s\n", d.Line(m, a))
 			if w, ok := d.Hooks[a.Terminal]; ok && m.Local && !a.Helper {
 				renderSessionDetails(b, w, now)
 			}

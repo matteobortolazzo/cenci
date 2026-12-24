@@ -43,7 +43,9 @@ type HerdrAgent struct {
 	Status   string `json:"status"`
 	Helper   bool   `json:"helper"`
 	Stale    bool   `json:"stale"`
-	// LocalStatus is an optional additional hook signal in widget output.
-	// It leaves the Core status and counts unchanged.
+	// LocalStatus is an optional additional local signal, set in the widget
+	// JSON and in `cenci status --json`: a hook's status, or `escalated` for
+	// an owned run waiting on an escalation. It leaves the Core status and
+	// counts unchanged.
 	LocalStatus string `json:"local_status,omitempty"`
 }

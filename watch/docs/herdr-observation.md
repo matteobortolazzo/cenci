@@ -203,6 +203,17 @@ and hides the dead hook session, even after that shell ends or the record is
 replaced, while the tab is there. It means finished work, never permission to
 reclaim: a process of the launch may survive in its container. #1744 owns closing it.
 
+**Display** (#1908, `internal/frontend/status`). Each owned run is shown once:
+
+- A fresh local root terminal at its address is paired with it, with no agent
+  comparison. The run's row replaces the Core row in text and tooltip.
+- A lost terminal (stale root on a fresh machine) keeps the owned status. The run gets its
+  own row, and that terminal's Core rows are hidden in text and tooltip.
+- An expired view (stale view or stale local machine) does the same and shows `status` and
+  `owned_status` as `unknown`. This applies only to a snapshot that still carries the run: the
+  daemon drops owned rows once it sees a stale view, and only `herdr.stale` signals that.
+- Remote terminals are never paired. `herdr` in JSON output keeps the full Core view.
+
 ## Counters
 
 `Observation.Stats` holds counts and one duration, never an address, path or

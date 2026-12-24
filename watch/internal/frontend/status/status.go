@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/modelswitch"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -67,29 +68,81 @@ func Identity(s string) string { return s }
 // end-anchored "(status)" regex, so status must never move out of the final
 // position.
 //
+// An owned run has its own form, which names the run and never its
+// prompt-derived task, and says where it runs and what cenci knows about it:
+//
+//	"Herdr t3 - name (agent) · owned workflow, owned status (status)"
+//	"(no session) - name (agent) · owned workflow, owned status (status)"
+//
 // escape is applied to every free-text field (session, name, agent) before
 // interpolation. Pass escapePango for markup-rendering consumers (the waybar
 // tooltip) or Identity for plain-text consumers (the human status line).
 func FormatSessionLine(w ipc.WindowState, escape func(string) string) string {
-	name := w.WindowName
-	if !w.ManuallyNamed && w.TaskName != "" {
-		name = w.TaskName
-	}
-	if name == "" {
-		name = "(untitled)"
-	}
-	name = escape(name)
-
 	agent := w.Agent
 	if agent == "" {
 		agent = "unknown"
 	}
 	agent = escape(agent)
 
+	if w.IsOwnedRun() {
+		where := "(no session)"
+		if w.HerdrTerminal != "" {
+			where = "Herdr " + escape(w.HerdrTerminal)
+		}
+		return fmt.Sprintf("%s - %s (%s) · owned %s, %s (%s)", where, escape(w.WindowName), agent,
+			escape(w.Workflow), escape(w.OwnedStatus), escape(w.Status))
+	}
+
+	name := escape(SessionName(w))
 	if w.Session == "" {
 		return fmt.Sprintf("(no session) - %s (%s) (%s)", name, agent, w.Status)
 	}
 	return fmt.Sprintf("%s:%s - %s (%s) (%s)", escape(w.Session), w.WindowIndex, name, agent, w.Status)
+}
+
+// SessionName is the name a session is shown under.
+func SessionName(w ipc.WindowState) string {
+	if !w.ManuallyNamed && w.TaskName != "" {
+		return w.TaskName
+	}
+	if w.WindowName == "" {
+		return "(untitled)"
+	}
+	return w.WindowName
+}
+
+// OwnedRun is the JSON entry for one owned run, paired with a Core terminal or
+// not. It carries no repository key.
+type OwnedRun struct {
+	Terminal    string `json:"terminal,omitempty"`
+	Name        string `json:"name"`
+	Agent       string `json:"agent"`
+	Status      string `json:"status"`
+	Owned       string `json:"owned"`
+	OwnedStatus string `json:"owned_status"`
+	Workflow    string `json:"workflow"`
+	Model       string `json:"model,omitempty"`
+}
+
+// OwnedRuns lists every owned run in snapshot order. It is never nil.
+func (d Display) OwnedRuns() []OwnedRun {
+	runs := make([]OwnedRun, 0, len(d.owned))
+	for _, w := range d.owned {
+		runs = append(runs, OwnedRun{
+			Terminal: w.HerdrTerminal, Name: w.WindowName, Agent: w.Agent, Status: w.Status,
+			Owned: w.Owned, OwnedStatus: w.OwnedStatus, Workflow: w.Workflow, Model: w.Model,
+		})
+	}
+	return runs
+}
+
+// SessionCount is the number of sessions shown, each owned terminal once.
+// Alerts, helpers and stale Core rows are not counted.
+func (d Display) SessionCount() int {
+	if d.Herdr == nil {
+		return len(d.Windows)
+	}
+	return len(d.Windows) + d.Herdr.Total
 }
 
 // FormatAlertLine turns the reconciler's ticket join key into a ticket
@@ -149,6 +202,8 @@ type output struct {
 	// Alerts, helpers and stale Core rows are visible without contributing
 	// to the session count. Supply the count even when it is zero.
 	SessionCount *int `json:"session_count,omitempty"`
+	// OwnedRuns (#1908) is omitted when there is no owned run.
+	OwnedRuns []OwnedRun `json:"owned_runs,omitempty"`
 }
 
 // SessionModelSwitches is the widget JSON entry for one session's model
@@ -164,15 +219,23 @@ type SessionModelSwitches struct {
 
 // modelSwitchEntries collects the per-session model switch entries in window
 // order; a session with neither switches nor overflow contributes nothing.
+// The snapshot comes from a socket, so the switch values are sanitized again.
 func modelSwitchEntries(windows []ipc.WindowState) []SessionModelSwitches {
 	var entries []SessionModelSwitches
 	for _, w := range windows {
 		if len(w.ModelSwitches) == 0 && w.ModelSwitchesMore == 0 {
 			continue
 		}
-		switches := w.ModelSwitches
-		if switches == nil {
-			switches = []watch.ModelSwitch{} // an overflow-only entry encodes [] not null
+		// A copy that is never nil: an overflow-only entry encodes [] not null.
+		switches := make([]watch.ModelSwitch, 0, len(w.ModelSwitches))
+		for _, sw := range w.ModelSwitches {
+			sw.FromModel = modelswitch.SanitizeModel(sw.FromModel)
+			sw.ToModel = modelswitch.SanitizeModel(sw.ToModel)
+			sw.Source = modelswitch.SanitizeSource(sw.Source)
+			if sw.AgentType != "" { // set only for a subagent
+				sw.AgentType = modelswitch.SanitizeAgentType(sw.AgentType)
+			}
+			switches = append(switches, sw)
 		}
 		entries = append(entries, SessionModelSwitches{
 			Session:     w.Session,
@@ -285,7 +348,8 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 		Class:   class,
 		Alt:     "active",
 
-		ModelSwitches: modelSwitchEntries(snap.Windows),
+		ModelSwitches: modelSwitchEntries(display.all),
+		OwnedRuns:     display.OwnedRuns(),
 	}
 
 	if len(snap.Headroom) > 0 {
@@ -310,7 +374,7 @@ func formatSnapshot(snap *ipc.StateSnapshot, cfg Config) output {
 	if display.Herdr != nil {
 		display.appendHerdr(&out, cfg)
 	} else if len(display.Alerts) > 0 {
-		count := len(display.Windows)
+		count := display.SessionCount()
 		out.SessionCount = &count
 	}
 

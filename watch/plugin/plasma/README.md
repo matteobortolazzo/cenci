@@ -97,6 +97,7 @@ change takes effect immediately.
   that `cenci widget-json` appends to the tooltip is excluded from the session
   list by exact match, so it neither renders as a bogus session row nor inflates
   the session count.
+- The status JSON also carries an additive `owned_runs` array, which this widget does not read.
 
 ## Settings
 

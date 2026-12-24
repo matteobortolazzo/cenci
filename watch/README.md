@@ -6795,6 +6795,19 @@ Ticket failures, planning escalations, missing dispatch sessions and missing
 babysit targets appear under `alerts`. Those rows have no agent process to
 stop. Watch can reconstruct them from GitHub and local checks after a reboot.
 
+An owned Herdr run (launched by `cenci run` and verified by the daemon) is shown once, in its own
+form:
+
+```text
+  Herdr t3 - 42-implement-d782c874 (claude) · owned implement, waiting for input (need-input)
+```
+
+It gives the run's name (never a prompt-derived task), agent, workflow,
+[owned status](docs/herdr-observation.md#owned-runs-in-the-daemon) and, last, the status. A run
+with no terminal starts `(no session)`. A run paired with a fresh Core terminal on this computer
+takes that terminal's row in the `Herdr` section and is not counted in `sessions (N)`. Any other
+owned run is listed under `sessions`.
+
 When the daemon could not read every launch record of its Herdr runs (the
 snapshot's [`ownedIncomplete`](#consuming-status-from-your-own-tool)), this line
 follows the session rows and their hints:
@@ -6919,6 +6932,29 @@ configured agent type (`claude 73%  codex 15%`). It appears only when the daemon
 headroom, so a snapshot without it prints no such line. This configured estimate, the
 same one the [`widget-json`](#budget-headroom) widget shows, stays the input dispatch
 decides on; the native lines above never change a dispatch decision.
+
+#### JSON output (`cenci status --json`)
+
+`cenci status --json` is read-only and prints one JSON object. Like the text form, it exits 0 when
+the daemon is down.
+
+| Key | Content |
+|-----|---------|
+| `daemon` | `running` and, when known, `pid` |
+| `sessions_error` | Present only when the snapshot could not be read: `daemon not reachable` or `error reading snapshot` (fixed text, so it names no path). `session_count` is then `0` and the lists are empty |
+| `session_count` | The count [widget JSON](#herdr-in-widget-json) uses: each fresh terminal once, without alerts, helpers or stale Core rows |
+| `sessions` | Sessions that are neither owned runs nor paired with a Core terminal: `session`, `window_index`, `name`, `agent`, `status` |
+| `alerts` | Alert rows, with the same fields |
+| `owned_runs` | Every owned run in the snapshot, paired or not, with the fields listed under [Herdr in widget JSON](#herdr-in-widget-json). Empty during a Core outage (see below) |
+| `herdr` | The full Core view, in the widget JSON shape. Omitted when Core is not available |
+| `owned_incomplete` | `true` when owned runs may be missing (the snapshot's [`ownedIncomplete`](#consuming-status-from-your-own-tool)). Omitted when false |
+
+During a Core outage the daemon drops owned rows once its view is stale. `owned_runs` is then empty
+and `owned_incomplete` does not report it; only `herdr.stale` signals it, so an empty list does not
+mean there are no owned runs.
+
+The object carries no socket path, session id or repository key. It leaves out budget headroom, the
+dispatch loop and babysit.
 
 #### `/cenci-status` in Claude Code
 
@@ -7079,9 +7115,38 @@ entire terminal is absent remains separate because it cannot be matched.
 `text` and `tooltip` combine local activity and Herdr for existing plugins.
 `local_text` and `local_tooltip` let plugins render those groups separately.
 `session_count` counts each fresh terminal once. A unique paneless hook
-from the same Core session can supply a stronger `local_status` without
-changing Core's own report. The raw socket keeps its operational `windows`
-and `summary` separate from `herdr`.
+from the same Core session, or an owned run in that terminal, can supply a
+stronger `local_status` without changing Core's own report. An escalated
+owned run sets it to `escalated`, which counts as attention like `need-input`.
+The raw socket keeps its operational `windows` and `summary` separate from
+`herdr`.
+
+The top-level `owned_runs` array lists every owned Herdr run in the snapshot,
+and is omitted when there is none. During a Core outage the daemon drops owned
+rows once its view is stale, so the array is omitted then too; only
+`herdr.stale` signals it. Each entry has `terminal` (omitted
+when unknown), `name`, `agent`, `status`, `owned` (`herdr`), `owned_status`,
+`workflow` and `model` (omitted when unknown). Widget JSON has no
+`owned_incomplete` key, so an absent or short `owned_runs` is not proof that
+there are no other runs. [`cenci status --json`](#json-output-cenci-status---json)
+carries that flag.
+
+An owned run paired with a fresh Core terminal on this computer replaces that
+terminal's Core row in `text` and `tooltip`, and its status drives `class`
+and the counts. `herdr` keeps the full Core view. Helper rows and other
+sessions on the terminal stay visible. Remote terminals are never paired.
+When the terminal is lost, or the view has expired, the run gets its own
+local row and the terminal's stale Core rows leave `text` and `tooltip`.
+An expired view also makes `status` and `owned_status` read `unknown`. This
+covers only a snapshot that still carries the run: once the daemon has seen
+the stale view, it drops the row.
+As with hooks, a truncated view that cuts off an owned terminal's row can
+count that terminal twice.
+
+The macOS menu builds its Herdr rows from `herdr`, so a paired run keeps the
+Core wording there, and the menu ignores `local_status: escalated`. A lost or
+expired run appears twice in that menu: as the stale Core row and as its line
+under **Local Watch**.
 
 #### Waybar config
 
