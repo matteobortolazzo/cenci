@@ -561,7 +561,7 @@ func writeArmingState(o Options, repo, path string) (bool, State, error) {
 	s.WakeSupport = false
 	s.WaitReasonSupport = false
 	s.Status = "arming"
-	s.PID = 0
+	s.PID, s.PIDStart = 0, ""
 	if ghErr == nil {
 		s.ClosingIssues = nil
 		for _, i := range pr.ClosingIssuesReferences {
@@ -730,7 +730,10 @@ func supervise(t runTarget, dir, path, lockPath string) (ArmResult, error) {
 	}
 	s.NextCheckAt, s.ProbeIntervalSeconds = time.Time{}, 0
 	waits := &waiter{pr: o.PR, repo: repo, statePath: path, probe: settings.probe}
-	s.PID = os.Getpid()
+	s.PID, s.PIDStart = os.Getpid(), owner.Start
+	if owner.Start == "" {
+		fmt.Fprintf(os.Stderr, "babysit: PR #%s: own start time could not be read; pidStart not recorded\n", o.PR)
+	}
 	// A restarted supervisor over a CI-paused state stays needs-input until its
 	// first tick, rather than briefly reading as running (#1456). So does one
 	// over a recorded head-move hold (#1539), or an unsupported or exhausted
@@ -816,7 +819,7 @@ func supervise(t runTarget, dir, path, lockPath string) (ArmResult, error) {
 				fmt.Fprintf(os.Stderr, "babysit: PR #%s: could not persist state: %v\n", s.PR, saveErr)
 			}
 			if o.Once {
-				s.PID = 0
+				s.PID, s.PIDStart = 0, ""
 				return ArmResult{}, err
 			}
 			waits.waitForNextTick(wait)

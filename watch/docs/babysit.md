@@ -166,7 +166,11 @@ twelve fields in all. A recorded PID that is no longer
 running is treated as gone: its stale lock is cleared before the reset re-arms. A lock
 naming a live supervisor for the PR, or an empty or unparseable lock, is refused and
 nothing is changed (confirm no supervisor is running and delete the lock file to
-recover), and a live PID that is not this PR's babysit process is also refused. A
+recover), and a live PID that fails the state-PID check (#2070, under "Stop ends every
+supervisor it reports stopped" below) is also refused. The lock refusal names what the lock
+holds; an empty one reads `supervisor already running for PR #<pr> (the lock file is empty)`,
+and with no recorded PID an unreadable one reads `(the lock file could not be read: <OS error>)`,
+keeping the OS error. A
 `stopped` state (what `cenci babysit stop` leaves, below) has no agent or budget to
 reset, so reset refuses it with the `cenci babysit <pr> --agent <agent>` re-arm hint.
 
@@ -873,16 +877,14 @@ instant. A `requested`, `pending` or `confirmed` record becomes `stopped`; a `st
   wait is `ErrStopFailed` with the record already `stopped`, and the next stop finds it through
   that record.
 - **Refused (`ErrSupervisorUnverified`, nothing signalled or changed):** the state PID is live
-  and not confirmed; or, with no live state PID, the record names a live PID
+  and fails the state-PID check below; or, with no live state PID, the record names a live PID
   that is not verified, the lock is empty, unparseable or names a verified supervisor other than
-  the record's owner (with or without a record), or the record is unreadable or untrusted.
-  Stop, reset and resolve confirm a state-file PID with `processOwned` and, where procfs is
-  unavailable (macOS, or a Linux host with no readable `/proc`), with the supervisor's command
-  line too, read through one bounded `ps`. A `ps` that fails or times out there refuses a
-  healthy supervisor, and running the command again is safe. A
-  record owner needs `processOwned` and, when the recorded or the probed start time is empty,
-  the supervisor's command line too. A stopped record whose pid was reused, with no comparable
-  start, refuses stop until a re-arm. A confirmed one in that state also refuses, and arming
+  the record's owner (with or without a record), or the record is unreadable or untrusted. A
+  record owner needs a start time that can be read now, `processOwned`, and either a recorded
+  start equal to it or, with no recorded start, the supervisor's command line. Each check reads
+  the start once and judges liveness and identity from that reading, so a failed read refuses on
+  every host and running `stop` again is safe. A stopped record with no recorded start whose pid
+  was reused refuses stop until a re-arm. A confirmed one in that state also refuses, and arming
   answers `duplicate`, until that process exits or the record file is moved aside.
 - **Failed, safe to re-run (`ErrStopFailed`):** with no state PID to signal, the record cannot be
   marked (a busy store or an I/O error). It still succeeds when a lock-free read shows no
@@ -890,6 +892,52 @@ instant. A `requested`, `pending` or `confirmed` record becomes `stopped`; a `st
   names what blocks it and why the mark failed. A PR `.lock` file that cannot be read or removed
   is `ErrStopFailed` too, with the OS error kept: the lock check before anything is marked says
   `nothing was stopped`, while a failure after the stop has passed its checks does not.
+
+**The state-PID check (#2070).** `stop`, `reset` and `resolve` signal the PID in the state file
+only when all of these hold:
+
+- `processOwned` confirms the PID. It goes first, so a gone PID's command line is never read.
+- When the state records `pidStart`, the start time read now is the same. A differing start
+  refuses, and so does one that cannot be read now.
+- The supervisor's command line names this PR, on every host, because `processOwned` may answer
+  from liveness alone. It is read from `/proc/<pid>/cmdline` where procfs is readable (`ps` is
+  never run there) and through one bounded `ps` where procfs is unavailable entirely (macOS, or
+  a Linux host with no readable `/proc`). A command line that cannot be read refuses.
+
+A `ps` that fails or times out therefore refuses a healthy supervisor, and running the command
+again is safe.
+
+`pidStart` is the supervisor's own start time, saved in the state file beside `pid` when it takes
+its lock, `--once` included: the `/proc/<pid>/stat` start where procfs is readable, Unix seconds
+from `ps -o lstart=` where it is unavailable. It is additive (`omitempty`, no
+`stateSchemaVersion` bump) and cleared wherever `pid` is, so a `stopped` state never carries it.
+A state with a PID and no `pidStart` (written by an older supervisor, or after a failed start
+read) has no start to compare: the command line decides, and the start check applies from the
+next arm. A supervisor that cannot read its own start says `own start time could not be read;
+pidStart not recorded` on its stderr.
+
+**Second check before the signal (#2070).** `terminateAndWait` opens the process handle, repeats
+the caller's check (the state-PID check, or the record-owner check) and sends SIGTERM through
+that same handle. On Linux with pidfd support this closes the gap between check and signal: a
+PID reused after the check cannot receive it. Elsewhere the gap is only narrowed. A process that
+has exited by the second check counts as stopped. A live one that fails it is not signalled. For
+a state PID, `stop`, `reset` and `resolve` return `ErrSupervisorUnverified`
+(`refusing to signal pid <n>`) with the state and lock files unchanged. For a record owner,
+`stop` returns `ErrStopFailed` with the same `refusing to signal pid <n>` text; with no live
+state PID its record is already `stopped` by then, so the next stop finds it through that record.
+It is also already `stopped` (unless marking it failed, which only warns) when a live state PID
+was terminated first: that supervisor is gone and its lock removed, but the state file is not
+rewritten, and running `stop` again is safe.
+
+**`ps` evidence (#2070).** Run on Linux with the installed `ps`:
+
+- `TestStop_`, `TestReset_` and `TestResolve_WithoutProcfsTheInstalledPSDecidesWhichStatePIDIsSignalled`,
+  with procfs reported unavailable and neither `ps` reader stubbed: each command terminates a
+  real supervisor fixture and refuses a real unrelated process.
+- `TestInstalledPSReadsTheWholeCommandLineAndAStartTime`: a command line whose `babysit 42`
+  tokens start past column 200 is returned whole, with a numeric start time for the same PID.
+
+macOS: not run: no macOS host
 
 On the host, the unverified-PID, unreadable-record, blocking-lock, unreadable-lock and
 SIGTERM-timeout errors also end with what to do next. One lock error does not: when removing
@@ -905,7 +953,8 @@ an unreadable record, make sure no `cenci babysit <pr>` process is running, repa
 mode of the record file (see Record below) or move it aside, and stop again.
 
 **Stop keeps feedback.** `cenci babysit stop <pr>` terminates the supervisor, waits for it
-to exit, removes the lock and rewrites the state with status `stopped` and PID 0, keeping only
+to exit, removes the lock and rewrites the state with status `stopped` and PID 0 (and no
+`pidStart`), keeping only
 the feedback bookkeeping: pending, addressed and launched keys, the comment watermarks, discussion
 revisions and receipts, the outstanding review launch and consumed nonces, plus the untrusted
 bookkeeping (`heldUntrustedKeys`, `untrustedLaunchCounts`, kept even for a pruned discussion key (#1539), and `headMoveHold`, so a stop and
@@ -1373,7 +1422,7 @@ Anything else is classified as before, and a host arm, whose parent is a shell, 
 - `stopped`: no entry, uncounted.
 - `refused`: `blocked` `supervisor arm refused` (never retried; the arm will not start a supervisor). The record's stored reason is printable and bounded but not path-free, and an entry reaches the sandbox-mounted broadcast socket, so it is never reported (#1850; this replaces the pass-through #1849 had). Host `cenci babysit status` still shows it.
 - a process the state is judged by that is alive while its start time cannot be read although the record has one: `blocked` `supervisor liveness unknown`, delayed in memory like the outcomes under the attempt budget below, with no attempt spent.
-- `confirmed` with a live owner that has no start time to compare, because the record's owner start is empty (a macOS record written before the `ps` start read, or one whose read failed) or the probe reads none now (the line above takes a record that has a start while the probe reads none), and whose command line does not confirm the PR's supervisor: `blocked` `supervisor liveness unverified` (#1936). The command line is skipped only when the recorded and the probed start are both non-empty (#1987), so a record written with an empty start keeps this check even when the probe now returns a start; a macOS owner whose recorded start differs from the probed one is not a live owner at all, so its record is stale and recovered. The liveness alone cannot tell the supervisor from an unrelated process that reuses its pid, so the scan reads the owner's command line and tests it with `cmdlineIsSupervisor` (it needs the PR number, or `#<pr>`, as the token right after `babysit`: the supervisor's own argv is `babysit <pr> --agent ...`, and a foreground `babysit #<pr> --once` run keeps its hash in argv, so `babysit 142`, `babysit #142`, `babysit-42` and `babysit stop 42` are not PR 42's supervisor), without `processOwned`'s #787 liveness fallback. Where procfs is readable, the command line is `/proc/<pid>/cmdline` and one that cannot be read (a hidden or reused pid) is not a confirmation; `ps` is never run. Where procfs is unavailable entirely (macOS), the command line comes from one bounded `ps -ww -o command= -p <pid>` (fixed argv, no shell, an absolute `/bin/ps` or `/usr/bin/ps`, a 1 second timeout, a 16 KiB output cap, stderr discarded). A command line that names the PR's supervisor confirms it: no entry, and the attempt count settles (below). Another command line, or a `ps` that fails, times out or prints nothing, leaves the entry. So on macOS a healthy supervisor verifies through `ps` and settles as on Linux, and the entry shows for a foreign pid holder or for a `ps` that did not answer. The entry is fresh on every scan: no in-memory delay, so a real death is recovered on the scan that sees it, and the attempt count never settles while it shows (below). It clears by itself: when the pid holder exits, the record goes stale and the next scan recovers it, and when a later `ps` read confirms the supervisor, the next scan reports nothing. To check by hand, look in the host process list for a `cenci babysit <pr>` process. `cenci babysit status <pr>` cannot settle it: for a record with no start, where procfs is missing, it is pid-only too (#787), so a reused pid can still read `confirmed` and live there. Where procfs is missing, `cenci babysit stop`, `reset` and `resolve` refuse a PID whose command line does not confirm the PR's supervisor (`refusing to signal pid <n>`) and signal nothing. Linux owners always have a readable start time and are classified as before, with no command-line read, and so is a macOS owner recorded and probed through the `ps` start read.
+- `confirmed` with a live owner that has no start time to compare, because the record's owner start is empty (a macOS record written before the `ps` start read, or one whose read failed) or the probe reads none now (the line above takes a record that has a start while the probe reads none), and whose command line does not confirm the PR's supervisor: `blocked` `supervisor liveness unverified` (#1936). The command line is skipped only when the recorded and the probed start are both non-empty (#1987), so a record written with an empty start keeps this check even when the probe now returns a start; a macOS owner whose recorded start differs from the probed one is not a live owner at all, so its record is stale and recovered. The liveness alone cannot tell the supervisor from an unrelated process that reuses its pid, so the scan reads the owner's command line and tests it with `cmdlineIsSupervisor` (it needs the PR number, or `#<pr>`, as the token right after `babysit`: the supervisor's own argv is `babysit <pr> --agent ...`, and a foreground `babysit #<pr> --once` run keeps its hash in argv, so `babysit 142`, `babysit #142`, `babysit-42` and `babysit stop 42` are not PR 42's supervisor), without `processOwned`'s #787 liveness fallback. Where procfs is readable, the command line is `/proc/<pid>/cmdline` and one that cannot be read (a hidden or reused pid) is not a confirmation; `ps` is never run. Where procfs is unavailable entirely (macOS), the command line comes from one bounded `ps -ww -o command= -p <pid>` (fixed argv, no shell, an absolute `/bin/ps` or `/usr/bin/ps`, a 1 second timeout, a 16 KiB output cap, stderr discarded). A command line that names the PR's supervisor confirms it: no entry, and the attempt count settles (below). Another command line, or a `ps` that fails, times out or prints nothing, leaves the entry. So on macOS a healthy supervisor verifies through `ps` and settles as on Linux, and the entry shows for a foreign pid holder or for a `ps` that did not answer. The entry is fresh on every scan: no in-memory delay, so a real death is recovered on the scan that sees it, and the attempt count never settles while it shows (below). It clears by itself: when the pid holder exits, the record goes stale and the next scan recovers it, and when a later `ps` read confirms the supervisor, the next scan reports nothing. To check by hand, look in the host process list for a `cenci babysit <pr>` process. `cenci babysit status <pr>` cannot settle it: for a record with no start, where procfs is missing, it is pid-only too (#787), so a reused pid can still read `confirmed` and live there. On every host, Linux included, `cenci babysit stop`, `reset` and `resolve` refuse a state-file PID whose command line does not confirm the PR's supervisor (`refusing to signal pid <n>`) and signal nothing (#2070, see "The state-PID check" above). Linux owners always have a readable start time and are classified as before, with no command-line read, and so is a macOS owner recorded and probed through the `ps` start read.
 - `confirmed` with any other live owner: no entry, and the attempt count settles (below).
 - an arm in flight (`requested` with a live requester inside `armingLivenessGrace`, `pending` with a live child) or a `requested` record whose recorded child is alive: `pending` `arm in progress`, never claimed.
 - anything else is stale and recoverable: a `confirmed` record whose owner is gone, a `pending` one whose child is gone, a `requested` one whose requester and child are gone or whose grace ended.

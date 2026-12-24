@@ -147,7 +147,7 @@ func Resolve(pr, key, explicit string, refusal func(agent string) string) error 
 	if recorded {
 		recordHumanResolution(&s, key)
 	}
-	s.PID = 0
+	s.PID, s.PIDStart = 0, ""
 	s.UpdatedAt = time.Now().UTC()
 	if err := save(path, s); err != nil {
 		if stoppedFeedbackOnly(s) {
@@ -226,7 +226,7 @@ func resolveHeadMove(pr, sha, explicit string, refusal func(agent string) string
 		return fmt.Errorf("%w; the supervisor for PR #%s was stopped to resolve it and was not re-armed, so re-arm it with cenci babysit %s --agent %s", err, pr, pr, s.Agent)
 	}
 	s.HeadMoveHold = nil
-	s.PID = 0
+	s.PID, s.PIDStart = 0, ""
 	s.UpdatedAt = time.Now().UTC()
 	if err := save(path, s); err != nil {
 		if stoppedFeedbackOnly(s) {
@@ -307,7 +307,7 @@ func resolveActorHeld(pr, key, explicit string, refusal func(agent string) strin
 		s.ActorHeldKeys = nil
 	}
 	s.HeldUntrustedKeys = removeKeys(s.HeldUntrustedKeys, []string{key})
-	s.PID = 0
+	s.PID, s.PIDStart = 0, ""
 	s.UpdatedAt = now
 	if err := save(path, s); err != nil {
 		if stoppedFeedbackOnly(s) {

@@ -1,6 +1,7 @@
 package babysit
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -43,9 +44,9 @@ const defaultResetInterval = 15 * time.Minute
 // hold fields (targetGoneTicks, holdReason, holdDetail, #1711); feedback
 // bookkeeping and conflictRepairHeadSha are kept. A CI-paused supervisor keeps its
 // pid while paused, so a recorded pid has three outcomes (#1490):
-//   - owned and live: statePIDVerified confirms it (processOwned and, without
-//     procfs, the supervisor's command line), it is sent SIGTERM and awaited
-//     for resetExitWait.
+//   - owned and live: statePIDVerified confirms it (processOwned, the recorded
+//     start time and the supervisor's command line), it is verified again just
+//     before the signal, sent SIGTERM and awaited for resetExitWait.
 //   - gone: it is not confirmed and processGone proves the pid no longer
 //     exists (ESRCH), e.g. after a reboot. Nothing is signalled; the stale lock
 //     is cleared (unless it names a live supervisor for the PR or cannot be
@@ -156,7 +157,7 @@ func ResetTo(pr, explicit string, target ResetTarget, refusal func(agent string)
 	s.CICapNotified = false
 	s.CIRepairTracked = false
 	s.BranchUpdate = nil
-	s.PID = 0
+	s.PID, s.PIDStart = 0, ""
 	s.UpdatedAt = time.Now().UTC()
 	if err := save(path, s); err != nil {
 		return fmt.Errorf("any supervisor for PR #%s was stopped, but the retry budget was not reset and nothing was re-armed: %w; fix the cause, then re-arm with cenci babysit %s --agent %s", cleanPR, err, cleanPR, s.Agent)
@@ -230,15 +231,18 @@ func reArm(dir, repo, pr string, s State) (ArmResult, error) {
 // no lock behind, returning the state the caller may now rewrite. Its states:
 //   - no state file: ErrNoSupervisor. An unreadable one: an error wrapping
 //     ErrStateUnreadable, text and path as readStateStrict gives them.
-//   - a recorded pid that statePIDVerified confirms is sent SIGTERM and awaited,
-//     its lock removed, and the state re-read: the supervisor may have saved
-//     while it was dying, and rewriting the first read would overwrite that save.
+//   - a recorded pid that statePIDVerified confirms is sent SIGTERM and awaited
+//     (terminateAndWait, which verifies it again first and refuses a live one that
+//     no longer passes), its lock removed, and the state re-read: the supervisor
+//     may have saved while it was dying, and rewriting the first read would
+//     overwrite that save.
 //   - a pid that is provably gone: nothing is signalled, the stale lock is
 //     cleared (a live or unparseable one refuses) and the first read stays
 //     current; a stderr note says so.
 //   - a live pid that is not confirmed as ours: refused, state and lock
 //     untouched.
-//   - no pid: a lock file still refuses ("supervisor already running").
+//   - no pid: a lock file still refuses ("supervisor already running"), saying
+//     who it names, that it is empty, or why it could not be read.
 func quiesceSupervisor(path, pr string, check func(State) error) (State, error) {
 	lockPath := path + ".lock"
 	s, err := readStateStrict(path)
@@ -255,9 +259,12 @@ func quiesceSupervisor(path, pr string, check func(State) error) (State, error) 
 	}
 
 	if s.PID > 0 {
-		if !statePIDVerified(s.PID, pr) {
+		verified := func() bool { return statePIDVerified(s.PID, s.PIDStart, pr) }
+		// reset and each form of resolve share this refusal, so the retry names no command.
+		refused := refusedPID(ErrSupervisorUnverified, s.PID, cmp.Or(s.Repo, "this repository"), pr, "run this command again")
+		if !verified() {
 			if !processGone(s.PID) {
-				return State{}, &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", s.PID)}
+				return State{}, refused
 			}
 			if err := clearStaleLock(lockPath, pr); err != nil {
 				return State{}, err
@@ -265,7 +272,10 @@ func quiesceSupervisor(path, pr string, check func(State) error) (State, error) 
 			fmt.Fprintln(os.Stderr, staleStateNote(s.PID, pr))
 			return s, nil
 		}
-		if err := terminateAndWait(s.PID, pr); err != nil {
+		if err := terminateAndWait(s.PID, pr, verified); err != nil {
+			if errors.Is(err, errUnverifiedAtSignal) {
+				return State{}, refused
+			}
 			return State{}, err
 		}
 		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
@@ -280,21 +290,38 @@ func quiesceSupervisor(path, pr string, check func(State) error) (State, error) 
 		}
 		return fresh, nil
 	}
-	if _, err := os.Stat(lockPath); err == nil {
-		owner, _ := os.ReadFile(lockPath)
-		return State{}, fmt.Errorf("supervisor already running for PR #%s (%s)", pr, strings.TrimSpace(string(owner)))
-	} else if !os.IsNotExist(err) {
-		return State{}, err
+	owner, err := os.ReadFile(lockPath)
+	switch {
+	case os.IsNotExist(err):
+		return s, nil
+	case err != nil:
+		return State{}, fmt.Errorf("supervisor already running for PR #%s (the lock file could not be read: %w)", pr, err)
 	}
-	return s, nil
+	return State{}, errors.New(lockHeldText(pr, strings.TrimSpace(string(owner))))
 }
 
-// terminateAndWait sends SIGTERM to the verified supervisor pid and polls
-// processOwned until it is gone or resetExitWait elapses.
-func terminateAndWait(pid int, pr string) error {
+// errUnverifiedAtSignal is terminateAndWait's refusal: the pid is live but failed
+// the check repeated just before the signal. Each caller turns it into its own
+// classified error.
+var errUnverifiedAtSignal = errors.New("supervisor failed verification before the signal")
+
+// terminateAndWait sends SIGTERM to the supervisor pid its caller verified and polls
+// processOwned until it is gone or resetExitWait elapses. It opens the process
+// handle first, repeats the caller's check and signals through that handle (#2070),
+// so on Linux with pidfd support a pid reused after the check cannot be signalled;
+// elsewhere the gap is only narrowed. A process that exited by then counts as
+// stopped; a live one that fails the check is errUnverifiedAtSignal, unsignalled.
+func terminateAndWait(pid int, pr string, verified func() bool) error {
 	proc, err := os.FindProcess(pid)
 	if err != nil {
 		return err
+	}
+	if !verified() {
+		// Signal 0 asks about the process the handle holds, not the pid number.
+		if errors.Is(proc.Signal(syscall.Signal(0)), os.ErrProcessDone) {
+			return nil
+		}
+		return errUnverifiedAtSignal
 	}
 	if err := proc.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("stop pid %d: %w", pid, err)

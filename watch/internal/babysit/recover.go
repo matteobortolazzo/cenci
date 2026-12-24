@@ -105,6 +105,12 @@ const (
 // host without procfs never confirms a process by being alive (#1936).
 var supervisorCommandLine = defaultSupervisorCommandLine
 
+// procCommandLine is a test seam over the procfs command-line read of
+// defaultSupervisorCommandLine, so a test on Linux can reach the real `ps` read (#2070).
+var procCommandLine = func(pid int) ([]byte, error) {
+	return os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+}
+
 // defaultSupervisorCommandLine reads /proc/<pid>/cmdline. Where procfs is readable at all
 // (Linux), a command line that cannot be read is "not confirmed" and `ps` is never run.
 // Where procfs is unavailable entirely (macOS), the command line comes from a bounded
@@ -112,7 +118,7 @@ var supervisorCommandLine = defaultSupervisorCommandLine
 // confirmed" too. Both paths test the text with cmdlineIsSupervisor, which needs the PR as
 // the token right after `babysit` (#1987), so another PR's supervisor is not this one's.
 func defaultSupervisorCommandLine(pid int, pr string) bool {
-	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
+	b, err := procCommandLine(pid)
 	if err == nil {
 		return cmdlineIsSupervisor(b, pr)
 	}

@@ -3,14 +3,14 @@ package babysit
 // The bounded `ps` reads the babysit supervision checks use on a host with no procfs at
 // all (macOS), where /proc/<pid>/cmdline and /proc/<pid>/stat never exist: the command line
 // (`ps -ww -o command=`, the recovery scan, #1936, and the check before stop, reset or resolve
-// signals a pid, #2061) and the start time (`ps -o lstart=`, the
-// supervision probe, #1987). They follow the subprocess conventions of internal/refinerun's
-// Darwin hostproc and internal/procancestry: a fixed argv with no shell, a context timeout
-// plus WaitDelay, a capped stdout and a discarded stderr. Unlike them they pass no inherited
-// environment, only LC_ALL=C (plus TZ=UTC for the start time), because the answer decides
-// whether a pid is the supervisor. Neither package can be imported here (refinerun's reader
-// is unexported and procancestry's reads the whole process table), so the convention is
-// repeated, once, in runPS.
+// signals a pid, #2061) and the start time (`ps -o lstart=`, the supervision probe, #1987,
+// which that check compares with the recorded start, #2070). They follow the subprocess
+// conventions of internal/refinerun's Darwin hostproc and internal/procancestry: a fixed
+// argv with no shell, a context timeout plus WaitDelay, a capped stdout and a discarded
+// stderr. Unlike them they pass no inherited environment, only LC_ALL=C (plus TZ=UTC for
+// the start time), because the answer decides whether a pid is the supervisor. Neither
+// package can be imported here (refinerun's reader is unexported and procancestry's reads
+// the whole process table), so the convention is repeated, once, in runPS.
 
 import (
 	"bytes"
@@ -42,9 +42,8 @@ var (
 	psBinaries = []string{"/bin/ps", "/usr/bin/ps"}
 
 	// procfsAvailable and psCommandLine are test seams: procfsAvailable gates both `ps` reads
-	// (supervisorCommandLine and probeSupervision) and tells statePIDVerified whether the
-	// command line is needed (#2061), psCommandLine is used only by supervisorCommandLine and
-	// psStartTime only by probeSupervision (#1987).
+	// (supervisorCommandLine and probeSupervision), psCommandLine is used only by
+	// supervisorCommandLine and psStartTime only by probeSupervision (#1987).
 	procfsAvailable = procfsReadable
 	psCommandLine   = defaultPSCommandLine
 	psStartTime     = defaultPSStartTime
