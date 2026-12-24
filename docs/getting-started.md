@@ -247,8 +247,8 @@ Herdr Core host. Open that agent in Herdr Mobile to answer its questions.
 
 `cenci run` uses Herdr Core and needs no tmux installation (dispatch and babysit
 still use tmux). If it answers `unknown:` because legacy tmux work may still hold
-the ticket, follow the `recovery:` line: let that work finish or close its window,
-or run `cenci babysit stop <pr>` for a supervisor. See
+the ticket, follow the `recovery:` line: let that work finish or close its window.
+Stopping a babysit supervisor does not end a repair worker it started. See
 [Draining legacy tmux runs](../watch/README.md#draining-legacy-tmux-runs).
 
 Claude Code and Codex both read the repository's canonical `AGENTS.md` guidance natively,

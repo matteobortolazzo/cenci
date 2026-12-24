@@ -708,6 +708,24 @@ func TestHerdrCoreOnlyUnreachableCore(t *testing.T) {
 	}
 }
 
+// A stopped server leaves a terminal without `keep` finished, and the next get
+// restarts Core: unknown, with the record unchanged.
+func TestHerdrCoreOnlyServerStop(t *testing.T) {
+	c := newCoreOnly(t)
+	first, _, gone := c.launch()
+	record := c.record()
+
+	c.mustRun("server", "stop")
+	c.waitFor("the terminal to read finished", func() bool {
+		term, ok := c.terminal(first.Terminal.Address)
+		return ok && term.State == "finished" && gone()
+	})
+	c.requireRun(c.call(), first, "unknown")
+	if c.record() != record {
+		t.Error("the run record changed after the server stop")
+	}
+}
+
 // A kept terminal comes back from a Core restart with the same address, name and
 // creation time but another program. That is not the run, and it is not proof the
 // run's terminal is gone: unknown, and nothing else is launched.

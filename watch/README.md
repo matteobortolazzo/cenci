@@ -583,13 +583,19 @@ and the first one found is reported:
 | A dispatch capacity ledger that cannot be read | `the dispatch capacity ledger cannot be read` | Run `cenci dispatch status` for the cause, follow the manual recovery under [Shared worker limit and the admission ledger](#shared-worker-limit-and-the-admission-ledger), then retry |
 | A dispatch capacity ledger entry for the repository and number | `a legacy tmux worker still holds this ticket in the dispatch capacity ledger` | Let the worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
 | A tmux run record of the requested workflow not proven over: a confirmed one until its launch processes are proven gone, a reservation until its launching process is gone | `a legacy tmux run record may still hold this ticket` | Let the run finish or close its tmux window, then retry; if tmux is gone, follow this section |
-| An armed `cenci babysit` supervisor with a tmux target. `ci-repair`, `merge-repair` and `babysit-review` match the supervised PR number; `refine` and `implement` match the issues the PR closes, and every issue while the PR has not been read yet. A supervisor that is still arming counts before it records its target | `an armed babysit supervisor with a tmux target may launch work for this ticket` | Let the PR finish, or run `cenci babysit stop <pr>`, then retry |
+| For `refine` and `implement`: a `cenci babysit` repair worker in the capacity ledger, running or not yet reconciled, whose PR closes the issue, even after its supervisor stopped. It holds every issue while no babysit state can say what the PR closes (no state, unreadable or never read) | `a legacy tmux repair worker that may be working on this issue is still in the dispatch capacity ledger` | Let the repair worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
+| An armed `cenci babysit` supervisor with a tmux target. `ci-repair`, `merge-repair` and `babysit-review` match the supervised PR number; `refine` and `implement` match the issues the PR closes (the latest read plus the first one babysit pinned), and every issue while the PR has not been read yet. A supervisor that is still arming counts before it records its target | `an armed babysit supervisor with a tmux target may launch work for this ticket` | Let the PR finish, or run `cenci babysit stop <pr>`, then retry. A repair worker it already started keeps holding the ticket (row above) |
 | A babysit state file of this repository (of this PR, for the PR workflows) that cannot be read, or whose PR is not a number | `a babysit state file of this repository cannot be read` | Run `cenci babysit list`, confirm no supervisor is running for that PR, then fix or remove its state and retry |
-| A babysit state directory that cannot be read | `the babysit state cannot be read` | Run `cenci babysit list`, fix what it reports, then retry |
+| A babysit state directory, or a record of a `--state-dir`, that cannot be read | `the babysit state cannot be read` | Run `cenci babysit list`, fix what it reports, check that those directories and records can be read, then retry |
+
+The check reads the default babysit state directory and every `--state-dir` a
+supervisor has been run with. Each is recorded in `state-dirs/` under the default
+directory; one that no longer exists is skipped. For a supervisor in such a
+directory, add `--state-dir <dir>` to the `cenci babysit` commands above.
 
 A refusal is an ordinary `unknown` result: exit `1`, the reason and `recovery:` line
 on stderr, or with `--json` the same 16 keys as any other result (`runner` is
-`worker` for a ledger entry). It changes nothing: no record, ledger entry, supervisor
+`worker` for a ledger entry, a repair worker included). It changes nothing: no record, ledger entry, supervisor
 or config is modified, migrated, retargeted or deleted. Babysit still launches in
 tmux until #1682, so every armed supervisor counts.
 
@@ -602,6 +608,15 @@ Not checked: `--dry-run`, untracked launches (see above), `--backend tmux`, and 
 launches dispatch, babysit and fleet make themselves. Schema 1 and 2 Herdr records
 are not refused. A tmux record proven over goes on to the ordinary lookup, which may
 delete it.
+
+Known gaps:
+
+- A plain tmux run without Remote Control (`--backend tmux` or `--session`) writes
+  no record, so a live `<number>-implement` window started that way is not seen.
+- A supervisor armed with `--state-dir` before this version is not recorded, so it
+  is not seen until it is armed again.
+- A stopped supervisor keeps only the closing issues of its first PR read, so an
+  issue linked to the PR later is not held by a repair worker it left behind.
 
 **Changed for scripts:** a Herdr `cenci run` that meets a dispatch worker used to
 report `active` and exit `0`; it now reports `unknown` and exits `1`. One narrow gap
@@ -633,7 +648,8 @@ prints no JSON.
    under [Shared worker limit and the admission
    ledger](#shared-worker-limit-and-the-admission-ledger), only after confirming no
    worker is live.
-5. **A supervisor** is disarmed with `cenci babysit stop <pr>`.
+5. **A supervisor** is disarmed with `cenci babysit stop <pr>`. That does not end a
+   repair worker it already started: drain that window too (steps 2 and 4).
 
 ### Inspecting tracked runs (`cenci runs`)
 

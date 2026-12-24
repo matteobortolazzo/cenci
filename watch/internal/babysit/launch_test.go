@@ -2038,6 +2038,7 @@ func TestArmedTmuxSupervisor(t *testing.T) {
 		{"no tmux target", with(func(s *State) { s.Status, s.LaunchSession = "needs-input", "" }), "owner/repo", 7, true, TmuxClaim{}},
 		{"PR never read", with(func(s *State) { s.Status, s.ClosingIssues = "needs-input", nil }), "owner/repo", 42, false, TmuxClaim{PR: "7"}},
 		{"PR read, closes nothing", with(func(s *State) { s.ClosingIssues, s.AutomergePin = nil, &automergePin{} }), "owner/repo", 42, false, TmuxClaim{}},
+		{"re-arm with a failed read keeps the pin", with(func(s *State) { s.ClosingIssues, s.AutomergePin = nil, &automergePin{ClosingIssues: []int{42}} }), "owner/repo", 42, false, TmuxClaim{PR: "7"}},
 		{"PR never read, orphaned arm", with(func(s *State) { s.ClosingIssues, s.UpdatedAt = nil, time.Now().Add(-time.Hour) }), "owner/repo", 42, false, TmuxClaim{}},
 		{"PR never read, another repository", with(func(s *State) { s.ClosingIssues = nil }), "owner/other", 42, false, TmuxClaim{}},
 	} {
@@ -2163,6 +2164,83 @@ func TestArmedTmuxSupervisorUnreadableState(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A repair worker outlives its supervisor. It holds the issues its PR closes,
+// and every issue when the states cannot say which those are.
+func TestArmedTmuxSupervisorRepairWorker(t *testing.T) {
+	stubProcessOwned(t, false)
+	stopped := func(closing []int, pin *automergePin) State {
+		return State{Repo: "owner/repo", PR: "7", Status: "stopped", ClosingIssues: closing, AutomergePin: pin}
+	}
+	held := TmuxClaim{PR: "7", Worker: true}
+	for _, tc := range []struct {
+		name  string
+		state any // a State, raw file content, or nil for no file
+		want  TmuxClaim
+	}{
+		{"no state file", nil, held},
+		{"unreadable state", "{", held},
+		{"PR never read", stopped(nil, nil), held},
+		{"pinned closing issue", stopped(nil, &automergePin{ClosingIssues: []int{42}}), held},
+		{"latest closing issue", stopped([]int{42}, &automergePin{}), held},
+		{"closes another issue", stopped(nil, &automergePin{ClosingIssues: []int{43}}), TmuxClaim{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := statePath(dir, "owner/repo", "7")
+			switch s := tc.state.(type) {
+			case State:
+				writeStateFile(t, path, s)
+			case string:
+				writeStrictFile(t, dir, filepath.Base(path), s, 0o600)
+			}
+			got, err := ArmedTmuxSupervisor(dir, "owner/repo", 42, false, 7)
+			if err != nil || got != tc.want {
+				t.Errorf("claim = %+v, %v; want %+v", got, err, tc.want)
+			}
+		})
+	}
+}
+
+// An arm with a --state-dir of its own is recorded under the default directory,
+// so the reader that only knows the default one finds it.
+func TestArmedTmuxSupervisorRecordedStateDir(t *testing.T) {
+	e := newArmEnv(t)
+	if _, err := e.arm(); err != nil {
+		t.Fatal(err)
+	}
+	def, err := stateDir("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, want TmuxClaim, wantErr bool) {
+		t.Helper()
+		got, err := ArmedTmuxSupervisor("", "o/r", 42, true)
+		if got != want || (err != nil) != wantErr {
+			t.Errorf("%s: claim = %+v, %v; want %+v, error %v", what, got, err, want, wantErr)
+		}
+	}
+	check("recorded", TmuxClaim{PR: "42", CustomDir: true}, false)
+
+	moved := e.dir + ".moved"
+	if err := os.Rename(e.dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	check("a recorded directory that is gone", TmuxClaim{}, false)
+	if err := os.WriteFile(e.dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("a recorded directory that cannot be listed", TmuxClaim{}, true)
+
+	records, err := filepath.Glob(filepath.Join(def, stateDirsName, "*"))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("records = %v, %v; want one", records, err)
+	}
+	if err := os.WriteFile(records[0], []byte("relative"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check("a record that is not an absolute path", TmuxClaim{}, true)
 }
 
 // A state directory that does not exist holds nothing; one that cannot be listed

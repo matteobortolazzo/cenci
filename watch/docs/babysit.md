@@ -1119,6 +1119,7 @@ gate, a repair budget or a delay (P41): the hold reason lives in display-only fi
 **It is host-only**, like `reset` and `wake`: the state files live on the host, and there is no
 daemon relay for `list`. The directory defaults to `$XDG_STATE_HOME/cenci/babysit`; `--state-dir`
 overrides it. Rows are sorted by repo (case-insensitively), then PR number.
+Arming records a `--state-dir` under the default `state-dirs/` for `cenci run`, and fails if it cannot (#1802).
 
 | Exit | Meaning |
 |------|---------|

@@ -10,23 +10,28 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
+	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
-// LegacySupervisor is an armed babysit supervisor with a tmux launch target; the
-// zero value is none. PR is the supervised pull request. Unreadable marks one
-// inferred from a state file that could not be read.
+// LegacySupervisor is babysit's claim on a launch; the zero value is none. PR is
+// the supervised pull request of an armed supervisor with a tmux launch target,
+// or, with Worker, of a repair worker that may be working on the issue.
+// Unreadable marks a claim inferred from a state file that could not be read, and
+// CustomDir a state outside the default directory.
 type LegacySupervisor struct {
-	PR         string
-	Unreadable bool
+	PR                            string
+	Unreadable, Worker, CustomDir bool
 }
 
-// LegacySupervisorReader reads the armed supervisor that may launch work for
-// number in repo: the supervised PR itself when byPR, else a PR closing that
-// issue. The caller supplies it, so this package stays off babysit's state.
-type LegacySupervisorReader func(repo string, number int, byPR bool) (LegacySupervisor, error)
+// LegacySupervisorReader reads what may launch or be doing work for number in
+// repo: the supervised PR itself when byPR, else a PR closing that issue.
+// repairPRs are the PRs whose repair worker is in the capacity ledger. The caller
+// supplies it, so this package stays off babysit's state.
+type LegacySupervisorReader func(repo string, number int, byPR bool, repairPRs ...int) (LegacySupervisor, error)
 
 // errTmuxMissing is the refusal of an explicit tmux launch on a host without
 // tmux.
@@ -59,7 +64,16 @@ func declineLegacy(opts Opts, id remoteIdentity, name string) (res RemoteResult,
 		return rr.refuse(ledgerUnreadableReason, ledgerRecovery, refinerun.Record{}), true
 	}
 	if entry, held := heldBy(snap, rr.key); held {
-		return rr.legacyWorker(entry), true
+		return rr.legacyWorker(entry, "a legacy tmux worker still holds this ticket in the dispatch capacity ledger", "the worker"), true
+	}
+	// A repair worker holds its PR's number, not the issues the PR closes, and
+	// outlives a stopped supervisor: babysit's states say which issues those are.
+	byPR := rr.key.Subject() == refinerun.SubjectPR
+	var repairs []int
+	for _, e := range snap.Entries {
+		if !byPR && e.Kind.Repair() && strings.EqualFold(e.Repo, rr.key.Repo) {
+			repairs = append(repairs, e.Ticket)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), remoteAdmitTimeout)
@@ -71,19 +85,26 @@ func declineLegacy(opts Opts, id remoteIdentity, name string) (res RemoteResult,
 		return rr.legacyRecord(rec), true
 	}
 
-	claim, err := opts.DeclineLegacy(rr.key.Repo, rr.key.Issue, rr.key.Subject() == refinerun.SubjectPR)
+	claim, err := opts.DeclineLegacy(rr.key.Repo, rr.key.Issue, byPR, repairs...)
+	stateDir := ""
+	if claim.CustomDir {
+		stateDir = " --state-dir <the directory it was armed with>"
+	}
 	switch {
-	// The error names the state directory, so it is not echoed: `babysit list`
-	// shows it.
+	// The error names the state directory, so it is not echoed.
 	case err != nil:
 		return rr.refuse("the babysit state cannot be read",
-			"run cenci babysit list, fix what it reports, then run this command again", refinerun.Record{}), true
+			"run cenci babysit list, fix what it reports, check that the babysit state directories (the default one, its state-dirs records and any --state-dir) can be read, then run this command again", refinerun.Record{}), true
+	case claim.Worker:
+		pr, _ := strconv.Atoi(claim.PR)
+		entry, _ := heldBy(snap, refinerun.Key{Repo: rr.key.Repo, Issue: pr})
+		return rr.legacyWorker(entry, "a legacy tmux repair worker that may be working on this issue is still in the dispatch capacity ledger", "the repair worker of PR #"+claim.PR), true
 	case claim.Unreadable:
 		return rr.refuse("a babysit state file of this repository cannot be read",
-			fmt.Sprintf("run cenci babysit list, confirm no supervisor is running for PR #%s, then fix or remove its state and run this command again", claim.PR), refinerun.Record{}), true
+			fmt.Sprintf("run cenci babysit list%s, confirm no supervisor is running for PR #%s, then fix or remove its state and run this command again", stateDir, claim.PR), refinerun.Record{}), true
 	case claim.PR != "":
 		return rr.refuse("an armed babysit supervisor with a tmux target may launch work for this ticket",
-			fmt.Sprintf("let PR #%s finish, or run cenci babysit stop %s, then run this command again", claim.PR, claim.PR), refinerun.Record{}), true
+			fmt.Sprintf("let PR #%s finish, or run cenci babysit stop %s%s; a repair worker it already started keeps holding the ticket after the stop, so let that one finish or close its window and run cenci dispatch --reconcile; then run this command again", claim.PR, claim.PR, stateDir), refinerun.Record{}), true
 	}
 	return RemoteResult{}, false
 }
@@ -95,15 +116,15 @@ func (r *remoteRun) refuse(reason, recovery string, rec refinerun.Record) Remote
 	return res
 }
 
-// legacyWorker is the refusal of an issue a tmux worker holds in the ledger. A
-// reserved entry may not name its window yet.
-func (r *remoteRun) legacyWorker(e capacity.Entry) RemoteResult {
+// legacyWorker is the refusal of an issue a tmux worker, named who, holds in the
+// ledger. A reserved entry may not name its window yet.
+func (r *remoteRun) legacyWorker(e capacity.Entry, reason, who string) RemoteResult {
 	window := "its window"
 	if e.Window != "" {
 		window = fmt.Sprintf("its window %q", e.Window)
 	}
-	res := r.refuse("a legacy tmux worker still holds this ticket in the dispatch capacity ledger",
-		"let the worker finish or close "+window+", run cenci dispatch --reconcile, then run this command again"+drainWithoutTmux, refinerun.Record{})
+	res := r.refuse(reason,
+		"let "+who+" finish or close "+window+", run cenci dispatch --reconcile, then run this command again"+drainWithoutTmux, refinerun.Record{})
 	res.Runner = RunnerWorker
 	return res
 }

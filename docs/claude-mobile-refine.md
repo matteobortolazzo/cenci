@@ -43,7 +43,8 @@ This is an `unknown:` result (exit status 1) that starts nothing and changes not
 
 - **A dispatch worker holds the story.** Let it finish or close its window, run `cenci dispatch --reconcile`, then press `M` again. If tmux is gone, follow [Draining legacy tmux runs](../watch/README.md#draining-legacy-tmux-runs).
 - **An earlier tmux run may still be live.** Let it finish or close its tmux window, then press `M` again. If tmux is gone, follow [Draining legacy tmux runs](../watch/README.md#draining-legacy-tmux-runs).
-- **A babysit supervisor with a tmux target watches a PR that closes the story.** Let the PR finish, or run `cenci babysit stop <pr>`, then press `M` again.
+- **A babysit supervisor with a tmux target watches a PR that closes the story.** Let the PR finish, or run `cenci babysit stop <pr>`, then press `M` again. A repair worker it already started still holds the story (next item).
+- **A babysit repair worker may be working on the story.** Let it finish or close its window, run `cenci dispatch --reconcile`, then press `M` again.
 - **Babysit state cannot be read.** Run `cenci babysit list`. When the line names a PR, confirm no supervisor is running for it before you fix or remove its state. Otherwise fix what the list reports. Then press `M` again.
 - **The dispatch capacity ledger cannot be read.** Run `cenci dispatch status` for the cause, follow the manual recovery under [Shared worker limit and the admission ledger](../watch/README.md#shared-worker-limit-and-the-admission-ledger), then press `M` again.
 

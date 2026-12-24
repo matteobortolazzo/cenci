@@ -432,6 +432,10 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 	if err != nil {
 		return ArmResult{}, err
 	}
+	// Before anything launches: `cenci run` must be able to find this state (#1802).
+	if err := recordStateDir(dir); err != nil {
+		return ArmResult{}, fmt.Errorf("record the babysit state directory: %w", err)
+	}
 	path := statePath(dir, repo, o.PR)
 	lockPath := path + ".lock"
 	if !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" {

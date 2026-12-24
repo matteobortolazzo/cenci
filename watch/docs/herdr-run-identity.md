@@ -159,9 +159,9 @@ admission, is #1681's decision. The identity rules above do not depend on it.
 
 **Supervision (#1682)** keys a repair by the pull request number and the `pr`
 workflows, under the repo-scoped terminal name (there is no bare Herdr form for
-them), and launches only on `fresh`. Until it moves repairs to Core, an armed
-supervisor with a tmux target makes `cenci run` refuse the pull request and the
-issues it closes.
+them), and launches only on `fresh`. Until it moves repairs to Core, `cenci run`
+declines around its tmux work as described under
+[Legacy tmux work](#legacy-tmux-work).
 
 **Cleanup (#1744)** acts only on a verified identity, the way `Store.Stop` does: one
 Core endpoint resolved once, the evidence re-read on it immediately before the
@@ -171,9 +171,19 @@ a worktree. A kept shell at a run's address is not the run, and is not `active`.
 
 ## Legacy tmux work
 
-`cenci run` declines a Herdr launch while tmux work may still hold the ticket. The
-check only reads and migrates nothing. It is not a complete view of tmux work: a
-crashed supervisor the daemon has not yet restarted does not count as armed (one
-left in `needs-input` still does), and tmux run records are read for the requested
-workflow only. See
+`cenci run` declines a tracked Herdr launch while tmux work may still hold the
+ticket. The check only reads and migrates nothing. Besides ledger entries and run
+records of the number itself, it declines:
+
+- `ci-repair`, `merge-repair` and `babysit-review` of a pull request with an armed
+  supervisor with a tmux target;
+- `refine` and `implement` of an issue that such a pull request closes;
+- `refine` and `implement` of an issue while a repair worker of a pull request that
+  closes it is in the capacity ledger, whether or not its supervisor still runs.
+
+A pull request's closing issues are the latest read plus the first one babysit
+pinned. While no state can say what it closes (never read, unreadable or, for a
+repair worker, no state at all), every issue of the repository is declined.
+
+It is not a complete view of tmux work. See the limits under
 [Draining legacy tmux runs](../README.md#draining-legacy-tmux-runs).

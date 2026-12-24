@@ -186,9 +186,24 @@ func (h *legacyHost) seedTmuxRecord(confirmed bool, launcherPID int) {
 // seedLedger stores a confirmed dispatch worker of owner/repo#42 in its window.
 func (h *legacyHost) seedLedger() {
 	h.t.Helper()
-	h.write(filepath.Join(h.stateDir("capacity"), "ledger.json"), `{"schema":2,"entries":[{"holderId":"h1","kind":"implement","repo":"owner/repo","ticket":42,"branch":"",`+
-		`"launcherPid":1,"launcherStart":"","socket":"`+legacySocket+`","window":"42-implement","dir":"/repo","launchId":"`+legacyLaunchID+`","state":"confirmed",`+
+	h.seedEntry("implement", 42)
+}
+
+// seedEntry stores a confirmed worker of owner/repo in its tmux window.
+func (h *legacyHost) seedEntry(kind string, number int) {
+	h.t.Helper()
+	n := strconv.Itoa(number)
+	h.write(filepath.Join(h.stateDir("capacity"), "ledger.json"), `{"schema":2,"entries":[{"holderId":"h1","kind":"`+kind+`","repo":"owner/repo","ticket":`+n+`,"branch":"",`+
+		`"launcherPid":1,"launcherStart":"","socket":"`+legacySocket+`","window":"`+n+`-`+kind+`","dir":"/repo","launchId":"`+legacyLaunchID+`","state":"confirmed",`+
 		`"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:00:00Z"}],"waits":[]}`)
+}
+
+// seedRepair stores a live repair worker of PR 7 whose supervisor was stopped:
+// the stopped state keeps only the pinned closing issue.
+func (h *legacyHost) seedRepair(closes int) {
+	h.t.Helper()
+	h.seedEntry("merge-repair", 7)
+	h.seedBabysit(`{"repo":"owner/repo","pr":"7","status":"stopped","automergePin":{"closingIssues":[` + strconv.Itoa(closes) + `]}}`)
 }
 
 // seedBabysit stores data as the babysit state file of owner/repo PR 7.
@@ -236,7 +251,13 @@ func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 				// Without tmux, reconcile cannot free the entry.
 				`; if tmux is gone, follow "Draining legacy tmux runs" in the cenci-watch README`}},
 		{"armed supervisor, closing issue", (*legacyHost).seedSupervisor,
-			[]string{"implement", "42"}, "implement", []string{"cenci babysit stop 7"}},
+			// Stopping it leaves a repair worker it started holding the ticket.
+			[]string{"implement", "42"}, "implement", []string{"cenci babysit stop 7", "repair worker", "cenci dispatch --reconcile"}},
+		{"repair worker of a stopped supervisor", func(h *legacyHost) { h.seedRepair(42) },
+			[]string{"implement", "42"}, "worker",
+			[]string{`repair worker of PR #7`, `"7-merge-repair"`, "cenci dispatch --reconcile", `"Draining legacy tmux runs"`}},
+		{"repair worker with no babysit state", func(h *legacyHost) { h.seedEntry("ci-repair", 7) },
+			[]string{"refine", "42"}, "worker", []string{`repair worker of PR #7`, `"7-ci-repair"`}},
 		{"armed supervisor, supervised PR", (*legacyHost).seedSupervisor,
 			[]string{"ci-repair", "7"}, "", []string{"cenci babysit stop 7"}},
 		{"fresh arm that could not read the PR", (*legacyHost).seedFreshArm,
@@ -310,6 +331,15 @@ func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("a repair worker of a PR closing another issue launches", func(t *testing.T) {
+		h := newLegacyHost(t, cenci, "owner/repo")
+		h.seedRepair(43)
+		_, _, stderr := h.run("implement", "42", "--no-sandbox")
+		if strings.Contains(stderr, "recovery:") || !strings.Contains(h.calls(), legacySpawn) {
+			t.Errorf("stderr = %q, calls = %q; want the launch attempted", stderr, h.calls())
+		}
+	})
 
 	t.Run("a dry run is not checked", func(t *testing.T) {
 		h := newLegacyHost(t, cenci, "owner/repo")
