@@ -439,6 +439,9 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 // arm ends here, and otherwise the claimed result and the record store.
 func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *supervisionStore, bool, error) {
 	o, repo := t.o, t.repo
+	// The daemon's marker is for this arm only: nothing started from here inherits it.
+	marker, marked := os.LookupEnv(envArmGeneration)
+	_ = os.Unsetenv(envArmGeneration)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return ArmResult{}, nil, true, err
 	}
@@ -465,6 +468,15 @@ func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *su
 	verdict, rec := verdictFresh, supervisionRecord{Generation: start.claimed}
 	var err error
 	if start.claimed == 0 {
+		if marked {
+			// A marker that does not parse never falls back to a host arm.
+			gen, perr := strconv.ParseInt(marker, 10, 64)
+			if perr != nil || gen < 1 {
+				res, err = refusedArm(res, reasonBadArmMarker)
+				return res, sup, true, err
+			}
+			sup.armed = gen
+		}
 		parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
 		verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
 		for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {

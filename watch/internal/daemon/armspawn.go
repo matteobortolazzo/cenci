@@ -581,7 +581,7 @@ func (d *Daemon) hostArmSpawn(req ipc.ArmRequest) ipc.ArmResponse {
 	cmd.Dir = dir
 	// The strip list (#1095, #1786) is internal/babysit's, shared with the supervisor
 	// starts that package makes itself (#1934), so the two cannot drift.
-	cmd.Env = babysit.ScrubSupervisorEnv(os.Environ())
+	cmd.Env = append(babysit.ScrubSupervisorEnv(os.Environ()), arm.ChildEnv())
 	cmd.Stdin = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 

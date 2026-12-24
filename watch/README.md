@@ -4111,7 +4111,8 @@ three outcomes:
   because the record store was busy or an owner did not exit after SIGTERM; re-running
   the stop is safe. The literal `refusing to signal pid <n>` and `supervisor already
   running for PR #<pr>` texts appear only when running `cenci babysit stop <pr>` or
-  `cenci babysit reset <pr>` on the host.
+  `cenci babysit reset <pr>` on the host. On the host, stop follows them, and the
+  unreadable-record and SIGTERM-timeout texts, with what to do next.
 - **stop status unknown** — the daemon sent no reply within 5s, or closed the
   connection without one (which is what a host daemon that predates the request
   does). Exit 1, with the same host command; the supervisor may or may not have been
@@ -4133,9 +4134,9 @@ or closed. The one exception is a state file that cannot be read or decoded: a h
 unreadable`, below), while a forwarded stop refuses it and keeps the file.
 
 A state with a live PID is signalled first; otherwise the record is marked first and its owner
-terminated after. A forwarded arm stopped before its supervisor is adopted does not start: the
-arm ends `refused` with `the arm was stopped before the supervisor confirmed`. A later arm of
-the PR starts as usual.
+terminated after. A forwarded arm stopped before its supervisor is adopted does not start, even
+when the daemon had not yet recorded the child it started: the arm ends `refused` with `the arm
+was stopped before the supervisor confirmed`. A later arm of the PR starts as usual.
 
 An unreadable supervision record (not yours, writable by group or other, or not decoding, a
 group-writable `--state-dir` included) makes a stop with no live state PID refuse. To recover,

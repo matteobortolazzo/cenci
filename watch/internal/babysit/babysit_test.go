@@ -5598,7 +5598,7 @@ func TestStop_HostOutputAndErrorsUnchanged(t *testing.T) {
 		writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: 4242, Status: "running"})
 
 		err := Stop("42", dir)
-		const want = "refusing to signal pid 4242: it is not the recorded cenci babysit process"
+		want := stopText(refusalText(4242))
 		if err == nil || err.Error() != want {
 			t.Fatalf("Stop err = %v, want exactly %q", err, want)
 		}
@@ -5767,7 +5767,7 @@ func TestStopRepo_ClassifiesFailuresBySentinel(t *testing.T) {
 		if errors.Is(err, ErrStopFailed) {
 			t.Error("a live-supervisor lock refusal must not also classify as ErrStopFailed")
 		}
-		if want := fmt.Sprintf("supervisor already running for PR #42 (%d)", owner.pid); err.Error() != want {
+		if want := stopText(fmt.Sprintf("supervisor already running for PR #42 (%d)", owner.pid)); err.Error() != want {
 			t.Errorf("err text = %q, want exactly %q", err.Error(), want)
 		}
 		requireStillRunning(t, owner)
@@ -8778,7 +8778,7 @@ func TestStop_AnUnverifiedRecordOwnerRefusesAndChangesNothing(t *testing.T) {
 	if !errors.Is(err, ErrSupervisorUnverified) {
 		t.Fatalf("StopRepo = %v, want errors.Is ErrSupervisorUnverified", err)
 	}
-	if want := fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", owner.pid); err.Error() != want {
+	if want := stopText(refusalText(owner.pid)); err.Error() != want {
 		t.Errorf("err text = %q, want %q", err.Error(), want)
 	}
 	requireStillRunning(t, owner)
@@ -8979,7 +8979,7 @@ func TestStop_AfterAVerifiedStatePIDADifferentRecordOwnerIsHandled(t *testing.T)
 		if !errors.Is(err, ErrStopFailed) {
 			t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed", err)
 		}
-		if want := fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", other.pid); err.Error() != want {
+		if want := stopText(refusalText(other.pid)); err.Error() != want {
 			t.Errorf("err text = %q, want %q", err.Error(), want)
 		}
 		requireExited(t, statePID)
@@ -9303,6 +9303,110 @@ func TestRequestAdopting_OnlyTheParentsStoppedLaunchRecordRefuses(t *testing.T) 
 			}
 			if verdict != verdictFresh || rec.Generation != 2 {
 				t.Fatalf("verdict %d, generation %d; want a fresh arm at generation 2", verdict, rec.Generation)
+			}
+		})
+	}
+}
+
+// The daemon marks the child it starts with the record's generation, so a stop of
+// that generation is final whatever the record says about parent and child.
+func TestRun_AMarkedArmNeverStartsAfterAStop(t *testing.T) {
+	const marker = "CENCI_BABYSIT_ARM_GENERATION"
+	const stopped = "the arm was stopped before the supervisor confirmed"
+	const invalid = "the forwarded arm's generation marker is invalid"
+	parent := forwardedParent()
+	reparented := procOf(1)
+	value := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name   string
+		marker *string // nil is a host arm
+		seen   procID  // the parent the child reads
+		reason string  // "" wants a fresh confirmed arm
+	}{
+		{"a reparented child not yet recorded", value("1"), reparented, stopped},
+		{"a child that cannot read its parent's start", value("1"), procID{PID: parent.PID}, stopped},
+		{"a stop older than the marked generation", value("2"), reparented, ""},
+		{"no marker", nil, reparented, ""},
+		{"an empty marker", value(""), reparented, invalid},
+		{"a zero marker", value("0"), reparented, invalid},
+		{"a marker that is not a number", value("one"), reparented, invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAdoptionEnvChild(t, parent, tc.seen, originOf(forwardedLaunchID, procID{}), procID{})
+			if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			before := readFileBytes(t, e.recordPath())
+			t.Setenv(marker, "")
+			if tc.marker == nil {
+				if err := os.Unsetenv(marker); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Setenv(marker, *tc.marker)
+			}
+
+			res, err := e.arm()
+
+			if v, set := os.LookupEnv(marker); set {
+				t.Errorf("%s = %q after the arm, want it unset", marker, v)
+			}
+			if tc.reason == "" {
+				if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != 2 || e.started.Load() != 1 {
+					t.Fatalf("Arm = %+v, %v (started %d); want confirmed at generation 2", res, err, e.started.Load())
+				}
+				return
+			}
+			if err == nil || res.Outcome != OutcomeRefused || res.Reason != tc.reason || e.started.Load() != 0 {
+				t.Fatalf("Arm = %+v, %v (started %d); want refused as %q", res, err, e.started.Load(), tc.reason)
+			}
+			if after := readFileBytes(t, e.recordPath()); !bytes.Equal(after, before) {
+				t.Errorf("record = %s, want it unchanged %s", after, before)
+			}
+		})
+	}
+	if got := ScrubSupervisorEnv([]string{marker + "=1", "A=b"}); !slices.Equal(got, []string{"A=b"}) {
+		t.Errorf("ScrubSupervisorEnv = %q, want the marker stripped", got)
+	}
+}
+
+// Every on-host refusal and failure of a stop names what to do next.
+func TestStop_ErrorsNameTheNextStep(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// setup arranges the failure and returns the whole expected error text.
+		setup func(t *testing.T, e *armEnv, path string) string
+	}{
+		{"an unreadable record", func(t *testing.T, e *armEnv, _ string) string {
+			writeUnreadableRecord(t, e)
+			return "the supervision record for PR #42 is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; " +
+				"make sure no `cenci babysit 42` process is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop 42` again"
+		}},
+		{"a blocking lock", func(t *testing.T, _ *armEnv, path string) string {
+			if err := os.WriteFile(path+".lock", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "supervisor already running for PR #42 (); " +
+				"end any `cenci babysit 42` process still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
+		}},
+		{"an unverified pid", func(t *testing.T, e *armEnv, _ string) string {
+			owner := startUnrelatedFixture(t)
+			seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+			return fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; "+
+				"end it if it is a supervisor for this PR, otherwise wait for it to exit, then run `cenci babysit stop 42` again", owner.pid)
+		}},
+		{"an owner that outlives SIGTERM", func(t *testing.T, e *armEnv, _ string) string {
+			owner := startTermOnceOwner(t)
+			seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+			return fmt.Sprintf("supervisor for PR #42 did not exit within %s of SIGTERM; its state was not changed; "+
+				"it is safe to re-run `cenci babysit stop 42`, and if pid %d still does not exit, end it first", resetExitWait, owner.pid)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			want := tc.setup(t, e, seedStopState(t, e))
+			if err := StopRepo("o/r", "42", e.dir); err == nil || err.Error() != want {
+				t.Errorf("StopRepo = %v\nwant %s", err, want)
 			}
 		})
 	}

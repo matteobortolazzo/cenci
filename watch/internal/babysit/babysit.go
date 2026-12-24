@@ -211,7 +211,7 @@ var resolveSupervisorExe = selfexe.Resolve
 var supervisorEnvStripKeys = []string{
 	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
 	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
-	envGeneration, envRepo,
+	envGeneration, envRepo, envArmGeneration,
 }
 
 // ScrubSupervisorEnv returns env (an os.Environ()-shaped slice) with every key in
@@ -275,6 +275,10 @@ const (
 	envRepo       = "CENCI_BABYSIT_REPO"
 )
 
+// envArmGeneration is how the daemon marks the arming child of a forwarded arm
+// with its record's generation (#2023; ForwardedArm.ChildEnv, read by claimArm).
+const envArmGeneration = "CENCI_BABYSIT_ARM_GENERATION"
+
 // Fixed, path-free reasons: they are stored in the record and may reach a sandbox.
 const (
 	reasonArmInFlight   = "another arm of this PR is in flight"
@@ -284,6 +288,7 @@ const (
 	reasonOwnerNotLive  = "the supervisor recorded as owner is not running"
 
 	reasonStoppedBeforeConfirm = "the arm was stopped before the supervisor confirmed"
+	reasonBadArmMarker         = "the forwarded arm's generation marker is invalid"
 	reasonNotStarted           = "the supervisor process could not be started"
 	reasonStateRefused         = "the supervisor state could not be used"
 	reasonLockUncleared        = "the stale supervisor lock could not be cleared"
@@ -822,8 +827,8 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 		// lock (it has no SIGTERM handler, so its deferred lock removal never
 		// runs): Reset's sequence. The state is only rewritten after the
 		// supervisor can no longer save over it (#1472).
-		if e := terminateAndWait(s.PID, cleanPR); e != nil {
-			return 0, stopFailed(e)
+		if e := stopSupervisor(s.PID, cleanPR); e != nil {
+			return 0, e
 		}
 		if e := os.Remove(lockPath); e != nil && !os.IsNotExist(e) {
 			return 0, stopFailed(e)
@@ -835,7 +840,7 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	} else {
 		if s.PID > 0 {
 			if !processGone(s.PID) {
-				return 0, unverifiedPID(ErrSupervisorUnverified, s.PID)
+				return 0, unverifiedPID(ErrSupervisorUnverified, s.PID, cleanPR)
 			}
 			gonePID = s.PID
 		}
@@ -892,7 +897,7 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 	_, exists, err := sup.stopCurrent(repo, pr, func(rec supervisionRecord) error {
 		owner = liveRecordedOwner(rec)
 		if owner.PID > 0 && !recordOwnerVerified(rec, pr) {
-			refusal = unverifiedPID(ErrSupervisorUnverified, owner.PID)
+			refusal = unverifiedPID(ErrSupervisorUnverified, owner.PID, pr)
 		} else {
 			refusal = blockingLock(lockPath, pr, owner.PID)
 		}
@@ -962,7 +967,7 @@ func otherRecordedOwner(rec supervisionRecord, pr string, signalled int) (procID
 		return procID{}, nil
 	}
 	if !recordOwnerVerified(rec, pr) {
-		return owner, unverifiedPID(ErrStopFailed, owner.PID)
+		return owner, unverifiedPID(ErrStopFailed, owner.PID, pr)
 	}
 	return owner, nil
 }
@@ -1015,10 +1020,18 @@ func liveRecordedOwner(rec supervisionRecord) procID {
 // endRecordedOwner terminates the verified supervisor the record names, whose
 // record is already stopped, and removes its lock.
 func endRecordedOwner(pid int, pr, lockPath string) error {
-	if err := terminateAndWait(pid, pr); err != nil {
-		return stopFailed(err)
+	if err := stopSupervisor(pid, pr); err != nil {
+		return err
 	}
 	return clearStoppedLock(lockPath, pr)
+}
+
+// stopSupervisor is terminateAndWait as a stop's failure, with what to do next.
+func stopSupervisor(pid int, pr string) error {
+	if err := terminateAndWait(pid, pr); err != nil {
+		return stopFailed(fmt.Errorf("%w; it is safe to re-run `cenci babysit stop %s`, and if pid %d still does not exit, end it first", err, pr, pid))
+	}
+	return nil
 }
 
 // clearStoppedLock removes the lock once the record is stopped. A lock another
@@ -1038,14 +1051,14 @@ func stopFailed(err error) error {
 
 // unverifiedPID is the refusal to signal a live pid that is not the recorded
 // supervisor.
-func unverifiedPID(class error, pid int) error {
-	return &classifiedError{class: class, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", pid)}
+func unverifiedPID(class error, pid int, pr string) error {
+	return &classifiedError{class: class, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; end it if it is a supervisor for this PR, otherwise wait for it to exit, then run `cenci babysit stop %s` again", pid, pr)}
 }
 
 // unreadableRecord is the refusal for a record that could name a supervisor stop
 // cannot see.
 func unreadableRecord(pr string) error {
-	return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("the supervision record for PR #%s is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped", pr)}
+	return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("the supervision record for PR #%s is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; make sure no `cenci babysit %[1]s` process is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop %[1]s` again", pr)}
 }
 
 // stoppedState is what `cenci babysit stop` leaves behind (#1472, Q&A 1): only the
@@ -1396,14 +1409,17 @@ func classifyLock(lockPath, pr string, allowed int) (exists bool, err error) {
 	return true, nil
 }
 
-// blockingLock is classifyLock as a stop's refusal: a lock that cannot be read is
-// ErrStopFailed.
+// blockingLock is classifyLock as a stop's refusal, with what to do next: a lock
+// that cannot be read is ErrStopFailed.
 func blockingLock(lockPath, pr string, allowed int) error {
 	_, err := classifyLock(lockPath, pr, allowed)
-	if err != nil && !errors.Is(err, ErrSupervisorUnverified) {
+	switch {
+	case errors.Is(err, ErrSupervisorUnverified):
+		return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("%v; end any `cenci babysit %[2]s` process still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop %[2]s` again", err, pr)}
+	case err != nil:
 		return stopFailed(err)
 	}
-	return err
+	return nil
 }
 
 // staleStateNote is the host-only stderr line for a recorded supervisor pid

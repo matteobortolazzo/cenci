@@ -179,6 +179,9 @@ type supervisionRecord struct {
 type supervisionStore struct {
 	dir   string
 	store *capacity.Store
+	// armed is the generation the daemon marked this arming child with (#2023),
+	// 0 for every other caller.
+	armed int64
 }
 
 // openSupervision returns the store under stateDir. An empty stateDir makes every
@@ -299,12 +302,14 @@ func (s *supervisionStore) request(repo, pr, origin string, requester procID) (a
 // child's own parent process, never a value read from the environment, and the
 // adoption happens only once: after it the requester is the child, not parent.
 //
-// A stopped record with a launch origin that is still requested by parent, or that
-// names requester as its child, is that same daemon record after `cenci babysit
-// stop` (#2023): it is verdictStopped with no write, so the stopped arm never
-// starts a supervisor. The recorded child stands on its own, since it may have been
-// reparented or unable to read its parent's start. A new forwarded arm is written
-// by the daemon itself, so this never blocks it.
+// A record `cenci babysit stop` ended (#2023) is verdictStopped with no write, so
+// the stopped arm never starts a supervisor, when it is stopped at or past the
+// generation the daemon marked this child with (armed), whatever it names, or has
+// a launch origin and is still requested by parent or names requester as its
+// child. The daemon may not have recorded the child yet, and the child may have
+// been reparented or be unable to read its parent's start. A host arm has no
+// marker, and a new forwarded arm is written by the daemon itself, so neither is
+// blocked.
 func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, parent procID) (armVerdict, supervisionRecord, error) {
 	name, n, err := supervisionKey(repo, pr)
 	if err != nil || !originPattern.MatchString(origin) || !validProc(requester) || requester.PID <= 0 {
@@ -335,8 +340,9 @@ func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, p
 			case inFlight(rec):
 				verdict, out = verdictInFlight, rec
 				return nil
-			case rec.State == supStopped && strings.HasPrefix(rec.Origin, "launch:") &&
-				((parent.PID > 0 && rec.Requester == parent) || rec.Child == requester):
+			case rec.State == supStopped && ((s.armed > 0 && rec.Generation >= s.armed) ||
+				(strings.HasPrefix(rec.Origin, "launch:") &&
+					((parent.PID > 0 && rec.Requester == parent) || rec.Child == requester))):
 				verdict, out = verdictStopped, rec
 				return nil
 			}
@@ -789,6 +795,12 @@ func RequestForwarded(repo, pr, launchID string) (ForwardedArm, error) {
 		return ForwardedArm{}, errSupervisionInvalid
 	}
 	return arm, nil
+}
+
+// ChildEnv is the environment entry the daemon adds to the arming child it starts
+// for arm, so a stop of this generation is final for that child (#2023).
+func (arm ForwardedArm) ChildEnv() string {
+	return envArmGeneration + "=" + strconv.FormatInt(arm.Generation, 10)
 }
 
 // ForwardedWait is AwaitForwarded's verdict. The set is closed, and only
