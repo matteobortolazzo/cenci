@@ -14,6 +14,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
@@ -61,6 +62,8 @@ var (
 	loadLimitsFn = capacity.LoadLimits
 	// capacityInventoryFn reads one tmux socket's window inventory.
 	capacityInventoryFn = tmux.ListCleanupInventory
+	// coreInventoryFn reads the run evidence of the ledger's Herdr Core entries.
+	coreInventoryFn = refinerun.ReadCapacityInventory
 	// capacityClock stamps inventory reads.
 	capacityClock = time.Now
 	// settleRetryPause is the pause before the one retry of a failed Release or
@@ -132,7 +135,11 @@ func sessionsOf(snap *watch.StateSnapshot) []capacity.Session {
 		if w.IsOwnedRun() {
 			continue
 		}
-		sessions = append(sessions, capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running", Done: w.Status == "done"})
+		session := capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running", Done: w.Status == "done"}
+		if w.PaneID == "" && w.HerdrTerminal != "" {
+			session.Socket, session.PaneID, session.Window = capacity.CoreSocket, w.HerdrTerminal, ""
+		}
+		sessions = append(sessions, session)
 	}
 	return sessions
 }
@@ -149,16 +156,27 @@ func ownedRunning(snap *watch.StateSnapshot) int {
 	return n
 }
 
-// readCapacityInventory reads the tmux inventory of each socket, every one
-// stamped with the time just before its listing began (a ledger entry that
-// changed after that cannot be released by it). A socket with no server is a
-// complete, empty inventory. A listing that failed, or dropped a row, is
-// incomplete: it proves nothing and the entries on it are kept. The notes say
-// which socket could not be read and why.
-func readCapacityInventory(sockets []string) (capacity.Inventory, []string) {
+// readCapacityInventory reads the run evidence of the Herdr Core entries, under
+// capacity.CoreSocket, and the tmux inventory of each socket the other entries
+// name, every one stamped with the time just before its listing began (a ledger
+// entry that changed after that cannot be released by it). The Core evidence is
+// stamped with coreReadAt, the time the caller took before the Peek that
+// returned entries, so an entry confirmed since is kept. A socket with no
+// server is a complete, empty inventory. A listing that failed, or dropped a
+// row, is incomplete: it proves nothing and the entries on it are kept. The
+// notes say which socket could not be read and why.
+func readCapacityInventory(entries []capacity.Entry, coreReadAt time.Time) (capacity.Inventory, []string) {
 	inv := capacity.Inventory{}
 	var notes []string
-	for _, socket := range sockets {
+	if slices.ContainsFunc(entries, capacity.Entry.Core) {
+		si, err := coreInventoryFn(entries)
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("capacity: the Core run evidence is unreadable (%v); reservations it cannot judge are kept", err))
+		}
+		si.ReadAt = coreReadAt
+		inv[capacity.CoreSocket] = si
+	}
+	for _, socket := range (capacity.Snapshot{Entries: entries}).Sockets() {
 		readAt := capacityClock()
 		listing, err := capacityInventoryFn(socket)
 		switch {
@@ -192,6 +210,7 @@ func readCapacityInventory(sockets []string) (capacity.Inventory, []string) {
 // no entry has nothing to judge and costs no tmux read.
 func reconcileCapacity(out io.Writer) {
 	ledger := capacityLedgerFn()
+	readAt := capacityClock()
 	snap, err := ledger.Peek()
 	if err != nil {
 		logf(out, "reconcile: %s\n", unreadableLedger(ledger, err))
@@ -200,7 +219,7 @@ func reconcileCapacity(out io.Writer) {
 	if len(snap.Entries) == 0 {
 		return
 	}
-	inv, notes := readCapacityInventory(snap.Sockets())
+	inv, notes := readCapacityInventory(snap.Entries, readAt)
 	for _, note := range notes {
 		logf(out, "reconcile: %s\n", note)
 	}
@@ -239,9 +258,10 @@ func finishedAt(t Ticket) string {
 // who types into it turns its session running, and it counts again as a session no
 // entry accounts for. An entry is released only when all of these hold:
 //
-//  1. it is confirmed, of a dispatch kind (a babysit repair never is), and last
-//     changed before readAt, the time taken just before snap was read, so a launch
-//     the snapshot cannot describe yet is kept;
+//  1. it is confirmed, of a dispatch kind (a babysit repair never is), not a Core
+//     entry (a session names its Core terminal only as an unverified hint, which
+//     never frees a slot), and last changed before readAt, the time taken just
+//     before snap was read, so a launch the snapshot cannot describe yet is kept;
 //  2. its ticket is among the pass's collected open tickets, carries In Review or
 //     Input Needed, and does not carry Working;
 //  3. at least one session of the daemon snapshot joins it under the counting
@@ -272,7 +292,7 @@ func releaseFinishedWorkers(ledger capacityLedger, tickets []Ticket, snap *watch
 	finished := map[string]string{}
 	var candidates []capacity.Entry
 	for _, e := range state.Entries {
-		if e.State != capacity.StateConfirmed || e.Kind.Repair() || !e.UpdatedAt.Before(readAt) {
+		if e.State != capacity.StateConfirmed || e.Kind.Repair() || e.Core() || !e.UpdatedAt.Before(readAt) {
 			continue
 		}
 		idx := slices.IndexFunc(tickets, func(t Ticket) bool { return strings.EqualFold(t.Repo, e.Repo) && t.Number == e.Ticket })
@@ -289,7 +309,8 @@ func releaseFinishedWorkers(ledger capacityLedger, tickets []Ticket, snap *watch
 	if len(candidates) == 0 {
 		return
 	}
-	inv, notes := readCapacityInventory(socketsOf(candidates))
+	// No candidate is a Core entry, so there is no Core evidence to stamp.
+	inv, notes := readCapacityInventory(candidates, time.Time{})
 	for _, note := range notes {
 		logf(out, "%s: %s\n", prefix, note)
 	}
@@ -331,17 +352,6 @@ func onlyDoneSessionsJoin(e capacity.Entry, sessions []capacity.Session, inv cap
 		joined = true
 	}
 	return joined
-}
-
-// socketsOf lists the distinct tmux sockets of entries, in first-seen order.
-func socketsOf(entries []capacity.Entry) []string {
-	var sockets []string
-	for _, e := range entries {
-		if !slices.Contains(sockets, e.Socket) {
-			sockets = append(sockets, e.Socket)
-		}
-	}
-	return sockets
 }
 
 // -- admission ----------------------------------------------------------------
@@ -391,13 +401,14 @@ func (a *admitter) observe() (capacity.Observation, string) {
 	// mid-read) is never dropped silently, and the pass goes on with an empty
 	// inventory, which releases nothing.
 	inv := capacity.Inventory{}
+	readAt := capacityClock()
 	snap, err := a.ledger.Peek()
 	switch {
 	case err != nil:
 		logf(a.out, "dispatch: capacity: the ledger could not be read to list its sockets (%v)\n", err)
 	case len(snap.Entries) > 0:
 		var notes []string
-		inv, notes = readCapacityInventory(snap.Sockets())
+		inv, notes = readCapacityInventory(snap.Entries, readAt)
 		for _, note := range notes {
 			logf(a.out, "dispatch: %s\n", note)
 		}
@@ -561,6 +572,7 @@ func settled(permit *capacity.Permit) {
 // pass. With no such entry it reads no inventory at all.
 func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 	inFlight.Lock()
+	readAt := capacityClock()
 	snap, err := ledger.Peek()
 	if err != nil {
 		inFlight.Unlock()
@@ -592,7 +604,7 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 		}
 	}()
 
-	inv, notes := readCapacityInventory(socketsOf(own))
+	inv, notes := readCapacityInventory(own, readAt)
 	for _, note := range notes {
 		logf(out, "dispatch: %s\n", note)
 	}
@@ -600,8 +612,7 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 		permit := capacity.Permit{HolderID: e.HolderID, Kind: e.Kind, Repo: e.Repo, Ticket: e.Ticket, Window: e.Window, State: e.State}
 		switch e.WorkerIn(inv) {
 		case capacity.WorkerAlive:
-			confirmation := capacity.Confirmation{Socket: e.Socket, Window: e.Window, Dir: e.Dir}
-			err := settleOnce(func() error { return ledger.Confirm(permit, confirmation) })
+			err := settleOnce(func() error { return ledger.Confirm(permit, e.Confirmation()) })
 			switch {
 			case errors.Is(err, capacity.ErrNotHeld):
 				logf(out, "dispatch: capacity: the %s reservation is missing from the ledger (removed or reset); its worker window is running but is not counted by the ledger until the daemon sees it running\n", e.Kind)
@@ -723,6 +734,7 @@ const statusSnapshotTimeout = 5 * time.Second
 // count cannot be known, Err says exactly why (the daemon snapshot, the orphan
 // count, the limits or the ledger) and the command still exits 0.
 func ReadCapacityStatus(cfg Config) CapacityStatus {
+	readAt := capacityClock()
 	st, snap := readCapacityLedger(cfg)
 	if st.Err != "" {
 		return st
@@ -739,7 +751,7 @@ func ReadCapacityStatus(cfg Config) CapacityStatus {
 	}
 	var inv capacity.Inventory
 	if len(snap.Entries) > 0 {
-		inv, _ = readCapacityInventory(snap.Sockets())
+		inv, _ = readCapacityInventory(snap.Entries, readAt)
 	}
 	st.Used = capacity.CountUsage(snap.Entries, capacity.Observation{Sessions: sessionsOf(daemon), Orphans: orphans, Inventory: inv}).Machine
 	return st

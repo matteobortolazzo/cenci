@@ -2708,3 +2708,121 @@ func TestEntryJoinedByMatchesTheSessionTheCountingRuleJoins(t *testing.T) {
 		}
 	}
 }
+
+// -- Herdr Core entries (#2045) ------------------------------------------------
+
+func coreRequest(e *testEnv, ticket int, launchID string) Request {
+	r := e.req(KindCIRepair, "o/a", ticket)
+	r.Socket, r.LaunchID = CoreSocket, launchID
+	return r
+}
+
+// A Core request, confirmation and stored entry need a 32-hex launch ID, and a
+// Core entry never turns into a tmux one.
+func TestCoreEntryNeedsALaunchIDAndStaysCore(t *testing.T) {
+	e := newEnv(t)
+	for _, id := range []string{"", "abc", strings.Repeat("G", 32)} {
+		if _, err := e.ledger.Admit(coreRequest(e, 1, id)); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("Admit with launch ID %q = %v, want ErrInvalidRequest", id, err)
+		}
+	}
+	d, err := e.ledger.Admit(coreRequest(e, 1, coreLaunch))
+	if err != nil || !d.Admitted || !ValidHolderID(d.Permit.HolderID) {
+		t.Fatalf("Admit = %+v, %v; want a permit with a valid holder ID", d, err)
+	}
+	refused := []Confirmation{
+		{Socket: CoreSocket, Window: "w"},
+		{Socket: CoreSocket, Window: "w", LaunchID: "abc"},
+		{Socket: testSocket, Window: "w", LaunchID: coreLaunch},
+	}
+	for _, c := range refused {
+		if err := e.ledger.Confirm(d.Permit, c); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("Confirm(%+v) = %v, want ErrInvalidRequest", c, err)
+		}
+	}
+	if err := e.ledger.Confirm(d.Permit, Confirmation{Socket: CoreSocket, Window: "w", LaunchID: coreLaunch}); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := e.ledger.Peek()
+	if err != nil || len(snap.Entries) != 1 || !snap.Entries[0].Core() {
+		t.Fatalf("Peek = %+v, %v; want the one Core entry", snap.Entries, err)
+	}
+	if got := snap.Sockets(); len(got) != 0 {
+		t.Errorf("Sockets() = %q; a Core entry names no tmux socket", got)
+	}
+
+	path := filepath.Join(e.dir, "ledger.json")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(strings.Replace(string(data), coreLaunch, "", 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ledger.Peek(); !errors.Is(err, ErrCorrupt) {
+		t.Errorf("a stored Core entry without a launch ID reads as %v, want ErrCorrupt", err)
+	}
+}
+
+// Adoption resets an entry to reserved, which is safe only for a worker seen
+// dead, so a Core entry and a Core request never adopt.
+func TestCoreEntryIsNeverAdopted(t *testing.T) {
+	cases := []struct {
+		name                  string
+		heldSocket, newSocket string
+	}{
+		{"held on Core, tmux request", CoreSocket, testSocket},
+		{"held on Core, Core request", CoreSocket, CoreSocket},
+		{"held on tmux, Core request", testSocket, CoreSocket},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			held := coreRequest(e, 1, coreLaunch)
+			held.Socket = tc.heldSocket
+			if d, err := e.ledger.Admit(held); err != nil || !d.Admitted {
+				t.Fatalf("seed: %+v, %v", d, err)
+			}
+			next := coreRequest(e, 1, coreLaunch)
+			next.Socket, next.Adopt = tc.newSocket, true
+			if d, err := e.ledger.Admit(next); err != nil || d.Admitted || d.Reason != ReasonWorkerReserved {
+				t.Errorf("Admit = %+v, %v; want refused %q", d, err, ReasonWorkerReserved)
+			}
+		})
+	}
+}
+
+// A finished-worker hint is unverified, so it never frees a Core slot.
+func TestReleaseFinishedKeepsACoreEntry(t *testing.T) {
+	e := newEnv(t)
+	req := coreRequest(e, 1, coreLaunch)
+	req.Kind = KindImplement
+	d, err := e.ledger.Admit(req)
+	if err != nil || !d.Admitted {
+		t.Fatalf("Admit = %+v, %v", d, err)
+	}
+	if err := e.ledger.Confirm(d.Permit, Confirmation{Socket: CoreSocket, Window: "w", LaunchID: coreLaunch}); err != nil {
+		t.Fatal(err)
+	}
+	released, err := e.ledger.ReleaseFinished([]string{d.Permit.HolderID}, time.Now().Add(24*365*time.Hour))
+	snap, perr := e.ledger.Peek()
+	if err != nil || perr != nil || len(released) != 0 || len(snap.Entries) != 1 {
+		t.Errorf("released %+v, entries %+v, %v, %v; want the Core entry kept", released, snap.Entries, err, perr)
+	}
+}
+
+func TestValidHolderID(t *testing.T) {
+	cases := map[string]bool{
+		strings.Repeat("a1", 12): true,
+		"":                       false,
+		strings.Repeat("a", 23):  false,
+		strings.Repeat("a", 25):  false,
+		strings.Repeat("A", 24):  false,
+		strings.Repeat("g", 24):  false,
+	}
+	for id, want := range cases {
+		if got := ValidHolderID(id); got != want {
+			t.Errorf("ValidHolderID(%q) = %v, want %v", id, got, want)
+		}
+	}
+}

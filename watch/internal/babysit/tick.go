@@ -1129,7 +1129,7 @@ func launchBabysitReview(s *State, pr prView, keys, trusted []string, w workerLi
 	}
 	nonce, err := newReviewNonce()
 	if err != nil {
-		settlePermit(s, "babysit-review", permit, false)
+		settlePermit(s, "babysit-review", permit, false, nil)
 		return repairNone, err
 	}
 	launchedAt := launchClock()

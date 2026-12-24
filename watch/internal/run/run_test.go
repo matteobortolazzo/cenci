@@ -2592,7 +2592,7 @@ func TestRunRequireRemoteControlOnHerdrFollowsTheTrackingDecision(t *testing.T) 
 		{"accepted: config request declined for --unattended", rcConfigBody(""), func(_ *testing.T, o *Opts) { o.Unattended = true }, "", true},
 		{"refused: free-text ticket", `{}`, func(_ *testing.T, o *Opts) { o.Ticket = "tidy the readme" }, "untracked", false},
 		{"refused: no GitHub origin", `{}`, func(t *testing.T, o *Opts) { o.Dir = rcRepo(t, "repo", "") }, "untracked", false},
-		{"refused: tracked ci-repair", `{}`, func(_ *testing.T, o *Opts) { o.Workflow = "ci-repair" }, "refine and implement", false},
+		{"accepted: tracked ci-repair", `{}`, func(_ *testing.T, o *Opts) { o.Workflow = "ci-repair" }, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)

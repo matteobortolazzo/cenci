@@ -161,9 +161,10 @@ func (s *Store) prepare() error {
 	return ensureDir(s.dir, uid)
 }
 
-// check verifies the store without creating anything. present is false when
-// the store directory, or the one above it, does not exist yet.
-func (s *Store) check() (present bool, err error) {
+// Check verifies the store without a lock and without creating anything.
+// present is false when the store directory, or the one above it, does not exist
+// yet.
+func (s *Store) Check() (present bool, err error) {
 	if s.dir == "" {
 		return false, ErrUnresolved
 	}
@@ -225,7 +226,7 @@ func (s *Store) WithLock(fn func() error) error {
 // An absent store is empty and skips fn. If the first writer takes a lock
 // during an unlocked read, the caller must discard the result and retry.
 func (s *Store) WithReadLock(fn func() error) error {
-	present, err := s.check()
+	present, err := s.Check()
 	if err != nil || !present {
 		return err
 	}
@@ -253,7 +254,7 @@ func (s *Store) WithReadLock(fn func() error) error {
 // existing file race a writer); when name is absent there is nothing to protect
 // and an absent `.lock` is left absent.
 func (s *Store) withReadLock(name string, fn func() error) error {
-	present, err := s.check()
+	present, err := s.Check()
 	if err != nil {
 		return err
 	}
@@ -325,7 +326,7 @@ func (s *Store) readFileOnce(name string, limit int64, verifyOwner bool) (data [
 	if !validName(name) {
 		return nil, false, false, ErrIO
 	}
-	present, err := s.check()
+	present, err := s.Check()
 	if err != nil || !present {
 		return nil, false, false, err
 	}

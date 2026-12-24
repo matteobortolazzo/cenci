@@ -9,9 +9,11 @@ package babysit
 // records and entries) and on the persisted state.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -21,6 +23,8 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
@@ -796,7 +800,7 @@ func TestSettlePermit_AnAdoptedEntryRemovedBeforeTheRestoreIsReportedMissing(t *
 	s := settleState(false)
 
 	restore := captureStdout(t)
-	settlePermit(&s, "ci-repair", &d.Permit, false)
+	settlePermit(&s, "ci-repair", &d.Permit, false, nil)
 	out := restore()
 
 	if !strings.Contains(out, "capacity reservation is missing from the ledger") {
@@ -831,7 +835,7 @@ func TestSettlePermit_AFailedRestoreIsReportedAndLeavesTheEntryReserved(t *testi
 	s := settleState(false)
 
 	restore := captureStdout(t)
-	settlePermit(&s, "ci-repair", &d.Permit, false)
+	settlePermit(&s, "ci-repair", &d.Permit, false, nil)
 	out := restore()
 
 	if !strings.Contains(out, "capacity reservation could not be restored") || !strings.Contains(out, "stays reserved while this supervisor runs") {
@@ -2295,4 +2299,341 @@ func (racedLedger) Peek() (capacity.Snapshot, error) { return capacity.Snapshot{
 
 func (racedLedger) Admit(capacity.Request) (capacity.Decision, error) {
 	return capacity.Decision{}, capacity.ErrRaced
+}
+
+// ---- #2045: a repair worker on Herdr Core ----------------------------------
+
+const (
+	coreLaunch    = "0123456789abcdef0123456789abcdef"
+	coreAddress   = "t3"
+	coreStart     = "9000@0123abcd-0123-4abc-8def-0123456789ab"
+	coreInstance  = "777:8000@0123abcd-0123-4abc-8def-0123456789ab"
+	coreCreatedMs = int64(1700000000000)
+	corePid       = 5150
+)
+
+// coreHost is a Core-armed supervisor's host: the capHarness ledger plus a real
+// run store over fake probes. The fields are what those probes answer now.
+type coreHost struct {
+	*capHarness
+	state             State
+	store             *refinerun.Store
+	runs              string
+	key               refinerun.Key
+	terminal, byName  herdr.Result
+	finished, running bool // the launch process is gone; the reserver is alive
+	released          int
+}
+
+// freedCounter counts what reconciles free.
+type freedCounter struct {
+	ledgerHandle
+	released *int
+}
+
+func (l freedCounter) Reconcile(inv capacity.Inventory) ([]capacity.Entry, error) {
+	freed, err := l.ledgerHandle.Reconcile(inv)
+	*l.released += len(freed)
+	return freed, err
+}
+
+func newCoreHost(t *testing.T) *coreHost {
+	t.Helper()
+	h := &coreHost{
+		capHarness: newCapHarness(t, 3), terminal: herdr.Present, byName: herdr.Absent,
+		key:   refinerun.Key{Repo: capRepo, Issue: 42, Workflow: refinerun.WorkflowCIRepair},
+		state: State{PR: "42", Repo: capRepo, Agent: "claude", LaunchDir: capRepoDir},
+		runs:  filepath.Join(t.TempDir(), "cenci", "refine-runs"),
+	}
+	h.handle = freedCounter{ledgerHandle: h.ledger, released: &h.released}
+	h.store = refinerun.New(h.runs, refinerun.Options{Seams: refinerun.Seams{
+		Now:     h.now,
+		Process: func(int) (string, bool) { return "1000", h.running },
+		Herdr:   func(context.Context, string) herdr.Result { return h.byName },
+		Terminal: func(context.Context, string) (herdr.Terminal, herdr.Result) {
+			return herdr.Terminal{Address: coreAddress, Name: h.key.TerminalName(), CreatedMs: coreCreatedMs, Pid: corePid, State: "live"}, h.terminal
+		},
+		HostProcess: func(int) refinerun.HostState {
+			return refinerun.HostState{Start: coreStart, Instance: coreInstance, Gone: h.finished}
+		},
+		LaunchEnv: func(int, string, string) (bool, bool) { return !h.finished, h.finished },
+	}})
+	previous := coreInventoryFn
+	coreInventoryFn = func(entries []capacity.Entry) (capacity.SocketInventory, error) {
+		return h.store.CapacityInventory(context.Background(), entries)
+	}
+	t.Cleanup(func() { coreInventoryFn = previous })
+	return h
+}
+
+// admit reserves the supervisor's own Core slot.
+func (h *coreHost) admit() capacity.Permit {
+	h.t.Helper()
+	return h.admitAs(os.Getpid(), capacity.Request{
+		Kind: capacity.KindCIRepair, Repo: capRepo, Ticket: 42, Branch: "feature",
+		Socket: capacity.CoreSocket, Window: h.key.TerminalName(), Dir: capRepoDir, LaunchID: coreLaunch,
+	})
+}
+
+// record writes the run record `cenci run` would: reserved, or confirmed too.
+func (h *coreHost) record(confirm bool) {
+	h.t.Helper()
+	res, err := h.store.Reserve(context.Background(), h.key, refinerun.Launch{
+		LauncherPID: 4242, LauncherStart: "1000", Backend: refinerun.BackendHerdr, LaunchID: coreLaunch,
+	})
+	if err != nil || res.State != refinerun.Fresh {
+		h.t.Fatalf("Reserve = %v, %v", res.State, err)
+	}
+	if !confirm {
+		return
+	}
+	if err := h.store.Confirm(h.key, coreLaunch, res.Record.Generation, refinerun.Placement{Address: coreAddress}); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+func (h *coreHost) reconcile() {
+	h.t.Helper()
+	restore := captureStdout(h.t)
+	reconcileCapacity(&h.state)
+	restore()
+}
+
+// P76: the slot is kept while the run is active, starting or unknown, and freed
+// once after a proven exit.
+func TestCoreRepair_SlotIsKeptUntilAProvenExitAndFreedOnce(t *testing.T) {
+	cases := []struct {
+		name  string
+		setup func(h *coreHost)
+	}{
+		{"active", func(h *coreHost) { h.record(true) }},
+		{"starting", func(h *coreHost) { h.record(false); h.running = true }},
+		{"unknown", func(h *coreHost) { h.record(false) }},
+		{"Core down", func(h *coreHost) { h.record(true); h.terminal = herdr.Unreachable }},
+		{"unreadable store", func(h *coreHost) {
+			h.record(true)
+			h.finished, h.terminal = true, herdr.Absent
+			if err := os.Chmod(h.runs, 0o777); err != nil {
+				h.t.Fatal(err)
+			}
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreHost(t)
+			permit := h.admit()
+			if err := h.ledger.Confirm(permit, capacity.Confirmation{Socket: capacity.CoreSocket, Window: h.key.TerminalName(), LaunchID: coreLaunch}); err != nil {
+				t.Fatal(err)
+			}
+			h.byName = herdr.Present
+			tc.setup(h)
+			h.reconcile()
+			if got := h.entries(); len(got) != 1 {
+				t.Fatalf("entries = %+v, want the slot kept", got)
+			}
+			if err := os.Chmod(h.runs, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			h.finished, h.running, h.terminal, h.byName = true, false, herdr.Absent, herdr.Absent
+			h.advance(refinerun.CoreLaunchGrace)
+			h.reconcile()
+			h.reconcile()
+			if got := h.entries(); len(got) != 0 || h.released != 1 {
+				t.Errorf("entries = %+v, freed %d times; want the slot freed once", got, h.released)
+			}
+		})
+	}
+}
+
+// A reservation this supervisor could not settle is settled from the same run
+// evidence by its next tick.
+func TestCoreRepair_AReservationLeftReservedIsSettledFromTheRunEvidence(t *testing.T) {
+	for _, started := range []bool{true, false} {
+		t.Run(fmt.Sprintf("started=%v", started), func(t *testing.T) {
+			h := newCoreHost(t)
+			h.admit()
+			if started {
+				h.record(true)
+			}
+			h.reconcile()
+			got := h.entries()
+			if !started && len(got) != 0 {
+				t.Errorf("entries = %+v, want the slot released: no run and no terminal", got)
+			}
+			if started && (len(got) != 1 || got[0].State != capacity.StateConfirmed || !got[0].Core() || got[0].LaunchID != coreLaunch) {
+				t.Errorf("entries = %+v, want the Core entry confirmed", got)
+			}
+		})
+	}
+}
+
+// P78: a launch that provably created no terminal gives its slot back, and one
+// whose terminal may exist keeps it. A `cenci run` that ended without an exit
+// code never releases: its herdr-core child may still create the terminal.
+func TestSettlePermit_ACoreSlotIsReleasedOnlyWhenNoTerminalCanExist(t *testing.T) {
+	exitOne := exec.Command("sh", "-c", "exit 1").Run()
+	killed := exec.Command("sh", "-c", "kill -9 $$").Run()
+	wrap := func(err error) error { return fmt.Errorf("launch ci-repair: %w", err) }
+	cases := []struct {
+		name     string
+		ran      bool
+		runErr   error
+		setup    func(h *coreHost)
+		released bool
+	}{
+		{"never ran", false, nil, nil, true},
+		{"exit code, no record, no terminal", true, wrap(exitOne), nil, true},
+		{"success, no record, no terminal", true, nil, nil, true},
+		{"killed, no record, no terminal", true, wrap(killed), nil, false},
+		{"not started by the OS", true, wrap(errors.New("fork failed")), nil, false},
+		{"terminal exists", true, wrap(exitOne), func(h *coreHost) { h.byName = herdr.Present }, false},
+		{"Core silent", true, wrap(exitOne), func(h *coreHost) { h.byName = herdr.Unreachable }, false},
+		{"run active", true, nil, func(h *coreHost) { h.record(true) }, false},
+		{"run already exited", true, wrap(exitOne), func(h *coreHost) {
+			h.record(true)
+			h.finished, h.terminal = true, herdr.Absent
+		}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newCoreHost(t)
+			permit := h.admit()
+			if tc.setup != nil {
+				tc.setup(h)
+			}
+			restore := captureStdout(t)
+			settlePermit(&h.state, "ci-repair", &permit, tc.ran, tc.runErr)
+			out := restore()
+			got := h.entries()
+			if tc.released {
+				if len(got) != 0 {
+					t.Errorf("entries = %+v, want the slot released (%s)", got, out)
+				}
+				return
+			}
+			if len(got) != 1 || got[0].State != capacity.StateConfirmed || got[0].Socket != capacity.CoreSocket ||
+				got[0].Window != h.key.TerminalName() || got[0].LaunchID != coreLaunch {
+				t.Errorf("entries = %+v, want the slot confirmed to the Core terminal (%s)", got, out)
+			}
+		})
+	}
+}
+
+// launch hands the settle path the error `cenci run` ended with.
+func TestLaunch_ACoreSlotIsKeptOnlyWhenCenciRunWasKilled(t *testing.T) {
+	for script, released := range map[string]bool{"exit 1": true, "kill -9 $$": false} {
+		t.Run(script, func(t *testing.T) {
+			h := newCoreHost(t)
+			h.state.LaunchSession = "cenci"
+			permit := h.admit()
+			stubSessions(t, map[string]bool{"|cenci": true})
+			previous, ran := command, false
+			command = func(name string, args ...string) ([]byte, error) {
+				if len(args) > 0 && args[0] == "run" {
+					ran = true
+					return exec.Command("sh", "-c", script).CombinedOutput()
+				}
+				return previous(name, args...)
+			}
+			t.Cleanup(func() { command = previous })
+
+			restore := captureStdout(t)
+			err := launch(&h.state, "ci-repair", "42", &permit)
+			out := restore()
+
+			if err == nil || !ran {
+				t.Fatalf("launch = %v, cenci run started %v; want a failed run (%s)", err, ran, out)
+			}
+			if got := h.entries(); (len(got) == 0) != released {
+				t.Errorf("entries = %+v, want released %v (%s)", got, released, out)
+			}
+		})
+	}
+}
+
+// A killed `cenci run` keeps its slot for the launch grace, though nothing shows
+// a run or terminal yet.
+func TestCoreRepair_AKilledRunKeepsItsSlotForTheLaunchGrace(t *testing.T) {
+	h := newCoreHost(t)
+	permit := h.admit()
+	restore := captureStdout(t)
+	settlePermit(&h.state, "ci-repair", &permit, true, errors.New("signal: killed"))
+	restore()
+	h.reconcile()
+	if got := h.entries(); len(got) != 1 {
+		t.Fatalf("entries = %+v, want the slot kept right after the launch", got)
+	}
+	h.advance(refinerun.CoreLaunchGrace)
+	h.reconcile()
+	if got := h.entries(); len(got) != 0 {
+		t.Errorf("entries = %+v, want the slot freed after the grace", got)
+	}
+}
+
+// failedPeek is a ledger that cannot be read but still records every Confirm.
+type failedPeek struct {
+	peekFailsLedger
+	confirms *int
+}
+
+func (f failedPeek) Confirm(p capacity.Permit, c capacity.Confirmation) error {
+	*f.confirms++
+	return f.ledgerHandle.Confirm(p, c)
+}
+
+// A ledger that cannot say whether the entry is a Core one confirms nothing to
+// tmux; the next tick settles the reservation.
+func TestSettlePermit_AnUnreadableLedgerNeverConfirmsToTmux(t *testing.T) {
+	h := newCoreHost(t)
+	permit := h.admit()
+	confirms := 0
+	h.handle = failedPeek{peekFailsLedger{ledgerHandle: h.ledger, err: capacity.ErrIO}, &confirms}
+	restore := captureStdout(t)
+	settlePermit(&h.state, "ci-repair", &permit, true, nil)
+	out := restore()
+	if confirms != 0 || !strings.Contains(out, "capacity ledger unreadable") || !strings.Contains(out, "stays reserved") {
+		t.Errorf("confirms = %d, stdout = %q; want no Confirm and the entry reported as staying reserved", confirms, out)
+	}
+	if got := h.entries(); len(got) != 1 || got[0].State != capacity.StateReserved {
+		t.Errorf("entries = %+v, want the reservation untouched", got)
+	}
+}
+
+// An entry confirmed while the ledger was being read is newer than the Core
+// evidence, so that evidence cannot free it.
+func TestReadCapacityInventory_StampsCoreEvidenceBeforeThePeek(t *testing.T) {
+	h := newCoreHost(t)
+	h.admit()
+	stamps := []time.Time{}
+	h.handle = stampedPeek{h.ledger, func() { stamps = append(stamps, h.now()) }}
+	inv, _ := readCapacityInventory(h.handle, "", false)
+	if got := inv[capacity.CoreSocket].ReadAt; len(stamps) != 1 || !got.Before(stamps[0]) {
+		t.Errorf("ReadAt = %v, peeked at %v; want the stamp taken before the Peek", got, stamps)
+	}
+}
+
+type stampedPeek struct {
+	ledgerHandle
+	stamp func()
+}
+
+func (p stampedPeek) Peek() (capacity.Snapshot, error) {
+	p.stamp()
+	return p.ledgerHandle.Peek()
+}
+
+// A paneless session with a Herdr terminal is a Core session at that address.
+func TestSessionsOf_APanelessHerdrTerminalIsACoreSession(t *testing.T) {
+	got := sessionsOf(&watch.StateSnapshot{Windows: []watch.WindowState{
+		{WindowName: "task", HerdrTerminal: coreAddress, Status: "running"},
+		{WindowName: "42-ci-repair", PaneID: "%1", Socket: "s", Status: "running"},
+		{WindowName: "owned", HerdrTerminal: "t4", Owned: watch.OwnedHerdr, Status: "running"},
+	}})
+	want := []capacity.Session{
+		{Socket: capacity.CoreSocket, PaneID: coreAddress, Running: true},
+		{Socket: "s", PaneID: "%1", Window: "42-ci-repair", Running: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("sessionsOf = %+v, want %+v", got, want)
+	}
 }

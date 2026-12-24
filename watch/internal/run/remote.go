@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -271,6 +272,15 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	if perr != nil {
 		return r.unknown(ledgerUnreadableReason, refinerun.Record{}), false, nil
 	}
+	var own capacity.Entry
+	if r.opts.Reservation != "" {
+		var ok bool
+		if own, ok = r.ownEntry(snap); !ok {
+			return r.refuse(reservationReason, reservationRecovery, refinerun.Record{}), false, nil
+		}
+		// Only the caller's own entry is skipped: any other one still holds the key.
+		snap.Entries = slices.DeleteFunc(slices.Clone(snap.Entries), func(e capacity.Entry) bool { return e.HolderID == own.HolderID })
+	}
 	if _, held := heldBy(snap, r.key); held {
 		return r.worker(), false, nil
 	}
@@ -310,6 +320,10 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	if newID == nil {
 		newID = sandbox.NewLaunchID
 	}
+	if r.opts.Reservation != "" {
+		// The ledger entry named the run at admission.
+		newID = func() (string, error) { return own.LaunchID, nil }
+	}
 	launchID, gerr := newID()
 	if gerr != nil {
 		return RemoteResult{}, false, fmt.Errorf("generating the launch ID: %w", gerr)
@@ -334,6 +348,21 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	switch reserved.State {
 	case refinerun.Fresh:
 		r.launchID, r.generation, r.verdict = launchID, reserved.Record.Generation, reserved.Verdict
+		// The supervisor or a reconcile may have moved the reservation meanwhile.
+		if r.opts.Reservation != "" {
+			held, err := r.stillReserved(launchID)
+			reason, recovery := reservationReason, reservationRecovery
+			if err != nil {
+				reason, recovery = ledgerUnreadableReason, ledgerRecovery
+			}
+			if !held {
+				if err := r.store.Release(r.key, r.launchID, r.generation); err != nil {
+					// The store's errors are path-free.
+					reason += ", and the run reservation could not be released: " + err.Error()
+				}
+				return r.refuse(reason, recovery, refinerun.Record{}), false, nil
+			}
+		}
 		return RemoteResult{}, true, nil
 	case refinerun.Starting:
 		return r.fromRecord(StateStarting, reserved), false, nil
@@ -345,6 +374,34 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 
 // ledgerUnreadableReason is the fixed reason of an unreadable capacity ledger.
 const ledgerUnreadableReason = "the dispatch capacity ledger cannot be read"
+
+// The fixed refusal of a --reservation that is not this run's. Neither line holds
+// the holder ID.
+const (
+	reservationReason   = "the capacity reservation given to this launch is not this run's open Herdr Core reservation"
+	reservationRecovery = "nothing was launched: check cenci dispatch status; the babysit supervisor that reserved the slot settles it and reserves again"
+)
+
+// ownEntry is the ledger entry --reservation names. ok is true only for the open
+// reservation of a Core worker of this repository, number and workflow, under
+// this run's terminal name: the slot's evidence reader probes Core by it.
+func (r *remoteRun) ownEntry(snap capacity.Snapshot) (capacity.Entry, bool) {
+	e, ok := snap.Holder(r.opts.Reservation)
+	return e, ok && e.Core() && e.State == capacity.StateReserved && string(e.Kind) == r.key.Workflow &&
+		e.Ticket == r.key.Issue && strings.EqualFold(e.Repo, r.key.Repo) && e.Window == r.name
+}
+
+// stillReserved re-reads the ledger just before the spawn: the reservation must
+// still be open under the launch ID the run took from it. An error is a ledger
+// that cannot be read.
+func (r *remoteRun) stillReserved(launchID string) (bool, error) {
+	snap, err := r.ledger().Peek()
+	if err != nil {
+		return false, err
+	}
+	e, ok := r.ownEntry(snap)
+	return ok && e.LaunchID == launchID, nil
+}
 
 // ledger is the dispatch capacity ledger the run reads.
 func (r *remoteRun) ledger() LedgerPeeker {

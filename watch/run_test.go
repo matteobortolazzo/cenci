@@ -2322,11 +2322,10 @@ func TestRunHerdrJSONWithoutRemoteControl(t *testing.T) {
 	}
 }
 
-// --json needs a tracked refine or implement run: an untracked launch (tmux without
-// Remote Control, a free-text Herdr launch), a tracked Herdr ci-repair and any dry run
-// are usage errors (exit 2, one stderr line, nothing on stdout) before anything is
-// spawned or reserved.
-func TestRunJSONNeedsATrackedRefineOrImplementRun(t *testing.T) {
+// --json needs a tracked run: an untracked launch (tmux without Remote Control, a
+// free-text Herdr launch) and any dry run are usage errors (exit 2, one stderr line,
+// nothing on stdout) before anything is spawned or reserved.
+func TestRunJSONNeedsATrackedRun(t *testing.T) {
 	for _, tc := range []struct {
 		name, backend string
 		args          []string
@@ -2335,7 +2334,6 @@ func TestRunJSONNeedsATrackedRefineOrImplementRun(t *testing.T) {
 		{"tmux launch without Remote Control", "tmux", []string{"run", "refine", "42", "--json", "--session", refineSession}, "--json needs a tracked run"},
 		{"Herdr ordinary launch with --dry-run", "herdr", []string{"run", "refine", "42", "--json", "--dry-run"}, "--dry-run"},
 		{"Herdr untracked free-text launch", "herdr", []string{"run", "refine", "tidy", "the", "readme", "--json"}, "--json needs a tracked run"},
-		{"Herdr tracked ci-repair", "herdr", []string{"run", "ci-repair", "42", "--json"}, "refine and implement"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newRefineWorld(t, tc.backend)

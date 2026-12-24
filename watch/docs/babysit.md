@@ -256,6 +256,23 @@ freed slots. The limits are re-read from the fleet `config.json` at every admiss
 the daemon snapshot, the orphan count and the inventory are read just before the ledger
 lock is taken, never inside it.
 
+**Herdr Core entries.** A repair on Herdr Core is an entry with `socket` `herdr-core` and the
+launch ID minted at admission; `cenci run --reservation <holder-id>` launches under it (no
+supervisor launches on Core until #2046). Its slot is judged from run evidence, never a tmux
+inventory: kept while the run is active, starting or unknown, freed once after a proven exit,
+and released when there is no record and Core says no terminal has its name. An unreadable run
+store or a silent Core keeps it. When `cenci run` returns, the slot is released only if it
+ended with an exit code (or never ran) and complete evidence has no run and no terminal. A run
+that ended without an exit code (killed or timed out) keeps the slot, because its
+`herdr-core` child may still create the terminal: a confirmed entry with no confirmed run
+record is kept for a 2-minute grace from its confirmation before the rules above apply. The
+grace is a heuristic: an orphaned child slower than that can still create a terminal that is
+not counted. A ledger that cannot be read after `cenci run` returns leaves the reservation
+for the next tick. A Core entry is never adopted, and it
+absorbs at most one joined daemon session (matched by terminal address). Reading the evidence
+takes no lock; probing an entry can start Core (`herdr-core get`), from `cenci dispatch
+status` too.
+
 A refused repair is a **capacity wait**. The supervisor prints `PR #<pr>: <reason>; <kind>
 waits for capacity, no window opened` (the reason is `concurrency cap reached` when the host
 is full), records `capacityWait` (`reason`, `since`, `refreshedAt`) in its state for every reason, and,

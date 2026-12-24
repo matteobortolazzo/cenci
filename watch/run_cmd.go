@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox/launcher"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
@@ -59,7 +60,8 @@ func runRun(args []string) {
 	remoteControl := fs.Bool("remote-control", false, "refine and implement only: name the sandboxed Claude session <owner>/<repo> #<number> (<owner>/<repo> #<number> implement for implement, which also pins CENCI_ATTENDED=1) so the Claude app can list it (Claude, sandbox, attended, built-in template); refused when the launch cannot honor it")
 	noRemoteControl := fs.Bool("no-remote-control", false, `refine and implement only: do not request Remote Control, even when "remoteControl": {"refine": true} (for refine) or "remoteControl": {"implement": true} (for implement) is set in the run config`)
 	tmuxSocket := fs.String("tmux-socket", "", "tmux server socket to launch on (absolute path; default: the invoking pane's server, else the cenci socket); without --backend it selects the tmux backend")
-	jsonOut := fs.Bool("json", false, `refine and implement only, for a tracked run (every numbered Herdr Core launch in a GitHub repository on the host or the built-in sandbox, Remote Control or not; on tmux only with Remote Control requested by --remote-control or by "remoteControl": {"refine": true} / "remoteControl": {"implement": true}): print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, verdict, ...) on stdout; exit 1 when the state is unknown`)
+	jsonOut := fs.Bool("json", false, `for a tracked run (a numbered refine, implement, ci-repair, merge-repair or babysit-review Herdr Core launch in a GitHub repository on the host or the built-in sandbox, Remote Control or not; on tmux only refine and implement with Remote Control requested by --remote-control or by "remoteControl": {"refine": true} / "remoteControl": {"implement": true}): print one JSON result object (state, previous, runner, terminal, reopen, recovery, requestedBy, verdict, ...) on stdout; exit 1 when the state is unknown`)
+	reservation := fs.String("reservation", "", "tracked Herdr Core launches only (cenci sets it): holder ID of the capacity reservation made for this launch, the one ledger entry that does not block it")
 
 	// The stdlib flag parser stops at the first positional, but the documented
 	// form is `run <workflow> [ticket] [flags]`. Peel leading positionals, parse
@@ -90,10 +92,12 @@ func runRun(args []string) {
 		fmt.Fprintln(os.Stderr, "cenci run: --json cannot be combined with --dry-run: a dry run has no run state to report")
 		os.Exit(2)
 	}
-	var backendSet bool
+	var backendSet, reservationSet bool
 	var tmuxFlag string
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
+		case "reservation":
+			reservationSet = true
 		case "backend":
 			backendSet = true
 		case "session", "tmux-socket":
@@ -116,6 +120,13 @@ func runRun(args []string) {
 		}
 	default:
 		fmt.Fprintln(os.Stderr, "cenci run: --backend must be tmux or herdr")
+		os.Exit(2)
+	}
+
+	// An explicit empty or malformed holder ID is refused rather than ignored: an
+	// ignored one would launch with no reservation. The value is never echoed.
+	if reservationSet && (!capacity.ValidHolderID(*reservation) || *backend == "tmux") {
+		fmt.Fprintln(os.Stderr, "cenci run: --reservation needs a capacity holder ID and the Herdr Core backend")
 		os.Exit(2)
 	}
 
@@ -147,6 +158,8 @@ func runRun(args []string) {
 		ConfigPath: *configPath,
 		DryRun:     *dryRun,
 		Unattended: *unattended,
+
+		Reservation: *reservation,
 
 		RemoteControl: *remoteControl,
 		// `cenci run` is the only caller that lets the host config request Remote
@@ -190,8 +203,10 @@ func runRun(args []string) {
 		fmt.Fprintf(os.Stderr, "cenci run: %v\n", err)
 		// Exit 2: a --remote-control combination that is not supported is a usage
 		// conflict, refused before anything was spawned (#1645). So is --json with
-		// no tracked refine or implement run to report (#1703, #1743).
-		if errors.Is(err, run.ErrRemoteControlUnsupported) || errors.Is(err, run.ErrRemoteControlRequired) {
+		// no tracked run to report (#1703, #1743), and --reservation on any launch
+		// but a tracked Herdr one.
+		if errors.Is(err, run.ErrRemoteControlUnsupported) || errors.Is(err, run.ErrRemoteControlRequired) ||
+			errors.Is(err, run.ErrReservationUnsupported) {
 			os.Exit(2)
 		}
 		// Exit 3: the window was spawned but its post-spawn setup failed

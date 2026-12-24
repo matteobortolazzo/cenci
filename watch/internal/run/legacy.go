@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -54,8 +55,9 @@ const ledgerRecovery = `run cenci dispatch status for the cause, follow the manu
 
 // LegacyRuns counts the unfinished legacy tmux work of repo (#1745): its tmux run
 // records that may still be live plus its entries in the capacity ledger, where
-// every dispatched worker is until #1681. It only reads and runs no tmux command.
-// Either source being unreadable is an error, never a lower count.
+// every dispatched worker is until #1681, Herdr Core entries excepted. It only
+// reads and runs no tmux command. Either source being unreadable is an error,
+// never a lower count.
 func LegacyRuns(ctx context.Context, repo string) (int, error) {
 	count, err := refinerun.New(refinerun.Dir(), refinerun.Options{}).LegacyRuns(ctx, repo)
 	if err != nil {
@@ -66,7 +68,7 @@ func LegacyRuns(ctx context.Context, repo string) (int, error) {
 		return 0, fmt.Errorf("read the capacity ledger: %w", err)
 	}
 	for _, e := range snap.Entries {
-		if strings.EqualFold(e.Repo, repo) {
+		if !e.Core() && strings.EqualFold(e.Repo, repo) {
 			count++
 		}
 	}
@@ -84,7 +86,10 @@ func declineLegacy(opts Opts, id remoteIdentity, name string) (res RemoteResult,
 	if err != nil {
 		return rr.refuse(ledgerUnreadableReason, ledgerRecovery, refinerun.Record{}), true
 	}
-	if entry, held := heldBy(snap, rr.key); held {
+	// A Core entry of this number, the caller's own reservation included, is no tmux
+	// work: the launch's admission judges it.
+	tmuxWork := capacity.Snapshot{Entries: slices.DeleteFunc(slices.Clone(snap.Entries), capacity.Entry.Core)}
+	if entry, held := heldBy(tmuxWork, rr.key); held {
 		return rr.legacyWorker(entry, "a legacy tmux worker still holds this ticket in the dispatch capacity ledger", "the worker"), true
 	}
 	// A repair worker holds its PR's number, not the issues the PR closes, and
@@ -119,6 +124,9 @@ func declineLegacy(opts Opts, id remoteIdentity, name string) (res RemoteResult,
 	case claim.Worker:
 		pr, _ := strconv.Atoi(claim.PR)
 		entry, _ := heldBy(snap, refinerun.Key{Repo: rr.key.Repo, Issue: pr})
+		if entry.Core() {
+			return rr.coreRepairWorker(entry, claim.PR), true
+		}
 		return rr.legacyWorker(entry, "a legacy tmux repair worker that may be working on this issue is still in the dispatch capacity ledger", "the repair worker of PR #"+claim.PR), true
 	case claim.Unreadable:
 		return rr.refuse("a babysit state file of this repository cannot be read",
@@ -146,6 +154,15 @@ func (r *remoteRun) legacyWorker(e capacity.Entry, reason, who string) RemoteRes
 	}
 	res := r.refuse(reason,
 		"let "+who+" finish or close "+window+", run cenci dispatch --reconcile, then run this command again"+drainWithoutTmux, refinerun.Record{})
+	res.Runner = RunnerWorker
+	return res
+}
+
+// coreRepairWorker is the refusal of an issue that the Core repair worker of pull
+// request pr may be working on.
+func (r *remoteRun) coreRepairWorker(e capacity.Entry, pr string) RemoteResult {
+	res := r.refuse("a repair worker on Herdr Core that may be working on this issue is still in the dispatch capacity ledger",
+		fmt.Sprintf("let the repair worker of PR #%s finish or close its terminal %q, run cenci dispatch --reconcile, then run this command again", pr, e.Window), refinerun.Record{})
 	res.Runner = RunnerWorker
 	return res
 }

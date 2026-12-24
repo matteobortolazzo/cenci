@@ -9,12 +9,15 @@ import (
 
 // Window is one tmux window of an inventory: its name, the repo directory
 // recorded on it (empty when none was set), the ids of its panes and whether
-// every pane is dead.
+// every pane is dead. A row of the CoreSocket inventory is one Herdr Core run
+// instead: its launch ID, its terminal address (in PaneIDs) when recorded, and
+// AllDead for a proven exit.
 type Window struct {
-	Name    string
-	Dir     string
-	PaneIDs []string
-	AllDead bool
+	Name     string
+	Dir      string
+	PaneIDs  []string
+	AllDead  bool
+	LaunchID string
 }
 
 // SocketInventory is one tmux socket's inventory. Complete means the listing
@@ -35,7 +38,8 @@ type Inventory map[string]SocketInventory
 
 // Session is one agent session of the daemon snapshot. Only Running sessions
 // count; Done marks a session whose agent finished its turn and sits at its
-// prompt, which the finished-worker release reads.
+// prompt, which the finished-worker release reads. A Herdr Core session has
+// CoreSocket as its socket, its terminal address as its pane id and no window.
 type Session struct {
 	Socket  string
 	PaneID  string
@@ -58,8 +62,9 @@ type Observation struct {
 // Machine = Held + Unjoined + Orphans: the ledger's entries, plus running
 // sessions that no entry accounts for (manual workers, or a launch the ledger
 // does not know), plus orphaned container sessions. A ledger-held worker that
-// also shows up as a running session counts once. Sessions in a non-running
-// status and babysit supervisor processes count zero.
+// also shows up as a running session counts once; a Core entry accounts for one
+// session only, so further sessions claiming its address still count. Sessions
+// in a non-running status and babysit supervisor processes count zero.
 type Usage struct {
 	Machine  int
 	Held     int
@@ -79,8 +84,9 @@ func CountUsage(entries []Entry, obs Observation) Usage {
 	for _, e := range entries {
 		u.repos[strings.ToLower(e.Repo)]++
 	}
+	claimed := make([]bool, len(entries))
 	for _, s := range obs.Sessions {
-		if s.Running && !sessionJoinsEntry(s, entries, obs.Inventory) {
+		if s.Running && !sessionJoinsEntry(s, entries, obs.Inventory, claimed) {
 			u.Unjoined++
 		}
 	}
@@ -90,10 +96,12 @@ func CountUsage(entries []Entry, obs Observation) Usage {
 
 // sessionJoinsEntry reports whether a running session is the worker of a ledger
 // entry: the same socket and either the entry's window name or a pane id that
-// the inventory places in the entry's window.
-func sessionJoinsEntry(s Session, entries []Entry, inv Inventory) bool {
-	for _, e := range entries {
-		if e.JoinedBy(s, inv) {
+// the inventory places in the entry's window. claimed marks the Core entries an
+// earlier session was already counted with.
+func sessionJoinsEntry(s Session, entries []Entry, inv Inventory, claimed []bool) bool {
+	for i, e := range entries {
+		if !claimed[i] && e.JoinedBy(s, inv) {
+			claimed[i] = e.Core()
 			return true
 		}
 	}
@@ -122,10 +130,14 @@ func (e Entry) JoinedBy(s Session, inv Inventory) bool {
 	return false
 }
 
-// windowMatches reports whether w may be entry e's worker window: the same name
-// and the same cleaned repo directory. A window or entry with no recorded
+// windowMatches reports whether w may be entry e's worker window: for a Core
+// entry the same launch ID and nothing else, otherwise the same name and the
+// same cleaned repo directory. A window or entry with no recorded
 // directory matches on the name alone, which errs towards keeping the entry.
 func windowMatches(e Entry, w Window) bool {
+	if e.Core() {
+		return e.LaunchID != "" && w.LaunchID == e.LaunchID
+	}
 	if e.Window == "" || w.Name != e.Window {
 		return false
 	}

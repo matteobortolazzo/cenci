@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
@@ -150,10 +151,10 @@ type Opts struct {
 	// refused.
 	NoRemoteControl bool
 	// RequireRemoteControl (#1703) is `--json`, which reports a tracked run's
-	// result. On Herdr Core (#1743) every tracked refine or implement launch has one,
-	// Remote Control or not; an untracked launch or another workflow has none. On
-	// tmux only a Remote Control run is tracked, so a launch that requested none or
-	// whose config request is ineligible has none. Run then returns
+	// result. On Herdr Core (#1743) every tracked launch has one, Remote Control or
+	// not; an untracked launch has none. On tmux only a Remote Control run is
+	// tracked, so a launch that requested none or whose config request is ineligible
+	// has none. Run then returns
 	// ErrRemoteControlRequired before anything is spawned or reserved (on tmux
 	// instead of the soft off line). The name predates #1743.
 	RequireRemoteControl bool
@@ -163,6 +164,12 @@ type Opts struct {
 	// launch of a trackable workflow (#1800); never by a tmux launch that requests no
 	// Remote Control.
 	Refine RefineSeams
+
+	// Reservation is `--reservation`: the holder ID of the capacity ledger entry the
+	// caller reserved for this launch. That one entry then does not count as another
+	// worker, and the run takes its launch ID. Only a tracked Herdr launch accepts
+	// it, and it reaches no child process, record or output.
+	Reservation string
 
 	// DeclineLegacy, when set, turns on the legacy check (#1802) and reads babysit's
 	// supervisors for it. A tracked Herdr launch is then refused, as an unknown
@@ -239,8 +246,9 @@ type Opts struct {
 // the config (Opts.UseConfigRemoteControl) is never refused: a launch that cannot
 // honor it prints one `remote-control: off:` line to Opts.Warn and runs without
 // Remote Control, unless Opts.RequireRemoteControl on tmux turns that into
-// ErrRemoteControlRequired. With Opts.RequireRemoteControl a Herdr Core launch that
-// is untracked, or tracked but not refine or implement, is ErrRemoteControlRequired.
+// ErrRemoteControlRequired. With Opts.RequireRemoteControl an untracked Herdr Core
+// launch is ErrRemoteControlRequired. An Opts.Reservation that is malformed, or on
+// any launch but a tracked Herdr one, is ErrReservationUnsupported.
 func Run(opts Opts, ctrl Controller) error {
 	var result RemoteResult
 	return run(opts, ctrl, &result)
@@ -257,8 +265,8 @@ func Run(opts Opts, ctrl Controller) error {
 // and it does not mean nothing is running: a launch whose confirm the store refused
 // (the reservation was no longer held) reports unknown although its terminal
 // exists, with no address, no window id and a recovery line naming that terminal.
-// `cenci run --json` prints this result (#1743: for every tracked Herdr refine or
-// implement launch, and for a Remote Control run on tmux).
+// `cenci run --json` prints this result (#1743: for every tracked Herdr launch,
+// and for a Remote Control run on tmux).
 //
 // A tracked run first reads the dispatch ledger and the refine-run record
 // of (repository, issue). When a worker or a run already holds the issue, or its
@@ -416,9 +424,9 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 			name = tracked.key().TerminalName()
 		}
 		// --json on Herdr Core follows this tracking decision (#1743): it reports any
-		// tracked refine or implement launch, and is refused here, before the off line
-		// and before anything is reserved or spawned, for every other launch.
-		if opts.RequireRemoteControl && (!ok || !remoteControlWorkflow(opts.Workflow)) {
+		// tracked launch, and is refused here, before the off line and before anything
+		// is reserved or spawned, for every other one.
+		if opts.RequireRemoteControl && !ok {
 			return herdrRequiredError(opts.Workflow)
 		}
 	} else if remoteName != "" && !opts.DryRun {
@@ -427,6 +435,11 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	}
 	if opts.RequireTrackedRepo != "" && (request.tracked.Issue == 0 || !strings.EqualFold(request.tracked.key().Repo, opts.RequireTrackedRepo)) {
 		return errors.New("a tracked Herdr launch in the requested GitHub repository is required")
+	}
+	// Only a tracked Herdr launch reads the caller's reservation; anywhere else it
+	// would start a worker the ledger entry does not describe.
+	if opts.Reservation != "" && (!capacity.ValidHolderID(opts.Reservation) || !request.tracking()) {
+		return ErrReservationUnsupported
 	}
 	// A config request this launch cannot honor says so once, here, before either
 	// backend branch, and the run goes on without Remote Control (#1703).
@@ -760,12 +773,16 @@ func resolveRemoteControl(opts Opts, cfg FileConfig, agent string, sandbox bool)
 	return req, nil
 }
 
+// ErrReservationUnsupported refuses a reservation this launch cannot use. The text
+// is fixed and never echoes the holder ID.
+var ErrReservationUnsupported = errors.New("--reservation needs a capacity holder ID and a tracked Herdr Core launch")
+
 // herdrRequiredError is ErrRemoteControlRequired for a Herdr Core launch `--json`
-// cannot report (#1743): a workflow other than refine and implement, or an untracked
+// cannot report (#1743): a workflow the run store does not key, or an untracked
 // launch. The text is fixed and echoes no argument.
 func herdrRequiredError(workflow string) error {
-	if !remoteControlWorkflow(workflow) {
-		return fmt.Errorf("%w: --json reports refine and implement runs only", ErrRemoteControlRequired)
+	if !trackedWorkflow(workflow) {
+		return fmt.Errorf("%w: --json reports refine, implement, ci-repair, merge-repair and babysit-review runs only", ErrRemoteControlRequired)
 	}
 	return fmt.Errorf("%w: this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, "+
 		"a GitHub origin remote, and the host or the built-in sandboxCommand)", ErrRemoteControlRequired)

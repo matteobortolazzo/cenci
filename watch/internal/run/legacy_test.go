@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
@@ -192,9 +193,15 @@ func (h *legacyHost) seedLedger() {
 // seedEntry stores a confirmed worker of owner/repo in its tmux window.
 func (h *legacyHost) seedEntry(kind string, number int) {
 	h.t.Helper()
+	h.seedEntryOn(legacySocket, kind, number)
+}
+
+// seedEntryOn is seedEntry on socket; capacity.CoreSocket is a Core worker.
+func (h *legacyHost) seedEntryOn(socket, kind string, number int) {
+	h.t.Helper()
 	n := strconv.Itoa(number)
 	h.write(filepath.Join(h.stateDir("capacity"), "ledger.json"), `{"schema":2,"entries":[{"holderId":"h1","kind":"`+kind+`","repo":"owner/repo","ticket":`+n+`,"branch":"",`+
-		`"launcherPid":1,"launcherStart":"","socket":"`+legacySocket+`","window":"`+n+`-`+kind+`","dir":"/repo","launchId":"`+legacyLaunchID+`","state":"confirmed",`+
+		`"launcherPid":1,"launcherStart":"","socket":"`+socket+`","window":"`+n+`-`+kind+`","dir":"/repo","launchId":"`+legacyLaunchID+`","state":"confirmed",`+
 		`"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:00:00Z"}],"waits":[]}`)
 }
 
@@ -236,7 +243,7 @@ var legacyJSONKeys = []string{
 
 // #1745: the status count is the repository's tmux run records plus its capacity
 // ledger entries, read without a tmux call or a write.
-func TestLegacyRuns(t *testing.T) {
+func TestRunLegacyRuns(t *testing.T) {
 	newHost := func(t *testing.T) *legacyHost {
 		t.Helper()
 		bin := t.TempDir()
@@ -285,6 +292,12 @@ func TestLegacyRuns(t *testing.T) {
 		assertCount(t, h, "owner/repo", 3)
 		assertCount(t, h, "OWNER/repo", 3)
 		assertCount(t, h, "owner/other", 1)
+	})
+
+	t.Run("a Core entry is not tmux work", func(t *testing.T) {
+		h := newHost(t)
+		h.seedEntryOn(capacity.CoreSocket, "ci-repair", 7)
+		assertCount(t, h, "owner/repo", 0)
 	})
 
 	t.Run("a ledger entry with no record counts", func(t *testing.T) {
@@ -338,7 +351,10 @@ func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 		{"repair worker with no babysit state", func(h *legacyHost) { h.seedEntry("ci-repair", 7) },
 			[]string{"refine", "42"}, "worker", []string{`repair worker of PR #7`, `"7-ci-repair"`}},
 		{"armed supervisor, supervised PR", (*legacyHost).seedSupervisor,
-			[]string{"ci-repair", "7"}, "", []string{"cenci babysit stop 7"}},
+			[]string{"ci-repair", "7"}, "ci-repair", []string{"cenci babysit stop 7"}},
+		{"Core repair worker of a PR", func(h *legacyHost) { h.seedEntryOn(capacity.CoreSocket, "ci-repair", 7) },
+			[]string{"refine", "42"}, "worker",
+			[]string{`repair worker of PR #7`, `its terminal "7-ci-repair"`, "cenci dispatch --reconcile"}},
 		{"fresh arm that could not read the PR", (*legacyHost).seedFreshArm,
 			[]string{"implement", "42"}, "implement", []string{"cenci babysit stop 7"}},
 		{"corrupt babysit state", func(h *legacyHost) { h.seedBabysit("{") },
@@ -369,19 +385,20 @@ func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 			if strings.Contains(stderr, h.root) || strings.Contains(stderr, h.repo) || strings.Contains(stderr, legacySocket) {
 				t.Errorf("stderr names a path: %q", stderr)
 			}
-			// --json reports refine and implement only; tc.runner is "" for the rest.
-			if tc.runner != "" {
-				code, stdout, stderr = h.run(append(slices.Clone(tc.args), "--json")...)
-				var obj map[string]any
-				if err := json.Unmarshal([]byte(stdout), &obj); err != nil {
-					t.Fatalf("--json stdout %q: %v\nstderr: %s", stdout, err, stderr)
-				}
-				if got := slices.Sorted(maps.Keys(obj)); !slices.Equal(got, legacyJSONKeys) {
-					t.Errorf("--json keys = %v; want %v", got, legacyJSONKeys)
-				}
-				if code != 1 || obj["state"] != "unknown" || obj["runner"] != tc.runner || obj["recovery"] == nil {
-					t.Errorf("--json exit = %d, object = %v; want 1, unknown, runner %q and a recovery", code, obj, tc.runner)
-				}
+			// A Core worker is never described as tmux work.
+			if strings.HasPrefix(tc.name, "Core ") && strings.Contains(stderr, "tmux") {
+				t.Errorf("stderr = %q; want no tmux wording", stderr)
+			}
+			code, stdout, stderr = h.run(append(slices.Clone(tc.args), "--json")...)
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(stdout), &obj); err != nil {
+				t.Fatalf("--json stdout %q: %v\nstderr: %s", stdout, err, stderr)
+			}
+			if got := slices.Sorted(maps.Keys(obj)); !slices.Equal(got, legacyJSONKeys) {
+				t.Errorf("--json keys = %v; want %v", got, legacyJSONKeys)
+			}
+			if code != 1 || obj["state"] != "unknown" || obj["runner"] != tc.runner || obj["recovery"] == nil {
+				t.Errorf("--json exit = %d, object = %v; want 1, unknown, runner %q and a recovery", code, obj, tc.runner)
 			}
 			if got := h.calls(); got != "" {
 				t.Errorf("calls = %q; want none", got)
