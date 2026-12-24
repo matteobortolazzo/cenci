@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc/windowproctest"
@@ -408,6 +409,41 @@ func TestRunReconcilePlanHealInputNeeded_EditRemovesBothLabels(t *testing.T) {
 	}
 	if !hasEscalated(res, "o/r", 42) {
 		t.Error("an Input Needed ticket must be reported in Escalated on the pass the heal fires")
+	}
+}
+
+// TestRunReconcilePlanHealInputNeeded_GateStopAtPlanApprovedIsUntouched covers
+// the #2044 AC end to end: an applied pass over an unattended gate stop (stage
+// plan_approved, stopped window, elapsed grace) makes no label edit and posts
+// no comment, and still reports the ticket as Escalated.
+func TestRunReconcilePlanHealInputNeeded_GateStopAtPlanApprovedIsUntouched(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	deps := planHealDeps(now, "Refined", "Input Needed")
+	deps.Tickets[0].StageProbe = StageProbePresent
+	deps.Tickets[0].Stage = string(pipeline.StagePlanApproved)
+	deps.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{{WindowName: "42-x", Status: "stopped"}}}
+	mut := &fakeMutator{}
+	store := &memStore{state: ReconcileState{Observations: map[string]time.Time{"o/r#42": now.Add(-10 * time.Minute)}}}
+
+	res, err := applyReconcile(reconcileConfig(), deps, mut, false, nil, store)
+	if err != nil {
+		t.Fatalf("applyReconcile returned unexpected error: %v", err)
+	}
+
+	if len(mut.labelEdits) != 0 {
+		t.Errorf("expected zero label edits, got %+v", mut.labelEdits)
+	}
+	if len(mut.comments) != 0 {
+		t.Errorf("expected zero comments, got %+v", mut.comments)
+	}
+	if len(mut.ensureCalls) != 0 {
+		t.Errorf("expected zero EnsureLabels calls, got %+v", mut.ensureCalls)
+	}
+	if !hasEscalated(res, "o/r", 42) {
+		t.Error("a gate-stopped ticket must still be reported in Escalated")
+	}
+	if hasFailed(res, "o/r", 42) {
+		t.Error("an escalated ticket must never leak into Failed")
 	}
 }
 

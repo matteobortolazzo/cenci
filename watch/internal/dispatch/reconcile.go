@@ -286,9 +286,11 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 		// from every leak state above (never Failed)
 		// and never crash-recovered. It is reconciled only in two narrow,
 		// plan-file-driven ways, each below: the plan heal (#926) when the
-		// matched plan already reads status: planned, and the stray-Working
-		// cleanup (#853) otherwise. An awaiting-input plan, or no matched plan,
-		// produces no Recovery and no grace observation.
+		// matched plan already reads status: planned and the recorded stage is
+		// earlier than waiting_for_plan_approval (or no run is recorded), and
+		// the stray-Working cleanup (#853) otherwise. With no Working label, a
+		// ticket with an awaiting-input plan, no matched plan, or a stage at or
+		// past that threshold produces no Recovery and no grace observation.
 		escalated := hasLabel(t.Labels, labelInputNeeded)
 		if escalated {
 			res.Escalated = append(res.Escalated, t)
@@ -328,22 +330,24 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 			// open PR drops the observation (plain continue); every blind or
 			// unverified signal defers it (deferObservation).
 			//
-			// Stage guard (#1639): the heal exists for a planning-stage race, so
-			// it never fires once the ticket's recorded pipeline stage is
-			// executed or later. An unattended review- or finalize-stage stop
-			// (flow's implement pipeline) leaves exactly this shape -- Input
-			// Needed, a plan still reading status: planned (deliberately no
-			// awaiting-input draft), a stopped window, no PR -- and the heal
-			// would strip the escalation and re-queue the ticket into the same
-			// stop. Such a ticket skips the heal and FALLS THROUGH to the
-			// stray-Working cleanup below instead of continuing, so a stray
-			// Working left by a partial label swap is still removed under that
-			// cleanup's own guards; neither path ever removes Input Needed or
-			// adds Planned. No recorded run (StageProbeAbsent) or an earlier
-			// stage is the #926 case and heals as before. A stage read that is
-			// not verified (StageProbeError, a stage the pipeline does not
-			// register, an unrecognized probe value) defers like every other
-			// blind signal here, never healing and never reading as "before".
+			// Stage guard (#1639, #2044): the heal exists for a planning-stage
+			// race, so it never fires once the ticket's recorded pipeline stage
+			// is waiting_for_plan_approval or later. An unattended gate, review
+			// or finalize stop (flow's implement pipeline) leaves exactly this
+			// shape -- Input Needed, a plan still reading status: planned
+			// (deliberately no awaiting-input draft), a stopped window, no PR --
+			// and the heal would strip the escalation and re-queue the ticket
+			// into the same stop. A re-plan whose restore failed at or past that
+			// stage keeps Input Needed for a human the same way. Such a ticket
+			// skips the heal and FALLS THROUGH to the stray-Working cleanup
+			// below instead of continuing, so a stray Working left by a partial
+			// label swap is still removed under that cleanup's own guards;
+			// neither path ever removes Input Needed or adds Planned. No
+			// recorded run (StageProbeAbsent) or an earlier stage is the #926
+			// case and heals as before. A stage read that is not verified
+			// (StageProbeError, a stage the pipeline does not register, an
+			// unrecognized probe value) defers like every other blind signal
+			// here, never healing and never reading as "before".
 			healB := false
 			if p := planByTicket[key]; p != nil && p.Status == "planned" {
 				past, known := planHealPastPlanning(t)
@@ -1022,19 +1026,20 @@ func nextOOMState(in ReconcileInputs, next map[string]time.Time, recreated map[s
 	return lastSeen, baselines
 }
 
-// planHealPastPlanning (#1639) reports whether t's recorded pipeline stage is
-// executed or later, the point past which plan heal B must not fire, and whether
-// that could be verified at all. known is false -- and the caller defers -- for a
-// StageProbeError, a probe value outside the closed set, and a present probe whose
-// stage the pipeline does not register (pipeline.StageAtOrAfter reports the
-// latter), so an unverified read never reads as "before executed". No recorded
-// pipeline run (StageProbeAbsent) is verified and not past planning.
+// planHealPastPlanning (#1639, #2044) reports whether t's recorded pipeline
+// stage is waiting_for_plan_approval or later, the point past which plan heal B
+// must not fire, and whether that could be verified at all. known is false --
+// and the caller defers -- for a StageProbeError, a probe value outside the
+// closed set, and a present probe whose stage the pipeline does not register
+// (pipeline.StageAtOrAfter reports the latter), so an unverified read never
+// reads as "before waiting_for_plan_approval". No recorded pipeline run
+// (StageProbeAbsent) is verified and not past planning.
 func planHealPastPlanning(t Ticket) (past, known bool) {
 	switch t.StageProbe {
 	case StageProbeAbsent:
 		return false, true
 	case StageProbePresent:
-		return pipeline.StageAtOrAfter(pipeline.Stage(t.Stage), pipeline.StageExecuted)
+		return pipeline.StageAtOrAfter(pipeline.Stage(t.Stage), pipeline.StageWaitingForPlanApproval)
 	default:
 		return false, false
 	}

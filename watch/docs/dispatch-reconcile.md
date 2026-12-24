@@ -171,22 +171,25 @@ whether the heal fires or a guard defers it. An `Input Needed` ticket whose plan
 reads `awaiting-input`, or with no matched plan, is untouched and records no
 observation.
 
-**Heal B is stage-aware (#1639).** The race it heals is a planning-stage one, so it
-never fires once the ticket's recorded pipeline stage (`Ticket.StageProbe` /
-`Ticket.Stage`, already collector-filled) is `executed` or later, compared through
-`pipeline.StageAtOrAfter` (`planHealPastPlanning`). An unattended review- or
-finalize-stage stop (the implement pipeline posts its findings, runs `pipeline label
---transition input-needed`, leaves the plan at `status: planned` and ends) has exactly
-heal B's predicate shape (`Input Needed`, plan `planned`, a stopped window, no PR), and
-the heal would strip the escalation and re-queue the ticket into the same stop. Such a
-ticket skips the heal and **falls through** to the stray-`Working` cleanup rather than
-`continue`-ing, so a stray `Working` left by a partial label swap is still removed
-under that cleanup's own guards (snapshot, open-PR probe, launch-ID/window liveness,
-grace); neither path removes `Input Needed` or adds `Planned`. `StageProbeAbsent` (no
-pipeline run recorded) or an earlier stage is the #926 case and heals as before. An
-unverified stage read (`StageProbeError`, a present stage the pipeline does not
-register, an unrecognized probe value) defers via `deferObservation` before any guard,
-so a blind signal never drives the heal.
+**Heal B is stage-aware (#1639, #2044).** The race it heals is a planning-stage one, so
+it never fires once the ticket's recorded pipeline stage (`Ticket.StageProbe` /
+`Ticket.Stage`, already collector-filled) is `waiting_for_plan_approval` or later,
+compared through `pipeline.StageAtOrAfter` (`planHealPastPlanning`). Two kinds of
+unattended stop leave exactly heal B's predicate shape (`Input Needed`, plan `planned`, a
+stopped window, no PR). In a review- or finalize-stage stop (#1639), the implement
+pipeline posts its findings, runs `pipeline label --transition input-needed`, leaves the
+plan at `status: planned` and ends. In an unattended gate stop (#2044), the session hits a
+menu gate, posts a `gate-stop` comment, sets `Input Needed` and ends. Healing either one
+would strip the escalation and re-queue the ticket into the same stop. A re-plan whose
+restore fails at or past that stage also keeps `Input Needed` for a human. Such a ticket
+skips the heal and **falls through** to the stray-`Working` cleanup rather than
+`continue`-ing, so a stray `Working` left by a partial label swap is still removed under
+that cleanup's own guards (snapshot, open-PR probe, launch-ID/window liveness, grace);
+neither path removes `Input Needed` or adds `Planned`. `StageProbeAbsent` (no pipeline run
+recorded) or an earlier stage is the #926 case and heals as before. An unverified stage
+read (`StageProbeError`, a present stage the pipeline does not register, an unrecognized
+probe value) defers via `deferObservation` before any guard, so a blind signal never
+drives the heal.
 
 **Guards, in order** (all three heals; heal B first applies the stage guard above): verified plan inventory, `in.Snapshot !=
 nil`, `OpenPRProbe == OpenPRProbeComplete`, no live window and no open PR, then
@@ -255,9 +258,20 @@ replace the draft, or remove `Planned`.
 since that would race the reconciler.
 
 **Pipeline stage after heal B.** After a successful HS-R12 `mv` the pipeline stage
-may still read `waiting_for_input`. `stageGateSkip` does not gate that stage, so
-`Decide` dispatches the healed ticket. How the implement pipeline then handles a
-`planned` plan at that stage belongs to the flow side and is out of scope here.
+may still read `waiting_for_input`. `stageGateSkip` does not gate that stage, but
+dispatch holds a healed ticket below `plan_approved` that has no authorization record,
+with the reason `plan authorization unrecorded` (see *Plan authorization hold (#1464)*
+below), so a gate stop that lost `Input Needed` here is not relaunched on its own. A human
+releases it with an attended re-run or `cenci dispatch approve <id>`.
+
+Two paths can still loop (#2081):
+
+- `cenci dispatch approve` writes a `human` record without advancing the pipeline stage.
+  Dispatch accepts the matching plan hash and launches. If that run stops before
+  `cenci pipeline plan` records a later stage, such as at the `plan-premise` gate, heal B
+  lifts `Input Needed` again, and this can repeat each round. An attended re-run avoids it.
+- A stale plan may take the autonomous re-plan path first, which the authorization hold does
+  not gate. A re-plan that stops below the threshold can repeat every grace period.
 
 ## Launch-ID liveness (#1292)
 
@@ -1414,9 +1428,10 @@ that is never persisted.
 - **Worker death and reconcile.** The reconciler never converts an `Input Needed` ticket
   with an awaiting-input draft into `Planned` or `dispatch-failed`. Its only actions are
   the stray-`Working` cleanup (a crash left both labels) and the plan heal for a draft
-  that already reads `status: planned`. Both holds (the `Input Needed` label and the
-  awaiting-input draft) survive a dead worker, a daemon restart and the reconcile pass
-  after it. Only an authorized answer (a non-bot, authorized association, with current
+  that already reads `status: planned`, at a stage earlier than
+  `waiting_for_plan_approval` (or with no recorded run). Both holds (the `Input Needed`
+  label and the awaiting-input draft) survive a dead worker, a daemon restart and the
+  reconcile pass after it. Only an authorized answer (a non-bot, authorized association, with current
   write permission, posted after the anchor) resumes. A reply with no association, or
   from a member without write permission, resumes nothing.
 - **An answer posted while the daemon is stopped** is found by the first pass after

@@ -436,24 +436,25 @@ INPUT_NEEDED_ROW="$(line_in "${LABELS_CONTENT}" '| `Input Needed` |')"
 assert_contains "${INPUT_NEEDED_ROW}" 'unattended gate stop' "board-labels.md must name the gate stop as an applier"
 assert_contains "${LABELS_CONTENT}" 'An unattended gate stop is not resumed by dispatch' \
   "board-labels.md must say dispatch does not resume a gate stop"
-assert_contains "$(line_in "${LABELS_CONTENT}" 'An unattended gate stop is not resumed by dispatch')" '`plan-premise`' \
-  "board-labels.md must qualify the plan-premise gate"
+GATE_STOP_LINE="$(line_in "${LABELS_CONTENT}" 'An unattended gate stop is not resumed by dispatch')"
+assert_contains "${GATE_STOP_LINE}" '`waiting_for_plan_approval`' \
+  "board-labels.md must name the stage from which watch keeps Input Needed on a gate stop"
+assert_contains "$(line_in "${LABELS_CONTENT}" 'When a new unattended stop sets `Input Needed`')" \
+  'earlier than `waiting_for_plan_approval`' \
+  "board-labels.md's new-stop checklist must bound the stages heal B can lift"
+assert_lacks "${LABELS_CONTENT}" 'let dispatch launch' \
+  "board-labels.md must not say the plan heal lets dispatch launch a gate stop again"
 
 # 14. User guide.
 STILL_STOPS="$(extract_section "${LOOP_DOC}" '## What still stops the machine')"
 GATE_PARA="$(line_in "${STILL_STOPS}" '**An unattended gate stop ends the run on the ticket.**')"
-HEAL_CASES='a stop taken while the saved plan still reads `status: planned` before execution'
-HEAL_GATES='`plan-premise`, and `unreadable-plan` or `several-plans` when watch still matches a readable plan'
-HEAL_LABELS_LINE="$(line_in "${LABELS_CONTENT}" 'An unattended gate stop is not resumed by dispatch')"
-for heal_text in "${HEAL_CASES}" "${HEAL_GATES}"; do
-  assert_contains "${HEAL_LABELS_LINE}" "${heal_text}" "board-labels.md must state every gate stop the plan heal can lift"
-  assert_contains "${GATE_PARA}" "${heal_text}" "the guide must state every gate stop the plan heal can lift"
-done
+assert_contains "${GATE_PARA}" '`waiting_for_plan_approval`' \
+  "the guide must name the stage from which watch keeps Input Needed on a gate stop"
+assert_lacks "${LOOP_CONTENT}" 'let dispatch launch' \
+  "the guide must not say the plan heal lets dispatch launch a gate stop again"
 assert_contains "${GATE_PARA}" '`gate-stop` comment' "the guide must describe the gate-stop comment"
 assert_contains "${GATE_PARA}" '`Input Needed`' "the guide must name the Input Needed label"
 assert_contains "${GATE_PARA}" 're-runs `/cenci:implement <id>` from an attended session' "the guide must describe the attended re-run"
-assert_contains "${GATE_PARA}" '`plan-premise`' "the guide must qualify resume for the plan-premise gate"
-assert_contains "${GATE_PARA}" 'plan heal' "the guide must say the plan heal can lift a plan-premise stop"
 COORD_PARA="$(line_in "${STILL_STOPS}" '**A coordinated worker asks its coordinator in text.**')"
 assert_contains "${COORD_PARA}" 'verified coordinator binding' "the guide must say a bound worker asks its coordinator"
 assert_contains "${COORD_PARA}" 'plain text' "the guide must say the question is plain text"
