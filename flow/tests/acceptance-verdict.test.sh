@@ -355,6 +355,23 @@ for blank in "" " " "     " $'\t' $' \t '; do
   expect_verdict "case16b blank reason [${blank}] --ui-local" velka --ui-local "gallery en-US" "gallery it-IT"
 done
 
+# A filled-in but empty-of-meaning reason is a malformed table, not a waiver.
+# <label>~<reason>
+while IFS='~' read -r label reason; do
+  with_evidence "Evidence: no gallery page: ${reason}" "${GIST_EN}" "${GIST_IT}"
+  run_in velka "${T}/ev.md" --ui
+  assert_eq "${rc}" "2" "case16c ${label} exit"
+  assert_eq "${OUT}" "" "case16c ${label} prints no verdict"
+  assert_contains "${ERR}" "no gallery page" "case16c ${label} message"
+done <<'ROWS'
+single-character~x
+two-words~no page
+placeholder~<reason>
+placeholder-with-words~LoginForm has <reason> here
+ROWS
+with_evidence 'Evidence: no gallery page: LoginForm has none' "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case16d three words are enough" velka --ui
+
 # --- 17. any gallery line voids the no-page line -----------------------------------
 with_evidence "${NOPAGE}" "${GAL_EN}" "${GIST_EN}" "${GIST_IT}"
 expect_verdict "case17a one gallery locale" velka --ui "gallery it-IT"

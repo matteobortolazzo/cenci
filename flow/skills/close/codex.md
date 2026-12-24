@@ -20,7 +20,9 @@ checkout's `.cenci/config.json` configures it, so pass the reviewer the resolved
 `["gist"]`) and locales (default none): secret-gist screenshots per configured locale, and with
 `gallery` configured also gallery screenshots, or an `Evidence: no gallery page: <reason>` line when
 the gallery has no page for the component. Persist its `## Acceptance Review` table and score it with
-`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]`. Render the
+`"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui]`.
+Exit 2 is never a pass: re-delegate once with the script's message;
+a second exit 2 is an error gate: stop and ask, and never run `close-parent.sh`. Render the
 child→PR map, the table, the verdict and the planned writes, then confirm via the client's
 available user-input mechanism (Confirm/Decline; Decline performs zero writes; there is no
 "close anyway").

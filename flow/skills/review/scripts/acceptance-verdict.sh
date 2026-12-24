@@ -50,6 +50,8 @@
 # With `gallery` configured, one `Evidence: no gallery page: <reason>` line with
 # a non-blank reason replaces the gallery lines. It is ignored when any
 # `Evidence: gallery` line is present, and never replaces gist or capture lines.
+# A reason of fewer than three words, or one still holding the `<reason>`
+# placeholder, is malformed (exit 2).
 # Pending rows never mask missing UI evidence. Without --ui / --ui-local the
 # config is never read.
 #
@@ -225,14 +227,38 @@ require_evidence() {
   done
 }
 
+# check_no_page: sets NO_PAGE=1 when the table has a no-page line with a reason.
+# A blank reason does not count. The unfilled `<reason>` placeholder, or fewer
+# than three words, makes the table malformed.
+check_no_page() {
+  local prefix='Evidence: no gallery page: ' lines line reason words
+  NO_PAGE=0
+  lines="$(grep -E -- "^${prefix}" "${TABLE}")"
+  case $? in
+    0|1) ;;
+    *) die "could not search ${TABLE} for UI evidence" ;;
+  esac
+  while IFS= read -r line; do
+    reason="$(trim "${line#"${prefix}"}")"
+    [[ -n "${reason}" ]] || continue
+    [[ "${reason}" != *'<reason>'* ]] || die "no gallery page line still has the unfilled <reason> placeholder"
+    read -r -a words <<< "${reason}"
+    [[ "${#words[@]}" -ge 3 ]] || die "no gallery page line needs a reason of at least three words"
+    NO_PAGE=1
+  done <<< "${lines}"
+}
+
 UI_MISSING=()
 if [[ -n "${MODE}" ]]; then
   resolve_ui_evidence
   if [[ "${UI_GALLERY}" -eq 1 ]]; then
     # A reasoned no-page line stands in for the gallery lines only while no
-    # gallery line is present.
-    if ! has_line '^Evidence: no gallery page: [[:space:]]*[^[:space:]]' || has_line '^Evidence: gallery[ :]'; then
+    # gallery line is present; beside one it is ignored, not graded.
+    if has_line '^Evidence: gallery[ :]'; then
       require_evidence gallery
+    else
+      check_no_page
+      [[ "${NO_PAGE}" -eq 1 ]] || require_evidence gallery
     fi
   fi
   if [[ "${MODE}" == "--ui" ]]; then

@@ -303,6 +303,8 @@ assert_block_contains "${SCREENSHOT_STEP6}" 'On exit 2 of that re-run, do not ov
 assert_block_contains "${SCREENSHOT_STEP6}" 'do not publish: stop and report the script'"'"'s stderr' "phase 9 step 6 stops on exit 2"
 assert_file_contains "${IMPLEMENT_CODEX}" 'on exit 2 of that re-run, do not overwrite `$RUN_DIR/acceptance-verdict.txt` (stdout is empty)' "codex phase 9 keeps the recorded verdict on exit 2"
 assert_file_contains "${IMPLEMENT_CODEX}" 'do not publish: stop and report the script'"'"'s stderr' "codex phase 9 stops on exit 2"
+assert_file_contains "${FLOW_DIR}/skills/close/codex.md" 'Exit 2 is never a pass: re-delegate once with the' "codex close: exit 2 is never a pass"
+assert_file_contains "${FLOW_DIR}/skills/close/codex.md" 'a second exit 2 is an error gate: stop and ask, and never run `close-parent.sh`' "codex close stops before closing on exit 2"
 for f in "${REVIEW}" "${REVIEW_CODEX}"; do
   label="${f#"${FLOW_DIR}/"}"
   assert_file_contains "$f" 'Exit 2 is never a pass' "(${label}) exit 2 is never a pass"
