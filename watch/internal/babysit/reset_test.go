@@ -300,6 +300,11 @@ func refusalText(pid int) string {
 	return fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", pid)
 }
 
+// resetRefusalText is the same refusal from reset and resolve for PR 42 in o/r.
+func resetRefusalText(pid int) string {
+	return refusalText(pid) + "; end it if it is the supervisor for PR #42 in o/r, otherwise wait for it to exit, then run this command again"
+}
+
 // stopText is a refusal for PR 42 with the next step only stop adds (#2023).
 func stopText(base string) string {
 	if strings.HasPrefix(base, "refusing to signal") {
@@ -635,7 +640,7 @@ func TestReset_UnownedPIDRefusesWithStateAndLockUnchanged(t *testing.T) {
 
 	err := Reset("42", e.dir, nil)
 
-	want := fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", p.pid)
+	want := resetRefusalText(p.pid)
 	if err == nil || err.Error() != want {
 		t.Fatalf("Reset err = %v, want exactly %q", err, want)
 	}
@@ -681,7 +686,7 @@ func TestResetAndResolve_AStatePIDWithoutProcfsThatIsNotTheSupervisorIsRefused(t
 			err := tc.run(e.dir)
 			_ = done()
 
-			if want := refusalText(p.pid); err == nil || err.Error() != want {
+			if want := resetRefusalText(p.pid); err == nil || err.Error() != want {
 				t.Errorf("err = %v, want exactly %q", err, want)
 			}
 			if !errors.Is(err, ErrSupervisorUnverified) {
@@ -775,7 +780,7 @@ func (e *resetEnv) seedPID(t *testing.T, s State, p *fixtureProc, start string) 
 // process left running, the state and lock bytes unchanged and nothing started.
 func (e *resetEnv) requireUnverified(t *testing.T, err error, p *fixtureProc, stateBefore, lockBefore []byte) {
 	t.Helper()
-	if want := refusalText(p.pid); err == nil || err.Error() != want {
+	if want := resetRefusalText(p.pid); err == nil || err.Error() != want {
 		t.Errorf("err = %v, want exactly %q", err, want)
 	}
 	if !errors.Is(err, ErrSupervisorUnverified) {
@@ -1715,7 +1720,11 @@ func TestResetAndStop_DeadPIDEdgeCases(t *testing.T) {
 
 			err := h.run()
 
-			h.requireRefused(t, err, refusalText(dead), stateBefore, lockBefore)
+			want := refusalText(dead)
+			if command != "stop" { // requireRefused adds stop's own next step
+				want = resetRefusalText(dead)
+			}
+			h.requireRefused(t, err, want, stateBefore, lockBefore)
 		})
 	}
 }

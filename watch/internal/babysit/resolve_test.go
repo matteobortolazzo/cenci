@@ -780,7 +780,7 @@ func TestResolve_UnownedPIDRefusesWithStateUnchanged(t *testing.T) {
 
 	err := Resolve("42", "discussion:11", e.dir, nil)
 
-	e.requireRefused(t, err, refusalText(p.pid), before)
+	e.requireRefused(t, err, resetRefusalText(p.pid), before)
 	if !errors.Is(err, ErrSupervisorUnverified) {
 		t.Errorf("Resolve err = %v, want errors.Is ErrSupervisorUnverified", err)
 	}

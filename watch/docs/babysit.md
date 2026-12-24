@@ -880,9 +880,11 @@ instant. A `requested`, `pending` or `confirmed` record becomes `stopped`; a `st
   and fails the state-PID check below; or, with no live state PID, the record names a live PID
   that is not verified, the lock is empty, unparseable or names a verified supervisor other than
   the record's owner (with or without a record), or the record is unreadable or untrusted. A
-  record owner needs `processOwned` and, when the recorded or the probed start time is empty,
-  the supervisor's command line too. A stopped record whose pid was reused, with no comparable
-  start, refuses stop until a re-arm. A confirmed one in that state also refuses, and arming
+  record owner needs a start time that can be read now, `processOwned`, and either a recorded
+  start equal to it or, with no recorded start, the supervisor's command line. Each check reads
+  the start once and judges liveness and identity from that reading, so a failed read refuses on
+  every host and running `stop` again is safe. A stopped record with no recorded start whose pid
+  was reused refuses stop until a re-arm. A confirmed one in that state also refuses, and arming
   answers `duplicate`, until that process exits or the record file is moved aside.
 - **Failed, safe to re-run (`ErrStopFailed`):** with no state PID to signal, the record cannot be
   marked (a busy store or an I/O error). It still succeeds when a lock-free read shows no

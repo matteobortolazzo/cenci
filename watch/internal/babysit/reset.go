@@ -1,6 +1,7 @@
 package babysit
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -259,7 +260,8 @@ func quiesceSupervisor(path, pr string, check func(State) error) (State, error) 
 
 	if s.PID > 0 {
 		verified := func() bool { return statePIDVerified(s.PID, s.PIDStart, pr) }
-		refused := &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", s.PID)}
+		// reset and each form of resolve share this refusal, so the retry names no command.
+		refused := refusedPID(ErrSupervisorUnverified, s.PID, cmp.Or(s.Repo, "this repository"), pr, "run this command again")
 		if !verified() {
 			if !processGone(s.PID) {
 				return State{}, refused

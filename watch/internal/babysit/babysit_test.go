@@ -9122,10 +9122,10 @@ func TestStop_AfterAVerifiedStatePIDADifferentRecordOwnerIsHandled(t *testing.T)
 	})
 }
 
-// Where no start time can be compared (a host with no procfs), processOwned is
-// only a liveness probe, so a record owner is signalled only when its command
-// line also names the PR's supervisor: the pid may have been reused. With two
-// start times the command line is not asked for.
+// processOwned is only a liveness probe on a host with no procfs, and the pid may
+// have been reused. So a record owner whose start time cannot be read now is
+// never signalled, one with no recorded start needs the supervisor's command
+// line too, and with two matching start times the command line is not asked for.
 func TestStop_ARecordOwnerWithNoComparableStartNeedsTheSupervisorCommandLine(t *testing.T) {
 	starts := []struct {
 		name             string
@@ -9180,8 +9180,7 @@ func TestStop_ARecordOwnerWithNoComparableStartNeedsTheSupervisorCommandLine(t *
 					if statePID != nil {
 						requireExited(t, statePID)
 					}
-					comparable := start.recorded && start.probed
-					if !named && !comparable {
+					if !start.probed || (!start.recorded && !named) {
 						if !errors.Is(err, path.refusal) {
 							t.Fatalf("StopRepo = %v, want errors.Is %v", err, path.refusal)
 						}
@@ -9196,6 +9195,85 @@ func TestStop_ARecordOwnerWithNoComparableStartNeedsTheSupervisorCommandLine(t *
 					requireStopped(t, e, file, 1)
 				})
 			}
+		}
+	}
+}
+
+// Each check of a record owner reads its start time once and decides liveness and
+// identity from that reading: an empty one refuses even when the next would
+// succeed, and only a reading equal to the recorded start is signalled. A
+// differing first reading is a reused pid: it is left running and stop succeeds.
+func TestStop_ARecordOwnerIsSignalledOnlyOnAStartTimeThatCompares(t *testing.T) {
+	const recorded, other = "1000", "2000"
+	cases := []struct {
+		name  string
+		reads []string // successive start reads of the owner; the last repeats
+		// refusedAt is the check that refuses (1, or 2 just before the signal).
+		refusedAt int
+		signalled bool
+	}{
+		{name: "empty then matching", reads: []string{"", recorded}, refusedAt: 1},
+		{name: "always empty", reads: []string{""}, refusedAt: 1},
+		{name: "matching then empty", reads: []string{recorded, ""}, refusedAt: 2},
+		{name: "matching then differing", reads: []string{recorded, other}, refusedAt: 2},
+		{name: "differing", reads: []string{other}},
+		{name: "matching", reads: []string{recorded}, signalled: true},
+	}
+	paths := []struct {
+		name        string
+		afterSignal bool
+		firstCheck  error
+	}{
+		{"no state pid", false, ErrSupervisorUnverified},
+		{"after the state pid", true, ErrStopFailed},
+	}
+	for _, c := range cases {
+		for _, path := range paths {
+			t.Run(c.name+", "+path.name, func(t *testing.T) {
+				e := newArmEnv(t)
+				file := seedStopState(t, e)
+				owner := startOwnedFixture(t, false)
+				seedRecordFor(t, e, supConfirmed, procID{PID: owner.pid, Start: recorded})
+				if path.afterSignal {
+					statePID := startOwnedFixture(t, false)
+					writeStateFile(t, file, State{PR: "42", Repo: "o/r", PID: statePID.pid, Status: "running"})
+				}
+				reads := c.reads
+				original := supervisionProbe
+				supervisionProbe = func(pid int) (string, bool) {
+					if pid != owner.pid {
+						return original(pid)
+					}
+					start := reads[0]
+					if len(reads) > 1 {
+						reads = reads[1:]
+					}
+					return start, syscall.Kill(pid, 0) == nil
+				}
+				t.Cleanup(func() { supervisionProbe = original })
+
+				err := StopRepo("o/r", "42", e.dir)
+
+				if c.refusedAt > 0 {
+					want := path.firstCheck
+					if c.refusedAt == 2 {
+						want = ErrStopFailed
+					}
+					if !errors.Is(err, want) {
+						t.Fatalf("StopRepo = %v, want errors.Is %v", err, want)
+					}
+					requireStillRunning(t, owner)
+					return
+				}
+				if err != nil {
+					t.Fatalf("StopRepo: %v", err)
+				}
+				if c.signalled {
+					requireExited(t, owner)
+				} else {
+					requireStillRunning(t, owner)
+				}
+			})
 		}
 	}
 }

@@ -4289,8 +4289,9 @@ three outcomes:
   or cannot be read, on every host), its start time differs from the recorded `pidStart`, or
   the recorded start time cannot be read now (a state with no `pidStart`, as an older
   supervisor writes, is judged by the command line); or there is no live state PID and the
-  record names a live PID that is not this PR's babysit process, the lock names a supervisor
-  other than the record's owner or is empty or unparseable, or the record is unreadable.
+  record names a live PID that is not this PR's babysit process or whose start time cannot
+  be read now, the lock names a supervisor other than the record's owner or is empty or
+  unparseable, or the record is unreadable.
   Stop checks again just before the signal.
   From a sandbox each of these arrives as the same fixed reason, that the recorded
   supervisor process could not be verified. When the state PID was verified and the
