@@ -138,7 +138,7 @@ Usage:
 Commands:
   daemon start|stop|restart|status|hook-health|install-service|uninstall-service|service-status
                                      manage the background daemon (bare "daemon" acts as "start")
-  status                             human-readable session/daemon/dispatch overview
+  status [--json]                    human-readable session/daemon/dispatch overview; --json prints sessions, owned runs and Herdr
   widget-json                        machine-readable status for bar widgets (Waybar custom module protocol); "waybar" is a hidden alias
   notify                             deliver a hook event to the daemon (used by installed hooks)
   bind <session-id>                  pin a Codex session to the tmux pane this runs in (after the daemon checks the pane, socket and server pid)

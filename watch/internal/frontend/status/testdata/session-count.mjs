@@ -26,6 +26,9 @@ assert.deepEqual(check({session_count: 1, tooltip: rows}, 1), ['running', 'need-
 assert.deepEqual(check({session_count: 0, tooltip: 'Herdr lab/t3 · stale (unknown)'}, 0), ['unknown'])
 check({session_count: 0, tooltip: 'Herdr · no agents'}, 0)
 check({session_count: 27, tooltip: 'Herdr · truncated (unknown)'}, 27)
+// An owned run's row keeps the status as its last token.
+const owned = 'Herdr t3 - 42-implement-d782c874 (claude) · owned implement, waiting for input (need-input)'
+assert.deepEqual(check({session_count: 1, tooltip: owned}, 1), ['need-input'])
 // An older binary can take over between two polls. Revert to the old count.
 check({tooltip: 'work:1 (running)\nwork:2 (done)'}, 2)
 check({session_count: '0', tooltip: 'work:1 (running)'}, 1)

@@ -2,9 +2,11 @@ package status
 
 import (
 	"encoding/json"
+	"maps"
 	"strings"
 	"testing"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/modelswitch"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -237,6 +239,387 @@ func TestHerdrWidgetValidatesOriginalLocator(t *testing.T) {
 		if tt.valid && (a.Stale || a.Terminal != tt.address || a.Status != "done") ||
 			!tt.valid && (!a.Stale || a.Terminal != "unknown" || a.Status != "unknown") {
 			t.Errorf("%+v: wrong locator: %+v", tt, a)
+		}
+	}
+}
+
+// Owned runs (#1908): the daemon publishes them as windows entries, and every
+// display shows each one once, with its owned status and provenance.
+
+const (
+	ownedName    = "42-implement-d782c874"
+	ownedRepoKey = "abcdef0123456789abcdef0123456789"
+)
+
+// ownedRow is a daemon-published owned run at the terminal herdrSnapshot observes.
+func ownedRow(status, ownedStatus string) watch.WindowState {
+	return watch.WindowState{
+		WindowName: ownedName, TaskName: "prompt fragment", Agent: "claude", Status: status,
+		HerdrTerminal: "t3", Owned: watch.OwnedHerdr, OwnedStatus: ownedStatus,
+		Workflow: "implement", RepoKey: ownedRepoKey,
+	}
+}
+
+// ownedSnapshot is the Core view of one terminal plus the owned run in it.
+func ownedSnapshot(core string, row watch.WindowState) *watch.StateSnapshot {
+	snap := herdrSnapshot(core)
+	snap.Herdr.Machines[0].Agents[0].Agent = "claude-code"
+	snap.Herdr.Machines[0].Agents[0].Name = ownedName
+	snap.Windows = []watch.WindowState{row}
+	snap.Summary = watch.StatusSummary{Total: 1}
+	countStatus(&snap.Summary, row.Status)
+	return snap
+}
+
+// ownedRuns decodes the widget's owned_runs key, keeping absent fields absent.
+func ownedRuns(t *testing.T, out output) []map[string]string {
+	t.Helper()
+	raw, ok := marshalOutput(t, out)["owned_runs"]
+	if !ok {
+		return nil
+	}
+	var runs []map[string]string
+	if err := json.Unmarshal(raw, &runs); err != nil {
+		t.Fatalf("owned_runs: %s (%v)", raw, err)
+	}
+	return runs
+}
+
+func linesContaining(text, part string) []string {
+	var lines []string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, part) {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func TestHerdrWidgetOwnedTerminalIsOneRow(t *testing.T) {
+	row := ownedRow("need-input", "waiting for input")
+	row.Model = "claude-opus-5-5"
+	snap := ownedSnapshot("working", row)
+	out := Format(snap, testConfig())
+	fields := marshalOutput(t, out)
+
+	if got := string(fields["session_count"]); got != "1" {
+		t.Errorf("session_count = %s, want 1", got)
+	}
+	want := "Herdr t3 - " + ownedName + " (claude) · owned implement, waiting for input (need-input)"
+	if out.Tooltip != want {
+		t.Errorf("tooltip = %q, want the one owned row %q", out.Tooltip, want)
+	}
+	if out.Class != "need-input" || out.Text != "Herdr 1 ! 1" {
+		t.Errorf("class = %q, text = %q, want need-input and %q", out.Class, out.Text, "Herdr 1 ! 1")
+	}
+	if string(fields["local_text"]) != `""` || string(fields["local_tooltip"]) != `""` {
+		t.Errorf("a paired run is not a local row: %s / %s", fields["local_text"], fields["local_tooltip"])
+	}
+	wantRun := map[string]string{
+		"terminal": "t3", "name": ownedName, "agent": "claude", "status": "need-input",
+		"owned": "herdr", "owned_status": "waiting for input", "workflow": "implement", "model": "claude-opus-5-5",
+	}
+	if runs := ownedRuns(t, out); len(runs) != 1 || !maps.Equal(runs[0], wantRun) {
+		t.Errorf("owned_runs = %v, want [%v]", runs, wantRun)
+	}
+	agents := out.Herdr.Machines[0].Agents
+	if len(agents) != 1 || agents[0].Terminal != "t3" || agents[0].Status != "working" || out.Herdr.Total != 1 {
+		t.Errorf("herdr no longer describes the full Core view: %+v", out.Herdr)
+	}
+	data, _ := json.Marshal(out)
+	if strings.Contains(string(data), ownedRepoKey) || strings.Contains(string(data), "repo_key") {
+		t.Errorf("repository key reached the widget: %s", data)
+	}
+}
+
+func TestHerdrWidgetOwnedStatusDrivesTheRow(t *testing.T) {
+	for _, tt := range []struct {
+		core, status, owned, class string
+		attention                  bool
+	}{
+		{"working", "running", "working", "running", false},
+		{"working", "need-input", "waiting for input", "need-input", true},
+		{"idle", "done", "turn complete", "done", false},
+		{"idle", "done", "workflow complete", "done", false},
+		{"done", "failed", "failed", "failed", false},
+		{"done", "escalated", "escalated", "escalated", true},
+		{"working", "stopped", "interrupted", "stopped", false},
+		{"working", "unknown", "unknown", "none", false},
+	} {
+		out := Format(ownedSnapshot(tt.core, ownedRow(tt.status, tt.owned)), testConfig())
+		want := "Herdr t3 - " + ownedName + " (claude) · owned implement, " + tt.owned + " (" + tt.status + ")"
+		if out.Tooltip != want {
+			t.Errorf("%s over Core %s: tooltip = %q, want %q", tt.owned, tt.core, out.Tooltip, want)
+		}
+		if out.Class != tt.class || strings.Contains(out.Text, "! 1") != tt.attention {
+			t.Errorf("%s over Core %s: class = %q, text = %q, want class %q and attention %v",
+				tt.owned, tt.core, out.Class, out.Text, tt.class, tt.attention)
+		}
+		if got := string(marshalOutput(t, out)["session_count"]); got != "1" {
+			t.Errorf("%s over Core %s: session_count = %s, want 1", tt.owned, tt.core, got)
+		}
+		if got := out.Herdr.Machines[0].Agents[0].Status; got != tt.core {
+			t.Errorf("%s: Core status = %q, want %q kept", tt.owned, got, tt.core)
+		}
+	}
+}
+
+func TestHerdrWidgetOwnedEscalationOverACoreDoneTurn(t *testing.T) {
+	out := Format(ownedSnapshot("done", ownedRow("escalated", "escalated")), testConfig())
+	root := out.Herdr.Machines[0].Agents[0]
+	if root.LocalStatus != "escalated" || root.Status != "done" {
+		t.Errorf("root = %+v, want Core done with local_status escalated", root)
+	}
+	if got := AdditionalAttention(out.Herdr.Machines[0]); got != 1 {
+		t.Errorf("AdditionalAttention = %d, want 1", got)
+	}
+}
+
+func TestHerdrWidgetUnownedTerminalStaysInHerdrRows(t *testing.T) {
+	snap := ownedSnapshot("working", ownedRow("running", "working"))
+	m := &snap.Herdr.Machines[0]
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "c3", Terminal: "t4", Agent: "codex", Name: "43-refine", Status: "working"})
+	m.Total, snap.Herdr.Total = 2, 2
+	out := Format(snap, testConfig())
+	fields := marshalOutput(t, out)
+
+	if got := string(fields["session_count"]); got != "2" {
+		t.Errorf("session_count = %s, want the owned run and the unowned terminal", got)
+	}
+	want := "Herdr t4 - 43-refine (codex) (running)"
+	if got := linesContaining(out.Tooltip, "43-refine"); len(got) != 1 || got[0] != want {
+		t.Errorf("unowned rows = %q, want [%q]", got, want)
+	}
+	if string(fields["local_tooltip"]) != `""` {
+		t.Errorf("an unowned Core terminal became a local row: %s", fields["local_tooltip"])
+	}
+	if runs := ownedRuns(t, out); len(runs) != 1 || runs[0]["terminal"] != "t3" || runs[0]["name"] != ownedName {
+		t.Errorf("owned_runs = %v, want only the owned run at t3", runs)
+	}
+
+	snap.Windows, snap.Summary = nil, watch.StatusSummary{}
+	if _, ok := marshalOutput(t, Format(snap, testConfig()))["owned_runs"]; ok {
+		t.Error("owned_runs present without any owned run")
+	}
+}
+
+func TestHerdrWidgetOwnedTerminalKeepsItsHelperRows(t *testing.T) {
+	snap := ownedSnapshot("working", ownedRow("running", "working"))
+	m := &snap.Herdr.Machines[0]
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b2", Terminal: "t3", Agent: "codex", Name: "review", Status: "working", Helper: true})
+	out := Format(snap, testConfig())
+
+	want := "Herdr t3 - " + ownedName + " (claude) · owned implement, working (running)\n" +
+		"Herdr t3 - review (codex) helper (running)"
+	if out.Tooltip != want {
+		t.Errorf("tooltip = %q, want %q", out.Tooltip, want)
+	}
+	if got := string(marshalOutput(t, out)["session_count"]); got != "1" {
+		t.Errorf("session_count = %s, want 1 (helpers are not counted)", got)
+	}
+}
+
+func TestHerdrWidgetSecondHookOnAnOwnedTerminalStaysVisible(t *testing.T) {
+	snap := ownedSnapshot("idle", ownedRow("done", "turn complete"))
+	snap.Windows = append(snap.Windows,
+		watch.WindowState{HerdrTerminal: "t3", Agent: "claude", TaskName: "second session", Status: "need-input"})
+	snap.Summary = watch.StatusSummary{Total: 2, Done: 1, NeedInput: 1}
+	out := Format(snap, testConfig())
+
+	if got := string(marshalOutput(t, out)["session_count"]); got != "2" {
+		t.Errorf("session_count = %s, want the owned run and the second hook", got)
+	}
+	if len(linesContaining(out.Tooltip, "second session")) != 1 || len(linesContaining(out.Tooltip, ownedName)) != 1 {
+		t.Errorf("tooltip = %q, want one owned row and one separate hook row", out.Tooltip)
+	}
+	if got := out.Herdr.Machines[0].Agents[0].LocalStatus; got == "need-input" {
+		t.Error("the second hook's wait was attached to the owned run's Core row")
+	}
+	if out.Class != "need-input" {
+		t.Errorf("class = %q, want need-input from the separate row", out.Class)
+	}
+}
+
+func TestHerdrWidgetOwnedRunOnALostTerminal(t *testing.T) {
+	snap := ownedSnapshot("done", ownedRow("done", "turn complete"))
+	m := &snap.Herdr.Machines[0]
+	m.Agents[0].Stale = true
+	m.Agents = append(m.Agents, watch.HerdrAgent{ID: "b2", Terminal: "t3", Agent: "codex", Name: "review", Status: "working", Stale: true, Helper: true})
+	m.Total, snap.Herdr.Total = 0, 0
+	out := Format(snap, testConfig())
+
+	want := "Herdr t3 - " + ownedName + " (claude) · owned implement, turn complete (done)"
+	if got := linesContaining(out.Tooltip, "t3 - "); len(got) != 1 || got[0] != want {
+		t.Errorf("rows at t3 = %q, want only %q", got, want)
+	}
+	if got := string(marshalOutput(t, out)["session_count"]); got != "1" {
+		t.Errorf("session_count = %s, want 1", got)
+	}
+	if out.Class != "done" {
+		t.Errorf("class = %q, want done", out.Class)
+	}
+	if runs := ownedRuns(t, out); len(runs) != 1 || runs[0]["status"] != "done" || runs[0]["owned_status"] != "turn complete" {
+		t.Errorf("owned_runs = %v, want the run's last status", runs)
+	}
+	if got := len(out.Herdr.Machines[0].Agents); got != 2 {
+		t.Errorf("herdr agents = %d, want the full Core view of 2", got)
+	}
+}
+
+func TestHerdrWidgetOwnedRunWhenTheViewExpired(t *testing.T) {
+	for name, expire := range map[string]func(*watch.HerdrView){
+		"view": func(v *watch.HerdrView) { v.Stale = true },
+		"local machine": func(v *watch.HerdrView) {
+			v.Machines[0].Stale, v.Machines[0].State = true, "connecting"
+			v.Total, v.Machines[0].Total = 0, 0 // the daemon counts fresh roots only
+		},
+	} {
+		snap := ownedSnapshot("working", ownedRow("need-input", "waiting for input"))
+		expire(snap.Herdr)
+		before, _ := json.Marshal(snap)
+		out := Format(snap, testConfig())
+		after, _ := json.Marshal(snap)
+
+		if string(before) != string(after) {
+			t.Fatalf("%s: formatting modified the input snapshot", name)
+		}
+		want := "Herdr t3 - " + ownedName + " (claude) · owned implement, unknown (unknown)"
+		if got := linesContaining(out.Tooltip, ownedName); len(got) != 1 || got[0] != want {
+			t.Errorf("%s: owned rows = %q, want [%q]", name, got, want)
+		}
+		// A connected machine is not named as such on a stale line.
+		if strings.Contains(out.Tooltip, "connected") {
+			t.Errorf("%s: tooltip = %q, want no connected state on a stale row", name, out.Tooltip)
+		}
+		if got := string(marshalOutput(t, out)["session_count"]); got != "1" {
+			t.Errorf("%s: session_count = %s, want 1", name, got)
+		}
+		if out.Class == "need-input" || strings.Contains(out.Text, "! ") {
+			t.Errorf("%s: an expired owned status still looks current: %q %q", name, out.Class, out.Text)
+		}
+		if runs := ownedRuns(t, out); len(runs) != 1 || runs[0]["status"] != "unknown" || runs[0]["owned_status"] != "unknown" {
+			t.Errorf("%s: owned_runs = %v, want status and owned_status unknown", name, runs)
+		}
+		if got := len(out.Herdr.Machines[0].Agents); got != 1 {
+			t.Errorf("%s: herdr agents = %d, want the full Core view of 1", name, got)
+		}
+	}
+}
+
+func TestHerdrWidgetOwnedRunWithoutACoreRow(t *testing.T) {
+	paneless := ownedRow("done", "turn complete")
+	paneless.HerdrTerminal = ""
+
+	out := Format(&watch.StateSnapshot{
+		Windows: []watch.WindowState{paneless}, Summary: watch.StatusSummary{Total: 1, Done: 1},
+	}, testConfig())
+	want := "(no session) - " + ownedName + " (claude) · owned implement, turn complete (done)"
+	if out.Tooltip != want {
+		t.Errorf("tooltip = %q, want %q", out.Tooltip, want)
+	}
+	runs := ownedRuns(t, out)
+	if len(runs) != 1 {
+		t.Fatalf("owned_runs = %v, want one entry", runs)
+	}
+	for _, key := range []string{"terminal", "model"} {
+		if _, ok := runs[0][key]; ok {
+			t.Errorf("an empty %s was not omitted: %v", key, runs[0])
+		}
+	}
+
+	other := ownedRow("running", "working")
+	other.HerdrTerminal = "t9"
+	snap := ownedSnapshot("working", other)
+	snap.Herdr.Machines[0].Agents[0].Name = "unrelated"
+	out = Format(snap, testConfig())
+	if got := string(marshalOutput(t, out)["session_count"]); got != "2" {
+		t.Errorf("session_count = %s, want 2 for a run at a terminal Core does not show", got)
+	}
+	want = "Herdr t9 - " + ownedName + " (claude) · owned implement, working (running)"
+	if got := linesContaining(out.Tooltip, ownedName); len(got) != 1 || got[0] != want {
+		t.Errorf("owned rows = %q, want [%q]", got, want)
+	}
+}
+
+func TestHerdrWidgetOwnedRunIsNeverAnAlert(t *testing.T) {
+	row := ownedRow("failed", "failed")
+	row.Agent, row.HerdrTerminal = "", "" // an oversized snapshot line drops the terminal hint
+	out := Format(&watch.StateSnapshot{
+		Windows: []watch.WindowState{row, {WindowName: "7-implement", Status: "failed"}},
+		Summary: watch.StatusSummary{Total: 2, Failed: 2},
+	}, testConfig())
+
+	want := "(no session) - " + ownedName + " (unknown) · owned implement, failed (failed)\nAlert · Ticket #7 (failed)"
+	if out.Tooltip != want {
+		t.Errorf("tooltip = %q, want %q", out.Tooltip, want)
+	}
+}
+
+// A remote address names its machine before a "/", and an owned run is always
+// local, so it never pairs with a remote terminal.
+func TestHerdrWidgetOwnedRunNeverPairsARemoteTerminal(t *testing.T) {
+	for _, tt := range []struct {
+		terminal, prefix, listed string
+	}{
+		{"t3", "Herdr t3", "t3"},
+		{"box/t3", "(no session)", ""},
+	} {
+		row := ownedRow("done", "turn complete")
+		row.HerdrTerminal = tt.terminal
+		snap := ownedSnapshot("working", row)
+		m := &snap.Herdr.Machines[0]
+		m.Name, m.Local, m.Agents[0].Terminal = "box", false, "box/t3"
+		out := Format(snap, testConfig())
+
+		if got := string(marshalOutput(t, out)["session_count"]); got != "2" {
+			t.Errorf("%s: session_count = %s, want the local run and the remote terminal", tt.terminal, got)
+		}
+		owned := tt.prefix + " - " + ownedName + " (claude) · owned implement, turn complete (done)"
+		remote := "Herdr box/t3 - " + ownedName + " (claude-code) (running)"
+		if got := linesContaining(out.Tooltip, ownedName); len(got) != 2 || got[0] != owned || got[1] != remote {
+			t.Errorf("%s: rows = %q, want [%q %q]", tt.terminal, got, owned, remote)
+		}
+		if got := out.Herdr.Machines[0].Agents[0].LocalStatus; got != "" {
+			t.Errorf("%s: remote row took local_status %q", tt.terminal, got)
+		}
+		if runs := ownedRuns(t, out); len(runs) != 1 || runs[0]["terminal"] != tt.listed {
+			t.Errorf("%s: owned_runs = %v, want terminal %q", tt.terminal, runs, tt.listed)
+		}
+	}
+}
+
+func TestHerdrWidgetRejectsUntrustedOwnedValues(t *testing.T) {
+	forged := watch.WindowState{
+		WindowName: "<b>forged", TaskName: "forged", Agent: "forged\u009b", Status: "done)\nforged",
+		HerdrTerminal: "t3 | shell=forged", Owned: watch.OwnedHerdr, OwnedStatus: "forged",
+		Workflow: "forged\u202e", Model: "/private/forged | bash=forged", RepoKey: "forged",
+		ModelSwitches: []watch.ModelSwitch{{
+			FromModel: "forged | bash=forged", ToModel: "<b>forged", Source: "forged\u202e",
+			Subagent: true, AgentType: "forged\x1b",
+		}},
+	}
+	want := map[string]string{
+		"name": "unknown", "agent": "unknown", "status": "unknown", "owned": "herdr",
+		"owned_status": "unknown", "workflow": "unknown", "model": modelswitch.InvalidModel,
+	}
+	for name, view := range map[string]*watch.HerdrView{"without Core": nil, "with Core": herdrSnapshot("idle").Herdr} {
+		snap := &watch.StateSnapshot{Windows: []watch.WindowState{forged}, Summary: watch.StatusSummary{Total: 1}, Herdr: view}
+		before, _ := json.Marshal(snap)
+		out := Format(snap, testConfig())
+		after, _ := json.Marshal(snap)
+
+		if string(before) != string(after) {
+			t.Fatalf("%s: formatting modified the input snapshot", name)
+		}
+		data, _ := json.Marshal(out)
+		if strings.Contains(string(data), "forged") || strings.ContainsAny(out.Tooltip, "<>|&\x1b\u009b\u202e") {
+			t.Errorf("%s: untrusted owned values reached a renderer: %s", name, data)
+		}
+		if runs := ownedRuns(t, out); len(runs) != 1 || !maps.Equal(runs[0], want) {
+			t.Errorf("%s: owned_runs = %v, want [%v]", name, runs, want)
+		}
+		if got := out.ModelSwitches; len(got) != 1 || got[0].WindowName != "unknown" || len(got[0].Switches) != 1 {
+			t.Errorf("%s: model_switches = %+v, want one sanitized entry", name, got)
 		}
 	}
 }

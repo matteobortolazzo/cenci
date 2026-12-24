@@ -84,6 +84,7 @@ effect immediately.
 - When fleet dispatch is enabled, the pill stays visible even with zero
   sessions and shows `⟳`. The popout includes a `dispatch: on (...)` line.
 - Right-click is unused (open plugin settings via Settings → Plugins → Cenci).
+- The status JSON also carries an additive `owned_runs` array, which this widget does not read.
 
 ## Settings
 
