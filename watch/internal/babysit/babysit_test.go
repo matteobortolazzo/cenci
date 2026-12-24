@@ -5598,7 +5598,7 @@ func TestStop_HostOutputAndErrorsUnchanged(t *testing.T) {
 		writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: 4242, Status: "running"})
 
 		err := Stop("42", dir)
-		const want = "refusing to signal pid 4242: it is not the recorded cenci babysit process"
+		want := stopText(refusalText(4242))
 		if err == nil || err.Error() != want {
 			t.Fatalf("Stop err = %v, want exactly %q", err, want)
 		}
@@ -5767,7 +5767,7 @@ func TestStopRepo_ClassifiesFailuresBySentinel(t *testing.T) {
 		if errors.Is(err, ErrStopFailed) {
 			t.Error("a live-supervisor lock refusal must not also classify as ErrStopFailed")
 		}
-		if want := fmt.Sprintf("supervisor already running for PR #42 (%d)", owner.pid); err.Error() != want {
+		if want := stopText(fmt.Sprintf("supervisor already running for PR #42 (%d)", owner.pid)); err.Error() != want {
 			t.Errorf("err text = %q, want exactly %q", err.Error(), want)
 		}
 		requireStillRunning(t, owner)
@@ -8451,10 +8451,986 @@ func TestStopRecordsStoppedForTheCurrentGeneration(t *testing.T) {
 	if res, err := e.arm(); err != nil || res.Outcome != OutcomeConfirmed {
 		t.Fatalf("Arm = %+v, %v", res, err)
 	}
+	// The confirming fake recorded this test process as the owner: it is declared
+	// gone, so stop never looks at the test binary as a supervisor to signal.
+	stubSupervisionProbe(t).set(os.Getpid(), probeAnswer{})
 	if _, err := stopRepo("o/r", "42", e.dir, true); err != nil {
 		t.Fatalf("stopRepo: %v", err)
 	}
 	e.requireRecord(supStopped, 1)
+}
+
+// -- #2023: stop ends or refuses every supervisor ------------------------------
+
+// seedStopState writes o/r PR 42's readable state file with no pid, as an arm
+// leaves it before its supervisor saves one.
+func seedStopState(t *testing.T, e *armEnv) string {
+	t.Helper()
+	e.mkdir()
+	path := statePath(e.dir, "o/r", "42")
+	writeStateFile(t, path, State{PR: "42", Repo: "o/r", Agent: "claude", Status: "arming"})
+	return path
+}
+
+// requireStopped pins what a successful stop leaves behind: a stopped state with
+// no pid, the record stopped at gen and no lock file.
+func requireStopped(t *testing.T, e *armEnv, path string, gen int64) {
+	t.Helper()
+	requireStoppedState(t, path)
+	e.requireRecord(supStopped, gen)
+	requireMissing(t, path+".lock", "lock file")
+}
+
+// requireExited fails when p is still running: stop only returns once the
+// supervisor it signalled is gone.
+func requireExited(t *testing.T, p *fixtureProc) {
+	t.Helper()
+	select {
+	case <-p.done:
+	case <-time.After(5 * time.Second):
+		t.Errorf("process %d is still running", p.pid)
+	}
+}
+
+// requireUnchanged pins a refusal: every file under the state directory is as it
+// was before.
+func requireUnchanged(t *testing.T, e *armEnv, before map[string]string) {
+	t.Helper()
+	if after := stateTreeSnapshot(t, e.dir); !maps.Equal(before, after) {
+		t.Errorf("state directory changed by a refused stop:\nbefore %v\nafter  %v", before, after)
+	}
+}
+
+// writeUnreadableRecord plants a record that does not decode.
+func writeUnreadableRecord(t *testing.T, e *armEnv) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(e.recordPath()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.recordPath(), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A stop over a state with no live pid ends the supervisor the record names: the
+// confirmed child that has not saved its pid yet.
+func TestStop_EndsTheConfirmedOwnerOfAStateWithNoLivePID(t *testing.T) {
+	stops := map[string]func(dir string) error{
+		"host stop":      func(dir string) error { return Stop("42", dir) },
+		"forwarded stop": func(dir string) error { return StopForwarded("o/r", "42", dir) },
+	}
+	for name, stop := range stops {
+		for _, gonePID := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, gone state pid %v", name, gonePID), func(t *testing.T) {
+				e := newArmEnv(t)
+				path := seedStopState(t, e)
+				if gonePID {
+					writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: deadPID(t), Status: "running"})
+				}
+				owner := startOwnedFixture(t, false)
+				seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+				writeLock(t, path+".lock", owner.pid)
+
+				if err := stop(e.dir); err != nil {
+					t.Fatalf("stop: %v", err)
+				}
+
+				requireExited(t, owner)
+				requireStopped(t, e, path, 1)
+			})
+		}
+	}
+}
+
+// The child confirms its record before it saves its pid: a stop that read the
+// state before both still ends the supervisor.
+func TestStop_ASupervisorThatConfirmsAfterTheStateReadIsStillStopped(t *testing.T) {
+	for _, status := range []string{"running", "needs-input"} {
+		t.Run(status, func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			owner := startOwnedFixture(t, false)
+			proc := procOf(owner.pid)
+			if _, _, err := e.sup().request("o/r", "42", originOf("", selfProc()), selfProc()); err != nil {
+				t.Fatal(err)
+			}
+			// The state read makes the first two trust checks (before and after the
+			// open), so the third is the record's first: the state has been read.
+			original := supervisionUID
+			checks, fired := 0, false
+			supervisionUID = func() int {
+				checks++
+				if checks == 3 {
+					supervisionUID, fired = original, true
+					if err := e.sup().confirm("o/r", "42", 1, proc); err != nil {
+						t.Errorf("confirm: %v", err)
+					}
+					writeLock(t, path+".lock", owner.pid)
+					writeStateFile(t, path, State{PR: "42", Repo: "o/r", Agent: "claude", PID: owner.pid, Status: status})
+				}
+				return original()
+			}
+			t.Cleanup(func() { supervisionUID = original })
+
+			if err := StopRepo("o/r", "42", e.dir); err != nil {
+				t.Fatalf("StopRepo: %v", err)
+			}
+
+			if !fired {
+				t.Fatal("the confirmation hook never ran")
+			}
+			requireExited(t, owner)
+			requireStopped(t, e, path, 1)
+		})
+	}
+}
+
+// holdStoreLock takes the record store's lock, so no record can be marked until
+// the returned file is closed.
+func holdStoreLock(t *testing.T, e *armEnv) *os.File {
+	t.Helper()
+	lock, err := os.OpenFile(filepath.Join(e.dir, supervisionDirName, ".lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lock.Close() })
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	return lock
+}
+
+// startTermOnceOwner starts a supervisor that outlives its first SIGTERM and dies
+// on the next, and shortens the SIGTERM wait so a stop gives up on it quickly.
+func startTermOnceOwner(t *testing.T) *fixtureProc {
+	t.Helper()
+	owner := startScriptFixture(t, `trap 'trap - TERM' TERM; : > "$2"; while :; do sleep 0.05; done`)
+	originalWait, originalPoll := resetExitWait, resetPollInterval
+	resetExitWait, resetPollInterval = 300*time.Millisecond, 10*time.Millisecond
+	t.Cleanup(func() { resetExitWait, resetPollInterval = originalWait, originalPoll })
+	return owner
+}
+
+// A record that cannot be marked because the store is busy fails the stop, which
+// is safe to re-run.
+func TestStop_ABusyRecordStoreFailsAndIsSafeToRerun(t *testing.T) {
+	for _, state := range []string{supRequested, supPending} {
+		t.Run(state, func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			seedRecordFor(t, e, state, selfProc())
+			lock := holdStoreLock(t, e)
+			before := stateTreeSnapshot(t, e.dir)
+
+			err := StopRepo("o/r", "42", e.dir)
+
+			if !errors.Is(err, ErrStopFailed) {
+				t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed", err)
+			}
+			if strings.Contains(err.Error(), e.dir) {
+				t.Errorf("err text %q names a path", err.Error())
+			}
+			requireUnchanged(t, e, before)
+
+			if err := lock.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := StopRepo("o/r", "42", e.dir); err != nil {
+				t.Fatalf("second StopRepo: %v", err)
+			}
+			requireStopped(t, e, path, 1)
+		})
+	}
+}
+
+// A stop that cannot mark the record still succeeds when the record shows that
+// nothing is left that could run or start a supervisor.
+func TestStop_AFailedMarkSucceedsOnlyWhenNothingCanStillRun(t *testing.T) {
+	stopped := func(t *testing.T, e *armEnv, owner procID) {
+		t.Helper()
+		seedRecordFor(t, e, supConfirmed, owner)
+		if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	refused := func(t *testing.T, e *armEnv) {
+		t.Helper()
+		seedRecordFor(t, e, supRequested, selfProc())
+		if err := e.sup().refuse("o/r", "42", 1, reasonStoppedBeforeConfirm); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, e *armEnv, path string) (running *fixtureProc)
+		// blocker is what a failing stop names; empty when the stop succeeds.
+		blocker string
+	}{
+		{"a stopped record with a gone owner", func(t *testing.T, e *armEnv, _ string) *fixtureProc {
+			stopped(t, e, procID{PID: deadPID(t), Start: "1"})
+			return nil
+		}, ""},
+		{"a refused record", func(t *testing.T, e *armEnv, _ string) *fixtureProc {
+			refused(t, e)
+			return nil
+		}, ""},
+		{"a requested record", func(t *testing.T, e *armEnv, _ string) *fixtureProc {
+			seedRecordFor(t, e, supRequested, selfProc())
+			return nil
+		}, "the record still shows an unfinished arm"},
+		{"a stopped record with a live owner", func(t *testing.T, e *armEnv, _ string) *fixtureProc {
+			owner := startOwnedFixture(t, false)
+			stopped(t, e, procOf(owner.pid))
+			return owner
+		}, "the record names a live supervisor"},
+		{"a refused record with a blocking lock", func(t *testing.T, e *armEnv, path string) *fixtureProc {
+			refused(t, e)
+			holder := startOwnedFixture(t, false)
+			writeLock(t, path+".lock", holder.pid)
+			return holder
+		}, "a supervisor lock blocks it"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			running := tc.setup(t, e, path)
+			holdStoreLock(t, e)
+			before := stateTreeSnapshot(t, e.dir)
+			recordBefore := readFileBytes(t, e.recordPath())
+
+			err := StopRepo("o/r", "42", e.dir)
+
+			if running != nil {
+				requireStillRunning(t, running)
+			}
+			if tc.blocker != "" {
+				requireUnsettledStop(t, e, err, tc.blocker, errSupervisionBusy)
+				requireUnchanged(t, e, before)
+				return
+			}
+			if err != nil {
+				t.Fatalf("StopRepo: %v", err)
+			}
+			requireStoppedState(t, path)
+			if !bytes.Equal(readFileBytes(t, e.recordPath()), recordBefore) {
+				t.Error("the record was rewritten while its store was locked")
+			}
+		})
+	}
+}
+
+// A lock another verified supervisor takes once the record is marked belongs to
+// that process or a newer arm: stop leaves it and succeeds.
+func TestStop_ALockAnotherSupervisorTakesAfterTheMarkIsKept(t *testing.T) {
+	for _, state := range []string{supConfirmed, supRequested} {
+		t.Run(state, func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			var owner *fixtureProc
+			if state == supConfirmed {
+				owner = startOwnedFixture(t, false)
+				seedRecordFor(t, e, state, procOf(owner.pid))
+				writeLock(t, path+".lock", owner.pid)
+			} else {
+				seedRecordFor(t, e, state, selfProc())
+			}
+			other := startOwnedFixture(t, false)
+			// The mark reads the clock after the lock rule has passed.
+			original := supervisionNow
+			fired := false
+			supervisionNow = func() time.Time {
+				fired = true
+				writeLock(t, path+".lock", other.pid)
+				return original()
+			}
+			t.Cleanup(func() { supervisionNow = original })
+
+			if err := StopRepo("o/r", "42", e.dir); err != nil {
+				t.Fatalf("StopRepo: %v", err)
+			}
+
+			if !fired {
+				t.Fatal("the mark hook never ran")
+			}
+			if owner != nil {
+				requireExited(t, owner)
+			}
+			requireStillRunning(t, other)
+			if got, want := string(readFileBytes(t, path+".lock")), fmt.Sprintf("%d\n", other.pid); got != want {
+				t.Errorf("lock = %q, want the other supervisor's %q", got, want)
+			}
+			requireStoppedState(t, path)
+			e.requireRecord(supStopped, 1)
+		})
+	}
+}
+
+func TestStop_AnUnverifiedRecordOwnerRefusesAndChangesNothing(t *testing.T) {
+	e := newArmEnv(t)
+	path := seedStopState(t, e)
+	owner := startUnrelatedFixture(t)
+	seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+	writeLock(t, path+".lock", owner.pid)
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	if !errors.Is(err, ErrSupervisorUnverified) {
+		t.Fatalf("StopRepo = %v, want errors.Is ErrSupervisorUnverified", err)
+	}
+	if want := stopText(refusalText(owner.pid)); err.Error() != want {
+		t.Errorf("err text = %q, want %q", err.Error(), want)
+	}
+	requireStillRunning(t, owner)
+	requireUnchanged(t, e, before)
+}
+
+// With no live state pid, a lock that may belong to a supervisor other than the
+// record's owner refuses the stop, with or without a record.
+func TestStop_ABlockingLockRefusesAndChangesNothing(t *testing.T) {
+	records := map[string]func(t *testing.T, e *armEnv){
+		"no record": func(*testing.T, *armEnv) {},
+		"a requested record": func(t *testing.T, e *armEnv) {
+			seedRecordFor(t, e, supRequested, selfProc())
+		},
+		"a confirmed record with a gone owner": func(t *testing.T, e *armEnv) {
+			seedRecordFor(t, e, supConfirmed, procID{PID: deadPID(t), Start: "1"})
+		},
+		"a confirmed record with another live owner": func(t *testing.T, e *armEnv) {
+			seedRecordFor(t, e, supConfirmed, procOf(startOwnedFixture(t, false).pid))
+		},
+	}
+	locks := map[string]func(t *testing.T) string{
+		"an empty lock":        func(*testing.T) string { return "" },
+		"an unparseable lock":  func(*testing.T) string { return "not a pid\n" },
+		"another supervisor's": func(t *testing.T) string { return fmt.Sprintf("%d\n", startOwnedFixture(t, false).pid) },
+	}
+	for recordName, record := range records {
+		for lockName, lock := range locks {
+			t.Run(lockName+" with "+recordName, func(t *testing.T) {
+				e := newArmEnv(t)
+				path := seedStopState(t, e)
+				record(t, e)
+				if err := os.WriteFile(path+".lock", []byte(lock(t)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				before := stateTreeSnapshot(t, e.dir)
+
+				err := StopRepo("o/r", "42", e.dir)
+
+				if !errors.Is(err, ErrSupervisorUnverified) {
+					t.Fatalf("StopRepo = %v, want errors.Is ErrSupervisorUnverified", err)
+				}
+				requireUnchanged(t, e, before)
+			})
+		}
+	}
+}
+
+func TestStop_AnUnreadableRecordRefusesAndChangesNothing(t *testing.T) {
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprintf("lock held by a live child %v", held), func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			writeUnreadableRecord(t, e)
+			var child *fixtureProc
+			if held {
+				child = startOwnedFixture(t, false)
+				writeLock(t, path+".lock", child.pid)
+			}
+			before := stateTreeSnapshot(t, e.dir)
+
+			err := StopRepo("o/r", "42", e.dir)
+
+			if !errors.Is(err, ErrSupervisorUnverified) {
+				t.Fatalf("StopRepo = %v, want errors.Is ErrSupervisorUnverified", err)
+			}
+			if strings.Contains(err.Error(), e.dir) {
+				t.Errorf("err text %q names a path", err.Error())
+			}
+			if child != nil {
+				requireStillRunning(t, child)
+			}
+			requireUnchanged(t, e, before)
+		})
+	}
+}
+
+func TestStop_AStaleLockIsRemovedAndNothingIsSignalled(t *testing.T) {
+	t.Run("the confirmed owner has exited", func(t *testing.T) {
+		e := newArmEnv(t)
+		path := seedStopState(t, e)
+		dead := deadPID(t)
+		seedRecordFor(t, e, supConfirmed, procID{PID: dead, Start: "1"})
+		writeLock(t, path+".lock", dead)
+
+		if err := StopRepo("o/r", "42", e.dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+		requireStopped(t, e, path, 1)
+	})
+
+	t.Run("the owner pid now belongs to an unrelated process", func(t *testing.T) {
+		e := newArmEnv(t)
+		path := seedStopState(t, e)
+		other := startUnrelatedFixture(t)
+		seedRecordFor(t, e, supConfirmed, procID{PID: other.pid, Start: "1"})
+		writeLock(t, path+".lock", other.pid)
+
+		if err := StopRepo("o/r", "42", e.dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+		requireStillRunning(t, other)
+		requireStopped(t, e, path, 1)
+	})
+
+	t.Run("there is no record", func(t *testing.T) {
+		e := newArmEnv(t)
+		path := seedStopState(t, e)
+		writeLock(t, path+".lock", deadPID(t))
+
+		if err := StopRepo("o/r", "42", e.dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+		requireMissing(t, path+".lock", "lock file")
+		requireMissing(t, filepath.Join(e.dir, supervisionDirName), "supervision store")
+	})
+}
+
+func TestStop_AnOwnerThatOutlivesSIGTERMFailsAndASecondStopEndsIt(t *testing.T) {
+	e := newArmEnv(t)
+	path := seedStopState(t, e)
+	owner := startTermOnceOwner(t)
+	seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+	writeLock(t, path+".lock", owner.pid)
+
+	if err := StopRepo("o/r", "42", e.dir); !errors.Is(err, ErrStopFailed) {
+		t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed", err)
+	}
+	e.requireRecord(supStopped, 1)
+	if !owner.alive() {
+		t.Fatal("the fixture did not outlive its first SIGTERM")
+	}
+
+	resetExitWait = 5 * time.Second
+	if err := StopRepo("o/r", "42", e.dir); err != nil {
+		t.Fatalf("second StopRepo: %v", err)
+	}
+	requireExited(t, owner)
+	requireStopped(t, e, path, 1)
+}
+
+// A supervisor signalled through the state file's own pid is stopped whether or
+// not the record can be marked.
+func TestStop_AfterAVerifiedStatePIDAFailedMarkOnlyWarns(t *testing.T) {
+	e := newArmEnv(t)
+	path := seedStopState(t, e)
+	owner := startOwnedFixture(t, false)
+	writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: owner.pid, Status: "running"})
+	writeLock(t, path+".lock", owner.pid)
+	writeUnreadableRecord(t, e)
+
+	done := captureStderr(t)
+	err := StopRepo("o/r", "42", e.dir)
+	errOut := done()
+
+	if err != nil {
+		t.Fatalf("StopRepo: %v", err)
+	}
+	requireExited(t, owner)
+	if !strings.Contains(errOut, "the supervision record was not marked stopped") {
+		t.Errorf("stderr = %q, want the unmarked record warning", errOut)
+	}
+	requireStoppedState(t, path)
+}
+
+// A record owner other than the state file's pid is verified and ended too.
+func TestStop_AfterAVerifiedStatePIDADifferentRecordOwnerIsHandled(t *testing.T) {
+	setup := func(t *testing.T, other *fixtureProc) (*armEnv, string, *fixtureProc) {
+		t.Helper()
+		e := newArmEnv(t)
+		path := seedStopState(t, e)
+		statePID := startOwnedFixture(t, false)
+		writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: statePID.pid, Status: "running"})
+		seedRecordFor(t, e, supConfirmed, procOf(other.pid))
+		return e, path, statePID
+	}
+
+	t.Run("a verified owner is terminated", func(t *testing.T) {
+		other := startOwnedFixture(t, false)
+		e, path, statePID := setup(t, other)
+		writeLock(t, path+".lock", statePID.pid)
+
+		if err := StopRepo("o/r", "42", e.dir); err != nil {
+			t.Fatalf("StopRepo: %v", err)
+		}
+		requireExited(t, statePID)
+		requireExited(t, other)
+		requireStopped(t, e, path, 1)
+	})
+
+	t.Run("an unverified owner fails the stop unsignalled", func(t *testing.T) {
+		other := startUnrelatedFixture(t)
+		e, path, statePID := setup(t, other)
+		recordBefore, stateBefore := readFileBytes(t, e.recordPath()), readFileBytes(t, path)
+
+		err := StopRepo("o/r", "42", e.dir)
+
+		if !errors.Is(err, ErrStopFailed) {
+			t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed", err)
+		}
+		if want := stopText(refusalText(other.pid)); err.Error() != want {
+			t.Errorf("err text = %q, want %q", err.Error(), want)
+		}
+		requireExited(t, statePID)
+		requireStillRunning(t, other)
+		if !bytes.Equal(readFileBytes(t, e.recordPath()), recordBefore) || !bytes.Equal(readFileBytes(t, path), stateBefore) {
+			t.Error("the record or the state file was rewritten")
+		}
+	})
+}
+
+// Where no start time can be compared (a host with no procfs), processOwned is
+// only a liveness probe, so a record owner is signalled only when its command
+// line also names the PR's supervisor: the pid may have been reused. With two
+// start times the command line is not asked for.
+func TestStop_ARecordOwnerWithNoComparableStartNeedsTheSupervisorCommandLine(t *testing.T) {
+	starts := []struct {
+		name             string
+		recorded, probed bool
+	}{
+		{"no recorded start", false, true},
+		{"no probed start", true, false},
+		{"both starts", true, true},
+	}
+	paths := []struct {
+		name        string
+		afterSignal bool
+		refusal     error
+	}{
+		{"no state pid", false, ErrSupervisorUnverified},
+		{"after the state pid", true, ErrStopFailed},
+	}
+	for _, start := range starts {
+		for _, path := range paths {
+			for _, named := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, %s, command line %v", start.name, path.name, named), func(t *testing.T) {
+					e := newArmEnv(t)
+					file := seedStopState(t, e)
+					owner := startUnrelatedFixture(t)
+					proc := procOf(owner.pid)
+					if !start.recorded {
+						proc.Start = ""
+					}
+					seedRecordFor(t, e, supConfirmed, proc)
+					var statePID *fixtureProc
+					if path.afterSignal {
+						statePID = startOwnedFixture(t, false)
+						writeStateFile(t, file, State{PR: "42", Repo: "o/r", PID: statePID.pid, Status: "running"})
+					} else {
+						writeLock(t, file+".lock", owner.pid)
+					}
+					if !start.probed {
+						stubSupervisionProbe(t).set(owner.pid, probeAnswer{alive: true})
+					}
+					// The liveness-only answer a host with no procfs gives.
+					original := processOwned
+					processOwned = func(pid int, pr string) bool {
+						return (pid == owner.pid && syscall.Kill(pid, 0) == nil) || original(pid, pr)
+					}
+					t.Cleanup(func() { processOwned = original })
+					stubSupervisorCommandLine(t, func(int, string) bool { return named })
+					before := stateTreeSnapshot(t, e.dir)
+
+					err := StopRepo("o/r", "42", e.dir)
+
+					if statePID != nil {
+						requireExited(t, statePID)
+					}
+					comparable := start.recorded && start.probed
+					if !named && !comparable {
+						if !errors.Is(err, path.refusal) {
+							t.Fatalf("StopRepo = %v, want errors.Is %v", err, path.refusal)
+						}
+						requireStillRunning(t, owner)
+						requireUnchanged(t, e, before)
+						return
+					}
+					if err != nil {
+						t.Fatalf("StopRepo: %v", err)
+					}
+					requireExited(t, owner)
+					requireStopped(t, e, file, 1)
+				})
+			}
+		}
+	}
+}
+
+// A record that cannot be marked is still read: the other live owner it names is
+// ended, or fails the stop when it cannot be verified.
+func TestStop_AfterAVerifiedStatePIDABusyStoreStillHandlesTheRecordOwner(t *testing.T) {
+	for _, verified := range []bool{true, false} {
+		t.Run(fmt.Sprintf("verified %v", verified), func(t *testing.T) {
+			e := newArmEnv(t)
+			path := seedStopState(t, e)
+			statePID := startOwnedFixture(t, false)
+			writeStateFile(t, path, State{PR: "42", Repo: "o/r", PID: statePID.pid, Status: "running"})
+			writeLock(t, path+".lock", statePID.pid)
+			var other *fixtureProc
+			if verified {
+				other = startOwnedFixture(t, false)
+			} else {
+				other = startUnrelatedFixture(t)
+			}
+			seedRecordFor(t, e, supConfirmed, procOf(other.pid))
+			holdStoreLock(t, e)
+			recordBefore, stateBefore := readFileBytes(t, e.recordPath()), readFileBytes(t, path)
+
+			done := captureStderr(t)
+			err := StopRepo("o/r", "42", e.dir)
+			errOut := done()
+
+			requireExited(t, statePID)
+			if !bytes.Equal(readFileBytes(t, e.recordPath()), recordBefore) {
+				t.Error("the record was rewritten while its store was locked")
+			}
+			if !verified {
+				if !errors.Is(err, ErrStopFailed) {
+					t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed", err)
+				}
+				requireStillRunning(t, other)
+				if !bytes.Equal(readFileBytes(t, path), stateBefore) {
+					t.Error("the state file was rewritten")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("StopRepo: %v", err)
+			}
+			requireExited(t, other)
+			requireStoppedState(t, path)
+			if !strings.Contains(errOut, "the supervision record was not marked stopped") {
+				t.Errorf("stderr = %q, want the unmarked record warning", errOut)
+			}
+		})
+	}
+}
+
+// requireUnsettledStop pins the failure of a stop whose record could not be
+// marked: it names what blocks it and why the mark failed, without a path, and is
+// not the refusal class of a stop that changed nothing.
+func requireUnsettledStop(t *testing.T, e *armEnv, err error, blocker string, markErr error) {
+	t.Helper()
+	if !errors.Is(err, ErrStopFailed) || !errors.Is(err, markErr) {
+		t.Fatalf("StopRepo = %v, want errors.Is ErrStopFailed and the mark error %v", err, markErr)
+	}
+	if errors.Is(err, ErrSupervisorUnverified) {
+		t.Errorf("err %q is errors.Is ErrSupervisorUnverified", err)
+	}
+	for _, want := range []string{blocker, markErr.Error()} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err text %q, want it to contain %q", err.Error(), want)
+		}
+	}
+	if strings.Contains(err.Error(), e.dir) {
+		t.Errorf("err text %q names a path", err.Error())
+	}
+}
+
+func TestStop_AFailedMarkOfAnUnreadableFileNamesTheCause(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 0 file")
+	}
+	e := newArmEnv(t)
+	seedStopState(t, e)
+	seedRecordFor(t, e, supRequested, selfProc())
+	if err := os.Chmod(e.recordPath(), 0); err != nil {
+		t.Fatal(err)
+	}
+
+	err := StopRepo("o/r", "42", e.dir)
+
+	requireUnsettledStop(t, e, err, "the record could not be read", errSupervisionIO)
+}
+
+func TestStop_AnUndecodableStateEndsTheRecordOwnerBeforeRemovingTheFile(t *testing.T) {
+	e := newArmEnv(t)
+	e.mkdir()
+	path := statePath(e.dir, "o/r", "42")
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner := startOwnedFixture(t, false)
+	seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+	writeLock(t, path+".lock", owner.pid)
+
+	if err := Stop("42", e.dir); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+
+	requireExited(t, owner)
+	requireMissing(t, path, "state file")
+	requireMissing(t, path+".lock", "lock file")
+	e.requireRecord(supStopped, 1)
+}
+
+// The undecodable file is removed only once the record's owner has exited.
+func TestStop_AnUndecodableStateIsKeptWhileTheRecordOwnerRuns(t *testing.T) {
+	e := newArmEnv(t)
+	e.mkdir()
+	path := statePath(e.dir, "o/r", "42")
+	corrupt := []byte("{not json")
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	owner := startTermOnceOwner(t)
+	seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+	writeLock(t, path+".lock", owner.pid)
+
+	if err := Stop("42", e.dir); !errors.Is(err, ErrStopFailed) {
+		t.Fatalf("Stop = %v, want errors.Is ErrStopFailed", err)
+	}
+	if !owner.alive() {
+		t.Fatal("the fixture did not outlive its first SIGTERM")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, corrupt) {
+		t.Fatalf("state file = %q, %v; want it kept while its owner runs", got, err)
+	}
+
+	resetExitWait = 5 * time.Second
+	if err := Stop("42", e.dir); err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	requireExited(t, owner)
+	requireMissing(t, path, "state file")
+}
+
+func TestStopForwarded_AnotherReposStateWithNoPIDLeavesTheOwnerRunning(t *testing.T) {
+	e := newArmEnv(t)
+	path := seedStopState(t, e)
+	writeStateFile(t, path, State{PR: "42", Repo: "o/other", Status: "running"})
+	owner := startOwnedFixture(t, false)
+	seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+	writeLock(t, path+".lock", owner.pid)
+	before := stateTreeSnapshot(t, e.dir)
+
+	err := StopForwarded("o/r", "42", e.dir)
+
+	requireRepoNotOwned(t, err, e.dir, "o/other")
+	requireStillRunning(t, owner)
+	requireUnchanged(t, e, before)
+}
+
+// -- #2023: a stopped arm is never adopted -------------------------------------
+
+func TestRun_DaemonChildRefusesARecordStoppedBeforeItAdopted(t *testing.T) {
+	parent := forwardedParent()
+	for _, tc := range []struct {
+		name  string
+		child func() procID
+		// seen is the parent the arming child reads.
+		seen procID
+	}{
+		{"the child already recorded", selfProc, parent},
+		{"the child not yet recorded", func() procID { return procID{} }, parent},
+		{"a reparented recorded child", selfProc, procOf(1)},
+		{"a recorded child that cannot read its parent's start", selfProc, procID{PID: parent.PID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAdoptionEnvChild(t, parent, tc.seen, originOf(forwardedLaunchID, procID{}), tc.child())
+			if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			before := readFileBytes(t, e.recordPath())
+
+			res, err := e.arm()
+
+			if err == nil || res.Outcome != OutcomeRefused || res.Generation != 1 ||
+				res.Reason != "the arm was stopped before the supervisor confirmed" {
+				t.Fatalf("Arm = %+v, %v; want refused at generation 1 as stopped before confirmation", res, err)
+			}
+			if e.started.Load() != 0 {
+				t.Errorf("supervisors started = %d, want 0", e.started.Load())
+			}
+			if after := readFileBytes(t, e.recordPath()); !bytes.Equal(after, before) {
+				t.Errorf("record = %s, want it unchanged %s", after, before)
+			}
+		})
+	}
+}
+
+// Only the daemon's own stopped record refuses its child, known by its parent or
+// by the record naming it: every other stopped record is superseded as before.
+func TestRequestAdopting_OnlyTheParentsStoppedLaunchRecordRefuses(t *testing.T) {
+	parent := forwardedParent()
+	other := procID{PID: parent.PID, Start: parent.Start + "9"}
+	launchOrigin := originOf(forwardedLaunchID, procID{})
+	anotherChild := procID{PID: probeFakeRequesterID, Start: "1"}
+	for _, tc := range []struct {
+		name    string
+		origin  string
+		parent  procID
+		child   procID
+		refused bool
+	}{
+		{"the parent's launch record", launchOrigin, parent, procID{}, true},
+		{"the recorded child under another parent", launchOrigin, other, selfProc(), true},
+		{"the recorded child with a zero parent", launchOrigin, procID{}, selfProc(), true},
+		{"a process origin", originOf("", parent), parent, procID{}, false},
+		{"a process origin naming the child", originOf("", parent), parent, selfProc(), false},
+		{"another parent", launchOrigin, other, procID{}, false},
+		{"another parent and another child", launchOrigin, other, anotherChild, false},
+		{"a zero parent", launchOrigin, procID{}, procID{}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAdoptionEnvChild(t, parent, tc.parent, tc.origin, tc.child)
+			if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+
+			verdict, rec, err := e.sup().requestAdopting("o/r", "42", launchOrigin, selfProc(), tc.parent)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.refused {
+				if verdict == verdictFresh || rec.Generation != 1 || rec.State != supStopped {
+					t.Fatalf("verdict %d, record %+v; want no new arm over the stopped record", verdict, rec)
+				}
+				e.requireRecord(supStopped, 1)
+				return
+			}
+			if verdict != verdictFresh || rec.Generation != 2 {
+				t.Fatalf("verdict %d, generation %d; want a fresh arm at generation 2", verdict, rec.Generation)
+			}
+		})
+	}
+}
+
+// The daemon marks the child it starts with the record's generation, so a stop of
+// that generation is final whatever the record says about parent and child.
+func TestRun_AMarkedArmNeverStartsAfterAStop(t *testing.T) {
+	const marker = "CENCI_BABYSIT_ARM_GENERATION"
+	const stopped = "the arm was stopped before the supervisor confirmed"
+	const invalid = "the forwarded arm's generation marker is invalid"
+	parent := forwardedParent()
+	reparented := procOf(1)
+	value := func(s string) *string { return &s }
+	for _, tc := range []struct {
+		name   string
+		marker *string // nil is a host arm
+		seen   procID  // the parent the child reads
+		reason string  // "" wants a fresh confirmed arm
+	}{
+		{"a reparented child not yet recorded", value("1"), reparented, stopped},
+		{"a child that cannot read its parent's start", value("1"), procID{PID: parent.PID}, stopped},
+		{"a stop older than the marked generation", value("2"), reparented, ""},
+		{"no marker", nil, reparented, ""},
+		{"an empty marker", value(""), reparented, invalid},
+		{"a zero marker", value("0"), reparented, invalid},
+		{"a marker that is not a number", value("one"), reparented, invalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newAdoptionEnvChild(t, parent, tc.seen, originOf(forwardedLaunchID, procID{}), procID{})
+			if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+				t.Fatal(err)
+			}
+			before := readFileBytes(t, e.recordPath())
+			t.Setenv(marker, "")
+			if tc.marker == nil {
+				if err := os.Unsetenv(marker); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				t.Setenv(marker, *tc.marker)
+			}
+
+			res, err := e.arm()
+
+			if v, set := os.LookupEnv(marker); set {
+				t.Errorf("%s = %q after the arm, want it unset", marker, v)
+			}
+			if tc.reason == "" {
+				if err != nil || res.Outcome != OutcomeConfirmed || res.Generation != 2 || e.started.Load() != 1 {
+					t.Fatalf("Arm = %+v, %v (started %d); want confirmed at generation 2", res, err, e.started.Load())
+				}
+				return
+			}
+			if err == nil || res.Outcome != OutcomeRefused || res.Reason != tc.reason || e.started.Load() != 0 {
+				t.Fatalf("Arm = %+v, %v (started %d); want refused as %q", res, err, e.started.Load(), tc.reason)
+			}
+			if after := readFileBytes(t, e.recordPath()); !bytes.Equal(after, before) {
+				t.Errorf("record = %s, want it unchanged %s", after, before)
+			}
+		})
+	}
+	if got := ScrubSupervisorEnv([]string{marker + "=1", "A=b"}); !slices.Equal(got, []string{"A=b"}) {
+		t.Errorf("ScrubSupervisorEnv = %q, want the marker stripped", got)
+	}
+}
+
+// Every on-host refusal and failure of a stop names what to do next.
+func TestStop_ErrorsNameTheNextStep(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// setup arranges the failure and returns the whole expected error text.
+		setup func(t *testing.T, e *armEnv, path string) string
+	}{
+		{"an unreadable record", func(t *testing.T, e *armEnv, _ string) string {
+			writeUnreadableRecord(t, e)
+			return "the supervision record for PR #42 is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; " +
+				"make sure no `cenci babysit 42` process for o/r is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop 42` again"
+		}},
+		{"a blocking lock", func(t *testing.T, _ *armEnv, path string) string {
+			if err := os.WriteFile(path+".lock", nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return "supervisor already running for PR #42 (); " +
+				"end any `cenci babysit 42` process for o/r still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
+		}},
+		{"an unverified pid", func(t *testing.T, e *armEnv, _ string) string {
+			owner := startUnrelatedFixture(t)
+			seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+			return fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; "+
+				"end it if it is the supervisor for PR #42 in o/r, otherwise wait for it to exit, then run `cenci babysit stop 42` again", owner.pid)
+		}},
+		{"an owner that outlives SIGTERM", func(t *testing.T, e *armEnv, _ string) string {
+			owner := startTermOnceOwner(t)
+			seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
+			return fmt.Sprintf("supervisor for PR #42 did not exit within %s of SIGTERM; its state was not changed; "+
+				"it is safe to re-run `cenci babysit stop 42`, and if pid %d still does not exit, end it first", resetExitWait, owner.pid)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newArmEnv(t)
+			want := tc.setup(t, e, seedStopState(t, e))
+			if err := StopRepo("o/r", "42", e.dir); err == nil || err.Error() != want {
+				t.Errorf("StopRepo = %v\nwant %s", err, want)
+			}
+		})
+	}
+}
+
+func TestRun_ANewForwardedArmAfterAStopIsAdopted(t *testing.T) {
+	parent := forwardedParent()
+	origin := originOf(forwardedLaunchID, procID{})
+	e := newAdoptionEnv(t, parent, parent, origin)
+	if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	verdict, rec, err := e.sup().request("o/r", "42", origin, parent)
+	if err != nil || verdict != verdictFresh || rec.Generation != 2 {
+		t.Fatalf("request after the stop = %d, %+v, %v; want a fresh generation 2", verdict, rec, err)
+	}
+	if err := e.sup().spawned("o/r", "42", 2, selfProc()); err != nil {
+		t.Fatal(err)
+	}
+
+	if res, err := e.arm(); err != nil || res.Outcome != OutcomeConfirmed || res.Generation != 2 {
+		t.Fatalf("Arm = %+v, %v; want confirmed at generation 2", res, err)
+	}
+	e.requireRecord(supConfirmed, 2)
 }
 
 // Close guard (#1739, no code change): a pending or requested arm carries the
@@ -9760,7 +10736,11 @@ func TestRecoveryStartRefusesWithoutSpawningOrWriting(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
-		{name: "record stopped after the claim", prep: func(t *testing.T, e *armEnv, _ int64) { recordStopped(e.dir, "o/r", "42") }},
+		{name: "record stopped after the claim", prep: func(t *testing.T, e *armEnv, _ int64) {
+			if _, _, err := e.sup().stopCurrent("o/r", "42", nil); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		{name: "record confirmed by a live owner", prep: func(t *testing.T, e *armEnv, gen int64) {
 			if err := e.sup().confirm("o/r", "42", gen, selfProc()); err != nil {
 				t.Fatal(err)

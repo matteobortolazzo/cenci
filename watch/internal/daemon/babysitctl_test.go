@@ -968,6 +968,15 @@ func TestForwardedReplies_CarryNoHostPathOrLaunchID(t *testing.T) {
 	assertHostFree(t, "status", replyJSON(t, status), hostPaths...)
 	assertHostFree(t, "status nack", replyJSON(t, d.handleBabysitStatus(ipc.BabysitStatusRequest(paneRequest("99", "o/r")))), hostPaths...)
 
+	// PR 1's recorded owner is this test process, which stop must never treat as a
+	// supervisor to signal: it is gone by the time of the stop.
+	restoreProbe := babysit.SetSupervisionProbeForTest(func(pid int) (string, bool) {
+		if pid == os.Getpid() {
+			return "", false
+		}
+		return capacity.ProbeProcess(pid)
+	})
+	defer restoreProbe()
 	stop := d.handleBabysitStop(paneRequest("1", "o/r"))
 	if !stop.OK {
 		t.Fatalf("stop of PR 1 = %+v, want an ack", stop)

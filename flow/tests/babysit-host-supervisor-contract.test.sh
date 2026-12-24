@@ -789,6 +789,8 @@ fi
 # to the bullet, sentence, row or paragraph carrying the instruction, so text
 # elsewhere cannot satisfy it; an empty extraction fails the positive asserts.
 # All restatement sites move together (flow/docs/skill-authoring.md, #979).
+# (#2023) Each `pending`/`unknown` passage also carries the later host-check
+# route to the `refused` instructions, with its precedence sentence.
 # =====================================================================
 
 # assert_no_promise <text> <label> — no unconditional "the daemon recovers
@@ -815,11 +817,40 @@ assert_status_views() {
 assert_recovery_pointer() {
   local text="$1" label="$2"
   assert_contains "${text}" "daemon recovery" "${label} (points to daemon recovery)"
-  assert_contains "${text}" "no manual arm" "${label} (gives no manual arm)"
+  # "with no manual arm", not the bare phrase: the later host-check route
+  # (assert_host_check_route) quotes "no manual arm" and must not satisfy this.
+  assert_contains "${text}" "with no manual arm" "${label} (gives no manual arm)"
   assert_contains "${text}" "eligible supervision record" "${label} (recovery needs an eligible supervision record)"
   assert_not_contains "${text}" "host tmux pane" "${label} (carries no host tmux pane arm)"
   assert_not_contains "${text}" "--agent" "${label} (carries no arm command)"
   assert_no_promise "${text}" "${label}"
+}
+
+# assert_host_check_route <passage> <label> — (#2023) a `pending` or `unknown`
+# arm has a stated next step: a later host check can settle it as `refused`.
+# The passage is whitespace-normalized here, so hard-wrapped sites match, and
+# an empty extraction fails closed.
+assert_host_check_route() {
+  local label="$2" text
+  text="$(normalize_ws "$1")"
+  if [[ -z "${text// /}" ]]; then
+    fail "${label}: empty pending/unknown passage (extraction failed)"
+    return
+  fi
+  assert_contains "${text}" 'when a later `cenci babysit status` on the host reports `no supervisor found` or a `supervision.state` of `refused` and the PR is still open, the `refused` instructions apply' \
+    "${label} (a later host check settles the arm as refused)"
+  assert_contains "${text}" 'The run that armed the PR never applies this route itself' \
+    "${label} (the arming run never applies the route)"
+  assert_contains "${text}" '`status unavailable` never triggers it' \
+    "${label} (status unavailable never triggers the route)"
+  assert_contains "${text}" 'A supervisor stopped on purpose is never re-armed. Otherwise, when a later' \
+    "${label} (precedence: a supervisor stopped on purpose comes first)"
+  assert_contains "${text}" 'the `refused` instructions apply and replace "no manual arm". In every other state "no manual arm" stands.' \
+    "${label} (precedence: a settling host check replaces no manual arm, which otherwise stands)"
+  assert_contains "${text}" 'The only other exception: when `cenci status` on the host lists the PR as blocked under `babysit recovery:`, follow the printed `next:` action.' \
+    "${label} (a blocked recovery follows the printed next: action)"
+  assert_not_contains "${text}" "host tmux pane" "${label} (carries no host tmux pane arm)"
+  assert_not_contains "${text}" "--agent" "${label} (carries no arm command)"
 }
 
 # assert_host_arm <text> <arm-command> <label> — `refused`, unclassifiable
@@ -846,9 +877,11 @@ if require_file P9_RECOVERY_CONTENT "${FILE}"; then
     P9R_PENDING="$(extract_line "${P9R_STEP3}" '- **`pending`**')"
     assert_recovery_pointer "${P9R_PENDING}" "phase-9-pr.md (#1851 P40: the pending bullet)"
     assert_status_views "${P9R_PENDING}" "phase-9-pr.md (#1851 P40: the pending bullet)"
+    assert_host_check_route "${P9R_PENDING}" "phase-9-pr.md (#2023: the pending bullet)"
     P9R_UNKNOWN="$(extract_line "${P9R_STEP3}" '- **`unknown`**')"
     assert_recovery_pointer "${P9R_UNKNOWN}" "phase-9-pr.md (#1851 P40: the unknown bullet)"
     assert_status_views "${P9R_UNKNOWN}" "phase-9-pr.md (#1851 P40: the unknown bullet)"
+    assert_host_check_route "${P9R_UNKNOWN}" "phase-9-pr.md (#2023: the unknown bullet)"
     P9R_REFUSED="$(extract_line "${P9R_STEP3}" '- **`refused`**')"
     for phrase in "keeps the host arm" "no live or recovering supervision" "stopped on purpose"; do
       assert_contains "${P9R_REFUSED}" "${phrase}" "phase-9-pr.md (#1851 P40: the refused bullet: ${phrase})"
@@ -861,8 +894,11 @@ if require_file P9_RECOVERY_CONTENT "${FILE}"; then
   P9R_CHECK="$(extract_line "${P9R_TAIL}" '> Check with')"
   assert_status_views "${P9R_CHECK}" "phase-9-pr.md (#1851 P40: the not-watched report's check line)"
   assert_contains "${P9R_CHECK}" 'on the host' "phase-9-pr.md (#1851: the recovery line is read on the host, a sandbox never prints it)"
-  assert_recovery_pointer "$(extract_line "${P9R_TAIL}" '> For a JSON `outcome` of `pending` or `unknown`')" \
+  P9R_REPORT="$(extract_line "${P9R_TAIL}" '> For a JSON `outcome` of `pending` or `unknown`')"
+  assert_recovery_pointer "${P9R_REPORT}" \
     "phase-9-pr.md (#1851 P40: the not-watched report's pending/unknown line)"
+  assert_host_check_route "${P9R_REPORT}" \
+    "phase-9-pr.md (#2023: the not-watched report's pending/unknown line)"
   assert_host_arm "$(extract_line "${P9R_TAIL}" '> For `refused`')" 'cenci babysit <pr-number> --agent claude' \
     "phase-9-pr.md (#1851 P40: the not-watched report's arm line)"
 fi
@@ -877,6 +913,8 @@ if require_file CODEX_RECOVERY_RAW "${FILE}"; then
   CODEX_RECOVERY_POINTER="$(text_before "$(text_after "${CODEX_RECOVERY_HANDOFF}" 'For a JSON `outcome` of `pending` or `unknown`')" 'For `refused`')"
   assert_recovery_pointer "${CODEX_RECOVERY_POINTER}" \
     "codex.md (#1851 P40: the pending/unknown hand-off sentence)"
+  assert_host_check_route "${CODEX_RECOVERY_POINTER}" \
+    "codex.md (#2023: the pending/unknown hand-off sentence)"
   CODEX_RECOVERY_ARM="$(text_before "$(text_after "${CODEX_RECOVERY_HANDOFF}" 'For `refused`')" 'Output that does not decode')"
   assert_host_arm "\`refused\`${CODEX_RECOVERY_ARM}" 'cenci babysit <pr> --agent codex' \
     "codex.md (#1851 P40: the refused hand-off sentence)"
@@ -892,6 +930,7 @@ if require_file BABYSIT_RECOVERY_CONTENT "${FILE}"; then
   BR_POINTER="$(text_before "$(text_after "${BR_FLAT}" 'After `pending` or `unknown`')" 'After `refused`')"
   assert_recovery_pointer "${BR_POINTER}" "babysit/SKILL.md (#1851 P40: the pending/unknown sentence)"
   assert_status_views "${BR_POINTER}" "babysit/SKILL.md (#1851 P40: the pending/unknown sentence)"
+  assert_host_check_route "${BR_POINTER}" "babysit/SKILL.md (#2023: the pending/unknown sentence)"
   BR_ARM="$(text_before "$(text_after "${BR_FLAT}" 'After `refused`')" 'A supervisor lost to a crash')"
   assert_host_arm "\`refused\`${BR_ARM}" 'cenci babysit <pr> --agent <agent>' \
     "babysit/SKILL.md (#1851 P40: the refused sentence)"
@@ -915,7 +954,11 @@ if require_file IMPLEMENT_RECOVERY_CONTENT "${FILE}"; then
   assert_status_views "${IR_LINE}" "implement/SKILL.md (#1851 P40: the hand-off sentence)"
   assert_contains "${IR_LINE}" 'A JSON `pending` or `unknown` goes to daemon recovery with no manual arm, which applies only when an eligible supervision record exists' \
     "implement/SKILL.md (#1851 P40: pending and unknown take no manual arm and promise no recovery)"
-  assert_host_arm "$(text_after "${IR_LINE}" 'eligible supervision record exists')" 'the host arm command' \
+  assert_host_check_route "$(text_before "$(text_after "${IR_LINE}" 'A JSON `pending` or `unknown`')" '`refused`, output that could not be classified')" \
+    "implement/SKILL.md (#2023: the pending/unknown sentences)"
+  # Starts at the `refused` sentence, so the route's "stopped on purpose"
+  # sentence before it cannot satisfy the host-arm assertions.
+  assert_host_arm "$(text_after "${IR_LINE}" '`refused`, output that could not be classified')" 'the host arm command' \
     "implement/SKILL.md (#1851 P40: the hand-off sentence)"
   assert_not_contains "${IR_LINE}" 'as the check and the host arm command' \
     "implement/SKILL.md (#1851 P40: the unconditional host arm command is gone)"
@@ -962,6 +1005,7 @@ if require_file LOOP_RECOVERY_CONTENT "${FILE}"; then
     LOOP_POINTER="$(text_before "$(text_after "${LOOP_FORWARDED_FLAT}" 'For `pending` or `unknown`')" 'A `refused` arm')"
     assert_recovery_pointer "${LOOP_POINTER}" "docs/autonomous-loop.md (#1851 P40: the pending/unknown sentence)"
     assert_status_views "${LOOP_POINTER}" "docs/autonomous-loop.md (#1851 P40: the pending/unknown sentence)"
+    assert_host_check_route "${LOOP_POINTER}" "docs/autonomous-loop.md (#2023: the pending/unknown sentence)"
     assert_host_arm "$(text_after "${LOOP_FORWARDED_FLAT}" 'A `refused` arm')"$' `refused`' 'the host arm command' \
       "docs/autonomous-loop.md (#1851 P40: the forwarded-arm paragraph)"
   fi

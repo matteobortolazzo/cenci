@@ -101,7 +101,13 @@ supervisor died before it confirmed — the `reason` is relayed verbatim, never 
 re-worded) mean the PR is not being watched, and the CLI exits 1. After `pending` or `unknown`,
 follow daemon recovery with no manual arm: check `cenci babysit status <pr>` and the
 `babysit recovery:` line of `cenci status` on the host. Recovery applies only when an eligible
-supervision record exists. After `refused`, output that could not be classified or an unverified PR, check both first and,
+supervision record exists. A supervisor stopped on purpose is never re-armed. Otherwise, when a later
+`cenci babysit status` on the host reports `no supervisor found` or a `supervision.state` of
+`refused` and the PR is still open, the `refused` instructions apply and replace "no manual arm".
+In every other state "no manual arm" stands. The run that armed the PR never applies this route
+itself, and `status unavailable` never triggers it. The only other exception: when `cenci status`
+on the host lists the PR as blocked under `babysit recovery:`, follow the printed `next:` action.
+After `refused`, output that could not be classified or an unverified PR, check both first and,
 only when they show no live or recovering supervision, arm from a host tmux pane
 (`cenci babysit <pr> --agent <agent>`). Never re-arm a supervisor stopped on purpose.
 A supervisor lost to a crash, restart or reboot is restarted by the host daemon's recovery scan when an

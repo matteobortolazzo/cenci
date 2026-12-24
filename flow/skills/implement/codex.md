@@ -801,7 +801,13 @@ report the PR as being watched either: report "PR open, not being watched," the 
 `reason` verbatim (never re-derived or re-worded) and the follow-up checks
 `cenci babysit status <pr>` and the `babysit recovery:` line of `cenci status` on the host. For a JSON `outcome`
 of `pending` or `unknown`, follow daemon recovery with no manual arm; it applies only when an eligible
-supervision record exists. For `refused`, output that could not be classified or an unverified PR, give
+supervision record exists. A supervisor stopped on purpose is never re-armed. Otherwise, when a later
+`cenci babysit status` on the host reports `no supervisor found` or a `supervision.state` of `refused`
+and the PR is still open, the `refused` instructions apply and replace "no manual arm". In every other
+state "no manual arm" stands. The run that armed the PR never applies this route itself, and
+`status unavailable` never triggers it. The only other exception: when `cenci status` on the host lists
+the PR as blocked under `babysit recovery:`, follow the printed `next:` action.
+For `refused`, output that could not be classified or an unverified PR, give
 the host arm command `cenci babysit <pr> --agent codex`, run from a host tmux pane, only when both
 checks show no live or recovering supervision, and never for a supervisor stopped on purpose. Output
 that does not decode as one object with a known `outcome` (an older `cenci` that rejects `--json`,

@@ -2805,6 +2805,41 @@ func TestForwardedArm_LaunchIDNeverInChildArgvEnvOrRecord(t *testing.T) {
 	}
 }
 
+// The daemon hands its child the generation of the record it wrote (#2023),
+// replacing any value it inherited.
+func TestHostArmSpawn_MarksTheChildWithTheRecordGeneration(t *testing.T) {
+	const marker = "CENCI_BABYSIT_ARM_GENERATION="
+	for _, failed := range []int{0, 2} {
+		t.Run(fmt.Sprintf("after %d failed spawns", failed), func(t *testing.T) {
+			d := newArmSpawnTestDaemon()
+			left := failed
+			var got []string
+			installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), func(cmd *exec.Cmd) error {
+				if left > 0 {
+					left--
+					return errors.New("start failed")
+				}
+				for _, kv := range cmd.Env {
+					if strings.HasPrefix(kv, marker) {
+						got = append(got, kv)
+					}
+				}
+				return confirmAnd(nil)(cmd)
+			})
+			captureLog(t)
+			t.Setenv("CENCI_BABYSIT_ARM_GENERATION", "9")
+
+			for range failed + 1 {
+				d.hostArmSpawn(validArmRequest())
+			}
+
+			if want := []string{marker + strconv.Itoa(failed+1)}; !slices.Equal(got, want) {
+				t.Errorf("the child's markers = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
 // Constraint 4: the always-on outcome lines (confirmed, duplicate, pending,
 // refused) are written only for requests that took a token, one each, so a
 // container that floods the daemon cannot grow the log past the bucket; requests

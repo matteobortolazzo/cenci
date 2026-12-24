@@ -352,20 +352,6 @@ func settleArm(res ArmResult, sup *supervisionStore, repo, pr string, cmd *exec.
 	return unsettledArm(res, pr, OutcomeUnknown, reasonRecordUnknown)
 }
 
-// recordStopped marks the current generation of (repo, pr) stopped after a host
-// stop. The record is never deleted; an unreadable or refused one is left alone and
-// said so.
-func recordStopped(dir, repo, pr string) {
-	sup := openSupervision(dir)
-	rec, exists, err := sup.read(repo, pr)
-	if err == nil && exists {
-		err = sup.stop(repo, pr, rec.Generation, nil)
-	}
-	if err != nil && !errors.Is(err, errSupervisionStale) {
-		fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: the supervision record was not marked stopped: %v\n", pr, err)
-	}
-}
-
 // run is Run's body. The arming branch reports its ArmResult (every non-confirmed
 // outcome with the human error text); the supervisor paths return the zero one.
 func run(o Options) (ArmResult, error) { return runWith(o, armStart{}) }
@@ -457,6 +443,9 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 // arm ends here, and otherwise the claimed result and the record store.
 func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *supervisionStore, bool, error) {
 	o, repo := t.o, t.repo
+	// The daemon's marker is for this arm only: nothing started from here inherits it.
+	marker, marked := os.LookupEnv(envArmGeneration)
+	_ = os.Unsetenv(envArmGeneration)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return ArmResult{}, nil, true, err
 	}
@@ -483,6 +472,15 @@ func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *su
 	verdict, rec := verdictFresh, supervisionRecord{Generation: start.claimed}
 	var err error
 	if start.claimed == 0 {
+		if marked {
+			// A marker that does not parse never falls back to a host arm.
+			gen, perr := strconv.ParseInt(marker, 10, 64)
+			if perr != nil || gen < 1 {
+				res, err = refusedArm(res, reasonBadArmMarker)
+				return res, sup, true, err
+			}
+			sup.armed = gen
+		}
 		parent, origin := supervisionParent(), originOf(os.Getenv(sandbox.LaunchIDEnvName), self)
 		verdict, rec, err = sup.requestAdopting(repo, o.PR, origin, self, parent)
 		for deadline := time.Now().Add(adoptionChildWait); err == nil && verdict == verdictInFlight && awaitingDaemonChild(rec, parent); {
@@ -505,6 +503,9 @@ func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *su
 		return res, sup, true, fmt.Errorf("supervisor already running for PR #%s (%d)", o.PR, rec.Owner.PID)
 	case verdictInFlight:
 		res, err = unsettledArm(res, o.PR, OutcomePending, reasonArmInFlight)
+		return res, sup, true, err
+	case verdictStopped:
+		res, err = refusedArm(res, reasonStoppedBeforeConfirm)
 		return res, sup, true, err
 	}
 	if err := clearStaleLock(lockPath, o.PR); err != nil {

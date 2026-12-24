@@ -187,14 +187,21 @@ func spawnFixture(t *testing.T, cmd *exec.Cmd) *fixtureProc {
 // signal can never beat it.
 func startOwnedFixture(t *testing.T, ignoreTerm bool) *fixtureProc {
 	t.Helper()
-	if !procfsReadable() {
-		t.Skip("real ownership check needs a readable procfs")
-	}
-	ready := filepath.Join(t.TempDir(), "ready")
 	script := `: > "$2"; sleep 30; :`
 	if ignoreTerm {
 		script = `trap "" TERM; ` + script
 	}
+	return startScriptFixture(t, script)
+}
+
+// startScriptFixture runs script under sh with the same owned cmdline, and
+// returns once the script has created its ready file "$2".
+func startScriptFixture(t *testing.T, script string) *fixtureProc {
+	t.Helper()
+	if !procfsReadable() {
+		t.Skip("real ownership check needs a readable procfs")
+	}
+	ready := filepath.Join(t.TempDir(), "ready")
 	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready))
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -285,6 +292,14 @@ func goneNote(pid int) string {
 // TestStop_HostOutputAndErrorsUnchanged (#1390 P34).
 func refusalText(pid int) string {
 	return fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", pid)
+}
+
+// stopText is a refusal for PR 42 with the next step only stop adds (#2023).
+func stopText(base string) string {
+	if strings.HasPrefix(base, "refusing to signal") {
+		return base + "; end it if it is the supervisor for PR #42 in o/r, otherwise wait for it to exit, then run `cenci babysit stop 42` again"
+	}
+	return base + "; end any `cenci babysit 42` process for o/r still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
 }
 
 func TestReset_PausedSupervisorZeroesBudgetKeepsFeedbackAndReArms(t *testing.T) {
@@ -1177,8 +1192,8 @@ func TestStop_LiveUnrelatedPIDRefusesWithStateAndLockUnchanged(t *testing.T) {
 	err := Stop("42", dir)
 	out := doneOut()
 
-	if err == nil || err.Error() != refusalText(p.pid) {
-		t.Fatalf("Stop err = %v, want exactly %q", err, refusalText(p.pid))
+	if want := stopText(refusalText(p.pid)); err == nil || err.Error() != want {
+		t.Fatalf("Stop err = %v, want exactly %q", err, want)
 	}
 	if !errors.Is(err, ErrSupervisorUnverified) {
 		t.Errorf("Stop err = %v, want errors.Is ErrSupervisorUnverified", err)
@@ -1288,6 +1303,9 @@ func (h *goneHarness) requireCleared(t *testing.T, err error) {
 // before the command ran.
 func (h *goneHarness) requireRefused(t *testing.T, err error, wantText string, stateBefore, lockBefore []byte) {
 	t.Helper()
+	if h.command == "stop" {
+		wantText = stopText(wantText)
+	}
 	if err == nil || err.Error() != wantText {
 		t.Fatalf("%s err = %v, want exactly %q", h.command, err, wantText)
 	}

@@ -211,7 +211,7 @@ var resolveSupervisorExe = selfexe.Resolve
 var supervisorEnvStripKeys = []string{
 	"CENCI_SANDBOX", "CENCI_BABYSIT_SUPERVISOR",
 	sandbox.LaunchIDEnvName, sandbox.RunLaunchIDEnvName,
-	envGeneration, envRepo,
+	envGeneration, envRepo, envArmGeneration,
 }
 
 // ScrubSupervisorEnv returns env (an os.Environ()-shaped slice) with every key in
@@ -275,6 +275,10 @@ const (
 	envRepo       = "CENCI_BABYSIT_REPO"
 )
 
+// envArmGeneration is how the daemon marks the arming child of a forwarded arm
+// with its record's generation (#2023; ForwardedArm.ChildEnv, read by claimArm).
+const envArmGeneration = "CENCI_BABYSIT_ARM_GENERATION"
+
 // Fixed, path-free reasons: they are stored in the record and may reach a sandbox.
 const (
 	reasonArmInFlight   = "another arm of this PR is in flight"
@@ -284,6 +288,7 @@ const (
 	reasonOwnerNotLive  = "the supervisor recorded as owner is not running"
 
 	reasonStoppedBeforeConfirm = "the arm was stopped before the supervisor confirmed"
+	reasonBadArmMarker         = "the forwarded arm's generation marker is invalid"
 	reasonNotStarted           = "the supervisor process could not be started"
 	reasonStateRefused         = "the supervisor state could not be used"
 	reasonLockUncleared        = "the stale supervisor lock could not be cleared"
@@ -643,15 +648,20 @@ func repository() (string, error) {
 var (
 	// ErrNoSupervisor: no state file exists for the (repo, PR).
 	ErrNoSupervisor = errors.New("no supervisor found")
-	// ErrSupervisorUnverified: nothing was signalled or removed because the
-	// recorded supervisor could not be verified: the state records a live PID
-	// that is not the recorded cenci babysit process ("refusing to signal
-	// pid"), or its PID is gone but the lock names a live supervisor for the PR
-	// or cannot be parsed ("supervisor already running", #1490). Status also
-	// uses it when a lock or supervision record prevents proving absence.
+	// ErrSupervisorUnverified: nothing was signalled or changed because stop could
+	// not prove which supervisor to end (#2023): the state or, with no live state
+	// pid, the supervision record names a live PID that is not the recorded cenci
+	// babysit process ("refusing to signal pid"), there is no live state pid and
+	// the lock may belong to another live supervisor or cannot be parsed
+	// ("supervisor already running", #1490), or the supervision record is
+	// unreadable. Status also uses it when a lock or supervision record prevents
+	// proving absence.
 	ErrSupervisorUnverified = errors.New("recorded supervisor process could not be verified")
-	// ErrStopFailed: signalling the verified supervisor or removing its state
-	// failed.
+	// ErrStopFailed: signalling a verified supervisor, reading or removing a lock,
+	// or removing or rewriting the state failed, or a supervisor may still run or
+	// start and the stop is safe to re-run (#2023): the record could not be marked
+	// stopped, a record owner did not exit, or, after the state's own supervisor
+	// was terminated, the record names another live PID that could not be verified.
 	ErrStopFailed = errors.New("failed to stop the supervisor")
 	// ErrStateUnreadable: the state file exists but could not be read or
 	// decoded.
@@ -737,19 +747,20 @@ func Stop(pr, explicit string) error {
 // StopRepo stops the supervisor recorded for (repo, pr) in the state
 // directory (explicit, or the default), skipping the gh repository lookup
 // Stop does: the host daemon calls it with a repo it already validated. It
-// signals the recorded PID only after processOwned verifies it, then removes
-// the state file. Unlike the host CLI's Stop, which keeps treating a corrupt
+// signals a PID only after processOwned verifies it, marks the current
+// supervision record stopped and keeps a stopped state holding the feedback
+// bookkeeping. Unlike the host CLI's Stop, which keeps treating a corrupt
 // or non-regular state as empty (a file the reader refuses, #1934, is kept in
 // both), it reads the state strictly: a container-driven
 // stop must never report success for a supervisor it could not identify.
-// A recorded PID has three outcomes (#1490): owned and live (SIGTERM, then the
-// state is removed), gone (processGone proved ESRCH: nothing is signalled, the
-// stale lock is cleared, then the state is removed), or live but not ours
-// (refused, state and lock untouched). A gone PID prints nothing here: the
-// daemon reply carries no PID.
+// A state PID has three outcomes (#1490): owned and live (SIGTERM first, then
+// the record), gone (processGone proved ESRCH: nothing is signalled for it), or
+// live but not ours (refused, state and lock untouched). With no live state PID
+// the supervisor is the one the record names (#2023): see stopRecordedOwner. A
+// gone PID prints nothing here: the daemon reply carries no PID.
 // Failures wrap ErrNoSupervisor, ErrStateUnreadable (state kept, message
-// path-free), ErrSupervisorUnverified (a live PID that is not ours, or a lock
-// naming a live supervisor or that cannot be parsed) or ErrStopFailed.
+// path-free), ErrSupervisorUnverified (nothing signalled or changed) or
+// ErrStopFailed.
 func StopRepo(repo, pr, explicit string) error {
 	_, err := stopRepo(repo, pr, explicit, true)
 	return err
@@ -784,12 +795,6 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	}
 	cleanPR := strings.TrimPrefix(pr, "#")
 	path := statePath(dir, repo, cleanPR)
-	// #1739: a stop that succeeded ends the supervision record's current generation.
-	defer func() {
-		if err == nil {
-			recordStopped(dir, repo, cleanPR)
-		}
-	}()
 	// The host CLI reads leniently: an undecodable file is the documented recovery
 	// case for `stop`, so it is removed below instead of kept. The daemon's
 	// container-driven stop reads strictly and keeps it. A file the reader refused
@@ -812,47 +817,54 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	if requireOwner && !ownsState(s, repo) {
 		return 0, repoNotOwned(cleanPR)
 	}
-	if s.PID > 0 {
-		if processOwned(s.PID, cleanPR) {
-			// SIGTERM the verified supervisor, wait for it to exit and remove its
-			// lock (it has no SIGTERM handler, so its deferred lock removal never
-			// runs): Reset's sequence. The state is only rewritten after the
-			// supervisor can no longer save over it (#1472).
-			if e := terminateAndWait(s.PID, cleanPR); e != nil {
-				return 0, &classifiedError{class: ErrStopFailed, cause: e, msg: e.Error()}
-			}
-			if e := os.Remove(path + ".lock"); e != nil && !os.IsNotExist(e) {
-				return 0, &classifiedError{class: ErrStopFailed, cause: e, msg: e.Error()}
-			}
-			// The supervisor may have saved while it was dying: re-read before
-			// rewriting.
-			fresh, e := readStateStrict(path)
-			switch {
-			case errors.Is(e, os.ErrNotExist):
-				return 0, nil // it finished (MERGED/CLOSED) and removed its own state
-			case e != nil && (strict || errors.Is(e, errStateRefused) || errors.Is(e, errStateStat)):
-				return 0, &classifiedError{class: ErrStateUnreadable, cause: e, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
-			case e != nil:
-				unreadable = true
-			default:
-				s, unreadable = fresh, false
-			}
-		} else {
+	lockPath := path + ".lock"
+	sup := openSupervision(dir)
+	// terminated is set once a supervisor was signalled: it may have saved while it
+	// was dying, so the state is read again before it is rewritten.
+	terminated := false
+	if s.PID > 0 && processOwned(s.PID, cleanPR) {
+		// SIGTERM the verified supervisor, wait for it to exit and remove its
+		// lock (it has no SIGTERM handler, so its deferred lock removal never
+		// runs): Reset's sequence. The state is only rewritten after the
+		// supervisor can no longer save over it (#1472).
+		if e := stopSupervisor(s.PID, cleanPR); e != nil {
+			return 0, e
+		}
+		if e := os.Remove(lockPath); e != nil && !os.IsNotExist(e) {
+			return 0, stopFailed(e)
+		}
+		if e := stopRecordAfterSignal(sup, repo, cleanPR, lockPath, s.PID); e != nil {
+			return 0, e
+		}
+		terminated = true
+	} else {
+		if s.PID > 0 {
 			if !processGone(s.PID) {
-				return 0, &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", s.PID)}
-			}
-			if e := clearStaleLock(path+".lock", cleanPR); e != nil {
-				if errors.Is(e, ErrSupervisorUnverified) {
-					return 0, e
-				}
-				return 0, &classifiedError{class: ErrStopFailed, cause: e, msg: e.Error()}
+				return 0, unverifiedPID(ErrSupervisorUnverified, s.PID, repo, cleanPR)
 			}
 			gonePID = s.PID
+		}
+		var e error
+		if terminated, e = stopRecordedOwner(sup, repo, cleanPR, lockPath); e != nil {
+			return 0, e
+		}
+	}
+	if terminated {
+		fresh, e := readStateStrict(path)
+		switch {
+		case errors.Is(e, os.ErrNotExist):
+			return gonePID, nil // it finished (MERGED/CLOSED) and removed its own state
+		case e != nil && (strict || errors.Is(e, errStateRefused) || errors.Is(e, errStateStat)):
+			return 0, &classifiedError{class: ErrStateUnreadable, cause: e, msg: fmt.Sprintf("babysit state for PR #%s could not be read", cleanPR)}
+		case e != nil:
+			unreadable = true
+		default:
+			s, unreadable = fresh, false
 		}
 	}
 	if unreadable {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return 0, &classifiedError{class: ErrStopFailed, cause: err, msg: err.Error()}
+			return 0, stopFailed(err)
 		}
 		// The documented recovery for an unreadable state discards its feedback
 		// bookkeeping; say so, so the loss is never silent.
@@ -864,9 +876,189 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	s.Repo, s.PR = repo, cleanPR
 	dropCapacityWait(&s)
 	if err := save(path, stoppedState(s, repo, cleanPR)); err != nil {
-		return 0, &classifiedError{class: ErrStopFailed, cause: err, msg: err.Error()}
+		return 0, stopFailed(err)
 	}
 	return gonePID, nil
+}
+
+// stopRecordedOwner is the stop of a state with no live pid (#2023): the
+// supervisor, if any, is the one the record names, since a child confirms its
+// record before it saves its pid. In the record store's one locked step it finds
+// that live owner, refuses an unverified one or a lock that may belong to another
+// supervisor, and marks the record stopped; only then is the owner terminated (so
+// a recovery scan cannot claim the PR in between) and the stale lock removed.
+// Success means no supervisor is left and none can start from the stopped arm.
+// terminated reports that an owner was signalled.
+func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (terminated bool, err error) {
+	var (
+		owner   procID
+		refusal error
+	)
+	_, exists, err := sup.stopCurrent(repo, pr, func(rec supervisionRecord) error {
+		owner = liveRecordedOwner(rec)
+		if owner.PID > 0 && !recordOwnerVerified(rec, pr) {
+			refusal = unverifiedPID(ErrSupervisorUnverified, owner.PID, repo, pr)
+		} else {
+			refusal = blockingLock(lockPath, repo, pr, owner.PID)
+		}
+		return refusal
+	})
+	switch {
+	case refusal != nil:
+		return false, refusal
+	case errors.Is(err, errSupervisionUnreadable):
+		return false, unreadableRecord(repo, pr)
+	case err != nil:
+		// An unmarked record signals nothing, even if check had named an owner.
+		owner = procID{}
+		if e := settledWithoutMark(sup, repo, pr, lockPath, err); e != nil {
+			return false, e
+		}
+	case !exists:
+		if e := blockingLock(lockPath, repo, pr, 0); e != nil {
+			return false, e
+		}
+	}
+	if owner.PID <= 0 {
+		return false, clearStoppedLock(lockPath, pr)
+	}
+	return true, endRecordedOwner(owner.PID, pr, lockPath)
+}
+
+// stopRecordAfterSignal marks the record stopped once the state's own supervisor
+// (signalled) has exited, and ends a different live owner the record names. An
+// unverified one fails the stop with the record unmarked. A record that cannot be
+// marked is still read for that owner, and the failed mark itself is only warned
+// about: the state is rewritten as stopped, which the recovery scan never restarts.
+func stopRecordAfterSignal(sup *supervisionStore, repo, pr, lockPath string, signalled int) error {
+	var (
+		other   procID
+		checked bool
+		refusal error
+	)
+	_, _, err := sup.stopCurrent(repo, pr, func(rec supervisionRecord) error {
+		checked = true
+		other, refusal = otherRecordedOwner(rec, pr, signalled)
+		return refusal
+	})
+	if err != nil && !checked {
+		// The mark failed before the record was looked at: read it lock-free.
+		if rec, exists, e := sup.read(repo, pr); e == nil && exists {
+			other, refusal = otherRecordedOwner(rec, pr, signalled)
+		}
+	}
+	if refusal != nil {
+		return refusal
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: the supervision record was not marked stopped: %v\n", pr, err)
+	}
+	if other.PID <= 0 {
+		return nil
+	}
+	return endRecordedOwner(other.PID, pr, lockPath)
+}
+
+// otherRecordedOwner is the live owner rec names besides signalled, zero for none,
+// with the failure of the stop when it cannot be verified.
+func otherRecordedOwner(rec supervisionRecord, pr string, signalled int) (procID, error) {
+	owner := liveRecordedOwner(rec)
+	if owner.PID <= 0 || owner.PID == signalled {
+		return procID{}, nil
+	}
+	if !recordOwnerVerified(rec, pr) {
+		return owner, unverifiedPID(ErrStopFailed, owner.PID, rec.Repo, pr)
+	}
+	return owner, nil
+}
+
+// recordOwnerVerified reports whether rec's live owner may be signalled for pr:
+// processOwned, and, where no start time can be compared, the supervisor's command
+// line too (ownerUnverified), since processOwned is only a liveness probe on a host
+// with no procfs and the pid may have been reused.
+func recordOwnerVerified(rec supervisionRecord, pr string) bool {
+	return processOwned(rec.Owner.PID, pr) && !ownerUnverified(rec)
+}
+
+// settledWithoutMark decides a stop whose record could not be marked (markErr) and
+// whose state named no supervisor to signal: it succeeds only when nothing is left
+// that could run or start one (no record, a refused one, or a stopped one with no
+// live owner, and no blocking lock). A failure names the blocker and markErr, both
+// path-free; the lock's own error is left out, as it can name a path and carries
+// the class of a stop that changed nothing.
+func settledWithoutMark(sup *supervisionStore, repo, pr, lockPath string, markErr error) error {
+	rec, exists, err := sup.read(repo, pr)
+	var blocker string
+	switch {
+	case errors.Is(err, errSupervisionUnreadable):
+		return unreadableRecord(repo, pr)
+	case err != nil:
+		blocker = "the record could not be read"
+	case exists && liveRecordedOwner(rec).PID > 0:
+		blocker = "the record names a live supervisor"
+	case exists && rec.State != supRefused && rec.State != supStopped:
+		blocker = "the record still shows an unfinished arm"
+	case blockingLock(lockPath, repo, pr, 0) != nil:
+		blocker = "a supervisor lock blocks it"
+	default:
+		return nil
+	}
+	return &classifiedError{class: ErrStopFailed, cause: markErr, msg: fmt.Sprintf("the supervision record for PR #%s could not be marked stopped (%v) and %s, so a supervisor may still run or start; it is safe to re-run `cenci babysit stop %s`", pr, markErr, blocker, pr)}
+}
+
+// liveRecordedOwner is the owner rec names that is neither gone nor reused by an
+// unrelated process: a confirmed record's, or a stopped one's that is still
+// running, such as after a stop that could not end it. It is the zero value for
+// every other record.
+func liveRecordedOwner(rec supervisionRecord) procID {
+	if (rec.State != supConfirmed && rec.State != supStopped) || capacity.ProcessGone(supervisionProbe, rec.Owner.PID, rec.Owner.Start) {
+		return procID{}
+	}
+	return rec.Owner
+}
+
+// endRecordedOwner terminates the verified supervisor the record names, whose
+// record is already stopped, and removes its lock.
+func endRecordedOwner(pid int, pr, lockPath string) error {
+	if err := stopSupervisor(pid, pr); err != nil {
+		return err
+	}
+	return clearStoppedLock(lockPath, pr)
+}
+
+// stopSupervisor is terminateAndWait as a stop's failure, with what to do next.
+func stopSupervisor(pid int, pr string) error {
+	if err := terminateAndWait(pid, pr); err != nil {
+		return stopFailed(fmt.Errorf("%w; it is safe to re-run `cenci babysit stop %s`, and if pid %d still does not exit, end it first", err, pr, pid))
+	}
+	return nil
+}
+
+// clearStoppedLock removes the lock once the record is stopped. A lock another
+// verified supervisor, or an arm writing its pid, holds by then is left: its
+// confirmation is rejected, or it belongs to a newer arm.
+func clearStoppedLock(lockPath, pr string) error {
+	if err := clearStaleLock(lockPath, pr); err != nil && !errors.Is(err, ErrSupervisorUnverified) {
+		return stopFailed(err)
+	}
+	return nil
+}
+
+// stopFailed classifies err as ErrStopFailed, keeping its text.
+func stopFailed(err error) error {
+	return &classifiedError{class: ErrStopFailed, cause: err, msg: err.Error()}
+}
+
+// unverifiedPID is the refusal to signal a live pid that is not the recorded
+// supervisor.
+func unverifiedPID(class error, pid int, repo, pr string) error {
+	return &classifiedError{class: class, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; end it if it is the supervisor for PR #%s in %s, otherwise wait for it to exit, then run `cenci babysit stop %s` again", pid, pr, repo, pr)}
+}
+
+// unreadableRecord is the refusal for a record that could name a supervisor stop
+// cannot see.
+func unreadableRecord(repo, pr string) error {
+	return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("the supervision record for PR #%s is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; make sure no `cenci babysit %[1]s` process for %[2]s is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop %[1]s` again", pr, repo)}
 }
 
 // stoppedState is what `cenci babysit stop` leaves behind (#1472, Q&A 1): only the
@@ -1175,31 +1367,57 @@ func defaultProcessGone(pid int) bool {
 	return errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
 }
 
-// clearStaleLock removes the supervisor lock at lockPath once the state's
-// recorded pid is gone (#1490), unless the lock may belong to a live
-// supervisor: an empty or unparseable lock (an arm may be writing its pid) or
-// one naming a pid processOwned verifies for pr is refused with the same
-// "supervisor already running" error Run's arming branch gives, classified
-// ErrSupervisorUnverified. A lock naming a dead pid, or a live one that is not
-// ours, is stale and removed. A missing lock is not an error; a lock that
-// cannot be read or removed is returned as is. The lock is read and then
-// removed by path, so a lock a concurrent arm creates in between can be removed
-// too (the accepted arm race; the losing child's O_EXCL open is the backstop).
+// clearStaleLock removes a stale supervisor lock at lockPath (#1490), unless
+// classifyLock says it may belong to a live supervisor. A missing lock is not an
+// error; a lock that cannot be read or removed is returned as is. The lock is
+// read and then removed by path, so a lock a concurrent arm creates in between
+// can be removed too (the accepted arm race; the losing child's O_EXCL open is
+// the backstop).
 func clearStaleLock(lockPath, pr string) error {
-	owner, err := os.ReadFile(lockPath)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
+	exists, err := classifyLock(lockPath, pr, 0)
+	if err != nil || !exists {
 		return err
-	}
-	held := strings.TrimSpace(string(owner))
-	lockPID, perr := strconv.Atoi(held)
-	if perr != nil || lockPID <= 0 || processOwned(lockPID, pr) {
-		return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("supervisor already running for PR #%s (%s)", pr, held)}
 	}
 	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
 		return err
+	}
+	return nil
+}
+
+// classifyLock reports whether there is a lock at lockPath, refusing one that may
+// belong to a live supervisor: an empty or unparseable lock (an arm may be
+// writing its pid) or one naming a pid processOwned verifies for pr gets the same
+// "supervisor already running" error Run's arming branch gives, classified
+// ErrSupervisorUnverified. A lock naming a dead pid, a live one that is not ours,
+// or allowed (the owner a stop is about to terminate; 0 is none) is no refusal.
+func classifyLock(lockPath, pr string, allowed int) (exists bool, err error) {
+	owner, err := os.ReadFile(lockPath)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	content := strings.TrimSpace(string(owner))
+	lockPID, perr := strconv.Atoi(content)
+	if perr == nil && lockPID > 0 && lockPID == allowed {
+		return true, nil
+	}
+	if perr != nil || lockPID <= 0 || processOwned(lockPID, pr) {
+		return true, &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("supervisor already running for PR #%s (%s)", pr, content)}
+	}
+	return true, nil
+}
+
+// blockingLock is classifyLock as a stop's refusal, with what to do next: a lock
+// that cannot be read is ErrStopFailed.
+func blockingLock(lockPath, repo, pr string, allowed int) error {
+	_, err := classifyLock(lockPath, pr, allowed)
+	switch {
+	case errors.Is(err, ErrSupervisorUnverified):
+		return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("%v; end any `cenci babysit %[2]s` process for %[3]s still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop %[2]s` again", err, pr, repo)}
+	case err != nil:
+		return stopFailed(err)
 	}
 	return nil
 }
