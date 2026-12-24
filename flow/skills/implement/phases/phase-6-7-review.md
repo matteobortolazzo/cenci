@@ -130,7 +130,7 @@ The code reviewer uses confidence scoring and reports only findings >= 50.
 - Must Fix >= 90: confirm each finding first (see Verify Before Fixing), then fix all that hold, run the fix's scoped Verification command (a fix report that lists a changed file marks the Completed-Change Verification evidence stale).
 - Should Fix 75-89: **Fix now** if the fix is straightforward. Otherwise, discard by default — test-coverage gaps, doc polish, "consider X" suggestions, and refactor/tech-debt observations are never tracked, only recorded as a one-line "Considered and discarded" entry in the PR's `## Notes` (see `phase-9-pr.md`), which never becomes a Followup ticket. **Track** it only when it is an actual defect with a concrete, realistic trigger path a user can hit in real use by noting it in the PR's `## Notes` for the Followup Ticket step.
 - Nitpicks 50-74: ignore unless trivial.
-- Human decision: stop and ask the user via `AskUserQuestion` (unattended: `## Unattended Review Stop`).
+- Human decision: stop and ask the user via `AskUserQuestion` (unattended: `## Unattended Review Stop`). This choice is human-only: a bound Claude worker asks it with an `AskUserQuestion` menu in its own tab, never as text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. This takes precedence over the coordinator exception in the Interaction rule (#979).
 
 If `REQUEST_CHANGES`, delegate fixes to implementer, run the fix's scoped Verification command, and rerun code review. If the same issue persists after 2 fix attempts, escalate to the user (unattended: `## Unattended Review Stop`).
 

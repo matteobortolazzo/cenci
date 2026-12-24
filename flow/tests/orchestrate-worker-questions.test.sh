@@ -172,7 +172,10 @@ assert_contains "${ask_flat}" 'Never guess' "guide: never guess"
 
 for choice in 'accepting a corrected L' '`Split this child anyway`' 'the configured refinement confirmation' '`Push anyway`' \
   'closed, `In Review` and `Implemented` confirmations on a sizing recovery' \
-  'any sizing or split choice when the launch did not delegate sizing (**Delegated sizing choices**, check 1)'; do
+  'any sizing or split choice when the launch did not delegate sizing (**Delegated sizing choices**, check 1)' \
+  "address-review's **User Approval** step" \
+  'the documentation stop where a security or workflow policy would be weakened' \
+  "the review stop for a code-review human decision"; do
   assert_contains "${ask_flat}" "${choice}" "guide: human-only choice is listed"
 done
 assert_contains "${ask_flat}" 'Put this block last in the turn and keep it within about 12 lines, one line per question with its options inline' \
@@ -238,6 +241,20 @@ next_after_rule="$(awk 'found { print; exit } /must route every user question\/c
 [[ -n "${rules}" ]] || fail "AGENTS.md: the Critical Rules section is missing"
 oversized="$(oversized_bullets "${AGENTS_DOC}")"
 [[ -z "${oversized}" ]] || fail "AGENTS.md: Critical Rules bullet(s) over 300 bytes: ${oversized}"
+
+# =====================================================================
+# The human-only gates restate the menu rule where the worker reads them
+# =====================================================================
+
+assert_contains "$(flatten "$(extract_section "${ADDRESS_MD}" '## Step 3F: User Approval')")" \
+  'This approval is human-only: a bound Claude worker asks it with an `AskUserQuestion` menu in its own tab, never as text under `## Ask the coordinator`' \
+  "address-review/SKILL.md: User Approval stays a menu for a bound worker"
+assert_contains "$(grep -m1 -F -- '**Must stop and ask (do not auto-repair)**' "${SKILLS_DIR}/implement/phases/phase-8-docs.md" || true)" \
+  'The weakened security/workflow policy question is human-only: a bound Claude worker asks it with an `AskUserQuestion` menu in its own tab, never as text under `## Ask the coordinator`' \
+  "phase-8-docs.md: the weakened-policy stop stays a menu for a bound worker"
+assert_contains "$(grep -m1 -F -- '- Human decision: stop and ask the user' "${SKILLS_DIR}/implement/phases/phase-6-7-review.md" || true)" \
+  'This choice is human-only: a bound Claude worker asks it with an `AskUserQuestion` menu in its own tab, never as text under `## Ask the coordinator`' \
+  "phase-6-7-review.md: the human-decision stop stays a menu for a bound worker"
 
 # =====================================================================
 # PR skills: the binding check
