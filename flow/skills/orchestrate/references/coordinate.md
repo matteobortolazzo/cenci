@@ -377,6 +377,9 @@ ask again for only the unclear or skipped items. Never guess.
 * `Push anyway`
 * refine's closed, `In Review` and `Implemented` confirmations on a sizing recovery
 * any sizing or split choice when the launch did not delegate sizing (**Delegated sizing choices**, check 1)
+* address-review's **User Approval** step
+* the documentation stop where a security or workflow policy would be weakened
+* the review stop for a code-review human decision
 
 A text reply never selects one of them, because the coordinator and a person
 typing in the tab look the same. When the question is itself one of these, or a

@@ -316,6 +316,8 @@ Use `AskUserQuestion` to confirm the plan. Options:
 
 If "Modify": ask which comments to change and what action to take instead, then re-present.
 
+This approval is human-only: a bound Claude worker asks it with an `AskUserQuestion` menu in its own tab, never as text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. This covers the "Modify" follow-up too, and takes precedence over the coordinator exception in the Interaction rule (#979).
+
 **Only proceed to Phase 4 after the user approves.**
 
 </details>
