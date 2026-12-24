@@ -6945,9 +6945,13 @@ the daemon is down.
 | `session_count` | The count [widget JSON](#herdr-in-widget-json) uses: each fresh terminal once, without alerts, helpers or stale Core rows |
 | `sessions` | Sessions that are neither owned runs nor paired with a Core terminal: `session`, `window_index`, `name`, `agent`, `status` |
 | `alerts` | Alert rows, with the same fields |
-| `owned_runs` | Every owned run, paired or not, with the fields listed under [Herdr in widget JSON](#herdr-in-widget-json) |
+| `owned_runs` | Every owned run in the snapshot, paired or not, with the fields listed under [Herdr in widget JSON](#herdr-in-widget-json). Empty during a Core outage (see below) |
 | `herdr` | The full Core view, in the widget JSON shape. Omitted when Core is not available |
 | `owned_incomplete` | `true` when owned runs may be missing (the snapshot's [`ownedIncomplete`](#consuming-status-from-your-own-tool)). Omitted when false |
+
+During a Core outage the daemon drops owned rows once its view is stale. `owned_runs` is then empty
+and `owned_incomplete` does not report it; only `herdr.stale` signals it, so an empty list does not
+mean there are no owned runs.
 
 The object carries no socket path, session id or repository key. It leaves out budget headroom, the
 dispatch loop and babysit.
@@ -7117,8 +7121,10 @@ owned run sets it to `escalated`, which counts as attention like `need-input`.
 The raw socket keeps its operational `windows` and `summary` separate from
 `herdr`.
 
-The top-level `owned_runs` array lists every owned Herdr run, with or without
-Core, and is omitted when there is none. Each entry has `terminal` (omitted
+The top-level `owned_runs` array lists every owned Herdr run in the snapshot,
+and is omitted when there is none. During a Core outage the daemon drops owned
+rows once its view is stale, so the array is omitted then too; only
+`herdr.stale` signals it. Each entry has `terminal` (omitted
 when unknown), `name`, `agent`, `status`, `owned` (`herdr`), `owned_status`,
 `workflow` and `model` (omitted when unknown). Widget JSON has no
 `owned_incomplete` key, so an absent or short `owned_runs` is not proof that
@@ -7131,7 +7137,9 @@ and the counts. `herdr` keeps the full Core view. Helper rows and other
 sessions on the terminal stay visible. Remote terminals are never paired.
 When the terminal is lost, or the view has expired, the run gets its own
 local row and the terminal's stale Core rows leave `text` and `tooltip`.
-An expired view also makes `status` and `owned_status` read `unknown`.
+An expired view also makes `status` and `owned_status` read `unknown`. This
+covers only a snapshot that still carries the run: once the daemon has seen
+the stale view, it drops the row.
 As with hooks, a truncated view that cuts off an owned terminal's row can
 count that terminal twice.
 
