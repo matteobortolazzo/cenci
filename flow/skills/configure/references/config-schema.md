@@ -155,6 +155,31 @@ re-configuration (do **not** add `sizing` to the migration-removal list below ei
   and `automerge.maxDiffLines`), the automerge protected-paths list and every sensitive-path hold
   are unaffected and still count every path.
 
+The `uiEvidence` field is optional and is **never written by a configure prompt** — there is no
+question for it, and a hand-added `uiEvidence` block is preserved untouched across
+re-configuration (do **not** add `uiEvidence` to the migration-removal list below either). It
+declares the screenshot evidence a UI ticket's acceptance review requires. One top-level value
+applies to the whole repository, including a monorepo. Schema:
+- `uiEvidence.sources` — an array of `"gist"` (the PR's secret-gist screenshots) and `"gallery"`
+  (screenshots of the component gallery page). It must include `"gist"`. Default: `["gist"]`.
+- `uiEvidence.locales` — an array of locale names made of letters, digits and hyphens; each
+  configured source is required once per locale. An empty array means the same as an absent
+  field. Default: none (one capture per source, with or without a locale).
+
+`skills/review/scripts/acceptance-verdict.sh` reads the field under `--ui` and `--ui-local` only,
+and only from the main checkout's `.cenci/config.json` (found through
+`git rev-parse --git-common-dir`), so a feature worktree cannot relax its own rule. A missing
+file or a missing key means the defaults. The script exits 2, with no verdict, on a file that is
+not one JSON object, a `uiEvidence` that is not an object, a field of the wrong shape, or any
+`uiEvidence` key other than `sources` and `locales` — an unknown key is not ignored, so a
+misspelled key cannot silently drop the gallery requirement. With `gallery` configured and no
+gallery page for the changed component, an `Evidence: no gallery page: <reason>` line stands in
+for the gallery evidence. Velka's configured value:
+
+```json
+{ "uiEvidence": { "sources": ["gallery", "gist"], "locales": ["en-US", "it-IT"] } }
+```
+
 The `planning` field is optional. `### Autonomy Settings` question 13 in `phases/autonomy-settings.md` asks for it only
 when absent, defaulting to `interactive`. A key already present is reported verbatim and is never re-prompted, narrowed, or removed
 on a delta run; `--all` re-offers it with the committed value pre-selected. Merge semantics (step 6 in `phases/write-config.md`) preserve a

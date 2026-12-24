@@ -111,9 +111,12 @@ Delegate to the `acceptance-reviewer` agent (`Task` tool), by path never by past
   its files with `gh pr view <n> --json files`, and never grade an item from a child issue body,
   a comment claiming completion, or the children's own acceptance checklists;
 - the parent's UI status (`ui:visual-check`/`Browser` label, or a `### Design Direction`
-  section): a UI parent needs the merged PRs' gallery and secret-gist screenshots in `en-US`
-  and `it-IT` as evidence for each visual item — a diff-only review of a UI parent is a
-  failure.
+  section): a UI parent needs the merged PRs' screenshots as evidence for each visual item, as
+  `uiEvidence` configures them — a diff-only review of a UI parent is a failure. Read it from the
+  main checkout's `.cenci/config.json` (`sources` defaults to `["gist"]`, `locales` to none) and
+  pass the reviewer the resolved sources and locales: secret-gist screenshots per configured
+  locale, and with `gallery` configured also gallery screenshots, or an
+  `Evidence: no gallery page: <reason>` line when the gallery has no page for the component.
 
 The reviewer returns its `## Acceptance Review` table with one row per parent item (`covered`
 with PR number and proof, `partial`, `missing`, or `unrequested`). It makes no code-quality

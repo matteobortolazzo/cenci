@@ -482,8 +482,13 @@ Then, before any code review, run the acceptance review: at its entry, in ticket
 role with the ticket body, its design record (the persisted plan) and the diff — never the
 diff alone — and persist its `## Acceptance Review` table; compute the verdict with
 `"${PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" <table> [--ui-local] --allow-pending-pr`
-(`--ui-local` for a UI ticket, which requires gallery and screen captures in en-US and it-IT; a
-diff-only review of a UI ticket fails). Tell the reviewer this is the pre-PR pass, so it may grade
+(`--ui-local` for a UI ticket, which requires the local captures that `uiEvidence` in the main
+checkout's `.cenci/config.json` configures: `sources` defaults to `["gist"]` and `locales` to none;
+screen captures per configured locale, and gallery captures only when `gallery` is configured;
+when it is configured but the changed component has no gallery page, an
+`Evidence: no gallery page: <reason>` line instead; a
+diff-only review of a UI ticket fails). Pass the reviewer the resolved `uiEvidence` sources and
+locales. Tell the reviewer this is the pre-PR pass, so it may grade
 a row `pending-pr` only when its own text names a proof source that exists only after the PR opens
 (CI, the PR head, the PR body or description, the PR's checks); with `--allow-pending-pr` such a
 row never blocks, never starts a fix round and is printed as a `pending-pr:` line, and the full
@@ -728,8 +733,16 @@ and open the PR with a `## Size` section carrying its
 `; generated: …` suffix, `**Generated ceiling exceeded**` line and `Generated globs matched:`
 line when globs were passed, plus a `- [ ] Size: generated ceiling exceeded — must be split`
 checklist line on `generated=exceeds`) and an `## Acceptance`
-section carrying the acceptance table and verdict (for a UI ticket, add the gist evidence
-lines after the upload and re-run the verdict with `--ui --allow-pending-pr`), followed, when the verdict output
+section carrying the acceptance table and verdict (for a UI ticket, add after the upload the
+evidence lines that `uiEvidence` in the main checkout's `.cenci/config.json` configures: one gist
+line per configured locale, or one without a locale when none is configured, and gallery lines only
+when `gallery` is configured and gallery captures were uploaded; keep an existing
+`Evidence: no gallery page:` line and add no gallery line beside it; then re-run the verdict with
+`--ui --allow-pending-pr`;
+on exit 2 of that re-run, do not overwrite `$RUN_DIR/acceptance-verdict.txt` (stdout is empty) and
+do not publish: stop and report the script's stderr, and that stop runs `checkpoint.mjs block` at
+`pr` and the **Goal lifecycle** stop step; on exit 0 or 1, overwrite that file with the full
+output), followed, when the verdict output
 carries `pending-pr:` lines, by a `### Pending PR-time items` list with one line per pending row:
 `- [ ] PR-time (pending): <n> <item> — verify on this PR before merge`
 and a `## Checklist` line

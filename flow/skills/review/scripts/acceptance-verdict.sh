@@ -26,15 +26,32 @@
 # a pending-pr row is malformed: /cenci:review PR mode and parent closure never
 # pass the flag, so they grade every row for real.
 #
-# UI evidence (Velka: a UI ticket's acceptance evidence is the gallery and the
-# secret-gist screenshots, each in en-US and it-IT; a diff-only acceptance
-# review of a UI ticket is a failure). The table file carries evidence lines
-# of the form `Evidence: <source> <locale>: <path-or-url>`:
-#   --ui        requires all four of: gallery en-US, gallery it-IT, gist en-US, gist it-IT
-#   --ui-local  requires all four of: gallery en-US, gallery it-IT, capture en-US, capture it-IT
-#               (the pre-gist form the pipeline uses at Phase 6 + 7, before Phase 9
-#               has uploaded the gist; Phase 9 re-runs with --ui after the upload)
-# Pending rows never mask missing UI evidence.
+# UI evidence (a diff-only acceptance review of a UI ticket is a failure). The
+# table file carries evidence lines of the form
+# `Evidence: <source> <locale>: <path-or-url>` (` <locale>` may be left out when
+# no locales are configured).
+#
+# What is required comes from the optional `uiEvidence` object in the MAIN
+# checkout's .cenci/config.json, found through `git rev-parse --git-common-dir`,
+# so a feature worktree cannot relax its own rule:
+#   uiEvidence.sources  array of "gist" / "gallery"; must include "gist".
+#                       Default ["gist"].
+#   uiEvidence.locales  array of locales (letters, digits, hyphens). Default none.
+# No config file, or no `uiEvidence` key, means the defaults. Any key in
+# `uiEvidence` other than `sources` and `locales` exits 2, so a misspelled key
+# cannot silently drop the gallery requirement.
+#
+#   --ui        requires every configured source, once per configured locale
+#               (once, with or without a locale, when none is configured)
+#   --ui-local  the same with `capture` in place of `gist` (the pre-gist form
+#               the pipeline uses at Phase 6 + 7, before Phase 9 has uploaded
+#               the gist; Phase 9 re-runs with --ui after the upload)
+#
+# With `gallery` configured, one `Evidence: no gallery page: <reason>` line with
+# a non-blank reason replaces the gallery lines. It is ignored when any
+# `Evidence: gallery` line is present, and never replaces gist or capture lines.
+# Pending rows never mask missing UI evidence. Without --ui / --ui-local the
+# config is never read.
 #
 # Output (stdout, always one line first):
 #   covered=<n> partial=<n> missing=<n> unrequested=<n> verdict=pass|fail
@@ -50,7 +67,10 @@
 # evidence under --ui/--ui-local); 2 malformed (unreadable file, zero rows,
 # a status outside the allowed values, a pending-pr row without the flag, with
 # a bad Proof cell, or of Kind unrequested, or a bad flag -- fail closed, never
-# a pass).
+# a pass). Under --ui/--ui-local also: missing jq, no main checkout at <main>/.git
+# (outside a git repository, a submodule, a separate git dir, a bare layout,
+# including a core.bare repository at <dir>/.git and its linked worktrees), or an
+# unusable config or `uiEvidence` value.
 set -uo pipefail
 
 die() { echo "acceptance-verdict.sh: $*" >&2; exit 2; }
@@ -118,18 +138,108 @@ done < "${TABLE}"
 
 [[ "${rows}" -gt 0 ]] || die "zero item rows parsed from ${TABLE} -- an empty review is not a pass"
 
+# resolve_ui_evidence: sets UI_GALLERY (0|1) and UI_LOCALES (space-separated,
+# possibly empty) from the main checkout's config. Call it in this shell, never
+# in a command substitution, so that die exits the script.
+resolve_ui_evidence() {
+  local common bare config_dir config out rest
+  UI_GALLERY=0; UI_LOCALES=""
+  command -v jq >/dev/null 2>&1 || die "jq is required to read .cenci/config.json but was not found on PATH"
+  common="$(git rev-parse --path-format=absolute --git-common-dir)" \
+    || die "cannot locate the main checkout for .cenci/config.json: git rev-parse failed"
+  [[ "${common}" == /*/.git && -d "${common}" && ! -L "${common}" ]] \
+    || die "cannot locate the main checkout for .cenci/config.json: the git common directory is not <main>/.git"
+  # A bare repository at <dir>/.git passes the shape check but has no main
+  # checkout. Exit 1 means core.bare is unset, which is not an error.
+  bare="$(git --git-dir="${common}" config --bool core.bare)"
+  case $? in
+    0) [[ "${bare}" == "false" ]] || die "cannot locate the main checkout for .cenci/config.json: this is a bare repository" ;;
+    1) ;;
+    *) die "cannot locate the main checkout for .cenci/config.json: git config failed to read core.bare" ;;
+  esac
+  config_dir="${common%/.git}/.cenci"
+  config="${config_dir}/config.json"
+  # Only a truly absent file means the defaults.
+  if [[ -e "${config_dir}" || -L "${config_dir}" ]]; then
+    [[ -d "${config_dir}" && -x "${config_dir}" ]] || die "${config_dir} is not a searchable directory"
+  fi
+  [[ -e "${config}" || -L "${config}" ]] || return 0
+  [[ -f "${config}" && -r "${config}" ]] || die "cannot read ${config}"
+  # One line out of jq: `ok <gallery 0|1> <locales>` or `error: <message>`.
+  # Messages never carry a configured key or value.
+  out="$(jq -rs '
+    def check:
+      if length != 1 or (.[0] | type) != "object" then "error: config.json must contain exactly one JSON object"
+      else .[0]
+        | (if has("uiEvidence") then .uiEvidence else {} end)
+        | if type != "object" then "error: uiEvidence must be an object"
+          elif (keys - ["locales", "sources"]) != [] then "error: uiEvidence has an unknown key (allowed: sources, locales)"
+          else
+            (if has("sources") then .sources else ["gist"] end) as $sources
+            | (if has("locales") then .locales else [] end) as $locales
+            | if ($sources | type) != "array" then "error: uiEvidence.sources must be an array"
+              elif ($sources | all(.[]; . == "gist" or . == "gallery") | not) then "error: uiEvidence.sources accepts only gist and gallery"
+              elif ($sources | any(.[]; . == "gist") | not) then "error: uiEvidence.sources must include gist"
+              elif ($locales | type) != "array" then "error: uiEvidence.locales must be an array"
+              elif ($locales | all(.[]; type == "string" and . != "" and (test("[^A-Za-z0-9-]") | not)) | not) then "error: uiEvidence.locales entries must be letters, digits and hyphens"
+              else "ok \(if ($sources | any(.[]; . == "gallery")) then 1 else 0 end) \($locales | join(" "))"
+              end
+          end
+      end;
+    check
+  ' "${config}" 2>/dev/null)" || die "failed to parse ${config} as JSON"
+  case "${out}" in
+    "ok "*) ;;
+    "error: "*) die "${out#error: } (${config})" ;;
+    *) die "failed to read ${config}" ;;
+  esac
+  rest="${out#ok }"
+  UI_GALLERY="${rest%% *}"
+  UI_LOCALES="${rest#* }"
+}
+
+# has_line <ERE>: 0 when the table has a matching line, 1 when it has none. A
+# grep failure dies: read as "no gallery line", it would waive gallery evidence.
+has_line() {
+  grep -qE -- "$1" "${TABLE}"
+  case $? in
+    0) return 0 ;;
+    1) return 1 ;;
+    *) die "could not search ${TABLE} for UI evidence" ;;
+  esac
+}
+
+# require_evidence <source>: records each configured locale of <source> that
+# has no evidence line.
+require_evidence() {
+  local source="$1" locale
+  if [[ -z "${UI_LOCALES}" ]]; then
+    has_line "^Evidence: ${source}( [A-Za-z0-9-]+)?: [^[:space:]]+" \
+      || UI_MISSING+=("ui-evidence-missing: ${source}")
+    return
+  fi
+  # Unquoted on purpose: validated locales hold no whitespace or glob characters.
+  for locale in ${UI_LOCALES}; do
+    has_line "^Evidence: ${source} ${locale}: [^[:space:]]+" \
+      || UI_MISSING+=("ui-evidence-missing: ${source} ${locale}")
+  done
+}
+
 UI_MISSING=()
 if [[ -n "${MODE}" ]]; then
-  if [[ "${MODE}" == "--ui" ]]; then
-    required=("gallery en-US" "gallery it-IT" "gist en-US" "gist it-IT")
-  else
-    required=("gallery en-US" "gallery it-IT" "capture en-US" "capture it-IT")
-  fi
-  for req in "${required[@]}"; do
-    if ! grep -qE "^Evidence: ${req}: [^[:space:]]+" "${TABLE}"; then
-      UI_MISSING+=("ui-evidence-missing: ${req}")
+  resolve_ui_evidence
+  if [[ "${UI_GALLERY}" -eq 1 ]]; then
+    # A reasoned no-page line stands in for the gallery lines only while no
+    # gallery line is present.
+    if ! has_line '^Evidence: no gallery page: [[:space:]]*[^[:space:]]' || has_line '^Evidence: gallery[ :]'; then
+      require_evidence gallery
     fi
-  done
+  fi
+  if [[ "${MODE}" == "--ui" ]]; then
+    require_evidence gist
+  else
+    require_evidence capture
+  fi
 fi
 
 verdict=pass

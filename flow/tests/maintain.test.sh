@@ -1386,6 +1386,38 @@ run_check "${ROOT}"
 assert_has_result "config-examples" "fail" "case26e-3 generatedPaths given as a string instead of an array of strings fails"
 rm -rf "${ROOT}"
 
+# 26e-4 (#2032). uiEvidence.sources and uiEvidence.locales are registered
+# array-of-strings keys under the top-level uiEvidence object: valid arrays pass
+# config-examples, a bare string for either field is a config-schema finding.
+ROOT="$(mktemp -d)"
+setup_base "${ROOT}"
+mkdir -p "${ROOT}/docs"
+write_ui_evidence_example() { # <sources json> <locales json>
+  cat > "${ROOT}/docs/ui-evidence.md" <<EOF
+# UI evidence
+
+\`\`\`json
+{
+  "uiEvidence": {
+    "sources": $1,
+    "locales": $2
+  }
+}
+\`\`\`
+EOF
+}
+write_ui_evidence_example '["gallery", "gist"]' '["en-US", "it-IT"]'
+run_check "${ROOT}"
+n_ce_fail="$(count_results "config-examples" "fail")"
+is_eq0 "${n_ce_fail}" || fail "case26e-4: valid uiEvidence arrays must not fail config-examples (got ${n_ce_fail})"
+write_ui_evidence_example '"gist"' '["en-US", "it-IT"]'
+run_check "${ROOT}"
+assert_has_result "config-examples" "fail" "case26e-4 uiEvidence.sources given as a string instead of an array of strings fails"
+write_ui_evidence_example '["gallery", "gist"]' '"en-US"'
+run_check "${ROOT}"
+assert_has_result "config-examples" "fail" "case26e-4 uiEvidence.locales given as a string instead of an array of strings fails"
+rm -rf "${ROOT}"
+
 # 26f. playwrightCli is a configure-owned optional boolean.
 ROOT="$(mktemp -d)"
 setup_base "${ROOT}"

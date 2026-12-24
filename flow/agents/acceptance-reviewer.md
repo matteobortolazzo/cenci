@@ -79,13 +79,24 @@ diff. A reviewer who reads the diff first grades what was built; you grade what 
      Never assign it because local proof is slow, inconvenient or simply absent. When in doubt, it is not `pending-pr`.
 4. **UI tickets need visual evidence.** When the ticket is UI work (`isUiTicket`, the
    `ui:visual-check`/`Browser` labels, or a `### Design Direction` section), the review
-   requires the **gallery** screenshots and the PR's **secret-gist** screenshots, each in
-   **`en-US` and `it-IT`**. Emit one `Evidence:` line per capture you verified (format below).
-   A UI ticket reviewed from the diff alone, or with a locale or source missing, is a
+   requires screenshots. The required sources and locales come from `uiEvidence`: use the values the delegation passes, or read `uiEvidence` from the main checkout's `.cenci/config.json` (the checkout that contains `.worktrees/`, never a feature worktree's copy).
+   `sources` defaults to `["gist"]` and `locales` to none, also when there is no config file or no key.
+   `gist` means the PR's **secret-gist** screenshots and is always required; `gallery` means screenshots of the component gallery page.
+   Each configured source is required once per configured locale, or once when no locale is configured.
+   Emit one `Evidence:` line per capture you verified (format below).
+   A UI ticket reviewed from the diff alone, or with a required locale or source missing, is a
    **failure** — say so in the verdict line and list the missing captures; never mark a visual
    item `covered` from code.
+
+   **No gallery page.** When `gallery` is configured and the gallery has no page for the changed component, write `Evidence: no gallery page: <reason>` in place of the gallery lines.
+   Write it only after you have searched the gallery itself (`AGENTS.md`'s `## UI Conventions` says where it is).
+   Its reason names the changed component and where you searched, using repo-relative paths and identifiers only.
+   Gallery lines take precedence: when any changed component has a gallery page, the gallery captures are required and you write no such line.
+   It never replaces a gist or capture line.
+   The no-page line never covers an item that itself asks for a gallery page:
+   that item stays its own row, graded `partial` or `missing`.
 5. **Verdict.** `pass` when every row other than `unrequested` and (pre-PR pass only) `pending-pr` is `covered`
-   and, for UI tickets, all four evidence lines are present; otherwise `fail`. The caller runs
+   and, for UI tickets, every required evidence line (or the no-page line in place of the gallery lines) is present; otherwise `fail`. The caller runs
    `skills/review/scripts/acceptance-verdict.sh` over your table, so keep the exact shape
    below — the script, not your prose, is what gates the pipeline.
 
@@ -109,10 +120,8 @@ diff. A reviewer who reads the diff first grades what was built; you grade what 
 | 6 | acceptance criterion | <item naming CI or the PR body> | pending-pr | pr-time: "<phrase copied verbatim from the Item cell>" |
 | 7 | acceptance criterion | <item with a decided evidence entry, original wording> | covered | decided-evidence: `tests/api.test.sh::maps the failure to 503` |
 
-Evidence: gallery en-US: <path or URL>
-Evidence: gallery it-IT: <path or URL>
-Evidence: gist en-US: <URL>
-Evidence: gist it-IT: <URL>
+Evidence: gallery <locale>: <path or URL>
+Evidence: gist <locale>: <URL>
 
 ### Verdict
 pass | fail — <one line: counts, and for a fail the blocking rows or the missing UI evidence>
@@ -121,8 +130,10 @@ pass | fail — <one line: counts, and for a fail the blocking rows or the missi
 `Kind` is one of `acceptance criterion`, `edge case`, `verification step`, `documentation item`,
 `boundary`, `unrequested`. `Status` is exactly one of `covered`, `partial`, `missing`,
 `unrequested`, or (pre-PR pass only) `pending-pr`. In the pipeline's pre-gist pass (Phase 6 + 7,
-before the gist exists) write the local capture paths as `Evidence: capture en-US: <path>` / `Evidence: capture it-IT: <path>`
-instead of the two `gist` lines; Phase 9 adds the gist lines after the upload. Omit the
+before the gist exists) write the local capture paths as `Evidence: capture <locale>: <path>`
+instead of the `gist` lines; Phase 9 adds the gist lines after the upload. Write one line per
+configured locale; with no locales configured, leave ` <locale>` out (`Evidence: gist: <URL>`).
+Write `gallery` lines only when `gallery` is configured. Omit the
 `Evidence:` lines entirely for a non-UI ticket. Keep every proof citation to repo-relative paths,
 test names, section anchors, or gist URLs — never file contents, configuration values, or command
 output (the table is embedded in the PR body and posted on the parent ticket).

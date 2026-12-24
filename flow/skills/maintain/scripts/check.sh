@@ -2276,6 +2276,8 @@ CONFIG_SCHEMA=(
   'security|object' 'security.sensitivePaths|array' 'security.sensitivePaths[]|string'
   'security.sensitivePathExemptions|array' 'security.sensitivePathExemptions[]|string'
   'sizing|object' 'sizing.generatedPaths|array' 'sizing.generatedPaths[]|string'
+  'uiEvidence|object' 'uiEvidence.sources|array' 'uiEvidence.sources[]|string'
+  'uiEvidence.locales|array' 'uiEvidence.locales[]|string'
   'maintenance|object' 'maintenance.enabled|boolean'
   'maintenance.checkDuringImplement|boolean' 'maintenance.remindAfterDays|number'
   'maintenance.generatedDocs|boolean'

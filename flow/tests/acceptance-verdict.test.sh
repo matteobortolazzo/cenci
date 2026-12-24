@@ -8,8 +8,9 @@
 #   2 a missing item -> fail, exit 1, `blocking:` names it (blocks the pipeline)
 #   3 a partial item -> fail, exit 1
 #   4 unrequested rows never block on their own
-#   5 UI evidence: --ui requires gallery+gist in en-US and it-IT; --ui-local
-#     requires gallery+capture; a diff-only UI review fails
+#   5 UI evidence under the configured value uiEvidence = gallery+gist in
+#     en-US and it-IT: --ui requires gallery+gist; --ui-local requires
+#     gallery+capture; a diff-only UI review fails
 #   6 malformed: unknown status / zero rows / unreadable -> exit 2 (never a pass)
 #   7 --allow-pending-pr: pending-pr rows are listed, never blocking; a table of
 #     only pending-pr rows passes
@@ -21,6 +22,24 @@
 #     verbatim (fixed-string) substring of the Item cell; an unrequested pending-pr row is malformed
 #  12 pending-pr rows never mask missing UI evidence
 #  13 acceptance-reviewer.md and both Codex role files carry the pending-pr vocabulary
+#     (both role files also state the configured UI evidence rule)
+#  14 `Evidence: no gallery page: <reason>` replaces the gallery lines
+#  15 gist lines alone never satisfy a configured gallery
+#  16 a blank no-page reason does not count
+#  17 the no-page line is ignored when any gallery line is present
+#  18 the no-page line never replaces gist or capture evidence
+#  19 with locales configured, a locale-less line satisfies none of them
+#  20 no key, no config file, or nothing configured: one gist or capture line
+#  21 an omitted field takes its default
+#  22 a linked worktree cannot relax the main checkout's rule
+#  23 a malformed config or uiEvidence shape (unknown keys included) -> exit 2
+#  24 an unusable config path, a git common dir that is not <main>/.git or a bare
+#     repository -> exit 2
+#  25 outside a git repository -> exit 2 under a UI flag
+#  26 without a UI flag the config is never read
+#
+# The script reads uiEvidence from the main checkout of the repository it runs
+# in, so every case runs inside a throwaway fixture repository under ${T}.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || { echo "acceptance-verdict.test.sh: failed to resolve script directory." >&2; exit 2; }
@@ -38,6 +57,24 @@ trap 'rm -rf "${T}"' EXIT
 
 header='| # | Kind | Item | Status | Proof |
 |---|---|---|---|---|'
+
+# --- fixture repositories -------------------------------------------------------
+# Git discovery must stop at ${T}, and nothing inherited may redirect it.
+export GIT_CEILING_DIRECTORIES="${T}"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+die_setup() { echo "acceptance-verdict.test.sh: fixture setup failed: $1" >&2; exit 2; }
+write_config() { # <fixture> <config text>
+  mkdir -p "${T}/$1/.cenci" || die_setup "mkdir $1/.cenci"
+  printf '%s\n' "$2" > "${T}/$1/.cenci/config.json" || die_setup "write $1 config"
+}
+mkrepo() { # <fixture> [<config text>]
+  git init -q "${T}/$1" || die_setup "git init $1"
+  if [[ $# -ge 2 ]]; then write_config "$1" "$2"; fi
+}
+VELKA_UI='{ "uiEvidence": { "sources": ["gallery", "gist"], "locales": ["en-US", "it-IT"] } }'
+mkrepo velka "${VELKA_UI}"
+# Cases 1-13 run under Velka's configured value.
+cd "${T}/velka" || die_setup "cd velka"
 
 # --- 1. full coverage passes ---------------------------------------------------
 printf '%s\n| 1 | acceptance criterion | GET returns 200 | covered | tests/api.test.sh::returns 200 |\n| 2 | edge case | empty list placeholder | covered | ui/list.spec.ts::empty |\n' "${header}" > "${T}/pass.md"
@@ -256,8 +293,237 @@ for role in "${ROLE_TEMPLATE}" "${INSTALLED_ROLE}"; do
   assert_file_has "${role}" 'pr-time: \"<phrase>\"' "case13o ${role##*/} carries the Proof-cell prefix"
   assert_file_has "${role}" 'verbatim' "case13p ${role##*/} carries the verbatim phrase rule"
   assert_file_has "${role}" 'PR head' "case13q ${role##*/} names the PR-only proof sources"
+  assert_file_has "${role}" 'uiEvidence' "case13s ${role} takes sources and locales from uiEvidence"
+  assert_file_has "${role}" 'no gallery page' "case13t ${role} states the no-page line"
 done
 cmp -s "${ROLE_TEMPLATE}" "${INSTALLED_ROLE}" || fail "case13r the two Codex role files are byte-identical"
+
+# --- configured UI evidence: helpers ---------------------------------------------
+SUMMARY_PASS="covered=2 partial=0 missing=0 unrequested=0 verdict=pass"
+SUMMARY_FAIL="covered=2 partial=0 missing=0 unrequested=0 verdict=fail"
+
+run_in() { # <fixture dir under T> <script args...> -> OUT, ERR, rc
+  local dir="${T}/$1"; shift
+  [[ -d "${dir}" ]] || die_setup "no fixture directory ${dir}"
+  OUT="$(cd "${dir}" && bash "${SCRIPT}" "$@" 2>"${T}/err")"; rc=$?
+  ERR="$(cat "${T}/err")"
+}
+
+with_evidence() { # [<evidence line>...] -> ${T}/ev.md: the passing table plus the lines
+  cat "${T}/pass.md" > "${T}/ev.md" || die_setup "write ev.md"
+  if [[ $# -gt 0 ]]; then printf '%s\n' "$@" >> "${T}/ev.md"; fi
+}
+
+# expect_verdict <label> <fixture> <--ui|--ui-local> [<missing requirement>...]
+# Grades ${T}/ev.md. The whole output is compared (missing lines in any order),
+# so a requirement nobody configured is as much a failure as a dropped one.
+expect_verdict() {
+  local label="$1" fixture="$2" mode="$3" summary="${SUMMARY_PASS}" code=0 expected actual req
+  shift 3
+  if [[ $# -gt 0 ]]; then summary="${SUMMARY_FAIL}"; code=1; fi
+  run_in "${fixture}" "${T}/ev.md" "${mode}"
+  assert_eq "${rc}" "${code}" "${label} exit"
+  assert_eq "$(printf '%s\n' "${OUT}" | head -n 1)" "${summary}" "${label} summary line"
+  expected="$({ printf '%s\n' "${summary}"; for req in "$@"; do printf 'ui-evidence-missing: %s\n' "${req}"; done; } | LC_ALL=C sort)"
+  actual="$(printf '%s\n' "${OUT}" | LC_ALL=C sort)"
+  assert_eq "${actual}" "${expected}" "${label} output"
+}
+
+GIST_EN='Evidence: gist en-US: https://gist.example/list-en-US.png'
+GIST_IT='Evidence: gist it-IT: https://gist.example/list-it-IT.png'
+CAP_EN='Evidence: capture en-US: /tmp/s/list-en-US.png'
+CAP_IT='Evidence: capture it-IT: /tmp/s/list-it-IT.png'
+GAL_EN='Evidence: gallery en-US: /tmp/s/gallery-en-US.png'
+GAL_IT='Evidence: gallery it-IT: /tmp/s/gallery-it-IT.png'
+NOPAGE='Evidence: no gallery page: LoginForm has no page; searched src/gallery'
+
+# --- 14. a reasoned no-page line replaces the gallery lines ------------------------
+with_evidence "${NOPAGE}" "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case14a no-page under --ui" velka --ui
+with_evidence "${NOPAGE}" "${CAP_EN}" "${CAP_IT}"
+expect_verdict "case14b no-page under --ui-local" velka --ui-local
+
+# --- 15. neither gallery lines nor a no-page line ----------------------------------
+with_evidence "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case15 gist only" velka --ui "gallery en-US" "gallery it-IT"
+
+# --- 16. a blank reason does not count ---------------------------------------------
+for blank in "" " " "     " $'\t' $' \t '; do
+  with_evidence "Evidence: no gallery page:${blank}" "${GIST_EN}" "${GIST_IT}"
+  expect_verdict "case16a blank reason [${blank}]" velka --ui "gallery en-US" "gallery it-IT"
+  with_evidence "Evidence: no gallery page:${blank}" "${CAP_EN}" "${CAP_IT}"
+  expect_verdict "case16b blank reason [${blank}] --ui-local" velka --ui-local "gallery en-US" "gallery it-IT"
+done
+
+# --- 17. any gallery line voids the no-page line -----------------------------------
+with_evidence "${NOPAGE}" "${GAL_EN}" "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case17a one gallery locale" velka --ui "gallery it-IT"
+with_evidence "${NOPAGE}" 'Evidence: gallery fr-FR: /tmp/s/g.png' "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case17b unconfigured gallery locale" velka --ui "gallery en-US" "gallery it-IT"
+with_evidence "${NOPAGE}" 'Evidence: gallery en-US:' "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case17c gallery line with an empty path" velka --ui "gallery en-US" "gallery it-IT"
+
+# --- 18. the no-page line is not screenshot evidence -------------------------------
+with_evidence "${NOPAGE}"
+expect_verdict "case18a no gist lines" velka --ui "gist en-US" "gist it-IT"
+expect_verdict "case18b no capture lines" velka --ui-local "capture en-US" "capture it-IT"
+with_evidence "${NOPAGE}" "${GIST_EN}"
+expect_verdict "case18c one gist locale" velka --ui "gist it-IT"
+
+# --- 19. with locales configured, a locale-less line satisfies none -----------------
+with_evidence "${GAL_EN}" "${GAL_IT}" 'Evidence: gist: https://gist.example/a'
+expect_verdict "case19a locale-less gist" velka --ui "gist en-US" "gist it-IT"
+with_evidence "${GAL_EN}" "${GAL_IT}" 'Evidence: capture: /tmp/s/a.png'
+expect_verdict "case19b locale-less capture" velka --ui-local "capture en-US" "capture it-IT"
+with_evidence 'Evidence: gallery: /tmp/s/g.png' "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case19c locale-less gallery" velka --ui "gallery en-US" "gallery it-IT"
+
+# --- 20. nothing configured: one gist or capture line, no gallery, no locale -------
+mkrepo nokey '{ "configVersion": "1.0.0" }'
+mkrepo noconfig
+mkrepo emptyobject '{ "uiEvidence": {} }'
+mkrepo emptylocales '{ "uiEvidence": { "sources": ["gist"], "locales": [] } }'
+for fx in nokey noconfig emptyobject emptylocales; do
+  with_evidence 'Evidence: gist: https://gist.example/a'
+  expect_verdict "case20a ${fx} gist line" "${fx}" --ui
+  with_evidence
+  expect_verdict "case20b ${fx} no evidence" "${fx}" --ui "gist"
+  expect_verdict "case20c ${fx} no evidence --ui-local" "${fx}" --ui-local "capture"
+  with_evidence 'Evidence: capture: /tmp/s/a.png'
+  expect_verdict "case20d ${fx} capture line" "${fx}" --ui-local
+  expect_verdict "case20e ${fx} a capture is not gist evidence" "${fx}" --ui "gist"
+  with_evidence 'Evidence: gist en-US: https://gist.example/a'
+  expect_verdict "case20f ${fx} gist line with a locale" "${fx}" --ui
+  with_evidence 'Evidence: capture en-US: /tmp/s/a.png'
+  expect_verdict "case20g ${fx} capture line with a locale" "${fx}" --ui-local
+  with_evidence 'Evidence: gist: '
+  expect_verdict "case20h ${fx} gist line with no value" "${fx}" --ui "gist"
+done
+
+# --- 21. an omitted field takes its default ----------------------------------------
+mkrepo nolocales '{ "uiEvidence": { "sources": ["gallery", "gist"] } }'
+with_evidence 'Evidence: gallery: /tmp/s/g.png' 'Evidence: gist: https://gist.example/a'
+expect_verdict "case21a one gallery line" nolocales --ui
+with_evidence "${NOPAGE}" 'Evidence: gist: https://gist.example/a'
+expect_verdict "case21b one no-page line" nolocales --ui
+with_evidence 'Evidence: gist: https://gist.example/a'
+expect_verdict "case21c neither" nolocales --ui "gallery"
+with_evidence "${GAL_EN}" "${GIST_EN}"
+expect_verdict "case21d lines that carry a locale" nolocales --ui
+with_evidence "${NOPAGE}" 'Evidence: capture: /tmp/s/a.png'
+expect_verdict "case21e no-page --ui-local" nolocales --ui-local
+with_evidence 'Evidence: capture: /tmp/s/a.png'
+expect_verdict "case21f neither --ui-local" nolocales --ui-local "gallery"
+mkrepo nosources '{ "uiEvidence": { "locales": ["de-DE"] } }'
+with_evidence 'Evidence: gist de-DE: https://gist.example/a'
+expect_verdict "case21g configured locale, default sources" nosources --ui
+with_evidence "${GIST_EN}"
+expect_verdict "case21h another locale does not count" nosources --ui "gist de-DE"
+
+# --- 22. a linked worktree cannot relax the rule ------------------------------------
+mkrepo wtmain '{ "uiEvidence": { "sources": ["gallery", "gist"], "locales": ["de-DE"] } }'
+git -C "${T}/wtmain" add .cenci/config.json || die_setup "git add wtmain"
+git -C "${T}/wtmain" -c user.email=test@example.com -c user.name=Test -c commit.gpgsign=false commit -q -m seed || die_setup "commit wtmain"
+git -C "${T}/wtmain" worktree add -q "${T}/wtmain/.worktrees/wt" -b wt || die_setup "worktree add"
+write_config wtmain/.worktrees/wt '{ "uiEvidence": { "sources": ["gist"], "locales": ["de-DE"] } }'
+with_evidence 'Evidence: gist de-DE: https://gist.example/a'
+expect_verdict "case22 main checkout's rule applies" wtmain/.worktrees/wt --ui "gallery de-DE"
+
+# --- 23. a malformed config fails closed --------------------------------------------
+# expect_config_error <label> <fixture> <needle>: both UI modes exit 2 with no
+# verdict and name <needle> without echoing a configured value (SENTINEL). The
+# tables carry all of Velka's evidence, so a fail-open would show as exit 0.
+expect_config_error() {
+  local label="$1" fixture="$2" needle="$3" pair table mode
+  [[ -n "${needle}" ]] || { fail "${label}: empty needle"; return; }
+  for pair in "ui-four:--ui" "ui-local:--ui-local"; do
+    table="${pair%%:*}"; mode="${pair#*:}"
+    run_in "${fixture}" "${T}/${table}.md" "${mode}"
+    assert_eq "${rc}" "2" "${label} ${mode} exit"
+    assert_eq "${OUT}" "" "${label} ${mode} prints no verdict"
+    assert_contains "${ERR}" "${needle}" "${label} ${mode} message"
+    assert_not_contains "${ERR}" "SENTINEL" "${label} ${mode} message never echoes a value"
+  done
+}
+mkrepo bad '{}'
+# <label>~<needle>~<config file text>
+while IFS='~' read -r label needle config; do
+  write_config bad "${config}"
+  expect_config_error "case23 ${label}" bad "${needle}"
+done <<'ROWS'
+invalid-json~config.json~{"uiEvidence": {"sources": ["SENTINEL"]
+empty-file~config.json~
+two-documents~config.json~{} {}
+array-file~config.json~["SENTINEL"]
+string-file~config.json~"SENTINEL"
+null-file~config.json~null
+uiEvidence-string~uiEvidence~{"uiEvidence": "SENTINEL"}
+uiEvidence-array~uiEvidence~{"uiEvidence": ["SENTINEL"]}
+uiEvidence-null~uiEvidence~{"uiEvidence": null}
+sources-string~uiEvidence.sources~{"uiEvidence": {"sources": "SENTINEL"}}
+sources-object~uiEvidence.sources~{"uiEvidence": {"sources": {"gist": "SENTINEL"}}}
+sources-null~uiEvidence.sources~{"uiEvidence": {"sources": null}}
+sources-unknown-name~uiEvidence.sources~{"uiEvidence": {"sources": ["gist", "SENTINEL"]}}
+sources-non-string~uiEvidence.sources~{"uiEvidence": {"sources": ["gist", 1]}}
+sources-without-gist~uiEvidence.sources~{"uiEvidence": {"sources": ["gallery"]}}
+sources-empty~uiEvidence.sources~{"uiEvidence": {"sources": []}}
+locales-string~uiEvidence.locales~{"uiEvidence": {"locales": "SENTINEL"}}
+locales-null~uiEvidence.locales~{"uiEvidence": {"locales": null}}
+locale-underscore~uiEvidence.locales~{"uiEvidence": {"locales": ["SENTINEL_US"]}}
+locale-space~uiEvidence.locales~{"uiEvidence": {"locales": ["SENTINEL US"]}}
+locale-empty~uiEvidence.locales~{"uiEvidence": {"locales": [""]}}
+locale-trailing-newline~uiEvidence.locales~{"uiEvidence": {"locales": ["SENTINEL\n"]}}
+locale-regex~uiEvidence.locales~{"uiEvidence": {"locales": [".*"]}}
+locale-non-string~uiEvidence.locales~{"uiEvidence": {"locales": [1]}}
+unknown-key-misspelled-sources~uiEvidence~{"uiEvidence": {"source": ["SENTINEL", "gist"]}}
+unknown-key-beside-valid-ones~uiEvidence~{"uiEvidence": {"sources": ["gist"], "locale": ["SENTINEL"]}}
+ROWS
+
+# --- 24. an unusable config path, or no <main>/.git, fails closed -------------------
+# Directory, dangling-symlink and ENOTDIR levers hold under root; chmod would not.
+mkrepo cfgdir
+mkdir -p "${T}/cfgdir/.cenci/config.json" || die_setup "cfgdir"
+expect_config_error "case24a config.json is a directory" cfgdir "config.json"
+mkrepo dangling
+mkdir -p "${T}/dangling/.cenci" || die_setup "dangling"
+ln -s "${T}/nowhere" "${T}/dangling/.cenci/config.json" || die_setup "dangling link"
+expect_config_error "case24b config.json is a dangling symlink" dangling "config.json"
+mkrepo cencifile
+printf 'not a directory\n' > "${T}/cencifile/.cenci" || die_setup "cencifile"
+expect_config_error "case24c .cenci is not a directory" cencifile ".cenci"
+git init -q --separate-git-dir="${T}/separate-store.git" "${T}/separate" || die_setup "separate git dir"
+write_config separate "${VELKA_UI}"
+expect_config_error "case24d git common dir is not <main>/.git" separate "acceptance-verdict.sh:"
+# A bare repository at <dir>/.git has the <main>/.git shape but no main checkout,
+# so it would silently fall back to the defaults.
+mkrepo barelayout
+git -C "${T}/barelayout" -c user.email=test@example.com -c user.name=Test -c commit.gpgsign=false commit -q --allow-empty -m seed || die_setup "commit barelayout"
+git -C "${T}/barelayout" worktree add -q "${T}/barelayout/wt" -b wt || die_setup "worktree add barelayout"
+git -C "${T}/barelayout" config core.bare true || die_setup "set core.bare"
+expect_config_error "case24e bare repository at <dir>/.git" barelayout "bare repository"
+expect_config_error "case24f linked worktree of a bare repository" barelayout/wt "bare repository"
+# `git config` exits 1 for an unset core.bare, which is not an error.
+mkrepo unsetbare "${VELKA_UI}"
+git -C "${T}/unsetbare" config --unset core.bare || die_setup "unset core.bare"
+with_evidence "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case24g unset core.bare reads the config" unsetbare --ui "gallery en-US" "gallery it-IT"
+
+# --- 25. outside a git repository ----------------------------------------------------
+write_config outside "${VELKA_UI}"
+if git -C "${T}/outside" rev-parse --git-dir >/dev/null 2>&1; then die_setup "outside is inside a repository"; fi
+expect_config_error "case25 outside a git repository" outside "acceptance-verdict.sh:"
+
+# --- 26. without a UI flag the config is never read ----------------------------------
+write_config bad '{"uiEvidence": '
+for fx in bad outside cencifile; do
+  for extra in "" "--allow-pending-pr"; do
+    # shellcheck disable=SC2086 -- an empty flag must expand to no argument
+    run_in "${fx}" "${T}/pass.md" ${extra}
+    assert_eq "${rc}" "0" "case26 ${fx} [${extra}] exit"
+    assert_eq "${OUT}" "${SUMMARY_PASS}" "case26 ${fx} [${extra}] stdout"
+    assert_eq "${ERR}" "" "case26 ${fx} [${extra}] no message"
+  done
+done
 
 echo "acceptance-verdict.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]
