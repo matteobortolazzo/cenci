@@ -840,7 +840,7 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	} else {
 		if s.PID > 0 {
 			if !processGone(s.PID) {
-				return 0, unverifiedPID(ErrSupervisorUnverified, s.PID, cleanPR)
+				return 0, unverifiedPID(ErrSupervisorUnverified, s.PID, repo, cleanPR)
 			}
 			gonePID = s.PID
 		}
@@ -897,9 +897,9 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 	_, exists, err := sup.stopCurrent(repo, pr, func(rec supervisionRecord) error {
 		owner = liveRecordedOwner(rec)
 		if owner.PID > 0 && !recordOwnerVerified(rec, pr) {
-			refusal = unverifiedPID(ErrSupervisorUnverified, owner.PID, pr)
+			refusal = unverifiedPID(ErrSupervisorUnverified, owner.PID, repo, pr)
 		} else {
-			refusal = blockingLock(lockPath, pr, owner.PID)
+			refusal = blockingLock(lockPath, repo, pr, owner.PID)
 		}
 		return refusal
 	})
@@ -907,7 +907,7 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 	case refusal != nil:
 		return false, refusal
 	case errors.Is(err, errSupervisionUnreadable):
-		return false, unreadableRecord(pr)
+		return false, unreadableRecord(repo, pr)
 	case err != nil:
 		// An unmarked record signals nothing, even if check had named an owner.
 		owner = procID{}
@@ -915,7 +915,7 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 			return false, e
 		}
 	case !exists:
-		if e := blockingLock(lockPath, pr, 0); e != nil {
+		if e := blockingLock(lockPath, repo, pr, 0); e != nil {
 			return false, e
 		}
 	}
@@ -967,7 +967,7 @@ func otherRecordedOwner(rec supervisionRecord, pr string, signalled int) (procID
 		return procID{}, nil
 	}
 	if !recordOwnerVerified(rec, pr) {
-		return owner, unverifiedPID(ErrStopFailed, owner.PID, pr)
+		return owner, unverifiedPID(ErrStopFailed, owner.PID, rec.Repo, pr)
 	}
 	return owner, nil
 }
@@ -991,14 +991,14 @@ func settledWithoutMark(sup *supervisionStore, repo, pr, lockPath string, markEr
 	var blocker string
 	switch {
 	case errors.Is(err, errSupervisionUnreadable):
-		return unreadableRecord(pr)
+		return unreadableRecord(repo, pr)
 	case err != nil:
 		blocker = "the record could not be read"
 	case exists && liveRecordedOwner(rec).PID > 0:
 		blocker = "the record names a live supervisor"
 	case exists && rec.State != supRefused && rec.State != supStopped:
 		blocker = "the record still shows an unfinished arm"
-	case blockingLock(lockPath, pr, 0) != nil:
+	case blockingLock(lockPath, repo, pr, 0) != nil:
 		blocker = "a supervisor lock blocks it"
 	default:
 		return nil
@@ -1051,14 +1051,14 @@ func stopFailed(err error) error {
 
 // unverifiedPID is the refusal to signal a live pid that is not the recorded
 // supervisor.
-func unverifiedPID(class error, pid int, pr string) error {
-	return &classifiedError{class: class, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; end it if it is a supervisor for this PR, otherwise wait for it to exit, then run `cenci babysit stop %s` again", pid, pr)}
+func unverifiedPID(class error, pid int, repo, pr string) error {
+	return &classifiedError{class: class, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; end it if it is the supervisor for PR #%s in %s, otherwise wait for it to exit, then run `cenci babysit stop %s` again", pid, pr, repo, pr)}
 }
 
 // unreadableRecord is the refusal for a record that could name a supervisor stop
 // cannot see.
-func unreadableRecord(pr string) error {
-	return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("the supervision record for PR #%s is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; make sure no `cenci babysit %[1]s` process is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop %[1]s` again", pr)}
+func unreadableRecord(repo, pr string) error {
+	return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("the supervision record for PR #%s is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; make sure no `cenci babysit %[1]s` process for %[2]s is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop %[1]s` again", pr, repo)}
 }
 
 // stoppedState is what `cenci babysit stop` leaves behind (#1472, Q&A 1): only the
@@ -1411,11 +1411,11 @@ func classifyLock(lockPath, pr string, allowed int) (exists bool, err error) {
 
 // blockingLock is classifyLock as a stop's refusal, with what to do next: a lock
 // that cannot be read is ErrStopFailed.
-func blockingLock(lockPath, pr string, allowed int) error {
+func blockingLock(lockPath, repo, pr string, allowed int) error {
 	_, err := classifyLock(lockPath, pr, allowed)
 	switch {
 	case errors.Is(err, ErrSupervisorUnverified):
-		return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("%v; end any `cenci babysit %[2]s` process still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop %[2]s` again", err, pr)}
+		return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("%v; end any `cenci babysit %[2]s` process for %[3]s still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop %[2]s` again", err, pr, repo)}
 	case err != nil:
 		return stopFailed(err)
 	}

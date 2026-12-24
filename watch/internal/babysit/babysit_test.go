@@ -9380,20 +9380,20 @@ func TestStop_ErrorsNameTheNextStep(t *testing.T) {
 		{"an unreadable record", func(t *testing.T, e *armEnv, _ string) string {
 			writeUnreadableRecord(t, e)
 			return "the supervision record for PR #42 is unreadable or untrusted, so a supervisor cannot be ruled out; nothing was stopped; " +
-				"make sure no `cenci babysit 42` process is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop 42` again"
+				"make sure no `cenci babysit 42` process for o/r is running, fix the owner and mode of the PR's supervision record and its directories or move the record aside, then run `cenci babysit stop 42` again"
 		}},
 		{"a blocking lock", func(t *testing.T, _ *armEnv, path string) string {
 			if err := os.WriteFile(path+".lock", nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			return "supervisor already running for PR #42 (); " +
-				"end any `cenci babysit 42` process still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
+				"end any `cenci babysit 42` process for o/r still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
 		}},
 		{"an unverified pid", func(t *testing.T, e *armEnv, _ string) string {
 			owner := startUnrelatedFixture(t)
 			seedRecordFor(t, e, supConfirmed, procOf(owner.pid))
 			return fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process; "+
-				"end it if it is a supervisor for this PR, otherwise wait for it to exit, then run `cenci babysit stop 42` again", owner.pid)
+				"end it if it is the supervisor for PR #42 in o/r, otherwise wait for it to exit, then run `cenci babysit stop 42` again", owner.pid)
 		}},
 		{"an owner that outlives SIGTERM", func(t *testing.T, e *armEnv, _ string) string {
 			owner := startTermOnceOwner(t)

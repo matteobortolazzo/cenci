@@ -297,9 +297,9 @@ func refusalText(pid int) string {
 // stopText is a refusal for PR 42 with the next step only stop adds (#2023).
 func stopText(base string) string {
 	if strings.HasPrefix(base, "refusing to signal") {
-		return base + "; end it if it is a supervisor for this PR, otherwise wait for it to exit, then run `cenci babysit stop 42` again"
+		return base + "; end it if it is the supervisor for PR #42 in o/r, otherwise wait for it to exit, then run `cenci babysit stop 42` again"
 	}
-	return base + "; end any `cenci babysit 42` process still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
+	return base + "; end any `cenci babysit 42` process for o/r still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop 42` again"
 }
 
 func TestReset_PausedSupervisorZeroesBudgetKeepsFeedbackAndReArms(t *testing.T) {
