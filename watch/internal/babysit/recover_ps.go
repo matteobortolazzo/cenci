@@ -2,7 +2,8 @@ package babysit
 
 // The bounded `ps` reads the babysit supervision checks use on a host with no procfs at
 // all (macOS), where /proc/<pid>/cmdline and /proc/<pid>/stat never exist: the command line
-// (`ps -o command=`, the recovery scan, #1936) and the start time (`ps -o lstart=`, the
+// (`ps -ww -o command=`, the recovery scan, #1936, and the check before stop, reset or resolve
+// signals a pid, #2061) and the start time (`ps -o lstart=`, the
 // supervision probe, #1987). They follow the subprocess conventions of internal/refinerun's
 // Darwin hostproc and internal/procancestry: a fixed argv with no shell, a context timeout
 // plus WaitDelay, a capped stdout and a discarded stderr. Unlike them they pass no inherited
@@ -41,8 +42,9 @@ var (
 	psBinaries = []string{"/bin/ps", "/usr/bin/ps"}
 
 	// procfsAvailable and psCommandLine are test seams: procfsAvailable gates both `ps` reads
-	// (supervisorCommandLine and probeSupervision), psCommandLine is used only by
-	// supervisorCommandLine and psStartTime only by probeSupervision (#1987).
+	// (supervisorCommandLine and probeSupervision) and tells statePIDVerified whether the
+	// command line is needed (#2061), psCommandLine is used only by supervisorCommandLine and
+	// psStartTime only by probeSupervision (#1987).
 	procfsAvailable = procfsReadable
 	psCommandLine   = defaultPSCommandLine
 	psStartTime     = defaultPSStartTime
@@ -64,9 +66,10 @@ func psStartArgv(pid int) []string {
 // is inherited.
 func psStartEnv() []string { return []string{"LC_ALL=C", "TZ=UTC"} }
 
-// psCommandLineArgv is the one argv: the command line of exactly pid, with no header.
+// psCommandLineArgv is the one argv: the command line of exactly pid, with no header and,
+// through -ww, never cut to a display width.
 func psCommandLineArgv(pid int) []string {
-	return []string{"-o", "command=", "-p", strconv.Itoa(pid)}
+	return []string{"-ww", "-o", "command=", "-p", strconv.Itoa(pid)}
 }
 
 // psBinary returns the first candidate that is an absolute path to a regular file.
@@ -82,7 +85,7 @@ func psBinary() (string, bool) {
 	return "", false
 }
 
-// defaultPSCommandLine reads pid's command line with `ps -o command= -p <pid>` under
+// defaultPSCommandLine reads pid's command line with `ps -ww -o command= -p <pid>` under
 // `LC_ALL=C`. Any failure (no pid, no binary, a non-zero exit, a timeout, output past the
 // cap) is an error, and `ps` exits 1 with no output for a missing pid, which is an error
 // here as well. A `ps` that exits 0 and prints nothing returns (empty, nil): that is not an

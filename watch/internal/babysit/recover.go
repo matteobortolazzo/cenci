@@ -108,7 +108,7 @@ var supervisorCommandLine = defaultSupervisorCommandLine
 // defaultSupervisorCommandLine reads /proc/<pid>/cmdline. Where procfs is readable at all
 // (Linux), a command line that cannot be read is "not confirmed" and `ps` is never run.
 // Where procfs is unavailable entirely (macOS), the command line comes from a bounded
-// `ps -o command= -p <pid>` (recover_ps.go); a failed, timed-out or empty read is "not
+// `ps -ww -o command= -p <pid>` (recover_ps.go); a failed, timed-out or empty read is "not
 // confirmed" too. Both paths test the text with cmdlineIsSupervisor, which needs the PR as
 // the token right after `babysit` (#1987), so another PR's supervisor is not this one's.
 func defaultSupervisorCommandLine(pid int, pr string) bool {

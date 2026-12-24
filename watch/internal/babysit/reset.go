@@ -43,9 +43,10 @@ const defaultResetInterval = 15 * time.Minute
 // hold fields (targetGoneTicks, holdReason, holdDetail, #1711); feedback
 // bookkeeping and conflictRepairHeadSha are kept. A CI-paused supervisor keeps its
 // pid while paused, so a recorded pid has three outcomes (#1490):
-//   - owned and live: processOwned verifies it, it is sent SIGTERM and awaited
+//   - owned and live: statePIDVerified confirms it (processOwned and, without
+//     procfs, the supervisor's command line), it is sent SIGTERM and awaited
 //     for resetExitWait.
-//   - gone: processOwned is false and processGone proves the pid no longer
+//   - gone: it is not confirmed and processGone proves the pid no longer
 //     exists (ESRCH), e.g. after a reboot. Nothing is signalled; the stale lock
 //     is cleared (unless it names a live supervisor for the PR or cannot be
 //     parsed, which refuses with "supervisor already running"), a stderr note
@@ -229,13 +230,14 @@ func reArm(dir, repo, pr string, s State) (ArmResult, error) {
 // no lock behind, returning the state the caller may now rewrite. Its states:
 //   - no state file: ErrNoSupervisor. An unreadable one: an error wrapping
 //     ErrStateUnreadable, text and path as readStateStrict gives them.
-//   - a recorded pid that processOwned verifies is sent SIGTERM and awaited, its
-//     lock removed, and the state re-read: the supervisor may have saved while it
-//     was dying, and rewriting the first read would overwrite that save.
+//   - a recorded pid that statePIDVerified confirms is sent SIGTERM and awaited,
+//     its lock removed, and the state re-read: the supervisor may have saved
+//     while it was dying, and rewriting the first read would overwrite that save.
 //   - a pid that is provably gone: nothing is signalled, the stale lock is
 //     cleared (a live or unparseable one refuses) and the first read stays
 //     current; a stderr note says so.
-//   - a live pid that is not ours: refused, state and lock untouched.
+//   - a live pid that is not confirmed as ours: refused, state and lock
+//     untouched.
 //   - no pid: a lock file still refuses ("supervisor already running").
 func quiesceSupervisor(path, pr string, check func(State) error) (State, error) {
 	lockPath := path + ".lock"
@@ -253,7 +255,7 @@ func quiesceSupervisor(path, pr string, check func(State) error) (State, error) 
 	}
 
 	if s.PID > 0 {
-		if !processOwned(s.PID, pr) {
+		if !statePIDVerified(s.PID, pr) {
 			if !processGone(s.PID) {
 				return State{}, &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("refusing to signal pid %d: it is not the recorded cenci babysit process", s.PID)}
 			}

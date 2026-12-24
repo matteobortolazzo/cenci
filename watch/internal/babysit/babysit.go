@@ -747,7 +747,8 @@ func Stop(pr, explicit string) error {
 // StopRepo stops the supervisor recorded for (repo, pr) in the state
 // directory (explicit, or the default), skipping the gh repository lookup
 // Stop does: the host daemon calls it with a repo it already validated. It
-// signals a PID only after processOwned verifies it, marks the current
+// signals a PID only after it is verified (statePIDVerified for the state's,
+// recordOwnerVerified for the record's), marks the current
 // supervision record stopped and keeps a stopped state holding the feedback
 // bookkeeping. Unlike the host CLI's Stop, which keeps treating a corrupt
 // or non-regular state as empty (a file the reader refuses, #1934, is kept in
@@ -822,7 +823,7 @@ func stopRepoOwned(repo, pr, explicit string, strict, requireOwner bool) (gonePI
 	// terminated is set once a supervisor was signalled: it may have saved while it
 	// was dying, so the state is read again before it is rewritten.
 	terminated := false
-	if s.PID > 0 && processOwned(s.PID, cleanPR) {
+	if s.PID > 0 && statePIDVerified(s.PID, cleanPR) {
 		// SIGTERM the verified supervisor, wait for it to exit and remove its
 		// lock (it has no SIGTERM handler, so its deferred lock removal never
 		// runs): Reset's sequence. The state is only rewritten after the
@@ -920,9 +921,9 @@ func stopRecordedOwner(sup *supervisionStore, repo, pr, lockPath string) (termin
 		}
 	}
 	if owner.PID <= 0 {
-		return false, clearStoppedLock(lockPath, pr)
+		return false, clearStoppedLock(lockPath, repo, pr)
 	}
-	return true, endRecordedOwner(owner.PID, pr, lockPath)
+	return true, endRecordedOwner(owner.PID, repo, pr, lockPath)
 }
 
 // stopRecordAfterSignal marks the record stopped once the state's own supervisor
@@ -956,7 +957,7 @@ func stopRecordAfterSignal(sup *supervisionStore, repo, pr, lockPath string, sig
 	if other.PID <= 0 {
 		return nil
 	}
-	return endRecordedOwner(other.PID, pr, lockPath)
+	return endRecordedOwner(other.PID, repo, pr, lockPath)
 }
 
 // otherRecordedOwner is the live owner rec names besides signalled, zero for none,
@@ -970,6 +971,15 @@ func otherRecordedOwner(rec supervisionRecord, pr string, signalled int) (procID
 		return owner, unverifiedPID(ErrStopFailed, owner.PID, rec.Repo, pr)
 	}
 	return owner, nil
+}
+
+// statePIDVerified reports whether the state file's pid may be signalled for pr:
+// processOwned, and, where procfs is unavailable, the supervisor's command line
+// too, since processOwned is only a liveness probe there and the pid may have
+// been reused. processOwned goes first, so `ps` is never run for a gone pid or
+// where procfs is readable.
+func statePIDVerified(pid int, pr string) bool {
+	return processOwned(pid, pr) && (procfsAvailable() || supervisorCommandLine(pid, pr))
 }
 
 // recordOwnerVerified reports whether rec's live owner may be signalled for pr:
@@ -1019,11 +1029,11 @@ func liveRecordedOwner(rec supervisionRecord) procID {
 
 // endRecordedOwner terminates the verified supervisor the record names, whose
 // record is already stopped, and removes its lock.
-func endRecordedOwner(pid int, pr, lockPath string) error {
+func endRecordedOwner(pid int, repo, pr, lockPath string) error {
 	if err := stopSupervisor(pid, pr); err != nil {
 		return err
 	}
-	return clearStoppedLock(lockPath, pr)
+	return clearStoppedLock(lockPath, repo, pr)
 }
 
 // stopSupervisor is terminateAndWait as a stop's failure, with what to do next.
@@ -1037,11 +1047,17 @@ func stopSupervisor(pid int, pr string) error {
 // clearStoppedLock removes the lock once the record is stopped. A lock another
 // verified supervisor, or an arm writing its pid, holds by then is left: its
 // confirmation is rejected, or it belongs to a newer arm.
-func clearStoppedLock(lockPath, pr string) error {
+func clearStoppedLock(lockPath, repo, pr string) error {
 	if err := clearStaleLock(lockPath, pr); err != nil && !errors.Is(err, ErrSupervisorUnverified) {
-		return stopFailed(err)
+		return lockFailed(err, fmt.Sprintf("the lock for PR #%s could not be read or removed (%v)", pr, err), repo, pr)
 	}
 	return nil
+}
+
+// lockFailed is the stop's failure for a lock that could not be read or removed:
+// problem, then what to do next. It is ErrStopFailed with the OS cause kept.
+func lockFailed(cause error, problem, repo, pr string) error {
+	return &classifiedError{class: ErrStopFailed, cause: cause, msg: fmt.Sprintf("%s; make sure no `cenci babysit %[3]s` process for %[2]s is running, fix the owner and mode of the PR's .lock file or remove it, then run `cenci babysit stop %[3]s` again", problem, repo, pr)}
 }
 
 // stopFailed classifies err as ErrStopFailed, keeping its text.
@@ -1305,12 +1321,14 @@ func defaultProcessOwned(pid int, pr string) bool {
 	b, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "cmdline"))
 	if err != nil {
 		// Where procfs is readable (Linux), an unreadable cmdline means the
-		// pid is gone or hidden — stay strict, since Stop signals on this
+		// pid is gone or hidden — stay strict, since stop signals on this
 		// answer and a recycled pid must never be signalled. Where procfs is
 		// unavailable *entirely* (no /proc mount, non-Linux), ownership
-		// cannot be established at all and an unconditional false would make
+		// cannot be established here and an unconditional false would make
 		// BlocksClose a silent no-op, so fall back to a liveness-only probe
-		// there (#787).
+		// there (#787). That answer alone signals nothing: stop, reset and
+		// resolve also need the command line (statePIDVerified,
+		// recordOwnerVerified).
 		if procfsReadable() {
 			return false
 		}
@@ -1352,9 +1370,9 @@ func defaultProcessForeign(pid int, pr string) bool {
 }
 
 // processGone is a test seam over defaultProcessGone: it reports whether a
-// recorded supervisor pid is provably gone (#1490). Callers consult it only
-// after processOwned is false, to tell a gone pid from a live one that is not
-// ours.
+// recorded supervisor pid is provably gone (#1490). Stop and reset consult it
+// only after statePIDVerified is false, to tell a gone pid from a live one that
+// is not confirmed as ours.
 var processGone = defaultProcessGone
 
 // defaultProcessGone is true only when a signal-0 probe proves the pid does not
@@ -1417,7 +1435,7 @@ func blockingLock(lockPath, repo, pr string, allowed int) error {
 	case errors.Is(err, ErrSupervisorUnverified):
 		return &classifiedError{class: ErrSupervisorUnverified, msg: fmt.Sprintf("%v; end any `cenci babysit %[2]s` process for %[3]s still running, remove the PR's .lock file from the babysit state directory if one remains, then run `cenci babysit stop %[2]s` again", err, pr, repo)}
 	case err != nil:
-		return stopFailed(err)
+		return lockFailed(err, fmt.Sprintf("the lock for PR #%s could not be read (%v), so a supervisor cannot be ruled out; nothing was stopped", pr, err), repo, pr)
 	}
 	return nil
 }
