@@ -24,6 +24,9 @@
 #   9 closure succeeding with full coverage
 #  10 user docs for refine, plan, review, split and close; Codex companions;
 #     the Opus-tier acceptance-reviewer role; the automerge gate at the S bound
+#  11 configured UI evidence
+#  12 a UI parent without screenshots stays open (script header, close
+#     procedures, docs)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || { echo "ticket-size-contract.test.sh: failed to resolve script directory." >&2; exit 2; }
@@ -343,6 +346,29 @@ assert_file_contains "${DEFAULTS_DOC}" '| `uiEvidence.sources` | `flow/skills/re
 assert_file_contains "${DEFAULTS_DOC}" '| `uiEvidence.locales` | `flow/skills/review/scripts/acceptance-verdict.sh` | none | advanced | None: hand-edited |' "lists the locales control"
 assert_file_contains "${DEFAULTS_DOC}" '`uiEvidence.sources[]`' "lists the sources container path"
 assert_file_contains "${DEFAULTS_DOC}" '`uiEvidence.locales[]`' "lists the locales container path"
+
+# --- 12. a UI parent without screenshots stays open (#2077) -------------------------
+# Script pins read the header block only, so the code cannot satisfy them.
+CLOSE_HEADER="$(awk '/^set -uo pipefail$/ { found = 1; exit } { print } END { exit !found }' "${CLOSE_SH}")" || fail "close-parent.sh header extraction failed"
+assert_block_contains "${CLOSE_HEADER}" 'ui:visual-check' "close-parent.sh header names the ui:visual-check signal"
+assert_block_contains "${CLOSE_HEADER}" 'Browser' "close-parent.sh header names the Browser signal"
+assert_block_contains "${CLOSE_HEADER}" '### Design Direction' "close-parent.sh header names the Design Direction signal"
+# `ui-evidence-missing:` and `dry-run-evidence-missing` do not name the outcome.
+grep -qE '(^|[^-a-z])evidence-missing([^-a-z]|$)' <<< "${CLOSE_HEADER}" || fail "close-parent.sh header documents the evidence-missing outcome"
+CLOSE_EXIT_CODES="$(awk '/^# Exit codes:/ { s = 1 } s { sub(/^#[[:space:]]*/, ""); printf "%s ", $0 }' <<< "${CLOSE_HEADER}")" || fail "close-parent.sh exit code extraction failed"
+grep -qE '[:;] +6 ' <<< "${CLOSE_EXIT_CODES}" || fail "close-parent.sh header documents exit code 6"
+
+for f in "${CLOSE}" "${CLOSE_CODEX}"; do
+  label="${f#"${FLOW_DIR}/"}"
+  assert_file_contains "$f" 'carries the `ui:visual-check` or `Browser` label, or has a `### Design Direction` heading in its body' "(${label}) names the three UI signals"
+  assert_file_contains "$f" 'parent left open, no child created' "(${label}) describes exit 6"
+  assert_file_contains "$f" 'add the missing screenshots to a merged child PR and run the close again' "(${label}) says how to recover"
+done
+
+UI_CLOSE_RULE='a UI parent closes only when its required screenshots are present as well'
+UI_CLOSE_RULE_COUNT="$(grep -oF -- "${UI_CLOSE_RULE}" "${README}" | wc -l | tr -d '[:space:]')"
+[[ "${UI_CLOSE_RULE_COUNT}" -eq 2 ]] || fail "README.md states the UI closing rule in both places (expected 2, got ${UI_CLOSE_RULE_COUNT})"
+assert_file_contains "${REPO_DIR}/docs/orchestration.md" "${UI_CLOSE_RULE}" "states the UI closing rule"
 
 echo "ticket-size-contract.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

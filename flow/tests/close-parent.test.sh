@@ -19,6 +19,26 @@
 #   6 malformed table -> exit 2, zero writes; a failed link -> exit 2 with
 #     the partial state reported, parent left open
 #   7 a failing `gh label create` is suppressed -> relabel + close continue
+#   8 UI parent, full coverage, no screenshots -> exit 6: review posted and read
+#     back (lists the missing evidence), no close, label edit or child
+#   9 the same parent with an `Evidence: gist:` line -> closed
+#  10 each UI signal alone (`ui:visual-check`, `Browser`, a `### Design Direction`
+#     heading, with the template suffix, with CRLF) -> exit 6; a mention that is
+#     not that heading closes
+#  11 gaps and missing screenshots -> exit 4, gap children, evidence also listed
+#  12 --dry-run with missing screenshots -> planned outcome and evidence, zero writes
+#  13 two configured locales, one present -> only the missing one is named
+#  14 invalid uiEvidence -> exit 2 with the verdict script's message, zero writes
+#  15 unusable `labels` or `body` in the parent read -> exit 2, zero writes
+#  16 a non-UI parent closes outside a git repository
+#  17 a verdict failure with nothing to act on, or an unknown verdict exit code
+#     -> exit 2, zero writes
+#  18 an already-closed UI parent with missing screenshots -> exit 6, stderr
+#     says it stays closed, not "left open"
+#  19 a gap row on an unterminated last line still creates its child
+#
+# A UI parent is scored against uiEvidence from the main checkout of the working
+# directory, so those cases run inside a throwaway repository under ${T}.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || { echo "close-parent.test.sh: failed to resolve script directory." >&2; exit 2; }
@@ -38,14 +58,43 @@ trap 'rm -rf "${T}"' EXIT
 mkdir -p "${T}/bin" && cp "${FIX}/gh.stub.sh" "${T}/bin/gh" && chmod +x "${T}/bin/gh"
 
 # run_case <name> <parent-fixture> <review> [extra args...] -- fresh state per case.
+# CASE_DIR, when set, is the working directory the script runs from.
 run_case() {
   local name="$1" fixture="$2" review="$3"; shift 3
   export GH_STUB_LOG="${T}/${name}.log" GH_STUB_STATE_DIR="${T}/${name}.state" GH_STUB_PARENT_FIXTURE="${fixture}"
   : > "${GH_STUB_LOG}"; rm -rf "${GH_STUB_STATE_DIR}"
-  PATH="${T}/bin:${PATH}" TMPDIR="${T}/tmp-${name}" bash "${SCRIPT}" --repo acme/widgets --parent 480 --review "${review}" "$@" > "${T}/${name}.out" 2> "${T}/${name}.err"
+  (
+    if [[ -n "${CASE_DIR:-}" ]]; then cd "${CASE_DIR}" || exit 97; fi
+    PATH="${T}/bin:${PATH}" TMPDIR="${T}/tmp-${name}" bash "${SCRIPT}" --repo acme/widgets --parent 480 --review "${review}" "$@" > "${T}/${name}.out" 2> "${T}/${name}.err"
+  )
   echo $?
 }
 writes_in() { grep -cE '^(issue comment|issue close|issue edit|api repos/[^ ]+ -X POST|api repos/[^ ]+/comments -F)' "$1" || true; }
+
+# --- fixture repositories -------------------------------------------------------
+# Git discovery must stop at ${T}, and nothing inherited may redirect it.
+export GIT_CEILING_DIRECTORIES="${T}"
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
+die_setup() { echo "close-parent.test.sh: fixture setup failed: $1" >&2; exit 2; }
+write_config() { # <fixture> <config text>
+  mkdir -p "${T}/$1/.cenci" || die_setup "mkdir $1/.cenci"
+  printf '%s\n' "$2" > "${T}/$1/.cenci/config.json" || die_setup "write $1 config"
+}
+mkrepo() { # <fixture> [<config text>]
+  git init -q "${T}/$1" || die_setup "git init $1"
+  if [[ $# -ge 2 ]]; then write_config "$1" "$2"; fi
+}
+mkrepo uirepo
+mkrepo localesrepo '{ "uiEvidence": { "locales": ["en-US", "it-IT"] } }'
+mkrepo badcfgrepo '{ "uiEvidence": { "sources": ["gallery"] } }'
+mkdir "${T}/nogit" || die_setup "mkdir nogit"
+git -C "${T}/nogit" rev-parse --git-dir >/dev/null 2>&1 && die_setup "nogit is inside a git repository"
+
+# derive_parent <name> <jq filter>: a variant of the all-closed parent at
+# ${T}/parent-<name>.json.
+derive_parent() {
+  jq "$2" "${FIX}/parent-all-closed.json" > "${T}/parent-$1.json" || die_setup "derive parent $1"
+}
 
 # --- 1. an open child refuses with zero writes ---------------------------------
 rc="$(run_case open "${FIX}/parent-open-child.json" "${FIX}/review-full.md")"
@@ -116,6 +165,8 @@ printf '| # | Kind | Item | Status | Proof |\n|---|---|---|---|---|\n| 1 | edge 
 rc="$(run_case bad "${FIX}/parent-all-closed.json" "${T}/bad.md")"
 assert_eq "${rc}" "2" "case6a malformed table exits 2"
 assert_eq "$(writes_in "${T}/bad.log")" "0" "case6a zero writes"
+assert_contains "$(cat "${T}/bad.err")" "the coverage review could not be scored:" "case6a neutral message"
+assert_contains "$(cat "${T}/bad.err")" "acceptance-verdict.sh: row 1: status must be" "case6a passes on the verdict script's message"
 export GH_STUB_FAIL_PATTERN="issue edit 900 --repo acme/widgets --parent 480"
 rc="$(run_case linkfail "${FIX}/parent-all-closed.json" "${FIX}/review-gap.md")"
 unset GH_STUB_FAIL_PATTERN
@@ -134,6 +185,150 @@ LOG="$(cat "${T}/labelfail.log")"
 assert_contains "${LOG}" "label create Implemented --repo acme/widgets" "case7 the label create was attempted"
 assert_contains "${LOG}" "issue edit 480 --repo acme/widgets --add-label Implemented --remove-label In Review" "case7 relabel still runs after the failed create"
 assert_contains "${LOG}" "issue close 480 --repo acme/widgets --reason completed" "case7 parent still closed"
+
+# --- 8. a UI parent with full coverage and no screenshots stays open -------------
+derive_parent ui-label '.labels += [{"name":"ui:visual-check"}]'
+rc="$(CASE_DIR="${T}/uirepo" run_case held "${T}/parent-ui-label.json" "${FIX}/review-full.md")"
+assert_eq "${rc}" "6" "case8 exit"
+OUT="$(cat "${T}/held.out")"
+assert_contains "${OUT}" "covered=3 partial=0 missing=0 unrequested=0 outcome=evidence-missing" "case8 outcome"
+assert_contains "${OUT}" "ui-evidence-missing: gist" "case8 names the missing evidence"
+assert_contains "${OUT}" "review-comment: 777" "case8 review comment id"
+outcome_line="$(grep -n 'outcome=evidence-missing' "${T}/held.out" | head -1 | cut -d: -f1)"
+evidence_line="$(grep -n '^ui-evidence-missing: gist' "${T}/held.out" | head -1 | cut -d: -f1)"
+[[ -n "${outcome_line}" && -n "${evidence_line}" && "${outcome_line}" -lt "${evidence_line}" ]] \
+  || fail "case8 the evidence line must follow the outcome line (outcome@${outcome_line:-none}, evidence@${evidence_line:-none})"
+LOG="$(cat "${T}/held.log")"
+assert_eq "$(writes_in "${T}/held.log")" "1" "case8 the review comment is the only write"
+assert_contains "${LOG}" "api repos/acme/widgets/issues/480/comments -F body=@" "case8 comment posted"
+assert_contains "${LOG}" "api repos/acme/widgets/issues/comments/777 --jq .body" "case8 comment read back by its own id"
+assert_not_contains "${LOG}" "issue close" "case8 parent NOT closed"
+assert_not_contains "${LOG}" "issue edit" "case8 no label edit or link"
+assert_not_contains "${LOG}" "label create" "case8 no label created"
+assert_not_contains "${LOG}" "issues -X POST" "case8 no child created"
+COMMENT="$(cat "${T}/held.state/comment-777.md" 2>/dev/null)"
+assert_contains "${COMMENT}" "> 🤖 **cenci** — split-parent coverage review posted by \`/cenci:close\` (parent closure)." "case8 banner"
+assert_contains "${COMMENT}" "<!-- cenci-parent-close-review -->" "case8 marker"
+assert_contains "${COMMENT}" "#480 is **not** closed by this review" "case8 comment says the parent is not closed"
+assert_contains "${COMMENT}" "ui-evidence-missing: gist" "case8 comment lists the missing evidence"
+assert_contains "${COMMENT}" "| 2 | edge case | An empty list renders the \`No items yet\` placeholder | covered |" "case8 table verbatim"
+assert_not_contains "${COMMENT}" "0 partial and 0 missing" "case8 comment does not report empty gaps"
+assert_not_contains "${COMMENT}" "Closing the parent." "case8 comment does not announce a close"
+assert_contains "$(cat "${T}/held.err")" "#480" "case8 stderr names the parent"
+assert_contains "$(cat "${T}/held.err")" "screenshots" "case8 stderr says how to recover"
+
+# --- 9. the same UI parent with evidence is closed -------------------------------
+{ cat "${FIX}/review-full.md" && printf '\nEvidence: gist: https://gist.github.com/acme/1\n'; } > "${T}/review-evidence.md" || die_setup "write review-evidence.md"
+rc="$(CASE_DIR="${T}/uirepo" run_case shown "${T}/parent-ui-label.json" "${T}/review-evidence.md")"
+assert_eq "${rc}" "0" "case9 exit"
+assert_contains "$(cat "${T}/shown.out")" "outcome=close" "case9 outcome"
+assert_contains "$(cat "${T}/shown.out")" "closed: #480" "case9 closed line"
+assert_contains "$(cat "${T}/shown.log")" "issue close 480 --repo acme/widgets --reason completed" "case9 closed as completed"
+
+# --- 10. each UI signal alone ----------------------------------------------------
+derive_parent ui-browser '.labels += [{"name":"Browser"}]'
+derive_parent ui-heading '.body = "### Goal\nx\n\n### Design Direction\nUse cards.\n"'
+derive_parent ui-suffix '.body = "### Goal\nx\n\n### Design Direction (if isFrontend)\nUse cards.\n"'
+derive_parent ui-crlf '.body = "### Goal\r\nx\r\n\r\n### Design Direction\r\nUse cards.\r\n"'
+for signal in ui-browser ui-heading ui-suffix ui-crlf; do
+  rc="$(CASE_DIR="${T}/uirepo" run_case "${signal}" "${T}/parent-${signal}.json" "${FIX}/review-full.md")"
+  assert_eq "${rc}" "6" "case10 ${signal} exit"
+  assert_contains "$(cat "${T}/${signal}.out")" "outcome=evidence-missing" "case10 ${signal} outcome"
+  assert_not_contains "$(cat "${T}/${signal}.log")" "issue close" "case10 ${signal} parent NOT closed"
+done
+derive_parent ui-mention '.body = "The Design Direction is settled.\nSee the ### Design Direction notes.\n\n### Design Directions\nNone.\n"'
+rc="$(CASE_DIR="${T}/uirepo" run_case mention "${T}/parent-ui-mention.json" "${FIX}/review-full.md")"
+assert_eq "${rc}" "0" "case10 a mention is not the heading"
+assert_contains "$(cat "${T}/mention.out")" "closed: #480" "case10 mention parent closed"
+
+# --- 11. gaps and missing screenshots together -----------------------------------
+rc="$(CASE_DIR="${T}/uirepo" run_case mixed "${T}/parent-ui-label.json" "${FIX}/review-gap.md")"
+assert_eq "${rc}" "4" "case11 exit"
+OUT="$(cat "${T}/mixed.out")"
+assert_contains "${OUT}" "covered=1 partial=1 missing=1 unrequested=0 outcome=gaps" "case11 outcome"
+assert_contains "${OUT}" "ui-evidence-missing: gist" "case11 stdout names the missing evidence"
+assert_contains "${OUT}" "created: #900 (item 2, missing)" "case11 first gap child"
+assert_contains "${OUT}" "created: #901 (item 3, partial)" "case11 second gap child"
+COMMENT="$(cat "${T}/mixed.state/comment-777.md")"
+assert_contains "${COMMENT}" "1 partial and 1 missing item(s) remain" "case11 comment states the gaps"
+assert_contains "${COMMENT}" "ui-evidence-missing: gist" "case11 comment names the missing evidence"
+assert_contains "$(cat "${T}/mixed.err")" "screenshots" "case11 stderr mentions the screenshots"
+assert_not_contains "$(cat "${T}/mixed.log")" "issue close" "case11 parent NOT closed"
+
+# --- 12. dry run with missing screenshots ----------------------------------------
+rc="$(CASE_DIR="${T}/uirepo" run_case dryheld "${T}/parent-ui-label.json" "${FIX}/review-full.md" --dry-run)"
+assert_eq "${rc}" "0" "case12 exit"
+assert_contains "$(cat "${T}/dryheld.out")" "outcome=dry-run-evidence-missing" "case12 outcome"
+assert_contains "$(cat "${T}/dryheld.out")" "ui-evidence-missing: gist" "case12 names the missing evidence"
+assert_eq "$(writes_in "${T}/dryheld.log")" "0" "case12 zero writes"
+assert_not_contains "$(cat "${T}/dryheld.log")" "label create" "case12 no label created"
+rc="$(CASE_DIR="${T}/uirepo" run_case drymixed "${T}/parent-ui-label.json" "${FIX}/review-gap.md" --dry-run)"
+assert_eq "${rc}" "0" "case12 mixed exit"
+assert_contains "$(cat "${T}/drymixed.out")" "outcome=dry-run-gaps" "case12 mixed outcome"
+assert_contains "$(cat "${T}/drymixed.out")" "ui-evidence-missing: gist" "case12 mixed names the missing evidence"
+assert_eq "$(writes_in "${T}/drymixed.log")" "0" "case12 mixed zero writes"
+
+# --- 13. two locales, one present ------------------------------------------------
+{ cat "${FIX}/review-full.md" && printf '\nEvidence: gist en-US: https://gist.github.com/acme/2\n'; } > "${T}/review-one-locale.md" || die_setup "write review-one-locale.md"
+rc="$(CASE_DIR="${T}/localesrepo" run_case locales "${T}/parent-ui-label.json" "${T}/review-one-locale.md")"
+assert_eq "${rc}" "6" "case13 exit"
+assert_contains "$(cat "${T}/locales.out")" "ui-evidence-missing: gist it-IT" "case13 names the missing locale"
+assert_not_contains "$(cat "${T}/locales.out")" "ui-evidence-missing: gist en-US" "case13 stdout omits the present locale"
+COMMENT="$(cat "${T}/locales.state/comment-777.md" 2>/dev/null)"
+assert_contains "${COMMENT}" "ui-evidence-missing: gist it-IT" "case13 comment names the missing locale"
+assert_not_contains "${COMMENT}" "ui-evidence-missing: gist en-US" "case13 comment omits the present locale"
+
+# --- 14. an invalid uiEvidence value is not a malformed table --------------------
+rc="$(CASE_DIR="${T}/badcfgrepo" run_case badcfg "${T}/parent-ui-label.json" "${FIX}/review-full.md")"
+assert_eq "${rc}" "2" "case14 exit"
+assert_eq "$(writes_in "${T}/badcfg.log")" "0" "case14 zero writes"
+assert_contains "$(cat "${T}/badcfg.err")" "uiEvidence.sources must include gist" "case14 carries the verdict script's message"
+assert_not_contains "$(cat "${T}/badcfg.err")" "malformed" "case14 does not blame the review table"
+
+# --- 15. an unusable parent read never scores as non-UI --------------------------
+derive_parent labels-string '.labels = "ui:visual-check"'
+derive_parent labels-noname '.labels = [{"name":null}]'
+derive_parent body-null '.body = null'
+derive_parent body-absent 'del(.body)'
+for badread in labels-string labels-noname body-null body-absent; do
+  rc="$(run_case "${badread}" "${T}/parent-${badread}.json" "${FIX}/review-full.md")"
+  assert_eq "${rc}" "2" "case15 ${badread} exit"
+  assert_eq "$(writes_in "${T}/${badread}.log")" "0" "case15 ${badread} zero writes"
+done
+
+# --- 16. a non-UI parent needs no repository -------------------------------------
+rc="$(CASE_DIR="${T}/nogit" run_case nogitcase "${FIX}/parent-all-closed.json" "${FIX}/review-full.md")"
+assert_eq "${rc}" "0" "case16 exit"
+assert_contains "$(cat "${T}/nogitcase.out")" "closed: #480" "case16 closed line"
+
+# --- 17. an unexplained or unknown verdict result fails closed -------------------
+# A copy of the script beside a stand-in verdict script, which it resolves
+# relative to its own directory.
+mkdir -p "${T}/tree/skills/close/scripts" "${T}/tree/skills/review/scripts" || die_setup "mkdir tree"
+cp "${SCRIPT}" "${T}/tree/skills/close/scripts/close-parent.sh" || die_setup "copy close-parent.sh"
+for fake_rc in 1 3; do
+  printf 'echo "covered=3 partial=0 missing=0 unrequested=0 verdict=fail"\nexit %s\n' "${fake_rc}" > "${T}/tree/skills/review/scripts/acceptance-verdict.sh" || die_setup "write stand-in verdict"
+  rc="$(SCRIPT="${T}/tree/skills/close/scripts/close-parent.sh" run_case "verdict${fake_rc}" "${FIX}/parent-all-closed.json" "${FIX}/review-full.md")"
+  assert_eq "${rc}" "2" "case17 verdict exit ${fake_rc}"
+  assert_eq "$(writes_in "${T}/verdict${fake_rc}.log")" "0" "case17 verdict exit ${fake_rc} zero writes"
+done
+
+# --- 18. an already-closed UI parent missing screenshots is not called open -----
+derive_parent ui-closed '.labels += [{"name":"ui:visual-check"}] | .state = "CLOSED"'
+rc="$(CASE_DIR="${T}/uirepo" run_case uiclosed "${T}/parent-ui-closed.json" "${FIX}/review-full.md")"
+assert_eq "${rc}" "6" "case18 exit"
+ERR="$(cat "${T}/uiclosed.err")"
+assert_contains "${ERR}" "#480 is already closed and was not reopened" "case18 stderr says the parent stays closed"
+assert_contains "${ERR}" "still lacks the required screenshots" "case18 stderr says what is missing"
+assert_not_contains "${ERR}" "left open" "case18 stderr does not claim the parent is open"
+assert_eq "$(writes_in "${T}/uiclosed.log")" "1" "case18 the review comment is the only write"
+assert_not_contains "$(cat "${T}/uiclosed.log")" "issue reopen" "case18 parent not reopened"
+
+# --- 19. a gap row without a final newline still gets its child -----------------
+printf '| # | Kind | Item | Status | Proof |\n|---|---|---|---|---|\n| 1 | edge case | first | covered | y |\n| 2 | edge case | the unterminated item | missing | none |' > "${T}/review-unterminated.md" || die_setup "write review-unterminated.md"
+rc="$(run_case unterminated "${FIX}/parent-all-closed.json" "${T}/review-unterminated.md")"
+assert_eq "${rc}" "4" "case19 exit"
+assert_contains "$(cat "${T}/unterminated.out")" "created: #900 (item 2, missing)" "case19 child for the unterminated last row"
 
 echo "close-parent.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

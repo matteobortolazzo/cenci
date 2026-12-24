@@ -15,34 +15,45 @@
 # docs (never against the child issue bodies).
 #
 # Behavior, in order (every step fails closed):
-#   1. Read the parent (`gh issue view --json state,labels,milestone,subIssues,
-#      subIssuesSummary`). A read failure, a missing/null sub-issue graph, or a
-#      truncated graph exits 2 with no write.
+#   1. Read the parent (`gh issue view --json state,labels,milestone,body,
+#      subIssues,subIssuesSummary`). A read failure, a missing/null sub-issue
+#      graph, or a truncated graph exits 2 with no write.
 #   2. Zero sub-issues -> exit 5: not a split parent; close it the ordinary way.
 #   3. Any sub-issue not CLOSED -> exit 3, naming every open child. No write.
 #   4. Verdict via acceptance-verdict.sh (sibling script under skills/review/).
-#      A malformed table exits 2 with no write.
-#   5. Post the review as a comment on the parent (banner + table verbatim +
-#      `<!-- cenci-parent-close-review -->` marker), verified by the created
-#      comment's own id -- never by scanning the thread.
-#   6. On a fail verdict: for every partial/missing row, create a new child
-#      under the same parent -- the parent's milestone, the parent's
-#      non-lifecycle labels, the item verbatim as its acceptance criterion,
-#      linked as a native sub-issue and verified from the parent side -- and
-#      exit 4 WITHOUT closing. If any child create/link fails, stop and
-#      report partial state; the parent stays open.
-#   7. On a pass verdict (zero partial/missing): close the parent as
-#      completed, swap `In Review` -> `Implemented`, verify `state == CLOSED`,
-#      exit 0.
+#      A UI parent -- it carries the `ui:visual-check` or `Browser` label, or
+#      its body has a `### Design Direction` heading -- is scored with --ui, so
+#      a missing required screenshot fails the verdict. An unusable `labels` or
+#      `body` in the read, a table or `uiEvidence` value that cannot be scored,
+#      or a failing verdict with nothing to act on exits 2 with no write.
+#   5. Post the review as a comment on the parent (banner + any missing
+#      evidence + table verbatim + `<!-- cenci-parent-close-review -->`
+#      marker), verified by the created comment's own id -- never by scanning
+#      the thread.
+#   6. On a fail verdict with partial/missing rows: for every such row, create
+#      a new child under the same parent -- the parent's milestone, the
+#      parent's non-lifecycle labels, the item verbatim as its acceptance
+#      criterion, linked as a native sub-issue and verified from the parent
+#      side -- and exit 4 WITHOUT closing. If any child create/link fails, stop
+#      and report partial state; the parent stays open. When only required
+#      screenshots are missing (outcome `evidence-missing`), create no child,
+#      leave the parent open and exit 6. A parent that already reads CLOSED is
+#      not reopened; it also exits 6, and stderr says it is already closed.
+#   7. On a pass verdict (zero partial/missing and, on a UI parent, every
+#      required screenshot present): close the parent as completed, swap
+#      `In Review` -> `Implemented`, verify `state == CLOSED`, exit 0.
 #
 # --dry-run performs steps 1-4 and prints the planned writes; nothing is
 # posted, created, edited or closed.
 #
 # stdout: `parent=<n> children=<n> open=<n> covered=<n> partial=<n> missing=<n> unrequested=<n> outcome=<...>`
-#         then `created: #<n>` per gap child, then `review-comment: <id>`.
+#         then `ui-evidence-missing: <source> [<locale>]` per missing
+#         screenshot, then `review-comment: <id>`, then `created: #<n>` per gap
+#         child.
 # Exit codes: 0 closed; 3 refused (open children); 4 refused (gaps -> new
-# children created, parent left open); 5 not a split parent; 2 read/verdict
-# failure or a failed write (partial state is printed before exit).
+# children created, parent left open); 5 not a split parent; 6 refused
+# (required screenshots missing -> parent left open, no child created); 2
+# read/verdict failure or a failed write (partial state is printed before exit).
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || { echo "close-parent.sh: failed to resolve script directory." >&2; exit 2; }
@@ -76,7 +87,7 @@ trap 'rm -rf "${WORK}"' EXIT
 
 # --- 1. Read the parent ------------------------------------------------------
 PARENT_JSON="${WORK}/parent.json"
-if ! gh issue view "${PARENT}" --repo "${REPO}" --json number,state,labels,milestone,subIssues,subIssuesSummary > "${PARENT_JSON}" 2>"${WORK}/parent.err"; then
+if ! gh issue view "${PARENT}" --repo "${REPO}" --json number,state,labels,milestone,body,subIssues,subIssuesSummary > "${PARENT_JSON}" 2>"${WORK}/parent.err"; then
   die "could not read parent #${PARENT}: $(cat "${WORK}/parent.err" 2>/dev/null)"
 fi
 jq -e 'type == "object" and has("subIssues")' "${PARENT_JSON}" >/dev/null 2>&1 || die "parent #${PARENT} read returned no usable sub-issue graph (fail closed)"
@@ -103,11 +114,21 @@ fi
 PARENT_STATE="$(jq -r '.state // ""' "${PARENT_JSON}")"
 
 # --- 4. Verdict --------------------------------------------------------------
+# An unusable read must never score as a non-UI parent.
+jq -e '(.labels | type) == "array" and all(.labels[]; type == "object" and (.name | type) == "string") and (.body | type) == "string"' "${PARENT_JSON}" >/dev/null 2>&1 \
+  || die "parent #${PARENT} read returned no usable labels or body (fail closed)"
+UI_PARENT="$(jq -r 'any(.labels[]; .name == "ui:visual-check" or .name == "Browser")
+  or (.body | split("\n") | any(.[]; test("^### Design Direction([ \\t\\r]|$)")))' "${PARENT_JSON}")" \
+  || die "could not tell whether #${PARENT} is a UI parent"
+[[ "${UI_PARENT}" == "true" || "${UI_PARENT}" == "false" ]] || die "could not tell whether #${PARENT} is a UI parent"
+VERDICT_ARGS=("${REVIEW}")
+if [[ "${UI_PARENT}" == "true" ]]; then VERDICT_ARGS+=(--ui); fi
+
 VERDICT_OUT="${WORK}/verdict.txt"
-bash "${VERDICT_SH}" "${REVIEW}" > "${VERDICT_OUT}" 2>"${WORK}/verdict.err"
+bash "${VERDICT_SH}" "${VERDICT_ARGS[@]}" > "${VERDICT_OUT}" 2>"${WORK}/verdict.err"
 VERDICT_RC=$?
-if [[ "${VERDICT_RC}" -eq 2 ]]; then
-  die "the review table is malformed: $(cat "${WORK}/verdict.err" 2>/dev/null)"
+if [[ "${VERDICT_RC}" -ne 0 && "${VERDICT_RC}" -ne 1 ]]; then
+  die "the coverage review could not be scored: $(cat "${WORK}/verdict.err" 2>/dev/null)"
 fi
 SUMMARY="$(head -1 "${VERDICT_OUT}")"
 covered="$(sed -nE 's/.*covered=([0-9]+).*/\1/p' <<< "${SUMMARY}")"
@@ -116,11 +137,23 @@ missing="$(sed -nE 's/.*missing=([0-9]+).*/\1/p' <<< "${SUMMARY}")"
 unrequested="$(sed -nE 's/.*unrequested=([0-9]+).*/\1/p' <<< "${SUMMARY}")"
 [[ "${covered}" =~ ^[0-9]+$ && "${partial}" =~ ^[0-9]+$ && "${missing}" =~ ^[0-9]+$ ]] || die "could not parse the verdict summary: ${SUMMARY}"
 
-if [[ "${VERDICT_RC}" -eq 0 ]]; then outcome_plan=close; else outcome_plan=gaps; fi
+EVIDENCE="$(grep '^ui-evidence-missing:' "${VERDICT_OUT}")"
+[[ $? -le 1 ]] || die "could not read the missing evidence from the verdict output"
+
+if [[ "${VERDICT_RC}" -eq 0 ]]; then
+  outcome_plan=close
+elif [[ $((partial + missing)) -gt 0 ]]; then
+  outcome_plan=gaps
+elif [[ -n "${EVIDENCE}" ]]; then
+  outcome_plan=evidence-missing
+else
+  die "the verdict failed with no partial item, missing item or missing evidence: ${SUMMARY}"
+fi
 
 if [[ "${DRY_RUN}" -eq 1 ]]; then
   echo "parent=${PARENT} children=${NODES} open=0 covered=${covered} partial=${partial} missing=${missing} unrequested=${unrequested:-0} outcome=dry-run-${outcome_plan}"
   grep '^blocking:' "${VERDICT_OUT}" || true
+  [[ -z "${EVIDENCE}" ]] || printf '%s\n' "${EVIDENCE}"
   exit 0
 fi
 
@@ -130,8 +163,15 @@ COMMENT_BODY="${WORK}/comment.md"
   printf '%s\n\n' "> 🤖 **cenci** — split-parent coverage review posted by \`/cenci:close\` (parent closure)."
   if [[ "${outcome_plan}" == "close" ]]; then
     printf '%s\n\n' "Every original acceptance criterion and edge case of #${PARENT} is covered by a merged child PR (compared against the merged PRs, their tests and docs — not the child issue bodies). Closing the parent."
-  else
+  elif [[ "${outcome_plan}" == "gaps" ]]; then
     printf '%s\n\n' "#${PARENT} is **not** closed: ${partial} partial and ${missing} missing item(s) remain after comparing the parent's original acceptance criteria and edge cases against the merged child PRs, their tests and docs. Each becomes a new child under this parent (listed below)."
+  else
+    printf '%s\n\n' "Every original acceptance criterion and edge case of #${PARENT} is covered by a merged child PR, but required screenshots are missing, so #${PARENT} is **not** closed by this review. No child is created. Add the missing screenshots to a merged child PR and run the close again."
+  fi
+  if [[ -n "${EVIDENCE}" ]]; then
+    printf '%s\n\n' "Required screenshots missing:"
+    while IFS= read -r line; do printf -- '- %s\n' "${line}"; done <<< "${EVIDENCE}"
+    printf '\n'
   fi
   cat "${REVIEW}"
   printf '\n\n%s\n' "<!-- cenci-parent-close-review -->"
@@ -143,14 +183,26 @@ READBACK="$(gh api "repos/${REPO}/issues/comments/${COMMENT_ID}" --jq .body 2>/d
 [[ "${READBACK}" == *"<!-- cenci-parent-close-review -->"* ]] || die "review comment ${COMMENT_ID} does not carry the parent-close-review marker after read-back"
 
 echo "parent=${PARENT} children=${NODES} open=0 covered=${covered} partial=${partial} missing=${missing} unrequested=${unrequested:-0} outcome=${outcome_plan}"
+[[ -z "${EVIDENCE}" ]] || printf '%s\n' "${EVIDENCE}"
 echo "review-comment: ${COMMENT_ID}"
+
+# --- 6. Only screenshots missing -> parent stays open, no child ---------------
+if [[ "${outcome_plan}" == "evidence-missing" ]]; then
+  if [[ "${PARENT_STATE}" == "CLOSED" ]]; then
+    held="is already closed and was not reopened -- it still lacks the required screenshots"
+  else
+    held="left open -- required screenshots are missing"
+  fi
+  echo "close-parent.sh: #${PARENT} ${held}; no child created. Add the missing screenshots to a merged child PR and run the close again." >&2
+  exit 6
+fi
 
 # --- 6. Gaps -> new children, parent stays open ------------------------------
 if [[ "${outcome_plan}" == "gaps" ]]; then
   LABELS_JSON="$(jq -c '[.labels[]?.name | select(. as $n | (["Refined","Working","Planned","In Review","Implemented","Design","Designed","automerge:ok","Browser","ui:visual-check","Followup"] | index($n)) | not)]' "${PARENT_JSON}")" || die "could not derive inheritable labels"
   MILESTONE_NUM="$(jq -r '.milestone.number // empty' "${PARENT_JSON}")" || die "could not read the parent milestone"
   created=()
-  while IFS= read -r line; do
+  while IFS= read -r line || [[ -n "${line}" ]]; do
     [[ -n "${line}" ]] || continue
     # line shape: `| <n> | <kind> | <item> | partial|missing | <proof> |`
     body="${line#|}"; body="${body%|}"
@@ -193,6 +245,9 @@ if [[ "${outcome_plan}" == "gaps" ]]; then
     echo "created: #${NEW} (item ${n}, ${status})"
   done < "${REVIEW}"
   echo "close-parent.sh: #${PARENT} left open -- ${#created[@]} new child(ren) created for partial/missing items: ${created[*]:-none}. Re-run /cenci:close ${PARENT} once they are merged." >&2
+  if [[ -n "${EVIDENCE}" ]]; then
+    echo "close-parent.sh: required screenshots are also missing; add the missing screenshots to a merged child PR before that run." >&2
+  fi
   exit 4
 fi
 

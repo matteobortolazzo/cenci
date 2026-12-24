@@ -87,7 +87,9 @@ edge cases item by item against the **merged** child PRs and their tests and doc
 the child issue bodies), posts the result on the parent as a
 `<!-- cenci-parent-close-review -->` comment, creates a new child under the same parent
 (with the parent's milestone) for every partial or missing item and exits without closing,
-and closes the parent only when zero items are partial or missing.
+and closes the parent only when zero items are partial or missing;
+a UI parent closes only when its required screenshots are present as well,
+and one that lacks only those is left open with the review posted and no new child.
 
 `/cenci:babysit`'s merge is squash-only — no other merge method is ever
 issued — and its evaluation immediately before issuing the merge command
