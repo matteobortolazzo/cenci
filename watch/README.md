@@ -4088,20 +4088,28 @@ inside a sandbox, so an agent there can stop a supervisor and read its attempt
 counts without access to the host state directory. A forwarded stop reports one of
 three outcomes:
 
-- **stopped** — prints `Stopped babysitting PR #<pr> on the host.` and exits 0; the
-  supervisor is gone and its lock removed, but the host state file is kept as a `stopped`
-  state (see below). A recorded PID that is no longer running is treated as gone: nothing
-  is signalled, its stale lock is cleared and the state is rewritten as `stopped`.
-  A lock naming a live supervisor for the PR, or an empty or unparseable lock, is
-  refused instead and nothing is changed (see **not stopped**).
-- **not stopped** — the host rejected the request, or no daemon is reachable on the
-  host event socket. Exit 1 with `not stopped: <reason>` and the host command to run,
-  `cenci babysit stop <pr>`. The reason is relayed verbatim for rejections such as
-  `no supervisor found for PR #<pr>`. A live PID that is not this PR's babysit
-  process, and a lock naming a live supervisor (or an empty or unparseable lock), both
-  arrive from a sandbox as the same fixed reason, that the recorded supervisor
-  process could not be verified; nothing is signalled and the state and lock are left
-  untouched. The literal `refusing to signal pid <n>` and `supervisor already
+- **stopped** — prints `Stopped babysitting PR #<pr> on the host.` and exits 0; no
+  supervisor is left running and none can start from the stopped arm, but the host state
+  file is kept as a `stopped` state (see below). A state PID that is no longer running is
+  treated as gone: nothing is signalled for it. With no live PID in the state, stop finds
+  the supervisor through its supervision record (a child confirms the record before it
+  saves its PID) and terminates that owner too. A stale lock, one naming a process that
+  is gone or unrelated, is removed.
+- **not stopped** — the host rejected the request, the stop failed, or no daemon is
+  reachable on the host event socket. Exit 1 with `not stopped: <reason>` and the host
+  command to run, `cenci babysit stop <pr>`. The reason is relayed verbatim for
+  rejections such as `no supervisor found for PR #<pr>`. Stop refuses, signalling and
+  changing nothing, when it cannot prove which supervisor to end: the state PID is live
+  but is not this PR's babysit process; or there is no live state PID and the record
+  names a live PID that is not this PR's babysit process, the lock names a supervisor
+  other than the record's owner or is empty or unparseable, or the record is unreadable.
+  From a sandbox each of these arrives as the same fixed reason, that the recorded
+  supervisor process could not be verified. When the state PID was verified and the
+  record names a different live PID that cannot be verified, the state's supervisor has
+  already been terminated and stop reports a failed stop. `failed
+  to stop the host supervisor` means a supervisor may still run or start, for example
+  because the record store was busy or an owner did not exit after SIGTERM; re-running
+  the stop is safe. The literal `refusing to signal pid <n>` and `supervisor already
   running for PR #<pr>` texts appear only when running `cenci babysit stop <pr>` or
   `cenci babysit reset <pr>` on the host.
 - **stop status unknown** — the daemon sent no reply within 5s, or closed the
@@ -4110,7 +4118,8 @@ three outcomes:
   stopped, and re-running the stop is safe.
 
 A stop leaves a `stopped` state rather than deleting the file (#1472): the supervisor is
-terminated and awaited as `reset` does (SIGTERM, up to 10s, lock removed), then the state is
+terminated and awaited as `reset` does (SIGTERM, up to 10s, lock removed) and its supervision
+record is marked `stopped`, then the state is
 rewritten with status `stopped`, PID 0 and only the feedback bookkeeping kept (pending,
 addressed and launched keys, the comment watermarks, discussion revisions and receipts, the
 outstanding review launch and consumed nonces, plus `heldUntrustedKeys`, `untrustedLaunchCounts`,
@@ -4122,6 +4131,18 @@ Stale `stopped` files of abandoned PRs persist until a re-armed supervisor sees 
 or closed. The one exception is a state file that cannot be read or decoded: a host
 `cenci babysit stop <pr>` removes it (the documented recovery for `babysit state
 unreadable`, below), while a forwarded stop refuses it and keeps the file.
+
+A state with a live PID is signalled first; otherwise the record is marked first and its owner
+terminated after. A forwarded arm stopped before its supervisor is adopted does not start: the
+arm ends `refused` with `the arm was stopped before the supervisor confirmed`. A later arm of
+the PR starts as usual.
+
+An unreadable supervision record (not yours, writable by group or other, or not decoding, a
+group-writable `--state-dir` included) makes a stop with no live state PID refuse. To recover,
+on the host make sure no `cenci babysit <pr>` process is running, then fix the owner and mode
+of, or move aside, `<babysit state dir>/supervision/<sha256(repo)[:6]>-<pr>.json` (the state
+dir is `$XDG_STATE_HOME/cenci/babysit`, by default `~/.local/state/cenci/babysit`) and run
+`cenci babysit stop <pr>` again.
 
 `cenci babysit <pr> --agent <agent> --json` (#1739) arms the same way and prints exactly one object with the keys `outcome`, `pr`, `repo`, `generation`, `where` (`host` or `forwarded`) and `reason` (empty for `confirmed` and `duplicate`). `outcome` is `confirmed` or `duplicate` (exit 0), or `pending`, `unknown` or `refused` (exit 1); `--json` with `--once`, or a malformed call, exits 2. A forwarded arm reports the `generation` the daemon's reply carries (0 when the daemon wrote no record) and maps a bare daemon ack, from a daemon that predates `outcome`, to `pending`. The human literals are unchanged, but only `confirmed` prints the watched line. See [Supervision handoff](docs/babysit.md#supervision-handoff-1739).
 

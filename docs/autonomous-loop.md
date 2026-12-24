@@ -1050,7 +1050,13 @@ had not confirmed in time, or an older daemon acknowledged without saying so) an
 usable reply before the deadline). Both print `arm status unknown` and the same not-watched
 report, so the PR is not called watched on either. For `pending` or `unknown`, follow daemon
 recovery with no manual arm: check `cenci babysit status <pr>` and the `babysit recovery:` line of
-`cenci status` on the host. It applies only when an eligible supervision record exists. A `refused` arm, output
+`cenci status` on the host. It applies only when an eligible supervision record exists. A supervisor
+stopped on purpose is never re-armed. Otherwise, when a later `cenci babysit status` on the host
+reports `no supervisor found` or a `supervision.state` of `refused` and the PR is still open, the
+`refused` instructions apply and replace "no manual arm". In every other state "no manual arm" stands.
+The run that armed the PR never applies this route itself, and `status unavailable` never triggers it.
+The only other exception: when `cenci status` on the host lists the PR as blocked under
+`babysit recovery:`, follow the printed `next:` action. A `refused` arm, output
 that could not be classified and an unverified PR keep the host arm command, run from a host tmux pane
 only when both show no live or recovering supervision, and never for a supervisor stopped on purpose.
 The wire contract and the timing are in [`watch/docs/babysit.md`](../watch/docs/babysit.md#forwarded-acknowledgement-1786).

@@ -1373,8 +1373,9 @@ func TestRecoveryScanLaunchTargetAndNoStateFile(t *testing.T) {
 }
 
 // Review amendment 1: a stopped or unreadable state file never restarts a PR, whatever
-// the record says (`stop` writes the state file before the record, and a failed
-// recordStopped is only logged), and both files stay byte-identical.
+// the record says (`stop` that signalled the state's own supervisor only warns when it
+// cannot mark the record, and then writes the stopped state file), and both files stay
+// byte-identical.
 func TestRecoveryScanStoppedStateFileNeverRestarts(t *testing.T) {
 	files := map[string]func(r *recoverEnv){
 		"a stopped state file": func(r *recoverEnv) {

@@ -721,18 +721,6 @@ func (w *e2eWorld) statePath() string {
 	return filepath.Join(filepath.Dir(filepath.Dir(rec)), filepath.Base(rec))
 }
 
-// awaitStatePID waits for the pid Stop signals: a supervisor saves it only after it confirms.
-func (w *e2eWorld) awaitStatePID(pid int) {
-	w.t.Helper()
-	for deadline := time.Now().Add(e2eExitWait); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		var s babysit.State
-		if raw, err := os.ReadFile(w.statePath()); err == nil && json.Unmarshal(raw, &s) == nil && s.PID == pid {
-			return
-		}
-	}
-	w.t.Fatalf("the state file never recorded supervisor pid %d", pid)
-}
-
 // writeState is the readable state file a supervisor that died leaves: no pid, so
 // `cenci babysit stop` signals nothing, and a live session to restart into.
 func (w *e2eWorld) writeState() {
@@ -1341,8 +1329,7 @@ func TestBabysitRecoveryE2E_AStopBeforeARebootIsNeverRecovered(t *testing.T) {
 			t.Fatalf("report = %+v, want the supervisor recovered", rep)
 		}
 		supervisor := w.record().Owner
-		w.awaitStatePID(supervisor.PID)
-		if err := babysit.Stop(e2ePR, ""); err != nil { // the real stop signals the verified supervisor it recorded
+		if err := babysit.Stop(e2ePR, ""); err != nil { // right after the scan: the record names the owner even before its state does
 			t.Fatalf("stop: %v", err)
 		}
 		if !e2eWaitGone(supervisor, e2eExitWait) {

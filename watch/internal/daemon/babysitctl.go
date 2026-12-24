@@ -39,8 +39,11 @@ const (
 	// ReasonBabysitNoSupervisorFmt is the nack for a PR with no host state
 	// file (P20); the client prints it after "not stopped: ".
 	ReasonBabysitNoSupervisorFmt = "no supervisor found for PR #%d"
-	// ReasonBabysitStopUnverified is the nack when the state records a PID
-	// that is not the recorded supervisor; nothing was signalled.
+	// ReasonBabysitStopUnverified is the nack when stop cannot prove which
+	// supervisor to end, and signalled and changed nothing: the state or the
+	// supervision record names a PID that is not the recorded supervisor, a lock
+	// with no live state PID may belong to another one, or the record is
+	// unreadable.
 	ReasonBabysitStopUnverified = "the recorded supervisor process could not be verified"
 	// ReasonBabysitStopFailed is the nack for any other stop failure.
 	ReasonBabysitStopFailed = "failed to stop the host supervisor"

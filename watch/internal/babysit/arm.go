@@ -352,20 +352,6 @@ func settleArm(res ArmResult, sup *supervisionStore, repo, pr string, cmd *exec.
 	return unsettledArm(res, pr, OutcomeUnknown, reasonRecordUnknown)
 }
 
-// recordStopped marks the current generation of (repo, pr) stopped after a host
-// stop. The record is never deleted; an unreadable or refused one is left alone and
-// said so.
-func recordStopped(dir, repo, pr string) {
-	sup := openSupervision(dir)
-	rec, exists, err := sup.read(repo, pr)
-	if err == nil && exists {
-		err = sup.stop(repo, pr, rec.Generation, nil)
-	}
-	if err != nil && !errors.Is(err, errSupervisionStale) {
-		fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s: the supervision record was not marked stopped: %v\n", pr, err)
-	}
-}
-
 // run is Run's body. The arming branch reports its ArmResult (every non-confirmed
 // outcome with the human error text); the supervisor paths return the zero one.
 func run(o Options) (ArmResult, error) { return runWith(o, armStart{}) }
@@ -501,6 +487,9 @@ func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *su
 		return res, sup, true, fmt.Errorf("supervisor already running for PR #%s (%d)", o.PR, rec.Owner.PID)
 	case verdictInFlight:
 		res, err = unsettledArm(res, o.PR, OutcomePending, reasonArmInFlight)
+		return res, sup, true, err
+	case verdictStopped:
+		res, err = refusedArm(res, reasonStoppedBeforeConfirm)
 		return res, sup, true, err
 	}
 	if err := clearStaleLock(lockPath, o.PR); err != nil {

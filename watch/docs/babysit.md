@@ -798,9 +798,14 @@ separate reason: they stay pending under `review feedback pending` with status `
   supervisor (the old fail-open load started from an empty `pendingCommentKeys`). `cenci babysit
   status <pr>` prints the same line to stderr and exits 1; the daemon-relayed reason stays
   path-free. Recovery: on the host, `cenci babysit stop <pr>` removes the unreadable file (the one
-  case where stop removes instead of keeping state), then re-arm. The feedback bookkeeping is
-  lost, so every comment is detected again. A stop forwarded from a sandbox refuses it and keeps
-  the file. A file the read refuses outright (#1934: a symlink, a file another user owns, one
+  case where stop removes instead of keeping state), then re-arm. It first ends the supervisor the
+  supervision record names, and removes the file only once that owner has exited. It refuses,
+  keeping the file, when the record is unreadable or untrusted, names a live PID it cannot verify,
+  or a lock blocks (empty, unparseable or another verified supervisor's). It fails, also keeping
+  the file, when the owner does not exit or the record cannot be marked while a supervisor may
+  still run or start; re-run it then. See "Stop ends every supervisor it reports stopped" below.
+  The feedback bookkeeping is lost, so every comment is detected again. A stop forwarded from a
+  sandbox refuses it and keeps the file. A file the read refuses outright (#1934: a symlink, a file another user owns, one
   group or others can write, or one over 4 MiB, each read with `O_NOFOLLOW` and bounded) is
   unreadable for every reader that goes through the strict read (arming, `status`, `stop`,
   `reset`, `wake`, `resolve`, `list`, the recovery scan and the close and cap guards), and `stop` does
@@ -809,7 +814,7 @@ separate reason: they stay pending under `review feedback pending` with status `
   path-free: `babysit state for PR #<pr> could not be read`) and leaves the file exactly as
   found, because the file may belong to a live supervisor. Remove or repair such a file by
   hand, then re-arm. A corrupt, undecodable, directory or FIFO state is still removed by a host
-  `stop`. A refused file also holds `cenci close` (and the daemon's pending-close and window
+  `stop`, unless it refuses or fails as above. A refused file also holds `cenci close` (and the daemon's pending-close and window
   cleanup) for every ticket, when no readable state blocks first, with the path-free
   `babysit state refused: ... remove it by hand` reason until it is removed (`cenci close
   --force` bypasses it, and `cenci babysit list` names the file on stderr; every other read
@@ -846,7 +851,47 @@ settings, while a `stopped` state is written but not re-armed. Exit codes: 0 res
 or runtime failure, 2 usage error or an agent arming would refuse. It clears the `review
 feedback state unknown` hold of a deleted pending comment.
 
-**Stop keeps feedback.** `cenci babysit stop <pr>` terminates a verified supervisor, waits for it
+**Stop ends every supervisor it reports stopped (#2023).** Success means no supervisor is left
+running and none can start from the stopped arm. `Stop`, `StopRepo` and `StopForwarded` share
+`stopRepoOwned`, and the record is marked through `stopCurrent`: one read, check and mark under
+the record store lock, of whatever generation is current, returning the owner recorded at that
+instant. A `requested`, `pending` or `confirmed` record becomes `stopped`; a `stopped` or
+`refused` one is not rewritten; with no record nothing is created.
+
+- **Live, verified state PID:** terminated first and its lock removed, then the record is
+  marked. A different live owner the record names is verified and terminated too, also when
+  the record cannot be marked (it is then read lock-free); an unverified
+  one is `ErrStopFailed` (`refusing to signal pid <n>`) with the record unmarked and the state
+  not rewritten. A record that cannot be marked only warns (`the supervision record was not
+  marked stopped`) and the stop succeeds, because the recovery scan never restarts a PR whose
+  state is `stopped`.
+- **No live state PID** (PID 0, a gone PID, or on the host an undecodable state): the
+  supervisor is the record's owner, since a child confirms its record before it saves its PID.
+  Under the store lock a live owner of a `confirmed` or `stopped` record is verified and the
+  lock is classified, then the record is marked; only then is the owner terminated, so a
+  recovery scan cannot claim the PR in between. An owner that does not exit within the SIGTERM
+  wait is `ErrStopFailed` with the record already `stopped`, and the next stop finds it through
+  that record.
+- **Refused (`ErrSupervisorUnverified`, nothing signalled or changed):** the state PID is live
+  and `processOwned` does not verify it; or, with no live state PID, the record names a live PID
+  that is not verified, the lock is empty, unparseable or names a verified supervisor other than
+  the record's owner (with or without a record), or the record is unreadable or untrusted. A
+  record owner needs `processOwned` and, when the recorded or the probed start time is empty,
+  the supervisor's command line too. A stopped record whose pid was reused, with no comparable
+  start, refuses stop until a re-arm. A confirmed one in that state also refuses, and arming
+  answers `duplicate`, until that process exits or the record file is moved aside.
+- **Failed, safe to re-run (`ErrStopFailed`):** with no state PID to signal, the record cannot be
+  marked (a busy store or an I/O error). It still succeeds when a lock-free read shows no
+  record, a `refused` one or a `stopped` one with no live owner, and no blocking lock. A failure
+  names what blocks it and why the mark failed.
+
+A lock naming a gone or unrelated process is stale and removed. A lock another verified
+supervisor holds after the mark is left: an arm in progress may briefly hold it, or rewrite the
+state as `arming`, before its confirmation is rejected, but no supervisor runs. To recover from
+an unreadable record, make sure no `cenci babysit <pr>` process is running, repair the owner and
+mode of the record file (see Record below) or move it aside, and stop again.
+
+**Stop keeps feedback.** `cenci babysit stop <pr>` terminates the supervisor, waits for it
 to exit, removes the lock and rewrites the state with status `stopped` and PID 0, keeping only
 the feedback bookkeeping: pending, addressed and launched keys, the comment watermarks, discussion
 revisions and receipts, the outstanding review launch and consumed nonces, plus the untrusted
@@ -1232,7 +1277,7 @@ A host `cenci babysit <pr>` reports the PR as watched only after the detached ch
 
 **Record.** One file per (repo, PR) at `<babysit state dir>/supervision/<sha256(repo)[:6]>-<pr>.json`, directory 0700, file 0600, owner-checked, written by temp file and rename under a store lock. It sits in a subdirectory so the `*.json` globs of the close guard never read it. Its state is one of `requested|pending|confirmed|refused|stopped`; `refused` carries a fixed, path-free `reason`. The originating run is the SHA-256 of `CENCI_LAUNCH_ID` when set (the ID itself is never stored), else the invoking pid plus start time. An unreadable, forged (repo/PR not matching its file key, foreign owner, group/other-writable) or unknown-schema record refuses the arm and is never rewritten.
 
-**Owner and generation.** An owner is a pid plus its process start time. Only a `confirmed` record whose owner pid is live with a matching start time is a live owner: a lock file, a reused pid or a start-time mismatch never is. The start is `/proc/<pid>/stat`'s where procfs is readable (Linux). Where procfs is unavailable entirely (macOS), `probeSupervision` (`supervisionProbe`'s production value, over `capacity.ProbeProcess`, which is unchanged) reads it through one bounded `ps -o lstart= -p <pid>` (#1987): a fixed argv, no shell, an absolute `/bin/ps` or `/usr/bin/ps`, exactly `LC_ALL=C` and `TZ=UTC` as the environment with nothing inherited, a 1 second timeout, a 16 KiB output cap and stderr discarded, normalized to decimal Unix seconds (a 1 second granularity: a pid reused within the same second with a matching command line is the accepted residual risk). It runs only where procfs is unavailable (macOS, or a Linux host with no readable `/proc`) and the pid is alive with no start from the base probe, so it never runs for a gone pid or where procfs supplies the start. A read that fails, times out, passes the cap, prints nothing or prints an unparsable date leaves the start empty and the check falls back to pid liveness. On macOS, a daemon that has not been restarted since the upgrade still records empty start times, while the arming child reads a real one, so a forwarded arm stays `pending` until the daemon restarts. The generation starts at 1 and increases on every supersede; the record is never deleted, so it never goes back. A transition naming another generation or owner is rejected, so a stale receipt cannot replace a newer owner and a `stopped` record never becomes `confirmed`. A stop (host or daemon-forwarded) and the owning child on a merged or closed PR write `stopped`.
+**Owner and generation.** An owner is a pid plus its process start time. Only a `confirmed` record whose owner pid is live with a matching start time is a live owner: a lock file, a reused pid or a start-time mismatch never is. The start is `/proc/<pid>/stat`'s where procfs is readable (Linux). Where procfs is unavailable entirely (macOS), `probeSupervision` (`supervisionProbe`'s production value, over `capacity.ProbeProcess`, which is unchanged) reads it through one bounded `ps -o lstart= -p <pid>` (#1987): a fixed argv, no shell, an absolute `/bin/ps` or `/usr/bin/ps`, exactly `LC_ALL=C` and `TZ=UTC` as the environment with nothing inherited, a 1 second timeout, a 16 KiB output cap and stderr discarded, normalized to decimal Unix seconds (a 1 second granularity: a pid reused within the same second with a matching command line is the accepted residual risk). It runs only where procfs is unavailable (macOS, or a Linux host with no readable `/proc`) and the pid is alive with no start from the base probe, so it never runs for a gone pid or where procfs supplies the start. A read that fails, times out, passes the cap, prints nothing or prints an unparsable date leaves the start empty and the check falls back to pid liveness. On macOS, a daemon that has not been restarted since the upgrade still records empty start times, while the arming child reads a real one, so a forwarded arm stays `pending` until the daemon restarts. The generation starts at 1 and increases on every supersede; the record is never deleted, so it never goes back. A transition naming another generation or owner is rejected, so a stale receipt cannot replace a newer owner and a `stopped` record never becomes `confirmed`. A stop (host or daemon-forwarded, whatever generation is current) and the owning child on a merged or closed PR write `stopped`. A `stopped` record keeps its owner, which is how a second stop finds a supervisor the first could not end.
 
 **In flight.** A record that is `requested` with a live requester inside `ArmingLivenessGrace`, or `pending` with a live child, is another arm in flight: the new arm writes nothing, starts nothing and reports `pending`. Any other non-live record (dead requester or child, `refused`, `stopped`, `confirmed` with a gone owner) is superseded with generation+1. A live lock with no confirmed record (a supervisor from before this record, or `--once`) is `refused`.
 
@@ -1263,6 +1308,8 @@ A sandboxed `cenci babysit <pr>` forwards the arm to the host daemon (`hostArmSp
 - The daemon records the child it started, its pid and start time, in the record's existing `child` field (`babysit.ForwardedSpawned`, reached through the `armRecordChild` seam) right after `armStartBabysit` returns and before the reaper and the wait start. It writes only on a `requested` record of the arm's own generation and reads the start time once through the same probe; any other state or generation is an error and leaves the record byte for byte as it was. No schema change: `child` already exists, and the supervisor still records itself there after adopting.
 - Adoption requires `child` to equal the adopting process (pid and start time; a start time on one side only never matches). A record whose `child` is zero or names another process is never adopted, so another child of the same daemon, one that resolves the same repo and PR, cannot take it and be answered `confirmed` for a supervisor the daemon did not start for that request. An old daemon's child-less record is likewise never adopted: the arm ends `pending` and the old reaper refuses it. There is no compatibility fallback.
 - The arming child can read the record before the daemon's write lands, so while the record is still its parent's launch-origin `requested` record with no `child` it re-reads every `supervisionPoll` for at most `adoptionChildWait` (1 second, below `supervisionConfirmWait` and the 4s `armSpawnBudget`) and adopts as soon as the record names it; otherwise it ends `pending`, as an arm in flight does. A record that names another child, or a host arm's `process:` origin, is never waited on.
+
+A `stop` before the adoption is final for that arm (#2023): a `stopped` record with a `launch:` origin whose requester is the child's own parent, or whose `child` is the adopting process (a reparented child, or one that cannot read its parent's start), is left unwritten, and the child ends `refused` with `the arm was stopped before the supervisor confirmed` and starts no supervisor, with or without a recorded child. A new forwarded arm is a new record the daemon writes at the next generation, so it is adopted as usual.
 
 Anything else is classified as before, and a host arm, whose parent is a shell, never adopts. If the daemon cannot record the child, it writes one always-on log line (see **Log**), never kills the child and never answers `confirmed`. Accepted gap: if the child's `gh repo view` names a repo other than the daemon's key, the record is never adopted. The daemon answers `pending` or `refused`, the reaper refuses the record when the child exits, and it is never `confirmed`.
 

@@ -187,14 +187,21 @@ func spawnFixture(t *testing.T, cmd *exec.Cmd) *fixtureProc {
 // signal can never beat it.
 func startOwnedFixture(t *testing.T, ignoreTerm bool) *fixtureProc {
 	t.Helper()
-	if !procfsReadable() {
-		t.Skip("real ownership check needs a readable procfs")
-	}
-	ready := filepath.Join(t.TempDir(), "ready")
 	script := `: > "$2"; sleep 30; :`
 	if ignoreTerm {
 		script = `trap "" TERM; ` + script
 	}
+	return startScriptFixture(t, script)
+}
+
+// startScriptFixture runs script under sh with the same owned cmdline, and
+// returns once the script has created its ready file "$2".
+func startScriptFixture(t *testing.T, script string) *fixtureProc {
+	t.Helper()
+	if !procfsReadable() {
+		t.Skip("real ownership check needs a readable procfs")
+	}
+	ready := filepath.Join(t.TempDir(), "ready")
 	p := spawnFixture(t, exec.Command("sh", "-c", script, "babysit", "42", ready))
 	deadline := time.Now().Add(5 * time.Second)
 	for {

@@ -105,6 +105,10 @@ const (
 	verdictDuplicate
 	// verdictInFlight: another arm is under way; nothing was written.
 	verdictInFlight
+	// verdictStopped: the launch record of this child's arm was stopped before the
+	// child adopted it (#2023); nothing was written and the child must not start a
+	// supervisor.
+	verdictStopped
 )
 
 var (
@@ -294,6 +298,13 @@ func (s *supervisionStore) request(repo, pr, origin string, requester procID) (a
 // another process is verdictInFlight, like any other arm in flight. parent is the
 // child's own parent process, never a value read from the environment, and the
 // adoption happens only once: after it the requester is the child, not parent.
+//
+// A stopped record with a launch origin that is still requested by parent, or that
+// names requester as its child, is that same daemon record after `cenci babysit
+// stop` (#2023): it is verdictStopped with no write, so the stopped arm never
+// starts a supervisor. The recorded child stands on its own, since it may have been
+// reparented or unable to read its parent's start. A new forwarded arm is written
+// by the daemon itself, so this never blocks it.
 func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, parent procID) (armVerdict, supervisionRecord, error) {
 	name, n, err := supervisionKey(repo, pr)
 	if err != nil || !originPattern.MatchString(origin) || !validProc(requester) || requester.PID <= 0 {
@@ -323,6 +334,10 @@ func (s *supervisionStore) requestAdopting(repo, pr, origin string, requester, p
 				return nil
 			case inFlight(rec):
 				verdict, out = verdictInFlight, rec
+				return nil
+			case rec.State == supStopped && strings.HasPrefix(rec.Origin, "launch:") &&
+				((parent.PID > 0 && rec.Requester == parent) || rec.Child == requester):
+				verdict, out = verdictStopped, rec
 				return nil
 			}
 			gen = rec.Generation + 1
@@ -415,10 +430,11 @@ func (s *supervisionStore) refuse(repo, pr string, gen int64, reason string) err
 	})
 }
 
-// stop ends the supervision. With owner nil (a host stop) any requested, pending
-// or confirmed record of generation gen becomes stopped; with owner set (the
-// child on a terminal PR) the record must be confirmed to that very owner. A
-// stopped record stays stopped (no-op) and a refused one is errSupervisionStale.
+// stop ends the supervision of one named generation. With owner nil (recovery's
+// merged or closed PR) any requested, pending or confirmed record of generation
+// gen becomes stopped; with owner set (the child on a terminal PR) the record must
+// be confirmed to that very owner. A stopped record stays stopped (no-op) and a
+// refused one is errSupervisionStale. `cenci babysit stop` uses stopCurrent.
 func (s *supervisionStore) stop(repo, pr string, gen int64, owner *procID) error {
 	if owner != nil && (!validProc(*owner) || owner.PID <= 0) {
 		return errSupervisionInvalid
@@ -436,6 +452,50 @@ func (s *supervisionStore) stop(repo, pr string, gen int64, owner *procID) error
 		rec.State = supStopped
 		return true, nil
 	})
+}
+
+// stopCurrent is the host stop's one locked step (#2023): it reads whatever
+// generation is current, lets check refuse, and marks a requested, pending or
+// confirmed record stopped, returning it with the owner recorded at that instant.
+// A stopped or refused record is returned unwritten. With no record it returns
+// exists false and creates nothing; an unreadable one is errSupervisionUnreadable
+// and is left untouched. An error from check is returned as it is, with nothing
+// written; after any other error the record returned proves nothing.
+func (s *supervisionStore) stopCurrent(repo, pr string, check func(supervisionRecord) error) (supervisionRecord, bool, error) {
+	name, n, err := supervisionKey(repo, pr)
+	if err != nil {
+		return supervisionRecord{}, false, err
+	}
+	// Lock-free first: taking the lock creates the store, and reading does not.
+	if _, exists, err := s.readRecord(name, repo, n); err != nil || !exists {
+		return supervisionRecord{}, false, mapSupervisionErr(err)
+	}
+	var (
+		rec      supervisionRecord
+		exists   bool
+		checkErr error
+	)
+	err = s.store.WithLock(func() error {
+		var err error
+		rec, exists, err = s.readRecord(name, repo, n)
+		if err != nil || !exists {
+			return err
+		}
+		if check != nil {
+			if checkErr = check(rec); checkErr != nil {
+				return nil
+			}
+		}
+		if rec.State != supRequested && rec.State != supPending && rec.State != supConfirmed {
+			return nil
+		}
+		rec.State, rec.UpdatedAt = supStopped, supervisionNow().UTC()
+		return s.write(name, rec)
+	})
+	if checkErr != nil {
+		return rec, exists, checkErr
+	}
+	return rec, exists, mapSupervisionErr(err)
 }
 
 // claimRecovery is the recovery claim (#1848): when the key's record still carries

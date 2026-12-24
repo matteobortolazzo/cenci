@@ -865,6 +865,121 @@ func TestClaimRecoveryRejectsAnInvalidRequester(t *testing.T) {
 	}
 }
 
+// #2023: the host stop marks whatever generation is current, not the one an
+// earlier read saw, and returns the owner recorded at that instant.
+func TestStopCurrentMarksTheGenerationThatMovedOnAfterARead(t *testing.T) {
+	e := newArmEnv(t)
+	fake := stubSupervisionProbe(t)
+	ownerA := procID{PID: probeFakePID, Start: "5"}
+	ownerB := procID{PID: probeFakePID + 1, Start: "6"}
+	fake.set(ownerA.PID, probeAnswer{})
+	seedRecordFor(t, e, supConfirmed, ownerA)
+	sup := e.sup()
+	read, _, err := sup.read("o/r", "42")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sup.claimRecovery("o/r", "42", read.Generation, selfProc()); err != nil {
+		t.Fatalf("claimRecovery: %v", err)
+	}
+	if err := sup.confirm("o/r", "42", 2, ownerB); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+
+	rec, exists, err := sup.stopCurrent("o/r", "42", nil)
+
+	if err != nil || !exists || rec.Generation != 2 || rec.State != supStopped || rec.Owner != ownerB {
+		t.Fatalf("stopCurrent = %+v, %v, %v; want generation 2 stopped with the new owner", rec, exists, err)
+	}
+	e.requireRecord(supStopped, 2)
+}
+
+// #2023: requested, pending and confirmed records become stopped; stopped and
+// refused ones are returned unwritten.
+func TestStopCurrentByRecordState(t *testing.T) {
+	for _, state := range []string{supRequested, supPending, supConfirmed, supStopped, supRefused} {
+		t.Run(state, func(t *testing.T) {
+			e := newArmEnv(t)
+			switch state {
+			case supStopped:
+				seedRecordFor(t, e, supConfirmed, selfProc())
+				if err := e.sup().stop("o/r", "42", 1, nil); err != nil {
+					t.Fatal(err)
+				}
+			case supRefused:
+				seedRecordFor(t, e, supRequested, selfProc())
+				if err := e.sup().refuse("o/r", "42", 1, "no free slot"); err != nil {
+					t.Fatal(err)
+				}
+			default:
+				seedRecordFor(t, e, state, selfProc())
+			}
+			before := readFileBytes(t, e.recordPath())
+
+			rec, exists, err := e.sup().stopCurrent("o/r", "42", nil)
+
+			if err != nil || !exists {
+				t.Fatalf("stopCurrent = %v, %v", exists, err)
+			}
+			if state == supStopped || state == supRefused {
+				if rec.State != state || !bytes.Equal(readFileBytes(t, e.recordPath()), before) {
+					t.Errorf("record = %+v, want the %s record unwritten", rec, state)
+				}
+				return
+			}
+			if rec.State != supStopped {
+				t.Errorf("returned state = %s, want stopped", rec.State)
+			}
+			e.requireRecord(supStopped, 1)
+		})
+	}
+}
+
+func TestStopCurrentRefusals(t *testing.T) {
+	t.Run("an absent record creates nothing", func(t *testing.T) {
+		e := newArmEnv(t)
+		e.mkdir()
+		rec, exists, err := e.sup().stopCurrent("o/r", "42", func(supervisionRecord) error {
+			t.Error("check ran with no record")
+			return nil
+		})
+		if err != nil || exists || rec != (supervisionRecord{}) {
+			t.Errorf("stopCurrent = %+v, %v, %v; want no record", rec, exists, err)
+		}
+		requireMissing(t, filepath.Join(e.dir, supervisionDirName), "supervision store")
+	})
+
+	t.Run("an error from check keeps its class and writes nothing", func(t *testing.T) {
+		e := newArmEnv(t)
+		seedRecordFor(t, e, supConfirmed, selfProc())
+		before := readFileBytes(t, e.recordPath())
+		refusal := &classifiedError{class: ErrSupervisorUnverified, msg: "no"}
+
+		_, _, err := e.sup().stopCurrent("o/r", "42", func(supervisionRecord) error { return refusal })
+
+		if !errors.Is(err, ErrSupervisorUnverified) || err.Error() != "no" {
+			t.Errorf("stopCurrent = %v, want the check's own error", err)
+		}
+		if !bytes.Equal(readFileBytes(t, e.recordPath()), before) {
+			t.Error("the record was written after a refusal")
+		}
+	})
+
+	t.Run("an unreadable record is left untouched", func(t *testing.T) {
+		e := newArmEnv(t)
+		writeUnreadableRecord(t, e)
+
+		_, _, err := e.sup().stopCurrent("o/r", "42", nil)
+
+		if !errors.Is(err, errSupervisionUnreadable) {
+			t.Errorf("stopCurrent = %v, want errSupervisionUnreadable", err)
+		}
+		if got := string(readFileBytes(t, e.recordPath())); got != "{broken" {
+			t.Errorf("record = %q, want it untouched", got)
+		}
+	})
+}
+
 // #1848 P2: a `stopped` written by `cenci babysit stop` after the scan read the
 // generation and before the claim is never superseded.
 func TestClaimRecoveryNeverBeatsAStopWrittenAfterTheScan(t *testing.T) {
@@ -878,7 +993,9 @@ func TestClaimRecoveryNeverBeatsAStopWrittenAfterTheScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recordStopped(e.dir, "o/r", "42")
+	if _, _, err := e.sup().stopCurrent("o/r", "42", nil); err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := e.sup().claimRecovery("o/r", "42", scanned.Generation, selfProc()); !errors.Is(err, errSupervisionStale) {
 		t.Fatalf("claimRecovery after the stop = %v, want errSupervisionStale", err)
