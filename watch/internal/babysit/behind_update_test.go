@@ -43,10 +43,10 @@ func buView(head, base string, mods ...func(*buSpec)) string {
 	}
 	refs := make([]string, 0, len(sp.closing))
 	for _, n := range sp.closing {
-		refs = append(refs, fmt.Sprintf(`{"number":%d}`, n))
+		refs = append(refs, closingRefJSON(n))
 	}
-	return fmt.Sprintf(`{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":%q,"baseRefOid":%q,"isCrossRepository":%t,"baseRefName":%q,"mergeable":%q,"mergeStateStatus":%q,"isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[%s]}`,
-		head, base, sp.cross, sp.baseRef, sp.mergeable, sp.mergeState, strings.Join(refs, ","))
+	return fmt.Sprintf(`{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":%q,"baseRefOid":%q,"isCrossRepository":%t,"baseRefName":%q,"mergeable":%q,"mergeStateStatus":%q,"isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":%q,"closingIssuesReferences":[%s]}`,
+		head, base, sp.cross, sp.baseRef, sp.mergeable, sp.mergeState, testPRURL, strings.Join(refs, ","))
 }
 
 func buClean(head, base string, mods ...func(*buSpec)) string {

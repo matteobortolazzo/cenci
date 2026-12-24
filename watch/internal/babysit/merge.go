@@ -48,8 +48,10 @@ const mergeQueueQuery = `query($owner:String!,$name:String!,$number:Int!){reposi
 // `gh issue view` call: a ticket re-estimated since the first pass holds the
 // merge at the size stage), base-ref policy,
 // default branch (#870: read before the policy, which is read only for a base
-// equal to it; the pin, base and fork-state checks run on this fresh view, and
-// a grant hold skips the label fetch), paginated comments/reviews (feeding a
+// equal to it; the pin, base and fork-state checks run on this fresh view, as
+// does the closing references' split by repository (#2039: only the PR's own
+// repository's issues are read), and a grant hold skips the label fetch),
+// paginated comments/reviews (feeding a
 // read-only new-feedback detection pass via detectNewFeedbackKeys), a full revalidation of every known
 // feedback key -- pending AND previously addressed -- via revalidateFeedback
 // (#885: this pass rereads authoritative GraphQL thread/review state fresh,
@@ -144,9 +146,7 @@ func recheckAutomergeInputs(s *State, first automergeInputs) (automergeInputs, s
 		BaseRef:            pr.BaseRefName,
 		IsCrossRepository:  pr.IsCrossRepository,
 	}
-	for _, i := range pr.ClosingIssuesReferences {
-		in.ClosingIssues = append(in.ClosingIssues, i.Number)
-	}
+	in.ClosingIssues, in.OtherRepoIssues, in.UnknownRepoIssues = splitClosingIssues(pr)
 	for _, f := range pr.Files {
 		in.Files = append(in.Files, f.Path)
 	}

@@ -291,6 +291,8 @@ type State struct {
 	// AutomergePin (#870) is the grant inputs recorded on the first successful
 	// `gh pr view`: additive `omitempty`, no stateSchemaVersion bump, kept by
 	// stop, re-arm and reset, gone only with the state file. Nil means no pin.
+	// Its closing issues are those of the PR's own repository (#2039); a pin an
+	// older version wrote may still hold another repository's number.
 	AutomergePin *automergePin `json:"automergePin,omitempty"`
 
 	// BranchUpdate (#1475) is the per-(head, base) record of the head-pinned,
@@ -358,8 +360,9 @@ type State struct {
 }
 
 // automergePin is State.AutomergePin (#870): the sorted, de-duplicated closing
-// issues and the base ref the PR had when babysit first read it. ClosingIssues
-// has no omitempty so an empty pin is stored as [].
+// issues of the PR's own repository (#2039) and the base ref the PR had when
+// babysit first read it. ClosingIssues has no omitempty so an empty pin is
+// stored as [].
 type automergePin struct {
 	ClosingIssues []int     `json:"closingIssues"`
 	BaseRef       string    `json:"baseRef"`

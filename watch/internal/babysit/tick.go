@@ -156,6 +156,17 @@ func handleTerminalPR(t *tickRun) (done, terminal bool, err error) {
 			var childErrs []error
 			var closedChildren []int
 			for _, i := range pr.ClosingIssuesReferences {
+				// #2039: only a number in the PR's own repository names an issue
+				// of s.Repo. A skip is not an error: retrying could not change it.
+				switch classifyClosingIssue(pr.URL, i) {
+				case issueRepoSame:
+				case issueRepoOther:
+					fmt.Printf("PR #%s: closing issue #%d is in another repository; not relabeled\n", s.PR, i.Number)
+					continue
+				default:
+					fmt.Printf("PR #%s: closing issue #%d has an unknown repository; not relabeled\n", s.PR, i.Number)
+					continue
+				}
 				if _, stderr, err := execGh("issue", "edit", strconv.Itoa(i.Number), "--repo", s.Repo, "--add-label", "Implemented", "--remove-label", "In Review"); err != nil {
 					childErrs = append(childErrs, fmt.Errorf("label issue #%d: %s: %w", i.Number, strings.TrimSpace(stderr), err))
 					continue

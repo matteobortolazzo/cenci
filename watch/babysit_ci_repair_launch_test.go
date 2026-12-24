@@ -338,7 +338,7 @@ func (w *ciRepairWorld) setPR(t *testing.T, head string) {
 	t.Helper()
 	pr, err := json.Marshal(map[string]any{
 		"number": 42, "title": "Change", "state": "OPEN", "headRefName": ciRepairBranch, "headRefOid": head,
-		"url": "https://example/pr/42", "closingIssuesReferences": []map[string]any{{"number": 7}},
+		"url": "https://github.com/o/r/pull/42", "closingIssuesReferences": []map[string]any{{"number": 7, "url": "https://github.com/o/r/issues/7"}},
 		"isCrossRepository": false, "baseRefName": "main",
 	})
 	if err != nil {

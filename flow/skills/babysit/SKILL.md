@@ -171,8 +171,10 @@ and the pause markers reset, only when the supervisor reads a confirmed green he
 with no conflict hold, which includes a rerun that goes green at the same head. Pending or
 unknown checks, zero checks, a failed read and a head change alone never end it.
 
-On a merged PR, each closing issue's `In Review` label swaps to `Implemented` first,
-exactly as before. The supervisor then reconciles split-parent completion at merge
+On a merged PR, the `In Review` label swaps to `Implemented` first, on
+only the closed issues in the PR's own repository; a closing issue in another or an
+unknown repository is skipped and reported. The supervisor then
+reconciles split-parent completion at merge
 time from the live native GitHub parent/sub-issue graph — never from a plan-time
 `isLastChild` value. For each closed issue's native `parent`, once every native
 `subIssues` node on that parent reads `CLOSED`, the parent is eligible to close.

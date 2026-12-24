@@ -911,7 +911,7 @@ revisions and receipts, the outstanding review launch and consumed nonces, plus 
 bookkeeping (`heldUntrustedKeys`, `untrustedLaunchCounts`, kept even for a pruned discussion key (#1539), and `headMoveHold`, so a stop and
 re-arm never drops a security hold), the resolution-actor bookkeeping (`actorHeldKeys` and
 `actorAttestations`, #862, limited to pending and addressed keys; `reset` never clears either) and `automergePin` (#870: the
-closing-issue set and base ref pinned at arm or on the first successful tick; it survives stop,
+closing issues of the PR's own repository (#2039) and base ref pinned at arm or on the first successful tick; it survives stop,
 re-arm and `reset`, is never overwritten, and is gone only with the state file) and `branchUpdate`
 (#1475, the per-pair update record: a stop and re-arm never repeats an update already issued at
 the same (head, base) pair and never drops an unsupported or exhausted hold; unlike the pin,

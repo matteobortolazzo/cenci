@@ -37,6 +37,10 @@
 #     lifecycle Implemented row, ticket-splitting paragraph)
 #   - flow/skills/implement/SKILL.md (Last child ≠ parent complete note)
 #   - docs/orchestration.md (lifecycle table row + Implemented paragraph)
+#
+# Ticket #2039 adds the Codex stale parent reference check (codex.md, plus the
+# Codex line in phase-9-pr.md) and limits the merge relabel to the PR's own
+# repository (flow/README.md, the babysit skill, docs/orchestration.md).
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || { echo "parent-merge-reconcile.test.sh: failed to resolve script directory." >&2; exit 2; }
@@ -106,6 +110,31 @@ REGISTRY_UNAUDITED_ROW_MARKER='| `parent-unaudited` | `<!-- cenci-parent-unaudit
 REGISTRY_REVIEW_CONSUMER_MARKER='`watch/internal/babysit` (a newer review starts a new unaudited-hold comment round)'
 REGISTRY_FORGED_MARKER='can only add or suppress that comment, never close a parent'
 REGISTRY_RETIRED_AUTOCLOSE_MARKER='on the next merge tick'
+
+CODEX_CHECK_MARKER='Every ticket-mode run on a split child runs this check, whatever its `isLastChild` value, before any commit, push or PR edit.'
+CODEX_SKIP_MARKER='Ticketless runs and tickets with no parent skip it.'
+CODEX_PARENT_READ_MARKER='A failed parent read is not "no parent"'
+CODEX_READS_MARKER="Check every commit in \`origin/main..HEAD\`, and any existing PR's \`body\` and \`closingIssuesReferences\`"
+CODEX_MERGED_MARKER='An already merged PR stops the run before any write, and the parent is not reported as protected.'
+CODEX_RECONCILE_MARKER='A found reference is reconciled to `Related to #<parentId>` through the Phase 9 stale-reference procedure'
+CODEX_NO_AUDIT_MARKER='with no Parent Close Gate run and no gap report posted'
+CODEX_HEAD_ORDER_MARKER="Reconcile a reference on HEAD before creating this run's commit"
+CODEX_SHA_MARKER='on a commit other than HEAD, or on several commits, stops the run and reports the commit SHAs for manual repair'
+CODEX_PRECEDENCE_MARKER="This order takes precedence over Phase 9's commit-then-reconcile order and over its plain \`git commit --amend -F\` command"
+CODEX_MESSAGE_ONLY_MARKER="Amend the message only (\`git -C <abs-worktree-path> commit --amend --only -F <file>\`)"
+CODEX_CLOSING_ONLY_MARKER='Only closing references count toward this stop'
+CODEX_UNREADABLE_MARKER='A commit scan, PR read or parent read still unreadable after one retry stops the run before any commit, push or PR edit'
+CODEX_STOP_MARKER='Every stop of this check runs `checkpoint.mjs block` at `pr` and the **Goal lifecycle** stop step.'
+CODEX_DRAFT_MARKER='a draft recovery that would need another push stops'
+CODEX_RECOVERY_MARKER='run the **Stale parent reference check** again before the recovered PR is recorded or armed'
+
+PHASE9_CODEX_MARKER='A Codex run applies this section, and the Merged-PR Guard after it, to every split child whatever its `isLastChild` value'
+
+OWN_REPO_RELABEL_MARKER="only the closed issues in the PR's own repository"
+README_RETIRED_STEP1_RELABEL_MARKER='relabeling every issue the PR closed'
+README_RETIRED_CLOSING_RELABEL_MARKER='relabeling each issue closed by the merged PR'
+BABYSIT_RETIRED_RELABEL_MARKER="each closing issue's \`In Review\` label swaps"
+ORCH_RETIRED_RELABEL_MARKER='on every issue the PR closed'
 
 # --- the shared sentence, in all five files ---------------------------------
 
@@ -182,6 +211,61 @@ assert_file_contains "${ORCHESTRATION_DOC}" "${ORCH_PARA_MARKER}" \
   "must describe merge-time split-parent reconciliation in the Implemented paragraph"
 assert_file_lacks "${ORCHESTRATION_DOC}" "${ORCH_RETIRED_TOPOLOGY_MARKER}" \
   "must retire the claim that two concurrent sibling PRs still close the parent on topology alone"
+
+# --- #2039: codex.md stale parent reference check ---------------------------
+
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_CHECK_MARKER}" \
+  "must require the check on every split child before any commit, push or PR edit"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_SKIP_MARKER}" \
+  "must state that ticketless runs and tickets with no parent skip the check"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_PARENT_READ_MARKER}" \
+  "must not treat a failed parent read as no parent"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_READS_MARKER}" \
+  "must check every branch commit and any existing PR's body and closing references"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_MERGED_MARKER}" \
+  "must stop on a merged PR without reporting the parent as protected"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_RECONCILE_MARKER}" \
+  "must reconcile a found reference through the Phase 9 stale-reference procedure"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_NO_AUDIT_MARKER}" \
+  "must run no Parent Close Gate and post no gap report when reconciling"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_HEAD_ORDER_MARKER}" \
+  "must reconcile HEAD before creating this run's commit"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_SHA_MARKER}" \
+  "must stop with the commit SHAs on a reference amend cannot reach"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_PRECEDENCE_MARKER}" \
+  "must state that the Codex order and amend command take precedence over Phase 9's"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_MESSAGE_ONLY_MARKER}" \
+  "must amend the commit message only"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_CLOSING_ONLY_MARKER}" \
+  "must count only closing references toward the manual-repair stop"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_UNREADABLE_MARKER}" \
+  "must stop on an unreadable commit scan, PR read or parent read"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_STOP_MARKER}" \
+  "must block the pr checkpoint on every stop of the check"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_DRAFT_MARKER}" \
+  "must give Draft safeguards precedence over reconciliation"
+assert_file_contains "${IMPLEMENT_CODEX}" "${CODEX_RECOVERY_MARKER}" \
+  "must repeat the check on already-exists recovery before recording or arming"
+
+# --- #2039: phase-9-pr.md Codex line ----------------------------------------
+
+assert_file_contains "${PHASE9}" "${PHASE9_CODEX_MARKER}" \
+  "must state that a Codex run applies the stale-reference section to every split child"
+
+# --- #2039: relabel limited to the PR's own repository ----------------------
+
+for relabel_doc in "${FLOW_README}" "${BABYSIT_SKILL}" "${ORCHESTRATION_DOC}"; do
+  assert_file_contains "${relabel_doc}" "${OWN_REPO_RELABEL_MARKER}" \
+    "must say babysit relabels only the closed issues in the PR's own repository"
+done
+assert_file_lacks "${FLOW_README}" "${README_RETIRED_STEP1_RELABEL_MARKER}" \
+  "must retire the every-closed-issue relabel claim in the tick list"
+assert_file_lacks "${FLOW_README}" "${README_RETIRED_CLOSING_RELABEL_MARKER}" \
+  "must retire the each-closed-issue relabel claim in the babysit section's closing line"
+assert_file_lacks "${BABYSIT_SKILL}" "${BABYSIT_RETIRED_RELABEL_MARKER}" \
+  "must retire the each-closing-issue relabel claim"
+assert_file_lacks "${ORCHESTRATION_DOC}" "${ORCH_RETIRED_RELABEL_MARKER}" \
+  "must retire the every-closed-issue relabel claim"
 
 echo "parent-merge-reconcile.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

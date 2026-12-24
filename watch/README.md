@@ -4670,12 +4670,22 @@ refused with a fixed reason and the file is kept.
   flow/docs/ticket-sizing.md)`), and `--json` adds that reason as `malformed_reason`.
 - The grant inputs match the pin and the PR is not a fork. At arm (or on the first
   tick whose `gh pr view` succeeds, when arming's read failed) babysit pins the PR's
-  closing-issue set (sorted, de-duplicated) and its base ref as `automergePin`, and never
-  overwrites it. Every later evaluation, the pre-merge recheck included, holds when the
-  closing issues differ (`closing issues changed since arm`) or the base ref differs
-  (`base branch changed since arm`); the detail names the pinned and observed values and
-  says to merge by hand. No command clears the hold; the comparison is stateless, so it
-  ends only if the PR returns to the pinned values. A state with no pin holds under
+  closing issues in its own repository (sorted, de-duplicated) and its base ref as
+  `automergePin`, and never overwrites it. A closing reference is local only when its
+  `url` and the PR's own `url` name the same repository. Every evaluation, the pre-merge
+  recheck included, holds a PR with any other closing reference, and a human merges it:
+  `PR closes an issue in another repository`, or `closing issue repository unknown` when a
+  `url` is missing or unreadable (with both, the first). The detail starts with `merge by
+  hand` and lists the issue numbers, no label or body of any closing issue is read, and the
+  hold ends if the reference is removed. For a pin taken by this version, a local issue
+  that replaces another repository's same-numbered one therefore reads as a change from
+  the pin. A pin an older version took may still hold the foreign number, so no drift is
+  reported then (the live repository check still holds the PR while the foreign reference
+  is present). Every later evaluation
+  holds when the closing issues differ (`closing issues changed since arm`) or the base
+  ref differs (`base branch changed since arm`); the detail names the pinned and observed
+  values and says to merge by hand. No command clears the hold; the comparison is
+  stateless, so it ends only if the PR returns to the pinned values. A state with no pin holds under
   `automerge grant pin missing`. A PR whose head is in another repository
   (`isCrossRepository` true) holds under `PR head is in a different repository`, and one
   whose view carries no `isCrossRepository` holds under `PR cross-repository state

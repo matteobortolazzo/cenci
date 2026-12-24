@@ -53,7 +53,7 @@ const (
 	e2eRepoGh  = "repo view --json nameWithOwner --jq .nameWithOwner"
 	// e2eArmGh is the one read the supervisor start itself makes: the PR as the arm pins it.
 	e2eArmGh  = "pr view 42 --repo o/r --json number,title,state,headRefName,headRefOid,mergedAt,closingIssuesReferences,url,baseRefName,mergeable,mergeStateStatus,isDraft,changedFiles,additions,deletions,files,isCrossRepository,baseRefOid"
-	e2ePRJSON = `{"number":42,"title":"t","state":"OPEN","headRefName":"feature","headRefOid":"sha-1","baseRefName":"main","url":"https://example.invalid/o/r/pull/42","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"closingIssuesReferences":[{"number":7}],"files":[]}`
+	e2ePRJSON = `{"number":42,"title":"t","state":"OPEN","headRefName":"feature","headRefOid":"sha-1","baseRefName":"main","url":"https://example.invalid/o/r/pull/42","mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","isDraft":false,"isCrossRepository":false,"closingIssuesReferences":[{"number":7,"url":"https://example.invalid/o/r/issues/7"}],"files":[]}`
 
 	e2eRoleEnv    = "CENCI_E2E_RECOVERY_ROLE"
 	e2eOutEnv     = "CENCI_E2E_RECOVERY_OUT"

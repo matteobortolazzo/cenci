@@ -729,7 +729,7 @@ func TestTickBannerOnLaterLineIsStillDetectedNormally(t *testing.T) {
 
 func TestTickMergedRelabelsClosingIssues(t *testing.T) {
 	var calls [][]string
-	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	// The 4th response answers #811's new post-relabel parent-relationship
 	// read (`gh issue view 9 --json parent`); a null parent means
 	// reconcileParents does no further work, so this test's original
@@ -752,6 +752,135 @@ func TestTickMergedRelabelsClosingIssues(t *testing.T) {
 	}
 }
 
+// -- #2039: a closing reference names a local issue only through its url ------
+
+// mergedPRWithRefs is a merged `pr view` body carrying prURL and the raw closing
+// references.
+func mergedPRWithRefs(prURL string, refs ...string) string {
+	return fmt.Sprintf(`{"number":42,"title":"Done","state":"MERGED","url":%q,"closingIssuesReferences":[%s]}`, prURL, strings.Join(refs, ","))
+}
+
+// The exact call list is asserted, so any `gh issue` call for a reference that
+// is not in the PR's own repository fails the test.
+func TestTickMergedActsOnlyOnTheOwnRepositoryClosingIssues(t *testing.T) {
+	const (
+		otherRepo = "is in another repository; not relabeled"
+		noRepo    = "has an unknown repository; not relabeled"
+	)
+	skip := func(n int, why string) string { return fmt.Sprintf("PR #42: closing issue #%d %s\n", n, why) }
+	for _, tc := range []struct {
+		name      string
+		refs      []string
+		relabeled []int
+		skipped   []string
+	}{
+		{"a local and a foreign issue", []string{closingRefJSON(9), foreignRefJSON(12)}, []int{9}, []string{skip(12, otherRepo)}},
+		{"only a foreign issue", []string{foreignRefJSON(9)}, nil, []string{skip(9, otherRepo)}},
+		{"the same number here and in another repository", []string{closingRefJSON(9), foreignRefJSON(9)}, []int{9}, []string{skip(9, otherRepo)}},
+		{"a reference with no url", []string{`{"number":9}`}, nil, []string{skip(9, noRepo)}},
+		{"a reference with an unparseable url", []string{`{"number":9,"url":"://nope"}`}, nil, []string{skip(9, noRepo)}},
+		{"every skipped reference gets its own line", []string{foreignRefJSON(12), `{"number":13}`}, nil, []string{skip(12, otherRepo), skip(13, noRepo)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script := map[string]ghResp{
+				prViewCallKey("42"): {stdout: mergedPRWithRefs(testPRURL, tc.refs...)},
+				selfHealKey:         {stdout: `{}`},
+			}
+			want := []string{"gh " + prViewCallKey("42"), "gh " + selfHealKey}
+			for _, n := range tc.relabeled {
+				edit := fmt.Sprintf("issue edit %d --repo o/r --add-label Implemented --remove-label In Review", n)
+				parent := fmt.Sprintf("issue view %d --repo o/r --json parent", n)
+				script[edit] = ghResp{stdout: `{}`}
+				script[parent] = ghResp{stdout: `{"parent":null}`}
+				want = append(want, "gh "+edit, "gh "+parent)
+			}
+			var calls [][]string
+			ghStub(t, &calls, script)
+			s := State{PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+
+			output := captureStdout(t)
+			terminal, _, err := tick(&s)
+			out := output()
+
+			if err != nil || !terminal {
+				t.Fatalf("tick = terminal %v, err %v, want terminal with no error", terminal, err)
+			}
+			if got := callLines(calls); !reflect.DeepEqual(got, want) {
+				t.Errorf("calls = %#v, want exactly %#v", got, want)
+			}
+			var skipped []string
+			for _, line := range strings.SplitAfter(out, "\n") {
+				if strings.Contains(line, "not relabeled") {
+					skipped = append(skipped, line)
+				}
+			}
+			if !slices.Equal(skipped, tc.skipped) {
+				t.Errorf("skip lines = %q, want %q", skipped, tc.skipped)
+			}
+		})
+	}
+}
+
+// A repository renamed while supervised: state still records the old name, both
+// URLs carry the new one, so the issue is local.
+func TestTickMergedRenamedRepositoryStillRelabelsItsOwnIssues(t *testing.T) {
+	const edit = "issue edit 9 --repo o/r --add-label Implemented --remove-label In Review"
+	var calls [][]string
+	ghStub(t, &calls, map[string]ghResp{
+		prViewCallKey("42"):                     {stdout: mergedPRWithRefs("https://github.com/o/renamed/pull/42", `{"number":9,"url":"https://github.com/o/renamed/issues/9"}`)},
+		selfHealKey:                             {stdout: `{}`},
+		edit:                                    {stdout: `{}`},
+		"issue view 9 --repo o/r --json parent": {stdout: `{"parent":null}`},
+	})
+	s := State{PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}
+
+	terminal, _, err := tick(&s)
+
+	if err != nil || !terminal {
+		t.Fatalf("tick = terminal %v, err %v, want terminal with no error", terminal, err)
+	}
+	if n := countCalls(calls, edit); n != 1 {
+		t.Fatalf("relabels of #9 = %d, want 1: %#v", n, calls)
+	}
+}
+
+// Unit table: the malformed-URL matrix an integration test cannot reasonably
+// reach.
+func TestClassifyClosingIssue(t *testing.T) {
+	const issue9 = "https://github.com/o/r/issues/9"
+	for _, tc := range []struct {
+		name, prURL, issueURL string
+		number                int
+		want                  issueRepo
+	}{
+		{"same repository", testPRURL, issue9, 9, issueRepoSame},
+		{"owner and name differ only in letter case", testPRURL, "https://GitHub.com/O/R/issues/9", 9, issueRepoSame},
+		{"renamed repository, both URLs carry the new name", "https://github.com/o/new/pull/42", "https://github.com/o/new/issues/9", 9, issueRepoSame},
+		{"another repository", testPRURL, "https://github.com/o/other/issues/9", 9, issueRepoOther},
+		{"another owner", testPRURL, "https://github.com/other/r/issues/9", 9, issueRepoOther},
+		{"another host", testPRURL, "https://ghe.example/o/r/issues/9", 9, issueRepoOther},
+		{"no PR url", "", issue9, 9, issueRepoUnknown},
+		{"PR url without a host", "/o/r/pull/42", issue9, 9, issueRepoUnknown},
+		{"PR url is an issue url", "https://github.com/o/r/issues/42", issue9, 9, issueRepoUnknown},
+		{"PR url has a further segment", testPRURL + "/files", issue9, 9, issueRepoUnknown},
+		{"PR url number is not positive", "https://github.com/o/r/pull/0", issue9, 9, issueRepoUnknown},
+		{"PR url has no owner", "https://github.com//r/pull/42", "https://github.com//r/issues/9", 9, issueRepoUnknown},
+		{"no issue url", testPRURL, "", 9, issueRepoUnknown},
+		{"unparseable issue url", testPRURL, "://nope", 9, issueRepoUnknown},
+		{"issue url without a host", testPRURL, "/o/r/issues/9", 9, issueRepoUnknown},
+		{"issue url is a pull url", testPRURL, "https://github.com/o/r/pull/9", 9, issueRepoUnknown},
+		{"issue url ends in another number", testPRURL, "https://github.com/o/r/issues/12", 9, issueRepoUnknown},
+		{"issue url pads the number", testPRURL, "https://github.com/o/r/issues/009", 9, issueRepoUnknown},
+		{"issue number is not positive", testPRURL, "https://github.com/o/r/issues/0", 0, issueRepoUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyClosingIssue(tc.prURL, closingIssue{Number: tc.number, URL: tc.issueURL}); got != tc.want {
+				t.Errorf("classifyClosingIssue(%q, #%d %q) = %v, want %v", tc.prURL, tc.number, tc.issueURL, got, tc.want)
+			}
+		})
+	}
+}
+
 // prViewCallKey is the exact `pr view` call key tick() issues, shared by the
 // #811 merge-time parent-reconciliation wiring tests below (each needs to
 // script it via the arg-dispatching ghStub, unlike withCommands' sequential
@@ -768,7 +897,7 @@ func prViewCallKey(pr string) string {
 // and never reaches the parent write/comment-read paths at all.
 func TestTickMergedNonChildClosingIssueMakesExactlyOneExtraParentRead(t *testing.T) {
 	var calls [][]string
-	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	ghStub(t, &calls, map[string]ghResp{
 		prViewCallKey("42"): {stdout: merged},
 		selfHealKey:         {stdout: `{}`},
@@ -822,7 +951,7 @@ func TestTickMergedNonChildClosingIssueMakesExactlyOneExtraParentRead(t *testing
 // that already succeeded earlier in the same tick.
 func TestTickMergedParentReadFailureIsNonTerminalAndPreservesChildEdit(t *testing.T) {
 	var calls [][]string
-	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	ghStub(t, &calls, map[string]ghResp{
 		prViewCallKey("42"): {stdout: merged},
 		selfHealKey:         {stdout: `{}`},
@@ -860,7 +989,7 @@ func TestTickMergedParentReadFailureIsNonTerminalAndPreservesChildEdit(t *testin
 // zero parent writes while the child's own relabel is retained.
 func TestTickMergedGapReportHoldIsTerminalWithDistinguishableStdoutLine(t *testing.T) {
 	var calls [][]string
-	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	script := map[string]ghResp{
 		prViewCallKey("42"): {stdout: merged},
 		selfHealKey:         {stdout: `{}`},
@@ -932,7 +1061,7 @@ func callLines(calls [][]string) []string {
 // TestTickAcrossTwoSeparateMergesClosesParentOnlyAfterSecondChild and expected
 // the second tick to close the parent.
 func TestTickAcrossTwoSeparateMergesHoldsUnauditedParent(t *testing.T) {
-	mergedFirst := `{"number":42,"title":"Child A","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"id":"I_5","number":5}]}`
+	mergedFirst := `{"number":42,"title":"Child A","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"id":"I_5","number":5,"url":"https://github.com/o/r/issues/5"}]}`
 	var calls1 [][]string
 	ghStub(t, &calls1, map[string]ghResp{
 		prViewCallKey("42"): {stdout: mergedFirst},
@@ -957,7 +1086,7 @@ func TestTickAcrossTwoSeparateMergesHoldsUnauditedParent(t *testing.T) {
 		t.Fatalf("first tick calls = %#v, want exactly %#v", got, wantCalls1)
 	}
 
-	mergedSecond := `{"number":43,"title":"Child B","state":"MERGED","url":"https://example/pr/43","closingIssuesReferences":[{"id":"I_9","number":9}]}`
+	mergedSecond := `{"number":43,"title":"Child B","state":"MERGED","url":"https://github.com/o/r/pull/43","closingIssuesReferences":[{"id":"I_9","number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	var calls2 [][]string
 	ghStub(t, &calls2, map[string]ghResp{
 		prViewCallKey("43"): {stdout: mergedSecond},
@@ -994,7 +1123,7 @@ func TestTickAcrossTwoSeparateMergesHoldsUnauditedParent(t *testing.T) {
 }
 
 // mergedClosingParent is a merged PR that closes both child #9 and parent #20.
-const mergedClosingParent = `{"number":42,"title":"Last child","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"id":"I_9","number":9},{"id":"I_20","number":20}]}`
+const mergedClosingParent = `{"number":42,"title":"Last child","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"id":"I_9","number":9,"url":"https://github.com/o/r/issues/9"},{"id":"I_20","number":20,"url":"https://github.com/o/r/issues/20"}]}`
 
 // mergedClosingParentScript answers a tick over mergedClosingParent that
 // closes parent #20.
@@ -1043,7 +1172,7 @@ func TestTickMergedParentClosingReferenceClosesParent(t *testing.T) {
 func TestTickMergedParentCommentFailureIsPrinted(t *testing.T) {
 	var calls [][]string
 	script := closeSequenceScript(commentsJSON("no marker here"))
-	script[prViewCallKey("42")] = ghResp{stdout: `{"number":42,"title":"Last child","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"id":"I_9","number":9}]}`}
+	script[prViewCallKey("42")] = ghResp{stdout: `{"number":42,"title":"Last child","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"id":"I_9","number":9,"url":"https://github.com/o/r/issues/9"}]}`}
 	script[graphKey20] = ghResp{stdout: allClosedGraph20}
 	script["issue edit 9 --repo o/r --add-label Implemented --remove-label In Review"] = ghResp{stdout: `{}`}
 	script[commentKey20] = ghResp{err: errors.New("exit status 1: rate limited")}
@@ -2346,7 +2475,7 @@ func TestTickConflictHeldGreenTickDoesNotResetTheCIBudget(t *testing.T) {
 // ConflictRepairSHA, mergeability still UNKNOWN) while the checks are green.
 func TestTickAutomergeHeldOnCIRepairPendingWhileTheGreenResetIsSuppressed(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
-	pr := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	pr := `{"number":42,"title":"Change","state":"OPEN","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"UNKNOWN","mergeStateStatus":"UNKNOWN","isDraft":false,"isCrossRepository":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	var calls [][]string
 	withScriptedCommands(t, []scriptedCall{
 		{out: pr},

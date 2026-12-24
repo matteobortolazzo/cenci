@@ -50,7 +50,7 @@ func TestConfirmedMergePostsExactlyOneAttributionComment(t *testing.T) {
 	script = append(script, automergeGreenRecheckScript()...)
 	script = append(script,
 		scriptedCall{out: "Merged pull request #42 (o/r)"},
-		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`},
+		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`},
 		scriptedCall{out: "https://example/pr/42#issuecomment-1"},
 	)
 	withScriptedCommands(t, script, &calls)
@@ -129,7 +129,7 @@ func TestConfirmedMergeAttributionBodyCarriesSkippedSuffix(t *testing.T) {
 	)...)
 	script = append(script,
 		scriptedCall{out: "Merged pull request #42 (o/r)"},
-		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`},
+		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`},
 		scriptedCall{out: "https://example/pr/42#issuecomment-1"},
 	)
 	withScriptedCommands(t, script, &calls)
@@ -261,7 +261,7 @@ func TestAttributionCommentFailureLeavesMergeConfirmed(t *testing.T) {
 	script = append(script, automergeGreenRecheckScript()...)
 	script = append(script,
 		scriptedCall{out: "Merged pull request #42 (o/r)"},
-		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`},
+		scriptedCall{out: `{"number":42,"title":"Change","state":"MERGED","headRefName":"feature","headRefOid":"abc","baseRefName":"main","mergeable":"MERGEABLE","isDraft":false,"changedFiles":1,"additions":5,"deletions":2,"files":[{"path":"watch/internal/babysit/x.go"}],"url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`},
 		scriptedCall{out: "could not add comment: rate limited", err: errors.New("exit status 1")},
 	)
 	withScriptedCommands(t, script, &calls)
@@ -300,7 +300,7 @@ func TestAttributionCommentFailureLeavesMergeConfirmed(t *testing.T) {
 // accumulate a second comment.
 func TestAlreadyMergedTickPostsNoSecondAttributionComment(t *testing.T) {
 	var calls [][]string
-	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://example/pr/42","closingIssuesReferences":[{"number":9}]}`
+	merged := `{"number":42,"title":"Done","state":"MERGED","url":"https://github.com/o/r/pull/42","closingIssuesReferences":[{"number":9,"url":"https://github.com/o/r/issues/9"}]}`
 	withCommands(t, []string{merged, `{}`, `{}`, `{"parent":null}`}, &calls)
 
 	s := State{PR: "42", Repo: "o/r", Agent: "claude", IntervalSeconds: 60, CurrentDelaySeconds: 60}

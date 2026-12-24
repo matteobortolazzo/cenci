@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -50,11 +51,80 @@ type prFile struct {
 }
 
 // closingIssue is one issue a PR closes on merge. ID is its immutable node ID,
-// which tells it apart from a same-numbered issue of another repository.
+// which tells it apart from a same-numbered issue of another repository. A PR
+// can close an issue of another repository, so Number names a local issue only
+// after classifyClosingIssue has compared URL with the PR's own url (#2039).
 type closingIssue struct {
 	ID     string `json:"id"`
 	Number int    `json:"number"`
+	URL    string `json:"url"`
 }
+
+// issueRepo is where a closing reference points, judged against the PR that
+// carries it (#2039). The zero value is issueRepoUnknown, so a case nobody
+// decided fails closed.
+type issueRepo int
+
+const (
+	issueRepoUnknown issueRepo = iota
+	issueRepoSame
+	issueRepoOther
+)
+
+// classifyClosingIssue reports whether issue is in the repository of the PR at
+// prURL: the url `gh pr view` returned in the same response, never
+// State.Repo, which keeps the old name after a rename. The PR url must be
+// /<owner>/<repo>/pull/<n> and the issue url /<owner>/<repo>/issues/<Number>,
+// each with a host, else the answer is unknown. Host, owner and repository are
+// compared case-insensitively.
+func classifyClosingIssue(prURL string, issue closingIssue) issueRepo {
+	prRepo, prNum, prOK := repoItemURL(prURL, "pull")
+	refRepo, refNum, refOK := repoItemURL(issue.URL, "issues")
+	switch {
+	case !prOK || !refOK || prNum < 1 || refNum != issue.Number || refNum < 1:
+		return issueRepoUnknown
+	case strings.EqualFold(prRepo, refRepo):
+		return issueRepoSame
+	default:
+		return issueRepoOther
+	}
+}
+
+// repoItemURL splits a `<scheme>://<host>/<owner>/<repo>/<kind>/<n>` url into
+// its "<host>/<owner>/<repo>" and n. n must be written canonically (no sign or
+// leading zero).
+func repoItemURL(rawURL, kind string) (repo string, n int, ok bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return "", 0, false
+	}
+	parts := strings.Split(u.Path, "/")
+	if len(parts) != 5 || parts[0] != "" || parts[1] == "" || parts[2] == "" || parts[3] != kind {
+		return "", 0, false
+	}
+	n, err = strconv.Atoi(parts[4])
+	if err != nil || strconv.Itoa(n) != parts[4] {
+		return "", 0, false
+	}
+	return u.Host + "/" + parts[1] + "/" + parts[2], n, true
+}
+
+// splitClosingIssues returns the numbers of pr's closing references by
+// classifyClosingIssue's answer, each in the order the PR lists them.
+func splitClosingIssues(pr prView) (same, other, unknown []int) {
+	for _, i := range pr.ClosingIssuesReferences {
+		switch classifyClosingIssue(pr.URL, i) {
+		case issueRepoSame:
+			same = append(same, i.Number)
+		case issueRepoOther:
+			other = append(other, i.Number)
+		default:
+			unknown = append(unknown, i.Number)
+		}
+	}
+	return same, other, unknown
+}
+
 type prView struct {
 	Number                  int            `json:"number"`
 	Title                   string         `json:"title"`
@@ -97,18 +167,17 @@ func normalizeIssues(issues []int) []int {
 	return slices.Compact(out)
 }
 
-// pinGrantIfAbsent records pr's closing issues and base ref as s.AutomergePin
-// (#870) unless a pin already exists: an existing pin is never overwritten, so
-// a PR that changes its own grant inputs while supervised is compared against
-// what babysit first saw. Only arm and tick call it.
+// pinGrantIfAbsent records pr's closing issues of its own repository and its
+// base ref as s.AutomergePin (#870) unless a pin already exists: an existing pin
+// is never overwritten, so a PR that changes its own grant inputs while
+// supervised is compared against what babysit first saw. Another repository's
+// issue, or an unknown one, is left out (#2039), so a later swap to the
+// same-numbered local issue reads as a change. Only arm and tick call it.
 func pinGrantIfAbsent(s *State, pr prView) {
 	if s.AutomergePin != nil {
 		return
 	}
-	issues := make([]int, 0, len(pr.ClosingIssuesReferences))
-	for _, i := range pr.ClosingIssuesReferences {
-		issues = append(issues, i.Number)
-	}
+	issues, _, _ := splitClosingIssues(pr)
 	s.AutomergePin = &automergePin{
 		ClosingIssues: normalizeIssues(issues),
 		BaseRef:       pr.BaseRefName,
