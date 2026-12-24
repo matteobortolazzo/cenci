@@ -214,6 +214,9 @@ type Daemon struct {
 	worktreeInFlight       bool
 	worktreeEvalResults    chan worktreeEvalResult
 	worktreeRemoveDone     chan struct{}
+	// worktreeRunHolds is the loop-owned on-change memory of the worktrees an
+	// owned run holds (logRunHolds).
+	worktreeRunHolds map[string]string
 
 	// armLimiter is hostArmSpawn's mutex-guarded token bucket (armspawn.go),
 	// gating the whole arm path -- before pane/repo resolution, not just the
@@ -346,8 +349,8 @@ func (d *Daemon) attachReceiver(recv *ipc.EventReceiver) {
 // their sandbox gate).
 // newDaemon leaves them inert -- the arm and stop/status seams nack, the launch
 // lookup never matches, procKiller, cleanupReader, cleanupInventory, cleanupRevalidate,
-// babysitHolds, babysitRecover, babysitRecoverPersist, owned.list, owned.sameProcess
-// and worktreeReader are nil -- so newDaemon-based
+// babysitHolds, babysitRecover, babysitRecoverPersist, owned.list, owned.legacy,
+// owned.sameProcess and worktreeReader are nil -- so newDaemon-based
 // tests never shell out, read the babysit state directory or signal real
 // processes. Run is the only production caller,
 // and TestInstallHostSeams_InstallsTheRealProcessKiller,
@@ -387,6 +390,7 @@ func (d *Daemon) installHostSeams(armCapable func(agent, workflow string) bool) 
 	// A sandbox has neither the host's launch records nor its processes.
 	if os.Getenv("CENCI_SANDBOX") != "1" {
 		d.owned.list, d.owned.sameProcess = hostOwnedRuns, refinerun.SameProcess
+		d.owned.legacy = hostLegacyHolds
 	}
 	d.worktreeReader = &ticketstate.Reader{}
 	d.newWorktreeResolver = func() repoResolver { return &ticketstate.Resolver{} }

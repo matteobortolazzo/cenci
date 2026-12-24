@@ -3,20 +3,28 @@ package main_test
 import (
 	"context"
 	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -117,6 +125,9 @@ func newWTWorld(t *testing.T) *wtWorld {
 		"f="+q(w.tmuxState)+"/$kind.$n; [ -f \"$f\" ] || f="+q(w.tmuxState)+"/$kind.last\n"+
 		"cat \"$f\"\n")
 	w.script("gh", "if [ -f "+q(w.ghAnswer)+" ]; then cat "+q(w.ghAnswer)+"; else echo 'gh: not logged in' >&2; exit 1; fi\n")
+	// Core is unreachable unless a test says otherwise; without the stub a real
+	// herdr-core on the host PATH could answer.
+	w.script("herdr-core", "exit 5\n")
 	w.tmuxFails(wtNoServer)
 	return w
 }
@@ -400,6 +411,7 @@ func (w *wtWorld) env(extra ...string) []string {
 		"CENCI_SOCKET_DIR=" + w.sockDir, "CENCI_SANDBOX=", "TMUX=", "TMUX_PANE=",
 		"GH_TOKEN=", "GITHUB_TOKEN=", "GH_ENTERPRISE_TOKEN=", "GITHUB_ENTERPRISE_TOKEN=", "GH_HOST=",
 		"GH_CONFIG_DIR=" + filepath.Join(w.home, "gh"),
+		"HC_SOCKET=" + filepath.Join(w.sockDir, "core.sock"),
 	}
 	env = append(env, wtGitConfigEnv()...)
 	return append(env, extra...)
@@ -841,9 +853,9 @@ func TestWorktreesLs_MalformedDaemonSnapshotStillShowsAWindowedTicketInUse(t *te
 	}
 }
 
-// With no daemon running prune still runs, notes that only tmux windows and pane
-// directories were checked, and removes a stale clean worktree: an absent daemon
-// is benign, unlike a daemon whose reply cannot be read.
+// With no daemon running prune still runs, notes what was checked without it (the
+// owned runs included, #1909), and removes a stale clean worktree: an absent
+// daemon is benign, unlike a daemon whose reply cannot be read.
 func TestWorktreesPrune_NoDaemonNotesTheLimitedCheckAndStillRemoves(t *testing.T) {
 	w := newWTWorld(t)
 	w.addWT("stale-clean")
@@ -852,9 +864,9 @@ func TestWorktreesPrune_NoDaemonNotesTheLimitedCheckAndStillRemoves(t *testing.T
 	out, code := w.run("worktrees", "prune")
 
 	wantExit(t, code, 0, out)
-	if !strings.Contains(out, "daemon snapshot unavailable") ||
-		!strings.Contains(out, "only tmux windows and pane directories are checked") {
-		t.Errorf("prune output lacks the daemon-unavailable note:\n%s", out)
+	note := wantLine(t, out, `note: daemon snapshot unavailable \(.*\); .*checked.*`)
+	if !strings.Contains(note, "runs") || strings.Contains(note, "only tmux windows and pane directories") {
+		t.Errorf("the note %q does not say that owned runs are checked too", note)
 	}
 	wantLine(t, out, `removed stale-clean: stale, freed `+wtSize+` \(\d+ bytes\)`)
 	if w.exists(".worktrees", "stale-clean") {
@@ -1137,6 +1149,304 @@ func TestWorktrees_MissingTmuxBinaryFailsClosed(t *testing.T) {
 	wantLine(t, out, `kept stale-clean: in-use status unknown\b.*`)
 	if !w.exists(".worktrees", "stale-clean") {
 		t.Error("nothing may be removed when tmux cannot be run")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Owned Herdr runs with the daemon down (#1909)
+// ---------------------------------------------------------------------------
+
+const (
+	wtLaunchID  = "fedcba9876543210fedcba9876543210"
+	wtAddress   = "t1a"
+	wtCreatedMs = 1700000000000
+)
+
+// wtRunKey is the run of ticket 42 in the world's repository.
+var wtRunKey = refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "refine"}
+
+func (w *wtWorld) runStoreDir() string { return filepath.Join(w.stateHome, "cenci", "refine-runs") }
+
+// reserveRun writes the run's reservation the way `cenci run` does, with this
+// live test process as its launcher, and returns the store and the generation.
+func (w *wtWorld) reserveRun(terminal herdr.Terminal) (*refinerun.Store, string) {
+	w.t.Helper()
+	s := refinerun.New(w.runStoreDir(), refinerun.Options{Seams: refinerun.Seams{
+		Terminal: func(context.Context, string) (herdr.Terminal, herdr.Result) { return terminal, herdr.Present },
+	}})
+	start, _ := capacity.ProbeProcess(os.Getpid())
+	res, err := s.Reserve(context.Background(), wtRunKey, refinerun.Launch{
+		LauncherPID: os.Getpid(), LauncherStart: start, Backend: refinerun.BackendHerdr, LaunchID: wtLaunchID,
+	})
+	if err != nil || res.State != refinerun.Fresh {
+		w.t.Fatalf("Reserve: %+v, %v", res, err)
+	}
+	return s, res.Record.Generation
+}
+
+// confirmRun records a placed host run whose terminal process is pid.
+func (w *wtWorld) confirmRun(pid int) {
+	w.t.Helper()
+	s, gen := w.reserveRun(herdr.Terminal{Address: wtAddress, Name: "42-refine", CreatedMs: wtCreatedMs, Pid: pid, State: "live"})
+	if err := s.Confirm(wtRunKey, wtLaunchID, gen, refinerun.Placement{Address: wtAddress}); err != nil {
+		w.t.Fatalf("Confirm: %v", err)
+	}
+}
+
+// verifiedRun records a host run that Core and the process table both prove, and
+// returns a func that ends its terminal process.
+func (w *wtWorld) verifiedRun() (end func()) {
+	w.t.Helper()
+	if runtime.GOOS != "linux" {
+		w.t.Skip("a host run's launch ID is read through /proc, which only Linux has")
+	}
+	helper := exec.Command("sleep", "300")
+	helper.Env = []string{"CENCI_RUN_LAUNCH_ID=" + wtLaunchID}
+	if err := helper.Start(); err != nil {
+		w.t.Fatal(err)
+	}
+	end = sync.OnceFunc(func() { _ = helper.Process.Kill(); _ = helper.Wait() })
+	w.t.Cleanup(end)
+	reply := fmt.Sprintf(`{"address":%q,"name":"42-refine","pid":%d,"created_ms":%d,"state":"live"}`,
+		wtAddress, helper.Process.Pid, wtCreatedMs)
+	w.script("herdr-core", `[ "$1" = get ] || exit 1`+"\nprintf '%s' "+exectest.ShellQuote(reply)+"\n")
+	w.confirmRun(helper.Process.Pid)
+	return end
+}
+
+// wantRunState fails unless the binary itself reads the one run as state, under
+// the same environment prune runs in.
+func (w *wtWorld) wantRunState(state string) {
+	w.t.Helper()
+	out, _ := w.run("runs", "ls", "--json")
+	rows := decodeRows(w.t, out)
+	if len(rows) != 1 || rows[0].State != state {
+		w.t.Fatalf("runs = %+v, want one in state %q", rows, state)
+	}
+}
+
+// runRecords are the store's record files by name. There is at least one, so an
+// unchanged comparison cannot pass on an empty store.
+func (w *wtWorld) runRecords() map[string]string {
+	w.t.Helper()
+	records := (&runsFixture{t: w.t, dir: w.runStoreDir()}).records()
+	if len(records) == 0 {
+		w.t.Fatal("no run records")
+	}
+	return records
+}
+
+// newRunWorld has two idle, removable worktrees: ticket 42's and, as the control
+// that no run holds, ticket 43's.
+func newRunWorld(t *testing.T) *wtWorld {
+	t.Helper()
+	w := newWTWorld(t)
+	w.addWT("42-work")
+	w.addWT("43-work")
+	w.age("42-work", "43-work")
+	return w
+}
+
+// P12: with the daemon down, `cenci worktrees` reads the run store itself, and a
+// run not proven exited keeps its ticket's worktree. The records stay as they are.
+func TestWorktreesPrune_KeepsTheWorktreeOfAnUnresolvedRunWithTheDaemonDown(t *testing.T) {
+	tests := []struct {
+		name  string
+		seed  func(*wtWorld)
+		state string // as `cenci runs ls` reads it
+	}{
+		{"Core unreachable", func(w *wtWorld) {
+			w.confirmRun(os.Getpid())
+		}, "unknown"},
+		{"launcher still running", func(w *wtWorld) { w.reserveRun(herdr.Terminal{}) }, "starting"},
+		{"verified", func(w *wtWorld) { w.verifiedRun() }, "active"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newRunWorld(t)
+			tt.seed(w)
+			w.wantRunState(tt.state)
+			records := w.runRecords()
+
+			ls, code := w.run("worktrees", "ls")
+			wantExit(t, code, 0, ls)
+			dry, code := w.run("worktrees", "prune", "--dry-run")
+			wantExit(t, code, 0, dry)
+			out, code := w.run("worktrees", "prune")
+			wantExit(t, code, 0, out)
+
+			wantLine(t, ls, `42-work\s+keep\s+in use\b.*`)
+			wantLine(t, ls, `43-work\s+stale\s+.*`)
+			const why = `in use \(refine run on #42; see cenci runs ls\)`
+			wantLine(t, dry, `keep 42-work: `+why)
+			wantLine(t, out, `kept 42-work: `+why)
+			wantLine(t, out, `removed 43-work: stale, .*`)
+			if !w.exists(".worktrees", "42-work") {
+				t.Error("42-work has an unresolved run and must survive")
+			}
+			if got := w.runRecords(); !reflect.DeepEqual(got, records) {
+				t.Errorf("the run records changed:\n%v\nwant\n%v", got, records)
+			}
+		})
+	}
+}
+
+// A record of an older release holds its worktree unless its launch processes
+// are proven gone; a container that cannot be read proves nothing.
+func TestWorktreesPrune_LegacyHerdrRunHoldsUnlessProvenGone(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		docker string
+		held   bool
+	}{
+		{"alive", `[ "$1" = exec ] && printf '123\t456\n'` + "\nexit 0\n", true},
+		{"not alive", "exit 0\n", false},
+		{"unreadable", "exit 1\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newRunWorld(t)
+			w.script("docker", tt.docker)
+			sum := sha256.Sum256([]byte("acme/widgets\x0042\x00refine"))
+			if err := os.MkdirAll(w.runStoreDir(), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			record := fmt.Sprintf(`{"schema":1,"repo":"acme/widgets","issue":42,"workflow":"refine","launcherPid":1,"launcherStart":"1","backend":"herdr","socket":"","session":"","windowId":"","paneId":"","address":%q,"launchId":%q,"container":"claude-cenci-r-1","runtime":"docker","name":"42-refine","status":"confirmed","reservedAt":"2026-12-01T10:00:00Z","confirmedAt":"2026-12-01T10:05:00Z"}`,
+				wtAddress, wtLaunchID)
+			if err := os.WriteFile(filepath.Join(w.runStoreDir(), hex.EncodeToString(sum[:])+".json"), []byte(record), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			records := w.runRecords()
+
+			out, code := w.run("worktrees", "prune")
+
+			wantExit(t, code, 0, out)
+			wantLine(t, out, `removed 43-work: stale, .*`)
+			if tt.held {
+				wantLine(t, out, `kept 42-work: in use \(refine run on #42; see cenci runs ls\)`)
+			} else {
+				wantLine(t, out, `removed 42-work: stale, .*`)
+			}
+			if got := w.runRecords(); !reflect.DeepEqual(got, records) {
+				t.Errorf("the run records changed:\n%v\nwant\n%v", got, records)
+			}
+		})
+	}
+}
+
+// A pull request run names no ticket, so prune says which pull request holds the
+// worktrees.
+func TestWorktreesPrune_NamesThePullRequestRunThatHoldsAWorktree(t *testing.T) {
+	w := newRunWorld(t)
+	s := refinerun.New(w.runStoreDir(), refinerun.Options{})
+	start, _ := capacity.ProbeProcess(os.Getpid())
+	res, err := s.Reserve(context.Background(), refinerun.Key{Repo: "acme/widgets", Issue: 90, Workflow: "ci-repair"}, refinerun.Launch{
+		LauncherPID: os.Getpid(), LauncherStart: start, Backend: refinerun.BackendHerdr, LaunchID: wtLaunchID,
+	})
+	if err != nil || res.State != refinerun.Fresh {
+		t.Fatalf("Reserve: %+v, %v", res, err)
+	}
+
+	out, code := w.run("worktrees", "prune")
+
+	wantExit(t, code, 0, out)
+	for _, name := range []string{"42-work", "43-work"} {
+		wantLine(t, out, `kept `+name+`: in use \(ci-repair run on PR #90; see cenci runs ls\)`)
+	}
+}
+
+// The control for the cases above: a proven exit holds nothing, and reading it
+// deletes no record.
+func TestWorktreesPrune_RemovesTheWorktreeOfAnExitedRun(t *testing.T) {
+	w := newRunWorld(t)
+	end := w.verifiedRun()
+	end()
+	w.script("herdr-core", "exit 3\n")
+	w.wantRunState("exited")
+	records := w.runRecords()
+
+	out, code := w.run("worktrees", "prune")
+
+	wantExit(t, code, 0, out)
+	wantLine(t, out, `removed 42-work: stale, .*`)
+	wantLine(t, out, `removed 43-work: stale, .*`)
+	if got := w.runRecords(); !reflect.DeepEqual(got, records) {
+		t.Errorf("the run records changed:\n%v\nwant\n%v", got, records)
+	}
+}
+
+// corruptRecord is a record path of the world's run store that cannot be read.
+func (w *wtWorld) corruptRecord() string {
+	w.t.Helper()
+	if err := os.MkdirAll(w.runStoreDir(), 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	return filepath.Join(w.runStoreDir(), strings.Repeat("a", 64)+".json")
+}
+
+// One record that cannot be read may be any ticket's run: every worktree is kept
+// as unknown, the ticketless one included.
+func TestWorktreesPrune_UnreadableRunStoreKeepsEveryWorktree(t *testing.T) {
+	w := newRunWorld(t)
+	w.addWT("stale-clean")
+	w.age("stale-clean")
+	record := w.corruptRecord()
+	if err := os.WriteFile(record, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := w.fingerprint()
+	names := []string{"42-work", "43-work", "stale-clean"}
+
+	ls, code := w.run("worktrees", "ls")
+	wantExit(t, code, 0, ls)
+	dry, code := w.run("worktrees", "prune", "--dry-run")
+	wantExit(t, code, 0, dry)
+	out, code := w.run("worktrees", "prune")
+	wantExit(t, code, 0, out)
+
+	wantLine(t, out, `note: in-use status unknown: .*`)
+	for _, name := range names {
+		wantLine(t, out, `kept `+name+`: in-use status unknown\b.*`)
+		if row := wantLine(t, ls, name+`\s+stale\s+.*`); !strings.Contains(row, wtNoteUnk) {
+			t.Errorf("ls row %q lacks %q", row, wtNoteUnk)
+		}
+		if plan := wantLine(t, dry, `would remove `+name+`: stale, .*`); !strings.Contains(plan, wtNoteUnk) {
+			t.Errorf("dry-run line %q lacks %q", plan, wtNoteUnk)
+		}
+	}
+	w.wantUnchanged(before)
+
+	// The control: the same worktrees go once the store can be read.
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	again, code := w.run("worktrees", "prune")
+	wantExit(t, code, 0, again)
+	for _, name := range names {
+		wantLine(t, again, `removed `+name+`: stale, .*`)
+	}
+}
+
+// The run store is read again right before each removal: a record that turns
+// unreadable after the pass classified its worktrees (here: on the fake tmux's
+// second call) keeps what is left. 43-work is judged after 42-work, so it is kept
+// whichever source the re-check reads first.
+func TestWorktreesPrune_RechecksTheRunStoreRightBeforeEachRemoval(t *testing.T) {
+	w := newRunWorld(t)
+	record := w.corruptRecord()
+	marker := filepath.Join(w.home, "tmux-ran")
+	q := exectest.ShellQuote
+	w.script("tmux", "if [ -f "+q(marker)+" ]; then umask 077; echo 'not json' > "+q(record)+"; fi\n"+
+		": > "+q(marker)+"\necho "+q(wtNoServer)+" >&2\nexit 1\n")
+
+	out, code := w.run("worktrees", "prune")
+
+	wantExit(t, code, 0, out)
+	wantLine(t, out, `kept 43-work: in-use status unknown\b.*`)
+	if !w.exists(".worktrees", "43-work") {
+		t.Error("43-work must survive a store that turned unreadable")
+	}
+	if _, err := os.Lstat(record); err != nil {
+		t.Errorf("the fake tmux never wrote the record, so the re-check proved nothing: %v", err)
 	}
 }
 

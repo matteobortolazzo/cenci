@@ -173,6 +173,31 @@ action, and the record's owner re-checked last. It never deletes a record; the s
 does that on a proven exit. `unknown` permits neither closing a terminal nor removing
 a worktree. A kept shell at a run's address is not the run, and is not `active`.
 
+**Worktree reclaim (#1909)**, both the daemon pass and `cenci worktrees`, reads
+`Owned` (every record, so it works with the daemon down) through
+`daemon.OwnedInUse`. Only `exited` frees a worktree: `pending`, `verified` and
+`unknown` hold it, and `workflow complete` changes nothing. A store error, or a
+row with no number (an unreadable record, or one that changed while it was
+checked), keeps every worktree as `in-use status unknown`.
+
+- An issue run holds the worktrees of its number, in any repository.
+- A pull request run records no ticket. It holds the tickets babysit state says its
+  pull request may close, and every ticketed worktree when no state says.
+- A worktree without a ticket number is not tied to any run, so a run started from
+  inside one does not hold it.
+- `Owned` does not return schema 1 and 2 records, so they are never published or
+  counted toward capacity. Reclaim reads the Herdr ones through `LegacyHolds`: one
+  holds its number until the launch-process probe answers a definite no. An unreadable
+  listing is not a no, and neither is a reservation, which records no container.
+  `cenci runs ls` shows them.
+- A keep caused by a run names its workflow and number (`LiveState.RunHold`), on the
+  `prune` line and in the daemon log without `-verbose`.
+- A guard that reads live sources before a destructive removal reads the slow sources
+  first and the fast ones last. `ReadLiveState` reads the owned runs before the tmux
+  pane listing, so the fast snapshot is as fresh as possible when the worktree is
+  removed; a fast read taken before a slow probe is stale by the time the removal runs
+  (#1909).
+
 ## Legacy tmux work
 
 `cenci run` declines a tracked Herdr launch while tmux work may still hold the

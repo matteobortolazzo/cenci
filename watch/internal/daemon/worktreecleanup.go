@@ -1,7 +1,9 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"log"
 	"regexp"
 	"slices"
@@ -10,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
@@ -28,12 +31,14 @@ const worktreeCleanupPassTimeout = 5 * time.Minute
 // every worktree off it; applyWorktreeGuards re-checks the in-use and babysit
 // guards against fresh in-memory state on the loop; removeWorktrees reads the live
 // state again before each survivor, re-judges it with strict guards and removes it
-// off the loop. worktreeInFlight stays set from the first step to the last, so at most one
-// pass is in flight. Every doubt keeps the worktree: if any in-use source cannot
-// be read (the tmux window list, or the daemon snapshot for any reason other than
-// the daemon not running), nothing is removed, and a babysit state that cannot be
-// read keeps its ticket's worktree (#1300; the close paths stay fail-open). Every log line starts with
-// "worktree-cleanup:", and none includes a remote URL.
+// off the loop. worktreeInFlight stays set from the first step to the last, so at
+// most one pass is in flight. Every doubt keeps the worktree: if any in-use source
+// cannot be read (the tmux window list, the owned-run store, or the daemon
+// snapshot for any reason other than the daemon not running), nothing is removed,
+// an owned run not proven exited keeps its ticket's worktree (#1909), and a
+// babysit state that cannot be read keeps its ticket's worktree (#1300; the close
+// paths stay fail-open). Every log line starts with "worktree-cleanup:", and none
+// includes a remote URL.
 
 // outcomeReader reads the detailed outcome of tickets for a repo; production is
 // *ticketstate.Reader.
@@ -51,9 +56,11 @@ type worktreeCandidate struct {
 }
 
 // worktreeEvalResult is what the evaluate step hands back to the loop: the
-// worktrees that classified as removable.
+// worktrees that classified as removable, and why an owned run keeps others (by
+// worktree label).
 type worktreeEvalResult struct {
 	removable []worktreeCandidate
+	runHolds  map[string]string
 }
 
 // worktreeDeps are the seams and loop-built inputs the worker steps run against.
@@ -62,6 +69,8 @@ type worktreeDeps struct {
 	resolver       repoResolver
 	listPanes      func() ([]tmux.LivePane, error)
 	inSandbox      func() bool
+	ownedList      func(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error)
+	ownedLegacy    func(ctx context.Context) ([]refinerun.OwnedRun, error)
 	registryPath   string
 	userConfigPath string
 	babysit        func(ticket string) (blocked bool, reason string, err error)
@@ -81,6 +90,8 @@ func (d *Daemon) worktreeSeams(snap *watch.StateSnapshot) worktreeDeps {
 		resolver:       d.newWorktreeResolver(),
 		listPanes:      d.worktreeListPanes,
 		inSandbox:      d.worktreeInSandbox,
+		ownedList:      d.owned.list,
+		ownedLegacy:    d.owned.legacy,
 		registryPath:   d.worktreeRegistryPath,
 		userConfigPath: d.worktreeUserConfigPath,
 		babysit:        blocks,
@@ -96,19 +107,55 @@ func strictBabysit(ticket string) (bool, string, error) {
 	return babysit.BlocksCloseStrict(ticket, "", "")
 }
 
-// liveSources reads tmux and the sandbox gate through the injected seams and the
-// daemon snapshot from the loop-built copy: the daemon never dials its own socket.
+// liveSources reads tmux, the owned runs and the sandbox gate through the injected
+// seams and the daemon snapshot from the loop-built copy: the daemon never dials
+// its own socket. Every record is read, not the daemon's in-memory runs, which
+// miss the lost and degraded ones, and the older releases' records too.
 func (deps worktreeDeps) liveSources() worktreeclean.LiveSources {
 	return worktreeclean.LiveSources{
 		ListPanes:    deps.listPanes,
 		InSandbox:    deps.inSandbox,
 		ReadSnapshot: func() (*watch.StateSnapshot, error) { return deps.snapshot, nil },
+		OwnedRuns: func(ctx context.Context) ([]worktreeclean.OwnedRun, error) {
+			if deps.ownedList == nil || deps.ownedLegacy == nil {
+				return nil, errors.New("no owned-run store is wired")
+			}
+			runs, err := deps.ownedList(ctx, func(refinerun.OwnedRun) bool { return true })
+			older, olderErr := deps.ownedLegacy(ctx)
+			return OwnedInUse(append(runs, older...), cmp.Or(err, olderErr))
+		},
 	}
 }
 
+// OwnedInUse reduces the store's owned runs to the ones that still hold a
+// worktree: every run not proven exited. The daemon pass and `cenci worktrees`
+// share it. Any error means the answer is unknown, whatever rows came back, and
+// so does a row with no number: its record could not be read, or changed while it
+// was checked, so it may be any ticket's run.
+func OwnedInUse(runs []refinerun.OwnedRun, err error) ([]worktreeclean.OwnedRun, error) {
+	var held []worktreeclean.OwnedRun
+	for _, run := range runs {
+		switch {
+		case run.Issue == 0:
+			if err == nil {
+				err = errors.New("a run's record could not be read, or changed while it was checked")
+			}
+		case run.Verdict != refinerun.VerdictExited:
+			held = append(held, worktreeclean.OwnedRun{
+				Repo:        run.Repository,
+				Workflow:    run.Workflow,
+				Number:      run.Issue,
+				PullRequest: refinerun.Key{Workflow: run.Workflow}.Subject() == refinerun.SubjectPR,
+			})
+		}
+	}
+	return held, err
+}
+
 // options are the classification options for one candidate over live, with strict
-// guards: an unknown in-use status (an unreadable window list or a non-benign
-// snapshot error) or an unreadable babysit state keeps the worktree.
+// guards: an unknown in-use status (an unreadable window list or owned-run store,
+// or a non-benign snapshot error) or an unreadable babysit state keeps the
+// worktree.
 func (deps worktreeDeps) options(c worktreeCandidate, live worktreeclean.LiveState) worktreeclean.Options {
 	return worktreeclean.Options{
 		StaleAfter: c.staleAfter,
@@ -184,7 +231,7 @@ func evaluateWorktreeCleanup(ctx context.Context, deps worktreeDeps) worktreeEva
 			continue
 		}
 		seen[repo.MainRoot] = true
-		res.removable = append(res.removable, evaluateWorktreeRepo(ctx, deps, live, identity.Repo, repo, entries)...)
+		evaluateWorktreeRepo(ctx, deps, live, identity.Repo, repo, entries, &res)
 	}
 	return res
 }
@@ -223,28 +270,27 @@ func updateWorktreeRegistry(ctx context.Context, deps worktreeDeps) []string {
 	return repoDirs
 }
 
-// evaluateWorktreeRepo judges the worktrees of one repo and returns the removable
-// ones. A malformed or disabled worktreeCleanup config skips the repo before any
-// GitHub read.
-func evaluateWorktreeRepo(ctx context.Context, deps worktreeDeps, live worktreeclean.LiveState, identity ticketstate.Repo, repo worktreeclean.Repo, entries []worktreeclean.Entry) []worktreeCandidate {
+// evaluateWorktreeRepo judges the worktrees of one repo and adds the removable
+// ones, and those an owned run keeps, to res. A malformed or disabled
+// worktreeCleanup config skips the repo before any GitHub read.
+func evaluateWorktreeRepo(ctx context.Context, deps worktreeDeps, live worktreeclean.LiveState, identity ticketstate.Repo, repo worktreeclean.Repo, entries []worktreeclean.Entry, res *worktreeEvalResult) {
 	if len(entries) == 0 {
-		return nil
+		return
 	}
 	cfg, err := ticketstate.WorktreeCleanupConfig(repo.MainRoot)
 	if err != nil {
 		log.Printf("worktree-cleanup: skipping repo %q: %s", repo.MainRoot, logText(err.Error()))
-		return nil
+		return
 	}
 	if !cfg.Enabled {
 		if deps.verbose {
 			log.Printf("worktree-cleanup: skipping repo %q: worktreeCleanup.enabled is false", repo.MainRoot)
 		}
-		return nil
+		return
 	}
 
 	cand := worktreeCandidate{repo: repo, staleAfter: cfg.StaleAfter, outcomes: readWorktreeOutcomes(ctx, deps.reader, identity, entries)}
 	o := deps.options(cand, live)
-	var out []worktreeCandidate
 	for _, e := range entries {
 		if err := ctx.Err(); err != nil {
 			log.Printf("worktree-cleanup: evaluation of %q stopped early, the remaining worktrees are skipped: %s", repo.MainRoot, logText(err.Error()))
@@ -253,12 +299,20 @@ func evaluateWorktreeRepo(ctx context.Context, deps worktreeDeps, live worktreec
 		c := worktreeclean.Classify(ctx, repo, e, o)
 		if isRemovable(c) {
 			cand.class = c
-			out = append(out, cand)
+			res.removable = append(res.removable, cand)
 			continue
 		}
 		logKeptWorktree(deps.verbose, c)
+		if c.Reason != worktreeclean.KeepInUse {
+			continue
+		}
+		if hold := live.RunHold(worktreeclean.TargetOf(c.Entry).Ticket); hold != "" {
+			if res.runHolds == nil {
+				res.runHolds = map[string]string{}
+			}
+			res.runHolds[worktreeLabel(c.Entry)] = hold
+		}
 	}
-	return out
 }
 
 // readWorktreeOutcomes reads the GitHub outcome of every ticket the worktrees are
@@ -288,6 +342,7 @@ func readWorktreeOutcomes(ctx context.Context, reader outcomeReader, repo ticket
 // babysit supervisor been armed, since the evaluation. The survivors go to the
 // remove step; with none left the pass ends here.
 func (d *Daemon) applyWorktreeGuards(res worktreeEvalResult) {
+	d.logRunHolds(res.runHolds)
 	if len(res.removable) == 0 {
 		d.finishWorktreeCleanup()
 		return
@@ -336,6 +391,18 @@ func (d *Daemon) applyWorktreeGuards(res worktreeEvalResult) {
 	})
 }
 
+// logRunHolds logs, whatever -verbose says, each worktree an owned run keeps, so
+// a run that never resolves cannot hold it silently. A hold is logged again only
+// when it changes or comes back.
+func (d *Daemon) logRunHolds(holds map[string]string) {
+	for label, hold := range holds {
+		if d.worktreeRunHolds[label] != hold {
+			log.Printf("worktree-cleanup: kept %q: in use (%s)", label, hold)
+		}
+	}
+	d.worktreeRunHolds = holds
+}
+
 // finishWorktreeCleanup ends a pass: after its remove step has reported, or when no
 // worktree is left for one.
 func (d *Daemon) finishWorktreeCleanup() {
@@ -346,8 +413,8 @@ func (d *Daemon) finishWorktreeCleanup() {
 // state is read again before EACH worktree, so a window or shell opened during a
 // long removal step is seen, and the worktree is judged again with strict guards
 // right before its removal (Remove re-runs the git checks itself); an unreadable
-// tmux window list removes nothing further. A failure on one worktree is logged
-// and the rest still run.
+// tmux window list or owned-run store removes nothing further. A failure on one
+// worktree is logged and the rest still run.
 func removeWorktrees(ctx context.Context, deps worktreeDeps, survivors []worktreeCandidate) {
 	for i, c := range survivors {
 		if err := ctx.Err(); err != nil {

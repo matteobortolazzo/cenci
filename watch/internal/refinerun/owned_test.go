@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
 
 // ---- the owned-run adapter over the inventory (#1683) ----
@@ -80,7 +81,7 @@ func TestOwnedRun_CarriesTheRecordedEvidenceAndNoHostPath(t *testing.T) {
 		}
 	}
 	want := []string{"Handle", "LaunchID", "Repository", "Issue", "Workflow", "TerminalName", "Address",
-		"CreatedMs", "Pid", "StartIdentity", "Receipt", "Lifecycle", "Verdict", "Reason"}
+		"CreatedMs", "Pid", "StartIdentity", "Receipt", "Lifecycle", "Verdict", "Reason", "WorkflowComplete"}
 	if !slices.Equal(fields, want) {
 		t.Errorf("exported fields = %v; want %v", fields, want)
 	}
@@ -276,6 +277,52 @@ func TestOwned_AStoreWideFailureIsAnErrorWithAnEmptyList(t *testing.T) {
 				t.Errorf("Owned = %d runs (nil: %v); want an empty, non-nil list", len(runs), runs == nil)
 			}
 		})
+	}
+}
+
+// A Herdr record of an older release may still be live, so it holds its worktree
+// until its launch processes are proven gone; an unreadable listing proves
+// nothing. A reservation recorded no container, so nothing can prove it.
+func TestLegacyHolds_ReleasesOnlyALegacyHerdrRunProvenGone(t *testing.T) {
+	cases := []struct {
+		name      string
+		confirmed bool
+		w         world
+		held      bool
+	}{
+		{"alive", true, world{procs: 1}, true},
+		{"not alive", true, world{}, false},
+		{"container stopped", true, world{procsErr: errUnreadable, running: []string{"claude-cenci-else"}}, false},
+		{"some processes unreadable", true, world{procsErr: sandbox.ErrUnreadableProcesses}, true},
+		{"probe failed, container running", true, world{procsErr: errUnreadable, running: []string{testContainer}}, true},
+		{"probe failed, containers unlisted", true, world{procsErr: errUnreadable, runningErr: errUnreadable}, true},
+		{"reserved, no container to probe", false, world{}, true},
+	}
+	for _, schema := range []int{1, 2} {
+		for _, tc := range cases {
+			t.Run(fmt.Sprintf("schema %d, %s", schema, tc.name), func(t *testing.T) {
+				s, dir := rawStore(t, tc.w.seams(), testKey(), legacyRecordJSONSchema(t, schema, testKey(), BackendHerdr, tc.confirmed))
+				// A tmux record is covered by the window checks, a current one by Owned.
+				other := Key{Repo: testKey().Repo, Issue: 43, Workflow: WorkflowRefine}
+				writeRecordFile(t, dir, other, legacyRecordJSONSchema(t, schema, other, BackendTmux, true))
+				setupRecord(t, s, Key{Repo: testKey().Repo, Issue: 44, Workflow: WorkflowRefine}, BackendHerdr, false)
+				img := imageOf(t, dir)
+
+				runs, err := s.LegacyHolds(context.Background())
+
+				if err != nil || runs == nil {
+					t.Fatalf("LegacyHolds = %v (nil: %v); want a non-nil list", err, runs == nil)
+				}
+				if !tc.held {
+					if len(runs) != 0 {
+						t.Errorf("held = %+v; want the run proven gone to hold nothing", runs)
+					}
+				} else if run := onlyOwned(t, runs); run.Issue != 42 || run.Workflow != WorkflowRefine || run.Verdict != VerdictUnknown {
+					t.Errorf("held = %+v; want an unknown refine run on 42", run)
+				}
+				img.assertSame(t, dir)
+			})
+		}
 	}
 }
 

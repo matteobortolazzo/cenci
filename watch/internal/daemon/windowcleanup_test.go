@@ -17,12 +17,15 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend"
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/windowproc/windowproctest"
+	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
 // The window-cleanup pass (#1251) closes the windows of tickets whose work is
@@ -1156,6 +1159,185 @@ func TestLoop_WindowCleanupBlockedReaderStartsNoSecondPassAndLaterCloses(t *test
 	case <-time.After(wait):
 		t.Fatal("the released pass's verdict never closed the window")
 	}
+}
+
+// ---------------------------------------------------------------------------
+// Workflow completion of owned Herdr runs (#1909)
+// ---------------------------------------------------------------------------
+
+// ownedTicketRepo is the repository of the owned world's records.
+var ownedTicketRepo = ticketstate.Repo{Owner: "acme", Name: "widget"}
+
+// newOwnedCleanupWorld is the owned world with the window pass's ticket reader.
+// It tracks no tmux window and reads no tmux inventory, so whatever the pass
+// reads is read for owned runs.
+func newOwnedCleanupWorld(t *testing.T) (*ownedWorld, *fakeTicketReader) {
+	t.Helper()
+	w := newOwnedWorld(t)
+	reader := &fakeTicketReader{}
+	w.d.cleanupReader = reader
+	return w, reader
+}
+
+// turnComplete launches ticket n's run, publishes it and finishes its turn.
+func (w *ownedWorld) turnComplete(n int) ownedLaunch {
+	w.t.Helper()
+	l := w.launch(n, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(l.address, program("done"))
+	return l
+}
+
+// windowPass runs one window-cleanup pass through its production entry point and
+// applies what it delivered.
+func (w *ownedWorld) windowPass() {
+	w.t.Helper()
+	(&wcFixture{t: w.t, d: w.d}).startAndApply()
+	w.drain()
+}
+
+// ownedStatusOf is the owned status and window status of l's row.
+func (w *ownedWorld) ownedStatusOf(l ownedLaunch) (owned, window string) {
+	w.t.Helper()
+	for _, row := range w.ownedRows() {
+		if row.HerdrTerminal == l.address {
+			return row.OwnedStatus, row.Status
+		}
+	}
+	w.t.Fatalf("no owned row for %s", l.address)
+	return "", ""
+}
+
+func (w *ownedWorld) wantOwnedStatus(step string, l ownedLaunch, want string) {
+	w.t.Helper()
+	if owned, window := w.ownedStatusOf(l); owned != want || window != "done" {
+		w.t.Errorf("%s: owned status %q (%s), want %q (done)", step, owned, window, want)
+	}
+}
+
+// Only a clean Finished verdict completes a workflow; every other answer leaves
+// the turn-level status. Run 43 is the control: it must complete in the same pass.
+func TestWindowCleanup_OwnedRunIsWorkflowCompleteForAFinishedVerdictOnly(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		script func(*fakeTicketReader)
+		want   string
+	}{
+		{"finished", func(r *fakeTicketReader) { r.script(ownedTicketRepo, 42, ticketstate.Finished) }, "workflow complete"},
+		{"not finished", func(r *fakeTicketReader) { r.script(ownedTicketRepo, 42, ticketstate.NotFinished) }, "turn complete"},
+		{"unknown", func(r *fakeTicketReader) { r.script(ownedTicketRepo, 42, ticketstate.Unknown) }, "turn complete"},
+		{"omitted by the reader", func(r *fakeTicketReader) { r.omit(ownedTicketRepo, 42) }, "turn complete"},
+		{"finished carrying an error", func(r *fakeTicketReader) {
+			r.scriptResult(ownedTicketRepo, 42, ticketstate.Result{Verdict: ticketstate.Finished, Err: errors.New("gh: partial node")})
+		}, "turn complete"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w, reader := newOwnedCleanupWorld(t)
+			subject, control := w.turnComplete(42), w.turnComplete(43)
+			tt.script(reader)
+			reader.script(ownedTicketRepo, 43, ticketstate.Finished)
+
+			w.windowPass()
+
+			w.wantOwnedStatus("subject", subject, tt.want)
+			w.wantOwnedStatus("control", control, "workflow complete")
+			calls := reader.recorded()
+			if len(calls) != 1 || calls[0].Repo != ownedTicketRepo || !slices.Equal(sorted(calls[0].Nums), []int{42, 43}) {
+				t.Errorf("reader calls = %+v, want one for %+v with [42 43]", calls, ownedTicketRepo)
+			}
+		})
+	}
+}
+
+// The latest verdict decides: a later Unknown, and a pass that failed, take the
+// completion back.
+func TestWindowCleanup_OwnedRunCompletionFollowsTheLatestPass(t *testing.T) {
+	w, reader := newOwnedCleanupWorld(t)
+	l := w.turnComplete(42)
+	reader.script(ownedTicketRepo, 42, ticketstate.Finished)
+	w.windowPass()
+	w.wantOwnedStatus("finished", l, "workflow complete")
+
+	reader.script(ownedTicketRepo, 42, ticketstate.Unknown)
+	w.windowPass()
+	w.wantOwnedStatus("unknown after finished", l, "turn complete")
+
+	reader.script(ownedTicketRepo, 42, ticketstate.Finished)
+	w.windowPass()
+	w.wantOwnedStatus("finished again", l, "workflow complete")
+
+	reader.beforeRead = func(context.Context) { panic("reader broke") }
+	w.windowPass()
+	w.wantOwnedStatus("after a failed pass", l, "turn complete")
+}
+
+// A snapshot read serves the cached verdict, and only a finished turn is asked
+// about: a run that is still working has nothing to complete.
+func TestWindowCleanup_OwnedRunTicketStateIsReadOffTheSnapshotAndOnlyAfterATurn(t *testing.T) {
+	w, reader := newOwnedCleanupWorld(t)
+	working := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	reader.script(ownedTicketRepo, 42, ticketstate.Finished)
+
+	w.d.startWindowCleanup()
+	select {
+	case res := <-w.d.cleanupResults:
+		w.d.applyWindowCleanup(res)
+	default:
+	}
+	if calls := reader.recorded(); len(calls) != 0 {
+		t.Fatalf("reader calls with only a working run = %+v, want none", calls)
+	}
+
+	done := w.turnComplete(43)
+	reader.script(ownedTicketRepo, 43, ticketstate.Finished)
+	w.windowPass()
+	calls := reader.recorded()
+	if len(calls) != 1 || !slices.Equal(calls[0].Nums, []int{43}) {
+		t.Fatalf("reader calls = %+v, want one for [43] only", calls)
+	}
+	w.wantOwnedStatus("finished turn", done, "workflow complete")
+	if owned, _ := w.ownedStatusOf(working); owned != "working" {
+		t.Errorf("working run = %q, want working", owned)
+	}
+
+	for range 100 {
+		w.d.buildSnapshot()
+	}
+	if n := len(reader.recorded()); n != 1 {
+		t.Errorf("reader calls after 100 snapshot reads = %d, want 1", n)
+	}
+}
+
+// The production loop: the cleanup interval reads the tickets of owned runs with
+// no window in sight, and the completion is broadcast without another event.
+func TestLoop_WindowCleanupBroadcastsTheCompletionOfAnOwnedRun(t *testing.T) {
+	w, reader := newOwnedCleanupWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	term := w.view.Terminals[l.address]
+	program("done")(&term)
+	w.view.Terminals[l.address] = term
+	reader.script(ownedTicketRepo, 42, ticketstate.Finished)
+
+	path := shortSocketPath(t)
+	srv, err := ipc.NewServer(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+	go srv.Accept(t.Context())
+	updates := make(chan herdr.Observation, 1)
+	// No sweep tick may broadcast on the pass's behalf.
+	w.d.cfg.SweepInterval = time.Hour
+	w.d.cfg.WindowCleanupInterval = 10 * time.Millisecond
+	w.d.runOffLoop = w.d.runInGoroutine
+	w.d.ipc, w.d.herdrEvents = srv, updates
+	startLoop(t, w.d)
+	updates <- w.snapshotOf()
+
+	awaitSnapshot(t, path, "workflow complete for the owned run", func(s *watch.StateSnapshot) bool {
+		return len(s.Windows) == 1 && s.Windows[0].OwnedStatus == "workflow complete"
+	})
 }
 
 // ---------------------------------------------------------------------------

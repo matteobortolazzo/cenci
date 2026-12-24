@@ -152,13 +152,13 @@ func ownedEnded(l herdr.Lifecycle) bool {
 // loop-owned; a pass gets copies and reports through results (see runPass).
 type ownedState struct {
 	// list verifies the records probe accepts and sameProcess re-checks a start
-	// time. Both are nil in newDaemon, which turns all of this off;
-	// installHostSeams wires them outside a sandbox.
+	// time. legacy lists the older releases' runs that may still be live; only
+	// the worktree pass reads it, so they are never published. All are nil in
+	// newDaemon, which turns all of this off; installHostSeams wires them
+	// outside a sandbox.
 	list        func(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error)
+	legacy      func(ctx context.Context) ([]refinerun.OwnedRun, error)
 	sameProcess func(pid int, start string) bool
-	// workflowFinished says the run's ticket is over. Every snapshot calls it on
-	// the loop, so it must be a cached read. It reports false until #1909.
-	workflowFinished func(refinerun.OwnedRun) bool
 
 	view herdr.Observation
 	// runs are the records whose terminal is present, by handle.
@@ -232,10 +232,9 @@ type ownedPass struct {
 
 func newOwnedState() ownedState {
 	return ownedState{
-		workflowFinished: func(refinerun.OwnedRun) bool { return false },
-		runs:             make(map[string]*ownedEntry),
-		links:            make(map[string]string),
-		results:          make(chan ownedPass, 1),
+		runs:    make(map[string]*ownedEntry),
+		links:   make(map[string]string),
+		results: make(chan ownedPass, 1),
 	}
 }
 
@@ -243,6 +242,11 @@ func newOwnedState() ownedState {
 // each call.
 func hostOwnedRuns(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error) {
 	return refinerun.New(refinerun.Dir(), refinerun.Options{}).OwnedAt(ctx, probe)
+}
+
+// hostLegacyHolds is the real legacy seam, over the same records.
+func hostLegacyHolds(ctx context.Context) ([]refinerun.OwnedRun, error) {
+	return refinerun.New(refinerun.Dir(), refinerun.Options{}).LegacyHolds(ctx)
 }
 
 // reconcileOwned binds every known run against the latest observation and starts
@@ -523,6 +527,9 @@ func (d *Daemon) applyOwnedRuns(res ownedPass) {
 		}
 		// An ended terminal cannot be verified again: the earlier answer stands.
 		ended := e.verified && ownedEnded(herdr.Bind(o.view, run.Address, run.Identity(), res.epoch).Lifecycle)
+		// The store never says a workflow is complete: the ticket reader's last
+		// answer for this handle stands.
+		run.WorkflowComplete = e.run.WorkflowComplete
 		e.run, e.epoch, e.verified = run, res.epoch, ended || run.Verdict == refinerun.VerdictVerified
 		var unverified error
 		if !e.verified {
@@ -561,7 +568,7 @@ func (d *Daemon) ownedOutcome(e *ownedEntry) ownedStatus {
 			return ownedEscalated
 		}
 	}
-	if e.status == ownedTurnComplete && d.owned.workflowFinished(e.run) {
+	if e.status == ownedTurnComplete && e.run.WorkflowComplete {
 		return ownedWorkflowComplete
 	}
 	return e.status

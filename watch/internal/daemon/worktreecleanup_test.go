@@ -3,6 +3,8 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +22,9 @@ import (
 	"time"
 
 	tmuxfe "github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/tmux"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
@@ -322,6 +326,16 @@ func (fx *wtFixture) wire(d *Daemon, mc *tmuxtest.MockClient) {
 	d.worktreeReader = fx.reader
 	d.newWorktreeResolver = func() repoResolver { return &ticketstate.Resolver{} }
 	d.worktreeListPanes = fx.panes.list
+	// The pass reads the owned runs through this seam (#1909) and treats a nil one
+	// as unreadable. A daemon with its own store (newOwnedWorld) keeps it.
+	if d.owned.list == nil {
+		d.owned.list = func(context.Context, func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error) {
+			return []refinerun.OwnedRun{}, nil
+		}
+	}
+	if d.owned.legacy == nil {
+		d.owned.legacy = func(context.Context) ([]refinerun.OwnedRun, error) { return nil, nil }
+	}
 	d.worktreeInSandbox = func() bool { return false }
 	d.worktreeRegistryPath = filepath.Join(fx.stateDir, "cenci", "worktree-repos.json")
 	d.worktreeUserConfigPath = filepath.Join(fx.cfgDir, "cenci", "config.json")
@@ -1868,5 +1882,353 @@ func TestInstallHostSeams_InstallsTheRealWorktreeCleanupSeams(t *testing.T) {
 	}
 	if want := worktreeclean.DefaultUserConfigPath(); want == "" || d.worktreeUserConfigPath != want {
 		t.Errorf("worktreeUserConfigPath = %q, want the default %q", d.worktreeUserConfigPath, want)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Owned Herdr runs (#1909)
+// ---------------------------------------------------------------------------
+
+// ownedWT is the worktree pass over the owned world's real record store: a
+// registered repo whose finished worktrees are removed unless a run holds them.
+type ownedWT struct {
+	*wtFixture
+	w    *ownedWorld
+	repo *wtRepo
+}
+
+func newOwnedWT(t *testing.T) ownedWT {
+	t.Helper()
+	w := newOwnedWorld(t)
+	fx := newWTFixtureFor(t, w.d, &tmuxtest.MockClient{})
+	r := fx.addRepo("alpha", "")
+	fx.registerViaDispatch(r)
+	return ownedWT{wtFixture: fx, w: w, repo: r}
+}
+
+// exitedRun is ticket n's run proven exited: its terminal and every process of
+// its launch are gone. It holds nothing, so its worktree is the control.
+func (w *ownedWorld) exitedRun(n int) {
+	w.t.Helper()
+	l := w.launch(n, refinerun.WorkflowRefine)
+	w.mu.Lock()
+	delete(w.core, l.address)
+	w.dead[l.launchID] = true
+	w.mu.Unlock()
+	delete(w.view.Terminals, l.address)
+}
+
+// storeVerdict is what the store says about the run on number n.
+func (w *ownedWorld) storeVerdict(n int) refinerun.Verdict {
+	w.t.Helper()
+	runs, err := w.store.Owned(w.t.Context())
+	if err != nil {
+		w.t.Fatalf("Owned: %v", err)
+	}
+	for _, run := range runs {
+		if run.Issue == n {
+			return run.Verdict
+		}
+	}
+	w.t.Fatalf("the store owns no run on %d", n)
+	return refinerun.VerdictUnknown
+}
+
+// binding is how the daemon's view binds l's run now.
+func (w *ownedWorld) binding(l ownedLaunch) herdr.Binding {
+	w.t.Helper()
+	e := w.entry(l)
+	return herdr.Bind(w.d.owned.view, e.run.Address, e.run.Identity(), e.epoch)
+}
+
+func (w *ownedWorld) wantNoOwnedRow() {
+	w.t.Helper()
+	if rows := w.ownedRows(); len(rows) != 0 {
+		w.t.Fatalf("owned rows = %+v, want none", rows)
+	}
+}
+
+// P12: only a proven exit frees a worktree. Run 43 is exited, so its worktree
+// goes in the same pass.
+func TestWorktreeCleanup_OwnedRunNotProvenExitedKeepsItsWorktree(t *testing.T) {
+	finishedTurn := func(w *ownedWorld, l ownedLaunch) {
+		w.observe()
+		w.report(l.address, program("done"))
+		w.want("finished turn", "turn complete", "done", oneDone)
+	}
+	for _, tt := range []struct {
+		name string
+		// arrange brings run 42 into the named state and asserts it is in it.
+		arrange func(*ownedWorld, ownedLaunch)
+		verdict refinerun.Verdict
+	}{
+		{"live, before the daemon observed it", func(w *ownedWorld, _ ownedLaunch) { w.wantNoOwnedRow() }, refinerun.VerdictVerified},
+		{"live", func(w *ownedWorld, _ ownedLaunch) {
+			w.observe()
+			w.want("live", "working", "running", oneRunning)
+		}, refinerun.VerdictVerified},
+		{"unknown", func(w *ownedWorld, l ownedLaunch) {
+			w.unreachable = l.address
+			w.observe()
+			w.wantNoOwnedRow()
+		}, refinerun.VerdictUnknown},
+		{"reverify", func(w *ownedWorld, l ownedLaunch) {
+			w.observe()
+			w.view.Stale = true
+			w.d.applyHerdr(w.snapshotOf())
+			w.view.Stale = false
+			w.view.Epoch++
+			w.d.applyHerdr(w.snapshotOf()) // Its verification is not applied.
+			if v := w.binding(l).Verdict; v != herdr.Reverify {
+				w.t.Fatalf("binding = %v, want reverify", v)
+			}
+			w.wantNoOwnedRow()
+		}, refinerun.VerdictVerified},
+		{"degraded", func(w *ownedWorld, l ownedLaunch) {
+			w.observe()
+			w.view.Stale = true
+			w.d.applyHerdr(w.snapshotOf())
+			if v := w.binding(l).Verdict; v != herdr.Degraded {
+				w.t.Fatalf("binding = %v, want degraded", v)
+			}
+			w.wantNoOwnedRow()
+		}, refinerun.VerdictVerified},
+		{"lost to Core", func(w *ownedWorld, l ownedLaunch) {
+			term := w.core[l.address]
+			term.State = "lost"
+			w.core[l.address] = term
+			w.report(l.address, func(t *herdr.ObservedTerminal) { t.State, t.PID, t.Status = "lost", 0, nil })
+			if lc := w.binding(l).Lifecycle; lc != herdr.LifecycleLost {
+				w.t.Fatalf("lifecycle = %v, want lost", lc)
+			}
+			w.wantNoOwnedRow()
+		}, refinerun.VerdictUnknown},
+		{"idle kept shell with a surviving launch process", func(w *ownedWorld, l ownedLaunch) {
+			w.observe()
+			term := w.core[l.address]
+			term.Pid++
+			w.core[l.address] = term
+			w.report(l.address, func(t *herdr.ObservedTerminal) { t.PID++ })
+			if !w.entry(l).keptShell || w.dead[l.launchID] {
+				w.t.Fatal("want a kept shell whose launch process survives")
+			}
+			w.wantNoOwnedRow()
+		}, refinerun.VerdictUnknown},
+		{"finished turn with a live process", finishedTurn, refinerun.VerdictVerified},
+		// Completion is not an exit: it never relaxes the guard.
+		{"completed workflow with a live process", func(w *ownedWorld, l ownedLaunch) {
+			finishedTurn(w, l)
+			w.entry(l).run.WorkflowComplete = true
+			w.want("completed", "workflow complete", "done", oneDone)
+		}, refinerun.VerdictVerified},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			held, control := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+			fx.w.exitedRun(43)
+			l := fx.w.launch(42, refinerun.WorkflowRefine)
+			tt.arrange(fx.w, l)
+			if got, exited := fx.w.storeVerdict(42), fx.w.storeVerdict(43); got != tt.verdict || exited != refinerun.VerdictExited {
+				t.Fatalf("store verdicts = %v for 42 and %v for 43, want %v and exited", got, exited, tt.verdict)
+			}
+
+			fx.runPass()
+
+			fx.requireKept(held)
+			fx.requireRemoved(control)
+		})
+	}
+}
+
+// The strict read right before each removal is the authority: a run, or a record
+// that cannot be read, that appears after the evaluation still keeps.
+func TestWorktreeCleanup_OwnedRunAppearingAfterEvaluationKeepsTheWorktree(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		appear      func(*testing.T, ownedWT)
+		keepControl bool
+	}{
+		{"a run of the ticket", func(_ *testing.T, fx ownedWT) { fx.w.launch(42, refinerun.WorkflowRefine) }, false},
+		{"an unreadable record", func(t *testing.T, fx ownedWT) { writeCorruptRecord(t, fx.w.dir) }, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			held, control := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+			res := fx.evaluate()
+			if len(res.removable) != 2 {
+				t.Fatalf("removable = %d worktrees, want both before the run appears", len(res.removable))
+			}
+			tt.appear(t, fx)
+
+			fx.finish(res)
+
+			fx.requireKept(held)
+			if tt.keepControl {
+				fx.requireKept(control)
+			} else {
+				fx.requireRemoved(control)
+			}
+		})
+	}
+}
+
+// writeCorruptRecord puts a record the store cannot read into dir and returns it.
+func writeCorruptRecord(t *testing.T, dir string) string {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, strings.Repeat("a", 64)+".json")
+	if err := os.WriteFile(path, []byte("not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// Unknown owned runs keep every worktree, and say why. The control is the next
+// pass, once they can be read again.
+func TestWorktreeCleanup_UnknownOwnedRunsRemoveNothing(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		// spoil makes the owned runs unknown and returns the repair.
+		spoil func(*testing.T, ownedWT) func()
+	}{
+		{"a corrupt record", func(t *testing.T, fx ownedWT) func() {
+			path := writeCorruptRecord(t, fx.w.dir)
+			return func() {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}},
+		{"a failed listing with no rows", func(_ *testing.T, fx ownedWT) func() {
+			fx.w.storeErr, fx.w.dropRows = errors.New("lock unavailable"), true
+			return func() { fx.w.storeErr, fx.w.dropRows = nil, false }
+		}},
+		{"a record that changed while it was checked", func(_ *testing.T, fx ownedWT) func() {
+			list := fx.d.owned.list
+			fx.d.owned.list = func(context.Context, func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error) {
+				return []refinerun.OwnedRun{{Verdict: refinerun.VerdictUnknown}}, nil
+			}
+			return func() { fx.d.owned.list = list }
+		}},
+		{"no source", func(_ *testing.T, fx ownedWT) func() {
+			list := fx.d.owned.list
+			fx.d.owned.list = nil
+			return func() { fx.d.owned.list = list }
+		}},
+		{"no legacy source", func(_ *testing.T, fx ownedWT) func() {
+			legacy := fx.d.owned.legacy
+			fx.d.owned.legacy = nil
+			return func() { fx.d.owned.legacy = legacy }
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			first, second := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+			repair := tt.spoil(t, fx)
+			logs := captureLog(t)
+
+			fx.runPass()
+
+			fx.requireKept(first, second)
+			if !hasLine(logs.String(), "worktree-cleanup:", "in-use status unknown") {
+				t.Errorf("log does not say the in-use status is unknown:\n%s", logs)
+			}
+			repair()
+			fx.runPass()
+			fx.requireRemoved(first, second)
+		})
+	}
+}
+
+// writeLegacyRecord writes a confirmed schema 2 Herdr refine record of ticket n,
+// as an older release left it, and returns its launch ID.
+func writeLegacyRecord(t *testing.T, dir string, n int) string {
+	t.Helper()
+	launchID := fmt.Sprintf("%032x", 0xabc000+n)
+	repo := strings.ToLower(ownedRepo)
+	sum := sha256.Sum256([]byte(repo + "\x00" + strconv.Itoa(n) + "\x00refine"))
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wtWriteFile(t, filepath.Join(dir, hex.EncodeToString(sum[:])+".json"), fmt.Sprintf(
+		`{"schema":2,"repo":%q,"issue":%d,"workflow":"refine","launcherPid":1,"launcherStart":"1","backend":"herdr","socket":"","session":"","windowId":"","paneId":"","address":"t%d","launchId":%q,"container":"claude-cenci-r-1","runtime":"docker","name":"%d-refine","status":"confirmed","reservedAt":"2026-12-01T10:00:00Z","confirmedAt":"2026-12-01T10:05:00Z","generation":"%032x"}`,
+		repo, n, n, launchID, n, 0xfee000+n))
+	return launchID
+}
+
+// A record of an older release holds its worktree until its launch processes are
+// proven gone, and is never published as an owned run.
+func TestWorktreeCleanup_LegacyHerdrRunHoldsItsWorktreeAndIsNeverPublished(t *testing.T) {
+	fx := newOwnedWT(t)
+	held, control := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+	writeLegacyRecord(t, fx.w.dir, 42)
+	fx.w.dead[writeLegacyRecord(t, fx.w.dir, 43)] = true
+	fx.w.observe()
+	fx.w.wantNoOwnedRow()
+	logs := captureLog(t)
+
+	fx.runPass()
+
+	fx.requireKept(held)
+	fx.requireRemoved(control)
+	if !hasLine(logs.String(), "worktree-cleanup:", "in use (refine run on #42; see cenci runs ls)") {
+		t.Errorf("log does not name the run holding the worktree:\n%s", logs)
+	}
+}
+
+// The run behind a keep is logged without -verbose, once while it holds.
+func TestWorktreeCleanup_RunHoldIsLoggedOnceWithoutVerbose(t *testing.T) {
+	fx := newOwnedWT(t)
+	held := fx.mergedWorktree(fx.repo, 42)
+	fx.w.launch(90, refinerun.WorkflowCIRepair)
+	logs := captureLog(t)
+
+	fx.runPass()
+	fx.runPass()
+
+	fx.requireKept(held)
+	const why = "in use (ci-repair run on PR #90; see cenci runs ls)"
+	if got := strings.Count(logs.String(), why); got != 1 {
+		t.Errorf("%q logged %d times, want once:\n%s", why, got, logs)
+	}
+}
+
+// A run on a pull request keeps the tickets that pull request may close, and
+// every ticket while no babysit state says which.
+func TestWorktreeCleanup_PullRequestRunKeepsTheTicketsItsPullRequestMayClose(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		state bool // a babysit state says PR 90 closes issue 42 only
+	}{
+		{"the state names the issue", true},
+		{"no state", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			closed, other := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+			scratch := fx.repo.addWorktree("scratch", "scratch-branch")
+			scratch.age(30 * 24 * time.Hour)
+			fx.w.launch(90, refinerun.WorkflowCIRepair)
+			if v := fx.w.storeVerdict(90); v != refinerun.VerdictVerified {
+				t.Fatalf("store verdict = %v, want verified", v)
+			}
+			if tt.state {
+				wtWriteFile(t, filepath.Join(fx.stateDir, "cenci", "babysit", "abc123-90.json"), fmt.Sprintf(
+					`{"schemaVersion":2,"pr":"90","repo":"acme/widget","agent":"claude","closingIssues":[42],"ciStatus":"green","status":"arming","pid":0,"updatedAt":%q}`,
+					time.Now().UTC().Format(time.RFC3339Nano)))
+			}
+
+			fx.runPass()
+
+			fx.requireKept(closed)
+			fx.requireRemoved(scratch) // A ticketless worktree is never matched.
+			if tt.state {
+				fx.requireRemoved(other)
+			} else {
+				fx.requireKept(other)
+			}
+		})
 	}
 }

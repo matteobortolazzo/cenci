@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
@@ -14,6 +15,8 @@ import (
 	"unicode"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/daemon"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -25,8 +28,9 @@ import (
 // and babysit guards right before each removal (worktreeclean.Remove does not).
 
 // worktreesUnknownNote marks a row that is removable but whose in-use status could
-// not be read (tmux windows, or a daemon snapshot that failed while the daemon was
-// running): ls and --dry-run show the real verdict, prune keeps it.
+// not be read (tmux windows, the owned-run store, or a daemon snapshot that failed
+// while the daemon was running): ls and --dry-run show the real verdict, prune
+// keeps it.
 const worktreesUnknownNote = "(in-use status unknown: prune will keep it here)"
 
 // runWorktrees implements `cenci worktrees <verb> [flags]`.
@@ -100,18 +104,45 @@ func loadWorktreesPass(ctx context.Context, out io.Writer) (worktreesPass, error
 
 	p.outcomes = readWorktreeOutcomes(ctx, out, repo, entries)
 
-	p.live = worktreeclean.ReadLiveState(ctx, worktreeclean.LiveSources{})
+	p.live = worktreeclean.ReadLiveState(ctx, worktreeLiveSources())
 	switch err := p.live.SnapshotErr; {
 	case err == nil:
 	case errors.Is(err, watch.ErrDaemonUnreachable):
-		say(out, "note: daemon snapshot unavailable (%s); only tmux windows and pane directories are checked\n", oneLine(err.Error()))
+		say(out, "note: daemon snapshot unavailable (%s); tmux windows, pane directories and owned Herdr runs are still checked\n", oneLine(err.Error()))
 	default:
 		say(out, "note: in-use status unknown: %s\n", oneLine(err.Error()))
 	}
-	if p.live.WindowsErr != nil {
-		say(out, "note: in-use status unknown: %s\n", oneLine(p.live.WindowsErr.Error()))
+	for _, err := range []error{p.live.WindowsErr, p.live.OwnedErr} {
+		if err != nil {
+			say(out, "note: in-use status unknown: %s\n", oneLine(err.Error()))
+		}
 	}
 	return p, nil
+}
+
+// worktreeLiveSources are the production live sources plus the run store, which
+// is read here and not through the daemon so an owned run is seen with the daemon
+// down, older releases' records included.
+func worktreeLiveSources() worktreeclean.LiveSources {
+	return worktreeclean.LiveSources{
+		OwnedRuns: func(ctx context.Context) ([]worktreeclean.OwnedRun, error) {
+			store := refinerun.New(refinerun.Dir(), refinerun.Options{})
+			runs, err := store.Owned(ctx)
+			older, olderErr := store.LegacyHolds(ctx)
+			return daemon.OwnedInUse(append(runs, older...), cmp.Or(err, olderErr))
+		},
+	}
+}
+
+// runHoldSuffix names the owned run behind an in-use keep.
+func runHoldSuffix(c worktreeclean.Classification, live worktreeclean.LiveState) string {
+	if c.Reason != worktreeclean.KeepInUse {
+		return ""
+	}
+	if hold := live.RunHold(worktreeclean.TargetOf(c.Entry).Ticket); hold != "" {
+		return " (" + hold + ")"
+	}
+	return ""
 }
 
 // readWorktreeOutcomes reads the GitHub outcome of every ticket the worktrees are
@@ -146,9 +177,9 @@ func babysitBlocks(ticket string) (bool, string, error) {
 }
 
 // options builds the classification options over live. With strict an unreadable
-// window list or a daemon snapshot that failed while the daemon was running
-// (live.StrictErr) keeps a worktree as in-use-unknown; without it the verdict is
-// the real one.
+// window list or run store, or a daemon snapshot that failed while the daemon was
+// running (live.StrictErr), keeps a worktree as in-use-unknown; without it the
+// verdict is the real one.
 func (p worktreesPass) options(live worktreeclean.LiveState, strict bool) worktreeclean.Options {
 	return worktreeclean.Options{
 		StaleAfter: p.cfg.StaleAfter,
@@ -210,7 +241,7 @@ func worktreesPrune(out, errOut io.Writer, dryRun bool) int {
 			if removable(c) {
 				say(out, "would remove %s: %s, %s%s\n", worktreeName(c.Entry), c.Verdict, sizeText(c), p.unknownSuffix(c))
 			} else {
-				say(out, "keep %s: %s\n", worktreeName(c.Entry), keepLabel(c.Reason))
+				say(out, "keep %s: %s%s\n", worktreeName(c.Entry), keepLabel(c.Reason), runHoldSuffix(c, p.live))
 			}
 			printWorktreeCause(out, c)
 		}
@@ -219,18 +250,20 @@ func worktreesPrune(out, errOut io.Writer, dryRun bool) int {
 
 	failed := false
 	for _, c := range worktreeclean.ClassifyAll(ctx, p.repo, p.entries, p.options(p.live, true)) {
+		live := p.live
 		if removable(c) {
 			// The classification above is a minute old by the time a long pass
 			// reaches this worktree: read what is live again and judge it again
 			// with the strict guards right before the removal.
-			o := p.options(worktreeclean.ReadLiveState(ctx, worktreeclean.LiveSources{}), true)
+			live = worktreeclean.ReadLiveState(ctx, worktreeLiveSources())
+			o := p.options(live, true)
 			c = worktreeclean.Classify(ctx, p.repo, c.Entry, o)
 			if removable(c) {
 				failed = pruneOne(ctx, out, errOut, p.repo, c, o) || failed
 				continue
 			}
 		}
-		say(out, "kept %s: %s\n", worktreeName(c.Entry), keepLabel(c.Reason))
+		say(out, "kept %s: %s%s\n", worktreeName(c.Entry), keepLabel(c.Reason), runHoldSuffix(c, live))
 		printWorktreeCause(out, c)
 	}
 	if interrupted(ctx, errOut, "prune") || failed {
@@ -289,8 +322,8 @@ func removable(c worktreeclean.Classification) bool {
 }
 
 // unknownSuffix is the row note for a removable worktree judged without a
-// readable window list or daemon snapshot -- exactly when strict InUseGuard
-// would keep it, so the row and prune's keep cannot disagree.
+// readable window list, run store or daemon snapshot -- exactly when strict
+// InUseGuard would keep it, so the row and prune's keep cannot disagree.
 func (p worktreesPass) unknownSuffix(c worktreeclean.Classification) string {
 	if removable(c) && p.live.StrictErr() != nil {
 		return "  " + worktreesUnknownNote
