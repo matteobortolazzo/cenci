@@ -9,6 +9,7 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/frontend/status"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux/tmuxtest"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
@@ -48,6 +49,45 @@ func TestHerdrTruncatedHelperDoesNotDoubleCountHook(t *testing.T) {
 	out := status.Format(got, status.Config{SymbolNeedInput: "!"})
 	if !got.Herdr.Truncated || out.SessionCount == nil || *out.SessionCount != 1 || out.Text != "Herdr 1 ! 1 ?" {
 		t.Fatalf("expected one terminal needing attention, got %q with %d unmatched windows", out.Text, len(status.ForDisplay(got).Windows))
+	}
+}
+
+// An older hook-enabled client in an owned terminal is the same work as the run:
+// one window, one count, and one Core row in every display (#1907).
+func TestHerdrHookOnAnOwnedTerminalIsCountedOnce(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.hook(l, "s1", "UserPromptSubmit", "") // Before the daemon knows the run.
+	w.observe()
+	w.hook(l, "s1", "PostModelSwitch", `,"from_model":"opus","to_model":"sonnet"`)
+	w.hook(l, "s1", "PostModelSwitch", `,"from_model":"sonnet","to_model":"haiku","agent_id":"child","agent_type":"Explore"`)
+	w.hook(l, "s1", "PreToolUse", `,"tool_name":"AskUserQuestion"`)
+
+	row := w.want("hook and Core", "waiting for input", "need-input", oneWaiting)
+	if row.WindowName != l.key.TerminalName() || row.TaskName != "hook-s1" || row.Model != "sonnet" || len(row.ModelSwitches) != 2 {
+		t.Errorf("merged row = %+v, want the run with its hook's task, model and switches", row)
+	}
+	snap := w.d.buildSnapshot()
+	snap.Herdr = w.d.herdrView
+	view := status.ForDisplay(&snap)
+	if len(view.Windows) != 0 || !view.Hooks[l.address].IsOwnedRun() || view.Herdr.Machines[0].Agents[0].LocalStatus != "need-input" {
+		t.Errorf("display = %+v, want the row paired with its Core terminal", view)
+	}
+
+	// A hint alone is no proof: another agent's session stays its own row.
+	newRawFeeder(t, w.d)(`{"event_type":"UserPromptSubmit","session_id":"s2","agent":"codex","herdr_terminal":"` + l.address + `","herdr_scope":"` + herdr.TerminalScope(ownedCore) + `"}`)
+	w.drain()
+	if got := w.d.buildSnapshot().Summary; got != (watch.StatusSummary{Total: 2, Running: 1, NeedInput: 1}) {
+		t.Errorf("summary with a foreign session = %+v", got)
+	}
+	delete(w.d.sessions, "s2")
+
+	// With no provable run the hook session is an ordinary row again.
+	w.view.Stale = true
+	w.observe()
+	snap = w.d.buildSnapshot()
+	if len(snap.Windows) != 1 || snap.Windows[0].IsOwnedRun() || snap.Windows[0].TaskName != "hook-s1" || snap.Summary != (watch.StatusSummary{Total: 1, NeedInput: 1}) {
+		t.Errorf("stale Core = %+v, %+v; want the hook session's own row", snap.Windows, snap.Summary)
 	}
 }
 

@@ -3,8 +3,6 @@ package run
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -88,8 +86,7 @@ func herdrBoardLabels(dir, ticket, agent, workflow string, request remoteRequest
 		repo, github = id.Repo, ok
 	}
 	if github && repo.Owner != "" && repo.Name != "" {
-		sum := sha256.Sum256([]byte(strings.ToLower(repo.Owner + "/" + repo.Name)))
-		labels.repo = hex.EncodeToString(sum[:16])
+		labels.repo = herdr.RepoKey(repo.Owner + "/" + repo.Name)
 	}
 	return labels
 }

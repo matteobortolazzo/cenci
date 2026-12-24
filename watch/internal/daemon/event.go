@@ -225,6 +225,7 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 				d.triggerReap()
 			}
 		}
+		d.reconcileOwned()
 		d.broadcast()
 		return
 	}
@@ -276,6 +277,7 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 		if sess.TmuxPane == "" && !sess.Unproven {
 			sess.HerdrTerminal, sess.HerdrScope = event.HerdrTerminal, event.HerdrScope
 		}
+		d.unlinkOwned(key, sess, event.EventType)
 		sess.BackgroundHold = event.EventType == "Stop" && (event.BackgroundWork || event.BackgroundTasksActive)
 		sess.BackgroundTasksActive = sess.BackgroundHold && event.BackgroundTasksActive
 	}
@@ -297,6 +299,7 @@ func (d *Daemon) handleEvent(event ipc.HookEvent) {
 	}
 	obs := d.frontend.OnEvent(sess, event)
 	d.applyObservations(key, sess, obs)
+	d.reconcileOwned()
 	d.broadcast()
 }
 

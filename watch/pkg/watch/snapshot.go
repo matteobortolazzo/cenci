@@ -26,8 +26,9 @@ type StateSnapshot struct {
 	// is omitted entirely so pre-#219 NDJSON consumers are unaffected.
 	Dispatch *DispatchState `json:"dispatch,omitempty"`
 	// Herdr is a read-only view of the local Core and its connected machines.
-	// These observations never populate Windows, Summary or dispatch inputs.
-	// Older daemons and hosts without Herdr omit the field.
+	// An observation alone never populates Windows, Summary or dispatch inputs:
+	// only a run a launch record owns and verifies gets a Windows entry
+	// (WindowState.Owned). Older daemons and hosts without Herdr omit the field.
 	Herdr *HerdrView `json:"herdr,omitempty"`
 	// BabysitRecovery is the latest host recovery scan's summary (#1850), counts only
 	// here: its entries are always [] on the socket (#1937). Omitted until the first
@@ -124,6 +125,8 @@ type WindowState struct {
 	// that has no live window. "escalated" (#826) marks a synthetic entry
 	// for a ticket the unattended planner escalated (Input Needed) -- also
 	// no live window, but distinct from "failed": see StatusSummary.Escalated.
+	// An owned run's entry (Owned) can carry either status too, and is not
+	// synthetic.
 	Status string `json:"status"`
 	// Agent identifies the coding agent detected in the window, if known.
 	// Omitted from the JSON when empty.
@@ -159,16 +162,21 @@ type WindowState struct {
 	// entry. An owned entry is counted in Summary by its status like any window,
 	// but never takes a worker slot (IsOwnedRun). Owned entries never carry a
 	// launch ID, handle or host path: the broadcast socket is mounted into
-	// sandboxes. Owned and the three fields below are omitted from the JSON when
-	// empty.
+	// sandboxes. Owned and the four fields below are omitted from the JSON when
+	// empty. A line too long for its readers drops those four first, and then
+	// the whole entry, never Owned alone.
 	Owned string `json:"owned,omitempty"`
-	// OwnedStatus is the owned run's record status: "starting", "active",
-	// "exited" or "unknown".
+	// OwnedStatus is what the daemon derives for the owned run: "working",
+	// "waiting for input", "interrupted", "turn complete", "workflow complete",
+	// "failed", "escalated" or "unknown".
 	OwnedStatus string `json:"owned_status,omitempty"`
 	// Workflow is the workflow the owned run was launched for.
 	Workflow string `json:"workflow,omitempty"`
-	// Model is the model the owned run was launched with, if known.
+	// Model is the model the owned run's session last reported, if any.
 	Model string `json:"model,omitempty"`
+	// RepoKey is the owned run's repository, as HerdrAgent.RepoKey writes it, so
+	// no plain repository name reaches the socket.
+	RepoKey string `json:"repo_key,omitempty"`
 }
 
 // OwnedHerdr is the WindowState.Owned provenance of a Herdr run.
@@ -318,7 +326,8 @@ type StatusSummary struct {
 	// conflated, and only NeedInput feeds that pause.
 	NeedInput int `json:"need_input"`
 	// Failed counts synthetic entries for dispatch-failed or plan-invalid
-	// tickets surfaced by the reconciler (they have no live window).
+	// tickets surfaced by the reconciler (they have no live window), and owned
+	// runs that failed.
 	Failed int `json:"failed"`
 	// Escalated (#826) counts synthetic entries for tickets the unattended
 	// planner escalated (the reconciler's Input Needed label -> Escalated

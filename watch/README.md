@@ -2538,7 +2538,8 @@ failing gate is the logged skip reason):
     line is unchanged.
 
 Gate 9's `needInputThreshold` reads only `StatusSummary.NeedInput` — a live
-session waiting mid-turn for a permission prompt or similar. It deliberately
+session waiting mid-turn for a permission prompt or similar, or a verified owned
+Herdr run waiting for input (#1907), which takes no worker slot. It deliberately
 never reads `StatusSummary.Escalated` (ticket #826: a ticket the unattended
 planner escalated, `Input Needed`). The two are different concepts and must
 never be conflated: a single planner escalation must never freeze dispatch

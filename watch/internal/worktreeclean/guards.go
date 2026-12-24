@@ -125,9 +125,16 @@ func (ls *LiveState) applySnapshot(snap *watch.StateSnapshot) {
 		ls.SnapshotErr = errors.New("read daemon snapshot: no snapshot")
 		return
 	}
+	// Every window counts into Total, so a shorter list lost rows to the line
+	// limit: what it cannot name may be in use.
+	if snap.Summary.Total > len(snap.Windows) {
+		ls.SnapshotErr = errors.New("read daemon snapshot: windows were left out of an oversize line")
+	}
 	for _, w := range snap.Windows {
 		n := windowTicket(w.WindowName)
-		if n == 0 || w.Status == statusFailed || w.Status == statusEscalated {
+		// A failed or escalated entry is the reconciler's overlay for a ticket
+		// with no window, unless it is an owned run, which is a real one.
+		if n == 0 || (!w.IsOwnedRun() && (w.Status == statusFailed || w.Status == statusEscalated)) {
 			continue
 		}
 		ls.WindowTickets[n] = true
@@ -139,7 +146,7 @@ func (ls *LiveState) applySnapshot(snap *watch.StateSnapshot) {
 
 // SnapshotLiveState is the LiveState a daemon snapshot alone yields: no tmux read,
 // no sandbox gate. It holds the same window and busy tickets ReadLiveState takes
-// from a snapshot (synthetic failed/escalated entries excluded), so the daemon can
+// from a snapshot (synthetic failed/escalated entries excluded, owned runs kept), so the daemon can
 // build guards from its own in-memory state without a git, tmux or socket call.
 // A nil snapshot sets SnapshotErr.
 func SnapshotLiveState(snap *watch.StateSnapshot) LiveState {

@@ -52,6 +52,14 @@ func busy(ticket int, status string) watch.WindowState {
 	return watch.WindowState{WindowName: fmt.Sprintf("%d-implement", ticket), Status: status}
 }
 
+// ownedEntry is busy marked as an owned Herdr run: a real run, never one of the
+// reconciler's synthetic overlays (#1907).
+func ownedEntry(ticket int, status string) watch.WindowState {
+	w := busy(ticket, status)
+	w.Owned = watch.OwnedHerdr
+	return w
+}
+
 // errDaemonDown is what a daemon that is not running looks like to the snapshot
 // read: the one failure that is benign for a strict pass.
 var errDaemonDown = fmt.Errorf("%w: dial unix /run/user/1000/cenci/cenci.sock: no such file or directory", watch.ErrDaemonUnreachable)
@@ -68,6 +76,7 @@ func TestInUseGuard_ClassifiesWhatIsLive(t *testing.T) {
 		windows  []watch.WindowState
 		snapErr  error
 		nilSnap  bool // the read returns (nil, snapErr)
+		total    int  // the snapshot's Summary.Total
 		strict   bool
 		sandbox  bool
 		want     KeepReason // "" = stale
@@ -95,7 +104,9 @@ func TestInUseGuard_ClassifiesWhatIsLive(t *testing.T) {
 		{name: "tracked stopped window", windows: []watch.WindowState{busy(liveTicket, "stopped")}, strict: true, want: KeepInUse, wantCall: true},
 		{name: "synthetic failed entry", windows: []watch.WindowState{busy(liveTicket, "failed")}, strict: true, wantCall: true},
 		{name: "synthetic escalated entry", windows: []watch.WindowState{busy(liveTicket, "escalated")}, strict: true, wantCall: true},
+		{name: "owned run that failed", windows: []watch.WindowState{ownedEntry(liveTicket, "failed")}, strict: true, want: KeepInUse, wantCall: true},
 		{name: "another ticket's running session", windows: []watch.WindowState{busy(43, "running")}, strict: true, wantCall: true},
+		{name: "snapshot that left windows out", total: 1, strict: true, want: KeepInUseUnknown, wantErr: true, wantCall: true},
 		{name: "no tmux server running", tmuxErr: tmux.ErrNoServer, strict: true, wantCall: true},
 		{name: "strict and tmux unreadable", tmuxErr: errors.New("error connecting to /tmp/tmux-1000/default"), strict: true, want: KeepInUseUnknown, wantErr: true, wantCall: true},
 		{name: "lenient and tmux unreadable skips the window checks", tmuxErr: errors.New("error connecting to /tmp/tmux-1000/default"), wantCall: true},
@@ -131,7 +142,7 @@ func TestInUseGuard_ClassifiesWhatIsLive(t *testing.T) {
 				p.CurrentPath = strings.ReplaceAll(p.CurrentPath, "{wt}", w.Path)
 				lister.Panes = append(lister.Panes, p)
 			}
-			snap := &watch.StateSnapshot{Windows: tt.windows}
+			snap := &watch.StateSnapshot{Windows: tt.windows, Summary: watch.StatusSummary{Total: tt.total}}
 			ls := ReadLiveState(context.Background(), LiveSources{
 				ListPanes: lister.ListLivePanes,
 				ReadSnapshot: func() (*watch.StateSnapshot, error) {
@@ -415,6 +426,8 @@ func TestSnapshotLiveState_HoldsTheWindowAndBusyTicketsOfASnapshot(t *testing.T)
 		{name: "done, idle and stopped windows are windows but not busy", windows: []watch.WindowState{busy(11, "done"), busy(12, "idle"), busy(13, "stopped")}, wantWindows: []int{11, 12, 13}},
 		{name: "synthetic failed entry says nothing about a worktree", windows: []watch.WindowState{busy(42, "failed")}},
 		{name: "synthetic escalated entry says nothing about a worktree", windows: []watch.WindowState{busy(42, "escalated")}},
+		{name: "owned failed and escalated runs are windows", windows: []watch.WindowState{ownedEntry(42, "failed"), ownedEntry(43, "escalated")}, wantWindows: []int{42, 43}},
+		{name: "another provenance does not make an overlay a window", windows: []watch.WindowState{{WindowName: "42-implement", Status: "failed", Owned: "tmux"}}},
 		{name: "a failed overlay does not hide the live window of another ticket", windows: []watch.WindowState{busy(42, "failed"), busy(43, "running")}, wantWindows: []int{43}, wantBusy: []int{43}},
 		{name: "windows without a ticket prefix are ignored", windows: []watch.WindowState{{WindowName: "add-dark-mode", Status: "running"}, {WindowName: "", Status: "running"}}},
 		{name: "leading-zero prefix reads as the number, as classify does", windows: []watch.WindowState{busy(42, "idle"), {WindowName: "043-implement", Status: "running"}}, wantWindows: []int{42, 43}, wantBusy: []int{43}},

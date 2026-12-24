@@ -246,6 +246,13 @@ func (s *Store) LegacyClaim(ctx context.Context, key Key) (Record, bool, error) 
 // ErrLockUnavailable, ErrIO) it is empty with that error. Entries are in
 // directory order, readable records first.
 func (s *Store) List(ctx context.Context) ([]Entry, error) {
+	return s.list(ctx, nil)
+}
+
+// list is List over the readable records keep accepts (nil accepts all). A
+// refused record is neither classified nor listed. An unreadable record file is
+// never offered to keep and always listed.
+func (s *Store) list(ctx context.Context, keep func(Record) bool) ([]Entry, error) {
 	entries := []Entry{}
 	recs, unreadable, err := s.scanStore()
 	if errors.Is(err, errAbsentStore) {
@@ -256,6 +263,9 @@ func (s *Store) List(ctx context.Context) ([]Entry, error) {
 	}
 	var first error
 	for _, nr := range recs {
+		if keep != nil && !keep(nr.rec) {
+			continue
+		}
 		e, err := s.entryOf(ctx, nr)
 		if first == nil {
 			first = err

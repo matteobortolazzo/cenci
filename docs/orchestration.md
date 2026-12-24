@@ -284,6 +284,10 @@ It lets board clients match `repo_key` and the numbered workflow together,
 so `42-implement` in a different repository stays off the card. The key is
 omitted from widget JSON. Neither labels nor observed status establish local
 ownership. Only the local registry supplies workflow and cleanup targets.
+The exception is a local run whose `cenci run` launch record the daemon has
+verified: it gets a window entry of its own, and while it waits for input it
+counts toward `dispatch.needInputThreshold`, so at the default of `1` it pauses
+new pickups in every repository.
 
 ## The board config
 

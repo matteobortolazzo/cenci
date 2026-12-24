@@ -712,16 +712,17 @@ func TestWindowState_NoOwnedFieldsMarshalsAsBefore(t *testing.T) {
 	}
 }
 
-// A fully set owned window round-trips, and owned adds exactly four wire keys.
+// A fully set owned window round-trips, and owned adds exactly five wire keys.
 // The broadcast socket is mounted into sandboxes, so the private launch evidence
 // (launch ID, handle, generation) must never gain a key here.
 func TestWindowState_OwnedFieldsRoundTrip(t *testing.T) {
 	plain := watch.WindowState{Session: "main", WindowIndex: "0", WindowName: "42-refine", Status: "running", Agent: "claude"}
 	owned := plain
 	owned.Owned = watch.OwnedHerdr
-	owned.OwnedStatus = "active"
+	owned.OwnedStatus = "working"
 	owned.Workflow = "refine"
 	owned.Model = "opus"
+	owned.RepoKey = "0123456789abcdef0123456789abcdef"
 
 	data, err := json.Marshal(owned)
 	if err != nil {
@@ -739,8 +740,8 @@ func TestWindowState_OwnedFieldsRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
 	}
-	wantKeys(t, "owned WindowState", data, append(jsonKeys(t, plainData), "owned", "owned_status", "workflow", "model")...)
-	for _, want := range []string{`"owned":"herdr"`, `"owned_status":"active"`, `"workflow":"refine"`, `"model":"opus"`} {
+	wantKeys(t, "owned WindowState", data, append(jsonKeys(t, plainData), "owned", "owned_status", "workflow", "model", "repo_key")...)
+	for _, want := range []string{`"owned":"herdr"`, `"owned_status":"working"`, `"workflow":"refine"`, `"model":"opus"`, `"repo_key":"0123456789abcdef0123456789abcdef"`} {
 		if !strings.Contains(string(data), want) {
 			t.Errorf("marshaled window = %s, want %s", data, want)
 		}
