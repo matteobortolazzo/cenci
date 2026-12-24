@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 )
 
@@ -171,6 +172,20 @@ func runPipeline(args []string) {
 		pipelineUsageExit()
 	}
 
+	// The evaluator's inputs (#1846). Attended is read for an autonomous kind
+	// only. The engine calls the policy source only when the rule set needs it,
+	// under the state lock.
+	if authorizationSet && opts.Authorization != string(pipeline.AuthorizationHeld) {
+		opts.Attended = resolveAttended()
+	}
+	if stage == "plan" {
+		opts.Policy = func(repoRoot string) pipeline.PlanPolicy {
+			policy := dispatch.ResolvePlanningPolicy(repoRoot)
+			reportFailedPolicyRead(policy)
+			return policy.PlanPolicy()
+		}
+	}
+
 	out, err := pipeline.Run(opts)
 
 	b, marshalErr := json.Marshal(out)
@@ -183,6 +198,44 @@ func runPipeline(args []string) {
 	if err != nil {
 		os.Exit(1)
 	}
+}
+
+// resolveAttended answers "is a human at this session" in the order of Phase 1
+// Step B (flow/skills/implement/phases/phase-1-plan.md): CENCI_ATTENDED 1 or 0
+// decides, the fleet-wide planning.attended switch is queried only when the
+// variable is absent, and anything else (set but empty included, or a failed
+// query) is not attended. It is not !pipeline.Unattended(), which also reads the
+// origin marker.
+func resolveAttended() *bool {
+	value, set := os.LookupEnv(pipeline.AttendedEnv)
+	attended := value == "1"
+	if !set {
+		queried, err := dispatch.QueryPlanningAttended("")
+		if err != nil {
+			// Fixed text: the error may carry a path or config content.
+			fmt.Fprintln(os.Stderr, "cenci pipeline: planning.attended query failed; treating the session as not attended")
+		}
+		attended = err == nil && queried
+	}
+	return &attended
+}
+
+// reportFailedPolicyRead names a failed policy read on one stderr line, because
+// the record keeps only the hold code. The Detail is safe to print: per
+// dispatch.ResolvePlanningPolicy it never carries config content, configured
+// globs or a network call's stderr (an identity failure may name the local
+// directory and the redacted remote). It is never stored.
+func reportFailedPolicyRead(p dispatch.PlanningPolicy) {
+	key, status, detail := "security.sensitivePaths", string(p.SensitivePaths.Status), p.SensitivePaths.Detail
+	if p.SensitivePaths.Status == dispatch.SensitivePathsOK {
+		switch p.Exemptions.Status {
+		case dispatch.SensitiveExemptMalformed, dispatch.SensitiveExemptUnreadable:
+			key, status, detail = "security.sensitivePathExemptions", string(p.Exemptions.Status), p.Exemptions.Detail
+		default:
+			return
+		}
+	}
+	fmt.Fprintf(os.Stderr, "cenci pipeline: %s policy read is %s: %s\n", key, status, detail)
 }
 
 // pipelineUsageExit prints pipeline's own usage hint to stderr and exits 2.

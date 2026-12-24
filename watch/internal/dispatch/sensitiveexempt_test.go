@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 )
 
 // -- #1621: ResolveSensitiveExemptions (sensitiveexempt.go) -----------------
@@ -938,6 +940,48 @@ func TestPlanningPolicy_ZeroValueIsNotOK(t *testing.T) {
 	}
 	if zero.Autonomy == RepoAutonomyLean {
 		t.Error("zero Autonomy reads as lean")
+	}
+}
+
+// TestPlanningPolicy_MapsOntoTheEvaluatorPolicy is a unit test on purpose: it
+// catches status combinations (ok paths beside malformed exemptions, a non-ok
+// status that still carries lists) that would each need their own remote fixture.
+func TestPlanningPolicy_MapsOntoTheEvaluatorPolicy(t *testing.T) {
+	globs, exempt := []string{"infra/*"}, []string{"docs/*"}
+	cases := []struct {
+		name           string
+		paths          SensitivePathsStatus
+		exemptions     SensitiveExemptStatus
+		autonomy       RepoAutonomy
+		wantStatus     pipeline.SensitivePolicyStatus
+		wantGlobs      []string
+		wantExemptions []string
+	}{
+		{"all ok", SensitivePathsOK, SensitiveExemptOK, RepoAutonomyLean, pipeline.SensitivePolicyOK, globs, exempt},
+		{"exemptions absent", SensitivePathsOK, SensitiveExemptAbsent, RepoAutonomyInteractive, pipeline.SensitivePolicyOK, globs, nil},
+		{"exemptions malformed", SensitivePathsOK, SensitiveExemptMalformed, RepoAutonomyLean, pipeline.SensitivePolicyOK, globs, nil},
+		{"exemptions unconfirmed", SensitivePathsOK, SensitiveExemptUnconfirmed, RepoAutonomyLean, pipeline.SensitivePolicyOK, globs, nil},
+		{"paths malformed", SensitivePathsMalformed, SensitiveExemptOK, RepoAutonomyLean, pipeline.SensitivePolicyMalformed, nil, exempt},
+		{"paths unconfirmed", SensitivePathsUnconfirmed, SensitiveExemptOK, RepoAutonomyFetchUnconfirmed, pipeline.SensitivePolicyUnconfirmed, nil, exempt},
+		{"paths unreadable", SensitivePathsUnreadable, SensitiveExemptOK, RepoAutonomyUnreadable, pipeline.SensitivePolicyUnreadable, nil, exempt},
+		{"paths zero value", "", "", "", pipeline.SensitivePolicyUnreadable, nil, nil},
+		{"paths unknown", "bogus", SensitiveExemptOK, RepoAutonomyLean, pipeline.SensitivePolicyUnreadable, nil, exempt},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := PlanningPolicy{
+				SensitivePaths: SensitivePathsPolicy{Status: tc.paths, Globs: globs},
+				Exemptions:     SensitiveExemptions{Status: tc.exemptions, Exemptions: exempt},
+				Autonomy:       tc.autonomy,
+			}.PlanPolicy()
+			want := pipeline.PlanPolicy{
+				Autonomy:  string(tc.autonomy),
+				Sensitive: pipeline.SensitivePolicy{Status: tc.wantStatus, Globs: tc.wantGlobs, Exemptions: tc.wantExemptions},
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("PlanPolicy() = %+v, want %+v", got, want)
+			}
+		})
 	}
 }
 

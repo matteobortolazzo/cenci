@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 )
 
 // SensitiveExemptStatus is the closed set of outcomes ResolveSensitiveExemptions
@@ -358,6 +360,30 @@ type PlanningPolicy struct {
 	Autonomy       RepoAutonomy
 }
 
+// PlanPolicy maps the snapshot onto the eligibility evaluator's policy input.
+// The sensitive-path policy is ok only when the `security.sensitivePaths` status
+// is ok, and a status this switch does not name reads unreadable. Exemptions are
+// passed only when their own status is ok. Autonomy is the raw value: the
+// evaluator passes `lean` alone.
+func (p PlanningPolicy) PlanPolicy() pipeline.PlanPolicy {
+	out := pipeline.PlanPolicy{Autonomy: string(p.Autonomy)}
+	switch p.SensitivePaths.Status {
+	case SensitivePathsOK:
+		out.Sensitive.Status = pipeline.SensitivePolicyOK
+		out.Sensitive.Globs = p.SensitivePaths.Globs
+	case SensitivePathsMalformed:
+		out.Sensitive.Status = pipeline.SensitivePolicyMalformed
+	case SensitivePathsUnconfirmed:
+		out.Sensitive.Status = pipeline.SensitivePolicyUnconfirmed
+	default:
+		out.Sensitive.Status = pipeline.SensitivePolicyUnreadable
+	}
+	if p.Exemptions.Status == SensitiveExemptOK {
+		out.Sensitive.Exemptions = p.Exemptions.Exemptions
+	}
+	return out
+}
+
 // ResolvePlanningPolicy reads exemptions, `security.sensitivePaths` and
 // `planning.autonomy` from one readRepoConfigAtConfirmedTip read (#1845), so the
 // three results are one consistent snapshot at the default-branch tip that
@@ -375,7 +401,8 @@ type PlanningPolicy struct {
 // call's stderr. The identity-failure detail may name the local directory and the
 // redacted remote (from DetectRepoIdentity). Consumers follow the PlanningPolicy
 // rule: a non-ok SensitivePaths.Status is inconclusive, never an empty glob list.
-// Nothing calls this yet.
+// `cenci pipeline plan` passes it, mapped by PlanPolicy, to the eligibility
+// evaluator (#1846).
 func ResolvePlanningPolicy(dir string) PlanningPolicy {
 	identity, err := DetectRepoIdentity(dir)
 	if err != nil {

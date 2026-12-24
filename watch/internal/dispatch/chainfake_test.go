@@ -592,8 +592,26 @@ func setFleetAutomergeEnabled(t *testing.T, enabled bool) {
 // requiredPlanBody assembles a minimal plan body carrying every section
 // pipeline.CheckPlan requires (## Ticket Details / Implementation Plan /
 // Architectural Context), so every plan file this harness writes is valid
-// input to CheckPlan as well as ReadPlans.
-const requiredPlanBody = "## Ticket Details\nDetails.\n\n## Implementation Plan\nPlan.\n\n## Architectural Context\nContext.\n"
+// input to CheckPlan as well as ReadPlans. It also carries the planner
+// headings the eligibility evaluator reads (#1846), so an autonomous
+// `plan --authorization` over it is eligible under a lean policy.
+const requiredPlanBody = "## Ticket Details\nDetails.\n\n## Implementation Plan\nPlan.\n\n" +
+	"### Files to Modify\n- `feature.txt`\n\n### Files to Create\nNone.\n\n### Implementation Order\n1. Change it.\n\n" +
+	"### Size Estimate: S\n\n### Risks\nNone.\n\n### Open Questions\nNone.\n\n## Architectural Context\nContext.\n"
+
+// authorizeOpts is the `plan --authorization <kind>` call an unattended session
+// makes for ticket id, with the inputs `cenci pipeline` supplies (#1846).
+func (h *chainHarness) authorizeOpts(id string, kind pipeline.AuthorizationKind) pipeline.Opts {
+	attended := false
+	return pipeline.Opts{Stage: "plan", ID: id, RepoRoot: h.local, Authorization: string(kind), Attended: &attended, Policy: h.planPolicy}
+}
+
+// planPolicy is the real confirmed-tip read against the harness origin.
+// ResolvePlanningPolicy itself cannot name the repo from a bare origin path, so
+// the slug is given.
+func (h *chainHarness) planPolicy(string) pipeline.PlanPolicy {
+	return resolvePlanningPolicyAt(h.local, h.repo).PlanPolicy()
+}
 
 // writeChainPlan writes a `.plans/<number>-chain.md` file under dir with the
 // given front-matter pairs (order-preserving) plus requiredPlanBody, so it

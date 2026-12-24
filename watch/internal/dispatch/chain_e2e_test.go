@@ -18,6 +18,7 @@ package dispatch
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -300,7 +301,7 @@ func runPositiveChain(t *testing.T, split bool) {
 	// `## Resume From Draft` does -- `plan --authorization lean-resumed` -- so
 	// the unattended `--approve` gate (the harness pins CENCI_ATTENDED=0) finds
 	// a non-held record bound to these exact plan bytes and admits it.
-	if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: "101", RepoRoot: h.local, Authorization: string(pipeline.AuthorizationLeanResumed)}); err != nil {
+	if _, err := pipeline.Run(h.authorizeOpts("101", pipeline.AuthorizationLeanResumed)); err != nil {
 		t.Fatalf("phase D: pipeline plan --authorization lean-resumed failed: %v", err)
 	}
 	if !split {
@@ -574,6 +575,57 @@ func runPositiveChain(t *testing.T, split bool) {
 	// closing-issue logic, PR #103's ClosingIssues == [101]) -- expected
 	// CLOSED here, OPEN through every earlier phase A-E assertion above.
 	assertGoldenFidelityUnchanged(t, h, graph, "end of scenario", 101)
+}
+
+// TestAutonomousChain_ComputedHoldNeverExecutesUnattended (#1846): the planner
+// claims `approval: lean` and requests a `lean` authorization for a plan that
+// names a sensitive path. The pipeline records `held` instead, and in the
+// dispatcher-pinned unattended posture the ticket is never launched, released
+// at `--approve`, moved to execute or given a worktree.
+func TestAutonomousChain_ComputedHoldNeverExecutesUnattended(t *testing.T) {
+	h := newChainHarness(t)
+	h.commitAndPushConfig(chainRepoConfigLean)
+	h.seedIssue(101, "Sensitive change", "body", []string{"Refined", "Working"}, []string{"octocat"})
+	if _, err := pipeline.Run(pipeline.Opts{Stage: "prepare", ID: "101", RepoRoot: h.local}); err != nil {
+		t.Fatalf("pipeline prepare: %v", err)
+	}
+
+	planPath := writeChainPlan(t, h.local, 101, [][2]string{
+		{"status", "planned"}, {"approval", "lean"}, {"planCommitSha", gitTest(t, h.local, "rev-parse", "HEAD")},
+	})
+	// The one difference from an eligible plan, so the hold has one reason.
+	writePlan(t, h.local, filepath.Base(planPath), strings.Replace(string(chainReadFile(t, planPath)),
+		"`feature.txt`", "`watch/internal/pipeline/authorization.go`", 1))
+
+	out, err := pipeline.Run(h.authorizeOpts("101", pipeline.AuthorizationLean))
+	if err != nil || out.Decision != string(pipeline.AuthorizationHeld) {
+		t.Fatalf("plan --authorization lean = (decision %q, %v), want held with no error", out.Decision, err)
+	}
+	if _, err := pipeline.ApplyLabelTransition(pipeline.LabelOpts{ID: "101", RepoRoot: h.local, RepoSlug: h.repo, Transition: "planned"}); err != nil {
+		t.Fatalf("planned label transition: %v", err)
+	}
+
+	cfg := chainConfig(h)
+	chainHeldPass(t, h, cfg, 101, chainSensitiveHeldReason)
+	chainHeldPass(t, h, cfg, 101, chainSensitiveHeldReason)
+
+	_, err = pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local})
+	if !errors.Is(err, pipeline.ErrAuthorizationHeld) {
+		t.Fatalf("unattended plan --approve err = %v, want ErrAuthorizationHeld", err)
+	}
+	if _, err := pipeline.Run(pipeline.Opts{Stage: "execute", ID: "101", RepoRoot: h.local}); err == nil {
+		t.Fatal("execute must be refused for a held plan")
+	}
+	st, err := pipeline.GetArtifacts(pipeline.ArtifactOpts{ID: "101", RepoRoot: h.local})
+	if err != nil {
+		t.Fatalf("GetArtifacts: %v", err)
+	}
+	if st.Stage != pipeline.StageWaitingForPlanApproval || st.WorktreePath != "" {
+		t.Fatalf("stage = %q, worktree = %q, want %q and no worktree", st.Stage, st.WorktreePath, pipeline.StageWaitingForPlanApproval)
+	}
+	if got := gitTest(t, h.local, "worktree", "list", "--porcelain"); strings.Contains(got, "\nworktree ") {
+		t.Fatalf("a held plan must create no worktree: %s", got)
+	}
 }
 
 // chainDecisions is a small convenience wrapper: run a dry-run pass and
