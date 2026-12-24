@@ -944,6 +944,75 @@ func TestStatusSubcommand_HumanReadable_UnprovenCodexShowsBindHint(t *testing.T)
 	}
 }
 
+// --- Owned runs that may be missing (#2062) -----------------------------------
+
+const ownedIncompleteLine = "owned Herdr runs: some may be missing (launch records could not be read)\n"
+
+// With ownedIncomplete set, `cenci status` says so directly after the session
+// block and never claims `sessions: none`; without it the report is unchanged.
+func TestStatusSubcommand_HumanReadable_OwnedRunsMayBeMissing(t *testing.T) {
+	t.Run("no session", func(t *testing.T) {
+		output := runNativeStatus(t, ipc.StateSnapshot{OwnedIncomplete: true})
+		want := "daemon: not running\n" + ownedIncompleteLine + nativeDispatchText + nativeBabysitText
+		if output != want {
+			t.Errorf("output mismatch.\nwant:\n%s\ngot:\n%s", want, output)
+		}
+	})
+
+	t.Run("with a session", func(t *testing.T) {
+		output := runNativeStatus(t, ipc.StateSnapshot{
+			Windows:         []ipc.WindowState{nativeWindow("0", "implement thing", nil)},
+			Summary:         ipc.StatusSummary{Total: 1, Running: 1},
+			OwnedIncomplete: true,
+		})
+		want := "daemon: not running\n" +
+			"sessions (1):\n" +
+			"  sess-a:0 - implement thing (claude) (running)\n" +
+			ownedIncompleteLine +
+			nativeDispatchText + nativeBabysitText
+		if output != want {
+			t.Errorf("output mismatch.\nwant:\n%s\ngot:\n%s", want, output)
+		}
+	})
+
+	t.Run("after the session hints, before Herdr and alerts", func(t *testing.T) {
+		output := runNativeStatus(t, ipc.StateSnapshot{
+			Windows: []ipc.WindowState{
+				{TaskName: "stale thread", WindowName: "stale thread", Status: "running", Agent: "codex", Association: watch.AssociationUnproven, SessionID: "019a2b3c-thread"},
+				{WindowName: "42-implement", Status: "failed"},
+			},
+			Summary:         ipc.StatusSummary{Total: 2, Running: 1, Failed: 1},
+			Herdr:           &watch.HerdrView{},
+			OwnedIncomplete: true,
+		})
+		advice := ""
+		if runtime.GOOS == "linux" {
+			advice = "For automatic pane detection in a new tmux session, launch 'codex --no-daemon'.\n"
+		}
+		want := "daemon: not running\n" +
+			"sessions (1):\n" +
+			"  (no session) - stale thread (codex) (running)\n" +
+			bindHintFor("019a2b3c-thread") + "\n" +
+			advice +
+			ownedIncompleteLine +
+			"Herdr (read-only, 0 total, 0 needing attention) · stale\n" + // a view never refreshed reads as stale
+			"alerts (1):\n" +
+			"  Ticket #42 (failed)\n" +
+			nativeDispatchText + nativeBabysitText
+		if output != want {
+			t.Errorf("output mismatch.\nwant:\n%s\ngot:\n%s", want, output)
+		}
+	})
+
+	t.Run("flag clear", func(t *testing.T) {
+		output := runNativeStatus(t, ipc.StateSnapshot{})
+		want := "daemon: not running\nsessions: none\n" + nativeDispatchText + nativeBabysitText
+		if output != want {
+			t.Errorf("output mismatch.\nwant:\n%s\ngot:\n%s", want, output)
+		}
+	})
+}
+
 // --- Dispatch stalled lines (#1710) ------------------------------------------
 
 // runStatusAndLoopStatus serves one daemon snapshot carrying dispatch and returns

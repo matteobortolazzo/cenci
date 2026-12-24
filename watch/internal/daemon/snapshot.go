@@ -39,6 +39,7 @@ func (d *Daemon) buildSnapshot() ipc.StateSnapshot {
 		Headroom:          d.headroom,
 		Dispatch:          d.dispatch,
 		BabysitRecovery:   d.babysitRecovery,
+		OwnedIncomplete:   d.owned.incomplete,
 	}
 
 	type entry struct {

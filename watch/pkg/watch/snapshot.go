@@ -34,6 +34,13 @@ type StateSnapshot struct {
 	// here: its entries are always [] on the socket (#1937). Omitted until the first
 	// scan finishes, in a sandbox daemon and by older daemons.
 	BabysitRecovery *BabysitRecovery `json:"babysitRecovery,omitempty"`
+	// OwnedIncomplete says owned runs may be missing from Windows: a check of the
+	// launch records could not read all of them (the store failed, the check timed
+	// out, or a record was unreadable or changed during it). It can stay set until
+	// a complete check of a later Core epoch. An absent key is not proof of
+	// completeness: it is also absent before the first check, from an older daemon
+	// and from a daemon inside a sandbox.
+	OwnedIncomplete bool `json:"ownedIncomplete,omitempty"`
 }
 
 // BabysitRecovery is the babysit recovery summary (#1850): the counts of the latest

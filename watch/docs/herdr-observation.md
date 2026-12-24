@@ -139,6 +139,27 @@ loop, publish. One pass is in flight at a time, bounded at 60 seconds.
   or waiting runs would leave `need_input` every five minutes. A stale view, a
   failed pass or a terminal that is gone or replaced removes it.
 
+**Missing runs.** The snapshot key `ownedIncomplete` says owned runs may be
+missing from `windows`. It is omitted when false, and it carries no error text,
+which stays in the daemon log.
+
+- Set by an applied verification when the record store failed, the pass timed out,
+  or a record was unreadable or changed during the check. A pass from an earlier
+  epoch is discarded and leaves it unchanged.
+- Cleared by a complete check of a new epoch (a reconnect or the five minute
+  resync): a later check of the same epoch looks only at other terminals, so it
+  keeps the key. The exception is a whole check that failed on a new epoch (the
+  store failed or the pass timed out, with no rows): it is retried, and a complete
+  retry may clear the key. A record that stays unreadable sets the key again. It
+  is also cleared by a current view (epoch above 0, not stale) with no local
+  terminal: an owned run needs one, and no check would run to clear it.
+- Not covered, so an absent key does not prove the list is complete: before the
+  first check, a daemon inside a sandbox, an older daemon, a stale view (which
+  starts no new check and does not by itself change the key), a record that was
+  read but not verified, a failed or timed-out start check (the record was read;
+  the entry is left out until a later start check confirms its process), records
+  of an older schema, and owned entries dropped from an over-long snapshot line.
+
 The status is the first row that applies:
 
 | Evidence | `owned_status` | `status` |
@@ -154,6 +175,10 @@ The status is the first row that applies:
 | hook running, program `idle`, `none` or `unknown` | `working` | `running` |
 | program `done`, `idle` after a turn, or hook done | `turn complete` | `done` |
 | anything else, `cleared` included | `unknown` | `unknown` |
+
+The order is deliberate where two rows match: a Core `failed` report outranks an
+open hook question, so the run counts in `summary.failed` and not in
+`summary.need_input`.
 
 A helper's `done` is never evidence about its parent. A babysit launch-target hold
 on the run's own repository and pull request turns `turn complete` or `unknown`
