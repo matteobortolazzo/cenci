@@ -24,6 +24,7 @@ import (
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -2728,5 +2729,160 @@ func TestFinishedWorkerReleaseIgnoresAnOwnedDoneRow(t *testing.T) {
 	}
 	if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 7 {
 		t.Errorf("ledger entries = %+v, want #7 kept", entries)
+	}
+}
+
+// -- Herdr Core workers (#2045) ------------------------------------------------
+
+const coreLaunch = "0123456789abcdef0123456789abcdef"
+
+// seedCoreWorker puts a confirmed Core worker of o/r#7 in the ledger.
+func seedCoreWorker(t *testing.T, l *capacity.Ledger, kind capacity.Kind) {
+	t.Helper()
+	window := refinerun.Key{Repo: "o/r", Issue: 7, Workflow: string(kind)}.TerminalName()
+	d, err := l.Admit(capacity.Request{
+		Kind: kind, Repo: "o/r", Ticket: 7, Socket: capacity.CoreSocket, Window: window,
+		LaunchID: coreLaunch, Limits: capacity.Limits{Machine: 99},
+	})
+	if err != nil || !d.Admitted {
+		t.Fatalf("seeding the ledger: %+v, %v", d, err)
+	}
+	if err := l.Confirm(d.Permit, capacity.Confirmation{Socket: capacity.CoreSocket, Window: window, LaunchID: coreLaunch}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// useCoreEvidence answers the run evidence with one row for the seeded worker.
+func useCoreEvidence(t *testing.T, complete, exited bool, err error) {
+	t.Helper()
+	prev := coreInventoryFn
+	coreInventoryFn = func([]capacity.Entry) (capacity.SocketInventory, error) {
+		return capacity.SocketInventory{
+			Complete: complete, ReadAt: time.Now(),
+			Windows: []capacity.Window{{LaunchID: coreLaunch, PaneIDs: []string{"t3"}, AllDead: exited}},
+		}, err
+	}
+	t.Cleanup(func() { coreInventoryFn = prev })
+}
+
+// P77: a Core repair takes exactly one slot against the machine cap and the repo
+// cap, its own running session included.
+func TestAdmitCountsACoreRepairOnce(t *testing.T) {
+	core := func(address string) watch.WindowState {
+		return watch.WindowState{WindowName: "task", HerdrTerminal: address, Status: "running"}
+	}
+	cases := []struct {
+		name     string
+		machine  int
+		repoCap  *int
+		sessions []watch.WindowState
+		launched []string
+		refusal  string
+	}{
+		{"its own session, machine cap", 2, nil, []watch.WindowState{core("t3")}, []string{"1"}, "concurrency cap reached"},
+		{"its own session, repo cap", 9, intp(2), []watch.WindowState{core("t3")}, []string{"1"}, "repo concurrency cap reached"},
+		{"an unrelated Core session", 2, nil, []watch.WindowState{core("t9")}, nil, "concurrency cap reached"},
+		{"two sessions claim its address", 2, nil, []watch.WindowState{core("t3"), core("t3")}, nil, "concurrency cap reached"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _ := useLedger(t)
+			seedCoreWorker(t, l, capacity.KindCIRepair)
+			useCoreEvidence(t, true, false, nil)
+			useLiveWindows(t, "1-implement")
+			cfg := capacityConfig(t, tc.machine, capRepo{name: "o/r", cap: tc.repoCap})
+			spawned := recordSpawns(t)
+			deps := capacityDeps(ticketRef{repo: "o/r", number: 1}, ticketRef{repo: "o/r", number: 2})
+			deps.Snapshot.Windows = tc.sessions
+
+			log := mustRunPass(t, cfg, deps)
+
+			assertLaunched(t, spawned, tc.launched...)
+			assertSkipped(t, log, "o/r", 2, tc.refusal)
+		})
+	}
+}
+
+// A Core session's terminal is an unverified hint, so a done one on a finished
+// ticket never frees the Core slot.
+func TestFinishedWorkerReleaseKeepsACoreSlot(t *testing.T) {
+	l, _ := useLedger(t)
+	seedCoreWorker(t, l, capacity.KindImplement)
+	useCoreEvidence(t, true, false, nil)
+	done := watch.WindowState{WindowName: "task", HerdrTerminal: "t3", Status: "done"}
+
+	log := mustRunPass(t, capacityConfig(t, 1, capRepo{name: "o/r"}), finishedDeps([]string{"In Review"}, done))
+
+	if entries := heldEntries(t, l); len(entries) != 1 || entries[0].Ticket != 7 {
+		t.Errorf("ledger entries = %+v, want the Core slot kept:\n%s", entries, log)
+	}
+}
+
+// stampedLedger records when it was peeked and what it was reconciled with.
+type stampedLedger struct {
+	capacityLedger
+	peeked time.Time
+	inv    capacity.Inventory
+}
+
+func (s *stampedLedger) Peek() (capacity.Snapshot, error) {
+	s.peeked = time.Now()
+	return s.capacityLedger.Peek()
+}
+
+func (s *stampedLedger) Reconcile(inv capacity.Inventory) ([]capacity.Entry, error) {
+	s.inv = inv
+	return s.capacityLedger.Reconcile(inv)
+}
+
+// Core evidence is stamped before the Peek, so it cannot judge an entry
+// confirmed while the ledger was being read.
+func TestCoreEvidenceIsStampedBeforeThePeek(t *testing.T) {
+	l, _ := useLedger(t)
+	seedCoreWorker(t, l, capacity.KindCIRepair)
+	useCoreEvidence(t, true, false, nil)
+	stamped := &stampedLedger{capacityLedger: l}
+	prev := capacityLedgerFn
+	capacityLedgerFn = func() capacityLedger { return stamped }
+	t.Cleanup(func() { capacityLedgerFn = prev })
+
+	reconcileCapacity(&bytes.Buffer{})
+
+	if got := stamped.inv[capacity.CoreSocket].ReadAt; got.IsZero() || got.After(stamped.peeked) {
+		t.Errorf("ReadAt = %v, peeked at %v; want the stamp taken before the Peek", got, stamped.peeked)
+	}
+}
+
+// The reconciler frees a Core slot only on complete evidence of a proven exit,
+// and says when the evidence cannot be read.
+func TestReconcileFreesACoreSlotFromTheRunEvidence(t *testing.T) {
+	cases := []struct {
+		name             string
+		complete, exited bool
+		err              error
+		kept             int
+	}{
+		{"running", true, false, nil, 1},
+		{"proven exit", true, true, nil, 0},
+		{"unreadable store", false, true, errors.New("the store is untrusted"), 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _ := useLedger(t)
+			seedCoreWorker(t, l, capacity.KindCIRepair)
+			useCoreEvidence(t, tc.complete, tc.exited, tc.err)
+			useInventoryFn(t, func(socket string) (tmux.CleanupInventory, error) {
+				t.Errorf("a Core entry read the tmux inventory of %q", socket)
+				return tmux.CleanupInventory{}, tmux.ErrNoServer
+			})
+			var buf bytes.Buffer
+			reconcileCapacity(&buf)
+			if got := heldEntries(t, l); len(got) != tc.kept {
+				t.Errorf("entries = %+v, want %d kept:\n%s", got, tc.kept, buf.String())
+			}
+			if tc.err != nil && !strings.Contains(buf.String(), "Core run evidence is unreadable") {
+				t.Errorf("log does not say the evidence is unreadable:\n%s", buf.String())
+			}
+		})
 	}
 }

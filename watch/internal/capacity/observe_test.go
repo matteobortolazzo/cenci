@@ -1,6 +1,11 @@
 package capacity
 
-import "testing"
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
 
 func heldEntry(repo string, ticket int, socket, window string) Entry {
 	return Entry{HolderID: repo + "#" + window, Kind: KindImplement, Repo: repo, Ticket: ticket, Socket: socket, Window: window, State: StateConfirmed}
@@ -91,5 +96,77 @@ func TestCountUsageNeverGoesNegative(t *testing.T) {
 	entries := []Entry{heldEntry("o/a", 1, "s", "1-implement"), heldEntry("o/a", 2, "s", "2-implement")}
 	if got := CountUsage(entries, Observation{}).Machine; got != 2 {
 		t.Fatalf("Machine = %d, want 2", got)
+	}
+}
+
+const coreLaunch = "0123456789abcdef0123456789abcdef"
+
+func coreEntry(ticket int) Entry {
+	e := heldEntry("o/a", ticket, CoreSocket, fmt.Sprintf("%d-ci-repair-0011aabb", ticket))
+	e.LaunchID = coreLaunch
+	return e
+}
+
+// A Core session joins its entry by terminal address, placed by the launch ID of
+// an inventory row, and one entry accounts for one session only.
+func TestCountUsageJoinsAtMostOneSessionPerCoreEntry(t *testing.T) {
+	entry := coreEntry(7)
+	rows := func(launch string) Inventory {
+		return Inventory{CoreSocket: {Complete: true, Windows: []Window{{LaunchID: launch, PaneIDs: []string{"t3"}}}}}
+	}
+	at := func(address string) Session { return Session{Socket: CoreSocket, PaneID: address, Running: true} }
+	cases := []struct {
+		name     string
+		inv      Inventory
+		sessions []Session
+		want     int
+	}{
+		{"its own session", rows(coreLaunch), []Session{at("t3")}, 1},
+		{"two sessions claim one address", rows(coreLaunch), []Session{at("t3"), at("t3")}, 2},
+		{"another terminal", rows(coreLaunch), []Session{at("t4")}, 2},
+		{"a row of another launch", rows(strings.Repeat("f", 32)), []Session{at("t3")}, 2},
+		{"no Core inventory", Inventory{}, []Session{at("t3")}, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CountUsage([]Entry{entry}, Observation{Sessions: tc.sessions, Inventory: tc.inv}).Machine
+			if got != tc.want {
+				t.Errorf("Machine = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A tmux entry keeps counting every session of its window once.
+func TestCountUsageStillJoinsEveryPaneOfATmuxWindow(t *testing.T) {
+	entries := []Entry{heldEntry("o/a", 1, "s", "1-implement")}
+	session := Session{Socket: "s", Window: "1-implement", Running: true}
+	if got := CountUsage(entries, Observation{Sessions: []Session{session, session}}).Machine; got != 1 {
+		t.Fatalf("Machine = %d, want 1", got)
+	}
+}
+
+// A Core worker is matched by launch ID alone, never by name or directory.
+func TestWorkerInMatchesACoreEntryByLaunchIDOnly(t *testing.T) {
+	entry := coreEntry(7)
+	entry.Dir = "/work/a"
+	at := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		rows []Window
+		want WorkerState
+	}{
+		{"live row", []Window{{LaunchID: coreLaunch}}, WorkerAlive},
+		{"proven exit", []Window{{LaunchID: coreLaunch, AllDead: true}}, WorkerAbsent},
+		{"same name, another launch", []Window{{Name: entry.Window, Dir: entry.Dir, LaunchID: strings.Repeat("f", 32)}}, WorkerAbsent},
+		{"same name, no launch", []Window{{Name: entry.Window}}, WorkerAbsent},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			inv := Inventory{CoreSocket: {Complete: true, ReadAt: at, Windows: tc.rows}}
+			if got := entry.WorkerIn(inv); got != tc.want {
+				t.Errorf("WorkerIn = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

@@ -113,7 +113,7 @@ Local choices live in the host's cenci config under `dispatch.repos[]`. Shared p
 `cenci autonomy status` also prints these lines, each carried by `--json` in `checks`:
 
 - `filters:` for an enrolled repo, its machine-local `dispatch.repos[].filters`, or `none`.
-- `tmux runs:` for an enrolled repo, how many unfinished runs are still recorded on tmux (tmux run records plus capacity-ledger entries). They keep their original identity. A finished worker counts until dispatch reconciles it. The line reads `unknown` when the count cannot be read, and it never holds work.
+- `tmux runs:` for an enrolled repo, how many unfinished runs are still recorded on tmux (tmux run records plus capacity-ledger entries of tmux workers; Herdr Core entries are not counted). They keep their original identity. A finished worker counts until dispatch reconciles it. The line reads `unknown` when the count cannot be read, and it never holds work.
 - `core:` the Herdr Core state, the reason and the next action. The tested version is 0.1.23, and the older of the installed and the running version decides:
 
 | State | When | Holds automated work | Next action |
@@ -419,7 +419,8 @@ descriptive slug: `--slug` if given, else the whole description slugified.
 | `--unattended` | Pin `CENCI_ATTENDED=0` on the launched agent command (a `CENCI_ATTENDED=0 ` assignment scoped to the agent argv, after any `--dir` `cd` prefix), so the session counts as unattended (see **Who is unattended**). `cenci babysit` sets it on every launch; an interactive `cenci run` without it leaves the variable unset. Place it after the positionals like the other flags |
 | `--remote-control` | Opt in to Claude's native Remote Control for a sandboxed `refine` or `implement` launch, so the session shows up by name in the Claude app (see [Refine from the Claude app](#refine-from-the-claude-app) and [Implement from the Claude app](#implement-from-the-claude-app)). Supported only with `--agent claude`, the `refine` or `implement` workflow, the sandbox, an attended launch, a numeric ticket and the built-in template for that workflow. Every other combination exits `2` before anything spawns with one stderr line `cenci run: --remote-control is not supported <detail>`: with `--unattended`, without the sandbox (`--no-sandbox` or `"sandbox": false`), with Codex, with a workflow other than `refine` or `implement` (`with workflow "<wf>" (refine and implement only)`), without a ticket whose first word is a positive integer, with a config file that overrides `agents.claude.workflows.<wf>` (`refine` or `implement`) or `agents.claude.sandboxCommand`, or with an inherited `CENCI_ATTENDED` set to anything but `1`. A repository with no GitHub `origin` remote (`owner/repo`) exits `1`, also under `--dry-run`. The flag stays strict whatever `remoteControl.refine` or `remoteControl.implement` says. Without it, a `refine` or `implement` launch can still request Remote Control from the host config (see [Requesting Remote Control from the host config](#requesting-remote-control-from-the-host-config)). A Remote Control `implement` launch also forwards `CENCI_ATTENDED=1`. Place it after the positionals like the other flags |
 | `--no-remote-control` | `refine` and `implement` only: launch without Remote Control even when `remoteControl.refine` (for `refine`) or `remoteControl.implement` (for `implement`) is `true` in the run config. Prints no `remote-control:` line and writes no Remote Control record; on Herdr Core a numbered launch is still tracked like any other (see [Tracked launches](#tracked-launches-on-herdr-core)). Together with `--remote-control` it exits `2` before anything spawns with one stderr line `cenci run: --remote-control conflicts with --no-remote-control`. Place it after the positionals like the other flags |
-| `--json` | `refine` and `implement` only, for a tracked run: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, `verdict`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. On Herdr Core that is every tracked launch (see [Tracked launches](#tracked-launches-on-herdr-core)), with or without Remote Control: `requestedBy` is `none` when nothing requested it, including `--no-remote-control` and a config request the launch declines (`--agent codex`, `--unattended`), which prints its `remote-control: off: <reason>` line on stderr and still launches. On tmux it needs Remote Control requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`. Exit `2` before anything spawns, with nothing on stdout, together with `--dry-run` (a dry run has no run state), for an untracked Herdr launch, for a Herdr launch of a workflow other than `refine` or `implement` (such as a tracked `ci-repair`), and for a tmux launch with no Remote Control request or whose config request is ineligible. The stderr line starts `cenci run: --json needs a tracked run:` and then says why (`--json reports refine and implement runs only`; `this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, a GitHub origin remote, and the host or the built-in sandboxCommand)`; or on tmux what to pass or set) |
+| `--reservation <holder-id>` | Set by cenci, not by hand: the 24-hex holder ID of the [admission ledger](#shared-worker-limit-and-the-admission-ledger) entry a babysit supervisor reserved for this repair. That one entry then does not block the launch, and the run takes its launch ID. The entry must be a `reserved` Herdr Core entry of the same repository, number and workflow, or the result is `unknown` (exit `1`) and nothing launches; it is read again just before the spawn. Any other entry for the number still blocks. A malformed value, the tmux backend or an untracked launch exits `2`. The value is never echoed or passed to the launched terminal |
+| `--json` | For a tracked run: print exactly one JSON result object on stdout (`state`, `previous`, `runner`, `terminal`, `reopen`, `recovery`, `requestedBy`, `verdict`, ...; see [Reopening an existing run](#reopening-an-existing-run)) and exit `1` when the state is `unknown`. On Herdr Core that is every tracked `refine`, `implement`, `ci-repair`, `merge-repair` and `babysit-review` launch (see [Tracked launches](#tracked-launches-on-herdr-core)), with or without Remote Control: `requestedBy` is `none` when nothing requested it, including `--no-remote-control` and a config request the launch declines (`--agent codex`, `--unattended`), which prints its `remote-control: off: <reason>` line on stderr and still launches. On tmux only `refine` and `implement` qualify, with Remote Control requested by `--remote-control` or by `remoteControl.refine` / `remoteControl.implement`. Exit `2` before anything spawns, with nothing on stdout, together with `--dry-run` (a dry run has no run state), for an untracked Herdr launch, and for a tmux launch with no Remote Control request or whose config request is ineligible. The stderr line starts `cenci run: --json needs a tracked run:` and then says why (`--json reports refine, implement, ci-repair, merge-repair and babysit-review runs only`; `this Herdr Core launch is untracked (tracking needs a ticket whose first word is a positive integer, a GitHub origin remote, and the host or the built-in sandboxCommand)`; or on tmux what to pass or set) |
 | `--slug <slug>` | Window-name slug for free-text runs; ignored for numeric tickets (named `<number>-<skill>`) |
 | `--config <path>` | Config file (default: `$XDG_CONFIG_HOME/cenci/config.json`) |
 | `--dry-run` | Print the resolved session, window name, command, and template provenance without spawning; refusals (missing template, unsatisfied sandbox, disabled agent) still fail, but the host Codex adapter check does not run (the installed plugin is not inspected) |
@@ -580,7 +581,8 @@ prove (a backend that cannot be read, a process it cannot see) exits `1` with
 `cenci run: unknown: <reason>` and a recovery line on stderr, and launches
 nothing. A timeout, a launcher killed by a signal or an unreadable launch receipt
 keeps the reservation, so the next call never duplicates the run. `--json` reports
-every tracked `refine` or `implement` launch, with or without Remote Control (see
+every tracked launch (`refine`, `implement`, `ci-repair`, `merge-repair` and
+`babysit-review`), with or without Remote Control (see
 [Reopening an existing run](#reopening-an-existing-run)).
 
 Every other Herdr launch stays untracked and keeps today's launch: free-text
@@ -612,7 +614,7 @@ and the first one found is reported:
 | What may hold the ticket | Reason | What the `recovery:` line says |
 |---|---|---|
 | A dispatch capacity ledger that cannot be read | `the dispatch capacity ledger cannot be read` | Run `cenci dispatch status` for the cause, follow the manual recovery under [Shared worker limit and the admission ledger](#shared-worker-limit-and-the-admission-ledger), then retry |
-| A dispatch capacity ledger entry for the repository and number | `a legacy tmux worker still holds this ticket in the dispatch capacity ledger` | Let the worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
+| A tmux dispatch capacity ledger entry for the repository and number (a Herdr Core entry is left to the launch's own [ledger check](#reopening-an-existing-run)) | `a legacy tmux worker still holds this ticket in the dispatch capacity ledger` | Let the worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
 | A tmux run record of the requested workflow not proven over: a confirmed one until its launch processes are proven gone, a reservation until its launching process is gone | `a legacy tmux run record may still hold this ticket` | Let the run finish or close its tmux window, then retry; if tmux is gone, follow this section |
 | For `refine` and `implement`: a `cenci babysit` repair worker in the capacity ledger, running or not yet reconciled, whose PR closes the issue, even after its supervisor stopped. It holds every issue while no babysit state can say what the PR closes (no state, unreadable or never read) | `a legacy tmux repair worker that may be working on this issue is still in the dispatch capacity ledger` | Let the repair worker finish or close its window, run `cenci dispatch --reconcile`, then retry; if tmux is gone, follow this section |
 | An armed `cenci babysit` supervisor with a tmux target. `ci-repair`, `merge-repair` and `babysit-review` match the supervised PR number; `refine` and `implement` match the issues the PR closes (the latest read plus the first one babysit pinned), and every issue while the PR has not been read yet. A supervisor that is still arming counts before it records its target | `an armed babysit supervisor with a tmux target may launch work for this ticket` | Let the PR finish, or run `cenci babysit stop <pr>`, then retry. A repair worker it already started keeps holding the ticket (row above) |
@@ -628,7 +630,11 @@ A refusal is an ordinary `unknown` result: exit `1`, the reason and `recovery:` 
 on stderr, or with `--json` the same 16 keys as any other result (`runner` is
 `worker` for a ledger entry, a repair worker included). It changes nothing: no record, ledger entry, supervisor
 or config is modified, migrated, retargeted or deleted. Babysit still launches in
-tmux until #1682, so every armed supervisor counts.
+tmux until #1682, so every armed supervisor with a tmux target counts; a
+Core-armed one (no tmux target) does not. A repair worker on Herdr Core whose PR
+closes the issue is refused like the repair row above, with the reason `a repair
+worker on Herdr Core that may be working on this issue is still in the dispatch
+capacity ledger` and its terminal named in the recovery line.
 
 Two limits of the check. A supervisor whose process has crashed, and that the daemon
 has not yet restarted, does not count as armed (one left in `needs-input` still
@@ -1041,7 +1047,7 @@ every other workflow print no `remote-control:` line and reserve nothing.
   print no source line. A dry run reserves nothing in any case. The `--json` object carries
   the same fact as `requestedBy` (`flag`, `config` or `none`) in every state.
 - **`--json` follows the tracked run, not the request.** On Herdr Core `--json`
-  is accepted for every tracked `refine` or `implement` launch, whether or not Remote
+  is accepted for every tracked launch, whether or not Remote
   Control was requested, and `requestedBy` is `none` when it was not (see
   [Reopening an existing run](#reopening-an-existing-run)). A config request the
   launch declines (`--agent codex`, `--unattended` with the key on) used to exit `2`
@@ -1192,12 +1198,13 @@ launches verify through their container.
 
 `previous` is `finished` when this call found an earlier run of the same issue
 that had provably ended (see **Retry after a run ended** below) and `none`
-otherwise. `runner` is the run's workflow, `refine` or `implement`, for a run this
-command started or recorded, and `worker` when a dispatch session for the same repository and issue holds a slot
-in the dispatch capacity ledger. That result launches nothing and has no terminal
-handle to attach to. On Herdr Core it is `unknown` (exit `1`) with a recovery line
-(see [Draining legacy tmux runs](#draining-legacy-tmux-runs)); with
-`--backend tmux` it is `active` (exit `0`).
+otherwise. `runner` is the run's workflow for a run this command started or
+recorded, and `worker` when another worker for the same repository and number
+holds a slot in the dispatch capacity ledger. That result launches nothing and has
+no terminal handle to attach to. For a tmux worker it is `unknown` (exit `1`) on
+Herdr Core, with a recovery line (see
+[Draining legacy tmux runs](#draining-legacy-tmux-runs)), and `active` (exit `0`)
+with `--backend tmux`; for a Herdr Core worker it is `active` (exit `0`).
 
 Without `--json`, a `launched` run prints what it always printed. An `active` or
 `starting` run prints `<state>: <session name>` and a `reopen:` line on stdout (an
@@ -1250,7 +1257,7 @@ only:
 
 - `state`, `previous`, `runner`: as above.
 - `repo`, `issue`, `workflow`, `sessionName`: the GitHub `origin` repository as
-  `owner/name`, the ticket number, the workflow (`refine` or `implement`), and the
+  `owner/name`, the ticket or PR number, the workflow, and the
   in-app name `<owner>/<repo> #<number>` for refine or
   `<owner>/<repo> #<number> implement` for implement; `sessionName` is `""` for a
   run with no Remote Control, which has no Claude app session.
@@ -1286,9 +1293,9 @@ and for any failure before a window or terminal exists (a refusal such as a
 missing template, no GitHub `origin`, a `new-window` or `herdr-core run` error,
 an unresolvable sandbox container); `2` for a usage error, including
 `--remote-control` together with `--no-remote-control`, and `--json` together with
-`--dry-run`, for an untracked Herdr launch, for a Herdr launch of a workflow other than
-`refine` or `implement`, or on tmux when nothing requests Remote Control (or the
-config request is ineligible), always before anything spawns and with nothing on stdout
+`--dry-run`, for an untracked Herdr launch, or on tmux when nothing requests Remote
+Control (or the config request is ineligible), and a `--reservation` that is malformed
+or not on a tracked Herdr Core launch, always before anything spawns and with nothing on stdout
 (the stderr line starts `cenci run: --json needs a tracked run:`); `3` for a partial launch, where the window or terminal exists
 but a later step failed. A failure other than the four states prints its usual
 stderr line with its exit code and **no JSON**. After a failure before anything
@@ -2669,6 +2676,20 @@ fan-out, not by this cap.
   is dropped by the next `Admit`, `Reconcile` or `Wait`. Where the start time cannot be
   read, a wait is dropped only when its owner pid is not alive. A wait written by schema 1
   has no owner and expires by time alone.
+- **Herdr Core entries.** A worker on Herdr Core has no tmux window: its entry carries
+  `"socket": "herdr-core"` and the launch ID of its run, and `cenci run --reservation`
+  launches under it. It is freed by the run record and Core, never by a tmux inventory: kept
+  while the run is active, starting or unknown, and freed once after a proven exit, or when
+  there is no record and Core says no terminal has its name. An unreadable run store or a
+  silent Core keeps it, and a restarted supervisor never adopts it. A `cenci run` that ended
+  without an exit code (killed or timed out) keeps the slot: a confirmed entry with no
+  confirmed run record is kept for a 2-minute grace from its confirmation, whatever Core
+  answers. The grace is a heuristic: an orphaned `herdr-core` child slower than that can
+  still create a terminal that is not counted. One entry absorbs at most one
+  joined daemon session, so the agent's own session is not counted twice. The
+  finished-worker release below never frees a Core entry. Reading the run
+  evidence takes no lock, but probing an entry can start Core (`herdr-core get`), from
+  `cenci dispatch status` too.
 - **Branch writer.** Inside the same locked section, a dispatch launch is refused with
   `branch writer active` when a babysit repair holds the ticket's recorded pipeline branch,
   and a babysit repair is deferred with the same reason when a dispatch worker holds the

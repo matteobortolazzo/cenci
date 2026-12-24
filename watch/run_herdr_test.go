@@ -2,6 +2,9 @@ package main_test
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -11,8 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
 func TestRunHerdrLaunch(t *testing.T) {
@@ -979,5 +985,204 @@ echo '{"address":"t1"}'
 		if out, err := cmd.CombinedOutput(); err != nil || string(out) != "t1\n" {
 			t.Errorf("profile %q: launch = %v, output %q", profile, err, out)
 		}
+	}
+}
+
+const (
+	coreHolder  = "0123456789abcdef01234567"
+	otherHolder = "89abcdef0123456789abcdef"
+	coreLaunch  = "fedcba9876543210fedcba9876543210"
+)
+
+// coreName is the Core terminal name of a PR run of acme/widgets.
+func coreName(kind capacity.Kind, pr int) string {
+	return refinerun.Key{Repo: "acme/widgets", Issue: pr, Workflow: string(kind)}.TerminalName()
+}
+
+// coreEntry is the reserved ledger entry of a Core worker of acme/widgets PR pr.
+func coreEntry(holder string, kind capacity.Kind, pr int) capacity.Entry {
+	now := time.Now().UTC()
+	return capacity.Entry{
+		HolderID: holder, Kind: kind, Repo: "acme/widgets", Ticket: pr, LauncherPID: os.Getpid(),
+		Socket: capacity.CoreSocket, Window: coreName(kind, pr), LaunchID: coreLaunch,
+		State: capacity.StateReserved, CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+// seedCapacity stores entries as the capacity ledger and returns a reader of it.
+func (w *refineWorld) seedCapacity(entries ...capacity.Entry) (read func() string) {
+	w.t.Helper()
+	data, err := json.Marshal(map[string]any{"schema": 2, "entries": append([]capacity.Entry{}, entries...), "waits": []capacity.Wait{}})
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	path := seedLedgerFile(w.t, w.stateHome, string(data))
+	return func() string {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			w.t.Fatal(err)
+		}
+		return string(got)
+	}
+}
+
+// superviseWidgets42 stores a live babysit supervisor of acme/widgets PR 42. An
+// empty session is a Core-armed one: no tmux launch target. It is needs-input, which
+// is live with no process, so only the missing target lets its launch through.
+func (w *refineWorld) superviseWidgets42(session string) {
+	w.t.Helper()
+	status, target := "needs-input", ""
+	if session != "" {
+		status, target = "arming", `,"launchSession":"`+session+`"`
+	}
+	sum := sha256.Sum256([]byte("acme/widgets"))
+	path := filepath.Join(w.stateHome, "cenci", "babysit", hex.EncodeToString(sum[:6])+"-42.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		w.t.Fatal(err)
+	}
+	state := `{"repo":"acme/widgets","pr":"42","status":"` + status + `","updatedAt":"` + time.Now().UTC().Format(time.RFC3339) + `"` + target + `}`
+	if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// P74 and the legacy check: the launching supervisor's own reservation starts its
+// Core repair under the reservation's launch ID; every other claim on the pull
+// request, and every holder ID that is not this run's reservation, launches
+// nothing. The holder ID never leaves the `cenci run` argv.
+func TestRunHerdrReservationLaunchesOnlyTheCallersOwnRepair(t *testing.T) {
+	own := coreEntry(coreHolder, capacity.KindCIRepair, 42)
+	confirmed := own
+	confirmed.State = capacity.StateConfirmed
+	tmuxWorker := coreEntry(otherHolder, capacity.KindCIRepair, 42)
+	tmuxWorker.Socket = "/tmp/tmux-1000/cenci"
+	// The slot is judged by probing its Window, so it must name this run's terminal.
+	renamed := own
+	renamed.Window = "42-ci-repair"
+	for _, tc := range []struct {
+		name, session string
+		entries       []capacity.Entry
+		state, runner string
+	}{
+		{"own reservation, Core-armed supervisor", "", []capacity.Entry{own}, "launched", "ci-repair"},
+		{"another Core worker also holds the PR", "", []capacity.Entry{own, coreEntry(otherHolder, capacity.KindMergeRepair, 42)}, "active", "worker"},
+		{"own reservation already confirmed", "", []capacity.Entry{confirmed}, "unknown", "ci-repair"},
+		{"holder naming another terminal", "", []capacity.Entry{renamed}, "unknown", "ci-repair"},
+		{"holder of another PR", "", []capacity.Entry{coreEntry(coreHolder, capacity.KindCIRepair, 7)}, "unknown", "ci-repair"},
+		{"holder of another repair kind", "", []capacity.Entry{coreEntry(coreHolder, capacity.KindMergeRepair, 42)}, "unknown", "ci-repair"},
+		{"holder not in the ledger", "", nil, "unknown", "ci-repair"},
+		{"tmux worker on the same PR", "", []capacity.Entry{tmuxWorker}, "unknown", "worker"},
+		{"tmux supervisor on the same PR", "cenci", []capacity.Entry{own}, "unknown", "ci-repair"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", formOrdinary)
+			w.workflow = "ci-repair"
+			w.install("herdr-core", strings.Replace(refineFakeHerdrCore, "#!/bin/sh\n", "#!/bin/sh\nenv >> @CTL@/core-env\n", 1), w.coreLog)
+			repo := w.repo("widgets", "acme/widgets")
+			w.superviseWidgets42(tc.session)
+			ledger := w.seedCapacity(tc.entries...)
+			before := ledger()
+
+			res, run := w.refineJSON(repo, "42", "--unattended", "--reservation", coreHolder)
+
+			code := 0
+			if tc.state == "unknown" {
+				code = 1
+			}
+			requireRefine(t, res, run, tc.state, code)
+			if res.Runner != tc.runner {
+				t.Errorf("runner = %q, want %q", res.Runner, tc.runner)
+			}
+			if tc.session != "" && (res.Recovery == nil || !strings.Contains(*res.Recovery, "cenci babysit stop 42")) {
+				t.Errorf("recovery = %v, want the supervisor to stop", res.Recovery)
+			}
+			if got := ledger(); got != before {
+				t.Errorf("the ledger changed: %s", got)
+			}
+			if tc.state != "launched" {
+				if n := w.launches(); n != 0 {
+					t.Errorf("launches = %d, want none", n)
+				}
+				w.requireNoRecords()
+				return
+			}
+			if n := w.launches(); n != 1 || res.LaunchID != coreLaunch {
+				t.Errorf("launches = %d, launch ID %q; want 1 with the reservation's %q", n, res.LaunchID, coreLaunch)
+			}
+			env, err := os.ReadFile(filepath.Join(w.ctlDir, "core-env"))
+			if err != nil || len(env) == 0 {
+				t.Fatalf("herdr-core environment = %q, %v", env, err)
+			}
+			for place, text := range map[string]string{
+				"the herdr-core argv": w.launchedArgv(), "the herdr-core environment": string(env),
+				"the run record": w.recordsText(), "stdout": run.stdout, "stderr": run.stderr,
+			} {
+				if strings.Contains(text, coreHolder) {
+					t.Errorf("%s carries the holder ID: %q", place, text)
+				}
+			}
+		})
+	}
+}
+
+// --reservation is for a tracked Herdr Core launch: anything else is a usage error
+// before anything is spawned or reserved, and the value is never echoed.
+func TestRunHerdrReservationIsRefusedOutsideATrackedCoreLaunch(t *testing.T) {
+	for name, args := range map[string][]string{
+		"malformed holder":   {"ci-repair", "42", "--reservation", "not-a-holder"},
+		"empty holder":       {"ci-repair", "42", "--reservation="},
+		"tmux backend":       {"ci-repair", "42", "--reservation", coreHolder, "--backend", "tmux", "--session", refineSession},
+		"tmux by --session":  {"ci-repair", "42", "--reservation", coreHolder, "--session", refineSession},
+		"untracked launch":   {"ci-repair", "tidy", "the", "readme", "--reservation", coreHolder},
+		"untracked, dry run": {"ci-repair", "tidy", "--reservation", coreHolder, "--dry-run"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := newRefineWorld(t, "herdr")
+			repo := w.repo("widgets", "acme/widgets")
+
+			res := execCenci(t, w.env, append(append([]string{"run"}, args...), "--dir", repo)...)
+
+			requireOneLineUsageError(t, res.stderr, res.code, w.backendCalls(), "--reservation")
+			if res.stdout != "" || strings.Contains(res.stderr, coreHolder) || strings.Contains(res.stderr, "not-a-holder") {
+				t.Errorf("stdout %q, stderr %q; want no output and no echoed value", res.stdout, res.stderr)
+			}
+			w.requireNoRecords()
+		})
+	}
+}
+
+// P75: each PR workflow reports one result object in every state.
+func TestRunHerdrJSONReportsEveryPRWorkflow(t *testing.T) {
+	for _, workflow := range []string{"ci-repair", "merge-repair", "babysit-review"} {
+		t.Run(workflow, func(t *testing.T) {
+			w := newFormWorld(t, "herdr", formOrdinary)
+			w.workflow = workflow
+			repo := w.repo("widgets", "acme/widgets")
+			w.ctl("hold-launch")
+			t.Cleanup(func() { w.clearCtl("hold-launch") })
+			done := make(chan cenciRun, 1)
+			go func() { done <- execCenci(t, w.env, w.refineArgs(repo, "42", "--json")...) }()
+			waitForFile(t, filepath.Join(w.ctlDir, "launch-entered"), 15*time.Second)
+
+			step := func(state string, code int) {
+				t.Helper()
+				res, run := w.refineJSON(repo, "42")
+				requireRefine(t, res, run, state, code)
+				if res.Runner != workflow || res.Workflow != workflow {
+					t.Errorf("%s result = %+v, want runner and workflow %q", state, res, workflow)
+				}
+			}
+			step("starting", 0)
+			w.clearCtl("hold-launch")
+			select {
+			case run := <-done:
+				requireRefine(t, decodeRefineResult(t, run), run, "launched", 0)
+			case <-time.After(30 * time.Second):
+				t.Fatal("the launching call never finished")
+			}
+			step("active", 0)
+			w.backendDown()
+			step("unknown", 1)
+		})
 	}
 }

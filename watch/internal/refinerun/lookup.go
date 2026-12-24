@@ -600,6 +600,18 @@ func (s *Store) scan() (recs []namedRecord, unreadable []error, err error) {
 	return recs, unreadable, nil
 }
 
+// withLaunchID returns the records carrying launchID. IDs are compared in
+// constant time and the scan never stops early.
+func withLaunchID(recs []namedRecord, launchID string) []namedRecord {
+	var found []namedRecord
+	for _, nr := range recs {
+		if subtle.ConstantTimeCompare([]byte(nr.rec.LaunchID), []byte(launchID)) == 1 {
+			found = append(found, nr)
+		}
+	}
+	return found
+}
+
 // LookupLaunch finds the one record carrying launchID and matches it only when
 // the classifier calls it Active, returning its repository, container and
 // runtime. It is read-only: it never calls apply, so even a record it finds
@@ -649,12 +661,7 @@ func (s *Store) LookupLaunch(ctx context.Context, launchID string) (LaunchMatch,
 	if err != nil {
 		return noLaunchMatch(err)
 	}
-	var found []namedRecord
-	for _, nr := range recs {
-		if subtle.ConstantTimeCompare([]byte(nr.rec.LaunchID), []byte(launchID)) == 1 {
-			found = append(found, nr)
-		}
-	}
+	found := withLaunchID(recs, launchID)
 	switch {
 	case len(unreadable) > 0:
 		return LaunchMatch{Reason: reasonStoreUnreadable}, mapErr(unreadable[0])

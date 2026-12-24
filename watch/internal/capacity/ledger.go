@@ -3,6 +3,7 @@ package capacity
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strconv"
@@ -37,6 +39,10 @@ import (
 // (a worker that finished for now and left its window open). Everything the ledger
 // cannot read or judge with certainty keeps the entry, and an unreadable ledger
 // admits nothing and is never reset.
+//
+// A worker on Herdr Core has no tmux window: its entry names CoreSocket, carries
+// the launch ID of its run and is judged by the same rules against run evidence
+// the caller reads, matched by that launch ID. It is never adopted.
 //
 // The ledger does no subprocess or socket I/O: the tmux inventory, the daemon
 // sessions and the orphan count arrive in the Observation the caller read
@@ -86,6 +92,24 @@ const (
 	// store's 3s default.
 	ledgerLockTimeout = 5 * time.Second
 )
+
+// CoreSocket is the Entry.Socket and Inventory key of a worker on Herdr Core. It
+// is no socket path, so an older binary's tmux listing refuses it and keeps the
+// entry.
+const CoreSocket = "herdr-core"
+
+var (
+	// holderPattern is the shape newHolderID mints.
+	holderPattern = regexp.MustCompile(`^[0-9a-f]{24}$`)
+	// coreLaunchPattern mirrors sandbox.ValidLaunchID: this package imports only
+	// the standard library.
+	coreLaunchPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+)
+
+// ValidHolderID reports whether id has the shape of a ledger holder ID.
+func ValidHolderID(id string) bool { return holderPattern.MatchString(id) }
+
+const badCoreLaunchReason = "a Herdr Core worker needs a 32-hex launch ID"
 
 // WaitIntervals is how many poll intervals a wait record survives without a
 // refresh. `cenci babysit status` applies the same rule to its persisted state.
@@ -155,6 +179,14 @@ type Entry struct {
 	UpdatedAt time.Time `json:"updatedAt"`
 }
 
+// Core reports whether e's worker runs on Herdr Core.
+func (e Entry) Core() bool { return e.Socket == CoreSocket }
+
+// Confirmation names the worker e already does, as a self-heal confirms it.
+func (e Entry) Confirmation() Confirmation {
+	return Confirmation{Socket: e.Socket, Window: e.Window, Dir: e.Dir, LaunchID: e.LaunchID}
+}
+
 // Wait is a repair that found the host full. It holds no slot; it makes
 // dispatch leave a free slot for repairs, and it expires unless refreshed.
 type Wait struct {
@@ -206,12 +238,22 @@ func (s Snapshot) LiveWaits(now time.Time) int {
 	return n
 }
 
+// Holder is the entry holderID holds.
+func (s Snapshot) Holder(holderID string) (Entry, bool) {
+	i := slices.IndexFunc(s.Entries, func(e Entry) bool { return e.HolderID == holderID })
+	if i < 0 {
+		return Entry{}, false
+	}
+	return s.Entries[i], true
+}
+
 // Sockets lists, sorted and once each, the tmux sockets the entries name: the
-// inventories a caller must read for Reconcile or Admit to judge them.
+// tmux inventories a caller must read for Reconcile or Admit to judge them. A
+// Core entry names none; its caller reads run evidence under CoreSocket.
 func (s Snapshot) Sockets() []string {
 	out := make([]string, 0, len(s.Entries))
 	for _, e := range s.Entries {
-		if !slices.Contains(out, e.Socket) {
+		if !e.Core() && !slices.Contains(out, e.Socket) {
 			out = append(out, e.Socket)
 		}
 	}
@@ -256,8 +298,19 @@ func (r Request) validate() error {
 		return fmt.Errorf("%w: the launcher pid is out of range", ErrInvalidRequest)
 	case !cleanIdentity(r.Repo, r.Branch, r.Window, r.Socket, r.Dir) || !cleanField(r.LaunchID, maxFieldBytes):
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badFieldReason)
+	case r.Socket == CoreSocket && !coreLaunchPattern.MatchString(r.LaunchID):
+		return fmt.Errorf("%w: %s", ErrInvalidRequest, badCoreLaunchReason)
+	case r.Socket == CoreSocket && r.Window != coreWindow(r):
+		return fmt.Errorf("%w: a Core worker needs its repository-scoped window", ErrInvalidRequest)
 	}
 	return nil
+}
+
+// coreWindow mirrors refinerun.Key.TerminalName, the only name of a PR run that a
+// probe can resolve.
+func coreWindow(r Request) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(r.Repo)))
+	return fmt.Sprintf("%d-%s-%x", r.Ticket, r.Kind, sum[:4])
 }
 
 // badFieldReason is why a request or confirmation field is refused. The identity
@@ -527,6 +580,9 @@ func (e Entry) invalid() string {
 	}
 	if field := badIdentityField(e.Repo, e.Branch, e.Window, e.Socket, e.Dir); field != "" {
 		return field + " invalid"
+	}
+	if e.Core() && !coreLaunchPattern.MatchString(e.LaunchID) {
+		return "launch id invalid"
 	}
 	switch e.State {
 	case StateReserved:
@@ -917,7 +973,10 @@ func (l *Ledger) evaluate(st *ledgerState, req Request, launcher int, start stri
 			continue
 		}
 		own := e.ownedBy(launcher, start)
-		if req.Adopt && e.Kind == req.Kind && (own || l.launcherDead(*e)) {
+		// Adoption makes the entry reserved again, which is safe only for a worker
+		// seen dead: a Core worker is freed by run evidence alone.
+		adopt := req.Adopt && !e.Core() && req.Socket != CoreSocket && e.Kind == req.Kind
+		if adopt && (own || l.launcherDead(*e)) {
 			// The permit reports how far the original launch got; the entry itself
 			// becomes a launch in flight again. Reserved with this launcher alive, it
 			// cannot be released by anyone's inventory (not even one that has not yet
@@ -990,12 +1049,19 @@ func (l *Ledger) Confirm(p Permit, c Confirmation) error {
 	if !cleanIdentity("", "", c.Window, c.Socket, c.Dir) || !cleanField(c.LaunchID, maxFieldBytes) {
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badFieldReason)
 	}
+	if c.Socket == CoreSocket && !coreLaunchPattern.MatchString(c.LaunchID) {
+		return fmt.Errorf("%w: %s", ErrInvalidRequest, badCoreLaunchReason)
+	}
 	return l.mutate(false, func(st *ledgerState, now time.Time) (bool, error) {
 		i := st.indexOf(p.HolderID)
 		if i < 0 {
 			return false, ErrNotHeld
 		}
 		e := &st.Entries[i]
+		if e.Core() && c.Socket != CoreSocket {
+			// A tmux inventory would free a Core worker's slot while it runs.
+			return false, fmt.Errorf("%w: a Herdr Core entry cannot move to tmux", ErrInvalidRequest)
+		}
 		e.Socket, e.Window, e.State, e.UpdatedAt = c.Socket, c.Window, StateConfirmed, now
 		if c.Dir != "" {
 			e.Dir = filepath.Clean(c.Dir)
@@ -1072,7 +1138,8 @@ func (l *Ledger) Reconcile(inv Inventory) ([]Entry, error) {
 // judged finished for now, and returns the entries it freed. The ledger knows
 // nothing of tickets or sessions: the caller picks the holders. Under the lock
 // it re-checks that an entry is still confirmed, is a dispatch kind (a babysit
-// repair is never released here) and was last updated before the given time (the
+// repair is never released here), is not a Core entry (a Core session's terminal
+// is an unverified hint) and was last updated before the given time (the
 // time the caller took just before it read the sessions), so a Confirm or an
 // adoption that landed after that read keeps its entry. A holder that is not in
 // the ledger is skipped, an empty set takes no lock, and an unreadable ledger is
@@ -1085,7 +1152,7 @@ func (l *Ledger) ReleaseFinished(holders []string, before time.Time) ([]Entry, e
 	err := l.mutate(false, func(st *ledgerState, _ time.Time) (bool, error) {
 		kept := make([]Entry, 0, len(st.Entries))
 		for _, e := range st.Entries {
-			if slices.Contains(holders, e.HolderID) && e.State == StateConfirmed && !e.Kind.Repair() && e.UpdatedAt.Before(before) {
+			if slices.Contains(holders, e.HolderID) && e.State == StateConfirmed && !e.Kind.Repair() && !e.Core() && e.UpdatedAt.Before(before) {
 				released = append(released, e)
 				continue
 			}

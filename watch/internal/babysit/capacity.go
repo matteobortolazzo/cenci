@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -45,6 +47,8 @@ var (
 	orphanCountFn = defaultOrphanCount
 	// cleanupInventoryFn reads one tmux socket's window inventory.
 	cleanupInventoryFn = tmux.ListCleanupInventory
+	// coreInventoryFn reads the run evidence of the ledger's Herdr Core entries.
+	coreInventoryFn = refinerun.ReadCapacityInventory
 	// limitsPath resolves the fleet config.json the limits are read from. It is
 	// its own seam, not fleetConfigPath: that one disables automerge when "".
 	limitsPath = defaultFleetConfigPath
@@ -111,7 +115,11 @@ func sessionsOf(snap *watch.StateSnapshot) []capacity.Session {
 		if w.IsOwnedRun() {
 			continue
 		}
-		sessions = append(sessions, capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running"})
+		session := capacity.Session{Socket: w.Socket, PaneID: w.PaneID, Window: w.WindowName, Running: w.Status == "running"}
+		if w.PaneID == "" && w.HerdrTerminal != "" {
+			session.Socket, session.PaneID, session.Window = capacity.CoreSocket, w.HerdrTerminal, ""
+		}
+		sessions = append(sessions, session)
 	}
 	return sessions
 }
@@ -189,7 +197,9 @@ func unreadableLedger(ledger ledgerHandle, err error) string {
 // its listing began (a ledger entry that changed after that cannot be released by
 // it). A socket with no server is a complete, empty inventory. A listing that
 // failed, or dropped a row, is incomplete: it proves nothing and its entries are
-// kept. The notes say which socket could not be read and why.
+// kept. The notes say which socket could not be read and why. The ledger's Herdr
+// Core entries are judged by their run evidence, under capacity.CoreSocket,
+// stamped with the time before the Peek that returned them.
 func readCapacityInventory(ledger ledgerHandle, own string, withOwn bool) (capacity.Inventory, []string) {
 	var sockets []string
 	if withOwn {
@@ -197,6 +207,8 @@ func readCapacityInventory(ledger ledgerHandle, own string, withOwn bool) (capac
 	}
 	inv := capacity.Inventory{}
 	var notes []string
+	var entries []capacity.Entry
+	coreReadAt := capacityClock()
 	if snap, err := ledger.Peek(); err != nil {
 		// Not fatal: the ledger sockets are only the ones to read besides our own,
 		// and a ledger that cannot be read admits and releases nothing anyway. It is
@@ -208,6 +220,15 @@ func readCapacityInventory(ledger ledgerHandle, own string, withOwn bool) (capac
 				sockets = append(sockets, socket)
 			}
 		}
+		entries = snap.Entries
+	}
+	if slices.ContainsFunc(entries, capacity.Entry.Core) {
+		si, err := coreInventoryFn(entries)
+		if err != nil {
+			notes = append(notes, fmt.Sprintf("capacity: the Core run evidence is unreadable (%v); reservations it cannot judge are kept", err))
+		}
+		si.ReadAt = coreReadAt
+		inv[capacity.CoreSocket] = si
 	}
 	for _, socket := range sockets {
 		readAt := capacityClock()
@@ -305,8 +326,7 @@ func settleOwnReservations(s *State, ledger ledgerHandle, entries, freed []capac
 		permit := capacity.Permit{HolderID: e.HolderID, Kind: e.Kind, Repo: e.Repo, Ticket: e.Ticket, Window: e.Window, State: e.State}
 		switch e.WorkerIn(inv) {
 		case capacity.WorkerAlive:
-			confirmation := capacity.Confirmation{Socket: e.Socket, Window: e.Window, Dir: e.Dir}
-			if err := settleOnce(func() error { return ledger.Confirm(permit, confirmation) }); err != nil {
+			if err := settleOnce(func() error { return ledger.Confirm(permit, e.Confirmation()) }); err != nil {
 				if errors.Is(err, capacity.ErrNotHeld) {
 					fmt.Printf("PR #%s: capacity: the %s reservation is missing from the ledger (removed or reset); its worker window is running but is not counted by the ledger until the daemon sees it running\n", s.PR, e.Kind)
 					continue
@@ -495,12 +515,12 @@ func settleOnce(op func() error) error {
 // An entry that is no longer held is already gone and holds nothing.
 func reservedWhileRunning(err error) string {
 	const staysReserved = "it stays reserved while this supervisor runs; "
-	const afterExit = "a complete inventory with no worker window frees it once this supervisor has exited"
+	const afterExit = "a complete inventory with no worker window (for Herdr Core, no run or terminal) frees it once this supervisor has exited"
 	switch {
 	case errors.Is(err, capacity.ErrNotHeld):
 		return "the entry is no longer in the ledger, so it holds no slot"
 	case capacity.IsTransient(err):
-		return staysReserved + "the next tick retries and settles it from the tmux inventory, and otherwise " + afterExit
+		return staysReserved + "the next tick retries and settles it from the tmux inventory (a Herdr Core entry from its run evidence), and otherwise " + afterExit
 	}
 	return staysReserved + "the failure is permanent, so no tick retries it: see the capacity ledger unreadable line and the manual recovery in watch/README.md, otherwise " + afterExit
 }
@@ -516,7 +536,13 @@ func reservedWhileRunning(err error) string {
 // releases it. A Release, Restore or Confirm that fails transiently is retried
 // once; one that still fails leaves the entry reserved under this supervisor,
 // which the next tick's self-heal (settleOwnReservations) settles.
-func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool) {
+//
+// A Herdr Core entry follows settleCorePermit once `cenci run` has run. runErr
+// is the error `cenci run` ended with (nil for exit status 0, and unread when it
+// did not run): an error with no exit status never releases a Core slot. A
+// ledger that cannot be read then leaves the entry reserved, since it may be a
+// Core one.
+func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool, runErr error) {
 	if permit == nil {
 		return
 	}
@@ -535,6 +561,15 @@ func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool) 
 		}
 		return
 	}
+	e, ok, err := heldCoreEntry(ledger, permit.HolderID)
+	if err != nil {
+		fmt.Printf("PR #%s: %s; %s\n", s.PR, unreadableLedger(ledger, err), reservedWhileRunning(err))
+		return
+	}
+	if ok {
+		settleCorePermit(s, workflow, ledger, *permit, e, endedWithExitStatus(runErr))
+		return
+	}
 	// The same socket and directory the admission recorded and `cenci run` used. A
 	// failure to resolve them leaves the reservation as the admission stored it
 	// (it already names them) rather than confirming it to a value that cannot
@@ -548,6 +583,55 @@ func settlePermit(s *State, workflow string, permit *capacity.Permit, ran bool) 
 	case errors.Is(err, capacity.ErrNotHeld):
 		// A reserved entry whose launcher is alive is never freed by an inventory, so
 		// the entry is missing because ledger.json was removed, reset or replaced.
+		fmt.Printf("PR #%s: %s\n", s.PR, missingReservation(workflow))
+	case err != nil:
+		fmt.Printf("PR #%s: the %s capacity reservation could not be confirmed (%v); %s\n", s.PR, workflow, err, reservedWhileRunning(err))
+	}
+}
+
+// heldCoreEntry is the Herdr Core entry holder holds. An unreadable ledger is an
+// error: it cannot say which kind the entry is.
+func heldCoreEntry(ledger ledgerHandle, holder string) (capacity.Entry, bool, error) {
+	snap, err := ledger.Peek()
+	if err != nil {
+		return capacity.Entry{}, false, err
+	}
+	e, ok := snap.Holder(holder)
+	return e, ok && e.Core(), nil
+}
+
+// endedWithExitStatus reports whether `cenci run` ended by itself. A signal, a
+// timeout or a failure to start it leaves no exit status, and its herdr-core
+// child may still be creating the terminal.
+func endedWithExitStatus(err error) bool {
+	if err == nil {
+		return true
+	}
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() >= 0
+}
+
+// settleCorePermit releases the slot of a `cenci run` that ended with an exit
+// status and left no evidence of a run or terminal. Every other outcome, a run
+// that already reads exited included, confirms it to the entry's terminal, and a
+// later complete read of the run evidence frees it.
+func settleCorePermit(s *State, workflow string, ledger ledgerHandle, permit capacity.Permit, e capacity.Entry, exited bool) {
+	if exited {
+		si, err := coreInventoryFn([]capacity.Entry{e})
+		if err != nil {
+			fmt.Printf("PR #%s: capacity: the Core run evidence is unreadable (%v)\n", s.PR, err)
+		}
+		hasRow := slices.ContainsFunc(si.Windows, func(w capacity.Window) bool { return w.LaunchID == e.LaunchID })
+		if si.Complete && !hasRow {
+			if err := settleOnce(func() error { return ledger.Release(permit) }); err != nil {
+				fmt.Printf("PR #%s: the %s capacity reservation could not be released (%v); %s\n", s.PR, workflow, err, reservedWhileRunning(err))
+			}
+			return
+		}
+	}
+	err := settleOnce(func() error { return ledger.Confirm(permit, e.Confirmation()) })
+	switch {
+	case errors.Is(err, capacity.ErrNotHeld):
 		fmt.Printf("PR #%s: %s\n", s.PR, missingReservation(workflow))
 	case err != nil:
 		fmt.Printf("PR #%s: the %s capacity reservation could not be confirmed (%v); %s\n", s.PR, workflow, err, reservedWhileRunning(err))

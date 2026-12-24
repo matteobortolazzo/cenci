@@ -39,10 +39,15 @@ type fakeLedger struct {
 	snap  capacity.Snapshot
 	err   error
 	peeks int
+	// later, when set, changes what every Peek after the first returns.
+	later func(f *fakeLedger)
 }
 
 func (f *fakeLedger) Peek() (capacity.Snapshot, error) {
 	f.peeks++
+	if f.peeks > 1 && f.later != nil {
+		f.later(f)
+	}
 	return f.snap, f.err
 }
 
@@ -1995,6 +2000,74 @@ func TestRemoteOrdinaryCoreLaunchReservesAndConfirmsWithItsGeneration(t *testing
 	}
 	if n := h.runCalls(); n != 1 {
 		t.Errorf("herdr-core run calls = %d, want exactly one: the repeat launches nothing", n)
+	}
+}
+
+// releaseFails is a run store that cannot give a reservation back.
+type releaseFails struct{ RunStore }
+
+func (releaseFails) Release(refinerun.Key, string, string) error {
+	return errors.New("the store is busy")
+}
+
+func TestRemoteHerdrReservationLostBeforeTheSpawnLaunchesNothing(t *testing.T) {
+	const holder = "0123456789abcdef01234567"
+	gone := func(f *fakeLedger) { f.snap.Entries = nil }
+	for name, tc := range map[string]struct {
+		later      func(*fakeLedger)
+		stuck      bool
+		wantReason string
+	}{
+		"still held":          {},
+		"gone":                {later: gone, wantReason: reservationReason},
+		"confirmed":           {later: func(f *fakeLedger) { f.snap.Entries[0].State = capacity.StateConfirmed }, wantReason: reservationReason},
+		"relaunched":          {later: func(f *fakeLedger) { f.snap.Entries[0].LaunchID = strings.Repeat("b", 32) }, wantReason: reservationReason},
+		"unreadable":          {later: func(f *fakeLedger) { f.err = errors.New("ledger failure") }, wantReason: ledgerUnreadableReason},
+		"gone, release fails": {later: gone, stuck: true, wantReason: reservationReason + ", and the run reservation could not be released: the store is busy"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			key := refinerun.Key{Repo: "acme/widgets", Issue: 42, Workflow: "ci-repair"}
+			h.ledger.snap.Entries = []capacity.Entry{{
+				HolderID: holder, Kind: capacity.KindCIRepair, Repo: "acme/widgets", Ticket: 42, Window: key.TerminalName(),
+				Socket: capacity.CoreSocket, LaunchID: strings.Repeat("a", 32), State: capacity.StateReserved,
+			}}
+			h.ledger.later = tc.later
+
+			res, err := h.run(h.cenciRun(`{}`, func(o *Opts) {
+				o.Workflow, o.Reservation = "ci-repair", holder
+				if tc.stuck {
+					o.Refine.Store = releaseFails{h.store}
+				}
+			}))
+
+			if err != nil {
+				t.Fatalf("RunResult: %v", err)
+			}
+			if tc.later == nil {
+				requireState(t, res, StateLaunched)
+				if res.LaunchID != strings.Repeat("a", 32) || len(h.issued) != 0 {
+					t.Errorf("launch ID = %q, minted %d; want the reservation's", res.LaunchID, len(h.issued))
+				}
+				return
+			}
+			requireState(t, res, StateUnknown)
+			if res.Reason != tc.wantReason {
+				t.Errorf("reason = %q, want %q", res.Reason, tc.wantReason)
+			}
+			if name == "unreadable" && (res.Recovery == nil || *res.Recovery != ledgerRecovery) {
+				t.Errorf("recovery = %v, want the ledger's", res.Recovery)
+			}
+			if calls := h.calls(); len(calls) != 0 {
+				t.Errorf("herdr-core calls = %v, want none", calls)
+			}
+			// The run was reserved first, then released where the store can.
+			records, err := filepath.Glob(filepath.Join(h.storeDir, "*.json"))
+			if err != nil || (len(records) != 0) != tc.stuck || len(h.issued) != 0 {
+				t.Errorf("run records = %v, %v; want kept %v", records, err, tc.stuck)
+			}
+		})
 	}
 }
 

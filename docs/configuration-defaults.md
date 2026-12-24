@@ -134,13 +134,13 @@ Reproduce the counts from this file, run from the repository root:
 awk -F'|' '/^## /{s=""} /^### /{s=$0} s ~ /^### (Repository keys|Host keys|Environment overrides|Installer choices|Run and setup flags|Client templates)/ && /^\| `/ {d=$5; gsub(/ /,"",d); if (d!="deprecated" && d!="internal") b++; if (d=="keep" || d=="advanced") a++} s ~ /^### Prompts/ && /^\| `/ && $2 ~ /\(required\)/ {pb++} s ~ /^### Target required prompts/ && /^\| `/ {pa++} END{if (b=="" || a=="" || pb=="" || pa=="") {print "error: a counter is empty" > "/dev/stderr"; exit 1} print "public-before=" b, "public-after=" a, "prompts-before=" pb, "prompts-after=" pa}' docs/configuration-defaults.md
 ```
 
-The command prints `public-before=197 public-after=151 prompts-before=24 prompts-after=2`,
+The command prints `public-before=198 public-after=152 prompts-before=24 prompts-after=2`,
 which are the numbers in this table. Change a disposition or add a row and update both.
 
 | Measure | Before | After |
 |---|---|---|
 | Required prompts | 24 | 2 |
-| Public options | 197 | 151 |
+| Public options | 198 | 152 |
 
 The after values are the design target that #1807 to #1816 implement against. They are not
 measured values.
@@ -398,7 +398,8 @@ The `cenci run` flags in `watch/run_cmd.go`, the autonomy setup flags in
 | `--remote-control` (run) | `watch/run_cmd.go` | `false` | advanced | Remote Control duplicate assigned to #1677 |
 | `--no-remote-control` (run) | `watch/run_cmd.go` | `false` | advanced | Remote Control duplicate assigned to #1677 |
 | `--tmux-socket` (run) | `watch/run_cmd.go` | the invoking pane's server, else the cenci socket | advanced | None |
-| `--json` (run) | `watch/run_cmd.go` | `false` | advanced | None |
+| `--json` (run) | `watch/run_cmd.go` | `false` | advanced | None. Reports a tracked `refine`, `implement`, `ci-repair`, `merge-repair` or `babysit-review` run on Herdr Core, and `refine` or `implement` with Remote Control on tmux |
+| `--reservation` (run) | `watch/run_cmd.go` | none | advanced | None: set by cenci (the babysit supervisor's capacity holder ID), not by a user |
 | `--mode` (autonomy setup) | `watch/autonomy_cmd.go` | none, required with `--yes` when no valid mode is recorded | keep | The delivery choice (#1816) |
 | `--agent` (autonomy setup) | `watch/autonomy_cmd.go` | the recorded client, else `claude` | keep | The base client choice (#1816) |
 | `--plan-agent` (autonomy setup) | `watch/autonomy_cmd.go` | none, inherits the base client | advanced | None |

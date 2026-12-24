@@ -557,7 +557,7 @@ func launch(s *State, workflow, arg string, permit *capacity.Permit) error {
 		return fmt.Errorf("launch %s: no capacity reservation for it: a branch-writing launch needs a permit from the admission ledger", workflow)
 	}
 	ran, err := runWorkflow(s, workflow, arg)
-	settlePermit(s, workflow, permit, ran)
+	settlePermit(s, workflow, permit, ran, err)
 	return err
 }
 

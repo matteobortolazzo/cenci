@@ -163,6 +163,19 @@ receipt, keep the reservation. A refine-run record takes no
 `dispatch.concurrencyCap` slot today, and changing that, like the storage for shared
 admission, is #1681's decision. The identity rules above do not depend on it.
 
+**Repair slots (#2045).** A run holds a `dispatch.concurrencyCap` slot only through a
+ledger entry that names it: `socket` `herdr-core` plus its launch ID, which
+`cenci run --reservation` takes for the run. The ledger is a read-only consumer of the
+records (`Store.CapacityInventory`) and of Core. `active`, `starting` and `unknown` keep
+the slot; `exited` frees it. With no record, only Core answering that no terminal has the
+name (or a confirmed record of another launch holding it) frees it. A store that cannot
+be read, or a Core that does not answer, keeps it. A `cenci run` that ended without an
+exit code keeps it too: a confirmed entry with no confirmed record is kept for a 2-minute
+grace (`CoreLaunchGrace`) from its confirmation. That is a heuristic: an orphaned child
+slower than that can still create an uncounted terminal. An entry absorbs at most one joined daemon session. The read
+takes no lock and never deletes or rewrites a record, but probing can start Core
+(`herdr-core get`), from `cenci dispatch status` too.
+
 **Supervision (#1682)** keys a repair by the pull request number and the `pr`
 workflows, under the repo-scoped terminal name (there is no bare Herdr form for
 them), and launches only on `fresh`. Until it moves repairs to Core, `cenci run`
@@ -203,8 +216,10 @@ checked), keeps every worktree as `in-use status unknown`.
 ## Legacy tmux work
 
 `cenci run` declines a tracked Herdr launch while tmux work may still hold the
-ticket. The check only reads and migrates nothing. Besides ledger entries and run
-records of the number itself, it declines:
+ticket. The check only reads and migrates nothing. A Core ledger entry of the number
+is not tmux work: the launch's admission judges it (`active`, runner `worker`, unless
+it is the caller's `--reservation`). Besides tmux ledger entries and run records of the
+number itself, it declines:
 
 - `ci-repair`, `merge-repair` and `babysit-review` of a pull request with an armed
   supervisor with a tmux target;
