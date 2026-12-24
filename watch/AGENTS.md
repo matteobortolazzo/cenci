@@ -31,6 +31,7 @@ Project topic docs — read the one matching your work area:
 - `watch/docs/codex-tmux-association.md` — the Codex `bound|proven|unproven` tmux association contract, the server-pid rule, the process-ancestry rule (#1530), `cenci bind` reasons and limits (#1529), and the native host reproduction record
 - `watch/docs/dispatch-reconcile.md` — bounded-retry counter lifecycle, launch-ID liveness (#1292), OOM classification (#1291), the plan-authorization hold, session-eligibility ordering and escalation recovery across restarts (#1464), the planning trust gate (#847), and the default hold and pre-launch re-read (#1783) in `internal/dispatch`
 - `watch/docs/javascript.md` — JXA / JavaScript frontend patterns
+- `watch/docs/admission-storage.md` — the storage decision for dispatch's slots and daily quota (file ledger, not SQLite), its measurements, the #1678/#1739/#1740 transaction boundary and the open points for #2051 (read before changing where admission state is stored)
 
 `.claude/rules/` is reserved for files explicitly imported by this AGENTS.md. It is not used today — lessons route to `watch/docs/<topic>.md` or the Critical Rules above (see `flow/agents/lessons-collector.md`).
 
