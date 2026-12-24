@@ -128,6 +128,17 @@ Local choices live in the host's cenci config under `dispatch.repos[]`. Shared p
 
 If the hold remains after the update (a pre-release build of 0.1.23 can stay in place), reinstall Herdr Core. A `ready` Core grants nothing on its own. Status is read-only: until dispatch moves to Core ([#1681](https://github.com/matteobortolazzo/cenci/issues/1681)), it still launches on tmux while status may report a Core hold.
 
+`cenci autonomy core` prints the same Core verdict on its own. It needs no repository checkout, writes nothing, takes no flags, and never starts Core or runs tmux. The output is four lines, with the state (`ready`, `unverified` or `unavailable`) first:
+
+```text
+core: unverified
+reason: Herdr Core 0.1.22 is older than the tested 0.1.23
+holds work: yes
+next: herdr-core update --version 0.1.23
+```
+
+It exits `0` for all three states, and `1` if the output cannot be written. A usage error exits `2`. Inside a sandbox it probes nothing, prints the command to run on the host with no `core:` line, and exits `1`. [`cenci doctor`](#installer-integration-cenci-doctor-cenci-update-cenci-uninstall) reads this output.
+
 ## Starting the cenci session (`cenci up`)
 
 ```bash
@@ -6300,6 +6311,18 @@ errors with it (exit 2); other flags have no effect.
 locally, present but not cenci-managed, or not installed) and never fails on it. If `cenci-installer` isn't on `PATH`, all three exit 1 with a clear
 error instead of silently doing nothing — re-run the [installer](#installation) to
 create it.
+
+`cenci doctor` also prints one `Herdr Core:` line from
+[`cenci autonomy core`](#set-up-automatic-implementation-on-this-host). The line is
+informational and never changes doctor's exit status. `ready` is ok, with the
+reason. `unverified` is a warning with the reason, whether it holds work and the
+next action, including for a newer Core that holds nothing. `unavailable` is the
+same warning and adds that Core is needed only on a host that runs agents. A
+`cenci` binary that lacks the command gets a warning naming `cenci update`. When
+the report fails or times out, or no `cenci` binary is found, doctor warns that
+Core was not checked. Inside a sandbox it says to check Core on the host. Only
+standalone `cenci doctor` prints this line; the check that runs before an install
+does not.
 
 The host binary is selected from the active cenci-watch installation records;
 old cache timestamps cannot override the installed version. With both clients

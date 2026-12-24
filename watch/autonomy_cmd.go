@@ -29,6 +29,7 @@ import (
 const autonomyUsage = `Usage: cenci autonomy setup [--mode off|pr-only|eligible-automerge] [--agent claude|codex] [--capacity N] [--yes] [--decline]
        Stage overrides: [--plan-agent claude|codex|inherit] [--implement-agent claude|codex|inherit]
        cenci autonomy status [--json]
+       cenci autonomy core
 `
 
 func runAutonomy(args []string) int {
@@ -42,6 +43,8 @@ func runAutonomy(args []string) int {
 		return 0
 	case "status":
 		return runAutonomyStatus(args[1:], os.Getenv("CENCI_SANDBOX") == "1")
+	case "core":
+		return runAutonomyCore(args[1:], os.Getenv("CENCI_SANDBOX") == "1")
 	case "setup":
 		path := run.DefaultConfigPath()
 		tmuxConf := filepath.Join(filepath.Dir(path), upTmuxConfigName)
