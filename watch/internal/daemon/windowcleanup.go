@@ -21,7 +21,8 @@ import (
 
 // windowCleanupPassTimeout bounds one worker step: the tmux inventory reads (each
 // also bounded by its own tmux call timeout), repo resolution, the opt-out read
-// and the GitHub reads of every repo with a candidate window.
+// and the GitHub reads of every repo with a candidate window or an owned run
+// whose turn is complete.
 const windowCleanupPassTimeout = 2 * time.Minute
 
 // The window-cleanup pass (#1251) closes the windows of tickets whose work is
@@ -40,6 +41,10 @@ const windowCleanupPassTimeout = 2 * time.Minute
 // is alive, whose ticket is unknown, or whose name is not a ticket's (a legacy
 // prose slug) is kept: nothing but a terminal verdict is evidence that its work is
 // over, and a clean session end is not.
+//
+// The same pass reads the tickets of the owned Herdr runs whose turn is complete
+// (#1909): a Finished verdict makes the run's workflow complete, and closes
+// nothing. A repository's windowCleanup.enabled does not apply to that read.
 
 // ticketReader reads ticket state for a repo; production is *ticketstate.Reader.
 type ticketReader interface {
@@ -96,9 +101,18 @@ func (c cleanupCandidate) matches(wi *frontend.WindowInfo) bool {
 }
 
 // windowCleanupResult is what the evaluate step hands back to the loop: the
-// candidates whose ticket's work is over.
+// candidates whose ticket's work is over, and the handles of the owned runs
+// whose work is.
 type windowCleanupResult struct {
-	closable []cleanupCandidate
+	closable  []cleanupCandidate
+	completed map[string]bool
+}
+
+// ownedTurn is one owned run whose turn is complete.
+type ownedTurn struct {
+	handle     string
+	repository string // owner/name
+	num        int
 }
 
 // cleanupDeps are the seams the evaluate step runs against.
@@ -115,29 +129,90 @@ type cleanupDeps struct {
 type paneRef struct{ socket, pane string }
 
 // cleanupSnapshot is what the loop hands the worker: the tracked candidates, the
-// tmux servers whose inventory the worker reads, and every pane a tracked session
-// owns (an untracked window holding one is the tracked path's, never discovered).
+// tmux servers whose inventory the worker reads, every pane a tracked session
+// owns (an untracked window holding one is the tracked path's, never discovered)
+// and the owned runs whose turn is complete.
 type cleanupSnapshot struct {
 	cands   []cleanupCandidate
 	sockets []string
 	tracked map[paneRef]bool
+	owned   []ownedTurn
 }
 
 // runCleanupPass is the worker's whole job: it adds the retained windows found in
 // the tmux inventory to the snapshot's tracked candidates and evaluates them all
-// with one batched ticket read per repo.
+// with one batched ticket read per repo, then reads the owned runs' tickets the
+// same way.
 func runCleanupPass(ctx context.Context, deps cleanupDeps, snap cleanupSnapshot) windowCleanupResult {
 	cands := slices.Clone(snap.cands)
 	cands = append(cands, discoverRetainedWindows(ctx, deps, snap)...)
-	return evaluateWindowCleanup(ctx, deps, cands)
+	res := evaluateWindowCleanup(ctx, deps, cands)
+	res.completed = readCompletions(ctx, deps.reader, snap.owned)
+	return res
+}
+
+// readCompletions returns the handles of the owned runs whose ticket or pull
+// request is finished. It runs off the loop. A run whose state cannot be read is
+// left out, so it stays turn complete.
+func readCompletions(ctx context.Context, reader ticketReader, runs []ownedTurn) map[string]bool {
+	byRepo := make(map[ticketstate.Repo][]ownedTurn)
+	for _, r := range runs {
+		if owner, name, ok := strings.Cut(r.repository, "/"); ok {
+			repo := ticketstate.Repo{Owner: owner, Name: name}
+			byRepo[repo] = append(byRepo[repo], r)
+		}
+	}
+	completed := make(map[string]bool)
+	for repo, group := range byRepo {
+		nums := make([]int, 0, len(group))
+		for _, r := range group {
+			nums = append(nums, r.num)
+		}
+		finished := readFinished(ctx, reader, repo, nums)
+		for _, r := range group {
+			if finished[r.num] {
+				completed[r.handle] = true
+			}
+		}
+	}
+	return completed
+}
+
+// ownedTurnsComplete is the published owned runs whose turn is complete: the only
+// ones whose workflow can be. It runs on the loop.
+func (d *Daemon) ownedTurnsComplete() []ownedTurn {
+	var turns []ownedTurn
+	for handle, e := range d.owned.runs {
+		if e.published && e.status == ownedTurnComplete {
+			turns = append(turns, ownedTurn{handle: handle, repository: e.run.Repository, num: e.run.Issue})
+		}
+	}
+	return turns
+}
+
+// applyOwnedCompletions records the latest verdicts on every known owned run and
+// broadcasts a change. A run the pass did not find finished, a failed pass
+// included, is not workflow complete.
+func (d *Daemon) applyOwnedCompletions(completed map[string]bool) {
+	changed := false
+	for handle, e := range d.owned.runs {
+		if e.run.WorkflowComplete != completed[handle] {
+			e.run.WorkflowComplete = completed[handle]
+			changed = true
+		}
+	}
+	if changed {
+		d.broadcast()
+	}
 }
 
 // snapshotCleanup is the loop-side half of a pass: the tracked candidates, the
 // tmux servers to read the inventory of -- the daemon's own server "" first, then
 // every distinct non-empty socket a tracked session recorded, sorted, the "" server's
 // own socket path (defaultServerSocket) excluded because "" already names that
-// server -- and every pane a tracked session owns. It logs once when the trusted
-// socket directory is needed to name the "" server and cannot be resolved.
+// server -- every pane a tracked session owns, and the owned runs whose turn is
+// complete. It logs once when the trusted socket directory is needed to name the
+// "" server and cannot be resolved.
 func (d *Daemon) snapshotCleanup() cleanupSnapshot {
 	def, err := d.defaultServerSocket()
 	if err != nil {
@@ -146,7 +221,7 @@ func (d *Daemon) snapshotCleanup() cleanupSnapshot {
 		// keeping windows (see trackedPanes), so it is never visible otherwise.
 		log.Printf("window-cleanup: tmux socket directory unresolved, the daemon's own server's socket path cannot be folded: %v", err)
 	}
-	snap := cleanupSnapshot{cands: d.snapshotCleanupCandidates(), sockets: []string{""}, tracked: d.trackedPanes(def)}
+	snap := cleanupSnapshot{cands: d.snapshotCleanupCandidates(), sockets: []string{""}, tracked: d.trackedPanes(def), owned: d.ownedTurnsComplete()}
 	for _, sess := range d.sessions {
 		// The "" server's recorded socket path is the server "" already names:
 		// reading it twice would give the same windows under two spellings.
@@ -388,7 +463,11 @@ func evaluateWindowCleanup(ctx context.Context, deps cleanupDeps, cands []cleanu
 
 	var out windowCleanupResult
 	for repo, group := range byRepo {
-		finished := readFinished(ctx, deps.reader, repo, group)
+		nums := make([]int, 0, len(group))
+		for _, c := range group {
+			nums = append(nums, c.num)
+		}
+		finished := readFinished(ctx, deps.reader, repo, nums)
 		for _, c := range group {
 			if finished[c.num] {
 				out.closable = append(out.closable, c)
@@ -398,16 +477,13 @@ func evaluateWindowCleanup(ctx context.Context, deps cleanupDeps, cands []cleanu
 	return out
 }
 
-// readFinished reads the ticket state of group's windows with one call and
-// returns the ticket numbers whose work is over. A missing result, a read error
-// or an Unknown verdict is logged and leaves the number out.
-func readFinished(ctx context.Context, reader ticketReader, repo ticketstate.Repo, group []cleanupCandidate) map[int]bool {
-	var nums []int
-	for _, c := range group {
-		if !slices.Contains(nums, c.num) {
-			nums = append(nums, c.num)
-		}
-	}
+// readFinished reads the ticket state of numbers, repeats allowed, with one call
+// and returns the ones whose work is over. A missing result, a read error or an
+// Unknown verdict is logged and leaves the number out.
+func readFinished(ctx context.Context, reader ticketReader, repo ticketstate.Repo, numbers []int) map[int]bool {
+	nums := slices.Clone(numbers)
+	slices.Sort(nums)
+	nums = slices.Compact(nums)
 	results := reader.Read(ctx, repo, nums)
 	finished := make(map[int]bool, len(nums))
 	for _, n := range nums {
@@ -420,19 +496,21 @@ func readFinished(ctx context.Context, reader ticketReader, repo ticketstate.Rep
 		case r.Verdict == ticketstate.Finished:
 			finished[n] = true
 		case r.Verdict == ticketstate.Unknown:
-			log.Printf("window-cleanup: %s/%s#%d has an unknown state, leaving its window open", repo.Owner, repo.Name, n)
+			log.Printf("window-cleanup: %s/%s#%d has an unknown state, not counting it as finished", repo.Owner, repo.Name, n)
 		}
 	}
 	return finished
 }
 
-// applyWindowCleanup closes the evaluated windows that are still safe to close.
-// It runs on the loop, immediately before each kill: the verdicts were computed
-// off the loop, so the window may since have been renumbered or reused, turned
-// busy, or come under a babysit supervisor. A retained window has no session to
-// be busy, so its apply is applyRetainedClose.
+// applyWindowCleanup records the owned runs' completions and closes the
+// evaluated windows that are still safe to close. It runs on the loop,
+// immediately before each kill: the verdicts were computed off the loop, so the
+// window may since have been renumbered or reused, turned busy, or come under a
+// babysit supervisor. A retained window has no session to be busy, so its apply
+// is applyRetainedClose.
 func (d *Daemon) applyWindowCleanup(res windowCleanupResult) {
 	d.cleanupInFlight = false
+	d.applyOwnedCompletions(res.completed)
 	for _, c := range res.closable {
 		if c.untracked {
 			d.applyRetainedClose(c)
@@ -556,24 +634,29 @@ func (d *Daemon) retainedWindowCheck(c cleanupCandidate) func(ctx context.Contex
 // startWindowCleanup begins one pass: it snapshots the candidates on the loop
 // and evaluates them off it, the retained windows of the tmux inventory included.
 // It does nothing while the reader is unwired or a pass is already in flight, and
-// with no tracked candidate and no inventory reader wired. A pass that finds no
-// candidate makes no GitHub read.
+// with no tracked candidate, no inventory reader wired and no owned run whose
+// turn is complete. A pass that finds no candidate and no such run makes no
+// GitHub read.
 func (d *Daemon) startWindowCleanup() {
 	if d.cleanupReader == nil || d.cleanupInFlight {
 		return
 	}
 	snap := d.snapshotCleanup()
-	if len(snap.cands) == 0 && d.cleanupInventory == nil {
+	mayHaveWindows := len(snap.cands) > 0 || d.cleanupInventory != nil
+	if !mayHaveWindows && len(snap.owned) == 0 {
 		return
 	}
-	// A fresh Resolver per pass: a long-lived one can keep a stale origin and
-	// answer for the wrong repo, which here means killing an agent.
 	deps := cleanupDeps{
-		resolver:  d.newCleanupResolver(),
 		enabled:   d.cleanupEnabled,
 		reader:    d.cleanupReader,
 		inventory: d.cleanupInventory,
 		verbose:   d.cfg.Verbose,
+	}
+	// Only a window needs a repo resolved; an owned run records its own. A fresh
+	// Resolver per pass: a long-lived one can keep a stale origin and answer for
+	// the wrong repo, which here means killing an agent.
+	if mayHaveWindows {
+		deps.resolver = d.newCleanupResolver()
 	}
 	// A zero result closes nothing, so a panicking pass costs only this pass.
 	runPass(d, windowCleanupPassTimeout, &d.cleanupInFlight, d.cleanupResults,

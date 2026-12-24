@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/detect"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
@@ -28,8 +30,8 @@ const (
 )
 
 // LiveState is what is live right now, read once per pass from tmux, the daemon
-// snapshot and the sandbox gate. Guards built from it are pure, so one pass sees
-// one consistent picture.
+// snapshot, the owned-run source and the sandbox gate. Guards built from it read
+// none of those again, so one pass sees one consistent picture.
 type LiveState struct {
 	// WindowTickets holds the tickets with a live tmux window or any tracked
 	// non-synthetic snapshot window (a tracked window is renamed to its task, so
@@ -45,10 +47,22 @@ type LiveState struct {
 	// PaneCwds then hold only what was readable. SnapshotErr is why the daemon
 	// snapshot could not be read.
 	WindowsErr, SnapshotErr error
+	// OwnedRuns holds the owned Herdr runs not proven exited, and OwnedErr why
+	// they could not be read (#1909).
+	OwnedRuns []OwnedRun
+	OwnedErr  error
+}
+
+// OwnedRun is an owned Herdr run that is not proven exited. Number is the issue
+// number, or the pull request number when PullRequest is set.
+type OwnedRun struct {
+	Repo        string
+	Number      int
+	PullRequest bool
 }
 
 // LiveSources are the seams ReadLiveState reads through; a nil field uses the
-// production source.
+// production source, except OwnedRuns, which has none.
 type LiveSources struct {
 	// ListPanes defaults to tmux.ListLivePanes.
 	ListPanes func() ([]tmux.LivePane, error)
@@ -56,6 +70,9 @@ type LiveSources struct {
 	ReadSnapshot func() (*watch.StateSnapshot, error)
 	// InSandbox defaults to CENCI_SANDBOX=1 in the environment.
 	InSandbox func() bool
+	// OwnedRuns reads the owned Herdr runs not proven exited. It has no
+	// production default: this leaf package cannot read the run store.
+	OwnedRuns func(context.Context) ([]OwnedRun, error)
 }
 
 // ReadLiveState gathers a LiveState from src. Inside the sandbox tmux is not
@@ -76,17 +93,37 @@ func ReadLiveState(ctx context.Context, src LiveSources) LiveState {
 
 	ls := LiveState{WindowTickets: map[int]bool{}, BusyTickets: map[int]bool{}}
 	if err := ctx.Err(); err != nil {
-		ls.WindowsErr, ls.SnapshotErr = err, err
+		ls.WindowsErr, ls.SnapshotErr, ls.OwnedErr = err, err, err
 		return ls
 	}
 
+	// Inside the sandbox the host's run store is out of reach too; WindowsErr
+	// already fails a strict pass closed there.
 	if src.InSandbox() {
 		ls.WindowsErr = errors.New("inside the sandbox the host's tmux windows cannot be read")
 	} else {
+		// Order matters: the owned read probes every run record and can take
+		// seconds. It goes first so the fast pane and snapshot reads are the
+		// freshest when the caller removes a worktree.
+		ls.readOwned(ctx, src.OwnedRuns)
 		ls.readPanes(src.ListPanes)
 	}
 	ls.readSnapshot(src.ReadSnapshot)
 	return ls
+}
+
+// readOwned records the owned runs. The rows that came back beside an error are
+// kept, so a lenient pass still judges on them.
+func (ls *LiveState) readOwned(ctx context.Context, read func(context.Context) ([]OwnedRun, error)) {
+	if read == nil {
+		ls.OwnedErr = errors.New("read owned runs: no source is wired")
+		return
+	}
+	runs, err := read(ctx)
+	ls.OwnedRuns = runs
+	if err != nil {
+		ls.OwnedErr = fmt.Errorf("read owned runs: %w", err)
+	}
 }
 
 func (ls *LiveState) readPanes(list func() ([]tmux.LivePane, error)) {
@@ -174,12 +211,13 @@ func windowTicket(name string) int {
 }
 
 // InUseGuard blocks a worktree whose ticket has a live window, whose directory
-// holds a pane's working directory, or whose ticket has a running or need-input
-// session. A worktree without a ticket is matched by directory only. With strict,
-// anything in ls.StrictErr (an unreadable window list, or a daemon snapshot that
-// failed for a reason other than the daemon not running) is an error and the
-// worktree is kept as unknown, ahead of any block; without strict the checks run
-// on what was readable.
+// holds a pane's working directory, whose ticket has a running or need-input
+// session, or whose ticket an owned run may be working on. A worktree without a
+// ticket is matched by directory only. With strict, anything in ls.StrictErr (an
+// unreadable window list, a daemon snapshot that failed for a reason other than
+// the daemon not running, or unreadable owned runs) is an error and the worktree
+// is kept as unknown, ahead of any block; without strict the checks run on what
+// was readable.
 func InUseGuard(ls LiveState, strict bool) Guard {
 	return func(_ context.Context, t Target) (bool, error) {
 		if strict {
@@ -195,8 +233,34 @@ func InUseGuard(ls LiveState, strict bool) Guard {
 				return true, nil
 			}
 		}
+		if t.Ticket > 0 {
+			return ls.ownedHolds(t.Ticket)
+		}
 		return false, nil
 	}
+}
+
+// ownedHolds reports whether an owned run may be working on ticket. An issue run
+// holds its own number, whatever its repository. A pull request run records no
+// ticket, so it holds every ticket its pull request may close, which is all of
+// them while no babysit state says otherwise; an unreadable state is an error.
+func (ls LiveState) ownedHolds(ticket int) (bool, error) {
+	if slices.ContainsFunc(ls.OwnedRuns, func(r OwnedRun) bool { return !r.PullRequest && r.Number == ticket }) {
+		return true, nil
+	}
+	for _, r := range ls.OwnedRuns {
+		if !r.PullRequest {
+			continue
+		}
+		claim, err := babysit.ArmedTmuxSupervisor("", r.Repo, ticket, false, r.Number)
+		if err != nil {
+			return false, fmt.Errorf("check which tickets pull request #%d may close: %w", r.Number, err)
+		}
+		if claim.Worker {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // BabysitGuard blocks a worktree whose ticket has an armed babysit supervisor,
@@ -214,12 +278,13 @@ func BabysitGuard(blocks func(ticket string) (bool, string, error)) Guard {
 }
 
 // StrictErr is why the in-use status is unknown under strict mode, or nil: the
-// tmux windows could not be fully read, or the daemon snapshot failed for any
-// reason other than the daemon not running. A daemon that is not running (an
-// error wrapping watch.ErrDaemonUnreachable) is benign: there is no snapshot
-// to miss, and only tmux is checked. Everything else -- a timeout, a malformed
-// or closed reply, permission denied, no snapshot at all -- hides renamed
-// tracked windows and busy sessions, so it is an unknown.
+// tmux windows could not be fully read, the owned runs could not be read, or the
+// daemon snapshot failed for any reason other than the daemon not running. A
+// daemon that is not running (an error wrapping watch.ErrDaemonUnreachable) is
+// benign: there is no snapshot to miss, and tmux and the owned runs are still
+// checked. Everything else -- a timeout, a malformed or closed reply, permission
+// denied, no snapshot at all -- hides renamed tracked windows and busy sessions,
+// so it is an unknown.
 func (ls LiveState) StrictErr() error {
 	if ls.WindowsErr != nil {
 		return ls.WindowsErr
@@ -227,7 +292,7 @@ func (ls LiveState) StrictErr() error {
 	if ls.SnapshotErr != nil && !errors.Is(ls.SnapshotErr, watch.ErrDaemonUnreachable) {
 		return ls.SnapshotErr
 	}
-	return nil
+	return ls.OwnedErr
 }
 
 // ReadSnapshotWithin reads one daemon snapshot from the socket at path, giving

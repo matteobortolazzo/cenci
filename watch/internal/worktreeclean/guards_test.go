@@ -48,6 +48,10 @@ func idleWorktrees(t *testing.T, names ...string) (*fixtureRepo, []*fixtureWT) {
 	return r, wts
 }
 
+// noOwnedRuns is a readable run store with no run in it. A strict guard needs a
+// source: without one the owned runs are unknown (#1909).
+func noOwnedRuns(context.Context) ([]OwnedRun, error) { return nil, nil }
+
 func busy(ticket int, status string) watch.WindowState {
 	return watch.WindowState{WindowName: fmt.Sprintf("%d-implement", ticket), Status: status}
 }
@@ -144,6 +148,7 @@ func TestInUseGuard_ClassifiesWhatIsLive(t *testing.T) {
 			}
 			snap := &watch.StateSnapshot{Windows: tt.windows, Summary: watch.StatusSummary{Total: tt.total}}
 			ls := ReadLiveState(context.Background(), LiveSources{
+				OwnedRuns: noOwnedRuns,
 				ListPanes: lister.ListLivePanes,
 				ReadSnapshot: func() (*watch.StateSnapshot, error) {
 					if tt.nilSnap {
@@ -177,25 +182,218 @@ func TestInUseGuard_ClassifiesWhatIsLive(t *testing.T) {
 func TestReadLiveState_RecordsWhichSourceFailed(t *testing.T) {
 	noSandbox(t)
 	tests := []struct {
-		name                   string
-		tmuxErr, snapErr       error
-		wantWindows, wantSnaps bool
+		name                              string
+		tmuxErr, snapErr, ownedErr        error
+		noSource                          bool
+		wantWindows, wantSnaps, wantOwned bool
 	}{
-		{name: "both readable"},
+		{name: "all readable"},
 		{name: "no server running", tmuxErr: tmux.ErrNoServer},
 		{name: "tmux failure", tmuxErr: errors.New("boom"), wantWindows: true},
 		{name: "snapshot failure", snapErr: errors.New("daemon unreachable"), wantSnaps: true},
+		{name: "owned run store failure", ownedErr: errors.New("lock unavailable"), wantOwned: true},
+		{name: "no owned run source", noSource: true, wantOwned: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ls := ReadLiveState(context.Background(), LiveSources{
+			src := LiveSources{
 				ListPanes:    (&tmuxtest.LivePaneLister{Err: tt.tmuxErr}).ListLivePanes,
 				ReadSnapshot: func() (*watch.StateSnapshot, error) { return &watch.StateSnapshot{}, tt.snapErr },
-			})
+				OwnedRuns:    func(context.Context) ([]OwnedRun, error) { return nil, tt.ownedErr },
+			}
+			if tt.noSource {
+				src.OwnedRuns = nil
+			}
 
-			if (ls.WindowsErr != nil) != tt.wantWindows || (ls.SnapshotErr != nil) != tt.wantSnaps {
-				t.Errorf("WindowsErr = %v, SnapshotErr = %v; want failed windows = %v, snapshot = %v",
-					ls.WindowsErr, ls.SnapshotErr, tt.wantWindows, tt.wantSnaps)
+			ls := ReadLiveState(context.Background(), src)
+
+			if (ls.WindowsErr != nil) != tt.wantWindows || (ls.SnapshotErr != nil) != tt.wantSnaps || (ls.OwnedErr != nil) != tt.wantOwned {
+				t.Errorf("WindowsErr = %v, SnapshotErr = %v, OwnedErr = %v; want failed windows = %v, snapshot = %v, owned = %v",
+					ls.WindowsErr, ls.SnapshotErr, ls.OwnedErr, tt.wantWindows, tt.wantSnaps, tt.wantOwned)
+			}
+			if (ls.StrictErr() != nil) != (tt.wantWindows || tt.wantSnaps || tt.wantOwned) {
+				t.Errorf("StrictErr() = %v, want an error = %v", ls.StrictErr(), tt.wantWindows || tt.wantSnaps || tt.wantOwned)
+			}
+		})
+	}
+}
+
+// An owned Herdr run that is not proven exited keeps its ticket's worktree, and a
+// store that cannot be read keeps every worktree under strict mode (#1909).
+func TestInUseGuard_OwnedRunsKeepTheWorktreeOfTheirNumber(t *testing.T) {
+	noSandbox(t)
+	r, wts := idleWorktrees(t, "42-feature", "scratch")
+	feature, scratch := wts[0], wts[1]
+	unreadable := errors.New("refine-run store: lock unavailable")
+	issue := func(repo string, numbers ...int) []OwnedRun {
+		var runs []OwnedRun
+		for _, n := range numbers {
+			runs = append(runs, OwnedRun{Repo: repo, Number: n})
+		}
+		return runs
+	}
+
+	tests := []struct {
+		name      string
+		runs      []OwnedRun
+		err       error
+		noSource  bool
+		sandbox   bool
+		strict    bool
+		wt        *fixtureWT
+		want      KeepReason // "" = stale
+		wantErr   bool
+		wantCalls int
+	}{
+		{name: "a run of the ticket", runs: issue("o/r", 42), strict: true, wt: feature, want: KeepInUse, wantCalls: 1},
+		{name: "a run of the ticket, lenient", runs: issue("o/r", 42), wt: feature, want: KeepInUse, wantCalls: 1},
+		{name: "another repository with the same number", runs: issue("other/repo", 42), strict: true, wt: feature, want: KeepInUse, wantCalls: 1},
+		{name: "runs of other numbers", runs: issue("o/r", 4, 43, 420), strict: true, wt: feature, wantCalls: 1},
+		{name: "a ticketless worktree is never matched", runs: issue("o/r", 42, 0), strict: true, wt: scratch, wantCalls: 1},
+		{name: "unreadable store", err: unreadable, strict: true, wt: feature, want: KeepInUseUnknown, wantErr: true, wantCalls: 1},
+		{name: "unreadable store keeps a ticketless worktree", err: unreadable, strict: true, wt: scratch, want: KeepInUseUnknown, wantErr: true, wantCalls: 1},
+		{name: "unreadable store beats a block", runs: issue("o/r", 42), err: unreadable, strict: true, wt: feature, want: KeepInUseUnknown, wantErr: true, wantCalls: 1},
+		{name: "unreadable store, lenient, judges on what was read", err: unreadable, wt: feature, wantCalls: 1},
+		{name: "no source is unknown under strict", noSource: true, strict: true, wt: feature, want: KeepInUseUnknown, wantErr: true},
+		{name: "no source, lenient", noSource: true, wt: feature},
+		{name: "inside the sandbox the source is not read", sandbox: true, runs: issue("o/r", 42), wt: feature},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.sandbox {
+				t.Setenv("CENCI_SANDBOX", "1")
+			}
+			calls := 0
+			src := LiveSources{
+				ListPanes:    (&tmuxtest.LivePaneLister{}).ListLivePanes,
+				ReadSnapshot: func() (*watch.StateSnapshot, error) { return &watch.StateSnapshot{}, nil },
+				OwnedRuns: func(context.Context) ([]OwnedRun, error) {
+					calls++
+					return tt.runs, tt.err
+				},
+			}
+			if tt.noSource {
+				src.OwnedRuns = nil
+			}
+			o := testOptions(nil)
+			o.InUse = InUseGuard(ReadLiveState(context.Background(), src), tt.strict)
+
+			c := classifyOne(t, r, tt.wt, o)
+
+			if tt.want == "" {
+				wantVerdict(t, c, VerdictStale, "")
+			} else {
+				wantVerdict(t, c, VerdictKeep, tt.want)
+			}
+			if tt.wantErr && c.Err == nil {
+				t.Error("Err = nil, want the cause of the unknown keep")
+			}
+			if tt.wantErr && tt.err != nil && !errors.Is(c.Err, tt.err) {
+				t.Errorf("Err = %v, want it to wrap %v", c.Err, tt.err)
+			}
+			if calls != tt.wantCalls {
+				t.Errorf("owned run source read %d times, want %d", calls, tt.wantCalls)
+			}
+		})
+	}
+}
+
+// The owned source probes every run record, so it can take seconds. What goes
+// live in that time must still block: the fast reads happen after it (#1909).
+func TestInUseGuard_SeesAPaneOpenedWhileTheOwnedRunsAreRead(t *testing.T) {
+	noSandbox(t)
+	r, wts := idleWorktrees(t, "42-feature")
+	w := wts[0]
+
+	tests := []struct {
+		name string
+		pane tmux.LivePane
+	}{
+		{"a window of the ticket", tmux.LivePane{PaneID: "%1", WindowName: "42-implement", CurrentPath: "/home/dev"}},
+		{"a pane inside the worktree", tmux.LivePane{PaneID: "%1", WindowName: "sh", CurrentPath: w.Path}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lister := &tmuxtest.LivePaneLister{}
+			ls := ReadLiveState(context.Background(), LiveSources{
+				ListPanes:    lister.ListLivePanes,
+				ReadSnapshot: func() (*watch.StateSnapshot, error) { return &watch.StateSnapshot{}, nil },
+				OwnedRuns: func(context.Context) ([]OwnedRun, error) {
+					lister.Panes = []tmux.LivePane{tt.pane}
+					return nil, nil
+				},
+			})
+			o := testOptions(nil)
+			o.InUse = InUseGuard(ls, true)
+
+			wantVerdict(t, classifyOne(t, r, w, o), VerdictKeep, KeepInUse)
+		})
+	}
+}
+
+// A run on a pull request records no ticket number, so it keeps every ticketed
+// worktree whose ticket that pull request may close, as the babysit state says
+// (watch/docs/herdr-run-identity.md, "Legacy tmux work").
+func TestInUseGuard_APullRequestRunKeepsTheIssuesItsPullRequestMayClose(t *testing.T) {
+	noSandbox(t)
+	r, wts := idleWorktrees(t, "42-feature", "scratch")
+	feature, scratch := wts[0], wts[1]
+
+	// noState is an empty, private babysit state.
+	noState := func(t *testing.T) { t.Setenv("XDG_STATE_HOME", t.TempDir()) }
+	closes := func(pr int, closing ...int) func(*testing.T) {
+		return func(t *testing.T) { armBabysitPR(t, pr, "green", closing...) }
+	}
+	// broken is a state directory that cannot be listed.
+	broken := func(t *testing.T) {
+		home := t.TempDir()
+		t.Setenv("XDG_STATE_HOME", home)
+		if err := os.MkdirAll(filepath.Join(home, "cenci"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(home, "cenci", "babysit"), []byte("not a directory"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	tests := []struct {
+		name  string
+		state func(*testing.T)
+		pr    int
+		wt    *fixtureWT
+		want  KeepReason // "" = stale
+	}{
+		{"the state says the pull request closes the ticket", closes(790, liveTicket), 790, feature, KeepInUse},
+		{"the state says it closes another issue", closes(790, 43), 790, feature, ""},
+		{"the pull request number is not taken for a ticket number", closes(liveTicket, 43), liveTicket, feature, ""},
+		{"a state of another pull request says nothing", closes(790, 43), 791, feature, KeepInUse},
+		{"a pull request never read may close anything", closes(790), 790, feature, KeepInUse},
+		{"no state at all", noState, 790, feature, KeepInUse},
+		{"a ticketless worktree is never matched", noState, 790, scratch, ""},
+		{"an unreadable state is unknown", broken, 790, feature, KeepInUseUnknown},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.state(t)
+			ls := ReadLiveState(context.Background(), LiveSources{
+				ListPanes:    (&tmuxtest.LivePaneLister{}).ListLivePanes,
+				ReadSnapshot: func() (*watch.StateSnapshot, error) { return &watch.StateSnapshot{}, nil },
+				OwnedRuns: func(context.Context) ([]OwnedRun, error) {
+					return []OwnedRun{{Repo: "o/r", Number: tt.pr, PullRequest: true}}, nil
+				},
+			})
+			o := testOptions(nil)
+			o.InUse = InUseGuard(ls, true)
+
+			c := classifyOne(t, r, tt.wt, o)
+
+			if tt.want == "" {
+				wantVerdict(t, c, VerdictStale, "")
+			} else {
+				wantVerdict(t, c, VerdictKeep, tt.want)
+			}
+			if tt.want == KeepInUseUnknown && c.Err == nil {
+				t.Error("Err = nil, want the cause of the unknown keep")
 			}
 		})
 	}
@@ -233,6 +431,12 @@ func TestInUseGuard_MatchesTicketAndPathExactly(t *testing.T) {
 // the real babysit.BlocksCloseStrict to read.
 func armBabysit(t *testing.T, ciStatus string, closing ...int) {
 	t.Helper()
+	armBabysitPR(t, 790, ciStatus, closing...)
+}
+
+// armBabysitPR is armBabysit for the supervisor of pull request pr.
+func armBabysitPR(t *testing.T, pr int, ciStatus string, closing ...int) {
+	t.Helper()
 	home := t.TempDir()
 	t.Setenv("XDG_STATE_HOME", home)
 	dir := filepath.Join(home, "cenci", "babysit")
@@ -243,9 +447,9 @@ func armBabysit(t *testing.T, ciStatus string, closing ...int) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state := fmt.Sprintf(`{"schemaVersion":2,"pr":"790","repo":"o/r","agent":"claude","closingIssues":%s,"ciStatus":%q,"status":"arming","pid":0,"updatedAt":%q}`,
-		issues, ciStatus, time.Now().UTC().Format(time.RFC3339Nano))
-	if err := os.WriteFile(filepath.Join(dir, "abc123-790.json"), []byte(state), 0o600); err != nil {
+	state := fmt.Sprintf(`{"schemaVersion":2,"pr":"%d","repo":"o/r","agent":"claude","closingIssues":%s,"ciStatus":%q,"status":"arming","pid":0,"updatedAt":%q}`,
+		pr, issues, ciStatus, time.Now().UTC().Format(time.RFC3339Nano))
+	if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("abc123-%d.json", pr)), []byte(state), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }

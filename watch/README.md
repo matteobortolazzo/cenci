@@ -3938,6 +3938,11 @@ reads for that repo's windows:
 The config is read from the checkout the window was launched in (recorded by `cenci run`
 as the `@cenci-repo-dir` window option).
 
+The same pass also reads the tickets of Herdr runs whose turn is complete. When one is
+*finished*, the run's `owned_status` becomes `workflow complete`, which can lag by one
+`-window-cleanup-interval`. This read closes nothing and removes nothing.
+`windowCleanup.enabled: false` does not stop it; `-window-cleanup-interval 0` does.
+
 The kill targets the window's tracked tmux pane id (`%N`), not `session:index`, because
 it runs after the close grace wait; renumbering or index reuse in between cannot
 redirect it to another window.
@@ -4014,10 +4019,25 @@ A worktree is removed when it is either:
 Every doubt keeps the worktree. A worktree is kept while a tmux window runs in it (by
 ticket name or by pane directory), while the daemon reports its ticket `running` or
 `need-input`, while a `cenci babysit` supervisor owns its ticket, while its pipeline
-state is mid-stage, and while it is locked. The daemon state and the babysit check are
-re-run on the loop right before the removal step starts; immediately before each
-removal the tmux windows and pane directories are read again and the worktree is
-re-judged with strict guards.
+state is mid-stage, while it is locked, and while a Herdr run may be working on its
+ticket (below). The daemon state and the babysit check are re-run on the loop right before
+the removal step starts; immediately before each removal the Herdr run records, tmux
+windows and pane directories are read again and the worktree is re-judged with strict
+guards.
+
+##### Herdr runs
+
+A [tracked run on Herdr Core](#tracked-launches-on-herdr-core) keeps its ticket's
+worktree until the run is proven exited. A finished turn, `workflow complete`, an idle
+shell, a closed viewer or an unreachable Core frees nothing. The run records are read
+directly, so this also holds for `cenci worktrees prune` with the daemon down. The
+worktree is reported as `in use`; `cenci runs ls` shows which run holds it.
+
+- A `refine` or `implement` run holds the worktrees of its issue number, also when
+  another repository has the same number.
+- A `ci-repair`, `merge-repair` or `babysit-review` run holds the worktrees of the issues
+  its pull request may close, according to babysit state. When no state says what it
+  closes, it holds every ticketed worktree, in every repository.
 
 To opt a repo out, or to change the stale threshold, set this in its `.cenci/config.json`:
 
@@ -4060,17 +4080,24 @@ logged. Every line starts with
 
 #### Fail-closed behavior
 
-The "is anything using this worktree" check reads the live tmux window list. The pass
-removes nothing, and logs `worktree-cleanup: in-use status unknown, keeping every
-worktree this pass`, when:
+The "is anything using this worktree" check reads the Herdr run records and the live tmux
+window list. The pass removes nothing, and logs `worktree-cleanup: in-use status unknown,
+keeping every worktree this pass`, when:
 - the daemon runs inside the sandbox (`CENCI_SANDBOX=1`), where the host's tmux windows
   cannot be read; or
 - tmux cannot be read for any reason other than `no server running` (a missing binary
   and a timeout included), or a pane reports an empty, relative or unclean directory.
   Only `no server running` is benign: with no tmux server there are no windows to
-  protect.
+  protect; or
+- the Herdr run records cannot be read: the store, any one record, or a record that
+  changed while it was checked.
 
 #### Limitations
+
+- A Herdr run is matched to a worktree by ticket number, never by directory. A run
+  started from inside a worktree with no ticket number is not tied to it.
+- A run recorded by an older release (record schema 1 or 2) does not hold a worktree.
+  `cenci runs ls` shows it.
 
 - An agent running in a window that is not named for a ticket is covered only by the
   1-hour grace and the pane-directory check. A long-idle agent working in a worktree of
@@ -4104,8 +4131,11 @@ cenci worktrees prune --dry-run   # print what prune would remove, change nothin
   nothing.
 - Unlike the daemon pass, the manual commands run even when `worktreeCleanup.enabled` is
   `false` (they print a note), but a malformed `worktreeCleanup` block is an error.
-- When tmux cannot be read (including inside the sandbox), `prune` keeps every worktree
-  as `in-use status unknown`; `ls` and `--dry-run` still show the real verdict, marked
+- A [Herdr run](#herdr-runs) not proven exited keeps its ticket's worktree, with or
+  without the daemon. `cenci runs ls` shows the run.
+- When tmux cannot be read (including inside the sandbox) or a Herdr run record cannot be
+  read, `prune` keeps every worktree as `in-use status unknown`; `ls` and `--dry-run`
+  still show the real verdict, marked
   `(in-use status unknown: prune will keep it here)`.
 - Exit code: `0` on success, `1` on a runtime failure, a removal error, a half-done
   removal or an interrupt, and `2` on a usage error.

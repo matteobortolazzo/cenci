@@ -157,8 +157,12 @@ The status is the first row that applies:
 
 A helper's `done` is never evidence about its parent. A babysit launch-target hold
 on the run's own repository and pull request turns `turn complete` or `unknown`
-into `escalated`. `workflow complete` needs the `workflowFinished` seam, which
-reports false until #1909.
+into `escalated`. `workflow complete` replaces `turn complete` (still `done`) when
+the ticket reader's verdict for the run's number is `Finished` (#1909). The
+window-cleanup pass reads it off the loop, so it can lag by one
+`-window-cleanup-interval`, and a snapshot read never calls GitHub.
+`windowCleanup.enabled: false` does not stop that read; an interval of `0` does.
+`NotFinished`, `Unknown` or a failed read leaves `turn complete`.
 
 A hook session is linked to a run when its hint names the bound terminal on this
 Core and its agent matches the reported one. It then shares the run's row instead

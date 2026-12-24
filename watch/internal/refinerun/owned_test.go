@@ -80,7 +80,7 @@ func TestOwnedRun_CarriesTheRecordedEvidenceAndNoHostPath(t *testing.T) {
 		}
 	}
 	want := []string{"Handle", "LaunchID", "Repository", "Issue", "Workflow", "TerminalName", "Address",
-		"CreatedMs", "Pid", "StartIdentity", "Receipt", "Lifecycle", "Verdict", "Reason"}
+		"CreatedMs", "Pid", "StartIdentity", "Receipt", "Lifecycle", "Verdict", "Reason", "WorkflowComplete"}
 	if !slices.Equal(fields, want) {
 		t.Errorf("exported fields = %v; want %v", fields, want)
 	}

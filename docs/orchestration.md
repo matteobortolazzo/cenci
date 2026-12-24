@@ -394,8 +394,10 @@ tickets (idle at least 1h, clean, nothing unpushed) and of stale ones (idle long
 (`$XDG_STATE_HOME/cenci/worktree-repos.json`, built from `dispatch.repos[].dir` and each
 window's `@cenci-repo-dir`). A repo tunes or opts out with `worktreeCleanup.enabled` /
 `worktreeCleanup.staleAfter` in `.cenci/config.json`. Every removal is logged with its
-reason and bytes freed. It fails closed: inside the sandbox, or when the tmux window list
-cannot be read (anything but "no server running"), it removes nothing. `cenci worktrees
+reason and bytes freed. A ticket with a Herdr run not proven exited keeps its worktree.
+It fails closed: inside the sandbox, when the tmux window list cannot be read (anything
+but "no server running"), or when the Herdr run records cannot be read, it removes
+nothing. `cenci worktrees
 ls|prune [--dry-run]` is the manual front end and `/cenci:sync` the manual fallback. Known
 limitations: an agent in a non-ticket window is protected only by the 1h grace and the
 pane-directory check; worktrees with a submodule or a repo-configured clean/process

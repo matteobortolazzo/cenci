@@ -156,9 +156,6 @@ type ownedState struct {
 	// installHostSeams wires them outside a sandbox.
 	list        func(ctx context.Context, probe func(refinerun.OwnedRun) bool) ([]refinerun.OwnedRun, error)
 	sameProcess func(pid int, start string) bool
-	// workflowFinished says the run's ticket is over. Every snapshot calls it on
-	// the loop, so it must be a cached read. It reports false until #1909.
-	workflowFinished func(refinerun.OwnedRun) bool
 
 	view herdr.Observation
 	// runs are the records whose terminal is present, by handle.
@@ -232,10 +229,9 @@ type ownedPass struct {
 
 func newOwnedState() ownedState {
 	return ownedState{
-		workflowFinished: func(refinerun.OwnedRun) bool { return false },
-		runs:             make(map[string]*ownedEntry),
-		links:            make(map[string]string),
-		results:          make(chan ownedPass, 1),
+		runs:    make(map[string]*ownedEntry),
+		links:   make(map[string]string),
+		results: make(chan ownedPass, 1),
 	}
 }
 
@@ -523,6 +519,9 @@ func (d *Daemon) applyOwnedRuns(res ownedPass) {
 		}
 		// An ended terminal cannot be verified again: the earlier answer stands.
 		ended := e.verified && ownedEnded(herdr.Bind(o.view, run.Address, run.Identity(), res.epoch).Lifecycle)
+		// The store never says a workflow is complete: the ticket reader's last
+		// answer for this handle stands.
+		run.WorkflowComplete = e.run.WorkflowComplete
 		e.run, e.epoch, e.verified = run, res.epoch, ended || run.Verdict == refinerun.VerdictVerified
 		var unverified error
 		if !e.verified {
@@ -561,7 +560,7 @@ func (d *Daemon) ownedOutcome(e *ownedEntry) ownedStatus {
 			return ownedEscalated
 		}
 	}
-	if e.status == ownedTurnComplete && d.owned.workflowFinished(e.run) {
+	if e.status == ownedTurnComplete && e.run.WorkflowComplete {
 		return ownedWorkflowComplete
 	}
 	return e.status

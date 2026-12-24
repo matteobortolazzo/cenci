@@ -44,6 +44,9 @@ type OwnedRun struct {
 	Lifecycle herdr.Lifecycle
 	Verdict   Verdict
 	Reason    string
+	// WorkflowComplete says the run's ticket is finished. The store always
+	// leaves it false; the daemon fills it from the ticket reader (#1909).
+	WorkflowComplete bool
 	// instance is the recorded Core instance, which only Identity hands out.
 	instance string
 }

@@ -55,6 +55,8 @@ type ownedWorld struct {
 	// storeErr fails the listing after it ran, dropRows also empties it.
 	storeErr error
 	dropRows bool
+	// unreachable is the address whose Core get fails to reach Core.
+	unreachable string
 }
 
 // ownedLaunch is one placed run.
@@ -84,6 +86,9 @@ func newOwnedWorld(t *testing.T) *ownedWorld {
 			w.mu.Lock()
 			defer w.mu.Unlock()
 			w.gets[target]++
+			if target == w.unreachable {
+				return herdr.Terminal{}, herdr.Unreachable
+			}
 			term, ok := w.core[target]
 			if !ok {
 				return herdr.Terminal{}, herdr.Absent
@@ -818,14 +823,59 @@ func TestOwnedRun_EscalationNeedsTheRepositoryAndThePullRequest(t *testing.T) {
 	}
 }
 
-func TestOwnedRun_WorkflowCompleteComesOnlyFromItsSeam(t *testing.T) {
+// entry is the daemon's owned entry of the run at l's address.
+func (w *ownedWorld) entry(l ownedLaunch) *ownedEntry {
+	w.t.Helper()
+	for _, e := range w.d.owned.runs {
+		if e.run.Address == l.address {
+			return e
+		}
+	}
+	w.t.Fatalf("the daemon tracks no owned run at %s", l.address)
+	return nil
+}
+
+func TestOwnedRun_WorkflowCompleteComesOnlyFromItsEvidence(t *testing.T) {
 	w := newOwnedWorld(t)
 	l := w.launch(42, refinerun.WorkflowRefine)
 	w.observe()
 	w.report(l.address, program("done"))
-	w.want("seam not wired", "turn complete", "done", oneDone)
-	w.d.owned.workflowFinished = func(run refinerun.OwnedRun) bool { return run.Issue == 42 }
+	w.want("no evidence", "turn complete", "done", oneDone)
+	w.entry(l).run.WorkflowComplete = true
 	w.want("finished", "workflow complete", "done", oneDone)
 	w.report(l.address, program("working"))
 	w.want("working again", "working", "running", oneRunning)
+}
+
+// A verification replaces the evidence with what the store says, which never
+// includes completion: it carries over for the same run and for no other (#1909).
+func TestOwnedRun_WorkflowCompleteSurvivesAReverificationButNotANewRun(t *testing.T) {
+	w := newOwnedWorld(t)
+	l := w.launch(42, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(l.address, program("done"))
+	w.entry(l).run.WorkflowComplete = true
+	handle := w.entry(l).run.Handle
+
+	w.view.Epoch++
+	w.observe()
+	if n := w.coreGets(l.address); n != 2 {
+		t.Fatalf("Core gets = %d, want the run verified again in the new epoch", n)
+	}
+	w.want("verified again", "workflow complete", "done", oneDone)
+
+	// A later launch of the same run replaces its record, so its handle.
+	for path := range storeFiles(t, w.dir) {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	l = w.launch(42, refinerun.WorkflowRefine)
+	w.view.Epoch++
+	w.observe()
+	w.report(l.address, program("done"))
+	if w.entry(l).run.Handle == handle {
+		t.Fatal("fixture premise broken: the new run kept the old handle")
+	}
+	w.want("a new run", "turn complete", "done", oneDone)
 }
