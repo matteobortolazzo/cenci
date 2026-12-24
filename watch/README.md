@@ -633,7 +633,8 @@ To list each record file with the directory it names:
 grep -H "" "${XDG_STATE_HOME:-$HOME/.local/state}"/cenci/babysit/state-dirs/*
 ```
 
-To delete one stale record file, named as the list shows it:
+Each line is the record file's full path, a `:`, then the directory it names. To
+delete one stale record file, give only its file name, the last part of that path:
 
 ```bash
 rm "${XDG_STATE_HOME:-$HOME/.local/state}/cenci/babysit/state-dirs/<record file>"
@@ -676,6 +677,15 @@ Known gaps:
 - A recorded state directory that is itself the root of an unmounted disk still
   exists as an empty directory, so it reads as holding nothing.
 - A supervisor run under a different `XDG_STATE_HOME` is not seen.
+- A live repair worker does not refuse the launch when its PR has no babysit state
+  and GitHub does not list the ticket among the issues the PR closes. The state can
+  be gone while the worker still runs: babysit removes it when the PR is merged or
+  closed, a stop removes a state it cannot read, and a custom state directory can
+  vanish.
+- The ledger and the babysit state are read before GitHub is asked, which can take
+  about a minute per PR. A supervisor armed in that time is not seen. The launch's
+  second ledger read matches only the ticket's own number, so it does not see a
+  repair entry, which is held under its PR's number.
 
 **Changed for scripts:** a Herdr `cenci run` that meets a dispatch worker used to
 report `active` and exit `0`; it now reports `unknown` and exits `1`. One narrow gap
