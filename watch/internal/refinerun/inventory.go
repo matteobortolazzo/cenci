@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"regexp"
+	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
 )
@@ -222,18 +223,57 @@ func (s *Store) LegacyClaim(ctx context.Context, key Key) (Record, bool, error) 
 		return Record{}, false, mapErr(err)
 	}
 	// The zero Record of a missing one has no backend.
-	if rec.Backend != BackendTmux {
-		return Record{}, false, nil
-	}
-	if rec.Status == StatusReserved {
-		if capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart) {
-			return Record{}, false, nil
-		}
-	} else if s.launchAlive(ctx, rec) == no {
+	if rec.Backend != BackendTmux || !s.tmuxMayBeLive(ctx, rec) {
 		return Record{}, false, nil
 	}
 	rec.Generation = ""
 	return rec, true, nil
+}
+
+// tmuxMayBeLive is the liveness rule of a tmux record: a reservation may be live
+// until its launcher is proven gone, a confirmed run until its launch processes
+// are. It calls no tmux seam.
+func (s *Store) tmuxMayBeLive(ctx context.Context, rec Record) bool {
+	if rec.Status == StatusReserved {
+		return !capacity.ProcessGone(s.seams.Process, rec.LauncherPID, rec.LauncherStart)
+	}
+	return s.launchAlive(ctx, rec) != no
+}
+
+// LegacyRuns counts the tmux records of repo (matched without case) whose run may
+// still be live, by LegacyClaim's rule (#1745). It is read-only: it creates
+// nothing, not even a lock, and probes with the lock released. An absent store is
+// zero. A record that cannot be read, a store that cannot be trusted and an ended
+// context are errors, never a lower count.
+func (s *Store) LegacyRuns(ctx context.Context, repo string) (int, error) {
+	if !repoPattern.MatchString(strings.ToLower(repo)) {
+		return 0, ErrInvalid
+	}
+	var (
+		recs       []namedRecord
+		unreadable []error
+	)
+	err := s.store.WithReadLock(func() error {
+		var err error
+		recs, unreadable, err = s.scan()
+		return err
+	})
+	if err != nil {
+		return 0, mapErr(err)
+	}
+	if len(unreadable) > 0 {
+		return 0, mapErr(unreadable[0])
+	}
+	count := 0
+	for _, nr := range recs {
+		if nr.rec.Backend == BackendTmux && strings.EqualFold(nr.rec.Repo, repo) && s.tmuxMayBeLive(ctx, nr.rec) {
+			count++
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // List classifies every record file in the store, read-only: schema 3 Herdr and

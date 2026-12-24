@@ -4,12 +4,15 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net"
 	"os"
 	"reflect"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -107,40 +110,52 @@ func (o *observer) publish(v Observation) {
 }
 
 func socketExists(path string) bool {
-	st, err := os.Lstat(path)
-	return err == nil && st.Mode()&os.ModeSocket != 0 && owned(st)
+	return classifySocket(path, uint32(os.Getuid())) == socketOurs
 }
 
 type connection struct {
 	net.Conn
 	lines *bufio.Scanner
 	stop  func() bool
+	// version is the raw `version` of the hello reply. It stays raw so that only
+	// CheckCore judges it and an odd value never breaks another caller.
+	version json.RawMessage
 }
 
 // dialCore never auto-starts a server, opens an SSH connection or attaches a
 // viewer. Only the user's local Unix socket receives requests.
 func dialCore(ctx context.Context, path string, timeout time.Duration) (*connection, string) {
-	if !socketExists(path) {
-		return nil, ""
+	c, id, _ := dialHello(ctx, path, timeout)
+	return c, id
+}
+
+// dialHello is dialCore that also tells "nobody is listening" (absent: nothing at
+// the path, or the connection is refused) from a socket that gives no usable
+// answer.
+func dialHello(ctx context.Context, path string, timeout time.Duration) (c *connection, id string, absent bool) {
+	if class := classifySocket(path, uint32(os.Getuid())); class != socketOurs {
+		return nil, "", class == socketMissing
 	}
 	d := net.Dialer{Timeout: timeout}
 	conn, err := d.DialContext(ctx, "unix", path)
 	if err != nil {
-		return nil, ""
+		return nil, "", errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, fs.ErrNotExist)
 	}
-	c := &connection{Conn: conn, lines: bufio.NewScanner(conn)}
+	c = &connection{Conn: conn, lines: bufio.NewScanner(conn)}
 	c.lines.Buffer(make([]byte, 4096), maxLine)
 	c.stop = context.AfterFunc(ctx, func() { _ = conn.Close() })
 	var hello struct {
 		Generation int
 		Core       struct{ ID string }
+		Version    json.RawMessage
 	}
 	if conn.SetDeadline(time.Now().Add(timeout)) != nil ||
 		!c.call(1, "hello", `{"generation":1}`, &hello) || hello.Generation != 1 || !digest.MatchString(hello.Core.ID) {
 		c.close()
-		return nil, ""
+		return nil, "", false
 	}
-	return c, hello.Core.ID
+	c.version = hello.Version
+	return c, hello.Core.ID, false
 }
 
 func (o *observer) connect(ctx context.Context, path string) (*connection, map[string]Machine) {

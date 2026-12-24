@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr/herdrtest"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
@@ -95,6 +99,9 @@ func newAutonomyE2E(t *testing.T) *autonomyE2E {
 	e.fake("git", fmt.Sprintf(`if [ "$3" = ls-remote ]; then %q -C "$2" rev-parse refs/remotes/origin/trunk | %q '{print $0 "\trefs/heads/trunk"}';exit;fi
 exec %q "$@"`, realGit, awk, realGit))
 	e.fake("tmux", "exit 0")
+	// A running Core at the tested version, so no test reaches the host's own.
+	e.fake("herdr-core", "echo 'herdr-core 0.1.23'")
+	serveCoreHello(t, "0.1.23")
 	e.fake("gh", `case "$1" in
  auth) exit 0;;
  api) echo '{"default_branch":"trunk"}';;
@@ -129,6 +136,26 @@ esac`)
 	e.writePolicy(autonomyE2ELeanPolicy)
 	e.commit()
 	return e
+}
+
+// serveCoreHello answers each connection's first request as a running Core at
+// version does, on a short HC_SOCKET path (unix socket limit) it sets.
+func serveCoreHello(t *testing.T, version string) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "hc-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "hc.sock")
+	ln, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	t.Setenv("HC_SOCKET", socket)
+	t.Setenv("HC_SESSION", "")
+	herdrtest.Serve(t, ln, herdrtest.HelloReply(strconv.Quote(version)))
 }
 
 // write creates path (and its parents) with data and perm.
@@ -391,12 +418,12 @@ func TestAutonomyStatusReadyEligibleOutput(t *testing.T) {
 	})
 
 	t.Run("every required check is present with a closed state", func(t *testing.T) {
-		for _, name := range []string{"base sync", "authentication", "runtime", "client", "adapters", "hooks", "session", "dispatch loop", "dispatch pickup", "approval holds", "capacity", "worker admission", "local mode", "committed policy", "merge policy", "supervisor"} {
+		for _, name := range []string{"base sync", "authentication", "runtime", "client", "adapters", "hooks", "core", "session", "tmux runs", "filters", "dispatch loop", "dispatch pickup", "approval holds", "capacity", "worker admission", "local mode", "committed policy", "merge policy", "supervisor"} {
 			if _, _, ok := r.check(name); !ok {
 				t.Errorf("no %q check in %+v", name, r.Checks)
 			}
 		}
-		closed := map[string]bool{"configured": true, "ready": true, "unsupported": true, "unverified": true, "failed": true}
+		closed := map[string]bool{"configured": true, "ready": true, "unsupported": true, "unverified": true, "failed": true, "unavailable": true}
 		for _, c := range r.Checks {
 			if !closed[c.State] {
 				t.Errorf("check %q has state %q outside the closed set", c.Name, c.State)
@@ -453,6 +480,127 @@ func TestAutonomyStatusCapacityLineShowsTheRepairReserve(t *testing.T) {
 				t.Errorf("capacity check = %q, %q, %v; want configured with detail %q", state, detail, ok, tc.wantDetail)
 			}
 		})
+	}
+}
+
+// (#1745, P21, P23) status prints one `core:` line with the state, reason and
+// next action, the JSON check agrees, and a Core hold names the mode line
+// without failing status.
+func TestAutonomyStatusReportsHerdrCore(t *testing.T) {
+	e := newAutonomyE2E(t)
+	e.readyEligible()
+	assert := func(state, detail, mode string) {
+		t.Helper()
+		text, textCode := e.status(false)
+		r, jsonCode := e.report()
+		if textCode != 0 || jsonCode != 0 || r.ProbeError {
+			t.Fatalf("exit %d and %d, probe error %v; want a clean status\n%s", textCode, jsonCode, r.ProbeError, text)
+		}
+		lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+		for _, want := range []string{fmt.Sprintf("core: %s (%s) [herdr-core]", state, detail), "mode: " + mode} {
+			if !containsLine(lines, want) {
+				t.Errorf("no line %q in\n%s", want, text)
+			}
+		}
+		if n := strings.Count("\n"+text, "\ncore: "); n != 1 {
+			t.Errorf("%d core lines, want 1\n%s", n, text)
+		}
+		if gotState, gotDetail, ok := r.check("core"); !ok || gotState != state || gotDetail != detail {
+			t.Errorf("JSON core check = %q, %q, %v; want %q, %q", gotState, gotDetail, ok, state, detail)
+		}
+	}
+
+	assert("ready", "Herdr Core 0.1.23 is the tested version; next: no action needed", "eligible-automerge")
+
+	serveCoreHello(t, "0.1.24")
+	e.fake("herdr-core", "echo 'herdr-core 0.1.24'")
+	assert("unverified", "Herdr Core 0.1.24 is newer than the tested 0.1.23; next: no action needed", "eligible-automerge")
+
+	e.fake("herdr-core", "echo 'herdr-core 0.1.22'")
+	const older = "Herdr Core 0.1.22 is older than the tested 0.1.23; next: herdr-core update --version 0.1.23"
+	assert("unverified", older, "not ready ("+older+")")
+
+	// No Core is running and the tmux session is gone too: Core holds first.
+	t.Setenv("HC_SOCKET", filepath.Join(e.private, "no.sock"))
+	e.fake("tmux", "exit 1")
+	const stopped = "no Herdr Core is running; next: herdr-core server start"
+	assert("unavailable", stopped, "not ready ("+stopped+")")
+
+	for _, line := range strings.Split(strings.TrimSuffix(e.readLog("herdr-core"), "\n"), "\n") {
+		if line != "--version" {
+			t.Errorf("status ran herdr-core %q; want only --version", line)
+		}
+	}
+}
+
+// (#1745, P22) one status shows every input of the automation decision.
+func TestAutonomyStatusShowsEveryAutomationInput(t *testing.T) {
+	e := newAutonomyE2E(t)
+	e.readyEligible()
+	e.configureMembers(e.entry("eligible-automerge", "claude", `,"filters":{"milestones":[4],"labelsNone":["blocked"]}`), true, `,"concurrencyCap":2`, "")
+	text, code := e.status(false)
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	for _, want := range []string{
+		"repo: test/repo",
+		"planning agent: claude",
+		"implementation agent: claude",
+		"runtime: ready (host) [run config]",
+		"supervisor: ready (local modes supported) [daemon and active babysit supervisors]",
+		"capacity: configured (0/2 slots) [worker admission ledger / daemon]",
+		`filters: configured (milestones: 4; labelsNone: "blocked") [dispatch.repos[].filters]`,
+		"committed policy: ready (planning.autonomy is lean) [confirmed default branch]",
+		"merge policy: configured (per-ticket automerge:ok and PR-specific CI, feedback and policy checks required) [confirmed default branch]",
+		"fleet automerge: configured (on) [automerge.enabled]",
+		"dispatch pickup: configured (refined pickup on) [dispatch.planRefined]",
+		"dispatch loop: configured (loop enabled) [daemon / dispatch.loopEnabled]",
+		"tmux runs: configured (unfinished runs recorded on tmux: 0; they keep their original identity) [run records and capacity ledger]",
+	} {
+		if !containsLine(lines, want) {
+			t.Errorf("no line %q in\n%s", want, text)
+		}
+	}
+	if code != 0 {
+		t.Errorf("exit %d, want 0", code)
+	}
+}
+
+// (#1745, P26) a sandbox with nested Docker off, the ordinary macOS fallback,
+// is a ready runtime and nothing asks for Docker-in-Docker.
+func TestAutonomyStatusReadySandboxNeedsNoNestedDocker(t *testing.T) {
+	e := newAutonomyE2E(t)
+	e.readyEligible()
+	data, err := os.ReadFile(e.config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.write(e.config, strings.Replace(string(data), `"sandbox":false,`, "", 1), 0600)
+	// The fake runtime lists this repo's sandbox, mounts the checkout at
+	// /workspace and runs a readiness exec (`--user ...`) on the host with that
+	// path mapped back, so the probes never read a real /workspace. Every other
+	// exec is the orphan scan, which finds nothing.
+	runtime := fmt.Sprintf(`case "$1" in
+ ps) echo claude-cenci-%s;;
+ inspect) printf '%%s::/workspace::true\n---\n' %q;;
+ exec) [ "$2" = --user ] || exit 0; shift 6; for a; do shift; [ "$a" = /workspace ] && a=%q; set -- "$@" "$a"; done; exec "$@";;
+ *) exit 2;;
+esac`, sandbox.Slugify(filepath.Base(e.dir)), e.dir, e.dir)
+	e.fake("podman", runtime)
+	e.fake("docker", runtime)
+
+	text, code := e.status(false)
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	for _, want := range []string{"runtime: ready (sandbox) [run config]", "mode: eligible-automerge"} {
+		if !containsLine(lines, want) {
+			t.Errorf("no line %q in\n%s", want, text)
+		}
+	}
+	if code != 0 {
+		t.Errorf("exit %d, want 0", code)
+	}
+	for _, word := range []string{"dind", "docker-in-docker", "nested docker"} {
+		if strings.Contains(strings.ToLower(text), word) {
+			t.Errorf("status asks about %q:\n%s", word, text)
+		}
 	}
 }
 

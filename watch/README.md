@@ -108,7 +108,25 @@ Either override can be set independently. Use `inherit` to remove one and fall b
 
 The setup command, dispatch config, readiness, local mode policy and `cenci run` (including its built-in default agent) take their defaults from `internal/setupdefaults`; a test fails when any of those files spells a mode, client or stage-client default as a literal of its own. The [setup controls inventory](../docs/configuration-defaults.md) lists every control with its owner, default and disposition. An omitted value takes that default, an explicit denial is kept, and a legacy alias keeps its existing behavior. `dispatch.repos[].session` (and the legacy top-level `dispatch.session`) is never back-filled by these defaults.
 
-Local choices live in the host's cenci config under `dispatch.repos[]`. Shared planning and merge policy come from the remote-confirmed default branch. The status report identifies which prerequisite held the runner. `cenci autonomy status` runs only on the host; inside the sandbox it prints the host command and exits 1. `cenci up` and `cenci dispatch status` print one `<repo> mode:` line per enrolled repo from local config alone (no GitHub, container-runtime or daemon probe): a local hold reads `not ready (<reason>)`, and anything else reads `not checked (<mode> configured; run cenci autonomy status)` until `cenci autonomy status` verifies the prerequisites. [Setup and pilot evidence](../docs/autonomous-loop.md#claude-code-quick-start)
+Local choices live in the host's cenci config under `dispatch.repos[]`. Shared planning and merge policy come from the remote-confirmed default branch. The status report identifies which prerequisite held the runner. `cenci autonomy status` runs only on the host; inside the sandbox it prints the host command and exits 1. `cenci up` and `cenci dispatch status` print one `<repo> mode:` line per enrolled repo from local config alone (no GitHub, container-runtime, Herdr Core or daemon probe): a local hold reads `not ready (<reason>)`, and anything else reads `not checked (<mode> configured; run cenci autonomy status)` until `cenci autonomy status` verifies the prerequisites. [Setup and pilot evidence](../docs/autonomous-loop.md#claude-code-quick-start)
+
+`cenci autonomy status` also prints these lines, each carried by `--json` in `checks`:
+
+- `filters:` for an enrolled repo, its machine-local `dispatch.repos[].filters`, or `none`.
+- `tmux runs:` for an enrolled repo, how many unfinished runs are still recorded on tmux (tmux run records plus capacity-ledger entries). They keep their original identity. A finished worker counts until dispatch reconciles it. The line reads `unknown` when the count cannot be read, and it never holds work.
+- `core:` the Herdr Core state, the reason and the next action. The tested version is 0.1.23, and the older of the installed and the running version decides:
+
+| State | When | Holds automated work | Next action |
+| --- | --- | --- | --- |
+| `unavailable` | `herdr-core` is not on PATH | yes | install Herdr Core |
+| `unavailable` | no Core is running | yes | `herdr-core server start` |
+| `unavailable` | Core does not answer, or its socket address or path is unusable | yes | `herdr-core server status` |
+| `unavailable` | another account owns the Core socket | yes | run cenci as the account that owns Herdr Core |
+| `unverified` | the version is older than 0.1.23, a pre-release or unreadable | yes | `herdr-core update --version 0.1.23` |
+| `unverified` | the version is newer than 0.1.23 | no | no action needed |
+| `ready` | the version is 0.1.23 | no | no action needed |
+
+If the hold remains after the update (a pre-release build of 0.1.23 can stay in place), reinstall Herdr Core. A `ready` Core grants nothing on its own. Status is read-only: until dispatch moves to Core ([#1681](https://github.com/matteobortolazzo/cenci/issues/1681)), it still launches on tmux while status may report a Core hold.
 
 ## Starting the cenci session (`cenci up`)
 

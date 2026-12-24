@@ -2,13 +2,17 @@
 package readiness
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/babysit"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/herdr"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/setupdefaults"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/worktreeclean"
@@ -79,10 +83,10 @@ func Resolve(configPath string, id dispatch.RepoIdentity) Report {
 // Summary reads only local files: the user config, the repository's local mode
 // and onboarding record, and the capacity configuration. It starts no
 // subprocess and makes no network call, so `cenci up` and `cenci dispatch
-// status` never wait on GitHub, a container runtime or the daemon. A local hold
-// is conclusive and is reported as "not ready"; otherwise the mode says that
-// readiness was not checked, because the remote and runtime prerequisites
-// belong to Resolve (`cenci autonomy status`).
+// status` never wait on GitHub, a container runtime, Herdr Core or the daemon.
+// A local hold is conclusive and is reported as "not ready"; otherwise the mode
+// says that readiness was not checked, because the remote and runtime
+// prerequisites belong to Resolve (`cenci autonomy status`).
 func Summary(configPath string, id dispatch.RepoIdentity) Report {
 	return resolve(configPath, id, true)
 }
@@ -96,12 +100,14 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		return r
 	}
 	index := dispatch.PassModes(cfg)
+	var filter dispatch.RepoFilter
 	for _, entry := range cfg.Repos {
 		if strings.EqualFold(entry.Repo, id.Repo) {
 			r.Enrolled = true
 			id.Dir = entry.Dir
 			r.Dir = entry.Dir
 			r.Session = entry.Session
+			filter = entry.Filter
 		}
 	}
 	mode := index.For(id.Repo)
@@ -134,6 +140,9 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 	}
 	if r.Enrolled {
 		r.check("enrollment", "configured", "dispatch.repos", id.Repo, false, false)
+		if !summary {
+			r.check("filters", "configured", "dispatch.repos[].filters", filtersDetail(filter), false, false)
+		}
 	}
 	if summary && r.hold != "" {
 		r.finishLocal()
@@ -202,7 +211,11 @@ func resolve(configPath string, id dispatch.RepoIdentity, summary bool) Report {
 		r.check("committed policy", "ready", "confirmed default branch", "planning.autonomy is lean", false, false)
 	}
 	r.mergePolicyStatus(policy)
+	r.coreStatus(herdr.CheckCore(context.Background()))
 	r.sessionStatus()
+	if r.Enrolled {
+		r.tmuxRunsStatus()
+	}
 	if mode.HasStageAgents() {
 		r.stageRuntimeStatus(configPath, id, "planning", r.PlanAgent)
 		r.stageRuntimeStatus(configPath, id, "implementation", r.ImplementAgent)
@@ -274,6 +287,58 @@ func (r *Report) mergePolicyStatus(policy Policy) {
 	default:
 		r.check("merge policy", "unverified", source, detail, false, false)
 	}
+}
+
+// filtersDetail renders the set dimensions of a repository's machine-local
+// filters on one line, labels quoted; "none" when nothing restricts pickup.
+func filtersDetail(f dispatch.RepoFilter) string {
+	var parts []string
+	if len(f.Milestones) > 0 {
+		numbers := make([]string, len(f.Milestones))
+		for i, n := range f.Milestones {
+			numbers[i] = strconv.Itoa(n)
+		}
+		parts = append(parts, "milestones: "+strings.Join(numbers, ", "))
+	}
+	for _, dimension := range []struct {
+		name   string
+		labels []string
+	}{{"labelsAll", f.LabelsAll}, {"labelsAny", f.LabelsAny}, {"labelsNone", f.LabelsNone}} {
+		if len(dimension.labels) == 0 {
+			continue
+		}
+		quoted := make([]string, len(dimension.labels))
+		for i, label := range dimension.labels {
+			quoted[i] = strconv.Quote(label)
+		}
+		parts = append(parts, dimension.name+": "+strings.Join(quoted, ", "))
+	}
+	if len(parts) == 0 {
+		return "none"
+	}
+	return strings.Join(parts, "; ")
+}
+
+// coreStatus records the Herdr Core verdict. A hold is a successful negative
+// probe, never a probe error, and a Core that allows work grants nothing: the
+// other checks still decide.
+func (r *Report) coreStatus(core herdr.CoreReadiness) {
+	r.check("core", core.State.String(), "herdr-core", core.Reason+"; next: "+core.Next, !core.Allows, false)
+}
+
+// tmuxRunsStatus reports the repository's unfinished legacy tmux work. It is
+// information only: it never holds, and a count that cannot be read is
+// "unknown", never zero.
+func (r *Report) tmuxRunsStatus() {
+	const source = "run records and capacity ledger"
+	ctx, cancel := context.WithTimeout(context.Background(), probeTimeout)
+	defer cancel()
+	count, err := run.LegacyRuns(ctx, r.Repo)
+	if err != nil {
+		r.check("tmux runs", "unverified", source, "unknown", false, false)
+		return
+	}
+	r.check("tmux runs", "configured", source, fmt.Sprintf("unfinished runs recorded on tmux: %d; they keep their original identity", count), false, false)
 }
 
 func (r *Report) sessionStatus() {

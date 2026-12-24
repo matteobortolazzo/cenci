@@ -234,6 +234,85 @@ var legacyJSONKeys = []string{
 	"runner", "sessionName", "state", "terminal", "ticketState", "verdict", "workflow",
 }
 
+// #1745: the status count is the repository's tmux run records plus its capacity
+// ledger entries, read without a tmux call or a write.
+func TestLegacyRuns(t *testing.T) {
+	newHost := func(t *testing.T) *legacyHost {
+		t.Helper()
+		bin := t.TempDir()
+		h := &legacyHost{t: t, bin: bin, state: t.TempDir(), logf: filepath.Join(bin, "calls.log")}
+		// PATH holds only the logging tmux, so no real runtime is ever asked about
+		// the seeded launch: its processes are unproven and the run still counts.
+		h.fake("tmux", 1)
+		t.Setenv("PATH", bin)
+		t.Setenv("XDG_STATE_HOME", h.state)
+		return h
+	}
+	ledger := func(h *legacyHost, repos ...string) {
+		h.t.Helper()
+		entries := make([]string, 0, len(repos))
+		for i, repo := range repos {
+			n := strconv.Itoa(100 + i)
+			entries = append(entries, `{"holderId":"h`+n+`","kind":"implement","repo":"`+repo+`","ticket":`+n+`,"branch":"",`+
+				`"launcherPid":1,"launcherStart":"","socket":"`+legacySocket+`","window":"`+n+`-implement","dir":"/repo","launchId":"`+legacyLaunchID+`","state":"confirmed",`+
+				`"createdAt":"2026-12-01T10:00:00Z","updatedAt":"2026-12-01T10:00:00Z"}`)
+		}
+		h.write(filepath.Join(h.stateDir("capacity"), "ledger.json"), `{"schema":2,"entries":[`+strings.Join(entries, ",")+`],"waits":[]}`)
+	}
+	assertCount := func(t *testing.T, h *legacyHost, repo string, want int) {
+		t.Helper()
+		before := h.snapshot()
+		got, err := LegacyRuns(context.Background(), repo)
+		if err != nil || got != want {
+			t.Errorf("LegacyRuns(%q) = %d, %v; want %d", repo, got, err, want)
+		}
+		if after := h.snapshot(); !maps.Equal(before, after) {
+			t.Errorf("state files changed:\nbefore %v\nafter  %v", before, after)
+		}
+		if calls := h.calls(); calls != "" {
+			t.Errorf("calls = %q; want none", calls)
+		}
+	}
+
+	t.Run("nothing recorded", func(t *testing.T) {
+		assertCount(t, newHost(t), "owner/repo", 0)
+	})
+
+	t.Run("records and this repository's ledger entries are summed", func(t *testing.T) {
+		h := newHost(t)
+		h.seedTmuxRecord(true, 1)
+		ledger(h, "owner/repo", "Owner/Repo", "owner/other")
+		assertCount(t, h, "owner/repo", 3)
+		assertCount(t, h, "OWNER/repo", 3)
+		assertCount(t, h, "owner/other", 1)
+	})
+
+	t.Run("a ledger entry with no record counts", func(t *testing.T) {
+		h := newHost(t)
+		ledger(h, "owner/repo")
+		assertCount(t, h, "owner/repo", 1)
+	})
+
+	for name, path := range map[string][2]string{
+		"unreadable ledger": {"capacity", "ledger.json"},
+		"unreadable record": {"refine-runs", strings.Repeat("a", 64) + ".json"},
+	} {
+		t.Run(name+" is an error, never a lower count", func(t *testing.T) {
+			h := newHost(t)
+			ledger(h, "owner/repo")
+			h.write(filepath.Join(h.stateDir(path[0]), path[1]), "{")
+			before := h.snapshot()
+			got, err := LegacyRuns(context.Background(), "owner/repo")
+			if err == nil || got != 0 {
+				t.Errorf("LegacyRuns = %d, %v; want 0 and an error", got, err)
+			}
+			if after := h.snapshot(); !maps.Equal(before, after) {
+				t.Errorf("state files changed:\nbefore %v\nafter  %v", before, after)
+			}
+		})
+	}
+}
+
 func TestCenciRunDeclinesLegacyTmuxState(t *testing.T) {
 	cenci := buildCenci(t)
 

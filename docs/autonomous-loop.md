@@ -35,6 +35,26 @@ A `Working` ticket assigned to the caller without a local pipeline claim appears
 
 If pickup stalls, read the failed or unverified prerequisite in `cenci autonomy status`. Fix the named prerequisite and rerun status. Shared planning and merge policy changes go through a PR on the actual default branch. A repo whose local mode is `eligible-automerge` reports `not ready (policy not on default branch)` in `cenci autonomy status` until its `automerge` policy block is merged to the default branch. A merged block that babysit rejects as malformed or over its `maxSize` bound reports `not ready (<babysit's reason>)` instead, for example `automerge policy caps exceed the maxSize bound (see flow/docs/ticket-sizing.md)`. Dispatch fetches at the start of a pass and fast-forwards the default checkout when safe. A behind PR gets a bounded, head-pinned update and must pass checks on its updated head. Selecting **off** suspends new automated work for this repo on this host.
 
+### Herdr Core state
+
+`cenci autonomy status` prints one `core:` line with the state of Herdr Core on this host, the reason and the next action; `--json` carries the same text as the `core` check. The tested version is 0.1.23. The older of the installed `herdr-core --version` and the running Core's own version decides. The check never starts Core and runs no tmux command.
+
+| State | When | Holds automated work | Next action |
+| --- | --- | --- | --- |
+| `unavailable` | `herdr-core` is not on PATH | yes | install Herdr Core |
+| `unavailable` | no Core is running | yes | `herdr-core server start` |
+| `unavailable` | Core does not answer, or its socket address or path is unusable | yes | `herdr-core server status` |
+| `unavailable` | another account owns the Core socket | yes | run cenci as the account that owns Herdr Core |
+| `unverified` | the version is older than 0.1.23, a pre-release or unreadable | yes | `herdr-core update --version 0.1.23` |
+| `unverified` | the version is newer than 0.1.23 | no | no action needed |
+| `ready` | the version is 0.1.23 | no | no action needed |
+
+If the hold remains after the update (a pre-release build of 0.1.23 can stay in place), reinstall Herdr Core.
+
+A state that holds work makes the `mode:` line read `not ready (<reason>; next: <action>)`, unless an earlier prerequisite already holds; status still exits 0. `cenci autonomy setup` prints the same `mode:` line. A `ready` Core grants nothing on its own: the local mode, the default-branch policy, the fleet switches and the ticket grants still decide.
+
+Status is read-only and gates no launch. Until [#1681](https://github.com/matteobortolazzo/cenci/issues/1681) moves dispatch to Core, dispatch still launches into the tmux session, so status can report a Core hold while dispatch keeps launching.
+
 ### Choose the planning and implementation clients
 
 From an already-enrolled checkout on the host, select Codex to plan and Claude Code to implement:

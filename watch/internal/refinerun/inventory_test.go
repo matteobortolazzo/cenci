@@ -841,6 +841,117 @@ func TestLegacyClaim_UnreadableRecordIsAnError(t *testing.T) {
 	}
 }
 
+// ---- the legacy tmux count (#1745) ----
+
+// LegacyRuns counts a repository's tmux records by LegacyClaim's rule: a
+// confirmed run until its launch processes are proven gone, a reservation until
+// its launcher is. It calls no tmux seam and changes no file.
+func TestLegacyRuns(t *testing.T) {
+	at := func(n int) Key { return Key{Repo: "owner/repo", Issue: n, Workflow: WorkflowRefine} }
+	other := Key{Repo: "owner/other", Issue: 50, Workflow: WorkflowRefine}
+	// A confirmed tmux run of each schema, a dead reservation, a Herdr run and
+	// another repository's run.
+	seed := func(t *testing.T, seams Seams) (*Store, string) {
+		t.Helper()
+		seams.Panes = func(string) ([]tmux.PaneInfo, error) {
+			t.Error("LegacyRuns listed tmux panes")
+			return nil, errUnreadable
+		}
+		seams.WindowPanes = func(string, string) ([]tmux.PaneProc, error) {
+			t.Error("LegacyRuns listed a tmux window")
+			return nil, errUnreadable
+		}
+		s, dir := newTestStore(t, seams)
+		setupRecord(t, s, testKey(), BackendTmux, true)
+		writeRecordFile(t, dir, at(43), legacyRecordJSONSchema(t, 1, at(43), BackendTmux, true))
+		writeRecordFile(t, dir, at(44), legacyRecordJSONSchema(t, 2, at(44), BackendTmux, true))
+		writeRecordFile(t, dir, at(45), legacyRecordJSONSchema(t, 2, at(45), BackendTmux, false))
+		writeRecordFile(t, dir, at(46), legacyRecordJSONSchema(t, 2, at(46), BackendHerdr, true))
+		writeRecordFile(t, dir, other, legacyRecordJSONSchema(t, 1, other, BackendTmux, true))
+		return s, dir
+	}
+	for _, tc := range []struct {
+		name, repo string
+		world      world
+		want       int
+	}{
+		{"live launch processes", "owner/repo", world{procs: 1}, 3},
+		{"repository matched without case", "Owner/REPO", world{procs: 1}, 3},
+		{"unreadable processes still count", "owner/repo", world{procsErr: errUnreadable, runningErr: errUnreadable}, 3},
+		{"proven gone", "owner/repo", world{}, 0},
+		{"live reservation counts too", "owner/repo", world{reserverStart: testStart}, 1},
+		{"another repository", "owner/other", world{procs: 1}, 1},
+		{"a repository with no run", "owner/none", world{procs: 1}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := seed(t, tc.world.seams())
+			ageAll(t, dir)
+			img := imageOf(t, dir)
+
+			got, err := s.LegacyRuns(context.Background(), tc.repo)
+
+			if err != nil || got != tc.want {
+				t.Fatalf("LegacyRuns = %d, %v; want %d", got, err, tc.want)
+			}
+			img.assertSame(t, dir)
+		})
+	}
+
+	t.Run("a deleted lock is not recreated", func(t *testing.T) {
+		s, dir := seed(t, world{procs: 1}.seams())
+		if err := os.Remove(filepath.Join(dir, ".lock")); err != nil {
+			t.Fatal(err)
+		}
+		img := imageOf(t, dir)
+		if got, err := s.LegacyRuns(context.Background(), "owner/repo"); err != nil || got != 3 {
+			t.Fatalf("LegacyRuns = %d, %v; want 3", got, err)
+		}
+		img.assertSame(t, dir)
+	})
+
+	t.Run("an unreadable record is an error, never a lower count", func(t *testing.T) {
+		s, dir := seed(t, world{procs: 1}.seams())
+		writeRecordFile(t, dir, at(47), []byte(`{"schema":3,`))
+		img := imageOf(t, dir)
+		got, err := s.LegacyRuns(context.Background(), "owner/repo")
+		if got != 0 || !errors.Is(err, ErrCorrupt) {
+			t.Errorf("LegacyRuns = %d, %v; want 0 and ErrCorrupt", got, err)
+		}
+		img.assertSame(t, dir)
+	})
+
+	t.Run("an ended context is an error", func(t *testing.T) {
+		s, _ := seed(t, world{procs: 1}.seams())
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got, err := s.LegacyRuns(ctx, "owner/repo")
+		if got != 0 || !errors.Is(err, context.Canceled) {
+			t.Errorf("LegacyRuns = %d, %v; want 0 and context.Canceled", got, err)
+		}
+	})
+
+	t.Run("an absent store is zero and is not created", func(t *testing.T) {
+		s, dir := newTestStore(t, world{}.seams())
+		got, err := s.LegacyRuns(context.Background(), "owner/repo")
+		if got != 0 || err != nil {
+			t.Errorf("LegacyRuns = %d, %v; want 0", got, err)
+		}
+		if _, err := os.Lstat(filepath.Dir(dir)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("Lstat = %v; want no store created", err)
+		}
+	})
+
+	t.Run("an unresolved store or repository is an error", func(t *testing.T) {
+		if got, err := New("", Options{}).LegacyRuns(context.Background(), "owner/repo"); got != 0 || !errors.Is(err, ErrUnresolved) {
+			t.Errorf("empty dir: LegacyRuns = %d, %v; want ErrUnresolved", got, err)
+		}
+		s, _ := newTestStore(t, world{}.seams())
+		if got, err := s.LegacyRuns(context.Background(), ""); got != 0 || !errors.Is(err, ErrInvalid) {
+			t.Errorf("empty repository: LegacyRuns = %d, %v; want ErrInvalid", got, err)
+		}
+	})
+}
+
 // WithLock recreates a `.lock` that was deleted (empty, 0600), as LookupLaunch does:
 // it is the only thing a verb may create, and no record is touched.
 func TestInventory_ADeletedLockFileIsRecreatedEmptyAndNoRecordChanges(t *testing.T) {

@@ -70,7 +70,10 @@ rewritten. An older binary reads schema 3 as unknown.
   reservation its own launch confirmed during the probe stays `starting`.
 - **Delete** happens only on a proven exit (during `Lookup` or `Reserve`) or a
   `Release` before anything spawned. `List`, `Inspect`, `Probe`, `Owned`,
-  `LookupLaunch`, `LegacyClaim` and `Stop` never delete or rewrite a record.
+  `LookupLaunch`, `LegacyClaim`, `LegacyRuns` and `Stop` never delete or rewrite
+  a record. `LegacyRuns` counts one repository's unfinished tmux records by
+  `LegacyClaim`'s rule, creates nothing, and returns an error for an unreadable
+  record, never a lower count.
 
 ## Verdict set
 
