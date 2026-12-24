@@ -382,14 +382,20 @@ func (c *isolatedCore) liveTerminalsNamed(name string) int {
 }
 
 // #1743: against the pinned real Core, an ordinary host refine launch (no Remote
-// Control; the agent is a fake `claude` that sleeps) is found by a repeat call, which
-// reports it active on the same address. After a Core restart at most one live
-// terminal carries the run's name, and no call reports launched while the first
-// launch's process is alive. The test only checks these invariants, which hold
-// whether or not Core's terminals survive its restart.
+// Control; the agent is a fake `claude` that waits) is found by a repeat call, which
+// reports it active on the same address. Once that terminal is killed, and again once
+// the next run's program exits by itself, a repeat launches a new run although Core
+// still lists the finished one (#2028). After a Core restart at most one live terminal
+// carries the run's name, and no call reports launched while the latest launch's
+// process is alive. The restart part only checks these invariants, which hold whether
+// or not Core's terminals survive it.
 func TestHerdrCoreReopenOrdinaryRefine(t *testing.T) {
 	c := startIsolatedCore(t)
-	exectest.WriteExecutable(t, filepath.Join(c.bin, "claude"), "#!/bin/sh\nexec sleep 600\n")
+	// The fake agent exits by itself once exitNow appears, and consumes it so the
+	// next launch waits again. It also ends when the test directory is removed.
+	exitNow := filepath.Join(c.dir, "exit-now")
+	exectest.WriteExecutable(t, filepath.Join(c.bin, "claude"),
+		"#!/bin/sh\nwhile [ -d '"+c.dir+"' ] && [ ! -e '"+exitNow+"' ]; do sleep 0.1; done\nrm -f '"+exitNow+"'\n")
 	repo := rcRepo(t, "checkout", "git@github.com:Acme/Widgets.git")
 	opts := noConfigOpts(t)
 	opts.Workflow, opts.Ticket, opts.Backend, opts.Dir, opts.Out = "refine", "42", "herdr", repo, io.Discard
@@ -442,7 +448,7 @@ func TestHerdrCoreReopenOrdinaryRefine(t *testing.T) {
 	neverRelaunchedWhileAlive := func(res RemoteResult) {
 		t.Helper()
 		if res.State == StateLaunched && stillAlive() {
-			t.Fatalf("a call launched %+v while the first launch's process %d is alive", res, term.Pid)
+			t.Fatalf("a call launched %+v while the previous launch's process %d is alive", res, term.Pid)
 		}
 	}
 
@@ -452,10 +458,44 @@ func TestHerdrCoreReopenOrdinaryRefine(t *testing.T) {
 		t.Errorf("repeat = %+v, want the first run's address %s and launch ID, verified", again, first.Terminal.Address)
 	}
 
+	// #2028: a finished terminal stays listed, and the next run needs no
+	// `herdr-core rm`. relaunch ends the previous run with end, expects a new run
+	// and then follows that run's process.
+	relaunch := func(previous RemoteResult, end func()) RemoteResult {
+		t.Helper()
+		end()
+		next := poll(neverRelaunchedWhileAlive, func(res RemoteResult) bool { return res.State == StateLaunched })
+		reply := c.mustRun("get", previous.Terminal.Address, "--json")
+		t.Logf("get %s --json after its run ended = %s", previous.Terminal.Address, reply)
+		requireState(t, next, StateLaunched)
+		if next.Previous != PreviousFinished || next.LaunchID == previous.LaunchID {
+			t.Errorf("relaunch = %+v, want previous finished and a new launch ID", next)
+		}
+		var kept coreTerminal
+		if err := json.Unmarshal([]byte(reply), &kept); err != nil || kept.State != "finished" || kept.Pid != term.Pid {
+			t.Errorf("get %s: state %q, pid %d (err %v), want it still listed as finished with pid %d", previous.Terminal.Address, kept.State, kept.Pid, err, term.Pid)
+		}
+		if err := json.Unmarshal([]byte(c.mustRun("get", next.Terminal.Address, "--json")), &term); err != nil || term.Pid <= 0 {
+			t.Fatalf("get %s: pid %d (err %v), want the launch process", next.Terminal.Address, term.Pid, err)
+		}
+		if start, alive = capacity.ProbeProcess(term.Pid); !alive {
+			t.Fatalf("the launch process %d is not alive", term.Pid)
+		}
+		return next
+	}
+	second := relaunch(first, func() { c.mustRun("kill", first.Terminal.Address) })
+	// The second run's program exits by itself. The restart and the cleanup follow
+	// the third run's process.
+	relaunch(second, func() {
+		if err := os.WriteFile(exitNow, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	c.mustRun("server", "stop")
 	c.mustRun("server", "start")
 	after := poll(neverRelaunchedWhileAlive, func(res RemoteResult) bool { return res.State != StateUnknown })
-	t.Logf("after the restart: state %v (%s), verdict %v, first launch process alive: %v", after.State, after.Reason, after.Verdict, stillAlive())
+	t.Logf("after the restart: state %v (%s), verdict %v, latest launch process alive: %v", after.State, after.Reason, after.Verdict, stillAlive())
 	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n > 1 {
 		t.Errorf("live terminals named %s = %d after the restart, want at most one", rcHerdrRefineTerminal, n)
 	}
@@ -633,9 +673,21 @@ func (c *coreOnly) record() string {
 	return string(data)
 }
 
-// A run whose program exited is never active. While Core still lists its finished
-// terminal the pinned behavior is unknown, and `herdr-core rm` lets the next call
-// launch again. #2028 will allow that relaunch directly, so it is accepted too.
+// requireRelaunch asserts that res launched a new run after first's finished one,
+// and that it is the only live terminal of that name.
+func (c *coreOnly) requireRelaunch(res, first coreOnlyResult) {
+	c.t.Helper()
+	if res.State != "launched" || res.Previous != PreviousFinished || res.LaunchID == first.LaunchID {
+		c.t.Fatalf("result = %+v, want a new run launched after a finished one", res)
+	}
+	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 {
+		c.t.Errorf("live terminals named %s = %d, want the one relaunch", rcHerdrRefineTerminal, n)
+	}
+}
+
+// A run whose program exited is never active. Core still lists its finished
+// terminal, and with its process gone that proves the exit: the next call launches
+// again without a `herdr-core rm` (#2028).
 func TestHerdrCoreOnlyProcessExit(t *testing.T) {
 	c := newCoreOnly(t)
 	first, _, gone := c.launch()
@@ -654,27 +706,7 @@ func TestHerdrCoreOnlyProcessExit(t *testing.T) {
 	term, ok := c.terminal(address)
 	t.Logf("after the exit: get %s = %+v (ok %v)", address, term, ok)
 
-	before := c.record()
-	res := c.call()
-	t.Logf("after the exit: state %s, previous %s, verdict %s", res.State, res.Previous, res.Verdict)
-	switch res.State {
-	case "unknown":
-		c.requireRun(res, first, "unknown")
-		if c.record() != before {
-			t.Error("an unknown result changed the run record")
-		}
-		c.mustRun("rm", address)
-		res = c.call()
-	case "launched":
-	default:
-		t.Fatalf("result after the exit = %+v, want unknown or a relaunch", res)
-	}
-	if res.State != "launched" || res.Previous != PreviousFinished || res.LaunchID == first.LaunchID {
-		t.Fatalf("result = %+v, want a new run launched after a finished one", res)
-	}
-	if n := c.liveTerminalsNamed(rcHerdrRefineTerminal); n != 1 {
-		t.Errorf("live terminals named %s = %d, want the one relaunch", rcHerdrRefineTerminal, n)
-	}
+	c.requireRelaunch(c.call(), first)
 }
 
 // A Core that does not answer proves nothing: the run is unknown and its record
@@ -709,18 +741,28 @@ func TestHerdrCoreOnlyUnreachableCore(t *testing.T) {
 }
 
 // A stopped server leaves a terminal without `keep` finished, and the next get
-// restarts Core: unknown, with the record unchanged.
+// restarts Core. When Core still reports the run's pid, that is a proven exit and
+// the next call launches again (#2028). Without it nothing is proven: unknown, with
+// the record unchanged.
 func TestHerdrCoreOnlyServerStop(t *testing.T) {
 	c := newCoreOnly(t)
-	first, _, gone := c.launch()
+	first, before, gone := c.launch()
 	record := c.record()
 
 	c.mustRun("server", "stop")
+	var after coreTerminal
 	c.waitFor("the terminal to read finished", func() bool {
-		term, ok := c.terminal(first.Terminal.Address)
-		return ok && term.State == "finished" && gone()
+		var ok bool
+		after, ok = c.terminal(first.Terminal.Address)
+		return ok && after.State == "finished" && gone()
 	})
-	c.requireRun(c.call(), first, "unknown")
+	res := c.call()
+	t.Logf("after the server stop: terminal %+v (was %+v), state %s, previous %s", after, before, res.State, res.Previous)
+	if after.Pid == before.Pid {
+		c.requireRelaunch(res, first)
+		return
+	}
+	c.requireRun(res, first, "unknown")
 	if c.record() != record {
 		t.Error("the run record changed after the server stop")
 	}

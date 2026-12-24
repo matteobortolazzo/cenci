@@ -3,10 +3,12 @@ package main_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -320,6 +322,149 @@ func TestRunHerdrOrdinaryViewerClosedStaysActiveUntilProvenGone(t *testing.T) {
 	}
 	if again, run := w.refineJSON(repo, "42"); again.State != "active" || run.code != 0 || again.LaunchID != res.LaunchID || w.launches() != 2 {
 		t.Errorf("after the relaunch = %+v exit %d with %d launches, want the new run active and no third launch", again, run.code, w.launches())
+	}
+}
+
+// finishedRun is a launched `cenci run implement 42` whose terminal program is a
+// sleep the test owns, so its exit can be proven or withheld (#2028).
+type finishedRun struct {
+	w     *refineWorld
+	repo  string
+	first refineResult
+	// extra are the flags every call of this run adds (--no-sandbox for a host
+	// launch).
+	extra []string
+	// endProgram kills and reaps the terminal's program.
+	endProgram func()
+}
+
+func launchFinishedRun(t *testing.T, host bool) finishedRun {
+	t.Helper()
+	w := newFormWorld(t, "herdr", formOrdinary)
+	w.workflow = "implement"
+	var extra []string
+	if host {
+		exectest.WriteExecutable(t, filepath.Join(w.binDir, "claude"), "#!/bin/sh\nexit 0\n")
+		extra = []string{"--no-sandbox"}
+	}
+	program := exec.Command("sleep", "600")
+	if err := program.Start(); err != nil {
+		t.Fatal(err)
+	}
+	end := func() { _ = program.Process.Kill(); _ = program.Wait() }
+	t.Cleanup(end)
+	// It stays set for the whole test: the first terminal must keep its pid.
+	w.writeCtl("terminal-pid", strconv.Itoa(program.Process.Pid))
+	repo := w.repo("widgets", "acme/widgets")
+
+	first, run := w.refineJSON(repo, "42", extra...)
+
+	requireRefine(t, first, run, "launched", 0)
+	if want := fmt.Sprintf(`"terminalPid":%d`, program.Process.Pid); !strings.Contains(w.recordsText(), want) {
+		t.Fatalf("records:\n%s\nwant evidence of the terminal program (%s)", w.recordsText(), want)
+	}
+	return finishedRun{w: w, repo: repo, first: first, extra: extra, endProgram: end}
+}
+
+// requireRelaunch is a repeat that must start a new run after the finished one.
+func (r finishedRun) requireRelaunch(t *testing.T) {
+	t.Helper()
+	r.w.setIssueState("OPEN")
+
+	res, run := r.w.refineJSON(r.repo, "42", r.extra...)
+
+	requireRefine(t, res, run, "launched", 0)
+	if res.Previous != "finished" || res.Workflow != "implement" || res.LaunchID == r.first.LaunchID {
+		t.Errorf("relaunch = %+v, want an implement run with previous finished and a new launch ID", res)
+	}
+	if n := r.w.launches(); n != 2 {
+		t.Errorf("launches = %d, want 2", n)
+	}
+}
+
+// #2028: Core keeps a finished terminal listed. Once its program and every launch
+// process are gone, the next call launches a new run without any `herdr-core rm`.
+func TestRunHerdrOrdinaryFinishedTerminalWithAProvenExitRelaunches(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		host bool
+	}{{"sandbox", false}, {"--no-sandbox", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := launchFinishedRun(t, tc.host)
+			r.w.writeTerminalFile(r.first, "finished", "")
+			r.endProgram()
+			if !tc.host {
+				r.w.agentExits(r.first.LaunchID)
+			}
+
+			r.requireRelaunch(t)
+		})
+	}
+}
+
+// #2028: a finished terminal whose exit is not proven stays unknown, launches
+// nothing and names `herdr-core rm <address>`; once it is removed and the run's
+// processes are gone, the next call launches.
+func TestRunHerdrOrdinaryFinishedTerminalWithoutAProvenExitIsUnknown(t *testing.T) {
+	const (
+		unproven = "the run's Herdr terminal finished but its exit cannot be proven"
+		remain   = "the terminal finished but launch processes may remain"
+	)
+	for _, tc := range []struct {
+		name, reason string
+		host         bool
+		// programEnds and agentEnds say which half of the proof the run has.
+		programEnds, agentEnds bool
+	}{
+		{"sandbox, terminal program alive", unproven, false, false, true},
+		{"sandbox, launch process alive", remain, false, true, false},
+		{"--no-sandbox, terminal program alive", unproven, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := launchFinishedRun(t, tc.host)
+			w := r.w
+			w.writeTerminalFile(r.first, "finished", "")
+			if tc.programEnds {
+				r.endProgram()
+			}
+			if tc.agentEnds {
+				w.agentExits(r.first.LaunchID)
+			}
+			recordBefore := w.recordsText()
+			remove := "herdr-core rm " + r.first.Terminal.Address
+
+			res, run := w.refineJSON(r.repo, "42", r.extra...)
+
+			requireRefine(t, res, run, "unknown", 1)
+			if res.Verdict != "unknown" || res.Recovery == nil || !strings.Contains(*res.Recovery, remove) {
+				got := "null"
+				if res.Recovery != nil {
+					got = *res.Recovery
+				}
+				t.Errorf("verdict %q, recovery %q; want unknown and a line with %q", res.Verdict, got, remove)
+			}
+
+			human := w.refine(r.repo, "42", r.extra...)
+
+			_, recovery, found := strings.Cut(human.stderr, "\nrecovery: ")
+			if human.code != 1 || human.stdout != "" || !strings.HasPrefix(human.stderr, "cenci run: unknown: "+tc.reason+"\n") ||
+				!found || !strings.Contains(recovery, remove) {
+				t.Errorf("human output = exit %d, stdout %q, stderr %q; want exit 1, the reason %q and a recovery line with %q on stderr", human.code, human.stdout, human.stderr, tc.reason, remove)
+			}
+			if n := w.launches(); n != 1 {
+				t.Errorf("launches = %d, want 1: nothing launches on unknown", n)
+			}
+			if got := w.recordsText(); got != recordBefore {
+				t.Errorf("the record changed:\n%s\nwas:\n%s", got, recordBefore)
+			}
+
+			w.writeTerminalFile(r.first, "gone", "") // herdr-core rm
+			r.endProgram()
+			if !tc.agentEnds && w.processCarries(r.first.LaunchID) {
+				w.agentExits(r.first.LaunchID)
+			}
+			r.requireRelaunch(t)
+		})
 	}
 }
 

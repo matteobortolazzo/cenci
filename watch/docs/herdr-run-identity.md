@@ -94,12 +94,16 @@ both, so a result nothing filled in claims nothing.
   the recorded terminal process's environment (unreadable on macOS, so a host launch
   there is never verified).
 
-`exited` needs both the terminal proven gone (Core reports no such terminal, or the
-address now has another name or `created_ms`) and every process of the launch proven
-gone. A host launch with empty evidence can never prove that. An unreadable probe
-never proves anything. The fleet store (`NewForFleet`) also accepts a `finished`
-terminal as `exited` when it has the same identity, its host process is gone and the
-sandbox holds no process of the launch.
+`exited` needs every process of the launch proven gone and one of these:
+
+- the terminal is proven gone: Core reports no such terminal, or the address now has
+  another name or `created_ms`;
+- Core still lists the run's own terminal as `finished`, with the recorded address,
+  name, `created_ms` and `pid`, and the recorded terminal process is proven gone. The
+  `finished` state alone proves nothing.
+
+A host launch with empty evidence can never prove an exit. An unreadable probe never
+proves anything. The rule is the same for the fleet store (`NewForFleet`).
 
 A `reserved` record is `starting` while its launcher is alive. After the launcher
 died it is `exited` only when no terminal of that name exists, and `unknown`
@@ -119,18 +123,15 @@ on a newer Core.
 
 | Event | What Core does | What cenci says |
 |---|---|---|
-| The program exits | The terminal stays listed as `finished` | `unknown`, record unchanged. After `herdr-core rm <address>` the next call is `launched` with `previous: finished`. The generic recovery line does not name that command |
+| The program exits | The terminal stays listed as `finished` | `launched` with `previous: finished` once the exit is proven; no `herdr-core rm` is needed. Until then `unknown`, record unchanged, with a recovery line that names `herdr-core rm <address>` |
 | `get` cannot reach Core (`HC_SOCKET` names a missing socket) | `get` exits 5, kind `unavailable` | `unknown`, record kept. `active` again once Core answers |
-| `server stop` | A later `get` restarts Core by itself, so it does not make Core unreachable. A terminal without `keep` reads `finished` | As for an exited program |
+| `server stop` | A later `get` restarts Core by itself, so it does not make Core unreachable. A terminal without `keep` reads `finished` | As for an exited program while Core still reports the recorded `pid`; otherwise `unknown`, record unchanged |
 | `server stop` and `server start` with `keep` set | Same address, name and `created_ms`, a new pid running `/bin/sh` | `unknown`, no second launch |
 | An attached operator hangs up | Same pid, still `live` | `active`, `verified` |
 | A second `run` with a live terminal's `--name` | Refused | The launch is refused |
 
 Right after `server start`, a kept terminal briefly reads `state: live`, `pid: null`,
 `reason: server_stop` with the old argv. **`live` alone is not proof** of anything.
-
-Issue #2028 is open and will change the rule for a `finished` terminal. The table
-describes current behavior.
 
 ## What each consumer must do
 
