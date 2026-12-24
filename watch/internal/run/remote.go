@@ -303,7 +303,7 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 			return res, false, nil
 		}
 	default:
-		return r.unknown(look.Reason, look.Record), false, nil
+		return r.unknownFrom(look), false, nil
 	}
 
 	newID := r.opts.Refine.NewLaunchID
@@ -340,7 +340,7 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	case refinerun.Active:
 		return r.fromRecord(StateActive, reserved), false, nil
 	}
-	return r.unknown(reserved.Reason, reserved.Record), false, nil
+	return r.unknownFrom(reserved), false, nil
 }
 
 // ledgerUnreadableReason is the fixed reason of an unreadable capacity ledger.
@@ -504,6 +504,18 @@ func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
 	res.Terminal = recordTerminal(rec, r.backend, r.name)
 	recovery := fmt.Sprintf("close the terminal named %q (the tmux window or the Herdr terminal) or wait for the backend to answer, then run this command again", res.Terminal.Name)
 	res.Recovery = &recovery
+	return res
+}
+
+// unknownFrom is unknown for a store result. When the run's own terminal has
+// finished but its exit is not proven, the recovery line names the command that
+// removes that terminal; cenci never removes it itself.
+func (r *remoteRun) unknownFrom(found refinerun.Result) RemoteResult {
+	res := r.unknown(found.Reason, found.Record)
+	if found.FinishedUnproven() && res.Terminal.Address != "" {
+		recovery := fmt.Sprintf("the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s, then run this command again", res.Terminal.Name, res.Terminal.Address)
+		res.Recovery = &recovery
+	}
 	return res
 }
 

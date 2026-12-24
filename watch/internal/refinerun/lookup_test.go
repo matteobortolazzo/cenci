@@ -704,6 +704,16 @@ func TestLookup_VerifiedHerdrEvidenceMatrix(t *testing.T) {
 		return with(func(w *world) { w.envCarries = true; f(w) })
 	}
 	otherInstance := "778:8000@" + testBootID
+	// finished is a run whose program ended and whose terminal Core still lists
+	// (#2028): the recorded host process and the launch processes are gone, then f
+	// perturbs one piece of that proof.
+	finished := func(f func(*world)) world {
+		return with(func(w *world) {
+			w.term.State, w.envGone, w.procs = "finished", true, 0
+			f(w)
+		})
+	}
+	reusedPID := func(w *world) { w.envGone, w.host.Start = false, "9001@"+testBootID }
 	cases := []struct {
 		name  string
 		host  bool // a host launch: no container, the launch ID is read from the terminal process
@@ -764,6 +774,23 @@ func TestLookup_VerifiedHerdrEvidenceMatrix(t *testing.T) {
 		{"host launch: address reused by another name, terminal process gone, the environment unproven", true, with(func(w *world) { w.term.Name = "7-refine"; w.host = HostState{Gone: true} }), Unknown, VerdictUnknown},
 		{"host launch: address reused by another name, the recorded process still carries the launch ID", true, hostWith(func(w *world) { w.term.Name = "7-refine"; w.host = HostState{Gone: true} }), Unknown, VerdictUnknown},
 		{"host launch: same name and created_ms, terminal process gone, the environment proves it", true, with(func(w *world) { w.envGone = true }), Unknown, VerdictUnknown},
+		// A retained finished terminal (#2028): the state alone proves nothing, the
+		// recorded host process and every launch process must be proven gone.
+		{"finished terminal, host process and launch processes gone", false, finished(func(*world) {}), Exited, VerdictExited},
+		{"finished terminal, a process still carries the launch ID", false, finished(func(w *world) { w.procs = 1 }), Unknown, VerdictUnknown},
+		{"finished terminal, launch processes unreadable", false, finished(func(w *world) { w.procsErr = sandbox.ErrUnreadableProcesses }), Unknown, VerdictUnknown},
+		{"finished terminal, process probe failed and the container is still listed", false, finished(func(w *world) { w.procsErr = errUnreadable; w.running = []string{testContainer} }), Unknown, VerdictUnknown},
+		{"finished terminal, host process alive", false, finished(func(w *world) { w.envGone = false }), Unknown, VerdictUnknown},
+		{"finished terminal, host process unreadable", false, finished(func(w *world) { w.envGone, w.host = false, HostState{} }), Unknown, VerdictUnknown},
+		{"finished terminal, host pid reused", false, finished(reusedPID), Unknown, VerdictUnknown},
+		{"live terminal, everything gone", false, finished(func(w *world) { w.term.State = "live" }), Unknown, VerdictUnknown},
+		{"lost terminal, everything gone", false, finished(func(w *world) { w.term.State = "lost" }), Unknown, VerdictUnknown},
+		{"host launch: finished terminal, the recorded process proven gone", true, finished(func(*world) {}), Exited, VerdictExited},
+		{"host launch: finished terminal, the recorded process alive", true, finished(func(w *world) { w.envGone, w.envCarries = false, true }), Unknown, VerdictUnknown},
+		{"host launch: finished terminal, the recorded process unreadable", true, finished(func(w *world) { w.envGone, w.host = false, HostState{} }), Unknown, VerdictUnknown},
+		{"host launch: finished terminal, the recorded pid reused", true, finished(reusedPID), Unknown, VerdictUnknown},
+		{"host launch: live terminal, everything gone", true, finished(func(w *world) { w.term.State = "live" }), Unknown, VerdictUnknown},
+		{"host launch: lost terminal, everything gone", true, finished(func(w *world) { w.term.State = "lost" }), Unknown, VerdictUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -807,6 +834,49 @@ func TestLookup_VerifiedHerdrEvidenceMatrix(t *testing.T) {
 				t.Errorf("Reserve made %d Core gets; want exactly 1", *gets)
 			}
 			assertUnchanged(t, path, before)
+		})
+	}
+}
+
+// FinishedUnproven is how cenci run picks the recovery line that names
+// `herdr-core rm` (#2028): true only for an Unknown about the run's own finished
+// terminal, never for another terminal or any other unknown.
+func TestResult_FinishedUnprovenOnlyForTheRunsOwnFinishedTerminal(t *testing.T) {
+	const (
+		unprovenExit = "the run's Herdr terminal finished but its exit cannot be proven"
+		procsRemain  = "the terminal finished but launch processes may remain"
+	)
+	finished := modified(healthyWorld(), func(w *world) { w.term.State = "finished" })
+	gone := func(w *world) { w.term.State, w.envGone, w.procs = "finished", true, 0 }
+	cases := []struct {
+		name  string
+		atRun world // what Confirm sees; the zero world records no evidence
+		check world
+		want  string // the reason of a true result; "" for a false one
+	}{
+		{"finished, host process alive", healthyWorld(), finished, unprovenExit},
+		{"finished, another pid", healthyWorld(), modified(healthyWorld(), func(w *world) { gone(w); w.term.Pid++ }), unprovenExit},
+		{"finished, no recorded evidence", world{}, finished, unprovenExit},
+		{"finished, launch processes remain", healthyWorld(), modified(healthyWorld(), func(w *world) { gone(w); w.procs = 1 }), procsRemain},
+		{"finished, no recorded evidence, another name", world{}, modified(finished, func(w *world) { w.term.Name = "7-refine" }), ""},
+		{"finished, another name, processes alive", healthyWorld(), modified(finished, func(w *world) { w.term.Name = "7-refine" }), ""},
+		{"finished, another created_ms, processes alive", healthyWorld(), modified(finished, func(w *world) { w.term.CreatedMs++ }), ""},
+		{"finished and proven exited", healthyWorld(), modified(healthyWorld(), gone), ""},
+		{"live terminal, no process", healthyWorld(), modified(healthyWorld(), func(w *world) { w.procs = 0 }), ""},
+		{"Core unreachable", healthyWorld(), modified(finished, func(w *world) { w.core = herdr.Unreachable }), ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := herdrRun(t, tc.atRun, tc.check, containerPlacement)
+
+			res, err := s.Lookup(context.Background(), testKey())
+
+			if err != nil || res.FinishedUnproven() != (tc.want != "") {
+				t.Fatalf("Lookup = %v (%q), %v; FinishedUnproven = %v, want %v", res.State, res.Reason, err, res.FinishedUnproven(), tc.want != "")
+			}
+			if tc.want != "" && (res.State != Unknown || res.Reason != tc.want) {
+				t.Errorf("Lookup = %v (%q); want unknown (%q)", res.State, res.Reason, tc.want)
+			}
 		})
 	}
 }
@@ -947,6 +1017,9 @@ func TestLookup_RunWithoutEvidenceIsNeverVerifiedAndAHostLaunchNeverExits(t *tes
 		{"host launch, terminal absent, environment reader says gone", hostPlacement, modified(healthyWorld(), func(w *world) { w.core = herdr.Absent; w.envGone = true }), Unknown},
 		{"host launch, terminal absent, environment unreadable", hostPlacement, modified(healthyWorld(), func(w *world) { w.core = herdr.Absent }), Unknown},
 		{"host launch, Core matches, environment carries the ID", hostPlacement, modified(healthyWorld(), func(w *world) { w.envCarries = true }), Unknown},
+		// #2028: a finished terminal proves nothing for a run with no evidence.
+		{"container launch, finished terminal, no process", containerPlacement, modified(healthyWorld(), func(w *world) { w.term.State, w.envGone, w.procs = "finished", true, 0 }), Unknown},
+		{"host launch, finished terminal, environment reader says gone", hostPlacement, modified(healthyWorld(), func(w *world) { w.term.State, w.envGone = "finished", true }), Unknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -971,6 +1044,9 @@ func TestLookup_RunWithoutEvidenceIsNeverVerifiedAndAHostLaunchNeverExits(t *tes
 				t.Fatalf("Lookup = %v/%v (%q), %v; want %v and never verified", res.State, res.Verdict, res.Reason, err, tc.want)
 			}
 			assertFixedReason(t, res.Reason)
+			if tc.check.term.State == "finished" && res.Reason != "the run's Herdr terminal finished but its exit cannot be proven" {
+				t.Errorf("reason = %q; want the unproven finished terminal's own", res.Reason)
+			}
 			if tc.placement.Container == "" && envCalls != 0 {
 				t.Errorf("the environment of a host launch with no recorded process was read %d times", envCalls)
 			}

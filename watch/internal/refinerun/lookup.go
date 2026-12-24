@@ -269,7 +269,8 @@ const (
 
 // classify judges a validated record. Exited, the one verdict that deletes the
 // record, needs the window, pane or address proven absent (or the pane proven
-// to carry another launch ID) and the launch's processes proven dead. Every
+// to carry another launch ID, or the address to hold another terminal or the
+// run's own finished one) and the launch's processes proven dead. Every
 // unreadable probe is Unknown. Reasons are fixed strings: no probe output and
 // no recorded value reaches them.
 func (s *Store) classify(ctx context.Context, rec Record) (State, string) {
@@ -300,7 +301,17 @@ const (
 	// reasonKeptShell is a kept shell or a sandboxed run that is still starting;
 	// the probes cannot tell them apart.
 	reasonKeptShell = "the run's Herdr terminal matches but no process carries its launch ID"
+	// reasonFinishedUnproven and reasonFinishedProcs are the two Unknowns about
+	// the run's own finished terminal (Result.FinishedUnproven).
+	reasonFinishedUnproven = "the run's Herdr terminal finished but its exit cannot be proven"
+	reasonFinishedProcs    = "the terminal finished but launch processes may remain"
 )
+
+// FinishedUnproven reports an Unknown about the run's own terminal, which Core
+// still lists as finished, so a caller can name the command that removes it.
+func (r Result) FinishedUnproven() bool {
+	return r.State == Unknown && (r.Reason == reasonFinishedUnproven || r.Reason == reasonFinishedProcs)
+}
 
 // classifyVerified judges a schema 3 confirmed Herdr run with ONE Core get (the
 // Terminal seam) and the host and launch-process evidence recorded at Confirm.
@@ -312,13 +323,16 @@ const (
 // alone, so it holds even when the recorded terminal process is gone or
 // reparented and reads with no Core instance) and every process of the launch
 // proven gone: a container probe finding none, or for a host launch the recorded
-// terminal process gone. Every other outcome, and a run that recorded no
-// evidence unless its container proves it dead, is Unknown. The same name and
-// created_ms with an unreadable instance or a gone process is Unknown, never
+// terminal process gone. Core can also retain a finished terminal after its
+// program exits: that is Exited only with the recorded address, name, created_ms
+// and pid, a host process proven gone and every process of the launch proven
+// gone; the finished state alone proves nothing. Every other outcome is Unknown.
+// A run that recorded no evidence cannot tell a replaced terminal apart, so it is
+// Exited only when its terminal is Absent and its container proves every process
+// of the launch gone. Outside the finished case, the same name
+// and created_ms with an unreadable instance or a gone process is Unknown, never
 // Exited. A reused pid alone never revokes anything, and an unreadable process
-// never proves an exit. For fleet runs Core can retain a finished terminal
-// after its program exits. That case needs a matching identity, a proven dead
-// host process and an empty launch probe in the sandbox.
+// never proves an exit.
 func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string) {
 	term, res := s.seams.Terminal(ctx, rec.Address)
 	if res == herdr.Unreachable {
@@ -351,16 +365,18 @@ func (s *Store) classifyVerified(ctx context.Context, rec Record) (State, string
 			return Unknown, "a process carries the run's launch ID but its Herdr terminal is gone or replaced"
 		}
 		return Unknown, "the run's Herdr terminal is gone or replaced but its launch processes cannot be proven gone"
-	case res == herdr.Present && ev.empty():
-		return Unknown, reasonNoEvidence
-	case s.fleet && res == herdr.Present && term.State == "finished" && term.Address == rec.Address &&
-		term.Pid == ev.pid && host.Gone && rec.Container != "":
-		// Different names or creation times already took the replacement
-		// branch above. A retained terminal is not an exit on its own.
+	case res == herdr.Present && term.State == "finished" && term.Address == rec.Address && term.Name == rec.Name:
+		// With evidence, another created_ms already took the replacement branch
+		// above. A retained terminal is not an exit on its own.
+		if ev.empty() || term.Pid != ev.pid || !host.Gone {
+			return Unknown, reasonFinishedUnproven
+		}
 		if s.launchProcs(ctx, rec) == no {
 			return Exited, "the terminal program finished and all launch processes are gone"
 		}
-		return Unknown, "the terminal finished but launch processes may remain"
+		return Unknown, reasonFinishedProcs
+	case res == herdr.Present && ev.empty():
+		return Unknown, reasonNoEvidence
 	case seen != herdr.VerifyVerified:
 		return Unknown, reasonUnverified
 	case host.Gone || host.Start != ev.start:

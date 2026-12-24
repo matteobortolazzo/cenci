@@ -95,9 +95,9 @@ What the state line means:
 
 - **`active`.** The run is working: Herdr Core still has the recorded terminal, its process is unchanged and the agent process carries the run's launch ID. Nothing was launched and no ticket outcome was read. Closing the phone viewer leaves it `active`. Exit status 0.
 - **`starting`.** The run is reserved or launched but not proven working yet. Nothing new was launched. Until its terminal address is recorded, the `reopen:` line gives only `open the terminal "<name>" in Herdr Mobile (Inbox or Search)`, with no attach command. Exit status 0.
-- **`unknown`.** cenci cannot prove the state (Core unreachable, the address now names another terminal, the Core instance changed, or a host launch with no process evidence). Nothing is launched and the record is kept, so a second interview cannot start. The `recovery:` line on stderr says which terminal to close or to wait for, then run the command again. Exit status 1.
+- **`unknown`.** cenci cannot prove the state (Core unreachable, the address now names another terminal, the Core instance changed, or a host launch with no process evidence). Nothing is launched and the record is kept, so a second interview cannot start. The `recovery:` line on stderr says which terminal to close or to wait for, then run the command again. When the run's own terminal has finished but its exit is not proven, that line says to run the command again and, if it is still `unknown`, to remove the finished terminal with `herdr-core rm <address>`. Exit status 1.
 
-A new terminal starts only after the old terminal and every process of its launch are proven gone.
+A new terminal starts once the old one is gone or finished and every process of its launch is proven gone.
 
 The same facts are available as one JSON object with `cenci run refine <n> --json` (`requestedBy` is `none` and `sessionName` is empty for an ordinary run, and `verdict` says what the evidence proves). See [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The first launch spawns one terminal and a reopen of an active run spawns none; see [first launch vs reopen](claude-pilot-evidence.md#first-launch-vs-reopen).
 

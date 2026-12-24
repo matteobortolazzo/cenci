@@ -517,8 +517,10 @@ refinement to implementation. Finish any required planning and approval on
 that checkout first. `release` forgets the pin only when idle or after
 verifying exit. It leaves the worker's checkout and worktrees intact.
 Core can retain a finished terminal in its history. Fleet frees that slot
-when the terminal identity matches, the host process is gone and the sandbox
-has no process carrying that launch ID. A kept shell or an unreadable
+under the same finished-terminal rule as `cenci run` (see **Herdr evidence**
+below): the terminal identity matches, the recorded host process is gone and
+no process of the launch remains. This also covers a host launch, where the
+recorded process being gone is that proof. A kept shell or an unreadable
 process check leaves the assignment in place.
 
 If a connection drops or a launch reply is lost, the controller retains
@@ -706,19 +708,22 @@ for a sandbox run, the launch kill returned success; this does not prove the pro
 exited), `refused` (the handle or the run is not one `stop` acts on: a tmux run, a
 run written by an older release, a run with no confirmed terminal, or an `exited` or
 `starting` run, which includes the case where Core shows another terminal at the
-address and the launch processes are proven gone; nothing was signaled) or
+address and the launch processes are proven gone, and the case where the run's own
+terminal is `finished` with a proven exit; nothing was signaled) or
 `unknown` (the run could not be verified, for example because the Core endpoint
-cannot be resolved, Core is unreachable, or Core shows another terminal at the
-address while the launch processes are not proven gone; or more than
+cannot be resolved, Core is unreachable, Core shows another terminal at the
+address while the launch processes are not proven gone, or the run's own terminal
+is `finished` but its exit is not proven; or more than
 500ms passed from the start of the final Core read to the end of the last check, so
 the observation was too old; or the
 kill failed or timed out, or the launch kill failed after the terminal kill; the run
 may still be running). Nothing is signaled before every check passes. `stop` never
 deletes the record and never touches the capacity ledger: the next `cenci run` or
 lookup deletes the record once a later check proves the exit. Core keeps a killed
-terminal as `finished`, and until it is removed the run usually reads `unknown` and
-the same `cenci run` launches nothing (#2028): remove it with
-`herdr-core rm <address>`, using the address from `cenci runs inspect <handle>`. If
+terminal listed as `finished`. Once its exit is proven (see **Herdr evidence**
+below), the run reads `exited` and the same `cenci run` launches a new one; until
+then it reads `unknown` (see **`unknown`: close the terminal or wait, then
+re-run** below). If
 the launch kill fails or Core ended the terminal anyway, the launch watchdog and
 `cenci sandbox reap-orphans` remain the backstop. If the output cannot be written
 after a `stopped` outcome, the exit is still `1` and the one stderr line says the
@@ -1134,13 +1139,21 @@ supply. Every later call makes one `herdr-core get` and one host read and report
 `active` only when everything matches. If any of those reads fails when the launch is
 confirmed, the run is still recorded but with no evidence, and cenci never reports it
 `active` afterwards: a repeat call reports `unknown` (exit `1`) instead, and it is
-`finished` only when its sandbox container proves nothing of the launch remains. A
+`finished` only when its terminal is gone (Core reports no such terminal; with no
+evidence, a replaced terminal cannot be told apart) and its sandbox container
+proves nothing of the launch remains. A
 record is judged `finished` (deleted) on Herdr only when the terminal is proven gone
 (Core reports no such terminal, or the recorded address now names a terminal with
 another name or creation time, which is read from Core's reply alone and so holds
 even when the recorded terminal process is gone) and no process carries the launch ID: for a sandboxed launch the container probe finds
 none, and for a launch with no container (a host launch) the recorded terminal
-process is itself gone, for example after a host restart changed the boot. A reading
+process is itself gone, for example after a host restart changed the boot. The
+one other case is a finished terminal that Core still lists: the record is judged
+`finished` when that terminal's state is `finished`, its address, name, creation
+time and process id are the recorded ones, the recorded terminal process is proven
+gone and no process of the launch remains, by the same two checks. As above, child
+processes of a host launch that outlive the recorded process are not detected. The
+`finished` terminal state alone never proves an exit. A reading
 that cannot be completed never proves an exit, and a host launch whose evidence is
 empty can never prove one: it stays `unknown` until you close its terminal and remove
 its record as described under **Recovering an unreadable record file**. A recycled
@@ -1286,6 +1299,21 @@ the command again. There is deliberately no release flag. A refusal for legacy t
 work has its own recovery line: see
 [Draining legacy tmux runs](#draining-legacy-tmux-runs).
 
+When Herdr Core still lists the run's own terminal as `finished` but its exit is
+not proven, there is nothing to close. The reason is `the run's Herdr terminal
+finished but its exit cannot be proven` or `the terminal finished but launch
+processes may remain`, and the `recovery` line reads: `the terminal named
+"<terminal name>" has finished but its run is not proven over: run this command
+again, and if it is still unknown remove the finished terminal with herdr-core rm
+<address>, then run this command again`. A first repeat often succeeds, because
+the launch watchdog stops leftover sandbox processes within seconds. `herdr-core
+rm <address>` removes the terminal, not the processes, so it does not help while
+launch processes remain or cannot be read; for a sandbox launch, `cenci sandbox
+reap-orphans` clears leftover processes. It also does not help for a host launch
+that recorded no evidence when it was confirmed, which can never prove an exit:
+see **Recovering an unreadable record file** below. cenci never removes the
+terminal itself.
+
 When this run's reservation was no longer held before this call could confirm it
 (for example another launch replaced it; the store refuses a confirm that does not
 present the record's host-private generation), the terminal this call opened is
@@ -1302,8 +1330,11 @@ untracked.
 
 **Retry after a run ended.** When the recorded run is gone (its pane or terminal
 is gone or carries a different launch ID, and no process carries the recorded
-launch ID), the next call deletes the record, reads the issue's open or closed
-state from GitHub and launches a new run. It reports `state: launched`,
+launch ID), or Herdr Core still lists its terminal as `finished` and its exit is
+proven (see **Herdr evidence** above), the next call deletes the record, reads the
+issue's open or closed state from GitHub and launches a new run. A finished
+terminal stays listed in Core and does not block the new one. The call reports
+`state: launched`,
 `previous: finished` and `ticketState: open` or `closed`. For a refine run, the
 new session's refine pre-flight then applies the normal re-refinement confirmation, so a closed
 or already refined ticket is confirmed with you there. If the issue's state

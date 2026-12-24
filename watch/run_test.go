@@ -1006,20 +1006,25 @@ printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"n42":{"__type
 // --name and the launch-ID positional of the launcher script, and refuses (exit 1,
 // nothing created) a non-empty --name a live terminal already holds, as Core's
 // documented "unique among live terminals" rule says (#1669); a terminal marked
-// gone no longer holds its name. `get` resolves an address or a terminal name
+// gone no longer holds its name. A terminal marked finished is still listed, in
+// state finished, but no longer holds its name either (#2028); gone wins over
+// finished. `get` resolves an address or a terminal name
 // (Present, Absent as exit 3, Unreachable as exit 9). The calling app terminal
 // (#1778, address tcaller) answers with the verbatim reply in ctl/caller-reply.
 // ctl/terminal-pid replaces the pid every terminal reports (#1743).
 const refineFakeHerdrCore = `#!/bin/sh
 printf '%s\000' "$#" "$@" >> @LOG@
 S=@FAKE@; C=@CTL@
-# emit prints the Core-owned fields of a live terminal (#1799): its address, name,
+# emit prints the Core-owned fields of a terminal (#1799): its address, name,
 # pid (the test process, from $FAKE_TERMINAL_PID, so the host evidence reads a real
-# live process, unless ctl/terminal-pid names another), created_ms (n*1000) and state.
+# live process, unless ctl/terminal-pid names another), created_ms (n*1000) and
+# state (finished when the terminal directory holds a finished file, else live).
 emit() {
   pid=$FAKE_TERMINAL_PID
   if [ -e "$C/terminal-pid" ]; then pid=$(cat "$C/terminal-pid"); fi
-  printf '{"address":"t%s","name":"%s","pid":%s,"created_ms":%s,"state":"live"}\n' "$2" "$(cat "$1/name")" "$pid" "$(($2*1000))"
+  state=live
+  if [ -e "$1/finished" ]; then state=finished; fi
+  printf '{"address":"t%s","name":"%s","pid":%s,"created_ms":%s,"state":"%s"}\n' "$2" "$(cat "$1/name")" "$pid" "$(($2*1000))" "$state"
 }
 case "$1" in
 get)
@@ -1055,6 +1060,7 @@ get)
     for d in "$S"/term.*; do
       [ -d "$d" ] || continue
       [ -e "$d/gone" ] && continue
+      [ -e "$d/finished" ] && continue
       if [ "$(cat "$d/name")" = "$name" ]; then echo "herdr-core: terminal name already in use: $name" >&2; exit 1; fi
     done
   fi
@@ -2107,8 +2113,9 @@ func TestRunRemoteControlPhoneDisconnectStaysActive(t *testing.T) {
 // --- #1743: ordinary launches on Herdr Core, --json for every tracked run ---
 
 // writeTerminalFile sets one file of the fake terminal a result names: name (the
-// terminal Core now reports at the address), gone (the terminal ended) or launch (the
-// launch ID a tmux pane now carries).
+// terminal Core now reports at the address), gone (the terminal ended), finished (its
+// program ended and Herdr Core still lists it) or launch (the launch ID a tmux pane
+// now carries).
 func (w *refineWorld) writeTerminalFile(res refineResult, file, content string) {
 	w.t.Helper()
 	if err := os.WriteFile(filepath.Join(w.terminalDir(res), file), []byte(content), 0o644); err != nil {

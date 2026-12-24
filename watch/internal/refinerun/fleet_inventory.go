@@ -14,9 +14,9 @@ const InventoryLimit = 1024
 
 var errRecordChanged = errors.New(reasonChanged)
 
-// NewForFleet applies the fleet's exit rules to both read-only probes and
-// the launcher's final Lookup and Reserve. Ordinary local runs keep their
-// existing recovery rules.
+// NewForFleet applies the fleet's one extra rule to both read-only probes and
+// the launcher's final Lookup and Reserve: an unconfirmed reservation whose
+// launcher died is never released. Every other rule is New's.
 func NewForFleet(dir string, opts Options) *Store {
 	s := New(dir, opts)
 	s.fleet = true

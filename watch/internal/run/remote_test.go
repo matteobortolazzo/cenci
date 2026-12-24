@@ -67,7 +67,13 @@ type rcWorld struct {
 	terminalName string
 	// reusedBy, when set, is the name of another terminal that now holds every
 	// recorded Herdr address (Core reuses an address once its terminal is gone).
-	reusedBy        string
+	reusedBy string
+	// finished makes Core keep listing the recorded Herdr terminal in state
+	// finished (#2028), hostGone makes its recorded host process read as gone, and
+	// coreDown makes Core unreadable. None of them applies to the Confirm of a
+	// launch, which would then record no evidence.
+	finished, hostGone, coreDown bool
+
 	issued          []string
 	placementCalls  int
 	placementAgents []string
@@ -166,18 +172,29 @@ func newRCStateWorld(t *testing.T) *rcWorld {
 		// same readings at Confirm and at every later check, so a Herdr run is
 		// confirmed with evidence and a repeat call verifies it with no real Core.
 		Terminal: func(_ context.Context, address string) (herdr.Terminal, herdr.Result) {
-			if w.reusedBy != "" && !w.hasReservation() {
-				return herdr.Terminal{Address: address, Name: w.reusedBy, CreatedMs: rcCreatedMs + 1, Pid: rcTerminalPid + 1, State: "live"}, herdr.Present
-			}
 			// Confirm reads Core right after the launch, while the record is still the
 			// reservation: the terminal Core just created is live whatever the world
 			// says about a later check.
-			if !w.live && !w.paneOnly && !w.hasReservation() {
+			confirming := w.hasReservation()
+			if w.coreDown && !confirming {
+				return herdr.Terminal{}, herdr.Unreachable
+			}
+			state := "live"
+			if w.finished && !confirming {
+				state = "finished"
+			}
+			if w.reusedBy != "" && !confirming {
+				return herdr.Terminal{Address: address, Name: w.reusedBy, CreatedMs: rcCreatedMs + 1, Pid: rcTerminalPid + 1, State: state}, herdr.Present
+			}
+			if !w.live && !w.paneOnly && !w.finished && !confirming {
 				return herdr.Terminal{}, herdr.Absent
 			}
-			return herdr.Terminal{Address: address, Name: w.terminalName, CreatedMs: rcCreatedMs, Pid: rcTerminalPid, State: "live"}, herdr.Present
+			return herdr.Terminal{Address: address, Name: w.terminalName, CreatedMs: rcCreatedMs, Pid: rcTerminalPid, State: state}, herdr.Present
 		},
 		HostProcess: func(int) refinerun.HostState {
+			if w.hostGone && !w.hasReservation() {
+				return refinerun.HostState{Gone: true}
+			}
 			return refinerun.HostState{Start: rcTerminalStart, Instance: rcCoreInstance}
 		},
 	}})
@@ -2169,6 +2186,134 @@ func TestRemoteHerdrReusedAddressNeverAttachesToAnotherTerminal(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// --- #2028: a finished terminal Core still lists --------------------------------
+
+// rcFinishedRecovery is the recovery line of a finished terminal whose run is not
+// proven over, the only line that names `herdr-core rm`.
+const rcFinishedRecovery = "the terminal named %q has finished but its run is not proven over: run this command again, and if it is still unknown remove the finished terminal with herdr-core rm %s, then run this command again"
+
+// lookupFreshStore is the real store whose Lookup sees no record, so admission
+// reaches the record through Reserve.
+type lookupFreshStore struct{ *refinerun.Store }
+
+func (lookupFreshStore) Lookup(context.Context, refinerun.Key) (refinerun.Result, error) {
+	return refinerun.Result{State: refinerun.Fresh}, nil
+}
+
+func TestRemoteHerdrFinishedTerminalWithAProvenExitRelaunches(t *testing.T) {
+	for _, ordinary := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ordinary=%v", ordinary), func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = ordinary
+			first := h.mustRun()
+			h.finished, h.hostGone = true, true
+
+			res := h.mustRun()
+
+			requireState(t, res, StateLaunched)
+			if res.Previous != PreviousFinished || res.LaunchID == first.LaunchID || res.Recovery != nil {
+				t.Errorf("relaunch = %+v, want previous finished, a new launch ID and no recovery line", res)
+			}
+			if got := h.runCalls(); got != 2 {
+				t.Errorf("herdr-core run calls = %d, want 2", got)
+			}
+		})
+	}
+}
+
+// Both unproven finished terminals name `herdr-core rm <address>`, whether the
+// record is classified by admission's Lookup or by its Reserve.
+func TestRemoteHerdrUnprovenFinishedTerminalRecoveryNamesTheRemoveCommand(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arm  func(h *herdrWorld)
+	}{
+		{"host process not proven gone", func(h *herdrWorld) { h.finished = true }},
+		{"launch processes remain", func(h *herdrWorld) { h.finished, h.hostGone, h.live = true, true, true }},
+	} {
+		for _, via := range []string{"lookup", "reserve"} {
+			t.Run(tc.name+"/"+via, func(t *testing.T) {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				h.ordinary = true
+				h.mustRun()
+				tc.arm(h)
+
+				res, err := h.run(func(o *Opts) {
+					if via == "reserve" {
+						o.Refine.Store = lookupFreshStore{h.store}
+						// Reserve gets the repeat's launch ID before it classifies the
+						// record. Not issuing it through the world keeps the fake's
+						// processes on the first run's ID.
+						o.Refine.NewLaunchID = func() (string, error) { return rcLaunchID2, nil }
+					}
+				})
+
+				if err != nil {
+					t.Fatalf("RunResult: %v", err)
+				}
+				requireState(t, res, StateUnknown)
+				want := fmt.Sprintf(rcFinishedRecovery, rcHerdrRefineTerminal, "t1a2")
+				if res.Recovery == nil || *res.Recovery != want {
+					got := "null"
+					if res.Recovery != nil {
+						got = *res.Recovery
+					}
+					t.Errorf("recovery = %q, want %q", got, want)
+				}
+				if got := h.runCalls(); got != 1 {
+					t.Errorf("herdr-core run calls = %d, want 1: nothing launches on unknown", got)
+				}
+			})
+		}
+	}
+}
+
+// Every other unknown keeps the generic line: `herdr-core rm` there could remove
+// another run's terminal, or has nothing to remove.
+func TestRemoteUnknownWithoutAFinishedTerminalOfTheRunNeverNamesTheRemoveCommand(t *testing.T) {
+	herdrAfterLaunch := func(arm func(h *herdrWorld)) func(t *testing.T) RemoteResult {
+		return func(t *testing.T) RemoteResult {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = true
+			h.mustRun()
+			arm(h)
+			return h.mustRun()
+		}
+	}
+	for _, tc := range []struct {
+		name   string
+		repeat func(t *testing.T) RemoteResult
+	}{
+		{"address names another terminal", herdrAfterLaunch(func(h *herdrWorld) {
+			h.reusedBy, h.live, h.finished, h.hostGone = "9-refine-0badc0de", true, true, true
+		})},
+		{"same name with another created_ms", herdrAfterLaunch(func(h *herdrWorld) {
+			h.reusedBy, h.live, h.finished, h.hostGone = rcHerdrRefineTerminal, true, true, true
+		})},
+		{"Core unreachable", herdrAfterLaunch(func(h *herdrWorld) { h.coreDown, h.finished = true, true })},
+		{"live terminal", herdrAfterLaunch(func(h *herdrWorld) { h.paneOnly = true })},
+		{"tmux run", func(t *testing.T) RemoteResult {
+			w := newRCWorld(t)
+			w.mustRun(nil)
+			// The same record, read by a store whose tmux cannot answer.
+			w.store = refinerun.New(w.storeDir, refinerun.Options{Seams: refinerun.Seams{
+				WindowPanes:     func(string, string) ([]tmux.PaneProc, error) { return nil, errors.New("tmux refused") },
+				LaunchProcesses: func(context.Context, string, string, string) ([]sandbox.ProcTarget, error) { return nil, nil },
+			}})
+			return w.mustRun(nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := tc.repeat(t)
+
+			requireState(t, res, StateUnknown)
+			if res.Recovery == nil || !strings.HasPrefix(*res.Recovery, "close the terminal named") || strings.Contains(*res.Recovery, "herdr-core rm") {
+				t.Errorf("recovery = %v (reason %q), want the generic line without herdr-core rm", res.Recovery, res.Reason)
+			}
+		})
 	}
 }
 

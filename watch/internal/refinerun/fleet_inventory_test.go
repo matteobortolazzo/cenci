@@ -175,21 +175,24 @@ func TestFleetRetainedTerminalNeedsFinishedIdentityAndBothProcessChecks(t *testi
 			w := healthyWorld()
 			w.term.State, w.envGone, w.procs = "finished", true, 0
 			tc.change(&w)
-			ordinary, dir := herdrRun(t, healthyWorld(), w, containerPlacement)
-			before := imageOf(t, dir)
-			if row, err := ordinary.Lookup(t.Context(), testKey()); err != nil || row.Verdict != VerdictUnknown {
-				t.Fatalf("ordinary lookup changed: %v, %v", row.Verdict, err)
-			}
-			fleet := NewForFleet(dir, Options{Seams: w.seams()})
-			if row, err := fleet.InspectKey(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
-				t.Fatalf("inspection = %v, %v", row.Verdict, err)
-			}
-			if rows, err := fleet.Inventory(t.Context()); err != nil || len(rows) != 1 || rows[0].Verdict != tc.want {
-				t.Fatalf("inventory = %+v, %v", rows, err)
-			}
-			before.assertSame(t, dir)
-			if row, err := fleet.Lookup(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
-				t.Fatalf("admission = %v, %v", row.Verdict, err)
+			// The ordinary and the fleet store judge a retained terminal alike
+			// (#2028). Each gets its own record: a proven Lookup deletes it.
+			for _, kind := range []string{"ordinary", "fleet"} {
+				s, dir := herdrRun(t, healthyWorld(), w, containerPlacement)
+				if kind == "fleet" {
+					s = NewForFleet(dir, Options{Seams: w.seams()})
+				}
+				before := imageOf(t, dir)
+				if row, err := s.InspectKey(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
+					t.Errorf("%s inspection = %v, %v; want %v", kind, row.Verdict, err, tc.want)
+				}
+				if rows, err := s.Inventory(t.Context()); err != nil || len(rows) != 1 || rows[0].Verdict != tc.want {
+					t.Errorf("%s inventory = %+v, %v; want %v", kind, rows, err, tc.want)
+				}
+				before.assertSame(t, dir)
+				if row, err := s.Lookup(t.Context(), testKey()); err != nil || row.Verdict != tc.want {
+					t.Errorf("%s admission = %v, %v; want %v", kind, row.Verdict, err, tc.want)
+				}
 			}
 		})
 	}
