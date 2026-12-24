@@ -2843,7 +2843,9 @@ input follows Phase 1's order, not the unattended test below: `CENCI_ATTENDED=1`
 as not attended) and any other value is not attended. `planning.autonomy` and
 `security.sensitivePaths` come from the confirmed default-branch tip, so a tip that cannot be
 confirmed or read holds `inconclusive` for lean and resumed plans: a transient network failure
-needs a human release.
+needs a human release. That read runs under the ticket lock and each `git` or `gh` call in it
+may take 60 s, so a slow remote can hold the lock for minutes while other commands on the
+ticket give up after 7.5 s with a `lock contention` error.
 
 An ineligible plan is recorded `held` with the computed `reason`. That is an outcome, not an
 error: the call exits `0`, `decision` is `held`, `warnings` carries the full reason and

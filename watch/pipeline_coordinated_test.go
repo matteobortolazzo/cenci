@@ -221,7 +221,7 @@ func TestPipelineCoordinatedFirstGrant(t *testing.T) {
 		{"unreadable record", "lean", "unreadable", "already"},
 		{"another grant", "held", "lean", "already"},
 		{"draft", "lean", "awaiting-input", "status planned"},
-		{"recorded worktree", "trivial", "worktree", "worktree or PR is already recorded"},
+		{"recorded worktree", "lean", "worktree", "worktree or PR is already recorded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := shared
