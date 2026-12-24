@@ -668,6 +668,53 @@ doctor_service_status() {
 	esac
 }
 
+# doctor_core_status prints one Herdr Core line from `cenci autonomy core`
+# (#2042), whose lines are `core: <ready|unverified|unavailable>`, `reason:`,
+# `holds work:` and `next:`. Informational: it never sets DOCTOR_FAILED. Inside a
+# sandbox it only points at the host. Exit 2 (an older binary without the
+# subverb) or an unrecognized first line names `cenci update`; any other failure,
+# a timeout included, names the command to run. The report's values are reduced
+# to printable characters.
+doctor_core_status() {
+	local bin out rc first line ver detail reason="" holds="" next=""
+	if [ "${CENCI_SANDBOX:-}" = 1 ]; then
+		say "  Herdr Core: not checked inside a sandbox — run on the host: cenci autonomy core"
+		return 0
+	fi
+	if ! bin="$(cenci_binary_for_doctor)"; then
+		warn "Herdr Core: not checked — cenci binary not found"
+		return 0
+	fi
+	# The probe can take about 10s against a hung Core.
+	out="$(run_bounded 15 "$bin" autonomy core 2>/dev/null)"
+	rc=$?
+	case "$rc" in
+		0) first="${out%%$'\n'*}" ;;
+		2) first="" ;;
+		*)
+			warn "Herdr Core: not checked — the report failed; run: cenci autonomy core"
+			return 0
+			;;
+	esac
+	while IFS= read -r line; do
+		case "$line" in
+			"reason: "*) reason="${line#reason: }" ;;
+			"holds work: "*) holds="${line#holds work: }" ;;
+			"next: "*) next="${line#next: }" ;;
+		esac
+	done <<<"$(printf '%s\n' "$out" | tr -cd '[:print:]\n')"
+	detail="$reason; holds work: $holds; next: $next"
+	case "$first" in
+		"core: ready") ok "Herdr Core: ready — $reason" ;;
+		"core: unverified") warn "Herdr Core: unverified — $detail" ;;
+		"core: unavailable") warn "Herdr Core: unavailable — $detail; needed only on a host that runs agents" ;;
+		*)
+			ver="$(cenci_binary_version "$bin" || true)"
+			warn "Herdr Core: not checked — $bin (${ver:-version unknown}) has no Core report; run: cenci update"
+			;;
+	esac
+}
+
 # setup_cenci_login_service <cache-bin> starts the cenci daemon at
 # login (systemd user unit / launchd agent, via `cenci daemon install-service`).
 # Install mode only — update mode never prompts — and only when the provisioned
@@ -1342,6 +1389,10 @@ run_doctor() {
 		fi
 	fi
 	doctor_daemon_status
+	# Standalone doctor only: the binary may not exist yet before an install.
+	if [ "$MODE" = doctor ]; then
+		doctor_core_status
+	fi
 	if [ "$MODE" = install ]; then
 		# The preflight runs before the plugin cache binary exists, so any
 		# result here would describe the pre-install state; step_cenci_watch_setup

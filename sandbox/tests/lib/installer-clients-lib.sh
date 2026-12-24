@@ -819,6 +819,96 @@ run_install_case_with_service() {
     run_case "${name}" claude --no-build "$@"
 }
 
+# write_core_fake <path> <mode> — writes a fake `cenci` at <path> for doctor's
+# Herdr Core line (#2042). Every call appends `path <argv>` to CALLS_FILE. The
+# report text repeats what `cenci autonomy core` prints; the `autonomy core`
+# tests in watch/autonomy_status_cmd_test.go pin the real lines. <mode>:
+#   ready|older|newer|unavailable — that report, exit 0;
+#   control      — an older-Core report whose values carry control bytes;
+#   unknown-subcommand — an older binary without the subverb (exit 2);
+#   garbage      — exits 0 with an unrecognized first line;
+#   nonzero      — prints a ready report but exits 1.
+# Every other verb exits 0 with no output.
+write_core_fake() {
+    local path="$1" mode="$2"
+    mkdir -p "$(dirname "${path}")"
+    cat > "${path}" <<EOF
+#!/bin/sh
+printf 'path %s\n' "\$*" >>"\${CALLS_FILE:?CALLS_FILE not set}"
+[ "\${1:-}" = autonomy ] && [ "\${2:-}" = core ] || exit 0
+report() {
+    printf 'core: %s\nreason: %s\nholds work: %s\nnext: %s\n' "\$1" "\$2" "\$3" "\$4"
+}
+case '${mode}' in
+    ready) report ready 'Herdr Core 0.1.23 is the tested version' no 'no action needed' ;;
+    older) report unverified 'Herdr Core 0.1.22 is older than the tested 0.1.23' yes 'herdr-core update --version 0.1.23' ;;
+    newer) report unverified 'Herdr Core 0.1.24 is newer than the tested 0.1.23' no 'no action needed' ;;
+    unavailable) report unavailable 'no Herdr Core is running' yes 'herdr-core server start' ;;
+    control)
+        printf 'core: unverified\nreason: Herdr\001 Core\a is\033 older\r\nholds work: y\001es\nnext: up\033date\a\n'
+        ;;
+    unknown-subcommand)
+        echo "cenci autonomy: unknown subcommand 'core'" >&2
+        exit 2
+        ;;
+    garbage) echo "something else entirely" ;;
+    nonzero)
+        report ready 'Herdr Core 0.1.23 is the tested version' no 'no action needed'
+        exit 1
+        ;;
+    *) exit 64 ;;
+esac
+exit 0
+EOF
+    chmod +x "${path}"
+}
+
+# write_core_timeout_fake <path> — writes a fake `timeout` at <path>, which
+# run_bounded prefers over its own watchdog. It models a hung `autonomy core`:
+# that call is not run, `timeout <limit> <argv>` is appended to CALLS_FILE and
+# the exit status is 124, as GNU timeout reports an expired limit. Every other
+# command runs unbounded.
+write_core_timeout_fake() {
+    local path="$1"
+    mkdir -p "$(dirname "${path}")"
+    cat > "${path}" <<'EOF'
+#!/bin/sh
+limit="$1"
+shift
+case "$*" in
+    *" autonomy core")
+        printf 'timeout %s %s\n' "${limit}" "$*" >>"${CALLS_FILE:?CALLS_FILE not set}"
+        exit 124
+        ;;
+esac
+exec "$@"
+EOF
+    chmod +x "${path}"
+}
+
+# run_doctor_case_with_core <name> <mode> [NAME=value env assignments for the
+# doctor run...] — a doctor run whose PATH `cenci` answers `autonomy core` per
+# write_core_fake.
+run_doctor_case_with_core() {
+    local name="$1" mode="$2"
+    shift 2
+    write_core_fake "${WORK}/${name}/bin/cenci" "${mode}"
+    run_doctor_case "${name}" claude "$@"
+}
+
+# assert_core_line <output-file> <line> — <output-file> holds exactly one
+# `Herdr Core:` line and it is exactly <line>, mark and indent included.
+assert_core_line() {
+    local file="$1" want="$2" got
+    assert_line_count "${file}" "Herdr Core:" 1
+    got="$(grep -F -- "Herdr Core:" "${file}")"
+    if [[ "${got}" != "${want}" ]]; then
+        echo "FAIL: unexpected Herdr Core line in ${file}" >&2
+        printf 'want: %q\n got: %q\n' "${want}" "${got}" >&2
+        exit 1
+    fi
+}
+
 # seed_hook_health_record <state_root> <record_name> <content> — plants a
 # plain-text record at <state_root>/cenci/hook-health/<record_name> with the
 # store's modes (dirs 0700, file 0600). <state_root> is a per-case temp dir, so

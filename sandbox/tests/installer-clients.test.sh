@@ -363,6 +363,93 @@ assert_not_contains "${CASE_CALLS}" "service-status"
 assert_not_contains "${CASE_CALLS}" "install-service"
 assert_not_contains "${CASE_OUTPUT}" "login service"
 
+# --- doctor's Herdr Core line (#2042): informational, from `cenci autonomy core`.
+core_ready_line="  ✓ Herdr Core: ready — Herdr Core 0.1.23 is the tested version"
+core_older_line="  ! Herdr Core: unverified — Herdr Core 0.1.22 is older than the tested 0.1.23; holds work: yes; next: herdr-core update --version 0.1.23"
+core_newer_line="  ! Herdr Core: unverified — Herdr Core 0.1.24 is newer than the tested 0.1.23; holds work: no; next: no action needed"
+core_down_line="  ! Herdr Core: unavailable — no Herdr Core is running; holds work: yes; next: herdr-core server start; needed only on a host that runs agents"
+
+echo "case: doctor prints one Herdr Core line per Core state, with the same exit status for all of them (#2042)"
+core_exit=""
+for core_mode in ready older newer unavailable; do
+    case "${core_mode}" in
+        ready) core_line="${core_ready_line}" ;;
+        older) core_line="${core_older_line}" ;;
+        newer) core_line="${core_newer_line}" ;;
+        unavailable) core_line="${core_down_line}" ;;
+    esac
+    run_doctor_case_with_core "doctor-core-${core_mode}" "${core_mode}"
+    assert_core_line "${DOCTOR_OUTPUT}" "${core_line}"
+    assert_contains "${CASE_CALLS}" "path autonomy core"
+    core_exit="${core_exit:-${DOCTOR_EXIT}}"
+    [[ "${DOCTOR_EXIT}" -eq "${core_exit}" ]]
+done
+[[ "${core_exit}" -eq 0 ]]
+
+echo "case: doctor prints the same Herdr Core line and exit status with and without tmux on PATH (#2042)"
+name=doctor-core-tmux
+run_doctor_case_with_core "${name}" older
+[[ ! -e "${WORK}/${name}/bin/tmux" ]]
+core_no_tmux_exit="${DOCTOR_EXIT}"
+assert_core_line "${DOCTOR_OUTPUT}" "${core_older_line}"
+printf '#!/bin/sh\nexit 0\n' >"${WORK}/${name}/bin/tmux"
+chmod +x "${WORK}/${name}/bin/tmux"
+invoke_doctor "${name}"
+assert_contains "${DOCTOR_OUTPUT}" "✓ tmux"
+assert_core_line "${DOCTOR_OUTPUT}" "${core_older_line}"
+[[ "${DOCTOR_EXIT}" -eq "${core_no_tmux_exit}" ]]
+
+for core_mode in unknown-subcommand garbage; do
+    echo "case: doctor warns once naming cenci update when the Core report is '${core_mode}', without failing (#2042)"
+    name="doctor-core-${core_mode}"
+    run_doctor_case_with_core "${name}" "${core_mode}"
+    [[ "${DOCTOR_EXIT}" -eq 0 ]]
+    assert_core_line "${DOCTOR_OUTPUT}" "  ! Herdr Core: not checked — ${WORK}/${name}/bin/cenci (version unknown) has no Core report; run: cenci update"
+    assert_not_contains "${DOCTOR_OUTPUT}" "unknown subcommand"
+    assert_not_contains "${DOCTOR_OUTPUT}" "something else entirely"
+done
+
+echo "case: a failed Core report warns 'not checked' and points at cenci autonomy core, never at cenci update (#2042)"
+run_doctor_case_with_core doctor-core-nonzero nonzero
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+assert_core_line "${DOCTOR_OUTPUT}" "  ! Herdr Core: not checked — the report failed; run: cenci autonomy core"
+
+echo "case: doctor cuts off a hung Core report after 15s, warns 'not checked' and keeps its exit status (#2042)"
+name=doctor-core-hung
+write_core_timeout_fake "${WORK}/${name}/bin/timeout"
+# The fake report answers 'ready', so an unbounded call fails here without hanging.
+run_doctor_case_with_core "${name}" ready
+[[ "${DOCTOR_EXIT}" -eq "${core_exit}" ]]
+assert_line_count "${CASE_CALLS}" "timeout 15 ${WORK}/${name}/bin/cenci autonomy core" 1
+assert_core_line "${DOCTOR_OUTPUT}" "  ! Herdr Core: not checked — the report failed; run: cenci autonomy core"
+
+echo "case: with no cenci binary doctor warns once that Core was not checked and keeps its exit status (#2042)"
+run_doctor_case_with_hook_health doctor-core-no-binary claude none
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+assert_core_line "${DOCTOR_OUTPUT}" "  ! Herdr Core: not checked — cenci binary not found"
+
+echo "case: inside a sandbox doctor points at the host for Herdr Core and runs no Core report (#2042)"
+run_doctor_case_with_core doctor-core-sandbox ready CENCI_SANDBOX=1
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+assert_core_line "${DOCTOR_OUTPUT}" "  Herdr Core: not checked inside a sandbox — run on the host: cenci autonomy core"
+assert_contains "${CASE_CALLS}" "path daemon status"
+assert_not_contains "${CASE_CALLS}" "autonomy core"
+
+echo "case: doctor strips control bytes from the Core report before printing it (#2042)"
+run_doctor_case_with_core doctor-core-control control
+[[ "${DOCTOR_EXIT}" -eq 0 ]]
+assert_core_line "${DOCTOR_OUTPUT}" "  ! Herdr Core: unverified — Herdr Core is older; holds work: yes; next: update"
+
+echo "case: the install run prints no Herdr Core line and runs no Core report (#2042)"
+name=doctor-core-install
+write_core_fake "${WORK}/${name}/bin/cenci" ready
+run_case "${name}" claude
+[[ "${CASE_EXIT}" -eq 0 ]]
+# The preflight did reach this binary, so the absence below is not vacuous.
+assert_contains "${CASE_CALLS}" "path daemon status"
+assert_not_contains "${CASE_CALLS}" "autonomy core"
+assert_not_contains "${CASE_OUTPUT}" "Herdr Core:"
+
 echo "case: standalone doctor checks each installed Watch bundle separately from delivery (#1757)"
 run_doctor_case_with_hook_health doctor-registrations dual healthy
 bundle="${ROOT}/watch/plugin"
