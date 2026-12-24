@@ -164,6 +164,14 @@ type Opts struct {
 	// Remote Control.
 	Refine RefineSeams
 
+	// DeclineLegacy, when set, turns on the legacy check (#1802) and reads babysit's
+	// supervisors for it. A tracked Herdr launch is then refused, as an unknown
+	// result with a recovery line, while a tmux worker, tmux run record or armed
+	// tmux supervisor may still hold the ticket, and a tmux launch on a host with no
+	// tmux is an error. A dry run is never checked. Only `cenci run` sets it;
+	// dispatch, babysit and fleet never do.
+	DeclineLegacy LegacySupervisorReader
+
 	// StopQuestionsPane (#1630) adds CENCI_STOP_QUESTIONS=pane next to the
 	// CENCI_ATTENDED=0 pin, so a dispatched Claude session of a repo that opted
 	// in with dispatch.repos[].stopQuestions: "pane" learns it should ask its
@@ -255,10 +263,12 @@ func Run(opts Opts, ctrl Controller) error {
 // A tracked run first reads the dispatch ledger and the refine-run record
 // of (repository, issue). When a worker or a run already holds the issue, or its
 // state cannot be proven, nothing is spawned and the state is returned with a nil
-// error. Otherwise it reserves the run, spawns, and confirms where it lives: a
-// failure before the window or terminal exists releases the reservation; every
-// later failure keeps it (ErrWindowSpawned, or tmux.ErrWindowMayExist and
-// timeouts) so the next call classifies the run instead of launching a second.
+// error. With Opts.DeclineLegacy, legacy tmux work on the issue is such a state
+// too (unknown, with its own recovery line). Otherwise it reserves the run,
+// spawns, and confirms where it lives: a failure before the window or terminal
+// exists releases the reservation; every later failure keeps it
+// (ErrWindowSpawned, or tmux.ErrWindowMayExist and timeouts) so the next call
+// classifies the run instead of launching a second.
 func RunResult(opts Opts, ctrl Controller) (RemoteResult, error) {
 	var result RemoteResult
 	err := run(opts, ctrl, &result)
@@ -422,6 +432,21 @@ func run(opts Opts, ctrl Controller, result *RemoteResult) error {
 	// backend branch, and the run goes on without Remote Control (#1703).
 	if request.offReason != "" {
 		_, _ = fmt.Fprintln(opts.warnWriter(), remoteControlOffLine(request.offReason))
+	}
+	// The legacy check runs before the backend switch, so it precedes every
+	// herdr-core and tmux call (#1802).
+	if opts.DeclineLegacy != nil && !opts.DryRun {
+		switch {
+		case opts.Backend == "herdr" && request.tracking():
+			if res, refused := declineLegacy(opts, request.tracked, name); refused {
+				*result = res
+				return nil
+			}
+		case opts.Backend == "" || opts.Backend == "tmux":
+			if err := checkTmuxInstalled(); err != nil {
+				return err
+			}
+		}
 	}
 	ensure := opts.EnsureDaemon
 	if ensure == nil {

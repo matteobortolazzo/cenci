@@ -250,9 +250,9 @@ func (k Key) normalize() (Key, error) {
 	return k, nil
 }
 
-// subject is SubjectIssue or SubjectPR, derived from the workflow ("" for a
+// Subject is SubjectIssue or SubjectPR, derived from the workflow ("" for a
 // workflow outside the set).
-func (k Key) subject() string { return workflowSubject[k.Workflow] }
+func (k Key) Subject() string { return workflowSubject[k.Workflow] }
 
 // legacyWorkflow reports whether a schema 1 or 2 record may carry the workflow.
 func legacyWorkflow(workflow string) bool {
@@ -292,7 +292,7 @@ func (k Key) validName(backend, name string) bool {
 	case k.TerminalName():
 		return true
 	case k.runName():
-		return backend != BackendHerdr || k.subject() != SubjectPR
+		return backend != BackendHerdr || k.Subject() != SubjectPR
 	}
 	return false
 }
@@ -301,7 +301,7 @@ func (k Key) validName(backend, name string) bool {
 // tmux and for Herdr refine and implement (what internal/run launches today), and
 // the repo-scoped name for a Herdr run on a pull request.
 func (k Key) defaultName(backend string) string {
-	if backend == BackendHerdr && k.subject() == SubjectPR {
+	if backend == BackendHerdr && k.Subject() == SubjectPR {
 		return k.TerminalName()
 	}
 	return k.runName()
@@ -509,7 +509,7 @@ func (s *Store) Reserve(ctx context.Context, k Key, l Launch) (Result, error) {
 		return result(Unknown, reasonNoGeneration, Record{}), nil
 	}
 	fresh := Record{
-		Schema: schemaVersion, Repo: k.Repo, Issue: k.Issue, Workflow: k.Workflow, Subject: k.subject(),
+		Schema: schemaVersion, Repo: k.Repo, Issue: k.Issue, Workflow: k.Workflow, Subject: k.Subject(),
 		LauncherPID: l.LauncherPID, LauncherStart: l.LauncherStart, Backend: l.Backend,
 		Socket: l.Socket, Session: l.Session, LaunchID: l.LaunchID, Name: runName,
 		Status: StatusReserved, ReservedAt: s.seams.Now().UTC(), Generation: gen,
@@ -760,7 +760,7 @@ func validRecord(r Record) bool {
 	}
 	ev := r.evidence()
 	if r.Schema == schemaVersion {
-		if r.Subject != k.subject() || !k.validName(r.Backend, r.Name) {
+		if r.Subject != k.Subject() || !k.validName(r.Backend, r.Name) {
 			return false
 		}
 	} else if !legacyWorkflow(r.Workflow) || r.Name != k.runName() || r.Subject != "" || !ev.empty() {

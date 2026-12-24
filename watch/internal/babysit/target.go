@@ -210,6 +210,108 @@ func enrolledTarget(repo, recordedSession, recordedSocket string) (session, sock
 	return session, socket, true
 }
 
+// TmuxClaim is what ArmedTmuxSupervisor found; the zero value is nothing. PR is
+// the supervised pull request. Unreadable marks a claim that comes only from a
+// state file that could not be read. Worker marks the PR of a repair worker that
+// may be working on the issue. CustomDir marks a state in a recorded --state-dir.
+type TmuxClaim struct {
+	PR                            string
+	Unreadable, Worker, CustomDir bool
+}
+
+// ArmedTmuxSupervisor reports what may hold number in repo (#1802). First, a
+// repair worker: repairPRs are the pull requests with one in the capacity ledger,
+// which may outlive its supervisor. It counts when a state says its PR closes the
+// issue, or no state can say what the PR closes. Then the armed supervisor with a
+// tmux launch target that may launch such work: the supervised PR itself when
+// byPR, else a PR closing that issue. A PR never read may close any issue. Armed
+// is supervisorLive; an arming state counts before it records its target.
+// Repositories compare case-insensitively. It reads the default directory and
+// every recorded one (stateDirs), following TargetHolds' listing rules, except
+// that it fails closed on a state file that cannot be read, or whose PR is not a
+// number: that is a claim when the file's name belongs to repo and, when byPR, to
+// that PR. A readable claim is reported before an unreadable one. It is read-only.
+func ArmedTmuxSupervisor(stateDirOverride, repo string, number int, byPR bool, repairPRs ...int) (TmuxClaim, error) {
+	dir, err := stateDir(stateDirOverride)
+	if err != nil {
+		return TmuxClaim{}, fmt.Errorf("resolve babysit state directory: %w", err)
+	}
+	dirs, err := stateDirs(dir)
+	if err != nil {
+		return TmuxClaim{}, err
+	}
+	want := strconv.Itoa(number)
+	var armed, unreadable TmuxClaim
+	// Per PR: a state says it may close the issue, or one says it does not.
+	mayClose, closesOther := map[string]bool{}, map[string]bool{}
+	for i, d := range dirs {
+		entries, err := os.ReadDir(d)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return TmuxClaim{}, fmt.Errorf("list babysit state directory %s: %w", d, err)
+		}
+		for _, e := range entries {
+			if !strings.HasSuffix(e.Name(), ".json") {
+				continue
+			}
+			s, err := readStateStrict(filepath.Join(d, e.Name()))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			// The claim's PR goes into a command the user is told to run.
+			if err != nil || !allDigits(s.PR) {
+				hash, ok := stateFileRepoHash(e.Name())
+				if !ok || hash != stateRepoHash(repo) && hash != stateRepoHash(strings.ToLower(repo)) {
+					continue
+				}
+				// stateFileRepoHash accepted the name, so it is `<hash>-<pr>.json`.
+				pr := strings.TrimSuffix(e.Name()[len(hash)+1:], ".json")
+				mayClose[pr] = true
+				if !byPR || pr == want {
+					unreadable = TmuxClaim{PR: pr, Unreadable: true, CustomDir: i > 0}
+				}
+				continue
+			}
+			if !strings.EqualFold(s.Repo, repo) {
+				continue
+			}
+			// A failed re-arm read leaves only the pin (#870) after a stop. The
+			// first successful PR read sets it, so neither means never read.
+			closes := closesIssue(s, number) || s.AutomergePin != nil && slices.Contains(s.AutomergePin.ClosingIssues, number)
+			if closes || s.AutomergePin == nil && len(s.ClosingIssues) == 0 {
+				mayClose[s.PR], closes = true, true
+			} else {
+				closesOther[s.PR] = true
+			}
+			matches := s.PR == want
+			if !byPR {
+				matches = closes
+			}
+			// A fresh arm has no launch session yet: the child records it.
+			targeted := s.LaunchSession != "" || s.Status == "arming"
+			if armed.PR == "" && matches && targeted && supervisorLive(s) {
+				armed = TmuxClaim{PR: s.PR, CustomDir: i > 0}
+			}
+		}
+	}
+	for _, n := range repairPRs {
+		if pr := strconv.Itoa(n); mayClose[pr] || !closesOther[pr] {
+			return TmuxClaim{PR: pr, Worker: true}, nil
+		}
+	}
+	if armed.PR != "" {
+		return armed, nil
+	}
+	return unreadable, nil
+}
+
+// allDigits reports a non-empty string of ASCII digits.
+func allDigits(s string) bool {
+	return s != "" && strings.Trim(s, "0123456789") == ""
+}
+
 // TargetHold is one supervisor in the launch-target hold, as TargetHolds reports
 // it for the daemon's attention scan. The recorded session and socket stay out: a
 // host path has no place in an entry the snapshot broadcasts.
