@@ -197,7 +197,9 @@ and `skills/implement/phases/phase-1-plan.md`'s `## Lean Approval Path`). Schema
   contradiction or ambiguity with exactly one grounded resolution is still self-resolved
   silently), and a plan persisted with no escalations — including an
   `L` estimate carrying a reasoned `None — <rationale>` no-split verdict — is implicitly
-  approved and continues straight into Phase 2 in the same session.
+  approved and continues straight into Phase 2 in the same session. That is the planning
+  session's own test: `cenci` records its own verdict over the saved plan and holds every `L`
+  lean plan, a reasoned no-split verdict included, until `cenci dispatch approve`.
 
   `planning.autonomy` has a second consumer besides `skills/implement/phases/phase-1-plan.md`:
   `cenci dispatch`'s pickup gate (`watch/internal/dispatch/autonomy.go`) reads this same

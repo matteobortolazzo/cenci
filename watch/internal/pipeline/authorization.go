@@ -5,7 +5,8 @@ package pipeline
 // execution, and for which exact bytes.
 //
 //   - `cenci pipeline plan <id> --authorization <kind>` writes it (persist
-//     rules, applyPersistRule);
+//     rules, applyPersistRule); an autonomous kind is recorded only when the
+//     hashed plan bytes are eligible (eligibility.go), else `held` (#1846);
 //   - `cenci pipeline plan <id> --approve` checks it at the execution boundary
 //     (approve rules, applyApproveGate);
 //   - `cenci dispatch approve <id>` releases a held plan (ApproveHeldPlan);
@@ -469,9 +470,6 @@ var (
 	ErrAuthorizationUnrecorded = errors.New("plan authorization unrecorded (legacy plan; run cenci dispatch approve)")
 	// ErrAuthorizationUnreadable: the record cannot be classified.
 	ErrAuthorizationUnreadable = errors.New("plan authorization unreadable")
-	// ErrAuthorizationDowngrade: an unattended autonomous kind tried to
-	// replace a held record for the same plan bytes.
-	ErrAuthorizationDowngrade = errors.New("plan authorization downgrade refused")
 	// ErrAuthorizationUsage: `--authorization` was given an unusable value or
 	// combination (human, an unknown kind, with --approve, off the plan stage),
 	// or a `--hold-reason`/`--hold-match` flag was misused or invalid (#1695).
@@ -655,22 +653,23 @@ func currentPlan(id, repoRootOverride string) (*planfile.Entry, error) {
 }
 
 // currentPlanHash resolves the plan for o's ticket and fingerprints its exact
-// bytes.
-func currentPlanHash(o Opts) (string, error) {
+// bytes. It returns the entry too, so a caller that evaluates the plan reads the
+// very bytes that were hashed.
+func currentPlanHash(o Opts) (*planfile.Entry, string, error) {
 	entry, err := currentPlan(o.ID, o.RepoRoot)
 	if err != nil {
-		return "", err
+		return nil, "", err
 	}
 	if o.NewPlanSHA256 != "" {
 		fm, _, err := parseAndValidatePlan(entry.Path, entry.Content)
 		if err != nil {
-			return "", err
+			return nil, "", err
 		}
 		if fm["status"] != "planned" {
-			return "", fmt.Errorf("first authorization requires a plan with status planned")
+			return nil, "", fmt.Errorf("first authorization requires a plan with status planned")
 		}
 	}
-	return PlanFingerprint(entry.Content), nil
+	return entry, PlanFingerprint(entry.Content), nil
 }
 
 // checkAuthorizationOpts rejects an unusable --authorization request before
@@ -719,40 +718,51 @@ func withRelease(err error, id string) error {
 	return fmt.Errorf("%w; run `cenci dispatch approve %s` from an attended session", err, id)
 }
 
+// authorizationOutcome is what applyAuthorization reports besides an error.
+// decision is the effective kind of an autonomous request only, empty for every
+// other call; reason is set when it is held.
+type authorizationOutcome struct {
+	warnings []string
+	decision AuthorizationKind
+	reason   HoldReason
+}
+
 // applyAuthorization runs the rule set that applies to this call after its
 // stage transition was accepted: the persist rules for bare `plan
 // --authorization K`, the pinned check for plan or execute with --use-authorization,
 // the approve gate for `plan --approve`, nothing for every
 // other call. It may rewrite s.Authorization in memory (the caller saves) and
-// returns warnings to surface; a non-nil error means the call is refused and
+// returns the outcome to surface; a non-nil error means the call is refused and
 // nothing may be saved.
-func applyAuthorization(o Opts, s *State, noop bool) ([]string, error) {
+func applyAuthorization(o Opts, s *State, noop bool) (*authorizationOutcome, error) {
 	switch {
 	case o.UseAuthorization != "":
-		return nil, verifyPlanHandoff(o, *s)
+		return &authorizationOutcome{}, verifyPlanHandoff(o, *s)
 	case o.Authorization != "":
 		return applyPersistRule(o, s)
 	case o.Stage == "plan" && o.Approve:
-		return nil, applyApproveGate(o, s, noop)
+		return &authorizationOutcome{}, applyApproveGate(o, s, noop)
 	default:
-		return nil, nil
+		return &authorizationOutcome{}, nil
 	}
 }
 
 // applyPersistRule implements bare `plan --authorization K`. It records even
 // when the stage step was a no-op (a re-plan over an executed ticket still
-// replaces the record).
+// replaces the record). s.Stage is still the pre-transition stage.
 //
-//   - held always overwrites;
-//   - an autonomous K, unattended, over a held record for the same plan bytes
-//     is refused (no downgrade);
-//   - an autonomous K over a human record for the same plan bytes leaves the
-//     record and warns;
+//   - the --new-plan-sha256 guards run before any evaluation or policy read;
+//   - held is written as passed, always overwriting;
 //   - an autonomous K, unattended, over an unreadable record is refused (it
 //     may be a held record this binary cannot parse — default-deny); attended,
-//     it overwrites and warns with the replaced raw kind;
-//   - anything else is written bound to the plan's current bytes.
-func applyPersistRule(o Opts, s *State) ([]string, error) {
+//     it warns with the replaced raw kind and K is evaluated;
+//   - an autonomous K over a record for the same plan bytes: a held one is
+//     returned unchanged in either mode, a human one is kept with a warning and
+//     one of kind K is a no-op;
+//   - otherwise the hashed bytes are evaluated (evaluatePlan): the record is K
+//     when eligible, else held with the computed reason.
+func applyPersistRule(o Opts, s *State) (*authorizationOutcome, error) {
+	out := &authorizationOutcome{}
 	if o.NewPlanSHA256 != "" {
 		// Once any writer has advanced or recorded a hold, a coordinator
 		// must rediscover the plan, even if its own bytes still match.
@@ -763,7 +773,7 @@ func applyPersistRule(o Opts, s *State) ([]string, error) {
 			return nil, err
 		}
 	}
-	hash, err := currentPlanHash(o)
+	entry, hash, err := currentPlanHash(o)
 	if err != nil {
 		return nil, fmt.Errorf("plan --authorization %s for #%s: %w", o.Authorization, o.ID, err)
 	}
@@ -771,36 +781,102 @@ func applyPersistRule(o Opts, s *State) ([]string, error) {
 		return nil, fmt.Errorf("plan changed before first authorization for #%s", o.ID)
 	}
 	kind := AuthorizationKind(o.Authorization)
-	var warnings []string
-	if kind != AuthorizationHeld {
-		cur, class := ParseAuthorization(s.Authorization)
-		switch {
-		case class == AuthorizationUnreadable:
-			if Unattended() {
-				return nil, withRelease(fmt.Errorf("plan --authorization %s for #%s: %w", kind, o.ID, ErrAuthorizationUnreadable), o.ID)
-			}
-			warnings = append(warnings, fmt.Sprintf("replaced an unreadable plan authorization record (kind %s) with --authorization %s", rawAuthorizationKind(s.Authorization), kind))
-		case class == AuthorizationRecorded && cur.PlanSHA256 == hash:
-			switch cur.Kind {
-			case AuthorizationHeld:
-				if Unattended() {
-					return nil, withRelease(fmt.Errorf("plan --authorization %s for #%s: %w: the plan is held for human review", kind, o.ID, ErrAuthorizationDowngrade), o.ID)
-				}
-			case AuthorizationHuman:
-				return []string{fmt.Sprintf("plan already approved by a human for these exact bytes; --authorization %s ignored", kind)}, nil
-			}
-		}
-	}
-	var reason HoldReason
 	if kind == AuthorizationHeld {
 		// Already validated by checkAuthorizationOpts; built again here so the
 		// record carries the engine's own validated value.
-		if reason, err = BuildHoldReason(o.HoldReasons, o.HoldMatches); err != nil {
+		reason, err := BuildHoldReason(o.HoldReasons, o.HoldMatches)
+		if err != nil {
 			return nil, fmt.Errorf("plan --authorization held for #%s: %w", o.ID, err)
 		}
+		s.Authorization = newRecord(kind, hash, "", reason)
+		return out, nil
 	}
-	s.Authorization = newRecord(kind, hash, "", reason)
-	return warnings, nil
+
+	cur, class := ParseAuthorization(s.Authorization)
+	switch {
+	case class == AuthorizationUnreadable:
+		if Unattended() {
+			return nil, withRelease(fmt.Errorf("plan --authorization %s for #%s: %w", kind, o.ID, ErrAuthorizationUnreadable), o.ID)
+		}
+		out.warnings = append(out.warnings, fmt.Sprintf("replaced an unreadable plan authorization record (kind %s) with --authorization %s", rawAuthorizationKind(s.Authorization), kind))
+	case class == AuthorizationRecorded && cur.PlanSHA256 == hash:
+		switch cur.Kind {
+		case AuthorizationHeld:
+			out.decision, out.reason = AuthorizationHeld, cur.Reason
+			return out, nil
+		case AuthorizationHuman:
+			out.decision = AuthorizationHuman
+			out.warnings = append(out.warnings, fmt.Sprintf("plan already approved by a human for these exact bytes; --authorization %s ignored", kind))
+			return out, nil
+		case kind:
+			out.decision = kind
+			return out, nil
+		}
+	}
+
+	reason, err := evaluatePlan(o, s.Stage, kind, entry)
+	if err != nil {
+		return nil, fmt.Errorf("plan --authorization %s for #%s: %w", kind, o.ID, err)
+	}
+	out.decision = kind
+	if len(reason) > 0 {
+		out.decision, out.reason = AuthorizationHeld, reason
+	}
+	s.Authorization = newRecord(out.decision, hash, "", out.reason)
+	return out, nil
+}
+
+// evaluatePlan judges entry's bytes for an autonomous kind from the
+// pre-transition stage: nil when eligible, else why the plan is held. The
+// attended value defaults to attended and the policy to the zero PlanPolicy,
+// which both hold.
+//
+// `escalated` comes from the plan's `status: awaiting-input` alone and is added
+// for every autonomous kind, also where the rule set ignores escalation. So an
+// otherwise eligible `lean-resumed` verdict BECOMES held when the plan is an
+// awaiting-input draft.
+func evaluatePlan(o Opts, stage Stage, kind AuthorizationKind, entry *planfile.Entry) (HoldReason, error) {
+	in := EligibilityInput{
+		Plan:      []byte(entry.Content),
+		Kind:      kind,
+		Stage:     stage,
+		Attended:  o.Attended == nil || *o.Attended,
+		Escalated: entry.FrontMatter["status"] == "awaiting-input",
+	}
+	if rs, _ := selectRuleSet(kind, stage); rs.needsPolicy() && o.Policy != nil {
+		repoRoot, err := resolvePlanRepoRoot(o.RepoRoot)
+		if err != nil {
+			return nil, err
+		}
+		policy := o.Policy(repoRoot)
+		in.Autonomy, in.Policy = policy.Autonomy, policy.Sensitive
+	}
+	verdict := EvaluateEligibility(in)
+	reason := verdict.Reason
+	if !verdict.Eligible && len(reason) == 0 {
+		// Default-deny. EvaluateEligibility names a code on every refusal today,
+		// so no test reaches this.
+		reason = HoldReason{{Code: HoldInconclusive}}
+	}
+	if in.Escalated {
+		reason = withEscalated(reason)
+	}
+	return reason, nil
+}
+
+// withEscalated adds `escalated` to r when it is missing, in the evaluator's
+// order: after `attended` and `interactive`, before every other code.
+func withEscalated(r HoldReason) HoldReason {
+	at := 0
+	for _, c := range r {
+		switch c.Code {
+		case HoldEscalated:
+			return r
+		case HoldAttended, HoldInteractive:
+			at++
+		}
+	}
+	return slices.Insert(r, at, HoldCondition{Code: HoldEscalated})
 }
 
 // applyApproveGate implements the `plan --approve` authorization gate. noop is
@@ -833,7 +909,7 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 			if unattended {
 				return refuse(ErrAuthorizationHeld)
 			}
-			hash, err := currentPlanHash(o)
+			_, hash, err := currentPlanHash(o)
 			if err != nil {
 				return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
 			}
@@ -842,7 +918,7 @@ func applyApproveGate(o Opts, s *State, noop bool) error {
 		return nil
 	}
 
-	hash, err := currentPlanHash(o)
+	_, hash, err := currentPlanHash(o)
 	if err != nil {
 		return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
 	}

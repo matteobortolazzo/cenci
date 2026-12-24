@@ -103,10 +103,21 @@ func TestPipelineCoordinatedHandoffDrift(t *testing.T) {
 	writeFakeGhTicketView(t, fake, "OPEN", "2026-07-20T21:00:00Z")
 	initGitRepoWithCommitForCLITest(t, repo)
 	sha := gitHeadShaForCLITest(t, repo)
-	gitCommitPlanFile(t, repo, "42", "add-thing", sha, "2026-07-20T20:00:00Z")
+	// An S-sized plan: `trivial` is eligible while attended and reads no policy.
+	commitPlan := func(createdAt string) {
+		t.Helper()
+		gitCommitPlanFile(t, repo, "42", "add-thing", sha, createdAt)
+		path := filepath.Join(repo, ".plans", "42-add-thing.md")
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeTestFile(t, path, strings.Replace(string(b), "do the thing", "### Size Estimate: S", 1))
+	}
+	commitPlan("2026-07-20T20:00:00Z")
 	env := []string{attendedEnv, "GH_TOKEN=", "GITHUB_TOKEN=", "GH_CONFIG_DIR=" + t.TempDir(), "GH_ENTERPRISE_TOKEN=", "GITHUB_ENTERPRISE_TOKEN=", "GH_HOST="}
 	cliStep(t, fake, env, dir, repo, "prepare", "42")
-	cliStep(t, fake, env, dir, repo, "plan", "42", "--authorization", "lean")
+	cliStep(t, fake, env, dir, repo, "plan", "42", "--authorization", "trivial")
 	digest := cliPlanHash(t, repo)
 	_, out, exit := runPipelineCLIWith(t, fake, env, "plan-check", "42", "--require-authorized", "--repo", repo, "--state-dir", dir, "--repo-slug", "o/r")
 	if exit != nil || !strings.Contains(string(out), `"decision":"stale"`) || !strings.Contains(string(out), `"authorizedSha256":"`+digest+`"`) {
@@ -115,10 +126,13 @@ func TestPipelineCoordinatedHandoffDrift(t *testing.T) {
 	cliStep(t, fake, env, dir, repo, "plan", "42", "--use-authorization", digest)
 	// Replace the plan between the two transitions. Even a separate valid
 	// grant on the new bytes cannot let this worker use its old handoff.
-	gitCommitPlanFile(t, repo, "42", "add-thing", sha, "2026-07-20T20:30:00Z")
+	commitPlan("2026-07-20T20:30:00Z")
 	for _, reauthorized := range []bool{false, true} {
 		if reauthorized {
-			cliStep(t, fake, env, dir, repo, "plan", "42", "--authorization", "lean")
+			cliStep(t, fake, env, dir, repo, "plan", "42", "--authorization", "trivial")
+			if a := cliAuthorization(t, dir); a["kind"] != "trivial" || a["planSha256"] != cliPlanHash(t, repo) {
+				t.Fatalf("authorization = %v, want a valid grant on the new bytes", a)
+			}
 		}
 		before := cliAuthorization(t, dir)
 		for _, verb := range []string{"plan", "execute"} {
@@ -193,15 +207,14 @@ func TestPipelineCoordinatedUsage(t *testing.T) {
 // The first grant is also a race boundary. In particular, the later
 // --use-authorization check cannot undo a hold overwritten at persist time.
 func TestPipelineCoordinatedFirstGrant(t *testing.T) {
-	fake, repo := t.TempDir(), t.TempDir()
-	initGitRepoWithCommitForCLITest(t, repo)
-	sha := gitHeadShaForCLITest(t, repo)
+	shared := newTipRepo(t)
 	for _, tc := range []struct {
 		name, kind, prior, refusal string
 	}{
 		{"trivial", "trivial", "", ""},
 		{"lean", "lean", "", ""},
 		{"hold", "held", "", ""},
+		{"computed hold", "lean", "disqualified", ""},
 		{"changed before persist", "lean-decided", "replaced", "changed"},
 		{"competing held replacement", "trivial", "replaced and held", "already"},
 		{"same bytes held", "lean", "held", "already"},
@@ -211,16 +224,20 @@ func TestPipelineCoordinatedFirstGrant(t *testing.T) {
 		{"recorded worktree", "trivial", "worktree", "worktree or PR is already recorded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			dir := t.TempDir()
-			path := filepath.Join(dir, "42.json")
-			gitCommitPlanFile(t, repo, "42", "add-thing", sha, "2026-07-20T20:00:00Z")
-			digest := cliPlanHash(t, repo)
-			if strings.HasPrefix(tc.prior, "replaced") {
-				gitCommitPlanFile(t, repo, "42", "add-thing", sha, "2026-07-20T20:30:00Z")
+			r := shared
+			r.stateDir = t.TempDir()
+			path := filepath.Join(r.stateDir, "42.json")
+			front, body := "status: planned", tipPlanBody
+			switch tc.prior {
+			case "disqualified":
+				body = sensitivePlanBody
+			case "awaiting-input":
+				front = "status: awaiting-input"
 			}
-			if tc.prior == "awaiting-input" {
-				gitCommitPlanFileWithStatus(t, repo, "42", "add-thing", sha, "2026-07-20T20:00:00Z", "awaiting-input")
-				digest = cliPlanHash(t, repo)
+			r.writePlan(t, "42-add-thing.md", front, body)
+			digest := cliPlanHash(t, r.repo)
+			if strings.HasPrefix(tc.prior, "replaced") {
+				r.writePlan(t, "42-add-thing.md", front, body+"\nedited\n")
 			}
 			state := `{"schemaVersion":2,"id":"42","stage":"prepared"}`
 			if tc.prior == "worktree" {
@@ -234,27 +251,45 @@ func TestPipelineCoordinatedFirstGrant(t *testing.T) {
 			}
 			switch tc.prior {
 			case "held", "replaced and held":
-				cliStep(t, fake, nil, dir, repo, "plan", "42", "--authorization", "held")
+				r.step(t, nil, "plan", "42", "--authorization", "held")
 			case "lean":
-				cliStep(t, fake, nil, dir, repo, "plan", "42", "--authorization", "lean")
+				r.step(t, nil, "plan", "42", "--authorization", "lean")
 			}
 			before, err := os.ReadFile(path)
 			if err != nil {
 				t.Fatal(err)
 			}
-			c, out, exit := runPipelineCLIWith(t, fake, []string{attendedEnv}, "plan", "42", "--authorization", tc.kind, "--new-plan-sha256", digest, "--repo", repo, "--state-dir", dir)
+			reads := r.policyReads(t)
+			// Refusals hold even for an attended session; an eligible lean grant
+			// needs an unattended one.
+			posture := attendedEnv
 			if tc.refusal == "" {
-				a := cliAuthorization(t, dir)
-				if exit != nil || c.State != "waiting_for_plan_approval" || a["kind"] != tc.kind || a["planSha256"] != digest {
-					t.Fatalf("expected new %s record: %v %s", tc.kind, exit, out)
+				posture = unattendedEnv
+			}
+			c, _, code := r.run(t, []string{posture}, "plan", "42", "--authorization", tc.kind, "--new-plan-sha256", digest)
+			if tc.refusal == "" {
+				want := tc.kind
+				if tc.prior == "disqualified" {
+					want = "held"
+				}
+				a := cliAuthorization(t, r.stateDir)
+				if code != 0 || c.State != "waiting_for_plan_approval" || a["kind"] != want || a["planSha256"] != digest {
+					t.Fatalf("exit = %d state = %q errors = %v record = %v, want a new %s record on the pinned digest", code, c.State, c.Errors, a, want)
+				}
+				// Positive control for the "no policy read" assertion below.
+				if read := r.policyReads(t) > reads; read != (tc.kind == "lean") {
+					t.Errorf("policy read = %t, want one for lean only", read)
 				}
 				return
 			}
-			if exit == nil || exit.ExitCode() != 1 || !strings.Contains(strings.Join(c.Errors, " "), tc.refusal) {
-				t.Fatalf("expected %q refusal: %v %s", tc.refusal, exit, out)
+			if code != 1 || !strings.Contains(strings.Join(c.Errors, " "), tc.refusal) {
+				t.Fatalf("exit = %d errors = %v, want %q refusal", code, c.Errors, tc.refusal)
 			}
 			if after, err := os.ReadFile(path); err != nil || string(before) != string(after) {
 				t.Fatalf("state changed despite refusal: %v %s", err, after)
+			}
+			if got := r.policyReads(t); got != reads {
+				t.Errorf("policy reads = %d, want %d: a guard refusal reads no policy", got, reads)
 			}
 		})
 	}

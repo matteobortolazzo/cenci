@@ -6,7 +6,10 @@
 // owns everything below that boundary.
 package pipeline
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Opts are the resolved inputs to one `cenci pipeline <stage> <id>`
 // invocation. RepoRoot and StateDir are test/override hooks mirroring the
@@ -19,7 +22,14 @@ import "time"
 // Authorization (#1464) is `cenci pipeline plan --authorization <kind>`: the
 // kind of plan-authorization record bare `plan` persists, bound to the plan
 // file's bytes (authorization.go). Empty leaves the record unchanged; it is
-// rejected on any other stage and together with Approve.
+// rejected on any other stage and together with Approve. An autonomous kind is
+// recorded only when the plan is eligible, else held (#1846).
+//
+// Attended and Policy (#1846) are the evaluator's inputs, read for an autonomous
+// kind only. A nil Attended counts as attended and a nil Policy is the zero
+// PlanPolicy, so a caller without them holds. Attended does not change
+// Unattended(). Policy is called with the plan repo root, only when the rule
+// set needs it.
 //
 // HoldReasons and HoldMatches (#1695) are `--hold-reason <code>` and
 // `--hold-match <code>:<pattern>=<location>`, each repeatable: the reason a
@@ -34,17 +44,28 @@ type Opts struct {
 	Authorization    string
 	HoldReasons      []string
 	HoldMatches      []string
+	Attended         *bool
+	Policy           func(repoRoot string) PlanPolicy
 	RepoRoot         string
 	StateDir         string
+}
+
+// PlanPolicy is the trusted planning policy of one plan repo: the raw
+// planning.autonomy value and the sensitive-path policy. The zero value holds.
+type PlanPolicy struct {
+	Autonomy  string
+	Sensitive SensitivePolicy
 }
 
 // Output is the structured {state, next_actions, artifacts, warnings,
 // errors} contract every stage command emits on stdout. All four arrays are
 // always non-nil (empty when there is nothing to report).
 //
-// Decision and Plan (ticket #560) are omitempty additions carried only by
-// `cenci pipeline plan-check`'s output -- every existing stage/mechanics
-// command leaves them absent, preserving the frozen #558 contract.
+// Decision and Plan (ticket #560) are omitempty additions carried by
+// `cenci pipeline plan-check`'s output. Besides it only `plan` sets Decision, and
+// only for an autonomous `--authorization` request (#1846): the effective record
+// kind (the requested one, `held` or a kept `human`). Every other stage/mechanics
+// command leaves both absent, preserving the frozen #558 contract.
 // DraftFreshness (#853) is the same shape: omitempty, populated only
 // alongside plan-check's "awaiting-input" decision. Pipeline (#1293) is a
 // pointer + omitempty for the same reason and is the last field, so
@@ -140,7 +161,7 @@ func Run(o Opts) (Output, error) {
 		// and before anything mutates or saves: a refusal reports the
 		// persisted stage (oldStage, not an adopted in-memory one) and leaves
 		// the state file untouched.
-		authWarnings, aErr := applyAuthorization(o, &s, noop)
+		auth, aErr := applyAuthorization(o, &s, noop)
 		if aErr != nil {
 			out = errOutput(oldStage, path, aErr)
 			return aErr
@@ -150,7 +171,11 @@ func Run(o Opts) (Output, error) {
 		if adopted {
 			warnings = append(warnings, planAdoptionWarning(adoptedPath, oldStage))
 		}
-		warnings = append(warnings, authWarnings...)
+		warnings = append(warnings, auth.warnings...)
+		held := auth.decision == AuthorizationHeld
+		if held {
+			warnings = append(warnings, fmt.Sprintf("plan for #%s is held for human review: %s", o.ID, HoldFull(auth.reason)))
+		}
 		if noop {
 			warnings = append(warnings, noopWarning(next, o.Stage, o.Approve))
 		}
@@ -165,6 +190,12 @@ func Run(o Opts) (Output, error) {
 		}
 
 		out = successOutput(next, path, warnings)
+		out.Decision = string(auth.decision)
+		if held {
+			// The stage's default actions suggest a `--approve` that an
+			// unattended session is refused.
+			out.NextActions = []string{fmt.Sprintf("run `cenci dispatch approve %s` from an attended session", o.ID)}
+		}
 		return nil
 	})
 

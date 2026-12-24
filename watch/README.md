@@ -2820,8 +2820,38 @@ No username or hostname is stored.
 | Kind | Written by |
 |------|------------|
 | `held` | `cenci pipeline plan <id> --authorization held [--hold-reason <code> ...] [--hold-match <code>:<pattern>=<location> ...]`: Phase 1's `## New Plan` fallback (sensitive-path and destructive-signal backstops, unresolved Open Questions, size, an attended or interactive session, an escalation or an inconclusive check); front matter `approval: pending-human` (or `lean-decided` when it carries decisions) |
-| `lean`, `lean-decided`, `trivial`, `lean-resumed` | `cenci pipeline plan <id> --authorization <kind>` on the Lean Approval Path, the Trivial Fast Path and Resume From Draft |
+| `lean`, `lean-decided`, `trivial`, `lean-resumed` | `cenci pipeline plan <id> --authorization <kind>` on the Lean Approval Path, the Trivial Fast Path and Resume From Draft, only when the plan is eligible (below); otherwise the call records `held` |
 | `human` | only `cenci dispatch approve <id>` (source `cli`) or an attended `cenci pipeline plan <id> --approve` (source `attended-launch`) |
+
+**The computed verdict (ticket #1846).** A `plan --authorization` call for one of the four
+autonomous kinds judges the exact plan bytes it hashes, under the ticket lock. Front matter never
+promotes a plan, and the requested kind selects which checks run.
+
+| Requested kind | What is checked |
+|----------------|-----------------|
+| `lean`, `lean-decided` | attended, `planning.autonomy`, escalation, sensitive paths, destructive signals, open questions and size (every `L` is held, a reasoned no-split verdict included) |
+| `lean-resumed` | sensitive paths and destructive signals, only from `waiting_for_input` (from any other stage it holds `inconclusive`) |
+| `trivial` | a well-formed size estimate and escalation only, not sensitive paths, destructive signals or autonomy; from `waiting_for_input` it holds `escalated` |
+
+Every kind also requires a well-formed plan structure: any front matter is closed and has no `#`
+line, no fence is left open, and `## Ticket Details`, `## Implementation Plan` and
+`## Architectural Context` each appear exactly once. Otherwise the plan holds `inconclusive`.
+
+A plan with `status: awaiting-input` holds `escalated` under every autonomous kind. The attended
+input follows Phase 1's order, not the unattended test below: `CENCI_ATTENDED=1` is attended,
+`0` is not, an unset variable asks `planning.attended` (a failed query prints one line and counts
+as not attended) and any other value is not attended. `planning.autonomy` and
+`security.sensitivePaths` come from the confirmed default-branch tip, so a tip that cannot be
+confirmed or read holds `inconclusive` for lean and resumed plans: a transient network failure
+needs a human release.
+
+An ineligible plan is recorded `held` with the computed `reason`. That is an outcome, not an
+error: the call exits `0`, `decision` is `held`, `warnings` carries the full reason and
+`next_actions` names [`cenci dispatch approve <id>`](#approving-a-held-plan-cenci-dispatch-approve).
+Existing records for the same bytes are preserved: a `held` one is returned unchanged in either
+mode, a `human` one is kept with a warning, and one of the requested kind is a no-op. The planning
+skills do not read `decision: held` yet (#1847), so an attended `plan --approve` can still
+continue a plan held this way. An unattended one is refused.
 
 What dispatch does with it:
 
@@ -5085,9 +5115,12 @@ Behavior:
   (ticket #1464) records the plan-authorization record described in
   [Plan authorization](#plan-authorization), bound to the SHA-256 of the plan
   file as it stands at the call. It records even when the stage step is a
-  no-op. `held` always overwrites. An unattended autonomous kind over a `held`
-  record for the same plan bytes is refused with `errors[]` (a held plan
-  cannot be downgraded). An autonomous kind over a `human` approval of the same
+  no-op. `held` always overwrites. An autonomous kind is recorded only when the
+  plan is eligible, else `held` (see [Plan authorization](#plan-authorization));
+  `decision` in the output then names the effective kind (the requested one,
+  `held` or a kept `human`). Over a `held` record for the same plan bytes it
+  returns that record unchanged and exits `0`, and over one of the same kind it
+  is a no-op. An autonomous kind over a `human` approval of the same
   bytes keeps it and adds a warning. An unattended autonomous kind (`lean`,
   `trivial`, `lean-resumed`, `lean-decided`) over an `unreadable` record is
   refused with `errors[]` and nothing is saved (recover with `cenci dispatch
@@ -5107,9 +5140,9 @@ Behavior:
   `security.sensitivePaths` and a destructive-signal location one of the four scanned
   headings, so a configured glob is never stored; the CLI checks what is stored and never
   matches a path itself. A re-plan that saves a new `held` record replaces the previous
-  reason, and a bare `--authorization held` records no `reason` field. The no-downgrade
-  rule is unchanged: an unattended autonomous kind over a reasoned `held` record for the
-  same bytes is refused.
+  reason, and a bare `--authorization held` records no `reason` field. An autonomous
+  kind over a reasoned `held` record for the same bytes returns it unchanged, with its
+  stored reason.
 - `plan --approve` is the execution-boundary authorization gate (ticket
   #1464). In an **unattended** session (`CENCI_ATTENDED=0`, see
   [Plan authorization](#plan-authorization)) a transition from

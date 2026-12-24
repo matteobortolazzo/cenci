@@ -3,7 +3,8 @@ package pipeline
 // The pure plan-eligibility evaluator (#1844, part of #1762): plan bytes plus
 // trusted, already-resolved inputs in, either an eligible verdict or an ordered,
 // capped and redacted HoldReason out. It reads no file, environment, clock or
-// pipeline state, and nothing calls it yet.
+// pipeline state; the persist rule of an autonomous `plan --authorization`
+// (authorization.go, evaluatePlan) resolves its inputs and calls it (#1846).
 //
 // The rule set is chosen by (requested kind, persisted pre-transition stage):
 //
@@ -127,6 +128,10 @@ const (
 	ruleTrivial
 )
 
+// needsPolicy reports whether rs reads Autonomy and Policy, so a caller resolves
+// the trusted policy only then.
+func (rs ruleSet) needsPolicy() bool { return rs == ruleFull || rs == ruleResume }
+
 // selectRuleSet maps (kind, stage) to a rule set, or to the one code a refused
 // cell returns.
 func selectRuleSet(kind AuthorizationKind, stage Stage) (ruleSet, HoldCode) {
@@ -159,9 +164,8 @@ func EvaluateEligibility(in EligibilityInput) EligibilityVerdict {
 	d := parseDocument(in.Plan)
 	var f findings
 	f.inconclusive = !d.structureOK()
-	needsPolicy := rs == ruleFull || rs == ruleResume
 	pol := in.Policy
-	if needsPolicy && pol.Status != SensitivePolicyOK {
+	if rs.needsPolicy() && pol.Status != SensitivePolicyOK {
 		f.inconclusive = true
 		pol = SensitivePolicy{} // untrusted globs and exemptions are never read
 	}
