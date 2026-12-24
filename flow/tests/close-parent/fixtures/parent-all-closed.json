@@ -1,2 +1,3 @@
 {"number":480,"state":"OPEN","labels":[{"name":"In Review"},{"name":"area:api"},{"name":"Refined"}],"milestone":{"number":7,"title":"v1.2"},
+ "body":"### Goal\nServe the items list.\n",
  "subIssues":{"totalCount":2,"nodes":[{"number":481,"state":"CLOSED"},{"number":482,"state":"CLOSED"}]},"subIssuesSummary":{"total":2,"completed":2}}

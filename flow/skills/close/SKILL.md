@@ -22,7 +22,8 @@ each child was asked to do. This skill is the "close parent" step of `docs/ticke
 coverage exercise: it refuses to close until every child is closed and the acceptance reviewer
 has compared the parent's items, one by one, against the merged PRs; it posts the result on the
 parent; it turns every partial or missing item into a new child under the same parent; and it
-closes the parent only when zero items are partial or missing.
+closes the parent only when zero items are partial or missing and, on a UI parent, every
+required screenshot is present.
 
 `cenci babysit`'s merge-time reconciliation (see the `babysit` skill's Safety guarantees)
 closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
@@ -110,8 +111,9 @@ Delegate to the `acceptance-reviewer` agent (`Task` tool), by path never by past
   **merged child PRs, their tests and docs are the only admissible evidence** — read each PR's diff with `gh pr diff <n>` and
   its files with `gh pr view <n> --json files`, and never grade an item from a child issue body,
   a comment claiming completion, or the children's own acceptance checklists;
-- the parent's UI status (`ui:visual-check`/`Browser` label, or a `### Design Direction`
-  section): a UI parent needs the merged PRs' screenshots as evidence for each visual item, as
+- the parent's UI status. A parent is a UI parent when it
+  carries the `ui:visual-check` or `Browser` label, or has a `### Design Direction` heading in its body.
+  A UI parent needs the merged PRs' screenshots as evidence for each visual item, as
   `uiEvidence` configures them — a diff-only review of a UI parent is a failure. Read it from the
   main checkout's `.cenci/config.json` (`sources` defaults to `["gist"]`, `locales` to none) and
   pass the reviewer the resolved sources and locales: secret-gist screenshots per configured
@@ -122,8 +124,9 @@ The reviewer returns its `## Acceptance Review` table with one row per parent it
 with PR number and proof, `partial`, `missing`, or `unrequested`). It makes no code-quality
 comments; if its output contains any, drop them before persisting — they are out of scope here.
 
-Use the `Write` tool to persist the table verbatim to
-`${TMPDIR:-/tmp}/cenci/close-<parent>-<token>-review.md`, confirm the write landed, and score it:
+Use the `Write` tool to persist the table verbatim, together with the reviewer's `Evidence:`
+lines, to `${TMPDIR:-/tmp}/cenci/close-<parent>-<token>-review.md`, confirm the write landed,
+and score it (step 5's script scores this same file again):
 
 ```bash
 bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" ${TMPDIR:-/tmp}/cenci/close-<parent>-<token>-review.md
@@ -131,21 +134,24 @@ bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh" ${TMPDI
 
 append `--ui` for a UI parent. Exit 2 (malformed, zero rows) → re-delegate once with the
 script's message; a second malformed output is an error gate: stop and ask the user. Otherwise
-keep the first line (`covered=… partial=… missing=… unrequested=… verdict=…`) and the
-`blocking:` lines.
+keep the first line (`covered=… partial=… missing=… unrequested=… verdict=…`), the
+`blocking:` lines and the `ui-evidence-missing:` lines.
 
 ## Step 4 — Render and confirm
 
-Render, before any write: the child→PR map, the full review table, the verdict line, and what
-the next step will do — `close #<parent> as completed and relabel Implemented` on a pass, or
-`post the review, create <n> new child(ren) for the partial/missing items under #<parent>, and
-leave it open` on a fail. Then ask via `AskUserQuestion`:
+Render, before any write: the child→PR map, the full review table, the verdict line, any
+`ui-evidence-missing:` lines, and what the next step will do — `close #<parent> as completed and
+relabel Implemented` on a pass; `post the review, create <n> new child(ren) for the
+partial/missing items under #<parent>, and leave it open` when items are partial or missing; or
+`post the review and leave it open` when only required screenshots are missing. Then ask via
+`AskUserQuestion`:
 
-> "Post this coverage review on #`<parent>` and <close it | create the gap children and leave it open>?"
+> "Post this coverage review on #`<parent>` and <close it | create the gap children and leave it open | leave it open>?"
 
 Options: "Confirm — apply as shown" / "Decline — make no changes". Decline ⇒ zero GitHub writes;
 delete this run's temp files (step 6) and report that re-running `/cenci:close <parent>` is how
 to retry. There is no "close anyway" option: a partial or missing item never closes the parent.
+Neither does a missing required screenshot on a UI parent.
 
 ## Step 5 — Apply (one script, every write verified)
 
@@ -173,9 +179,16 @@ comment's own id, then branches on the verdict:
   `/cenci:close <parent>` after they merge is how the parent eventually closes. If the script
   died mid-way (exit 2 after a `created so far:` line), relay its partial-state report
   verbatim — which children exist, which still need linking — so the user can finish by hand.
+  Any `ui-evidence-missing:` lines are reported too: those screenshots are still needed.
+- **Exit 6 — screenshots missing.** Every item is covered but a UI parent lacks required
+  screenshots: the review is posted, with the `ui-evidence-missing:` lines listed, and the
+  parent left open, no child created. Report the comment id and each missing line, and tell the
+  user to add the missing screenshots to a merged child PR and run the close again. A parent that
+  was already closed is not reopened: it stays closed and still lacks the required screenshots, and
+  the script's stderr says so.
 - **Exit 0 — closed.** Zero partial/missing items: the parent is closed as completed, `In Review`
-  swapped for `Implemented`, and its state re-read as `CLOSED`. Report the comment id, the
-  counts, and the close.
+  swapped for `Implemented`, and its state re-read as `CLOSED` (a UI parent also needs every
+  required screenshot). Report the comment id, the counts, and the close.
 - **Exit 3 / 5 / 2** — refused (a child reopened), not a split parent, or a read/write failure:
   relay the script's stderr verbatim, perform nothing further, and stop. On exit 2 after the
   comment was posted (`review-comment: <id>` printed) say so explicitly, so a retry does not

@@ -234,7 +234,12 @@ When a change adds or refines a safety-critical or restrictive rule in a procedu
   check the wording against the helper's actual enum and field semantics in its source
   (`codex/checkpoint.mjs`) before writing or pinning it: a phrase-only contract test
   locks in a wrong predicate without detecting it, so only review catches it (#1234:
-  "`complete` is a status, not a phase").
+  "`complete` is a status, not a phase"). Likewise, when a client surface restates a
+  `SKILL.md` sentence (e.g. `codex.md` condensing the close procedure), compare it clause
+  by clause against the source and pin the whole instruction in its contract test, not a
+  trailing phrase: a condensed copy dropped "tell the user" from a recovery sentence while
+  the test still passed, and the first fix then bound "In that case" to the wrong
+  antecedent (#2077).
 - When a skill's gate or authorization logic defines multiple boolean signals or decision
   points, ensure each signal's prose description is distinct and unambiguous — e.g.,
   "per-child frontend status" (childIsFrontend) vs. "design-only child from a split"
