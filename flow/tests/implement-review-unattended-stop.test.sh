@@ -335,8 +335,8 @@ assert_contains "${ATTR_CONTENT}" '| `review-stop` | `skills/implement/phases/ph
   "comment-attribution.md registry must record the review-stop kind and its source"
 assert_contains "${ATTR_CONTENT}" '`<!-- cenci-review-stop -->`' \
   "comment-attribution.md registry must record the review-stop marker"
-assert_contains "${ATTR_CONTENT}" "flow's thirteen kinds:" \
-  "comment-attribution.md must count thirteen flow kinds"
+assert_contains "${ATTR_CONTENT}" "flow's fourteen kinds:" \
+  "comment-attribution.md must count fourteen flow kinds"
 AUTOMERGE_REVOKED_ROW="$(line_in "${ATTR_CONTENT}" '| `automerge-revoked` |')"
 assert_contains "${AUTOMERGE_REVOKED_ROW}" '`skills/implement/scripts/accepted-size-hold.sh`' \
   "comment-attribution.md registry must record the automerge-revoked kind and its posting script"

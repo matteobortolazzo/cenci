@@ -67,7 +67,7 @@ different quoting — the banner blockquoted, the marker/anchor bare.
 
 Every marker-bearing flow comment uses one of the `<kind>` values below;
 `<kind>` is unique per call site so a consumer can tell which flow code path
-produced a given comment. flow's thirteen kinds:
+produced a given comment. flow's fourteen kinds:
 
 | Kind | File / call site | Marker | Consumers |
 |---|---|---|---|
@@ -77,6 +77,7 @@ produced a given comment. flow's thirteen kinds:
 | `rebase-conflict` | `skills/implement/phases/phase-9-pr.md` — `## Rebase Conflicts`' lean-ticket product-decision question | `<!-- cenci-rebase-conflict -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); Phase 9 re-entry, which reads the latest human reply after it |
 | `review-stop` | `skills/implement/phases/phase-6-7-review.md` — `## Unattended Review Stop`'s ticket comment for an unattended session's review-stage gate | `<!-- cenci-review-stop -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket — no flow code reads it back |
 | `publish-stop` | `skills/implement/phases/phase-9-pr.md` — `## Unattended Publish Stop`'s ticket comment for an unattended session's push or PR-create failure | `<!-- cenci-publish-stop -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket — no flow code reads it back |
+| `gate-stop` | `skills/implement/SKILL.md` — `## Unattended Gate Stop`'s ticket comment for an unattended session's remaining menu gates (mirrored by `skills/implement/codex.md`) | `<!-- cenci-gate-stop -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket — no flow code reads it back |
 | `planner-escalation` | `skills/implement/phases/phase-1-plan.md` — `## Escalation Anchor` and its five call sites (Unattended Escalation Path step 2, Repair Escalation Anchor cases (ii) and (iii), Resume From Draft step 3, and Pane Stop Question step 2, whose banner line 2 differs) | `<!-- cenci-planner-escalation:<nonce> -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |
 | `oversize-child` | `skills/implement/phases/phase-1-plan.md` — the Split Gate's split-child Stop branch and its lean-ticket-mode escalation branch (two call sites) | `<!-- cenci-oversize-child -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |
 | `decision` | `skills/implement/phases/phase-1-plan.md` — `## Decision Comment` and its three call sites (Lean Approval Path step 4, `## Persist the Plan`'s Mark-Planned prose, `## Resume From Draft` step 7) | `<!-- cenci-decision -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |

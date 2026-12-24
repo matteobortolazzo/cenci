@@ -74,7 +74,7 @@ worker, saved plan, suggestion, elapsed time or silence.
 On entry, after sending input, at every handoff and before every wait, check
 the verified worker prompt and live state. Take the next authorized action
 in this turn. Never park on “shall I proceed?”, “ready to merge” or a sizing
-menu. Use **Answer the live question**, verify consumption and move on.
+question. Use **Answer the live question**, verify consumption and move on.
 For a blank or idle tab, return to **Start and verify the worker** first.
 You own launch, input, verification and recovery within the delegated scope.
 Never leave routine startup to the user.
@@ -321,13 +321,19 @@ credentials.
   Pass one sanitized line on stdin to `route.mjs send <id> <handle>` at
   a verified idle text prompt. It rechecks identity and uses
   `herdr-core send --if idle`. Never retry an ambiguous send or use
-  force. For a supported interactive menu verify
-  the option text before selection. Confirm the answer was consumed before
+  force. Confirm the answer was consumed before
   continuing. If the same question recurs, check for changed evidence and
   refer to the recorded choice once. On another unchanged repeat, preserve
   the session and report the loop. Never blindly send Enter, replay a reply
   or claim a human chose it. Record the decision and its evidence in this
   conversation so the next worker does not have to ask again.
+* A bound Claude worker asks in text under **Ask the coordinator**, so
+  answer its numbered text questions with `route.mjs send`.
+  The stop rule in the next bullet takes precedence: when a text question falls
+  under it, give the user the worker tab and let them answer there.
+  Never select a menu option yourself.
+  When a worker shows a human-only menu, alert the user with the worker tab and the exact choice
+  to make. Treat any other menu the same way and keep other issues moving.
 * Stop the affected step for an unresolved product tradeoff, new scope, security
   or cost decision, destructive operation, required human approval or conflicting
   evidence. Give the user the exact decision, recommended answer, consequence
@@ -337,6 +343,54 @@ credentials.
   real human reply on that issue. A live terminal question stays there.
   Review and publish stops need attended recovery. Never manufacture
   an approval, marker-free GitHub reply, reviewer identity or hold release.
+
+## Ask the coordinator
+
+This section covers only a Claude worker with a verified coordinator binding,
+as its workflow checked it (**Worker assignment** in `implement` and `refine`,
+the **PR binding check** in `address-review` and `review`). Without one, every
+question stays an `AskUserQuestion` menu. A bound worker that is
+also pinned unattended takes the ticket path of its workflow instead of this one,
+where the workflow has one (`implement`). `refine`, `address-review` and `review`
+have no ticket path, so a pinned worker there keeps its menus.
+Codex workers keep their own question handling.
+
+**Worker.** At a gate that would ask:
+
+1. Write the questions as numbered plain text, each
+   with its options and the recommended option first.
+   Put this block last in the turn and keep it within about 12 lines,
+   one line per question with its options inline, and
+   ask any remaining questions after the reply.
+2. End the turn without calling `AskUserQuestion`. The coordinator can only
+   reply to an idle prompt.
+3. Continue from the same gate after the reply.
+
+When a reply does not clearly match an offered option, or that skips one of several numbered questions,
+ask again for only the unclear or skipped items. Never guess.
+
+**Human-only choices.** Only a human may select these:
+
+* accepting a corrected L
+* `Split this child anyway`
+* the configured refinement confirmation
+* `Push anyway`
+* refine's closed, `In Review` and `Implemented` confirmations on a sizing recovery
+* any sizing or split choice when the launch did not delegate sizing (**Delegated sizing choices**, check 1)
+
+A text reply never selects one of them, because the coordinator and a person
+typing in the tab look the same. When the question is itself one of these, or a
+reply picks one, the worker confirms it with an `AskUserQuestion` menu in its own tab.
+This takes precedence over the text route (#979).
+
+**Coordinator.** Reply with one line, naming each question number and its
+option, as in **Answer the live question**.
+If `route.mjs read` does not show question 1 and every option, send a request
+to restate them briefly instead of answering.
+Replies must not start with `/`, `!` or `$`, or contain `cenci:`, because
+`route.mjs send` treats such text as a workflow command.
+If the coordinator session ends, the question stays in the worker's tab and nothing is posted on the ticket.
+A person can answer it there.
 
 ## Context budgets
 

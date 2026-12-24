@@ -159,4 +159,4 @@ If any new test passes before implementation, investigate whether it actually co
 
 ## Error Recovery
 
-If tests cannot be written, identify the blocker. Fix missing test infrastructure or dependencies when safe. If requirements are unclear, stop and ask the user via `AskUserQuestion`.
+If tests cannot be written, identify the blocker. Fix missing test infrastructure or dependencies when safe. If requirements are unclear, stop and ask the user via `AskUserQuestion`. In an unattended session, take `## Unattended Gate Stop` in `SKILL.md` (gate `unclear-requirements`) instead of asking.

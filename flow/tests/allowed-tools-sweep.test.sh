@@ -369,7 +369,9 @@ Bash(gh pr view:*)
 Bash(gh pr comment:*)
 Bash(gh issue view:*)
 Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/review/scripts/acceptance-verdict.sh":*)
-Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)'
+Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)
+Bash(git worktree list:*)
+Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)'
   check_bash_grant_set "${review_path}" "${REVIEW_EXPECTED_GRANTS}" "skills/review/SKILL.md"
   assert_dropped_blanket_grants "${review}" "skills/review/SKILL.md"
   assert_grant_field "${review_path}" "Write" "skills/review/SKILL.md"
@@ -384,7 +386,7 @@ Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)'
   while IFS= read -r cmd; do
     [[ -n "${cmd}" ]] || continue
     case "${cmd}" in
-      "git diff"*|"git remote get-url"*) ;;
+      "git diff"*|"git remote get-url"*|"git worktree list"*) ;;
       *) fail "skills/review/SKILL.md: ungranted git invocation: [${cmd}]" ;;
     esac
   done < <(extract_bash_fences "${review_path}" | grep -oE '\bgit [A-Za-z-]+( [A-Za-z-]+){0,2}' | LC_ALL=C sort -u)
@@ -471,7 +473,8 @@ Bash(git push origin:*)
 Bash(jq -n:*)
 Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*)
 Bash(printenv CENCI_ATTENDED)
-Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*)'
+Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*)
+Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)'
   check_bash_grant_set "${address_review_path}" "${ADDRESS_REVIEW_EXPECTED_GRANTS}" "skills/address-review/SKILL.md"
   assert_dropped_blanket_grants "${address_review}" "skills/address-review/SKILL.md"
 

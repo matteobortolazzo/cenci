@@ -5,7 +5,7 @@ compatibility: Requires Claude Code tools, interactive gates, and cenci pipeline
 argument-hint: <pr-number> [additional context] | --notes <abs-path> [--worktree <abs-path>] [additional context]
 disable-model-invocation: true
 user-invocable: true
-allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr view:*), Bash(gh pr checkout:*), Bash(gh pr comment:*), Bash(gh pr edit:*), Bash(gh api repos/:*), Bash(gh issue view:*), Bash(cenci pipeline followup:*), Bash(git remote get-url:*), Bash(git worktree list:*), Bash(git pull --rebase:*), Bash(git diff --name-only:*), Bash(git add:*), Bash(git commit:*), Bash(git push origin:*), Bash(jq -n:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(printenv CENCI_ATTENDED), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*)
+allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr view:*), Bash(gh pr checkout:*), Bash(gh pr comment:*), Bash(gh pr edit:*), Bash(gh api repos/:*), Bash(gh issue view:*), Bash(cenci pipeline followup:*), Bash(git remote get-url:*), Bash(git worktree list:*), Bash(git pull --rebase:*), Bash(git diff --name-only:*), Bash(git add:*), Bash(git commit:*), Bash(git push origin:*), Bash(jq -n:*), Bash(rm -f ${TMPDIR:-/tmp}/cenci/:*), Bash(printenv CENCI_ATTENDED), Bash(bash "${CLAUDE_PLUGIN_ROOT}/skills/address-review/scripts/resolve-notes.sh":*), Bash(node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker:*)
 ---
 
 > **Codex Plan-mode gate**: In Codex only (Claude Code ignores this block), evaluate this gate from this text alone, before any tool call and before the Client dispatch below. `<target>` is the PR number, or `local-<slug>` in local notes mode. When a refusal below applies, make no tool call (no read, no shell, no `require-runtime.sh`), print only that one line with no text before or after it (no skill-usage announcement, such as which skill you are using), and end the turn. Codex's own implement-the-plan turn right after a Plan-mode approval is a `persist`, never a planning request.
@@ -22,7 +22,7 @@ allowed-tools: Read, Write, Edit, Glob, Grep, Task, AskUserQuestion, Bash(gh pr 
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `address-review/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
 
-> **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. The one exception is the finite receipt branch below, which runs unattended and asks nothing.
+> **Interaction rule**: Every question, confirmation, or approval directed at the user — anywhere in this skill, including error recovery — MUST be asked with the `AskUserQuestion` tool. Never ask in plain text. If an instruction says "ask the user" or "confirm", that means `AskUserQuestion`. One exception is the finite receipt branch below, which runs unattended and asks nothing. The other is a verified coordinator binding (**PR binding check** under `## Context`): a bound Claude worker asks in plain text under `## Ask the coordinator` in `orchestrate/references/coordinate.md`. That exception takes precedence over "Never ask in plain text" (#979), and a human-only choice listed there stays an `AskUserQuestion` menu.
 
 Read the `subagent-safety` reference skill before delegating work to subagents.
 
@@ -53,6 +53,20 @@ Split `$ARGUMENTS` into:
 A `--receipt-nonce <nonce>` token (with the `discussion:<id>=<sha256>[:untrusted]` tokens that follow it) is launch machinery from `cenci babysit`, not user context — the finite receipt branch below owns it.
 
 Read any relevant `docs/<topic>.md` files for the work area before addressing comments. If a legacy `.claude/rules/lessons-learned.md` exists in the project, read it as fallback.
+
+**PR binding check.** Run it before the first question, and again after a context reset. Skip it in local notes mode and in the finite receipt branch below, which asks nothing. It runs only when the PR number matches `^[0-9]+$`. The main checkout is the first `worktree <path>` entry of this listing:
+
+```bash
+git worktree list --porcelain
+```
+
+Look there with `Glob` for `.plans/.orchestrate-pr-<n>.json`. Only when that record exists, run the read-only worker check as its own Bash call:
+
+```bash
+node "${CLAUDE_PLUGIN_ROOT}/skills/orchestrate/scripts/route.mjs" worker <number> address-review claude
+```
+
+The binding is verified only when the check exits 0 and prints the record for this repository and PR. A missing record, `standalone`, a non-zero exit or a mismatch keeps the `AskUserQuestion` menus. When a record exists and the check fails (a non-zero exit or a mismatch), print one line with the exit status before keeping the menus.
 
 ## Local Notes Mode
 

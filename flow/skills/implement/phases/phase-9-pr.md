@@ -110,6 +110,7 @@ PR body for the reviewer.
    question by `resolvedAutonomy` (`phases/phase-1-plan.md`'s
    `## Resolve Planning Autonomy`; if this session has not resolved it,
    run that section's Steps A–C once here):
+   - **Unattended session** (the predicate in `phases/phase-6-7-review.md`'s `## Unattended Review Stop` is true) — this takes precedence over both branches below. Ticket mode takes the `lean`, ticket mode branch even when `resolvedAutonomy` is `interactive`, posting the existing `rebase-conflict` question and stopping; ticketless mode takes `## Unattended Gate Stop` in `SKILL.md` (gate `rebase-decision`) and never asks.
    - **`interactive`, or ticketless mode** — ask via `AskUserQuestion`,
      recommended option first with `(Recommended)` appended, then restart
      at Rebase; when the conflict recurs, step 1 passes the answer to the
@@ -129,12 +130,16 @@ PR body for the reviewer.
      configuration values, credentials, or raw command output; this rule
      takes precedence over posting the options verbatim. Post with
      `gh issue comment <id> --repo <owner>/<repo> --body-file <file>` and
-     verify it succeeded, then run
-     `cenci pipeline label <id> --transition input-needed` and surface any
-     `errors[]`. Report the comment link and stop. On re-entry, step 1
-     passes the delegate the latest human comment after the newest
-     `<!-- cenci-rebase-conflict -->` comment as the answer; if there is
-     none and the conflict reproduces, post nothing new and stop again.
+     verify it succeeded. Retry a failed post once, and if it fails again,
+     still run the label step and name the failed post in the session
+     output. The label step is
+     `cenci pipeline label <id> --transition input-needed`; surface any
+     `errors[]`. Report the comment link, when there is one, and stop. On
+     re-entry, if no `cenci-rebase-conflict` comment exists, post the
+     question and stop. Otherwise step 1 passes the delegate the latest
+     human comment after the newest `<!-- cenci-rebase-conflict -->`
+     comment as the answer; if there is none and the conflict reproduces,
+     post nothing new and stop again.
 
 ## Parent Close Gate (last child only)
 

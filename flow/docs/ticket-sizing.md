@@ -193,6 +193,11 @@ question when both of these checks pass.
    that source and target. Record the choice as delegated. The worker must
    never infer an answer from the launch, a recommendation or silence.
 
+A bound Claude worker asks in text, so the answer arrives as a text reply under
+[Ask the coordinator](../skills/orchestrate/references/coordinate.md#ask-the-coordinator).
+A text reply never selects a human-only option; that needs the `AskUserQuestion` menu in the worker's tab.
+Any sizing or split choice is human-only when the launch did not delegate sizing (check 1), so it needs that menu too.
+
 Use the [L stories](../skills/orchestrate/references/coordinate.md#l-stories)
 table. Accept a delegated **Proceed** only for an eligible ordinary one-PR
 choice. Accept **Refine now** for a standalone source. For a child, accept
