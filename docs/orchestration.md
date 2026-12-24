@@ -280,8 +280,10 @@ under `herdr.machines` with local or machine-qualified terminal addresses.
 Numbered Herdr launches also carry a display label for the agent and, when a
 single GitHub origin is known, `cenci.repo`. That key is the first 16 bytes of
 SHA-256 of lowercase `owner/repo`, encoded as 32 lowercase hex characters.
-It lets board clients match `repo_key` and the numbered workflow together,
-so `42-implement` in a different repository stays off the card. The key is
+A tracked launch's name ends in `-<8 hex>`, for example
+`42-implement-d782c874`; untracked launches keep the bare `42-implement`.
+Board clients match the `<number>-` prefix together with `repo_key`, so the
+same number in a different repository stays off the card. The key is
 omitted from widget JSON. Neither labels nor observed status establish local
 ownership. Only the local registry supplies workflow and cleanup targets.
 The exception is a local run whose `cenci run` launch record the daemon has

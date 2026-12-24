@@ -198,6 +198,76 @@ func TestPartialStatusPreservesHelperUntilExplicitClear(t *testing.T) {
 	}
 }
 
+const labelRepo = "9878039a5961a553f8a3ead67c246caa" // acme/repo
+
+// snapshotLabels returns the labels observed from a snapshot holding one live
+// terminal labeled with cenci and repo.
+func snapshotLabels(t *testing.T, cenci, repo string) Labels {
+	t.Helper()
+	var v Observation
+	row := fmt.Appendf(nil, `{"seq":1,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":77,"labels":{"cenci":%q,"cenci.repo":%q,"cenci.agent":"claude"}}]}`, cenci, repo)
+	if !v.replace(row) {
+		t.Fatalf("snapshot rejected for label %q", cenci)
+	}
+	return v.Terminals["t1"].Labels
+}
+
+func TestSnapshotKeepsWorkflowLabels(t *testing.T) {
+	for _, name := range []string{
+		"42-refine-d782c874", "42-implement-d782c874", "42-ci-repair-d782c874",
+		"42-merge-repair-d782c874", "42-babysit-review-d782c874",
+		"42-refine", "42-implement", "42-design", "42-plan", "42-review",
+		"42-ci-repair", "42-merge-repair", "42-babysit-review",
+	} {
+		t.Run(name, func(t *testing.T) {
+			want := Labels{Cenci: name, Repo: labelRepo, Agent: "claude"}
+			if got := snapshotLabels(t, name, labelRepo); got != want {
+				t.Fatalf("labels = %+v, want %+v", got, want)
+			}
+		})
+	}
+}
+
+func TestSnapshotClearsUnrecognizedWorkflowLabels(t *testing.T) {
+	for _, name := range []string{
+		"42-implement-d782c87", "42-implement-d782c8740", "42-implement-D782C874",
+		"42-implement-password", "42-implement-d782c874-private",
+		"42-design-d782c874", "42-plan-d782c874", "42-review-d782c874",
+		"42-bogus-d782c874", "042-implement-d782c874",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := snapshotLabels(t, name, labelRepo); got != (Labels{}) {
+				t.Fatalf("labels = %+v, want all cleared", got)
+			}
+		})
+	}
+}
+
+func TestSnapshotClearsOnlyMalformedRepoOfSuffixedLabel(t *testing.T) {
+	want := Labels{Cenci: "42-implement-d782c874", Agent: "claude"}
+	if got := snapshotLabels(t, want.Cenci, "acme/repo"); got != want {
+		t.Fatalf("labels = %+v, want %+v", got, want)
+	}
+}
+
+func TestLabelsEventKeepsSuffixedWorkflowLabel(t *testing.T) {
+	var v Observation
+	if !v.replace([]byte(`{"seq":1,"terminals":[{"address":"t1","state":"live","created_ms":22,"pid":77}]}`)) {
+		t.Fatal("snapshot rejected")
+	}
+	if got := v.Terminals["t1"].Labels; got != (Labels{}) {
+		t.Fatalf("row already has labels: %+v", got)
+	}
+	raw := `{"seq":2,"type":"labels","terminal":"t1","data":{"labels":{"cenci":"42-implement-d782c874","cenci.repo":"` + labelRepo + `","cenci.agent":"claude"}}}`
+	if _, ok := v.apply("event", []byte(raw)); !ok {
+		t.Fatal("labels event rejected")
+	}
+	want := Labels{Cenci: "42-implement-d782c874", Repo: labelRepo, Agent: "claude"}
+	if got := v.Terminals["t1"].Labels; got != want {
+		t.Fatalf("labels = %+v, want %+v", got, want)
+	}
+}
+
 func TestOversizeHelperListRejected(t *testing.T) {
 	var v Observation
 	row := `{"address":"t1","state":"live","created_ms":22,"pid":1,"records":{`

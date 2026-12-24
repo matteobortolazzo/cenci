@@ -100,7 +100,7 @@ exec sleep 60`
 	gate := filepath.Join(dir, "release")
 	run(hc, "test", "run", "--bg", "--no-parent", "--", "/bin/sh", "-c", local)
 	run(hc, "test", "run", "--on", "box", "--bg", "--no-parent",
-		"--label", "cenci=42-implement", "--label", "cenci.repo="+repo, "--label", "cenci.agent=codex",
+		"--label", "cenci=42-implement-9878039a", "--label", "cenci.repo="+repo, "--label", "cenci.agent=codex",
 		"--label", "extra=secret", "--", "/bin/sh", "-c", remote, "secret-command", gate)
 	t.Cleanup(func() {
 		run(hc, "test", "kill", "box/t1")
@@ -166,7 +166,7 @@ exec sleep 60`
 			}
 			root := b.Agents[0]
 			if !a.Local || a.Agents[0].Terminal != "t1" || a.Agents[0].Agent != "claude-code" ||
-				b.Local || b.Name != "box" || root.Terminal != "box/t1" || root.Name != "42-implement" ||
+				b.Local || b.Name != "box" || root.Terminal != "box/t1" || root.Name != "42-implement-9878039a" ||
 				root.Helper || root.Agent != "codex" || root.RepoKey != repo || root.ID == a.Agents[0].ID {
 				t.Fatalf("qualified terminal identity: %s", last)
 			}
@@ -210,7 +210,7 @@ exec sleep 60`
 	}
 	human := run(binaryPath, "test", "status")
 	safe(human)
-	for _, want := range []string{"2 total, 1 needing attention", "Herdr t1 ", "Herdr box/t1 - 42-implement", "helper (need-input)"} {
+	for _, want := range []string{"2 total, 1 needing attention", "Herdr t1 ", "Herdr box/t1 - 42-implement-9878039a", "helper (need-input)"} {
 		if !strings.Contains(human, want) {
 			t.Errorf("missing %q in status:\n%s", want, human)
 		}

@@ -129,8 +129,11 @@ var (
 	aliasPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,31}$`)
 	idShaped     = regexp.MustCompile(`^t[1-9][0123456789bcdfghjkmnpqrstvwxyz]*$`)
 	digest       = regexp.MustCompile(`^[a-f0-9]{32}$`)
-	workflow     = regexp.MustCompile(`^[1-9][0-9]{0,17}-(refine|implement|design|plan|review|ci-repair|merge-repair|babysit-review)$`)
-	appPattern   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$`)
+	// Tracked launches write the repo-scoped form of refinerun.Key.TerminalName,
+	// so only those five workflows take a suffix. The number rule stays stricter
+	// than scopedRunName's.
+	workflow   = regexp.MustCompile(`^[1-9][0-9]{0,17}-((refine|implement|ci-repair|merge-repair|babysit-review)(-[0-9a-f]{8})?|design|plan|review)$`)
+	appPattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,31}$`)
 )
 
 func validLocator(address string) bool {
@@ -408,7 +411,7 @@ func (v *Observation) update(kind, address string, raw []byte) (bool, bool) {
 
 func (v *Observation) put(t ObservedTerminal) bool {
 	t.Records = t.Records.canonical()
-	next :=v.helpers + len(t.Records) - len(v.Terminals[t.Address].Records)
+	next := v.helpers + len(t.Records) - len(v.Terminals[t.Address].Records)
 	if next > maxHelpers {
 		return false
 	}
