@@ -30,6 +30,27 @@ To inspect the new worktree, use the client's working-directory option or separa
 `git -C`/inspection calls. Never combine `cd <repo>` with a redirection or write in
 one shell call; see `shell-rules` for client-specific approval behavior.
 
+## Worktrees created in the other environment
+
+A worktree registered on the host may not work in the sandbox, and the reverse:
+git fails inside it, or `git worktree list` shows a path that does not exist
+here. Such a worktree is never repaired, pruned, removed or reached through git
+overrides (`GIT_DIR`, `GIT_WORK_TREE`, `--git-dir`, `--work-tree`,
+`core.worktree`). An override can leave `core.worktree` in the shared config and
+break the other side's checkout.
+
+Instead, create a differently named worktree on a new local branch started from
+the same branch, and push to the original name:
+
+```bash
+git -C <repo-root> worktree add .worktrees/<id>-<desc>-2 -b <branch>-2 <branch>
+git -C <repo-root>/.worktrees/<id>-<desc>-2 push origin HEAD:refs/heads/<branch>
+```
+
+Report any uncommitted changes in the other environment's worktree and never
+copy them. A workflow's own stop rule for an existing worktree takes precedence
+over creating the replacement; it does not permit the actions refused above.
+
 ## .gitignore
 Ensure `.worktrees/` is in `.gitignore`.
 

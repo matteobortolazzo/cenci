@@ -596,7 +596,12 @@ with any other error (such as dubious ownership), a `GIT_DIR`, `GIT_WORK_TREE` o
 `GIT_COMMON_DIR` override, an `origin` with several URLs and a checkout path ending
 in whitespace are all unconfirmed, so a numbered built-in launch refuses with `cenci run: the repository's
 origin remote could not be read, so this run cannot be tracked; try again` before
-anything spawns, and a dry run does too. A `--dry-run` prints `backend: herdr` and
+anything spawns, and a dry run does too. When git failed to look up the
+repository root, `: ` and git's own stderr follow that message, and when the
+shared config holds `core.worktree` so does the command that removes it (see
+[Troubleshooting](#troubleshooting)). A failed `origin` read adds only its exit
+status and that command, never git's stderr, which can carry the remote URL. A
+failure with nothing to show prints the message alone. A `--dry-run` prints `backend: herdr` and
 the tracked terminal's repo-scoped name (the `terminal:` line and the `cenci=`
 label) from a local-git-only origin read, without reserving anything or calling
 `herdr-core`.
@@ -1068,7 +1073,10 @@ every other workflow print no `remote-control:` line and reserve nothing.
   `not supported with an inherited CENCI_ATTENDED other than 1` and
   `no GitHub origin remote (owner/repo) to name the session`. An explicit
   `--remote-control` stays strict: the same conditions exit `2` (or `1` for a
-  missing `origin`) before anything spawns.
+  missing `origin`) before anything spawns. When the `origin` could not be read,
+  that strict error ends with the same detail as a [tracked
+  launch](#tracked-launches-on-herdr-core); the `remote-control: off:` line does
+  not.
 - **Where the request came from.** A `--dry-run` of a `refine` or `implement` launch prints
   `remote-control source: flag`, `remote-control source: config` or
   `remote-control source: off` on stdout, after the `remote-control: requested as`
@@ -7760,6 +7768,21 @@ can't run, install the binary manually and start the daemon (see
 [Advanced / development](#advanced--development)). A failed install also leaves a
 `bootstrap-failure` record that `cenci daemon hook-health` reports (and that
 `cenci doctor` reports directly when no binary resolves).
+
+**Git stops working in the main checkout** (`fatal: Invalid path ...`, or
+`cenci run` / `cenci pipeline` naming `core.worktree`): a `GIT_DIR` or
+`GIT_WORK_TREE` override, for example in a sandbox session, can leave
+`core.worktree` in the shared `.git/config`, pointing at a path that does not
+exist on this host. `cenci run` and `cenci pipeline` print the key's value and the
+removal command; cenci never edits the config itself. Run it yourself, with the
+path of your checkout:
+
+```bash
+git -C / config --file '/path/to/repo/.git/config' --unset core.worktree
+```
+
+A key that points at an existing path is not detected: git succeeds and silently
+uses that path as the main checkout's root.
 
 **Names not restoring**: cenci restores names on clean exit (Ctrl+C / SIGTERM) and via the stale sweep. If it was killed with SIGKILL, manually rename windows or restart tmux.
 

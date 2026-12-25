@@ -656,6 +656,32 @@ func TestRunUnreadableOriginRefusesWithExitOne(t *testing.T) {
 	}
 }
 
+// #2073: a core.worktree left in the shared config refuses the launch with git's
+// own error and the command that removes the key.
+func TestRunLeftoverCoreWorktreeNamesTheUnsetCommand(t *testing.T) {
+	w := newRefineWorld(t, "herdr")
+	repo, err := filepath.EvalSymlinks(w.repo("widgets", "acme/widgets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	initGitRepoWithCommitForCLITest(t, repo)
+	runGit(t, repo, "worktree", "add", "-q", filepath.Join(t.TempDir(), "linked"))
+	config := filepath.Join(repo, ".git", "config")
+	runGit(t, "/", "config", "--file", config, "core.worktree", filepath.Join(t.TempDir(), "gone", "worktree"))
+
+	// Flags come first: words after the ticket number are ticket text.
+	res := execCenci(t, w.env, "run", "--dry-run", "--dir", repo, "refine", "1")
+
+	if res.code != 1 || res.stdout != "" {
+		t.Errorf("run = exit %d, stdout %q; want exit 1 and no stdout", res.code, res.stdout)
+	}
+	for _, want := range []string{"fatal: ", "core.worktree", "git -C / config --file '" + config + "' --unset core.worktree"} {
+		if !strings.Contains(res.stderr, want) {
+			t.Errorf("stderr = %q, want it to contain %q", res.stderr, want)
+		}
+	}
+}
+
 // #1645 AC1: inside a Herdr terminal with no --backend (Herdr is the default,
 // #1800), the opt-in picks Herdr, prints the same remote-control: line and ends the
 // command with the same agent argv as --backend tmux.
