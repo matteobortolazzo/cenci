@@ -41,7 +41,7 @@ fi
 # shellcheck source=/dev/null
 . "${LIB_SH}"
 
-for fn in bwt_has_write_candidate bwt_extract_targets bwt_zero_parse_suspicious bwt_has_delimited_tee bwt_has_reparse_verb bwt_has_unmodelled_write_verb bwt_zero_parse_inert bwt_is_exempt_device bwt_expand_safe_vars bwt_is_unresolved bwt_is_unresolved_literal bwt_is_apply_patch_payload bwt_apply_patch_targets bwt_changed_vars bwt_target_changed_var; do
+for fn in bwt_has_write_candidate bwt_extract_targets bwt_zero_parse_suspicious bwt_has_delimited_tee bwt_has_reparse_verb bwt_has_unmodelled_write_verb bwt_zero_parse_inert bwt_is_exempt_device bwt_expand_safe_vars bwt_is_unresolved bwt_is_unresolved_literal bwt_is_apply_patch_payload bwt_apply_patch_targets bwt_changed_vars bwt_target_changed_var bwt_mentions_git_location bwt_has_git_location_override; do
     if ! command -v "${fn}" >/dev/null 2>&1; then
         fail "lib did not define expected function: ${fn}"
     fi
@@ -1996,6 +1996,148 @@ assert_expand_with_tmpdir "\$TMPDIRX/a stays unexpanded" "${VALID_TMPDIR}" '$TMP
 assert_expand_with_var "\$HOME.bak still expands" HOME "${TEST_ROOT}/home" '$HOME.bak' "${TEST_ROOT}/home.bak"
 assert_expand_with_var "\$HOME/x still expands" HOME "${TEST_ROOT}/home" '$HOME/x' "${TEST_ROOT}/home/x"
 assert_expand_with_var "bare \$HOME still expands" HOME "${TEST_ROOT}/home" '$HOME' "${TEST_ROOT}/home"
+
+# ── #2073: git location override detector ────────────────────────────
+
+# assert_gl <expected-status> <command>... -- 0 found, 1 none, other failure.
+assert_gl() {
+    local expected="$1" cmd got
+    shift
+    for cmd in "$@"; do
+        bwt_has_git_location_override "${cmd}"
+        got=$?
+        if [[ "${got}" == "${expected}" ]]; then
+            pass
+        else
+            fail "git location override(<${cmd:0:80}>) = ${got}, expected ${expected}"
+        fi
+    done
+}
+
+echo "case: #2073 command-position, declaration and env assignments are found"
+assert_gl 0 'GIT_DIR=/x git status' 'GIT_WORK_TREE+=/x git status' 'export GIT_DIR=/x' \
+    'declare -x GIT_DIR=/x' 'typeset GIT_DIR=/x' 'local GIT_WORK_TREE=/x' 'readonly GIT_DIR=/x' \
+    'export A=1 GIT_DIR=/x' 'env GIT_DIR=/x git status' '/usr/bin/env -i GIT_DIR=/x git status' \
+    'timeout 5 env GIT_WORK_TREE=/x git status' 'env -u FOO -C /tmp GIT_DIR=/x git status' \
+    '\env GIT_DIR=/x git status' 'command env GIT_DIR=/x git status' \
+    'env A=1 sudo GIT_DIR=/x git status'
+assert_gl 0 'cd /tmp && GIT_DIR=/x git status' 'FOO=1 GIT_WORK_TREE=/x git status' \
+    $'git status\nexport GIT_DIR=/x' 'true || GIT_DIR=/x git status' 'true | GIT_DIR=/x git log' \
+    'sleep 1 & GIT_DIR=/x git status' '(GIT_DIR=/x git status)' '{ GIT_DIR=/x git status; }' \
+    'f() { GIT_DIR=/x git status; }' 'if true; then GIT_DIR=/x git status; fi' \
+    'case $x in a) GIT_DIR=/x git status ;; esac' '! GIT_DIR=/x git status' \
+    'time -p GIT_DIR=/x git status' 'nohup GIT_DIR=/x git' 'sudo -u me GIT_DIR=/x git status' \
+    '2>/dev/null GIT_DIR=/x git status' 'X=$(date) GIT_DIR=/x git status' \
+    'OUT="$(GIT_DIR=/x git status)"' 'echo "`GIT_DIR=/x git status`"' 'cat <(GIT_DIR=/x git log)' \
+    'GIT_DIR=$(pwd) git status' 'GIT_DIR=/x git status # apply_patch' \
+    $'# note \\\nGIT_DIR=/x git status' $'cat <<EOF\nGIT_DIR=/x git status' \
+    $'cat <<EOF\nbody\nEOF\nGIT_DIR=/x git status'
+
+echo "case: #2073 quoting and line continuations do not hide a name"
+assert_gl 0 'export "GIT_DIR=/x"' "export \$'GIT_DIR=/x'" "export 'GIT_WORK_TREE=/x'" \
+    'export GIT_D""IR=/x' 'export GIT_\DIR=/x' 'env "GIT_DIR=/x" git status' \
+    $'GIT_D\\\nIR=/x git status' $'export GIT_WORK_\\\nTREE=/x'
+
+echo "case: #2073 mentions, reads and removals are not overrides"
+assert_gl 1 'git status' 'unset GIT_DIR GIT_WORK_TREE' 'env -u GIT_DIR git status' \
+    'env --unset GIT_DIR git status' 'echo "$GIT_DIR"' "grep -n 'GIT_DIR=' README.md" \
+    'git commit -m "docs: explain GIT_DIR=/x"' 'echo GIT_DIR=/x' 'MY_GIT_DIR=/x ls' \
+    '"GIT_DIR=/x" ls' 'env FOO=1 git log --grep GIT_DIR=x' 'ls # GIT_DIR=/x' \
+    'export FOO="GIT_DIR=/x"' 'echo ${GIT_DIR:-x}=1' \
+    $'git commit -F - <<\'EOF\'\nGIT_DIR=/x is what left core.worktree behind\nEOF' \
+    $'git commit -m "$(cat <<\'EOF\'\nit\'s about\nGIT_DIR=/x\nEOF\n)"' \
+    $'cat <<-EOF\n\tGIT_DIR=/x\n\tEOF\nls'
+
+echo "case: #2073 value-bearing core.worktree writes are found"
+assert_gl 0 'git config core.worktree /x' 'git -C /r config core.worktree /x' \
+    'git config --file /r/.git/config core.worktree /x' 'git config -f /r/.git/config Core.WorkTree /x' \
+    'git config --file=/r/.git/config core.worktree /x' 'git config set core.worktree /x' \
+    'git config set --file /r core.worktree /x' 'git config --add core.worktree /x' \
+    'git config --replace-all core.worktree /x' 'git config core.worktree "$PWD"' \
+    'git config core.worktree $(pwd)' 'git config core.worktree ""' \
+    '/usr/bin/git config --global core.worktree /x' 'env git config core.worktree /x' \
+    'git -c a=b --git-dir /r config core.worktree /x' 'git config "core.worktree" /x' \
+    'git config core.work""tree /x' 'ls && git config core.worktree /x >/dev/null'
+
+echo "case: #2073 core.worktree reads, unsets and mentions are allowed"
+assert_gl 1 'git config --get core.worktree' 'git config core.worktree' \
+    'git -C /r config --get core.worktree 2>/dev/null' 'git config core.worktree # why' \
+    "git -C / config --file '/r/.git/config' --unset core.worktree" \
+    'git config --unset-all core.worktree' 'git config get core.worktree' \
+    'git config unset core.worktree' 'git config --type path core.worktree' \
+    'git config --default x core.worktree' 'git config user.name core.worktree' \
+    'git commit -m "never run git config core.worktree /x"' 'git log -S core.worktree -- a' \
+    "grep -rn 'git config core.worktree /x' docs"
+
+echo "case: #2073 a flag after the key does not turn a write into a read"
+assert_gl 0 'git config core.worktree /x --get' 'git config core.worktree /x --unset' \
+    'git config core.worktree /x -l' 'git config core.worktree --get' \
+    'git config set core.worktree /x --list'
+
+echo "case: #2073 the -t option takes an argument"
+assert_gl 0 'git config -t path core.worktree /x'
+assert_gl 1 'git config -t path core.worktree'
+
+echo "case: #2073 an unquoted \${...} stays one word"
+assert_gl 0 'B=${LINE%% *} GIT_DIR=/x git status' 'echo ${x/ #/-}; GIT_DIR=/x git status' \
+    'B=${x:-(} GIT_DIR=/x git status' 'B=${x:-a;b|c&d<e>f)} GIT_DIR=/x git status' \
+    'B=${x:-${y:- a}} GIT_DIR=/x git status' 'echo $${; GIT_DIR=/x git status; echo }' \
+    'echo ${x:-$(GIT_DIR=/x git status)}' 'echo ${x:-<(GIT_DIR=/x git log)}' \
+    'echo ${ :; GIT_DIR=/x git status; }'
+assert_gl 1 'echo ${VAR:-a b}' 'echo ${VAR:-a;GIT_DIR=/x}' 'ls ${x/ #/-} # GIT_DIR=/x' \
+    'grep core.worktree "${f:-a b}"'
+assert_gl 8 'echo ${x core.worktree' 'echo `echo ${x` core.worktree' 'echo core.worktree ${' \
+    'echo ${x:-${ :; GIT_DIR=/x git status; }}'
+
+echo "case: #2073 a quote inside a double-quoted \${...} is a failure, never none"
+assert_gl 8 'B="${x:-"a b"}" GIT_DIR=/x git status' 'B="${x#'"'"'}'"'"'"a b"}" GIT_DIR=/x git status'
+assert_gl 0 'B="${x:-"a b"}"; GIT_DIR=/x git status'
+assert_gl 1 'grep core.worktree "${f:-a b}"' 'echo "${x:-{}" "it'"'"'s" core.worktree' \
+    'echo "${x:-$(echo "a b")}" core.worktree' 'echo "${x:-\"a b\"}" core.worktree'
+
+echo "case: #2073 a \${ cmd; } substitution is a failure, never none"
+assert_gl 8 'echo ${ GIT_DIR=/x git status; }' 'OUT="${ GIT_DIR=/x git status; }"' \
+    'echo "${ git config core.worktree /x; }"' \
+    'echo "${| GIT_DIR=/x git status; }"' $'echo "${\nGIT_DIR=/x git status; }"' \
+    $'echo ${\tGIT_DIR=/x git status; }' 'echo ${x:-"${ GIT_DIR=/x git status; }"}'
+assert_gl 0 'echo "${ :; GIT_DIR=/x git status; }"; GIT_DIR=/x git log' \
+    'echo ${| GIT_DIR=/x git status; }'
+assert_gl 1 "echo '\${ GIT_DIR=/x git status; }'" 'echo "\${ core.worktree"'
+
+echo "case: #2073 a dash value after the key of git config set is a write"
+assert_gl 0 'git config set core.worktree --get' 'git config set core.worktree "--unset"' \
+    'git config set --file /r core.worktree -l'
+assert_gl 1 'git config set core.worktree' 'git config set user.name core.worktree'
+
+echo "case: #2073 bundled and abbreviated options take their argument"
+assert_gl 0 'git config -zt path core.worktree /x' 'git config -zf /r/.git/config core.worktree /x' \
+    'git config "-zt" "path" core.worktree /x' 'git config --typ path core.worktree /x' \
+    'git config --fil /r/.git/config core.worktree /x' 'git config -tint core.worktree /x' \
+    'git config -tpath core.worktree /x' 'git config --bool core.worktree /x'
+assert_gl 1 'git config -zt path core.worktree' 'git config -zf /r/.git/config core.worktree' \
+    'git config --typ path core.worktree'
+
+echo "case: #2073 a scan that cannot finish is a failure, never none"
+assert_gl 8 "echo 'GIT_DIR=/x" 'echo "GIT_DIR=/x' 'echo $(cat core.worktree' 'echo `cat core.worktree'
+assert_gl 4 "GIT_DIR=/x $(printf '%0100001d' 0)"
+(
+    PATH=/nonexistent
+    bwt_has_git_location_override 'GIT_DIR=/x git status'
+)
+if [[ $? == 3 ]]; then pass; else fail "git location override without awk must return 3"; fi
+(
+    awk() { return 0; }
+    bwt_has_git_location_override 'GIT_DIR=/x git status'
+)
+if [[ $? == 8 ]]; then pass; else fail "git location override with a silent awk must return 8"; fi
+
+echo "case: #2073 the pre-filter needs no external tool and sees split names"
+for cmd in 'export GIT_D""IR=/x' $'GIT_D\\\nIR=/x git status' 'git config Core.Work\tree x'; do
+    assert_true "mentions <${cmd}>" bwt_mentions_git_location "${cmd}"
+done
+for cmd in 'git status' 'unset GIT_DIR GIT_WORK_TREE' 'echo a=b'; do
+    assert_false "does not mention <${cmd}>" bwt_mentions_git_location "${cmd}"
+done
 
 # ── Summary ──────────────────────────────────────────────────────────
 echo

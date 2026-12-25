@@ -11,10 +11,12 @@ package pipeline
 // which scopes every file operation to an os.Root on the state directory.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 )
 
 // CurrentSchemaVersion tags the on-disk state format (mirrors babysit's
@@ -131,9 +134,18 @@ func statePath(repoRoot, id string) (string, error) {
 // it is a different, correct answer to a different question. Do not
 // "fix" scope.go to match this function or vice versa.
 func resolveRepoRoot(cwd string) (string, error) {
-	out, err := exec.Command("git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir").Output()
+	cmd := exec.Command("git", "-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+	// The stderr ends up in the error, so it is git's English text.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
 	if err != nil {
-		return "", fmt.Errorf("resolve repo root from %s: %w", cwd, err)
+		var stderr string
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr = string(exitErr.Stderr)
+		}
+		return "", fmt.Errorf("resolve repo root from %s: %w", cwd,
+			ticketstate.ExplainRootFailure(context.Background(), cwd, err, stderr))
 	}
 	commonDir := strings.TrimSpace(string(out))
 	return filepath.Dir(commonDir), nil

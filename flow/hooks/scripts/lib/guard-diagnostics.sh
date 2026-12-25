@@ -31,6 +31,7 @@ guard_message() {
   fi
   case "$_code" in
     policy/main) _text="Write targets the main worktree, not a feature worktree. $_main_next" ;;
+    policy/git-location) _text='GIT_DIR, GIT_WORK_TREE and core.worktree overrides can break the host checkout. See the cenci worktrees skill.' ;;
     policy/assignment) _text="Worker assignment forbids implementation. Return to the coordinator for the assigned stage." ;;
     policy/environment) _text="Refusing to write to environment file: $_manual" ;;
     policy/sensitive) _text="Refusing to write to sensitive file: $_manual" ;;

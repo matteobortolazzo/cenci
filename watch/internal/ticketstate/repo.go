@@ -115,7 +115,7 @@ func resolveOrigin(ctx context.Context, key string, checkGitHub bool) (Identity,
 		if gitAnswered(err, 128, stderr, "not a git repository") {
 			return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w", key, withStderr(err, stderr))
 		}
-		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w: %w", key, ErrOriginUnreadable, withStderr(err, stderr))
+		return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w: %w", key, ErrOriginUnreadable, ExplainRootFailure(ctx, key, err, stderr))
 	}
 	toplevel := strings.TrimSpace(stdout)
 	if !filepath.IsAbs(toplevel) {
@@ -140,7 +140,8 @@ func resolveOrigin(ctx context.Context, key string, checkGitHub bool) (Identity,
 		if gitAnswered(err, 2, stderr, "") {
 			return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w", toplevel, err)
 		}
-		return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w: %w", toplevel, ErrOriginUnreadable, err)
+		// The cause is looked up from key: the reported toplevel may not exist.
+		return Identity{}, false, fmt.Errorf("reading the origin remote of %s: %w: %w", toplevel, ErrOriginUnreadable, explainOriginFailure(ctx, key, err))
 	}
 	raw := strings.TrimSuffix(stdout, "\n")
 	if checkGitHub {
