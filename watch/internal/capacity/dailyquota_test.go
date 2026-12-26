@@ -590,6 +590,66 @@ func TestUnreadableLedgerLeavesTheDailyQuotaResultUnchanged(t *testing.T) {
 	}
 }
 
+// DailyUsed is the count the next charging Admit will use (#2052): the file's
+// before the import and the ledger's after it, whatever the file says then. It
+// writes nothing, not even the import.
+func TestLedgerDailyUsedReadsTheCountAdmitWillUse(t *testing.T) {
+	e := newEnv(t)
+	used := func(now time.Time) int {
+		t.Helper()
+		got, err := e.ledger.DailyUsed(now)
+		if err != nil {
+			t.Fatalf("DailyUsed: %v", err)
+		}
+		return got
+	}
+	tomorrow := e.clock().Add(24 * time.Hour)
+	if got := used(e.clock()); got != 0 {
+		t.Errorf("an empty store: used = %d, want 0", got)
+	}
+
+	seedQuota(t, e.dir, e.todayQuotaFile(4))
+	if before, other := used(e.clock()), used(tomorrow); before != 4 || other != 0 {
+		t.Errorf("before the import: used = %d and %d on another day, want 4 and 0", before, other)
+	}
+	if _, err := os.Stat(filepath.Join(e.dir, ledgerFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("DailyUsed wrote the ledger: %v", err)
+	}
+
+	e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+	seedQuota(t, e.dir, e.todayQuotaFile(40))
+	if after, other := used(e.clock()), used(tomorrow); after != 5 || other != 0 {
+		t.Errorf("after the import: used = %d and %d on another day, want the ledger's 5 and 0", after, other)
+	}
+}
+
+func TestLedgerDailyUsedUnreadableAndAbsentStore(t *testing.T) {
+	now := time.Date(2026, 11, 20, 9, 0, 0, 0, time.UTC)
+	for name, file := range map[string]string{"daily-quota.json": quotaFile, "ledger.json": ledgerFile} {
+		t.Run("corrupt "+name, func(t *testing.T) {
+			dir := trustedDir(t)
+			if err := os.WriteFile(filepath.Join(dir, file), []byte("garbage"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			used, err := NewLedger(dir, Options{}).DailyUsed(now)
+			if !errors.Is(err, ErrCorrupt) || used != 0 {
+				t.Fatalf("DailyUsed = %d, %v; want 0, ErrCorrupt", used, err)
+			}
+			assertPathFree(t, err, dir)
+		})
+	}
+	t.Run("an absent store stays absent", func(t *testing.T) {
+		dir := filepath.Join(trustedDir(t), "capacity")
+		used, err := NewLedger(dir, Options{}).DailyUsed(now)
+		if err != nil || used != 0 {
+			t.Fatalf("DailyUsed = %d, %v; want 0, nil", used, err)
+		}
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("DailyUsed created the store: %v", err)
+		}
+	})
+}
+
 // -- RecordN (#1572): a batch of launches in one locked read-modify-write -------
 
 func TestDailyQuotaRecordNAddsToTodaysCountInOneWrite(t *testing.T) {

@@ -291,7 +291,7 @@ func runDispatchStatus(args []string) {
 	} else {
 		fmt.Printf("Memory headroom: %d%%\n", cfg.MemoryHeadroom)
 	}
-	fmt.Println(renderDailyQuotaLine(cfg.DailyQuota, capacity.NewDailyQuota(capacity.Dir()), time.Now()))
+	fmt.Println(renderDailyQuotaLine(cfg.DailyQuota, capacity.NewLedger(capacity.Dir(), capacity.Options{}), time.Now()))
 	fmt.Print(renderCapacityLines(dispatch.ReadCapacityStatus(cfg)))
 	fmt.Print(renderFilterLines(filter))
 	fmt.Print(renderDefaultHoldsLine(filter))
@@ -301,15 +301,16 @@ func runDispatchStatus(args []string) {
 
 // renderDailyQuotaLine renders the human `dailyQuota:` status line (#1566):
 // `dailyQuota: off` when no quota is set (the store is not touched), else
-// `dailyQuota: N per local day (used X)` from a read-only Peek (no lock, nothing
-// created), or `dailyQuota: N per local day (daily quota state unreadable:
-// <reason>)` when the persisted state cannot be read. The status verb reports
-// the state and still exits 0; the --json output is unchanged.
-func renderDailyQuotaLine(limit *int, counter *capacity.DailyQuota, now time.Time) string {
+// `dailyQuota: N per local day (used X)` from the count the next admission will
+// use (capacity.(*Ledger).DailyUsed: no lock, nothing created), or `dailyQuota:
+// N per local day (daily quota state unreadable: <reason>)` when the persisted
+// state cannot be read. The status verb reports the state and still exits 0; the
+// --json output is unchanged.
+func renderDailyQuotaLine(limit *int, ledger *capacity.Ledger, now time.Time) string {
 	if limit == nil {
 		return "dailyQuota: off"
 	}
-	used, err := counter.Peek(now)
+	used, err := ledger.DailyUsed(now)
 	if err != nil {
 		return fmt.Sprintf("dailyQuota: %d per local day (daily quota state unreadable: %s)", *limit, err)
 	}

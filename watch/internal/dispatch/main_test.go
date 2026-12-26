@@ -42,14 +42,10 @@ var testBinaryPath = os.Args[0]
 // swap in their own stub (stubContainerSessionProbe, stubMemoryProbe,
 // stubOOMProbe).
 //
-// dailyQuotaFn (#1566) is pointed at a fresh temp directory, so a test whose
-// config sets a daily quota can never read or write the developer's real
-// $XDG_STATE_HOME/cenci/capacity; tests that assert on the store use
-// useQuotaDir for a directory of their own. The directory is removed after the
-// run.
-//
-// The admission ledger (#1469) is isolated the same way. The ledger seam points
-// at a temp directory, the tmux inventory seam reports every socket as a
+// The admission ledger (#1469), which also holds the daily quota (#2052), is
+// isolated, so a test can never read or write the developer's real
+// $XDG_STATE_HOME/cenci/capacity. The ledger seam points at a temp directory,
+// removed after the run, the tmux inventory seam reports every socket as a
 // complete, empty inventory (so an entry a previous test left behind is released
 // by the next admission, like a worker that has exited), the limits seam reads
 // the limits off the Config a test built when it has no file (a hand-built Config
@@ -129,7 +125,6 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "setting XDG_STATE_HOME: %v\n", err)
 		os.Exit(1)
 	}
-	dailyQuotaFn = func() *capacity.DailyQuota { return capacity.NewDailyQuota(filepath.Join(stateDir, "quota")) }
 	capacityLedgerFn = func() capacityLedger {
 		return capacity.NewLedger(filepath.Join(stateDir, "ledger"), capacity.Options{})
 	}
@@ -174,11 +169,15 @@ func limitsOfConfig(cfg Config) (capacity.Limits, error) {
 //
 //   - `dispatch` runs one real RunOnce pass over the config at
 //     CENCI_CAPACITY_CONFIG, with a fake `gh` (the parent's PATH shim and world),
-//     the daemon snapshot at CENCI_SOCKET_DIR, and a spawn stub standing in for
-//     the run controller: every launch appends `launch <ticket>` to
+//     the daemon snapshot at CENCI_SOCKET_DIR, and a spawn stub that asks the
+//     controller for the window: every window appends `launch <ticket>` to
 //     CENCI_CAPACITY_LAUNCH_LOG. The decision lines go to stdout, one per ticket,
 //     so a refused pass shows `skip: concurrency cap reached` there. Exit 0, or 1
-//     with the reason on stderr.
+//     with the reason on stderr. CENCI_CAPACITY_HOLD makes it block for the parent
+//     to kill it, after creating CENCI_CAPACITY_READY: `before-window` before it
+//     asks for the window, `in-window` inside that call once the line is written.
+//
+//   - `reconcile` runs reconcileCapacity once against the real environment.
 //
 //   - `babysit` runs babysit.Run(Once) for PR CENCI_CAPACITY_PR (default 103) with
 //     state in CENCI_CAPACITY_STATE_DIR, from the git checkout CENCI_CAPACITY_CHDIR,
@@ -215,6 +214,9 @@ const (
 	capacitySessionEnv    = "CENCI_CAPACITY_SESSION"
 	capacityRepoEnv       = "CENCI_CAPACITY_REPO"
 	capacityReadyEnv      = "CENCI_CAPACITY_READY"
+	capacityHoldEnv       = "CENCI_CAPACITY_HOLD"
+	holdBeforeWindow      = "before-window"
+	holdInWindow          = "in-window"
 	capacityBarrierBudget = 30 * time.Second
 	// capacityWaitInterval is the poll interval the `wait` helper records: far
 	// longer than any test, so only the owner check can drop its wait early.
@@ -237,6 +239,9 @@ func runCapacityHelper(mode string) int {
 		return babysitHelper()
 	case "wait":
 		return waitHelper()
+	case "reconcile":
+		reconcileCapacity(os.Stdout)
+		return 0
 	}
 	fmt.Fprintf(os.Stderr, "unknown %s mode %q\n", capacityHelperEnv, mode)
 	return 2
@@ -274,16 +279,46 @@ func dispatchHelper() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	logPath := os.Getenv(capacityLaunchLogEnv)
-	runFn = func(o run.Opts, _ run.Controller) error {
-		return appendLine(logPath, "launch "+o.WindowTicket)
+	runFn = func(o run.Opts, c run.Controller) error {
+		if os.Getenv(capacityHoldEnv) == holdBeforeWindow {
+			return blockUntilKilled()
+		}
+		return openWindow(o, c)
 	}
 	waitForBarrier()
-	if _, err := RunOnce(cfg, fakeController{}, &GHMutator{}, false, os.Stdout); err != nil {
+	ctrl := loggingController{logPath: os.Getenv(capacityLaunchLogEnv)}
+	if _, err := RunOnce(cfg, ctrl, &GHMutator{}, false, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
 	return 0
+}
+
+// loggingController is the dispatch helper's tmux: a window it creates is one
+// `launch <ticket>` line.
+type loggingController struct {
+	fakeController
+	logPath string
+}
+
+func (c loggingController) NewWindow(_, _, name, _ string) error {
+	if err := appendLine(c.logPath, "launch "+strings.TrimSuffix(name, "-implement")); err != nil {
+		return err
+	}
+	if os.Getenv(capacityHoldEnv) == holdInWindow {
+		return blockUntilKilled()
+	}
+	return nil
+}
+
+// blockUntilKilled tells the parent the helper is at its hold point and blocks.
+// The parent SIGKILLs it, so it returns only when the signal file fails.
+func blockUntilKilled() error {
+	if err := os.WriteFile(os.Getenv(capacityReadyEnv), nil, 0o600); err != nil {
+		return err
+	}
+	time.Sleep(capacityWaitInterval)
+	return errors.New("the parent never killed the held helper")
 }
 
 func babysitHelper() int {
@@ -327,12 +362,8 @@ func waitHelper() int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	if err := os.WriteFile(os.Getenv(capacityReadyEnv), nil, 0o600); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		return 1
-	}
-	time.Sleep(capacityWaitInterval)
-	return 0
+	fmt.Fprintln(os.Stderr, blockUntilKilled())
+	return 1
 }
 
 // fakeCenciRun is the `cenci run <workflow> ...` the babysit helper's launch

@@ -576,7 +576,8 @@ func (f filterLoop) writeQuota(t *testing.T, raw string) {
 func TestDispatchTickInvalidDailyQuotaSkipsTickAndCorrectionDispatches(t *testing.T) {
 	loop := newFilterLoop(t, watch.StateSnapshot{}, filterPassIssue{number: 42, milestone: 3})
 	spawned := recordSpawns(t)
-	calls := pointQuotaSeam(t, filepath.Join(t.TempDir(), "capacity"))
+	_, dir := ledgerRoot(t)
+	calls := pointQuotaSeam(t, dir)
 
 	for _, raw := range []string{`null`, `-1`, `1.5`, `"OFF"`, `"5"`} {
 		t.Run(raw, func(t *testing.T) {

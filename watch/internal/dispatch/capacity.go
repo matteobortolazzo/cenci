@@ -22,10 +22,12 @@ import (
 )
 
 // Dispatch's side of the shared admission ledger (#1469): every launch reserves
-// a slot with Admit between Decide and the spawn, hands the reservation to the
-// worker's window with Confirm (or gives it back with Release when it can prove
-// nothing was created), and the reconciler lets the ledger release the entries a
-// complete tmux inventory proves gone. The ledger, its counting rule and the
+// a slot, and a daily-quota unit when a quota is set (#2052), with Admit between
+// Decide and the spawn, writes the launch mark of a unit just before it asks tmux
+// for the window, hands the reservation to the worker's window with Confirm (or
+// gives it back with Release when it can prove nothing was created), and the
+// reconciler lets the ledger release the entries a complete tmux inventory proves
+// gone. The ledger, its counting rule and the
 // limits parser live in internal/capacity; this file only gathers what an
 // admission reads before it takes the ledger lock (the daemon's sessions, the
 // orphan count, the tmux inventory) and maps the answer onto skip reasons.
@@ -43,6 +45,11 @@ type capacityLedger interface {
 	// last changed before the given time (the finished-worker release, #1637).
 	// Only dispatch needs it, so it is not part of capacity.Admission.
 	ReleaseFinished(holders []string, before time.Time) ([]capacity.Entry, error)
+	// MarkLaunch, ReleaseAbsent and DailyUsed serve the daily quota (#2052),
+	// which only dispatch launches take a unit of.
+	MarkLaunch(p capacity.Permit) error
+	ReleaseAbsent(p capacity.Permit, inv capacity.Inventory) (bool, error)
+	DailyUsed(now time.Time) (int, error)
 }
 
 // The seams below are package variables, like runFn, so no test reaches a real
@@ -455,15 +462,16 @@ func (a *admitter) admit(d Decision) (*capacity.Permit, string) {
 		return nil, "capacity launch target unresolved: resolving the launch directory: " + err.Error()
 	}
 	decision, err := a.admitInFlight(capacity.Request{
-		Kind:   kindOf(d),
-		Repo:   d.Ticket.Repo,
-		Ticket: d.Ticket.Number,
-		Branch: d.Ticket.Branch,
-		Socket: a.sockets[d.Ticket.Repo],
-		Window: windowNameOf(d.Ticket.Number),
-		Dir:    dir,
-		Limits: limits,
-		Obs:    obs,
+		Kind:       kindOf(d),
+		Repo:       d.Ticket.Repo,
+		Ticket:     d.Ticket.Number,
+		Branch:     d.Ticket.Branch,
+		Socket:     a.sockets[d.Ticket.Repo],
+		Window:     windowNameOf(d.Ticket.Number),
+		Dir:        dir,
+		Limits:     limits,
+		Obs:        obs,
+		DailyLimit: a.cfg.DailyQuota,
 	})
 	switch {
 	case errors.Is(err, capacity.ErrInvalidRequest):
@@ -528,11 +536,12 @@ func settleOnce(op func() error) error {
 // reservedUntil says when an entry this process could not settle clears. The
 // launcher of the entry is this process, and a `reserved` entry is released only
 // when its launcher is dead, so an inventory alone never frees it while this
-// process runs. The next non-dry-run pass of this process retries the settle from
-// the tmux inventory (settleOwnReservations); a pass that cannot read the ledger,
-// or an inventory that cannot say, leaves it, and once the process has exited the
-// first complete inventory with no worker window frees it.
-const reservedUntil = "it stays reserved until the next pass of this process retries the settle from the tmux inventory; once this process has exited the first complete inventory with no worker window frees it, or remove ledger.json after confirming no worker is live"
+// process runs. The next non-dry-run pass of this process retries the settle
+// (settleOwnReservations): from the tmux inventory, except for a quota unit with
+// no launch mark, which it releases without one. A pass that cannot read the
+// ledger, or an inventory that cannot say, leaves it, and once the process has
+// exited the first complete inventory with no worker window frees it.
+const reservedUntil = "it stays reserved until the next pass of this process retries the settle; once this process has exited the first complete inventory with no worker window frees it, or remove ledger.json after confirming no worker is live"
 
 // inFlight is the set of reservations a pass of this process admitted and has not
 // finished settling (release or confirm). settleOwnReservations skips them: an
@@ -561,15 +570,23 @@ func settled(permit *capacity.Permit) {
 // would hold a slot for the process lifetime, which for the daemon is until a
 // restart.
 //
-// It runs at the start of every non-dry-run pass, before the first Admit. It
-// settles only a reserved dispatch entry (never a babysit repair) launched by this
-// process, by the ledger's own ownership rule (pid and start time, so a reused pid
-// is not this process) and not in flight: when the entry's worker window is in the
-// tmux inventory it is confirmed, when a complete inventory read after the entry
-// last changed shows none (a tmux server that is not running is such an inventory)
-// it is released, and when the inventory cannot say (a socket not read, an
-// incomplete listing, a read before the entry's updatedAt) it is left for a later
-// pass. With no such entry it reads no inventory at all.
+// It runs at the start of every non-dry-run pass, before the daily-quota count is
+// read and before the first Admit. It settles only a reserved dispatch entry
+// (never a babysit repair) launched by this process, by the ledger's own ownership
+// rule (pid and start time, so a reused pid is not this process) and not in flight.
+// An entry that holds a quota unit and no launch mark is released first, whatever
+// tmux shows: nothing was spawned for it, and Confirm refuses it. Any other entry
+// is judged by the tmux inventory: when its worker window is there it is
+// confirmed, when a complete inventory read after the entry last changed shows
+// none (a tmux server that is not running is such an inventory) it is released (a
+// marked one with ReleaseAbsent, which keeps its quota unit), and when the
+// inventory cannot say (a socket not read, an incomplete listing, a read before
+// the entry's updatedAt) it is left for a later pass. With no such entry, and no
+// foreign one as below, it reads no inventory.
+//
+// Another process's reservation with a unit and no mark runs reconcileCapacity
+// once: its launcher may have died holding the last unit, and then every ticket is
+// skipped by the quota pre-check, so no Admit would ever apply the release rules.
 func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 	inFlight.Lock()
 	readAt := capacityClock()
@@ -581,11 +598,16 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 	}
 	pid := os.Getpid()
 	var own []capacity.Entry
+	foreignUnlaunched := false
 	for _, e := range snap.Entries {
 		if e.State != capacity.StateReserved || e.Kind.Repair() {
 			continue
 		}
-		if _, busy := inFlight.holders[e.HolderID]; busy || !ledger.Owns(e, pid) {
+		if _, busy := inFlight.holders[e.HolderID]; busy {
+			continue
+		}
+		if !ledger.Owns(e, pid) {
+			foreignUnlaunched = foreignUnlaunched || unlaunched(e)
 			continue
 		}
 		// Claimed, so a concurrent self-heal of this process cannot settle it too.
@@ -593,6 +615,9 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 		own = append(own, e)
 	}
 	inFlight.Unlock()
+	if foreignUnlaunched {
+		reconcileCapacity(out)
+	}
 	if len(own) == 0 {
 		return
 	}
@@ -604,12 +629,28 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 		}
 	}()
 
-	inv, notes := readCapacityInventory(own, readAt)
+	var byInventory []capacity.Entry
+	for _, e := range own {
+		if !unlaunched(e) {
+			byInventory = append(byInventory, e)
+			continue
+		}
+		if err := settleOnce(func() error { return ledger.Release(permitFor(e)) }); err != nil {
+			logf(out, "dispatch: capacity: the %s reservation could not be settled (%v); it stays reserved\n", e.Kind, err)
+			continue
+		}
+		logf(out, "dispatch: capacity: released the %s reservation left reserved by an earlier failed settle; no launch mark was written, so nothing was spawned and its quota unit is returned\n", e.Kind)
+	}
+	if len(byInventory) == 0 {
+		return
+	}
+
+	inv, notes := readCapacityInventory(byInventory, readAt)
 	for _, note := range notes {
 		logf(out, "dispatch: %s\n", note)
 	}
-	for _, e := range own {
-		permit := capacity.Permit{HolderID: e.HolderID, Kind: e.Kind, Repo: e.Repo, Ticket: e.Ticket, Window: e.Window, State: e.State}
+	for _, e := range byInventory {
+		permit := permitFor(e)
 		switch e.WorkerIn(inv) {
 		case capacity.WorkerAlive:
 			err := settleOnce(func() error { return ledger.Confirm(permit, e.Confirmation()) })
@@ -622,13 +663,49 @@ func settleOwnReservations(ledger capacityLedger, out io.Writer) {
 				logf(out, "dispatch: capacity: confirmed the %s reservation left reserved by an earlier failed settle; its worker window is running\n", e.Kind)
 			}
 		case capacity.WorkerAbsent:
-			if err := settleOnce(func() error { return ledger.Release(permit) }); err != nil {
-				logf(out, "dispatch: capacity: the %s reservation could not be settled (%v); it stays reserved\n", e.Kind, err)
-				continue
+			// A unit left here is a marked one: Release would return the unit of a
+			// launch that may have happened.
+			freed, kept := true, ""
+			var fault error // of either attempt: a failed one may have removed the entry
+			release := func() error { return ledger.Release(permit) }
+			if e.UnitDay != "" {
+				kept = ", and its launch stays counted against the daily quota"
+				release = func() (err error) {
+					freed, err = ledger.ReleaseAbsent(permit, inv)
+					fault = errors.Join(fault, err)
+					return err
+				}
 			}
-			logf(out, "dispatch: capacity: released the %s reservation left reserved by an earlier failed settle; no worker window exists\n", e.Kind)
+			err := settleOnce(release)
+			switch {
+			case err != nil:
+				logf(out, "dispatch: capacity: the %s reservation could not be settled (%v); it stays reserved\n", e.Kind, err)
+			case freed:
+				logf(out, "dispatch: capacity: released the %s reservation left reserved by an earlier failed settle; no worker window exists%s\n", e.Kind, kept)
+			case fault != nil:
+				logf(out, "dispatch: capacity: releasing the %s reservation failed (%v) and the retry freed nothing; the ledger may or may not still hold it\n", e.Kind, fault)
+			}
 		}
 	}
+}
+
+// unlaunched reports whether e holds a quota unit and no launch mark, so nothing
+// was spawned for it.
+func unlaunched(e capacity.Entry) bool { return e.UnitDay != "" && !e.LaunchMarked }
+
+// permitFor is the permit of an entry read back from the ledger.
+func permitFor(e capacity.Entry) capacity.Permit {
+	return capacity.Permit{HolderID: e.HolderID, Kind: e.Kind, Repo: e.Repo, Ticket: e.Ticket, Window: e.Window, State: e.State}
+}
+
+// launchMark is the mark spawnTracker writes for permit, nil when the reservation
+// holds no quota unit: Admit charges every dispatch kind while a quota is set, and
+// a launch with the quota off gains no new way to fail.
+func (a *admitter) launchMark(permit *capacity.Permit) func() error {
+	if permit == nil || a.cfg.DailyQuota == nil {
+		return nil
+	}
+	return func() error { return a.ledger.MarkLaunch(*permit) }
 }
 
 // release gives a permit back for a launch that failed before it created any
@@ -682,17 +759,29 @@ func launchDir(dir string) (string, error) {
 	return os.Getwd()
 }
 
-// spawnTracker wraps the controller handed to runFn and records whether a tmux
-// window creation was attempted. Never called: the launch definitely failed
-// before any window existed, and the permit is released. Called, whatever came
-// back (success, a failure, run.ErrWindowSpawned), a window may exist and the
-// permit is confirmed.
+// errLaunchMark is a failed launch-mark write: nothing was spawned, so RunLoop
+// goes on and a later pass picks the ticket up.
+var errLaunchMark = errors.New("writing the launch mark")
+
+// spawnTracker wraps the controller handed to runFn: it writes the launch mark
+// just before tmux is asked for the window, and records whether that was
+// attempted. Never attempted (a failed mark included): the launch definitely
+// failed before any window existed, and the permit is released. Attempted,
+// whatever came back (success, a failure, run.ErrWindowSpawned), a window may
+// exist and the permit is confirmed.
 type spawnTracker struct {
 	run.Controller
+	// mark writes the launch mark; nil when the reservation holds no quota unit.
+	mark            func() error
 	newWindowCalled bool
 }
 
 func (s *spawnTracker) NewWindow(socket, session, name, shellCommand string) error {
+	if s.mark != nil {
+		if err := s.mark(); err != nil {
+			return fmt.Errorf("%w: %w", errLaunchMark, err)
+		}
+	}
 	s.newWindowCalled = true
 	return s.Controller.NewWindow(socket, session, name, shellCommand)
 }

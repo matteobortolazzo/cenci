@@ -2,7 +2,9 @@
 
 Where dispatch keeps its admission state: the worker slots and the daily launch quota
 (#2050, part of #1677). No production behavior changed with this decision. #2051
-implements it in the ledger (schema 3); dispatch starts using the ledger's quota in #2052.
+implements it in the ledger (schema 3), and since #2052 dispatch reserves its unit there and
+writes [the launch mark](#the-launch-mark). This document's description of the `current`
+candidate, including the pending-launch functions, records the behavior before #2052.
 
 ## Decision
 
@@ -249,7 +251,9 @@ the `cenci` dependency list on `linux` or `darwin`, `amd64` or `arm64`. Every te
 The proof is `TestUnitStaysChargedWhenTheLauncherDiesAfterTheSpawn` in
 `internal/capacity/ledger_test.go`: after the second recovery there are 0 slots and 1 unit.
 The comparison prototypes in `admission_compare_test.go` have no mark and still log 0 units.
-No production launcher writes the mark yet (#2052).
+Dispatch writes it just before it asks tmux for the window (`spawnTracker` in
+`internal/dispatch/capacity.go`, #2052); [dispatch-reconcile.md](dispatch-reconcile.md) has
+its retry rules.
 
 ## Directory sync
 

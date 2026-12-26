@@ -1147,6 +1147,35 @@ func TestDispatchStatus_HumanOutput_DailyQuotaUnreadable(t *testing.T) {
 	}
 }
 
+// Once a charging admission has imported daily-quota.json, the line shows the
+// ledger's count and the file, which an older binary may still write, is ignored
+// (#2052).
+func TestDispatchStatus_HumanOutput_DailyQuotaAfterImport(t *testing.T) {
+	const want = "dailyQuota: 3 per local day (used 2)\n"
+	// As above, one retry covers a local midnight between the seed and the read.
+	var out string
+	var err error
+	for range 2 {
+		stateHome := t.TempDir()
+		today := time.Now().Format("2006-01-02")
+		path := seedQuotaFile(t, stateHome, fmt.Sprintf(`{"schema":1,"date":%q,"used":1}`, today))
+		limit := 3
+		dec, aerr := capacity.NewLedger(filepath.Dir(path), capacity.Options{}).Admit(capacity.Request{
+			Kind: capacity.KindImplement, Repo: "owner/name", Ticket: 1,
+			Limits: capacity.Limits{Machine: 3}, DailyLimit: &limit,
+		})
+		if aerr != nil || !dec.Admitted {
+			t.Fatalf("Admit = %+v, %v; want an admission that imports the count", dec, aerr)
+		}
+		seedQuotaFile(t, stateHome, fmt.Sprintf(`{"schema":1,"date":%q,"used":9}`, today))
+		out, err = quotaStatusRun(t, stateHome, `"dailyQuota": 3`)
+		if err == nil && strings.Contains(out, want) {
+			return
+		}
+	}
+	t.Errorf("status output = %q (err %v), want it to contain %q", out, err, want)
+}
+
 // The line sits right after the memory-headroom line, and --json is unchanged:
 // no dailyQuota key appears.
 func TestDispatchStatus_DailyQuotaLinePlacementAndJSONUnchanged(t *testing.T) {

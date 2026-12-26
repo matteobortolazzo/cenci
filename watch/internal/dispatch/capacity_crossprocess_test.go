@@ -126,10 +126,10 @@ func (w *crossWorld) installTmux(t *testing.T) {
 // picks up tickets carrying label, so two processes can contend for the slot with
 // different tickets (and the loser's refusal is the admission's, not the same-ticket
 // exclusivity's).
-func (w *crossWorld) dispatchConfig(t *testing.T, machineCap int, label string) string {
+func (w *crossWorld) dispatchConfig(t *testing.T, machineCap int, label string, members ...string) string {
 	t.Helper()
-	body := fmt.Sprintf(`{"dispatch":{"concurrencyCap":%d,"planRefined":true,"repos":[{"repo":%q,"dir":%q,"session":"chain-session","filters":{"labelsAll":[%q]}}]}}`,
-		machineCap, w.h.repo, w.h.local, label)
+	body := fmt.Sprintf(`{"dispatch":{"concurrencyCap":%d,"planRefined":true,%s"repos":[{"repo":%q,"dir":%q,"session":"chain-session","filters":{"labelsAll":[%q]}}]}}`,
+		machineCap, strings.Join(append(members, ""), ","), w.h.repo, w.h.local, label)
 	path := filepath.Join(t.TempDir(), "config.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -176,6 +176,30 @@ func (p *crossProc) wait(t *testing.T) string {
 		t.Fatalf("the %s helper failed: %v\n%s", p.name, err, p.out.String())
 	}
 	return p.out.String()
+}
+
+// awaitReady returns once p has created its ready file.
+func (p *crossProc) awaitReady(t *testing.T, ready string) {
+	t.Helper()
+	deadline := time.Now().Add(crossProcessBudget)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the %s helper never signaled it was ready:\n%s", p.name, p.out.String())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// kill SIGKILLs p and reaps it.
+func (p *crossProc) kill(t *testing.T) {
+	t.Helper()
+	if err := p.cmd.Process.Signal(syscall.SIGKILL); err != nil {
+		t.Fatalf("killing the %s helper: %v", p.name, err)
+	}
+	_ = p.cmd.Wait() // reaps it; the error is the SIGKILL itself
 }
 
 // dispatchProc starts one real dispatch pass (the one-shot run and the daemon's
@@ -234,12 +258,21 @@ func readLines(t *testing.T, path string) []string {
 	return strings.Split(text, "\n")
 }
 
-// entries is what the shared ledger holds, read the way `cenci dispatch status`
-// does (no lock, nothing created).
+// ledger is the shared ledger file's content, read the way `cenci dispatch
+// status` does (no lock, nothing created).
+func (w *crossWorld) ledger(t *testing.T) capacity.Snapshot {
+	t.Helper()
+	snap, err := capacity.NewLedger(filepath.Join(w.stateHome, "cenci", "capacity"), capacity.Options{}).Peek()
+	if err != nil {
+		t.Fatalf("reading the ledger: %v", err)
+	}
+	return snap
+}
+
+// entries is what the shared ledger holds.
 func (w *crossWorld) entries(t *testing.T) []capacity.Entry {
 	t.Helper()
-	l := capacity.NewLedger(filepath.Join(w.stateHome, "cenci", "capacity"), capacity.Options{})
-	return heldEntries(t, l)
+	return w.ledger(t).Entries
 }
 
 func describe(entries []capacity.Entry) string {
@@ -430,16 +463,10 @@ func TestCrossProcessBabysitDefersABranchWithALiveDispatchWriter(t *testing.T) {
 
 // -- item 4 (#1578): a wait owned by a killed process -----------------------------
 
-// waitsOf is what the shared ledger holds as wait records, read the way `cenci
-// dispatch status` does (no lock, nothing created).
+// waitsOf is what the shared ledger holds as wait records.
 func (w *crossWorld) waitsOf(t *testing.T) []capacity.Wait {
 	t.Helper()
-	l := capacity.NewLedger(filepath.Join(w.stateHome, "cenci", "capacity"), capacity.Options{})
-	snap, err := l.Peek()
-	if err != nil {
-		t.Fatalf("reading the ledger: %v", err)
-	}
-	return snap.Waits
+	return w.ledger(t).Waits
 }
 
 // A real process records a wait on the shared ledger (a babysit repair that found
@@ -452,16 +479,7 @@ func TestCrossProcessAKilledWaitersWaitNoLongerHoldsBackTheLastSlot(t *testing.T
 	w := newCrossWorld(t, 1)
 	ready := filepath.Join(t.TempDir(), "ready")
 	waiter := startProc(t, "wait", capacityRepoEnv+"="+w.h.repo, capacityPREnv+"="+strconv.Itoa(crossProcessPR), capacityReadyEnv+"="+ready)
-	deadline := time.Now().Add(crossProcessBudget)
-	for {
-		if _, err := os.Stat(ready); err == nil {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("the wait helper never recorded its wait:\n%s", waiter.out.String())
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	waiter.awaitReady(t, ready)
 	waits := w.waitsOf(t)
 	if len(waits) != 1 || waits[0].OwnerPID != waiter.cmd.Process.Pid || waits[0].Ticket != crossProcessPR {
 		t.Fatalf("the ledger holds waits %+v, want the helper's (pid %d) for PR %d", waits, waiter.cmd.Process.Pid, crossProcessPR)
@@ -477,10 +495,7 @@ func TestCrossProcessAKilledWaitersWaitNoLongerHoldsBackTheLastSlot(t *testing.T
 		t.Errorf("dispatch did not log `skip: concurrency cap reached` for #201 while the waiter lived:\n%s", out)
 	}
 
-	if err := waiter.cmd.Process.Signal(syscall.SIGKILL); err != nil {
-		t.Fatalf("killing the wait helper: %v", err)
-	}
-	_ = waiter.cmd.Wait() // reaps it; the error is the SIGKILL itself
+	waiter.kill(t)
 
 	out = w.dispatchProc(t, w.fleet).wait(t)
 	if dispatched, _ := w.launched(t); len(dispatched) != 1 || dispatched[0] != "201" {
@@ -489,6 +504,105 @@ func TestCrossProcessAKilledWaitersWaitNoLongerHoldsBackTheLastSlot(t *testing.T
 	if got := w.waitsOf(t); len(got) != 0 {
 		t.Errorf("the ledger still holds waits %+v after the admission", got)
 	}
+}
+
+// -- #2052: the quota unit is reserved with the slot ------------------------------
+
+// wantHeld fails unless the ledger holds slots entries and units used quota units.
+func (w *crossWorld) wantHeld(t *testing.T, slots, units int, out string) {
+	t.Helper()
+	snap := w.ledger(t)
+	if len(snap.Entries) != slots || snap.Quota.Used != units {
+		t.Fatalf("the ledger holds %s and %d unit(s), want %d slot(s) and %d unit(s)\n%s", describe(snap.Entries), snap.Quota.Used, slots, units, out)
+	}
+}
+
+// heldDispatch starts a dispatch pass for #201 that blocks at hold, and returns
+// once it is there.
+func (w *crossWorld) heldDispatch(t *testing.T, config, hold string) *crossProc {
+	t.Helper()
+	ready := filepath.Join(t.TempDir(), "ready")
+	p := w.dispatchProc(t, config, capacityHoldEnv+"="+hold, capacityReadyEnv+"="+ready)
+	p.awaitReady(t, ready)
+	return p
+}
+
+// With one quota unit and free slots, two real dispatch processes on their own
+// tickets launch exactly one worker; the other is refused by the quota.
+func TestCrossProcessDispatchPassesRaceForTheLastQuotaUnit(t *testing.T) {
+	w := newCrossWorld(t, 2)
+	w.h.seedIssue(202, "Beta", "", []string{"Refined", "beta"}, []string{"octocat"})
+	configs := map[int]string{201: w.dispatchConfig(t, 2, "alpha", `"dailyQuota":1`), 202: w.dispatchConfig(t, 2, "beta", `"dailyQuota":1`)}
+	barrier, release := barrierFile(t)
+
+	procs := map[int]*crossProc{}
+	for ticket, config := range configs {
+		procs[ticket] = w.dispatchProc(t, config, barrier)
+	}
+	release()
+	outs := map[int]string{}
+	for ticket, p := range procs {
+		outs[ticket] = p.wait(t)
+	}
+
+	dispatched, _ := w.launched(t)
+	if len(dispatched) != 1 {
+		t.Fatalf("one quota unit launched %v, want exactly one ticket\n#201:\n%s\n#202:\n%s", dispatched, outs[201], outs[202])
+	}
+	for ticket, out := range outs {
+		refused := hasLine(out, skipLine(w.h.repo, ticket, "daily quota reached"))
+		if won := strconv.Itoa(ticket) == dispatched[0]; won == refused {
+			t.Errorf("#%d: launched = %v, refused by the quota = %v\n%s", ticket, won, refused, out)
+		}
+	}
+	w.wantHeld(t, 1, 1, "")
+}
+
+// No ledger lock is held across a spawn: while one process is blocked creating
+// its window, a second one admits and launches.
+func TestCrossProcessASecondProcessAdmitsWhileTheFirstIsBlockedInASpawn(t *testing.T) {
+	w := newCrossWorld(t, 3)
+	w.h.seedIssue(202, "Beta", "", []string{"Refined", "beta"}, []string{"octocat"})
+	first := w.heldDispatch(t, w.dispatchConfig(t, 3, "alpha", `"dailyQuota":5`), holdInWindow)
+
+	out := w.dispatchProc(t, w.dispatchConfig(t, 3, "beta", `"dailyQuota":5`)).wait(t)
+
+	if dispatched, _ := w.launched(t); len(dispatched) != 2 || dispatched[1] != "202" {
+		t.Fatalf("launched %v, want #202 beside the blocked #201\n%s", dispatched, out)
+	}
+	w.wantHeld(t, 2, 2, out)
+	first.kill(t)
+}
+
+// A launcher killed before the launch mark leaves neither slot nor unit once
+// reconciled: nothing was spawned.
+func TestCrossProcessALauncherKilledBeforeTheMarkLosesSlotAndUnit(t *testing.T) {
+	w := newCrossWorld(t, 3)
+	held := w.heldDispatch(t, w.dispatchConfig(t, 3, "alpha", `"dailyQuota":5`), holdBeforeWindow)
+	w.wantHeld(t, 1, 1, "")
+	held.kill(t)
+
+	out := startProc(t, "reconcile").wait(t)
+
+	w.wantHeld(t, 0, 0, out)
+}
+
+// A launcher killed after the spawn keeps the slot and the one unit while the
+// worker window exists; once it is gone the slot is freed and the unit stays.
+func TestCrossProcessALauncherKilledAfterTheSpawnIsChargedOnce(t *testing.T) {
+	w := newCrossWorld(t, 3)
+	held := w.heldDispatch(t, w.dispatchConfig(t, 3, "alpha", `"dailyQuota":5`), holdInWindow)
+	held.kill(t)
+
+	out := startProc(t, "reconcile").wait(t)
+	w.wantHeld(t, 1, 1, out)
+
+	// The fake tmux lists a window per launch line, so this is the window closing.
+	if err := os.Remove(w.launchLog); err != nil {
+		t.Fatal(err)
+	}
+	out = startProc(t, "reconcile").wait(t)
+	w.wantHeld(t, 0, 1, out)
 }
 
 func mustAtoi(t *testing.T, s string) int {

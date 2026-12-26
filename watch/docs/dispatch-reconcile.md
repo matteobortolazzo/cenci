@@ -968,25 +968,16 @@ before `Decide`, and hands it in as `Inputs.SessionEligibility`. `gateSessions` 
   Both new gates are skips that sit ahead of the cap, so an ineligible or held ticket
   never holds a slot another repo could use, and never counts toward the daily quota.
   The daily quota (#1566) is opt-in (`dispatch.dailyQuota`, absent or `"off"` means no
-  gate and no store access) and persisted per local day under
+  gate and no quota read) and persisted per local day under
   `$XDG_STATE_HOME/cenci/capacity/`, not counted in memory. `applyDispatch` reads it
-  once before `Decide` into `Inputs.DailyQuota` (so the gate stays pure) and records
-  one launch after each successful spawn, a dry run reading without a lock and
-  recording nothing. It fails closed while a quota is set: an unreadable, corrupt,
-  unknown-schema or symlinked state, or a set quota whose state was never populated
-  (`not read this pass`), skips with `daily quota state unreadable: <reason>`. A failed
-  record is logged, never returned (RunLoop treats a returned error as fatal), and is
-  kept (#1572) as an in-process pending count tagged with its local day. Before each
-  real pass reads the count, `applyDispatch` records today's pending launches in one
-  `RecordN` write and fails closed if that write fails (every candidate skips with
-  `daily quota state unreadable: <reason>`, nothing spawns, one
-  `unrecorded launch(es) pending` log line per pass). A dry run never writes, so with
-  launches pending for today it skips with `daily quota state unreadable: unrecorded
-  launch pending`. Pending launches from another local day are discarded, since the
-  gate only counts today, and with the quota off the pending count is left untouched.
-  Residual: the count is memory-only (a persisted marker would hit the same write
-  failure), so a process exit (daemon restart, one-shot `cenci dispatch --once`) loses
-  it and the launches it held go uncounted.
+  once before `Decide` into `Inputs.DailyQuota` (so the gate stays pure) through
+  `Ledger.DailyUsed`, without a lock and creating nothing: the ledger's count once
+  `daily-quota.json` is imported, that file's before. The gate is a pre-check; `Admit`
+  takes the unit with the slot (**Daily quota and launch mark** below). It fails closed
+  while a quota is set: an unreadable, corrupt, unknown-schema, symlinked or untrusted
+  `ledger.json` (or `daily-quota.json` before the import), or a set quota whose state was
+  never populated (`not read this pass`), skips with `daily quota state unreadable:
+  <reason>`.
   Session eligibility applies to every pickup type, because each one launches into the
   repo's session. An unrecognized verdict default-denies with
   `session eligibility unrecognized`.
@@ -1130,7 +1121,9 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   pickup with no recorded branch skips this check while the ticket check still applies); the
   repo cap (`repo concurrency cap reached`); the machine cap (`concurrency cap reached`); then,
   for a dispatch kind only and only below the machine cap, the repair reserve (`capacity
-  reserved for repairs`: `cap - K - usage < need`, see **Repair reserve** above). A
+  reserved for repairs`: `cap - K - usage < need`, see **Repair reserve** above); and
+  last, for a dispatch kind with a quota set, the daily quota (`daily quota reached`),
+  importing `daily-quota.json` first if that has not happened. A
   dispatch launch needs free slots above the live babysit wait records (waiting repairs have
   priority and hold no slot; a wait whose owner process is dead or reused is dropped by this
   `Admit`, see `watch/docs/babysit.md`); a repair needs one. Usage counts a ledger-held worker that also
@@ -1155,8 +1148,20 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   <reason>`). A `--config` that resolves to the default path reads the file once.
   `ReadCapacityStatus` goes through the same loader, so `cenci dispatch status` shows the
   effective totals and caps. The cap pre-filter in `Decide` stays on the loaded config.
-  No subprocess I/O and no second lock happens inside the ledger lock, and #1566's
-  daily-quota `Record` is never called inside it.
+  No subprocess I/O and no second lock happens inside the ledger lock; the one other file
+  read there is the one-time quota import.
+- **Daily quota and launch mark (#2052).** With a quota set, `Admit` reserves ticket, slot
+  and unit in one write before any spawn (`Request.DailyLimit`). `spawnTracker.NewWindow`
+  calls `Ledger.MarkLaunch` just before tmux is asked for the window; if that write fails,
+  tmux is not asked, the run fails with `writing the launch mark: <reason>` and the
+  reservation is released with its unit. From the mark on the unit is kept, whatever window
+  creation returns. A launcher that dies before the mark gives back slot and unit once a
+  complete inventory shows no worker window; one that dies after the spawn keeps the slot
+  while the window exists and the unit for the day. **The one exception to P119** (a crash
+  before the spawn returns slot and unit) is a crash between the mark and the spawn: the unit
+  is kept although nothing was spawned, because the ledger cannot tell it from a crash after
+  the spawn, and counting one launch too many never exceeds the quota. With the quota off no
+  unit is taken and no mark written.
 - **Fail closed.** A nil snapshot, a failed orphan probe, unreadable limits or an unreadable
   ledger admits nothing, and each refused ticket logs its own skip: `capacity observation
   unavailable: daemon snapshot` (or `orphaned container sessions`), `capacity limits
@@ -1167,12 +1172,12 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   is not taken within 5s. A parse failure inside one entry or wait names its position and the
   failing check but no value (`a capacity file is corrupt: entry 3: launcher pid out of
   range`; positions count from 1). It is never reset automatically; manual recovery is in
-  `watch/README.md`. A refused admission leaves the persisted daily-quota count
-  unchanged, because the quota is recorded only after a successful spawn.
+  `watch/README.md`. A refused admission takes no quota unit and does not persist the
+  import.
 - **Settle.** `applyDispatch` wraps the controller to see whether a tmux window creation was
-  attempted. A launch that failed before `NewWindow` ran (and a failed launch-record clear or
-  resume claim, which happen before the spawn) is **released**: the ledger holds zero entries
-  for that ticket. A launch that succeeded, ended with `run.ErrWindowSpawned` (`cenci run` exit
+  attempted. A launch that failed before `NewWindow` ran (a failed launch-mark write
+  included, as are a failed launch-record clear or resume claim, which happen before the
+  spawn) is **released**: the ledger holds zero entries and no quota unit for that ticket. A launch that succeeded, ended with `run.ErrWindowSpawned` (`cenci run` exit
   3: window spawned, setup failed) or failed inside `NewWindow` is **confirmed** to the
   deterministic window `<number>-implement` on the pass's socket, and holds its slot until a
   complete inventory proves no worker. The entry names the directory `cenci run` will record
@@ -1197,21 +1202,27 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   slot for the process lifetime; once the process has exited (a one-shot pass, the daemon
   after a restart) the first complete inventory with no worker window frees it, or
   `ledger.json` is removed by hand after confirming no worker is live (`watch/README.md`).
-- **Pass-start self-heal.** `applyDispatch`'s non-dry-run branch calls
-  `settleOwnReservations` right after the admitter is built and before `admitDecisions`, so
+- **Pass-start self-heal.** `applyDispatch` calls `settleOwnReservations` first on a real
+  pass, before the quota count is read and before `Decide`, so
   the daemon's combined loop, `cenci dispatch loop` and `cenci dispatch --once` all run it
   at the start of every real pass through `RunOnce` (a pass that fails the GitHub-user
   lookup returns earlier and admits nothing anyway; a dry run makes no ledger write). It
   peeks the ledger (no lock) and keeps the `reserved` dispatch entries this process launched
   (`Ledger.Owns` with `os.Getpid()`: pid and start time, so a reused pid is not this
-  process) that are not in flight; a babysit-kind entry and an entry of another live
-  launcher are never touched. With none it returns and reads no tmux inventory. Otherwise it
-  reads the inventory of those entries' sockets once and settles each through `settleOnce`:
+  process) that are not in flight; it never settles a babysit-kind entry or an entry of
+  another launcher. An own entry with a quota unit and no launch mark is **released** first,
+  before any inventory read and whatever tmux shows (`Confirm` refuses it): `dispatch:
+  capacity: released the <kind> reservation left reserved by an earlier failed settle; no
+  launch mark was written, so nothing was spawned and its quota unit is returned`. For the
+  rest it reads the inventory of their sockets once and settles each through `settleOnce`:
   a running `<n>-implement` window is **confirmed** (`dispatch: capacity: confirmed the
   <kind> reservation left reserved by an earlier failed settle; its worker window is
   running`), and a complete inventory read after the entry's `updatedAt` that shows no such
   window **releases** it (`dispatch: capacity: released the <kind> reservation left
-  reserved by an earlier failed settle; no worker window exists`). A tmux server that is not
+  reserved by an earlier failed settle; no worker window exists`). A marked entry is freed
+  with `Ledger.ReleaseAbsent`, never `Release`, so its unit stays counted and the line adds
+  `, and its launch stays counted against the daily quota`; when `ReleaseAbsent` frees
+  nothing the entry stays and no line is logged. A tmux server that is not
   running (`ErrNoServer`) is a complete, empty inventory. An incomplete listing, an unread
   socket or a read before the entry's `updatedAt` leaves the entry `reserved` and logs no
   release (an unreadable or incomplete listing adds a `dispatch: capacity: the tmux
@@ -1224,10 +1235,13 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   unreadable). Passes of one process are not always sequential (tests run several at once),
   so a package-level mutex-guarded in-flight holder set keeps the self-heal off a
   reservation another pass is still settling: `admit` adds the holder, `release` and
-  `confirm` remove it, and the self-heal claims the entries it settles for its own run. The
-  finished-worker release (**Finished-worker release** below) runs right after the
-  self-heal and before `admitDecisions`, so the slot of a worker that finished for now is free
-  for this pass's admissions.
+  `confirm` remove it, and the self-heal claims the entries it settles for its own run.
+  Another process's reservation with a unit and no mark makes the self-heal run
+  `reconcileCapacity` (**Reconcile housekeeping** below) once, so a launcher that died
+  holding the last unit cannot leave every later pass skipped by the pre-check, `--once` and
+  `--interval` passes included (they run no reconcile pass). The finished-worker release
+  (**Finished-worker release** below) runs later, before `admitDecisions`, so the slot of a
+  worker that finished for now is free for this pass's admissions.
 - **Reconcile housekeeping.** `RunReconcileOnce` calls `reconcileCapacity` first (not on a dry
   run, and not stopped by a held reconcile state): it reads the ledger without a lock, and with
   no entry does nothing and reads no tmux. Otherwise it reads the inventory of each ledger
@@ -1235,7 +1249,8 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   of "<owner/repo>#<n>" (no worker window "<name>")` per freed entry (the ledger's strings are
   printed quoted, and a ledger entry whose strings carry a control character or are over-long
   makes the whole ledger unreadable), so whichever launcher
-  admits next sees the freed slots. The release rules are conservative. A confirmed entry is
+  admits next sees the freed slots (a freed `reserved` entry returns its quota unit only
+  when it has no launch mark). The release rules are conservative. A confirmed entry is
   freed by a complete inventory that lists no matching live window (a window whose every pane
   is dead does not hold it). A `reserved` entry (the launcher never confirmed) also needs a
   dead launcher: its pid gone, or its `/proc/<pid>/stat` start time different (a reused pid is
@@ -1319,7 +1334,7 @@ a `Working` swap.
 **Pre-launch re-read.** `Decide` works from what the pass collected. `recheckBeforeLaunch`
 (`prelaunch.go`) runs in the non-dry-run branch of `applyDispatch`, after `Decide` and
 **before** `newAdmitter`/`admitDecisions`, so a rewritten decision takes no worker slot,
-daily-quota record, label edit or window. It covers exactly the decisions admission
+daily-quota unit, label edit or window. It covers exactly the decisions admission
 considers: dispatching decisions of a repo with an explicit `SessionEligible` verdict. For
 each it reads the issue's labels, assignees and state (`gh issue view --json labels,assignees,state`) through the bounded gh helper
 (`execGhBoundedCtx`), and, for a
@@ -1367,7 +1382,7 @@ baseline: every read in both halves happens as it did before #1784.
 (`Planned`, `Manual`, so held by default) and #43 (`Working`, a live `43-implement` window in the
 served snapshot). The idle pass follows a priming pass over the same world; the changed-issue
 pass is the pass after #42 lost `Manual`, so it dispatches; the restart pass is the first pass of a
-fresh process (empty reconcile store, empty stall tracker, no pending launches).
+fresh process (empty reconcile store, empty stall tracker).
 
 | Read | Idle, unshared | Changed issue, unshared | Restart, unshared | Idle, shared |
 |---|---|---|---|---|

@@ -2629,23 +2629,16 @@ failing gate is the logged skip reason):
    query error, or timeout) every candidate is skipped with `container session
    probe failed` (fail-closed); with no docker or podman on PATH the count is 0
    and dispatch proceeds;
-12. when [`dailyQuota`](#configuration) is set, the launches already recorded for the
-    current local day plus this pass's are below it. The quota is off by default, so
-    without it this gate never fires and the store is never read. When it is set, a
-    quota state that cannot be read with certainty (an unreadable, corrupt,
-    unknown-schema or symlinked file or directory) admits no dispatch: every
-    candidate is skipped with `daily quota state unreadable: <reason>`, and the pass
-    logs `dispatch: daily quota state unreadable: <reason>` once. A launch whose
-    recording failed after its spawn (a read-only capacity directory, a full disk, a
-    lock timeout) is kept as a pending count in the running process. Before each real
-    pass reads the count it records today's pending launches in one write: on success
-    the pass gates on the corrected count, and on failure every candidate is skipped
-    with `daily quota state unreadable: <reason>` and nothing is spawned, until the
-    store is writable again. A dry run never writes, so with launches pending for
-    today it skips every candidate with `daily quota state unreadable: unrecorded
-    launch pending`. Pending launches from an earlier local day are discarded. The
-    pending count lives in memory only, so a process exit (a daemon restart, a
-    one-shot `cenci dispatch --once` pass) loses it;
+12. when [`dailyQuota`](#configuration) is set, the units already taken on the
+    current local day plus this pass's dispatches are below it, else `daily quota
+    reached`. This gate is a pre-check that reads the count without a lock; gate 15
+    takes the unit. The quota is off by default, so without it this gate never fires
+    and the count is never read. When it is set, a count that cannot be read with
+    certainty (an unreadable, corrupt, unknown-schema, symlinked or untrusted
+    `ledger.json`, or `daily-quota.json` before the quota import) admits no
+    dispatch: every candidate is skipped with `daily quota state unreadable:
+    <reason>`, and the pass logs `dispatch: daily quota state unreadable: <reason>`
+    once;
 13. the current local time is outside `quietHours`;
 14. the resolved agent still has estimated token budget (see [Usage
     budgets](#usage-budgets) — when `agentLimits` is set this is computed from local
@@ -2655,8 +2648,10 @@ failing gate is the logged skip reason):
     [Pre-launch re-read](#shared-worker-limit-and-the-admission-ledger) below), then the
     launch reserves a slot in the shared admission ledger (see
     [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) below) just
-    before it spawns, else one of `worker already reserved`, `branch writer active`,
-    `repo concurrency cap reached`, `concurrency cap reached`, or a fail-closed
+    before it spawns (with a quota set, the same write takes its daily-quota unit),
+    else one of `worker already reserved`, `branch writer active`,
+    `repo concurrency cap reached`, `concurrency cap reached`, `daily quota reached`,
+    or a fail-closed
     `capacity ledger unreadable: <path>: <reason>`, `capacity limits unreadable:
     <reason>` or `capacity observation unavailable: <what>`. Only a ticket every gate
     above let through is ever admitted, so its single `<owner/repo>#<n> skip: <reason>`
@@ -2763,7 +2758,7 @@ fan-out, not by this cap.
   decision's issue (labels, assignees, state) and, for a decision with a plan, the plan
   file's fingerprint. Only decisions admission would consider are read (a session-eligible
   repo's dispatching decisions). A decision that no longer qualifies becomes one skip line
-  and takes no slot, quota record, label edit or window. It fails closed: an unreadable,
+  and takes no slot, quota unit, label edit or window. It fails closed: an unreadable,
   truncated, timed-out or unrecognized read skips the ticket for this pass and the next
   pass reads it again. The checks run in this order and the first failing one names the
   skip:
@@ -2803,6 +2798,16 @@ fan-out, not by this cap.
   is unchanged: a window whose every pane is dead is released by the rule above with its
   `(no worker window ...)` line, and a live pane whose ticket still carries `Working` keeps
   its slot. See `docs/dispatch-reconcile.md`.
+- **Daily quota and launch mark.** With `dailyQuota` set, a dispatch launch reserves its
+  ticket, slot and quota unit in one ledger write before anything is launched. That write
+  decides: it can refuse with `daily quota reached` after the pre-check passed. Just before
+  it asks tmux for the window, dispatch writes a launch mark on the reservation. If that
+  write fails, tmux is not asked, the slot and unit are returned and the run failure ends in
+  `writing the launch mark: <reason>`. A launch that failed before tmux was asked returns its
+  unit too. From the mark on the unit is kept, even when window creation fails, so **a tmux
+  error that repeats on every pass uses one unit per retry until the daily limit is
+  reached**. A launcher that dies before the mark returns the unit when its entry is freed;
+  one that dies after it does not. With the quota off no unit is taken and no mark written.
 - **Fail closed.** An unreadable limits file, an unavailable daemon snapshot or orphan count,
   or an unreadable ledger admits nothing and says why. A ledger that fails to parse, has an
   unknown schema, is symlinked, is replaced by a writer on every read attempt (`a capacity
@@ -2830,16 +2835,25 @@ fan-out, not by this cap.
   so an inventory alone never frees it while that process runs. Each launcher therefore
   heals its own failed settles. Dispatch does it at the start of every non-dry-run pass (the
   daemon's combined loop, `cenci dispatch loop` and `cenci dispatch --once`), before the
-  pass's first admission: from one tmux inventory it confirms each `reserved` dispatch entry
-  this process launched whose worker window is running (`dispatch: capacity: confirmed the
-  <kind> reservation left reserved by an earlier failed settle; its worker window is
-  running`) and releases one a complete inventory, read after the entry last changed, shows
-  has no worker window (`dispatch: capacity: released the <kind> reservation left reserved
-  by an earlier failed settle; no worker window exists`; a tmux server that is not running is
-  such an inventory). An inventory that cannot say (a socket not read, an incomplete
-  listing) leaves the entry for a later pass, and a babysit repair's entry, another live
-  process's entry and a launch still in flight in this process are never touched. A pass
-  with no such entry reads no tmux inventory, and a dry run writes nothing. A babysit
+  pass reads the quota count and before its first admission. It takes each `reserved`
+  dispatch entry this process launched. One that holds a quota unit and no launch mark is
+  released without looking at tmux, and its unit is returned (`dispatch: capacity: released
+  the <kind> reservation left reserved by an earlier failed settle; no launch mark was
+  written, so nothing was spawned and its quota unit is returned`). The others are judged
+  from one tmux inventory: it confirms one whose worker window is running (`dispatch:
+  capacity: confirmed the <kind> reservation left reserved by an earlier failed settle; its
+  worker window is running`) and releases one a complete inventory, read after the entry last
+  changed, shows has no worker window (`dispatch: capacity: released the <kind> reservation
+  left reserved by an earlier failed settle; no worker window exists`; a tmux server that is
+  not running is such an inventory). A marked entry released this way keeps its unit, and the
+  line ends `; no worker window exists, and its launch stays counted against the daily
+  quota`. An inventory that cannot say (a socket not read, an incomplete listing) leaves the
+  entry for a later pass. The retry never settles a babysit repair's entry, another process's
+  entry or a launch still in flight in this process. When another process left a reservation
+  with a unit and no mark, the pass also applies the reconcile release rules once (a freed
+  entry logs `reconcile: capacity: released the <kind> reservation of "<owner/repo>#<n>" (no
+  worker window "<name>")`), so a launcher that died holding the last unit does not block
+  every later pass, `cenci dispatch --once` included. A dry run writes nothing. A babysit
   supervisor settles its own stranded entry the same way on its next tick (a running worker
   window confirms it, a complete inventory with none releases it). Once the launcher process
   has exited (for the daemon, after a restart), the first complete inventory with no worker
@@ -2858,14 +2872,19 @@ fan-out, not by this cap.
   A stale older process logs `capacity ledger unreadable: <path>: a capacity file has an
   unknown schema`, but `cenci dispatch status` run from the upgraded binary reads the new
   schema and looks healthy, so check the running processes.
-- **Quota import.** No launcher takes a quota unit from the ledger yet: dispatch still counts
-  in `daily-quota.json` ([`dailyQuota`](#configuration)). The first admission that asks for a
-  unit imports today's count from that file (0 if it is absent or dated another day) in the
-  write that admits it. A file that cannot be read refuses that admission with a `daily
-  quota: <error>` error and is left as it is. After the import the old counter refuses to
-  read or record (`the daily quota now lives in the capacity ledger`), and `daily-quota.json`
-  stays in place, no longer updated. A dispatch pass of an older binary that is already
-  running can still launch workers that are not counted.
+- **Quota import and recovery.** Until the first dispatch launch with
+  [`dailyQuota`](#configuration) set, the day's count is in `daily-quota.json` under the
+  capacity directory, and the pre-check and `dispatch status` read it there. The first
+  admission that asks for a unit imports today's count from that file (0 if it is absent or
+  dated another day) into `ledger.json` in the write that admits it. From then on the count is
+  in `ledger.json`: `daily-quota.json` stays in place, no longer read or updated, and the old
+  counter refuses to read or record (`the daily quota now lives in the capacity ledger`). A
+  dry run and `dispatch status` import nothing. A count that cannot be read blocks every
+  dispatch (`daily quota state unreadable: <reason>`) and is never reset. To recover a
+  `daily-quota.json` before the import, make it a regular file you own with no group or world
+  write, or remove it, which restarts today's count at 0. An unreadable `ledger.json` blocks
+  both before and after the import; recover it as under **Fail closed**. A dispatch pass of an
+  older binary that is already running can still launch workers that are not counted.
 - **Rollback.** To go back to an older version, let every worker finish and close its window,
   stop the daemon (`cenci daemon stop`), each babysit supervisor (`cenci babysit stop <pr>`)
   and any `cenci dispatch --interval` loop, remove `ledger.json` from the capacity directory,
@@ -3665,7 +3684,7 @@ Dispatch reads the same `config.json` as `run`, under a top-level `"dispatch"` b
 | `repairReserve` | `0` | Machine slots kept free for babysit repairs (`ci-repair`, `merge-repair`, `babysit-review`), so a red or conflicting PR is not starved by long implement runs. An integer `>= 0` below `concurrencyCap`: a dispatch launch (`implement`, `plan`, `replan`, `resume`) is admitted only while used slots + 1 + live repair waits `<= concurrencyCap - repairReserve`, otherwise it skips with `capacity reserved for repairs`; a repair still needs one free slot under `concurrencyCap`. Running repairs count toward the cap, and the reserve never kills or stops a running worker. `0` (the default) reserves nothing, for every repo mode. A `null`, negative, fractional or non-numeric value is a config error naming `dispatch.repairReserve`, and a value above `0` that is at least `concurrencyCap` (including any value above `0` with a cap of `0`) is a config error naming both keys. An invalid value makes the limits unreadable, so dispatch **and** babysit repairs admit nothing (`capacity limits unreadable: <reason>`) until the config is fixed. Under `--config <alt>` the larger of the two files' reserves applies. `cenci dispatch status` and `cenci autonomy status` print `, <K> reserved for repairs` after the slot count. See [Shared worker limit](#shared-worker-limit-and-the-admission-ledger) |
 | `needInputThreshold` | `1` | Pause dispatch when at least this many windows await input |
 | `memoryHeadroom` | `25` | Minimum percent of a repo's container memory limit that must be free before dispatch picks up into it (integer 0–100; `0` disables the gate; see [Pickup rules and gates](#pickup-rules-and-gates)); a non-integer, `null`, negative or >100 value is a config error |
-| `dailyQuota` | `off` | Max dispatch launches per real local calendar day, persisted under `$XDG_STATE_HOME/cenci/capacity/` so the count carries across restarts and processes and starts at 0 on the next local date. Off by default: absent and the string `"off"` both mean no limit, and while off the store is never read or written. An integer `N` counts `N` launches per day and skips further pickups with `daily quota reached`; `0` pauses every dispatch; `null`, a negative number, a non-integer or any other string (`"OFF"` and `"5"` included) is a config error naming `dispatch.dailyQuota`. With a quota set, an unreadable, corrupt, unknown-schema or symlinked quota state blocks every dispatch (`daily quota state unreadable: <reason>`) and is never auto-reset: remove `daily-quota.json` under the capacity directory by hand to recover. A launch whose recording fails is kept as a pending count in the running process and recorded in one write before the next real pass reads the count; while that write fails the pass skips every candidate with `daily quota state unreadable: <reason>`, and a dry run with launches pending for today skips with `daily quota state unreadable: unrecorded launch pending`. Pending launches from an earlier day are discarded, and a process exit (daemon restart, `cenci dispatch --once`) loses the pending count. `cenci dispatch status` prints `dailyQuota: off` or `dailyQuota: N per local day (used X)` |
+| `dailyQuota` | `off` | Max dispatch launches per real local calendar day, persisted under `$XDG_STATE_HOME/cenci/capacity/` so the count carries across restarts and processes and starts at 0 on the next local date. Off by default: absent and the string `"off"` both mean no limit, and while off the quota is never read or written. An integer `N` counts `N` launches per day and skips further pickups with `daily quota reached`; `0` pauses every dispatch; `null`, a negative number, a non-integer or any other string (`"OFF"` and `"5"` included) is a config error naming `dispatch.dailyQuota`. Each launch reserves its unit with its worker slot before anything is spawned; one that never reached tmux returns it and one that did keeps it, even if the window then fails (see [Daily quota and launch mark](#shared-worker-limit-and-the-admission-ledger)). The count is in `daily-quota.json` until the first launch imports it and in `ledger.json` after that. An unreadable count blocks every dispatch (`daily quota state unreadable: <reason>`) and is never auto-reset; recovery is under [Quota import and recovery](#shared-worker-limit-and-the-admission-ledger). `cenci dispatch status` prints `dailyQuota: off` or `dailyQuota: N per local day (used X)` |
 | `quietHours` | none | Local-clock window to suppress dispatch; `startHour > endHour` wraps midnight, `start == end` disables |
 | `planStalenessTolerance` | `5` | Max commits a plan may fall behind before it is skipped as stale (see [Path-aware staleness](#path-aware-staleness) for scoping the count via `stalenessPaths`) |
 | `pipelineStageGate` | `true` | Skip tickets whose persisted `cenci pipeline` stage is `finalized` (see [Pickup rules and gates](#pickup-rules-and-gates)); set `false` to disable the gate entirely |

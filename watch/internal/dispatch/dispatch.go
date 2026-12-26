@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/capacity"
@@ -32,128 +31,22 @@ var resolveLaunchSocket = tmux.ResolveSocket
 // calls it before each spawn so tests can inject a failure.
 var clearLaunchFn = pipeline.ClearLaunch
 
-// dailyQuotaFn is the persisted daily launch counter seam (#1566). applyDispatch
-// calls it only when Config.DailyQuota is set, so a pass with the quota off
-// never opens, reads or writes the capacity store. Tests point it at a temp
-// directory (TestMain, useQuotaDir) so no ambient state directory is touched.
-var dailyQuotaFn = func() *capacity.DailyQuota { return capacity.NewDailyQuota(capacity.Dir()) }
-
-// readDailyQuota resolves Inputs.DailyQuota for one pass (#1566). A nil counter
-// (quota off) reads nothing and returns the zero state, which the gate ignores.
-// A real pass reads under the store lock (Used); a dry run takes no lock and
-// creates nothing (Peek). A failed read yields the path-free reason as
-// Unreadable and logs it once per pass, so the gate blocks every dispatch.
-func readDailyQuota(q *capacity.DailyQuota, now time.Time, dryRun bool, out io.Writer) DailyQuotaState {
-	if q == nil {
+// readDailyQuota resolves Inputs.DailyQuota for one pass (#1566), the pre-check
+// of the unit Admit takes. A nil limit (quota off) reads nothing and returns the
+// zero state, which the gate ignores. The count is read with no lock and creates
+// nothing (capacity.(*Ledger).DailyUsed). A failed read yields the path-free
+// reason as Unreadable and logs it once per pass, so the gate blocks every
+// dispatch.
+func readDailyQuota(limit *int, now time.Time, out io.Writer) DailyQuotaState {
+	if limit == nil {
 		return DailyQuotaState{}
 	}
-	read := q.Used
-	if dryRun {
-		read = q.Peek
-	}
-	used, err := read(now)
+	used, err := capacityLedgerFn().DailyUsed(now)
 	if err != nil {
 		logf(out, "dispatch: daily quota state unreadable: %s\n", err)
 		return DailyQuotaState{Unreadable: err.Error()}
 	}
 	return DailyQuotaState{Read: true, Used: used}
-}
-
-// readDailyQuotaFn is the seam over readDailyQuota, so a test can fail the read
-// that follows a successful pending-launch flush.
-var readDailyQuotaFn = readDailyQuota
-
-// pendingLaunches counts launches (#1572) whose capacity.DailyQuota.Record
-// failed after a successful spawn, tagged with their local day. It lives in
-// memory only: the failure it covers is an unwritable store, so it cannot be
-// persisted, and a process exit drops it. One process resolves one capacity
-// directory, so one package-level value serves every pass. The mutex is held
-// across the flush, which may wait for the store's lock timeout; passes run one
-// at a time in both loops.
-var pendingLaunches struct {
-	mu  sync.Mutex
-	day string
-	n   int
-}
-
-// localDay is now's local calendar date. It applies the same rule as the
-// unexported capacity.day (now.In(time.Local), "2006-01-02"), so a pending
-// launch's day compares equal to the day the store counts it on; keep the two
-// in step.
-func localDay(now time.Time) string { return now.In(time.Local).Format("2006-01-02") }
-
-// addPendingLaunch counts one unrecorded launch on now's local day. A pending
-// count from another day is dropped first: the gate only counts today.
-func addPendingLaunch(now time.Time) {
-	pendingLaunches.mu.Lock()
-	defer pendingLaunches.mu.Unlock()
-	today := localDay(now)
-	if pendingLaunches.day != today {
-		pendingLaunches.day, pendingLaunches.n = today, 0
-	}
-	pendingLaunches.n++
-}
-
-// pendingLaunchState returns the pending launch day and count (tests).
-func pendingLaunchState() (day string, n int) {
-	pendingLaunches.mu.Lock()
-	defer pendingLaunches.mu.Unlock()
-	return pendingLaunches.day, pendingLaunches.n
-}
-
-// resetPendingLaunches clears the pending launches (tests).
-func resetPendingLaunches() {
-	pendingLaunches.mu.Lock()
-	defer pendingLaunches.mu.Unlock()
-	pendingLaunches.day, pendingLaunches.n = "", 0
-}
-
-// settlePendingLaunches records the launches whose Record failed earlier
-// (#1572), before the pass reads the count. It returns "" when nothing blocks
-// the pass, or the path-free reason the pass must fail closed on:
-//   - nothing pending, or pending launches from a day other than today's: ""
-//     (a real pass discards the latter, because the gate only counts today; a
-//     dry run changes nothing);
-//   - a dry run with launches pending for today: reasonDailyQuotaRecordPending,
-//     because a dry run never writes;
-//   - otherwise all of them are recorded in one RecordN write: "" on success
-//     (the count clears), the write error's text on failure (the count stays).
-func settlePendingLaunches(q *capacity.DailyQuota, now time.Time, dryRun bool, out io.Writer) string {
-	pendingLaunches.mu.Lock()
-	defer pendingLaunches.mu.Unlock()
-	if pendingLaunches.n == 0 {
-		return ""
-	}
-	if pendingLaunches.day != localDay(now) {
-		if !dryRun {
-			pendingLaunches.day, pendingLaunches.n = "", 0
-		}
-		return ""
-	}
-	if dryRun {
-		logf(out, "dispatch: daily quota: %d unrecorded launch(es) pending (dry run, not recorded)\n", pendingLaunches.n)
-		return reasonDailyQuotaRecordPending
-	}
-	if err := q.RecordN(now, pendingLaunches.n); err != nil {
-		logf(out, "dispatch: daily quota: %d unrecorded launch(es) pending: %s\n", pendingLaunches.n, err)
-		return err.Error()
-	}
-	pendingLaunches.day, pendingLaunches.n = "", 0
-	return ""
-}
-
-// resolveDailyQuota resolves Inputs.DailyQuota for one pass: it settles pending
-// launches first and fails the pass closed when that does not clear them, and
-// otherwise reads the count. With the quota off (nil counter) it returns the
-// zero state and never touches the pending launches.
-func resolveDailyQuota(q *capacity.DailyQuota, now time.Time, dryRun bool, out io.Writer) DailyQuotaState {
-	if q == nil {
-		return DailyQuotaState{}
-	}
-	if hold := settlePendingLaunches(q, now, dryRun, out); hold != "" {
-		return DailyQuotaState{Unreadable: hold}
-	}
-	return readDailyQuotaFn(q, now, dryRun, out)
 }
 
 // replanContextToken (#828) is the escape-hatch token appended to the run
@@ -288,8 +181,8 @@ type dispatchDeps struct {
 // RunOnce gathers inputs (tickets, plans, snapshot, clock), runs the pure
 // engine, logs every decision, then dispatches each ActionDispatch via run.Run
 // (unless dryRun). The daily quota (#1566), when Config.DailyQuota is set, is
-// read from and recorded to the persisted capacity store by applyDispatch. It
-// returns the full decision table alongside the first collection error
+// read from the capacity ledger and reserved there with the slot by
+// applyDispatch. It returns the full decision table alongside the first collection error
 // encountered (CollectTickets, then per-repo ReadPlans), if any -- all existing
 // logging is unchanged, this only additionally surfaces the error to the caller
 // instead of swallowing it.
@@ -589,7 +482,7 @@ func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out 
 // file's fingerprint. One that gained a default-held label, is no longer solely
 // the current user's, was closed, or has an edited plan becomes a `pre-launch:`
 // skip, and a read that fails or times out does too. This happens after Decide and
-// before admission, so a skipped ticket takes no capacity slot, quota record,
+// before admission, so a skipped ticket takes no capacity slot, quota unit,
 // label edit or window. A dry run does no re-read.
 //
 // Every decision that would spawn is admitted by the shared capacity ledger
@@ -599,22 +492,14 @@ func readPlansForRepos(repos []RepoConfig, syncs map[string]mainSyncResult, out 
 // prints the decisions and then, for each launching decision, the spawn command
 // run.Run's own dry run shows for the same run.Opts (#1630), spawning nothing.
 //
-// With Config.DailyQuota set (#1566), the persisted count is read once before
-// Decide (Used on a real pass, Peek on a dry run) and one launch is recorded
-// after each successful spawn, whether or not the Working claim then succeeds.
-// A failed spawn and a dry run record nothing, and a failed record is logged,
-// not returned (RunLoop treats a returned error as fatal).
-//
-// A failed record (#1572) is kept in an in-process pending count tagged with
-// its local day. Every real pass with the quota set records today's pending
-// launches in one write before the read, and fails closed if that write fails:
-// each candidate is skipped with the unreadable reason and nothing is spawned,
-// until the store is writable again. A dry run never writes, so pending
-// launches for today make it skip with a fixed reason. Pending launches from an
-// earlier local day are discarded, since the gate only counts today. The count
-// lives in memory only: a process exit (a daemon restart, a one-shot pass)
-// drops it, which is the one residual undercount. With the quota off the store
-// is never opened and the pending count is left alone.
+// With Config.DailyQuota set (#1566), the count is read once before Decide as a
+// pre-check, and each admission takes a unit in the same ledger write as the slot
+// (#2052). The launch mark is written just before tmux is asked for the window,
+// and nothing is spawned if that write fails. A launch that never reached tmux
+// returns the unit with the slot; one that did keeps it, whether or not the
+// window or the Working claim then succeeds. A dry run reads the count and writes
+// nothing. A real pass first retries the settles that failed earlier
+// (settleOwnReservations), so a returned unit is counted as free.
 func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut TicketMutator, dryRun bool, out io.Writer) ([]Decision, error) {
 	if out == nil {
 		out = os.Stdout
@@ -628,13 +513,14 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 	}
 	sessionByRepo := buildSessionByRepo(cfg.Repos)
 
-	// Daily quota (#1566): the seam is called, and the store touched, only when a
-	// quota is set. The read happens here, before Decide, so the gate stays pure.
-	var quota *capacity.DailyQuota
-	if cfg.DailyQuota != nil {
-		quota = dailyQuotaFn()
+	// First, retry the settle of any reservation an earlier pass of this process
+	// left reserved (#1578), so the slot and quota unit it holds are free for this
+	// pass's count and admissions.
+	if !dryRun {
+		settleOwnReservations(capacityLedgerFn(), out)
 	}
-	quotaState := resolveDailyQuota(quota, deps.Now, dryRun, out)
+	// Daily quota (#1566): read here, before Decide, so the gate stays pure.
+	quotaState := readDailyQuota(cfg.DailyQuota, deps.Now, out)
 
 	// The same per-repo socket is used to probe, reserve and launch.
 	modes := PassModes(cfg)
@@ -749,12 +635,9 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		}
 		recheckBeforeLaunch(cfg, decisions, eligibility, deps.CurrentUser, dirByRepo, out)
 		adm = newAdmitter(cfg, deps, modes, sockets, dirByRepo, out)
-		// First, retry the settle of any reservation an earlier pass of this process
-		// left reserved (#1578), so the slot it holds is free for this pass's Admit.
-		settleOwnReservations(adm.ledger, out)
-		// Then free the slot of every worker that finished for now (#1637), so
-		// the admissions below, and a resume of an answered Input Needed ticket,
-		// are not refused by a window left open at its prompt.
+		// Free the slot of every worker that finished for now (#1637), so the
+		// admissions below, and a resume of an answered Input Needed ticket, are
+		// not refused by a window left open at its prompt.
 		releaseFinishedWorkers(adm.ledger, deps.Tickets, deps.Snapshot, deps.SnapshotReadAt, "dispatch", out)
 		permits = adm.admitDecisions(decisions, eligibility)
 	}
@@ -849,7 +732,7 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 		spawnCtrl := ctrl
 		var tracker *spawnTracker
 		if ctrl != nil {
-			tracker = &spawnTracker{Controller: ctrl}
+			tracker = &spawnTracker{Controller: ctrl, mark: adm.launchMark(permits[i])}
 			spawnCtrl = tracker
 		}
 		splitClients := modes.For(d.Ticket.Repo).HasStageAgents()
@@ -895,21 +778,6 @@ func applyDispatch(cfg Config, deps dispatchDeps, ctrl run.Controller, mut Ticke
 			continue
 		}
 		decisions[i].Spawned = true
-		// One launch per successful spawn (#1566), before the claim below: a spawn
-		// whose Working claim then fails still happened and still counts. Never on
-		// a dry run (returned above) or a failed spawn (continued above). A failed
-		// record is logged, not returned -- RunLoop treats a returned error as
-		// fatal. A corrupt, unknown-schema or symlinked file fails closed on the
-		// next pass's read. A failed record is kept as a pending launch (#1572): the
-		// next real pass records it in one write before reading the count and fails
-		// closed while that write fails, so the limit stays enforced. Only a process
-		// exit before then loses it.
-		if quota != nil {
-			if err := quota.Record(deps.Now); err != nil {
-				logf(out, "dispatch: #%d recording daily quota launch failed: %v\n", d.Ticket.Number, err)
-				addPendingLaunch(deps.Now)
-			}
-		}
 		// The resume path already claimed Working above, before the spawn;
 		// the ordinary path claims it here, synchronously after, so no later
 		// pass can re-pick the ticket during the spawn→self-label window.
@@ -976,9 +844,7 @@ var errConfigReload = errors.New("loading dispatch config")
 
 // RunLoop reloads Config from configPath and runs RunOnce immediately and then
 // on every interval tick. The daily quota (#1566), when set, lives in the
-// persisted capacity store, so it carries across ticks and restarts. A launch
-// whose recording failed (#1572) carries across ticks in memory only: a restart
-// loses it.
+// persisted capacity ledger, so it carries across ticks and restarts.
 // modelOverride, when non-empty (the --model CLI flag), is re-applied to Config
 // every tick, since each tick reloads Config fresh from disk and would
 // otherwise drop it. It blocks until the process exits.
@@ -990,8 +856,8 @@ func RunLoop(configPath string, ctrl run.Controller, mut TicketMutator, interval
 	// config. #1385: a failed config reload (a bad hand edit of a filter, say)
 	// is the same kind of non-fatal condition -- the tick was skipped and the
 	// error logged, and the corrected file dispatches again on the next tick.
-	// The initial LoadConfig in runDispatch still exits 1, and every other
-	// error stays fatal exactly as today.
+	// The initial LoadConfig in runDispatch still exits 1, and every error
+	// isLoopContinuable rejects stays fatal.
 	if err := dispatchTick(configPath, ctrl, mut, out, modelOverride); err != nil && !isLoopContinuable(err) {
 		return err
 	}
@@ -1006,15 +872,16 @@ func RunLoop(configPath string, ctrl run.Controller, mut TicketMutator, interval
 }
 
 // isLoopContinuable reports whether err leaves RunLoop running: a per-repo
-// session sentinel (#927, #1464) or a skipped config reload (#1385).
+// session sentinel (#927, #1464), a skipped config reload (#1385) or a failed
+// launch mark (#2052).
 func isLoopContinuable(err error) bool {
-	return isSessionSentinel(err) || errors.Is(err, errConfigReload)
+	return isSessionSentinel(err) || errors.Is(err, errConfigReload) || errors.Is(err, errLaunchMark)
 }
 
 // dispatchTick is RunLoop's per-tick body: reload Config from configPath,
 // re-apply modelOverride (if set) since the reload otherwise wins, then run
 // one dispatch pass against the resulting config. On a reload error the tick
-// is skipped entirely (no dispatch, no quota read or record) and errConfigReload
+// is skipped entirely (no dispatch, no quota read or unit) and errConfigReload
 // is returned, so a bad edit between ticks cannot crash the loop or silently
 // dispatch against a stale config (or against unrestricted defaults).
 func dispatchTick(configPath string, ctrl run.Controller, mut TicketMutator, out io.Writer, modelOverride string) error {

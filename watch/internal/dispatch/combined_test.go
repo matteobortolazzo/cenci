@@ -1570,9 +1570,7 @@ func (w *combinedWorld) runPass(cfg Config, kind passKind) (passOutcome, passTot
 	w.t.Helper()
 	store := &memStore{}
 	stall := newStallTracker()
-	if kind == passRestart {
-		resetPendingLaunches()
-	} else {
+	if kind != passRestart {
 		w.arrange(passIdle)
 		runPassHalves(cfg, fakeController{}, &fakeMutator{}, io.Discard, store, stall)
 	}
