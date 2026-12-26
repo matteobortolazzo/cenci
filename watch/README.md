@@ -2833,6 +2833,9 @@ fan-out, not by this cap.
   restart the daemon (`cenci daemon restart`), re-arm each babysit supervisor (`cenci babysit
   list` shows them; `cenci babysit stop <pr>`, then arm again) and restart any `cenci
   dispatch --interval` loop. The file needs no repair.
+  A stale older process logs `capacity ledger unreadable: <path>: a capacity file has an
+  unknown schema`, but `cenci dispatch status` run from the upgraded binary reads the new
+  schema and looks healthy, so check the running processes.
 - **Quota import.** No launcher takes a quota unit from the ledger yet: dispatch still counts
   in `daily-quota.json` ([`dailyQuota`](#configuration)). The first admission that asks for a
   unit imports today's count from that file (0 if it is absent or dated another day) in the

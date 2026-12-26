@@ -243,9 +243,8 @@ the `cenci` dependency list on `linux` or `darwin`, `amd64` or `arm64`. Every te
   `reserved` entry, marked or not.
 - A crash between the mark and the spawn keeps the unit: counting one launch too many never
   exceeds the quota.
-- A `Confirm` with a different launch ID clears the entry's stored run handle when the new
-  handle is empty instead of keeping it: a handle belongs to one launch ID and must not survive
-  onto another launch.
+- A stored run handle belongs to one launch ID. A `Confirm` with a different launch ID and no
+  handle is refused with `ErrInvalidRequest` and leaves the entry unchanged.
 
 The proof is `TestUnitStaysChargedWhenTheLauncherDiesAfterTheSpawn` in
 `internal/capacity/ledger_test.go`: after the second recovery there are 0 slots and 1 unit.
@@ -262,3 +261,7 @@ file and the next write retries it. Only the ledger does this: the other users o
 `Store.WriteFile` gain nothing from a new failure mode.
 The tests in `internal/capacity/store_test.go` cover the order and the failure; the sync on
 macOS is pending, with the comparison run above.
+
+**Known limit:** the `cenci` state directory's own entry, in its parent directory, is never
+synced. When that directory was only just created, a power loss around the very first write
+could lose the ledger.
