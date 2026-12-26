@@ -117,7 +117,57 @@ assert_file_contains "${PHASE9}" "${CLEANUP_PARENT_GAPS_MARKER}" \
 assert_file_lacks "${PHASE9}" "${RETIRED_TRAILER_MARKER}" \
   "must retire the unconditional last-child double-Fixes trailer rule"
 
+# --- phase-9-pr.md — the gate always holds a UI parent (#2085) --------------
+# Scoped to the gate section, extracted by its exact headings: an empty or
+# unterminated extraction fails, never passes vacuously.
+GATE_END_HEADING='## Stale Parent Reference (not last child only)'
+GATE_SECTION="$(awk -v start="${GATE_HEADING_MARKER}" -v end="${GATE_END_HEADING}" '
+  $0 == start { on = 1 } on && $0 == end { found = 1; exit } on { print } END { exit !found }' "${PHASE9}")" \
+  || { fail "phase-9-pr.md: could not extract the Parent Close Gate section"; GATE_SECTION=""; }
+assert_gate_contains() {
+  # $1=needle $2=description
+  [[ -n "$1" ]] || { fail "$2: empty needle"; return; }
+  [[ -n "${GATE_SECTION}" ]] || { fail "$2: gate section not found"; return; }
+  [[ "${GATE_SECTION}" == *"$1"* ]] || fail "Parent Close Gate $2 (expected to contain: $1)"
+}
+
+UI_PARENT_SENTENCE='A parent is a UI parent when it carries the `ui:visual-check` or `Browser` label, has a Design Direction heading at any level and in any case with an optional trailing colon, or matches the `frontend-classification` skill'"'"'s rule.'
+
+assert_gate_contains '--json title,labels,body' "must fetch the parent's title, labels and body"
+assert_gate_contains "${UI_PARENT_SENTENCE}" "must say what a UI parent is"
+assert_gate_contains 'When unsure whether the parent is a UI parent, treat it as a UI parent and hold it.' \
+  "must treat an uncertain classification as UI"
+assert_gate_contains 'A UI parent'"'"'s verdict is always `hold`, even when every criterion is met' \
+  "must always hold a UI parent"
+assert_gate_contains 'then one line per unmet criterion with a one-line reason it is unmet' \
+  "gap report must list the unmet criteria"
+assert_gate_contains 'The required screenshots are checked only by `/cenci:close <parentId>`; run it after this pull request merges.' \
+  "gap report must say where the screenshots are checked"
+assert_gate_contains 'If the parent is in fact not a UI ticket, the owner closes it by hand with `gh issue close <parentId>` and a comment saying why.' \
+  "held comment must say what to do for a non-UI parent"
+assert_gate_contains 'This takes precedence over every `close` path in this section.' \
+  "UI hold must outrank every close path"
+assert_gate_contains 'This takes precedence over judging the parent backend under that skill'"'"'s "none of these signals" fallback.' \
+  "unsure rule must outrank the backend fallback"
+assert_gate_contains 'A UI parent with no `### Acceptance Criteria` section gets `hold`' \
+  "must hold a UI parent that has no criteria section"
+assert_gate_contains 'If the title, labels or body still cannot be read after one retry, the verdict is `hold`' \
+  "must hold an unreadable title, labels or body"
+assert_gate_contains 'the UI status and the signal that matched' "audit record must store the UI status"
+
+# The UI check is decided before the "no criteria section" exit.
+if [[ "${GATE_SECTION}" != *"${GATE_NO_AC_SECTION_MARKER}"* ]]; then
+  fail "Parent Close Gate must keep the no-criteria-section exit"
+elif [[ "${GATE_SECTION%%"${GATE_NO_AC_SECTION_MARKER}"*}" != *"${UI_PARENT_SENTENCE}"* ]]; then
+  fail "Parent Close Gate must decide the UI check before the no-criteria-section exit"
+fi
+
 # --- SKILL.md / README / orchestration prose -------------------------------
+
+UI_HOLD_SENTENCE='Parent Close Gate holds every UI parent for `/cenci:close <parent>`'
+for doc in "${ORCHESTRATION_DOC}" "${FLOW_README}" "${IMPLEMENT_SKILL}"; do
+  assert_file_contains "${doc}" "${UI_HOLD_SENTENCE}" "must state that the gate holds every UI parent"
+done
 
 assert_file_contains "${IMPLEMENT_SKILL}" "${SKILL_EDGE_CASE_MARKER}" \
   "must record the last-child-is-not-parent-completion edge case"

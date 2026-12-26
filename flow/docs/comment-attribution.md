@@ -72,7 +72,7 @@ produced a given comment. flow's fourteen kinds:
 | Kind | File / call site | Marker | Consumers |
 |---|---|---|---|
 | `plan-comment` | `skills/implement/phases/phase-1-plan.md` — `## Persist the Plan`'s `planComment` step | `<!-- cenci-plan-comment -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |
-| `parent-gap-report` | `skills/implement/phases/phase-9-pr.md` — the parent acceptance-criteria gap report | `<!-- cenci-parent-gap-report -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); `watch/internal/babysit` (merge-time parent-close gate) |
+| `parent-gap-report` | `skills/implement/phases/phase-9-pr.md` — the Parent Close Gate's gap report on a held parent: unmet acceptance criteria and, for a UI parent (always held), the `/cenci:close` screenshot line | `<!-- cenci-parent-gap-report -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); `watch/internal/babysit` (merge-time parent-close gate) |
 | `followup-tracked` | `skills/implement/phases/phase-9-pr.md` — the followups-tracked comment | `<!-- cenci-followup-tracked -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`) |
 | `rebase-conflict` | `skills/implement/phases/phase-9-pr.md` — `## Rebase Conflicts`' lean-ticket product-decision question | `<!-- cenci-rebase-conflict -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); Phase 9 re-entry, which reads the latest human reply after it |
 | `review-stop` | `skills/implement/phases/phase-6-7-review.md` — `## Unattended Review Stop`'s ticket comment for an unattended session's review-stage gate | `<!-- cenci-review-stop -->` | `isCenciAuthored` (`watch/internal/dispatch/resume.go`); human triage of the ticket — no flow code reads it back |

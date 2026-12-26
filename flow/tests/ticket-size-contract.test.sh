@@ -358,12 +358,36 @@ grep -qE '(^|[^-a-z])evidence-missing([^-a-z]|$)' <<< "${CLOSE_HEADER}" || fail 
 CLOSE_EXIT_CODES="$(awk '/^# Exit codes:/ { s = 1 } s { sub(/^#[[:space:]]*/, ""); printf "%s ", $0 }' <<< "${CLOSE_HEADER}")" || fail "close-parent.sh exit code extraction failed"
 grep -qE '[:;] +6 ' <<< "${CLOSE_EXIT_CODES}" || fail "close-parent.sh header documents exit code 6"
 
+# One identical UI-parent sentence across the three procedures (#2085).
+UI_PARENT_SENTENCE='A parent is a UI parent when it carries the `ui:visual-check` or `Browser` label, has a Design Direction heading at any level and in any case with an optional trailing colon, or matches the `frontend-classification` skill'"'"'s rule.'
+for f in "${PHASE9}" "${CLOSE}" "${CLOSE_CODEX}"; do
+  assert_file_contains "$f" "${UI_PARENT_SENTENCE}" "(${f#"${FLOW_DIR}/"}) carries the shared UI-parent sentence"
+done
+
+UI_UNSURE_SENTENCE='When unsure whether the parent is a UI parent, treat it as a UI parent and hold it.'
+UI_UNSURE_PRECEDENCE='This takes precedence over judging the parent backend under that skill'"'"'s "none of these signals" fallback.'
 for f in "${CLOSE}" "${CLOSE_CODEX}"; do
   label="${f#"${FLOW_DIR}/"}"
-  assert_file_contains "$f" 'carries the `ui:visual-check` or `Browser` label, or has a `### Design Direction` heading in its body' "(${label}) names the three UI signals"
+  assert_file_contains "$f" "${UI_UNSURE_SENTENCE}" "(${label}) holds a parent whose UI status is unsure"
+  assert_file_contains "$f" "${UI_UNSURE_PRECEDENCE}" "(${label}) ranks the unsure rule above the backend fallback"
+  assert_file_contains "$f" '`UI parent: yes|no (<matched signal, or unsure>)`' "(${label}) shows the UI status before confirmation"
+  assert_file_contains "$f" 'For a UI parent, pass `--ui` to both `acceptance-verdict.sh` and `close-parent.sh`.' "(${label}) passes --ui to both scripts"
   assert_file_contains "$f" 'parent left open, no child created' "(${label}) describes exit 6"
-  assert_file_contains "$f" 'add the missing screenshots to a merged child PR and run the close again' "(${label}) says how to recover"
+  assert_file_contains "$f" 'tell the user to add the missing screenshots to a merged child PR and run the close again' "(${label}) says how to recover"
 done
+
+# A parent wrongly judged UI has a way out, stated where exit 6 is handled.
+UI_WAY_OUT_SENTENCE='If the parent is in fact not a UI ticket, the owner closes it by hand with `gh issue close <parentId>` and a comment saying why.'
+CLOSE_EXIT6="$(awk '/^- \*\*Exit 6 / { s = 1 } s && /^- \*\*Exit 0 / { found = 1; exit } s { print } END { exit !found }' "${CLOSE}")" \
+  || { fail "close/SKILL.md exit 6 extraction failed"; CLOSE_EXIT6=""; }
+assert_block_contains "${CLOSE_EXIT6}" "${UI_WAY_OUT_SENTENCE}" "close/SKILL.md exit 6 says what to do for a non-UI parent"
+assert_file_contains "${CLOSE_CODEX}" "${UI_WAY_OUT_SENTENCE}" "codex close says what to do for a non-UI parent at exit 6"
+
+# An already-closed parent is not reopened on the gaps path either.
+CLOSE_EXIT4="$(awk '/^- \*\*Exit 4 / { s = 1 } s && /^- \*\*Exit 6 / { found = 1; exit } s { print } END { exit !found }' "${CLOSE}")" \
+  || { fail "close/SKILL.md exit 4 extraction failed"; CLOSE_EXIT4=""; }
+assert_block_contains "${CLOSE_EXIT4}" 'not reopened' "close/SKILL.md exit 4 says an already-closed parent is not reopened"
+assert_file_contains "${CLOSE_CODEX}" 'is not reopened on exit 4 or exit 6' "codex close says an already-closed parent is not reopened"
 
 UI_CLOSE_RULE='a UI parent closes only when its required screenshots are present as well'
 UI_CLOSE_RULE_COUNT="$(grep -oF -- "${UI_CLOSE_RULE}" "${README}" | wc -l | tr -d '[:space:]')"

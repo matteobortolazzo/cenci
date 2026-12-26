@@ -31,6 +31,12 @@
 # `Evidence: <source> <locale>: <path-or-url>` (` <locale>` may be left out when
 # no locales are configured).
 #
+# Only the value's first whitespace-delimited token is judged:
+#   gist               an https URL with a host and a path
+#   gallery, capture   such a URL, or a path ending in png, jpg, jpeg, webp or gif
+# Any other value leaves the line uncounted; one accepted line per source and
+# locale is enough.
+#
 # What is required comes from the optional `uiEvidence` object in the MAIN
 # checkout's .cenci/config.json, found through `git rev-parse --git-common-dir`,
 # so a feature worktree cannot relax its own rule:
@@ -211,18 +217,46 @@ has_line() {
   esac
 }
 
+# accepted_value <source> <value>: 0 when <value> is evidence for <source>.
+accepted_value() {
+  local source="$1" value="$2"
+  local url='^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]+)?/[^<>?#][^<>]*$'
+  local image='^[^<>]*[^<>/]\.(png|jpg|jpeg|webp|gif)$'
+  [[ "${value}" =~ ${url} ]] && return 0
+  [[ "${source}" != "gist" && "${value}" != *'://'* && "${value}" =~ ${image} ]]
+}
+
+# has_evidence <source> <ERE prefix>: 0 when a line starting with <ERE prefix>
+# holds an accepted value, 1 when none does. A grep failure dies.
+has_evidence() {
+  local source="$1" prefix="$2" lines line value
+  lines="$(grep -E -- "^${prefix}[^[:space:]]+" "${TABLE}")"
+  case $? in
+    0) ;;
+    1) return 1 ;;
+    *) die "could not search ${TABLE} for UI evidence" ;;
+  esac
+  while IFS= read -r line; do
+    value="${line#Evidence: }"
+    value="${value#*: }"
+    # The first token only; this also drops a trailing carriage return.
+    accepted_value "${source}" "${value%%[[:space:]]*}" && return 0
+  done <<< "${lines}"
+  return 1
+}
+
 # require_evidence <source>: records each configured locale of <source> that
-# has no evidence line.
+# has no accepted evidence line.
 require_evidence() {
   local source="$1" locale
   if [[ -z "${UI_LOCALES}" ]]; then
-    has_line "^Evidence: ${source}( [A-Za-z0-9-]+)?: [^[:space:]]+" \
+    has_evidence "${source}" "Evidence: ${source}( [A-Za-z0-9-]+)?: " \
       || UI_MISSING+=("ui-evidence-missing: ${source}")
     return
   fi
   # Unquoted on purpose: validated locales hold no whitespace or glob characters.
   for locale in ${UI_LOCALES}; do
-    has_line "^Evidence: ${source} ${locale}: [^[:space:]]+" \
+    has_evidence "${source}" "Evidence: ${source} ${locale}: " \
       || UI_MISSING+=("ui-evidence-missing: ${source} ${locale}")
   done
 }

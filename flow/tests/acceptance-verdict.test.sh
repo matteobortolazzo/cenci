@@ -37,6 +37,11 @@
 #     repository -> exit 2
 #  25 outside a git repository -> exit 2 under a UI flag
 #  26 without a UI flag the config is never read
+#  27 a gist value must be an https URL with a host and a path
+#  28 a gallery or capture value must be such a URL or an image path
+#  29 only the first token is judged; one valid line per source is enough
+#  30 a rejected gallery value still voids the no-page line
+#  31 the reviewer role files and config-schema.md state the accepted value form
 #
 # The script reads uiEvidence from the main checkout of the repository it runs
 # in, so every case runs inside a throwaway fixture repository under ${T}.
@@ -540,6 +545,87 @@ for fx in bad outside cencifile; do
     assert_eq "${OUT}" "${SUMMARY_PASS}" "case26 ${fx} [${extra}] stdout"
     assert_eq "${ERR}" "" "case26 ${fx} [${extra}] no message"
   done
+done
+
+# --- 27. a gist value must be an https URL with a host and a path (#2085) -----------
+GIST_OK='Evidence: gist: https://gist.example/a'
+for value in 'none' 'TBD' 'n/a' '<url>' 'http://h/a' 'https://host' 'https://host/' \
+  'https://h/<gist-id>/a.png' '/tmp/s/list.png' '`https://gist.example/a`' '[shot](https://gist.example/a)'; do
+  with_evidence "Evidence: gist: ${value}"
+  expect_verdict "case27a gist rejects [${value}]" nokey --ui "gist"
+done
+for value in 'https://gist.example/a' 'https://gist.github.com/acme/1' 'https://gist.example:8443/a' \
+  'https://gist.githubusercontent.com/u/abc/raw/list.png'; do
+  with_evidence "Evidence: gist: ${value}"
+  expect_verdict "case27b gist accepts [${value}]" nokey --ui
+done
+with_evidence "${GAL_EN}" "${GAL_IT}" 'Evidence: gist en-US: none' "${GIST_IT}"
+expect_verdict "case27c rejected gist value under a locale" velka --ui "gist en-US"
+
+# --- 28. a gallery or capture value: such a URL or an image path --------------------
+# Grades <value> once as the capture line and once as the gallery line.
+grade_capture_and_gallery() { # <label> <value> <accept|reject>
+  local label="$1" value="$2" verdict="$3"
+  with_evidence "Evidence: capture: ${value}"
+  if [[ "${verdict}" == "accept" ]]; then
+    expect_verdict "${label} capture [${value}]" nokey --ui-local
+  else
+    expect_verdict "${label} capture [${value}]" nokey --ui-local "capture"
+  fi
+  with_evidence "Evidence: gallery: ${value}" "${GIST_OK}"
+  if [[ "${verdict}" == "accept" ]]; then
+    expect_verdict "${label} gallery [${value}]" nolocales --ui
+  else
+    expect_verdict "${label} gallery [${value}]" nolocales --ui "gallery"
+  fi
+}
+for value in 'n/a' 'none' 'TBD' '<path>.png' 'http://h/a.png' '/tmp/a.txt' '/tmp/s/a.PNG' \
+  'https://host' '`/tmp/s/a.png`' '[shot](https://h/a.png)' '[shot](/tmp/s/a.png)'; do
+  grade_capture_and_gallery "case28a rejects" "${value}" reject
+done
+for value in 'https://h/a' 'https://host/a.png' '/tmp/s/a.png' '/tmp/s/a.jpg' '/tmp/s/a.jpeg' \
+  '/tmp/s/a.webp' '/tmp/s/a.gif' 'shots/a.png'; do
+  grade_capture_and_gallery "case28b accepts" "${value}" accept
+done
+# Intended: the URL form needs "a host and a path", and a query alone is not a
+# path, so a Storybook-style gallery link is rejected.
+grade_capture_and_gallery "case28c intended: a query is not a path" 'https://host/?path=/story/x' reject
+with_evidence 'Evidence: gallery en-US: n/a' "${GAL_IT}" "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case28d rejected gallery value under a locale" velka --ui "gallery en-US"
+with_evidence 'Evidence: capture en-US: n/a' "${CAP_IT}" "${GAL_EN}" "${GAL_IT}"
+expect_verdict "case28e rejected capture value under a locale" velka --ui-local "capture en-US"
+
+# --- 29. the first token is judged; one valid line per source is enough -------------
+with_evidence 'Evidence: gist: https://gist.example/a (the list screen)'
+expect_verdict "case29a text after a valid URL" nokey --ui
+with_evidence 'Evidence: capture: /tmp/s/a.png after the fix'
+expect_verdict "case29b text after a valid path" nokey --ui-local
+with_evidence 'Evidence: gist: TBD https://gist.example/a'
+expect_verdict "case29c a later URL does not rescue the value" nokey --ui "gist"
+with_evidence $'Evidence: gist: https://gist.example/a\r'
+expect_verdict "case29d CRLF gist line" nokey --ui
+with_evidence $'Evidence: capture: /tmp/s/a.png\r'
+expect_verdict "case29e CRLF capture path" nokey --ui-local
+with_evidence $'Evidence: gist: none\r'
+expect_verdict "case29f CRLF rejected value" nokey --ui "gist"
+with_evidence 'Evidence: gist: none' "${GIST_OK}"
+expect_verdict "case29g invalid line before a valid one" nokey --ui
+with_evidence "${GIST_OK}" 'Evidence: gist: none'
+expect_verdict "case29h invalid line after a valid one" nokey --ui
+
+# --- 30. a rejected gallery value still voids the no-page line ----------------------
+with_evidence 'Evidence: gallery: none' "${NOPAGE}" "${GIST_OK}"
+expect_verdict "case30a gallery none beside a no-page line" nolocales --ui "gallery"
+with_evidence 'Evidence: gallery en-US: none' "${NOPAGE}" "${GIST_EN}" "${GIST_IT}"
+expect_verdict "case30b gallery none beside a no-page line, locales" velka --ui "gallery en-US" "gallery it-IT"
+
+# --- 31. the accepted value form is stated where reviewers and users read it --------
+VALUE_FORM='A `gist` value must be an https URL with a host and a path; a `gallery` or `capture` value must be such a URL or a path ending in png, jpg, jpeg, webp or gif.'
+for f in "${AGENT}" "${ROLE_TEMPLATE}" "${INSTALLED_ROLE}" "${FLOW_DIR}/skills/configure/references/config-schema.md"; do
+  assert_file_has "${f}" "${VALUE_FORM}" "case31a ${f} states the value form"
+done
+for f in "${AGENT}" "${ROLE_TEMPLATE}" "${INSTALLED_ROLE}"; do
+  assert_file_has "${f}" 'without backticks or a Markdown link' "case31b ${f} says the value is written bare"
 done
 
 echo "acceptance-verdict.test.sh: failures=${failures}"

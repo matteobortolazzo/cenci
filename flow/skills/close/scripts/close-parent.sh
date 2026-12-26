@@ -6,7 +6,10 @@
 # write verified.
 #
 # Usage:
-#   close-parent.sh --repo <owner>/<repo> --parent <n> --review <table.md> [--dry-run]
+#   close-parent.sh --repo <owner>/<repo> --parent <n> --review <table.md> [--ui] [--dry-run]
+#
+# --ui marks the parent as a UI parent. It only adds the screenshot requirement:
+# the script's own detection (step 4) applies with or without it.
 #
 # <table.md> is the acceptance reviewer's parent-closure table, in the shape
 # acceptance-verdict.sh parses:
@@ -21,11 +24,13 @@
 #   2. Zero sub-issues -> exit 5: not a split parent; close it the ordinary way.
 #   3. Any sub-issue not CLOSED -> exit 3, naming every open child. No write.
 #   4. Verdict via acceptance-verdict.sh (sibling script under skills/review/).
-#      A UI parent -- it carries the `ui:visual-check` or `Browser` label, or
-#      its body has a `### Design Direction` heading -- is scored with --ui, so
-#      a missing required screenshot fails the verdict. An unusable `labels` or
-#      `body` in the read, a table or `uiEvidence` value that cannot be scored,
-#      or a failing verdict with nothing to act on exits 2 with no write.
+#      A UI parent -- --ui was passed, it carries the `ui:visual-check` or
+#      `Browser` label, or its body has a Design Direction heading such as
+#      `### Design Direction` (any level, any case, optional trailing colon) --
+#      is scored with --ui, so a missing required screenshot fails the verdict.
+#      An unusable `labels` or `body` in the read, a table or `uiEvidence` value
+#      that cannot be scored, or a failing verdict with nothing to act on exits
+#      2 with no write.
 #   5. Post the review as a comment on the parent (banner + any missing
 #      evidence + table verbatim + `<!-- cenci-parent-close-review -->`
 #      marker), verified by the created comment's own id -- never by scanning
@@ -38,7 +43,8 @@
 #      and report partial state; the parent stays open. When only required
 #      screenshots are missing (outcome `evidence-missing`), create no child,
 #      leave the parent open and exit 6. A parent that already reads CLOSED is
-#      not reopened; it also exits 6, and stderr says it is already closed.
+#      not reopened on either path (exit 4 or 6), and the messages say it is
+#      already closed.
 #   7. On a pass verdict (zero partial/missing and, on a UI parent, every
 #      required screenshot present): close the parent as completed, swap
 #      `In Review` -> `Implemented`, verify `state == CLOSED`, exit 0.
@@ -51,7 +57,7 @@
 #         screenshot, then `review-comment: <id>`, then `created: #<n>` per gap
 #         child.
 # Exit codes: 0 closed; 3 refused (open children); 4 refused (gaps -> new
-# children created, parent left open); 5 not a split parent; 6 refused
+# children created, parent not closed by this run); 5 not a split parent; 6 refused
 # (required screenshots missing -> parent left open, no child created); 2
 # read/verdict failure or a failed write (partial state is printed before exit).
 set -uo pipefail
@@ -60,15 +66,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" || { echo "close-pare
 VERDICT_SH="${SCRIPT_DIR}/../../review/scripts/acceptance-verdict.sh"
 
 die() { echo "close-parent.sh: $*" >&2; exit 2; }
-usage() { die "usage: close-parent.sh --repo <owner>/<repo> --parent <n> --review <table.md> [--dry-run]"; }
+usage() { die "usage: close-parent.sh --repo <owner>/<repo> --parent <n> --review <table.md> [--ui] [--dry-run]"; }
 
-REPO=""; PARENT=""; REVIEW=""; DRY_RUN=0
+REPO=""; PARENT=""; REVIEW=""; DRY_RUN=0; UI_FLAG=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --repo) REPO="${2:-}"; shift 2 || usage ;;
     --parent) PARENT="${2:-}"; shift 2 || usage ;;
     --review) REVIEW="${2:-}"; shift 2 || usage ;;
     --dry-run) DRY_RUN=1; shift ;;
+    --ui) UI_FLAG=1; shift ;;
     *) usage ;;
   esac
 done
@@ -112,15 +119,25 @@ if [[ "${OPEN_COUNT}" -gt 0 ]]; then
   exit 3
 fi
 PARENT_STATE="$(jq -r '.state // ""' "${PARENT_JSON}")"
+# HELD says what happens to a parent this run does not close. A closed parent is
+# never reopened, so it must not be described as open.
+if [[ "${PARENT_STATE}" == "CLOSED" ]]; then
+  HELD="is already closed and was not reopened"
+  GAPS_HELD="${HELD}"
+else
+  HELD="left open"
+  GAPS_HELD="is **not** closed"
+fi
 
 # --- 4. Verdict --------------------------------------------------------------
 # An unusable read must never score as a non-UI parent.
 jq -e '(.labels | type) == "array" and all(.labels[]; type == "object" and (.name | type) == "string") and (.body | type) == "string"' "${PARENT_JSON}" >/dev/null 2>&1 \
   || die "parent #${PARENT} read returned no usable labels or body (fail closed)"
 UI_PARENT="$(jq -r 'any(.labels[]; .name == "ui:visual-check" or .name == "Browser")
-  or (.body | split("\n") | any(.[]; test("^### Design Direction([ \\t\\r]|$)")))' "${PARENT_JSON}")" \
+  or (.body | split("\n") | any(.[]; test("^#{1,6}[ \\t]+design direction:?([ \\t\\r]|$)"; "i")))' "${PARENT_JSON}")" \
   || die "could not tell whether #${PARENT} is a UI parent"
 [[ "${UI_PARENT}" == "true" || "${UI_PARENT}" == "false" ]] || die "could not tell whether #${PARENT} is a UI parent"
+[[ "${UI_FLAG}" -eq 0 ]] || UI_PARENT=true
 VERDICT_ARGS=("${REVIEW}")
 if [[ "${UI_PARENT}" == "true" ]]; then VERDICT_ARGS+=(--ui); fi
 
@@ -164,7 +181,7 @@ COMMENT_BODY="${WORK}/comment.md"
   if [[ "${outcome_plan}" == "close" ]]; then
     printf '%s\n\n' "Every original acceptance criterion and edge case of #${PARENT} is covered by a merged child PR (compared against the merged PRs, their tests and docs — not the child issue bodies). Closing the parent."
   elif [[ "${outcome_plan}" == "gaps" ]]; then
-    printf '%s\n\n' "#${PARENT} is **not** closed: ${partial} partial and ${missing} missing item(s) remain after comparing the parent's original acceptance criteria and edge cases against the merged child PRs, their tests and docs. Each becomes a new child under this parent (listed below)."
+    printf '%s\n\n' "#${PARENT} ${GAPS_HELD}: ${partial} partial and ${missing} missing item(s) remain after comparing the parent's original acceptance criteria and edge cases against the merged child PRs, their tests and docs. Each becomes a new child under this parent (listed below)."
   else
     printf '%s\n\n' "Every original acceptance criterion and edge case of #${PARENT} is covered by a merged child PR, but required screenshots are missing, so #${PARENT} is **not** closed by this review. No child is created. Add the missing screenshots to a merged child PR and run the close again."
   fi
@@ -189,11 +206,11 @@ echo "review-comment: ${COMMENT_ID}"
 # --- 6. Only screenshots missing -> parent stays open, no child ---------------
 if [[ "${outcome_plan}" == "evidence-missing" ]]; then
   if [[ "${PARENT_STATE}" == "CLOSED" ]]; then
-    held="is already closed and was not reopened -- it still lacks the required screenshots"
+    reason="it still lacks the required screenshots"
   else
-    held="left open -- required screenshots are missing"
+    reason="required screenshots are missing"
   fi
-  echo "close-parent.sh: #${PARENT} ${held}; no child created. Add the missing screenshots to a merged child PR and run the close again." >&2
+  echo "close-parent.sh: #${PARENT} ${HELD} -- ${reason}; no child created. Add the missing screenshots to a merged child PR and run the close again." >&2
   exit 6
 fi
 
@@ -231,8 +248,8 @@ if [[ "${outcome_plan}" == "gaps" ]]; then
       jq -n --rawfile title "${WORK}/title-${n}.txt" --rawfile body "${WORK}/body-${n}.md" --argjson labels "${LABELS_JSON}" \
         '{title: ($title | rtrimstr("\n")), body: $body, labels: $labels}' > "${WORK}/payload-${n}.json" || die "could not compose the payload for item ${n}"
     fi
-    NEW="$(gh api "repos/${REPO}/issues" -X POST --input "${WORK}/payload-${n}.json" --jq .number 2>"${WORK}/create-${n}.err")" || { echo "created so far: ${created[*]:-none}" >&2; die "creating the gap child for item ${n} failed: $(cat "${WORK}/create-${n}.err" 2>/dev/null); parent #${PARENT} left open"; }
-    [[ "${NEW}" =~ ^[0-9]+$ ]] || { echo "created so far: ${created[*]:-none}" >&2; die "the issues API returned no numeric number for item ${n}'s gap child; parent #${PARENT} left open"; }
+    NEW="$(gh api "repos/${REPO}/issues" -X POST --input "${WORK}/payload-${n}.json" --jq .number 2>"${WORK}/create-${n}.err")" || { echo "created so far: ${created[*]:-none}" >&2; die "creating the gap child for item ${n} failed: $(cat "${WORK}/create-${n}.err" 2>/dev/null); parent #${PARENT} ${HELD}"; }
+    [[ "${NEW}" =~ ^[0-9]+$ ]] || { echo "created so far: ${created[*]:-none}" >&2; die "the issues API returned no numeric number for item ${n}'s gap child; parent #${PARENT} ${HELD}"; }
     if ! gh issue edit "${NEW}" --repo "${REPO}" --parent "${PARENT}" >/dev/null 2>"${WORK}/link-${n}.err"; then
       echo "created so far: ${created[*]:-none} #${NEW}" >&2
       die "linking #${NEW} as a sub-issue of #${PARENT} failed: $(cat "${WORK}/link-${n}.err" 2>/dev/null); link it by hand with: gh issue edit ${NEW} --repo ${REPO} --parent ${PARENT}"
@@ -244,7 +261,7 @@ if [[ "${outcome_plan}" == "gaps" ]]; then
     created+=("#${NEW}")
     echo "created: #${NEW} (item ${n}, ${status})"
   done < "${REVIEW}"
-  echo "close-parent.sh: #${PARENT} left open -- ${#created[@]} new child(ren) created for partial/missing items: ${created[*]:-none}. Re-run /cenci:close ${PARENT} once they are merged." >&2
+  echo "close-parent.sh: #${PARENT} ${HELD} -- ${#created[@]} new child(ren) created for partial/missing items: ${created[*]:-none}. Re-run /cenci:close ${PARENT} once they are merged." >&2
   if [[ -n "${EVIDENCE}" ]]; then
     echo "close-parent.sh: required screenshots are also missing; add the missing screenshots to a merged child PR before that run." >&2
   fi
