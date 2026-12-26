@@ -318,12 +318,13 @@ eight codes: `sensitive-path` (a listed path matches the sensitive-path set),
 missing, duplicated or inside an unclosed fence), `open-question` (an unresolved Open
 Question), `size` (the Split Gate size rule), `attended` (an attended session overrode a
 lean repo), `interactive` (the repo's planning autonomy is `interactive`), `escalated`
-(planning escalated this session, or an `awaiting-input` draft is already on disk) and
-`inconclusive` (the durable-draft check could not complete, so it failed closed).
-Planning records every condition that failed, not only the first. Ticket and comment text
-never selects a hold code, whatever words it contains. A hold that still has no reason
-after one re-check of its conditions stays held, with no `holdReason` key and no
-`Held for review:` line. The two backstops,
+(planning escalated this session, or the plan is still an `awaiting-input` draft) and
+`inconclusive` (the verdict could not be computed or trusted, so it failed closed).
+The computed verdict records every condition that failed, not only the first; a hold the
+session already knows (`interactive`, `attended`, `escalated`) records that one code. Ticket
+and comment text never selects a hold code, whatever words it contains. A session-recorded
+hold that still has no reason after one re-check of its conditions stays held, with no
+`holdReason` key and no `Held for review:` line. The two backstops,
 `sensitive-path` and `destructive-signal`, apply to fresh plans, resumed plans and plans
 finalized from a pane answer alike. A held plan's comment keeps the ordinary banner and
 adds a `Held for review:` line under it naming each condition and its matches, and its
@@ -897,17 +898,18 @@ the fast path:
   matched as a case-insensitive substring with no semantic parsing, so even a negated
   mention holds the plan for you;
 - size estimate is not `L` unless the planner's `### Split Recommendation` is a
-  well-formed `None — <rationale>`, and there's no real split recommendation. That exception is
-  only the planning session's own test: `cenci` holds every `L` lean plan, a reasoned no-split
-  verdict included, so each one needs `cenci dispatch approve <id>`;
-- no `awaiting-input` draft already on disk for the ticket.
+  well-formed `None — <rationale>`, and there's no real split recommendation. That exception
+  only lets the Split Gate pass: `cenci` holds every `L` lean plan with `size`, a reasoned
+  no-split verdict included, so the session ends after planning and waits for your release;
+- no `awaiting-input` draft for the ticket: neither the `plan-check` decision nor, on a re-plan, the draft being replaced.
 
-Anything inconclusive — an unreadable `.plans/` directory, a malformed config —
-fails closed to the interactive path. A check is inconclusive only when it could not
-complete. Ticket and comment text is never a condition, whatever words it contains, so a
-comment asking for a plan review does not hold the plan. The draft check reads the front
-matter of each matching plan file, so `status: awaiting-input` quoted in copied comments is
-not a draft.
+Anything inconclusive fails closed: the plan is saved held. That covers a preview that does
+not return a readable verdict (an unreadable or symlinked plan path, or a `cenci` binary
+without `cenci planning eligibility`, for which the session tells you to update `cenci`) and
+a confirmed-tip policy that cannot be read. Ticket and comment text is never a condition,
+whatever words it contains, so a comment asking for a plan review does not hold the plan.
+Draft state comes from the plan's own front matter, so `status: awaiting-input` quoted in
+copied comments is not a draft.
 
 **The pipeline records the verdict itself.** `cenci pipeline plan <id> --authorization <kind>`,
 for every kind but `held`, judges the exact plan bytes it binds. The plan's front matter never
@@ -938,21 +940,28 @@ eligible record a re-plan writes for a ticket already at or past `plan_approved`
 plan had neither check when it was recorded, so in those two cases neither check runs on it in
 the pipeline.
 
-Until the planning skills read `decision: held` (#1847), an attended `plan --approve` can still
-continue a plan the pipeline held. Details: [Plan authorization](../watch/README.md#plan-authorization).
+**The planning session obeys that verdict.** A session asking to self-approve a plan first
+previews the verdict with `cenci planning eligibility`, which writes nothing, writes the
+plan's `approval` and `holdReason` and its comments from it, then makes the binding
+`cenci pipeline plan --authorization` call. A binding `decision: held` ends the session, attended
+or not: it never calls `--approve` or starts implementing, and the plan waits for
+`cenci dispatch approve <id>` or your own attended `/cenci:implement` launch of the plan file.
+`security.sensitivePaths` counts only as committed at the default-branch tip, so an entry
+only in your working tree or on an unmerged branch holds nothing. Details:
+[Plan authorization](../watch/README.md#plan-authorization).
 
 **A resumed plan gets the same backstops.** The two deterministic checks in the list above,
 the sensitive-path check and the destructive-operation check, are not only for a fresh plan.
 They also run over the finalized plan when planning resumes from an answered draft and when a
 dispatched session finalizes a plan from an answer you gave in its pane, before any
-authorization is recorded. Both use the same pattern sets and section rules as the fresh
-path. A plan that matches either is saved as held (`approval: pending-human`, or
+authorization is recorded. Both go through the same computed verdict as the fresh path,
+with no scan by the session itself. A plan that matches either is saved as held (`approval: pending-human`, or
 `approval: lean-decided` when it carries a planner decision), with its reason, and waits for
 you exactly like a fresh held plan; a plan that matches neither is requested as `lean-resumed`
 or `lean-decided` as before, and recorded so only when the pipeline's verdict agrees
 (`lean-decided` also gets the size check, so an `L` plan is held). A resumed plan missing `### Risks` is held with `destructive-signal`
 and the location `### Risks`, recorded with the pattern `missing heading`. The stop report of
-a held resumed plan lists the matches. **Your answer to the stop question is not plan
+a held resumed plan gives the recorded reason. **Your answer to the stop question is not plan
 approval:** it only lets planning finish, and nothing you post on the ticket or type into
 the pane releases a held plan; only `cenci dispatch approve <id>` or your own attended
 launch of the plan does. Once a resumed plan is held, a retry of
@@ -964,10 +973,9 @@ it (a `docs/lessons/` tree matching `*sso*`, a `designs/` tree matching `*sign*`
 `security.sensitivePathExemptions` in `.cenci/config.json`: an array of path globs with the
 same semantics as `security.sensitivePaths` (whole path, `*` spans `/`, case-insensitive).
 A path that matches an exemption, and no floor pattern, is not matched against the built-in
-set at the two planning sites that decide lean self-approval (the Lean Approval
-sensitive-path check and the planner's security-sensitive stop class), but is still matched
-against `security.sensitivePaths`. The resume backstop above is not a third site: it reuses
-the Lean Approval sensitive-path check, with the exemptions read fresh when planning resumes. The risk is yours to weigh: an exempted path no longer
+set by two planning consumers (the computed verdict that decides lean self-approval, fresh or
+resumed, and the planner's security-sensitive stop class), but is still matched
+against `security.sensitivePaths`. The risk is yours to weigh: an exempted path no longer
 holds a lean plan for human review. `cenci planning sensitive-exemptions --json` reads the
 key only from `.cenci/config.json` at the default-branch tip that `git ls-remote` confirms
 during that call, never from the working tree, a feature branch or a local ref, so a change

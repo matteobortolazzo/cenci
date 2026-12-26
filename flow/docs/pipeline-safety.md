@@ -66,9 +66,10 @@ fail mid-run or get reused in a new context.
   The durable state need not be a dedicated marker file: `/cenci:implement`'s Lean Approval
   Path (`skills/implement/phases/phase-1-plan.md`) uses the persisted `status: awaiting-input`
   draft itself — plus its `escalationNonce`/`escalationCommentId` anchor fields — as this
-  durable state (#849), checked with a deterministic on-disk backstop over `.plans/<id>-*.md`
-  rather than a second, separately-maintained bookkeeping file that could drift out of sync
-  with the draft it was meant to describe.
+  durable state (#849), checked by `plan-check`'s `awaiting-input` decision, the path's read
+  of the draft being replaced on `replan`, and the binding `cenci pipeline plan --authorization`
+  call's `status` check, rather than a second, separately-maintained bookkeeping file that could
+  drift out of sync with the draft it was meant to describe.
 
 - When delegating work to a subagent that must edit repo-root config files (e.g.
   `.mcp.json`, `.claude/settings.json`) as part of a feature-worktree PR, delegate targeting

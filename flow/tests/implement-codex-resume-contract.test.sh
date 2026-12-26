@@ -773,5 +773,41 @@ if [[ -n "$(stage_values $'no constants here')" ]]; then
   fail "self-test: stage_values must be empty when there are no declarations"
 fi
 
+# --- #1762: the plan-only lane takes the shared Go verdict ---------------------
+require_extract PLAN_ONLY "codex.md: could not locate the '## Dispatched plan-only' section" \
+  "$(extract_block_raw "${CODEX}" '## Dispatched plan-only' '')"
+PLAN_ONLY_NORM="$(tr '\n' ' ' <<<"${PLAN_ONLY}" | tr -s ' ')"
+# fail_open <content> <rule> -- "fail-open" unless the content states the whole rule.
+fail_open() { [[ "$1" == *"$2"* ]] || echo "fail-open"; }
+# expect_rule <rule> <from> <to>... -- the lane states the rule, and each copy with
+# <from> rewritten to the fail-open <to> is reported.
+expect_rule() {
+  local rule="$1" mutated
+  [[ -z "$(fail_open "${PLAN_ONLY_NORM}" "${rule}")" ]] || fail "codex.md plan-only must pin the CLI verdict (#1762): ${rule}"
+  shift
+  while [[ $# -ge 2 ]]; do
+    mutated="${PLAN_ONLY_NORM//"$1"/"$2"}"
+    [[ "${mutated}" != "${PLAN_ONLY_NORM}" && -n "$(fail_open "${mutated}" "${rule}")" ]] || fail "self-test (#1762): fail-open rewrite not reported: $2"
+    shift 2
+  done
+}
+expect_rule 'Split Gate and the shared **Eligibility Verdict** (`cenci planning eligibility`, then the binding `cenci pipeline plan --authorization` call), never a scan of its own.' \
+  'never a scan of its own' 'or a scan of its own'
+expect_rule 'print `unknown to the installed cenci binary: cenci planning eligibility — the plan is recorded inconclusive; update cenci` and record the plan `held --hold-reason inconclusive`, never an autonomous kind.' \
+  'record the plan `held --hold-reason inconclusive`, never an autonomous kind' 'record an autonomous kind'
+expect_rule 'Continue only when `decision` is the requested kind or `human`; any other value, including no `decision`, stops.' \
+  'including no `decision`, stops' 'including no `decision`, continues' \
+  'Continue only when `decision` is the requested kind or `human`' 'Stop only when `decision` is `held`'
+expect_rule 'A binding `decision: held` stops the session: never call `--approve` or enter Phase 2' \
+  'stops the session' 'continues the session' \
+  'never call `--approve`' 'then call `--approve`'
+expect_rule 'A `held` call that succeeds (exit 0, empty `errors[]`) returns no `decision` and takes the **Held outcome**, reporting `inconclusive`; "no `decision` stops" applies to autonomous calls only.' \
+  'and takes the **Held outcome**' 'and stops' 'applies to autonomous calls only' 'applies to every call'
+expect_rule 'A held pre-evaluation whose binding call returns the requested kind is followed by `held --hold-reason inconclusive` and takes the **Held outcome**.' \
+  'is followed by' 'is not followed by'
+expect_rule 'An exit-0 result with no usable `decision` makes the **Binding result**'"'"'s one `held` call before it stops.' \
+  'makes the' 'skips the'
+assert_lacks "${PLAN_ONLY}" 'deterministic approval backstops' "codex.md plan-only must drop the in-model backstops (#1762)"
+
 echo "implement-codex-resume-contract.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]

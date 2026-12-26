@@ -194,3 +194,45 @@ guard as stopping a mod from answering a call itself, so these hooks can be skip
 where it is loaded. This note covers Claude Code
 mods only and makes no claim about Codex. The container remains the isolation boundary; see
 [Claude Code mods and plugin guards](../../SECURITY.md#claude-code-mods-and-plugin-guards).
+
+## Plan eligibility: prose path and CLI path (#1762)
+
+This compares how Phase 1 decides whether a fresh ticket-mode lean plan may self-approve:
+the prose path (`skills/implement/phases/phase-1-plan.md` at `b6b07586`, before #1847) and
+the CLI path (that file's **Eligibility Verdict**). Each number is counted by hand from the
+documented procedure. No fixture logs a session's calls and no live session was run.
+
+| Fixture | Outcome, prose → CLI | Plan reads | `cenci` subprocesses | Procedure tool calls | Live model turns |
+|---|---|:---:|:---:|:---:|---|
+| safe | approved `lean` → approved `lean` | 1 → 2 | 1 → 2 | 2 → 3 | unavailable |
+| sensitive | held `sensitive-path` → same | 1 → 2 | 1 → 2 | 2 → 3 | unavailable |
+| destructive | held `destructive-signal` → same | 1 → 2 | 1 → 2 | 2 → 3 | unavailable |
+| open-question | held `open-question` → same | 1 → 2 | 1 → 2 | 2 → 3 | unavailable |
+| size (`L`, reasoned no-split) | approved `lean` → held `size` | 1 → 2 | 1 → 2 | 2 → 3 | unavailable |
+| escalated | held `escalated` → same | 1 → 1 | 1 → 1 | 1 → 1 | unavailable |
+| inconclusive | held `inconclusive` → same | 1 → 1 | 1 → 2 | 2 → 3 | unavailable |
+
+How each column is counted:
+
+- **Procedure tool calls** are the calls that differ between the paths. Prose path: the
+  `compgen -G` draft probe (no `grep`, since a fresh ticket has no plan file) and the
+  `cenci pipeline plan` call. CLI path: `cenci planning eligibility`, one front-matter
+  `Edit` and the binding call. An escalated session makes only the held call on both
+  paths: the prose routed it straight to `## New Plan`, so no probe ran, and the CLI path
+  skips the preview and the `Edit`. The plan write, bundle append, heading check, comments,
+  label and artifact calls are on both paths and are not counted. A read a client requires
+  before its edit tool is not counted either.
+- **Plan reads** are the times a process reads the judged plan file, once per `cenci` call
+  above. The prose matching ran over planner output already in context and read no file. A
+  call to an unknown subcommand reads nothing.
+- **`cenci` subprocesses** are the `cenci` calls above. `compgen` is a shell builtin.
+- **Inconclusive** has a different trigger on each path: a shell without `compgen` before,
+  a binary without `cenci planning eligibility` after. If that binary also refuses the
+  reason flags with exit 2, the CLI path adds one retry.
+
+Inside `cenci`, a confirmed-tip policy read is a remote round trip, not a tool call. From
+the code, the prose path makes one where it asks for `lean` and none on a held call; the CLI
+path makes two wherever the preview succeeds (preview and binding) and none for escalated or
+inconclusive. The prose path also spent model tokens matching patterns, which is unmeasured.
+On the size fixture the binary recorded `held` even before #1847, but the prose never read
+`decision`, so the session entered Phase 2 and an unattended `--approve` refused it there.

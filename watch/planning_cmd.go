@@ -4,10 +4,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
 )
 
 // runPlanning implements `cenci planning` (#1086): a new top-level noun,
@@ -15,8 +17,8 @@ import (
 // the "attended" subverb, mirroring the two-level shape `cenci dispatch
 // plan-refined` uses -- planning is a distinct top-level noun (not `cenci
 // dispatch attended`) because the flag is not dispatch-scoped: the flow-side
-// consumption ticket reads it too -- to "sensitive-exemptions" (#1621) and to
-// "generated-paths" (#1708).
+// consumption ticket reads it too -- to "sensitive-exemptions" (#1621), to
+// "generated-paths" (#1708) and to "eligibility" (#1847).
 func runPlanning(args []string) {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		switch args[0] {
@@ -29,6 +31,9 @@ func runPlanning(args []string) {
 		case "generated-paths":
 			runPlanningGeneratedPaths(args[1:])
 			return
+		case "eligibility":
+			runPlanningEligibility(args[1:])
+			return
 		default:
 			fmt.Fprintf(os.Stderr, "cenci planning: unknown subcommand %q: expected %s\n", args[0], planningSubcommands)
 			os.Exit(2)
@@ -40,7 +45,65 @@ func runPlanning(args []string) {
 
 // planningSubcommands is the list the no-subcommand hint and the
 // unknown-subcommand error both end with, so the two can never disagree.
-const planningSubcommands = "attended, sensitive-exemptions or generated-paths"
+const planningSubcommands = "attended, sensitive-exemptions, generated-paths or eligibility"
+
+// planningEligibilityUsage ends every usage error of `cenci planning
+// eligibility`. It never echoes a rejected value.
+const planningEligibilityUsage = "cenci planning eligibility: usage: cenci planning eligibility <id> --authorization lean|trivial|lean-resumed|lean-decided --plan-file .plans/NAME --json [--repo PATH] [--state-dir DIR]"
+
+// runPlanningEligibility implements `cenci planning eligibility` (#1847): the
+// read-only verdict `cenci pipeline plan --authorization` would compute for one
+// named plan file (pipeline.PreviewEligibility). The id comes first and --json
+// is required. Exit 0 whenever the verdict was written, `held` included, 1 on a
+// path or read failure with nothing on stdout, 2 on a usage error.
+func runPlanningEligibility(args []string) {
+	const prefix = "cenci planning eligibility"
+	usageExit := func() {
+		fmt.Fprintln(os.Stderr, planningEligibilityUsage)
+		os.Exit(2)
+	}
+	if len(args) == 0 || !pipelineIDPattern.MatchString(args[0]) {
+		usageExit()
+	}
+
+	fs := flag.NewFlagSet("eligibility", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	kind := fs.String("authorization", "", "the autonomous kind to pre-evaluate")
+	planFile := fs.String("plan-file", "", "the plan file or resume candidate under .plans")
+	jsonOut := fs.Bool("json", false, "print the result as JSON (required)")
+	stateDir := fs.String("state-dir", "", "override the pipeline state directory (test hook)")
+	repo := fs.String("repo", "", "override the resolved repo root (test hook)")
+	if err := fs.Parse(args[1:]); err != nil || len(fs.Args()) > 0 || !*jsonOut {
+		usageExit()
+	}
+	var planFileSet bool
+	fs.Visit(func(f *flag.Flag) { planFileSet = planFileSet || f.Name == "plan-file" })
+	if !planFileSet || !pipeline.IsPersistAuthorizationKind(*kind) || *kind == string(pipeline.AuthorizationHeld) {
+		usageExit()
+	}
+
+	preview, err := pipeline.PreviewEligibility(pipeline.Opts{
+		ID:            args[0],
+		Authorization: *kind,
+		Attended:      resolveAttended(prefix),
+		Policy:        planPolicySource(prefix),
+		RepoRoot:      *repo,
+		StateDir:      *stateDir,
+	}, *planFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prefix, err)
+		os.Exit(1)
+	}
+	data, err := json.Marshal(preview)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", prefix, err)
+		os.Exit(1)
+	}
+	if _, err := os.Stdout.Write(append(data, '\n')); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: writing result: %v\n", prefix, err)
+		os.Exit(1)
+	}
+}
 
 // runPlanningGeneratedPaths implements `cenci planning generated-paths
 // [--dir PATH] --json` (#1708): it prints the repo's sizing.generatedPaths as

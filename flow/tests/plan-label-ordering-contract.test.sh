@@ -200,7 +200,7 @@ order_problems() {
 # The plan fence line is region-specific since #1464: each persist site passes
 # its own `--authorization` kind (held / trivial / lean / lean-resumed), and the
 # exact-line match pins that kind together with the call's position.
-M_PLAN_PERSIST='cenci pipeline plan <id> --authorization held --hold-reason <code> [...] [--hold-match '"'"'<code>:<pattern>=<location>'"'"' ...]'
+M_PLAN_PERSIST='cenci pipeline plan <id> --authorization held --hold-reason <code> [...]'
 M_PLAN_TRIVIAL='cenci pipeline plan <id> --authorization trivial'
 M_PLAN_LEAN='cenci pipeline plan <id> --authorization lean'
 M_PLAN_RESUME='cenci pipeline plan <id> --authorization lean-resumed'
@@ -288,9 +288,9 @@ PINS=(
   "lean|5|never applies the \`Planned\` label"
   "trivial|7|**not** a hard stop"
   "trivial|7|the \`Planned\` label is already applied"
-  "trivial|8|only after step 5's \`plan\` call and step 6's \`--trivial\` label call succeeded"
+  "trivial|8|only after step 5's \`plan\` call returned an unheld \`decision\` and step 6's \`--trivial\` label call succeeded"
   "trivial|8|artifact call is non-blocking"
-  "lean|9|only after step 5's \`plan\` call and step 6's \`--trivial\` label call succeeded"
+  "lean|9|only after step 5's \`plan\` call returned an unheld \`decision\` and step 6's \`--trivial\` label call succeeded"
   "lean|9|artifact call is non-blocking"
   "persist|0|skip the label swap and the artifact call below"
   "persist|0|Trivial Fast Path's step 8"
