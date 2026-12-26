@@ -6,9 +6,9 @@ Herdr Core does not establish an agent's identity, activity or exit. The
 observed and what is unavailable. Neither client has enough verified coverage
 to retire its publisher. There is no status-source preference.
 
-With no Watch hooks on a host, attended Claude Code 2.1.358 passed every check,
-attended Codex 0.180.0 failed background, child and choice, and batch runs of
-both reported nothing to Core 0.1.23. Container results are still unavailable.
+With no Watch hooks, on a host and in a container, attended Claude Code 2.1.358
+passed every check, attended Codex 0.180.0 failed background, child and choice,
+and batch runs of both reported nothing to Core 0.1.23.
 
 ## What is registered
 

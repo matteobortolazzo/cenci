@@ -24,19 +24,15 @@ built sandbox image.
 
 ### Batch verdict
 
-A batch gap is judged on `active`, `failure` and `turn-terminal-live`. Host
-batch runs reported nothing for either client, `ci-repair` included. In a
+Claude Code: **batch gap confirmed**. Codex: **batch gap confirmed**. Both failed
+`active`, `failure` and `turn-terminal-live`, which judge the gap, on the host and
+in a container; batch runs reported nothing, `ci-repair` included. In a
 container, Ctrl+C on a Claude batch run ends the attach (`docker exec -i`, no
 tty) while the client keeps running.
 
-| Client | Host | Container | Verdict |
-|---|---|---|---|
-| Claude Code | All three observed fail | Pending | **batch gap confirmed** on the host |
-| Codex | All three observed fail | Pending | **batch gap confirmed** on the host |
-
 ### Failed checks in attended runs
 
-On the host, Claude Code passed every attended check. Codex failed three:
+In both placements, Claude Code passed every attended check. Codex failed three:
 
 - `background` and `child`: it reported `done` while the work was still alive.
 - `choice`: it stayed `working` while showing the question, never reported
@@ -67,8 +63,7 @@ does not fail the test.
 
 ### Result rows
 
-Docker was not available where the host rows were taken, so the container rows
-are `unavailable`.
+Container rows come from the pull request's `watch-integration` job.
 
 | Client | Mode | Placement | Check | Versions | Result |
 |---|---|---|---|---|---|
@@ -114,48 +109,48 @@ are `unavailable`.
 | Codex | batch | host | child | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | failure | Codex 0.180.0, Core 0.1.23 | observed fail |
 | Codex | batch | host | ci-repair | Codex 0.180.0, Core 0.1.23 | observed fail |
-| Claude Code | attended | container | session-start | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | active | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | idle-without-completion | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | turn-terminal-live | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | session-end | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | interrupt | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | background | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | child | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | failure | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | choice | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | attended | container | resume | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | session-start | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | active | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | idle-without-completion | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | turn-terminal-live | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | session-end | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | interrupt | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | background | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | child | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | failure | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Claude Code | batch | container | ci-repair | Claude Code 2.1.358, Core 0.1.23 | unavailable |
-| Codex | attended | container | session-start | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | active | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | idle-without-completion | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | turn-terminal-live | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | session-end | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | interrupt | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | background | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | child | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | failure | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | choice | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | attended | container | resume | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | session-start | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | active | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | idle-without-completion | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | turn-terminal-live | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | session-end | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | interrupt | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | background | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | child | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | failure | Codex 0.180.0, Core 0.1.23 | unavailable |
-| Codex | batch | container | ci-repair | Codex 0.180.0, Core 0.1.23 | unavailable |
+| Claude Code | attended | container | session-start | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | active | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | idle-without-completion | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | turn-terminal-live | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | session-end | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | interrupt | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | background | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | child | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | failure | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | choice | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | attended | container | resume | Claude Code 2.1.358, Core 0.1.23 | observed pass |
+| Claude Code | batch | container | session-start | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | active | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | idle-without-completion | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | turn-terminal-live | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | session-end | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | interrupt | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | background | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | child | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | failure | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Claude Code | batch | container | ci-repair | Claude Code 2.1.358, Core 0.1.23 | observed fail |
+| Codex | attended | container | session-start | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | active | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | idle-without-completion | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | turn-terminal-live | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | session-end | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | interrupt | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | background | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | attended | container | child | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | attended | container | failure | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | attended | container | choice[^codex-choice] | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | attended | container | resume | Codex 0.180.0, Core 0.1.23 | observed pass |
+| Codex | batch | container | session-start | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | active | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | idle-without-completion | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | turn-terminal-live | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | session-end | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | interrupt | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | background | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | child | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | failure | Codex 0.180.0, Core 0.1.23 | observed fail |
+| Codex | batch | container | ci-repair | Codex 0.180.0, Core 0.1.23 | observed fail |
 
 [^codex-choice]: The run enables `default_mode_request_user_input`, which
     Codex labels as under development. With `gpt-6.1-terra`, Codex 0.180.0
@@ -235,8 +230,7 @@ exited or before stopping the attended terminal.
 
 ## Unavailable or still unverified
 
-Docker was unavailable for native sandbox runs of either client in either
-mode. No physical phone was available for [#1524](https://github.com/matteobortolazzo/cenci/issues/1524).
+No physical phone was available for [#1524](https://github.com/matteobortolazzo/cenci/issues/1524).
 That acceptance run must show normal status without routine Watch forwarding.
 
 [#1756](https://github.com/matteobortolazzo/cenci/issues/1756) shipped the
