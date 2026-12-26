@@ -23,6 +23,11 @@ import (
 // flow/tests/escalation-anchor-contract.test.sh.
 const escalationAnchorPrefix = "<!-- cenci-planner-escalation:"
 
+// gateStopMarker (#2081) is the marker flow's `## Unattended Gate Stop` comment
+// carries. resume_crosslane_test.go checks it against the `gate-stop` row of
+// flow/docs/comment-attribution.md.
+const gateStopMarker = cenciMarkerPrefix + "gate-stop -->"
+
 // escalationNoncePattern is the nonce format both the flow producer and every
 // consumer must validate against before trusting it (#849). Minted via
 // `openssl rand -hex 16`, so a genuine nonce is always exactly 32 lowercase
@@ -268,8 +273,13 @@ func truncateDetail(s string, max int) string {
 // AnswerProbeAnchorMismatch -- distinct from AnswerProbeAnchorUnset, per the
 // fail-closed matrix's own distinct-default discipline (#446/#598).
 //
-// Once the anchor is located and verified, every comment strictly after it
-// is scanned for the first one that is an authorized human answer: not
+// Once the anchor is located and verified, gateStopVerdict (#2081) first looks
+// at every later comment for a gate stop: a trusted one, or one whose author's
+// permission is unresolved, decides the verdict with ID 0, whatever replies
+// precede or follow it.
+//
+// Otherwise every comment strictly after the anchor is scanned for the first one
+// that is an authorized human answer: not
 // cenci-authored (isCenciAuthored, a `<!-- cenci-` marker anywhere in its
 // blockquote-stripped body -- catches a later duplicate/forged anchor-shaped
 // comment too, AC2), not bot-authored (isBotLogin OR author.Type == "Bot" --
@@ -331,13 +341,15 @@ func classifyComments(comments []restIssueComment, anchorID int64, nonce string,
 		return AnswerProbeAnchorMismatch, 0
 	}
 
+	if verdict, stopped := gateStopVerdict(sorted[anchorIdx+1:], permOf); stopped {
+		return verdict, 0
+	}
+
 	deniedSeen := false
 	var unresolvedVerdict AnswerProbe
 	for i := anchorIdx + 1; i < len(sorted); i++ {
 		c := sorted[i]
-		if isCenciAuthored(c.Body) ||
-			isBotLogin(c.Author.Login) || c.Author.Type == "Bot" ||
-			!isAuthorizedAssociation(c.AuthorAssociation) {
+		if isCenciAuthored(c.Body) || !isTrustedAuthorShape(c) {
 			continue
 		}
 		perm := permOf(c.Author.Login)
@@ -366,6 +378,37 @@ func classifyComments(comments []restIssueComment, anchorID int64, nonce string,
 		return AnswerProbeUnauthorized, 0
 	}
 	return AnswerProbeWaiting, 0
+}
+
+// isTrustedAuthorShape is the cheap prefilter a comment's author passes before
+// the write-permission seam is consulted, for an answer and for a gate stop
+// alike: not a bot, and an authorized association.
+func isTrustedAuthorShape(c restIssueComment) bool {
+	return !isBotLogin(c.Author.Login) && c.Author.Type != "Bot" &&
+		isAuthorizedAssociation(c.AuthorAssociation)
+}
+
+// gateStopVerdict (#2081) scans the comments after a verified anchor for an
+// unattended gate stop (gateStopMarker on an unquoted line). A stop counts only
+// from an author who passes the same checks as an answer, so another commenter
+// cannot block a resume. A granted author returns AnswerProbeGateStopped. A
+// denied author is ignored. With no granted stop, the first unresolved
+// permission class is returned: an unreliable verdict is not a resolved deny, so
+// it blocks the resume. ok is false when no stop decides the verdict.
+func gateStopVerdict(comments []restIssueComment, permOf func(string) WritePermission) (verdict AnswerProbe, ok bool) {
+	for _, c := range comments {
+		if !strings.Contains(stripBlockquoteLines(c.Body), gateStopMarker) || !isTrustedAuthorShape(c) {
+			continue
+		}
+		perm := permOf(c.Author.Login)
+		if perm == WritePermissionGranted {
+			return AnswerProbeGateStopped, true
+		}
+		if probe := writePermissionAnswerProbe(perm); probe != AnswerProbeUnauthorized && verdict == "" {
+			verdict = probe
+		}
+	}
+	return verdict, verdict != ""
 }
 
 // isBotLogin classifies a comment author login as bot-shaped: a `*[bot]`

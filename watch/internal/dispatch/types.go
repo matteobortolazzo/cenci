@@ -278,6 +278,11 @@ const (
 	// permission.go) was already spent for this candidate's repo -- fails
 	// closed rather than assuming granted or denied.
 	AnswerProbePermissionCapExhausted AnswerProbe = "permission_cap_exhausted"
+
+	// AnswerProbeGateStopped (#2081) means a trusted unattended gate stop
+	// (gateStopMarker) follows the verified anchor, so auto-resume has ended for
+	// that anchor, whatever reply precedes or follows it.
+	AnswerProbeGateStopped AnswerProbe = "gate_stopped"
 )
 
 // WritePermission classifies the resolved outcome of probing a comment
@@ -854,9 +859,9 @@ type Ticket struct {
 	// Authorization is the plan-authorization record (#1464) read from the
 	// same state-file read as Stage, meaningful only when AuthorizationProbe is
 	// AuthorizationProbeRecorded. AuthorizationProbe classifies the read. Its
-	// zero value is "no record", which holds an ordinary Planned dispatch below
-	// plan_approved (authorizationSkip, decide.go): a Ticket built without
-	// either field is never authorized.
+	// zero value is "no record", which holds an ordinary Planned dispatch and an
+	// autonomous re-plan below plan_approved (authorizationSkip, decide.go): a
+	// Ticket built without either field is never authorized.
 	Authorization      pipeline.Authorization
 	AuthorizationProbe AuthorizationProbe
 

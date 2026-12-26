@@ -1985,10 +1985,22 @@ cenci dispatch approve <id> [--repo PATH]
   (<kind>)` and leaves the state file byte-identical.
 - Exit `1`, writing nothing, for: an unattended session (`approval requires an attended
   session`), no plan file (`no plan file for #<id>`), several plan files (both paths
-  named), an awaiting-input draft (answer the escalation on the ticket instead), or an
-  unreadable state file or symlinked `.cenci/pipeline` level.
+  named), an awaiting-input draft (answer the escalation on the ticket instead; if the
+  ticket already carries a gate stop, a reply no longer resumes it, so also re-run
+  `/cenci:implement <id>` attended), or an unreadable state file or symlinked
+  `.cenci/pipeline` level.
 - No id or an extra positional exits `2` with usage. `--repo` overrides the repo root
   (default: the git repo containing the current directory).
+- A release does not restart a ticket that carries `Input Needed` (ticket #2081): dispatch
+  leaves it there, and an attended re-run (`/cenci:implement <id>`) is the way forward.
+  After a release, or when the plan is already authorized for these bytes, the command
+  reads the ticket's labels with `gh`, naming the repository (the enrolled
+  `dispatch.repos[]` entry holding the checkout, else its GitHub `origin`), and, for such a
+  ticket, adds `note: #<id> carries
+  the Input Needed label, so dispatch will not relaunch it; re-run /cenci:implement <id>
+  attended`. When the labels cannot be read it says so and names the same re-run. The
+  release and the exit code are the same either way. Approve only after the label is gone
+  and `Planned` is back if you want dispatch to launch it.
 
 Approval is bound to content: if the plan file changes afterwards, the next pass skips
 the ticket with `plan changed since approval`, and running `cenci dispatch approve`
@@ -2520,7 +2532,9 @@ failing gate is the logged skip reason):
    `planStalenessTolerance` (else, with `dispatch.planRefined: false`, terminal
    `plan stale, re-plan`; with it `true`, an autonomous *re-plan* dispatch instead
    — see [Planning pickup and autonomous
-   re-plan](#planning-pickup-and-autonomous-re-plan) below); when the plan's front
+   re-plan](#planning-pickup-and-autonomous-re-plan) below; every re-plan also needs a
+   [plan authorization](#plan-authorization) that releases the current plan, else `plan
+   stale, re-plan blocked: <reason>`); when the plan's front
    matter lists `stalenessPaths`, only commits touching those paths are counted
    (see [Path-aware staleness](#path-aware-staleness) below). **Deliberately
    skipped on the resume and planning-pickup paths** — a draft that waited on a
@@ -2591,9 +2605,9 @@ failing gate is the logged skip reason):
    makes every probed repo `session probe failed`. A dry run probes nothing: it
    still reports `session unconfigured` from config, and notes a dispatch into a
    configured session `session not probed (dry-run)`;
-10.75. **plan authorization** — an ordinary `Planned` dispatch (never a resume,
-   planning pickup or re-plan) needs a plan-authorization record that releases these
-   exact plan bytes, else `awaiting human plan review (<reason>)`, `plan changed since approval`,
+10.75. **plan authorization** — an ordinary `Planned` dispatch (never a resume or
+   planning pickup; an autonomous re-plan passes the same check at gate 4) needs a
+   plan-authorization record that releases these exact plan bytes, else `awaiting human plan review (<reason>)`, `plan changed since approval`,
    `plan authorization unrecorded (legacy plan; run cenci dispatch approve)` or
    `plan authorization unreadable` (see [Plan authorization](#plan-authorization)
    below). It runs regardless of `dispatch.pipelineStageGate` and, sitting ahead of
@@ -2964,7 +2978,8 @@ What is not re-checked at use:
 A `trivial` record never had the two checks when it was written, so in both of these cases
 neither check runs on it in Go.
 
-What dispatch does with it:
+What dispatch does with it, for an ordinary `Planned` dispatch and for every autonomous
+re-plan (whose skip reads `plan stale, re-plan blocked: <reason>`):
 
 | Record | Decision |
 |--------|----------|
@@ -3362,6 +3377,21 @@ the one authorized answer comment the probe found, and the relaunched session re
 it against GitHub and reads only that comment's body, never the rest of the thread.
 Ordinary and re-plan launch arguments are unchanged.
 
+**A gate stop ends auto-resume (ticket #2081).** An unattended run that stops at a menu
+gate posts a comment marked `<!-- cenci-gate-stop -->`. A comment after the verified anchor
+that carries that marker on an unquoted line, from an author who passes the same bot,
+association and write-permission checks as an answer, ends auto-resume for that anchor,
+whatever reply comes before or after it: `escalation resume ended by a gate stop`. A stop
+before the current anchor has no effect, and an unresolved permission check on a stop's
+author blocks the resume with that permission reason. A manual `/cenci:implement <id>`
+re-run still reads the original reply. A stop posted by a bot or by a login without write
+access is ignored, so that case is not bounded. A flow plugin with this change needs a
+watch binary with it too, because an older binary resumes a stopped draft again.
+
+A ticket still at `Input Needed` whose ready plan dispatch would launch (for example one
+approved with `cenci dispatch approve` before the label was cleared) skips as `plan ready
+but stopped at Input Needed; re-run /cenci:implement attended`.
+
 Every other probe outcome skips with its own distinct reason: `escalation still
 awaiting a human answer` (no qualifying comment yet), `escalation answer probe
 failed` (the `gh` call itself errored, returned malformed JSON, or its
@@ -3488,6 +3518,14 @@ classes and budgets are in [`docs/dispatch-reconcile.md`](docs/dispatch-reconcil
 read of the ticket is not caught; closing it needs flow-side filtering inside the
 session. Still avoid enabling this flag on a repo that accepts issues from
 untrusted parties.
+
+**A re-plan needs a released plan (ticket #2081).** Every autonomous re-plan, with or
+without split clients, passes the [plan authorization](#plan-authorization) check first. A
+stale plan that is held, or changed or unrecorded below `plan_approved`, waits for a human
+instead of being re-planned, and reads `plan stale, re-plan blocked: <authorization reason>`. That includes
+a re-plan that crashed after `cenci pipeline reset` deleted the state file and its
+authorization: it is held as `plan authorization unrecorded`. An attended re-run or
+`cenci dispatch approve <id>` releases it.
 
 **Launch shapes.** A planning pickup launches with the bare ticket number
 (`cenci run implement <n>`) since there is no plan file yet for the implement
@@ -3888,6 +3926,10 @@ landed) gets `+Planned`, with `Working` and `Input Needed` removed. That `Input 
 heal is skipped when the ticket's recorded pipeline stage is `waiting_for_plan_approval`
 or later (#1639: an unattended review-stage stop; #2044: an unattended gate stop). Both
 also read `planned` and must keep `Input Needed`; an unreadable stage defers the heal.
+Below that stage it is also skipped when the plan's
+[authorization](#plan-authorization) would let dispatch launch the plan again (#2081),
+because healing it would relaunch a stopped run; an unreadable authorization record defers
+the heal.
 The third (#1241)
 converges to the escalated state: a `Planned` ticket with neither `Working` nor
 `Input Needed` whose matched plan reads `status: awaiting-input` gets `+Input Needed`

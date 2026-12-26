@@ -15,13 +15,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 )
 
 func approveSetPosture(t *testing.T, attended string) {
@@ -33,10 +37,27 @@ func approveSetPosture(t *testing.T, attended string) {
 const approvePlanContent = "---\nslug: add-thing\nticketId: 42\n---\n" +
 	"\n## Ticket Details\nsome details\n\n## Implementation Plan\ndo things\n\n## Architectural Context\nsome context\n"
 
-// approveRepo returns a repo directory holding one valid plan for ticket 42.
+// approveFakeGh puts a fake `gh` first on PATH, so a release never reaches the
+// real one, and returns the file each call appends `<cwd>|<args>` to. reply is
+// the script's body after that record.
+func approveFakeGh(t *testing.T, reply string) (callLog string) {
+	t.Helper()
+	dir := t.TempDir()
+	callLog = filepath.Join(dir, "calls")
+	exectest.WriteExecutable(t, filepath.Join(dir, "gh"), "#!/bin/sh\necho \"$(pwd -P)|$*\" >>'"+callLog+"'\n"+reply+"\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return callLog
+}
+
+// approveRepo returns a repo directory holding one valid plan for ticket 42,
+// with a fake `gh` reporting no labels.
 func approveRepo(t *testing.T) (repo, planPath string) {
 	t.Helper()
+	approveFakeGh(t, `echo '{"labels":[]}'`)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	repo = t.TempDir()
+	approveGit(t, repo, "init", "-q")
+	approveGit(t, repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
 	if err := os.MkdirAll(filepath.Join(repo, ".plans"), 0o755); err != nil {
 		t.Fatalf("mkdir .plans: %v", err)
 	}
@@ -45,6 +66,13 @@ func approveRepo(t *testing.T) (repo, planPath string) {
 		t.Fatalf("write plan: %v", err)
 	}
 	return repo, planPath
+}
+
+func approveGit(t *testing.T, repo string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
 }
 
 func approveStatePath(repo string) string {
@@ -468,6 +496,116 @@ func TestDispatchApprove_NoHeldRecordReplaced_PrintsNoHoldReasonLine(t *testing.
 	}
 }
 
+// A released plan on a ticket still at Input Needed relaunches nothing (#2081),
+// so the command says an attended re-run is needed.
+func TestDispatchApprove_ReleaseOfInputNeededTicket_SaysAttendedRerun(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, planPath := approveRepo(t)
+	approveSeedState(t, repo, approveAuthJSON("held", approvePlanHash(t, planPath), ""))
+	calls := approveFakeGh(t, `echo '{"labels":[{"name":"Planned"},{"name":"Input Needed"}]}'`)
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	const note = "note: #42 carries the Input Needed label, so dispatch will not relaunch it; re-run /cenci:implement 42 attended\n"
+	if !strings.Contains(stdout, "approved #42:") || !strings.HasSuffix(stdout, note) {
+		t.Errorf("stdout = %q, want the approved line then %q", stdout, note)
+	}
+	got, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatalf("gh was never called: %v", err)
+	}
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatalf("resolve repo: %v", err)
+	}
+	if want := root + "|issue view 42 --repo acme/widgets --json labels\n"; string(got) != want {
+		t.Errorf("gh calls = %q, want exactly one %q", got, want)
+	}
+	if auth := approveStateAuth(t, repo); auth["kind"] != "human" {
+		t.Errorf("authorization = %v, want the release unchanged", auth)
+	}
+}
+
+func TestDispatchApprove_ReleaseWithoutInputNeeded_PrintsNoNote(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, _ := approveRepo(t)
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 || stderr != "" {
+		t.Fatalf("exit = %d stderr = %q, want a clean release", code, stderr)
+	}
+	if strings.Contains(stdout, "note:") {
+		t.Errorf("stdout = %q, want no note", stdout)
+	}
+}
+
+// An already authorized ticket stuck at Input Needed relaunches nothing either,
+// so the not-held answer carries the same note.
+func TestDispatchApprove_NotReleasedInputNeededTicket_SaysAttendedRerun(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, planPath := approveRepo(t)
+	approveSeedState(t, repo, approveAuthJSON("lean", approvePlanHash(t, planPath), ""))
+	before := approveReadState(t, repo)
+	calls := approveFakeGh(t, `echo '{"labels":[{"name":"Input Needed"}]}'`)
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	const want = "#42 is not awaiting human review (lean)\n" +
+		"note: #42 carries the Input Needed label, so dispatch will not relaunch it; re-run /cenci:implement 42 attended\n"
+	if stdout != want {
+		t.Errorf("stdout = %q, want exactly %q", stdout, want)
+	}
+	got, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatalf("gh was never called: %v", err)
+	}
+	root, err := filepath.EvalSymlinks(repo)
+	if err != nil {
+		t.Fatalf("resolve repo: %v", err)
+	}
+	if wantCall := root + "|issue view 42 --repo acme/widgets --json labels\n"; string(got) != wantCall {
+		t.Errorf("gh calls = %q, want exactly one %q", got, wantCall)
+	}
+	if after := approveReadState(t, repo); !bytes.Equal(before, after) {
+		t.Errorf("state changed for a not-held plan:\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+// An unreadable label list is not read as "no Input Needed". The release and the
+// exit code do not change.
+func TestDispatchApprove_ReleaseWithUnreadableLabels_SaysTheyCouldNotBeChecked(t *testing.T) {
+	cases := map[string]string{
+		"gh fails":         "echo 'HTTP 502' 1>&2\nexit 1",
+		"malformed JSON":   `echo 'not json'`,
+		"no labels field":  `echo '{}'`,
+		"null labels":      `echo '{"labels":null}'`,
+		"large NUL output": `head -c 2000000 /dev/zero`,
+	}
+	for name, reply := range cases {
+		t.Run(name, func(t *testing.T) {
+			approveSetPosture(t, "1")
+			repo, _ := approveRepo(t)
+			approveFakeGh(t, reply)
+
+			code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+			if code != 0 {
+				t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+			}
+			const note = "note: could not check the labels of #42; if it carries Input Needed, re-run /cenci:implement 42 attended\n"
+			if !strings.Contains(stdout, "approved #42:") || !strings.HasSuffix(stdout, note) {
+				t.Errorf("stdout = %q, want the approved line then %q", stdout, note)
+			}
+			if !strings.Contains(stderr, "cenci dispatch approve: label check failed:") {
+				t.Errorf("stderr = %q, want the failure named", stderr)
+			}
+		})
+	}
+}
+
 func TestDispatchApprove_PlanFileEdgeCases_Exit1AndWriteNothing(t *testing.T) {
 	approveSetPosture(t, "1")
 
@@ -509,11 +647,101 @@ func TestDispatchApprove_PlanFileEdgeCases_Exit1AndWriteNothing(t *testing.T) {
 		if code != 1 {
 			t.Errorf("exit = %d, want 1", code)
 		}
-		if !strings.Contains(stderr, "answer the escalation on the ticket") {
-			t.Errorf("stderr = %q, want it to say to answer the escalation on the ticket", stderr)
+		for _, want := range []string{"answer the escalation on the ticket", "gate stop", "re-run /cenci:implement 42 attended"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr, want)
+			}
 		}
 		approveAssertNothingCreated(t, repo)
 	})
+}
+
+// The label read names its repository (#2081): gh must never pick one from
+// GH_REPO or a fork's upstream remote, where the same number is another issue.
+func TestDispatchApprove_LabelReadNamesTheRepository(t *testing.T) {
+	tests := []struct {
+		name     string
+		enrolled bool
+		want     string
+	}{
+		{name: "the origin of an unenrolled checkout", want: "|issue view 42 --repo acme/widgets --json labels"},
+		{name: "the enrolled entry dispatch passes", enrolled: true, want: "|issue view 42 --repo acme/enrolled --json labels"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			approveSetPosture(t, "1")
+			repo, _ := approveRepo(t)
+			approveGit(t, repo, "remote", "add", "upstream", "https://github.com/other/widgets.git")
+			t.Setenv("GH_REPO", "other/widgets")
+			if tt.enrolled {
+				config := run.DefaultConfigPath()
+				if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+					t.Fatalf("mkdir config dir: %v", err)
+				}
+				body := fmt.Sprintf(`{"dispatch":{"repos":[{"repo":"acme/enrolled","dir":%q}]}}`, repo)
+				if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			calls := approveFakeGh(t, `echo '{"labels":[]}'`)
+
+			if code, _, stderr := approveRun(t, "42", "--repo", repo); code != 0 {
+				t.Fatalf("exit = %d, stderr = %q", code, stderr)
+			}
+
+			got, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatalf("read gh calls: %v", err)
+			}
+			if !strings.HasSuffix(strings.TrimSpace(string(got)), tt.want) {
+				t.Errorf("gh calls = %q, want the argv %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDispatchApprove_NoResolvableRepository_ReadsNoLabelsAndSaysSo(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, _ := approveRepo(t)
+	approveGit(t, repo, "remote", "remove", "origin")
+	calls := approveFakeGh(t, `echo '{"labels":[]}'`)
+
+	code, stdout, _ := approveRun(t, "42", "--repo", repo)
+
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "could not check the labels of #42") {
+		t.Errorf("stdout = %q, want the unchecked-labels note", stdout)
+	}
+	if got, err := os.ReadFile(calls); !os.IsNotExist(err) {
+		t.Errorf("gh calls = %q (err %v), want none", got, err)
+	}
+}
+
+func TestDispatchApprove_LabelReadTimeout_SaysTheyCouldNotBeChecked(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, _ := approveRepo(t)
+	approveFakeGh(t, `exec sleep 30`)
+	timeout := approveGhTimeout
+	approveGhTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { approveGhTimeout = timeout })
+
+	start := time.Now()
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("took %s, want the read cut off at its timeout", elapsed)
+	}
+	if !strings.Contains(stdout, "approved #42") || !strings.Contains(stdout, "could not check the labels of #42") {
+		t.Errorf("stdout = %q, want the release and the unchecked-labels note", stdout)
+	}
+	if !strings.Contains(stderr, "label check failed") {
+		t.Errorf("stderr = %q, want the failed read reported", stderr)
+	}
 }
 
 func TestDispatchApprove_StateAccessFailures_Exit1AndWriteNothing(t *testing.T) {

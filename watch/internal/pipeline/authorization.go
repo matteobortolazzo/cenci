@@ -1112,7 +1112,9 @@ func ApproveHeldPlan(o ApproveOpts) (ApproveResult, error) {
 		return ApproveResult{}, err
 	}
 	if entry.FrontMatter["status"] == "awaiting-input" {
-		return ApproveResult{}, fmt.Errorf("plan file %s is an awaiting-input draft: answer the escalation on the ticket first: %w", entry.Path, ErrPlanAwaitingInput)
+		// Only the ticket thread shows whether a gate stop ended auto-resume
+		// (#2081), and this check is local, so the message names both ways out.
+		return ApproveResult{}, fmt.Errorf("plan file %s is an awaiting-input draft: answer the escalation on the ticket first; if the ticket already carries a gate stop, a reply no longer resumes it, so also re-run /cenci:implement %s attended: %w", entry.Path, o.ID, ErrPlanAwaitingInput)
 	}
 	res := ApproveResult{PlanPath: entry.Path, Fingerprint: PlanFingerprint(entry.Content)}
 

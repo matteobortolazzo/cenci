@@ -102,7 +102,7 @@ their own opt-ins.
 | Control | Where | Default | What it removes |
 |---|---|---|---|
 | `planning.autonomy: "lean"` | repo `.cenci/config.json` (committed) | `"interactive"` | The **plan-review gate**. An eligible plan with no escalations approves itself. In a split workflow the selected implementer picks up the saved plan. |
-| `dispatch.planRefined: true` | `~/.config/cenci/config.json` | `false` | The **manual planning launch**. `cenci dispatch` starts planning sessions for `Refined` tickets and re-plans stale plans by itself. |
+| `dispatch.planRefined: true` | `~/.config/cenci/config.json` | `false` | The **manual planning launch**. `cenci dispatch` by itself starts planning sessions for `Refined` tickets and re-plans stale plans whose authorization releases them. |
 | `automerge` policy block | repo `.cenci/config.json` (committed) | absent = deny | Nothing on its own — it *defines* the risk envelope automerge is allowed to act inside. |
 | `automerge.enabled: true` | `~/.config/cenci/config.json` | `false` | The **merge gate**. `cenci babysit` merges the PR itself once every condition holds. |
 | `planning.attended: true` | `~/.config/cenci/config.json` | `false` | The **override on lean planning, per machine**, for when a human is at the keyboard right now and could just answer a clarifying question. `cenci dispatch` stops picking lean repos up for unattended planning here, and a planning session you launch yourself in a `"lean"` repo plans *interactively* — it asks you instead of posting the question to the ticket, and stops for plan review instead of self-approving. |
@@ -207,7 +207,8 @@ to update. An accepted correction that continues implementation retains `Working
 
 The re-plan step is what makes it a *loop* rather than a one-shot: after a dependency
 merges, a sibling plan written against the old tree is detected as stale and
-re-planned automatically instead of being skipped as unusable.
+re-planned automatically instead of being skipped as unusable, unless that plan is held,
+or is changed or unrecorded below `plan_approved`.
 
 Two off-ramps exist and both are normal:
 
@@ -357,7 +358,9 @@ cenci dispatch approve <id>
 The `hold reason:` line lists every stored condition and match, plus `+<n> omitted` for
 dropped ones, so you read why the plan was held before it is released; a hold with no
 recorded reason prints `hold reason: reason unrecorded`, and releasing a plan that was not
-held prints no `hold reason:` line. The next pass launches it. If the plan file changes after you approve it, the next pass
+held prints no `hold reason:` line. The next pass launches it, unless the ticket still carries `Input Needed`:
+then dispatch relaunches nothing, so re-run `/cenci:implement <id>` attended (the command prints a note saying so).
+If the plan file changes after you approve it, the next pass
 skips it with `plan changed since approval` until you approve it again. Launching
 `/cenci:implement .plans/<file>` yourself releases it too: that attended run records
 the same approval. `cenci dispatch approve` refuses to run in an unattended session,
@@ -591,7 +594,10 @@ quiet hours) remain hand-edited.
 
 `planRefined` turns two terminal skips into work: a `Refined` ticket with no plan
 file becomes a planning pickup, and a `Planned` ticket whose plan has fallen more
-than `planStalenessTolerance` commits behind becomes an autonomous re-plan.
+than `planStalenessTolerance` commits behind becomes an autonomous re-plan. With or without split clients,
+a stale plan needs a matching non-held authorization before dispatch re-plans it. A held plan, or
+one changed or unrecorded below `plan_approved`, reads `plan stale, re-plan blocked: <reason>` and
+waits for you (an attended re-run or `cenci dispatch approve <id>`).
 
 > **Trust boundary.** A planning pickup consumes the ticket body and comments as its
 > primary input, so dispatch holds a planning pickup or autonomous re-plan unless the
@@ -606,8 +612,9 @@ than `planStalenessTolerance` commits behind becomes an autonomous re-plan.
 > closing it needs flow-side filtering inside the session. Still, do not enable
 > `planRefined` for a repo that accepts issues from untrusted parties. (The
 > `Input Needed` resume path has its own, unchanged rule: the replying author must
-> currently hold `admin` or `write`, re-resolved every pass. Ordinary `Planned`
-> pickup carries the plan-authorization hold instead.) Details:
+> currently hold `admin` or `write`, re-resolved every pass, and a trusted gate stop
+> ends that resume. Ordinary `Planned` pickup and every autonomous re-plan also carry
+> the plan-authorization hold.) Details:
 > [watch's dispatch-reconcile rules](../watch/docs/dispatch-reconcile.md#planning-trust-gate-847).
 
 > **Attended mode.** When you're sitting at this machine's keyboard and
@@ -996,7 +1003,7 @@ session. A held ticket takes no concurrency slot.
 
 **A publish-stage failure stops the run on the ticket.** The same unattended test applies at the end of the run. An unattended run whose push or PR creation fails posts a `publish-stop` comment, sets `Input Needed` and is not resumed by dispatch. The comment names the gate (`push` or `pr-create`), a fixed failed-step label and the numeric exit status, never the failing command, its error output, credentials or URLs. A human re-runs `/cenci:implement <id>` from an attended session; replies on the ticket are never read as answers. A `gh pr create` failure that only says a pull request already exists, a `--force-with-lease` refusal, a remote-tip check and the accepted-size and pending-row holds are not part of this stop.
 
-**An unattended gate stop ends the run on the ticket.** The same unattended test covers the other places an implement run would raise a menu: several saved plans or an unreadable one; a ticket without `Refined`, already `In Review` or `Implemented`, or `Planned` with no plan file; a stale plan whose premise is broken or cannot be checked; planning and Split Gate questions in an `"interactive"` repo; unclear requirements while writing tests; a documentation check that must stop; and, in ticketless mode, a rebase product decision. The run posts a `gate-stop` comment with the gate name and a one-line reason, never file contents, credentials, URLs or command output, sets `Input Needed` where it holds the ticket, and ends. A human re-runs `/cenci:implement <id>` from an attended session; replies on the ticket are never read as answers, and dispatch does not resume the stop. Watch keeps `Input Needed` on a gate stop taken at stage `waiting_for_plan_approval` or later. An earlier stop can lose the label, and dispatch then holds the ticket for a missing plan authorization; if the plan is also stale, dispatch may re-plan it first instead, and that can repeat every grace period (#2081). Attachment selection does not stop: an unattended run downloads every image and document and lists the binaries it skipped. A rebase product decision in ticket mode posts the `rebase-conflict` question and stops, in an `"interactive"` repo too. Lean planning questions keep their own routes, including [Pane questions](#pane-questions).
+**An unattended gate stop ends the run on the ticket.** The same unattended test covers the other places an implement run would raise a menu: several saved plans or an unreadable one; a ticket without `Refined` (a resumed draft or plan-only launch included), already `In Review` or `Implemented`, or `Planned` with no plan file; a stale plan whose premise is broken or cannot be checked; planning and Split Gate questions in an `"interactive"` repo; unclear requirements while writing tests; a documentation check that must stop; and, in ticketless mode, a rebase product decision. The run posts a `gate-stop` comment with the gate name and a one-line reason, never file contents, credentials, URLs or command output, sets `Input Needed` where it holds the ticket, and ends. A human re-runs `/cenci:implement <id>` from an attended session; replies on the ticket are never read as answers, and dispatch does not resume the stop: a trusted gate stop ends auto-resume of an escalation, whatever reply surrounds it. Watch keeps `Input Needed` on a gate stop taken at stage `waiting_for_plan_approval` or later, and on an earlier one whose plan dispatch would launch. Otherwise the plan heal can restore `Planned`, and dispatch holds the plan for its authorization. On a resumed draft whose stop comment could not be posted, the ticket keeps `Working` so the retry budget bounds the relaunches; that needs the run's pane closed, and until then nothing is shown. A stop posted by a bot, or by a login without write access, is ignored, so the old reply still resumes the draft and that loop stays unbounded (#2081). Attachment selection does not stop: an unattended run downloads every image and document and lists the binaries it skipped. A rebase product decision in ticket mode posts the `rebase-conflict` question and stops, in an `"interactive"` repo too. Lean planning questions keep their own routes, including [Pane questions](#pane-questions).
 
 **A coordinated worker asks its coordinator in text.** A Claude worker with a verified coordinator binding writes its questions as numbered plain text and ends its turn, and the coordinator replies in that tab (see the [coordinator guide](../flow/skills/orchestrate/references/coordinate.md), `## Ask the coordinator`). Choices only a human may make still need a menu answered in the worker's tab, and a text reply never selects one. An implement worker that is also pinned unattended takes the unattended path above instead; refine, address-review and review have no such path, so a pinned worker there keeps its menus.
 
@@ -1145,9 +1152,11 @@ follow the reason after `; `; it never changes the outcome.
 | Line text | Meaning |
 |---|---|
 | `skip: awaiting human plan review (<reason>)` (a re-plan: `skip: plan stale, re-plan blocked: awaiting human plan review (<reason>)`) | The plan is held for you; run `cenci dispatch approve <id>` after reading it. `<reason>` is the recorded condition codes, then at most three matches as `<location> [<pattern>]`, then `+<n> more`, or `reason unrecorded` for a hold saved before the reason was recorded or saved without one |
-| `skip: plan changed since approval` | The plan file changed after you approved it; approve it again |
-| `skip: plan authorization unrecorded (legacy plan; run cenci dispatch approve)` | No authorization was recorded for a plan that has not started executing |
-| `skip: plan authorization unreadable` | The authorization record or the ticket's pipeline state file cannot be read |
+| `skip: plan changed since approval` (a re-plan: `skip: plan stale, re-plan blocked: plan changed since approval`) | The plan file changed after you approved it; approve it again |
+| `skip: plan authorization unrecorded (legacy plan; run cenci dispatch approve)` (a re-plan adds the `plan stale, re-plan blocked: ` prefix) | No authorization was recorded for a plan that has not started executing. A re-plan that crashed after `cenci pipeline reset` lands here |
+| `skip: plan authorization unreadable` (a re-plan adds the same prefix) | The authorization record or the ticket's pipeline state file cannot be read |
+| `skip: plan ready but stopped at Input Needed; re-run /cenci:implement attended` | A run stopped on a plan dispatch would otherwise launch; `cenci dispatch approve` does not clear this |
+| `skip: escalation resume ended by a gate stop` | A trusted gate-stop comment follows the escalation; re-run `/cenci:implement <id>` attended |
 | `skip: parent with open sub-issues` | The ticket is a split or tracking parent: it has at least one open native GitHub sub-issue, so no pickup path (planning, re-plan, `Planned` launch, `Input Needed` resume) launches it; its children are unaffected. Once every sub-issue is closed it is held by `default hold: parent with only closed sub-issues` instead |
 | `skip: default hold: parent with only closed sub-issues` | The ticket is a finished parent: it has native sub-issues and all of them are closed, so no pickup path launches it. No filter releases it |
 | `skip: default hold: label "<Label>"` | The ticket carries `Manual`, `Host`, `Followup` or `epic` (any letter case); `<Label>` is the first of those in that order, in its default spelling. A positive `labelsAll`/`labelsAny` entry naming the label releases it; removing the label clears the hold on the next pass. See [Default holds](#default-holds) |
@@ -1357,7 +1366,8 @@ confirms the tip again.
 
 Accepted and documented, not bugs:
 
-- **Re-plans are unbounded.** Nothing caps how often a ticket can be re-planned. A
+- **Re-plans are unbounded.** Nothing caps how often a ticket whose plan stays released
+  can be re-planned; one that ends held, or crashes after `cenci pipeline reset`, waits for you. A
   successful re-plan rewrites the plan's commit baseline, which self-limits the common
   case, but an over-broad `stalenessPaths` can re-plan repeatedly. `concurrencyCap` is
   the default rate limiter, and `dailyQuota` adds a daily limit only when you set one;

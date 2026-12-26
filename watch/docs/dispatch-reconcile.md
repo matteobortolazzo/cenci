@@ -191,7 +191,19 @@ read (`StageProbeError`, a present stage the pipeline does not register, an unre
 probe value) defers via `deferObservation` before any guard, so a blind signal never
 drives the heal.
 
-**Guards, in order** (all three heals; heal B first applies the stage guard above): verified plan inventory, `in.Snapshot !=
+**Heal B is authorization-aware (#2081).** Below that stage, the heal also never fires for
+a plan dispatch would launch, as judged by the same `authorizationSkip` that admits it
+(*Plan authorization hold (#1464)* below). Such a ticket is what an approved run leaves
+when it stops before `cenci pipeline plan` records a later stage (for example at the
+`plan-premise` gate), so healing it would relaunch it into the same stop. It falls through
+to the stray-`Working` cleanup, like a past-planning ticket. An unreadable authorization
+record defers via `deferObservation`. Every other gated state (no record, `held`, a record
+for other plan bytes) heals as before, and dispatch then holds the plan. `Decide` skips the
+ticket left at `Input Needed` as `plan ready but stopped at Input Needed; re-run
+/cenci:implement attended`; a ready plan it would not launch keeps `draft not awaiting
+input`.
+
+**Guards, in order** (all three heals; heal B first applies the stage and authorization guards above): verified plan inventory, `in.Snapshot !=
 nil`, `OpenPRProbe == OpenPRProbeComplete`, no live window and no open PR, then
 an elapsed `GracePeriod` observation. A new ticket always defers on its first pass
 (rule 5). Heal B's inventory check is inline and load-bearing: its branch runs
@@ -264,14 +276,16 @@ with the reason `plan authorization unrecorded` (see *Plan authorization hold (#
 below), so a gate stop that lost `Input Needed` here is not relaunched on its own. A human
 releases it with an attended re-run or `cenci dispatch approve <id>`.
 
-Two paths can still loop (#2081):
-
-- `cenci dispatch approve` writes a `human` record without advancing the pipeline stage.
-  Dispatch accepts the matching plan hash and launches. If that run stops before
-  `cenci pipeline plan` records a later stage, such as at the `plan-premise` gate, heal B
-  lifts `Input Needed` again, and this can repeat each round. An attended re-run avoids it.
-- A stale plan may take the autonomous re-plan path first, which the authorization hold does
-  not gate. A re-plan that stops below the threshold can repeat every grace period.
+`cenci dispatch approve` releases such a ticket only after the heal has restored `Planned`.
+Approving while the ticket is still at `Input Needed` keeps it there, because the approved
+plan is then one heal B leaves alone, and an attended re-run (`/cenci:implement <id>`) is
+the way forward. After a release, or when the plan is already authorized for its current
+bytes, the command reads the ticket's labels and says so, or says it could not check them;
+the release and the exit code are the same either way. The read names its repository (the
+enrolled `dispatch.repos[]` entry holding the checkout, else its GitHub `origin`), so
+`GH_REPO` or an `upstream` remote cannot point it at another issue of the same number. An
+`awaiting-input` draft is refused before any of this, and the refusal names the attended
+re-run too, because only the ticket thread shows whether a gate stop ended auto-resume.
 
 ## Launch-ID liveness (#1292)
 
@@ -540,6 +554,28 @@ helper that forgets to embed a marker would silently become a false
 "answered" trigger — it would look exactly like a human reply and could
 resume a ticket nobody actually answered.
 
+**A trusted gate stop ends auto-resume (#2081).** An unattended run that stops at a menu
+gate posts a comment carrying `<!-- cenci-gate-stop -->` (`gateStopMarker`). Before looking
+for an answer, `classifyComments` looks for that marker on an unquoted line of any comment
+after the verified anchor, from an author who passes the same checks as an answer (not a
+bot, authorized association, current write permission). Such a stop returns
+`AnswerProbeGateStopped` (comment ID `0`), and `Decide` skips the ticket as `escalation
+resume ended by a gate stop`, whatever reply precedes or follows it. A stop before the
+current anchor has no effect. With no trusted stop, an unresolved permission check on a
+stop's author returns that failure class and blocks the resume.
+
+Two bounds are not closed by the marker:
+
+- **The stop comment was not posted.** On a resumed draft, the run then leaves the ticket at
+  `Working` instead of setting `Input Needed`, so each relaunch is counted by the retry
+  budget (the interrupted-resume recovery, or the ordinary retry once the plan reads
+  `planned`) and ends at `dispatch-failed`. **This backstop needs the pane closed.** A
+  finished turn reads `done`, and `hasLiveWindow`/`sessionLive` count that as live, so while
+  the pane stays open the retry never fires and nothing is shown.
+- **The stop was posted by a bot, or by a login without write access.** It is ignored like
+  any other such comment, so the old reply is still the answer and that loop stays
+  unbounded.
+
 **Passing the association prefilter is necessary but not sufficient (#882).**
 `isAuthorizedAssociation` only narrows the candidate set once the
 marker/bot-shape checks already pass — it is not itself the final
@@ -790,16 +826,25 @@ and they are not re-checked against tip policy (#2056).
 Ordinary dispatch admission and human launches keep their existing rules.
 
 **Admission (`authorizationSkip`, `decide.go`).** The gate applies to ordinary
-`Planned` dispatch only, never to a resume, a fresh planning pickup or an autonomous
-re-plan: an awaiting-input draft carries no record by design, and Resume From Draft
-records one when it persists the plan. Evaluating it for a resume would skip every
-answered `Input Needed` ticket forever. It does not sit behind `dispatch.pipelineStageGate`
-either: the kill switch turns off the stage gate, never the human-review hold.
+`Planned` dispatch and to every autonomous re-plan, with or without split clients (#2081),
+and heal B and the `Input Needed` ready-plan skip use the same check. It never applies to a
+resume or a fresh planning pickup: an awaiting-input draft carries no record by design, and
+Resume From Draft records one when it persists the plan. Evaluating it for a resume would
+skip every answered `Input Needed` ticket forever. It does not sit behind
+`dispatch.pipelineStageGate` either: the kill switch turns off the stage gate, never the
+human-review hold.
+
+A stale plan that is held, or changed or unrecorded below `plan_approved`, therefore waits
+for a human instead of being re-planned. That includes a re-plan that crashed: one with a recorded worktree runs
+`cenci pipeline reset`, which deletes the state file and its authorization, so a crash
+before the new plan is saved leaves the ticket held as `plan authorization unrecorded`.
+The ordinary retry's comment says dispatch launches a saved plan only if its authorization
+allows. An attended re-run or `cenci dispatch approve <id>` releases it.
 
 | State | Decision |
 |---|---|
 | State file unreadable (`StageProbeError`), or record unreadable | skip `plan authorization unreadable` |
-| `held`, at any stage | skip `awaiting human plan review (<reason>)`: the codes in stored order, then at most three matches in total as `<location> [<pattern>]`, then `+<n> more` for every other stored or omitted match; `(reason unrecorded)` for a hold with no reason. The `plan stale, re-plan blocked: ` line (split clients) carries the same suffix |
+| `held`, at any stage | skip `awaiting human plan review (<reason>)`: the codes in stored order, then at most three matches in total as `<location> [<pattern>]`, then `+<n> more` for every other stored or omitted match; `(reason unrecorded)` for a hold with no reason. The `plan stale, re-plan blocked: ` line carries the same suffix |
 | `held` whose `reason` fails validation | skip `plan authorization unreadable` |
 | No record, below `plan_approved` | skip `plan authorization unrecorded (legacy plan; run cenci dispatch approve)` |
 | No record, at or past `plan_approved` | admitted, decision line noted `legacy approval (unrecorded provenance)` |
@@ -1462,11 +1507,13 @@ that is never persisted.
   with an awaiting-input draft into `Planned` or `dispatch-failed`. Its only actions are
   the stray-`Working` cleanup (a crash left both labels) and the plan heal for a draft
   that already reads `status: planned`, at a stage earlier than
-  `waiting_for_plan_approval` (or with no recorded run). Both holds (the `Input Needed`
+  `waiting_for_plan_approval` (or with no recorded run) and only when dispatch would not
+  launch that plan. Both holds (the `Input Needed`
   label and the awaiting-input draft) survive a dead worker, a daemon restart and the
   reconcile pass after it. Only an authorized answer (a non-bot, authorized association, with current
-  write permission, posted after the anchor) resumes. A reply with no association, or
-  from a member without write permission, resumes nothing.
+  write permission, posted after the anchor) resumes, and only while no trusted gate stop
+  follows the anchor. A reply with no association, or from a member without write
+  permission, resumes nothing.
 - **An answer posted while the daemon is stopped** is found by the first pass after
   restart that completes ticket collection. A pass whose collection fails makes no
   decision for the ticket. The resume claim (+`Working` −`Input Needed`) lands before
@@ -1488,8 +1535,9 @@ These are pinned by the chain suite in `chain_negative_dispatch_test.go`
 A resumed planning session reads exactly one comment from the escalation thread: the
 authorized answer. Dispatch names it; the session re-verifies it.
 
-- **The ID carry.** `classifyComments` already stops at the first comment whose author
-  `permOf` grants, and now returns that comment's ID with the verdict (`0` for every
+- **The ID carry.** Unless a gate stop decides the verdict first (#2081),
+  `classifyComments` stops at the first comment whose author
+  `permOf` grants, and returns that comment's ID with the verdict (`0` for every
   non-`AnswerProbeAnswered` verdict). `probeEscalationAnswer` passes both through, and
   `resolveAnswerProbes` records the ID in a second per-ticket map, only for an
   `AnswerProbeAnswered` ticket. The map travels as `dispatchDeps.AnswerCommentIDs` ->
@@ -1525,6 +1573,8 @@ authorized answer. Dispatch names it; the session re-verifies it.
     projection, selects the lowest-`id` qualifying comment (the choice the Go gate
     makes) and fetches only that comment's body. When no comment qualifies it takes
     the existing **Not answered** branch (no qualifying comment exists after the anchor).
+    A gate stop does not change this choice: a manual re-run still reads that reply,
+    although dispatch no longer resumes it (#2081).
   - A malformed token (`answer-comment=abc`, `answer-comment=0`, or the token given
     twice) makes no `gh` call and takes the existing **Not answered** branch, which
     reports the token as invalid. It is not a token-path verification failure, so it
@@ -1653,7 +1703,9 @@ the `planning.attended` narrowing), assigned only to `CurrentUser`
 inventory, machine-local filter or plan-probe gates, not held by the default hold
 (`defaultHoldSkip`: a `Manual`, `Host`, `Followup` or `epic` label the repo's positive
 filters do not release, #1783) or the parent gate (`parentGateSkip`), and either a fresh
-pickup or a stale re-plan. A held ticket takes no trust probe and no `gh` call. With `planRefined` off, a non-lean (including attended-narrowed) repo or
+pickup or a stale re-plan. A held ticket takes no trust probe and no `gh` call. The
+authorization hold is not part of that predicate, so a stale plan it refuses still takes the
+probe. With `planRefined` off, a non-lean (including attended-narrowed) repo or
 no candidate, the probe makes zero `gh` calls.
 
 **The classes** (`PlanningTrust`, a closed set with no permissive zero value) and their

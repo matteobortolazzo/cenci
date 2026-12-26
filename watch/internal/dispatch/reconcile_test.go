@@ -697,6 +697,24 @@ func hasRecovery(res ReconcileResult, repo string, number int, kind RecoveryKind
 // "answered" trigger. Each helper's body must contain a `<!-- cenci-` marker,
 // and every helper's marker must be pairwise distinct (#446: content-specific
 // assertions, not just non-empty checks).
+func TestRetryComments_DoNotPromiseARelaunchOfAHeldPlan(t *testing.T) {
+	// #2081: a re-plan that died after `cenci pipeline reset` is held, so
+	// neither retry comment may say the ticket is re-queued.
+	for name, body := range map[string]string{
+		"window gone":   retryComment(1, "42-x", "gone"),
+		"dead in place": retryDeadInPaneComment(1, "42-x", "running"),
+	} {
+		if strings.Contains(body, "Re-queuing") {
+			t.Errorf("%s: %q still says it is re-queuing", name, body)
+		}
+		for _, want := range []string{"only if its authorization allows", "cenci dispatch approve", "attended"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: %q does not contain %q", name, body, want)
+			}
+		}
+	}
+}
+
 func TestCommentHelpersEachCarryADistinctCenciMarker(t *testing.T) {
 	// resumeInterruptedComment and planHealAwaitingInputComment are
 	// deliberately left out: each shares an existing helper's marker
@@ -1662,7 +1680,15 @@ func planHealPlannedAwaitingInputInputs() ReconcileInputs {
 // requirePlanHealShape.
 func requirePlanHealRecovery(t *testing.T, res ReconcileResult, wantRemove []string, wantDetailPrefix string) Recovery {
 	t.Helper()
-	return requirePlanHealShape(t, res, []string{labelPlanned}, wantRemove, wantDetailPrefix)
+	rec := requirePlanHealShape(t, res, []string{labelPlanned}, wantRemove, wantDetailPrefix)
+	// Dispatch may still hold the healed plan, so the comment names both ways
+	// to release it.
+	for _, want := range []string{"`cenci dispatch approve`", "`/cenci:implement`"} {
+		if !strings.Contains(rec.Comment, want) {
+			t.Errorf("heal comment = %q, want it to contain %q", rec.Comment, want)
+		}
+	}
+	return rec
 }
 
 // requirePlanHealShape asserts the exact shape every plan heal emits and
@@ -2346,6 +2372,118 @@ func TestReconcilePlanHeal_InputNeededHealedAtWaitingForInput_DecideHoldsForAuth
 	if d.Action != ActionSkip || !strings.HasPrefix(d.Reason, "plan authorization unrecorded") {
 		t.Errorf("decision = %q %q, want a skip for an unrecorded plan authorization", d.Action, d.Reason)
 	}
+}
+
+// -- heal B is authorization-aware (#2081) --------------------------------------
+//
+// A plan dispatch would launch must stay at Input Needed: healing it would
+// re-queue the ticket into the same stop.
+
+// planHealAuthorizationInputs is planHealStageInputs with a plan fingerprint and
+// a recorded `lean` authorization bound to it.
+func planHealAuthorizationInputs(probe StageProbe, stage pipeline.Stage, labels ...string) ReconcileInputs {
+	in := planHealStageInputs(probe, stage, labels...)
+	in.Plans[0].Sha256 = testPlanSha
+	in.Tickets[0] = authorized(in.Tickets[0])
+	return in
+}
+
+func TestReconcilePlanHeal_InputNeededAuthorizedPlan_NoHeal(t *testing.T) {
+	cases := []struct {
+		name  string
+		probe StageProbe
+		stage pipeline.Stage
+	}{
+		{"prepared", StageProbePresent, pipeline.StagePrepared},
+		{"waiting_for_input", StageProbePresent, pipeline.StageWaitingForInput},
+		{"no recorded stage", StageProbeAbsent, ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			res := Reconcile(planHealAuthorizationInputs(c.probe, c.stage, "Refined", "Input Needed"))
+
+			requireInputNeededKept(t, res)
+			requireNoObservation(t, res)
+		})
+	}
+}
+
+func TestReconcilePlanHeal_InputNeededGatedAuthorization_StillHeals(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *Ticket)
+	}{
+		{"no record", func(t *Ticket) {
+			t.Authorization, t.AuthorizationProbe = pipeline.Authorization{}, AuthorizationProbeAbsent
+		}},
+		{"held record", func(t *Ticket) { t.Authorization.Kind = pipeline.AuthorizationHeld }},
+		{"record for a different hash", func(t *Ticket) { t.Authorization.PlanSHA256 = otherPlanSha }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			in := planHealAuthorizationInputs(StageProbePresent, pipeline.StagePrepared, "Refined", "Input Needed")
+			c.mutate(&in.Tickets[0])
+
+			requirePlanHealRecovery(t, Reconcile(in), []string{labelWorking, labelInputNeeded}, "plan heal (Input Needed):")
+		})
+	}
+}
+
+// An unreadable record is a blind signal: it defers, and keeps the grace
+// observation, like an unverified stage.
+func TestReconcilePlanHeal_InputNeededAuthorizationUnreadable_Defers(t *testing.T) {
+	elapsed := reconcileNow.Add(-10 * time.Minute)
+	for _, probe := range []AuthorizationProbe{AuthorizationProbeUnreadable, AuthorizationProbe("wat")} {
+		t.Run(string(probe), func(t *testing.T) {
+			in := planHealAuthorizationInputs(StageProbePresent, pipeline.StagePrepared, "Refined", "Input Needed")
+			in.Tickets[0].AuthorizationProbe = probe
+			in.Observations = map[string]time.Time{planHealKey: elapsed}
+
+			res := Reconcile(in)
+
+			requireInputNeededKept(t, res)
+			requireObservation(t, res, elapsed)
+		})
+	}
+}
+
+func TestReconcilePlanHeal_InputNeededWorkingAuthorizedPlan_StrayWorkingCleanedOnly(t *testing.T) {
+	res := Reconcile(planHealAuthorizationInputs(StageProbePresent, pipeline.StageWaitingForInput, "Refined", "Input Needed", "Working"))
+
+	rec := onlyRecovery(t, res)
+	if rec.Kind != RecoveryResumeInterrupted {
+		t.Errorf("kind = %q, want %q (the stray-Working cleanup)", rec.Kind, RecoveryResumeInterrupted)
+	}
+	if !slices.Equal(rec.RemoveLabels, []string{labelWorking}) || len(rec.AddLabels) != 0 {
+		t.Errorf("AddLabels = %v RemoveLabels = %v, want only Working removed", rec.AddLabels, rec.RemoveLabels)
+	}
+	if strings.Contains(rec.Comment, planHealMarker) {
+		t.Errorf("the cleanup must not carry the plan-heal marker, got %q", rec.Comment)
+	}
+}
+
+// A healed stale plan with no authorization record is then held by the re-plan
+// path, so the heal cannot start a re-plan loop.
+func TestReconcilePlanHeal_InputNeededHealedStalePlan_DecideHoldsReplan(t *testing.T) {
+	healed := planHealStageInputs(StageProbePresent, pipeline.StagePrepared, "Refined", "Input Needed")
+	rec := requirePlanHealRecovery(t, Reconcile(healed), []string{labelWorking, labelInputNeeded}, "plan heal (Input Needed):")
+
+	labels := slices.DeleteFunc(slices.Clone(rec.Ticket.Labels), func(l string) bool {
+		return slices.Contains(rec.RemoveLabels, l)
+	})
+	labels = append(labels, rec.AddLabels...)
+
+	in := baseInputs()
+	in.Config.PlanRefined = true
+	in.RepoAutonomy = leanAutonomy("o/r")
+	in.PlanningTrust = trustedPlanning("o/r#42")
+	in.Plans[0].CommitsBehind = 10
+	in.Tickets = []Ticket{{Repo: "o/r", Number: 42, Labels: labels, Assignees: []string{"octocat"}, AuthorizationProbe: AuthorizationProbeAbsent}}
+	withStage(&in, 0, pipeline.StagePrepared)
+
+	assertDecisions(t, Decide(in), []wantDecision{
+		{42, ActionSkip, "plan stale, re-plan blocked: plan authorization unrecorded (legacy plan; run cenci dispatch approve)", ""},
+	})
 }
 
 // -- heal C (#1241): Planned, no Working, no Input Needed, awaiting-input plan -

@@ -259,6 +259,10 @@ const (
 	reasonAnswerUnresolved      = "escalation answer probe failed"
 	reasonAnswerProbeUnknown    = "escalation answer probe unrecognized"
 	reasonDraftNotAwaitingInput = "draft not awaiting input"
+	// The two #2081 reasons: an unattended run already stopped this ticket, so
+	// only an attended re-run moves it on.
+	reasonPlanStoppedAtInputNeeded = "plan ready but stopped at Input Needed; re-run /cenci:implement attended"
+	reasonAnswerGateStopped        = "escalation resume ended by a gate stop"
 )
 
 // reasonAnswerCommentIDMissing (#910) is the skip for an Answered resume whose
@@ -715,6 +719,13 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 		}
 	} else if resuming {
 		if plan.Status != "awaiting-input" {
+			// #2081: a plan dispatch would launch, still at Input Needed, is a
+			// stopped run. Heal B leaves it there, so say how to proceed.
+			if plan.Status == "planned" {
+				if _, _, gated := authorizationSkip(t, plan); !gated {
+					return skip(reasonPlanStoppedAtInputNeeded)
+				}
+			}
 			return skip(reasonDraftNotAwaitingInput)
 		}
 	} else if plan.Status != "planned" {
@@ -807,16 +818,16 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 			if reason, gated := planningTrustSkip(in.PlanningTrust, planKey(t.Repo, t.Number)); gated {
 				return skip(fmt.Sprintf(reasonReplanBlockedFmt, reason))
 			}
-			// Split planning can refresh released bytes, never discard a
-			// review hold, replace an edited or unrecorded plan, or reset
-			// a pipeline that has already started implementation.
-			if splitClients {
-				if reason, _, gated := authorizationSkip(t, plan); gated {
-					return skip(fmt.Sprintf(reasonReplanBlockedFmt, reason))
-				}
-				if t.DispatchReplanHold != "" {
-					return skip(fmt.Sprintf(reasonReplanBlockedFmt, t.DispatchReplanHold))
-				}
+			// An autonomous re-plan refreshes released bytes only (#2081): it
+			// never discards a review hold, nor replaces a plan that is edited or
+			// unrecorded below plan_approved.
+			if reason, _, gated := authorizationSkip(t, plan); gated {
+				return skip(fmt.Sprintf(reasonReplanBlockedFmt, reason))
+			}
+			// Split planning additionally never resets a pipeline that has
+			// already started implementation.
+			if splitClients && t.DispatchReplanHold != "" {
+				return skip(fmt.Sprintf(reasonReplanBlockedFmt, t.DispatchReplanHold))
 			}
 			replanning = true
 		}
@@ -874,9 +885,9 @@ func decideTicket(t Ticket, in Inputs, planByTicket map[string]*Plan, filterByRe
 	// Plan-authorization hold (#1464), also before the cap check. Ordinary
 	// Planned dispatch only: an answered `Input Needed` draft and a fresh
 	// planning pickup carry no record by design (Phase 1 records one when it
-	// persists the plan), and an autonomous re-plan replaces the plan it would
-	// check. Deliberately not behind Config.PipelineStageGate: the kill switch
-	// turns off the stage gate, never the human-review hold.
+	// persists the plan), and an autonomous re-plan already passed this check
+	// at rule 4 (#2081). Deliberately not behind Config.PipelineStageGate: the
+	// kill switch turns off the stage gate, never the human-review hold.
 	var note string
 	if !resuming && !planning && !replanning {
 		reason, n, gated := authorizationSkip(t, plan)
@@ -1038,10 +1049,12 @@ func pastPlanApproval(s pipeline.Stage) bool {
 	}
 }
 
-// authorizationSkip evaluates the plan-authorization hold (#1464) for an
-// ordinary Planned ticket t with its matched plan. Default-deny: it returns
-// (reason, "", true) for every state that does not prove a release of these
-// plan bytes, and ("", note, false) otherwise.
+// authorizationSkip evaluates the plan-authorization hold (#1464) for ticket t
+// with its matched plan. It is the one definition of "dispatch would launch this
+// plan", shared by ordinary Planned dispatch, every autonomous re-plan, the
+// ready-plan-at-Input-Needed reason and the reconciler's plan heal B (#2081).
+// Default-deny: it returns (reason, "", true) for every state that does not
+// prove a release of these plan bytes, and ("", note, false) otherwise.
 //
 //   - an unreadable state file, or an unreadable/unrecognized record: unreadable
 //     (a StageProbeError ticket maps here even when the stage gate is off);
@@ -1612,6 +1625,8 @@ func resumeGateSkip(t Ticket, probe AnswerProbe) (string, bool) {
 	switch probe {
 	case AnswerProbeAnswered:
 		return "", false
+	case AnswerProbeGateStopped:
+		return reasonAnswerGateStopped, true
 	case AnswerProbeWaiting:
 		return reasonAnswerWaiting, true
 	case AnswerProbeUnresolved:

@@ -1566,6 +1566,7 @@ func TestDecideResumeGate_PermissionReasonsAreAllPairwiseDistinct(t *testing.T) 
 		AnswerProbePermissionMissingField,
 		AnswerProbePermissionUnknownValue,
 		AnswerProbePermissionCapExhausted,
+		AnswerProbeGateStopped,
 		AnswerProbe("bogus-unrecognized-value"),
 	}
 
@@ -2130,15 +2131,23 @@ func TestDecideReplan_StillBlockedBySiblingSerialization(t *testing.T) {
 	in.PlanningTrust = trustedPlanning("o/r#42")
 	in.Tickets = []Ticket{
 		{Repo: "o/r", Number: 41, Labels: []string{"Working"}},
-		{Repo: "o/r", Number: 42, Labels: []string{"Planned"}, Assignees: []string{"octocat"}},
+		authorized(Ticket{Repo: "o/r", Number: 42, Labels: []string{"Planned"}, Assignees: []string{"octocat"}}),
 	}
 	in.Plans = []Plan{
 		{Repo: "o/r", Path: ".plans/41.md", TicketID: 41, Status: "planned", IsChild: true, ParentID: 40},
-		{Repo: "o/r", Path: ".plans/42.md", TicketID: 42, Status: "planned", IsChild: true, ParentID: 40, CommitsBehind: 10},
+		{Repo: "o/r", Path: ".plans/42.md", TicketID: 42, Status: "planned", IsChild: true, ParentID: 40, CommitsBehind: 10, Sha256: testPlanSha},
 	}
 	assertDecisions(t, Decide(in), []wantDecision{
 		{41, ActionSkip, "not Planned", ""},
 		{42, ActionSkip, "waiting on sibling #41", ""},
+	})
+
+	// Positive control: with the sibling idle the same fixture re-plans, so the
+	// authorization hold is not what skipped it above.
+	in.Tickets[0].Labels = nil
+	assertDecisions(t, Decide(in), []wantDecision{
+		{41, ActionSkip, "not Planned", ""},
+		{42, ActionDispatch, "re-plan — plan stale", "claude"},
 	})
 }
 
@@ -4556,11 +4565,11 @@ func TestDecideAuthorizationPastApproval(t *testing.T) {
 	}
 }
 
-// TestDecideAuthorizationHold_NotAppliedToResumePlanningOrReplan: the hold
-// governs ordinary Planned dispatch only. An answered Input Needed draft carries
-// no record (await-input records none), and neither does a fresh planning
-// pickup; a stale held plan may still be re-planned autonomously.
-func TestDecideAuthorizationHold_NotAppliedToResumePlanningOrReplan(t *testing.T) {
+// TestDecideAuthorizationHold_NotAppliedToResumeOrPlanning: the hold does not
+// govern a resume or a fresh planning pickup. An answered Input Needed draft
+// carries no record (await-input records none), and neither does a fresh
+// planning pickup.
+func TestDecideAuthorizationHold_NotAppliedToResumeOrPlanning(t *testing.T) {
 	t.Run("Input Needed + answered + no record resumes", func(t *testing.T) {
 		in := resumeInputs()
 		got := Decide(in)
@@ -4586,18 +4595,108 @@ func TestDecideAuthorizationHold_NotAppliedToResumePlanningOrReplan(t *testing.T
 			t.Fatalf("got %+v, want one planning ActionDispatch", got)
 		}
 	})
-	t.Run("stale held plan is re-planned", func(t *testing.T) {
-		in := baseInputs()
-		in.Config.PlanRefined = true
-		in.RepoAutonomy = leanAutonomy("o/r")
-		in.PlanningTrust = trustedPlanning("o/r#42")
-		in.Plans[0].CommitsBehind = 10
-		in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
-		got := Decide(in)
-		if len(got) != 1 || got[0].Action != ActionDispatch || !got[0].Replan {
-			t.Fatalf("got %+v, want one re-plan ActionDispatch", got)
+}
+
+// TestDecideReplan_AuthorizationHold (#2081): with no split clients, a stale
+// plan is re-planned only when dispatch would also launch it. The lean record
+// matching the plan bytes is the positive control.
+func TestDecideReplan_AuthorizationHold(t *testing.T) {
+	const blocked = "plan stale, re-plan blocked: "
+	const unrecorded = blocked + "plan authorization unrecorded (legacy plan; run cenci dispatch approve)"
+	unrecord := func(in *Inputs) {
+		in.Tickets[0].Authorization = pipeline.Authorization{}
+		in.Tickets[0].AuthorizationProbe = AuthorizationProbeAbsent
+	}
+	skipped := func(reason string) wantDecision { return wantDecision{42, ActionSkip, reason, ""} }
+	replanned := wantDecision{42, ActionDispatch, "re-plan — plan stale", "claude"}
+
+	tests := []struct {
+		name   string
+		mutate func(in *Inputs)
+		want   wantDecision
+	}{
+		{"matching lean record re-plans", func(*Inputs) {}, replanned},
+		{"held record", func(in *Inputs) { in.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld },
+			skipped(blocked + "awaiting human plan review (reason unrecorded)")},
+		{"no record below plan_approved", unrecord, skipped(unrecorded)},
+		{"plan changed since approval", func(in *Inputs) { in.Tickets[0].Authorization.PlanSHA256 = otherPlanSha },
+			skipped(blocked + "plan changed since approval")},
+		{"unreadable record", func(in *Inputs) { in.Tickets[0].AuthorizationProbe = AuthorizationProbeUnreadable },
+			skipped(blocked + "plan authorization unreadable")},
+		{"crashed re-plan: prepared after pipeline reset, no record", func(in *Inputs) {
+			withStage(in, 0, pipeline.StagePrepared)
+			unrecord(in)
+		}, skipped(unrecorded)},
+		{"legacy rule: no record at plan_approved re-plans", func(in *Inputs) {
+			withStage(in, 0, pipeline.StagePlanApproved)
+			unrecord(in)
+		}, replanned},
+		{"legacy rule: no record at reviewed re-plans", func(in *Inputs) {
+			withStage(in, 0, pipeline.StageReviewed)
+			unrecord(in)
+		}, replanned},
+		{"the split-client pipeline guard does not apply", func(in *Inputs) {
+			in.Tickets[0].DispatchReplanHold = "worktree recorded"
+		}, replanned},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := baseInputs()
+			in.Config.PlanRefined = true
+			in.RepoAutonomy = leanAutonomy("o/r")
+			in.PlanningTrust = trustedPlanning("o/r#42")
+			in.Plans[0].CommitsBehind = 10
+			tc.mutate(&in)
+			assertDecisions(t, Decide(in), []wantDecision{tc.want})
+		})
+	}
+}
+
+// TestDecideResume_ApprovedPlanAtInputNeeded (#2081): a plan dispatch would
+// launch, on a ticket still at Input Needed, has its own skip reason. Every other
+// ready-plan case keeps "draft not awaiting input".
+func TestDecideResume_ApprovedPlanAtInputNeeded(t *testing.T) {
+	const stopped = "plan ready but stopped at Input Needed; re-run /cenci:implement attended"
+	const draft = "draft not awaiting input"
+	human := pipeline.Authorization{Kind: pipeline.AuthorizationHuman, PlanSHA256: testPlanSha, Source: pipeline.AuthorizationSourceCLI}
+	recorded := func(a pipeline.Authorization) func(in *Inputs) {
+		return func(in *Inputs) {
+			in.Tickets[0].Authorization = a
+			in.Tickets[0].AuthorizationProbe = AuthorizationProbeRecorded
 		}
-	})
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(in *Inputs)
+		want   string
+	}{
+		{"human approval of the plan bytes", recorded(human), stopped},
+		{"no record at plan_approved (legacy rule)", func(in *Inputs) { withStage(in, 0, pipeline.StagePlanApproved) }, stopped},
+		{"held record", recorded(pipeline.Authorization{Kind: pipeline.AuthorizationHeld, PlanSHA256: testPlanSha}), draft},
+		{"no record below plan_approved", func(*Inputs) {}, draft},
+		{"record for other plan bytes", recorded(pipeline.Authorization{Kind: pipeline.AuthorizationLean, PlanSHA256: otherPlanSha}), draft},
+		{"plan status neither planned nor awaiting-input", func(in *Inputs) {
+			recorded(human)(in)
+			in.Plans[0].Status = "bogus"
+		}, draft},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			in := resumeInputs()
+			in.Plans[0].Status = "planned"
+			in.Plans[0].Sha256 = testPlanSha
+			tc.mutate(&in)
+			assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, tc.want, ""}})
+		})
+	}
+}
+
+// TestDecideResumeGate_GateStoppedSkipsWithOwnReason (#2081).
+func TestDecideResumeGate_GateStoppedSkipsWithOwnReason(t *testing.T) {
+	in := resumeInputs()
+	in.Answers["o/r#42"] = AnswerProbeGateStopped
+	assertDecisions(t, Decide(in), []wantDecision{{42, ActionSkip, "escalation resume ended by a gate stop", ""}})
 }
 
 // TestDecideAuthorizationHold_TakesNoCapacity: a held ticket is skipped before

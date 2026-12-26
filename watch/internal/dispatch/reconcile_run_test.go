@@ -447,6 +447,35 @@ func TestRunReconcilePlanHealInputNeeded_GateStopAtPlanApprovedIsUntouched(t *te
 	}
 }
 
+// TestRunReconcilePlanHealInputNeeded_ApprovedStopIsUntouched (#2081): the same
+// applied pass over an approved plan that stopped before `cenci pipeline plan`
+// ran (stage prepared, a human record for the plan bytes) edits no label and
+// posts no comment.
+func TestRunReconcilePlanHealInputNeeded_ApprovedStopIsUntouched(t *testing.T) {
+	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
+	deps := planHealDeps(now, "Refined", "Input Needed")
+	deps.Tickets[0].StageProbe = StageProbePresent
+	deps.Tickets[0].Stage = string(pipeline.StagePrepared)
+	deps.Tickets[0].Authorization = pipeline.Authorization{Kind: pipeline.AuthorizationHuman, PlanSHA256: testPlanSha, Source: pipeline.AuthorizationSourceCLI}
+	deps.Tickets[0].AuthorizationProbe = AuthorizationProbeRecorded
+	deps.Plans[0].Sha256 = testPlanSha
+	deps.Snapshot = &watch.StateSnapshot{Windows: []watch.WindowState{{WindowName: "42-x", Status: "stopped"}}}
+	mut := &fakeMutator{}
+	store := &memStore{state: ReconcileState{Observations: map[string]time.Time{"o/r#42": now.Add(-10 * time.Minute)}}}
+
+	res, err := applyReconcile(reconcileConfig(), deps, mut, false, nil, store)
+	if err != nil {
+		t.Fatalf("applyReconcile returned unexpected error: %v", err)
+	}
+
+	if len(mut.labelEdits) != 0 || len(mut.comments) != 0 {
+		t.Errorf("label edits = %+v comments = %+v, want none", mut.labelEdits, mut.comments)
+	}
+	if !hasEscalated(res, "o/r", 42) || hasFailed(res, "o/r", 42) {
+		t.Error("the ticket must stay Escalated and out of Failed")
+	}
+}
+
 // TestRunReconcilePlanHealPlanned_AppliesAddInputNeededEditAndMarkedComment
 // covers heal C end to end: a Planned ticket whose plan reads awaiting-input
 // gets exactly one label edit adding Input Needed and removing nothing,

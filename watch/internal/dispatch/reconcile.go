@@ -286,11 +286,13 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 		// from every leak state above (never Failed)
 		// and never crash-recovered. It is reconciled only in two narrow,
 		// plan-file-driven ways, each below: the plan heal (#926) when the
-		// matched plan already reads status: planned and the recorded stage is
-		// earlier than waiting_for_plan_approval (or no run is recorded), and
-		// the stray-Working cleanup (#853) otherwise. With no Working label, a
-		// ticket with an awaiting-input plan, no matched plan, or a stage at or
-		// past that threshold produces no Recovery and no grace observation.
+		// matched plan already reads status: planned, the recorded stage is
+		// earlier than waiting_for_plan_approval (or no run is recorded) and
+		// dispatch would not launch the plan (#2081), and the stray-Working
+		// cleanup (#853) otherwise. With no Working label, a ticket with an
+		// awaiting-input plan, no matched plan, a stage at or past that
+		// threshold, or an authorized plan produces no Recovery and no grace
+		// observation.
 		escalated := hasLabel(t.Labels, labelInputNeeded)
 		if escalated {
 			res.Escalated = append(res.Escalated, t)
@@ -348,6 +350,15 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 			// (StageProbeError, a stage the pipeline does not register, an
 			// unrecognized probe value) defers like every other blind signal
 			// here, never healing and never reading as "before".
+			//
+			// Authorization guard (#2081): below that stage the heal also never
+			// fires for a plan dispatch would launch (authorizationSkip admits
+			// it). Such a ticket is one an approved run stopped before the plan
+			// was recorded, so healing it would relaunch it into the same stop;
+			// it falls through to the stray-Working cleanup like a
+			// past-planning one. An unreadable record is a blind signal and
+			// defers. Every other gated state heals, and dispatch then holds
+			// the plan.
 			healB := false
 			if p := planByTicket[key]; p != nil && p.Status == "planned" {
 				past, known := planHealPastPlanning(t)
@@ -355,7 +366,14 @@ func Reconcile(in ReconcileInputs) ReconcileResult {
 					deferObservation(in.Observations, res.NextObservations, key)
 					continue
 				}
-				healB = !past
+				if !past {
+					reason, _, gated := authorizationSkip(t, p)
+					if gated && reason == reasonAuthorizationUnreadable {
+						deferObservation(in.Observations, res.NextObservations, key)
+						continue
+					}
+					healB = gated
+				}
 			}
 			if healB {
 				if in.PlanInventories[t.Repo] != PlanInventoryVerified {
@@ -1152,11 +1170,17 @@ func (c recoveryComments) failed(attempts int) string {
 // names only the window -- never the launch ID or container, which are internals.
 const deadInPaneText = "is still open but its agent process was gone"
 
+// requeueText ends both retry comments. It promises no relaunch: a re-plan that
+// died after `cenci pipeline reset` has no authorization left and is held
+// (#2081).
+const requeueText = "The ticket goes back to dispatch, which launches a saved plan only if its authorization allows; " +
+	"if dispatch holds it, review the plan and run `cenci dispatch approve` or re-run `/cenci:implement` attended."
+
 // retryDeadInPaneComment is retryComment for a window that survived its dead
 // agent (#1292); same attemptMarker.
 func retryDeadInPaneComment(attempt int, window, status string) string {
 	return fmt.Sprintf("%s\n🔄 cenci dispatch attempt %d: window `%s` %s (last status %s). "+
-		"Re-queuing the ticket for pickup.", attemptMarker, attempt, window, deadInPaneText, status)
+		"%s", attemptMarker, attempt, window, deadInPaneText, status, requeueText)
 }
 
 // resumeInterruptedDeadInPaneComment is resumeInterruptedComment for a window
@@ -1175,7 +1199,7 @@ func failedDeadInPaneComment(attempts int, window, status string) string {
 
 func retryComment(attempt int, window, status string) string {
 	return fmt.Sprintf("%s\n🔄 cenci dispatch attempt %d: window `%s` is gone (last status %s). "+
-		"Re-queuing the ticket for pickup.", attemptMarker, attempt, window, status)
+		"%s", attemptMarker, attempt, window, status, requeueText)
 }
 
 // resumeInterruptedComment (#853) is posted when the reconciler classifies a
@@ -1223,10 +1247,13 @@ func oomFailedComment(oomRetries int) string {
 // planHealComment (#926) is posted by heals A and B (Refined without Planned,
 // and a stale Input Needed escalation): the ticket's plan file already reads
 // status: planned, so Planned was applied (and a stale Input Needed cleared, if
-// present). It carries planHealMarker -- never attemptMarker.
+// present). Dispatch may still hold the plan, so the comment promises no launch.
+// It carries planHealMarker -- never attemptMarker.
 func planHealComment() string {
 	return fmt.Sprintf("%s\n🩹 cenci: this ticket's plan file already reads `status: planned`, so `%s` was applied "+
-		"(and a stale `%s` escalation cleared, if present). The ticket is back in the dispatch queue.",
+		"(and a stale `%s` escalation cleared, if present). Dispatch launches it only if the plan's authorization "+
+		"allows. If dispatch holds it, review the plan, then run `cenci dispatch approve` or re-run "+
+		"`/cenci:implement` attended.",
 		planHealMarker, labelPlanned, labelInputNeeded)
 }
 
