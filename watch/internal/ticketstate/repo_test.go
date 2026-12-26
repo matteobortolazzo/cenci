@@ -251,6 +251,53 @@ func TestResolveLaunchRefusesATrimmedSibling(t *testing.T) {
 	}
 }
 
+// With only the last directory of core.worktree missing, git reports the missing
+// path as the root, so the origin read is what fails. The cause is still named.
+func TestResolveLaunchNamesCoreWorktreeWhenOnlyTheLastDirectoryIsMissing(t *testing.T) {
+	repo, _ := newLinkedRepo(t, "widgets")
+	missing := filepath.Join(t.TempDir(), "gone")
+	setSharedConfig(t, repo, "core.worktree", missing)
+	if got, err := showToplevel(repo); err != nil || got != missing {
+		t.Fatalf("fixture: toplevel = %q, %v; want git to report the missing %q", got, err, missing)
+	}
+
+	got, _, err := ResolveLaunch(context.Background(), repo)
+
+	if !errors.Is(err, ErrOriginUnreadable) || got != (Identity{}) {
+		t.Fatalf("ResolveLaunch = %+v, %v; want ErrOriginUnreadable and no identity", got, err)
+	}
+	detail := FailureDetail(err)
+	want := unsetCommand("'" + repo + "/.git/config'")
+	if !strings.HasPrefix(detail, "exit status 128: ") || !strings.Contains(detail, "core.worktree") || !strings.HasSuffix(detail, want) {
+		t.Errorf("detail = %q, want the exit status and the cause ending in %q", detail, want)
+	}
+	if !strings.Contains(err.Error(), "core.worktree") || strings.Count(err.Error(), "exit status 128") != 1 {
+		t.Errorf("err = %q, want the cause and the exit status once", err)
+	}
+}
+
+// The origin read's stderr can carry the remote URL, so neither is ever shown.
+func TestResolveLaunchOriginFailureHidesStderrAndURL(t *testing.T) {
+	top := newGitRepo(t, "git@github.com:acme/widgets.git")
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installShim(t, "git", `[ "$3" = remote ] && { echo 'fatal: stderr-marker https://`+leakToken+`@github.com/acme/widgets' >&2; exit 128; }
+exec `+exectest.ShellQuote(realGit)+` "$@"`)
+
+	_, _, err = ResolveLaunch(context.Background(), top)
+
+	if !errors.Is(err, ErrOriginUnreadable) || FailureDetail(err) != "exit status 128" {
+		t.Fatalf("ResolveLaunch err = %v, detail %q; want ErrOriginUnreadable with the exit status only", err, FailureDetail(err))
+	}
+	for _, hidden := range []string{"stderr-marker", leakToken, "github.com"} {
+		if strings.Contains(err.Error(), hidden) {
+			t.Errorf("err = %q shows %q", err, hidden)
+		}
+	}
+}
+
 // TestResolveRejectsInvalidDirWithoutAnyGitCall: the recorded dir is trusted
 // only as an absolute, existing directory. Every other shape is rejected
 // before git ever runs.

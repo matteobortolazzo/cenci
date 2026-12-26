@@ -3605,6 +3605,138 @@ else
     fail "#1765 main-worktree search regressions"
 fi
 
+# ── #2073: git location override guard ───────────────────────────────
+gl_json() { jq -cn --arg c "$1" '{tool_name: "Bash", tool_input: {command: $c}}'; }
+
+# gl_expect <cwd> <expected-exit> <command>... -- an exit 2 must carry the
+# policy/git-location first line that names the worktrees skill.
+gl_expect() {
+    local cwd="$1" expected="$2" cmd
+    shift 2
+    for cmd in "$@"; do
+        run_guard "${cwd}" "$(gl_json "${cmd}")"
+        assert_exit "#2073 <${cmd}>" "${expected}"
+        [[ "${expected}" == 2 ]] || continue
+        if [[ "${GUARD_STDERR%%$'\n'*}" == 'BLOCKED: [policy/git-location] '*'worktrees skill'* ]]; then
+            pass
+        else
+            fail "#2073 <${cmd}>: wrong reason: ${GUARD_STDERR%%$'\n'*}"
+        fi
+    done
+}
+
+# gl_code <label> <code> -- the last guard_run blocked with <code>.
+gl_code() {
+    assert_exit "$1" 2
+    if [[ "${GUARD_STDERR}" == "BLOCKED: [$2]"* ]]; then
+        pass
+    else
+        fail "$1: expected $2, got: ${GUARD_STDERR%%$'\n'*}"
+    fi
+}
+
+GL_REPO="${TEST_ROOT}/gl-configured"
+make_git_repo "${GL_REPO}"
+mkdir -p "${GL_REPO}/.cenci"
+echo '{}' > "${GL_REPO}/.cenci/config.json"
+
+echo "case: #2073 assignments are blocked"
+gl_expect "${GL_REPO}" 2 'GIT_WORK_TREE=/x git status' 'export GIT_DIR=/x' 'env GIT_DIR=/x git status' \
+    'cd /tmp && GIT_DIR=/x git status' 'FOO=1 GIT_WORK_TREE=/x git status' $'git status\nexport GIT_DIR=/x' \
+    'export "GIT_DIR=/x"' "export \$'GIT_DIR=/x'" 'env "GIT_DIR=/x" git status' \
+    $'GIT_D\\\nIR=/x git status' 'export GIT_D""IR=/x' 'OUT="$(GIT_DIR=/x git status)"' \
+    'GIT_DIR=/x git status # apply_patch'
+
+echo "case: #2073 mentions and removals stay allowed"
+gl_expect "${GL_REPO}" 0 'git status' 'unset GIT_DIR GIT_WORK_TREE' 'env -u GIT_DIR git status' \
+    'echo "$GIT_DIR"' "grep -n 'GIT_DIR=' README.md" 'git commit -m "docs: explain GIT_DIR=/x"' \
+    $'git commit -F - <<\'EOF\'\nGIT_DIR=/x broke the host checkout\nEOF'
+
+echo "case: #2073 value-bearing core.worktree writes are blocked, reads and unsets are not"
+gl_expect "${GL_REPO}" 2 'git config core.worktree /x' 'git -C /r config Core.Worktree /x' \
+    'git config --file /r/.git/config core.worktree /x' 'git config -f /r/.git/config core.worktree /x' \
+    'git config set core.worktree /x'
+gl_expect "${GL_REPO}" 0 'git config --get core.worktree' 'git config --unset core.worktree' \
+    "git -C / config --file '${GL_REPO}/.git/config' --unset core.worktree" \
+    'git config get core.worktree' 'git config unset core.worktree' \
+    'git commit -m "docs: never git config core.worktree /x"' "grep -rn 'core.worktree' docs"
+
+echo "case: #2073 late flags, -t and unquoted \${...} do not hide a write"
+gl_expect "${GL_REPO}" 2 'git config core.worktree /x --get' 'git config -t path core.worktree /x' \
+    'B=${LINE%% *} GIT_DIR=/x git status' 'echo ${x/ #/-}; GIT_DIR=/x git status'
+gl_expect "${GL_REPO}" 0 'echo ${GIT_DIR:-a b}' 'echo ${x:-core.worktree y}'
+
+echo "case: #2073 a pre-filter failure blocks"
+GL_BROKEN="${TEST_ROOT}/gl-broken-filter"
+mkdir -p "${GL_BROKEN}/lib"
+cp "${GUARD_SH}" "${GL_BROKEN}/"
+cp "${SCRIPT_DIR}/lib/guard-diagnostics.sh" "${SCRIPT_DIR}/lib/bash-write-targets.sh" "${GL_BROKEN}/lib/"
+printf '\nbwt_mentions_git_location() { return 2; }\n' >> "${GL_BROKEN}/lib/bash-write-targets.sh"
+GL_REAL_GUARD="${GUARD_SH}"
+GUARD_SH="${GL_BROKEN}/guard-main-worktree.sh"
+run_guard "${GL_REPO}" "$(gl_json 'git status')"
+gl_code "#2073 pre-filter status 2" unverifiable/parser
+GUARD_SH="${GL_REAL_GUARD}"
+
+echo "case: #2073 an apply_patch body is file content, not a command"
+GL_PATCH=$'apply_patch <<\'EOF\'\n*** Begin Patch\n*** Add File: '"${GL_REPO}"$'/.worktrees/a/f\n+export GIT_DIR=/x\n*** End Patch\nEOF'
+gl_expect "${GL_REPO}" 0 "${GL_PATCH}"
+
+echo "case: #2073 an unfinished scan and a missing awk fail closed"
+run_guard "${GL_REPO}" "$(gl_json "echo 'GIT_DIR=/x")"
+gl_code "#2073 open quote" unverifiable/parser
+GL_BIN="${TEST_ROOT}/gl-no-awk"
+make_curated_bin "${GL_BIN}" sh git cat jq realpath wc
+run_guard_with_path "${GL_REPO}" "${GL_BIN}" "$(gl_json 'GIT_DIR=/x git status')"
+gl_code "#2073 no awk" unverifiable/awk
+run_guard_with_path "${GL_REPO}" "${GL_BIN}" "$(gl_json 'git status')"
+assert_exit "#2073 no awk, neither name" 0
+
+echo "case: #2073 the check covers directories git cannot resolve"
+# Linked worktree whose .git file points at a path that does not exist here.
+GL_LOST="${TEST_ROOT}/gl-lost/.worktrees/a"
+mkdir -p "${GL_LOST}" "${TEST_ROOT}/gl-lost/.cenci"
+echo '{}' > "${TEST_ROOT}/gl-lost/.cenci/config.json"
+echo 'gitdir: /nonexistent-gl/.git/worktrees/a' > "${GL_LOST}/.git"
+gl_expect "${GL_LOST}" 2 'GIT_DIR=/x git status' 'git config core.worktree /x'
+gl_expect "${GL_LOST}" 0 'git status' 'echo hi > /nonexistent-gl/x'
+run_guard "${GL_LOST}" "{\"tool_input\":{\"file_path\":\"${GL_LOST}/f\"}}"
+assert_exit "#2073 location-only mode leaves file writes alone" 0
+
+# git exits 0 and reports a root that does not exist (leftover core.worktree).
+GL_GONE="${TEST_ROOT}/gl-gone"
+make_git_repo "${GL_GONE}"
+mkdir -p "${GL_GONE}/.cenci"
+echo '{}' > "${GL_GONE}/.cenci/config.json"
+git -C "${GL_GONE}" config core.worktree "${GL_GONE}/missing"
+gl_expect "${GL_GONE}" 2 'export GIT_DIR=/x'
+gl_expect "${GL_GONE}" 0 'git status'
+
+# The legacy file counts only beside a .git entry (a home-level one does not).
+GL_HOME="${TEST_ROOT}/gl-home"
+mkdir -p "${GL_HOME}/.claude" "${GL_HOME}/broken"
+echo '{}' > "${GL_HOME}/.claude/config.json"
+echo 'gitdir: /nonexistent-gl' > "${GL_HOME}/broken/.git"
+gl_expect "${GL_HOME}/broken" 0 'export GIT_DIR=/x'
+echo 'gitdir: /nonexistent-gl' > "${GL_HOME}/.git"
+gl_expect "${GL_HOME}/broken" 2 'export GIT_DIR=/x'
+
+echo "case: #2073 an unreadable library blocks in location-only mode"
+GL_COPY="${TEST_ROOT}/gl-copy"
+mkdir -p "${GL_COPY}/lib"
+cp "${GUARD_SH}" "${GL_COPY}/"
+cp "${SCRIPT_DIR}/lib/guard-diagnostics.sh" "${GL_COPY}/lib/"
+GL_REAL_GUARD="${GUARD_SH}"
+GUARD_SH="${GL_COPY}/guard-main-worktree.sh"
+run_guard "${GL_LOST}" "$(gl_json 'git status')"
+gl_code "#2073 no library" unverifiable/parser
+GUARD_SH="${GL_REAL_GUARD}"
+
+echo "case: #2073 a repository with no cenci config is left alone"
+GL_PLAIN="${TEST_ROOT}/gl-plain"
+make_git_repo "${GL_PLAIN}"
+gl_expect "${GL_PLAIN}" 0 'export GIT_DIR=/x' 'git config core.worktree /x'
+
 # ── Summary ──────────────────────────────────────────────────────────
 echo
 echo "passed: ${PASSES}, failed: ${FAILURES} (shell: ${HOOK_SHELL})"

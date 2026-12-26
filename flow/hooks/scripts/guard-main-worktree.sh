@@ -20,6 +20,12 @@ exec 8>&2
 # worktree and ships its changes as a PR like every other skill; see
 # flow/skills/configure/SKILL.md's "Create Worktree" section.
 #
+# Git location check (#2073): a Bash command that assigns GIT_DIR or
+# GIT_WORK_TREE, or writes core.worktree with `git config`, is refused
+# (policy/git-location). Such commands can leave core.worktree in the shared
+# config and break the host checkout. See bwt_has_git_location_override in
+# lib/bash-write-targets.sh for what it matches and what it does not.
+#
 # TMPDIR widening (#749): several skills follow shell-rules' repo-wide
 # `${TMPDIR:-/tmp}/cenci/<name>-<scope>.md` body-file convention (e.g.
 # refine's `${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-body.md` ticket-body
@@ -193,10 +199,26 @@ esac
 # .claude/config.json remains a read-only migration signal. In unconfigured repos this
 # guard must be a no-op: the plugin is installed globally, but the worktree
 # workflow only applies where the user opted in.
-if ! ROOT=$(git -C "$(pwd)" rev-parse --show-toplevel 2>/dev/null); then
-  exit 0
+#
+# Where git cannot resolve this directory (it fails, or reports a root that
+# does not exist), the config is looked up in the ancestors and only the git
+# location check below runs: that state is what invites the overrides (#2073).
+# The legacy file counts only beside a `.git` entry, so a home-level
+# .claude/config.json is not mistaken for cenci setup.
+LOCATION_ONLY=0
+if ROOT=$(git -C "$(pwd)" rev-parse --show-toplevel 2>/dev/null) && [ -d "$ROOT" ]; then
+  [ -f "$ROOT/.cenci/config.json" ] || [ -f "$ROOT/.claude/config.json" ] || exit 0
+else
+  _dir=$(pwd -P) || exit 0
+  while [ -n "$_dir" ]; do
+    if [ -f "$_dir/.cenci/config.json" ] || { [ -f "$_dir/.claude/config.json" ] && [ -e "$_dir/.git" ]; }; then
+      LOCATION_ONLY=1
+      break
+    fi
+    _dir=${_dir%/*}
+  done
+  [ "$LOCATION_ONLY" = 1 ] || exit 0
 fi
-[ -f "$ROOT/.cenci/config.json" ] || [ -f "$ROOT/.claude/config.json" ] || exit 0
 
 command -v jq >/dev/null 2>&1 || guard_block unverifiable/jq
 INPUT=$(cat) || guard_block unverifiable/json
@@ -293,6 +315,39 @@ PAYLOAD_DIRECT_PATCH=$(printf '%s\n' "$JQ_SHAPE" | { IFS= read -r JQ_LINE1; prin
 PAYLOAD_CWD=$(printf '%s\n' "$JQ_SHAPE" | { IFS= read -r _ && cat; }) || guard_block unverifiable/json
 
 [ -z "$FILE_PATH" ] && [ -z "$TOOL_COMMAND" ] && exit 0
+
+# Git location check (#2073), ahead of the Bash arm: these commands carry no
+# `>` or `tee`, so that arm would allow them unread.
+if [ -z "$FILE_PATH" ]; then
+  BWT_LIB="$LIB_DIR/lib/bash-write-targets.sh"
+  if [ ! -r "$BWT_LIB" ]; then
+    guard_block unverifiable/parser
+  fi
+  # shellcheck source=./lib/bash-write-targets.sh
+  . "$BWT_LIB"
+  bwt_mentions_git_location "$TOOL_COMMAND"
+  case "$?" in
+    0)
+      # A recognized apply_patch body is file content. Only a successful parse
+      # skips the scan; a mere mention of apply_patch does not.
+      if ! bwt_is_apply_patch_payload "$TOOL_COMMAND" \
+        || ! bwt_apply_patch_targets "$TOOL_COMMAND" >/dev/null; then
+        bwt_has_git_location_override "$TOOL_COMMAND"
+        case "$?" in
+          0) guard_block policy/git-location ;;
+          1) ;;
+          3) guard_block unverifiable/awk ;;
+          4) guard_block unsupported/length ;;
+          5) guard_block unverifiable/wc ;;
+          *) guard_block unverifiable/parser ;;
+        esac
+      fi
+      ;;
+    1) ;;
+    *) guard_block unverifiable/parser ;;
+  esac
+fi
+[ "$LOCATION_ONLY" = 1 ] && exit 0
 
 # Detect a path resolver able to canonicalize an *existing* path. Prefer
 # realpath; fall back to GNU readlink -f (probed via a known-existing path so
@@ -1057,13 +1112,7 @@ elif [ -n "$TOOL_COMMAND" ]; then
   fi
   # Bash arm (#795): see the header comment's "Symmetric out-of-repo-root
   # policy" (#1072) note for the SCOPE_ROOT scoping rationale, shared with the
-  # Write|Edit arm above.
-  BWT_LIB="$LIB_DIR/lib/bash-write-targets.sh"
-  if [ ! -r "$BWT_LIB" ]; then
-    guard_block unverifiable/parser
-  fi
-  # shellcheck source=./lib/bash-write-targets.sh
-  . "$BWT_LIB"
+  # Write|Edit arm above. The library was sourced by the git location check.
 
   # apply_patch envelope recognition (#1036): branches BEFORE the ordinary
   # bwt_has_write_candidate early-exit so the shell tokenizer never sees the

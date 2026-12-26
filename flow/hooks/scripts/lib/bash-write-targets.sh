@@ -346,6 +346,8 @@
 #   bwt_is_apply_patch_payload <command> -- cheap apply_patch pre-filter (#1036)
 #   bwt_apply_patch_targets <command>    -- strict apply_patch envelope parser (#1036)
 #   bwt_ap_first_line <command>          -- first line only, for safe BLOCKED messages (#1036)
+#   bwt_mentions_git_location <command>  -- cheap git location pre-filter (#2073)
+#   bwt_has_git_location_override <command> -- GIT_DIR/GIT_WORK_TREE/core.worktree override (#2073)
 
 # ---------------------------------------------------------------------------
 # bwt_has_write_candidate <command>
@@ -2885,4 +2887,296 @@ bwt_apply_patch_targets() {
       for (k = 1; k <= outn; k++) print outbuf[k]
     }
   '
+}
+
+# ---------------------------------------------------------------------------
+# bwt_mentions_git_location <command>
+#
+# Pre-filter for the detector below (#2073), in shell builtins only so that an
+# unrelated command never needs awk. It deletes quotes, backslashes, `$` and
+# newlines first, so `GIT_D""IR=` or a continued name cannot slip past. The
+# subshell body keeps the `set -f` and IFS changes local.
+bwt_mentions_git_location() (
+  set -f
+  IFS="\"'\\\$
+"
+  # shellcheck disable=SC2086 # splitting on these characters deletes them
+  set -- $1
+  IFS=
+  case "$*" in
+    *GIT_DIR*=* | *GIT_WORK_TREE*=* | *[Cc][Oo][Rr][Ee].[Ww][Oo][Rr][Kk][Tt][Rr][Ee][Ee]*) exit 0 ;;
+  esac
+  exit 1
+)
+
+# ---------------------------------------------------------------------------
+# bwt_has_git_location_override <command>
+#
+# Detects what can leave core.worktree in a shared git config (#2073):
+#   - GIT_DIR=/GIT_WORK_TREE= (and +=) at command position, after a
+#     declaration builtin, or after env;
+#   - a `git config` write of core.worktree. Reads and --unset are allowed.
+# Returns 0 found, 1 none. Anything else means the command was not inspected
+# and the caller must block: 3/4/5 as in bwt_check_input, 8 for an awk failure,
+# a scan that ends inside a quote, substitution or unquoted ${ }, a ${ cmd; }
+# substitution, or a quote inside a double-quoted ${ }.
+#
+# Substitutions are scanned even inside double quotes. A heredoc body is
+# skipped only when its terminator line exists. Words are compared after quote
+# removal, but a command-position assignment needs an unquoted name, as in bash.
+#
+# Accepted residuals: --git-dir/--work-tree flags, script files, eval or
+# `bash -c` text, heredoc text fed to a shell, a substitution inside an
+# unquoted-delimiter heredoc body, read, printf -v or a for-loop variable, a
+# default assignment (`${GIT_DIR:=x}`) followed by export, and names built by
+# expansion or ANSI-C escapes.
+bwt_has_git_location_override() {
+  bwt_check_input "$1" || return $?
+  _bwt_gl=$(LC_ALL=C BWT_CMD="$1" awk '
+    # State is kept per substitution depth d: the word being read, and the
+    # facts about the simple command it belongs to. cmdpos: the next word can
+    # be a command. decl, envm and gitm (1 after git, 2 after config) say which
+    # rules apply. wskip: the next word is an option argument. skip: it is a
+    # redirect target. cread: this git config call writes no value. np, p1 and
+    # p2: its positional words. pe: unquoted ${ } still open in the word. dqpe:
+    # ${ } opened inside the current double-quoted span and still open.
+    function reset_word() { word[d] = ""; has[d] = 0; lit[d] = 1; plain[d] = 0 }
+    function new_command() {
+      cmdpos[d] = 1; decl[d] = 0; envm[d] = 0; gitm[d] = 0; wrap[d] = ""
+      wskip[d] = 0; skip[d] = 0; cread[d] = 0; np[d] = 0; p1[d] = ""; p2[d] = ""
+    }
+    function open_ctx(x) { d++; closer[d] = x; q[d] = 0; pe[d] = 0; dqpe[d] = 0; incase[d] = 0; reset_word(); new_command() }
+    function close_ctx(   t) {
+      if (pe[d] > 0) torn = 1
+      end_command()
+      t = closer[d]
+      d--
+      # Only a command boundary or `{` can follow a subshell or `name()`.
+      if (t == "(") cmdpos[d] = 1
+    }
+    # plain[d] counts the unquoted prefix; lit[d] says the whole word is unquoted.
+    function add(c, quoted) {
+      word[d] = word[d] c
+      has[d] = 1
+      if (quoted) lit[d] = 0
+      else if (lit[d]) plain[d]++
+    }
+    function mark() { has[d] = 1; lit[d] = 0 }
+    function end_word() {
+      if (!has[d]) return
+      if (skip[d]) skip[d] = 0
+      else take(word[d])
+      reset_word()
+    }
+    function end_command(   key, need) {
+      end_word()
+      if (gitm[d] == 2 && !cread[d]) {
+        key = p1[d]
+        need = 2
+        if (key == "set") { key = p2[d]; need = 3 }
+        if (np[d] >= need && tolower(key) == "core.worktree") found = 1
+      }
+      new_command()
+    }
+    function take(w,   base, key) {
+      base = w
+      sub(/.*\//, "", base)
+      if (envm[d]) {
+        if (wskip[d]) { wskip[d] = 0; return }
+        if (w ~ /^-/) {
+          if (w ~ /^(-[i0v]*[uCa]|--unset|--chdir|--argv0)$/) wskip[d] = 1
+          return
+        }
+        if (w ~ name) { found = 1; return }
+        if (index(w, "=")) return
+        # The command env runs.
+        envm[d] = 0; cmdpos[d] = 1; wrap[d] = ""
+      }
+      if (decl[d]) { if (w ~ name) found = 1; return }
+      if (gitm[d] == 1) {
+        if (wskip[d]) { wskip[d] = 0; return }
+        if (w ~ /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/) wskip[d] = 1
+        else if (w !~ /^-/) gitm[d] = (w == "config") ? 2 : 0
+        return
+      }
+      if (gitm[d] == 2) {
+        if (wskip[d]) { wskip[d] = 0; return }
+        # git stops reading options at the key: a later word is a value.
+        key = (p1[d] == "set") ? p2[d] : p1[d]
+        if (tolower(key) == "core.worktree") { np[d]++; return }
+        if (w ~ /^(--get|--unset|--list|--edit|--remove-section|--rename-section)/ || w == "-l" || w == "-e") {
+          if (np[d] == 0) cread[d] = 1
+        }
+        # -f or -t last in a short bundle, or a long option or its prefix,
+        # takes the next word. In -tint the argument is attached.
+        else if (w ~ /^-[^-ft]*[ft]$/ || (w ~ /^--[a-z]+$/ && index(argopts, " " w))) wskip[d] = 1
+        else if (w !~ /^-/) {
+          np[d]++
+          if (np[d] == 1) p1[d] = w
+          if (np[d] == 2) p2[d] = w
+        }
+        return
+      }
+      if (cmdpos[d]) {
+        if (wskip[d]) { wskip[d] = 0; return }
+        if (match(w, /^[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?[+]?=/) && plain[d] >= RLENGTH) {
+          if (w ~ name) found = 1
+          return
+        }
+        if (lit[d] && w ~ /^(if|then|elif|else|while|until|do|!|[{]|coproc)$/) return
+        if (base ~ /^(command|builtin|exec|time|nohup|sudo|doas)$/) { wrap[d] = base; return }
+        if (wrap[d] != "" && w ~ /^-/) {
+          if ((wrap[d] ~ /^(sudo|doas)$/ && w ~ /^-[A-Za-z]*[ugCDhprRtTU]$/) || (wrap[d] == "exec" && w == "-a")) wskip[d] = 1
+          return
+        }
+        cmdpos[d] = 0
+        if (lit[d] && w == "case") incase[d]++
+        if (lit[d] && w == "esac") incase[d]--
+        if (w ~ /^(export|declare|typeset|local|readonly)$/) decl[d] = 1
+        if (base == "env") envm[d] = 1
+      } else if (lit[d] && w == "{") cmdpos[d] = 1
+      if (base == "env" && lit[d]) envm[d] = 1
+      else if (base == "git") gitm[d] = 1
+    }
+    function read_delimiter(   c, t, dash) {
+      dash = 0
+      if (substr(cmd, i, 1) == "-") { dash = 1; i++ }
+      while (substr(cmd, i, 1) == " " || substr(cmd, i, 1) == "\t") i++
+      t = ""
+      while (i <= n) {
+        c = substr(cmd, i, 1)
+        if (index(" \t;&|<>()`" nl, c) > 0) break
+        i++
+        if (c != sq && c != dq && c != bsl) t = t c
+      }
+      if (t != "") { hn++; hd[hn] = t; hdash[hn] = dash }
+    }
+    # Called at the start of a line: move past each pending heredoc body whose
+    # terminator exists. Without one the text stays in the scan.
+    function skip_heredocs(   k, j, e, line) {
+      for (k = 1; k <= hn; k++) {
+        j = i
+        while (j <= n) {
+          e = j
+          while (e <= n && substr(cmd, e, 1) != nl) e++
+          line = substr(cmd, j, e - j)
+          if (hdash[k]) sub(/^\t+/, "", line)
+          j = e + 1
+          if (line == hd[k]) { i = j; break }
+        }
+      }
+      hn = 0
+    }
+    BEGIN {
+      sq = sprintf("%c", 39)
+      dq = sprintf("%c", 34)
+      bsl = sprintf("%c", 92)
+      nl = sprintf("%c", 10)
+      name = "^(GIT_DIR|GIT_WORK_TREE)[+]?="
+      argopts = " --file --blob --type --default --comment --value --url"
+      cmd = ENVIRON["BWT_CMD"]
+      n = length(cmd)
+      found = 0
+      torn = 0
+      hn = 0
+      d = 0
+      open_ctx("")
+      i = 1
+      while (i <= n) {
+        c = substr(cmd, i, 1)
+        i++
+        nc = (i <= n) ? substr(cmd, i, 1) : ""
+        if (q[d] == 1) { if (c == sq) q[d] = 0; else add(c, 1); continue }
+        if (q[d] == 3) {
+          if (c == sq) q[d] = 0
+          else if (c == bsl) { add(nc, 1); i++ }
+          else add(c, 1)
+          continue
+        }
+        if (c == bsl) {
+          i++
+          if (nc == nl) continue
+          if (q[d] == 2 && index("$`" dq bsl, nc) == 0) add(c, 1)
+          add(nc, 1)
+          continue
+        }
+        # $$ is the shell PID: its second $ opens nothing.
+        if (c == "$" && nc == "$") { i++; add(c, q[d] == 2); add(nc, q[d] == 2); continue }
+        if (c == "$" && nc == "(") { i++; mark(); open_ctx(")"); continue }
+        if (c == "`") {
+          if (closer[d] == "`") close_ctx()
+          else { mark(); open_ctx("`") }
+          continue
+        }
+        # ${ followed by a blank or | is a command substitution. Its commands
+        # would be read as part of the word, quoted or not: fail closed.
+        funsub = (c == "$" && nc == "{" && substr(cmd, i + 1, 1) ~ /^[ \t\n|]$/)
+        if (funsub) torn = 1
+        if (q[d] == 2) {
+          if (c == "$" && nc == "{" && !funsub) dqpe[d]++
+          else if (dqpe[d] > 0) {
+            # A quote inside ${ } does not pair the way this scan reads it.
+            if (c == dq || c == sq) torn = 1
+            else if (c == "}") dqpe[d]--
+          }
+          if (c == dq) { q[d] = 0; dqpe[d] = 0 }
+          else add(c, 1)
+          continue
+        }
+        if (c == "$" && nc == sq) { i++; q[d] = 3; mark(); continue }
+        if (c == "$" && nc == dq) continue
+        if (c == sq) { q[d] = 1; mark(); continue }
+        if (c == dq) { q[d] = 2; mark(); continue }
+        if (c == "$" && nc == "{" && !funsub) {
+          i++
+          pe[d]++
+          add(c, 0)
+          add(nc, 0)
+          continue
+        }
+        if (pe[d] > 0) {
+          # Blanks, # and operators stay in the word until the closing brace.
+          if ((c == "<" || c == ">") && nc == "(") { i++; mark(); open_ctx(")"); continue }
+          if (c == "}") pe[d]--
+          add(c, 0)
+          continue
+        }
+        if (c == " " || c == "\t") { end_word(); continue }
+        if (c == "#" && !has[d]) {
+          while (i <= n && substr(cmd, i, 1) != nl && !(closer[d] == "`" && substr(cmd, i, 1) == "`")) i++
+          continue
+        }
+        if (c == nl) { end_command(); skip_heredocs(); continue }
+        if (c == "<" && nc == "<" && substr(cmd, i + 1, 1) != "<") { i++; end_word(); read_delimiter(); continue }
+        if (c == "<" || c == ">" || (c == "&" && nc == ">")) {
+          # A redirect and its target are not command words.
+          if (has[d] && word[d] ~ /^[0-9]+$/) reset_word()
+          else end_word()
+          while (i <= n && index("<>&|", substr(cmd, i, 1)) > 0) i++
+          if (substr(cmd, i, 1) == "(") { i++; mark(); open_ctx(")") }
+          else skip[d] = 1
+          continue
+        }
+        if (c == "(") { end_word(); open_ctx("("); continue }
+        if (c == ")") {
+          end_word()
+          # Inside an open case statement this ends a pattern.
+          if (incase[d] <= 0 && (closer[d] == "(" || closer[d] == ")")) close_ctx()
+          else end_command()
+          continue
+        }
+        if (c == ";" || c == "&" || c == "|") { end_command(); continue }
+        add(c, 0)
+      }
+      unfinished = (d > 1 || q[d] != 0 || pe[d] > 0)
+      while (d > 1) close_ctx()
+      end_command()
+      print (found ? "found" : ((unfinished || torn) ? "open" : "none"))
+    }
+  ') || return 8
+  case "$_bwt_gl" in
+    found) return 0 ;;
+    none) return 1 ;;
+    *) return 8 ;;
+  esac
 }

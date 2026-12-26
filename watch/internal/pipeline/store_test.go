@@ -10,12 +10,15 @@ package pipeline
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 )
 
 // -- atomic load/save round-trip -----------------------------------------
@@ -196,6 +199,53 @@ func TestResolveRepoRoot_NonRepoDir_ReturnsError(t *testing.T) {
 	dir := t.TempDir()
 	if _, err := resolveRepoRoot(dir); err == nil {
 		t.Fatal("resolveRepoRoot on a non-git dir: want an error, got nil")
+	}
+}
+
+// A leftover core.worktree stops the root lookup: the error carries git's own
+// text, names the key and prints the command that removes it.
+func TestResolveRepoRoot_LeftoverCoreWorktree_NamesTheUnsetCommand(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initGitRepo(t, dir)
+	config := filepath.Join(dir, ".git", "config")
+	missing := filepath.Join(t.TempDir(), "gone", "worktree")
+	if out, err := exec.Command("git", "-C", "/", "config", "--file", config, "core.worktree", missing).CombinedOutput(); err != nil {
+		t.Fatalf("git config: %v\n%s", err, out)
+	}
+
+	_, err = resolveRepoRoot(dir)
+
+	if err == nil {
+		t.Fatal("resolveRepoRoot: want an error, got nil")
+	}
+	for _, want := range []string{"fatal: ", "core.worktree", "git -C / config --file '" + config + "' --unset core.worktree"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("err = %q, want it to contain %q", err, want)
+		}
+	}
+}
+
+// Any other root failure shows git's stderr, in the C locale, and names no key.
+func TestResolveRepoRoot_OtherFailure_ShowsStderrWithoutCoreWorktree(t *testing.T) {
+	dir := t.TempDir()
+	initGitRepo(t, dir)
+	bin := t.TempDir()
+	exectest.WriteExecutable(t, filepath.Join(bin, "git"),
+		"#!/bin/sh\necho \"fatal: detected dubious ownership in repository (locale $LC_ALL)\" >&2\nexit 128\n")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("LC_ALL", "fr_FR.UTF-8")
+
+	_, err := resolveRepoRoot(dir)
+
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || !strings.Contains(err.Error(), "fatal: detected dubious ownership in repository (locale C)") {
+		t.Fatalf("err = %v, want git's C-locale stderr wrapping its exit error", err)
+	}
+	if strings.Contains(err.Error(), "core.worktree") {
+		t.Errorf("err = %q, want no mention of core.worktree", err)
 	}
 }
 

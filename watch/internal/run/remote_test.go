@@ -2187,15 +2187,17 @@ func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		breakOrigin func(t *testing.T, h *herdrWorld)
+		// detail is what follows the fixed message: git's root-lookup stderr only.
+		detail string
 	}{
-		{"git cannot start", onlyGit("#!/nonexistent/interpreter\n")},
-		{"git not installed", onlyGit("")},
-		{"git killed by a signal", onlyGit("#!/bin/sh\nkill -9 $$\n")},
-		{"dubious ownership", onlyGit("#!/bin/sh\necho 'fatal: detected dubious ownership' >&2\nexit 128\n")},
-		{"GIT_DIR set", func(t *testing.T, h *herdrWorld) { t.Setenv("GIT_DIR", filepath.Join(h.dir, ".git")) }},
+		{"git cannot start", onlyGit("#!/nonexistent/interpreter\n"), ""},
+		{"git not installed", onlyGit(""), ""},
+		{"git killed by a signal", onlyGit("#!/bin/sh\nkill -9 $$\n"), ""},
+		{"dubious ownership", onlyGit("#!/bin/sh\necho 'fatal: detected dubious ownership' >&2\nexit 128\n"), ": fatal: detected dubious ownership"},
+		{"GIT_DIR set", func(t *testing.T, h *herdrWorld) { t.Setenv("GIT_DIR", filepath.Join(h.dir, ".git")) }, ""},
 		{"origin with more than one URL", func(t *testing.T, h *herdrWorld) {
 			rcGit(t, h.dir, "remote", "set-url", "--add", "origin", "https://github.com/team/other.git")
-		}},
+		}, ""},
 	} {
 		for _, dryRun := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/dryRun=%v", tc.name, dryRun), func(t *testing.T) {
@@ -2208,6 +2210,9 @@ func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
 				if !errors.Is(err, errTrackingOrigin) || errors.Is(err, ErrWindowSpawned) || strings.Contains(err.Error(), h.dir) {
 					t.Fatalf("RunResult err = %v, want the fixed, path-free pre-spawn failure %q", err, errTrackingOrigin)
 				}
+				if want := errTrackingOrigin.Error() + tc.detail; err.Error() != want {
+					t.Errorf("RunResult err = %q, want exactly %q", err, want)
+				}
 				if calls := h.calls(); len(calls) != 0 || h.out.Len() != 0 {
 					t.Errorf("herdr-core calls = %v, stdout = %q, want nothing launched or printed", calls, h.out.String())
 				}
@@ -2217,6 +2222,48 @@ func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A leftover core.worktree refuses a strict --remote-control launch on both
+// backends before anything is spawned, and says how to remove the key.
+func TestRemoteStrictLaunchNamesALeftoverCoreWorktree(t *testing.T) {
+	for _, backend := range []string{"tmux", "herdr"} {
+		t.Run(backend, func(t *testing.T) {
+			var w *rcWorld
+			var launch func() error
+			var spawns func() int
+			if backend == "herdr" {
+				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+				w, spawns = h.rcWorld, func() int { return len(h.calls()) }
+				launch = func() error { _, err := h.run(nil); return err }
+			} else {
+				w = newRCWorld(t)
+				spawns = func() int { return len(w.ctrl.windows) }
+				launch = func() error { _, err := w.run(nil); return err }
+			}
+			dir, err := filepath.EvalSymlinks(w.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(dir, ".git", "config")
+			rcGit(t, "/", "config", "--file", config, "core.worktree", filepath.Join(t.TempDir(), "gone", "worktree"))
+
+			err = launch()
+
+			if !errors.Is(err, errRemoteControlOrigin) || errors.Is(err, ErrWindowSpawned) {
+				t.Fatalf("launch err = %v, want the pre-spawn refusal %q", err, errRemoteControlOrigin)
+			}
+			for _, want := range []string{"fatal: ", "core.worktree", "git -C / config --file '" + config + "' --unset core.worktree"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("err = %q, want it to contain %q", err, want)
+				}
+			}
+			if n := spawns(); n != 0 || w.out.Len() != 0 {
+				t.Errorf("spawns = %d, stdout = %q, want nothing launched or printed", n, w.out.String())
+			}
+			w.requireNoRecordFile()
+		})
 	}
 }
 

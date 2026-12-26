@@ -7,7 +7,7 @@ establish the caller's intent.
 
 | First-line category | Meaning | Next step |
 |---|---|---|
-| `policy` | A parsed target matched a protected scope or filename. | Leave protected files alone. For an authorized source edit, use Edit or the native patch tool at the verified absolute feature-worktree path. |
+| `policy` | A parsed target matched a protected scope or filename, or a command would override the git location (`policy/git-location`: a `GIT_DIR`/`GIT_WORK_TREE` assignment or a `core.worktree` write). | Leave protected files alone. For an authorized source edit, use Edit or the native patch tool at the verified absolute feature-worktree path. For `policy/git-location`, drop the override and follow the `worktrees` skill. |
 | `unsupported` | Shell or patch syntax prevents a safe decision. | For a literal search, use Grep or plain `rg` with a short pattern and no shell operators. For an inline source edit, switch to the native editing tool. |
 | `unverifiable` | A path, working directory, payload or prerequisite could not be verified. | Resolve the named uncertainty first. |
 | `Expected guard check — probe <n> of <total> (<tool>)` | The denied call matched a registered probe and wrote a receipt. | Complete the [canary check](adapter-contract.md#codex-hook-activation-precondition). One denial cannot establish readiness. |

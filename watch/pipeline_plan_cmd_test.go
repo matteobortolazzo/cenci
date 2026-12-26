@@ -224,6 +224,38 @@ func TestPipelinePlanCheck_NoPlanFile_DecisionNoneExit0(t *testing.T) {
 	}
 }
 
+// -- leftover core.worktree (#2073): errors[] says how to remove the key ----
+
+// Run from inside the repository: --repo would skip the root lookup.
+func TestPipelinePlanCheck_LeftoverCoreWorktree_NamesTheUnsetCommand(t *testing.T) {
+	repoDir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	initGitRepoWithCommitForCLITest(t, repoDir)
+	runGit(t, repoDir, "worktree", "add", "-q", filepath.Join(t.TempDir(), "linked"))
+	config := filepath.Join(repoDir, ".git", "config")
+	runGit(t, "/", "config", "--file", config, "core.worktree", filepath.Join(t.TempDir(), "gone", "worktree"))
+
+	cmd := exec.Command(binaryPath, "pipeline", "plan-check", "1")
+	cmd.Dir = repoDir
+	output, err := cmd.Output()
+
+	if err == nil {
+		t.Fatalf("plan-check: want a non-zero exit\n%s", output)
+	}
+	var c planCheckContract
+	if jerr := json.Unmarshal(output, &c); jerr != nil {
+		t.Fatalf("stdout is not valid JSON: %v\n%s", jerr, output)
+	}
+	got := strings.Join(c.Errors, "\n")
+	for _, want := range []string{"fatal: ", "core.worktree", "git -C / config --file '" + config + "' --unset core.worktree"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("errors = %q, want it to contain %q", got, want)
+		}
+	}
+}
+
 // -- decision "multiple": ambiguous, exit 0, both paths in artifacts[] -----
 
 func TestPipelinePlanCheck_TwoMatches_DecisionMultipleExit0(t *testing.T) {

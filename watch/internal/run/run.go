@@ -656,9 +656,19 @@ func (o Opts) warnWriter() io.Writer {
 }
 
 // errRemoteControlOrigin is the fixed message for a launch whose session cannot
-// be named. It deliberately wraps nothing: ticketstate's errors keep a remote
-// URL's scheme, host and path, and this feature prints no URL (#1645).
+// be named. It never wraps ticketstate's error: that keeps a remote URL's scheme,
+// host and path, and this feature prints no URL (#1645). Only ticketstate's
+// FailureDetail may follow the text (withOriginDetail).
 var errRemoteControlOrigin = errors.New("--remote-control needs the repository's GitHub origin remote (owner/repo) to name the session")
+
+// withOriginDetail appends ticketstate.FailureDetail to a fixed origin error,
+// which stays matchable with errors.Is. With no detail it returns fixed as is.
+func withOriginDetail(fixed error, detail string) error {
+	if detail == "" {
+		return fixed
+	}
+	return fmt.Errorf("%w: %s", fixed, detail)
+}
 
 // remoteControlOriginTimeout bounds the two git calls that resolve the origin.
 const remoteControlOriginTimeout = 10 * time.Second
@@ -672,21 +682,23 @@ const remoteControlOriginTimeout = 10 * time.Second
 type remoteRefusal struct {
 	detail string
 	origin bool
+	// originDetail is why the origin could not be read, for err only.
+	originDetail string
 }
 
 func (r remoteRefusal) refused() bool { return r.origin || r.detail != "" }
 
 // err is the strict refusal of --remote-control: ErrRemoteControlUnsupported with
-// the detail, or errRemoteControlOrigin.
+// the detail, or errRemoteControlOrigin with originDetail.
 func (r remoteRefusal) err() error {
 	if r.origin {
-		return errRemoteControlOrigin
+		return withOriginDetail(errRemoteControlOrigin, r.originDetail)
 	}
 	return fmt.Errorf("%w %s", ErrRemoteControlUnsupported, r.detail)
 }
 
 // reason is the soft refusal's text, the part of the off line after `off: `. It is
-// fixed and URL-free, like err.
+// fixed and URL-free.
 func (r remoteRefusal) reason() string {
 	if r.origin {
 		return "no GitHub origin remote (owner/repo) to name the session"
@@ -862,6 +874,7 @@ func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent stri
 		id, err = (&ticketstate.Resolver{}).Resolve(ctx, dir)
 	}
 	if err != nil {
+		noOrigin.originDetail = ticketstate.FailureDetail(err)
 		return remoteIdentity{}, noOrigin
 	}
 	issue, err := strconv.Atoi(number)
@@ -886,8 +899,9 @@ func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent stri
 }
 
 // errTrackingOrigin is the fixed message of a launch that would be tracked by its
-// repository but whose origin remote git could not be read. It wraps nothing: git's
-// own errors can name a path or a remote URL.
+// repository but whose origin remote git could not be read. It never wraps
+// ticketstate's error, which can name a path or a remote URL. Only ticketstate's
+// FailureDetail may follow the text (withOriginDetail).
 var errTrackingOrigin = errors.New("the repository's origin remote could not be read, so this run cannot be tracked; try again")
 
 // trackedWorkflow reports whether wf is one of the workflows the run store keys.
@@ -930,7 +944,7 @@ func (r *remoteRequest) herdrTracked(opts Opts, cfg FileConfig, agent string, sa
 	r.originRead, r.github = true, err == nil && github
 	switch {
 	case errors.Is(err, ticketstate.ErrOriginUnreadable):
-		return remoteIdentity{}, false, errTrackingOrigin
+		return remoteIdentity{}, false, withOriginDetail(errTrackingOrigin, ticketstate.FailureDetail(err))
 	case err != nil || !github:
 		return remoteIdentity{}, false, nil
 	}
