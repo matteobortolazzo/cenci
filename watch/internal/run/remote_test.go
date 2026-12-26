@@ -2715,14 +2715,17 @@ func TestRemoteHerdrConfigRunFoundByAFlagCallReportsConfig(t *testing.T) {
 	requireDescribes(t, res, rcDescription{requestedBy: "config", session: rcSession})
 }
 
-// A call that requests Remote Control keeps the number as it was typed; a call
-// that does not rebuilds the recorded session name from the issue number.
+// A ticket typed as 042 names its Claude app session by the issue number, at
+// launch and on every later call, so no result names a session the app does not
+// show.
 func TestRemoteHerdrFoundRemoteControlRunSessionName(t *testing.T) {
 	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
 	typed := func(o *Opts) { o.Ticket = "042" }
-	if _, err := h.run(typed); err != nil {
+	first, err := h.run(typed)
+	if err != nil {
 		t.Fatalf("first RunResult: %v", err)
 	}
+	requireDescribes(t, first, rcDescription{requestedBy: "flag", session: "acme/widgets #42"})
 	h.live = true
 
 	again, err := h.run(typed)
@@ -2731,7 +2734,7 @@ func TestRemoteHerdrFoundRemoteControlRunSessionName(t *testing.T) {
 		t.Fatalf("second RunResult: %v", err)
 	}
 	requireState(t, again, StateActive)
-	requireDescribes(t, again, rcDescription{requestedBy: "flag", session: "acme/widgets #042"})
+	requireDescribes(t, again, rcDescription{requestedBy: "flag", session: "acme/widgets #42"})
 
 	h.ordinary = true
 	ordinary, err := h.run(typed)

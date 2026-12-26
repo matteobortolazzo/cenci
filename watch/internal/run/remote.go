@@ -549,8 +549,7 @@ func (r *remoteRun) worker() RemoteResult {
 
 // describing is r as it describes the run rec records (#1901): the recorded
 // requester, and that run's Claude app session name, or no name for a run without
-// Remote Control. A call that requested Remote Control itself keeps its own name,
-// which holds the number as typed. A record that names no requester (none was
+// Remote Control. A record that names no requester (none was
 // read, or an earlier release wrote it) leaves this call's own request. It is for
 // building a result only: r itself is not changed.
 func (r *remoteRun) describing(rec refinerun.Record) *remoteRun {
@@ -563,7 +562,7 @@ func (r *remoteRun) describing(rec refinerun.Record) *remoteRun {
 	case rec.RequestedBy == RequestedByNone:
 		d.id.Name = ""
 	case d.id.Name == "":
-		d.id.Name = remoteSessionName(d.id.Repo, strconv.Itoa(d.key.Issue), d.key.Workflow)
+		d.id.Name = remoteSessionName(d.id.Repo, d.key.Issue, d.key.Workflow)
 	}
 	return &d
 }

@@ -28,6 +28,21 @@ Schema 3 is the only schema written. Every key is present, none is `null`, there
 no other key and the file is at most 4096 bytes. The one exception is `requestedBy`,
 which may be absent: a record from an earlier release has none.
 
+A release from before `requestedBy` counts keys exactly, so it reads a record that
+carries it as `unknown` with the corrupt-record reason. The effect is not limited to
+that run. While the file exists, such a binary also:
+
+- refuses every lookup by launch ID, so `cenci babysit stop` and `status` forwarded
+  from a sandbox are rejected;
+- fails `cenci runs inspect`, `probe` and `stop` for every handle;
+- keeps each Herdr Core capacity slot that has no readable record;
+- removes no worktree, because what is in use cannot be known.
+
+A process started before an update keeps running the old binary. After updating,
+restart the daemon (`cenci daemon restart`), re-arm each babysit supervisor still on
+the old binary (`cenci babysit list`, then `cenci babysit stop <pr>` and arm again)
+and restart any `cenci dispatch --interval` loop.
+
 | Keys | Content |
 |---|---|
 | `schema`, `repo`, `issue`, `workflow`, `subject` | `3`, the key, and `issue` or `pr` derived from the workflow. `issue` holds the pull request number for a `pr` subject |

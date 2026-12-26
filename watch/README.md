@@ -1453,7 +1453,15 @@ here. A schema 3 record also holds who requested Remote Control (`requestedBy`: 
 `config` or `none`). A record written by an earlier release has no `requestedBy` and is
 still read; its result uses the current call's request. A release from before the
 requester was stored reads a record that carries it as `unknown` and launches nothing:
-update cenci, or recover the record as described here. The generation and the evidence
+update cenci, or recover the record as described here. For that older binary one such
+record affects other runs too: while the file exists, it refuses every lookup by
+launch ID (so `cenci babysit stop` and `status` forwarded from a sandbox are rejected),
+`cenci runs inspect`, `probe` and `stop` fail for every handle, a Herdr Core capacity
+slot with no readable record stays held, and no worktree is removed. A process started
+before an update keeps running the old binary, so **after updating, restart the daemon**
+(`cenci daemon restart`), re-arm each babysit supervisor still on the old binary (`cenci
+babysit list`, then `cenci babysit stop <pr>` and arm again) and restart any `cenci
+dispatch --interval` loop. The generation and the evidence
 protect the record from sandboxed agents and other
 launch holders; a process running as the same user outside the sandbox can still read
 `refine-runs/*.json`, so it is not a defence against that user. The record file is named

@@ -104,7 +104,7 @@ A new terminal starts once the old one is gone or finished and every process of 
 The same facts are available as one JSON object with `cenci run refine <n> --json` (`requestedBy` is `none` and `sessionName` is empty for an ordinary run, even when the call that found it passed `--remote-control`, and `verdict` says what the evidence proves). See [Reopening an existing run](../watch/README.md#reopening-an-existing-run). The first launch spawns one terminal and a reopen of an active run spawns none; see [first launch vs reopen](claude-pilot-evidence.md#first-launch-vs-reopen).
 
 - **`R` shows no result lines yet.** The board's `R` action has no terminal of its own, so its `launched`, `active:`, `starting:` and `reopen:` lines are discarded until #1747. Pressing `R` twice still creates one terminal. Use `M`, or run the command in a terminal, to see the lines.
-- **`M` after an ordinary `R`.** `M` on a run started by an ordinary `R` prints only the Herdr terminal to open, because that run has no Claude app session. `M` does not turn Remote Control on for it. A run still live from an earlier cenci release has no recorded requester, so its result follows the call that found it.
+- **`M` after an ordinary `R`.** `M` on a run started by an ordinary `R` prints only the Herdr terminal to open, because that run has no Claude app session. `M` does not turn Remote Control on for it. This does not cover a run already live when you upgrade. Its record has no requester, so `M` on an ordinary run started before the upgrade still names a Claude app session that does not exist, until that run ends.
 
 ## Making `R` request Remote Control
 

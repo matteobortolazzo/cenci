@@ -1115,6 +1115,32 @@ func TestOlderBinaryReadsASchema3RecordAsUnknown(t *testing.T) {
 	}
 }
 
+// A release from before the requester was stored accepts a schema 3 record with
+// exactly recordKeys[3], which does not name requestedBy. That key count is what
+// refuses a new record there; a refused record takes the corrupt-record path,
+// which never rewrites the file (assertUnknownBoth covers that path).
+func TestSchema3ReaderWithoutTheRequesterKeyRefusesANewRecord(t *testing.T) {
+	k := testKey()
+	s, dir := newTestStore(t, Seams{})
+	mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+	data, err := os.ReadFile(recordPath(t, dir, k))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(raw) == len(recordKeys[schemaVersion]) {
+		t.Fatalf("a new record has %d keys, the count an earlier release accepts", len(raw))
+	}
+	delete(raw, "requestedBy")
+	if len(raw) != len(recordKeys[schemaVersion]) {
+		t.Errorf("without requestedBy a new record has %d keys; want the earlier release's %d", len(raw), len(recordKeys[schemaVersion]))
+	}
+}
+
 func TestDir_ReserveLeavesTheCapacityLedgerUntouched(t *testing.T) {
 	for _, withLedger := range []bool{true, false} {
 		t.Run("ledger present "+strconv.FormatBool(withLedger), func(t *testing.T) {
