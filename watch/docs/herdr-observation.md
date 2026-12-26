@@ -214,6 +214,74 @@ reclaim: a process of the launch may survive in its container. #1744 owns closin
   daemon drops owned rows once it sees a stale view, and only `herdr.stale` signals that.
 - Remote terminals are never paired. `herdr` in JSON output keeps the full Core view.
 
+### Signals
+
+An owned run needs no status hook. The daemon derives its status (the table
+above) from these:
+
+| Signal | What it can show | Counts toward `NeedInput` |
+|---|---|---|
+| Core lifecycle (`Bind`) | whether the verified terminal is still the run's and its process is running | no |
+| Program status | `working`, `blocked`, `idle`, `done`, `failed`, cleared | `blocked` |
+| Helper records | a helper `blocked` or `working`; its `done` is ignored | `blocked` |
+| Turn count | `idle` after a turn reads `turn complete` | no |
+| Hook hint (optional) | a linked, current hook session: needs input, stopped, running, done, background tasks | needs input |
+| Babysit launch-target hold | `escalated` | no |
+| Ticket reader | `workflow complete` | no |
+
+`summary.need_input` counts a published owned run that is `waiting for input`,
+which `dispatch.needInputThreshold` reads. A `failed` program report outranks
+a blocked helper and a hook that needs input. Core 0.1.23 drops a report state it does not know and keeps
+the previous one. Invalid `cenci` labels leave the run's row unchanged.
+
+### Degraded cases and recovery
+
+Owned rows take no worker slot, so their effect on dispatch is the need-input
+pause. Worktree holds come from the launch records, which are read directly, so
+they outlast anything the daemon stops showing. A row the daemon still lists
+also holds its ticket's worktree.
+
+| Case | What you see | Need-input pause | Worktrees | Recovery |
+|---|---|---|---|---|
+| Stale view | `herdr.stale` is true and owned rows are gone. `owned_incomplete` does not report it | the run stops counting | kept | automatic: Watch resubscribes and verifies again |
+| Lost Core connection or Core restart | the same as a stale view while it lasts; with Core unreachable, `cenci runs ls` says `unknown` | the run stops counting | kept | automatic once Core answers; retries back off from one to 30 seconds |
+| `reverify` (a new epoch: reconnect, five minute resync, changed peer set) | a published row stays unchanged until the new check is applied; a run with no row gets none before then | a held waiting row keeps counting | kept | automatic; if the whole check fails, the row is removed and the check retried |
+| `restarted` (Core reopened the tab with another process) | no row; the run's hook session is hidden too | not counted | kept while Core lists the terminal | remove the terminal from Core with no process of the launch left (#1744 owns closing it) |
+| `replaced` (the address names another terminal) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
+| `removed` (no terminal at the address) | no row | not counted | kept until every process of the launch is proven gone | end any surviving process |
+| Missed event (a sequence gap) | the old status until the gap shows; then the view goes stale and rows are gone until the new subscription is verified | the lost change is not counted, and other waiting runs stop counting, until then | kept | automatic: a later event or Core's heartbeat (about 15 seconds on a quiet stream) exposes the gap |
+| No report and no hook hint | no owned row until the next epoch, then `unknown`. `herdr` lists the terminal only if Core names a client for it | not counted | kept | the next epoch, at most five minutes later |
+| Terminal lost, process survives (for example `herdr-core kill`) | a working or waiting run shows `interrupted` (`stopped`); `cenci runs ls` says `unknown` | not counted | kept, `in use (... run on #N; see cenci runs ls)` | end the process (`cenci runs ls` says `exited`), then `herdr-core rm <address>` |
+
+A `missed` notification is different from a sequence gap: it replaces the
+snapshot in place. The real-Core test recovered a dropped event in about one
+second, because a later event exposed the gap. The heartbeat wait comes from
+the code and was not observed.
+
+**After a proven exit.** A finished terminal that Core still lists keeps the
+daemon's row, so with the daemon running `cenci worktrees prune` still keeps
+the worktree, now as plain `in use` with no run named. This is intended: a listed row holds the worktree
+like a window does. `herdr-core rm <address>` releases it.
+
+Two limits:
+
+- A run that reports nothing and has no hook hint appears only at the next
+  epoch, which can be five minutes away.
+- While the view is stale, including a Core outage, a waiting run has no row and
+  stops counting, so the pickup pause lifts. Only `herdr.stale` signals this.
+
+The real-Core test (see [Verification](#verification)) exercises the lost
+connection with its stale view, Core restart, missed event, no report,
+lost terminal with a surviving process, `restarted` (as a kept shell) and
+`removed` after the process had exited. It does not produce `replaced`, which
+`internal/herdr/bind_test.go` covers, and does not assert the `reverify` hold,
+which `internal/daemon/herdrowned_test.go` covers. It also does not assert that
+the pickup pause lifts during an outage.
+
+**Boundary.** No hook registration is removed here; #1757 owns removing
+redundant status hooks. Hooks that enforce policy are independent of status
+reporting and stay.
+
 ## Counters
 
 `Observation.Stats` holds counts and one duration, never an address, path or
@@ -254,3 +322,17 @@ cancellation, then stops and restarts Core to see the stream go stale and
 converge, logging `Converge` for the restart and the failed connection. The
 reporters emit OSC 7501 without a Watch hook. The second logs `Stats` for idle,
 burst, dropped event, reconnect and restart phases.
+
+The owned-run test drives tracked `cenci run` launches with no status hooks
+through one real Core, a relay that can lose an event or the connection, the
+built daemon and the user's own commands. Watch CI runs it. On Linux, from
+`watch/`:
+
+```sh
+CENCI_TEST_HERDR_CORE=<abs path to herdr-core 0.1.23> go test -tags cenci_testhooks -count=1 -v -run '^TestHerdrCoreOwnedRuns$' .
+```
+
+It only logs view latency and recovery times, without asserting on them. It
+does assert that 10 `status --json` and `widget-json` reads add no
+`herdr-core get` call. Its agents and container runtime are fakes, so it shows
+what Watch does with Core's reports, not what Claude Code or Codex report.

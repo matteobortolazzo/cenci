@@ -40,6 +40,13 @@ exited or before stopping the attended terminal.
   median summed command time fell from 25.308 to 16.834 ms. Both clients
   still invoked six hook commands. Only simulated retirement reduced this
   to one bootstrap command. These timings exclude end-to-end status delivery.
+- The [owned-run test](../herdr_observation_test.go) (`TestHerdrCoreOwnedRuns`,
+  [#1910](https://github.com/matteobortolazzo/cenci/issues/1910)) ran tracked
+  `cenci run` launches with no status hooks on a real Herdr Core 0.1.23,
+  including [degraded cases](herdr-observation.md#degraded-cases-and-recovery)
+  and one run that also received `cenci notify` events. The agents, hook client
+  and container runtime were fakes, so this is no native Claude Code or Codex
+  coverage for [#1757](https://github.com/matteobortolazzo/cenci/issues/1757).
 
 ## Unavailable or still unverified
 
@@ -48,11 +55,12 @@ mode. No physical phone was available for [#1524](https://github.com/matteoborto
 That acceptance run must show normal status without routine Watch forwarding.
 
 [#1756](https://github.com/matteobortolazzo/cenci/issues/1756) shipped the
-[launch binding](herdr-observation.md), which the daemon does not consume
-yet. The native matrix is still unverified, including choice and resume,
-interruptions, background and child activity, failure, CI repair and a
-completed turn in a live terminal. [#1683](https://github.com/matteobortolazzo/cenci/issues/1683)
-must demonstrate the status feed and a visible unknown or degraded state
-when a report goes missing. Keep Watch coverage for unverified versions
-and sessions outside Core. Require trusted launch identity and live
-mixed-version deduplication before approving a replacement.
+[launch binding](herdr-observation.md), which the daemon now uses to publish
+[owned runs](herdr-observation.md#owned-runs-in-the-daemon). The native matrix
+is still unverified, including choice and resume, interruptions, background
+and child activity, failure, CI repair and a completed turn in a live
+terminal. The [#1683](https://github.com/matteobortolazzo/cenci/issues/1683)
+status feed and its unknown and degraded states have only the simulated
+evidence above. Keep Watch coverage for unverified versions and sessions
+outside Core. Require trusted launch identity and live mixed-version
+deduplication before approving a replacement.
