@@ -28,11 +28,12 @@ exec 8>&2
 #
 # Root reported elsewhere (#2089): a leftover core.worktree can make git report
 # a root that does not contain the current directory. Every check then runs on
-# the nearest directory holding a .git entry, if it has a cenci config. The
-# reported directory is then outside scope like any other, even with its own
-# cenci config. Not covered: a key naming a parent of the checkout. The guard is
-# also off from inside a subdirectory the key names (one with no cenci config),
-# and below a stray invalid `.git` directory inside the checkout.
+# the nearest directory holding a .git entry, if it has a cenci config. So when
+# the key names ANOTHER cenci-configured checkout, writes from this session's
+# checkout into that other checkout's main tree are ALLOWED. Not covered: a key
+# naming a parent of the checkout. The guard is also off from inside a
+# subdirectory the key names (one with no cenci config), and below a stray
+# invalid `.git` directory inside the checkout.
 #
 # TMPDIR widening (#749): several skills follow shell-rules' repo-wide
 # `${TMPDIR:-/tmp}/cenci/<name>-<scope>.md` body-file convention (e.g.

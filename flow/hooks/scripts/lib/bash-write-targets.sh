@@ -2932,8 +2932,15 @@ bwt_mentions_git_location() (
 # unquoted-delimiter heredoc body, read, printf -v or a for-loop variable, a
 # default assignment (`${GIT_DIR:=x}`) followed by export, names built by
 # expansion or ANSI-C escapes, a `git config` write inside an env -S string,
-# a key supplied through xargs, and an argument of `sudo --login-class` before
-# the assignment.
+# a key supplied through xargs, a value piped to parallel, git --shallow-file
+# before config, and these before an assignment: an argument of `sudo -c` or
+# --login-class, BSD `env -P dir`, an empty variable after env or inside an
+# env -S string, an empty first split string, an escaped tab or newline in an
+# ANSI-C split string, and a split string ending in an option whose argument
+# follows it.
+#
+# Blocked by decision although it is a read: `git config core.worktree` without
+# --get run through xargs (`xargs -I{} git -C {} config core.worktree`).
 bwt_has_git_location_override() {
   bwt_check_input "$1" || return $?
   _bwt_gl=$(LC_ALL=C BWT_CMD="$1" awk '

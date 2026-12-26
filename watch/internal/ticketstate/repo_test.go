@@ -307,8 +307,40 @@ func TestResolveLaunchRefusesAWorktreeWhoseGitDirectoryIsMissing(t *testing.T) {
 	if !errors.Is(err, ErrOriginUnreadable) || github || got != (Identity{}) {
 		t.Fatalf("ResolveLaunch = %+v, %v, %v; want ErrOriginUnreadable and no identity", got, github, err)
 	}
-	if detail := FailureDetail(err); !strings.Contains(detail, "not a git repository: ") {
-		t.Errorf("detail = %q, want git's own line naming the missing directory", detail)
+	// Git's wording differs between versions, so ask the git in use.
+	cmd := exec.Command("git", "-C", linked, "rev-parse", "--show-toplevel")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("fixture: git resolved the broken worktree")
+	}
+	want := strings.Join(strings.Fields(stderr.String()), " ")
+	if detail := FailureDetail(err); want == "" || detail != want {
+		t.Errorf("detail = %q, want git's own line %q", detail, want)
+	}
+}
+
+// Both wordings git has for a .git file naming a missing directory, whichever git
+// runs these tests.
+func TestResolveLaunchRefusesBothMissingGitDirectoryWordings(t *testing.T) {
+	for name, line := range map[string]string{
+		"older git": "fatal: not a git repository: /nonexistent-cenci-gitdir",
+		"newer git": "fatal: gitfile does not point to a valid repository: /nonexistent-cenci-checkout/.git",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			installShim(t, "git", "echo "+exectest.ShellQuote(line)+" >&2\nexit 128")
+
+			got, github, err := ResolveLaunch(context.Background(), dir)
+
+			if !errors.Is(err, ErrOriginUnreadable) || github || got != (Identity{}) {
+				t.Fatalf("ResolveLaunch = %+v, %v, %v; want ErrOriginUnreadable and no identity", got, github, err)
+			}
+			if detail := FailureDetail(err); detail != line {
+				t.Errorf("detail = %q, want git's line unmodified %q", detail, line)
+			}
+		})
 	}
 }
 

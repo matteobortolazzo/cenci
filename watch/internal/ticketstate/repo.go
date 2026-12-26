@@ -66,11 +66,12 @@ func (r *Resolver) Resolve(ctx context.Context, dir string) (Identity, error) {
 // "No such remote" (exit 2), or an origin that does not parse. Everything else is
 // unreadable: a timeout, an over-cap output, a git that cannot be run or was killed
 // by a signal, any other exit (dubious ownership, an unreadable config, permission
-// denied, "not a git repository: <path>" for a .git file naming a missing
-// directory) and, for ResolveLaunch, a location override, several origin URLs, a
-// toplevel that is empty, not absolute or ending in whitespace, or a directory git
-// was never asked about. A caller that must not guess, such as a launch that tracks
-// its run by repository, refuses on this one and only on this one.
+// denied, a .git file naming a missing directory, which git words differently
+// across versions) and, for ResolveLaunch, a location override, several origin
+// URLs, a toplevel that is empty, not absolute or ending in whitespace, or a
+// directory git was never asked about. A caller that must not guess, such as a
+// launch that tracks its run by repository, refuses on this one and only on this
+// one.
 var ErrOriginUnreadable = errors.New("origin could not be read")
 
 // gitAnswered reports whether err is git's own definite "nothing here" answer: it ran,
@@ -113,8 +114,8 @@ func resolveOrigin(ctx context.Context, key string, checkGitHub bool) (Identity,
 	}
 	stdout, stderr, err := execGit(ctx, key, "rev-parse", "--show-toplevel")
 	if err != nil {
-		// Only the "(or any ..." spellings mean there is no repository; the
-		// ": <path>" form is a repository git cannot reach.
+		// Only the "(or any ..." spellings mean there is no repository; any other
+		// wording is a repository git cannot reach.
 		if gitAnswered(err, 128, stderr, "not a git repository (or any ") {
 			return Identity{}, false, fmt.Errorf("resolving git toplevel of %s: %w", key, withStderr(err, stderr))
 		}
