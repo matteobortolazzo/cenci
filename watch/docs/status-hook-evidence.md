@@ -35,9 +35,9 @@ tty) while the client keeps running.
 In both placements, Claude Code passed every attended check. Codex failed three:
 
 - `background` and `child`: it reported `done` while the work was still alive.
-- `choice`: it stayed `working` while showing the question, never reported
-  `blocked`, then reported `done`. The typed answer started a reported turn, so
-  `resume` passed.
+- `choice`: it never reported `blocked`, and reported `done` while the question
+  was still unanswered. The typed answer started a reported turn, so `resume`
+  passed.
 
 Both clients passed `interrupt` when attended (`idle` after Escape, `done` after
 a completed turn) and failed it in batch (no report after either).
@@ -53,12 +53,12 @@ does not fail the test.
 | `active` | The report is `working` while the model response is held open |
 | `idle-without-completion` | A report exists and is not `done`: at the idle prompt when attended, during the held request in batch |
 | `turn-terminal-live` | `done` arrives while the terminal is live |
-| `session-end` | The client's report is cleared at exit |
-| `interrupt` | A new report settles that is neither `working` nor the report after a completed turn |
+| `session-end` | The client's report is cleared at exit. Core itself clears status when the terminal exits, so a pass shows what Core reports, not that the client sent a clear |
+| `interrupt` | A new report settles that is neither `working` nor the report after a completed turn. Attended, with no `done` after that turn, it is `unavailable` |
 | `background`, `child` | `working`, or a working child record, while the work is proven alive |
 | `failure` | `error` after the model refuses the request |
 | `choice` | `blocked`, or a blocked child record, while the question is shown |
-| `resume` | `working` or `done` after the answer |
+| `resume` | `working` or `done`, in a report made after the answer |
 | `ci-repair` | `working` then `done`, for the command line a repair worker runs |
 
 ### Result rows
@@ -178,8 +178,9 @@ Latency, model's last byte to `done` in Core (off) or daemon (on), is one sample
 The tests need Linux and absolute paths to native executables:
 `CENCI_TEST_HERDR_CORE`, `CENCI_TEST_CLAUDE` and `CENCI_TEST_CODEX` (in its
 package's `vendor/` layout). The container test needs Docker with a local
-`ubuntu:24.04` image. [Watch CI](../../.github/workflows/watch-ci.yml) pins the
-versions. From `watch/`, run
+`ubuntu:24.04` image. The host tests run both clients as your user with
+permission checks off, so use the versions and checksums that
+[Watch CI](../../.github/workflows/watch-ci.yml) pins. From `watch/`, run
 `go test -tags cenci_testhooks . -run '^TestNative' -v -count=1 -timeout 20m`.
 
 ## Earlier versions

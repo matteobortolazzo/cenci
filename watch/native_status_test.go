@@ -3,6 +3,7 @@ package main_test
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"debug/elf"
 	"encoding/json"
@@ -26,10 +27,9 @@ import (
 	"github.com/matteobortolazzo/cenci/watch/v2/pkg/watch"
 )
 
-// The native runs (#2098) start the pinned Claude Code and Codex on a real Herdr
-// Core with no Watch status hooks, against the scripted model, and record what
-// each one reports. A failed check is a result, not a test failure: only a setup
-// error, a missing model request or a client crash fails the test.
+// The native runs (#2098) start the pinned Claude Code and Codex on a real Herdr Core with no
+// Watch status hooks, against the scripted model, and record what each one reports. A failed check
+// is a result, not a test failure: a setup error, no model request or a client crash fails it.
 
 const (
 	nativeWait = 90 * time.Second // a failure deadline, never a result
@@ -101,6 +101,7 @@ type coreEvent struct {
 		Status   *struct{ State, App string }
 		Records  map[string]struct{ State string }
 		ExitCode int `json:"exit_code"`
+		Signal   int
 	}
 	at time.Time
 }
@@ -127,22 +128,14 @@ type nativeWorld struct {
 func (w *nativeWorld) eventsOf(address string) []coreEvent {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	var events []coreEvent
-	for _, e := range w.events {
-		if e.Terminal == address {
-			events = append(events, e)
-		}
-	}
-	return events
+	return slices.DeleteFunc(slices.Clone(w.events), func(e coreEvent) bool { return e.Terminal != address })
 }
 
 func newNativeWorld(t *testing.T, in nativeInput) *nativeWorld {
 	t.Helper()
 	// Keep every Unix socket comfortably below Linux's path limit.
 	dir, err := os.MkdirTemp("/tmp", "cenci-nat-")
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	t.Cleanup(func() {
 		if err := os.RemoveAll(dir); err != nil {
 			t.Error(err)
@@ -153,16 +146,12 @@ func newNativeWorld(t *testing.T, in nativeInput) *nativeWorld {
 	w := &nativeWorld{in: in, dir: dir, homes: filepath.Join(dir, "h"), sockDir: filepath.Join(dir, "s"), asked: make(map[string]string)}
 	bin, coreHome := filepath.Join(dir, "bin"), filepath.Join(dir, "core-home")
 	for _, d := range []string{bin, w.homes, w.sockDir, coreHome} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, os.Mkdir(d, 0o700))
 	}
 	for name, target := range map[string]string{
 		"herdr-core": in.core, "cenci": binaryPath, in.clients[0].agent: in.clients[0].binary, in.clients[1].agent: in.clients[1].binary,
 	} {
-		if err := os.Symlink(target, filepath.Join(bin, name)); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, os.Symlink(target, filepath.Join(bin, name)))
 	}
 	path := bin + ":/usr/bin:/bin"
 	writeFile(t, filepath.Join(coreHome, ".profile"), "export PATH="+exectest.ShellQuote(path)+"\n", 0o600)
@@ -193,8 +182,7 @@ func killSurvivors(t *testing.T, dir string) {
 			if err != nil || !bytes.Contains(data, marker) {
 				continue
 			}
-			pid, err := strconv.Atoi(filepath.Base(filepath.Dir(file)))
-			if err == nil {
+			if pid, err := strconv.Atoi(filepath.Base(filepath.Dir(file))); err == nil {
 				cmdline, _ := os.ReadFile(filepath.Join(filepath.Dir(file), "cmdline"))
 				found[pid] = strings.ReplaceAll(string(cmdline), "\x00", " ")
 			}
@@ -211,14 +199,18 @@ func killSurvivors(t *testing.T, dir string) {
 	}
 }
 
+// noErr ends the test on a setup error.
+func noErr(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeFile(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), mode); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, os.MkdirAll(filepath.Dir(path), 0o700))
+	noErr(t, os.WriteFile(path, []byte(content), mode))
 }
 
 func (w *nativeWorld) exec(exe string, args ...string) (string, error) {
@@ -228,9 +220,7 @@ func (w *nativeWorld) exec(exe string, args ...string) (string, error) {
 func (w *nativeWorld) must(t *testing.T, exe string, args ...string) string {
 	t.Helper()
 	out, err := w.exec(exe, args...)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	return out
 }
 
@@ -256,7 +246,11 @@ func (w *nativeWorld) follow(t *testing.T) {
 		for lines.Scan() {
 			var message struct{ Params coreEvent }
 			message.Params.Data.ExitCode = -1 // kept when Core names no code
-			if json.Unmarshal(lines.Bytes(), &message) != nil {
+			if err := json.Unmarshal(lines.Bytes(), &message); err != nil {
+				// The kill at the end may cut a line short.
+				if ctx.Err() == nil {
+					t.Errorf("Core event %q: %v", lines.Text(), err)
+				}
 				continue
 			}
 			subscribed.raise()
@@ -266,6 +260,9 @@ func (w *nativeWorld) follow(t *testing.T) {
 				w.events = append(w.events, message.Params)
 				w.mu.Unlock()
 			}
+		}
+		if ctx.Err() == nil {
+			t.Errorf("Core's events ended early: %v", lines.Err())
 		}
 	}()
 	t.Cleanup(func() {
@@ -293,9 +290,7 @@ func (w *nativeWorld) startContainer(t *testing.T) {
 	// Codex finds its resources beside its own executable.
 	codexRoot := filepath.Dir(filepath.Dir(codex))
 	inner, err := filepath.Rel(codexRoot, codex)
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	id := strings.TrimSpace(w.must(t, docker, "run", "--pull=never", "--detach", "--network", "host",
 		"--user", fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()), "-v", w.homes+":"+w.homes,
 		"-v", filepath.Dir(claude)+":/opt/native/claude:ro", "-v", codexRoot+":/opt/native/codex:ro",
@@ -321,11 +316,8 @@ func openAttach(t *testing.T, announce bool, openArgs []string) (tty string, inn
 		writeFile(t, filepath.Join(dir, "bin", runtimeName), "#!/bin/sh\n[ \"$1\" != info ] || echo 8000000000\n", 0o700)
 	}
 	repo, sockets := filepath.Join(dir, "repo"), filepath.Join(dir, "s")
-	for _, d := range []string{repo, sockets} {
-		if err := os.Mkdir(d, 0o700); err != nil {
-			t.Fatal(err)
-		}
-	}
+	noErr(t, os.Mkdir(repo, 0o700))
+	noErr(t, os.Mkdir(sockets, 0o700))
 	env := []string{
 		"PATH=" + filepath.Join(dir, "bin") + ":/usr/bin:/bin", "HOME=" + dir, "TERM=xterm-256color",
 		"XDG_STATE_HOME=" + dir + "/state", "XDG_CONFIG_HOME=" + dir + "/config", "XDG_CACHE_HOME=" + dir + "/cache",
@@ -337,9 +329,7 @@ func openAttach(t *testing.T, announce bool, openArgs []string) (tty string, inn
 	output := func(name string, args ...string) string {
 		t.Helper()
 		out, err := runBounded(nativeWait, repo, env, "", name, args...)
-		if err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, err)
 		return out
 	}
 	output("git", "init", "-q")
@@ -388,9 +378,7 @@ func (w *nativeWorld) prepare(t *testing.T, client nativeClient, script modelScr
 	l := &nativeLaunch{t: t, w: w, client: client, home: home, work: filepath.Join(home, "work")}
 	model, baseURL := w.model.add(name, script, hold)
 	l.model = model
-	if err := os.MkdirAll(l.work, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, os.MkdirAll(l.work, 0o700))
 	w.must(t, "git", "init", "-q", l.work)
 	l.env = []string{
 		"HOME=" + home, "XDG_CONFIG_HOME=" + home + "/.config", "XDG_CACHE_HOME=" + home + "/.cache",
@@ -528,10 +516,22 @@ func (l *nativeLaunch) await(bound time.Duration, ready func() bool) bool {
 func (l *nativeLaunch) finished() (exit int, ok bool) {
 	for _, e := range l.w.eventsOf(l.address) {
 		if e.Type == "finished" {
+			// A death by signal has no exit code: name it as a shell does.
+			if e.Data.Signal != 0 {
+				return 128 + e.Data.Signal, true
+			}
 			return e.Data.ExitCode, true
 		}
 	}
 	return 0, false
+}
+
+// noCrash fails an attended client that has ended any way but cleanly.
+func (l *nativeLaunch) noCrash() {
+	l.t.Helper()
+	if exit, finished := l.finished(); finished && exit != 0 {
+		l.t.Errorf("%s crashed: exit %d; screen:\n%s", l.client.label, exit, l.screen())
+	}
 }
 
 func (l *nativeLaunch) screen() string {
@@ -590,7 +590,8 @@ func (l *nativeLaunch) awaitPrompt() {
 	l.t.Helper()
 	last, since := "", time.Now()
 	l.require("never settled on a first screen", func() bool {
-		if now := l.screen(); now != last {
+		// A failed read is no settled screen, however often it repeats.
+		if now, err := l.w.exec(l.w.in.core, "read", l.address, "--lines", "0"); err != nil || now != last {
 			last, since = now, time.Now()
 		}
 		return strings.TrimSpace(last) != "" && time.Since(since) > 1500*time.Millisecond
@@ -614,14 +615,9 @@ func (l *nativeLaunch) status() (state, terminal string) {
 	l.t.Helper()
 	var got struct {
 		State  string
-		Status *struct{ State string }
+		Status struct{ State string } // a null leaves it empty
 	}
-	if err := json.Unmarshal([]byte(l.core("get", l.address, "--json")), &got); err != nil {
-		l.t.Fatal(err)
-	}
-	if got.Status == nil {
-		return "", got.State
-	}
+	noErr(l.t, json.Unmarshal([]byte(l.core("get", l.address, "--json")), &got))
 	return got.Status.State, got.State
 }
 
@@ -689,10 +685,7 @@ func (l *nativeLaunch) seen() string {
 		}
 		states = append(states, state)
 	}
-	if len(states) == 0 {
-		return "no client report"
-	}
-	return strings.Join(states, " > ")
+	return cmp.Or(strings.Join(states, " > "), "no client report")
 }
 
 // nativeCase is one client, mode and placement of the matrix.
@@ -705,19 +698,13 @@ type nativeCase struct {
 }
 
 func (c *nativeCase) mode() string {
-	if c.batch {
-		return "batch"
-	}
-	return "attended"
+	return map[bool]string{true: "batch", false: "attended"}[c.batch]
 }
 
 func (c *nativeCase) row(t *testing.T, check, result, detail string) {
 	t.Helper()
 	t.Logf("%s: %s (%s)", check, result, detail)
-	placement := "host"
-	if c.w.container != "" {
-		placement = "container"
-	}
+	placement := map[bool]string{true: "host", false: "container"}[c.w.container == ""]
 	c.w.rows = append(c.w.rows, fmt.Sprintf("| %s | %s | %s | %s | %s %s, Core %s | %s |",
 		c.client.label, c.mode(), placement, check, c.client.label, c.client.version, c.w.in.coreVersion, result))
 }
@@ -725,11 +712,8 @@ func (c *nativeCase) row(t *testing.T, check, result, detail string) {
 // check records a rule's outcome. No client report is always a fail.
 func (c *nativeCase) check(t *testing.T, l *nativeLaunch, check string, passed bool) {
 	t.Helper()
-	result := observedFail
-	if passed && len(l.reports()) > 0 {
-		result = observedPass
-	}
-	c.row(t, check, result, l.seen())
+	results := map[bool]string{true: observedPass, false: observedFail}
+	c.row(t, check, results[passed && len(l.reports()) > 0], l.seen())
 }
 
 // turn covers session start, activity, the completed turn and session end.
@@ -834,8 +818,21 @@ func (c *nativeCase) interrupt(t *testing.T) {
 	l.await(settleWait, differs)
 	// Judge what the client has settled on, not a state it passed through.
 	l.linger()
-	c.check(t, l, "interrupt", stopped && differs())
+	// Attended, the comparison means nothing unless the completed turn said done.
+	if !c.batch && c.completed != "done" && len(l.reports()) > 0 {
+		c.row(t, "interrupt", unavailable, "no done report after a completed turn; "+l.seen())
+	} else {
+		c.check(t, l, "interrupt", stopped && differs())
+	}
 	t.Logf("interrupt (%s): report after a completed turn %q", key, c.completed)
+	if !c.batch {
+		l.noCrash()
+		return
+	}
+	// Ctrl+C ends a batch client with its own code. Without a tty it is the
+	// attach that gets the signal, and Docker may exit on it.
+	want := map[string]int{"claude": 0, "codex": 1}[c.client.agent]
+	l.requireExit(func(exit int) bool { return exit == want || l.tty == "-i" && exit == 128+int(syscall.SIGINT) })
 }
 
 // heartbeat says whether the background command is still writing.
@@ -867,9 +864,7 @@ func (c *nativeCase) work(t *testing.T, l *nativeLaunch, check string, alive fun
 	default:
 		c.check(t, l, check, now.working())
 	}
-	if exit, finished := l.finished(); finished && exit != 0 {
-		t.Errorf("%s crashed: exit %d", c.client.label, exit)
-	}
+	l.noCrash()
 }
 
 func (c *nativeCase) background(t *testing.T) {
@@ -904,7 +899,9 @@ func (c *nativeCase) failure(t *testing.T) {
 	l.await(reportWait, func() bool { return l.reported("error") })
 	c.check(t, l, "failure", l.reported("error"))
 	if c.batch {
-		l.requireExit(func(int) bool { return true })
+		l.requireExit(func(exit int) bool { return exit == 1 }) // the refusal
+	} else {
+		l.noCrash()
 	}
 	t.Logf("model requests: %s", strings.Join(l.model.now().seen, ", "))
 }
@@ -917,7 +914,7 @@ func (c *nativeCase) choice(t *testing.T) {
 	blocked := func() bool { r := l.current(); return r.state == "blocked" || r.blocked }
 	l.await(reportWait, blocked)
 	c.check(t, l, "choice", blocked())
-	replies := l.model.now().replies
+	replies, before := l.model.now().replies, len(l.reports())
 	if l.model.now().asynchronous {
 		// Once the turn has ended, typing is how such a question is answered.
 		l.core("send", "--force", l.address, "A")
@@ -925,22 +922,21 @@ func (c *nativeCase) choice(t *testing.T) {
 		l.core("keys", l.address, "enter")
 	}
 	l.require("the answer never reached the model", l.replied(replies))
-	l.await(settleWait, func() bool { return l.current().state == "done" })
+	// Only a report made after the answer counts: an earlier one proves nothing.
+	answered := func() bool { return len(l.reports()) > before }
+	l.await(settleWait, func() bool { return answered() && l.current().state == "done" })
 	now := l.current()
-	c.check(t, l, "resume", now.working() || now.state == "done")
+	c.check(t, l, "resume", answered() && (now.working() || now.state == "done"))
+	l.noCrash()
 }
 
 // ciRepair runs the exact command line babysit's repair worker is built from.
 func (c *nativeCase) ciRepair(t *testing.T) {
 	l := c.w.prepare(t, c.client, scriptText, true)
 	config, err := run.Load(filepath.Join(l.home, "no-config.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	argv, err := config.BuildCommand(c.client.agent, "ci-repair", "1", "", c.w.container != "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	t.Logf("command line: %q", argv)
 	if c.w.container == "" {
 		l.start(l.onHost(argv))
@@ -1017,7 +1013,12 @@ func (w *nativeWorld) launcherControl(t *testing.T, client nativeClient) {
 	if !l.announces {
 		t.Fatalf("the control command carries no launcher report: %q", inner)
 	}
-	l.require("Core never showed the launcher's idle", func() bool { state, _ := l.status(); return state == "idle" })
+	// The event must be on record, or an empty history would prove nothing.
+	l.require("Core never sent the launcher's idle", func() bool {
+		return slices.ContainsFunc(l.w.eventsOf(l.address), func(e coreEvent) bool {
+			return e.Type == "status" && e.Data.Status != nil && e.Data.Status.State == "idle"
+		})
+	})
 	l.linger()
 	if state, terminal := l.status(); state != "idle" || terminal != "live" {
 		t.Fatalf("Core shows %q on a %s terminal, want the launcher's idle", state, terminal)
@@ -1054,14 +1055,10 @@ func TestNativeLauncherIdleHost(t *testing.T) {
 func (w *nativeWorld) hookPlugin(t *testing.T) string {
 	t.Helper()
 	plugin := filepath.Join(w.dir, "plugin")
-	if err := os.CopyFS(plugin, os.DirFS("plugin")); err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, os.CopyFS(plugin, os.DirFS("plugin")))
 	for _, dir := range []string{"hooks", "codex"} {
 		notify := filepath.Join(plugin, dir, "notify.sh")
-		if err := os.Rename(notify, notify+".real"); err != nil {
-			t.Fatal(err)
-		}
+		noErr(t, os.Rename(notify, notify+".real"))
 		writeFile(t, notify, "#!/bin/sh\necho wrapper >>\"$HOOK_LOG\"\nexec \"$0.real\"\n", 0o700)
 		writeFile(t, filepath.Join(plugin, dir, "bootstrap.sh"), "#!/bin/sh\necho bootstrap >>\"$HOOK_LOG\"\n", 0o700)
 	}
@@ -1075,17 +1072,19 @@ func (w *nativeWorld) hookPlugin(t *testing.T) string {
 func daemonDone(t *testing.T, address *string) func() time.Time {
 	t.Helper()
 	client, err := watch.Dial(watch.DefaultSocketPath())
-	if err != nil {
-		t.Fatal(err)
-	}
+	noErr(t, err)
 	var mu sync.Mutex
 	first := make(map[string]time.Time)
-	ended := make(chan struct{})
+	ended, closing := make(chan struct{}), newLatch()
 	go func() {
 		defer close(ended)
 		for {
 			snapshot, err := client.ReadSnapshot()
 			if err != nil {
+				// Only the cleanup's own close may end the broadcast.
+				if !closing.raised() {
+					t.Errorf("daemon broadcast: %v", err)
+				}
 				return
 			}
 			mu.Lock()
@@ -1098,6 +1097,7 @@ func daemonDone(t *testing.T, address *string) func() time.Time {
 		}
 	}()
 	t.Cleanup(func() {
+		closing.raise()
 		_ = client.Close()
 		<-ended
 	})
@@ -1138,9 +1138,7 @@ func TestNativeHookCostHost(t *testing.T) {
 						extra := []string{"--plugin-dir", plugin}
 						if client.agent == "codex" {
 							manifest, err := os.ReadFile(filepath.Join(plugin, "codex", "hooks.json"))
-							if err != nil {
-								t.Fatal(err)
-							}
+							noErr(t, err)
 							writeFile(t, filepath.Join(l.home, ".codex", "hooks.json"), string(manifest), 0o600)
 							extra = []string{"--dangerously-bypass-hook-trust"}
 						}
