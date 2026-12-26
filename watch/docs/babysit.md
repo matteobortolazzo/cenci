@@ -302,8 +302,9 @@ free slot is then admitted. Where the start time cannot be read (`ownerStart` em
 is dropped only when its owner pid is not alive, and otherwise expires by time. A wait of a
 schema 1 ledger (`ownerPid` 0) has no owner: it is never dropped by the owner check, only at
 `expiresAt` or by `DropWait`. A live owner's wait keeps the priority rule above unchanged.
-`ledger.json` is schema 2 because of the owner keys; an older binary reads it as unreadable
-and admits nothing until upgraded or restarted (`watch/README.md`).
+`ledger.json` is schema 3 (the owner keys arrived with schema 2). An older binary, or an older
+supervisor that is still running, reads it as unreadable and admits nothing until upgraded or
+restarted (`watch/README.md`).
 
 The wait reasons fail closed: whenever the host's load cannot be known, nothing is admitted
 and the reason says why.

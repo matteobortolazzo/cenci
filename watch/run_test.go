@@ -2802,13 +2802,15 @@ func (w *refineWorld) holdIssueAsWorker(ownerRepo string, issue int) {
 	w.t.Helper()
 	now := time.Now().UTC()
 	data, err := json.Marshal(map[string]any{
-		"schema": 2,
+		"schema": 3,
 		"entries": []capacity.Entry{{
 			HolderID: "worker-1", Kind: capacity.KindImplement, Repo: ownerRepo, Ticket: issue,
 			LauncherPID: os.Getpid(), Window: "42-implement", State: capacity.StateConfirmed,
 			CreatedAt: now, UpdatedAt: now,
 		}},
-		"waits": []capacity.Wait{},
+		"waits":    []capacity.Wait{},
+		"quota":    capacity.LedgerQuota{},
+		"handoffs": []capacity.Handoff{},
 	})
 	if err != nil {
 		w.t.Fatal(err)

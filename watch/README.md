@@ -2787,17 +2787,18 @@ fan-out, not by this cap.
   file kept changing while it was read`) or cannot be locked within 5s is never reset
   automatically. When one entry or wait is malformed the error names its position (counted
   from 1) and the failing check, never a value (`a capacity file is corrupt: entry 3:
-  launcher pid out of range`), so the entry to fix by hand is easy to find.
-  `ledger.json` is schema 2 (a wait record carries `ownerPid` and `ownerStart`). A schema 1
-  file is read as it is, its waits kept with time-only expiry, and the next write stores it
-  as schema 2; any other schema is unreadable. After an upgrade, an older binary (a daemon
-  or a babysit supervisor started before it) reads the schema 2 ledger as unreadable and
-  admits nothing until it is upgraded or restarted: the file needs no repair.
+  launcher pid out of range`), so the entry to fix by hand is easy to find. A `ledger.json`
+  that another user owns, or that is group- or world-writable, is untrusted and admits
+  nothing too. Every ledger write syncs the capacity directory; a failed sync of it is
+  reported as a failed write although the file was already replaced.
   Manual recovery: confirm no workers are live (`cenci dispatch status`, `tmux list-windows`
   on the dispatch session), then remove `ledger.json` from the capacity directory by hand.
   Removing it while workers are live forgets their reservations, so the cap can be exceeded
-  until they exit (a worker the daemon sees as running still counts). A `Release` or `Confirm`
-  write that failed with a transient error (a busy lock, a brief I/O failure) is retried
+  until they exit (a worker the daemon sees as running still counts). Removing `ledger.json`
+  after the quota import (below) also drops today's count, which restarts from the count
+  `daily-quota.json` held at import, or from 0 if that file is from another day.
+  A `Release` or `Confirm` write that failed with a transient error (a busy lock, a brief
+  I/O failure) is retried
   once, then logged; if it still fails the entry stays `reserved` (conservative) and holds
   its slot until the next pass or tick of that process retries it (below). A `Confirm` whose
   entry is gone says the entry is missing from the ledger (removed or reset): the worker is
@@ -2821,6 +2822,35 @@ fan-out, not by this cap.
   window confirms it, a complete inventory with none releases it). Once the launcher process
   has exited (for the daemon, after a restart), the first complete inventory with no worker
   window frees an entry nobody retried; the same manual removal applies.
+- **Schema 3 and upgrading (#2051).** `ledger.json` is schema 3. Each entry also holds the
+  day of its daily-quota unit, a launch mark (a launch may have happened) and a Herdr Core
+  run handle, and the file holds the quota (`imported`, `day`, `used`) and the handoff marks
+  of released Core workers. A schema 1 or 2 file is read as it is (a schema 1 wait expires
+  by time alone) and a read never rewrites it; the next write stores schema 3 with the quota
+  marked as not imported. Any other schema is unreadable.
+  **An older binary, or an older supervisor that is still running, admits nothing while the
+  schema 3 file exists**, starting with the new binary's first write. After an upgrade,
+  restart the daemon (`cenci daemon restart`), re-arm each babysit supervisor (`cenci babysit
+  list` shows them; `cenci babysit stop <pr>`, then arm again) and restart any `cenci
+  dispatch --interval` loop. The file needs no repair.
+  A stale older process logs `capacity ledger unreadable: <path>: a capacity file has an
+  unknown schema`, but `cenci dispatch status` run from the upgraded binary reads the new
+  schema and looks healthy, so check the running processes.
+- **Quota import.** No launcher takes a quota unit from the ledger yet: dispatch still counts
+  in `daily-quota.json` ([`dailyQuota`](#configuration)). The first admission that asks for a
+  unit imports today's count from that file (0 if it is absent or dated another day) in the
+  write that admits it. A file that cannot be read refuses that admission with a `daily
+  quota: <error>` error and is left as it is. After the import the old counter refuses to
+  read or record (`the daily quota now lives in the capacity ledger`), and `daily-quota.json`
+  stays in place, no longer updated. A dispatch pass of an older binary that is already
+  running can still launch workers that are not counted.
+- **Rollback.** To go back to an older version, let every worker finish and close its window,
+  stop the daemon (`cenci daemon stop`), each babysit supervisor (`cenci babysit stop <pr>`)
+  and any `cenci dispatch --interval` loop, remove `ledger.json` from the capacity directory,
+  then install the older version. With the file left in place the older version admits
+  nothing. Removing `ledger.json` after the import also drops today's count, which restarts
+  from the count `daily-quota.json` held at import, or from 0 if that file is from another
+  day, so launches counted only in the ledger are forgotten.
 - **Status.** `cenci dispatch status` prints `capacity: <used>/<total> slots` and, for each
   repo with a `concurrencyCap`, `capacity <owner/repo>: <used>/<cap> slots` (the effective
   cap, the lower of the repo's and the machine's; under `--config <alt>` both come from the

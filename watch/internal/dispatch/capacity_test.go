@@ -542,7 +542,7 @@ func TestAdmitUnreadableLedgerAdmitsNothing(t *testing.T) {
 		{
 			name: "an unknown schema version",
 			setup: func(t *testing.T, _, dir string) func() {
-				writeLedger(t, dir, `{"schema":3,"entries":[],"waits":[]}`)
+				writeLedger(t, dir, `{"schema":4,"entries":[],"waits":[]}`)
 				return func() {}
 			},
 			reason: capacity.ErrUnknownSchema,

@@ -20,6 +20,7 @@ package capacity
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -87,12 +88,26 @@ type Store struct {
 	// uid is the uid the store directories must be owned by; tests replace it to
 	// make a directory foreign-owned without a chown.
 	uid func() int
+	// syncDir makes a rename in dir durable; tests replace it to observe or fail
+	// the sync.
+	syncDir func(dir string) error
 }
 
 // NewStore returns a Store over dir. An empty dir is accepted and makes every
 // operation return ErrUnresolved.
 func NewStore(dir string) *Store {
-	return &Store{dir: dir, lockTimeout: defaultLockTimeout, uid: os.Getuid}
+	return &Store{dir: dir, lockTimeout: defaultLockTimeout, uid: os.Getuid, syncDir: syncDirectory}
+}
+
+// syncDirectory flushes dir's entries, so a rename or a create in it survives a
+// power loss.
+func syncDirectory(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	return d.Sync()
 }
 
 type dirClass int
@@ -288,7 +303,8 @@ func (s *Store) ReadFile(name string) (data []byte, exists bool, err error) {
 const LedgerFileLimit = maxLedgerBytes
 
 // ReadLedgerFile applies the ledger size bound and requires a file controlled
-// by the current user, in addition to the checks made by ReadFile.
+// by the current user, in addition to the checks made by ReadFile. The admission
+// ledger and the refine-run records are read through it.
 func (s *Store) ReadLedgerFile(name string) (data []byte, exists bool, err error) {
 	return s.readFile(name, LedgerFileLimit, true)
 }
@@ -298,8 +314,8 @@ func (s *Store) ReadLedgerFile(name string) (data []byte, exists bool, err error
 const readAttempts = 3
 
 // readFileLimit is ReadFile with a per-file size cap: ReadFile keeps the
-// 4096-byte cap of daily-quota.json, and the ledger reads with its own larger
-// one. Every other rule (no symlink, bounded read) is unchanged. A writer's
+// 4096-byte cap of daily-quota.json. The ledger reads through ReadLedgerFile,
+// which shares readFile and also verifies the file's owner and mode. A writer's
 // rename between the Lstat and the open leaves the opened file a different one
 // than the Lstat saw; that is a race, not a refusal, so the read starts over (at
 // most readAttempts times, with no pause: the replacement is already complete).
@@ -399,4 +415,36 @@ func (s *Store) WriteFile(name string, data []byte) error {
 		return ErrIO
 	}
 	return nil
+}
+
+// writeFileSynced is WriteFile followed by a sync of the store directory. On the
+// first write of name it syncs the parent, which may hold a just-created store,
+// before writing: a failure then leaves no file, so the next write retries it.
+// A failed sync after the rename is ErrIO although the file is already replaced,
+// so the caller must treat the write as one that may or may not survive.
+func (s *Store) writeFileSynced(name string, data []byte) error {
+	if err := s.prepare(); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(s.dir, name)); errors.Is(err, fs.ErrNotExist) {
+		if err := s.syncDir(filepath.Dir(s.dir)); err != nil {
+			return syncError("the parent directory sync failed", err)
+		}
+	}
+	if err := s.WriteFile(name, data); err != nil {
+		return err
+	}
+	if err := s.syncDir(s.dir); err != nil {
+		return syncError("the file was replaced but the directory sync failed", err)
+	}
+	return nil
+}
+
+// syncError is ErrIO with what failed and its cause, without the cause's path.
+func syncError(what string, cause error) error {
+	var pathErr *fs.PathError
+	if errors.As(cause, &pathErr) {
+		cause = pathErr.Err
+	}
+	return fmt.Errorf("%w: %s: %w", ErrIO, what, cause)
 }

@@ -461,6 +461,135 @@ func TestDailyQuotaErrorMessagesArePathFreeAndContractSafe(t *testing.T) {
 	}
 }
 
+// -- import into the capacity ledger (#2051) ----------------------------------
+
+// todayQuotaFile is a daily-quota.json that counts used launches on the env's
+// today.
+func (e *testEnv) todayQuotaFile(used int) string {
+	return fmt.Sprintf(`{"schema":1,"date":%q,"used":%d}`, day(e.clock()), used)
+}
+
+// The file changes after the first charging admission, so a second import would
+// show in the count.
+func TestFirstChargingAdmissionImportsTodaysCountOnce(t *testing.T) {
+	e := newEnv(t)
+	seedQuota(t, e.dir, e.todayQuotaFile(4))
+	e.mustAdmit(e.req(KindImplement, "o/a", 1)) // asks for no unit
+	if q := e.snapshot().Quota; q.Imported {
+		t.Fatalf("quota = %+v, want no import before a unit is asked for", q)
+	}
+
+	e.mustAdmit(e.charged(KindImplement, "o/a", 2))
+	e.wantCounts(2, 5)
+	seedQuota(t, e.dir, e.todayQuotaFile(40))
+	e.mustAdmit(e.charged(KindImplement, "o/a", 3))
+	e.wantCounts(3, 6)
+}
+
+func TestImportOfAnAbsentOrOtherDayQuotaFileIsZero(t *testing.T) {
+	for name, content := range map[string]string{
+		"absent":    "",
+		"other day": `{"schema":1,"date":"2020-01-01","used":7}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			if content != "" {
+				seedQuota(t, e.dir, content)
+			}
+			e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			e.wantCounts(1, 1)
+			if !e.snapshot().Quota.Imported {
+				t.Error("quota not marked as imported")
+			}
+		})
+	}
+}
+
+func TestBadQuotaFileAtImportRefusesTheAdmission(t *testing.T) {
+	cases := []struct {
+		name, content string
+		mode          os.FileMode
+		want          error
+	}{
+		{"corrupt", "garbage", 0o600, ErrCorrupt},
+		{"unknown schema", `{"schema":2}`, 0o600, ErrUnknownSchema},
+		{"group writable", `{"schema":1,"date":"2026-11-20","used":1}`, 0o620, ErrUntrusted},
+		{"world writable", `{"schema":1,"date":"2026-11-20","used":1}`, 0o602, ErrUntrusted},
+		{"over the size cap", strings.Repeat("x", 5000), 0o600, ErrNotRegular},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			seedQuota(t, e.dir, tc.content)
+			if err := os.Chmod(filepath.Join(e.dir, quotaFile), tc.mode); err != nil {
+				t.Fatal(err)
+			}
+			d, err := e.ledger.Admit(e.charged(KindImplement, "o/a", 1))
+			if !errors.Is(err, tc.want) || d.Admitted {
+				t.Fatalf("Admit = %+v, %v; want %v", d, err, tc.want)
+			}
+			assertPathFree(t, err, e.dir)
+			if !strings.HasPrefix(err.Error(), "daily quota: ") {
+				t.Errorf("error = %q, want it to name the daily quota", err)
+			}
+			if got := readQuotaBytes(t, e.dir); got != tc.content {
+				t.Errorf("quota file rewritten: %q", got)
+			}
+			if _, err := os.Stat(filepath.Join(e.dir, ledgerFile)); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("ledger written by a refused admission: %v", err)
+			}
+		})
+	}
+}
+
+func TestDailyQuotaRefusesOnceTheLedgerHasImportedIt(t *testing.T) {
+	ops := map[string]func(*DailyQuota, time.Time) error{
+		"Used":    func(q *DailyQuota, now time.Time) error { _, err := q.Used(now); return err },
+		"Peek":    func(q *DailyQuota, now time.Time) error { _, err := q.Peek(now); return err },
+		"Record":  func(q *DailyQuota, now time.Time) error { return q.Record(now) },
+		"RecordN": func(q *DailyQuota, now time.Time) error { return q.RecordN(now, 3) },
+	}
+	for name, op := range ops {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			content := e.todayQuotaFile(2)
+			seedQuota(t, e.dir, content)
+			q := NewDailyQuota(e.dir)
+			if err := op(q, e.clock()); err != nil {
+				t.Fatalf("before the import: %v", err)
+			}
+			seedQuota(t, e.dir, content)
+			e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+
+			err := op(q, e.clock())
+			if !errors.Is(err, ErrQuotaImported) {
+				t.Fatalf("err = %v, want ErrQuotaImported", err)
+			}
+			assertPathFree(t, err, e.dir)
+			if got := readQuotaBytes(t, e.dir); got != content {
+				t.Errorf("quota file = %q, want %q", got, content)
+			}
+		})
+	}
+}
+
+// Admission already refuses an unreadable ledger and reports its own reason, so
+// the old counter keeps its own result.
+func TestUnreadableLedgerLeavesTheDailyQuotaResultUnchanged(t *testing.T) {
+	for name, content := range map[string]string{"corrupt": "garbage", "newer schema": `{"schema":9}`} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			seedQuota(t, e.dir, e.todayQuotaFile(2))
+			e.writeLedger(content)
+			q := NewDailyQuota(e.dir)
+			mustRecord(t, q, e.clock(), 1)
+			if used, peeked := mustUsed(t, q, e.clock()), mustPeek(t, q, e.clock()); used != 3 || peeked != 3 {
+				t.Errorf("Used = %d, Peek = %d, want 3", used, peeked)
+			}
+		})
+	}
+}
+
 // -- RecordN (#1572): a batch of launches in one locked read-modify-write -------
 
 func TestDailyQuotaRecordNAddsToTodaysCountInOneWrite(t *testing.T) {

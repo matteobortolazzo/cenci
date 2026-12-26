@@ -2,8 +2,10 @@ package capacity
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -563,5 +565,111 @@ func TestStoreReadFileStillRefusesASymlinkSwappedInBetweenLstatAndOpen(t *testin
 
 	if !errors.Is(err, ErrNotRegular) || string(data) == "secret" {
 		t.Fatalf("ReadFile = %q, %v; want ErrNotRegular and never the symlink target", data, err)
+	}
+}
+
+// -- synced writes (#2051) ----------------------------------------------------
+
+// recordSyncs replaces the directory sync, noting each synced directory and what
+// the data file held at that moment, so the order after the rename is visible.
+func recordSyncs(s *Store, name string, fail error) *[]string {
+	calls := &[]string{}
+	s.syncDir = func(dir string) error {
+		data, _ := os.ReadFile(filepath.Join(s.dir, name))
+		*calls = append(*calls, dir+"="+string(data))
+		return fail
+	}
+	return calls
+}
+
+// The first write of a file also syncs the parent, before the write, which makes
+// a just-created capacity directory durable. The capacity directory is synced
+// after each rename.
+func TestStoreWriteFileSyncedSyncsTheDirectoryAfterTheRename(t *testing.T) {
+	_, parent, dir := storeDirs(t)
+	s := NewStore(dir)
+	calls := recordSyncs(s, "state.json", nil)
+	for _, data := range []string{"one", "two"} {
+		if err := s.writeFileSynced("state.json", []byte(data)); err != nil {
+			t.Fatalf("writeFileSynced: %v", err)
+		}
+	}
+	want := []string{parent + "=", dir + "=one", dir + "=two"}
+	if !slices.Equal(*calls, want) {
+		t.Errorf("syncs = %q, want %q", *calls, want)
+	}
+}
+
+// eioOn is the error a failed sync of dir returns: it names the path.
+func eioOn(dir string) error {
+	return &fs.PathError{Op: "sync", Path: dir, Err: syscall.EIO}
+}
+
+func wantSyncError(t *testing.T, err error, path string, replaced bool) {
+	t.Helper()
+	if !errors.Is(err, ErrIO) || !errors.Is(err, syscall.EIO) {
+		t.Fatalf("writeFileSynced = %v, want ErrIO wrapping EIO", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "directory sync failed") || !strings.Contains(msg, syscall.EIO.Error()) || strings.Contains(msg, path) {
+		t.Errorf("message = %q, want the failed sync and its cause with no path", msg)
+	}
+	if strings.Contains(msg, "replaced") != replaced {
+		t.Errorf("message = %q, want it to say the file was replaced: %v", msg, replaced)
+	}
+}
+
+func TestStoreWriteFileSyncedRetriesAFailedParentSync(t *testing.T) {
+	root, parent, dir := storeDirs(t)
+	s := NewStore(dir)
+	calls := recordSyncs(s, "state.json", eioOn(parent))
+	wantSyncError(t, s.writeFileSynced("state.json", []byte("one")), root, false)
+	if _, err := os.Lstat(filepath.Join(dir, "state.json")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("Lstat = %v, want no file", err)
+	}
+	if want := []string{parent + "="}; !slices.Equal(*calls, want) {
+		t.Errorf("syncs = %q, want %q", *calls, want)
+	}
+
+	calls = recordSyncs(s, "state.json", nil)
+	if err := s.writeFileSynced("state.json", []byte("one")); err != nil {
+		t.Fatalf("writeFileSynced: %v", err)
+	}
+	if want := []string{parent + "=", dir + "=one"}; !slices.Equal(*calls, want) {
+		t.Errorf("syncs = %q, want %q", *calls, want)
+	}
+}
+
+func TestStoreWriteFileDoesNotSyncTheDirectory(t *testing.T) {
+	s := NewStore(trustedDir(t))
+	calls := recordSyncs(s, "state.json", nil)
+	if err := s.WriteFile("state.json", []byte("one")); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if len(*calls) != 0 {
+		t.Errorf("syncs = %q, want none", *calls)
+	}
+}
+
+func TestStoreWriteFileSyncedReportsAFailedDirectorySync(t *testing.T) {
+	dir := trustedDir(t)
+	s := NewStore(dir)
+	recordSyncs(s, "state.json", nil)
+	if err := s.writeFileSynced("state.json", []byte("one")); err != nil {
+		t.Fatalf("writeFileSynced: %v", err)
+	}
+	recordSyncs(s, "state.json", eioOn(dir))
+	wantSyncError(t, s.writeFileSynced("state.json", []byte("two")), dir, true)
+	if data, _, err := s.ReadFile("state.json"); err != nil || string(data) != "two" {
+		t.Errorf("file = %q, %v; want the replaced content", data, err)
+	}
+}
+
+func TestSyncDirectorySyncsARealDirectoryAndRefusesAMissingOne(t *testing.T) {
+	if err := syncDirectory(t.TempDir()); err != nil {
+		t.Errorf("syncDirectory: %v", err)
+	}
+	if err := syncDirectory(filepath.Join(t.TempDir(), "absent")); err == nil {
+		t.Error("syncDirectory of a missing directory succeeded")
 	}
 }

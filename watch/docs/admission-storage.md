@@ -2,7 +2,7 @@
 
 Where dispatch keeps its admission state: the worker slots and the daily launch quota
 (#2050, part of #1677). No production behavior changed with this decision. #2051
-implements it.
+implements it in the ledger (schema 3); dispatch starts using the ledger's quota in #2052.
 
 ## Decision
 
@@ -18,11 +18,11 @@ replacement admits a slot and charges its quota unit under one lock. SQLite is n
   failed-charge scenarios.
 - One gap is shared by all three and does not bear on file versus SQLite: a launcher killed
   after the spawn loses its quota unit. `current` loses it at once; the other two keep it only
-  while the worker is alive (open point 1).
+  while the worker is alive ([the launch mark](#the-launch-mark) closes this).
 
 The decision rests on the Linux numbers. **A macOS result that contradicts it reopens the
-decision.** If the chosen store is then not the file ledger, #2051 returns to refinement
-before it is planned, because its budget assumes the ledger.
+decision.** #2051 has since built on the file ledger, so another store would also have to
+replace that work.
 
 ## Candidates
 
@@ -61,6 +61,7 @@ set to another filesystem, point `TMPDIR` there instead.
 | | Linux (recorded 2026-12-24) | macOS |
 |---|---|---|
 | Result | recorded below | **pending** |
+| [Directory sync](#directory-sync) | tested in `store_test.go` (#2051) | **pending** |
 | Host | cenci sandbox container, kernel 7.3.9-1-cachyos | pending |
 | Platform | `linux/amd64`, Go 1.27.5, `GOMAXPROCS=24` | pending |
 | Filesystem | btrfs on NVMe (`noatime,compress=zstd:1,ssd,discard=async`), a container volume | pending |
@@ -165,11 +166,11 @@ checkpoints, lock files or first-time creation.
 
 ### Schema compatibility
 
-- `current`: `ledger.json` is schema 2 and still reads schema 1; `daily-quota.json` is schema 1.
-  An unknown schema is refused and never reset.
+- `current`: the compared `ledger.json` was schema 2 and read schema 1; `daily-quota.json` is
+  schema 1. An unknown schema is refused and never reset.
 - `file-atomic`: moving the quota into the ledger needs a new ledger schema. By the rule
-  above, an older binary reads it as unknown and admits nothing. #2051 owns the migration,
-  including what happens to `daily-quota.json`.
+  above, an older binary reads it as unknown and admits nothing. #2051 wrote that migration,
+  schema 3, including the one-time import of `daily-quota.json` (`watch/README.md`).
 - `sqlite`: the prototype refuses an unknown `user_version`. An older binary does not know the
   database file at all, and reads an absent `ledger.json` as empty, so a migration would have
   to stop older binaries on purpose.
@@ -195,8 +196,10 @@ The scenarios SIGKILL a launcher after its admission has committed. No test kill
 in the middle of a write, and power loss was not tested for any candidate. `file-atomic`
 relies on rename for atomicity. `sqlite` relies on its WAL.
 
-`Store.WriteFile` syncs the temp file and renames it, but **does not sync the directory**.
-`sqlite` ran with `synchronous=FULL`. The two are therefore not proven equally durable.
+The compared file candidates wrote with `Store.WriteFile`, which syncs the temp file and
+renames it, but **does not sync the directory**. `sqlite` ran with `synchronous=FULL`. The
+measured stores were therefore not proven equally durable. Ledger writes have synced the
+directory since #2051 ([Directory sync](#directory-sync)).
 
 ### Build cost (`CGO_ENABLED=0`)
 
@@ -226,17 +229,39 @@ the `cenci` dependency list on `linux` or `darwin`, `amd64` or `arm64`. Every te
 | #1739 supervision record | Separate per-PR record (`watch/internal/babysit/supervision.go`) with its own generation-checked transitions |
 | #1740 recovery claim | `claimRecovery` moves that record's generation. It takes no slot or unit; a repair is admitted later through the ledger |
 
-## Open points for #2051
+## The launch mark
 
-1. **Required acceptance item: a launch that happened keeps its unit.** A launcher killed
-   after the spawn and before `Confirm` leaves a `reserved` entry. Only the launching process
-   confirms an entry, so it stays `reserved` while the worker runs. When the worker exits,
-   recovery releases it, and the prototype rule "return the unit of a released `reserved`
-   entry" gives the unit back. Dispatch's retry of its own failed settle has the same
-   ambiguity: it releases a `reserved` entry that has no window, whether or not a worker ran.
-   #2051 needs a rule that does not treat `reserved` as proof that nothing was launched.
-   **Test case:** the `killed after the spawn` scenario in
-   `internal/capacity/admission_compare_test.go`, after its second recovery, must leave
-   0 slots and 1 unit. It logs 0 slots and 0 units for all three candidates today.
-2. **Directory sync.** Decide whether the ledger write should sync its directory, now that
-   the quota would depend on the same write.
+**A launch that happened keeps its unit.** A launcher killed after the spawn and before
+`Confirm` leaves a `reserved` entry, so `reserved` is not proof that nothing was launched.
+
+- The launcher writes a launch mark (`Ledger.MarkLaunch`) before anything is spawned, and
+  spawns nothing if that write fails. `Confirm` refuses an entry that holds a unit and has no
+  mark.
+- A release that only proves the worker gone (`Admit`, `Reconcile` or `ReleaseAbsent`) keeps a
+  marked entry's unit and returns an unmarked one's.
+- `Release` is the launcher's statement that nothing was spawned, so it returns the unit of a
+  `reserved` entry, marked or not.
+- A crash between the mark and the spawn keeps the unit: counting one launch too many never
+  exceeds the quota.
+- A stored run handle belongs to one launch ID. A `Confirm` with a different launch ID and no
+  handle is refused with `ErrInvalidRequest` and leaves the entry unchanged.
+
+The proof is `TestUnitStaysChargedWhenTheLauncherDiesAfterTheSpawn` in
+`internal/capacity/ledger_test.go`: after the second recovery there are 0 slots and 1 unit.
+The comparison prototypes in `admission_compare_test.go` have no mark and still log 0 units.
+No production launcher writes the mark yet (#2052).
+
+## Directory sync
+
+**Ledger writes sync the capacity directory after the rename**, because a power loss could
+otherwise undo the charge for a launch that happened. A failed sync of it is reported as a
+failed write although the file was already replaced, and the caller launches nothing. The
+first write also syncs the parent directory, before writing, so a failure there leaves no
+file and the next write retries it. Only the ledger does this: the other users of
+`Store.WriteFile` gain nothing from a new failure mode.
+The tests in `internal/capacity/store_test.go` cover the order and the failure; the sync on
+macOS is pending, with the comparison run above.
+
+**Known limit:** the `cenci` state directory's own entry, in its parent directory, is never
+synced. When that directory was only just created, a power loss around the very first write
+could lose the ledger.
