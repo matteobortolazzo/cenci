@@ -7782,7 +7782,9 @@ git -C / config --file '/path/to/repo/.git/config' --unset core.worktree
 ```
 
 A key that points at an existing path is not detected: git succeeds and silently
-uses that path as the main checkout's root.
+uses that path as the main checkout's root. If that directory has no cenci config,
+the flow Bash guard also exits 0 there before any of its checks, so it is switched
+off in that checkout.
 
 **Names not restoring**: cenci restores names on clean exit (Ctrl+C / SIGTERM) and via the stale sweep. If it was killed with SIGKILL, manually rename windows or restart tmux.
 
