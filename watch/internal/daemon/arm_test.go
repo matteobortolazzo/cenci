@@ -53,23 +53,79 @@ func validArmRequest() ipc.ArmRequest {
 	return ipc.ArmRequest{PR: "42", Repo: "o/r", Agent: "claude", Interval: 15 * time.Minute, TmuxPane: "%3", LaunchID: armTestLaunchID}
 }
 
+// editedArmRequest is validArmRequest with f applied, for table rows.
+func editedArmRequest(f func(*ipc.ArmRequest)) ipc.ArmRequest {
+	req := validArmRequest()
+	f(&req)
+	return req
+}
+
 // -- validation: launch_id must be a well-formed launch ID (#1135) ----------
 
 // TestHandleArmRequest_InvalidLaunchIDRejectedWithoutInvokingSpawn covers the
-// shape half of the launch binding: an empty (an older client, or a launch
-// with no recorded ID) or malformed launch_id nacks with
-// ReasonArmLaunchUnverified before the spawn seam -- so before any tmux,
-// runtime or git call -- and the rejected value never reaches the verbose log.
+// shape half of the launch binding: a non-empty malformed launch_id nacks with
+// the generic ReasonArmLaunchUnverified, with or without a tmux pane, before the
+// spawn seam -- so before any tmux, runtime or git call -- and the rejected
+// value never reaches the verbose log. An absent launch_id has its own reason
+// (TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason).
 func TestHandleArmRequest_InvalidLaunchIDRejectedWithoutInvokingSpawn(t *testing.T) {
-	for _, id := range []string{
-		"",
-		"0123456789ABCDEF0123456789ABCDEF",  // upper case
-		"0123456789abcdef0123456789abcde",   // 31 chars
-		"0123456789abcdef0123456789abcdef0", // 33 chars
-		"zzzz456789abcdef0123456789abcdef",  // non-hex
-		"__MALFORMED__",
+	for _, pane := range []string{"%3", ""} {
+		for _, id := range []string{
+			"0123456789ABCDEF0123456789ABCDEF",  // upper case
+			"0123456789abcdef0123456789abcde",   // 31 chars
+			"0123456789abcdef0123456789abcdef0", // 33 chars
+			"zzzz456789abcdef0123456789abcdef",  // non-hex
+			"__MALFORMED__",
+		} {
+			t.Run(fmt.Sprintf("pane %q id %q", pane, id), func(t *testing.T) {
+				spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
+				d := newTestDaemon(&tmuxtest.MockClient{})
+				d.armSpawn = spawn.spawn
+				d.cfg.Verbose = true
+				buf := captureLog(t)
+
+				req := validArmRequest()
+				req.TmuxPane, req.LaunchID = pane, id
+				resp := d.handleArmRequest(req)
+
+				if resp != nack(ReasonArmLaunchUnverified) {
+					t.Errorf("resp = %+v, want a refused {OK:false Reason:%q}", resp, ReasonArmLaunchUnverified)
+				}
+				if len(spawn.calls) != 0 {
+					t.Errorf("armSpawn calls = %d, want 0 -- the launch_id shape check must fail closed before the spawn seam", len(spawn.calls))
+				}
+				if buf.Len() == 0 {
+					t.Error("verbose log is empty, want the reject branch to log")
+				}
+				if strings.Contains(buf.String(), id) {
+					t.Errorf("log = %q echoes the rejected launch_id", buf.String())
+				}
+			})
+		}
+	}
+}
+
+// -- validation: an absent launch_id or tmux pane names its cause (#1601) ----
+
+// TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason pins the two
+// wire texts that name a cause and a recovery. Clients relay them verbatim, so
+// the literal text is the contract. An absent launch_id wins over an empty pane.
+func TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason(t *testing.T) {
+	const (
+		missingIdentity = "arm request carried no sandbox launch identity; run cenci update on the host, relaunch this sandbox, then arm again"
+		noPane          = "arming from a sandbox terminal with no tmux pane, such as Herdr Core, is not supported yet; run cenci babysit for this PR on the host"
+	)
+	for _, tc := range []struct {
+		name     string
+		pane     string
+		launchID string
+		want     string
+	}{
+		{"pane without launch identity", "%3", "", missingIdentity},
+		{"neither pane nor launch identity", "", "", missingIdentity},
+		{"launch identity without pane", "", armTestLaunchID, noPane},
 	} {
-		t.Run(fmt.Sprintf("%q", id), func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
 			d := newTestDaemon(&tmuxtest.MockClient{})
 			d.armSpawn = spawn.spawn
@@ -77,20 +133,54 @@ func TestHandleArmRequest_InvalidLaunchIDRejectedWithoutInvokingSpawn(t *testing
 			buf := captureLog(t)
 
 			req := validArmRequest()
-			req.LaunchID = id
+			req.TmuxPane, req.LaunchID = tc.pane, tc.launchID
 			resp := d.handleArmRequest(req)
 
-			if resp != (ipc.ArmResponse{OK: false, Reason: ReasonArmLaunchUnverified, Outcome: ipc.ArmOutcomeRefused}) {
-				t.Errorf("resp = %+v, want a refused {OK:false Reason:%q}", resp, ReasonArmLaunchUnverified)
+			if want := nack(tc.want); resp != want {
+				t.Errorf("resp = %+v, want %+v", resp, want)
 			}
 			if len(spawn.calls) != 0 {
-				t.Errorf("armSpawn calls = %d, want 0 -- the launch_id shape check must fail closed before the spawn seam", len(spawn.calls))
+				t.Errorf("armSpawn calls = %d, want 0: a refusal never reaches the spawn seam", len(spawn.calls))
 			}
 			if buf.Len() == 0 {
 				t.Error("verbose log is empty, want the reject branch to log")
 			}
-			if id != "" && strings.Contains(buf.String(), id) {
-				t.Errorf("log = %q echoes the rejected launch_id", buf.String())
+			if strings.Contains(resp.Reason, armTestLaunchID) || strings.Contains(buf.String(), armTestLaunchID) {
+				t.Errorf("reply %+v or log %q carries the launch ID", resp, buf.String())
+			}
+		})
+	}
+}
+
+// TestHandleArmRequest_RefusalPrecedence pins which reason wins when a request is
+// wrong in more than one way: the PR, repo and agent checks come before the
+// missing launch identity, and a malformed non-empty pane keeps its own reason
+// whatever the launch_id.
+func TestHandleArmRequest_RefusalPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		req  ipc.ArmRequest
+		want string
+	}{
+		{"malformed pane, valid launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane = "not-a-pane-id" }), ReasonInvalidTmuxPane},
+		{"malformed pane, no launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane, r.LaunchID = "not-a-pane-id", "" }), ReasonInvalidTmuxPane},
+		{"malformed pane, malformed launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane, r.LaunchID = "not-a-pane-id", "__MALFORMED__" }), ReasonInvalidTmuxPane},
+		{"bad PR, no launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.PR, r.LaunchID = "abc", "" }), ReasonInvalidPR},
+		{"bad repo, no launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.Repo, r.LaunchID = "not-owner-repo-shaped", "" }), ReasonInvalidRepo},
+		{"bad agent, no launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.Agent, r.LaunchID = "not-a-real-agent", "" }), ReasonInvalidAgent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
+			d := newTestDaemon(&tmuxtest.MockClient{})
+			d.armSpawn = spawn.spawn
+
+			resp := d.handleArmRequest(tc.req)
+
+			if want := nack(tc.want); resp != want {
+				t.Errorf("resp = %+v, want %+v", resp, want)
+			}
+			if len(spawn.calls) != 0 {
+				t.Errorf("armSpawn calls = %d, want 0: a refusal never reaches the spawn seam", len(spawn.calls))
 			}
 		})
 	}
@@ -270,16 +360,17 @@ func TestHandleArmRequest_IntervalAtBoundsAccepted(t *testing.T) {
 
 // TestHandleArmRequest_InvalidTmuxPaneRejectedWithoutInvokingSpawn covers the
 // container->host trust-boundary crossing TmuxPane makes (#1094 security
-// review): a pane ID that doesn't match tmux's own "%<digits>" grammar must
-// nack without invoking the spawn seam -- a missing "%", a
-// "session:window.pane" form, and an empty string must all be rejected.
+// review): a non-empty pane ID that doesn't match tmux's own "%<digits>" grammar
+// must nack without invoking the spawn seam -- a missing "%" and a
+// "session:window.pane" form must both be rejected. An empty pane has its own
+// reason (TestHandleArmRequest_AbsentIdentityOrPaneRefusedWithItsOwnReason).
 func TestHandleArmRequest_InvalidTmuxPaneRejectedWithoutInvokingSpawn(t *testing.T) {
 	spawn := &recordingArmSpawn{resp: ipc.ArmResponse{OK: true}}
 	d := newTestDaemon(&tmuxtest.MockClient{})
 	d.armSpawn = spawn.spawn
 
 	var reasons []string
-	for _, pane := range []string{"3", "session:window.pane", ""} {
+	for _, pane := range []string{"3", "session:window.pane"} {
 		req := validArmRequest()
 		req.TmuxPane = pane
 		resp := d.handleArmRequest(req)
@@ -376,7 +467,11 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 	badTmuxPane := validArmRequest()
 	badTmuxPane.TmuxPane = "not-a-pane-id"
 	badLaunchID := validArmRequest()
-	badLaunchID.LaunchID = ""
+	badLaunchID.LaunchID = "__MALFORMED__"
+	missingIdentity := validArmRequest()
+	missingIdentity.LaunchID = ""
+	noTmuxPane := validArmRequest()
+	noTmuxPane.TmuxPane = ""
 	// Capability categories (#1215): a codex request whose predicate denies
 	// ci-repair, and a daemon whose predicate was never injected (nil).
 	lacksCapability := validArmRequest()
@@ -389,6 +484,8 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 	intervalReason := d.handleArmRequest(badInterval).Reason
 	tmuxPaneReason := d.handleArmRequest(badTmuxPane).Reason
 	launchIDReason := d.handleArmRequest(badLaunchID).Reason
+	missingIdentityReason := d.handleArmRequest(missingIdentity).Reason
+	noTmuxPaneReason := d.handleArmRequest(noTmuxPane).Reason
 	lacksCapabilityReason := d.handleArmRequest(lacksCapability).Reason
 	d.armCapable = nil
 	capabilityUnavailableReason := d.handleArmRequest(validArmRequest()).Reason
@@ -400,6 +497,9 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 		"interval":  intervalReason,
 		"tmux_pane": tmuxPaneReason,
 		"launch_id": launchIDReason,
+
+		"missing_identity": missingIdentityReason,
+		"no_tmux_pane":     noTmuxPaneReason,
 
 		"lacks_capability":       lacksCapabilityReason,
 		"capability_unavailable": capabilityUnavailableReason,
@@ -424,11 +524,6 @@ func TestHandleArmRequest_ValidationReasonsAreDistinctPerCategory(t *testing.T) 
 // "refused" (never an empty outcome a client would have to guess from), with the
 // stable reason and no generation: nothing was recorded for any of them.
 func TestHandleArmRequest_EveryNackCarriesTheRefusedOutcome(t *testing.T) {
-	edit := func(f func(*ipc.ArmRequest)) ipc.ArmRequest {
-		req := validArmRequest()
-		f(&req)
-		return req
-	}
 	for _, tc := range []struct {
 		name        string
 		req         ipc.ArmRequest
@@ -436,15 +531,17 @@ func TestHandleArmRequest_EveryNackCarriesTheRefusedOutcome(t *testing.T) {
 		defaultSeam bool // use newDaemon's own default armSpawn seam
 		wantReason  string
 	}{
-		{"bad PR", edit(func(r *ipc.ArmRequest) { r.PR = "abc" }), allowArm, false, ReasonInvalidPR},
-		{"bad repo", edit(func(r *ipc.ArmRequest) { r.Repo = "not-owner-repo-shaped" }), allowArm, false, ReasonInvalidRepo},
-		{"bad agent", edit(func(r *ipc.ArmRequest) { r.Agent = "not-a-real-agent" }), allowArm, false, ReasonInvalidAgent},
-		{"disabled agent", edit(func(r *ipc.ArmRequest) { r.Agent = "opencode" }), allowArm, false, ""},
-		{"bad interval", edit(func(r *ipc.ArmRequest) { r.Interval = 0 }), allowArm, false, ReasonInvalidInterval},
-		{"bad tmux pane", edit(func(r *ipc.ArmRequest) { r.TmuxPane = "not-a-pane-id" }), allowArm, false, ReasonInvalidTmuxPane},
-		{"bad launch ID", edit(func(r *ipc.ArmRequest) { r.LaunchID = "" }), allowArm, false, ReasonArmLaunchUnverified},
+		{"bad PR", editedArmRequest(func(r *ipc.ArmRequest) { r.PR = "abc" }), allowArm, false, ReasonInvalidPR},
+		{"bad repo", editedArmRequest(func(r *ipc.ArmRequest) { r.Repo = "not-owner-repo-shaped" }), allowArm, false, ReasonInvalidRepo},
+		{"bad agent", editedArmRequest(func(r *ipc.ArmRequest) { r.Agent = "not-a-real-agent" }), allowArm, false, ReasonInvalidAgent},
+		{"disabled agent", editedArmRequest(func(r *ipc.ArmRequest) { r.Agent = "opencode" }), allowArm, false, ""},
+		{"bad interval", editedArmRequest(func(r *ipc.ArmRequest) { r.Interval = 0 }), allowArm, false, ReasonInvalidInterval},
+		{"bad tmux pane", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane = "not-a-pane-id" }), allowArm, false, ReasonInvalidTmuxPane},
+		{"bad launch ID", editedArmRequest(func(r *ipc.ArmRequest) { r.LaunchID = "__MALFORMED__" }), allowArm, false, ReasonArmLaunchUnverified},
+		{"missing launch identity", editedArmRequest(func(r *ipc.ArmRequest) { r.LaunchID = "" }), allowArm, false, ReasonArmLaunchIdentityMissing},
+		{"no tmux pane", editedArmRequest(func(r *ipc.ArmRequest) { r.TmuxPane = "" }), allowArm, false, ReasonArmNoTmuxPane},
 		{"capability unavailable", validArmRequest(), nil, false, ReasonArmCapabilityUnavailable},
-		{"capability denied", edit(func(r *ipc.ArmRequest) { r.Agent = "codex" }), denyArmCapability("codex", "ci-repair"), false, ""},
+		{"capability denied", editedArmRequest(func(r *ipc.ArmRequest) { r.Agent = "codex" }), denyArmCapability("codex", "ci-repair"), false, ""},
 		{"default seam", validArmRequest(), allowArm, true, ReasonHostRepoResolutionUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

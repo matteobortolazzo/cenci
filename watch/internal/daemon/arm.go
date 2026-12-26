@@ -34,11 +34,21 @@ const (
 	// gate must not forward an unbounded, container-supplied duration to
 	// armSpawn and rely solely on babysit.Run's downstream clamping.
 	ReasonInvalidInterval = "interval must be between 1m and 1h"
-	// ReasonInvalidTmuxPane is returned when the request's TmuxPane does not
-	// match tmux's own pane-id grammar (%<digits>) -- TmuxPane crosses the
-	// container->host trust boundary and must be shape-validated like
-	// PR/Repo/Agent before ever reaching armSpawn.
+	// ReasonInvalidTmuxPane is returned when the request's non-empty TmuxPane
+	// does not match tmux's own pane-id grammar (%<digits>) -- TmuxPane crosses
+	// the container->host trust boundary and must be shape-validated like
+	// PR/Repo/Agent before ever reaching armSpawn. An empty TmuxPane has its own
+	// reason, ReasonArmNoTmuxPane.
 	ReasonInvalidTmuxPane = "tmux pane must match %<digits>"
+	// ReasonArmLaunchIdentityMissing is returned when the request carries no
+	// launch ID at all (#1601): a client older than cenci-watch 2.60.7, or a
+	// launch with no recorded ID. Clients relay it verbatim, so it names the
+	// recovery.
+	ReasonArmLaunchIdentityMissing = "arm request carried no sandbox launch identity; run cenci update on the host, relaunch this sandbox, then arm again"
+	// ReasonArmNoTmuxPane is returned when the request carries a well-formed
+	// launch ID and an empty TmuxPane (#1601). Interim until #1682 admits
+	// paneless arms.
+	ReasonArmNoTmuxPane = "arming from a sandbox terminal with no tmux pane, such as Herdr Core, is not supported yet; run cenci babysit for this PR on the host"
 	// ReasonHostRepoResolutionUnavailable is the default armSpawn seam's
 	// nack reason (#1094 Goal: an interim state strictly better than today,
 	// because the container-side supervisor it replaces never worked).
@@ -105,13 +115,14 @@ const (
 	// conventions as above: plain constants, no host detail, and never the
 	// launch ID.
 
-	// ReasonArmLaunchUnverified is returned for every launch-identity failure,
-	// whichever check failed: a launch_id that fails sandbox.ValidLaunchID
-	// (absent -- an older client or a launch with no recorded ID -- or
-	// malformed), a pane with no well-formed @cenci-launch-id, a pane launch ID
-	// that differs from the request's, a malformed pane read, and a pane whose
-	// @cenci-container or @cenci-runtime fails the sandbox validators. One
-	// reason for all of them tells the caller nothing about which check failed.
+	// ReasonArmLaunchUnverified is returned for every failure to verify a launch
+	// identity the request did carry, whichever check failed: a non-empty
+	// launch_id that fails sandbox.ValidLaunchID, a pane with no well-formed
+	// @cenci-launch-id, a pane launch ID that differs from the request's, a
+	// malformed pane read, and a pane whose @cenci-container or @cenci-runtime
+	// fails the sandbox validators. One reason for all of them tells the caller
+	// nothing about which check failed. An absent launch_id is
+	// ReasonArmLaunchIdentityMissing instead.
 	ReasonArmLaunchUnverified = "arm request could not be matched to its sandbox launch"
 	// ReasonArmSupervisorCapReached is returned when a new (repo, PR) would
 	// exceed armRepoSupervisorCap live supervisors for its repo or
@@ -253,15 +264,26 @@ func (d *Daemon) handleArmRequest(req ipc.ArmRequest) ipc.ArmResponse {
 		d.logArmReject(req, ReasonInvalidInterval)
 		return armRefused(ReasonInvalidInterval)
 	}
-	if !armTmuxPanePattern.MatchString(req.TmuxPane) {
+	// The order of the next four checks decides which reason a request that is
+	// wrong in several ways gets. An empty pane passes this first one: it is
+	// judged last, after the launch identity.
+	if req.TmuxPane != "" && !armTmuxPanePattern.MatchString(req.TmuxPane) {
 		d.logArmReject(req, ReasonInvalidTmuxPane)
 		return armRefused(ReasonInvalidTmuxPane)
+	}
+	if req.LaunchID == "" {
+		d.logArmReject(req, ReasonArmLaunchIdentityMissing)
+		return armRefused(ReasonArmLaunchIdentityMissing)
 	}
 	// The launch ID's shape (#1135), before any tmux, runtime or git call;
 	// armSpawn then matches it against the pane's own recorded ID.
 	if !sandbox.ValidLaunchID(req.LaunchID) {
 		d.logArmReject(req, ReasonArmLaunchUnverified)
 		return armRefused(ReasonArmLaunchUnverified)
+	}
+	if req.TmuxPane == "" {
+		d.logArmReject(req, ReasonArmNoTmuxPane)
+		return armRefused(ReasonArmNoTmuxPane)
 	}
 	// The pane's server socket crosses the same trust boundary as the pane id
 	// (#1431). A rejected value becomes empty -- the daemon's ambient server and
