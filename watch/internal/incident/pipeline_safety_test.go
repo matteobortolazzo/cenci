@@ -1,6 +1,7 @@
 package incident
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -50,6 +51,58 @@ func TestHostGitDoesNotExecuteEmbeddedRepositoryFSMonitor(t *testing.T) {
 				t.Fatalf("fixture did not exercise Git fsmonitor: %v", err)
 			}
 		})
+	}
+}
+
+// configFixture is the repository a git call is meant for and a config file it
+// must not touch. Build it before setting any git variable: gitTest inherits them.
+func configFixture(t *testing.T) (own, other string, otherBytes []byte) {
+	t.Helper()
+	own, otherRepo := t.TempDir(), t.TempDir()
+	gitTest(t, own, "init", "-b", "main")
+	gitTest(t, otherRepo, "init", "-b", "main")
+	other = filepath.Join(otherRepo, ".git", "config")
+	return own, other, readBytes(t, other)
+}
+
+// assertWorktreeWrite writes core.worktree through git for own and checks that
+// only own's config received it.
+func assertWorktreeWrite(t *testing.T, own, other string, otherBytes []byte) {
+	t.Helper()
+	value := t.TempDir()
+	if _, err := git(context.Background(), own, "config", "core.worktree", value); err != nil {
+		t.Fatal(err)
+	}
+	if got := readBytes(t, filepath.Join(own, ".git", "config")); !strings.Contains(string(got), value) {
+		t.Errorf("own config = %q, want core.worktree %q", got, value)
+	}
+	if got := readBytes(t, other); !bytes.Equal(got, otherBytes) {
+		t.Errorf("another repository's config changed to %q", got)
+	}
+}
+
+func TestHostGitIgnoresInheritedRepositoryLocation(t *testing.T) {
+	own, other, otherBytes := configFixture(t)
+	gitDir := filepath.Dir(other)
+	t.Setenv("GIT_DIR", gitDir)
+	t.Setenv("GIT_WORK_TREE", filepath.Dir(gitDir))
+	t.Setenv("GIT_COMMON_DIR", gitDir)
+
+	assertWorktreeWrite(t, own, other, otherBytes)
+}
+
+func TestHostGitIgnoresInheritedConfigFile(t *testing.T) {
+	own, other, otherBytes := configFixture(t)
+	t.Setenv("GIT_CONFIG", other)
+	// Only the exact GIT_CONFIG name is dropped: the host may set these on purpose.
+	t.Setenv("GIT_CONFIG_COUNT", "1")
+	t.Setenv("GIT_CONFIG_KEY_0", "cenci.inherited")
+	t.Setenv("GIT_CONFIG_VALUE_0", "kept")
+
+	assertWorktreeWrite(t, own, other, otherBytes)
+
+	if got, err := git(context.Background(), own, "config", "--get", "cenci.inherited"); err != nil || got != "kept" {
+		t.Errorf("GIT_CONFIG_COUNT setting = %q, %v; want it to reach git", got, err)
 	}
 }
 

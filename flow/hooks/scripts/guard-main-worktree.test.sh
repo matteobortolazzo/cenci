@@ -3737,6 +3737,89 @@ GL_PLAIN="${TEST_ROOT}/gl-plain"
 make_git_repo "${GL_PLAIN}"
 gl_expect "${GL_PLAIN}" 0 'export GIT_DIR=/x' 'git config core.worktree /x'
 
+# ── #2089: further override forms, and a root reported elsewhere ─────
+echo "case: #2089 values through xargs, env -S, long options and --attr-source are blocked"
+gl_expect "${GL_REPO}" 2 'echo /x | xargs git config core.worktree' \
+    'env -S "A=1 GIT_DIR=/x git status"' 'sudo --user me GIT_DIR=/x git status' \
+    'git --attr-source HEAD config core.worktree /x'
+gl_expect "${GL_REPO}" 0 'echo a | xargs git config --get core.worktree' \
+    'env -S "A=1 git log -S core.worktree"' 'git --attr-source HEAD config --get core.worktree'
+
+gl_write() { jq -cn --arg p "$1" '{tool_name: "Write", tool_input: {file_path: $p}}'; }
+
+# gl_elsewhere <repo> <dir> -- a repository whose core.worktree names <dir>.
+gl_elsewhere() {
+    make_git_repo "$1"
+    mkdir -p "$2" "$1/src/nested" "$1/.worktrees/a"
+    git -C "$1" config core.worktree "$2"
+}
+
+# gl_write_blocked <label> <cwd> <path>
+gl_write_blocked() {
+    run_guard "$2" "$(gl_write "$3")"
+    gl_code "$1" policy/main
+}
+
+GL_OUT="${TEST_ROOT}/gl-outside/repo"
+GL_ELSE="${TEST_ROOT}/gl-outside/elsewhere"
+gl_elsewhere "${GL_OUT}" "${GL_ELSE}"
+mkdir -p "${GL_OUT}/.cenci"
+echo '{}' > "${GL_OUT}/.cenci/config.json"
+
+echo "case: #2089 git reports the outside root from the checkout and a subdirectory"
+for gl_dir in "${GL_OUT}" "${GL_OUT}/src/nested"; do
+    if gl_top="$(git -C "${gl_dir}" rev-parse --show-toplevel)" && [[ "${gl_top}" == "${GL_ELSE}" ]]; then
+        pass
+    else
+        fail "#2089 show-toplevel from ${gl_dir}: <${gl_top:-}>"
+    fi
+done
+
+echo "case: #2089 a root reported elsewhere keeps every check on in the checkout"
+gl_expect "${GL_OUT}" 2 'export GIT_DIR=/x'
+gl_expect "${GL_OUT}" 0 'git status'
+gl_write_blocked "#2089 outside root: Write into the checkout" "${GL_OUT}" "${GL_OUT}/f"
+run_guard "${GL_OUT}" "$(gl_json "echo hi > ${GL_OUT}/f")"
+gl_code "#2089 outside root: redirect into the checkout" policy/main
+run_guard "${GL_OUT}" "$(gl_write "${GL_OUT}/.worktrees/a/f")"
+assert_exit "#2089 outside root: Write under .worktrees" 0
+
+echo "case: #2089 the same from a subdirectory"
+gl_expect "${GL_OUT}/src/nested" 2 'export GIT_DIR=/x'
+gl_write_blocked "#2089 subdirectory: Write into the checkout" "${GL_OUT}/src/nested" "${GL_OUT}/f"
+run_guard "${GL_OUT}/src/nested" "$(gl_write "${GL_OUT}/.worktrees/a/f")"
+assert_exit "#2089 subdirectory: Write under .worktrees" 0
+
+echo "case: #2089 an outside root with its own cenci config does not replace the checkout"
+GL_TWO="${TEST_ROOT}/gl-two/repo"
+gl_elsewhere "${GL_TWO}" "${TEST_ROOT}/gl-two/elsewhere"
+mkdir -p "${GL_TWO}/.cenci" "${TEST_ROOT}/gl-two/elsewhere/.cenci"
+echo '{}' > "${GL_TWO}/.cenci/config.json"
+echo '{}' > "${TEST_ROOT}/gl-two/elsewhere/.cenci/config.json"
+gl_write_blocked "#2089 configured outside root: Write into the checkout" "${GL_TWO}" "${GL_TWO}/f"
+run_guard "${GL_TWO}" "$(gl_write "${TEST_ROOT}/gl-two/elsewhere/f")"
+assert_exit "#2089 configured outside root: Write there is out of scope" 0
+
+echo "case: #2089 the legacy config beside .git counts too"
+GL_LEGACY="${TEST_ROOT}/gl-legacy/repo"
+gl_elsewhere "${GL_LEGACY}" "${TEST_ROOT}/gl-legacy/elsewhere"
+mkdir -p "${GL_LEGACY}/.claude"
+echo '{}' > "${GL_LEGACY}/.claude/config.json"
+gl_write_blocked "#2089 legacy config: Write into the checkout" "${GL_LEGACY}" "${GL_LEGACY}/f"
+
+echo "case: #2089 an unconfigured repository with such a key is left alone"
+GL_BARE_KEY="${TEST_ROOT}/gl-plain-key/repo"
+gl_elsewhere "${GL_BARE_KEY}" "${TEST_ROOT}/gl-plain-key/elsewhere"
+gl_expect "${GL_BARE_KEY}" 0 'export GIT_DIR=/x'
+run_guard "${GL_BARE_KEY}" "$(gl_write "${GL_BARE_KEY}/f")"
+assert_exit "#2089 unconfigured with key: Write" 0
+
+echo "case: #2089 an unconfigured repository nested in a configured checkout is left alone"
+GL_NESTED="${GL_REPO}/vendor/nested"
+make_git_repo "${GL_NESTED}"
+run_guard "${GL_NESTED}" "$(gl_write "${GL_NESTED}/f")"
+assert_exit "#2089 nested unconfigured: Write" 0
+
 # ── Summary ──────────────────────────────────────────────────────────
 echo
 echo "passed: ${PASSES}, failed: ${FAILURES} (shell: ${HOOK_SHELL})"

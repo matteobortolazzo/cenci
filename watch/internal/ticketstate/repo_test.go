@@ -158,7 +158,6 @@ func TestResolveLaunchSeparatesAnUnreadableOriginFromAnAbsentOne(t *testing.T) {
 	absent := map[string]func(t *testing.T) string{
 		"no origin remote":  func(t *testing.T) string { return newGitRepo(t, "") },
 		"unparsable origin": func(t *testing.T) string { return newGitRepo(t, "https://github.com/onlyone") },
-		"not a repository":  func(t *testing.T) string { isolateGit(t); return t.TempDir() },
 		"another host":      func(t *testing.T) string { return newGitRepo(t, "https://example.com/acme/widgets.git") },
 	}
 	for name, dir := range absent {
@@ -166,6 +165,24 @@ func TestResolveLaunchSeparatesAnUnreadableOriginFromAnAbsentOne(t *testing.T) {
 			_, _, err := ResolveLaunch(context.Background(), dir(t))
 			if errors.Is(err, ErrOriginUnreadable) {
 				t.Errorf("ResolveLaunch err = %v, want a definite answer, not an unreadable origin", err)
+			}
+		})
+	}
+	// "No repository here or above" has two spellings, the second for a directory on its own mount.
+	noRepository := map[string]func(t *testing.T) string{
+		"not a repository": func(t *testing.T) string { isolateGit(t); return t.TempDir() },
+		"not a repository up to a mount point": func(t *testing.T) string {
+			installShim(t, "git", `echo 'fatal: not a git repository (or any parent up to mount point /mnt)' >&2
+echo 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2
+exit 128`)
+			return t.TempDir()
+		},
+	}
+	for name, dir := range noRepository {
+		t.Run(name, func(t *testing.T) {
+			_, _, err := ResolveLaunch(context.Background(), dir(t))
+			if err == nil || errors.Is(err, ErrOriginUnreadable) {
+				t.Errorf("ResolveLaunch err = %v, want an error that confirms the absence", err)
 			}
 		})
 	}
@@ -273,6 +290,57 @@ func TestResolveLaunchNamesCoreWorktreeWhenOnlyTheLastDirectoryIsMissing(t *test
 	}
 	if !strings.Contains(err.Error(), "core.worktree") || strings.Count(err.Error(), "exit status 128") != 1 {
 		t.Errorf("err = %q, want the cause and the exit status once", err)
+	}
+}
+
+// A .git file naming a missing directory, as a worktree created in the other
+// environment has, is a broken repository and not a confirmed absence.
+func TestResolveLaunchRefusesAWorktreeWhoseGitDirectoryIsMissing(t *testing.T) {
+	_, linked := newLinkedRepo(t, "widgets")
+	pointer := "gitdir: " + filepath.Join(t.TempDir(), "gone") + "\n"
+	if err := os.WriteFile(filepath.Join(linked, ".git"), []byte(pointer), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got, github, err := ResolveLaunch(context.Background(), linked)
+
+	if !errors.Is(err, ErrOriginUnreadable) || github || got != (Identity{}) {
+		t.Fatalf("ResolveLaunch = %+v, %v, %v; want ErrOriginUnreadable and no identity", got, github, err)
+	}
+	// Git's wording differs between versions, so ask the git in use.
+	cmd := exec.Command("git", "-C", linked, "rev-parse", "--show-toplevel")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err == nil {
+		t.Fatal("fixture: git resolved the broken worktree")
+	}
+	want := strings.Join(strings.Fields(stderr.String()), " ")
+	if detail := FailureDetail(err); want == "" || detail != want {
+		t.Errorf("detail = %q, want git's own line %q", detail, want)
+	}
+}
+
+// Both wordings git has for a .git file naming a missing directory, whichever git
+// runs these tests.
+func TestResolveLaunchRefusesBothMissingGitDirectoryWordings(t *testing.T) {
+	for name, line := range map[string]string{
+		"older git": "fatal: not a git repository: /nonexistent-cenci-gitdir",
+		"newer git": "fatal: gitfile does not point to a valid repository: /nonexistent-cenci-checkout/.git",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			installShim(t, "git", "echo "+exectest.ShellQuote(line)+" >&2\nexit 128")
+
+			got, github, err := ResolveLaunch(context.Background(), dir)
+
+			if !errors.Is(err, ErrOriginUnreadable) || github || got != (Identity{}) {
+				t.Fatalf("ResolveLaunch = %+v, %v, %v; want ErrOriginUnreadable and no identity", got, github, err)
+			}
+			if detail := FailureDetail(err); detail != line {
+				t.Errorf("detail = %q, want git's line unmodified %q", detail, line)
+			}
+		})
 	}
 }
 

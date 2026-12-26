@@ -26,6 +26,15 @@ exec 8>&2
 # config and break the host checkout. See bwt_has_git_location_override in
 # lib/bash-write-targets.sh for what it matches and what it does not.
 #
+# Root reported elsewhere (#2089): a leftover core.worktree can make git report
+# a root that does not contain the current directory. Every check then runs on
+# the nearest directory holding a .git entry, if it has a cenci config. So when
+# the key names ANOTHER cenci-configured checkout, writes from this session's
+# checkout into that other checkout's main tree are ALLOWED. Not covered: a key
+# naming a parent of the checkout. The guard is also off from inside a
+# subdirectory the key names (one with no cenci config), and below a stray
+# invalid `.git` directory inside the checkout.
+#
 # TMPDIR widening (#749): several skills follow shell-rules' repo-wide
 # `${TMPDIR:-/tmp}/cenci/<name>-<scope>.md` body-file convention (e.g.
 # refine's `${TMPDIR:-/tmp}/cenci/issue-<number>-<token>-body.md` ticket-body
@@ -207,6 +216,26 @@ esac
 # .claude/config.json is not mistaken for cenci setup.
 LOCATION_ONLY=0
 if ROOT=$(git -C "$(pwd)" rev-parse --show-toplevel 2>/dev/null) && [ -d "$ROOT" ]; then
+  # A reported root that does not contain this directory is replaced by the
+  # checkout around it, when that one is configured (#2089). If the physical
+  # root cannot be read, compare the text: an empty value would match every
+  # directory. The trailing "/" strip makes a root of "/" contain everything.
+  if _cwd=$(pwd -P) && [ -n "$_cwd" ]; then
+    _root=$(cd "$ROOT" 2>/dev/null && pwd -P) || _root=$ROOT
+    [ -n "$_root" ] || _root=$ROOT
+    case "$_cwd/" in
+      "${_root%/}"/*) ;;
+      *)
+        _dir=$_cwd
+        while [ -n "$_dir" ] && [ ! -e "$_dir/.git" ]; do
+          _dir=${_dir%/*}
+        done
+        if [ -n "$_dir" ] && { [ -f "$_dir/.cenci/config.json" ] || [ -f "$_dir/.claude/config.json" ]; }; then
+          ROOT=$_dir
+        fi
+        ;;
+    esac
+  fi
   [ -f "$ROOT/.cenci/config.json" ] || [ -f "$ROOT/.claude/config.json" ] || exit 0
 else
   _dir=$(pwd -P) || exit 0
@@ -444,9 +473,10 @@ elif ! SCOPE_CWD=$(pwd) || [ -z "$SCOPE_CWD" ]; then
 else
   SCOPE_ROOT="$RESOLVED_ROOT"
   # Not `-C "$ROOT"`: this process's cwd is already guaranteed to be inside
-  # the same repo $ROOT was derived from (the earlier `git -C "$(pwd)"
-  # rev-parse --show-toplevel` config-gate call already succeeded from this
-  # same cwd, and nothing in this script changes directory), and
+  # the same repo as $ROOT (the earlier `git -C "$(pwd)" rev-parse
+  # --show-toplevel` config-gate call already succeeded from this same cwd, a
+  # root replaced there is the checkout around this cwd (#2089), and nothing in
+  # this script changes this process's directory), and
   # --git-common-dir's answer does not depend on which subdirectory of the
   # working tree it is run from -- but when its result IS relative, git
   # prints it relative to the CURRENT DIRECTORY, not to $ROOT, so it must be

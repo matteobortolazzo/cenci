@@ -2914,8 +2914,10 @@ bwt_mentions_git_location() (
 #
 # Detects what can leave core.worktree in a shared git config (#2073):
 #   - GIT_DIR=/GIT_WORK_TREE= (and +=) at command position, after a
-#     declaration builtin, or after env;
-#   - a `git config` write of core.worktree. Reads and --unset are allowed.
+#     declaration builtin, after env, or before the command of an env -S
+#     string;
+#   - a `git config` write of core.worktree, also when xargs supplies the
+#     value. Reads and --unset are allowed.
 # Returns 0 found, 1 none. Anything else means the command was not inspected
 # and the caller must block: 3/4/5 as in bwt_check_input, 8 for an awk failure,
 # a scan that ends inside a quote, substitution or unquoted ${ }, a ${ cmd; }
@@ -2928,22 +2930,89 @@ bwt_mentions_git_location() (
 # Accepted residuals: --git-dir/--work-tree flags, script files, eval or
 # `bash -c` text, heredoc text fed to a shell, a substitution inside an
 # unquoted-delimiter heredoc body, read, printf -v or a for-loop variable, a
-# default assignment (`${GIT_DIR:=x}`) followed by export, and names built by
-# expansion or ANSI-C escapes.
+# default assignment (`${GIT_DIR:=x}`) followed by export, names built by
+# expansion or ANSI-C escapes, a `git config` write inside an env -S string,
+# a key supplied through xargs, a value piped to parallel, git --shallow-file
+# before config, and these before an assignment: an argument of `sudo -c` or
+# --login-class, BSD `env -P dir`, an empty variable after env or inside an
+# env -S string, an empty first split string, an escaped tab or newline in an
+# ANSI-C split string, and a split string ending in an option whose argument
+# follows it.
+#
+# Blocked by decision although it is a read: `git config core.worktree` without
+# --get run through xargs (`xargs -I{} git -C {} config core.worktree`).
 bwt_has_git_location_override() {
   bwt_check_input "$1" || return $?
   _bwt_gl=$(LC_ALL=C BWT_CMD="$1" awk '
     # State is kept per substitution depth d: the word being read, and the
     # facts about the simple command it belongs to. cmdpos: the next word can
     # be a command. decl, envm and gitm (1 after git, 2 after config) say which
-    # rules apply. wskip: the next word is an option argument. skip: it is a
-    # redirect target. cread: this git config call writes no value. np, p1 and
-    # p2: its positional words. pe: unquoted ${ } still open in the word. dqpe:
-    # ${ } opened inside the current double-quoted span and still open.
+    # rules apply. wskip: the next word is an option argument. sarg: it is the
+    # string of env -S. xa: xargs runs in this command. skip: it is a redirect
+    # target. cread: this git config call writes no value. np, p1 and p2: its
+    # positional words. pe: unquoted ${ } still open in the word. dqpe: ${ }
+    # opened inside the current double-quoted span and still open.
     function reset_word() { word[d] = ""; has[d] = 0; lit[d] = 1; plain[d] = 0 }
     function new_command() {
       cmdpos[d] = 1; decl[d] = 0; envm[d] = 0; gitm[d] = 0; wrap[d] = ""
       wskip[d] = 0; skip[d] = 0; cread[d] = 0; np[d] = 0; p1[d] = ""; p2[d] = ""
+      sarg[d] = 0; xa[d] = 0
+    }
+    # True when w is a long option of list, or a prefix of one, as getopt reads it.
+    function longopt(w, list) { return w ~ /^--[a-z][a-z0-9-]*$/ && index(list, " " w) }
+    # True when the env option w takes the next word as its argument.
+    function env_takes_arg(w) {
+      return w ~ /^-[i0v]*[uCa]$/ || longopt(w, " --unset --chdir --argv0")
+    }
+    # True when the word w, an option of the wrapper by, takes the next word.
+    function wrapper_takes_arg(by, w) {
+      if (by == "exec") return w == "-a"
+      if (by == "sudo" && longopt(w, sudoopts)) return 1
+      return by ~ /^(sudo|doas)$/ && w ~ /^-[A-Za-z]*[ugCDhprRtTU]$/
+    }
+    # env -S splits its string into words itself. Look for an assignment before
+    # the command those words name. Uses only local state, so the caller goes on
+    # to read the same word as before. Of the escapes only \_ separates words;
+    # \t, \n and the others stay inside one. An escaped backslash is replaced
+    # first, so that the _ after it does not read as a separator.
+    function split_string(s,   a, m, j, k, c, w, inq, inside, arg) {
+      gsub(/\\\\/, "x", s)
+      gsub(/\\_/, " ", s)
+      m = split(s, a, /[ \t\n\r\f\v]+/)
+      inq = ""
+      arg = 0
+      for (j = 1; j <= m; j++) {
+        if (a[j] == "") continue
+        inside = inq
+        w = ""
+        for (k = 1; k <= length(a[j]); k++) {
+          c = substr(a[j], k, 1)
+          if (c == bsl) { k++; w = w substr(a[j], k, 1) }
+          else if (inq == "" && (c == sq || c == dq)) inq = c
+          else if (c == inq) inq = ""
+          else w = w c
+        }
+        if (inside != "") continue
+        if (arg) { arg = 0; continue }
+        if (w ~ /^-/) { arg = env_takes_arg(w); continue }
+        if (w ~ name) { found = 1; return }
+        if (!index(w, "=")) return
+      }
+    }
+    # -S alone, in a cluster such as -iS, with attached text, or --split-string
+    # and its prefixes.
+    function env_split_option(w,   eq, opt) {
+      if (match(w, /^-[i0v]*S/)) {
+        if (length(w) > RLENGTH) split_string(substr(w, RLENGTH + 1))
+        else sarg[d] = 1
+        return
+      }
+      eq = index(w, "=")
+      opt = eq ? substr(w, 1, eq - 1) : w
+      if (longopt(opt, " --split-string")) {
+        if (eq) split_string(substr(w, eq + 1))
+        else sarg[d] = 1
+      }
     }
     function open_ctx(x) { d++; closer[d] = x; q[d] = 0; pe[d] = 0; dqpe[d] = 0; incase[d] = 0; reset_word(); new_command() }
     function close_ctx(   t) {
@@ -2974,6 +3043,8 @@ bwt_has_git_location_override() {
         key = p1[d]
         need = 2
         if (key == "set") { key = p2[d]; need = 3 }
+        # xargs appends the value, so the command text is one word short.
+        if (xa[d]) need--
         if (np[d] >= need && tolower(key) == "core.worktree") found = 1
       }
       new_command()
@@ -2981,10 +3052,13 @@ bwt_has_git_location_override() {
     function take(w,   base, key) {
       base = w
       sub(/.*\//, "", base)
+      if (base == "xargs") xa[d] = 1
       if (envm[d]) {
         if (wskip[d]) { wskip[d] = 0; return }
+        if (sarg[d]) { sarg[d] = 0; split_string(w) }
         if (w ~ /^-/) {
-          if (w ~ /^(-[i0v]*[uCa]|--unset|--chdir|--argv0)$/) wskip[d] = 1
+          env_split_option(w)
+          if (env_takes_arg(w)) wskip[d] = 1
           return
         }
         if (w ~ name) { found = 1; return }
@@ -2995,7 +3069,7 @@ bwt_has_git_location_override() {
       if (decl[d]) { if (w ~ name) found = 1; return }
       if (gitm[d] == 1) {
         if (wskip[d]) { wskip[d] = 0; return }
-        if (w ~ /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env)$/) wskip[d] = 1
+        if (w ~ /^(-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source)$/) wskip[d] = 1
         else if (w !~ /^-/) gitm[d] = (w == "config") ? 2 : 0
         return
       }
@@ -3009,7 +3083,7 @@ bwt_has_git_location_override() {
         }
         # -f or -t last in a short bundle, or a long option or its prefix,
         # takes the next word. In -tint the argument is attached.
-        else if (w ~ /^-[^-ft]*[ft]$/ || (w ~ /^--[a-z]+$/ && index(argopts, " " w))) wskip[d] = 1
+        else if (w ~ /^-[^-ft]*[ft]$/ || longopt(w, argopts)) wskip[d] = 1
         else if (w !~ /^-/) {
           np[d]++
           if (np[d] == 1) p1[d] = w
@@ -3026,7 +3100,7 @@ bwt_has_git_location_override() {
         if (lit[d] && w ~ /^(if|then|elif|else|while|until|do|!|[{]|coproc)$/) return
         if (base ~ /^(command|builtin|exec|time|nohup|sudo|doas)$/) { wrap[d] = base; return }
         if (wrap[d] != "" && w ~ /^-/) {
-          if ((wrap[d] ~ /^(sudo|doas)$/ && w ~ /^-[A-Za-z]*[ugCDhprRtTU]$/) || (wrap[d] == "exec" && w == "-a")) wskip[d] = 1
+          if (wrapper_takes_arg(wrap[d], w)) wskip[d] = 1
           return
         }
         cmdpos[d] = 0
@@ -3074,6 +3148,8 @@ bwt_has_git_location_override() {
       nl = sprintf("%c", 10)
       name = "^(GIT_DIR|GIT_WORK_TREE)[+]?="
       argopts = " --file --blob --type --default --comment --value --url"
+      # --login-class stays out: the flag --login is a prefix of it.
+      sudoopts = " --user --group --close-from --chdir --host --prompt --chroot --role --type --other-user --command-timeout"
       cmd = ENVIRON["BWT_CMD"]
       n = length(cmd)
       found = 0

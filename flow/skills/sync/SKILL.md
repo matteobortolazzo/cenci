@@ -6,7 +6,7 @@ argument-hint: [additional context]
 user-invocable: true
 disable-model-invocation: true
 model: haiku
-allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bash(git add:*), Bash(git commit:*), Bash(git fetch:*), Bash(git checkout:*), Bash(git pull --ff-only:*), Bash(git branch -v:*), Bash(git branch -D:*), Bash(git worktree list:*), Bash(git worktree prune:*), Bash(git worktree remove:*), Bash(git -C:*)
+allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bash(git add:*), Bash(git commit:*), Bash(git fetch:*), Bash(git checkout:*), Bash(git pull --ff-only:*), Bash(git branch -v:*), Bash(git branch -D:*), Bash(git worktree list:*), Bash(git worktree remove:*), Bash(git -C:*)
 ---
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `sync/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
@@ -66,7 +66,15 @@ If `pull --ff-only` fails (local main has diverged), **stop and warn the user** 
 
 ### Step 3: Rebase active worktrees
 
+First list the registered worktrees, as its own Bash call, and keep the output in context:
+```bash
+git worktree list
+```
+
 For each non-main worktree (skip any marked `[gone]` in `git branch -v`):
+
+Skip a worktree that this output marks `prunable` before running any check below:
+record it as skipped because it is prunable, not as a detached HEAD.
 
 1. **Check for detached HEAD** — skip if detached:
    ```bash
@@ -90,15 +98,14 @@ For each non-main worktree (skip any marked `[gone]` in `git branch -v`):
    git -C <worktree-path> rebase --abort
    ```
 
-Track results for the report: which worktrees were rebased, skipped (dirty/detached), or had conflicts.
+Track results for the report: which worktrees were rebased, skipped (dirty/detached/prunable), or had conflicts.
 
-### Step 4: Prune stale worktrees
+### Step 4: List prunable worktrees
 
-```bash
-git worktree prune
-```
+Note the paths of the worktrees that `git worktree list` marks `prunable`, using the output from Step 3 (run that command now if Step 3 was skipped).
 
-This removes worktree entries whose directories no longer exist on disk.
+They stay registered, because git cannot tell a deleted worktree from one created in the other environment (host or sandbox).
+Never prune them, and never remove them or their branches.
 
 ### Step 5: Clean up gone branches
 
@@ -113,6 +120,9 @@ Run `git worktree list` once as its own Bash call and keep its output in context
 ```bash
 git worktree list
 ```
+
+A `[gone]` branch whose worktree is marked `prunable` keeps both its worktree entry and its branch.
+Skip the removal and the branch deletion for it. This rule wins over the removal steps below.
 
 For each branch marked `[gone]`:
 1. Match the branch name against that captured output in reasoning (no further shell
@@ -131,9 +141,10 @@ For each branch marked `[gone]`:
 
 Summarize what was done:
 - Current main commit (short hash + subject)
-- Rebase results: which worktrees were rebased successfully, which were skipped (dirty/detached), which had conflicts
+- Rebase results: which worktrees were rebased successfully, which were skipped (dirty/detached/prunable), which had conflicts
 - Number of branches cleaned up (list them)
 - Number of worktrees removed (list paths)
+- Prunable worktrees left registered (list paths). A person can run `git worktree prune` after checking that none of them belongs to the other environment
 - Any remaining worktrees (`git worktree list`)
 
 If nothing needed cleaning or rebasing, say so.

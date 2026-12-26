@@ -52,8 +52,53 @@ done
 
 STEP1="$(section "${SKILL}" '### Step 1: Check for uncommitted work')" || fail "Step 1 section not found in SKILL.md"
 STEP3="$(section "${SKILL}" '### Step 3: Rebase active worktrees')" || fail "Step 3 section not found in SKILL.md"
+STEP4="$(section "${SKILL}" '### Step 4: List prunable worktrees')" || fail "Step 4 section not found in SKILL.md"
 STEP5="$(section "${SKILL}" '### Step 5: Clean up gone branches')" || fail "Step 5 section not found in SKILL.md"
+STEP6="$(section "${SKILL}" '### Step 6: Report')" || fail "Step 6 section not found in SKILL.md"
 CODEX_TEXT="$(cat "${CODEX}")" || fail "codex.md unreadable"
+
+# fenced <file> -- every line inside a ``` or ~~~ fence, whatever its indentation
+# or language tag, with backslash continuations joined.
+fenced() {
+  awk '/^[[:space:]]*(```|~~~)/ { on = !on; next }
+       !on { next }
+       /\\$/ { held = held substr($0, 1, length($0) - 1); next }
+       { print held $0; held = "" }' "$1"
+}
+
+# A fenced "git ... worktree prune", whatever options sit between the words.
+PRUNE_COMMAND='(^|[^[:alnum:]_.-])git([[:space:]].*)?[[:space:]]worktree[[:space:]]+prune([^[:alnum:]_-]|$)'
+
+assert_no_prune_command() {
+  local file="$1" label="$2" lines
+  lines="$(fenced "${file}")" || { fail "${label}: fences unreadable"; return; }
+  grep -qE -- "${PRUNE_COMMAND}" <<<"${lines}"
+  [[ $? -eq 1 ]] || fail "${label}: has a fenced git worktree prune command"
+}
+
+# A grant is a glob over the command line, ":*" being a trailing wildcard. It
+# covers a prune if it matches one as written, or once its git options are dropped.
+assert_no_prune_grant() {
+  local file="$1" label="$2" grants grant inner bare command
+  grants="$(grep -oE 'Bash\([^)]*\)' "${file}")"
+  [[ $? -le 1 ]] || { fail "${label}: grants unreadable"; return; }
+  while IFS= read -r grant; do
+    # The rebase step needs this grant. It also covers "git -C <dir> worktree
+    # prune", which only the prose rule and the fenced-command check hold back.
+    [[ -n "${grant}" && "${grant}" != 'Bash(git -C:*)' ]] || continue
+    inner="${grant#Bash(}"
+    inner="${inner%)}"
+    inner="${inner/%:\*/*}"
+    bare="$(sed -E 's/[[:space:]]+(-[Cc][[:space:]]+[^[:space:]*]+|--[a-z-]+=[^[:space:]*]+)//g' <<<"${inner}")" || bare='*'
+    for command in 'git worktree prune' 'git -C x worktree prune' 'git --git-dir=y worktree prune' 'git -c k=v worktree prune'; do
+      # Unquoted right-hand sides: the grant is the pattern.
+      if [[ "${inner}" == *'worktree prune'* || "${command}" == ${inner} || "${command}" == ${bare} ]]; then
+        fail "${label}: ${grant} covers git worktree prune"
+        break
+      fi
+    done
+  done <<<"${grants}"
+}
 
 # --- 1. Branch deletion only for [gone] branches -----------------------------
 assert_contains "${STEP5:-}" 'List branches whose remote tracking branch has been deleted (marked `[gone]`):' "gone: Step 5 lists [gone] branches"
@@ -86,6 +131,27 @@ assert_contains "${STEP1:-}" '- **Commit** — commit the changes on the current
 # --- Codex procedure: its own summary of the same guards ---------------------
 assert_contains "${CODEX_TEXT:-}" 'rebase active feature worktrees without destructive' "codex: no destructive reset during rebase"
 assert_contains "${CODEX_TEXT:-}" 'prune only merged branches' "codex: prune only merged branches"
+assert_before "${CODEX_TEXT:-}" 'prune only merged branches' 'Never run `git worktree prune`, and never remove a worktree marked `prunable` or its branch.' "codex: never prune or remove a prunable worktree"
+
+# --- 5. Prunable worktrees are never pruned or removed (#2089) ---------------
+# git cannot tell a deleted worktree from one created in the other environment.
+assert_contains "$(fenced "${SKILL}")" 'git worktree remove' "prune: fenced blocks were extracted"
+assert_no_prune_command "${SKILL}" "prune: SKILL.md"
+assert_no_prune_command "${CODEX}" "prune: codex.md"
+assert_no_prune_grant "${SKILL}" "prune: SKILL.md"
+assert_no_prune_grant "${CODEX}" "prune: codex.md"
+
+assert_before "${STEP3:-}" 'git worktree list' 'Skip a worktree that this output marks `prunable`' "rebase: list precedes the prunable skip"
+assert_before "${STEP3:-}" 'Skip a worktree that this output marks `prunable`' '1. **Check for detached HEAD**' "rebase: prunable skip precedes the detached-HEAD check"
+assert_contains "${STEP3:-}" 'record it as skipped because it is prunable, not as a detached HEAD.' "rebase: prunable skip reason"
+
+assert_contains "${STEP4:-}" 'worktrees that `git worktree list` marks `prunable`' "list: names the prunable worktrees"
+assert_contains "${STEP4:-}" 'They stay registered, because git cannot tell a deleted worktree from one created in the other environment (host or sandbox).' "list: stays registered, with the reason"
+
+assert_before "${STEP5:-}" 'A `[gone]` branch whose worktree is marked `prunable` keeps both its worktree entry and its branch.' 'git worktree remove <worktree-path>' "gone: prunable rule precedes remove"
+assert_contains "${STEP5:-}" 'This rule wins over the removal steps below.' "gone: prunable rule precedence"
+
+assert_contains "${STEP6:-}" 'Prunable worktrees left registered (list paths)' "report: prunable worktrees by path"
 
 if (( failures > 0 )); then
   echo "sync contract: ${failures} failure(s)" >&2

@@ -333,7 +333,6 @@ Bash(git pull --ff-only:*)
 Bash(git branch -v:*)
 Bash(git branch -D:*)
 Bash(git worktree list:*)
-Bash(git worktree prune:*)
 Bash(git worktree remove:*)
 Bash(git -C:*)'
   check_bash_grant_set "${sync_path}" "${SYNC_EXPECTED_GRANTS}" "skills/sync/SKILL.md"
@@ -349,7 +348,7 @@ Bash(git -C:*)'
   while IFS= read -r cmd; do
     [[ -n "${cmd}" ]] || continue
     case "${cmd}" in
-      "git status"*|"git stash"*|"git add"*|"git commit"*|"git fetch"*|"git checkout"*|"git pull --ff-only"*|"git branch -v"*|"git branch -D"*|"git worktree list"*|"git worktree prune"*|"git worktree remove"*|"git -C"*) ;;
+      "git status"*|"git stash"*|"git add"*|"git commit"*|"git fetch"*|"git checkout"*|"git pull --ff-only"*|"git branch -v"*|"git branch -D"*|"git worktree list"*|"git worktree remove"*|"git -C"*) ;;
       *) fail "skills/sync/SKILL.md: ungranted git invocation: [${cmd}]" ;;
     esac
   done < <(extract_bash_fences "${sync_path}" | grep -oE '\bgit [A-Za-z-]+( [A-Za-z-]+){0,2}' | LC_ALL=C sort -u)

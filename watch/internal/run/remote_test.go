@@ -2184,12 +2184,30 @@ func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
 			t.Setenv("PATH", h.bin)
 		}
 	}
+	// realGit marks a detail that is whatever the git in use prints: its wording
+	// differs between versions.
+	const realGit = "<real git>"
 	for _, tc := range []struct {
 		name        string
 		breakOrigin func(t *testing.T, h *herdrWorld)
-		// detail is what follows the fixed message: git's root-lookup stderr only.
+		// detail is what follows the fixed message: git's root-lookup stderr only,
+		// unmodified, so it may name the checkout ("<dir>").
 		detail string
 	}{
+		{"git directory missing", func(t *testing.T, h *herdrWorld) {
+			dotGit := filepath.Join(h.dir, ".git")
+			if err := os.RemoveAll(dotGit); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dotGit, []byte("gitdir: /nonexistent-cenci-gitdir\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, realGit},
+		{"git directory missing, older wording", onlyGit("#!/bin/sh\necho 'fatal: not a git repository: /nonexistent-cenci-gitdir' >&2\nexit 128\n"),
+			": fatal: not a git repository: /nonexistent-cenci-gitdir"},
+		// $2 is the directory of "git -C <dir>".
+		{"git directory missing, newer wording", onlyGit("#!/bin/sh\necho \"fatal: gitfile does not point to a valid repository: $2/.git\" >&2\nexit 128\n"),
+			": fatal: gitfile does not point to a valid repository: <dir>/.git"},
 		{"git cannot start", onlyGit("#!/nonexistent/interpreter\n"), ""},
 		{"git not installed", onlyGit(""), ""},
 		{"git killed by a signal", onlyGit("#!/bin/sh\nkill -9 $$\n"), ""},
@@ -2204,13 +2222,28 @@ func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
 				h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
 				h.ordinary = true
 				tc.breakOrigin(t, h)
+				detail := strings.ReplaceAll(tc.detail, "<dir>", h.dir)
+				if detail == realGit {
+					cmd := exec.Command("git", "-C", h.dir, "rev-parse", "--show-toplevel")
+					cmd.Env = append(os.Environ(), "LC_ALL=C")
+					var stderr strings.Builder
+					cmd.Stderr = &stderr
+					if err := cmd.Run(); err == nil || stderr.Len() == 0 {
+						t.Fatalf("fixture: git = %v, stderr %q, want a failure with a diagnostic", err, stderr.String())
+					}
+					detail = ": " + strings.Join(strings.Fields(stderr.String()), " ")
+				}
 
 				_, err := h.run(func(o *Opts) { o.DryRun = dryRun })
 
-				if !errors.Is(err, errTrackingOrigin) || errors.Is(err, ErrWindowSpawned) || strings.Contains(err.Error(), h.dir) {
+				if !errors.Is(err, errTrackingOrigin) || errors.Is(err, ErrWindowSpawned) || strings.Contains(errTrackingOrigin.Error(), h.dir) {
 					t.Fatalf("RunResult err = %v, want the fixed, path-free pre-spawn failure %q", err, errTrackingOrigin)
 				}
-				if want := errTrackingOrigin.Error() + tc.detail; err.Error() != want {
+				// Only git's own line may name the checkout.
+				if !strings.Contains(detail, h.dir) && strings.Contains(err.Error(), h.dir) {
+					t.Errorf("RunResult err = %q names the checkout", err)
+				}
+				if want := errTrackingOrigin.Error() + detail; err.Error() != want {
 					t.Errorf("RunResult err = %q, want exactly %q", err, want)
 				}
 				if calls := h.calls(); len(calls) != 0 || h.out.Len() != 0 {
