@@ -873,7 +873,9 @@ the fast path:
   matched as a case-insensitive substring with no semantic parsing, so even a negated
   mention holds the plan for you;
 - size estimate is not `L` unless the planner's `### Split Recommendation` is a
-  well-formed `None — <rationale>`, and there's no real split recommendation;
+  well-formed `None — <rationale>`, and there's no real split recommendation. That exception is
+  only the planning session's own test: `cenci` holds every `L` lean plan, a reasoned no-split
+  verdict included, so each one needs `cenci dispatch approve <id>`;
 - no `awaiting-input` draft already on disk for the ticket.
 
 Anything inconclusive — an unreadable `.plans/` directory, a malformed config —
@@ -883,6 +885,22 @@ comment asking for a plan review does not hold the plan. The draft check reads t
 matter of each matching plan file, so `status: awaiting-input` quoted in copied comments is
 not a draft.
 
+**The pipeline records the verdict itself.** `cenci pipeline plan <id> --authorization <kind>`,
+for every kind but `held`, judges the exact plan bytes it binds. The plan's front matter never
+promotes it, and the kind the session requests selects which checks run. An ineligible plan is recorded `held` with the computed reason: the call exits 0
+with `decision: held`, and you release it with `cenci dispatch approve <id>`. `lean` and
+`lean-decided` get the open-question, sensitive-path, destructive-signal, size, draft, attended
+and autonomy checks, so a plan you chose to `Proceed as a single PR` with is still held when it
+is `L` or still recommends a split. `lean-resumed` gets the two backstops.
+`trivial` gets only a well-formed size estimate and the escalation check. Every kind also
+requires a well-formed plan structure: closed front matter with no `#` line, no open fence, and
+exactly one each of `## Ticket Details`, `## Implementation Plan` and `## Architectural
+Context`. The policy is read
+from the confirmed tip of the default branch, so a tip that cannot be confirmed or read holds
+`inconclusive` for lean and resumed plans, and a transient network failure needs your release.
+Until the planning skills read `decision: held` (#1847), an attended `plan --approve` can still
+continue a plan the pipeline held. Details: [Plan authorization](../watch/README.md#plan-authorization).
+
 **A resumed plan gets the same backstops.** The two deterministic checks in the list above,
 the sensitive-path check and the destructive-operation check, are not only for a fresh plan.
 They also run over the finalized plan when planning resumes from an answered draft and when a
@@ -890,14 +908,15 @@ dispatched session finalizes a plan from an answer you gave in its pane, before 
 authorization is recorded. Both use the same pattern sets and section rules as the fresh
 path. A plan that matches either is saved as held (`approval: pending-human`, or
 `approval: lean-decided` when it carries a planner decision), with its reason, and waits for
-you exactly like a fresh held plan; a plan that matches neither is recorded `lean-resumed` or
-`lean-decided` as before. A resumed plan missing `### Risks` is held with `destructive-signal`
+you exactly like a fresh held plan; a plan that matches neither is requested as `lean-resumed`
+or `lean-decided` as before, and recorded so only when the pipeline's verdict agrees
+(`lean-decided` also gets the size check, so an `L` plan is held). A resumed plan missing `### Risks` is held with `destructive-signal`
 and the location `### Risks`, recorded with the pattern `missing heading`. The stop report of
 a held resumed plan lists the matches. **Your answer to the stop question is not plan
 approval:** it only lets planning finish, and nothing you post on the ticket or type into
 the pane releases a held plan; only `cenci dispatch approve <id>` or your own attended
-launch of the plan does. Once a resumed plan is held, an unattended retry of
-`--authorization lean-resumed` for the same bytes is refused by the existing downgrade rule.
+launch of the plan does. Once a resumed plan is held, a retry of
+`--authorization lean-resumed` for the same bytes returns the held record unchanged.
 
 **Narrowing the sensitive-path set.** The built-in sensitive-path set is deliberately broad,
 and `security.sensitivePaths` can only add to it. A repo whose own vocabulary collides with

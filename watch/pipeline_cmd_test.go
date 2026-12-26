@@ -14,9 +14,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -34,6 +37,7 @@ type pipelineContract struct {
 	Artifacts   []string `json:"artifacts"`
 	Warnings    []string `json:"warnings"`
 	Errors      []string `json:"errors"`
+	Decision    string   `json:"decision"`
 }
 
 // writeFakeGh writes a fake `gh` to dir. When invoked as `gh issue view
@@ -68,7 +72,9 @@ func writeFakeGh(t *testing.T, dir string, notFound bool) {
 // The attended posture is stripped for the same reason (#1464): the sandbox
 // also sets CENCI_ATTENDED=0 ambiently, and `plan --approve` now reads it, so
 // the baseline here is a human at the keyboard. A test that wants the
-// unattended posture passes it through pipelineEnvWith.
+// unattended posture passes it through pipelineEnvWith. An autonomous `plan
+// --authorization` queries planning.attended when the variable is absent
+// (#1846), so a test leaving it absent there isolates XDG_CONFIG_HOME.
 func pipelineEnv(fakeDir string) []string {
 	return pipelineEnvWith(fakeDir)
 }
@@ -924,25 +930,347 @@ func TestPipelineAuthorization_UsageLineNamesTheFlag(t *testing.T) {
 	}
 }
 
-func TestPipelineAuthorization_EachKindIsRecordedBoundToThePlanHash(t *testing.T) {
-	for _, kind := range []string{"held", "lean", "trivial", "lean-resumed", "lean-decided"} {
-		t.Run(kind, func(t *testing.T) {
-			fakeDir := t.TempDir()
-			writeFakeGh(t, fakeDir, false)
-			stateDir := t.TempDir()
-			planRepo := planRepoForCLITest(t)
+// -- computed eligibility verdict (#1846) -------------------------------------
 
-			cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "prepare", "42")
-			c := cliStep(t, fakeDir, []string{unattendedEnv}, stateDir, planRepo, "plan", "42", "--authorization", kind)
-			if c.State != "waiting_for_plan_approval" {
-				t.Errorf("state = %q, want waiting_for_plan_approval", c.State)
+// tipPlanBody is eligible under every rule set.
+const tipPlanBody = "## Ticket Details\nTicket body.\n## Implementation Plan\n### Summary\nShort.\n" +
+	"### Files to Modify\n- `watch/internal/foo.go` — change\n### Files to Create\n- `docs/readme.md` — new\n" +
+	"### Implementation Order\n1. Do it.\n### Size Check\nVerdict: within\n### Size Estimate: S\nBound: 10 files\n" +
+	"### Split Recommendation\nNone.\n### Risks\n- none\n### Open Questions\nNone.\n## Architectural Context\nPatterns.\n"
+
+var sensitivePlanBody = strings.Replace(tipPlanBody, "watch/internal/foo.go", "src/auth/login.go", 1)
+
+// tipRepo is ticket 42's plan repo as the policy read needs it: a clone of a
+// file:// origin named o/r whose main tip commits a lean config, a fake `gh`
+// that logs every call, and an isolated XDG_CONFIG_HOME.
+type tipRepo struct{ repo, fakeDir, stateDir, configHome string }
+
+func newTipRepo(t *testing.T) tipRepo {
+	t.Helper()
+	// Not t.TempDir: its test-name characters do not belong in a file:// URL.
+	root, err := os.MkdirTemp("", "cenci-tip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	r := tipRepo{repo: filepath.Join(root, "clone"), fakeDir: t.TempDir(), stateDir: t.TempDir(), configHome: t.TempDir()}
+	bare := filepath.Join(root, "o", "r.git")
+	runGit(t, root, "init", "-q", "--bare", "-b", "main", bare)
+	runGit(t, root, "clone", "-q", "file://"+bare, r.repo)
+	writeTestFile(t, filepath.Join(r.repo, ".cenci", "config.json"), `{"planning":{"autonomy":"lean"}}`)
+	runGit(t, r.repo, "add", ".cenci/config.json")
+	runGit(t, r.repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "policy")
+	runGit(t, r.repo, "push", "-q", "origin", "HEAD:main")
+	exectest.WriteExecutable(t, filepath.Join(r.fakeDir, "gh"), "#!/bin/sh\necho \"$*\" >> \"$0.log\"\n"+
+		"case \"$1 $2\" in\n'api repos/o/r') echo '{\"default_branch\":\"main\"}' ;;\n"+
+		"'issue view') echo '{\"number\":42,\"title\":\"Change\",\"state\":\"OPEN\"}' ;;\n*) exit 1 ;;\nesac\n")
+	r.writePlan(t, "42-add-thing.md", "status: planned", tipPlanBody)
+	return r
+}
+
+func writeTestFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// writePlan writes .plans/<name>; front holds the status line and any extra
+// front-matter lines.
+func (r tipRepo) writePlan(t *testing.T, name, front, body string) {
+	t.Helper()
+	writeTestFile(t, filepath.Join(r.repo, ".plans", name), "---\nversion: 1\nmode: ticket\nticketId: 42\nticketTitle: \"Some ticket\"\n"+
+		"slug: add-thing\nisChild: false\nisLastChild: false\nparentId: null\ncreatedAt: 2026-07-20T20:00:00Z\n"+
+		front+"\nplanCommitSha: deadbeefdeadbeefdeadbeefdeadbeefdeadbeef\nstalenessPaths: watch\n---\n"+body)
+}
+
+// run is one `cenci pipeline` call; env is added on top of the isolated config.
+func (r tipRepo) run(t *testing.T, env []string, args ...string) (c pipelineContract, stderr string, code int) {
+	t.Helper()
+	full := append(append([]string{"pipeline"}, args...), "--state-dir", r.stateDir, "--repo", r.repo)
+	cmd := exec.Command(binaryPath, full...)
+	cmd.Env = pipelineEnvWith(r.fakeDir, append([]string{"XDG_CONFIG_HOME=" + r.configHome}, env...)...)
+	var out, errOut strings.Builder
+	cmd.Stdout, cmd.Stderr = &out, &errOut
+	if err := cmd.Run(); err != nil {
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("pipeline %v: %v", args, err)
+		}
+		code = exitErr.ExitCode()
+	}
+	if err := json.Unmarshal([]byte(out.String()), &c); err != nil {
+		t.Fatalf("pipeline %v: stdout is not the JSON contract: %v\n%q %q", args, err, out.String(), errOut.String())
+	}
+	return c, errOut.String(), code
+}
+
+func (r tipRepo) step(t *testing.T, env []string, args ...string) pipelineContract {
+	t.Helper()
+	c, _, code := r.run(t, env, args...)
+	if code != 0 {
+		t.Fatalf("%v: exit = %d, want 0 (errors %v)", args, code, c.Errors)
+	}
+	return c
+}
+
+func (r tipRepo) policyReads(t *testing.T) int {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(r.fakeDir, "gh.log"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return strings.Count(string(b), "api repos/o/r")
+}
+
+// assertVerdict checks an autonomous request's structured result against the
+// stored record: want is the hold codes, nil for an eligible plan.
+func (r tipRepo) assertVerdict(t *testing.T, c pipelineContract, kind string, want []string) {
+	t.Helper()
+	if want != nil {
+		kind = "held"
+	}
+	auth := cliAuthorization(t, r.stateDir)
+	if c.Decision != kind || auth["kind"] != kind || auth["planSha256"] != cliPlanHash(t, r.repo) {
+		t.Fatalf("decision = %q, authorization = %v, want %s bound to the plan hash", c.Decision, auth, kind)
+	}
+	if _, has := auth["source"]; has {
+		t.Errorf("authorization = %v, want no source on a non-human kind", auth)
+	}
+	raw := cliRawAuthorization(t, r.stateDir)
+	var rec struct {
+		Reason pipeline.HoldReason `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+		t.Fatalf("decode reason of %s: %v", raw, err)
+	}
+	reason := rec.Reason
+	var codes []string
+	for _, cond := range reason {
+		codes = append(codes, string(cond.Code))
+	}
+	if !slices.Equal(codes, want) {
+		t.Errorf("hold codes = %v, want %v", codes, want)
+	}
+	release := "run `cenci dispatch approve 42` from an attended session"
+	if want == nil {
+		if slices.Contains(c.NextActions, release) {
+			t.Errorf("next_actions = %q, want the stage's default actions", c.NextActions)
+		}
+		return
+	}
+	if !slices.Equal(c.NextActions, []string{release}) {
+		t.Errorf("next_actions = %q, want only %q", c.NextActions, release)
+	}
+	if !slices.ContainsFunc(c.Warnings, func(w string) bool { return strings.Contains(w, pipeline.HoldFull(reason)) }) {
+		t.Errorf("warnings = %v, want one carrying %q", c.Warnings, pipeline.HoldFull(reason))
+	}
+}
+
+func TestPipelinePlanAuthorization_ResolvesAttendedInStepBOrder(t *testing.T) {
+	const (
+		on        = `{"planning":{"attended":true}}`
+		malformed = `{"planning":{"attended":"zz-yes"}}`
+		queryWarn = "cenci pipeline: planning.attended query failed; treating the session as not attended\n"
+	)
+	for _, tc := range []struct {
+		name     string
+		env      []string
+		config   string
+		attended bool
+		stderr   string
+	}{
+		{"CENCI_ATTENDED=1", []string{attendedEnv}, "", true, ""},
+		// A query of this config would print the warning.
+		{"CENCI_ATTENDED=0 makes no query", []string{unattendedEnv}, malformed, false, ""},
+		{"CENCI_ATTENDED=0 from host config", []string{unattendedEnv, pipeline.AttendedOriginEnv + "=host-config"}, on, false, ""},
+		{"absent, switched on", nil, on, true, ""},
+		{"absent, no config", nil, "", false, ""},
+		{"absent, query fails", nil, malformed, false, queryWarn},
+		{"set but empty", []string{pipeline.AttendedEnv + "="}, on, false, ""},
+		{"any other value", []string{pipeline.AttendedEnv + "=yes"}, on, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTipRepo(t)
+			if tc.config != "" {
+				writeTestFile(t, filepath.Join(r.configHome, "cenci", "config.json"), tc.config)
 			}
-			auth := cliAuthorization(t, stateDir)
-			if auth["kind"] != kind || auth["planSha256"] != cliPlanHash(t, planRepo) {
-				t.Errorf("authorization = %v, want kind %s bound to the plan's SHA-256", auth, kind)
+			r.step(t, tc.env, "prepare", "42")
+
+			c, stderr, code := r.run(t, tc.env, "plan", "42", "--authorization", "lean")
+			if code != 0 || stderr != tc.stderr {
+				t.Fatalf("exit = %d stderr = %q, want 0 and %q", code, stderr, tc.stderr)
 			}
-			if _, has := auth["source"]; has {
-				t.Errorf("authorization = %v, want no source on a non-human kind", auth)
+			var want []string
+			if tc.attended {
+				want = []string{"attended"}
+			}
+			r.assertVerdict(t, c, "lean", want)
+		})
+	}
+}
+
+// One stderr line names a failed policy read, never the configured value; an
+// absent security.sensitivePaths is an ok read and prints nothing.
+func TestPipelinePlanAuthorization_NamesAFailedPolicyRead(t *testing.T) {
+	const notArray = " policy read is malformed: "
+	for _, tc := range []struct {
+		name, security, stderr string
+		want                   []string
+	}{
+		{name: "absent sensitivePaths", security: `{}`},
+		{name: "malformed sensitivePaths", security: `{"sensitivePaths":"zz-private/*"}`, want: []string{"inconclusive"},
+			stderr: "cenci pipeline: security.sensitivePaths" + notArray + "security.sensitivePaths is not an array\n"},
+		{name: "malformed exemptions", security: `{"sensitivePathExemptions":"zz-private/*"}`,
+			stderr: "cenci pipeline: security.sensitivePathExemptions" + notArray + "security.sensitivePathExemptions is not an array\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTipRepo(t)
+			writeTestFile(t, filepath.Join(r.repo, ".cenci", "config.json"), `{"planning":{"autonomy":"lean"},"security":`+tc.security+`}`)
+			runGit(t, r.repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "--allow-empty", "-am", "security")
+			runGit(t, r.repo, "push", "-q", "origin", "HEAD:main")
+			env := []string{unattendedEnv}
+			r.step(t, env, "prepare", "42")
+
+			c, stderr, code := r.run(t, env, "plan", "42", "--authorization", "lean")
+			if code != 0 || stderr != tc.stderr {
+				t.Fatalf("exit = %d stderr = %q, want 0 and %q", code, stderr, tc.stderr)
+			}
+			r.assertVerdict(t, c, "lean", tc.want)
+		})
+	}
+}
+
+func TestPipelinePlanAuthorization_RecordsTheVerdictOfTheHashedPlan(t *testing.T) {
+	env := []string{unattendedEnv}
+	plan := func(front, body string) func(*testing.T, tipRepo) {
+		return func(t *testing.T, r tipRepo) { r.writePlan(t, "42-add-thing.md", front, body) }
+	}
+	extraPlan := func(name string) func(*testing.T, tipRepo) {
+		return func(t *testing.T, r tipRepo) { r.writePlan(t, name, "status: awaiting-input", sensitivePlanBody) }
+	}
+	sensitive := []string{"sensitive-path"}
+	for _, tc := range []struct {
+		name, kind string
+		draft      bool // await-input before the request
+		setup      func(*testing.T, tipRepo)
+		want       []string
+		reads      int
+		refusal    string
+	}{
+		{name: "eligible lean", kind: "lean", reads: 1},
+		{name: "eligible lean-decided", kind: "lean-decided", reads: 1},
+		{name: "eligible lean-resumed", kind: "lean-resumed", draft: true, reads: 1},
+		{name: "eligible trivial reads no policy", kind: "trivial"},
+		{name: "disqualified plan", kind: "lean", setup: plan("status: planned", sensitivePlanBody), want: sensitive, reads: 1},
+		{name: "front matter claiming approval: lean", kind: "lean", setup: plan("status: planned\napproval: lean", sensitivePlanBody), want: sensitive, reads: 1},
+		{name: "a lean record bound to earlier plan bytes", kind: "lean", setup: func(t *testing.T, r tipRepo) {
+			r.step(t, env, "plan", "42", "--authorization", "lean")
+			r.writePlan(t, "42-add-thing.md", "status: planned", sensitivePlanBody)
+		}, want: sensitive, reads: 2},
+		{name: "awaiting-input plan", kind: "lean", setup: plan("status: awaiting-input", tipPlanBody), want: []string{"escalated"}, reads: 1},
+		// Otherwise eligible: only the status turns this lean-resumed verdict into a hold.
+		{name: "awaiting-input draft resumed", kind: "lean-resumed", draft: true, setup: plan("status: awaiting-input", tipPlanBody), want: []string{"escalated"}, reads: 1},
+		{name: "unconfirmed tip", kind: "lean", setup: func(t *testing.T, r tipRepo) {
+			runGit(t, r.repo, "remote", "set-url", "origin", "file:///nonexistent/o/r.git")
+		}, want: []string{"interactive", "inconclusive"}, reads: 1},
+		{name: "dot-prefixed plan files are ignored", kind: "lean", setup: extraPlan(".42-add-thing.candidate.md"), reads: 1},
+		{name: "several plan files", kind: "lean", setup: extraPlan("42-other.md"), refusal: "multiple plan files"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTipRepo(t)
+			r.step(t, env, "prepare", "42")
+			if tc.draft {
+				r.step(t, env, "await-input", "42")
+			}
+			if tc.setup != nil {
+				tc.setup(t, r)
+			}
+			statePath := filepath.Join(r.stateDir, "42.json")
+			before, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			c, _, code := r.run(t, env, "plan", "42", "--authorization", tc.kind)
+			if got := r.policyReads(t); got != tc.reads {
+				t.Errorf("policy reads = %d, want %d", got, tc.reads)
+			}
+			if tc.refusal != "" {
+				after, err := os.ReadFile(statePath)
+				if code != 1 || !strings.Contains(strings.Join(c.Errors, " "), tc.refusal) || err != nil || string(after) != string(before) {
+					t.Fatalf("exit = %d errors = %v state = %s, want %q refused with the state untouched", code, c.Errors, after, tc.refusal)
+				}
+				return
+			}
+			if code != 0 || c.State != "waiting_for_plan_approval" {
+				t.Fatalf("exit = %d state = %q errors = %v, want 0 at waiting_for_plan_approval", code, c.State, c.Errors)
+			}
+			r.assertVerdict(t, c, tc.kind, tc.want)
+		})
+	}
+}
+
+// cliRawAuthorization returns the authorization field's stored bytes.
+func cliRawAuthorization(t *testing.T, stateDir string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(stateDir, "42.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var s struct {
+		Authorization json.RawMessage `json:"authorization"`
+	}
+	if err := json.Unmarshal(b, &s); err != nil {
+		t.Fatal(err)
+	}
+	return string(s.Authorization)
+}
+
+func TestPipelinePlanAuthorization_RepeatLeavesTheRecordAndApproveFollowsIt(t *testing.T) {
+	env := []string{unattendedEnv}
+	for _, tc := range []struct {
+		name, body string
+		want       []string
+	}{
+		{"eligible", tipPlanBody, nil},
+		{"computed hold", sensitivePlanBody, []string{"sensitive-path"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newTipRepo(t)
+			r.writePlan(t, "42-add-thing.md", "status: planned", tc.body)
+			r.step(t, env, "prepare", "42")
+			r.step(t, env, "plan", "42", "--authorization", "lean")
+			// Age the timestamp, so a rewrite within the same second shows.
+			statePath := filepath.Join(r.stateDir, "42.json")
+			state, err := os.ReadFile(statePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeTestFile(t, statePath, regexp.MustCompile(`("recordedAt":\s*")[^"]*`).ReplaceAllString(string(state), "${1}2000-01-01T00:00:00Z"))
+			before, reads := cliRawAuthorization(t, r.stateDir), r.policyReads(t)
+
+			for _, again := range [][]string{env, {attendedEnv}} {
+				c := r.step(t, again, "plan", "42", "--authorization", "lean")
+				r.assertVerdict(t, c, "lean", tc.want)
+				if got := cliRawAuthorization(t, r.stateDir); got != before {
+					t.Errorf("%v: authorization = %s, want it unchanged (%s)", again, got, before)
+				}
+			}
+			if got := r.policyReads(t); got != reads {
+				t.Errorf("policy reads = %d after the repeats, want %d", got, reads)
+			}
+
+			c, _, code := r.run(t, env, "plan", "42", "--approve")
+			if tc.want == nil {
+				if code != 0 || c.State != "plan_approved" {
+					t.Errorf("approve: exit = %d state = %q errors = %v, want plan_approved", code, c.State, c.Errors)
+				}
+			} else if code != 1 || c.State != "waiting_for_plan_approval" || cliRawAuthorization(t, r.stateDir) != before {
+				t.Errorf("approve: exit = %d state = %q, want the held plan refused", code, c.State)
 			}
 		})
 	}
@@ -1037,43 +1365,25 @@ func TestPipelinePlanApprove_UnattendedHold_EachStartForm(t *testing.T) {
 func TestPipelinePlanApprove_UnattendedLegitimatePaths_ReachPlanApprovedInOneSession(t *testing.T) {
 	for _, kind := range []string{"lean", "trivial", "lean-resumed", "lean-decided"} {
 		t.Run(kind, func(t *testing.T) {
-			fakeDir := t.TempDir()
-			writeFakeGh(t, fakeDir, false)
-			stateDir := t.TempDir()
-			planRepo := planRepoForCLITest(t)
+			r := newTipRepo(t)
 			env := []string{unattendedEnv}
 
-			cliStep(t, fakeDir, env, stateDir, planRepo, "prepare", "42")
-			cliStep(t, fakeDir, env, stateDir, planRepo, "plan", "42", "--authorization", kind)
-			c := cliStep(t, fakeDir, env, stateDir, planRepo, "plan", "42", "--approve")
+			r.step(t, env, "prepare", "42")
+			if kind == "lean-resumed" {
+				r.step(t, env, "await-input", "42")
+			}
+			r.step(t, env, "plan", "42", "--authorization", kind)
+			c := r.step(t, env, "plan", "42", "--approve")
 			if c.State != "plan_approved" || len(c.Errors) != 0 {
 				t.Errorf("state = %q errors = %v, want plan_approved with none", c.State, c.Errors)
 			}
-			if auth := cliAuthorization(t, stateDir); auth["kind"] != kind {
+			if auth := cliAuthorization(t, r.stateDir); auth["kind"] != kind {
 				t.Errorf("authorization = %v, want the %s record left as the path wrote it", auth, kind)
 			}
-			if c := cliStep(t, fakeDir, env, stateDir, planRepo, "execute", "42"); c.State != "executed" {
+			if c := r.step(t, env, "execute", "42"); c.State != "executed" {
 				t.Errorf("execute: state = %q, want executed", c.State)
 			}
 		})
-	}
-}
-
-func TestPipelinePlanApprove_UnattendedCannotDowngradeAHeldRecord(t *testing.T) {
-	fakeDir := t.TempDir()
-	writeFakeGh(t, fakeDir, false)
-	stateDir := t.TempDir()
-	planRepo := planRepoForCLITest(t)
-	env := []string{unattendedEnv}
-	cliStep(t, fakeDir, env, stateDir, planRepo, "prepare", "42")
-	cliStep(t, fakeDir, env, stateDir, planRepo, "plan", "42", "--authorization", "held")
-
-	c, _, exitErr := runPipelineCLIWith(t, fakeDir, env, "plan", "42", "--authorization", "lean", "--state-dir", stateDir, "--repo", planRepo)
-	if exitErr == nil || exitErr.ExitCode() != 1 || len(c.Errors) == 0 {
-		t.Fatalf("exit = %v errors = %v, want exit 1 with errors[]", exitErr, c.Errors)
-	}
-	if auth := cliAuthorization(t, stateDir); auth["kind"] != "held" {
-		t.Errorf("authorization = %v, want it left held", auth)
 	}
 }
 
@@ -1353,19 +1663,19 @@ func TestPipelineHold_TwentyFiveMatchesStoreTwentyAndFiveOmitted(t *testing.T) {
 	}
 }
 
-func TestPipelineHold_ReasonedHoldStillBlocksUnattendedApproveAndDowngrade(t *testing.T) {
+func TestPipelineHold_ReasonedHoldSurvivesAutonomousRetryAndBlocksUnattendedApprove(t *testing.T) {
 	fakeDir, stateDir, planRepo := cliPreparedState(t)
 	env := []string{unattendedEnv}
 	cliStep(t, fakeDir, env, stateDir, planRepo, "plan", "42", "--authorization", "held", "--hold-reason", "sensitive-path", "--hold-match", cliHoldMatchAuth)
+	before := cliRawAuthorization(t, stateDir)
 
-	c, _, exitErr := runPipelineCLIWith(t, fakeDir, env, "plan", "42", "--authorization", "lean-resumed", "--state-dir", stateDir, "--repo", planRepo)
-	if exitErr == nil || exitErr.ExitCode() != 1 || len(c.Errors) == 0 {
-		t.Fatalf("exit = %v errors = %v, want the downgrade refused with exit 1", exitErr, c.Errors)
+	c := cliStep(t, fakeDir, env, stateDir, planRepo, "plan", "42", "--authorization", "lean-resumed")
+	if c.Decision != "held" {
+		t.Errorf("decision = %q, want held", c.Decision)
 	}
-	if auth := cliAuthorization(t, stateDir); auth["kind"] != "held" {
-		t.Errorf("authorization = %v, want it left held", auth)
+	if got := cliRawAuthorization(t, stateDir); got != before {
+		t.Errorf("authorization = %s, want the reasoned hold unchanged (%s)", got, before)
 	}
-	if _, has := cliHoldReason(t, stateDir); !has {
-		t.Error("the refused downgrade dropped the reason")
-	}
+	refused, _, exitErr := runPipelineCLIWith(t, fakeDir, env, "plan", "42", "--approve", "--state-dir", stateDir, "--repo", planRepo)
+	assertHeld(t, refused, exitErr, "waiting_for_plan_approval")
 }

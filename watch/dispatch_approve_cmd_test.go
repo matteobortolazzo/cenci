@@ -181,6 +181,29 @@ func TestDispatchApprove_AttendedReleasesTheExactPlan(t *testing.T) {
 	}
 }
 
+// A hold the engine computed itself (#1846) is released like a caller's one. The
+// call carries no attended value or policy source, so it holds.
+func TestDispatchApprove_ReleasesAComputedHold(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, planPath := approveRepo(t)
+	approveSeedState(t, repo, "")
+	out, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: "42", Authorization: "lean", RepoRoot: repo})
+	if err != nil || out.Decision != "held" {
+		t.Fatalf("plan --authorization lean: decision = %q err = %v, want a computed hold", out.Decision, err)
+	}
+
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0\nstderr: %s", code, stderr)
+	}
+	if !strings.Contains(stdout, "hold reason:") || !strings.Contains(stdout, "attended") || !strings.Contains(stdout, "inconclusive") {
+		t.Errorf("stdout = %q, want the computed hold reason", stdout)
+	}
+	if auth := approveStateAuth(t, repo); auth["kind"] != "human" || auth["source"] != "cli" || auth["planSha256"] != approvePlanHash(t, planPath) {
+		t.Errorf("authorization = %v, want human bound to the plan", auth)
+	}
+}
+
 func TestDispatchApprove_ResolvesTheRepoFromTheWorkingDirectory(t *testing.T) {
 	approveSetPosture(t, "1")
 	repo, planPath := approveRepo(t)

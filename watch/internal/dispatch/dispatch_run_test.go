@@ -1406,7 +1406,7 @@ func TestRunOnce_PlanningTrust_StaleReplanGate(t *testing.T) {
 			if !tc.unrecorded {
 				for _, opts := range []pipeline.Opts{
 					{Stage: "prepare", ID: "42", RepoRoot: h.local},
-					{Stage: "plan", ID: "42", RepoRoot: h.local, Authorization: string(pipeline.AuthorizationLean)},
+					h.authorizeOpts("42", pipeline.AuthorizationLean),
 				} {
 					if _, err := pipeline.Run(opts); err != nil {
 						t.Fatal(err)

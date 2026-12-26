@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -1380,24 +1381,26 @@ func TestCollectRepoTickets_FillsLaunchFromStateFile(t *testing.T) {
 
 // -- #1464: plan-authorization record and plan fingerprint -------------------
 
-// seedPlanAuthorization records a `kind` authorization for ticket number's
-// plan in repoDir through the real `cenci pipeline plan --authorization`
-// engine (pipeline.Run), from a prepared state, so the record's hash is the
-// one the pipeline itself computes over the plan file on disk. The plan file
-// must already be written.
+// seedPlanAuthorization writes the state file of a ticket whose plan was
+// recorded `kind`, bound to the PlanFingerprint of the one plan file on disk
+// (which must already be written). The record is written directly: the pipeline
+// records an autonomous kind only for an eligible plan (#1846), and these
+// collector and admission fixtures are about the record, not the verdict.
 func seedPlanAuthorization(t *testing.T, repoDir string, number int, kind pipeline.AuthorizationKind) {
 	t.Helper()
-	writeStateFile(t, repoDir, number, fmt.Sprintf(`{"schemaVersion":2,"id":"%d","stage":"prepared"}`, number))
-	out, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: strconv.Itoa(number), Authorization: string(kind), RepoRoot: repoDir})
-	if err != nil {
-		t.Fatalf("seeding %s authorization for #%d: %v (errors %v)", kind, number, err, out.Errors)
+	matches, err := filepath.Glob(filepath.Join(repoDir, ".plans", fmt.Sprintf("%d-*.md", number)))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("seeding %s authorization for #%d: plan files %v (%v), want one", kind, number, matches, err)
 	}
+	writeStateFile(t, repoDir, number, fmt.Sprintf(
+		`{"schemaVersion":2,"id":"%d","stage":"waiting_for_plan_approval","authorization":{"kind":"%s","planSha256":"%s","recordedAt":"2026-11-08T12:00:00Z"}}`,
+		number, kind, pipeline.PlanFingerprint(string(chainReadFile(t, matches[0])))))
 }
 
 // writeAuthorizedPlan is writePlan for a plan an unattended session approved:
-// it writes .plans/<name> and records a `lean` authorization for it through
-// the real pipeline engine (seedPlanAuthorization), so an on-disk RunOnce
-// fixture passes the admission hold exactly as a real lean-approved plan does.
+// it writes .plans/<name> and seeds a `lean` authorization for it
+// (seedPlanAuthorization), so an on-disk RunOnce fixture passes the admission
+// hold exactly as a real lean-approved plan does.
 // name must start with the ticket number ("42-x.md").
 func writeAuthorizedPlan(t *testing.T, dir, name, content string) {
 	t.Helper()
@@ -1457,11 +1460,15 @@ func TestProbeStageState_AuthorizationClasses(t *testing.T) {
 // TestReadPlans_Sha256MatchesPipelineRecord: Plan.Sha256 is the fingerprint of
 // the plan file's exact bytes, and the collector reads back the record the real
 // pipeline engine wrote for that same file -- both sides hash the same bytes.
+// A `held` request, which is recorded as passed, keeps the real engine here.
 func TestReadPlans_Sha256MatchesPipelineRecord(t *testing.T) {
 	dir := t.TempDir()
 	content := "---\nticketId: 42\nstatus: planned\n---\nbody\n"
 	writePlan(t, dir, "42-x.md", content)
-	seedPlanAuthorization(t, dir, 42, pipeline.AuthorizationLean)
+	writeStateFile(t, dir, 42, `{"schemaVersion":2,"id":"42","stage":"prepared"}`)
+	if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", ID: "42", Authorization: string(pipeline.AuthorizationHeld), RepoRoot: dir}); err != nil {
+		t.Fatalf("pipeline plan --authorization held: %v", err)
+	}
 
 	scan, err := ReadPlans("o/r", dir, nil, io.Discard)
 	if err != nil {
@@ -1474,11 +1481,34 @@ func TestReadPlans_Sha256MatchesPipelineRecord(t *testing.T) {
 		t.Errorf("Plan.Sha256 = %q, want %q (SHA-256 of the file's bytes)", got, want)
 	}
 	read := probeStageState(dir, 42)
-	if read.AuthorizationProbe != AuthorizationProbeRecorded || read.Authorization.Kind != pipeline.AuthorizationLean {
-		t.Fatalf("authorization = (%q, %q), want a recorded lean record", read.AuthorizationProbe, read.Authorization.Kind)
+	if read.AuthorizationProbe != AuthorizationProbeRecorded || read.Authorization.Kind != pipeline.AuthorizationHeld {
+		t.Fatalf("authorization = (%q, %q), want a recorded held record", read.AuthorizationProbe, read.Authorization.Kind)
 	}
 	if read.Authorization.PlanSHA256 != scan.Plans[0].Sha256 {
 		t.Errorf("record hash %q != Plan.Sha256 %q", read.Authorization.PlanSHA256, scan.Plans[0].Sha256)
+	}
+}
+
+// TestDetectRepoIdentity_HungGitIsBounded (#1846): the planning policy read
+// detects the repo identity inside the pipeline state lock, so a git that never
+// answers must end at the resolver's bound.
+func TestDetectRepoIdentity_HungGitIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	installGitShim(t, `case " $* " in *" get-url "*) exec sleep 8;; esac`)
+	prev := sensitiveExemptTimeout
+	sensitiveExemptTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { sensitiveExemptTimeout = prev })
+
+	start := time.Now()
+	_, err := DetectRepoIdentity(dir)
+	if elapsed := time.Since(start); err == nil || elapsed > 5*time.Second {
+		t.Fatalf("err = %v after %v, want a failure within the 300ms bound", err, elapsed)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("err = %v, want it to carry context.DeadlineExceeded", err)
 	}
 }
 

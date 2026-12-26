@@ -37,9 +37,7 @@ func TestRunOnce_SplitClientsFreshPlanWithoutHumanAnswer(t *testing.T) {
 	planPath := writeChainPlan(t, h.local, 101, [][2]string{
 		{"status", "planned"}, {"approval", "lean"}, {"planCommitSha", gitTest(t, h.local, "rev-parse", "HEAD")},
 	})
-	opts.Stage = "plan"
-	opts.Authorization = string(pipeline.AuthorizationLean)
-	if _, err := pipeline.Run(opts); err != nil {
+	if _, err := pipeline.Run(h.authorizeOpts("101", pipeline.AuthorizationLean)); err != nil {
 		t.Fatal(err)
 	}
 	state, err := pipeline.GetArtifacts(pipeline.ArtifactOpts{ID: "101", RepoRoot: h.local})

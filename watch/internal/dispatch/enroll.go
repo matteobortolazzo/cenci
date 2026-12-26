@@ -2,6 +2,7 @@ package dispatch
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -43,8 +44,17 @@ func DetectRepoIdentity(dir string) (RepoIdentity, error) {
 		return RepoIdentity{}, fmt.Errorf("checking for .git in %s: %w", dir, err)
 	}
 
-	out, err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Output()
+	// Bounded like the resolver's other git calls: the planning policy read
+	// runs this inside the pipeline state lock.
+	ctx, cancel := context.WithTimeout(context.Background(), sensitiveExemptTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "remote", "get-url", "origin")
+	cmd.WaitDelay = gitCallWaitDelay
+	out, err := cmd.Output()
 	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded || errors.Is(err, exec.ErrWaitDelay) {
+			err = errors.Join(err, context.DeadlineExceeded)
+		}
 		return RepoIdentity{}, fmt.Errorf("getting origin remote url for %s: %w", dir, err)
 	}
 	url := strings.TrimSpace(string(out))

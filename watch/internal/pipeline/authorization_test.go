@@ -14,11 +14,14 @@ package pipeline
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -36,20 +39,42 @@ func setUnattended(t *testing.T) {
 	t.Setenv(AttendedOriginEnv, "")
 }
 
-// authFixture is one ticket (#42) with a valid plan file, a state file at a
-// chosen stage and the paths needed to inspect both.
+// authFixture is one ticket (#42) with a plan, a state file at a chosen stage and
+// evaluator inputs (#1846) under which the plan is eligible by default.
 type authFixture struct {
-	repoRoot string
-	stateDir string
-	planPath string
+	repoRoot    string
+	stateDir    string
+	planPath    string
+	attended    bool
+	policy      PlanPolicy
+	policyReads []string
 }
 
 func newAuthFixture(t *testing.T, stage Stage) *authFixture {
 	t.Helper()
-	f := &authFixture{repoRoot: t.TempDir(), stateDir: t.TempDir()}
-	f.planPath = mustWriteValidAdoptPlan(t, f.repoRoot, "42", "add-thing")
+	f := &authFixture{repoRoot: t.TempDir(), stateDir: t.TempDir(),
+		policy: PlanPolicy{Autonomy: "lean", Sensitive: SensitivePolicy{Status: SensitivePolicyOK}}}
+	f.writePlan(t, base(), nil)
 	mustSeedState(t, f.stateDir, "42", stage)
 	return f
+}
+
+// writePlan (re)writes the ticket's plan file with body, overriding the default
+// front-matter fields with extra.
+func (f *authFixture) writePlan(t *testing.T, body fx, extra map[string]string) {
+	t.Helper()
+	fields := defaultPlanFields("42", "add-thing", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "2026-07-20T20:00:00Z")
+	maps.Copy(fields, extra)
+	f.planPath = writePlanFile(t, f.repoRoot, "42", "add-thing", fields, body.String())
+}
+
+func (f *authFixture) opts(stage string, approve bool, kind string) Opts {
+	return Opts{Stage: stage, ID: "42", Approve: approve, Authorization: kind, RepoRoot: f.repoRoot, StateDir: f.stateDir,
+		Attended: &f.attended,
+		Policy: func(root string) PlanPolicy {
+			f.policyReads = append(f.policyReads, root)
+			return f.policy
+		}}
 }
 
 func (f *authFixture) statePath() string { return filepath.Join(f.stateDir, "42.json") }
@@ -64,7 +89,29 @@ func (f *authFixture) hash(t *testing.T) string {
 }
 
 func (f *authFixture) run(stage string, approve bool, kind string) (Output, error) {
-	return Run(Opts{Stage: stage, ID: "42", Approve: approve, Authorization: kind, RepoRoot: f.repoRoot, StateDir: f.stateDir})
+	return Run(f.opts(stage, approve, kind))
+}
+
+// assertHeldOutcome pins the structured result of a held autonomous request.
+func assertHeldOutcome(t *testing.T, out Output, reason HoldReason) {
+	t.Helper()
+	if out.Decision != string(AuthorizationHeld) {
+		t.Errorf("Decision = %q, want held", out.Decision)
+	}
+	if !slices.ContainsFunc(out.Warnings, func(w string) bool { return strings.Contains(w, HoldFull(reason)) }) {
+		t.Errorf("Warnings = %v, want one carrying %q", out.Warnings, HoldFull(reason))
+	}
+	if release := "run `cenci dispatch approve 42` from an attended session"; !slices.Equal(out.NextActions, []string{release}) {
+		t.Errorf("NextActions = %q, want only %q", out.NextActions, release)
+	}
+}
+
+func codesOf(r HoldReason) []HoldCode {
+	var codes []HoldCode
+	for _, c := range r {
+		codes = append(codes, c.Code)
+	}
+	return codes
 }
 
 func (f *authFixture) approve() (Output, error) { return f.run("plan", true, "") }
@@ -389,13 +436,21 @@ func TestRun_PersistAutonomousKinds_RecordEachKindUnattended(t *testing.T) {
 	setUnattended(t)
 	for _, kind := range autonomousKinds {
 		t.Run(string(kind), func(t *testing.T) {
-			f := newAuthFixture(t, StagePrepared)
-			if _, err := f.run("plan", false, string(kind)); err != nil {
+			stage := StagePrepared
+			if kind == AuthorizationLeanResumed {
+				stage = StageWaitingForInput
+			}
+			f := newAuthFixture(t, stage)
+			out, err := f.run("plan", false, string(kind))
+			if err != nil {
 				t.Fatalf("plan --authorization %s: %v", kind, err)
 			}
 			rec, class := f.record(t)
 			if class != AuthorizationRecorded || rec.Kind != kind || rec.PlanSHA256 != f.hash(t) || rec.Source != "" {
 				t.Errorf("record = %+v (%s), want %s bound to the plan hash with no source", rec, class, kind)
+			}
+			if out.Decision != string(kind) || !slices.Equal(out.NextActions, nextActionsFor(StageWaitingForPlanApproval)) {
+				t.Errorf("Output = decision %q next %q, want %s with the stage's default actions", out.Decision, out.NextActions, kind)
 			}
 		})
 	}
@@ -431,20 +486,246 @@ func TestRun_PersistWritesEvenWhenTheStageStepIsANoOp(t *testing.T) {
 	}
 }
 
-func TestRun_PersistAutonomous_UnattendedOverHeldSameHash_IsRefused(t *testing.T) {
+// A held record for the same plan bytes is returned as it is, in either mode, so
+// a retried computed hold is idempotent. Nothing is evaluated again.
+func TestRun_PersistAutonomous_OverHeldSameHash_ReturnsItUnchanged(t *testing.T) {
+	seeds := []struct {
+		name string
+		seed func(t *testing.T, f *authFixture)
+	}{
+		{"caller reasons", func(t *testing.T, f *authFixture) {
+			if _, err := f.runHeld([]string{"sensitive-path"}, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}); err != nil {
+				t.Fatalf("seed reasoned hold: %v", err)
+			}
+		}},
+		{"computed hold", func(t *testing.T, f *authFixture) {
+			f.attended = true
+			if _, err := f.run("plan", false, "lean"); err != nil {
+				t.Fatalf("seed computed hold: %v", err)
+			}
+			f.attended, f.policyReads = false, nil
+		}},
+	}
+	for mode, setMode := range map[string]func(*testing.T){"attended": setAttended, "unattended": setUnattended} {
+		for _, seed := range seeds {
+			for _, kind := range autonomousKinds {
+				t.Run(mode+"/"+seed.name+"/"+string(kind), func(t *testing.T) {
+					setMode(t)
+					f := newAuthFixture(t, StageWaitingForPlanApproval)
+					seed.seed(t, f)
+					before := f.state(t).Authorization
+
+					out, err := f.run("plan", false, string(kind))
+					if err != nil {
+						t.Fatalf("plan --authorization %s over held: %v", kind, err)
+					}
+					if !bytes.Equal(before, f.state(t).Authorization) {
+						t.Errorf("authorization = %s, want the held record unchanged (%s)", f.state(t).Authorization, before)
+					}
+					rec, _ := f.record(t)
+					assertHeldOutcome(t, out, rec.Reason)
+					if len(f.policyReads) != 0 {
+						t.Errorf("policy reads = %v, want none over a same-hash held record", f.policyReads)
+					}
+				})
+			}
+		}
+	}
+}
+
+// The second call leaves the record byte-identical even under inputs that would
+// now hold the plan: nothing is evaluated again for the same kind and bytes.
+func TestRun_PersistAutonomous_SameKindSameHash_IsANoOp(t *testing.T) {
 	setUnattended(t)
 	for _, kind := range autonomousKinds {
 		t.Run(string(kind), func(t *testing.T) {
 			f := newAuthFixture(t, StageWaitingForPlanApproval)
-			f.seedSameHash(t, AuthorizationHeld)
-			before := f.stateBytes(t)
+			f.seedSameHash(t, kind)
+			f.attended, f.policy = true, PlanPolicy{}
+			before := f.state(t).Authorization
 
 			out, err := f.run("plan", false, string(kind))
-			assertRefused(t, f, before, out, err, ErrAuthorizationDowngrade, StageWaitingForPlanApproval)
-			if rec, _ := f.record(t); rec.Kind != AuthorizationHeld {
-				t.Errorf("kind = %q, want the record left held", rec.Kind)
+			if err != nil {
+				t.Fatalf("repeated plan --authorization %s: %v", kind, err)
+			}
+			if !bytes.Equal(before, f.state(t).Authorization) {
+				t.Errorf("authorization = %s, want it unchanged (%s)", f.state(t).Authorization, before)
+			}
+			if out.Decision != string(kind) || !slices.Equal(out.NextActions, nextActionsFor(StageWaitingForPlanApproval)) {
+				t.Errorf("Output = decision %q next %q, want %s with the default actions", out.Decision, out.NextActions, kind)
+			}
+			if len(f.policyReads) != 0 {
+				t.Errorf("policy reads = %v, want none for a no-op", f.policyReads)
 			}
 		})
+	}
+}
+
+const sensitiveFile = "- `src/auth/login.go` — change"
+
+// A caller's kind, front matter or earlier record never promotes a plan: an
+// ineligible one is recorded held, bound to the bytes that were evaluated, with
+// the computed reason and no new record field.
+func TestRun_PersistAutonomous_IneligiblePlan_IsRecordedHeld(t *testing.T) {
+	setUnattended(t)
+	sensitive := base().body("### Files to Modify", sensitiveFile)
+	cases := []struct {
+		name  string
+		stage Stage // "" is prepared
+		kind  AuthorizationKind
+		setup func(t *testing.T, f *authFixture)
+		want  []HoldCode
+	}{
+		{"sensitive path", "", AuthorizationLean, func(t *testing.T, f *authFixture) { f.writePlan(t, sensitive, nil) }, []HoldCode{HoldSensitivePath}},
+		{"front matter claiming approval: lean", "", AuthorizationLean, func(t *testing.T, f *authFixture) {
+			f.writePlan(t, sensitive, map[string]string{"approval": "lean"})
+		}, []HoldCode{HoldSensitivePath}},
+		{"a lean record bound to earlier plan bytes", "", AuthorizationLean, func(t *testing.T, f *authFixture) {
+			f.seedRecord(t, AuthorizationLean, f.hash(t), "")
+			f.writePlan(t, sensitive, nil)
+		}, []HoldCode{HoldSensitivePath}},
+		{"another kind over a same-hash lean record is evaluated", "", AuthorizationLeanDecided, func(t *testing.T, f *authFixture) {
+			f.seedSameHash(t, AuthorizationLean)
+			f.attended = true
+		}, []HoldCode{HoldAttended}},
+		{"interactive repo", "", AuthorizationLean, func(_ *testing.T, f *authFixture) { f.policy.Autonomy = "interactive" }, []HoldCode{HoldInteractive}},
+		{"open question", "", AuthorizationLean, func(t *testing.T, f *authFixture) {
+			f.writePlan(t, base().body("### Open Questions", "- which?"), nil)
+		}, []HoldCode{HoldOpenQuestion}},
+		{"unreadable policy", "", AuthorizationLean, func(_ *testing.T, f *authFixture) {
+			f.policy = PlanPolicy{Sensitive: SensitivePolicy{Status: SensitivePolicyUnreadable}}
+		}, []HoldCode{HoldInteractive, HoldInconclusive}},
+		{"repo sensitive glob", "", AuthorizationLean, func(_ *testing.T, f *authFixture) { f.policy.Sensitive.Globs = []string{"watch/*"} }, []HoldCode{HoldSensitivePath}},
+		{"trivial from a resumed draft", StageWaitingForInput, AuthorizationTrivial, func(*testing.T, *authFixture) {}, []HoldCode{HoldEscalated}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthFixture(t, cmp.Or(tc.stage, StagePrepared))
+			tc.setup(t, f)
+
+			out, err := f.run("plan", false, string(tc.kind))
+			if err != nil {
+				t.Fatalf("plan --authorization %s: %v (a computed hold is an outcome, not an error)", tc.kind, err)
+			}
+			rec, class := f.record(t)
+			if class != AuthorizationRecorded || rec.Kind != AuthorizationHeld || rec.PlanSHA256 != f.hash(t) {
+				t.Fatalf("record = %+v (%s), want held bound to the plan hash", rec, class)
+			}
+			if got := codesOf(rec.Reason); !slices.Equal(got, tc.want) {
+				t.Errorf("codes = %v, want %v", got, tc.want)
+			}
+			keys := slices.Sorted(maps.Keys(f.authRaw(t)))
+			if want := []string{"kind", "planSha256", "reason", "recordedAt"}; !slices.Equal(keys, want) {
+				t.Errorf("record fields = %v, want %v", keys, want)
+			}
+			assertHeldOutcome(t, out, rec.Reason)
+		})
+	}
+}
+
+// A caller that resolved neither input gets the closed answer.
+func TestRun_PersistAutonomous_NoAttendedValueOrPolicySource_Holds(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+
+	out, err := Run(Opts{Stage: "plan", ID: "42", Authorization: "lean", RepoRoot: f.repoRoot, StateDir: f.stateDir})
+	if err != nil {
+		t.Fatalf("plan --authorization lean: %v", err)
+	}
+	rec, _ := f.record(t)
+	want := []HoldCode{HoldAttended, HoldInteractive, HoldInconclusive}
+	if got := codesOf(rec.Reason); rec.Kind != AuthorizationHeld || !slices.Equal(got, want) {
+		t.Fatalf("record = %s %v, want held %v", rec.Kind, got, want)
+	}
+	assertHeldOutcome(t, out, rec.Reason)
+}
+
+// status: awaiting-input holds with `escalated` for every autonomous kind, in
+// canonical order, also where the rule set itself ignores escalation.
+func TestRun_PersistAutonomous_AwaitingInputPlan_HoldsEscalated(t *testing.T) {
+	setUnattended(t)
+	cases := []struct {
+		name  string
+		stage Stage
+		kind  AuthorizationKind
+		setup func(f *authFixture)
+		body  fx
+		want  []HoldCode
+	}{
+		{"an otherwise eligible lean-resumed verdict becomes held", StageWaitingForInput, AuthorizationLeanResumed, nil, base(), []HoldCode{HoldEscalated}},
+		{"after attended and interactive", StagePrepared, AuthorizationLean, func(f *authFixture) { f.attended, f.policy.Autonomy = true, "" }, base(),
+			[]HoldCode{HoldAttended, HoldInteractive, HoldEscalated}},
+		{"before inconclusive", StagePrepared, AuthorizationLeanResumed, nil, base(), []HoldCode{HoldEscalated, HoldInconclusive}},
+		{"listed once", StagePrepared, AuthorizationTrivial, nil, base(), []HoldCode{HoldEscalated}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthFixture(t, tc.stage)
+			f.writePlan(t, tc.body, map[string]string{"status": "awaiting-input"})
+			if tc.setup != nil {
+				tc.setup(f)
+			}
+
+			out, err := f.run("plan", false, string(tc.kind))
+			if err != nil {
+				t.Fatalf("plan --authorization %s: %v", tc.kind, err)
+			}
+			rec, _ := f.record(t)
+			if got := codesOf(rec.Reason); rec.Kind != AuthorizationHeld || !slices.Equal(got, tc.want) {
+				t.Fatalf("record = %s %v, want held %v", rec.Kind, got, tc.want)
+			}
+			assertHeldOutcome(t, out, rec.Reason)
+		})
+	}
+}
+
+func TestRun_PersistAuthorization_ReadsThePolicyOnlyWhenTheRuleSetNeedsIt(t *testing.T) {
+	setUnattended(t)
+	for _, tc := range []struct {
+		stage Stage
+		kind  AuthorizationKind
+		reads int
+	}{
+		{StagePrepared, AuthorizationLean, 1},
+		{StageWaitingForInput, AuthorizationLeanResumed, 1},
+		{StagePrepared, AuthorizationLeanResumed, 0},
+		{StagePrepared, AuthorizationTrivial, 0},
+		{StagePrepared, AuthorizationHeld, 0},
+	} {
+		t.Run(string(tc.kind)+" from "+string(tc.stage), func(t *testing.T) {
+			f := newAuthFixture(t, tc.stage)
+			out, err := f.run("plan", false, string(tc.kind))
+			if err != nil {
+				t.Fatalf("plan --authorization %s: %v", tc.kind, err)
+			}
+			if want := slices.Repeat([]string{f.repoRoot}, tc.reads); !slices.Equal(f.policyReads, want) {
+				t.Errorf("policy reads = %q, want %q", f.policyReads, want)
+			}
+			if tc.kind == AuthorizationHeld && out.Decision != "" {
+				t.Errorf("Decision = %q, want none for an explicit held request", out.Decision)
+			}
+		})
+	}
+}
+
+func TestApproveHeldPlan_ReleasesAComputedHold(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	f.attended = true
+	if _, err := f.run("plan", false, "lean"); err != nil {
+		t.Fatalf("computed hold: %v", err)
+	}
+	before := f.stateBytes(t)
+	out, err := f.approve()
+	assertRefused(t, f, before, out, err, ErrAuthorizationHeld, StageWaitingForPlanApproval)
+
+	setAttended(t)
+	res, err := ApproveHeldPlan(approveOpts(f))
+	if err != nil || !res.Released || !res.HeldReplaced || !slices.Equal(codesOf(res.HoldReason), []HoldCode{HoldAttended}) {
+		t.Fatalf("approve: result=%+v err=%v, want the computed hold released", res, err)
+	}
+	if rec, _ := f.record(t); rec.Kind != AuthorizationHuman {
+		t.Errorf("kind = %q, want human", rec.Kind)
 	}
 }
 
@@ -462,19 +743,6 @@ func TestRun_PersistAutonomous_UnattendedOverHeldChangedHash_IsAdmitted(t *testi
 	}
 }
 
-func TestRun_PersistAutonomous_AttendedOverHeldSameHash_IsAdmitted(t *testing.T) {
-	setAttended(t)
-	f := newAuthFixture(t, StageWaitingForPlanApproval)
-	f.seedSameHash(t, AuthorizationHeld)
-
-	if _, err := f.run("plan", false, "lean"); err != nil {
-		t.Fatalf("attended lean over held: %v", err)
-	}
-	if rec, _ := f.record(t); rec.Kind != AuthorizationLean {
-		t.Errorf("kind = %q, want lean", rec.Kind)
-	}
-}
-
 func TestRun_PersistAutonomous_OverHumanSameHash_LeavesTheRecordAndWarns(t *testing.T) {
 	setUnattended(t)
 	f := newAuthFixture(t, StageWaitingForPlanApproval)
@@ -487,6 +755,9 @@ func TestRun_PersistAutonomous_OverHumanSameHash_LeavesTheRecordAndWarns(t *test
 	}
 	if !bytes.Equal(before, f.state(t).Authorization) {
 		t.Errorf("authorization = %s, want the human record unchanged (%s)", f.state(t).Authorization, before)
+	}
+	if out.Decision != string(AuthorizationHuman) || len(f.policyReads) != 0 {
+		t.Errorf("decision = %q, policy reads = %v, want human and none", out.Decision, f.policyReads)
 	}
 	named := 0
 	for _, w := range out.Warnings {
@@ -1351,10 +1622,7 @@ func TestRun_PersistHeldWithReason_KeepsEveryConditionInGivenOrder(t *testing.T)
 		t.Fatalf("held with several reasons: %v", err)
 	}
 	rec, _ := f.record(t)
-	var codes []HoldCode
-	for _, c := range rec.Reason {
-		codes = append(codes, c.Code)
-	}
+	codes := codesOf(rec.Reason)
 	if want := []HoldCode{HoldEscalated, HoldSensitivePath, HoldOpenQuestion}; !equalCodes(codes, want) {
 		t.Fatalf("codes = %v, want %v (a repeated --hold-reason is kept once, at its first position)", codes, want)
 	}
@@ -1458,25 +1726,6 @@ func TestRun_PersistHeld_ReplanReplacesThePreviousReason(t *testing.T) {
 	}
 	if _, has := f.authRaw(t)["reason"]; has {
 		t.Errorf("authorization = %s, want a reasonless re-plan to drop the earlier reason", f.state(t).Authorization)
-	}
-}
-
-func TestRun_PersistAutonomous_UnattendedOverReasonedHeldSameHash_StillRefused(t *testing.T) {
-	setUnattended(t)
-	for _, kind := range autonomousKinds {
-		t.Run(string(kind), func(t *testing.T) {
-			f := newAuthFixture(t, StageWaitingForPlanApproval)
-			if _, err := f.runHeld([]string{"sensitive-path"}, []string{holdMatchArg("sensitive-path", holdPatAuth, holdLocAuth)}); err != nil {
-				t.Fatalf("seed reasoned hold: %v", err)
-			}
-			before := f.stateBytes(t)
-
-			out, err := f.run("plan", false, string(kind))
-			assertRefused(t, f, before, out, err, ErrAuthorizationDowngrade, StageWaitingForPlanApproval)
-			if rec, _ := f.record(t); rec.Kind != AuthorizationHeld || len(rec.Reason) != 1 {
-				t.Errorf("record = %+v, want the reasoned hold left as it was", rec)
-			}
-		})
 	}
 }
 
