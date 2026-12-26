@@ -56,6 +56,8 @@ required screenshots it exits 6: the review is posted with the missing evidence 
 parent left open, no child created.
 In that case, or when exit 4 also lists `ui-evidence-missing:` lines, report each missing line and
 tell the user to add the missing screenshots to a merged child PR and run the close again.
+If the parent is in fact not a UI ticket, the owner closes it by hand with `gh issue close <parentId>` and a comment saying why.
+Tell the user this; never run that command for them.
 A parent that was already closed is not reopened on exit 4 or exit 6: it stays
 closed, and the script's stderr says so.
 Relay any refusal or partial-state report

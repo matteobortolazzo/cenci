@@ -376,6 +376,13 @@ for f in "${CLOSE}" "${CLOSE_CODEX}"; do
   assert_file_contains "$f" 'tell the user to add the missing screenshots to a merged child PR and run the close again' "(${label}) says how to recover"
 done
 
+# A parent wrongly judged UI has a way out, stated where exit 6 is handled.
+UI_WAY_OUT_SENTENCE='If the parent is in fact not a UI ticket, the owner closes it by hand with `gh issue close <parentId>` and a comment saying why.'
+CLOSE_EXIT6="$(awk '/^- \*\*Exit 6 / { s = 1 } s && /^- \*\*Exit 0 / { found = 1; exit } s { print } END { exit !found }' "${CLOSE}")" \
+  || { fail "close/SKILL.md exit 6 extraction failed"; CLOSE_EXIT6=""; }
+assert_block_contains "${CLOSE_EXIT6}" "${UI_WAY_OUT_SENTENCE}" "close/SKILL.md exit 6 says what to do for a non-UI parent"
+assert_file_contains "${CLOSE_CODEX}" "${UI_WAY_OUT_SENTENCE}" "codex close says what to do for a non-UI parent at exit 6"
+
 # An already-closed parent is not reopened on the gaps path either.
 CLOSE_EXIT4="$(awk '/^- \*\*Exit 4 / { s = 1 } s && /^- \*\*Exit 6 / { found = 1; exit } s { print } END { exit !found }' "${CLOSE}")" \
   || { fail "close/SKILL.md exit 4 extraction failed"; CLOSE_EXIT4=""; }

@@ -193,6 +193,8 @@ comment's own id, then branches on the verdict:
   screenshots: the review is posted, with the `ui-evidence-missing:` lines listed, and the
   parent left open, no child created. Report the comment id and each missing line, and
   tell the user to add the missing screenshots to a merged child PR and run the close again.
+  If the parent is in fact not a UI ticket, the owner closes it by hand with `gh issue close <parentId>` and a comment saying why.
+  Tell the user this; this skill never runs that command.
   A parent that was already closed is not reopened: it stays closed and still lacks the required screenshots, and
   the script's stderr says so.
 - **Exit 0 — closed.** Zero partial/missing items: the parent is closed as completed, `In Review`

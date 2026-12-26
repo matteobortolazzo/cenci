@@ -143,6 +143,12 @@ assert_gate_contains 'then one line per unmet criterion with a one-line reason i
   "gap report must list the unmet criteria"
 assert_gate_contains 'The required screenshots are checked only by `/cenci:close <parentId>`; run it after this pull request merges.' \
   "gap report must say where the screenshots are checked"
+assert_gate_contains 'If the parent is in fact not a UI ticket, the owner closes it by hand with `gh issue close <parentId>` and a comment saying why.' \
+  "held comment must say what to do for a non-UI parent"
+assert_gate_contains 'This takes precedence over every `close` path in this section.' \
+  "UI hold must outrank every close path"
+assert_gate_contains 'This takes precedence over judging the parent backend under that skill'"'"'s "none of these signals" fallback.' \
+  "unsure rule must outrank the backend fallback"
 assert_gate_contains 'A UI parent with no `### Acceptance Criteria` section gets `hold`' \
   "must hold a UI parent that has no criteria section"
 assert_gate_contains 'If the title, labels or body still cannot be read after one retry, the verdict is `hold`' \
