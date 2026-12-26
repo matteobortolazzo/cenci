@@ -1179,7 +1179,7 @@ never refuse a launch `Admit` would grant, and `Admit` is the authoritative chec
   review-stage stop) keeps its slot, and its `worker already reserved` entry refuses the
   resume of an answered `Input Needed` ticket, until a human closes the window. A pass
   releases that entry, never the window: nothing is closed or killed, `windowcleanup.go`
-  stays the only closer, and the ledger schema (2) is unchanged. `releaseFinishedWorkers`
+  stays the only closer, and the release leaves the ledger at schema 3. `releaseFinishedWorkers`
   (`capacity.go`) runs at two call sites, both outside a dry run: in `applyDispatch`'s
   non-dry-run branch after `settleOwnReservations` and before `admitDecisions`, and in
   `RunReconcileOnce` after `ReadSnapshot`, past the held-state check (a held reconcile state

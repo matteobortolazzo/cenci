@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1143,7 +1144,7 @@ func TestConfirmAndReleaseLeaveADeadOwnersWaitAlone(t *testing.T) {
 	}
 }
 
-func TestNewLedgerWritesSchemaTwoWithTheTwoOwnerWaitKeys(t *testing.T) {
+func TestNewLedgerWritesSchemaThreeWithItsExactKeys(t *testing.T) {
 	e := newEnv(t)
 	e.mustAdmit(e.req(KindImplement, "o/a", 1))
 	e.wait(KindCIRepair, "o/a", 90, "concurrency cap reached")
@@ -1156,8 +1157,11 @@ func TestNewLedgerWritesSchemaTwoWithTheTwoOwnerWaitKeys(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.readLedger()), &file); err != nil {
 		t.Fatal(err)
 	}
-	if file.Schema != 2 {
-		t.Errorf("schema = %d, want 2", file.Schema)
+	if file.Schema != 3 {
+		t.Errorf("schema = %d, want 3", file.Schema)
+	}
+	if !strings.Contains(e.readLedger(), `"quota":{"imported":false,"day":"","used":0},"handoffs":[]`) {
+		t.Errorf("ledger = %s, want a quota not imported and no handoffs", e.readLedger())
 	}
 	wantWait := []string{"repo", "ticket", "kind", "reason", "since", "refreshedAt", "expiresAt", "ownerPid", "ownerStart"}
 	if len(file.Waits) != 1 || len(file.Waits[0]) != len(wantWait) {
@@ -1171,9 +1175,8 @@ func TestNewLedgerWritesSchemaTwoWithTheTwoOwnerWaitKeys(t *testing.T) {
 	if string(file.Waits[0]["ownerPid"]) != strconv.Itoa(testLauncher) || string(file.Waits[0]["ownerStart"]) != `"`+launcherBoot+`"` {
 		t.Errorf("owner keys = %s/%s, want %d/%q", file.Waits[0]["ownerPid"], file.Waits[0]["ownerStart"], testLauncher, launcherBoot)
 	}
-	// Schema 2 grows only the wait: an entry keeps its fourteen keys.
-	if len(file.Entries) != 1 || len(file.Entries[0]) != 14 {
-		t.Errorf("entries = %v, want one entry with its 14 keys", file.Entries)
+	if len(file.Entries) != 1 || len(file.Entries[0]) != 17 {
+		t.Errorf("entries = %v, want one entry with its 17 keys", file.Entries)
 	}
 }
 
@@ -1197,8 +1200,8 @@ func TestSchemaOneLedgerIsReadAsIsAndUpgradedByTheNextWrite(t *testing.T) {
 	e.mustAdmit(e.req(KindImplement, "o/c", 1)) // the next write
 
 	upgraded := e.readLedger()
-	if !strings.HasPrefix(upgraded, `{"schema":2,`) {
-		t.Fatalf("ledger after the write = %s, want schema 2", upgraded)
+	if !strings.HasPrefix(upgraded, `{"schema":3,`) {
+		t.Fatalf("ledger after the write = %s, want schema 3", upgraded)
 	}
 	after := e.snapshot()
 	if len(after.Entries) != 2 || after.Entries[0] != snap.Entries[0] {
@@ -1209,6 +1212,27 @@ func TestSchemaOneLedgerIsReadAsIsAndUpgradedByTheNextWrite(t *testing.T) {
 	}
 	if !strings.Contains(upgraded, `"ownerPid":0,"ownerStart":""`) {
 		t.Fatalf("ledger = %s, want the upgraded wait to carry ownerPid 0 and an empty ownerStart", upgraded)
+	}
+}
+
+func TestSchemaTwoLedgerKeepsEveryTmuxEntryAndIsStoredAsSchemaThree(t *testing.T) {
+	e := newEnv(t)
+	second := strings.Replace(entryV1, `"holderId":"h"`, `"holderId":"i"`, 1)
+	original := `{"schema":2,"entries":[` + entryV1 + `,` + second + `],"waits":[]}`
+	path := e.writeLedger(original)
+	before := e.held()
+	if data, _ := os.ReadFile(path); len(before) != 2 || string(data) != original {
+		t.Fatalf("read = %+v, file %s; want both entries and an untouched file", before, data)
+	}
+
+	e.mustAdmit(e.req(KindImplement, "o/c", 1))
+
+	after := e.snapshot()
+	if len(after.Entries) != 3 || !slices.Equal(after.Entries[:2], before) {
+		t.Fatalf("entries = %+v, want both schema 2 entries kept", after.Entries)
+	}
+	if after.Quota != (LedgerQuota{}) || !strings.HasPrefix(e.readLedger(), `{"schema":3,`) {
+		t.Fatalf("ledger = %s, want schema 3 with the quota not imported", e.readLedger())
 	}
 }
 
@@ -1701,6 +1725,20 @@ func TestUnreadableLedgerAdmitsNothingAndIsNeverReset(t *testing.T) {
 	good := `{"schema":1,"entries":[],"waits":[]}`
 	entry := `{"holderId":"h","kind":"implement","repo":"o/a","ticket":1,"branch":"","launcherPid":1,"launcherStart":"","socket":"","window":"","dir":"","launchId":"","state":"reserved","createdAt":"2026-11-20T09:00:00Z","updatedAt":"2026-11-20T09:00:00Z"}`
 	withEntry := func(e string) string { return `{"schema":1,"entries":[` + e + `],"waits":[]}` }
+	const noQuota = `{"imported":false,"day":"","used":0}`
+	v3 := func(entries, quota, handoffs string) string {
+		return `{"schema":3,"entries":[` + entries + `],"waits":[],"quota":` + quota + `,"handoffs":` + handoffs + `}`
+	}
+	quota := func(q string) string { return v3("", q, "[]") }
+	// entry3 is the schema 3 form of entry, with edits applied as old/new pairs.
+	entry3 := func(edits ...string) string {
+		e3 := strings.TrimSuffix(entry, "}") + `,"unitDay":"","launchMarked":false,"runHandle":""}`
+		return v3(strings.NewReplacer(edits...).Replace(e3), noQuota, "[]")
+	}
+	handle := []string{`"runHandle":""`, `"runHandle":"0123456789abcdef"`}
+	confirmed := []string{`"reserved"`, `"confirmed"`, `"window":""`, `"window":"w"`}
+	core := []string{`"socket":""`, `"socket":"herdr-core"`, `"launchId":""`, `"launchId":"` + coreLaunch + `"`}
+	mark := `{"repo":"o/a","ticket":1,"kind":"implement","runHandle":"0123456789abcdef","handedOffAt":"2026-11-20T09:00:00Z"}`
 	cases := map[string]struct {
 		content string
 		want    error
@@ -1712,7 +1750,7 @@ func TestUnreadableLedgerAdmitsNothingAndIsNeverReset(t *testing.T) {
 		"missing schema":            {`{"entries":[],"waits":[]}`, ErrCorrupt},
 		"null schema":               {`{"schema":null,"entries":[],"waits":[]}`, ErrCorrupt},
 		"string schema":             {`{"schema":"1","entries":[],"waits":[]}`, ErrCorrupt},
-		"unknown schema":            {`{"schema":3,"entries":[],"waits":[]}`, ErrUnknownSchema},
+		"unknown schema":            {`{"schema":4,"entries":[],"waits":[]}`, ErrUnknownSchema},
 		"schema zero":               {`{"schema":0,"entries":[],"waits":[]}`, ErrUnknownSchema},
 		"negative schema":           {`{"schema":-1,"entries":[],"waits":[]}`, ErrUnknownSchema},
 		"unknown schema other keys": {`{"schema":9,"slots":[]}`, ErrUnknownSchema},
@@ -1758,6 +1796,33 @@ func TestUnreadableLedgerAdmitsNothingAndIsNeverReset(t *testing.T) {
 		"entry zero launcher pid":       {withEntry(strings.Replace(entry, `"launcherPid":1`, `"launcherPid":0`, 1)), ErrCorrupt},
 		"entry negative launcher pid":   {withEntry(strings.Replace(entry, `"launcherPid":1`, `"launcherPid":-3`, 1)), ErrCorrupt},
 		"entry launcher pid past int32": {withEntry(strings.Replace(entry, `"launcherPid":1`, `"launcherPid":2147483648`, 1)), ErrCorrupt},
+		// Schema 3: the quota, the handoffs and the three new entry keys.
+		"schema 3 with the schema 2 keys":   {`{"schema":3,"entries":[],"waits":[]}`, ErrCorrupt},
+		"schema 2 with a quota":             {`{"schema":2,"entries":[],"waits":[],"quota":` + noQuota + `}`, ErrCorrupt},
+		"schema 2 entry with schema 3 keys": {strings.Replace(withEntry(strings.TrimSuffix(entry, "}")+`,"unitDay":""}`), `"schema":1`, `"schema":2`, 1), ErrCorrupt},
+		"missing quota":                     {`{"schema":3,"entries":[],"waits":[],"handoffs":[],"x":1}`, ErrCorrupt},
+		"null quota":                        {quota(`null`), ErrCorrupt},
+		"quota missing imported":            {quota(`{"day":"","used":0}`), ErrCorrupt},
+		"null imported":                     {quota(`{"imported":null,"day":"","used":0}`), ErrCorrupt},
+		"quota extra key":                   {quota(`{"imported":false,"day":"","used":0,"x":1}`), ErrCorrupt},
+		"count without import":              {quota(`{"imported":false,"day":"","used":1}`), ErrCorrupt},
+		"day without import":                {quota(`{"imported":false,"day":"2026-11-20","used":0}`), ErrCorrupt},
+		"imported without a day":            {quota(`{"imported":true,"day":"","used":0}`), ErrCorrupt},
+		"imported with a bad day":           {quota(`{"imported":true,"day":"2026-13-01","used":0}`), ErrCorrupt},
+		"negative used":                     {quota(`{"imported":true,"day":"2026-11-20","used":-1}`), ErrCorrupt},
+		"used past the bound":               {quota(`{"imported":true,"day":"2026-11-20","used":1000000001}`), ErrCorrupt},
+		"missing handoffs":                  {`{"schema":3,"entries":[],"waits":[],"quota":` + noQuota + `,"x":1}`, ErrCorrupt},
+		"null handoffs":                     {v3("", noQuota, `null`), ErrCorrupt},
+		"handoff missing key":               {v3("", noQuota, `[{"repo":"o/a"}]`), ErrCorrupt},
+		"handoff bad handle":                {v3("", noQuota, "["+strings.Replace(mark, "abcdef", "ABCDEF", 1)+"]"), ErrCorrupt},
+		"handoff zero ticket":               {v3("", noQuota, "["+strings.Replace(mark, `"ticket":1`, `"ticket":0`, 1)+"]"), ErrCorrupt},
+		"handoff control char in repo":      {v3("", noQuota, "["+strings.Replace(mark, `o/a`, `o/a\n`, 1)+"]"), ErrCorrupt},
+		"entry without unitDay":             {v3(entry, noQuota, "[]"), ErrCorrupt},
+		"entry bad unitDay":                 {entry3(`"unitDay":""`, `"unitDay":"soon"`), ErrCorrupt},
+		"entry null launchMarked":           {entry3(`"launchMarked":false`, `"launchMarked":null`), ErrCorrupt},
+		"handle on a tmux entry":            {entry3(append(handle, confirmed...)...), ErrCorrupt},
+		"handle on a reserved Core entry":   {entry3(append(handle, core...)...), ErrCorrupt},
+		"malformed handle on a Core entry":  {entry3(append(append([]string{`"runHandle":""`, `"runHandle":"abc"`}, core...), confirmed...)...), ErrCorrupt},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -1804,7 +1869,7 @@ func TestLedgerOverTheSizeBoundIsRefusedNeverTruncated(t *testing.T) {
 	e := newEnv(t)
 	e.machine = 100000
 	now := e.clock()
-	state := ledgerState{Schema: 1, Waits: []Wait{}}
+	state := ledgerState{Schema: ledgerSchema, Waits: []Wait{}, Handoffs: []Handoff{}}
 	for i := 1; i <= maxEntries; i++ {
 		state.Entries = append(state.Entries, Entry{
 			HolderID: fmt.Sprintf("h%d", i), Kind: KindImplement, Repo: "o/a", Ticket: i, LauncherPID: 1,
@@ -2813,6 +2878,656 @@ func TestReleaseFinishedKeepsACoreEntry(t *testing.T) {
 	if err != nil || perr != nil || len(released) != 0 || len(snap.Entries) != 1 {
 		t.Errorf("released %+v, entries %+v, %v, %v; want the Core entry kept", released, snap.Entries, err, perr)
 	}
+}
+
+// -- daily quota, launch mark, run handles and handoff marks (#2051) ----------
+
+const testHandle = "0123456789abcdef"
+
+func dailyLimit(n int) *int { return &n }
+
+// charged is a request that asks for a daily-quota unit.
+func (e *testEnv) charged(kind Kind, repo string, ticket int) Request {
+	r := e.req(kind, repo, ticket)
+	r.DailyLimit = dailyLimit(10)
+	return r
+}
+
+func (e *testEnv) wantCounts(slots, units int) {
+	e.t.Helper()
+	s := e.snapshot()
+	if len(s.Entries) != slots || s.Quota.Used != units {
+		e.t.Fatalf("slots = %d, units = %d; want %d and %d", len(s.Entries), s.Quota.Used, slots, units)
+	}
+}
+
+func (e *testEnv) mark(p Permit) {
+	e.t.Helper()
+	if err := e.ledger.MarkLaunch(p); err != nil {
+		e.t.Fatalf("MarkLaunch: %v", err)
+	}
+}
+
+func (e *testEnv) release(p Permit) {
+	e.t.Helper()
+	if err := e.ledger.Release(p); err != nil {
+		e.t.Fatalf("Release: %v", err)
+	}
+}
+
+func (e *testEnv) setNow(now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.now = now
+}
+
+// failSync makes every directory sync fail until the returned func is called.
+func (e *testEnv) failSync() (restore func()) {
+	prev := e.ledger.store.syncDir
+	e.ledger.store.syncDir = func(string) error { return errors.New("sync failed") }
+	return func() { e.ledger.store.syncDir = prev }
+}
+
+// coreWorker reserves and marks a charged Core dispatch worker.
+func (e *testEnv) coreWorker(ticket int) Permit {
+	e.t.Helper()
+	r := coreRequest(e, ticket, coreLaunch)
+	r.Kind = KindImplement
+	r.Window, r.DailyLimit = coreWindow(r), dailyLimit(10)
+	p := e.mustAdmit(r)
+	e.mark(p)
+	return p
+}
+
+func (e *testEnv) confirmHandle(p Permit, handle string) error {
+	return e.ledger.Confirm(p, Confirmation{Socket: CoreSocket, Window: p.Window, LaunchID: coreLaunch, RunHandle: handle})
+}
+
+// confirmedCoreWorker is coreWorker 1, confirmed with testHandle.
+func (e *testEnv) confirmedCoreWorker() Permit {
+	e.t.Helper()
+	p := e.coreWorker(1)
+	if err := e.confirmHandle(p, testHandle); err != nil {
+		e.t.Fatal(err)
+	}
+	return p
+}
+
+func TestOneWriteReservesTheSlotAndTheUnit(t *testing.T) {
+	e := newEnv(t)
+	seedQuota(t, e.dir, e.todayQuotaFile(0))
+	e.mustAdmit(e.req(KindCIRepair, "o/a", 9)) // the ledger exists
+	writes := 0
+	e.ledger.store.syncDir = func(string) error { writes++; return nil }
+
+	e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+
+	s := e.snapshot()
+	today := day(e.clock())
+	if writes != 1 || s.Quota != (LedgerQuota{Imported: true, Day: today, Used: 1}) || s.Quota.UsedOn(e.clock()) != 1 {
+		t.Fatalf("writes = %d, quota = %+v; want one write charging one unit", writes, s.Quota)
+	}
+	if got := s.Entries[1]; got.UnitDay != today || got.LaunchMarked || got.State != StateReserved {
+		t.Fatalf("entry = %+v, want a reserved, unmarked entry holding today's unit", got)
+	}
+}
+
+func TestUnitStaysChargedWhenTheLauncherDiesAfterTheSpawn(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+	e.mark(p)
+	e.killProc(testLauncher) // after the spawn, before Confirm
+
+	e.reconcile(e.inv(live("1-implement", "/work/o/a")))
+	e.wantCounts(1, 1)
+
+	e.reconcile(e.inv())
+	e.wantCounts(0, 1)
+}
+
+// The first recovery that sees neither launcher nor window keeps the unit only
+// when the launch mark was written, whether it runs in Reconcile or in Admit.
+func TestRecoveryOfADeadLauncherKeepsOnlyAMarkedUnit(t *testing.T) {
+	cases := []struct {
+		name             string
+		marked, viaAdmit bool
+		units            int
+	}{
+		{"dies before the launch mark", false, false, 0},
+		{"dies before the launch mark, recovered by Admit", false, true, 0},
+		{"dies between the mark and the spawn", true, false, 1},
+		{"worker exits before any recovery saw it", true, true, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			if tc.marked {
+				e.mark(p)
+			}
+			e.killProc(testLauncher)
+
+			if !tc.viaAdmit {
+				e.reconcile(e.inv())
+				e.wantCounts(0, tc.units)
+				return
+			}
+			e.setProc(7, "1")
+			next := e.req(KindCIRepair, "o/b", 9)
+			next.Launcher, next.Obs.Inventory = 7, e.inv()
+			e.mustAdmit(next)
+			e.wantCounts(1, tc.units)
+		})
+	}
+}
+
+func TestReleaseOfAReservedEntryReturnsTheUnitMarkedOrNot(t *testing.T) {
+	for name, marked := range map[string]bool{"unmarked": false, "marked": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.mustAdmit(e.charged(KindImplement, "o/a", 2))
+			p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			if marked {
+				e.mark(p)
+			}
+			e.release(p)
+			e.wantCounts(1, 1)
+			e.release(p)
+			e.wantCounts(1, 1)
+		})
+	}
+}
+
+// Confirmed means the launch happened, so Release frees the slot alone, and
+// repeating either operation changes no count.
+func TestRepeatedConfirmAndReleaseChangeNoCount(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+	e.mark(p)
+	for range 2 {
+		e.confirm(p)
+		e.wantCounts(1, 1)
+	}
+	for range 2 {
+		e.release(p)
+		e.wantCounts(0, 1)
+	}
+}
+
+func TestConfirmedEntryKeepsItsUnitWhenReconcileOrReleaseFinishedFreesIt(t *testing.T) {
+	free := map[string]func(*testEnv, Permit){
+		"Reconcile": func(e *testEnv, _ Permit) { e.reconcile(e.inv()) },
+		"ReleaseFinished": func(e *testEnv, p Permit) {
+			e.releaseFinished([]string{p.HolderID}, e.clock())
+		},
+	}
+	for name, op := range free {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			e.mark(p)
+			e.confirm(p)
+			e.advance(time.Second)
+			op(e, p)
+			e.wantCounts(0, 1)
+		})
+	}
+}
+
+func TestReleaseAbsent(t *testing.T) {
+	marked := func(e *testEnv, p Permit) Inventory { e.mark(p); return e.inv() }
+	cases := []struct {
+		name         string
+		arrange      func(*testEnv, Permit) Inventory
+		freed        bool
+		slots, units int
+	}{
+		{"unmarked", func(e *testEnv, _ Permit) Inventory { return e.inv() }, true, 0, 0},
+		{"marked", marked, true, 0, 1},
+		{"live window", func(e *testEnv, p Permit) Inventory {
+			e.mark(p)
+			return e.inv(live("1-implement", "/work/o/a"))
+		}, false, 1, 1},
+		{"inventory read before the mark", func(e *testEnv, p Permit) Inventory {
+			inv := e.inv()
+			e.advance(time.Second)
+			e.mark(p)
+			return inv
+		}, false, 1, 1},
+		{"incomplete inventory", func(e *testEnv, _ Permit) Inventory {
+			return Inventory{testSocket: {ReadAt: e.clock()}}
+		}, false, 1, 1},
+		{"another process's entry", func(e *testEnv, p Permit) Inventory {
+			e.pid = 999
+			return e.inv()
+		}, false, 1, 1},
+		{"confirmed entry", func(e *testEnv, p Permit) Inventory {
+			e.mark(p)
+			e.confirm(p)
+			return e.inv()
+		}, false, 1, 1},
+		{"entry already gone", func(e *testEnv, p Permit) Inventory { e.release(p); return e.inv() }, false, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			freed, err := e.ledger.ReleaseAbsent(p, tc.arrange(e, p))
+			if err != nil || freed != tc.freed {
+				t.Fatalf("ReleaseAbsent = %v, %v; want %v", freed, err, tc.freed)
+			}
+			e.wantCounts(tc.slots, tc.units)
+		})
+	}
+}
+
+func TestConfirmNeedsTheLaunchMarkOfAnEntryHoldingAUnit(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+	before := e.readLedger()
+
+	err := e.ledger.Confirm(p, Confirmation{Socket: testSocket, Window: "1-implement", Dir: "/work/o/a"})
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Confirm = %v, want ErrInvalidRequest", err)
+	}
+	if got := e.held(); got[0].State != StateReserved || e.readLedger() != before {
+		t.Fatalf("entry = %+v, want it left reserved", got[0])
+	}
+}
+
+func TestMarkLaunch(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+	e.advance(time.Second)
+	e.mark(p)
+	e.mark(p) // a retry after a failed sync writes again
+	if got := e.held()[0]; !got.LaunchMarked || !got.UpdatedAt.Equal(e.clock()) {
+		t.Fatalf("entry = %+v, want marked and updated now", got)
+	}
+	e.confirm(p)
+
+	refused := map[string]struct {
+		permit Permit
+		want   error
+	}{
+		"confirmed entry":        {p, ErrInvalidRequest},
+		"entry no longer stored": {Permit{HolderID: "gone"}, ErrNotHeld},
+	}
+	before := e.readLedger()
+	for name, tc := range refused {
+		if err := e.ledger.MarkLaunch(tc.permit); !errors.Is(err, tc.want) {
+			t.Errorf("%s: MarkLaunch = %v, want %v", name, err, tc.want)
+		}
+		if e.readLedger() != before {
+			t.Errorf("%s: the ledger was written", name)
+		}
+	}
+
+	_, _, dir := storeDirs(t)
+	if err := NewLedger(dir, Options{}).MarkLaunch(p); !errors.Is(err, ErrNotHeld) {
+		t.Errorf("MarkLaunch on an absent ledger = %v, want ErrNotHeld", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("MarkLaunch created the store: %v", err)
+	}
+}
+
+func TestRemovingAnEntryWithoutAUnitNeverLowersTheCount(t *testing.T) {
+	for name, req := range map[string]func(*testEnv) Request{
+		"repair":    func(e *testEnv) Request { return e.charged(KindCIRepair, "o/a", 2) },
+		"quota off": func(e *testEnv) Request { return e.req(KindImplement, "o/a", 2) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			p := e.mustAdmit(req(e))
+			if got := e.held()[1]; got.UnitDay != "" {
+				t.Fatalf("entry = %+v, want no unit", got)
+			}
+			e.release(p)
+			e.wantCounts(1, 1)
+		})
+	}
+	for _, schema := range []string{"1", "2"} {
+		t.Run("schema "+schema+" entry", func(t *testing.T) {
+			e := newEnv(t)
+			old := strings.Replace(entryV1, `"confirmed"`, `"reserved"`, 1)
+			e.writeLedger(`{"schema":` + schema + `,"entries":[` + old + `],"waits":[]}`)
+			e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			e.release(Permit{HolderID: "h"})
+			e.wantCounts(1, 1)
+		})
+	}
+}
+
+func TestAUnitBelongsToTheDayItWasReservedOn(t *testing.T) {
+	for name, days := range map[string][2]time.Time{
+		"midnight passes": {day1Evening, day2Start},
+		"clock set back":  {day2Start, day1Evening},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.setNow(days[0])
+			first := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			e.setNow(days[1])
+			if got := e.snapshot().Quota.UsedOn(e.clock()); got != 0 {
+				t.Fatalf("UsedOn the other day = %d, want 0", got)
+			}
+			second := e.mustAdmit(e.charged(KindImplement, "o/a", 2))
+			e.wantCounts(2, 1)
+
+			e.release(first)
+			e.wantCounts(1, 1)
+			e.release(second)
+			e.wantCounts(0, 0)
+		})
+	}
+}
+
+func TestARefusalWritesNeitherSlotNorUnit(t *testing.T) {
+	cases := []struct {
+		reason string
+		edit   func(*testEnv, *Request)
+	}{
+		{ReasonWorkerReserved, func(_ *testEnv, r *Request) { r.Ticket = 1; r.Repo = "o/a" }},
+		{ReasonBranchWriter, func(_ *testEnv, r *Request) { r.Repo, r.Branch = "o/a", "b" }},
+		{ReasonRepoCap, func(_ *testEnv, r *Request) { r.Repo = "o/a"; r.Limits.Repos = map[string]int{"o/a": 2} }},
+		{ReasonMachineCap, func(_ *testEnv, r *Request) { r.Limits.Machine = 2 }},
+		{ReasonRepairReserve, func(_ *testEnv, r *Request) { r.Limits.RepairReserve = 1 }},
+		{ReasonDailyQuota, func(_ *testEnv, r *Request) { r.DailyLimit = dailyLimit(1) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.reason, func(t *testing.T) {
+			e := newEnv(t)
+			e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+			repair := e.req(KindCIRepair, "o/a", 2)
+			repair.Branch = "b"
+			e.mustAdmit(repair)
+			before := e.readLedger()
+
+			r := e.charged(KindImplement, "o/z", 3)
+			tc.edit(e, &r)
+			e.mustRefuse(r, tc.reason)
+
+			if after := e.readLedger(); after != before {
+				t.Fatalf("a refusal changed the ledger:\n%s\n%s", before, after)
+			}
+		})
+	}
+}
+
+// Admit also saves when it only released an entry; the import must not ride on
+// that write.
+func TestARefusalThatReleasesAnEntryDoesNotPersistTheImport(t *testing.T) {
+	e := newEnv(t)
+	e.mustAdmit(e.req(KindImplement, "o/a", 1))
+	seedQuota(t, e.dir, e.todayQuotaFile(5))
+	e.killProc(testLauncher)
+	r := e.charged(KindImplement, "o/a", 2)
+	r.DailyLimit, r.Launcher, r.Obs.Inventory = dailyLimit(5), 7, e.inv()
+
+	e.mustRefuse(r, ReasonDailyQuota)
+
+	if s := e.snapshot(); len(s.Entries) != 0 || s.Quota != (LedgerQuota{}) {
+		t.Fatalf("ledger = %+v, want the dead entry released and nothing imported", s)
+	}
+}
+
+func TestDailyLimit(t *testing.T) {
+	e := newEnv(t)
+	for _, kind := range []Kind{KindImplement, KindPlan, KindReplan, KindResume} {
+		r := e.req(kind, "o/a", 1)
+		r.DailyLimit = dailyLimit(0)
+		e.mustRefuse(r, ReasonDailyQuota)
+
+		r.Limits.Machine = 0
+		e.mustRefuse(r, ReasonMachineCap) // a cap wins over the quota
+		r.Limits.Machine, r.Limits.Repos = 3, map[string]int{"o/a": 0}
+		e.mustRefuse(r, ReasonRepoCap)
+	}
+	repair := e.req(KindCIRepair, "o/a", 2)
+	repair.DailyLimit = dailyLimit(0)
+	e.mustAdmit(repair)
+	e.mustAdmit(e.req(KindImplement, "o/a", 3)) // unset: off
+	if s := e.snapshot(); s.Quota != (LedgerQuota{}) || s.Entries[0].UnitDay != "" || s.Entries[1].UnitDay != "" {
+		t.Fatalf("ledger = %+v, want no unit taken", s)
+	}
+
+	negative := e.req(KindImplement, "o/a", 4)
+	negative.DailyLimit = dailyLimit(-1)
+	if _, err := e.ledger.Admit(negative); !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("Admit with a negative limit = %v, want ErrInvalidRequest", err)
+	}
+}
+
+func TestTheUnitCountSaturatesAtTheStoredBound(t *testing.T) {
+	e := newEnv(t)
+	e.writeLedger(fmt.Sprintf(`{"schema":3,"entries":[],"waits":[],"quota":{"imported":true,"day":%q,"used":%d},"handoffs":[]}`, day(e.clock()), maxUsed))
+	r := e.charged(KindImplement, "o/a", 1)
+	r.DailyLimit = dailyLimit(math.MaxInt)
+	e.mustAdmit(r)
+	e.wantCounts(1, maxUsed)
+}
+
+func TestGroupOrWorldWritableLedgerAdmitsNothing(t *testing.T) {
+	for _, mode := range []os.FileMode{0o620, 0o602} {
+		t.Run(mode.String(), func(t *testing.T) {
+			e := newEnv(t)
+			const content = `{"schema":2,"entries":[],"waits":[]}`
+			path := e.writeLedger(content)
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.ledger.Admit(e.charged(KindImplement, "o/a", 1)); !errors.Is(err, ErrUntrusted) {
+				t.Fatalf("Admit = %v, want ErrUntrusted", err)
+			}
+			if _, err := e.ledger.Peek(); !errors.Is(err, ErrUntrusted) {
+				t.Errorf("Peek = %v, want ErrUntrusted", err)
+			}
+			if got := e.readLedger(); got != content {
+				t.Errorf("ledger rewritten: %q", got)
+			}
+		})
+	}
+}
+
+func TestMalformedRunHandleIsRefusedAndTheEntryStaysReserved(t *testing.T) {
+	e := newEnv(t)
+	p := e.coreWorker(1)
+	for _, handle := range []string{"abc", testHandle[1:], testHandle + "0", "0123456789ABCDEF", strings.Repeat("g", 16)} {
+		if err := e.confirmHandle(p, handle); !errors.Is(err, ErrInvalidRequest) {
+			t.Errorf("Confirm(%q) = %v, want ErrInvalidRequest", handle, err)
+		}
+	}
+	err := e.ledger.Confirm(e.mustAdmit(e.req(KindImplement, "o/a", 2)), Confirmation{Socket: testSocket, Window: "w", RunHandle: testHandle})
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Errorf("Confirm of a tmux entry with a handle = %v, want ErrInvalidRequest", err)
+	}
+	for _, got := range e.held() {
+		if got.State != StateReserved || got.RunHandle != "" {
+			t.Errorf("entry = %+v, want reserved with no handle", got)
+		}
+	}
+}
+
+func TestEntryWithARunHandleStoresItAndKeepsItsSlot(t *testing.T) {
+	e := newEnv(t)
+	p := e.coreWorker(1)
+	for _, handle := range []string{testHandle, ""} { // an empty one keeps the stored one
+		if err := e.confirmHandle(p, handle); err != nil {
+			t.Fatalf("Confirm(%q): %v", handle, err)
+		}
+	}
+	if got := e.held()[0]; got.RunHandle != testHandle || got.Confirmation().RunHandle != testHandle {
+		t.Fatalf("entry = %+v, want the handle stored and carried", got)
+	}
+	e.advance(time.Second)
+
+	e.reconcile(e.inv()) // a complete tmux inventory shows no window for it
+	e.releaseFinished([]string{p.HolderID}, e.clock())
+	if err := e.ledger.Release(p); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Release = %v, want ErrInvalidRequest", err)
+	}
+	e.wantCounts(1, 1)
+}
+
+// A stored run handle belongs to its launch: a confirmation for another launch
+// must bring its own.
+func TestConfirmForAnotherLaunchNeedsItsOwnRunHandle(t *testing.T) {
+	e := newEnv(t)
+	p := e.confirmedCoreWorker()
+	before := e.readLedger()
+	c := Confirmation{Socket: CoreSocket, Window: p.Window, LaunchID: strings.Repeat("b", 32)}
+	if err := e.ledger.Confirm(p, c); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Confirm = %v, want ErrInvalidRequest", err)
+	}
+	if e.readLedger() != before {
+		t.Fatal("a refused confirmation changed the ledger")
+	}
+	c.RunHandle = strings.Repeat("e", 16)
+	if err := e.ledger.Confirm(p, c); err != nil {
+		t.Fatalf("Confirm with its handle: %v", err)
+	}
+	if got := e.held()[0]; got.LaunchID != c.LaunchID || got.RunHandle != c.RunHandle {
+		t.Errorf("entry = %+v, want the new launch and its handle", got)
+	}
+}
+
+func TestHandOffOnlyMovesAFinishedDispatchWorkerWithAHandle(t *testing.T) {
+	cases := map[string]func(*testEnv) (holder string, before time.Time){
+		"unknown holder": func(e *testEnv) (string, time.Time) { return "nobody", e.clock() },
+		"reserved entry": func(e *testEnv) (string, time.Time) { return e.coreWorker(1).HolderID, e.clock().Add(time.Hour) },
+		"no handle": func(e *testEnv) (string, time.Time) {
+			entry, _ := e.confirmed(KindImplement, "o/a", 1)
+			return entry.HolderID, e.clock().Add(time.Hour)
+		},
+		"repair": func(e *testEnv) (string, time.Time) {
+			p := e.mustAdmit(coreRequest(e, 1, coreLaunch))
+			if err := e.confirmHandle(p, testHandle); err != nil {
+				e.t.Fatal(err)
+			}
+			return p.HolderID, e.clock().Add(time.Hour)
+		},
+		"updated at the cutoff": func(e *testEnv) (string, time.Time) {
+			return e.confirmedCoreWorker().HolderID, e.clock()
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			e.mustAdmit(e.req(KindImplement, "o/b", 9))
+			holder, cutoff := arrange(e)
+			before := e.readLedger()
+			moved, err := e.ledger.HandOff(holder, cutoff)
+			if err != nil || moved || e.readLedger() != before {
+				t.Fatalf("HandOff = %v, %v; want nothing moved or written", moved, err)
+			}
+		})
+	}
+}
+
+func TestHandoffMarkHoldsNoSlotAndIsRemovedWhenItsRunIsGone(t *testing.T) {
+	e := newEnv(t)
+	e.machine = 1
+	p := e.confirmedCoreWorker()
+	e.advance(time.Second)
+
+	for i, want := range []bool{true, false} {
+		moved, err := e.ledger.HandOff(p.HolderID, e.clock())
+		if err != nil || moved != want {
+			t.Fatalf("HandOff #%d = %v, %v; want %v", i+1, moved, err, want)
+		}
+	}
+	e.wantCounts(0, 1)
+	want := Handoff{Repo: "o/a", Ticket: 1, Kind: KindImplement, RunHandle: testHandle, HandedOffAt: e.clock()}
+	if got := e.snapshot().Handoffs; len(got) != 1 || got[0] != want {
+		t.Fatalf("handoffs = %+v, want %+v", got, want)
+	}
+
+	q := e.coreWorker(2)
+	other := Handoff{Repo: "o/a", Ticket: 2, Kind: KindImplement, RunHandle: strings.Repeat("e", 16)}
+	if err := e.confirmHandle(q, other.RunHandle); err != nil {
+		t.Fatal(err)
+	}
+	e.advance(time.Second)
+	other.HandedOffAt = e.clock()
+	if moved, err := e.ledger.HandOff(q.HolderID, e.clock()); err != nil || !moved {
+		t.Fatalf("HandOff of the second worker = %v, %v; want moved", moved, err)
+	}
+	e.mustAdmit(e.req(KindImplement, "o/a", 1)) // the same ticket, on a one-slot host
+
+	for range 2 {
+		if err := e.ledger.DropHandoff(testHandle); err != nil {
+			t.Fatalf("DropHandoff: %v", err)
+		}
+		if got := e.snapshot().Handoffs; len(got) != 1 || got[0] != other {
+			t.Fatalf("handoffs = %+v, want only %+v", got, other)
+		}
+	}
+}
+
+func TestHandOffRefusesAFullMarkListAndKeepsTheSlot(t *testing.T) {
+	e := newEnv(t)
+	p := e.confirmedCoreWorker()
+	snap := e.snapshot()
+	mark := Handoff{Repo: "o/a", Ticket: 2, Kind: KindImplement, RunHandle: testHandle, HandedOffAt: e.clock()}
+	seed := func(marks int) string {
+		data, err := json.Marshal(ledgerState{Schema: ledgerSchema, Entries: snap.Entries, Waits: []Wait{},
+			Quota: snap.Quota, Handoffs: slices.Repeat([]Handoff{mark}, marks)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.writeLedger(string(data))
+		return string(data)
+	}
+	full := seed(maxHandoffs)
+	e.advance(time.Second)
+
+	if moved, err := e.ledger.HandOff(p.HolderID, e.clock()); !errors.Is(err, ErrTooLarge) || moved {
+		t.Fatalf("HandOff = %v, %v; want ErrTooLarge", moved, err)
+	}
+	if e.readLedger() != full {
+		t.Fatal("a refused handoff changed the ledger")
+	}
+	seed(maxHandoffs + 1)
+	if _, err := e.ledger.Peek(); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("Peek = %v, want ErrTooLarge", err)
+	}
+}
+
+// The reservation is written but reported as failed: no permit, and recovery
+// after the launcher died returns the unit because nothing was marked.
+func TestFailedDirectorySyncOnAdmit(t *testing.T) {
+	e := newEnv(t)
+	// The ledger exists, so the failing sync is the one after the rename.
+	e.release(e.mustAdmit(e.req(KindImplement, "o/b", 9)))
+	restore := e.failSync()
+	d, err := e.ledger.Admit(e.charged(KindImplement, "o/a", 1))
+	if !errors.Is(err, ErrIO) || d != (Decision{}) {
+		t.Fatalf("Admit = %+v, %v; want ErrIO and no permit", d, err)
+	}
+	restore()
+
+	e.reconcile(e.inv())
+	e.wantCounts(1, 1) // the launcher lives
+	e.killProc(testLauncher)
+	e.reconcile(e.inv())
+	e.wantCounts(0, 0)
+}
+
+func TestReleaseAfterAFailedSyncOfTheLaunchMarkReturnsTheUnit(t *testing.T) {
+	e := newEnv(t)
+	p := e.mustAdmit(e.charged(KindImplement, "o/a", 1))
+	restore := e.failSync()
+	if err := e.ledger.MarkLaunch(p); !errors.Is(err, ErrIO) {
+		t.Fatalf("MarkLaunch = %v, want ErrIO", err)
+	}
+	restore()
+	if !e.held()[0].LaunchMarked {
+		t.Fatal("the mark was not applied")
+	}
+	e.release(p)
+	e.wantCounts(0, 0)
 }
 
 func TestValidHolderID(t *testing.T) {

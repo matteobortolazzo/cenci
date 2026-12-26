@@ -25,20 +25,27 @@ import (
 )
 
 // The admission ledger: one JSON file, ledger.json, in the capacity store. It
-// holds one entry per launched worker (a dispatch pickup or a babysit repair)
-// and one wait record per repair that found the host full. Every operation is a
-// read-modify-write under the store's whole-store lock, so two dispatch passes,
-// several babysit supervisors and the daemon agree on the machine's slots
-// without a scheduler service.
+// holds one entry per launched worker (a dispatch pickup or a babysit repair),
+// one wait record per repair that found the host full, the daily-quota count and
+// one handoff mark per released Core worker not yet proven gone. Every operation
+// is a read-modify-write under the store's whole-store lock, so two dispatch
+// passes, several babysit supervisors and the daemon agree on the machine's
+// slots without a scheduler service. Each write also syncs the directory.
+//
+// An admission that asks for a daily-quota unit takes it in the write that takes
+// the slot. MarkLaunch, written before anything is spawned, records that a launch
+// may have happened: from then on only Release (the launcher's statement that
+// nothing was spawned) gives the unit back.
 //
 // An entry is `reserved` from Admit until Confirm (or Release), then
-// `confirmed`. It is released only when a complete tmux inventory proves the
-// worker gone: a confirmed entry by the inventory alone, a reserved one also
-// only once its launcher (pid plus start time) is dead, or, for a confirmed
-// dispatch-kind entry, when the caller names its holder to ReleaseFinished
-// (a worker that finished for now and left its window open). Everything the ledger
-// cannot read or judge with certainty keeps the entry, and an unreadable ledger
-// admits nothing and is never reset.
+// `confirmed`. Besides Release, it is freed when a complete inventory proves the
+// worker gone (a confirmed entry by the inventory alone, a reserved one also only
+// once its launcher, pid plus start time, is dead), by ReleaseAbsent for the
+// launcher's own reservation, or, for a confirmed dispatch-kind entry, when the
+// caller names its holder to ReleaseFinished (a worker that finished for now and
+// left its window open) or to HandOff (a finished Core worker with a run handle).
+// Everything the ledger cannot read or judge with certainty keeps the entry, and
+// an unreadable ledger admits nothing and is never reset.
 //
 // A worker on Herdr Core has no tmux window: its entry names CoreSocket, carries
 // the launch ID of its run and is judged by the same rules against run evidence
@@ -68,13 +75,18 @@ const (
 	// ReasonRepairReserve refuses a dispatch kind that would take a slot
 	// Limits.RepairReserve keeps free for babysit repairs (#1714).
 	ReasonRepairReserve = "capacity reserved for repairs"
+	// ReasonDailyQuota refuses a dispatch kind once Request.DailyLimit units are
+	// used on the local day.
+	ReasonDailyQuota = "daily quota reached"
 )
 
 const (
 	ledgerFile = "ledger.json"
-	// ledgerSchema is the schema every write stores. Schema 1 (a wait record with
-	// no owner) is still read; any other value is an unknown schema.
-	ledgerSchema   = 2
+	// ledgerSchema is the schema every write stores. Schemas 1 (a wait record with
+	// no owner) and 2 (no quota, handoffs, unit day, launch mark or run handle)
+	// are still read; any other value is an unknown schema.
+	ledgerSchema   = 3
+	ledgerSchemaV2 = 2
 	ledgerSchemaV1 = 1
 	// maxLedgerBytes is the ledger's own read limit (the store's default stays
 	// 4096 for daily-quota.json), and a write over it is refused so the ledger can
@@ -82,6 +94,7 @@ const (
 	maxLedgerBytes = 256 << 10
 	maxEntries     = 512
 	maxWaits       = 512
+	maxHandoffs    = 512
 	// maxFieldBytes bounds the repo, branch, window and socket strings of an
 	// entry (a unix socket path is under 108 bytes), and maxDirBytes its
 	// directory (PATH_MAX). The ledger's strings end up in log and status lines, so
@@ -104,6 +117,8 @@ var (
 	// coreLaunchPattern mirrors sandbox.ValidLaunchID: this package imports only
 	// the standard library.
 	coreLaunchPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	// runHandlePattern mirrors refinerun.ValidHandle.
+	runHandlePattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 )
 
 // ValidHolderID reports whether id has the shape of a ledger holder ID.
@@ -174,9 +189,70 @@ type Entry struct {
 	LaunchID  string    `json:"launchId"`
 	State     State     `json:"state"`
 	CreatedAt time.Time `json:"createdAt"`
-	// UpdatedAt is the last Admit or Confirm: an inventory read before it cannot
-	// release the entry.
+	// UpdatedAt is the last Admit, MarkLaunch, Confirm or Restore: an inventory
+	// read before it cannot release the entry.
 	UpdatedAt time.Time `json:"updatedAt"`
+	// UnitDay is the local day of the daily-quota unit the entry holds; empty
+	// holds none.
+	UnitDay string `json:"unitDay"`
+	// LaunchMarked records that a launch may have happened (MarkLaunch).
+	LaunchMarked bool `json:"launchMarked"`
+	// RunHandle identifies a confirmed Core worker's run.
+	RunHandle string `json:"runHandle"`
+}
+
+// LedgerQuota is the daily quota the ledger holds: whether daily-quota.json was
+// imported, and the units used on Day.
+type LedgerQuota struct {
+	Imported bool   `json:"imported"`
+	Day      string `json:"day"`
+	Used     int    `json:"used"`
+}
+
+// UsedOn returns the units used on now's local day; any other stored day,
+// earlier or later, reads as 0.
+func (q LedgerQuota) UsedOn(now time.Time) int {
+	return usedOn(quotaState{Date: q.Day, Used: q.Used}, day(now))
+}
+
+// invalid names the first check the quota fails, or "" when it is valid.
+func (q LedgerQuota) invalid() string {
+	switch {
+	case !q.Imported && (q.Day != "" || q.Used != 0):
+		return "counts without an import"
+	case q.Imported && !validDay(q.Day):
+		return "day invalid"
+	case q.Used < 0 || q.Used > maxUsed:
+		return "used out of range"
+	}
+	return ""
+}
+
+// Handoff marks a released Core worker whose run is not yet proven gone. It
+// holds no slot.
+type Handoff struct {
+	Repo        string    `json:"repo"`
+	Ticket      int       `json:"ticket"`
+	Kind        Kind      `json:"kind"`
+	RunHandle   string    `json:"runHandle"`
+	HandedOffAt time.Time `json:"handedOffAt"`
+}
+
+// invalid names the first check the handoff fails, or "" when it is valid.
+func (h Handoff) invalid() string {
+	switch {
+	case h.Repo == "" || !cleanField(h.Repo, maxFieldBytes):
+		return "repo invalid"
+	case h.Ticket <= 0:
+		return "ticket out of range"
+	case !h.Kind.valid():
+		return "kind unknown"
+	case !runHandlePattern.MatchString(h.RunHandle):
+		return "run handle invalid"
+	case h.HandedOffAt.IsZero():
+		return "handedOffAt unset"
+	}
+	return ""
 }
 
 // Core reports whether e's worker runs on Herdr Core.
@@ -184,7 +260,7 @@ func (e Entry) Core() bool { return e.Socket == CoreSocket }
 
 // Confirmation names the worker e already does, as a self-heal confirms it.
 func (e Entry) Confirmation() Confirmation {
-	return Confirmation{Socket: e.Socket, Window: e.Window, Dir: e.Dir, LaunchID: e.LaunchID}
+	return Confirmation{Socket: e.Socket, Window: e.Window, Dir: e.Dir, LaunchID: e.LaunchID, RunHandle: e.RunHandle}
 }
 
 // Wait is a repair that found the host full. It holds no slot; it makes
@@ -206,25 +282,34 @@ type Wait struct {
 	OwnerStart string `json:"ownerStart"`
 }
 
-// ledgerState is the persisted file: {"schema":2,"entries":[...],"waits":[...]}.
+// ledgerState is the persisted file:
+// {"schema":3,"entries":[...],"waits":[...],"quota":{...},"handoffs":[...]}.
 type ledgerState struct {
-	Schema  int     `json:"schema"`
-	Entries []Entry `json:"entries"`
-	Waits   []Wait  `json:"waits"`
+	Schema   int         `json:"schema"`
+	Entries  []Entry     `json:"entries"`
+	Waits    []Wait      `json:"waits"`
+	Quota    LedgerQuota `json:"quota"`
+	Handoffs []Handoff   `json:"handoffs"`
 }
 
 var (
-	entryKeys = []string{"holderId", "kind", "repo", "ticket", "branch", "launcherPid", "launcherStart", "socket", "window", "dir", "launchId", "state", "createdAt", "updatedAt"}
-	// waitKeysV1 are the seven keys of a schema 1 wait; waitKeysV2 adds the owner.
-	// Entries carry the same keys under both schemas.
-	waitKeysV1 = []string{"repo", "ticket", "kind", "reason", "since", "refreshedAt", "expiresAt"}
-	waitKeysV2 = append(slices.Clone(waitKeysV1), "ownerPid", "ownerStart")
+	// entryKeysV2 are the entry keys of schemas 1 and 2; schema 3 adds three.
+	entryKeysV2 = []string{"holderId", "kind", "repo", "ticket", "branch", "launcherPid", "launcherStart", "socket", "window", "dir", "launchId", "state", "createdAt", "updatedAt"}
+	entryKeys   = append(slices.Clone(entryKeysV2), "unitDay", "launchMarked", "runHandle")
+	// waitKeysV1 are the seven keys of a schema 1 wait; waitKeysV2 adds the owner,
+	// and schema 3 keeps it.
+	waitKeysV1  = []string{"repo", "ticket", "kind", "reason", "since", "refreshedAt", "expiresAt"}
+	waitKeysV2  = append(slices.Clone(waitKeysV1), "ownerPid", "ownerStart")
+	quotaKeys   = []string{"imported", "day", "used"}
+	handoffKeys = []string{"repo", "ticket", "kind", "runHandle", "handedOffAt"}
 )
 
 // Snapshot is a read of the ledger.
 type Snapshot struct {
-	Entries []Entry
-	Waits   []Wait
+	Entries  []Entry
+	Waits    []Wait
+	Quota    LedgerQuota
+	Handoffs []Handoff
 }
 
 // LiveWaits counts the wait records not yet expired at now.
@@ -284,6 +369,9 @@ type Request struct {
 	Adopt  bool
 	Limits Limits
 	Obs    Observation
+	// DailyLimit is the daily quota; nil is off and 0 refuses every dispatch
+	// kind. A repair takes no unit.
+	DailyLimit *int
 }
 
 func (r Request) validate() error {
@@ -296,6 +384,8 @@ func (r Request) validate() error {
 		return fmt.Errorf("%w: no ticket", ErrInvalidRequest)
 	case r.Launcher < 0 || r.Launcher > math.MaxInt32:
 		return fmt.Errorf("%w: the launcher pid is out of range", ErrInvalidRequest)
+	case r.DailyLimit != nil && *r.DailyLimit < 0:
+		return fmt.Errorf("%w: a negative daily limit", ErrInvalidRequest)
 	case !cleanIdentity(r.Repo, r.Branch, r.Window, r.Socket, r.Dir) || !cleanField(r.LaunchID, maxFieldBytes):
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badFieldReason)
 	case r.Socket == CoreSocket && !coreLaunchPattern.MatchString(r.LaunchID):
@@ -320,9 +410,10 @@ func coreWindow(r Request) string {
 const badFieldReason = "a field is over-long, holds a control character or is not valid UTF-8"
 
 // Permit is a held slot, handed back by an admitted Admit. It is passed to
-// Confirm, Release and Restore. For an adopted entry, State says how far the
-// original launch got: a reserved entry may or may not have spawned, so the
-// adopter decides by observing the worker, never by the permit alone.
+// MarkLaunch, Confirm, Release, ReleaseAbsent and Restore. For an adopted entry,
+// State says how far the original launch got: a reserved entry may or may not
+// have spawned, so the adopter decides by observing the worker, never by the
+// permit alone.
 type Permit struct {
 	HolderID string
 	Kind     Kind
@@ -349,6 +440,9 @@ type Decision struct {
 type Confirmation struct {
 	Socket, Window, Dir string
 	LaunchID            string
+	// RunHandle is the verified run handle of a Core worker; empty keeps the
+	// stored one, and is refused when LaunchID names another launch than its.
+	RunHandle string
 }
 
 // WaitRequest records or refreshes a repair's wait. The record expires 3
@@ -451,6 +545,14 @@ func decodeStrict(raw json.RawMessage, keys []string, out any) string {
 	return ""
 }
 
+// decodeRecord is decodeStrict followed by the decoded record's own checks.
+func decodeRecord(raw json.RawMessage, keys []string, out interface{ invalid() string }) string {
+	if check := decodeStrict(raw, keys, out); check != "" {
+		return check
+	}
+	return out.invalid()
+}
+
 // corrupt is ErrCorrupt with the position of the record and the name of the
 // failing check ("entry 3: window invalid"), so an operator doing the manual
 // recovery knows where to look. It carries no value from the file and no path.
@@ -458,9 +560,10 @@ func corrupt(kind string, index int, check string) error {
 	return fmt.Errorf("%w: %s %d: %s", ErrCorrupt, kind, index+1, check)
 }
 
-// decodeLedger decodes strictly. A schema other than 1 or 2 is reported before
+// decodeLedger decodes strictly. A schema other than 1, 2 or 3 is reported before
 // the other keys are looked at, since a newer schema may have different ones.
-// Schema 1 differs only in its waits, which carry no owner.
+// Schemas 1 and 2 have no quota and no handoffs, and their entries lack the
+// three schema 3 keys; schema 1 waits also carry no owner.
 func decodeLedger(data []byte) (ledgerState, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	var top map[string]json.RawMessage
@@ -478,35 +581,50 @@ func decodeLedger(data []byte) (ledgerState, error) {
 	if err := json.Unmarshal(rawSchema, &schema); err != nil {
 		return ledgerState{}, ErrCorrupt
 	}
-	waitKeys := waitKeysV2
+	entryFields, waitKeys, topKeys := entryKeys, waitKeysV2, 5
 	switch schema {
 	case ledgerSchema:
+	case ledgerSchemaV2:
+		entryFields, topKeys = entryKeysV2, 3
 	case ledgerSchemaV1:
-		waitKeys = waitKeysV1
+		entryFields, waitKeys, topKeys = entryKeysV2, waitKeysV1, 3
 	default:
 		return ledgerState{}, ErrUnknownSchema
 	}
-	if len(top) != 3 {
+	if len(top) != topKeys {
 		return ledgerState{}, ErrCorrupt
 	}
-	var rawEntries, rawWaits []json.RawMessage
-	for key, dst := range map[string]*[]json.RawMessage{"entries": &rawEntries, "waits": &rawWaits} {
+	var rawEntries, rawWaits, rawHandoffs []json.RawMessage
+	lists := map[string]*[]json.RawMessage{"entries": &rawEntries, "waits": &rawWaits}
+	if schema == ledgerSchema {
+		lists["handoffs"] = &rawHandoffs
+	}
+	for key, dst := range lists {
 		raw, ok := top[key]
 		if !ok || isNull(raw) || json.Unmarshal(raw, dst) != nil {
 			return ledgerState{}, ErrCorrupt
 		}
 	}
-	if len(rawEntries) > maxEntries || len(rawWaits) > maxWaits {
+	if len(rawEntries) > maxEntries || len(rawWaits) > maxWaits || len(rawHandoffs) > maxHandoffs {
 		return ledgerState{}, ErrTooLarge
 	}
-	st := ledgerState{Schema: ledgerSchema, Entries: make([]Entry, 0, len(rawEntries)), Waits: make([]Wait, 0, len(rawWaits))}
+	st := ledgerState{Schema: ledgerSchema, Entries: make([]Entry, 0, len(rawEntries)), Waits: make([]Wait, 0, len(rawWaits)), Handoffs: make([]Handoff, 0, len(rawHandoffs))}
+	if schema == ledgerSchema {
+		if check := decodeRecord(top["quota"], quotaKeys, &st.Quota); check != "" {
+			return ledgerState{}, fmt.Errorf("%w: quota: %s", ErrCorrupt, check)
+		}
+	}
+	for i, raw := range rawHandoffs {
+		var h Handoff
+		if check := decodeRecord(raw, handoffKeys, &h); check != "" {
+			return ledgerState{}, corrupt("handoff", i, check)
+		}
+		st.Handoffs = append(st.Handoffs, h)
+	}
 	holders := map[string]bool{}
 	for i, raw := range rawEntries {
 		var e Entry
-		if check := decodeStrict(raw, entryKeys, &e); check != "" {
-			return ledgerState{}, corrupt("entry", i, check)
-		}
-		if check := e.invalid(); check != "" {
+		if check := decodeRecord(raw, entryFields, &e); check != "" {
 			return ledgerState{}, corrupt("entry", i, check)
 		}
 		if holders[e.HolderID] {
@@ -517,10 +635,7 @@ func decodeLedger(data []byte) (ledgerState, error) {
 	}
 	for i, raw := range rawWaits {
 		var w Wait
-		if check := decodeStrict(raw, waitKeys, &w); check != "" {
-			return ledgerState{}, corrupt("wait", i, check)
-		}
-		if check := w.invalid(); check != "" {
+		if check := decodeRecord(raw, waitKeys, &w); check != "" {
 			return ledgerState{}, corrupt("wait", i, check)
 		}
 		st.Waits = append(st.Waits, w)
@@ -584,6 +699,12 @@ func (e Entry) invalid() string {
 	if e.Core() && !coreLaunchPattern.MatchString(e.LaunchID) {
 		return "launch id invalid"
 	}
+	if e.UnitDay != "" && !validDay(e.UnitDay) {
+		return "unitDay invalid"
+	}
+	if e.RunHandle != "" && (!e.Core() || e.State != StateConfirmed || !runHandlePattern.MatchString(e.RunHandle)) {
+		return "run handle invalid"
+	}
 	switch e.State {
 	case StateReserved:
 		return ""
@@ -622,17 +743,18 @@ func (w Wait) invalid() string {
 // read reads and decodes the ledger without a lock and without creating
 // anything. An absent store or file is the empty ledger.
 func (l *Ledger) read() (ledgerState, error) {
-	data, exists, err := l.store.readFileLimit(ledgerFile, maxLedgerBytes)
+	data, exists, err := l.store.ReadLedgerFile(ledgerFile)
 	if err != nil {
 		return ledgerState{}, err
 	}
 	if !exists {
-		return ledgerState{Schema: ledgerSchema, Entries: []Entry{}, Waits: []Wait{}}, nil
+		return ledgerState{Schema: ledgerSchema, Entries: []Entry{}, Waits: []Wait{}, Handoffs: []Handoff{}}, nil
 	}
 	return decodeLedger(data)
 }
 
-// save writes the ledger, refusing one over the byte bound.
+// save writes the ledger and syncs its directory, refusing one over the byte
+// bound.
 func (l *Ledger) save(st ledgerState) error {
 	st.Schema = ledgerSchema
 	if st.Entries == nil {
@@ -641,7 +763,10 @@ func (l *Ledger) save(st ledgerState) error {
 	if st.Waits == nil {
 		st.Waits = []Wait{}
 	}
-	if len(st.Entries) > maxEntries || len(st.Waits) > maxWaits {
+	if st.Handoffs == nil {
+		st.Handoffs = []Handoff{}
+	}
+	if len(st.Entries) > maxEntries || len(st.Waits) > maxWaits || len(st.Handoffs) > maxHandoffs {
 		return ErrTooLarge
 	}
 	data, err := json.Marshal(st)
@@ -652,7 +777,7 @@ func (l *Ledger) save(st ledgerState) error {
 	if len(data) > maxLedgerBytes {
 		return ErrTooLarge
 	}
-	return l.store.WriteFile(ledgerFile, data)
+	return l.store.writeFileSynced(ledgerFile, data)
 }
 
 // mutate runs fn on the ledger under the store lock and writes the result when
@@ -684,7 +809,7 @@ func (l *Ledger) Peek() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return Snapshot{Entries: st.Entries, Waits: st.Waits}, nil
+	return Snapshot{Entries: st.Entries, Waits: st.Waits, Quota: st.Quota, Handoffs: st.Handoffs}, nil
 }
 
 // ---- settling an entry -----------------------------------------------------
@@ -874,12 +999,15 @@ func (l *Ledger) provenGone(e Entry, inv Inventory) bool {
 	return e.State != StateReserved || l.launcherDead(e)
 }
 
-// releaseGone removes every entry the inventory proves gone and returns them.
+// releaseGone removes every entry the inventory proves gone and returns them. A
+// proof that the worker is gone says nothing about whether it was launched, so
+// only an unmarked reservation gives its quota unit back.
 func (l *Ledger) releaseGone(st *ledgerState, inv Inventory) []Entry {
 	kept := make([]Entry, 0, len(st.Entries))
 	var released []Entry
 	for _, e := range st.Entries {
 		if l.provenGone(e, inv) {
+			st.returnUnlaunched(e)
 			released = append(released, e)
 			continue
 		}
@@ -887,6 +1015,22 @@ func (l *Ledger) releaseGone(st *ledgerState, inv Inventory) []Entry {
 	}
 	st.Entries = kept
 	return released
+}
+
+// returnUnit gives e's daily-quota unit back, only while its day is still the
+// stored quota day. Call it once per removed entry.
+func (st *ledgerState) returnUnit(e Entry) {
+	if e.UnitDay != "" && e.UnitDay == st.Quota.Day && st.Quota.Used > 0 {
+		st.Quota.Used--
+	}
+}
+
+// returnUnlaunched returns the unit of a removed entry that was never marked as
+// launched.
+func (st *ledgerState) returnUnlaunched(e Entry) {
+	if e.State == StateReserved && !e.LaunchMarked {
+		st.returnUnit(e)
+	}
 }
 
 // pruneWaits removes the wait records that expired and those whose owner is gone,
@@ -934,11 +1078,15 @@ func newHolderID() (string, error) {
 // held by the other family, dispatch against babysit); (d) the repo cap; (e) the
 // machine cap; (f) the repair reserve (`capacity reserved for repairs`, #1714:
 // a dispatch kind only, after the machine cap so a full host keeps `concurrency
-// cap reached`). A dispatch launch needs more free slots than live wait records,
-// plus Limits.RepairReserve kept free; a repair needs one. The reserve never
-// releases a running worker: it only refuses new dispatch kinds. An error means
-// nothing was admitted: the ledger is unreadable (never reset), the lock timed
-// out, or the request is invalid.
+// cap reached`); (g) the daily quota (`daily quota reached`, a dispatch kind
+// with a DailyLimit). A dispatch launch needs more free slots than live wait
+// records, plus Limits.RepairReserve kept free; a repair needs one. The reserve
+// never releases a running worker: it only refuses new dispatch kinds. The first
+// admission that asks for a unit imports today's count from daily-quota.json in
+// the same write. An error means no permit was given: the ledger or that file is
+// unreadable (never reset), the lock timed out, the request is invalid, or the
+// write failed. After a failed directory sync the reservation may be stored; it
+// stays while the launcher lives.
 func (l *Ledger) Admit(req Request) (Decision, error) {
 	if err := req.validate(); err != nil {
 		return Decision{}, err
@@ -964,8 +1112,9 @@ func (l *Ledger) Admit(req Request) (Decision, error) {
 	return dec, nil
 }
 
-// evaluate is the pure part of Admit over the already-released ledger. It
-// reports whether it changed st.
+// evaluate is the decision part of Admit over the already-released ledger; its
+// only I/O is the one-time quota import. It reports whether it changed st, which
+// it never does when it refuses.
 func (l *Ledger) evaluate(st *ledgerState, req Request, launcher int, start string, now time.Time) (Decision, bool, error) {
 	for i := range st.Entries {
 		e := &st.Entries[i]
@@ -1017,6 +1166,22 @@ func (l *Ledger) evaluate(st *ledgerState, req Request, launcher int, start stri
 	if !req.Kind.Repair() && req.Limits.RepairReserve > 0 && req.Limits.Machine-req.Limits.RepairReserve-usage.Machine < need {
 		return refuse(ReasonRepairReserve), false, nil
 	}
+	// quota stays local until the admission is certain: Admit also writes when it
+	// only released entries, and a refusal must not persist the import.
+	quota, unitDay := st.Quota, ""
+	if req.DailyLimit != nil && !req.Kind.Repair() {
+		if !quota.Imported {
+			used, err := importCount(l.store, now)
+			if err != nil {
+				return Decision{}, false, fmt.Errorf("daily quota: %w", err)
+			}
+			quota = LedgerQuota{Imported: true, Day: day(now), Used: used}
+		}
+		if quota.UsedOn(now) >= *req.DailyLimit {
+			return refuse(ReasonDailyQuota), false, nil
+		}
+		unitDay = day(now)
+	}
 
 	if len(st.Entries) >= maxEntries {
 		return Decision{}, false, ErrTooLarge
@@ -1029,18 +1194,44 @@ func (l *Ledger) evaluate(st *ledgerState, req Request, launcher int, start stri
 		HolderID: holder, Kind: req.Kind, Repo: req.Repo, Ticket: req.Ticket, Branch: req.Branch,
 		LauncherPID: launcher, LauncherStart: start,
 		Socket: req.Socket, Window: req.Window, LaunchID: req.LaunchID,
-		State: StateReserved, CreatedAt: now, UpdatedAt: now,
+		State: StateReserved, CreatedAt: now, UpdatedAt: now, UnitDay: unitDay,
 	}
 	if req.Dir != "" {
 		e.Dir = filepath.Clean(req.Dir)
+	}
+	if unitDay != "" {
+		st.Quota = LedgerQuota{Imported: true, Day: unitDay, Used: min(quota.UsedOn(now)+1, maxUsed)}
 	}
 	st.Entries = append(st.Entries, e)
 	st.dropWait(req.Repo, req.Ticket)
 	return Decision{Admitted: true, Permit: permitOf(e, false)}, true, nil
 }
 
+// MarkLaunch records that the permit's launch may now happen. The launcher calls
+// it before anything is spawned and spawns nothing if it fails. It also sets
+// UpdatedAt, so an inventory read before the spawn cannot release the worker.
+// Repeating it writes again, so a retry after a failed sync is durable. An entry
+// that is gone is ErrNotHeld and a confirmed one ErrInvalidRequest, both with
+// nothing written. It creates nothing.
+func (l *Ledger) MarkLaunch(p Permit) error {
+	return l.mutate(false, func(st *ledgerState, now time.Time) (bool, error) {
+		i := st.indexOf(p.HolderID)
+		if i < 0 {
+			return false, ErrNotHeld
+		}
+		e := &st.Entries[i]
+		if e.State != StateReserved {
+			return false, fmt.Errorf("%w: the entry is already confirmed", ErrInvalidRequest)
+		}
+		e.LaunchMarked, e.UpdatedAt = true, now
+		return true, nil
+	})
+}
+
 // Confirm hands the permit's reservation over to the worker's window: it sets
-// the entry's socket, window and directory and moves it to confirmed. It
+// the entry's socket, window and directory, stores a Core worker's run handle
+// (which the caller has verified; only its shape is checked here) and moves it to
+// confirmed. An entry that holds a quota unit needs its launch mark first. It
 // creates nothing; a permit that is no longer held is ErrNotHeld.
 func (l *Ledger) Confirm(p Permit, c Confirmation) error {
 	if c.Window == "" {
@@ -1052,6 +1243,9 @@ func (l *Ledger) Confirm(p Permit, c Confirmation) error {
 	if c.Socket == CoreSocket && !coreLaunchPattern.MatchString(c.LaunchID) {
 		return fmt.Errorf("%w: %s", ErrInvalidRequest, badCoreLaunchReason)
 	}
+	if c.RunHandle != "" && (c.Socket != CoreSocket || !runHandlePattern.MatchString(c.RunHandle)) {
+		return fmt.Errorf("%w: a run handle is 16 hex on a Herdr Core worker", ErrInvalidRequest)
+	}
 	return l.mutate(false, func(st *ledgerState, now time.Time) (bool, error) {
 		i := st.indexOf(p.HolderID)
 		if i < 0 {
@@ -1061,6 +1255,14 @@ func (l *Ledger) Confirm(p Permit, c Confirmation) error {
 		if e.Core() && c.Socket != CoreSocket {
 			// A tmux inventory would free a Core worker's slot while it runs.
 			return false, fmt.Errorf("%w: a Herdr Core entry cannot move to tmux", ErrInvalidRequest)
+		}
+		if e.UnitDay != "" && !e.LaunchMarked {
+			return false, fmt.Errorf("%w: the launch mark is not written", ErrInvalidRequest)
+		}
+		if c.RunHandle != "" {
+			e.RunHandle = c.RunHandle
+		} else if e.RunHandle != "" && c.LaunchID != e.LaunchID {
+			return false, fmt.Errorf("%w: the stored run handle belongs to another launch", ErrInvalidRequest)
 		}
 		e.Socket, e.Window, e.State, e.UpdatedAt = c.Socket, c.Window, StateConfirmed, now
 		if c.Dir != "" {
@@ -1074,16 +1276,94 @@ func (l *Ledger) Confirm(p Permit, c Confirmation) error {
 }
 
 // Release frees the permit's slot, for a launch that definitely failed before
-// any window existed. It creates nothing, and releasing a slot that is gone is
-// not an error.
+// any window existed. It is the launcher's statement that nothing was spawned, so
+// a reserved entry also gives its quota unit back, marked or not; a confirmed one
+// keeps it. An entry with a run handle is ErrInvalidRequest: HandOff frees it. It
+// creates nothing, and releasing a slot that is gone is not an error.
 func (l *Ledger) Release(p Permit) error {
 	return l.mutate(false, func(st *ledgerState, _ time.Time) (bool, error) {
 		i := st.indexOf(p.HolderID)
 		if i < 0 {
 			return false, nil
 		}
+		e := st.Entries[i]
+		if e.RunHandle != "" {
+			return false, fmt.Errorf("%w: a worker with a run handle is handed off", ErrInvalidRequest)
+		}
+		if e.State == StateReserved {
+			st.returnUnit(e)
+		}
 		st.Entries = slices.Delete(st.Entries, i, i+1)
 		return true, nil
+	})
+}
+
+// ReleaseAbsent frees the calling process's own reserved entry whose worker inv
+// shows absent, and reports whether it did. Unlike Release it says nothing about
+// the launch, so a marked entry keeps its quota unit. Under the lock it re-checks
+// that the entry is still reserved, launched by this process and WorkerAbsent;
+// anything else, a gone entry included, changes nothing. It creates nothing.
+func (l *Ledger) ReleaseAbsent(p Permit, inv Inventory) (bool, error) {
+	pid := l.pid()
+	start, _ := l.probe(pid)
+	freed := false
+	err := l.mutate(false, func(st *ledgerState, _ time.Time) (bool, error) {
+		i := st.indexOf(p.HolderID)
+		if i < 0 {
+			return false, nil
+		}
+		e := st.Entries[i]
+		if e.State != StateReserved || !e.ownedBy(pid, start) || e.WorkerIn(inv) != WorkerAbsent {
+			return false, nil
+		}
+		st.returnUnlaunched(e)
+		st.Entries = slices.Delete(st.Entries, i, i+1)
+		freed = true
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return freed, nil
+}
+
+// HandOff frees the slot of a finished Core worker and leaves a handoff mark with
+// its run handle, in one write, and reports whether it did. Only a confirmed
+// dispatch-kind entry with a handle, last updated before the given time (as in
+// ReleaseFinished), is moved; any other changes nothing. A full mark list is
+// ErrTooLarge and the entry keeps its slot. It creates nothing.
+func (l *Ledger) HandOff(holderID string, before time.Time) (bool, error) {
+	moved := false
+	err := l.mutate(false, func(st *ledgerState, now time.Time) (bool, error) {
+		i := st.indexOf(holderID)
+		if i < 0 {
+			return false, nil
+		}
+		e := st.Entries[i]
+		if e.State != StateConfirmed || e.Kind.Repair() || e.RunHandle == "" || !e.UpdatedAt.Before(before) {
+			return false, nil
+		}
+		if len(st.Handoffs) >= maxHandoffs {
+			return false, ErrTooLarge
+		}
+		st.Handoffs = append(st.Handoffs, Handoff{Repo: e.Repo, Ticket: e.Ticket, Kind: e.Kind, RunHandle: e.RunHandle, HandedOffAt: now})
+		st.Entries = slices.Delete(st.Entries, i, i+1)
+		moved = true
+		return true, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return moved, nil
+}
+
+// DropHandoff removes the handoff mark of a run the caller has proven gone.
+// Removing a mark that is not there is not an error, and it creates nothing.
+func (l *Ledger) DropHandoff(runHandle string) error {
+	return l.mutate(false, func(st *ledgerState, _ time.Time) (bool, error) {
+		n := len(st.Handoffs)
+		st.Handoffs = slices.DeleteFunc(st.Handoffs, func(h Handoff) bool { return h.RunHandle == runHandle })
+		return len(st.Handoffs) != n, nil
 	})
 }
 

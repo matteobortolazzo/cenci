@@ -2,6 +2,7 @@ package capacity
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 )
 
@@ -14,13 +15,18 @@ const (
 	maxUsed = 1_000_000_000
 )
 
+// ErrQuotaImported means the daily quota moved into the capacity ledger, so
+// this counter no longer reads or records it.
+var ErrQuotaImported = errors.New("the daily quota now lives in the capacity ledger")
+
 // DailyQuota counts dispatch launches per local calendar day in the capacity
 // store. The count is persisted, so it survives restarts and is shared by every
 // process using the same directory. The clock is passed to every call.
 //
 // A stored date other than today's reads as 0 used, whether it is earlier or
 // later (after a clock change). A file the store cannot read with certainty is
-// an error and is never reset or overwritten.
+// an error and is never reset or overwritten. Once the capacity ledger says it
+// imported this count, every read and record is ErrQuotaImported.
 type DailyQuota struct {
 	store *Store
 }
@@ -32,6 +38,12 @@ func NewDailyQuota(dir string) *DailyQuota {
 
 // day is the local calendar date of now.
 func day(now time.Time) string { return now.In(time.Local).Format(dayLayout) }
+
+// validDay reports whether s is a calendar date in dayLayout.
+func validDay(s string) bool {
+	parsed, err := time.Parse(dayLayout, s)
+	return err == nil && parsed.Format(dayLayout) == s
+}
 
 // quotaState is the persisted file: {"schema":1,"date":"YYYY-MM-DD","used":N}.
 type quotaState struct {
@@ -75,7 +87,7 @@ func decodeQuota(data []byte) (quotaState, error) {
 	if err := json.Unmarshal(fields["date"], &st.Date); err != nil {
 		return quotaState{}, ErrCorrupt
 	}
-	if parsed, err := time.Parse(dayLayout, st.Date); err != nil || parsed.Format(dayLayout) != st.Date {
+	if !validDay(st.Date) {
 		return quotaState{}, ErrCorrupt
 	}
 	if err := json.Unmarshal(fields["used"], &st.Used); err != nil || st.Used < 0 || st.Used > maxUsed {
@@ -86,11 +98,37 @@ func decodeQuota(data []byte) (quotaState, error) {
 
 // load reads the persisted state. An absent file is the zero state.
 func (q *DailyQuota) load() (quotaState, error) {
+	if q.imported() {
+		return quotaState{}, ErrQuotaImported
+	}
 	data, exists, err := q.store.ReadFile(quotaFileName)
 	if err != nil || !exists {
 		return quotaState{}, err
 	}
 	return decodeQuota(data)
+}
+
+// imported reports whether the capacity ledger says it holds the quota now. An
+// unreadable ledger reads as no: admission already refuses everything then and
+// reports its own reason.
+func (q *DailyQuota) imported() bool {
+	st, err := (&Ledger{store: q.store}).read()
+	return err == nil && st.Quota.Imported
+}
+
+// importCount is today's count in daily-quota.json, for the ledger's one-time
+// import. It takes no lock (the caller holds the store's) and, like the ledger,
+// requires a file only the current user can write.
+func importCount(s *Store, now time.Time) (int, error) {
+	data, exists, err := s.readFile(quotaFileName, maxFileBytes, true)
+	if err != nil || !exists {
+		return 0, err
+	}
+	st, err := decodeQuota(data)
+	if err != nil {
+		return 0, err
+	}
+	return usedOn(st, day(now)), nil
 }
 
 func usedOn(st quotaState, today string) int {
