@@ -23,6 +23,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2182,6 +2184,70 @@ func serveArmDaemon(t *testing.T, d *Daemon) (socket string, events <-chan ipc.H
 	go recv.Accept(ctx)
 	time.Sleep(20 * time.Millisecond)
 	return socket, recv.Events()
+}
+
+// #1601: an old client's raw line, with no launch_id key at all, is refused with
+// the missing-identity reason before any pane read, container lookup, record or
+// process, and the same PR can still be armed by a bound request afterwards.
+func TestForwardedArm_OldClientLineRefusedThenBoundArmConfirms(t *testing.T) {
+	d := newArmSpawnTestDaemon()
+	d.armSpawn = d.hostArmSpawn
+	calls := installArmSeams(t, fixedPane(boundPane()), fixedRepoDir("/repo"), okStart())
+	socket, _ := serveArmDaemon(t, d)
+
+	conn, err := net.Dial("unix", socket)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	line := `{"kind":"babysit-arm","pr":"42","repo":"o/r","agent":"claude","interval":900000000000,"tmux_pane":"%3"}` + "\n"
+	if _, err := conn.Write([]byte(line)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	raw, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read to EOF: %v (read %q)", err, raw)
+	}
+	if strings.Count(string(raw), "\n") != 1 || !strings.HasSuffix(string(raw), "\n") {
+		t.Fatalf("reply = %q, want exactly one line", raw)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatalf("reply %q is not one JSON object: %v", raw, err)
+	}
+	want := map[string]any{
+		"ok":      false,
+		"outcome": ipc.ArmOutcomeRefused,
+		"reason":  ReasonArmLaunchIdentityMissing,
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("reply = %v, want exactly %v", got, want)
+	}
+
+	if p, r, s := calls.pane.Load(), calls.resolve.Load(), calls.start.Load(); p != 0 || r != 0 || s != 0 {
+		t.Errorf("pane reads = %d, resolves = %d, starts = %d, want 0, 0 and 0", p, r, s)
+	}
+	record := babysit.SupervisionRecordPathForTest("o/r", "42")
+	if record == "" {
+		t.Fatal("no supervision record path, so its absence cannot be checked")
+	}
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stat of the supervision record = %v, want it not to exist", err)
+	}
+
+	resp, err := ipc.SendArmRequest(socket, validArmRequest())
+	if err != nil {
+		t.Fatalf("SendArmRequest: %v", err)
+	}
+	if want := (ipc.ArmResponse{OK: true, Outcome: ipc.ArmOutcomeConfirmed, Generation: 1}); resp != want {
+		t.Errorf("bound arm resp = %+v, want %+v", resp, want)
+	}
+	if got := calls.start.Load(); got != 1 {
+		t.Errorf("armStartBabysit calls = %d, want exactly 1", got)
+	}
 }
 
 // P8: the requested record exists, at generation 1 with the launch's fingerprint

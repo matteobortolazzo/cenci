@@ -4684,16 +4684,37 @@ bind source of the recorded container under the recorded runtime, provided its
 `origin` remote matches the request's `owner/repo`. The container never supplies a
 host path, and no other container is inspected, so a second running sandbox of the
 same repo (e.g. two worktrees), or another sandbox's rewritten `origin`, can neither
-block nor redirect the arm; an arm is never nacked **ambiguous**. A missing,
+block nor redirect the arm; an arm is never nacked **ambiguous**. A
 malformed or mismatched launch ID, a pane with no launch options and a bad recorded
 container or runtime all nack **arm request could not be matched to its sandbox
-launch**. A launch with no recorded ID (started before launch IDs, or whose pane tag
-failed) cannot arm until you relaunch the sandbox. A bound container that is gone
+launch**. A bound container that is gone
 (sandbox containers run with `--rm`, so a stopped one is removed and inspect reports
 it missing; the daemon does not read the container's running state), has no
 `/workspace` mount or whose `origin` does not match nacks **host repo not found**, and
 a failed or unparsable container inspect nacks as a **probe failed** rather than being
 treated as "no match". An unresolvable pane nacks separately.
+
+Two causes have their own refusal, sent before any tmux, container or process work
+(ticket #1601):
+
+- **No launch ID**: *arm request carried no sandbox launch identity; run cenci update
+  on the host, relaunch this sandbox, then arm again*. Launch-bound arming needs
+  cenci-watch 2.60.7 or later. The daemon's evidence is the presence of a launch ID,
+  not a version: an arm request carries no version. A current launch whose pane
+  tagging failed has no launch ID either, so it gets the same text. To recover, run
+  `cenci update` on the host, relaunch the sandbox and arm again. A sandbox launched
+  outside both tmux and Herdr Core gets no launch ID on any version, so relaunch it
+  from a tmux pane or arm on the host.
+- **A launch ID but no tmux pane**, for example from a Herdr Core terminal: *arming
+  from a sandbox terminal with no tmux pane, such as Herdr Core, is not supported
+  yet; run cenci babysit for this PR on the host*. To recover, run `cenci babysit
+  <pr> --agent <agent>` on the host.
+
+The recovery steps are the same on Linux and macOS. A host arm outside tmux watches
+the PR but opens no repair window, so arm from a host tmux pane when you want repairs.
+A request with neither a pane nor a launch ID gets the missing-identity text, and a
+non-empty pane that is not `%<digits>` is refused with
+`tmux pane must match %<digits>` whatever its launch ID.
 
 The host also caps live supervisors: a new (repo, PR) is refused with **arm supervisor
 limit reached** once that repo has 8 live supervisors or the host has 24, counting the
