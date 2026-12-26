@@ -73,6 +73,7 @@ on every merged PR, babysit separately reconciles split-parent completion at mer
 time from the live native GitHub parent/sub-issue graph. For each closed issue's
 native `parent`, once every native sub-issue on that parent reads closed, babysit
 closes a parent only when the merged PR closes it after a passed Parent Close Gate, and otherwise holds it for `/cenci:close <parent>`.
+The Parent Close Gate holds every UI parent for `/cenci:close <parent>`, even when every criterion is met, because it cannot prove the required screenshots.
 The merged PR's closing issues are matched by node ID. When two sibling PRs are open
 at the same time, neither run can know it is last, so no audit runs automatically:
 the parent is held, babysit prints the reason and posts a `parent-unaudited` comment

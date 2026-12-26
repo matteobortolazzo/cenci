@@ -133,7 +133,9 @@ pass | fail — <one line: counts, and for a fail the blocking rows or the missi
 before the gist exists) write the local capture paths as `Evidence: capture <locale>: <path>`
 instead of the `gist` lines; Phase 9 adds the gist lines after the upload. Write one line per
 configured locale; with no locales configured, leave ` <locale>` out (`Evidence: gist: <URL>`).
-Write `gallery` lines only when `gallery` is configured. Omit the
+Write `gallery` lines only when `gallery` is configured.
+A `gist` value must be an https URL with a host and a path; a `gallery` or `capture` value must be such a URL or a path ending in png, jpg, jpeg, webp or gif.
+Write the value bare, without backticks or a Markdown link. Omit the
 `Evidence:` lines entirely for a non-UI ticket. Keep every proof citation to repo-relative paths,
 test names, section anchors, or gist URLs — never file contents, configuration values, or command
 output (the table is embedded in the PR body and posted on the parent ticket).

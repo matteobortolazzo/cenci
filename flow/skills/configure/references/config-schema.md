@@ -166,6 +166,9 @@ applies to the whole repository, including a monorepo. Schema:
   configured source is required once per locale. An empty array means the same as an absent
   field. Default: none (one capture per source, with or without a locale).
 
+Each capture is recorded as an `Evidence: <source> <locale>: <value>` line, and a line whose value has another form counts as missing evidence.
+A `gist` value must be an https URL with a host and a path; a `gallery` or `capture` value must be such a URL or a path ending in png, jpg, jpeg, webp or gif.
+
 `skills/review/scripts/acceptance-verdict.sh` reads the field under `--ui` and `--ui-local` only,
 and only from the main checkout's `.cenci/config.json` (found through
 `git rev-parse --git-common-dir`), so a feature worktree cannot relax its own rule. A missing

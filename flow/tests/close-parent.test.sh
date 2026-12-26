@@ -36,6 +36,16 @@
 #  18 an already-closed UI parent with missing screenshots -> exit 6, stderr
 #     says it stays closed, not "left open"
 #  19 a gap row on an unterminated last line still creates its child
+#  20 a Design Direction heading at any level and in any case, with an optional
+#     trailing colon -> exit 6; `Design Directions` and a mid-sentence mention
+#     close
+#  21 --ui adds the screenshot requirement to a parent with no signal, and still
+#     fails closed on an unusable read
+#  22 `gallery` configured: a reasoned no-page line closes; without it exit 6
+#     names gallery
+#  23 an already-closed parent with gaps -> exit 4, stderr and comment say it is
+#     already closed and was not reopened
+#  24 a failed gap child creation: exit 2, "left open" only for an open parent
 #
 # A UI parent is scored against uiEvidence from the main checkout of the working
 # directory, so those cases run inside a throwaway repository under ${T}.
@@ -58,14 +68,15 @@ trap 'rm -rf "${T}"' EXIT
 mkdir -p "${T}/bin" && cp "${FIX}/gh.stub.sh" "${T}/bin/gh" && chmod +x "${T}/bin/gh"
 
 # run_case <name> <parent-fixture> <review> [extra args...] -- fresh state per case.
-# CASE_DIR, when set, is the working directory the script runs from.
+# CASE_DIR, when set, is the working directory the script runs from; GH_BIN,
+# when set, holds the `gh` to use instead of the recording stub.
 run_case() {
   local name="$1" fixture="$2" review="$3"; shift 3
   export GH_STUB_LOG="${T}/${name}.log" GH_STUB_STATE_DIR="${T}/${name}.state" GH_STUB_PARENT_FIXTURE="${fixture}"
   : > "${GH_STUB_LOG}"; rm -rf "${GH_STUB_STATE_DIR}"
   (
     if [[ -n "${CASE_DIR:-}" ]]; then cd "${CASE_DIR}" || exit 97; fi
-    PATH="${T}/bin:${PATH}" TMPDIR="${T}/tmp-${name}" bash "${SCRIPT}" --repo acme/widgets --parent 480 --review "${review}" "$@" > "${T}/${name}.out" 2> "${T}/${name}.err"
+    PATH="${GH_BIN:-${T}/bin}:${PATH}" TMPDIR="${T}/tmp-${name}" bash "${SCRIPT}" --repo acme/widgets --parent 480 --review "${review}" "$@" > "${T}/${name}.out" 2> "${T}/${name}.err"
   )
   echo $?
 }
@@ -329,6 +340,100 @@ printf '| # | Kind | Item | Status | Proof |\n|---|---|---|---|---|\n| 1 | edge 
 rc="$(run_case unterminated "${FIX}/parent-all-closed.json" "${T}/review-unterminated.md")"
 assert_eq "${rc}" "4" "case19 exit"
 assert_contains "$(cat "${T}/unterminated.out")" "created: #900 (item 2, missing)" "case19 child for the unterminated last row"
+
+# --- 20. the Design Direction heading at any level and case (#2085) --------------
+derive_parent dd-colon '.body = "### Goal\nx\n\n### Design Direction:\nUse cards.\n"'
+derive_parent dd-h2 '.body = "### Goal\nx\n\n## Design Direction\nUse cards.\n"'
+derive_parent dd-lower '.body = "### Goal\nx\n\n### design direction\nUse cards.\n"'
+derive_parent dd-h6-crlf '.body = "### Goal\r\nx\r\n\r\n###### DESIGN DIRECTION:\r\nUse cards.\r\n"'
+for signal in dd-colon dd-h2 dd-lower dd-h6-crlf; do
+  rc="$(CASE_DIR="${T}/uirepo" run_case "${signal}" "${T}/parent-${signal}.json" "${FIX}/review-full.md")"
+  assert_eq "${rc}" "6" "case20 ${signal} exit"
+  assert_contains "$(cat "${T}/${signal}.out")" "ui-evidence-missing: gist" "case20 ${signal} names the missing evidence"
+  assert_not_contains "$(cat "${T}/${signal}.log")" "issue close" "case20 ${signal} parent NOT closed"
+done
+derive_parent dd-plural '.body = "### Goal\nx\n\n### design directions\nNone.\n\n## Design Directions:\nNone.\n"'
+derive_parent dd-midsentence '.body = "### Goal\nWe keep the design direction as it is.\nThe ## Design Direction: notes are settled.\n"'
+for signal in dd-plural dd-midsentence; do
+  rc="$(CASE_DIR="${T}/uirepo" run_case "${signal}" "${T}/parent-${signal}.json" "${FIX}/review-full.md")"
+  assert_eq "${rc}" "0" "case20 ${signal} is not a UI parent"
+  assert_contains "$(cat "${T}/${signal}.out")" "closed: #480" "case20 ${signal} parent closed"
+done
+
+# --- 21. --ui adds the requirement to a parent with no signal --------------------
+rc="$(CASE_DIR="${T}/uirepo" run_case flagui "${FIX}/parent-all-closed.json" "${FIX}/review-full.md" --ui)"
+assert_eq "${rc}" "6" "case21 --ui exit"
+assert_contains "$(cat "${T}/flagui.out")" "outcome=evidence-missing" "case21 --ui outcome"
+assert_contains "$(cat "${T}/flagui.out")" "ui-evidence-missing: gist" "case21 --ui names the missing evidence"
+assert_not_contains "$(cat "${T}/flagui.log")" "issue close" "case21 --ui parent NOT closed"
+rc="$(CASE_DIR="${T}/uirepo" run_case noflag "${FIX}/parent-all-closed.json" "${FIX}/review-full.md")"
+assert_eq "${rc}" "0" "case21 the same parent without --ui exit"
+assert_contains "$(cat "${T}/noflag.out")" "closed: #480" "case21 the same parent without --ui closes"
+rc="$(CASE_DIR="${T}/uirepo" run_case flagshown "${FIX}/parent-all-closed.json" "${T}/review-evidence.md" --ui)"
+assert_eq "${rc}" "0" "case21 --ui with evidence exit"
+assert_contains "$(cat "${T}/flagshown.out")" "closed: #480" "case21 --ui with evidence closes"
+rc="$(CASE_DIR="${T}/uirepo" run_case flagbadread "${T}/parent-labels-string.json" "${FIX}/review-full.md" --ui)"
+assert_eq "${rc}" "2" "case21 --ui unusable read exit"
+assert_contains "$(cat "${T}/flagbadread.err")" "no usable labels or body" "case21 --ui still fails closed on an unusable read"
+assert_eq "$(writes_in "${T}/flagbadread.log")" "0" "case21 --ui unusable read zero writes"
+
+# --- 22. gallery configured: the no-page waiver ----------------------------------
+mkrepo galleryrepo '{ "uiEvidence": { "sources": ["gallery", "gist"] } }'
+{ cat "${T}/review-evidence.md" && printf 'Evidence: no gallery page: the items list has no gallery page\n'; } > "${T}/review-waiver.md" || die_setup "write review-waiver.md"
+rc="$(CASE_DIR="${T}/galleryrepo" run_case waiver "${T}/parent-ui-label.json" "${T}/review-waiver.md")"
+assert_eq "${rc}" "0" "case22 reasoned waiver exit"
+assert_contains "$(cat "${T}/waiver.out")" "closed: #480" "case22 reasoned waiver closes"
+rc="$(CASE_DIR="${T}/galleryrepo" run_case nowaiver "${T}/parent-ui-label.json" "${T}/review-evidence.md")"
+assert_eq "${rc}" "6" "case22 no gallery evidence exit"
+assert_contains "$(cat "${T}/nowaiver.out")" "ui-evidence-missing: gallery" "case22 names gallery"
+assert_not_contains "$(cat "${T}/nowaiver.out")" "ui-evidence-missing: gist" "case22 the gist line is accepted"
+assert_not_contains "$(cat "${T}/nowaiver.log")" "issue close" "case22 parent NOT closed"
+
+# --- 23. an already-closed parent with gaps is not called open -------------------
+ALREADY_CLOSED="#480 is already closed and was not reopened"
+derive_parent closed-gaps '.state = "CLOSED"'
+rc="$(run_case closedgaps "${T}/parent-closed-gaps.json" "${FIX}/review-gap.md")"
+assert_eq "${rc}" "4" "case23 exit"
+ERR="$(cat "${T}/closedgaps.err")"
+COMMENT="$(cat "${T}/closedgaps.state/comment-777.md" 2>/dev/null)"
+assert_contains "${ERR}" "${ALREADY_CLOSED}" "case23 stderr says the parent stays closed"
+assert_contains "${COMMENT}" "${ALREADY_CLOSED}" "case23 comment says the parent stays closed"
+assert_contains "${COMMENT}" "1 partial and 1 missing item(s) remain" "case23 comment still states the gaps"
+for forbidden in "left open" "is **not** closed"; do
+  assert_not_contains "${ERR}" "${forbidden}" "case23 stderr"
+  assert_not_contains "${COMMENT}" "${forbidden}" "case23 comment"
+done
+assert_contains "$(cat "${T}/closedgaps.out")" "created: #900 (item 2, missing)" "case23 gap child still created"
+assert_not_contains "$(cat "${T}/closedgaps.log")" "issue close" "case23 no close"
+assert_not_contains "$(cat "${T}/closedgaps.log")" "issue reopen" "case23 parent not reopened"
+assert_contains "$(cat "${T}/gaps.state/comment-777.md")" "#480 is **not** closed" "case23 an open parent's comment still says it is not closed"
+
+# --- 24. a failed gap child creation ---------------------------------------------
+# A second stand-in `gh` whose issue create answers with no number.
+mkdir -p "${T}/bin-nonum" || die_setup "mkdir bin-nonum"
+printf '#!/usr/bin/env bash\ncase "$*" in *"issues -X POST"*) echo not-a-number; exit 0 ;; esac\nexec "%s" "$@"\n' "${T}/bin/gh" > "${T}/bin-nonum/gh" || die_setup "write bin-nonum/gh"
+chmod +x "${T}/bin-nonum/gh" || die_setup "chmod bin-nonum/gh"
+# <label>~<parent fixture>
+while IFS='~' read -r label fixture; do
+  export GH_STUB_FAIL_PATTERN="issues -X POST"
+  rc="$(run_case "createfail-${label}" "${fixture}" "${FIX}/review-gap.md")"
+  unset GH_STUB_FAIL_PATTERN
+  assert_eq "${rc}" "2" "case24 ${label} failed create exit"
+  assert_contains "$(cat "${T}/createfail-${label}.err")" "creating the gap child for item 2 failed" "case24 ${label} failed create message"
+  rc="$(GH_BIN="${T}/bin-nonum" run_case "nonum-${label}" "${fixture}" "${FIX}/review-gap.md")"
+  assert_eq "${rc}" "2" "case24 ${label} unnumbered create exit"
+  assert_contains "$(cat "${T}/nonum-${label}.err")" "returned no numeric number" "case24 ${label} unnumbered create message"
+done <<ROWS
+open~${FIX}/parent-all-closed.json
+closed~${T}/parent-closed-gaps.json
+ROWS
+for case_name in createfail-open nonum-open; do
+  assert_contains "$(cat "${T}/${case_name}.err")" "parent #480 left open" "case24 ${case_name} says the parent is left open"
+done
+for case_name in createfail-closed nonum-closed; do
+  assert_contains "$(cat "${T}/${case_name}.err")" "${ALREADY_CLOSED}" "case24 ${case_name} says the parent stays closed"
+  assert_not_contains "$(cat "${T}/${case_name}.err")" "left open" "case24 ${case_name} does not claim the parent is open"
+done
 
 echo "close-parent.test.sh: failures=${failures}"
 [[ "${failures}" -eq 0 ]]
