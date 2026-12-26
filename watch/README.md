@@ -2915,7 +2915,8 @@ Every kind also requires a well-formed plan structure: any front matter is close
 line, no fence is left open, and `## Ticket Details`, `## Implementation Plan` and
 `## Architectural Context` each appear exactly once. Otherwise the plan holds `inconclusive`.
 
-A plan with `status: awaiting-input` holds `escalated` under every autonomous kind. The attended
+The plan's `status` must be `planned` under every autonomous kind: `awaiting-input` holds
+`escalated`, and a missing, empty or any other value holds `inconclusive`. The attended
 input follows Phase 1's order, not the unattended test below: `CENCI_ATTENDED=1` is attended,
 `0` is not, an unset variable asks `planning.attended` (a failed query prints one line and counts
 as not attended) and any other value is not attended. `planning.autonomy` and
@@ -2932,6 +2933,36 @@ Existing records for the same bytes are preserved: a `held` one is returned unch
 mode, a `human` one is kept with a warning, and one of the requested kind is a no-op. The planning
 skills do not read `decision: held` yet (#1847), so an attended `plan --approve` can still
 continue a plan held this way. An unattended one is refused.
+
+**The re-check at use (ticket #2056).** The table above is what runs when the record is
+written. An unattended `plan --approve` that moves a ticket out of `waiting_for_plan_approval`
+over a matching `lean`, `lean-decided`, `lean-resumed` or `trivial` record runs the
+sensitive-path and destructive-signal checks again, on the current plan bytes, under policy
+read afresh from the confirmed default-branch tip. `trivial` gets both checks too: only the
+scanned headings its plan has are scanned, with no missing-heading match, while a repeated
+heading or an open fence under one still holds. A failed check refuses the call (exit `1`,
+the reason in `errors[]`) and, although the call is refused, saves a `held` record with the
+computed reason. Only the record changes, not the stage. A malformed, unconfirmed or
+unreadable policy, or a plan without exactly one `## Implementation Plan`, holds
+`inconclusive`, so a transient network failure here needs a human release too. The policy read
+runs under the ticket lock. `human` records, no-op approves and attended sessions are not
+re-checked.
+
+**Execute and worktree (ticket #2056).** An unattended `cenci pipeline execute <id>` or
+`cenci pipeline worktree <id>` (`--slug` or `--attach`) refuses a `held` or unreadable record
+and names `cenci dispatch approve <id>`. A ticket with no record still runs. Neither command
+re-runs the two checks or the hash check, and an attended session is not gated. When the state
+file itself cannot be read, `dispatch approve` cannot load it either: run
+`cenci pipeline reset <id>` first.
+
+What is not re-checked at use:
+
+- the coordinated `plan` and `execute` calls with `--use-authorization`, so a coordinated
+  launch can run a plan that tip policy would now hold;
+- an eligible record written by a re-plan of a ticket already at or past `plan_approved`.
+
+A `trivial` record never had the two checks when it was written, so in both of these cases
+neither check runs on it in Go.
 
 What dispatch does with it:
 
@@ -2950,7 +2981,8 @@ Every skip launches nothing and edits no label. Release a held plan with
 launching `/cenci:implement .plans/<file>` yourself. The same rules are enforced again
 at the execution boundary by `cenci pipeline plan <id> --approve` (see
 [Pipeline stage commands](#pipeline-stage-commands-cenci-pipeline)). Limits and the
-content-exact binding are documented in `watch/docs/dispatch-reconcile.md`.
+content-exact binding are documented in `watch/docs/dispatch-reconcile.md`. Unattended
+`execute` and `worktree` apply only the held-or-unreadable rule above.
 
 **Who is unattended.** A session counts as unattended when `CENCI_ATTENDED` is exactly
 `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`. Every dispatched session pins
@@ -5220,7 +5252,9 @@ Behavior:
   persisted stage value.
 - `execute` is blocked until the plan has been explicitly approved
   (`plan --approve`); running it any earlier is a domain error, not a
-  transition.
+  transition. An unattended `execute` also refuses a held or unreadable plan
+  authorization and leaves the state file unchanged (see
+  [Plan authorization](#plan-authorization)).
 - `plan --authorization <held|lean|trivial|lean-resumed|lean-decided>`
   (ticket #1464) records the plan-authorization record described in
   [Plan authorization](#plan-authorization), bound to the SHA-256 of the plan
@@ -5259,7 +5293,9 @@ Behavior:
   `waiting_for_plan_approval` is admitted only for a recorded, non-held
   authorization whose hash matches the plan's current bytes; a held, changed,
   unrecorded or unreadable record returns `errors[]`, exits `1` and leaves the
-  stage at `waiting_for_plan_approval`. At or past `plan_approved` (the no-op)
+  stage at `waiting_for_plan_approval`. An autonomous record must then also pass
+  the [re-check at use](#plan-authorization): a failure saves a `held` record although
+  the call is refused. At or past `plan_approved` (the no-op)
   it refuses only a held or unreadable record. In an **attended** session it
   records `human` (source `attended-launch`) for the current hash over a held,
   absent or changed record, keeps a matching autonomous or human one, and
@@ -5341,7 +5377,8 @@ label lifecycle, worktree create/cleanup, artifact tracking, read-only
 plan-file discovery/validation/freshness, and deferred-item (`Followup`)
 bookkeeping. Each verb renders the same JSON contract as the stage commands,
 except `followup`, which has its own `{followup, warnings, errors}` result
-(see below).
+(see below). In an unattended session `worktree` refuses a held or unreadable plan
+authorization before any git write (see [Plan authorization](#plan-authorization)).
 
 ```bash
 cenci pipeline label 42 --transition working                     # verifies/claims exclusive gh assignee ownership, applies "Working"

@@ -305,7 +305,7 @@ func runPositiveChain(t *testing.T, split bool) {
 		t.Fatalf("phase D: pipeline plan --authorization lean-resumed failed: %v", err)
 	}
 	if !split {
-		if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local}); err != nil {
+		if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local, Policy: h.planPolicy}); err != nil {
 			t.Fatalf("phase D: pipeline plan --approve failed: %v", err)
 		}
 	}
@@ -334,7 +334,7 @@ func runPositiveChain(t *testing.T, split bool) {
 		t.Fatalf("phase E: expected exactly one Claude implementation pickup of the approved file, got %+v", captured)
 	}
 	if split {
-		if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local}); err != nil {
+		if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local, Policy: h.planPolicy}); err != nil {
 			t.Fatalf("phase E: Claude could not verify and enter the released plan: %v", err)
 		}
 	}
@@ -625,6 +625,53 @@ func TestAutonomousChain_ComputedHoldNeverExecutesUnattended(t *testing.T) {
 	}
 	if got := gitTest(t, h.local, "worktree", "list", "--porcelain"); strings.Contains(got, "\nworktree ") {
 		t.Fatalf("a held plan must create no worktree: %s", got)
+	}
+}
+
+// TestAutonomousChain_ReplanHoldBlocksExecuteAndWorktree (#2056): an approved
+// ticket is re-planned at plan_approved onto a sensitive path, which records a
+// computed hold without moving the stage. The unattended session is then refused
+// both `execute` and the worktree, and git lists no linked worktree.
+func TestAutonomousChain_ReplanHoldBlocksExecuteAndWorktree(t *testing.T) {
+	h := newChainHarness(t)
+	h.commitAndPushConfig(chainRepoConfigLean)
+	h.seedIssue(101, "Re-planned change", "body", []string{"Refined", "Working"}, []string{"octocat"})
+	planPath := writeChainPlan(t, h.local, 101, [][2]string{
+		{"status", "planned"}, {"approval", "lean"}, {"planCommitSha", gitTest(t, h.local, "rev-parse", "HEAD")},
+	})
+	for _, opts := range []pipeline.Opts{
+		{Stage: "prepare", ID: "101", RepoRoot: h.local},
+		h.authorizeOpts("101", pipeline.AuthorizationLean),
+		{Stage: "plan", Approve: true, ID: "101", RepoRoot: h.local, Policy: h.planPolicy},
+	} {
+		if _, err := pipeline.Run(opts); err != nil {
+			t.Fatalf("pipeline %s (approve=%t): %v", opts.Stage, opts.Approve, err)
+		}
+	}
+
+	writePlan(t, h.local, filepath.Base(planPath), strings.Replace(string(chainReadFile(t, planPath)),
+		"`feature.txt`", "`watch/internal/pipeline/authorization.go`", 1))
+	out, err := pipeline.Run(h.authorizeOpts("101", pipeline.AuthorizationLean))
+	if err != nil || out.Decision != string(pipeline.AuthorizationHeld) {
+		t.Fatalf("re-plan = (decision %q, %v), want held with no error", out.Decision, err)
+	}
+	st, err := pipeline.GetArtifacts(pipeline.ArtifactOpts{ID: "101", RepoRoot: h.local})
+	if err != nil {
+		t.Fatalf("GetArtifacts: %v", err)
+	}
+	if a, class := pipeline.ParseAuthorization(st.Authorization); st.Stage != pipeline.StagePlanApproved || class != pipeline.AuthorizationRecorded || a.Kind != pipeline.AuthorizationHeld {
+		t.Fatalf("stage = %q, authorization = %+v (%s), want a held record at %q", st.Stage, a, class, pipeline.StagePlanApproved)
+	}
+
+	_, executeErr := pipeline.Run(pipeline.Opts{Stage: "execute", ID: "101", RepoRoot: h.local})
+	_, _, worktreeErr := pipeline.CreateWorktree(pipeline.WorktreeOpts{ID: "101", Slug: "chain", RepoRoot: h.local})
+	for name, err := range map[string]error{"execute": executeErr, "worktree": worktreeErr} {
+		if !errors.Is(err, pipeline.ErrAuthorizationHeld) || !strings.Contains(err.Error(), "`cenci dispatch approve 101`") {
+			t.Errorf("unattended %s err = %v, want ErrAuthorizationHeld naming the release command", name, err)
+		}
+	}
+	if got := gitTest(t, h.local, "worktree", "list", "--porcelain"); strings.Contains(got, "\nworktree ") {
+		t.Errorf("a held plan must create no worktree: %s", got)
 	}
 }
 

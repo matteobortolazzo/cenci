@@ -589,6 +589,8 @@ func TestValidateBranchName_LeadingDash_Rejected(t *testing.T) {
 // branch this fix adds is not just theoretical: it fires, and the overall
 // operation still succeeds, exactly as the finding requires.
 func TestAttachWorktree_CorruptedPriorState_SucceedsWithAdvisoryWarning(t *testing.T) {
+	// An unattended session refuses an unreadable state file (#2056).
+	setAttended(t)
 	repoRoot := t.TempDir()
 	initGitRepoWithCommit(t, repoRoot)
 	stateDir := t.TempDir()
@@ -1053,6 +1055,234 @@ func TestCreateWorktree_RecordedBranchDeletedButDirStays_NotRegisteredAndKeepsTo
 			}
 			if _, statErr := os.Stat(first.WorktreePath); statErr != nil {
 				t.Errorf("worktree directory %s: %v, want it left in place", first.WorktreePath, statErr)
+			}
+		})
+	}
+}
+
+// =====================================================================
+// Plan authorization at use (#2056): an unattended `worktree` refuses a
+// held or unreadable record before any git write.
+// =====================================================================
+
+const (
+	heldRecord       = `{"kind":"held","planSha256":"` + otherHash + `","recordedAt":"2026-01-02T03:04:05Z"}`
+	leanRecord       = `{"kind":"lean","planSha256":"` + otherHash + `","recordedAt":"2026-01-02T03:04:05Z"}`
+	unreadableRecord = `{"kind":"bogus"}`
+)
+
+var refusedRecords = []struct {
+	name, record string
+	sentinel     error
+}{
+	{"held", heldRecord, ErrAuthorizationHeld},
+	{"unreadable", unreadableRecord, ErrAuthorizationUnreadable},
+}
+
+// worktreeStatePath is ticket 42's state file under stateDir.
+func worktreeStatePath(stateDir string) string { return filepath.Join(stateDir, "42.json") }
+
+// seedWorktreeState writes ticket 42 at plan_approved with record ("" is none).
+func seedWorktreeState(t *testing.T, stateDir, record string) {
+	t.Helper()
+	s := State{ID: "42", SchemaVersion: CurrentSchemaVersion, Stage: StagePlanApproved, Authorization: []byte(record)}
+	if err := saveState(worktreeStatePath(stateDir), s); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+}
+
+func readStateText(t *testing.T, stateDir string) string {
+	t.Helper()
+	b, err := os.ReadFile(worktreeStatePath(stateDir))
+	if err != nil {
+		t.Fatalf("read state file: %v", err)
+	}
+	return string(b)
+}
+
+// assertUseRefused pins the sentinel and the release command: the sentinel alone
+// does not tell the refusal apart from ErrWorktreeExists by text.
+func assertUseRefused(t *testing.T, err, sentinel error) {
+	t.Helper()
+	if !errors.Is(err, sentinel) {
+		t.Fatalf("error = %v, want errors.Is(_, %v)", err, sentinel)
+	}
+	assertNamesRelease(t, err)
+}
+
+func TestCreateWorktree_UnattendedHeldOrUnreadable_IsRefusedBeforeAnyGitWrite(t *testing.T) {
+	setUnattended(t)
+	for _, tc := range refusedRecords {
+		t.Run(tc.name, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			initGitRepoWithCommit(t, repoRoot)
+			stateDir := t.TempDir()
+			seedWorktreeState(t, stateDir, tc.record)
+			before := readStateText(t, stateDir)
+			calls := recordingRealCommand(t)
+
+			_, _, err := CreateWorktree(WorktreeOpts{ID: "42", Slug: "add-thing", RepoRoot: repoRoot, StateDir: stateDir})
+			assertUseRefused(t, err, tc.sentinel)
+			if _, statErr := os.Stat(filepath.Join(repoRoot, ".worktrees")); !os.IsNotExist(statErr) {
+				t.Errorf(".worktrees stat = %v, want no directory", statErr)
+			}
+			if branchExists(t, repoRoot, "feature/42-add-thing") {
+				t.Error("a branch was created by a refused call")
+			}
+			if len(*calls) != 0 {
+				t.Errorf("git calls = %v, want none", *calls)
+			}
+			if after := readStateText(t, stateDir); after != before {
+				t.Errorf("state changed: %s", after)
+			}
+		})
+	}
+}
+
+func TestAttachWorktree_UnattendedHeldOrUnreadable_IsRefusedAndRecordsNothing(t *testing.T) {
+	setUnattended(t)
+	for _, tc := range refusedRecords {
+		t.Run(tc.name, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			initGitRepoWithCommit(t, repoRoot)
+			worktreeDir := filepath.Join(t.TempDir(), "external-worktree")
+			gitWorktreeAdd(t, repoRoot, worktreeDir, "custom-work")
+			stateDir := t.TempDir()
+			seedWorktreeState(t, stateDir, tc.record)
+			before := readStateText(t, stateDir)
+
+			_, _, err := AttachWorktree(WorktreeOpts{ID: "42", RepoRoot: repoRoot, StateDir: stateDir, AttachPath: worktreeDir})
+			assertUseRefused(t, err, tc.sentinel)
+			if after := readStateText(t, stateDir); after != before {
+				t.Errorf("state changed, want no branch or path recorded: %s", after)
+			}
+		})
+	}
+}
+
+func TestCreateWorktree_UnattendedHeldOverARecordedWorktree_RefusesAndLeavesIt(t *testing.T) {
+	setUnattended(t)
+	repoRoot := t.TempDir()
+	initGitRepoWithCommit(t, repoRoot)
+	stateDir := t.TempDir()
+	o := WorktreeOpts{ID: "42", Slug: "add-thing", RepoRoot: repoRoot, StateDir: stateDir}
+	first, _, err := CreateWorktree(o)
+	if err != nil {
+		t.Fatalf("first CreateWorktree: %v", err)
+	}
+	s, err := loadState(worktreeStatePath(stateDir))
+	if err != nil {
+		t.Fatalf("load state: %v", err)
+	}
+	s.Authorization = []byte(heldRecord)
+	if err := saveState(worktreeStatePath(stateDir), s); err != nil {
+		t.Fatalf("seed held record: %v", err)
+	}
+
+	_, _, err = CreateWorktree(o)
+	assertUseRefused(t, err, ErrAuthorizationHeld)
+	if _, statErr := os.Stat(first.WorktreePath); statErr != nil {
+		t.Errorf("recorded worktree: %v, want it left in place", statErr)
+	}
+	if !branchExists(t, repoRoot, first.Branch) {
+		t.Errorf("branch %s is gone, want it left in place", first.Branch)
+	}
+}
+
+// No record is a legacy in-flight run; a lean record at plan_approved is the
+// Codex call order, `worktree` before `execute`.
+func TestCreateWorktree_UnattendedAbsentOrLeanRecord_Creates(t *testing.T) {
+	setUnattended(t)
+	for name, record := range map[string]string{"no record": "", "lean at plan_approved": leanRecord} {
+		t.Run(name, func(t *testing.T) {
+			repoRoot := t.TempDir()
+			initGitRepoWithCommit(t, repoRoot)
+			stateDir := t.TempDir()
+			seedWorktreeState(t, stateDir, record)
+
+			got, _, err := CreateWorktree(WorktreeOpts{ID: "42", Slug: "add-thing", RepoRoot: repoRoot, StateDir: stateDir})
+			if err != nil {
+				t.Fatalf("CreateWorktree: %v", err)
+			}
+			if got.Branch != "feature/42-add-thing" || got.Stage != StagePlanApproved {
+				t.Errorf("state = branch %q stage %q, want the new branch before execute", got.Branch, got.Stage)
+			}
+		})
+	}
+}
+
+func TestAttachWorktree_UnattendedUnreadableStateFile_IsRefused(t *testing.T) {
+	setUnattended(t)
+	repoRoot := t.TempDir()
+	initGitRepoWithCommit(t, repoRoot)
+	worktreeDir := filepath.Join(t.TempDir(), "external-worktree")
+	gitWorktreeAdd(t, repoRoot, worktreeDir, "custom-work")
+	stateDir := t.TempDir()
+	if err := os.WriteFile(worktreeStatePath(stateDir), []byte("{not valid json"), 0o644); err != nil {
+		t.Fatalf("seed corrupted state: %v", err)
+	}
+
+	_, _, err := AttachWorktree(WorktreeOpts{ID: "42", RepoRoot: repoRoot, StateDir: stateDir, AttachPath: worktreeDir})
+	assertUseRefused(t, err, ErrAuthorizationUnreadable)
+	if !strings.Contains(err.Error(), "decode state file") {
+		t.Errorf("error = %q, want the read failure as its cause", err)
+	}
+	if after := readStateText(t, stateDir); after != "{not valid json" {
+		t.Errorf("state changed: %s", after)
+	}
+}
+
+// A repo root that cannot be resolved is reported as that, not as the unreadable
+// plan authorization the state read would fail with for the same reason.
+func TestWorktree_UnattendedOutsideARepo_ReportsTheRootFailure(t *testing.T) {
+	setUnattended(t)
+	dir := t.TempDir()
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(dir))
+	t.Chdir(dir)
+
+	calls := map[string]func() error{
+		"create": func() error {
+			_, _, err := CreateWorktree(WorktreeOpts{ID: "42", Slug: "add-thing"})
+			return err
+		},
+		"attach": func() error {
+			_, _, err := AttachWorktree(WorktreeOpts{ID: "42", AttachPath: dir})
+			return err
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call()
+			if err == nil || !strings.Contains(err.Error(), "resolve main checkout root") {
+				t.Fatalf("error = %v, want the repo root failure", err)
+			}
+			if errors.Is(err, ErrAuthorizationUnreadable) {
+				t.Errorf("error = %q, want no plan authorization refusal", err)
+			}
+		})
+	}
+}
+
+func TestWorktree_AttendedSessions_RunOverAHeldRecordAndLeaveIt(t *testing.T) {
+	for name, env := range map[string][2]string{"attended": {"1", ""}, "host-config": {"0", AttendedOriginHostConfig}} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(AttendedEnv, env[0])
+			t.Setenv(AttendedOriginEnv, env[1])
+			repoRoot := t.TempDir()
+			initGitRepoWithCommit(t, repoRoot)
+			stateDir := t.TempDir()
+			seedWorktreeState(t, stateDir, heldRecord)
+
+			created, _, err := CreateWorktree(WorktreeOpts{ID: "42", Slug: "add-thing", RepoRoot: repoRoot, StateDir: stateDir})
+			if err != nil {
+				t.Fatalf("CreateWorktree: %v", err)
+			}
+			attached, _, err := AttachWorktree(WorktreeOpts{ID: "42", RepoRoot: repoRoot, StateDir: stateDir, AttachPath: created.WorktreePath})
+			if err != nil {
+				t.Fatalf("AttachWorktree: %v", err)
+			}
+			if rec, class := ParseAuthorization(attached.Authorization); class != AuthorizationRecorded || rec.Kind != AuthorizationHeld || rec.PlanSHA256 != otherHash {
+				t.Errorf("record = %+v (%s), want it left as stored", rec, class)
 			}
 		})
 	}

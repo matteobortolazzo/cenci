@@ -431,6 +431,21 @@ against a confirmed-tip fixture and the real `RunOnce` chain.
 | P19, P21 | Existing records are preserved, a repeated call changes nothing, and `cenci dispatch approve` releases a computed hold. | `TestRun_PersistAutonomous_SameKindSameHash_IsANoOp`, `TestPipelinePlanAuthorization_RepeatLeavesTheRecordAndApproveFollowsIt`, `TestApproveHeldPlan_ReleasesAComputedHold`, `TestDispatchApprove_ReleasesAComputedHold` |
 | P22 | A plan held by the computed verdict never reaches a launch, execute or a worktree in an unattended session. | `TestAutonomousChain_ComputedHoldNeverExecutesUnattended` |
 
+### #2056 — the approval backstops at use
+
+The Go tests drive `pipeline.Run` and the worktree engine over real state files and git
+repositories, the built `cenci pipeline` command against a confirmed-tip fixture and the real
+dispatch chain harness.
+
+| Criterion | Claim | Named tests |
+| --- | --- | --- |
+| P20 | An unattended approve over an autonomous record re-runs both checks under fresh tip policy and saves `held` when they fail, also for an unreadable policy or an unscopable plan. | `TestRun_ApproveUnattended_ReCheck_EligiblePlanIsAdmittedWithOnePolicyRead`, `TestRun_ApproveUnattended_ReCheck_SizeOnlyTrivialPlanIsAdmitted`, `TestRun_ApproveUnattended_ReCheck_IneligibleBytesAreHeld`, `TestRun_ApproveUnattended_ReCheck_UntrustedPolicyHoldsInconclusive`, `TestRun_ApproveUnattended_ReCheck_UnscopablePlanHoldsInconclusive`, `TestPipelinePlanApprove_UnattendedRechecksTheTipPolicy` |
+| P20 | Only the authorization is saved, against the loaded state, and policy is read only when the re-check runs. | `TestRun_ApproveUnattended_ReCheck_SavesOnlyTheAuthorization`, `TestRun_ApproveUnattended_ReCheck_AfterAdoption_KeepsThePersistedStage`, `TestRun_ApproveUnattended_ReCheck_SaveFailureStillRefuses`, `TestRun_ApproveUnattended_ReCheck_SecondApproveIsRefusedAsHeldWithoutAPolicyRead`, `TestRun_ApproveUnattended_ReCheck_ReleasedHoldIsAdmittedWithoutAPolicyRead`, `TestRun_Approve_ReadsNoPolicyWhenNoReCheckRuns`, `TestPipelineCoordinatedUseAuthorizationIsNotRechecked` |
+| Missing headings | Only a `trivial` record is excused a missing scanned heading; a duplicate heading or an open fence still holds. | `TestRecheckBackstops_EligiblePlanHoldsNoKind`, `TestRecheckBackstops_MissingHeadingPerKind`, `TestRecheckBackstops_TrivialDuplicateHeadingAndOpenFenceStillHold`, `TestRecheckBackstops_OpenFenceInAnUnscannedSectionHoldsInconclusive` |
+| Execute refusal | An unattended `execute` refuses a held or unreadable record; other and absent records and attended sessions run. | `TestRun_ExecuteUnattended_HeldOrUnreadable_IsRefused`, `TestRun_ExecuteUnattended_AbsentOrOtherRecord_Runs`, `TestRun_ExecuteUnattended_BelowPlanApproved_KeepsTheTooEarlyError`, `TestRun_ExecuteAttended_HeldRecord_RunsAndKeepsTheRecord`, `TestPipelineExecute_UnattendedRefusesAHeldRecord`, `TestAutonomousChain_ReplanHoldBlocksExecuteAndWorktree` |
+| Worktree refusal | An unattended `worktree` refuses a held or unreadable record before any git write. | `TestCreateWorktree_UnattendedHeldOrUnreadable_IsRefusedBeforeAnyGitWrite`, `TestAttachWorktree_UnattendedHeldOrUnreadable_IsRefusedAndRecordsNothing`, `TestCreateWorktree_UnattendedHeldOverARecordedWorktree_RefusesAndLeavesIt`, `TestCreateWorktree_UnattendedAbsentOrLeanRecord_Creates`, `TestAttachWorktree_UnattendedUnreadableStateFile_IsRefused`, `TestWorktree_AttendedSessions_RunOverAHeldRecordAndLeaveIt`, `TestPipelineWorktree_SlugUnattendedOverAHeldRecord_Exit1`, `TestAutonomousChain_ReplanHoldBlocksExecuteAndWorktree` |
+| `status` | A plan `status` other than `planned` is held. | `TestRun_PersistAutonomous_PlanStatusNotPlanned_HoldsInconclusive`, `TestRun_PersistAutonomous_PlanStatusNotPlanned_ListsInconclusiveOnceInOrder` |
+
 ### #2030 — comment text never selects a hold
 
 The two flow suites pin the procedure text, not a live model run.

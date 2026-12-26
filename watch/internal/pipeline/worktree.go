@@ -126,6 +126,31 @@ func resolveMainRoot(repoRoot string) (string, error) {
 	return resolveRepoRoot(cwd)
 }
 
+// checkWorktreeRelease refuses, in an unattended session only, a ticket whose
+// plan authorization is held or cannot be read (#2056), so CreateWorktree and
+// AttachWorktree call it before any git write, and after resolving the main
+// root, whose failure would otherwise read as an unreadable record. A state file
+// that cannot be read
+// counts as an unreadable record. It checks no hash and re-runs no check, and it
+// is a point-in-time read without the ticket lock: a hold recorded after it is
+// not seen.
+func checkWorktreeRelease(o WorktreeOpts) error {
+	if !Unattended() {
+		return nil
+	}
+	s, err := GetArtifacts(ArtifactOpts{ID: o.ID, RepoRoot: o.RepoRoot, StateDir: o.StateDir})
+	var blocked error
+	if err != nil {
+		blocked = fmt.Errorf("%w: %w", ErrAuthorizationUnreadable, err)
+	} else {
+		blocked = blockedRecord(s.Authorization)
+	}
+	if blocked == nil {
+		return nil
+	}
+	return withRelease(fmt.Errorf("worktree for #%s: %w", o.ID, blocked), o.ID)
+}
+
 // worktreeNames computes the deterministic dir + branch pair for id+slug:
 // `.worktrees/<id>-<slug>` under mainRoot, and branch `feature/<id>-<slug>`.
 func worktreeNames(mainRoot, id, slug string) (dir, branch string) {
@@ -147,7 +172,8 @@ func gitBranchExists(root, branch string) bool {
 // checkout root, records Branch + WorktreePath into the persisted pipeline
 // state, and rolls back any partial state (dir and/or branch) on failure.
 // Returns ErrWorktreeExists (errors.Is-detectable) when the target
-// dir/branch already exists.
+// dir/branch already exists. An unattended call over a held or unreadable plan
+// authorization is refused first, reuse included (checkWorktreeRelease).
 //
 // Idempotent resume (ticket #1293): when the target dir exists AND the
 // persisted state records exactly this dir + branch AND git lists that dir as
@@ -168,6 +194,9 @@ func CreateWorktree(o WorktreeOpts) (State, []string, error) {
 	mainRoot, err := resolveMainRoot(o.RepoRoot)
 	if err != nil {
 		return State{}, nil, fmt.Errorf("resolve main checkout root: %w", err)
+	}
+	if err := checkWorktreeRelease(o); err != nil {
+		return State{}, nil, err
 	}
 
 	dir, branch := worktreeNames(mainRoot, o.ID, o.Slug)
@@ -448,10 +477,20 @@ func resolveAttachPath(mainRoot, attachPath string) (string, error) {
 // value. There is no rollback path: attach creates nothing, so a
 // SetArtifacts failure is returned as-is, with no git side effects to undo
 // (unlike CreateWorktree).
+//
+// An unattended call over a held or unreadable plan authorization, an
+// unreadable state file included, is refused right after the main root is
+// resolved, before the attach path or the worktree list is read
+// (checkWorktreeRelease); the "could not read prior pipeline state" warning is
+// therefore reached by an attended session only, or by a read that fails after
+// that check.
 func AttachWorktree(o WorktreeOpts) (State, []string, error) {
 	mainRoot, err := resolveMainRoot(o.RepoRoot)
 	if err != nil {
 		return State{}, nil, fmt.Errorf("resolve main checkout root: %w", err)
+	}
+	if err := checkWorktreeRelease(o); err != nil {
+		return State{}, nil, err
 	}
 
 	resolvedAttach, err := resolveAttachPath(mainRoot, o.AttachPath)

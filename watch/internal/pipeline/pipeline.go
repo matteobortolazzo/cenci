@@ -25,11 +25,12 @@ import (
 // rejected on any other stage and together with Approve. An autonomous kind is
 // recorded only when the plan is eligible, else held (#1846).
 //
-// Attended and Policy (#1846) are the evaluator's inputs, read for an autonomous
-// kind only. A nil Attended counts as attended and a nil Policy is the zero
-// PlanPolicy, so a caller without them holds. Attended does not change
-// Unattended(). Policy is called with the plan repo root, only when the rule
-// set needs it.
+// Attended and Policy (#1846) are the evaluator's inputs. A nil Attended counts
+// as attended and a nil Policy is the zero PlanPolicy, so a caller without them
+// holds. Attended does not change Unattended(). Policy is called with the plan
+// repo root, only for an autonomous `--authorization` kind whose rule set needs
+// it and for the re-check of an unattended `--approve` over an autonomous record
+// (#2056).
 //
 // HoldReasons and HoldMatches (#1695) are `--hold-reason <code>` and
 // `--hold-match <code>:<pattern>=<location>`, each repeatable: the reason a
@@ -102,9 +103,10 @@ type PipelineInfo struct {
 // only, ticket #688) grants plan-file-triggered stage adoption when
 // adoptPlanFileStage's default-deny gate is satisfied, applies the
 // state-machine transition, persists the result, and returns the structured
-// contract. A non-nil error always pairs with a fully-populated Output
-// (state, next_actions, and errors[] all set) so callers can render the
-// contract regardless of success or domain-level failure.
+// contract. A refused call saves nothing, except a failed approve re-check,
+// which saves the `held` record alone (#2056). A non-nil error always pairs with
+// a fully-populated Output (state, next_actions, and errors[] all set) so callers
+// can render the contract regardless of success or domain-level failure.
 func Run(o Opts) (Output, error) {
 	loc, err := resolveStateLocation(o)
 	if err != nil {
@@ -143,6 +145,9 @@ func Run(o Opts) (Output, error) {
 		// adopt.go's doc comment for the full default-deny gate.
 		var adoptedPath string
 		var adopted bool
+		// The state as loaded, before adoption moves it: what a failed approve
+		// re-check saves its hold onto.
+		loaded := s
 		oldStage := s.Stage
 		if adoptedPath, adopted = adoptPlanFileStage(o, s); adopted {
 			s.Stage = StageWaitingForPlanApproval
@@ -160,9 +165,18 @@ func Run(o Opts) (Output, error) {
 		// Authorization rules run after the transition is known to be valid
 		// and before anything mutates or saves: a refusal reports the
 		// persisted stage (oldStage, not an adopted in-memory one) and leaves
-		// the state file untouched.
+		// the state file untouched. The one exception is a failed approve
+		// re-check, which saves its `held` record onto the loaded state.
 		auth, aErr := applyAuthorization(o, &s, noop)
 		if aErr != nil {
+			if auth != nil && auth.recheckHold != nil {
+				loaded.Authorization = auth.recheckHold
+				if serr := d.save(loaded); serr != nil {
+					// The stored record is still the autonomous one, so the
+					// release command aErr names would find nothing held.
+					aErr = fmt.Errorf("%w; the hold was NOT recorded, so `cenci dispatch approve` will not see it: repair the pipeline state directory and re-run `plan --approve` first (saving the hold failed: %w)", aErr, serr)
+				}
+			}
 			out = errOutput(oldStage, path, aErr)
 			return aErr
 		}

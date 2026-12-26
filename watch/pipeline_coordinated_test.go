@@ -204,6 +204,39 @@ func TestPipelineCoordinatedUsage(t *testing.T) {
 	}
 }
 
+// The coordinated calls keep their digest and record checks and are not
+// re-checked against tip policy (#2056).
+func TestPipelineCoordinatedUseAuthorizationIsNotRechecked(t *testing.T) {
+	env := []string{unattendedEnv}
+	r := newTipRepo(t)
+	control := r
+	control.stateDir = t.TempDir()
+	for _, repo := range []tipRepo{r, control} {
+		repo.step(t, env, "prepare", "42")
+		repo.step(t, env, "plan", "42", "--authorization", "lean")
+	}
+	r.commitConfig(t, sensitiveTipConfig)
+
+	// Positive control: the unpinned approve reads the policy once and refuses.
+	reads := r.policyReads(t)
+	if c, _, code := control.run(t, env, "plan", "42", "--approve"); code != 1 || r.policyReads(t) != reads+1 {
+		t.Fatalf("unpinned approve: exit = %d errors = %v policy reads = %d, want one read and a refusal", code, c.Errors, r.policyReads(t)-reads)
+	}
+
+	before, digest, reads := cliRawAuthorization(t, r.stateDir), cliPlanHash(t, r.repo), r.policyReads(t)
+	for _, step := range []struct{ verb, state string }{{"plan", "plan_approved"}, {"execute", "executed"}} {
+		if c := r.step(t, env, step.verb, "42", "--use-authorization", digest); c.State != step.state {
+			t.Errorf("%s: state = %q, want %q", step.verb, c.State, step.state)
+		}
+	}
+	if got := cliRawAuthorization(t, r.stateDir); got != before {
+		t.Errorf("authorization = %s, want it unchanged (%s)", got, before)
+	}
+	if got := r.policyReads(t); got != reads {
+		t.Errorf("policy reads = %d, want %d", got, reads)
+	}
+}
+
 // The first grant is also a race boundary. In particular, the later
 // --use-authorization check cannot undo a hold overwritten at persist time.
 func TestPipelineCoordinatedFirstGrant(t *testing.T) {
