@@ -39,9 +39,6 @@ In both placements, Claude Code passed every attended check. Codex failed three:
   was still unanswered. The typed answer started a reported turn, so `resume`
   passed.
 
-Both clients passed `interrupt` when attended (`idle` after Escape, `done` after
-a completed turn) and failed it in batch (no report after either).
-
 ### Check rules
 
 A check with no client report is always a fail. A failed check is a result and
