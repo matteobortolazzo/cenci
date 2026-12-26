@@ -865,17 +865,48 @@ func planningDispatchDeps(now time.Time) dispatchDeps {
 }
 
 // replanDispatchDeps is the autonomous re-plan happy path: one Planned
-// ticket #42 whose plan is stale beyond testConfig's tolerance. RepoAutonomy
-// grants "o/r" lean (#851), matching planningDispatchDeps above.
+// ticket #42 whose authorized plan is stale beyond testConfig's tolerance.
+// RepoAutonomy grants "o/r" lean (#851), matching planningDispatchDeps above.
 func replanDispatchDeps(now time.Time) dispatchDeps {
 	return dispatchDeps{
-		Tickets:       []Ticket{{Repo: "o/r", Number: 42, Title: "Fix thing", Labels: []string{"Planned"}, Assignees: []string{"octocat"}}},
-		Plans:         []Plan{{Repo: "o/r", Path: ".plans/42-x.md", TicketID: 42, Status: "planned", CommitsBehind: 10}},
+		Tickets:       []Ticket{authorized(Ticket{Repo: "o/r", Number: 42, Title: "Fix thing", Labels: []string{"Planned"}, Assignees: []string{"octocat"}})},
+		Plans:         []Plan{{Repo: "o/r", Path: ".plans/42-x.md", TicketID: 42, Status: "planned", CommitsBehind: 10, Sha256: testPlanSha}},
 		Snapshot:      &watch.StateSnapshot{},
 		Now:           now,
 		CurrentUser:   "octocat",
 		RepoAutonomy:  leanAutonomy("o/r"),
 		PlanningTrust: trustedPlanning("o/r#42"),
+	}
+}
+
+// TestApplyDispatch_NonSplitStaleHeldPlan_LaunchesAndEditsNothing (#2081): an
+// applied pass over a stale held plan spawns nothing and edits no label, with no
+// split clients configured.
+func TestApplyDispatch_NonSplitStaleHeldPlan_LaunchesAndEditsNothing(t *testing.T) {
+	launches := 0
+	stubRunFn(t, func(run.Opts, run.Controller) error {
+		launches++
+		return nil
+	})
+	deps := replanDispatchDeps(time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC))
+	deps.Tickets[0].Authorization.Kind = pipeline.AuthorizationHeld
+	mut := &fakeMutator{}
+	cfg := dispatchTestConfig()
+	cfg.PlanRefined = true
+
+	decisions, err := applyDispatch(cfg, deps, fakeController{}, mut, false, nil)
+	if err != nil {
+		t.Fatalf("applyDispatch returned unexpected error: %v", err)
+	}
+
+	assertDecisions(t, decisions, []wantDecision{
+		{42, ActionSkip, "plan stale, re-plan blocked: awaiting human plan review (reason unrecorded)", ""},
+	})
+	if launches != 0 {
+		t.Errorf("launches = %d, want 0", launches)
+	}
+	if len(mut.labelEdits) != 0 {
+		t.Errorf("label edits = %+v, want none", mut.labelEdits)
 	}
 }
 

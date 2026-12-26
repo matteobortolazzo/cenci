@@ -41,9 +41,9 @@ New → Refined → Planned → Working → In Review → Implemented
 | Refined → Planned | `/cenci:implement` planning | Persists `.plans/<id>-*.md`, then `+Planned` `−Working` (trivial-ticket fast path and lean planning with no escalations: `Working` is retained, not removed — see note below) |
 | Refined → Working (planning pickup) | `cenci dispatch` (planning pickup, `dispatch.planRefined: true`) | `+Working`; `Refined` retained — no plan file existed yet, so `cenci run implement <n>` launches a fresh planning session unattended, in lean-planning repos only |
 | Planned → Working | plan-file implementation or `cenci dispatch` pickup | `+Working`; `Planned` remains as a milestone |
-| Planned → Working (re-plan) | `cenci dispatch` (autonomous re-plan, `dispatch.planRefined: true`) | `+Working`; `Planned` retained — the existing plan was stale (past `planStalenessTolerance`), so `cenci run implement "<n> replan"` relaunches planning against it unattended instead of terminally skipping |
+| Planned → Working (re-plan) | `cenci dispatch` (autonomous re-plan, `dispatch.planRefined: true`) | `+Working`; `Planned` retained — the existing plan was stale (past `planStalenessTolerance`) and its authorization releases it, so `cenci run implement "<n> replan"` relaunches planning against it unattended instead of terminally skipping. A held plan, or one changed or unrecorded below `plan_approved`, skips as `plan stale, re-plan blocked: <reason>` |
 | Working → Input Needed (escalation) | `/cenci:implement` planning (unattended, `planning.autonomy: "lean"`) | Persists a draft `.plans/<id>-*.md` (`status: awaiting-input`), then `+Input Needed` `−Working` (`Refined` retained) |
-| Input Needed → Working (resume) | `cenci dispatch` (auto-resume) or a manual `/cenci:implement <id>` re-run | `+Working` `−Input Needed` (atomic, one label call) once a qualifying human reply is detected after the escalation anchor; `Refined` retained. Reverses to `+Input Needed` `−Working` on a failed auto-resume launch (unless the tmux window was demonstrably created) or on the reconciler's bounded interrupted-resume recovery |
+| Input Needed → Working (resume) | `cenci dispatch` (auto-resume) or a manual `/cenci:implement <id>` re-run | `+Working` `−Input Needed` (atomic, one label call) once a qualifying human reply is detected after the escalation anchor (dispatch only while no trusted gate stop follows that anchor); `Refined` retained. Reverses to `+Input Needed` `−Working` on a failed auto-resume launch (unless the tmux window was demonstrably created) or on the reconciler's bounded interrupted-resume recovery |
 | Working → In Review | `/cenci:implement` phase 9 | `+In Review` `−Working` when the PR opens |
 | In Review → Implemented | `/cenci:babysit` (on PR merge, including merge-time split-parent reconciliation); `/cenci:close` (a split parent, after its coverage review) | `+Implemented` `−In Review` |
 
@@ -138,8 +138,9 @@ repository's write access is denied even with an otherwise-qualifying associatio
 permission-probe failure (API error, timeout, truncated output, malformed JSON, a missing
 `permission` field, or an unrecognized value) fails closed with its own distinct reason,
 exactly like an unresolved comments probe. Permission is resolved fresh every pass — never
-cached across passes, never treated as still current from an earlier resume. When a reply
-qualifies, dispatch swaps `+Working` `−Input Needed` in one atomic label call (`ticket #853`: the same
+cached across passes, never treated as still current from an earlier resume. A trusted
+`<!-- cenci-gate-stop -->` comment after the anchor ends this auto-resume (#2081). When a reply
+qualifies and no such stop exists, dispatch swaps `+Working` `−Input Needed` in one atomic label call (`ticket #853`: the same
 transition contract the manual `/cenci:implement <id>` re-run's `pipeline label --transition
 working` uses) before relaunching the planning session against the persisted
 `status: awaiting-input` draft. A draft whose anchor fields are missing, malformed,
@@ -191,7 +192,9 @@ concurrency/budget/quiet-hours gates.
 hard stop after the `Working → resume` claim above — across the re-escalation round trip, the
 unattended escalation path, and the human-triggered anchor-repair path — restores
 `+Input Needed` `−Working` on a valid `status: awaiting-input` draft *before that same session
-stops*, not by waiting on a later pass. The dispatch reconciler's interrupted-resume recovery
+stops*, not by waiting on a later pass. One exception (#2081): an unattended gate stop whose comment
+could not be posted leaves `Working`, so the reconciler's retry budget bounds the relaunches once the
+pane is closed. The dispatch reconciler's interrupted-resume recovery
 (described above) remains a backstop for a genuinely dead tmux window past its grace period,
 never the normal abort mechanism a clean-but-failing session relies on. One consequence is
 accepted deliberately rather than mitigated in this ticket: because restoring `Input Needed`
@@ -208,12 +211,15 @@ tickets: a `Refined` ticket with no plan file yet becomes a planning pickup (the
 plan has gone stale — the routine case after an automerged dependency PR shifts
 the shared files a sibling plan touched — becomes an autonomous re-plan (the
 `Planned → Working (re-plan)` row above) instead of a terminal `plan stale,
-re-plan` skip. Both launch the same `cenci run implement` command an ordinary
+re-plan` skip, provided the plan's authorization is non-held and matches its
+current bytes (#2081). A held stale plan, or one changed or unrecorded below
+`plan_approved`, waits for a human. Both launch the same `cenci run implement` command an ordinary
 pickup does, under every other gate (assignee, dependency, sibling
 serialization, capacity, budget, quiet hours) unchanged. Chained end to end,
 this closes the full autonomous loop: refine → plan → implement → PR →
-automerge → next dependent ticket's stale plan self-heals and gets re-planned
-→ implemented in turn, with no human touch between refine and merge. This is
+automerge → next dependent ticket's released stale plan self-heals and gets re-planned
+→ implemented in turn, with no human touch between refine and merge while no
+plan is held. This is
 **lean-planning repos only**: `dispatch.planRefined` remains a fleet-wide kill
 switch, but it is no longer sufficient authorization on its own (#851) —
 dispatch also reads the repo's own committed `planning.autonomy` setting from

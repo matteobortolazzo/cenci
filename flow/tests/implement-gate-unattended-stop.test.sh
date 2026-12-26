@@ -217,8 +217,12 @@ assert_gate "Planned with no plan file" "${SKILL_MD}" \
   'If the user says no → stop. If yes → proceed (a fresh plan re-applies' planned-without-plan \
   'Display a soft, non-blocking note via `AskUserQuestion` — mirror the tone above:'
 PLANNED_LINE="$(line_in "${SKILL_CONTENT}" 'If the user says no → stop. If yes → proceed (a fresh plan re-applies')"
-assert_contains "${PLANNED_LINE}" 'a `replan` request or a resumed draft (`resumeFromDraft`) has its plan file on disk' \
-  "the planned-without-plan stop must not fire when a plan file exists"
+assert_contains "${PLANNED_LINE}" 'an unattended run continues without this note only when `plan-check` returned `replan` or `awaiting-input` with a plan file' \
+  "the planned-without-plan exemption must need a plan file that plan-check found"
+assert_contains "${PLANNED_LINE}" 'a `replan` request whose `plan-check` returned `none` takes the stop' \
+  "a replan request with no plan file must take the stop"
+assert_lacks "${PLANNED_LINE}" '(`resumeFromDraft`) has its plan file on disk' \
+  "the planned-without-plan line must drop the unconditional exemption"
 assert_gate "broken plan premise" "${PHASE1}" \
   '**A premise is broken** →' plan-premise \
   'use `AskUserQuestion` with "Re-plan from scratch (Recommended)" first and "Continue with existing plan" second'
@@ -244,10 +248,12 @@ assert_gate "Phase 8 fail question" "${PHASE8}" \
   '**The `fail` question**' docs-check \
   'offer exactly these options in this order: **Fix now**, **Stop**, **Push anyway**.'
 
-# A resumed draft already passed the Refined check when it was written.
+# #2081: an unattended resumed draft without Refined stops like any other run.
 NOT_REFINED_LINE="$(line_in "${SKILL_CONTENT}" 'If the user says no → stop. If yes → proceed with the pipeline.')"
-assert_contains "${NOT_REFINED_LINE}" 'a resumed draft (`resumeFromDraft`) passed this check when its draft was written, so an unattended run continues without this warning' \
-  "the not-refined stop must not fire on a resumed draft"
+assert_contains "${NOT_REFINED_LINE}" 'a resumed draft (`resumeFromDraft`) without `Refined` takes the same stop' \
+  "the not-refined stop must fire on a resumed draft"
+assert_lacks "${NOT_REFINED_LINE}" 'passed this check when its draft was written' \
+  "the not-refined line must drop the resumed-draft exemption"
 assert_contains "$(line_in "${PHASE1_CONTENT}" '1. If the planner has clarifying questions, ask them with')" \
   '(interactive or ticketless only; lean ticket mode keeps its escalation routes)' \
   "New Plan stop 1 must leave lean ticket mode on its escalation routes"
@@ -463,6 +469,54 @@ assert_contains "$(extract_section "${LOOP_DOC}" '#### The attended override')" 
   "the attended override must reach the gate stop"
 assert_contains "${LOOP_CONTENT}" '(A review-stage or publish-stage stop is the exception: see' \
   "the guide must keep the auto-resume exception"
+
+# 14b. #2081: plan-only readiness, the unposted-stop exception, the no-token
+#      note and the statements dispatch's new holds changed.
+PLAN_ONLY_LINE="$(line_in "${SKILL_CONTENT}" '**Plan-only readiness.**')"
+assert_contains "${PLAN_ONLY_LINE}" 'The fresh, stale-replan and answered-draft routes all require `Refined`' \
+  "every plan-only route must require Refined"
+assert_contains "${PLAN_ONLY_LINE}" 'take `## Unattended Gate Stop` (gate `not-refined`), not a plain stop that leaves the ticket at `Working`' \
+  "a plan-only Refined miss must take the gate stop"
+CODEX_PLAN_ONLY="$(extract_section "${CODEX_MD}" '## Dispatched plan-only')"
+assert_contains "${CODEX_PLAN_ONLY}" 'the fresh, stale-replan and answered-draft routes all require `Refined`' \
+  "codex.md's plan-only routes must require Refined"
+assert_contains "${CODEX_PLAN_ONLY}" 'take `## Unattended Gate Stop` in `SKILL.md` (gate `not-refined`), not a plain stop that leaves the ticket at `Working`' \
+  "codex.md's plan-only Refined miss must take the gate stop"
+assert_contains "${CODEX_LINE}" '(`not-refined`)' "codex.md's gate-stop paragraph must cover not-refined"
+
+UNPOSTED="$(line_in "${STOP}" '**Unverified comment on a resumed draft')"
+assert_contains "${UNPOSTED}" '`resumeFromDraft` set, or `answerCommentToken` not `absent`' \
+  "the exception must also cover gates that fire before resumeFromDraft is set"
+assert_contains "${UNPOSTED}" 'not verified as posted (a failed `mkdir`, `Write` or second post)' \
+  "the exception must apply to an unverified comment only"
+assert_contains "${UNPOSTED}" 'skip step 3 and leave `Working`' "the exception must skip the label step"
+assert_contains "${UNPOSTED}" "the reconciler's interrupted-resume retry" "the exception must name the retry backstop"
+assert_contains "${UNPOSTED}" 'This backstop needs the pane closed: a finished turn counts as live, so while the pane stays open the retry never fires and nothing is shown.' \
+  "the exception and its session output must say the backstop needs the pane closed"
+assert_contains "${UNPOSTED}" 'End the session output with this text' "the pane sentence must be part of the session output"
+assert_contains "${UNPOSTED}" 'takes precedence over the resume restore rules in `## Ticket Ownership` and over the **Abort contract** in `phases/phase-1-plan.md`' \
+  "the exception must state its precedence (#979)"
+assert_contains "${UNPOSTED}" 'Every other run still sets the label after a failed post.' \
+  "every other run must still label"
+assert_contains "$(line_in "${PHASE1_CONTENT}" '**Abort contract**.')" \
+  'leaves `Working` on a resumed draft whose gate-stop comment was not verified as posted' \
+  "the Abort contract must name the exception"
+
+NO_TOKEN_NOTE='a manual re-run still selects the lowest-`id` qualifying reply after a gate stop, although dispatch no longer resumes it'
+NO_TOKEN_ANCHOR='**No-token path** (`answerCommentToken` is `absent`'
+assert_contains "$(line_in "${SKILL_CONTENT}" "${NO_TOKEN_ANCHOR}")" "${NO_TOKEN_NOTE}" \
+  "SKILL.md's no-token path must say a manual re-run still reads the reply"
+assert_contains "$(line_in "${PHASE1_CONTENT}" "${NO_TOKEN_ANCHOR}")" "${NO_TOKEN_NOTE}" \
+  "phase-1-plan.md's no-token path must say a manual re-run still reads the reply"
+
+REPLAN_RULE='a stale plan needs a matching non-held authorization before dispatch re-plans it'
+assert_contains "${LOOP_CONTENT}" "${REPLAN_RULE}" "the guide must state the re-plan hold"
+assert_contains "${LABELS_CONTENT}" "${REPLAN_RULE}" "board-labels.md must state the re-plan hold"
+assert_lacks "${LOOP_CONTENT}" 'that can repeat every grace period' "the guide must drop the closed loop"
+assert_lacks "${LABELS_CONTENT}" 'that can repeat every grace period' "board-labels.md must drop the closed loop"
+assert_contains "$(line_in "${LOOP_CONTENT}" 'The next pass launches it')" 'unless the ticket still carries `Input Needed`' \
+  "the guide must say approving an Input Needed ticket relaunches nothing"
+assert_contains "${GATE_ROW}" '`classifyComments`' "the registry must name classifyComments as a marker reader"
 
 # 15. The marker appears in exactly two files under flow/skills/.
 MARKER_FILES="$(grep -rlF -- '<!-- cenci-gate-stop -->' "${SKILLS_DIR}")"

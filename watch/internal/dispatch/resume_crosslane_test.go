@@ -465,6 +465,27 @@ func TestResumeCrossLane_BannerCarryingEscalationStillMatchesAnchorAndExcludesMa
 	})
 }
 
+// TestResumeCrossLane_GateStopMarkerMatchesRegistryRow (#2081) ties the Go
+// marker that ends auto-resume to the `gate-stop` row of flow's comment
+// registry. An unreadable registry or a missing row is a failure, never a skip.
+func TestResumeCrossLane_GateStopMarkerMatchesRegistryRow(t *testing.T) {
+	registryPath := filepath.Join("..", "..", "..", "flow", "docs", "comment-attribution.md")
+	data, err := os.ReadFile(registryPath)
+	if err != nil {
+		t.Fatalf("could not read the comment registry at %s: %v", registryPath, err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if !strings.HasPrefix(line, "| `gate-stop` |") {
+			continue
+		}
+		if !strings.Contains(line, "| `"+gateStopMarker+"` |") {
+			t.Errorf("registry gate-stop row does not carry the Go marker %q: %s", gateStopMarker, line)
+		}
+		return
+	}
+	t.Fatalf("no `gate-stop` row in %s", registryPath)
+}
+
 // bannerEscLine1Pattern / bannerEscLine2Pattern are the pinned #951
 // escalation attribution banner lines phase-1-plan.md's `## Escalation
 // Anchor` section must state verbatim (951-pinned-literals.md's BANNER_ESC)

@@ -358,6 +358,58 @@ func TestClassifyComments_PermissionClassesCarryZeroID(t *testing.T) {
 	}
 }
 
+// TestClassifyComments_GateStop (#2081): a gate stop after the anchor, from an
+// author who passes the same checks as an answer, ends auto-resume for that
+// anchor. Anything less leaves the authorized reply (101) as the answer.
+func TestClassifyComments_GateStop(t *testing.T) {
+	const stop = "Stopped at a gate.\n<!-- cenci-gate-stop -->"
+	comment := func(id int64, body, login, typ, assoc string) restIssueComment {
+		return restIssueComment{ID: id, Body: body, Author: restCommentAuthor{Login: login, Type: typ}, AuthorAssociation: assoc}
+	}
+	anchor := comment(100, "Question.\n"+escalationAnchorPrefix+testNonce+" -->", "cenci-bot", "Bot", "NONE")
+	reply := comment(101, "go with A", "octocat", "User", "OWNER")
+	stopBy := func(id int64, login, typ, assoc string) restIssueComment { return comment(id, stop, login, typ, assoc) }
+	trusted := stopBy(102, "maintainer", "User", "OWNER")
+
+	tests := []struct {
+		name     string
+		comments []restIssueComment
+		perms    map[string]WritePermission // logins not listed are granted
+		want     AnswerProbe
+		wantID   int64
+	}{
+		{"trusted stop after an authorized reply", []restIssueComment{anchor, reply, trusted}, nil, AnswerProbeGateStopped, 0},
+		{"authorized reply after a trusted stop", []restIssueComment{anchor, stopBy(101, "maintainer", "User", "OWNER"), comment(102, "go with A", "octocat", "User", "OWNER")}, nil, AnswerProbeGateStopped, 0},
+		{"trusted stop with no reply", []restIssueComment{anchor, trusted}, nil, AnswerProbeGateStopped, 0},
+		{"stop before the current anchor has no effect", []restIssueComment{stopBy(99, "maintainer", "User", "OWNER"), anchor, reply}, nil, AnswerProbeAnswered, 101},
+		{"marker only on quoted lines of an authorized reply", []restIssueComment{anchor, comment(101, "> <!-- cenci-gate-stop -->\ngo with A", "octocat", "User", "OWNER")}, nil, AnswerProbeAnswered, 101},
+		{"user-type bot", []restIssueComment{anchor, reply, stopBy(102, "helper", "Bot", "OWNER")}, nil, AnswerProbeAnswered, 101},
+		{"bot-shaped login", []restIssueComment{anchor, reply, stopBy(102, "helper[bot]", "User", "OWNER")}, nil, AnswerProbeAnswered, 101},
+		{"unauthorized association", []restIssueComment{anchor, reply, stopBy(102, "stranger", "User", "CONTRIBUTOR")}, nil, AnswerProbeAnswered, 101},
+		{"no current write permission", []restIssueComment{anchor, reply, trusted}, map[string]WritePermission{"maintainer": WritePermissionDenied}, AnswerProbeAnswered, 101},
+		{"unresolved stop author outranks an earlier granted reply", []restIssueComment{anchor, reply, trusted}, map[string]WritePermission{"maintainer": WritePermissionTimeout}, AnswerProbePermissionTimeout, 0},
+		{"first unresolved class is reported", []restIssueComment{anchor, reply, trusted, stopBy(103, "other", "User", "MEMBER")},
+			map[string]WritePermission{"maintainer": WritePermissionAPIError, "other": WritePermissionTimeout}, AnswerProbePermissionAPIError, 0},
+		{"trusted stop after an unresolved one", []restIssueComment{anchor, reply, stopBy(102, "flaky", "User", "OWNER"), stopBy(103, "maintainer", "User", "OWNER")},
+			map[string]WritePermission{"flaky": WritePermissionTimeout}, AnswerProbeGateStopped, 0},
+		{"a different cenci marker does not end the resume", []restIssueComment{anchor, reply, comment(102, "healed\n<!-- cenci-plan-heal -->", "maintainer", "User", "OWNER")}, nil, AnswerProbeAnswered, 101},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			permOf := func(login string) WritePermission {
+				if p, ok := tc.perms[login]; ok {
+					return p
+				}
+				return WritePermissionGranted
+			}
+			got, gotID := classifyComments(tc.comments, 100, testNonce, permOf)
+			if got != tc.want || gotID != tc.wantID {
+				t.Errorf("classifyComments = (%q, %d), want (%q, %d)", got, gotID, tc.want, tc.wantID)
+			}
+		})
+	}
+}
+
 // grantAllPermission is a no-op permission resolver: every candidate is
 // granted current write permission. Used by every classifyComments/
 // probeEscalationAnswer test above and below whose own scope is NOT the
