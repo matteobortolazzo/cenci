@@ -21,6 +21,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 )
 
 type resetEnv struct {
@@ -327,7 +329,7 @@ func TestReset_PausedSupervisorZeroesBudgetKeepsFeedbackAndReArms(t *testing.T) 
 	if len(e.started) != 1 {
 		t.Fatalf("supervisor starts = %d, want 1", len(e.started))
 	}
-	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--session", "work", "--dir", "/repo/work"}
+	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--backend", "tmux", "--session", "work", "--dir", "/repo/work"}
 	if !reflect.DeepEqual(e.started[0], wantArgv) {
 		t.Errorf("supervisor argv = %q, want %q", e.started[0], wantArgv)
 	}
@@ -1394,7 +1396,7 @@ func TestReset_DeadPIDClearsStaleLockZeroesBudgetAndReArms(t *testing.T) {
 	if len(e.started) != 1 {
 		t.Fatalf("supervisor starts = %d, want 1", len(e.started))
 	}
-	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--session", "work", "--dir", "/repo/work"}
+	wantArgv := []string{os.Args[0], "babysit", "42", "--agent", "codex", "--interval", "5m0s", "--state-dir", e.dir, "--backend", "tmux", "--session", "work", "--dir", "/repo/work"}
 	if !reflect.DeepEqual(e.started[0], wantArgv) {
 		t.Errorf("supervisor argv = %q, want %q", e.started[0], wantArgv)
 	}
@@ -2281,6 +2283,100 @@ func TestResetTo_ANewTargetResumesTheSupervisorsLaunches(t *testing.T) {
 	assertFlagValue(t, argv, "--tmux-socket", "/s/n")
 	if s.HoldReason != "" || s.TargetGoneTicks != 0 {
 		t.Errorf("after the resumed tick: holdReason=%q ticks=%d, want none", s.HoldReason, s.TargetGoneTicks)
+	}
+}
+
+// -- #1682: Herdr Core targets ----------------------------------------------
+
+// coreResetState is a held supervisor armed on Herdr Core.
+func coreResetState() State {
+	s := heldPausedState()
+	s.LaunchSession, s.LaunchSocket = "", ""
+	s.LaunchBackend, s.LaunchEndpoint = refinerun.BackendHerdr, "/run/core.sock"
+	s.HoldReason = reasonCoreLaunchUnavailable
+	return s
+}
+
+// A reset keeps a recorded Core target without a tmux probe, an explicit
+// --backend herdr resolves the endpoint again and a tmux flag moves back.
+func TestResetTo_HerdrCoreTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name                                    string
+		state                                   func() State
+		target                                  ResetTarget
+		wantLine                                string
+		wantBackend, wantSession, wantEndpoints string
+	}{
+		{"recorded Core", coreResetState, ResetTarget{}, "launch target: Herdr Core (recorded)",
+			refinerun.BackendHerdr, "", "/run/core.sock"},
+		{"--backend herdr from tmux", heldPausedState, ResetTarget{Backend: refinerun.BackendHerdr}, "launch target: Herdr Core (from flags)",
+			refinerun.BackendHerdr, "", "/run/new.sock"},
+		{"--backend herdr on Core", coreResetState, ResetTarget{Backend: refinerun.BackendHerdr}, "launch target: Herdr Core (from flags)",
+			refinerun.BackendHerdr, "", "/run/new.sock"},
+		{"tmux flags from Core", coreResetState, ResetTarget{Session: "new", TmuxSocket: "/s/n"}, `launch target: session "new" on /s/n (from flags)`,
+			refinerun.BackendTmux, "new", ""},
+		{"--backend tmux from a pane", coreResetState, ResetTarget{Backend: refinerun.BackendTmux}, `launch target: session "ambient-session"`,
+			refinerun.BackendTmux, "ambient-session", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("HC_SOCKET", "/run/new.sock")
+			t.Setenv("TMUX", "")
+			e := newResetEnv(t)
+			writeStateFile(t, e.path, tc.state())
+
+			done := captureStdout(t)
+			err := ResetTo("42", e.dir, tc.target, nil)
+			out := done()
+
+			if err != nil {
+				t.Fatalf("ResetTo: %v", err)
+			}
+			if !strings.Contains(out, tc.wantLine) {
+				t.Errorf("stdout = %q, want %q", out, tc.wantLine)
+			}
+			if len(e.started) != 1 {
+				t.Fatalf("supervisor starts = %d, want 1", len(e.started))
+			}
+			assertFlagValue(t, e.started[0], "--backend", tc.wantBackend)
+			s := mustReadState(t, e.path)
+			if s.LaunchBackend != tc.wantBackend || s.LaunchSession != tc.wantSession || s.LaunchEndpoint != tc.wantEndpoints {
+				t.Errorf("saved target = %q %q %q, want %q %q %q", s.LaunchBackend, s.LaunchSession, s.LaunchEndpoint, tc.wantBackend, tc.wantSession, tc.wantEndpoints)
+			}
+			requireHoldCleared(t, e)
+			if len(e.probes) != 0 {
+				t.Errorf("probes = %v, want none", e.probes)
+			}
+		})
+	}
+}
+
+// --backend tmux with no session to record, and any reset inside a sandbox,
+// change nothing.
+func TestResetTo_RefusesACoreStateWithNothingChanged(t *testing.T) {
+	for _, tc := range []struct {
+		name, sandbox, want string
+		target              ResetTarget
+	}{
+		{"--backend tmux outside tmux", "", "--session", ResetTarget{Backend: refinerun.BackendTmux}},
+		{"inside a sandbox", "1", "runs on the host", ResetTarget{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newResetEnv(t)
+			t.Setenv("CENCI_SANDBOX", tc.sandbox)
+			currentTmuxSession = func() (string, error) { return "", errors.New("no pane") }
+			writeStateFile(t, e.path, coreResetState())
+			before := readFileBytes(t, e.path)
+
+			err := ResetTo("42", e.dir, tc.target, nil)
+
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("ResetTo err = %v, want %q", err, tc.want)
+			}
+			if !bytes.Equal(readFileBytes(t, e.path), before) {
+				t.Error("state file changed")
+			}
+			e.requireNoStart(t)
+		})
 	}
 }
 

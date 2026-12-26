@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/ipc"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/sandbox"
 )
 
@@ -357,12 +358,14 @@ func settleArm(res ArmResult, sup *supervisionStore, repo, pr string, cmd *exec.
 func run(o Options) (ArmResult, error) { return runWith(o, armStart{}) }
 
 // runTarget is what prepareRun hands the steps after it: the options with the
-// interval clamped, the repository and the supervision handoff.
+// interval clamped, the repository and the supervision handoff. An arm also
+// carries the launch target it resolved.
 type runTarget struct {
 	o       Options
 	repo    string
 	gen     int64
 	handoff bool
+	target  launchTarget
 }
 
 // prepareRun refuses a disabled agent or a non-numeric PR, clamps the interval and
@@ -411,8 +414,15 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 	// invocation, CENCI_BABYSIT_SUPERVISOR is only ever set on the detached
 	// supervisor child itself (never the container's outer invocation), and
 	// --once never forwards -- unchanged in and out of the container.
-	if !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" && os.Getenv("CENCI_SANDBOX") == "1" {
+	arming := !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == ""
+	if arming && os.Getenv("CENCI_SANDBOX") == "1" {
 		return forwardArm(o, repo)
+	}
+	if arming {
+		// #1682: resolved before anything is written, so a refusal changes nothing.
+		if t.target, err = resolveLaunchTarget(o); err != nil {
+			return ArmResult{}, err
+		}
 	}
 	dir, err := stateDir(o.StateDir)
 	if err != nil {
@@ -424,7 +434,7 @@ func runWith(o Options, start armStart) (ArmResult, error) {
 	}
 	path := statePath(dir, repo, o.PR)
 	lockPath := path + ".lock"
-	if !o.Once && os.Getenv("CENCI_BABYSIT_SUPERVISOR") == "" {
+	if arming {
 		res, sup, done, err := claimArm(t, start, dir, lockPath)
 		if done {
 			return res, err
@@ -522,9 +532,10 @@ func claimArm(t runTarget, start armStart, dir, lockPath string) (ArmResult, *su
 }
 
 // writeArmingState publishes the "arming" state before the supervisor is forked: the
-// PR's closing issues and the grant pin, with a failed gh read non-fatal. It returns
-// whether a state file already existed, the state it wrote and the first refusal.
-func writeArmingState(o Options, repo, path string) (bool, State, error) {
+// launch target, the PR's closing issues and the grant pin, with a failed gh read
+// non-fatal. It returns whether a state file already existed, the state it wrote and
+// the first refusal.
+func writeArmingState(o Options, repo, path string, target launchTarget) (bool, State, error) {
 	// Resolve the PR's closing issues and publish the close guard's
 	// join key *before* forking the child (#924 D3): `cenci babysit`
 	// returns as soon as it has detached its child, so the child's own
@@ -553,6 +564,14 @@ func writeArmingState(o Options, repo, path string) (bool, State, error) {
 	// Before the "arming" overwrite below, which would hide the old
 	// needs-input status the derivation keys on.
 	deriveLegacyCIPause(&s)
+	// #1682: a Core re-arm ends launches on a tmux target, so say how to move back.
+	if target.backend == refinerun.BackendHerdr && !stoppedFeedbackOnly(s) && usableTmuxTarget(&s) {
+		back := "cenci babysit reset " + o.PR + " --session <name>"
+		if s.LaunchSocket != "" {
+			back += " --tmux-socket <path>"
+		}
+		fmt.Fprintf(os.Stderr, "cenci babysit: PR #%s moves to Herdr Core from %s; to move back, run %s\n", o.PR, describeTarget(s.LaunchSession, s.LaunchSocket), back)
+	}
 	s.PR = o.PR
 	s.SchemaVersion = stateSchemaVersion
 	s.Repo = repo
@@ -562,6 +581,9 @@ func writeArmingState(o Options, repo, path string) (bool, State, error) {
 	s.WaitReasonSupport = false
 	s.Status = "arming"
 	s.PID, s.PIDStart = 0, ""
+	// #1682: the child reads the Core endpoint from here, and a Core arm is told
+	// apart from a tmux claim before the child ever runs.
+	target.record(&s)
 	if ghErr == nil {
 		s.ClosingIssues = nil
 		for _, i := range pr.ClosingIssuesReferences {
@@ -594,7 +616,7 @@ func writeArmingState(o Options, repo, path string) (bool, State, error) {
 		// leave ClosingIssues/CIStatus unpublished until the detached
 		// child's own first tick succeeds -- with zero operator-visible
 		// signal in the exact window #924 exists to close (mirrors
-		// resolveLaunchTarget's own best-effort stderr convention below).
+		// resolveLaunchTarget's own best-effort stderr convention).
 		fmt.Fprintf(os.Stderr, "cenci babysit: could not resolve closing issues yet (%v); the guard will pick them up on the first tick\n", ghErr)
 	}
 	s.UpdatedAt = time.Now().UTC()
@@ -609,24 +631,29 @@ func writeArmingState(o Options, repo, path string) (bool, State, error) {
 // otherwise the result and the started command for settleArm.
 func spawnArm(t runTarget, start armStart, dir, path string, res ArmResult, sup *supervisionStore) (ArmResult, *exec.Cmd, bool, error) {
 	o, repo := t.o, t.repo
-	preexisting, _, err := writeArmingState(o, repo, path)
+	preexisting, _, err := writeArmingState(o, repo, path, t.target)
 	if err != nil {
 		res, err = armFailed(res, sup, repo, o.PR, err, reasonStateRefused)
 		return res, nil, true, err
 	}
-	session, socket, launchDir := resolveLaunchTarget(o)
 	lp := logPath(dir, repo, o.PR)
 	logFile, err := openSupervisorLog(lp)
 	if err != nil {
 		res, err = armFailed(res, sup, repo, o.PR, fmt.Errorf("open supervisor log %s: %w", lp, err), reasonNotStarted)
 		return res, nil, true, err
 	}
-	argv := []string{"babysit", o.PR, "--agent", o.Agent, "--interval", o.Interval.String(), "--state-dir", dir, "--session", session, "--dir", launchDir}
-	// The supervisor re-resolves its launch target from this argv, so the
-	// socket the session was found on rides along when one is known (#1431);
-	// with none the argv is unchanged and the child records no socket.
-	if socket != "" {
-		argv = append(argv, "--tmux-socket", socket)
+	// The supervisor re-resolves its launch target from this argv. The backend is
+	// always named (#1682), since the child inherits the parent's TMUX_PANE, and
+	// the Core endpoint is never passed: the child reads it from the state.
+	argv := []string{"babysit", o.PR, "--agent", o.Agent, "--interval", o.Interval.String(), "--state-dir", dir, "--backend", t.target.backend}
+	if t.target.backend == refinerun.BackendTmux {
+		argv = append(argv, "--session", t.target.session)
+	}
+	argv = append(argv, "--dir", t.target.dir)
+	// The socket the session was found on rides along when one is known (#1431);
+	// with none the child records no socket.
+	if t.target.socket != "" {
+		argv = append(argv, "--tmux-socket", t.target.socket)
 	}
 	cmd := exec.Command(cmp.Or(start.exe, os.Args[0]), argv...)
 	// Every spawn is scrubbed (#1934): the inherited launch IDs and handoff values
@@ -749,7 +776,15 @@ func supervise(t runTarget, dir, path, lockPath string) (ArmResult, error) {
 	clearWait(&s)
 	recordNeedsInput(&s)
 	s.RepoRoot = localRepoRoot()
-	s.LaunchSession, s.LaunchSocket, s.LaunchDir = resolveLaunchTarget(o)
+	// #1682: a Core arm hands its endpoint to the child through the state.
+	if o.CoreEndpoint == "" && s.LaunchBackend == refinerun.BackendHerdr {
+		o.CoreEndpoint = s.LaunchEndpoint
+	}
+	target, err := resolveLaunchTarget(o)
+	if err != nil {
+		return ArmResult{}, err
+	}
+	target.record(&s)
 	// Fill in a blocking verdict + settle clock only when nothing has
 	// published one yet (#924 AC 13): a re-arm over an existing state file
 	// (e.g. one the detaching parent already wrote, or a prior episode's

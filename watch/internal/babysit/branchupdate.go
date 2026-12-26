@@ -327,10 +327,11 @@ func markBranchUpdateUnsupported(s *State, pr prView, reason, detail string) err
 }
 
 // notifyBranchUpdateHold launches the one babysit-attention session of a hold. A
-// launch failure leaves Notified unset, so the next tick retries it.
+// launch failure, or a target no worker can launch on (#1682), leaves Notified
+// unset, so a later tick retries it.
 func notifyBranchUpdateHold(s *State) error {
 	r := s.BranchUpdate
-	if r == nil || r.Notified || !branchUpdateHeld(s) {
+	if r == nil || r.Notified || !branchUpdateHeld(s) || holdWorkerLaunch(s, "babysit-attention") {
 		return nil
 	}
 	if err := launch(s, "babysit-attention", s.PR+" "+branchUpdateHold(s), nil); err != nil {

@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/localmode"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/refinerun"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/tmux"
 )
 
@@ -41,6 +42,39 @@ var errNoLiveTarget = errors.New("no live launch target")
 // targetGoneCap is how many consecutive target-gone launch failures start the
 // hold. It mirrors fixCap.
 const targetGoneCap = 3
+
+// reasonCoreLaunchUnavailable is the one hold of a Herdr Core target (#1682):
+// Core worker launches are not available yet.
+const reasonCoreLaunchUnavailable = "Herdr Core worker launches are not available yet"
+
+// noLaunchTargetReason is the hold of a state that records no usable target.
+func noLaunchTargetReason(pr string) string {
+	return "no launch target recorded; run cenci babysit reset " + pr + " --backend herdr"
+}
+
+// usableTmuxTarget reports a target workers can launch on: a recorded tmux
+// session, under the tmux backend or in a state that predates the backend.
+func usableTmuxTarget(s *State) bool {
+	return s.LaunchSession != "" && (s.LaunchBackend == "" || s.LaunchBackend == refinerun.BackendTmux)
+}
+
+// holdWorkerLaunch is asked before each worker launch, ahead of any admission
+// (#1682). With no tmux target to launch on it records the hold and reports
+// true: nothing is launched, spent or reserved, and the rest of the tick goes on.
+// workflow is all HoldDetail names, because the detail reaches sandboxes.
+func holdWorkerLaunch(s *State, workflow string) bool {
+	if usableTmuxTarget(s) {
+		return false
+	}
+	s.HoldReason = reasonCoreLaunchUnavailable
+	if s.LaunchBackend != refinerun.BackendHerdr {
+		s.HoldReason = noLaunchTargetReason(s.PR)
+	}
+	s.HoldDetail = workflow + " was not started"
+	s.Status = "needs-input"
+	fmt.Printf("PR #%s: %s; %s\n", s.PR, s.HoldReason, s.HoldDetail)
+	return true
+}
 
 // describeTarget names a (session, socket) launch target for a message. A state
 // recorded before sockets existed (or armed on the ambient server) has no socket.
@@ -131,8 +165,19 @@ func recordedTargetProbe(s *State) (live bool, err error) {
 // were (a held supervisor reports the probe error on stderr). The answer is kept for the tick (recordedTargetProbe), so the launch that
 // follows does not probe the same target again. Supervisors are independent: it
 // reads and writes only s.
+//
+// With no tmux target (#1682) there is nothing to probe, and any hold is cleared:
+// holdWorkerLaunch raises it again on a tick that needs a worker. A hold left by
+// such a target is cleared the same way after a move back to tmux.
 func ensureLaunchTarget(s *State) {
-	if (s.TargetGoneTicks == 0 && s.HoldReason == "") || s.LaunchSession == "" {
+	if !usableTmuxTarget(s) {
+		clearTargetHold(s)
+		return
+	}
+	if s.HoldReason != "" && s.HoldReason != reasonLaunchTargetMissing {
+		clearTargetHold(s)
+	}
+	if s.TargetGoneTicks == 0 && s.HoldReason == "" {
 		return
 	}
 	live, err := tmuxHasSession(s.LaunchSocket, s.LaunchSession)
@@ -302,8 +347,9 @@ func armedTmuxSupervisor(stateDirOverride, repo string, number int, byPR, askGit
 			if !byPR {
 				matches = closes
 			}
-			// A fresh arm has no launch session yet: the child records it.
-			targeted := s.LaunchSession != "" || s.Status == "arming"
+			// An arming state with no session yet (an older arm) still counts, a
+			// Herdr Core arm never does (#1682).
+			targeted := s.LaunchBackend != refinerun.BackendHerdr && (s.LaunchSession != "" || s.Status == "arming")
 			if armed.PR == "" && matches && targeted && supervisorLive(s) {
 				armed = TmuxClaim{PR: s.PR, CustomDir: i > 0}
 			}

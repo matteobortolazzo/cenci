@@ -370,7 +370,7 @@ a Codex-only installation—see the
 Core is the default backend wherever you run the command, with no tmux or backend
 configuration; `--backend tmux` is the explicit legacy option, retired by #1748,
 and `--session` or `--tmux-socket` without `--backend` also selects tmux (that is
-how `cenci babysit` still launches until #1682 moves it). Automated dispatch keeps
+how `cenci babysit` still launches; a Core-armed one launches nothing until #2046). Automated dispatch keeps
 its tmux windows until #1681. A numbered `refine`, `implement`, `ci-repair`,
 `merge-repair` or `babysit-review` launch on Core is tracked: it reserves its run
 under a repo-scoped terminal name, so a repeat finds the run instead of
@@ -658,8 +658,8 @@ example), mount or restore it instead.
 A refusal is an ordinary `unknown` result: exit `1`, the reason and `recovery:` line
 on stderr, or with `--json` the same 16 keys as any other result (`runner` is
 `worker` for a ledger entry, a repair worker included). It changes nothing: no record, ledger entry, supervisor
-or config is modified, migrated, retargeted or deleted. Babysit still launches in
-tmux until #1682, so every armed supervisor with a tmux target counts; a
+or config is modified, migrated, retargeted or deleted. Babysit launches workers
+only in tmux until #2046, so every armed supervisor with a tmux target counts; a
 Core-armed one (no tmux target) does not. A repair worker on Herdr Core whose PR
 closes the issue is refused like the repair row above, with the reason `a repair
 worker on Herdr Core that may be working on this issue is still in the dispatch
@@ -4434,17 +4434,20 @@ without them (OpenCode, or any custom agent) is refused before any state is writ
 with exit code 2 from `cenci babysit` and a nack from the host daemon for a forwarded
 request. `merge-repair` is not required: it stays pinned to Claude.
 
-Arming (`cenci babysit <pr> --agent <agent>`, run from a host tmux pane)
-resolves the tmux session and start directory it will target — the current
-tmux session (`$TMUX_PANE`) and `git rev-parse --show-toplevel`, or the
-explicit `--session`/`--dir` flags when passed — and persists both into the
-state file *before* the first poll. Every later `ci-repair`/`merge-repair`/`babysit-attention`/
+Arming (`cenci babysit <pr> --agent <agent>`) records a launch backend and start
+directory (`git rev-parse --show-toplevel`, or `--dir`) in the state file *before*
+the first poll. From a tmux pane, or with `--session`, it records tmux and that
+session; otherwise it records Herdr Core, so no tmux is needed (#1682).
+`--backend herdr|tmux` picks explicitly. A Core-armed supervisor watches and merges,
+but until #2046 it starts no repair, review or attention worker and holds with `Herdr
+Core worker launches are not available yet`; see
+[Launch target](docs/babysit.md#launch-target-1711). With tmux, every later
+`ci-repair`/`merge-repair`/`babysit-attention`/
 `babysit-review` launch targets that recorded session explicitly, rather than
 whatever tmux pane happens to be live by the time a much-later tick actually
 fires; if the recorded session is gone, the launch fails loudly (retried next
 tick) instead of silently falling back to another session or creating one.
-Arming outside tmux still succeeds — it prints a warning that no repair
-window can be opened and records an empty session. The detached supervisor's
+The detached supervisor's
 stdout/stderr are written to a `0600` append-mode log file under the state
 directory (one per repo/PR, printed on arming), so a failed repair launch is
 readable there instead of being silently discarded.
@@ -4726,7 +4729,7 @@ still print, and the command exits 1; a usage error (an unknown flag or an extra
 supervisors and hold
 reasons](docs/babysit.md#listing-supervisors-and-hold-reasons-1713) for each status and hold reason.
 
-`cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]`
+`cenci babysit reset <pr> [--backend herdr|tmux] [--session <name>] [--tmux-socket <path>] [--state-dir <dir>]`
 gives a paused PR a fresh retry budget
 and is **host-only**: a reset lifts `fixCap`, the bound on automated repair launches,
 so inside a sandbox it exits 1 (`not reset: the babysit supervisor runs on the host…`,
@@ -4752,12 +4755,14 @@ prints which target the supervisor was re-armed on and why, right after that lin
 `launch target: session "<s>" on <socket> (<source>)`. `--session` and `--tmux-socket` (the arm
 flags' names and shape check) pick the target yourself: `(from flags)`, taken as given and not
 probed. Either flag may be given alone, and the other keeps its recorded value (a socket alone
-needs a recorded session). With neither flag a live recorded target is kept (`(recorded)`);
+needs a recorded session). `--backend herdr` takes Herdr Core (`launch target: Herdr Core
+(from flags)`), and is how a supervisor with no recorded target moves there. With no flag a
+recorded Core target is kept (`(recorded)`), and so is a live recorded tmux target;
 when the recorded target is gone and the repo is enrolled in a configured mode with its
 `repos[].session` live on the dedicated `-L cenci` socket, that session is taken
 (`(from enrollment)`); otherwise the reset exits 1, changing nothing and signalling nothing,
-with a message naming `--session` and `--tmux-socket`. A state that never recorded a session
-(armed outside tmux) takes the reset as before, with no probe and no target line. A
+with a message naming `--session` and `--tmux-socket`. A state with neither a backend nor a
+session takes the reset with no probe, and the re-arm applies the arming rule. A
 `--tmux-socket` that is not an absolute path (or contains a tab or newline), an empty value
 for either flag and an unknown flag exit 2 with the usage line, before any state is read.
 
@@ -4845,8 +4850,8 @@ comment.
 A forwarded arm request is bound to the sandbox launch that sent it (ticket #1135).
 It carries the launch's `CENCI_LAUNCH_ID` as `launch_id`, and the host daemon reads
 the forwarded pane's session and the launch options the host launcher recorded on it
-(`@cenci-launch-id`, `@cenci-container`, `@cenci-runtime`) in one tmux call. The arm
-goes ahead only when the pane's launch ID equals the request's. The daemon then
+(`@cenci-launch-id`, `@cenci-container`, `@cenci-runtime`) in one tmux call. A request
+with a pane goes ahead only when the pane's launch ID equals the request's. The daemon then
 resolves the target checkout from that pane's own container only: the `/workspace`
 bind source of the recorded container under the recorded runtime, provided its
 `origin` remote matches the request's `owner/repo`. The container never supplies a
@@ -4862,8 +4867,8 @@ it missing; the daemon does not read the container's running state), has no
 a failed or unparsable container inspect nacks as a **probe failed** rather than being
 treated as "no match". An unresolvable pane nacks separately.
 
-Two causes have their own refusal, sent before any tmux, container or process work
-(ticket #1601):
+A missing identity has its own refusal, sent before any tmux, container or process
+work (ticket #1601):
 
 - **No launch ID**: *arm request carried no sandbox launch identity; run cenci update
   on the host, relaunch this sandbox, then arm again*. Launch-bound arming needs
@@ -4873,16 +4878,17 @@ Two causes have their own refusal, sent before any tmux, container or process wo
   `cenci update` on the host, relaunch the sandbox and arm again. A sandbox launched
   outside both tmux and Herdr Core gets no launch ID on any version, so relaunch it
   from a tmux pane or arm on the host.
-- **A launch ID but no tmux pane**, for example from a Herdr Core terminal: *arming
-  from a sandbox terminal with no tmux pane, such as Herdr Core, is not supported
-  yet; run cenci babysit for this PR on the host*. To recover, run `cenci babysit
-  <pr> --agent <agent>` on the host.
 
-The recovery steps are the same on Linux and macOS. A host arm outside tmux watches
-the PR but opens no repair window, so arm from a host tmux pane when you want repairs.
-A request with neither a pane nor a launch ID gets the missing-identity text, and a
-non-empty pane that is not `%<digits>` is refused with
+The recovery steps are the same on Linux and macOS. A host arm outside tmux records
+Herdr Core, which starts no repair worker yet, so arm from a host tmux pane when you
+want repairs. A request with neither a pane nor a launch ID gets the missing-identity
+text, and a non-empty pane that is not `%<digits>` is refused with
 `tmux pane must match %<digits>` whatever its launch ID.
+
+**A launch ID but no tmux pane**, for example from a tracked Herdr Core terminal, is
+admitted (#1682) when an active `cenci run` record of the requested repository carries
+that ID, and is armed on Herdr Core. Workers started with `cenci open` have no record,
+so arm their PRs on the host.
 
 The host also caps live supervisors: a new (repo, PR) is refused with **arm supervisor
 limit reached** once that repo has 8 live supervisors or the host has 24, counting the

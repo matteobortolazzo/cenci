@@ -109,11 +109,13 @@ const armRequestKind = "babysit-arm"
 // unset socket keeps today's wire form; the daemon validates it on receipt.
 //
 // LaunchID is the sandbox launch's own CENCI_LAUNCH_ID (#1135), the identity the
-// request is bound to: the daemon accepts the request only when it equals the
-// named pane's host-written @cenci-launch-id, and resolves the host repo only
-// from the container recorded on that pane. It is omitted when empty (a client
-// outside a launched sandbox), which the daemon refuses. It is a bearer value
-// inside the launch: the daemon never echoes it in a reply or a log line.
+// request is bound to. With a TmuxPane, the daemon accepts it only when it equals
+// that pane's host-written @cenci-launch-id; with an empty one (a paneless
+// launch, #1682), only when an Active refine-run record of Repo carries it. The
+// host repo is resolved only from the container recorded on that pane or record.
+// It is omitted when empty (a client outside a launched sandbox), which the
+// daemon refuses. It is a bearer value inside the launch: the daemon never echoes
+// it in a reply or a log line.
 type ArmRequest struct {
 	PR         string        `json:"pr"`
 	Repo       string        `json:"repo"`

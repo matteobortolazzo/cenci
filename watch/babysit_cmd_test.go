@@ -471,6 +471,44 @@ func TestBabysitWakeExitCodes(t *testing.T) {
 	}
 }
 
+// #1682: --backend picks the launch target on arm and reset. A tmux flag with
+// --backend herdr, and any other backend, are usage errors on both commands.
+func TestBabysitBackendFlag(t *testing.T) {
+	for _, tc := range []struct {
+		flags []string
+		ok    bool
+	}{
+		{[]string{"--backend", "herdr"}, true},
+		{[]string{"--backend", "tmux"}, true},
+		{[]string{"--backend", "tmux", "--session", "work"}, true},
+		{[]string{"--backend", "herdr", "--session", "work"}, false},
+		{[]string{"--backend", "herdr", "--tmux-socket", "/s/a"}, false},
+		{[]string{"--backend", "screen"}, false},
+		{[]string{"--backend", ""}, false},
+	} {
+		arm, armOK := parseBabysitArgs(append([]string{"42", "--agent", "claude"}, tc.flags...))
+		reset, err := parseBabysitResetArgs(append([]string{"42"}, tc.flags...))
+		if armOK != tc.ok || (err == nil) != tc.ok {
+			t.Errorf("%q: arm ok = %v, reset err = %v, want ok %v", tc.flags, armOK, err, tc.ok)
+		}
+		if tc.ok && (arm.Backend != tc.flags[1] || reset.Target.Backend != tc.flags[1]) {
+			t.Errorf("%q: backend = %q and %q", tc.flags, arm.Backend, reset.Target.Backend)
+		}
+	}
+	for _, usage := range []string{babysitUsage, babysitResetUsage} {
+		if !strings.Contains(usage, "--backend herdr|tmux") {
+			t.Errorf("usage %q lacks --backend", usage)
+		}
+	}
+	bin := buildBabysitListBinary(t)
+	for _, args := range [][]string{{"babysit", "42", "--agent", "claude"}, {"babysit", "reset", "42"}} {
+		args = append(args, "--backend", "herdr", "--session", "work")
+		if got := runBabysitListCLI(t, bin, t.TempDir(), "", args...); got.code != 2 || got.stdout != "" {
+			t.Errorf("%q: exit %d, stdout %q, stderr %q; want exit 2", args, got.code, got.stdout, got.stderr)
+		}
+	}
+}
+
 // The usage lines name the new flags, so a user finds them from the error.
 func TestBabysitUsageLinesNameTheLaunchTargetFlags(t *testing.T) {
 	for _, want := range []string{"--session <name>", "--tmux-socket <path>", "--state-dir <dir>"} {

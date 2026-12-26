@@ -20,8 +20,8 @@ the capability check into, which fails closed), a conflicting PR holds before ad
 the live-worker and retry-cap checks: no `cenci run`, no capacity permit and no attempt
 counted, with `Status` `needs-input`. The reason `merge-repair needs claude` is recorded as
 the state's `automergeReason` and in the supervisor log's `held:` line, and
-`cenci babysit status` shows `needs-input` (`holdReason` stays reserved for `launch target
-missing`). The hold is rechecked every tick at the base interval and lifts by itself once
+`cenci babysit status` shows `needs-input` (`holdReason` stays reserved for the launch
+target holds). The hold is rechecked every tick at the base interval and lifts by itself once
 Claude is available again: enable Claude or update cenci, no re-arm needed.
 The built-in repair template runs Claude in one-shot print mode, streaming JSON
 (`--print --output-format stream-json --verbose`) under `cenci format-stream` (#1604).
@@ -991,10 +991,47 @@ such a state.
 ## Launch target (#1711)
 
 Every worker the supervisor launches (`ci-repair`, `merge-repair`, `babysit-review`,
-`babysit-attention`) goes into one tmux session on one server, the **recorded launch target**:
-`State.LaunchSession` on `State.LaunchSocket`, resolved once at arm time from `--session` and
-`--tmux-socket`, or from the arming pane. The code is `internal/babysit/target.go`; the launch
-itself is `runWorkflow` in `babysit.go`.
+`babysit-attention`) goes to the **recorded launch target**, resolved once at arm time. A tmux
+target is one session on one server, `State.LaunchSession` on `State.LaunchSocket`, from
+`--session` and `--tmux-socket` or from the arming pane. A Herdr Core target cannot launch
+workers yet. The code is `internal/babysit/launchtarget.go` and `target.go`; the launch itself
+is `runWorkflow` in `babysit.go`.
+
+**Backend and arming (#1682).** `State.LaunchBackend` (`launchBackend`) is `tmux` or `herdr`.
+`--backend herdr` records Herdr Core. `--backend tmux`, `--session` or `--tmux-socket` records
+tmux, and is refused when there is no session (`no tmux session to record for the tmux
+backend; pass --session <name>`, exit 1). With none of the three, a session resolved from the
+arming pane records tmux and anything else records Core, so arming needs no tmux; a set
+`TMUX_PANE` that yields no session warns on stderr. `--backend herdr` with either tmux flag, or
+another value, exits 2. Inside a sandbox the flag is checked but not sent: a request with a
+pane is armed on tmux and a paneless one on Core. A host arm that records Core over a tmux
+target that was not stopped prints one stderr line naming the replaced session and
+`cenci babysit reset <pr> --session <name>` (plus `--tmux-socket <path>` when a socket was recorded).
+
+For Core, the arming process resolves the endpoint from its own environment into
+`State.LaunchEndpoint` (`launchEndpoint`), in the host-private state file; it never enters a
+sandbox or argv. Core need not be running. An endpoint that cannot be resolved warns, is
+recorded empty and does not fail the arm. A restart reuses a recorded endpoint and resolves an
+empty one again.
+
+**A Core target launches nothing until #2046.** Where it would launch a worker (CI repair,
+merge repair, review, and the attention launches for the CI cap, the merge-repair cap and a
+held branch update) it holds with `Herdr Core worker launches are not available yet`, detail
+`<workflow> was not started`, status `needs-input`. No attempt is spent, no ledger entry or
+wait is added and an attention notice is not marked sent; the rest of the tick runs, so CI,
+feedback and merging keep working. A state that records neither a backend nor a session holds
+the same way with `no launch target recorded; run cenci babysit reset <pr> --backend herdr`.
+
+`status` and `list` print the generic clear command `cenci babysit reset <pr> --session <name>
+--tmux-socket <path>` for both holds. It moves the supervisor to tmux. To move a supervisor
+with no recorded target to Core, use `--backend herdr`.
+
+**After a move from tmux to Core**, no pane is read, so a repair entry of the PR still in the
+capacity ledger, or a ledger that cannot be read, counts as a live worker: automerge holds with
+`branch repair worker still running` (note: `a repair entry of this PR is in the capacity
+ledger, or the ledger cannot be read`), and the review head check waits. A green CI read or a
+cleared conflict still resets the retry counts while an old entry is in the ledger. A
+human-opened `address-review` window has no entry, so a Core-armed supervisor cannot see it.
 
 **Why it can differ from the enrollment.** Dispatch launches a repo's runs on the session its
 `dispatch.repos[].session` names, on the dedicated `-L cenci` socket (`cenci up` starts both).
@@ -1068,15 +1105,19 @@ babysit reset` and a re-arm restart a supervisor, both passing the recorded targ
 supervisor restarted by hand with its original `--session`/`--tmux-socket` argv therefore
 returns to that old target and counts again.
 
-**Recovering by command.** `cenci babysit reset <pr> [--session <name>] [--tmux-socket <path>]`
-(host-only, like every reset) resolves the target before it signals the supervisor or writes
-anything, so a refusal changes nothing. With flags the target is taken as given and not probed
-(`launch target: session "<s>" on <socket> (from flags)`); either flag may be given alone, and
-the other keeps its recorded value. With no flags a live recorded target is kept
-(`(recorded)`), a gone one is replaced by the live enrolled session (`(from enrollment)`),
-and otherwise the reset exits 1 naming `--session` and `--tmux-socket`. A probe that errors is a
-refusal too: a reset never guesses a target is live. A state that never recorded a session
-(armed outside tmux) takes today's reset with no probe. `--tmux-socket` takes the arm flag's
+**Recovering by command.** `cenci babysit reset <pr> [--backend herdr|tmux] [--session <name>]
+[--tmux-socket <path>]` (host-only, like every reset) resolves the target before it signals the
+supervisor or writes anything, so a refusal changes nothing. `--backend herdr` takes Core and
+resolves the endpoint again (`launch target: Herdr Core (from flags)`). With tmux flags the
+target is taken as given and not probed (`launch target: session "<s>" on <socket> (from
+flags)`); either flag may be given alone, and the other keeps its recorded value. `--backend
+tmux` with no recorded session takes the current pane's session, else is refused. With no flags
+a recorded Core target is kept unprobed (`launch target: Herdr Core (recorded)`), a live
+recorded tmux target is kept (`(recorded)`), a gone one is replaced by the live enrolled
+session (`(from enrollment)`), and otherwise the reset exits 1 naming `--session` and
+`--tmux-socket`. A probe that errors is a refusal too: a reset never guesses a target is live.
+A state with neither a backend nor a session takes the reset with no probe, and the re-arm
+applies the arm rule above. `--tmux-socket` takes the arm flag's
 shape check (absolute, no tab or newline) and a bad value exits 2 before anything runs. The reset
 clears the three hold fields with the retry budget, and `cenci babysit stop` drops them with the
 rest of what it does not keep.
@@ -1297,7 +1338,8 @@ the rest of an error carries socket and host paths; the full error stays in the 
 target hold keeps its own `holdReason`/`holdDetail` and wins in the row; its detail names the host tmux socket, so it is never copied into `waitDetail`. A failed tick at a site that records no reason of its own shows the status word `retrying` as the hold reason.
 
 A PR with merge conflicts and no running merge-repair shows exactly one of these eight, each with
-the detail `merge-repair attempts: <n>/<cap>` (the cap is 3):
+the detail `merge-repair attempts: <n>/<cap>` (the cap is 3), unless a
+[Core or no-target hold](#launch-target-1711) replaces it:
 
 | Cause | Hold reason |
 |-------|-------------|
@@ -1319,7 +1361,7 @@ every tick and at supervisor start, in a fixed order, and `clearCommand` is the 
 
 | Cause (in precedence order) | Clear command |
 |-----------------------------|---------------|
-| `launch target missing` | `cenci babysit reset <pr> --session <name> --tmux-socket <path>` |
+| `launch target missing`, or a [Core or no-target hold](#launch-target-1711) | `cenci babysit reset <pr> --session <name> --tmux-socket <path>` |
 | Head moved during an untrusted review launch | `cenci babysit resolve <pr> head:<sha>` |
 | Held untrusted discussion or comment keys | `cenci babysit resolve <pr> <key>` (the first key, a discussion first) |
 | Review resolution by an unauthorized actor | `cenci babysit resolve <pr> <key>` |
@@ -1387,9 +1429,10 @@ A sandboxed `cenci babysit <pr>` forwards the arm to the host daemon (`hostArmSp
 1. A non-empty pane that is not `%<digits>`: `tmux pane must match %<digits>`.
 2. Missing identity, no `launch_id` (#1601): `arm request carried no sandbox launch identity; run cenci update on the host, relaunch this sandbox, then arm again`.
 3. Generic, a malformed `launch_id`: `arm request could not be matched to its sandbox launch`.
-4. No pane, a well-formed `launch_id` with an empty pane (#1601, interim until #1682): `arming from a sandbox terminal with no tmux pane, such as Herdr Core, is not supported yet; run cenci babysit for this PR on the host`.
 
 A request that passes these can still be refused with the generic reason by the pane binding in `hostArmSpawn`, also before the record: an untagged pane, a mismatched ID, a malformed pane read or a bad recorded container or runtime.
+
+**Paneless arms (#1682).** A request with an empty pane, for example from a tracked Herdr Core terminal, is admitted only through an `Active` refine-run record carrying its launch ID, and only for that record's repository. That limits admission, not the supervisor, which resolves its own repository (`docs/tmux.md`, Remaining gaps). A request with a pane is judged by the pane alone. No match (none, ended, unreachable Core) or a bad recorded container or runtime gets the generic reason, a lookup past the budget `host repo resolution timed out`, and a record of another repository `host repo could not be resolved`, all before any container inspect. The supervisor starts with `--backend herdr` (a paned one with `--backend tmux`). Workers started with `cenci open` have no record and are armed from the host.
 
 **Record before start.** After the rate limit, the pane and launch binding, the repo resolution and the supervisor caps (`admit`), the daemon writes the `requested` record (`babysit.RequestForwarded`) before `armStartBabysit`. Its requester is the daemon and its origin is `launch:<sha256 of the launch ID>`, never the ID. The key is the request's repo, already verified against the bound container's `origin`. An unreadable record is refused with no process started and the file untouched; a live confirmed owner is answered `duplicate` and an arm in flight `pending`, and neither starts anything.
 
@@ -1456,7 +1499,7 @@ Anything else is classified as before, and a host arm, whose parent is a shell, 
 
 **A stale record**, in this order, with no supervision or attempt store lock held across a `gh` or tmux call. Before the PR read, the attempt file is read (`recovery budget unreadable` blocks that PR) and the PR waits until its retry time; then the repository's `localmode` `WorkHold()` (`blocked`, `reason` the hold's fixed leading text, else `local policy hold`, so no config content or path reaches an entry). Then `gh pr view --repo` (`GitHub unavailable` when it fails or the state is not `OPEN`, `MERGED` or `CLOSED`): a merged or closed PR moves its record to `stopped` through a generation-checked host stop, with no entry and no file deleted. Then the attempt budget. Then the state file and launch target (a recorded directory that is not absolute counts as gone), then the cenci binary (`selfexe.Resolve`; when it fails the entry is `pending` `supervisor start failed`, the cause goes to the host log only (the daemon's stderr; on macOS, when the launchd agent started the daemon, `~/Library/Logs/cenci-watch.log`), and nothing below runs: no claim, no admission, no attempt), then a lock-free re-read that reclassifies the whole record, so a stop, a late confirmation or a newer arm that landed meanwhile is not claimed over (the next scan reclassifies). Then `admit`, `claimRecovery` (a stale claim gives the reservation back and adds no entry), the attempt record and `startClaimed`.
 - A stopped or unreadable state file never restarts a PR (`supervision record unreadable`), and a missing one starts only a `requested` record (`no recorded agent` otherwise). That record starts with the policy's agent, the enrolled `repos[].dir` (`localmode.ReadDir`) and session and `defaultResetInterval`, or is `blocked` `no recorded agent` when the policy names no agent.
-- The launch target is the recorded session when its tmux session is live, else the repository's enrolled session when live on the dedicated socket (`enrolledTarget`), else `blocked` `launch target missing`. An empty recorded session or directory counts as gone, so `resolveLaunchTarget`'s ambient tmux fallback is never reached; a probe that errors is `launch target unknown`.
+- A recorded Herdr Core target is restarted with no tmux probe; only the directory rule applies. Otherwise the launch target is the recorded session when its tmux session is live, else the repository's enrolled session when live on the dedicated socket (`enrolledTarget`), else `blocked` `launch target missing`. An empty recorded session or directory counts as gone, so `resolveLaunchTarget`'s ambient tmux fallback is never reached; a probe that errors is `launch target unknown`.
 - A confirmed start is `recovered` and its reservation stays held; an unconfirmed one is `pending` `supervisor confirmation pending`; a failed one is `pending` `supervisor start failed`, with the cause logged on the host only. Both leave the record `pending` (never `refused` or `stopped`) and give the reservation back.
 
 **Reasons and next actions.** The reason set is closed; the only texts outside it are the `WorkHold()` leading texts (`local mode off`, `codex unattended handoff unverified`, `invalid local mode`, `local mode config unreadable`, ...).
@@ -1491,3 +1534,4 @@ Anything else is classified as before, and a host arm, whose parent is a shell, 
 - **When a hold set gates a launch, enumerate every key state that exists while the confirming read is failing, not only the held state.** An attestation or held set that suppresses a `babysit-review` launch must also exclude the attested or held key from the launch trigger itself: after a human attests a held key, a failed feedback read on the next tick leaves that key pending and unheld, and without that exclusion the tick relaunches a worker on a thread GitHub already reports resolved and attested. Two independent reviewers flagged this on #862; cover it with a test that fails the confirming read after the attestation.
 - A side-effect added to a babysit tick (a comment post, a label write) must log its own error at the failing site. The detached supervisor loop prints and stores no tick error, so a persistent failure shows only the `retrying` status and the side-effect fails silently. Log one sanitized, path-free line where the call fails (see `watch/internal/babysit/tick.go`, #2029).
 - **A babysit state field read at arm time must record a failed read as unknown, never as empty.** `babysit` arming fetches `ClosingIssues` from `gh` and persists the result. An empty list written after a failed read reads as "closes nothing" to a later fail-closed reader such as `ArmedTmuxSupervisor` (`watch/internal/babysit/target.go`), which then lets a launch through. Persist the failure as its own unknown marker (or refuse the arm), have readers hold on unknown, and cover it with a test where the read fails at arm time (#1802).
+- **A new early hold or `break` in a babysit tick must come after the lasting state write it would skip.** A hold that replaces a worker launch (`watch/internal/babysit/tick.go`) placed above the `CIRepairPaused` write left a used-up CI budget unrecorded, so a later `deriveLegacyCIPause` read would have marked the cap notice as sent. Write the state first, then check the hold, and cover it with a test that reads the state back after the held tick (#1682).

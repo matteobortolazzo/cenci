@@ -6243,8 +6243,8 @@ func TestArmRecordsAnAbsoluteLaunchDir(t *testing.T) {
 	if got, want := argvOptions(t, argv).Dir, filepath.Join(cwd, "work", "o-r"); got != want {
 		t.Errorf("supervisor --dir = %q, want the absolute %q", got, want)
 	}
-	if _, _, dir := resolveLaunchTarget(Options{Session: "work", Dir: "work/o-r"}); !filepath.IsAbs(dir) {
-		t.Errorf("resolveLaunchTarget dir = %q, want an absolute path", dir)
+	if target, _ := resolveLaunchTarget(Options{Session: "work", Dir: "work/o-r"}); !filepath.IsAbs(target.dir) {
+		t.Errorf("resolveLaunchTarget dir = %q, want an absolute path", target.dir)
 	}
 }
 
@@ -6702,13 +6702,12 @@ func TestTickCIRepairProbeErrorRefusesDispatch(t *testing.T) {
 	}
 }
 
-// With no recorded session the probe is never consulted; launch() reports its
-// own "no tmux session was recorded" refusal and nothing is consumed.
+// With no recorded session and no backend the pane inventory is never read: the
+// tick holds before admission (#1682) and nothing is consumed.
 func TestTickCIRepairNoSessionSkipsProbe(t *testing.T) {
 	withFleetAutomergeEnabled(t, true)
-	// #1578: a confirmed ci-repair entry of a dead supervisor, whose worker window
-	// is still listed, is adopted by this tick and then refused by launch(). The
-	// entry must survive as it was, not be deleted as a fresh reservation would.
+	// A confirmed ci-repair entry of a dead supervisor, whose worker window is
+	// still listed, is neither adopted nor touched by a tick that holds.
 	h := newCapHarness(t, 3)
 	predecessor := h.admitAs(capDeadLauncher, capacity.Request{
 		Kind: capacity.KindCIRepair, Repo: "o/r", Ticket: 42, Branch: "feature",
@@ -6729,13 +6728,12 @@ func TestTickCIRepairNoSessionSkipsProbe(t *testing.T) {
 	s.LaunchSession = ""
 	before := s
 
-	_, _, err := tick(&s)
-	if err == nil || !strings.Contains(err.Error(), "no tmux session was recorded") {
-		t.Fatalf("tick err = %v, want launch()'s no-session refusal", err)
+	if _, _, err := tick(&s); err != nil {
+		t.Fatalf("tick: %v", err)
 	}
 	assertCIRepairFieldsUnchanged(t, s, before)
-	if s.AutomergeReason != reasonWorkflowLaunchFailed {
-		t.Errorf("AutomergeReason = %q, want %q", s.AutomergeReason, reasonWorkflowLaunchFailed)
+	if !strings.Contains(s.HoldReason, "--backend herdr") {
+		t.Errorf("HoldReason = %q, want the no-target hold", s.HoldReason)
 	}
 	if len(*reads) != 0 {
 		t.Errorf("inventory reads = %v, want none without a recorded session", *reads)
@@ -6745,13 +6743,13 @@ func TestTickCIRepairNoSessionSkipsProbe(t *testing.T) {
 	}
 	got := h.entries()
 	if len(got) != 1 {
-		t.Fatalf("ledger entries = %+v, want the adopted predecessor entry to survive the refused launch", got)
+		t.Fatalf("ledger entries = %+v, want the predecessor entry to survive the held tick", got)
 	}
 	want := original[0]
 	if got[0].HolderID != want.HolderID || got[0].State != capacity.StateConfirmed ||
 		got[0].Socket != want.Socket || got[0].Window != want.Window || got[0].Dir != want.Dir ||
 		got[0].LauncherPID != want.LauncherPID || got[0].LauncherStart != want.LauncherStart {
-		t.Errorf("entry = %+v, want it restored to its original holder, state confirmed, socket, window, dir and launcher %+v", got[0], want)
+		t.Errorf("entry = %+v, want its original holder, state confirmed, socket, window, dir and launcher %+v", got[0], want)
 	}
 }
 
@@ -11793,6 +11791,8 @@ func argvOptions(t *testing.T, args []string) Options {
 			o.Interval = d
 		case "--state-dir":
 			o.StateDir = v
+		case "--backend":
+			o.Backend = v
 		case "--session":
 			o.Session = v
 		case "--dir":
