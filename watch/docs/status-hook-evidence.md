@@ -10,10 +10,9 @@ that an agent completed a turn.
 [The native test](../native_status_test.go)
 ([#2098](https://github.com/matteobortolazzo/cenci/issues/2098)) runs Claude
 Code 2.1.358 and Codex 0.180.0 on Herdr Core 0.1.23, Linux x86-64, with no
-Watch status hooks. A [scripted loopback model](../native_model_server_test.go)
-replaces the vendor account, and such a run counts as observed. Both placements
-use the model that `cenci open` passes: `sonnet` (requests name
-`claude-sonnet-5-6`) and `gpt-6.1-terra`.
+Watch status hooks, against a [scripted loopback model](../native_model_server_test.go),
+which counts as observed. Both placements use the model that `cenci open` passes:
+`sonnet` (requests name `claude-sonnet-5-6`) and `gpt-6.1-terra`.
 
 Attended is the interactive client; batch is `claude -p` or `codex exec`.
 Reports come from `herdr-core events --json`, without the sandbox launcher's own
@@ -26,7 +25,9 @@ built sandbox image.
 ### Batch verdict
 
 A batch gap is judged on `active`, `failure` and `turn-terminal-live`. Host
-batch runs reported nothing for either client, `ci-repair` included.
+batch runs reported nothing for either client, `ci-repair` included. In a
+container, Ctrl+C on a Claude batch run ends the attach (`docker exec -i`, no
+tty) while the client keeps running.
 
 | Client | Host | Container | Verdict |
 |---|---|---|---|
@@ -67,8 +68,7 @@ does not fail the test.
 ### Result rows
 
 Docker was not available where the host rows were taken, so the container rows
-are `unavailable`. Replace them with the rows `TestNativeStatusContainer` prints
-in the pull request's `watch-integration` job log, then update the batch verdict.
+are `unavailable`.
 
 | Client | Mode | Placement | Check | Versions | Result |
 |---|---|---|---|---|---|
@@ -163,10 +163,9 @@ in the pull request's `watch-integration` job log, then update the batch verdict
 
 ### Hook cost on the host
 
-`TestNativeHookCostHost` runs one text turn with the Watch plugin off and on,
-with a stub bootstrap. The 9 subprocesses are 4 wrappers, 4 `cenci notify`
-calls and 1 bootstrap. Latency, from the model's last byte to `done` in Core
-(off) or the daemon (on), is a single unasserted sample.
+`TestNativeHookCostHost` runs one text turn with the Watch plugin off and on (stub
+bootstrap). The 9 subprocesses are 4 wrappers, 4 `cenci notify` and 1 bootstrap.
+Latency, model's last byte to `done` in Core (off) or daemon (on), is one sample.
 
 | Client | Mode | Status hooks | Hook invocations | Subprocesses | Latency to done |
 |---|---|---|---|---|---|
@@ -181,14 +180,11 @@ calls and 1 bootstrap. Latency, from the model's last byte to `done` in Core
 
 ### Run the native tests
 
-The tests need Linux and absolute paths to native executables, not script
-wrappers: `CENCI_TEST_HERDR_CORE` (Core 0.1.23), `CENCI_TEST_CLAUDE` (from
-`@anthropic-ai/claude-code-linux-x64`) and `CENCI_TEST_CODEX` (left in its
-package's `vendor/` layout so it finds its resources). They skip when neither
-client is set and fail on a partial set. The container test needs Docker with a
-local `ubuntu:24.04` image (never pulled) and uses the host network.
-[Watch CI](../../.github/workflows/watch-ci.yml) pins the versions and
-checksums. From `watch/`, run
+The tests need Linux and absolute paths to native executables:
+`CENCI_TEST_HERDR_CORE`, `CENCI_TEST_CLAUDE` and `CENCI_TEST_CODEX` (in its
+package's `vendor/` layout). The container test needs Docker with a local
+`ubuntu:24.04` image. [Watch CI](../../.github/workflows/watch-ci.yml) pins the
+versions. From `watch/`, run
 `go test -tags cenci_testhooks . -run '^TestNative' -v -count=1 -timeout 20m`.
 
 ## Earlier versions

@@ -150,8 +150,7 @@ func newNativeWorld(t *testing.T, in nativeInput) *nativeWorld {
 	})
 	// Registered early, so it runs after Core and the daemon have stopped.
 	t.Cleanup(func() { killSurvivors(t, dir) })
-	w := &nativeWorld{in: in, dir: dir, homes: filepath.Join(dir, "h"),
-		sockDir: filepath.Join(dir, "s"), asked: make(map[string]string)}
+	w := &nativeWorld{in: in, dir: dir, homes: filepath.Join(dir, "h"), sockDir: filepath.Join(dir, "s"), asked: make(map[string]string)}
 	bin, coreHome := filepath.Join(dir, "bin"), filepath.Join(dir, "core-home")
 	for _, d := range []string{bin, w.homes, w.sockDir, coreHome} {
 		if err := os.Mkdir(d, 0o700); err != nil {
@@ -173,9 +172,7 @@ func newNativeWorld(t *testing.T, in nativeInput) *nativeWorld {
 		"XDG_RUNTIME_DIR=" + dir, "XDG_DATA_HOME=" + dir + "/data", "XDG_STATE_HOME=" + dir + "/state",
 		"XDG_CONFIG_HOME=" + dir + "/config", "XDG_CACHE_HOME=" + dir + "/cache",
 		"CENCI_SOCKET_DIR=" + w.sockDir, "HC_SESSION=test", "HC_TEST_ISOLATED=1", "NATIVE_TEST_WORLD=" + dir,
-	}
-	if host := os.Getenv("DOCKER_HOST"); host != "" {
-		w.env = append(w.env, "DOCKER_HOST="+host)
+		"DOCKER_HOST=" + os.Getenv("DOCKER_HOST"), // empty means the default
 	}
 	w.model = newNativeModel(t)
 	startIsolatedCore(t, func(args ...string) (string, error) { return w.exec(in.core, args...) })
@@ -189,10 +186,7 @@ func killSurvivors(t *testing.T, dir string) {
 	marker := []byte("NATIVE_TEST_WORLD=" + dir + "\x00")
 	alive := func() map[int]string {
 		found := make(map[int]string)
-		files, err := filepath.Glob("/proc/[0-9]*/environ")
-		if err != nil {
-			t.Error(err)
-		}
+		files, _ := filepath.Glob("/proc/[0-9]*/environ") // only a bad pattern fails
 		for _, file := range files {
 			// Another user's process cannot be read, and is not ours.
 			data, err := os.ReadFile(file)
@@ -382,6 +376,7 @@ type nativeLaunch struct {
 	env                 []string
 	// announces marks a command that carries the launcher's own status report.
 	announces bool
+	tty       string // the container attach's flag, "" on the host
 }
 
 // prepare makes the launch's home, checkout, client config and model script.
@@ -423,13 +418,9 @@ model_provider = "scripted"
 approval_policy = "never"
 sandbox_mode = "danger-full-access"
 check_for_update_on_startup = false
-
-[analytics]
-enabled = false
-
-[features]
-default_mode_request_user_input = true
-multi_agent = true
+analytics.enabled = false
+features.default_mode_request_user_input = true
+features.multi_agent = true
 
 [model_providers.scripted]
 name = "scripted"
@@ -447,6 +438,7 @@ trust_level = "trusted"
 
 // inContainer is the terminal command that runs inner inside the container.
 func (l *nativeLaunch) inContainer(tty string, inner []string) []string {
+	l.tty = tty
 	// The caller's uid has no passwd entry in the image to name a shell.
 	argv := []string{l.w.docker, "exec", tty, "-w", l.work, "-e", "TERM=xterm-256color", "-e", "SHELL=/bin/bash"}
 	for _, kv := range l.env {
@@ -808,7 +800,28 @@ func (c *nativeCase) interrupt(t *testing.T) {
 	l.await(reportWait, func() bool { return l.current().state == "working" })
 	before := len(l.reports())
 	l.core("keys", l.address, key)
-	l.require("the interrupt did not stop the model request", l.model.aborted.raised)
+	// Without a tty, Ctrl+C ends the attach client and never reaches the client in
+	// the container, which keeps its request open: a result, not a failure.
+	l.require("the interrupt did not stop the model request", func() bool {
+		_, finished := l.finished()
+		return l.model.aborted.raised() || finished && l.tty == "-i"
+	})
+	// An abort may trail the terminal's end. A client still holding its request
+	// after that is killed, and the model must see it go.
+	stopped := true
+	select {
+	case <-l.model.aborted.Done():
+	case <-time.After(settleWait):
+		stopped = false
+		t.Log("no tty: the client in the container kept its model request open")
+		l.w.must(t, l.w.docker, "exec", l.w.container, "/bin/sh", "-c",
+			`for e in /proc/[0-9]*/environ; do ! grep -qzxF "HOME=$1" "$e" 2>/dev/null || { p=${e%/environ}; kill -9 "${p#/proc/}"; }; done; :`, "kill", l.home)
+		select {
+		case <-l.model.aborted.Done():
+		case <-time.After(reportWait):
+			t.Fatal("the client in the container outlived its kill")
+		}
+	}
 	// A report that stays working has not reported the interruption.
 	differs := func() bool {
 		reports := l.reports()
@@ -821,18 +834,15 @@ func (c *nativeCase) interrupt(t *testing.T) {
 	l.await(settleWait, differs)
 	// Judge what the client has settled on, not a state it passed through.
 	l.linger()
-	c.check(t, l, "interrupt", differs())
+	c.check(t, l, "interrupt", stopped && differs())
 	t.Logf("interrupt (%s): report after a completed turn %q", key, c.completed)
 }
 
 // heartbeat says whether the background command is still writing.
 func heartbeat(path string) bool {
-	size := func() int64 {
-		info, err := os.Stat(path)
-		if err != nil {
-			return 0
-		}
-		return info.Size()
+	size := func() int {
+		data, _ := os.ReadFile(path) // an absent file reads as empty
+		return len(data)
 	}
 	for first, deadline := size(), time.Now().Add(3*time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if size() > first {
@@ -1110,8 +1120,7 @@ func TestNativeHookCostHost(t *testing.T) {
 	for _, name := range []string{"tmux", "gh", "docker", "podman"} {
 		writeFile(t, filepath.Join(stubs, name), "#!/bin/sh\necho 'no server running' >&2\nexit 1\n", 0o700)
 	}
-	startTestDaemon(t, w.dir, append(slices.Clone(w.env), "PATH="+stubs+":/usr/bin:/bin",
-		"HC_SOCKET="+filepath.Join(w.dir, "herdr-core", "test.sock")))
+	startTestDaemon(t, w.dir, append(slices.Clone(w.env), "PATH="+stubs+":/usr/bin:/bin", "HC_SOCKET="+filepath.Join(w.dir, "herdr-core", "test.sock")))
 	rows := []string{"| Client | Mode | Status hooks | Hook invocations | Subprocesses | Latency to done |", "|---|---|---|---|---|---|"}
 	defer func() { fmt.Println(strings.Join(rows, "\n")) }()
 	for _, client := range w.in.clients {

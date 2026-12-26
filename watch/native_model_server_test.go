@@ -277,18 +277,16 @@ func (r *modelRun) done(kind requestKind, tool bool) {
 	})
 }
 
-type anthropicRequest struct {
-	Model    string
-	Messages []struct {
-		Role    string
-		Content json.RawMessage
-	}
-	Tools        []struct{ Name string }
-	OutputConfig struct{ Format json.RawMessage } `json:"output_config"`
-}
-
 func (m *nativeModel) anthropic(w http.ResponseWriter, req *http.Request, run *modelRun, body []byte) {
-	var in anthropicRequest
+	var in struct {
+		Model    string
+		Messages []struct {
+			Role    string
+			Content json.RawMessage
+		}
+		Tools        []struct{ Name string }
+		OutputConfig struct{ Format json.RawMessage } `json:"output_config"`
+	}
 	if err := json.Unmarshal(body, &in); err != nil {
 		run.fail("unreadable Messages request: " + err.Error())
 		http.Error(w, "bad request", http.StatusBadRequest)
