@@ -940,6 +940,7 @@ func TestWorktrees_UsageErrorsExit2(t *testing.T) {
 		{[]string{"worktrees", "bogus"}, `cenci worktrees: unknown subcommand "bogus"`},
 		{[]string{"worktrees", "ls", "extra"}, `unexpected argument "extra"`},
 		{[]string{"worktrees", "ls", "--dry-run"}, "dry-run"},
+		{[]string{"worktrees", "ls", "--keep-other-environment"}, "flag provided but not defined: -keep-other-environment"},
 		{[]string{"worktrees", "prune", "--bogus"}, "bogus"},
 		{[]string{"worktrees", "prune", "extra"}, `unexpected argument "extra"`},
 		{[]string{"worktrees", "prune", "--dry-run", "extra"}, `unexpected argument "extra"`},
@@ -1114,6 +1115,66 @@ func TestWorktrees_TranslatedContainerPathWorktreesAreClassified(t *testing.T) {
 	if _, err := os.Lstat(foreign); !os.IsNotExist(err) {
 		t.Errorf("the foreign root %s must never be created (Lstat err = %v)", foreign, err)
 	}
+}
+
+// --keep-other-environment keeps every worktree registered on the other side of
+// the sandbox mount, however removable it is, and still removes a local finished
+// one. A plain prune of what is left then removes them, so the flag alone kept
+// them and the default is unchanged.
+func TestWorktreesPrune_KeepOtherEnvironmentKeepsTranslatedWorktrees(t *testing.T) {
+	const flagName, reason = "--keep-other-environment", `registered in the other environment \(host or sandbox\)`
+	w := newWTWorld(t)
+	names := []string{"stale-clean", "52-done", "53-done", "gone-wt"}
+	for _, name := range names {
+		w.addWT(name)
+	}
+	w.asForeign("stale-clean", "52-done", "gone-wt")
+	if err := os.RemoveAll(filepath.Join(w.root, ".worktrees", "gone-wt")); err != nil {
+		t.Fatal(err)
+	}
+	w.age("stale-clean", "52-done", "53-done")
+	w.ghIssues(nil, []int{52, 53})
+	before := w.fingerprint()
+
+	dry, code := w.run("worktrees", "prune", flagName, "--dry-run")
+
+	wantExit(t, code, 0, dry)
+	wantLine(t, dry, `keep stale-clean: `+reason)
+	wantLine(t, dry, `keep 52-done: `+reason)
+	wantLine(t, dry, `keep gone-wt: unmapped`)
+	wantLine(t, dry, `would remove 53-done: finished, `+wtSize)
+	if n := strings.Count(dry, "would remove "); n != 1 {
+		t.Errorf("%d `would remove` lines, want exactly 1:\n%s", n, dry)
+	}
+	w.wantUnchanged(before)
+
+	out, code := w.run("worktrees", "prune", flagName)
+
+	wantExit(t, code, 0, out)
+	wantLine(t, out, `kept stale-clean: `+reason)
+	wantLine(t, out, `kept 52-done: `+reason)
+	wantLine(t, out, `kept gone-wt: unmapped`)
+	wantLine(t, out, `removed 53-done: finished, freed `+wtSize+` \(\d+ bytes\)`)
+	if w.exists(".worktrees", "53-done") {
+		t.Error("the local finished worktree must still be removed")
+	}
+	for _, name := range []string{"stale-clean", "52-done"} {
+		if !w.exists(".worktrees", name) {
+			t.Errorf("%s belongs to the other environment and must survive", name)
+		}
+	}
+	for _, name := range []string{"stale-clean", "52-done", "gone-wt"} {
+		if !w.exists(".git", "worktrees", name) || !w.branchExists(name) {
+			t.Errorf("%s must keep its registration and its branch", name)
+		}
+	}
+
+	plain, code := w.run("worktrees", "prune")
+
+	wantExit(t, code, 0, plain)
+	wantLine(t, plain, `removed stale-clean: stale, .*`)
+	wantLine(t, plain, `removed 52-done: finished, .*`)
+	wantLine(t, plain, `kept gone-wt: unmapped`)
 }
 
 // A host without a tmux binary cannot say what is in use: prune removes nothing,
@@ -1492,7 +1553,7 @@ func TestUsage_ListsTheWorktreesCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("help: %v\n%s", err, out)
 	}
-	for _, want := range []string{"worktrees ls", "worktrees prune"} {
+	for _, want := range []string{"worktrees ls", "worktrees prune", "--keep-other-environment"} {
 		if !strings.Contains(string(out), want) {
 			t.Errorf("usage lacks %q:\n%s", want, out)
 		}

@@ -4396,13 +4396,15 @@ keeping every worktree this pass`, when:
 
 `cenci worktrees` is the manual front end of the same classification, for the repo that
 contains the current directory. `/cenci:sync` remains the manual fallback inside an agent
-session, and removes worktrees only through `cenci worktrees prune`; the daemon pass above
-normally makes both unnecessary.
+session, and removes worktrees only through
+`cenci worktrees prune --keep-other-environment`; the daemon pass above normally makes both
+unnecessary.
 
 ```bash
 cenci worktrees ls                # every worktree with its verdict, reason and size
 cenci worktrees prune             # remove the finished and stale worktrees
 cenci worktrees prune --dry-run   # print what prune would remove, change nothing
+cenci worktrees prune --keep-other-environment   # the same, but keep the other environment's worktrees
 ```
 
 - `ls` prints `NAME`, `VERDICT` (`finished`, `stale` or `keep`), `REASON` (the keep
@@ -4413,6 +4415,13 @@ cenci worktrees prune --dry-run   # print what prune would remove, change nothin
   `removed <name>: <finished|stale>, freed <size> (<n> bytes)` or `kept <name>: <reason>`.
 - `--dry-run` prints `would remove <name>: ...` or `keep <name>: ...` lines and removes
   nothing.
+- `--keep-other-environment` (`prune` only, also with `--dry-run`) keeps every worktree
+  registered in the other environment (created in the sandbox and seen from the host, or
+  the reverse), even a finished or stale one, as
+  `kept <name>: registered in the other environment (host or sandbox)`. `/cenci:sync` always
+  passes it. Without it, `prune` and the daemon pass judge such a worktree like a local one
+  when its directory is present here, and may remove it. One whose directory is not present
+  here is always kept, as `unmapped`.
 - Unlike the daemon pass, the manual commands run even when `worktreeCleanup.enabled` is
   `false` (they print a note), but a malformed `worktreeCleanup` block is an error.
 - A [Herdr run](#herdr-runs) not proven exited keeps its ticket's worktree, with or

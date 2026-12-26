@@ -5,8 +5,9 @@
 # flow/skills/sync/codex.md:
 #   1. branch deletion is restricted to branches marked `[gone]` that no
 #      worktree is on;
-#   2. worktrees are removed only through `cenci worktrees prune`, never by
-#      the procedure itself, and before the rebase;
+#   2. worktrees are removed only through
+#      `cenci worktrees prune --keep-other-environment`, never by the procedure
+#      itself, and before the rebase;
 #   3. dirty-worktree and detached-HEAD rebase skip rules;
 #   4. the AskUserQuestion stash/commit/abort prompt (SKILL.md only);
 #   5. prunable worktrees are never pruned or removed, and keep their branch.
@@ -139,15 +140,22 @@ assert_before "${STEP5:-}" 'git worktree list' 'git branch -D "$branch"' "gone: 
 assert_contains "${STEP5:-}" 'A worktree entry marked `prunable`, or whose directory is missing, still counts as a worktree on that branch.' "gone: a prunable or missing entry still holds its branch"
 assert_contains "${STEP5:-}" 'A `git branch -D` refusal is final: keep the branch and report it.' "gone: a branch -D refusal is final"
 
-# --- 2. Worktrees are removed only through `cenci worktrees prune` -----------
-assert_bash_line "${STEP2B:-}" 'cenci worktrees prune' "reclaim: Step 2b delegates removal to cenci"
+# --- 2. Worktrees are removed only through cenci, keeping the other side's ---
+assert_bash_line "${STEP2B:-}" 'cenci worktrees prune --keep-other-environment' "reclaim: Step 2b delegates removal to cenci"
 assert_contains "${STEP2B:-}" 'This command is the only way this skill removes a worktree.' "reclaim: no other removal path"
 assert_contains "${STEP2B:-}" 'A worktree it keeps stays, with its branch, even when the user context asks for more cleanup.' "reclaim: a keep is final"
 assert_contains "${STEP2B:-}" 'If `cenci` is missing or the command fails, leave every worktree and its branch in place and report why.' "reclaim: missing or failing cenci removes nothing"
 assert_contains "${STEP2B:-}" 'When it keeps worktrees because a status is unknown (as inside a sandbox), report that and do not work around it.' "reclaim: unknown status is reported"
 assert_before "${SKILL_TEXT:-}" '### Step 2b: Reclaim finished worktrees' '### Step 3: Rebase active worktrees' "reclaim: reclaim step precedes rebase step"
-assert_before "${SKILL_TEXT:-}" 'cenci worktrees prune' 'git -C <worktree-path> rebase main' "reclaim: prune precedes rebase"
-assert_contains "${STEP6:-}" '- Reclaim results: every `removed` and `kept` line `cenci worktrees prune` printed, plus any `note:` or error line, or why it did not run' "reclaim: report carries prune output"
+assert_before "${SKILL_TEXT:-}" 'cenci worktrees prune --keep-other-environment' 'git -C <worktree-path> rebase main' "reclaim: prune precedes rebase"
+assert_contains "${STEP6:-}" '- Reclaim results: every `removed` and `kept` line `cenci worktrees prune --keep-other-environment` printed, plus any `note:` or error line, or why it did not run' "reclaim: report carries prune output"
+# A plain prune removes a finished worktree of the other environment, so neither
+# procedure may name the command without the flag.
+FLAGGED_PRUNE='cenci worktrees prune --keep-other-environment'
+assert_not_contains "${SKILL_TEXT//"${FLAGGED_PRUNE}"/}" 'cenci worktrees prune' "reclaim: SKILL.md always passes the keep flag"
+assert_not_contains "${CODEX_TEXT//"${FLAGGED_PRUNE}"/}" 'cenci worktrees prune' "reclaim: codex.md always passes the keep flag"
+assert_contains "${STEP2B:-}" 'An older `cenci` rejects the flag and removes nothing: that is a failure too, so never retry without the flag.' "reclaim: an older cenci fails closed"
+assert_contains "${STEP2B:-}" 'The keep rule for `prunable` and other-environment worktrees wins over this reclaim and over gone-branch cleanup.' "reclaim: keep rule precedence"
 # Absent even as a prohibition, so no spelling of it (`git -C <path> ...`
 # included) can be copied out of either procedure.
 assert_not_contains "${SKILL_TEXT:-}" 'worktree remove' "reclaim: SKILL.md never removes a worktree itself"
@@ -197,15 +205,17 @@ assert_contains "${STEP5:-}" 'This rule wins over the removal steps below.' "gon
 assert_contains "${STEP6:-}" 'Prunable worktrees left registered (list paths)' "report: prunable worktrees by path"
 
 # --- 6. Codex procedure: reclaim, order and branch rules (#2103) -------------
-assert_contains "${CODEX_TEXT:-}" 'Run `cenci worktrees prune`, the only way this procedure removes a worktree.' "codex: delegates removal to cenci"
+assert_contains "${CODEX_TEXT:-}" 'Run `cenci worktrees prune --keep-other-environment`, the only way this procedure removes a worktree.' "codex: delegates removal to cenci"
 assert_contains "${CODEX_TEXT:-}" 'A worktree entry marked `prunable`, or whose directory is missing, still counts as a worktree on that branch.' "codex: a prunable or missing entry still holds its branch"
 assert_contains "${CODEX_TEXT:-}" 'A `git branch -D` refusal is final: keep the branch and report it.' "codex: a branch -D refusal is final"
 assert_contains "${CODEX_TEXT:-}" 'A worktree it keeps stays, with its branch, even when the request asks for more cleanup.' "codex: a keep is final"
 assert_contains "${CODEX_TEXT:-}" 'If `cenci` is missing or the command fails, leave every worktree and its branch in place and report why.' "codex: missing or failing cenci removes nothing"
+assert_contains "${CODEX_TEXT:-}" 'An older `cenci` rejects the flag and removes nothing: that is a failure too, so never retry without the flag.' "codex: an older cenci fails closed"
+assert_contains "${CODEX_TEXT:-}" 'The keep rule for `prunable` and other-environment worktrees wins over this reclaim and over gone-branch cleanup.' "codex: keep rule precedence"
 assert_contains "${CODEX_TEXT:-}" 'When it keeps worktrees because a status is unknown (as inside a sandbox), report that and do not work around it.' "codex: unknown status is reported"
 assert_contains "${CODEX_TEXT:-}" 'Delete a gone branch only when `git worktree list` shows no worktree on it; otherwise keep and report both.' "codex: deletion gated on no worktree"
-assert_contains "${CODEX_TEXT:-}" 'Report every `removed` and `kept` line that `cenci worktrees prune` printed.' "codex: report carries prune output"
-assert_before "${CODEX_TEXT:-}" 'cenci worktrees prune' 'rebase active feature worktrees without destructive' "codex: prune precedes rebase"
+assert_contains "${CODEX_TEXT:-}" 'Report every `removed` and `kept` line that `cenci worktrees prune --keep-other-environment` printed.' "codex: report carries prune output"
+assert_before "${CODEX_TEXT:-}" 'cenci worktrees prune --keep-other-environment' 'rebase active feature worktrees without destructive' "codex: prune precedes rebase"
 assert_before "${CODEX_TEXT:-}" 'rebase active feature worktrees without destructive' 'prune only merged branches' "codex: rebase precedes branch deletion"
 
 if (( failures > 0 )); then

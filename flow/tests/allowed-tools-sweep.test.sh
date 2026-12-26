@@ -333,7 +333,7 @@ Bash(git pull --ff-only:*)
 Bash(git branch -v:*)
 Bash(git branch -D:*)
 Bash(git worktree list:*)
-Bash(cenci worktrees prune)
+Bash(cenci worktrees prune --keep-other-environment)
 Bash(git -C:*)'
   check_bash_grant_set "${sync_path}" "${SYNC_EXPECTED_GRANTS}" "skills/sync/SKILL.md"
   assert_dropped_blanket_grants "${sync}" "skills/sync/SKILL.md"
@@ -358,7 +358,7 @@ Bash(git -C:*)'
   while IFS= read -r cmd; do
     [[ -n "${cmd}" ]] || continue
     case "${cmd}" in
-      "cenci worktrees prune") ;;
+      "cenci worktrees prune --keep-other-environment") ;;
       *) fail "skills/sync/SKILL.md: ungranted cenci invocation: [${cmd}]" ;;
     esac
   done < <(extract_bash_fences "${sync_path}" | grep -E '\bcenci\b' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | LC_ALL=C sort -u)

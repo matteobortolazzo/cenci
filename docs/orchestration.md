@@ -417,9 +417,12 @@ a finished terminal that Herdr Core still lists does not, once its run's exit is
 It fails closed: inside the sandbox, when the tmux window list cannot be read (anything
 but "no server running"), or when the Herdr run records cannot be read, it removes
 nothing. `cenci worktrees
-ls|prune [--dry-run]` is the manual front end and `/cenci:sync` the manual fallback, which
-removes worktrees only through `cenci worktrees prune`. Known
-limitations: an agent in a non-ticket window is protected only by the 1h grace and the
+ls|prune [--dry-run] [--keep-other-environment]` is the manual front end and `/cenci:sync`
+the manual fallback, which removes worktrees only through
+`cenci worktrees prune --keep-other-environment`. So sync keeps every worktree registered
+in the other environment (host or sandbox), while the daemon and a plain `prune` judge one
+whose directory is present here like any other. Known limitations:
+an agent in a non-ticket window is protected only by the 1h grace and the
 pane-directory check; worktrees with a submodule or a repo-configured clean/process
 filter are never reclaimed (#1264); repos without a parseable `origin` are skipped. See
 [Automatic worktree cleanup](../watch/README.md#automatic-worktree-cleanup).

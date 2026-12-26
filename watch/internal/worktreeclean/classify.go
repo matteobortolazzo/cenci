@@ -52,6 +52,7 @@ const (
 	KeepBabysitUnknown     KeepReason = "babysit-unknown"
 	KeepChanged            KeepReason = "changed"
 	KeepInvalidOptions     KeepReason = "invalid-options"
+	KeepOtherEnvironment   KeepReason = "other-environment"
 )
 
 // finishedGrace is the fixed grace a finished worktree gets: activity
@@ -84,6 +85,10 @@ type Options struct {
 	// the git checks and the pipeline guard, and the caller re-checks its own
 	// guards right before calling Remove.
 	InUse, Babysit Guard
+	// KeepTranslated keeps every MappingTranslated worktree, whatever its state:
+	// it was created on the other side of the sandbox mount. False judges it like
+	// a local one.
+	KeepTranslated bool
 }
 
 func (o Options) now() time.Time {
@@ -170,6 +175,9 @@ func evaluate(ctx context.Context, repo Repo, e Entry, o Options) Classification
 	m := mapEntry(repo, e.AdminName)
 	if o.StaleAfter <= 0 {
 		return kept(m, Facts{}, KeepInvalidOptions, fmt.Errorf("worktreeclean: StaleAfter %s must be positive", o.StaleAfter))
+	}
+	if o.KeepTranslated && m.Mapping == MappingTranslated {
+		return kept(m, Facts{}, KeepOtherEnvironment, nil)
 	}
 	facts, err := Inspect(ctx, repo, m)
 	switch {

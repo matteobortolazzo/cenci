@@ -34,10 +34,10 @@ func TestKeepReasonValuesAreTheClosedKebabSet(t *testing.T) {
 		KeepRecentlyActive: "recently-active", KeepDirty: "dirty", KeepUntracked: "untracked", KeepUnpushed: "unpushed",
 		KeepOutcomeUnknown: "outcome-unknown", KeepActive: "active",
 		KeepInUse: "in-use", KeepInUseUnknown: "in-use-unknown", KeepBabysit: "babysit", KeepBabysitUnknown: "babysit-unknown",
-		KeepChanged: "changed", KeepInvalidOptions: "invalid-options",
+		KeepChanged: "changed", KeepInvalidOptions: "invalid-options", KeepOtherEnvironment: "other-environment",
 	}
-	if len(want) != 17 {
-		t.Fatalf("the closed set has 17 reasons, test lists %d", len(want))
+	if len(want) != 18 {
+		t.Fatalf("the closed set has 18 reasons, test lists %d", len(want))
 	}
 	for reason, text := range want {
 		if string(reason) != text {

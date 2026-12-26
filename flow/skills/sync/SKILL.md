@@ -6,7 +6,7 @@ argument-hint: [additional context]
 user-invocable: true
 disable-model-invocation: true
 model: haiku
-allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bash(git add:*), Bash(git commit:*), Bash(git fetch:*), Bash(git checkout:*), Bash(git pull --ff-only:*), Bash(git branch -v:*), Bash(git branch -D:*), Bash(git worktree list:*), Bash(cenci worktrees prune), Bash(git -C:*)
+allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bash(git add:*), Bash(git commit:*), Bash(git fetch:*), Bash(git checkout:*), Bash(git pull --ff-only:*), Bash(git branch -v:*), Bash(git branch -D:*), Bash(git worktree list:*), Bash(cenci worktrees prune --keep-other-environment), Bash(git -C:*)
 ---
 
 > **Client dispatch**: In Codex, read `codex-runtime` and `sync/codex.md`, execute that native procedure, and do not continue into the Claude procedure below.
@@ -17,7 +17,7 @@ allowed-tools: Read, AskUserQuestion, Bash(git status:*), Bash(git stash:*), Bas
 
 Sync the local repository: pull latest main, prune stale remote references, reclaim finished and stale worktrees, rebase the remaining worktrees onto updated main, and clean up local branches left over from merged PRs.
 
-> **Note**: The cenci-watch daemon also reclaims finished and stale worktrees automatically (`-worktree-cleanup-interval`, default 10m). This skill runs the same reclaim on demand through `cenci worktrees prune`, and remains the manual fallback for repos where that pass is disabled or not running. A stale worktree (idle past `staleAfter`, nothing unsaved) is removed with its branch kept, and a finished worktree with activity in the last hour is kept.
+> **Note**: The cenci-watch daemon also reclaims finished and stale worktrees automatically (`-worktree-cleanup-interval`, default 10m). This skill runs that reclaim on demand through `cenci worktrees prune --keep-other-environment`, which, unlike the daemon, keeps the worktrees of the other environment (host or sandbox). It remains the manual fallback for repos where that pass is disabled or not running. A stale worktree (idle past `staleAfter`, nothing unsaved) is removed with its branch kept, and a finished worktree with activity in the last hour is kept.
 
 ### Parse `$ARGUMENTS`
 
@@ -70,13 +70,16 @@ This step runs before the rebase, because a rebase would make a removable worktr
 
 Let cenci remove the finished and stale worktrees, as its own Bash call:
 ```bash
-cenci worktrees prune
+cenci worktrees prune --keep-other-environment
 ```
 
 This command is the only way this skill removes a worktree. It applies the in-use, babysit and unsaved-work guards.
+The flag keeps every worktree registered in the other environment (host or sandbox), even a finished one, and cenci reports it in a `kept` line.
 An entry whose directory is missing stays registered, and cenci reports it in a `kept` line. The directory may exist on the other side of a sandbox mount and be in use.
+The keep rule for `prunable` and other-environment worktrees wins over this reclaim and over gone-branch cleanup.
 A worktree it keeps stays, with its branch, even when the user context asks for more cleanup.
 If `cenci` is missing or the command fails, leave every worktree and its branch in place and report why. Then continue with Step 3.
+An older `cenci` rejects the flag and removes nothing: that is a failure too, so never retry without the flag.
 When it keeps worktrees because a status is unknown (as inside a sandbox), report that and do not work around it.
 
 ### Step 3: Rebase active worktrees
@@ -155,7 +158,7 @@ For each branch marked `[gone]`:
 
 Summarize what was done:
 - Current main commit (short hash + subject)
-- Reclaim results: every `removed` and `kept` line `cenci worktrees prune` printed, plus any `note:` or error line, or why it did not run
+- Reclaim results: every `removed` and `kept` line `cenci worktrees prune --keep-other-environment` printed, plus any `note:` or error line, or why it did not run
 - Rebase results: which worktrees were rebased successfully, which were skipped (dirty/detached/prunable), which had conflicts
 - Number of branches cleaned up (list them)
 - Each `[gone]` branch kept because a worktree is still on it, with that worktree's path
