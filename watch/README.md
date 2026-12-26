@@ -4400,6 +4400,25 @@ session, and removes worktrees only through
 `cenci worktrees prune --keep-other-environment`; the daemon pass above normally makes both
 unnecessary.
 
+A sync therefore reclaims every finished or stale local worktree, not only those on
+`[gone]` branches. It does so even when `worktreeCleanup.enabled` is `false`: that key
+only switches off the daemon's pass, and `cenci worktrees prune` prints a note and
+carries on.
+
+- A stale worktree (idle past `staleAfter`, nothing unsaved) is removed with its branch
+  kept.
+- A finished worktree (issue closed, or PR merged or closed) is removed after one hour
+  without activity, when its tree is clean and its HEAD is pushed or, for a merged PR,
+  covered by the PR's merged head. Its local branch is then deleted, `[gone]` or not, if
+  the tip has not moved.
+
+Git-ignored files, such as local settings and build output, are deleted with the worktree
+and never count as activity. A worktree with modified, untracked or unpushed work, or a
+locked one, is kept. A person counts as using a worktree only through a tmux pane inside
+it (ticket windows, Herdr runs and babysit supervisors also hold it). Work in an editor or
+a shell outside tmux is protected only by the clean-tree check and the idle time: one hour
+for a finished worktree, `staleAfter` for a stale one.
+
 ```bash
 cenci worktrees ls                # every worktree with its verdict, reason and size
 cenci worktrees prune             # remove the finished and stale worktrees
@@ -4422,6 +4441,8 @@ cenci worktrees prune --keep-other-environment   # the same, but keep the other 
   passes it. Without it, `prune` and the daemon pass judge such a worktree like a local one
   when its directory is present here, and may remove it. One whose directory is not present
   here is always kept, as `unmapped`.
+- `ls` does not accept `--keep-other-environment`. To preview what a sync would remove,
+  run `cenci worktrees prune --dry-run --keep-other-environment`.
 - Unlike the daemon pass, the manual commands run even when `worktreeCleanup.enabled` is
   `false` (they print a note), but a malformed `worktreeCleanup` block is an error.
 - A [Herdr run](#herdr-runs) not proven exited keeps its ticket's worktree, with or

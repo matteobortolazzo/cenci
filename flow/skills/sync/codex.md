@@ -32,6 +32,10 @@ This rule wins over merged-branch cleanup.
 
 The cenci-watch daemon also reclaims finished and stale worktrees automatically
 (`-worktree-cleanup-interval`, default 10m), those of the other environment included, so this procedure is the manual fallback for
-repos where that pass is disabled or not running. A stale worktree (idle past `staleAfter`,
-nothing unsaved) is removed with its branch kept, and a finished worktree with activity in
-the last hour is kept.
+repos where that pass is disabled or not running.
+
+**What the reclaim removes.** Every finished or stale local worktree, not only those on `[gone]` branches. It does so even when `worktreeCleanup.enabled` is `false`: that key only switches off the daemon's pass, and `cenci worktrees prune --keep-other-environment` prints a note and carries on.
+- A stale worktree (idle past `staleAfter`, nothing unsaved) is removed with its branch kept.
+- A finished worktree (issue closed, or PR merged or closed) is removed after one hour without activity, when its tree is clean and its HEAD is pushed or, for a merged PR, covered by the PR's merged head. Its local branch is then deleted, `[gone]` or not, if the tip has not moved.
+
+**What is lost, and what protects work.** Git-ignored files, such as local settings and build output, are deleted with the worktree and never count as activity. A worktree with modified, untracked or unpushed work, or a locked one, is kept. A person counts as using a worktree only through a tmux pane inside it (ticket windows, Herdr runs and babysit supervisors also hold it). Work in an editor or a shell outside tmux is protected only by the clean-tree check and the idle time: one hour for a finished worktree, `staleAfter` for a stale one.
