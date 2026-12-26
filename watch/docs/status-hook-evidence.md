@@ -54,7 +54,7 @@ does not fail the test.
 | `idle-without-completion` | A report exists and is not `done`: at the idle prompt when attended, during the held request in batch |
 | `turn-terminal-live` | `done` arrives while the terminal is live |
 | `session-end` | The client's report is cleared at exit. Core itself clears status when the terminal exits, so a pass shows what Core reports, not that the client sent a clear |
-| `interrupt` | A new report settles that is neither `working` nor the report after a completed turn. Attended, with no `done` after that turn, it is `unavailable` |
+| `interrupt` | A new report settles that is neither `working` nor the report after a completed turn. Attended, if that turn never reported `done`, it is `unavailable` |
 | `background`, `child` | `working`, or a working child record, while the work is proven alive |
 | `failure` | `error` after the model refuses the request |
 | `choice` | `blocked`, or a blocked child record, while the question is shown |

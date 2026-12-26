@@ -693,8 +693,9 @@ type nativeCase struct {
 	w      *nativeWorld
 	client nativeClient
 	batch  bool
-	// completed is the report after a completed turn, for the interrupt rule.
+	// completed is the last report after a completed turn; done, if any said done.
 	completed string
+	done      bool
 }
 
 func (c *nativeCase) mode() string {
@@ -751,7 +752,7 @@ func (c *nativeCase) turn(t *testing.T) {
 	// Let a client that reports idle after a turn do so.
 	l.linger()
 	if reports := l.reports(); len(reports) > 0 {
-		c.completed = reports[len(reports)-1].state
+		c.completed, c.done = reports[len(reports)-1].state, l.reported("done")
 	}
 	if c.batch {
 		l.requireExit(succeeded)
@@ -819,7 +820,7 @@ func (c *nativeCase) interrupt(t *testing.T) {
 	// Judge what the client has settled on, not a state it passed through.
 	l.linger()
 	// Attended, the comparison means nothing unless the completed turn said done.
-	if !c.batch && c.completed != "done" && len(l.reports()) > 0 {
+	if !c.batch && !c.done && len(l.reports()) > 0 {
 		c.row(t, "interrupt", unavailable, "no done report after a completed turn; "+l.seen())
 	} else {
 		c.check(t, l, "interrupt", stopped && differs())
