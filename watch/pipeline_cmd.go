@@ -173,8 +173,9 @@ func runPipeline(args []string) {
 	}
 
 	// The evaluator's inputs (#1846). Attended is read for an autonomous kind
-	// only. The engine calls the policy source only when the rule set needs it,
-	// under the state lock.
+	// only. The engine calls the policy source under the state lock, only when
+	// the rule set needs it or an unattended --approve re-checks an autonomous
+	// record (#2056).
 	if authorizationSet && opts.Authorization != string(pipeline.AuthorizationHeld) {
 		opts.Attended = resolveAttended()
 	}

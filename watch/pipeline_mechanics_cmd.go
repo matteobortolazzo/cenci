@@ -223,7 +223,8 @@ func runPipelineLabel(rest []string) {
 // recorded branch, with the warning "reusing existing worktree") / --attach
 // (reuse mode, ticket #688's pipeline.AttachWorktree) is required: neither or
 // both set is a conflicting-input usage error (exit 2), never silent
-// precedence (docs/cli-conventions.md).
+// precedence (docs/cli-conventions.md). In an unattended session both modes
+// refuse a held or unreadable plan authorization with exit 1 (#2056).
 func runPipelineWorktree(rest []string) {
 	id := mechanicsID(rest, pipelineWorktreeUsageExit)
 

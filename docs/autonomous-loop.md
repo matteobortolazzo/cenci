@@ -364,6 +364,20 @@ the same approval. `cenci dispatch approve` refuses to run in an unattended sess
 and nothing posted on GitHub (a comment, a label, an answered question) can release a
 held plan.
 
+A hold also stops a run that is already past approval. In an unattended session
+`cenci pipeline execute <id>` and `cenci pipeline worktree <id>` refuse a held or unreadable
+record, for example one a re-plan saved, and name `cenci dispatch approve <id>`. Neither runs
+the sensitive-path and destructive-operation checks or compares the plan's hash again, and a
+ticket with no record still runs. If the pipeline state file itself cannot be read,
+`cenci dispatch approve` cannot load it: run `cenci pipeline reset <id>` first.
+
+These two gates, and the re-check at approval described
+[below](#what-still-stops-the-machine), count a session as unattended only when
+`CENCI_ATTENDED` is exactly `0` and `CENCI_ATTENDED_ORIGIN` is not `host-config`. An unset or
+malformed `CENCI_ATTENDED` counts as **attended** there. That differs from the verdict
+recorded at `plan --authorization`, where an unset variable asks `planning.attended` and any
+value other than `1` or `0` is not attended.
+
 When you delegate to `orchestrate`, the coordinator cannot approve a plan
 by typing an attended Claude command. Review the current file yourself and
 run `cenci dispatch approve <id>` to release a hold. The coordinator checks
@@ -892,12 +906,28 @@ with `decision: held`, and you release it with `cenci dispatch approve <id>`. `l
 `lean-decided` get the open-question, sensitive-path, destructive-signal, size, draft, attended
 and autonomy checks, so a plan you chose to `Proceed as a single PR` with is still held when it
 is `L` or still recommends a split. `lean-resumed` gets the two backstops.
-`trivial` gets only a well-formed size estimate and the escalation check. Every kind also
-requires a well-formed plan structure: closed front matter with no `#` line, no open fence, and
-exactly one each of `## Ticket Details`, `## Implementation Plan` and `## Architectural
-Context`. The policy is read
-from the confirmed tip of the default branch, so a tip that cannot be confirmed or read holds
-`inconclusive` for lean and resumed plans, and a transient network failure needs your release.
+When it is recorded, `trivial` gets only a well-formed size estimate and the escalation check.
+Every kind also requires a well-formed plan structure: closed front matter with no `#` line, no
+open fence, and exactly one each of `## Ticket Details`, `## Implementation Plan` and
+`## Architectural Context`. It also requires `status: planned`: `awaiting-input` holds
+`escalated`, and a missing or other value holds `inconclusive`. The policy is read from the
+confirmed tip of the default branch. For lean and resumed plans, a tip that cannot be confirmed
+or read holds `inconclusive`, and so does a malformed `security.sensitivePaths` value there (the
+config file or `security` is not a JSON object, or the key is not an array of strings). A
+transient network failure therefore needs your release.
+
+**The verdict is checked again before use.** When an unattended session approves a plan
+recorded by any of the four autonomous kinds, `trivial` included, `cenci pipeline plan <id>
+--approve` runs the sensitive-path and destructive-operation checks again, under policy read
+afresh from the confirmed tip. For `trivial`, only the checked sections its plan has are
+scanned, and a missing one is fine. A failure refuses the approval and saves the plan as held,
+so you release it with `cenci dispatch approve <id>`. A tip that cannot be confirmed or read,
+or a malformed `security.sensitivePaths` value, holds `inconclusive` this way, for `trivial`
+too. Two things are not checked again: the coordinated `--use-authorization` calls, and an
+eligible record a re-plan writes for a ticket already at or past `plan_approved`. A `trivial`
+plan had neither check when it was recorded, so in those two cases neither check runs on it in
+the pipeline.
+
 Until the planning skills read `decision: held` (#1847), an attended `plan --approve` can still
 continue a plan the pipeline held. Details: [Plan authorization](../watch/README.md#plan-authorization).
 

@@ -784,6 +784,25 @@ func TestPipelineWorktree_SlugOnRecordedRegisteredWorktree_ReusesWithWarningAndC
 	}
 }
 
+// An unattended `worktree --slug` over a held record is refused before any git
+// write (#2056).
+func TestPipelineWorktree_SlugUnattendedOverAHeldRecord_Exit1(t *testing.T) {
+	repoDir := t.TempDir()
+	initGitRepoWithCommitForCLITest(t, repoDir)
+	stateDir := t.TempDir()
+	writeTestFile(t, filepath.Join(stateDir, "42.json"), `{"schemaVersion":2,"id":"42","stage":"plan_approved","authorization":{"kind":"held","planSha256":"`+
+		strings.Repeat("a", 64)+`","recordedAt":"2026-07-20T19:30:00Z"}}`)
+
+	c, exit := runPipelineWorktreeSlug(t, repoDir, stateDir, pipelineEnvWith("", unattendedEnv))
+	errs := strings.Join(c.Errors, " ")
+	if exit != 1 || !strings.Contains(errs, "worktree for #42: awaiting human plan review") || !strings.Contains(errs, releaseCommand42) {
+		t.Fatalf("exit = %d errors = %v, want a held refusal naming the release command", exit, c.Errors)
+	}
+	if _, err := os.Stat(filepath.Join(repoDir, ".worktrees", "42-add-thing")); !os.IsNotExist(err) {
+		t.Errorf("worktree dir stat err = %v, want none created", err)
+	}
+}
+
 func TestPipelineWorktree_SlugOnForeignDirectory_Exit1WithTodaysErrorText(t *testing.T) {
 	repoDir := t.TempDir()
 	initGitRepoWithCommitForCLITest(t, repoDir)

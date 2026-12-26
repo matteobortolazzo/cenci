@@ -5,6 +5,9 @@ package pipeline
 // capped and redacted HoldReason out. It reads no file, environment, clock or
 // pipeline state; the persist rule of an autonomous `plan --authorization`
 // (authorization.go, evaluatePlan) resolves its inputs and calls it (#1846).
+// An unattended `plan --approve` calls recheckBackstops instead (#2056), which
+// runs only the sensitive-path and destructive-signal checks: the rule sets below
+// apply at persist, not at use.
 //
 // The rule set is chosen by (requested kind, persisted pre-transition stage):
 //
@@ -175,10 +178,10 @@ func EvaluateEligibility(in EligibilityInput) EligibilityVerdict {
 			f.openQuestion = !d.noneSection(headingOpenQuestions)
 			f.size = d.sizeHolds(true)
 			f.checkPaths(d, pol)
-			f.checkDestructive(d)
+			f.checkDestructive(d, false)
 		case ruleResume:
 			f.checkPaths(d, pol)
-			f.checkDestructive(d)
+			f.checkDestructive(d, false)
 		case ruleTrivial:
 			f.size = d.sizeHolds(false)
 		}
@@ -203,12 +206,53 @@ func EvaluateEligibility(in EligibilityInput) EligibilityVerdict {
 	if len(r) == 0 {
 		return EligibilityVerdict{Eligible: true}
 	}
-	if r.Validate() != nil {
-		// A reason that does not validate (for example a location over 256 bytes)
-		// must never be stored: fall back to the one code that carries no text.
-		r = HoldReason{{Code: HoldInconclusive}}
+	return EligibilityVerdict{Reason: storable(r)}
+}
+
+// recheckBackstops is the at-use check of an autonomous record (#2056): the
+// sensitive-path and destructive-signal checks alone, run again on the current
+// plan bytes under freshly read policy, whatever rule set recorded the plan. It
+// returns nil when both pass. Only a `trivial` record is excused a missing
+// scanned heading, because its plan carries only the Size Estimate; a repeated or
+// fence-unbounded heading holds every kind. A plan that cannot be scoped, a fence
+// left open anywhere and a policy that is not ok hold `inconclusive`.
+func recheckBackstops(plan []byte, kind AuthorizationKind, pol SensitivePolicy) HoldReason {
+	d := parseDocument(plan)
+	var f findings
+	f.inconclusive = !d.scoped() || d.fenceOpen
+	if pol.Status != SensitivePolicyOK {
+		f.inconclusive = true
+		pol = SensitivePolicy{} // untrusted globs and exemptions are never read
 	}
-	return EligibilityVerdict{Reason: r}
+	if d.scoped() {
+		f.checkPaths(d, pol)
+		f.checkDestructive(d, kind == AuthorizationTrivial)
+	}
+
+	var r HoldReason
+	if f.inconclusive {
+		r = append(r, HoldCondition{Code: HoldInconclusive})
+	}
+	if len(f.sensitive) > 0 {
+		r = append(r, capped(HoldSensitivePath, f.sensitive))
+	}
+	if len(f.destructive) > 0 {
+		r = append(r, capped(HoldDestructiveSignal, f.destructive))
+	}
+	if len(r) == 0 {
+		return nil
+	}
+	return storable(r)
+}
+
+// storable returns the non-empty r, or the one code that carries no text when r
+// does not validate (for example a location over 256 bytes): such a reason must
+// never be stored.
+func storable(r HoldReason) HoldReason {
+	if r.Validate() != nil {
+		return HoldReason{{Code: HoldInconclusive}}
+	}
+	return r
 }
 
 // capped stores at most maxHoldMatches matches and counts the rest.
@@ -444,12 +488,14 @@ func isSizeLetter(c byte) bool { return c == 'S' || c == 'M' || c == 'L' }
 // checkDestructive scans the four headings of HoldDestructiveHeadings, in that
 // order, one match per heading: a missing, repeated or fence-unbounded heading
 // is a pseudo-pattern that wins over any text pattern. Fenced content inside a
-// scanned section is scanned too.
-func (f *findings) checkDestructive(d document) {
+// scanned section is scanned too. waiveMissing drops the missing-heading match
+// only.
+func (f *findings) checkDestructive(d document, waiveMissing bool) {
 	for _, h := range HoldDestructiveHeadings {
 		secs := d.find(h)
 		pattern := ""
 		switch {
+		case len(secs) == 0 && waiveMissing:
 		case len(secs) == 0:
 			pattern = patternMissingHeading
 		case len(secs) > 1:

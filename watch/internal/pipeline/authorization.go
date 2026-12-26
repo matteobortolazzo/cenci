@@ -8,7 +8,11 @@ package pipeline
 //     rules, applyPersistRule); an autonomous kind is recorded only when the
 //     hashed plan bytes are eligible (eligibility.go), else `held` (#1846);
 //   - `cenci pipeline plan <id> --approve` checks it at the execution boundary
-//     (approve rules, applyApproveGate);
+//     (approve rules, applyApproveGate); unattended over an autonomous record it
+//     also re-runs the sensitive-path and destructive-signal checks, and a
+//     failure saves a `held` record although the call is refused (#2056);
+//   - an unattended `pipeline execute` and `pipeline worktree` refuse a held or
+//     unreadable record, with no hash check and no re-check (blockedRecord);
 //   - `cenci dispatch approve <id>` releases a held plan (ApproveHeldPlan);
 //   - internal/dispatch reads it at admission through ParseAuthorization and
 //     PlanFingerprint.
@@ -720,30 +724,54 @@ func withRelease(err error, id string) error {
 
 // authorizationOutcome is what applyAuthorization reports besides an error.
 // decision is the effective kind of an autonomous request only, empty for every
-// other call; reason is set when it is held.
+// other call; reason is set when it is held. recheckHold comes with an error
+// only: the `held` record a failed approve re-check computed, which the caller
+// saves although the call is refused.
 type authorizationOutcome struct {
-	warnings []string
-	decision AuthorizationKind
-	reason   HoldReason
+	warnings    []string
+	decision    AuthorizationKind
+	reason      HoldReason
+	recheckHold json.RawMessage
 }
 
 // applyAuthorization runs the rule set that applies to this call after its
 // stage transition was accepted: the persist rules for bare `plan
 // --authorization K`, the pinned check for plan or execute with --use-authorization,
-// the approve gate for `plan --approve`, nothing for every
-// other call. It may rewrite s.Authorization in memory (the caller saves) and
-// returns the outcome to surface; a non-nil error means the call is refused and
-// nothing may be saved.
+// the approve gate for `plan --approve`, the held-or-unreadable refusal for an
+// unattended `execute`, nothing for every other call. It may rewrite
+// s.Authorization in memory (the caller saves) and returns the outcome to
+// surface. A non-nil error means the call is refused and s is not to be saved;
+// only the outcome's recheckHold may be, and the outcome may be nil.
 func applyAuthorization(o Opts, s *State, noop bool) (*authorizationOutcome, error) {
 	switch {
 	case o.UseAuthorization != "":
 		return &authorizationOutcome{}, verifyPlanHandoff(o, *s)
+	case o.Stage == "execute" && Unattended():
+		if blocked := blockedRecord(s.Authorization); blocked != nil {
+			return nil, withRelease(fmt.Errorf("execute for #%s: %w", o.ID, blocked), o.ID)
+		}
+		return &authorizationOutcome{}, nil
 	case o.Authorization != "":
 		return applyPersistRule(o, s)
 	case o.Stage == "plan" && o.Approve:
-		return &authorizationOutcome{}, applyApproveGate(o, s, noop)
+		return applyApproveGate(o, s, noop)
 	default:
 		return &authorizationOutcome{}, nil
+	}
+}
+
+// blockedRecord is the refusal of a record that blocks use whatever the plan's
+// bytes: ErrAuthorizationHeld or ErrAuthorizationUnreadable, else nil. An absent
+// record (a legacy in-flight run) and any other one are not blocked here.
+func blockedRecord(raw json.RawMessage) error {
+	cur, class := ParseAuthorization(raw)
+	switch {
+	case class == AuthorizationUnreadable:
+		return ErrAuthorizationUnreadable
+	case class == AuthorizationRecorded && cur.Kind == AuthorizationHeld:
+		return ErrAuthorizationHeld
+	default:
+		return nil
 	}
 }
 
@@ -831,24 +859,24 @@ func applyPersistRule(o Opts, s *State) (*authorizationOutcome, error) {
 // attended value defaults to attended and the policy to the zero PlanPolicy,
 // which both hold.
 //
-// `escalated` comes from the plan's `status: awaiting-input` alone and is added
-// for every autonomous kind, also where the rule set ignores escalation. So an
-// otherwise eligible `lean-resumed` verdict BECOMES held when the plan is an
-// awaiting-input draft.
+// The plan's `status` must be `planned`, for every autonomous kind, also where
+// the rule set ignores escalation: `awaiting-input` adds `escalated`, so an
+// otherwise eligible `lean-resumed` verdict BECOMES held on an awaiting-input
+// draft, and a missing or any other value adds `inconclusive`.
 func evaluatePlan(o Opts, stage Stage, kind AuthorizationKind, entry *planfile.Entry) (HoldReason, error) {
+	status := entry.FrontMatter["status"]
 	in := EligibilityInput{
 		Plan:      []byte(entry.Content),
 		Kind:      kind,
 		Stage:     stage,
 		Attended:  o.Attended == nil || *o.Attended,
-		Escalated: entry.FrontMatter["status"] == "awaiting-input",
+		Escalated: status == "awaiting-input",
 	}
-	if rs, _ := selectRuleSet(kind, stage); rs.needsPolicy() && o.Policy != nil {
-		repoRoot, err := resolvePlanRepoRoot(o.RepoRoot)
+	if rs, _ := selectRuleSet(kind, stage); rs.needsPolicy() {
+		policy, err := readPlanPolicy(o)
 		if err != nil {
 			return nil, err
 		}
-		policy := o.Policy(repoRoot)
 		in.Autonomy, in.Policy = policy.Autonomy, policy.Sensitive
 	}
 	verdict := EvaluateEligibility(in)
@@ -858,25 +886,47 @@ func evaluatePlan(o Opts, stage Stage, kind AuthorizationKind, entry *planfile.E
 		// so no test reaches this.
 		reason = HoldReason{{Code: HoldInconclusive}}
 	}
-	if in.Escalated {
-		reason = withEscalated(reason)
+	switch status {
+	case "planned":
+	case "awaiting-input":
+		reason = withCode(reason, HoldEscalated)
+	default:
+		reason = withCode(reason, HoldInconclusive)
 	}
 	return reason, nil
 }
 
-// withEscalated adds `escalated` to r when it is missing, in the evaluator's
-// order: after `attended` and `interactive`, before every other code.
-func withEscalated(r HoldReason) HoldReason {
+// readPlanPolicy reads the trusted policy of the plan repo. Without a Policy
+// source it is the zero PlanPolicy, which holds.
+func readPlanPolicy(o Opts) (PlanPolicy, error) {
+	if o.Policy == nil {
+		return PlanPolicy{}, nil
+	}
+	repoRoot, err := resolvePlanRepoRoot(o.RepoRoot)
+	if err != nil {
+		return PlanPolicy{}, err
+	}
+	return o.Policy(repoRoot), nil
+}
+
+// leadingCodes are the mode and state codes in the evaluator's order, ahead of
+// every other code.
+var leadingCodes = []HoldCode{HoldAttended, HoldInteractive, HoldEscalated, HoldInconclusive}
+
+// withCode adds code, one of leadingCodes, to r when it is missing, in the
+// evaluator's order.
+func withCode(r HoldReason, code HoldCode) HoldReason {
+	rank := slices.Index(leadingCodes, code)
 	at := 0
 	for _, c := range r {
-		switch c.Code {
-		case HoldEscalated:
+		if c.Code == code {
 			return r
-		case HoldAttended, HoldInteractive:
+		}
+		if i := slices.Index(leadingCodes, c.Code); i >= 0 && i < rank {
 			at++
 		}
 	}
-	return slices.Insert(r, at, HoldCondition{Code: HoldEscalated})
+	return slices.Insert(r, at, HoldCondition{Code: code})
 }
 
 // applyApproveGate implements the `plan --approve` authorization gate. noop is
@@ -885,61 +935,76 @@ func withEscalated(r HoldReason) HoldReason {
 // A real transition (from waiting_for_plan_approval, adoption included):
 //   - unattended: admitted only for a recorded, non-held kind whose hash
 //     matches the plan's current bytes; held, changed, unrecorded and
-//     unreadable are refused;
+//     unreadable are refused. An autonomous kind must then also pass
+//     recheckBackstops under freshly read policy, on the very bytes that were
+//     hashed; a failure is refused as held and returns the `held` record to
+//     save as the outcome's recheckHold;
 //   - attended: a held, absent or non-matching record becomes human
 //     (attended-launch) for the current bytes, a matching autonomous or human
 //     record is kept, an unreadable one is refused.
 //
-// A no-op: no hash re-check. Unattended refuses only a held or unreadable
-// record (a missing one is a legacy in-flight execution). Attended refuses an
-// unreadable record and releases a held one to human.
-func applyApproveGate(o Opts, s *State, noop bool) error {
+// A no-op: no hash re-check and no re-check. Unattended refuses only a held or
+// unreadable record (a missing one is a legacy in-flight execution). Attended
+// refuses an unreadable record and releases a held one to human.
+func applyApproveGate(o Opts, s *State, noop bool) (*authorizationOutcome, error) {
+	out := &authorizationOutcome{}
 	cur, class := ParseAuthorization(s.Authorization)
 	unattended := Unattended()
-	// refuse is a refusal that names the release command as the way out.
-	refuse := func(sentinel error) error {
-		return withRelease(fmt.Errorf("plan --approve for #%s: %w", o.ID, sentinel), o.ID)
-	}
+	// fail names this call in an error; refuse is a refusal that also names the
+	// release command as the way out.
+	fail := func(err error) error { return fmt.Errorf("plan --approve for #%s: %w", o.ID, err) }
+	refuse := func(sentinel error) error { return withRelease(fail(sentinel), o.ID) }
 
 	if noop {
+		blocked := blockedRecord(s.Authorization)
 		switch {
-		case class == AuthorizationUnreadable:
-			return refuse(ErrAuthorizationUnreadable)
-		case class == AuthorizationRecorded && cur.Kind == AuthorizationHeld:
-			if unattended {
-				return refuse(ErrAuthorizationHeld)
-			}
-			_, hash, err := currentPlanHash(o)
-			if err != nil {
-				return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
-			}
-			s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch, nil)
+		case blocked == nil:
+			return out, nil
+		case unattended || errors.Is(blocked, ErrAuthorizationUnreadable):
+			return out, refuse(blocked)
 		}
-		return nil
+		_, hash, err := currentPlanHash(o)
+		if err != nil {
+			return out, fail(err)
+		}
+		s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch, nil)
+		return out, nil
 	}
 
-	_, hash, err := currentPlanHash(o)
+	entry, hash, err := currentPlanHash(o)
 	if err != nil {
-		return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
+		return out, fail(err)
 	}
 	if unattended {
 		if err := checkCurrentAuthorization(cur, class, hash); err != nil {
 			if errors.Is(err, ErrAuthorizationUnrecorded) {
-				return fmt.Errorf("plan --approve for #%s: %w", o.ID, err)
+				return out, fail(err)
 			}
-			return refuse(err)
+			return out, refuse(err)
 		}
-		return nil
+		if cur.Kind == AuthorizationHuman {
+			return out, nil
+		}
+		policy, err := readPlanPolicy(o)
+		if err != nil {
+			return out, fail(err)
+		}
+		reason := recheckBackstops([]byte(entry.Content), cur.Kind, policy.Sensitive)
+		if len(reason) == 0 {
+			return out, nil
+		}
+		out.recheckHold = newRecord(AuthorizationHeld, hash, "", reason)
+		return out, refuse(fmt.Errorf("%w: %s", ErrAuthorizationHeld, HoldFull(reason)))
 	}
 
 	switch {
 	case class == AuthorizationUnreadable:
-		return refuse(ErrAuthorizationUnreadable)
+		return out, refuse(ErrAuthorizationUnreadable)
 	case class == AuthorizationRecorded && cur.Kind != AuthorizationHeld && cur.PlanSHA256 == hash:
-		return nil
+		return out, nil
 	}
 	s.Authorization = newRecord(AuthorizationHuman, hash, AuthorizationSourceAttendedLaunch, nil)
-	return nil
+	return out, nil
 }
 
 // authorizedPlanSHA uses the same bytes as discovery and validation. A

@@ -957,10 +957,7 @@ func newTipRepo(t *testing.T) tipRepo {
 	bare := filepath.Join(root, "o", "r.git")
 	runGit(t, root, "init", "-q", "--bare", "-b", "main", bare)
 	runGit(t, root, "clone", "-q", "file://"+bare, r.repo)
-	writeTestFile(t, filepath.Join(r.repo, ".cenci", "config.json"), `{"planning":{"autonomy":"lean"}}`)
-	runGit(t, r.repo, "add", ".cenci/config.json")
-	runGit(t, r.repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "-m", "policy")
-	runGit(t, r.repo, "push", "-q", "origin", "HEAD:main")
+	r.commitConfig(t, `{"planning":{"autonomy":"lean"}}`)
 	exectest.WriteExecutable(t, filepath.Join(r.fakeDir, "gh"), "#!/bin/sh\necho \"$*\" >> \"$0.log\"\n"+
 		"case \"$1 $2\" in\n'api repos/o/r') echo '{\"default_branch\":\"main\"}' ;;\n"+
 		"'issue view') echo '{\"number\":42,\"title\":\"Change\",\"state\":\"OPEN\"}' ;;\n*) exit 1 ;;\nesac\n")
@@ -976,6 +973,16 @@ func writeTestFile(t *testing.T, path, content string) {
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// commitConfig commits config as .cenci/config.json and pushes it, so the next
+// policy read sees it on the tip.
+func (r tipRepo) commitConfig(t *testing.T, config string) {
+	t.Helper()
+	writeTestFile(t, filepath.Join(r.repo, ".cenci", "config.json"), config)
+	runGit(t, r.repo, "add", ".cenci/config.json")
+	runGit(t, r.repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "--allow-empty", "-m", "policy")
+	runGit(t, r.repo, "push", "-q", "origin", "HEAD:main")
 }
 
 // writePlan writes .plans/<name>; front holds the status line and any extra
@@ -1129,9 +1136,7 @@ func TestPipelinePlanAuthorization_NamesAFailedPolicyRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newTipRepo(t)
-			writeTestFile(t, filepath.Join(r.repo, ".cenci", "config.json"), `{"planning":{"autonomy":"lean"},"security":`+tc.security+`}`)
-			runGit(t, r.repo, "-c", "user.email=test@example.com", "-c", "user.name=Test", "commit", "-q", "--allow-empty", "-am", "security")
-			runGit(t, r.repo, "push", "-q", "origin", "HEAD:main")
+			r.commitConfig(t, `{"planning":{"autonomy":"lean"},"security":`+tc.security+`}`)
 			env := []string{unattendedEnv}
 			r.step(t, env, "prepare", "42")
 
@@ -1273,6 +1278,51 @@ func TestPipelinePlanAuthorization_RepeatLeavesTheRecordAndApproveFollowsIt(t *t
 				t.Errorf("approve: exit = %d state = %q, want the held plan refused", code, c.State)
 			}
 		})
+	}
+}
+
+// sensitiveTipConfig is the tip config after it gains a glob that matches
+// tipPlanBody's watch/internal/foo.go.
+const sensitiveTipConfig = `{"planning":{"autonomy":"lean"},"security":{"sensitivePaths":["watch/int*"]}}`
+
+const releaseCommand42 = "`cenci dispatch approve 42`"
+
+// The approve re-check reads tip policy afresh (#2056): a glob added after the
+// lean record was written refuses the approve and saves a redacted hold.
+func TestPipelinePlanApprove_UnattendedRechecksTheTipPolicy(t *testing.T) {
+	env := []string{unattendedEnv}
+	r := newTipRepo(t)
+	r.step(t, env, "prepare", "42")
+	r.step(t, env, "plan", "42", "--authorization", "lean")
+	r.commitConfig(t, sensitiveTipConfig)
+
+	c, _, code := r.run(t, env, "plan", "42", "--approve")
+	errs := strings.Join(c.Errors, " ")
+	if code != 1 || c.State != "waiting_for_plan_approval" || !strings.Contains(errs, "awaiting human plan review") || !strings.Contains(errs, releaseCommand42) {
+		t.Fatalf("approve: exit = %d state = %q errors = %v, want a held refusal naming the release command", code, c.State, c.Errors)
+	}
+	raw := cliRawAuthorization(t, r.stateDir)
+	if auth := cliAuthorization(t, r.stateDir); auth["kind"] != "held" || !strings.Contains(raw, "security.sensitivePaths") {
+		t.Errorf("authorization = %s, want held with the pattern security.sensitivePaths", raw)
+	}
+	if strings.Contains(raw, "watch/int*") || strings.Contains(errs, "watch/int*") {
+		t.Errorf("the configured glob leaked: record %s errors %v", raw, c.Errors)
+	}
+}
+
+// A hold recorded at plan_approved refuses an unattended execute (#2056).
+func TestPipelineExecute_UnattendedRefusesAHeldRecord(t *testing.T) {
+	env := []string{unattendedEnv}
+	r := newTipRepo(t)
+	r.step(t, env, "prepare", "42")
+	r.step(t, env, "plan", "42", "--authorization", "lean")
+	r.step(t, env, "plan", "42", "--approve")
+	r.step(t, env, "plan", "42", "--authorization", "held")
+
+	c, _, code := r.run(t, env, "execute", "42")
+	errs := strings.Join(c.Errors, " ")
+	if code != 1 || c.State != "plan_approved" || !strings.Contains(errs, "execute for #42: awaiting human plan review") || !strings.Contains(errs, releaseCommand42) {
+		t.Fatalf("execute: exit = %d state = %q errors = %v, want a held refusal naming the release command", code, c.State, c.Errors)
 	}
 }
 

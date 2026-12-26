@@ -18,9 +18,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -2183,5 +2185,501 @@ func TestBuildHoldReason_RefusalsWrapTheUsageSentinel(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "bogus") {
 		t.Errorf("error %q echoes the rejected code", err)
+	}
+}
+
+// -- the at-use re-check of an unattended `plan --approve` (#2056) ---------------
+
+// releaseCommand is the way out every use-time refusal names.
+const releaseCommand = "cenci dispatch approve 42"
+
+// sizeOnly is a Trivial Fast Path plan: nothing but the Size Estimate under
+// `## Implementation Plan`.
+func sizeOnly() fx {
+	return base().edit(func([]sec) []sec { return []sec{{"### Size Estimate: S", "Small."}} })
+}
+
+// stateWithoutAuthorization is every field of the state file but the record.
+func (f *authFixture) stateWithoutAuthorization(t *testing.T) map[string]json.RawMessage {
+	t.Helper()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(f.stateBytes(t), &fields); err != nil {
+		t.Fatalf("decode state file: %v", err)
+	}
+	delete(fields, "authorization")
+	return fields
+}
+
+// assertNamesRelease pins the release command in a use-time refusal.
+func assertNamesRelease(t *testing.T, err error) {
+	t.Helper()
+	if !strings.Contains(err.Error(), releaseCommand) {
+		t.Errorf("error = %q, want it to name `%s`", err, releaseCommand)
+	}
+}
+
+// assertHeldByReCheck pins a failed re-check: refused as held with the release
+// command, the persisted stage reported, and nothing but the record rewritten,
+// as held for the current plan bytes with want.
+func assertHeldByReCheck(t *testing.T, f *authFixture, before map[string]json.RawMessage, out Output, err error, want HoldReason, wantStage Stage) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("want a refusal holding %+v, got success (state now %s)", want, f.stateBytes(t))
+	}
+	if !errors.Is(err, ErrAuthorizationHeld) {
+		t.Errorf("error = %v, want errors.Is(_, ErrAuthorizationHeld)", err)
+	}
+	assertNamesRelease(t, err)
+	if !strings.Contains(err.Error(), HoldFull(want)) {
+		t.Errorf("error = %q, want it to say why: %q", err, HoldFull(want))
+	}
+	if len(out.Errors) != 1 || out.State != string(wantStage) {
+		t.Errorf("Output = state %q errors %v, want %q with the refusal", out.State, out.Errors, wantStage)
+	}
+	rec, class := f.record(t)
+	if class != AuthorizationRecorded || rec.Kind != AuthorizationHeld || rec.PlanSHA256 != f.hash(t) || rec.Source != "" {
+		t.Fatalf("record = %+v (%s), want held bound to the current plan", rec, class)
+	}
+	if !reflect.DeepEqual(rec.Reason, want) {
+		t.Errorf("reason = %+v, want %+v", rec.Reason, want)
+	}
+	if after := f.stateWithoutAuthorization(t); !reflect.DeepEqual(before, after) {
+		t.Errorf("more than the authorization changed:\nbefore: %s\nafter:  %s", before, after)
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_EligiblePlanIsAdmittedWithOnePolicyRead(t *testing.T) {
+	setUnattended(t)
+	for _, kind := range autonomousKinds {
+		t.Run(string(kind), func(t *testing.T) {
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			f.seedSameHash(t, kind)
+			before := f.state(t).Authorization
+
+			out, err := f.approve()
+			if err != nil {
+				t.Fatalf("plan --approve: %v", err)
+			}
+			if out.State != string(StagePlanApproved) {
+				t.Errorf("State = %q, want plan_approved", out.State)
+			}
+			if !slices.Equal(f.policyReads, []string{f.repoRoot}) {
+				t.Errorf("policy reads = %q, want exactly one of the plan repo", f.policyReads)
+			}
+			if !bytes.Equal(before, f.state(t).Authorization) {
+				t.Errorf("authorization = %s, want the %s record unchanged", f.state(t).Authorization, kind)
+			}
+		})
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_SizeOnlyTrivialPlanIsAdmitted(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.writePlan(t, sizeOnly(), nil)
+	f.seedSameHash(t, AuthorizationTrivial)
+
+	out, err := f.approve()
+	if err != nil {
+		t.Fatalf("plan --approve over a size-only trivial plan: %v", err)
+	}
+	if out.State != string(StagePlanApproved) {
+		t.Errorf("State = %q, want plan_approved", out.State)
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_IneligibleBytesAreHeld(t *testing.T) {
+	setUnattended(t)
+	cases := []struct {
+		name  string
+		kind  AuthorizationKind
+		body  fx
+		globs []string
+		want  HoldReason
+	}{
+		{"trivial over a full plan naming a sensitive path", AuthorizationTrivial, base().body("### Files to Modify", sensitiveFile), nil,
+			HoldReason{cond(HoldSensitivePath, hit("*auth*", "src/auth/login.go"))}},
+		{"trivial over a full plan with a destructive pattern", AuthorizationTrivial, base().body("### Risks", "- run rm -rf build"), nil,
+			HoldReason{cond(HoldDestructiveSignal, hit("rm -rf", "### Risks"))}},
+		{"lean under a configured glob", AuthorizationLean, base(), []string{"watch/int*"},
+			HoldReason{cond(HoldSensitivePath, hit(HoldConfigPattern, "watch/internal/foo.go"))}},
+		{"lean-decided with a destructive pattern", AuthorizationLeanDecided, base().body("### Implementation Order", "1. git reset --hard"), nil,
+			HoldReason{cond(HoldDestructiveSignal, hit("reset --hard", "### Implementation Order"))}},
+		{"lean-resumed naming a sensitive path", AuthorizationLeanResumed, base().body("### Files to Modify", sensitiveFile), nil,
+			HoldReason{cond(HoldSensitivePath, hit("*auth*", "src/auth/login.go"))}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			f.writePlan(t, tc.body, nil)
+			f.policy.Sensitive.Globs = tc.globs
+			f.seedSameHash(t, tc.kind)
+			before := f.stateWithoutAuthorization(t)
+
+			out, err := f.approve()
+			assertHeldByReCheck(t, f, before, out, err, tc.want, StageWaitingForPlanApproval)
+			for _, glob := range tc.globs {
+				if strings.Contains(err.Error(), glob) || bytes.Contains(f.stateBytes(t), []byte(glob)) {
+					t.Errorf("the configured glob %q leaked into the error or the record: %v", glob, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_UntrustedPolicyHoldsInconclusive(t *testing.T) {
+	setUnattended(t)
+	// "" stands for no policy source at all.
+	statuses := []SensitivePolicyStatus{SensitivePolicyMalformed, SensitivePolicyUnconfirmed, SensitivePolicyUnreadable, ""}
+	for _, kind := range autonomousKinds {
+		for _, status := range statuses {
+			t.Run(fmt.Sprintf("%s with policy %q", kind, status), func(t *testing.T) {
+				f := newAuthFixture(t, StageWaitingForPlanApproval)
+				f.seedSameHash(t, kind)
+				f.policy = PlanPolicy{Sensitive: SensitivePolicy{Status: status}}
+				before := f.stateWithoutAuthorization(t)
+				opts := f.opts("plan", true, "")
+				if status == "" {
+					opts.Policy = nil
+				}
+
+				out, err := Run(opts)
+				assertHeldByReCheck(t, f, before, out, err, HoldReason{cond(HoldInconclusive)}, StageWaitingForPlanApproval)
+			})
+		}
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_UnscopablePlanHoldsInconclusive(t *testing.T) {
+	setUnattended(t)
+	none, twice := base(), base()
+	none.impl = ""
+	twice.arch = "## Implementation Plan\n" + twice.arch
+	for name, body := range map[string]fx{"no Implementation Plan": none, "two Implementation Plans": twice} {
+		for _, kind := range autonomousKinds {
+			t.Run(name+" "+string(kind), func(t *testing.T) {
+				f := newAuthFixture(t, StageWaitingForPlanApproval)
+				f.writePlan(t, body, nil)
+				f.seedSameHash(t, kind)
+				before := f.stateWithoutAuthorization(t)
+
+				out, err := f.approve()
+				assertHeldByReCheck(t, f, before, out, err, HoldReason{cond(HoldInconclusive)}, StageWaitingForPlanApproval)
+			})
+		}
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_SavesOnlyTheAuthorization(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationLean)
+	s := f.state(t)
+	s.SchemaVersion, s.PlanPath, s.Branch = 1, "somewhere/plan.md", "feature/42-add-thing"
+	s.UpdatedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	if err := saveState(f.statePath(), s); err != nil {
+		t.Fatalf("seed state: %v", err)
+	}
+	f.policy.Sensitive.Status = SensitivePolicyUnreadable
+	before := f.stateWithoutAuthorization(t)
+
+	out, err := f.approve()
+	assertHeldByReCheck(t, f, before, out, err, HoldReason{cond(HoldInconclusive)}, StageWaitingForPlanApproval)
+}
+
+// Adoption moves the loaded state in memory only: a failed re-check must not
+// save that move.
+func TestRun_ApproveUnattended_ReCheck_AfterAdoption_KeepsThePersistedStage(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StagePrepared)
+	f.seedSameHash(t, AuthorizationLean)
+	f.policy.Sensitive.Status = SensitivePolicyUnreadable
+	before := f.stateWithoutAuthorization(t)
+
+	out, err := f.approve()
+	assertHeldByReCheck(t, f, before, out, err, HoldReason{cond(HoldInconclusive)}, StagePrepared)
+	if s := f.state(t); s.Stage != StagePrepared || s.PlanPath != "" {
+		t.Errorf("state = stage %q plan path %q, want prepared with an empty plan path", s.Stage, s.PlanPath)
+	}
+}
+
+// Removing the state directory from inside the policy read makes the save fail
+// for any user, root included.
+func TestRun_ApproveUnattended_ReCheck_SaveFailureStillRefuses(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationLean)
+	opts := f.opts("plan", true, "")
+	opts.Policy = func(string) PlanPolicy {
+		if err := os.RemoveAll(f.stateDir); err != nil {
+			t.Fatalf("remove state dir: %v", err)
+		}
+		return PlanPolicy{}
+	}
+
+	out, err := Run(opts)
+	if !errors.Is(err, ErrAuthorizationHeld) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("error = %v, want both the refusal and the failed save", err)
+	}
+	if !strings.Contains(err.Error(), releaseCommand) || !strings.Contains(err.Error(), "saving the hold") {
+		t.Errorf("error = %q, want it to name the release command and the failed save", err)
+	}
+	for _, want := range []string{
+		"the hold was NOT recorded",
+		"`cenci dispatch approve` will not see it",
+		"repair the pipeline state directory and re-run `plan --approve`",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error = %q, want it to say %q", err, want)
+		}
+	}
+	if len(out.Errors) != 1 || out.State != string(StageWaitingForPlanApproval) {
+		t.Errorf("Output = state %q errors %v, want the persisted stage with the refusal", out.State, out.Errors)
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_SecondApproveIsRefusedAsHeldWithoutAPolicyRead(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationLean)
+	f.policy.Sensitive.Status = SensitivePolicyUnreadable
+	if _, err := f.approve(); !errors.Is(err, ErrAuthorizationHeld) {
+		t.Fatalf("first approve: error = %v, want a failed re-check", err)
+	}
+	before := f.stateBytes(t)
+
+	out, err := f.approve()
+	assertRefused(t, f, before, out, err, ErrAuthorizationHeld, StageWaitingForPlanApproval)
+	if len(f.policyReads) != 1 {
+		t.Errorf("policy reads = %q, want only the first approve's", f.policyReads)
+	}
+}
+
+func TestRun_ApproveUnattended_ReCheck_ReleasedHoldIsAdmittedWithoutAPolicyRead(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationLean)
+	f.policy.Sensitive.Status = SensitivePolicyUnreadable
+	if _, err := f.approve(); !errors.Is(err, ErrAuthorizationHeld) {
+		t.Fatalf("first approve: error = %v, want a failed re-check", err)
+	}
+	setAttended(t)
+	if res, err := ApproveHeldPlan(approveOpts(f)); err != nil || !res.Released {
+		t.Fatalf("release: %+v, %v", res, err)
+	}
+	setUnattended(t)
+
+	out, err := f.approve()
+	if err != nil || out.State != string(StagePlanApproved) {
+		t.Fatalf("approve after release: state %q err %v, want plan_approved", out.State, err)
+	}
+	if len(f.policyReads) != 1 {
+		t.Errorf("policy reads = %q, want only the failed approve's", f.policyReads)
+	}
+}
+
+func TestRun_Approve_ReadsNoPolicyWhenNoReCheckRuns(t *testing.T) {
+	cases := []struct {
+		name     string
+		attended bool
+		stage    Stage
+		seed     func(t *testing.T, f *authFixture)
+		sentinel error
+	}{
+		{"changed plan bytes", false, StageWaitingForPlanApproval, func(t *testing.T, f *authFixture) { f.seedRecord(t, AuthorizationLean, otherHash, "") }, ErrAuthorizationChanged},
+		{"human record", false, StageWaitingForPlanApproval, func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationHuman) }, nil},
+		{"held record", false, StageWaitingForPlanApproval, func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationHeld) }, ErrAuthorizationHeld},
+		{"no-op", false, StagePlanApproved, func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationLean) }, nil},
+		{"attended over an autonomous record", true, StageWaitingForPlanApproval, func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationLean) }, nil},
+		{"attended over a held record", true, StageWaitingForPlanApproval, func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationHeld) }, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setUnattended(t)
+			if tc.attended {
+				setAttended(t)
+			}
+			f := newAuthFixture(t, tc.stage)
+			f.policy.Sensitive.Status = SensitivePolicyUnreadable
+			tc.seed(t, f)
+
+			if _, err := f.approve(); !errors.Is(err, tc.sentinel) {
+				t.Fatalf("approve: error = %v, want %v", err, tc.sentinel)
+			}
+			if len(f.policyReads) != 0 {
+				t.Errorf("policy reads = %q, want none", f.policyReads)
+			}
+		})
+	}
+}
+
+// -- unattended `execute` over a record (#2056) -----------------------------------
+
+var executeStages = []Stage{StagePlanApproved, StageExecuted, StageReviewed, StageFinalized}
+
+func (f *authFixture) execute() (Output, error) { return f.run("execute", false, "") }
+
+func TestRun_ExecuteUnattended_HeldOrUnreadable_IsRefused(t *testing.T) {
+	setUnattended(t)
+	cases := []struct {
+		name     string
+		seed     func(t *testing.T, f *authFixture)
+		sentinel error
+	}{
+		{"held", func(t *testing.T, f *authFixture) { f.seedSameHash(t, AuthorizationHeld) }, ErrAuthorizationHeld},
+		{"held for other plan bytes", func(t *testing.T, f *authFixture) { f.seedRecord(t, AuthorizationHeld, otherHash, "") }, ErrAuthorizationHeld},
+		{"unreadable", func(t *testing.T, f *authFixture) { f.seedRaw(t, `{"kind":"bogus"}`) }, ErrAuthorizationUnreadable},
+	}
+	for _, stage := range executeStages {
+		for _, tc := range cases {
+			t.Run(string(stage)+" "+tc.name, func(t *testing.T) {
+				f := newAuthFixture(t, stage)
+				tc.seed(t, f)
+				before := f.stateBytes(t)
+
+				out, err := f.execute()
+				assertRefused(t, f, before, out, err, tc.sentinel, stage)
+				assertNamesRelease(t, err)
+				if len(f.policyReads) != 0 {
+					t.Errorf("policy reads = %q, want none", f.policyReads)
+				}
+			})
+		}
+	}
+}
+
+// No record is a legacy in-flight execution, and execute does no hash check.
+func TestRun_ExecuteUnattended_AbsentOrOtherRecord_Runs(t *testing.T) {
+	setUnattended(t)
+	cases := []struct {
+		name string
+		seed func(t *testing.T, f *authFixture)
+	}{
+		{"no record", func(*testing.T, *authFixture) {}},
+		{"lean for other plan bytes", func(t *testing.T, f *authFixture) { f.seedRecord(t, AuthorizationLean, otherHash, "") }},
+		{"human for other plan bytes", func(t *testing.T, f *authFixture) {
+			f.seedRecord(t, AuthorizationHuman, otherHash, AuthorizationSourceCLI)
+		}},
+	}
+	for _, stage := range executeStages {
+		for _, tc := range cases {
+			t.Run(string(stage)+" "+tc.name, func(t *testing.T) {
+				f := newAuthFixture(t, stage)
+				tc.seed(t, f)
+				if _, err := f.execute(); err != nil {
+					t.Fatalf("execute: %v", err)
+				}
+			})
+		}
+	}
+}
+
+func TestRun_ExecuteUnattended_BelowPlanApproved_KeepsTheTooEarlyError(t *testing.T) {
+	setUnattended(t)
+	f := newAuthFixture(t, StageWaitingForPlanApproval)
+	f.seedSameHash(t, AuthorizationHeld)
+	before := f.stateBytes(t)
+
+	out, err := f.execute()
+	assertRefused(t, f, before, out, err, ErrPlanNotApproved, StageWaitingForPlanApproval)
+}
+
+func TestRun_ExecuteAttended_HeldRecord_RunsAndKeepsTheRecord(t *testing.T) {
+	for name, env := range map[string][2]string{"attended": {"1", ""}, "host-config": {"0", AttendedOriginHostConfig}} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(AttendedEnv, env[0])
+			t.Setenv(AttendedOriginEnv, env[1])
+			f := newAuthFixture(t, StagePlanApproved)
+			f.seedSameHash(t, AuthorizationHeld)
+			before := f.state(t).Authorization
+
+			out, err := f.execute()
+			if err != nil || out.State != string(StageExecuted) {
+				t.Fatalf("execute: state %q err %v, want executed", out.State, err)
+			}
+			if !bytes.Equal(before, f.state(t).Authorization) {
+				t.Errorf("authorization = %s, want it left as stored", f.state(t).Authorization)
+			}
+		})
+	}
+}
+
+// -- the plan `status` at persist (#2056) ------------------------------------------
+
+// writePlanWithoutStatus rewrites the plan with no `status` line at all.
+func (f *authFixture) writePlanWithoutStatus(t *testing.T) {
+	t.Helper()
+	fields := defaultPlanFields("42", "add-thing", "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef", "2026-07-20T20:00:00Z")
+	delete(fields, "status")
+	f.planPath = writePlanFile(t, f.repoRoot, "42", "add-thing", fields, base().String())
+}
+
+func TestRun_PersistAutonomous_PlanStatusNotPlanned_HoldsInconclusive(t *testing.T) {
+	setUnattended(t)
+	statuses := map[string]func(t *testing.T, f *authFixture){
+		"missing": func(t *testing.T, f *authFixture) { f.writePlanWithoutStatus(t) },
+	}
+	for _, v := range []string{"", "planed", "Planned", "done"} {
+		statuses[fmt.Sprintf("%q", v)] = func(t *testing.T, f *authFixture) {
+			f.writePlan(t, base(), map[string]string{"status": v})
+		}
+	}
+	for name, write := range statuses {
+		for _, kind := range autonomousKinds {
+			t.Run(name+" "+string(kind), func(t *testing.T) {
+				stage := StagePrepared
+				if kind == AuthorizationLeanResumed {
+					stage = StageWaitingForInput
+				}
+				f := newAuthFixture(t, stage)
+				write(t, f)
+
+				out, err := f.run("plan", false, string(kind))
+				if err != nil {
+					t.Fatalf("plan --authorization %s: %v", kind, err)
+				}
+				rec, _ := f.record(t)
+				if got := codesOf(rec.Reason); rec.Kind != AuthorizationHeld || !slices.Equal(got, []HoldCode{HoldInconclusive}) {
+					t.Fatalf("record = %s %v, want held [inconclusive]", rec.Kind, got)
+				}
+				assertHeldOutcome(t, out, rec.Reason)
+			})
+		}
+	}
+}
+
+func TestRun_PersistAutonomous_PlanStatusNotPlanned_ListsInconclusiveOnceInOrder(t *testing.T) {
+	setUnattended(t)
+	cases := []struct {
+		name  string
+		kind  AuthorizationKind
+		setup func(t *testing.T, f *authFixture)
+		want  []HoldCode
+	}{
+		{"after attended and interactive, before the pattern codes", AuthorizationLean, func(t *testing.T, f *authFixture) {
+			f.attended, f.policy.Autonomy = true, ""
+			f.writePlan(t, base().body("### Files to Modify", sensitiveFile), map[string]string{"status": "planed"})
+		}, []HoldCode{HoldAttended, HoldInteractive, HoldInconclusive, HoldSensitivePath}},
+		{"already inconclusive from the rule set", AuthorizationLeanResumed, func(t *testing.T, f *authFixture) {
+			f.writePlanWithoutStatus(t)
+		}, []HoldCode{HoldInconclusive}},
+		{"already inconclusive from the policy", AuthorizationLean, func(t *testing.T, f *authFixture) {
+			f.writePlanWithoutStatus(t)
+			f.policy = PlanPolicy{Sensitive: SensitivePolicy{Status: SensitivePolicyUnreadable}}
+		}, []HoldCode{HoldInteractive, HoldInconclusive}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthFixture(t, StagePrepared)
+			tc.setup(t, f)
+
+			if _, err := f.run("plan", false, string(tc.kind)); err != nil {
+				t.Fatalf("plan --authorization %s: %v", tc.kind, err)
+			}
+			rec, _ := f.record(t)
+			if got := codesOf(rec.Reason); rec.Kind != AuthorizationHeld || !slices.Equal(got, tc.want) {
+				t.Fatalf("record = %s %v, want held %v", rec.Kind, got, tc.want)
+			}
+		})
 	}
 }

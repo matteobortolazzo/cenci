@@ -1422,7 +1422,7 @@ func TestRunOnce_PlanningTrust_StaleReplanGate(t *testing.T) {
 			case tc.unrecorded:
 				wantReason = "plan stale, re-plan blocked: " + reasonAuthorizationUnrecorded
 			case tc.started:
-				if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "42", RepoRoot: h.local}); err != nil {
+				if _, err := pipeline.Run(pipeline.Opts{Stage: "plan", Approve: true, ID: "42", RepoRoot: h.local, Policy: h.planPolicy}); err != nil {
 					t.Fatal(err)
 				}
 				wantReason = "plan stale, re-plan blocked: pipeline is not in a pre-execution stage"

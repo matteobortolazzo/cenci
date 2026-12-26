@@ -858,3 +858,71 @@ func TestEligibilityStaysPure(t *testing.T) {
 		return true
 	})
 }
+
+// -- recheckBackstops, the at-use check of an authorization (#2056) ------------
+
+func TestRecheckBackstops_EligiblePlanHoldsNoKind(t *testing.T) {
+	for _, kind := range autonomousKinds {
+		if got := recheckBackstops([]byte(base().String()), kind, okPolicy()); got != nil {
+			t.Errorf("%s: reason = %+v, want none", kind, got)
+		}
+	}
+}
+
+// Only a trivial record waives the missing heading: its plan carries only the
+// Size Estimate.
+func TestRecheckBackstops_MissingHeadingPerKind(t *testing.T) {
+	for _, h := range HoldDestructiveHeadings {
+		plan := []byte(base().drop(h).String())
+		for _, kind := range autonomousKinds {
+			t.Run(h+" "+string(kind), func(t *testing.T) {
+				var want HoldReason
+				if kind != AuthorizationTrivial {
+					want = HoldReason{cond(HoldDestructiveSignal, hit(patternMissingHeading, h))}
+				}
+				if got := recheckBackstops(plan, kind, okPolicy()); !reflect.DeepEqual(got, want) {
+					t.Errorf("reason = %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// The waiver is for an absent heading only: a duplicated or unbounded one still
+// holds a trivial record, both directly and at an unattended approve.
+func TestRecheckBackstops_TrivialDuplicateHeadingAndOpenFenceStillHold(t *testing.T) {
+	setUnattended(t)
+	for _, c := range []struct {
+		name string
+		plan fx
+		want HoldReason
+	}{
+		{"duplicate scanned heading", base().dup("### Risks", "- none"),
+			HoldReason{cond(HoldDestructiveSignal, hit(patternDuplicateHeading, "### Risks"))}},
+		{"unclosed fence under a scanned heading", base().body("### Risks", "```\n- none"),
+			HoldReason{cond(HoldInconclusive), cond(HoldDestructiveSignal, hit(patternUnclosedFence, "### Risks"))}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			if got := recheckBackstops([]byte(c.plan.String()), AuthorizationTrivial, okPolicy()); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("reason = %+v, want %+v", got, c.want)
+			}
+
+			f := newAuthFixture(t, StageWaitingForPlanApproval)
+			f.writePlan(t, c.plan, nil)
+			f.seedSameHash(t, AuthorizationTrivial)
+			before := f.stateWithoutAuthorization(t)
+			out, err := f.approve()
+			assertHeldByReCheck(t, f, before, out, err, c.want, StageWaitingForPlanApproval)
+		})
+	}
+}
+
+// A fence left open in a section that is not scanned hides the headings after
+// it, which the trivial waiver would otherwise read as absent.
+func TestRecheckBackstops_OpenFenceInAnUnscannedSectionHoldsInconclusive(t *testing.T) {
+	plan := []byte(base().body("### Summary", "```\nnever closed").String())
+	want := HoldReason{cond(HoldInconclusive)}
+	if got := recheckBackstops(plan, AuthorizationTrivial, okPolicy()); !reflect.DeepEqual(got, want) {
+		t.Errorf("reason = %+v, want %+v", got, want)
+	}
+}

@@ -744,7 +744,8 @@ re-validates `a.Reason` (a `Ticket` can be built by hand), treating a failing on
 
 | Writer | Writes |
 |---|---|
-| `cenci pipeline plan <id> --authorization <kind>` (each Phase 1 persist site) | `held` (`## New Plan`), `lean`/`lean-decided` (Lean Approval Path), `trivial` (Trivial Fast Path), `lean-resumed`/`lean-decided` (Resume From Draft). `held` always overwrites. An autonomous kind is recorded only when `EvaluateEligibility` passes the hashed bytes, and `held` with the computed reason otherwise (exit 0, `decision: held`, released by `cenci dispatch approve`; `watch/README.md`'s `Plan authorization` has the checks per kind). A tip that cannot be confirmed or read holds `inconclusive` for lean and resumed plans, so a transient network failure needs a human release. Over a record for the same hash, a `held` one is returned unchanged in either mode and one of the requested kind is a no-op. An autonomous kind over a `human` record for the same hash leaves it in place with a warning. An unattended autonomous kind (`lean`, `trivial`, `lean-resumed`, `lean-decided`) over an `unreadable` record is refused (`ErrAuthorizationUnreadable`, nothing is saved; the record may be a `held` one this binary cannot parse, and recovery is `cenci dispatch approve`); `held` still overwrites it, and an attended persist overwrites it and warns, naming the replaced kind. Omitting the flag leaves the record unchanged. `human`, an unknown kind, `--authorization` with `--approve`, or on a non-`plan` stage exits 2. `--authorization held` takes the repeatable `--hold-reason <code>` and `--hold-match <code>:<pattern>=<location>` (split at the first `:` then the first `=`) and stores them as the record's `reason`; both flags are refused with exit 2 (wrapping `ErrAuthorizationUsage`, state byte-identical, the rejected value never echoed) with any other authorization or none, with `--approve`, off the `plan` stage, for an unknown code, a `--hold-match` whose code is not also a `--hold-reason` or is not a pattern code, a pattern or location failing the rules above, or a value off the allowlists. A bare `--authorization held` records no `reason` field. |
+| `cenci pipeline plan <id> --authorization <kind>` (each Phase 1 persist site) | `held` (`## New Plan`), `lean`/`lean-decided` (Lean Approval Path), `trivial` (Trivial Fast Path), `lean-resumed`/`lean-decided` (Resume From Draft). `held` always overwrites. An autonomous kind is recorded only when `EvaluateEligibility` passes the hashed bytes, and `held` with the computed reason otherwise (exit 0, `decision: held`, released by `cenci dispatch approve`; `watch/README.md`'s `Plan authorization` has the checks per kind). The plan's `status` must be `planned` under every autonomous kind: `awaiting-input` holds `escalated`, and a missing or any other value holds `inconclusive`. At this persist, `trivial` gets neither the sensitive-path nor the destructive-signal check; the unattended approve below runs both. A tip that cannot be confirmed or read holds `inconclusive` for lean and resumed plans (and, at that approve, for `trivial` too), so a transient network failure needs a human release. Over a record for the same hash, a `held` one is returned unchanged in either mode and one of the requested kind is a no-op. An autonomous kind over a `human` record for the same hash leaves it in place with a warning. An unattended autonomous kind (`lean`, `trivial`, `lean-resumed`, `lean-decided`) over an `unreadable` record is refused (`ErrAuthorizationUnreadable`, nothing is saved; the record may be a `held` one this binary cannot parse, and recovery is `cenci dispatch approve`); `held` still overwrites it, and an attended persist overwrites it and warns, naming the replaced kind. Omitting the flag leaves the record unchanged. `human`, an unknown kind, `--authorization` with `--approve`, or on a non-`plan` stage exits 2. `--authorization held` takes the repeatable `--hold-reason <code>` and `--hold-match <code>:<pattern>=<location>` (split at the first `:` then the first `=`) and stores them as the record's `reason`; both flags are refused with exit 2 (wrapping `ErrAuthorizationUsage`, state byte-identical, the rejected value never echoed) with any other authorization or none, with `--approve`, off the `plan` stage, for an unknown code, a `--hold-match` whose code is not also a `--hold-reason` or is not a pattern code, a pattern or location failing the rules above, or a value off the allowlists. A bare `--authorization held` records no `reason` field. |
+| `cenci pipeline plan <id> --approve`, unattended, failed re-check (#2056) | An autonomous record becomes `held` with the computed reason, for the same hash, although the call is refused. Only the `authorization` field is saved, onto the state as loaded. If that save fails the call is still refused and the error reports it. |
 | `cenci pipeline plan <id> --approve`, attended (Phase 2's Gate Check) | A held, absent or other-hash record becomes `human`/`attended-launch` for the current hash. A matching autonomous or human record is kept. An unreadable record is refused, pointing to `cenci dispatch approve`. |
 | `cenci dispatch approve <id> [--repo PATH]`, attended only | A held, absent, other-hash or unreadable record becomes `human`/`cli` for the current hash. The command prints `approved #<id>: <path> (sha256 <12 hex>)`, plus `replaced authorization record: <kind>` when it replaced one; when the replaced record was a readable `held` one it first prints `hold reason: <every stored condition and match, plus the omitted count>`, or `hold reason: reason unrecorded` for a hold recorded without one, and no `hold reason:` line for any other replaced record (an unreadable record included). Any other record prints `#<id> is not awaiting human review (<kind>)` and leaves the file byte-identical. No plan, several plans, or an awaiting-input draft exits 1 with nothing written, as does an unattended session. |
 
@@ -756,6 +757,26 @@ missing record there is an in-flight legacy execution. This is the execution-bou
 check behind the admission gate below. A dispatcher launch of a `human`-released plan
 passes it, because the record and hash match.
 
+**The re-check at use (#2056).** An admitted autonomous record (`lean`, `lean-decided`,
+`lean-resumed`, `trivial`) on that real transition must also pass the sensitive-path and
+destructive-signal checks, run again on the current plan bytes under policy read afresh from
+the confirmed default-branch tip. `trivial` gets both: only the scanned headings its plan has
+are scanned, with no missing-heading match, while a repeated or fence-unbounded one holds. A
+malformed, unconfirmed or unreadable policy, or a plan without exactly one
+`## Implementation Plan`, holds `inconclusive`. A failed re-check refuses the call and saves
+the hold (the table row above), so releasing it needs `cenci dispatch approve`, also after a
+transient network failure. The policy read runs under the ticket lock. `human` and `held`
+records, no-op approves and attended sessions are not re-checked.
+
+**Execute and worktree (#2056).** An unattended `cenci pipeline execute` or
+`cenci pipeline worktree` (`--slug` or `--attach`) refuses a `held` or unreadable record and
+names `cenci dispatch approve <id>`, before any state or git write. A ticket with no record
+still runs, and attended sessions are not gated. Neither re-runs the two checks or the hash
+check. `worktree` treats an unreadable state file as an unreadable record. `dispatch approve`
+cannot load such a file, so run `cenci pipeline reset <id>` first. The `worktree` check is a
+point-in-time read without the ticket lock, so a hold recorded between it and
+`git worktree add` is not seen.
+
 Coordinated Claude sessions can look attended to the launcher. For a fresh
 plan the worker publishes a private candidate without replacing any existing
 file. Its initial `--authorization` call carries `--new-plan-sha256` and the
@@ -764,7 +785,8 @@ To start or resume execution, workers read
 `plan.authorizedSha256` from `cenci pipeline plan-check <id> --require-authorized`
 and pass the same digest to `plan` and `execute` with `--use-authorization`.
 Each transition verifies that exact plan and its release under the ticket
-lock, even during resume. These calls never write an authorization record.
+lock, even during resume. These calls never write an authorization record,
+and they are not re-checked against tip policy (#2056).
 Ordinary dispatch admission and human launches keep their existing rules.
 
 **Admission (`authorizationSkip`, `decide.go`).** The gate applies to ordinary
@@ -821,6 +843,12 @@ planning.attended ...` line (`warnAttendedConfigUnreadable`), silent when
   same hash) is content-exact. A re-plan that changes a single byte is evaluated afresh,
   and records `lean` if it is eligible. That is within the accepted limit above, not a gap
   to close here.
+- A coordinated `plan` or `execute` with `--use-authorization` is not re-checked at use, so a
+  coordinated launch can run a plan that tip policy would now hold.
+- An eligible record written by a re-plan of a ticket already at or past `plan_approved` is
+  never re-checked: approve is a no-op there. A `trivial` record had neither check when it
+  was written, so on such a re-plan, or on a coordinated launch, neither check runs on it in
+  Go.
 - Until the planning skills stop on `decision: held` (#1847), an attended `plan --approve`
   (a human-launched session, including `CENCI_ATTENDED=0` with origin `host-config`) can
   still continue a plan the pipeline held, turning it into `human`. An unattended one is
