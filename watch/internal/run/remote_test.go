@@ -2184,12 +2184,23 @@ func TestRemoteHerdrUnreadableOriginRefusesBeforeSpawning(t *testing.T) {
 			t.Setenv("PATH", h.bin)
 		}
 	}
+	// Outside h.dir: git names this path, and the error must not name h.dir.
+	const missingGitDir = "/nonexistent-cenci-gitdir"
 	for _, tc := range []struct {
 		name        string
 		breakOrigin func(t *testing.T, h *herdrWorld)
 		// detail is what follows the fixed message: git's root-lookup stderr only.
 		detail string
 	}{
+		{"git directory missing", func(t *testing.T, h *herdrWorld) {
+			dotGit := filepath.Join(h.dir, ".git")
+			if err := os.RemoveAll(dotGit); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(dotGit, []byte("gitdir: "+missingGitDir+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}, ": fatal: not a git repository: " + missingGitDir},
 		{"git cannot start", onlyGit("#!/nonexistent/interpreter\n"), ""},
 		{"git not installed", onlyGit(""), ""},
 		{"git killed by a signal", onlyGit("#!/bin/sh\nkill -9 $$\n"), ""},

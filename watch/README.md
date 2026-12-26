@@ -595,9 +595,11 @@ Every other Herdr launch stays untracked and keeps today's launch: free-text
 tickets, `review`, `address-review`, `configure` and other workflows, a repository
 with no GitHub `origin`, and a custom `sandboxCommand`. They pass no `--name`, write
 no record and print only the terminal address, so repeating one launches again. An
-origin that is not confirmed absent is not an absent origin: only git saying it is
-no repository or has no `origin` remote, or an origin that is not GitHub, is
-confirmed. Git missing, timed out, failing to start, killed by a signal or failing
+origin that is not confirmed absent is not an absent origin: only git saying there is
+no repository here or above, or that it has no `origin` remote, or an origin that is
+not GitHub, is confirmed. A linked worktree whose git directory is missing (as for
+one created in the other environment, host or sandbox) counts as an unconfirmed
+origin. Git missing, timed out, failing to start, killed by a signal or failing
 with any other error (such as dubious ownership), a `GIT_DIR`, `GIT_WORK_TREE` or
 `GIT_COMMON_DIR` override, an `origin` with several URLs and a checkout path ending
 in whitespace are all unconfirmed, so a numbered built-in launch refuses with `cenci run: the repository's
@@ -8016,10 +8018,12 @@ path of your checkout:
 git -C / config --file '/path/to/repo/.git/config' --unset core.worktree
 ```
 
-A key that points at an existing path is not detected: git succeeds and silently
-uses that path as the main checkout's root. If that directory has no cenci config,
-the flow Bash guard also exits 0 there before any of its checks, so it is switched
-off in that checkout.
+A key that points at an existing path is not detected by `cenci run` or
+`cenci pipeline`: git succeeds and silently uses that path as the main checkout's
+root. When that path does not contain the current directory, the flow Bash guard
+uses the checkout around the current directory instead, if it has a cenci config,
+and keeps its checks on there. A key that names a parent of the checkout is still
+not covered.
 
 **Names not restoring**: cenci restores names on clean exit (Ctrl+C / SIGTERM) and via the stale sweep. If it was killed with SIGKILL, manually rename windows or restart tmux.
 

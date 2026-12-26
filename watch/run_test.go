@@ -33,7 +33,7 @@ type fakeGitScript string
 const (
 	// gitNotARepo answers as outside a repository (exit 128): a definite "no GitHub
 	// origin", so a numbered built-in launch stays untracked and unchanged.
-	gitNotARepo fakeGitScript = "echo 'fatal: not a git repository' >&2\nexit 128"
+	gitNotARepo fakeGitScript = "echo 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128"
 	// gitKilled dies of a signal: git gave no answer, an unreadable origin, which
 	// refuses a numbered built-in launch before it spawns (#1800).
 	gitKilled fakeGitScript = "kill -9 $$"

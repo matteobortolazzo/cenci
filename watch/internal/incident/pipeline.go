@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 )
@@ -50,10 +51,23 @@ type Pipeline struct {
 }
 
 func Branch(key string) string { return "cenci/incident/" + key }
+
+// inheritedRepoVars would send a git call somewhere other than its dir: the
+// repository location variables, and GIT_CONFIG, which "git config" reads and
+// writes instead of the repository's own file.
+var inheritedRepoVars = []string{
+	"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_CONFIG",
+}
+
 func git(ctx context.Context, dir string, args ...string) (string, error) {
+	env := slices.DeleteFunc(os.Environ(), func(entry string) bool {
+		name, _, _ := strings.Cut(entry, "=")
+		return slices.Contains(inheritedRepoVars, name)
+	})
 	// Git also runs fsmonitor commands while inspecting embedded repositories.
 	// Propagate this override to child Git processes handling candidate files.
-	return command(ctx, dir, append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS_REQUIRE=never", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"), nil, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"}, args...)...)
+	return command(ctx, dir, append(env, "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS_REQUIRE=never", "GIT_SSH_COMMAND=ssh -o BatchMode=yes"), nil, "git", append([]string{"-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false"}, args...)...)
 }
 
 type publication struct {

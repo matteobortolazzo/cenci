@@ -52,7 +52,12 @@ done
 
 STEP1="$(section "${SKILL}" '### Step 1: Check for uncommitted work')" || fail "Step 1 section not found in SKILL.md"
 STEP3="$(section "${SKILL}" '### Step 3: Rebase active worktrees')" || fail "Step 3 section not found in SKILL.md"
+STEP4="$(section "${SKILL}" '### Step 4: List prunable worktrees')" || fail "Step 4 section not found in SKILL.md"
 STEP5="$(section "${SKILL}" '### Step 5: Clean up gone branches')" || fail "Step 5 section not found in SKILL.md"
+STEP6="$(section "${SKILL}" '### Step 6: Report')" || fail "Step 6 section not found in SKILL.md"
+SKILL_TEXT="$(cat "${SKILL}")" || fail "SKILL.md unreadable"
+# Every line inside a ``` fence, whatever its indentation or language tag.
+FENCED="$(awk '/^[[:space:]]*```/ { on = !on; next } on { print }' "${SKILL}")" || fail "SKILL.md fences unreadable"
 CODEX_TEXT="$(cat "${CODEX}")" || fail "codex.md unreadable"
 
 # --- 1. Branch deletion only for [gone] branches -----------------------------
@@ -86,6 +91,25 @@ assert_contains "${STEP1:-}" '- **Commit** — commit the changes on the current
 # --- Codex procedure: its own summary of the same guards ---------------------
 assert_contains "${CODEX_TEXT:-}" 'rebase active feature worktrees without destructive' "codex: no destructive reset during rebase"
 assert_contains "${CODEX_TEXT:-}" 'prune only merged branches' "codex: prune only merged branches"
+assert_before "${CODEX_TEXT:-}" 'prune only merged branches' 'Never run `git worktree prune`, and never remove a worktree marked `prunable` or its branch.' "codex: never prune or remove a prunable worktree"
+
+# --- 5. Prunable worktrees are never pruned or removed (#2089) ---------------
+# git cannot tell a deleted worktree from one created in the other environment.
+assert_contains "${FENCED:-}" 'git worktree remove' "prune: fenced blocks were extracted"
+[[ "${FENCED:-}" != *'git worktree prune'* ]] || fail "prune: SKILL.md has a fenced git worktree prune command"
+[[ "${SKILL_TEXT:-}" != *'Bash(git worktree prune'* ]] || fail "prune: SKILL.md still grants git worktree prune"
+
+assert_before "${STEP3:-}" 'git worktree list' 'Skip a worktree that this output marks `prunable`' "rebase: list precedes the prunable skip"
+assert_before "${STEP3:-}" 'Skip a worktree that this output marks `prunable`' '1. **Check for detached HEAD**' "rebase: prunable skip precedes the detached-HEAD check"
+assert_contains "${STEP3:-}" 'record it as skipped because it is prunable, not as a detached HEAD.' "rebase: prunable skip reason"
+
+assert_contains "${STEP4:-}" 'worktrees that `git worktree list` marks `prunable`' "list: names the prunable worktrees"
+assert_contains "${STEP4:-}" 'They stay registered, because git cannot tell a deleted worktree from one created in the other environment (host or sandbox).' "list: stays registered, with the reason"
+
+assert_before "${STEP5:-}" 'A `[gone]` branch whose worktree is marked `prunable` keeps both its worktree entry and its branch.' 'git worktree remove <worktree-path>' "gone: prunable rule precedes remove"
+assert_contains "${STEP5:-}" 'This rule wins over the removal steps below.' "gone: prunable rule precedence"
+
+assert_contains "${STEP6:-}" 'Prunable worktrees left registered (list paths)' "report: prunable worktrees by path"
 
 if (( failures > 0 )); then
   echo "sync contract: ${failures} failure(s)" >&2

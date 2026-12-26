@@ -2117,6 +2117,49 @@ assert_gl 0 'git config -zt path core.worktree /x' 'git config -zf /r/.git/confi
 assert_gl 1 'git config -zt path core.worktree' 'git config -zf /r/.git/config core.worktree' \
     'git config --typ path core.worktree'
 
+echo "case: #2089 a value supplied through xargs is a write"
+assert_gl 0 'echo /x | xargs git config core.worktree' 'xargs -n 1 git config core.worktree < f' \
+    '/usr/bin/xargs -0 git -C /r config --file /r/.git/config core.worktree' \
+    'echo /x | xargs git config set core.worktree' 'xargs -I{} git -C {} config core.worktree' \
+    'xargs env git config core.worktree'
+assert_gl 1 'echo a | xargs git config --get core.worktree' 'echo a | xargs git config --unset core.worktree' \
+    'echo a | xargs git config get core.worktree' 'echo a | xargs git config unset core.worktree' \
+    'echo a | xargs git config set user.name' 'xargs true; git config core.worktree' \
+    'git config core.worktree | xargs echo' 'x=$(xargs true); git config core.worktree'
+
+echo "case: #2089 an assignment anywhere before the command of an env -S string is found"
+assert_gl 0 'env -S "A=1 GIT_DIR=/x git status"' 'env -S"GIT_DIR=/x git status"' \
+    'env --split-string="GIT_DIR=/x git status"' 'env --split-string="A=1 GIT_DIR=/x git status"' \
+    'env --split-string "A=1 GIT_DIR=/x git status"' 'env --split="A=1 GIT_DIR=/x git status"' \
+    'env -S"A=1 GIT_WORK_TREE=/x git status"' 'env -iS "A=1 GIT_DIR=/x git status"' \
+    'env -vS"A=1 GIT_DIR=/x git status"' 'env -u FOO -S "A=1 GIT_DIR=/x git status"' \
+    'env -S "-i GIT_DIR=/x git status"' 'env -S "-u FOO -C /tmp GIT_DIR=/x git status"' \
+    'env -S "--uns FOO --chdir /tmp GIT_DIR=/x git status"' 'env -S "-- A=1 GIT_DIR=/x git status"' \
+    'env -S "A='"'"'1 2'"'"' GIT_DIR=/x git status"' "env -S 'A=\"1 2\" GIT_DIR=/x git status'" \
+    "env -S 'A=\\\"x GIT_DIR=/x git status'" "env -S 'A=1\\_GIT_DIR=/x git status'" \
+    'timeout 5 env -S "A=1 GIT_DIR=/x git status"'
+assert_gl 1 'env -S "A=1 git log -S core.worktree"' 'env -S "git log --grep GIT_DIR=x"' \
+    'env -S"A=1 git status"' 'env -S "A='"'"'x GIT_DIR=/x'"'"' git status"' \
+    'env -S "-u GIT_DIR git status"' 'env -S "A=1 git config core.worktree /x"'
+
+echo "case: #2089 env -S keeps escapes such as \\t inside the word; only blanks and \\_ separate"
+assert_gl 0 "env -S 'A=1\\tx GIT_DIR=/x git status'" "env -S 'A=1\\nx GIT_DIR=/x git status'" \
+    "env -S 'A=1\\rx\\fy\\vz GIT_DIR=/x git status'" "env -S 'A=x\\\\_y GIT_DIR=/x git status'"
+
+echo "case: #2089 long options that take a separate argument are skipped with it"
+assert_gl 0 'sudo --user me GIT_DIR=/x git status' 'sudo --us me GIT_DIR=/x git status' \
+    'sudo --group g --close-from 3 --chdir /tmp --host h --prompt p GIT_DIR=/x git status' \
+    'sudo --chroot /r --role r --type t --other-user u --command-timeout 5 GIT_DIR=/x git status' \
+    'sudo --login GIT_DIR=/x git status' 'sudo --user=me GIT_DIR=/x git status' \
+    'sudo -- GIT_DIR=/x git status' 'env --uns X GIT_DIR=/x git status' \
+    'env --chd /tmp GIT_DIR=/x git status' 'env --argv0 a GIT_DIR=/x git status' \
+    'env -- GIT_DIR=/x git status' 'env --unset=X GIT_DIR=/x git status'
+assert_gl 1 'sudo --user me git config --get core.worktree' 'env --uns GIT_DIR git status'
+
+echo "case: #2089 git --attr-source takes a separate argument"
+assert_gl 0 'git --attr-source HEAD config core.worktree /x' 'git --attr-source=HEAD config core.worktree /x'
+assert_gl 1 'git --attr-source HEAD config --get core.worktree' 'git --attr-source HEAD status'
+
 echo "case: #2073 a scan that cannot finish is a failure, never none"
 assert_gl 8 "echo 'GIT_DIR=/x" 'echo "GIT_DIR=/x' 'echo $(cat core.worktree' 'echo `cat core.worktree'
 assert_gl 4 "GIT_DIR=/x $(printf '%0100001d' 0)"
