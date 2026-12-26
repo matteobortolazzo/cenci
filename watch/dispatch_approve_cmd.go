@@ -14,7 +14,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/dispatch"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/ticketstate"
 )
 
 // dispatchApproveUsage is the one-line hint printed for every malformed
@@ -93,10 +95,10 @@ func dispatchApprove(args []string, stdout, stderr io.Writer) int {
 
 // Bounds of the one label read, mirroring the timeout and WaitDelay
 // conventions of internal/dispatch's gh calls.
-const (
-	approveGhTimeout   = 30 * time.Second
-	approveGhWaitDelay = 5 * time.Second
-)
+// The timeout is a var so a test can cut a hung read short.
+var approveGhTimeout = 30 * time.Second
+
+const approveGhWaitDelay = 5 * time.Second
 
 // noteInputNeeded warns when an authorization alone, new or already recorded,
 // will not restart the ticket (#2081): dispatch leaves a ticket at `Input Needed`
@@ -114,13 +116,51 @@ func noteInputNeeded(id, repoRoot string, stdout, stderr io.Writer) {
 	}
 }
 
-// ticketNeedsInput reads ticket id's labels with one bounded `gh issue view` in
-// repoRoot, where gh resolves the GitHub repository from the checkout. An answer
-// with no labels field is an error, never "no labels".
+// approveRepoSlug names the repository whose issue dispatch acts on for the
+// checkout at repoRoot: the deepest enrolled `dispatch.repos[]` entry holding it,
+// which is what dispatch passes as --repo, else the checkout's GitHub origin.
+func approveRepoSlug(ctx context.Context, repoRoot string) (string, error) {
+	cfg, err := dispatch.LoadConfig("")
+	if err != nil {
+		return "", err
+	}
+	root, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		return "", err
+	}
+	slug, deepest := "", ""
+	for _, rc := range cfg.Repos {
+		checkout, err := filepath.EvalSymlinks(rc.Dir)
+		if rc.Dir == "" || err != nil || !pathWithin(root, checkout) || len(checkout) <= len(deepest) {
+			continue
+		}
+		slug, deepest = rc.Repo, checkout
+	}
+	if slug != "" {
+		return slug, nil
+	}
+	identity, onGitHub, err := ticketstate.ResolveLaunch(ctx, repoRoot)
+	if err != nil {
+		return "", err
+	}
+	if !onGitHub {
+		return "", errors.New("the origin remote is not a GitHub repository")
+	}
+	return identity.Repo.Owner + "/" + identity.Repo.Name, nil
+}
+
+// ticketNeedsInput reads ticket id's labels with one bounded `gh issue view`.
+// The repository is always named, so GH_REPO or another remote cannot point gh
+// at a different issue of the same number. An answer with no labels field is an
+// error, never "no labels".
 func ticketNeedsInput(id, repoRoot string) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), approveGhTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "gh", "issue", "view", id, "--json", "labels")
+	slug, err := approveRepoSlug(ctx, repoRoot)
+	if err != nil {
+		return false, fmt.Errorf("resolving the repository: %w", err)
+	}
+	cmd := exec.CommandContext(ctx, "gh", "issue", "view", id, "--repo", slug, "--json", "labels")
 	cmd.Dir = repoRoot
 	cmd.WaitDelay = approveGhWaitDelay
 	var out, errOut bytes.Buffer

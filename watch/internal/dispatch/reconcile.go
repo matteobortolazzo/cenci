@@ -1170,11 +1170,17 @@ func (c recoveryComments) failed(attempts int) string {
 // names only the window -- never the launch ID or container, which are internals.
 const deadInPaneText = "is still open but its agent process was gone"
 
+// requeueText ends both retry comments. It promises no relaunch: a re-plan that
+// died after `cenci pipeline reset` has no authorization left and is held
+// (#2081).
+const requeueText = "The ticket goes back to dispatch, which launches a saved plan only if its authorization allows; " +
+	"if dispatch holds it, review the plan and run `cenci dispatch approve` or re-run `/cenci:implement` attended."
+
 // retryDeadInPaneComment is retryComment for a window that survived its dead
 // agent (#1292); same attemptMarker.
 func retryDeadInPaneComment(attempt int, window, status string) string {
 	return fmt.Sprintf("%s\n🔄 cenci dispatch attempt %d: window `%s` %s (last status %s). "+
-		"Re-queuing the ticket for pickup.", attemptMarker, attempt, window, deadInPaneText, status)
+		"%s", attemptMarker, attempt, window, deadInPaneText, status, requeueText)
 }
 
 // resumeInterruptedDeadInPaneComment is resumeInterruptedComment for a window
@@ -1193,7 +1199,7 @@ func failedDeadInPaneComment(attempts int, window, status string) string {
 
 func retryComment(attempt int, window, status string) string {
 	return fmt.Sprintf("%s\n🔄 cenci dispatch attempt %d: window `%s` is gone (last status %s). "+
-		"Re-queuing the ticket for pickup.", attemptMarker, attempt, window, status)
+		"%s", attemptMarker, attempt, window, status, requeueText)
 }
 
 // resumeInterruptedComment (#853) is posted when the reconciler classifies a

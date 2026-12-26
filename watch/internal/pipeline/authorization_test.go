@@ -1480,8 +1480,10 @@ func TestApproveHeldPlan_PlanFileProblems_WriteNothing(t *testing.T) {
 		if !errors.Is(err, ErrPlanAwaitingInput) {
 			t.Fatalf("error = %v, want errors.Is(_, ErrPlanAwaitingInput)", err)
 		}
-		if !strings.Contains(err.Error(), "answer the escalation on the ticket") {
-			t.Errorf("message = %q, want it to say to answer the escalation on the ticket", err.Error())
+		for _, want := range []string{"answer the escalation on the ticket", "gate stop", "re-run /cenci:implement 42 attended"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("message = %q, want it to contain %q", err.Error(), want)
+			}
 		}
 		if !bytes.Equal(before, f.stateBytes(t)) {
 			t.Error("state file changed")

@@ -15,14 +15,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/exectest"
 	"github.com/matteobortolazzo/cenci/watch/v2/internal/pipeline"
+	"github.com/matteobortolazzo/cenci/watch/v2/internal/run"
 )
 
 func approveSetPosture(t *testing.T, attended string) {
@@ -51,7 +54,10 @@ func approveFakeGh(t *testing.T, reply string) (callLog string) {
 func approveRepo(t *testing.T) (repo, planPath string) {
 	t.Helper()
 	approveFakeGh(t, `echo '{"labels":[]}'`)
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
 	repo = t.TempDir()
+	approveGit(t, repo, "init", "-q")
+	approveGit(t, repo, "remote", "add", "origin", "https://github.com/acme/widgets.git")
 	if err := os.MkdirAll(filepath.Join(repo, ".plans"), 0o755); err != nil {
 		t.Fatalf("mkdir .plans: %v", err)
 	}
@@ -60,6 +66,13 @@ func approveRepo(t *testing.T) (repo, planPath string) {
 		t.Fatalf("write plan: %v", err)
 	}
 	return repo, planPath
+}
+
+func approveGit(t *testing.T, repo string, args ...string) {
+	t.Helper()
+	if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
 }
 
 func approveStatePath(repo string) string {
@@ -507,7 +520,7 @@ func TestDispatchApprove_ReleaseOfInputNeededTicket_SaysAttendedRerun(t *testing
 	if err != nil {
 		t.Fatalf("resolve repo: %v", err)
 	}
-	if want := root + "|issue view 42 --json labels\n"; string(got) != want {
+	if want := root + "|issue view 42 --repo acme/widgets --json labels\n"; string(got) != want {
 		t.Errorf("gh calls = %q, want exactly one %q", got, want)
 	}
 	if auth := approveStateAuth(t, repo); auth["kind"] != "human" {
@@ -554,7 +567,7 @@ func TestDispatchApprove_NotReleasedInputNeededTicket_SaysAttendedRerun(t *testi
 	if err != nil {
 		t.Fatalf("resolve repo: %v", err)
 	}
-	if wantCall := root + "|issue view 42 --json labels\n"; string(got) != wantCall {
+	if wantCall := root + "|issue view 42 --repo acme/widgets --json labels\n"; string(got) != wantCall {
 		t.Errorf("gh calls = %q, want exactly one %q", got, wantCall)
 	}
 	if after := approveReadState(t, repo); !bytes.Equal(before, after) {
@@ -634,11 +647,101 @@ func TestDispatchApprove_PlanFileEdgeCases_Exit1AndWriteNothing(t *testing.T) {
 		if code != 1 {
 			t.Errorf("exit = %d, want 1", code)
 		}
-		if !strings.Contains(stderr, "answer the escalation on the ticket") {
-			t.Errorf("stderr = %q, want it to say to answer the escalation on the ticket", stderr)
+		for _, want := range []string{"answer the escalation on the ticket", "gate stop", "re-run /cenci:implement 42 attended"} {
+			if !strings.Contains(stderr, want) {
+				t.Errorf("stderr = %q, want it to contain %q", stderr, want)
+			}
 		}
 		approveAssertNothingCreated(t, repo)
 	})
+}
+
+// The label read names its repository (#2081): gh must never pick one from
+// GH_REPO or a fork's upstream remote, where the same number is another issue.
+func TestDispatchApprove_LabelReadNamesTheRepository(t *testing.T) {
+	tests := []struct {
+		name     string
+		enrolled bool
+		want     string
+	}{
+		{name: "the origin of an unenrolled checkout", want: "|issue view 42 --repo acme/widgets --json labels"},
+		{name: "the enrolled entry dispatch passes", enrolled: true, want: "|issue view 42 --repo acme/enrolled --json labels"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			approveSetPosture(t, "1")
+			repo, _ := approveRepo(t)
+			approveGit(t, repo, "remote", "add", "upstream", "https://github.com/other/widgets.git")
+			t.Setenv("GH_REPO", "other/widgets")
+			if tt.enrolled {
+				config := run.DefaultConfigPath()
+				if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+					t.Fatalf("mkdir config dir: %v", err)
+				}
+				body := fmt.Sprintf(`{"dispatch":{"repos":[{"repo":"acme/enrolled","dir":%q}]}}`, repo)
+				if err := os.WriteFile(config, []byte(body), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			calls := approveFakeGh(t, `echo '{"labels":[]}'`)
+
+			if code, _, stderr := approveRun(t, "42", "--repo", repo); code != 0 {
+				t.Fatalf("exit = %d, stderr = %q", code, stderr)
+			}
+
+			got, err := os.ReadFile(calls)
+			if err != nil {
+				t.Fatalf("read gh calls: %v", err)
+			}
+			if !strings.HasSuffix(strings.TrimSpace(string(got)), tt.want) {
+				t.Errorf("gh calls = %q, want the argv %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDispatchApprove_NoResolvableRepository_ReadsNoLabelsAndSaysSo(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, _ := approveRepo(t)
+	approveGit(t, repo, "remote", "remove", "origin")
+	calls := approveFakeGh(t, `echo '{"labels":[]}'`)
+
+	code, stdout, _ := approveRun(t, "42", "--repo", repo)
+
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if !strings.Contains(stdout, "could not check the labels of #42") {
+		t.Errorf("stdout = %q, want the unchecked-labels note", stdout)
+	}
+	if got, err := os.ReadFile(calls); !os.IsNotExist(err) {
+		t.Errorf("gh calls = %q (err %v), want none", got, err)
+	}
+}
+
+func TestDispatchApprove_LabelReadTimeout_SaysTheyCouldNotBeChecked(t *testing.T) {
+	approveSetPosture(t, "1")
+	repo, _ := approveRepo(t)
+	approveFakeGh(t, `exec sleep 30`)
+	timeout := approveGhTimeout
+	approveGhTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { approveGhTimeout = timeout })
+
+	start := time.Now()
+	code, stdout, stderr := approveRun(t, "42", "--repo", repo)
+
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0", code)
+	}
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
+		t.Errorf("took %s, want the read cut off at its timeout", elapsed)
+	}
+	if !strings.Contains(stdout, "approved #42") || !strings.Contains(stdout, "could not check the labels of #42") {
+		t.Errorf("stdout = %q, want the release and the unchecked-labels note", stdout)
+	}
+	if !strings.Contains(stderr, "label check failed") {
+		t.Errorf("stderr = %q, want the failed read reported", stderr)
+	}
 }
 
 func TestDispatchApprove_StateAccessFailures_Exit1AndWriteNothing(t *testing.T) {

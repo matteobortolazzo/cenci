@@ -1985,14 +1985,18 @@ cenci dispatch approve <id> [--repo PATH]
   (<kind>)` and leaves the state file byte-identical.
 - Exit `1`, writing nothing, for: an unattended session (`approval requires an attended
   session`), no plan file (`no plan file for #<id>`), several plan files (both paths
-  named), an awaiting-input draft (answer the escalation on the ticket instead), or an
-  unreadable state file or symlinked `.cenci/pipeline` level.
+  named), an awaiting-input draft (answer the escalation on the ticket instead; if the
+  ticket already carries a gate stop, a reply no longer resumes it, so also re-run
+  `/cenci:implement <id>` attended), or an unreadable state file or symlinked
+  `.cenci/pipeline` level.
 - No id or an extra positional exits `2` with usage. `--repo` overrides the repo root
   (default: the git repo containing the current directory).
 - A release does not restart a ticket that carries `Input Needed` (ticket #2081): dispatch
   leaves it there, and an attended re-run (`/cenci:implement <id>`) is the way forward.
   After a release, or when the plan is already authorized for these bytes, the command
-  reads the ticket's labels with `gh` and, for such a ticket, adds `note: #<id> carries
+  reads the ticket's labels with `gh`, naming the repository (the enrolled
+  `dispatch.repos[]` entry holding the checkout, else its GitHub `origin`), and, for such a
+  ticket, adds `note: #<id> carries
   the Input Needed label, so dispatch will not relaunch it; re-run /cenci:implement <id>
   attended`. When the labels cannot be read it says so and names the same re-run. The
   release and the exit code are the same either way. Approve only after the label is gone

@@ -697,6 +697,24 @@ func hasRecovery(res ReconcileResult, repo string, number int, kind RecoveryKind
 // "answered" trigger. Each helper's body must contain a `<!-- cenci-` marker,
 // and every helper's marker must be pairwise distinct (#446: content-specific
 // assertions, not just non-empty checks).
+func TestRetryComments_DoNotPromiseARelaunchOfAHeldPlan(t *testing.T) {
+	// #2081: a re-plan that died after `cenci pipeline reset` is held, so
+	// neither retry comment may say the ticket is re-queued.
+	for name, body := range map[string]string{
+		"window gone":   retryComment(1, "42-x", "gone"),
+		"dead in place": retryDeadInPaneComment(1, "42-x", "running"),
+	} {
+		if strings.Contains(body, "Re-queuing") {
+			t.Errorf("%s: %q still says it is re-queuing", name, body)
+		}
+		for _, want := range []string{"only if its authorization allows", "cenci dispatch approve", "attended"} {
+			if !strings.Contains(body, want) {
+				t.Errorf("%s: %q does not contain %q", name, body, want)
+			}
+		}
+	}
+}
+
 func TestCommentHelpersEachCarryADistinctCenciMarker(t *testing.T) {
 	// resumeInterruptedComment and planHealAwaitingInputComment are
 	// deliberately left out: each shares an existing helper's marker

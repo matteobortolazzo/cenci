@@ -281,7 +281,11 @@ Approving while the ticket is still at `Input Needed` keeps it there, because th
 plan is then one heal B leaves alone, and an attended re-run (`/cenci:implement <id>`) is
 the way forward. After a release, or when the plan is already authorized for its current
 bytes, the command reads the ticket's labels and says so, or says it could not check them;
-the release and the exit code are the same either way.
+the release and the exit code are the same either way. The read names its repository (the
+enrolled `dispatch.repos[]` entry holding the checkout, else its GitHub `origin`), so
+`GH_REPO` or an `upstream` remote cannot point it at another issue of the same number. An
+`awaiting-input` draft is refused before any of this, and the refusal names the attended
+re-run too, because only the ticket thread shows whether a gate stop ended auto-resume.
 
 ## Launch-ID liveness (#1292)
 
@@ -834,8 +838,8 @@ A stale plan that is held, or changed or unrecorded below `plan_approved`, there
 for a human instead of being re-planned. That includes a re-plan that crashed: one with a recorded worktree runs
 `cenci pipeline reset`, which deletes the state file and its authorization, so a crash
 before the new plan is saved leaves the ticket held as `plan authorization unrecorded`.
-The ordinary retry's comment still says "Re-queuing the ticket for pickup", although
-dispatch then holds it. An attended re-run or `cenci dispatch approve <id>` releases it.
+The ordinary retry's comment says dispatch launches a saved plan only if its authorization
+allows. An attended re-run or `cenci dispatch approve <id>` releases it.
 
 | State | Decision |
 |---|---|
