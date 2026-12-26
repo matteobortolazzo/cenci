@@ -240,6 +240,10 @@ attention for its terminal once. A quiet, recognized client appears as
 machine can keep stale locators, excluded from current counts. A `done`
 report describes one turn. It never authorizes close, cleanup or dispatch.
 The [observation guide](docs/herdr-observation.md) covers recovery and limits.
+A [tracked launch on Herdr Core](#tracked-launches-on-herdr-core) also gets its
+own status, with no agent hook. See its
+[signals](docs/herdr-observation.md#signals) and
+[degraded cases](docs/herdr-observation.md#degraded-cases-and-recovery).
 
 ## Installation
 
@@ -2646,8 +2650,12 @@ failing gate is the logged skip reason):
 
 Gate 9's `needInputThreshold` reads only `StatusSummary.NeedInput` — a live
 session waiting mid-turn for a permission prompt or similar, or a verified owned
-Herdr run waiting for input (#1907), which takes no worker slot. It deliberately
-never reads `StatusSummary.Escalated` (ticket #826: a ticket the unattended
+Herdr run waiting for input (#1907), which takes no worker slot. An owned run
+waits for input when its program or a helper reports `blocked`, or its linked,
+current hook session needs input. While Watch's Core view is stale the run has no
+row and stops counting, so the pause lifts; only `herdr.stale` signals that (see
+[degraded cases](docs/herdr-observation.md#degraded-cases-and-recovery)). The gate
+deliberately never reads `StatusSummary.Escalated` (ticket #826: a ticket the unattended
 planner escalated, `Input Needed`). The two are different concepts and must
 never be conflated: a single planner escalation must never freeze dispatch
 for the whole fleet the way `needInputThreshold` windows-awaiting-input can.
@@ -4133,12 +4141,18 @@ guards.
 ##### Herdr runs
 
 A [tracked run on Herdr Core](#tracked-launches-on-herdr-core) keeps its ticket's
-worktree until the run is proven exited. A finished turn, `workflow complete`, an idle
+worktree until the run is proven exited and, with the daemon running, until the daemon
+no longer lists its row (below). A finished turn, `workflow complete`, an idle
 shell, a closed viewer or an unreachable Core frees nothing. The run records are read
 directly, so this also holds for `cenci worktrees prune` with the daemon down. The
 worktree is reported as `in use`, with the run behind it, for example
 `in use (implement run on #42; see cenci runs ls)`. `cenci worktrees prune` prints that
 on the worktree's line, and the daemon logs it without `-verbose`, once while it lasts.
+
+A proven exit is not always enough while the daemon is running. A finished terminal that
+Core still lists keeps the run's row, and a listed row holds the worktree like a window
+does, so it stays `kept <name>: in use` with no run named. `herdr-core rm <address>`
+releases it. See [degraded cases and recovery](docs/herdr-observation.md#degraded-cases-and-recovery).
 
 - A `refine` or `implement` run holds the worktrees of its issue number, also when
   another repository has the same number.
@@ -4243,6 +4257,8 @@ cenci worktrees prune --dry-run   # print what prune would remove, change nothin
   `false` (they print a note), but a malformed `worktreeCleanup` block is an error.
 - A [Herdr run](#herdr-runs) not proven exited keeps its ticket's worktree, with or
   without the daemon. The `kept` and `keep` lines name the run; `cenci runs ls` shows it.
+  After a proven exit the daemon's row can still hold the worktree
+  (see [Herdr runs](#herdr-runs)).
 - When tmux cannot be read (including inside the sandbox) or a Herdr run record cannot be
   read, `prune` keeps every worktree as `in-use status unknown`; `ls` and `--dry-run`
   still show the real verdict, marked

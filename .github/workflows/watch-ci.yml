@@ -168,7 +168,12 @@ jobs:
           echo "core=${core_dir}/herdr-core" >> "${GITHUB_OUTPUT}"
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks ./internal/sandbox/launcher -run '^TestHerdrContainer$' -v -count=1
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks ./internal/run -run '^(TestHerdrCoreDuplicateRefineName|TestHerdrCoreSpaceLabel|TestHerdrCoreObservations|TestHerdrCoreReopenOrdinaryRefine)$' -v -count=1
-          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^TestHerdrCoreWatchCLI$' -v -count=1
+          # A mistyped -run pattern passes with nothing run, so also require the
+          # owned-run proof's PASS line (#1910). This step's default shell has no
+          # pipefail: set it, so `go test` still decides the exit status.
+          set -o pipefail
+          CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^(TestHerdrCoreWatchCLI|TestHerdrCoreOwnedRuns)$' -v -count=1 | tee "${core_dir}/root.log"
+          grep -E '^--- PASS: TestHerdrCoreOwnedRuns ' "${core_dir}/root.log"
           CENCI_TEST_HERDR_CORE="${core_dir}/herdr-core" go test -tags cenci_testhooks . -run '^TestHerdrCoreFleetCLI$' -v -count=1
       # #1802: `cenci run` needs no tmux. This runs on the pinned Core with no tmux
       # executable, so it stays ahead of the step below, which installs one.

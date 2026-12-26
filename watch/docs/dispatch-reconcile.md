@@ -1559,6 +1559,13 @@ behavior, pinned by `reconcile_test.go`, `decide_test.go`, `capacity_test.go`,
   pickup beyond `concurrencyCap` skips with `concurrency cap reached` and the waiting
   worker's entry survives the pass. Nothing times the question out; the ways out are
   answering it, `cenci close <ticket>` and raising `dispatch.needInputThreshold`.
+- **A waiting owned Herdr run pauses pickups too (#1907).** It counts toward
+  `StatusSummary.NeedInput` when its program or a helper reports `blocked`, or its linked,
+  current hook session needs input, and it takes no worker slot. A stale Core view removes
+  the row, so the pause lifts while Core is unreachable; only `herdr.stale` signals that.
+  Its worktree is kept as `in use (implement run on #42; see cenci runs ls)` until a proven
+  exit, then as plain `in use` while the daemon still lists the finished terminal's row. See
+  [degraded cases and recovery](herdr-observation.md#degraded-cases-and-recovery).
 - **Still unattended.** `pipeline.Unattended()` reads only `CENCI_ATTENDED` and
   `CENCI_ATTENDED_ORIGIN`; `CENCI_STOP_QUESTIONS` changes none of its answers. A pane
   session therefore keeps every refusal of the plan-authorization hold above:
