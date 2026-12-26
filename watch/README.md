@@ -4295,18 +4295,21 @@ guards.
 ##### Herdr runs
 
 A [tracked run on Herdr Core](#tracked-launches-on-herdr-core) keeps its ticket's
-worktree until the run is proven exited and, with the daemon running, until the daemon
-no longer lists its row (below). A finished turn, `workflow complete`, an idle
+worktree until the run is proven exited. A finished turn, `workflow complete`, an idle
 shell, a closed viewer or an unreachable Core frees nothing. The run records are read
 directly, so this also holds for `cenci worktrees prune` with the daemon down. The
 worktree is reported as `in use`, with the run behind it, for example
 `in use (implement run on #42; see cenci runs ls)`. `cenci worktrees prune` prints that
 on the worktree's line, and the daemon logs it without `-verbose`, once while it lasts.
 
-A proven exit is not always enough while the daemon is running. A finished terminal that
-Core still lists keeps the run's row, and a listed row holds the worktree like a window
-does, so it stays `kept <name>: in use` with no run named. `herdr-core rm <address>`
-releases it. See [degraded cases and recovery](docs/herdr-observation.md#degraded-cases-and-recovery).
+A finished terminal that Core still lists no longer holds its worktree once the exit is
+proven. The daemon keeps publishing the run's row, so status still shows how the run
+ended, but the row holds nothing when the record that proved the exit names that same
+terminal (name and address). The row still holds while it is `running` or `need-input`,
+until the daemon updates it, and any other row does: a newer run of the ticket, a row
+with no matching record or a row with no address. `herdr-core rm <address>` only removes
+the terminal from Core's list. See
+[degraded cases and recovery](docs/herdr-observation.md#degraded-cases-and-recovery).
 
 - A `refine` or `implement` run holds the worktrees of its issue number, also when
   another repository has the same number.
@@ -4356,7 +4359,9 @@ worktree-cleanup: removed "/path/to/repo/.worktrees/42-add-thing": finished, fre
 The reason is `finished` or `stale`. A worktree kept by policy (dirty, recently active,
 open ticket) is logged only with `-v`; one kept because a read failed (git inspection,
 in-use check, pipeline state), and every skipped repo and malformed config, is always
-logged. Every line starts with
+logged. A worktree kept by a Herdr run is logged without `-v`, and again only when the run
+behind it changes or the hold comes back after a finished pass that did not see it (one that
+skipped the repo included). Every line starts with
 `worktree-cleanup:`, and none includes a remote URL.
 
 #### Fail-closed behavior
@@ -4391,7 +4396,8 @@ keeping every worktree this pass`, when:
 
 `cenci worktrees` is the manual front end of the same classification, for the repo that
 contains the current directory. `/cenci:sync` remains the manual fallback inside an agent
-session; the daemon pass above normally makes both unnecessary.
+session, and removes worktrees only through `cenci worktrees prune`; the daemon pass above
+normally makes both unnecessary.
 
 ```bash
 cenci worktrees ls                # every worktree with its verdict, reason and size
@@ -4411,7 +4417,8 @@ cenci worktrees prune --dry-run   # print what prune would remove, change nothin
   `false` (they print a note), but a malformed `worktreeCleanup` block is an error.
 - A [Herdr run](#herdr-runs) not proven exited keeps its ticket's worktree, with or
   without the daemon. The `kept` and `keep` lines name the run; `cenci runs ls` shows it.
-  After a proven exit the daemon's row can still hold the worktree
+  After a proven exit, the daemon's row of that run can hold the worktree only while it is
+  `running` or `need-input`, or when it does not match that terminal's record
   (see [Herdr runs](#herdr-runs)).
 - When tmux cannot be read (including inside the sandbox) or a Herdr run record cannot be
   read, `prune` keeps every worktree as `in-use status unknown`; `ls` and `--dry-run`

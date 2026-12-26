@@ -1374,6 +1374,43 @@ func TestWorktreesPrune_RemovesTheWorktreeOfAnExitedRun(t *testing.T) {
 	}
 }
 
+// The daemon keeps publishing the ended run's row, and the proven exit releases
+// it (#2103). A row at another address may be a newer run, so it keeps.
+func TestWorktreesPrune_RemovesTheWorktreeOfAnExitedRunTheDaemonStillLists(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		address string
+		held    bool
+	}{
+		{"the row of the ended terminal", wtAddress, false},
+		{"a row at another address", "t2b", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := newRunWorld(t)
+			end := w.verifiedRun()
+			end()
+			w.script("herdr-core", "exit 3\n")
+			w.wantRunState("exited")
+			startDaemonSocket(t, w, watch.WindowState{
+				WindowName: "42-refine", Status: "done", Owned: watch.OwnedHerdr, Workflow: "refine", HerdrTerminal: tt.address,
+			})
+
+			out, code := w.run("worktrees", "prune")
+
+			wantExit(t, code, 0, out)
+			wantLine(t, out, `removed 43-work: stale, .*`)
+			if tt.held {
+				wantLine(t, out, `kept 42-work: in use \(refine run on #42; see cenci runs ls\)`)
+				if !w.exists(".worktrees", "42-work") {
+					t.Error("42-work has a listed run at another address and must survive")
+				}
+				return
+			}
+			wantLine(t, out, `removed 42-work: stale, .*`)
+		})
+	}
+}
+
 // corruptRecord is a record path of the world's run store that cannot be read.
 func (w *wtWorld) corruptRecord() string {
 	w.t.Helper()

@@ -333,7 +333,7 @@ Bash(git pull --ff-only:*)
 Bash(git branch -v:*)
 Bash(git branch -D:*)
 Bash(git worktree list:*)
-Bash(git worktree remove:*)
+Bash(cenci worktrees prune)
 Bash(git -C:*)'
   check_bash_grant_set "${sync_path}" "${SYNC_EXPECTED_GRANTS}" "skills/sync/SKILL.md"
   assert_dropped_blanket_grants "${sync}" "skills/sync/SKILL.md"
@@ -348,10 +348,20 @@ Bash(git -C:*)'
   while IFS= read -r cmd; do
     [[ -n "${cmd}" ]] || continue
     case "${cmd}" in
-      "git status"*|"git stash"*|"git add"*|"git commit"*|"git fetch"*|"git checkout"*|"git pull --ff-only"*|"git branch -v"*|"git branch -D"*|"git worktree list"*|"git worktree remove"*|"git -C"*) ;;
+      "git status"*|"git stash"*|"git add"*|"git commit"*|"git fetch"*|"git checkout"*|"git pull --ff-only"*|"git branch -v"*|"git branch -D"*|"git worktree list"*|"git -C"*) ;;
       *) fail "skills/sync/SKILL.md: ungranted git invocation: [${cmd}]" ;;
     esac
   done < <(extract_bash_fences "${sync_path}" | grep -oE '\bgit [A-Za-z-]+( [A-Za-z-]+){0,2}' | LC_ALL=C sort -u)
+
+  # The cenci grant is exact (no `:*`), so the whole line must be the granted
+  # command: an added flag or argument is ungranted.
+  while IFS= read -r cmd; do
+    [[ -n "${cmd}" ]] || continue
+    case "${cmd}" in
+      "cenci worktrees prune") ;;
+      *) fail "skills/sync/SKILL.md: ungranted cenci invocation: [${cmd}]" ;;
+    esac
+  done < <(extract_bash_fences "${sync_path}" | grep -E '\bcenci\b' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' | LC_ALL=C sort -u)
 fi
 
 # =====================================================================

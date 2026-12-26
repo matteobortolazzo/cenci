@@ -2195,6 +2195,181 @@ func TestWorktreeCleanup_RunHoldIsLoggedOnceWithoutVerbose(t *testing.T) {
 	}
 }
 
+// listedExitedRun is ticket n's run that ended with program state, proven exited,
+// while Core still lists its finished terminal and the daemon still publishes the
+// row (#2103).
+func (w *ownedWorld) listedExitedRun(n int, state, window string) {
+	w.t.Helper()
+	l := w.launch(n, refinerun.WorkflowRefine)
+	w.observe()
+	w.report(l.address, program(state))
+	w.mu.Lock()
+	term := w.core[l.address]
+	term.State = "finished"
+	w.core[l.address] = term
+	w.gone[l.pid], w.dead[l.launchID] = true, true
+	w.mu.Unlock()
+	w.report(l.address, func(t *herdr.ObservedTerminal) { t.State, t.PID, t.Status = "finished", 0, nil })
+	rows := w.ownedRows()
+	if len(rows) != 1 || rows[0].Status != window {
+		w.t.Fatalf("owned rows = %+v, want one %q row", rows, window)
+	}
+	if v := w.storeVerdict(n); v != refinerun.VerdictExited {
+		w.t.Fatalf("store verdict = %v, want exited", v)
+	}
+}
+
+// P147: the listed row of a proven exit no longer holds the worktree.
+func TestWorktreeCleanup_OwnedListedExitedRunIsRemoved(t *testing.T) {
+	for _, tt := range []struct{ name, program, window string }{
+		{"a finished turn", "done", "done"},
+		{"a failed run", "failed", "failed"},
+		{"an interrupted run", "working", "stopped"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			w := fx.mergedWorktree(fx.repo, 42)
+			fx.w.listedExitedRun(42, tt.program, tt.window)
+
+			fx.runPass()
+
+			fx.requireRemoved(w)
+			if len(fx.w.ownedRows()) != 1 {
+				t.Errorf("owned rows = %+v, want the ended run still published", fx.w.ownedRows())
+			}
+		})
+	}
+}
+
+// P151: a proven exit releases only the run's hold. Every other guard still keeps.
+func TestWorktreeCleanup_OwnedListedExitedRunStillKeepsUnsafeWorktrees(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		hold func(*testing.T, ownedWT, *wtTree)
+	}{
+		{"locked", func(_ *testing.T, fx ownedWT, w *wtTree) {
+			wtGit(fx.t, fx.repo.Root, "worktree", "lock", w.Path)
+		}},
+		{"dirty", func(t *testing.T, _ ownedWT, w *wtTree) {
+			wtWriteFile(t, filepath.Join(w.Path, "tracked.txt"), "changed\n")
+			w.age(2 * time.Hour)
+		}},
+		{"unpublished", func(_ *testing.T, _ ownedWT, w *wtTree) {
+			w.commit("new.txt", "not pushed\n")
+			w.age(2 * time.Hour)
+		}},
+		{"under a babysit supervisor", func(t *testing.T, fx ownedWT, _ *wtTree) {
+			wtWriteFile(t, filepath.Join(fx.stateDir, "cenci", "babysit", "abc123-790.json"), fmt.Sprintf(
+				`{"schemaVersion":2,"pr":"790","repo":"acme/alpha","agent":"claude","closingIssues":[42],"ciStatus":"pending","status":"arming","pid":0,"updatedAt":%q}`,
+				time.Now().UTC().Format(time.RFC3339Nano)))
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			held, control := fx.mergedWorktree(fx.repo, 42), fx.mergedWorktree(fx.repo, 43)
+			fx.w.listedExitedRun(42, "done", "done")
+			tt.hold(t, fx, held)
+			logs := captureLog(t)
+
+			fx.runPass()
+
+			fx.requireKept(held)
+			fx.requireRemoved(control)
+			if strings.Contains(logs.String(), "in use (") {
+				t.Errorf("the ended run is named as a hold:\n%s", logs)
+			}
+		})
+	}
+}
+
+// P150: a newer run of the ticket keeps the worktree the evaluation released,
+// whether the daemon has published its row or only the store knows it yet.
+func TestWorktreeCleanup_OwnedNewerRunAfterEvaluationKeepsAndIsNamed(t *testing.T) {
+	const why = "in use (implement run on #42; see cenci runs ls)"
+	for _, tt := range []struct {
+		name    string
+		publish bool
+	}{
+		{"published by the daemon", true},
+		{"only in the store", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fx := newOwnedWT(t)
+			held := fx.mergedWorktree(fx.repo, 42)
+			fx.w.listedExitedRun(42, "done", "done")
+			res := fx.evaluate()
+			if len(res.removable) != 1 {
+				t.Fatalf("removable = %d worktrees, want the ended run's before the newer run appears", len(res.removable))
+			}
+			_, confirm := fx.w.reserveAt(42, refinerun.WorkflowImplement, "t77", 5077, 0xe2e2e2e2e2e2)
+			confirm()
+			if tt.publish {
+				fx.w.observe()
+				if rows := fx.w.ownedRows(); len(rows) != 2 {
+					t.Fatalf("owned rows = %+v, want both runs published", rows)
+				}
+			}
+			logs := captureLog(t)
+
+			fx.finish(res)
+
+			fx.requireKept(held)
+			want := 0
+			if tt.publish {
+				want = 1 // Without a row the next pass names it.
+			}
+			if got := strings.Count(logs.String(), why); got != want {
+				t.Fatalf("%q logged %d times in the first pass, want %d:\n%s", why, got, want, logs)
+			}
+			fx.runPass()
+			fx.requireKept(held)
+			if got := strings.Count(logs.String(), why); got != 1 {
+				t.Errorf("%q logged %d times, want once:\n%s", why, got, logs)
+			}
+		})
+	}
+}
+
+// P148: an unchanged hold is logged once, also across a pass that could not tell,
+// and a new holder is logged again.
+func TestWorktreeCleanup_RunHoldIsLoggedAgainOnlyWhenTheHolderChanges(t *testing.T) {
+	const first, second = "in use (refine run on #42; see cenci runs ls)", "in use (implement run on #42; see cenci runs ls)"
+	fx := newOwnedWT(t)
+	held := fx.mergedWorktree(fx.repo, 42)
+	refine := fx.w.launch(42, refinerun.WorkflowRefine)
+	logs := captureLog(t)
+	count := func(step string, wantFirst, wantSecond int) {
+		t.Helper()
+		if a, b := strings.Count(logs.String(), first), strings.Count(logs.String(), second); a != wantFirst || b != wantSecond {
+			t.Fatalf("%s: refine logged %d times and implement %d, want %d and %d:\n%s", step, a, b, wantFirst, wantSecond, logs)
+		}
+	}
+
+	fx.runPass()
+	fx.runPass()
+	count("unchanged", 1, 0)
+
+	record := writeCorruptRecord(t, fx.w.dir)
+	fx.runPass()
+	if err := os.Remove(record); err != nil {
+		t.Fatal(err)
+	}
+	fx.runPass()
+	count("after an unknown pass", 1, 0)
+
+	fx.w.mu.Lock()
+	delete(fx.w.core, refine.address)
+	fx.w.dead[refine.launchID] = true
+	fx.w.mu.Unlock()
+	_, confirm := fx.w.reserveAt(42, refinerun.WorkflowImplement, "t77", 5077, 0xe2e2e2e2e2e2)
+	confirm()
+	fx.runPass()
+	fx.runPass()
+
+	fx.requireKept(held)
+	count("a new holder", 1, 1)
+}
+
 // A run on a pull request keeps the tickets that pull request may close, and
 // every ticket while no babysit state says which.
 func TestWorktreeCleanup_PullRequestRunKeepsTheTicketsItsPullRequestMayClose(t *testing.T) {

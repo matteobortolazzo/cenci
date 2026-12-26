@@ -300,8 +300,8 @@ verified: it gets a window entry of its own, and while it waits for input it
 counts toward `dispatch.needInputThreshold`, so at the default of `1` it pauses
 new pickups in every repository. It waits for input when its program or a helper
 reports `blocked`, or its linked, current hook session needs input. Its ticket's
-worktree is kept as `in use` until the run is proven exited and the daemon no
-longer lists its row. The [observation guide](../watch/docs/herdr-observation.md#degraded-cases-and-recovery)
+worktree is kept as `in use` until the run is proven exited, even while the daemon
+still lists the finished terminal's row. The [observation guide](../watch/docs/herdr-observation.md#degraded-cases-and-recovery)
 covers the degraded cases, including the pause lifting while Core is
 unreachable.
 
@@ -412,12 +412,13 @@ tickets (idle at least 1h, clean, nothing unpushed) and of stale ones (idle long
 (`$XDG_STATE_HOME/cenci/worktree-repos.json`, built from `dispatch.repos[].dir` and each
 window's `@cenci-repo-dir`). A repo tunes or opts out with `worktreeCleanup.enabled` /
 `worktreeCleanup.staleAfter` in `.cenci/config.json`. Every removal is logged with its
-reason and bytes freed. A ticket with a Herdr run not proven exited keeps its worktree,
-as does one whose run the daemon still lists.
+reason and bytes freed. A ticket with a Herdr run not proven exited keeps its worktree;
+a finished terminal that Herdr Core still lists does not, once its run's exit is proven.
 It fails closed: inside the sandbox, when the tmux window list cannot be read (anything
 but "no server running"), or when the Herdr run records cannot be read, it removes
 nothing. `cenci worktrees
-ls|prune [--dry-run]` is the manual front end and `/cenci:sync` the manual fallback. Known
+ls|prune [--dry-run]` is the manual front end and `/cenci:sync` the manual fallback, which
+removes worktrees only through `cenci worktrees prune`. Known
 limitations: an agent in a non-ticket window is protected only by the 1h grace and the
 pane-directory check; worktrees with a submodule or a repo-configured clean/process
 filter are never reclaimed (#1264); repos without a parseable `origin` are skipped. See
