@@ -806,59 +806,253 @@ func TestNilSnapshotAdmitsNothing(t *testing.T) {
 	}
 }
 
-// A dispatch that Admit refuses leaves #1566's persisted daily quota count
-// unchanged; one that launches records its one launch.
-func TestRefusedAdmissionLeavesDailyQuotaUnchanged(t *testing.T) {
-	l, _ := useLedger(t)
-	q := useQuotaDir(t)
-	seedHeld(t, l, capacity.KindImplement, "o/r", 99, "")
-	useLiveWindows(t, "99-implement")
-	cfg := capacityConfig(t, 1, capRepo{name: "o/r"})
-	cfg.DailyQuota = intp(2)
-	spawned := recordSpawns(t)
+// -- #2052: the quota unit and the launch mark ----------------------------------
 
-	log := mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 1}))
+// quotaConfig is capacityConfig for o/r with a daily quota.
+func quotaConfig(t *testing.T, machine, quota int) Config {
+	t.Helper()
+	cfg := capacityConfig(t, machine, capRepo{name: "o/r"})
+	cfg.DailyQuota = intp(quota)
+	return cfg
+}
 
-	assertLaunched(t, spawned)
-	assertSkipped(t, log, "o/r", 1, "concurrency cap reached")
-	if got := quotaUsed(t, q, capacityNow); got != 0 {
-		t.Errorf("persisted daily quota = %d after a refused admission, want 0", got)
-	}
-
-	cfg = capacityConfig(t, 2, capRepo{name: "o/r"})
-	cfg.DailyQuota = intp(2)
-	mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 2}))
-	assertLaunched(t, spawned, "2")
-	if got := quotaUsed(t, q, capacityNow); got != 1 {
-		t.Errorf("persisted daily quota = %d after one launch, want 1", got)
+// wantHeldUnits fails unless the ledger holds slots entries and units quota units
+// on capacityNow's day.
+func wantHeldUnits(t *testing.T, l *capacity.Ledger, slots, units int, log string) {
+	t.Helper()
+	if entries, used := heldEntries(t, l), quotaUsed(t, l, capacityNow); len(entries) != slots || used != units {
+		t.Errorf("the ledger holds %+v and %d unit(s), want %d slot(s) and %d unit(s)\nlog:\n%s", entries, used, slots, units, log)
 	}
 }
 
-// The quota and the ledger take the one store lock when they share a directory
-// (the production layout): the quota's record is made after the reservation is
-// settled and never inside a ledger call, so a launch with a daily quota set
-// neither deadlocks on the lock nor loses either write.
-func TestDailyQuotaRecordNeverNestsInsideTheLedgerLock(t *testing.T) {
-	_, dir := ledgerRoot(t)
-	l := capacity.NewLedger(dir, capacity.Options{LockTimeout: 200 * time.Millisecond})
-	setLedgerSeam(t, func() capacityLedger { return l })
-	pointQuotaSeam(t, dir)
-	q := capacity.NewDailyQuota(dir)
-	cfg := capacityConfig(t, 3, capRepo{name: "o/r"})
-	cfg.DailyQuota = intp(5)
+// markLedger is the real ledger that counts its launch marks and can fail them.
+type markLedger struct {
+	*capacity.Ledger
+	markErr error
+	marks   int
+}
+
+func (m *markLedger) MarkLaunch(p capacity.Permit) error {
+	m.marks++
+	if m.markErr != nil {
+		return m.markErr
+	}
+	return m.Ledger.MarkLaunch(p)
+}
+
+// windowController runs onWindow as tmux is asked to create a window.
+type windowController struct {
+	fakeController
+	onWindow func()
+}
+
+func (c windowController) NewWindow(string, string, string, string) error {
+	c.onWindow()
+	return nil
+}
+
+func TestTheLaunchMarkIsInTheLedgerWhenTmuxIsAskedForTheWindow(t *testing.T) {
+	l := useQuotaDir(t)
+	recordSpawns(t)
+	var atWindow []capacity.Entry
+
+	log, err := runPass(t, quotaConfig(t, 3, 5), capacityDeps(ticketRef{repo: "o/r", number: 42}), windowController{onWindow: func() {
+		atWindow = heldEntries(t, l)
+	}})
+
+	if err != nil || len(atWindow) != 1 || !atWindow[0].LaunchMarked || atWindow[0].UnitDay == "" {
+		t.Fatalf("at the window call the ledger held %+v (err %v), want one marked entry with a unit\nlog:\n%s", atWindow, err, log)
+	}
+	wantHeldUnits(t, l, 1, 1, log)
+}
+
+func TestALaunchMarkThatCannotBeWrittenSpawnsNothing(t *testing.T) {
+	l := useQuotaDir(t)
+	setLedgerSeam(t, func() capacityLedger { return &markLedger{Ledger: l, markErr: capacity.ErrIO} })
+	recordSpawns(t)
+	ctrl := &countingController{}
+
+	log, err := runPass(t, quotaConfig(t, 3, 5), capacityDeps(ticketRef{repo: "o/r", number: 42}), ctrl)
+
+	want := "writing the launch mark: " + capacity.ErrIO.Error()
+	if err == nil || !strings.Contains(err.Error(), want) || !strings.Contains(log, "dispatch: #42 run failed: "+want) {
+		t.Errorf("error = %v, want %q returned and logged:\n%s", err, want, log)
+	}
+	if !isLoopContinuable(err) {
+		t.Errorf("error = %v ends the interval loop, so no later pass picks the ticket up", err)
+	}
+	if ctrl.newWindows != 0 {
+		t.Errorf("tmux was asked for %d window(s) with no launch mark, want none", ctrl.newWindows)
+	}
+	wantHeldUnits(t, l, 0, 0, log)
+}
+
+// A window may exist after a tmux error, so the slot and the unit are kept.
+func TestAWindowCreationErrorKeepsTheSlotAndTheUnit(t *testing.T) {
+	l := useQuotaDir(t)
+	recordSpawns(t)
+
+	log, err := runPass(t, quotaConfig(t, 3, 5), capacityDeps(ticketRef{repo: "o/r", number: 42}), errWindowController{})
+
+	if err == nil {
+		t.Fatalf("applyDispatch returned no error for a failed window\nlog:\n%s", log)
+	}
+	wantHeldUnits(t, l, 1, 1, log)
+}
+
+func TestWithTheQuotaOffALaunchTakesNoUnitAndWritesNoMark(t *testing.T) {
+	l := useQuotaDir(t)
+	wrapped := &markLedger{Ledger: l}
+	setLedgerSeam(t, func() capacityLedger { return wrapped })
+	recordSpawns(t)
+
+	log := mustRunPass(t, capacityConfig(t, 3, capRepo{name: "o/r"}), capacityDeps(ticketRef{repo: "o/r", number: 42}))
+
+	entries := heldEntries(t, l)
+	if len(entries) != 1 || entries[0].UnitDay != "" || entries[0].LaunchMarked || wrapped.marks != 0 {
+		t.Errorf("entries = %+v, marks = %d, want one entry with no unit and no mark\nlog:\n%s", entries, wrapped.marks, log)
+	}
+}
+
+// A launch refused for its ticket, branch or slot takes no unit.
+func TestARefusedAdmissionTakesNoQuotaUnit(t *testing.T) {
+	tests := []struct {
+		name, reason string
+		kind         capacity.Kind
+		ticket, cap  int
+	}{
+		{"the ticket", "worker already reserved", capacity.KindImplement, 1, 3},
+		{"the branch", "branch writer active", capacity.KindCIRepair, 99, 3},
+		{"the slot", "concurrency cap reached", capacity.KindImplement, 99, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := useQuotaDir(t)
+			seedHeld(t, l, tt.kind, "o/r", tt.ticket, "b")
+			useLiveWindows(t, "1-implement", "99-implement", "99-ci-repair")
+			spawned := recordSpawns(t)
+
+			log := mustRunPass(t, quotaConfig(t, tt.cap, 2), capacityDeps(ticketRef{repo: "o/r", number: 1, branch: "b"}))
+
+			assertLaunched(t, spawned)
+			assertSkipped(t, log, "o/r", 1, tt.reason)
+			wantHeldUnits(t, l, 1, 0, log)
+		})
+	}
+}
+
+// stalePreCheckLedger answers the pre-check with a count another launcher has
+// since used up.
+type stalePreCheckLedger struct{ *capacity.Ledger }
+
+func (stalePreCheckLedger) DailyUsed(time.Time) (int, error) { return 0, nil }
+
+func TestAStalePreCheckCountIsStillRefusedByTheLedger(t *testing.T) {
+	l := useQuotaDir(t)
+	seedQuota(t, l, capacityNow, 2)
+	setLedgerSeam(t, func() capacityLedger { return stalePreCheckLedger{l} })
 	spawned := recordSpawns(t)
 
-	log := mustRunPass(t, cfg, capacityDeps(ticketRef{repo: "o/r", number: 42}))
+	log := mustRunPass(t, quotaConfig(t, 3, 2), capacityDeps(ticketRef{repo: "o/r", number: 1}))
 
-	assertLaunched(t, spawned, "42")
-	if strings.Contains(log, "could not") || strings.Contains(log, "failed") {
-		t.Errorf("a launch with a quota and a ledger in one store logged a failure:\n%s", log)
+	assertLaunched(t, spawned)
+	assertSkipped(t, log, "o/r", 1, "daily quota reached")
+}
+
+// A launcher that died before its mark holds the last unit. The pass frees it
+// before it reads the count, or the pre-check would skip every ticket and nothing
+// would ever run the release rules under --once or --interval.
+func TestADeadLaunchersUnmarkedLastUnitIsReturnedBeforeTheCountIsRead(t *testing.T) {
+	l := useQuotaDir(t)
+	dead := exec.Command("true")
+	if err := dead.Run(); err != nil {
+		t.Fatalf("running the dead launcher: %v", err)
 	}
-	if got := quotaUsed(t, q, capacityNow); got != 1 {
-		t.Errorf("persisted daily quota = %d, want 1", got)
+	d, err := l.Admit(capacity.Request{Kind: capacity.KindImplement, Repo: "o/r", Ticket: 7, Window: "7-implement", Launcher: dead.Process.Pid, Limits: capacity.Limits{Machine: 9}, DailyLimit: intp(1)})
+	if err != nil || !d.Admitted {
+		t.Fatalf("seeding the dead launcher's entry: %+v, %v", d, err)
 	}
-	if got := heldEntries(t, l); len(got) != 1 {
-		t.Errorf("the ledger holds %+v, want the one launched worker", got)
+	spawned := recordSpawns(t)
+
+	log := mustRunPass(t, quotaConfig(t, 3, 1), capacityDeps(ticketRef{repo: "o/r", number: 1}))
+
+	assertLaunched(t, spawned, "1")
+	wantHeldUnits(t, l, 1, 1, log)
+}
+
+// retryLedger is the real ledger whose ReleaseAbsent reports nothing freed, after
+// one call that removes the entry and fails with fault, when that is set.
+type retryLedger struct {
+	*capacity.Ledger
+	fault error
+}
+
+func (r *retryLedger) ReleaseAbsent(p capacity.Permit, inv capacity.Inventory) (bool, error) {
+	err := r.fault
+	if r.fault = nil; err != nil {
+		_, _ = r.Ledger.ReleaseAbsent(p, inv)
+	}
+	return false, err
+}
+
+// The retry of a failed settle, one case per row of the launch mark contract
+// (the quota-off row is the self-heal tests below). spawned false is a launch
+// that failed before the mark and whose Release failed; true is one that reached
+// tmux and whose Confirm failed.
+func TestTheRetryOfAFailedSettleFollowsTheLaunchMark(t *testing.T) {
+	noServer := func(t *testing.T) { countInventoryReads(t) }
+	running := func(t *testing.T) { useLiveWindows(t, "42-implement") }
+	unreadable := func(t *testing.T) {
+		useInventoryFn(t, func(string) (tmux.CleanupInventory, error) {
+			return tmux.CleanupInventory{}, errors.New("tmux: timed out")
+		})
+	}
+	const (
+		unlaunched = "dispatch: capacity: released the implement reservation left reserved by an earlier failed settle; no launch mark was written, so nothing was spawned and its quota unit is returned"
+		kept       = "dispatch: capacity: released the implement reservation left reserved by an earlier failed settle; no worker window exists, and its launch stays counted against the daily quota"
+	)
+	tests := []struct {
+		name         string
+		spawned      bool
+		inventory    func(t *testing.T)
+		nothingFreed bool
+		fault        error
+		wantLine     string
+		slots, units int
+		wantState    capacity.State
+	}{
+		{name: "unit, no mark, a running window", inventory: running, wantLine: unlaunched},
+		{name: "unit, no mark, an unreadable inventory", inventory: unreadable, wantLine: unlaunched},
+		{name: "marked, worker running", spawned: true, inventory: running, wantLine: healedConfirmLine, slots: 1, units: 1, wantState: capacity.StateConfirmed},
+		{name: "marked, worker absent", spawned: true, inventory: noServer, wantLine: kept, units: 1},
+		{name: "marked, absent but nothing freed", spawned: true, inventory: noServer, nothingFreed: true, slots: 1, units: 1, wantState: capacity.StateReserved},
+		{name: "marked, cannot be judged", spawned: true, inventory: unreadable, slots: 1, units: 1, wantState: capacity.StateReserved},
+		{name: "marked, release fails and the retry frees nothing", spawned: true, inventory: noServer, nothingFreed: true, fault: capacity.ErrIO, units: 1,
+			wantLine: "dispatch: capacity: releasing the implement reservation failed (" + capacity.ErrIO.Error() + ") and the retry freed nothing; the ledger may or may not still hold it"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l := useQuotaDir(t)
+			cfg := quotaConfig(t, 3, 5)
+			leaveReserved(t, l, cfg, 42, tt.spawned)
+			tt.inventory(t)
+			if tt.nothingFreed {
+				setLedgerSeam(t, func() capacityLedger { return &retryLedger{Ledger: l, fault: tt.fault} })
+			}
+
+			log := mustRunPass(t, cfg, capacityDeps())
+
+			if tt.wantLine != "" && !hasLine(log, tt.wantLine) {
+				t.Errorf("log has no %q:\n%s", tt.wantLine, log)
+			}
+			if tt.wantLine == "" && (strings.Contains(log, "released the") || strings.Contains(log, "confirmed the")) {
+				t.Errorf("log reports a settle although the entry is kept:\n%s", log)
+			}
+			wantHeldUnits(t, l, tt.slots, tt.units, log)
+			if entries := heldEntries(t, l); len(entries) == 1 && entries[0].State != tt.wantState {
+				t.Errorf("the entry is %q, want %q", entries[0].State, tt.wantState)
+			}
+		})
 	}
 }
 
@@ -1762,7 +1956,7 @@ func leaveReserved(t *testing.T, base *capacity.Ledger, cfg Config, number int, 
 	wrapped := &settleLedger{Ledger: base}
 	if confirm {
 		wrapped.failConfirms, wrapped.confirmErr = 99, capacity.ErrIO
-		stubRunFn(t, func(run.Opts, run.Controller) error { return nil })
+		stubRunFn(t, openWindow)
 	} else {
 		wrapped.failReleases = 99
 		stubRunFn(t, func(run.Opts, run.Controller) error { return errors.New("resolving the agent: nothing configured") })

@@ -27,6 +27,7 @@ var ErrQuotaImported = errors.New("the daily quota now lives in the capacity led
 // later (after a clock change). A file the store cannot read with certainty is
 // an error and is never reset or overwritten. Once the capacity ledger says it
 // imported this count, every read and record is ErrQuotaImported.
+// Since #2052 production reads the count through Ledger.DailyUsed, not this type.
 type DailyQuota struct {
 	store *Store
 }
@@ -136,6 +137,21 @@ func usedOn(st quotaState, today string) int {
 		return 0
 	}
 	return st.Used
+}
+
+// DailyUsed returns the daily-quota units used on now's local day as the next
+// charging Admit will count them: the ledger's count once daily-quota.json is
+// imported, and that file's (under the import's ownership check) before. It takes
+// no lock and creates nothing, so it is advisory: Admit decides.
+func (l *Ledger) DailyUsed(now time.Time) (int, error) {
+	st, err := l.read()
+	if err != nil {
+		return 0, err
+	}
+	if st.Quota.Imported {
+		return st.Quota.UsedOn(now), nil
+	}
+	return importCount(l.store, now)
 }
 
 // Used returns how many launches were recorded on now's local day. It reads

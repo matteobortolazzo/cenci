@@ -31,51 +31,89 @@ func stubRunFn(t *testing.T, fn func(run.Opts, run.Controller) error) {
 	t.Cleanup(func() { runFn = restore })
 }
 
-// useQuotaDir points the daily-quota seam (#1566) at a fresh capacity directory
-// owned by this test and returns a handle over the same directory, for seeding
-// launches and asserting the persisted count. The seam is restored on cleanup.
-func useQuotaDir(t *testing.T) *capacity.DailyQuota {
+// openWindow asks c for the launch's window, as run.Run does. spawnTracker writes
+// the launch mark there, so a stub that expects its launch to be charged calls it.
+func openWindow(o run.Opts, c run.Controller) error {
+	return c.NewWindow(o.TmuxSocket, o.Session, o.WindowTicket+"-implement", "cmd")
+}
+
+// useQuotaDir points the ledger seam, which holds the slots and the daily quota
+// (#2052), at a fresh capacity directory owned by this test and returns that
+// ledger. Its clock is fixed at capacityNow.
+func useQuotaDir(t *testing.T) *capacity.Ledger {
 	t.Helper()
-	q, _ := useQuotaDirPath(t)
-	return q
+	l, _ := useQuotaDirPath(t)
+	return l
 }
 
 // useQuotaDirPath is useQuotaDir that also returns the capacity directory, for a
-// test that plants or inspects files in it. The parent is chmod 0700, so the
-// store's own directory checks pass whatever the umask: a test that expects an
-// untrusted-store error then gets it for the reason it set up, not by accident.
-func useQuotaDirPath(t *testing.T) (*capacity.DailyQuota, string) {
+// test that plants or inspects files in it.
+func useQuotaDirPath(t *testing.T) (*capacity.Ledger, string) {
 	t.Helper()
-	root := t.TempDir()
-	if err := os.Chmod(root, 0o700); err != nil {
-		t.Fatalf("securing the quota root: %v", err)
-	}
-	dir := filepath.Join(root, "capacity")
+	return useQuotaDirClock(t, func() time.Time { return capacityNow })
+}
+
+// useQuotaDirClock is useQuotaDirPath with the ledger's clock given: the quota
+// pre-check uses the pass's time and Admit the ledger's own, so they must agree.
+// ledgerRoot secures the parent, so an untrusted-store error comes only from what
+// a test set up.
+func useQuotaDirClock(t *testing.T, now func() time.Time) (*capacity.Ledger, string) {
+	t.Helper()
+	_, dir := ledgerRoot(t)
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatalf("creating the capacity directory: %v", err)
 	}
-	pointQuotaSeam(t, dir)
-	return capacity.NewDailyQuota(dir), dir
+	l := capacity.NewLedger(dir, capacity.Options{Now: now, LockTimeout: 200 * time.Millisecond})
+	setLedgerSeam(t, func() capacityLedger { return l })
+	return l, dir
 }
 
-// pointQuotaSeam points dailyQuotaFn at dir for one test and returns a counter
-// of how many times a pass asked for the counter, so a test can prove a pass
-// with the quota off never touched the store at all.
+// quotaReadLedger counts the daily-quota reads of a pass.
+type quotaReadLedger struct {
+	*capacity.Ledger
+	reads *int
+}
+
+func (q quotaReadLedger) DailyUsed(now time.Time) (int, error) {
+	*q.reads++
+	return q.Ledger.DailyUsed(now)
+}
+
+// pointQuotaSeam points the ledger seam at dir for one test and returns a counter
+// of the daily-quota reads, so a test can prove a pass with the quota off made
+// none.
 func pointQuotaSeam(t *testing.T, dir string) *int {
 	t.Helper()
-	calls := new(int)
-	prev := dailyQuotaFn
-	dailyQuotaFn = func() *capacity.DailyQuota {
-		*calls++
-		return capacity.NewDailyQuota(dir)
+	l := quotaReadLedger{reads: new(int), Ledger: capacity.NewLedger(dir, capacity.Options{Now: func() time.Time { return capacityNow }})}
+	setLedgerSeam(t, func() capacityLedger { return l })
+	return l.reads
+}
+
+// seedQuota puts n launches of now's local day in l's daily-quota.json, the count
+// the ledger imports.
+func seedQuota(t *testing.T, l *capacity.Ledger, now time.Time, n int) {
+	t.Helper()
+	if err := capacity.NewDailyQuota(filepath.Dir(l.Path())).RecordN(now, n); err != nil {
+		t.Fatalf("seeding the quota: %v", err)
 	}
-	// Launches whose record failed are carried in memory (#1572): one test's
-	// pending launches must never reach the next, so the seam's cleanup drops them.
-	t.Cleanup(func() {
-		dailyQuotaFn = prev
-		resetPendingLaunches()
-	})
-	return calls
+}
+
+// dirContents is every file of dir with its bytes.
+func dirContents(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("reading %s: %v", dir, err)
+	}
+	out := map[string]string{}
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[e.Name()] = string(data)
+	}
+	return out
 }
 
 // readOnlyQuotaDir makes the capacity directory unwritable (0500) while leaving
@@ -103,9 +141,9 @@ func readOnlyQuotaDir(t *testing.T, dir string) (restore func()) {
 
 // quotaUsed reads the persisted launch count on now's local day, failing the
 // test when the store cannot be read.
-func quotaUsed(t *testing.T, q *capacity.DailyQuota, now time.Time) int {
+func quotaUsed(t *testing.T, q *capacity.Ledger, now time.Time) int {
 	t.Helper()
-	used, err := q.Peek(now)
+	used, err := q.DailyUsed(now)
 	if err != nil {
 		t.Fatalf("reading the persisted daily quota: %v", err)
 	}
@@ -115,7 +153,7 @@ func quotaUsed(t *testing.T, q *capacity.DailyQuota, now time.Time) int {
 // quotaUsedToday is quotaUsed for a RunOnce pass, which reads time.Now(): it
 // sums today's and yesterday's counts, so a test that straddles local midnight
 // stays deterministic (the store starts empty, so only one day can be non-zero).
-func quotaUsedToday(t *testing.T, q *capacity.DailyQuota) int {
+func quotaUsedToday(t *testing.T, q *capacity.Ledger) int {
 	t.Helper()
 	now := time.Now()
 	return quotaUsed(t, q, now) + quotaUsed(t, q, now.Add(-24*time.Hour))
@@ -218,7 +256,7 @@ func TestBuildBudgetProviderOpenCodeFallsBackToUnlimited(t *testing.T) {
 }
 
 func TestApplyDispatchClaimsWorkingLabelAfterSpawn(t *testing.T) {
-	stubRunFn(t, func(run.Opts, run.Controller) error { return nil })
+	stubRunFn(t, openWindow)
 
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
 	mut := &fakeMutator{}
@@ -255,23 +293,25 @@ func TestApplyDispatchDryRunSkipsClaim(t *testing.T) {
 
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
 	mut := &fakeMutator{}
-	q := useQuotaDir(t)
-	if err := q.Record(now); err != nil {
-		t.Fatalf("seeding the quota: %v", err)
-	}
+	q, dir := useQuotaDirPath(t)
+	seedQuota(t, q, now, 1)
+	before := dirContents(t, dir)
 	cfg := testConfig()
-	cfg.DailyQuota = quotaPtr(2)
+	cfg.DailyQuota = quotaPtr(1)
 
 	decisions, err := applyDispatch(cfg, dispatchableDeps(now), fakeController{}, mut, true, nil)
 	if err != nil {
 		t.Fatalf("dry-run returned unexpected error: %v", err)
 	}
 
+	// The skip proves the count was read; the bytes prove nothing was written or
+	// imported (no ledger.json appears).
+	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, "daily quota reached", ""}})
+	if after := dirContents(t, dir); !reflect.DeepEqual(before, after) {
+		t.Errorf("a dry run changed the capacity directory:\n before %v\n after  %v", before, after)
+	}
 	if len(mut.labelEdits) != 0 {
 		t.Errorf("dry-run must not claim, got %+v", mut.labelEdits)
-	}
-	if got := quotaUsed(t, q, now); got != 1 {
-		t.Errorf("persisted daily quota = %d, want 1 unchanged (dry-run must not consume quota)", got)
 	}
 	if countSpawned(decisions) != 0 {
 		t.Errorf("dry-run reported %d spawned decisions, want 0", countSpawned(decisions))
@@ -325,7 +365,7 @@ func TestApplyDispatchNoClaimOnSpawnFailure(t *testing.T) {
 }
 
 func TestApplyDispatchClaimFailureLogsAndContinues(t *testing.T) {
-	stubRunFn(t, func(run.Opts, run.Controller) error { return nil })
+	stubRunFn(t, openWindow)
 
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
 	mut := &failingMutator{}
@@ -510,9 +550,9 @@ func (m *orderRecordingMutator) EnsureLabels(string, []string) error { return ni
 // quota records one launch exactly as an ordinary dispatch would.
 func TestApplyDispatchResumeSwapsLabelBeforeSpawn(t *testing.T) {
 	mut := &orderRecordingMutator{}
-	stubRunFn(t, func(run.Opts, run.Controller) error {
+	stubRunFn(t, func(o run.Opts, c run.Controller) error {
 		mut.callOrder = append(mut.callOrder, "spawn")
-		return nil
+		return openWindow(o, c)
 	})
 
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
@@ -611,7 +651,10 @@ func TestApplyDispatchResumeSpawnFailureAfterGoodSwapDoesNotDoubleEdit(t *testin
 // interrupted-resume recovery is the backstop if the session turns out to be
 // dead.
 func TestApplyDispatchResumeSpawnFailureWithErrWindowSpawned_RetainsWorkingNoRollback(t *testing.T) {
-	stubRunFn(t, func(run.Opts, run.Controller) error {
+	stubRunFn(t, func(o run.Opts, c run.Controller) error {
+		if err := openWindow(o, c); err != nil {
+			return err
+		}
 		return fmt.Errorf("setting automatic-rename off: %w", run.ErrWindowSpawned)
 	})
 
@@ -631,8 +674,8 @@ func TestApplyDispatchResumeSpawnFailureWithErrWindowSpawned_RetainsWorkingNoRol
 	if !containsStr(claim.add, labelWorking) || !containsStr(claim.remove, labelInputNeeded) {
 		t.Errorf("unexpected edit: %+v, want the claim swap retained (add=[%s] remove=[%s])", claim, labelWorking, labelInputNeeded)
 	}
-	if got := quotaUsed(t, q, now); got != 0 {
-		t.Errorf("persisted daily quota = %d, want 0 (a failed spawn must not consume quota even when Working is retained)", got)
+	if got := quotaUsed(t, q, now); got != 1 {
+		t.Errorf("persisted daily quota = %d, want 1 (a window was created, so the launch is charged)", got)
 	}
 }
 
@@ -2981,9 +3024,9 @@ esac
 func recordSpawns(t *testing.T) *[]string {
 	t.Helper()
 	var spawned []string
-	stubRunFn(t, func(o run.Opts, _ run.Controller) error {
+	stubRunFn(t, func(o run.Opts, c run.Controller) error {
 		spawned = append(spawned, o.WindowTicket)
-		return nil
+		return openWindow(o, c)
 	})
 	return &spawned
 }
@@ -3475,14 +3518,14 @@ func TestApplyDispatch_ClearsRecordedLaunchBeforeSpawn(t *testing.T) {
 			mut := &orderRecordingMutator{}
 			recordClearLaunch(t, mut)
 			var sessionAtSpawn map[string]string
-			stubRunFn(t, func(run.Opts, run.Controller) error {
+			stubRunFn(t, func(o run.Opts, c run.Controller) error {
 				mut.callOrder = append(mut.callOrder, "spawn")
 				s, err := pipeline.GetArtifacts(pipeline.ArtifactOpts{ID: "42", RepoRoot: dir})
 				if err != nil {
 					t.Errorf("reading state at spawn: %v", err)
 				}
 				sessionAtSpawn = s.Session
-				return nil
+				return openWindow(o, c)
 			})
 
 			q := useQuotaDir(t)
@@ -3601,7 +3644,7 @@ func TestApplyDispatch_FifoStateFile_SkipsTheTicketWithoutBlockingThePass(t *tes
 func TestApplyDispatch_MissingStateFile_StillSpawnsAndCreatesNothing(t *testing.T) {
 	dir := t.TempDir()
 	spawned := 0
-	stubRunFn(t, func(run.Opts, run.Controller) error { spawned++; return nil })
+	stubRunFn(t, func(o run.Opts, c run.Controller) error { spawned++; return openWindow(o, c) })
 
 	q := useQuotaDir(t)
 	now := time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC)
@@ -3814,12 +3857,8 @@ func withMilestoneFilter(cfg Config, milestones ...int) Config {
 func TestRunOnce_FilterExcludedIssue_NoSpawnNoClaimNoCommentNoQuota(t *testing.T) {
 	cfg := withQuota(withMilestoneFilter(setupFilterPass(t, watch.StateSnapshot{}, filterPassIssue{number: 42, milestone: 7}), 3))
 	failOnSpawn(t)
-	q := useQuotaDir(t)
-	for range 2 {
-		if err := q.Record(time.Now()); err != nil {
-			t.Fatalf("seeding the quota: %v", err)
-		}
-	}
+	q, _ := useQuotaDirClock(t, time.Now)
+	seedQuota(t, q, time.Now(), 2)
 
 	mut := &fakeMutator{}
 	var buf bytes.Buffer
@@ -3848,7 +3887,7 @@ func TestRunOnce_FilterCapOfOne_IncludedIssueTakesTheSlot(t *testing.T) {
 	cfg = withQuota(withMilestoneFilter(cfg, 3))
 	cfg.ConcurrencyCap = 1
 	spawned := recordSpawns(t)
-	q := useQuotaDir(t)
+	q, _ := useQuotaDirClock(t, time.Now)
 
 	mut := &fakeMutator{}
 	decisions, err := RunOnce(cfg, fakeController{}, mut, false, io.Discard)
@@ -4027,9 +4066,9 @@ func plannedAcross(now time.Time, rts ...repoTicket) dispatchDeps {
 func captureSpawns(t *testing.T) *[]run.Opts {
 	t.Helper()
 	var got []run.Opts
-	stubRunFn(t, func(o run.Opts, _ run.Controller) error {
+	stubRunFn(t, func(o run.Opts, c run.Controller) error {
 		got = append(got, o)
-		return nil
+		return openWindow(o, c)
 	})
 	return &got
 }
@@ -4166,7 +4205,7 @@ func TestApplyDispatch_NoPhantomCapacity(t *testing.T) {
 	}
 	t.Run("daily quota records only actual spawns", func(t *testing.T) {
 		spawns := captureSpawns(t)
-		q := useQuotaDir(t)
+		q, _ := useQuotaDirClock(t, time.Now)
 		cfg := testConfig()
 		cfg.DailyQuota = quotaPtr(1)
 		cfg.Repos = []RepoConfig{{Repo: "o/bad", Session: "ghost"}, {Repo: "o/good", Session: "good-work"}}
@@ -4340,10 +4379,11 @@ func localAt(year int, month time.Month, day, hour, minute int) time.Time {
 
 // With the default config -- no dailyQuota -- 25 sequential launches across a
 // local midnight all dispatch, none logs "daily quota reached", and the quota
-// store is never even opened.
+// count is never even read.
 func TestApplyDispatch_DefaultConfigLaunchesPastTwentyAcrossMidnight(t *testing.T) {
 	spawns := recordSpawns(t)
-	calls := pointQuotaSeam(t, filepath.Join(t.TempDir(), "capacity"))
+	_, dir := ledgerRoot(t)
+	calls := pointQuotaSeam(t, dir)
 	cfg := DefaultConfig()
 	cfg.Repos = []RepoConfig{{Repo: "o/r", Session: "test-session"}}
 
@@ -4377,15 +4417,12 @@ func TestApplyDispatch_DefaultConfigLaunchesPastTwentyAcrossMidnight(t *testing.
 // skips with "daily quota reached" and a pass at 00:00 on D+1 admits; the count
 // then restarts from the new day's single launch.
 func TestApplyDispatch_DailyQuotaResetsAtLocalMidnight(t *testing.T) {
-	q := useQuotaDir(t)
-	spawns := recordSpawns(t)
 	before := localAt(2026, time.July, 10, 23, 59)
 	after := localAt(2026, time.July, 11, 0, 0)
-	for range 2 {
-		if err := q.Record(before); err != nil {
-			t.Fatalf("seeding the quota: %v", err)
-		}
-	}
+	clock := before
+	q, _ := useQuotaDirClock(t, func() time.Time { return clock })
+	spawns := recordSpawns(t)
+	seedQuota(t, q, before, 2)
 	cfg := dispatchTestConfig()
 	cfg.DailyQuota = quotaPtr(2)
 
@@ -4398,6 +4435,7 @@ func TestApplyDispatch_DailyQuotaResetsAtLocalMidnight(t *testing.T) {
 		t.Fatalf("spawned %v at 23:59 with the quota used up", *spawns)
 	}
 
+	clock = after
 	decisions, err = applyDispatch(cfg, dispatchableDeps(after), fakeController{}, &fakeMutator{}, false, io.Discard)
 	if err != nil {
 		t.Fatalf("pass at 00:00: %v", err)
@@ -4414,9 +4452,9 @@ func TestApplyDispatch_DailyQuotaResetsAtLocalMidnight(t *testing.T) {
 // A quota of N counts across passes: the persisted count, not a per-pass
 // tally, decides, so a later pass sees the launches an earlier one recorded.
 func TestApplyDispatch_DailyQuotaCountsAcrossPasses(t *testing.T) {
-	q := useQuotaDir(t)
-	spawns := recordSpawns(t)
 	now := localAt(2026, time.July, 10, 12, 0)
+	q, _ := useQuotaDirClock(t, func() time.Time { return now })
+	spawns := recordSpawns(t)
 	cfg := dispatchTestConfig()
 	cfg.DailyQuota = quotaPtr(2)
 
@@ -4454,12 +4492,15 @@ func TestApplyDispatch_DailyQuotaZeroPausesEveryDispatch(t *testing.T) {
 	if got := quotaUsed(t, q, now); got != 0 {
 		t.Errorf("used = %d, want 0", got)
 	}
+	if got := heldEntries(t, q); len(got) != 0 {
+		t.Errorf("the ledger holds %+v, want no entry", got)
+	}
 }
 
-// With the quota off, a corrupt state file neither blocks dispatch nor is read
-// or rewritten: the seam is never called and the bytes stay exactly as planted.
+// With the quota off, a corrupt state file neither blocks dispatch nor is read,
+// imported or rewritten: the count is never read and the bytes stay as planted.
 func TestApplyDispatch_CorruptQuotaFileIsLeftAloneWhileQuotaOff(t *testing.T) {
-	_, dir := useQuotaDirPath(t)
+	l, dir := useQuotaDirPath(t)
 	calls := pointQuotaSeam(t, dir)
 	garbage := []byte("{ definitely not a quota file")
 	path := filepath.Join(dir, quotaFileName)
@@ -4482,8 +4523,8 @@ func TestApplyDispatch_CorruptQuotaFileIsLeftAloneWhileQuotaOff(t *testing.T) {
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, garbage) {
 		t.Errorf("state file = %q (err %v), want it untouched", got, err)
 	}
-	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
-		t.Errorf("capacity directory holds %d entries, want only the planted file", len(entries))
+	if snap, err := l.Peek(); err != nil || snap.Quota.Imported {
+		t.Errorf("ledger quota = %+v (err %v), want nothing imported", snap.Quota, err)
 	}
 	if strings.Contains(buf.String(), "daily quota") {
 		t.Errorf("a pass with the quota off must log nothing about it:\n%s", buf.String())
@@ -4506,6 +4547,17 @@ func TestApplyDispatch_UnreadableQuotaStateBlocksDispatchAndWritesNothing(t *tes
 			plant: func(t *testing.T) (string, []string) {
 				_, dir := useQuotaDirPath(t)
 				file := filepath.Join(dir, quotaFileName)
+				if err := os.WriteFile(file, []byte("{nope"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return dir, []string{file}
+			},
+		},
+		{
+			name: "corrupt ledger", want: capacity.ErrCorrupt,
+			plant: func(t *testing.T) (string, []string) {
+				_, dir := useQuotaDirPath(t)
+				file := filepath.Join(dir, "ledger.json")
 				if err := os.WriteFile(file, []byte("{nope"), 0o600); err != nil {
 					t.Fatal(err)
 				}
@@ -4627,84 +4679,21 @@ func TestApplyDispatchDryRun_UnreadableQuotaStateIsReported(t *testing.T) {
 	}
 }
 
-// A launch that cannot be recorded after a successful spawn is logged, not
-// returned (RunLoop treats a returned error as fatal), keeps the Spawned fact,
-// and makes the next pass fail closed on the now-corrupt file.
-func TestApplyDispatch_FailedQuotaRecordIsLoggedNotReturned(t *testing.T) {
-	_, dir := useQuotaDirPath(t)
-	file := filepath.Join(dir, quotaFileName)
-	spawns := 0
-	stubRunFn(t, func(run.Opts, run.Controller) error {
-		spawns++
-		// The file breaks between the pass's read and the launch's record.
-		return os.WriteFile(file, []byte("{broken mid-pass"), 0o600)
-	})
-	cfg := dispatchTestConfig()
-	cfg.DailyQuota = quotaPtr(5)
-	now := localAt(2026, time.July, 10, 12, 0)
+// A reservation that cannot be written launches nothing and names the reason on
+// the ticket's skip line (#2052).
+func TestApplyDispatch_UnwritableReservationSpawnsNothing(t *testing.T) {
+	l, dir := useQuotaDirPath(t)
+	now := capacityNow
+	seedQuota(t, l, now, 1) // also creates the store's lock file
+	readOnlyQuotaDir(t, dir)
+	failOnSpawn(t)
 
-	var buf bytes.Buffer
-	decisions, err := applyDispatch(cfg, dispatchableDeps(now), fakeController{}, &fakeMutator{}, false, &buf)
-	if err != nil {
-		t.Fatalf("applyDispatch returned %v, want the record failure logged only", err)
-	}
-	if countSpawned(decisions) != 1 {
-		t.Errorf("decisions = %+v, want the launch still reported as spawned", decisions)
-	}
-	if want := "dispatch: #42 recording daily quota launch failed: " + capacity.ErrCorrupt.Error(); !strings.Contains(buf.String(), want) {
-		t.Errorf("log lacks %q:\n%s", want, buf.String())
-	}
-	if got, _ := os.ReadFile(file); string(got) != "{broken mid-pass" {
-		t.Errorf("a failed record rewrote the corrupt file: %q", got)
-	}
+	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(now), false)
 
-	buf.Reset()
-	next, err := applyDispatch(cfg, dispatchableDeps(now.Add(time.Minute)), fakeController{}, &fakeMutator{}, false, &buf)
-	if err != nil {
-		t.Fatalf("next pass: %v", err)
-	}
-	assertDecisions(t, next, []wantDecision{{42, ActionSkip, "daily quota state unreadable: " + capacity.ErrCorrupt.Error(), ""}})
-	if spawns != 1 {
-		t.Errorf("spawns = %d, want the broken file to hold the next pass", spawns)
-	}
-	// The hold is the flush of the one unrecorded launch failing (#1572): it is
-	// logged once, as the pending line, and the corrupt bytes stay untouched.
-	if want := pendingLine(1, capacity.ErrCorrupt.Error()); strings.Count(buf.String(), want) != 1 {
-		t.Errorf("log must carry %q exactly once:\n%s", want, buf.String())
-	}
-	assertSkipLine(t, buf.String(), 42, "daily quota state unreadable: "+capacity.ErrCorrupt.Error())
-	if got, _ := os.ReadFile(file); string(got) != "{broken mid-pass" {
-		t.Errorf("the next pass rewrote the corrupt file: %q", got)
-	}
-	assertPending(t, now, 1)
+	reason := "capacity ledger unreadable: " + l.Path() + ": " + capacity.ErrIO.Error()
+	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, reason, ""}})
+	assertSkipLine(t, log, 42, reason)
 }
-
-// -- #1572: launches whose record failed are carried and flushed ---------------
-
-// pendingFixture is the shared setup for the pending-launch tests: a capacity
-// directory holding `used: 1` for the pass's local day, made read-only so the
-// next record fails with ErrIO while the file stays valid and readable.
-type pendingFixture struct {
-	q   *capacity.DailyQuota
-	dir string
-	now time.Time
-	// restore gives the capacity directory its write access back mid-test.
-	restore func()
-}
-
-func newPendingFixture(t *testing.T) pendingFixture {
-	t.Helper()
-	q, dir := useQuotaDirPath(t)
-	now := localAt(2026, time.July, 10, 12, 0)
-	if err := q.Record(now); err != nil {
-		t.Fatalf("seeding the quota: %v", err)
-	}
-	return pendingFixture{q: q, dir: dir, now: now, restore: readOnlyQuotaDir(t, dir)}
-}
-
-// ioReason is the path-free text of the store's write failure under a read-only
-// capacity directory, which is what a failed record and a failed flush carry.
-var ioReason = capacity.ErrIO.Error()
 
 // quotaPass runs one applyDispatch pass with the given daily quota (nil is the
 // quota off) and returns its decisions and log.
@@ -4718,24 +4707,6 @@ func quotaPass(t *testing.T, limit *int, deps dispatchDeps, dryRun bool) ([]Deci
 		t.Fatalf("applyDispatch returned %v, want failures logged only", err)
 	}
 	return decisions, buf.String()
-}
-
-// spawnsReadingQuota swaps runFn for a stub that records the persisted count on
-// the local day *at as each spawn happens, so a test sees what the pass's gate
-// read just before it admitted the launch.
-func spawnsReadingQuota(t *testing.T, q *capacity.DailyQuota, at *time.Time) *[]int {
-	t.Helper()
-	var seen []int
-	stubRunFn(t, func(run.Opts, run.Controller) error {
-		seen = append(seen, quotaUsed(t, q, *at))
-		return nil
-	})
-	return &seen
-}
-
-// pendingLine is the once-per-pass log line a failed flush produces.
-func pendingLine(n int, reason string) string {
-	return fmt.Sprintf("dispatch: daily quota: %d unrecorded launch(es) pending: %s\n", n, reason)
 }
 
 // assertSkipLine checks that the log carries ticket number's skip line with
@@ -4759,403 +4730,6 @@ func assertSkipLine(t *testing.T, log string, number int, reason string) {
 	if !found {
 		t.Errorf("log lacks the skip line %q:\n%s", want, log)
 	}
-}
-
-// assertPending checks the in-memory pending count and, when it is non-zero,
-// that it is tagged with at's local day.
-func assertPending(t *testing.T, at time.Time, n int) {
-	t.Helper()
-	day, got := pendingLaunchState()
-	if got != n {
-		t.Errorf("pending launches = %d, want %d", got, n)
-	}
-	if n > 0 && day != at.Format("2006-01-02") {
-		t.Errorf("pending day = %q, want %q", day, at.Format("2006-01-02"))
-	}
-}
-
-// A launch whose record fails on a valid state file is logged, not returned,
-// still reported as spawned; the next real pass, while recording still fails,
-// skips every candidate with the flush error as the reason, spawns nothing and
-// logs the pending line once.
-func TestApplyDispatch_FailedRecordOnValidFileHoldsTheNextPassClosed(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-
-	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	if countSpawned(decisions) != 1 || len(*seen) != 1 {
-		t.Fatalf("pass 1: decisions = %+v, spawns = %d, want one launch reported as spawned", decisions, len(*seen))
-	}
-	if want := "dispatch: #42 recording daily quota launch failed: " + ioReason; !strings.Contains(log, want) {
-		t.Errorf("pass 1 log lacks %q:\n%s", want, log)
-	}
-	assertPending(t, f.now, 1)
-
-	decisions, log = quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(time.Minute)), false)
-	reason := "daily quota state unreadable: " + ioReason
-	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, reason, ""}})
-	assertSkipLine(t, log, 42, reason)
-	if want := pendingLine(1, ioReason); strings.Count(log, want) != 1 {
-		t.Errorf("pass 2 log must carry %q exactly once:\n%s", want, log)
-	}
-	if strings.Contains(log, "dispatch: daily quota state unreadable") {
-		t.Errorf("a failed flush must not also log the ordinary unreadable line:\n%s", log)
-	}
-	if len(*seen) != 1 {
-		t.Errorf("spawns = %d, want the failed flush to hold the pass", len(*seen))
-	}
-	if got := quotaUsed(t, f.q, f.now); got != 1 {
-		t.Errorf("persisted used = %d, want 1 (nothing could be written)", got)
-	}
-	assertPending(t, f.now, 1)
-}
-
-// Once the store is writable again, the next real pass persists the pending
-// launch (1 + 1 = 2) before it decides, clears the pending count and dispatches
-// a candidate, because 2 < 5.
-func TestApplyDispatch_RecoveryPersistsThePendingLaunchBeforeDeciding(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-
-	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(time.Minute)), false)
-
-	assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
-	if want := []int{1, 2}; !reflect.DeepEqual(*seen, want) {
-		t.Errorf("persisted count at each spawn = %v, want %v (the flush lands before the recovery pass decides)", *seen, want)
-	}
-	assertPending(t, f.now, 0)
-	if got := quotaUsed(t, f.q, f.now); got != 3 {
-		t.Errorf("persisted used = %d, want 3 (1 seeded + 1 flushed + the recovery launch)", got)
-	}
-	if strings.Contains(log, "unrecorded launch") {
-		t.Errorf("a successful flush logs nothing:\n%s", log)
-	}
-}
-
-// With dailyQuota 2, `used: 1` persisted and 1 pending launch, the first pass
-// after recovery persists 2 and skips every candidate with "daily quota reached".
-func TestApplyDispatch_RecoveredPendingLaunchCanReachTheLimit(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(2), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-	failOnSpawn(t)
-
-	decisions, log := quotaPass(t, quotaPtr(2), dispatchableDeps(f.now.Add(time.Minute)), false)
-
-	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, "daily quota reached", ""}})
-	assertSkipLine(t, log, 42, "daily quota reached")
-	if got := quotaUsed(t, f.q, f.now); got != 2 {
-		t.Errorf("persisted used = %d, want 2 (the pending launch is recorded)", got)
-	}
-	assertPending(t, f.now, 0)
-	if len(*seen) != 1 {
-		t.Errorf("spawns = %d, want only the first pass's launch", len(*seen))
-	}
-}
-
-// Two successful spawns in one pass whose records both fail leave 2 pending
-// launches; after recovery the persisted count rises by exactly 2, even in a
-// pass with nothing to dispatch.
-func TestApplyDispatch_TwoFailedRecordsAreFlushedAsOneBatchOfTwo(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-
-	decisions, log := quotaPass(t, quotaPtr(10), plannedAcross(f.now, repoTicket{"o/r", 42}, repoTicket{"o/r", 43}), false)
-	if countSpawned(decisions) != 2 || len(*seen) != 2 {
-		t.Fatalf("decisions = %+v, spawns = %d, want both tickets spawned", decisions, len(*seen))
-	}
-	for _, n := range []int{42, 43} {
-		if want := fmt.Sprintf("dispatch: #%d recording daily quota launch failed: %s", n, ioReason); !strings.Contains(log, want) {
-			t.Errorf("log lacks %q:\n%s", want, log)
-		}
-	}
-	assertPending(t, f.now, 2)
-	f.restore()
-
-	decisions, _ = quotaPass(t, quotaPtr(10), plannedAcross(f.now.Add(time.Minute)), false)
-
-	if len(decisions) != 0 {
-		t.Fatalf("decisions = %+v, want a pass with no candidate", decisions)
-	}
-	if got := quotaUsed(t, f.q, f.now); got != 3 {
-		t.Errorf("persisted used = %d, want 3 (1 seeded + exactly the 2 pending launches)", got)
-	}
-	assertPending(t, f.now, 0)
-}
-
-// A dry run with launches pending for today writes nothing -- not the bytes, not
-// the modification time, not a stray file -- skips every candidate with the fixed
-// reason, logs once, and leaves the pending count alone.
-func TestApplyDispatchDryRun_PendingLaunchHoldsAndWritesNothing(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	// Writable again, so a dry run that wrongly flushed would succeed and show.
-	f.restore()
-	file := filepath.Join(f.dir, quotaFileName)
-	beforeBytes, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeInfo, err := os.Stat(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	beforeEntries, _ := os.ReadDir(f.dir)
-	failOnSpawn(t)
-
-	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(time.Minute)), true)
-
-	reason := "daily quota state unreadable: unrecorded launch pending"
-	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, reason, ""}})
-	assertSkipLine(t, log, 42, reason)
-	if want := "dispatch: daily quota: 1 unrecorded launch(es) pending (dry run, not recorded)\n"; strings.Count(log, want) != 1 {
-		t.Errorf("log must carry %q exactly once:\n%s", want, log)
-	}
-	afterBytes, _ := os.ReadFile(file)
-	afterInfo, err := os.Stat(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !bytes.Equal(beforeBytes, afterBytes) || !afterInfo.ModTime().Equal(beforeInfo.ModTime()) {
-		t.Errorf("a dry run wrote the quota file: %q -> %q", beforeBytes, afterBytes)
-	}
-	if afterEntries, _ := os.ReadDir(f.dir); len(afterEntries) != len(beforeEntries) {
-		t.Errorf("a dry run changed the capacity directory: %d -> %d entries", len(beforeEntries), len(afterEntries))
-	}
-	assertPending(t, f.now, 1)
-}
-
-// A dry run on a later local day does not count the earlier day's pending
-// launches and does not drop them either: it reads, holds nothing and changes
-// no state.
-func TestApplyDispatchDryRun_EarlierDaysPendingLaunchesAreIgnoredAndKept(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-	failOnSpawn(t)
-
-	nextDay := f.now.Add(24 * time.Hour)
-	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(nextDay), true)
-
-	if len(decisions) != 1 || decisions[0].Action != ActionDispatch {
-		t.Errorf("decisions = %+v, want the candidate admitted (nothing is pending for this day)", decisions)
-	}
-	if strings.Contains(log, "unrecorded launch") {
-		t.Errorf("an earlier day's pending launch must not be reported:\n%s", log)
-	}
-	assertPending(t, f.now, 1)
-}
-
-// With the quota off and launches pending, a real pass never asks for the
-// counter (call count 0), dispatches normally and leaves the pending count
-// alone; once the quota is set again on the same local day the next real pass
-// flushes it.
-func TestApplyDispatch_QuotaOffNeverTouchesPendingLaunchesAndSettingItAgainFlushes(t *testing.T) {
-	f := newPendingFixture(t)
-	calls := pointQuotaSeam(t, f.dir)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-
-	before := *calls
-	decisions, log := quotaPass(t, nil, dispatchableDeps(f.now.Add(time.Minute)), false)
-
-	assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
-	if *calls != before {
-		t.Errorf("the quota seam was called %d times with the quota off, want 0", *calls-before)
-	}
-	if strings.Contains(log, "daily quota") {
-		t.Errorf("a pass with the quota off must log nothing about it:\n%s", log)
-	}
-	assertPending(t, f.now, 1)
-
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(2*time.Minute)), false)
-
-	// Pass 1 saw the seeded 1, the quota-off pass flushed nothing (still 1), and
-	// the pass that set the quota again flushed the pending launch first (2).
-	if want := []int{1, 1, 2}; !reflect.DeepEqual(*seen, want) {
-		t.Errorf("persisted count at each spawn = %v, want %v", *seen, want)
-	}
-	assertPending(t, f.now, 0)
-}
-
-// A launch pending on local day D is discarded at the first real pass on D+1:
-// nothing is written for it, the gate reads D+1's own count (so a quota of 1
-// still admits), and the pending count is 0 afterwards.
-func TestApplyDispatch_PendingLaunchFromAnEarlierDayIsDiscarded(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-
-	nextDay := f.now.Add(24 * time.Hour)
-	at = nextDay
-	decisions, log := quotaPass(t, quotaPtr(1), dispatchableDeps(nextDay), false)
-
-	assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
-	if want := []int{1, 0}; !reflect.DeepEqual(*seen, want) {
-		t.Errorf("persisted count at each spawn = %v, want %v (the earlier day's launch is not carried onto the new day)", *seen, want)
-	}
-	if strings.Contains(log, "unrecorded launch") {
-		t.Errorf("a discarded launch logs nothing:\n%s", log)
-	}
-	assertPending(t, nextDay, 0)
-	if got := quotaUsed(t, f.q, nextDay); got != 1 {
-		t.Errorf("used on the new day = %d, want 1 (only the new day's own launch)", got)
-	}
-}
-
-// The flush succeeds but the Used read that follows fails: the pass skips every
-// candidate with the ordinary unreadable reason, and the flushed launch stays
-// persisted.
-func TestApplyDispatch_FlushThenUnreadableReadStaysClosedAndKeepsTheFlush(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-
-	readReason := capacity.ErrLockUnavailable.Error()
-	persistedAtRead := -1
-	prev := readDailyQuotaFn
-	readDailyQuotaFn = func(_ *capacity.DailyQuota, _ time.Time, _ bool, out io.Writer) DailyQuotaState {
-		persistedAtRead = quotaUsed(t, f.q, f.now)
-		logf(out, "dispatch: daily quota state unreadable: %s\n", readReason)
-		return DailyQuotaState{Unreadable: readReason}
-	}
-	t.Cleanup(func() { readDailyQuotaFn = prev })
-	failOnSpawn(t)
-
-	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(time.Minute)), false)
-
-	reason := "daily quota state unreadable: " + readReason
-	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, reason, ""}})
-	assertSkipLine(t, log, 42, reason)
-	if persistedAtRead != 2 {
-		t.Errorf("persisted count when the read ran = %d, want 2 (the flush lands first)", persistedAtRead)
-	}
-	if got := quotaUsed(t, f.q, f.now); got != 2 {
-		t.Errorf("persisted used = %d, want 2 (the flushed launch stays persisted)", got)
-	}
-	if strings.Contains(log, "unrecorded launch") {
-		t.Errorf("the flush succeeded, so the pass must not log a pending line:\n%s", log)
-	}
-	assertPending(t, f.now, 0)
-}
-
-// A lock timeout on the flush fails the pass closed with the lock reason; the
-// next pass with the lock free flushes the same pending launch and resumes. The
-// held lock makes this one test wait out the store's own 3s lock timeout.
-func TestApplyDispatch_FlushLockTimeoutFailsClosedThenRecovers(t *testing.T) {
-	f := newPendingFixture(t)
-	at := f.now
-	seen := spawnsReadingQuota(t, f.q, &at)
-	quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-	assertPending(t, f.now, 1)
-	f.restore()
-
-	var decisions []Decision
-	var log string
-	err := capacity.NewStore(f.dir).WithLock(func() error {
-		decisions, log = quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(time.Minute)), false)
-		return nil
-	})
-	if err != nil {
-		t.Fatalf("taking the capacity lock: %v", err)
-	}
-
-	lockReason := capacity.ErrLockUnavailable.Error()
-	reason := "daily quota state unreadable: " + lockReason
-	assertDecisions(t, decisions, []wantDecision{{42, ActionSkip, reason, ""}})
-	assertSkipLine(t, log, 42, reason)
-	if want := pendingLine(1, lockReason); strings.Count(log, want) != 1 {
-		t.Errorf("log must carry %q exactly once:\n%s", want, log)
-	}
-	if len(*seen) != 1 {
-		t.Errorf("spawns = %d, want the held lock to hold the pass", len(*seen))
-	}
-	assertPending(t, f.now, 1)
-
-	decisions, _ = quotaPass(t, quotaPtr(5), dispatchableDeps(f.now.Add(2*time.Minute)), false)
-
-	assertDecisions(t, decisions, []wantDecision{{42, ActionDispatch, "dispatch", ""}})
-	if want := []int{1, 2}; !reflect.DeepEqual(*seen, want) {
-		t.Errorf("persisted count at each spawn = %v, want %v (the next pass flushes before it decides)", *seen, want)
-	}
-	assertPending(t, f.now, 0)
-}
-
-// A failed spawn never reaches the record, so it adds nothing to the pending
-// count -- even when a record would have failed.
-func TestApplyDispatch_FailedSpawnAddsNothingToThePendingCount(t *testing.T) {
-	f := newPendingFixture(t)
-	stubRunFn(t, func(run.Opts, run.Controller) error { return errors.New("spawn failed") })
-	cfg := dispatchTestConfig()
-	cfg.DailyQuota = quotaPtr(5)
-
-	var buf bytes.Buffer
-	decisions, _ := applyDispatch(cfg, dispatchableDeps(f.now), fakeController{}, &fakeMutator{}, false, &buf)
-
-	if countSpawned(decisions) != 0 {
-		t.Errorf("decisions = %+v, want no launch reported as spawned", decisions)
-	}
-	if strings.Contains(buf.String(), "recording daily quota launch failed") {
-		t.Errorf("a failed spawn must not try to record:\n%s", buf.String())
-	}
-	assertPending(t, f.now, 0)
-}
-
-// A dry run spawns and records nothing, so it adds nothing to the pending count.
-func TestApplyDispatchDryRun_AddsNothingToThePendingCount(t *testing.T) {
-	f := newPendingFixture(t)
-	failOnSpawn(t)
-
-	decisions, log := quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), true)
-
-	if countSpawned(decisions) != 0 {
-		t.Errorf("decisions = %+v, want no launch reported as spawned in a dry run", decisions)
-	}
-	if strings.Contains(log, "recording daily quota launch failed") || strings.Contains(log, "unrecorded launch") {
-		t.Errorf("a dry run must neither record nor report pending launches:\n%s", log)
-	}
-	assertPending(t, f.now, 0)
-}
-
-// The pending count is reset by pointQuotaSeam's cleanup, so one test's pending
-// launches never reach another test: the second subtest runs right after the
-// first, which leaves a launch pending.
-func TestPendingLaunches_DoNotLeakBetweenTests(t *testing.T) {
-	t.Run("leaves one launch pending", func(t *testing.T) {
-		f := newPendingFixture(t)
-		at := f.now
-		spawnsReadingQuota(t, f.q, &at)
-		quotaPass(t, quotaPtr(5), dispatchableDeps(f.now), false)
-		assertPending(t, f.now, 1)
-	})
-	t.Run("starts from zero", func(t *testing.T) {
-		useQuotaDir(t)
-		assertPending(t, time.Time{}, 0)
-	})
 }
 
 // -- #1783: the default hold and the pre-launch re-read, through applyDispatch -----
@@ -5228,19 +4802,16 @@ type passRig struct {
 	mut     *fakeMutator
 	spawned *[]string
 	ledger  *capacity.Ledger
-	quota   *capacity.DailyQuota
 }
 
 func newPassRig(t *testing.T) *passRig {
 	t.Helper()
-	ledger, _ := useLedger(t)
 	return &passRig{
 		t:       t,
-		now:     time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC),
+		now:     capacityNow,
 		mut:     &fakeMutator{},
 		spawned: recordSpawns(t),
-		ledger:  ledger,
-		quota:   useQuotaDir(t),
+		ledger:  useQuotaDir(t),
 	}
 }
 
@@ -5272,7 +4843,7 @@ func (r *passRig) assertNothingLaunched() {
 	if len(snap.Entries) != 0 {
 		r.t.Errorf("ledger entries = %+v, want none (no capacity admission for a held ticket)", snap.Entries)
 	}
-	if got := quotaUsed(r.t, r.quota, r.now); got != 0 {
+	if got := quotaUsed(r.t, r.ledger, r.now); got != 0 {
 		r.t.Errorf("persisted daily quota = %d, want 0 (no launch recorded)", got)
 	}
 }

@@ -20,7 +20,7 @@ import (
 // every issue about to launch, and the plan file's fingerprint for a decision that
 // carries a plan, and rewrites a decision that no longer qualifies to a skip whose
 // reason starts with "pre-launch:". It runs before newAdmitter/admitDecisions, so a
-// skipped ticket takes no worker slot, no daily-quota record, no label edit and no
+// skipped ticket takes no worker slot, no daily-quota unit, no label edit and no
 // window. A dry run never calls it.
 //
 // Every failure fails closed (watch/docs/error-handling.md, default-deny): an

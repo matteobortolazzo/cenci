@@ -575,9 +575,12 @@ worker whose run is over for now, an `In Review` PR
 handed to babysit or an `Input Needed` stop, leaves its window open at its prompt until a
 human closes it, or window cleanup closes it once the ticket is finished; its slot is freed
 on the next dispatch pass, and a window you later type into counts as a running worker
-again. `dailyQuota` is off unless you set it, and
-an unreadable quota file then blocks dispatch until it is removed by hand (see the
-`dailyQuota` row in [the watch README](../watch/README.md#configuration)). Token limits
+again. `dailyQuota` is off unless you set it. Its
+count is in `daily-quota.json` until the first launch that uses it, and in `ledger.json`
+after that, both under `$XDG_STATE_HOME/cenci/capacity/`. An unreadable count blocks
+dispatch: before the import, remove `daily-quota.json` by hand (today's count restarts at
+0); an unreadable `ledger.json` is recovered as the watch README's admission ledger section
+says (see the `dailyQuota` row in [the watch README](../watch/README.md#configuration)). Token limits
 (`agentLimits`, `agentBudgetFloors`) are local estimates of your own usage, never the
 provider's entitlement, and a skip from them reads `estimated token budget exhausted`.
 
