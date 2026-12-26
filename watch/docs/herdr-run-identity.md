@@ -25,7 +25,8 @@ key, in `$XDG_STATE_HOME/cenci/refine-runs/`, named
 ## Record schema
 
 Schema 3 is the only schema written. Every key is present, none is `null`, there is
-no other key and the file is at most 4096 bytes.
+no other key and the file is at most 4096 bytes. The one exception is `requestedBy`,
+which may be absent: a record from an earlier release has none.
 
 | Keys | Content |
 |---|---|
@@ -36,11 +37,17 @@ no other key and the file is at most 4096 bytes.
 | `launchId`, `generation` | See above |
 | `container`, `runtime` | The sandbox. Both empty for a Herdr host launch, otherwise both set |
 | `name`, `status` | The terminal name, and `reserved` or `confirmed` |
+| `requestedBy` | Who asked for the run's Remote Control session: `flag`, `config` or `none`. `Reserve` stores an unnamed requester as `none` and refuses a value outside these three. Not part of the run's identity |
 | `reservedAt`, `confirmedAt` | Times. `confirmedAt` is zero while reserved |
 | `terminalPid`, `terminalStart`, `terminalCreatedMs`, `coreInstance` | Herdr evidence: Core's process id, that process's start identity, Core's creation time of the terminal and `<parent pid>:<parent start>`. All set or all empty |
 
 A `reserved` record has no placement and no evidence. Only a confirmed Herdr record
 may carry evidence.
+
+A record without `requestedBy` is read and classified as usual, and a result built from
+it describes the current call's request; `Confirm` does not add the key. A release from
+before the key was stored counts keys exactly, so it reads a record carrying it as
+`unknown`. A `null`, an empty or any other value is corrupt.
 
 The store reads a record only when it is a regular file owned by this user with no
 group or other write, and decodes it strictly. Anything else is `unknown` and is

@@ -21,7 +21,10 @@
 //
 // Schema 3 (#1799) keys a run by repository, number and workflow, for the five
 // workflows of the closed set, and derives the subject (issue or PR) from the
-// workflow. A confirmed Herdr run also records the evidence Confirm read: the
+// workflow. It also stores who requested the run's Remote Control session
+// (#1901: flag, config or none). That requestedBy key is the one key a schema 3
+// record may lack, because an earlier release wrote none; it is not part of the
+// run's identity. A confirmed Herdr run also records the evidence Confirm read: the
 // terminal's Core-owned created_ms and pid, the terminal process's start
 // identity and a Core instance derived from its parent process. A run is
 // verified only when a later check finds every piece of that evidence matching.
@@ -108,6 +111,11 @@ const (
 	StatusReserved = "reserved"
 	// StatusConfirmed: the launch has a window and pane, or a Herdr address.
 	StatusConfirmed = "confirmed"
+	// RequestedByFlag, RequestedByConfig and RequestedByNone are the closed set of
+	// who asked for a run's Remote Control session.
+	RequestedByFlag   = "flag"
+	RequestedByConfig = "config"
+	RequestedByNone   = "none"
 )
 
 var (
@@ -322,6 +330,10 @@ func (k Key) defaultName(backend string) string {
 // Herdr run on a pull request). Any other value than the bare name or
 // TerminalName is refused. The recorded name must equal the name the launch
 // really gives the terminal, because a later check compares it with Core's.
+//
+// RequestedBy is who asked for the run's Remote Control session: RequestedByFlag,
+// RequestedByConfig or RequestedByNone. Empty means none; any other value is
+// refused.
 type Launch struct {
 	LauncherPID   int
 	LauncherStart string
@@ -330,6 +342,7 @@ type Launch struct {
 	Session       string
 	LaunchID      string
 	Name          string
+	RequestedBy   string
 }
 
 // Placement is what Confirm records once the launch exists: the window and
@@ -354,6 +367,9 @@ type Placement struct {
 // Core instance (`<ppid>:<ppid start>` of the terminal process). They are
 // all-or-nothing: a reserved record, a tmux record and a Herdr run whose
 // evidence could not be read all carry none, and such a run is never verified.
+//
+// RequestedBy is the Launch's requester as stored. It is empty, and absent from
+// the file, only for a record an earlier release wrote.
 type Record struct {
 	Schema            int       `json:"schema"`
 	Repo              string    `json:"repo"`
@@ -380,6 +396,7 @@ type Record struct {
 	TerminalStart     string    `json:"terminalStart"`
 	TerminalCreatedMs int64     `json:"terminalCreatedMs"`
 	CoreInstance      string    `json:"coreInstance"`
+	RequestedBy       string    `json:"requestedBy,omitempty"`
 }
 
 // legacyKeys is the schema 1 key set.
@@ -394,7 +411,8 @@ var legacyKeys = []string{
 // schema 2 plus subject and the four evidence fields. It is checked on the key
 // set, not on occurrences: a key repeated in the file collapses in that set and
 // encoding/json keeps the last value, so the full struct is validated
-// afterwards as well.
+// afterwards as well. requestedBy is deliberately not listed: a schema 3 record
+// may lack it (see decodeRecord).
 var recordKeys = map[int][]string{
 	legacySchema: legacyKeys,
 	schema2:      append(slices.Clone(legacyKeys), "generation"),
@@ -495,7 +513,11 @@ func (s *Store) Reserve(ctx context.Context, k Key, l Launch) (Result, error) {
 	if err != nil {
 		return unknown(err)
 	}
-	if !validLaunch(l) {
+	requestedBy := l.RequestedBy
+	if requestedBy == "" {
+		requestedBy = RequestedByNone
+	}
+	if !validLaunch(l) || !validRequester(requestedBy) {
 		return unknown(ErrInvalid)
 	}
 	runName := l.Name
@@ -512,7 +534,7 @@ func (s *Store) Reserve(ctx context.Context, k Key, l Launch) (Result, error) {
 		Schema: schemaVersion, Repo: k.Repo, Issue: k.Issue, Workflow: k.Workflow, Subject: k.Subject(),
 		LauncherPID: l.LauncherPID, LauncherStart: l.LauncherStart, Backend: l.Backend,
 		Socket: l.Socket, Session: l.Session, LaunchID: l.LaunchID, Name: runName,
-		Status: StatusReserved, ReservedAt: s.seams.Now().UTC(), Generation: gen,
+		Status: StatusReserved, ReservedAt: s.seams.Now().UTC(), Generation: gen, RequestedBy: requestedBy,
 	}
 	// With no record there is nothing to probe: the reservation is written under
 	// the snapshot's own lock, so exactly one of concurrent reservers wins.
@@ -682,7 +704,8 @@ func (s *Store) read(name string, k Key) (Record, bool, error) {
 // decodeRecord reads schema first (1, 2 or 3; any other is ErrUnknownSchema),
 // then requires that schema's recordKeys key set with no null, a
 // DisallowUnknownFields decode and valid fields (see recordKeys on duplicated
-// keys).
+// keys). The one key allowed beside that set is requestedBy, on schema 3 only
+// and only when it is neither null nor the empty string.
 func decodeRecord(data []byte) (Record, error) {
 	var probe struct {
 		Schema *int `json:"schema"`
@@ -695,7 +718,14 @@ func decodeRecord(data []byte) (Record, error) {
 		return Record{}, ErrUnknownSchema
 	}
 	var raw map[string]json.RawMessage
-	if json.Unmarshal(data, &raw) != nil || len(raw) != len(keys) {
+	if json.Unmarshal(data, &raw) != nil {
+		return Record{}, ErrCorrupt
+	}
+	want := len(keys)
+	if v, ok := raw["requestedBy"]; ok && *probe.Schema == schemaVersion && string(v) != "null" && string(v) != `""` {
+		want++
+	}
+	if len(raw) != want {
 		return Record{}, ErrCorrupt
 	}
 	for _, key := range keys {
@@ -720,6 +750,11 @@ func validLaunch(l Launch) bool {
 		sandbox.ValidLaunchID(l.LaunchID)
 }
 
+// validRequester reports whether v is one of the closed requester set.
+func validRequester(v string) bool {
+	return v == RequestedByFlag || v == RequestedByConfig || v == RequestedByNone
+}
+
 // validPlacement checks a placement against the schema and backend of the record
 // it goes into. The container and runtime are both required, except in schema 3
 // for a Herdr host launch, which has neither.
@@ -735,9 +770,10 @@ func validPlacement(schema int, backend string, p Placement) bool {
 }
 
 // validRecord applies the rules of the record's own schema. Schemas 1 and 2 keep
-// the old rules (refine or implement, the bare name, no subject, no evidence);
-// schema 3 requires the derived subject, a valid name and, for a confirmed Herdr
-// run, evidence that is all or nothing.
+// the old rules (refine or implement, the bare name, no subject, no evidence, no
+// requester); schema 3 requires the derived subject, a valid name, a requester of
+// the closed set when it has one and, for a confirmed Herdr run, evidence that is
+// all or nothing.
 func validRecord(r Record) bool {
 	k, err := Key{Repo: r.Repo, Issue: r.Issue, Workflow: r.Workflow}.normalize()
 	if err != nil || k.Repo != r.Repo || r.ReservedAt.IsZero() {
@@ -760,10 +796,10 @@ func validRecord(r Record) bool {
 	}
 	ev := r.evidence()
 	if r.Schema == schemaVersion {
-		if r.Subject != k.Subject() || !k.validName(r.Backend, r.Name) {
+		if r.Subject != k.Subject() || !k.validName(r.Backend, r.Name) || (r.RequestedBy != "" && !validRequester(r.RequestedBy)) {
 			return false
 		}
-	} else if !legacyWorkflow(r.Workflow) || r.Name != k.runName() || r.Subject != "" || !ev.empty() {
+	} else if !legacyWorkflow(r.Workflow) || r.Name != k.runName() || r.Subject != "" || !ev.empty() || r.RequestedBy != "" {
 		return false
 	}
 	launch := Launch{LauncherPID: r.LauncherPID, LauncherStart: r.LauncherStart, Backend: r.Backend, Socket: r.Socket, Session: r.Session, LaunchID: r.LaunchID}

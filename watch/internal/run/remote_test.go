@@ -1555,7 +1555,7 @@ func TestRemoteHerdrOrdinaryLaunchUnknownStatusKeepsTheReservation(t *testing.T)
 		{"wait delay", "sleep 3 &\nprintf '%s' '{\"address\":\"t1a2\"}'\nexit 0\n", unknownStatus, false, true},
 		// herdr-core is killed after it was asked to create the terminal: it may have.
 		{"launcher killed by a signal", "kill -9 $$\n", unknownStatus, false, false},
-		{"invalid receipt", "printf '%s' '{\"address\":\"not valid\"}'\nexit 0\n", invalidReceipt, false, false},
+		{"invalid receipt", rcInvalidReceipt, invalidReceipt, false, false},
 	} {
 		for _, ordinary := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/ordinary=%v", tc.name, ordinary), func(t *testing.T) {
@@ -1918,8 +1918,8 @@ func TestRemoteStaleConfirmOnHerdrIsUnknownWithNoAddressButKeepsTheNote(t *testi
 
 // --- every trackable Core launch reserves its run (#1800) ------------------------
 
-// rcSaved is what a record file holds of the run's name and placement.
-type rcSaved struct{ Name, Backend, Status, Address, Container, Runtime string }
+// rcSaved is what a record file holds of the run's name, placement and requester.
+type rcSaved struct{ Name, Backend, Status, Address, Container, Runtime, RequestedBy string }
 
 // savedRecords decodes the store's record files as written. Unlike Lookup it never
 // classifies, so it cannot delete a record whose terminal the world reports gone.
@@ -2116,7 +2116,7 @@ func TestRemoteHerdrTrackedIdentityClasses(t *testing.T) {
 			if !slices.Equal(h.placementAgents, tc.wantPlacementAgents) {
 				t.Errorf("placement resolved for agents %v, want %v", h.placementAgents, tc.wantPlacementAgents)
 			}
-			want := rcSaved{Name: wantName, Backend: "herdr", Status: "confirmed", Address: "t1a2", Container: tc.container, Runtime: tc.runtime}
+			want := rcSaved{Name: wantName, Backend: "herdr", Status: "confirmed", Address: "t1a2", Container: tc.container, Runtime: tc.runtime, RequestedBy: RequestedByNone}
 			if got := h.savedRecords(); !slices.Equal(got, []rcSaved{want}) {
 				t.Errorf("records = %+v, want exactly %+v", got, want)
 			}
@@ -2579,5 +2579,277 @@ func TestRemoteReopenOfAnActiveRunSpawnsNothingAndReadsNoOutcome(t *testing.T) {
 				t.Errorf("reopen: spawn calls = %d, outcome reads = %d; want still 1 and 0", n, w.outcomeCalls)
 			}
 		})
+	}
+}
+
+// --- #1901: a found run is described by the request recorded for it --------------
+
+// rcInvalidReceipt is a herdr-core `run` whose receipt cannot be read: the launch
+// fails and its record stays reserved, which a repeat call finds starting.
+const rcInvalidReceipt = "printf '%s' '{\"address\":\"not valid\"}'\nexit 0\n"
+
+// deleteRequester removes requestedBy from the one record file, which must hold
+// it, so the file reads like one an earlier release wrote.
+func (w *rcWorld) deleteRequester() {
+	w.t.Helper()
+	paths, err := filepath.Glob(filepath.Join(w.storeDir, "*.json"))
+	if err != nil || len(paths) != 1 {
+		w.t.Fatalf("record files = %v (err %v), want exactly one", paths, err)
+	}
+	data, err := os.ReadFile(paths[0])
+	if err != nil {
+		w.t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		w.t.Fatal(err)
+	}
+	if _, ok := raw["requestedBy"]; !ok {
+		w.t.Fatalf("record = %s, want a requestedBy key to remove", data)
+	}
+	delete(raw, "requestedBy")
+	if data, err = json.Marshal(raw); err != nil {
+		w.t.Fatal(err)
+	}
+	if err := os.WriteFile(paths[0], data, 0o600); err != nil {
+		w.t.Fatal(err)
+	}
+}
+
+// rcDescription is what a result says about the run's Remote Control session; a
+// run without one has an empty session.
+type rcDescription struct{ requestedBy, session string }
+
+// requireDescribes asserts the requester, the session name, the native URL note
+// and the Claude app clause of the reopen line all describe the same run.
+func requireDescribes(t *testing.T, res RemoteResult, want rcDescription) {
+	t.Helper()
+	if res.RequestedBy != want.requestedBy || res.SessionName != want.session {
+		t.Errorf("requestedBy = %q, sessionName = %q; want %q, %q", res.RequestedBy, res.SessionName, want.requestedBy, want.session)
+	}
+	if res.Reopen == nil {
+		t.Fatal("reopen = null, want a line naming the Herdr terminal")
+	}
+	if !strings.Contains(*res.Reopen, `open the terminal "`+res.Terminal.Name+`"`) {
+		t.Errorf("reopen = %q, want it to name the Herdr terminal %q", *res.Reopen, res.Terminal.Name)
+	}
+	if want.session == "" {
+		if res.NativeURLNote != "" || strings.Contains(*res.Reopen, "Claude app") {
+			t.Errorf("nativeUrlNote = %q, reopen = %q; want no note and no Claude app clause", res.NativeURLNote, *res.Reopen)
+		}
+		return
+	}
+	if !strings.Contains(res.NativeURLNote, want.session) {
+		t.Errorf("nativeUrlNote = %q, want a note naming %q", res.NativeURLNote, want.session)
+	}
+	if clause := `open "` + want.session + `" in the Claude app, or `; !strings.HasPrefix(*res.Reopen, clause) {
+		t.Errorf("reopen = %q, want it to start with %q", *res.Reopen, clause)
+	}
+}
+
+// An active or starting run is described by the call that launched it, not by the
+// call that found it, for both orders and both workflows.
+func TestRemoteHerdrFoundRunIsDescribedByItsRecordedRequest(t *testing.T) {
+	for _, workflow := range []struct{ name, session string }{
+		{"refine", rcSession},
+		{"implement", rcImplementName},
+	} {
+		for _, order := range []struct {
+			name          string
+			firstOrdinary bool
+			want          rcDescription
+		}{
+			{"ordinary then remote control", true, rcDescription{requestedBy: "none"}},
+			{"remote control then ordinary", false, rcDescription{requestedBy: "flag", session: workflow.session}},
+		} {
+			for _, state := range []RemoteState{StateActive, StateStarting} {
+				t.Run(fmt.Sprintf("%s/%s/%s", workflow.name, order.name, state), func(t *testing.T) {
+					set := func(o *Opts) { o.Workflow = workflow.name }
+					var h *herdrWorld
+					if state == StateStarting {
+						h = newHerdrWorldScript(t, rcInvalidReceipt)
+						h.ordinary = order.firstOrdinary
+						if _, err := h.run(set); err == nil {
+							t.Fatal("first RunResult err = nil, want the invalid receipt")
+						}
+					} else {
+						h = newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+						h.ordinary = order.firstOrdinary
+						if _, err := h.run(set); err != nil {
+							t.Fatalf("first RunResult: %v", err)
+						}
+						h.live = true
+					}
+					h.ordinary = !order.firstOrdinary
+
+					res, err := h.run(set)
+
+					if err != nil {
+						t.Fatalf("second RunResult: %v", err)
+					}
+					requireState(t, res, state)
+					requireDescribes(t, res, order.want)
+					if n := h.runCalls(); n != 1 {
+						t.Errorf("herdr-core run calls = %d, want exactly one", n)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A run requested through remoteControl.refine stays a config request when a
+// --remote-control call finds it.
+func TestRemoteHerdrConfigRunFoundByAFlagCallReportsConfig(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	first, err := h.run(h.cenciRun(`{"remoteControl":{"refine":true}}`, nil))
+	if err != nil {
+		t.Fatalf("first RunResult: %v", err)
+	}
+	requireState(t, first, StateLaunched)
+	h.live = true
+
+	res := h.mustRun()
+
+	requireState(t, res, StateActive)
+	requireDescribes(t, res, rcDescription{requestedBy: "config", session: rcSession})
+}
+
+// A call that requests Remote Control keeps the number as it was typed; a call
+// that does not rebuilds the recorded session name from the issue number.
+func TestRemoteHerdrFoundRemoteControlRunSessionName(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	typed := func(o *Opts) { o.Ticket = "042" }
+	if _, err := h.run(typed); err != nil {
+		t.Fatalf("first RunResult: %v", err)
+	}
+	h.live = true
+
+	again, err := h.run(typed)
+
+	if err != nil {
+		t.Fatalf("second RunResult: %v", err)
+	}
+	requireState(t, again, StateActive)
+	requireDescribes(t, again, rcDescription{requestedBy: "flag", session: "acme/widgets #042"})
+
+	h.ordinary = true
+	ordinary, err := h.run(typed)
+
+	if err != nil {
+		t.Fatalf("third RunResult: %v", err)
+	}
+	requireState(t, ordinary, StateActive)
+	requireDescribes(t, ordinary, rcDescription{requestedBy: "flag", session: rcSession})
+}
+
+// An unknown result that read an ordinary run's record describes that run, even
+// when the call passed --remote-control.
+func TestRemoteHerdrUnknownWithARecordDescribesTheRecordedRequest(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	h.ordinary = true
+	h.mustRun()
+	h.ordinary, h.coreDown = false, true
+
+	res := h.mustRun()
+
+	requireState(t, res, StateUnknown)
+	if res.RequestedBy != "none" || res.SessionName != "" || res.NativeURLNote != "" {
+		t.Errorf("requestedBy = %q, sessionName = %q, nativeUrlNote = %q; want none and both empty", res.RequestedBy, res.SessionName, res.NativeURLNote)
+	}
+}
+
+// The legacy tmux refusal reads a record too, so it describes that run.
+func TestRemoteHerdrLegacyRecordRefusalDescribesTheRecordedRequest(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	requireState(t, h.rcWorld.mustRun(nil), StateLaunched) // a tmux Remote Control run
+	h.live, h.ordinary = true, true
+
+	res, err := h.run(func(o *Opts) {
+		o.DeclineLegacy = func(string, int, bool, ...int) (LegacySupervisor, error) { return LegacySupervisor{}, nil }
+	})
+
+	if err != nil {
+		t.Fatalf("RunResult: %v", err)
+	}
+	requireState(t, res, StateUnknown)
+	if res.Terminal.Backend != "tmux" || res.RequestedBy != "flag" || res.SessionName != rcSession || !strings.Contains(res.NativeURLNote, rcSession) {
+		t.Errorf("result = %+v, want the tmux run's requestedBy flag, session %q and note", res, rcSession)
+	}
+	if calls := h.calls(); len(calls) != 0 {
+		t.Errorf("herdr-core calls = %v, want none", calls)
+	}
+}
+
+// With no record read (an unreadable capacity ledger) the result describes this
+// call's own request, whatever an earlier run asked for.
+func TestRemoteHerdrUnknownWithoutARecordDescribesThisCall(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstOrdinary bool
+		requestedBy   string
+		session       string
+	}{
+		{"ordinary then remote control", true, "flag", rcSession},
+		{"remote control then ordinary", false, "none", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = tc.firstOrdinary
+			h.mustRun()
+			h.ordinary, h.ledger.err = !tc.firstOrdinary, capacity.ErrCorrupt
+
+			res := h.mustRun()
+
+			requireState(t, res, StateUnknown)
+			if res.RequestedBy != tc.requestedBy || res.SessionName != tc.session || (res.NativeURLNote == "") != (tc.session == "") {
+				t.Errorf("requestedBy = %q, sessionName = %q, nativeUrlNote = %q; want this call's %q, %q", res.RequestedBy, res.SessionName, res.NativeURLNote, tc.requestedBy, tc.session)
+			}
+		})
+	}
+}
+
+// A record an earlier release wrote names no requester, so the result describes
+// this call's request.
+func TestRemoteHerdrRecordWithoutARequesterDescribesThisCall(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		firstOrdinary bool
+		want          rcDescription
+	}{
+		{"ordinary then remote control", true, rcDescription{requestedBy: "flag", session: rcSession}},
+		{"remote control then ordinary", false, rcDescription{requestedBy: "none"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+			h.ordinary = tc.firstOrdinary
+			h.mustRun()
+			h.deleteRequester()
+			h.ordinary, h.live = !tc.firstOrdinary, true
+
+			res := h.mustRun()
+
+			requireState(t, res, StateActive)
+			requireDescribes(t, res, tc.want)
+		})
+	}
+}
+
+// After an ordinary run has provably exited, a --remote-control call launches a
+// new run and records its own request.
+func TestRemoteHerdrRelaunchAfterAnOrdinaryRunRecordsTheNewRequest(t *testing.T) {
+	h := newHerdrWorld(t, `{"address":"t1a2"}`, 0)
+	h.ordinary = true
+	h.mustRun()
+	h.finished, h.hostGone, h.ordinary = true, true, false
+
+	res := h.mustRun()
+
+	requireState(t, res, StateLaunched)
+	if res.Previous != PreviousFinished || res.RequestedBy != "flag" || res.SessionName != rcSession {
+		t.Errorf("relaunch = %+v, want previous finished, requestedBy flag, session %q", res, rcSession)
+	}
+	if saved := h.savedRecords(); len(saved) != 1 || saved[0].RequestedBy != "flag" {
+		t.Errorf("records = %+v, want the one new record holding requestedBy flag", saved)
 	}
 }

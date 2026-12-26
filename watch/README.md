@@ -578,9 +578,11 @@ its `--name` and its record share one repo-scoped name,
 such as `42-refine-d782c874`, because Core keeps `--name` unique among live
 terminals: the same issue number in two repositories launches in both, each with
 its own record. A repeat call finds the run: it launches nothing and prints
-`active: <terminal name>` or `starting: <terminal name>` with a
+`active: <name>` or `starting: <name>` with a
 `reopen:` line and exits `0` (on Herdr the line names the terminal to open in Herdr
-Mobile and ends with `herdr-core attach <address>`); a run it cannot
+Mobile and ends with `herdr-core attach <address>`). The name is the terminal name
+for a run launched without Remote Control and the Claude app session name for one
+launched with it, whatever the repeat call asks for; a run it cannot
 prove (a backend that cannot be read, a process it cannot see) exits `1` with
 `cenci run: unknown: <reason>` and a recovery line on stderr, and launches
 nothing. A timeout, a launcher killed by a signal or an unreadable launch receipt
@@ -1089,10 +1091,12 @@ every other workflow print no `remote-control:` line and reserve nothing.
   config request the launch cannot honor), so a plain `cenci run implement --dry-run`
   now ends with `remote-control source: off`. Other workflows, dispatch and babysit
   print no source line. A dry run reserves nothing in any case. The `--json` object carries
-  the same fact as `requestedBy` (`flag`, `config` or `none`) in every state.
+  the requester as `requestedBy` (`flag`, `config` or `none`); for a run found through
+  its record it names who requested that run (see
+  [Reopening an existing run](#reopening-an-existing-run)).
 - **`--json` follows the tracked run, not the request.** On Herdr Core `--json`
   is accepted for every tracked launch, whether or not Remote
-  Control was requested, and `requestedBy` is `none` when it was not (see
+  Control was requested, and `requestedBy` is `none` for a run that did not request it (see
   [Reopening an existing run](#reopening-an-existing-run)). A config request the
   launch declines (`--agent codex`, `--unattended` with the key on) used to exit `2`
   under `--json`; it now launches, prints the `remote-control: off: <reason>` line on
@@ -1304,7 +1308,8 @@ only:
   `owner/name`, the ticket or PR number, the workflow, and the
   in-app name `<owner>/<repo> #<number>` for refine or
   `<owner>/<repo> #<number> implement` for implement; `sessionName` is `""` for a
-  run with no Remote Control, which has no Claude app session.
+  run with no Remote Control, which has no Claude app session. See **Which request a
+  result describes** below.
 - `terminal`: always the same seven keys, an empty string when one does not
   apply: `backend` (`tmux` or `herdr`), `name` (`<number>-refine` or
   `<number>-implement` on tmux, `<number>-refine-<8 hex>` or `<number>-implement-<8 hex>`
@@ -1315,7 +1320,7 @@ only:
   reused terminal; it is an empty string when there is no record to name.
 - `requestedBy`: who asked for Remote Control, `flag` for `--remote-control`,
   `config` for `remoteControl.refine` or `remoteControl.implement`, or `none` for a
-  tracked launch that requested none; the same value in every state.
+  tracked launch that requested none. See **Which request a result describes** below.
 - `verdict`: what the evidence behind the result proves, one of `pending`,
   `verified`, `exited` and `unknown`. It is derived from the run's evidence when the
   result is built and never stored, so the record stays at schema 3. `pending` is a
@@ -1331,6 +1336,16 @@ only:
 - `recovery`: the instruction for an `unknown` result, `null` for every other state.
 - `nativeUrl` and `nativeUrlNote`: always `null` and a fixed sentence (see
   **No native URL** below), the sentence `""` for a run with no Remote Control.
+
+**Which request a result describes.** `sessionName`, `requestedBy`, `nativeUrlNote`
+and the Claude app clause of `reopen` describe the recorded run when the result is built
+from its run record, and this call's request otherwise. So a plain `cenci run refine <number>` that
+finds a run launched with `--remote-control` still names its Claude app session, and a
+`--remote-control` call that finds an ordinary run names none; that call does not turn
+Remote Control on for the running run. This call's request is what a result describes
+when it launched the run itself, for a `worker`, for an `unknown` with no readable
+record (including when the recorded run has ended and the issue's state cannot be read),
+and for a record an earlier release wrote without the requester.
 
 **Exit codes.** `0` for `launched`, `active` and `starting`; `1` for `unknown`,
 and for any failure before a window or terminal exists (a refusal such as a
@@ -1350,7 +1365,8 @@ timeout, an unreadable Herdr receipt, or a launcher killed by a signal) keeps th
 record the same way, because the window or terminal may already exist.
 
 **Reopening.** For `active` and `starting`, the `reopen` line names where to get
-back into the run. A Remote Control run starts with the in-app session: open
+back into the run. A Remote Control run (as recorded, see **Which request a result
+describes**) starts with the in-app session: open
 `<owner>/<repo> #<number>` (for implement, `<owner>/<repo> #<number> implement`) in
 the Claude app, or use the terminal text. On Herdr the terminal text names the Core
 terminal to open in Herdr Mobile, Inbox or Search: `open the terminal "<name>" at
@@ -1433,7 +1449,12 @@ generation is never printed and never exported to the agent, unlike the launch I
 schema 1 or schema 2 record from an earlier cenci is still read and classified by its
 own rules, deleted only when its run provably ended, and never confirmed, released or
 rewritten. An older cenci reads a schema 3 record as `unknown`: recover it as described
-here. The generation and the evidence protect the record from sandboxed agents and other
+here. A schema 3 record also holds who requested Remote Control (`requestedBy`: `flag`,
+`config` or `none`). A record written by an earlier release has no `requestedBy` and is
+still read; its result uses the current call's request. A release from before the
+requester was stored reads a record that carries it as `unknown` and launches nothing:
+update cenci, or recover the record as described here. The generation and the evidence
+protect the record from sandboxed agents and other
 launch holders; a process running as the same user outside the sandbox can still read
 `refine-runs/*.json`, so it is not a defence against that user. The record file is named
 by the run, not readable by eye: `<sha256-hex>.json`, where the hash covers the

@@ -366,7 +366,9 @@ builds the `<number>-<skill>` window and launches the agent.
 with zero extra config.
 
 **`M` (Refine in Claude)** starts the same attended refinement for the selected `New`
-card in the Claude app, or reopens it when one is already running. It runs
+card in the Claude app, or reopens it when one is already running. It reopens a running
+refinement in the Claude app only when that run was started with Remote Control;
+otherwise the `reopen:` line names only the terminal. `M` runs
 `cenci run refine {number} --agent claude --remote-control` with `terminal: true`, so
 the `launched`, `active`/`starting` or `unknown` result and its `reopen:` line show in
 lazyboards' own terminal (a plain buffered shell action's output is discarded). It then

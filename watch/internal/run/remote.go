@@ -69,9 +69,10 @@ const (
 	// RequestedByFlag / RequestedByConfig: who asked for Remote Control (#1703).
 	// A request names its source and nothing else: no link, QR code or login.
 	// RequestedByNone (#1743): a tracked launch that requested no Remote Control.
-	RequestedByFlag   = "flag"
-	RequestedByConfig = "config"
-	RequestedByNone   = "none"
+	// The run record stores the same three values (#1901).
+	RequestedByFlag   = refinerun.RequestedByFlag
+	RequestedByConfig = refinerun.RequestedByConfig
+	RequestedByNone   = refinerun.RequestedByNone
 )
 
 // Verdict is what the evidence behind a result proves (#1743): refinerun's closed
@@ -101,7 +102,10 @@ type RemoteTerminal struct {
 // says what to use instead; a run with no Remote Control session has an empty
 // SessionName and NativeURLNote. ticketState, reopen and recovery are null unless
 // they apply. RequestedBy is RequestedByFlag, RequestedByConfig or RequestedByNone
-// in every state of a tracked result (#1743). Verdict is pending for a launched or
+// in every state of a tracked result (#1743). RequestedBy, SessionName,
+// NativeURLNote and the Claude app clause of Reopen describe the recorded run
+// when a run record naming its requester was read, and this call's request
+// otherwise (#1901). Verdict is pending for a launched or
 // starting run, verified only for a verified Herdr run, and unknown for a worker,
 // an unknown state and an active tmux run. Reason is for the human output only and never
 // serialized, and so is Tracked, which is true for every result of a reserved
@@ -339,6 +343,7 @@ func (r *remoteRun) admit() (res RemoteResult, launch bool, err error) {
 	reserved, rerr := r.store.Reserve(ctx, r.key, refinerun.Launch{
 		LauncherPID: pid, LauncherStart: start, Backend: r.backend,
 		Socket: r.socket, Session: r.session, LaunchID: launchID, Name: r.name,
+		RequestedBy: r.id.RequestedBy,
 	})
 	if rerr != nil {
 		// Fail closed whatever State came back with the error: nothing launches.
@@ -542,9 +547,31 @@ func (r *remoteRun) worker() RemoteResult {
 	return res
 }
 
+// describing is r as it describes the run rec records (#1901): the recorded
+// requester, and that run's Claude app session name, or no name for a run without
+// Remote Control. A call that requested Remote Control itself keeps its own name,
+// which holds the number as typed. A record that names no requester (none was
+// read, or an earlier release wrote it) leaves this call's own request. It is for
+// building a result only: r itself is not changed.
+func (r *remoteRun) describing(rec refinerun.Record) *remoteRun {
+	if rec.RequestedBy == "" {
+		return r
+	}
+	d := *r
+	d.id.RequestedBy = rec.RequestedBy
+	switch {
+	case rec.RequestedBy == RequestedByNone:
+		d.id.Name = ""
+	case d.id.Name == "":
+		d.id.Name = remoteSessionName(d.id.Repo, strconv.Itoa(d.key.Issue), d.key.Workflow)
+	}
+	return &d
+}
+
 // fromRecord is the result for a run another call recorded, with the verdict the
-// store derived for it.
+// store derived for it, described by that run's recorded request.
 func (r *remoteRun) fromRecord(state RemoteState, found refinerun.Result) RemoteResult {
+	r = r.describing(found.Record)
 	res := r.base(state)
 	res.LaunchID, res.Verdict = found.Record.LaunchID, Verdict(found.Verdict)
 	res.Terminal = recordTerminal(found.Record, r.backend, r.name)
@@ -554,8 +581,9 @@ func (r *remoteRun) fromRecord(state RemoteState, found refinerun.Result) Remote
 
 // unknown is the result for a state that could not be proven. reason is one of
 // the fixed, path-free strings of refinerun or of this file, never a probed value.
+// With a record, the result is described by that run's recorded request.
 func (r *remoteRun) unknown(reason string, rec refinerun.Record) RemoteResult {
-	res := r.base(StateUnknown)
+	res := r.describing(rec).base(StateUnknown)
 	res.Reason = reason
 	res.LaunchID = rec.LaunchID
 	res.Terminal = recordTerminal(rec, r.backend, r.name)
@@ -601,9 +629,11 @@ func (r *remoteRun) notOwned() RemoteResult {
 }
 
 // base is the result every state starts from. Its runner is the workflow that holds
-// the issue, which worker() replaces for a dispatch worker. The native URL note
-// belongs to a Remote Control session, so an ordinary launch carries none and says
-// requestedBy none (#1743). Its verdict is unknown until the state sets another.
+// the issue, which worker() replaces for a dispatch worker. The session name,
+// requester and native URL note come from r.id: this call's request, or the
+// recorded run's when r comes from describing. The note belongs to a Remote
+// Control session, so an ordinary run carries none and says requestedBy none
+// (#1743). Its verdict is unknown until the state sets another.
 func (r *remoteRun) base(state RemoteState) RemoteResult {
 	requestedBy := r.id.RequestedBy
 	if requestedBy == "" {
@@ -641,7 +671,8 @@ func recordTerminal(rec refinerun.Record, backend, name string) RemoteTerminal {
 }
 
 // reopen is the line that tells a developer how to get back into the run: the
-// Claude app session name for a Remote Control run (an ordinary run has none); for
+// Claude app session name r.id holds for a Remote Control run (an ordinary run
+// has none; a found run's name is the recorded run's, see describing); for
 // a Herdr run, the Core terminal to open in Herdr Mobile (#1743), with its address
 // once recorded; and the attach command once the terminal's handle is recorded. A
 // worker's session has no terminal cenci can name. nil when there is nothing to say.
