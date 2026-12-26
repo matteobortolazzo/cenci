@@ -882,20 +882,26 @@ func (r *remoteRequest) checkRemoteControl(opts Opts, cfg FileConfig, agent stri
 		// Digits too many for an int: not a ticket number the record store can key.
 		return unsupported("without a ticket whose first word is a positive integer")
 	}
-	name := id.Repo.Owner + "/" + id.Repo.Name + " #" + number
-	if opts.Workflow == refinerun.WorkflowImplement {
-		// The refine session keeps the plain name, so the two runs of one ticket never
-		// share a session name in the Claude app.
-		name += " " + refinerun.WorkflowImplement
-	}
 	return remoteIdentity{
-		Name:     name,
+		Name:     remoteSessionName(id.Repo, issue, opts.Workflow),
 		Repo:     id.Repo,
 		Issue:    issue,
 		Dir:      dir,
 		Workflow: opts.Workflow,
 		Agent:    agent,
 	}, remoteRefusal{}
+}
+
+// remoteSessionName is the Claude app session name of a Remote Control run:
+// `<owner>/<repo> #<number>`, followed by ` implement` for an implement run.
+func remoteSessionName(repo ticketstate.Repo, issue int, workflow string) string {
+	name := repo.Owner + "/" + repo.Name + " #" + strconv.Itoa(issue)
+	if workflow == refinerun.WorkflowImplement {
+		// The refine session keeps the plain name, so the two runs of one ticket never
+		// share a session name in the Claude app.
+		name += " " + refinerun.WorkflowImplement
+	}
+	return name
 }
 
 // errTrackingOrigin is the fixed message of a launch that would be tracked by its

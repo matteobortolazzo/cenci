@@ -251,7 +251,8 @@ func TestBoardActionRefineFollowsTheRemoteControlKey(t *testing.T) {
 
 // #1743: tapping the board's refine actions twice for one issue, `R` (an ordinary
 // launch) or `M` (Remote Control) in any order, starts one Herdr Core terminal: the
-// second tap finds the run the first one launched.
+// second tap finds the run the first one launched and describes it by the first
+// tap's request (#1901), so `M` after `R` names no Claude app session.
 func TestBoardActionDoubleTapLaunchesOnce(t *testing.T) {
 	src := boardActionSources[0]
 	commands := map[string]string{"R": boardActionCommand(t, src.path, src.fenced, "R"), "M": boardActionCommand(t, src.path, src.fenced, "M")}
@@ -259,13 +260,30 @@ func TestBoardActionDoubleTapLaunchesOnce(t *testing.T) {
 		t.Run(taps[0]+" then "+taps[1], func(t *testing.T) {
 			w := newRefineWorld(t, "herdr")
 			repo := boardActionRepo(t, w)
+			var second string
 			for i, key := range taps {
-				if out, code := newBoardActionRunner(t, w, commands[key], repo).run(); code != 0 {
+				out, code := newBoardActionRunner(t, w, commands[key], repo).run()
+				if code != 0 {
 					t.Fatalf("tap %d (%s) = exit %d, want 0\n%s", i+1, key, code, out)
 				}
+				second = out
 			}
 			if n := w.launches(); n != 1 || len(w.records()) != 1 {
 				t.Errorf("launches = %d, records = %d after two taps, want exactly one terminal and one record", n, len(w.records()))
+			}
+			switch taps {
+			case [2]string{"R", "M"}:
+				requireOutputContains(t, second, "active: "+w.terminalName(42))
+				if strings.Contains(second, "Claude app") {
+					t.Errorf("M after R names a Claude app session that was never requested:\n%s", second)
+				}
+			case [2]string{"M", "R"}:
+				requireOutputContains(t, second, "active: acme/widgets #42")
+				if !slices.ContainsFunc(strings.Split(second, "\n"), func(line string) bool {
+					return strings.HasPrefix(line, "reopen: ") && strings.Contains(line, "Claude app")
+				}) {
+					t.Errorf("R after M has no reopen line naming the Claude app:\n%s", second)
+				}
 			}
 		})
 	}

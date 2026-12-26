@@ -1115,6 +1115,32 @@ func TestOlderBinaryReadsASchema3RecordAsUnknown(t *testing.T) {
 	}
 }
 
+// A release from before the requester was stored accepts a schema 3 record with
+// exactly recordKeys[3], which does not name requestedBy. That key count is what
+// refuses a new record there; a refused record takes the corrupt-record path,
+// which never rewrites the file (assertUnknownBoth covers that path).
+func TestSchema3ReaderWithoutTheRequesterKeyRefusesANewRecord(t *testing.T) {
+	k := testKey()
+	s, dir := newTestStore(t, Seams{})
+	mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+	data, err := os.ReadFile(recordPath(t, dir, k))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(raw) == len(recordKeys[schemaVersion]) {
+		t.Fatalf("a new record has %d keys, the count an earlier release accepts", len(raw))
+	}
+	delete(raw, "requestedBy")
+	if len(raw) != len(recordKeys[schemaVersion]) {
+		t.Errorf("without requestedBy a new record has %d keys; want the earlier release's %d", len(raw), len(recordKeys[schemaVersion]))
+	}
+}
+
 func TestDir_ReserveLeavesTheCapacityLedgerUntouched(t *testing.T) {
 	for _, withLedger := range []bool{true, false} {
 		t.Run("ledger present "+strconv.FormatBool(withLedger), func(t *testing.T) {
@@ -1807,6 +1833,187 @@ func TestConfirm_NotOwnedOrInvalidReadsNoCore(t *testing.T) {
 	}
 	if calls != 0 {
 		t.Errorf("a refused Confirm made %d Core gets; want none", calls)
+	}
+}
+
+// --- #1901: the recorded Remote Control requester --------------------------------
+
+// herdrRequesterLaunch is a Herdr reservation, confirmable with
+// containerPlacement, made for requester.
+func herdrRequesterLaunch(requester string) Launch {
+	return Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: BackendHerdr, LaunchID: testLaunchID, RequestedBy: requester}
+}
+
+// deleteRecordKey removes a key the record file at path must hold, so the file
+// reads like one an earlier release wrote.
+func deleteRecordKey(t *testing.T, path, key string) {
+	t.Helper()
+	raw := readRecordKeys(t, path)
+	if _, ok := raw[key]; !ok {
+		t.Fatalf("the record has no %s key to remove: %v", key, raw)
+	}
+	delete(raw, key)
+	data, err := json.Marshal(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReserve_StoresTheRequesterThroughConfirmAndLookup(t *testing.T) {
+	for _, tc := range []struct{ given, want string }{
+		{RequestedByFlag, "flag"},
+		{RequestedByConfig, "config"},
+		{RequestedByNone, "none"},
+		{"", "none"},
+	} {
+		t.Run("requester "+strconv.Quote(tc.given), func(t *testing.T) {
+			s, dir := newTestStore(t, healthyWorld().seams())
+			k := testKey()
+			res := mustReserve(t, s, k, herdrRequesterLaunch(tc.given))
+			path := recordPath(t, dir, k)
+			if got := readRecordKeys(t, path)["requestedBy"]; got != tc.want || res.Record.RequestedBy != tc.want {
+				t.Errorf("after Reserve: file requestedBy = %v, result = %q; want %q", got, res.Record.RequestedBy, tc.want)
+			}
+
+			if err := s.Confirm(k, testLaunchID, res.Record.Generation, containerPlacement); err != nil {
+				t.Fatalf("Confirm: %v", err)
+			}
+			if got := readRecordKeys(t, path)["requestedBy"]; got != tc.want {
+				t.Errorf("after Confirm: file requestedBy = %v; want %q", got, tc.want)
+			}
+
+			look, err := s.Lookup(context.Background(), k)
+			if err != nil || look.State != Active || look.Record.RequestedBy != tc.want {
+				t.Errorf("Lookup = %v requestedBy %q, %v; want active, %q", look.State, look.Record.RequestedBy, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestReserve_RequesterOutsideTheSetIsRefusedAndNothingIsWritten(t *testing.T) {
+	bad := []string{"cli-request", "Flag", "NONE", "flag ", "null"}
+	for _, requester := range bad {
+		t.Run("no record/"+strconv.Quote(requester), func(t *testing.T) {
+			s, dir := newTestStore(t, Seams{})
+			l := liveLaunch(t, testLaunchID)
+			l.RequestedBy = requester
+
+			res, err := s.Reserve(context.Background(), testKey(), l)
+
+			if res.State != Unknown || !errors.Is(err, ErrInvalid) {
+				t.Fatalf("Reserve = %v, %v; want unknown, ErrInvalid", res.State, err)
+			}
+			if res.Reason == "" || strings.Contains(res.Reason, requester) {
+				t.Errorf("reason %q: want a fixed reason that echoes no requester", res.Reason)
+			}
+			if _, err := os.Lstat(recordPath(t, dir, testKey())); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("a refused Reserve wrote a record: %v", err)
+			}
+		})
+	}
+	t.Run("proven-exited record stays in place", func(t *testing.T) {
+		s, dir := newTestStore(t, world{panesErr: fmt.Errorf("%w", tmux.ErrWindowGone)}.seams())
+		k := testKey()
+		setupRecord(t, s, k, BackendTmux, true)
+		path := recordPath(t, dir, k)
+		agePath(t, path)
+		before := snapshot(t, path)
+		l := Launch{LauncherPID: testPID, LauncherStart: testStart, Backend: BackendTmux, Socket: testSocket, Session: testSession, LaunchID: otherLaunchID, RequestedBy: "cli-request"}
+
+		res, err := s.Reserve(context.Background(), k, l)
+
+		if res.State != Unknown || !errors.Is(err, ErrInvalid) {
+			t.Fatalf("Reserve = %v, %v; want unknown, ErrInvalid", res.State, err)
+		}
+		assertUnchanged(t, path, before)
+		// The kept record is the exited one: a valid requester replaces it.
+		l.RequestedBy = RequestedByFlag
+		if res, err := s.Reserve(context.Background(), k, l); err != nil || res.State != Fresh {
+			t.Fatalf("Reserve with a valid requester = %v, %v; want fresh", res.State, err)
+		}
+	})
+}
+
+// A record an earlier release wrote has no requestedBy key: it is still read and
+// confirmed, and Confirm does not add the key.
+func TestRecord_WithoutARequesterStillReadsAndConfirms(t *testing.T) {
+	w := healthyWorld()
+	w.reserverStart = testStart // the reserver is alive, so the reservation is starting
+	s, dir := newTestStore(t, w.seams())
+	k := testKey()
+	gen := mustReserve(t, s, k, herdrRequesterLaunch(RequestedByFlag)).Record.Generation
+	path := recordPath(t, dir, k)
+	deleteRecordKey(t, path, "requestedBy")
+
+	look, err := s.Lookup(context.Background(), k)
+
+	if err != nil || look.State != Starting || look.Record.RequestedBy != "" {
+		t.Fatalf("Lookup = %v (%q) requestedBy %q, %v; want starting with no requester", look.State, look.Reason, look.Record.RequestedBy, err)
+	}
+	if err := s.Confirm(k, testLaunchID, gen, containerPlacement); err != nil {
+		t.Fatalf("Confirm of a record with no requester: %v", err)
+	}
+	if raw := readRecordKeys(t, path); raw["status"] != StatusConfirmed {
+		t.Errorf("record status = %v; want confirmed", raw["status"])
+	} else if _, ok := raw["requestedBy"]; ok {
+		t.Errorf("Confirm added a requestedBy key: %v", raw["requestedBy"])
+	}
+	if look, err := s.Lookup(context.Background(), k); err != nil || look.State != Active {
+		t.Errorf("Lookup after Confirm = %v (%q), %v; want active", look.State, look.Reason, err)
+	}
+}
+
+func TestRecord_InvalidStoredRequesterIsCorruptAndKept(t *testing.T) {
+	k := testKey()
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{"null", nil},
+		{"empty string", ""},
+		{"outside the set", "cli-request"},
+		{"wrong case", "Flag"},
+		{"a number", 1},
+		{"a boolean", true},
+		{"an object", map[string]any{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := newTestStore(t, Seams{})
+			mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+			path := recordPath(t, dir, k)
+			rewriteRecord(t, path, map[string]any{"requestedBy": tc.value})
+			agePath(t, path)
+			assertUnknownBoth(t, s, k, path, ErrCorrupt)
+		})
+	}
+	t.Run("a value of the set is the control", func(t *testing.T) {
+		s, dir := newTestStore(t, Seams{})
+		mustReserve(t, s, k, liveLaunch(t, testLaunchID))
+		rewriteRecord(t, recordPath(t, dir, k), map[string]any{"requestedBy": "config"})
+		res, err := s.Lookup(context.Background(), k)
+		if err != nil || res.State != Starting || res.Record.RequestedBy != "config" {
+			t.Fatalf("Lookup = %v (%q) requestedBy %q, %v; want starting, config", res.State, res.Reason, res.Record.RequestedBy, err)
+		}
+	})
+}
+
+// Schemas 1 and 2 never carried the key: a record that does is corrupt.
+func TestLegacyRecords_CarryingARequesterAreCorrupt(t *testing.T) {
+	k := testKey()
+	for _, schema := range []int{1, 2} {
+		for _, requester := range []string{"flag", "none", ""} {
+			t.Run(fmt.Sprintf("schema %d, %q", schema, requester), func(t *testing.T) {
+				s, dir := newTestStore(t, Seams{})
+				data := legacyRecordJSONSchema(t, schema, k, BackendTmux, true)
+				data = append(bytes.TrimSuffix(data, []byte("}")), []byte(`,"requestedBy":"`+requester+`"}`)...)
+				path := writeRecordFile(t, dir, k, data)
+				agePath(t, path)
+				assertUnknownBoth(t, s, k, path, ErrCorrupt)
+			})
+		}
 	}
 }
 
